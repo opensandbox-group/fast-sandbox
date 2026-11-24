@@ -2013,6 +2013,7 @@ type launchVMMParams struct {
 func (e *VMMEngine) launchAndDialVMM(ctx context.Context, spec directvm.VMStartSpec, params launchVMMParams) (Process, *Client, error) {
 	sandboxID := spec.VM.Identity.SandboxUID
 	plan := launchConfig{
+		PCIEnabled: spec.Boot.EngineMetadata[EngineMetadataPCIEnabled] == engineMetaBoolTrue,
 		BinaryPath: params.binaryPath,
 		JailerPath: params.jailerPath,
 		NetNSPath:  spec.Slot.NetNSPath,

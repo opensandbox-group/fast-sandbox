@@ -44,6 +44,10 @@ const (
 
 var firecrackerBin = "firecracker"
 
+func nativePCIEnabled(spec apiv1alpha2.SandboxTemplateSpec) bool {
+	return spec.Output.Format == apiv1alpha2.ArtifactFormatNative && !strings.HasPrefix(spec.Output.Publish, ocitemplate.Prefix)
+}
+
 func selectBuildVMM(ctx context.Context) error {
 	if binary := os.Getenv("FAST_SANDBOX_SELECTED_FIRECRACKER"); binary != "" {
 		firecrackerBin = binary

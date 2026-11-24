@@ -942,7 +942,7 @@ func deriveLegacySource(desired fastletapi.SandboxDesiredSpec) directvm.Artifact
 }
 
 func deriveLegacyPreparedBoot(state *SandboxState, source directvm.ArtifactRef) *directvm.PreparedBoot {
-	if state.BootMachine == nil && state.BootKernelSHA256 == "" &&
+	if !state.BootPCIEnabled && state.BootMachine == nil && state.BootKernelSHA256 == "" &&
 		state.VMM == nil && state.BootCompatibility == nil && !state.DirtyPagesTracked {
 		return nil
 	}
@@ -968,6 +968,9 @@ func deriveLegacyPreparedBoot(state *SandboxState, source directvm.ArtifactRef) 
 			meta[engineMetaVMMJailerPath] = state.VMM.JailerPath
 		}
 	}
+	if state.BootPCIEnabled {
+		meta[EngineMetadataPCIEnabled] = engineMetaBoolTrue
+	}
 	if state.DirtyPagesTracked {
 		meta[engineMetaDirtyPagesTracked] = engineMetaBoolTrue
 	}
@@ -986,6 +989,7 @@ func deriveLegacyPreparedBoot(state *SandboxState, source directvm.ArtifactRef) 
 }
 
 func populateLegacyBootFields(state *SandboxState, boot directvm.BootParameters) {
+	state.BootPCIEnabled = boot.EngineMetadata[EngineMetadataPCIEnabled] == engineMetaBoolTrue
 	if boot.KernelSHA256 != "" {
 		state.BootKernelSHA256 = boot.KernelSHA256
 	}
@@ -1029,6 +1033,7 @@ func mergePreservedLegacyFields(dst, existing *SandboxState) {
 	}
 	if dst.BootMachine == nil {
 		dst.BootMachine = existing.BootMachine
+		dst.BootPCIEnabled = existing.BootPCIEnabled
 	}
 	if dst.BootKernelSHA256 == "" {
 		dst.BootKernelSHA256 = existing.BootKernelSHA256

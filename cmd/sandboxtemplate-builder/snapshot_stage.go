@@ -32,6 +32,7 @@ const (
 var errInstanceStart = errors.New("instance start failed")
 
 type snapshotPhaseTimings struct {
+	PCIEnabled           bool                      `json:"pciEnabled,omitempty"`
 	KernelSHA256         string                    `json:"kernelSHA256,omitempty"`
 	KernelCmdline        string                    `json:"kernelCmdline,omitempty"`
 	GuestControl         *artifacts.VMGuestControl `json:"guestControl,omitempty"`
@@ -201,6 +202,7 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 		return nil, snapshotPhaseTimings{}, err
 	}
 	return vm, snapshotPhaseTimings{
+		PCIEnabled:        true,
 		KernelSHA256:      kernelSHA256,
 		KernelCmdline:     bootArgs,
 		GuestControl:      control,
@@ -238,7 +240,7 @@ func captureAndValidateSnapshot(in snapshotStageInputs, vm *vmm, phases *snapsho
 	}
 	restoreLog := filepath.Join(in.workdir, "restore.console.log")
 	restoreSocket := filepath.Join(in.workdir, "restore.sock")
-	restored, err := startVMM(restoreSocket, restoreLog, in.workdir)
+	restored, err := startNativeVMM(restoreSocket, restoreLog, in.workdir)
 	if err != nil {
 		klog.ErrorS(err, "snapshot stage phase failed", "phase", "restore", "durationMs", time.Since(restoreStarted).Milliseconds())
 		return err
@@ -302,13 +304,13 @@ type vmm struct {
 	process *exec.Cmd
 }
 
-func startVMM(socketPath, logPath, workdir string) (*vmm, error) {
+func startNativeVMM(socketPath, logPath, workdir string) (*vmm, error) {
 	_ = os.Remove(socketPath)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
 		return nil, err
 	}
-	command := exec.Command(firecrackerBin, "--api-sock", socketPath)
+	command := exec.Command(firecrackerBin, "--api-sock", socketPath, "--enable-pci")
 	command.Dir = workdir
 	command.Stdout = logFile
 	command.Stderr = logFile
@@ -368,7 +370,7 @@ func bootPreparationVM(socket, logPath, workdir, kernel, bootArgs string, spec a
 }
 
 func bootVMM(socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, cpuTemplate string) (*vmm, error) {
-	vm, err := startVMM(socket, logPath, workdir)
+	vm, err := startNativeVMM(socket, logPath, workdir)
 	if err != nil {
 		return nil, err
 	}
