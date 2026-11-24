@@ -21,10 +21,6 @@ const (
 	bakedGuestGateway = "172.30.0.1"
 	bakedGuestNetmask = "255.255.255.0"
 	bakedGuestMTU     = 1500
-
-	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()
-	// callers (e.g. execd) do not block after restore.
-	baseGuestBootArgs = "console=ttyS0 reboot=k panic=1 pci=off nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
 )
 
 type bakedGuestNetwork struct {
@@ -77,7 +73,14 @@ func resolveBakedGuestNetworkFromCIDR(raw string) (bakedGuestNetwork, error) {
 }
 
 func buildGuestBootArgs(spec apiv1alpha2.SandboxTemplateSpec) (string, error) {
-	return bakedNetworkBootArgs(baseGuestBootArgs + " init=" + guestInitPath(spec))
+	args := "console=ttyS0 reboot=k panic=1"
+	if !nativePCIEnabled(spec) {
+		args += " pci=off"
+	}
+	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()
+	// callers (e.g. execd) do not block after restore.
+	args += " nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
+	return bakedNetworkBootArgs(args + " init=" + guestInitPath(spec))
 }
 
 func bakedNetworkBootArgs(base string) (string, error) {

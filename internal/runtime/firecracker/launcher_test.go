@@ -100,6 +100,19 @@ func TestLaunchInvokesRunnerAtomicallyInSandboxCgroup(t *testing.T) {
 	require.Equal(t, "/usr/local/bin/firecracker", runner.started[0][0])
 }
 
+func TestBuildArgvDeviceTransport(t *testing.T) {
+	for _, jailer := range []string{"", "/usr/local/bin/jailer"} {
+		cfg := launchConfig{SandboxID: "sandbox", JailerPath: jailer}
+		require.NotContains(t, cfg.buildArgv(), "--enable-pci")
+		cfg.PCIEnabled = true
+		args := cfg.buildArgv()
+		require.Contains(t, args, "--enable-pci")
+		if jailer != "" {
+			require.Greater(t, argvIndex(args, "--enable-pci"), argvIndex(args, "--"))
+		}
+	}
+}
+
 func TestBuildArgvJailer(t *testing.T) {
 	argv := (launchConfig{
 		BinaryPath: "/usr/local/bin/firecracker", JailerPath: "/usr/local/bin/jailer",
