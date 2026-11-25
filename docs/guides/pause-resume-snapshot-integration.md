@@ -138,10 +138,11 @@ Rejection codes:
 | Code | Condition |
 | --- | --- |
 | `ResourceExhausted` | `Publishing` checkpoint precheck failed because the producing Fastlet is at capacity (`AffinityFastletFull`); `spec.state` is not modified. Retry later or wait for `PAUSED` to enable cross-host resume |
+| `ResourceExhausted` | The pause was released (runtime `Paused`, checkpoint not `Publishing`) and no Fastlet in the Sandbox's Pool has room for it now: the same registry candidate check as a create. `spec.state` is not modified, so the Sandbox stays `Paused` with its checkpoint and can be resumed later. Without this check the resume would be accepted and wait in `RESUMING` (`NoCandidate`) with no time limit. The check reserves nothing: a resume that passes it but loses the room before placement still waits. If the check cannot run (no Pool, Registry, or resolvable resources), the resume is accepted as before |
 | `Unavailable` | `Publishing` checkpoint precheck failed because the producing Fastlet is draining, not ready, or has stale telemetry (`AffinityFastletNotReady`); `spec.state` is not modified |
 | `FailedPrecondition` | The Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), the Sandbox is being deleted, or `Publishing` checkpoint precheck failed because the producing Fastlet is gone/replaced (`AffinityFastletGone`) or incompatible (`AffinityFastletIncompatible`); `spec.state` is not modified |
 | `Aborted` | Fence mismatches, including `expected_checkpoint_id` |
-| — | Resuming a Sandbox that is already `Running` (or one whose pause is still converging before release) is an idempotent success; before the runtime is released it simply cancels the pause |
+| — | Resuming a Sandbox that is already `Running` (or one whose pause is still converging before release) is an idempotent success; before the runtime is released it simply cancels the pause, with no room check |
 
 Observe completion the same way:
 

@@ -437,6 +437,9 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	assertSpecStillPaused(t)
 
 	// 5. Eligible (including a draining producing Fastlet with free capacity) -> succeeds and patches spec.state=Running.
+	// The draining Fastlet is the only one in the Pool, so the general Pool
+	// room check would find no candidate: success here also proves a
+	// Publishing checkpoint is checked only by hard affinity, not twice.
 	seedFastlet("fastlet-src", "pod-src", "pool-a", 2, 10, true, true)
 	resp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
 		Sandbox:              expectedReference("pub-sbx", "default"),
@@ -451,7 +454,8 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
 	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
 
-	// 6. Published checkpoint skips hard-affinity precheck even when original Fastlet is gone.
+	// 6. Published checkpoint skips hard-affinity precheck even when original Fastlet is gone;
+	// it is checked for room anywhere in its Pool instead.
 	published := &apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: "paused-published", Namespace: "default", UID: types.UID("uid-paused-published")},
 		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
@@ -471,6 +475,15 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 		},
 	}
 	require.NoError(t, k8sClient.Status().Update(context.Background(), published))
+	// 6a. The only Fastlet in the Pool is draining: no room -> ResourceExhausted, still Paused.
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("paused-published", "default"),
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.NoError(t, k8sClient.Get(context.Background(), pubKey, &current))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, current.Spec.State, "a refused resume must not mutate spec.state")
+	// 6b. Another Fastlet in the Pool has room -> accepted.
+	seedFastlet("fastlet-other", "pod-other", "pool-a", 0, 10, true, false)
 	pubResp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
 		Sandbox: expectedReference("paused-published", "default"),
 	})
