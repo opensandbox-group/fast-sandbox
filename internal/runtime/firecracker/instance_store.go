@@ -996,6 +996,7 @@ func populateLegacyBootFields(state *SandboxState, boot directvm.BootParameters)
 	if boot.VCPUCount > 0 || boot.MemoryMiB > 0 || boot.RootfsSizeMiB > 0 ||
 		boot.RootfsDriveID != "" || boot.RootfsDrivePath != "" {
 		state.BootMachine = &artifacts.VMMachine{
+			PCIEnabled:      state.BootPCIEnabled,
 			VCPUCount:       boot.VCPUCount,
 			MemoryMiB:       boot.MemoryMiB,
 			RootfsSizeMiB:   boot.RootfsSizeMiB,
@@ -1033,6 +1034,8 @@ func mergePreservedLegacyFields(dst, existing *SandboxState) {
 	}
 	if dst.BootMachine == nil {
 		dst.BootMachine = existing.BootMachine
+	}
+	if dst.Direct.Prepared == nil {
 		dst.BootPCIEnabled = existing.BootPCIEnabled
 	}
 	if dst.BootKernelSHA256 == "" {

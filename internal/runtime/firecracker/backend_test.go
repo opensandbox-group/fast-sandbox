@@ -487,6 +487,8 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	booted, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id1.SandboxUID))
 	require.NoError(t, err)
 	require.True(t, booted.BootPCIEnabled)
+	require.NotNil(t, booted.BootMachine)
+	require.Equal(t, booted.BootPCIEnabled, booted.BootMachine.PCIEnabled)
 
 	// 2. InspectSandbox confirms verified running.
 	inspected, err := rt.InspectSandbox(ctx, id1)

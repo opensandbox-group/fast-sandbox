@@ -816,6 +816,50 @@ func TestVMMEngineCaptureFull(t *testing.T) {
 		return stateRoot, server, spec
 	}
 
+	for _, tc := range []struct {
+		name string
+		pci  bool
+		kind fastletapi.SnapshotKind
+	}{
+		{"MMIO_snapshot_after_tag_moves_to_PCI", false, fastletapi.SnapshotKindTemplate},
+		{"PCI_checkpoint_after_tag_moves_to_MMIO", true, fastletapi.SnapshotKindCheckpoint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateRoot, _, spec := seedFullCaptureFixture(t, "sb-cap-transport")
+			spec.Kind = tc.kind
+			if tc.kind == fastletapi.SnapshotKindCheckpoint {
+				spec.TemplateName = ""
+			}
+			state, err := loadState(spec.VM.Dir)
+			require.NoError(t, err)
+			state.BootPCIEnabled = tc.pci
+			require.NoError(t, saveState(spec.VM.Dir, state))
+
+			// The source tag now points at a template using the other transport.
+			replacement := testBootManifestDoc(t, false, nil)
+			if !tc.pci {
+				replacement["machine"].(map[string]any)["pciEnabled"] = true
+			}
+			seedNativeCacheEntry(t, stateRoot, state.Config.Desired.Image, replacement, false, true)
+			engine := NewVMMEngine(VMMEngineConfig{
+				Config:       testVMMConfig(stateRoot),
+				SnapshotFree: func(string) int64 { return 10 << 30 },
+			})
+			artifact, err := engine.Capture(t.Context(), spec)
+			require.NoError(t, err)
+			raw, err := os.ReadFile(filepath.Join(artifact.StagingDir, snapshotManifestName))
+			require.NoError(t, err)
+			var manifest map[string]any
+			require.NoError(t, json.Unmarshal(raw, &manifest))
+			machine := manifest["machine"].(map[string]any)
+			if tc.pci {
+				require.Equal(t, true, machine["pciEnabled"])
+			} else {
+				require.NotContains(t, machine, "pciEnabled")
+			}
+		})
+	}
+
 	t.Run("full_capture_succeeds_and_resumes_vm", func(t *testing.T) {
 		stateRoot, server, spec := seedFullCaptureFixture(t, "sb-cap-ok")
 		engine := NewVMMEngine(VMMEngineConfig{
