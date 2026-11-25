@@ -23,6 +23,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/artifactstore"
+	"fast-sandbox/internal/runtimeenv"
 )
 
 func newSandboxTemplate(namespace, name string) *apiv1alpha2.SandboxTemplate {
@@ -1357,4 +1358,140 @@ func expandKubeEnvValue(input string, mapping map[string]string) string {
 		}
 	}
 	return out.String()
+}
+
+// TestSandboxTemplateBuildNodeSelectorAnnotation: the build node selector
+// annotation is merged into the build Pod's nodeSelector, the platform KVM
+// selector always wins, and no annotation keeps the platform-only selector.
+func TestSandboxTemplateBuildNodeSelectorAnnotation(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		annotation *string
+		want       map[string]string
+	}{
+		{"no-annotation", nil, map[string]string{sandboxTemplateKVMNodeLabel: "true"}},
+		{"merged", ptr(`{"example.com/cpu-family":"family-a","zone":"a"}`), map[string]string{
+			sandboxTemplateKVMNodeLabel: "true", "example.com/cpu-family": "family-a", "zone": "a",
+		}},
+		{"kvm-preserved", ptr(`{"sandbox.fast.io/kvm":"false","cpu":"intel"}`), map[string]string{
+			sandboxTemplateKVMNodeLabel: "true", "cpu": "intel",
+		}},
+		{"empty-object", ptr(`{}`), map[string]string{sandboxTemplateKVMNodeLabel: "true"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "selector")
+			if test.annotation != nil {
+				template.Annotations = map[string]string{BuildNodeSelectorAnnotation: *test.annotation}
+			}
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, updated.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			require.Equal(t, test.want, pods[0].Spec.NodeSelector)
+		})
+	}
+}
+
+// TestSandboxTemplateInvalidBuildNodeSelectorFailsBeforeCreatingPod: an
+// invalid annotation fails the build terminally with no Pod; fixing the
+// annotation (no generation bump) retries the build.
+func TestSandboxTemplateInvalidBuildNodeSelectorFailsBeforeCreatingPod(t *testing.T) {
+	for _, test := range []struct {
+		name, value, message string
+	}{
+		{"not-json", `cpu=amd`, "must be a JSON object"},
+		{"nested", `{"cpu":{"family":"amd"}}`, "must be a JSON object"},
+		{"non-string", `{"cpu":1}`, "must be a JSON object"},
+		{"array", `["cpu"]`, "must be a JSON object"},
+		{"bad-key", `{"bad key!":"amd"}`, "not a valid node selector"},
+		{"bad-value", `{"cpu":"family a"}`, "not a valid node selector"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "bad-selector")
+			template.Annotations = map[string]string{BuildNodeSelectorAnnotation: test.value}
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseFailed, updated.Status.Phase)
+			condition := findBuildCondition(t, &updated)
+			require.Equal(t, reasonInvalidBuildNodeSelector, condition.Reason)
+			require.Equal(t, corev1.ConditionFalse, condition.Status)
+			require.Contains(t, condition.Message, test.message)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Still invalid: stays Failed without a Pod.
+			reconcileOnce(t, r, key)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Fixing the annotation retries the same generation.
+			updated = getSandboxTemplate(t, r, key)
+			updated.Annotations[BuildNodeSelectorAnnotation] = `{"cpu":"amd"}`
+			require.NoError(t, r.Update(context.Background(), &updated))
+			reconcileOnce(t, r, key)
+			healed := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, healed.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			require.Equal(t, "amd", pods[0].Spec.NodeSelector["cpu"])
+			require.Equal(t, "true", pods[0].Spec.NodeSelector[sandboxTemplateKVMNodeLabel])
+		})
+	}
+}
+
+// TestSandboxTemplateBuildNodeSelectorLayersOnRuntimeEnvironment: the
+// annotation is layered over the Firecracker runtime environment's
+// nodeSelector. Keys only in the environment stay, keys only in the
+// annotation are added, the annotation wins a collision, and the KVM label
+// stays true even when the annotation tries to change it.
+func TestSandboxTemplateBuildNodeSelectorLayersOnRuntimeEnvironment(t *testing.T) {
+	runtimeEnvironments := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: runtimeenv.ConfigMapName, Namespace: runtimeenv.SystemNamespace},
+		Data: map[string]string{runtimeenv.ConfigMapKey: `
+version: v1alpha2
+environments:
+  default:
+    nodeSelector:
+      example.com/runtime: firecracker
+      example.com/cpu-family: any
+    runtimes:
+      firecracker:
+        firecracker:
+          kernelPath: /opt/fast-sandbox/firecracker/kernels
+`},
+	}
+	for _, test := range []struct {
+		name       string
+		annotation *string
+		want       map[string]string
+	}{
+		{"environment-only", nil, map[string]string{
+			sandboxTemplateKVMNodeLabel: "true",
+			"example.com/runtime":       "firecracker",
+			"example.com/cpu-family":    "any",
+		}},
+		{"annotation-narrows-and-wins", ptr(`{"example.com/cpu-family":"family-a","sandbox.fast.io/kvm":"false","zone":"a"}`), map[string]string{
+			sandboxTemplateKVMNodeLabel: "true",
+			"example.com/runtime":       "firecracker",
+			"example.com/cpu-family":    "family-a",
+			"zone":                      "a",
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "layered")
+			if test.annotation != nil {
+				template.Annotations = map[string]string{BuildNodeSelectorAnnotation: *test.annotation}
+			}
+			r := newSandboxTemplateReconciler(t, template, runtimeEnvironments.DeepCopy())
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, getSandboxTemplate(t, r, key).Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			require.Equal(t, test.want, pods[0].Spec.NodeSelector)
+		})
+	}
 }
