@@ -191,11 +191,11 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	dumpErr := d.dumpRunningSandbox(dumpCtx, &plan)
 	finishDump(dumpErr)
 	if dumpErr != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, dumpErr
 	}
 	if capErr := d.ensurePostDumpPackCapacity(ctx, plan, ociSnapshot); capErr != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, capErr
 	}
 
@@ -226,7 +226,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	}
 	finishStateExport(stateExportErr)
 	if stateExportErr != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, stateExportErr
 	}
 
@@ -234,7 +234,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	sizeBytes, err := d.assemblePlanManifest(&plan, kind)
 	finishAssemble(err)
 	if err != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, err
 	}
 
@@ -243,11 +243,11 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	}
 	client, err := d.agentClientOrNil()
 	if err != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, err
 	}
 	if client == nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, fmt.Errorf("%w: live snapshots require the firecracker runtime-agent for artifact publication", ErrInvalidConfig)
 	}
 	// The pause window is closed and the staged set is complete: report
@@ -259,7 +259,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	publishStarted := time.Now()
 	outcome, publishErr := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(kind), input.TemplateName, plan.staging)
 	if publishErr != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, fmt.Errorf("publish snapshot artifacts: %w", publishErr)
 	}
 	result := &runtimecontract.SnapshotResult{
@@ -287,7 +287,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		klog.ErrorS(cacheErr, "snapshot local cache commit failed; subsequent restores will pull from the store",
 			"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "kind", kind, "reference", cacheRef, "manifestRef", outcome.ManifestRef)
 	}
-	_ = os.RemoveAll(plan.staging)
+	plan.discardStaging()
 	klog.FromContext(ctx).Info("firecracker snapshot published",
 		"snapshotId", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
 		"manifestRef", outcome.ManifestRef, "sizeBytes", sizeBytes,
@@ -301,6 +301,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 // hashes the remaining files in parallel, and leaves every file's proof in
 // plan.verifiedFiles for the same-node cache commit.
 func (d *Driver) assemblePlanManifest(plan *dumpPlan, kind fastletapi.SnapshotKind) (int64, error) {
+	plan.awaitRootfsHash()
 	sizeBytes, verified, err := assembleSnapshotManifestWith(plan.stateRoot, d.ociRoot(), plan.staging, plan.sandboxDir, kind, plan.verifiedFiles)
 	if err != nil {
 		return 0, err
@@ -714,6 +715,64 @@ type dumpPlan struct {
 	memoryAllocatedBytes int64
 	pauseWindow          time.Duration
 	verifiedFiles        map[string]agentpull.VerifiedFile
+	// rootfsHash delivers the proof of the reflinked staged rootfs, hashed
+	// in the background from the clone on, so the hash runs during the
+	// pause, the dump and the relocation instead of after them.
+	rootfsHash chan stagedProof
+}
+
+// stagedProof is the outcome of one background staged-file hash.
+type stagedProof struct {
+	path  string
+	proof agentpull.VerifiedFile
+	err   error
+}
+
+// cloneRootfs clones the instance rootfs into the staging directory (a
+// variable so tests can stand in for a reflink-capable filesystem).
+var cloneRootfs = reflinkOnly
+
+// hashStagedRootfs hashes the staged rootfs in the background (a variable
+// so tests can observe it).
+var hashStagedRootfs = agentpull.HashAndTrackFile
+
+// startRootfsHash hashes the staged rootfs in the background. Only for a
+// reflink clone: it is immutable from the clone on (guest writes COW into
+// the instance's own extents), so hashing it concurrently with the pause
+// window is safe. The assembly still checks the proof against the file.
+func (p *dumpPlan) startRootfsHash(path string) {
+	p.rootfsHash = make(chan stagedProof, 1)
+	go func(out chan<- stagedProof) {
+		_, _, proof, err := hashStagedRootfs(path)
+		out <- stagedProof{path: path, proof: proof, err: err}
+	}(p.rootfsHash)
+}
+
+// discardStaging drops the staged set of a failed snapshot, after the
+// background rootfs hash (which reads from it) has finished.
+func (p *dumpPlan) discardStaging() {
+	p.awaitRootfsHash()
+	_ = os.RemoveAll(p.staging)
+}
+
+// awaitRootfsHash waits for the background rootfs hash (if any) and records
+// its proof in verifiedFiles. A failed hash is dropped: the manifest
+// assembly then hashes the file itself. Every path that discards the
+// staging directory calls it first, so no hash outlives its snapshot.
+func (p *dumpPlan) awaitRootfsHash() {
+	if p.rootfsHash == nil {
+		return
+	}
+	result := <-p.rootfsHash
+	p.rootfsHash = nil
+	if result.err != nil {
+		klog.InfoS("background rootfs hash failed; the manifest assembly hashes it", "path", result.path, "err", result.err)
+		return
+	}
+	if p.verifiedFiles == nil {
+		p.verifiedFiles = map[string]agentpull.VerifiedFile{}
+	}
+	p.verifiedFiles[filepath.Base(result.path)] = result.proof
 }
 
 // jailRoot returns the jail root of the plan's Sandbox (jailer mode only).
@@ -888,8 +947,13 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	// in-window full copy: it is not atomic and must happen while paused.
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
 	rootfsCloned := false
-	if !ociRoot && reflinkOnly(rootfs, stagedRootfs) == nil {
-		rootfsCloned = true
+	if !ociRoot {
+		if err := cloneRootfs(rootfs, stagedRootfs); err == nil {
+			rootfsCloned = true
+		}
+	}
+	if rootfsCloned {
+		plan.startRootfsHash(stagedRootfs)
 	}
 
 	client := d.newClient(state.APIAddress)
