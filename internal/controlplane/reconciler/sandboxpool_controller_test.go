@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1078,6 +1079,54 @@ func TestPoolCapacityConditionReportsPoolMaxLimit(t *testing.T) {
 	require.Equal(t, apiv1alpha2.ReasonCapacityAvailable, condition.Reason)
 }
 
+func TestPlanPoolCapacityPreservesPoolLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		resourceAware bool
+		currentPods   int
+		neededPods    int
+		poolMin       int32
+		poolMax       int32
+		wantTarget    int32
+		wantLimited   bool
+	}{
+		{name: "LegacySlot applies minimum", neededPods: 1, poolMin: 2, wantTarget: 2},
+		{name: "LegacySlot reports cap at current size", currentPods: 3, neededPods: 3, poolMax: 2, wantTarget: 2, wantLimited: true},
+		{name: "ResourceAware applies minimum", resourceAware: true, poolMin: 2, wantTarget: 2},
+		{name: "ResourceAware reports capped growth", resourceAware: true, neededPods: 3, poolMax: 2, wantTarget: 2, wantLimited: true},
+		{name: "ResourceAware does not report capped retained capacity", resourceAware: true, currentPods: 3, poolMax: 2, wantTarget: 2},
+		{name: "ResourceAware zero maximum is unbounded", resourceAware: true, neededPods: 3, wantTarget: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pool := resourceAwareScalingPool()
+			if !tt.resourceAware {
+				pool.Spec.SandboxResources = testSandboxResources()
+			}
+			pool.Spec.MaxSandboxesPerPod = 1
+			pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: tt.poolMin, PoolMax: tt.poolMax}
+			demand := poolDemand{
+				resourceAwareScaling: tt.resourceAware,
+				pendingCount:         int32(tt.neededPods),
+				blockedNodes:         map[string]struct{}{},
+			}
+			for range tt.neededPods {
+				demand.pendingDemands = append(demand.pendingDemands, placement.ResourceDemand{
+					CPU: resource.MustParse("2"), Memory: resource.MustParse("4Gi"),
+				})
+			}
+			commitment := apiv1alpha2.SandboxComputeResources{CPU: resource.MustParse("2"), Memory: resource.MustParse("4Gi")}
+			plan := (&SandboxPoolReconciler{}).planPoolCapacity(pool, make([]corev1.Pod, tt.currentPods), commitment, demand)
+			require.Equal(t, tt.wantTarget, plan.cappedTarget)
+			wantCondition := metav1.ConditionTrue
+			if tt.wantLimited {
+				wantCondition = metav1.ConditionFalse
+			}
+			require.Equal(t, apiv1alpha2.PoolConditionCapacityAvailable, plan.condition.Type)
+			require.Equal(t, wantCondition, plan.condition.Status)
+		})
+	}
+}
+
 func TestPoolSummarySeparatesFastletsResourcesAndSandboxes(t *testing.T) {
 	now := time.Date(2026, 10, 22, 8, 0, 0, 0, time.UTC)
 	pool := resourceAwareScalingPool()
@@ -1875,15 +1924,7 @@ func TestPlannedUpgradeReconcileDrainsAfterSurgePodIsReady(t *testing.T) {
 	require.NoError(t, harness.client.Update(ctx, harness.pool))
 	_, err := harness.reconciler.Reconcile(ctx, poolRequest(harness.pool))
 	require.NoError(t, err)
-	surge := newTemplatePods(harness.pods(t))
-	require.Len(t, surge, 1)
-
-	pod := surge[0]
-	pod.Status.Phase = corev1.PodRunning
-	pod.Status.PodIP = "10.0.2.1"
-	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-	require.NoError(t, harness.client.Status().Update(ctx, &pod))
-	seedControllerRegistry(t, harness.registry, resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, *harness.now))
+	harness.markSurgeReady(t)
 
 	for range 3 {
 		*harness.now = harness.now.Add(2 * time.Second)
@@ -1901,6 +1942,320 @@ func TestPlannedUpgradeReconcileDrainsAfterSurgePodIsReady(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, draining, "the Ready surge Pod releases exactly one outdated Fastlet")
+}
+
+func (h *plannedUpgradeHarness) markSurgeReady(t *testing.T) {
+	t.Helper()
+	surge := newTemplatePods(h.pods(t))
+	require.Len(t, surge, 1)
+	pod := surge[0]
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = "10.0.2.1"
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, h.client.Status().Update(t.Context(), &pod))
+	seedControllerRegistry(t, h.registry, resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, *h.now))
+}
+
+func TestReconcileInvalidPoolConditionAndTerminalPodCleanup(t *testing.T) {
+	writeErr := errors.New("cannot write pool condition")
+	for _, tt := range []struct {
+		name          string
+		infraInvalid  bool
+		failWrite     bool
+		wantErr       error
+		wantRequeue   time.Duration
+		wantPodDelete bool
+	}{
+		{
+			name: "invalid Infra retires terminal Pod before retry", infraInvalid: true,
+			wantRequeue: 30 * time.Second, wantPodDelete: true,
+		},
+		{
+			name: "invalid Infra condition write failure stops cleanup", infraInvalid: true,
+			failWrite: true, wantErr: writeErr,
+		},
+		{
+			name:      "invalid Runtime condition write failure still requeues",
+			failWrite: true, wantRequeue: 30 * time.Second,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			reconciler, k8sClient, _, pool := newDrainHarness(t, nil)
+			conditionType := apiv1alpha2.PoolConditionRuntimeReady
+			if tt.infraInvalid {
+				component := testInlineComponent()
+				component.Artifact = nil
+				component.Delivery = apiv1alpha2.InfraDeliveryHostProcess
+				pool.Spec.InfraComponents = []apiv1alpha2.InfraComponent{component}
+				conditionType = apiv1alpha2.PoolConditionInfraReady
+			} else {
+				pool.Spec.Runtime = "unknown-runtime"
+			}
+			require.NoError(t, k8sClient.Update(ctx, pool))
+			pod := getFastletPod(t, k8sClient, "fastlet-a")
+			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))}
+			require.NoError(t, k8sClient.Update(ctx, pod))
+			pod.Status.Phase = corev1.PodFailed
+			require.NoError(t, k8sClient.Status().Update(ctx, pod))
+
+			writes, deletes := 0, 0
+			reconciler.Client = interceptor.NewClient(k8sClient.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if name == "status" && apiMeta.IsStatusConditionFalse(obj.(*apiv1alpha2.SandboxPool).Status.Conditions, conditionType) {
+						writes++
+						if tt.failWrite {
+							return writeErr
+						}
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					require.Equal(t, pod.Name, obj.GetName())
+					options := (&client.DeleteOptions{}).ApplyOptions(opts)
+					require.NotNil(t, options.Preconditions)
+					require.Equal(t, &pod.UID, options.Preconditions.UID)
+					var persisted apiv1alpha2.SandboxPool
+					require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pool), &persisted))
+					require.True(t, apiMeta.IsStatusConditionFalse(persisted.Status.Conditions, conditionType))
+					return c.Delete(ctx, obj, opts...)
+				},
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					require.IsType(t, &corev1.Secret{}, obj, "only the registry Secret can be provisioned before this return")
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+
+			result, err := reconciler.Reconcile(ctx, poolRequest(pool))
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, ctrl.Result{RequeueAfter: tt.wantRequeue}, result)
+			require.Equal(t, 1, writes)
+			if tt.wantPodDelete {
+				require.Equal(t, 1, deletes)
+				require.True(t, apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})))
+			} else {
+				require.Zero(t, deletes)
+			}
+		})
+	}
+}
+
+func TestReconcilePodCreationPreservesStatusAndDrainOrder(t *testing.T) {
+	const initialPods = 4
+	createErr := errors.New("cannot create Fastlet Pod")
+	for _, tt := range []struct {
+		name        string
+		scaleUp     bool
+		failAttempt int
+		wantPods    int
+		wantEvents  []string
+	}{
+		{name: "surge requeues before publishing summary", wantPods: 5, wantEvents: []string{"create"}},
+		{name: "failed surge stops before publishing summary", failAttempt: 1, wantPods: 4, wantEvents: []string{"create"}},
+		{
+			name: "scale-up publishes summary before cancelling drain", scaleUp: true,
+			wantPods: 6, wantEvents: []string{"create", "create", "summary", "cancel"},
+		},
+		{
+			name: "partially successful scale-up stops before publishing summary", scaleUp: true,
+			failAttempt: 2, wantPods: 5, wantEvents: []string{"create", "create"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := newPlannedUpgradeHarness(t, initialPods, initialPods, false)
+			if tt.scaleUp {
+				h.pool.Spec.Capacity.PoolMin, h.pool.Spec.Capacity.PoolMax = 6, 6
+				require.NoError(t, h.client.Update(ctx, h.pool))
+				pod := getFastletPod(t, h.client, "old-0")
+				pod.Annotations[placement.AnnotationDraining] = "true"
+				pod.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonScaleDown
+				pod.Annotations[placement.AnnotationDrainStartedAt] = h.now.Format(time.RFC3339Nano)
+				pod.Annotations[placement.AnnotationDrainID] = "scale-down"
+				require.NoError(t, h.client.Update(ctx, pod))
+			}
+			h.pool.Status.FastletRevision = "old-template"
+			require.NoError(t, h.client.Status().Update(ctx, h.pool))
+
+			var events []string
+			attempts := 0
+			h.reconciler.Client = interceptor.NewClient(h.reconciler.Client.(client.WithWatch), interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						events = append(events, "create")
+						attempts++
+						if attempts == tt.failAttempt {
+							return createErr
+						}
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					status := obj.(*apiv1alpha2.SandboxPool).Status
+					if name == "status" && status.FastletRevision != "old-template" {
+						events = append(events, "summary")
+						require.Equal(t, int32(initialPods), status.CurrentPods)
+						require.True(t, apiMeta.IsStatusConditionFalse(status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate))
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+			})
+			h.drainer.respond = func(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+				events = append(events, "cancel")
+				require.False(t, request.Draining)
+				require.Equal(t, "old-uid-0", request.FastletPodUID)
+				return &fastletapi.SetDrainingResponse{DrainID: request.DrainID, FastletPodUID: request.FastletPodUID}
+			}
+
+			result, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			if tt.failAttempt > 0 {
+				require.ErrorIs(t, err, createErr)
+				require.Equal(t, ctrl.Result{}, result)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, ctrl.Result{RequeueAfter: drainRequeue}, result)
+			}
+			require.Equal(t, tt.wantEvents, events)
+			require.Len(t, h.pods(t), tt.wantPods)
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+			require.True(t, apiMeta.IsStatusConditionTrue(h.pool.Status.Conditions, apiv1alpha2.PoolConditionCapacityAvailable))
+			if tt.scaleUp && tt.failAttempt == 0 {
+				require.NotEqual(t, "old-template", h.pool.Status.FastletRevision)
+				require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, "old-0")))
+			} else {
+				require.Equal(t, "old-template", h.pool.Status.FastletRevision)
+			}
+		})
+	}
+}
+
+func TestReconcilePreservesStatusBeforePlannedDrain(t *testing.T) {
+	const fastlets = 4
+	writeErr := errors.New("cannot publish pool summary")
+	for _, tt := range []struct {
+		name         string
+		failSummary  bool
+		failDrain    bool
+		conflict     bool
+		wantRequests int
+	}{
+		{name: "publish before starting drain", wantRequests: 1},
+		{name: "drain failure leaves summary published", failDrain: true, wantRequests: 1},
+		{name: "summary failure stops drain", failSummary: true},
+		{name: "capacity conflict refreshes stabilization window", conflict: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := newPlannedUpgradeHarness(t, fastlets, fastlets, false)
+			h.pool.Spec.Capacity.PoolMin = fastlets
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			require.NoError(t, err)
+			h.markSurgeReady(t)
+			key := client.ObjectKeyFromObject(h.pool)
+			require.NoError(t, h.client.Get(ctx, key, h.pool))
+			h.pool.Status.FastletRevision = "old-template"
+			apiMeta.SetStatusCondition(&h.pool.Status.Conditions, metav1.Condition{
+				Type: apiv1alpha2.PoolConditionScaleDownCandidate, Status: metav1.ConditionTrue,
+				Reason: apiv1alpha2.ReasonExcessCapacity, LastTransitionTime: metav1.NewTime(h.now.Add(-2 * time.Minute)),
+			})
+			if tt.conflict {
+				apiMeta.RemoveStatusCondition(&h.pool.Status.Conditions, apiv1alpha2.PoolConditionCapacityAvailable)
+			}
+			require.NoError(t, h.client.Status().Update(ctx, h.pool))
+
+			newTransition := metav1.NewTime(h.now.Add(-20 * time.Second))
+			conflictInjected := false
+			h.reconciler.Client = interceptor.NewClient(h.reconciler.Client.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					status := obj.(*apiv1alpha2.SandboxPool).Status
+					if tt.conflict && !conflictInjected && apiMeta.IsStatusConditionTrue(status.Conditions, apiv1alpha2.PoolConditionCapacityAvailable) {
+						conflictInjected = true
+						var latest apiv1alpha2.SandboxPool
+						require.NoError(t, c.Get(ctx, key, &latest))
+						apiMeta.FindStatusCondition(latest.Status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate).LastTransitionTime = newTransition
+						require.NoError(t, c.Status().Update(ctx, &latest))
+						return apierrors.NewConflict(apiv1alpha2.GroupVersion.WithResource("sandboxpools").GroupResource(), key.Name, writeErr)
+					}
+					if tt.failSummary && status.FastletRevision != "old-template" {
+						return writeErr
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+			})
+			h.drainer.respond = func(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+				var persisted apiv1alpha2.SandboxPool
+				require.NoError(t, h.client.Get(ctx, key, &persisted))
+				require.NotEqual(t, "old-template", persisted.Status.FastletRevision)
+				require.Equal(t, int32(fastlets+1), persisted.Status.CurrentPods)
+				require.True(t, request.Draining)
+				require.Equal(t, placement.DrainReasonPlannedUpgrade, request.Reason)
+				if tt.failDrain {
+					return nil
+				}
+				return &fastletapi.SetDrainingResponse{Draining: true, DrainID: request.DrainID, FastletPodUID: request.FastletPodUID}
+			}
+
+			result, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			switch {
+			case tt.failSummary:
+				require.ErrorIs(t, err, writeErr)
+				require.Equal(t, ctrl.Result{}, result)
+			case tt.failDrain:
+				require.ErrorContains(t, err, "inconsistent drain state")
+				require.Equal(t, ctrl.Result{}, result)
+			case tt.conflict:
+				require.NoError(t, err)
+				require.True(t, conflictInjected)
+				require.Equal(t, ctrl.Result{RequeueAfter: 10 * time.Second}, result)
+			default:
+				require.NoError(t, err)
+				require.Equal(t, ctrl.Result{RequeueAfter: drainRequeue}, result)
+			}
+			require.Len(t, h.drainer.requests, tt.wantRequests)
+			require.NoError(t, h.client.Get(ctx, key, h.pool))
+			if tt.failSummary {
+				require.Equal(t, "old-template", h.pool.Status.FastletRevision)
+			} else {
+				require.NotEqual(t, "old-template", h.pool.Status.FastletRevision)
+			}
+			if tt.conflict {
+				condition := apiMeta.FindStatusCondition(h.pool.Status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate)
+				require.NotNil(t, condition)
+				require.True(t, condition.LastTransitionTime.Equal(&newTransition))
+			}
+		})
+	}
+}
+
+func TestReconcileUsesCrossPoolPressureForScalingAndStatus(t *testing.T) {
+	ctx := t.Context()
+	h := newPlannedUpgradeHarness(t, 1, 2, false)
+	pod := getFastletPod(t, h.client, "old-0")
+	pod.Spec.NodeName = "node-a"
+	require.NoError(t, h.client.Update(ctx, pod))
+
+	registry := placement.NewInMemoryRegistry()
+	open := resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, *h.now)
+	open.NodeName = pod.Spec.NodeName
+	seedControllerRegistry(t, registry, open)
+	pressured := resourceAwareControllerFastlet("other-fastlet", "other-uid", 0, fastletapi.AdmissionStateBlocked, *h.now)
+	pressured.PoolName = "other-pool"
+	pressured.NodeName = pod.Spec.NodeName
+	pressured.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeMemoryPressure
+	seedControllerRegistry(t, registry, pressured)
+	h.reconciler.Registry = registry
+
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	require.Len(t, h.pods(t), 2)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	require.NotNil(t, h.pool.Status.Fastlets)
+	require.Equal(t, int32(2), h.pool.Status.Fastlets.Desired)
+	require.NotNil(t, h.pool.Status.Resources)
+	require.True(t, h.pool.Status.Resources.Free.CPU.IsZero())
+	require.True(t, h.pool.Status.Resources.Free.Memory.IsZero())
 }
 
 func TestSandboxNeedsPlacementExcludesTerminalAndAssignedStates(t *testing.T) {
