@@ -255,10 +255,11 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 
 			_, err = fixture.WaitForReadyFastletPods(waitCtx, client.ObjectKeyFromObject(pool), 2)
 			requireNoError(t, err, "wait for Ready surge Fastlet")
-			var drainingOld corev1.Pod
-			var replacement corev1.Pod
+			var drainingOld, replacement corev1.Pod
+			drainAcknowledged := false
 			deadline := time.Now().Add(90 * time.Second)
 			for time.Now().Before(deadline) {
+				drainingOld, replacement = corev1.Pod{}, corev1.Pod{}
 				var pods corev1.PodList
 				requireNoError(t, k8sClient.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"fast-sandbox.io/pool": pool.Name}), "list upgrade Fastlets")
 				for index := range pods.Items {
@@ -273,7 +274,12 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 						replacement = pod
 					}
 				}
-				if drainingOld.Name != "" && replacement.Name != "" {
+				// The controller persists the drain intent before the Fastlet acknowledges it.
+				annotations := drainingOld.Annotations
+				drainID := annotations[placement.AnnotationDrainID]
+				drainAcknowledged = drainID != "" && annotations[placement.AnnotationDrainAckedID] == drainID &&
+					annotations[placement.AnnotationDrainAckedAt] != ""
+				if replacement.Name != "" && drainAcknowledged {
 					break
 				}
 				time.Sleep(250 * time.Millisecond)
@@ -284,7 +290,7 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 			if drainingOld.Name == "" {
 				t.Fatal("outdated loaded Fastlet was not durably drained after replacement became Ready")
 			}
-			if drainingOld.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade || drainingOld.Annotations[placement.AnnotationDrainAckedAt] == "" {
+			if drainingOld.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade || !drainAcknowledged {
 				t.Fatalf("planned upgrade drain metadata is incomplete: %#v", drainingOld.Annotations)
 			}
 
