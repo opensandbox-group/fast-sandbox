@@ -964,7 +964,7 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 		// selection retires its idle Fastlets before any healthy sibling,
 		// so lowering poolMax empties that node first.
 		fenced := r.fencedNodes()
-		for _, selection := range selectDrainTargets(available, count, nil, "", true, false, active, fenced) {
+		for _, selection := range selectDrainTargets(available, count, nil, "", false, false, active, fenced) {
 			if err := r.startDrain(ctx, selection.pod, selection.reason); err != nil {
 				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
 			}
@@ -1091,27 +1091,7 @@ func selectDrainTargets(
 		result = append(result, drainTarget{pod: pod, reason: reason})
 	}
 
-	// A cordoned (or memory-fenced) node is under maintenance: retire its idle
-	// Fastlets first so lowering poolMax empties that node before any healthy
-	// sibling. A Fastlet with running Sandboxes is skipped — placement never
-	// evicts a running Sandbox, and the drain would not become empty anyway.
-	fencedIdle := make([]*corev1.Pod, 0, len(available))
-	for _, pod := range available {
-		if pod.Spec.NodeName == "" {
-			continue
-		}
-		if _, fenced := fencedNodes[pod.Spec.NodeName]; !fenced {
-			continue
-		}
-		if active[podIdentity(pod)] != 0 {
-			continue
-		}
-		fencedIdle = append(fencedIdle, pod)
-	}
-	sort.Slice(fencedIdle, func(i, j int) bool { return fencedIdle[i].Name < fencedIdle[j].Name })
-	for _, pod := range fencedIdle {
-		appendTarget(pod, placement.DrainReasonScaleDown)
-	}
+	appendFencedIdleTargets(available, active, fencedNodes, appendTarget)
 
 	if currentTemplateReady {
 		upgrade := make([]*corev1.Pod, 0, len(available))
@@ -1157,6 +1137,35 @@ func selectDrainTargets(
 		appendTarget(pod, placement.DrainReasonScaleDown)
 	}
 	return result
+}
+
+// appendFencedIdleTargets retires the idle Fastlets of a cordoned (or
+// memory-fenced) node first, so lowering poolMax empties that node before any
+// healthy sibling. A Fastlet with running Sandboxes is skipped: placement
+// never evicts a running Sandbox, and its drain would not become empty anyway.
+func appendFencedIdleTargets(
+	available []*corev1.Pod,
+	active map[string]int,
+	fencedNodes map[string]struct{},
+	appendTarget func(*corev1.Pod, string),
+) {
+	fencedIdle := make([]*corev1.Pod, 0, len(available))
+	for _, pod := range available {
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		if _, fenced := fencedNodes[pod.Spec.NodeName]; !fenced {
+			continue
+		}
+		if active[podIdentity(pod)] != 0 {
+			continue
+		}
+		fencedIdle = append(fencedIdle, pod)
+	}
+	sort.Slice(fencedIdle, func(i, j int) bool { return fencedIdle[i].Name < fencedIdle[j].Name })
+	for _, pod := range fencedIdle {
+		appendTarget(pod, placement.DrainReasonScaleDown)
+	}
 }
 
 func (r *SandboxPoolReconciler) startDrain(ctx context.Context, pod *corev1.Pod, reason string) error {

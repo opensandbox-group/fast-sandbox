@@ -1077,6 +1077,39 @@ func TestResourceAwareScaleDownPrefersEmptyFastletOverPendingAssignment(t *testi
 		"prefer the empty Fastlet over one that already has a Sandbox assignment")
 }
 
+// TestResourceAwareScaleDownRetiresFencedNodeFirst is the resource-aware
+// planner half of #282: the drain batch retires an idle Fastlet on a fenced
+// (cordoned or host-pressured) node before a healthy sibling whose name would
+// otherwise sort first.
+func TestResourceAwareScaleDownRetiresFencedNodeFirst(t *testing.T) {
+	now := time.Date(2026, 10, 27, 9, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pool.Spec.MaxSandboxesPerPod = 4
+	pool.Spec.Capacity.BufferMin = 0
+	pool.Spec.Capacity.BufferMax = 0
+	healthy := fastletPod("fastlet-a", "uid-a", "10.0.0.1")
+	healthy.Spec.NodeName = "node-healthy"
+	fenced := fastletPod("fastlet-z", "uid-z", "10.0.0.2")
+	fenced.Spec.NodeName = "node-fenced"
+	pods := []corev1.Pod{*healthy, *fenced}
+	observed := make(map[string]placement.FastletInfo, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		info := resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, now)
+		info.Admission.Capacity = 4
+		info.ResourceReceivedAt = now
+		observed[podIdentity(pod)] = info
+	}
+	snapshot := resourcePoolSnapshotForTest(pool, pods, poolDemand{
+		observedAt: now, observedFastlets: observed,
+		blockedNodes: map[string]struct{}{"node-fenced": {}},
+	})
+	plan := snapshot.planCapacity(&SandboxPoolReconciler{}, nil)
+	require.Len(t, plan.drain, 1)
+	require.Equal(t, "fastlet-z/uid-z", podIdentity(plan.drain[0]),
+		"a fenced node is retired before the healthy sibling even though its name sorts last")
+}
+
 func TestResourceAwareDrainDoesNotFallbackPastExactCandidates(t *testing.T) {
 	pods := []*corev1.Pod{
 		fastletPod("fastlet-a", "uid-a", "10.0.0.1"),
