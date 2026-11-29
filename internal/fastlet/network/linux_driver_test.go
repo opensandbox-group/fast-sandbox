@@ -58,9 +58,76 @@ func TestLinuxNetNSDriverPrepareBuildsIsolatedNetwork(t *testing.T) {
 	require.Contains(t, joined, "iptables -t nat -A POSTROUTING")
 	require.Contains(t, joined, "ip netns exec fsb-test iptables -A OUTPUT -d 172.30.0.1/32 -j ACCEPT")
 	require.Contains(t, joined, "ip netns exec fsb-test iptables -A OUTPUT -d 172.30.0.0/24 -j REJECT")
-	// The shared bridge gets faster ARP re-resolution so stale neighbour
-	// entries recover in ~100 ms instead of seconds.
+	// The shared bridge disables multicast snooping and gets faster ARP
+	// re-resolution so stale neighbour entries recover in ~100 ms instead of seconds.
+	require.Contains(t, joined, "ip link set fsb0 type bridge mcast_snooping 0")
 	require.Contains(t, joined, "sysctl -w net.ipv4.neigh.fsb0.retrans_time_ms=100")
+}
+
+type recordingInputRunner struct {
+	recordingRunner
+	inputs []string
+}
+
+func (r *recordingInputRunner) RunInput(ctx context.Context, input []byte, command string, args ...string) ([]byte, error) {
+	r.mu.Lock()
+	r.inputs = append(r.inputs, string(input))
+	r.mu.Unlock()
+	return r.Run(ctx, command, args...)
+}
+
+func TestLinuxNetNSDriverPrepareBatchedSubprocesses(t *testing.T) {
+	root := t.TempDir()
+	resolver := filepath.Join(root, "resolv.conf")
+	require.NoError(t, os.WriteFile(resolver, []byte("nameserver 10.96.0.10\n"), 0o644))
+	runner := &recordingInputRunner{}
+	driver := NewLinuxNetNSDriver(LinuxDriverConfig{Runner: runner, ResolverPath: resolver})
+
+	makeSlot := func(id, ns, hostVeth, peerVeth, ip string) *Slot {
+		return &Slot{
+			ID: id, NetNSName: ns, NetNSPath: filepath.Join(root, "netns", ns),
+			HostNetNSPath: "/run/fast-sandbox/netns/" + ns, HostVeth: hostVeth, PeerVeth: peerVeth,
+			Bridge: "fsb0", Address: ip + "/24", IP: ip, Gateway: "172.30.0.1",
+			PrivateCIDR: "172.30.0.0/24", DNSPath: filepath.Join(root, "state", id+".resolv.conf"), MTU: 1450,
+		}
+	}
+	// First slot initializes the shared host bridge/egress once.
+	require.NoError(t, driver.Prepare(context.Background(), makeSlot("slot-1", "fsb-1", "fh1", "fp1", "172.30.0.2")))
+
+	// Second slot exercises steady-state batched Prepare: 4 subprocesses total.
+	runner.commands = nil
+	runner.inputs = nil
+	require.NoError(t, driver.Prepare(context.Background(), makeSlot("slot-2", "fsb-2", "fh2", "fp2", "172.30.0.3")))
+	require.Equal(t, []string{
+		"ip netns add fsb-2",
+		"ip -batch -",
+		"ip -n fsb-2 -batch -",
+		"ip netns exec fsb-2 iptables-restore --noflush",
+	}, runner.commands)
+	require.Len(t, runner.inputs, 3)
+	require.Equal(t,
+		"link add fh2 mtu 1450 type veth peer name fp2\n"+
+			"link set fh2 master fsb0\n"+
+			"link set fh2 up\n"+
+			"link set fp2 netns fsb-2\n",
+		runner.inputs[0],
+	)
+	require.Equal(t,
+		"link set lo up\n"+
+			"link set fp2 name eth0\n"+
+			"link set eth0 mtu 1450\n"+
+			"addr add 172.30.0.3/24 dev eth0\n"+
+			"link set eth0 up\n"+
+			"route add default via 172.30.0.1 dev eth0\n",
+		runner.inputs[1],
+	)
+	require.Equal(t,
+		"*filter\n"+
+			"-A OUTPUT -d 172.30.0.1/32 -j ACCEPT\n"+
+			"-A OUTPUT -d 172.30.0.0/24 -j REJECT\n"+
+			"COMMIT\n",
+		runner.inputs[2],
+	)
 }
 
 func TestLinuxNetNSDriverDestroyRemovesBridgeNeighbour(t *testing.T) {
@@ -212,13 +279,13 @@ func TestGuestVMNetNSDriverDestroyShortCircuitsMissingNetNS(t *testing.T) {
 	iptablesExecs := 0
 	netnsDeletes := 0
 	for _, cmd := range runner.commands {
-		if strings.Contains(cmd, "ip netns exec ns-missing iptables") {
+		if strings.Contains(cmd, "iptables") {
 			iptablesExecs++
 		}
 		if strings.Contains(cmd, "ip netns delete ns-missing") {
 			netnsDeletes++
 		}
 	}
-	require.Equal(t, 1, iptablesExecs, "must stop rule cleanup once netns is confirmed absent")
+	require.Zero(t, iptablesExecs, "Destroy must not invoke iptables; deleting the netns reclaims netfilter tables atomically")
 	require.Equal(t, 1, netnsDeletes, "must not retry deleting an absent netns")
 }
