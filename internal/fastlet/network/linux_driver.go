@@ -29,6 +29,10 @@ const (
 	execSubcommand = "exec"
 	// ipSetSubcommand is the `ip link set` device configuration subcommand.
 	ipSetSubcommand = "set"
+	// ipAddSubcommand is the `ip ... add` creation subcommand.
+	ipAddSubcommand = "add"
+	// ipMTUArg is the `ip link ... mtu` argument.
+	ipMTUArg = "mtu"
 	// eth0Name is the in-namespace name of the sandbox interface.
 	eth0Name = "eth0"
 )
@@ -197,11 +201,11 @@ func (d *LinuxNetNSDriver) prepareBaseNetwork(ctx context.Context, slot *Slot, e
 	if err := d.ensureHostNetwork(ctx, slot); err != nil {
 		return err
 	}
-	if _, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, "add", slot.NetNSName); err != nil {
+	if _, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, ipAddSubcommand, slot.NetNSName); err != nil {
 		return err
 	}
 	hostCommands := [][]string{
-		{linkSubcommand, "add", slot.HostVeth, "mtu", strconv.Itoa(slot.MTU), "type", "veth", "peer", "name", slot.PeerVeth},
+		{linkSubcommand, ipAddSubcommand, slot.HostVeth, ipMTUArg, strconv.Itoa(slot.MTU), "type", "veth", "peer", "name", slot.PeerVeth},
 		{linkSubcommand, ipSetSubcommand, slot.HostVeth, "master", slot.Bridge},
 		{linkSubcommand, ipSetSubcommand, slot.HostVeth, "up"},
 		{linkSubcommand, ipSetSubcommand, slot.PeerVeth, ipObjectNetns, slot.NetNSName},
@@ -213,10 +217,10 @@ func (d *LinuxNetNSDriver) prepareBaseNetwork(ctx context.Context, slot *Slot, e
 	nsCommands = append(nsCommands,
 		[]string{linkSubcommand, ipSetSubcommand, "lo", "up"},
 		[]string{linkSubcommand, ipSetSubcommand, slot.PeerVeth, "name", eth0Name},
-		[]string{linkSubcommand, ipSetSubcommand, eth0Name, "mtu", strconv.Itoa(slot.MTU)},
-		[]string{"addr", "add", slot.Address, netDevFlag, eth0Name},
+		[]string{linkSubcommand, ipSetSubcommand, eth0Name, ipMTUArg, strconv.Itoa(slot.MTU)},
+		[]string{"addr", ipAddSubcommand, slot.Address, netDevFlag, eth0Name},
 		[]string{linkSubcommand, ipSetSubcommand, eth0Name, "up"},
-		[]string{"route", "add", "default", "via", slot.Gateway, netDevFlag, eth0Name},
+		[]string{"route", ipAddSubcommand, "default", "via", slot.Gateway, netDevFlag, eth0Name},
 	)
 	nsCommands = append(nsCommands, extraNSCommands...)
 	return d.runIPBatch(ctx, slot.NetNSName, nsCommands)
@@ -337,10 +341,10 @@ func (d *LinuxNetNSDriver) ensureHostNetwork(ctx context.Context, slot *Slot) er
 
 func (d *LinuxNetNSDriver) ensureBridge(ctx context.Context, slot *Slot) error {
 	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, "show", netDevFlag, slot.Bridge); err != nil {
-		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, "add", slot.Bridge, "type", "bridge"); addErr != nil && !isAlreadyExistsNetworkError(addErr) {
+		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipAddSubcommand, slot.Bridge, "type", "bridge"); addErr != nil && !isAlreadyExistsNetworkError(addErr) {
 			return addErr
 		}
-		if _, addrErr := d.runner.Run(ctx, d.ipCommand, "addr", "add", gatewayPrefix(slot), netDevFlag, slot.Bridge); addrErr != nil && !isAlreadyExistsNetworkError(addrErr) {
+		if _, addrErr := d.runner.Run(ctx, d.ipCommand, "addr", ipAddSubcommand, gatewayPrefix(slot), netDevFlag, slot.Bridge); addrErr != nil && !isAlreadyExistsNetworkError(addrErr) {
 			return addrErr
 		}
 	}

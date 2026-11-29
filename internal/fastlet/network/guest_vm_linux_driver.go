@@ -77,9 +77,9 @@ func (d *GuestVMNetNSDriver) Prepare(ctx context.Context, slot *Slot) error {
 		}
 	}
 	extraNSCommands := [][]string{
-		{"tuntap", "add", netDevFlag, guestVMDefaultTapName, "mode", "tap"},
+		{"tuntap", ipAddSubcommand, netDevFlag, guestVMDefaultTapName, "mode", "tap"},
 		{linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "address", guestnetwork.GatewayMAC},
-		{linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "mtu", strconv.Itoa(slot.MTU)},
+		{linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, ipMTUArg, strconv.Itoa(slot.MTU)},
 		{linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "up"},
 	}
 	if prewarmBakedIP != "" {

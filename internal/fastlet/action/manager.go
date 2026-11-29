@@ -547,18 +547,17 @@ func (m *Manager) ValidateAPIVersion(version string) error {
 	return nil
 }
 
-func (m *Manager) probe(ctx context.Context) {
-	m.probeMu.Lock()
-	defer m.probeMu.Unlock()
-	type result struct {
-		handler apiv1alpha2.ActionHandler
-		status  actionapi.HandlerStatus
-		err     error
-	}
-	results := make([]result, 0, len(m.handlers))
+type handlerProbeResult struct {
+	handler apiv1alpha2.ActionHandler
+	status  actionapi.HandlerStatus
+	err     error
+}
+
+func (m *Manager) probeHandlers(ctx context.Context) []handlerProbeResult {
+	results := make([]handlerProbeResult, 0, len(m.handlers))
 	for _, handler := range m.handlers {
 		if handler.Exec != nil {
-			results = append(results, result{
+			results = append(results, handlerProbeResult{
 				handler: handler,
 				status:  actionapi.HandlerStatus{APIVersion: m.apiVersion, InstanceID: execLocalInstanceID, Ready: true, OwnerStatus: true},
 			})
@@ -568,17 +567,69 @@ func (m *Manager) probe(ctx context.Context) {
 		status, err := m.caller.Status(probeCtx, handler.TargetHTTPPort, m.apiVersion)
 		cancel()
 		if err == nil {
-			switch {
-			case status.APIVersion != m.apiVersion:
-				err = fmt.Errorf("Action Handler apiVersion %q does not match configured %q", status.APIVersion, m.apiVersion)
-			case !status.Ready:
-				err = errors.New("Action Handler is not ready")
-			case m.apiVersion == actionapi.APIVersionV2 && !status.OwnerStatus:
-				err = errors.New("Action Handler does not support owner-aware Actions v2")
-			}
+			err = m.validateHandlerStatus(status)
 		}
-		results = append(results, result{handler: handler, status: status, err: err})
+		results = append(results, handlerProbeResult{handler: handler, status: status, err: err})
 	}
+	return results
+}
+
+func (m *Manager) validateHandlerStatus(status actionapi.HandlerStatus) error {
+	switch {
+	case status.APIVersion != m.apiVersion:
+		return fmt.Errorf("Action Handler apiVersion %q does not match configured %q", status.APIVersion, m.apiVersion)
+	case !status.Ready:
+		return errors.New("Action Handler is not ready")
+	case m.apiVersion == actionapi.APIVersionV2 && !status.OwnerStatus:
+		return errors.New("Action Handler does not support owner-aware Actions v2")
+	default:
+		return nil
+	}
+}
+
+func (m *Manager) applyProbeResultsToState(ctx context.Context, state *sandboxState, results []handlerProbeResult, handlerRecovered map[string]bool) {
+	changed := false
+	recovered := false
+	state.mu.Lock()
+	for _, result := range results {
+		binding := state.bindings[result.handler.Name]
+		if binding == nil {
+			continue
+		}
+		switch {
+		case result.err != nil && binding.handlerInstanceID != "":
+			binding.handlerInstanceID = ""
+			binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
+			setBindingStatus(binding, apiv1alpha2.ActionFailed, fmt.Sprintf("Action Handler is unavailable: %v", result.err))
+			changed = true
+		case result.err == nil && binding.handlerInstanceID != "" && binding.handlerInstanceID != result.status.InstanceID:
+			binding.handlerInstanceID = ""
+			binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
+			setBindingStatus(binding, apiv1alpha2.ActionPending, "Action Handler restarted; SetBinding and reached Hooks will be replayed")
+			changed = true
+		}
+	}
+	for _, input := range state.desired {
+		if handlerRecovered[input.Handler] {
+			recovered = true
+			break
+		}
+	}
+	needsWork := m.stateNeedsConvergenceLocked(state)
+	uid := state.attachment.SandboxUID
+	state.mu.Unlock()
+	if changed && uid != "" {
+		m.notifyChanged(uid)
+	}
+	if needsWork {
+		m.scheduleRetry(ctx, state, changed || recovered)
+	}
+}
+
+func (m *Manager) probe(ctx context.Context) {
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+	results := m.probeHandlers(ctx)
 
 	m.mu.Lock()
 	ready, message := true, ""
@@ -604,42 +655,7 @@ func (m *Manager) probe(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, state := range states {
-		changed := false
-		recovered := false
-		state.mu.Lock()
-		for _, result := range results {
-			binding := state.bindings[result.handler.Name]
-			if binding == nil {
-				continue
-			}
-			switch {
-			case result.err != nil && binding.handlerInstanceID != "":
-				binding.handlerInstanceID = ""
-				binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
-				setBindingStatus(binding, apiv1alpha2.ActionFailed, fmt.Sprintf("Action Handler is unavailable: %v", result.err))
-				changed = true
-			case result.err == nil && binding.handlerInstanceID != "" && binding.handlerInstanceID != result.status.InstanceID:
-				binding.handlerInstanceID = ""
-				binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
-				setBindingStatus(binding, apiv1alpha2.ActionPending, "Action Handler restarted; SetBinding and reached Hooks will be replayed")
-				changed = true
-			}
-		}
-		for _, input := range state.desired {
-			if handlerRecovered[input.Handler] {
-				recovered = true
-				break
-			}
-		}
-		needsWork := m.stateNeedsConvergenceLocked(state)
-		uid := state.attachment.SandboxUID
-		state.mu.Unlock()
-		if changed && uid != "" {
-			m.notifyChanged(uid)
-		}
-		if needsWork {
-			m.scheduleRetry(ctx, state, changed || recovered)
-		}
+		m.applyProbeResultsToState(ctx, state, results, handlerRecovered)
 	}
 }
 
@@ -1416,7 +1432,7 @@ func retryBackoffDelay(attempt int, initial, maxWait time.Duration) time.Duratio
 	if half <= 0 {
 		return delay
 	}
-	jittered := delay - half + time.Duration(rand.Int64N(int64(2*half+1)))
+	jittered := delay - half + time.Duration(rand.Int64N(int64(2*half+1))) //nolint:gosec // backoff jitter does not require cryptographic randomness
 	if jittered > maxWait {
 		return maxWait
 	}
@@ -1443,38 +1459,63 @@ func (m *Manager) stateNeedsConvergenceLocked(state *sandboxState) bool {
 		return false
 	}
 	if state.attachment.IP == "" {
-		for _, input := range state.desired {
-			binding := state.bindings[input.Handler]
-			if binding == nil || binding.status.State != string(apiv1alpha2.ActionPending) || binding.status.Message != unattachedBindingMessage {
-				return true
-			}
-		}
-		return false
+		return unattachedBindingsNeedParkingLocked(state)
 	}
-	desiredByName := make(map[string]DesiredInput, len(state.desired))
+	if hasRemovedBindingsLocked(state) {
+		return true
+	}
+	if needsWork, stop := desiredBindingsNeedApplyLocked(state); stop {
+		return needsWork
+	}
+	if needsWork, stop := m.reachedHooksNeedApplyLocked(state); stop {
+		return needsWork
+	}
+	return m.bindingOrderOrReadinessNeedsWorkLocked(state)
+}
+
+func unattachedBindingsNeedParkingLocked(state *sandboxState) bool {
 	for _, input := range state.desired {
-		desiredByName[input.Handler] = input
+		binding := state.bindings[input.Handler]
+		if binding == nil || binding.status.State != string(apiv1alpha2.ActionPending) || binding.status.Message != unattachedBindingMessage {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRemovedBindingsLocked(state *sandboxState) bool {
+	desiredByName := make(map[string]struct{}, len(state.desired))
+	for _, input := range state.desired {
+		desiredByName[input.Handler] = struct{}{}
 	}
 	for _, name := range state.order {
 		if _, found := desiredByName[name]; !found {
 			return true
 		}
 	}
+	return false
+}
+
+func desiredBindingsNeedApplyLocked(state *sandboxState) (needsWork bool, stop bool) {
 	for _, input := range state.desired {
 		binding := state.bindings[input.Handler]
 		if binding == nil {
-			return true
+			return true, true
 		}
 		if binding.terminalFailed && binding.attachmentID == state.attachment.ID {
-			return false
+			return false, true
 		}
 		if binding.appliedGeneration != state.desiredGeneration ||
 			binding.digest != input.Digest ||
 			binding.attachmentID != state.attachment.ID ||
 			binding.handlerInstanceID == "" {
-			return true
+			return true, true
 		}
 	}
+	return false, false
+}
+
+func (m *Manager) reachedHooksNeedApplyLocked(state *sandboxState) (needsWork bool, stop bool) {
 	for _, checkpoint := range state.reachedHooks {
 		for _, input := range state.desired {
 			if !m.subscribes(input.Handler, checkpoint.Name) {
@@ -1482,16 +1523,20 @@ func (m *Manager) stateNeedsConvergenceLocked(state *sandboxState) bool {
 			}
 			binding := state.bindings[input.Handler]
 			if binding == nil {
-				return true
+				return true, true
 			}
 			if binding.terminalFailed && binding.attachmentID == state.attachment.ID {
-				return false
+				return false, true
 			}
 			if binding.appliedHooks[checkpoint.Name] < checkpoint.Sequence {
-				return true
+				return true, true
 			}
 		}
 	}
+	return false, false
+}
+
+func (m *Manager) bindingOrderOrReadinessNeedsWorkLocked(state *sandboxState) bool {
 	if len(state.order) != len(state.desired) {
 		return true
 	}
