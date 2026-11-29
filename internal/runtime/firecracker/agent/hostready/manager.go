@@ -188,3 +188,15 @@ func (m *Manager) Health() (bool, string) {
 	}
 	return report.Ready, report.Summary
 }
+
+// Cordoned reports the node's spec.unschedulable as last observed by the
+// node reconciler (see NodeReconciler.Cordoned). The second value is false
+// when the reconciler is disabled (checks-only mode) or has not read the
+// Node yet, so the health endpoint can report "unknown" instead of
+// "not cordoned".
+func (m *Manager) Cordoned() (bool, bool) {
+	if m.reconciler == nil {
+		return false, false
+	}
+	return m.reconciler.Cordoned()
+}

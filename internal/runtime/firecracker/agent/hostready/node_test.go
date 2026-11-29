@@ -3,6 +3,7 @@ package hostready
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -15,11 +16,15 @@ import (
 // (the strategic merge semantics the reconciler relies on).
 type fakeNodeClient struct {
 	node          *corev1.Node
+	getErr        error
 	labelPatches  [][]byte
 	statusPatches [][]byte
 }
 
 func (f *fakeNodeClient) GetNode(context.Context, string) (*corev1.Node, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
 	return f.node, nil
 }
 
@@ -92,6 +97,62 @@ func TestReconcilerLabelsAndConditionOnReady(t *testing.T) {
 	condition := nodeCondition(client.node, ConditionFirecrackerReady)
 	if condition == nil || condition.Status != corev1.ConditionTrue || condition.Reason != "HostReady" {
 		t.Fatalf("expected a True HostReady condition, got %+v", condition)
+	}
+}
+
+// TestReconcilerRecordsCordonObservation pins the #282 signal: the same
+// GetNode that converges the labels also records spec.unschedulable, and a
+// cordon neither removes the readiness labels nor churns the condition (a
+// cordon is a scheduling decision, not a host fault).
+func TestReconcilerRecordsCordonObservation(t *testing.T) {
+	client := &fakeNodeClient{node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}}
+	reconciler := NewNodeReconciler(client, "node-1")
+	if _, observed := reconciler.Cordoned(); observed {
+		t.Fatal("no pass has read the node yet")
+	}
+	if err := reconciler.Apply(context.Background(), readyReport(), "T2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if cordoned, observed := reconciler.Cordoned(); !observed || cordoned {
+		t.Fatalf("expected an observed, uncordoned node, got cordoned=%t observed=%t", cordoned, observed)
+	}
+
+	client.node.Spec.Unschedulable = true
+	if err := reconciler.Apply(context.Background(), readyReport(), "T2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if cordoned, observed := reconciler.Cordoned(); !observed || !cordoned {
+		t.Fatalf("expected an observed, cordoned node, got cordoned=%t observed=%t", cordoned, observed)
+	}
+	if len(client.labelPatches) != 1 || len(client.statusPatches) != 1 {
+		t.Fatalf("a cordon must not touch the readiness labels or condition, got %d/%d patches",
+			len(client.labelPatches), len(client.statusPatches))
+	}
+
+	client.node.Spec.Unschedulable = false
+	if err := reconciler.Apply(context.Background(), readyReport(), "T2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if cordoned, _ := reconciler.Cordoned(); cordoned {
+		t.Fatal("an uncordoned node must clear the observation on the next pass")
+	}
+}
+
+// TestReconcilerKeepsCordonOnReadError keeps the fence from flapping when the
+// Node read fails: the agent cannot tell "uncordoned" from "cannot read".
+func TestReconcilerKeepsCordonOnReadError(t *testing.T) {
+	client := &fakeNodeClient{node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}}
+	reconciler := NewNodeReconciler(client, "node-1")
+	client.node.Spec.Unschedulable = true
+	if err := reconciler.Apply(context.Background(), readyReport(), "T2", ""); err != nil {
+		t.Fatal(err)
+	}
+	client.getErr = errors.New("node API unavailable")
+	if err := reconciler.Apply(context.Background(), readyReport(), "T2", ""); err == nil {
+		t.Fatal("expected the read error to surface")
+	}
+	if cordoned, observed := reconciler.Cordoned(); !observed || !cordoned {
+		t.Fatalf("a failed read must keep the last observation, got cordoned=%t observed=%t", cordoned, observed)
 	}
 }
 

@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
 
 // fakeAgentClient is a scriptable AgentClient for wiring tests.
@@ -21,6 +23,7 @@ type fakeAgentClient struct {
 	unpinReqs    []string
 	releases     []string
 	healthErr    error
+	hostHealth   agentprotocol.HealthResponse
 	digest       string
 	publishes    []string
 	publishKinds []string
@@ -88,6 +91,13 @@ func (f *fakeAgentClient) Health(context.Context) error {
 	return f.healthErr
 }
 
+func (f *fakeAgentClient) HostHealth(context.Context) (agentprotocol.HealthResponse, error) {
+	if f.healthErr != nil {
+		return agentprotocol.HealthResponse{}, f.healthErr
+	}
+	return f.hostHealth, nil
+}
+
 func (f *fakeAgentClient) snapshot() (pins, unpins, releases []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -99,6 +109,51 @@ func (f *driverFixture) installAgent(agent *fakeAgentClient) {
 	f.driver.newAgentClient = func(string) (AgentClient, error) { return agent, nil }
 	f.driver.agentSocket = "/run/fast-sandbox/firecracker/runtime.sock"
 	f.driver.podUID = "pod-1"
+}
+
+// TestNodeCordonProbeLocalModeIsNil pins the no-agent path: a Fastlet without
+// a runtime-agent keeps its historical admission behaviour.
+func TestNodeCordonProbeLocalModeIsNil(t *testing.T) {
+	fixture := newDriverFixture(t)
+	require.Nil(t, fixture.driver.NodeCordonProbe())
+}
+
+// TestNodeCordonProbeReadsTheAgentHostHealth is the Fastlet side of the #282
+// signal chain: cordoned/observed come straight from the agent health
+// endpoint, and an unobserved node (agent without the reconciler) reports
+// observed=false rather than "uncordoned".
+func TestNodeCordonProbeReadsTheAgentHostHealth(t *testing.T) {
+	fixture := newDriverFixture(t)
+	cordoned := true
+	agent := &fakeAgentClient{hostHealth: agentprotocol.HealthResponse{OK: true, HostUnschedulable: &cordoned}}
+	fixture.installAgent(agent)
+
+	probe := fixture.driver.NodeCordonProbe()
+	require.NotNil(t, probe)
+	gotCordoned, observed := probe()
+	require.True(t, observed)
+	require.True(t, gotCordoned)
+
+	// A fresh fixture: the driver caches the lazily built client.
+	unobservedFixture := newDriverFixture(t)
+	unobservedFixture.installAgent(&fakeAgentClient{hostHealth: agentprotocol.HealthResponse{OK: true}})
+	gotCordoned, observed = unobservedFixture.driver.NodeCordonProbe()()
+	require.False(t, observed, "an agent without the node reconciler reports no observation")
+	require.False(t, gotCordoned)
+}
+
+// TestNodeCordonProbeSurvivesAnUnreachableAgent keeps a dead agent from
+// fencing or wedging the node: the probe degrades to "not observed".
+func TestNodeCordonProbeSurvivesAnUnreachableAgent(t *testing.T) {
+	fixture := newDriverFixture(t)
+	agent := &fakeAgentClient{healthErr: errors.New("agent down")}
+	fixture.installAgent(agent)
+
+	probe := fixture.driver.NodeCordonProbe()
+	require.NotNil(t, probe)
+	cordoned, observed := probe()
+	require.False(t, cordoned)
+	require.False(t, observed)
 }
 
 func TestPullImageProxiesToPinImage(t *testing.T) {

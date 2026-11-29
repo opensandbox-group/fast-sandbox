@@ -1018,7 +1018,8 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo // 
 				}
 			}
 		}
-		selections := selectDrainTargets(available, count, preferredScaleDown, desiredPodHash, currentTemplateReady, resourceAware, active)
+		fencedNodes := r.fencedNodes()
+		selections := selectDrainTargets(available, count, preferredScaleDown, desiredPodHash, currentTemplateReady, resourceAware, active, fencedNodes)
 		for _, selection := range selections {
 			if err := r.startDrain(ctx, selection.pod, selection.reason); err != nil {
 				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
@@ -1111,6 +1112,18 @@ type drainTarget struct {
 	reason string
 }
 
+// fencedNodes returns the nodes whose Fastlets report a node-wide admission
+// fence (host memory pressure or a cordon). A fenced node cannot take new
+// Sandboxes, so it is the first node to retire when the Pool shrinks.
+func (r *SandboxPoolReconciler) fencedNodes() map[string]struct{} {
+	if r.Registry == nil {
+		return nil
+	}
+	return placement.FreshHostMemoryPressureNodes(
+		r.Registry.GetAllFastlets(), r.now(), placement.DefaultObservationStaleAfter,
+	)
+}
+
 func selectDrainTargets(
 	available []*corev1.Pod,
 	count int,
@@ -1119,6 +1132,7 @@ func selectDrainTargets(
 	currentTemplateReady bool,
 	resourceAware bool,
 	active map[string]int,
+	fencedNodes map[string]struct{},
 ) []drainTarget {
 	if count <= 0 {
 		return nil
@@ -1135,6 +1149,28 @@ func selectDrainTargets(
 		}
 		selected[identity] = struct{}{}
 		result = append(result, drainTarget{pod: pod, reason: reason})
+	}
+
+	// A cordoned (or memory-fenced) node is under maintenance: retire its idle
+	// Fastlets first so lowering poolMax empties that node before any healthy
+	// sibling. A Fastlet with running Sandboxes is skipped — placement never
+	// evicts a running Sandbox, and the drain would not become empty anyway.
+	fencedIdle := make([]*corev1.Pod, 0, len(available))
+	for _, pod := range available {
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		if _, fenced := fencedNodes[pod.Spec.NodeName]; !fenced {
+			continue
+		}
+		if active[podIdentity(pod)] != 0 {
+			continue
+		}
+		fencedIdle = append(fencedIdle, pod)
+	}
+	sort.Slice(fencedIdle, func(i, j int) bool { return fencedIdle[i].Name < fencedIdle[j].Name })
+	for _, pod := range fencedIdle {
+		appendTarget(pod, placement.DrainReasonScaleDown)
 	}
 
 	if currentTemplateReady {

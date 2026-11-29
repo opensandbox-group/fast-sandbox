@@ -114,9 +114,16 @@ func main() {
 	// The agent's deployment carrier is a deployment decision, so the env is
 	// only injected by the deployer via the pool fastletTemplate, never by
 	// the control plane.
+	var nodeCordon func() (bool, bool)
 	if configurable, ok := rt.(agentClientConfigurable); ok {
 		configurable.SetFastletPodUID(podUID)
 		configurable.SetAgentSocket(getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""))
+	}
+	// The same agent is the Fastlet's only view of the Node: it reports the
+	// cordon (spec.unschedulable) that fences admission on a node under
+	// maintenance. Nil in local mode, which keeps admission unchanged.
+	if provider, ok := rt.(nodeCordonProbeProvider); ok {
+		nodeCordon = provider.NodeCordonProbe()
 	}
 	// The driver-invoked egress state transfers (OSEP-0022 vault, plus the
 	// recorded network policy): checkpoints stage the subject's vault and
@@ -176,7 +183,7 @@ func main() {
 	defer sandboxManager.Close()
 	if resourceAdmission != nil && resourceAdmission.MemoryAdmission {
 		if err := startResourceAdmissionObserver(ctx, sandboxManager, resourceAdmission, podUID,
-			runtimeProfile.Driver == runtimecatalog.DriverKindContainerd, runtimeCgroups); err != nil {
+			runtimeProfile.Driver == runtimecatalog.DriverKindContainerd, runtimeCgroups, nodeCordon); err != nil {
 			klog.ErrorS(err, "Resource admission telemetry is unavailable; admission remains UNKNOWN")
 		}
 	}
@@ -328,6 +335,7 @@ func startResourceAdmissionObserver(
 	podUID string,
 	aggregatePodCgroup bool,
 	runtimeCgroups *podcgroup.RuntimeManager,
+	nodeCordon func() (bool, bool),
 ) error {
 	if manager == nil || settings == nil {
 		return errors.New("resource admission manager and settings are required")
@@ -363,6 +371,10 @@ func startResourceAdmissionObserver(
 	if err != nil {
 		return err
 	}
+	// A cordoned node fences admission through the same resource-admission
+	// state the memory verdict uses, so the heartbeat and Create responses
+	// carry NODE_UNSCHEDULABLE without a new channel.
+	reader = fastletresourceadmission.WithNodeFence(reader, nodeCordon)
 	observer, err := fastletresourceadmission.NewObserver(reader, manager, config)
 	if err != nil {
 		return err
@@ -535,6 +547,13 @@ type nodeCleanupConfigurable interface {
 type agentClientConfigurable interface {
 	SetFastletPodUID(podUID string)
 	SetAgentSocket(socketPath string)
+}
+
+// nodeCordonProbeProvider is the optional driver capability exposing the
+// node's cordon state as observed by the runtime-agent. Driven by the same
+// socket as agentClientConfigurable; absent (nil probe) in local mode.
+type nodeCordonProbeProvider interface {
+	NodeCordonProbe() func() (cordoned, observed bool)
 }
 
 // stateMoverConfigurable is the optional driver capability for the
