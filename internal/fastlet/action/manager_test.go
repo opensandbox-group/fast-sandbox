@@ -641,3 +641,272 @@ func TestActionsV2AbsentOwnerNeedsDurableRemoveBeforeCleanup(t *testing.T) {
 	require.Equal(t, actionapi.OperationRemoveBinding, requests[0].request.Operation)
 	require.Equal(t, "legacy", requests[0].request.Mode)
 }
+
+func TestHTTPCallerConfiguresLoopbackConnectionPool(t *testing.T) {
+	caller := NewHTTPCaller()
+	transport, ok := caller.client.Transport.(*http.Transport)
+	require.True(t, ok, "HTTPCaller should configure an explicit *http.Transport")
+	require.Equal(t, defaultMaxIdleConnsPerHost, transport.MaxIdleConnsPerHost)
+	require.Equal(t, defaultMaxIdleConns, transport.MaxIdleConns)
+	require.NotSame(t, http.DefaultTransport, transport, "HTTPCaller must not mutate http.DefaultTransport")
+}
+
+func TestProbeSkipsAlreadyConvergedSandboxes(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{
+		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady),
+	}, caller)
+	_, _, err := manager.Reconcile(context.Background(), attachment("a"), 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	require.NoError(t, manager.ReachHook(context.Background(), "a", attachment("a"), actionapi.LifecycleHookRuntimeReady, 1))
+	before := len(caller.snapshot())
+
+	// Hold state.op directly: if probe() tried to spawn a retry goroutine for
+	// an already-converged sandbox, retryInFlight would become true.
+	state := manager.getState("a")
+	require.NotNil(t, state)
+	require.True(t, state.lockOperations(context.Background()))
+	defer state.unlockOperations()
+
+	for range 5 {
+		manager.probe(context.Background())
+	}
+	state.mu.RLock()
+	inFlight := state.retryInFlight
+	state.mu.RUnlock()
+	require.False(t, inFlight, "probe must skip already-converged sandboxes without launching retry goroutines")
+	require.Len(t, caller.snapshot(), before)
+}
+
+type slowTrackingCaller struct {
+	mu           sync.Mutex
+	inFlight     int
+	maxInFlight  int
+	invocations  int
+	remaining    []time.Duration
+	entered      chan struct{}
+	release      chan struct{}
+	failAttempts int
+}
+
+func (*slowTrackingCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
+	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: "handler-1", OwnerStatus: apiVersion == actionapi.APIVersionV2}, nil
+}
+
+func (c *slowTrackingCaller) Invoke(ctx context.Context, _ int32, _ actionapi.Request) error {
+	deadline, hasDeadline := ctx.Deadline()
+	c.mu.Lock()
+	c.invocations++
+	c.inFlight++
+	if c.inFlight > c.maxInFlight {
+		c.maxInFlight = c.inFlight
+	}
+	if hasDeadline {
+		c.remaining = append(c.remaining, time.Until(deadline))
+	}
+	fail := c.failAttempts > 0
+	if fail {
+		c.failAttempts--
+	}
+	release := c.release
+	c.mu.Unlock()
+
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+
+	c.mu.Lock()
+	c.inFlight--
+	c.mu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if fail {
+		return errors.New("slow egress timeout")
+	}
+	return nil
+}
+
+func (*slowTrackingCaller) Relay(context.Context, int32, string, actionapi.Owner, string, string, []byte) (int, []byte, error) {
+	return http.StatusOK, nil, nil
+}
+
+func TestProbeDeduplicatesSlowInFlightRetriesAndDefersAttemptDeadline(t *testing.T) {
+	caller := &slowTrackingCaller{
+		entered: make(chan struct{}, 8),
+		release: make(chan struct{}),
+	}
+	manager, err := NewManager([]apiv1alpha2.ActionHandler{handler("egress", 18080)}, caller)
+	require.NoError(t, err)
+	manager.probe(context.Background())
+
+	require.NoError(t, manager.RegisterDesired(attachment("a"), 1, []DesiredInput{input("egress", "v1")}))
+	select {
+	case <-caller.entered:
+	case <-time.After(time.Second):
+		t.Fatal("initial SetBinding did not start")
+	}
+
+	// Repeated 1s probe ticks while egress is slow must NOT pile up extra
+	// retry goroutines or queue doomed invocations behind state.op.
+	for range 5 {
+		manager.probe(context.Background())
+	}
+
+	close(caller.release)
+	require.Eventually(t, func() bool {
+		statuses, applied := manager.Statuses("a")
+		return len(statuses) == 1 && statuses[0].State == string(apiv1alpha2.ActionReady) && applied == 1
+	}, time.Second, 10*time.Millisecond)
+
+	caller.mu.Lock()
+	invocations := caller.invocations
+	maxInFlight := caller.maxInFlight
+	caller.mu.Unlock()
+	require.Equal(t, 1, invocations, "slow in-flight retry must not be duplicated by repeated probe ticks")
+	require.Equal(t, 1, maxInFlight)
+
+	// Verify attempt timeout starts AFTER acquiring state.op: hold state.op for
+	// 150ms while a retry waits, then release and verify the Invoke ctx gets a
+	// fresh full attempt timeout (well above 4s).
+	state := manager.getState("a")
+	require.NotNil(t, state)
+	require.True(t, state.lockOperations(context.Background()))
+	caller.mu.Lock()
+	caller.release = nil
+	caller.remaining = nil
+	caller.mu.Unlock()
+	require.NoError(t, manager.RegisterDesired(attachment("a"), 2, []DesiredInput{input("egress", "v2")}))
+	time.Sleep(150 * time.Millisecond)
+	state.unlockOperations()
+
+	require.Eventually(t, func() bool {
+		statuses, applied := manager.Statuses("a")
+		return len(statuses) == 1 && statuses[0].State == string(apiv1alpha2.ActionReady) && applied == 2
+	}, time.Second, 10*time.Millisecond)
+
+	caller.mu.Lock()
+	require.Len(t, caller.remaining, 1)
+	require.Greater(t, caller.remaining[0], defaultTimeout-500*time.Millisecond,
+		"attempt timeout must start after acquiring state.op, not before waiting")
+	caller.mu.Unlock()
+}
+
+func TestProbeRetryExponentialBackoffAndImmediateResetOnRecovery(t *testing.T) {
+	caller := &fakeCaller{
+		instanceID: "handler-1",
+		fail:       map[actionapi.Operation]int{actionapi.OperationSetBinding: 100},
+	}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{handler("egress", 18080)}, caller)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	currentNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	manager.now = currentNow
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	require.NoError(t, manager.RegisterDesired(attachment("a"), 1, []DesiredInput{input("egress", "v1")}))
+	state := manager.getState("a")
+	require.NotNil(t, state)
+	waitRetryIdle := func(wantAttempts int) time.Time {
+		t.Helper()
+		var nextRetry time.Time
+		require.Eventually(t, func() bool {
+			state.mu.RLock()
+			defer state.mu.RUnlock()
+			nextRetry = state.nextRetryAt
+			return !state.retryInFlight && state.retryAttempt == wantAttempts && !nextRetry.IsZero()
+		}, time.Second, 5*time.Millisecond)
+		return nextRetry
+	}
+
+	// Attempt 1 fails -> backoff in [250ms*0.75, 250ms*1.25].
+	next1 := waitRetryIdle(1)
+	delay1 := next1.Sub(currentNow())
+	require.GreaterOrEqual(t, delay1, 180*time.Millisecond)
+	require.LessOrEqual(t, delay1, 320*time.Millisecond)
+
+	// Probing before nextRetryAt must NOT trigger another invocation.
+	beforeCount := len(caller.snapshot())
+	manager.probe(context.Background())
+	require.Len(t, caller.snapshot(), beforeCount)
+
+	// Advance past backoff across attempts 2..6 to verify exponential growth up
+	// to defaultRetryMaxBackoff (5s).
+	expectedBase := []time.Duration{
+		500 * time.Millisecond,
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		5 * time.Second,
+	}
+	prevNext := next1
+	for i, base := range expectedBase {
+		attempt := i + 2
+		advance(prevNext.Sub(currentNow()) + time.Millisecond)
+		manager.probe(context.Background())
+		nextAt := waitRetryIdle(attempt)
+		delay := nextAt.Sub(currentNow())
+		minExpected := base - base/4
+		maxExpected := min(base+base/4, defaultRetryMaxBackoff)
+		require.GreaterOrEqual(t, delay, minExpected, "attempt %d delay too small", attempt)
+		require.LessOrEqual(t, delay, maxExpected, "attempt %d delay too large", attempt)
+		prevNext = nextAt
+	}
+
+	// When the handler recovers/restarts, backoff is cleared immediately without
+	// waiting for the 5s window.
+	caller.mu.Lock()
+	caller.fail[actionapi.OperationSetBinding] = 0
+	caller.instanceID = "handler-2"
+	caller.mu.Unlock()
+	manager.probe(context.Background())
+	require.Eventually(t, func() bool {
+		statuses, applied := manager.Statuses("a")
+		return len(statuses) == 1 && statuses[0].State == string(apiv1alpha2.ActionReady) && applied == 1
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestRetryStateStopsCleanlyWhenManagerContextCanceled(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
+	manager, err := NewManager([]apiv1alpha2.ActionHandler{handler("egress", 18080)}, caller)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	manager.Start(ctx)
+	require.Eventually(t, manager.Ready, time.Second, 10*time.Millisecond)
+
+	// Create state and hold state.op so the retry goroutine blocks waiting for it.
+	state, err := manager.getOrCreateState(attachment("a"))
+	require.NoError(t, err)
+	require.True(t, state.lockOperations(context.Background()))
+
+	require.NoError(t, manager.RegisterDesired(attachment("a"), 1, []DesiredInput{input("egress", "v1")}))
+	state.mu.RLock()
+	require.True(t, state.retryInFlight)
+	state.mu.RUnlock()
+
+	// Cancel Start(ctx): waiting retryState must exit cleanly and clear retryInFlight.
+	cancel()
+	require.Eventually(t, func() bool {
+		state.mu.RLock()
+		defer state.mu.RUnlock()
+		return !state.retryInFlight
+	}, time.Second, 5*time.Millisecond)
+	state.unlockOperations()
+	require.Empty(t, caller.snapshot())
+}
