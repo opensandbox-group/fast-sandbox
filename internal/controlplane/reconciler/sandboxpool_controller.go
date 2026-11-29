@@ -179,7 +179,7 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if !ok {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	pods, err := r.listAndRetireFastlets(ctx, &pool)
+	fastlets, err := r.listAndRetireFastlets(ctx, &pool)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -191,11 +191,11 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	runtimeCondition, readyPods := r.runtimeCapabilityCondition(&pool, pods)
+	runtimeCondition, readyPods := r.runtimeCapabilityCondition(&pool, fastlets.active)
 	if err := r.updatePoolCondition(ctx, &pool, runtimeCondition); err != nil {
 		return ctrl.Result{}, err
 	}
-	demand, err := r.observePoolDemand(ctx, &pool, pods)
+	demand, err := r.observePoolDemand(ctx, &pool, fastlets.active)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -206,24 +206,45 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	capacity := r.planPoolCapacity(&pool, pods, prerequisites.resources.CommitmentCapacity, demand)
-	if err := r.updatePoolCondition(ctx, &pool, capacity.condition); err != nil {
+	return r.reconcilePoolPods(ctx, &pool, fastlets, desiredPod, prerequisites, demand, readyPods)
+}
+
+func (r *SandboxPoolReconciler) reconcilePoolPods(
+	ctx context.Context, pool *apiv1alpha2.SandboxPool, fastlets poolFastletPods, desiredPod *corev1.Pod,
+	prerequisites poolPrerequisites, demand poolDemand, readyPods int32,
+) (ctrl.Result, error) {
+	logger := klog.FromContext(ctx)
+	generation := pool.Generation
+	pods := fastlets.active
+	desiredPodHash := desiredPod.Annotations[placement.AnnotationPodTemplateHash]
+	capacity := r.planPoolCapacity(pool, pods, prerequisites.resources.CommitmentCapacity, demand)
+	if err := r.updatePoolCondition(ctx, pool, capacity.condition); err != nil {
 		return ctrl.Result{}, err
 	}
-	currentCount := int32(len(pods))
-	// Measure surge against the capped target, before stabilization can raise
-	// it to the current count and let each surge Pod justify the next.
-	upgradeTarget := capacity.cappedTarget
-	desiredPods := upgradeTarget
+	if pool.Generation != generation {
+		return ctrl.Result{RequeueAfter: drainRequeue}, nil
+	}
+	upgrade := r.planPoolUpgrade(pool, pods, desiredPodHash, capacity.cappedTarget, prerequisites.resources.CommitmentCapacity, demand, fastlets.upgradeDraining)
+	ordinaryDrains := ordinaryScaleDownDrains(pods, pool.Status.FastletRevision)
+	activePods := int32(len(pods) - countDrainingPods(pods))
+	desiredPods := capacity.cappedTarget
+	if upgrade.replacement != nil || upgrade.waiting {
+		// One replacement and its old Pod represent a single steady-state replica.
+		activePods--
+		desiredPods = min(desiredPods, activePods)
+	}
 	var scaleDownCandidate *metav1.Condition
 	if demand.resourceAwareScaling {
-		// Persisted drains are committed removals. Stabilize only further shrink.
-		baseline := currentCount - capacity.resourcePlan.activeDrains
-		desiredPods, scaleDownCandidate = r.stabilizeResourceAwareScaleDown(&pool, baseline, desiredPods)
+		desiredPods, scaleDownCandidate = r.stabilizeResourceAwareScaleDown(pool, activePods, desiredPods)
 	}
 
-	desiredPodHash := desiredPod.Annotations[placement.AnnotationPodTemplateHash]
-	if diff := desiredPods - currentCount; diff > 0 {
+	deficit := max(0, int(desiredPods-activePods))
+	cancel := ordinaryDrains[:min(len(ordinaryDrains), deficit)]
+	diff := deficit - len(cancel)
+	if poolMax := pool.Spec.Capacity.PoolMax; fastlets.upgradeDraining && poolMax > 0 {
+		diff = min(diff, max(0, int(poolMax)+maxPlannedUpgradeSurge-fastlets.listedCount))
+	}
+	if diff > 0 {
 		logger.Info("scaling up fastlet pool", "diff", diff)
 		for range diff {
 			if err := r.Create(ctx, desiredPod.DeepCopy()); err != nil {
@@ -232,26 +253,43 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			}
 		}
 	}
-	if needsPlannedUpgradeSurge(pods, upgradeTarget, desiredPodHash) {
+	if upgrade.createSurge && deficit == 0 {
 		logger.Info("creating Fastlet surge Pod before planned upgrade drain",
-			"upgradeTarget", upgradeTarget, "desiredPods", desiredPods, "templateHash", desiredPodHash)
-		if err := r.Create(ctx, desiredPod.DeepCopy()); err != nil {
+			"upgradeTarget", capacity.cappedTarget, "desiredPods", desiredPods, "templateHash", desiredPodHash)
+		surge := desiredPod.DeepCopy()
+		if err := r.Create(ctx, surge); err != nil {
+			return ctrl.Result{}, err
+		}
+		pods = append(pods, *surge)
+	}
+
+	servingRevision := pool.Status.FastletRevision
+	if upgrade.publishRevision {
+		servingRevision = desiredPodHash
+	}
+	observation := r.buildPoolObservation(pool, pods, prerequisites, demand, poolObservationInputs{
+		desiredPods:        desiredPods,
+		readyPods:          readyPods,
+		fastletRevision:    servingRevision,
+		scaleDownCandidate: scaleDownCandidate,
+	})
+	if err := r.updatePoolStatus(ctx, pool, func(current *apiv1alpha2.SandboxPool) bool {
+		return current.Generation == generation && observation.apply(current)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	if pool.Generation != generation || upgrade.createSurge && deficit == 0 {
+		return ctrl.Result{RequeueAfter: drainRequeue}, nil
+	}
+	if upgrade.replacement != nil {
+		logger.Info("starting planned Fastlet upgrade drain", "pod", upgrade.replacement.Name, "templateHash", desiredPodHash)
+		if err := r.startDrain(ctx, upgrade.replacement, placement.DrainReasonPlannedUpgrade); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: drainRequeue}, nil
 	}
-
-	observation := r.buildPoolObservation(&pool, pods, prerequisites, demand, poolObservationInputs{
-		desiredPods:        desiredPods,
-		readyPods:          readyPods,
-		fastletRevision:    desiredPodHash,
-		scaleDownCandidate: scaleDownCandidate,
-	})
-	if err := r.updatePoolStatus(ctx, &pool, observation.apply); err != nil {
-		return ctrl.Result{}, err
-	}
 	if result, handled, err := r.reconcileDraining(
-		ctx, &pool, pods, demand.sandboxes, desiredPods, desiredPodHash,
+		ctx, pool, pods, demand.sandboxes, desiredPods, cancel, upgrade.waiting,
 		demand.resourceAwareScaling, capacity.resourcePlan.drainCandidates, demand.observedFastlets,
 	); err != nil {
 		return ctrl.Result{}, err
@@ -343,12 +381,23 @@ func (r *SandboxPoolReconciler) recordBlockedCondition(ctx context.Context, pool
 	}
 }
 
-func (r *SandboxPoolReconciler) listAndRetireFastlets(ctx context.Context, pool *apiv1alpha2.SandboxPool) ([]corev1.Pod, error) {
+type poolFastletPods struct {
+	active          []corev1.Pod
+	listedCount     int
+	upgradeDraining bool
+}
+
+func (r *SandboxPoolReconciler) listAndRetireFastlets(ctx context.Context, pool *apiv1alpha2.SandboxPool) (poolFastletPods, error) {
 	var childPods corev1.PodList
 	if err := r.durableReader().List(ctx, &childPods, client.InNamespace(pool.Namespace), client.MatchingLabels(poolLabels(pool.Name))); err != nil {
-		return nil, err
+		return poolFastletPods{}, err
 	}
-	return r.removeRetiredFastlets(ctx, pool, childPods.Items)
+	upgradeDraining := slices.ContainsFunc(childPods.Items, func(pod corev1.Pod) bool {
+		return metav1.IsControlledBy(&pod, pool) && placement.PodDrainRequested(&pod) &&
+			pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade
+	})
+	active, err := r.removeRetiredFastlets(ctx, pool, childPods.Items)
+	return poolFastletPods{active: active, listedCount: len(childPods.Items), upgradeDraining: upgradeDraining}, err
 }
 
 func (r *SandboxPoolReconciler) ensureFastletDependencies(
@@ -446,7 +495,7 @@ func (r *SandboxPoolReconciler) planPoolCapacity(
 		desiredPods = (totalNeededSlots + maxPerPod - 1) / maxPerPod
 	}
 
-	currentCount := int32(len(pods))
+	currentCount := int32(len(pods) - countDrainingPods(pods))
 	desiredPods = max(desiredPods, pool.Spec.Capacity.PoolMin)
 	requestedDesiredPods := desiredPods
 	poolMax := pool.Spec.Capacity.PoolMax
@@ -660,7 +709,7 @@ func (r *SandboxPoolReconciler) planResourceAwareScaleWithDemand(
 		return plan
 	}
 	demand := placement.ResourceDemand{CPU: requests.CPU, Memory: requests.Memory}
-	view := r.observeResourceAwareCapacity(pool, pods, sandboxes, commitmentCapacity, observed, blockedNodes, now, demand, nominal)
+	view := r.observeResourceAwareCapacity(pool, pods, sandboxes, commitmentCapacity, observed, blockedNodes, now, demand, nominal, pool.Status.FastletRevision)
 	plan.activeDrains = view.activeDrains
 	plan.activeScaleDownDrains = view.activeScaleDownDrains
 	availableFree := view.freeSlots
@@ -677,10 +726,7 @@ func (r *SandboxPoolReconciler) planResourceAwareScaleWithDemand(
 		return plan
 	}
 	if podsNeeded > 0 {
-		// Canceling an in-progress resource scale-down can recover at most
-		// one nominal Fastlet per drain. Create only the remaining Pods.
-		podsNeeded -= min(podsNeeded, plan.activeScaleDownDrains)
-		plan.desiredPods = current + podsNeeded
+		plan.desiredPods += podsNeeded
 		return plan
 	}
 	if pendingSandboxes > 0 {
@@ -715,6 +761,7 @@ func (r *SandboxPoolReconciler) observeResourceAwareCapacity(
 	now time.Time,
 	demand placement.ResourceDemand,
 	nominal int32,
+	servingRevision string,
 ) resourceAwareCapacityView {
 	view := resourceAwareCapacityView{
 		freeBins:  make([]resourceAwareFreeBin, 0, len(pods)),
@@ -736,6 +783,7 @@ func (r *SandboxPoolReconciler) observeResourceAwareCapacity(
 		if drainRequested {
 			continue
 		}
+		serving := servingRevision == "" || fastletPodTemplateCurrent(pod, servingRevision)
 		// Node memory pressure applies before a Fastlet has emitted its first
 		// heartbeat too. Once the scheduler has bound the Pod, its node name is
 		// enough to keep startup-grace capacity aligned with placement's
@@ -745,7 +793,7 @@ func (r *SandboxPoolReconciler) observeResourceAwareCapacity(
 		}
 		info, exists := observed[identity]
 		if !exists || info.LastHeartbeat.IsZero() {
-			if r.podWithinStartupGrace(pod, now) {
+			if serving && r.podWithinStartupGrace(pod, now) {
 				view.freeSlots += nominal
 				view.freeBins = append(view.freeBins, resourceAwareFreeBin{
 					slots: nominal,
@@ -760,17 +808,13 @@ func (r *SandboxPoolReconciler) observeResourceAwareCapacity(
 			continue
 		}
 		schedulability := placement.ResourceSchedulability(info, now, placement.DefaultObservationStaleAfter)
-		free := placement.EffectiveFreeCapacity(info, demand, now, placement.DefaultObservationStaleAfter)
-		view.freeSlots += free
-		freeResources := schedulability.FreeResources
-		slotFree := schedulability.FreeSlots
-		if slotFree > 0 && freeResources.CPU.Sign() > 0 && freeResources.Memory.Sign() > 0 {
-			view.freeBins = append(view.freeBins, resourceAwareFreeBin{
-				slots: slotFree,
-				resources: placement.ResourceDemand{
-					CPU: freeResources.CPU.DeepCopy(), Memory: freeResources.Memory.DeepCopy(),
-				},
-			})
+		var free int32
+		if serving {
+			free = placement.EffectiveFreeCapacity(info, demand, now, placement.DefaultObservationStaleAfter)
+			view.freeSlots += free
+			if schedulability.Schedulable {
+				view.freeBins = append(view.freeBins, resourceAwareFreeBin{slots: schedulability.FreeSlots, resources: schedulability.FreeResources})
+			}
 		}
 		if fastletResourceObservationFresh(info, now) && info.SchedulingUsed() == 0 && awaitingAdmission[identity] == 0 &&
 			!info.Draining && !info.DrainRequested {
@@ -1016,20 +1060,47 @@ func (r *SandboxPoolReconciler) runtimeCapabilityCondition(pool *apiv1alpha2.San
 	return condition, ready
 }
 
+func countDrainingPods(pods []corev1.Pod) int {
+	count := 0
+	for i := range pods {
+		if placement.PodDrainRequested(&pods[i]) {
+			count++
+		}
+	}
+	return count
+}
+
+func ordinaryScaleDownDrains(pods []corev1.Pod, servingRevision string) []*corev1.Pod {
+	var drains []*corev1.Pod
+	for i := range pods {
+		pod := &pods[i]
+		if placement.PodDrainRequested(pod) && pod.DeletionTimestamp == nil &&
+			pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonScaleDown &&
+			(servingRevision == "" || fastletPodTemplateCurrent(pod, servingRevision)) {
+			drains = append(drains, pod)
+		}
+	}
+	sort.Slice(drains, func(i, j int) bool { return drainStartedAt(drains[i]).After(drainStartedAt(drains[j])) })
+	return drains
+}
+
 func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo // persisted drain state machine; refactor tracked separately
 	ctx context.Context,
 	pool *apiv1alpha2.SandboxPool,
 	pods []corev1.Pod,
 	sandboxes []apiv1alpha2.Sandbox,
 	desiredPods int32,
-	desiredPodHash string,
+	cancel []*corev1.Pod,
+	waitingForUpgrade bool,
 	resourceAware bool,
 	preferredScaleDown []string,
 	observedFastlets map[string]placement.FastletInfo,
 ) (ctrl.Result, bool, error) {
-	target := int(len(pods) - int(desiredPods))
-	if target < 0 {
-		target = 0
+	for _, pod := range cancel {
+		if err := r.cancelDrain(ctx, pod); err != nil {
+			return ctrl.Result{RequeueAfter: drainRequeue}, true, err
+		}
+		klog.FromContext(ctx).Info("cancelled Fastlet scale-down drain for recovered demand", "pod", pod.Name)
 	}
 	draining := make([]*corev1.Pod, 0, len(pods))
 	available := make([]*corev1.Pod, 0, len(pods))
@@ -1042,43 +1113,21 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo // 
 		}
 	}
 
-	// Demand may recover while a previous scale-down is in progress. A Pod is
-	// made schedulable again only after Fastlet has accepted the inverse RPC.
-	if len(draining) > target {
-		sort.Slice(draining, func(i, j int) bool { return drainStartedAt(draining[i]).After(drainStartedAt(draining[j])) })
-		for _, pod := range draining[:len(draining)-target] {
-			if err := r.cancelDrain(ctx, pod); err != nil {
-				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
-			}
-		}
-		return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
-	}
-
 	active := activeAssignmentsByPod(sandboxes, pool.Name)
-	if len(draining) < target {
-		count := min(target-len(draining), len(available))
-		currentTemplateReady := currentTemplatePodsReady(pods, desiredPodHash, r.Registry)
-		if hasCurrentTemplatePod(pods, desiredPodHash) && !currentTemplateReady {
-			for _, pod := range available {
-				if !fastletPodTemplateCurrent(pod, desiredPodHash) {
-					return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
-				}
-			}
-		}
-		selections := selectDrainTargets(available, count, preferredScaleDown, desiredPodHash, currentTemplateReady, resourceAware, active)
+	count := len(available) - int(desiredPods)
+	scaleDown := count > 0 && !waitingForUpgrade && len(cancel) == 0
+	if scaleDown {
+		selections := selectScaleDownTargets(available, count, preferredScaleDown, resourceAware, active)
 		for _, selection := range selections {
 			if err := r.startDrain(ctx, selection.pod, selection.reason); err != nil {
 				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
 			}
 		}
-		if len(selections) < count {
-			return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
-		}
-		return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
 	}
 
-	if target == 0 {
-		return ctrl.Result{}, false, nil
+	if len(draining) == 0 {
+		handled := scaleDown || waitingForUpgrade || len(cancel) > 0
+		return ctrl.Result{RequeueAfter: drainRequeue}, handled, nil
 	}
 
 	now := r.now()
@@ -1158,12 +1207,10 @@ type drainTarget struct {
 	reason string
 }
 
-func selectDrainTargets(
+func selectScaleDownTargets(
 	available []*corev1.Pod,
 	count int,
 	preferredScaleDown []string,
-	desiredPodHash string,
-	currentTemplateReady bool,
 	resourceAware bool,
 	active map[string]int,
 ) []drainTarget {
@@ -1182,25 +1229,6 @@ func selectDrainTargets(
 		}
 		selected[identity] = struct{}{}
 		result = append(result, drainTarget{pod: pod, reason: reason})
-	}
-
-	if currentTemplateReady {
-		upgrade := make([]*corev1.Pod, 0, len(available))
-		for _, pod := range available {
-			if !fastletPodTemplateCurrent(pod, desiredPodHash) {
-				upgrade = append(upgrade, pod)
-			}
-		}
-		sort.Slice(upgrade, func(i, j int) bool {
-			left, right := active[podIdentity(upgrade[i])], active[podIdentity(upgrade[j])]
-			if left != right {
-				return left < right
-			}
-			return upgrade[i].Name < upgrade[j].Name
-		})
-		for _, pod := range upgrade {
-			appendTarget(pod, placement.DrainReasonPlannedUpgrade)
-		}
 	}
 
 	availableByIdentity := make(map[string]*corev1.Pod, len(available))
@@ -1960,13 +1988,82 @@ func fastletPodTemplateCurrent(pod *corev1.Pod, desiredPodHash string) bool {
 	return pod != nil && desiredPodHash != "" && pod.Annotations[placement.AnnotationPodTemplateHash] == desiredPodHash
 }
 
-func hasCurrentTemplatePod(pods []corev1.Pod, desiredPodHash string) bool {
-	for index := range pods {
-		if fastletPodTemplateCurrent(&pods[index], desiredPodHash) {
-			return true
+type poolUpgradePlan struct {
+	createSurge     bool
+	waiting         bool
+	publishRevision bool
+	replacement     *corev1.Pod
+}
+
+func (r *SandboxPoolReconciler) planPoolUpgrade(
+	pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, desiredHash string, target int32,
+	commitment apiv1alpha2.SandboxComputeResources, demand poolDemand, upgradeDraining bool,
+) poolUpgradePlan {
+	var oldPods []*corev1.Pod
+	var currentPods []corev1.Pod
+	for i := range pods {
+		pod := &pods[i]
+		if placement.PodDrainRequested(pod) || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if fastletPodTemplateCurrent(pod, desiredHash) {
+			currentPods = append(currentPods, *pod)
+		} else {
+			oldPods = append(oldPods, pod)
 		}
 	}
-	return false
+	if len(oldPods) == 0 {
+		return poolUpgradePlan{publishRevision: true}
+	}
+	if upgradeDraining {
+		return poolUpgradePlan{}
+	}
+	plan := poolUpgradePlan{createSurge: needsPlannedUpgradeSurge(pods, target, desiredHash)}
+	if len(currentPods) == 0 {
+		return plan
+	}
+	if !currentTemplatePodsReady(currentPods, desiredHash, r.Registry) {
+		return poolUpgradePlan{waiting: true}
+	}
+	// After cutover, old-template Fastlets cannot satisfy new placement even
+	// when their remaining capacity counts towards the Pool replica floor.
+	minimum := pool.Spec.Capacity.PoolMin
+	if !demand.resourceAwareScaling {
+		minimum = target
+	}
+	if int32(len(oldPods)+len(currentPods)-1) >= minimum && r.upgradeCapacityFits(pool, currentPods, commitment, demand) {
+		active := activeAssignmentsByPod(demand.sandboxes, pool.Name)
+		sort.Slice(oldPods, func(i, j int) bool {
+			left, right := active[podIdentity(oldPods[i])], active[podIdentity(oldPods[j])]
+			if left != right {
+				return left < right
+			}
+			return oldPods[i].Name < oldPods[j].Name
+		})
+		return poolUpgradePlan{replacement: oldPods[0], publishRevision: true}
+	}
+	if pool.Status.FastletRevision != desiredHash {
+		return poolUpgradePlan{waiting: true}
+	}
+	return plan
+}
+
+func (r *SandboxPoolReconciler) upgradeCapacityFits(
+	pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, commitment apiv1alpha2.SandboxComputeResources, demand poolDemand,
+) bool {
+	if !demand.resourceAwareScaling {
+		return true
+	}
+	requests, ok := pool.Spec.SandboxResources.RequestResources()
+	if !ok {
+		return false
+	}
+	defaultDemand := placement.ResourceDemand{CPU: requests.CPU, Memory: requests.Memory}
+	nominal := max(getFastletCapacity(pool), 1)
+	view := r.observeResourceAwareCapacity(pool, pods, demand.sandboxes, commitment, demand.observedFastlets, demand.blockedNodes, demand.observedAt, defaultDemand, nominal, "")
+	needed, packable := additionalFastletsForDemands(demand.pendingDemands, pool.Spec.Capacity.BufferMin, defaultDemand, view.freeBins,
+		resourceAwareFreeBin{slots: nominal, resources: placement.ResourceDemand{CPU: commitment.CPU, Memory: commitment.Memory}})
+	return len(view.freeBins) > 0 && packable && needed == 0
 }
 
 func currentTemplatePodsReady(pods []corev1.Pod, desiredPodHash string, registry placement.FastletRegistry) bool {

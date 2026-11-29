@@ -213,7 +213,7 @@ func TestTerminalRuntimeFailureDrainWaitsForResourceCleanup(t *testing.T) {
 				}
 			}
 			observed := map[string]placement.FastletInfo{podIdentity(pod): {InFlightSlots: testCase.inFlight}}
-			_, _, err := reconciler.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, sandboxes, 0, "", true, nil, observed)
+			_, _, err := reconciler.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, sandboxes, 0, nil, false, true, nil, observed)
 			require.NoError(t, err)
 			err = k8sClient.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})
 			if testCase.wantGone {

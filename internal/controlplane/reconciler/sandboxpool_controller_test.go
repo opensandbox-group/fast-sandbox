@@ -536,7 +536,7 @@ func TestReconcileDrainingUsesResourceScalePlanIdentity(t *testing.T) {
 	fastletB := getFastletPod(t, k8sClient, "fastlet-b")
 
 	_, handled, err := reconciler.reconcileDraining(
-		context.Background(), pool, []corev1.Pod{*fastletA, *fastletB}, nil, 1, desiredHash, true,
+		context.Background(), pool, []corev1.Pod{*fastletA, *fastletB}, nil, 1, nil, false, true,
 		[]string{"fastlet-b/pod-b"}, nil,
 	)
 	require.NoError(t, err)
@@ -1055,8 +1055,8 @@ func TestResourceAwareDrainDoesNotFallbackPastExactCandidates(t *testing.T) {
 		fastletPod("fastlet-b", "uid-b", "10.0.0.2"),
 		fastletPod("fastlet-c", "uid-c", "10.0.0.3"),
 	}
-	selections := selectDrainTargets(
-		pods, 2, []string{"fastlet-b/uid-b"}, "desired-template", false, true, nil,
+	selections := selectScaleDownTargets(
+		pods, 2, []string{"fastlet-b/uid-b"}, true, nil,
 	)
 	require.Len(t, selections, 1)
 	require.Equal(t, "fastlet-b", selections[0].pod.Name)
@@ -1637,7 +1637,7 @@ func TestBoundedFirecrackerUpgradeNeverForcesLoadedFastlet(t *testing.T) {
 		// drain response changes, reproducing the pre-ACK TOCTOU window.
 		info := resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, now)
 		info.ResourceReceivedAt = now
-		_, _, err := r.reconcileDraining(ctx, pool, []corev1.Pod{*pod}, nil, 0, "", false, nil, map[string]placement.FastletInfo{podIdentity(pod): info})
+		_, _, err := r.reconcileDraining(ctx, pool, []corev1.Pod{*pod}, nil, 0, nil, false, false, nil, map[string]placement.FastletInfo{podIdentity(pod): info})
 		require.NoError(t, err)
 	}
 	var gone corev1.Pod
@@ -1695,13 +1695,10 @@ func TestPlannedUpgradeWaitsForReadySurgeThenDrainsOldTemplate(t *testing.T) {
 
 	oldPod = getFastletPod(t, k8sClient, "fastlet-a")
 	newPod = getFastletPod(t, k8sClient, "fastlet-b")
-	result, handled, err := reconciler.reconcileDraining(context.Background(), pool, []corev1.Pod{*oldPod, *newPod}, []apiv1alpha2.Sandbox{
-		assignedSandbox("sandbox-a", "fastlet-a", "pod-a"),
-	}, 1, desiredHash, false, nil, nil)
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.Equal(t, drainRequeue, result.RequeueAfter)
-	require.False(t, placement.PodDrainRequested(getFastletPod(t, k8sClient, "fastlet-a")), "old Pod must remain schedulable until the surge Pod is Ready")
+	demand := poolDemand{sandboxes: []apiv1alpha2.Sandbox{assignedSandbox("sandbox-a", "fastlet-a", "pod-a")}}
+	plan := reconciler.planPoolUpgrade(pool, []corev1.Pod{*oldPod, *newPod}, desiredHash, 1, apiv1alpha2.SandboxComputeResources{}, demand, false)
+	require.True(t, plan.waiting)
+	require.Nil(t, plan.replacement)
 
 	newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	seedControllerRegistry(t, registry, placement.FastletInfo{
@@ -1709,15 +1706,10 @@ func TestPlannedUpgradeWaitsForReadySurgeThenDrainsOldTemplate(t *testing.T) {
 		PodReady: true, RuntimeReady: true, InfraReady: true, LastHeartbeat: time.Now(),
 		Admission: fastletapi.AdmissionStatus{Capacity: 1},
 	})
-	_, handled, err = reconciler.reconcileDraining(context.Background(), pool, []corev1.Pod{*oldPod, *newPod}, []apiv1alpha2.Sandbox{
-		assignedSandbox("sandbox-a", "fastlet-a", "pod-a"),
-	}, 1, desiredHash, false, nil, nil)
-	require.NoError(t, err)
-	require.True(t, handled)
-	draining := getFastletPod(t, k8sClient, "fastlet-a")
-	require.True(t, placement.PodDrainRequested(draining))
-	require.Equal(t, placement.DrainReasonPlannedUpgrade, draining.Annotations[placement.AnnotationDrainReason])
-	require.NotEmpty(t, draining.Annotations[placement.AnnotationDrainAckedAt])
+	plan = reconciler.planPoolUpgrade(pool, []corev1.Pod{*oldPod, *newPod}, desiredHash, 1, apiv1alpha2.SandboxComputeResources{}, demand, false)
+	require.True(t, plan.publishRevision)
+	require.NotNil(t, plan.replacement)
+	require.Equal(t, oldPod.UID, plan.replacement.UID)
 
 	require.True(t, needsPlannedUpgradeSurge([]corev1.Pod{*oldPod}, 1, desiredHash))
 	require.False(t, needsPlannedUpgradeSurge([]corev1.Pod{*oldPod, *newPod}, 1, desiredHash))
@@ -1885,24 +1877,35 @@ func newTemplatePods(pods []corev1.Pod) []corev1.Pod {
 // scale-down stabilization) the upgrade now keeps exactly one surge Pod and
 // waits for it.
 func TestPlannedUpgradeReconcileKeepsOnePendingSurgePod(t *testing.T) {
-	const fastlets = 4
 	for _, test := range []struct {
-		name    string
-		poolMax int32
-		busy    bool
+		name     string
+		fastlets int
+		poolMax  int32
+		busy     bool
 	}{
-		{name: "PoolMax set", poolMax: fastlets},
-		{name: "PoolMax set with busy Fastlets", poolMax: fastlets, busy: true},
-		{name: "PoolMax unset with busy Fastlets", busy: true},
+		{name: "fixed 1/1 with busy Fastlet", fastlets: 1, poolMax: 1, busy: true},
+		{name: "fixed 2/2 with idle Fastlets", fastlets: 2, poolMax: 2},
+		{name: "fixed 2/2 with busy Fastlets", fastlets: 2, poolMax: 2, busy: true},
+		{name: "PoolMax unset with busy Fastlets", fastlets: 4, busy: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			harness := newPlannedUpgradeHarness(t, fastlets, test.poolMax, test.busy)
+			harness := newPlannedUpgradeHarness(t, test.fastlets, test.poolMax, test.busy)
+			harness.pool.Spec.Capacity.PoolMin = int32(test.fastlets)
+			require.NoError(t, harness.client.Update(t.Context(), harness.pool))
+			harness.pool.Status.FastletRevision = "old-template"
+			require.NoError(t, harness.client.Status().Update(t.Context(), harness.pool))
 			for round := range 12 {
 				_, err := harness.reconciler.Reconcile(context.Background(), poolRequest(harness.pool))
 				require.NoError(t, err)
 				pods := harness.pods(t)
 				require.Len(t, newTemplatePods(pods), 1, "round %d: one surge Pod at a time", round)
-				require.Len(t, pods, fastlets+1, "round %d: the Pool stays at most one Pod above its target", round)
+				require.Len(t, pods, test.fastlets+1, "round %d: the Pool stays at most one Pod above its target", round)
+				var persisted apiv1alpha2.SandboxPool
+				require.NoError(t, harness.client.Get(t.Context(), client.ObjectKeyFromObject(harness.pool), &persisted))
+				require.Equal(t, "old-template", persisted.Status.FastletRevision)
+				if round > 0 || test.poolMax > 0 {
+					require.Equal(t, int32(test.fastlets+1), persisted.Status.CurrentPods)
+				}
 				*harness.now = harness.now.Add(2 * time.Second)
 			}
 			require.Empty(t, harness.drainer.requests, "no outdated Fastlet drains before its replacement is Ready")
@@ -1913,24 +1916,20 @@ func TestPlannedUpgradeReconcileKeepsOnePendingSurgePod(t *testing.T) {
 // With a surge of one, the upgrade still progresses: once the surge Pod is
 // Ready, one outdated Fastlet drains and no second surge Pod is created first.
 func TestPlannedUpgradeReconcileDrainsAfterSurgePodIsReady(t *testing.T) {
-	const fastlets = 4
+	const fastlets = 2
 	ctx := context.Background()
-	harness := newPlannedUpgradeHarness(t, fastlets, fastlets, false)
-	harness.reconciler.ResourceScaleDownStabilization = time.Nanosecond
-	// Hold the target at four Fastlets so the only drain is the upgrade's,
-	// not an ordinary scale-down of the lightly loaded Pool.
+	harness := newPlannedUpgradeHarness(t, fastlets, 10, true)
 	require.NoError(t, harness.client.Get(ctx, client.ObjectKeyFromObject(harness.pool), harness.pool))
 	harness.pool.Spec.Capacity.PoolMin = fastlets
 	require.NoError(t, harness.client.Update(ctx, harness.pool))
+	harness.pool.Status.FastletRevision = "old-template"
+	require.NoError(t, harness.client.Status().Update(ctx, harness.pool))
 	_, err := harness.reconciler.Reconcile(ctx, poolRequest(harness.pool))
 	require.NoError(t, err)
 	harness.markSurgeReady(t)
 
-	for range 3 {
-		*harness.now = harness.now.Add(2 * time.Second)
-		_, err = harness.reconciler.Reconcile(ctx, poolRequest(harness.pool))
-		require.NoError(t, err)
-	}
+	_, err = harness.reconciler.Reconcile(ctx, poolRequest(harness.pool))
+	require.NoError(t, err)
 	pods := harness.pods(t)
 	require.Len(t, newTemplatePods(pods), 1, "no second surge Pod while an outdated Fastlet drains")
 	draining := 0
@@ -1942,6 +1941,53 @@ func TestPlannedUpgradeReconcileDrainsAfterSurgePodIsReady(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, draining, "the Ready surge Pod releases exactly one outdated Fastlet")
+	require.NoError(t, harness.client.Get(ctx, client.ObjectKeyFromObject(harness.pool), harness.pool))
+	require.Equal(t, newTemplatePods(pods)[0].Annotations[placement.AnnotationPodTemplateHash], harness.pool.Status.FastletRevision)
+	require.True(t, apiMeta.IsStatusConditionFalse(harness.pool.Status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate))
+}
+
+func TestReconcileRecoversScaleDownWithoutCancellingPlannedUpgrade(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 4, 4, false)
+	ctx := t.Context()
+	h.pool.Spec.Capacity.PoolMin = 3
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	for index, reason := range []string{placement.DrainReasonScaleDown, placement.DrainReasonPlannedUpgrade} {
+		pod := getFastletPod(t, h.client, fmt.Sprintf("old-%d", index))
+		pod.Annotations[placement.AnnotationDraining] = "true"
+		pod.Annotations[placement.AnnotationDrainReason] = reason
+		pod.Annotations[placement.AnnotationDrainStartedAt] = h.now.Add(time.Duration(index-2) * time.Second).Format(time.RFC3339Nano)
+		pod.Annotations[placement.AnnotationDrainID] = reason
+		require.NoError(t, h.client.Update(ctx, pod))
+	}
+	h.drainer.respond = func(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+		return &fastletapi.SetDrainingResponse{
+			Draining: request.Draining, DrainID: request.DrainID, FastletPodUID: request.FastletPodUID, RuntimeReady: true,
+			Admission: &fastletapi.AdmissionStatus{Resources: &fastletapi.ResourceAdmissionStatus{
+				Version: "v2", Epoch: "empty", Revision: 1,
+				Committed: fastletapi.SandboxResourceVector{CPU: "0", Memory: "0"},
+			}},
+		}
+	}
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	require.Len(t, h.drainer.requests, 2)
+	require.False(t, h.drainer.requests[0].Draining)
+	require.Equal(t, "old-uid-0", h.drainer.requests[0].FastletPodUID)
+	require.True(t, h.drainer.requests[1].Draining)
+	require.Equal(t, placement.DrainReasonPlannedUpgrade, h.drainer.requests[1].DrainID)
+	require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, "old-0")))
+	var old corev1.Pod
+	require.True(t, apierrors.IsNotFound(h.client.Get(ctx, client.ObjectKey{Namespace: h.pool.Namespace, Name: "old-1"}, &old)))
+	require.Len(t, h.pods(t), 3)
+}
+
+func TestScaleDownRecoveryRequiresServingRevision(t *testing.T) {
+	serving, obsolete := surgeTestPod("serving", "v2", true), surgeTestPod("obsolete", "v1", true)
+	for _, pod := range []*corev1.Pod{&serving, &obsolete} {
+		pod.Annotations[placement.AnnotationDraining] = "true"
+		pod.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonScaleDown
+	}
+	require.Equal(t, []*corev1.Pod{&serving}, ordinaryScaleDownDrains([]corev1.Pod{obsolete, serving}, "v2"))
 }
 
 func (h *plannedUpgradeHarness) markSurgeReady(t *testing.T) {
@@ -2051,7 +2097,7 @@ func TestReconcilePodCreationPreservesStatusAndDrainOrder(t *testing.T) {
 		wantPods    int
 		wantEvents  []string
 	}{
-		{name: "surge requeues before publishing summary", wantPods: 5, wantEvents: []string{"create"}},
+		{name: "surge updates counts without publishing its revision", wantPods: 5, wantEvents: []string{"create", "summary"}},
 		{name: "failed surge stops before publishing summary", failAttempt: 1, wantPods: 4, wantEvents: []string{"create"}},
 		{
 			name: "scale-up publishes summary before cancelling drain", scaleUp: true,
@@ -2093,9 +2139,14 @@ func TestReconcilePodCreationPreservesStatusAndDrainOrder(t *testing.T) {
 				},
 				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 					status := obj.(*apiv1alpha2.SandboxPool).Status
-					if name == "status" && status.FastletRevision != "old-template" {
+					if name == "status" && status.CurrentPods > 0 {
 						events = append(events, "summary")
-						require.Equal(t, int32(initialPods), status.CurrentPods)
+						wantObserved := int32(initialPods)
+						if !tt.scaleUp {
+							wantObserved++
+						}
+						require.Equal(t, wantObserved, status.CurrentPods)
+						require.Equal(t, "old-template", status.FastletRevision)
 						require.True(t, apiMeta.IsStatusConditionFalse(status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate))
 					}
 					return c.SubResource(name).Update(ctx, obj, opts...)
@@ -2121,11 +2172,9 @@ func TestReconcilePodCreationPreservesStatusAndDrainOrder(t *testing.T) {
 			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
 			require.True(t, apiMeta.IsStatusConditionTrue(h.pool.Status.Conditions, apiv1alpha2.PoolConditionCapacityAvailable))
 			if tt.scaleUp && tt.failAttempt == 0 {
-				require.NotEqual(t, "old-template", h.pool.Status.FastletRevision)
 				require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, "old-0")))
-			} else {
-				require.Equal(t, "old-template", h.pool.Status.FastletRevision)
 			}
+			require.Equal(t, "old-template", h.pool.Status.FastletRevision)
 		})
 	}
 }
@@ -2143,7 +2192,7 @@ func TestReconcilePreservesStatusBeforePlannedDrain(t *testing.T) {
 		{name: "publish before starting drain", wantRequests: 1},
 		{name: "drain failure leaves summary published", failDrain: true, wantRequests: 1},
 		{name: "summary failure stops drain", failSummary: true},
-		{name: "capacity conflict refreshes stabilization window", conflict: true},
+		{name: "refreshed scale-down window does not hold upgrade", conflict: true, wantRequests: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -2208,7 +2257,7 @@ func TestReconcilePreservesStatusBeforePlannedDrain(t *testing.T) {
 			case tt.conflict:
 				require.NoError(t, err)
 				require.True(t, conflictInjected)
-				require.Equal(t, ctrl.Result{RequeueAfter: 10 * time.Second}, result)
+				require.Equal(t, ctrl.Result{RequeueAfter: drainRequeue}, result)
 			default:
 				require.NoError(t, err)
 				require.Equal(t, ctrl.Result{RequeueAfter: drainRequeue}, result)
@@ -2223,7 +2272,7 @@ func TestReconcilePreservesStatusBeforePlannedDrain(t *testing.T) {
 			if tt.conflict {
 				condition := apiMeta.FindStatusCondition(h.pool.Status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate)
 				require.NotNil(t, condition)
-				require.True(t, condition.LastTransitionTime.Equal(&newTransition))
+				require.Equal(t, metav1.ConditionFalse, condition.Status)
 			}
 		})
 	}
