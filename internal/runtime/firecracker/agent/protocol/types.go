@@ -198,4 +198,9 @@ type HealthResponse struct {
 	// HostState is the readiness summary line ("3 checks: 2 pass, 1
 	// warn, 0 fail"), or "check pending" before the first pass.
 	HostState string `json:"hostState,omitempty"`
+	// HostUnschedulable reports the node's spec.unschedulable (kubectl
+	// cordon) as last observed by the node reconciler. Nil when no pass has
+	// read the Node yet or the readiness manager is not running, so a
+	// Fastlet reads "unknown" instead of assuming an uncordoned node.
+	HostUnschedulable *bool `json:"hostUnschedulable,omitempty"`
 }

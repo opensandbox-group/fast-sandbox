@@ -54,6 +54,32 @@ func TestManagerHealthBeforeFirstPass(t *testing.T) {
 	if ready || summary != "check pending" {
 		t.Fatalf("expected a pending health, got %v %q", ready, summary)
 	}
+	if cordoned, observed := manager.Cordoned(); observed || cordoned {
+		t.Fatalf("a checks-only manager has no node observation, got cordoned=%t observed=%t", cordoned, observed)
+	}
+}
+
+// TestManagerCordonedFollowsThePass wires the cordon observation through the
+// same pass as the readiness labels; the Fastlets read it from the health
+// endpoint (#282).
+func TestManagerCordonedFollowsThePass(t *testing.T) {
+	probes, assets := healthyProbes(t)
+	client := &fakeNodeClient{node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}}
+	manager := NewManager(ManagerConfig{
+		NodeName: "node-1",
+		Client:   client,
+		Check:    CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets},
+		Probes:   probes.probes(assets),
+	})
+	manager.pass(context.Background())
+	if cordoned, observed := manager.Cordoned(); !observed || cordoned {
+		t.Fatalf("expected an observed, uncordoned node, got cordoned=%t observed=%t", cordoned, observed)
+	}
+	client.node.Spec.Unschedulable = true
+	manager.pass(context.Background())
+	if cordoned, observed := manager.Cordoned(); !observed || !cordoned {
+		t.Fatalf("expected the next pass to report the cordon, got cordoned=%t observed=%t", cordoned, observed)
+	}
 }
 
 func TestManagerReloadsSettingsEachPass(t *testing.T) {

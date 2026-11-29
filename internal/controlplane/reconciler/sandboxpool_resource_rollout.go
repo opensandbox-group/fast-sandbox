@@ -379,6 +379,26 @@ func (s resourcePoolSnapshot) orderedCandidates() []*corev1.Pod {
 	return result
 }
 
+// scaleDownCandidates orders retirement candidates: Fastlets on a node-wide
+// fenced node (host memory pressure or a cordon, see demand.blockedNodes)
+// come first, so lowering poolMax empties a node under maintenance before any
+// healthy sibling. Within each group the existing expiry/work order is kept.
+func (s resourcePoolSnapshot) scaleDownCandidates() []*corev1.Pod {
+	ordered := s.orderedCandidates()
+	fenced := make([]*corev1.Pod, 0, len(ordered))
+	healthy := make([]*corev1.Pod, 0, len(ordered))
+	for _, pod := range ordered {
+		if pod.Spec.NodeName != "" {
+			if _, blocked := s.demand.blockedNodes[pod.Spec.NodeName]; blocked {
+				fenced = append(fenced, pod)
+				continue
+			}
+		}
+		healthy = append(healthy, pod)
+	}
+	return append(fenced, healthy...)
+}
+
 func expectedPoolPodExpiry(work []*apiv1alpha2.Sandbox) (time.Time, bool) {
 	var end time.Time
 	for _, sandbox := range work {
@@ -474,7 +494,7 @@ func (s resourcePoolSnapshot) targetTemplateDemandFloor() int {
 func (s resourcePoolSnapshot) ordinaryCandidates(floor, steady int, buffer, midpoint int32) []*corev1.Pod {
 	var chosen []*corev1.Pod
 	excluded := make(map[types.UID]bool)
-	for _, pod := range s.orderedCandidates() {
+	for _, pod := range s.scaleDownCandidates() {
 		if steady-len(chosen) <= floor || buffer <= midpoint {
 			break
 		}

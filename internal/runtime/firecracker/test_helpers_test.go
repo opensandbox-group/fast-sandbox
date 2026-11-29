@@ -21,6 +21,7 @@ import (
 	"fast-sandbox/internal/firecrackervmm"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
 
 func firecrackerConfigForTest(t *testing.T, root string) runtimecatalog.FirecrackerConfig {
@@ -173,6 +174,7 @@ type fakeAgentClient struct {
 	unpinReqs    []string
 	releases     []string
 	healthErr    error
+	hostHealth   agentprotocol.HealthResponse
 	digest       string
 	publishes    []string
 	publishKinds []string
@@ -219,6 +221,12 @@ func (f *fakeAgentClient) PublishImage(_ context.Context, _, kind, key, _ string
 		return PublishOutcome{}, f.publishErr
 	}
 	return f.publishOut, nil
+}
+
+func (f *fakeAgentClient) HostHealth(context.Context) (agentprotocol.HealthResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hostHealth, f.healthErr
 }
 
 func (f *fakeAgentClient) LeaseDevices(context.Context, string, *fastletapi.RuntimeSandboxConfig) (Lease, error) {

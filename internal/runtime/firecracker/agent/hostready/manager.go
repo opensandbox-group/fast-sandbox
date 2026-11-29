@@ -21,6 +21,12 @@ const DefaultInterval = 5 * time.Minute
 // timeout is relabeled promptly instead of waiting the full DefaultInterval.
 const DefaultFailureRetryInterval = 15 * time.Second
 
+// DefaultCordonWatchInterval is the cadence of the cordon-only Node read.
+// The full readiness pass is minutes by design (it installs assets and runs
+// host checks), but a cordon should fence admission in seconds, so the
+// cordon observation runs in its own lightweight loop.
+const DefaultCordonWatchInterval = 10 * time.Second
+
 // Settings is the mutable subset of the manager configuration, re-read
 // before every pass (a mounted ConfigMap file can retune the thresholds,
 // the asset source and the cadence without a restart).
@@ -46,6 +52,9 @@ type ManagerConfig struct {
 	// FailureRetryInterval is the recheck cadence after a failed pass
 	// (0 = DefaultFailureRetryInterval, capped by Interval).
 	FailureRetryInterval time.Duration
+	// CordonWatchInterval is the cadence of the cordon-only Node read
+	// (0 = DefaultCordonWatchInterval).
+	CordonWatchInterval time.Duration
 	// Settings re-reads the mutable subset before every pass (hot config
 	// reload); nil keeps the static config above. A reload error keeps
 	// the previous settings (a broken config edit never stops the loop).
@@ -141,6 +150,32 @@ func (m *Manager) nextDelay(ready bool) time.Duration {
 	return retry
 }
 
+// RunCordonWatch observes spec.unschedulable on its own short cadence until
+// the context is canceled. The full readiness pass stays minutes-long; this
+// loop only reads the Node, so a cordon fences admission without waiting
+// for the next pass. A manager without a Node client (checks-only mode) has
+// nothing to observe and returns immediately.
+func (m *Manager) RunCordonWatch(ctx context.Context) {
+	if m.reconciler == nil {
+		return
+	}
+	interval := m.config.CordonWatchInterval
+	if interval <= 0 {
+		interval = DefaultCordonWatchInterval
+	}
+	m.reconciler.ObserveCordon(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.reconciler.ObserveCordon(ctx)
+		}
+	}
+}
+
 // pass runs one full check/install/label cycle and reports whether the host is ready.
 func (m *Manager) pass(ctx context.Context) bool {
 	klog.InfoS("host readiness pass started")
@@ -211,4 +246,16 @@ func (m *Manager) Health() (bool, string) {
 		return false, "check pending"
 	}
 	return report.Ready, report.Summary
+}
+
+// Cordoned reports the node's spec.unschedulable as last observed by the
+// node reconciler (see NodeReconciler.Cordoned). The second value is false
+// when the reconciler is disabled (checks-only mode) or has not read the
+// Node yet, so the health endpoint can report "unknown" instead of
+// "not cordoned".
+func (m *Manager) Cordoned() (bool, bool) {
+	if m.reconciler == nil {
+		return false, false
+	}
+	return m.reconciler.Cordoned()
 }

@@ -407,7 +407,11 @@ const (
 	AdmissionReasonHostMemoryPressure         AdmissionReason = "HOST_MEMORY_PRESSURE"
 	// AdmissionReasonNodeMemoryPressure is accepted from older Fastlets during
 	// rolling upgrades. New observations use AdmissionReasonHostMemoryPressure.
-	AdmissionReasonNodeMemoryPressure  AdmissionReason = "NODE_MEMORY_PRESSURE"
+	AdmissionReasonNodeMemoryPressure AdmissionReason = "NODE_MEMORY_PRESSURE"
+	// AdmissionReasonNodeUnschedulable is a maintenance fence: the node is
+	// cordoned (spec.unschedulable) and every Fastlet on it stops admitting.
+	// An older control plane sees an ordinary BLOCKED admission.
+	AdmissionReasonNodeUnschedulable   AdmissionReason = "NODE_UNSCHEDULABLE"
 	AdmissionReasonTelemetryStale      AdmissionReason = "TELEMETRY_STALE"
 	AdmissionReasonTelemetryMissing    AdmissionReason = "TELEMETRY_MISSING"
 	AdmissionReasonRecoveryIncomplete  AdmissionReason = "RECOVERY_INCOMPLETE"

@@ -79,7 +79,10 @@ type BackendConfig struct {
 type AssembledBackend struct {
 	Backend runtimecontract.Backend
 	Probe   runtimecontract.ProbeFunc
-	Close   func() error
+	// NodeCordonProbe reports the node's cordon state observed through the
+	// runtime-agent; nil in local mode.
+	NodeCordonProbe func() (cordoned, observed bool)
+	Close           func() error
 }
 
 // OpenBackend assembles the Firecracker DirectVM backend from cfg. Every
@@ -276,9 +279,10 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 	}
 
 	return AssembledBackend{
-		Backend: coordinator.Backend(),
-		Probe:   services.probe,
-		Close:   closeFn,
+		Backend:         coordinator.Backend(),
+		Probe:           services.probe,
+		NodeCordonProbe: services.nodeCordonProbe(),
+		Close:           closeFn,
 	}, nil
 }
 
@@ -807,6 +811,38 @@ func (s *firecrackerBackendServices) agentClientOrNil() (AgentClient, error) {
 	client = s.agentClient
 	s.mu.Unlock()
 	return client, nil
+}
+
+// nodeCordonProbeTimeout bounds one cordon probe. The health call is a
+// local UDS round trip; the timeout only keeps a wedged agent from stalling
+// the admission observer.
+const nodeCordonProbeTimeout = 2 * time.Second
+
+// nodeCordonProbe returns a probe of the node's cordon state
+// (spec.unschedulable) read from the runtime-agent health endpoint over the
+// existing UDS socket. The agent is the only component allowed to read the
+// Node (the control plane is not), so this is the Fastlet's whole view of a
+// cordon. It returns nil in local mode (no agent socket): a Fastlet without
+// an agent keeps its historical behaviour. The probe is best-effort — an
+// unreachable agent, or an agent that does not run the node reconciler,
+// reports "not observed" and the caller decides what that means.
+func (s *firecrackerBackendServices) nodeCordonProbe() func() (cordoned, observed bool) {
+	if s.agentSocket == "" && s.agentClient == nil {
+		return nil
+	}
+	return func() (bool, bool) {
+		client, err := s.agentClientOrNil()
+		if err != nil || client == nil {
+			return false, false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), nodeCordonProbeTimeout)
+		defer cancel()
+		health, err := client.HostHealth(ctx)
+		if err != nil || health.HostUnschedulable == nil {
+			return false, false
+		}
+		return *health.HostUnschedulable, true
+	}
 }
 
 func (s *firecrackerBackendServices) warmPullRequestID(image string) string {

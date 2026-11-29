@@ -171,6 +171,9 @@ func run() error {
 			Settings: readinessSettings(configPath, stateRoot),
 		})
 		serviceOptions = append(serviceOptions, agentserver.WithHostReadyProbe(hostReadyManager.Health))
+		// The same pass observes spec.unschedulable; the Fastlets read it
+		// through the health endpoint to fence a cordoned node.
+		serviceOptions = append(serviceOptions, agentserver.WithNodeCordonProbe(hostReadyManager.Cordoned))
 		klog.InfoS("node readiness manager enabled", "node", nodeName,
 			"assetsDir", config.NodeReadiness.AssetsDir, "config", configPath)
 	}
@@ -209,6 +212,9 @@ func run() error {
 	}
 	if hostReadyManager != nil {
 		go hostReadyManager.Run(ctx)
+		// The cordon is a maintenance fence that must propagate in seconds;
+		// the full readiness pass stays on its minutes-long cadence.
+		go hostReadyManager.RunCordonWatch(ctx)
 	}
 	if err := server.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		return err
