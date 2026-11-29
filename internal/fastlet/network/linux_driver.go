@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -41,6 +42,11 @@ type inputCommandRunner interface {
 	RunInput(ctx context.Context, input []byte, command string, args ...string) ([]byte, error)
 }
 
+// execWaitDelay bounds how long RunInput keeps waiting for the output pipe to
+// close after the command's process group has been killed. The pipe can outlive
+// the kill only if a descendant escaped the group, so this is a backstop.
+const execWaitDelay = 2 * time.Second
+
 type ExecRunner struct{}
 
 func (ExecRunner) Run(ctx context.Context, command string, args ...string) ([]byte, error) {
@@ -52,6 +58,27 @@ func (ExecRunner) RunInput(ctx context.Context, input []byte, command string, ar
 	if input != nil {
 		process.Stdin = bytes.NewReader(input)
 	}
+	// A shell wrapper leaves its children (`ip`, `tc`, `sysctl`,
+	// `iptables-restore`) running, and they inherit the output pipe. Killing
+	// only the direct child leaves CombinedOutput blocked until those
+	// grandchildren exit on their own, which is how a 2s reset timeout turns
+	// into a multi-second stall while the node keeps taking load. Put the
+	// command in its own process group, kill the whole group on cancellation,
+	// and bound how long the pipe may outlive the kill.
+	process.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	process.Cancel = func() error {
+		if process.Process == nil {
+			return os.ErrProcessDone
+		}
+		if err := syscall.Kill(-process.Process.Pid, syscall.SIGKILL); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		return nil
+	}
+	process.WaitDelay = execWaitDelay
 	output, err := process.CombinedOutput()
 	if err != nil {
 		return output, fmt.Errorf("%s %s: %w: %s", command, strings.Join(args, " "), err, strings.TrimSpace(string(output)))
