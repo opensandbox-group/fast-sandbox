@@ -39,6 +39,37 @@ func TestServiceHealthHostReadyProbe(t *testing.T) {
 	require.Equal(t, summary, health.HostState)
 }
 
+// TestServiceHealthNodeCordonProbe wires the node's cordon state next to
+// hostReady. An unobserved node stays absent (not "uncordoned"), so a
+// Fastlet without a node reconciler cannot mistake silence for a fence.
+func TestServiceHealthNodeCordonProbe(t *testing.T) {
+	stateRoot := t.TempDir()
+	state, err := agentstate.New(stateRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = state.Close() })
+
+	cordoned := false
+	observed := false
+	service := NewService(newFakePuller(), state, stateRoot, WithNodeCordonProbe(func() (bool, bool) {
+		return cordoned, observed
+	}))
+	health, err := service.Health(context.Background())
+	require.NoError(t, err)
+	require.Nil(t, health.HostUnschedulable, "an unread node is reported as absent")
+
+	observed = true
+	health, err = service.Health(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, health.HostUnschedulable)
+	require.False(t, *health.HostUnschedulable)
+
+	cordoned = true
+	health, err = service.Health(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, health.HostUnschedulable)
+	require.True(t, *health.HostUnschedulable)
+}
+
 func TestServiceHealthWithoutHostReadyProbe(t *testing.T) {
 	stateRoot := t.TempDir()
 	state, err := agentstate.New(stateRoot)
@@ -50,4 +81,5 @@ func TestServiceHealthWithoutHostReadyProbe(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, health.HostReady, "no readiness probe configured = readiness manager disabled")
 	require.Empty(t, health.HostState)
+	require.Nil(t, health.HostUnschedulable, "no cordon probe configured = node reconciler disabled")
 }

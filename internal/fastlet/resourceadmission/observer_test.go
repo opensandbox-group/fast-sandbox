@@ -135,6 +135,99 @@ func TestObserverBlocksOOMPSIAndNodePressure(t *testing.T) {
 	}
 }
 
+// TestObserverBlocksOnCordonedNode is the Fastlet half of #282: a cordoned
+// node turns the resource admission BLOCKED with the maintenance reason, which
+// the heartbeat and Create responses carry like HOST_MEMORY_PRESSURE.
+func TestObserverBlocksOnCordonedNode(t *testing.T) {
+	reader := &sequenceReader{samples: []Sample{
+		{MemoryCurrentBytes: 50, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true},
+		{MemoryCurrentBytes: 50, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true, NodeCordoned: true, NodeCordonedObserved: true},
+	}}
+	observer, err := NewObserver(reader, &recordingSetter{}, testConfig())
+	require.NoError(t, err)
+
+	state, reason := observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateOpen, state)
+	require.Empty(t, reason)
+
+	state, reason = observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateBlocked, state)
+	require.Equal(t, fastletapi.AdmissionReasonNodeUnschedulable, reason)
+}
+
+// TestObserverCordonOutranksMissingMemoryTelemetry keeps the fence decisive
+// while the cgroup read is failing: the maintenance signal does not depend on
+// the memory telemetry, and UNKNOWN would leave the reason unactionable.
+func TestObserverCordonOutranksMissingMemoryTelemetry(t *testing.T) {
+	reader := WithNodeFence(
+		&sequenceReader{samples: []Sample{{}}, errs: []error{errors.New("cgroup removed")}},
+		func() (bool, bool) { return true, true },
+	)
+	observer, err := NewObserver(reader, &recordingSetter{}, testConfig())
+	require.NoError(t, err)
+
+	state, reason := observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateBlocked, state)
+	require.Equal(t, fastletapi.AdmissionReasonNodeUnschedulable, reason)
+}
+
+// TestObserverUncordonPublishesTheMemoryVerdict keeps the cordon from being a
+// memory reset: the memory state machines run while cordoned, so lifting the
+// cordon publishes the current verdict. A healthy node opens without an extra
+// hysteresis wait, and a node whose memory was blocked before the cordon
+// stays blocked.
+func TestObserverUncordonPublishesTheMemoryVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		usage      uint64
+		wantState  fastletapi.AdmissionState
+		wantReason fastletapi.AdmissionReason
+	}{
+		{name: "healthy memory reopens", usage: 50, wantState: fastletapi.AdmissionStateOpen},
+		{name: "memory block survives", usage: 95, wantState: fastletapi.AdmissionStateBlocked, wantReason: fastletapi.AdmissionReasonFastletMemoryHighWatermark},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &sequenceReader{samples: []Sample{
+				{MemoryCurrentBytes: tc.usage, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true, NodeCordoned: true, NodeCordonedObserved: true},
+				{MemoryCurrentBytes: tc.usage, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true, NodeCordoned: false, NodeCordonedObserved: true},
+			}}
+			observer, err := NewObserver(reader, &recordingSetter{}, testConfig())
+			require.NoError(t, err)
+
+			state, reason := observer.ObserveOnce()
+			require.Equal(t, fastletapi.AdmissionStateBlocked, state)
+			require.Equal(t, fastletapi.AdmissionReasonNodeUnschedulable, reason)
+
+			state, reason = observer.ObserveOnce()
+			require.Equal(t, tc.wantState, state)
+			require.Equal(t, tc.wantReason, reason)
+		})
+	}
+}
+
+// TestObserverHoldsTheFenceWhileTheNodeIsUnobservable keeps an unreachable
+// agent from both lifting a cordon and flapping admission.
+func TestObserverHoldsTheFenceWhileTheNodeIsUnobservable(t *testing.T) {
+	reader := &sequenceReader{samples: []Sample{
+		{MemoryCurrentBytes: 50, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true, NodeCordoned: true, NodeCordonedObserved: true},
+		{MemoryCurrentBytes: 50, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true},
+		{MemoryCurrentBytes: 50, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true},
+	}}
+	setter := &recordingSetter{}
+	observer, err := NewObserver(reader, setter, testConfig())
+	require.NoError(t, err)
+
+	state, reason := observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateBlocked, state)
+	require.Equal(t, fastletapi.AdmissionReasonNodeUnschedulable, reason)
+
+	transitions := len(setter.states)
+	state, reason = observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateBlocked, state, "no node observation must not open admission")
+	require.Equal(t, fastletapi.AdmissionReasonNodeUnschedulable, reason)
+	require.Len(t, setter.states, transitions, "holding the fence must not write a redundant state")
+}
+
 func TestObserverRestartsBothRecoveriesBelowHostRecoveryWatermark(t *testing.T) {
 	pressured := memorySample(80, 0.05)
 	pressured.OOMKills = 1

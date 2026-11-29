@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/klog/v2"
 )
 
 // The scheduling labels the reconciler manages. They already existed in
@@ -78,9 +80,15 @@ func (c ClientsetNodeClient) PatchNodeStatus(ctx context.Context, name string, p
 // NodeReconciler converges one node's labels and condition onto the
 // readiness report. Patches are computed against the observed node, so an
 // unchanged pass is a no-op (the 5-minute recheck does not churn the API).
+// The same GetNode observes spec.unschedulable, so the agent reports a
+// cordon without a second read and without any new RBAC.
 type NodeReconciler struct {
 	client   NodeClient
 	nodeName string
+
+	mu            sync.RWMutex
+	unschedulable bool
+	observed      bool
 }
 
 // NewNodeReconciler builds the reconciler for one node.
@@ -97,6 +105,7 @@ func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, 
 	if err != nil {
 		return fmt.Errorf("get node %s: %w", r.nodeName, err)
 	}
+	r.recordCordon(node.Spec.Unschedulable)
 	if patch := labelPatch(node, report.Ready, cpuTemplate, cpuIdentity, cpuStepping); patch != nil {
 		if err := r.client.PatchNode(ctx, r.nodeName, patch); err != nil {
 			return fmt.Errorf("patch node %s labels: %w", r.nodeName, err)
@@ -108,6 +117,40 @@ func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, 
 		}
 	}
 	return nil
+}
+
+// ObserveCordon reads the Node solely for spec.unschedulable. It runs on a
+// short cadence independent of the full readiness pass, so a cordon fences
+// admission in seconds instead of waiting for the next (minutes-long) pass.
+// A failed read keeps the last observation; the caller does not treat an
+// error as "uncordoned".
+func (r *NodeReconciler) ObserveCordon(ctx context.Context) {
+	node, err := r.client.GetNode(ctx, r.nodeName)
+	if err != nil {
+		klog.V(1).ErrorS(err, "node cordon observation failed; keeping the last state", "node", r.nodeName)
+		return
+	}
+	r.recordCordon(node.Spec.Unschedulable)
+}
+
+// recordCordon stores the cordon observed by the pass. A failed read keeps
+// the previous observation: the agent cannot tell "uncordoned" from "cannot
+// read", and the Fastlet fence must not flap on a transient API error.
+func (r *NodeReconciler) recordCordon(unschedulable bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unschedulable = unschedulable
+	r.observed = true
+}
+
+// Cordoned reports whether the last observed Node carried spec.unschedulable
+// (kubectl cordon), and whether any pass has observed the Node yet. The
+// second value is false while the reconciler has not read the Node, so
+// consumers can tell "not cordoned" from "unknown".
+func (r *NodeReconciler) Cordoned() (bool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.unschedulable, r.observed
 }
 
 // labelPatch returns the metadata patch moving the labels to the desired

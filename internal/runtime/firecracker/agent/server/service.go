@@ -59,6 +59,10 @@ type Service struct {
 	// hostReady reports the node-readiness check outcome (ready flag +
 	// summary); nil when the hostready manager is not running.
 	hostReady func() (bool, string)
+	// nodeCordoned reports the node's cordon state (spec.unschedulable) and
+	// whether it has been observed; nil when the hostready manager is not
+	// running.
+	nodeCordoned func() (bool, bool)
 }
 
 // NewService assembles the stage-1 backend. When the pull client also
@@ -97,6 +101,15 @@ func WithP2PProbe(p2pUp func() bool) ServiceOption {
 // host verdict.
 func WithHostReadyProbe(hostReady func() (bool, string)) ServiceOption {
 	return func(service *Service) { service.hostReady = hostReady }
+}
+
+// WithNodeCordonProbe wires the node's cordon state (spec.unschedulable as
+// observed by the hostready reconciler) into Health. The boolean pair is
+// (cordoned, observed); an unobserved node is reported as absent rather
+// than uncordoned. Like HostReady it only describes the host: admission
+// decisions are the Fastlet's.
+func WithNodeCordonProbe(nodeCordoned func() (bool, bool)) ServiceOption {
+	return func(service *Service) { service.nodeCordoned = nodeCordoned }
 }
 
 // PinImage pulls the image (if not already cached) and records one pin.
@@ -226,6 +239,11 @@ func (s *Service) Health(_ context.Context) (agentprotocol.HealthResponse, error
 		ready, summary := s.hostReady()
 		response.HostReady = &ready
 		response.HostState = summary
+	}
+	if s.nodeCordoned != nil {
+		if cordoned, observed := s.nodeCordoned(); observed {
+			response.HostUnschedulable = &cordoned
+		}
 	}
 	return response, nil
 }

@@ -39,7 +39,12 @@ type BackendConfig struct {
 type AssembledBackend struct {
 	Backend runtimecontract.Backend
 	Probe   runtimecontract.ProbeFunc
-	Close   func() error
+	// NodeCordonProbe reports the node's cordon state (spec.unschedulable)
+	// as observed by the runtime-agent, plus whether it was observed at all.
+	// Nil when the backend cannot observe the Node (local mode, or a runtime
+	// without an agent); the Fastlet then keeps its historical admission.
+	NodeCordonProbe func() (cordoned, observed bool)
+	Close           func() error
 }
 
 var (

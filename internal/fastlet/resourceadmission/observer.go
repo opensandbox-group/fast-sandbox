@@ -15,6 +15,15 @@ type Sample struct {
 	MemoryPSIAvg10     float64
 	HostAvailableRatio float64
 	HostMemoryObserved bool
+	// NodeCordoned reports that the node is cordoned (spec.unschedulable),
+	// as observed through the runtime-agent. It is a maintenance fence, not
+	// a memory signal: it blocks admission regardless of the memory
+	// telemetry.
+	NodeCordoned bool
+	// NodeCordonedObserved reports whether the cordon state was observed
+	// for this sample. False when the Fastlet has no runtime-agent socket
+	// (local mode) or the agent is unreachable.
+	NodeCordonedObserved bool
 }
 
 type Reader interface {
@@ -112,9 +121,11 @@ func (o *Observer) ObserveOnce() (fastletapi.AdmissionState, fastletapi.Admissio
 
 func (o *Observer) observe() {
 	sample, err := o.reader.Read()
+	telemetryInvalid := false
 	hostObservationRequired := o.config.NodeLowWatermark > 0 || o.config.NodeRecoveryWatermark > 0
 	if err != nil || sample.MemoryLimitBytes == 0 ||
 		(hostObservationRequired && !sample.HostMemoryObserved) {
+		telemetryInvalid = true
 		o.hostRecoverySamples = 0
 		o.localHighSamples = 0
 		o.localRecoverySamples = 0
@@ -125,21 +136,38 @@ func (o *Observer) observe() {
 		if o.localState == fastletapi.AdmissionStateOpen {
 			o.localState = fastletapi.AdmissionStateUnknown
 		}
-		o.transition(fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
-		return
+	} else {
+		firstValidSample := !o.initialized
+		oomIncreased := o.initialized && sample.OOMKills > o.lastOOMKills
+		o.initialized = true
+		o.lastOOMKills = sample.OOMKills
+
+		hostWasBlocked := o.hostState == fastletapi.AdmissionStateBlocked
+		o.observeHostMemory(sample.HostAvailableRatio, firstValidSample)
+		hostRecovered := hostWasBlocked && o.hostState == fastletapi.AdmissionStateOpen
+		o.observeLocalMemory(sample, oomIncreased, firstValidSample, hostRecovered)
 	}
+	o.publish(sample, telemetryInvalid)
+}
 
-	firstValidSample := !o.initialized
-	oomIncreased := o.initialized && sample.OOMKills > o.lastOOMKills
-	o.initialized = true
-	o.lastOOMKills = sample.OOMKills
-
-	hostWasBlocked := o.hostState == fastletapi.AdmissionStateBlocked
-	o.observeHostMemory(sample.HostAvailableRatio, firstValidSample)
-	hostRecovered := hostWasBlocked && o.hostState == fastletapi.AdmissionStateOpen
-	o.observeLocalMemory(sample, oomIncreased, firstValidSample, hostRecovered)
-
+// publish applies the cordon override to the memory verdict. The memory
+// state machines keep running on every sample, cordoned or not, so
+// uncordoning publishes the current verdict: a memory block held before the
+// cordon is not lost, and a node whose memory is healthy opens without an
+// extra hysteresis wait. The cordon itself outranks both the memory verdict
+// and a telemetry gap.
+func (o *Observer) publish(sample Sample, telemetryInvalid bool) {
+	holdingFence := o.publishedState == fastletapi.AdmissionStateBlocked &&
+		o.publishedReason == fastletapi.AdmissionReasonNodeUnschedulable
 	switch {
+	case sample.NodeCordonedObserved && sample.NodeCordoned:
+		o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonNodeUnschedulable)
+	case !sample.NodeCordonedObserved && holdingFence:
+		// Blind to the Node: hold the fence instead of guessing, so an
+		// unreachable agent can neither lift a cordon nor flap admission.
+		return
+	case telemetryInvalid:
+		o.transition(fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
 	case o.hostState == fastletapi.AdmissionStateBlocked:
 		o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
 	case o.localState == fastletapi.AdmissionStateBlocked:

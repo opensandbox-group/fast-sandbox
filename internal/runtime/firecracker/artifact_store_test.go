@@ -25,6 +25,7 @@ import (
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
 
 const (
@@ -681,6 +682,10 @@ func (s *stallingPublishAgent) PreparePublishImage(ctx context.Context, requestI
 		return p.PreparePublishImage(ctx, requestID, kind, key, dir)
 	}
 	return PublishOutcome{}, errors.New("prepare unsupported")
+}
+
+func (a *artifactStoreTestAgent) HostHealth(context.Context) (agentprotocol.HealthResponse, error) {
+	return agentprotocol.HealthResponse{}, nil
 }
 
 func (a *artifactStoreTestAgent) PinImage(context.Context, string, string) (string, error) {
