@@ -1338,7 +1338,10 @@ func TestConstructPodUsesRuntimeProfileAndFixedResources(t *testing.T) {
 	propagation := volumeMount(pod, "fast-sandbox-netns")
 	require.NotNil(t, propagation)
 	require.Equal(t, corev1.MountPropagationBidirectional, *propagation)
-	configuredReconciler := *reconciler
+	configuredReconciler := &SandboxPoolReconciler{
+		Scheme: reconciler.Scheme, Catalog: reconciler.Catalog,
+		FastletProxyImage: reconciler.FastletProxyImage, RouteVerifyPublicKey: reconciler.RouteVerifyPublicKey,
+	}
 	configuredReconciler.FastletProxyResources = corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
 			corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("1Gi"),
@@ -1574,7 +1577,9 @@ func TestScaleDownDrainsEmptyFastletBeforeDeletion(t *testing.T) {
 
 	// A fresh reconciler instance resumes from the durable Pod annotation and
 	// removes the already-empty Fastlet without relying on process memory.
-	replacement := *reconciler
+	replacement := &SandboxPoolReconciler{
+		Client: k8sClient, Scheme: reconciler.Scheme, Catalog: reconciler.Catalog, FastletDrainer: drainer,
+	}
 	_, err = replacement.Reconcile(context.Background(), poolRequest(pool))
 	require.NoError(t, err)
 	var deleted corev1.Pod

@@ -148,8 +148,13 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 			var pods corev1.PodList
 			requireNoError(t, k8sClient.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"fast-sandbox.io/pool": pool.Name}), "list ResourceAware Fastlets")
 			for index := range pods.Items {
-				pod := &pods.Items[index]
-				requireNoError(t, addPodFinalizer(ctx, k8sClient, client.ObjectKeyFromObject(pod), holdFinalizer), "hold ResourceAware Fastlet deletion")
+				key := client.ObjectKeyFromObject(&pods.Items[index])
+				requireNoError(t, addPodFinalizer(ctx, k8sClient, key, holdFinalizer), "hold ResourceAware Fastlet deletion")
+				defer func() {
+					if err := removePodFinalizer(ctx, k8sClient, key, holdFinalizer); err != nil {
+						t.Errorf("release hold on %s: %v", key.Name, err)
+					}
+				}()
 			}
 			scaleDownRequestedAt := time.Now()
 			requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -206,6 +211,11 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 				var current corev1.Pod
 				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&drainingPod), &current)
 				if apierrors.IsNotFound(err) {
+					// Keep the serving Fastlet available until its remaining runtimes acknowledge deletion.
+					for _, sandbox := range []*apiv1alpha2.Sandbox{second, third} {
+						requireNoError(t, k8sClient.Delete(waitCtx, sandbox), "delete remaining ResourceAware Sandbox")
+						requireNoError(t, fixture.WaitForSandboxDeleted(waitCtx, client.ObjectKeyFromObject(sandbox)), "wait for remaining Sandbox deletion")
+					}
 					return ctx
 				}
 				requireNoError(t, err, "wait for ResourceAware draining Fastlet deletion")

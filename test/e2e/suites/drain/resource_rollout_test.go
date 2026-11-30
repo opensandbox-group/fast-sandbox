@@ -587,3 +587,107 @@ func observePartialSurge(pods []corev1.Pod, oldRevision string) (live, old, drai
 	}
 	return live, old, drainingOld, pending, replacement
 }
+
+func TestResourceAwareRolloutRetiresWithFullReplacement(t *testing.T) {
+	suiteenv.RequireBasic(t)
+	feature := features.New("resource-aware-full-replacement").WithLabel("suite", "drain").
+		Assess("retire the drained old Fastlet while the adopted replacement is full", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+			checkResourceAwareFullReplacement(ctx, t)
+			return ctx
+		}).Feature()
+	testSuite.Env().Test(t, feature)
+}
+
+func checkResourceAwareFullReplacement(ctx context.Context, t *testing.T) {
+	t.Helper()
+	kube := testSuite.MustKubeClient(t)
+	namespace := testSuite.AllocateNamespace("full-replacement")
+	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create rollout namespace")
+	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
+	pool := resourceAwareDrainPool(namespace)
+	pool.Spec.MaxSandboxesPerPod = 2
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1}
+	_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
+	requireNoError(t, err, "create 1/1 Pool with no buffer")
+	key := client.ObjectKeyFromObject(pool)
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	_, err = fixture.WaitForReadyFastletPods(ctx, key, 1)
+	requireNoError(t, err, "wait for original Fastlet")
+	oldSandbox := drainSandbox(namespace, "original", pool.Name, "docker.io/library/alpine:latest")
+	requireNoError(t, kube.Create(ctx, oldSandbox), "create workload on old Fastlet")
+	oldPlacement := waitAssigned(ctx, t, fixture, oldSandbox).Status.Placement
+	oldKey := client.ObjectKey{Namespace: namespace, Name: oldPlacement.FastletName}
+	requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := kube.Get(ctx, key, pool); err != nil {
+			return err
+		}
+		pool.Spec.MaxSandboxesPerPod = 1
+		return kube.Update(ctx, pool)
+	}), "roll out single-slot Fastlets")
+
+	var replacement corev1.Pod
+	var old corev1.Pod
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 70*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := kube.Get(ctx, oldKey, &old); err != nil {
+			return false, err
+		}
+		id := old.Annotations[placement.AnnotationDrainID]
+		if old.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade || id == "" {
+			return false, nil
+		}
+		var pods corev1.PodList
+		if err := kube.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"fast-sandbox.io/pool": pool.Name}); err != nil {
+			return false, err
+		}
+		for _, pod := range pods.Items {
+			if pod.Annotations["fast-sandbox.io/pool-adoption"] == string(old.UID)+"/"+id && podReady(&pod) {
+				replacement = pod
+				return true, nil
+			}
+		}
+		return false, nil
+	}), "observe durable adoption while the original Sandbox keeps running")
+	busy := drainSandbox(namespace, "fills-replacement", pool.Name, "docker.io/library/alpine:latest")
+	requireNoError(t, kube.Create(ctx, busy), "fill the adopted replacement")
+	if placement := waitAssigned(ctx, t, fixture, busy).Status.Placement; placement.FastletPodUID != replacement.UID {
+		t.Fatalf("expected single-slot replacement %s, got %s", replacement.UID, placement.FastletPodUID)
+	}
+	t.Logf("old Pod %s drain %s; adopted single-slot Pod %s now runs Sandbox %s",
+		old.UID, old.Annotations[placement.AnnotationDrainID], replacement.UID, busy.Name)
+
+	// Let periodic Fastlet observations include the newly committed slot
+	// before the original Sandbox releases the old Fastlet.
+	requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(oldSandbox), oldSandbox); err != nil {
+			return err
+		}
+		expiry := metav1.NewTime(time.Now().Add(25 * time.Second))
+		oldSandbox.Spec.ExpireTime = &expiry
+		return kube.Update(ctx, oldSandbox)
+	}), "schedule old Sandbox expiration after the full replacement is observed")
+	_, err = fixture.WaitForSandbox(ctx, client.ObjectKeyFromObject(oldSandbox), func(current *apiv1alpha2.Sandbox) bool {
+		return current.Status.Runtime.State == apiv1alpha2.RuntimeStopped
+	})
+	requireNoError(t, err, "wait for the original Sandbox to expire")
+	t.Logf("original Sandbox stopped at TTL on %s", old.UID)
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		err := kube.Get(ctx, oldKey, &old)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		if !apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if err := kube.Get(ctx, key, pool); err != nil {
+			return false, err
+		}
+		return pool.Status.FastletRevision == replacement.Annotations[placement.AnnotationPodTemplateHash] &&
+			pool.Status.Upgrade != nil && pool.Status.Upgrade.Phase == "Completed", nil
+	}), "old Fastlet must be deleted and rollout must complete with the replacement still full")
+	if status := waitAssigned(ctx, t, fixture, busy).Status; status.Runtime.State != apiv1alpha2.RuntimeReady ||
+		status.Placement.FastletPodUID != replacement.UID {
+		t.Fatalf("replacement Sandbox lost its runtime or assignment: %+v", status)
+	}
+}

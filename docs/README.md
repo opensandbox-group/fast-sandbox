@@ -67,7 +67,7 @@ implementation. Pages for planned changes identify their implementation status.
 - [Resource-aware overcommit placement](design/resource-aware-overcommit-placement.md)
   — implemented from [Issue #115](https://github.com/opensandbox-group/fast-sandbox/issues/115)
 - [SandboxPool scaling and rolling upgrades](design/sandboxpool-scaling-and-rolling-upgrades.md)
-  — design for the ResourceAware controller refactor
+  — ResourceAware scaling, mixed admission, and rollout rules
 
 ## Documentation policy
 

@@ -1,0 +1,228 @@
+package reconciler
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/placement"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+)
+
+func TestRolloutRegressionFullReplacement(t *testing.T) {
+	pool := resourceAwareScalingPool()
+	pool.UID = "pool"
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1}
+	now := time.Now()
+	old := surgeTestPod("old", "v1", true)
+	replacement := surgeTestPod("replacement", "v2", true)
+	for _, pod := range []*corev1.Pod{&old, &replacement} {
+		pod.UID = types.UID(pod.Name)
+		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))}
+	}
+	old.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+	old.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonPlannedUpgrade
+	old.Annotations[placement.AnnotationDrainID] = "retire"
+	replacement.Annotations[annotationPoolSurge] = poolAnnotationTrue
+	info := resourceAwareControllerFastlet(replacement.Name, string(replacement.UID), 1, fastletapi.AdmissionStateOpen, now)
+	info.Admission.Capacity = 1
+	info.ResourceReceivedAt = now
+	demand := poolDemand{observedAt: now, observedFastlets: map[string]placement.FastletInfo{podIdentity(&replacement): info}}
+	s := makeResourcePoolSnapshot(pool, []corev1.Pod{old, replacement}, &replacement, resourceAwareCommitmentCapacity(pool), demand)
+	require.Empty(t, s.serving)
+	require.NotNil(t, s.usableSurge(), "a healthy full replacement can claim a steady slot")
+	require.EqualValues(t, 1, s.readyTargets())
+	require.True(t, s.canServeWithout(&old), "at zero buffer, full healthy capacity can keep serving its work")
+
+	delete(replacement.Annotations, annotationPoolSurge)
+	replacement.Annotations[annotationPoolAdoption] = poolAdoptionKey(old.UID, "retire")
+	s = makeResourcePoolSnapshot(pool, []corev1.Pod{old, replacement}, &replacement, resourceAwareCommitmentCapacity(pool), demand)
+	require.True(t, s.retirementAdopted(&old))
+
+	pool.Spec.Capacity.BufferMin = 1
+	require.False(t, s.canServeWithout(&old), "a full Pod contributes no free slots")
+	plan := resourcePoolPlan{}
+	s.planReadyRetirements(resourcePoolCapacity{steady: 1, target: 1}, &plan)
+	require.Len(t, plan.advance, 1, "an already fenced and covered old Pod can finish its drain")
+}
+
+func TestRolloutRegressionResumeIntent(t *testing.T) {
+	for _, state := range []apiv1alpha2.RuntimeState{apiv1alpha2.RuntimePaused, apiv1alpha2.RuntimeStopped} {
+		t.Run(string(state), func(t *testing.T) {
+			h := newPlannedUpgradeHarness(t, 2, 2, false)
+			ctx := t.Context()
+			pod := getFastletPod(t, h.client, "old-0")
+			pod.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+			pod.Annotations[placement.AnnotationDrainID] = "attempt"
+			pod.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonPlannedUpgrade
+			require.NoError(t, h.client.Update(ctx, pod))
+			h.drainer.respond = func(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+				sandbox := assignedSandbox("resuming", pod.Name, string(pod.UID))
+				sandbox.Status = apiv1alpha2.SandboxStatus{}
+				sandbox.Status.Runtime.State = state
+				require.NoError(t, assignment.SetAssignmentAnnotation(&sandbox, assignment.AssignmentEnvelope{
+					Version: assignment.AssignmentEnvelopeVersion, FastletName: pod.Name, FastletPodUID: string(pod.UID),
+					Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "instance-1",
+					RuntimeProfileHash: "runtime", ResourceProfileHash: "resources", InfraRevision: "infra",
+				}))
+				require.NoError(t, h.client.Create(ctx, &sandbox))
+				return resourcePoolEmptyDrainACK(request)
+			}
+			require.NoError(t, h.reconciler.advanceResourcePoolDrain(ctx, resourcePoolSnapshot{pool: h.pool}, pod, h.pool.Generation))
+			unassigned, err := h.reconciler.resourcePoolPodUnassigned(ctx, h.pool, pod)
+			require.NoError(t, err)
+			require.False(t, unassigned)
+			current := getFastletPod(t, h.client, pod.Name)
+			require.Equal(t, "attempt", current.Annotations[placement.AnnotationDrainAckedID])
+			require.Nil(t, current.DeletionTimestamp)
+		})
+	}
+}
+
+func TestRolloutRegressionUpgradeRetryDoesNotStarveExpansion(t *testing.T) {
+	pool := resourceAwareScalingPool()
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 3, PoolMax: 3}
+	old := surgeTestPod("old", "v1", true)
+	s := resourcePoolSnapshot{pool: pool, revision: "v2", pods: []corev1.Pod{old, surgeTestPod("new-a", "v2", true), surgeTestPod("new-b", "v2", true)}}
+	for _, tc := range []struct {
+		name string
+		plan resourcePoolPlan
+	}{
+		{name: "advance", plan: resourcePoolPlan{advance: []*corev1.Pod{&old}}},
+		{name: "cancel-early", plan: resourcePoolPlan{
+			status: &apiv1alpha2.PoolUpgradeStatus{EarlyRemoval: &apiv1alpha2.PoolEarlyRemoval{OldPodUID: "old-uid"}},
+			action: resourcePoolAction{kind: poolCancelDrain, pod: &old},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.planResourcePoolScaling(resourcePoolCapacity{target: 3, steady: 2}, 3, &tc.plan)
+			require.Equal(t, 1, tc.plan.action.count+tc.plan.independentCreate.count)
+		})
+	}
+}
+
+func TestRolloutRegressionEarlyCancelCanReleaseAfterRecoveryWindow(t *testing.T) {
+	pool := resourceAwareScalingPool()
+	now := time.Now()
+	old := surgeTestPod("old", "v1", true)
+	old.UID = "old-uid"
+	old.Annotations[annotationPoolRecovery] = now.Add(-poolRecoveryWindow-time.Second).Format(time.RFC3339Nano) + "/attempt"
+	s := resourcePoolSnapshot{pool: pool, revision: "v2", pods: []corev1.Pod{old}, demand: poolDemand{observedAt: now}}
+	early := &apiv1alpha2.PoolEarlyRemoval{OldPodUID: string(old.UID), DrainID: "attempt", TargetRevision: s.revision}
+	_, released := s.recoverEarlyRemoval(early)
+	require.True(t, released, "the exact old Pod still exists and acknowledged cancellation")
+	s.pods = nil
+	_, released = s.recoverEarlyRemoval(early)
+	require.False(t, released, "an absent old Pod must be replaced before release")
+}
+
+func TestRolloutRegressionTargetFloorLimitsDrainBatch(t *testing.T) {
+	pool := resourceAwareScalingPool()
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 5, BufferMin: 2, BufferMax: 2}
+	req, _ := pool.Spec.SandboxResources.RequestResources()
+	standard := placement.ResourceDemand{CPU: req.CPU, Memory: req.Memory}
+	s := resourcePoolSnapshot{pool: pool, revision: "v2", standard: standard,
+		fresh: resourceAwareFreeBin{slots: 1, resources: standard}, serving: make(map[types.UID]resourceAwareFreeBin)}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		pod := surgeTestPod(name, "v1", true)
+		pod.UID = types.UID(name)
+		s.pods = append(s.pods, pod)
+		s.serving[pod.UID] = resourceAwareFreeBin{slots: 2, resources: placement.ResourceDemand{CPU: req.CPU.DeepCopy(), Memory: req.Memory.DeepCopy()}}
+		bin := s.serving[pod.UID]
+		bin.resources.CPU.Add(req.CPU)
+		bin.resources.Memory.Add(req.Memory)
+		s.serving[pod.UID] = bin
+	}
+	p := s.planCapacity(&SandboxPoolReconciler{}, nil)
+	require.Equal(t, 2, p.target)
+	require.Equal(t, 3, len(p.drain))
+}
+
+func TestRolloutRegressionOldSandboxDoesNotInflateTargetTemplate(t *testing.T) {
+	pool := resourceAwareScalingPool()
+	pool.Spec.Capacity.BufferMin = 1
+	req, _ := pool.Spec.SandboxResources.RequestResources()
+	standard := placement.ResourceDemand{CPU: req.CPU, Memory: req.Memory}
+	old := surgeTestPod("old", "v1", true)
+	old.UID = "old-uid"
+	sandbox := assignedSandbox("existing", old.Name, string(old.UID))
+	sandbox.Spec.PoolRef = pool.Name
+	sandbox.Status.Runtime.State = apiv1alpha2.RuntimeReady
+	s := resourcePoolSnapshot{pool: pool, revision: "v2", standard: standard,
+		pods: []corev1.Pod{old}, fresh: resourceAwareFreeBin{slots: 1, resources: standard},
+		demand: poolDemand{sandboxes: []apiv1alpha2.Sandbox{sandbox}}}
+	s.work, s.unknownAssignments = poolPodAssignments(pool.Name, s.demand.sandboxes)
+	require.Equal(t, 1, s.targetTemplateDemandFloor(), "the old Sandbox keeps running on the old Pod")
+}
+
+func TestRolloutRegressionUnschedulableClockTracksEachPod(t *testing.T) {
+	r := &SandboxPoolReconciler{}
+	s := resourcePoolSnapshot{pool: resourceAwareScalingPool(), revision: "v2", demand: poolDemand{observedAt: time.Now()}}
+	a := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "a"}}
+	b := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "b"}}
+	require.Zero(t, r.poolBlockedFor(s, []*corev1.Pod{a}))
+	s.demand.observedAt = s.demand.observedAt.Add(20 * time.Second)
+	require.Zero(t, r.poolBlockedFor(s, []*corev1.Pod{a, b}))
+	s.demand.observedAt = s.demand.observedAt.Add(15 * time.Second)
+	require.Equal(t, 15*time.Second, r.poolBlockedFor(s, []*corev1.Pod{a, b}))
+	require.Equal(t, 35*time.Second, r.poolBlockedFor(s, []*corev1.Pod{a}), "a leaving Pod must not reset a surviving Pod's clock")
+}
+
+func TestRolloutRegressionRetryStillAppliesIndependentCreate(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 2, 3, false)
+	ctx := t.Context()
+	h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 3, PoolMax: 3}
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	pods := h.pods(t)
+	old := getFastletPod(t, h.client, "old-0")
+	old.Status.PodIP = ""
+	desired := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: h.pool.Namespace, Name: "new-steady", Labels: poolLabels(h.pool.Name),
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(h.pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))},
+	}}
+	s := resourcePoolSnapshot{pool: h.pool, pods: pods, revision: "v2"}
+	plan := resourcePoolPlan{action: resourcePoolAction{kind: poolCancelDrain, pod: old},
+		status: &apiv1alpha2.PoolUpgradeStatus{EarlyRemoval: &apiv1alpha2.PoolEarlyRemoval{OldPodUID: string(old.UID)}}}
+	capacity := resourcePoolCapacity{steady: 2, target: 3}
+	s.planResourcePoolScaling(capacity, 3, &plan)
+	require.ErrorContains(t, h.reconciler.applyResourcePoolPlan(ctx, s, desired, capacity, plan, h.pool.Generation), "has no Pod IP")
+	var created corev1.Pod
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(desired), &created))
+	require.False(t, poolIsSurge(&created))
+}
+
+func TestRolloutRegressionRetargetTransfersAdoptionOnce(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 0, 2, false)
+	ctx := t.Context()
+	h.pool.Spec.Capacity.BufferMin = 0
+	early := &apiv1alpha2.PoolEarlyRemoval{OldPodUID: "gone-uid", DrainID: "early", TargetRevision: "v2"}
+	key := poolAdoptionKey(types.UID(early.OldPodUID), early.DrainID)
+	previous := surgeTestPod("previous", "v2", true)
+	next := surgeTestPod("next", "v3", true)
+	previous.Annotations[annotationPoolAdoption] = key
+	next.Annotations[annotationPoolSurge] = poolAnnotationTrue
+	for i, pod := range []*corev1.Pod{&previous, &next} {
+		pod.Namespace = h.pool.Namespace
+		pod.UID = types.UID(fmt.Sprintf("replacement-%d", i))
+		require.NoError(t, h.client.Create(ctx, pod))
+	}
+	s := resourcePoolSnapshot{pool: h.pool, revision: "v3", pods: []corev1.Pod{previous, next}, healthy: map[types.UID]bool{next.UID: true}}
+	for _, kind := range []poolActionKind{poolReleaseObsoleteAdoption, poolAdoptSurge} {
+		action, released := s.recoverEarlyRemoval(early)
+		require.False(t, released)
+		require.Equal(t, kind, action.kind)
+		require.NoError(t, h.reconciler.applyResourcePoolAction(ctx, s, nil, resourcePoolCapacity{}, resourcePoolPlan{action: action}, h.pool.Generation))
+	}
+	_, released := s.recoverEarlyRemoval(early)
+	require.True(t, released)
+	require.Empty(t, getFastletPod(t, h.client, previous.Name).Annotations[annotationPoolAdoption])
+	require.Equal(t, key, getFastletPod(t, h.client, next.Name).Annotations[annotationPoolAdoption])
+}
