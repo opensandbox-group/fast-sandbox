@@ -415,7 +415,7 @@ pause, migrate, or evict an already running Sandbox.
 
 ## Run the automated equivalent
 
-Run every scheduling scenario, including LegacySlot regression coverage:
+Run every scheduling scenario:
 
 ```bash
 make e2e SUITE=scheduling E2E_TEST_TIMEOUT=30m

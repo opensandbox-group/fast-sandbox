@@ -344,6 +344,9 @@ spec:
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                   mode:
+                    description: |-
+                      Mode selects the Sandbox resource policy. LegacySlot is deprecated: use
+                      ResourceAware for new Pools. LegacySlot will be removed after 2.x.
                     enum:
                     - LegacySlot
                     - ResourceAware

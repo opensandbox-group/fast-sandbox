@@ -467,7 +467,11 @@ func (EndpointAccessMode) EnumDescriptor() ([]byte, []int) {
 type SandboxResourceMode int32
 
 const (
-	SandboxResourceMode_SANDBOX_RESOURCE_MODE_UNSPECIFIED    SandboxResourceMode = 0
+	SandboxResourceMode_SANDBOX_RESOURCE_MODE_UNSPECIFIED SandboxResourceMode = 0
+	// Deprecated: use SANDBOX_RESOURCE_MODE_RESOURCE_AWARE. LegacySlot will be
+	// removed after 2.x.
+	//
+	// Deprecated: Marked as deprecated in api/proto/v2/fastpath.proto.
 	SandboxResourceMode_SANDBOX_RESOURCE_MODE_LEGACY_SLOT    SandboxResourceMode = 1
 	SandboxResourceMode_SANDBOX_RESOURCE_MODE_RESOURCE_AWARE SandboxResourceMode = 2
 )
@@ -4659,10 +4663,10 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\x1fCREATE_COMPLETION_RUNTIME_READY\x10\x02*A\n" +
 	"\x12EndpointAccessMode\x12\x11\n" +
 	"\rCENTRAL_PROXY\x10\x00\x12\x18\n" +
-	"\x14DIRECT_FASTLET_PROXY\x10\x01*\x8d\x01\n" +
+	"\x14DIRECT_FASTLET_PROXY\x10\x01*\x91\x01\n" +
 	"\x13SandboxResourceMode\x12%\n" +
-	"!SANDBOX_RESOURCE_MODE_UNSPECIFIED\x10\x00\x12%\n" +
-	"!SANDBOX_RESOURCE_MODE_LEGACY_SLOT\x10\x01\x12(\n" +
+	"!SANDBOX_RESOURCE_MODE_UNSPECIFIED\x10\x00\x12)\n" +
+	"!SANDBOX_RESOURCE_MODE_LEGACY_SLOT\x10\x01\x1a\x02\b\x01\x12(\n" +
 	"$SANDBOX_RESOURCE_MODE_RESOURCE_AWARE\x10\x02*\xc0\x01\n" +
 	"\rSnapshotPhase\x12\x1e\n" +
 	"\x1aSNAPSHOT_PHASE_UNSPECIFIED\x10\x00\x12\x1a\n" +

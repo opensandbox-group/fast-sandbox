@@ -117,10 +117,10 @@ Kata supports Infra delivery through OCI bind mounts, image/template baking, pre
 
 ## Pool policy and per-Sandbox limits
 
-Legacy Pools apply one fixed CPU, memory, and PID profile to every Sandbox.
-ResourceAware Pools use that flat profile as the default limit but may accept
-different per-Sandbox CPU and memory limits. Callers never provide requests;
-Fast Sandbox derives them from separate Pool CPU and memory overcommit ratios.
+Pools apply one default CPU, memory, and PID profile to every Sandbox.
+ResourceAware Pools may accept different per-Sandbox CPU and memory limits.
+Callers never provide requests; Fast Sandbox derives them from separate Pool
+CPU and memory overcommit ratios.
 
 For a ResourceAware Pool, the Controller derives a pure Sandbox commitment
 capacity, a child-runtime budget, and a runtime-owner envelope:
@@ -141,7 +141,6 @@ The first Fastlet container cannot override CPU or memory in ResourceAware
 mode. The platform runtime binding selects the fixed overhead added once per
 Fastlet Pod. Operators select Sandbox density through independent Pool CPU and
 memory ratios, while `maxSandboxesPerPod` remains a hard Sandbox-count bound.
-LegacySlot Pools retain explicit aggregate first-container resources.
 CPU and memory commitments are checked separately before every Create.
 Per-Sandbox limits isolate noisy neighbors. The Kubernetes Pod cgroup supplies
 the outer runtime envelope, while runtimes that have a dedicated aggregate

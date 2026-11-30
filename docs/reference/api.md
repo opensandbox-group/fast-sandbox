@@ -165,9 +165,8 @@ spec:
 Runtime names are `container`, `gvisor`, `kata-qemu`, `kata-clh`, `kata-fc`,
 `kata-dragonball`, and `firecracker`.
 
-Existing mode-less Pools keep the flat `cpu` and `memory` representation as
-LegacySlot. ResourceAware Pools retain those fields as default limits and add
-request-derivation policy:
+ResourceAware Pools use `cpu` and `memory` as default per-Sandbox limits and
+add request-derivation policy:
 
 ```yaml
 sandboxResources:
@@ -182,15 +181,14 @@ sandboxResources:
 
 Requests are `ceil(limit / ratio)` and are not public caller input. A Sandbox
 may override the default CPU and memory limits through `spec.resources.limits`
-or FastPath Create. LegacySlot rejects per-Sandbox overrides.
+or FastPath Create.
 
 In `ResourceAware` mode, the first container must not set CPU or memory
 requests or limits. The Controller derives the default request from the Pool
 ratios, the per-Fastlet commitment capacity as
 `defaultRequest * maxSandboxesPerPod`, and the runtime-owner request/limit as
 the larger of that capacity and one default Sandbox limit. Sidecars retain
-their own independent Kubernetes resources. LegacySlot keeps explicit
-first-container resources and existing aggregate overcommit behavior.
+their own independent Kubernetes resources.
 
 CPU and memory ratios are intentionally independent:
 

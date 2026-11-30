@@ -351,7 +351,9 @@ message WarmImageInfo {
 
 enum SandboxResourceMode {
   SANDBOX_RESOURCE_MODE_UNSPECIFIED = 0;
-  SANDBOX_RESOURCE_MODE_LEGACY_SLOT = 1;
+  // Deprecated: use SANDBOX_RESOURCE_MODE_RESOURCE_AWARE. LegacySlot will be
+  // removed after 2.x.
+  SANDBOX_RESOURCE_MODE_LEGACY_SLOT = 1 [deprecated = true];
   SANDBOX_RESOURCE_MODE_RESOURCE_AWARE = 2;
 }
 
