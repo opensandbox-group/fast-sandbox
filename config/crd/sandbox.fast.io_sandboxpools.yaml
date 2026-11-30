@@ -377,6 +377,17 @@ spec:
                 required:
                 - pids
                 type: object
+              upgradeStrategy:
+                description: PoolUpgradeStrategy bounds temporary Pods during a ResourceAware
+                  rollout.
+                properties:
+                  maxSurge:
+                    default: 1
+                    description: MaxSurge defaults to one when the strategy is omitted.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               warmImages:
                 description: |-
                   WarmImages are asynchronously pulled and protected from ordinary cache GC.
@@ -593,6 +604,44 @@ spec:
               summaryObservedAt:
                 format: date-time
                 type: string
+              upgrade:
+                description: PoolUpgradeStatus describes rollout progress and the
+                  outstanding early removal.
+                properties:
+                  earlyRemoval:
+                    description: PoolEarlyRemoval reserves one steady position while
+                      its old Pod is retired.
+                    properties:
+                      drainID:
+                        type: string
+                      oldPodName:
+                        type: string
+                      oldPodUID:
+                        type: string
+                      readyTargetPodsBefore:
+                        format: int32
+                        type: integer
+                      targetRevision:
+                        type: string
+                    required:
+                    - drainID
+                    - oldPodName
+                    - oldPodUID
+                    - readyTargetPodsBefore
+                    - targetRevision
+                    type: object
+                  message:
+                    type: string
+                  phase:
+                    type: string
+                  reason:
+                    type: string
+                  targetRevision:
+                    type: string
+                required:
+                - phase
+                - targetRevision
+                type: object
               warmImages:
                 items:
                   description: WarmImageStatus aggregates cache state for one configured

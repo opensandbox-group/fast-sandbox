@@ -173,18 +173,11 @@ Protected cache classes include:
 
 ## Pool scaling and drain
 
-The Pool Controller maintains minimum/maximum Fastlet counts and buffer
-capacity. ResourceAware scale-up uses the exact summed request vectors of
-pending Sandboxes plus `bufferMin`; accepted Creating and Resuming Sandboxes
-are not counted twice. Fastlets without a heartbeat contribute nominal
-capacity only during startup grace.
+The Pool Controller maintains steady Fastlet counts and spare capacity. For ResourceAware pools, it packs outstanding requests into each Fastlet's concrete slots, CPU, and memory, then counts how many standard Sandbox requests still fit. Existing commitments are counted once. A buffer-band crossing triggers a batch toward the midpoint, and in-range capacity is held for buffer-only adjustments. Starting and recovering Pods can reserve expected capacity in the plan while only healthy, current observations count for serving safety.
 
-Scale-down begins only after a continuous excess-capacity window represented
-by the `ScaleDownCandidate` Condition. It selects empty Fastlets for persisted
-drain rather than deleting an arbitrary Pod. If a scale-down candidate becomes
-loaded, its drain is canceled after timeout instead of forcing deletion.
+Ordinary ResourceAware scale-down begins after the continuous excess window tracked by `ScaleDownCandidate`. It ranks safe candidates by estimated time to empty and can cancel a drain when the Pod can restore useful capacity. Switching to an empty candidate first restores the previous Fastlet, then checks and drains the new candidate in a later Reconcile. Delete requires a matching empty drain acknowledgement and cleared assignments and admissions.
 
-The scheduling Registry excludes draining Fastlets from new placement.
+During a compatible ResourceAware rollout, healthy old and new Fastlets can both accept new work until they drain individually. New Fastlets use the desired revision. A held early-removal reservation survives controller restarts and target revision changes until a replacement can serve. Existing Sandboxes stay on their assigned Fastlets throughout the rollout. The [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) describes scheduling limits, state transitions, and recovery.
 
 ## Node-scoped cleanup
 

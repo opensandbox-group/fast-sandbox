@@ -58,6 +58,7 @@ type FastletInfo struct {
 	PodIP     string
 	NodeName  string
 	PoolName  string
+	PoolUID   string
 
 	RuntimeName         apiv1alpha2.RuntimeName
 	RuntimeProfileHash  string
@@ -135,6 +136,7 @@ type CandidateRequest struct {
 	RequiredCapability  string
 	Namespace           string
 	PoolName            string
+	PoolUID             string
 	RuntimeName         apiv1alpha2.RuntimeName
 	RuntimeProfileHash  string
 	ResourceProfileHash string
@@ -557,7 +559,7 @@ func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Dura
 	if _, excluded := request.ExcludedFastlets[info.ID]; excluded {
 		return false
 	}
-	if info.Namespace != request.Namespace || info.PoolName != request.PoolName {
+	if info.Namespace != request.Namespace || info.PoolName != request.PoolName || request.PoolUID != "" && info.PoolUID != request.PoolUID {
 		return false
 	}
 	if !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.LastHeartbeat.IsZero() {

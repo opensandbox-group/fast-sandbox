@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -68,6 +69,8 @@ type SandboxPoolReconciler struct {
 	DisableResourceAwareMemoryAdmission bool
 	DisableResourceAwarePoolScaling     bool
 	Now                                 func() time.Time
+	unschedulableMu                     sync.Mutex
+	unschedulablePools                  map[types.NamespacedName]poolUnschedulableObservation
 	// FastletAuthIssuer and FastletAuthCABundle are the control
 	// authentication anchor injected into Fastlet Pods. They come from this
 	// Pod's own projected ServiceAccount identity; when empty (a host-process
@@ -163,10 +166,14 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	logger := klog.FromContext(ctx)
 	var pool apiv1alpha2.SandboxPool
 	if err := r.Get(ctx, req.NamespacedName, &pool); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.clearPoolSchedulingObservation(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	// A deleting Pool must not replenish the children being removed.
 	if pool.DeletionTimestamp != nil {
+		r.clearPoolSchedulingObservation(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	logger = logger.WithValues("pool", req.NamespacedName.String())
@@ -213,6 +220,9 @@ func (r *SandboxPoolReconciler) reconcilePoolPods(
 	ctx context.Context, pool *apiv1alpha2.SandboxPool, fastlets poolFastletPods, desiredPod *corev1.Pod,
 	prerequisites poolPrerequisites, demand poolDemand, readyPods int32,
 ) (ctrl.Result, error) {
+	if demand.resourceAwareScaling {
+		return r.reconcileResourceAwarePool(ctx, pool, fastlets.active, desiredPod, prerequisites, demand, readyPods)
+	}
 	logger := klog.FromContext(ctx)
 	generation := pool.Generation
 	pods := fastlets.active
@@ -836,6 +846,17 @@ func additionalFastletsForDemands(
 	existing []resourceAwareFreeBin,
 	fresh resourceAwareFreeBin,
 ) (int32, bool) {
+	added, _, ok := packFastletDemands(pending, bufferMin, defaultDemand, existing, fresh)
+	return added, ok
+}
+
+func packFastletDemands(
+	pending []placement.ResourceDemand,
+	bufferMin int32,
+	defaultDemand placement.ResourceDemand,
+	existing []resourceAwareFreeBin,
+	fresh resourceAwareFreeBin,
+) (int32, []resourceAwareFreeBin, bool) {
 	demands := make([]placement.ResourceDemand, 0, len(pending)+int(bufferMin))
 	for _, demand := range pending {
 		demands = append(demands, placement.ResourceDemand{CPU: demand.CPU.DeepCopy(), Memory: demand.Memory.DeepCopy()})
@@ -882,7 +903,7 @@ func additionalFastletsForDemands(
 		}
 		if best < 0 {
 			if !resourceDemandFits(demand, fresh) {
-				return 0, false
+				return 0, nil, false
 			}
 			bins = append(bins, resourceAwareFreeBin{
 				slots: fresh.slots,
@@ -897,7 +918,7 @@ func additionalFastletsForDemands(
 		bins[best].resources.CPU.Sub(demand.CPU)
 		bins[best].resources.Memory.Sub(demand.Memory)
 	}
-	return added, true
+	return added, bins, true
 }
 
 func resourceDemandFits(demand placement.ResourceDemand, bin resourceAwareFreeBin) bool {
@@ -1921,6 +1942,9 @@ func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 		},
 		Spec: *podSpec,
 	}
+	delete(pod.Annotations, annotationPoolSurge)
+	delete(pod.Annotations, annotationPoolAdoption)
+	delete(pod.Annotations, annotationPoolRecovery)
 	if err := stampFastletPodTemplateHash(pod); err != nil {
 		return nil, err
 	}

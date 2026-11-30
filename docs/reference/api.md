@@ -154,11 +154,14 @@ spec:
 | Field | Required | Meaning |
 | --- | ---: | --- |
 | `capacity` | Yes | Pool size and idle-buffer bounds |
+| `upgradeStrategy.maxSurge` | No | Extra non-terminating Fastlet Pods allowed above the ResourceAware steady target during a rolling upgrade. Positive integer, defaults to `1`. |
 | `maxSandboxesPerPod` | Yes | Fastlet-authoritative admission limit |
 | `runtime` | Yes | Immutable runtime name |
 | `sandboxResources` | Yes | Flat default CPU/memory limits and PID limit; `mode: ResourceAware` adds separate CPU/memory overcommit ratios |
 | `warmImages` | No | Asynchronous, GC-protected cache inputs |
 | `infraComponents` | No | Inline immutable artifact/process/health/endpoint definitions |
+
+For ResourceAware pools, `bufferMin` and `bufferMax` are thresholds measured in immediately placeable standard Sandbox slots. Crossing a threshold sizes that batch toward the integer midpoint. `status.upgrade` reports the target revision, phase and any outstanding early-removal reservation. See the [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) for the status contract and operation ordering.
 | `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions; protocol mode is platform-owned runtime configuration, not part of the public Pool API |
 | `fastletTemplate` | Yes | Kubernetes Pod template for image, environment, scheduling, security, and sidecars; ResourceAware runtime-owner CPU and memory are Controller-derived |
 

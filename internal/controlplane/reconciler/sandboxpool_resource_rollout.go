@@ -1,0 +1,1220 @@
+package reconciler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
+	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/controlplane/placement"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/pkg/util/idgen"
+)
+
+const (
+	poolAnnotationTrue         = "true"
+	annotationPoolSurge        = "fast-sandbox.io/pool-surge"
+	annotationPoolAdoption     = "fast-sandbox.io/pool-adoption"
+	annotationPoolRecovery     = "fast-sandbox.io/pool-recovery"
+	poolUnschedulableWindow    = 30 * time.Second
+	poolRecoveryWindow         = 45 * time.Second
+	poolWaitingForReplacement  = "WaitingForReplacement"
+	poolOldSandboxesActive     = "OldSandboxesActive"
+	poolWaitingForOldSandboxes = "WaitingForOldSandboxes"
+	poolSurgeUnschedulable     = "SurgeUnschedulable"
+)
+
+type poolUnschedulableObservation struct {
+	identity string
+	since    time.Time
+}
+
+type resourcePoolSnapshot struct {
+	pool               *apiv1alpha2.SandboxPool
+	pods               []corev1.Pod
+	demand             poolDemand
+	revision           string
+	standard           placement.ResourceDemand
+	fresh              resourceAwareFreeBin
+	serving            map[types.UID]resourceAwareFreeBin
+	work               map[string][]*apiv1alpha2.Sandbox
+	unknownAssignments bool
+}
+
+func makeResourcePoolSnapshot(pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, desired *corev1.Pod,
+	commitment apiv1alpha2.SandboxComputeResources, demand poolDemand,
+) resourcePoolSnapshot {
+	requests, _ := pool.Spec.SandboxResources.RequestResources()
+	s := resourcePoolSnapshot{
+		pool: pool, demand: demand, revision: desired.Annotations[placement.AnnotationPodTemplateHash],
+		standard: placement.ResourceDemand{CPU: requests.CPU, Memory: requests.Memory},
+		fresh: resourceAwareFreeBin{slots: getFastletCapacity(pool), resources: placement.ResourceDemand{
+			CPU: commitment.CPU, Memory: commitment.Memory,
+		}},
+		serving: make(map[types.UID]resourceAwareFreeBin),
+	}
+	for _, pod := range pods {
+		if !metav1.IsControlledBy(&pod, pool) || pod.DeletionTimestamp != nil {
+			continue
+		}
+		s.pods = append(s.pods, pod)
+		if placement.PodDrainRequested(&pod) {
+			continue
+		}
+		info, ok := demand.observedFastlets[podIdentity(&pod)]
+		if !ok {
+			continue
+		}
+		if !s.compatibleFastlet(info) || info.LastHeartbeat.Before(poolRecoveryStarted(&pod)) {
+			continue
+		}
+		if _, blocked := demand.blockedNodes[info.NodeName]; blocked {
+			continue
+		}
+		view := placement.ResourceSchedulability(info, demand.observedAt, placement.DefaultObservationStaleAfter)
+		if view.Schedulable {
+			s.serving[pod.UID] = resourceAwareFreeBin{slots: view.FreeSlots, resources: view.FreeResources}
+		}
+	}
+	slices.SortFunc(s.pods, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
+	s.work, s.unknownAssignments = poolPodAssignments(pool.Name, demand.sandboxes)
+	return s
+}
+
+func poolPodAssignments(poolName string, sandboxes []apiv1alpha2.Sandbox) (map[string][]*apiv1alpha2.Sandbox, bool) {
+	work := make(map[string][]*apiv1alpha2.Sandbox)
+	unknown := false
+	for i := range sandboxes {
+		sandbox := &sandboxes[i]
+		if sandbox.Spec.PoolRef != poolName || terminalRuntimeFailureRecorded(sandbox) ||
+			sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimeStopped {
+			continue
+		}
+		projected := sandbox.Status.Placement
+		var projectedKey string
+		if projected.FastletName != "" && projected.FastletPodUID != "" {
+			projectedKey = projected.FastletName + "/" + string(projected.FastletPodUID)
+			work[projectedKey] = append(work[projectedKey], sandbox)
+		}
+		envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+		if err != nil {
+			unknown = true
+			continue
+		}
+		if envelope != nil {
+			key := envelope.FastletName + "/" + envelope.FastletPodUID
+			if key != projectedKey {
+				work[key] = append(work[key], sandbox)
+			}
+		}
+	}
+	return work, unknown
+}
+
+func (s resourcePoolSnapshot) canServeWithout(pod *corev1.Pod) bool {
+	var bins []resourceAwareFreeBin
+	for i := range s.pods {
+		p := &s.pods[i]
+		if pod != nil && p.UID == pod.UID {
+			continue
+		}
+		if bin, ok := s.serving[p.UID]; ok {
+			bins = append(bins, bin)
+		}
+	}
+	needed, ok := additionalFastletsForDemands(s.demand.pendingDemands, s.pool.Spec.Capacity.BufferMin, s.standard, bins, s.fresh)
+	return len(bins) > 0 && ok && needed == 0
+}
+
+func (s resourcePoolSnapshot) empty(pod *corev1.Pod) bool {
+	info, ok := s.demand.observedFastlets[podIdentity(pod)]
+	return pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" && !s.unknownAssignments && len(s.work[podIdentity(pod)]) == 0 && ok &&
+		fastletResourceObservationFresh(info, s.demand.observedAt) && info.SchedulingUsed() == 0
+}
+
+func (s resourcePoolSnapshot) readyTargets() int32 {
+	var ready int32
+	for i := range s.pods {
+		p := &s.pods[i]
+		if _, ok := s.serving[p.UID]; ok && fastletPodTemplateCurrent(p, s.revision) {
+			ready++
+		}
+	}
+	return ready
+}
+
+func (s resourcePoolSnapshot) rolloutInProgress(early *apiv1alpha2.PoolEarlyRemoval) bool {
+	return early != nil || slices.ContainsFunc(s.pods, func(pod corev1.Pod) bool {
+		return !fastletPodTemplateCurrent(&pod, s.revision)
+	})
+}
+
+func poolIsSurge(pod *corev1.Pod) bool {
+	return pod.Annotations[annotationPoolSurge] == poolAnnotationTrue
+}
+
+func poolAdoptionKey(uid types.UID, drainID string) string {
+	return string(uid) + "/" + drainID
+}
+
+func (s resourcePoolSnapshot) steadyProjection(r *SandboxPoolReconciler, early *apiv1alpha2.PoolEarlyRemoval) (int, []resourceAwareFreeBin) {
+	replaced := make(map[types.UID]bool)
+	for _, pod := range s.pods {
+		if prior, _, ok := strings.Cut(pod.Annotations[annotationPoolAdoption], "/"); ok {
+			replaced[types.UID(prior)] = true
+		}
+	}
+	var count int
+	var bins []resourceAwareFreeBin
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if poolIsSurge(pod) || replaced[pod.UID] || pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonScaleDown {
+			continue
+		}
+		count++
+		if bin, ok := s.serving[pod.UID]; ok {
+			bins = append(bins, bin)
+		} else if recovering, ok := s.recoveringBin(pod); ok && poolRecoveryPending(pod, s.demand.observedAt) {
+			bins = append(bins, recovering)
+		} else if s.expectStartingCapacity(r, pod) {
+			bins = append(bins, s.fresh)
+		}
+	}
+	if early != nil && !replaced[types.UID(early.OldPodUID)] &&
+		!slices.ContainsFunc(s.pods, func(p corev1.Pod) bool {
+			return string(p.UID) == early.OldPodUID && !poolIsSurge(&p) && p.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonScaleDown
+		}) {
+		count++
+		// An existing surge can occupy the reserved steady slot once it is ready.
+		bins = append(bins, s.fresh)
+	}
+	return count, bins
+}
+
+func (s resourcePoolSnapshot) expectStartingCapacity(r *SandboxPoolReconciler, pod *corev1.Pod) bool {
+	if !fastletPodTemplateCurrent(pod, s.revision) || placement.PodDrainRequested(pod) ||
+		!r.podWithinStartupGrace(pod, s.demand.observedAt) {
+		return false
+	}
+	if _, blocked := s.demand.blockedNodes[pod.Spec.NodeName]; blocked {
+		return false
+	}
+	identity := podIdentity(pod)
+	info := s.demand.observedFastlets[identity]
+	if !s.compatibleFastlet(info) || info.Draining || info.DrainRequested || info.SchedulingUsed() > 0 ||
+		len(s.work[identity]) > 0 || s.demand.observedAt.Before(info.RejectedUntil) {
+		return false
+	}
+	admission := info.Admission.Resources
+	if admission != nil && admission.State == fastletapi.AdmissionStateBlocked {
+		return false
+	}
+	// A probe can arrive before the Pod becomes Ready. Keep its existing
+	// creation credit while readiness converges, without crediting serving capacity.
+	return info.LastHeartbeat.IsZero() || !info.PodReady || !info.RuntimeReady || !info.InfraReady || admission == nil
+}
+
+func poolRecoveryPending(pod *corev1.Pod, now time.Time) bool {
+	at := poolRecoveryStarted(pod)
+	return !at.IsZero() && now.Sub(at) < poolRecoveryWindow && !placement.PodDrainRequested(pod)
+}
+
+func poolRecoveryStarted(pod *corev1.Pod) time.Time {
+	value, _, _ := strings.Cut(pod.Annotations[annotationPoolRecovery], "/")
+	at, _ := time.Parse(time.RFC3339Nano, value)
+	return at
+}
+
+func (s resourcePoolSnapshot) compatibleFastlet(info placement.FastletInfo) bool {
+	return (info.RuntimeName == "" || info.RuntimeName == s.pool.Spec.Runtime) &&
+		(info.ResourceProfileHash == "" || info.ResourceProfileHash == s.pool.Spec.SandboxResources.Hash())
+}
+
+func (s resourcePoolSnapshot) recoveringBin(pod *corev1.Pod) (resourceAwareFreeBin, bool) {
+	info, exists := s.demand.observedFastlets[podIdentity(pod)]
+	if !exists || !s.compatibleFastlet(info) || !fastletResourceObservationFresh(info, s.demand.observedAt) {
+		return resourceAwareFreeBin{}, false
+	}
+	info.DrainRequested, info.Draining, info.PodReady = false, false, true
+	view := placement.ResourceSchedulability(info, s.demand.observedAt, placement.DefaultObservationStaleAfter)
+	return resourceAwareFreeBin{slots: view.FreeSlots, resources: view.FreeResources}, view.Schedulable
+}
+
+func (s resourcePoolSnapshot) freeSlots(bins []resourceAwareFreeBin) int32 {
+	var free int32
+	for _, bin := range bins {
+		if resourceDemandFits(s.standard, bin) {
+			free += int32(min(int64(bin.slots), bin.resources.CPU.MilliValue()/s.standard.CPU.MilliValue(),
+				bin.resources.Memory.Value()/s.standard.Memory.Value()))
+		}
+	}
+	return free
+}
+
+func (s resourcePoolSnapshot) canDeleteUnbound(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodPending && pod.Spec.NodeName == "" && pod.Status.PodIP == "" &&
+		!s.unknownAssignments && len(s.work[podIdentity(pod)]) == 0
+}
+
+func (s resourcePoolSnapshot) orderedCandidates() []*corev1.Pod {
+	result := make([]*corev1.Pod, 0, len(s.pods))
+	for i := range s.pods {
+		result = append(result, &s.pods[i])
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		a, b := result[i], result[j]
+		at, aBound := expectedPoolPodExpiry(s.work[podIdentity(a)])
+		bt, bBound := expectedPoolPodExpiry(s.work[podIdentity(b)])
+		if aBound != bBound {
+			return aBound
+		}
+		if !at.Equal(bt) {
+			return at.Before(bt)
+		}
+		return len(s.work[podIdentity(a)]) < len(s.work[podIdentity(b)])
+	})
+	return result
+}
+
+func expectedPoolPodExpiry(work []*apiv1alpha2.Sandbox) (time.Time, bool) {
+	var end time.Time
+	for _, sandbox := range work {
+		if sandbox.Spec.ExpireTime == nil {
+			return time.Time{}, false
+		}
+		if sandbox.Spec.ExpireTime.After(end) {
+			end = sandbox.Spec.ExpireTime.Time
+		}
+	}
+	return end, true
+}
+
+type resourcePoolCapacity struct {
+	target    int
+	requested int
+	steady    int
+	drain     []*corev1.Pod
+}
+
+func (s resourcePoolSnapshot) planCapacity(r *SandboxPoolReconciler, early *apiv1alpha2.PoolEarlyRemoval) resourcePoolCapacity {
+	steady, bins := s.steadyProjection(r, early)
+	floor, ceiling := int(s.pool.Spec.Capacity.PoolMin), int(s.pool.Spec.Capacity.PoolMax)
+	lower := s.pool.Spec.Capacity.BufferMin
+	upper := max(lower, s.pool.Spec.Capacity.BufferMax)
+	mid := lower + (upper-lower)/2
+	uncovered, remaining, packable := packFastletDemands(s.demand.pendingDemands, 0, s.standard, bins, s.fresh)
+	p := resourcePoolCapacity{target: max(steady, floor), steady: steady}
+	if packable {
+		buffer := s.freeSlots(remaining)
+		switch {
+		case uncovered > 0 || buffer < lower:
+			bufferTarget := lower
+			if buffer < lower {
+				bufferTarget = mid
+			}
+			needed, ok := additionalFastletsForDemands(s.demand.pendingDemands, bufferTarget, s.standard, bins, s.fresh)
+			if ok {
+				p.target = max(floor, steady+int(needed))
+			}
+		case buffer > upper:
+			p.drain = s.ordinaryCandidates(floor, steady, buffer, mid)
+			p.target = max(floor, steady-len(p.drain))
+		}
+	}
+	if s.rolloutInProgress(early) {
+		p.target = max(p.target, s.targetTemplateDemandFloor())
+	}
+	p.requested = p.target
+	if ceiling > 0 {
+		p.target = min(ceiling, p.target)
+	}
+	return p
+}
+
+func (s resourcePoolSnapshot) targetTemplateDemandFloor() int {
+	demand := slices.Clone(s.demand.pendingDemands)
+	for i := range s.demand.sandboxes {
+		sandbox := &s.demand.sandboxes[i]
+		if sandbox.Spec.PoolRef != s.pool.Name || sandbox.DeletionTimestamp != nil {
+			continue
+		}
+		state := sandbox.Status.Runtime.State
+		if state != apiv1alpha2.RuntimeReady && state != apiv1alpha2.RuntimeCreating &&
+			(state != apiv1alpha2.RuntimeResuming || sandboxNeedsResourceCapacity(sandbox, s.demand.observedFastlets, s.demand.observedAt)) {
+			continue
+		}
+		_, admitted, err := orchestration.ResolveSandboxResources(s.pool, sandbox)
+		if err == nil {
+			demand = append(demand, admitted)
+		}
+	}
+	needed, _ := additionalFastletsForDemands(demand, s.pool.Spec.Capacity.BufferMin, s.standard, nil, s.fresh)
+	return int(needed)
+}
+
+func (s resourcePoolSnapshot) ordinaryCandidates(floor, steady int, buffer, midpoint int32) []*corev1.Pod {
+	var chosen []*corev1.Pod
+	excluded := make(map[types.UID]bool)
+	for _, pod := range s.orderedCandidates() {
+		if steady-len(chosen) <= floor || buffer <= midpoint {
+			break
+		}
+		bin, serves := s.serving[pod.UID]
+		if !serves || poolIsSurge(pod) || s.unknownAssignments {
+			continue
+		}
+		delta := s.freeSlots([]resourceAwareFreeBin{bin})
+		if buffer-delta < s.pool.Spec.Capacity.BufferMin || delta > 2*(buffer-midpoint) {
+			continue
+		}
+		excluded[pod.UID] = true
+		var bins []resourceAwareFreeBin
+		for i := range s.pods {
+			p := &s.pods[i]
+			if item, ok := s.serving[p.UID]; ok && !excluded[p.UID] {
+				bins = append(bins, item)
+			}
+		}
+		needed, ok := additionalFastletsForDemands(s.demand.pendingDemands, s.pool.Spec.Capacity.BufferMin, s.standard, bins, s.fresh)
+		if !ok || needed != 0 || len(bins) == 0 && floor > 0 {
+			delete(excluded, pod.UID)
+			continue
+		}
+		chosen = append(chosen, pod)
+		buffer -= delta
+	}
+	return chosen
+}
+
+type poolActionKind int
+
+const (
+	poolHold poolActionKind = iota
+	poolCreate
+	poolStartDrain
+	poolCancelDrain
+	poolAdoptSurge
+	poolDeleteUnbound
+	poolAdvanceDrain
+)
+
+type resourcePoolAction struct {
+	kind        poolActionKind
+	pod         *corev1.Pod
+	count       int
+	surge       bool
+	drainID     string
+	reason      string
+	adoption    string
+	switchDrain bool
+	drainBatch  []*corev1.Pod
+}
+
+type resourcePoolPlan struct {
+	status  *apiv1alpha2.PoolUpgradeStatus
+	action  resourcePoolAction
+	advance []*corev1.Pod
+}
+
+func poolSurgeLimit(pool *apiv1alpha2.SandboxPool) int {
+	if strategy := pool.Spec.UpgradeStrategy; strategy != nil {
+		return max(1, int(strategy.MaxSurge))
+	}
+	return 1
+}
+
+func (s resourcePoolSnapshot) usableSurge() *corev1.Pod {
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if _, ready := s.serving[pod.UID]; ready && poolIsSurge(pod) && fastletPodTemplateCurrent(pod, s.revision) {
+			return pod
+		}
+	}
+	return nil
+}
+
+func (s resourcePoolSnapshot) oldAdmissionOpen() bool {
+	return slices.ContainsFunc(s.pods, func(p corev1.Pod) bool {
+		return !fastletPodTemplateCurrent(&p, s.revision) && !placement.PodDrainRequested(&p)
+	})
+}
+
+func (s resourcePoolSnapshot) unschedulableTargets() []*corev1.Pod {
+	var blocked []*corev1.Pod
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if !fastletPodTemplateCurrent(pod, s.revision) || placement.PodDrainRequested(pod) || pod.Status.Phase != corev1.PodPending {
+			continue
+		}
+		if pod.Spec.NodeName != "" {
+			return nil
+		}
+		unschedulable := slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable
+		})
+		if !unschedulable {
+			return nil
+		}
+		blocked = append(blocked, pod)
+	}
+	return blocked
+}
+
+func (r *SandboxPoolReconciler) poolBlockedFor(s resourcePoolSnapshot, blocked []*corev1.Pod) time.Duration {
+	key := client.ObjectKeyFromObject(s.pool)
+	r.unschedulableMu.Lock()
+	defer r.unschedulableMu.Unlock()
+	if len(blocked) == 0 {
+		delete(r.unschedulablePools, key)
+		return 0
+	}
+	parts := []string{string(s.pool.UID), s.revision}
+	for _, pod := range blocked {
+		parts = append(parts, string(pod.UID))
+	}
+	identity := strings.Join(parts, "/")
+	old := r.unschedulablePools[key]
+	if old.identity == identity {
+		return s.demand.observedAt.Sub(old.since)
+	}
+	if r.unschedulablePools == nil {
+		r.unschedulablePools = make(map[types.NamespacedName]poolUnschedulableObservation)
+	}
+	r.unschedulablePools[key] = poolUnschedulableObservation{identity: identity, since: s.demand.observedAt}
+	return 0
+}
+
+func (r *SandboxPoolReconciler) clearPoolSchedulingObservation(key types.NamespacedName) {
+	r.unschedulableMu.Lock()
+	defer r.unschedulableMu.Unlock()
+	delete(r.unschedulablePools, key)
+}
+
+func samePoolSchedulingConstraints(old, next *corev1.Pod) bool {
+	a, b := old.Spec, next.Spec
+	return a.SchedulerName == b.SchedulerName && a.PriorityClassName == b.PriorityClassName &&
+		reflect.DeepEqual(a.RuntimeClassName, b.RuntimeClassName) && reflect.DeepEqual(a.NodeSelector, b.NodeSelector) &&
+		reflect.DeepEqual(a.Affinity, b.Affinity) && reflect.DeepEqual(a.Tolerations, b.Tolerations) &&
+		reflect.DeepEqual(a.TopologySpreadConstraints, b.TopologySpreadConstraints)
+}
+
+func (s resourcePoolSnapshot) earlyCandidate(blocked []*corev1.Pod) *corev1.Pod {
+	for _, pod := range s.orderedCandidates() {
+		if fastletPodTemplateCurrent(pod, s.revision) || !s.empty(pod) || !s.canServeWithout(pod) {
+			continue
+		}
+		if slices.ContainsFunc(blocked, func(p *corev1.Pod) bool { return samePoolSchedulingConstraints(pod, p) }) {
+			return pod
+		}
+	}
+	return nil
+}
+
+func (s resourcePoolSnapshot) recoverEarlyRemoval(early *apiv1alpha2.PoolEarlyRemoval) (resourcePoolAction, bool) {
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if string(pod.UID) != early.OldPodUID {
+			continue
+		}
+		if _, canceledID, _ := strings.Cut(pod.Annotations[annotationPoolRecovery], "/"); canceledID == early.DrainID {
+			_, recovered := s.serving[pod.UID]
+			return resourcePoolAction{}, recovered
+		}
+		if early.TargetRevision != s.revision || !s.canServeWithout(pod) {
+			if placement.PodDrainRequested(pod) {
+				return resourcePoolAction{kind: poolCancelDrain, pod: pod}, false
+			}
+			_, recovered := s.serving[pod.UID]
+			return resourcePoolAction{}, recovered
+		}
+		if pod.Annotations[placement.AnnotationDrainID] != early.DrainID ||
+			pod.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade {
+			if !s.empty(pod) {
+				_, serves := s.serving[pod.UID]
+				return resourcePoolAction{}, serves && !placement.PodDrainRequested(pod)
+			}
+			return resourcePoolAction{kind: poolStartDrain, pod: pod, drainID: early.DrainID, reason: placement.DrainReasonPlannedUpgrade}, false
+		}
+		return resourcePoolAction{kind: poolAdvanceDrain, pod: pod}, false
+	}
+	if !s.canServeWithout(nil) || early.TargetRevision == s.revision && s.readyTargets() <= early.ReadyTargetPodsBefore {
+		return resourcePoolAction{}, false
+	}
+	key := poolAdoptionKey(types.UID(early.OldPodUID), early.DrainID)
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if _, ready := s.serving[pod.UID]; ready && fastletPodTemplateCurrent(pod, s.revision) &&
+			pod.Annotations[annotationPoolAdoption] == key {
+			return resourcePoolAction{}, true
+		}
+	}
+	if pod := s.usableSurge(); pod != nil {
+		return resourcePoolAction{kind: poolAdoptSurge, pod: pod, adoption: key}, false
+	}
+	return resourcePoolAction{}, false
+}
+
+func (r *SandboxPoolReconciler) planResourcePoolUpgrade(s resourcePoolSnapshot, capacityPlan resourcePoolCapacity) (resourcePoolPlan, error) {
+	status := s.pool.Status.Upgrade.DeepCopy()
+	var early *apiv1alpha2.PoolEarlyRemoval
+	if status != nil {
+		early = status.EarlyRemoval
+	}
+	active := s.rolloutInProgress(early)
+	blocked := s.unschedulableTargets()
+	blockedFor := r.poolBlockedFor(s, blocked)
+	if !active {
+		if status != nil {
+			completed := status.TargetRevision == s.revision && status.Phase == "Completed"
+			status.TargetRevision = s.revision
+			status.Phase, status.Reason = poolWaitingForReplacement, "ReplacementNotReady"
+			if completed || int(s.readyTargets()) >= capacityPlan.target ||
+				len(s.pods) >= capacityPlan.target && currentTemplatePodsReady(s.pods, s.revision, r.Registry) {
+				status.Phase, status.Reason = "Completed", "RolloutComplete"
+			}
+			status.Message = ""
+		}
+		return resourcePoolPlan{status: status}, nil
+	}
+	if status == nil {
+		status = &apiv1alpha2.PoolUpgradeStatus{}
+	}
+	status.TargetRevision = s.revision
+	status.Phase, status.Reason, status.Message = "RollingOut", "ReplacementInProgress", ""
+	plan := resourcePoolPlan{status: status}
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if !fastletPodTemplateCurrent(pod, s.revision) && s.canDeleteUnbound(pod) {
+			plan.action = resourcePoolAction{kind: poolDeleteUnbound, pod: pod}
+			return plan, nil
+		}
+	}
+	if early != nil {
+		s.planExistingEarlyRemoval(&plan, early, len(blocked) > 0)
+		return plan, nil
+	}
+	s.planReadyRetirements(capacityPlan, &plan)
+	if plan.action.kind != poolHold || len(plan.advance) > 0 {
+		return plan, nil
+	}
+	if blockedFor >= poolUnschedulableWindow {
+		err := s.planBlockedUpgrade(&plan, blocked)
+		return plan, err
+	}
+	if !s.oldAdmissionOpen() {
+		status.Phase, status.Reason = poolWaitingForOldSandboxes, poolOldSandboxesActive
+	} else {
+		status.Phase, status.Reason = poolWaitingForReplacement, "ReplacementNotReady"
+	}
+	return plan, nil
+}
+
+func (s resourcePoolSnapshot) planExistingEarlyRemoval(plan *resourcePoolPlan, early *apiv1alpha2.PoolEarlyRemoval, blocked bool) {
+	action, recovered := s.recoverEarlyRemoval(early)
+	if recovered {
+		plan.status.EarlyRemoval = nil
+		return
+	}
+	plan.action = action
+	plan.status.Phase, plan.status.Reason = poolWaitingForReplacement, "EarlyRemovalInProgress"
+	if action.kind == poolHold && blocked {
+		plan.status.Phase, plan.status.Reason = "Blocked", poolSurgeUnschedulable
+		plan.status.Message = "The reserved old Fastlet was removed. Waiting for usable replacement capacity."
+	}
+}
+
+func (s resourcePoolSnapshot) planBlockedUpgrade(plan *resourcePoolPlan, blocked []*corev1.Pod) error {
+	pod := s.earlyCandidate(blocked)
+	if pod == nil {
+		if !s.oldAdmissionOpen() && s.hasOccupiedUpgradeDrain() {
+			plan.status.Phase, plan.status.Reason = poolWaitingForOldSandboxes, poolOldSandboxesActive
+		} else {
+			plan.status.Phase, plan.status.Reason = "Blocked", poolSurgeUnschedulable
+			plan.status.Message = "No empty old Fastlet with matching scheduling constraints can safely leave."
+		}
+		return nil
+	}
+	id := pod.Annotations[placement.AnnotationDrainID]
+	if id == "" {
+		var err error
+		id, err = idgen.GenerateRequestID()
+		if err != nil {
+			return err
+		}
+	}
+	plan.status.EarlyRemoval = &apiv1alpha2.PoolEarlyRemoval{
+		OldPodName: pod.Name, OldPodUID: string(pod.UID), DrainID: id, TargetRevision: s.revision, ReadyTargetPodsBefore: s.readyTargets(),
+	}
+	plan.status.Phase, plan.status.Reason = poolWaitingForReplacement, "EarlyRemovalInProgress"
+	plan.action = resourcePoolAction{kind: poolStartDrain, pod: pod, reason: placement.DrainReasonPlannedUpgrade, drainID: id}
+	return nil
+}
+
+func (s resourcePoolSnapshot) hasOccupiedUpgradeDrain() bool {
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if !fastletPodTemplateCurrent(pod, s.revision) && placement.PodDrainRequested(pod) && len(s.work[podIdentity(pod)]) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s resourcePoolSnapshot) planReadyRetirements(capacityPlan resourcePoolCapacity, plan *resourcePoolPlan) {
+	excess := max(0, capacityPlan.steady-capacityPlan.target)
+	surge := s.usableSurge()
+	uncoveredRetirement := false
+	for _, pod := range s.orderedCandidates() {
+		if fastletPodTemplateCurrent(pod, s.revision) || pod.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade {
+			continue
+		}
+		if !s.canServeWithout(pod) {
+			continue
+		}
+		if pod.Annotations[placement.AnnotationDrainID] == "" {
+			plan.action = resourcePoolAction{kind: poolStartDrain, pod: pod, reason: placement.DrainReasonPlannedUpgrade}
+			return
+		}
+		// Keep an already-planned retirement fenced, but only delete it once its
+		// steady position is covered. The early-removal path can reserve a gap.
+		adopted := s.retirementAdopted(pod)
+		if adopted || poolIsSurge(pod) || excess > 0 {
+			if s.empty(pod) || pod.Annotations[placement.AnnotationDrainAckedID] != pod.Annotations[placement.AnnotationDrainID] {
+				plan.advance = append(plan.advance, pod)
+			}
+			if !adopted && !poolIsSurge(pod) {
+				excess--
+			}
+		} else if surge != nil {
+			plan.action = resourcePoolAction{kind: poolAdoptSurge, pod: surge, adoption: poolAdoptionKey(pod.UID, pod.Annotations[placement.AnnotationDrainID])}
+			return
+		} else {
+			uncoveredRetirement = true
+		}
+	}
+	s.planNextReadyRetirement(plan, excess > 0 || surge != nil, uncoveredRetirement)
+}
+
+func (s resourcePoolSnapshot) planNextReadyRetirement(plan *resourcePoolPlan, covered, uncoveredRetirement bool) {
+	if s.readyTargets() == 0 {
+		return
+	}
+	for _, pod := range s.orderedCandidates() {
+		if fastletPodTemplateCurrent(pod, s.revision) || placement.PodDrainRequested(pod) || pod.Status.Phase != corev1.PodRunning ||
+			s.unknownAssignments || !s.canServeWithout(pod) {
+			continue
+		}
+		// One busy old Fastlet can start waiting for its Sandboxes to exit.
+		// Empty Fastlets keep serving until their retirement can advance.
+		if !covered && (uncoveredRetirement || len(s.work[podIdentity(pod)]) == 0) {
+			continue
+		}
+		plan.action = resourcePoolAction{kind: poolStartDrain, pod: pod, reason: placement.DrainReasonPlannedUpgrade}
+		return
+	}
+}
+
+func (s resourcePoolSnapshot) retirementAdopted(pod *corev1.Pod) bool {
+	key := poolAdoptionKey(pod.UID, pod.Annotations[placement.AnnotationDrainID])
+	return slices.ContainsFunc(s.pods, func(p corev1.Pod) bool {
+		_, ready := s.serving[p.UID]
+		return ready && fastletPodTemplateCurrent(&p, s.revision) && p.Annotations[annotationPoolAdoption] == key
+	})
+}
+
+func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolCapacity, stable int, plan *resourcePoolPlan) {
+	if plan.action.kind != poolHold || len(plan.advance) > 0 {
+		return
+	}
+	var early *apiv1alpha2.PoolEarlyRemoval
+	if plan.status != nil {
+		early = plan.status.EarlyRemoval
+	}
+	rollout := s.rolloutInProgress(early)
+	budget := capacityPlan.target - len(s.pods)
+	if rollout {
+		budget += poolSurgeLimit(s.pool)
+	}
+	if action := s.planPoolExpansion(capacityPlan, budget, early); action.kind != poolHold {
+		plan.action = action
+		return
+	}
+	if action := s.planSurgeCreation(capacityPlan.target, budget, rollout, early); action.kind != poolHold || early != nil {
+		plan.action = action
+		return
+	}
+	if s.planDrainSwitch(capacityPlan, plan) {
+		return
+	}
+	if capacityPlan.steady > stable && len(capacityPlan.drain) > 0 {
+		plan.action = resourcePoolAction{kind: poolStartDrain, drainBatch: capacityPlan.drain, reason: placement.DrainReasonScaleDown}
+		return
+	}
+	for _, pod := range ordinaryScaleDownDrains(s.pods, "") {
+		if s.canServeWithout(pod) || capacityPlan.target == 0 && len(s.demand.pendingDemands) == 0 && s.pool.Spec.Capacity.BufferMin == 0 {
+			if len(s.work[podIdentity(pod)]) > 0 && s.canSwitchOrdinaryDrain(pod, capacityPlan) {
+				plan.action = resourcePoolAction{kind: poolCancelDrain, pod: pod, switchDrain: true}
+				return
+			}
+			plan.advance = append(plan.advance, pod)
+		}
+	}
+	// A target-version surge becomes ordinary capacity if the prior
+	// replacement has disappeared (for example after a retarget).
+	if !rollout {
+		if surge := s.usableSurge(); surge != nil {
+			plan.action = resourcePoolAction{kind: poolAdoptSurge, pod: surge}
+		}
+	}
+}
+
+func (s resourcePoolSnapshot) planPoolExpansion(capacityPlan resourcePoolCapacity, budget int, early *apiv1alpha2.PoolEarlyRemoval) resourcePoolAction {
+	deficit := capacityPlan.target - capacityPlan.steady
+	if deficit <= 0 {
+		return resourcePoolAction{}
+	}
+	if surge := s.usableSurge(); surge != nil && early == nil {
+		return resourcePoolAction{kind: poolAdoptSurge, pod: surge}
+	}
+	for _, pod := range ordinaryScaleDownDrains(s.pods, "") {
+		if early != nil && string(pod.UID) == early.OldPodUID {
+			continue
+		}
+		bin, usable := s.recoveringBin(pod)
+		useful := capacityPlan.steady < int(s.pool.Spec.Capacity.PoolMin) || resourceDemandFits(s.standard, bin) ||
+			slices.ContainsFunc(s.demand.pendingDemands, func(demand placement.ResourceDemand) bool { return resourceDemandFits(demand, bin) })
+		if usable && useful {
+			return resourcePoolAction{kind: poolCancelDrain, pod: pod}
+		}
+	}
+	if needed := min(deficit, budget); needed > 0 {
+		return resourcePoolAction{kind: poolCreate, count: needed}
+	}
+	return resourcePoolAction{}
+}
+
+func (s resourcePoolSnapshot) planSurgeCreation(target, budget int, rollout bool, early *apiv1alpha2.PoolEarlyRemoval) resourcePoolAction {
+	if !rollout || budget <= 0 {
+		return resourcePoolAction{}
+	}
+	if early != nil {
+		// An obsolete or failed replacement can disappear while the reservation
+		// still represents its steady position.
+		present := slices.ContainsFunc(s.pods, func(p corev1.Pod) bool {
+			return fastletPodTemplateCurrent(&p, s.revision) && (poolIsSurge(&p) ||
+				p.Annotations[annotationPoolAdoption] == poolAdoptionKey(types.UID(early.OldPodUID), early.DrainID))
+		})
+		if !present {
+			return resourcePoolAction{kind: poolCreate, count: 1, surge: true}
+		}
+		return resourcePoolAction{}
+	}
+	var old, current int
+	for i := range s.pods {
+		if fastletPodTemplateCurrent(&s.pods[i], s.revision) {
+			current++
+		} else {
+			old++
+		}
+	}
+	if extra := min(old, budget, target-current); extra > 0 {
+		return resourcePoolAction{kind: poolCreate, count: extra, surge: true}
+	}
+	return resourcePoolAction{}
+}
+
+func (s resourcePoolSnapshot) planDrainSwitch(capacityPlan resourcePoolCapacity, plan *resourcePoolPlan) bool {
+	if len(ordinaryScaleDownDrains(s.pods, "")) != 0 || capacityPlan.target >= capacityPlan.steady {
+		return false
+	}
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if !strings.HasSuffix(pod.Annotations[annotationPoolRecovery], "/switch") || !poolRecoveryPending(pod, s.demand.observedAt) {
+			continue
+		}
+		if _, ready := s.serving[pod.UID]; !ready {
+			return true
+		}
+		for _, candidate := range capacityPlan.drain {
+			if candidate.UID != pod.UID && s.empty(candidate) {
+				plan.action = resourcePoolAction{kind: poolStartDrain, pod: candidate, reason: placement.DrainReasonScaleDown}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s resourcePoolSnapshot) canSwitchOrdinaryDrain(occupied *corev1.Pod, capacityPlan resourcePoolCapacity) bool {
+	if s.unknownAssignments || capacityPlan.target != capacityPlan.steady {
+		return false
+	}
+	current, schedulable := s.recoveringBin(occupied)
+	if !schedulable {
+		return false
+	}
+	for i := range s.pods {
+		candidate := &s.pods[i]
+		_, serves := s.serving[candidate.UID]
+		if !serves || poolIsSurge(candidate) || !s.empty(candidate) {
+			continue
+		}
+		var bins []resourceAwareFreeBin
+		bins = append(bins, current)
+		for uid, bin := range s.serving {
+			if uid != candidate.UID {
+				bins = append(bins, bin)
+			}
+		}
+		need, ok := additionalFastletsForDemands(s.demand.pendingDemands, s.pool.Spec.Capacity.BufferMin, s.standard, bins, s.fresh)
+		if ok && need == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *SandboxPoolReconciler) reconcileResourceAwarePool(ctx context.Context, pool *apiv1alpha2.SandboxPool,
+	pods []corev1.Pod, desired *corev1.Pod, prerequisites poolPrerequisites, demand poolDemand, readyPods int32,
+) (ctrl.Result, error) {
+	s := makeResourcePoolSnapshot(pool, pods, desired, prerequisites.resources.CommitmentCapacity, demand)
+	var early *apiv1alpha2.PoolEarlyRemoval
+	if pool.Status.Upgrade != nil {
+		early = pool.Status.Upgrade.EarlyRemoval
+	}
+	capacityPlan := s.planCapacity(r, early)
+	plan, err := r.planResourcePoolUpgrade(s, capacityPlan)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	stable, condition := r.stabilizeResourceAwareScaleDown(pool, int32(capacityPlan.steady), int32(capacityPlan.target))
+	s.planResourcePoolScaling(capacityPlan, int(stable), &plan)
+
+	servingRevision := pool.Status.FastletRevision
+	if !s.oldAdmissionOpen() && s.readyTargets() > 0 && s.canServeWithout(nil) {
+		servingRevision = s.revision
+	}
+	observation := r.buildPoolObservation(pool, s.pods, prerequisites, demand, poolObservationInputs{
+		desiredPods: stable, readyPods: readyPods, fastletRevision: servingRevision, scaleDownCandidate: condition,
+	})
+	generation := pool.Generation
+	beforeUpgrade := pool.Status.Upgrade.DeepCopy()
+	matched := false
+	err = r.updatePoolStatus(ctx, pool, func(current *apiv1alpha2.SandboxPool) bool {
+		matched = current.Generation == generation && reflect.DeepEqual(current.Status.Upgrade, beforeUpgrade)
+		if !matched {
+			return false
+		}
+		changed := observation.apply(current)
+		capacityCondition := poolCapacityCondition(current, int32(capacityPlan.requested), capacityPlan.requested > capacityPlan.target)
+		capacityCondition.ObservedGeneration = generation
+		if !conditionMatches(current.Status.Conditions, &capacityCondition) {
+			apiMeta.SetStatusCondition(&current.Status.Conditions, capacityCondition)
+			changed = true
+		}
+		if !reflect.DeepEqual(current.Status.Upgrade, plan.status) {
+			current.Status.Upgrade = plan.status
+			changed = true
+		}
+		if current.Status.ObservedGeneration != generation {
+			current.Status.ObservedGeneration = generation
+			changed = true
+		}
+		return changed
+	})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !matched {
+		return ctrl.Result{RequeueAfter: drainRequeue}, nil
+	}
+	if plan.status != nil && !reflect.DeepEqual(beforeUpgrade, plan.status) {
+		klog.FromContext(ctx).Info("Fastlet upgrade progress", "revision", plan.status.TargetRevision,
+			"phase", plan.status.Phase, "reason", plan.status.Reason, "earlyRemovalHeld", plan.status.EarlyRemoval != nil)
+	}
+	if err := r.applyResourcePoolPlan(ctx, s, desired, capacityPlan, plan, generation); errors.Is(err, errStalePoolPlan) || apierrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: drainRequeue}, nil
+	} else if err != nil {
+		return ctrl.Result{}, err
+	}
+	if plan.action.kind != poolHold || len(plan.advance) > 0 || s.rolloutInProgress(early) {
+		return ctrl.Result{RequeueAfter: drainRequeue}, nil
+	}
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+}
+
+var errStalePoolPlan = errors.New("sandbox pool changed while applying capacity plan")
+
+func (r *SandboxPoolReconciler) checkPoolPlan(ctx context.Context, pool *apiv1alpha2.SandboxPool, generation int64) error {
+	var current apiv1alpha2.SandboxPool
+	if err := r.durableReader().Get(ctx, client.ObjectKeyFromObject(pool), &current); err != nil {
+		return err
+	}
+	if current.UID != pool.UID || current.Generation != generation || current.DeletionTimestamp != nil {
+		return errStalePoolPlan
+	}
+	return nil
+}
+
+func (r *SandboxPoolReconciler) applyResourcePoolPlan(ctx context.Context, s resourcePoolSnapshot, desired *corev1.Pod,
+	capacityPlan resourcePoolCapacity, plan resourcePoolPlan, generation int64,
+) error {
+	if plan.action.kind == poolHold && len(plan.advance) == 0 {
+		return nil
+	}
+	if err := r.checkPoolPlan(ctx, s.pool, generation); err != nil {
+		return err
+	}
+	if plan.action.kind != poolHold {
+		return r.applyResourcePoolAction(ctx, s, desired, capacityPlan, plan, generation)
+	}
+	for _, pod := range plan.advance {
+		if err := r.advanceResourcePoolDrain(ctx, s, pod, generation); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *SandboxPoolReconciler) applyResourcePoolAction(ctx context.Context, s resourcePoolSnapshot, desired *corev1.Pod,
+	capacityPlan resourcePoolCapacity, plan resourcePoolPlan, generation int64,
+) error {
+	a := plan.action
+	log := klog.FromContext(ctx)
+	switch a.kind {
+	case poolCreate:
+		return r.createResourcePoolPods(ctx, s, desired, capacityPlan, a, generation)
+	case poolDeleteUnbound:
+		pod := a.pod
+		if ok, err := r.resourcePoolPodUnassigned(ctx, s.pool, pod); !ok || err != nil {
+			return err
+		}
+		log.Info("deleting obsolete unscheduled Fastlet", "pod", pod.Name, "podUID", pod.UID)
+		return client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}))
+	case poolStartDrain:
+		if len(a.drainBatch) != 0 {
+			for _, pod := range a.drainBatch {
+				if err := r.checkPoolPlan(ctx, s.pool, generation); err != nil {
+					return err
+				}
+				if err := r.startResourcePoolDrain(ctx, resourcePoolAction{pod: pod, reason: a.reason}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return r.startResourcePoolDrain(ctx, a)
+	case poolCancelDrain:
+		log.Info("recovering Fastlet from drain", "pod", a.pod.Name, "podUID", a.pod.UID,
+			"drainID", a.pod.Annotations[placement.AnnotationDrainID], "switchCandidate", a.switchDrain)
+		return r.cancelResourcePoolDrain(ctx, a.pod, a.switchDrain)
+	case poolAdoptSurge:
+		before := a.pod.DeepCopy()
+		if a.pod.Annotations == nil {
+			a.pod.Annotations = make(map[string]string)
+		}
+		delete(a.pod.Annotations, annotationPoolSurge)
+		if a.adoption != "" {
+			a.pod.Annotations[annotationPoolAdoption] = a.adoption
+		}
+		log.Info("adopting surge into steady Fastlet capacity", "pod", a.pod.Name, "podUID", a.pod.UID, "replacement", a.adoption)
+		return r.Patch(ctx, a.pod, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	case poolAdvanceDrain:
+		return r.advanceResourcePoolDrain(ctx, s, a.pod, generation)
+	default:
+		return nil
+	}
+}
+
+func (r *SandboxPoolReconciler) createResourcePoolPods(ctx context.Context, s resourcePoolSnapshot, desired *corev1.Pod,
+	capacityPlan resourcePoolCapacity, action resourcePoolAction, generation int64,
+) error {
+	var children corev1.PodList
+	if err := r.durableReader().List(ctx, &children, client.InNamespace(s.pool.Namespace), client.MatchingLabels(poolLabels(s.pool.Name))); err != nil {
+		return err
+	}
+	count := 0
+	for _, pod := range children.Items {
+		if metav1.IsControlledBy(&pod, s.pool) && pod.DeletionTimestamp == nil {
+			count++
+		}
+	}
+	budget := capacityPlan.target - count
+	var early *apiv1alpha2.PoolEarlyRemoval
+	if s.pool.Status.Upgrade != nil {
+		early = s.pool.Status.Upgrade.EarlyRemoval
+	}
+	if s.rolloutInProgress(early) {
+		budget += poolSurgeLimit(s.pool)
+	}
+	for range min(action.count, max(0, budget)) {
+		if err := r.checkPoolPlan(ctx, s.pool, generation); err != nil {
+			return err
+		}
+		pod := desired.DeepCopy()
+		if action.surge {
+			pod.Annotations[annotationPoolSurge] = poolAnnotationTrue
+		}
+		if err := r.Create(ctx, pod); err != nil {
+			return err
+		}
+		klog.FromContext(ctx).Info("created Fastlet capacity", "pod", pod.Name, "podUID", pod.UID, "surge", action.surge, "steadyTarget", capacityPlan.target)
+	}
+	return nil
+}
+
+func (r *SandboxPoolReconciler) startResourcePoolDrain(ctx context.Context, a resourcePoolAction) error {
+	var err error
+	if a.drainID == "" {
+		a.drainID, err = idgen.GenerateRequestID()
+		if err != nil {
+			return err
+		}
+	}
+	pod := a.pod
+	before := pod.DeepCopy()
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	if pod.Annotations[placement.AnnotationDrainID] != a.drainID {
+		delete(pod.Annotations, placement.AnnotationDrainAckedAt)
+		delete(pod.Annotations, placement.AnnotationDrainAckedID)
+	}
+	if !placement.PodDrainRequested(pod) {
+		pod.Annotations[placement.AnnotationDrainStartedAt] = r.now().UTC().Format(time.RFC3339Nano)
+	}
+	pod.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+	pod.Annotations[placement.AnnotationDrainReason] = a.reason
+	pod.Annotations[placement.AnnotationDrainID] = a.drainID
+	delete(pod.Annotations, annotationPoolRecovery)
+	if err := r.Patch(ctx, pod, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	klog.FromContext(ctx).Info("persisted Fastlet drain intent", "pod", pod.Name, "podUID", pod.UID,
+		"reason", a.reason, "drainID", a.drainID)
+	_, err = r.requestDrain(ctx, pod, true, a.reason)
+	return err
+}
+
+func (r *SandboxPoolReconciler) cancelResourcePoolDrain(ctx context.Context, pod *corev1.Pod, switchDrain bool) error {
+	if _, err := r.requestDrain(ctx, pod, false, "scale-down-cancelled"); err != nil {
+		return err
+	}
+	before := pod.DeepCopy()
+	pod.Annotations[annotationPoolRecovery] = r.now().UTC().Format(time.RFC3339Nano) + "/" + pod.Annotations[placement.AnnotationDrainID]
+	if switchDrain {
+		pod.Annotations[annotationPoolRecovery] += "/switch"
+	}
+	delete(pod.Annotations, placement.AnnotationDraining)
+	delete(pod.Annotations, placement.AnnotationDrainStartedAt)
+	delete(pod.Annotations, placement.AnnotationDrainID)
+	delete(pod.Annotations, placement.AnnotationDrainReason)
+	delete(pod.Annotations, placement.AnnotationDrainAckedAt)
+	delete(pod.Annotations, placement.AnnotationDrainAckedID)
+	return r.Patch(ctx, pod, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+func (r *SandboxPoolReconciler) resourcePoolPodUnassigned(ctx context.Context, pool *apiv1alpha2.SandboxPool, pod *corev1.Pod) (bool, error) {
+	var sandboxes apiv1alpha2.SandboxList
+	if err := r.durableReader().List(ctx, &sandboxes, client.InNamespace(pool.Namespace)); err != nil {
+		return false, err
+	}
+	work, unknown := poolPodAssignments(pool.Name, sandboxes.Items)
+	return !unknown && len(work[podIdentity(pod)]) == 0, nil
+}
+
+func (r *SandboxPoolReconciler) advanceResourcePoolDrain(ctx context.Context, s resourcePoolSnapshot, pod *corev1.Pod, generation int64) error {
+	reason := pod.Annotations[placement.AnnotationDrainReason]
+	id := pod.Annotations[placement.AnnotationDrainID]
+	response, err := r.requestDrain(ctx, pod, true, reason)
+	if err != nil {
+		klog.FromContext(ctx).V(1).Info("waiting for Fastlet drain acknowledgement", "pod", pod.Name, "error", err)
+		return nil
+	}
+	empty := drainResponseEmpty(response, true)
+	if legacyDrainResponse(response) {
+		empty, err = r.legacyDrainObservationEmpty(ctx, pod, true)
+		if err != nil {
+			return err
+		}
+	}
+	if !empty || id == "" {
+		return nil
+	}
+	if err := r.checkPoolPlan(ctx, s.pool, generation); err != nil {
+		return err
+	}
+	var current corev1.Pod
+	if err := r.durableReader().Get(ctx, client.ObjectKeyFromObject(pod), &current); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if current.UID != pod.UID || !metav1.IsControlledBy(&current, s.pool) || current.DeletionTimestamp != nil ||
+		current.Annotations[placement.AnnotationDrainID] != id || !placement.PodDrainRequested(&current) {
+		return nil
+	}
+	if ok, err := r.resourcePoolPodUnassigned(ctx, s.pool, pod); !ok || err != nil {
+		return err
+	}
+	if r.Registry != nil {
+		info, exists := r.Registry.GetFastletByID(placement.NewFastletID(pod.Namespace, pod.Name))
+		if exists && info.PodUID == string(pod.UID) && info.InFlightSlots > 0 {
+			return nil
+		}
+	}
+	if safe, err := r.resourcePoolRemovalSafe(ctx, s, &current); !safe || err != nil {
+		return err
+	}
+	if err := r.Delete(ctx, &current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("delete drained Fastlet %s: %w", pod.Name, err)
+	}
+	klog.FromContext(ctx).Info("deleted drained Fastlet Pod", "pod", pod.Name, "podUID", pod.UID, "drainID", id, "reason", reason)
+	return nil
+}
+
+func (r *SandboxPoolReconciler) resourcePoolRemovalSafe(ctx context.Context, s resourcePoolSnapshot, pod *corev1.Pod) (bool, error) {
+	var children corev1.PodList
+	if err := r.durableReader().List(ctx, &children, client.InNamespace(s.pool.Namespace), client.MatchingLabels(poolLabels(s.pool.Name))); err != nil {
+		return false, err
+	}
+	demand, err := r.observePoolDemand(ctx, s.pool, children.Items)
+	if err != nil {
+		return false, err
+	}
+	desired := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{placement.AnnotationPodTemplateHash: s.revision}}}
+	commitment := apiv1alpha2.SandboxComputeResources{CPU: s.fresh.resources.CPU, Memory: s.fresh.resources.Memory}
+	fresh := makeResourcePoolSnapshot(s.pool, children.Items, desired, commitment, demand)
+	capacity := s.pool.Spec.Capacity
+	ordinary := pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonScaleDown
+	if !fresh.canServeWithout(pod) && !(ordinary && capacity.PoolMin == 0 && capacity.BufferMin == 0 && len(demand.pendingDemands) == 0) {
+		return false, nil
+	}
+	var early *apiv1alpha2.PoolEarlyRemoval
+	if s.pool.Status.Upgrade != nil {
+		early = s.pool.Status.Upgrade.EarlyRemoval
+	}
+	if early != nil && early.OldPodUID == string(pod.UID) && early.DrainID == pod.Annotations[placement.AnnotationDrainID] {
+		return true, nil
+	}
+	projected := fresh.planCapacity(r, early)
+	remaining := projected.steady
+	if !ordinary && !poolIsSurge(pod) && !fresh.retirementAdopted(pod) {
+		remaining--
+	}
+	return remaining >= projected.target, nil
+}

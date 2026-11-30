@@ -151,6 +151,7 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 				pod := &pods.Items[index]
 				requireNoError(t, addPodFinalizer(ctx, k8sClient, client.ObjectKeyFromObject(pod), holdFinalizer), "hold ResourceAware Fastlet deletion")
 			}
+			scaleDownRequestedAt := time.Now()
 			requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				var current apiv1alpha2.SandboxPool
 				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), &current); err != nil {
@@ -178,6 +179,12 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 				drainingPod.Annotations[placement.AnnotationDrainStartedAt] == "" || drainingPod.Annotations[placement.AnnotationDrainAckedAt] == "" {
 				t.Fatalf("ResourceAware drain metadata is incomplete: %#v", drainingPod.Annotations)
 			}
+			started, err := time.Parse(time.RFC3339Nano, drainingPod.Annotations[placement.AnnotationDrainStartedAt])
+			requireNoError(t, err, "parse ordinary drain start")
+			if elapsed := started.Sub(scaleDownRequestedAt); elapsed < time.Minute {
+				t.Fatalf("ordinary drain started after %v, want at least one minute", elapsed)
+			}
+			t.Logf("ordinary scale-down request to drain: %v", started.Sub(scaleDownRequestedAt))
 
 			restartControllerLeader(ctx, t, k8sClient)
 			var persisted corev1.Pod
@@ -360,6 +367,26 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 	if len(oldPods.Items) != int(size) {
 		t.Fatalf("old Pod count=%d, want %d", len(oldPods.Items), size)
 	}
+	var nodes corev1.NodeList
+	requireNoError(t, kube.List(ctx, &nodes), "list nodes for the scheduler gate")
+	occupied := make(map[string]bool)
+	for _, pod := range oldPods.Items {
+		occupied[pod.Spec.NodeName] = true
+	}
+	var gates []*corev1.Pod
+	for i, node := range nodes.Items {
+		if occupied[node.Name] {
+			continue
+		}
+		gate := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: fmt.Sprintf("scheduler-gate-%d", i), Labels: map[string]string{gateLabel: "held"}},
+			Spec: corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{
+				Name: "gate", Image: suiteenv.FastletImage(), Command: []string{"/bin/sleep", "300"},
+			}}},
+		}
+		requireNoError(t, kube.Create(ctx, gate), "close gate on an unoccupied node")
+		gates = append(gates, gate)
+	}
 	oldRevision := oldPods.Items[0].Annotations[placement.AnnotationPodTemplateHash]
 	requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := kube.Get(ctx, poolKey, pool); err != nil {
@@ -380,11 +407,17 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 		if err := kube.List(ctx, &pods, client.InNamespace(namespace), labels); err != nil {
 			return nil, err
 		}
-		if len(pods.Items) > int(size)+1 {
-			return nil, fmt.Errorf("found %d Pods, want at most %d", len(pods.Items), size+1)
+		live := 0
+		for _, pod := range pods.Items {
+			if pod.DeletionTimestamp == nil {
+				live++
+			}
+		}
+		if live > int(size)+1 {
+			return nil, fmt.Errorf("found %d non-terminating Pods, want at most %d", live, size+1)
 		}
 		for _, pod := range pods.Items {
-			if pod.Annotations[placement.AnnotationPodTemplateHash] != oldRevision {
+			if pod.Annotations[placement.AnnotationPodTemplateHash] != oldRevision && (surge.UID == "" || pod.UID == surge.UID) {
 				surge = pod
 			}
 		}
@@ -431,6 +464,9 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 		delete(old.Labels, gateLabel)
 		requireNoError(t, kube.Patch(ctx, old, client.MergeFrom(beforeLabel)), "release the scheduler gate")
 	}
+	for _, gate := range gates {
+		requireNoError(t, kube.Delete(ctx, gate, client.GracePeriodSeconds(0)), "release the gate on an unoccupied node")
+	}
 
 	var draining corev1.Pod
 	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 90*time.Second, true, func(ctx context.Context) (bool, error) {
@@ -459,8 +495,11 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 			t.Logf("replacement Ready to planned drain: %v", delay)
 		}
 	}
-	if after := create("after-cutover"); after != surgeUID {
-		t.Fatalf("post-cutover Create assigned to %q, want replacement %q", after, surgeUID)
+	after := create("after-cutover")
+	for _, old := range oldPods.Items {
+		if after == old.UID {
+			t.Fatalf("after cutover Create assigned to old Fastlet %q", after)
+		}
 	}
 	t.Logf("fixed %d/%d: old Create UID=%s, replacement Create UID=%s, planned drain UID=%s", size, size, before, surgeUID, draining.UID)
 }

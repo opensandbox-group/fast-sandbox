@@ -242,7 +242,8 @@ type ActionHandler struct {
 
 // SandboxPoolSpec defines the desired state of SandboxPool.
 type SandboxPoolSpec struct {
-	Capacity PoolCapacity `json:"capacity"`
+	Capacity        PoolCapacity         `json:"capacity"`
+	UpgradeStrategy *PoolUpgradeStrategy `json:"upgradeStrategy,omitempty"`
 
 	// +kubebuilder:validation:Minimum=1
 	MaxSandboxesPerPod int32 `json:"maxSandboxesPerPod"`
@@ -285,6 +286,14 @@ type SandboxPoolSpec struct {
 	FastletTemplate corev1.PodTemplateSpec `json:"fastletTemplate"`
 }
 
+// PoolUpgradeStrategy bounds temporary Pods during a ResourceAware rollout.
+type PoolUpgradeStrategy struct {
+	// MaxSurge defaults to one when the strategy is omitted.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	MaxSurge int32 `json:"maxSurge,omitempty"`
+}
+
 // PoolCapacity describes the sizing policy of the fastlet pool.
 type PoolCapacity struct {
 	// +kubebuilder:validation:Minimum=0
@@ -299,7 +308,8 @@ type PoolCapacity struct {
 
 // SandboxPoolStatus defines the observed state of SandboxPool.
 type SandboxPoolStatus struct {
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	Upgrade            *PoolUpgradeStatus `json:"upgrade,omitempty"`
 
 	CurrentPods  int32 `json:"currentPods,omitempty"`
 	ReadyPods    int32 `json:"readyPods,omitempty"`
@@ -317,6 +327,24 @@ type SandboxPoolStatus struct {
 	PreparedFastlets int32              `json:"preparedFastlets,omitempty"`
 	WarmImages       []WarmImageStatus  `json:"warmImages,omitempty"`
 	Conditions       []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// PoolUpgradeStatus describes rollout progress and the outstanding early removal.
+type PoolUpgradeStatus struct {
+	TargetRevision string            `json:"targetRevision"`
+	Phase          string            `json:"phase"`
+	Reason         string            `json:"reason,omitempty"`
+	Message        string            `json:"message,omitempty"`
+	EarlyRemoval   *PoolEarlyRemoval `json:"earlyRemoval,omitempty"`
+}
+
+// PoolEarlyRemoval reserves one steady position while its old Pod is retired.
+type PoolEarlyRemoval struct {
+	OldPodName            string `json:"oldPodName"`
+	OldPodUID             string `json:"oldPodUID"`
+	DrainID               string `json:"drainID"`
+	TargetRevision        string `json:"targetRevision"`
+	ReadyTargetPodsBefore int32  `json:"readyTargetPodsBefore"`
 }
 
 type SandboxPoolFastletSummary struct {
