@@ -910,3 +910,205 @@ func TestRetryStateStopsCleanlyWhenManagerContextCanceled(t *testing.T) {
 	state.unlockOperations()
 	require.Empty(t, caller.snapshot())
 }
+
+type gatedDeletePriorityCaller struct {
+	mu              sync.Mutex
+	owner           actionapi.Owner
+	failFirstSet    bool
+	blockSecondSet  bool
+	firstSetEntered chan struct{}
+	releaseFirstSet chan struct{}
+	ops             []actionapi.Operation
+	setCalls        int
+}
+
+func (*gatedDeletePriorityCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
+	return actionapi.HandlerStatus{
+		APIVersion:  apiVersion,
+		Ready:       true,
+		InstanceID:  "handler-1",
+		OwnerStatus: apiVersion == actionapi.APIVersionV2,
+	}, nil
+}
+
+func (c *gatedDeletePriorityCaller) Invoke(ctx context.Context, _ int32, req actionapi.Request) error {
+	c.mu.Lock()
+	c.ops = append(c.ops, req.Operation)
+	var setNum int
+	var failFirst, blockSecond bool
+	if req.Operation == actionapi.OperationSetBinding {
+		c.setCalls++
+		setNum = c.setCalls
+		failFirst = c.failFirstSet
+		blockSecond = c.blockSecondSet
+	}
+	c.mu.Unlock()
+
+	if req.Operation != actionapi.OperationSetBinding {
+		return nil
+	}
+	if setNum == 1 {
+		select {
+		case c.firstSetEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-c.releaseFirstSet:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if failFirst {
+			return errors.New("transient first SetBinding failure")
+		}
+		return nil
+	}
+	if blockSecond {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (c *gatedDeletePriorityCaller) Relay(_ context.Context, _ int32, _ string, _ actionapi.Owner, _ string, _ string, _ []byte) (int, []byte, error) {
+	c.mu.Lock()
+	owner := c.owner
+	c.mu.Unlock()
+	body, err := json.Marshal(actionapi.OwnerObservation{
+		State: actionapi.OwnerStateCurrent,
+		Owner: owner,
+	})
+	if err != nil {
+		return http.StatusInternalServerError, nil, err
+	}
+	return http.StatusOK, body, nil
+}
+
+func TestDeleteOwnedNotStarvedByRetryDirty(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		failFirstSet bool
+	}{
+		{name: "after_first_attempt_success", failFirstSet: false},
+		{name: "after_first_attempt_failure", failFirstSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := attachment("a")
+			owner.APIVersion = actionapi.APIVersionV2
+			owner.FastletPodUID = "pod-a"
+			caller := &gatedDeletePriorityCaller{
+				owner:           ownerFromAttachment(owner),
+				failFirstSet:    tc.failFirstSet,
+				blockSecondSet:  true,
+				firstSetEntered: make(chan struct{}, 1),
+				releaseFirstSet: make(chan struct{}),
+			}
+			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("egress", 18080)}, actionapi.APIVersionV2, caller)
+			require.NoError(t, err)
+			mgrCtx, cancelMgr := context.WithCancel(context.Background())
+			t.Cleanup(cancelMgr)
+			manager.mu.Lock()
+			manager.baseCtx = mgrCtx
+			manager.mu.Unlock()
+			manager.probe(mgrCtx)
+			require.True(t, manager.Ready())
+
+			require.NoError(t, manager.RegisterDesired(owner, 1, []DesiredInput{input("egress", "v1")}))
+			select {
+			case <-caller.firstSetEntered:
+			case <-time.After(time.Second):
+				t.Fatal("first SetBinding did not start")
+			}
+
+			state := manager.getState("a")
+			require.NotNil(t, state)
+
+			// Queue DeleteOwned with a 500ms budget while attempt 1 holds state.op.
+			deleteCtx, cancelDelete := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancelDelete()
+			waiting := &operationWaitContext{Context: deleteCtx, waiting: make(chan struct{})}
+			deleteDone := make(chan error, 1)
+			go func() {
+				deleteDone <- manager.DeleteOwned(waiting, owner)
+			}()
+			select {
+			case <-waiting.waiting:
+			case <-time.After(time.Second):
+				t.Fatal("DeleteOwned did not reach state.op")
+			}
+			// Give DeleteOwned's select time to park on state.op before marking
+			// retryDirty and releasing attempt 1.
+			time.Sleep(15 * time.Millisecond)
+
+			require.NoError(t, manager.RegisterDesired(owner, 2, []DesiredInput{input("egress", "v2")}))
+			state.mu.RLock()
+			require.True(t, state.retryDirty, "second revision must mark in-flight retry dirty")
+			state.mu.RUnlock()
+
+			close(caller.releaseFirstSet)
+
+			require.NoError(t, <-deleteDone, "DeleteOwned must acquire state.op before a second retry attempt")
+			require.Eventually(t, func() bool {
+				state.mu.RLock()
+				defer state.mu.RUnlock()
+				return !state.retryInFlight
+			}, time.Second, 5*time.Millisecond)
+
+			caller.mu.Lock()
+			ops := append([]actionapi.Operation(nil), caller.ops...)
+			caller.mu.Unlock()
+			require.Equal(t, []actionapi.Operation{
+				actionapi.OperationSetBinding,
+				actionapi.OperationRemoveBinding,
+			}, ops, "second SetBinding must not execute after DeleteOwned retires the owner")
+			statuses, _ := manager.Statuses("a")
+			require.Nil(t, statuses)
+		})
+	}
+}
+
+func TestRetryDirtyReschedulesNextAttemptAfterReleasingOperationLock(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		failFirstSet bool
+	}{
+		{name: "after_first_attempt_success", failFirstSet: false},
+		{name: "after_first_attempt_failure", failFirstSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := attachment("a")
+			owner.APIVersion = actionapi.APIVersionV2
+			owner.FastletPodUID = "pod-a"
+			caller := &gatedDeletePriorityCaller{
+				owner:           ownerFromAttachment(owner),
+				failFirstSet:    tc.failFirstSet,
+				blockSecondSet:  false,
+				firstSetEntered: make(chan struct{}, 1),
+				releaseFirstSet: make(chan struct{}),
+			}
+			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("egress", 18080)}, actionapi.APIVersionV2, caller)
+			require.NoError(t, err)
+			mgrCtx, cancelMgr := context.WithCancel(context.Background())
+			t.Cleanup(cancelMgr)
+			manager.mu.Lock()
+			manager.baseCtx = mgrCtx
+			manager.mu.Unlock()
+			manager.probe(mgrCtx)
+			require.True(t, manager.Ready())
+
+			require.NoError(t, manager.RegisterDesired(owner, 1, []DesiredInput{input("egress", "v1")}))
+			select {
+			case <-caller.firstSetEntered:
+			case <-time.After(time.Second):
+				t.Fatal("first SetBinding did not start")
+			}
+
+			require.NoError(t, manager.RegisterDesired(owner, 2, []DesiredInput{input("egress", "v2")}))
+			close(caller.releaseFirstSet)
+
+			require.Eventually(t, func() bool {
+				statuses, applied := manager.Statuses("a")
+				return len(statuses) == 1 && statuses[0].State == string(apiv1alpha2.ActionReady) && applied == 2
+			}, time.Second, 10*time.Millisecond)
+		})
+	}
+}

@@ -1565,7 +1565,7 @@ func (m *Manager) bindingOrderOrReadinessNeedsWorkLocked(state *sandboxState) bo
 // scheduleRetry launches at most one background convergence goroutine per
 // sandbox. When immediate is true (new desired state, lifecycle hook, or
 // handler recovery/restart), backoff is cleared and any in-flight retry is
-// flagged to run one more pass before exiting.
+// flagged to schedule another attempt after releasing state.op.
 func (m *Manager) scheduleRetry(parent context.Context, state *sandboxState, immediate bool) {
 	if parent == nil {
 		parent = context.Background()
@@ -1621,67 +1621,59 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 
 	// Acquire per-sandbox operation ownership BEFORE starting the attempt
 	// deadline so a retry waiting behind another operation gets a full timeout
-	// rather than waking up with milliseconds remaining.
+	// rather than waking up with milliseconds remaining. Scope state.op to one
+	// attempt: deferred unlock runs before the deferred rescheduler above so
+	// queued operations (such as DeleteOwned) acquire state.op before any
+	// retryDirty follow-up attempt starts.
 	if !state.lockOperations(parent) {
 		return
 	}
 	defer state.unlockOperations()
 
-	for {
-		state.mu.Lock()
-		terminating := state.terminating
-		sandboxUID := state.attachment.SandboxUID
-		needsWork := !terminating && m.stateNeedsConvergenceLocked(state)
-		state.retryDirty = false
-		state.mu.Unlock()
+	state.mu.Lock()
+	terminating := state.terminating
+	sandboxUID := state.attachment.SandboxUID
+	needsWork := !terminating && m.stateNeedsConvergenceLocked(state)
+	state.retryDirty = false
+	if !terminating && !needsWork {
+		state.retryAttempt = 0
+		state.nextRetryAt = time.Time{}
+	}
+	state.mu.Unlock()
 
-		if terminating || !needsWork {
-			if !terminating {
-				state.mu.Lock()
-				state.retryAttempt = 0
-				state.nextRetryAt = time.Time{}
-				state.mu.Unlock()
-			}
-			return
-		}
+	if terminating || !needsWork {
+		return
+	}
 
-		ctx, cancel := context.WithTimeout(parent, m.attemptTimeout())
-		convergeErr := m.convergeLocked(ctx, state)
-		cancel()
+	ctx, cancel := context.WithTimeout(parent, m.attemptTimeout())
+	convergeErr := m.convergeLocked(ctx, state)
+	cancel()
+	if convergeErr == nil {
+		return
+	}
 
-		if convergeErr == nil {
-			state.mu.Lock()
-			rerun := state.retryDirty && !state.terminating && parent.Err() == nil
-			state.mu.Unlock()
-			if rerun {
-				continue
-			}
-			return
-		}
+	// The retry loop swallows nothing else; without this line a
+	// persistently failing hook converge is invisible.
+	klog.V(2).InfoS("sandbox action retry converge failed", "sandbox", sandboxUID, "err", convergeErr)
 
-		// The retry loop swallows nothing else; without this line a
-		// persistently failing hook converge is invisible.
-		klog.V(2).InfoS("sandbox action retry converge failed", "sandbox", sandboxUID, "err", convergeErr)
-
-		now := m.nowTime()
-		initialBackoff, maxBackoff := m.retryBackoffBounds()
-		state.mu.Lock()
-		if state.terminating || parent.Err() != nil {
-			state.mu.Unlock()
-			return
-		}
-		if state.retryDirty {
-			state.retryDirty = false
-			state.retryAttempt = 0
-			state.nextRetryAt = time.Time{}
-			state.mu.Unlock()
-			continue
-		}
-		state.retryAttempt++
-		state.nextRetryAt = now.Add(retryBackoffDelay(state.retryAttempt, initialBackoff, maxBackoff))
+	now := m.nowTime()
+	initialBackoff, maxBackoff := m.retryBackoffBounds()
+	state.mu.Lock()
+	if state.terminating || parent.Err() != nil {
 		state.mu.Unlock()
 		return
 	}
+	if state.retryDirty {
+		// Leave retryDirty intact so the deferred scheduler starts the next
+		// attempt after state.op is released.
+		state.retryAttempt = 0
+		state.nextRetryAt = time.Time{}
+		state.mu.Unlock()
+		return
+	}
+	state.retryAttempt++
+	state.nextRetryAt = now.Add(retryBackoffDelay(state.retryAttempt, initialBackoff, maxBackoff))
+	state.mu.Unlock()
 }
 
 func (m *Manager) handlerInstance(name string) (string, error) {
