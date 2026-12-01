@@ -38,6 +38,12 @@ func (r *Driver) gpuTaskExited(ctx context.Context, sandboxID string) bool {
 		(err == nil && response.GetProcess().GetStatus() == tasktypes.Status_STOPPED)
 }
 
+// SupportsLiveTerminalFailure reports false because containerd only persists
+// terminal failure records after confirming a GPU task has already exited.
+func (r *Driver) SupportsLiveTerminalFailure() bool {
+	return false
+}
+
 // RecordTerminalFailure retains the failed identity for Controller acknowledgement
 // before returning any resource that a new Sandbox can use.
 func (r *Driver) RecordTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string) error {

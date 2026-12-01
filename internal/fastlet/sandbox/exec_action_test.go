@@ -221,3 +221,100 @@ func TestReclaimFailedActionSandboxRetainsSlotWhenRemoveRouteFails(t *testing.T)
 	runtime.mu.Unlock()
 	require.False(t, stillInRuntime)
 }
+
+type exitOnlyTerminalFailureRuntime struct {
+	*admissionRuntime
+	recordCalls  atomic.Int32
+	cleanupCalls atomic.Int32
+	deleteCalls  atomic.Int32
+}
+
+func (*exitOnlyTerminalFailureRuntime) SupportsLiveTerminalFailure() bool { return false }
+
+func (r *exitOnlyTerminalFailureRuntime) RecordTerminalFailure(context.Context, fastletapi.SandboxIdentity, string) error {
+	r.recordCalls.Add(1)
+	return errors.New("exit-only terminal failure handler does not accept live sandboxes")
+}
+
+func (r *exitOnlyTerminalFailureRuntime) CleanupTerminalFailure(context.Context, fastletapi.SandboxIdentity) error {
+	r.cleanupCalls.Add(1)
+	return errors.New("exit-only terminal failure handler requires persisted failed phase")
+}
+
+func (r *exitOnlyTerminalFailureRuntime) DeleteSandboxForIdentity(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	r.deleteCalls.Add(1)
+	return r.admissionRuntime.DeleteSandbox(ctx, identity.SandboxUID)
+}
+
+func TestCreateSandboxExecActionReclaimsLiveExitOnlyTerminalFailureRuntime(t *testing.T) {
+	runtime := &exitOnlyTerminalFailureRuntime{admissionRuntime: newAdmissionRuntime()}
+	runtime.allocation = fastletapi.RuntimeAllocation{
+		Network: fastletapi.NetworkAllocation{IP: "172.30.0.12", Gateway: "172.30.0.1", NamespacePath: "/run/netns/sb-exit-only"},
+	}
+	publisher := &failingRemoveRoutePublisher{}
+	publisher.failRemove.Store(true)
+
+	actionManager, err := fastletaction.NewManager([]apiv1alpha2.ActionHandler{{
+		Name:  "runtime-init",
+		Hooks: []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookDataPlaneReady},
+		Exec: &apiv1alpha2.ExecActionHandler{
+			MaxRetries: 1,
+			Command:    []string{"/usr/bin/false"},
+		},
+	}}, nil)
+	require.NoError(t, err)
+	actionManager.SetExecBackoff(time.Millisecond, 2*time.Millisecond)
+	actionManager.SetExecRunner(stubExecRunner{
+		fn: func(_ context.Context, _ fastletaction.ExecRequest) fastletaction.ExecResult {
+			return fastletaction.ExecResult{ExitCode: 1, Stderr: "init failed", Err: errors.New("exit status 1")}
+		},
+	})
+
+	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, createErr := manager.CreateSandbox(ctx, &fastletapi.CreateSandboxRequest{
+		RequestID:      "req-exit-only-fail",
+		SpecGeneration: 1,
+		Completion:     fastletapi.CreateCompletionReady,
+		Identity: fastletapi.SandboxIdentity{
+			SandboxUID: "sb-exit-only-fail", Namespace: "default", Name: "sb-exit-only-fail",
+			FastletPodUID: "pod-uid-a", InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: "rt-exit-only", RouteGeneration: 1,
+		},
+		Sandbox: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		ActionBindings: []fastletapi.ActionBindingInput{
+			{Handler: "runtime-init", Input: `{}`},
+		},
+	})
+	require.Error(t, createErr)
+	var failure *fastletapi.FastletError
+	require.ErrorAs(t, createErr, &failure)
+	require.Equal(t, fastletapi.ErrorActionFailed, failure.Code)
+	require.Zero(t, runtime.recordCalls.Load())
+	require.Zero(t, runtime.cleanupCalls.Load())
+
+	// Retry after RemoveRoute recovers must also use direct Action reclaim rather than CleanupTerminalFailure.
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.terminalFailureWorkers["sb-exit-only-fail"] == nil
+	}, 2*time.Second, 10*time.Millisecond)
+	publisher.failRemove.Store(false)
+	manager.mu.RLock()
+	meta := manager.sandboxes["sb-exit-only-fail"]
+	manager.mu.RUnlock()
+	require.NotNil(t, meta)
+	manager.startTerminalFailureCleanup("sb-exit-only-fail", meta)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return meta.Phase == sandboxStateRuntimeFailed
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, int32(1), runtime.deleteCalls.Load())
+	require.Zero(t, runtime.recordCalls.Load())
+	require.Zero(t, runtime.cleanupCalls.Load())
+}

@@ -236,6 +236,8 @@ func TestGPUUnknownTaskStateDoesNotAuthorizeFailureCleanup(t *testing.T) {
 	_, err := driver.InspectSandbox(context.Background(), identity.SandboxUID)
 	require.Error(t, err)
 	require.False(t, driver.SandboxRuntimeExited(identity.SandboxUID))
+	require.False(t, driver.SupportsLiveTerminalFailure())
+	require.False(t, (&Driver{}).SupportsLiveTerminalFailure())
 	require.Error(t, driver.RecordTerminalFailure(context.Background(), identity, "exited"))
 	require.False(t, driver.gpuManager.Available())
 }
