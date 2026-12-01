@@ -11,6 +11,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
+	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -74,8 +75,9 @@ func (m *SandboxManager) initializeInfraInstance(ctx context.Context, metadata *
 // startDataPlaneReconcile advances a runtime-ready Sandbox independently from
 // the Create RPC. Capacity bounds the number of workers, and the metadata
 // pointer plus instance fencing prevents an old worker from mutating a newer
-// generation.
-func (m *SandboxManager) startDataPlaneReconcile(metadata *SandboxMetadata, started time.Time) { //nolint:gocognit // pre-existing worker lifecycle; refactor tracked separately
+// generation. The worker stays on the starting request's trace only while
+// that request is open, so a never-ready Component cannot grow it without bound.
+func (m *SandboxManager) startDataPlaneReconcile(ctx context.Context, metadata *SandboxMetadata, started time.Time) { //nolint:gocognit // pre-existing worker lifecycle; refactor tracked separately
 	sandboxUID := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	if !m.runtimeWorkAllowedLocked(metadata) ||
@@ -90,12 +92,17 @@ func (m *SandboxManager) startDataPlaneReconcile(metadata *SandboxMetadata, star
 		}
 		worker.cancel()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	// steadyCtx is the worker's own context; the request lends its span only
+	// while it is open, so switching back releases the request-scoped chain.
+	steadyCtx, cancel := context.WithCancel(observability.DetachRequest(observability.WithIdentity(ctx, runtimeIdentity(metadata.Config.Identity))))
+	requestDone := ctx.Done()
+	ctx = observability.InheritTrace(steadyCtx, ctx)
 	m.dataPlaneWorkers[sandboxUID] = dataPlaneWorker{metadata: metadata, cancel: cancel}
 	m.mu.Unlock()
 
 	go func() {
 		defer func() {
+			cancel()
 			m.mu.Lock()
 			if worker, found := m.dataPlaneWorkers[sandboxUID]; found && worker.metadata == metadata {
 				delete(m.dataPlaneWorkers, sandboxUID)
@@ -106,6 +113,13 @@ func (m *SandboxManager) startDataPlaneReconcile(metadata *SandboxMetadata, star
 		retryDelay := initialDataPlaneRetry
 		readyObserved := false
 		for attempt := 1; ; attempt++ {
+			if requestDone != nil {
+				select {
+				case <-requestDone:
+					ctx, requestDone = steadyCtx, nil
+				default:
+				}
+			}
 			ready, err := m.reconcileDataPlaneOnce(ctx, metadata)
 			if ready {
 				m.mu.RLock()
@@ -115,6 +129,7 @@ func (m *SandboxManager) startDataPlaneReconcile(metadata *SandboxMetadata, star
 					if !readyObserved {
 						observeDataPlaneReady(m.runtimeName, m.infraRevision, started, nil)
 						readyObserved = true
+						ctx, requestDone = steadyCtx, nil
 					}
 					if m.monitorDataPlaneHealth(ctx, metadata) {
 						return
@@ -220,7 +235,12 @@ func (m *SandboxManager) cancelDataPlaneReconcileLocked(metadata *SandboxMetadat
 // reconcileDataPlaneOnce performs at most one Infra readiness attempt and one
 // route publication attempt. A retryable failure is surfaced through the local
 // phase while the runtime remains ready.
-func (m *SandboxManager) reconcileDataPlaneOnce(ctx context.Context, metadata *SandboxMetadata) (bool, error) {
+func (m *SandboxManager) reconcileDataPlaneOnce(ctx context.Context, metadata *SandboxMetadata) (ready bool, err error) {
+	// Recovery callers carry no request identity; the span must still name
+	// the Sandbox it converged.
+	ctx = observability.WithIdentity(ctx, runtimeIdentity(metadata.Config.Identity))
+	ctx, span := observability.Start(ctx, "fastlet.data_plane.reconcile")
+	defer func() { observability.End(span, err) }()
 	sandboxUID := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	if !m.runtimeWorkAllowedLocked(metadata) {
@@ -366,7 +386,7 @@ func (m *SandboxManager) ReconcilePendingInfra(ctx context.Context) error {
 	}
 	m.mu.RUnlock()
 	for _, metadata := range running {
-		m.startDataPlaneReconcile(metadata, time.Now())
+		m.startDataPlaneReconcile(ctx, metadata, time.Now())
 	}
 	return result
 }

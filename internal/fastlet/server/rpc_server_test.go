@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -20,6 +21,8 @@ import (
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	"fast-sandbox/internal/fastletauth"
 	"fast-sandbox/internal/fastletauth/fastletauthtest"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -390,4 +393,57 @@ func TestFastletServerTracesAuthenticationRejections(t *testing.T) {
 		"authentication rejections must appear in the Fastlet's own spans with their status code")
 	require.True(t, statuses[http.StatusForbidden],
 		"forbidden subjects must appear in the Fastlet's own spans with their status code")
+}
+
+func TestFastletServerTracesInspectIdentityButNotHeartbeat(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	runtime := &probingRuntime{serverRuntime: newServerRuntime()}
+	manager := newServerManager(t, runtime, false)
+	handler := NewFastletServer(":0", manager).Handler()
+	identity := fastletapi.SandboxIdentity{SandboxUID: "sandbox-inspect", Namespace: "default", Name: "sandbox-inspect", InstanceGeneration: 1, RuntimeInstanceID: "runtime-inspect", AssignmentAttempt: 1, RouteGeneration: 1, FastletPodUID: "pod-uid-a"}
+	recorder := postJSON(t, handler, "/api/v2/fastlet/create", fastletapi.CreateSandboxRequest{
+		RequestID: "request-inspect", Identity: identity, SpecGeneration: 1, Sandbox: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+	}, nil)
+	require.Equal(t, http.StatusOK, recorder.Code)
+
+	var inspected fastletapi.InspectSandboxResponse
+	recorder = postJSON(t, handler, "/api/v2/fastlet/inspect", fastletapi.InspectSandboxRequest{Identity: identity}, &inspected)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, fastletapi.RuntimeStateReady, inspected.Sandbox.Runtime.State)
+	inspectSpans := spans.Named("fastlet POST")
+	require.Len(t, inspectSpans, 2, "create and inspect are the two traced POSTs")
+	sandboxUID, ok := observabilitytest.Attribute(inspectSpans[1], "fast_sandbox.sandbox_uid")
+	require.True(t, ok, "the inspect server span must carry the inspected Sandbox identity")
+	require.Equal(t, "sandbox-inspect", sandboxUID)
+	require.Len(t, spans.Named("test.runtime.inspect"), 1, "an Inspect's runtime probe is traced")
+	probesBefore := runtime.probes.Load()
+
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, fastletapi.HeartbeatPath, nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Greater(t, runtime.probes.Load(), probesBefore, "the heartbeat probes the Sandbox runtime")
+	for _, span := range spans.Ended() {
+		path, _ := observabilitytest.Attribute(span, "url.path")
+		require.NotEqual(t, fastletapi.HeartbeatPath, path, "the heartbeat must not be traced")
+	}
+	require.Len(t, spans.Named("test.runtime.inspect"), 1, "the probes a heartbeat triggers must not be traced either")
+}
+
+// probingRuntime probes like the Firecracker driver: it implements
+// RecoveryReconciler and starts a span inside the probe, so a heartbeat's
+// descent into runtime inspection is observable.
+type probingRuntime struct {
+	*serverRuntime
+	probes atomic.Int32
+}
+
+func (*probingRuntime) ReconcileSandbox(context.Context, fastletapi.SandboxIdentity) error {
+	return nil
+}
+
+func (r *probingRuntime) InspectSandbox(ctx context.Context, id string) (*runtimecontract.Metadata, error) {
+	r.probes.Add(1)
+	_, span := observability.Start(ctx, "test.runtime.inspect")
+	defer span.End()
+	return r.serverRuntime.InspectSandbox(ctx, id)
 }

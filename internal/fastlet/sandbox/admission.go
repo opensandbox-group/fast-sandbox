@@ -40,34 +40,21 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	ctx = withCreateIdentity(ctx, req)
 	ctx, span := observability.Start(ctx, "fastlet.create Sandbox")
 	started := time.Now()
-	var (
-		tAdmitted time.Time
-		tBindings time.Time
-		tRuntime  time.Time
-		tCommit   time.Time
-		tHooks    time.Time
-		bindings  int
-	)
+	var admitted, ensured, waitingReady time.Time
 	defer func() {
 		observability.End(span, resultErr)
 		recordAdmission("create", resultErr)
 		if req == nil {
 			return
 		}
-		phase := func(from, to time.Time) int64 {
-			if from.IsZero() || to.IsZero() || to.Before(from) {
-				return 0
-			}
-			return to.Sub(from).Milliseconds()
+		var readyWait time.Duration
+		if req.Completion == fastletapi.CreateCompletionReady {
+			readyWait = stageElapsed(waitingReady, time.Now())
 		}
-		readyWait := int64(0)
-		if !tHooks.IsZero() {
-			readyWait = time.Since(tHooks).Milliseconds()
-		}
-		klog.Infof("fastlet create timing: sandbox=%s/%s ok=%t total=%dms admission=%dms registerBindings=%dms runtimeEnsure=%dms commitRuntime=%dms dispatchHooks=%dms readyWait=%dms bindings=%d",
-			req.Identity.Namespace, req.Identity.Name, resultErr == nil, time.Since(started).Milliseconds(),
-			phase(started, tAdmitted), phase(tAdmitted, tBindings), phase(tBindings, tRuntime),
-			phase(tRuntime, tCommit), phase(tCommit, tHooks), readyWait, bindings)
+		klog.FromContext(ctx).Info("fastlet sandbox create finished",
+			"ok", resultErr == nil, "total", time.Since(started).String(),
+			"admission", stageElapsed(started, admitted).String(), "runtime", stageElapsed(admitted, ensured).String(),
+			"readyWait", readyWait.String())
 	}()
 	_, finishValidation := startFastletCreateStage(ctx, m.runtimeName, "validation")
 	input, validationFailure := m.prepareCreateInput(req)
@@ -94,17 +81,19 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 		return m.retryFailedCreateCleanup(ctx, req, &input, reservation.cleanupExisting)
 	}
 	if reservation.existing != nil {
+		waitingReady = time.Now()
 		return m.finishCreate(ctx, req, reservation.existing)
 	}
-	tAdmitted = time.Now()
+	admitted = time.Now()
 	placeholder := reservation.placeholder
 	sandboxUID := input.Sandbox.Identity.SandboxUID
 	m.recordDiagnostic(sandboxUID, "info", "admission", sandboxStateCreating, "Fastlet admission accepted; atomic runtime creation started")
-	if bindingFailure, currentAdmission := m.registerDesiredBindings(ctx, placeholder, req); bindingFailure != nil {
+	bindingContext, finishBindings := startFastletCreateStage(ctx, m.runtimeName, "binding_registration")
+	bindingFailure, currentAdmission := m.registerDesiredBindings(bindingContext, placeholder, req)
+	finishBindings(bindingFailure)
+	if bindingFailure != nil {
 		return createFailureWithDisposition(bindingFailure, currentAdmission, fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
-	tBindings = time.Now()
-	bindings = len(req.ActionBindings)
 	// Async artifact delivery: when the runtime supports it (Firecracker),
 	// a missing image — or, for a resume, a missing checkpoint set — is
 	// delivered in the background instead of blocking this create on the
@@ -116,35 +105,46 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 			return m.handleRuntimeCreateFailure(ctx, &input, placeholder, deliverErr)
 		}
 		if deliverStatus == ImageDelivering {
-			return m.parkForImageDelivery(req, &input, placeholder, started)
+			return m.parkForImageDelivery(ctx, req, &input, placeholder, started)
 		}
 	}
 	metadata, err := m.ensureRuntimeForCreate(ctx, started, &input)
 	if err != nil {
 		return m.handleRuntimeCreateFailure(ctx, &input, placeholder, err)
 	}
-	tRuntime = time.Now()
+	ensured = time.Now()
 	status, admission, dataPlaneReady, commitFailure := m.commitRuntimeCreate(req, input, placeholder, metadata)
 	if commitFailure != nil {
 		return createFailure(commitFailure, admission)
 	}
-	tCommit = time.Now()
 	m.recordRuntimeReadyAndDispatchHooks(metadata, req, dataPlaneReady)
-	tHooks = time.Now()
-	m.continueDataPlaneCreation(metadata, started, dataPlaneReady)
+	m.continueDataPlaneCreation(ctx, metadata, started, dataPlaneReady)
+	waitingReady = time.Now()
 	return m.finishCreate(ctx, req, &fastletapi.CreateSandboxResponse{Disposition: fastletapi.CreateDispositionCreated, Sandbox: &status, Admission: admission})
+}
+
+func stageElapsed(from, to time.Time) time.Duration {
+	if from.IsZero() || to.IsZero() || to.Before(from) {
+		return 0
+	}
+	return to.Sub(from)
+}
+
+// runtimeIdentity projects the runtime identity onto the trace/log identity.
+func runtimeIdentity(identity fastletapi.SandboxIdentity) observability.Identity {
+	return observability.Identity{
+		Namespace: identity.Namespace, SandboxName: identity.Name, SandboxUID: identity.SandboxUID, FastletPodUID: identity.FastletPodUID,
+		InstanceGeneration: identity.InstanceGeneration, AssignmentAttempt: identity.AssignmentAttempt, RouteGeneration: identity.RouteGeneration,
+	}
 }
 
 func withCreateIdentity(ctx context.Context, req *fastletapi.CreateSandboxRequest) context.Context {
 	if req == nil {
 		return ctx
 	}
-	return observability.WithIdentity(ctx, observability.Identity{
-		RequestID: req.RequestID, Namespace: req.Identity.Namespace, SandboxName: req.Identity.Name,
-		SandboxUID: req.Identity.SandboxUID, FastletPodUID: req.Identity.FastletPodUID,
-		InstanceGeneration: req.Identity.InstanceGeneration, AssignmentAttempt: req.Identity.AssignmentAttempt,
-		RouteGeneration: req.Identity.RouteGeneration,
-	})
+	identity := runtimeIdentity(req.Identity)
+	identity.RequestID = req.RequestID
+	return observability.WithIdentity(ctx, identity)
 }
 
 func (m *SandboxManager) prepareCreateInput(req *fastletapi.CreateSandboxRequest) (fastletapi.EnsureSandboxInput, *fastletapi.FastletError) {
@@ -427,7 +427,7 @@ func (m *SandboxManager) recordRuntimeReadyAndDispatchHooks(metadata *SandboxMet
 	}
 }
 
-func (m *SandboxManager) continueDataPlaneCreation(metadata *SandboxMetadata, started time.Time, dataPlaneReady bool) {
+func (m *SandboxManager) continueDataPlaneCreation(ctx context.Context, metadata *SandboxMetadata, started time.Time, dataPlaneReady bool) {
 	m.mu.RLock()
 	phase := metadata.Phase
 	sandboxUID := metadata.Config.Identity.SandboxUID
@@ -436,7 +436,7 @@ func (m *SandboxManager) continueDataPlaneCreation(metadata *SandboxMetadata, st
 		observeDataPlaneReady(m.runtimeName, m.infraRevision, started, nil)
 	} else if dataPlaneWorkPending(phase) {
 		m.recordDiagnostic(sandboxUID, "info", "runtime", sandboxStateInfraPending, "runtime and private network are ready; Infra Component initialization continues asynchronously")
-		m.startDataPlaneReconcile(metadata, started)
+		m.startDataPlaneReconcile(ctx, metadata, started)
 	} else {
 		m.recordDiagnostic(sandboxUID, "info", "action", sandboxStateActionPending, "runtime and private network are ready; Sandbox Actions are pending")
 	}
@@ -466,7 +466,9 @@ func (m *SandboxManager) finishCreate(ctx context.Context, req *fastletapi.Creat
 	if req.Completion != fastletapi.CreateCompletionReady {
 		return response, nil
 	}
-	ready, err := m.waitUntilSandboxReady(ctx, req.Identity, req.SpecGeneration)
+	readyContext, finishWait := m.startReadyWait(ctx)
+	ready, err := m.waitUntilSandboxReady(readyContext, req.Identity, req.SpecGeneration)
+	finishWait(err)
 	if ready != nil {
 		response.Sandbox = ready
 	}
@@ -549,6 +551,12 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 }
 
 func (m *SandboxManager) InspectSandbox(req *fastletapi.InspectSandboxRequest) (*fastletapi.InspectSandboxResponse, error) {
+	return m.InspectSandboxContext(context.Background(), req)
+}
+
+// InspectSandboxContext is InspectSandbox on a request context; the runtime
+// probe keeps its trace but not its cancellation.
+func (m *SandboxManager) InspectSandboxContext(ctx context.Context, req *fastletapi.InspectSandboxRequest) (*fastletapi.InspectSandboxResponse, error) {
 	if failure := m.validateIdentityTarget(reqIdentity(req)); failure != nil {
 		return &fastletapi.InspectSandboxResponse{Error: failure}, failure
 	}
@@ -570,7 +578,7 @@ func (m *SandboxManager) InspectSandbox(req *fastletapi.InspectSandboxRequest) (
 	}
 	actionManager := m.actionManager
 	m.mu.RUnlock()
-	probeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	m.refreshRuntimeRecovery(probeCtx, req.Identity, false)
 	cancel()
 	m.mu.RLock()

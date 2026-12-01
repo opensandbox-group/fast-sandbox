@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 
@@ -10,6 +11,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
+
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func TestStartHTTPServerContinuesW3CTraceAndRecordsIdentity(t *testing.T) {
@@ -45,4 +48,70 @@ func TestStartHTTPServerContinuesW3CTraceAndRecordsIdentity(t *testing.T) {
 	require.Equal(t, int64(2), attributes["fast_sandbox.assignment_attempt"])
 	require.Equal(t, int64(3), attributes["fast_sandbox.route_generation"])
 	require.NotEmpty(t, request.Header.Get("traceparent"))
+}
+
+func TestDetachRequestKeepsIdentityButNeitherTraceNorCancellation(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	request, cancelRequest := context.WithCancel(context.Background())
+	request, caller := Start(request, "caller")
+	request = WithIdentity(request, Identity{SandboxUID: "uid-a"})
+	detached, cancelDetached := context.WithCancel(DetachRequest(request))
+	_, span := Start(detached, "detached")
+	cancelRequest()
+	caller.End()
+	span.End()
+
+	ended := spans.Ended()
+	require.Len(t, ended, 2)
+	require.Equal(t, "caller", ended[0].Name())
+	require.Equal(t, "detached", ended[1].Name())
+	require.NotEqual(t, ended[0].SpanContext().TraceID(), ended[1].SpanContext().TraceID(), "detached work must start a new root trace")
+	require.False(t, ended[1].Parent().IsValid())
+	uid, ok := observabilitytest.Attribute(ended[1], "fast_sandbox.sandbox_uid")
+	require.True(t, ok, "lifecycle identity survives detachment")
+	require.Equal(t, "uid-a", uid)
+	require.Equal(t, Identity{SandboxUID: "uid-a"}, IdentityFromContext(detached))
+	require.NoError(t, detached.Err(), "the request's cancellation must not reach detached work")
+	cancelDetached()
+	require.ErrorIs(t, detached.Err(), context.Canceled, "detached work keeps its own cancellation")
+}
+
+func TestInheritTraceJoinsTheDonorTraceAndKeepsItsOwnCancellation(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	request, cancelRequest := context.WithCancel(context.Background())
+	request, caller := Start(request, "caller")
+	worker, cancelWorker := context.WithCancel(context.Background())
+	worker, span := Start(InheritTrace(worker, request), "worker")
+	caller.End()
+	span.End()
+
+	ended := spans.Ended()
+	require.Len(t, ended, 2)
+	require.Equal(t, ended[0].SpanContext().TraceID(), ended[1].SpanContext().TraceID())
+	require.Equal(t, ended[0].SpanContext().SpanID(), ended[1].Parent().SpanID())
+	cancelRequest()
+	require.NoError(t, worker.Err(), "the request's cancellation must not reach the worker")
+	cancelWorker()
+	require.ErrorIs(t, worker.Err(), context.Canceled, "the worker keeps its own cancellation")
+}
+
+func TestWithoutTracingSuppressesEverySpanBeneathIt(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	suppressed := WithIdentity(WithoutTracing(context.Background()), Identity{SandboxUID: "uid-a"})
+	ctx, outer := Start(suppressed, "outer")
+	ctx, inner := StartClient(ctx, "inner")
+	inner.End()
+	End(outer, errors.New("still safe to end"))
+	request := httptest.NewRequest("POST", "http://fastlet/api/v2/fastlet/heartbeat", nil).WithContext(suppressed)
+	_, server := StartHTTPServer(request, "fastlet")
+	server.End()
+
+	require.Empty(t, spans.Ended(), "no span started under a suppressed context may be recorded")
+	require.Equal(t, Identity{SandboxUID: "uid-a"}, IdentityFromContext(ctx), "identity still flows")
+	ctx, traced := Start(WithoutTracing(context.Background()), "also suppressed")
+	traced.End()
+	require.Empty(t, spans.Ended())
+	_, live := Start(context.Background(), "live")
+	live.End()
+	require.Len(t, spans.Named("live"), 1, "suppression is scoped to the context it is set on")
 }

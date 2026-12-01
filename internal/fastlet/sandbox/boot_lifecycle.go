@@ -16,6 +16,7 @@ import (
 
 	"k8s.io/klog/v2"
 
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -68,7 +69,7 @@ func (m *SandboxManager) deliveryForCreate(input *fastletapi.EnsureSandboxInput)
 // the Create RPC returns immediately with a Created observation (runtime
 // Creating). Callers of a READY completion poll the Sandbox status instead of
 // holding the RPC open for the artifact transfer.
-func (m *SandboxManager) parkForImageDelivery(req *fastletapi.CreateSandboxRequest, input *fastletapi.EnsureSandboxInput, placeholder *SandboxMetadata, started time.Time) (*fastletapi.CreateSandboxResponse, error) {
+func (m *SandboxManager) parkForImageDelivery(ctx context.Context, req *fastletapi.CreateSandboxRequest, input *fastletapi.EnsureSandboxInput, placeholder *SandboxMetadata, started time.Time) (*fastletapi.CreateSandboxResponse, error) {
 	sandboxUID := input.Sandbox.Identity.SandboxUID
 	message := fmt.Sprintf("sandbox image %q is being delivered to the node", input.Sandbox.Desired.Image)
 	if restore := input.Sandbox.Desired.Restore; restore != nil {
@@ -93,7 +94,7 @@ func (m *SandboxManager) parkForImageDelivery(req *fastletapi.CreateSandboxReque
 	admission := m.admissionStatusLocked()
 	m.mu.Unlock()
 
-	m.startImageBootWorker(placeholder, req, input, started)
+	m.startImageBootWorker(ctx, placeholder, req, input, started)
 	m.recordDiagnostic(sandboxUID, "info", "runtime", sandboxStateImagePending, message)
 	klog.InfoS("sandbox parked for async image delivery", "sandboxID", sandboxUID, "image", input.Sandbox.Desired.Image)
 	return &fastletapi.CreateSandboxResponse{
@@ -106,9 +107,9 @@ func (m *SandboxManager) parkForImageDelivery(req *fastletapi.CreateSandboxReque
 // startImageBootWorker parks the delivery progression of a cold Sandbox. It is
 // called after the Create RPC decided to park (parkForImageDelivery). One
 // worker per Sandbox; a replacement metadata instance cancels its predecessor.
-func (m *SandboxManager) startImageBootWorker(metadata *SandboxMetadata, req *fastletapi.CreateSandboxRequest, input *fastletapi.EnsureSandboxInput, started time.Time) {
+func (m *SandboxManager) startImageBootWorker(ctx context.Context, metadata *SandboxMetadata, req *fastletapi.CreateSandboxRequest, input *fastletapi.EnsureSandboxInput, started time.Time) {
 	uid := metadata.Config.Identity.SandboxUID
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(observability.InheritTrace(observability.DetachRequest(ctx), ctx))
 	m.mu.Lock()
 	if existing, found := m.imageBootWorkers[uid]; found {
 		if existing.metadata == metadata {
@@ -124,7 +125,10 @@ func (m *SandboxManager) startImageBootWorker(metadata *SandboxMetadata, req *fa
 	reqCopy := *req
 	reqCopy.ActionBindings = append([]fastletapi.ActionBindingInput(nil), req.ActionBindings...)
 	inputCopy := *input
-	go m.runImageBootWorker(ctx, metadata, &reqCopy, &inputCopy, started)
+	go func() {
+		defer cancel()
+		m.runImageBootWorker(ctx, metadata, &reqCopy, &inputCopy, started)
+	}()
 }
 
 // runImageBootWorker polls the async image delivery until it commits, boots
@@ -220,7 +224,9 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 			return
 		}
 		m.recordRuntimeReadyAndDispatchHooks(result, req, dataPlaneReady)
-		m.continueDataPlaneCreation(result, started, dataPlaneReady)
+		// The Create request returned when it parked the Sandbox, so the
+		// convergence after the boot is not part of its trace.
+		m.continueDataPlaneCreation(observability.DetachRequest(ctx), result, started, dataPlaneReady)
 		return
 	}
 }

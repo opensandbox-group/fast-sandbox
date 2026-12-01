@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	oteltrace "go.opentelemetry.io/otel/trace"
+
 	"fast-sandbox/internal/fastletauth"
 	"fast-sandbox/internal/observability"
 )
@@ -176,7 +178,7 @@ func (c *FastletClient) DeleteSnapshot(ctx context.Context, fastletIP string, re
 }
 
 func (c *FastletClient) Heartbeat(ctx context.Context, fastletIP string, req *HeartbeatRequest) (*HeartbeatResponse, error) {
-	path := "/api/v2/fastlet/heartbeat"
+	path := HeartbeatPath
 	if req != nil {
 		query := make(url.Values)
 		query.Set("cacheEpoch", req.Cache.Epoch)
@@ -228,8 +230,15 @@ func postFastletJSONWithTimeout[Request any, Response any](c *FastletClient, ctx
 }
 
 func getFastletJSON[Response any](c *FastletClient, ctx context.Context, fastletIP, path string) (_ *Response, resultErr error) {
-	ctx, span := observability.StartClient(ctx, "fastlet.client "+path)
-	defer func() { observability.End(span, resultErr) }()
+	var span oteltrace.Span
+	if !strings.HasPrefix(path, HeartbeatPath) {
+		ctx, span = observability.StartClient(ctx, "fastlet.client "+path)
+	}
+	defer func() {
+		if span != nil {
+			observability.End(span, resultErr)
+		}
+	}()
 	requestContext, cancel := c.requestContext(ctx, c.timeout)
 	defer cancel()
 	httpRequest, err := http.NewRequestWithContext(requestContext, http.MethodGet, c.endpoint(fastletIP, path), nil)
