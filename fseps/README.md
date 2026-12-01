@@ -22,3 +22,4 @@ Add an entry in the same PR as a new proposal; when its content or status change
 | [FSEP-0005](0005-rootfs-only-create-overrides.md) | CPU and Memory Overrides for Rootfs-Only Sandbox Creation | draft | 2026-11-18 |
 | [FSEP-0006](0006-fastlet-direct-vm-runtime.md) | Fastlet Runtime Interfaces | draft | 2026-12-03 |
 | [FSEP-0007](0007-publishing-local-consumption-affinity.md) | Local Consumption and Affinity Scheduling for Publishing Snapshots and Checkpoints | implemented | 2026-12-09 |
+| [FSEP-0008](0008-snapshot-randomness-barrier.md) | Snapshot Randomness Barrier | draft | 2026-12-01 |
