@@ -435,27 +435,30 @@ func writeSharedSnapfiles(home string, cached sharedSnapfilesState) error {
 }
 
 func recoverSharedSnapfilesGeneration(ctx context.Context, client *ublkdClient, scope, sandboxID string) (string, sharedSnapfilesState, error) {
-	key, err := currentSharedSnapfilesKey(scope)
-	if err != nil {
-		return "", sharedSnapfilesState{}, err
-	}
-	home := filepath.Join(sharedSnapfilesRoot(), key)
-	cached, err := readSharedSnapfiles(home)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", cached, err
-	}
-	if cached.Device != nil {
-		candidate := &sandboxState{SandboxID: sandboxID, SharedSnapfiles: key, MountPoint: filepath.Join(home, snapfilesMount)}
-		persist := func() error { return writeSharedSnapfiles(home, cached) }
-		if err := recoverSharedSnapfilesDevice(ctx, client, candidate, &cached, persist); err != nil {
+	for {
+		key, err := currentSharedSnapfilesKey(scope)
+		if err != nil {
+			return "", sharedSnapfilesState{}, err
+		}
+		home := filepath.Join(sharedSnapfilesRoot(), key)
+		cached, err := readSharedSnapfiles(home)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", cached, err
 		}
-		if cached.Retired {
-			key, err = currentSharedSnapfilesKey(scope)
-			return key, sharedSnapfilesState{}, err
+		if cached.Device != nil {
+			candidate := &sandboxState{SandboxID: sandboxID, SharedSnapfiles: key, MountPoint: filepath.Join(home, snapfilesMount)}
+			persist := func() error { return writeSharedSnapfiles(home, cached) }
+			if err := recoverSharedSnapfilesDevice(ctx, client, candidate, &cached, persist); err != nil {
+				return "", cached, err
+			}
+			if cached.Retired {
+				// Interrupted pruning can leave multiple non-retired entries.
+				// The successor may already have leases and need recovery too.
+				continue
+			}
 		}
+		return key, cached, nil
 	}
-	return key, cached, nil
 }
 
 // A pending Add can finish after its caller exits. Fence it before replacing the

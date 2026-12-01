@@ -85,6 +85,78 @@ func TestSharedSnapfilesRepeatedRestartAndConcurrentGenerationAcquire(t *testing
 	require.NoError(t, pruneSharedSnapfiles(ctx, client, true))
 }
 
+func TestSharedSnapfilesRecoversSuccessorAfterInterruptedPrune(t *testing.T) {
+	for _, successorMissing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("successor-missing-%t", successorMissing), func(t *testing.T) {
+			client, adds, _ := sharedSnapfilesFixture(t)
+			ctx := context.Background()
+			acquire := func(id string) *sandboxState {
+				state := &sandboxState{SandboxID: id, SnapfilesRef: "r.example/team/t:v1"}
+				require.NoError(t, claimSandbox(newSandboxLayout(id), id))
+				require.NoError(t, acquireSharedSnapfiles(ctx, client, global.sandboxHome(id), state, resolvedImage{}, dockerConfig{}))
+				return state
+			}
+			legacy := acquire("legacy")
+			legacyHome := filepath.Dir(legacy.MountPoint)
+			cached, err := readSharedSnapfiles(legacyHome)
+			require.NoError(t, err)
+			require.NoError(t, client.Del(ctx, cached.Device.DevID))
+			successor := acquire("successor")
+			successorHome := filepath.Dir(successor.MountPoint)
+			before, err := readSharedSnapfiles(successorHome)
+			require.NoError(t, err)
+			config, err := os.ReadFile(before.Device.Config)
+			require.NoError(t, err)
+
+			// A prune can stop after unlinking state.json but before removing
+			// the directory, allowing the legacy key to be initialized again.
+			require.NoError(t, releaseSandbox(ctx, client, newSandboxLayout(legacy.SandboxID), legacy))
+			require.NoError(t, unmount(legacy.MountPoint))
+			require.NoError(t, os.Remove(cached.Device.Config))
+			require.NoError(t, os.Remove(statePath(legacyHome)))
+			reinitialized := acquire("reinitialized")
+			require.Equal(t, legacy.MountPoint, reinitialized.MountPoint)
+			require.NotEqual(t, successor.SharedSnapfiles, reinitialized.SharedSnapfiles)
+			cached, err = readSharedSnapfiles(legacyHome)
+			require.NoError(t, err)
+			require.NoError(t, client.Del(ctx, cached.Device.DevID))
+			if successorMissing {
+				require.NoError(t, client.Del(ctx, before.Device.DevID))
+			}
+
+			next := acquire("next")
+			require.NotEqual(t, reinitialized.SharedSnapfiles, next.SharedSnapfiles)
+			if successorMissing {
+				require.NotEqual(t, successor.SharedSnapfiles, next.SharedSnapfiles, "a stale successor must also be retired")
+				require.Equal(t, 4, *adds)
+			} else {
+				require.Equal(t, successor.SharedSnapfiles, next.SharedSnapfiles)
+				require.Equal(t, 3, *adds, "a live successor must not be attached again")
+			}
+			after, err := readSharedSnapfiles(successorHome)
+			require.NoError(t, err)
+			require.Equal(t, before.Device, after.Device, "preserve the successor's cleanup ownership")
+			require.Equal(t, successorMissing, after.Retired)
+			afterConfig, err := os.ReadFile(before.Device.Config)
+			require.NoError(t, err)
+			require.Equal(t, config, afterConfig)
+			for _, survivor := range []*sandboxState{successor, reinitialized} {
+				durable, err := readState(global.sandboxHome(survivor.SandboxID))
+				require.NoError(t, err)
+				require.Equal(t, survivor.SharedSnapfiles, durable.SharedSnapfiles)
+				alias, err := sharedSnapfilesAlias(global.sandboxHome(survivor.SandboxID))
+				require.NoError(t, err)
+				require.Equal(t, survivor.SharedSnapfiles, alias)
+				require.True(t, isMounted(survivor.MountPoint))
+			}
+			for _, state := range []*sandboxState{successor, reinitialized, next} {
+				require.NoError(t, releaseSandbox(ctx, client, newSandboxLayout(state.SandboxID), state))
+			}
+			require.NoError(t, pruneSharedSnapfiles(ctx, client, true))
+		})
+	}
+}
+
 func TestSharedSnapfilesResumesInterruptedGenerationRotation(t *testing.T) {
 	for _, interruption := range []string{"retirement-write", "after-retirement", "after-lease", "after-add"} {
 		t.Run(interruption, func(t *testing.T) {
