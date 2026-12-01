@@ -23,7 +23,8 @@ const (
 	annotationRootfsID       = "io.fast-sandbox.rootfs-metadata.snapshot-id"
 	RootfsMetadataVersion    = "v1"
 	rootfsMetadataConfigKey  = "io.fast-sandbox.rootfs-only.v1"
-	maxMetadataBytes         = 1 << 20
+	// MaxMetadataBytes bounds OCI and VM manifests.
+	MaxMetadataBytes = 1 << 20
 	// The config also carries up to 5 MiB of state as base64.
 	MaxRootfsConfigBytes = 8 << 20
 )
@@ -36,7 +37,7 @@ type RootfsMetadata struct {
 }
 
 func (m *RootfsMetadata) validate() error {
-	if len(m.Manifest) > maxMetadataBytes {
+	if len(m.Manifest) > MaxMetadataBytes {
 		return errors.New("RootfsOnly VM manifest exceeds 1 MiB")
 	}
 	document, err := artifacts.DecodeVMManifest(m.Manifest)
@@ -83,7 +84,7 @@ func EncodeRootfsConfig(config, manifest []byte, extras map[string]string) ([]by
 	if err := json.Unmarshal(config, &fields); err != nil {
 		return nil, err
 	}
-	if fields == nil || len(manifest) > maxMetadataBytes {
+	if fields == nil || len(manifest) > MaxMetadataBytes {
 		return nil, errors.New("invalid RootfsOnly image config or oversized VM manifest")
 	}
 	metadata := RootfsMetadata{Manifest: manifest, StateFiles: make(map[string][]byte, len(extras))}
@@ -165,7 +166,7 @@ func pushRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref r
 	if filepath.Base(image.File) != image.File {
 		return nil, errors.New("invalid rootfs manifest file")
 	}
-	raw, err := readMetadataFile(filepath.Join(dir, "manifest", image.File), maxMetadataBytes)
+	raw, err := readMetadataFile(filepath.Join(dir, "manifest", image.File), MaxMetadataBytes)
 	if err != nil {
 		return nil, err
 	}

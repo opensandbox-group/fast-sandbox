@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
@@ -155,6 +156,126 @@ func TestPrewarmRootfsConfigAndMovingTag(t *testing.T) {
 	require.JSONEq(t, string(vm), string(template.RootfsMetadata.Manifest))
 }
 
+func TestPrewarmOmitsRegistryRedirectCredentials(t *testing.T) {
+	configRaw := []byte(`{"architecture":"amd64"}`)
+	configDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, configRaw)
+	var manifest oci.Manifest
+	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "rootfs"), &manifest))
+	manifest.Config = configDesc
+	manifest.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	raw, err := json.Marshal(manifest)
+	require.NoError(t, err)
+	desc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, raw)
+
+	const signature = "test-redirect-token"
+	var redirects atomic.Int64
+	blob := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("signature") == signature {
+			redirects.Add(1)
+		}
+		// ORAS reports a Content-Length mismatch before it reads the config.
+		_, _ = w.Write([]byte("short"))
+	}))
+	t.Cleanup(blob.Close)
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/team/template/manifests/" + desc.Digest.String():
+			writePrewarmRegistryObject(w, r, desc, raw)
+		case "/v2/team/template/blobs/" + configDesc.Digest.String():
+			http.Redirect(w, r, blob.URL+"/object?signature="+signature, http.StatusTemporaryRedirect)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(registry.Close)
+
+	reference := ocitemplate.Prefix + strings.TrimPrefix(registry.URL, "http://") + "/team/template@" + desc.Digest.String()
+	output, err := invokePrewarm(t, t.TempDir(), reference, dockerConfig{})
+	require.Error(t, err)
+	require.Positive(t, redirects.Load())
+	require.Contains(t, output, "prepare OCI template metadata: could not read or validate OCI metadata")
+	require.NotContains(t, output, blob.URL)
+	require.NotContains(t, output, signature)
+}
+
+func TestPrewarmRejectsOversizedPairedRootfsWithoutEvicting(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run("cached="+strconv.FormatBool(cached), func(t *testing.T) {
+			setupManifestCache(t)
+			global.manifestCacheDir = t.TempDir()
+			goodRef, goodConfig, _, closeGoodRegistry := templateRegistry(t)
+			output, err := invokePrewarm(t, global.manifestCacheDir, goodRef, goodConfig)
+			require.NoError(t, err, output)
+			goodPath := testManifestCachePath(t, strings.TrimPrefix(goodRef, ocitemplate.Prefix), goodConfig)
+
+			rootRaw := append(cacheTestManifest(t, "rootfs"), bytes.Repeat([]byte(" "), ocitemplate.MaxMetadataBytes)...)
+			rootDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, rootRaw)
+			var snap oci.Manifest
+			require.NoError(t, json.Unmarshal(cacheTestManifest(t, "snapfiles"), &snap))
+			snap.Annotations = map[string]string{ocitemplate.AnnotationTemplateID: "build"}
+			snapRaw, err := json.Marshal(snap)
+			require.NoError(t, err)
+			snapDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, snapRaw)
+			var rootDownloads atomic.Int64
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/team/template/manifests/" + snapDesc.Digest.String():
+					writePrewarmRegistryObject(w, r, snapDesc, snapRaw)
+				case "/v2/team/template/manifests/build_rootfs", "/v2/team/template/manifests/" + rootDesc.Digest.String():
+					if r.Method == http.MethodGet {
+						rootDownloads.Add(1)
+					}
+					writePrewarmRegistryObject(w, r, rootDesc, rootRaw)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(registry.Close)
+			repository := strings.TrimPrefix(registry.URL, "http://") + "/team/template"
+			snapRef := repository + "@" + snapDesc.Digest.String()
+			rootPath := testManifestCachePath(t, repository+"@"+rootDesc.Digest.String(), dockerConfig{})
+			if cached {
+				// Simulate metadata already populated by Create before prewarm.
+				template := templateFile{Template: templateRef{Reference: ocitemplate.Prefix + snapRef}}
+				require.NoError(t, resolveTemplate(t.Context(), &template, dockerConfig{}))
+				require.NoError(t, os.WriteFile(rootPath, rootRaw, 0600))
+			}
+
+			// Leave zero space for new entries so a premature write evicts the valid pair.
+			cacheBytes := int64(0)
+			err = filepath.WalkDir(global.manifestCacheDir, func(path string, entry os.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				cacheBytes += info.Size()
+				return nil
+			})
+			require.NoError(t, err)
+			padding := filepath.Join(global.manifestCacheDir, "padding.json")
+			require.NoError(t, os.WriteFile(padding, nil, 0600))
+			require.NoError(t, os.Truncate(padding, manifestCacheMaxBytes-cacheBytes))
+			old := time.Unix(100, 0)
+			require.NoError(t, os.Chtimes(goodPath, old, old))
+
+			output, err = invokePrewarm(t, global.manifestCacheDir, ocitemplate.Prefix+snapRef, dockerConfig{})
+			require.Error(t, err)
+			require.Contains(t, output, "OCI manifest size is outside the 1 MiB limit")
+			require.Zero(t, rootDownloads.Load())
+			if !cached {
+				snapPath := testManifestCachePath(t, snapRef, dockerConfig{})
+				require.NoFileExists(t, snapPath)
+				require.NoFileExists(t, snapPath+".template")
+				require.NoFileExists(t, rootPath)
+			}
+			assertOfflinePrewarmAndCreate(t, goodRef, goodConfig, closeGoodRegistry)
+		})
+	}
+}
+
 func writePrewarmRegistryObject(w http.ResponseWriter, r *http.Request, desc oci.Descriptor, raw []byte) {
 	w.Header().Set("Content-Type", desc.MediaType)
 	w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
@@ -171,7 +292,7 @@ func TestPrewarmRequiresCacheWriteAndRetries(t *testing.T) {
 	reference, config, _, _ := templateRegistry(t)
 	output, err := invokePrewarm(t, global.manifestCacheDir, reference, config)
 	require.Error(t, err)
-	require.Contains(t, output, "cache template metadata content")
+	require.Contains(t, output, "write OCI metadata cache")
 	template := templateFile{Template: templateRef{Reference: reference}}
 	require.NoError(t, resolveTemplate(t.Context(), &template, config))
 	for _, image := range []string{template.rootfsRef(), template.snapfilesRef()} {

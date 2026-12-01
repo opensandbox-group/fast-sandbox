@@ -215,7 +215,7 @@ func resolveArtifact(ctx context.Context, ref registry.Reference, repo MetadataR
 }
 
 func fetchSmall(ctx context.Context, repo MetadataRepository, desc oci.Descriptor) ([]byte, error) {
-	if desc.Size < 0 || desc.Size > maxMetadataBytes {
+	if desc.Size < 0 || desc.Size > MaxMetadataBytes {
 		return nil, fmt.Errorf("template metadata exceeds 1 MiB")
 	}
 	return content.FetchAll(ctx, repo, desc)

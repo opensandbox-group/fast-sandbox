@@ -43,10 +43,10 @@ func (cache manifestCachePolicy) resolveTemplate(ctx context.Context, template *
 	var payload []byte
 	var pair *ocitemplate.Pair
 	if cachePath != "" {
-		if cachedPayload, ok := readCachedManifest(cachePath + ".template"); ok {
+		if cachedPayload, ok := cache.read(cachePath+".template", "", ocitemplate.MaxMetadataBytes); ok {
 			if cachedPair, err := templatePair(cachedPayload, ref); err == nil && cachedPair.Metadata == nil {
 				payload, pair = cachedPayload, cachedPair
-				cache.record(cachePath+".template", digest.FromBytes(payload).String())
+				cache.record(cachePath+".template", digest.FromBytes(payload).String(), len(payload))
 			}
 		}
 	}
@@ -99,12 +99,13 @@ func (cache manifestCachePolicy) storeTemplatePair(path, snapfiles string, paylo
 	var expected string
 	if cache != nil {
 		expected = digest.FromBytes(payload).String()
-		if _, ok := readCachedImageManifest(path, expected); ok {
-			cache.record(path, expected)
+		if raw, ok := cache.read(path, expected, ocitemplate.MaxMetadataBytes); ok {
+			cache.record(path, expected, len(raw))
 			return nil
 		}
 	}
-	return cache.store(path, expected, payload, "cache template metadata")
+	cache.store(path, expected, payload, "cache template metadata")
+	return nil
 }
 
 func templatePair(payload []byte, ref registry.Reference) (*ocitemplate.Pair, error) {
@@ -143,19 +144,19 @@ type templateRepository struct {
 	cache  manifestCachePolicy
 }
 
-func (r *templateRepository) cached(reference string) ([]byte, string, error) {
+func (r *templateRepository) cached(reference string, maxBytes int64) ([]byte, string, error) {
 	ref := r.ref
 	ref.Reference = reference
 	path, err := createManifestCachePath(ref, r.config)
 	if err != nil {
 		return nil, "", err
 	}
-	raw, _ := readCachedImageManifest(path, reference)
+	raw, _ := r.cache.read(path, reference, maxBytes)
 	return raw, path, nil
 }
 
 func (r *templateRepository) Resolve(ctx context.Context, reference string) (oci.Descriptor, error) {
-	raw, _, err := r.cached(reference)
+	raw, _, err := r.cached(reference, ocitemplate.MaxMetadataBytes)
 	if err != nil {
 		return oci.Descriptor{}, err
 	}
@@ -167,18 +168,22 @@ func (r *templateRepository) Resolve(ctx context.Context, reference string) (oci
 			return oci.Descriptor{MediaType: manifest.MediaType, Digest: digest.Digest(reference), Size: int64(len(raw))}, nil
 		}
 	}
-	return r.MetadataRepository.Resolve(ctx, reference)
+	desc, err := r.MetadataRepository.Resolve(ctx, reference)
+	if err == nil && r.cache != nil {
+		err = validateManifestSize(desc.Size, ocitemplate.MaxMetadataBytes)
+	}
+	return desc, err
 }
 
 func (r *templateRepository) Fetch(ctx context.Context, desc oci.Descriptor) (io.ReadCloser, error) {
-	limit := int64(1 << 20)
+	limit := int64(ocitemplate.MaxMetadataBytes)
 	if desc.MediaType == oci.MediaTypeImageConfig {
 		limit = ocitemplate.MaxRootfsConfigBytes
 	}
 	if desc.Size < 0 || desc.Size > limit {
 		return nil, fmt.Errorf("template metadata exceeds %d bytes", limit)
 	}
-	raw, path, err := r.cached(desc.Digest.String())
+	raw, path, err := r.cached(desc.Digest.String(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +196,7 @@ func (r *templateRepository) Fetch(ctx context.Context, desc oci.Descriptor) (io
 			return nil, err
 		}
 	} else {
-		r.cache.record(path, desc.Digest.String())
+		r.cache.record(path, desc.Digest.String(), len(raw))
 	}
 	return io.NopCloser(bytes.NewReader(raw)), nil
 }
