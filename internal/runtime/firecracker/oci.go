@@ -37,7 +37,7 @@ func validateOCISupport(image string) error {
 		return fmt.Errorf("%w: FAST_SANDBOX_OCI_ENABLED must be true or false", ErrInvalidConfig)
 	}
 	switch strings.TrimSpace(os.Getenv("FAST_SANDBOX_OCI_PLAIN_HTTP")) {
-	case "", "false", "0", "true", "1":
+	case "", "false", "0", ociEnabled, "1":
 	default:
 		return fmt.Errorf("%w: FAST_SANDBOX_OCI_PLAIN_HTTP must be true or false", ErrInvalidConfig)
 	}
@@ -73,6 +73,10 @@ func ociPlainHTTP() bool {
 }
 
 func (d *Driver) fsbArgs() []string {
+	return d.fsbArgsWithPlainHTTP(ociPlainHTTP())
+}
+
+func (d *Driver) fsbArgsWithPlainHTTP(plainHTTP bool) []string {
 	tools := filepath.Join(runtimecatalog.OCIToolsDir, "current", "bin")
 	if resolved, err := filepath.EvalSymlinks(tools); err == nil {
 		tools = resolved
@@ -97,7 +101,7 @@ func (d *Driver) fsbArgs() []string {
 	} else {
 		args = append(args, "--firecracker", d.config.BinaryPath)
 	}
-	if ociPlainHTTP() {
+	if plainHTTP {
 		args = append(args, "--plain-http")
 	}
 	if budget := os.Getenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES"); budget != "" {
@@ -153,7 +157,7 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	args := append(d.fsbArgs(), "create", "--prepare-only", "-f", file)
+	args := append(d.fsbArgsWithPlainHTTP(ociPlainHTTP() || credential.PlainHTTP), "create", "--prepare-only", "-f", file)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	if err != nil {
 		return "", "", "", fmt.Errorf("attach OCI template: %w: %s", err, output)
@@ -179,7 +183,8 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 	return state.Rootfs.Path, filepath.Join(home, "mnt/vmstate.bin"), filepath.Join(home, "mnt/memfile"), nil
 }
 
-// Platform metadata comes from the mounted snapfiles, never registry annotations.
+// Platform metadata comes from the prepared files, backed by the OCI config
+// for single-image RootfsOnly artifacts or snapfiles for legacy pairs.
 type ociRestoreMetadata = artifacts.VMManifest
 
 type ociAttachment struct {
@@ -273,14 +278,21 @@ func readPreparedOCIMetadata(ociRoot, id string) (ociRestoreMetadata, error) {
 		return metadata, err
 	}
 	var state struct {
-		Metadata json.RawMessage `json:"template_metadata"`
+		Metadata             json.RawMessage `json:"template_metadata"`
+		RootfsMetadataSHA256 string          `json:"rootfs_metadata_sha256"`
 	}
 	if err := json.Unmarshal(stateRaw, &state); err != nil {
 		return metadata, err
 	}
+	if state.RootfsMetadataSHA256 != "" {
+		if !metadata.IsRootfsOnly() || artifacts.SHA256Of(raw) != state.RootfsMetadataSHA256 {
+			return metadata, fmt.Errorf("%w: prepared RootfsOnly VM manifest disagrees with OCI metadata", ErrInvalidConfig)
+		}
+		return metadata, nil
+	}
 	pair, err := ocitemplate.Decode(state.Metadata)
-	if err != nil || pair == nil {
-		return metadata, fmt.Errorf("%w: fsb-vm prepared state has no valid template pair", ErrInvalidConfig)
+	if err != nil || pair == nil || pair.Metadata != nil {
+		return metadata, fmt.Errorf("%w: fsb-vm prepared state has no valid OCI artifact", ErrInvalidConfig)
 	}
 	var envelope struct {
 		Checkpoint *artifacts.CheckpointOwner `json:"checkpoint"`

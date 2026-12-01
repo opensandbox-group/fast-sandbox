@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -20,6 +21,7 @@ type CgroupReader struct {
 	cgroupPath    string
 	meminfoPath   string
 	fallbackLimit uint64
+	readPSI       func(string) (float64, error)
 }
 
 func NewSelfCgroupReader(fallbackLimit uint64) (*CgroupReader, error) {
@@ -61,6 +63,10 @@ func (r *CgroupReader) Read() (Sample, error) {
 	if err != nil {
 		return Sample{}, err
 	}
+	current, err = withoutReclaimableFileCache(current, filepath.Join(r.cgroupPath, "memory.stat"))
+	if err != nil {
+		return Sample{}, err
+	}
 	limitData, err := os.ReadFile(filepath.Join(r.cgroupPath, "memory.max"))
 	if err != nil {
 		return Sample{}, fmt.Errorf("read memory.max: %w", err)
@@ -83,9 +89,16 @@ func (r *CgroupReader) Read() (Sample, error) {
 	if err != nil {
 		return Sample{}, err
 	}
-	psi, err := readPSIAvg10(filepath.Join(r.cgroupPath, "memory.pressure"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return Sample{}, err
+	readPSI := r.readPSI
+	if readPSI == nil {
+		readPSI = readPSIAvg10
+	}
+	psi, err := readPSI(filepath.Join(r.cgroupPath, "memory.pressure"))
+	if err != nil {
+		if !isPSIOptionallyUnavailable(err) {
+			return Sample{}, err
+		}
+		psi = 0
 	}
 	nodeAvailable, nodeMemoryObserved, err := readNodeAvailableRatio(r.meminfoPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -95,6 +108,32 @@ func (r *CgroupReader) Read() (Sample, error) {
 		MemoryCurrentBytes: current, MemoryLimitBytes: limit, OOMKills: events["oom_kill"],
 		MemoryPSIAvg10: psi, HostAvailableRatio: nodeAvailable, HostMemoryObserved: nodeMemoryObserved,
 	}, nil
+}
+
+// withoutReclaimableFileCache removes the page cache the kernel can drop
+// without writeback from a cgroup's memory.current: file pages that are not
+// mapped (VM memory restored from a snapshot is mapped and stays counted) and
+// not tmpfs (the snapshot spill area stays counted). The Fastlet reads and
+// writes multi-GiB checkpoint files, and that cache alone used to push the
+// usage ratio over the high watermark and block admission on an idle Fastlet.
+// A cgroup without memory.stat keeps the raw value.
+func withoutReclaimableFileCache(current uint64, statPath string) (uint64, error) {
+	stat, err := readKeyValues(statPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return current, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	pinned := stat["file_mapped"] + stat["shmem"] + stat["file_dirty"] + stat["file_writeback"]
+	if stat["file"] <= pinned {
+		return current, nil
+	}
+	reclaimable := stat["file"] - pinned
+	if reclaimable >= current {
+		return 0, nil
+	}
+	return current - reclaimable, nil
 }
 
 func readUintFile(path string) (uint64, error) {
@@ -129,6 +168,16 @@ func readKeyValues(path string) (map[string]uint64, error) {
 		values[fields[0]] = value
 	}
 	return values, scanner.Err()
+}
+
+// isPSIOptionallyUnavailable reports errors indicating that cgroup v2 PSI is
+// absent or disabled by the kernel (for example CONFIG_PSI_DEFAULT_DISABLED=y
+// without the psi=1 boot parameter, where memory.pressure exists but reading
+// it returns EOPNOTSUPP).
+func isPSIOptionallyUnavailable(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, errors.ErrUnsupported)
 }
 
 func readPSIAvg10(path string) (float64, error) {

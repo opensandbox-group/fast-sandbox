@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os/exec"
 	"strconv"
 	"time"
 
@@ -30,6 +29,11 @@ const (
 	guestNATPrepareRules  = guestNATChains +
 		"-A PREROUTING -j " + guestDNATChain + "\n" +
 		"-A POSTROUTING -j " + guestSNATChain + "\nCOMMIT\n"
+	guestNATPrepareAndApplyRules = guestNATChains +
+		"-A PREROUTING -j " + guestDNATChain + "\n" +
+		"-A POSTROUTING -j " + guestSNATChain + "\n" +
+		"-A " + guestDNATChain + " -d %s/32 -j DNAT --to-destination %s\n" +
+		"-A " + guestSNATChain + " -s %s/32 -j SNAT --to-source %s\nCOMMIT\n"
 	guestNATApplyRules = guestNATChains +
 		"-A " + guestDNATChain + " -d %s/32 -j DNAT --to-destination %s\n" +
 		"-A " + guestSNATChain + " -s %s/32 -j SNAT --to-source %s\nCOMMIT\n"
@@ -46,81 +50,110 @@ const (
 // runtimes keep using LinuxNetNSDriver and never see the tap or the rules.
 type GuestVMNetNSDriver struct {
 	LinuxNetNSDriver
-	iptablesRestoreCommand string
-	restoreRunner          inputCommandRunner
 }
 
 // NewGuestVMNetNSDriver wraps a LinuxNetNSDriver with the guest-VM additions.
 func NewGuestVMNetNSDriver(config LinuxDriverConfig) *GuestVMNetNSDriver {
-	driver := &GuestVMNetNSDriver{LinuxNetNSDriver: *NewLinuxNetNSDriver(config)}
-	driver.iptablesRestoreCommand = config.IPTablesRestoreCommand
-	if driver.iptablesRestoreCommand == "" {
-		driver.iptablesRestoreCommand = driver.iptablesCommand + "-restore"
-	}
-	driver.restoreRunner, _ = driver.runner.(inputCommandRunner)
-	switch driver.runner.(type) {
-	case ExecRunner, *ExecRunner:
-		if _, err := exec.LookPath(driver.iptablesRestoreCommand); err != nil {
-			driver.restoreRunner = nil
-		}
-	}
-	return driver
+	return &GuestVMNetNSDriver{LinuxNetNSDriver: *NewLinuxNetNSDriver(config)}
 }
 
 // Prepare runs the standard Linux preparation, then builds the static
 // in-namespace data plane: the guest tap (fixed name), the forward rules,
-// proxy ARP and netns ip_forward. The guest-specific NAT rules (DNAT/SNAT
-// and the delivery route) are NOT installed here: slots are prepared before
-// the image (and its baked guest address) is known, so they are applied per
-// restore by ApplyGuest.
+// proxy ARP and netns ip_forward. When iptables-restore batching is available,
+// all fresh-netns filter (OUTPUT + FORWARD) and NAT rules are committed in a
+// single iptables-restore --noflush transaction and the default BakedGuestIP
+// is pre-warmed so ApplyGuest hits its fast path.
 func (d *GuestVMNetNSDriver) Prepare(ctx context.Context, slot *Slot) error {
-	if err := d.LinuxNetNSDriver.Prepare(ctx, slot); err != nil {
+	if err := validateLinuxSlot(slot); err != nil {
 		return err
 	}
 	if slot.GuestTap == "" {
 		slot.GuestTap = guestVMDefaultTapName
 	}
-	nsTap := func(arguments ...string) []string {
-		return append([]string{ipObjectNetns, execSubcommand, slot.NetNSName, d.ipCommand}, arguments...)
-	}
-	nsIPTables := func(arguments ...string) []string {
-		return append([]string{ipObjectNetns, execSubcommand, slot.NetNSName, d.iptablesCommand}, arguments...)
-	}
-	commands := [][]string{
-		nsTap("tuntap", "add", netDevFlag, guestVMDefaultTapName, "mode", "tap"),
-		nsTap(linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "address", guestnetwork.GatewayMAC),
-		nsTap(linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "mtu", strconv.Itoa(slot.MTU)),
-		nsTap(linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "up"),
-		// Proxy ARP on the TAP only, so the guest can resolve its baked
-		// gateway (the host bridge address, absent on the tap segment).
-		// The all-interfaces knob MUST NOT be set: it would make eth0
-		// proxy-answer the whole private CIDR, so every slot netns answers
-		// the host's ARP for every slot IP with its own veth MAC — the host
-		// neighbour cache then points slot IPs at random netns and packets
-		// never reach the right one.
-		{ipObjectNetns, execSubcommand, slot.NetNSName, d.sysctlCommand, "-w", "net.ipv4.conf." + guestVMDefaultTapName + ".proxy_arp=1"},
-		// The kernel queues proxy ARP replies for proxy_delay (default 80
-		// ticks = 800ms) so a real owner could answer first; on this tap the
-		// proxy IS the only answer for the baked gateway, and the guest's
-		// first egress packet (SYN-ACK!) blocks on it — the entire
-		// first-request stall after restore (measured 792ms on vmtap0).
-		{ipObjectNetns, execSubcommand, slot.NetNSName, d.sysctlCommand, "-w", "net.ipv4.neigh." + guestVMDefaultTapName + ".proxy_delay=0"},
-		{ipObjectNetns, execSubcommand, slot.NetNSName, d.sysctlCommand, "-w", "net.ipv4.ip_forward=1"},
-	}
-	for _, arguments := range commands {
-		if _, err := d.runner.Run(ctx, d.ipCommand, arguments...); err != nil {
-			return fmt.Errorf("prepare guest-VM namespace tap: %w", err)
+	var prewarmBakedIP string
+	if d.restoreRunner != nil {
+		if bakedIP, err := BakedGuestIP(slot); err == nil && slot.IP != "" && bakedIP != slot.IP {
+			prewarmBakedIP = bakedIP
 		}
+	}
+	extraNSCommands := [][]string{
+		{"tuntap", ipAddSubcommand, netDevFlag, guestVMDefaultTapName, "mode", "tap"},
+		{linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "address", guestnetwork.GatewayMAC},
+		{linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, ipMTUArg, strconv.Itoa(slot.MTU)},
+		{linkSubcommand, ipSetSubcommand, guestVMDefaultTapName, "up"},
+	}
+	if prewarmBakedIP != "" {
+		extraNSCommands = append(extraNSCommands,
+			[]string{"route", "replace", prewarmBakedIP + "/32", netDevFlag, guestVMDefaultTapName},
+		)
+	}
+	if err := d.prepareBaseNetwork(ctx, slot, extraNSCommands); err != nil {
+		return err
+	}
+	// Combine required in-namespace sysctls into one exec:
+	// - Proxy ARP on the TAP only, so the guest can resolve its baked gateway
+	//   (the host bridge address, absent on the tap segment). The all-interfaces
+	//   knob MUST NOT be set: it would make eth0 proxy-answer the whole private
+	//   CIDR, poisoning the host neighbour cache.
+	// - proxy_delay=0 on the TAP avoids the default 800ms proxy ARP stall on
+	//   the guest's first egress packet after restore.
+	// - ip_forward=1 enables forwarding between eth0 and vmtap0.
+	if _, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, execSubcommand, slot.NetNSName,
+		d.sysctlCommand, "-w",
+		"net.ipv4.conf."+guestVMDefaultTapName+".proxy_arp=1",
+		"net.ipv4.neigh."+guestVMDefaultTapName+".proxy_delay=0",
+		"net.ipv4.ip_forward=1",
+	); err != nil {
+		return fmt.Errorf("prepare guest-VM namespace tap: %w", err)
 	}
 	// Faster ARP re-resolution inside the namespace (guest gateway via the
 	// proxy-ARP tap, host gateway via eth0); the default 1 s retransmit
 	// stalls the first guest packets after every restore. Best-effort: the
 	// tuning is a latency optimization and must never fail preparation.
-	for _, device := range []string{guestVMDefaultTapName, eth0Name} {
-		_, _ = d.runner.Run(ctx, d.ipCommand, ipObjectNetns, execSubcommand, slot.NetNSName,
-			d.sysctlCommand, "-w", "net.ipv4.neigh."+device+".retrans_time_ms=100")
+	_, _ = d.runner.Run(ctx, d.ipCommand, ipObjectNetns, execSubcommand, slot.NetNSName,
+		d.sysctlCommand, "-w",
+		"net.ipv4.neigh."+guestVMDefaultTapName+".retrans_time_ms=100",
+		"net.ipv4.neigh."+eth0Name+".retrans_time_ms=100",
+	)
+	if d.restoreRunner != nil {
+		natSection := guestNATPrepareRules
+		if prewarmBakedIP != "" {
+			natSection = fmt.Sprintf(guestNATPrepareAndApplyRules, slot.IP, prewarmBakedIP, prewarmBakedIP, slot.IP)
+		}
+		payload := fmt.Sprintf(
+			"*filter\n"+
+				"-A OUTPUT -d %s/32 -j ACCEPT\n"+
+				"-A OUTPUT -d %s -j REJECT\n"+
+				"-A FORWARD -d %s/32 -j ACCEPT\n"+
+				"-A FORWARD -i %s -o %s -d %s -j REJECT\n"+
+				"-A FORWARD -i %s -o %s -j ACCEPT\n"+
+				"-A FORWARD -i %s -o %s -j ACCEPT\n"+
+				"-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n"+
+				"COMMIT\n"+
+				"%s",
+			slot.Gateway,
+			slot.PrivateCIDR,
+			slot.Gateway,
+			guestVMDefaultTapName, eth0Name, slot.PrivateCIDR,
+			guestVMDefaultTapName, eth0Name,
+			eth0Name, guestVMDefaultTapName,
+			natSection,
+		)
+		if err := d.restoreGuestNAT(ctx, slot, payload); err != nil {
+			return fmt.Errorf("prepare guest NAT chains: %w", err)
+		}
+		slot.GuestNATBatch = true
+		if prewarmBakedIP != "" {
+			slot.GuestIP = prewarmBakedIP
+		}
+		return nil
+	}
+	nsIPTables := func(arguments ...string) []string {
+		return append([]string{ipObjectNetns, execSubcommand, slot.NetNSName, d.iptablesCommand}, arguments...)
 	}
 	rules := [][]string{
+		nsIPTables("-A", "OUTPUT", "-d", slot.Gateway+"/32", "-j", "ACCEPT"),
+		nsIPTables("-A", "OUTPUT", "-d", slot.PrivateCIDR, "-j", "REJECT"),
 		// The namespace gateway (bridge address) stays reachable (DNS proxy
 		// and gateway traffic); siblings are isolated before any generic
 		// forward accept.
@@ -137,15 +170,9 @@ func (d *GuestVMNetNSDriver) Prepare(ctx context.Context, slot *Slot) error {
 		nsIPTables("-A", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"),
 	}
 	for _, arguments := range rules {
-		if err := checkThenAdd(ctx, d.runner, d.ipCommand, arguments); err != nil {
+		if _, err := d.runner.Run(ctx, d.ipCommand, arguments...); err != nil {
 			return fmt.Errorf("prepare guest-VM namespace rules: %w", err)
 		}
-	}
-	if d.restoreRunner != nil {
-		if err := d.restoreGuestNAT(ctx, slot, guestNATPrepareRules); err != nil {
-			return fmt.Errorf("prepare guest NAT chains: %w", err)
-		}
-		slot.GuestNATBatch = true
 	}
 	return nil
 }
@@ -155,8 +182,9 @@ func (d *GuestVMNetNSDriver) Prepare(ctx context.Context, slot *Slot) error {
 // the ingress DNAT (slot IP -> guest IP) / egress source NAT (guest IP ->
 // slot IP) rules. Every slot translates its slot IP to the SAME baked guest
 // address (per-clone clone model); slot.IP+1 is NOT the guest address
-// except for the first slot. New slots replace dedicated chains; old slots
-// retain idempotent check-then-add.
+// except for the first slot. When Prepare has already pre-warmed the slot
+// with the same guestIP in batch mode, ApplyGuest skips redundant route and
+// iptables subprocesses and only runs the ARP warm-up.
 func (d *GuestVMNetNSDriver) ApplyGuest(ctx context.Context, slot *Slot, guestIP string) error {
 	if slot == nil || slot.NetNSName == "" || slot.IP == "" {
 		return fmt.Errorf("incomplete guest-VM slot")
@@ -176,27 +204,31 @@ func (d *GuestVMNetNSDriver) ApplyGuest(ctx context.Context, slot *Slot, guestIP
 		// address, so this indicates a misconfigured template or CIDR.
 		return fmt.Errorf("baked guest IP %q collides with the slot IP", guestIP)
 	}
-	slot.GuestIP = guestIP
-	// Ingress delivery: the baked guest address is routed via the tap. The
-	// address is deliberately NOT assigned to the tap: a local address
-	// would shadow the guest (the netns kernel would answer for the guest
-	// IP itself and refuse TCP with no listener).
-	routeCtx, finishRoute := startGuestApplyStage(ctx, "route_replace")
-	_, err = d.runner.Run(routeCtx, d.ipCommand, "-n", slot.NetNSName, "route", "replace", guestIP+"/32", netDevFlag, guestVMDefaultTapName)
-	finishRoute(err)
-	if err != nil {
-		return fmt.Errorf("apply guest delivery route: %w", err)
-	}
-	if slot.GuestNATBatch {
-		natCtx, finishNAT := startGuestApplyStage(ctx, "nat_apply")
-		payload := fmt.Sprintf(guestNATApplyRules, slot.IP, guestIP, guestIP, slot.IP)
-		err := d.restoreGuestNAT(natCtx, slot, payload)
-		finishNAT(err)
+	// Fast path: Prepare (or a prior ApplyGuest) already installed the /32
+	// delivery route and DNAT/SNAT rules for this exact guestIP.
+	if !slot.GuestNATBatch || slot.GuestIP != guestIP {
+		// Ingress delivery: the baked guest address is routed via the tap. The
+		// address is deliberately NOT assigned to the tap: a local address
+		// would shadow the guest (the netns kernel would answer for the guest
+		// IP itself and refuse TCP with no listener).
+		routeCtx, finishRoute := startGuestApplyStage(ctx, "route_replace")
+		_, err = d.runner.Run(routeCtx, d.ipCommand, "-n", slot.NetNSName, "route", "replace", guestIP+"/32", netDevFlag, guestVMDefaultTapName)
+		finishRoute(err)
 		if err != nil {
-			return fmt.Errorf("apply guest NAT batch: %w", err)
+			return fmt.Errorf("apply guest delivery route: %w", err)
 		}
-	} else if err := d.applyLegacyGuestNAT(ctx, slot, guestIP); err != nil {
-		return err
+		if slot.GuestNATBatch {
+			natCtx, finishNAT := startGuestApplyStage(ctx, "nat_apply")
+			payload := fmt.Sprintf(guestNATApplyRules, slot.IP, guestIP, guestIP, slot.IP)
+			err := d.restoreGuestNAT(natCtx, slot, payload)
+			finishNAT(err)
+			if err != nil {
+				return fmt.Errorf("apply guest NAT batch: %w", err)
+			}
+		} else if err := d.applyLegacyGuestNAT(ctx, slot, guestIP); err != nil {
+			return err
+		}
+		slot.GuestIP = guestIP
 	}
 	// ARP warm-up: one datagram to the slot IP forces the host bridge to
 	// resolve the address against the netns eth0 (which owns it) right
@@ -303,43 +335,12 @@ func (d *GuestVMNetNSDriver) Validate(ctx context.Context, slot *Slot) error {
 	return nil
 }
 
-// Destroy removes the in-namespace rules (guest-specific NAT rules first
-// when a baked guest address was applied, then the static forward rules),
-// then runs the Linux destruction (which deletes the namespace; the tap
-// vanishes with it).
+// Destroy deletes the slot veth and network namespace via LinuxNetNSDriver.
+// All guest-VM tap and iptables state lives inside the slot namespace and is
+// reclaimed atomically by the kernel when the namespace is removed, avoiding
+// redundant per-rule iptables -D calls that contend on global netfilter locks.
 func (d *GuestVMNetNSDriver) Destroy(ctx context.Context, slot *Slot) error {
-	if slot == nil {
-		return nil
-	}
-	var result error
-	if slot.NetNSName != "" {
-		nsIPTables := func(arguments ...string) []string {
-			return append([]string{ipObjectNetns, execSubcommand, slot.NetNSName, d.iptablesCommand}, arguments...)
-		}
-		var rules [][]string
-		if slot.GuestIP != "" && !slot.GuestNATBatch {
-			rules = append(rules,
-				nsIPTables("-t", "nat", "-D", "PREROUTING", "-d", slot.IP+"/32", "-j", "DNAT", "--to-destination", slot.GuestIP),
-				nsIPTables("-t", "nat", "-D", "POSTROUTING", "-s", slot.GuestIP+"/32", "-j", "SNAT", "--to-source", slot.IP),
-			)
-		}
-		rules = append(rules,
-			nsIPTables("-D", "FORWARD", "-d", slot.Gateway+"/32", "-j", "ACCEPT"),
-			nsIPTables("-D", "FORWARD", "-i", guestVMDefaultTapName, "-o", eth0Name, "-d", slot.PrivateCIDR, "-j", "REJECT"),
-			nsIPTables("-D", "FORWARD", "-i", guestVMDefaultTapName, "-o", eth0Name, "-j", "ACCEPT"),
-			nsIPTables("-D", "FORWARD", "-i", eth0Name, "-o", guestVMDefaultTapName, "-j", "ACCEPT"),
-			nsIPTables("-D", "FORWARD", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"),
-		)
-		for _, arguments := range rules {
-			// Best-effort: the rules disappear with the namespace, and
-			// a missing namespace or rule must not fail the destroy.
-			_, _ = d.runner.Run(ctx, d.ipCommand, arguments...)
-		}
-	}
-	if err := d.LinuxNetNSDriver.Destroy(ctx, slot); err != nil {
-		result = errorsJoin(result, err)
-	}
-	return result
+	return d.LinuxNetNSDriver.Destroy(ctx, slot)
 }
 
 // checkThenAdd installs an iptables rule only when it is not present yet.
@@ -376,14 +377,4 @@ func GuestVMIP(slot *Slot) (string, error) {
 		return "", fmt.Errorf("no guest address after %q in %q", slot.IP, slot.PrivateCIDR)
 	}
 	return guest.String(), nil
-}
-
-func errorsJoin(left, right error) error {
-	if left == nil {
-		return right
-	}
-	if right == nil {
-		return left
-	}
-	return fmt.Errorf("%w; %w", left, right)
 }

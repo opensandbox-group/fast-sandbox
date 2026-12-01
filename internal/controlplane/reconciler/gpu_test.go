@@ -460,42 +460,64 @@ func TestGPUPendingScaleDownKeepsForeignPodsAndCurrentSurge(t *testing.T) {
 }
 
 func TestGPUUpgradeKeepsSurgeWithUnscheduledReplica(t *testing.T) {
-	ctx := t.Context()
-	r, c, _, pool := newDrainHarness(t, nil)
-	pool.Spec.SandboxResources.GPUs = 1
-	pool.Spec.MaxSandboxesPerPod = 1
-	pool.Spec.Capacity.PoolMin = 2
-	require.NoError(t, c.Update(ctx, pool))
-	old := getFastletPod(t, c, "fastlet-a")
-	old.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))}
-	old.Spec.NodeName = "node-a"
-	old.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
-	require.NoError(t, c.Update(ctx, old))
-	require.NoError(t, c.Delete(ctx, getFastletPod(t, c, "fastlet-b")))
-
-	reconcile := func() []corev1.Pod {
-		_, err := r.Reconcile(ctx, poolRequest(pool))
-		require.NoError(t, err)
-		var pods corev1.PodList
-		require.NoError(t, c.List(ctx, &pods, client.InNamespace(pool.Namespace)))
-		for i := range pods.Items {
-			pod := &pods.Items[i]
-			if pod.Spec.NodeName == "" && pod.Status.Phase == "" {
-				pod.Status.Phase = corev1.PodPending
-				pod.Status.Conditions = []corev1.PodCondition{{
-					Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable,
-					Message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.",
-				}}
-				require.NoError(t, c.Status().Update(ctx, pod))
+	for _, tc := range []struct {
+		name      string
+		deleteTwo bool
+		wantSizes []int
+	}{
+		// A starting normal replacement holds the next surge instead of multiplying Pending Pods.
+		{name: "unscheduled normal replica holds surge", deleteTwo: true, wantSizes: []int{2, 2, 2, 2, 2}},
+		// Once at target with outdated Pods, a single blocked surge Pod is retained without thrashing.
+		{name: "blocked surge retained without thrashing", deleteTwo: false, wantSizes: []int{3, 3, 3, 3, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, c, _, pool := newDrainHarness(t, nil)
+			pool.Spec.SandboxResources.GPUs = 1
+			pool.Spec.MaxSandboxesPerPod = 1
+			pool.Spec.Capacity.PoolMin = 2
+			require.NoError(t, c.Update(ctx, pool))
+			ownerRef := *metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))
+			old := getFastletPod(t, c, "fastlet-a")
+			old.OwnerReferences = []metav1.OwnerReference{ownerRef}
+			old.Spec.NodeName = "node-a"
+			old.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
+			require.NoError(t, c.Update(ctx, old))
+			second := getFastletPod(t, c, "fastlet-b")
+			if tc.deleteTwo {
+				require.NoError(t, c.Delete(ctx, second))
+			} else {
+				second.OwnerReferences = []metav1.OwnerReference{ownerRef}
+				second.Spec.NodeName = "node-b"
+				second.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
+				require.NoError(t, c.Update(ctx, second))
 			}
-		}
-		return pods.Items
-	}
 
-	var sizes []int
-	for range 5 {
-		sizes = append(sizes, len(reconcile()))
+			reconcile := func() []corev1.Pod {
+				_, err := r.Reconcile(ctx, poolRequest(pool))
+				require.NoError(t, err)
+				var pods corev1.PodList
+				require.NoError(t, c.List(ctx, &pods, client.InNamespace(pool.Namespace)))
+				for i := range pods.Items {
+					pod := &pods.Items[i]
+					if pod.Spec.NodeName == "" && pod.Status.Phase == "" {
+						pod.Status.Phase = corev1.PodPending
+						pod.Status.Conditions = []corev1.PodCondition{{
+							Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable,
+							Message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.",
+						}}
+						require.NoError(t, c.Status().Update(ctx, pod))
+					}
+				}
+				return pods.Items
+			}
+
+			var sizes []int
+			for range 5 {
+				sizes = append(sizes, len(reconcile()))
+			}
+			require.Equal(t, tc.wantSizes, sizes)
+			require.False(t, placement.PodDrainRequested(getFastletPod(t, c, old.Name)))
+		})
 	}
-	require.Equal(t, []int{2, 3, 3, 3, 3}, sizes, "repeated reconciles retain a single surge while the replacement is blocked")
-	require.False(t, placement.PodDrainRequested(getFastletPod(t, c, old.Name)))
 }
