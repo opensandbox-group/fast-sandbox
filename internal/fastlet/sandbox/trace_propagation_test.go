@@ -257,3 +257,66 @@ func TestInspectSandboxContextRunsRuntimeProbeOnCallerTrace(t *testing.T) {
 		t.Fatal("inspect did not reach the runtime probe")
 	}
 }
+
+type tracedDeleteRuntime struct {
+	*admissionRuntime
+	deleted chan struct{}
+}
+
+func (r *tracedDeleteRuntime) DeleteSandbox(ctx context.Context, sandboxID string) error {
+	_, span := observability.Start(ctx, "test.runtime.delete")
+	err := r.admissionRuntime.DeleteSandbox(ctx, sandboxID)
+	span.End()
+	select {
+	case r.deleted <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+func TestDeleteWorkerJoinsDeleteRequestTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	runtime := &tracedDeleteRuntime{admissionRuntime: newAdmissionRuntime(), deleted: make(chan struct{}, 1)}
+	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
+	require.NoError(t, err)
+	_, err = ensureSandboxForTest(t.Context(), manager, runtimeSpecForTest("sb-delete-trace", "sb-delete-trace", "img-delete"))
+	require.NoError(t, err)
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	ctx, caller := startCallerTrace(reqCtx)
+	_, err = manager.DeleteSandboxContext(ctx, &fastletapi.DeleteSandboxRequest{
+		Identity: fastletapi.SandboxIdentity{
+			SandboxUID: "sb-delete-trace", Namespace: "default", Name: "sb-delete-trace",
+			InstanceGeneration: 1, RuntimeInstanceID: "runtime-sb-delete-trace", AssignmentAttempt: 1, RouteGeneration: 1, FastletPodUID: "pod-uid-a",
+		},
+	})
+	require.NoError(t, err)
+	// Request ends and cancels before asyncDelete may finish.
+	caller.End()
+	cancelReq()
+
+	select {
+	case <-runtime.deleted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delete worker did not reach runtime deletion")
+	}
+	require.Eventually(t, func() bool {
+		return len(spans.Named("fastlet.delete.worker")) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	del := requireChildOf(t, spans, "fastlet.delete Sandbox", caller)
+	worker := spans.Named("fastlet.delete.worker")
+	require.Len(t, worker, 1)
+	require.Equal(t, caller.SpanContext().TraceID(), worker[0].SpanContext().TraceID())
+	require.Equal(t, del.SpanContext().SpanID(), worker[0].Parent().SpanID())
+
+	for _, stage := range []string{"fastlet.delete.route_remove", "fastlet.delete.runtime_delete"} {
+		recorded := spans.Named(stage)
+		require.Len(t, recorded, 1, "expected one %s span", stage)
+		require.Equal(t, caller.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
+		require.Equal(t, worker[0].SpanContext().SpanID(), recorded[0].Parent().SpanID())
+	}
+	runtimeDel := spans.Named("test.runtime.delete")
+	require.Len(t, runtimeDel, 1)
+	require.Equal(t, caller.SpanContext().TraceID(), runtimeDel[0].SpanContext().TraceID())
+}

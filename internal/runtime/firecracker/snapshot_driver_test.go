@@ -1250,3 +1250,35 @@ func TestCreateSnapshotRecordsStageAndPublishSpans(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "native", backend)
 }
+
+func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	fixture, _ := newSnapshotFixture(t)
+	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
+
+	ctx, caller := observability.Start(t.Context(), "fastlet.delete.runtime_delete")
+	err := fixture.driver.DeleteSandbox(ctx, sandboxID)
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	root := spans.Named("fastlet.firecracker.delete")
+	require.Len(t, root, 1)
+	require.Equal(t, traceID, root[0].SpanContext().TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), root[0].Parent().SpanID())
+
+	for _, name := range []string{
+		"fastlet.firecracker.delete.capture_reconcile",
+		"fastlet.firecracker.delete.kill_vm",
+		"fastlet.firecracker.delete.network_release",
+		"fastlet.network.release",
+		"fastlet.firecracker.delete.agent_release",
+		"fastlet.firecracker.delete.cgroup_remove",
+		"fastlet.firecracker.delete.oci_release",
+		"fastlet.firecracker.delete.state_cleanup",
+	} {
+		recorded := spans.Named(name)
+		require.Len(t, recorded, 1, "expected one %s span", name)
+		require.Equal(t, traceID, recorded[0].SpanContext().TraceID(), "%s must stay on delete trace", name)
+	}
+}

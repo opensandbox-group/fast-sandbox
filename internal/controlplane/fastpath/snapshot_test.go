@@ -648,4 +648,16 @@ func TestCreateSandboxSnapshotAndPauseRecordStageSpans(t *testing.T) {
 	uidAttr, ok := observabilitytest.Attribute(patched[0], "fast_sandbox.sandbox_uid")
 	require.True(t, ok)
 	require.Equal(t, "sandbox-uid-b", uidAttr)
+
+	// DeleteSandbox spans the CRD deletion with Sandbox identity.
+	delCtx, delRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/DeleteSandbox")
+	_, err = server.DeleteSandbox(delCtx, &fastpathv2.DeleteRequest{
+		Sandbox: &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Name: "sandbox-b", Namespace: "default"}},
+	})
+	delRPC.End()
+	require.NoError(t, err)
+	deleted := spans.Named("fastpath.delete.crd_delete")
+	require.Len(t, deleted, 1)
+	require.Equal(t, delRPC.SpanContext().TraceID(), deleted[0].SpanContext().TraceID())
+	require.Equal(t, delRPC.SpanContext().SpanID(), deleted[0].Parent().SpanID())
 }

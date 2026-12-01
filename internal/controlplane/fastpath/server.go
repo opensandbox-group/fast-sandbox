@@ -865,7 +865,10 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
-	if err := s.K8sClient.Delete(ctx, sandbox, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+	delCtx, delSpan := observability.Start(ctx, "fastpath.delete.crd_delete")
+	err = s.K8sClient.Delete(delCtx, sandbox, client.Preconditions{UID: &uid})
+	observability.End(delSpan, client.IgnoreNotFound(err))
+	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
 	klog.FromContext(ctx).Info("fastpath sandbox deleted")

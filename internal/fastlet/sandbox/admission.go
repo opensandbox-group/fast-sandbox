@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 
@@ -368,7 +369,7 @@ func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxReques
 		if strictActions {
 			go m.finishStrictCreateDelete(metadata)
 		} else {
-			go m.asyncDelete(sandboxUID, metadata)
+			go m.asyncDelete(context.Background(), sandboxUID, metadata)
 		}
 		return fastletapi.SandboxStatus{}, admission, false, fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while creation was in progress", false)
 	}
@@ -414,7 +415,7 @@ func (m *SandboxManager) finishStrictCreateDelete(metadata *SandboxMetadata) {
 	}
 	metadata.Phase = sandboxStateDeleting
 	m.mu.Unlock()
-	m.asyncDelete(metadata.Config.Identity.SandboxUID, metadata)
+	m.asyncDelete(context.Background(), metadata.Config.Identity.SandboxUID, metadata)
 }
 
 func (m *SandboxManager) recordRuntimeReadyAndDispatchHooks(metadata *SandboxMetadata, req *fastletapi.CreateSandboxRequest, dataPlaneReady bool) {
@@ -609,7 +610,12 @@ func (m *SandboxManager) DeleteSandbox(req *fastletapi.DeleteSandboxRequest) (*f
 
 // DeleteSandboxContext retires strict Action owners before runtime teardown.
 // Legacy Handler cleanup remains bounded and best-effort.
-func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastletapi.DeleteSandboxRequest) (_ *fastletapi.DeleteSandboxResponse, resultErr error) {
+	if req != nil {
+		ctx = observability.WithIdentity(ctx, runtimeIdentity(req.Identity))
+	}
+	ctx, span := observability.Start(ctx, "fastlet.delete Sandbox")
+	defer func() { observability.End(span, resultErr) }()
 	if failure := m.validateIdentityTarget(deleteIdentity(req)); failure != nil {
 		admission, _, _ := m.State()
 		return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
@@ -664,30 +670,43 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 	m.recordDiagnosticLocked(req.Identity.SandboxUID, "info", "admission", sandboxStateTerminating, "declarative deletion accepted; new Binding and Hook work is fenced")
 	m.signalReadinessChangedLocked()
 	m.mu.Unlock()
-	// Strict cleanup retains resources until exact-owner retirement succeeds;
-	// the legacy path below continues to report failures without blocking.
-	if strictActions {
-		deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := m.actionManager.DeleteOwned(deleteCtx, actionAttachment(ownerMetadata))
-		cancel()
-		if err != nil {
-			m.recordDiagnostic(req.Identity.SandboxUID, "error", "action", "delete-pending", err.Error())
-			admission, _, _ := m.State()
-			failure := fastletErrorWithCause(fastletapi.ErrorActionUnavailable, fmt.Sprintf("strict REMOVE_BINDING remains pending: %v", err), true, err)
-			return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
-		}
-	} else if metadata != nil && m.actionManager != nil {
-		deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := m.actionManager.Delete(deleteCtx, req.Identity.SandboxUID)
-		cancel()
-		if err != nil {
-			klog.ErrorS(err, "best-effort REMOVE_BINDING before teardown failed", "sandboxUID", req.Identity.SandboxUID)
-			m.recordDiagnostic(req.Identity.SandboxUID, "error", "action", "delete-best-effort-failed", fmt.Sprintf("best-effort delete of Sandbox Action Bindings failed: %v", err))
-		}
+	if failure := m.retireActionsForDelete(ctx, req.Identity.SandboxUID, metadata, ownerMetadata, strictActions); failure != nil {
+		admission, _, _ := m.State()
+		return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
 	}
-	m.dispatchDeleteAfterRetirement(req.Identity.SandboxUID, metadata, strictActions, wasCreating)
+	m.dispatchDeleteAfterRetirement(ctx, req.Identity.SandboxUID, metadata, strictActions, wasCreating)
 	admission, _, _ := m.State()
 	return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
+}
+
+// retireActionsForDelete retires strict Action owners before runtime teardown;
+// the legacy path reports failures without blocking cleanup.
+func (m *SandboxManager) retireActionsForDelete(ctx context.Context, sandboxUID string, metadata, ownerMetadata *SandboxMetadata, strictActions bool) *fastletapi.FastletError {
+	if strictActions {
+		actionCtx, actionSpan := observability.Start(ctx, "fastlet.delete.action_retire", attribute.Bool("fast_sandbox.strict_actions", true))
+		deleteCtx, cancel := context.WithTimeout(actionCtx, 5*time.Second)
+		err := m.actionManager.DeleteOwned(deleteCtx, actionAttachment(ownerMetadata))
+		cancel()
+		observability.End(actionSpan, err)
+		if err != nil {
+			m.recordDiagnostic(sandboxUID, "error", "action", "delete-pending", err.Error())
+			return fastletErrorWithCause(fastletapi.ErrorActionUnavailable, fmt.Sprintf("strict REMOVE_BINDING remains pending: %v", err), true, err)
+		}
+		return nil
+	}
+	if metadata == nil || m.actionManager == nil {
+		return nil
+	}
+	actionCtx, actionSpan := observability.Start(ctx, "fastlet.delete.action_retire", attribute.Bool("fast_sandbox.strict_actions", false))
+	deleteCtx, cancel := context.WithTimeout(actionCtx, 5*time.Second)
+	err := m.actionManager.Delete(deleteCtx, sandboxUID)
+	cancel()
+	observability.End(actionSpan, err)
+	if err != nil {
+		klog.ErrorS(err, "best-effort REMOVE_BINDING before teardown failed", "sandboxUID", sandboxUID)
+		m.recordDiagnostic(sandboxUID, "error", "action", "delete-best-effort-failed", fmt.Sprintf("best-effort delete of Sandbox Action Bindings failed: %v", err))
+	}
+	return nil
 }
 
 // absentDeleteOwner uses the same initial route generation as fresh Create.
@@ -702,7 +721,7 @@ func absentDeleteOwner(identity fastletapi.SandboxIdentity, apiVersion string) *
 
 // dispatchDeleteAfterRetirement transfers cleanup from Create to the deletion
 // worker only after the caller has established the required owner fence.
-func (m *SandboxManager) dispatchDeleteAfterRetirement(sandboxUID string, metadata *SandboxMetadata, strictActions, wasCreating bool) {
+func (m *SandboxManager) dispatchDeleteAfterRetirement(ctx context.Context, sandboxUID string, metadata *SandboxMetadata, strictActions, wasCreating bool) {
 	if metadata != nil && !wasCreating {
 		m.mu.Lock()
 		terminalCleanupInFlight := m.terminalFailureWorkers[sandboxUID] == metadata
@@ -714,7 +733,7 @@ func (m *SandboxManager) dispatchDeleteAfterRetirement(sandboxUID string, metada
 		}
 		m.mu.Unlock()
 		if !terminalCleanupInFlight {
-			go m.asyncDelete(sandboxUID, metadata)
+			go m.asyncDelete(ctx, sandboxUID, metadata)
 		}
 	} else if metadata != nil && strictActions && wasCreating {
 		// A canceled image worker can finish its one cleanup attempt while
@@ -727,7 +746,7 @@ func (m *SandboxManager) dispatchDeleteAfterRetirement(sandboxUID string, metada
 		}
 		m.mu.Unlock()
 		if startCleanup {
-			go m.asyncDelete(sandboxUID, metadata)
+			go m.asyncDelete(ctx, sandboxUID, metadata)
 		}
 	}
 }

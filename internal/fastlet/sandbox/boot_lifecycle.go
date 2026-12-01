@@ -84,7 +84,7 @@ func (m *SandboxManager) parkForImageDelivery(ctx context.Context, req *fastleta
 	if placeholder.Phase == sandboxStateTerminating {
 		delete(m.createDeletePending, sandboxUID)
 		admission := m.admissionStatusLocked()
-		go m.asyncDelete(sandboxUID, placeholder)
+		go m.asyncDelete(ctx, sandboxUID, placeholder)
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while image delivery was starting", false), admission)
 	}
@@ -152,7 +152,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		}
 		m.mu.Unlock()
 		if terminating {
-			go m.asyncDelete(uid, metadata)
+			go m.asyncDelete(ctx, uid, metadata)
 		}
 	}()
 

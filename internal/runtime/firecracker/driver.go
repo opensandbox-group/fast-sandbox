@@ -1175,34 +1175,47 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 	if expectedIdentity != nil && !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *expectedIdentity) {
 		return fmt.Errorf("terminal cleanup identity for sandbox %s no longer matches the durable runtime", sandboxID)
 	}
-	if err := d.reconcileCaptureForDelete(ctx, state, directory); err != nil {
-		return err
+	captureCtx, finishCapture := startStage(ctx, "delete.capture_reconcile")
+	err = d.reconcileCaptureForDelete(captureCtx, state, directory)
+	if err == nil {
+		// Retry aborted staging cleanup before releasing its source resources.
+		_, err = d.abortExitedRootfsCapture(captureCtx, state, directory)
 	}
-	// Retry aborted staging cleanup before releasing its source resources.
-	if _, err := d.abortExitedRootfsCapture(ctx, state, directory); err != nil {
-		return err
-	}
-	pid, err := d.terminalCleanupPID(ctx, state, runtimeCgroups)
+	finishCapture(err)
 	if err != nil {
 		return err
 	}
-	d.killAndForget(sandboxID, pid)
+	killCtx, finishKill := startStage(ctx, "delete.kill_vm")
+	pid, err := d.terminalCleanupPID(killCtx, state, runtimeCgroups)
+	if err == nil {
+		d.killAndForget(sandboxID, pid)
+	}
+	finishKill(err)
+	if err != nil {
+		return err
+	}
 	if manager != nil && state.Config.Identity.SandboxUID != "" {
 		// Release is reached unconditionally: a slot stuck in Destroying by an
 		// earlier failed release must be retried here, and Release matches
 		// Destroying leftovers itself (the old Lookup-only-Bound guard made
 		// such slots unreachable until a Fastlet restart).
-		if err := manager.Release(ctx, d.networkOwner(&state.Config)); err != nil {
-			klog.ErrorS(err, "DeleteSandbox: network slot release failed; sandbox state retained for delete retry",
+		netCtx, finishNet := startStage(ctx, "delete.network_release")
+		netErr := manager.Release(netCtx, d.networkOwner(&state.Config))
+		finishNet(netErr)
+		if netErr != nil {
+			klog.ErrorS(netErr, "DeleteSandbox: network slot release failed; sandbox state retained for delete retry",
 				"sandboxID", sandboxID, "stateDirectory", directory)
-			return fmt.Errorf("release network slot of sandbox %s: %w", sandboxID, err)
+			return fmt.Errorf("release network slot of sandbox %s: %w", sandboxID, netErr)
 		}
 	}
 	d.mu.RLock()
 	infraMgr := d.infraMgr
 	d.mu.RUnlock()
 	if infraMgr != nil {
-		if removeErr := infraMgr.RemoveSandboxInstances(sandboxID); removeErr != nil {
+		_, finishInfra := startStage(ctx, "delete.infra_cleanup")
+		removeErr := infraMgr.RemoveSandboxInstances(sandboxID)
+		finishInfra(removeErr)
+		if removeErr != nil {
 			klog.V(2).InfoS("infra instance cleanup on delete leaked resources", "sandboxID", sandboxID, "err", removeErr)
 		}
 	}
@@ -1210,14 +1223,22 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 	if err != nil {
 		return err
 	}
-	d.releaseAgentSandbox(ctx, sandboxID, reference)
+	agentCtx, finishAgent := startStage(ctx, "delete.agent_release")
+	d.releaseAgentSandbox(agentCtx, sandboxID, reference)
+	finishAgent(nil)
 	d.removeJailRoot(sandboxID)
 	d.ensureResidualProcessAbsent(ctx, sandboxID)
-	if err := removeRuntimeCgroup(runtimeCgroups, sandboxID); err != nil {
-		return err
+	_, finishCgroup := startStage(ctx, "delete.cgroup_remove")
+	cgroupErr := removeRuntimeCgroup(runtimeCgroups, sandboxID)
+	finishCgroup(cgroupErr)
+	if cgroupErr != nil {
+		return cgroupErr
 	}
-	if err := d.releaseOCI(ctx, sandboxID); err != nil {
-		return err
+	ociCtx, finishOCI := startStage(ctx, "delete.oci_release")
+	ociErr := d.releaseOCI(ociCtx, sandboxID)
+	finishOCI(ociErr)
+	if ociErr != nil {
+		return ociErr
 	}
 	if retainTerminalRecord {
 		state.PID = 0
@@ -1225,13 +1246,16 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 		if err := saveState(directory, state); err != nil {
 			return fmt.Errorf("persist reclaimed terminal sandbox %s: %w", sandboxID, err)
 		}
-		klog.InfoS("firecracker sandbox resources reclaimed; terminal identity retained", "sandboxID", sandboxID)
+		klog.FromContext(ctx).Info("firecracker sandbox resources reclaimed; terminal identity retained")
 		return nil
 	}
-	if removeErr := removeSandboxDir(directory); removeErr != nil {
+	_, finishState := startStage(ctx, "delete.state_cleanup")
+	removeErr := removeSandboxDir(directory)
+	finishState(removeErr)
+	if removeErr != nil {
 		klog.ErrorS(removeErr, "Failed to remove sandbox state directory", "sandboxID", sandboxID)
 	}
-	klog.InfoS("firecracker sandbox deleted", "sandboxID", sandboxID)
+	klog.FromContext(ctx).Info("firecracker sandbox deleted")
 	return nil
 }
 

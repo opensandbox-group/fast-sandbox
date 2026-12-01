@@ -250,4 +250,13 @@ func TestPauseReconcileRecordsStageSpans(t *testing.T) {
 		require.True(t, ok)
 		require.NotEmpty(t, cpID)
 	}
+	require.NotEmpty(t, spans.Named("controller.delete.ensure_runtime"), "pause release must trace runtime deletion")
+
+	// Also verify declarative Sandbox deletion records delete and finalizer removal spans.
+	current = getControllerSandbox(t, r, sb.Name)
+	require.NoError(t, r.Delete(context.Background(), current))
+	_, err := r.Reconcile(context.Background(), requestFor(sb.Name))
+	require.NoError(t, err)
+	require.NotEmpty(t, spans.Named("controller.delete.sandbox"))
+	require.NotEmpty(t, spans.Named("controller.delete.finalizer_remove"))
 }

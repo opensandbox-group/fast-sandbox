@@ -18,6 +18,7 @@ import (
 	fastletcache "fast-sandbox/internal/fastlet/cache"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	"fast-sandbox/internal/fastletsettings"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/pkg/util/idgen"
 )
@@ -443,11 +444,11 @@ func (m *SandboxManager) retryFailedDeletion(meta SandboxMetadata) {
 	retry := current != nil && current.Config.Identity == meta.Config.Identity && current.Phase == sandboxStateDeleteFailed
 	m.mu.RUnlock()
 	if retry {
-		go m.asyncDelete(id, current)
+		go m.asyncDelete(context.Background(), id, current)
 	}
 }
 
-func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata) {
+func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expected *SandboxMetadata) {
 	const gracefulTimeout = 10 * time.Second
 	m.mu.Lock()
 	if m.sandboxes[sandboxID] != expected {
@@ -462,7 +463,13 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 	m.deleteWorkers[sandboxID] = expected
 	delete(m.deleteRetryRequested, sandboxID)
 	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), gracefulTimeout+5*time.Second)
+	defer cancel()
+	ctx = observability.WithIdentity(ctx, runtimeIdentity(expected.Config.Identity))
+	ctx, span := observability.Start(ctx, "fastlet.delete.worker")
+	var deleteErr error
 	defer func() {
+		observability.End(span, deleteErr)
 		m.mu.Lock()
 		if m.deleteWorkers[sandboxID] == expected {
 			delete(m.deleteWorkers, sandboxID)
@@ -473,19 +480,20 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 		}
 		m.mu.Unlock()
 		if retry {
-			go m.asyncDelete(sandboxID, expected)
+			go m.asyncDelete(observability.DetachRequest(ctx), sandboxID, expected)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), gracefulTimeout+5*time.Second)
-	defer cancel()
 	if m.requiresStrictActionHandling(expected.Config.ActionsAPIVersion) {
+		confirmCtx, confirmSpan := observability.Start(ctx, "fastlet.delete.action_confirm")
 		var err error
 		if m.actionManager == nil {
 			err = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
 		} else {
-			err = m.actionManager.ConfirmOwnerRetired(ctx, actionAttachment(expected))
+			err = m.actionManager.ConfirmOwnerRetired(confirmCtx, actionAttachment(expected))
 		}
+		observability.End(confirmSpan, err)
 		if err != nil {
+			deleteErr = err
 			m.mu.Lock()
 			if m.sandboxes[sandboxID] == expected {
 				expected.Phase = sandboxStateDeleteFailed
@@ -496,20 +504,27 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 			return
 		}
 	}
-	if err := m.removeRoute(ctx, expected); err != nil {
+	routeCtx, routeSpan := observability.Start(ctx, "fastlet.delete.route_remove")
+	routeErr := m.removeRoute(routeCtx, expected)
+	observability.End(routeSpan, routeErr)
+	if routeErr != nil {
+		deleteErr = routeErr
 		m.mu.Lock()
 		if m.sandboxes[sandboxID] == expected {
 			expected.Phase = sandboxStateDeleteFailed
-			m.recordDiagnosticLocked(sandboxID, "error", "route", sandboxStateDeleteFailed, err.Error())
+			m.recordDiagnosticLocked(sandboxID, "error", "route", sandboxStateDeleteFailed, routeErr.Error())
 		}
 		m.mu.Unlock()
-		klog.ErrorS(err, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
+		klog.ErrorS(routeErr, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
 		return
 	}
-	err := m.runtime.DeleteSandbox(ctx, sandboxID)
+	runtimeCtx, runtimeSpan := observability.Start(ctx, "fastlet.delete.runtime_delete")
+	err := m.runtime.DeleteSandbox(runtimeCtx, sandboxID)
+	observability.End(runtimeSpan, err)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
+		deleteErr = err
 		if m.sandboxes[sandboxID] == expected {
 			expected.Phase = sandboxStateDeleteFailed
 			m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateDeleteFailed, err.Error())
@@ -532,7 +547,7 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 		m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 		m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 		m.recordDiagnosticLocked(sandboxID, "info", "fastlet", "deleted", "proxy route and runtime resources were deleted")
-		klog.InfoS("sandbox deletion completed", "sandboxID", sandboxID)
+		klog.FromContext(ctx).Info("sandbox deletion completed")
 	}
 }
 
@@ -610,7 +625,7 @@ func (m *SandboxManager) finishTerminalFailureWorker(sandboxID string, expected 
 		(expected.Phase == sandboxStateTerminating || expected.Phase == sandboxStateDeleting)
 	m.mu.Unlock()
 	if deleteAccepted {
-		go m.asyncDelete(sandboxID, expected)
+		go m.asyncDelete(context.Background(), sandboxID, expected)
 	}
 }
 

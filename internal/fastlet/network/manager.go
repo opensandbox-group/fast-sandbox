@@ -413,7 +413,9 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 
 // Release destroys a used slot. It never returns that slot directly to the
 // clean pool; a new slot with a new ID/resources is prepared asynchronously.
-func (m *Manager) Release(ctx context.Context, owner Owner) error {
+func (m *Manager) Release(ctx context.Context, owner Owner) (resultErr error) {
+	ctx, span := observability.Start(ctx, "fastlet.network.release")
+	defer func() { observability.End(span, resultErr) }()
 	if owner.SandboxUID == "" {
 		return fmt.Errorf("invalid network slot owner")
 	}

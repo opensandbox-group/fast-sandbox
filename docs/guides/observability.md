@@ -56,6 +56,7 @@ Infra SDK
 Fastlet work that outlives the request which started it keeps that request's trace context while dropping its cancellation, so the backend shows one trace per request rather than a detached root span per worker:
 
 - the snapshot dump and publish worker continues the `CreateSandboxSnapshot` (or pause checkpoint) request that admitted it;
+- the asynchronous deletion worker continues the `DeleteSandbox` request that retired the Sandbox;
 - the image boot worker continues the Create request that parked a cold Sandbox, so an asynchronous boot is the tail of that Create;
 - the runtime probe of an Inspect continues the Inspect request;
 - data-plane convergence (Infra Component initialization and route publication) continues a Create request only while that request is still open, which a `READY` Create waits for. Once the request has returned, after a cold boot hands off to it, or once readiness was observed, further retries and the steady-state health probes record root spans, so a Component that never becomes ready cannot grow one trace without bound.
@@ -137,6 +138,7 @@ grpcurl -plaintext \
 | `CreateSandbox` | Fast-Path stages, Fastlet admission/runtime/READY wait, Firecracker/containerd boot, VMM API calls, READY `data_plane.reconcile` while request is open, cold-boot `EnsureSandbox` | Post-return `data_plane.reconcile` retries, Controller Sandbox reconcile |
 | `CreateSandboxSnapshot` | Fast-Path stages, Fastlet `fastlet.snapshot.create`, async `fastlet.snapshot.worker`, Firecracker capture (Full / RootfsOnly), VMM API calls, Native S3 (`runtime-agent` -> `s3.put`) and OCI Registry (`ocitemplate.push.*`) artifact publish | Controller `SandboxSnapshot` observe, fallback trigger, and deletion reconciles (correlate via `fast_sandbox.sandbox_uid` / `fast_sandbox.snapshot_name` / `fast_sandbox.snapshot_id`) |
 | `PauseSandbox` / `ResumeSandbox` | Fast-Path gRPC server span and `fastpath.{pause,resume}.patch_state` | Controller pause FSM (`controller.pause.trigger` -> checkpoint dump & S3/OCI artifact publish -> `persist_checkpoint` -> `release_runtime`) and Controller resume ensure (correlate via `fast_sandbox.sandbox_uid` / `fast_sandbox.checkpoint_id`) |
+| `DeleteSandbox` | Fast-Path gRPC server span and `fastpath.delete.crd_delete` | Controller deletion (`controller.delete.sandbox` -> `controller.delete.ensure_runtime` -> Fastlet `fastlet.delete Sandbox` -> async `fastlet.delete.worker` -> Firecracker resource reclamation & `fastlet.network.release` -> `controller.delete.finalizer_remove`; correlate via `fast_sandbox.sandbox_uid`) |
 
 ## Lifecycle identity
 
@@ -208,14 +210,15 @@ The synchronous Create trace is decomposed without changing the public RPC bound
 | Firecracker | OCI prepare (attach, metadata, VMM selection), network slot acquire, rootfs preparation (kernel pinning, rootfs copy, instance preparation), Infra delivery, provenance, cgroup, launch (process exec, API socket wait), KVM alignment, configure, resume, guest clock sync, state import, and one CLIENT span per VMM API call |
 | containerd | existing-runtime inspect, network acquire, image, spec, container, log, task create, task start |
 
-Pause and snapshot traces follow the same trace-only decomposition without adding high-cardinality Prometheus labels:
+Pause, snapshot, and delete traces follow the same trace-only decomposition without adding high-cardinality Prometheus labels:
 
 | Process | Traced stages |
 |---|---|
-| Fast-Path | `fastpath.pause.patch_state`, `fastpath.resume.patch_state`, `fastpath.snapshot.{live_check,reentrancy_check,intent_create,intent_adopt,fastlet_trigger,status_patch}` |
-| Controller | `controller.pause.{trigger,observe,persist_checkpoint,release_runtime,retry}`, `controller.snapshot.{trigger,observe,delete_remote,delete_local}` |
-| Fastlet | `fastlet.snapshot.create`, `fastlet.snapshot.worker` (continuing the admitting request trace), `fastlet.snapshot.delete` |
-| Firecracker | `fastlet.firecracker.snapshot` with Full stages (`capacity_check`, `reclaim_blobs`, `dump`, `rootfs_clone`, `pause_window`, `rootfs_copy`, `oci_upper_capture`, `spill_move`, `state_export`, `manifest_assemble`), RootfsOnly stages (`qualify`, `capture`, `verify_lease`, `guest_freeze`, `flush`, `cut`, `recover`, `guest_thaw`, `prepare_publication`), and publication (`publish`, `oci_pack`, `oci_push`, `cache_commit`) plus per-call `firecracker.api` CLIENT spans |
+| Fast-Path | `fastpath.pause.patch_state`, `fastpath.resume.patch_state`, `fastpath.delete.crd_delete`, `fastpath.snapshot.{live_check,reentrancy_check,intent_create,intent_adopt,fastlet_trigger,status_patch}` |
+| Controller | `controller.pause.{trigger,observe,persist_checkpoint,release_runtime,retry}`, `controller.delete.{sandbox,ensure_runtime,finalizer_remove}`, `controller.snapshot.{trigger,observe,delete_remote,delete_local}` |
+| Fastlet | `fastlet.snapshot.{create,worker,delete}`, `fastlet.delete Sandbox`, `fastlet.delete.{action_retire,worker,action_confirm,route_remove,runtime_delete}` |
+| Network | `fastlet.network.release` |
+| Firecracker | `fastlet.firecracker.snapshot` with Full stages (`capacity_check`, `reclaim_blobs`, `dump`, `rootfs_clone`, `pause_window`, `rootfs_copy`, `oci_upper_capture`, `spill_move`, `state_export`, `manifest_assemble`), RootfsOnly stages (`qualify`, `capture`, `verify_lease`, `guest_freeze`, `flush`, `cut`, `recover`, `guest_thaw`, `prepare_publication`), publication (`publish`, `oci_pack`, `oci_push`, `cache_commit`), per-call `firecracker.api` CLIENT spans, and `fastlet.firecracker.delete` (`capture_reconcile`, `kill_vm`, `network_release`, `infra_cleanup`, `agent_release`, `cgroup_remove`, `oci_release`, `state_cleanup`) |
 | Artifact push (native) | `runtime-agent /v1/images/publish` (CLIENT -> SERVER), `runtime-agent.publish`, per-file `runtime-agent.publish.file`, `runtime-agent.publish.index`, and per-attempt `s3.put` CLIENT spans |
 | Artifact push (OCI) | `ocitemplate.push`, per-image `ocitemplate.push.image`, per-blob `ocitemplate.push.blob` / `ocitemplate.inherit_blob` CLIENT spans, and `ocitemplate.push.manifest` CLIENT spans |
 

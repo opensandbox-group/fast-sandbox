@@ -491,10 +491,12 @@ func (r *SandboxReconciler) reconcilePodLost(ctx context.Context, orchestrator *
 	return ctrl.Result{}, err
 }
 
-func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
 	if !controllerutil.ContainsFinalizer(sandbox, FinalizerName) {
 		return ctrl.Result{}, nil
 	}
+	ctx, span := observability.Start(ctx, "controller.delete.sandbox")
+	defer func() { observability.End(span, resultErr) }()
 	done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
 	if err != nil {
 		return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
@@ -508,17 +510,20 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 		}
 		return ctrl.Result{RequeueAfter: DeletionPollInterval}, nil
 	}
-	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	finCtx, finSpan := observability.Start(ctx, "controller.delete.finalizer_remove")
+	finErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var current apiv1alpha2.Sandbox
-		if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
+		if err := r.Get(finCtx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
 		if current.UID != sandbox.UID || current.Annotations[assignment.AnnotationAssignment] != sandbox.Annotations[assignment.AnnotationAssignment] {
 			return assignment.ErrAssignmentAnnotationChanged
 		}
 		controllerutil.RemoveFinalizer(&current, FinalizerName)
-		return r.Update(ctx, &current)
+		return r.Update(finCtx, &current)
 	})
+	observability.End(finSpan, finErr)
+	return ctrl.Result{}, finErr
 }
 
 func (r *SandboxReconciler) reconcileExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
@@ -601,7 +606,9 @@ func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrat
 // ensureAssignedRuntimeDeleted cleans up one already-resolved assignment. A
 // missing or replaced owning Pod completes acknowledgement without changing
 // the durable Sandbox decision; temporary registry loss does not.
-func (r *SandboxReconciler) ensureAssignedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+func (r *SandboxReconciler) ensureAssignedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (_ bool, resultErr error) {
+	ctx, span := observability.Start(ctx, "controller.delete.ensure_runtime")
+	defer func() { observability.End(span, resultErr) }()
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
 	if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {
