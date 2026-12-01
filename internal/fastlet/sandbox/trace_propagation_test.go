@@ -21,6 +21,16 @@ func startCallerTrace(ctx context.Context) (context.Context, oteltrace.Span) {
 	return observability.Start(ctx, "test caller")
 }
 
+func spansForTrace(spans *observabilitytest.Recorder, name string, traceID oteltrace.TraceID) []trace.ReadOnlySpan {
+	var matched []trace.ReadOnlySpan
+	for _, span := range spans.Named(name) {
+		if span.SpanContext().TraceID() == traceID {
+			matched = append(matched, span)
+		}
+	}
+	return matched
+}
+
 func requireChildOf(t *testing.T, spans *observabilitytest.Recorder, name string, parent oteltrace.Span) trace.ReadOnlySpan {
 	t.Helper()
 	matched := spans.Named(name)
@@ -153,7 +163,14 @@ func TestDataPlaneReconcileJoinsRequestTraceOnlyWhileRequestOpen(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, manager.PrepareInfra(t.Context()))
-	t.Cleanup(func() { _, _ = deleteSandboxForTest(manager, "sb-data-plane-trace") })
+	t.Cleanup(func() {
+		_, _ = deleteSandboxForTest(manager, "sb-data-plane-trace")
+		require.Eventually(t, func() bool {
+			manager.mu.RLock()
+			defer manager.mu.RUnlock()
+			return manager.sandboxes["sb-data-plane-trace"] == nil && manager.deleteWorkers["sb-data-plane-trace"] == nil
+		}, 5*time.Second, 10*time.Millisecond)
+	})
 	request, cancelRequest := context.WithCancel(t.Context())
 	ctx, caller := startCallerTrace(request)
 	defer caller.End()
@@ -300,23 +317,22 @@ func TestDeleteWorkerJoinsDeleteRequestTrace(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("delete worker did not reach runtime deletion")
 	}
+	traceID := caller.SpanContext().TraceID()
 	require.Eventually(t, func() bool {
-		return len(spans.Named("fastlet.delete.worker")) == 1
+		return len(spansForTrace(spans, "fastlet.delete.worker", traceID)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	del := requireChildOf(t, spans, "fastlet.delete Sandbox", caller)
-	worker := spans.Named("fastlet.delete.worker")
+	worker := spansForTrace(spans, "fastlet.delete.worker", traceID)
 	require.Len(t, worker, 1)
-	require.Equal(t, caller.SpanContext().TraceID(), worker[0].SpanContext().TraceID())
 	require.Equal(t, del.SpanContext().SpanID(), worker[0].Parent().SpanID())
 
 	for _, stage := range []string{"fastlet.delete.route_remove", "fastlet.delete.runtime_delete"} {
-		recorded := spans.Named(stage)
+		recorded := spansForTrace(spans, stage, traceID)
 		require.Len(t, recorded, 1, "expected one %s span", stage)
-		require.Equal(t, caller.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
 		require.Equal(t, worker[0].SpanContext().SpanID(), recorded[0].Parent().SpanID())
 	}
-	runtimeDel := spans.Named("test.runtime.delete")
+	runtimeDel := spansForTrace(spans, "test.runtime.delete", traceID)
 	require.Len(t, runtimeDel, 1)
-	require.Equal(t, caller.SpanContext().TraceID(), runtimeDel[0].SpanContext().TraceID())
+	require.Equal(t, traceID, runtimeDel[0].SpanContext().TraceID())
 }
