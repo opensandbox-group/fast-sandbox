@@ -139,6 +139,7 @@ grpcurl -plaintext \
 | `CreateSandboxSnapshot` | Fast-Path stages, Fastlet `fastlet.snapshot.create`, async `fastlet.snapshot.worker`, Firecracker capture (Full / RootfsOnly), VMM API calls, Native S3 (`runtime-agent` -> `s3.put`) and OCI Registry (`ocitemplate.push.*`) artifact publish | Controller `SandboxSnapshot` observe, fallback trigger, and deletion reconciles (correlate via `fast_sandbox.sandbox_uid` / `fast_sandbox.snapshot_name` / `fast_sandbox.snapshot_id`) |
 | `PauseSandbox` / `ResumeSandbox` | Fast-Path gRPC server span and `fastpath.{pause,resume}.patch_state` | Controller pause FSM (`controller.pause.trigger` -> checkpoint dump & S3/OCI artifact publish -> `persist_checkpoint` -> `release_runtime`) and Controller resume ensure (correlate via `fast_sandbox.sandbox_uid` / `fast_sandbox.checkpoint_id`) |
 | `DeleteSandbox` | Fast-Path gRPC server span and `fastpath.delete.crd_delete` | Controller deletion (`controller.delete.sandbox` -> `controller.delete.ensure_runtime` -> Fastlet `fastlet.delete Sandbox` -> async `fastlet.delete.worker` -> Firecracker resource reclamation & `fastlet.network.release` -> `controller.delete.finalizer_remove`; correlate via `fast_sandbox.sandbox_uid`) |
+| `InvokeHandlerAction` | Fast-Path `fastpath.handler_relay.fastlet_invoke`, Fastlet `fastlet.handler.invoke`, Action Handler `action.handler.relay` (CLIENT, propagates W3C `traceparent` to the Handler over loopback) | None (fully synchronous end to end) |
 
 ## Lifecycle identity
 
@@ -214,9 +215,9 @@ Pause, snapshot, and delete traces follow the same trace-only decomposition with
 
 | Process | Traced stages |
 |---|---|
-| Fast-Path | `fastpath.pause.patch_state`, `fastpath.resume.patch_state`, `fastpath.delete.crd_delete`, `fastpath.snapshot.{live_check,reentrancy_check,intent_create,intent_adopt,fastlet_trigger,status_patch}` |
+| Fast-Path | `fastpath.pause.patch_state`, `fastpath.resume.patch_state`, `fastpath.delete.crd_delete`, `fastpath.handler_relay.fastlet_invoke`, `fastpath.snapshot.{live_check,reentrancy_check,intent_create,intent_adopt,fastlet_trigger,status_patch}` |
 | Controller | `controller.pause.{trigger,observe,persist_checkpoint,release_runtime,retry}`, `controller.delete.{sandbox,ensure_runtime,finalizer_remove}`, `controller.snapshot.{trigger,observe,delete_remote,delete_local}` |
-| Fastlet | `fastlet.snapshot.{create,worker,delete}`, `fastlet.delete Sandbox`, `fastlet.delete.{action_retire,worker,action_confirm,route_remove,runtime_delete}` |
+| Fastlet | `fastlet.snapshot.{create,worker,delete}`, `fastlet.delete Sandbox`, `fastlet.delete.{action_retire,worker,action_confirm,route_remove,runtime_delete}`, `fastlet.handler.invoke`, `action.handler.{relay,invoke}` (CLIENT, injects W3C `traceparent`) |
 | Network | `fastlet.network.release` |
 | Firecracker | `fastlet.firecracker.snapshot` with Full stages (`capacity_check`, `reclaim_blobs`, `dump`, `rootfs_clone`, `pause_window`, `rootfs_copy`, `oci_upper_capture`, `spill_move`, `state_export`, `manifest_assemble`), RootfsOnly stages (`qualify`, `capture`, `verify_lease`, `guest_freeze`, `flush`, `cut`, `recover`, `guest_thaw`, `prepare_publication`), publication (`publish`, `oci_pack`, `oci_push`, `cache_commit`), per-call `firecracker.api` CLIENT spans, and `fastlet.firecracker.delete` (`capture_reconcile`, `kill_vm`, `network_release`, `infra_cleanup`, `agent_release`, `cgroup_remove`, `oci_release`, `state_cleanup`) |
 | Artifact push (native) | `runtime-agent /v1/images/publish` (CLIENT -> SERVER), `runtime-agent.publish`, per-file `runtime-agent.publish.file`, `runtime-agent.publish.index`, and per-attempt `s3.put` CLIENT spans |

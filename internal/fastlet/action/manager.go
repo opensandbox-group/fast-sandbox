@@ -18,9 +18,11 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -111,7 +113,7 @@ func (c *HTTPCaller) Status(ctx context.Context, port int32, apiVersion string) 
 	return result, nil
 }
 
-func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionapi.Request) error {
+func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionapi.Request) (resultErr error) {
 	body, err := json.Marshal(invocation)
 	if err != nil {
 		return err
@@ -120,16 +122,25 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 	if err != nil {
 		return err
 	}
+	ctx, span := observability.StartClient(ctx, "action.handler.invoke",
+		attribute.String("http.request.method", http.MethodPost),
+		attribute.String("url.path", path),
+		attribute.String("fast_sandbox.action_operation", string(invocation.Operation)),
+		attribute.Int64("fast_sandbox.target_port", int64(port)),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint(port, path), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	observability.InjectHTTP(ctx, request.Header)
 	response, err := c.client.Do(request)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
 	responseBody, err := readBounded(response.Body)
 	if err != nil {
 		return err
@@ -152,7 +163,7 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 // actionapi.HeaderSandboxUID header so the Handler can scope per-subject
 // state by the fence-validated identity instead of caller-controlled path
 // segments.
-func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (int, []byte, error) {
+func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (_ int, _ []byte, resultErr error) {
 	if apiVersion == actionapi.APIVersionV2 {
 		if !owner.Valid() {
 			return 0, nil, errors.New("Actions v2 relay requires a complete Sandbox owner")
@@ -166,6 +177,12 @@ func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, o
 	if method == "" {
 		method = http.MethodPost
 	}
+	ctx, span := observability.StartClient(ctx, "action.handler.relay",
+		attribute.String("http.request.method", method),
+		attribute.String("url.path", path),
+		attribute.Int64("fast_sandbox.target_port", int64(port)),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	request, err := http.NewRequestWithContext(ctx, method, endpoint(port, path), bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
@@ -181,11 +198,13 @@ func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, o
 	if len(body) > 0 {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	observability.InjectHTTP(ctx, request.Header)
 	response, err := c.client.Do(request)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer response.Body.Close()
+	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
 	responseBody, err := readBoundedLimit(response.Body, maxRelayResponseSize)
 	if err != nil {
 		return 0, nil, err

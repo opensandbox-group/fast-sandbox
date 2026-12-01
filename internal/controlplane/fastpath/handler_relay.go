@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -67,13 +68,26 @@ func (s *Server) InvokeHandlerAction(ctx context.Context, request *fastpathv2.In
 	if !ok {
 		return nil, status.Error(codes.FailedPrecondition, "Fastlet client does not support handler relay")
 	}
-	response, callErr := client.InvokeHandler(ctx, fastlet.PodIP, &fastletapi.InvokeHandlerRequest{
+	method := request.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	relayCtx, relaySpan := observability.Start(ctx, "fastpath.handler_relay.fastlet_invoke",
+		attribute.String("fast_sandbox.action_handler", request.Handler),
+		attribute.String("http.request.method", method),
+		attribute.String("url.path", request.Path),
+	)
+	response, callErr := client.InvokeHandler(relayCtx, fastlet.PodIP, &fastletapi.InvokeHandlerRequest{
 		Identity: internalIdentity(sandbox, envelope),
 		Handler:  request.Handler,
 		Payload:  request.Payload,
 		Method:   request.Method,
 		Path:     request.Path,
 	})
+	if callErr == nil && response != nil {
+		relaySpan.SetAttributes(attribute.Int("http.response.status_code", int(response.Status)))
+	}
+	observability.End(relaySpan, callErr)
 	var failure *fastletapi.FastletError
 	if errors.As(callErr, &failure) {
 		if failure.Code == fastletapi.ErrorNotFound {

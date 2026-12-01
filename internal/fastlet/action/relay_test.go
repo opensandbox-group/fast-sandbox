@@ -14,8 +14,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	actionapi "fast-sandbox/internal/protocol/action"
 )
 
@@ -232,4 +236,51 @@ func TestHTTPCallerActionsV2UsesDedicatedRoutesAndFullOwner(t *testing.T) {
 	require.Equal(t, actionapi.APIVersionV2, actionVersion)
 	require.Equal(t, owner.SandboxUID, actionOwner)
 	require.Equal(t, "/_fastlet/v2/relay/vault/uid-a", relayPath)
+}
+
+func TestHTTPCallerRelayAndInvokeRecordClientSpansAndPropagateTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	var relayTraceparent, invokeTraceparent string
+	handlerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case requestPath:
+			invokeTraceparent = r.Header.Get("Traceparent")
+			w.WriteHeader(http.StatusOK)
+		default:
+			relayTraceparent = r.Header.Get("Traceparent")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	t.Cleanup(handlerServer.Close)
+	port := int32(handlerServer.Listener.Addr().(*net.TCPAddr).Port)
+	caller := NewHTTPCaller()
+
+	ctx, callerSpan := observability.Start(t.Context(), "fastlet.handler.invoke")
+	status, _, err := caller.Relay(ctx, port, actionapi.APIVersion, actionapi.Owner{SandboxUID: "uid-a"}, http.MethodPut, "/vault/uid-a", []byte(`{}`))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, status)
+	require.NoError(t, caller.Invoke(ctx, port, actionapi.Request{
+		APIVersion: actionapi.APIVersion, Operation: actionapi.OperationSetBinding,
+		Sandbox: actionapi.SandboxIdentity{UID: "uid-a"},
+	}))
+	callerSpan.End()
+
+	traceID := callerSpan.SpanContext().TraceID()
+	require.Contains(t, relayTraceparent, traceID.String())
+	require.Contains(t, invokeTraceparent, traceID.String())
+
+	relaySpans := spans.Named("action.handler.relay")
+	require.Len(t, relaySpans, 1)
+	require.Equal(t, oteltrace.SpanKindClient, relaySpans[0].SpanKind())
+	require.Equal(t, traceID, relaySpans[0].SpanContext().TraceID())
+	require.Equal(t, callerSpan.SpanContext().SpanID(), relaySpans[0].Parent().SpanID())
+	require.Contains(t, relaySpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusAccepted))
+
+	invokeSpans := spans.Named("action.handler.invoke")
+	require.Len(t, invokeSpans, 1)
+	require.Equal(t, oteltrace.SpanKindClient, invokeSpans[0].SpanKind())
+	require.Equal(t, traceID, invokeSpans[0].SpanContext().TraceID())
+	require.Equal(t, callerSpan.SpanContext().SpanID(), invokeSpans[0].Parent().SpanID())
+	require.Contains(t, invokeSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusOK))
 }
