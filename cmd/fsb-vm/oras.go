@@ -251,6 +251,10 @@ func resolveBuildSource(ctx context.Context, source ocitemplate.MetadataReposito
 // only the manifest and returns the ordered (bottom-up) lower layers plus the
 // repoBlobUrl overlaybd range-reads from. No blob is downloaded.
 func resolveImage(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
+	return manifestCachePolicy(nil).resolveImage(ctx, imageRef, config)
+}
+
+func (cache manifestCachePolicy) resolveImage(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
 	ref, err := parseRegistryReference(imageRef)
 	if err != nil {
 		return resolvedImage{}, err
@@ -284,10 +288,10 @@ func resolveImage(ctx context.Context, imageRef string, config dockerConfig) (re
 	if len(lowers) == 0 {
 		return resolvedImage{}, fmt.Errorf("image %q has no layers", imageRef)
 	}
-	if !cached {
-		if err := cacheImageManifest(cachePath, ref.Reference, raw); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: cache image manifest: %v\n", err)
-		}
+	if cached {
+		cache.record(cachePath, ref.Reference)
+	} else if err := cache.storeImage(cachePath, ref.Reference, raw, "cache image manifest"); err != nil {
+		return resolvedImage{}, err
 	}
 	return resolvedImage{Lowers: lowers, RepoBlobURL: repoBlobURL(ref, global.plainHTTP), BaseLayers: manifestBaseLayers(manifest.Annotations)}, nil
 }

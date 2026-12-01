@@ -2,15 +2,136 @@ package firecracker
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+const warmOCIReference = "oci://r.example/team/template@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func TestPullOCIImagePrewarmsWithPoolCredentialsOnStdin(t *testing.T) {
+	fixture := newDriverFixture(t)
+	fixture.driver.newAgentClient = func(string) (AgentClient, error) {
+		t.Fatal("OCI prewarm contacted the node agent")
+		return nil, nil
+	}
+	fixture.driver.agentSocket = "/absent-agent.sock"
+	capture := installPrewarmCLI(t, "exit 0")
+	require.NoError(t, fixture.driver.PullImage(t.Context(), warmOCIReference))
+	argsRaw, err := os.ReadFile(filepath.Join(capture, "args"))
+	require.NoError(t, err)
+	args := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+	require.Equal(t, "prewarm", args[len(args)-1])
+	require.Contains(t, args, "--plain-http")
+	require.Contains(t, args, filepath.Join(fixture.stateRoot, "oci", "manifest-cache"))
+	for _, value := range []string{warmOCIReference, "pool-reader", "pool-secret", "unused-secret"} {
+		require.NotContains(t, string(argsRaw), value)
+	}
+	input, err := os.ReadFile(filepath.Join(capture, "stdin"))
+	require.NoError(t, err)
+	var doc struct {
+		SandboxID string `json:"sandbox_id"`
+		Template  struct {
+			Reference string `json:"reference"`
+			Auth      struct {
+				DockerAuth string `json:"dockerAuth"`
+			} `json:"auth"`
+		} `json:"template"`
+	}
+	require.NoError(t, json.Unmarshal(input, &doc))
+	require.Empty(t, doc.SandboxID)
+	require.Equal(t, warmOCIReference, doc.Template.Reference)
+	require.JSONEq(t, `{"auths":{"r.example/team":{"username":"pool-reader","password":"pool-secret"}}}`, doc.Template.Auth.DockerAuth)
+	require.NoDirExists(t, fixture.driver.ociRoot())
+	require.Empty(t, fixture.launcher.started)
+	require.Zero(t, fixture.manager.Snapshot().Bound)
+}
+
+func TestPullOCIImagePropagatesPreparationFailures(t *testing.T) {
+	t.Run("invalid reference or disabled support", func(t *testing.T) {
+		fixture := newDriverFixture(t)
+		capture := installPrewarmCLI(t, "exit 0")
+		require.ErrorIs(t, fixture.driver.PullImage(t.Context(), "oci://r.example/team/template"), ErrInvalidConfig)
+		require.NoFileExists(t, filepath.Join(capture, "args"))
+		t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
+		require.ErrorIs(t, fixture.driver.PullImage(t.Context(), warmOCIReference), ErrInvalidConfig)
+		require.NoFileExists(t, filepath.Join(capture, "args"))
+	})
+	t.Run("missing CLI", func(t *testing.T) {
+		fixture := newDriverFixture(t)
+		installPrewarmCLI(t, "exit 0")
+		t.Setenv("PATH", t.TempDir())
+		err := fixture.driver.PullImage(t.Context(), warmOCIReference)
+		require.ErrorContains(t, err, "prewarm OCI template")
+		require.ErrorContains(t, err, "fsb-vm")
+	})
+	t.Run("nonzero exit", func(t *testing.T) {
+		fixture := newDriverFixture(t)
+		installPrewarmCLI(t, `printf '%s\n' 'Error: resolve OCI template: HTTP 401' "$TEST_PREWARM_DIAGNOSTIC" >&2
+cat "$TEST_PREWARM_CAPTURE/stdin" >&2
+exit 7`)
+		const password = "<pool-secret>\x1f"
+		installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", Username: "pool-reader", Password: password})
+		basic := base64.StdEncoding.EncodeToString([]byte("pool-reader:" + password))
+		quoted := fmt.Sprintf("%q", password)
+		t.Setenv("TEST_PREWARM_DIAGNOSTIC", "Basic "+basic+"\n"+quoted)
+		err := fixture.driver.PullImage(t.Context(), warmOCIReference)
+		require.ErrorContains(t, err, "resolve OCI template")
+		require.ErrorContains(t, err, "401")
+		for _, secret := range []string{"pool-reader", "pool-secret", basic, quoted} {
+			require.NotContains(t, err.Error(), secret)
+		}
+	})
+	t.Run("parent cancellation", func(t *testing.T) {
+		fixture := newDriverFixture(t)
+		capture := installPrewarmCLI(t, "exec sleep 60")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { result <- fixture.driver.PullImage(ctx, warmOCIReference) }()
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(filepath.Join(capture, "stdin"))
+			return err == nil
+		}, 5*time.Second, 10*time.Millisecond)
+		cancel()
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("prewarm did not stop after parent cancellation")
+		}
+	})
+}
+
+func installPrewarmCLI(t *testing.T, action string) string {
+	t.Helper()
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "false")
+	installOCIRegistryConfig(t,
+		registryconfig.Credential{Host: "r.example", Username: "other-reader", Password: "unused-secret"},
+		registryconfig.Credential{Host: "r.example", RepositoryPrefix: "team", Username: "pool-reader", Password: "pool-secret", PlainHTTP: true})
+	capture := t.TempDir()
+	t.Setenv("TEST_PREWARM_CAPTURE", capture)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "fsb-vm"), []byte(`#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$TEST_PREWARM_CAPTURE/args"
+cat > "$TEST_PREWARM_CAPTURE/stdin"
+`+action+"\n"), 0755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return capture
+}
 
 func TestDisabledOCIRejectsCreateResumeAndWarmPull(t *testing.T) {
 	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
@@ -108,7 +229,6 @@ func TestOCIDeliveryNeedsNeitherAgentNorOuterCache(t *testing.T) {
 		return agent, nil
 	}
 	fixture.driver.agentSocket = "/absent-agent.sock"
-	require.NoError(t, fixture.driver.PullImage(context.Background(), image))
 	status, err := fixture.driver.DeliverImage(context.Background(), image)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)

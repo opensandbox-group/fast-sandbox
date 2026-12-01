@@ -335,7 +335,7 @@ func (d *Driver) PullImage(ctx context.Context, image string) error {
 		return err
 	}
 	if strings.HasPrefix(image, ocitemplate.Prefix) {
-		return validateOCIReference(image)
+		return d.prewarmOCI(ctx, image)
 	}
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot

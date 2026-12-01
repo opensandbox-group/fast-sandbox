@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -76,10 +77,54 @@ func readCachedImageManifest(path, reference string) ([]byte, bool) {
 func cacheImageManifest(path, reference string, raw []byte) error {
 	// fetchManifestJSON may have selected a platform manifest from an index.
 	// Never install that child's bytes under its parent's digest.
-	if path == "" || digest.FromBytes(raw).String() != reference {
+	if !isCacheableImageManifest(path, reference, raw) {
 		return nil
 	}
 	return cacheManifestFile(path, raw)
+}
+
+func isCacheableImageManifest(path, reference string, raw []byte) bool {
+	return path != "" && digest.FromBytes(raw).String() == reference
+}
+
+// A nil policy keeps create best-effort. Prewarm tracks the verified entries
+// so a later write or LRU eviction cannot silently leave a partial cache hit.
+type manifestCachePolicy map[string]string
+
+func (cache manifestCachePolicy) record(path, expectedDigest string) {
+	if cache != nil {
+		cache[path] = expectedDigest
+	}
+}
+
+func (cache manifestCachePolicy) verify() error {
+	for path, expected := range cache {
+		if _, ok := readCachedImageManifest(path, expected); !ok {
+			return fmt.Errorf("verify OCI metadata cache: missing or invalid entry %s", path)
+		}
+	}
+	return nil
+}
+
+func (cache manifestCachePolicy) store(path, expectedDigest string, raw []byte, stage string) error {
+	if err := cacheManifestFile(path, raw); err != nil {
+		if cache != nil {
+			return fmt.Errorf("%s: %w", stage, err)
+		}
+		fmt.Fprintf(os.Stderr, "warning: %s: %v\n", stage, err)
+	}
+	cache.record(path, expectedDigest)
+	return nil
+}
+
+func (cache manifestCachePolicy) storeImage(path, reference string, raw []byte, stage string) error {
+	if !isCacheableImageManifest(path, reference, raw) {
+		if cache != nil {
+			return fmt.Errorf("%s: immutable metadata digest mismatch", stage)
+		}
+		return nil
+	}
+	return cache.store(path, reference, raw, stage)
 }
 
 func cacheManifestFile(path string, raw []byte) error {
