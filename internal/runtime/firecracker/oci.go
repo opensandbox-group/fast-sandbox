@@ -207,9 +207,9 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 		return attachment, err
 	}
 	var err error
-	t0 := time.Now()
-	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference)
-	attachDur := time.Since(t0)
+	attachContext, finishAttach := startStage(ctx, "oci.attach")
+	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(attachContext, id, reference)
+	finishAttach(err)
 	if err != nil {
 		return attachment, err
 	}
@@ -218,24 +218,19 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	t0 = time.Now()
+	_, finishMetadata := startStage(ctx, "oci.metadata_read")
 	attachment.metadata, err = readPreparedOCIMetadata(d.ociRoot(), id)
-	metaDur := time.Since(t0)
+	finishMetadata(err)
 	if err != nil {
 		return attachment, err
 	}
 	metadata := attachment.metadata
-	t0 = time.Now()
-	attachment.vmm, err = d.preparedVMM(ctx, id, metadata)
-	vmmDur := time.Since(t0)
+	selectContext, finishSelect := startStage(ctx, "oci.vmm_select")
+	attachment.vmm, err = d.preparedVMM(selectContext, id, metadata)
+	finishSelect(err)
 	if err != nil {
 		return attachment, err
 	}
-	klog.InfoS("firecracker oci prepare timing",
-		"sandboxID", id, "rootfsOnly", metadata.IsRootfsOnly(),
-		"total", time.Since(started).String(), "attachCLI", attachDur.String(),
-		"metadata", metaDur.String(), "vmmSelect", vmmDur.String(),
-	)
 
 	if err := validateOCIResumeOwner(metadata, config); err != nil {
 		return attachment, err
