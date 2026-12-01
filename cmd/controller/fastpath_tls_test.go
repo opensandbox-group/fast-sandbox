@@ -1,8 +1,7 @@
 package main
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,10 +18,12 @@ import (
 
 func TestFastPathTLSReloadsServingCertificate(t *testing.T) {
 	certFile, keyFile := filepath.Join(t.TempDir(), "tls.crt"), filepath.Join(t.TempDir(), "tls.key")
+	now := time.Now()
 	generate := func(serial int64) ([]byte, []byte) {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		// Ed25519 keeps encoded key and signature lengths fixed for same-size rotation.
+		_, key, err := ed25519.GenerateKey(rand.Reader)
 		require.NoError(t, err)
-		template := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "fastpath.test"}, DNSNames: []string{"fastpath.test"}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		template := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "fastpath.test"}, DNSNames: []string{"fastpath.test"}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 		der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
 		require.NoError(t, err)
 		encodedKey, err := x509.MarshalPKCS8PrivateKey(key)
@@ -55,14 +56,7 @@ func TestFastPathTLSReloadsServingCertificate(t *testing.T) {
 	certificate, err := config.GetCertificate(&tls.ClientHelloInfo{})
 	require.NoError(t, err)
 	assertSerial(certificate, 1)
-	// ECDSA signatures can vary in encoded length; match both original file sizes.
-	var replacementCert, replacementKey []byte
-	for range 100 {
-		replacementCert, replacementKey = generate(2)
-		if len(replacementCert) == len(certPEM) && len(replacementKey) == len(keyPEM) {
-			break
-		}
-	}
+	replacementCert, replacementKey := generate(2)
 	require.Len(t, replacementCert, len(certPEM))
 	require.Len(t, replacementKey, len(keyPEM))
 	write(replacementCert, replacementKey)
