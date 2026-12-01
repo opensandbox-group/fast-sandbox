@@ -7,32 +7,32 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
-// ContainerdRuntime 展示现有 containerd 实现直接满足 SandboxRuntime 后的形状。
-// 实际接线时，在现有 containerd 包里改方法签名，复用镜像、OCI spec、snapshotter 和 task 逻辑。
+// ContainerdRuntime sketches how the existing driver will implement SandboxRuntime directly.
+// Update the existing containerd package and reuse its image, OCI spec, snapshotter, and task logic.
 type ContainerdRuntime struct{}
 
 func (r *ContainerdRuntime) EnsureSandbox(context.Context, *fastletapi.EnsureSandboxInput) (*Sandbox, error) {
-	// 按身份核对已有 task。为新尝试领取网络 slot、准备镜像和 Infra，再经所选 shim 启动 task。
+	// Verify task identity. For a new attempt, acquire a slot, prepare the image and Infra, and start via the shim.
 	return nil, ErrNotImplemented
 }
 
 func (r *ContainerdRuntime) InspectSandbox(context.Context, fastletapi.SandboxIdentity) (*Sandbox, error) {
-	// 查询 containerd task，并用归属标签核对完整身份，避免把同 UID 的新尝试返回给旧请求。
+	// Read the containerd task and match its owner labels to the full identity before returning it.
 	return nil, ErrNotImplemented
 }
 
 func (r *ContainerdRuntime) DeleteSandbox(context.Context, fastletapi.SandboxIdentity) error {
-	// 在同一个归属保护范围内完成身份核验、停止 task 和清理旧尝试的资源。
+	// Verify identity, stop the task, and clean up the attempt within the same ownership fence.
 	return ErrNotImplemented
 }
 
 func (r *ContainerdRuntime) ListSandboxes(context.Context) ([]*Sandbox, error) {
-	// 从 containerd namespace 枚举归属当前 Fastlet 的实例；保持只读。
+	// Read the containerd namespace inventory scoped to the current Fastlet.
 	return nil, ErrNotImplemented
 }
 
 func (r *ContainerdRuntime) Recover(context.Context, runtimecontract.ResourceRecoveryOwnerRetirer) ([]*Sandbox, error) {
-	// 以 containerd 库存为依据对账网络 slot，并把恢复后的库存交还 SandboxManager。
+	// Reconcile network slots against containerd inventory and return the reconciled inventory to SandboxManager.
 	return nil, ErrNotImplemented
 }
 

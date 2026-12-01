@@ -2,41 +2,41 @@ package runtime
 
 import "context"
 
-// LocalFileStorage 从固定的只读产物克隆实例可写盘，按 DiskRef 对账和清理。
+// LocalFileStorage clones a writable disk from a pinned read-only artifact and reconciles it by DiskRef.
 type LocalFileStorage struct{}
 
 func (s *LocalFileStorage) Prepare(context.Context, DiskRef, ArtifactRef) (DiskAttachment, error) {
-	// 固定缓存源摘要，优先使用写时复制。仅在确认已存在文件属于同一次尝试时才可复用。
+	// Pin the cached source digest and prefer copy-on-write. Reuse a file only after verifying the attempt owns it.
 	return DiskAttachment{}, ErrNotImplemented
 }
 
 func (s *LocalFileStorage) Recover(context.Context, DiskRef) (DiskAttachment, error) {
-	// 核对磁盘与已提交归属。未知结果不能当成磁盘不存在。
+	// Verify the disk against recorded ownership. Preserve the distinction between unknown and absent.
 	return DiskAttachment{}, ErrNotImplemented
 }
 
 func (s *LocalFileStorage) Release(context.Context, DiskRef) error {
-	// 依据归属删除可写实例文件，保留共享缓存源。
+	// Remove the owned writable instance file and retain the shared cached source.
 	return ErrNotImplemented
 }
 
 var _ InstanceStorage = (*LocalFileStorage)(nil)
 
-// OverlayBDStorage 展示如何把现有挂接流程放在同一个存储边界后面。
+// OverlayBDStorage adapts the existing attachment lifecycle to InstanceStorage.
 type OverlayBDStorage struct{}
 
 func (s *OverlayBDStorage) Prepare(context.Context, DiskRef, ArtifactRef) (DiskAttachment, error) {
-	// 通过现有 fsb-vm 创建实例设备并记录挂接归属。响应丢失时继续对账原设备。
+	// Use fsb-vm to create the instance device and record attachment ownership. Reconcile that device after a lost response.
 	return DiskAttachment{}, ErrNotImplemented
 }
 
 func (s *OverlayBDStorage) Recover(context.Context, DiskRef) (DiskAttachment, error) {
-	// 使用已记录的设备配置和生命周期状态找回附件。未知结果不能作为设备已消失的证据。
+	// Recover the attachment from recorded device configuration and state. Keep an uncertain result distinct from absence.
 	return DiskAttachment{}, ErrNotImplemented
 }
 
 func (s *OverlayBDStorage) Release(context.Context, DiskRef) error {
-	// 在 VMM 完成卸载后，通过现有清理流程撤销实例挂接，再归还可写上层。
+	// After VMM unmount, use the existing cleanup flow to detach the device before releasing the writable upper layer.
 	return ErrNotImplemented
 }
 

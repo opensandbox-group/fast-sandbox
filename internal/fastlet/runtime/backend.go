@@ -7,20 +7,20 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
-// Sandbox 是运行时观察到的实例。迁移时沿用现有数据，避免新旧路径各维护一份状态。
+// Sandbox is an observed runtime instance. It shares the existing representation during migration.
 type Sandbox = runtimecontract.Metadata
 
-// SandboxRuntime 是 SandboxManager 使用的运行时契约。单实例操作以完整运行尝试为准。
+// SandboxRuntime is the SandboxManager contract. Instance operations use the complete attempt identity.
 type SandboxRuntime interface {
 	EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*Sandbox, error)
 	InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*Sandbox, error)
 	DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
 	ListSandboxes(ctx context.Context) ([]*Sandbox, error)
-	// Recover 返回可交给 Fastlet 的库存。归属未确认的实例须保留记录和资源，并带上恢复栅栏。
+	// Recover returns reconciled inventory. It keeps uncertain attempts fenced and retains their records and resources.
 	Recover(ctx context.Context, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) ([]*Sandbox, error)
 }
 
-// Capabilities 关联后端提供的操作。Fastlet 结合节点和配置判断哪些操作可接收，再生成心跳声明。
+// Capabilities collects backend operations. Fastlet uses node and profile eligibility to advertise them in heartbeats.
 type Capabilities struct {
 	Snapshots          runtimecontract.Snapshotter
 	Cache              runtimecontract.ArtifactCache
@@ -30,7 +30,7 @@ type Capabilities struct {
 	ResourceAdmission  runtimecontract.ResourceAdmission
 }
 
-// Backend 是装配完成后交给 SandboxManager 的运行时及其可选操作。
+// Backend carries the configured runtime and optional operations for SandboxManager.
 type Backend struct {
 	Runtime      SandboxRuntime
 	Capabilities Capabilities
