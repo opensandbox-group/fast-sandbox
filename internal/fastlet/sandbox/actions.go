@@ -298,7 +298,7 @@ func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sandboxes[sandboxUID] == expected && expected.Phase == sandboxStateRuntimeFailureCleanup {
-		expected.Phase = sandboxStateRuntimeFailed
+		m.setCommitmentPhaseLocked(expected, sandboxStateRuntimeFailed)
 		m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 		m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 		m.signalReadinessChangedLocked()

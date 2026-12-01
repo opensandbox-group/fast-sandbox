@@ -57,6 +57,7 @@ type SandboxManager struct {
 	resourceProfileHash         string
 	resourceAdmission           *fastletsettings.ResourceAdmissionSettings
 	staticResourceAdmission     bool
+	resourceCommitments         resourceCommitmentLedger
 	resourceEpoch               string
 	resourceRevision            uint64
 	resourceLastUsed            int
@@ -526,7 +527,7 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 			RuntimeInstanceID: identity.RuntimeInstanceID, AssignmentAttempt: identity.AssignmentAttempt,
 			FastletPodUID: identity.FastletPodUID,
 		})
-		delete(m.sandboxes, sandboxID)
+		m.removeSandboxLocked(sandboxID)
 		delete(m.runtimeMessages, sandboxID)
 		delete(m.createDeletePending, sandboxID)
 		m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
@@ -654,7 +655,7 @@ func (m *SandboxManager) cleanupTerminalFailure(sandboxID string, expected *Sand
 	if m.sandboxes[sandboxID] != expected || expected.Phase != sandboxStateRuntimeFailureCleanup {
 		return
 	}
-	expected.Phase = sandboxStateRuntimeFailed
+	m.setCommitmentPhaseLocked(expected, sandboxStateRuntimeFailed)
 	m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 	m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 	m.recordDiagnosticLocked(sandboxID, "info", "runtime", sandboxStateRuntimeFailed, "runtime resources were reclaimed; terminal identity retained for Controller acknowledgement")
