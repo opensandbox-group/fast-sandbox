@@ -64,6 +64,80 @@ The periodic Fastlet heartbeat is not traced on either side, and the per-Sandbox
 
 Kubernetes watches trigger asynchronous reconciliation. A Reconcile creates a new root span rather than pretending to be a synchronous child of the Create RPC. Lifecycle identity fields correlate the traces.
 
+## Propagating traces from callers
+
+External services and SDKs calling Fast-Path gRPC (`CreateSandbox`, `PauseSandbox`, `ResumeSandbox`, `CreateSandboxSnapshot`, and other `FastPathService` RPCs) attach their trace context using **W3C Trace Context** in gRPC request metadata.
+
+### Wire contract
+
+| Key (lowercase in gRPC metadata) | Required | Format / notes |
+|---|---|---|
+| `traceparent` | Yes | `00-<32-hex-trace-id>-<16-hex-parent-span-id>-<2-hex-flags>` (for example, `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`) |
+| `tracestate` | Optional | W3C vendor key-value pairs forwarded across hops |
+
+- Only W3C Trace Context is extracted; B3 (`x-b3-*`), Jaeger (`uber-trace-id`), and W3C `baggage` headers are ignored.
+- Fast Sandbox uses the OpenTelemetry default `ParentBased(AlwaysSample)` sampler. Set the sampled flag to `01` in `traceparent` to record downstream spans; if a caller sends `00` (unsampled), Fast Sandbox honors the parent decision and records no spans for that request.
+- For data-plane HTTP traffic sent through Sandbox Proxy, pass the same `traceparent` / `tracestate` headers as standard HTTP headers.
+
+### Caller integration examples
+
+**Go (`google.golang.org/grpc`)**: configure W3C propagation once at startup and attach the standard `otelgrpc` client handler (or inject `traceparent` into outgoing `metadata.MD` when not using `otelgrpc`):
+
+```go
+otel.SetTextMapPropagator(propagation.TraceContext{})
+
+conn, err := grpc.NewClient(
+    endpoint,
+    grpc.WithTransportCredentials(creds),
+    grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+)
+```
+
+Without `otelgrpc`, inject the active span context into outgoing gRPC metadata before calling the stub:
+
+```go
+carrier := propagation.MapCarrier{}
+propagation.TraceContext{}.Inject(ctx, carrier)
+md := metadata.New(carrier)
+ctx = metadata.NewOutgoingContext(ctx, md)
+resp, err := client.CreateSandboxSnapshot(ctx, req)
+```
+
+**Python (`fast-sandbox` SDK or raw `grpcio`)**: install the `telemetry` extra (`pip install 'fast-sandbox[telemetry]'`) so `Client` methods automatically inject the active OpenTelemetry context into gRPC metadata. For RPCs called directly on `client.stub` (such as `PauseSandbox`, `ResumeSandbox`, or `CreateSandboxSnapshot`), pass the injected metadata explicitly:
+
+```python
+from fast_sandbox.telemetry import grpc_metadata
+
+response = client.stub.CreateSandboxSnapshot(
+    request,
+    metadata=grpc_metadata(),
+)
+```
+
+If you do not use the Python SDK, pass lowercase W3C metadata tuples directly to `grpcio`:
+
+```python
+metadata = (("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),)
+response = stub.CreateSandbox(request, metadata=metadata)
+```
+
+**Manual testing (`grpcurl`)**:
+
+```bash
+grpcurl -plaintext \
+  -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
+  -d '{"request_id":"demo-1","pool_ref":"default","image":"python:3.12"}' \
+  localhost:9090 fastpath.v2.FastPathService/CreateSandbox
+```
+
+### Trace continuity vs. asynchronous correlation
+
+| Operation | Same `trace_id` as caller | Separate correlated trace (query by Identity) |
+|---|---|---|
+| `CreateSandbox` | Fast-Path stages, Fastlet admission/runtime/READY wait, Firecracker/containerd boot, VMM API calls, READY `data_plane.reconcile` while request is open, cold-boot `EnsureSandbox` | Post-return `data_plane.reconcile` retries, Controller Sandbox reconcile |
+| `CreateSandboxSnapshot` | Fast-Path stages, Fastlet `fastlet.snapshot.create`, async `fastlet.snapshot.worker`, Firecracker capture (Full / RootfsOnly), VMM API calls, Native S3 (`runtime-agent` -> `s3.put`) and OCI Registry (`ocitemplate.push.*`) artifact publish | Controller `SandboxSnapshot` observe, fallback trigger, and deletion reconciles (correlate via `fast_sandbox.sandbox_uid` / `fast_sandbox.snapshot_name` / `fast_sandbox.snapshot_id`) |
+| `PauseSandbox` / `ResumeSandbox` | Fast-Path gRPC server span and `fastpath.{pause,resume}.patch_state` | Controller pause FSM (`controller.pause.trigger` -> checkpoint dump & S3/OCI artifact publish -> `persist_checkpoint` -> `release_runtime`) and Controller resume ensure (correlate via `fast_sandbox.sandbox_uid` / `fast_sandbox.checkpoint_id`) |
+
 ## Lifecycle identity
 
 | Span attribute | Log key |
