@@ -144,11 +144,17 @@ func TestPrewarmRootfsConfigAndMovingTag(t *testing.T) {
 	assertPrewarmedDigest(t, configRef, config)
 	beforeTag, beforeConfig := tagRequests.Load(), configFetches.Load()
 	moved.Store(true)
+	secondRef := repository + "@" + secondDesc.Digest.String()
+	createTemplate := templateFile{Template: templateRef{Reference: tag}}
+	require.NoError(t, resolveTemplate(t.Context(), &createTemplate, config))
+	require.Equal(t, secondRef, createTemplate.rootfsRef())
+	require.Greater(t, tagRequests.Load(), beforeTag, "Create must resolve the tag after it moves")
+
+	beforeTag = tagRequests.Load()
 	output, err = invokePrewarm(t, global.manifestCacheDir, tag, config)
 	require.NoError(t, err, output)
 	require.Greater(t, tagRequests.Load(), beforeTag)
 	require.Equal(t, beforeConfig, configFetches.Load(), "unchanged config digest should be reused")
-	secondRef := repository + "@" + secondDesc.Digest.String()
 	assertPrewarmedDigest(t, secondRef, config)
 	template := assertOfflinePrewarmAndCreate(t, ocitemplate.Prefix+secondRef, config, server.Close)
 	require.Empty(t, template.snapfilesRef())
