@@ -57,7 +57,21 @@ func TestSnapshotWorkerJoinsAdmittingRequestTrace(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("snapshot worker did not reach the dump")
 	}
-	requireChildOf(t, spans, "test.runtime.snapshot", caller)
+	require.Eventually(t, func() bool {
+		return len(spans.Named("fastlet.snapshot.worker")) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	create := requireChildOf(t, spans, "fastlet.snapshot.create", caller)
+	worker := spans.Named("fastlet.snapshot.worker")
+	require.Len(t, worker, 1)
+	require.Equal(t, caller.SpanContext().TraceID(), worker[0].SpanContext().TraceID(),
+		"fastlet.snapshot.worker must continue the admitting CreateSnapshot trace")
+	require.Equal(t, create.SpanContext().SpanID(), worker[0].Parent().SpanID(),
+		"fastlet.snapshot.worker must nest under fastlet.snapshot.create")
+	dump := spans.Named("test.runtime.snapshot")
+	require.Len(t, dump, 1)
+	require.Equal(t, caller.SpanContext().TraceID(), dump[0].SpanContext().TraceID())
+	require.Equal(t, worker[0].SpanContext().SpanID(), dump[0].Parent().SpanID(),
+		"runtime snapshot must nest under fastlet.snapshot.worker")
 }
 
 func newTestInfraManager(t *testing.T) *fastletinfra.Manager {

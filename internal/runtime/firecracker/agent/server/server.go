@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/observability"
@@ -117,7 +118,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) { //nolint:gocognit // explicit versioned RPC routing table; refactor tracked separately
 	request, span := observability.StartHTTPServer(request, "runtime-agent")
 	recorder := &statusRecorder{ResponseWriter: writer, status: http.StatusOK}
-	defer func() { observability.End(span, recorder.err()) }()
+	defer func() {
+		span.SetAttributes(attribute.Int("http.response.status_code", recorder.status))
+		observability.End(span, recorder.err())
+	}()
 	writer = recorder
 	if s.Backend == nil {
 		writeError(writer, &Error{Code: agentprotocol.ErrorInternal, Message: "runtime-agent backend is not configured"})

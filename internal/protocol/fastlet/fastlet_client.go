@@ -145,6 +145,7 @@ func (c *FastletClient) InvokeHandler(ctx context.Context, fastletIP string, req
 func (c *FastletClient) CreateSnapshot(ctx context.Context, fastletIP string, req *CreateSnapshotRequest) (*CreateSnapshotResponse, error) {
 	if req != nil {
 		ctx = withFastletIdentity(ctx, req.Identity.Sandbox)
+		ctx = observability.WithIdentity(ctx, observability.Identity{RequestID: req.RequestID})
 	}
 	response, err := postFastletJSON[CreateSnapshotRequest, CreateSnapshotResponse](c, ctx, fastletIP, "/api/v2/fastlet/snapshots/create", req)
 	if err == nil {

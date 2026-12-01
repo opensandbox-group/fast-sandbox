@@ -163,7 +163,7 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 		return "", "", "", fmt.Errorf("attach OCI template: %w: %s", err, output)
 	}
 	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
-		klog.InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
+		klog.V(2).InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
 	}
 	var state struct {
 		Rootfs struct {

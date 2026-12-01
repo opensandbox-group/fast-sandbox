@@ -20,12 +20,14 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -114,7 +116,7 @@ var snapshotMu sync.Mutex
 // set (no index) that only the owning Sandbox resumes from. The VM is always
 // resumed; a failed dump leaves the Sandbox running and discards the staging
 // directory without publishing anything.
-func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (_ *runtimecontract.SnapshotResult, resultErr error) {
 	if input == nil || input.SandboxID == "" || input.SnapshotID == "" {
 		return nil, fmt.Errorf("%w: sandboxId and snapshotId are required", ErrInvalidConfig)
 	}
@@ -122,6 +124,24 @@ func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.Snap
 	if mode != fastletapi.SnapshotModeFull && mode != fastletapi.SnapshotModeRootfsOnly {
 		return nil, fmt.Errorf("%w: unknown snapshot mode", ErrInvalidConfig)
 	}
+	if input.Identity != nil {
+		ctx = observability.WithIdentity(ctx, observability.Identity{
+			Namespace: input.Identity.Namespace, SandboxName: input.Identity.Name,
+			SandboxUID: input.Identity.SandboxUID, FastletPodUID: input.Identity.FastletPodUID,
+			InstanceGeneration: input.Identity.InstanceGeneration, AssignmentAttempt: input.Identity.AssignmentAttempt,
+			RouteGeneration: input.Identity.RouteGeneration,
+		})
+	}
+	kind := input.Kind
+	if kind == "" {
+		kind = fastletapi.SnapshotKindTemplate
+	}
+	ctx, span := observability.Start(ctx, "fastlet.firecracker.snapshot",
+		attribute.String("fast_sandbox.snapshot_id", input.SnapshotID),
+		attribute.String("fast_sandbox.snapshot_mode", string(mode)),
+		attribute.String("fast_sandbox.snapshot_kind", string(kind)),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	if mode == fastletapi.SnapshotModeRootfsOnly {
 		return d.createRootfsSnapshot(ctx, input)
 	}
@@ -172,20 +192,20 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 
 	// Capacity gate BEFORE any pause: a dump that cannot land wastes the
 	// business interruption. Reclaim unused image and checkpoint caches first.
-	if err := d.ensureDumpCapacity(ctx, plan); err != nil {
+	capCtx, finishCap := startStage(ctx, "snapshot.capacity_check")
+	err = d.ensureDumpCapacity(capCtx, plan)
+	finishCap(err)
+	if err != nil {
 		return nil, err
 	}
 
-	dumpErr := d.dumpRunningSandbox(ctx, &plan)
+	dumpCtx, finishDump := startStage(ctx, "snapshot.dump")
+	dumpErr := d.dumpRunningSandbox(dumpCtx, &plan)
+	finishDump(dumpErr)
 	if dumpErr != nil {
 		_ = os.RemoveAll(plan.staging)
 		return nil, dumpErr
 	}
-	klog.InfoS("firecracker sandbox dumped",
-		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID,
-		"pauseWindow", plan.pauseWindow.String(), "spillMove", plan.spillMove.String(),
-		"spilled", plan.spilled, "rootfsClone", plan.rootfsClone.String(), "rootfsCopy", plan.rootfsCopy.String(),
-		"pauseAPI", plan.pauseAPI.String(), "dumpAPI", plan.dumpAPI.String(), "resumeAPI", plan.resumeAPI.String())
 
 	// Both snapshot kinds carry the egress-owned state files (vault,
 	// recorded policy) — the snapshot must be a COMPLETE capture:
@@ -202,28 +222,29 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	//     registration, re-stamped to the clone's fence). The vault record
 	//     rides encrypted at rest; key scoping is the clone-isolation
 	//     boundary.
+	stateCtx, finishStateExport := startStage(ctx, "snapshot.state_export")
+	var stateExportErr error
 	if kind == fastletapi.SnapshotKindCheckpoint {
-		if err := d.stageCheckpointVault(ctx, input.SandboxID, plan.staging); err != nil {
-			_ = os.RemoveAll(plan.staging)
-			return nil, err
+		stateExportErr = d.stageCheckpointVault(stateCtx, input.SandboxID, plan.staging)
+		if stateExportErr == nil {
+			stateExportErr = d.stageCheckpointPolicy(stateCtx, input.SandboxID, plan.staging)
 		}
-		if err := d.stageCheckpointPolicy(ctx, input.SandboxID, plan.staging); err != nil {
-			_ = os.RemoveAll(plan.staging)
-			return nil, err
-		}
-	} else if err := d.stageTemplateState(ctx, input.SandboxID, plan.staging); err != nil {
+	} else {
+		stateExportErr = d.stageTemplateState(stateCtx, input.SandboxID, plan.staging)
+	}
+	finishStateExport(stateExportErr)
+	if stateExportErr != nil {
 		_ = os.RemoveAll(plan.staging)
-		return nil, err
+		return nil, stateExportErr
 	}
 
+	_, finishAssemble := startStage(ctx, "snapshot.manifest_assemble")
 	sizeBytes, err := assembleSnapshotManifest(plan.stateRoot, d.ociRoot(), plan.staging, plan.sandboxDir, kind)
+	finishAssemble(err)
 	if err != nil {
 		_ = os.RemoveAll(plan.staging)
 		return nil, err
 	}
-	klog.InfoS("firecracker checkpoint manifest assembled",
-		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "kind", kind,
-		"sizeBytes", sizeBytes, "staging", plan.staging)
 
 	if ociSnapshot {
 		return d.publishOCISnapshot(ctx, plan, sizeBytes, kind, input.OnPublishing)
@@ -244,7 +265,13 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		input.OnPublishing()
 	}
 	publishStarted := time.Now()
-	outcome, publishErr := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(kind), input.TemplateName, plan.staging)
+	publishCtx, publishSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.publish",
+		attribute.String("fast_sandbox.publish_backend", "native"),
+		attribute.String("fast_sandbox.snapshot_kind", string(kind)),
+		attribute.Int64("fast_sandbox.size_bytes", sizeBytes),
+	)
+	outcome, publishErr := client.PublishImage(publishCtx, "snapshot-"+plan.snapshotID, publishKind(kind), input.TemplateName, plan.staging)
+	observability.End(publishSpan, publishErr)
 	if publishErr != nil {
 		_ = os.RemoveAll(plan.staging)
 		return nil, fmt.Errorf("publish snapshot artifacts: %w", publishErr)
@@ -270,14 +297,18 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 			cacheRef = ""
 		}
 	}
-	if cacheErr := d.commitSnapshotCache(cacheRef, result.ArtifactDigest, plan.staging, true, nil); cacheErr != nil {
+	_, finishCache := startStage(ctx, "snapshot.cache_commit")
+	cacheErr := d.commitSnapshotCache(cacheRef, result.ArtifactDigest, plan.staging, true, nil)
+	finishCache(cacheErr)
+	if cacheErr != nil {
 		klog.ErrorS(cacheErr, "snapshot local cache commit failed; subsequent restores will pull from the store",
 			"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "kind", kind, "reference", cacheRef, "manifestRef", outcome.ManifestRef)
 	}
 	_ = os.RemoveAll(plan.staging)
-	klog.InfoS("firecracker snapshot published",
-		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
-		"manifestRef", outcome.ManifestRef, "sizeBytes", sizeBytes, "publish", time.Since(publishStarted).String())
+	klog.FromContext(ctx).Info("firecracker snapshot published",
+		"snapshotId", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
+		"manifestRef", outcome.ManifestRef, "sizeBytes", sizeBytes,
+		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
 	return result, nil
 }
 
@@ -645,8 +676,7 @@ func stagingFree(stateRoot string) int64 {
 
 // dumpPlan carries one serialized pause/dump/resume execution. spilled
 // reports whether the dump landed on the fast spill area; pauseWindow
-// covers pause→resume (the business-visible interruption), spillMove the
-// post-resume relocation into the publish staging.
+// covers pause→resume (the business-visible interruption).
 type dumpPlan struct {
 	identity      *fastletapi.SandboxIdentity
 	stateRoot     string
@@ -660,13 +690,7 @@ type dumpPlan struct {
 	spillRoot     string
 	spilled       bool
 	pauseWindow   time.Duration
-	spillMove     time.Duration
-	rootfsClone   time.Duration
-	rootfsCopy    time.Duration
 	verifiedFiles map[string]agentpull.VerifiedFile
-	pauseAPI      time.Duration
-	dumpAPI       time.Duration
-	resumeAPI     time.Duration
 }
 
 // jailRoot returns the jail root of the plan's Sandbox (jailer mode only).
@@ -768,9 +792,6 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	// up front, never mid-window.
 	spillDir := d.spillDirFor(plan.snapshotID, state.Config.Limits.Memory)
 	plan.spilled = spillDir != ""
-	klog.InfoS("firecracker sandbox dump starting",
-		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID,
-		"staging", plan.staging, "jailed", plan.jailed, "spilled", plan.spilled)
 
 	// The instance root drive: the state-directory copy in direct mode, the
 	// jail-root copy in jailer mode.
@@ -838,57 +859,61 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	// in-window full copy: it is not atomic and must happen while paused.
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
 	rootfsCloned := false
-	reflinkStarted := time.Now()
 	if !ociRoot {
-		if err := reflinkOnly(rootfs, stagedRootfs); err == nil {
+		_, finishClone := startStage(ctx, "snapshot.rootfs_clone")
+		if reflinkOnly(rootfs, stagedRootfs) == nil {
 			rootfsCloned = true
 		}
+		// Reflink fallback onto in-window copy is expected on filesystems without COW.
+		finishClone(nil)
 	}
-	plan.rootfsClone = time.Since(reflinkStarted)
 
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
 	pauseStarted := time.Now()
-	if err := client.Pause(ctx); err != nil {
+	pauseCtx, pauseSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.pause_window",
+		attribute.Bool("fast_sandbox.spilled", plan.spilled),
+		attribute.Bool("fast_sandbox.jailed", plan.jailed),
+		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
+		attribute.Bool("fast_sandbox.oci_root", ociRoot),
+	)
+	if err := client.Pause(pauseCtx); err != nil {
 		plan.pauseWindow = time.Since(pauseStarted)
+		observability.End(pauseSpan, err)
 		cleanupSpill()
 		return fmt.Errorf("pause microVM: %w", err)
 	}
-	plan.pauseAPI = time.Since(pauseStarted)
-	klog.InfoS("firecracker sandbox paused for dump",
-		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "spilled", plan.spilled,
-		"rootfsCloned", rootfsCloned)
 	dumpErr := func() error {
 		if !rootfsCloned && !ociRoot {
-			copyStarted := time.Now()
-			if err := copyReflinkOrCopy(rootfs, stagedRootfs); err != nil {
-				return fmt.Errorf("copy instance rootfs: %w", err)
+			_, finishCopy := startStage(pauseCtx, "snapshot.rootfs_copy")
+			copyErr := copyReflinkOrCopy(rootfs, stagedRootfs)
+			finishCopy(copyErr)
+			if copyErr != nil {
+				return fmt.Errorf("copy instance rootfs: %w", copyErr)
 			}
-			plan.rootfsCopy = time.Since(copyStarted)
 		}
-		dumpStarted := time.Now()
-		err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
+		err := client.CreateSnapshot(pauseCtx, SnapshotCreateRequest{
 			SnapshotType: "Full",
 			SnapshotPath: vmstateTarget,
 			MemFilePath:  memoryTarget,
 		})
-		plan.dumpAPI = time.Since(dumpStarted)
 		if err != nil {
 			return fmt.Errorf("create Firecracker snapshot: %w", err)
 		}
 		if ociRoot {
-			copyStarted := time.Now()
-			if err := captureOCIUpper(d.ociRoot(), plan.sandboxID, plan.staging); err != nil {
-				return fmt.Errorf("freeze OverlayBD private upper: %w", err)
+			_, finishUpper := startStage(pauseCtx, "snapshot.oci_upper_capture")
+			upperErr := captureOCIUpper(d.ociRoot(), plan.sandboxID, plan.staging)
+			finishUpper(upperErr)
+			if upperErr != nil {
+				return fmt.Errorf("freeze OverlayBD private upper: %w", upperErr)
 			}
-			plan.rootfsCopy = time.Since(copyStarted)
 		}
 		return nil
 	}()
 	// The VM resumes regardless of the dump outcome: the business-visible
 	// pause window closes here.
-	resumeStarted := time.Now()
-	_, resumeErr := resumeVM(ctx, client, plan.bootTimeout)
+	_, resumeErr := resumeVM(pauseCtx, client, plan.bootTimeout)
+	observability.End(pauseSpan, errors.Join(dumpErr, resumeErr))
 	// The pause window is closed: the next VM of this Fastlet may pause while
 	// this dump is moved out of the jail / spill area (its own directory).
 	releasePauseWindow()
@@ -900,16 +925,11 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		}
 		return fmt.Errorf("resume microVM after snapshot: %w", resumeErr)
 	}
-	plan.resumeAPI = time.Since(resumeStarted)
 	plan.pauseWindow = time.Since(pauseStarted)
 	if dumpErr != nil {
 		cleanupSpill()
 		return dumpErr
 	}
-	klog.InfoS("firecracker sandbox resumed after dump",
-		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "pauseWindow", plan.pauseWindow.String(),
-		"rootfsClone", plan.rootfsClone.String(), "rootfsCopy", plan.rootfsCopy.String(),
-		"pauseAPI", plan.pauseAPI.String(), "dumpAPI", plan.dumpAPI.String(), "resumeAPI", plan.resumeAPI.String())
 	if !plan.spilled {
 		if plan.jailed {
 			// Move the chroot-local dump into the staging directory: the
@@ -930,17 +950,18 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	// Spilled: relocate the dump into the publish staging OUTSIDE the pause
 	// window (cross-device tmpfs→StateRoot is a plain copy). The jail's
 	// spill bind persists with the sandbox and is released at its deletion.
-	moveStarted := time.Now()
+	_, finishSpillMove := startStage(ctx, "snapshot.spill_move")
 	for dumped, staged := range map[string]string{
 		jailedDumpVMStateName: vmstateSnapshotName,
 		jailedDumpMemoryName:  memorySnapshotName,
 	} {
 		if err := relocateSpilled(plan, filepath.Join(spillDir, dumped), filepath.Join(plan.staging, staged)); err != nil {
+			finishSpillMove(err)
 			_ = os.RemoveAll(spillDir)
 			return fmt.Errorf("move spilled %s into the staging directory: %w", dumped, err)
 		}
 	}
-	plan.spillMove = time.Since(moveStarted)
+	finishSpillMove(nil)
 	_ = os.RemoveAll(spillDir)
 	return nil
 }

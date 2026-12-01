@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
@@ -187,7 +188,13 @@ func (r *SandboxSnapshotReconciler) resolveTarget(ctx context.Context, snapshot 
 	return &sandbox, nil, nil
 }
 
-func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
+	ctx, span := observability.Start(ctx, "controller.snapshot.trigger",
+		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
+		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
+		attribute.String("fast_sandbox.snapshot_mode", string(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	observed, err := r.Orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
 	if err != nil {
 		return r.handleSnapshotCallError(ctx, snapshot, sandbox, err)
@@ -204,7 +211,13 @@ func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapsh
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil
 }
 
-func (r *SandboxSnapshotReconciler) reconcileObserve(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+func (r *SandboxSnapshotReconciler) reconcileObserve(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
+	ctx, span := observability.Start(ctx, "controller.snapshot.observe",
+		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
+		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
+		attribute.String("fast_sandbox.snapshot_id", snapshot.Status.SnapshotID),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	observed, err := r.Orchestrator.ObserveSnapshot(ctx, snapshot, sandbox)
 	if err != nil {
 		var failure *fastletapi.FastletError
@@ -301,16 +314,23 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 	sandbox, result, resolveErr := r.resolveTarget(ctx, snapshot)
 	if resolveErr == nil && result == nil && sandbox != nil {
 		ctx = enrichSnapshotIdentity(ctx, sandbox)
-		if err := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox); err != nil && !orchestration.IsNotFound(err) {
+		delCtx, delSpan := observability.Start(ctx, "controller.snapshot.delete_local",
+			attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
+			attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
+			attribute.String("fast_sandbox.snapshot_id", snapshot.Status.SnapshotID),
+		)
+		deleteErr := r.Orchestrator.DeleteSnapshot(delCtx, snapshot, sandbox)
+		observability.End(delSpan, deleteErr)
+		if deleteErr != nil && !orchestration.IsNotFound(deleteErr) {
 			var failure *fastletapi.FastletError
-			if errors.As(err, &failure) && failure.Code == fastletapi.ErrorRuntimeUnavailable {
+			if errors.As(deleteErr, &failure) && failure.Code == fastletapi.ErrorRuntimeUnavailable {
 				// The artifacts may still exist but the runtime is down;
 				// proceed so object deletion is not wedged on cleanup.
 				klog.FromContext(ctx).Info("skipping node-side snapshot cleanup: runtime unavailable", "snapshot", snapshot.Name)
-			} else if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
+			} else if errors.Is(deleteErr, orchestration.ErrAssignedFastletUnavailable) {
 				klog.FromContext(ctx).Info("skipping node-side snapshot cleanup: assigned Fastlet unavailable", "snapshot", snapshot.Name)
 			} else {
-				return ctrl.Result{RequeueAfter: SnapshotRetryInterval}, err
+				return ctrl.Result{RequeueAfter: SnapshotRetryInterval}, deleteErr
 			}
 		}
 	} else if resolveErr != nil || result != nil {
@@ -328,10 +348,16 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 
 // Remote cleanup belongs to the controller, not to the source VM's Fastlet:
 // the source and its node may already be gone when the snapshot is deleted.
-func (r *SandboxSnapshotReconciler) deletePublishedOCISnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) error {
+func (r *SandboxSnapshotReconciler) deletePublishedOCISnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (resultErr error) {
 	if !strings.HasPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix) {
 		return nil
 	}
+	ctx, span := observability.Start(ctx, "controller.snapshot.delete_remote",
+		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
+		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
+		attribute.String("fast_sandbox.snapshot_id", snapshot.Status.SnapshotID),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	if err := ocitemplate.ValidateDigestReference(snapshot.Status.ManifestRef, snapshot.Status.ArtifactDigest); err != nil {
 		return err
 	}

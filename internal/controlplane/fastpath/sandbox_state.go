@@ -17,6 +17,7 @@ import (
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
 )
 
 func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSandboxRequest) (*fastpathv2.PauseSandboxResponse, error) {
@@ -35,6 +36,9 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	if sandbox.DeletionTimestamp != nil {
 		return nil, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
+	})
 	// Pause is impossible once the runtime is terminal or tearing down
 	// (Stopping); every other state (including an in-flight create) simply
 	// waits for Ready in the Controller. An effective pause replayed here is
@@ -43,7 +47,9 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	case apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopping:
 		return nil, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q; only a Ready runtime can be paused", sandbox.Status.Runtime.State)
 	}
-	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStatePaused, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	patchCtx, patchSpan := observability.Start(ctx, "fastpath.pause.patch_state")
+	updated, err := s.patchSandboxState(patchCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	observability.End(patchSpan, err)
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +73,9 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	if sandbox.DeletionTimestamp != nil {
 		return nil, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
+	})
 	// The desired state is already Running (a resumed or never-paused
 	// Sandbox): idempotent success. This also covers a replay while the
 	// resume is still converging.
@@ -83,7 +92,9 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
 		return nil, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
 	}
-	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	patchCtx, patchSpan := observability.Start(ctx, "fastpath.resume.patch_state")
+	updated, err := s.patchSandboxState(patchCtx, sandbox, apiv1alpha2.SandboxStateRunning, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	observability.End(patchSpan, err)
 	if err != nil {
 		return nil, err
 	}

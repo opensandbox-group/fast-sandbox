@@ -14,12 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/backendidentity"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/guestcontrol"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
@@ -230,30 +232,13 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) || state.Phase != PhaseRunning || state.BootRecoveryError != "" {
 		return nil, errors.New("snapshot source identity or phase changed")
 	}
-	if err = d.recoverRootfsCapture(ctx, state); err != nil {
-		return nil, err
-	}
-	raw, manifest, source, err := d.readRootfsCaptureManifest(state)
+	qualifyCtx, finishQualify := startStage(ctx, "snapshot.qualify")
+	raw, manifest, source, identity, client, guest, caps, err := d.qualifyAndInspectRootfsSource(qualifyCtx, state)
+	finishQualify(err)
 	if err != nil {
 		return nil, err
 	}
-	identity, err := d.qualifyRootfsSource(ctx, state, manifest)
-	if err != nil {
-		return nil, err
-	}
-	client := d.newClient(state.APIAddress)
 	defer client.Close()
-	version, err := client.Version(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkRootfsCaptureVersion(state.VMM, version); err != nil {
-		return nil, err
-	}
-	guest, caps, err := d.captureGuest(ctx, state, manifest, client)
-	if err != nil {
-		return nil, err
-	}
 	if err := recordRootfsBootMetadata(&manifest, state, caps.HelperVersion); err != nil {
 		return nil, err
 	}
@@ -285,16 +270,20 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	}
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
 	tx := rootfsCapture{Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second}
+	captureCtx, finishCapture := startStage(ctx, "snapshot.capture")
 	if native {
-		err = captureNativeRootfs(ctx, tx, device, plan.staging)
+		err = captureNativeRootfs(captureCtx, tx, device, plan.staging)
 	} else {
-		err = captureRootfsUpper(ctx, tx, device, d.ociRoot(), input.SandboxID, plan.staging)
+		err = captureRootfsUpper(captureCtx, tx, device, d.ociRoot(), input.SandboxID, plan.staging)
 	}
+	finishCapture(err)
 	if err != nil {
 		return nil, err
 	}
 	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
-	publication, err := d.prepareRootfsPublication(ctx, &plan, raw, manifest, native, state.Config.Limits)
+	prepCtx, finishPrep := startStage(ctx, "snapshot.prepare_publication")
+	publication, err := d.prepareRootfsPublication(prepCtx, &plan, raw, manifest, native, state.Config.Limits)
+	finishPrep(err)
 	if err != nil {
 		return nil, err
 	}
@@ -772,6 +761,36 @@ func (d *Driver) reconcileCaptureForDelete(ctx context.Context, state *SandboxSt
 	return d.recoverRootfsCapture(ctx, state)
 }
 
+func (d *Driver) qualifyAndInspectRootfsSource(ctx context.Context, state *SandboxState) ([]byte, artifacts.VMManifest, string, string, *Client, guestcontrol.Client, guestcontrol.Response, error) {
+	if err := d.recoverRootfsCapture(ctx, state); err != nil {
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	raw, manifest, source, err := d.readRootfsCaptureManifest(state)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	identity, err := d.qualifyRootfsSource(ctx, state, manifest)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	client := d.newClient(state.APIAddress)
+	version, err := client.Version(ctx)
+	if err != nil {
+		client.Close()
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	if err := checkRootfsCaptureVersion(state.VMM, version); err != nil {
+		client.Close()
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	guest, caps, err := d.captureGuest(ctx, state, manifest, client)
+	if err != nil {
+		client.Close()
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	return raw, manifest, source, identity, client, guest, caps, nil
+}
+
 func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *runtimecontract.SnapshotInput, size int64) (result *runtimecontract.SnapshotResult, resultErr error) {
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(plan.staging)) }()
 	client, err := d.agentClientOrNil()
@@ -784,11 +803,20 @@ func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *
 	if input.OnPublishing != nil {
 		input.OnPublishing()
 	}
-	out, err := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(fastletapi.SnapshotKindTemplate), input.TemplateName, plan.staging)
+	publishCtx, publishSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.publish",
+		attribute.String("fast_sandbox.publish_backend", "native"),
+		attribute.String("fast_sandbox.snapshot_mode", string(fastletapi.SnapshotModeRootfsOnly)),
+		attribute.Int64("fast_sandbox.size_bytes", size),
+	)
+	out, err := client.PublishImage(publishCtx, "snapshot-"+plan.snapshotID, publishKind(fastletapi.SnapshotKindTemplate), input.TemplateName, plan.staging)
+	observability.End(publishSpan, err)
 	if err != nil {
 		return nil, err
 	}
-	if cacheErr := d.commitSnapshotCache(input.TemplateName, out.ArtifactDigest, plan.staging, false, plan.verifiedFiles); cacheErr != nil {
+	_, finishCache := startStage(ctx, "snapshot.cache_commit")
+	cacheErr := d.commitSnapshotCache(input.TemplateName, out.ArtifactDigest, plan.staging, false, plan.verifiedFiles)
+	finishCache(cacheErr)
+	if cacheErr != nil {
 		klog.ErrorS(cacheErr, "native rootfs local cache commit failed; subsequent creates will pull from the store",
 			"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "templateName", input.TemplateName, "manifestRef", out.ManifestRef)
 	}

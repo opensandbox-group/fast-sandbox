@@ -12,6 +12,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func TestImmediatePauseAdvancesUnprojectedRuntime(t *testing.T) {
@@ -218,5 +219,35 @@ func TestPauseReleaseRecoversAfterAssignmentCleanupWriteFailure(t *testing.T) {
 			require.NotNil(t, f.lastCreateRequest.Sandbox.Restore)
 			require.Equal(t, checkpoint.ManifestRef, f.lastCreateRequest.Sandbox.Restore.ManifestRef)
 		})
+	}
+}
+
+func TestPauseReconcileRecordsStageSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	r, _, f, sb := newControllerHarness(t)
+	current := seedReadyControllerAssignment(t, r, sb, apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1})
+	f.runtimes[string(current.UID)] = "running"
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, r.Update(context.Background(), current))
+
+	for range 4 {
+		_, err := r.Reconcile(context.Background(), requestFor(sb.Name))
+		require.NoError(t, err)
+		if getControllerSandbox(t, r, sb.Name).Status.Runtime.State == apiv1alpha2.RuntimePaused {
+			break
+		}
+	}
+	require.Equal(t, apiv1alpha2.RuntimePaused, getControllerSandbox(t, r, sb.Name).Status.Runtime.State)
+	for _, name := range []string{
+		"controller.pause.trigger",
+		"controller.pause.observe",
+		"controller.pause.persist_checkpoint",
+		"controller.pause.release_runtime",
+	} {
+		recorded := spans.Named(name)
+		require.NotEmpty(t, recorded, "expected %s span during pause convergence", name)
+		cpID, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.checkpoint_id")
+		require.True(t, ok)
+		require.NotEmpty(t, cpID)
 	}
 }

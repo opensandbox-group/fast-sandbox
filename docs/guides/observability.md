@@ -41,9 +41,11 @@ Synchronous chains include:
 
 ```text
 fastctl / Go SDK / Python SDK
-  -> Fast-Path gRPC
+  -> Fast-Path gRPC (CreateSandbox / PauseSandbox / CreateSandboxSnapshot)
   -> Fastlet control API
   -> Firecracker VMM API (per-call CLIENT spans)
+  -> runtime-agent UDS API -> S3 PUT (native artifact publish)
+  -> OCI Registry push (OCI blob/manifest CLIENT spans)
 
 Infra SDK
   -> Sandbox Proxy
@@ -100,6 +102,7 @@ Default service names are:
 | Controller | `fast-sandbox-controller` |
 | All-in-one | `fast-sandbox-all` |
 | Fastlet | `fast-sandbox-fastlet` |
+| Firecracker Runtime Agent | `firecracker-runtime` |
 | Sandbox Proxy | `fast-sandbox-proxy` |
 | Fastlet Proxy | `fast-sandbox-fastlet-proxy` |
 | fastctl | `fastctl` |
@@ -120,8 +123,7 @@ Important metric families cover:
 
 `fast_sandbox_warm_image_pull_total{result}` records actual cache pull results without image, Pool, Pod, or Sandbox labels.
 
-The synchronous Create trace is decomposed without changing the public RPC
-boundary:
+The synchronous Create trace is decomposed without changing the public RPC boundary:
 
 | Process | Bounded stages |
 |---|---|
@@ -132,7 +134,18 @@ boundary:
 | Firecracker | OCI prepare (attach, metadata, VMM selection), network slot acquire, rootfs preparation (kernel pinning, rootfs copy, instance preparation), Infra delivery, provenance, cgroup, launch (process exec, API socket wait), KVM alignment, configure, resume, guest clock sync, state import, and one CLIENT span per VMM API call |
 | containerd | existing-runtime inspect, network acquire, image, spec, container, log, task create, task start |
 
-Stage names and results are safe Prometheus labels. Request, Sandbox, and Fastlet identities remain trace/log fields only. The `fastpath.create.*` Kubernetes write stages (`intent_adopt`, `assignment_cas`, `rollback`), the Firecracker sub-stages, and the VMM API calls are trace-only; the latency histograms keep the bounded stage set below. Each component additionally logs one summary line per Create with the big stages only (Fast-Path: `prep` and `runtime`; Fastlet: `admission`, `runtime`, and `readyWait`; Firecracker: `acquire`, `rootfs`, `infra`, `launch`, `configure`, and `boot`); the sub-stage breakdown lives in the span tree.
+Pause and snapshot traces follow the same trace-only decomposition without adding high-cardinality Prometheus labels:
+
+| Process | Traced stages |
+|---|---|
+| Fast-Path | `fastpath.pause.patch_state`, `fastpath.resume.patch_state`, `fastpath.snapshot.{live_check,reentrancy_check,intent_create,intent_adopt,fastlet_trigger,status_patch}` |
+| Controller | `controller.pause.{trigger,observe,persist_checkpoint,release_runtime,retry}`, `controller.snapshot.{trigger,observe,delete_remote,delete_local}` |
+| Fastlet | `fastlet.snapshot.create`, `fastlet.snapshot.worker` (continuing the admitting request trace), `fastlet.snapshot.delete` |
+| Firecracker | `fastlet.firecracker.snapshot` with Full stages (`capacity_check`, `reclaim_blobs`, `dump`, `rootfs_clone`, `pause_window`, `rootfs_copy`, `oci_upper_capture`, `spill_move`, `state_export`, `manifest_assemble`), RootfsOnly stages (`qualify`, `capture`, `verify_lease`, `guest_freeze`, `flush`, `cut`, `recover`, `guest_thaw`, `prepare_publication`), and publication (`publish`, `oci_pack`, `oci_push`, `cache_commit`) plus per-call `firecracker.api` CLIENT spans |
+| Artifact push (native) | `runtime-agent /v1/images/publish` (CLIENT -> SERVER), `runtime-agent.publish`, per-file `runtime-agent.publish.file`, `runtime-agent.publish.index`, and per-attempt `s3.put` CLIENT spans |
+| Artifact push (OCI) | `ocitemplate.push`, per-image `ocitemplate.push.image`, per-blob `ocitemplate.push.blob` / `ocitemplate.inherit_blob` CLIENT spans, and `ocitemplate.push.manifest` CLIENT spans |
+
+Stage names and results are safe Prometheus labels. Request, Sandbox, and Fastlet identities remain trace/log fields only. The `fastpath.create.*` Kubernetes write stages (`intent_adopt`, `assignment_cas`, `rollback`), the Firecracker sub-stages, and the VMM API calls are trace-only; the latency histograms keep the bounded stage set below. Each component additionally logs one summary line per Create with the big stages only (Fast-Path: `prep` and `runtime`; Fastlet: `admission`, `runtime`, and `readyWait`; Firecracker: `acquire`, `rootfs`, `infra`, `launch`, `configure`, and `boot`), and one completion summary line per Snapshot/Publish (`pauseWindow` and `publish` on Firecracker, `elapsed` on runtime-agent); the sub-stage breakdown lives in the span tree.
 
 See [Performance](performance.md) for the complete latency boundary and benchmark contract.
 

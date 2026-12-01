@@ -81,7 +81,9 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	boundary, verifyErr := t.Lease.Verify(ctx)
+	verifyCtx, finishVerify := startStage(ctx, "snapshot.verify_lease")
+	boundary, verifyErr := t.Lease.Verify(verifyCtx)
+	finishVerify(verifyErr)
 	if verifyErr != nil {
 		return fmt.Errorf("qualify rootfs capture: %w", verifyErr)
 	}
@@ -97,7 +99,8 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 		return err
 	}
 	freezeAttempted = true
-	response, freezeErr := t.Guest.FreezeAndWait(ctx, t.Request)
+	freezeCtx, finishFreeze := startStage(ctx, "snapshot.guest_freeze")
+	response, freezeErr := t.Guest.FreezeAndWait(freezeCtx, t.Request)
 	err = freezeErr
 	if err == nil {
 		err = t.checkGuestResponse(response, true)
@@ -105,6 +108,7 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 			sourceUncertain = true
 		}
 	}
+	finishFreeze(err)
 	if err != nil {
 		return fmt.Errorf("freeze rootfs source: %w", err)
 	}
@@ -131,7 +135,10 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = t.record(captureFlushing); err != nil {
 		return err
 	}
-	if err = t.Flush(); err != nil {
+	_, finishFlush := startStage(ctx, "snapshot.flush")
+	err = t.Flush()
+	finishFlush(err)
+	if err != nil {
 		return fmt.Errorf("flush rootfs source: %w", err)
 	}
 	if err = ctx.Err(); err != nil {
@@ -140,7 +147,10 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = t.record(captureCutting); err != nil {
 		return err
 	}
-	if err = t.Cut(); err != nil {
+	_, finishCut := startStage(ctx, "snapshot.cut")
+	err = t.Cut()
+	finishCut(err)
+	if err != nil {
 		return fmt.Errorf("capture rootfs upper: %w", err)
 	}
 	return ctx.Err()
@@ -188,10 +198,11 @@ func (t rootfsCapture) quarantine(cause error) error {
 
 func (t rootfsCapture) recoverSource(ctx context.Context, freezeAttempted, pauseAttempted, sourceUncertain bool, err error) error {
 	// Cleanup does not inherit a canceled request; Resume can begin only after synchronous capture work has actually returned.
+	recoverCtx, finishRecover := startStage(context.WithoutCancel(ctx), "snapshot.recover")
 	var recoveryErr error
 	progressErr := t.record(captureRecovering)
 	if pauseAttempted {
-		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.RecoveryTimeout)
+		recovery, cancel := context.WithTimeout(recoverCtx, t.RecoveryTimeout)
 		recoveryErr = t.VM.Resume(recovery)
 		cancel()
 		if recoveryErr != nil {
@@ -199,18 +210,21 @@ func (t rootfsCapture) recoverSource(ctx context.Context, freezeAttempted, pause
 		}
 	}
 	if freezeAttempted && recoveryErr == nil {
-		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.RecoveryTimeout)
+		thawCtx, finishThaw := startStage(recoverCtx, "snapshot.guest_thaw")
+		recovery, cancel := context.WithTimeout(thawCtx, t.RecoveryTimeout)
 		response, thawErr := t.Guest.ThawAndWait(recovery, t.Request)
 		recoveryErr = thawErr
 		if recoveryErr == nil {
 			recoveryErr = t.checkGuestResponse(response, false)
 		}
 		cancel()
+		finishThaw(recoveryErr)
 		if recoveryErr != nil {
 			recoveryErr = fmt.Errorf("thaw rootfs source: %w", recoveryErr)
 		}
 	}
 	recoveryErr = errors.Join(recoveryErr, progressErr)
+	finishRecover(recoveryErr)
 	if recoveryErr == nil && !sourceUncertain {
 		recoveryErr = t.record(captureRecovered)
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
+	"go.opentelemetry.io/otel/attribute"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
@@ -22,6 +23,8 @@ import (
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/errcode"
 	"oras.land/oras-go/v2/registry/remote/retry"
+
+	"fast-sandbox/internal/observability"
 )
 
 const Prefix = "oci://"
@@ -240,7 +243,7 @@ func Push(ctx context.Context, dir, destination string, metadata []byte, credent
 }
 
 // PushForCache also returns the published immutable metadata for local cache population.
-func PushForCache(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, options ...RepositoryOption) (*PublishedCheckpoint, error) {
+func PushForCache(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, options ...RepositoryOption) (_ *PublishedCheckpoint, resultErr error) {
 	repo, ref, err := Repository(destination, credentials, options...)
 	if err != nil {
 		return nil, err
@@ -248,6 +251,11 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	if strings.HasPrefix(ref.Reference, "sha256:") {
 		return nil, fmt.Errorf("publish destination must have a tag")
 	}
+	ctx, span := observability.Start(ctx, "ocitemplate.push",
+		attribute.String("fast_sandbox.oci_registry", ref.Registry),
+		attribute.String("fast_sandbox.oci_repository", ref.Repository),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	var index struct {
 		Images []localImage `json:"images"`
 	}
@@ -262,6 +270,7 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	if len(index.Images) != 1 && len(index.Images) != 2 {
 		return nil, fmt.Errorf("expected a RootfsOnly image or a template pair")
 	}
+	span.SetAttributes(attribute.Int("fast_sandbox.oci_image_count", len(index.Images)))
 	// Incremental exports carry descriptors for inherited remote layers, not
 	// local copies. Keep those blobs reachable from the checkpoint repository.
 	sources := map[string]string{}
@@ -346,9 +355,17 @@ func ValidateDigestReference(reference, sum string) error {
 // inheritBlob avoids downloading the parent's rootfs to local checkpoint
 // staging. Already present blobs need no transfer; registry mounts avoid the
 // first cross-repository transfer when supported. ORAS streams on mount fallback.
-func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source string, credentials CredentialFunc) error {
+func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source string, credentials CredentialFunc) (resultErr error) {
+	ctx, span := observability.StartClient(ctx, "ocitemplate.inherit_blob",
+		attribute.Int64("fast_sandbox.size_bytes", desc.Size),
+		attribute.String("fast_sandbox.oci_blob_digest", desc.Digest.String()),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	exists, err := destination.Blobs().Exists(ctx, desc)
 	if err != nil || exists {
+		if exists {
+			span.SetAttributes(attribute.String("fast_sandbox.oci_inherit_action", "exists"))
+		}
 		return err
 	}
 	from, parsed, err := Repository(source+"@"+desc.Digest.String(), credentials, WithPlainHTTP(destination.PlainHTTP))
@@ -359,6 +376,7 @@ func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.D
 	if parsed.Registry == destination.Reference.Registry {
 		err = destination.Mount(ctx, desc, parsed.Repository, getContent)
 		if err == nil {
+			span.SetAttributes(attribute.String("fast_sandbox.oci_inherit_action", "mounted"))
 			return nil
 		}
 		// A destination writer may lack source-read permission. Some registries
@@ -369,6 +387,7 @@ func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.D
 			return err
 		}
 	}
+	span.SetAttributes(attribute.String("fast_sandbox.oci_inherit_action", "streamed"))
 	stream, err := getContent()
 	if err != nil {
 		return err
@@ -383,10 +402,24 @@ type localImage struct {
 	Digest string `json:"manifest_digest"`
 }
 
-func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag string, image localImage, sources map[string]string, credentials CredentialFunc, annotations map[string]string) ([]byte, string, error) {
+func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag string, image localImage, sources map[string]string, credentials CredentialFunc, annotations map[string]string) (_ []byte, _ string, resultErr error) {
 	if filepath.Base(image.File) != image.File {
 		return nil, "", fmt.Errorf("invalid manifest file")
 	}
+	suffix := ""
+	role := ""
+	switch {
+	case strings.HasSuffix(image.Name, "_rootfs"):
+		suffix, role = "_rootfs", "rootfs"
+	case strings.HasSuffix(image.Name, "_snapfiles"):
+		suffix, role = "_snapfiles", "snapfiles"
+	default:
+		return nil, "", fmt.Errorf("unknown pair image %q", image.Name)
+	}
+	ctx, span := observability.Start(ctx, "ocitemplate.push.image",
+		attribute.String("fast_sandbox.oci_image_role", role),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest", image.File))
 	if err != nil {
 		return nil, "", err
@@ -398,6 +431,7 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 	if err = json.Unmarshal(raw, &manifest); err != nil {
 		return nil, "", err
 	}
+	span.SetAttributes(attribute.Int("fast_sandbox.oci_layer_count", len(manifest.Layers)))
 	if len(annotations) != 0 {
 		if manifest.Annotations == nil {
 			manifest.Annotations = make(map[string]string)
@@ -422,14 +456,6 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 		}
 	}
 
-	suffix := ""
-	if strings.HasSuffix(image.Name, "_rootfs") {
-		suffix = "_rootfs"
-	} else if strings.HasSuffix(image.Name, "_snapfiles") {
-		suffix = "_snapfiles"
-	} else {
-		return nil, "", fmt.Errorf("unknown pair image %q", image.Name)
-	}
 	desc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, raw)
 	if err = pushImmutableManifest(ctx, repo, tag+suffix, desc, raw); err != nil {
 		return nil, "", err
@@ -438,15 +464,22 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 	return raw, immutable, nil
 }
 
-func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, sources map[string]string, credentials CredentialFunc) error {
+func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, sources map[string]string, credentials CredentialFunc) (resultErr error) {
 	if desc.Digest.Algorithm() != digest.SHA256 {
 		return fmt.Errorf("unsupported blob digest")
 	}
 	if err := desc.Digest.Validate(); err != nil {
 		return err
 	}
+	ctx, span := observability.StartClient(ctx, "ocitemplate.push.blob",
+		attribute.String("fast_sandbox.oci_media_type", desc.MediaType),
+		attribute.Int64("fast_sandbox.size_bytes", desc.Size),
+		attribute.String("fast_sandbox.oci_blob_digest", desc.Digest.String()),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	file, e := os.Open(filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded()))
 	if os.IsNotExist(e) && sources[desc.Digest.String()] != "" {
+		span.SetAttributes(attribute.String("fast_sandbox.oci_blob_action", "inherited"))
 		if e = inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], credentials); e != nil {
 			return e
 		}
@@ -465,8 +498,13 @@ func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, des
 	if e == nil {
 		var exists bool
 		exists, e = repo.Blobs().Exists(ctx, desc)
-		if e == nil && !exists {
-			e = repo.Blobs().Push(ctx, desc, file)
+		if e == nil {
+			if exists {
+				span.SetAttributes(attribute.String("fast_sandbox.oci_blob_action", "exists"))
+			} else {
+				span.SetAttributes(attribute.String("fast_sandbox.oci_blob_action", "pushed"))
+				e = repo.Blobs().Push(ctx, desc, file)
+			}
 		}
 	}
 	file.Close()

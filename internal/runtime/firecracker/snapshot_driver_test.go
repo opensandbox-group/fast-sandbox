@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
@@ -1195,4 +1197,56 @@ touch "$TEST_PACK_STAGING/cleaned"
 			})
 		}
 	}
+}
+
+func TestCreateSnapshotRecordsStageAndPublishSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	fixture, _ := newSnapshotFixture(t)
+	// Seed a masked CPU template so manifest validation succeeds on darwin hosts where HostCPUIdentity is empty.
+	manifestPath := cachedManifestPath(fixture.stateRoot, fixture.sandboxSpec.Desired.Image)
+	raw, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	doc["compatibility"].(map[string]any)["cpuTemplate"] = "T2"
+	updated, err := json.Marshal(doc)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, updated, 0o600))
+	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
+
+	ctx, caller := observability.Start(t.Context(), "fastlet.snapshot.worker")
+	_, err = fixture.driver.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID: sandboxID, SnapshotID: "snap-trace", TemplateName: "app-v2",
+		Identity: &fixture.sandboxSpec.Identity,
+	})
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	root := spans.Named("fastlet.firecracker.snapshot")
+	require.Len(t, root, 1)
+	require.Equal(t, traceID, root[0].SpanContext().TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), root[0].Parent().SpanID())
+
+	for _, name := range []string{
+		"fastlet.firecracker.snapshot.capacity_check",
+		"fastlet.firecracker.snapshot.dump",
+		"fastlet.firecracker.snapshot.pause_window",
+		"fastlet.firecracker.snapshot.state_export",
+		"fastlet.firecracker.snapshot.manifest_assemble",
+		"fastlet.firecracker.snapshot.publish",
+		"fastlet.firecracker.snapshot.cache_commit",
+		"firecracker.api PATCH /vm",
+		"firecracker.api PUT /snapshot/create",
+	} {
+		recorded := spans.Named(name)
+		require.NotEmpty(t, recorded, "expected %s span", name)
+		for _, span := range recorded {
+			require.Equal(t, traceID, span.SpanContext().TraceID(), "%s must stay on snapshot trace", name)
+		}
+	}
+	publish := spans.Named("fastlet.firecracker.snapshot.publish")[0]
+	backend, ok := observabilitytest.Attribute(publish, "fast_sandbox.publish_backend")
+	require.True(t, ok)
+	require.Equal(t, "native", backend)
 }

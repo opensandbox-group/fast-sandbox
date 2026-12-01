@@ -18,9 +18,13 @@ import (
 	specs "github.com/opencontainers/image-spec/specs-go"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote/retry"
+
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func TestSingleImageRootfsPublishAndResolve(t *testing.T) {
@@ -381,4 +385,51 @@ func resolveTestPair(t *testing.T, ctx context.Context, reference string, creden
 		return nil, err
 	}
 	return ResolveFrom(ctx, ref, repo)
+}
+
+func TestPushForCacheRecordsOCIArtifactPushSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	server := httptest.NewTLSServer(registrytest.New())
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	destination := strings.TrimPrefix(server.URL, "https://") + "/ns/pair:trace-push"
+	ctx, caller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.oci_push")
+	_, err := PushForCache(ctx, localPairFixture(t), destination, []byte("{}"), nil)
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	push := spans.Named("ocitemplate.push")
+	require.Len(t, push, 1)
+	require.Equal(t, traceID, push[0].SpanContext().TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), push[0].Parent().SpanID())
+
+	images := spans.Named("ocitemplate.push.image")
+	require.Len(t, images, 2)
+	roles := make(map[string]bool, 2)
+	for _, span := range images {
+		require.Equal(t, traceID, span.SpanContext().TraceID())
+		require.Equal(t, push[0].SpanContext().SpanID(), span.Parent().SpanID())
+		role, ok := observabilitytest.Attribute(span, "fast_sandbox.oci_image_role")
+		require.True(t, ok)
+		roles[role] = true
+	}
+	require.True(t, roles["rootfs"] && roles["snapfiles"])
+
+	blobs := spans.Named("ocitemplate.push.blob")
+	require.NotEmpty(t, blobs)
+	for _, span := range blobs {
+		require.Equal(t, oteltrace.SpanKindClient, span.SpanKind())
+		require.Equal(t, traceID, span.SpanContext().TraceID())
+	}
+
+	manifests := spans.Named("ocitemplate.push.manifest")
+	require.Len(t, manifests, 2)
+	for _, span := range manifests {
+		require.Equal(t, oteltrace.SpanKindClient, span.SpanKind())
+		require.Equal(t, traceID, span.SpanContext().TraceID())
+	}
 }

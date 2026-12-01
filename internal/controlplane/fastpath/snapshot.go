@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -168,7 +169,9 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 		// completion=READY can be serving while the reconciler has not
 		// written Ready yet. Confirm against the assigned fastlet (the
 		// authoritative runtime observation) before rejecting.
-		live, _, _, inspectErr := s.inspectAssignedSandbox(ctx, sandbox)
+		checkCtx, checkSpan := observability.Start(ctx, "fastpath.snapshot.live_check")
+		live, _, _, inspectErr := s.inspectAssignedSandbox(checkCtx, sandbox)
+		observability.End(checkSpan, inspectErr)
 		if inspectErr != nil || live == nil || live.Runtime == nil || live.Runtime.State != fastpathv2.RuntimeState_RUNTIME_STATE_READY {
 			return nil, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q; snapshot requires a Ready Sandbox", sandbox.Status.Runtime.State)
 		}
@@ -177,7 +180,10 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "hash snapshot request: %v", err)
 	}
-	if err := s.checkSnapshotReentrancy(ctx, sandbox, request.TemplateName, snapshotSelfKey(sandbox.Namespace, request.RequestId)); err != nil {
+	reentrancyCtx, reentrancySpan := observability.Start(ctx, "fastpath.snapshot.reentrancy_check")
+	err = s.checkSnapshotReentrancy(reentrancyCtx, sandbox, request.TemplateName, snapshotSelfKey(sandbox.Namespace, request.RequestId))
+	observability.End(reentrancySpan, err)
+	if err != nil {
 		return nil, err
 	}
 	snapshot := snapshotFromCreateRequest(request, sandbox, specHash)
@@ -239,7 +245,9 @@ func snapshotSelfKey(namespace, name string) string { return namespace + "/" + n
 // AlreadyExists with the same request-id and spec hash replays the persisted
 // object, anything else is a conflict.
 func (s *Server) acceptSnapshotIntent(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (*apiv1alpha2.SandboxSnapshot, error) {
-	createErr := s.K8sClient.Create(ctx, snapshot)
+	createCtx, createSpan := observability.Start(ctx, "fastpath.snapshot.intent_create")
+	createErr := s.K8sClient.Create(createCtx, snapshot)
+	observability.End(createSpan, createErr)
 	if createErr == nil {
 		// A durable intent write: operators must be able to see that a
 		// snapshot object now exists even if the trigger later fails.
@@ -248,14 +256,19 @@ func (s *Server) acceptSnapshotIntent(ctx context.Context, snapshot *apiv1alpha2
 	} else if !apierrors.IsAlreadyExists(createErr) {
 		return nil, grpcKubernetesError(createErr)
 	}
+	adoptCtx, adoptSpan := observability.Start(ctx, "fastpath.snapshot.intent_adopt")
+	var adoptErr error
+	defer func() { observability.End(adoptSpan, adoptErr) }()
 	var existing apiv1alpha2.SandboxSnapshot
-	getErr := s.K8sClient.Get(ctx, client.ObjectKeyFromObject(snapshot), &existing)
+	getErr := s.K8sClient.Get(adoptCtx, client.ObjectKeyFromObject(snapshot), &existing)
 	if getErr != nil {
-		return nil, grpcKubernetesError(errors.Join(createErr, getErr))
+		adoptErr = grpcKubernetesError(errors.Join(createErr, getErr))
+		return nil, adoptErr
 	}
 	if existing.Annotations[assignment.AnnotationRequestID] != snapshot.Annotations[assignment.AnnotationRequestID] ||
 		existing.Annotations[assignment.AnnotationCreateSpecHash] != snapshot.Annotations[assignment.AnnotationCreateSpecHash] {
-		return nil, status.Errorf(codes.AlreadyExists, "SandboxSnapshot name %q belongs to another snapshot intent", snapshot.Name)
+		adoptErr = status.Errorf(codes.AlreadyExists, "SandboxSnapshot name %q belongs to another snapshot intent", snapshot.Name)
+		return nil, adoptErr
 	}
 	return existing.DeepCopy(), nil
 }
@@ -277,7 +290,13 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 		// terminated snapshot.
 		return response, nil
 	}
-	observed, callErr := orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
+	triggerCtx, triggerSpan := observability.Start(ctx, "fastpath.snapshot.fastlet_trigger",
+		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
+		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
+		attribute.String("fast_sandbox.snapshot_mode", string(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))),
+	)
+	observed, callErr := orchestrator.CreateSnapshot(triggerCtx, snapshot, sandbox)
+	observability.End(triggerSpan, callErr)
 	// A missing envelope only means the Sandbox has no durable placement
 	// right now: the trigger failed transitively, and the response still
 	// reports a meaningful Pending instead of an unspecified phase.
@@ -285,7 +304,8 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 	if envelopeErr != nil {
 		klog.FromContext(ctx).Error(envelopeErr, "Failed to read effective assignment while projecting snapshot trigger status", "sandbox", sandbox.Name)
 	}
-	updated, patchErr := s.patchSnapshotStatus(ctx, client.ObjectKeyFromObject(snapshot), func(status *apiv1alpha2.SandboxSnapshotStatus) {
+	patchCtx, patchSpan := observability.Start(ctx, "fastpath.snapshot.status_patch")
+	updated, patchErr := s.patchSnapshotStatus(patchCtx, client.ObjectKeyFromObject(snapshot), func(status *apiv1alpha2.SandboxSnapshotStatus) {
 		if envelope != nil {
 			status.FastletName = envelope.FastletName
 			status.FastletPodUID = types.UID(envelope.FastletPodUID)
@@ -306,6 +326,7 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 			status.Message = "SandboxSnapshot intent is persisted and will be triggered by the Controller"
 		}
 	})
+	observability.End(patchSpan, patchErr)
 	if patchErr != nil {
 		klog.FromContext(ctx).Error(patchErr, "Patch initial SandboxSnapshot status", "snapshot", snapshot.Name)
 	} else {

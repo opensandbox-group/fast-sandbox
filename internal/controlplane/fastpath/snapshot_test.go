@@ -20,6 +20,8 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -599,4 +601,51 @@ func TestGetAndDeleteSandboxSnapshot(t *testing.T) {
 		Snapshot: &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Name: "snap-a", Namespace: "default"}},
 	})
 	require.NoError(t, err, "delete is idempotent")
+}
+
+func TestCreateSandboxSnapshotAndPauseRecordStageSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	server, _, _ := newSnapshotServer(t)
+
+	snapCtx, snapRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
+	_, err := server.CreateSandboxSnapshot(snapCtx, snapshotCreateRequest("snap-trace", "app-v2"))
+	snapRPC.End()
+	require.NoError(t, err)
+
+	for _, stage := range []string{
+		"fastpath.snapshot.reentrancy_check",
+		"fastpath.snapshot.intent_create",
+		"fastpath.snapshot.fastlet_trigger",
+		"fastpath.snapshot.status_patch",
+	} {
+		recorded := spans.Named(stage)
+		require.Len(t, recorded, 1, "expected one %s span", stage)
+		require.Equal(t, snapRPC.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
+		require.Equal(t, snapRPC.SpanContext().SpanID(), recorded[0].Parent().SpanID())
+	}
+
+	// Idempotent replay takes the intent_adopt path.
+	replayCtx, replayRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
+	_, err = server.CreateSandboxSnapshot(replayCtx, snapshotCreateRequest("snap-trace", "app-v2"))
+	replayRPC.End()
+	require.NoError(t, err)
+	adopted := spans.Named("fastpath.snapshot.intent_adopt")
+	require.Len(t, adopted, 1)
+	require.Equal(t, replayRPC.SpanContext().TraceID(), adopted[0].SpanContext().TraceID())
+
+	// PauseSandbox attaches lifecycle identity and spans the state CAS patch.
+	pauseCtx, pauseRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/PauseSandbox")
+	_, err = server.PauseSandbox(pauseCtx, &fastpathv2.PauseSandboxRequest{
+		RequestId: "pause-trace",
+		Sandbox:   &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Name: "sandbox-b", Namespace: "default"}},
+	})
+	pauseRPC.End()
+	require.NoError(t, err)
+	patched := spans.Named("fastpath.pause.patch_state")
+	require.Len(t, patched, 1)
+	require.Equal(t, pauseRPC.SpanContext().TraceID(), patched[0].SpanContext().TraceID())
+	require.Equal(t, pauseRPC.SpanContext().SpanID(), patched[0].Parent().SpanID())
+	uidAttr, ok := observabilitytest.Attribute(patched[0], "fast_sandbox.sandbox_uid")
+	require.True(t, ok)
+	require.Equal(t, "sandbox-uid-b", uidAttr)
 }

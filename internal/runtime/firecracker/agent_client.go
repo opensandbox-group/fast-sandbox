@@ -198,7 +198,7 @@ func (c *agentHTTPClient) identity(requestID string) agentprotocol.Identity {
 // config, transport failures -> errAgentUnreachable.
 func (c *agentHTTPClient) doJSON(ctx context.Context, path string, input, output any) (err error) {
 	ctx, span := observability.StartClient(ctx, "runtime-agent "+path)
-	defer observability.End(span, err)
+	defer func() { observability.End(span, err) }()
 	payload, err := json.Marshal(input)
 	if err != nil {
 		return err

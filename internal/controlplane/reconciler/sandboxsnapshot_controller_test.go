@@ -28,6 +28,7 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
@@ -709,4 +710,23 @@ func TestSnapshotObservePinnedAcrossReassignment(t *testing.T) {
 	require.Equal(t, "runtime-a", lastIdentity.Sandbox.RuntimeInstanceID)
 	require.Equal(t, "pod-a", lastIdentity.Sandbox.FastletPodUID)
 	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
+}
+
+func TestSnapshotReconcileRecordsStageSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	harness, _ := newSnapshotReconcilerHarness(t)
+
+	// Reconcile 1: finalizer, Reconcile 2: trigger, Reconcile 3: observe -> Succeeded.
+	for range 3 {
+		_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-a"))
+		require.NoError(t, err)
+	}
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
+	for _, name := range []string{"controller.snapshot.trigger", "controller.snapshot.observe"} {
+		recorded := spans.Named(name)
+		require.Len(t, recorded, 1, "expected one %s span", name)
+		snapName, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.snapshot_name")
+		require.True(t, ok)
+		require.Equal(t, "snap-a", snapName)
+	}
 }
