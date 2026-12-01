@@ -109,7 +109,7 @@ func snapshotFailure(disposition fastletapi.CreateDisposition, failure *fastleta
 // run in a worker and are observed via InspectSnapshot. Re-delivery of the
 // same snapshot UID is deduplicated (EXISTING); a different snapshot for a
 // Sandbox with a non-terminal task is rejected (no reentrancy).
-func (m *SandboxManager) CreateSnapshot(_ context.Context, req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
 	if failure := m.validateSnapshotRequest(req); failure != nil {
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, failure)
 	}
@@ -212,7 +212,7 @@ func (m *SandboxManager) CreateSnapshot(_ context.Context, req *fastletapi.Creat
 	m.mu.Unlock()
 
 	m.recordDiagnostic(sandboxUID, "info", "snapshot", "pending", "snapshot task admitted; worker starting")
-	go m.runSnapshotWorker(snapshotter, task)
+	go m.runSnapshotWorker(ctx, snapshotter, task)
 	return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionCreated, Snapshot: &status}, nil
 }
 
@@ -258,15 +258,11 @@ func sameSnapshotSandboxClaim(existing, requested fastletapi.SandboxIdentity) bo
 // runSnapshotWorker executes the one-shot dump+publish. The Sandbox must be
 // running when the dump starts; if it vanished (deleted or reassigned) the
 // task aborts without publishing.
-func (m *SandboxManager) runSnapshotWorker(snapshotter RuntimeSnapshotter, task *snapshotTask) {
+func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter RuntimeSnapshotter, task *snapshotTask) {
 	sandboxUID := task.identity.Sandbox.SandboxUID
-	ctx, cancel := context.WithTimeout(context.Background(), snapshotWorkerTimeout)
+	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), snapshotWorkerTimeout)
 	defer cancel()
-	ctx = observability.WithIdentity(ctx, observability.Identity{
-		Namespace: task.identity.Sandbox.Namespace, SandboxName: task.identity.Sandbox.Name,
-		SandboxUID: sandboxUID, FastletPodUID: task.identity.Sandbox.FastletPodUID,
-		InstanceGeneration: task.identity.Sandbox.InstanceGeneration, AssignmentAttempt: task.identity.Sandbox.AssignmentAttempt,
-	})
+	ctx = observability.WithIdentity(ctx, runtimeIdentity(task.identity.Sandbox))
 
 	m.mu.RLock()
 	metadata, found := m.sandboxes[sandboxUID]
@@ -305,7 +301,7 @@ func (m *SandboxManager) runSnapshotWorker(snapshotter RuntimeSnapshotter, task 
 		}
 		klog.ErrorS(err, "Sandbox snapshot task failed",
 			"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "kind", task.kind, "reason", reason, "message", message)
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), time.Second)
+		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		m.refreshRuntimeRecovery(probeCtx, task.identity.Sandbox, false)
 		probeCancel()
 		m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, reason, message)

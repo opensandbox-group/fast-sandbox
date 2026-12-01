@@ -64,9 +64,14 @@ var (
 	}, []string{metricLabelResult})
 	fastletCreateStageLatency = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "fast_sandbox_fastlet_create_stage_latency_seconds",
-		Help:    "Latency of bounded synchronous Fastlet admission stages before and around RuntimeDriver Ensure.",
+		Help:    "Latency of bounded synchronous Fastlet Create stages: validation, admission, Binding registration, and RuntimeDriver Ensure.",
 		Buckets: prometheus.ExponentialBuckets(.00025, 2, 15),
 	}, []string{metricLabelRuntime, "stage", metricLabelResult})
+	fastletReadyWaitLatency = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "fast_sandbox_fastlet_ready_wait_latency_seconds",
+		Help:    "Latency of the READY completion wait for Infra readiness, route publication, and Bindings; bucketed up to the Fastlet create timeout.",
+		Buckets: prometheus.ExponentialBuckets(.005, 2, 14),
+	}, []string{metricLabelRuntime, metricLabelResult})
 )
 
 func recordAdmission(operation string, err error) {
@@ -130,6 +135,25 @@ func startFastletCreateStage(ctx context.Context, runtimeName, stage string) (co
 		fastletCreateStageLatency.WithLabelValues(runtimeName, stage, metricResult(err)).Observe(time.Since(started).Seconds())
 		observability.End(span, err)
 	}
+}
+
+// startReadyWait records the READY completion wait. It is a Create stage span
+// but not a stage histogram sample: the wait runs as long as the Fastlet
+// create timeout, far past the sub-second stage buckets.
+func (m *SandboxManager) startReadyWait(ctx context.Context) (context.Context, func(error)) {
+	started := time.Now()
+	waitContext, span := observability.Start(ctx, "fastlet.create.ready_wait")
+	return waitContext, func(err error) {
+		fastletReadyWaitLatency.WithLabelValues(normalizedRuntimeName(m.runtimeName), metricResult(err)).Observe(time.Since(started).Seconds())
+		observability.End(span, err)
+	}
+}
+
+func normalizedRuntimeName(runtimeName string) string {
+	if runtimeName == "" {
+		return metricValueUnknown
+	}
+	return runtimeName
 }
 
 func observeDataPlaneReady(runtimeName, infraRevision string, started time.Time, err error) {

@@ -43,12 +43,22 @@ Synchronous chains include:
 fastctl / Go SDK / Python SDK
   -> Fast-Path gRPC
   -> Fastlet control API
+  -> Firecracker VMM API (per-call CLIENT spans)
 
 Infra SDK
   -> Sandbox Proxy
   -> Fastlet Proxy
   -> Infra Component
 ```
+
+Fastlet work that outlives the request which started it keeps that request's trace context while dropping its cancellation, so the backend shows one trace per request rather than a detached root span per worker:
+
+- the snapshot dump and publish worker continues the `CreateSandboxSnapshot` (or pause checkpoint) request that admitted it;
+- the image boot worker continues the Create request that parked a cold Sandbox, so an asynchronous boot is the tail of that Create;
+- the runtime probe of an Inspect continues the Inspect request;
+- data-plane convergence (Infra Component initialization and route publication) continues a Create request only while that request is still open, which a `READY` Create waits for. Once the request has returned, after a cold boot hands off to it, or once readiness was observed, further retries and the steady-state health probes record root spans, so a Component that never becomes ready cannot grow one trace without bound.
+
+The periodic Fastlet heartbeat is not traced on either side, and the per-Sandbox recovery probes it triggers record nothing either: it is fleet-wide traffic that would drown the low-volume lifecycle spans next to it.
 
 Kubernetes watches trigger asynchronous reconciliation. A Reconcile creates a new root span rather than pretending to be a synchronous child of the Create RPC. Lifecycle identity fields correlate the traces.
 
@@ -115,14 +125,14 @@ boundary:
 
 | Process | Bounded stages |
 |---|---|
-| Fast-Path | candidate selection, CRD create, idempotency read, assignment CAS, Fastlet create |
-| Fastlet | validation, admission, runtime ensure |
+| Fast-Path | candidate selection, CRD create, idempotent intent adoption (with its idempotency read), assignment CAS (with the projection wait), Fastlet create, rollback |
+| Fastlet | validation, admission, Binding registration, runtime ensure, READY wait |
 | Network | slot acquire and durable owner binding |
 | Infra | per-instance config/state persistence |
+| Firecracker | OCI prepare (attach, metadata, VMM selection), network slot acquire, rootfs preparation (kernel pinning, rootfs copy, instance preparation), Infra delivery, provenance, cgroup, launch (process exec, API socket wait), KVM alignment, configure, resume, guest clock sync, state import, and one CLIENT span per VMM API call |
 | containerd | existing-runtime inspect, network acquire, image, spec, container, log, task create, task start |
 
-Stage names and results are safe Prometheus labels. Request, Sandbox, and Fastlet
-identities remain trace/log fields only.
+Stage names and results are safe Prometheus labels. Request, Sandbox, and Fastlet identities remain trace/log fields only. The `fastpath.create.*` Kubernetes write stages (`intent_adopt`, `assignment_cas`, `rollback`), the Firecracker sub-stages, and the VMM API calls are trace-only; the latency histograms keep the bounded stage set below. Each component additionally logs one summary line per Create with the big stages only (Fast-Path: `prep` and `runtime`; Fastlet: `admission`, `runtime`, and `readyWait`; Firecracker: `acquire`, `rootfs`, `infra`, `launch`, `configure`, and `boot`); the sub-stage breakdown lives in the span tree.
 
 See [Performance](performance.md) for the complete latency boundary and benchmark contract.
 
@@ -144,21 +154,14 @@ Trace tests must verify:
 - W3C HTTP and gRPC propagation;
 - correct client/server span kinds;
 - lifecycle identity attributes;
-- one trace ID across both proxy hops and the final upstream.
+- one trace ID across both proxy hops and the final upstream;
+- one trace ID across each Fastlet worker boundary (snapshot worker, image boot worker, data-plane convergence, Inspect runtime probe).
 
 Cluster validation should connect a temporary Collector and confirm that Create, asynchronous Reconcile, and Infra proxy traces can be found independently.
 
 ## Assignment projection convergence
 
-`fast_sandbox_create_stage_latency_seconds{stage="assignment_projection_wait",result}`
-measures the bounded wait used only when a rejected candidate's current durable
-assignment has not yet been projected into status. Logs record the Sandbox,
-expected attempt and route generation, wait duration, and final error. The
-complete annotation is compared before status; a real assignment change aborts
-immediately. An exhausted projection wait returns `Aborted` with
-`assignment status projection did not converge`, distinguishing it from
-`assignment changed concurrently`. This stage is included in Create RPC latency,
-not Firecracker runtime stage latency. Absent samples mean no projection wait occurred.
+`fast_sandbox_create_stage_latency_seconds{stage="assignment_projection_wait",result}` measures the bounded wait used only when a rejected candidate's current durable assignment has not yet been projected into status. Logs record the Sandbox, expected attempt and route generation, and the final error; the wait itself is the stage span and metric. The complete annotation is compared before status; a real assignment change aborts immediately. An exhausted projection wait returns `Aborted` with `assignment status projection did not converge`, distinguishing it from `assignment changed concurrently`. This stage is included in Create RPC latency, not Firecracker runtime stage latency. Absent samples mean no projection wait occurred.
 
 The colocated Controller still projects status during an active Fast-Path
 Create, but defers runtime ensure/reassignment using a process-local tracker.

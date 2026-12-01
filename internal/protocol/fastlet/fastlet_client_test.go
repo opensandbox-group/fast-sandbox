@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func testFastletClient(t *testing.T, handler http.Handler) (*FastletClient, string) {
@@ -103,6 +105,24 @@ func TestFastletClientHeartbeatAndDiagnostics(t *testing.T) {
 	diagnostics, err := client.RuntimeDiagnostics(context.Background(), endpoint)
 	require.NoError(t, err)
 	require.Equal(t, "Ready", diagnostics.State)
+}
+
+func TestFastletClientDoesNotTraceHeartbeat(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	client, endpoint := testFastletClient(t, handler)
+	_, err := client.Heartbeat(context.Background(), endpoint, &HeartbeatRequest{})
+	require.NoError(t, err)
+	_, err = client.RuntimeDiagnostics(context.Background(), endpoint)
+	require.NoError(t, err)
+
+	for _, span := range spans.Ended() {
+		require.False(t, strings.HasPrefix(span.Name(), "fastlet.client "+HeartbeatPath), "heartbeat must not be traced: %s", span.Name())
+	}
+	require.Len(t, spans.Named("fastlet.client /api/v2/fastlet/runtime-diagnostics"), 1)
 }
 
 func TestFastletClientPreservesStructuredErrorsAndTimeout(t *testing.T) {
