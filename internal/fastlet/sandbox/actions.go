@@ -128,6 +128,7 @@ func isLegacyActionAPIVersion(version string) bool {
 	return version == "" || version == actionapi.APIVersion
 }
 
+// requiresStrictActionHandling enables owner-fenced Action v2 lifecycle ordering, requiring Action cleanup before runtime deletion.
 func (m *SandboxManager) requiresStrictActionHandling(version string) bool {
 	if !isLegacyActionAPIVersion(version) {
 		return true

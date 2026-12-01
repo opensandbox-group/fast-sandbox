@@ -47,6 +47,13 @@ type Driver interface {
 	Close() error
 }
 
+// IdentityFencedDeleter fences deletion by full runtime identity because SandboxUID
+// persists across resets, retries, resumes, and recreations; keeping it optional
+// preserves the base Driver contract for runtimes that only delete by UID.
+type IdentityFencedDeleter interface {
+	DeleteSandboxForIdentity(context.Context, fastletapi.SandboxIdentity) error
+}
+
 type ArtifactCache interface {
 	ListImages(ctx context.Context) ([]string, error)
 	PullImage(ctx context.Context, image string) error

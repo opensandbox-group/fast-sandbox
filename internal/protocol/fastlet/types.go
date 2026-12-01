@@ -157,13 +157,13 @@ type NetworkAllocation struct {
 	HostVeth      string `json:"hostVeth,omitempty"`
 }
 
-// RuntimeAllocation contains resources actually assigned to one runtime.
-// Allocation is observed/persisted state, separate from RuntimeSandboxConfig.
 // GPUAllocation is selected by Fastlet, never by the caller.
 type GPUAllocation struct {
 	Devices []string `json:"devices"`
 }
 
+// RuntimeAllocation contains resources actually assigned to one runtime.
+// It is observed and persisted state, separate from RuntimeSandboxConfig.
 type RuntimeAllocation struct {
 	GPU     *GPUAllocation    `json:"gpu,omitempty"`
 	Network NetworkAllocation `json:"network"`

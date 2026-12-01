@@ -41,6 +41,10 @@ func (r *Driver) gpuTaskExited(ctx context.Context, sandboxID string) bool {
 // RecordTerminalFailure retains the failed identity for Controller acknowledgement
 // before returning any resource that a new Sandbox can use.
 func (r *Driver) RecordTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string) error {
+	return r.recordGPUFailure(ctx, identity, message, false)
+}
+
+func (r *Driver) recordGPUFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string, recovering bool) error {
 	if r.gpuManager == nil {
 		return runtimecontract.ErrUnsupportedRuntime
 	}
@@ -48,15 +52,26 @@ func (r *Driver) RecordTerminalFailure(ctx context.Context, identity fastletapi.
 	if err != nil {
 		return err
 	}
+	interruptedCreate := recovering && metadata.Phase == string(containerd.Created)
 	if metadata.Allocation.GPU == nil || !runtimecontract.SameRuntimeIdentity(metadata.Config.Identity, identity) ||
-		(metadata.Phase != string(containerd.Stopped) && metadata.Phase != gpuFailedPhase) {
+		(metadata.Phase != string(containerd.Stopped) && metadata.Phase != gpuFailedPhase && !interruptedCreate) {
 		return errors.New("GPU runtime identity or exit state changed before terminal failure recording")
 	}
 	if metadata.Phase == gpuFailedPhase {
 		return nil
 	}
+	// An interrupted Create never started a task, so prove ownership via its durable GPU lease.
+	if interruptedCreate {
+		lease, found, err := r.lookupGPULease(identity.SandboxUID)
+		if err != nil {
+			return err
+		}
+		if !found || !lease.MatchesOwner(identity) || identity.FastletPodUID != r.fastletPodUID {
+			return errors.New("interrupted GPU Create does not match its durable runtime owner")
+		}
+	}
 	ctx = r.withNamespace(ctx)
-	if !r.gpuTaskExited(ctx, identity.SandboxUID) {
+	if !interruptedCreate && !r.gpuTaskExited(ctx, identity.SandboxUID) {
 		return errors.New("GPU runtime task exit is not confirmed")
 	}
 	container, err := r.client.LoadContainer(ctx, identity.SandboxUID)
@@ -71,6 +86,8 @@ func (r *Driver) RecordTerminalFailure(ctx context.Context, identity fastletapi.
 }
 
 func (r *Driver) CleanupTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	ctx, cancel := context.WithTimeout(ctx, defaultOperationTimeout)
+	defer cancel()
 	metadata, err := r.InspectSandbox(ctx, identity.SandboxUID)
 	if err != nil {
 		return err
@@ -100,7 +117,7 @@ func (r *Driver) CleanupTerminalFailure(ctx context.Context, identity fastletapi
 			return err
 		}
 	}
-	return r.removeSandboxResources(ctx, identity.SandboxUID)
+	return r.removeSandboxResources(ctx, identity.SandboxUID, &identity)
 }
 
 func (r *Driver) recoverGPUTerminalFailures(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
@@ -108,11 +125,20 @@ func (r *Driver) recoverGPUTerminalFailures(ctx context.Context, managed []*Sand
 		return nil
 	}
 	for _, metadata := range managed {
-		if metadata == nil || metadata.Allocation.GPU == nil || (metadata.Phase != string(containerd.Stopped) && metadata.Phase != gpuFailedPhase) {
+		if metadata == nil || metadata.Allocation.GPU == nil {
+			continue
+		}
+		message := metadata.RuntimeMessage
+		switch metadata.Phase {
+		case string(containerd.Created):
+			// Startup owns this task, but the original Create never got to Start.
+			message = "Fastlet restarted before the GPU task started"
+		case string(containerd.Stopped), gpuFailedPhase:
+		default:
 			continue
 		}
 		identity := metadata.Config.Identity
-		if err := r.RecordTerminalFailure(ctx, identity, metadata.RuntimeMessage); err != nil {
+		if err := r.recordGPUFailure(ctx, identity, message, true); err != nil {
 			return fmt.Errorf("record failed GPU runtime %q: %w", identity.SandboxUID, err)
 		}
 		metadata.Phase = gpuFailedPhase

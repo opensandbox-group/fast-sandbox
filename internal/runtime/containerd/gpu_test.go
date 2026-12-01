@@ -228,7 +228,9 @@ func TestGPUReclaimsDisjointForeignLeaseAfterOwnerExits(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, driver.Close()) })
 
 	require.ErrorContains(t, driver.DeleteSandbox(t.Context(), identity.SandboxUID), "active Fastlet owner")
-	require.ErrorContains(t, driver.reclaimForeignGPULease(t.Context(), identity.SandboxUID), "active Fastlet owner")
+	replacement := identity
+	replacement.FastletPodUID, replacement.RuntimeInstanceID, replacement.InstanceGeneration = "pod-b", "runtime-b", 2
+	require.ErrorContains(t, driver.reclaimStaleGPULease(t.Context(), replacement), "active Fastlet owner")
 	require.NoError(t, old.Close())
 	require.NoError(t, driver.DeleteSandbox(t.Context(), identity.SandboxUID))
 	identity.FastletPodUID, identity.RuntimeInstanceID, identity.InstanceGeneration = "pod-b", "runtime-b", 2

@@ -64,6 +64,9 @@ func verifyLiteralCgroupEmpty(root, podUID, sandboxID string, unified bool) erro
 	suffix := ":fast-sandbox:" + sandboxCgroupName(sandboxID)
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		slice, found := strings.CutSuffix(entry.Name(), suffix)
@@ -78,32 +81,30 @@ func verifyLiteralCgroupEmpty(root, podUID, sandboxID string, unified bool) erro
 }
 
 func verifyCgroupEmpty(path string, unified bool) error {
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
+	file := "pids.current"
+	if unified {
+		file = "cgroup.events"
+	}
+	// pids.current includes descendants and does not filter through the reader's PID namespace.
+	data, err := os.ReadFile(filepath.Join(path, file))
+	if err != nil {
+		// Re-stat on ENOENT so a cgroup deleted concurrently (e.g. systemd removing a .scope)
+		// counts as empty, while a live directory missing its control file still fails closed.
+		if errors.Is(err, fs.ErrNotExist) {
+			if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) {
+				return nil
+			}
+		}
 		return err
 	}
 	if unified {
-		data, err := os.ReadFile(filepath.Join(path, "cgroup.events"))
-		if err != nil {
-			return err
-		}
 		if strings.Contains("\n"+string(data)+"\n", "\npopulated 0\n") {
 			return nil
 		}
 		return fmt.Errorf("cgroup %q is populated or its population is unknown", path)
 	}
-	return filepath.WalkDir(path, func(child string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.IsDir() {
-			return err
-		}
-		data, err := os.ReadFile(filepath.Join(child, "cgroup.procs"))
-		if err != nil {
-			return err
-		}
-		if strings.TrimSpace(string(data)) != "" {
-			return fmt.Errorf("cgroup %q still contains processes", child)
-		}
-		return nil
-	})
+	if strings.TrimSpace(string(data)) != "0" {
+		return fmt.Errorf("cgroup %q still contains processes or its population is unknown", path)
+	}
+	return nil
 }

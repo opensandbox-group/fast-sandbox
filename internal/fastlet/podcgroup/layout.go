@@ -223,10 +223,7 @@ func findPodCgroup(root, podUID string, strict bool) (string, error) {
 	var matches []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if !strict && errors.Is(walkErr, fs.ErrPermission) {
-				return fs.SkipDir
-			}
-			return walkErr
+			return handlePodWalkError(root, path, strict, walkErr)
 		}
 		if !entry.IsDir() {
 			return nil
@@ -258,6 +255,16 @@ func findPodCgroup(root, podUID string, strict bool) (string, error) {
 		return "", fmt.Errorf("pod UID %q matches multiple cgroups below %q: %v", podUID, root, matches)
 	}
 	return matches[0], nil
+}
+
+func handlePodWalkError(root, path string, strict bool, err error) error {
+	if path != root && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if !strict && errors.Is(err, fs.ErrPermission) {
+		return fs.SkipDir
+	}
+	return err
 }
 
 func v1ControllerRoots(root string) ([]string, error) {

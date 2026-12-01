@@ -870,8 +870,25 @@ func TestCanceledCreateCleansRuntimeBeforeNextAttempt(t *testing.T) {
 	require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
 }
 
+type fencedCleanupRuntime struct {
+	*admissionRuntime
+	deletes []fastletapi.SandboxIdentity
+}
+
+func (*fencedCleanupRuntime) DeleteSandbox(context.Context, string) error {
+	return errors.New("cleanup omitted the runtime identity")
+}
+
+func (r *fencedCleanupRuntime) DeleteSandboxForIdentity(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		return errors.New("cleanup context has no deadline")
+	}
+	r.deletes = append(r.deletes, identity)
+	return r.admissionRuntime.DeleteSandbox(ctx, identity.SandboxUID)
+}
+
 func TestFailedCreateCleanupIsRetriedBySameIdentity(t *testing.T) {
-	runtime := newAdmissionRuntime()
+	runtime := &fencedCleanupRuntime{admissionRuntime: newAdmissionRuntime()}
 	runtime.ensureError = errors.New("create failed")
 	runtime.deleteError = errors.New("containerd task still exiting")
 	manager := newAdmissionManager(t, runtime, 1)
@@ -889,12 +906,30 @@ func TestFailedCreateCleanupIsRetriedBySameIdentity(t *testing.T) {
 	runtime.ensureError = nil
 	runtime.deleteError = nil
 	runtime.mu.Unlock()
-	response, err = manager.CreateSandbox(context.Background(), request)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	response, err = manager.CreateSandbox(ctx, request)
+	require.ErrorIs(t, err, context.Canceled)
+	requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+	require.NotNil(t, response)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
+	require.Equal(t, 1, response.Admission.Capacity)
+	require.Zero(t, response.Admission.Used)
+	require.NotNil(t, response.Error)
+	require.Contains(t, response.Error.Message, context.Canceled.Error())
+	require.Empty(t, manager.GetSandboxStatuses(t.Context()))
+	ensureCalls, deleteCalls := runtime.counts()
+	require.Equal(t, 1, ensureCalls, "a canceled retry can clean up but must not create a Sandbox")
+	require.Equal(t, 2, deleteCalls)
+	require.Equal(t, []fastletapi.SandboxIdentity{request.Identity, request.Identity}, runtime.deletes)
+
+	response, err = manager.CreateSandbox(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
 	require.Equal(t, fastletapi.RuntimeStateReady, response.Sandbox.Runtime.State)
 	require.Equal(t, fastletapi.DataPlaneStateReady, response.Sandbox.DataPlane.State)
-	ensureCalls, deleteCalls := runtime.counts()
+	ensureCalls, deleteCalls = runtime.counts()
 	require.Equal(t, 2, ensureCalls)
 	require.Equal(t, 2, deleteCalls)
 }
@@ -1887,3 +1922,56 @@ func (p *admissionRoutePublisher) SuspendRoute(ctx context.Context, route RouteP
 	return p.RemoveRoute(ctx, route)
 }
 func (p *admissionRoutePublisher) ResumeRoute(context.Context, RoutePublication) error { return nil }
+
+type cleanupBarrierRuntime struct {
+	*admissionRuntime
+	calls            atomic.Int32
+	entered, release chan struct{}
+}
+
+func (r *cleanupBarrierRuntime) DeleteSandbox(context.Context, string) error {
+	if r.calls.Add(1) == 2 {
+		close(r.entered)
+		<-r.release
+	}
+	return errors.New("cleanup failed")
+}
+
+func TestCreateCleanupRetryYieldsToDelete(t *testing.T) {
+	rt := &cleanupBarrierRuntime{admissionRuntime: newAdmissionRuntime(), entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	defer release()
+	rt.ensureError = errors.New("create failed")
+	mgr := newAdmissionManager(t, rt, 1)
+	req := ensureRequest("sandbox-a", 1, 1)
+	resp, err := mgr.CreateSandbox(t.Context(), req)
+	require.Error(t, err)
+	require.Equal(t, fastletapi.CreateDispositionFailedNeedsCleanup, resp.Disposition)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := mgr.CreateSandbox(t.Context(), req)
+		finished <- err
+	}()
+	select {
+	case <-rt.entered:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup retry did not reach runtime")
+	}
+	_, err = mgr.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+	require.NoError(t, err)
+	phase := func() string {
+		mgr.mu.RLock()
+		defer mgr.mu.RUnlock()
+		return mgr.sandboxes[req.Identity.SandboxUID].Phase
+	}
+	require.Eventually(t, func() bool { return phase() == sandboxStateDeleteFailed }, time.Second, time.Millisecond)
+	release()
+	select {
+	case err := <-finished:
+		requireFastletCode(t, err, fastletapi.ErrorConflict)
+	case <-time.After(time.Second):
+		t.Fatal("cleanup retry did not return")
+	}
+	require.Equal(t, sandboxStateDeleteFailed, phase())
+}

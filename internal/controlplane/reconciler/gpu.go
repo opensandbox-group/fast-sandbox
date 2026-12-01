@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	podresources "k8s.io/component-helpers/resource"
 	scheduling "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
@@ -40,14 +43,8 @@ func admissionFastletRevision(pool *apiv1alpha2.SandboxPool, desired *corev1.Pod
 		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
-		if fastletPodTemplateCurrent(pod, next) {
-			info, ok := observed[podIdentity(pod)]
-			if ok && pod.Status.Phase == corev1.PodRunning && podConditionTrue(pod.Status.Conditions, corev1.PodReady) &&
-				!placement.PodDrainRequested(pod) && info.PodReady && info.RuntimeReady && info.InfraReady &&
-				!info.Draining && !info.DrainRequested && !info.LastHeartbeat.IsZero() &&
-				now.Sub(info.LastHeartbeat) <= placement.DefaultObservationStaleAfter {
-				return next
-			}
+		if fastletPodTemplateCurrent(pod, next) && gpuFastletReady(pod, observed[podIdentity(pod)], now) {
+			return next
 		}
 		if fastletPodTemplateCurrent(pod, current) &&
 			pod.Annotations["fast-sandbox.io/runtime-plan-revision"] == desired.Annotations["fast-sandbox.io/runtime-plan-revision"] &&
@@ -61,6 +58,28 @@ func admissionFastletRevision(pool *apiv1alpha2.SandboxPool, desired *corev1.Pod
 		return current
 	}
 	return next
+}
+
+func gpuFastletReady(pod *corev1.Pod, info placement.FastletInfo, now time.Time) bool {
+	return pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil &&
+		podConditionTrue(pod.Status.Conditions, corev1.PodReady) && !placement.PodDrainRequested(pod) &&
+		info.PodReady && info.RuntimeReady && info.InfraReady && !info.Draining && !info.DrainRequested &&
+		!info.LastHeartbeat.IsZero() && now.Sub(info.LastHeartbeat) <= placement.DefaultObservationStaleAfter
+}
+
+func gpuCurrentTemplatePodsReady(pods []corev1.Pod, desiredPodHash string, observed map[string]placement.FastletInfo, now time.Time) bool {
+	found := false
+	for i := range pods {
+		pod := &pods[i]
+		if !fastletPodTemplateCurrent(pod, desiredPodHash) {
+			continue
+		}
+		if !gpuFastletReady(pod, observed[podIdentity(pod)], now) {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func gpuBlockedSurge(pods []corev1.Pod, desiredPodHash string) *corev1.Pod {
@@ -125,7 +144,81 @@ func gpuDrainCandidates(ctx context.Context, reader client.Reader, surge *corev1
 			candidates = append(candidates, old)
 		}
 	}
-	return candidates, nil
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	blockers, err := gpuAntiAffinityBlocks(ctx, reader, surge)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(candidates, func(old *corev1.Pod) bool {
+		node := nodes[old.Spec.NodeName]
+		return slices.ContainsFunc(blockers, func(block gpuAntiAffinityBlock) bool {
+			value, ok := node.Labels[block.key]
+			return ok && value == block.value && block.pod != podIdentity(old)
+		})
+	}), nil
+}
+
+type gpuAntiAffinityBlock struct {
+	pod        string
+	key, value string
+}
+
+// A Pod in any namespace on another node can block placement when both nodes share its topology value.
+// Uses the direct reader because informer caches may be namespace-scoped, and only runs during GPU-starved rollouts with no active drain.
+func gpuAntiAffinityBlocks(ctx context.Context, reader client.Reader, surge *corev1.Pod) ([]gpuAntiAffinityBlock, error) {
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods); err != nil {
+		return nil, err
+	}
+	blocks := make([]gpuAntiAffinityBlock, 0)
+	nodes := map[string]*corev1.Node{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Spec.NodeName == "" || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded ||
+			pod.Spec.Affinity == nil || pod.Spec.Affinity.PodAntiAffinity == nil {
+			continue
+		}
+		for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+			if !gpuTermCouldMatch(term, pod.Namespace, surge) {
+				continue
+			}
+			node, checked := nodes[pod.Spec.NodeName]
+			if !checked {
+				node = &corev1.Node{}
+				err := reader.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, node)
+				if apierrors.IsNotFound(err) {
+					node = nil
+				} else if err != nil {
+					return nil, err
+				}
+				nodes[pod.Spec.NodeName] = node
+			}
+			if node == nil {
+				continue
+			}
+			if value, ok := node.Labels[term.TopologyKey]; ok {
+				blocks = append(blocks, gpuAntiAffinityBlock{podIdentity(pod), term.TopologyKey, value})
+			}
+		}
+	}
+	return blocks, nil
+}
+
+func gpuTermCouldMatch(term corev1.PodAffinityTerm, ownerNamespace string, surge *corev1.Pod) bool {
+	selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+	if err == nil && !selector.Matches(labels.Set(surge.Labels)) {
+		return false
+	}
+	// Without namespace RBAC, an explicit namespace selector may still match.
+	if term.NamespaceSelector != nil {
+		return true
+	}
+	if len(term.Namespaces) == 0 {
+		return ownerNamespace == surge.Namespace
+	}
+	return slices.Contains(term.Namespaces, surge.Namespace)
 }
 
 func canCheckGPUPlacement(spec *corev1.PodSpec) bool {
@@ -183,14 +276,19 @@ func gpuFitsAfterDrain(allocatable corev1.ResourceList, pods []corev1.Pod, old *
 	var releasedGPU resource.Quantity
 	for i := range pods {
 		pod := &pods[i]
-		used := podresources.PodRequests(pod, podresources.PodResourcesOptions{UseStatusResources: true})
+		terminal := pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
 		if pod.UID == old.UID && pod.Name == old.Name && pod.Namespace == old.Namespace {
-			if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+			if pod.DeletionTimestamp != nil || terminal {
 				return false
 			}
-			releasedGPU = used[nvidiaGPU]
+			releasedGPU = podresources.PodRequests(pod, podresources.PodResourcesOptions{UseStatusResources: true})[nvidiaGPU]
 			continue
 		}
+		// Terminal Pods have released their node resources and Pod slots.
+		if terminal {
+			continue
+		}
+		used := podresources.PodRequests(pod, podresources.PodResourcesOptions{UseStatusResources: true})
 		used[corev1.ResourcePods] = *resource.NewQuantity(1, resource.DecimalSI)
 		for name, quantity := range used {
 			free := remaining[name]
@@ -212,6 +310,25 @@ func gpuFitsAfterDrain(allocatable corev1.ResourceList, pods []corev1.Pod, old *
 	}
 	freePodSlots := remaining[corev1.ResourcePods]
 	return freePodSlots.Value() >= 1
+}
+
+// gpuCapacityIncreaseBlocked rejects raising per-Pod GPU demand while active Fastlets hold smaller allocations.
+func gpuCapacityIncreaseBlocked(pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) bool {
+	if pool.Spec.SandboxResources.GPUs == 0 {
+		return false
+	}
+	wanted := int64(pool.Spec.SandboxResources.GPUs) * int64(pool.Spec.MaxSandboxesPerPod)
+	for i := range pods {
+		pod := &pods[i]
+		if !metav1.IsControlledBy(pod, pool) || len(pod.Spec.Containers) == 0 {
+			continue
+		}
+		count := pod.Spec.Containers[0].Resources.Requests[nvidiaGPU]
+		if count.Sign() > 0 && count.Value() < wanted {
+			return true
+		}
+	}
+	return false
 }
 
 // A GPU Pool has a fixed device cost per slot; both existing slot scheduling and

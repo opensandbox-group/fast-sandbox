@@ -30,7 +30,7 @@ sandboxResources:
   gpus: 1
 ```
 
-The Controller requests and limits `nvidia.com/gpu: 2` on Fastlet. Leave `nvidia.com/gpu` out of the container template. For model selection, use homogeneous GPU nodes and set `sandboxResources.gpuRequirements.model` to the exact `nvidia.com/gpu.product` label value. Fastlet checks each assigned device against the configured model and `minimumMemory` (for example, `30Gi`). Either constraint requires working `nvidia-smi` in Fastlet. Create a new Pool to change its resource profile.
+The Controller requests and limits `nvidia.com/gpu: 2` on Fastlet. Leave `nvidia.com/gpu` out of the container template. For model selection, use homogeneous GPU nodes and set `sandboxResources.gpuRequirements.model` to the exact `nvidia.com/gpu.product` label value. Fastlet checks each assigned device against the configured model and `minimumMemory` (for example, `30Gi`). Either constraint requires working `nvidia-smi` in Fastlet. Create a new Pool to change its resource profile. To increase `maxSandboxesPerPod` on an existing GPU Pool, set `poolMin`, `bufferMin`, and `bufferMax` to zero and let Sandbox demand clear. Wait for all old Fastlets to drain before restoring replica capacity.
 
 ```bash
 kubectl apply -f gpu-pool.yaml
@@ -86,7 +86,7 @@ kubectl -n fast-sandbox delete sandbox gpu-b gpu-c gpu-exit --ignore-not-found
 kubectl delete -f gpu-pool.yaml
 ```
 
-Fastlet records leases in `/var/lib/fast-sandbox/gpu`. Keep this directory across restarts. Fastlet releases a lease after confirming the GPU task and Sandbox processes are gone. If a replacement cannot schedule for lack of GPUs, the Controller can drain an old Fastlet whose node matches the replacement’s placement and has room after the drain. Drain and delete GPU Pools before rolling back to a build without GPU support.
+Fastlet records leases in `/var/lib/fast-sandbox/gpu`. Keep this directory across restarts. Fastlet releases a lease after confirming the GPU task and Sandbox processes are gone. A task whose container metadata is missing can require node-level containerd recovery. Fastlet logs the task ID and namespace and retries verification while keeping the lease. If a replacement cannot schedule for lack of GPUs, the Controller can drain an old Fastlet whose node matches the replacement’s placement and has room after the drain. Drain and delete GPU Pools before rolling back to a build without GPU support.
 
 ## Run the standalone driver test
 

@@ -147,11 +147,24 @@ func (r *Driver) lookupGPULease(sandboxID string) (gpu.Lease, bool, error) {
 	return r.gpuManager.Lookup(sandboxID)
 }
 
-func (r *Driver) reclaimForeignGPULease(ctx context.Context, sandboxID string) error {
-	lease, found, err := r.lookupGPULease(sandboxID)
-	if err != nil || !found || lease.Owner.FastletPodUID == r.fastletPodUID {
+func (r *Driver) reclaimStaleGPULease(ctx context.Context, owner fastletapi.SandboxIdentity) error {
+	lease, found, err := r.lookupGPULease(owner.SandboxUID)
+	if err != nil || !found || lease.MatchesOwner(owner) {
 		return err
 	}
+	if lease.Owner.FastletPodUID != r.fastletPodUID {
+		return r.releaseGPULease(ctx, lease)
+	}
+	return r.reclaimEarlierLocalGPULease(ctx, lease, owner)
+}
+
+// Only fence-reclaim strictly earlier generations or attempts for the same Sandbox.
+func (r *Driver) reclaimEarlierLocalGPULease(ctx context.Context, lease gpu.Lease, owner fastletapi.SandboxIdentity) error {
+	previous := lease.Owner
+	if !earlierRuntimeAttempt(previous, owner) || previous.FastletPodUID != owner.FastletPodUID || previous.Namespace != owner.Namespace || previous.Name != owner.Name {
+		return errors.New("GPU lease belongs to a different runtime instance")
+	}
+	// Verify the old runtime independently of the new attempt's identity.
 	return r.releaseGPULease(ctx, lease)
 }
 
@@ -207,7 +220,7 @@ func (r *Driver) verifyGPUTaskAndProcessesAbsent(ctx context.Context, owner fast
 	}
 	for _, task := range tasks.GetTasks() {
 		if task.GetID() == sandboxID {
-			return fmt.Errorf("GPU is still owned by orphan task %s", sandboxID)
+			return fmt.Errorf("GPU lease retained for orphan task %q in containerd namespace %q", sandboxID, namespace)
 		}
 	}
 

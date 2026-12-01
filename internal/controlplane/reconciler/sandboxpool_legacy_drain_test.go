@@ -123,7 +123,7 @@ func TestLegacyDrainRequiresFreshValidHeartbeat(t *testing.T) {
 					return &fastletapi.SetDrainingResponse{Draining: request.Draining}
 				}}
 			}
-			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, nil)
+			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, nil, r.now())
 			require.NoError(t, err)
 			require.Equal(t, !test.drainError && !test.nilDrain && !test.noHeartbeater, heartbeatCalled)
 			var remaining corev1.Pod
@@ -179,13 +179,13 @@ func TestLegacyDrainRejectsEarlierAttemptHeartbeatArrivingAfterCurrentAck(t *tes
 	require.True(t, cached.Draining)
 	require.Zero(t, cached.Admission.Used)
 	observed := map[string]placement.FastletInfo{podIdentity(pod): cached}
-	_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, observed)
+	_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, observed, r.now())
 	require.NoError(t, err)
 	pod = getFastletPod(t, k8s, pod.Name)
 	require.Equal(t, 1, heartbeatCalls, "the delayed Registry response cannot replace a fresh post-ACK read")
 
 	heartbeat = emptyLegacyDrainHeartbeat(pod)
-	_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, observed)
+	_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, observed, r.now())
 	require.NoError(t, err)
 	var gone corev1.Pod
 	require.True(t, apierrors.IsNotFound(k8s.Get(t.Context(), client.ObjectKeyFromObject(pod), &gone)))
@@ -227,7 +227,7 @@ func TestModernPlannedDrainRequiresAckForTimeoutPolicy(t *testing.T) {
 					return nil, nil
 				},
 			}
-			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", false, nil, nil)
+			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", false, nil, nil, r.now())
 			require.NoError(t, err)
 			var remaining corev1.Pod
 			err = k8s.Get(t.Context(), client.ObjectKeyFromObject(pod), &remaining)

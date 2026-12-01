@@ -123,7 +123,10 @@ func (*gpuFailureTasks) Wait(context.Context, *tasksapi.WaitRequest, ...grpc.Cal
 	return &tasksapi.WaitResponse{ExitStatus: 137}, nil
 }
 
-func (*gpuFailureTasks) Kill(context.Context, *tasksapi.KillRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+func (s *gpuFailureTasks) Kill(context.Context, *tasksapi.KillRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	s.store.state = tasktypes.Status_STOPPED
 	return &emptypb.Empty{}, nil
 }
 
@@ -259,4 +262,85 @@ func TestGPUStartupRecoveryRetiresOwnerBeforeReturningDevice(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorContains(t, driver.CleanupTerminalFailure(ctx, identity), "another runtime instance")
 	require.False(t, driver.gpuManager.Available())
+}
+
+func TestGPURecoveryReclaimsCreatedTask(t *testing.T) {
+	driver, store, identity, _ := newGPUFailureFixture(t)
+	store.state = tasktypes.Status_CREATED
+	ctx := t.Context()
+	input := &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{Identity: identity}}
+	_, err := driver.EnsureSandbox(ctx, input)
+	require.ErrorContains(t, err, "never started")
+
+	managed, err := driver.ListManagedSandboxes(ctx)
+	require.NoError(t, err)
+	require.Len(t, managed, 1)
+	require.Equal(t, string(containerd.Created), managed[0].Phase)
+	require.NoError(t, driver.RecoverRuntimeResources(ctx, managed, nil))
+	failed, err := driver.InspectSandbox(ctx, identity.SandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, gpuFailedPhase, failed.Phase)
+	require.Contains(t, failed.RuntimeMessage, "before the GPU task started")
+	require.False(t, store.task)
+	require.True(t, driver.gpuManager.Available())
+	_, err = driver.EnsureSandbox(ctx, input)
+	require.ErrorContains(t, err, "failed GPU runtime")
+}
+
+func TestGPUDeletePreservesTerminalRecordAfterLeaseRelease(t *testing.T) {
+	driver, store, identity, _ := newGPUFailureFixture(t)
+	store.state = tasktypes.Status_STOPPED
+	ctx := t.Context()
+	require.NoError(t, driver.RecordTerminalFailure(ctx, identity, "exited"))
+	require.NoError(t, driver.CleanupTerminalFailure(ctx, identity))
+	require.True(t, driver.gpuManager.Available())
+
+	other := identity
+	other.RuntimeInstanceID = "replacement"
+	require.ErrorContains(t, driver.DeleteSandboxForIdentity(ctx, other), "another Fastlet or runtime instance")
+	otherDriver := newTestContainerdRuntime()
+	otherDriver.client, otherDriver.config, otherDriver.fastletPodUID = driver.client, driver.config, "pod-b"
+	other.FastletPodUID = otherDriver.fastletPodUID
+	_, err := otherDriver.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{Identity: other}})
+	require.ErrorContains(t, err, "cannot replace another Fastlet")
+	require.ErrorContains(t, otherDriver.DeleteSandboxForIdentity(ctx, other), "another Fastlet or runtime instance")
+	failed, err := driver.InspectSandbox(ctx, identity.SandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, gpuFailedPhase, failed.Phase)
+	require.NoError(t, driver.DeleteSandboxForIdentity(ctx, identity))
+	_, err = driver.InspectSandbox(ctx, identity.SandboxUID)
+	require.ErrorIs(t, err, ErrSandboxNotFound)
+}
+
+func TestGPUReclaimsEarlierLocalLeaseOnlyAfterRuntimeIsAbsent(t *testing.T) {
+	for _, path := range []string{"create", "retry cleanup"} {
+		t.Run(path, func(t *testing.T) {
+			driver, store, previous, _ := newGPUFailureFixture(t)
+			ctx := t.Context()
+			owner := previous
+			owner.AssignmentAttempt++
+			owner.RuntimeInstanceID = "replacement"
+			reclaim := driver.reclaimStaleGPULease
+			if path == "retry cleanup" {
+				reclaim = driver.DeleteSandboxForIdentity
+			}
+
+			require.ErrorContains(t, reclaim(ctx, owner), "still owned by container")
+			require.True(t, store.present)
+			store.present = false
+			require.ErrorContains(t, reclaim(ctx, owner), "orphan task")
+			require.False(t, driver.gpuManager.Available())
+
+			store.task = false
+			sameAttempt := previous
+			sameAttempt.RuntimeInstanceID = "conflicting-instance"
+			require.ErrorContains(t, reclaim(ctx, sameAttempt), "different runtime instance")
+			require.False(t, driver.gpuManager.Available())
+			require.NoError(t, reclaim(ctx, owner))
+			_, err := driver.gpuManager.Acquire(owner)
+			require.NoError(t, err)
+			require.ErrorContains(t, reclaim(ctx, previous), "different runtime instance")
+			require.False(t, driver.gpuManager.Available())
+		})
+	}
 }
