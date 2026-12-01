@@ -51,7 +51,10 @@ type snapshotAgentFake struct {
 	missingFile string
 }
 
-func (f *snapshotAgentFake) PublishImage(_ context.Context, _, kind, key, dir string) (PublishOutcome, error) {
+func (f *snapshotAgentFake) PublishImage(ctx context.Context, ref, kind, key, dir string) (PublishOutcome, error) {
+	if _, err := f.fakeAgentClient.PublishImage(ctx, ref, kind, key, dir); err != nil {
+		return PublishOutcome{}, err
+	}
 	payload, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
 		return PublishOutcome{}, err
@@ -1277,4 +1280,280 @@ func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
 	} {
 		require.Empty(t, spans.Named(removed), "%s wrapper/micro-step should not emit a span", removed)
 	}
+}
+
+func TestNativeMemoryDiffFallsBackToFullAfterMergeFailure(t *testing.T) {
+	fixture, agent := newSnapshotFixture(t)
+	spill := withSnapshotSpill(t)
+	if !artifacts.SupportsMemoryDiffExtents(spill) {
+		t.Skip("spill filesystem cannot represent Firecracker diff extents")
+	}
+	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
+	dir := filepath.Join(fixture.stateRoot, sandboxStateDir, sandboxID)
+	state, err := loadState(dir)
+	require.NoError(t, err)
+	state.TrackDirtyPages = true
+	require.NoError(t, saveState(dir, state))
+	// The fake writes a longer diff. Merge must fail without publishing,
+	// and the next snapshot must re-establish the baseline with a Full.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, memoryDiffBaseName), []byte("short"), 0600))
+	snapshot := func(id string) error {
+		_, err := fixture.driver.CreateSnapshot(t.Context(), &runtimecontract.SnapshotInput{
+			SandboxID: sandboxID, SnapshotID: id, TemplateName: id,
+		})
+		return err
+	}
+	require.ErrorContains(t, snapshot("snap-1"), "equal size")
+	require.True(t, fixture.server.running)
+	require.Empty(t, agent.fakeAgentClient.publishes)
+	require.NoError(t, snapshot("snap-2"))
+	require.NoError(t, snapshot("snap-3"))
+	require.Len(t, fixture.server.snapshotDumps, 3)
+	require.Equal(t, "Diff", fixture.server.snapshotDumps[0].SnapshotType)
+	require.Equal(t, "Full", fixture.server.snapshotDumps[1].SnapshotType)
+	require.Equal(t, "Diff", fixture.server.snapshotDumps[2].SnapshotType)
+}
+
+func TestDenseDiffCapacityRejectedBeforePause(t *testing.T) {
+	fixture, _ := newSnapshotFixture(t)
+	if !artifacts.SupportsMemoryDiffExtents(fixture.stateRoot) {
+		t.Skip("requires a staging filesystem that supports Diff")
+	}
+	fixture.sandboxSpec.Limits.Memory = "4Gi"
+	id := seedRunningSandbox(t, fixture, PhaseRunning)
+	dir := filepath.Join(fixture.stateRoot, sandboxStateDir, id)
+	state, err := loadState(dir)
+	require.NoError(t, err)
+	state.TrackDirtyPages = true
+	require.NoError(t, saveState(dir, state))
+	base := filepath.Join(dir, memoryDiffBaseName)
+	require.NoError(t, os.WriteFile(base, []byte("base"), 0600))
+	fixture.driver.snapshotFree = func(string) int64 { return 6 << 30 }
+	fixture.driver.snapshotCapacityWait = time.Millisecond
+	_, err = fixture.driver.CreateSnapshot(t.Context(), &runtimecontract.SnapshotInput{
+		SandboxID: id, SnapshotID: "snap-1", TemplateName: "app",
+	})
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+	require.FileExists(t, base)
+	require.Empty(t, fixture.server.snapshotDumps)
+	require.True(t, fixture.server.running)
+}
+
+func TestMemoryDiffDiscardsPreviousOutput(t *testing.T) {
+	for _, layout := range []string{"direct", "spill", "jailed-spill"} {
+		t.Run(layout, func(t *testing.T) {
+			plan := dumpPlan{sandboxDir: t.TempDir(), staging: t.TempDir(), jailed: strings.Contains(layout, "jail"), spilled: strings.Contains(layout, "spill")}
+			jail, spill := t.TempDir(), t.TempDir()
+			dumpDir, name := plan.staging, memorySnapshotName
+			if plan.spilled {
+				dumpDir, name = spill, jailedDumpMemoryName
+			} else if plan.jailed {
+				dumpDir, name = jail, jailedDumpMemoryName
+			}
+			if !artifacts.SupportsMemoryDiffExtents(dumpDir) {
+				t.Skip("requires sparse extents")
+			}
+			page := os.Getpagesize()
+			base := strings.Repeat("B", 2*page)
+			require.NoError(t, os.WriteFile(filepath.Join(plan.sandboxDir, memoryDiffBaseName), []byte(base), 0o600))
+			output := filepath.Join(dumpDir, name)
+			require.NoError(t, os.WriteFile(output, []byte(strings.Repeat("X", len(base))), 0o600))
+			parent, err := prepareMemoryCapture(&plan, true, jail, spill)
+			require.NoError(t, err)
+			require.Equal(t, "Diff", plan.snapshotType)
+			writeSparseDumpPage(t, output, page, make([]byte, page))
+			target := filepath.Join(t.TempDir(), "merged")
+			require.NoError(t, materializeMemoryDiff(parent, output, target))
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.True(t, string(got[:page]) == base[:page], "unchanged page must come from the baseline")
+			require.Equal(t, make([]byte, page), got[page:])
+		})
+	}
+}
+
+func TestMemoryDiffRejectsUnremovableOutput(t *testing.T) {
+	plan := dumpPlan{sandboxDir: t.TempDir(), staging: t.TempDir()}
+	if !artifacts.SupportsMemoryDiffExtents(plan.staging) {
+		t.Skip("requires sparse extents")
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(plan.sandboxDir, memoryDiffBaseName), []byte("base"), 0o600))
+	output := filepath.Join(plan.staging, memorySnapshotName)
+	require.NoError(t, os.Mkdir(output, 0o700))
+	_, err := prepareMemoryCapture(&plan, true, "", "")
+	require.ErrorContains(t, err, "clear previous memory diff output")
+	require.DirExists(t, output)
+}
+
+func writeSparseDumpPage(t *testing.T, output string, offset int, data []byte) {
+	t.Helper()
+	// Firecracker sets the logical size and writes only dirty page offsets.
+	f, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(int64(2*os.Getpagesize())))
+	_, err = f.WriteAt(data, int64(offset))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
+func TestFailedJailedDiffThenSpilledFullThenJailedDiff(t *testing.T) {
+	jail, spill := t.TempDir(), t.TempDir()
+	if !artifacts.SupportsMemoryDiffExtents(jail) {
+		t.Skip("requires sparse extents")
+	}
+	page := os.Getpagesize()
+	plan := dumpPlan{sandboxDir: t.TempDir(), staging: t.TempDir(), jailed: true}
+	require.NoError(t, os.WriteFile(filepath.Join(plan.sandboxDir, memoryDiffBaseName), []byte(strings.Repeat("A", 2*page)), 0o600))
+	output := filepath.Join(jail, jailedDumpMemoryName)
+	parent, err := prepareMemoryCapture(&plan, true, jail, spill)
+	require.NoError(t, err)
+	require.Equal(t, "Diff", plan.snapshotType)
+	writeSparseDumpPage(t, output, 0, []byte(strings.Repeat("X", page)))
+	// No vmstate was produced. Staging fails before moving the memory output.
+	require.ErrorContains(t, stageCapturedMemory(&plan, parent, jail, spill), "stage VM state")
+	require.FileExists(t, output)
+	require.NoFileExists(t, filepath.Join(plan.sandboxDir, memoryDiffBaseName))
+
+	plan.staging, plan.spilled = t.TempDir(), true
+	parent, err = prepareMemoryCapture(&plan, true, jail, spill)
+	require.NoError(t, err)
+	require.Equal(t, "Full", plan.snapshotType)
+	b2 := []byte(strings.Repeat("B", 2*page))
+	require.NoError(t, os.WriteFile(filepath.Join(spill, jailedDumpMemoryName), b2, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(spill, jailedDumpVMStateName), []byte("state"), 0o600))
+	require.NoError(t, stageCapturedMemory(&plan, parent, jail, spill))
+	require.NoError(t, initializeMemoryDiffBase(plan.sandboxDir, filepath.Join(plan.staging, memorySnapshotName)))
+	require.FileExists(t, output)
+
+	plan.staging, plan.spilled = t.TempDir(), false
+	parent, err = prepareMemoryCapture(&plan, true, jail, spill)
+	require.NoError(t, err)
+	require.Equal(t, "Diff", plan.snapshotType)
+	writeSparseDumpPage(t, output, page, make([]byte, page))
+	require.NoError(t, os.WriteFile(filepath.Join(jail, jailedDumpVMStateName), []byte("state"), 0o600))
+	require.NoError(t, stageCapturedMemory(&plan, parent, jail, spill))
+	got, err := os.ReadFile(filepath.Join(plan.staging, memorySnapshotName))
+	require.NoError(t, err)
+	require.True(t, string(got[:page]) == string(b2[:page]), "untouched first page must come from B2")
+	require.Equal(t, make([]byte, page), got[page:])
+	require.NoFileExists(t, output)
+}
+
+func TestSpillAdmissionRechecksSpaceAcrossSandboxPauseWindows(t *testing.T) {
+	first, _ := newSnapshotFixture(t)
+	second, _ := newSnapshotFixture(t)
+	second.sandboxSpec.Identity.SandboxUID = "second-sandbox"
+	firstID := seedRunningSandbox(t, first, PhaseRunning)
+	secondID := seedRunningSandbox(t, second, PhaseRunning)
+	spill := withSnapshotSpill(t)
+	firstOutput := filepath.Join(spill, "first", jailedDumpMemoryName)
+	selected, relocating, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var firstCheck, firstMove sync.Once
+	stagingChecks := 0
+	fallbackCheckedOutsideLock := false
+	second.driver.snapshotFree = func(path string) int64 {
+		if path == spill {
+			if _, err := os.Stat(firstOutput); err == nil {
+				return 0 // This spill has room for only one VM dump.
+			}
+		} else {
+			stagingChecks++
+			if stagingChecks == 2 && snapshotMu.TryLock() {
+				fallbackCheckedOutsideLock = true
+				snapshotMu.Unlock()
+			}
+			firstCheck.Do(func() {
+				close(selected)
+				<-relocating
+			})
+		}
+		return 8 << 30
+	}
+	old := relocateSpilled
+	relocateSpilled = func(plan *dumpPlan, src, dst string) error {
+		if plan.snapshotID == "first" {
+			firstMove.Do(func() {
+				close(relocating)
+				<-release
+			})
+		}
+		return old(plan, src, dst)
+	}
+	t.Cleanup(func() { relocateSpilled = old })
+	capture := func(f *driverFixture, id, name string) error {
+		_, err := f.driver.CreateSnapshot(t.Context(), &runtimecontract.SnapshotInput{
+			SandboxID: id, SnapshotID: name, TemplateName: name,
+		})
+		return err
+	}
+	secondDone, firstDone := make(chan error, 1), make(chan error, 1)
+	go func() { secondDone <- capture(second, secondID, "second") }()
+	<-selected // Second has selected spill, but has not acquired the pause lock.
+	go func() { firstDone <- capture(first, firstID, "first") }()
+	err := <-secondDone
+	close(release)
+	require.NoError(t, <-firstDone)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(second.stateRoot, snapshotStagingDir, "second", memorySnapshotName), second.server.snapshotDumps[0].MemFilePath)
+	require.True(t, fallbackCheckedOutsideLock, "staging capacity recovery must run outside the pause lock")
+}
+
+func prepareMemoryCapture(plan *dumpPlan, track bool, jailDumpDir, spillDir string) (string, error) {
+	plan.selectMemoryCapture(track, jailDumpDir, spillDir)
+	return prepareSelectedMemoryCapture(plan, track, jailDumpDir, spillDir)
+}
+
+func TestTrackedCaptureCapacityWithoutMemoryLimit(t *testing.T) {
+	f, _ := newSnapshotFixture(t)
+	if !artifacts.SupportsMemoryDiffExtents(f.stateRoot) {
+		t.Skip("requires a staging filesystem that supports Diff")
+	}
+	f.sandboxSpec.Limits.Memory = ""
+	id := seedRunningSandbox(t, f, PhaseRunning)
+	dir := filepath.Join(f.stateRoot, sandboxStateDir, id)
+	state, err := loadState(dir)
+	require.NoError(t, err)
+	state.TrackDirtyPages = true
+	state.SnapshotMemoryMiB = 4096
+	require.NoError(t, saveState(dir, state))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, memoryDiffBaseName), []byte("base"), 0600))
+	spill := withSnapshotSpill(t)
+	f.driver.snapshotFree = func(path string) int64 {
+		if path == spill {
+			return 1 << 30 // Enough for the historical default, too small for this VM.
+		}
+		return 6 << 30 // Enough for Full, too small for dense local Diff+merge.
+	}
+	f.driver.snapshotCapacityWait = time.Millisecond
+	_, err = f.driver.CreateSnapshot(t.Context(), &runtimecontract.SnapshotInput{SandboxID: id, SnapshotID: "tracked", TemplateName: "app"})
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+	require.Empty(t, f.server.snapshotDumps)
+}
+
+func TestFullFallbackCapacityExcludesDiffScratch(t *testing.T) {
+	if _, err := os.Stat("/dev/shm"); err != nil {
+		t.Skip("requires an accessible tmpfs")
+	}
+	t.Setenv("TMPDIR", "/dev/shm")
+	f, _ := newSnapshotFixture(t)
+	id := seedRunningSandbox(t, f, PhaseRunning)
+	dir := filepath.Join(f.stateRoot, sandboxStateDir, id)
+	state, err := loadState(dir)
+	require.NoError(t, err)
+	state.TrackDirtyPages = true
+	state.SnapshotMemoryMiB = 4096
+	require.NoError(t, saveState(dir, state))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, memoryDiffBaseName), []byte("base"), 0600))
+	if artifacts.SupportsMemoryDiffExtents(f.stateRoot) {
+		t.Skip("requires an unsupported Diff filesystem")
+	}
+	t.Setenv("FAST_SANDBOX_SNAPSHOT_SPILL_DIR", "")
+	f.driver.snapshotFree = func(string) int64 { return 6 << 30 }
+	f.driver.snapshotCapacityWait = time.Millisecond
+	_, err = f.driver.CreateSnapshot(t.Context(), &runtimecontract.SnapshotInput{
+		SandboxID: id, SnapshotID: "full", TemplateName: "app",
+	})
+	require.NoError(t, err)
+	require.Len(t, f.server.snapshotDumps, 1)
+	require.Equal(t, "Full", f.server.snapshotDumps[0].SnapshotType)
 }
