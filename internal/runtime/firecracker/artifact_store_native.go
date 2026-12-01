@@ -1124,7 +1124,9 @@ func (p *nativeArtifactProvider) publish(
 	if kind == fastletapi.SnapshotKindCheckpoint {
 		key = ""
 	}
+	publishStarted := time.Now()
 	outcome, uploadErr := p.publishImageWithRetry(ctx, client, "snapshot-"+artifact.SnapshotID, publishKind(kind), key, artifact.StagingDir, localConsumable)
+	publishDuration := time.Since(publishStarted)
 	if uploadErr != nil {
 		if localConsumable && errors.Is(context.Cause(ctx), runtimecontract.ErrFastletShutdown) {
 			// A graceful Fastlet restart must not tear down the staged set:
@@ -1174,7 +1176,7 @@ func (p *nativeArtifactProvider) publish(
 
 	klog.FromContext(ctx).Info("firecracker artifact published",
 		"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", producedMode,
-		"sourceRef", outcome.ManifestRef, "digest", outcome.ArtifactDigest, "sizeBytes", artifact.SizeBytes)
+		"sourceRef", outcome.ManifestRef, "digest", outcome.ArtifactDigest, "sizeBytes", artifact.SizeBytes, "publish", publishDuration.String())
 
 	return directvm.ArtifactRef{
 		Ref:             outcome.ManifestRef,
