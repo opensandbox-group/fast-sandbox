@@ -739,12 +739,14 @@ func (m *SandboxManager) dispatchDeleteAfterRetirement(sandboxUID string, metada
 	}
 }
 
+// Recover imports the runtime inventory before admission opens. Rebuilding the
+// inventory after admission opens could discard reservations with runtime work in flight.
 func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,gocyclo // ordered startup recovery sequence; refactor tracked separately
-	m.mu.Lock()
-	m.recovering = true
-	m.runtimeReady = false
-	m.routeReady = m.routePublisher == nil
-	m.mu.Unlock()
+	m.startupRecoveryMu.Lock()
+	defer m.startupRecoveryMu.Unlock()
+	if m.RuntimeReady() {
+		return errors.New("startup recovery cannot run after the runtime is ready")
+	}
 
 	managed, err := m.runtime.ListManagedSandboxes(ctx)
 	if err != nil {

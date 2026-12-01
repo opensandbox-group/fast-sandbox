@@ -41,6 +41,8 @@ type SandboxManagerConfig struct {
 }
 
 type SandboxManager struct {
+	startupRecoveryMu sync.Mutex
+
 	// Serialize recovery observations so an older successful probe cannot
 	// clear a fence observed by a concurrent snapshot failure callback.
 	recoveryMu      sync.Mutex

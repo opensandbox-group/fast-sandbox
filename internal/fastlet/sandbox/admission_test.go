@@ -1159,7 +1159,7 @@ func TestRecoverRetriesStrictOwnerRetirementBeforeRuntimeCleanup(t *testing.T) {
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
 	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
+		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RecoverOnStart: true,
 	})
 	require.NoError(t, err)
 
@@ -1435,6 +1435,7 @@ func TestRecoveryBlocksReadinessAndRestoresCapacity(t *testing.T) {
 	release()
 	require.NoError(t, <-done)
 	require.True(t, manager.Ready())
+	require.ErrorContains(t, manager.Recover(t.Context()), "startup recovery")
 	admission, recovering, _ := manager.State()
 	require.False(t, recovering)
 	require.Equal(t, 1, admission.Running)

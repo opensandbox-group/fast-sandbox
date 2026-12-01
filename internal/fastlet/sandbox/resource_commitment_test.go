@@ -428,7 +428,7 @@ func TestResourceCommitmentRuntimeFailure(t *testing.T) {
 	}
 }
 
-func TestResourceCommitmentLateDeleteLeavesReplacementCharged(t *testing.T) {
+func TestResourceCommitmentStartupRecoveryCannotOverwritePendingDelete(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	m, profile := newResourceAwareAdmissionManager(t, runtime, 5, "4", "12Gi")
 	old := resourceAwareRequest("reused-uid", profile)
@@ -443,29 +443,25 @@ func TestResourceCommitmentLateDeleteLeavesReplacementCharged(t *testing.T) {
 	waitForCommitmentBarrier(t, runtime.deleteEntered)
 	checkResourceCommitments(t, m, "1", "5Gi", true)
 
-	next := resourceAwareRequestWithLimits(old.Identity.SandboxUID, profile, "3", "8Gi")
-	next.Identity = ensureRequest(old.Identity.SandboxUID, 2, 1).Identity
-	replacement := commitmentMetadata(next, sandboxStateRunning)
-	runtime.mu.Lock()
-	runtime.managed = []*SandboxMetadata{replacement}
-	runtime.mu.Unlock()
-	require.NoError(t, m.Recover(t.Context()))
-	checkResourceCommitments(t, m, "1500m", "4Gi", true)
+	require.ErrorContains(t, m.Recover(t.Context()), "startup recovery")
+	checkResourceCommitments(t, m, "1", "5Gi", true)
 	finishDelete()
 
-	require.Eventually(t, func() bool {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		return m.deleteWorkers[old.Identity.SandboxUID] == nil
-	}, 3*time.Second, time.Millisecond)
-	checkResourceCommitments(t, m, "1500m", "4Gi", true)
-	retried, err := m.CreateSandbox(t.Context(), next)
+	waitForCommitmentPhase(t, m, old.Identity.SandboxUID, "")
+	checkResourceCommitments(t, m, "0", "0", true)
+	_, err = runtime.InspectSandbox(t.Context(), old.Identity.SandboxUID)
+	require.ErrorIs(t, err, ErrSandboxNotFound)
+
+	next := resourceAwareRequestWithLimits(old.Identity.SandboxUID, profile, "3", "8Gi")
+	next.Identity = ensureRequest(old.Identity.SandboxUID, 2, 1).Identity
+	created, err := m.CreateSandbox(t.Context(), next)
 	require.NoError(t, err)
-	require.Equal(t, fastletapi.CreateDispositionExisting, retried.Disposition)
-	require.Equal(t, next.Identity.RuntimeInstanceID, retried.Sandbox.RuntimeInstanceID)
+	require.Equal(t, fastletapi.CreateDispositionCreated, created.Disposition)
+	require.Equal(t, next.Identity.RuntimeInstanceID, created.Sandbox.RuntimeInstanceID)
+	checkResourceCommitments(t, m, "1500m", "4Gi", true)
 }
 
-func TestResourceCommitmentLateCreateLeavesReplacementCharged(t *testing.T) {
+func TestResourceCommitmentStartupRecoveryCannotOverwritePendingCreate(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	ensureBlock, finishEnsure := commitmentBarrier(t)
 	runtime.ensureEntered, runtime.ensureBlock = make(chan struct{}, 1), ensureBlock
@@ -479,31 +475,31 @@ func TestResourceCommitmentLateCreateLeavesReplacementCharged(t *testing.T) {
 	waitForCommitmentBarrier(t, runtime.ensureEntered)
 	checkResourceCommitments(t, m, "1", "5Gi", true)
 
-	next := resourceAwareRequestWithLimits(old.Identity.SandboxUID, profile, "3", "8Gi")
-	next.Identity = ensureRequest(old.Identity.SandboxUID, 2, 1).Identity
-	runtime.mu.Lock()
-	runtime.managed = []*SandboxMetadata{commitmentMetadata(next, sandboxStateRunning)}
-	runtime.mu.Unlock()
-	require.NoError(t, m.Recover(t.Context()))
+	recoveryErr := m.Recover(t.Context())
 	finishEnsure()
 	select {
 	case err := <-createDone:
-		requireFastletCode(t, err, fastletapi.ErrorConflict)
+		require.NoError(t, err, "startup recovery must not discard an admitted Create")
 	case <-time.After(3 * time.Second):
-		t.Fatal("stale Create did not return after the runtime completed")
+		t.Fatal("Create did not return after the runtime completed")
 	}
-	checkResourceCommitments(t, m, "1500m", "4Gi", true)
-	existing, err := m.CreateSandbox(t.Context(), next)
+	require.ErrorContains(t, recoveryErr, "startup recovery")
+	checkResourceCommitments(t, m, "1", "5Gi", true)
+	persisted, err := runtime.InspectSandbox(t.Context(), old.Identity.SandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, old.Identity.RuntimeInstanceID, persisted.Config.Identity.RuntimeInstanceID)
+	existing, err := m.CreateSandbox(t.Context(), old)
 	require.NoError(t, err)
 	require.Equal(t, fastletapi.CreateDispositionExisting, existing.Disposition)
-	require.Equal(t, next.Identity.RuntimeInstanceID, existing.Sandbox.RuntimeInstanceID)
+	require.Equal(t, persisted.Config.Identity.RuntimeInstanceID, existing.Sandbox.RuntimeInstanceID)
 }
 
 func TestResourceCommitmentRecoverAndRemoveInvalidLimits(t *testing.T) {
 	base := newAdmissionRuntime()
 	runtime := &recoveryAdmissionRuntime{admissionRuntime: base}
-	m, profile := newResourceAwareAdmissionManager(t, runtime, 8, "4", "12Gi")
-	_, err := m.CreateSandbox(t.Context(), resourceAwareRequest("before-recovery", profile))
+	config, profile := resourceAwareAdmissionConfig(8, "4", "12Gi")
+	config.RecoverOnStart = true
+	m, err := NewSandboxManagerWithConfig(runtime, config)
 	require.NoError(t, err)
 	live := commitmentMetadata(resourceAwareRequestWithLimits("live", profile, "3", "3Gi"), sandboxStateRunning)
 	badCPU := commitmentMetadata(resourceAwareRequest("bad-cpu", profile), sandboxStateRunning)
@@ -526,7 +522,6 @@ func TestResourceCommitmentRecoverAndRemoveInvalidLimits(t *testing.T) {
 		return base.DeleteSandbox(ctx, cleaned.Config.Identity.SandboxUID)
 	}
 	// Only the final inventory contributes new commitments.
-	require.NoError(t, base.DeleteSandbox(t.Context(), "before-recovery"))
 	require.NoError(t, m.Recover(t.Context()))
 	invalid := checkResourceCommitments(t, m, "0", "0", false)
 	req := resourceAwareRequest("candidate", profile)
