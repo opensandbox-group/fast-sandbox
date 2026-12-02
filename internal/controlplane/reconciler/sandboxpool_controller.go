@@ -42,6 +42,7 @@ import (
 	"fast-sandbox/internal/fastletauth"
 	"fast-sandbox/internal/fastletsettings"
 	"fast-sandbox/internal/nodecleanup"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 	"fast-sandbox/internal/runtimeenv"
@@ -160,6 +161,7 @@ var (
 
 // Reconcile manages the lifecycle of Fastlet Pods based on the demand from Sandboxes.
 func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) { //nolint:gocognit,gocyclo,maintidx // pre-existing reconcile state machine; refactor tracked separately
+	ctx = observability.WithoutTracing(ctx)
 	logger := klog.FromContext(ctx)
 
 	var pool apiv1alpha2.SandboxPool

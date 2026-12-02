@@ -29,6 +29,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/artifactstore"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	"fast-sandbox/internal/registryconfig"
 )
@@ -121,6 +122,7 @@ type SandboxTemplateReconciler struct {
 
 // Reconcile drives one SandboxTemplate towards its desired build state.
 func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) { //nolint:gocognit,maintidx // pre-existing reconcile state machine; refactor tracked separately
+	ctx = observability.WithoutTracing(ctx)
 	logger := klog.FromContext(ctx)
 	var template apiv1alpha2.SandboxTemplate
 	if err := r.Get(ctx, request.NamespacedName, &template); err != nil {

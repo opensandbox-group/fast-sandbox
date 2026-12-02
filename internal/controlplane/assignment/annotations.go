@@ -17,10 +17,6 @@ const (
 	AnnotationRequestID = "sandbox.fast.io/request-id"
 	// AnnotationCreateSpecHash binds a request ID to its immutable create intent.
 	AnnotationCreateSpecHash = "sandbox.fast.io/create-spec-hash"
-	// AnnotationTraceparent stores the W3C traceparent of the latest control-plane
-	// request that created or mutated the object so asynchronous Controller
-	// reconciles can attach an OTel Span Link back to the caller trace.
-	AnnotationTraceparent = "sandbox.fast.io/traceparent"
 	// AnnotationResourcePolicyHash identifies the Pool policy used to derive
 	// the diagnostic request projection.
 	AnnotationResourcePolicyHash    = "fast-sandbox.io/resource-policy-hash"

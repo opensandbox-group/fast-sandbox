@@ -17,7 +17,6 @@ import (
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
-	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/observability"
 )
 
@@ -126,12 +125,6 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 			return nil
 		}
 		current.Spec.State = state
-		if tp := observability.TraceparentFromContext(ctx); tp != "" {
-			if current.Annotations == nil {
-				current.Annotations = map[string]string{}
-			}
-			current.Annotations[assignment.AnnotationTraceparent] = tp
-		}
 		if err := s.K8sClient.Update(ctx, &current); err != nil {
 			return err
 		}

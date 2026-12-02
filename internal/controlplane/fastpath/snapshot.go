@@ -187,9 +187,6 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 		return nil, err
 	}
 	snapshot := snapshotFromCreateRequest(request, sandbox, specHash)
-	if tp := observability.TraceparentFromContext(ctx); tp != "" {
-		snapshot.Annotations[assignment.AnnotationTraceparent] = tp
-	}
 	snapshot, err = s.acceptSnapshotIntent(ctx, snapshot)
 	if err != nil {
 		return nil, err

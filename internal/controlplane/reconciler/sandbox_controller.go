@@ -50,29 +50,14 @@ type SandboxReconciler struct {
 	MaxConcurrentReconciles int
 }
 
-func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (_ ctrl.Result, resultErr error) {
+func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
+	ctx = observability.WithoutTracing(ctx)
 	ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: request.Namespace, SandboxName: request.Name})
 	var sandbox apiv1alpha2.Sandbox
 	if err := r.Get(ctx, request.NamespacedName, &sandbox); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		_, span := observability.Start(ctx, "controller.reconcile Sandbox")
-		observability.End(span, err)
-		return ctrl.Result{}, err
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ctx = observability.WithIdentity(ctx, sandboxObservabilityIdentity(&sandbox))
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
-	}
-	if steadyStateNoopReconcile(&sandbox, now, r.Orchestrator) {
-		ctx = observability.WithoutTracing(ctx)
-	} else {
-		var endReconcile func()
-		ctx, endReconcile = startLinkedReconcileSpan(ctx, "controller.reconcile Sandbox", sandbox.Annotations[assignment.AnnotationTraceparent], &resultErr)
-		defer endReconcile()
-	}
 	if r.Orchestrator == nil {
 		return ctrl.Result{}, errors.New("Sandbox orchestrator is not configured")
 	}
@@ -91,6 +76,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if resetPending(&sandbox) {
 		return r.reconcileReset(ctx, orchestrator, &sandbox)
 	}
+	now := time.Now()
+	if r.Now != nil {
+		now = r.Now()
+	}
 	if expirationPending(&sandbox, now) {
 		return r.reconcileExpiration(ctx, orchestrator, &sandbox)
 	}
@@ -106,52 +95,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		return r.reconcilePause(ctx, orchestrator, &sandbox)
 	}
 	return r.reconcileEnsure(ctx, orchestrator, &sandbox)
-}
-
-func startLinkedReconcileSpan(ctx context.Context, name, traceparent string, resultErr *error) (context.Context, func()) {
-	ctx, span := observability.StartLinked(ctx, name, traceparent)
-	return ctx, func() { observability.End(span, *resultErr) }
-}
-
-// steadyStateNoopReconcile identifies periodic resyncs and status-echo
-// reconciles on already-converged Sandboxes so routine observation polls do
-// not flood tracing backends while every lifecycle transition stays traced.
-func steadyStateNoopReconcile(sandbox *apiv1alpha2.Sandbox, now time.Time, orchestrator *orchestration.Orchestrator) bool {
-	if sandbox == nil || sandbox.DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(sandbox, FinalizerName) {
-		return false
-	}
-	if resetPending(sandbox) || expirationPending(sandbox, now) || terminalRuntimeFailureRecorded(sandbox) {
-		return false
-	}
-	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing && sandbox.Status.Runtime.Checkpoint != nil {
-		return false
-	}
-	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused {
-		return sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused && sandbox.Status.Placement.FastletName == ""
-	}
-	if orchestrator != nil && orchestrator.FastPathCreateActive(client.ObjectKeyFromObject(sandbox)) && sandbox.Status.Placement.FastletName != "" {
-		return true
-	}
-	return sandbox.Status.Runtime.State == apiv1alpha2.RuntimeReady &&
-		sandbox.Status.DataPlane.State == apiv1alpha2.DataPlaneReady &&
-		sandbox.Status.ObservedGeneration == sandbox.Generation &&
-		sandbox.Status.Runtime.Checkpoint == nil &&
-		sandbox.Status.Placement.FastletName != "" &&
-		sandbox.Status.Placement.Recovery == nil &&
-		sandboxActionBindingsReady(sandbox)
-}
-
-func sandboxActionBindingsReady(sandbox *apiv1alpha2.Sandbox) bool {
-	if len(sandbox.Status.ActionBindings) != len(sandbox.Spec.ActionBindings) {
-		return false
-	}
-	for index, desired := range sandbox.Spec.ActionBindings {
-		observed := sandbox.Status.ActionBindings[index]
-		if observed.Handler != desired.Handler || observed.State != apiv1alpha2.ActionReady {
-			return false
-		}
-	}
-	return true
 }
 
 // reconcileTerminalRuntimeFailure acknowledges a Fastlet-retained terminal
@@ -547,12 +490,10 @@ func (r *SandboxReconciler) reconcilePodLost(ctx context.Context, orchestrator *
 	return ctrl.Result{}, err
 }
 
-func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
+func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(sandbox, FinalizerName) {
 		return ctrl.Result{}, nil
 	}
-	ctx, span := observability.Start(ctx, "controller.delete.sandbox")
-	defer func() { observability.End(span, resultErr) }()
 	done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
 	if err != nil {
 		return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
@@ -566,20 +507,17 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 		}
 		return ctrl.Result{RequeueAfter: DeletionPollInterval}, nil
 	}
-	finCtx, finSpan := observability.Start(ctx, "controller.delete.finalizer_remove")
-	finErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var current apiv1alpha2.Sandbox
-		if err := r.Get(finCtx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
+		if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
 			return client.IgnoreNotFound(err)
 		}
 		if current.UID != sandbox.UID || current.Annotations[assignment.AnnotationAssignment] != sandbox.Annotations[assignment.AnnotationAssignment] {
 			return assignment.ErrAssignmentAnnotationChanged
 		}
 		controllerutil.RemoveFinalizer(&current, FinalizerName)
-		return r.Update(finCtx, &current)
+		return r.Update(ctx, &current)
 	})
-	observability.End(finSpan, finErr)
-	return ctrl.Result{}, finErr
 }
 
 func (r *SandboxReconciler) reconcileExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
@@ -662,9 +600,7 @@ func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrat
 // ensureAssignedRuntimeDeleted cleans up one already-resolved assignment. A
 // missing or replaced owning Pod completes acknowledgement without changing
 // the durable Sandbox decision; temporary registry loss does not.
-func (r *SandboxReconciler) ensureAssignedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (_ bool, resultErr error) {
-	ctx, span := observability.Start(ctx, "controller.delete.ensure_runtime")
-	defer func() { observability.End(span, resultErr) }()
+func (r *SandboxReconciler) ensureAssignedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
 	if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {

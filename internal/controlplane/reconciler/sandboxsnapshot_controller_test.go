@@ -28,7 +28,6 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
-	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -713,7 +712,7 @@ func TestSnapshotObservePinnedAcrossReassignment(t *testing.T) {
 	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
 }
 
-func TestSnapshotReconcileRecordsStageSpans(t *testing.T) {
+func TestSnapshotReconcileSuppressesTracing(t *testing.T) {
 	spans := observabilitytest.Install(t)
 	harness, _ := newSnapshotReconcilerHarness(t)
 
@@ -723,41 +722,5 @@ func TestSnapshotReconcileRecordsStageSpans(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
-	for _, name := range []string{"controller.snapshot.trigger", "controller.snapshot.observe"} {
-		recorded := spans.Named(name)
-		require.Len(t, recorded, 1, "expected one %s span", name)
-		snapName, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.snapshot_name")
-		require.True(t, ok)
-		require.Equal(t, "snap-a", snapName)
-	}
-
-	// Reconciling an already-terminal SandboxSnapshot is a noop and emits no new spans.
-	beforeCount := len(spans.Named("controller.reconcile SandboxSnapshot"))
-	_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-a"))
-	require.NoError(t, err)
-	require.Equal(t, beforeCount, len(spans.Named("controller.reconcile SandboxSnapshot")), "terminal snapshot reconcile must not emit spans")
-}
-
-func TestSnapshotReconcileLinksCallerTraceparent(t *testing.T) {
-	spans := observabilitytest.Install(t)
-	harness, _ := newSnapshotReconcilerHarness(t)
-
-	callerCtx, caller := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
-	tp := observability.TraceparentFromContext(callerCtx)
-	caller.End()
-
-	snapshot := getSnapshot(t, harness, "snap-a")
-	if snapshot.Annotations == nil {
-		snapshot.Annotations = map[string]string{}
-	}
-	snapshot.Annotations[assignment.AnnotationTraceparent] = tp
-	require.NoError(t, harness.k8sClient.Update(t.Context(), snapshot))
-
-	_, err := harness.reconciler.Reconcile(t.Context(), snapshotRequestFor("snap-a"))
-	require.NoError(t, err)
-	reconciles := spans.Named("controller.reconcile SandboxSnapshot")
-	require.Len(t, reconciles, 1)
-	require.Len(t, reconciles[0].Links(), 1)
-	require.Equal(t, caller.SpanContext().TraceID(), reconciles[0].Links()[0].SpanContext.TraceID())
-	require.Equal(t, caller.SpanContext().SpanID(), reconciles[0].Links()[0].SpanContext.SpanID())
+	require.Empty(t, spans.Ended(), "background SandboxSnapshot reconciles must not emit spans")
 }

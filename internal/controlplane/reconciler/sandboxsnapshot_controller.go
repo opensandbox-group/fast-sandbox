@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
@@ -70,27 +69,17 @@ type SandboxSnapshotReconciler struct {
 	MaxConcurrentReconciles int
 }
 
-func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.Request) (_ ctrl.Result, resultErr error) {
+func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	// The reconciled object is the SandboxSnapshot, not a Sandbox: key the
 	// logs by the snapshot name and refine with the target Sandbox identity
 	// once resolveTarget succeeds (see enrichSnapshotIdentity).
+	ctx = observability.WithoutTracing(ctx)
 	ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: request.Namespace})
 	ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues("snapshot", request.Name))
 	var snapshot apiv1alpha2.SandboxSnapshot
 	if err := r.Get(ctx, request.NamespacedName, &snapshot); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		_, span := observability.Start(ctx, "controller.reconcile SandboxSnapshot")
-		observability.End(span, err)
-		return ctrl.Result{}, err
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if snapshot.DeletionTimestamp == nil && controllerutil.ContainsFinalizer(&snapshot, SandboxSnapshotFinalizerName) && snapshot.Status.Phase.Terminal() {
-		return ctrl.Result{}, nil
-	}
-	var endReconcile func()
-	ctx, endReconcile = startLinkedReconcileSpan(ctx, "controller.reconcile SandboxSnapshot", snapshot.Annotations[assignment.AnnotationTraceparent], &resultErr)
-	defer endReconcile()
 	if r.Orchestrator == nil {
 		return ctrl.Result{}, errors.New("Sandbox orchestrator is not configured")
 	}
@@ -103,6 +92,9 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{Requeue: true}, nil
+	}
+	if snapshot.Status.Phase.Terminal() {
+		return ctrl.Result{}, nil
 	}
 	now := time.Now()
 	if r.Now != nil {
@@ -194,18 +186,8 @@ func (r *SandboxSnapshotReconciler) resolveTarget(ctx context.Context, snapshot 
 	return &sandbox, nil, nil
 }
 
-func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
-	ctx, span := observability.Start(ctx, "controller.snapshot.trigger",
-		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
-		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
-		attribute.String("fast_sandbox.snapshot_mode", string(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))),
-	)
-	defer func() { observability.End(span, resultErr) }()
-	// When the Controller watch beats fastpath.snapshot.fastlet_trigger by
-	// milliseconds, propagate the initiating RPC's traceparent so the Fastlet
-	// snapshot worker still joins the caller's CreateSandboxSnapshot trace.
-	triggerCtx := observability.ContextWithRemoteTraceparent(ctx, snapshot.Annotations[assignment.AnnotationTraceparent])
-	observed, err := r.Orchestrator.CreateSnapshot(triggerCtx, snapshot, sandbox)
+func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+	observed, err := r.Orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
 	if err != nil {
 		return r.handleSnapshotCallError(ctx, snapshot, sandbox, err)
 	}
@@ -221,13 +203,7 @@ func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapsh
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil
 }
 
-func (r *SandboxSnapshotReconciler) reconcileObserve(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
-	ctx, span := observability.Start(ctx, "controller.snapshot.observe",
-		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
-		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
-		attribute.String("fast_sandbox.snapshot_id", snapshot.Status.SnapshotID),
-	)
-	defer func() { observability.End(span, resultErr) }()
+func (r *SandboxSnapshotReconciler) reconcileObserve(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	observed, err := r.Orchestrator.ObserveSnapshot(ctx, snapshot, sandbox)
 	if err != nil {
 		var failure *fastletapi.FastletError
@@ -324,13 +300,7 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 	sandbox, result, resolveErr := r.resolveTarget(ctx, snapshot)
 	if resolveErr == nil && result == nil && sandbox != nil {
 		ctx = enrichSnapshotIdentity(ctx, sandbox)
-		delCtx, delSpan := observability.Start(ctx, "controller.snapshot.delete_local",
-			attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
-			attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
-			attribute.String("fast_sandbox.snapshot_id", snapshot.Status.SnapshotID),
-		)
-		deleteErr := r.Orchestrator.DeleteSnapshot(delCtx, snapshot, sandbox)
-		observability.End(delSpan, deleteErr)
+		deleteErr := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox)
 		if deleteErr != nil && !orchestration.IsNotFound(deleteErr) {
 			var failure *fastletapi.FastletError
 			if errors.As(deleteErr, &failure) && failure.Code == fastletapi.ErrorRuntimeUnavailable {
@@ -358,16 +328,10 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 
 // Remote cleanup belongs to the controller, not to the source VM's Fastlet:
 // the source and its node may already be gone when the snapshot is deleted.
-func (r *SandboxSnapshotReconciler) deletePublishedOCISnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (resultErr error) {
+func (r *SandboxSnapshotReconciler) deletePublishedOCISnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) error {
 	if !strings.HasPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix) {
 		return nil
 	}
-	ctx, span := observability.Start(ctx, "controller.snapshot.delete_remote",
-		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
-		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
-		attribute.String("fast_sandbox.snapshot_id", snapshot.Status.SnapshotID),
-	)
-	defer func() { observability.End(span, resultErr) }()
 	if err := ocitemplate.ValidateDigestReference(snapshot.Status.ManifestRef, snapshot.Status.ArtifactDigest); err != nil {
 		return err
 	}

@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -27,7 +26,6 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
-	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -97,12 +95,8 @@ func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *or
 
 // triggerPause registers the checkpoint task. Admission is idempotent per
 // derived checkpoint id, so an unknown outcome replays the same task.
-func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
+func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	checkpointID := pauseCheckpointID(sandbox)
-	ctx, span := observability.Start(ctx, "controller.pause.trigger",
-		attribute.String("fast_sandbox.checkpoint_id", checkpointID),
-	)
-	defer func() { observability.End(span, resultErr) }()
 	observed, err := orchestrator.CreateCheckpoint(ctx, sandbox, checkpointID)
 	if err != nil {
 		return r.handlePauseCallError(ctx, sandbox, checkpointID, err)
@@ -116,12 +110,8 @@ func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orch
 }
 
 // observePause polls the admitted checkpoint task.
-func (r *SandboxReconciler) observePause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (_ ctrl.Result, resultErr error) {
+func (r *SandboxReconciler) observePause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	checkpointID := pauseCheckpointID(sandbox)
-	ctx, span := observability.Start(ctx, "controller.pause.observe",
-		attribute.String("fast_sandbox.checkpoint_id", checkpointID),
-	)
-	defer func() { observability.End(span, resultErr) }()
 	observed, err := orchestrator.ObserveCheckpoint(ctx, sandbox, checkpointID)
 	if err != nil {
 		var failure *fastletapi.FastletError
@@ -172,11 +162,7 @@ func (r *SandboxReconciler) projectPauseObservation(ctx context.Context, orchest
 // persistPauseCheckpoint records the durable artifact address BEFORE the
 // runtime is touched. The state stays Pausing (the Sandbox is not resumable
 // until the runtime is released), but the address is already safe.
-func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string, observed *fastletapi.SnapshotStatus) (_ ctrl.Result, resultErr error) {
-	ctx, span := observability.Start(ctx, "controller.pause.persist_checkpoint",
-		attribute.String("fast_sandbox.checkpoint_id", checkpointID),
-	)
-	defer func() { observability.End(span, resultErr) }()
+func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string, observed *fastletapi.SnapshotStatus) (ctrl.Result, error) {
 	envelope, err := assignment.EffectiveAssignment(sandbox)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -207,11 +193,7 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 
 // releasePausedRuntime deletes the runtime and releases the durable
 // assignment, then marks the Sandbox Paused.
-func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string) (_ ctrl.Result, resultErr error) {
-	ctx, span := observability.Start(ctx, "controller.pause.release_runtime",
-		attribute.String("fast_sandbox.checkpoint_id", checkpointID),
-	)
-	defer func() { observability.End(span, resultErr) }()
+func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string) (ctrl.Result, error) {
 	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -253,12 +235,7 @@ func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrat
 // retryPause abandons a transiently failed attempt and schedules a new one:
 // the epoch advances, the old task record is dropped best-effort, and the
 // runtime stays Ready.
-func (r *SandboxReconciler) retryPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID, reason, message string) (_ ctrl.Result, resultErr error) {
-	ctx, span := observability.Start(ctx, "controller.pause.retry",
-		attribute.String("fast_sandbox.checkpoint_id", checkpointID),
-		attribute.String("fast_sandbox.pause_retry_reason", reason),
-	)
-	defer func() { observability.End(span, resultErr) }()
+func (r *SandboxReconciler) retryPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID, reason, message string) (ctrl.Result, error) {
 	klog.FromContext(ctx).Info("sandbox pause attempt failed; retrying with a new attempt epoch",
 		"sandbox", sandbox.Name, "checkpointID", checkpointID, "reason", reason, "message", message)
 	if err := orchestrator.DeleteCheckpoint(ctx, sandbox, checkpointID); err != nil {

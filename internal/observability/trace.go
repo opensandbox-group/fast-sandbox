@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"crypto/rand"
 	"net/http"
 
 	"go.opentelemetry.io/otel"
@@ -26,11 +27,37 @@ type identityContextKey struct{}
 
 type tracingSuppressedKey struct{}
 
-// WithoutTracing returns a context under which Start records nothing, so
-// periodic traffic such as the heartbeat produces no span itself and the work
-// it triggers does not reach the exporter either.
+// WithoutTracing returns a context under which Start records nothing locally
+// and outbound propagation emits a valid unsampled W3C traceparent
+// (trace-flags=00), so periodic traffic and background reconciles do not
+// trigger new root traces in downstream services using ParentBased sampling.
 func WithoutTracing(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() || sc.IsSampled() {
+		ctx = trace.ContextWithSpanContext(ctx, unsampledSpanContext())
+	}
 	return context.WithValue(ctx, tracingSuppressedKey{}, true)
+}
+
+func unsampledSpanContext() trace.SpanContext {
+	var traceID trace.TraceID
+	var spanID trace.SpanID
+	_, _ = rand.Read(traceID[:])
+	_, _ = rand.Read(spanID[:])
+	// Guarantee non-zero W3C IDs even if rand.Read ever returned all zeros.
+	if !traceID.IsValid() {
+		traceID[len(traceID)-1] = 1
+	}
+	if !spanID.IsValid() {
+		spanID[len(spanID)-1] = 1
+	}
+	return trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: traceID,
+		SpanID:  spanID,
+	})
 }
 
 // Identity contains high-cardinality lifecycle fences that belong in traces
@@ -51,44 +78,31 @@ type Identity struct {
 // default provider is a no-op, allowing deployments to install an SDK/exporter
 // without coupling core packages to one collector implementation.
 func Start(ctx context.Context, name string, attributes ...attribute.KeyValue) (context.Context, trace.Span) {
-	return start(ctx, name, trace.SpanKindInternal, nil, attributes...)
-}
-
-// StartLinked creates an internal span linked to the W3C traceparent string
-// when present and valid. Used at asynchronous CRD reconcile boundaries to
-// connect controller work back to the initiating RPC without fusing lifetimes.
-func StartLinked(ctx context.Context, name, traceparent string, attributes ...attribute.KeyValue) (context.Context, trace.Span) {
-	var links []trace.Link
-	if linked := spanContextFromTraceparent(traceparent); linked.IsValid() {
-		links = []trace.Link{{SpanContext: linked}}
-	}
-	return start(ctx, name, trace.SpanKindInternal, links, attributes...)
+	return start(ctx, name, trace.SpanKindInternal, attributes...)
 }
 
 func StartClient(ctx context.Context, name string, attributes ...attribute.KeyValue) (context.Context, trace.Span) {
-	return start(ctx, name, trace.SpanKindClient, nil, attributes...)
+	return start(ctx, name, trace.SpanKindClient, attributes...)
 }
 
 func StartServer(ctx context.Context, name string, attributes ...attribute.KeyValue) (context.Context, trace.Span) {
-	return start(ctx, name, trace.SpanKindServer, nil, attributes...)
+	return start(ctx, name, trace.SpanKindServer, attributes...)
 }
 
-func start(ctx context.Context, name string, kind trace.SpanKind, links []trace.Link, attributes ...attribute.KeyValue) (context.Context, trace.Span) { //nolint:spancheck // start helpers return the span; callers end it via observability.End
+func start(ctx context.Context, name string, kind trace.SpanKind, attributes ...attribute.KeyValue) (context.Context, trace.Span) { //nolint:spancheck // start helpers return the span; callers end it via observability.End
 	if suppressed, _ := ctx.Value(tracingSuppressedKey{}).(bool); suppressed {
-		ctx, span := suppressedTracer.Start(ctx, name) //nolint:spancheck // no-op span: nothing to end
-		return ctx, span                               //nolint:spancheck // no-op span: nothing to end
+		_, span := suppressedTracer.Start(ctx, name) //nolint:spancheck // no-op span: nothing to end
+		return ctx, span                             //nolint:spancheck // keep unsampled SpanContext on ctx for outbound InjectHTTP
 	}
 	if identity, ok := ctx.Value(identityContextKey{}).(Identity); ok {
 		identityAttributes, _ := identityFields(identity)
 		attributes = append(attributes, identityAttributes...)
 	}
-	options := make([]trace.SpanStartOption, 0, 3)
-	options = append(options, trace.WithSpanKind(kind), trace.WithAttributes(attributes...))
-	if len(links) > 0 {
-		options = append(options, trace.WithLinks(links...))
-	}
-	ctx, span := otel.Tracer(instrumentationName).Start(ctx, name, options...) //nolint:spancheck // start helpers return the span; callers end it via observability.End
-	return ctx, span                                                           //nolint:spancheck // callers end the span via observability.End
+	ctx, span := otel.Tracer(instrumentationName).Start(ctx, name, //nolint:spancheck // start helpers return the span; callers end it via observability.End
+		trace.WithSpanKind(kind),
+		trace.WithAttributes(attributes...),
+	)
+	return ctx, span //nolint:spancheck // callers end the span via observability.End
 }
 
 func End(span trace.Span, err error) {
@@ -142,36 +156,13 @@ func ExtractHTTP(ctx context.Context, header http.Header) context.Context {
 }
 
 func InjectHTTP(ctx context.Context, header http.Header) {
+	if suppressed, _ := ctx.Value(tracingSuppressedKey{}).(bool); suppressed {
+		sc := trace.SpanContextFromContext(ctx)
+		if !sc.IsValid() || sc.IsSampled() {
+			ctx = trace.ContextWithSpanContext(ctx, unsampledSpanContext())
+		}
+	}
 	wirePropagator.Inject(ctx, propagation.HeaderCarrier(header))
-}
-
-// TraceparentFromContext serializes the active span context as a W3C
-// traceparent string, returning empty when ctx carries no valid span.
-func TraceparentFromContext(ctx context.Context) string {
-	if ctx == nil || !trace.SpanContextFromContext(ctx).IsValid() {
-		return ""
-	}
-	carrier := propagation.MapCarrier{}
-	wirePropagator.Inject(ctx, carrier)
-	return carrier["traceparent"]
-}
-
-// ContextWithRemoteTraceparent attaches the parsed remote span context from a
-// W3C traceparent string to ctx. Invalid or empty strings leave ctx unchanged.
-func ContextWithRemoteTraceparent(ctx context.Context, traceparent string) context.Context {
-	linked := spanContextFromTraceparent(traceparent)
-	if !linked.IsValid() {
-		return ctx
-	}
-	return trace.ContextWithRemoteSpanContext(ctx, linked)
-}
-
-func spanContextFromTraceparent(traceparent string) trace.SpanContext {
-	if traceparent == "" {
-		return trace.SpanContext{}
-	}
-	extracted := wirePropagator.Extract(context.Background(), propagation.MapCarrier{"traceparent": traceparent})
-	return trace.SpanContextFromContext(extracted)
 }
 
 // StartHTTPServer extracts an upstream W3C context before starting a server span.
