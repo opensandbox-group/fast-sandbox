@@ -28,6 +28,7 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -723,4 +724,43 @@ func TestSnapshotReconcileSuppressesTracing(t *testing.T) {
 	}
 	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
 	require.Empty(t, spans.Ended(), "background SandboxSnapshot reconciles must not emit spans")
+}
+
+func TestSnapshotReconcileTriggerContinuesPersistedRequestTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	// The request arrived with vendor state; the trigger must carry both W3C
+	// fields to the Fastlet exactly like the Fast-Path hop would have.
+	incoming := httptest.NewRequest("POST", "http://fastpath/fastpath.v2.FastPathService/CreateSandboxSnapshot", nil)
+	incoming.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	incoming.Header.Set("Tracestate", "vendor=abc")
+	requestCtx, request := observability.Start(observability.ExtractHTTP(incoming.Context(), incoming.Header), "grpc.server CreateSandboxSnapshot")
+	persisted := observability.TraceFromContext(requestCtx)
+	request.End()
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-a", Namespace: "default", UID: types.UID("snapshot-uid-a"),
+			Annotations: map[string]string{assignment.AnnotationTraceParent: persisted.Parent, assignment.AnnotationTraceState: persisted.State}},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef:   apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			TemplateName: "app-v2",
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+
+	// Reconcile 1: finalizer, Reconcile 2: trigger, Reconcile 3: observe -> Succeeded.
+	for range 3 {
+		_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-a"))
+		require.NoError(t, err)
+	}
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
+
+	harness.fastlet.mu.Lock()
+	trigger := harness.fastlet.snapshotCreateTrace
+	harness.fastlet.mu.Unlock()
+	require.True(t, trigger.IsSampled(), "the Fastlet trigger must reach the Fastlet sampled, or its whole worker subtree is dropped")
+	require.Equal(t, request.SpanContext().TraceID(), trigger.TraceID())
+	require.Equal(t, request.SpanContext().SpanID(), trigger.SpanID(), "the trigger nests under the request that created the intent")
+	require.Equal(t, "vendor=abc", trigger.TraceState().String(), "the vendor state rides along with the parent")
+	ended := spans.Ended()
+	require.Len(t, ended, 1, "only this test's own request span may be recorded; the reconcile and its observe polls stay under WithoutTracing")
+	require.Equal(t, "grpc.server CreateSandboxSnapshot", ended[0].Name())
 }
