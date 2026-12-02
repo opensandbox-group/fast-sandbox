@@ -43,6 +43,14 @@ func (e *Shortage) Error() string {
 
 func (*Shortage) Unwrap() error { return runtimecontract.ErrInsufficientStorage }
 
+// MetadataError classifies allocation failures before capture side effects.
+func MetadataError(err error) error {
+	if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) {
+		return &Shortage{Cause: err}
+	}
+	return err
+}
+
 // Physical reports whether freeing filesystem space can help this admission.
 func (e *Shortage) Physical() bool { return e.Cause != nil || e.Free < e.Need }
 
@@ -66,11 +74,7 @@ type Reservation struct {
 func (r *Reservation) Release() { _ = r.File.Close() }
 
 func Reserve(ctx context.Context, stateRoot string, need int64, freeBytes func(string) (int64, error)) (_ *Reservation, resultErr error) {
-	defer func() {
-		if errors.Is(resultErr, unix.ENOSPC) || errors.Is(resultErr, unix.EDQUOT) {
-			resultErr = &Shortage{Need: need, Cause: resultErr}
-		}
-	}()
+	defer func() { resultErr = MetadataError(resultErr) }()
 	if need <= 0 {
 		return nil, fmt.Errorf("invalid snapshot staging footprint: %d bytes", need)
 	}
@@ -188,7 +192,7 @@ func activeSnapshotReservations(ctx context.Context, stateRoot, dir string) (int
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if entry.Name() == LockName || isWriterDirectory(entry.Name()) {
+		if entry.Name() == LockName || isWriterDirectory(entry.Name()) || isPackIntent(entry.Name()) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -217,6 +221,12 @@ func snapshotReservationBytes(ctx context.Context, stateRoot, path string) (int6
 		finished, err := reapWriter(ctx, stateRoot, path)
 		if err != nil {
 			return 0, err
+		}
+		if finished {
+			finished, err = reapPack(stateRoot, path)
+			if err != nil {
+				return 0, err
+			}
 		}
 		if finished {
 			// Reclaim only the inactive record. Existing recovery owns other staging.

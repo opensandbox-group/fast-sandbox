@@ -11,10 +11,12 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/spf13/cobra"
+
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 const (
-	packActiveMarker  = ".pack-resources-active"
+	packActiveMarker  = snapshotcapacity.PackActiveMarker
 	packPhasePrepared = "prepared"
 	packPhaseAdding   = "adding"
 	packPhaseAttached = "attached"
@@ -122,8 +124,10 @@ func recoverPack(ctx context.Context, bundle string, devices deviceReleaser, unm
 		return err
 	}
 
-	if err := os.RemoveAll(work); err != nil {
+	// The mount and device are gone. Retire the marker while work still
+	// exists so an interrupted recovery can never leave an ambiguous marker.
+	if err := os.Remove(marker); err != nil {
 		return err
 	}
-	return os.Remove(marker)
+	return os.RemoveAll(work)
 }

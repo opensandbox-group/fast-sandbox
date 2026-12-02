@@ -205,7 +205,7 @@ func (d *Driver) publishOCISnapshot(ctx context.Context, plan dumpPlan, sizeByte
 
 func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func()) (*runtimecontract.SnapshotResult, error) {
 	defer func() {
-		if _, err := os.Stat(filepath.Join(plan.staging, ".pack-resources-active")); err == nil {
+		if _, err := os.Lstat(filepath.Join(plan.staging, snapshotcapacity.PackActiveMarker)); !errors.Is(err, os.ErrNotExist) {
 			klog.ErrorS(fmt.Errorf("pack resources may still be active"), "checkpoint backing files retained for recovery", "staging", plan.staging)
 			return
 		}
@@ -255,7 +255,9 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		pack = exec.CommandContext(ctx, "fsb-vm", args...)
 	}
 	if output, err := pack.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("package OCI snapshot: %w: %s", err, output)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return nil, errors.Join(fmt.Errorf("package OCI snapshot: %w: %s", err, output), d.cleanupSnapshotStaging(cleanup, plan.staging))
 	}
 	if onPublishing != nil {
 		onPublishing()
@@ -321,7 +323,7 @@ func prepareOCISnapshot(plan dumpPlan) (bool, error) {
 
 // cleanupSnapshotStaging must release pack mounts and devices before deleting their backing files.
 func (d *Driver) cleanupSnapshotStaging(ctx context.Context, staging string) error {
-	if _, err := os.Stat(filepath.Join(staging, ".pack-resources-active")); err == nil {
+	if _, err := os.Lstat(filepath.Join(staging, snapshotcapacity.PackActiveMarker)); err == nil {
 		args := append(d.fsbArgs(), "--build-work-dir", filepath.Join(staging, "pack-work"), "cleanup-pack", "--bundle-dir", staging)
 		if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("recover checkpoint pack resources: %w: %s", err, output)
@@ -334,13 +336,18 @@ func (d *Driver) cleanupSnapshotStaging(ctx context.Context, staging string) err
 
 // Reclaim before capture, when old cache entries would otherwise prevent the
 // staging files from being created. The final capacity probe remains authoritative.
-func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) error {
+func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64, metadata bool) error {
 	if _, err := os.Stat(filepath.Join(d.config.StateRoot, "oci/blobs/sha256")); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
 	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(minFree, 10))
+	if metadata {
+		// A small batch covers the reservation, writer intent and staging
+		// metadata even when statfs reports sufficient free bytes.
+		args = append(args, "--reclaim-files", "16")
+	}
 	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)
 	}

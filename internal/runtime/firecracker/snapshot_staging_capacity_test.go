@@ -421,7 +421,7 @@ func TestSnapshotStagingCapacityCancelWait(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSnapshotStagingCapacityReleasedAfterOCIFailure(t *testing.T) {
+func TestSnapshotStagingCapacityTracksOCIPackWriteback(t *testing.T) {
 	for _, cleanupFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cleanupFails=%t", cleanupFails), func(t *testing.T) {
 			fixture := newSnapshotDriverFixture(t)
@@ -434,6 +434,7 @@ func TestSnapshotStagingCapacityReleasedAfterOCIFailure(t *testing.T) {
 			input := &runtimecontract.SnapshotInput{SnapshotID: "snap-oci"}
 			staging := snapshotStagingPath(fixture.stateRoot, d.podUID, input.SnapshotID, true)
 			residue := filepath.Join(staging, "pack-residue")
+			detached := filepath.Join(t.TempDir(), "detached")
 			if !cleanupFails {
 				fixture.server.socket = startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/snapshot/create" {
@@ -447,12 +448,17 @@ func TestSnapshotStagingCapacityReleasedAfterOCIFailure(t *testing.T) {
 			} else {
 				installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", Username: "test", Password: "test"})
 				t.Setenv("TEST_SNAPSHOT_STAGING", staging)
+				t.Setenv("TEST_SNAPSHOT_PACK_DETACHED", detached)
 				bin := t.TempDir()
 				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 				script := `#!/bin/sh
 set -eu
 for arg do
   if [ "$arg" = cleanup-pack ]; then
+    if [ -e "$TEST_SNAPSHOT_PACK_DETACHED" ]; then
+      rm "$TEST_SNAPSHOT_STAGING/.pack-resources-active"
+      exit 0
+    fi
     echo 'injected cleanup failure' >&2
     exit 1
   fi
@@ -475,15 +481,28 @@ exit 1
 			_, err = d.CreateSnapshot(t.Context(), input)
 			if cleanupFails {
 				require.ErrorContains(t, err, "injected pack failure")
-				_, err = d.CreateSnapshot(t.Context(), input)
 				require.ErrorContains(t, err, "injected cleanup failure")
-				assertSnapshotResidueConsumesCapacity(t, fixture.stateRoot, residue)
+				writer, err := os.OpenFile(residue, os.O_WRONLY, 0600)
+				require.NoError(t, err)
+				defer writer.Close()
+				calls := fixture.server.recordedCalls()
+				contender := *input
+				contender.SnapshotID = "second"
+				_, err = d.CreateSnapshot(t.Context(), &contender)
+				var shortage *snapshotcapacity.Shortage
+				require.ErrorAs(t, err, &shortage)
+				require.Equal(t, need, shortage.Reserved, "pack process exit does not end device writeback")
+				require.Equal(t, calls, fixture.server.recordedCalls())
+				require.NoError(t, unix.Fallocate(int(writer.Fd()), 0, snapshotCapacityTestAllocation, 1<<20))
+				require.NoError(t, writer.Close())
+				require.NoError(t, os.WriteFile(detached, nil, 0600))
+				require.NoError(t, d.cleanupSnapshotStaging(t.Context(), staging))
 			} else {
 				require.ErrorContains(t, err, ".pack-owner.json")
 				require.NoDirExists(t, staging)
 			}
 			reservation, err := d.reserveSnapshotStaging(t.Context(), fixture.stateRoot, need)
-			require.NoError(t, err, "OCI publication must return the reservation even if recovery retains staging")
+			require.NoError(t, err, "pack resource recovery permits another capture")
 			reservation.Release()
 		})
 	}
@@ -533,7 +552,8 @@ func TestSnapshotStagingCapacityRetainsAbandonedVMMWriter(t *testing.T) {
 			require.NoError(t, err)
 			fixture.driver.snapshotFree = func(string) int64 { return need }
 			fixture.driver.snapshotCapacityWait = 200 * time.Millisecond
-			t.Setenv(snapshotSpillDirEnv, filepath.Join(fixture.stateRoot, "no-spill"))
+			spill := t.TempDir()
+			t.Setenv(snapshotSpillDirEnv, spill)
 
 			started := make(chan string, 1)
 			finish := make(chan struct{})
@@ -603,6 +623,10 @@ func TestSnapshotStagingCapacityRetainsAbandonedVMMWriter(t *testing.T) {
 				}
 			}
 			path := awaitSnapshotCapacity(t, started)
+			require.Equal(t, filepath.Join(fixture.stateRoot, snapshotStagingDir, "dump-owner"), filepath.Dir(filepath.Dir(path)))
+			entries, err := os.ReadDir(spill)
+			require.NoError(t, err)
+			require.Empty(t, entries, "same-volume spill uses tracked staging")
 			stopOwner()
 			_, err = fixture.driver.CreateSnapshot(t.Context(), contender)
 			var shortage *snapshotcapacity.Shortage
@@ -696,73 +720,110 @@ func TestSnapshotStagingAdmissionDeadlineIncludesFirstLock(t *testing.T) {
 
 func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 	mount := os.Getenv("FAST_SANDBOX_TEST_SNAPSHOT_ENOSPC_ROOT")
-	if mount == "" {
-		t.Skip("requires a dedicated tmpfs with limited inodes")
+	bin := os.Getenv("FAST_SANDBOX_TEST_FSB_VM_BIN")
+	if mount == "" || bin == "" {
+		t.Skip("requires a dedicated tmpfs with limited inodes and a built fsb-vm binary")
 	}
+	require.FileExists(t, filepath.Join(bin, "fsb-vm"))
 	for _, tc := range []struct {
-		name        string
-		existingDir bool
-		reclaim     bool
+		name       string
+		want       string
+		layout     string
+		freeInodes uint64
+		reclaim    bool
 	}{
 		{name: "absent directory after upgrade", reclaim: true},
-		{name: "absent lock after upgrade", existingDir: true, reclaim: true},
-		{name: "persistent ENOSPC"},
+		{name: "absent lock after upgrade", layout: "directory", reclaim: true},
+		{name: "writer intent after admission", layout: "lock", freeInodes: 3, reclaim: true},
+		{name: "ledger stays full", want: "prepare snapshot staging reservations"},
+		{name: "private dump directory stays full", layout: "lock", freeInodes: 2, want: "prepare private snapshot dump directory"},
+		{name: "writer intent stays full", layout: "lock", freeInodes: 3, want: "register snapshot VMM writer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, err := os.MkdirTemp(mount, "staging-")
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = os.RemoveAll(root) })
-			bin, err := os.MkdirTemp("", "snapshot-fsb-vm-")
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = os.RemoveAll(bin) })
 			t.Setenv("TMPDIR", root)
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES", "1073741824")
 			t.Setenv(snapshotSpillDirEnv, filepath.Join(root, "no-spill"))
 			fixture, _ := newSnapshotFixture(t)
 			d := fixture.driver
-			d.snapshotCapacityWait = 250 * time.Millisecond
+			d.snapshotCapacityWait = 600 * time.Millisecond
+			d.gcTrigger = make(chan struct{}, 1)
 			fixture.sandboxSpec.Limits.Memory = "128Mi"
 			id := seedRunningSandbox(t, fixture, PhaseRunning)
 			seedSnapshotCapacityOCI(t, fixture, id)
 			release, err := lockSandboxLifecycle(t.Context(), fixture.stateRoot, id)
 			require.NoError(t, err)
 			release()
-			capacityDir := filepath.Join(fixture.stateRoot, snapshotcapacity.Directory)
-			if tc.existingDir {
-				require.NoError(t, os.Mkdir(capacityDir, 0700))
-			}
-			blobs := filepath.Join(fixture.stateRoot, "oci", "blobs", "sha256")
+			require.NoError(t, os.Mkdir(filepath.Join(fixture.stateRoot, snapshotStagingDir), 0700))
+			precreateSnapshotCapacityLedger(t, fixture.stateRoot, tc.layout)
+			cache := filepath.Join(fixture.stateRoot, "oci", "blobs")
+			blobs := filepath.Join(cache, "sha256")
 			require.NoError(t, os.MkdirAll(blobs, 0700))
-			script := "#!/bin/sh\nexit 0\n"
-			if tc.reclaim {
-				script = "#!/bin/sh\nexec rm -f -- \"$SNAPSHOT_TEST_CACHED_BLOBS\"/*\n"
+			cacheLock := filepath.Join(cache, ".locks", "cache.lock")
+			require.NoError(t, os.MkdirAll(filepath.Dir(cacheLock), 0700))
+			require.NoError(t, os.WriteFile(cacheLock, nil, 0600))
+			filler := blobs
+			if !tc.reclaim {
+				filler = filepath.Join(root, "non-cache-files")
+				require.NoError(t, os.Mkdir(filler, 0700))
 			}
-			require.NoError(t, os.WriteFile(filepath.Join(bin, "fsb-vm"), []byte(script), 0700))
-			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			t.Setenv("SNAPSHOT_TEST_CACHED_BLOBS", blobs)
 			free, err := snapshotcapacity.Free(fixture.stateRoot)
 			require.NoError(t, err)
 			need, err := d.dumpFootprintBytes(dumpPlan{sandboxDir: filepath.Join(fixture.stateRoot, sandboxStateDir, id)})
 			require.NoError(t, err)
-			require.Greater(t, free, need, "this test exhausts metadata capacity")
-			var fillErr error
-			for i := 0; i < 1024 && fillErr == nil; i++ {
-				fillErr = os.WriteFile(filepath.Join(blobs, fmt.Sprint(i)), nil, 0600)
-			}
-			require.ErrorIs(t, fillErr, unix.ENOSPC)
+			require.Greater(t, free, need, "the cache already meets the production byte threshold")
+			filled := fillSnapshotInodes(t, filler, tc.freeInodes)
+			require.Less(t, filled, 4096, "the cache already meets the production file limit")
 			full := &runtimecontract.SnapshotInput{SandboxID: id, SnapshotID: "full", TemplateName: "full"}
 			_, err = d.CreateSnapshot(t.Context(), full)
+			require.Len(t, d.gcTrigger, 1, "the metadata error triggered capacity recovery")
 			if tc.reclaim {
 				require.NoError(t, err)
 				require.Contains(t, fixture.server.recordedCalls(), "PUT /snapshot/create")
+				remaining, err := os.ReadDir(blobs)
+				require.NoError(t, err)
+				require.Less(t, len(remaining), filled, "production trim freed inodes")
 				return
 			}
 			require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
-			require.ErrorContains(t, err, "prepare snapshot staging reservations")
-			rootfs := &runtimecontract.SnapshotInput{SandboxID: id, SnapshotID: "rootfs", TemplateName: "rootfs", Mode: fastletapi.SnapshotModeRootfsOnly}
-			_, _, _, err = d.prepareRootfsCut(t.Context(), rootfs, "oci://r.example/templates/base:seed", false)
-			require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+			require.ErrorContains(t, err, tc.want)
+			if tc.freeInodes == 0 {
+				rootfs := &runtimecontract.SnapshotInput{SandboxID: id, SnapshotID: "rootfs", TemplateName: "rootfs", Mode: fastletapi.SnapshotModeRootfsOnly}
+				_, _, _, err = d.prepareRootfsCut(t.Context(), rootfs, "oci://r.example/templates/base:seed", false)
+				require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+			}
 			require.Empty(t, fixture.server.recordedCalls())
-			require.NoDirExists(t, filepath.Join(fixture.stateRoot, snapshotStagingDir))
+			require.NoDirExists(t, filepath.Join(fixture.stateRoot, snapshotStagingDir, "full"))
 		})
 	}
+}
+
+func precreateSnapshotCapacityLedger(t *testing.T, stateRoot, layout string) {
+	t.Helper()
+	if layout == "" {
+		return
+	}
+	dir := filepath.Join(stateRoot, snapshotcapacity.Directory)
+	require.NoError(t, os.Mkdir(dir, 0700))
+	if layout == "lock" {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotcapacity.LockName), nil, 0600))
+	}
+}
+
+func fillSnapshotInodes(t *testing.T, path string, remaining uint64) int {
+	t.Helper()
+	var stat unix.Statfs_t
+	require.NoError(t, unix.Statfs(path, &stat))
+	require.Greater(t, stat.Ffree, remaining)
+	require.Less(t, stat.Ffree, uint64(1024), "test mount must have a small inode limit")
+	count := int(stat.Ffree - remaining)
+	for i := range count {
+		require.NoError(t, os.WriteFile(filepath.Join(path, fmt.Sprintf("%064x", i)), nil, 0600))
+	}
+	require.NoError(t, unix.Statfs(path, &stat))
+	require.Equal(t, remaining, stat.Ffree)
+	return count
 }

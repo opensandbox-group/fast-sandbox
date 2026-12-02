@@ -19,6 +19,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 // seedRunningSandbox writes a durable Running Sandbox state plus its
@@ -74,7 +75,13 @@ func (f *snapshotAgentFake) PublishImage(_ context.Context, _, kind, key, dir st
 // withSnapshotSpill points the driver at a per-test spill root.
 func withSnapshotSpill(t *testing.T) string {
 	t.Helper()
-	spill := t.TempDir()
+	free, err := snapshotcapacity.Free("/dev/shm")
+	if err != nil || free < 66<<20 {
+		t.Skip("requires a separate spill filesystem with at least 66 MiB free")
+	}
+	spill, err := os.MkdirTemp("/dev/shm", "fc-spill-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(spill) })
 	t.Setenv("FAST_SANDBOX_SNAPSHOT_SPILL_DIR", spill)
 	return spill
 }
@@ -82,6 +89,7 @@ func withSnapshotSpill(t *testing.T) string {
 func TestCreateSnapshotSpillsDumpOutsideStateRoot(t *testing.T) {
 	fixture, agent := newSnapshotFixture(t)
 	spill := withSnapshotSpill(t)
+	fixture.sandboxSpec.Limits.Memory = "1Mi"
 	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
 
 	result, err := fixture.driver.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
@@ -113,6 +121,7 @@ func TestCreateSnapshotSpillsDumpOutsideStateRoot(t *testing.T) {
 func TestCreateSnapshotRelocatesSpillOutsidePauseWindowLock(t *testing.T) {
 	fixture, _ := newSnapshotFixture(t)
 	withSnapshotSpill(t)
+	fixture.sandboxSpec.Limits.Memory = "1Mi"
 	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
 	var lockedDuringRelocation []bool
 	original := relocateSpilled

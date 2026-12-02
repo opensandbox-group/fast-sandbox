@@ -18,7 +18,7 @@ const blobCacheMinFreeBytes = 1 << 30
 
 // Capacity recovery also reclaims retained entries after admission is disabled.
 func newTrimBlobCacheCommand() *cobra.Command {
-	var minFree uint64
+	var minFree, reclaimFiles uint64
 	command := &cobra.Command{Use: "trim-blob-cache", Short: "Reclaim unpinned checkpoint blobs for snapshot staging", Hidden: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := cmd.Context().Err(); err != nil {
@@ -34,9 +34,10 @@ func newTrimBlobCacheCommand() *cobra.Command {
 				return err
 			}
 			defer unlock()
-			return trimBlobCache(global.blobCacheMaxBytes, blobCacheMaxFiles, minFree)
+			return trimBlobCache(global.blobCacheMaxBytes, blobCacheMaxFiles, minFree, reclaimFiles)
 		}}
 	command.Flags().Uint64Var(&minFree, "min-free-bytes", 0, "required free bytes on the cache/staging filesystem")
+	command.Flags().Uint64Var(&reclaimFiles, "reclaim-files", 0, "number of unpinned files to evict for inode or metadata pressure")
 	_ = command.MarkFlagRequired("min-free-bytes")
 	return command
 }
@@ -72,7 +73,7 @@ func retainBlob(source string, sum digest.Digest, size int64) error {
 	if size > global.blobCacheMaxBytes {
 		return fmt.Errorf("checkpoint blob exceeds local cache budget")
 	}
-	if err := trimBlobCache(global.blobCacheMaxBytes-size, blobCacheMaxFiles-1, blobCacheMinFreeBytes); err != nil {
+	if err := trimBlobCache(global.blobCacheMaxBytes-size, blobCacheMaxFiles-1, blobCacheMinFreeBytes, 0); err != nil {
 		return err
 	}
 	if err := os.Rename(source, target); err != nil {
@@ -86,7 +87,7 @@ func retainBlob(source string, sum digest.Digest, size int64) error {
 // to count against the budget. A busy cache rejects new admission rather than
 // unlinking live files whose disk space would not actually be reclaimed.
 // Callers hold the cache lock, shared with pin creation and other publishers.
-func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
+func trimBlobCache(maxBytes int64, maxFiles int, minFree, reclaimFiles uint64) error {
 	root := filepath.Join(blobCacheRoot(), "sha256")
 	items, err := os.ReadDir(root)
 	if os.IsNotExist(err) {
@@ -114,12 +115,13 @@ func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].info.ModTime().Before(entries[j].info.ModTime()) })
 	count := len(entries)
+	var reclaimed uint64
 	withinBudget := func() (bool, error) {
 		var stat unix.Statfs_t
 		if err := unix.Statfs(root, &stat); err != nil {
 			return false, err
 		}
-		return total <= maxBytes && count <= maxFiles && stat.Bavail*uint64(stat.Bsize) >= minFree, nil
+		return total <= maxBytes && count <= maxFiles && stat.Bavail*uint64(stat.Bsize) >= minFree && reclaimed >= reclaimFiles, nil
 	}
 	for _, item := range entries {
 		ok, err := withinBudget()
@@ -131,7 +133,9 @@ func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
 		if item.info.Sys().(*syscall.Stat_t).Nlink > 1 {
 			continue
 		}
-		if err := os.Remove(item.path); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(item.path); err == nil {
+			reclaimed++
+		} else if !os.IsNotExist(err) {
 			return err
 		}
 		total -= item.info.Size()

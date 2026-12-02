@@ -100,11 +100,7 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	undo := &rollback{}
 	activeMarker := filepath.Join(bundle, packActiveMarker)
 	defer func() {
-		if e := undo.run(); e != nil {
-			resultErr = errors.Join(resultErr, e)
-		} else if e := os.Remove(activeMarker); e != nil && !os.IsNotExist(e) {
-			resultErr = errors.Join(resultErr, e)
-		}
+		resultErr = errors.Join(resultErr, undo.run())
 	}()
 	undo.push("staging "+layout.root, func() error { return os.RemoveAll(layout.root) })
 	work, err := createBuildWorkDir(name, false, undo)
@@ -128,6 +124,13 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	ublkd := newUblkdClient(global.ublkdSocket)
 	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
 	// Preserve backing files if this process is killed or resource rollback fails.
+	// Rollback clears the marker after unmount and detach, before deleting work.
+	undo.push("pack device marker", func() error {
+		if err := os.Remove(activeMarker); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
 	if err = writePackResources(activeMarker, work, packPhasePrepared); err != nil {
 		return err
 	}

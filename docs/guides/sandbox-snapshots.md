@@ -204,7 +204,7 @@ credentials) see the sections below.
   (Memory)/local NVMe, the dump lands there and moves to staging after the
   resume — measured 7.2 s → 258 ms for a 512 Mi Sandbox on a network-backed
   StateRoot. Jailed VMs get the spill bind-mounted into the jail root at
-  instance creation.
+  instance creation. Spill paths on the same filesystem as `StateRoot` use the normal tracked staging path.
 - **Artifacts**: byte-identical to SandboxTemplate builds
   (`<store>/<sha256(manifest)[:16]>/{rootfs.ext4,vmstate.snap,memory.snap,
   SHA256SUMS,manifest.json}` + `index/<sha256(templateName)>.json` written

@@ -25,6 +25,7 @@ import (
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
@@ -100,6 +101,11 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 				require.NoError(t, os.Symlink(t.TempDir(), markerWork))
 			}
 			require.NoError(t, writePackResources(marker, markerWork, packPhaseAttached))
+			free := func(string) (int64, error) { return 1, nil }
+			reservation, err := snapshotcapacity.Reserve(t.Context(), bundle, 1, free)
+			require.NoError(t, err)
+			require.NoError(t, reservation.TrackPack(bundle))
+			reservation.Release()
 			devices := &fakeReleaser{devices: []ublkdDevice{{DevID: 1, Config: config}, {DevID: 2, Config: filepath.Join(bundle, "another.config")}}, delErr: map[int]error{}}
 			if failure == "list" {
 				devices.listErr = errors.New("list failed")
@@ -111,7 +117,10 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 			err = recoverPack(context.Background(), bundle, devices, func(path string) error {
 				require.Equal(t, filepath.Join(work, "mnt-snapfiles"), path)
 				require.FileExists(t, config)
+				require.FileExists(t, marker)
 				require.Empty(t, devices.deleted)
+				_, err := snapshotcapacity.Reserve(t.Context(), bundle, 1, free)
+				require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 				unmounted = true
 				if failure == "unmount" {
 					return errors.New("unmount failed")
@@ -130,6 +139,9 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 				require.NoDirExists(t, work)
 				require.NoFileExists(t, marker)
 				require.NoError(t, recoverPack(context.Background(), bundle, devices, func(string) error { t.Fatal("already recovered"); return nil }))
+				next, err := snapshotcapacity.Reserve(t.Context(), bundle, 1, free)
+				require.NoError(t, err)
+				next.Release()
 			}
 		})
 	}
