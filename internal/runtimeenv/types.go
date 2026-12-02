@@ -88,6 +88,9 @@ type FirecrackerBinding struct {
 	VMMDir     string `json:"vmmDir,omitempty"`
 	BinaryPath string `json:"binaryPath,omitempty"`
 	JailerPath string `json:"jailerPath,omitempty"`
+	// Deprecated: guest kernels are distributed by firecracker-runtime under
+	// {VMMDir}/kernels. Do not add new dependencies on kernelPath.
+	// FIXME(2.x): remove kernelPath together with mismatched-kernel fallback.
 	KernelPath string `json:"kernelPath,omitempty"`
 	RootfsPath string `json:"rootfsPath,omitempty"`
 	StateRoot  string `json:"stateRoot,omitempty"`

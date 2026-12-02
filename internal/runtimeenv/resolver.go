@@ -207,7 +207,9 @@ func replaceFirecrackerHostPaths(values []runtimecatalog.HostPathRequirement, co
 		runtimecatalog.HostPathRequirement{Name: "firecracker-rootfs", HostPath: config.RootfsPath, MountPath: config.RootfsPath, Type: corev1.HostPathDirectoryOrCreate},
 		runtimecatalog.HostPathRequirement{Name: "firecracker-state", HostPath: config.StateRoot, MountPath: config.StateRoot, Type: corev1.HostPathDirectoryOrCreate},
 	)
-	// The kernel mounts only when an operator pins kernelPath (#84).
+	// Deprecated: kernelPath is kept only for 1.x backward compatibility.
+	// Do not add new dependencies on KernelPath; use VMMDir/kernels instead.
+	// FIXME(2.x): remove kernelPath mounting together with mismatched-kernel fallback.
 	if config.KernelPath != "" {
 		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-kernel", HostPath: config.KernelPath, MountPath: config.KernelPath, Type: corev1.HostPathFile, ReadOnly: true})
 	}

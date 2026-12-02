@@ -81,9 +81,12 @@ type ContainerdConfig struct {
 // set; nothing is pre-warmed.
 type FirecrackerConfig struct {
 	// VMMDir enables manifest-driven selection from a managed installation.
-	VMMDir             string `json:"vmmDir,omitempty"`
-	BinaryPath         string `json:"binaryPath"`
-	JailerPath         string `json:"jailerPath,omitempty"`
+	VMMDir     string `json:"vmmDir,omitempty"`
+	BinaryPath string `json:"binaryPath"`
+	JailerPath string `json:"jailerPath,omitempty"`
+	// Deprecated: guest kernels are distributed by firecracker-runtime under
+	// {VMMDir}/kernels. Do not add new dependencies on KernelPath.
+	// FIXME(2.x): remove KernelPath together with mismatched-kernel fallback.
 	KernelPath         string `json:"kernelPath"`
 	RootfsPath         string `json:"rootfsPath"`
 	StateRoot          string `json:"stateRoot"`

@@ -119,6 +119,8 @@ func (d *Driver) rootfsKernelDirs() []string {
 }
 
 func (d *Driver) rootfsKernel(m artifacts.VMManifest) (string, error) {
+	// FIXME(2.x): remove d.config.KernelPath override and mismatched-kernel
+	// fallback; do not add new dependencies on KernelPath.
 	path, fellBack, err := firecrackerconfig.ResolveKernelWithFallback(d.rootfsKernelDirs(), m.Kernel.Version, d.config.KernelPath)
 	if err != nil {
 		return "", err
