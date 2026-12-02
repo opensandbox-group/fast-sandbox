@@ -21,6 +21,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 const ociSnapshotRepositoryEnv = "FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY"
@@ -243,7 +244,17 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		producedMode = fastletapi.SnapshotModeRootfsOnly
 		args = append(args, "--rootfs-only")
 	}
-	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
+	var pack *exec.Cmd
+	if plan.capacity != nil {
+		args = append(args, fmt.Sprintf("--max-rootfs-layers=%d", snapshotcapacity.PackLegacyLayerLimit))
+		pack = exec.CommandContext(ctx, "fsb-vm", args...)
+		pack.Env = append(os.Environ(), snapshotcapacity.PackStateRootEnv+"="+plan.stateRoot)
+		// Pack may keep writing after the Fastlet exits.
+		pack.ExtraFiles = []*os.File{plan.capacity.File}
+	} else {
+		pack = exec.CommandContext(ctx, "fsb-vm", args...)
+	}
+	if output, err := pack.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("package OCI snapshot: %w: %s", err, output)
 	}
 	if onPublishing != nil {

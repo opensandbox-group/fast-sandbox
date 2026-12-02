@@ -21,9 +21,11 @@ import (
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 func TestPackRejectsTruncatedCheckpointBeforeKernelResources(t *testing.T) {
@@ -628,7 +630,7 @@ func TestPackRootfsSquashRecoversOvershootChain(t *testing.T) {
 }
 
 func packCheckpoint(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int) error {
-	return packCapturedBundle(ctx, bundle, outputName, maxLayers, squashLayers, false)
+	return packCapturedBundle(ctx, bundle, outputName, maxLayers, squashLayers, false, "")
 }
 
 func validatePackBundle(bundle string) ([]byte, *ocitemplate.RootfsUpper, error) {
@@ -743,7 +745,8 @@ func TestCheckSquashCapacityIncludesRemoteInputsAndMergeOutput(t *testing.T) {
 	_, err = os.Stat(layout.root)
 	require.NoError(t, err)
 	layer := ocispec.Descriptor{Digest: digest.FromString("remote"), Size: int64(1) << 62}
-	require.Error(t, checkSquashCapacity(layout, []ocispec.Descriptor{layer}, 1<<30))
+	_, err = reserveSquashCapacity(t.Context(), "", layout, []ocispec.Descriptor{layer}, 1<<30)
+	require.Error(t, err)
 }
 
 func packRootfsAndSquash(ctx context.Context, bundle, work string, layout artifactLayout, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
@@ -751,7 +754,7 @@ func packRootfsAndSquash(ctx context.Context, bundle, work string, layout artifa
 	if err != nil {
 		return nil, err
 	}
-	return squashRootfsTail(ctx, layout, layers, upper, maxLayers, squashLayers)
+	return squashRootfsTail(ctx, layout, layers, upper, maxLayers, squashLayers, "")
 }
 
 func TestSquashBudgetSkipsBeforeRemoteFetch(t *testing.T) {
@@ -764,16 +767,18 @@ func TestSquashBudgetSkipsBeforeRemoteFetch(t *testing.T) {
 	upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 30, BaseLayers: 1}
 	var free int64 = 3 << 30
 	squashAvailableBytes = func(string) (int64, error) { return free, nil }
-	require.NoError(t, checkSquashCapacity(layout, layers[1:], upper.VirtualSizeBytes))
+	_, err = reserveSquashCapacity(t.Context(), "", layout, layers[1:], upper.VirtualSizeBytes)
+	require.NoError(t, err)
 	free = 2 << 30 // tiny compressed inputs do not imply a tiny merge workspace
 	called := false
-	_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { called = true; return nil, errors.New("must not fetch") }, 2)
+	_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { called = true; return nil, errors.New("must not fetch") }, 2, "")
 	require.ErrorContains(t, err, "insufficient space")
 	require.False(t, called)
-	got, err := squashRootfsTail(t.Context(), layout, layers, upper, 3, 2)
+	got, err := squashRootfsTail(t.Context(), layout, layers, upper, 3, 2, "")
 	require.NoError(t, err)
 	require.Equal(t, layers, got)
-	require.Error(t, checkSquashCapacity(layout, layers, math.MaxInt64))
+	_, err = reserveSquashCapacity(t.Context(), "", layout, layers, math.MaxInt64)
+	require.Error(t, err)
 }
 
 func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
@@ -807,7 +812,7 @@ func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
 				layers = append(layers, ocispec.Descriptor{Digest: digest.FromString("missing"), Size: 4})
 			}
 			upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 20, BaseLayers: 1, Repository: strings.TrimPrefix(server.URL, "http://") + "/layers"}
-			_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { return nil, nil }, len(layers)-1)
+			_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { return nil, nil }, len(layers)-1, "")
 			require.Error(t, err)
 			require.Positive(t, fetched.Load())
 			require.NoFileExists(t, layout.blobPath(remote.Digest))
@@ -819,4 +824,57 @@ func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
 			require.Len(t, files, 1)
 		})
 	}
+}
+
+func TestSquashFallbackPreservesFullSnapshotBudget(t *testing.T) {
+	const fullBytes = 32 << 20
+	root := t.TempDir()
+	previous, previousSpace := global, squashAvailableBytes
+	t.Cleanup(func() { global = previous; squashAvailableBytes = previousSpace })
+	if mount := os.Getenv("FAST_SANDBOX_TEST_SQUASH_ROOT"); mount != "" {
+		var err error
+		root, err = os.MkdirTemp(mount, "squash-")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+	} else {
+		squashAvailableBytes = func(string) (int64, error) { return 96 << 20, nil }
+	}
+	layout, _, err := createStagedArtifactLayout(root, "rootfs")
+	require.NoError(t, err)
+	var downloads atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloads.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer registry.Close()
+	global.plainHTTP = true
+	global.credFile = filepath.Join(root, "creds.json")
+	require.NoError(t, os.WriteFile(global.credFile, []byte("{}"), 0600))
+	layers := []ocispec.Descriptor{
+		{Digest: digest.FromString("base"), Size: 4, MediaType: ocitemplate.OverlayBDLayerMediaType},
+		{Digest: digest.FromString("remote"), Size: 4, MediaType: ocitemplate.OverlayBDLayerMediaType},
+		{Digest: digest.FromString("local"), Size: 4, MediaType: ocitemplate.OverlayBDLayerMediaType},
+	}
+	upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 8 << 20, BaseLayers: 1, Repository: strings.TrimPrefix(registry.URL, "http://") + "/layers"}
+	require.NoError(t, os.WriteFile(layout.blobPath(layers[2].Digest), []byte("keep"), 0600))
+	merge, err := reserveSquashCapacity(t.Context(), root, layout, layers[1:], upper.VirtualSizeBytes)
+	require.NoError(t, err, "physical free space alone would admit a merge")
+	merge.Release()
+
+	full, err := snapshotcapacity.Reserve(t.Context(), root, fullBytes, squashAvailableBytes)
+	require.NoError(t, err)
+	defer full.Release()
+	_, err = reserveSquashCapacity(t.Context(), root, layout, layers[1:], upper.VirtualSizeBytes)
+	var shortage *snapshotcapacity.Shortage
+	require.ErrorAs(t, err, &shortage)
+	require.EqualValues(t, fullBytes, shortage.Reserved)
+	got, err := squashRootfsTail(t.Context(), layout, layers, upper, 3, 2, root)
+	require.NoError(t, err)
+	require.Equal(t, layers, got, "publication falls back to the original chain")
+	require.Zero(t, downloads.Load(), "the fallback occurs before downloading parent layers")
+
+	dump, err := os.Create(filepath.Join(root, packMemorySnapshotName))
+	require.NoError(t, err)
+	defer dump.Close()
+	require.NoError(t, unix.Fallocate(int(dump.Fd()), 0, 0, fullBytes), "the Full capture can still write its dump")
 }

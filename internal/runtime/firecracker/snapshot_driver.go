@@ -32,6 +32,7 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 // snapshotStagingDir holds per-snapshot staging directories:
@@ -171,11 +172,11 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		return nil, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
 	}
 
-	releaseCapacity, err := d.ensureDumpCapacity(ctx, plan)
+	plan.capacity, err = d.ensureDumpCapacity(ctx, plan)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseCapacity()
+	defer plan.capacity.Release()
 
 	dumpErr := d.dumpRunningSandbox(ctx, &plan)
 	if dumpErr != nil {
@@ -539,61 +540,44 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 	return nil
 }
 
-// defaultSnapshotCapacityWait bounds the best-effort GC + recheck window
-// when the staging filesystem cannot hold the artifact set (a field so
-// tests can shorten it).
-const defaultSnapshotCapacityWait = 15 * time.Second
-
 // ensureDumpCapacity reserves the full artifact set before pausing the VM.
 // Physical space pressure can trigger cache reclamation while admissions retry.
-func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) (func(), error) {
+func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) (*snapshotcapacity.Reservation, error) {
 	need, err := d.dumpFootprintBytes(plan)
 	if err != nil {
 		return nil, fmt.Errorf("estimate snapshot staging footprint: %w", err)
 	}
-	release, err := d.reserveSnapshotStaging(ctx, plan.stateRoot, need)
-	var shortage *snapshotCapacityShortage
-	if !errors.As(err, &shortage) {
-		return release, err
-	}
-
-	wait := d.snapshotCapacityWait
-	if wait <= 0 {
-		wait = defaultSnapshotCapacityWait
-	}
-	recoveryCtx, cancel := context.WithTimeout(ctx, wait)
+	admission, cancel := d.snapshotAdmissionContext(ctx)
 	defer cancel()
+	var lastShortage *snapshotcapacity.Shortage
 	reclaimed := false
-	for recoveryCtx.Err() == nil {
-		if !reclaimed && shortage.free < need {
+	for {
+		reservation, err := d.reserveSnapshotStaging(admission, plan.stateRoot, need)
+		if err == nil {
+			return reservation, nil
+		}
+		var shortage *snapshotcapacity.Shortage
+		if !errors.As(err, &shortage) {
+			if lastShortage != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				klog.InfoS("firecracker snapshot staging space insufficient; parking the task", "stateRoot", plan.stateRoot, "error", lastShortage)
+				return nil, lastShortage
+			}
+			return nil, snapshotcapacity.AdmissionError(ctx, admission, err)
+		}
+		lastShortage = shortage
+		if !reclaimed && shortage.Physical() {
 			reclaimed = true
 			d.TriggerImageGC()
-			if err := d.reclaimCheckpointBlobs(recoveryCtx, need); err != nil {
+			if err := d.reclaimCheckpointBlobs(admission, need); err != nil {
 				klog.InfoS("checkpoint blob capacity recovery incomplete", "error", err)
 			}
-		} else {
-			select {
-			case <-recoveryCtx.Done():
-			case <-time.After(3 * time.Second):
-			}
+			continue
 		}
-		if recoveryCtx.Err() != nil {
-			break
-		}
-		release, err = d.reserveSnapshotStaging(recoveryCtx, plan.stateRoot, need)
-		if errors.Is(err, context.DeadlineExceeded) && recoveryCtx.Err() != nil {
-			break
-		}
-		if !errors.As(err, &shortage) {
-			return release, err
+		select {
+		case <-admission.Done():
+		case <-time.After(3 * time.Second):
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	klog.InfoS("firecracker snapshot staging space insufficient; parking the task",
-		"stateRoot", plan.stateRoot, "needBytes", need, "freeBytes", shortage.free, "reservedBytes", shortage.reserved)
-	return nil, shortage
 }
 
 // dumpFootprintBytes computes the full artifact set size: the instance
@@ -657,6 +641,7 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 // covers pause→resume (the business-visible interruption), spillMove the
 // post-resume relocation into the publish staging.
 type dumpPlan struct {
+	capacity      *snapshotcapacity.Reservation
 	identity      *fastletapi.SandboxIdentity
 	stateRoot     string
 	binaryName    string
@@ -784,24 +769,12 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	// The instance root drive: the state-directory copy in direct mode, the
 	// jail-root copy in jailer mode.
 	rootfs := filepath.Join(plan.sandboxDir, instanceRootfsName)
-	// Snapshot paths as the (possibly jailed) VMM sees them:
-	//   - direct + no spill: absolute staging paths;
-	//   - direct + spill: absolute paths inside the spill area;
-	//   - jailed (either way): chroot-relative under snapshots/, with the
-	//     spill area bind-mounted over the jail's snapshots/ when spilled —
-	//     the restore hard links in that directory are never touched
-	//     (dedicated dump file names, and hidden behind the bind anyway).
-	vmstateTarget := filepath.Join(plan.staging, vmstateSnapshotName)
-	memoryTarget := filepath.Join(plan.staging, memorySnapshotName)
-	if plan.spilled && !plan.jailed {
-		vmstateTarget = filepath.Join(spillDir, jailedDumpVMStateName)
-		memoryTarget = filepath.Join(spillDir, jailedDumpMemoryName)
-	}
-	jailDumpDir := ""
+	dumpParent := plan.staging
+	dumpTarget := spillDir
 	if plan.jailed {
 		rootfs = filepath.Join(plan.jailRoot(), rootfsImageName)
-		jailDumpDir = filepath.Join(plan.jailRoot(), jailerSnapshotDumpDir)
-		if err := os.MkdirAll(jailDumpDir, 0o750); err != nil {
+		dumpParent = filepath.Join(plan.jailRoot(), jailerSnapshotDumpDir)
+		if err := os.MkdirAll(dumpParent, 0o750); err != nil {
 			return err
 		}
 		if plan.spilled {
@@ -814,13 +787,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 				_ = os.RemoveAll(spillDir)
 			}
 		}
-		if plan.spilled {
-			vmstateTarget = filepath.ToSlash(filepath.Join("/", jailerSpillDirName, plan.snapshotID, jailedDumpVMStateName))
-			memoryTarget = filepath.ToSlash(filepath.Join("/", jailerSpillDirName, plan.snapshotID, jailedDumpMemoryName))
-		} else {
-			vmstateTarget = filepath.ToSlash(filepath.Join("/", jailerSnapshotDumpDir, jailedDumpVMStateName))
-			memoryTarget = filepath.ToSlash(filepath.Join("/", jailerSnapshotDumpDir, jailedDumpMemoryName))
-		}
+		dumpTarget = filepath.Join("/", jailerSpillDirName, plan.snapshotID)
 	}
 
 	sourceRef, err := restoreReference(state.Config.Desired)
@@ -857,6 +824,29 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
+	dumpClient := client
+	var dumpDir string
+	if !plan.spilled {
+		// A private target lets admission fence an abandoned request without
+		// touching the jail's restore files or a later attempt's output.
+		dumpDir, err = os.MkdirTemp(dumpParent, ".vmm-dump-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dumpDir)
+		socket, err := plan.capacity.ArmWriter(state.APIAddress, dumpDir)
+		if err != nil {
+			return err
+		}
+		defer socket.Close()
+		dumpClient = NewClient(snapshotcapacity.WriterSocket(socket))
+		defer dumpClient.Close()
+		dumpTarget = dumpDir
+		if plan.jailed {
+			dumpTarget = filepath.Join("/", jailerSnapshotDumpDir, filepath.Base(dumpDir))
+		}
+	}
+
 	pauseStarted := time.Now()
 	if err := client.Pause(ctx); err != nil {
 		plan.pauseWindow = time.Since(pauseStarted)
@@ -876,14 +866,17 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 			plan.rootfsCopy = time.Since(copyStarted)
 		}
 		dumpStarted := time.Now()
-		err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
+		err := dumpClient.CreateSnapshot(ctx, SnapshotCreateRequest{
 			SnapshotType: "Full",
-			SnapshotPath: vmstateTarget,
-			MemFilePath:  memoryTarget,
+			SnapshotPath: filepath.Join(dumpTarget, jailedDumpVMStateName),
+			MemFilePath:  filepath.Join(dumpTarget, jailedDumpMemoryName),
 		})
 		plan.dumpAPI = time.Since(dumpStarted)
 		if err != nil {
 			return fmt.Errorf("create Firecracker snapshot: %w", err)
+		}
+		if !plan.spilled {
+			plan.capacity.FinishWriter()
 		}
 		if ociRoot {
 			copyStarted := time.Now()
@@ -920,17 +913,12 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		"rootfsClone", plan.rootfsClone.String(), "rootfsCopy", plan.rootfsCopy.String(),
 		"pauseAPI", plan.pauseAPI.String(), "dumpAPI", plan.dumpAPI.String(), "resumeAPI", plan.resumeAPI.String())
 	if !plan.spilled {
-		if plan.jailed {
-			// Move the chroot-local dump into the staging directory: the
-			// jailed VMM wrote under its own credentials, but the files are
-			// regular and movable by this (privileged) driver.
-			for dumped, staged := range map[string]string{
-				jailedDumpVMStateName: vmstateSnapshotName,
-				jailedDumpMemoryName:  memorySnapshotName,
-			} {
-				if err := os.Rename(filepath.Join(jailDumpDir, dumped), filepath.Join(plan.staging, staged)); err != nil {
-					return fmt.Errorf("move dumped %s out of the jail root: %w", dumped, err)
-				}
+		for dumped, staged := range map[string]string{
+			jailedDumpVMStateName: vmstateSnapshotName,
+			jailedDumpMemoryName:  memorySnapshotName,
+		} {
+			if err := os.Rename(filepath.Join(dumpDir, dumped), filepath.Join(plan.staging, staged)); err != nil {
+				return fmt.Errorf("move dumped %s into staging: %w", dumped, err)
 			}
 		}
 		return nil

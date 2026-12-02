@@ -23,6 +23,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 	"fast-sandbox/internal/ublkd"
 )
 
@@ -258,11 +259,11 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 		return nil, err
 	}
 	native := !strings.HasPrefix(source, "oci://")
-	device, plan, upperBytes, releaseCapacity, err := d.prepareRootfsCut(ctx, input, source, native)
+	device, plan, upperBytes, err := d.prepareRootfsCut(ctx, input, source, native)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseCapacity()
+	defer plan.capacity.Release()
 	defer device.Close()
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
 	journal, err := prepareDeviceJournal(dir, &record, device, native)
@@ -794,9 +795,9 @@ func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *
 }
 
 // Resolve source ownership and capacity before acquiring filesystem protection.
-func (d *Driver) prepareRootfsCut(ctx context.Context, input *runtimecontract.SnapshotInput, source string, native bool) (_ *os.File, _ dumpPlan, _ int64, _ func(), resultErr error) {
+func (d *Driver) prepareRootfsCut(ctx context.Context, input *runtimecontract.SnapshotInput, source string, native bool) (_ *os.File, _ dumpPlan, _ int64, resultErr error) {
 	if native && input.TemplateName == "" {
-		return nil, dumpPlan{}, 0, nil, errors.New("native RootfsOnly requires templateName")
+		return nil, dumpPlan{}, 0, errors.New("native RootfsOnly requires templateName")
 	}
 
 	dir := filepath.Join(d.config.StateRoot, sandboxStateDir, input.SandboxID)
@@ -814,7 +815,7 @@ func (d *Driver) prepareRootfsCut(ctx context.Context, input *runtimecontract.Sn
 	}
 	device, err := os.OpenFile(devicePath, os.O_RDWR, 0)
 	if err != nil {
-		return nil, dumpPlan{}, 0, nil, err
+		return nil, dumpPlan{}, 0, err
 	}
 	defer func() {
 		if resultErr != nil {
@@ -825,33 +826,35 @@ func (d *Driver) prepareRootfsCut(ctx context.Context, input *runtimecontract.Sn
 	var upperBytes int64
 	if native {
 		if _, _, err := captureNativeIdentity(device); err != nil {
-			return nil, dumpPlan{}, 0, nil, err
+			return nil, dumpPlan{}, 0, err
 		}
 		info, err := device.Stat()
 		if err != nil {
-			return nil, dumpPlan{}, 0, nil, err
+			return nil, dumpPlan{}, 0, err
 		}
 		upperBytes = info.Size()
 	} else {
 		if _, err = checkpointDestinationForSource(source, input.SnapshotID); err != nil {
-			return nil, dumpPlan{}, 0, nil, err
+			return nil, dumpPlan{}, 0, err
 		}
 		upperBytes, err = allocatedUpperBytes(filepath.Join(d.ociRoot(), "sandboxes", input.SandboxID, "upper"))
 		if err != nil {
-			return nil, dumpPlan{}, 0, nil, err
+			return nil, dumpPlan{}, 0, err
 		}
 	}
 	if upperBytes < 0 || upperBytes > (math.MaxInt64-(512<<20))/3 {
-		return nil, dumpPlan{}, 0, nil, errors.New("RootfsOnly snapshot staging footprint is out of range")
+		return nil, dumpPlan{}, 0, errors.New("RootfsOnly snapshot staging footprint is out of range")
 	}
 	if err = d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
-		return nil, dumpPlan{}, 0, nil, err
+		return nil, dumpPlan{}, 0, err
 	}
-	releaseCapacity, err := d.reserveSnapshotStaging(ctx, plan.stateRoot, 3*upperBytes+(512<<20))
+	admission, cancel := d.snapshotAdmissionContext(ctx)
+	defer cancel()
+	plan.capacity, err = d.reserveSnapshotStaging(admission, plan.stateRoot, 3*upperBytes+(512<<20))
 	if err != nil {
-		return nil, dumpPlan{}, 0, nil, err
+		return nil, dumpPlan{}, 0, snapshotcapacity.AdmissionError(ctx, admission, err)
 	}
-	return device, plan, upperBytes, releaseCapacity, nil
+	return device, plan, upperBytes, nil
 }
 
 func validateRootfsSnapshotInput(input *runtimecontract.SnapshotInput) error {

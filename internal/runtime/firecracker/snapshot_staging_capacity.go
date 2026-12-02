@@ -2,212 +2,22 @@ package firecracker
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"io"
-	"math"
-	"os"
-	"path/filepath"
-	"strconv"
-	"time"
 
-	"golang.org/x/sys/unix"
-	"k8s.io/klog/v2"
-
-	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
-const snapshotCapacityDir = "snapshot-reservations"
-const snapshotCapacityLock = "admission.lock"
-
-type snapshotCapacityShortage struct {
-	need     int64
-	free     int64
-	reserved int64
+func (d *Driver) snapshotAdmissionContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	wait := d.snapshotCapacityWait
+	if wait <= 0 {
+		wait = snapshotcapacity.DefaultWait
+	}
+	return context.WithTimeout(ctx, wait)
 }
 
-func (e *snapshotCapacityShortage) Error() string {
-	return fmt.Sprintf("%v: staging needs %d bytes, %d free, %d reserved", e.Unwrap(), e.need, e.free, e.reserved)
-}
-
-func (*snapshotCapacityShortage) Unwrap() error { return runtimecontract.ErrInsufficientStorage }
-
-func (d *Driver) reserveSnapshotStaging(ctx context.Context, stateRoot string, need int64) (func(), error) {
-	if need <= 0 {
-		return nil, fmt.Errorf("invalid snapshot staging footprint: %d bytes", need)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dir := filepath.Join(stateRoot, snapshotCapacityDir)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("prepare snapshot staging reservations: %w", err)
-	}
-	lock, err := lockSnapshotAdmission(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Close()
-
-	// Probe free space after checking record locks. A reservation released
-	// during the scan may have handed off files that still occupy blocks.
-	reserved, err := activeSnapshotReservations(dir)
-	if err != nil {
-		return nil, err
-	}
-	var free int64
+func (d *Driver) reserveSnapshotStaging(ctx context.Context, stateRoot string, need int64) (*snapshotcapacity.Reservation, error) {
+	var freeBytes func(string) (int64, error)
 	if d.snapshotFree != nil {
-		free = d.snapshotFree(stateRoot)
-	} else {
-		free, err = stagingFree(stateRoot)
-		if err != nil {
-			return nil, err
-		}
+		freeBytes = func(path string) (int64, error) { return d.snapshotFree(path), nil }
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if need > free || reserved > free-need {
-		return nil, &snapshotCapacityShortage{need: need, free: free, reserved: reserved}
-	}
-
-	record, err := os.CreateTemp(dir, "reservation-*")
-	if err != nil {
-		return nil, fmt.Errorf("create snapshot staging reservation: %w", err)
-	}
-	discard := func() {
-		_ = record.Close()
-		if err := os.Remove(record.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			klog.ErrorS(err, "remove snapshot staging reservation failed", "path", record.Name())
-		}
-	}
-	// Keep a separate open file description locked through capture and
-	// publication. The kernel releases it if the Fastlet exits.
-	if err := unix.Flock(int(record.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		discard()
-		return nil, fmt.Errorf("lock snapshot staging reservation: %w", err)
-	}
-	if _, err := record.WriteString(strconv.FormatInt(need, 10)); err != nil {
-		discard()
-		return nil, fmt.Errorf("write snapshot staging reservation: %w", err)
-	}
-	// The record stays open, so flush its payload for other mounts of StateRoot.
-	if err := record.Sync(); err != nil {
-		discard()
-		return nil, fmt.Errorf("sync snapshot staging reservation: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		discard()
-		return nil, err
-	}
-	// Closing releases the budget immediately. Let the next admission unlink
-	// the record under the admission lock, after its file descriptors close.
-	return func() { _ = record.Close() }, nil
-}
-
-func lockSnapshotAdmission(ctx context.Context, dir string) (*os.File, error) {
-	// Keep this inode for the lifetime of StateRoot so all Fastlets lock it.
-	file, err := openSnapshotCapacityFile(filepath.Join(dir, snapshotCapacityLock), unix.O_CREAT)
-	if err != nil {
-		return nil, fmt.Errorf("open snapshot staging admission lock: %w", err)
-	}
-	for ctx.Err() == nil {
-		err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-		if err == nil {
-			return file, nil
-		}
-		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
-			_ = file.Close()
-			return nil, fmt.Errorf("lock snapshot staging admission: %w", err)
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-	_ = file.Close()
-	return nil, ctx.Err()
-}
-
-func openSnapshotCapacityFile(path string, flags int) (*os.File, error) {
-	fd, err := unix.Open(path, flags|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
-	if err != nil {
-		return nil, err
-	}
-	file := os.NewFile(uintptr(fd), path)
-	info, err := file.Stat()
-	if err == nil && !info.Mode().IsRegular() {
-		err = fmt.Errorf("%s is not a regular file", path)
-	}
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return file, nil
-}
-
-func activeSnapshotReservations(dir string) (int64, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, fmt.Errorf("list snapshot staging reservations: %w", err)
-	}
-	var reserved int64
-	for _, entry := range entries {
-		if entry.Name() == snapshotCapacityLock {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		bytes, err := snapshotReservationBytes(path)
-		if err != nil {
-			return 0, fmt.Errorf("read snapshot staging reservation %s: %w", path, err)
-		}
-		if bytes > math.MaxInt64-reserved {
-			return 0, fmt.Errorf("snapshot staging reservations exceed maximum byte count")
-		}
-		reserved += bytes
-	}
-	return reserved, nil
-}
-
-func snapshotReservationBytes(path string) (int64, error) {
-	file, err := openSnapshotCapacityFile(path, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil // The owner finished after the directory read.
-	}
-	if err != nil {
-		return 0, err
-	}
-	err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-	if !errors.Is(err, unix.EWOULDBLOCK) {
-		_ = file.Close()
-		if err != nil {
-			return 0, err
-		}
-		// Reclaim only the inactive record. Existing recovery owns staging.
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return 0, err
-		}
-		return 0, nil
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 20)) // A positive int64 needs at most 19 digits.
-	if err != nil {
-		return 0, err
-	}
-	bytes, err := strconv.ParseInt(string(data), 10, 64)
-	if err != nil || bytes <= 0 || len(data) == 20 {
-		return 0, fmt.Errorf("invalid reserved byte count %q", data)
-	}
-	return bytes, nil
-}
-
-func stagingFree(stateRoot string) (int64, error) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(stateRoot, &stat); err != nil {
-		return 0, fmt.Errorf("statfs snapshot staging filesystem %s: %w", stateRoot, err)
-	}
-	if stat.Bsize <= 0 || stat.Bavail > uint64(math.MaxInt64/int64(stat.Bsize)) {
-		return 0, fmt.Errorf("invalid snapshot staging filesystem capacity at %s", stateRoot)
-	}
-	return int64(stat.Bavail) * int64(stat.Bsize), nil
+	return snapshotcapacity.Reserve(ctx, stateRoot, need, freeBytes)
 }

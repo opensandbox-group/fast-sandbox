@@ -104,12 +104,12 @@ type Driver struct {
 	// DeleteSandbox (set by fastlet when the profile requires it; nil in
 	// local/host mode).
 	nodeCleanup nodecleanup.RuntimeProcessCleaner
-	// snapshotCapacityWait overrides the GC self-heal window of the
+	// snapshotCapacityWait overrides the admission deadline of the
 	// snapshot staging capacity gate (tests shorten it; 0 selects the
 	// default).
 	snapshotCapacityWait time.Duration
 	// snapshotFree overrides the staging filesystem probe in capacity tests.
-	// A nil value uses stagingFree.
+	// A nil value probes the StateRoot filesystem.
 	snapshotFree func(string) int64
 	// fcVersion caches the last successfully resolved local Firecracker
 	// binary version (restore admission); unresolved lookups are retried.
