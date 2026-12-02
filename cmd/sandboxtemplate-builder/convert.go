@@ -129,6 +129,31 @@ func guestInitPath(spec apiv1alpha2.SandboxTemplateSpec) string {
 	return defaultGuestInit
 }
 
+// writeTrustedExecdFile replaces target with payload on a fresh inode: the
+// source image may ship its own /opt/opensandbox entry owned by a workload
+// UID, hard-linked, or a symlink, and an in-place overwrite would keep that
+// inode — leaving a file execd executes writable (or redirectable) by
+// unprivileged guests. Removing first makes the fresh file inherit the
+// builder's ownership; O_EXCL refuses any surviving link; the explicit
+// chmod removes umask dependence.
+func writeTrustedExecdFile(target string, payload []byte) error {
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755) //nolint:gosec // executable file mode inside the built rootfs image
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(target, 0o755)
+}
+
 // injectExecdAssets stages the runtime files extracted from the execd image
 // into /opt/opensandbox. A file missing from the image is a warning, not an
 // error, so older execd images keep building.
@@ -141,15 +166,7 @@ func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir, opt string
 			if err != nil {
 				return err
 			}
-			target := filepath.Join(opt, name)
-			if err := os.WriteFile(target, payload, 0o755); err != nil { //nolint:gosec // executable file mode inside the built rootfs image
-				return err
-			}
-			// os.WriteFile ignores the mode when the destination already
-			// exists, and the source image may ship its own /opt/opensandbox
-			// file without an exec bit; normalize the mode or execd's
-			// executable-file check rejects the trusted payload.
-			if err := os.Chmod(target, 0o755); err != nil {
+			if err := writeTrustedExecdFile(filepath.Join(opt, name), payload); err != nil {
 				return err
 			}
 		} else if spec.Execd != "" {

@@ -312,6 +312,12 @@ func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(opt, name), []byte("stale"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// A hard link the image baked alongside it: after injection it must
+		// still see the stale payload, proving the trusted file is a fresh
+		// inode (fresh builder ownership) rather than an in-place overwrite.
+		if err := os.Link(filepath.Join(opt, name), filepath.Join(opt, name+".link")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, workdir, mountPoint); err != nil {
 		t.Fatalf("injectRuntime: %v", err)
@@ -330,6 +336,13 @@ func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
 		}
 		if string(payload) != "test-runtime" {
 			t.Fatalf("injected %s = %q, want the trusted payload", name, payload)
+		}
+		linked, err := os.ReadFile(filepath.Join(opt, name+".link"))
+		if err != nil {
+			t.Fatalf("read %s hard link: %v", name, err)
+		}
+		if string(linked) != "stale" {
+			t.Fatalf("injected %s reused the image inode: its old hard link sees %q, want \"stale\"", name, linked)
 		}
 	}
 }
