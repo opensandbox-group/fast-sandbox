@@ -142,7 +142,7 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 		return nil, err
 	}
 	execdRoot := filepath.Join(workdir, "execd-root")
-	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "bwrap"} {
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
 		source := filepath.Join(execdRoot, name)
 		if info, err := os.Stat(source); err == nil && info.Mode().IsRegular() {
 			payload, err := os.ReadFile(source)
