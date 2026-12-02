@@ -860,7 +860,8 @@ func (d *Driver) prepareRootfsCut(ctx context.Context, input *runtimecontract.Sn
 	}
 	admission, cancel := d.snapshotAdmissionContext(ctx)
 	defer cancel()
-	plan.capacity, err = d.reserveSnapshotStaging(admission, plan.stateRoot, 3*upperBytes+(512<<20))
+	need := snapshotStagingFootprint(3*upperBytes+(512<<20), !native)
+	plan.capacity, err = d.reserveSnapshotStaging(admission, plan.stateRoot, need)
 	if err != nil {
 		return nil, dumpPlan{}, 0, snapshotcapacity.AdmissionError(ctx, admission, err)
 	}

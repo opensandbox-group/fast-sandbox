@@ -361,17 +361,17 @@ func (d *Driver) cleanupSnapshotPack(ctx context.Context, staging string) error 
 
 // Reclaim before capture, when old cache entries would otherwise prevent the
 // staging files from being created. The final capacity probe remains authoritative.
-func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64, metadata bool) error {
+func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, need snapshotcapacity.Footprint, metadata bool) error {
 	if _, err := os.Stat(filepath.Join(d.config.StateRoot, "oci/blobs/sha256")); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(minFree, 10))
+	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(need.Bytes, 10))
 	if metadata {
 		// Leave room for the reservation directory and admission lock on
-		// a fresh StateRoot as well as the capture itself.
-		args = append(args, "--reclaim-files", strconv.Itoa(snapshotcapacity.CaptureInodes+2))
+		// a fresh StateRoot as well as the snapshot's staging footprint.
+		args = append(args, "--reclaim-files", strconv.FormatInt(need.Inodes+2, 10))
 	}
 	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)

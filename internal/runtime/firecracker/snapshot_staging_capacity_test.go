@@ -227,7 +227,7 @@ func TestSnapshotStagingCapacityProcessHelper(t *testing.T) {
 		switch commands.Text() {
 		case "reserve":
 			var err error
-			reservation, err = d.reserveSnapshotStaging(t.Context(), root, need)
+			reservation, err = d.reserveSnapshotStaging(t.Context(), root, snapshotStagingFootprint(need, false))
 			if errors.Is(err, runtimecontract.ErrInsufficientStorage) {
 				fmt.Println("insufficient")
 				continue
@@ -263,7 +263,7 @@ func assertSnapshotResidueConsumesCapacity(t *testing.T, root, path string) {
 	free, err := snapshotcapacity.Free(root)
 	require.NoError(t, err)
 	d := &Driver{snapshotFree: func(string) int64 { return free }}
-	_, err = d.reserveSnapshotStaging(t.Context(), root, free+1)
+	_, err = d.reserveSnapshotStaging(t.Context(), root, snapshotStagingFootprint(free+1, false))
 	var shortage *snapshotcapacity.Shortage
 	require.ErrorAs(t, err, &shortage)
 	require.Zero(t, shortage.Reserved, "only the remaining files use space")
@@ -407,7 +407,7 @@ func TestSnapshotStagingCapacityCancelWait(t *testing.T) {
 	need, err := d.dumpFootprintBytes(dumpPlan{sandboxDir: filepath.Join(fixture.stateRoot, sandboxStateDir, id)})
 	require.NoError(t, err)
 	d.snapshotFree = func(string) int64 { return need }
-	reservation, err := d.reserveSnapshotStaging(t.Context(), fixture.stateRoot, need)
+	reservation, err := d.reserveSnapshotStaging(t.Context(), fixture.stateRoot, snapshotStagingFootprint(need, false))
 	require.NoError(t, err)
 	t.Cleanup(reservation.Release)
 
@@ -508,7 +508,7 @@ exit 1
 				require.ErrorContains(t, err, ".pack-owner.json")
 				require.NoDirExists(t, staging)
 			}
-			reservation, err := d.reserveSnapshotStaging(t.Context(), fixture.stateRoot, need)
+			reservation, err := d.reserveSnapshotStaging(t.Context(), fixture.stateRoot, snapshotStagingFootprint(need, false))
 			require.NoError(t, err, "pack resource recovery permits another capture")
 			reservation.Release()
 		})
@@ -784,7 +784,7 @@ func TestSnapshotStagingCapacityReapsExitedVMM(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = vmm.Close() })
 	d := &Driver{snapshotFree: func(string) int64 { return 1 }}
-	reservation, err := d.reserveSnapshotStaging(t.Context(), root, 1)
+	reservation, err := d.reserveSnapshotStaging(t.Context(), root, snapshotStagingFootprint(1, false))
 	require.NoError(t, err)
 	t.Cleanup(reservation.Release)
 	dumpDir, err := os.MkdirTemp(root, ".vmm-dump-")
@@ -796,7 +796,7 @@ func TestSnapshotStagingCapacityReapsExitedVMM(t *testing.T) {
 	require.NoError(t, vmm.Close())
 	require.NoFileExists(t, socket)
 
-	next, err := d.reserveSnapshotStaging(t.Context(), root, 1)
+	next, err := d.reserveSnapshotStaging(t.Context(), root, snapshotStagingFootprint(1, false))
 	require.NoError(t, err)
 	defer next.Release()
 	require.NoFileExists(t, reservation.File.Name())
@@ -852,12 +852,15 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 		layout     string
 		freeInodes uint64
 		reclaim    bool
+		oci        bool
 	}{
 		{name: "absent directory after upgrade", reclaim: true},
 		{name: "absent lock after upgrade", layout: "directory", reclaim: true},
 		{name: "reclaim inodes for dump", layout: "lock", freeInodes: 6, reclaim: true},
+		{name: "reclaim inodes for OCI pack", layout: "lock", freeInodes: 16, reclaim: true, oci: true},
 		{name: "ledger stays full", want: "prepare snapshot staging reservations"},
 		{name: "no inodes left for the dump", layout: "lock", freeInodes: 6, want: "inodes"},
+		{name: "room for capture but not OCI pack", layout: "lock", freeInodes: 16, want: "inodes", oci: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, err := os.MkdirTemp(mount, "staging-")
@@ -872,6 +875,12 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 			d.snapshotCapacityWait = 600 * time.Millisecond
 			d.gcTrigger = make(chan struct{}, 1)
 			fixture.sandboxSpec.Limits.Memory = "128Mi"
+			if tc.oci {
+				t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+				t.Setenv(ociSnapshotRepositoryEnv, "")
+				installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", Username: "test", Password: "test"})
+				fixture.sandboxSpec.Desired.Image = "oci://r.example/templates/base:seed"
+			}
 			id := seedRunningSandbox(t, fixture, PhaseRunning)
 			seedSnapshotCapacityOCI(t, fixture, id)
 			release, err := lockSandboxLifecycle(t.Context(), fixture.stateRoot, id)
@@ -892,7 +901,7 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 			}
 			free, err := snapshotcapacity.Free(fixture.stateRoot)
 			require.NoError(t, err)
-			need, err := d.dumpFootprintBytes(dumpPlan{sandboxDir: filepath.Join(fixture.stateRoot, sandboxStateDir, id)})
+			need, err := d.dumpFootprintBytes(dumpPlan{sandboxID: id, sandboxDir: filepath.Join(fixture.stateRoot, sandboxStateDir, id)})
 			require.NoError(t, err)
 			require.Greater(t, free, need, "the cache already meets the production byte threshold")
 			filled := fillSnapshotInodes(t, filler, tc.freeInodes)
@@ -904,7 +913,13 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 			}
 			require.Len(t, d.gcTrigger, 1, "the metadata error triggered capacity recovery")
 			if tc.reclaim {
-				require.NoError(t, err)
+				if tc.oci {
+					// The real pack command rejects the fake VMM's tiny memory file.
+					require.ErrorContains(t, err, "package OCI snapshot")
+					require.ErrorContains(t, err, "does not match")
+				} else {
+					require.NoError(t, err)
+				}
 				require.Contains(t, fixture.server.recordedCalls(), "PUT /snapshot/create")
 				remaining, err := os.ReadDir(blobs)
 				require.NoError(t, err)
@@ -935,6 +950,7 @@ func TestSnapshotStagingRootfsOnlyClassifiesExhaustedMetadata(t *testing.T) {
 		admissionFails bool
 	}{
 		{name: "no inodes left for a rootfs cut", freeInodes: 5, want: "inodes", admissionFails: true},
+		{name: "room for rootfs cut but not OCI pack", freeInodes: 16, want: "inodes", admissionFails: true},
 		{name: "journal directory", want: "prepare RootfsOnly journal"},
 		{name: "staging directory", freeInodes: 2, want: "prepare RootfsOnly staging"},
 		{name: "staging owner record", freeInodes: 3, want: "prepare RootfsOnly staging"},
@@ -1003,21 +1019,23 @@ func TestSnapshotStagingCapacityReservesInodesAcrossCaptures(t *testing.T) {
 	precreateSnapshotCapacityLedger(t, root, "lock")
 	filler := filepath.Join(root, "filler")
 	require.NoError(t, os.Mkdir(filler, 0700))
-	fillSnapshotInodes(t, filler, 2*snapshotcapacity.CaptureInodes)
+	oci := snapshotStagingFootprint(1, true)
+	native := snapshotStagingFootprint(1, false)
+	fillSnapshotInodes(t, filler, uint64(oci.Inodes+native.Inodes))
 
 	a, b := &Driver{}, &Driver{}
-	first, err := a.reserveSnapshotStaging(t.Context(), root, 1)
+	first, err := a.reserveSnapshotStaging(t.Context(), root, oci)
 	require.NoError(t, err)
 	t.Cleanup(first.Release)
-	_, err = b.reserveSnapshotStaging(t.Context(), root, 1)
+	_, err = b.reserveSnapshotStaging(t.Context(), root, native)
 	var shortage *snapshotcapacity.Shortage
 	require.ErrorAs(t, err, &shortage)
 	require.True(t, shortage.Inodes)
 	require.False(t, shortage.Physical())
-	require.EqualValues(t, snapshotcapacity.CaptureInodes, shortage.Reserved)
+	require.Equal(t, oci.Inodes, shortage.Reserved)
 
 	first.Release()
-	second, err := b.reserveSnapshotStaging(t.Context(), root, 1)
+	second, err := b.reserveSnapshotStaging(t.Context(), root, native)
 	require.NoError(t, err)
 	t.Cleanup(second.Release)
 }

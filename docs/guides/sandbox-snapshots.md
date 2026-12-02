@@ -168,7 +168,7 @@ ready. That path never involves the control plane or the manifest.
 
 | Symptom | Cause / action |
 | --- | --- |
-| `Failed` with `Completed.reason=InsufficientStorage` | The snapshot was rejected before the VM paused or the guest filesystem froze. The staging filesystem may be short of free bytes or inodes, concurrent captures by Fastlets sharing the same `StateRoot` may have reserved them, or capacity admission may have timed out. Wait for those snapshots to finish or free capacity on the node, then re-issue with a new `request_id`. The controller retries pause checkpoints automatically. |
+| `Failed` with `Completed.reason=InsufficientStorage` | The snapshot was rejected before the VM paused or the guest filesystem froze. The staging filesystem may be short of free bytes or inodes, concurrent captures by Fastlets sharing the same `StateRoot` may have reserved them, or capacity admission may have timed out. OCI snapshots also reserve inodes for mandatory packaging before capture. Wait for those snapshots to finish or free capacity on the node, then re-issue with a new `request_id`. The controller retries pause checkpoints automatically. |
 | `Failed: ... Forbidden`-family at publish | Agent has no write credential for the store; contact the platform operator |
 | `Failed: SandboxNotFound` / `SandboxUIDMismatch` | Target was deleted or recreated under the same name; re-issue against the current Sandbox |
 | `Failed: SnapshotLost` | The fastlet that owned the task restarted mid-flight; re-issue with a new `request_id` |

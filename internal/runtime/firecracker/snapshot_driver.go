@@ -183,7 +183,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		return nil, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
 	}
 
-	dumpErr := d.captureFullSnapshot(ctx, &plan)
+	dumpErr := d.captureFullSnapshot(ctx, &plan, ociSnapshot)
 	if plan.capacity != nil {
 		defer plan.capacity.Release()
 	}
@@ -547,11 +547,12 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 
 // captureFullSnapshot admits the dump and retries failures allocating
 // pre-pause metadata without extending the admission deadline.
-func (d *Driver) captureFullSnapshot(ctx context.Context, plan *dumpPlan) error {
-	need, err := d.dumpFootprintBytes(*plan)
+func (d *Driver) captureFullSnapshot(ctx context.Context, plan *dumpPlan, oci bool) error {
+	bytes, err := d.dumpFootprintBytes(*plan)
 	if err != nil {
 		return fmt.Errorf("estimate snapshot staging footprint: %w", err)
 	}
+	need := snapshotStagingFootprint(bytes, oci)
 	admission, cancel := d.snapshotAdmissionContext(ctx)
 	defer cancel()
 	var lastShortage *snapshotcapacity.Shortage

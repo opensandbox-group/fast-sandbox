@@ -18,8 +18,20 @@ func (d *Driver) snapshotAdmissionContext(ctx context.Context) (context.Context,
 	return context.WithTimeout(ctx, wait)
 }
 
-func (d *Driver) reserveSnapshotStaging(ctx context.Context, stateRoot string, need int64) (*snapshotcapacity.Reservation, error) {
-	footprint := snapshotcapacity.Footprint{Bytes: need, Inodes: snapshotcapacity.CaptureInodes}
+func snapshotStagingFootprint(bytes int64, oci bool) snapshotcapacity.Footprint {
+	footprint := snapshotcapacity.Footprint{Bytes: bytes, Inodes: snapshotcapacity.CaptureInodes}
+	if oci {
+		// Use the Full bound for RootfsOnly too. Count staged metadata
+		// and state files (5), pack directories and locks (11), rootfs
+		// outputs (3), snapfiles work and recovery entries (9), and
+		// config, manifests and index (4). Inherited layers stay remote
+		// unless optional squashing obtains its own reservation.
+		footprint.Inodes += 5 + 11 + 3 + 9 + 4
+	}
+	return footprint
+}
+
+func (d *Driver) reserveSnapshotStaging(ctx context.Context, stateRoot string, footprint snapshotcapacity.Footprint) (*snapshotcapacity.Reservation, error) {
 	var freeBytes func(string) (int64, error)
 	if d.snapshotFree != nil {
 		freeBytes = func(path string) (int64, error) { return d.snapshotFree(path), nil }
