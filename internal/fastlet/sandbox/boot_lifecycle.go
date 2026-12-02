@@ -245,7 +245,7 @@ func (m *SandboxManager) markCreateFailed(metadata *SandboxMetadata, cause error
 	if metadata.Phase == sandboxStateTerminating || metadata.Phase == sandboxStateDeleting {
 		return
 	}
-	metadata.Phase = sandboxStateCreateFailed
+	m.setCommitmentPhaseLocked(metadata, sandboxStateCreateFailed)
 	m.runtimeMessages[uid] = cause.Error()
 	m.cacheProtection.ProtectHotUntil(metadata.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 	m.recordDiagnosticLocked(uid, "error", "runtime", sandboxStateCreateFailed, cause.Error())
