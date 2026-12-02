@@ -55,6 +55,14 @@ func resolveKernelInDirs(name string, dirs []string) (string, error) {
 		if dir == "" {
 			continue
 		}
+		// Compatibility: when FAST_SANDBOX_KERNEL_DIR is set to a legacy single
+		// kernel file path (from firecracker.kernelPath), use that file directly.
+		if info, err := os.Stat(dir); err == nil && info.Mode().IsRegular() {
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				return resolved, nil
+			}
+			return dir, nil
+		}
 		for _, candidate := range candidates {
 			path := filepath.Join(dir, candidate)
 			tried = append(tried, path)

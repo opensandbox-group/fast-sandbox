@@ -152,4 +152,21 @@ func TestDriverRootfsKernelUsesVMMDirKernelsAndFallsBack(t *testing.T) {
 	got, err = driver.rootfsKernel(missing)
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(kernelsDir, "vmlinux.bin"), got)
+
+	// Directory KernelPath takes precedence as a multi-version kernel dir.
+	customDir := t.TempDir()
+	customVersioned := filepath.Join(customDir, "vmlinux-6.1.176")
+	require.NoError(t, os.WriteFile(customVersioned, []byte("vmlinux-6.1.176"), 0o644))
+	driver.config.KernelPath = customDir
+	got, err = driver.rootfsKernel(missing)
+	require.NoError(t, err)
+	require.Equal(t, customVersioned, got)
+
+	// Legacy single-file KernelPath acts as an explicit kernel file override.
+	singleFile := filepath.Join(t.TempDir(), "custom-vmlinux")
+	require.NoError(t, os.WriteFile(singleFile, []byte("custom"), 0o644))
+	driver.config.KernelPath = singleFile
+	got, err = driver.rootfsKernel(exact)
+	require.NoError(t, err)
+	require.Equal(t, singleFile, got)
 }

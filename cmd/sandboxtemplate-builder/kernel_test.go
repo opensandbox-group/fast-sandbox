@@ -45,3 +45,14 @@ func TestResolveKernelInDirsRejectsTraversal(t *testing.T) {
 	_, err := resolveKernelInDirs("../vmlinux.bin", []string{t.TempDir()})
 	require.Error(t, err)
 }
+
+func TestResolveKernelInDirsSupportsLegacySingleFilePath(t *testing.T) {
+	singleFile := filepath.Join(t.TempDir(), "vmlinux-6.18.36")
+	require.NoError(t, os.WriteFile(singleFile, []byte("single-file-kernel"), 0o644))
+
+	got, err := resolveKernelInDirs("vmlinux.bin", []string{singleFile})
+	require.NoError(t, err)
+	want, err := filepath.EvalSymlinks(singleFile)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}

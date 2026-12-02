@@ -207,11 +207,10 @@ func replaceFirecrackerHostPaths(values []runtimecatalog.HostPathRequirement, co
 		runtimecatalog.HostPathRequirement{Name: "firecracker-rootfs", HostPath: config.RootfsPath, MountPath: config.RootfsPath, Type: corev1.HostPathDirectoryOrCreate},
 		runtimecatalog.HostPathRequirement{Name: "firecracker-state", HostPath: config.StateRoot, MountPath: config.StateRoot, Type: corev1.HostPathDirectoryOrCreate},
 	)
-	// Deprecated: kernelPath is kept only for 1.x backward compatibility.
-	// Do not add new dependencies on KernelPath; use VMMDir/kernels instead.
-	// FIXME(2.x): remove kernelPath mounting together with mismatched-kernel fallback.
+	// Mount KernelPath with HostPathUnset so it supports both the recommended
+	// multi-version kernel directory and legacy single-file overrides.
 	if config.KernelPath != "" {
-		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-kernel", HostPath: config.KernelPath, MountPath: config.KernelPath, Type: corev1.HostPathFile, ReadOnly: true})
+		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-kernel", HostPath: config.KernelPath, MountPath: config.KernelPath, Type: corev1.HostPathUnset, ReadOnly: true})
 	}
 	if config.JailerPath != "" {
 		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-jailer", HostPath: config.JailerPath, MountPath: config.JailerPath, Type: corev1.HostPathFile, ReadOnly: true})

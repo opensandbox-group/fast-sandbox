@@ -88,9 +88,11 @@ type FirecrackerBinding struct {
 	VMMDir     string `json:"vmmDir,omitempty"`
 	BinaryPath string `json:"binaryPath,omitempty"`
 	JailerPath string `json:"jailerPath,omitempty"`
-	// Deprecated: guest kernels are distributed by firecracker-runtime under
-	// {VMMDir}/kernels. Do not add new dependencies on kernelPath.
-	// FIXME(2.x): remove kernelPath together with mismatched-kernel fallback.
+	// KernelPath is the shared guest-kernel path coordinated across
+	// firecracker-runtime, sandboxtemplate-builder, and fastlet. A directory
+	// holding versioned vmlinux-<version> files (and optional vmlinux.bin
+	// alias) is recommended; a single kernel file path remains supported for
+	// backward compatibility.
 	KernelPath string `json:"kernelPath,omitempty"`
 	RootfsPath string `json:"rootfsPath,omitempty"`
 	StateRoot  string `json:"stateRoot,omitempty"`

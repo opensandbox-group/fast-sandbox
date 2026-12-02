@@ -84,9 +84,9 @@ type FirecrackerConfig struct {
 	VMMDir     string `json:"vmmDir,omitempty"`
 	BinaryPath string `json:"binaryPath"`
 	JailerPath string `json:"jailerPath,omitempty"`
-	// Deprecated: guest kernels are distributed by firecracker-runtime under
-	// {VMMDir}/kernels. Do not add new dependencies on KernelPath.
-	// FIXME(2.x): remove KernelPath together with mismatched-kernel fallback.
+	// KernelPath is the shared guest-kernel path coordinated across
+	// firecracker-runtime, sandboxtemplate-builder, and fastlet (a multi-version
+	// kernel directory is recommended; a single kernel file remains supported).
 	KernelPath         string `json:"kernelPath"`
 	RootfsPath         string `json:"rootfsPath"`
 	StateRoot          string `json:"stateRoot"`

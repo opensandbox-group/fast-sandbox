@@ -97,7 +97,7 @@ const (
 	legacyKernelDir        = "/usr/local/share/firecracker"
 )
 
-func (d *Driver) rootfsKernelDirs() []string {
+func (d *Driver) rootfsKernelDirs(extra ...string) []string {
 	var dirs []string
 	appendUnique := func(dir string) {
 		if dir == "" {
@@ -110,6 +110,9 @@ func (d *Driver) rootfsKernelDirs() []string {
 		}
 		dirs = append(dirs, dir)
 	}
+	for _, dir := range extra {
+		appendUnique(dir)
+	}
 	if d.config.VMMDir != "" {
 		appendUnique(filepath.Join(d.config.VMMDir, "kernels"))
 	}
@@ -119,9 +122,20 @@ func (d *Driver) rootfsKernelDirs() []string {
 }
 
 func (d *Driver) rootfsKernel(m artifacts.VMManifest) (string, error) {
-	// FIXME(2.x): remove d.config.KernelPath override and mismatched-kernel
-	// fallback; do not add new dependencies on KernelPath.
-	path, fellBack, err := firecrackerconfig.ResolveKernelWithFallback(d.rootfsKernelDirs(), m.Kernel.Version, d.config.KernelPath)
+	var override string
+	var extraDirs []string
+	if d.config.KernelPath != "" {
+		info, err := os.Stat(d.config.KernelPath)
+		if err != nil {
+			return "", fmt.Errorf("configured kernelPath %s unavailable: %w", d.config.KernelPath, err)
+		}
+		if info.IsDir() {
+			extraDirs = append(extraDirs, d.config.KernelPath)
+		} else {
+			override = d.config.KernelPath
+		}
+	}
+	path, fellBack, err := firecrackerconfig.ResolveKernelWithFallback(d.rootfsKernelDirs(extraDirs...), m.Kernel.Version, override)
 	if err != nil {
 		return "", err
 	}

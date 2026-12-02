@@ -304,7 +304,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		if err := (&reconciler.SandboxTemplateReconciler{
 			Client: manager.GetClient(), Scheme: manager.GetScheme(),
 			BuilderImage: sandboxTemplateBuilderImage, BuildTTL: 24 * time.Hour,
-			ArtifactStore: artifactstore.Loader{},
+			ArtifactStore:               artifactstore.Loader{},
+			RuntimeEnvironmentNamespace: runtimeEnvironmentNamespace, RuntimeEnvironmentConfigMap: runtimeEnvironmentConfigMap,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxTemplate controller")
 			os.Exit(1)

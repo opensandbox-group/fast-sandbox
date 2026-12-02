@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	"fast-sandbox/internal/registryconfig"
+	"fast-sandbox/internal/runtimeenv"
 )
 
 const (
@@ -122,6 +124,11 @@ type SandboxTemplateReconciler struct {
 	// against a non-empty one, so the builder and the node agents cannot
 	// silently diverge; empty disables both behaviors.
 	ArtifactStore artifactstore.Loader
+	// RuntimeEnvironmentNamespace and RuntimeEnvironmentConfigMap locate the
+	// shared runtime-environments ConfigMap so builder pods mount the same
+	// firecracker.kernelPath configured for fastlets.
+	RuntimeEnvironmentNamespace string
+	RuntimeEnvironmentConfigMap string
 }
 
 // Reconcile drives one SandboxTemplate towards its desired build state.
@@ -591,7 +598,9 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	// stays in the template's namespace and the builder reads the files. The
 	// platform endpoint (when configured) wins over the mounted secret's
 	// endpoint, so the build targets the store the node agents pull from.
-	volumeMounts, volumes := builderBaseVolumes()
+	kernelPath := r.resolveBuilderKernelPath(ctx)
+	env = append(env, corev1.EnvVar{Name: "FAST_SANDBOX_KERNEL_DIR", Value: kernelPath})
+	volumeMounts, volumes := builderBaseVolumes(kernelPath)
 	volumeMounts = append(volumeMounts, componentLogVolumeMounts()...)
 	volumes = append(volumes, componentLogVolumes()...)
 	if strings.HasPrefix(output.Publish, "oci://") {
@@ -749,12 +758,59 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	return nil
 }
 
-func builderBaseVolumes() ([]corev1.VolumeMount, []corev1.Volume) {
+func (r *SandboxTemplateReconciler) resolveBuilderKernelPath(ctx context.Context) string {
+	if r.Client == nil {
+		return sandboxTemplateKernelsHostPath
+	}
+	namespace := r.RuntimeEnvironmentNamespace
+	if namespace == "" {
+		namespace = runtimeenv.SystemNamespace
+	}
+	name := r.RuntimeEnvironmentConfigMap
+	if name == "" {
+		name = runtimeenv.ConfigMapName
+	}
+	var source corev1.ConfigMap
+	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &source); err != nil {
+		return sandboxTemplateKernelsHostPath
+	}
+	raw, found := source.Data[runtimeenv.ConfigMapKey]
+	if !found {
+		return sandboxTemplateKernelsHostPath
+	}
+	cfg, err := runtimeenv.Parse([]byte(raw))
+	if err != nil {
+		klog.ErrorS(err, "parse runtime environment ConfigMap for builder kernelPath; using default", "namespace", namespace, "name", name)
+		return sandboxTemplateKernelsHostPath
+	}
+	for _, envCfg := range cfg.Environments {
+		binding, ok := envCfg.Runtimes[apiv1alpha2.RuntimeFirecracker]
+		if !ok || binding.Firecracker == nil {
+			continue
+		}
+		if binding.Firecracker.KernelPath != "" {
+			return binding.Firecracker.KernelPath
+		}
+		if binding.Firecracker.VMMDir != "" {
+			return filepath.Join(binding.Firecracker.VMMDir, "kernels")
+		}
+	}
+	return sandboxTemplateKernelsHostPath
+}
+
+func builderBaseVolumes(kernelPath string) ([]corev1.VolumeMount, []corev1.Volume) {
+	if kernelPath == "" {
+		kernelPath = sandboxTemplateKernelsHostPath
+	}
+	kernelHostPathType := corev1.HostPathUnset
+	if kernelPath == sandboxTemplateKernelsHostPath {
+		kernelHostPathType = corev1.HostPathDirectoryOrCreate
+	}
 	mounts := []corev1.VolumeMount{
 		{Name: "workspace", MountPath: sandboxTemplateBuildDir},
 		{Name: "kvm", MountPath: "/dev/kvm"},
 		{Name: "net-tun", MountPath: "/dev/net/tun"},
-		{Name: "firecracker-kernels", MountPath: sandboxTemplateKernelsHostPath, ReadOnly: true},
+		{Name: "firecracker-kernels", MountPath: kernelPath, ReadOnly: true},
 	}
 	vols := []corev1.Volume{
 		{
@@ -776,7 +832,7 @@ func builderBaseVolumes() ([]corev1.VolumeMount, []corev1.Volume) {
 		{
 			Name: "firecracker-kernels",
 			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
-				Path: sandboxTemplateKernelsHostPath, Type: ptr(corev1.HostPathDirectoryOrCreate),
+				Path: kernelPath, Type: &kernelHostPathType,
 			}},
 		},
 	}
