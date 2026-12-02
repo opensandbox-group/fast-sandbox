@@ -129,6 +129,38 @@ func guestInitPath(spec apiv1alpha2.SandboxTemplateSpec) string {
 	return defaultGuestInit
 }
 
+// injectExecdAssets stages the runtime files extracted from the execd image
+// into /opt/opensandbox. A file missing from the image is a warning, not an
+// error, so older execd images keep building.
+func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir, opt string) error {
+	execdRoot := filepath.Join(workdir, "execd-root")
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
+		source := filepath.Join(execdRoot, name)
+		if info, err := os.Stat(source); err == nil && info.Mode().IsRegular() {
+			payload, err := os.ReadFile(source)
+			if err != nil {
+				return err
+			}
+			target := filepath.Join(opt, name)
+			if err := os.WriteFile(target, payload, 0o755); err != nil { //nolint:gosec // executable file mode inside the built rootfs image
+				return err
+			}
+			// os.WriteFile ignores the mode when the destination already
+			// exists, and the source image may ship its own /opt/opensandbox
+			// file without an exec bit; normalize the mode or execd's
+			// executable-file check rejects the trusted payload.
+			if err := os.Chmod(target, 0o755); err != nil {
+				return err
+			}
+		} else if spec.Execd != "" {
+			// execd is requested but this file is missing from the image:
+			// warn instead of failing silently.
+			klog.V(2).InfoS("execd file missing from execd image", "file", name, execdAssetName, spec.Execd)
+		}
+	}
+	return nil
+}
+
 // injectRuntime writes the execd files, the rendered guest init, the sandbox
 // env, and /etc/hosts into the mounted rootfs, returning the baked MITM CA
 // lineage (nil when none).
@@ -141,22 +173,8 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 	if err := os.MkdirAll(opt, 0o755); err != nil {
 		return nil, err
 	}
-	execdRoot := filepath.Join(workdir, "execd-root")
-	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
-		source := filepath.Join(execdRoot, name)
-		if info, err := os.Stat(source); err == nil && info.Mode().IsRegular() {
-			payload, err := os.ReadFile(source)
-			if err != nil {
-				return nil, err
-			}
-			if err := os.WriteFile(filepath.Join(opt, name), payload, 0o755); err != nil { //nolint:gosec // executable file mode inside the built rootfs image
-				return nil, err
-			}
-		} else if spec.Execd != "" {
-			// execd is requested but this file is missing from the image:
-			// warn instead of failing silently.
-			klog.V(2).InfoS("execd file missing from execd image", "file", name, execdAssetName, spec.Execd)
-		}
+	if err := injectExecdAssets(spec, workdir, opt); err != nil {
+		return nil, err
 	}
 	injectStaticBusybox(mountPoint)
 

@@ -286,6 +286,54 @@ func TestInjectRuntimeDefaultHostsIncludesSandbox(t *testing.T) {
 	}
 }
 
+// TestInjectRuntimeOverwriteNormalizesExecMode: a source image may ship its
+// own /opt/opensandbox file without an execute bit; os.WriteFile keeps the
+// existing mode when overwriting, so the injected runtime files must be
+// chmod'ed or execd's executable-file check rejects the trusted payload.
+func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
+	workdir := t.TempDir()
+	mountPoint := t.TempDir()
+	opt := filepath.Join(mountPoint, "opt", "opensandbox")
+	if err := os.MkdirAll(filepath.Join(mountPoint, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
+		source := filepath.Join(workdir, "execd-root", name)
+		if err := os.MkdirAll(filepath.Dir(source), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(source, []byte("test-runtime"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(opt, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-existing non-executable file the source image baked.
+		if err := os.WriteFile(filepath.Join(opt, name), []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, workdir, mountPoint); err != nil {
+		t.Fatalf("injectRuntime: %v", err)
+	}
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
+		info, err := os.Stat(filepath.Join(opt, name))
+		if err != nil {
+			t.Fatalf("stat injected %s: %v", name, err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("injected %s mode = %o, want 755", name, info.Mode().Perm())
+		}
+		payload, err := os.ReadFile(filepath.Join(opt, name))
+		if err != nil {
+			t.Fatalf("read injected %s: %v", name, err)
+		}
+		if string(payload) != "test-runtime" {
+			t.Fatalf("injected %s = %q, want the trusted payload", name, payload)
+		}
+	}
+}
+
 // TestInjectBusyboxFrom: the builder's static busybox lands at the path the
 // init's fallback chain references; no readable candidate reports false.
 func TestInjectBusyboxFrom(t *testing.T) {
