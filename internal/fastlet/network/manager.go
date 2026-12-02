@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"k8s.io/klog/v2"
-
-	"fast-sandbox/internal/observability"
 )
 
 const currentSlotVersion = 1
@@ -270,13 +268,11 @@ func (m *Manager) Reconcile(ctx context.Context, runtimeOwners []Owner) error {
 	return m.Replenish(ctx)
 }
 
-func (m *Manager) Acquire(ctx context.Context, owner Owner) (_ *Slot, resultErr error) {
+func (m *Manager) Acquire(ctx context.Context, owner Owner) (*Slot, error) {
 	started := time.Now()
-	ctx, span := observability.Start(ctx, "fastlet.network.acquire")
 	result := metricResultError
 	defer func() {
 		observeSlotAcquire(result, started)
-		observability.End(span, resultErr)
 	}()
 	if owner.SandboxUID == "" || owner.InstanceGeneration <= 0 || owner.AssignmentAttempt <= 0 {
 		return nil, fmt.Errorf("invalid network slot owner")
@@ -310,10 +306,8 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner) (_ *Slot, resultErr 
 		candidate.BoundAt = &now
 		candidate.Access = AccessDescriptor{Kind: AccessKindDirectIP, Address: candidate.IP, NetNSPath: candidate.HostNetNSPath}
 		persistStarted := time.Now()
-		persistContext, persistSpan := observability.Start(ctx, "fastlet.network.acquire.persist")
-		err := m.store.Save(persistContext, &candidate)
+		err := m.store.Save(ctx, &candidate)
 		observeSlotPersist(persistStarted, err)
-		observability.End(persistSpan, err)
 		if err != nil {
 			return nil, err
 		}
@@ -370,9 +364,7 @@ type guestDataPlane interface {
 // re-validated under the lock before the result is committed, so a
 // concurrent release cannot be overwritten. Drivers without a guest data
 // plane (container runtimes) record nothing.
-func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) (resultErr error) {
-	ctx, span := observability.Start(ctx, "fastlet.network.guest_apply")
-	defer func() { observability.End(span, resultErr) }()
+func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) error {
 	finishLookup := observeGuestApplyStage("owner_lookup")
 	m.mu.Lock()
 	var applied *Slot
@@ -415,9 +407,7 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) (
 
 // Release destroys a used slot. It never returns that slot directly to the
 // clean pool; a new slot with a new ID/resources is prepared asynchronously.
-func (m *Manager) Release(ctx context.Context, owner Owner) (resultErr error) {
-	ctx, span := observability.Start(ctx, "fastlet.network.release")
-	defer func() { observability.End(span, resultErr) }()
+func (m *Manager) Release(ctx context.Context, owner Owner) error {
 	if owner.SandboxUID == "" {
 		return fmt.Errorf("invalid network slot owner")
 	}

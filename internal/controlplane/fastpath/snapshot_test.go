@@ -613,9 +613,7 @@ func TestCreateSandboxSnapshotAndPauseRecordStageSpans(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, stage := range []string{
-		"fastpath.snapshot.reentrancy_check",
 		"fastpath.snapshot.intent_create",
-		"fastpath.snapshot.fastlet_trigger",
 		"fastpath.snapshot.status_patch",
 	} {
 		recorded := spans.Named(stage)
@@ -623,17 +621,21 @@ func TestCreateSandboxSnapshotAndPauseRecordStageSpans(t *testing.T) {
 		require.Equal(t, snapRPC.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
 		require.Equal(t, snapRPC.SpanContext().SpanID(), recorded[0].Parent().SpanID())
 	}
+	for _, omitted := range []string{
+		"fastpath.snapshot.reentrancy_check",
+		"fastpath.snapshot.fastlet_trigger",
+	} {
+		require.Empty(t, spans.Named(omitted), "%s wrapper/micro-step should not emit a standalone span", omitted)
+	}
 
-	// Idempotent replay takes the intent_adopt path.
+	// Idempotent replay succeeds without adding a redundant intent_adopt span.
 	replayCtx, replayRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
 	_, err = server.CreateSandboxSnapshot(replayCtx, snapshotCreateRequest("snap-trace", "app-v2"))
 	replayRPC.End()
 	require.NoError(t, err)
-	adopted := spans.Named("fastpath.snapshot.intent_adopt")
-	require.Len(t, adopted, 1)
-	require.Equal(t, replayRPC.SpanContext().TraceID(), adopted[0].SpanContext().TraceID())
+	require.Empty(t, spans.Named("fastpath.snapshot.intent_adopt"))
 
-	// PauseSandbox attaches lifecycle identity and spans the state CAS patch.
+	// PauseSandbox attaches lifecycle identity directly to the gRPC span without a 1:1 wrapper.
 	pauseCtx, pauseRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/PauseSandbox")
 	_, err = server.PauseSandbox(pauseCtx, &fastpathv2.PauseSandboxRequest{
 		RequestId: "pause-trace",
@@ -641,11 +643,10 @@ func TestCreateSandboxSnapshotAndPauseRecordStageSpans(t *testing.T) {
 	})
 	pauseRPC.End()
 	require.NoError(t, err)
-	patched := spans.Named("fastpath.pause.patch_state")
-	require.Len(t, patched, 1)
-	require.Equal(t, pauseRPC.SpanContext().TraceID(), patched[0].SpanContext().TraceID())
-	require.Equal(t, pauseRPC.SpanContext().SpanID(), patched[0].Parent().SpanID())
-	uidAttr, ok := observabilitytest.Attribute(patched[0], "fast_sandbox.sandbox_uid")
+	require.Empty(t, spans.Named("fastpath.pause.patch_state"))
+	pauseSpans := spans.Named("grpc.server /fastpath.v2.FastPathService/PauseSandbox")
+	require.Len(t, pauseSpans, 1)
+	uidAttr, ok := observabilitytest.Attribute(pauseSpans[0], "fast_sandbox.sandbox_uid")
 	require.True(t, ok)
 	require.Equal(t, "sandbox-uid-b", uidAttr)
 

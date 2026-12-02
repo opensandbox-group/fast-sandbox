@@ -19,7 +19,6 @@ import (
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
-	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote/retry"
@@ -403,57 +402,34 @@ func TestPushForCacheRecordsOCIArtifactPushSpans(t *testing.T) {
 	require.NoError(t, err)
 
 	traceID := caller.SpanContext().TraceID()
-	push := spans.Named("ocitemplate.push")
-	require.Len(t, push, 1)
-	require.Equal(t, traceID, push[0].SpanContext().TraceID())
-	require.Equal(t, caller.SpanContext().SpanID(), push[0].Parent().SpanID())
-
-	images := spans.Named("ocitemplate.push.image")
-	require.Len(t, images, 2)
-	roles := make(map[string]bool, 2)
-	for _, span := range images {
-		require.Equal(t, traceID, span.SpanContext().TraceID())
-		require.Equal(t, push[0].SpanContext().SpanID(), span.Parent().SpanID())
-		role, ok := observabilitytest.Attribute(span, "fast_sandbox.oci_image_role")
-		require.True(t, ok)
-		roles[role] = true
+	for _, removed := range []string{"ocitemplate.push", "ocitemplate.push.image", "ocitemplate.push.blob", "ocitemplate.push.manifest"} {
+		require.Empty(t, spans.Named(removed), "%s wrapper should stay flattened onto oci_push", removed)
 	}
-	require.True(t, roles["rootfs"] && roles["snapfiles"])
-
-	blobs := spans.Named("ocitemplate.push.blob")
-	require.NotEmpty(t, blobs)
-	for _, span := range blobs {
-		require.Equal(t, oteltrace.SpanKindClient, span.SpanKind())
-		require.Equal(t, traceID, span.SpanContext().TraceID())
-		role, ok := observabilitytest.Attribute(span, "fast_sandbox.oci_image_role")
-		require.True(t, ok)
-		require.NotEmpty(t, role)
+	pushSpans := spans.Named("fastlet.firecracker.snapshot.oci_push")
+	require.Len(t, pushSpans, 1)
+	require.Equal(t, traceID, pushSpans[0].SpanContext().TraceID())
+	require.Contains(t, pushSpans[0].Attributes(), attribute.Int("fast_sandbox.oci_image_count", 2))
+	uploadedAttr := int64(0)
+	for _, attr := range pushSpans[0].Attributes() {
+		if attr.Key == "fast_sandbox.uploaded_blobs_count" {
+			uploadedAttr = attr.Value.AsInt64()
+		}
 	}
+	require.Positive(t, uploadedAttr)
 
-	manifests := spans.Named("ocitemplate.push.manifest")
-	require.Len(t, manifests, 2)
-	for _, span := range manifests {
-		require.Equal(t, oteltrace.SpanKindClient, span.SpanKind())
-		require.Equal(t, traceID, span.SpanContext().TraceID())
-	}
-
-	// Re-pushing the same blobs hits registry existence checks and aggregates
-	// reused counts on ocitemplate.push.image without emitting per-blob spans.
+	// Re-pushing the same blobs records reused counts and 0 uploaded blobs/bytes on oci_push.
 	repushCtx, repushCaller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.oci_push")
 	_, err = PushForCache(repushCtx, localPairFixture(t), destination, []byte("{}"), nil)
 	repushCaller.End()
 	require.NoError(t, err)
 	repushTraceID := repushCaller.SpanContext().TraceID()
-	for _, span := range spans.Named("ocitemplate.push.blob") {
-		require.NotEqual(t, repushTraceID, span.SpanContext().TraceID(), "cache-hit blobs must not emit per-blob spans")
-	}
-	repushImages := 0
-	for _, span := range spans.Named("ocitemplate.push.image") {
+	foundRepush := false
+	for _, span := range spans.Named("fastlet.firecracker.snapshot.oci_push") {
 		if span.SpanContext().TraceID() == repushTraceID {
-			repushImages++
+			foundRepush = true
 			require.Contains(t, span.Attributes(), attribute.Int("fast_sandbox.uploaded_blobs_count", 0))
 			require.Contains(t, span.Attributes(), attribute.Int64("fast_sandbox.uploaded_bytes", 0))
 		}
 	}
-	require.Equal(t, 2, repushImages)
+	require.True(t, foundRepush)
 }

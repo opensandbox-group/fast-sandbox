@@ -39,11 +39,9 @@ type createReservation struct {
 
 func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.CreateSandboxRequest) (_ *fastletapi.CreateSandboxResponse, resultErr error) {
 	ctx = withCreateIdentity(ctx, req)
-	ctx, span := observability.Start(ctx, "fastlet.create Sandbox")
 	started := time.Now()
 	var admitted, ensured, waitingReady time.Time
 	defer func() {
-		observability.End(span, resultErr)
 		recordAdmission("create", resultErr)
 		if req == nil {
 			return
@@ -612,12 +610,10 @@ func (m *SandboxManager) DeleteSandbox(req *fastletapi.DeleteSandboxRequest) (*f
 
 // DeleteSandboxContext retires strict Action owners before runtime teardown.
 // Legacy Handler cleanup remains bounded and best-effort.
-func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastletapi.DeleteSandboxRequest) (_ *fastletapi.DeleteSandboxResponse, resultErr error) {
+func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
 	if req != nil {
 		ctx = observability.WithIdentity(ctx, runtimeIdentity(req.Identity))
 	}
-	ctx, span := observability.Start(ctx, "fastlet.delete Sandbox")
-	defer func() { observability.End(span, resultErr) }()
 	if failure := m.validateIdentityTarget(deleteIdentity(req)); failure != nil {
 		admission, _, _ := m.State()
 		return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure

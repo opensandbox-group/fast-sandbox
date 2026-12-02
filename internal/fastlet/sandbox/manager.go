@@ -504,10 +504,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 			return
 		}
 	}
-	routeCtx, routeSpan := observability.Start(ctx, "fastlet.delete.route_remove")
-	routeErr := m.removeRoute(routeCtx, expected)
-	observability.End(routeSpan, routeErr)
-	if routeErr != nil {
+	if routeErr := m.removeRoute(ctx, expected); routeErr != nil {
 		deleteErr = routeErr
 		m.mu.Lock()
 		if m.sandboxes[sandboxID] == expected {
@@ -518,9 +515,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		klog.ErrorS(routeErr, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
 		return
 	}
-	runtimeCtx, runtimeSpan := observability.Start(ctx, "fastlet.delete.runtime_delete")
-	err := m.runtime.DeleteSandbox(runtimeCtx, sandboxID)
-	observability.End(runtimeSpan, err)
+	err := m.runtime.DeleteSandbox(ctx, sandboxID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {

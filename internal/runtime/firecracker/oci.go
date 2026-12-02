@@ -207,9 +207,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 		return attachment, err
 	}
 	var err error
-	attachContext, finishAttach := startStage(ctx, "oci.attach")
-	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(attachContext, id, reference)
-	finishAttach(err)
+	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference)
 	if err != nil {
 		return attachment, err
 	}

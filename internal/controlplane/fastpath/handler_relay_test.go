@@ -210,12 +210,11 @@ func TestInvokeHandlerActionRecordsRelaySpan(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(http.StatusCreated), resp.GetResult().GetStatus())
 
-	recorded := spans.Named("fastpath.handler_relay.fastlet_invoke")
-	require.Len(t, recorded, 1)
-	require.Equal(t, rpc.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
-	require.Equal(t, rpc.SpanContext().SpanID(), recorded[0].Parent().SpanID())
-	handlerName, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.action_handler")
+	rpcSpans := spans.Named("grpc.server /fastpath.v2.FastPathService/InvokeHandlerAction")
+	require.Len(t, rpcSpans, 1)
+	handlerName, ok := observabilitytest.Attribute(rpcSpans[0], "fast_sandbox.action_handler")
 	require.True(t, ok)
 	require.Equal(t, "egress", handlerName)
-	require.Contains(t, recorded[0].Attributes(), attribute.Int("http.response.status_code", http.StatusCreated))
+	require.Contains(t, rpcSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusCreated))
+	require.Empty(t, spans.Named("fastpath.handler_relay.fastlet_invoke"), "handler relay wrapper should not duplicate the RPC span")
 }

@@ -215,18 +215,17 @@ func TestInvokeHandlerRecordsSpanAndPropagatesTrace(t *testing.T) {
 
 	traceID := serverSpan.SpanContext().TraceID()
 	require.Contains(t, seenTraceparent, traceID.String())
+	require.Empty(t, spans.Named("fastlet.handler.invoke"), "handler relay should not add a 1:1 wrapper inside Fastlet")
 
-	invokeSpans := spans.Named("fastlet.handler.invoke")
-	require.Len(t, invokeSpans, 1)
-	require.Equal(t, traceID, invokeSpans[0].SpanContext().TraceID())
-	require.Equal(t, serverSpan.SpanContext().SpanID(), invokeSpans[0].Parent().SpanID())
-	uid, ok := observabilitytest.Attribute(invokeSpans[0], "fast_sandbox.sandbox_uid")
+	serverSpans := spans.Named("fastlet.server /api/v2/fastlet/handlers/invoke")
+	require.Len(t, serverSpans, 1)
+	uid, ok := observabilitytest.Attribute(serverSpans[0], "fast_sandbox.sandbox_uid")
 	require.True(t, ok)
 	require.Equal(t, "uid-a", uid)
-	require.Contains(t, invokeSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusAccepted))
+	require.Contains(t, serverSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusAccepted))
 
 	relaySpans := spans.Named("action.handler.relay")
 	require.Len(t, relaySpans, 1)
 	require.Equal(t, traceID, relaySpans[0].SpanContext().TraceID())
-	require.Equal(t, invokeSpans[0].SpanContext().SpanID(), relaySpans[0].Parent().SpanID())
+	require.Equal(t, serverSpan.SpanContext().SpanID(), relaySpans[0].Parent().SpanID())
 }

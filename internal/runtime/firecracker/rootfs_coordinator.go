@@ -14,14 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/backendidentity"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/guestcontrol"
-	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
@@ -232,9 +230,7 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) || state.Phase != PhaseRunning || state.BootRecoveryError != "" {
 		return nil, errors.New("snapshot source identity or phase changed")
 	}
-	qualifyCtx, finishQualify := startStage(ctx, "snapshot.qualify")
-	raw, manifest, source, identity, client, guest, caps, err := d.qualifyAndInspectRootfsSource(qualifyCtx, state)
-	finishQualify(err)
+	raw, manifest, source, identity, client, guest, caps, err := d.qualifyAndInspectRootfsSource(ctx, state)
 	if err != nil {
 		return nil, err
 	}
@@ -281,9 +277,7 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 		return nil, err
 	}
 	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
-	prepCtx, finishPrep := startStage(ctx, "snapshot.prepare_publication")
-	publication, err := d.prepareRootfsPublication(prepCtx, &plan, raw, manifest, native, state.Config.Limits)
-	finishPrep(err)
+	publication, err := d.prepareRootfsPublication(ctx, &plan, raw, manifest, native, state.Config.Limits)
 	if err != nil {
 		return nil, err
 	}
@@ -803,20 +797,11 @@ func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *
 	if input.OnPublishing != nil {
 		input.OnPublishing()
 	}
-	publishCtx, publishSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.publish",
-		attribute.String("fast_sandbox.publish_backend", "native"),
-		attribute.String("fast_sandbox.snapshot_mode", string(fastletapi.SnapshotModeRootfsOnly)),
-		attribute.Int64("fast_sandbox.size_bytes", size),
-	)
-	out, err := client.PublishImage(publishCtx, "snapshot-"+plan.snapshotID, publishKind(fastletapi.SnapshotKindTemplate), input.TemplateName, plan.staging)
-	observability.End(publishSpan, err)
+	out, err := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(fastletapi.SnapshotKindTemplate), input.TemplateName, plan.staging)
 	if err != nil {
 		return nil, err
 	}
-	_, finishCache := startStage(ctx, "snapshot.cache_commit")
-	cacheErr := d.commitSnapshotCache(input.TemplateName, out.ArtifactDigest, plan.staging, false, plan.verifiedFiles)
-	finishCache(cacheErr)
-	if cacheErr != nil {
+	if cacheErr := d.commitSnapshotCache(input.TemplateName, out.ArtifactDigest, plan.staging, false, plan.verifiedFiles); cacheErr != nil {
 		klog.ErrorS(cacheErr, "native rootfs local cache commit failed; subsequent creates will pull from the store",
 			"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "templateName", input.TemplateName, "manifestRef", out.ManifestRef)
 	}

@@ -1,13 +1,10 @@
 package network
 
 import (
-	"context"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-
-	"fast-sandbox/internal/observability"
 )
 
 // resultLabel distinguishes acquire/persist outcomes on the slot metrics.
@@ -102,14 +99,5 @@ func observeGuestApplyStage(stage string) func(error) {
 			result = metricResultError
 		}
 		guestApplyStageLatency.WithLabelValues(stage, result).Observe(time.Since(started).Seconds())
-	}
-}
-
-func startGuestApplyStage(ctx context.Context, stage string) (context.Context, func(error)) {
-	finishMetric := observeGuestApplyStage(stage)
-	stageContext, span := observability.Start(ctx, "fastlet.network.guest_apply."+stage)
-	return stageContext, func(err error) {
-		finishMetric(err)
-		observability.End(span, err)
 	}
 }

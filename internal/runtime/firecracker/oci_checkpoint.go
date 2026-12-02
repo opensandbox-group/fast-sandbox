@@ -204,14 +204,9 @@ func (d *Driver) publishOCISnapshot(ctx context.Context, plan dumpPlan, sizeByte
 	return d.publishPreparedOCISnapshot(ctx, plan, sizeBytes, publication, onPublishing)
 }
 
-func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func()) (_ *runtimecontract.SnapshotResult, resultErr error) {
+func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func()) (*runtimecontract.SnapshotResult, error) {
 	publishStarted := time.Now()
-	ctx, publishSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.publish",
-		attribute.String("fast_sandbox.publish_backend", "oci"),
-		attribute.Int64("fast_sandbox.size_bytes", sizeBytes),
-	)
 	defer func() {
-		observability.End(publishSpan, resultErr)
 		if _, err := os.Stat(filepath.Join(plan.staging, ".pack-resources-active")); err == nil {
 			klog.ErrorS(fmt.Errorf("pack resources may still be active"), "checkpoint backing files retained for recovery", "staging", plan.staging)
 			return
@@ -251,7 +246,6 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		producedMode = fastletapi.SnapshotModeRootfsOnly
 		args = append(args, "--rootfs-only")
 	}
-	publishSpan.SetAttributes(attribute.String("fast_sandbox.snapshot_mode", string(producedMode)))
 	packCtx, finishPack := startStage(ctx, "snapshot.oci_pack")
 	output, packErr := exec.CommandContext(packCtx, "fsb-vm", args...).CombinedOutput()
 	finishPack(packErr)
@@ -265,19 +259,19 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	if destPlainHTTP {
 		pushOptions = append(pushOptions, ocitemplate.WithPlainHTTP(true))
 	}
-	pushCtx, finishPush := startStage(ctx, "snapshot.oci_push")
+	pushCtx, pushSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.oci_push",
+		attribute.String("fast_sandbox.snapshot_mode", string(producedMode)),
+		attribute.Int64("fast_sandbox.size_bytes", sizeBytes),
+	)
 	published, err := ocitemplate.PushForCache(pushCtx, filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID), publication.destination, raw, credentials, pushOptions...)
-	finishPush(err)
+	observability.End(pushSpan, err)
 	if err != nil {
 		return nil, fmt.Errorf("publish OCI snapshot: %w", err)
 	}
 	ref := published.Reference
 	// Cache population is best effort, but finishes before Paused is reported.
 	// Publication remains authoritative if local cache admission fails.
-	cacheCtx, finishCache := startStage(ctx, "snapshot.cache_commit")
-	cacheErr := d.cacheOCICheckpoint(cacheCtx, plan.staging, plan.snapshotID, published)
-	finishCache(cacheErr)
-	if cacheErr != nil {
+	if cacheErr := d.cacheOCICheckpoint(ctx, plan.staging, plan.snapshotID, published); cacheErr != nil {
 		klog.ErrorS(cacheErr, "OCI checkpoint cache population skipped", "snapshotID", plan.snapshotID)
 	}
 	parsed, err := registry.ParseReference(strings.TrimPrefix(ref, ocitemplate.Prefix))
@@ -344,14 +338,12 @@ func (d *Driver) cleanupSnapshotStaging(ctx context.Context, staging string) err
 
 // Reclaim before capture, when old cache entries would otherwise prevent the
 // staging files from being created. The final capacity probe remains authoritative.
-func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) (resultErr error) {
+func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) error {
 	if _, err := os.Stat(filepath.Join(d.config.StateRoot, "oci/blobs/sha256")); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	ctx, finishReclaim := startStage(ctx, "snapshot.reclaim_blobs")
-	defer func() { finishReclaim(resultErr) }()
 	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(minFree, 10))
 	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)

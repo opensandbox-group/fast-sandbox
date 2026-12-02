@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -117,20 +118,17 @@ func normalizedSnapshotKind(kind fastletapi.SnapshotKind) string {
 	return string(kind)
 }
 
-func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.CreateSnapshotRequest) (_ *fastletapi.CreateSnapshotResponse, resultErr error) {
-	var attrs []attribute.KeyValue
+func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
 	if req != nil {
 		identity := runtimeIdentity(req.Identity.Sandbox)
 		identity.RequestID = req.RequestID
 		ctx = observability.WithIdentity(ctx, identity)
-		attrs = []attribute.KeyValue{
+		oteltrace.SpanFromContext(ctx).SetAttributes(
 			attribute.String("fast_sandbox.snapshot_uid", req.Identity.SnapshotUID),
 			attribute.String("fast_sandbox.snapshot_kind", normalizedSnapshotKind(req.Snapshot.Kind)),
 			attribute.String("fast_sandbox.snapshot_mode", string(fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode))),
-		}
+		)
 	}
-	ctx, span := observability.Start(ctx, "fastlet.snapshot.create", attrs...)
-	defer func() { observability.End(span, resultErr) }()
 	if failure := m.validateSnapshotRequest(req); failure != nil {
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, failure)
 	}
@@ -157,7 +155,7 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 		status := existing.status()
 		m.mu.Unlock()
 		if sameClaim {
-			span.SetAttributes(attribute.String("fast_sandbox.snapshot_id", status.SnapshotID))
+			oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", status.SnapshotID))
 			return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionExisting, Snapshot: &status}, nil
 		}
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, fastletError(fastletapi.ErrorConflict,
@@ -232,7 +230,7 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 	// goroutine mutates task fields under m.mu from here on.
 	status := task.status()
 	m.mu.Unlock()
-	span.SetAttributes(attribute.String("fast_sandbox.snapshot_id", snapshotID))
+	oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", snapshotID))
 
 	m.recordDiagnostic(sandboxUID, "info", "snapshot", "pending", "snapshot task admitted; worker starting")
 	go m.runSnapshotWorker(ctx, snapshotter, task)

@@ -9,13 +9,11 @@ import (
 	"strings"
 
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
-	"go.opentelemetry.io/otel/attribute"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/observability"
 )
 
 const (
@@ -123,24 +121,17 @@ func pairMetadata(ref registry.Reference, snap, root oci.Descriptor, manifest oc
 // IDs are write-once. Identical retries are harmless, but conflicting content
 // must not change one half of an already published pair. Registry-side tag
 // immutability is still needed against concurrent writers and other clients.
-func pushImmutableManifest(ctx context.Context, repo *remote.Repository, tag string, desc oci.Descriptor, raw []byte) (resultErr error) {
-	ctx, span := observability.StartClient(ctx, "ocitemplate.push.manifest",
-		attribute.String("fast_sandbox.oci_tag", tag),
-		attribute.Int64("fast_sandbox.size_bytes", int64(len(raw))),
-	)
-	defer func() { observability.End(span, resultErr) }()
+func pushImmutableManifest(ctx context.Context, repo *remote.Repository, tag string, desc oci.Descriptor, raw []byte) error {
 	existing, err := repo.Resolve(ctx, tag)
 	if err == nil {
 		if existing.Digest != desc.Digest {
 			return fmt.Errorf("refusing to overwrite published template tag %q", tag)
 		}
-		span.SetAttributes(attribute.String("fast_sandbox.oci_manifest_action", "exists"))
 		return nil
 	}
 	if !errors.Is(err, errdef.ErrNotFound) {
 		return err
 	}
-	span.SetAttributes(attribute.String("fast_sandbox.oci_manifest_action", "pushed"))
 	if err = repo.Manifests().PushReference(ctx, desc, bytes.NewReader(raw), tag); err != nil {
 		return err
 	}

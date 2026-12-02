@@ -278,15 +278,20 @@ func TestRootfsCaptureRecordsTransactionSpans(t *testing.T) {
 
 	traceID := caller.SpanContext().TraceID()
 	for _, name := range []string{
-		"fastlet.firecracker.snapshot.verify_lease",
 		"fastlet.firecracker.snapshot.guest_freeze",
-		"fastlet.firecracker.snapshot.flush",
-		"fastlet.firecracker.snapshot.cut",
-		"fastlet.firecracker.snapshot.recover",
 		"fastlet.firecracker.snapshot.guest_thaw",
 	} {
 		recorded := spans.Named(name)
 		require.Len(t, recorded, 1, "expected one %s span", name)
 		require.Equal(t, traceID, recorded[0].SpanContext().TraceID())
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID())
+	}
+	for _, removed := range []string{
+		"fastlet.firecracker.snapshot.verify_lease",
+		"fastlet.firecracker.snapshot.flush",
+		"fastlet.firecracker.snapshot.cut",
+		"fastlet.firecracker.snapshot.recover",
+	} {
+		require.Empty(t, spans.Named(removed), "%s micro-step should not emit a span", removed)
 	}
 }

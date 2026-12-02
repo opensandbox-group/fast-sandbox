@@ -135,11 +135,11 @@ grpcurl -plaintext \
 
 | Operation | Same `trace_id` as caller | Background reconciliation |
 |---|---|---|
-| `CreateSandbox` | Fast-Path stages, Fastlet create/READY wait, Firecracker/containerd boot, VMM API calls, READY `data_plane.reconcile` while request is open, async Action Handler `SetBinding` and lifecycle hooks (`sandbox.runtime-ready`, `sandbox.data-plane-ready`), cold-boot `EnsureSandbox` | Post-return `data_plane.reconcile` retries run as independent root traces; K8s Controller reconcilers run under `WithoutTracing` (propagating an unsampled W3C `traceparent` with flag `00`) so background reconcile loops do not emit orphan Fastlet traces |
-| `CreateSandboxSnapshot` | Fast-Path stages, Fastlet `fastlet.snapshot.create`, async `fastlet.snapshot.worker`, Firecracker capture (Full / RootfsOnly), VMM API calls, Native S3 (`runtime-agent` -> `s3.put`) and OCI Registry (`ocitemplate.push.*`) artifact publish | K8s `SandboxSnapshot` controller observe/cleanup reconciles run under `WithoutTracing` (unsampled `traceparent`) |
-| `PauseSandbox` / `ResumeSandbox` | Fast-Path gRPC server span and `fastpath.{pause,resume}.patch_state` | K8s `Sandbox` controller pause/resume reconciles run under `WithoutTracing` (unsampled `traceparent`); correlate background logs via `sandbox_uid` / `checkpoint_id` |
+| `CreateSandbox` | Fast-Path `crd_create` / retry `assignment_cas`, Fastlet `oci.prepare`, `runtime.prepare`, `vm.launch`, `vm.snapshot_load`, `vm.guest_clock_sync`, `ready_wait`, async Action Handler `SetBinding` and lifecycle hooks (`sandbox.runtime-ready`, `sandbox.data-plane-ready`), cold-boot `EnsureSandbox` | K8s Controller reconcilers run under `WithoutTracing` (propagating an unsampled W3C `traceparent` with flag `00`) so background reconcile loops do not emit orphan Fastlet traces |
+| `CreateSandboxSnapshot` | Fast-Path `intent_create` / `status_patch`, Fastlet `fastlet.snapshot.worker` with flat stages (`capture` + `guest_freeze`/`guest_thaw` for RootfsOnly; `dump` + `manifest_assemble` for Full; `state_export` -> egress; `oci_pack` + `oci_push` or native `runtime-agent /v1/images/publish` -> `s3.put`) | K8s `SandboxSnapshot` controller observe/cleanup reconciles run under `WithoutTracing` (unsampled `traceparent`) |
+| `PauseSandbox` / `ResumeSandbox` | Fast-Path gRPC server span (with Sandbox identity attached) | K8s `Sandbox` controller pause/resume reconciles run under `WithoutTracing` (unsampled `traceparent`); correlate background logs via `sandbox_uid` / `checkpoint_id` |
 | `DeleteSandbox` | Fast-Path gRPC server span and `fastpath.delete.crd_delete` | K8s `Sandbox` controller deletion reconciles run under `WithoutTracing` (unsampled `traceparent`); correlate background logs via `sandbox_uid` |
-| `InvokeHandlerAction` | Fast-Path `fastpath.handler_relay.fastlet_invoke`, Fastlet `fastlet.handler.invoke`, Action Handler `action.handler.relay` (CLIENT, propagates W3C `traceparent` to the Handler over loopback) | None (fully synchronous end to end) |
+| `InvokeHandlerAction` | Fast-Path gRPC server span, Fastlet HTTP server span, and Action Handler `action.handler.relay` (CLIENT, propagates W3C `traceparent` to the Handler over loopback) | None (fully synchronous end to end) |
 
 ## Lifecycle identity
 
@@ -204,24 +204,21 @@ The synchronous Create trace is decomposed without changing the public RPC bound
 
 | Process | Bounded stages |
 |---|---|
-| Fast-Path | candidate selection, CRD create, idempotent intent adoption (with its idempotency read), assignment CAS (with the projection wait), rollback (`fastlet_create` remains in Prometheus stage histograms without duplicating `fastlet.client`) |
-| Fastlet | READY wait (`validation`, `admission`, `binding_registration`, and `runtime_ensure` remain in Prometheus stage histograms without adding micro-spans or 1:1 runtime wrappers) |
-| Network | slot acquire (`fastlet.network.acquire`) and guest data-plane apply (`fastlet.network.guest_apply` with `route_replace` and `nat_apply`; sub-millisecond lookup/lock/ARP/persist steps remain metrics-only) |
-| Infra | per-instance config/state persistence (`fastlet.infra.prepare_instance`) |
-| Firecracker | OCI attach (`oci.attach`), rootfs preparation (`kernel_pin`, `rootfs_copy`, `instance_prepare`), provenance, cgroup, launch (process exec, API socket wait), configure, resume, guest clock sync, state import, and one CLIENT span per VMM API call |
-| containerd | existing-runtime inspect, network acquire, image, spec, container, log, task create, task start |
+| Fast-Path | CRD create (`fastpath.create.crd_create`), idempotent intent adoption (with its idempotency read), assignment CAS (with the projection wait), rollback (`candidate_selection` and `fastlet_create` remain in Prometheus stage histograms only) |
+| Fastlet | READY wait (`fastlet.create.ready_wait`) and Action Handler calls (`action.handler.{invoke,relay}`); `validation`, `admission`, `binding_registration`, and `runtime_ensure` remain in Prometheus stage histograms only |
+| Firecracker | Flat stages directly under the Fastlet HTTP server span: `oci.prepare`, `runtime.prepare` (combining network slot acquire/guest apply, rootfs/instance prep, Infra prep, state save, and cgroup; per-stage network/Infra Prometheus histograms remain unchanged), `vm.launch`, `vm.snapshot_load` (or `vm.configure` for RootfsOnly), `vm.guest_clock_sync`, and `firecracker.api GET /version` on Inspect |
+| containerd | existing-runtime inspect, image, spec, container, log, task create, task start |
 
-Pause, snapshot, and delete traces follow the same trace-only decomposition without adding high-cardinality Prometheus labels:
+Pause, snapshot, and delete traces follow the same flat, high-signal decomposition (targeting 3–15 spans and depth <= 5 per critical path) without adding high-cardinality Prometheus labels:
 
 | Process | Traced stages |
 |---|---|
-| Fast-Path | `fastpath.pause.patch_state`, `fastpath.resume.patch_state`, `fastpath.delete.crd_delete`, `fastpath.handler_relay.fastlet_invoke`, `fastpath.snapshot.{live_check,reentrancy_check,intent_create,intent_adopt,fastlet_trigger,status_patch}` (`fastlet.client /api/v2/fastlet/{inspect,snapshots/inspect}` records `fast_sandbox.fastlet_error_code=NotFound` without marking the span as error) |
+| Fast-Path | `fastpath.delete.crd_delete`, `fastpath.snapshot.{intent_create,status_patch}` (`fastlet.client /api/v2/fastlet/{inspect,snapshots/inspect}` records `fast_sandbox.fastlet_error_code=NotFound` without marking the span as error) |
 | Controller | Reconciler entry points (`Sandbox`, `SandboxSnapshot`, `SandboxPool`, `SandboxTemplate`) run under `WithoutTracing` and inject an unsampled W3C `traceparent` (`00`) on outbound Fastlet HTTP requests |
-| Fastlet | `fastlet.snapshot.{create,worker,delete}`, `fastlet.delete Sandbox`, `fastlet.delete.{action_retire,worker,action_confirm,route_remove,runtime_delete}`, `fastlet.handler.invoke`, `action.handler.{relay,invoke}` (CLIENT, injects W3C `traceparent`) |
-| Network | `fastlet.network.release` |
-| Firecracker | `fastlet.firecracker.snapshot` with Full stages (`capacity_check`, `reclaim_blobs`, `dump`, `rootfs_clone`, `pause_window`, `rootfs_copy`, `oci_upper_capture`, `spill_move`, `state_export`, `manifest_assemble`), RootfsOnly stages (`qualify`, `capture`, `verify_lease`, `guest_freeze`, `flush`, `cut`, `recover`, `guest_thaw`, `prepare_publication`), publication (`publish`, `oci_pack`, `oci_push`, `cache_commit`), per-call `firecracker.api` CLIENT spans, and `fastlet.firecracker.delete` (`capture_reconcile`, `kill_vm`, `network_release`, `infra_cleanup`, `agent_release`, `cgroup_remove`, `oci_release`, `state_cleanup`) |
+| Fastlet | `fastlet.snapshot.{worker,delete}`, `fastlet.delete.{action_retire,worker,action_confirm}`, `action.handler.{relay,invoke}` (CLIENT, injects W3C `traceparent`) |
+| Firecracker | Flat stages directly under `fastlet.snapshot.worker` (Full: `snapshot.dump`, `snapshot.state_export`, `snapshot.manifest_assemble`; RootfsOnly: `snapshot.capture` with `snapshot.guest_freeze`/`snapshot.guest_thaw`; OCI publish: `snapshot.oci_pack`, `snapshot.oci_push`) and under `fastlet.delete.worker` (`delete.kill_vm`, `delete.network_release`, `delete.oci_release`) |
 | Artifact push (native) | `runtime-agent /v1/images/publish` (CLIENT -> SERVER), `runtime-agent.publish`, per-file `runtime-agent.publish.file`, `runtime-agent.publish.index`, and per-attempt `s3.put` CLIENT spans (`/v1/health` probes are silent) |
-| Artifact push (OCI) | `ocitemplate.push`, per-image `ocitemplate.push.image` (recording `inherited_blobs_count`, `reused_blobs_count`, `uploaded_blobs_count`, and `uploaded_bytes`), `ocitemplate.push.blob` CLIENT spans for blobs transferred over the network, and `ocitemplate.push.manifest` CLIENT spans |
+| Artifact push (OCI) | Flattened onto `fastlet.firecracker.snapshot.oci_push` with attributes (`oci_registry`, `oci_repository`, `oci_image_count`, `inherited_blobs_count`, `reused_blobs_count`, `uploaded_blobs_count`, `uploaded_bytes`) and `ocitemplate.blob_uploaded` span events for slow or large blob transfers |
 
 Stage names and results are safe Prometheus labels. Request, Sandbox, and Fastlet identities remain trace/log fields only. The `fastpath.create.*` Kubernetes write stages (`intent_adopt`, `assignment_cas`, `rollback`), the Firecracker sub-stages, and the VMM API calls are trace-only; the latency histograms keep the bounded stage set below. Each component additionally logs one summary line per Create with the big stages only (Fast-Path: `prep` and `runtime`; Fastlet: `admission`, `runtime`, and `readyWait`; Firecracker: `acquire`, `rootfs`, `infra`, `launch`, `configure`, and `boot`), and one completion summary line per Snapshot/Publish (`pauseWindow` and `publish` on Firecracker, `elapsed` on runtime-agent); the sub-stage breakdown lives in the span tree.
 

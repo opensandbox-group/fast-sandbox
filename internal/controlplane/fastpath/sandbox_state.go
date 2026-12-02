@@ -47,9 +47,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	case apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopping:
 		return nil, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q; only a Ready runtime can be paused", sandbox.Status.Runtime.State)
 	}
-	patchCtx, patchSpan := observability.Start(ctx, "fastpath.pause.patch_state")
-	updated, err := s.patchSandboxState(patchCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
-	observability.End(patchSpan, err)
+	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStatePaused, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
 	if err != nil {
 		return nil, err
 	}
@@ -92,9 +90,7 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
 		return nil, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
 	}
-	patchCtx, patchSpan := observability.Start(ctx, "fastpath.resume.patch_state")
-	updated, err := s.patchSandboxState(patchCtx, sandbox, apiv1alpha2.SandboxStateRunning, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
-	observability.End(patchSpan, err)
+	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
 	if err != nil {
 		return nil, err
 	}

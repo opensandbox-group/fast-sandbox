@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -169,9 +170,7 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 		// completion=READY can be serving while the reconciler has not
 		// written Ready yet. Confirm against the assigned fastlet (the
 		// authoritative runtime observation) before rejecting.
-		checkCtx, checkSpan := observability.Start(ctx, "fastpath.snapshot.live_check")
-		live, _, _, inspectErr := s.inspectAssignedSandbox(checkCtx, sandbox)
-		observability.End(checkSpan, inspectErr)
+		live, _, _, inspectErr := s.inspectAssignedSandbox(ctx, sandbox)
 		if inspectErr != nil || live == nil || live.Runtime == nil || live.Runtime.State != fastpathv2.RuntimeState_RUNTIME_STATE_READY {
 			return nil, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q; snapshot requires a Ready Sandbox", sandbox.Status.Runtime.State)
 		}
@@ -180,10 +179,7 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "hash snapshot request: %v", err)
 	}
-	reentrancyCtx, reentrancySpan := observability.Start(ctx, "fastpath.snapshot.reentrancy_check")
-	err = s.checkSnapshotReentrancy(reentrancyCtx, sandbox, request.TemplateName, snapshotSelfKey(sandbox.Namespace, request.RequestId))
-	observability.End(reentrancySpan, err)
-	if err != nil {
+	if err := s.checkSnapshotReentrancy(ctx, sandbox, request.TemplateName, snapshotSelfKey(sandbox.Namespace, request.RequestId)); err != nil {
 		return nil, err
 	}
 	snapshot := snapshotFromCreateRequest(request, sandbox, specHash)
@@ -256,19 +252,14 @@ func (s *Server) acceptSnapshotIntent(ctx context.Context, snapshot *apiv1alpha2
 	} else if !apierrors.IsAlreadyExists(createErr) {
 		return nil, grpcKubernetesError(createErr)
 	}
-	adoptCtx, adoptSpan := observability.Start(ctx, "fastpath.snapshot.intent_adopt")
-	var adoptErr error
-	defer func() { observability.End(adoptSpan, adoptErr) }()
 	var existing apiv1alpha2.SandboxSnapshot
-	getErr := s.K8sClient.Get(adoptCtx, client.ObjectKeyFromObject(snapshot), &existing)
+	getErr := s.K8sClient.Get(ctx, client.ObjectKeyFromObject(snapshot), &existing)
 	if getErr != nil {
-		adoptErr = grpcKubernetesError(errors.Join(createErr, getErr))
-		return nil, adoptErr
+		return nil, grpcKubernetesError(errors.Join(createErr, getErr))
 	}
 	if existing.Annotations[assignment.AnnotationRequestID] != snapshot.Annotations[assignment.AnnotationRequestID] ||
 		existing.Annotations[assignment.AnnotationCreateSpecHash] != snapshot.Annotations[assignment.AnnotationCreateSpecHash] {
-		adoptErr = status.Errorf(codes.AlreadyExists, "SandboxSnapshot name %q belongs to another snapshot intent", snapshot.Name)
-		return nil, adoptErr
+		return nil, status.Errorf(codes.AlreadyExists, "SandboxSnapshot name %q belongs to another snapshot intent", snapshot.Name)
 	}
 	return existing.DeepCopy(), nil
 }
@@ -290,13 +281,12 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 		// terminated snapshot.
 		return response, nil
 	}
-	triggerCtx, triggerSpan := observability.Start(ctx, "fastpath.snapshot.fastlet_trigger",
+	oteltrace.SpanFromContext(ctx).SetAttributes(
 		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
 		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
 		attribute.String("fast_sandbox.snapshot_mode", string(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))),
 	)
-	observed, callErr := orchestrator.CreateSnapshot(triggerCtx, snapshot, sandbox)
-	observability.End(triggerSpan, callErr)
+	observed, callErr := orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
 	// A missing envelope only means the Sandbox has no durable placement
 	// right now: the trigger failed transitively, and the response still
 	// reports a meaningful Pending instead of an unspecified phase.

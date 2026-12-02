@@ -1223,32 +1223,27 @@ func TestCreateSnapshotRecordsStageAndPublishSpans(t *testing.T) {
 	require.NoError(t, err)
 
 	traceID := caller.SpanContext().TraceID()
-	root := spans.Named("fastlet.firecracker.snapshot")
-	require.Len(t, root, 1)
-	require.Equal(t, traceID, root[0].SpanContext().TraceID())
-	require.Equal(t, caller.SpanContext().SpanID(), root[0].Parent().SpanID())
-
 	for _, name := range []string{
-		"fastlet.firecracker.snapshot.capacity_check",
 		"fastlet.firecracker.snapshot.dump",
-		"fastlet.firecracker.snapshot.pause_window",
 		"fastlet.firecracker.snapshot.state_export",
 		"fastlet.firecracker.snapshot.manifest_assemble",
+	} {
+		recorded := spans.Named(name)
+		require.Len(t, recorded, 1, "expected one %s span", name)
+		require.Equal(t, traceID, recorded[0].SpanContext().TraceID(), "%s must stay on snapshot trace", name)
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID(), "%s must nest directly under fastlet.snapshot.worker", name)
+	}
+	for _, removed := range []string{
+		"fastlet.firecracker.snapshot",
+		"fastlet.firecracker.snapshot.capacity_check",
+		"fastlet.firecracker.snapshot.pause_window",
 		"fastlet.firecracker.snapshot.publish",
 		"fastlet.firecracker.snapshot.cache_commit",
 		"firecracker.api PATCH /vm",
 		"firecracker.api PUT /snapshot/create",
 	} {
-		recorded := spans.Named(name)
-		require.NotEmpty(t, recorded, "expected %s span", name)
-		for _, span := range recorded {
-			require.Equal(t, traceID, span.SpanContext().TraceID(), "%s must stay on snapshot trace", name)
-		}
+		require.Empty(t, spans.Named(removed), "%s wrapper/micro-step should not emit a span", removed)
 	}
-	publish := spans.Named("fastlet.firecracker.snapshot.publish")[0]
-	backend, ok := observabilitytest.Attribute(publish, "fast_sandbox.publish_backend")
-	require.True(t, ok)
-	require.Equal(t, "native", backend)
 }
 
 func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
@@ -1256,29 +1251,30 @@ func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
 	fixture, _ := newSnapshotFixture(t)
 	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
 
-	ctx, caller := observability.Start(t.Context(), "fastlet.delete.runtime_delete")
+	ctx, caller := observability.Start(t.Context(), "fastlet.delete.worker")
 	err := fixture.driver.DeleteSandbox(ctx, sandboxID)
 	caller.End()
 	require.NoError(t, err)
 
 	traceID := caller.SpanContext().TraceID()
-	root := spans.Named("fastlet.firecracker.delete")
-	require.Len(t, root, 1)
-	require.Equal(t, traceID, root[0].SpanContext().TraceID())
-	require.Equal(t, caller.SpanContext().SpanID(), root[0].Parent().SpanID())
-
 	for _, name := range []string{
-		"fastlet.firecracker.delete.capture_reconcile",
 		"fastlet.firecracker.delete.kill_vm",
 		"fastlet.firecracker.delete.network_release",
-		"fastlet.network.release",
-		"fastlet.firecracker.delete.agent_release",
-		"fastlet.firecracker.delete.cgroup_remove",
 		"fastlet.firecracker.delete.oci_release",
-		"fastlet.firecracker.delete.state_cleanup",
 	} {
 		recorded := spans.Named(name)
 		require.Len(t, recorded, 1, "expected one %s span", name)
 		require.Equal(t, traceID, recorded[0].SpanContext().TraceID(), "%s must stay on delete trace", name)
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID(), "%s must nest directly under fastlet.delete.worker", name)
+	}
+	for _, removed := range []string{
+		"fastlet.firecracker.delete",
+		"fastlet.network.release",
+		"fastlet.firecracker.delete.capture_reconcile",
+		"fastlet.firecracker.delete.agent_release",
+		"fastlet.firecracker.delete.cgroup_remove",
+		"fastlet.firecracker.delete.state_cleanup",
+	} {
+		require.Empty(t, spans.Named(removed), "%s wrapper/micro-step should not emit a span", removed)
 	}
 }

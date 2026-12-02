@@ -311,7 +311,7 @@ func fastPathRuntimeParameters(pool *apiv1alpha2.SandboxPool, sandbox *apiv1alph
 }
 
 func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, stableKey string, parameters orchestration.RuntimeParameters) ([]placement.FastletInfo, assignment.AssignmentEnvelope, error) {
-	_, finishCandidates := startCreateStage(ctx, "candidate_selection")
+	finishCandidates := observeCreateStage("candidate_selection")
 	rankedFastlets, err := orchestrator.FastPathCandidatesMatching(sandbox, stableKey, parameters, nil)
 	finishCandidates(err)
 	if err != nil {
@@ -526,7 +526,7 @@ func (s *Server) refreshCreateCandidates(ctx context.Context, accepted *accepted
 		ResourceMode:    accepted.parameters.ResourceMode,
 		ResourceDemand:  accepted.parameters.ResourceDemand,
 	}
-	_, finishSelection := startCreateStage(ctx, "candidate_selection")
+	finishSelection := observeCreateStage("candidate_selection")
 	more, selectionErr := s.Orchestrator.FastPathCandidatesMatching(accepted.sandbox, accepted.sandbox.Name, parameters, tried)
 	finishSelection(selectionErr)
 	if selectionErr != nil && !errors.Is(selectionErr, orchestration.ErrNoCandidate) {

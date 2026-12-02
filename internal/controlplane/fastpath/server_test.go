@@ -815,8 +815,7 @@ func TestCreateSandboxRecordsTopKRetryStagesOnCallerTrace(t *testing.T) {
 	require.NoError(t, err)
 
 	for name, count := range map[string]int{
-		"fastpath.create.candidate_selection": 1, "fastpath.create.crd_create": 1,
-		"fastpath.create.assignment_cas": 1,
+		"fastpath.create.crd_create": 1, "fastpath.create.assignment_cas": 1,
 	} {
 		matched := spans.Named(name)
 		require.Len(t, matched, count, name)
@@ -825,6 +824,7 @@ func TestCreateSandboxRecordsTopKRetryStagesOnCallerTrace(t *testing.T) {
 			require.Equal(t, rpc.SpanContext().SpanID(), span.Parent().SpanID(), name)
 		}
 	}
+	require.Empty(t, spans.Named("fastpath.create.candidate_selection"), "sub-millisecond candidate selection stays metrics-only")
 	require.Empty(t, spans.Named("fastpath.create.fastlet_create"), "fastlet_create is a 1:1 wrapper around fastlet.client and should not duplicate spans")
 	require.Len(t, spans.Named("fastpath.create.rollback"), 0, "a successful retry never rolls the intent back")
 }

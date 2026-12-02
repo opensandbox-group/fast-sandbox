@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -72,12 +73,12 @@ func (s *Server) InvokeHandlerAction(ctx context.Context, request *fastpathv2.In
 	if method == "" {
 		method = http.MethodPost
 	}
-	relayCtx, relaySpan := observability.Start(ctx, "fastpath.handler_relay.fastlet_invoke",
+	oteltrace.SpanFromContext(ctx).SetAttributes(
 		attribute.String("fast_sandbox.action_handler", request.Handler),
 		attribute.String("http.request.method", method),
 		attribute.String("url.path", request.Path),
 	)
-	response, callErr := client.InvokeHandler(relayCtx, fastlet.PodIP, &fastletapi.InvokeHandlerRequest{
+	response, callErr := client.InvokeHandler(ctx, fastlet.PodIP, &fastletapi.InvokeHandlerRequest{
 		Identity: internalIdentity(sandbox, envelope),
 		Handler:  request.Handler,
 		Payload:  request.Payload,
@@ -85,9 +86,8 @@ func (s *Server) InvokeHandlerAction(ctx context.Context, request *fastpathv2.In
 		Path:     request.Path,
 	})
 	if callErr == nil && response != nil {
-		relaySpan.SetAttributes(attribute.Int("http.response.status_code", int(response.Status)))
+		oteltrace.SpanFromContext(ctx).SetAttributes(attribute.Int("http.response.status_code", int(response.Status)))
 	}
-	observability.End(relaySpan, callErr)
 	var failure *fastletapi.FastletError
 	if errors.As(callErr, &failure) {
 		if failure.Code == fastletapi.ErrorNotFound {

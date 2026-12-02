@@ -11,6 +11,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
@@ -191,10 +192,12 @@ func pushRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref r
 	if err != nil {
 		return nil, err
 	}
-	raw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, image, sources, credentials, map[string]string{annotationRootfsID: ref.Reference})
+	var stats ociPushStats
+	raw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, image, sources, credentials, map[string]string{annotationRootfsID: ref.Reference}, &stats)
 	if err != nil {
 		return nil, err
 	}
+	stats.recordOn(oteltrace.SpanFromContext(ctx))
 	payload, err := rootfsMetadataEnvelope(immutable, metadata)
 	if err != nil {
 		return nil, err

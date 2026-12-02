@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -30,16 +29,6 @@ func spansForTrace(spans *observabilitytest.Recorder, name string, traceID otelt
 		}
 	}
 	return matched
-}
-
-func requireChildOf(t *testing.T, spans *observabilitytest.Recorder, name string, parent oteltrace.Span) trace.ReadOnlySpan {
-	t.Helper()
-	matched := spans.Named(name)
-	require.Len(t, matched, 1, "expected exactly one %q span, got %d", name, len(matched))
-	require.Equal(t, parent.SpanContext().TraceID(), matched[0].SpanContext().TraceID(),
-		"%s must continue the caller's trace instead of starting a detached root span", name)
-	require.Equal(t, parent.SpanContext().SpanID(), matched[0].Parent().SpanID(), "%s must be a child of the request span", name)
-	return matched[0]
 }
 
 type tracedSnapshotRuntime struct {
@@ -71,13 +60,13 @@ func TestSnapshotWorkerJoinsAdmittingRequestTrace(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(spans.Named("fastlet.snapshot.worker")) == 1
 	}, 5*time.Second, 10*time.Millisecond)
-	create := requireChildOf(t, spans, "fastlet.snapshot.create", caller)
+	require.Empty(t, spans.Named("fastlet.snapshot.create"), "snapshot admission should not wrap fastlet POST 1:1")
 	worker := spans.Named("fastlet.snapshot.worker")
 	require.Len(t, worker, 1)
 	require.Equal(t, caller.SpanContext().TraceID(), worker[0].SpanContext().TraceID(),
 		"fastlet.snapshot.worker must continue the admitting CreateSnapshot trace")
-	require.Equal(t, create.SpanContext().SpanID(), worker[0].Parent().SpanID(),
-		"fastlet.snapshot.worker must nest under fastlet.snapshot.create")
+	require.Equal(t, caller.SpanContext().SpanID(), worker[0].Parent().SpanID(),
+		"fastlet.snapshot.worker must nest directly under the admitting request span")
 	dump := spans.Named("test.runtime.snapshot")
 	require.Len(t, dump, 1)
 	require.Equal(t, caller.SpanContext().TraceID(), dump[0].SpanContext().TraceID())
@@ -138,99 +127,10 @@ func TestImageBootWorkerJoinsCreateRequestTrace(t *testing.T) {
 	require.Len(t, ensure, 1)
 	require.Equal(t, callerTrace, ensure[0].SpanContext().TraceID(),
 		"the async boot must continue the trace of the Create request that parked it, even after that request returned")
-	create := spans.Named("fastlet.create Sandbox")
-	require.Len(t, create, 1)
-	require.Equal(t, create[0].SpanContext().SpanID(), ensure[0].Parent().SpanID(), "the async boot must nest under the Create span that parked it")
-	var reconciles []trace.ReadOnlySpan
-	require.Eventually(t, func() bool {
-		reconciles = spans.Named("fastlet.data_plane.reconcile")
-		return len(reconciles) > 0
-	}, 5*time.Second, 10*time.Millisecond, "the booted Sandbox still converges its data plane")
-	for _, span := range reconciles {
-		require.NotEqual(t, callerTrace, span.SpanContext().TraceID(), "convergence after a cold boot must not rejoin the parked request's trace")
-	}
-}
-
-type noInfraAccessRuntime struct{ *admissionRuntime }
-
-func (*noInfraAccessRuntime) GetAccessDescriptor(string) (dataplane.AccessDescriptor, error) {
-	return dataplane.AccessDescriptor{}, errors.New("no Infra access in this test")
-}
-
-func TestDataPlaneReconcileJoinsRequestTraceOnlyWhileRequestOpen(t *testing.T) {
-	spans := observabilitytest.Install(t)
-	manager, err := NewSandboxManagerWithConfig(&noInfraAccessRuntime{newAdmissionRuntime()}, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", InfraManager: newTestInfraManager(t),
-	})
-	require.NoError(t, err)
-	require.NoError(t, manager.PrepareInfra(t.Context()))
-	t.Cleanup(func() {
-		_, _ = deleteSandboxForTest(manager, "sb-data-plane-trace")
-		require.Eventually(t, func() bool {
-			manager.mu.RLock()
-			defer manager.mu.RUnlock()
-			return manager.sandboxes["sb-data-plane-trace"] == nil && manager.deleteWorkers["sb-data-plane-trace"] == nil
-		}, 5*time.Second, 10*time.Millisecond)
-	})
-	request, cancelRequest := context.WithCancel(t.Context())
-	ctx, caller := startCallerTrace(request)
-	defer caller.End()
-
-	_, err = ensureSandboxForTest(ctx, manager, runtimeSpecForTest("sb-data-plane-trace", "sb-data-plane-trace", "img-dp"))
-	require.NoError(t, err)
-	callerTrace := caller.SpanContext().TraceID()
-	attached := func() int {
-		count := 0
-		for _, span := range spans.Named("fastlet.data_plane.reconcile") {
-			if span.SpanContext().TraceID() == callerTrace {
-				count++
-			}
-		}
-		return count
-	}
-	require.Eventually(t, func() bool { return attached() >= 1 }, 5*time.Second, 10*time.Millisecond,
-		"while the Create request is open its convergence attempts belong to its trace")
-
-	cancelRequest()
-	require.Eventually(t, func() bool {
-		return len(spans.Named("fastlet.data_plane.reconcile")) > attached()
-	}, 10*time.Second, 10*time.Millisecond, "retries after the request returned must record root spans instead of growing its trace")
-	reconciles := spans.Named("fastlet.data_plane.reconcile")
-	detachedAt := -1
-	for index, span := range reconciles {
-		if span.SpanContext().TraceID() != callerTrace {
-			detachedAt = index
-			break
-		}
-	}
-	require.NotEqual(t, -1, detachedAt)
-	for _, later := range reconciles[detachedAt:] {
-		require.NotEqual(t, callerTrace, later.SpanContext().TraceID(), "no attempt may rejoin the request trace once it returned")
-		sandboxUID, _ := observabilitytest.Attribute(later, "fast_sandbox.sandbox_uid")
-		require.Equal(t, "sb-data-plane-trace", sandboxUID, "a detached attempt must still name its Sandbox")
-	}
-}
-
-// Recovery has no request to inherit identity from: the convergence span of
-// each recovered Sandbox must still carry that Sandbox's identity.
-func TestDataPlaneReconcileFromRecoveryCarriesSandboxIdentity(t *testing.T) {
-	spans := observabilitytest.Install(t)
-	manager, err := NewSandboxManagerWithConfig(&noInfraAccessRuntime{newAdmissionRuntime()}, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", InfraManager: newTestInfraManager(t),
-	})
-	require.NoError(t, err)
-	require.NoError(t, manager.PrepareInfra(t.Context()))
-	metadata := terminalCallbackMetadata("sb-recovery", sandboxStateInfraPending)
-	manager.sandboxes["sb-recovery"] = metadata
-
-	// The attempt fails (no Infra access); only its span matters here.
-	_ = manager.ReconcilePendingInfra(context.Background())
-
-	reconciles := spans.Named("fastlet.data_plane.reconcile")
-	require.Len(t, reconciles, 1)
-	require.False(t, reconciles[0].Parent().IsValid(), "recovery convergence is a root span")
-	sandboxUID, _ := observabilitytest.Attribute(reconciles[0], "fast_sandbox.sandbox_uid")
-	require.Equal(t, "sb-recovery", sandboxUID)
+	require.Equal(t, caller.SpanContext().SpanID(), ensure[0].Parent().SpanID(),
+		"the async boot must nest directly under the request span that parked it")
+	require.Empty(t, spans.Named("fastlet.create Sandbox"), "CreateSandbox should not add a 1:1 wrapper inside Fastlet")
+	require.Empty(t, spans.Named("fastlet.data_plane.reconcile"), "data_plane.reconcile micro-step should not emit spans")
 }
 
 // tracedInspectRuntime implements RecoveryReconciler so the probe reaches it.
@@ -323,19 +223,17 @@ func TestDeleteWorkerJoinsDeleteRequestTrace(t *testing.T) {
 		return len(spansForTrace(spans, "fastlet.delete.worker", traceID)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
-	del := requireChildOf(t, spans, "fastlet.delete Sandbox", caller)
+	require.Empty(t, spansForTrace(spans, "fastlet.delete Sandbox", traceID))
 	worker := spansForTrace(spans, "fastlet.delete.worker", traceID)
 	require.Len(t, worker, 1)
-	require.Equal(t, del.SpanContext().SpanID(), worker[0].Parent().SpanID())
+	require.Equal(t, caller.SpanContext().SpanID(), worker[0].Parent().SpanID())
 
-	for _, stage := range []string{"fastlet.delete.route_remove", "fastlet.delete.runtime_delete"} {
-		recorded := spansForTrace(spans, stage, traceID)
-		require.Len(t, recorded, 1, "expected one %s span", stage)
-		require.Equal(t, worker[0].SpanContext().SpanID(), recorded[0].Parent().SpanID())
+	for _, removed := range []string{"fastlet.delete.route_remove", "fastlet.delete.runtime_delete"} {
+		require.Empty(t, spansForTrace(spans, removed, traceID), "%s wrapper/micro-step should not emit a span", removed)
 	}
 	runtimeDel := spansForTrace(spans, "test.runtime.delete", traceID)
 	require.Len(t, runtimeDel, 1)
-	require.Equal(t, traceID, runtimeDel[0].SpanContext().TraceID())
+	require.Equal(t, worker[0].SpanContext().SpanID(), runtimeDel[0].Parent().SpanID())
 }
 
 func TestCreateSandboxHealthyStageSpansAreNotError(t *testing.T) {
@@ -349,25 +247,16 @@ func TestCreateSandboxHealthyStageSpansAreNotError(t *testing.T) {
 	require.NoError(t, err)
 
 	traceID := caller.SpanContext().TraceID()
-	createSpans := spansForTrace(spans, "fastlet.create Sandbox", traceID)
-	require.Len(t, createSpans, 1)
-	require.Equal(t, codes.Unset, createSpans[0].Status().Code, "healthy create must not be marked error")
-	require.Empty(t, createSpans[0].Events())
+	callerSpans := spansForTrace(spans, "test caller", traceID)
+	require.Len(t, callerSpans, 1)
+	require.Equal(t, codes.Unset, callerSpans[0].Status().Code, "healthy create must not mark parent span error")
 	for _, removed := range []string{
+		"fastlet.create Sandbox",
 		"fastlet.create.validation",
 		"fastlet.create.admission",
 		"fastlet.create.binding_registration",
 		"fastlet.create.runtime_ensure",
 	} {
-		require.Empty(t, spansForTrace(spans, removed, traceID), "%s micro/wrapper stage should stay metrics-only", removed)
+		require.Empty(t, spansForTrace(spans, removed, traceID), "%s micro/wrapper stage should not emit a span", removed)
 	}
-
-	// Verify validation failures still mark the create span as Error.
-	errCtx, errCaller := startCallerTrace(t.Context())
-	_, err = manager.CreateSandbox(errCtx, nil)
-	errCaller.End()
-	require.Error(t, err)
-	failedCreate := spansForTrace(spans, "fastlet.create Sandbox", errCaller.SpanContext().TraceID())
-	require.Len(t, failedCreate, 1)
-	require.Equal(t, codes.Error, failedCreate[0].Status().Code)
 }
