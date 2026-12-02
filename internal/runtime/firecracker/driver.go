@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 
@@ -504,10 +505,8 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		SandboxUID: identity.SandboxUID, FastletPodUID: identity.FastletPodUID,
 		InstanceGeneration: identity.InstanceGeneration, AssignmentAttempt: identity.AssignmentAttempt,
 	})
-	ctx, createSpan := observability.Start(ctx, "fastlet.firecracker.create")
 	infraPrepared := false
 	defer func() {
-		observability.End(createSpan, resultErr)
 		if resultErr != nil && infraPrepared && d.infraMgr != nil {
 			if removeErr := d.infraMgr.RemoveInstance(config); removeErr != nil {
 				klog.V(2).InfoS("infra instance removal on failed create leaked resources", "sandboxID", config.Identity.SandboxUID, "err", removeErr)
@@ -570,9 +569,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		if existing.BootRecoveryError != "" {
 			return nil, fmt.Errorf("rootfs boot recovery pending: %s", existing.BootRecoveryError)
 		}
-		probeContext, finishProbe := startStage(ctx, "existing_probe")
-		alive, probeErr := d.probeVM(probeContext, existing)
-		finishProbe(probeErr)
+		alive, probeErr := d.probeVM(observability.WithoutTracing(ctx), existing)
 		if probeErr == nil && alive {
 			if runtimecontract.SameRuntimeIdentity(existing.Config.Identity, identity) {
 				if config.Desired.RootfsBootDigest != existing.Config.Desired.RootfsBootDigest {
@@ -683,10 +680,19 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 
 	owner := d.networkOwner(config)
+	prepCtx, prepSpan := observability.Start(ctx, "fastlet.firecracker.runtime.prepare")
+	prepEnded := false
+	finishPrep := func(err error) {
+		if !prepEnded {
+			prepEnded = true
+			observability.End(prepSpan, err)
+		}
+	}
+	defer func() { finishPrep(resultErr) }()
 	acquireStarted := time.Now()
-	acquireCtx, acquireSpan := observability.Start(ctx, "fastlet.firecracker.acquire")
-	slot, err := manager.Acquire(acquireCtx, owner)
-	observability.End(acquireSpan, err)
+	slot, err := manager.Acquire(prepCtx, owner)
+	acquireDur := time.Since(acquireStarted)
+	prepSpan.SetAttributes(attribute.Int64("fast_sandbox.network_acquire_ms", acquireDur.Milliseconds()))
 	if err != nil {
 		snapshot := manager.Snapshot()
 		klog.ErrorS(err, "firecracker network slot acquire failed",
@@ -696,7 +702,6 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			"bound", snapshot.Bound, "destroying", snapshot.Destroying)
 		return nil, fmt.Errorf("%w: acquire Firecracker network slot: %w", ErrNetworkUnavailable, err)
 	}
-	acquireDur := time.Since(acquireStarted)
 	releaseSlot := func() {
 		_ = manager.Release(context.Background(), owner)
 	}
@@ -720,13 +725,15 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		klog.Warningf("baked guest MTU %d differs from slot MTU %d (sandbox %s, image %s); align the template or FAST_SANDBOX_NETWORK_MTU to avoid PMTU-dependent stalls",
 			guestMTU, slot.MTU, identity.SandboxUID, restoreRef)
 	}
-	if err := manager.ApplyGuest(ctx, owner, guestIP); err != nil {
+	applyStarted := time.Now()
+	applyErr := manager.ApplyGuest(prepCtx, owner, guestIP)
+	prepSpan.SetAttributes(attribute.Int64("fast_sandbox.network_apply_ms", time.Since(applyStarted).Milliseconds()))
+	if applyErr != nil {
 		releaseSlot()
-		return nil, fmt.Errorf("%w: apply Firecracker guest data plane: %w", ErrNetworkUnavailable, err)
+		return nil, fmt.Errorf("%w: apply Firecracker guest data plane: %w", ErrNetworkUnavailable, applyErr)
 	}
 
 	rootfsStarted := time.Now()
-	rootfsContext, rootfsSpan := observability.Start(ctx, "fastlet.firecracker.rootfs")
 	if !isOCI && !restoreMetadata.IsRootfsOnly() {
 		vmstatePath, memoryPath, err = resolveRestoreSnapshotFiles(stateRoot, restoreRef)
 	}
@@ -746,7 +753,6 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	var instanceRootfs, jailRoot, apiAddress string
 	if err == nil {
 		if restoreMetadata.IsRootfsOnly() {
-			_, finishPin := startStage(rootfsContext, "kernel_pin")
 			rootfsKernel, err = d.rootfsKernel(restoreMetadata)
 			if err == nil {
 				pinned := filepath.Join(directory, "boot-kernel")
@@ -754,17 +760,14 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 				rootfsKernel = pinned
 				defer os.Remove(pinned)
 			}
-			finishPin(err)
 		}
 		if err == nil && restoreMetadata.IsRootfsOnly() && !isOCI {
-			_, finishCopy := startStage(rootfsContext, "rootfs_copy")
 			var source string
 			source, err = resolveRootfsImage(stateRoot, restoreRef)
 			if err == nil {
 				ociRootfs = filepath.Join(directory, instanceRootfsName)
 				err = copyReflinkOrCopy(source, ociRootfs)
 			}
-			finishCopy(err)
 		}
 		if err == nil {
 			prepareInstance := func() (string, string, string, error) {
@@ -777,12 +780,9 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 					return d.prepareInstance(stateRoot, identity.SandboxUID, restoreRef, directory, vmstatePath, memoryPath)
 				}
 			}
-			_, finishPrepare := startStage(rootfsContext, "instance_prepare")
 			instanceRootfs, jailRoot, apiAddress, err = prepareInstance()
-			finishPrepare(err)
 		}
 	}
-	observability.End(rootfsSpan, err)
 	if err != nil {
 		releaseSlot()
 		if !isOCI && restoreMetadata.IsRootfsOnly() {
@@ -820,12 +820,12 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	infraDur := time.Duration(0)
 	if d.infraMgr != nil {
 		infraStarted := time.Now()
-		infraCtx, infraSpan := observability.Start(ctx, "fastlet.firecracker.infra")
-		instance, prepareErr := d.prepareInfra(infraCtx, config)
+		instance, prepareErr := d.prepareInfra(prepCtx, config)
 		if prepareErr == nil {
-			prepareErr = deliverGuestInfra(infraCtx, d.runner, instanceRootfs, instance, isOCI)
+			prepareErr = deliverGuestInfra(prepCtx, d.runner, instanceRootfs, instance, isOCI)
 		}
-		observability.End(infraSpan, prepareErr)
+		infraDur = time.Since(infraStarted)
+		prepSpan.SetAttributes(attribute.Int64("fast_sandbox.infra_prepare_ms", infraDur.Milliseconds()))
 		if prepareErr != nil {
 			if removeErr := d.infraMgr.RemoveInstance(config); removeErr != nil {
 				klog.V(2).InfoS("infra instance removal on failed prepare leaked resources", "sandboxID", identity.SandboxUID, "err", removeErr)
@@ -841,7 +841,6 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		infraServices = instance.Services
 		infraDiagnostics = instance.Diagnostics
 		infraPrepared = true
-		infraDur = time.Since(infraStarted)
 	}
 
 	// Restore-only startup: the golden snapshot carries the guest network
@@ -862,14 +861,12 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	// Full restores execute the kernel already present in RAM, not KernelPath.
 	state.BootKernelSHA256 = restoreMetadata.Kernel.SHA256
 	if restoreMetadata.IsRootfsOnly() {
-		_, finishProvenance := startStage(ctx, "provenance")
 		state.BootKernelSHA256 = bootKernelSHA256
 		if config.Desired.RootfsBootDigest != "" {
 			state.BootMachine = &restoreMetadata.Machine
 		}
 		provenance := d.bootCompatibility(selectedVMM)
 		state.BootCompatibility = &provenance
-		finishProvenance(nil)
 	}
 	if err := saveStateAtomic(directory, state); err != nil {
 		releaseSlot()
@@ -884,9 +881,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 	cgroupPath := ""
 	if runtimeCgroups != nil {
-		_, finishCgroup := startStage(ctx, "cgroup")
 		cgroupPath, err = ensureRuntimeCgroup(runtimeCgroups, config)
-		finishCgroup(err)
 		if err != nil {
 			releaseSlot()
 			return nil, err
@@ -900,11 +895,11 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			}
 		}()
 	}
+	finishPrep(nil)
 
-	launchCtx, launchSpan := observability.Start(ctx, "fastlet.firecracker.launch")
+	launchCtx, launchSpan := observability.Start(ctx, "fastlet.firecracker.vm.launch")
 	launchStarted := time.Now()
-	execContext, finishExec := startStage(launchCtx, "launch_exec")
-	process, err := d.launchVM(execContext, launchConfig{
+	process, err := d.launchVM(launchCtx, launchConfig{
 		BinaryPath: binaryPath,
 		JailerPath: jailerPath,
 		SandboxID:  identity.SandboxUID,
@@ -913,7 +908,6 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		LogPath:    filepath.Join(logDir, processLogName),
 		CgroupPath: cgroupPath,
 	}, slot)
-	finishExec(err)
 	if err == nil {
 		state.PID = process.PID()
 		d.rememberProcess(identity.SandboxUID, process)
@@ -923,18 +917,16 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			observability.End(launchSpan, saveErr)
 			return nil, saveErr
 		}
-		socketContext, finishSocket := startStage(launchCtx, "socket_wait")
-		err = d.waitSocket(socketContext, state.APIAddress, firecrackerSocketWaitTimeout)
+		err = d.waitSocket(launchCtx, state.APIAddress, firecrackerSocketWaitTimeout)
 		if err == nil && selectedVMM != nil {
 			client := d.newClient(state.APIAddress)
 			var actual string
-			actual, err = client.Version(socketContext)
+			actual, err = client.Version(observability.WithoutTracing(launchCtx))
 			client.Close()
 			if err == nil && actual != selectedVMM.Version {
 				err = fmt.Errorf("launched VMM version %s differs from selected %s", actual, selectedVMM.Version)
 			}
 		}
-		finishSocket(err)
 		if err != nil {
 			detail := readProcessLog(logDir)
 			d.killAndForget(identity.SandboxUID, process.PID())
@@ -957,9 +949,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	// kills the half-booted VMM and fails the create with the alignment
 	// error instead.
 	if jailRoot != "" {
-		_, alignSpan := observability.Start(ctx, "fastlet.firecracker.kvm_align")
 		err = d.alignJailKVM(hostKVMDevicePath, jailedKVMDevicePath(jailRoot))
-		observability.End(alignSpan, err)
 		if err != nil {
 			d.killAndForget(identity.SandboxUID, process.PID())
 			releaseSlot()
@@ -970,13 +960,17 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
 	configureStarted := time.Now()
-	configureCtx, configureSpan := observability.Start(ctx, "fastlet.firecracker.configure")
+	loadStage := "vm.snapshot_load"
 	if restoreMetadata.IsRootfsOnly() {
-		err = configureRootfsVM(configureCtx, client, slot, restoreMetadata, rootfsKernel, rootfsDriveName, jailRoot != "")
-	} else {
-		err = configureRestoreVM(configureCtx, client, slot, vmstatePath, memoryPath, jailRoot != "")
+		loadStage = "vm.configure"
 	}
-	observability.End(configureSpan, err)
+	loadCtx, finishLoad := startStage(ctx, loadStage)
+	if restoreMetadata.IsRootfsOnly() {
+		err = configureRootfsVM(loadCtx, client, slot, restoreMetadata, rootfsKernel, rootfsDriveName, jailRoot != "")
+	} else {
+		err = configureRestoreVM(loadCtx, client, slot, vmstatePath, memoryPath, jailRoot != "")
+	}
+	finishLoad(err)
 	if err != nil {
 		d.killAndForget(identity.SandboxUID, process.PID())
 		releaseSlot()
@@ -985,19 +979,17 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	configureDur := time.Since(configureStarted)
 
 	bootStarted := time.Now()
-	bootCtx, bootSpan := observability.Start(ctx, "fastlet.firecracker.resume")
 	if restoreMetadata.IsRootfsOnly() {
-		err = client.Start(bootCtx)
+		err = client.Start(ctx)
 		if err == nil {
-			_, err = waitVMRunning(bootCtx, client, d.config.BootTimeoutSeconds)
+			_, err = waitVMRunning(ctx, client, d.config.BootTimeoutSeconds)
 		}
 	} else {
-		_, err = resumeVM(bootCtx, client, d.config.BootTimeoutSeconds)
+		_, err = resumeVM(ctx, client, d.config.BootTimeoutSeconds)
 	}
 	if err == nil {
-		err = verifyBootMachine(bootCtx, client, state)
+		err = verifyBootMachine(ctx, client, state)
 	}
-	observability.End(bootSpan, err)
 	if err != nil {
 		d.killAndForget(identity.SandboxUID, process.PID())
 		releaseSlot()
@@ -1010,7 +1002,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	// kvmclock at boot and skip this. See syncGuestClock for the
 	// best-effort posture.
 	if !restoreMetadata.IsRootfsOnly() {
-		clockContext, finishClock := startStage(ctx, "guest_clock_sync")
+		clockContext, finishClock := startStage(ctx, "vm.guest_clock_sync")
 		d.syncGuestClock(clockContext, state, restoreMetadata, client)
 		finishClock(nil)
 	}
@@ -1027,15 +1019,13 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	// with the template's state: land the records for the clone's first
 	// registration (re-stamped to the clone's fence) — same pre-
 	// data-plane-ready ordering, same degrade-don't-fail posture.
-	importContext, finishImport := startStage(ctx, "state_import")
-	d.importRestoreVault(importContext, spec, restoreRef, vmstatePath, identity.SandboxUID)
-	d.importRestorePolicy(importContext, spec, restoreRef, vmstatePath, identity.SandboxUID)
+	d.importRestoreVault(ctx, spec, restoreRef, vmstatePath, identity.SandboxUID)
+	d.importRestorePolicy(ctx, spec, restoreRef, vmstatePath, identity.SandboxUID)
 	bundleDir := filepath.Dir(vmstatePath)
 	if !isOCI {
 		bundleDir = filepath.Dir(cachedManifestPath(stateRoot, restoreRef))
 	}
-	d.importTemplateCarry(importContext, spec, restoreRef, bundleDir, identity.SandboxUID)
-	finishImport(nil)
+	d.importTemplateCarry(ctx, spec, restoreRef, bundleDir, identity.SandboxUID)
 
 	state.Phase = PhaseRunning
 	state.StageDurations = map[string]time.Duration{
@@ -1061,10 +1051,8 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 // InspectSandbox returns the metadata of a managed microVM. An unreachable
 // VM is reported with Phase Stopped instead of an error so Fastlet can
 // reconcile the real state.
-func (d *Driver) InspectSandbox(ctx context.Context, sandboxID string) (_ *SandboxMetadata, resultErr error) {
+func (d *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
 	ctx = observability.WithIdentity(ctx, observability.Identity{SandboxUID: sandboxID})
-	ctx, span := observability.Start(ctx, "fastlet.firecracker.inspect")
-	defer func() { observability.End(span, resultErr) }()
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	d.mu.RUnlock()
@@ -1084,7 +1072,7 @@ func (d *Driver) InspectSandbox(ctx context.Context, sandboxID string) (_ *Sandb
 		metadata.RecoveryRequired = true
 		metadata.Phase = "RecoveryRequired"
 		metadata.RuntimeMessage = fenceErr.Error()
-		return metadata, nil
+		return metadata, nil //nolint:nilerr // capture fence is surfaced in RuntimeMetadata.RecoveryRequired instead of failing InspectSandbox
 	}
 	if state.Phase == PhaseFailed || state.BootRecoveryError != "" {
 		return existingMetadata(state), nil
@@ -1142,10 +1130,8 @@ func (d *Driver) CleanupTerminalFailure(ctx context.Context, identity fastletapi
 	return d.deleteSandbox(ctx, identity.SandboxUID, true, &identity)
 }
 
-func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerminalRecord bool, expectedIdentity *fastletapi.SandboxIdentity) (resultErr error) {
+func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerminalRecord bool, expectedIdentity *fastletapi.SandboxIdentity) error {
 	ctx = observability.WithIdentity(ctx, observability.Identity{SandboxUID: sandboxID})
-	ctx, span := observability.Start(ctx, "fastlet.firecracker.delete")
-	defer func() { observability.End(span, resultErr) }()
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	manager := d.networkManager
@@ -1177,27 +1163,35 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 	if expectedIdentity != nil && !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *expectedIdentity) {
 		return fmt.Errorf("terminal cleanup identity for sandbox %s no longer matches the durable runtime", sandboxID)
 	}
-	if err := d.reconcileCaptureForDelete(ctx, state, directory); err != nil {
-		return err
+	err = d.reconcileCaptureForDelete(ctx, state, directory)
+	if err == nil {
+		// Retry aborted staging cleanup before releasing its source resources.
+		_, err = d.abortExitedRootfsCapture(ctx, state, directory)
 	}
-	// Retry aborted staging cleanup before releasing its source resources.
-	if _, err := d.abortExitedRootfsCapture(ctx, state, directory); err != nil {
-		return err
-	}
-	pid, err := d.terminalCleanupPID(ctx, state, runtimeCgroups)
 	if err != nil {
 		return err
 	}
-	d.killAndForget(sandboxID, pid)
+	killCtx, finishKill := startStage(ctx, "delete.kill_vm")
+	pid, err := d.terminalCleanupPID(killCtx, state, runtimeCgroups)
+	if err == nil {
+		d.killAndForget(sandboxID, pid)
+	}
+	finishKill(err)
+	if err != nil {
+		return err
+	}
 	if manager != nil && state.Config.Identity.SandboxUID != "" {
 		// Release is reached unconditionally: a slot stuck in Destroying by an
 		// earlier failed release must be retried here, and Release matches
 		// Destroying leftovers itself (the old Lookup-only-Bound guard made
 		// such slots unreachable until a Fastlet restart).
-		if err := manager.Release(ctx, d.networkOwner(&state.Config)); err != nil {
-			klog.ErrorS(err, "DeleteSandbox: network slot release failed; sandbox state retained for delete retry",
+		netCtx, finishNet := startStage(ctx, "delete.network_release")
+		netErr := manager.Release(netCtx, d.networkOwner(&state.Config))
+		finishNet(netErr)
+		if netErr != nil {
+			klog.ErrorS(netErr, "DeleteSandbox: network slot release failed; sandbox state retained for delete retry",
 				"sandboxID", sandboxID, "stateDirectory", directory)
-			return fmt.Errorf("release network slot of sandbox %s: %w", sandboxID, err)
+			return fmt.Errorf("release network slot of sandbox %s: %w", sandboxID, netErr)
 		}
 	}
 	d.mu.RLock()
@@ -1215,11 +1209,14 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 	d.releaseAgentSandbox(ctx, sandboxID, reference)
 	d.removeJailRoot(sandboxID)
 	d.ensureResidualProcessAbsent(ctx, sandboxID)
-	if err := removeRuntimeCgroup(runtimeCgroups, sandboxID); err != nil {
-		return err
+	if cgroupErr := removeRuntimeCgroup(runtimeCgroups, sandboxID); cgroupErr != nil {
+		return cgroupErr
 	}
-	if err := d.releaseOCI(ctx, sandboxID); err != nil {
-		return err
+	ociCtx, finishOCI := startStage(ctx, "delete.oci_release")
+	ociErr := d.releaseOCI(ociCtx, sandboxID)
+	finishOCI(ociErr)
+	if ociErr != nil {
+		return ociErr
 	}
 	if retainTerminalRecord {
 		state.PID = 0
@@ -1227,13 +1224,13 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 		if err := saveState(directory, state); err != nil {
 			return fmt.Errorf("persist reclaimed terminal sandbox %s: %w", sandboxID, err)
 		}
-		klog.InfoS("firecracker sandbox resources reclaimed; terminal identity retained", "sandboxID", sandboxID)
+		klog.FromContext(ctx).Info("firecracker sandbox resources reclaimed; terminal identity retained")
 		return nil
 	}
 	if removeErr := removeSandboxDir(directory); removeErr != nil {
 		klog.ErrorS(removeErr, "Failed to remove sandbox state directory", "sandboxID", sandboxID)
 	}
-	klog.InfoS("firecracker sandbox deleted", "sandboxID", sandboxID)
+	klog.FromContext(ctx).Info("firecracker sandbox deleted")
 	return nil
 }
 

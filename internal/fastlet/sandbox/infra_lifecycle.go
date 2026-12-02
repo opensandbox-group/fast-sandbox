@@ -236,11 +236,9 @@ func (m *SandboxManager) cancelDataPlaneReconcileLocked(metadata *SandboxMetadat
 // route publication attempt. A retryable failure is surfaced through the local
 // phase while the runtime remains ready.
 func (m *SandboxManager) reconcileDataPlaneOnce(ctx context.Context, metadata *SandboxMetadata) (ready bool, err error) {
-	// Recovery callers carry no request identity; the span must still name
-	// the Sandbox it converged.
+	// Recovery callers carry no request identity; logs must still name the
+	// Sandbox they converged.
 	ctx = observability.WithIdentity(ctx, runtimeIdentity(metadata.Config.Identity))
-	ctx, span := observability.Start(ctx, "fastlet.data_plane.reconcile")
-	defer func() { observability.End(span, err) }()
 	sandboxUID := metadata.Config.Identity.SandboxUID
 	m.mu.Lock()
 	if !m.runtimeWorkAllowedLocked(metadata) {
@@ -343,7 +341,7 @@ func (m *SandboxManager) publishDataPlaneRoute(ctx context.Context, metadata *Sa
 		klog.InfoS("sandbox data plane ready; route published", "sandboxID", sandboxUID)
 	}
 	m.mu.Unlock()
-	m.recordActionHook(metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
 	return true, nil
 }
 

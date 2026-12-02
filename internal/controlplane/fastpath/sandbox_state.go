@@ -17,6 +17,7 @@ import (
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
 )
 
 func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSandboxRequest) (*fastpathv2.PauseSandboxResponse, error) {
@@ -35,6 +36,9 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	if sandbox.DeletionTimestamp != nil {
 		return nil, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
+	})
 	// Pause is impossible once the runtime is terminal or tearing down
 	// (Stopping); every other state (including an in-flight create) simply
 	// waits for Ready in the Controller. An effective pause replayed here is
@@ -67,6 +71,9 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	if sandbox.DeletionTimestamp != nil {
 		return nil, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 	}
+	ctx = observability.WithIdentity(ctx, observability.Identity{
+		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
+	})
 	// The desired state is already Running (a resumed or never-paused
 	// Sandbox): idempotent success. This also covers a replay while the
 	// resume is still converging.

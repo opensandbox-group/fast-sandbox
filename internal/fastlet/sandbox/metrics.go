@@ -125,15 +125,13 @@ func observeRuntimeCreate(runtimeName string, started time.Time, err error) {
 	runtimeCreateLatency.WithLabelValues(runtimeName, metricValueUnknown, metricResult(err)).Observe(time.Since(started).Seconds())
 }
 
-func startFastletCreateStage(ctx context.Context, runtimeName, stage string) (context.Context, func(error)) {
+func observeFastletCreateStage(runtimeName, stage string) func(error) {
 	if runtimeName == "" {
 		runtimeName = metricValueUnknown
 	}
 	started := time.Now()
-	stageContext, span := observability.Start(ctx, "fastlet.create."+stage)
-	return stageContext, func(err error) {
+	return func(err error) {
 		fastletCreateStageLatency.WithLabelValues(runtimeName, stage, metricResult(err)).Observe(time.Since(started).Seconds())
-		observability.End(span, err)
 	}
 }
 

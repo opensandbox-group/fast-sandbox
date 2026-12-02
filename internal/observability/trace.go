@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"crypto/rand"
 	"net/http"
 
 	"go.opentelemetry.io/otel"
@@ -26,11 +27,37 @@ type identityContextKey struct{}
 
 type tracingSuppressedKey struct{}
 
-// WithoutTracing returns a context under which Start records nothing, so
-// periodic traffic such as the heartbeat produces no span itself and the work
-// it triggers does not reach the exporter either.
+// WithoutTracing returns a context under which Start records nothing locally
+// and outbound propagation emits a valid unsampled W3C traceparent
+// (trace-flags=00), so periodic traffic and background reconciles do not
+// trigger new root traces in downstream services using ParentBased sampling.
 func WithoutTracing(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() || sc.IsSampled() {
+		ctx = trace.ContextWithSpanContext(ctx, unsampledSpanContext())
+	}
 	return context.WithValue(ctx, tracingSuppressedKey{}, true)
+}
+
+func unsampledSpanContext() trace.SpanContext {
+	var traceID trace.TraceID
+	var spanID trace.SpanID
+	_, _ = rand.Read(traceID[:])
+	_, _ = rand.Read(spanID[:])
+	// Guarantee non-zero W3C IDs even if rand.Read ever returned all zeros.
+	if !traceID.IsValid() {
+		traceID[len(traceID)-1] = 1
+	}
+	if !spanID.IsValid() {
+		spanID[len(spanID)-1] = 1
+	}
+	return trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: traceID,
+		SpanID:  spanID,
+	})
 }
 
 // Identity contains high-cardinality lifecycle fences that belong in traces
@@ -64,8 +91,8 @@ func StartServer(ctx context.Context, name string, attributes ...attribute.KeyVa
 
 func start(ctx context.Context, name string, kind trace.SpanKind, attributes ...attribute.KeyValue) (context.Context, trace.Span) { //nolint:spancheck // start helpers return the span; callers end it via observability.End
 	if suppressed, _ := ctx.Value(tracingSuppressedKey{}).(bool); suppressed {
-		ctx, span := suppressedTracer.Start(ctx, name) //nolint:spancheck // no-op span: nothing to end
-		return ctx, span                               //nolint:spancheck // no-op span: nothing to end
+		_, span := suppressedTracer.Start(ctx, name) //nolint:spancheck // no-op span: nothing to end
+		return ctx, span                             //nolint:spancheck // keep unsampled SpanContext on ctx for outbound InjectHTTP
 	}
 	if identity, ok := ctx.Value(identityContextKey{}).(Identity); ok {
 		identityAttributes, _ := identityFields(identity)
@@ -129,6 +156,12 @@ func ExtractHTTP(ctx context.Context, header http.Header) context.Context {
 }
 
 func InjectHTTP(ctx context.Context, header http.Header) {
+	if suppressed, _ := ctx.Value(tracingSuppressedKey{}).(bool); suppressed {
+		sc := trace.SpanContextFromContext(ctx)
+		if !sc.IsValid() || sc.IsSampled() {
+			ctx = trace.ContextWithSpanContext(ctx, unsampledSpanContext())
+		}
+	}
 	wirePropagator.Inject(ctx, propagation.HeaderCarrier(header))
 }
 

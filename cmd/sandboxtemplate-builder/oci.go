@@ -126,9 +126,10 @@ func writeOCILayout(image v1.Image, workdir string) error {
 }
 
 // extractExecdWithPlainHTTP pulls the execd image and copies its runtime files
-// (/execd, /bootstrap.sh, /prepare.sh, /usr/local/bin/bwrap) into a local
-// directory for injection. Files are first collected in memory so symlinked
-// entries (e.g. bwrap -> execd) can be resolved across the layer.
+// (/execd, /bootstrap.sh, /prepare.sh, /usr/local/libexec/opensandbox-launcher,
+// /usr/local/bin/bwrap) into a local directory for injection. Files are first
+// collected in memory so symlinked entries (e.g. bwrap -> execd) can be
+// resolved across the layer.
 func extractExecdWithPlainHTTP(ctx context.Context, image, destination string, plainHTTP bool) error { //nolint:gocognit // single-pass tar walk; splitting would obscure symlink resolution
 	reference, err := parseOCIReference(image, plainHTTP)
 	if err != nil {
@@ -143,10 +144,11 @@ func extractExecdWithPlainHTTP(ctx context.Context, image, destination string, p
 		return err
 	}
 	want := map[string]string{
-		execdAssetName:        execdAssetName,
-		bootstrapScriptName:   bootstrapScriptName,
-		prepareScriptName:     prepareScriptName,
-		"usr/local/bin/bwrap": "bwrap",
+		execdAssetName:                           execdAssetName,
+		bootstrapScriptName:                      bootstrapScriptName,
+		prepareScriptName:                        prepareScriptName,
+		"usr/local/libexec/opensandbox-launcher": launcherAssetName,
+		"usr/local/bin/bwrap":                    "bwrap",
 	}
 	files := map[string][]byte{}
 	symlinks := map[string]string{}

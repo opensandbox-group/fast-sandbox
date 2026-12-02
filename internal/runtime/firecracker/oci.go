@@ -163,7 +163,7 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 		return "", "", "", fmt.Errorf("attach OCI template: %w: %s", err, output)
 	}
 	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
-		klog.InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
+		klog.V(2).InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
 	}
 	var state struct {
 		Rootfs struct {
@@ -207,9 +207,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 		return attachment, err
 	}
 	var err error
-	attachContext, finishAttach := startStage(ctx, "oci.attach")
-	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(attachContext, id, reference)
-	finishAttach(err)
+	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference)
 	if err != nil {
 		return attachment, err
 	}
@@ -218,16 +216,12 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	_, finishMetadata := startStage(ctx, "oci.metadata_read")
 	attachment.metadata, err = readPreparedOCIMetadata(d.ociRoot(), id)
-	finishMetadata(err)
 	if err != nil {
 		return attachment, err
 	}
 	metadata := attachment.metadata
-	selectContext, finishSelect := startStage(ctx, "oci.vmm_select")
-	attachment.vmm, err = d.preparedVMM(selectContext, id, metadata)
-	finishSelect(err)
+	attachment.vmm, err = d.preparedVMM(ctx, id, metadata)
 	if err != nil {
 		return attachment, err
 	}

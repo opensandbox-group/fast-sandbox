@@ -197,6 +197,7 @@ func (s *FastletServer) handleSnapshotCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	r = r.WithContext(withFastletRequestIdentity(r.Context(), req.Identity.Sandbox))
+	r = r.WithContext(observability.WithIdentity(r.Context(), observability.Identity{RequestID: req.RequestID}))
 	response, err := s.sandboxManager.CreateSnapshot(r.Context(), &req)
 	writeResponse(w, response, err)
 }

@@ -84,7 +84,7 @@ func (m *SandboxManager) parkForImageDelivery(ctx context.Context, req *fastleta
 	if placeholder.Phase == sandboxStateTerminating {
 		delete(m.createDeletePending, sandboxUID)
 		admission := m.admissionStatusLocked()
-		go m.asyncDelete(sandboxUID, placeholder)
+		go m.asyncDelete(ctx, sandboxUID, placeholder)
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while image delivery was starting", false), admission)
 	}
@@ -152,7 +152,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		}
 		m.mu.Unlock()
 		if terminating {
-			go m.asyncDelete(uid, metadata)
+			go m.asyncDelete(ctx, uid, metadata)
 		}
 	}()
 
@@ -223,7 +223,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		if commitFailure != nil {
 			return
 		}
-		m.recordRuntimeReadyAndDispatchHooks(result, req, dataPlaneReady)
+		m.recordRuntimeReadyAndDispatchHooks(observability.DetachRequest(ctx), result, req, dataPlaneReady)
 		// The Create request returned when it parked the Sandbox, so the
 		// convergence after the boot is not part of its trace.
 		m.continueDataPlaneCreation(observability.DetachRequest(ctx), result, started, dataPlaneReady)
