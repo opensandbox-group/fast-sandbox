@@ -29,6 +29,11 @@ const (
 	bootstrapScriptName = "bootstrap.sh"
 	// prepareScriptName is the runtime prepare script beside execd.
 	prepareScriptName = "prepare.sh"
+	// launcherAssetName is the process-hardening launcher carried by the
+	// execd image; execd only trusts it at /opt/opensandbox/opensandbox-launcher
+	// (its $PATH fallback is a developer-build convenience), so templates
+	// must stage it there for the hardening floor to stay active.
+	launcherAssetName = "opensandbox-launcher"
 )
 
 // stageManifest assembles manifest.json (content-addressed, design schema)

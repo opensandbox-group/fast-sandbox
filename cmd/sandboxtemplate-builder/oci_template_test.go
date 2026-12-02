@@ -215,7 +215,7 @@ fi
 			require.NoError(t, err)
 			require.Contains(t, string(raw), "export SOURCE_ARCH='amd64'")
 			require.Contains(t, string(raw), "export OVERRIDE='from-spec'")
-			for _, asset := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "bwrap"} {
+			for _, asset := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
 				raw, err = os.ReadFile(filepath.Join(value("--inject-dir"), "opt/opensandbox", asset))
 				require.NoError(t, err)
 				require.Equal(t, "test-runtime", string(raw))
@@ -334,7 +334,7 @@ func ociTestExecd(t *testing.T) v1.Image {
 	t.Helper()
 	var buf bytes.Buffer
 	writer := tar.NewWriter(&buf)
-	for _, file := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "usr/local/bin/bwrap"} {
+	for _, file := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "usr/local/libexec/opensandbox-launcher", "usr/local/bin/bwrap"} {
 		require.NoError(t, writer.WriteHeader(&tar.Header{Name: file, Mode: 0755, Size: int64(len("test-runtime"))}))
 		_, err := writer.Write([]byte("test-runtime"))
 		require.NoError(t, err)
