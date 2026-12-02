@@ -172,17 +172,21 @@ func (d *Driver) prewarmOCI(ctx context.Context, image string) error {
 	cmd := exec.CommandContext(ctx, "fsb-vm", append(invocation.args, "prewarm")...)
 	cmd.Stdin = bytes.NewReader(invocation.input)
 	output, err := cmd.CombinedOutput()
+	return ociPrewarmError(ctx, err, output, invocation.credential)
+}
+
+func ociPrewarmError(ctx context.Context, err error, output []byte, credential registryconfig.Credential) error {
+	if err == nil {
+		return nil
+	}
 	if cause := ctx.Err(); cause != nil {
-		return fmt.Errorf("prewarm OCI template: %w", cause)
+		err = cause
 	}
-	if err != nil {
-		detail := redactOCIRegistryCredential(strings.TrimSpace(string(output)), invocation.credential)
-		if detail != "" {
-			return fmt.Errorf("prewarm OCI template: %w: %s", err, detail)
-		}
-		return fmt.Errorf("prewarm OCI template: %w", err)
+	detail := redactOCIRegistryCredential(strings.TrimSpace(string(output)), credential)
+	if detail != "" {
+		return fmt.Errorf("prewarm OCI template: %w: %s", err, detail)
 	}
-	return nil
+	return fmt.Errorf("prewarm OCI template: %w", err)
 }
 
 func redactOCIRegistryCredential(message string, credential registryconfig.Credential) string {

@@ -260,8 +260,9 @@ type SandboxPoolSpec struct {
 
 	// WarmImages are prepared asynchronously without delaying Fastlet readiness.
 	// Warm images pulled into the runtime image cache are protected from ordinary
-	// cache GC. Firecracker OCI template metadata can be evicted by the node's
-	// metadata LRU.
+	// cache GC. For Firecracker OCI templates, prewarming is optional for
+	// Create and prepares only template metadata. The node's metadata LRU can
+	// evict this metadata.
 	// +kubebuilder:validation:MaxItems=128
 	WarmImages []string `json:"warmImages,omitempty"`
 

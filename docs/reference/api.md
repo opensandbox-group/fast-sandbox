@@ -165,7 +165,7 @@ spec:
 Runtime names are `container`, `gvisor`, `kata-qemu`, `kata-clh`, `kata-fc`,
 `kata-dragonball`, and `firecracker`.
 
-For Firecracker OCI references, `status.warmImages[].cachedFastlets` counts Fastlets whose latest preparation verified and cached the required template metadata. A digest can reuse metadata within the same repository, transport, and credential scope. Tags require remote resolution. OCI prewarming requires a matching Fastlet and node `fsb-vm` toolkit with `prewarm` support. See [OverlayBD OCI sandboxes](../guides/overlaybd-oci-sandboxes.md#usage-notes).
+For Firecracker OCI references, prewarming is optional for Create. `status.warmImages[].cachedFastlets` counts Fastlets whose latest preparation verified and cached the required template metadata. A digest can reuse metadata within the same repository, transport, and credential scope. Tags require remote resolution. OCI prewarming requires a matching Fastlet and node `fsb-vm` toolkit with `prewarm` support. See [OverlayBD OCI sandboxes](../guides/overlaybd-oci-sandboxes.md#usage-notes).
 
 Existing mode-less Pools keep the flat `cpu` and `memory` representation as
 LegacySlot. ResourceAware Pools retain those fields as default limits and add

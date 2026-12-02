@@ -114,6 +114,19 @@ exit 7`)
 	})
 }
 
+func TestOCIPrewarmResultWhenContextIsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	credential := registryconfig.Credential{Password: "pool-secret"}
+	output := []byte("read manifest using pool-secret")
+
+	require.NoError(t, ociPrewarmError(ctx, nil, output, credential))
+	err := ociPrewarmError(ctx, fmt.Errorf("signal: killed"), output, credential)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "read manifest using [redacted]")
+	require.NotContains(t, err.Error(), credential.Password)
+}
+
 func installPrewarmCLI(t *testing.T, action string) string {
 	t.Helper()
 	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
