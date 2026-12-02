@@ -71,7 +71,12 @@ func resolveKernelInDirs(name string, dirs []string) (string, error) {
 				continue
 			}
 			if resolved, err := filepath.EvalSymlinks(path); err == nil {
-				return resolved, nil
+				path = resolved
+			}
+			if dir == legacyKernelDir && len(dirs) > 1 && dirs[0] != legacyKernelDir {
+				// FIXME(2.x): remove embedded legacyKernelDir fallback once all
+				// nodes distribute kernels via firecracker-runtime.
+				klog.Warningf("kernel %q not found in %s; falling back to legacy embedded path %s (FIXME(2.x): will fail in 2.x)", name, dirs[0], path)
 			}
 			return path, nil
 		}

@@ -260,7 +260,7 @@ spec:
 | Field | Required | Default | Meaning |
 | --- | ---: | --- | --- |
 | `image` | Yes | — | OCI image reference to convert; becomes the byte-identical consumer-side addressing key |
-| `kernel` | Yes | — | Guest kernel embedded in the builder image (build-time asset, not a node runtime asset) |
+| `kernel` | Yes | — | Guest kernel name or version (e.g. `vmlinux.bin` or `6.18.36`) resolved from the shared node `firecracker.kernelPath` directory distributed by `firecracker-runtime` (`KERNEL_VERSION`/`KERNEL_URL` build args; legacy `/usr/local/share/firecracker` fallback retained in 1.x) |
 | `machine.vcpu` | Yes | `"1"` | Snapshot VM vCPUs (resource quantity) |
 | `machine.memory` | Yes | `"2Gi"` | Snapshot VM memory (resource quantity); restore requires ≥ this |
 | `entrypoint` | No | `["tail","-f","/dev/null"]` | Guest business command as an argv list |

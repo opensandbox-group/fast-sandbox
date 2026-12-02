@@ -65,6 +65,12 @@ RUN CGO_ENABLED=0 go build -o /out/sandboxtemplate-builder ./cmd/sandboxtemplate
 FROM ubuntu:22.04
 
 ARG OCI2ROOTFS_REV
+# FIXME(2.x): remove the embedded fallback kernel once all nodes run a
+# firecracker-runtime release that distributes kernels into
+# /opt/fast-sandbox/firecracker/kernels. Kept in 1.x so rolling upgrades of
+# controller/builder can land on older KVM nodes without failing builds.
+ARG KERNEL_VERSION=6.18.36
+ARG KERNEL_URL=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260729-c69d0c0490e6-0/x86_64/vmlinux-6.18.36
 
 ENV OCI2ROOTFS_REV=${OCI2ROOTFS_REV}
 
@@ -103,7 +109,14 @@ ENV FAST_SANDBOX_OCI_ENABLED=auto
 ENV FAST_SANDBOX_VMM_DIR=/opt/fast-sandbox/firecracker
 ENV FAST_SANDBOX_KERNEL_DIR=/opt/fast-sandbox/firecracker/kernels
 
-RUN ln -s /usr/local/bin/sandboxtemplate-builder /usr/local/bin/sandbox-snapshot-stage
+# 1.x migration fallback kernel (preferred path is host-mounted
+# /opt/fast-sandbox/firecracker/kernels distributed by firecracker-runtime).
+# FIXME(2.x): remove this embedded kernel download in 2.x.
+RUN mkdir -p /usr/local/share/firecracker \
+    && curl -fsSL --retry 5 "${KERNEL_URL}" -o "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" \
+    && chmod 0644 "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" \
+    && ln -s "vmlinux-${KERNEL_VERSION}" /usr/local/share/firecracker/vmlinux.bin \
+    && ln -s /usr/local/bin/sandboxtemplate-builder /usr/local/bin/sandbox-snapshot-stage
 
 WORKDIR /build
 ENTRYPOINT ["/usr/local/bin/oci-entrypoint", "/usr/local/bin/sandboxtemplate-builder"]
