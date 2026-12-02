@@ -99,11 +99,7 @@ by `sha256(image)` verbatim, and both sides reject empty references.
 
 ### `spec.kernel`
 
-Required. The guest kernel name embedded in the builder image
-(`/usr/local/share/firecracker/<name>`, default `vmlinux.bin`; the
-`KERNEL_NAME`/`KERNEL_URL` build args pin it). The kernel is a **build-time
-asset**: nodes never preinstall it, restore does not boot a kernel. Its digest
-is recorded in the manifest for compatibility matching.
+Required. The guest kernel name or version (default `vmlinux.bin`, or a versioned name such as `6.18.36` / `vmlinux-6.18.36`) resolved from the shared node kernel directory configured by `firecracker.kernelPath` (default `/opt/fast-sandbox/firecracker/kernels`, populated by `firecracker-runtime` from its `KERNEL_VERSION`/`KERNEL_URL` build args; legacy `/usr/local/share/firecracker` remains supported as a fallback). Full snapshots bake the booted kernel into memory, whereas rootfs-only snapshots cold-boot from the same node kernel directory. Its version and digest are recorded in the manifest for compatibility matching.
 
 ### `spec.machine`
 

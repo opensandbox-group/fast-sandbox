@@ -21,7 +21,8 @@
 #   - Linux x86_64 with /dev/kvm (root; the script re-invokes itself with sudo)
 #   - docker (default mode only: image prep + builder container),
 #   - --local mode instead needs on the host: go, oci2rootfs, firecracker
-#     (v1.16.x), the guest kernel at /usr/local/share/firecracker/vmlinux.bin,
+#     (v1.16.x), the guest kernel under /opt/fast-sandbox/firecracker/kernels
+#     (or legacy /usr/local/share/firecracker/vmlinux.bin),
 #     e2fsprogs, jq (manifest display/assertions)
 #
 # Usage:
