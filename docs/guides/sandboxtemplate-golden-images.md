@@ -44,8 +44,9 @@ SandboxTemplate CR (spec)
 | Pod security | The template's namespace must permit **privileged** Pods (e.g. PodSecurityAdmission `allow` privileged), so the builder can mount `/dev/kvm` and `/dev/net/tun` |
 | Controller | The SandboxTemplate reconciler must be running (it drives the build Pod and status) |
 
-The builder image is `build/Dockerfile.sandboxtemplate-builder` (oci2rootfs,
-firecracker v1.16.1, embedded guest kernel, OverlayBD toolchain, aws CLI v2).
+| Runtime kernels | `firecracker-runtime` DaemonSet running on KVM nodes so guest kernels are populated into `firecracker.kernelPath` (default `/opt/fast-sandbox/firecracker/kernels`) |
+
+The builder image is `build/Dockerfile.sandboxtemplate-builder` (oci2rootfs, firecracker v1.16.1, OverlayBD toolchain, aws CLI v2). Guest kernels are bundled in `build/Dockerfile.firecracker-runtime` (`KERNEL_VERSION`/`KERNEL_URL` build args) and distributed by `firecracker-runtime` into the shared node kernel directory mounted by both builder Pods and Fastlets.
 
 Build it with `make images COMPONENT=sandboxtemplate-builder`. Builder and runtime-agent copy OCI tools from the same artifact image; set `OCI_TOOLS_IMAGE` to the same published digest for both. See [OCI image builds](overlaybd-oci-sandboxes.md#1-prepare-the-pool) for the commands.
 
