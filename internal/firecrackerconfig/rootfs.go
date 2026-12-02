@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"fast-sandbox/internal/artifacts"
@@ -74,6 +75,63 @@ func ResolveKernel(kernelDir, kernelVersion, override string) (string, error) {
 		return "", fmt.Errorf("kernel %s is not a regular file", path)
 	}
 	return path, nil
+}
+
+// ResolveKernelWithFallback resolves kernelVersion across ordered kernelDirs.
+// When an explicit override is set it is used strictly. Otherwise exact version
+// matches are tried across all dirs first.
+//
+// FIXME(2.x): remove the fallback to a default node kernel and fail when the
+// manifest's kernel.version is not installed on the node.
+func ResolveKernelWithFallback(kernelDirs []string, kernelVersion, override string) (path string, fellBack bool, err error) {
+	if override != "" {
+		path, err = ResolveKernel("", kernelVersion, override)
+		return path, false, err
+	}
+	if kernelVersion == "" || filepath.Base(kernelVersion) != kernelVersion || kernelVersion == "." || kernelVersion == ".." || strings.ContainsAny(kernelVersion, "\x00\\/") {
+		return "", false, fmt.Errorf("invalid kernel.version %q", kernelVersion)
+	}
+	name := "vmlinux-" + kernelVersion
+	if kernelVersion == "vmlinux.bin" {
+		name = kernelVersion
+	}
+	for _, dir := range kernelDirs {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		if info, statErr := os.Stat(candidate); statErr == nil && info.Mode().IsRegular() {
+			return candidate, false, nil
+		}
+	}
+	// FIXME(2.x): refuse mismatched kernel recovery instead of falling back.
+	for _, dir := range kernelDirs {
+		if dir == "" {
+			continue
+		}
+		if fallback, ok := findFallbackKernel(dir); ok {
+			return fallback, true, nil
+		}
+	}
+	return "", false, fmt.Errorf("kernel %q not found in %v", kernelVersion, kernelDirs)
+}
+
+func findFallbackKernel(dir string) (string, bool) {
+	defaultPath := filepath.Join(dir, "vmlinux.bin")
+	if info, err := os.Stat(defaultPath); err == nil && info.Mode().IsRegular() {
+		return defaultPath, true
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "vmlinux-*"))
+	if err != nil || len(matches) == 0 {
+		return "", false
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	for _, match := range matches {
+		if info, statErr := os.Stat(match); statErr == nil && info.Mode().IsRegular() {
+			return match, true
+		}
+	}
+	return "", false
 }
 
 // PinKernel copies the boot input into a private inode before the VMM opens it.

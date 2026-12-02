@@ -18,17 +18,57 @@ import (
 	"fast-sandbox/internal/firecrackerconfig"
 )
 
-// resolveKernel maps the spec kernel name to the embedded file in the
-// builder image.
+// resolveKernel locates spec.kernel in the shared host kernel directory
+// populated by firecracker-runtime, falling back to the legacy embedded
+// builder path for backward compatibility. Symlinks (e.g. vmlinux.bin ->
+// vmlinux-6.18.36) are resolved so manifest.json records the real version.
 func resolveKernel(name string) (string, error) {
+	return resolveKernelInDirs(name, kernelSearchDirs())
+}
+
+func kernelSearchDirs() []string {
+	primary := strings.TrimSpace(os.Getenv(kernelDirEnv))
+	if primary == "" {
+		primary = defaultKernelDir
+	}
+	dirs := []string{primary}
+	if primary != legacyKernelDir {
+		dirs = append(dirs, legacyKernelDir)
+	}
+	return dirs
+}
+
+func resolveKernelInDirs(name string, dirs []string) (string, error) {
 	if name == "" {
 		return "", errors.New("spec.kernel is required")
 	}
-	path := filepath.Join(kernelDir, filepath.Base(name))
-	if _, err := os.Stat(path); err != nil {
-		return "", fmt.Errorf("kernel %s not embedded in the builder image: %w", path, err)
+	base := filepath.Base(name)
+	if base == "." || base == ".." || base != name || strings.ContainsAny(name, "\x00\\/") {
+		return "", fmt.Errorf("invalid spec.kernel %q", name)
 	}
-	return path, nil
+	candidates := []string{base}
+	if base != "vmlinux.bin" && !strings.HasPrefix(base, "vmlinux-") {
+		candidates = append(candidates, "vmlinux-"+base)
+	}
+	var tried []string
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		for _, candidate := range candidates {
+			path := filepath.Join(dir, candidate)
+			tried = append(tried, path)
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if resolved, err := filepath.EvalSymlinks(path); err == nil {
+				return resolved, nil
+			}
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("kernel %q not found (checked %s)", name, strings.Join(tried, ", "))
 }
 
 // ensureLoopDevices creates the loop device nodes the rootfs loop mount

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"k8s.io/klog/v2"
+
 	"fast-sandbox/internal/artifacts"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/firecrackerconfig"
@@ -89,8 +91,44 @@ func checkRootfsBootCompatibility(m artifacts.VMManifest, version string) error 
 	}
 	return nil
 }
+
+const (
+	defaultSharedKernelDir = "/opt/fast-sandbox/firecracker/kernels"
+	legacyKernelDir        = "/usr/local/share/firecracker"
+)
+
+func (d *Driver) rootfsKernelDirs() []string {
+	var dirs []string
+	appendUnique := func(dir string) {
+		if dir == "" {
+			return
+		}
+		for _, existing := range dirs {
+			if existing == dir {
+				return
+			}
+		}
+		dirs = append(dirs, dir)
+	}
+	if d.config.VMMDir != "" {
+		appendUnique(filepath.Join(d.config.VMMDir, "kernels"))
+	}
+	appendUnique(defaultSharedKernelDir)
+	appendUnique(legacyKernelDir)
+	return dirs
+}
+
 func (d *Driver) rootfsKernel(m artifacts.VMManifest) (string, error) {
-	return firecrackerconfig.ResolveKernel("/usr/local/share/firecracker", m.Kernel.Version, d.config.KernelPath)
+	path, fellBack, err := firecrackerconfig.ResolveKernelWithFallback(d.rootfsKernelDirs(), m.Kernel.Version, d.config.KernelPath)
+	if err != nil {
+		return "", err
+	}
+	if fellBack {
+		// FIXME(2.x): return ErrIncompatibleArtifact and refuse recovery when
+		// the manifest's kernel.version is not present on the node.
+		klog.Warningf("rootfs-only snapshot kernel version %q not found on node; falling back to %s (FIXME(2.x): will fail in 2.x)", m.Kernel.Version, path)
+	}
+	return path, nil
 }
 func (d *Driver) prepareRootfsBootInstance(id, directory, rootfs, kernel, driveName string) (devicePath, jailPath, socketPath string, resultErr error) {
 	if d.config.JailerPath == "" {

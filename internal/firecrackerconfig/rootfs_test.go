@@ -78,6 +78,47 @@ func TestResolveKernelRejectsMetadataTraversal(t *testing.T) {
 	}
 }
 
+func TestResolveKernelWithFallback(t *testing.T) {
+	shared := t.TempDir()
+	legacy := t.TempDir()
+
+	sharedDefault := filepath.Join(shared, "vmlinux-6.18.36")
+	require.NoError(t, os.WriteFile(sharedDefault, []byte("6.18.36"), 0o644))
+	require.NoError(t, os.Symlink("vmlinux-6.18.36", filepath.Join(shared, "vmlinux.bin")))
+	legacyOld := filepath.Join(legacy, "vmlinux-6.1.176")
+	require.NoError(t, os.WriteFile(legacyOld, []byte("6.1.176"), 0o644))
+
+	// Exact match in primary dir.
+	got, fellBack, err := ResolveKernelWithFallback([]string{shared, legacy}, "6.18.36", "")
+	require.NoError(t, err)
+	require.False(t, fellBack)
+	require.Equal(t, sharedDefault, got)
+
+	// Exact match in secondary legacy dir wins over fallback in primary dir.
+	got, fellBack, err = ResolveKernelWithFallback([]string{shared, legacy}, "6.1.176", "")
+	require.NoError(t, err)
+	require.False(t, fellBack)
+	require.Equal(t, legacyOld, got)
+
+	// Missing version falls back to default vmlinux.bin in primary dir.
+	got, fellBack, err = ResolveKernelWithFallback([]string{shared, legacy}, "5.10.0", "")
+	require.NoError(t, err)
+	require.True(t, fellBack)
+	require.Equal(t, filepath.Join(shared, "vmlinux.bin"), got)
+
+	// Invalid/traversal kernel version never falls back.
+	_, _, err = ResolveKernelWithFallback([]string{shared, legacy}, "../other", "")
+	require.Error(t, err)
+
+	// Explicit override is used strictly without fallback.
+	override := filepath.Join(t.TempDir(), "custom-vmlinux")
+	require.NoError(t, os.WriteFile(override, []byte("custom"), 0o644))
+	got, fellBack, err = ResolveKernelWithFallback([]string{shared, legacy}, "5.10.0", override)
+	require.NoError(t, err)
+	require.False(t, fellBack)
+	require.Equal(t, override, got)
+}
+
 func TestPinKernelBindsLoadedBytesAndDoesNotOverwrite(t *testing.T) {
 	dir := t.TempDir()
 	source, target := filepath.Join(dir, "installed"), filepath.Join(dir, "boot")

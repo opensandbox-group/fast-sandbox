@@ -76,6 +76,10 @@ const (
 	sandboxTemplateGenerationLabel   = "sandbox.fast.io/generation"
 	sandboxTemplateManifestRefAnnot  = "sandbox.fast.io/manifest-ref"
 	sandboxTemplateArtifactDigestAnn = "sandbox.fast.io/artifact-digest"
+	// sandboxTemplateKernelsHostPath is the node directory populated by
+	// firecracker-runtime with canonical guest kernels shared between builder
+	// pods and fastlets.
+	sandboxTemplateKernelsHostPath = "/opt/fast-sandbox/firecracker/kernels"
 	// sandboxTemplateKVMNodeLabel selects nodes that expose /dev/kvm and
 	// /dev/net/tun; the build Pod is pinned to them via nodeSelector.
 	sandboxTemplateKVMNodeLabel = "sandbox.fast.io/kvm"
@@ -587,29 +591,7 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	// stays in the template's namespace and the builder reads the files. The
 	// platform endpoint (when configured) wins over the mounted secret's
 	// endpoint, so the build targets the store the node agents pull from.
-	volumeMounts := []corev1.VolumeMount{
-		{Name: "workspace", MountPath: sandboxTemplateBuildDir},
-		{Name: "kvm", MountPath: "/dev/kvm"},
-		{Name: "net-tun", MountPath: "/dev/net/tun"},
-	}
-	volumes := []corev1.Volume{
-		{
-			Name:         "workspace",
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-		},
-		{
-			Name: "kvm",
-			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
-				Path: "/dev/kvm", Type: ptr(corev1.HostPathCharDev),
-			}},
-		},
-		{
-			Name: "net-tun",
-			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
-				Path: "/dev/net/tun", Type: ptr(corev1.HostPathCharDev),
-			}},
-		},
-	}
+	volumeMounts, volumes := builderBaseVolumes()
 	volumeMounts = append(volumeMounts, componentLogVolumeMounts()...)
 	volumes = append(volumes, componentLogVolumes()...)
 	if strings.HasPrefix(output.Publish, "oci://") {
@@ -765,6 +747,40 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		return err
 	}
 	return nil
+}
+
+func builderBaseVolumes() ([]corev1.VolumeMount, []corev1.Volume) {
+	mounts := []corev1.VolumeMount{
+		{Name: "workspace", MountPath: sandboxTemplateBuildDir},
+		{Name: "kvm", MountPath: "/dev/kvm"},
+		{Name: "net-tun", MountPath: "/dev/net/tun"},
+		{Name: "firecracker-kernels", MountPath: sandboxTemplateKernelsHostPath, ReadOnly: true},
+	}
+	vols := []corev1.Volume{
+		{
+			Name:         "workspace",
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		},
+		{
+			Name: "kvm",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: "/dev/kvm", Type: ptr(corev1.HostPathCharDev),
+			}},
+		},
+		{
+			Name: "net-tun",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: "/dev/net/tun", Type: ptr(corev1.HostPathCharDev),
+			}},
+		},
+		{
+			Name: "firecracker-kernels",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: sandboxTemplateKernelsHostPath, Type: ptr(corev1.HostPathDirectoryOrCreate),
+			}},
+		},
+	}
+	return mounts, vols
 }
 
 // ensureBuilderRBAC converges the builder ServiceAccount, Role and

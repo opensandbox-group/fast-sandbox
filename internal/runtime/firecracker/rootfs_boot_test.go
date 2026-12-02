@@ -131,3 +131,25 @@ func TestNativeRootfsBootImportsTemplateCarry(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(cache, vmstateSnapshotName))
 	require.NoFileExists(t, filepath.Join(cache, memorySnapshotName))
 }
+
+func TestDriverRootfsKernelUsesVMMDirKernelsAndFallsBack(t *testing.T) {
+	vmmDir := t.TempDir()
+	kernelsDir := filepath.Join(vmmDir, "kernels")
+	require.NoError(t, os.MkdirAll(kernelsDir, 0o755))
+	kernelPath := filepath.Join(kernelsDir, "vmlinux-6.18.36")
+	require.NoError(t, os.WriteFile(kernelPath, []byte("vmlinux-6.18.36"), 0o644))
+	require.NoError(t, os.Symlink("vmlinux-6.18.36", filepath.Join(kernelsDir, "vmlinux.bin")))
+
+	driver := &Driver{}
+	driver.config.VMMDir = vmmDir
+
+	exact := artifacts.VMManifest{Kernel: artifacts.VMKernel{Version: "6.18.36"}}
+	got, err := driver.rootfsKernel(exact)
+	require.NoError(t, err)
+	require.Equal(t, kernelPath, got)
+
+	missing := artifacts.VMManifest{Kernel: artifacts.VMKernel{Version: "6.1.176"}}
+	got, err = driver.rootfsKernel(missing)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(kernelsDir, "vmlinux.bin"), got)
+}
