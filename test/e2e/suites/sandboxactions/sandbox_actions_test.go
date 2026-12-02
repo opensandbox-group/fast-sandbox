@@ -9,12 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/e2e-framework/klient/conf"
@@ -147,6 +151,87 @@ func TestSandboxActionsBindingHooksRecoveryAndDelete(t *testing.T) {
 	testSuite.Env().Test(t, feature)
 }
 
+func TestSandboxExecActionFailureReleasesSlot(t *testing.T) {
+	suiteenv.RequireBasic(t)
+	feature := features.New("sandbox-exec-action-failure").
+		WithLabel("suite", "sandboxactions").WithLabel("tier", "smoke").
+		Assess("READY Create reports a failed exec Action and recycles the Fastlet slot", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+			k8sClient := testSuite.MustKubeClient(t)
+			fixture := fixtures.New(k8sClient, fixtures.WithPollInterval(250*time.Millisecond))
+			namespace := testSuite.AllocateNamespace("exec-failure")
+			require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
+			defer suiteenv.DeleteNamespace(ctx, t, k8sClient, namespace)
+
+			pool := actionPool(namespace)
+			pool.Spec.MaxSandboxesPerPod = 1
+			pool.Spec.FastletTemplate.Spec.Containers = pool.Spec.FastletTemplate.Spec.Containers[:1]
+			pool.Spec.ActionHandlers = []apiv1alpha2.ActionHandler{{
+				Name: "fail-init", Hooks: []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookDataPlaneReady},
+				Exec: &apiv1alpha2.ExecActionHandler{Command: []string{"/usr/bin/false"}, TimeoutSeconds: 3, MaxRetries: 1},
+			}}
+			_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
+			require.NoError(t, err)
+			poolKey := types.NamespacedName{Namespace: namespace, Name: pool.Name}
+			poolCtx, cancelPool := context.WithTimeout(ctx, 90*time.Second)
+			defer cancelPool()
+			_, err = fixture.WaitForReadyFastletPods(poolCtx, poolKey, 1)
+			require.NoError(t, err)
+			_, err = fixture.WaitForPoolCondition(poolCtx, poolKey, apiv1alpha2.PoolConditionRuntimeReady, metav1.ConditionTrue)
+			require.NoError(t, err)
+			var pods corev1.PodList
+			require.NoError(t, k8sClient.List(ctx, &pods, ctrlclient.InNamespace(namespace),
+				ctrlclient.MatchingLabels{"fast-sandbox.io/pool": pool.Name}))
+			require.Len(t, pods.Items, 1)
+			initialPodUID := pods.Items[0].UID
+
+			client := newFastPathClient(t, ctx)
+			const failedID = "exec-action-fails"
+			request := &fastpathv2.CreateSandboxRequest{
+				RequestId: failedID, Namespace: namespace, PoolRef: pool.Name,
+				Image: "docker.io/library/alpine:latest", Command: []string{"/bin/sleep", "3600"},
+				Completion:     fastpathv2.CreateCompletion_CREATE_COMPLETION_READY,
+				ActionBindings: []*fastpathv2.ActionBinding{{Handler: "fail-init", Input: "{}"}},
+			}
+			requestCtx, cancelRequest := context.WithTimeout(ctx, 45*time.Second)
+			defer cancelRequest()
+			_, err = client.CreateSandbox(requestCtx, request)
+			require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+			require.Contains(t, status.Convert(err).Message(), "Sandbox Action failed")
+
+			// The RPC can report the Action failure before Fastlet finishes teardown.
+			cleanupCtx, cancelCleanup := context.WithTimeout(ctx, 60*time.Second)
+			defer cancelCleanup()
+			require.NoError(t, fixture.WaitForSandboxDeleted(cleanupCtx, types.NamespacedName{Namespace: namespace, Name: failedID}))
+
+			request.RequestId = "slot-reused"
+			request.ActionBindings = nil
+			var replacement *fastpathv2.CreateSandboxResponse
+			err = wait.PollUntilContextTimeout(cleanupCtx, 250*time.Millisecond, 45*time.Second, true, func(ctx context.Context) (bool, error) {
+				response, err := client.CreateSandbox(ctx, request)
+				switch status.Code(err) {
+				case codes.ResourceExhausted, codes.Unavailable:
+					return false, nil
+				case codes.OK:
+					replacement = response
+					return true, nil
+				default:
+					return false, err
+				}
+			})
+			require.NoError(t, err, "a new Sandbox should fit in the reclaimed slot")
+			require.Equal(t, fastpathv2.CreateCompletion_CREATE_COMPLETION_READY, replacement.GetCompletion())
+			require.True(t, replacement.GetSandbox().GetReady())
+			key := types.NamespacedName{Namespace: namespace, Name: request.GetRequestId()}
+			placed, err := fixture.WaitForSandbox(cleanupCtx, key, func(sandbox *apiv1alpha2.Sandbox) bool {
+				return sandbox.Status.Placement.FastletPodUID != ""
+			})
+			require.NoError(t, err)
+			require.Equal(t, initialPodUID, placed.Status.Placement.FastletPodUID)
+			return ctx
+		}).Feature()
+	testSuite.Env().Test(t, feature)
+}
+
 func assertRemoveTimeoutDoesNotBlockDeletion(t *testing.T, ctx context.Context, fixture *fixtures.FixtureClient, k8sClient ctrlclient.Client, namespace, poolName string) {
 	t.Helper()
 	sandbox := &apiv1alpha2.Sandbox{
@@ -181,21 +266,27 @@ func assertRemoveTimeoutDoesNotBlockDeletion(t *testing.T, ctx context.Context, 
 	assertRemoveDelayDuration(t, logs, string(ready.UID), 4*time.Second, 7*time.Second)
 }
 
-func assertFastPathReadyCreate(t *testing.T, ctx context.Context, fixture *fixtures.FixtureClient, namespace, poolName string) {
+func newFastPathClient(t *testing.T, ctx context.Context) fastpathv2.FastPathServiceClient {
 	t.Helper()
 	endpoint, forward, err := e2eenv.StartControllerPortForward(ctx, testSuite.ControllerNamespace())
 	if err != nil {
 		t.Fatalf("start FastPath port-forward: %v", err)
 	}
-	defer forward.Cleanup()
+	t.Cleanup(func() { _ = forward.Cleanup() })
 	dialCtx, cancelDial := context.WithTimeout(ctx, 20*time.Second)
 	defer cancelDial()
 	connection, err := grpc.DialContext(dialCtx, endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
 	if err != nil {
 		t.Fatalf("dial FastPath: %v", err)
 	}
-	defer connection.Close()
-	client := fastpathv2.NewFastPathServiceClient(connection)
+	t.Cleanup(func() { _ = connection.Close() })
+	return fastpathv2.NewFastPathServiceClient(connection)
+
+}
+
+func assertFastPathReadyCreate(t *testing.T, ctx context.Context, fixture *fixtures.FixtureClient, namespace, poolName string) {
+	t.Helper()
+	client := newFastPathClient(t, ctx)
 
 	requestCtx, cancelRequest := context.WithTimeout(ctx, 90*time.Second)
 	defer cancelRequest()
