@@ -211,16 +211,16 @@ func (d *GuestVMNetNSDriver) ApplyGuest(ctx context.Context, slot *Slot, guestIP
 		// address is deliberately NOT assigned to the tap: a local address
 		// would shadow the guest (the netns kernel would answer for the guest
 		// IP itself and refuse TCP with no listener).
-		routeCtx, finishRoute := startGuestApplyStage(ctx, "route_replace")
-		_, err = d.runner.Run(routeCtx, d.ipCommand, "-n", slot.NetNSName, "route", "replace", guestIP+"/32", netDevFlag, guestVMDefaultTapName)
+		finishRoute := observeGuestApplyStage("route_replace")
+		_, err = d.runner.Run(ctx, d.ipCommand, "-n", slot.NetNSName, "route", "replace", guestIP+"/32", netDevFlag, guestVMDefaultTapName)
 		finishRoute(err)
 		if err != nil {
 			return fmt.Errorf("apply guest delivery route: %w", err)
 		}
 		if slot.GuestNATBatch {
-			natCtx, finishNAT := startGuestApplyStage(ctx, "nat_apply")
+			finishNAT := observeGuestApplyStage("nat_apply")
 			payload := fmt.Sprintf(guestNATApplyRules, slot.IP, guestIP, guestIP, slot.IP)
-			err := d.restoreGuestNAT(natCtx, slot, payload)
+			err := d.restoreGuestNAT(ctx, slot, payload)
 			finishNAT(err)
 			if err != nil {
 				return fmt.Errorf("apply guest NAT batch: %w", err)
@@ -236,7 +236,7 @@ func (d *GuestVMNetNSDriver) ApplyGuest(ctx context.Context, slot *Slot, guestIP
 	// incomplete neighbour entry. The netns answers ARP independently of
 	// the VM state; the DNATed datagram itself is dropped until the guest
 	// resumes, which is harmless. Best-effort.
-	_, finishARP := startGuestApplyStage(ctx, "arp_warmup")
+	finishARP := observeGuestApplyStage("arp_warmup")
 	conn, dialErr := net.DialTimeout("udp", net.JoinHostPort(slot.IP, "9"), arpWarmupDialTimeout)
 	if dialErr == nil {
 		_, dialErr = conn.Write([]byte{0})
@@ -272,8 +272,8 @@ func (d *GuestVMNetNSDriver) applyLegacyGuestNAT(ctx context.Context, slot *Slot
 		if index == 1 {
 			stage = "snat"
 		}
-		natCtx, finishNAT := startGuestApplyStage(ctx, stage)
-		err := checkThenAdd(natCtx, d.runner, d.ipCommand, arguments)
+		finishNAT := observeGuestApplyStage(stage)
+		err := checkThenAdd(ctx, d.runner, d.ipCommand, arguments)
 		finishNAT(err)
 		if err != nil {
 			return fmt.Errorf("apply guest NAT rules: %w", err)

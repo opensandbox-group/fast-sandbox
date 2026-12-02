@@ -311,7 +311,7 @@ func fastPathRuntimeParameters(pool *apiv1alpha2.SandboxPool, sandbox *apiv1alph
 }
 
 func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, stableKey string, parameters orchestration.RuntimeParameters) ([]placement.FastletInfo, assignment.AssignmentEnvelope, error) {
-	_, finishCandidates := startCreateStage(ctx, "candidate_selection")
+	finishCandidates := observeCreateStage("candidate_selection")
 	rankedFastlets, err := orchestrator.FastPathCandidatesMatching(sandbox, stableKey, parameters, nil)
 	finishCandidates(err)
 	if err != nil {
@@ -434,8 +434,8 @@ func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate,
 				return nil, err
 			}
 		}
-		fastletContext, finishFastletCreate := startCreateStage(ctx, "fastlet_create")
-		response, callErr := s.Orchestrator.CreateRuntimeOnCandidateWithCompletion(fastletContext, accepted.sandbox, candidate, accepted.assignment, completion, accepted.parameters)
+		finishFastletCreate := observeCreateStage("fastlet_create")
+		response, callErr := s.Orchestrator.CreateRuntimeOnCandidateWithCompletion(ctx, accepted.sandbox, candidate, accepted.assignment, completion, accepted.parameters)
 		finishFastletCreate(callErr)
 		if callErr == nil && response != nil && response.Sandbox != nil {
 			return response.Sandbox, nil
@@ -526,7 +526,7 @@ func (s *Server) refreshCreateCandidates(ctx context.Context, accepted *accepted
 		ResourceMode:    accepted.parameters.ResourceMode,
 		ResourceDemand:  accepted.parameters.ResourceDemand,
 	}
-	_, finishSelection := startCreateStage(ctx, "candidate_selection")
+	finishSelection := observeCreateStage("candidate_selection")
 	more, selectionErr := s.Orchestrator.FastPathCandidatesMatching(accepted.sandbox, accepted.sandbox.Name, parameters, tried)
 	finishSelection(selectionErr)
 	if selectionErr != nil && !errors.Is(selectionErr, orchestration.ErrNoCandidate) {
@@ -865,7 +865,10 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
-	if err := s.K8sClient.Delete(ctx, sandbox, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+	delCtx, delSpan := observability.Start(ctx, "fastpath.delete.crd_delete")
+	err = s.K8sClient.Delete(delCtx, sandbox, client.Preconditions{UID: &uid})
+	observability.End(delSpan, client.IgnoreNotFound(err))
+	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
 	klog.FromContext(ctx).Info("fastpath sandbox deleted")

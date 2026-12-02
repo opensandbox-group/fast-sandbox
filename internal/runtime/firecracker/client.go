@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"fast-sandbox/internal/observability"
 )
@@ -218,16 +219,19 @@ func (c *Client) VMState(ctx context.Context) (string, error) {
 	return response.State, nil
 }
 
-// do issues one request against the per-Sandbox VMM socket. Every call is
-// a CLIENT span: the Firecracker API is where configure, resume, and the
-// snapshot pause window actually spend their time, and the driver can only
-// account for it here.
+// do issues one request against the per-Sandbox VMM socket. Only GET /version
+// (the Inspect liveness probe) records a standalone CLIENT span; sub-millisecond
+// GET/PATCH calls are suppressed, and heavy snapshot load/dump calls are spanned
+// directly by vm.snapshot_load and snapshot.dump without 1:1 nesting.
 func (c *Client) do(ctx context.Context, method, path string, input, output any) (err error) {
-	ctx, span := observability.StartClient(ctx, "firecracker.api "+method+" "+path,
-		attribute.String("http.request.method", method),
-		attribute.String("url.path", path),
-	)
-	defer func() { observability.End(span, err) }()
+	if method == http.MethodGet && path == "/version" {
+		var span oteltrace.Span
+		ctx, span = observability.StartClient(ctx, "firecracker.api "+method+" "+path,
+			attribute.String("http.request.method", method),
+			attribute.String("url.path", path),
+		)
+		defer func() { observability.End(span, err) }()
+	}
 	var body io.Reader
 	if input != nil {
 		payload, err := json.Marshal(input)

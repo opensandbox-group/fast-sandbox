@@ -11,9 +11,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	fastletaction "fast-sandbox/internal/fastlet/action"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -188,4 +191,41 @@ func TestInvokeHandlerRejectsNonReadyRuntime(t *testing.T) {
 	})
 	require.Equal(t, fastletapi.ErrorInProgress, response.Error.Code)
 	require.Error(t, relayErr)
+}
+
+func TestInvokeHandlerRecordsSpanAndPropagatesTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	var seenTraceparent string
+	handlerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenTraceparent = r.Header.Get("Traceparent")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(handlerServer.Close)
+	manager := newRelayManager(t, int32(handlerServer.Listener.Addr().(*net.TCPAddr).Port))
+	manager.sandboxes["uid-a"] = &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: relayIdentity("uid-a")}, Phase: sandboxStateRunning, AppliedGeneration: 1}
+
+	ctx, serverSpan := observability.Start(t.Context(), "fastlet.server /api/v2/fastlet/handlers/invoke")
+	response, err := manager.InvokeHandler(ctx, &fastletapi.InvokeHandlerRequest{
+		Identity: relayIdentity("uid-a"), Handler: "egress", Method: http.MethodPut, Path: "/vault/uid-a", Payload: []byte(`{"revision":1}`),
+	})
+	serverSpan.End()
+	require.NoError(t, err)
+	require.Equal(t, int32(http.StatusAccepted), response.Status)
+
+	traceID := serverSpan.SpanContext().TraceID()
+	require.Contains(t, seenTraceparent, traceID.String())
+	require.Empty(t, spans.Named("fastlet.handler.invoke"), "handler relay should not add a 1:1 wrapper inside Fastlet")
+
+	serverSpans := spans.Named("fastlet.server /api/v2/fastlet/handlers/invoke")
+	require.Len(t, serverSpans, 1)
+	uid, ok := observabilitytest.Attribute(serverSpans[0], "fast_sandbox.sandbox_uid")
+	require.True(t, ok)
+	require.Equal(t, "uid-a", uid)
+	require.Contains(t, serverSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusAccepted))
+
+	relaySpans := spans.Named("action.handler.relay")
+	require.Len(t, relaySpans, 1)
+	require.Equal(t, traceID, relaySpans[0].SpanContext().TraceID())
+	require.Equal(t, serverSpan.SpanContext().SpanID(), relaySpans[0].Parent().SpanID())
 }

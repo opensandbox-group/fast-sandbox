@@ -115,3 +115,27 @@ func TestWithoutTracingSuppressesEverySpanBeneathIt(t *testing.T) {
 	live.End()
 	require.Len(t, spans.Named("live"), 1, "suppression is scoped to the context it is set on")
 }
+
+func TestWithoutTracingPropagatesUnsampledTraceparentAcrossHTTP(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	suppressed := WithoutTracing(context.Background())
+	clientCtx, clientSpan := StartClient(suppressed, "fastlet.client /api/v2/fastlet/inspect")
+	outbound := httptest.NewRequest("POST", "http://fastlet/api/v2/fastlet/inspect", nil)
+	InjectHTTP(clientCtx, outbound.Header)
+	End(clientSpan, nil)
+
+	tp := outbound.Header.Get("Traceparent")
+	require.Regexp(t, `^00-[0-9a-f]{32}-[0-9a-f]{16}-00$`, tp, "WithoutTracing must inject a valid unsampled W3C traceparent")
+
+	// Downstream server receiving the unsampled traceparent respects ParentBased
+	// sampling and does not start a new root trace or record child spans.
+	downstreamReq := httptest.NewRequest("POST", "http://fastlet/api/v2/fastlet/inspect", nil)
+	downstreamReq.Header.Set("Traceparent", tp)
+	downstreamReq, serverSpan := StartHTTPServer(downstreamReq, "fastlet")
+	_, childSpan := Start(downstreamReq.Context(), "fastlet.inspect")
+	End(childSpan, nil)
+	End(serverSpan, nil)
+
+	require.False(t, serverSpan.SpanContext().IsSampled())
+	require.Empty(t, spans.Ended(), "unsampled traceparent must suppress downstream spans under ParentBased sampling")
+}

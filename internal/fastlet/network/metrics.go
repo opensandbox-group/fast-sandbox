@@ -1,13 +1,10 @@
 package network
 
 import (
-	"context"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-
-	"fast-sandbox/internal/observability"
 )
 
 // resultLabel distinguishes acquire/persist outcomes on the slot metrics.
@@ -94,15 +91,13 @@ var guestApplyStageLatency = promauto.NewHistogramVec(prometheus.HistogramOpts{
 	Buckets: prometheus.ExponentialBuckets(.00025, 2, 16),
 }, []string{"stage", "result"})
 
-func startGuestApplyStage(ctx context.Context, stage string) (context.Context, func(error)) {
+func observeGuestApplyStage(stage string) func(error) {
 	started := time.Now()
-	stageContext, span := observability.Start(ctx, "fastlet.network.guest_apply."+stage)
-	return stageContext, func(err error) {
+	return func(err error) {
 		result := metricResultSuccess
 		if err != nil {
 			result = metricResultError
 		}
 		guestApplyStageLatency.WithLabelValues(stage, result).Observe(time.Since(started).Seconds())
-		observability.End(span, err)
 	}
 }

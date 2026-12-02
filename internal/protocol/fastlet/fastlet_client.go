@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"fast-sandbox/internal/fastletauth"
@@ -145,6 +146,7 @@ func (c *FastletClient) InvokeHandler(ctx context.Context, fastletIP string, req
 func (c *FastletClient) CreateSnapshot(ctx context.Context, fastletIP string, req *CreateSnapshotRequest) (*CreateSnapshotResponse, error) {
 	if req != nil {
 		ctx = withFastletIdentity(ctx, req.Identity.Sandbox)
+		ctx = observability.WithIdentity(ctx, observability.Identity{RequestID: req.RequestID})
 	}
 	response, err := postFastletJSON[CreateSnapshotRequest, CreateSnapshotResponse](c, ctx, fastletIP, "/api/v2/fastlet/snapshots/create", req)
 	if err == nil {
@@ -210,7 +212,17 @@ func postFastletJSON[Request any, Response any](c *FastletClient, ctx context.Co
 
 func postFastletJSONWithTimeout[Request any, Response any](c *FastletClient, ctx context.Context, fastletIP, path string, request *Request, timeout time.Duration) (_ *Response, resultErr error) {
 	ctx, span := observability.StartClient(ctx, "fastlet.client "+path)
-	defer func() { observability.End(span, resultErr) }()
+	defer func() {
+		spanErr := resultErr
+		var failure *FastletError
+		if errors.As(resultErr, &failure) && failure.Code != "" {
+			span.SetAttributes(attribute.String("fast_sandbox.fastlet_error_code", string(failure.Code)))
+			if isExpectedInspectNotFound(path, failure.Code) {
+				spanErr = nil
+			}
+		}
+		observability.End(span, spanErr)
+	}()
 	body, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
@@ -227,6 +239,10 @@ func postFastletJSONWithTimeout[Request any, Response any](c *FastletClient, ctx
 	}
 	observability.InjectHTTP(requestContext, httpRequest.Header)
 	return doFastletJSON[Response](c, httpRequest)
+}
+
+func isExpectedInspectNotFound(path string, code FastletErrorCode) bool {
+	return code == ErrorNotFound && (path == "/api/v2/fastlet/inspect" || path == "/api/v2/fastlet/snapshots/inspect")
 }
 
 func getFastletJSON[Response any](c *FastletClient, ctx context.Context, fastletIP, path string) (_ *Response, resultErr error) {

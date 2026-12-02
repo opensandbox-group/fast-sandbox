@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability/observabilitytest"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
@@ -637,4 +638,14 @@ func TestServerPinImageRequiresCompleteArtifactSetAndValidCheckpoint(t *testing.
 	})
 	require.Equal(t, http.StatusOK, status)
 	require.Empty(t, wireErr.Code)
+}
+
+func TestServerHealthProbeSkipsTracing(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	fixture := newServerFixture(t)
+
+	status, wireErr, _ := fixture.do(t, agentprotocol.RouteHealth, identity(""))
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, wireErr.Code)
+	require.Empty(t, spans.Ended(), "/v1/health probes must not emit root trace spans")
 }

@@ -12,8 +12,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/registryconfig"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
@@ -411,4 +415,54 @@ func TestRootfsOnlyPullRejectsCorruptDisk(t *testing.T) {
 	err = client.PullImage(t.Context(), root, "rootfs-template")
 	require.ErrorContains(t, err, "digest mismatch")
 	require.NoFileExists(t, filepath.Join(imageDir(root, "rootfs-template"), manifestName))
+}
+
+func TestPublishImageRecordsArtifactAndS3PutSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	store := newFakePublishStore()
+	server := httptest.NewServer(http.HandlerFunc(store.handle))
+	defer server.Close()
+
+	client, err := NewClient("s3://bucket/publish", writeCredential(), WithEndpoint(server.URL))
+	require.NoError(t, err)
+	dir := stageArtifactSet(t)
+
+	ctx, caller := observability.Start(t.Context(), "runtime-agent POST")
+	_, err = client.PublishImage(ctx, agentprotocol.PublishKindTemplate, "app-trace", dir)
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	publish := spans.Named("runtime-agent.publish")
+	require.Len(t, publish, 1)
+	require.Equal(t, traceID, publish[0].SpanContext().TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), publish[0].Parent().SpanID())
+
+	// rootfs.ext4, vmstate.snap, memory.snap, SHA256SUMS, manifest.json
+	fileSpans := spans.Named("runtime-agent.publish.file")
+	require.Len(t, fileSpans, 5)
+	files := make(map[string]bool, len(fileSpans))
+	for _, span := range fileSpans {
+		require.Equal(t, traceID, span.SpanContext().TraceID())
+		require.Equal(t, publish[0].SpanContext().SpanID(), span.Parent().SpanID())
+		name, ok := observabilitytest.Attribute(span, "fast_sandbox.artifact_file")
+		require.True(t, ok)
+		files[name] = true
+	}
+	require.True(t, files["rootfs.ext4"] && files["vmstate.snap"] && files["memory.snap"] && files["SHA256SUMS"] && files["manifest.json"])
+
+	indexSpans := spans.Named("runtime-agent.publish.index")
+	require.Len(t, indexSpans, 1)
+	require.Equal(t, publish[0].SpanContext().SpanID(), indexSpans[0].Parent().SpanID())
+
+	s3Puts := spans.Named("s3.put")
+	require.Len(t, s3Puts, 6)
+	for _, span := range s3Puts {
+		require.Equal(t, oteltrace.SpanKindClient, span.SpanKind())
+		require.Equal(t, traceID, span.SpanContext().TraceID())
+		bucket, ok := observabilitytest.Attribute(span, "fast_sandbox.s3_bucket")
+		require.True(t, ok)
+		require.Equal(t, "bucket", bucket)
+		require.Contains(t, span.Attributes(), attribute.Int("http.response.status_code", http.StatusOK))
+	}
 }
