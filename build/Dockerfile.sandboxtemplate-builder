@@ -111,11 +111,13 @@ ENV FAST_SANDBOX_KERNEL_DIR=/opt/fast-sandbox/firecracker/kernels
 
 # 1.x migration fallback kernel (preferred path is host-mounted
 # /opt/fast-sandbox/firecracker/kernels distributed by firecracker-runtime).
+# Hard-link vmlinux.bin (not a symlink) so external tooling that extracts
+# /usr/local/share/firecracker/vmlinux.bin via `docker cp` gets a regular file.
 # FIXME(2.x): remove this embedded kernel download in 2.x.
 RUN mkdir -p /usr/local/share/firecracker \
     && curl -fsSL --retry 5 "${KERNEL_URL}" -o "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" \
     && chmod 0644 "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" \
-    && ln -s "vmlinux-${KERNEL_VERSION}" /usr/local/share/firecracker/vmlinux.bin \
+    && ln "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" /usr/local/share/firecracker/vmlinux.bin \
     && ln -s /usr/local/bin/sandboxtemplate-builder /usr/local/bin/sandbox-snapshot-stage
 
 WORKDIR /build
