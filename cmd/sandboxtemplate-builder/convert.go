@@ -154,6 +154,37 @@ func writeTrustedExecdFile(target string, payload []byte) error {
 	return os.Chmod(target, 0o755)
 }
 
+// ensureTrustedAssetsDir rebuilds /opt/opensandbox so the execd assets land
+// on a fresh builder-owned tree inside a non-writable parent: unlink and
+// rename are governed by the parent directory's permissions, so a source
+// image that bakes /opt/opensandbox (or /opt itself) with a workload UID as
+// owner could discard or swap the trusted files no matter how the files
+// themselves are protected. Rebuilding also drops any image-baked content
+// under the path — everything execd resolves from /opt/opensandbox must
+// come from the trusted execd image, never the workload-controlled source
+// image. In the builder the fresh tree is root-owned (loop mounts require
+// root); the explicit chown only has to repair a baked-in /opt and is
+// skipped when unprivileged (unit tests own the fresh tree themselves).
+func ensureTrustedAssetsDir(opt string) error {
+	if err := os.RemoveAll(opt); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(opt, 0o755); err != nil {
+		return err
+	}
+	parent := filepath.Dir(opt)
+	if err := os.Chmod(parent, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(opt, 0o755); err != nil {
+		return err
+	}
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	return os.Chown(parent, 0, 0)
+}
+
 // injectExecdAssets stages the runtime files extracted from the execd image
 // into /opt/opensandbox. A file missing from the image is a warning, not an
 // error, so older execd images keep building.
@@ -187,7 +218,7 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 		return nil, err
 	}
 	opt := filepath.Join(mountPoint, "opt", "opensandbox")
-	if err := os.MkdirAll(opt, 0o755); err != nil {
+	if err := ensureTrustedAssetsDir(opt); err != nil {
 		return nil, err
 	}
 	if err := injectExecdAssets(spec, workdir, opt); err != nil {

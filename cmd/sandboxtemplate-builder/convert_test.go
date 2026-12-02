@@ -286,10 +286,11 @@ func TestInjectRuntimeDefaultHostsIncludesSandbox(t *testing.T) {
 	}
 }
 
-// TestInjectRuntimeOverwriteNormalizesExecMode: a source image may ship its
-// own /opt/opensandbox file without an execute bit; os.WriteFile keeps the
-// existing mode when overwriting, so the injected runtime files must be
-// chmod'ed or execd's executable-file check rejects the trusted payload.
+// TestInjectRuntimeOverwriteNormalizesExecMode: the source image may bake
+// its own /opt/opensandbox tree — non-executable files, hard links, extra
+// content, a workload-owned directory. Injection must rebuild the directory
+// and recreate every trusted file on a fresh inode (fresh ownership), so
+// baked links keep seeing the stale payload and baked content is dropped.
 func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
 	workdir := t.TempDir()
 	mountPoint := t.TempDir()
@@ -308,19 +309,35 @@ func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
 		if err := os.MkdirAll(opt, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// Pre-existing non-executable file the source image baked.
+		// Pre-existing non-executable file the source image baked, with a
+		// hard link outside /opt/opensandbox that survives the directory
+		// rebuild: after injection it must still see the stale payload,
+		// proving the trusted file is a fresh inode rather than an
+		// in-place overwrite.
 		if err := os.WriteFile(filepath.Join(opt, name), []byte("stale"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		// A hard link the image baked alongside it: after injection it must
-		// still see the stale payload, proving the trusted file is a fresh
-		// inode (fresh builder ownership) rather than an in-place overwrite.
-		if err := os.Link(filepath.Join(opt, name), filepath.Join(opt, name+".link")); err != nil {
+		if err := os.Link(filepath.Join(opt, name), filepath.Join(mountPoint, name+".link")); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Extra image-baked content under the trusted path is workload
+	// controlled and must not survive the rebuild.
+	if err := os.WriteFile(filepath.Join(opt, "extra-tool"), []byte("baked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, workdir, mountPoint); err != nil {
 		t.Fatalf("injectRuntime: %v", err)
+	}
+	info, err := os.Stat(opt)
+	if err != nil {
+		t.Fatalf("stat rebuilt %s: %v", opt, err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("rebuilt assets dir mode = %o, want 755", info.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(opt, "extra-tool")); !os.IsNotExist(err) {
+		t.Fatalf("image-baked extra content survived the rebuild: %v", err)
 	}
 	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
 		info, err := os.Stat(filepath.Join(opt, name))
@@ -337,7 +354,7 @@ func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
 		if string(payload) != "test-runtime" {
 			t.Fatalf("injected %s = %q, want the trusted payload", name, payload)
 		}
-		linked, err := os.ReadFile(filepath.Join(opt, name+".link"))
+		linked, err := os.ReadFile(filepath.Join(mountPoint, name+".link"))
 		if err != nil {
 			t.Fatalf("read %s hard link: %v", name, err)
 		}

@@ -120,11 +120,7 @@ Notes and known limits:
 - publish is not covered by the E2E (no `publish` in spec.json); note the
   CRD requires `output.publish` — the E2E bypasses the apiserver so the
   standalone builder still accepts an empty publish for local runs
-- execd injection is not covered by the E2E (no `execd` in spec.json; the
-  execd image and its `/execd`, `bootstrap.sh`, `prepare.sh`,
-  `opensandbox-launcher`, `bwrap` entries are a fast-sandbox-internal
-  artifact); the local-tarball input path likewise has no registry-credential
-  flow
+- execd injection is not covered by the E2E (no `execd` in spec.json; the execd image and its `/execd`, `bootstrap.sh`, `prepare.sh`, `opensandbox-launcher`, `bwrap` entries are a fast-sandbox-internal artifact); the local-tarball input path likewise has no registry-credential flow
 - private-registry images: the builder Pod has no imagePullSecrets and the
   CRD has no credential field — pulls are anonymous. For private source or
   execd images, the platform operator must bind registry pull secrets to
