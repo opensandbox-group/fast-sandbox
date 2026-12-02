@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 
@@ -688,6 +689,8 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	defer func() { finishPrep(resultErr) }()
 	acquireStarted := time.Now()
 	slot, err := manager.Acquire(prepCtx, owner)
+	acquireDur := time.Since(acquireStarted)
+	prepSpan.SetAttributes(attribute.Int64("fast_sandbox.network_acquire_ms", acquireDur.Milliseconds()))
 	if err != nil {
 		snapshot := manager.Snapshot()
 		klog.ErrorS(err, "firecracker network slot acquire failed",
@@ -697,7 +700,6 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			"bound", snapshot.Bound, "destroying", snapshot.Destroying)
 		return nil, fmt.Errorf("%w: acquire Firecracker network slot: %w", ErrNetworkUnavailable, err)
 	}
-	acquireDur := time.Since(acquireStarted)
 	releaseSlot := func() {
 		_ = manager.Release(context.Background(), owner)
 	}
@@ -721,9 +723,12 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		klog.Warningf("baked guest MTU %d differs from slot MTU %d (sandbox %s, image %s); align the template or FAST_SANDBOX_NETWORK_MTU to avoid PMTU-dependent stalls",
 			guestMTU, slot.MTU, identity.SandboxUID, restoreRef)
 	}
-	if err := manager.ApplyGuest(prepCtx, owner, guestIP); err != nil {
+	applyStarted := time.Now()
+	applyErr := manager.ApplyGuest(prepCtx, owner, guestIP)
+	prepSpan.SetAttributes(attribute.Int64("fast_sandbox.network_apply_ms", time.Since(applyStarted).Milliseconds()))
+	if applyErr != nil {
 		releaseSlot()
-		return nil, fmt.Errorf("%w: apply Firecracker guest data plane: %w", ErrNetworkUnavailable, err)
+		return nil, fmt.Errorf("%w: apply Firecracker guest data plane: %w", ErrNetworkUnavailable, applyErr)
 	}
 
 	rootfsStarted := time.Now()
@@ -817,6 +822,8 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		if prepareErr == nil {
 			prepareErr = deliverGuestInfra(prepCtx, d.runner, instanceRootfs, instance, isOCI)
 		}
+		infraDur = time.Since(infraStarted)
+		prepSpan.SetAttributes(attribute.Int64("fast_sandbox.infra_prepare_ms", infraDur.Milliseconds()))
 		if prepareErr != nil {
 			if removeErr := d.infraMgr.RemoveInstance(config); removeErr != nil {
 				klog.V(2).InfoS("infra instance removal on failed prepare leaked resources", "sandboxID", identity.SandboxUID, "err", removeErr)
@@ -832,7 +839,6 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		infraServices = instance.Services
 		infraDiagnostics = instance.Diagnostics
 		infraPrepared = true
-		infraDur = time.Since(infraStarted)
 	}
 
 	// Restore-only startup: the golden snapshot carries the guest network
@@ -1064,7 +1070,7 @@ func (d *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*Sandbox
 		metadata.RecoveryRequired = true
 		metadata.Phase = "RecoveryRequired"
 		metadata.RuntimeMessage = fenceErr.Error()
-		return metadata, nil
+		return metadata, nil //nolint:nilerr // capture fence is surfaced in RuntimeMetadata.RecoveryRequired instead of failing InspectSandbox
 	}
 	if state.Phase == PhaseFailed || state.BootRecoveryError != "" {
 		return existingMetadata(state), nil
