@@ -780,18 +780,7 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 		if m.fastletPodUID != "" && identity.FastletPodUID != "" && identity.FastletPodUID != m.fastletPodUID {
 			continue
 		}
-		if identity.InstanceGeneration <= 0 {
-			identity.InstanceGeneration = 1
-		}
-		if identity.RuntimeInstanceID == "" {
-			identity.RuntimeInstanceID = "legacy-" + identity.SandboxUID
-		}
-		if identity.AssignmentAttempt <= 0 {
-			identity.AssignmentAttempt = 1
-		}
-		if identity.RouteGeneration <= 0 {
-			identity.RouteGeneration = 1
-		}
+		*identity = runtimecontract.NormalizeRecoveredIdentity(*identity)
 		if metadata.Phase == "" {
 			metadata.Phase = sandboxStateUnknown
 		}

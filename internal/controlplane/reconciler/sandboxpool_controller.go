@@ -383,7 +383,8 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	capacityCondition := poolCapacityCondition(&pool, requestedDesiredPods, capacityLimited)
 	gpuCapacityIncrease := gpuCapacityIncreaseBlocked(&pool, childPods.Items)
 	if gpuCapacityIncrease && desiredPods > 0 {
-		desiredPods = currentCount
+		// Prevent creating new-spec Pods while preserving any in-progress scale-down toward zero.
+		desiredPods = min(desiredPods, currentCount)
 		capacityCondition.Status = metav1.ConditionFalse
 		capacityCondition.Reason = "GPUCapacityIncreaseUnsupported"
 		capacityCondition.Message = "Cannot increase maxSandboxesPerPod while existing GPU Fastlets are active. Scale this Pool to zero and wait for the existing Fastlets to drain before restoring replica capacity, or create a new Pool."
@@ -1056,7 +1057,7 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo,mai
 			if err != nil {
 				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
 			}
-			selections = selectDrainTargets(candidates, 1, nil, desiredPodHash, true, true, active)
+			selections = selectPlannedUpgradeTargets(candidates, 1, desiredPodHash, active)
 		} else {
 			if hasCurrentTemplatePod(pods, desiredPodHash) && !currentTemplateReady {
 				for _, pod := range available {
@@ -1157,6 +1158,35 @@ type drainTarget struct {
 	reason string
 }
 
+func sortPodsByActiveSandboxes(pods []*corev1.Pod, active map[string]int) {
+	sort.Slice(pods, func(i, j int) bool {
+		left, right := active[podIdentity(pods[i])], active[podIdentity(pods[j])]
+		if left != right {
+			return left < right
+		}
+		return pods[i].Name < pods[j].Name
+	})
+}
+
+func selectPlannedUpgradeTargets(available []*corev1.Pod, count int, desiredPodHash string, active map[string]int) []drainTarget {
+	if count <= 0 {
+		return nil
+	}
+	upgrade := make([]*corev1.Pod, 0, len(available))
+	for _, pod := range available {
+		if !fastletPodTemplateCurrent(pod, desiredPodHash) {
+			upgrade = append(upgrade, pod)
+		}
+	}
+	sortPodsByActiveSandboxes(upgrade, active)
+	limit := min(count, len(upgrade))
+	result := make([]drainTarget, 0, limit)
+	for _, pod := range upgrade[:limit] {
+		result = append(result, drainTarget{pod: pod, reason: placement.DrainReasonPlannedUpgrade})
+	}
+	return result
+}
+
 func selectDrainTargets(
 	available []*corev1.Pod,
 	count int,
@@ -1184,21 +1214,8 @@ func selectDrainTargets(
 	}
 
 	if currentTemplateReady {
-		upgrade := make([]*corev1.Pod, 0, len(available))
-		for _, pod := range available {
-			if !fastletPodTemplateCurrent(pod, desiredPodHash) {
-				upgrade = append(upgrade, pod)
-			}
-		}
-		sort.Slice(upgrade, func(i, j int) bool {
-			left, right := active[podIdentity(upgrade[i])], active[podIdentity(upgrade[j])]
-			if left != right {
-				return left < right
-			}
-			return upgrade[i].Name < upgrade[j].Name
-		})
-		for _, pod := range upgrade {
-			appendTarget(pod, placement.DrainReasonPlannedUpgrade)
+		for _, target := range selectPlannedUpgradeTargets(available, count, desiredPodHash, active) {
+			appendTarget(target.pod, target.reason)
 		}
 	}
 
@@ -1216,13 +1233,7 @@ func selectDrainTargets(
 	}
 
 	remaining := append([]*corev1.Pod(nil), available...)
-	sort.Slice(remaining, func(i, j int) bool {
-		left, right := active[podIdentity(remaining[i])], active[podIdentity(remaining[j])]
-		if left != right {
-			return left < right
-		}
-		return remaining[i].Name < remaining[j].Name
-	})
+	sortPodsByActiveSandboxes(remaining, active)
 	for _, pod := range remaining {
 		appendTarget(pod, placement.DrainReasonScaleDown)
 	}

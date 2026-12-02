@@ -24,6 +24,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func TestEnsureContainerdSandboxAbsentAlreadyAbsent(t *testing.T) {
@@ -539,6 +540,39 @@ func TestCanceledEnsureSandboxReleasesNetworkSlot(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, exists := netMgr.LookupForCleanup(input.Sandbox.Identity.SandboxUID)
 	require.False(t, exists)
+}
+
+func TestDeleteSandboxForIdentityAllowsRecoveredLegacyCPUContainer(t *testing.T) {
+	store := &gpuFailureStore{
+		present: true,
+		container: containers.Container{
+			ID: "legacy-sandbox",
+			Labels: map[string]string{
+				"fast-sandbox.io/managed":           "true",
+				"fast-sandbox.io/sandbox-namespace": "tenant-a",
+				"fast-sandbox.io/sandbox-name":      "legacy",
+			},
+		},
+	}
+	driver := newTestContainerdRuntime()
+	driver.fastletPodUID = "pod-a"
+	var err error
+	driver.client, err = containerd.New("", containerd.WithServices(
+		containerd.WithContainerStore(store),
+		containerd.WithTaskClient(&gpuFailureTasks{store: store}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+
+	recovered := runtimecontract.NormalizeRecoveredIdentity(containerdRuntimeIdentity(store.container.ID, store.container.Labels))
+	mismatched := recovered
+	mismatched.RuntimeInstanceID = "other-runtime"
+	require.ErrorContains(t, driver.DeleteSandboxForIdentity(t.Context(), mismatched), "another Fastlet or runtime instance")
+	require.True(t, store.present)
+
+	require.NoError(t, driver.DeleteSandboxForIdentity(t.Context(), recovered))
+	require.False(t, store.present)
 }
 
 type missingCreateImageStore struct{ images.Store }

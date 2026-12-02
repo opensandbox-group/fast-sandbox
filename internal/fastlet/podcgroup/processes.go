@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -18,8 +19,8 @@ func VerifySandboxProcessesAbsent(root, podUID, sandboxID, standalonePath string
 		if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		root = filepath.Join(root, "pids")
-		if _, err := os.Stat(filepath.Join(root, "cgroup.procs")); err != nil {
+		root, err = resolveV1PidsRoot(root)
+		if err != nil {
 			return fmt.Errorf("verify host pids hierarchy: %w", err)
 		}
 	} else if _, err := os.Stat(filepath.Join(root, "cgroup.procs")); err != nil {
@@ -107,4 +108,45 @@ func verifyCgroupEmpty(path string, unified bool) error {
 		return fmt.Errorf("cgroup %q still contains processes or its population is unknown", path)
 	}
 	return nil
+}
+
+// resolveV1PidsRoot locates the cgroup v1 pids hierarchy below root, including
+// co-mounted controller hierarchies such as cpu,pids without a pids symlink.
+func resolveV1PidsRoot(root string) (string, error) {
+	const pidsController = "pids"
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return "", err
+	}
+	var match string
+	var matchInfo os.FileInfo
+	for _, entry := range entries {
+		if !slices.Contains(strings.Split(entry.Name(), ","), pidsController) {
+			continue
+		}
+		candidate := filepath.Join(root, entry.Name())
+		info, err := os.Stat(candidate)
+		if err != nil || !info.IsDir() {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(candidate, "cgroup.procs")); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return "", err
+		}
+		if matchInfo != nil && !os.SameFile(matchInfo, info) {
+			return "", fmt.Errorf("multiple cgroup v1 pids hierarchies below %q: %q and %q", root, match, candidate)
+		}
+		if match == "" || entry.Name() == pidsController {
+			match, matchInfo = candidate, info
+		}
+	}
+	if match == "" {
+		return "", fmt.Errorf("locate pids hierarchy below %q: %w", root, fs.ErrNotExist)
+	}
+	return match, nil
 }

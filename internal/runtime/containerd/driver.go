@@ -740,6 +740,9 @@ func (r *Driver) deleteSandbox(ctx context.Context, sandboxID string, expected *
 			return nil
 		}
 		owner := containerdRuntimeIdentity(container.ID(), info.Labels)
+		if !isGPU {
+			owner = runtimecontract.NormalizeRecoveredIdentity(owner)
+		}
 		// Terminal-failed GPU containers retain GPU labels after lease release and must stay identity-fenced.
 		podMismatch := isGPU && (owner.FastletPodUID == "" || owner.FastletPodUID != r.fastletPodUID)
 		if podMismatch ||

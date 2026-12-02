@@ -109,6 +109,35 @@ func TestVerifySandboxProcessesAbsentUsesV1PIDCount(t *testing.T) {
 	require.NoError(t, verify())
 }
 
+func TestVerifySandboxProcessesAbsentResolvesV1CoMountedPidsHierarchy(t *testing.T) {
+	root := t.TempDir()
+	hierarchy := filepath.Join(root, "cpu,pids")
+	podDir := filepath.Join("kubepods", "burstable", "pod"+testPodUID)
+	sandboxDir := filepath.Join(hierarchy, podDir, "fast-sandbox", sandboxCgroupName("sandbox-a"))
+	require.NoError(t, os.MkdirAll(sandboxDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(hierarchy, "cgroup.procs"), nil, 0o600))
+
+	layout, err := Discover(root, testPodUID)
+	require.NoError(t, err)
+	require.Equal(t, VersionV1, layout.Version)
+
+	require.NoError(t, os.WriteFile(filepath.Join(sandboxDir, "pids.current"), []byte("1\n"), 0o600))
+	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "still contains processes")
+
+	require.NoError(t, os.WriteFile(filepath.Join(sandboxDir, "pids.current"), []byte("0\n"), 0o600))
+	require.NoError(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""))
+
+	// A symlink pointing at the same co-mounted hierarchy must not be treated as ambiguous.
+	require.NoError(t, os.Symlink(hierarchy, filepath.Join(root, "cpu,cpuacct,pids")))
+	require.NoError(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""))
+
+	// Two distinct pids hierarchies must fail closed rather than picking arbitrarily.
+	other := filepath.Join(root, "memory,pids")
+	require.NoError(t, os.MkdirAll(other, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(other, "cgroup.procs"), nil, 0o600))
+	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "multiple cgroup v1 pids hierarchies")
+}
+
 func TestVerifyCgroupEmptyDistinguishesMissingDirFromMissingControlFile(t *testing.T) {
 	for _, unified := range []bool{true, false} {
 		dir := filepath.Join(t.TempDir(), "sandbox.scope")

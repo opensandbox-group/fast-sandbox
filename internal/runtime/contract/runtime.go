@@ -259,6 +259,24 @@ func ValidateProfile(existing *Metadata, requested *fastletapi.RuntimeSandboxCon
 	return nil
 }
 
+// NormalizeRecoveredIdentity fills compatibility defaults for legacy containers
+// recovered from before full runtime identity labels were persisted.
+func NormalizeRecoveredIdentity(identity fastletapi.SandboxIdentity) fastletapi.SandboxIdentity {
+	if identity.InstanceGeneration <= 0 {
+		identity.InstanceGeneration = 1
+	}
+	if identity.RuntimeInstanceID == "" && identity.SandboxUID != "" {
+		identity.RuntimeInstanceID = "legacy-" + identity.SandboxUID
+	}
+	if identity.AssignmentAttempt <= 0 {
+		identity.AssignmentAttempt = 1
+	}
+	if identity.RouteGeneration <= 0 {
+		identity.RouteGeneration = 1
+	}
+	return identity
+}
+
 // SameRuntimeIdentity reports whether an observed runtime belongs to the exact
 // Sandbox incarnation and placement represented by requested. Desired runtime
 // configuration is intentionally excluded and validated separately.
