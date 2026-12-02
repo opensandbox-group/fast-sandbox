@@ -8,12 +8,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 
 	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func testFastletClient(t *testing.T, handler http.Handler) (*FastletClient, string) {
@@ -103,6 +106,24 @@ func TestFastletClientHeartbeatAndDiagnostics(t *testing.T) {
 	diagnostics, err := client.RuntimeDiagnostics(context.Background(), endpoint)
 	require.NoError(t, err)
 	require.Equal(t, "Ready", diagnostics.State)
+}
+
+func TestFastletClientDoesNotTraceHeartbeat(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	client, endpoint := testFastletClient(t, handler)
+	_, err := client.Heartbeat(context.Background(), endpoint, &HeartbeatRequest{})
+	require.NoError(t, err)
+	_, err = client.RuntimeDiagnostics(context.Background(), endpoint)
+	require.NoError(t, err)
+
+	for _, span := range spans.Ended() {
+		require.False(t, strings.HasPrefix(span.Name(), "fastlet.client "+HeartbeatPath), "heartbeat must not be traced: %s", span.Name())
+	}
+	require.Len(t, spans.Named("fastlet.client /api/v2/fastlet/runtime-diagnostics"), 1)
 }
 
 func TestFastletClientPreservesStructuredErrorsAndTimeout(t *testing.T) {
@@ -294,4 +315,48 @@ func TestFastletClientReportsOversizedResponseBodies(t *testing.T) {
 	_, err := client.InspectSandbox(context.Background(), endpoint, &InspectSandboxRequest{})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeds", "an oversized body must be reported as a size cap, not a decode error")
+}
+
+func TestFastletClientInspectNotFoundDoesNotMarkSpanError(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/fastlet/inspect":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(InspectSandboxResponse{
+				Error: &FastletError{Code: ErrorNotFound, Message: "Sandbox is not managed by this Fastlet"},
+			})
+		case "/api/v2/fastlet/snapshots/inspect":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(InspectSnapshotResponse{
+				Error: &FastletError{Code: ErrorNotFound, Message: "snapshot not found"},
+			})
+		case "/api/v2/fastlet/delete":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(DeleteSandboxResponse{
+				Error: &FastletError{Code: ErrorRuntimeUnavailable, Message: "runtime down", Retryable: true},
+			})
+		}
+	})
+	client, endpoint := testFastletClient(t, handler)
+
+	_, err := client.InspectSandbox(t.Context(), endpoint, &InspectSandboxRequest{})
+	require.Error(t, err)
+	_, err = client.InspectSnapshot(t.Context(), endpoint, &InspectSnapshotRequest{})
+	require.Error(t, err)
+	_, err = client.DeleteSandbox(t.Context(), endpoint, &DeleteSandboxRequest{})
+	require.Error(t, err)
+
+	for _, name := range []string{"fastlet.client /api/v2/fastlet/inspect", "fastlet.client /api/v2/fastlet/snapshots/inspect"} {
+		recorded := spans.Named(name)
+		require.Len(t, recorded, 1, name)
+		require.Equal(t, codes.Unset, recorded[0].Status().Code, "%s NotFound must not mark span Error", name)
+		code, ok := observabilitytest.Attribute(recorded[0], "fast_sandbox.fastlet_error_code")
+		require.True(t, ok)
+		require.Equal(t, string(ErrorNotFound), code)
+	}
+	delSpans := spans.Named("fastlet.client /api/v2/fastlet/delete")
+	require.Len(t, delSpans, 1)
+	require.Equal(t, codes.Error, delSpans[0].Status().Code)
 }

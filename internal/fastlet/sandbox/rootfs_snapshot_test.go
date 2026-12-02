@@ -71,7 +71,7 @@ func TestRootfsSnapshotWorkerRejectsReplacedSandbox(t *testing.T) {
 	req := snapshotRequest("stale")
 	task := &snapshotTask{identity: req.Identity, mode: fastletapi.SnapshotModeRootfsOnly, phase: fastletapi.SnapshotPhasePending}
 	manager.sandboxes["uid-a"].Config.Identity.RuntimeInstanceID = "replacement"
-	manager.runSnapshotWorker(runtime, task)
+	manager.runSnapshotWorker(context.Background(), runtime, task)
 	require.Zero(t, runtime.createCalls)
 	require.Equal(t, fastletapi.SnapshotPhaseFailed, task.phase)
 }
@@ -141,7 +141,7 @@ func TestRootfsSnapshotFailureWithdrawsReadinessAndRetriesRecovery(t *testing.T)
 			req := snapshotRequest("recovery")
 			task := &snapshotTask{identity: req.Identity, snapshotID: "recovery", phase: fastletapi.SnapshotPhasePending}
 			m.snapshots[req.Identity.SnapshotUID] = task
-			m.runSnapshotWorker(r, task)
+			m.runSnapshotWorker(context.Background(), r, task)
 			require.Equal(t, fastletapi.SnapshotPhaseFailed, task.phase)
 			require.True(t, meta.RecoveryRequired)
 			require.Zero(t, r.recoveryCalls, "worker observes failure; it must not hide it by immediate recovery")

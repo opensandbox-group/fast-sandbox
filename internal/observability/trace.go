@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"crypto/rand"
 	"net/http"
 
 	"go.opentelemetry.io/otel"
@@ -9,16 +10,55 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"k8s.io/klog/v2"
 )
 
 const instrumentationName = "fast-sandbox"
+
+// suppressedTracer hands out no-op spans under a WithoutTracing context.
+var suppressedTracer = noop.NewTracerProvider().Tracer(instrumentationName)
 
 var wirePropagator = propagation.NewCompositeTextMapPropagator(
 	propagation.TraceContext{},
 )
 
 type identityContextKey struct{}
+
+type tracingSuppressedKey struct{}
+
+// WithoutTracing returns a context under which Start records nothing locally
+// and outbound propagation emits a valid unsampled W3C traceparent
+// (trace-flags=00), so periodic traffic and background reconciles do not
+// trigger new root traces in downstream services using ParentBased sampling.
+func WithoutTracing(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() || sc.IsSampled() {
+		ctx = trace.ContextWithSpanContext(ctx, unsampledSpanContext())
+	}
+	return context.WithValue(ctx, tracingSuppressedKey{}, true)
+}
+
+func unsampledSpanContext() trace.SpanContext {
+	var traceID trace.TraceID
+	var spanID trace.SpanID
+	_, _ = rand.Read(traceID[:])
+	_, _ = rand.Read(spanID[:])
+	// Guarantee non-zero W3C IDs even if rand.Read ever returned all zeros.
+	if !traceID.IsValid() {
+		traceID[len(traceID)-1] = 1
+	}
+	if !spanID.IsValid() {
+		spanID[len(spanID)-1] = 1
+	}
+	return trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: traceID,
+		SpanID:  spanID,
+	})
+}
 
 // Identity contains high-cardinality lifecycle fences that belong in traces
 // and structured logs, never Prometheus labels.
@@ -50,6 +90,10 @@ func StartServer(ctx context.Context, name string, attributes ...attribute.KeyVa
 }
 
 func start(ctx context.Context, name string, kind trace.SpanKind, attributes ...attribute.KeyValue) (context.Context, trace.Span) { //nolint:spancheck // start helpers return the span; callers end it via observability.End
+	if suppressed, _ := ctx.Value(tracingSuppressedKey{}).(bool); suppressed {
+		_, span := suppressedTracer.Start(ctx, name) //nolint:spancheck // no-op span: nothing to end
+		return ctx, span                             //nolint:spancheck // keep unsampled SpanContext on ctx for outbound InjectHTTP
+	}
 	if identity, ok := ctx.Value(identityContextKey{}).(Identity); ok {
 		identityAttributes, _ := identityFields(identity)
 		attributes = append(attributes, identityAttributes...)
@@ -67,6 +111,26 @@ func End(span trace.Span, err error) {
 		span.SetStatus(codes.Error, err.Error())
 	}
 	span.End()
+}
+
+// DetachRequest returns a context that keeps only the lifecycle identity of
+// ctx: none of its request-scoped values, spans, or cancellation. Long-lived
+// work starts from it so it never pins the request that started it.
+func DetachRequest(ctx context.Context) context.Context {
+	return WithIdentity(context.Background(), IdentityFromContext(ctx))
+}
+
+// InheritTrace returns ctx carrying the active span of from, so spans started
+// under it join from's trace while ctx keeps its own cancellation and values.
+func InheritTrace(ctx context.Context, from context.Context) context.Context {
+	return trace.ContextWithSpan(ctx, trace.SpanFromContext(from))
+}
+
+// IdentityFromContext returns the lifecycle identity attached by WithIdentity,
+// or its zero value.
+func IdentityFromContext(ctx context.Context) Identity {
+	identity, _ := ctx.Value(identityContextKey{}).(Identity)
+	return identity
 }
 
 // WithIdentity enriches both the active span and the logger stored in context.
@@ -92,6 +156,12 @@ func ExtractHTTP(ctx context.Context, header http.Header) context.Context {
 }
 
 func InjectHTTP(ctx context.Context, header http.Header) {
+	if suppressed, _ := ctx.Value(tracingSuppressedKey{}).(bool); suppressed {
+		sc := trace.SpanContextFromContext(ctx)
+		if !sc.IsValid() || sc.IsSampled() {
+			ctx = trace.ContextWithSpanContext(ctx, unsampledSpanContext())
+		}
+	}
 	wirePropagator.Inject(ctx, propagation.HeaderCarrier(header))
 }
 

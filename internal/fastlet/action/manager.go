@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"sort"
 	"strconv"
@@ -17,9 +18,11 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -28,6 +31,12 @@ const (
 	requestPath    = "/_fastlet/v1/actions"
 	statusPath     = "/_fastlet/v1/actions/status"
 	defaultTimeout = 5 * time.Second
+	// Retry backoff bounds for background binding/hook convergence retries.
+	defaultRetryInitialBackoff = 250 * time.Millisecond
+	defaultRetryMaxBackoff     = 5 * time.Second
+	// Loopback HTTP connection pool sizing for high-concurrency Sandbox bursts.
+	defaultMaxIdleConns        = 128
+	defaultMaxIdleConnsPerHost = 64
 	// maxResponseSize bounds the management/status responses of the Sandbox
 	// Actions channel (status documents, invocation acks).
 	maxResponseSize = 32 << 10
@@ -56,8 +65,17 @@ type Caller interface {
 type HTTPCaller struct{ client *http.Client }
 
 func NewHTTPCaller() *HTTPCaller {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = defaultMaxIdleConns
+	transport.MaxIdleConnsPerHost = defaultMaxIdleConnsPerHost
 	return &HTTPCaller{client: &http.Client{
-		Timeout: defaultTimeout,
+		Timeout:   defaultTimeout,
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -95,7 +113,7 @@ func (c *HTTPCaller) Status(ctx context.Context, port int32, apiVersion string) 
 	return result, nil
 }
 
-func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionapi.Request) error {
+func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionapi.Request) (resultErr error) {
 	body, err := json.Marshal(invocation)
 	if err != nil {
 		return err
@@ -104,16 +122,25 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 	if err != nil {
 		return err
 	}
+	ctx, span := observability.StartClient(ctx, "action.handler.invoke",
+		attribute.String("http.request.method", http.MethodPost),
+		attribute.String("url.path", path),
+		attribute.String("fast_sandbox.action_operation", string(invocation.Operation)),
+		attribute.Int64("fast_sandbox.target_port", int64(port)),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint(port, path), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	observability.InjectHTTP(ctx, request.Header)
 	response, err := c.client.Do(request)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
 	responseBody, err := readBounded(response.Body)
 	if err != nil {
 		return err
@@ -136,7 +163,7 @@ func (c *HTTPCaller) Invoke(ctx context.Context, port int32, invocation actionap
 // actionapi.HeaderSandboxUID header so the Handler can scope per-subject
 // state by the fence-validated identity instead of caller-controlled path
 // segments.
-func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (int, []byte, error) {
+func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (_ int, _ []byte, resultErr error) {
 	if apiVersion == actionapi.APIVersionV2 {
 		if !owner.Valid() {
 			return 0, nil, errors.New("Actions v2 relay requires a complete Sandbox owner")
@@ -150,6 +177,12 @@ func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, o
 	if method == "" {
 		method = http.MethodPost
 	}
+	ctx, span := observability.StartClient(ctx, "action.handler.relay",
+		attribute.String("http.request.method", method),
+		attribute.String("url.path", path),
+		attribute.Int64("fast_sandbox.target_port", int64(port)),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	request, err := http.NewRequestWithContext(ctx, method, endpoint(port, path), bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
@@ -165,11 +198,13 @@ func (c *HTTPCaller) Relay(ctx context.Context, port int32, apiVersion string, o
 	if len(body) > 0 {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	observability.InjectHTTP(ctx, request.Header)
 	response, err := c.client.Do(request)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer response.Body.Close()
+	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
 	responseBody, err := readBoundedLimit(response.Body, maxRelayResponseSize)
 	if err != nil {
 		return 0, nil, err
@@ -283,6 +318,12 @@ type sandboxState struct {
 	attachment        Attachment
 	reachedHooks      []HookCheckpoint
 	terminating       bool
+
+	retryInFlight bool
+	retryDirty    bool
+	retryTraceCtx context.Context
+	retryAttempt  int
+	nextRetryAt   time.Time
 }
 
 func newSandboxState() *sandboxState {
@@ -323,8 +364,12 @@ type Manager struct {
 	// vault surface; empty disables the driver-invoked vault transfer.
 	vaultHandler string
 
-	execInitialBackoff time.Duration
-	execMaxBackoff     time.Duration
+	execInitialBackoff  time.Duration
+	execMaxBackoff      time.Duration
+	retryInitialBackoff time.Duration
+	retryMaxBackoff     time.Duration
+	now                 func() time.Time
+	baseCtx             context.Context
 
 	startOnce         sync.Once
 	probeMu           sync.Mutex
@@ -483,6 +528,9 @@ func (m *Manager) Start(ctx context.Context) {
 		if len(m.handlers) == 0 {
 			return
 		}
+		m.mu.Lock()
+		m.baseCtx = ctx
+		m.mu.Unlock()
 		go func() {
 			m.probe(ctx)
 			ticker := time.NewTicker(time.Second)
@@ -519,18 +567,17 @@ func (m *Manager) ValidateAPIVersion(version string) error {
 	return nil
 }
 
-func (m *Manager) probe(ctx context.Context) {
-	m.probeMu.Lock()
-	defer m.probeMu.Unlock()
-	type result struct {
-		handler apiv1alpha2.ActionHandler
-		status  actionapi.HandlerStatus
-		err     error
-	}
-	results := make([]result, 0, len(m.handlers))
+type handlerProbeResult struct {
+	handler apiv1alpha2.ActionHandler
+	status  actionapi.HandlerStatus
+	err     error
+}
+
+func (m *Manager) probeHandlers(ctx context.Context) []handlerProbeResult {
+	results := make([]handlerProbeResult, 0, len(m.handlers))
 	for _, handler := range m.handlers {
 		if handler.Exec != nil {
-			results = append(results, result{
+			results = append(results, handlerProbeResult{
 				handler: handler,
 				status:  actionapi.HandlerStatus{APIVersion: m.apiVersion, InstanceID: execLocalInstanceID, Ready: true, OwnerStatus: true},
 			})
@@ -540,17 +587,69 @@ func (m *Manager) probe(ctx context.Context) {
 		status, err := m.caller.Status(probeCtx, handler.TargetHTTPPort, m.apiVersion)
 		cancel()
 		if err == nil {
-			switch {
-			case status.APIVersion != m.apiVersion:
-				err = fmt.Errorf("Action Handler apiVersion %q does not match configured %q", status.APIVersion, m.apiVersion)
-			case !status.Ready:
-				err = errors.New("Action Handler is not ready")
-			case m.apiVersion == actionapi.APIVersionV2 && !status.OwnerStatus:
-				err = errors.New("Action Handler does not support owner-aware Actions v2")
-			}
+			err = m.validateHandlerStatus(status)
 		}
-		results = append(results, result{handler: handler, status: status, err: err})
+		results = append(results, handlerProbeResult{handler: handler, status: status, err: err})
 	}
+	return results
+}
+
+func (m *Manager) validateHandlerStatus(status actionapi.HandlerStatus) error {
+	switch {
+	case status.APIVersion != m.apiVersion:
+		return fmt.Errorf("Action Handler apiVersion %q does not match configured %q", status.APIVersion, m.apiVersion)
+	case !status.Ready:
+		return errors.New("Action Handler is not ready")
+	case m.apiVersion == actionapi.APIVersionV2 && !status.OwnerStatus:
+		return errors.New("Action Handler does not support owner-aware Actions v2")
+	default:
+		return nil
+	}
+}
+
+func (m *Manager) applyProbeResultsToState(ctx context.Context, state *sandboxState, results []handlerProbeResult, handlerRecovered map[string]bool) {
+	changed := false
+	recovered := false
+	state.mu.Lock()
+	for _, result := range results {
+		binding := state.bindings[result.handler.Name]
+		if binding == nil {
+			continue
+		}
+		switch {
+		case result.err != nil && binding.handlerInstanceID != "":
+			binding.handlerInstanceID = ""
+			binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
+			setBindingStatus(binding, apiv1alpha2.ActionFailed, fmt.Sprintf("Action Handler is unavailable: %v", result.err))
+			changed = true
+		case result.err == nil && binding.handlerInstanceID != "" && binding.handlerInstanceID != result.status.InstanceID:
+			binding.handlerInstanceID = ""
+			binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
+			setBindingStatus(binding, apiv1alpha2.ActionPending, "Action Handler restarted; SetBinding and reached Hooks will be replayed")
+			changed = true
+		}
+	}
+	for _, input := range state.desired {
+		if handlerRecovered[input.Handler] {
+			recovered = true
+			break
+		}
+	}
+	needsWork := m.stateNeedsConvergenceLocked(state)
+	uid := state.attachment.SandboxUID
+	state.mu.Unlock()
+	if changed && uid != "" {
+		m.notifyChanged(uid)
+	}
+	if needsWork {
+		m.scheduleRetry(ctx, state, changed || recovered)
+	}
+}
+
+func (m *Manager) probe(ctx context.Context) {
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+	results := m.probeHandlers(ctx)
 
 	m.mu.Lock()
 	ready, message := true, ""
@@ -558,7 +657,12 @@ func (m *Manager) probe(ctx context.Context) {
 	for _, state := range m.states {
 		states = append(states, state)
 	}
+	handlerRecovered := make(map[string]bool, len(results))
 	for _, result := range results {
+		prev, hadPrev := m.observed[result.handler.Name]
+		if result.err == nil && (!hadPrev || prev.err != nil || prev.instanceID != result.status.InstanceID) {
+			handlerRecovered[result.handler.Name] = true
+		}
 		m.observed[result.handler.Name] = handlerObservation{instanceID: result.status.InstanceID, err: result.err}
 		if result.err != nil {
 			ready = false
@@ -571,32 +675,7 @@ func (m *Manager) probe(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, state := range states {
-		changed := false
-		state.mu.Lock()
-		for _, result := range results {
-			binding := state.bindings[result.handler.Name]
-			if binding == nil {
-				continue
-			}
-			switch {
-			case result.err != nil && binding.handlerInstanceID != "":
-				binding.handlerInstanceID = ""
-				binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
-				setBindingStatus(binding, apiv1alpha2.ActionFailed, fmt.Sprintf("Action Handler is unavailable: %v", result.err))
-				changed = true
-			case result.err == nil && binding.handlerInstanceID != "" && binding.handlerInstanceID != result.status.InstanceID:
-				binding.handlerInstanceID = ""
-				binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
-				setBindingStatus(binding, apiv1alpha2.ActionPending, "Action Handler restarted; SetBinding and reached Hooks will be replayed")
-				changed = true
-			}
-		}
-		uid := state.attachment.SandboxUID
-		state.mu.Unlock()
-		if changed && uid != "" {
-			m.notifyChanged(uid)
-		}
-		go m.retryState(ctx, state)
+		m.applyProbeResultsToState(ctx, state, results, handlerRecovered)
 	}
 }
 
@@ -632,6 +711,13 @@ func (m *Manager) Reconcile(ctx context.Context, attachment Attachment, specGene
 // Handler I/O. Fastlet uses it before runtime creation so SetBinding can begin
 // immediately while runtime and data-plane work continue independently.
 func (m *Manager) RegisterDesired(attachment Attachment, specGeneration int64, desired []DesiredInput) error {
+	return m.RegisterDesiredContext(context.Background(), attachment, specGeneration, desired)
+}
+
+// RegisterDesiredContext is RegisterDesired carrying the caller's trace and
+// lifecycle identity into the immediate asynchronous SetBinding dispatch while
+// keeping delivery lifetime independent of the caller's cancellation.
+func (m *Manager) RegisterDesiredContext(ctx context.Context, attachment Attachment, specGeneration int64, desired []DesiredInput) error {
 	if specGeneration <= 0 || attachment.SandboxUID == "" || attachment.ID == "" || attachment.RuntimeInstanceID == "" {
 		return errors.New("positive specGeneration, Sandbox UID, attachment ID, and runtime instance ID are required")
 	}
@@ -649,7 +735,7 @@ func (m *Manager) RegisterDesired(attachment Attachment, specGeneration int64, d
 	if err := m.registerDesired(state, attachment, specGeneration, canonical, signature); err != nil {
 		return err
 	}
-	go m.retryState(context.Background(), state)
+	m.scheduleRetry(m.retryContextWithTrace(ctx), state, true)
 	return nil
 }
 
@@ -703,10 +789,10 @@ func (m *Manager) registerDesired(state *sandboxState, attachment Attachment, ge
 }
 
 func (m *Manager) ReachHook(ctx context.Context, sandboxUID string, attachment Attachment, hook actionapi.LifecycleHook, sequence int64) error {
-	if err := m.RecordHook(sandboxUID, attachment, hook, sequence); err != nil {
+	state, err := m.recordHook(sandboxUID, attachment, hook, sequence)
+	if err != nil {
 		return err
 	}
-	state := m.getState(sandboxUID)
 	if !state.lockOperations(ctx) {
 		return ctx.Err()
 	}
@@ -717,39 +803,64 @@ func (m *Manager) ReachHook(ctx context.Context, sandboxUID string, attachment A
 // RecordHook persists a locally observed lifecycle checkpoint and schedules
 // delivery without making runtime or data-plane progress wait on Handler I/O.
 func (m *Manager) RecordHook(sandboxUID string, attachment Attachment, hook actionapi.LifecycleHook, sequence int64) error {
-	if sequence <= 0 {
-		return errors.New("positive lifecycle sequence is required")
-	}
-	if sandboxUID == "" || attachment.SandboxUID != sandboxUID || attachment.ID == "" {
-		return errors.New("Sandbox UID and attachment ID are required for lifecycle Hook")
-	}
-	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
+	return m.RecordHookContext(context.Background(), sandboxUID, attachment, hook, sequence)
+}
+
+// RecordHookContext is RecordHook carrying the caller's trace and lifecycle
+// identity into the immediate asynchronous Hook dispatch while keeping delivery
+// lifetime independent of the caller's cancellation.
+func (m *Manager) RecordHookContext(ctx context.Context, sandboxUID string, attachment Attachment, hook actionapi.LifecycleHook, sequence int64) error {
+	state, err := m.recordHook(sandboxUID, attachment, hook, sequence)
+	if err != nil {
 		return err
 	}
+	m.scheduleRetry(m.retryContextWithTrace(ctx), state, true)
+	return nil
+}
+
+func (m *Manager) retryContextWithTrace(from context.Context) context.Context {
+	base := m.retryContext()
+	if from == nil {
+		return base
+	}
+	base = observability.WithIdentity(base, observability.IdentityFromContext(from))
+	return observability.InheritTrace(base, from)
+}
+
+func (m *Manager) recordHook(sandboxUID string, attachment Attachment, hook actionapi.LifecycleHook, sequence int64) (*sandboxState, error) {
+	if sequence <= 0 {
+		return nil, errors.New("positive lifecycle sequence is required")
+	}
+	if sandboxUID == "" || attachment.SandboxUID != sandboxUID || attachment.ID == "" {
+		return nil, errors.New("Sandbox UID and attachment ID are required for lifecycle Hook")
+	}
+	if err := m.ValidateAPIVersion(attachment.APIVersion); err != nil {
+		return nil, err
+	}
 	if hook != actionapi.LifecycleHookRuntimeReady && hook != actionapi.LifecycleHookDataPlaneReady {
-		return fmt.Errorf("unsupported lifecycle Hook %q", hook)
+		return nil, fmt.Errorf("unsupported lifecycle Hook %q", hook)
 	}
 	state, err := m.getOrCreateState(attachment)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	state.mu.Lock()
 	if state.terminating {
 		state.mu.Unlock()
-		return errors.New("Action Binding state is terminating")
+		return nil, errors.New("Action Binding state is terminating")
 	}
 	if state.attachment.ID == "" {
 		state.attachment = attachment
 	} else if state.attachment.ID != attachment.ID {
 		state.mu.Unlock()
-		return errors.New("lifecycle Hook targets a stale runtime attachment")
+		return nil, errors.New("lifecycle Hook targets a stale runtime attachment")
 	}
 	found := false
 	for index := range state.reachedHooks {
 		if state.reachedHooks[index].Name == hook {
 			if sequence < state.reachedHooks[index].Sequence {
 				state.mu.Unlock()
-				return errors.New("lifecycle Hook sequence is stale")
+				return nil, errors.New("lifecycle Hook sequence is stale")
 			}
 			state.reachedHooks[index].Sequence = sequence
 			found = true
@@ -769,8 +880,7 @@ func (m *Manager) RecordHook(sandboxUID string, attachment Attachment, hook acti
 	}
 	state.mu.Unlock()
 	m.notifyChanged(sandboxUID)
-	go m.retryState(context.Background(), state)
-	return nil
+	return state, nil
 }
 
 // unattachedBindingMessage is the Binding observation while desired state is
@@ -887,6 +997,8 @@ func (m *Manager) convergeLocked(ctx context.Context, state *sandboxState) error
 	if allReady {
 		state.appliedGeneration = generation
 	}
+	state.retryAttempt = 0
+	state.nextRetryAt = time.Time{}
 	state.mu.Unlock()
 	m.notifyChanged(attachment.SandboxUID)
 	return nil
@@ -1310,7 +1422,67 @@ func (m *Manager) Statuses(sandboxUID string) ([]fastletapi.ActionBindingStatus,
 	return statusesLocked(state, state.desired), state.appliedGeneration
 }
 
-func (m *Manager) retryState(parent context.Context, state *sandboxState) {
+func (m *Manager) nowTime() time.Time {
+	m.mu.RLock()
+	clock := m.now
+	m.mu.RUnlock()
+	if clock != nil {
+		return clock()
+	}
+	return time.Now()
+}
+
+func (m *Manager) retryContext() context.Context {
+	m.mu.RLock()
+	ctx := m.baseCtx
+	m.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (m *Manager) retryBackoffBounds() (time.Duration, time.Duration) {
+	m.mu.RLock()
+	initial, maxWait := m.retryInitialBackoff, m.retryMaxBackoff
+	m.mu.RUnlock()
+	if initial <= 0 {
+		initial = defaultRetryInitialBackoff
+	}
+	if maxWait <= 0 {
+		maxWait = defaultRetryMaxBackoff
+	}
+	if maxWait < initial {
+		maxWait = initial
+	}
+	return initial, maxWait
+}
+
+func retryBackoffDelay(attempt int, initial, maxWait time.Duration) time.Duration {
+	delay := initial
+	for step := 1; step < attempt; step++ {
+		if delay >= maxWait/2 {
+			delay = maxWait
+			break
+		}
+		delay *= 2
+	}
+	if delay > maxWait {
+		delay = maxWait
+	}
+	// Apply +/-25% jitter so concurrent sandboxes spread retries after a stall.
+	half := delay / 4
+	if half <= 0 {
+		return delay
+	}
+	jittered := delay - half + time.Duration(rand.Int64N(int64(2*half+1))) //nolint:gosec // backoff jitter does not require cryptographic randomness
+	if jittered > maxWait {
+		return maxWait
+	}
+	return jittered
+}
+
+func (m *Manager) attemptTimeout() time.Duration {
 	timeout := defaultTimeout * time.Duration(max(1, len(m.handlers)))
 	_, maxBackoff := m.execBackoffBounds()
 	for _, handler := range m.handlers {
@@ -1319,23 +1491,238 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 				time.Duration(handler.Exec.MaxRetries)*maxBackoff
 		}
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
-	if !state.lockOperations(ctx) {
+	return timeout
+}
+
+// stateNeedsConvergenceLocked reports whether state has any unapplied binding,
+// removal, reached lifecycle hook, or unparked unattached binding. Callers
+// hold state.mu (RLock or Lock).
+func (m *Manager) stateNeedsConvergenceLocked(state *sandboxState) bool {
+	if state.terminating || state.desiredGeneration <= 0 {
+		return false
+	}
+	if state.attachment.IP == "" {
+		return unattachedBindingsNeedParkingLocked(state)
+	}
+	if hasRemovedBindingsLocked(state) {
+		return true
+	}
+	if needsWork, stop := desiredBindingsNeedApplyLocked(state); stop {
+		return needsWork
+	}
+	if needsWork, stop := m.reachedHooksNeedApplyLocked(state); stop {
+		return needsWork
+	}
+	return m.bindingOrderOrReadinessNeedsWorkLocked(state)
+}
+
+func unattachedBindingsNeedParkingLocked(state *sandboxState) bool {
+	for _, input := range state.desired {
+		binding := state.bindings[input.Handler]
+		if binding == nil || binding.status.State != string(apiv1alpha2.ActionPending) || binding.status.Message != unattachedBindingMessage {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRemovedBindingsLocked(state *sandboxState) bool {
+	desiredByName := make(map[string]struct{}, len(state.desired))
+	for _, input := range state.desired {
+		desiredByName[input.Handler] = struct{}{}
+	}
+	for _, name := range state.order {
+		if _, found := desiredByName[name]; !found {
+			return true
+		}
+	}
+	return false
+}
+
+func desiredBindingsNeedApplyLocked(state *sandboxState) (needsWork bool, stop bool) {
+	for _, input := range state.desired {
+		binding := state.bindings[input.Handler]
+		if binding == nil {
+			return true, true
+		}
+		if binding.terminalFailed && binding.attachmentID == state.attachment.ID {
+			return false, true
+		}
+		if binding.appliedGeneration != state.desiredGeneration ||
+			binding.digest != input.Digest ||
+			binding.attachmentID != state.attachment.ID ||
+			binding.handlerInstanceID == "" {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+func (m *Manager) reachedHooksNeedApplyLocked(state *sandboxState) (needsWork bool, stop bool) {
+	for _, checkpoint := range state.reachedHooks {
+		for _, input := range state.desired {
+			if !m.subscribes(input.Handler, checkpoint.Name) {
+				continue
+			}
+			binding := state.bindings[input.Handler]
+			if binding == nil {
+				return true, true
+			}
+			if binding.terminalFailed && binding.attachmentID == state.attachment.ID {
+				return false, true
+			}
+			if binding.appliedHooks[checkpoint.Name] < checkpoint.Sequence {
+				return true, true
+			}
+		}
+	}
+	return false, false
+}
+
+func (m *Manager) bindingOrderOrReadinessNeedsWorkLocked(state *sandboxState) bool {
+	if len(state.order) != len(state.desired) {
+		return true
+	}
+	allReady := true
+	for index, input := range state.desired {
+		if state.order[index] != input.Handler {
+			return true
+		}
+		binding := state.bindings[input.Handler]
+		if binding == nil {
+			return true
+		}
+		if binding.status.State != string(apiv1alpha2.ActionReady) {
+			allReady = false
+			// Exec handlers waiting on an unreached lifecycle hook legitimately
+			// stay Pending until RecordHook arrives.
+			if handler := m.byName[input.Handler]; handler.Exec != nil {
+				continue
+			}
+			return true
+		}
+	}
+	return allReady && state.appliedGeneration != state.desiredGeneration
+}
+
+// scheduleRetry launches at most one background convergence goroutine per
+// sandbox. When immediate is true (new desired state, lifecycle hook, or
+// handler recovery/restart), backoff is cleared and any in-flight retry is
+// flagged to schedule another attempt after releasing state.op.
+func (m *Manager) scheduleRetry(parent context.Context, state *sandboxState, immediate bool) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return
+	}
+	now := m.nowTime()
+	state.mu.Lock()
+	if state.terminating {
+		state.mu.Unlock()
+		return
+	}
+	if immediate {
+		state.retryAttempt = 0
+		state.nextRetryAt = time.Time{}
+	}
+	if state.retryInFlight {
+		if immediate {
+			state.retryDirty = true
+			state.retryTraceCtx = parent
+		}
+		state.mu.Unlock()
+		return
+	}
+	if !immediate && !state.nextRetryAt.IsZero() && now.Before(state.nextRetryAt) {
+		state.mu.Unlock()
+		return
+	}
+	state.retryInFlight = true
+	state.retryDirty = false
+	state.retryTraceCtx = nil
+	state.mu.Unlock()
+	go m.retryState(parent, state)
+}
+
+func (m *Manager) retryState(parent context.Context, state *sandboxState) {
+	defer func() {
+		state.mu.Lock()
+		state.retryInFlight = false
+		rerunCtx := state.retryTraceCtx
+		state.retryTraceCtx = nil
+		if rerunCtx == nil || rerunCtx.Err() != nil {
+			rerunCtx = parent
+		}
+		if rerunCtx == nil || rerunCtx.Err() != nil {
+			rerunCtx = m.retryContext()
+		}
+		rerun := state.retryDirty && !state.terminating && rerunCtx.Err() == nil
+		if rerun {
+			state.retryDirty = false
+			state.retryInFlight = true
+		}
+		state.mu.Unlock()
+		if rerun {
+			go m.retryState(rerunCtx, state)
+		}
+	}()
+
+	// Acquire per-sandbox operation ownership BEFORE starting the attempt
+	// deadline so a retry waiting behind another operation gets a full timeout
+	// rather than waking up with milliseconds remaining. Scope state.op to one
+	// attempt: deferred unlock runs before the deferred rescheduler above so
+	// queued operations (such as DeleteOwned) acquire state.op before any
+	// retryDirty follow-up attempt starts.
+	if !state.lockOperations(parent) {
 		return
 	}
 	defer state.unlockOperations()
-	state.mu.RLock()
+
+	state.mu.Lock()
 	terminating := state.terminating
 	sandboxUID := state.attachment.SandboxUID
-	state.mu.RUnlock()
-	if !terminating {
-		if convergeErr := m.convergeLocked(ctx, state); convergeErr != nil {
-			// The retry loop swallows nothing else; without this line a
-			// persistently failing hook converge is invisible.
-			klog.V(2).InfoS("sandbox action retry converge failed", "sandbox", sandboxUID, "err", convergeErr)
-		}
+	needsWork := !terminating && m.stateNeedsConvergenceLocked(state)
+	state.retryDirty = false
+	if !terminating && !needsWork {
+		state.retryAttempt = 0
+		state.nextRetryAt = time.Time{}
 	}
+	state.mu.Unlock()
+
+	if terminating || !needsWork {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(parent, m.attemptTimeout())
+	convergeErr := m.convergeLocked(ctx, state)
+	cancel()
+	if convergeErr == nil {
+		return
+	}
+
+	// The retry loop swallows nothing else; without this line a
+	// persistently failing hook converge is invisible.
+	klog.V(2).InfoS("sandbox action retry converge failed", "sandbox", sandboxUID, "err", convergeErr)
+
+	now := m.nowTime()
+	initialBackoff, maxBackoff := m.retryBackoffBounds()
+	state.mu.Lock()
+	if state.terminating || parent.Err() != nil {
+		state.mu.Unlock()
+		return
+	}
+	if state.retryDirty {
+		// Leave retryDirty intact so the deferred scheduler starts the next
+		// attempt after state.op is released.
+		state.retryAttempt = 0
+		state.nextRetryAt = time.Time{}
+		state.mu.Unlock()
+		return
+	}
+	state.retryAttempt++
+	state.nextRetryAt = now.Add(retryBackoffDelay(state.retryAttempt, initialBackoff, maxBackoff))
+	state.mu.Unlock()
 }
 
 func (m *Manager) handlerInstance(name string) (string, error) {

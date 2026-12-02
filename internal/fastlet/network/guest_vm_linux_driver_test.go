@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -76,42 +77,36 @@ func TestGuestVMNetNSDriverPrepare(t *testing.T) {
 	joined := strings.Join(runner.commands, "\n")
 	// The tap is created INSIDE the slot netns with the fixed name, no
 	// bridge membership.
-	require.Contains(t, joined, "ip netns exec ns-1 ip tuntap add dev vmtap0 mode tap")
-	require.Contains(t, joined, "ip netns exec ns-1 ip link set vmtap0 address "+guestnetwork.GatewayMAC)
+	require.Contains(t, joined, "ip -n ns-1 tuntap add dev vmtap0 mode tap")
+	require.Contains(t, joined, "ip -n ns-1 link set vmtap0 address "+guestnetwork.GatewayMAC)
 	require.Less(t, strings.Index(joined, "address "+guestnetwork.GatewayMAC), strings.Index(joined, "link set vmtap0 up"))
-	require.Contains(t, joined, "ip netns exec ns-1 ip link set vmtap0 mtu 1400")
-	require.Contains(t, joined, "ip netns exec ns-1 ip link set vmtap0 up")
+	require.Contains(t, joined, "ip -n ns-1 link set vmtap0 mtu 1400")
+	require.Contains(t, joined, "ip -n ns-1 link set vmtap0 up")
 	require.NotContains(t, joined, "link set vmtap0 master")
-	// Proxy ARP on the tap only (NOT conf.all: the all knob would make
-	// eth0 proxy-answer the whole private CIDR and poison the host
-	// neighbour cache), so the guest resolves its baked gateway address
-	// and its replies and egress flow through the namespace.
-	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.conf.vmtap0.proxy_arp=1")
+	// Required sysctls are combined into one call: proxy ARP on the tap only
+	// (NOT conf.all), proxy_delay=0 to avoid the 800ms ARP stall, and ip_forward=1.
+	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.conf.vmtap0.proxy_arp=1 net.ipv4.neigh.vmtap0.proxy_delay=0 net.ipv4.ip_forward=1")
 	require.NotContains(t, joined, "net.ipv4.conf.all.proxy_arp=1")
-	// Proxy ARP replies must not pay the default 800ms proxy_delay: the
-	// guest's first egress packet after restore blocks on the gateway reply.
-	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.vmtap0.proxy_delay=0")
-	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.ip_forward=1")
-	// Faster ARP re-resolution on both namespace devices (the guest resolves
-	// its baked gateway through the proxy-ARP tap; egress resolves the host
-	// gateway through eth0).
-	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=100")
-	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.eth0.retrans_time_ms=100")
-	// The forward rules accept the gateway, guest egress and ingress,
-	// reject siblings (only traffic originating from the tap to the private
-	// CIDR), and accept established connections.
+	// Best-effort ARP retransmit tuning is combined into one call.
+	require.Contains(t, joined, "ip netns exec ns-1 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=100 net.ipv4.neigh.eth0.retrans_time_ms=100")
+	// The filter rules (OUTPUT + FORWARD) accept the gateway, reject siblings,
+	// accept guest egress/ingress, and accept established connections — without
+	// redundant -C probes on a fresh namespace.
+	require.Contains(t, joined, "ip netns exec ns-1 iptables -A OUTPUT -d 10.17.0.1/32 -j ACCEPT")
+	require.Contains(t, joined, "ip netns exec ns-1 iptables -A OUTPUT -d 10.17.0.0/16 -j REJECT")
 	require.Contains(t, joined, "ip netns exec ns-1 iptables -A FORWARD -d 10.17.0.1/32 -j ACCEPT")
 	require.Contains(t, joined, "ip netns exec ns-1 iptables -A FORWARD -i vmtap0 -o eth0 -d 10.17.0.0/16 -j REJECT")
 	require.Contains(t, joined, "ip netns exec ns-1 iptables -A FORWARD -i vmtap0 -o eth0 -j ACCEPT")
 	require.Contains(t, joined, "ip netns exec ns-1 iptables -A FORWARD -i eth0 -o vmtap0 -j ACCEPT")
 	require.Contains(t, joined, "ip netns exec ns-1 iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+	require.NotContains(t, joined, "ip netns exec ns-1 iptables -C ")
 	// The guest-specific NAT rules are applied per restore, not at slot
 	// preparation (the baked guest address is unknown when the slot is
 	// prepared): no in-namespace DNAT/SNAT/route yet (the host MASQUERADE
 	// from the Linux base is unrelated).
 	require.NotContains(t, joined, "ip netns exec ns-1 iptables -t nat -A PREROUTING")
 	require.NotContains(t, joined, "ip netns exec ns-1 iptables -t nat -A POSTROUTING")
-	require.NotContains(t, joined, "ip netns exec ns-1 ip route add")
+	require.NotContains(t, joined, "ip -n ns-1 route replace")
 	// An empty slot tap gets the fixed name for consumers.
 	slot.GuestTap = ""
 	require.NoError(t, driver.Prepare(context.Background(), slot))
@@ -161,20 +156,21 @@ func TestGuestVMNetNSDriverDestroy(t *testing.T) {
 	runner := &failCheckRunner{}
 	driver := NewGuestVMNetNSDriver(LinuxDriverConfig{Runner: runner, ResolverPath: "/etc/resolv.conf"})
 	slot := &Slot{
-		NetNSName: "ns-1", HostVeth: "fh-1",
+		NetNSName: "ns-1", HostVeth: "fh-1", Bridge: "fsb0",
 		Address: "10.17.0.2/16", IP: "10.17.0.2", PrivateCIDR: "10.17.0.0/16",
 		Gateway: "10.17.0.1", GuestTap: "fc-abc123", GuestIP: "10.17.0.9",
 	}
 	require.NoError(t, driver.Destroy(context.Background(), slot))
 
 	joined := strings.Join(runner.commands, "\n")
-	// The rules are deleted inside the namespace before the netns itself:
-	// the applied guest NAT rules first, then the static forward rules.
-	require.Contains(t, joined, "ip netns exec ns-1 iptables -t nat -D PREROUTING -d 10.17.0.2/32 -j DNAT --to-destination 10.17.0.9")
-	require.Contains(t, joined, "ip netns exec ns-1 iptables -t nat -D POSTROUTING -s 10.17.0.9/32 -j SNAT --to-source 10.17.0.2")
-	require.Contains(t, joined, "ip netns exec ns-1 iptables -D FORWARD -i vmtap0 -o eth0 -j ACCEPT")
-	require.Contains(t, joined, "ip netns exec ns-1 iptables -D FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
-	require.Contains(t, joined, "ip netns delete ns-1")
+	// Deleting the slot namespace reclaims all in-namespace netfilter tables
+	// and the tap atomically: Destroy must invoke zero iptables commands.
+	require.NotContains(t, joined, "iptables")
+	require.Equal(t, []string{
+		"ip link delete fh-1",
+		"ip neigh del 10.17.0.2 dev fsb0",
+		"ip netns delete ns-1",
+	}, runner.commands)
 	// The tap lives inside the namespace and vanishes with it; no explicit
 	// tap deletion (the host veth deletion is the Linux base destroy).
 	require.NotContains(t, joined, "link del vmtap0")
@@ -213,13 +209,15 @@ func TestGuestVMNetNSDriverValidate(t *testing.T) {
 // batchRunner preserves the legacy command fake and records stdin transactions.
 type batchRunner struct {
 	failCheckRunner
-	inputs   []string
-	inputErr error
+	inputs        []string
+	inputErr      error
+	inputErrMatch string
 }
 
 func (r *batchRunner) RunInput(ctx context.Context, input []byte, command string, args ...string) ([]byte, error) {
+	line := command + " " + strings.Join(args, " ")
 	r.inputs = append(r.inputs, string(input))
-	if r.inputErr != nil {
+	if r.inputErr != nil && (r.inputErrMatch == "" || strings.Contains(line, r.inputErrMatch)) {
 		return nil, r.inputErr
 	}
 	return r.Run(ctx, command, args...)
@@ -233,17 +231,55 @@ func TestGuestNATBatchPrepareAndReplay(t *testing.T) {
 	require.True(t, slot.GuestNATBatch)
 	// Prepare pre-warms the default BakedGuestIP (gateway + 2 = 10.17.0.3).
 	require.Equal(t, "10.17.0.3", slot.GuestIP)
-	require.Contains(t, strings.Join(runner.commands, "\n"), "ip -n ns-1 route replace 10.17.0.3/32 dev vmtap0")
-	require.Contains(t, runner.inputs[0], "-A PREROUTING -j FSB_GUEST_DNAT")
-	require.Contains(t, runner.inputs[0], "-A POSTROUTING -j FSB_GUEST_SNAT")
-	require.Contains(t, runner.inputs[0], "-A FSB_GUEST_DNAT -d 10.17.0.2/32 -j DNAT --to-destination 10.17.0.3")
-	require.Contains(t, runner.inputs[0], "-A FSB_GUEST_SNAT -s 10.17.0.3/32 -j SNAT --to-source 10.17.0.2")
+	// 3 stdin transactions: host ip -batch -, netns ip -batch -, combined iptables-restore --noflush.
+	require.Len(t, runner.inputs, 3)
+	require.Equal(t,
+		"link add fh-1 mtu 1400 type veth peer name fp-1\n"+
+			"link set fh-1 master fsb0\n"+
+			"link set fh-1 up\n"+
+			"link set fp-1 netns ns-1\n",
+		runner.inputs[0],
+	)
+	require.Equal(t,
+		"link set lo up\n"+
+			"link set fp-1 name eth0\n"+
+			"link set eth0 mtu 1400\n"+
+			"addr add 10.17.0.2/16 dev eth0\n"+
+			"link set eth0 up\n"+
+			"route add default via 10.17.0.1 dev eth0\n"+
+			"tuntap add dev vmtap0 mode tap\n"+
+			"link set vmtap0 address "+guestnetwork.GatewayMAC+"\n"+
+			"link set vmtap0 mtu 1400\n"+
+			"link set vmtap0 up\n"+
+			"route replace 10.17.0.3/32 dev vmtap0\n",
+		runner.inputs[1],
+	)
+	require.Equal(t,
+		"*filter\n"+
+			"-A OUTPUT -d 10.17.0.1/32 -j ACCEPT\n"+
+			"-A OUTPUT -d 10.17.0.0/16 -j REJECT\n"+
+			"-A FORWARD -d 10.17.0.1/32 -j ACCEPT\n"+
+			"-A FORWARD -i vmtap0 -o eth0 -d 10.17.0.0/16 -j REJECT\n"+
+			"-A FORWARD -i vmtap0 -o eth0 -j ACCEPT\n"+
+			"-A FORWARD -i eth0 -o vmtap0 -j ACCEPT\n"+
+			"-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n"+
+			"COMMIT\n"+
+			"*nat\n"+
+			":FSB_GUEST_DNAT - [0:0]\n"+
+			":FSB_GUEST_SNAT - [0:0]\n"+
+			"-A PREROUTING -j FSB_GUEST_DNAT\n"+
+			"-A POSTROUTING -j FSB_GUEST_SNAT\n"+
+			"-A FSB_GUEST_DNAT -d 10.17.0.2/32 -j DNAT --to-destination 10.17.0.3\n"+
+			"-A FSB_GUEST_SNAT -s 10.17.0.3/32 -j SNAT --to-source 10.17.0.2\n"+
+			"COMMIT\n",
+		runner.inputs[2],
+	)
 
 	// Fast path: ApplyGuest for the pre-warmed BakedGuestIP skips route + iptables execs.
 	runner.commands = nil
 	require.NoError(t, driver.ApplyGuest(context.Background(), slot, "10.17.0.3"))
 	require.Empty(t, runner.commands)
-	require.Len(t, runner.inputs, 1)
+	require.Len(t, runner.inputs, 3)
 
 	// Switching to a different guestIP runs route replace + iptables-restore once.
 	runner.commands = nil
@@ -252,25 +288,44 @@ func TestGuestNATBatchPrepareAndReplay(t *testing.T) {
 	require.Len(t, runner.commands, 2)
 	require.Equal(t, "ip -n ns-1 route replace 10.17.0.9/32 dev vmtap0", runner.commands[0])
 	require.Equal(t, "ip netns exec ns-1 iptables-restore --noflush", runner.commands[1])
-	require.Contains(t, runner.inputs[1], "-A FSB_GUEST_DNAT -d 10.17.0.2/32 -j DNAT --to-destination 10.17.0.9")
-	require.Contains(t, runner.inputs[1], "-A FSB_GUEST_SNAT -s 10.17.0.9/32 -j SNAT --to-source 10.17.0.2")
-	require.NotContains(t, runner.inputs[1], "-A PREROUTING")
-	require.NotContains(t, runner.inputs[1], "-F")
+	require.Contains(t, runner.inputs[3], "-A FSB_GUEST_DNAT -d 10.17.0.2/32 -j DNAT --to-destination 10.17.0.9")
+	require.Contains(t, runner.inputs[3], "-A FSB_GUEST_SNAT -s 10.17.0.9/32 -j SNAT --to-source 10.17.0.2")
+	require.NotContains(t, runner.inputs[3], "-A PREROUTING")
+	require.NotContains(t, runner.inputs[3], "-F")
 
 	// Re-applying the same guestIP hits the fast path with zero execs.
 	runner.commands = nil
 	require.NoError(t, driver.ApplyGuest(context.Background(), slot, "10.17.0.9"))
 	require.Empty(t, runner.commands)
-	require.Len(t, runner.inputs, 2)
+	require.Len(t, runner.inputs, 4)
 
 	// Switching again replaces the NAT rules cleanly.
 	require.NoError(t, driver.ApplyGuest(context.Background(), slot, "10.17.0.10"))
 	require.Equal(t, "10.17.0.10", slot.GuestIP)
-	require.NotContains(t, runner.inputs[2], "10.17.0.9")
+	require.NotContains(t, runner.inputs[4], "10.17.0.9")
+
+	// Steady-state second slot Prepare executes only 6 subprocesses total (zero individual iptables).
+	slot2 := guestVMSlotForTest(t.TempDir())
+	slot2.NetNSName = "ns-2"
+	slot2.HostVeth = "fh-2"
+	slot2.PeerVeth = "fp-2"
+	slot2.Address = "10.17.0.4/16"
+	slot2.IP = "10.17.0.4"
+	runner.commands = nil
+	runner.inputs = nil
+	require.NoError(t, driver.Prepare(context.Background(), slot2))
+	require.Equal(t, []string{
+		"ip netns add ns-2",
+		"ip -batch -",
+		"ip -n ns-2 -batch -",
+		"ip netns exec ns-2 sysctl -w net.ipv4.conf.vmtap0.proxy_arp=1 net.ipv4.neigh.vmtap0.proxy_delay=0 net.ipv4.ip_forward=1",
+		"ip netns exec ns-2 sysctl -w net.ipv4.neigh.vmtap0.retrans_time_ms=100 net.ipv4.neigh.eth0.retrans_time_ms=100",
+		"ip netns exec ns-2 iptables-restore --noflush",
+	}, runner.commands)
 }
 
 func TestGuestNATBatchFailureDoesNotFallback(t *testing.T) {
-	runner := &batchRunner{inputErr: errors.New("transaction failed")}
+	runner := &batchRunner{inputErr: errors.New("transaction failed"), inputErrMatch: "iptables-restore"}
 	driver := NewGuestVMNetNSDriver(LinuxDriverConfig{Runner: runner})
 	slot := guestVMSlotForTest(t.TempDir())
 	require.ErrorContains(t, driver.Prepare(context.Background(), slot), "prepare guest NAT chains")
@@ -298,6 +353,15 @@ func TestExecRunnerInputAndCancellation(t *testing.T) {
 	cancel()
 	_, err = (ExecRunner{}).RunInput(ctx, []byte("transaction"), "sh", "-c", "cat")
 	require.Error(t, err)
+
+	// Canceling a command with background grandchildren inheriting stdout must
+	// kill the process group and return promptly without waiting for sleep.
+	treeCtx, treeCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer treeCancel()
+	started := time.Now()
+	_, err = (ExecRunner{}).RunInput(treeCtx, nil, "sh", "-c", "sleep 30 & wait")
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 2*time.Second)
 }
 
 func TestGuestNATBatchStateCompatibility(t *testing.T) {

@@ -50,10 +50,9 @@ type SandboxReconciler struct {
 	MaxConcurrentReconciles int
 }
 
-func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (_ ctrl.Result, resultErr error) {
+func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
+	ctx = observability.WithoutTracing(ctx)
 	ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: request.Namespace, SandboxName: request.Name})
-	ctx, span := observability.Start(ctx, "controller.reconcile Sandbox")
-	defer func() { observability.End(span, resultErr) }()
 	var sandbox apiv1alpha2.Sandbox
 	if err := r.Get(ctx, request.NamespacedName, &sandbox); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)

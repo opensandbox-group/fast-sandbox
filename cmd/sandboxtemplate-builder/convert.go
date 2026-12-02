@@ -129,6 +129,86 @@ func guestInitPath(spec apiv1alpha2.SandboxTemplateSpec) string {
 	return defaultGuestInit
 }
 
+// writeTrustedExecdFile replaces target with payload on a fresh inode: the
+// source image may ship its own /opt/opensandbox entry owned by a workload
+// UID, hard-linked, or a symlink, and an in-place overwrite would keep that
+// inode — leaving a file execd executes writable (or redirectable) by
+// unprivileged guests. Removing first makes the fresh file inherit the
+// builder's ownership; O_EXCL refuses any surviving link; the explicit
+// chmod removes umask dependence.
+func writeTrustedExecdFile(target string, payload []byte) error {
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755) //nolint:gosec // executable file mode inside the built rootfs image
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(target, 0o755)
+}
+
+// ensureTrustedAssetsDir rebuilds /opt/opensandbox so the execd assets land
+// on a fresh builder-owned tree inside a non-writable parent: unlink and
+// rename are governed by the parent directory's permissions, so a source
+// image that bakes /opt/opensandbox (or /opt itself) with a workload UID as
+// owner could discard or swap the trusted files no matter how the files
+// themselves are protected. Rebuilding also drops any image-baked content
+// under the path — everything execd resolves from /opt/opensandbox must
+// come from the trusted execd image, never the workload-controlled source
+// image. In the builder the fresh tree is root-owned (loop mounts require
+// root); the explicit chown only has to repair a baked-in /opt and is
+// skipped when unprivileged (unit tests own the fresh tree themselves).
+func ensureTrustedAssetsDir(opt string) error {
+	if err := os.RemoveAll(opt); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(opt, 0o755); err != nil {
+		return err
+	}
+	parent := filepath.Dir(opt)
+	if err := os.Chmod(parent, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(opt, 0o755); err != nil {
+		return err
+	}
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	return os.Chown(parent, 0, 0)
+}
+
+// injectExecdAssets stages the runtime files extracted from the execd image
+// into /opt/opensandbox. A file missing from the image is a warning, not an
+// error, so older execd images keep building.
+func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir, opt string) error {
+	execdRoot := filepath.Join(workdir, "execd-root")
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
+		source := filepath.Join(execdRoot, name)
+		if info, err := os.Stat(source); err == nil && info.Mode().IsRegular() {
+			payload, err := os.ReadFile(source)
+			if err != nil {
+				return err
+			}
+			if err := writeTrustedExecdFile(filepath.Join(opt, name), payload); err != nil {
+				return err
+			}
+		} else if spec.Execd != "" {
+			// execd is requested but this file is missing from the image:
+			// warn instead of failing silently.
+			klog.V(2).InfoS("execd file missing from execd image", "file", name, execdAssetName, spec.Execd)
+		}
+	}
+	return nil
+}
+
 // injectRuntime writes the execd files, the rendered guest init, the sandbox
 // env, and /etc/hosts into the mounted rootfs, returning the baked MITM CA
 // lineage (nil when none).
@@ -138,25 +218,11 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 		return nil, err
 	}
 	opt := filepath.Join(mountPoint, "opt", "opensandbox")
-	if err := os.MkdirAll(opt, 0o755); err != nil {
+	if err := ensureTrustedAssetsDir(opt); err != nil {
 		return nil, err
 	}
-	execdRoot := filepath.Join(workdir, "execd-root")
-	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "bwrap"} {
-		source := filepath.Join(execdRoot, name)
-		if info, err := os.Stat(source); err == nil && info.Mode().IsRegular() {
-			payload, err := os.ReadFile(source)
-			if err != nil {
-				return nil, err
-			}
-			if err := os.WriteFile(filepath.Join(opt, name), payload, 0o755); err != nil { //nolint:gosec // executable file mode inside the built rootfs image
-				return nil, err
-			}
-		} else if spec.Execd != "" {
-			// execd is requested but this file is missing from the image:
-			// warn instead of failing silently.
-			klog.V(2).InfoS("execd file missing from execd image", "file", name, execdAssetName, spec.Execd)
-		}
+	if err := injectExecdAssets(spec, workdir, opt); err != nil {
+		return nil, err
 	}
 	injectStaticBusybox(mountPoint)
 

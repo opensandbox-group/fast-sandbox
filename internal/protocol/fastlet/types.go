@@ -278,6 +278,9 @@ const CapabilityRootfsBootCreate = "rootfsBootCreate"
 
 const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
 
+// HeartbeatPath is the periodic heartbeat, excluded from tracing on both sides.
+const HeartbeatPath = "/api/v2/fastlet/heartbeat"
+
 type WarmImageState struct {
 	Image   string `json:"image"`
 	State   string `json:"state"`

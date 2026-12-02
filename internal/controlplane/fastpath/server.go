@@ -83,6 +83,8 @@ func (s *Server) CreateSandbox(ctx context.Context, request *fastpathv2.CreateSa
 func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
 	started := time.Now()
 	acceptedObserved := false
+	var acceptedPath string
+	var runtimeStarted time.Time
 	defer func() {
 		success := "true"
 		if resultErr != nil {
@@ -93,12 +95,12 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		if !acceptedObserved {
 			observeCreateAccepted("rejected", started, resultErr)
 		}
+		logCreateSummary(ctx, started, runtimeStarted, acceptedPath, resultErr)
 	}()
 
 	if err := s.validateCreateRequest(request); err != nil {
 		return nil, err
 	}
-	prepStarted := time.Now()
 	completion, err := parseCreateCompletion(request.Completion)
 	if err != nil {
 		return nil, err
@@ -156,15 +158,14 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		if err != nil {
 			return nil, err
 		}
-		observeCreateAccepted("idempotent", started, nil)
+		acceptedPath = "idempotent"
+		observeCreateAccepted(acceptedPath, started, nil)
 		acceptedObserved = true
-		runtimeStarted := time.Now()
+		runtimeStarted = time.Now()
 		observed, provisionErr := s.provisionRuntime(ctx, accepted, completion.fastlet)
 		if provisionErr != nil {
 			return nil, provisionErr
 		}
-		klog.FromContext(ctx).Info("fastpath sandbox create retry completed",
-			"total", time.Since(started).String(), "runtime", time.Since(runtimeStarted).String())
 		return &fastpathv2.CreateSandboxResponse{
 			Sandbox: sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
 		}, nil
@@ -176,30 +177,33 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		return nil, err
 	}
 	if accepted.created {
-		observeCreateAccepted("crd", started, nil)
+		acceptedPath = "crd"
 	} else {
-		observeCreateAccepted("idempotent", started, nil)
+		acceptedPath = "idempotent"
 	}
+	observeCreateAccepted(acceptedPath, started, nil)
 	acceptedObserved = true
-	prepDur := time.Since(prepStarted)
 	if len(accepted.candidates) == 0 {
 		return nil, status.Error(codes.Unavailable, "Sandbox intent is persisted but assignment is not ready")
 	}
 
-	runtimeStarted := time.Now()
+	runtimeStarted = time.Now()
 	observed, err := s.provisionRuntime(ctx, accepted, completion.fastlet)
-	runtimeDur := time.Since(runtimeStarted)
 	if err != nil {
 		return nil, err
 	}
-	klog.FromContext(ctx).Info("fastpath sandbox created",
-		"total", time.Since(started).String(),
-		"prep", prepDur.String(),
-		"runtime", runtimeDur.String(),
-	)
 	return &fastpathv2.CreateSandboxResponse{
 		Sandbox: sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
 	}, nil
+}
+
+func logCreateSummary(ctx context.Context, started, runtimeStarted time.Time, path string, err error) {
+	if err != nil || runtimeStarted.IsZero() {
+		return
+	}
+	klog.FromContext(ctx).Info("fastpath sandbox created",
+		"path", path, "total", time.Since(started).String(),
+		"prep", runtimeStarted.Sub(started).String(), "runtime", time.Since(runtimeStarted).String())
 }
 
 func (s *Server) validateCreateRequest(request *fastpathv2.CreateSandboxRequest) error {
@@ -308,7 +312,7 @@ func fastPathRuntimeParameters(pool *apiv1alpha2.SandboxPool, sandbox *apiv1alph
 }
 
 func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, stableKey string, parameters orchestration.RuntimeParameters) ([]placement.FastletInfo, assignment.AssignmentEnvelope, error) {
-	_, finishCandidates := startCreateStage(ctx, "candidate_selection")
+	finishCandidates := observeCreateStage("candidate_selection")
 	rankedFastlets, err := orchestrator.FastPathCandidatesMatching(sandbox, stableKey, parameters, nil)
 	finishCandidates(err)
 	if err != nil {
@@ -352,10 +356,12 @@ func (s *Server) acceptCreateIntent(ctx context.Context, plan plannedCreate) (*a
 	return nil, grpcKubernetesError(createErr)
 }
 
-func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreate) (*acceptedCreate, bool, error) {
+func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreate) (accepted *acceptedCreate, found bool, err error) {
+	ctx, span := observability.Start(ctx, "fastpath.create.intent_adopt")
+	defer func() { observability.End(span, err) }()
 	var existing apiv1alpha2.Sandbox
 	getContext, finishRead := startCreateStage(ctx, "idempotency_read")
-	err := s.K8sClient.Get(getContext, client.ObjectKeyFromObject(plan.sandbox), &existing)
+	err = s.K8sClient.Get(getContext, client.ObjectKeyFromObject(plan.sandbox), &existing)
 	finishRead(err)
 	if apierrors.IsNotFound(err) {
 		return nil, false, nil
@@ -429,8 +435,8 @@ func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate,
 				return nil, err
 			}
 		}
-		fastletContext, finishFastletCreate := startCreateStage(ctx, "fastlet_create")
-		response, callErr := s.Orchestrator.CreateRuntimeOnCandidateWithCompletion(fastletContext, accepted.sandbox, candidate, accepted.assignment, completion, accepted.parameters)
+		finishFastletCreate := observeCreateStage("fastlet_create")
+		response, callErr := s.Orchestrator.CreateRuntimeOnCandidateWithCompletion(ctx, accepted.sandbox, candidate, accepted.assignment, completion, accepted.parameters)
 		finishFastletCreate(callErr)
 		if callErr == nil && response != nil && response.Sandbox != nil {
 			return response.Sandbox, nil
@@ -464,7 +470,10 @@ func (s *Server) handleProvisionFailure(ctx context.Context, accepted *acceptedC
 	if orchestration.IsTerminalSandboxActionFailure(callErr) {
 		if accepted.created {
 			uid := accepted.sandbox.UID
-			if delErr := s.K8sClient.Delete(ctx, accepted.sandbox, client.Preconditions{UID: &uid}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			rollbackContext, rollbackSpan := observability.Start(ctx, "fastpath.create.rollback")
+			delErr := s.K8sClient.Delete(rollbackContext, accepted.sandbox, client.Preconditions{UID: &uid})
+			observability.End(rollbackSpan, client.IgnoreNotFound(delErr))
+			if delErr != nil && !apierrors.IsNotFound(delErr) {
 				klog.FromContext(ctx).Error(delErr, "delete Sandbox CR after terminal Action failure", "sandbox", accepted.sandbox.Name)
 			}
 		}
@@ -499,7 +508,9 @@ func (s *Server) rollbackRejectedCreate(ctx context.Context, accepted *acceptedC
 		return nil
 	}
 	uid := accepted.sandbox.UID
+	ctx, span := observability.Start(ctx, "fastpath.create.rollback")
 	err := s.K8sClient.Delete(ctx, accepted.sandbox, client.Preconditions{UID: &uid})
+	observability.End(span, client.IgnoreNotFound(err))
 	if err != nil && !apierrors.IsNotFound(err) {
 		return status.Errorf(codes.Unavailable, "all Fastlet candidates rejected and intent rollback failed: rejection=%v rollback=%v", rejection, err)
 	}
@@ -519,7 +530,7 @@ func (s *Server) refreshCreateCandidates(ctx context.Context, accepted *accepted
 	if accepted.parameters.PoolUID != "" {
 		parameters = accepted.parameters
 	}
-	_, finishSelection := startCreateStage(ctx, "candidate_selection")
+	finishSelection := observeCreateStage("candidate_selection")
 	more, selectionErr := s.Orchestrator.FastPathCandidatesMatching(accepted.sandbox, accepted.sandbox.Name, parameters, tried)
 	finishSelection(selectionErr)
 	if selectionErr != nil && !errors.Is(selectionErr, orchestration.ErrNoCandidate) {
@@ -559,13 +570,14 @@ func (s *Server) advanceCreateAssignment(ctx context.Context, accepted *accepted
 // Consecutive proven rejections can advance the annotation faster than the
 // reconciler projects it. Retain both the complete annotation CAS and strict
 // EffectiveAssignment check; only wait for this one projection error.
-func (s *Server) casCreateAssignment(ctx context.Context, accepted *acceptedCreate, next assignment.AssignmentEnvelope) (*apiv1alpha2.Sandbox, error) {
+func (s *Server) casCreateAssignment(ctx context.Context, accepted *acceptedCreate, next assignment.AssignmentEnvelope) (sandbox *apiv1alpha2.Sandbox, err error) {
 	key := client.ObjectKeyFromObject(accepted.sandbox)
-	sandbox, err := assignment.CASAssignmentAnnotation(ctx, s.K8sClient, key, accepted.assignment, next)
+	ctx, span := observability.Start(ctx, "fastpath.create.assignment_cas")
+	defer func() { observability.End(span, err) }()
+	sandbox, err = assignment.CASAssignmentAnnotation(ctx, s.K8sClient, key, accepted.assignment, next)
 	if !errors.Is(err, assignment.ErrAssignmentProjectionConflict) {
 		return sandbox, err
 	}
-	started := time.Now()
 	stageCtx, finish := startCreateStage(ctx, "assignment_projection_wait")
 	waitCtx, cancel := context.WithTimeout(stageCtx, assignmentProjectionWaitTimeout)
 	defer cancel()
@@ -590,7 +602,7 @@ func (s *Server) casCreateAssignment(ctx context.Context, accepted *acceptedCrea
 	finish(err)
 	klog.FromContext(ctx).Info("assignment status projection wait finished",
 		"sandbox", key.Name, "attempt", accepted.assignment.Attempt,
-		"routeGeneration", accepted.assignment.RouteGeneration, "duration", time.Since(started).String(), "err", err)
+		"routeGeneration", accepted.assignment.RouteGeneration, "err", err)
 	return sandbox, err
 }
 
@@ -857,7 +869,10 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
-	if err := s.K8sClient.Delete(ctx, sandbox, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+	delCtx, delSpan := observability.Start(ctx, "fastpath.delete.crd_delete")
+	err = s.K8sClient.Delete(delCtx, sandbox, client.Preconditions{UID: &uid})
+	observability.End(delSpan, client.IgnoreNotFound(err))
+	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
 	klog.FromContext(ctx).Info("fastpath sandbox deleted")

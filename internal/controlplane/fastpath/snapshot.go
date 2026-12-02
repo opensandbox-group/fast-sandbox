@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -239,7 +241,9 @@ func snapshotSelfKey(namespace, name string) string { return namespace + "/" + n
 // AlreadyExists with the same request-id and spec hash replays the persisted
 // object, anything else is a conflict.
 func (s *Server) acceptSnapshotIntent(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (*apiv1alpha2.SandboxSnapshot, error) {
-	createErr := s.K8sClient.Create(ctx, snapshot)
+	createCtx, createSpan := observability.Start(ctx, "fastpath.snapshot.intent_create")
+	createErr := s.K8sClient.Create(createCtx, snapshot)
+	observability.End(createSpan, createErr)
 	if createErr == nil {
 		// A durable intent write: operators must be able to see that a
 		// snapshot object now exists even if the trigger later fails.
@@ -277,6 +281,11 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 		// terminated snapshot.
 		return response, nil
 	}
+	oteltrace.SpanFromContext(ctx).SetAttributes(
+		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
+		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
+		attribute.String("fast_sandbox.snapshot_mode", string(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))),
+	)
 	observed, callErr := orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
 	// A missing envelope only means the Sandbox has no durable placement
 	// right now: the trigger failed transitively, and the response still
@@ -285,7 +294,8 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 	if envelopeErr != nil {
 		klog.FromContext(ctx).Error(envelopeErr, "Failed to read effective assignment while projecting snapshot trigger status", "sandbox", sandbox.Name)
 	}
-	updated, patchErr := s.patchSnapshotStatus(ctx, client.ObjectKeyFromObject(snapshot), func(status *apiv1alpha2.SandboxSnapshotStatus) {
+	patchCtx, patchSpan := observability.Start(ctx, "fastpath.snapshot.status_patch")
+	updated, patchErr := s.patchSnapshotStatus(patchCtx, client.ObjectKeyFromObject(snapshot), func(status *apiv1alpha2.SandboxSnapshotStatus) {
 		if envelope != nil {
 			status.FastletName = envelope.FastletName
 			status.FastletPodUID = types.UID(envelope.FastletPodUID)
@@ -306,6 +316,7 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 			status.Message = "SandboxSnapshot intent is persisted and will be triggered by the Controller"
 		}
 	})
+	observability.End(patchSpan, patchErr)
 	if patchErr != nil {
 		klog.FromContext(ctx).Error(patchErr, "Patch initial SandboxSnapshot status", "snapshot", snapshot.Name)
 	} else {

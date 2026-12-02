@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -109,7 +111,24 @@ func snapshotFailure(disposition fastletapi.CreateDisposition, failure *fastleta
 // run in a worker and are observed via InspectSnapshot. Re-delivery of the
 // same snapshot UID is deduplicated (EXISTING); a different snapshot for a
 // Sandbox with a non-terminal task is rejected (no reentrancy).
-func (m *SandboxManager) CreateSnapshot(_ context.Context, req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+func normalizedSnapshotKind(kind fastletapi.SnapshotKind) string {
+	if kind == "" {
+		return string(fastletapi.SnapshotKindTemplate)
+	}
+	return string(kind)
+}
+
+func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+	if req != nil {
+		identity := runtimeIdentity(req.Identity.Sandbox)
+		identity.RequestID = req.RequestID
+		ctx = observability.WithIdentity(ctx, identity)
+		oteltrace.SpanFromContext(ctx).SetAttributes(
+			attribute.String("fast_sandbox.snapshot_uid", req.Identity.SnapshotUID),
+			attribute.String("fast_sandbox.snapshot_kind", normalizedSnapshotKind(req.Snapshot.Kind)),
+			attribute.String("fast_sandbox.snapshot_mode", string(fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode))),
+		)
+	}
 	if failure := m.validateSnapshotRequest(req); failure != nil {
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, failure)
 	}
@@ -136,6 +155,7 @@ func (m *SandboxManager) CreateSnapshot(_ context.Context, req *fastletapi.Creat
 		status := existing.status()
 		m.mu.Unlock()
 		if sameClaim {
+			oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", status.SnapshotID))
 			return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionExisting, Snapshot: &status}, nil
 		}
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, fastletError(fastletapi.ErrorConflict,
@@ -210,9 +230,10 @@ func (m *SandboxManager) CreateSnapshot(_ context.Context, req *fastletapi.Creat
 	// goroutine mutates task fields under m.mu from here on.
 	status := task.status()
 	m.mu.Unlock()
+	oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", snapshotID))
 
 	m.recordDiagnostic(sandboxUID, "info", "snapshot", "pending", "snapshot task admitted; worker starting")
-	go m.runSnapshotWorker(snapshotter, task)
+	go m.runSnapshotWorker(ctx, snapshotter, task)
 	return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionCreated, Snapshot: &status}, nil
 }
 
@@ -258,22 +279,27 @@ func sameSnapshotSandboxClaim(existing, requested fastletapi.SandboxIdentity) bo
 // runSnapshotWorker executes the one-shot dump+publish. The Sandbox must be
 // running when the dump starts; if it vanished (deleted or reassigned) the
 // task aborts without publishing.
-func (m *SandboxManager) runSnapshotWorker(snapshotter RuntimeSnapshotter, task *snapshotTask) {
+func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter RuntimeSnapshotter, task *snapshotTask) {
 	sandboxUID := task.identity.Sandbox.SandboxUID
-	ctx, cancel := context.WithTimeout(context.Background(), snapshotWorkerTimeout)
+	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), snapshotWorkerTimeout)
 	defer cancel()
-	ctx = observability.WithIdentity(ctx, observability.Identity{
-		Namespace: task.identity.Sandbox.Namespace, SandboxName: task.identity.Sandbox.Name,
-		SandboxUID: sandboxUID, FastletPodUID: task.identity.Sandbox.FastletPodUID,
-		InstanceGeneration: task.identity.Sandbox.InstanceGeneration, AssignmentAttempt: task.identity.Sandbox.AssignmentAttempt,
-	})
+	ctx = observability.WithIdentity(ctx, runtimeIdentity(task.identity.Sandbox))
+	ctx, span := observability.Start(ctx, "fastlet.snapshot.worker",
+		attribute.String("fast_sandbox.snapshot_uid", task.identity.SnapshotUID),
+		attribute.String("fast_sandbox.snapshot_id", task.snapshotID),
+		attribute.String("fast_sandbox.snapshot_kind", normalizedSnapshotKind(task.kind)),
+		attribute.String("fast_sandbox.snapshot_mode", string(fastletapi.NormalizeSnapshotMode(task.mode))),
+	)
+	var workerErr error
+	defer func() { observability.End(span, workerErr) }()
 
 	m.mu.RLock()
 	metadata, found := m.sandboxes[sandboxUID]
 	runnable := found && metadata.Phase == sandboxStateRunning && sameSnapshotSandboxClaim(metadata.Config.Identity, task.identity.Sandbox)
 	m.mu.RUnlock()
 	if !runnable {
-		m.finishSnapshotTask(task, fastletapi.SnapshotPhaseFailed, "target Sandbox is no longer running on this Fastlet")
+		workerErr = errors.New("target Sandbox is no longer running on this Fastlet")
+		m.finishSnapshotTask(task, fastletapi.SnapshotPhaseFailed, workerErr.Error())
 		return
 	}
 
@@ -302,10 +328,13 @@ func (m *SandboxManager) runSnapshotWorker(snapshotter RuntimeSnapshotter, task 
 				// request_id (the object is one-shot).
 				reason = "InsufficientStorage"
 			}
+			workerErr = err
+		} else {
+			workerErr = errors.New(message)
 		}
 		klog.ErrorS(err, "Sandbox snapshot task failed",
 			"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "kind", task.kind, "reason", reason, "message", message)
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), time.Second)
+		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		m.refreshRuntimeRecovery(probeCtx, task.identity.Sandbox, false)
 		probeCancel()
 		m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, reason, message)
@@ -325,18 +354,22 @@ func (m *SandboxManager) runSnapshotWorker(snapshotter RuntimeSnapshotter, task 
 		m.mu.Lock()
 		task.result = result
 		m.mu.Unlock()
+		workerErr = fmt.Errorf("produced artifact mode %q does not match the admitted mode %q", produced, fastletapi.NormalizeSnapshotMode(task.mode))
 		klog.ErrorS(nil, "Sandbox snapshot produced a mode-drifted artifact",
 			"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "admittedMode", task.mode, "producedMode", produced,
 			"manifestRef", result.ManifestRef)
-		m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, "SnapshotModeDrift",
-			fmt.Sprintf("produced artifact mode %q does not match the admitted mode %q", produced, fastletapi.NormalizeSnapshotMode(task.mode)))
+		m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, "SnapshotModeDrift", workerErr.Error())
 		return
 	}
+	span.SetAttributes(
+		attribute.Int64("fast_sandbox.size_bytes", result.SizeBytes),
+		attribute.String("fast_sandbox.artifact_digest", result.ArtifactDigest),
+	)
 	m.mu.Lock()
 	task.result = result
 	m.mu.Unlock()
 	m.finishSnapshotTask(task, fastletapi.SnapshotPhaseSucceeded, "")
-	klog.InfoS("sandbox snapshot completed", "sandboxID", sandboxUID, "snapshotID", task.snapshotID,
+	klog.FromContext(ctx).Info("sandbox snapshot completed", "snapshotID", task.snapshotID,
 		"manifestRef", result.ManifestRef, "sizeBytes", result.SizeBytes)
 }
 
@@ -451,13 +484,20 @@ func (m *SandboxManager) DeleteSnapshot(ctx context.Context, req *fastletapi.Del
 	if snapshotter, ok := m.runtime.(RuntimeSnapshotter); ok {
 		cleanupCtx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		if err := snapshotter.DeleteSnapshot(cleanupCtx, task.snapshotID); err != nil && !errors.Is(err, ErrSandboxNotFound) {
+		cleanupCtx, span := observability.Start(cleanupCtx, "fastlet.snapshot.delete",
+			attribute.String("fast_sandbox.snapshot_uid", req.Identity.SnapshotUID),
+			attribute.String("fast_sandbox.snapshot_id", task.snapshotID),
+		)
+		deleteErr := snapshotter.DeleteSnapshot(cleanupCtx, task.snapshotID)
+		if deleteErr != nil && !errors.Is(deleteErr, ErrSandboxNotFound) {
+			observability.End(span, deleteErr)
 			m.mu.Lock()
 			m.snapshots[req.Identity.SnapshotUID] = task
 			m.mu.Unlock()
-			failure := fastletErrorWithCause(fastletapi.ErrorUnknownOutcome, "snapshot artifact cleanup failed: "+err.Error(), true, err)
+			failure := fastletErrorWithCause(fastletapi.ErrorUnknownOutcome, "snapshot artifact cleanup failed: "+deleteErr.Error(), true, deleteErr)
 			return &fastletapi.DeleteSnapshotResponse{Error: failure}, failure
 		}
+		observability.End(span, nil)
 	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
 }

@@ -15,7 +15,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
@@ -213,4 +217,33 @@ func TestAgentClientTimeoutBounded(t *testing.T) {
 	err = client.Health(ctx)
 	require.Error(t, err)
 	require.Less(t, time.Since(started), 2*time.Second)
+}
+
+func TestAgentClientRecordsSpanErrorsAndPropagatesTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	var seenTraceparent string
+	socket := testAgentSocketPath(t)
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	httpServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenTraceparent = r.Header.Get("Traceparent")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(agentprotocol.ErrorResponse{Code: agentprotocol.ErrorInternal, Message: "publish boom"})
+	})}
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() { _ = httpServer.Close() })
+
+	client, err := NewAgentClient(socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+	ctx, caller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.publish")
+	_, err = client.PublishImage(ctx, "req-1", agentprotocol.PublishKindTemplate, "app-v2", "/tmp/staging")
+	caller.End()
+	require.Error(t, err)
+
+	require.Contains(t, seenTraceparent, caller.SpanContext().TraceID().String())
+	recorded := spans.Named("runtime-agent " + agentprotocol.RoutePublishImage)
+	require.Len(t, recorded, 1)
+	require.Equal(t, oteltrace.SpanKindClient, recorded[0].SpanKind())
+	require.Equal(t, caller.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
+	require.Equal(t, codes.Error, recorded[0].Status().Code, "failed runtime-agent RPC must mark CLIENT span as error")
 }

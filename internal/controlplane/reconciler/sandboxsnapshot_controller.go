@@ -69,14 +69,13 @@ type SandboxSnapshotReconciler struct {
 	MaxConcurrentReconciles int
 }
 
-func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.Request) (_ ctrl.Result, resultErr error) {
+func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	// The reconciled object is the SandboxSnapshot, not a Sandbox: key the
 	// logs by the snapshot name and refine with the target Sandbox identity
 	// once resolveTarget succeeds (see enrichSnapshotIdentity).
+	ctx = observability.WithoutTracing(ctx)
 	ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: request.Namespace})
 	ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues("snapshot", request.Name))
-	ctx, span := observability.Start(ctx, "controller.reconcile SandboxSnapshot")
-	defer func() { observability.End(span, resultErr) }()
 	var snapshot apiv1alpha2.SandboxSnapshot
 	if err := r.Get(ctx, request.NamespacedName, &snapshot); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -301,16 +300,17 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 	sandbox, result, resolveErr := r.resolveTarget(ctx, snapshot)
 	if resolveErr == nil && result == nil && sandbox != nil {
 		ctx = enrichSnapshotIdentity(ctx, sandbox)
-		if err := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox); err != nil && !orchestration.IsNotFound(err) {
+		deleteErr := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox)
+		if deleteErr != nil && !orchestration.IsNotFound(deleteErr) {
 			var failure *fastletapi.FastletError
-			if errors.As(err, &failure) && failure.Code == fastletapi.ErrorRuntimeUnavailable {
+			if errors.As(deleteErr, &failure) && failure.Code == fastletapi.ErrorRuntimeUnavailable {
 				// The artifacts may still exist but the runtime is down;
 				// proceed so object deletion is not wedged on cleanup.
 				klog.FromContext(ctx).Info("skipping node-side snapshot cleanup: runtime unavailable", "snapshot", snapshot.Name)
-			} else if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
+			} else if errors.Is(deleteErr, orchestration.ErrAssignedFastletUnavailable) {
 				klog.FromContext(ctx).Info("skipping node-side snapshot cleanup: assigned Fastlet unavailable", "snapshot", snapshot.Name)
 			} else {
-				return ctrl.Result{RequeueAfter: SnapshotRetryInterval}, err
+				return ctrl.Result{RequeueAfter: SnapshotRetryInterval}, deleteErr
 			}
 		}
 	} else if resolveErr != nil || result != nil {
