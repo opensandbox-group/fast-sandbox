@@ -369,9 +369,9 @@ func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64, meta
 	}
 	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(minFree, 10))
 	if metadata {
-		// A small batch covers the reservation, writer intent and staging
-		// metadata even when statfs reports sufficient free bytes.
-		args = append(args, "--reclaim-files", "16")
+		// Leave room for the reservation directory and admission lock on
+		// a fresh StateRoot as well as the capture itself.
+		args = append(args, "--reclaim-files", strconv.Itoa(snapshotcapacity.CaptureInodes+2))
 	}
 	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)

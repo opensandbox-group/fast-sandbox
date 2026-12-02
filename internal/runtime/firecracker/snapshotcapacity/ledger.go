@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -22,6 +23,12 @@ const LockName = "admission.lock"
 
 const DefaultWait = 15 * time.Second
 
+// CaptureInodes bounds Full and RootfsOnly preparation and capture. The
+// largest case is a jailed OCI Full capture: one record, two lifecycle
+// lock entries, three staging directories, one pack intent, two dump
+// directories, two writer-intent entries, and five snapshot output files.
+const CaptureInodes = 16
+
 // PackStateRootEnv and PackLegacyLayerLimit let older pack binaries skip
 // optional squashing when they cannot share Fastlet's capacity budget.
 const PackStateRootEnv = "FAST_SANDBOX_PACK_CAPACITY_ROOT"
@@ -31,6 +38,7 @@ type Shortage struct {
 	Need     int64
 	Free     int64
 	Reserved int64
+	Inodes   bool
 	Cause    error
 }
 
@@ -38,7 +46,11 @@ func (e *Shortage) Error() string {
 	if e.Cause != nil {
 		return fmt.Sprintf("%v: %v", e.Unwrap(), e.Cause)
 	}
-	return fmt.Sprintf("%v: staging needs %d bytes, %d free, %d reserved", e.Unwrap(), e.Need, e.Free, e.Reserved)
+	unit := "bytes"
+	if e.Inodes {
+		unit = "inodes"
+	}
+	return fmt.Sprintf("%v: staging needs %d %s, %d free, %d reserved", e.Unwrap(), e.Need, unit, e.Free, e.Reserved)
 }
 
 func (*Shortage) Unwrap() error { return runtimecontract.ErrInsufficientStorage }
@@ -73,10 +85,15 @@ type Reservation struct {
 
 func (r *Reservation) Release() { _ = r.File.Close() }
 
-func Reserve(ctx context.Context, stateRoot string, need int64, freeBytes func(string) (int64, error)) (_ *Reservation, resultErr error) {
+type Footprint struct {
+	Bytes  int64
+	Inodes int64
+}
+
+func Reserve(ctx context.Context, stateRoot string, need Footprint, freeBytes func(string) (int64, error)) (_ *Reservation, resultErr error) {
 	defer func() { resultErr = MetadataError(resultErr) }()
-	if need <= 0 {
-		return nil, fmt.Errorf("invalid snapshot staging footprint: %d bytes", need)
+	if need.Bytes <= 0 || need.Inodes <= 0 {
+		return nil, fmt.Errorf("invalid snapshot staging footprint: %d bytes, %d inodes", need.Bytes, need.Inodes)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -91,24 +108,34 @@ func Reserve(ctx context.Context, stateRoot string, need int64, freeBytes func(s
 	}
 	defer lock.Close()
 
-	// Probe free space after checking record locks. A reservation released
-	// during the scan may have handed off files that still occupy blocks.
+	// Probe after checking record locks. A reservation released during
+	// the scan may have handed off files that still occupy capacity.
 	reserved, err := activeSnapshotReservations(ctx, stateRoot, dir)
 	if err != nil {
 		return nil, err
 	}
-	if freeBytes == nil {
-		freeBytes = Free
-	}
-	free, err := freeBytes(stateRoot)
+	free, err := available(stateRoot)
 	if err != nil {
 		return nil, err
+	}
+	if freeBytes != nil {
+		free.Bytes, err = freeBytes(stateRoot)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if need > free || reserved > free-need {
-		return nil, &Shortage{Need: need, Free: free, Reserved: reserved}
+	// Recover physical inode shortages even during byte contention.
+	if need.Inodes > free.Inodes {
+		return nil, &Shortage{Need: need.Inodes, Free: free.Inodes, Reserved: reserved.Inodes, Inodes: true}
+	}
+	if need.Bytes > free.Bytes || reserved.Bytes > free.Bytes-need.Bytes {
+		return nil, &Shortage{Need: need.Bytes, Free: free.Bytes, Reserved: reserved.Bytes}
+	}
+	if reserved.Inodes > free.Inodes-need.Inodes {
+		return nil, &Shortage{Need: need.Inodes, Free: free.Inodes, Reserved: reserved.Inodes, Inodes: true}
 	}
 
 	record, err := os.CreateTemp(dir, "reservation-*")
@@ -127,7 +154,7 @@ func Reserve(ctx context.Context, stateRoot string, need int64, freeBytes func(s
 		discard()
 		return nil, fmt.Errorf("lock snapshot staging reservation: %w", err)
 	}
-	if _, err := record.WriteString(strconv.FormatInt(need, 10)); err != nil {
+	if _, err := fmt.Fprintf(record, "%d %d", need.Bytes, need.Inodes); err != nil {
 		discard()
 		return nil, fmt.Errorf("write snapshot staging reservation: %w", err)
 	}
@@ -182,80 +209,100 @@ func openSnapshotCapacityFile(path string, flags int) (*os.File, error) {
 	return file, nil
 }
 
-func activeSnapshotReservations(ctx context.Context, stateRoot, dir string) (int64, error) {
+func activeSnapshotReservations(ctx context.Context, stateRoot, dir string) (Footprint, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0, fmt.Errorf("list snapshot staging reservations: %w", err)
+		return Footprint{}, fmt.Errorf("list snapshot staging reservations: %w", err)
 	}
-	var reserved int64
+	var reserved Footprint
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return Footprint{}, err
 		}
 		if entry.Name() == LockName || isWriterDirectory(entry.Name()) || isPackIntent(entry.Name()) {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		bytes, err := snapshotReservationBytes(ctx, stateRoot, path)
+		footprint, err := snapshotReservationFootprint(ctx, stateRoot, path)
 		if err != nil {
-			return 0, fmt.Errorf("read snapshot staging reservation %s: %w", path, err)
+			return Footprint{}, fmt.Errorf("read snapshot staging reservation %s: %w", path, err)
 		}
-		if bytes > math.MaxInt64-reserved {
-			return 0, fmt.Errorf("snapshot staging reservations exceed maximum byte count")
+		if footprint.Bytes > math.MaxInt64-reserved.Bytes || footprint.Inodes > math.MaxInt64-reserved.Inodes {
+			return Footprint{}, fmt.Errorf("snapshot staging reservations exceed maximum capacity")
 		}
-		reserved += bytes
+		reserved.Bytes += footprint.Bytes
+		reserved.Inodes += footprint.Inodes
 	}
 	return reserved, nil
 }
 
-func snapshotReservationBytes(ctx context.Context, stateRoot, path string) (int64, error) {
+func snapshotReservationFootprint(ctx context.Context, stateRoot, path string) (Footprint, error) {
 	file, err := openSnapshotCapacityFile(path, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil // The owner finished after the directory read.
+		return Footprint{}, nil // The owner finished after the directory read.
 	}
 	if err != nil {
-		return 0, err
+		return Footprint{}, err
 	}
 	defer file.Close()
 	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
 		finished, err := reapWriter(ctx, stateRoot, path)
 		if err != nil {
-			return 0, err
+			return Footprint{}, err
 		}
 		if finished {
 			finished, err = reapPack(stateRoot, path)
 			if err != nil {
-				return 0, err
+				return Footprint{}, err
 			}
 		}
 		if finished {
 			// Reclaim only the inactive record. Existing recovery owns other staging.
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return 0, err
+				return Footprint{}, err
 			}
-			return 0, nil
+			return Footprint{}, nil
 		}
 	} else if !errors.Is(err, unix.EWOULDBLOCK) {
-		return 0, err
+		return Footprint{}, err
 	}
-	data, err := io.ReadAll(io.LimitReader(file, 20)) // A positive int64 needs at most 19 digits.
+	// Two positive int64 values take at most 39 bytes including the separator.
+	data, err := io.ReadAll(io.LimitReader(file, 40))
 	if err != nil {
-		return 0, err
+		return Footprint{}, err
 	}
-	bytes, err := strconv.ParseInt(string(data), 10, 64)
-	if err != nil || bytes <= 0 || len(data) == 20 {
-		return 0, fmt.Errorf("invalid reserved byte count %q", data)
+	rawBytes, rawInodes, hasInodes := strings.Cut(string(data), " ")
+	bytes, err := strconv.ParseInt(rawBytes, 10, 64)
+	if err != nil || bytes <= 0 || len(rawBytes) >= 20 {
+		return Footprint{}, fmt.Errorf("invalid reserved byte count %q", data)
 	}
-	return bytes, nil
+	inodes := int64(CaptureInodes)
+	if hasInodes {
+		inodes, err = strconv.ParseInt(rawInodes, 10, 64)
+		if err != nil || inodes <= 0 || len(data) == 40 {
+			return Footprint{}, fmt.Errorf("invalid reserved inode count %q", data)
+		}
+	}
+	return Footprint{Bytes: bytes, Inodes: inodes}, nil
 }
 
 func Free(stateRoot string) (int64, error) {
+	free, err := available(stateRoot)
+	return free.Bytes, err
+}
+
+func available(stateRoot string) (Footprint, error) {
 	var stat unix.Statfs_t
 	if err := unix.Statfs(stateRoot, &stat); err != nil {
-		return 0, fmt.Errorf("statfs snapshot staging filesystem %s: %w", stateRoot, err)
+		return Footprint{}, fmt.Errorf("statfs snapshot staging filesystem %s: %w", stateRoot, err)
 	}
 	if stat.Bsize <= 0 || stat.Bavail > uint64(math.MaxInt64/int64(stat.Bsize)) {
-		return 0, fmt.Errorf("invalid snapshot staging filesystem capacity at %s", stateRoot)
+		return Footprint{}, fmt.Errorf("invalid snapshot staging filesystem capacity at %s", stateRoot)
 	}
-	return int64(stat.Bavail) * int64(stat.Bsize), nil
+	inodes := int64(math.MaxInt64)
+	// Some filesystems do not report an inode count.
+	if stat.Files != 0 {
+		inodes = int64(min(stat.Ffree, uint64(math.MaxInt64)))
+	}
+	return Footprint{Bytes: int64(stat.Bavail) * int64(stat.Bsize), Inodes: inodes}, nil
 }

@@ -102,7 +102,7 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 			}
 			require.NoError(t, writePackResources(marker, markerWork, packPhaseAttached))
 			free := func(string) (int64, error) { return 1, nil }
-			reservation, err := snapshotcapacity.Reserve(t.Context(), bundle, 1, free)
+			reservation, err := snapshotcapacity.Reserve(t.Context(), bundle, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 			require.NoError(t, err)
 			require.NoError(t, reservation.TrackPack(bundle))
 			reservation.Release()
@@ -119,7 +119,7 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 				require.FileExists(t, config)
 				require.FileExists(t, marker)
 				require.Empty(t, devices.deleted)
-				_, err := snapshotcapacity.Reserve(t.Context(), bundle, 1, free)
+				_, err := snapshotcapacity.Reserve(t.Context(), bundle, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 				require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 				unmounted = true
 				if failure == "unmount" {
@@ -139,7 +139,7 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 				require.NoDirExists(t, work)
 				require.NoFileExists(t, marker)
 				require.NoError(t, recoverPack(context.Background(), bundle, devices, func(string) error { t.Fatal("already recovered"); return nil }))
-				next, err := snapshotcapacity.Reserve(t.Context(), bundle, 1, free)
+				next, err := snapshotcapacity.Reserve(t.Context(), bundle, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 				require.NoError(t, err)
 				next.Release()
 			}
@@ -873,7 +873,7 @@ func TestSquashFallbackPreservesFullSnapshotBudget(t *testing.T) {
 	require.NoError(t, err, "physical free space alone would admit a merge")
 	merge.Release()
 
-	full, err := snapshotcapacity.Reserve(t.Context(), root, fullBytes, squashAvailableBytes)
+	full, err := snapshotcapacity.Reserve(t.Context(), root, snapshotcapacity.Footprint{Bytes: fullBytes, Inodes: 1}, squashAvailableBytes)
 	require.NoError(t, err)
 	defer full.Release()
 	_, err = reserveSquashCapacity(t.Context(), root, layout, layers[1:], upper.VirtualSizeBytes)

@@ -585,7 +585,10 @@ func reserveSquashCapacity(ctx context.Context, stateRoot string, layout artifac
 	if stateRoot != "" {
 		admission, cancel := context.WithTimeout(ctx, snapshotcapacity.DefaultWait)
 		defer cancel()
-		return snapshotcapacity.Reserve(admission, stateRoot, required, squashAvailableBytes)
+		// Besides fetched layers, budget the record, merge config and
+		// output, and the temporary zfile used to install the merged blob.
+		footprint := snapshotcapacity.Footprint{Bytes: required, Inodes: int64(len(tail)) + 4}
+		return snapshotcapacity.Reserve(admission, stateRoot, footprint, squashAvailableBytes)
 	}
 	free, err := squashAvailableBytes(layout.root)
 	if err != nil {

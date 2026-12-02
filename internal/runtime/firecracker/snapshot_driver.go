@@ -580,8 +580,8 @@ func (d *Driver) captureFullSnapshot(ctx context.Context, plan *dumpPlan) error 
 			plan.capacity = nil
 		}
 		lastShortage = shortage
-		metadata := shortage.Cause != nil
-		if metadata && !reclaimedMetadata || !reclaimedBytes && shortage.Physical() {
+		metadata := shortage.Cause != nil || shortage.Inodes
+		if shortage.Physical() && (!reclaimedBytes || metadata && !reclaimedMetadata) {
 			reclaimedBytes = true
 			reclaimedMetadata = reclaimedMetadata || metadata
 			d.TriggerImageGC()
@@ -726,9 +726,9 @@ func spillDirFor(plan *dumpPlan, memoryQuantity string) string {
 		return ""
 	}
 	free := int64(stat.Bavail) * int64(stat.Bsize)
-	if free < need {
+	if free < need || (stat.Files != 0 && stat.Ffree < 3) {
 		klog.InfoS("firecracker snapshot spill area too small, falling back to staging dump",
-			"spillRoot", root, "freeBytes", free, "needBytes", need)
+			"spillRoot", root, "freeBytes", free, "needBytes", need, "freeInodes", stat.Ffree)
 		return ""
 	}
 	dir := filepath.Join(root, plan.snapshotID)

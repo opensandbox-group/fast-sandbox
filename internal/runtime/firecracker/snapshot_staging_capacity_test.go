@@ -524,7 +524,7 @@ func TestSnapshotStagingPackRecoveryKeepsAdmissionOpen(t *testing.T) {
 	marker := filepath.Join(staging, snapshotcapacity.PackActiveMarker)
 	require.NoError(t, os.WriteFile(marker, nil, 0600))
 	free := func(string) (int64, error) { return 2, nil }
-	pack, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	pack, err := snapshotcapacity.Reserve(ctx, root, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 	require.NoError(t, err)
 	defer pack.Release()
 	require.NoError(t, pack.TrackPack(staging))
@@ -557,14 +557,14 @@ func TestSnapshotStagingPackRecoveryKeepsAdmissionOpen(t *testing.T) {
 	require.False(t, recovered, "the recovering Fastlet owns its record")
 	admission, stop := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer stop()
-	other, err := snapshotcapacity.Reserve(admission, root, 1, free)
+	other, err := snapshotcapacity.Reserve(admission, root, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 	require.NoError(t, err, "an unrelated capture fits while cleanup is running")
 	other.Release()
-	_, err = snapshotcapacity.Reserve(admission, root, 2, free)
+	_, err = snapshotcapacity.Reserve(admission, root, snapshotcapacity.Footprint{Bytes: 2, Inodes: 1}, free)
 	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage, "the old pack is still charged")
 	close(finish)
 	require.NoError(t, awaitSnapshotCapacity(t, done))
-	next, err := snapshotcapacity.Reserve(ctx, root, 2, free)
+	next, err := snapshotcapacity.Reserve(ctx, root, snapshotcapacity.Footprint{Bytes: 2, Inodes: 1}, free)
 	require.NoError(t, err)
 	next.Release()
 }
@@ -573,10 +573,10 @@ func TestSnapshotStagingPackRecoveryAdvancesPastTimeout(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	free := func(string) (int64, error) { return 2, nil }
-	first, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	first, err := snapshotcapacity.Reserve(ctx, root, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 	require.NoError(t, err)
 	defer first.Release()
-	second, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	second, err := snapshotcapacity.Reserve(ctx, root, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 	require.NoError(t, err)
 	defer second.Release()
 	if first.File.Name() > second.File.Name() {
@@ -613,17 +613,17 @@ func TestSnapshotStagingPackRecoveryAdvancesPastTimeout(t *testing.T) {
 	}
 	require.False(t, recoverRound())
 	require.Equal(t, []string{slowBundle}, attempts)
-	_, err = snapshotcapacity.Reserve(ctx, root, 1, free)
+	_, err = snapshotcapacity.Reserve(ctx, root, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 
 	require.True(t, recoverRound())
 	require.Equal(t, []string{slowBundle, readyBundle, slowBundle}, attempts)
 	require.FileExists(t, slowMarker)
 	require.NoFileExists(t, readyMarker)
-	next, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	next, err := snapshotcapacity.Reserve(ctx, root, snapshotcapacity.Footprint{Bytes: 1, Inodes: 1}, free)
 	require.NoError(t, err, "the later pack released enough space for admission")
 	next.Release()
-	_, err = snapshotcapacity.Reserve(ctx, root, 2, free)
+	_, err = snapshotcapacity.Reserve(ctx, root, snapshotcapacity.Footprint{Bytes: 2, Inodes: 1}, free)
 	var shortage *snapshotcapacity.Shortage
 	require.ErrorAs(t, err, &shortage)
 	require.EqualValues(t, 1, shortage.Reserved, "the timed-out pack remains charged")
@@ -855,10 +855,9 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 	}{
 		{name: "absent directory after upgrade", reclaim: true},
 		{name: "absent lock after upgrade", layout: "directory", reclaim: true},
-		{name: "writer intent after admission", layout: "lock", freeInodes: 3, reclaim: true},
+		{name: "reclaim inodes for dump", layout: "lock", freeInodes: 6, reclaim: true},
 		{name: "ledger stays full", want: "prepare snapshot staging reservations"},
-		{name: "private dump directory stays full", layout: "lock", freeInodes: 2, want: "prepare private snapshot dump directory"},
-		{name: "writer intent stays full", layout: "lock", freeInodes: 3, want: "register snapshot VMM writer"},
+		{name: "no inodes left for the dump", layout: "lock", freeInodes: 6, want: "inodes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, err := os.MkdirTemp(mount, "staging-")
@@ -900,6 +899,9 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 			require.Less(t, filled, 4096, "the cache already meets the production file limit")
 			full := &runtimecontract.SnapshotInput{SandboxID: id, SnapshotID: "full", TemplateName: "full"}
 			_, err = d.CreateSnapshot(t.Context(), full)
+			if !tc.reclaim {
+				require.Empty(t, fixture.server.recordedCalls(), "inode shortage must be detected before the VMM receives any requests")
+			}
 			require.Len(t, d.gcTrigger, 1, "the metadata error triggered capacity recovery")
 			if tc.reclaim {
 				require.NoError(t, err)
@@ -916,7 +918,6 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 				_, _, _, err = d.prepareRootfsCut(t.Context(), rootfs, "oci://r.example/templates/base:seed", false)
 				require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 			}
-			require.Empty(t, fixture.server.recordedCalls())
 			require.NoDirExists(t, filepath.Join(fixture.stateRoot, snapshotStagingDir, "full"))
 		})
 	}
@@ -928,13 +929,15 @@ func TestSnapshotStagingRootfsOnlyClassifiesExhaustedMetadata(t *testing.T) {
 		t.Skip("requires a dedicated tmpfs with limited inodes")
 	}
 	for _, tc := range []struct {
-		name       string
-		freeInodes uint64
-		want       string
+		name           string
+		freeInodes     uint64
+		want           string
+		admissionFails bool
 	}{
-		{name: "journal directory", freeInodes: 1, want: "prepare RootfsOnly journal"},
-		{name: "staging directory", freeInodes: 3, want: "prepare RootfsOnly staging"},
-		{name: "staging owner record", freeInodes: 4, want: "prepare RootfsOnly staging"},
+		{name: "no inodes left for a rootfs cut", freeInodes: 5, want: "inodes", admissionFails: true},
+		{name: "journal directory", want: "prepare RootfsOnly journal"},
+		{name: "staging directory", freeInodes: 2, want: "prepare RootfsOnly staging"},
+		{name: "staging owner record", freeInodes: 3, want: "prepare RootfsOnly staging"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, err := os.MkdirTemp(mount, "rootfs-")
@@ -956,12 +959,24 @@ func TestSnapshotStagingRootfsOnlyClassifiesExhaustedMetadata(t *testing.T) {
 			require.NoError(t, os.MkdirAll(filepath.Join(fixture.stateRoot, snapshotStagingDir, d.podUID), 0700))
 			filler := filepath.Join(root, "filler")
 			require.NoError(t, os.Mkdir(filler, 0700))
-			fillSnapshotInodes(t, filler, tc.freeInodes)
+			if tc.admissionFails {
+				fillSnapshotInodes(t, filler, tc.freeInodes)
+			}
 
 			device, plan, _, err := d.prepareRootfsCut(t.Context(), input, "oci://r.example/templates/base:seed", false)
-			require.NoError(t, err, "the reservation record itself fits")
+			if tc.admissionFails {
+				require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+				require.ErrorContains(t, err, tc.want)
+				require.Nil(t, device)
+				require.NoDirExists(t, filepath.Join(fixture.stateRoot, sandboxStateDir, input.SandboxID, "rootfs-capture"))
+				require.Empty(t, fixture.server.recordedCalls())
+				return
+			}
+			require.NoError(t, err)
 			defer device.Close()
 			defer plan.capacity.Release()
+			// Writers outside the ledger can still exhaust capacity after admission.
+			fillSnapshotInodes(t, filler, tc.freeInodes)
 			record := captureRecord{
 				Owner: input.Identity, Incarnation: "test-vmm", Device: device.Name(), Staging: plan.staging,
 				Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: "test", Generation: 1, OperationID: input.SnapshotID},
@@ -975,6 +990,36 @@ func TestSnapshotStagingRootfsOnlyClassifiesExhaustedMetadata(t *testing.T) {
 			require.Empty(t, fixture.server.recordedCalls())
 		})
 	}
+}
+
+func TestSnapshotStagingCapacityReservesInodesAcrossCaptures(t *testing.T) {
+	mount := os.Getenv("FAST_SANDBOX_TEST_SNAPSHOT_ENOSPC_ROOT")
+	if mount == "" {
+		t.Skip("requires a dedicated tmpfs with limited inodes")
+	}
+	root, err := os.MkdirTemp(mount, "contended-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	precreateSnapshotCapacityLedger(t, root, "lock")
+	filler := filepath.Join(root, "filler")
+	require.NoError(t, os.Mkdir(filler, 0700))
+	fillSnapshotInodes(t, filler, 2*snapshotcapacity.CaptureInodes)
+
+	a, b := &Driver{}, &Driver{}
+	first, err := a.reserveSnapshotStaging(t.Context(), root, 1)
+	require.NoError(t, err)
+	t.Cleanup(first.Release)
+	_, err = b.reserveSnapshotStaging(t.Context(), root, 1)
+	var shortage *snapshotcapacity.Shortage
+	require.ErrorAs(t, err, &shortage)
+	require.True(t, shortage.Inodes)
+	require.False(t, shortage.Physical())
+	require.EqualValues(t, snapshotcapacity.CaptureInodes, shortage.Reserved)
+
+	first.Release()
+	second, err := b.reserveSnapshotStaging(t.Context(), root, 1)
+	require.NoError(t, err)
+	t.Cleanup(second.Release)
 }
 
 func precreateSnapshotCapacityLedger(t *testing.T, stateRoot, layout string) {
