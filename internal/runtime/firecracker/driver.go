@@ -33,6 +33,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/firecracker/agent/hostready"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 // bootPollInterval is the VM state polling interval after start/resume.
@@ -111,6 +112,7 @@ type Driver struct {
 	// snapshotFree overrides the staging filesystem probe in capacity tests.
 	// A nil value probes the StateRoot filesystem.
 	snapshotFree func(string) int64
+	packRecovery snapshotcapacity.PackRecovery
 	// fcVersion caches the last successfully resolved local Firecracker
 	// binary version (restore admission); unresolved lookups are retried.
 	fcVersion string

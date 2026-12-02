@@ -531,7 +531,8 @@ func TestSnapshotStagingPackRecoveryKeepsAdmissionOpen(t *testing.T) {
 	mustSkip := func(context.Context, string) error {
 		return errors.New("unexpected concurrent pack cleanup")
 	}
-	recovered, err := snapshotcapacity.RecoverPacks(ctx, root, mustSkip)
+	var recovery, otherFastlet snapshotcapacity.PackRecovery
+	recovered, err := recovery.Recover(ctx, root, mustSkip)
 	require.NoError(t, err)
 	require.False(t, recovered, "the live pack owns its record")
 	pack.Release()
@@ -539,7 +540,7 @@ func TestSnapshotStagingPackRecoveryKeepsAdmissionOpen(t *testing.T) {
 	started, finish := make(chan string, 1), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := snapshotcapacity.RecoverPacks(ctx, root, func(ctx context.Context, path string) error {
+		_, err := recovery.Recover(ctx, root, func(ctx context.Context, path string) error {
 			started <- path
 			select {
 			case <-finish:
@@ -551,7 +552,7 @@ func TestSnapshotStagingPackRecoveryKeepsAdmissionOpen(t *testing.T) {
 		done <- err
 	}()
 	require.Equal(t, staging, awaitSnapshotCapacity(t, started))
-	recovered, err = snapshotcapacity.RecoverPacks(ctx, root, mustSkip)
+	recovered, err = otherFastlet.Recover(ctx, root, mustSkip)
 	require.NoError(t, err)
 	require.False(t, recovered, "the recovering Fastlet owns its record")
 	admission, stop := context.WithTimeout(ctx, 250*time.Millisecond)
@@ -566,6 +567,66 @@ func TestSnapshotStagingPackRecoveryKeepsAdmissionOpen(t *testing.T) {
 	next, err := snapshotcapacity.Reserve(ctx, root, 2, free)
 	require.NoError(t, err)
 	next.Release()
+}
+
+func TestSnapshotStagingPackRecoveryAdvancesPastTimeout(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	free := func(string) (int64, error) { return 2, nil }
+	first, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	require.NoError(t, err)
+	defer first.Release()
+	second, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	require.NoError(t, err)
+	defer second.Release()
+	if first.File.Name() > second.File.Name() {
+		first, second = second, first
+	}
+	slowBundle := filepath.Join(root, "slow")
+	readyBundle := filepath.Join(root, "ready")
+	slowMarker := filepath.Join(slowBundle, snapshotcapacity.PackActiveMarker)
+	readyMarker := filepath.Join(readyBundle, snapshotcapacity.PackActiveMarker)
+	for _, marker := range []string{slowMarker, readyMarker} {
+		require.NoError(t, os.Mkdir(filepath.Dir(marker), 0700))
+		require.NoError(t, os.WriteFile(marker, nil, 0600))
+	}
+	require.NoError(t, first.TrackPack(slowBundle))
+	require.NoError(t, second.TrackPack(readyBundle))
+	first.Release()
+	second.Release()
+
+	var attempts []string
+	var recovery snapshotcapacity.PackRecovery
+	recoverRound := func() bool {
+		scan, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		recovered, err := recovery.Recover(scan, root, func(ctx context.Context, bundle string) error {
+			attempts = append(attempts, bundle)
+			if bundle == slowBundle {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return os.Remove(readyMarker)
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		return recovered
+	}
+	require.False(t, recoverRound())
+	require.Equal(t, []string{slowBundle}, attempts)
+	_, err = snapshotcapacity.Reserve(ctx, root, 1, free)
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+
+	require.True(t, recoverRound())
+	require.Equal(t, []string{slowBundle, readyBundle, slowBundle}, attempts)
+	require.FileExists(t, slowMarker)
+	require.NoFileExists(t, readyMarker)
+	next, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	require.NoError(t, err, "the later pack released enough space for admission")
+	next.Release()
+	_, err = snapshotcapacity.Reserve(ctx, root, 2, free)
+	var shortage *snapshotcapacity.Shortage
+	require.ErrorAs(t, err, &shortage)
+	require.EqualValues(t, 1, shortage.Reserved, "the timed-out pack remains charged")
 }
 
 func TestSnapshotStagingCapacityInvalidInputsFailBeforePause(t *testing.T) {

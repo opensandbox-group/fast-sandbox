@@ -30,7 +30,7 @@ func (d *Driver) reserveSnapshotStaging(ctx context.Context, stateRoot string, n
 	}
 	recovery, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	recovered, cleanupErr := snapshotcapacity.RecoverPacks(recovery, stateRoot, d.cleanupSnapshotPack)
+	recovered, cleanupErr := d.packRecovery.Recover(recovery, stateRoot, d.cleanupSnapshotPack)
 	if cleanupErr != nil {
 		klog.V(2).InfoS("snapshot pack capacity recovery incomplete", "error", cleanupErr)
 	}

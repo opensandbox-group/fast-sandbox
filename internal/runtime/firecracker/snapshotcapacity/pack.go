@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -57,23 +59,37 @@ func packMarker(stateRoot, intent string) (string, error) {
 	return filepath.Join(stateRoot, target), nil
 }
 
-// RecoverPacks retries cleanup for abandoned records without holding the
+// PackRecovery keeps the scan position for a Fastlet's StateRoot.
+type PackRecovery struct {
+	mu        sync.Mutex
+	lastTried string
+}
+
+// Recover retries cleanup for abandoned records without holding the
 // admission lock. The reservation remains charged throughout cleanup.
-func RecoverPacks(ctx context.Context, stateRoot string, cleanup func(context.Context, string) error) (bool, error) {
+func (r *PackRecovery) Recover(ctx context.Context, stateRoot string, cleanup func(context.Context, string) error) (bool, error) {
+	if !r.mu.TryLock() {
+		return false, nil
+	}
+	defer r.mu.Unlock()
 	dir := filepath.Join(stateRoot, Directory)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false, err
 	}
+	start := sort.Search(len(entries), func(i int) bool { return entries[i].Name() > r.lastTried })
 	recovered := false
 	var failures []error
-	for _, entry := range entries {
+	for offset := range entries {
 		if ctx.Err() != nil {
 			break
 		}
+		entry := entries[(start+offset)%len(entries)]
 		if !isPackIntent(entry.Name()) {
 			continue
 		}
+		// Move past this record even when it uses up the scan deadline.
+		r.lastTried = entry.Name()
 		intent := filepath.Join(dir, entry.Name())
 		cleaned, err := recoverPackIntent(ctx, stateRoot, intent, cleanup)
 		recovered = recovered || cleaned
