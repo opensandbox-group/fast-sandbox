@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/guestcontrol"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 type captureFixture struct {
@@ -263,5 +265,33 @@ func TestRootfsQuarantineHasOnePersistenceOwner(t *testing.T) {
 		}
 		require.Equal(t, []string{"quarantine"}, progress.calls)
 		require.Empty(t, lease.calls, "the same production journal must not be written again through Lease")
+	}
+}
+
+func TestRootfsCaptureRecordsTransactionSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	ctx, caller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.capture")
+	f := &captureFixture{}
+	err := f.transaction().run(ctx)
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	for _, name := range []string{
+		"fastlet.firecracker.snapshot.guest_freeze",
+		"fastlet.firecracker.snapshot.guest_thaw",
+	} {
+		recorded := spans.Named(name)
+		require.Len(t, recorded, 1, "expected one %s span", name)
+		require.Equal(t, traceID, recorded[0].SpanContext().TraceID())
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID())
+	}
+	for _, removed := range []string{
+		"fastlet.firecracker.snapshot.verify_lease",
+		"fastlet.firecracker.snapshot.flush",
+		"fastlet.firecracker.snapshot.cut",
+		"fastlet.firecracker.snapshot.recover",
+	} {
+		require.Empty(t, spans.Named(removed), "%s micro-step should not emit a span", removed)
 	}
 }

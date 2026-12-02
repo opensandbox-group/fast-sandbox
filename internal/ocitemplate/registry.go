@@ -12,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
@@ -248,6 +251,11 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	if strings.HasPrefix(ref.Reference, "sha256:") {
 		return nil, fmt.Errorf("publish destination must have a tag")
 	}
+	parentSpan := oteltrace.SpanFromContext(ctx)
+	parentSpan.SetAttributes(
+		attribute.String("fast_sandbox.oci_registry", ref.Registry),
+		attribute.String("fast_sandbox.oci_repository", ref.Repository),
+	)
 	var index struct {
 		Images []localImage `json:"images"`
 	}
@@ -262,6 +270,7 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	if len(index.Images) != 1 && len(index.Images) != 2 {
 		return nil, fmt.Errorf("expected a RootfsOnly image or a template pair")
 	}
+	parentSpan.SetAttributes(attribute.Int("fast_sandbox.oci_image_count", len(index.Images)))
 	// Incremental exports carry descriptors for inherited remote layers, not
 	// local copies. Keep those blobs reachable from the checkpoint repository.
 	sources := map[string]string{}
@@ -304,14 +313,16 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	if root == nil || snap == nil {
 		return nil, fmt.Errorf("template requires rootfs and snapfiles")
 	}
-	rootRaw, rootRef, err := pushLocalImage(ctx, repo, dir, ref.Reference, *root, sources, credentials, map[string]string{AnnotationTemplateID: ref.Reference})
+	var stats ociPushStats
+	rootRaw, rootRef, err := pushLocalImage(ctx, repo, dir, ref.Reference, *root, sources, credentials, map[string]string{AnnotationTemplateID: ref.Reference}, &stats)
 	if err != nil {
 		return nil, err
 	}
-	snapRaw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, *snap, sources, credentials, annotations)
+	snapRaw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, *snap, sources, credentials, annotations, &stats)
 	if err != nil {
 		return nil, err
 	}
+	stats.recordOn(parentSpan)
 	snapDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, snapRaw)
 	rootDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, rootRaw)
 	var manifest oci.Manifest
@@ -343,38 +354,79 @@ func ValidateDigestReference(reference, sum string) error {
 	return nil
 }
 
+const (
+	slowBlobEventDuration = 50 * time.Millisecond
+	largeBlobEventBytes   = 1 << 20
+)
+
+type ociPushStats struct {
+	inherited int
+	reused    int
+	uploaded  int
+	bytes     int64
+}
+
+func (s *ociPushStats) recordOn(span oteltrace.Span) {
+	if s == nil {
+		return
+	}
+	span.SetAttributes(
+		attribute.Int("fast_sandbox.inherited_blobs_count", s.inherited),
+		attribute.Int("fast_sandbox.reused_blobs_count", s.reused),
+		attribute.Int("fast_sandbox.uploaded_blobs_count", s.uploaded),
+		attribute.Int64("fast_sandbox.uploaded_bytes", s.bytes),
+	)
+}
+
+func recordBlobTransferEvent(ctx context.Context, role, action string, desc oci.Descriptor, elapsed time.Duration) {
+	if elapsed < slowBlobEventDuration && desc.Size < largeBlobEventBytes {
+		return
+	}
+	oteltrace.SpanFromContext(ctx).AddEvent("ocitemplate.blob_uploaded", oteltrace.WithAttributes(
+		attribute.String("fast_sandbox.oci_image_role", role),
+		attribute.String("fast_sandbox.oci_blob_action", action),
+		attribute.Int64("fast_sandbox.blob_bytes", desc.Size),
+		attribute.Int64("fast_sandbox.duration_ms", elapsed.Milliseconds()),
+	))
+}
+
 // inheritBlob avoids downloading the parent's rootfs to local checkpoint
 // staging. Already present blobs need no transfer; registry mounts avoid the
 // first cross-repository transfer when supported. ORAS streams on mount fallback.
-func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source string, credentials CredentialFunc) error {
+func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source, role string, credentials CredentialFunc) (bool, error) {
 	exists, err := destination.Blobs().Exists(ctx, desc)
 	if err != nil || exists {
-		return err
+		return false, err
 	}
 	from, parsed, err := Repository(source+"@"+desc.Digest.String(), credentials, WithPlainHTTP(destination.PlainHTTP))
 	if err != nil {
-		return err
+		return false, err
 	}
 	getContent := func() (io.ReadCloser, error) { return from.Blobs().Fetch(ctx, desc) }
 	if parsed.Registry == destination.Reference.Registry {
 		err = destination.Mount(ctx, desc, parsed.Repository, getContent)
 		if err == nil {
-			return nil
+			return false, nil
 		}
 		// A destination writer may lack source-read permission. Some registries
 		// reject the mount instead of offering an upload; stream with the two
 		// separate accounts in that case.
 		var response *errcode.ErrorResponse
 		if !errors.As(err, &response) || (response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden) {
-			return err
+			return false, err
 		}
 	}
+	started := time.Now()
 	stream, err := getContent()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer stream.Close()
-	return destination.Blobs().Push(ctx, desc, stream)
+	if err := destination.Blobs().Push(ctx, desc, stream); err != nil {
+		return false, err
+	}
+	recordBlobTransferEvent(ctx, role, "streamed", desc, time.Since(started))
+	return true, nil
 }
 
 type localImage struct {
@@ -383,9 +435,19 @@ type localImage struct {
 	Digest string `json:"manifest_digest"`
 }
 
-func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag string, image localImage, sources map[string]string, credentials CredentialFunc, annotations map[string]string) ([]byte, string, error) {
+func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag string, image localImage, sources map[string]string, credentials CredentialFunc, annotations map[string]string, stats *ociPushStats) ([]byte, string, error) {
 	if filepath.Base(image.File) != image.File {
 		return nil, "", fmt.Errorf("invalid manifest file")
+	}
+	suffix := ""
+	role := ""
+	switch {
+	case strings.HasSuffix(image.Name, "_rootfs"):
+		suffix, role = "_rootfs", "rootfs"
+	case strings.HasSuffix(image.Name, "_snapfiles"):
+		suffix, role = "_snapfiles", "snapfiles"
+	default:
+		return nil, "", fmt.Errorf("unknown pair image %q", image.Name)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest", image.File))
 	if err != nil {
@@ -417,19 +479,23 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 		}
 	}
 	for _, desc := range append([]oci.Descriptor{manifest.Config}, manifest.Layers...) {
-		if err = pushLocalBlob(ctx, repo, dir, desc, sources, credentials); err != nil {
-			return nil, "", err
+		outcome, pushErr := pushLocalBlob(ctx, repo, dir, desc, role, sources, credentials)
+		if pushErr != nil {
+			return nil, "", pushErr
+		}
+		if stats != nil {
+			switch outcome {
+			case blobPushInherited:
+				stats.inherited++
+			case blobPushReused:
+				stats.reused++
+			case blobPushUploaded:
+				stats.uploaded++
+				stats.bytes += desc.Size
+			}
 		}
 	}
 
-	suffix := ""
-	if strings.HasSuffix(image.Name, "_rootfs") {
-		suffix = "_rootfs"
-	} else if strings.HasSuffix(image.Name, "_snapfiles") {
-		suffix = "_snapfiles"
-	} else {
-		return nil, "", fmt.Errorf("unknown pair image %q", image.Name)
-	}
 	desc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, raw)
 	if err = pushImmutableManifest(ctx, repo, tag+suffix, desc, raw); err != nil {
 		return nil, "", err
@@ -438,42 +504,57 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 	return raw, immutable, nil
 }
 
-func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, sources map[string]string, credentials CredentialFunc) error {
+type blobPushOutcome uint8
+
+const (
+	blobPushInherited blobPushOutcome = iota + 1
+	blobPushReused
+	blobPushUploaded
+)
+
+func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, role string, sources map[string]string, credentials CredentialFunc) (blobPushOutcome, error) {
 	if desc.Digest.Algorithm() != digest.SHA256 {
-		return fmt.Errorf("unsupported blob digest")
+		return 0, fmt.Errorf("unsupported blob digest")
 	}
 	if err := desc.Digest.Validate(); err != nil {
-		return err
+		return 0, err
 	}
 	file, e := os.Open(filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded()))
 	if os.IsNotExist(e) && sources[desc.Digest.String()] != "" {
-		if e = inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], credentials); e != nil {
-			return e
+		streamed, inheritErr := inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], role, credentials)
+		if inheritErr != nil {
+			return 0, inheritErr
 		}
-		return nil
+		if streamed {
+			return blobPushUploaded, nil
+		}
+		return blobPushInherited, nil
 	}
 	if e != nil {
-		return e
+		return 0, e
 	}
+	defer file.Close()
 	verifier := desc.Digest.Verifier()
 	n, e := io.Copy(verifier, file)
 	if e != nil || n != desc.Size || !verifier.Verified() {
-		file.Close()
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return 0, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
-	_, e = file.Seek(0, 0)
-	if e == nil {
-		var exists bool
-		exists, e = repo.Blobs().Exists(ctx, desc)
-		if e == nil && !exists {
-			e = repo.Blobs().Push(ctx, desc, file)
-		}
+	if _, e = file.Seek(0, 0); e != nil {
+		return 0, e
 	}
-	file.Close()
+	exists, e := repo.Blobs().Exists(ctx, desc)
 	if e != nil {
-		return e
+		return 0, e
 	}
-	return nil
+	if exists {
+		return blobPushReused, nil
+	}
+	started := time.Now()
+	if e = repo.Blobs().Push(ctx, desc, file); e != nil {
+		return 0, e
+	}
+	recordBlobTransferEvent(ctx, role, "pushed", desc, time.Since(started))
+	return blobPushUploaded, nil
 }
 
 // BasicCredential keeps OCI metadata and native OverlayBD reads on the same

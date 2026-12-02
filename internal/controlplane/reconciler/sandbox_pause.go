@@ -102,7 +102,7 @@ func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orch
 		return r.handlePauseCallError(ctx, sandbox, checkpointID, err)
 	}
 	if observed == nil {
-		klog.FromContext(ctx).Info("sandbox pause trigger returned no observation; retrying",
+		klog.FromContext(ctx).V(2).Info("sandbox pause trigger returned no observation; retrying",
 			"sandbox", sandbox.Name, "checkpointID", checkpointID)
 		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 	}
@@ -125,7 +125,7 @@ func (r *SandboxReconciler) observePause(ctx context.Context, orchestrator *orch
 		return r.handlePauseCallError(ctx, sandbox, checkpointID, err)
 	}
 	if observed == nil {
-		klog.FromContext(ctx).Info("sandbox pause observation returned no status; retrying",
+		klog.FromContext(ctx).V(2).Info("sandbox pause observation returned no status; retrying",
 			"sandbox", sandbox.Name, "checkpointID", checkpointID)
 		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 	}
@@ -281,7 +281,7 @@ func (r *SandboxReconciler) handlePauseCallError(ctx context.Context, sandbox *a
 	// A polling loop must keep a steady cadence: returning the error here
 	// would make controller-runtime back off exponentially and mask the
 	// checkpoint's progress.
-	klog.FromContext(ctx).Info("sandbox pause call failed transiently; retrying",
+	klog.FromContext(ctx).V(2).Info("sandbox pause call failed transiently; retrying",
 		"sandbox", sandbox.Name, "checkpointID", checkpointID, "err", err.Error())
 	return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 }

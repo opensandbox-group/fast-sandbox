@@ -3565,3 +3565,69 @@ registries:
 	require.False(t, httpsCred.PlainHTTP)
 	require.Equal(t, "s", httpsCred.Username)
 }
+
+func TestConstructPodForwardsOTELEnvToFastletProxy(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	reconciler := &SandboxPoolReconciler{
+		Scheme: scheme, Catalog: runtimecatalog.Builtin(),
+		FastletProxyImage: "fastlet-proxy:test", RouteVerifyPublicKey: "test-public-key",
+	}
+	pool := &apiv1alpha2.SandboxPool{
+		TypeMeta:   metav1.TypeMeta{APIVersion: apiv1alpha2.GroupVersion.String(), Kind: "SandboxPool"},
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-otel", Namespace: "default", UID: types.UID("pool-otel-uid")},
+		Spec: apiv1alpha2.SandboxPoolSpec{
+			Runtime:            apiv1alpha2.RuntimeContainer,
+			MaxSandboxesPerPod: 2,
+			InfraComponents:    []apiv1alpha2.InfraComponent{testInlineComponent()},
+			SandboxResources: apiv1alpha2.NewLegacySandboxResourceProfile(
+				resource.MustParse("1"), resource.MustParse("1Gi"), 256,
+			),
+			FastletTemplate: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name: "fastlet", Image: "fastlet:test",
+					Env: []corev1.EnvVar{
+						{Name: "OTEL_EXPORTER_OTLP_ENDPOINT", Value: "http://otel-collector.observability.svc:4317"},
+						{Name: "OTEL_EXPORTER_OTLP_INSECURE", Value: "true"},
+						{Name: "OTEL_RESOURCE_ATTRIBUTES", Value: "deployment.environment=prod"},
+						{Name: "OTEL_SERVICE_NAME", Value: "custom-fastlet"},
+						{
+							Name: "OTEL_EXPORTER_OTLP_HEADERS",
+							ValueFrom: &corev1.EnvVarSource{
+								SecretKeyRef: &corev1.SecretKeySelector{
+									LocalObjectReference: corev1.LocalObjectReference{Name: "otel-auth"},
+									Key:                  "headers",
+								},
+							},
+						},
+						{Name: "UNRELATED_SECRET", Value: "must-not-forward"},
+					},
+				}},
+			}},
+		},
+	}
+	runtimePlan, err := runtimeenv.ResolveDefault(reconciler.Catalog, pool.Spec.Runtime)
+	require.NoError(t, err)
+	pod, err := reconciler.constructPodWithRuntimePlan(pool, runtimePlan)
+	require.NoError(t, err)
+	require.Len(t, pod.Spec.Containers, 2)
+	proxyEnv := pod.Spec.Containers[1].Env
+	require.Equal(t, "http://otel-collector.observability.svc:4317", envValue(proxyEnv, "OTEL_EXPORTER_OTLP_ENDPOINT"))
+	require.Equal(t, "true", envValue(proxyEnv, "OTEL_EXPORTER_OTLP_INSECURE"))
+	require.Equal(t, "deployment.environment=prod", envValue(proxyEnv, "OTEL_RESOURCE_ATTRIBUTES"))
+	require.Empty(t, envValue(proxyEnv, "OTEL_SERVICE_NAME"), "fastlet-proxy must keep its own default service name")
+	require.Empty(t, envValue(proxyEnv, "UNRELATED_SECRET"), "non-OTEL variables must not be forwarded to fastlet-proxy")
+
+	var headersEnv *corev1.EnvVar
+	for i := range proxyEnv {
+		if proxyEnv[i].Name == "OTEL_EXPORTER_OTLP_HEADERS" {
+			headersEnv = &proxyEnv[i]
+			break
+		}
+	}
+	require.NotNil(t, headersEnv)
+	require.NotNil(t, headersEnv.ValueFrom)
+	require.NotNil(t, headersEnv.ValueFrom.SecretKeyRef)
+	require.Equal(t, "otel-auth", headersEnv.ValueFrom.SecretKeyRef.Name)
+	require.Equal(t, "headers", headersEnv.ValueFrom.SecretKeyRef.Key)
+}

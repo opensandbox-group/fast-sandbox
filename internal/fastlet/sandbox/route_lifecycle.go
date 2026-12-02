@@ -264,7 +264,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		}
 	} else if restartDataPlane {
 		if wasRequired {
-			m.recordActionHook(metadata, actionapi.LifecycleHookRuntimeReady, 1)
+			m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
 		}
 		m.startDataPlaneReconcile(ctx, metadata, m.clock.Now())
 	}
