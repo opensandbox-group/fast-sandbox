@@ -76,12 +76,21 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 	// once resolveTarget succeeds (see enrichSnapshotIdentity).
 	ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: request.Namespace})
 	ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues("snapshot", request.Name))
-	ctx, span := observability.Start(ctx, "controller.reconcile SandboxSnapshot")
-	defer func() { observability.End(span, resultErr) }()
 	var snapshot apiv1alpha2.SandboxSnapshot
 	if err := r.Get(ctx, request.NamespacedName, &snapshot); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		_, span := observability.Start(ctx, "controller.reconcile SandboxSnapshot")
+		observability.End(span, err)
+		return ctrl.Result{}, err
 	}
+	if snapshot.DeletionTimestamp == nil && controllerutil.ContainsFinalizer(&snapshot, SandboxSnapshotFinalizerName) && snapshot.Status.Phase.Terminal() {
+		return ctrl.Result{}, nil
+	}
+	var endReconcile func()
+	ctx, endReconcile = startLinkedReconcileSpan(ctx, "controller.reconcile SandboxSnapshot", snapshot.Annotations[assignment.AnnotationTraceparent], &resultErr)
+	defer endReconcile()
 	if r.Orchestrator == nil {
 		return ctrl.Result{}, errors.New("Sandbox orchestrator is not configured")
 	}
@@ -94,9 +103,6 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{Requeue: true}, nil
-	}
-	if snapshot.Status.Phase.Terminal() {
-		return ctrl.Result{}, nil
 	}
 	now := time.Now()
 	if r.Now != nil {
@@ -195,7 +201,11 @@ func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapsh
 		attribute.String("fast_sandbox.snapshot_mode", string(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))),
 	)
 	defer func() { observability.End(span, resultErr) }()
-	observed, err := r.Orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
+	// When the Controller watch beats fastpath.snapshot.fastlet_trigger by
+	// milliseconds, propagate the initiating RPC's traceparent so the Fastlet
+	// snapshot worker still joins the caller's CreateSandboxSnapshot trace.
+	triggerCtx := observability.ContextWithRemoteTraceparent(ctx, snapshot.Annotations[assignment.AnnotationTraceparent])
+	observed, err := r.Orchestrator.CreateSnapshot(triggerCtx, snapshot, sandbox)
 	if err != nil {
 		return r.handleSnapshotCallError(ctx, snapshot, sandbox, err)
 	}

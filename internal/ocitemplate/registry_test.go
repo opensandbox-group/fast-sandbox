@@ -18,6 +18,7 @@ import (
 	specs "github.com/opencontainers/image-spec/specs-go"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
@@ -276,7 +277,7 @@ func TestPublishResolveMetadataOnly(t *testing.T) {
 	require.True(t, present)
 	// A parent blob missing in both repositories cannot be inherited.
 	missing := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, []byte("missing parent"))
-	err = inheritBlob(context.Background(), copied, missing, strings.TrimPrefix(server.URL, "https://")+"/absent/base", nil)
+	_, err = inheritBlob(context.Background(), copied, missing, strings.TrimPrefix(server.URL, "https://")+"/absent/base", "rootfs", nil)
 	require.Error(t, err)
 	// A corrupted local blob must not publish a new template commit point.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "blobs/sha256", layer.Digest.Encoded()), []byte("broken"), 0640))
@@ -424,6 +425,9 @@ func TestPushForCacheRecordsOCIArtifactPushSpans(t *testing.T) {
 	for _, span := range blobs {
 		require.Equal(t, oteltrace.SpanKindClient, span.SpanKind())
 		require.Equal(t, traceID, span.SpanContext().TraceID())
+		role, ok := observabilitytest.Attribute(span, "fast_sandbox.oci_image_role")
+		require.True(t, ok)
+		require.NotEmpty(t, role)
 	}
 
 	manifests := spans.Named("ocitemplate.push.manifest")
@@ -432,4 +436,24 @@ func TestPushForCacheRecordsOCIArtifactPushSpans(t *testing.T) {
 		require.Equal(t, oteltrace.SpanKindClient, span.SpanKind())
 		require.Equal(t, traceID, span.SpanContext().TraceID())
 	}
+
+	// Re-pushing the same blobs hits registry existence checks and aggregates
+	// reused counts on ocitemplate.push.image without emitting per-blob spans.
+	repushCtx, repushCaller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.oci_push")
+	_, err = PushForCache(repushCtx, localPairFixture(t), destination, []byte("{}"), nil)
+	repushCaller.End()
+	require.NoError(t, err)
+	repushTraceID := repushCaller.SpanContext().TraceID()
+	for _, span := range spans.Named("ocitemplate.push.blob") {
+		require.NotEqual(t, repushTraceID, span.SpanContext().TraceID(), "cache-hit blobs must not emit per-blob spans")
+	}
+	repushImages := 0
+	for _, span := range spans.Named("ocitemplate.push.image") {
+		if span.SpanContext().TraceID() == repushTraceID {
+			repushImages++
+			require.Contains(t, span.Attributes(), attribute.Int("fast_sandbox.uploaded_blobs_count", 0))
+			require.Contains(t, span.Attributes(), attribute.Int64("fast_sandbox.uploaded_bytes", 0))
+		}
+	}
+	require.Equal(t, 2, repushImages)
 }

@@ -218,16 +218,12 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	_, finishMetadata := startStage(ctx, "oci.metadata_read")
 	attachment.metadata, err = readPreparedOCIMetadata(d.ociRoot(), id)
-	finishMetadata(err)
 	if err != nil {
 		return attachment, err
 	}
 	metadata := attachment.metadata
-	selectContext, finishSelect := startStage(ctx, "oci.vmm_select")
-	attachment.vmm, err = d.preparedVMM(selectContext, id, metadata)
-	finishSelect(err)
+	attachment.vmm, err = d.preparedVMM(ctx, id, metadata)
 	if err != nil {
 		return attachment, err
 	}

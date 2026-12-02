@@ -284,3 +284,65 @@ func TestHTTPCallerRelayAndInvokeRecordClientSpansAndPropagateTrace(t *testing.T
 	require.Equal(t, callerSpan.SpanContext().SpanID(), invokeSpans[0].Parent().SpanID())
 	require.Contains(t, invokeSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusOK))
 }
+
+func TestRegisterDesiredAndRecordHookContextPropagateTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	type seenCall struct {
+		op          string
+		traceparent string
+	}
+	calls := make(chan seenCall, 4)
+	handlerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == statusPath {
+			_ = json.NewEncoder(w).Encode(actionapi.HandlerStatus{
+				APIVersion: actionapi.APIVersion, InstanceID: "handler-1", Ready: true,
+			})
+			return
+		}
+		var req actionapi.Request
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		calls <- seenCall{op: string(req.Operation), traceparent: r.Header.Get("Traceparent")}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(handlerServer.Close)
+	port := int32(handlerServer.Listener.Addr().(*net.TCPAddr).Port)
+
+	manager, err := NewManager([]apiv1alpha2.ActionHandler{
+		handler("egress", port, apiv1alpha2.LifecycleHookRuntimeReady),
+	}, nil)
+	require.NoError(t, err)
+	probeCtx, cancelProbe := context.WithCancel(t.Context())
+	t.Cleanup(cancelProbe)
+	manager.Start(probeCtx)
+	require.Eventually(t, manager.Ready, 5*time.Second, 10*time.Millisecond)
+
+	att := attachment("uid-trace")
+	att.APIVersion = actionapi.APIVersion
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	ctx, caller := observability.Start(reqCtx, "fastlet.create Sandbox")
+	require.NoError(t, manager.RegisterDesiredContext(ctx, att, 1, []DesiredInput{{Handler: "egress", Input: `{}`}}))
+	require.NoError(t, manager.RecordHookContext(ctx, "uid-trace", att, actionapi.LifecycleHookRuntimeReady, 1))
+	caller.End()
+	cancelReq()
+
+	traceID := caller.SpanContext().TraceID()
+	seenOps := map[string]bool{}
+	for len(seenOps) < 2 {
+		select {
+		case c := <-calls:
+			require.Contains(t, c.traceparent, traceID.String(), "operation %s must inherit CreateSandbox trace", c.op)
+			seenOps[c.op] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for SetBinding and LifecycleHook calls; saw %v", seenOps)
+		}
+	}
+	require.Eventually(t, func() bool {
+		count := 0
+		for _, span := range spans.Named("action.handler.invoke") {
+			if span.SpanContext().TraceID() == traceID {
+				count++
+			}
+		}
+		return count >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+}

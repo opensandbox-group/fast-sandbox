@@ -12,6 +12,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 )
 
@@ -259,4 +260,42 @@ func TestPauseReconcileRecordsStageSpans(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, spans.Named("controller.delete.sandbox"))
 	require.NotEmpty(t, spans.Named("controller.delete.finalizer_remove"))
+}
+
+func TestSteadyStateNoopReconcileEmitsNoSpansAndActiveReconcileLinksTraceparent(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	r, _, f, sb := newControllerHarness(t)
+	current := seedReadyControllerAssignment(t, r, sb, apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1})
+	current.Finalizers = []string{FinalizerName}
+	require.NoError(t, r.Update(context.Background(), current))
+	current = getControllerSandbox(t, r, sb.Name)
+	current.Status.ObservedGeneration = current.Generation
+	require.NoError(t, r.Status().Update(context.Background(), current))
+	f.runtimes[string(current.UID)] = "running"
+
+	// Steady-state Ready Sandbox observe reconcile must not flood tracing.
+	_, err := r.Reconcile(context.Background(), requestFor(sb.Name))
+	require.NoError(t, err)
+	require.Empty(t, spans.Ended(), "steady-state Ready reconcile must not emit spans")
+
+	// Active Pause transition with traceparent annotation must emit spans linked to caller.
+	callerCtx, caller := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/PauseSandbox")
+	tp := observability.TraceparentFromContext(callerCtx)
+	caller.End()
+
+	current = getControllerSandbox(t, r, sb.Name)
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	current.Annotations[assignment.AnnotationTraceparent] = tp
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, r.Update(context.Background(), current))
+
+	_, err = r.Reconcile(context.Background(), requestFor(sb.Name))
+	require.NoError(t, err)
+	reconciles := spans.Named("controller.reconcile Sandbox")
+	require.Len(t, reconciles, 1)
+	require.Len(t, reconciles[0].Links(), 1)
+	require.Equal(t, caller.SpanContext().TraceID(), reconciles[0].Links()[0].SpanContext.TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), reconciles[0].Links()[0].SpanContext.SpanID())
 }

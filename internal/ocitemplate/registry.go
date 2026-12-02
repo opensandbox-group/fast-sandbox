@@ -354,46 +354,48 @@ func ValidateDigestReference(reference, sum string) error {
 
 // inheritBlob avoids downloading the parent's rootfs to local checkpoint
 // staging. Already present blobs need no transfer; registry mounts avoid the
-// first cross-repository transfer when supported. ORAS streams on mount fallback.
-func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source string, credentials CredentialFunc) (resultErr error) {
-	ctx, span := observability.StartClient(ctx, "ocitemplate.inherit_blob",
-		attribute.Int64("fast_sandbox.size_bytes", desc.Size),
-		attribute.String("fast_sandbox.oci_blob_digest", desc.Digest.String()),
-	)
-	defer func() { observability.End(span, resultErr) }()
+// first cross-repository transfer when supported. ORAS streams on mount fallback,
+// which is the only case that records a network transfer span.
+func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source, role string, credentials CredentialFunc) (streamed bool, resultErr error) {
 	exists, err := destination.Blobs().Exists(ctx, desc)
 	if err != nil || exists {
-		if exists {
-			span.SetAttributes(attribute.String("fast_sandbox.oci_inherit_action", "exists"))
-		}
-		return err
+		return false, err
 	}
 	from, parsed, err := Repository(source+"@"+desc.Digest.String(), credentials, WithPlainHTTP(destination.PlainHTTP))
 	if err != nil {
-		return err
+		return false, err
 	}
 	getContent := func() (io.ReadCloser, error) { return from.Blobs().Fetch(ctx, desc) }
 	if parsed.Registry == destination.Reference.Registry {
 		err = destination.Mount(ctx, desc, parsed.Repository, getContent)
 		if err == nil {
-			span.SetAttributes(attribute.String("fast_sandbox.oci_inherit_action", "mounted"))
-			return nil
+			return false, nil
 		}
 		// A destination writer may lack source-read permission. Some registries
 		// reject the mount instead of offering an upload; stream with the two
 		// separate accounts in that case.
 		var response *errcode.ErrorResponse
 		if !errors.As(err, &response) || (response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden) {
-			return err
+			return false, err
 		}
 	}
-	span.SetAttributes(attribute.String("fast_sandbox.oci_inherit_action", "streamed"))
+	ctx, span := observability.StartClient(ctx, "ocitemplate.push.blob",
+		attribute.String("fast_sandbox.oci_image_role", role),
+		attribute.String("fast_sandbox.oci_blob_action", "streamed"),
+		attribute.String("fast_sandbox.oci_media_type", desc.MediaType),
+		attribute.Int64("fast_sandbox.blob_bytes", desc.Size),
+		attribute.String("fast_sandbox.oci_blob_digest", desc.Digest.String()),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	stream, err := getContent()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer stream.Close()
-	return destination.Blobs().Push(ctx, desc, stream)
+	if err := destination.Blobs().Push(ctx, desc, stream); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 type localImage struct {
@@ -450,11 +452,29 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 			return nil, "", fmt.Errorf("OCI manifest exceeds 1 MiB metadata limit")
 		}
 	}
+	var inheritedCount, reusedCount, uploadedCount int
+	var uploadedBytes int64
 	for _, desc := range append([]oci.Descriptor{manifest.Config}, manifest.Layers...) {
-		if err = pushLocalBlob(ctx, repo, dir, desc, sources, credentials); err != nil {
-			return nil, "", err
+		outcome, pushErr := pushLocalBlob(ctx, repo, dir, desc, role, sources, credentials)
+		if pushErr != nil {
+			return nil, "", pushErr
+		}
+		switch outcome {
+		case blobPushInherited:
+			inheritedCount++
+		case blobPushReused:
+			reusedCount++
+		case blobPushUploaded:
+			uploadedCount++
+			uploadedBytes += desc.Size
 		}
 	}
+	span.SetAttributes(
+		attribute.Int("fast_sandbox.inherited_blobs_count", inheritedCount),
+		attribute.Int("fast_sandbox.reused_blobs_count", reusedCount),
+		attribute.Int("fast_sandbox.uploaded_blobs_count", uploadedCount),
+		attribute.Int64("fast_sandbox.uploaded_bytes", uploadedBytes),
+	)
 
 	desc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, raw)
 	if err = pushImmutableManifest(ctx, repo, tag+suffix, desc, raw); err != nil {
@@ -464,54 +484,64 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 	return raw, immutable, nil
 }
 
-func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, sources map[string]string, credentials CredentialFunc) (resultErr error) {
+type blobPushOutcome uint8
+
+const (
+	blobPushInherited blobPushOutcome = iota + 1
+	blobPushReused
+	blobPushUploaded
+)
+
+func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, role string, sources map[string]string, credentials CredentialFunc) (blobPushOutcome, error) {
 	if desc.Digest.Algorithm() != digest.SHA256 {
-		return fmt.Errorf("unsupported blob digest")
+		return 0, fmt.Errorf("unsupported blob digest")
 	}
 	if err := desc.Digest.Validate(); err != nil {
-		return err
+		return 0, err
 	}
-	ctx, span := observability.StartClient(ctx, "ocitemplate.push.blob",
-		attribute.String("fast_sandbox.oci_media_type", desc.MediaType),
-		attribute.Int64("fast_sandbox.size_bytes", desc.Size),
-		attribute.String("fast_sandbox.oci_blob_digest", desc.Digest.String()),
-	)
-	defer func() { observability.End(span, resultErr) }()
 	file, e := os.Open(filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded()))
 	if os.IsNotExist(e) && sources[desc.Digest.String()] != "" {
-		span.SetAttributes(attribute.String("fast_sandbox.oci_blob_action", "inherited"))
-		if e = inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], credentials); e != nil {
-			return e
+		streamed, inheritErr := inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], role, credentials)
+		if inheritErr != nil {
+			return 0, inheritErr
 		}
-		return nil
+		if streamed {
+			return blobPushUploaded, nil
+		}
+		return blobPushInherited, nil
 	}
 	if e != nil {
-		return e
+		return 0, e
 	}
+	defer file.Close()
 	verifier := desc.Digest.Verifier()
 	n, e := io.Copy(verifier, file)
 	if e != nil || n != desc.Size || !verifier.Verified() {
-		file.Close()
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return 0, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
-	_, e = file.Seek(0, 0)
-	if e == nil {
-		var exists bool
-		exists, e = repo.Blobs().Exists(ctx, desc)
-		if e == nil {
-			if exists {
-				span.SetAttributes(attribute.String("fast_sandbox.oci_blob_action", "exists"))
-			} else {
-				span.SetAttributes(attribute.String("fast_sandbox.oci_blob_action", "pushed"))
-				e = repo.Blobs().Push(ctx, desc, file)
-			}
-		}
+	if _, e = file.Seek(0, 0); e != nil {
+		return 0, e
 	}
-	file.Close()
+	exists, e := repo.Blobs().Exists(ctx, desc)
 	if e != nil {
-		return e
+		return 0, e
 	}
-	return nil
+	if exists {
+		return blobPushReused, nil
+	}
+	pushCtx, span := observability.StartClient(ctx, "ocitemplate.push.blob",
+		attribute.String("fast_sandbox.oci_image_role", role),
+		attribute.String("fast_sandbox.oci_blob_action", "pushed"),
+		attribute.String("fast_sandbox.oci_media_type", desc.MediaType),
+		attribute.Int64("fast_sandbox.blob_bytes", desc.Size),
+		attribute.String("fast_sandbox.oci_blob_digest", desc.Digest.String()),
+	)
+	e = repo.Blobs().Push(pushCtx, desc, file)
+	observability.End(span, e)
+	if e != nil {
+		return 0, e
+	}
+	return blobPushUploaded, nil
 }
 
 // BasicCredential keeps OCI metadata and native OverlayBD reads on the same

@@ -52,13 +52,27 @@ type SandboxReconciler struct {
 
 func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (_ ctrl.Result, resultErr error) {
 	ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: request.Namespace, SandboxName: request.Name})
-	ctx, span := observability.Start(ctx, "controller.reconcile Sandbox")
-	defer func() { observability.End(span, resultErr) }()
 	var sandbox apiv1alpha2.Sandbox
 	if err := r.Get(ctx, request.NamespacedName, &sandbox); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		_, span := observability.Start(ctx, "controller.reconcile Sandbox")
+		observability.End(span, err)
+		return ctrl.Result{}, err
 	}
 	ctx = observability.WithIdentity(ctx, sandboxObservabilityIdentity(&sandbox))
+	now := time.Now()
+	if r.Now != nil {
+		now = r.Now()
+	}
+	if steadyStateNoopReconcile(&sandbox, now, r.Orchestrator) {
+		ctx = observability.WithoutTracing(ctx)
+	} else {
+		var endReconcile func()
+		ctx, endReconcile = startLinkedReconcileSpan(ctx, "controller.reconcile Sandbox", sandbox.Annotations[assignment.AnnotationTraceparent], &resultErr)
+		defer endReconcile()
+	}
 	if r.Orchestrator == nil {
 		return ctrl.Result{}, errors.New("Sandbox orchestrator is not configured")
 	}
@@ -77,10 +91,6 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if resetPending(&sandbox) {
 		return r.reconcileReset(ctx, orchestrator, &sandbox)
 	}
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
-	}
 	if expirationPending(&sandbox, now) {
 		return r.reconcileExpiration(ctx, orchestrator, &sandbox)
 	}
@@ -96,6 +106,52 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		return r.reconcilePause(ctx, orchestrator, &sandbox)
 	}
 	return r.reconcileEnsure(ctx, orchestrator, &sandbox)
+}
+
+func startLinkedReconcileSpan(ctx context.Context, name, traceparent string, resultErr *error) (context.Context, func()) {
+	ctx, span := observability.StartLinked(ctx, name, traceparent)
+	return ctx, func() { observability.End(span, *resultErr) }
+}
+
+// steadyStateNoopReconcile identifies periodic resyncs and status-echo
+// reconciles on already-converged Sandboxes so routine observation polls do
+// not flood tracing backends while every lifecycle transition stays traced.
+func steadyStateNoopReconcile(sandbox *apiv1alpha2.Sandbox, now time.Time, orchestrator *orchestration.Orchestrator) bool {
+	if sandbox == nil || sandbox.DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(sandbox, FinalizerName) {
+		return false
+	}
+	if resetPending(sandbox) || expirationPending(sandbox, now) || terminalRuntimeFailureRecorded(sandbox) {
+		return false
+	}
+	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing && sandbox.Status.Runtime.Checkpoint != nil {
+		return false
+	}
+	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused {
+		return sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused && sandbox.Status.Placement.FastletName == ""
+	}
+	if orchestrator != nil && orchestrator.FastPathCreateActive(client.ObjectKeyFromObject(sandbox)) && sandbox.Status.Placement.FastletName != "" {
+		return true
+	}
+	return sandbox.Status.Runtime.State == apiv1alpha2.RuntimeReady &&
+		sandbox.Status.DataPlane.State == apiv1alpha2.DataPlaneReady &&
+		sandbox.Status.ObservedGeneration == sandbox.Generation &&
+		sandbox.Status.Runtime.Checkpoint == nil &&
+		sandbox.Status.Placement.FastletName != "" &&
+		sandbox.Status.Placement.Recovery == nil &&
+		sandboxActionBindingsReady(sandbox)
+}
+
+func sandboxActionBindingsReady(sandbox *apiv1alpha2.Sandbox) bool {
+	if len(sandbox.Status.ActionBindings) != len(sandbox.Spec.ActionBindings) {
+		return false
+	}
+	for index, desired := range sandbox.Spec.ActionBindings {
+		observed := sandbox.Status.ActionBindings[index]
+		if observed.Handler != desired.Handler || observed.State != apiv1alpha2.ActionReady {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileTerminalRuntimeFailure acknowledges a Fastlet-retained terminal

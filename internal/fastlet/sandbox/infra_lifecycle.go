@@ -343,7 +343,7 @@ func (m *SandboxManager) publishDataPlaneRoute(ctx context.Context, metadata *Sa
 		klog.InfoS("sandbox data plane ready; route published", "sandboxID", sandboxUID)
 	}
 	m.mu.Unlock()
-	m.recordActionHook(metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
 	return true, nil
 }
 

@@ -236,7 +236,7 @@ func (d *GuestVMNetNSDriver) ApplyGuest(ctx context.Context, slot *Slot, guestIP
 	// incomplete neighbour entry. The netns answers ARP independently of
 	// the VM state; the DNATed datagram itself is dropped until the guest
 	// resumes, which is harmless. Best-effort.
-	_, finishARP := startGuestApplyStage(ctx, "arp_warmup")
+	finishARP := observeGuestApplyStage("arp_warmup")
 	conn, dialErr := net.DialTimeout("udp", net.JoinHostPort(slot.IP, "9"), arpWarmupDialTimeout)
 	if dialErr == nil {
 		_, dialErr = conn.Write([]byte{0})

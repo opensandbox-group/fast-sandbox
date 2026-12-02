@@ -370,8 +370,10 @@ type guestDataPlane interface {
 // re-validated under the lock before the result is committed, so a
 // concurrent release cannot be overwritten. Drivers without a guest data
 // plane (container runtimes) record nothing.
-func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) error {
-	_, finishLookup := startGuestApplyStage(ctx, "owner_lookup")
+func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) (resultErr error) {
+	ctx, span := observability.Start(ctx, "fastlet.network.guest_apply")
+	defer func() { observability.End(span, resultErr) }()
+	finishLookup := observeGuestApplyStage("owner_lookup")
 	m.mu.Lock()
 	var applied *Slot
 	for _, slot := range m.slots {
@@ -387,8 +389,8 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 	}
 	finishLookup(nil)
 	if guestDriver, ok := m.driver.(guestDataPlane); ok {
-		driverCtx, finishDriver := startGuestApplyStage(ctx, "driver_apply")
-		err := guestDriver.ApplyGuest(driverCtx, applied, guestIP)
+		finishDriver := observeGuestApplyStage("driver_apply")
+		err := guestDriver.ApplyGuest(ctx, applied, guestIP)
 		finishDriver(err)
 		if err != nil {
 			return err
@@ -396,7 +398,7 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 	} else {
 		applied.GuestIP = guestIP
 	}
-	_, finishWait := startGuestApplyStage(ctx, "persist_lock_wait")
+	finishWait := observeGuestApplyStage("persist_lock_wait")
 	m.mu.Lock()
 	finishWait(nil)
 	defer m.mu.Unlock()
@@ -405,8 +407,8 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 		return ErrSlotNotFound
 	}
 	*current = *applied
-	persistCtx, finishPersist := startGuestApplyStage(ctx, "persist")
-	err := m.store.Save(persistCtx, current)
+	finishPersist := observeGuestApplyStage("persist")
+	err := m.store.Save(ctx, current)
 	finishPersist(err)
 	return err
 }

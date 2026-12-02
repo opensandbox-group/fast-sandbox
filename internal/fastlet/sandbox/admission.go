@@ -57,7 +57,7 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 			"admission", stageElapsed(started, admitted).String(), "runtime", stageElapsed(admitted, ensured).String(),
 			"readyWait", readyWait.String())
 	}()
-	_, finishValidation := startFastletCreateStage(ctx, m.runtimeName, "validation")
+	finishValidation := observeFastletCreateStage(m.runtimeName, "validation")
 	input, validationFailure := m.prepareCreateInput(req)
 	if validationFailure != nil {
 		finishValidation(validationFailure)
@@ -65,7 +65,7 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	}
 	finishValidation(nil)
 
-	_, finishAdmission := startFastletCreateStage(ctx, m.runtimeName, "admission")
+	finishAdmission := observeFastletCreateStage(m.runtimeName, "admission")
 	reservation, admissionErr := m.reserveSandboxForCreate(req, input)
 	finishAdmission(admissionErr)
 	if admissionErr != nil {
@@ -90,8 +90,8 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	placeholder := reservation.placeholder
 	sandboxUID := input.Sandbox.Identity.SandboxUID
 	m.recordDiagnostic(sandboxUID, "info", "admission", sandboxStateCreating, "Fastlet admission accepted; atomic runtime creation started")
-	bindingContext, finishBindings := startFastletCreateStage(ctx, m.runtimeName, "binding_registration")
-	bindingFailure, currentAdmission := m.registerDesiredBindings(bindingContext, placeholder, req)
+	finishBindings := observeFastletCreateStage(m.runtimeName, "binding_registration")
+	bindingFailure, currentAdmission := m.registerDesiredBindings(ctx, placeholder, req)
 	if bindingFailure != nil {
 		finishBindings(bindingFailure)
 		return createFailureWithDisposition(bindingFailure, currentAdmission, fastletapi.CreateDispositionRejectedBeforeSideEffects)
@@ -120,7 +120,7 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	if commitFailure != nil {
 		return createFailure(commitFailure, admission)
 	}
-	m.recordRuntimeReadyAndDispatchHooks(metadata, req, dataPlaneReady)
+	m.recordRuntimeReadyAndDispatchHooks(ctx, metadata, req, dataPlaneReady)
 	m.continueDataPlaneCreation(ctx, metadata, started, dataPlaneReady)
 	waitingReady = time.Now()
 	return m.finishCreate(ctx, req, &fastletapi.CreateSandboxResponse{Disposition: fastletapi.CreateDispositionCreated, Sandbox: &status, Admission: admission})
@@ -265,7 +265,7 @@ func (m *SandboxManager) registerDesiredBindings(ctx context.Context, placeholde
 		cancel()
 	}
 	if err == nil {
-		err = m.registerDesiredActions(placeholder, req.SpecGeneration, req.ActionBindings)
+		err = m.registerDesiredActions(ctx, placeholder, req.SpecGeneration, req.ActionBindings)
 	}
 	if err != nil {
 		m.mu.Lock()
@@ -286,8 +286,8 @@ func (m *SandboxManager) registerDesiredBindings(ctx context.Context, placeholde
 
 func (m *SandboxManager) ensureRuntimeForCreate(ctx context.Context, createStarted time.Time, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
 	runtimeStarted := time.Now()
-	runtimeContext, finishRuntime := startFastletCreateStage(ctx, m.runtimeName, "runtime_ensure")
-	metadata, err := m.runtime.EnsureSandbox(runtimeContext, input)
+	finishRuntime := observeFastletCreateStage(m.runtimeName, "runtime_ensure")
+	metadata, err := m.runtime.EnsureSandbox(ctx, input)
 	finishRuntime(err)
 	observeRuntimeCreate(m.runtimeName, runtimeStarted, err)
 	observeUserProcessStart(m.runtimeName, m.infraRevision, createStarted, metadata)
@@ -420,13 +420,13 @@ func (m *SandboxManager) finishStrictCreateDelete(metadata *SandboxMetadata) {
 	m.asyncDelete(context.Background(), metadata.Config.Identity.SandboxUID, metadata)
 }
 
-func (m *SandboxManager) recordRuntimeReadyAndDispatchHooks(metadata *SandboxMetadata, req *fastletapi.CreateSandboxRequest, dataPlaneReady bool) {
-	if err := m.registerDesiredActions(metadata, req.SpecGeneration, req.ActionBindings); err != nil {
+func (m *SandboxManager) recordRuntimeReadyAndDispatchHooks(ctx context.Context, metadata *SandboxMetadata, req *fastletapi.CreateSandboxRequest, dataPlaneReady bool) {
+	if err := m.registerDesiredActions(ctx, metadata, req.SpecGeneration, req.ActionBindings); err != nil {
 		m.recordDiagnostic(metadata.Config.Identity.SandboxUID, "error", "action", "binding-pending", err.Error())
 	}
-	m.recordActionHook(metadata, actionapi.LifecycleHookRuntimeReady, 1)
+	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
 	if dataPlaneReady {
-		m.recordActionHook(metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+		m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
 	}
 }
 
@@ -866,9 +866,9 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 		if metadata.Phase == sandboxStateRuntimeFailed || metadata.RecoveryRequired {
 			continue
 		}
-		m.recordActionHook(metadata, actionapi.LifecycleHookRuntimeReady, 1)
+		m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
 		if m.infraManager == nil {
-			m.recordActionHook(metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+			m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
 		}
 	}
 	return nil

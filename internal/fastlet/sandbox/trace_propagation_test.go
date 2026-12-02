@@ -349,24 +349,25 @@ func TestCreateSandboxHealthyStageSpansAreNotError(t *testing.T) {
 	require.NoError(t, err)
 
 	traceID := caller.SpanContext().TraceID()
-	for _, stage := range []string{
+	createSpans := spansForTrace(spans, "fastlet.create Sandbox", traceID)
+	require.Len(t, createSpans, 1)
+	require.Equal(t, codes.Unset, createSpans[0].Status().Code, "healthy create must not be marked error")
+	require.Empty(t, createSpans[0].Events())
+	for _, removed := range []string{
 		"fastlet.create.validation",
 		"fastlet.create.admission",
 		"fastlet.create.binding_registration",
 		"fastlet.create.runtime_ensure",
 	} {
-		recorded := spansForTrace(spans, stage, traceID)
-		require.Len(t, recorded, 1, "expected one %s span", stage)
-		require.Equal(t, codes.Unset, recorded[0].Status().Code, "%s must not be marked error on a healthy create", stage)
-		require.Empty(t, recorded[0].Events(), "%s must not record an error event on a healthy create", stage)
+		require.Empty(t, spansForTrace(spans, removed, traceID), "%s micro/wrapper stage should stay metrics-only", removed)
 	}
 
-	// Verify validation failures still mark the validation span as Error.
+	// Verify validation failures still mark the create span as Error.
 	errCtx, errCaller := startCallerTrace(t.Context())
 	_, err = manager.CreateSandbox(errCtx, nil)
 	errCaller.End()
 	require.Error(t, err)
-	failedValidation := spansForTrace(spans, "fastlet.create.validation", errCaller.SpanContext().TraceID())
-	require.Len(t, failedValidation, 1)
-	require.Equal(t, codes.Error, failedValidation[0].Status().Code)
+	failedCreate := spansForTrace(spans, "fastlet.create Sandbox", errCaller.SpanContext().TraceID())
+	require.Len(t, failedCreate, 1)
+	require.Equal(t, codes.Error, failedCreate[0].Status().Code)
 }

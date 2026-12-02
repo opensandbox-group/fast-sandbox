@@ -58,15 +58,22 @@ func observeCreateAccepted(path string, started time.Time, err error) {
 	createAcceptedLatency.WithLabelValues(path, grpcMetricResult(err)).Observe(time.Since(started).Seconds())
 }
 
-func startCreateStage(ctx context.Context, stage string) (context.Context, func(error)) {
+func observeCreateStage(stage string) func(error) {
 	started := time.Now()
-	stageContext, span := observability.Start(ctx, "fastpath.create."+stage)
-	return stageContext, func(err error) {
+	return func(err error) {
 		result := "success"
 		if err != nil {
 			result = "error"
 		}
 		createStageLatency.WithLabelValues(stage, result).Observe(time.Since(started).Seconds())
+	}
+}
+
+func startCreateStage(ctx context.Context, stage string) (context.Context, func(error)) {
+	finishMetric := observeCreateStage(stage)
+	stageContext, span := observability.Start(ctx, "fastpath.create."+stage)
+	return stageContext, func(err error) {
+		finishMetric(err)
 		observability.End(span, err)
 	}
 }

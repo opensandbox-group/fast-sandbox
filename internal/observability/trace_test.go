@@ -115,3 +115,30 @@ func TestWithoutTracingSuppressesEverySpanBeneathIt(t *testing.T) {
 	live.End()
 	require.Len(t, spans.Named("live"), 1, "suppression is scoped to the context it is set on")
 }
+
+func TestStartLinkedAndRemoteTraceparentRoundTrip(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	require.Empty(t, TraceparentFromContext(context.Background()))
+
+	callerCtx, caller := Start(context.Background(), "fastpath.caller")
+	tp := TraceparentFromContext(callerCtx)
+	caller.End()
+	require.NotEmpty(t, tp)
+
+	_, linked := StartLinked(context.Background(), "controller.reconcile", tp)
+	linked.End()
+	recorded := spans.Named("controller.reconcile")
+	require.Len(t, recorded, 1)
+	require.NotEqual(t, caller.SpanContext().TraceID(), recorded[0].SpanContext().TraceID(), "linked reconcile keeps its own trace")
+	require.Len(t, recorded[0].Links(), 1)
+	require.Equal(t, caller.SpanContext().TraceID(), recorded[0].Links()[0].SpanContext.TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Links()[0].SpanContext.SpanID())
+
+	remoteCtx := ContextWithRemoteTraceparent(context.Background(), tp)
+	_, child := Start(remoteCtx, "controller.snapshot.trigger")
+	child.End()
+	triggered := spans.Named("controller.snapshot.trigger")
+	require.Len(t, triggered, 1)
+	require.Equal(t, caller.SpanContext().TraceID(), triggered[0].SpanContext().TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), triggered[0].Parent().SpanID())
+}

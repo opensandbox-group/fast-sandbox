@@ -321,6 +321,7 @@ type sandboxState struct {
 
 	retryInFlight bool
 	retryDirty    bool
+	retryTraceCtx context.Context
 	retryAttempt  int
 	nextRetryAt   time.Time
 }
@@ -710,6 +711,13 @@ func (m *Manager) Reconcile(ctx context.Context, attachment Attachment, specGene
 // Handler I/O. Fastlet uses it before runtime creation so SetBinding can begin
 // immediately while runtime and data-plane work continue independently.
 func (m *Manager) RegisterDesired(attachment Attachment, specGeneration int64, desired []DesiredInput) error {
+	return m.RegisterDesiredContext(context.Background(), attachment, specGeneration, desired)
+}
+
+// RegisterDesiredContext is RegisterDesired carrying the caller's trace and
+// lifecycle identity into the immediate asynchronous SetBinding dispatch while
+// keeping delivery lifetime independent of the caller's cancellation.
+func (m *Manager) RegisterDesiredContext(ctx context.Context, attachment Attachment, specGeneration int64, desired []DesiredInput) error {
 	if specGeneration <= 0 || attachment.SandboxUID == "" || attachment.ID == "" || attachment.RuntimeInstanceID == "" {
 		return errors.New("positive specGeneration, Sandbox UID, attachment ID, and runtime instance ID are required")
 	}
@@ -727,7 +735,7 @@ func (m *Manager) RegisterDesired(attachment Attachment, specGeneration int64, d
 	if err := m.registerDesired(state, attachment, specGeneration, canonical, signature); err != nil {
 		return err
 	}
-	m.scheduleRetry(m.retryContext(), state, true)
+	m.scheduleRetry(m.retryContextWithTrace(ctx), state, true)
 	return nil
 }
 
@@ -795,12 +803,28 @@ func (m *Manager) ReachHook(ctx context.Context, sandboxUID string, attachment A
 // RecordHook persists a locally observed lifecycle checkpoint and schedules
 // delivery without making runtime or data-plane progress wait on Handler I/O.
 func (m *Manager) RecordHook(sandboxUID string, attachment Attachment, hook actionapi.LifecycleHook, sequence int64) error {
+	return m.RecordHookContext(context.Background(), sandboxUID, attachment, hook, sequence)
+}
+
+// RecordHookContext is RecordHook carrying the caller's trace and lifecycle
+// identity into the immediate asynchronous Hook dispatch while keeping delivery
+// lifetime independent of the caller's cancellation.
+func (m *Manager) RecordHookContext(ctx context.Context, sandboxUID string, attachment Attachment, hook actionapi.LifecycleHook, sequence int64) error {
 	state, err := m.recordHook(sandboxUID, attachment, hook, sequence)
 	if err != nil {
 		return err
 	}
-	m.scheduleRetry(m.retryContext(), state, true)
+	m.scheduleRetry(m.retryContextWithTrace(ctx), state, true)
 	return nil
+}
+
+func (m *Manager) retryContextWithTrace(from context.Context) context.Context {
+	base := m.retryContext()
+	if from == nil {
+		return base
+	}
+	base = observability.WithIdentity(base, observability.IdentityFromContext(from))
+	return observability.InheritTrace(base, from)
 }
 
 func (m *Manager) recordHook(sandboxUID string, attachment Attachment, hook actionapi.LifecycleHook, sequence int64) (*sandboxState, error) {
@@ -1605,6 +1629,7 @@ func (m *Manager) scheduleRetry(parent context.Context, state *sandboxState, imm
 	if state.retryInFlight {
 		if immediate {
 			state.retryDirty = true
+			state.retryTraceCtx = parent
 		}
 		state.mu.Unlock()
 		return
@@ -1615,18 +1640,23 @@ func (m *Manager) scheduleRetry(parent context.Context, state *sandboxState, imm
 	}
 	state.retryInFlight = true
 	state.retryDirty = false
+	state.retryTraceCtx = nil
 	state.mu.Unlock()
 	go m.retryState(parent, state)
 }
 
 func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 	defer func() {
-		rerunCtx := parent
-		if rerunCtx.Err() != nil {
-			rerunCtx = m.retryContext()
-		}
 		state.mu.Lock()
 		state.retryInFlight = false
+		rerunCtx := state.retryTraceCtx
+		state.retryTraceCtx = nil
+		if rerunCtx == nil || rerunCtx.Err() != nil {
+			rerunCtx = parent
+		}
+		if rerunCtx == nil || rerunCtx.Err() != nil {
+			rerunCtx = m.retryContext()
+		}
 		rerun := state.retryDirty && !state.terminating && rerunCtx.Err() == nil
 		if rerun {
 			state.retryDirty = false

@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"time"
 
+	oteltrace "go.opentelemetry.io/otel/trace"
+
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -197,8 +199,11 @@ func (c *agentHTTPClient) identity(requestID string) agentprotocol.Identity {
 // errors: NotFound -> ErrImageNotReady, Unauthorized/Conflict -> invalid
 // config, transport failures -> errAgentUnreachable.
 func (c *agentHTTPClient) doJSON(ctx context.Context, path string, input, output any) (err error) {
-	ctx, span := observability.StartClient(ctx, "runtime-agent "+path)
-	defer func() { observability.End(span, err) }()
+	if path != agentprotocol.RouteHealth {
+		var span oteltrace.Span
+		ctx, span = observability.StartClient(ctx, "runtime-agent "+path)
+		defer func() { observability.End(span, err) }()
+	}
 	payload, err := json.Marshal(input)
 	if err != nil {
 		return err

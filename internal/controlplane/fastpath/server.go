@@ -133,6 +133,9 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	}
 	sandbox := newSandboxCRD(request, bindings, resources, createSpecHash)
 	sandbox.UID = replayUID
+	if tp := observability.TraceparentFromContext(ctx); tp != "" {
+		sandbox.Annotations[assignment.AnnotationTraceparent] = tp
+	}
 	if rootfsDigest != "" {
 		sandbox.Annotations[assignment.AnnotationRootfsBootDigest] = rootfsDigest
 		sandbox.Annotations[assignment.AnnotationCreateSpecHash] = createSpecHash + ":" + rootfsDigest + ":" + overrideIntentHash
@@ -434,8 +437,8 @@ func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate,
 				return nil, err
 			}
 		}
-		fastletContext, finishFastletCreate := startCreateStage(ctx, "fastlet_create")
-		response, callErr := s.Orchestrator.CreateRuntimeOnCandidateWithCompletion(fastletContext, accepted.sandbox, candidate, accepted.assignment, completion, accepted.parameters)
+		finishFastletCreate := observeCreateStage("fastlet_create")
+		response, callErr := s.Orchestrator.CreateRuntimeOnCandidateWithCompletion(ctx, accepted.sandbox, candidate, accepted.assignment, completion, accepted.parameters)
 		finishFastletCreate(callErr)
 		if callErr == nil && response != nil && response.Sandbox != nil {
 			return response.Sandbox, nil
@@ -866,6 +869,16 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 		Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
 	delCtx, delSpan := observability.Start(ctx, "fastpath.delete.crd_delete")
+	if tp := observability.TraceparentFromContext(delCtx); tp != "" && sandbox.DeletionTimestamp == nil && sandbox.Annotations[assignment.AnnotationTraceparent] != tp {
+		// Best-effort traceparent annotation so asynchronous deletion reconciles
+		// can attach an OTel Span Link back to the DeleteSandbox caller trace.
+		patched := sandbox.DeepCopy()
+		if patched.Annotations == nil {
+			patched.Annotations = map[string]string{}
+		}
+		patched.Annotations[assignment.AnnotationTraceparent] = tp
+		_ = s.K8sClient.Patch(delCtx, patched, client.MergeFrom(sandbox))
+	}
 	err = s.K8sClient.Delete(delCtx, sandbox, client.Preconditions{UID: &uid})
 	observability.End(delSpan, client.IgnoreNotFound(err))
 	if err != nil && !apierrors.IsNotFound(err) {

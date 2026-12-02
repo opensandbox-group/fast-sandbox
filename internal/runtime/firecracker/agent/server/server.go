@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/observability"
@@ -116,13 +117,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // ServeHTTP routes the versioned RPCs. Every request carries the caller
 // identity in its body; an empty PodUID is rejected (403).
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) { //nolint:gocognit // explicit versioned RPC routing table; refactor tracked separately
-	request, span := observability.StartHTTPServer(request, "runtime-agent")
-	recorder := &statusRecorder{ResponseWriter: writer, status: http.StatusOK}
-	defer func() {
-		span.SetAttributes(attribute.Int("http.response.status_code", recorder.status))
-		observability.End(span, recorder.err())
-	}()
-	writer = recorder
+	if request.URL.Path == agentprotocol.RouteHealth {
+		// Periodic UDS health probes run fleet-wide and carry no lifecycle
+		// signal; suppress tracing so they do not flood root traces.
+		request = request.WithContext(observability.WithoutTracing(request.Context()))
+	} else {
+		var span oteltrace.Span
+		request, span = observability.StartHTTPServer(request, "runtime-agent")
+		recorder := &statusRecorder{ResponseWriter: writer, status: http.StatusOK}
+		defer func() {
+			span.SetAttributes(attribute.Int("http.response.status_code", recorder.status))
+			observability.End(span, recorder.err())
+		}()
+		writer = recorder
+	}
 	if s.Backend == nil {
 		writeError(writer, &Error{Code: agentprotocol.ErrorInternal, Message: "runtime-agent backend is not configured"})
 		return
