@@ -1737,15 +1737,16 @@ func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 	if proxyImage == "" {
 		proxyImage = "fast-sandbox/fastlet-proxy:dev"
 	}
+	proxyEnv := append([]corev1.EnvVar{
+		{Name: envFastletProxyControlSocket, Value: "/run/fast-sandbox/proxy/control.sock"},
+		{Name: "FASTLET_PROXY_DATA_ADDRESS", Value: ":5780"},
+		{Name: "FASTLET_PROXY_METRICS_ADDRESS", Value: ":9093"},
+		{Name: "FAST_SANDBOX_ROUTE_VERIFY_PUBLIC_KEY", Value: r.RouteVerifyPublicKey},
+	}, forwardedProxyOTELEnv(podSpec.Containers[0].Env)...)
 	podSpec.Containers = append(podSpec.Containers, corev1.Container{
 		Name: fastletProxyContainerName, Image: proxyImage, ImagePullPolicy: corev1.PullIfNotPresent,
 		Resources: *fastletProxyResources.DeepCopy(),
-		Env: []corev1.EnvVar{
-			{Name: envFastletProxyControlSocket, Value: "/run/fast-sandbox/proxy/control.sock"},
-			{Name: "FASTLET_PROXY_DATA_ADDRESS", Value: ":5780"},
-			{Name: "FASTLET_PROXY_METRICS_ADDRESS", Value: ":9093"},
-			{Name: "FAST_SANDBOX_ROUTE_VERIFY_PUBLIC_KEY", Value: r.RouteVerifyPublicKey},
-		},
+		Env:       proxyEnv,
 		Ports: []corev1.ContainerPort{
 			{Name: "data-proxy", ContainerPort: 5780, Protocol: corev1.ProtocolTCP},
 			{Name: "proxy-metrics", ContainerPort: 9093, Protocol: corev1.ProtocolTCP},
@@ -2629,6 +2630,21 @@ func removeRuntimeOwnedEnv(env []corev1.EnvVar) []corev1.EnvVar {
 		result = append(result, item)
 	}
 	return result
+}
+
+// forwardedProxyOTELEnv copies OTEL_* variables from the Fastlet container to
+// the platform-owned fastlet-proxy sidecar so both containers export to the
+// same collector. OTEL_SERVICE_NAME is omitted so fastlet-proxy keeps its own
+// default service name ("fast-sandbox-fastlet-proxy").
+func forwardedProxyOTELEnv(fastletEnv []corev1.EnvVar) []corev1.EnvVar {
+	var forwarded []corev1.EnvVar
+	for _, item := range fastletEnv {
+		if !strings.HasPrefix(item.Name, "OTEL_") || item.Name == "OTEL_SERVICE_NAME" {
+			continue
+		}
+		forwarded = append(forwarded, *item.DeepCopy())
+	}
+	return forwarded
 }
 
 func mergeNodeSelector(podSpec *corev1.PodSpec, required map[string]string) error {

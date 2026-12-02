@@ -59,10 +59,11 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	}()
 	_, finishValidation := startFastletCreateStage(ctx, m.runtimeName, "validation")
 	input, validationFailure := m.prepareCreateInput(req)
-	finishValidation(validationFailure)
 	if validationFailure != nil {
+		finishValidation(validationFailure)
 		return createFailure(validationFailure, fastletapi.AdmissionStatus{})
 	}
+	finishValidation(nil)
 
 	_, finishAdmission := startFastletCreateStage(ctx, m.runtimeName, "admission")
 	reservation, admissionErr := m.reserveSandboxForCreate(req, input)
@@ -91,10 +92,11 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	m.recordDiagnostic(sandboxUID, "info", "admission", sandboxStateCreating, "Fastlet admission accepted; atomic runtime creation started")
 	bindingContext, finishBindings := startFastletCreateStage(ctx, m.runtimeName, "binding_registration")
 	bindingFailure, currentAdmission := m.registerDesiredBindings(bindingContext, placeholder, req)
-	finishBindings(bindingFailure)
 	if bindingFailure != nil {
+		finishBindings(bindingFailure)
 		return createFailureWithDisposition(bindingFailure, currentAdmission, fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
+	finishBindings(nil)
 	// Async artifact delivery: when the runtime supports it (Firecracker),
 	// a missing image — or, for a resume, a missing checkpoint set — is
 	// delivered in the background instead of blocking this create on the

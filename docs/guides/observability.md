@@ -169,7 +169,7 @@ OTEL_SERVICE_NAME=fast-sandbox-fastpath
 OTEL_RESOURCE_ATTRIBUTES=deployment.environment=prod,service.namespace=fast-sandbox
 ```
 
-`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is also supported. Use the standard OTLP gRPC header, TLS, insecure, and timeout environment variables. Set `OTEL_SDK_DISABLED=true` to disable export.
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is also supported. Use the standard OTLP gRPC header, TLS, insecure, and timeout environment variables. Set `OTEL_SDK_DISABLED=true` to disable export. On `SandboxPool` Pods, the controller automatically forwards `OTEL_*` environment variables (excluding `OTEL_SERVICE_NAME`) from the Fastlet container in `fastletTemplate` to the injected `fastlet-proxy` sidecar so both containers export to the same Collector while keeping distinct service names.
 
 Default service names are:
 

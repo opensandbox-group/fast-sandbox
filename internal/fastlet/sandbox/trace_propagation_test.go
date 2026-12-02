@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/trace"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
@@ -335,4 +336,37 @@ func TestDeleteWorkerJoinsDeleteRequestTrace(t *testing.T) {
 	runtimeDel := spansForTrace(spans, "test.runtime.delete", traceID)
 	require.Len(t, runtimeDel, 1)
 	require.Equal(t, traceID, runtimeDel[0].SpanContext().TraceID())
+}
+
+func TestCreateSandboxHealthyStageSpansAreNotError(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
+	require.NoError(t, err)
+
+	ctx, caller := startCallerTrace(t.Context())
+	_, err = ensureSandboxForTest(ctx, manager, runtimeSpecForTest("sb-healthy-spans", "sb-healthy-spans", "img-healthy"))
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	for _, stage := range []string{
+		"fastlet.create.validation",
+		"fastlet.create.admission",
+		"fastlet.create.binding_registration",
+		"fastlet.create.runtime_ensure",
+	} {
+		recorded := spansForTrace(spans, stage, traceID)
+		require.Len(t, recorded, 1, "expected one %s span", stage)
+		require.Equal(t, codes.Unset, recorded[0].Status().Code, "%s must not be marked error on a healthy create", stage)
+		require.Empty(t, recorded[0].Events(), "%s must not record an error event on a healthy create", stage)
+	}
+
+	// Verify validation failures still mark the validation span as Error.
+	errCtx, errCaller := startCallerTrace(t.Context())
+	_, err = manager.CreateSandbox(errCtx, nil)
+	errCaller.End()
+	require.Error(t, err)
+	failedValidation := spansForTrace(spans, "fastlet.create.validation", errCaller.SpanContext().TraceID())
+	require.Len(t, failedValidation, 1)
+	require.Equal(t, codes.Error, failedValidation[0].Status().Code)
 }
