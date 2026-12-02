@@ -37,15 +37,14 @@ The following JSONC shows the **SandboxPool fields introduced by the refactor**.
     "upgrade": {
       "targetRevision": "rev-v2",
       "phase": "Blocked",
-      "reason": "SurgeUnschedulable",
-      "message": "One old Fastlet was removed. The replacement is still unschedulable.",
-      "earlyRemoval": {
-        "oldPodName": "fastlet-b",
-        "oldPodUID": "uid-b",
-        "drainID": "drain-b",
-        "targetRevision": "rev-v2",
-        "readyTargetPodsBefore": 0
-      }
+      "desired": 2,
+      "updated": 1,
+      "ready": 0,
+      "outdated": 1,
+      "surge": 1,
+      "message": "Replacement Fastlet fastlet-s1 is still unschedulable after retiring Fastlet fastlet-b",
+      "startedAt": "2026-12-02T08:00:00Z",
+      "lastTransitionTime": "2026-12-02T08:00:45Z"
     }
   }
 }
@@ -55,11 +54,16 @@ The following JSONC shows the **SandboxPool fields introduced by the refactor**.
 | --- | --- |
 | `spec.upgradeStrategy.maxSurge` | Optional positive integer. Defaults to `1`. It allows this many extra non-terminating Pods above the steady target during a rollout. |
 | `status.upgrade.targetRevision` | Latest desired Fastlet template revision observed by the reconciler. |
-| `status.upgrade.phase` | `RollingOut`, `WaitingForReplacement`, `WaitingForOldSandboxes`, `Blocked`, or `Completed`. |
-| `status.upgrade.reason`, `message` | Machine-readable reason and operator detail. Examples include `SurgeUnschedulable`, `SchedulingConstraintsChanged`, `InsufficientServingCapacity`, and `OldSandboxesActive`. A message may include observed counts. |
-| `status.upgrade.earlyRemoval` | An optional **single object per pool** and the authoritative reservation for early removal. The old Pod UID and drain ID identify the operation. The inner revision and Ready baseline describe the target at reservation time. The record survives the loss of either Pod, controller restart, and a change of target revision. |
+| `status.upgrade.phase` | `RollingOut` while replacing or recovering capacity, `Draining` when the target revision has enough healthy replicas to serve independently and only old Fastlet drains remain, `Blocked` when all Pending target replacements have been unschedulable for 30 seconds and the rollout has no safe next step, or `Completed` when the target revision satisfies the steady target and no active outdated Pods or early-removal reservation remain. |
+| `status.upgrade.desired` | The steady Fastlet target before ordinary scale-down stabilization. |
+| `status.upgrade.updated`, `ready` | Active Fastlet Pods on the target revision and the subset with a healthy, open admission ledger. A healthy Fastlet can be full. |
+| `status.upgrade.outdated`, `surge` | Active Fastlet Pods on other revisions and active Pods marked temporary, respectively. Surge Pods can belong to either count during a retarget. `surge` is omitted at zero. |
+| `status.upgrade.message` | Human-readable progress or blocker detail. It can name relevant Fastlets and is omitted after completion. |
+| `status.upgrade.startedAt`, `lastTransitionTime` | When the reconciler first observed this rollout and when its target revision or phase last changed. A retarget starts a new clock. |
 
-`status.upgrade.phase`, `reason`, and `message` describe observed rollout progress. Use the existing `status.observedGeneration` to report the observed spec generation. Pod annotations store each Pod's drain reason, ID, and ACK. The controller reads `status.upgrade.earlyRemoval` to recover the one outstanding reservation. The existing `ScaleDownCandidate` condition carries the ordinary stabilization window. The JSON example covers the full set of new SandboxPool fields. [Existing Pool status and conditions](../../api/v1alpha2/sandboxpool_types.go#L301)
+The rollout counters share one snapshot of owned, non-terminal, non-deleting Pods. The `upgrade` object appears after a rollout is observed. After completion for the same target revision, ordinary scaling still updates the counters and preserves the completed phase and timestamps. Use `status.observedGeneration` for the observed spec generation. The `ScaleDownCandidate` condition carries the ordinary stabilization window. [Existing Pool status and conditions](../../api/v1alpha2/sandboxpool_types.go#L309)
+
+The controller stores its single early-removal reservation in the Pool annotation `fast-sandbox.io/pool-early-removal`. The record identifies the old Pod by UID and drain ID and holds the target revision and Ready baseline at reservation time. It survives the loss of either Pod, controller restart, and a change of target revision. The controller writes it before publishing progress and requesting the old Pod drain. Pod annotations store each Pod's drain reason, ID, and ACK. When updating from a pre-release build that wrote the reservation under status, allow any held early removal to finish before applying this CRD and controller. Published versions predating ResourceAware rollouts do not have that reservation.
 
 A new-compatible revision becoming ready increases the set of eligible Fastlets directly. `status.fastletRevision` remains a summary for the existing API and advances when old Fastlets stop admitting new work and the desired revision can serve independently. Upgraded placement readers derive eligibility from owned Fastlets, health, and drain state. The rollout may still be waiting for old Sandbox exits when the summary shows the new revision.
 
@@ -106,6 +110,8 @@ Pod granularity makes the exact midpoint optional. If adding the smallest allowe
 - Reserve **one** fully empty old Pod, after verifying that its exit preserves remaining serving capacity. Persist its UID and drain ID before the drain side effect or before adopting an existing ordinary drain for this purpose. Recheck the safety gate before Delete. Until Delete, a reversible preparation can be canceled if it would now violate serving safety and restoring the Pod makes it eligible again.
 - After Delete, the existing Pending surge remains under scheduler control. If it stays unschedulable, publish `Blocked / SurgeUnschedulable` and wait. Keep the single Pool reservation across deletion of either Pod, timeouts, restarts, and further spec changes. If a reversible preparation is canceled before Delete, clear the reservation after observing the same old Pod back in service. If cancellation was acknowledged and that exact Pod UID still exists without a drain intent, the reservation can also clear after the 45-second recovery window. Count its serving capacity only after a fresh heartbeat confirms readiness.
 
+If a template change makes a live Fastlet with an ordinary planned-upgrade drain current again, cancel that drain using its original Pod UID and drain ID. Count the Fastlet as serving after a fresh, healthy observation. If a replacement adopted that steady position, keep its credit until the original Fastlet recovers, then return the replacement to surge accounting. The persisted cancellation marker lets a restarted controller release the matching adoption. A Pod whose deletion has started finishes deleting.
+
 ### Recovering the reserved position
 
 After the old Pod has been deleted, release the reservation only when an eligible Pod at the current target revision has filled the outstanding steady position and fresh serving capacity can cover outstanding requests and `bufferMin`. Record the replacement's steady-capacity adoption against the reserved old UID and drain ID on the replacement Pod before clearing the Pool reservation. A restart can then recover the same adoption without crediting the replacement twice.
@@ -145,7 +151,9 @@ Reconcile(key):
     ordinary = planOrdinaryScaling(snapshot, capacity, inFlight, upgrade.reservations)
     plan = mergeAndValidate(upgrade, ordinary, snapshot, capacity)
 
-    if persistPoolChanges(plan.status, expectedGeneration=snapshot.generation) fails:
+    if persistEarlyRemoval(plan.reservation, expectedGeneration=snapshot.generation) fails:
+        return reobserve
+    if publishPoolStatus(plan.status, expectedGeneration=snapshot.generation) fails:
         return reobserve
 
     for action in plan.orderedActions:
@@ -167,7 +175,7 @@ Reconcile(key):
 | **Delete drained Pod** | Verify generation, Pod UID, current drain ID, a fresh matching empty ACK, no remaining Sandbox assignments or in-flight admissions, and the current capacity gate. Then use a UID precondition for Delete. For early removal, retain the Pool reservation through deletion. |
 | **Delete obsolete unbound Pod** | Verify ownership, outdated revision, Pending and unbound state, and absence of durable assignments. Use UID and resourceVersion preconditions. Re-observe if either fails. |
 | **Release early removal** | Persist any steady-capacity adoption on the replacement Pod before clearing the Pool reservation. Check the Pool generation and reservation identity on release. A canceled pre-removal can clear after fresh observation of the same old Pod restored to service. |
-| **Publish progress** | Derive `status.upgrade.phase`, `reason`, and `message` from observed progress. Check the current Pool generation before persisting status, and report it in `observedGeneration`. Advance the existing version summary when the desired revision serves on its own. Mark `Completed` after old Pods retire and the required replacement capacity is available. |
+| **Publish progress** | Derive `status.upgrade.phase`, `message`, and replica counts from observed progress. Check the current Pool generation and reservation before persisting status, and report the generation in `observedGeneration`. Advance the existing version summary when the desired revision serves on its own. Mark `Completed` after old Pods retire and the required replacement capacity is available. |
 
 The current code already persists a drain intent before sending the RPC and checks the returned Pod UID and drain ID. The design reuses that protocol and tightens the empty-before-delete invariant for managed retirements. [Existing drain intent](../../internal/controlplane/reconciler/sandboxpool_controller.go#L1261) · [Drain verification](../../internal/controlplane/reconciler/sandboxpool_controller.go#L1320) · [Pool status write](../../internal/controlplane/reconciler/sandboxpool_controller.go#L3127)
 
@@ -197,10 +205,10 @@ Two eligible nodes have one old Fastlet each. A has a running Sandbox and enough
 
 | Step | Action | Durable observation or write |
 | --- | --- | --- |
-| 1 | Create S1 on the new template. The scheduler reports it unschedulable because both nodes are occupied. Old A and B can serve. | `upgrade.targetRevision=v2`, phase `WaitingForReplacement`. The three non-terminating Pods fill the creation budget. |
-| 2 | After 30 seconds, B qualifies for early removal. Persist the reservation, drain B, get a matching empty ACK, then delete B. | Write the Pool's single `earlyRemoval` first, then B's Pod intent. Keep the reservation after B is gone. |
+| 1 | Create S1 on the new template. The scheduler reports it unschedulable because both nodes are occupied. Old A and B can serve. | `upgrade.targetRevision=v2`, phase `RollingOut`. The three non-terminating Pods fill the creation budget. |
+| 2 | After 30 seconds, B qualifies for early removal. Persist the reservation, drain B, get a matching empty ACK, then delete B. | Write the Pool annotation first, then the status and B's Pod intent. Keep the reservation after B is gone. If the scheduler still cannot place S1, the phase is `Blocked`. |
 | 3 | The scheduler binds the existing S1 and S1 becomes available. If demand exceeds S1's capacity briefly, A and S1 serve together. | Credit S1 to B's reserved steady position, verify capacity, then clear the reservation. Mixed serving follows the two Pods' live eligibility. |
-| 4 | S2 can now be created and may also become unschedulable. Once S1 alone covers actual queued demand plus the lower buffer, drain A to stop new work. | Record A's Pod drain. The version summary can advance to `v2` and the upgrade stays in `WaitingForOldSandboxes`. A's existing Sandbox continues on A. |
+| 4 | S2 can now be created and may also become unschedulable. Once S1 alone covers actual queued demand plus the lower buffer, drain A to stop new work. | Record A's Pod drain. The version summary can advance to `v2` while the upgrade stays `RollingOut` with one healthy target Fastlet. A's existing Sandbox continues on A. |
 | 5 | After A becomes fully empty, S2 is either ready for normal replacement or still unschedulable. In the latter case use a fresh single reservation after the gate passes and delete A. S2 uses the freed slot. | Clear the new reservation after S2 becomes usable. Mark `Completed` when the old Pods are gone and the required new capacity is available. |
 
 If S1 remains unschedulable after step 2, A continues serving and the controller records `Blocked / SurgeUnschedulable`. The existing reservation prevents removing A as another fallback. In a fixed 1/1 pool with only one healthy old Fastlet, the requirement to keep one healthy serving Fastlet blocks pre-removal of that last Pod.
@@ -266,7 +274,7 @@ Use these rules when checking an implementation against the write order, worked 
 
 | Topic | Required behavior |
 | --- | --- |
-| Early-removal ownership and recovery | Keep one authoritative reservation in `SandboxPool.status.upgrade.earlyRemoval`. Pod annotations hold individual drain attempts and replacement adoption. Preserve the Pool record through deletion of either Pod, restart, timeout, or retarget. Clear it only after the actual replacement and serving-capacity check pass, or after a canceled pre-removal durably leaves the same old Pod in place without a drain intent and the health check or recovery window has finished. See [recovering the reserved position](#recovering-the-reserved-position). |
+| Early-removal ownership and recovery | Keep one authoritative reservation in the SandboxPool annotation, including across a restart between the annotation patch and the status write. Pod annotations hold individual drain attempts and replacement adoption. Preserve the Pool record through deletion of either Pod, restart, timeout, or retarget. Clear it only after the actual replacement and serving-capacity check pass, or after a canceled pre-removal durably leaves the same old Pod in place without a drain intent and the health check or recovery window has finished. See [recovering the reserved position](#recovering-the-reserved-position). |
 | Unschedulable window and scheduling declarations | Observe the `Unschedulable` reason continuously for 30 seconds. After restart, begin a fresh observation window. Compare normalized, API-admitted scheduling declarations. A declaration change skips pre-removal. Kubernetes retains the placement decision. See [rollout, mixed admission, and early removal](#rollout-mixed-admission-and-early-removal). |
 | Obsolete Pending Pod cleanup | Classify owned Pods as current target or outdated. Direct Delete is limited to obsolete Pending Pods that are still unbound and have no durable Sandbox assignments. Use UID and resourceVersion preconditions and re-observe on a conflict. See [recovering the reserved position](#recovering-the-reserved-position). |
 | Ordinary candidate switch and deletion order | Cancel the original ordinary drain, requeue, and confirm recovery on a subsequent observation. Revalidate the empty candidate and serving capacity. Persist its drain intent, obtain the matching empty ACK, and verify assignments and in-flight admissions before Delete. A fresh observation also prevents a recovery or a new arrival from being counted prematurely. See [the switch scenario](#i-switch-an-occupied-ordinary-drain-to-an-empty-candidate). |

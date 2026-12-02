@@ -605,42 +605,50 @@ spec:
                 format: date-time
                 type: string
               upgrade:
-                description: PoolUpgradeStatus describes rollout progress and the
-                  outstanding early removal.
+                description: PoolUpgradeStatus describes observed rollout progress
+                  toward TargetRevision.
                 properties:
-                  earlyRemoval:
-                    description: PoolEarlyRemoval reserves one steady position while
-                      its old Pod is retired.
-                    properties:
-                      drainID:
-                        type: string
-                      oldPodName:
-                        type: string
-                      oldPodUID:
-                        type: string
-                      readyTargetPodsBefore:
-                        format: int32
-                        type: integer
-                      targetRevision:
-                        type: string
-                    required:
-                    - drainID
-                    - oldPodName
-                    - oldPodUID
-                    - readyTargetPodsBefore
-                    - targetRevision
-                    type: object
+                  desired:
+                    format: int32
+                    type: integer
+                  lastTransitionTime:
+                    format: date-time
+                    type: string
                   message:
                     type: string
+                  outdated:
+                    format: int32
+                    type: integer
                   phase:
+                    description: PoolUpgradePhase describes the lifecycle phase of
+                      a Fastlet template rollout.
+                    enum:
+                    - RollingOut
+                    - Draining
+                    - Blocked
+                    - Completed
                     type: string
-                  reason:
+                  ready:
+                    format: int32
+                    type: integer
+                  startedAt:
+                    format: date-time
                     type: string
+                  surge:
+                    format: int32
+                    type: integer
                   targetRevision:
                     type: string
+                  updated:
+                    format: int32
+                    type: integer
                 required:
+                - desired
+                - outdated
                 - phase
+                - ready
                 - targetRevision
+                - updated
                 type: object
               warmImages:
                 items:

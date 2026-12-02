@@ -2239,7 +2239,7 @@ func TestReconcilePreservesStatusBeforePlannedDrain(t *testing.T) {
 						require.NoError(t, c.Status().Update(ctx, &latest))
 						return apierrors.NewConflict(apiv1alpha2.GroupVersion.WithResource("sandboxpools").GroupResource(), key.Name, writeErr)
 					}
-					if tt.failSummary && status.Upgrade != nil && status.Upgrade.Phase == "RollingOut" {
+					if tt.failSummary && status.Upgrade != nil && status.Upgrade.Phase == apiv1alpha2.PoolUpgradePhaseRollingOut {
 						return writeErr
 					}
 					return c.SubResource(name).Update(ctx, obj, opts...)
@@ -2249,7 +2249,7 @@ func TestReconcilePreservesStatusBeforePlannedDrain(t *testing.T) {
 				var persisted apiv1alpha2.SandboxPool
 				require.NoError(t, h.client.Get(ctx, key, &persisted))
 				require.Equal(t, "old-template", persisted.Status.FastletRevision)
-				require.Equal(t, "RollingOut", persisted.Status.Upgrade.Phase)
+				require.Equal(t, apiv1alpha2.PoolUpgradePhaseRollingOut, persisted.Status.Upgrade.Phase)
 				require.Equal(t, int32(fastlets+1), persisted.Status.CurrentPods)
 				require.True(t, request.Draining)
 				require.Equal(t, placement.DrainReasonPlannedUpgrade, request.Reason)

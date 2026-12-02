@@ -1,6 +1,8 @@
 package reconciler
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
@@ -27,13 +30,18 @@ func TestResourcePoolEarlyRemovalSurvivesReconcileRestart(t *testing.T) {
 	h.registry.RemoveIfPodUID(placement.NewFastletID(old.Namespace, old.Name), string(old.UID))
 	seedControllerRegistry(t, h.registry, resourceAwareControllerFastlet(old.Name, string(old.UID), 0, fastletapi.AdmissionStateOpen, *h.now))
 	h.drainer.respond = resourcePoolEmptyDrainACK
-	reconcile := func() *apiv1alpha2.PoolEarlyRemoval {
+	reconcile := func() *placement.PoolEarlyRemoval {
 		t.Helper()
 		_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
 		require.NoError(t, err)
 		require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
 		require.NotNil(t, h.pool.Status.Upgrade)
-		return h.pool.Status.Upgrade.EarlyRemoval
+		record, held, err := placement.PoolEarlyRemovalFromAnnotation(h.pool)
+		require.NoError(t, err)
+		if !held {
+			return nil
+		}
+		return &record
 	}
 	require.Nil(t, reconcile())
 	surge := newTemplatePods(h.pods(t))[0]
@@ -42,8 +50,30 @@ func TestResourcePoolEarlyRemovalSurvivesReconcileRestart(t *testing.T) {
 	require.NoError(t, h.client.Status().Update(ctx, &surge))
 	require.Nil(t, reconcile())
 	*h.now = h.now.Add(poolUnschedulableWindow + time.Second)
+	beforeStatus := errors.New("interrupted after persisting early removal")
+	baseClient := h.reconciler.Client.(client.WithWatch)
+	h.reconciler.Client = interceptor.NewClient(baseClient, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if obj.GetAnnotations()[placement.AnnotationPoolEarlyRemoval] != "" {
+				return beforeStatus
+			}
+			return c.SubResource(name).Update(ctx, obj, opts...)
+		},
+	})
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.ErrorIs(t, err, beforeStatus)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	persisted, held, err := placement.PoolEarlyRemovalFromAnnotation(h.pool)
+	require.NoError(t, err)
+	require.True(t, held)
+	require.NotEmpty(t, persisted.DrainID)
+	require.Empty(t, h.drainer.requests)
+	require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, old.Name)))
+
+	h.reconciler.Client = baseClient
+	h.reconciler.unschedulablePools = nil
 	reservation := reconcile()
-	require.NotNil(t, reservation)
+	require.Equal(t, &persisted, reservation)
 	require.Equal(t, string(old.UID), reservation.OldPodUID)
 	require.Equal(t, reservation.DrainID, getFastletPod(t, h.client, old.Name).Annotations[placement.AnnotationDrainID])
 
@@ -63,6 +93,91 @@ func TestResourcePoolEarlyRemovalSurvivesReconcileRestart(t *testing.T) {
 	h.reconciler.unschedulablePools = nil
 	require.Nil(t, reconcile())
 	require.LessOrEqual(t, len(h.pods(t)), 3)
+}
+
+func TestResourcePoolUpgradeStatusUsesServingHealth(t *testing.T) {
+	now := time.Date(2026, 11, 27, 0, 0, 0, 500, time.UTC)
+	reconciler := &SandboxPoolReconciler{Now: func() time.Time { return now }}
+	pool := resourceAwareScalingPool()
+	pool.Spec.Capacity.BufferMin = 0
+	old := surgeTestPod("old", "v1", true)
+	old.UID = "old"
+	old.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+	old.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonPlannedUpgrade
+	old.Annotations[placement.AnnotationDrainID] = "attempt"
+	old.Annotations[placement.AnnotationDrainAckedID] = "attempt"
+	updated := surgeTestPods("new", "v2", true, 2)
+	updated[0].UID, updated[1].UID = "new-0", "new-1"
+	updated[1].Annotations[annotationPoolSurge] = poolAnnotationTrue
+	snapshot := resourcePoolSnapshot{pool: pool, revision: "v2", pods: append([]corev1.Pod{old}, updated...),
+		healthy: map[types.UID]bool{updated[0].UID: true}}
+	capacity := resourcePoolCapacity{target: 2, steady: 2}
+	observe := func(phase apiv1alpha2.PoolUpgradePhase) *apiv1alpha2.PoolUpgradeStatus {
+		t.Helper()
+		snapshot.demand.observedAt = now
+		plan, err := reconciler.planResourcePoolUpgrade(snapshot, capacity)
+		require.NoError(t, err)
+		require.NotNil(t, plan.status)
+		require.Equal(t, phase, plan.status.Phase)
+		pool.Status.Upgrade = plan.status
+		return plan.status
+	}
+	rolling := observe(apiv1alpha2.PoolUpgradePhaseRollingOut)
+	require.Equal(t, int32(2), rolling.Desired)
+	require.Equal(t, int32(2), rolling.Updated)
+	require.Equal(t, int32(1), rolling.Ready)
+	require.Equal(t, int32(1), rolling.Outdated)
+	require.Equal(t, int32(1), rolling.Surge)
+	require.Equal(t, now.Truncate(time.Second), rolling.StartedAt.Time)
+
+	snapshot.pods = updated
+	now = now.Add(time.Second)
+	stillRolling := observe(apiv1alpha2.PoolUpgradePhaseRollingOut)
+	require.Equal(t, int32(0), stillRolling.Outdated)
+	require.Equal(t, rolling.LastTransitionTime, stillRolling.LastTransitionTime)
+
+	readyStatus := updated[1].Status
+	updated[1].Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable},
+	}}
+	observe(apiv1alpha2.PoolUpgradePhaseRollingOut)
+	now = now.Add(poolUnschedulableWindow)
+	blocked := observe(apiv1alpha2.PoolUpgradePhaseBlocked)
+	require.Contains(t, blocked.Message, updated[1].Name)
+	require.Equal(t, rolling.StartedAt, blocked.StartedAt)
+	updated[1].Status = readyStatus
+
+	snapshot.pods = append([]corev1.Pod{old}, updated...)
+	snapshot.healthy[updated[1].UID] = true
+	delete(updated[1].Annotations, annotationPoolSurge)
+	now = now.Add(time.Second)
+	draining := observe(apiv1alpha2.PoolUpgradePhaseDraining)
+	require.Equal(t, rolling.StartedAt, draining.StartedAt)
+	require.Equal(t, now.Truncate(time.Second), draining.LastTransitionTime.Time)
+
+	snapshot.pods = updated
+	now = now.Add(time.Second)
+	completed := observe(apiv1alpha2.PoolUpgradePhaseCompleted)
+	require.Equal(t, completed.Desired, completed.Ready)
+	require.Empty(t, completed.Message)
+
+	capacity.target = 3
+	now = now.Add(time.Second)
+	resized := observe(apiv1alpha2.PoolUpgradePhaseCompleted)
+	require.Equal(t, int32(3), resized.Desired)
+	require.Equal(t, int32(2), resized.Ready)
+	require.Equal(t, completed.StartedAt, resized.StartedAt)
+	require.Equal(t, completed.LastTransitionTime, resized.LastTransitionTime)
+}
+
+func TestResourcePoolMalformedEarlyRemovalStopsReconcile(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 2, 2, false)
+	h.pool.Annotations = map[string]string{placement.AnnotationPoolEarlyRemoval: " "}
+	require.NoError(t, h.client.Update(t.Context(), h.pool))
+	_, err := h.reconciler.Reconcile(t.Context(), poolRequest(h.pool))
+	require.ErrorContains(t, err, placement.AnnotationPoolEarlyRemoval)
+	require.Len(t, h.pods(t), 2)
+	require.Empty(t, h.drainer.requests)
 }
 
 func TestResourcePoolConfigurableSurgeDoesNotInflateSteadyTarget(t *testing.T) {
@@ -214,10 +329,11 @@ func TestResourcePoolBufferWaitsForStartingFastletAfterFirstHeartbeat(t *testing
 }
 
 func TestResourcePoolRetargetKeepsEarlyRemovalWhenSupersededPodLeaves(t *testing.T) {
-	record := &apiv1alpha2.PoolEarlyRemoval{OldPodName: "old", OldPodUID: "old-uid", DrainID: "old-drain", TargetRevision: "v2"}
+	record := &placement.PoolEarlyRemoval{OldPodName: "old", OldPodUID: "old-uid", DrainID: "old-drain", TargetRevision: "v2"}
 	pool := &apiv1alpha2.SandboxPool{Status: apiv1alpha2.SandboxPoolStatus{
-		Upgrade: &apiv1alpha2.PoolUpgradeStatus{TargetRevision: "v2", EarlyRemoval: record},
+		Upgrade: &apiv1alpha2.PoolUpgradeStatus{TargetRevision: "v2"},
 	}}
+	require.NoError(t, placement.SetPoolEarlyRemovalAnnotation(pool, record))
 	obsolete := surgeTestPod("obsolete", "v2", false)
 	obsolete.Status.Phase = corev1.PodPending
 	snapshot := resourcePoolSnapshot{pool: pool, revision: "v3", pods: []corev1.Pod{obsolete}}
@@ -227,12 +343,12 @@ func TestResourcePoolRetargetKeepsEarlyRemovalWhenSupersededPodLeaves(t *testing
 	require.NoError(t, err)
 	require.Equal(t, poolDeleteUnbound, plan.action.kind)
 	require.Equal(t, "v3", plan.status.TargetRevision)
-	require.Equal(t, record, plan.status.EarlyRemoval)
+	require.Equal(t, record, plan.earlyRemoval)
 
 	snapshot.pods = nil
 	pool.Status.Upgrade = plan.status
 	plan, err = reconciler.planResourcePoolUpgrade(snapshot, resourcePoolCapacity{target: 2})
 	require.NoError(t, err)
-	require.Equal(t, record, plan.status.EarlyRemoval)
+	require.Equal(t, record, plan.earlyRemoval)
 	require.Equal(t, poolHold, plan.action.kind, "cleanup alone does not release the held position")
 }

@@ -329,22 +329,32 @@ type SandboxPoolStatus struct {
 	Conditions       []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// PoolUpgradeStatus describes rollout progress and the outstanding early removal.
-type PoolUpgradeStatus struct {
-	TargetRevision string            `json:"targetRevision"`
-	Phase          string            `json:"phase"`
-	Reason         string            `json:"reason,omitempty"`
-	Message        string            `json:"message,omitempty"`
-	EarlyRemoval   *PoolEarlyRemoval `json:"earlyRemoval,omitempty"`
-}
+// PoolUpgradePhase describes the lifecycle phase of a Fastlet template rollout.
+// +kubebuilder:validation:Enum=RollingOut;Draining;Blocked;Completed
+type PoolUpgradePhase string
 
-// PoolEarlyRemoval reserves one steady position while its old Pod is retired.
-type PoolEarlyRemoval struct {
-	OldPodName            string `json:"oldPodName"`
-	OldPodUID             string `json:"oldPodUID"`
-	DrainID               string `json:"drainID"`
-	TargetRevision        string `json:"targetRevision"`
-	ReadyTargetPodsBefore int32  `json:"readyTargetPodsBefore"`
+const (
+	PoolUpgradePhaseRollingOut PoolUpgradePhase = "RollingOut"
+	PoolUpgradePhaseDraining   PoolUpgradePhase = "Draining"
+	PoolUpgradePhaseBlocked    PoolUpgradePhase = "Blocked"
+	PoolUpgradePhaseCompleted  PoolUpgradePhase = "Completed"
+)
+
+// PoolUpgradeStatus describes observed rollout progress toward TargetRevision.
+type PoolUpgradeStatus struct {
+	TargetRevision string           `json:"targetRevision"`
+	Phase          PoolUpgradePhase `json:"phase"`
+
+	Desired  int32 `json:"desired"`
+	Updated  int32 `json:"updated"`
+	Ready    int32 `json:"ready"`
+	Outdated int32 `json:"outdated"`
+	Surge    int32 `json:"surge,omitempty"`
+
+	Message string `json:"message,omitempty"`
+
+	StartedAt          *metav1.Time `json:"startedAt,omitempty"`
+	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
 type SandboxPoolFastletSummary struct {

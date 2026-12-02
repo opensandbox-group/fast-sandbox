@@ -135,10 +135,10 @@ func checkResourceAwareEarlyRemoval(ctx context.Context, t *testing.T, retarget 
 				surge = pod
 			}
 		}
-		if surge.UID == "" || surge.Spec.NodeName != "" || pool.Status.Upgrade == nil || pool.Status.Upgrade.EarlyRemoval == nil {
-			return false, nil
+		reservation, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+		if err != nil || !held || surge.UID == "" || surge.Spec.NodeName != "" {
+			return false, err
 		}
-		reservation := pool.Status.Upgrade.EarlyRemoval
 		if reservation.OldPodUID != string(idle.UID) {
 			return false, fmt.Errorf("unexpected reserved Fastlet UID %s, want %s", reservation.OldPodUID, idle.UID)
 		}
@@ -154,17 +154,20 @@ func checkResourceAwareEarlyRemoval(ctx context.Context, t *testing.T, retarget 
 			return false, err
 		}
 		upgrade := pool.Status.Upgrade
-		return upgrade != nil && upgrade.Phase == "Blocked" && upgrade.Reason == "SurgeUnschedulable" &&
-			upgrade.EarlyRemoval != nil && upgrade.EarlyRemoval.OldPodUID == string(idle.UID), nil
+		reservation, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+		return upgrade != nil && upgrade.Phase == apiv1alpha2.PoolUpgradePhaseBlocked &&
+			upgrade.Desired == 2 && upgrade.Updated == 1 && upgrade.Ready == 0 && upgrade.Outdated == 1 && upgrade.Surge == 1 &&
+			strings.Contains(upgrade.Message, surge.Name) && held && reservation.OldPodUID == string(idle.UID), err
 	}), "report the scheduler still blocked while keeping the single removal reservation")
 	restartControllerLeader(ctx, t, kube)
 	requireNoError(t, kube.Get(ctx, poolKey, pool), "read Pool after leader change")
-	reservation := pool.Status.Upgrade.EarlyRemoval
-	if reservation == nil || reservation.OldPodUID != string(idle.UID) || reservation.DrainID != drainID {
+	reservation, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+	requireNoError(t, err, "decode the removal reservation after leader change")
+	if !held || reservation.OldPodUID != string(idle.UID) || reservation.DrainID != drainID {
 		t.Fatalf("leader change lost early-removal reservation: %+v", reservation)
 	}
 	if retarget {
-		surge = retargetPendingSurge(waitCtx, t, kube, pool, surge, *reservation)
+		surge = retargetPendingSurge(waitCtx, t, kube, pool, surge, reservation)
 		firstSurge = surge.UID
 	}
 	requireNoError(t, removePodFinalizer(ctx, kube, idleKey, holdFinalizer), "free the blocked node")
@@ -175,7 +178,8 @@ func checkResourceAwareEarlyRemoval(ctx context.Context, t *testing.T, retarget 
 		if err := kube.Get(ctx, poolKey, pool); err != nil {
 			return false, err
 		}
-		return surge.UID == firstSurge && podReady(&surge) && pool.Status.Upgrade != nil && pool.Status.Upgrade.EarlyRemoval == nil, nil
+		_, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+		return surge.UID == firstSurge && podReady(&surge) && !held, err
 	}), "observe the same surge UID becoming available and releasing the reservation")
 	t.Logf("retired old Fastlet %s with drain ID %s; Pending surge %s filled the reserved position", idle.UID, drainID, firstSurge)
 	checkMixedResourceAdmission(waitCtx, t, kube, fixture, pool, busyUID, firstSurge)
@@ -183,7 +187,7 @@ func checkResourceAwareEarlyRemoval(ctx context.Context, t *testing.T, retarget 
 }
 
 func retargetPendingSurge(ctx context.Context, t *testing.T, kube client.Client, pool *apiv1alpha2.SandboxPool,
-	obsolete corev1.Pod, reservation apiv1alpha2.PoolEarlyRemoval,
+	obsolete corev1.Pod, reservation placement.PoolEarlyRemoval,
 ) corev1.Pod {
 	t.Helper()
 	poolKey := client.ObjectKeyFromObject(pool)
@@ -200,8 +204,15 @@ func retargetPendingSurge(ctx context.Context, t *testing.T, kube client.Client,
 			return false, err
 		}
 		upgrade := pool.Status.Upgrade
-		if upgrade == nil || upgrade.EarlyRemoval == nil || *upgrade.EarlyRemoval != reservation {
-			return false, fmt.Errorf("retarget changed the held removal: %+v", upgrade)
+		current, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+		if err != nil {
+			return false, err
+		}
+		if !held || current != reservation {
+			return false, fmt.Errorf("retarget changed the held removal: %+v", current)
+		}
+		if upgrade == nil {
+			return false, nil
 		}
 		var old corev1.Pod
 		if err := kube.Get(ctx, client.ObjectKeyFromObject(&obsolete), &old); !apierrors.IsNotFound(err) {
@@ -318,8 +329,10 @@ func finishResourceAwareRollout(ctx context.Context, t *testing.T, kube client.C
 		if err := kube.Get(ctx, poolKey, pool); err != nil {
 			return false, err
 		}
-		return pool.Status.FastletRevision == targetRevision && pool.Status.Upgrade != nil && pool.Status.Upgrade.Phase == "Completed" &&
-			pool.Status.Upgrade.EarlyRemoval == nil, nil
+		upgrade := pool.Status.Upgrade
+		_, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+		return pool.Status.FastletRevision == targetRevision && upgrade != nil && upgrade.Phase == apiv1alpha2.PoolUpgradePhaseCompleted &&
+			upgrade.Outdated == 0 && upgrade.Ready >= upgrade.Desired && !held, err
 	}), "wait for new-only admission and both replacement Pods")
 }
 
@@ -555,8 +568,12 @@ func checkResourceAwarePartialSurge(ctx context.Context, t *testing.T) {
 		if err := kube.Get(ctx, key, pool); err != nil {
 			return false, err
 		}
-		if pool.Status.Upgrade != nil && pool.Status.Upgrade.EarlyRemoval != nil {
-			return false, fmt.Errorf("changed scheduling declarations triggered an early removal: %+v", pool.Status.Upgrade.EarlyRemoval)
+		reservation, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+		if err != nil {
+			return false, err
+		}
+		if held {
+			return false, fmt.Errorf("changed scheduling declarations triggered an early removal: %+v", reservation)
 		}
 		return peak == 8 && old == 4 && replacement != "" && time.Since(firstBlocked) >= 35*time.Second, nil
 	}), "observe bounded surge, one normal replacement and no early removal with changed affinity")
@@ -684,10 +701,168 @@ func checkResourceAwareFullReplacement(ctx context.Context, t *testing.T) {
 			return false, err
 		}
 		return pool.Status.FastletRevision == replacement.Annotations[placement.AnnotationPodTemplateHash] &&
-			pool.Status.Upgrade != nil && pool.Status.Upgrade.Phase == "Completed", nil
+			pool.Status.Upgrade != nil && pool.Status.Upgrade.Phase == apiv1alpha2.PoolUpgradePhaseCompleted, nil
 	}), "old Fastlet must be deleted and rollout must complete with the replacement still full")
 	if status := waitAssigned(ctx, t, fixture, busy).Status; status.Runtime.State != apiv1alpha2.RuntimeReady ||
 		status.Placement.FastletPodUID != replacement.UID {
 		t.Fatalf("replacement Sandbox lost its runtime or assignment: %+v", status)
+	}
+}
+
+func TestResourceAwareRolloutRestoresDrainingTarget(t *testing.T) {
+	suiteenv.RequireBasic(t)
+	feature := features.New("resource-aware-rollback-drain").WithLabel("suite", "drain").
+		Assess("restore the original Fastlet after its template becomes current again", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+			checkResourceAwareRollbackDrain(ctx, t)
+			return ctx
+		}).Feature()
+	testSuite.Env().Test(t, feature)
+}
+
+func checkResourceAwareRollbackDrain(ctx context.Context, t *testing.T) {
+	t.Helper()
+	kube := testSuite.MustKubeClient(t)
+	namespace := testSuite.AllocateNamespace("rollback-drain")
+	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create rollback namespace")
+	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
+	pool := resourceAwareDrainPool(namespace)
+	pool.Spec.MaxSandboxesPerPod = 2
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1}
+	pool.Spec.UpgradeStrategy = &apiv1alpha2.PoolUpgradeStrategy{MaxSurge: 1}
+	_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
+	requireNoError(t, err, "create 1/1 Pool")
+	key := client.ObjectKeyFromObject(pool)
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	_, err = fixture.WaitForReadyFastletPods(ctx, key, 1)
+	requireNoError(t, err, "wait for original Fastlet")
+	original := drainSandbox(namespace, "original", pool.Name, "docker.io/library/alpine:latest")
+	requireNoError(t, kube.Create(ctx, original), "create original Sandbox")
+	original = waitAssigned(ctx, t, fixture, original)
+
+	oldKey := client.ObjectKey{Namespace: namespace, Name: original.Status.Placement.FastletName}
+	var old, replacement corev1.Pod
+	requireNoError(t, kube.Get(ctx, oldKey, &old), "read original Fastlet")
+	oldUID, oldRevision := old.UID, old.Annotations[placement.AnnotationPodTemplateHash]
+	setSlots := func(slots int32) error {
+		return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if err := kube.Get(ctx, key, pool); err != nil {
+				return err
+			}
+			pool.Spec.MaxSandboxesPerPod = slots
+			return kube.Update(ctx, pool)
+		})
+	}
+	requireNoError(t, setSlots(1), "roll out the single-slot template")
+	var oldDrainID string
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 60*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := kube.Get(ctx, oldKey, &old); err != nil {
+			return false, err
+		}
+		oldDrainID = old.Annotations[placement.AnnotationDrainID]
+		if old.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade ||
+			oldDrainID == "" || old.Annotations[placement.AnnotationDrainAckedID] != oldDrainID {
+			return false, nil
+		}
+		var pods corev1.PodList
+		if err := kube.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"fast-sandbox.io/pool": pool.Name}); err != nil {
+			return false, err
+		}
+		for _, pod := range pods.Items {
+			if pod.Annotations["fast-sandbox.io/pool-adoption"] == string(oldUID)+"/"+oldDrainID && podReady(&pod) {
+				replacement = pod
+				return true, nil
+			}
+		}
+		return false, nil
+	}), "observe B Ready and owning A's slot after the matching drain ACK")
+	replacementKey := client.ObjectKeyFromObject(&replacement)
+	onReplacement := drainSandbox(namespace, "on-replacement", pool.Name, original.Spec.Image)
+	requireNoError(t, kube.Create(ctx, onReplacement), "create a Sandbox while only B admits")
+	onReplacement = waitAssigned(ctx, t, fixture, onReplacement)
+	if onReplacement.Status.Placement.FastletPodUID != replacement.UID {
+		t.Fatalf("expected a Sandbox on B %s, got %s", replacement.UID, onReplacement.Status.Placement.FastletPodUID)
+	}
+	t.Logf("A=%s drain=%s, B=%s adoption=%s", oldUID, oldDrainID, replacement.UID, replacement.Annotations["fast-sandbox.io/pool-adoption"])
+
+	rolledBack := time.Now()
+	requireNoError(t, setSlots(2), "restore the exact A template")
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := kube.Get(ctx, oldKey, &old); err != nil {
+			return false, err
+		}
+		if old.UID != oldUID || old.DeletionTimestamp != nil {
+			return false, fmt.Errorf("original A %s was replaced or deleted", oldUID)
+		}
+		if err := kube.Get(ctx, replacementKey, &replacement); err != nil {
+			return false, err
+		}
+		id := replacement.Annotations[placement.AnnotationDrainID]
+		return podReady(&old) && !placement.PodDrainRequested(&old) &&
+			strings.HasSuffix(old.Annotations["fast-sandbox.io/pool-recovery"], "/"+oldDrainID) &&
+			replacement.Annotations["fast-sandbox.io/pool-adoption"] == "" && replacement.Annotations["fast-sandbox.io/pool-surge"] == "true" &&
+			id != "" && replacement.Annotations[placement.AnnotationDrainAckedID] == id, nil
+	}), "restore the same A and release B's adoption before retiring B")
+	t.Logf("A=%s recovered after %v, B=%s acknowledged drain=%s", oldUID, time.Since(rolledBack), replacement.UID,
+		replacement.Annotations[placement.AnnotationDrainAckedID])
+
+	endpoint, forward, err := e2eenv.StartControllerPortForward(ctx, testSuite.ControllerNamespace())
+	requireNoError(t, err, "port-forward FastPath for the post-rollback request")
+	defer func() { _ = forward.Cleanup() }()
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	requireNoError(t, err, "dial FastPath")
+	defer conn.Close()
+	probe := drainSandbox(namespace, "after-rollback", pool.Name, original.Spec.Image)
+	fastPath := fastpathv2.NewFastPathServiceClient(conn)
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		_, err := fastPath.CreateSandbox(ctx, &fastpathv2.CreateSandboxRequest{
+			RequestId: probe.Name, Namespace: namespace, PoolRef: pool.Name, Image: probe.Spec.Image, Command: probe.Spec.Command,
+		})
+		if status.Code(err) == codes.Unavailable || status.Code(err) == codes.ResourceExhausted {
+			return false, nil
+		}
+		return err == nil, err
+	}), "create a FastPath Sandbox after rollback")
+	probe = waitAssigned(ctx, t, fixture, probe)
+	if probe.Status.Placement.FastletPodUID != oldUID {
+		t.Fatalf("post-rollback Sandbox must use A=%s, got %s", oldUID, probe.Status.Placement.FastletPodUID)
+	}
+	for _, sandbox := range []*apiv1alpha2.Sandbox{original, onReplacement} {
+		priorUID := sandbox.Status.Placement.FastletPodUID
+		requireNoError(t, kube.Get(ctx, client.ObjectKeyFromObject(sandbox), sandbox), "read the running Sandbox after rollback")
+		if sandbox.Status.Runtime.State != apiv1alpha2.RuntimeReady || sandbox.Status.Placement.FastletPodUID != priorUID {
+			t.Fatalf("rollback disrupted Sandbox %s: %+v", sandbox.Name, sandbox.Status)
+		}
+	}
+	t.Logf("FastPath Sandbox %s is Ready on original A=%s while the B Sandbox is still Ready", probe.UID, oldUID)
+
+	requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(onReplacement), onReplacement); err != nil {
+			return err
+		}
+		expiry := metav1.NewTime(time.Now().Add(5 * time.Second))
+		onReplacement.Spec.ExpireTime = &expiry
+		return kube.Update(ctx, onReplacement)
+	}), "expire B's Sandbox")
+	_, err = fixture.WaitForSandbox(ctx, client.ObjectKeyFromObject(onReplacement), func(current *apiv1alpha2.Sandbox) bool {
+		return current.Status.Runtime.State == apiv1alpha2.RuntimeStopped
+	})
+	requireNoError(t, err, "wait for B's Sandbox to stop naturally")
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 45*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := kube.Get(ctx, replacementKey, &replacement); !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		if err := kube.Get(ctx, key, pool); err != nil {
+			return false, err
+		}
+		upgrade := pool.Status.Upgrade
+		_, held, err := placement.PoolEarlyRemovalFromAnnotation(pool)
+		return pool.Status.FastletRevision == oldRevision && upgrade != nil &&
+			upgrade.TargetRevision == oldRevision && upgrade.Phase == apiv1alpha2.PoolUpgradePhaseCompleted && !held, err
+	}), "complete rollback on the original revision after B retires")
+	for _, sandbox := range []*apiv1alpha2.Sandbox{original, probe, onReplacement} {
+		requireNoError(t, kube.Delete(ctx, sandbox), "remove test Sandbox")
+		requireNoError(t, fixture.WaitForSandboxDeleted(ctx, client.ObjectKeyFromObject(sandbox)), "wait for test Sandbox cleanup")
 	}
 }

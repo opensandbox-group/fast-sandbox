@@ -3177,6 +3177,7 @@ func (r *SandboxPoolReconciler) updatePoolStatus(ctx context.Context, pool *apiv
 	}
 	pool.ResourceVersion = persisted.ResourceVersion
 	pool.Generation = persisted.Generation
+	pool.Annotations = persisted.Annotations
 	pool.Status = persisted.Status
 	return nil
 }
