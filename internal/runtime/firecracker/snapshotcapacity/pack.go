@@ -1,11 +1,14 @@
 package snapshotcapacity
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // PackActiveMarker remains until pack cleanup has released its mount and device.
@@ -30,18 +33,86 @@ func (r *Reservation) TrackPack(staging string) error {
 
 func reapPack(stateRoot, record string) (bool, error) {
 	intent := record + packIntentSuffix
-	target, err := os.Readlink(intent)
+	marker, err := packMarker(stateRoot, intent)
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if !filepath.IsLocal(target) || filepath.Clean(target) != target || filepath.Base(target) != PackActiveMarker {
-		return false, fmt.Errorf("invalid snapshot pack target %q", target)
-	}
-	if _, err := os.Lstat(filepath.Join(stateRoot, target)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
 	return true, os.Remove(intent)
+}
+
+func packMarker(stateRoot, intent string) (string, error) {
+	target, err := os.Readlink(intent)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsLocal(target) || filepath.Clean(target) != target || filepath.Base(target) != PackActiveMarker {
+		return "", fmt.Errorf("invalid snapshot pack target %q", target)
+	}
+	return filepath.Join(stateRoot, target), nil
+}
+
+// RecoverPacks retries cleanup for abandoned records without holding the
+// admission lock. The reservation remains charged throughout cleanup.
+func RecoverPacks(ctx context.Context, stateRoot string, cleanup func(context.Context, string) error) (bool, error) {
+	dir := filepath.Join(stateRoot, Directory)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	recovered := false
+	var failures []error
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			break
+		}
+		if !isPackIntent(entry.Name()) {
+			continue
+		}
+		intent := filepath.Join(dir, entry.Name())
+		cleaned, err := recoverPackIntent(ctx, stateRoot, intent, cleanup)
+		recovered = recovered || cleaned
+		if err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return recovered, errors.Join(failures...)
+}
+
+func recoverPackIntent(ctx context.Context, stateRoot, intent string, cleanup func(context.Context, string) error) (bool, error) {
+	file, err := openSnapshotCapacityFile(strings.TrimSuffix(intent, packIntentSuffix), 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	// A live Fastlet or pack child still owns this flock. It also
+	// serializes cleanup attempts from different Fastlets.
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return false, nil
+		}
+		return false, err
+	}
+	marker, err := packMarker(stateRoot, intent)
+	if err == nil {
+		_, err = os.Lstat(marker)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := cleanup(ctx, filepath.Dir(marker)); err != nil {
+		return false, err
+	}
+	return true, nil
 }

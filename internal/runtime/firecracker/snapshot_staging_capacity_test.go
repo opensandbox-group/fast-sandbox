@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -424,10 +425,11 @@ func TestSnapshotStagingCapacityCancelWait(t *testing.T) {
 func TestSnapshotStagingCapacityTracksOCIPackWriteback(t *testing.T) {
 	for _, cleanupFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cleanupFails=%t", cleanupFails), func(t *testing.T) {
-			fixture := newSnapshotDriverFixture(t)
+			fixture, _ := newSnapshotFixture(t)
+			nativeSource := fixture.sandboxSpec
 			d := fixture.driver
 			d.podUID = "pod-1"
-			d.snapshotCapacityWait = 50 * time.Millisecond
+			d.snapshotCapacityWait = 250 * time.Millisecond
 			t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
 			t.Setenv(ociSnapshotRepositoryEnv, "")
 			fixture.sandboxSpec.Desired.Image = "oci://r.example/templates/base:seed"
@@ -485,10 +487,12 @@ exit 1
 				writer, err := os.OpenFile(residue, os.O_WRONLY, 0600)
 				require.NoError(t, err)
 				defer writer.Close()
+				fixture.sandboxSpec = nativeSource
+				fixture.sandboxSpec.Identity.SandboxUID = "contender"
+				id := seedRunningSandbox(t, fixture, PhaseRunning)
 				calls := fixture.server.recordedCalls()
-				contender := *input
-				contender.SnapshotID = "second"
-				_, err = d.CreateSnapshot(t.Context(), &contender)
+				contender := &runtimecontract.SnapshotInput{SandboxID: id, SnapshotID: "second", TemplateName: "second"}
+				_, err = d.CreateSnapshot(t.Context(), contender)
 				var shortage *snapshotcapacity.Shortage
 				require.ErrorAs(t, err, &shortage)
 				require.Equal(t, need, shortage.Reserved, "pack process exit does not end device writeback")
@@ -496,7 +500,10 @@ exit 1
 				require.NoError(t, unix.Fallocate(int(writer.Fd()), 0, snapshotCapacityTestAllocation, 1<<20))
 				require.NoError(t, writer.Close())
 				require.NoError(t, os.WriteFile(detached, nil, 0600))
-				require.NoError(t, d.cleanupSnapshotStaging(t.Context(), staging))
+				result, err := d.CreateSnapshot(t.Context(), contender)
+				require.NoError(t, err, "a different snapshot retries cleanup while the original Fastlet is still alive")
+				require.NotEmpty(t, result.ManifestRef)
+				require.NoFileExists(t, filepath.Join(staging, snapshotcapacity.PackActiveMarker))
 			} else {
 				require.ErrorContains(t, err, ".pack-owner.json")
 				require.NoDirExists(t, staging)
@@ -506,6 +513,59 @@ exit 1
 			reservation.Release()
 		})
 	}
+}
+
+func TestSnapshotStagingPackRecoveryKeepsAdmissionOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	root := t.TempDir()
+	staging := filepath.Join(root, "old-pack")
+	require.NoError(t, os.Mkdir(staging, 0700))
+	marker := filepath.Join(staging, snapshotcapacity.PackActiveMarker)
+	require.NoError(t, os.WriteFile(marker, nil, 0600))
+	free := func(string) (int64, error) { return 2, nil }
+	pack, err := snapshotcapacity.Reserve(ctx, root, 1, free)
+	require.NoError(t, err)
+	defer pack.Release()
+	require.NoError(t, pack.TrackPack(staging))
+	mustSkip := func(context.Context, string) error {
+		return errors.New("unexpected concurrent pack cleanup")
+	}
+	recovered, err := snapshotcapacity.RecoverPacks(ctx, root, mustSkip)
+	require.NoError(t, err)
+	require.False(t, recovered, "the live pack owns its record")
+	pack.Release()
+
+	started, finish := make(chan string, 1), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := snapshotcapacity.RecoverPacks(ctx, root, func(ctx context.Context, path string) error {
+			started <- path
+			select {
+			case <-finish:
+				return os.Remove(marker)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		done <- err
+	}()
+	require.Equal(t, staging, awaitSnapshotCapacity(t, started))
+	recovered, err = snapshotcapacity.RecoverPacks(ctx, root, mustSkip)
+	require.NoError(t, err)
+	require.False(t, recovered, "the recovering Fastlet owns its record")
+	admission, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer stop()
+	other, err := snapshotcapacity.Reserve(admission, root, 1, free)
+	require.NoError(t, err, "an unrelated capture fits while cleanup is running")
+	other.Release()
+	_, err = snapshotcapacity.Reserve(admission, root, 2, free)
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage, "the old pack is still charged")
+	close(finish)
+	require.NoError(t, awaitSnapshotCapacity(t, done))
+	next, err := snapshotcapacity.Reserve(ctx, root, 2, free)
+	require.NoError(t, err)
+	next.Release()
 }
 
 func TestSnapshotStagingCapacityInvalidInputsFailBeforePause(t *testing.T) {
@@ -797,6 +857,61 @@ func TestSnapshotStagingAdmissionWithExhaustedInodes(t *testing.T) {
 			}
 			require.Empty(t, fixture.server.recordedCalls())
 			require.NoDirExists(t, filepath.Join(fixture.stateRoot, snapshotStagingDir, "full"))
+		})
+	}
+}
+
+func TestSnapshotStagingRootfsOnlyClassifiesExhaustedMetadata(t *testing.T) {
+	mount := os.Getenv("FAST_SANDBOX_TEST_SNAPSHOT_ENOSPC_ROOT")
+	if mount == "" {
+		t.Skip("requires a dedicated tmpfs with limited inodes")
+	}
+	for _, tc := range []struct {
+		name       string
+		freeInodes uint64
+		want       string
+	}{
+		{name: "journal directory", freeInodes: 1, want: "prepare RootfsOnly journal"},
+		{name: "staging directory", freeInodes: 3, want: "prepare RootfsOnly staging"},
+		{name: "staging owner record", freeInodes: 4, want: "prepare RootfsOnly staging"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := os.MkdirTemp(mount, "rootfs-")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(root) })
+			t.Setenv("TMPDIR", root)
+			fixture, _ := newSnapshotFixture(t)
+			d := fixture.driver
+			d.podUID = "pod-1"
+			input := &runtimecontract.SnapshotInput{
+				SandboxID: seedRunningSandbox(t, fixture, PhaseRunning), SnapshotID: "rootfs",
+				Mode: fastletapi.SnapshotModeRootfsOnly, Identity: &fixture.sandboxSpec.Identity,
+			}
+			seedSnapshotCapacityOCI(t, fixture, input.SandboxID)
+			unlock, err := lockSandboxLifecycle(t.Context(), fixture.stateRoot, input.SandboxID)
+			require.NoError(t, err)
+			defer unlock()
+			precreateSnapshotCapacityLedger(t, fixture.stateRoot, "lock")
+			require.NoError(t, os.MkdirAll(filepath.Join(fixture.stateRoot, snapshotStagingDir, d.podUID), 0700))
+			filler := filepath.Join(root, "filler")
+			require.NoError(t, os.Mkdir(filler, 0700))
+			fillSnapshotInodes(t, filler, tc.freeInodes)
+
+			device, plan, _, err := d.prepareRootfsCut(t.Context(), input, "oci://r.example/templates/base:seed", false)
+			require.NoError(t, err, "the reservation record itself fits")
+			defer device.Close()
+			defer plan.capacity.Release()
+			record := captureRecord{
+				Owner: input.Identity, Incarnation: "test-vmm", Device: device.Name(), Staging: plan.staging,
+				Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: "test", Generation: 1, OperationID: input.SnapshotID},
+			}
+			journal, err := prepareRootfsCapture(plan.sandboxDir, &record, device, false)
+			require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, journal)
+			require.NoDirExists(t, filepath.Join(plan.sandboxDir, "rootfs-capture"))
+			require.NoDirExists(t, plan.staging)
+			require.Empty(t, fixture.server.recordedCalls())
 		})
 	}
 }

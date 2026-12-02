@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"fast-sandbox/internal/guestcontrol"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 // rootfsCaptureBoundary must come from a verifier holding a lifecycle lease, never directly from an API request.
@@ -94,7 +95,7 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	// Use the host monotonic time before sending as a conservative lease boundary to avoid acknowledging Pause after freeze expires.
 	freezeDeadline := time.Now().Add(time.Duration(t.Request.LeaseMillis) * time.Millisecond)
 	if err = t.record(captureFreezing); err != nil {
-		return err
+		return snapshotcapacity.MetadataError(err)
 	}
 	freezeAttempted = true
 	response, freezeErr := t.Guest.FreezeAndWait(ctx, t.Request)

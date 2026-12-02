@@ -2,6 +2,10 @@ package firecracker
 
 import (
 	"context"
+	"errors"
+	"time"
+
+	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
@@ -19,5 +23,19 @@ func (d *Driver) reserveSnapshotStaging(ctx context.Context, stateRoot string, n
 	if d.snapshotFree != nil {
 		freeBytes = func(path string) (int64, error) { return d.snapshotFree(path), nil }
 	}
-	return snapshotcapacity.Reserve(ctx, stateRoot, need, freeBytes)
+	reservation, err := snapshotcapacity.Reserve(ctx, stateRoot, need, freeBytes)
+	var shortage *snapshotcapacity.Shortage
+	if !errors.As(err, &shortage) || shortage.Reserved == 0 {
+		return reservation, err
+	}
+	recovery, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	recovered, cleanupErr := snapshotcapacity.RecoverPacks(recovery, stateRoot, d.cleanupSnapshotPack)
+	if cleanupErr != nil {
+		klog.V(2).InfoS("snapshot pack capacity recovery incomplete", "error", cleanupErr)
+	}
+	if recovered && ctx.Err() == nil {
+		return snapshotcapacity.Reserve(ctx, stateRoot, need, freeBytes)
+	}
+	return reservation, err
 }

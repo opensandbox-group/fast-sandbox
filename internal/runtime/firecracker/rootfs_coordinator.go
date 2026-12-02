@@ -266,7 +266,7 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	defer plan.capacity.Release()
 	defer device.Close()
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
-	journal, err := prepareDeviceJournal(dir, &record, device, native)
+	journal, err := prepareRootfsCapture(dir, &record, device, native)
 	if err != nil {
 		return nil, err
 	}
@@ -279,9 +279,6 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 			resultErr = errors.Join(resultErr, d.cleanupUnpublishedCapture(cleanupCtx, state, journal))
 		}
 	}()
-	if err = prepareCaptureStaging(plan.staging, state.Config.Identity); err != nil {
-		return nil, err
-	}
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
 	tx := rootfsCapture{Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second}
 	if native {
@@ -885,7 +882,7 @@ func recordRootfsBootMetadata(manifest *artifacts.VMManifest, state *SandboxStat
 	return nil
 }
 
-func prepareDeviceJournal(directory string, record *captureRecord, device *os.File, native bool) (*captureJournal, error) {
+func prepareRootfsCapture(directory string, record *captureRecord, device *os.File, native bool) (*captureJournal, error) {
 	if native {
 		record.Backend = captureBackendNative
 		dev, inode, err := captureNativeIdentity(device)
@@ -896,7 +893,13 @@ func prepareDeviceJournal(directory string, record *captureRecord, device *os.Fi
 	}
 	journal, err := prepareRootfsJournal(directory, *record)
 	if err != nil {
-		return nil, errors.Join(err, os.RemoveAll(record.Staging))
+		return nil, errors.Join(snapshotcapacity.MetadataError(fmt.Errorf("prepare RootfsOnly journal: %w", err)), os.RemoveAll(record.Staging))
+	}
+	if err := prepareCaptureStaging(record.Staging, *record.Owner); err != nil {
+		// The lifecycle lock still covers preparation and no freeze has
+		// been sent, so the new journal and partial staging can be removed.
+		return nil, errors.Join(snapshotcapacity.MetadataError(fmt.Errorf("prepare RootfsOnly staging: %w", err)),
+			os.RemoveAll(record.Staging), os.RemoveAll(journal.directory), syncCaptureDirectory(directory))
 	}
 	return journal, nil
 }
