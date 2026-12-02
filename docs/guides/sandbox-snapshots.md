@@ -168,7 +168,7 @@ ready. That path never involves the control plane or the manifest.
 
 | Symptom | Cause / action |
 | --- | --- |
-| `Failed` with `Completed.reason=InsufficientStorage` | Node-local staging space cannot hold the artifact set; the snapshot was **rejected before the VM was ever paused** (a best-effort image-cache GC already ran). Free node space and re-issue with a new `request_id` — distinct from a genuine failure, nothing was interrupted or staged |
+| `Failed` with `Completed.reason=InsufficientStorage` | The snapshot was rejected before the VM paused or the guest filesystem froze. Free staging space may be too low, or concurrent captures by Fastlets sharing the same `StateRoot` may have reserved it. Wait for those snapshots to finish or free node space, then re-issue with a new `request_id`. The controller retries pause checkpoints automatically. |
 | `Failed: ... Forbidden`-family at publish | Agent has no write credential for the store; contact the platform operator |
 | `Failed: SandboxNotFound` / `SandboxUIDMismatch` | Target was deleted or recreated under the same name; re-issue against the current Sandbox |
 | `Failed: SnapshotLost` | The fastlet that owned the task restarted mid-flight; re-issue with a new `request_id` |

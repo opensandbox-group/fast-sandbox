@@ -258,14 +258,12 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 		return nil, err
 	}
 	native := !strings.HasPrefix(source, "oci://")
-	device, plan, upperBytes, err := d.prepareRootfsCut(input, source, native)
+	device, plan, upperBytes, releaseCapacity, err := d.prepareRootfsCut(ctx, input, source, native)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseCapacity()
 	defer device.Close()
-	if err = d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
-		return nil, err
-	}
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
 	journal, err := prepareDeviceJournal(dir, &record, device, native)
 	if err != nil {
@@ -796,9 +794,9 @@ func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *
 }
 
 // Resolve source ownership and capacity before acquiring filesystem protection.
-func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source string, native bool) (_ *os.File, _ dumpPlan, _ int64, resultErr error) {
+func (d *Driver) prepareRootfsCut(ctx context.Context, input *runtimecontract.SnapshotInput, source string, native bool) (_ *os.File, _ dumpPlan, _ int64, _ func(), resultErr error) {
 	if native && input.TemplateName == "" {
-		return nil, dumpPlan{}, 0, errors.New("native RootfsOnly requires templateName")
+		return nil, dumpPlan{}, 0, nil, errors.New("native RootfsOnly requires templateName")
 	}
 
 	dir := filepath.Join(d.config.StateRoot, sandboxStateDir, input.SandboxID)
@@ -816,7 +814,7 @@ func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source s
 	}
 	device, err := os.OpenFile(devicePath, os.O_RDWR, 0)
 	if err != nil {
-		return nil, dumpPlan{}, 0, err
+		return nil, dumpPlan{}, 0, nil, err
 	}
 	defer func() {
 		if resultErr != nil {
@@ -827,26 +825,33 @@ func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source s
 	var upperBytes int64
 	if native {
 		if _, _, err := captureNativeIdentity(device); err != nil {
-			return nil, dumpPlan{}, 0, err
+			return nil, dumpPlan{}, 0, nil, err
 		}
 		info, err := device.Stat()
 		if err != nil {
-			return nil, dumpPlan{}, 0, err
+			return nil, dumpPlan{}, 0, nil, err
 		}
 		upperBytes = info.Size()
 	} else {
 		if _, err = checkpointDestinationForSource(source, input.SnapshotID); err != nil {
-			return nil, dumpPlan{}, 0, err
+			return nil, dumpPlan{}, 0, nil, err
 		}
 		upperBytes, err = allocatedUpperBytes(filepath.Join(d.ociRoot(), "sandboxes", input.SandboxID, "upper"))
 		if err != nil {
-			return nil, dumpPlan{}, 0, err
+			return nil, dumpPlan{}, 0, nil, err
 		}
 	}
-	if stagingFree(d.config.StateRoot) < 3*upperBytes+(512<<20) {
-		return nil, dumpPlan{}, 0, runtimecontract.ErrInsufficientStorage
+	if upperBytes < 0 || upperBytes > (math.MaxInt64-(512<<20))/3 {
+		return nil, dumpPlan{}, 0, nil, errors.New("RootfsOnly snapshot staging footprint is out of range")
 	}
-	return device, plan, upperBytes, nil
+	if err = d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
+		return nil, dumpPlan{}, 0, nil, err
+	}
+	releaseCapacity, err := d.reserveSnapshotStaging(ctx, plan.stateRoot, 3*upperBytes+(512<<20))
+	if err != nil {
+		return nil, dumpPlan{}, 0, nil, err
+	}
+	return device, plan, upperBytes, releaseCapacity, nil
 }
 
 func validateRootfsSnapshotInput(input *runtimecontract.SnapshotInput) error {

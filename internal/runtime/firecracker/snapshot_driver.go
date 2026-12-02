@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,11 +171,11 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		return nil, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
 	}
 
-	// Capacity gate BEFORE any pause: a dump that cannot land wastes the
-	// business interruption. Reclaim unused image and checkpoint caches first.
-	if err := d.ensureDumpCapacity(ctx, plan); err != nil {
+	releaseCapacity, err := d.ensureDumpCapacity(ctx, plan)
+	if err != nil {
 		return nil, err
 	}
+	defer releaseCapacity()
 
 	dumpErr := d.dumpRunningSandbox(ctx, &plan)
 	if dumpErr != nil {
@@ -543,54 +544,56 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 // tests can shorten it).
 const defaultSnapshotCapacityWait = 15 * time.Second
 
-// ensureDumpCapacity verifies the staging filesystem can hold the full
-// artifact set (instance rootfs + memory + margin), once after triggering
-// the image-cache GC and reclaiming unpinned OCI blobs. It must run before
-// the VM is paused: an ENOSPC mid-dump would burn the pause window for nothing.
-// Returns the retryable ErrInsufficientStorage sentinel when space stays short.
-func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) error {
+// ensureDumpCapacity reserves the full artifact set before pausing the VM.
+// Physical space pressure can trigger cache reclamation while admissions retry.
+func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) (func(), error) {
 	need, err := d.dumpFootprintBytes(plan)
 	if err != nil {
-		// The dump itself will report a precise error; do not block on
-		// unmeasurable inputs (e.g. a vanished state directory).
-		return nil //nolint:nilerr // unmeasurable footprint must not block the dump; the dump itself reports the precise error
+		return nil, fmt.Errorf("estimate snapshot staging footprint: %w", err)
 	}
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	d.mu.RUnlock()
-	freeBytes := d.snapshotFree
-	if freeBytes == nil {
-		freeBytes = stagingFree
+	release, err := d.reserveSnapshotStaging(ctx, plan.stateRoot, need)
+	var shortage *snapshotCapacityShortage
+	if !errors.As(err, &shortage) {
+		return release, err
 	}
-	if freeBytes(stateRoot) >= need {
-		return nil
-	}
-	d.TriggerImageGC()
+
 	wait := d.snapshotCapacityWait
 	if wait <= 0 {
 		wait = defaultSnapshotCapacityWait
 	}
 	recoveryCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	if err := d.reclaimCheckpointBlobs(recoveryCtx, need); err != nil {
-		klog.InfoS("checkpoint blob capacity recovery incomplete", "error", err)
+	reclaimed := false
+	for recoveryCtx.Err() == nil {
+		if !reclaimed && shortage.free < need {
+			reclaimed = true
+			d.TriggerImageGC()
+			if err := d.reclaimCheckpointBlobs(recoveryCtx, need); err != nil {
+				klog.InfoS("checkpoint blob capacity recovery incomplete", "error", err)
+			}
+		} else {
+			select {
+			case <-recoveryCtx.Done():
+			case <-time.After(3 * time.Second):
+			}
+		}
+		if recoveryCtx.Err() != nil {
+			break
+		}
+		release, err = d.reserveSnapshotStaging(recoveryCtx, plan.stateRoot, need)
+		if errors.Is(err, context.DeadlineExceeded) && recoveryCtx.Err() != nil {
+			break
+		}
+		if !errors.As(err, &shortage) {
+			return release, err
+		}
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if freeBytes(stateRoot) >= need {
-			return nil
-		}
-		select {
-		case <-recoveryCtx.Done():
-			free := freeBytes(stateRoot)
-			klog.InfoS("firecracker snapshot staging space insufficient; parking the task",
-				"stateRoot", stateRoot, "needBytes", need, "freeBytes", free)
-			return fmt.Errorf("%w: staging needs %d bytes, %d free", runtimecontract.ErrInsufficientStorage, need, free)
-		case <-time.After(3 * time.Second):
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	klog.InfoS("firecracker snapshot staging space insufficient; parking the task",
+		"stateRoot", plan.stateRoot, "needBytes", need, "freeBytes", shortage.free, "reservedBytes", shortage.reserved)
+	return nil, shortage
 }
 
 // dumpFootprintBytes computes the full artifact set size: the instance
@@ -607,11 +610,20 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if int64(mib) > math.MaxInt64>>20 {
+		return 0, errors.New("snapshot memory footprint is too large")
+	}
+	memoryBytes := int64(mib) << 20
+	source, err := restoreReference(state.Config.Desired)
+	if err != nil {
+		return 0, err
+	}
+	isOCI := strings.HasPrefix(source, "oci://")
 	rootfs := filepath.Join(plan.sandboxDir, instanceRootfsName)
 	if plan.jailed {
 		rootfs = filepath.Join(plan.jailRoot(), rootfsImageName)
 	}
-	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
+	if isOCI {
 		rootfs = filepath.Join(filepath.Dir(rootfs), rootfsDeviceName)
 	}
 	info, err := d.stat(rootfs)
@@ -619,7 +631,7 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 		return 0, err
 	}
 	rootBytes := info.Size()
-	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
+	if isOCI {
 		// Frozen upper extents, snapfiles and compressed output are staged;
 		// remote parent data is never materialized in local scratch space.
 		home := filepath.Join(d.ociRoot(), "sandboxes", plan.sandboxID, "upper")
@@ -627,20 +639,17 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		return 3*(upperBytes+(int64(mib)<<20)) + (512 << 20), nil
+		if upperBytes > (math.MaxInt64-(512<<20))/3-memoryBytes {
+			return 0, errors.New("OCI snapshot staging footprint is too large")
+		}
+		return 3*(upperBytes+memoryBytes) + (512 << 20), nil
 	}
 	// vmstate is small; the margin covers filesystem overhead.
-	return rootBytes + int64(mib)<<20 + (64 << 20) + int64(mib)<<20/8, nil
-}
-
-// stagingFree reports the free bytes of the filesystem holding the
-// snapshot staging directory (the StateRoot).
-func stagingFree(stateRoot string) int64 {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(stateRoot, &stat); err != nil {
-		return 0
+	margin := (64 << 20) + memoryBytes/8
+	if rootBytes < 0 || rootBytes > math.MaxInt64-memoryBytes-margin {
+		return 0, errors.New("native snapshot staging footprint is out of range")
 	}
-	return int64(stat.Bavail) * int64(stat.Bsize)
+	return rootBytes + memoryBytes + margin, nil
 }
 
 // dumpPlan carries one serialized pause/dump/resume execution. spilled
@@ -1562,11 +1571,17 @@ func allocatedUpperBytes(home string) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
+		bytes := info.Size()
 		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			total += stat.Blocks * 512
-		} else {
-			total += info.Size()
+			if stat.Blocks < 0 || stat.Blocks > math.MaxInt64/512 {
+				return 0, fmt.Errorf("invalid allocated block count for %s", name)
+			}
+			bytes = stat.Blocks * 512
 		}
+		if bytes < 0 || bytes > math.MaxInt64-total {
+			return 0, fmt.Errorf("invalid allocated upper size for %s", name)
+		}
+		total += bytes
 	}
 	return total, nil
 }
