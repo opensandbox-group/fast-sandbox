@@ -283,7 +283,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	ref := published.Reference
 	// Cache population is best effort, but finishes before Paused is reported.
 	// Publication remains authoritative if local cache admission fails.
-	if cacheErr := d.cacheOCICheckpoint(ctx, plan.staging, plan.snapshotID, published); cacheErr != nil {
+	if cacheErr := d.cacheOCICheckpoint(ctx, plan, published); cacheErr != nil {
 		klog.ErrorS(cacheErr, "OCI checkpoint cache population skipped", "snapshotID", plan.snapshotID)
 	}
 	parsed, err := registry.ParseReference(strings.TrimPrefix(ref, ocitemplate.Prefix))
@@ -379,7 +379,7 @@ func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, need snapshotcapaci
 	return nil
 }
 
-func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID string, published *ocitemplate.PublishedCheckpoint) error {
+func (d *Driver) cacheOCICheckpoint(ctx context.Context, plan dumpPlan, published *ocitemplate.PublishedCheckpoint) error {
 	credential, err := checkpointCredential(strings.TrimPrefix(published.Reference, ocitemplate.Prefix))
 	if err != nil {
 		return err
@@ -399,7 +399,7 @@ func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID str
 	if err != nil {
 		return err
 	}
-	metadataFile, authFile := filepath.Join(staging, "cache-published.json"), filepath.Join(staging, "cache-auth.json")
+	metadataFile, authFile := filepath.Join(plan.staging, "cache-published.json"), filepath.Join(plan.staging, "cache-auth.json")
 	if err := os.WriteFile(metadataFile, raw, 0600); err != nil {
 		return err
 	}
@@ -410,8 +410,13 @@ func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID str
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	args := append(d.fsbArgsWithPlainHTTP(ociPlainHTTP() || credential.PlainHTTP), "cache-checkpoint", "--published", metadataFile, "--docker-auth-file", authFile,
-		"--artifacts", filepath.Join(staging, "artifacts", "snapshot_"+snapshotID))
-	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
+		"--artifacts", filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID))
+	cache := exec.CommandContext(ctx, "fsb-vm", args...)
+	if plan.capacity != nil {
+		// The cache writer can outlive Fastlet just as the pack writer can.
+		cache.ExtraFiles = []*os.File{plan.capacity.File}
+	}
+	if output, err := cache.CombinedOutput(); err != nil {
 		return fmt.Errorf("populate OCI checkpoint cache: %w: %s", err, output)
 	}
 	return nil

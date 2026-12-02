@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -176,7 +178,7 @@ done
 	d := &Driver{}
 	d.config.StateRoot = dir
 	published := &ocitemplate.PublishedCheckpoint{Reference: "oci://r.example/checkpoints/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
-	require.NoError(t, d.cacheOCICheckpoint(context.Background(), staging, "checkpoint-id", published))
+	require.NoError(t, d.cacheOCICheckpoint(context.Background(), dumpPlan{staging: staging, snapshotID: "checkpoint-id"}, published))
 	raw, err := os.ReadFile(output)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"auths":{"r.example/checkpoints/sandbox":{"username":"reader","password":"read-secret"}}}`, string(raw))
@@ -217,10 +219,77 @@ printf '%s\n' "$@" > "$CACHE_TEST_ARGS_OUTPUT"
 	d := &Driver{}
 	d.config.StateRoot = dir
 	published := &ocitemplate.PublishedCheckpoint{Reference: "oci://bench-registry.ns.svc:5000/checkpoints/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
-	require.NoError(t, d.cacheOCICheckpoint(context.Background(), staging, "checkpoint-id", published))
+	require.NoError(t, d.cacheOCICheckpoint(context.Background(), dumpPlan{staging: staging, snapshotID: "checkpoint-id"}, published))
 	raw, err := os.ReadFile(argsOut)
 	require.NoError(t, err)
 	require.Contains(t, strings.Split(strings.TrimSpace(string(raw)), "\n"), "--plain-http")
+}
+
+func TestCheckpointCacheRetainsReservationThroughHandoff(t *testing.T) {
+	const ownerRootEnv = "FAST_SANDBOX_TEST_CACHE_OWNER_ROOT"
+	root := os.Getenv(ownerRootEnv)
+	isOwner := root != ""
+	if !isOwner {
+		root = t.TempDir()
+	}
+	d := &Driver{snapshotFree: func(string) int64 { return 1 }}
+	d.config.StateRoot = root
+	footprint := snapshotStagingFootprint(1, true)
+	staging := filepath.Join(root, "staging")
+	if isOwner {
+		capacity, err := d.reserveSnapshotStaging(t.Context(), root, footprint)
+		require.NoError(t, err)
+		defer capacity.Release()
+		published := &ocitemplate.PublishedCheckpoint{Reference: "oci://r.example/checkpoints/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+		require.NoError(t, d.cacheOCICheckpoint(t.Context(), dumpPlan{staging: staging, snapshotID: "checkpoint-id", capacity: capacity}, published))
+		return
+	}
+
+	installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", Username: "reader", Password: "read-secret"})
+	require.NoError(t, os.Mkdir(staging, 0700))
+	started, gate := filepath.Join(root, "started"), filepath.Join(root, "gate")
+	require.NoError(t, os.Mkdir(gate, 0700))
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CACHE_TEST_STARTED", started)
+	t.Setenv("CACHE_TEST_GATE", gate)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "fsb-vm"), []byte(`#!/bin/sh
+set -eu
+: > "$CACHE_TEST_STARTED"
+while [ -d "$CACHE_TEST_GATE" ]; do sleep 0.01; done
+`), 0700))
+	owner := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCheckpointCacheRetainsReservationThroughHandoff$")
+	owner.Env = append(os.Environ(), ownerRootEnv+"="+root)
+	owner.Stderr = os.Stderr
+	require.NoError(t, owner.Start())
+	t.Cleanup(func() {
+		_ = os.Remove(gate)
+		if owner.ProcessState == nil {
+			_ = owner.Process.Kill()
+			_ = owner.Wait()
+		}
+	})
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(started)
+		return statErr == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, owner.Process.Kill())
+	var exit *exec.ExitError
+	require.ErrorAs(t, owner.Wait(), &exit)
+	contender, err := d.reserveSnapshotStaging(t.Context(), root, footprint)
+	if contender != nil {
+		defer contender.Release()
+	}
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+	require.NoError(t, os.Remove(gate))
+	require.Eventually(t, func() bool {
+		next, err := d.reserveSnapshotStaging(t.Context(), root, footprint)
+		if err != nil {
+			return false
+		}
+		next.Release()
+		return true
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestOCIPlainHTTPForReferencePropagatesConfigErrors(t *testing.T) {
