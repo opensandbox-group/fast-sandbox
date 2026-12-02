@@ -20,7 +20,13 @@ func (s *LocalFileStorage) Release(context.Context, DiskRef) error {
 	return ErrNotImplemented
 }
 
+func (s *LocalFileStorage) CutRootFS(context.Context, DiskRef, string) (ArtifactRef, error) {
+	// Flush and clone the owned writable file inside the capture fence.
+	return ArtifactRef{}, ErrNotImplemented
+}
+
 var _ InstanceStorage = (*LocalFileStorage)(nil)
+var _ RootfsCutter = (*LocalFileStorage)(nil)
 
 // OverlayBDStorage adapts the existing attachment lifecycle to InstanceStorage.
 type OverlayBDStorage struct{}
@@ -40,4 +46,10 @@ func (s *OverlayBDStorage) Release(context.Context, DiskRef) error {
 	return ErrNotImplemented
 }
 
+func (s *OverlayBDStorage) CutRootFS(context.Context, DiskRef, string) (ArtifactRef, error) {
+	// Verify the recorded attachment and capture its writable upper layer inside the capture fence.
+	return ArtifactRef{}, ErrNotImplemented
+}
+
 var _ InstanceStorage = (*OverlayBDStorage)(nil)
+var _ RootfsCutter = (*OverlayBDStorage)(nil)

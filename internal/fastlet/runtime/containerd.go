@@ -3,8 +3,8 @@ package runtime
 import (
 	"context"
 
+	dataplane "fast-sandbox/internal/dataplane/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
-	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // ContainerdRuntime sketches how the existing driver will implement SandboxRuntime directly.
@@ -22,18 +22,24 @@ func (r *ContainerdRuntime) InspectSandbox(context.Context, fastletapi.SandboxId
 }
 
 func (r *ContainerdRuntime) DeleteSandbox(context.Context, fastletapi.SandboxIdentity) error {
-	// Verify identity, stop the task, and clean up the attempt within the same ownership fence.
+	// Use a durable owner record through cleanup of UID-keyed resources, including after container labels disappear.
 	return ErrNotImplemented
 }
 
 func (r *ContainerdRuntime) ListSandboxes(context.Context) ([]*Sandbox, error) {
-	// Read the containerd namespace inventory scoped to the current Fastlet.
+	// Return an incomplete read as an error before network reconciliation can release any slot.
 	return nil, ErrNotImplemented
 }
 
-func (r *ContainerdRuntime) Recover(context.Context, runtimecontract.ResourceRecoveryOwnerRetirer) ([]*Sandbox, error) {
-	// Reconcile network slots against containerd inventory and return the reconciled inventory to SandboxManager.
+func (r *ContainerdRuntime) Recover(context.Context, RetireOwner) ([]*Sandbox, error) {
+	// Reconcile network slots only with a complete inventory and a healthy daemon probe.
 	return nil, ErrNotImplemented
+}
+
+func (r *ContainerdRuntime) GetAccessDescriptor(context.Context, fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+	// Verify the exact running task and its slot ownership before returning a route target.
+	return dataplane.AccessDescriptor{}, ErrNotImplemented
 }
 
 var _ SandboxRuntime = (*ContainerdRuntime)(nil)
+var _ AccessProvider = (*ContainerdRuntime)(nil)

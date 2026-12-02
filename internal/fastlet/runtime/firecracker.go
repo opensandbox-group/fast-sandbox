@@ -1,11 +1,6 @@
 package runtime
 
-import (
-	"context"
-
-	fastletinfra "fast-sandbox/internal/fastlet/infra"
-	fastletapi "fast-sandbox/internal/protocol/fastlet"
-)
+import "context"
 
 // FirecrackerVMMConfig describes the installation. The existing driver handles artifact compatibility and binary selection.
 type FirecrackerVMMConfig struct {
@@ -22,7 +17,6 @@ func NewFirecrackerDirectVM(config FirecrackerVMMConfig, deps DirectVMDependenci
 		VMM:          vmm,
 		State:        vmm,
 		Artifacts:    artifacts,
-		GuestInfra:   vmm.DeliverGuestInfra,
 	}
 }
 
@@ -53,17 +47,18 @@ func (v *FirecrackerVMM) Cleanup(context.Context, VMRef) error {
 	return ErrNotImplemented
 }
 
-func (v *FirecrackerVMM) Capture(context.Context, VMRef, fastletapi.SnapshotMode, string) (BootArtifact, error) {
-	// Full reuses pause and state dump. RootfsOnly reuses guest filesystem freeze and the disk cut.
+func (v *FirecrackerVMM) Capture(context.Context, CaptureSpec) (BootArtifact, error) {
+	// Reuse the Full dump and the RootfsOnly guest freeze and pause transaction around the prepared disk cut.
 	return BootArtifact{}, ErrNotImplemented
 }
 
-func (v *FirecrackerVMM) Restore(context.Context, VMStartSpec, ArtifactRef) error {
-	// Reuse state loading and network overrides with a Firecracker binary compatible with the artifact.
+func (v *FirecrackerVMM) RecoverCapture(context.Context, VMRef) error {
+	// Recover paused or frozen guests from the durable capture journal before clearing their access fence.
 	return ErrNotImplemented
 }
 
-func (v *FirecrackerVMM) DeliverGuestInfra(context.Context, DiskAttachment, fastletinfra.PreparedInstance) error {
-	// Reuse guest filesystem delivery. Fastlet resolves components and checks readiness.
+func (v *FirecrackerVMM) Restore(context.Context, VMStartSpec, VMStateFiles) error {
+	// Use the persisted compatible binary selection, local state, and recorded root drive layout.
+	// Preserve network overrides and best-effort guest clock sync before returning the restored instance.
 	return ErrNotImplemented
 }

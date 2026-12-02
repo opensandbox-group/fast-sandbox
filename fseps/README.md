@@ -20,4 +20,4 @@ Add an entry in the same PR as a new proposal; when its content or status change
 | [FSEP-0003](0003-fastlet-control-auth.md) | Fastlet Control Authentication | accepted | 2026-11-18 |
 | [FSEP-0004](0004-chunked-snapshot-transfer.md) | Chunked Snapshot Transfer | draft | 2026-11-18 |
 | [FSEP-0005](0005-rootfs-only-create-overrides.md) | CPU and Memory Overrides for Rootfs-Only Sandbox Creation | draft | 2026-11-18 |
-| [FSEP-0006](0006-fastlet-direct-vm-runtime.md) | Fastlet Runtime Interfaces | draft | 2026-12-01 |
+| [FSEP-0006](0006-fastlet-direct-vm-runtime.md) | Fastlet Runtime Interfaces | draft | 2026-12-02 |

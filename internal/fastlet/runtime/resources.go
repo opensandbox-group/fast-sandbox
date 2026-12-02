@@ -28,5 +28,11 @@ type InstanceStorage interface {
 	Release(ctx context.Context, disk DiskRef) error
 }
 
-// GuestInfraDelivery installs prepared components. Fastlet owns readiness checks, diagnostics, and routing.
+// RootfsCutter flushes and captures an owned writable disk while its guest and VMM are quiesced.
+type RootfsCutter interface {
+	CutRootFS(ctx context.Context, disk DiskRef, stagingDir string) (ArtifactRef, error)
+}
+
+// GuestInfraDelivery installs prepared components. Offline disk delivery is used only for cold boot and RootfsOnly.
+// Full restore requires an explicitly qualified delivery strategy under the runtime's restore policy.
 type GuestInfraDelivery func(context.Context, DiskAttachment, fastletinfra.PreparedInstance) error

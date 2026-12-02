@@ -10,9 +10,11 @@ import (
 
 var (
 	// ErrNotImplemented marks a stub for a host operation.
-	ErrNotImplemented = errors.New("运行时草案尚未实现")
+	ErrNotImplemented = errors.New("runtime draft operation is not implemented")
 	// ErrIdentityMismatch means the stored identity differs from the requested owner of the host resources.
-	ErrIdentityMismatch = errors.New("运行实例的归属不匹配")
+	ErrIdentityMismatch = errors.New("runtime attempt identity mismatch")
+	// ErrAccessUnavailable indicates the attempt cannot safely serve traffic.
+	ErrAccessUnavailable = errors.New("runtime access is unavailable")
 )
 
 // InstancePhase is a durable local phase. Running represents a committed launch.
@@ -26,18 +28,24 @@ const (
 	InstanceFailed    InstancePhase = "failed"
 )
 
-// InstanceRecord tracks an attempt and its resources. VM and disk ownership allow recovery before a PID is saved.
+// InstanceRecord tracks an attempt and its resources. Reserve both owner references in the first commit so recovery
+// can find a launch or a separately managed disk even when preparation ended before returning a result.
 type InstanceRecord struct {
-	Config     fastletapi.RuntimeSandboxConfig
-	Phase      InstancePhase
-	VM         VMRef
-	Disk       DiskRef
-	Artifact   BootArtifact
-	Allocation fastletapi.RuntimeAllocation
-	PID        int
+	Config       fastletapi.RuntimeSandboxConfig
+	Phase        InstancePhase
+	VM           VMRef
+	Disk         DiskRef
+	BootSource   ArtifactRef
+	Boot         PreparedBoot
+	Allocation   fastletapi.RuntimeAllocation
+	PID          int
+	AccessFenced bool
+	// TerminalAckPending keeps an interrupted start visible until explicit deletion acknowledges it.
+	TerminalAckPending bool
 }
 
 // InstanceStore is used by the direct coordinator. Writes and deletes are serialized by Sandbox UID.
+// All reads are scoped to the Fastlet Pod and namespace selected at assembly.
 type InstanceStore interface {
 	// List returns records this Fastlet can reconcile. A partial read returns an error to preserve unobserved resources.
 	List(ctx context.Context) ([]InstanceRecord, error)
@@ -48,6 +56,6 @@ type InstanceStore interface {
 	FindExact(ctx context.Context, identity fastletapi.SandboxIdentity) (*InstanceRecord, error)
 	// Commit records enough for recovery before the next irreversible effect and preserves any unresolved owner for the UID.
 	Commit(ctx context.Context, record InstanceRecord) error
-	// Forget removes only the expected identity once resource release and any required terminal state are confirmed.
+	// Forget removes only the expected identity after resource release and any required terminal acknowledgement.
 	Forget(ctx context.Context, identity fastletapi.SandboxIdentity) error
 }

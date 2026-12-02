@@ -1,11 +1,6 @@
 package runtime
 
-import (
-	"context"
-
-	fastletinfra "fast-sandbox/internal/fastlet/infra"
-	fastletapi "fast-sandbox/internal/protocol/fastlet"
-)
+import "context"
 
 // DragonballConfig describes direct runtime startup. LauncherPath points to the proposed standalone Rust launcher.
 type DragonballConfig struct {
@@ -21,7 +16,6 @@ func NewDragonball(config DragonballConfig, deps DirectVMDependencies, artifacts
 		VMM:          vmm,
 		State:        vmm,
 		Artifacts:    artifacts,
-		GuestInfra:   vmm.DeliverGuestInfra,
 	}
 }
 
@@ -51,17 +45,17 @@ func (v *DragonballVMM) Cleanup(context.Context, VMRef) error {
 	return ErrNotImplemented
 }
 
-func (v *DragonballVMM) Capture(context.Context, VMRef, fastletapi.SnapshotMode, string) (BootArtifact, error) {
-	// Capture Dragonball Full state or a RootfsOnly disk cut. Verify the source can resume service after failure.
+func (v *DragonballVMM) Capture(context.Context, CaptureSpec) (BootArtifact, error) {
+	// Save Dragonball Full state or quiesce the source around the shared RootfsOnly disk cut.
 	return BootArtifact{}, ErrNotImplemented
 }
 
-func (v *DragonballVMM) Restore(context.Context, VMStartSpec, ArtifactRef) error {
-	// Load compatible Dragonball state with the disk and network resources of this attempt.
+func (v *DragonballVMM) RecoverCapture(context.Context, VMRef) error {
+	// Confirm the source can run again before releasing its capture fence.
 	return ErrNotImplemented
 }
 
-func (v *DragonballVMM) DeliverGuestInfra(context.Context, DiskAttachment, fastletinfra.PreparedInstance) error {
-	// Deliver prepared Fastlet Infra through the disk or an in-guest installation, as the launch mode requires.
+func (v *DragonballVMM) Restore(context.Context, VMStartSpec, VMStateFiles) error {
+	// Load the verified local Dragonball state with this attempt's disk and network resources.
 	return ErrNotImplemented
 }

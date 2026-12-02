@@ -33,7 +33,14 @@ type VMStartSpec struct {
 	Boot     BootParameters
 	RootDisk DiskAttachment
 	Network  network.Slot
-	GuestMAC string
+}
+
+// CaptureSpec supplies an owned disk cut for RootfsOnly while the engine holds the capture fence.
+type CaptureSpec struct {
+	VM         VMRef
+	Mode       fastletapi.SnapshotMode
+	StagingDir string
+	CutRootFS  func(context.Context) (ArtifactRef, error)
 }
 
 // VMState describes the observed attempt. An ambiguous control endpoint or owner yields VMUnknown.
@@ -69,7 +76,10 @@ type VMM interface {
 // VMMState handles engine state. The coordinator indexes and publishes templates and tracks checkpoint ownership.
 type VMMState interface {
 	// Capture stages artifacts for publication. Always resume or fence the source according to the capture contract.
-	Capture(ctx context.Context, vm VMRef, mode fastletapi.SnapshotMode, stagingDir string) (BootArtifact, error)
+	// For RootfsOnly, invoke CutRootFS only after the guest and VMM are quiesced.
+	Capture(ctx context.Context, spec CaptureSpec) (BootArtifact, error)
+	// RecoverCapture resolves a paused or frozen source using engine evidence and the existing capture journal.
+	RecoverCapture(ctx context.Context, vm VMRef) error
 	// Restore boots verified Full state using the new attempt's disk, network, and process ownership.
-	Restore(ctx context.Context, spec VMStartSpec, state ArtifactRef) error
+	Restore(ctx context.Context, spec VMStartSpec, state VMStateFiles) error
 }
