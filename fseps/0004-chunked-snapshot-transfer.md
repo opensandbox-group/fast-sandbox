@@ -3,7 +3,7 @@ title: "Chunked Snapshot Transfer"
 authors:
   - "@kaustubh-765"
 creation-date: 2026-11-17
-last-updated: 2026-11-24
+last-updated: 2026-12-03
 status: draft
 ---
 
@@ -209,22 +209,28 @@ today.
   could delete data that live sets still need.
 
 **Proposal:**
-1. **First release: no store-side deletion**, the same as today. Turning
-   off the built-in GC does not protect `chunks/` from other deleters, so
+1. **First release: no store-side deletion**, the same as today. Not
+   running a GC does not protect `chunks/` from other deleters, so
    enabling `chunked` has a rollout gate: no store expiration rule
    (including bucket-wide rules) and no external cleanup job may delete
    objects under `chunks/` (see "Rollout and rollback").
-2. **Then a separate, explicit mark-and-sweep tool,** `fsb-store gc`. It
-   runs as a CronJob with its own store credentials (list, get, delete
-   object versions) and read-only Kubernetes RBAC; the agent's credentials
-   stay as they are. It ships **dry-run only** and reports what it would
-   delete.
+2. **Then an operator-run mark-and-sweep GC.** fast-sandbox does not ship
+   one. An operator that wants to reclaim space runs its own collector
+   (for example a CronJob), outside the controller and the Fastlet, with
+   its own store credentials (list, get, delete object versions) and
+   read-only Kubernetes access; the agent's credentials stay as they are.
+   The rules below are the **requirements** such a GC must meet to delete
+   anything next to chunked sets. fast-sandbox's only part is the publisher
+   refresh (item 3). A GC that cannot meet them stays report-only.
    - **Roots,** read from the Kubernetes API, plus the store's own recent
      writes:
      - `SandboxTemplate` `status.manifestRef` and `spec.indexKey`;
      - each Sandbox's `status.runtime.checkpoint.manifestRef` and
        `spec.image`. A paused Sandbox's checkpoint is private: no index
-       entry names it, so this field is its only root;
+       entry names it, so this field is its only root. The controller
+       clears it when the Sandbox resumes or expires (an expired Sandbox is
+       terminal and cannot resume), and the checkpoint is then ordinary
+       garbage;
      - `SandboxSnapshot` `status.manifestRef` and `spec.templateName`;
      - `SandboxPool` `spec.warmImages`;
      - every `index/*.json` entry (see "Index report");
@@ -235,7 +241,7 @@ today.
      manifest or `chunks.json`, aborts the run without deleting anything.
    - **Mark:** root → `manifest.json` → `chunks.json` → chunk keys. A root
      whose chunk has no current version is reported.
-   - **Repair (optional, `--repair`):** for such a chunk, if a noncurrent
+   - **Repair (optional):** for such a chunk, if a noncurrent
      version still exists (removed by a plain `DELETE` or a lifecycle rule,
      not yet expired), the run restores it: it removes the delete marker, or
      copies the latest noncurrent version back as current. A repaired chunk
@@ -251,11 +257,11 @@ today.
      references and that is older than `G` is deleted the same way, version
      by version. This replaces today's out-of-band namespace cleanup for
      both formats; its chunks then become unmarked for a later sweep.
-   - **Index report (`--report-index`):** lists index entries older than
+   - **Index report:** the GC lists index entries older than
      `G` that no object references (a `SandboxTemplate` `spec.image` or
      `spec.indexKey`, a `SandboxSnapshot` `spec.templateName`, a Sandbox
-     `spec.image`, a `SandboxPool` `warmImages` entry). GC never deletes an
-     index entry. An entry is found by name only
+     `spec.image`, a `SandboxPool` `warmImages` entry). The GC never
+     deletes an index entry on its own. An entry is found by name only
      (`index/<sha256(image)>.json`), and creating a Sandbox that names image
      K writes nothing to the store, so a reference created between the
      root scan and a delete would be invisible to GC, even when every
@@ -266,7 +272,11 @@ today.
      3. delete the index entry.
 
      The set then stops being a root, and the sets phase collects it once
-     it is older than `G`.
+     it is older than `G`. Deleting a `SandboxSnapshot` removes only its
+     OCI artifacts: a native snapshot's set and its index entry (named by
+     `spec.templateName`) stay in the store until this retirement. A
+     platform that keeps its own records of templates and snapshots (for
+     example an API layer's database) includes them in step 2.
 3. **Publisher refresh (part of PR 4, released before any deletion is
    enabled):**
    - A publisher reuses an existing chunk only if it is younger than a
@@ -316,7 +326,8 @@ touches a current version and so is compatible with rollout gate 0.
 
 **Deletion mode (operator-enabled):** the Fastlet and the controller take
 no part in GC. Deletion is an explicit operator setting, like the
-`chunkListOnly` finalize step, kept in GC's own ConfigMap `fsb-store-gc`:
+`chunkListOnly` finalize step, kept in the GC's own configuration (for
+example a ConfigMap):
 - `mode: dry-run` (default): report only;
 - `mode: sets`: the sets phase may delete; chunks are only reported. Safe
   with any agent release, since it deletes only unrooted namespaces older
@@ -328,7 +339,7 @@ no part in GC. Deletion is an explicit operator setting, like the
 A run reads `mode` at the start and again before every delete batch (at
 most 1,000 objects or 1 minute), so lowering it stops deletion within one
 batch. Whatever the mode, the run stays in dry-run unless all of these
-hold, each checked by `fsb-store gc` itself:
+hold, each checked by the GC itself:
 - bucket versioning is `Enabled`;
 - the store prefix is owned by this cluster (see "Store prefix
   ownership");
@@ -338,13 +349,13 @@ hold, each checked by `fsb-store gc` itself:
   new current version with the same bytes and `ETag`,
   `ListObjectVersions` pages and reports each version's ID and
   `LastModified`, and whether a `PUT` with `If-None-Match: *` refuses to
-  overwrite (used by `claim`).
+  overwrite (used by the owner claim).
 
-**Writer downgrades and running sweeps:** a destructive run holds the
-Kubernetes Lease `fsb-store-gc` and renews it while it runs, so runs never
+**Writer downgrades and running sweeps:** a destructive run holds a
+Kubernetes Lease and renews it while it runs, so runs never
 overlap. Before an agent is rolled back to a release without the publisher
 refresh (below PR 4 step 1), the operator sets `mode` to `sets` or
-`dry-run` (or suspends the CronJob) and waits until the Lease is released
+`dry-run` (or suspends the GC) and waits until the Lease is released
 or has expired; only then are agents rolled back. `mode: all` may be set
 again only after the refreshing release has run on every agent for
 `R` + `P_max` once more. Nothing detects a rollback that skips this step,
@@ -355,7 +366,7 @@ inside `P_max`.
 
 **Store prefix ownership:** GC sees only its own cluster's roots, so a
 destructive run needs one cluster that owns the store prefix and is its
-only publisher. `fsb-store gc claim` writes `gc/owner.json` with the
+only publisher. The GC's claim step writes `gc/owner.json` with the
 cluster ID (the UID of the `kube-system` namespace), only if the object is
 absent: a create-only `PUT` (`If-None-Match: *`) where the store supports
 it, which the conformance test checks, otherwise a write followed by a
@@ -374,7 +385,10 @@ control loses the chunk):
 - A self-copy shares an object's data beyond the first 4 MiB but copies the
   head, so a refreshed chunk (at most 4 MiB) is stored twice until its
   noncurrent version expires. Bucket usage counts every version at full
-  size, which matters for bucket quotas.
+  size, which matters for bucket quotas. Nothing reads an old chunk
+  version (chunks are deleted by version ID), so a shorter
+  `NoncurrentVersionExpiration` on `chunks/` (one day) limits this; set
+  versions keep a longer one as the undo window of a plain delete.
 - Lifecycle rules run once a day in RGW's configured window, so a
   noncurrent version is removed one to two days after it stops being
   current.
@@ -425,12 +439,12 @@ transfer:
 - Chunk `PUT`s are payload-signed.
 - The agent gets no new credentials, endpoints or permissions; the
   publisher refresh is a copy within the bucket it already writes to.
-- `fsb-store gc` uses separate store credentials (list, get, delete object
-  versions, and put on `gc/owner.json` only) and a read-only ClusterRole on
-  the four CRDs, plus get on its own ConfigMap (`mode`) and the
-  `kube-system` namespace (cluster ID) and get, create and update on its
-  own Lease. The controller and the Fastlet get no new permissions. A missing permission aborts the run, which then deletes
-  nothing.
+- fast-sandbox ships no GC: the controller and the Fastlet get no new
+  permissions. An operator GC should use separate store credentials (list,
+  get, delete object versions, and put on its own `gc/` objects only) and
+  read-only Kubernetes access to the four CRDs, plus its own mode setting,
+  the `kube-system` namespace (cluster ID) and its own Lease. A missing
+  permission must abort the run, which then deletes nothing.
 
 ### Implementation plan
 
@@ -443,7 +457,7 @@ transfer:
 | 1 | Chunk format, `chunks.json`, chunked publish and pull (recording into the #244 memo), always-on chunk reader, `transfer.format` and `transfer.compression`, staged-manifest acceptance and the pre-manifest digest check, inherited `chunks` dropped by the publisher and both Fastlet assemblers, a chunk transfer cancelled between jobs fails instead of committing, a coalesced chunk upload counted once, docs | this FSEP accepted, cache |
 | 2 | `chunkList` digest, digest-signed `PUT`s, `chunkListOnly` and the capability rule, completion of size-only entries (agent `sha256` fill-in and `SHA256SUMS` rewrite), Fastlet `Health` refresh | 1, same release |
 | 3 | Pooled store transport; P2P gateway pooling per open question 3 | 1 |
-| 4 | Step 1: publisher refresh in the agent only (server-time `R`, self-copy, known-key expiry, `P_max`, `refreshedChunks` in the publish stats). Step 2: `fsb-store gc` as a CronJob (`mode` `dry-run` by default, then `sets` or `all`, re-read before every batch; Kubernetes roots, two marks, version-ID sweep, Lease, sets phase, index report, opt-in repair, `claim` and the owner marker, store conformance test). No Fastlet or controller change | 1; the operator sets `mode: all` only after step 1 has run on every agent for longer than `R` + `P_max` |
+| 4 | Publisher refresh in the agent only (server-time `R`, self-copy, known-key expiry, `P_max`, `refreshedChunks` in the publish stats). No Fastlet, controller, API or chart change. fast-sandbox ships no GC: store deletion is an operator-run GC that meets the requirements in "Shared-chunk retention and garbage collection" | 1 (built on 2 and 3, whose code it touches); an operator GC deletes chunks only after it has run on every agent for longer than `R` + `P_max` |
 | – | OpenSandbox chart value and pin bump (OpenSandbox#2422) | 1 merged |
 
 [#213](https://github.com/opensandbox-group/fast-sandbox/pull/213) is the complete reference implementation and spans PRs 1–3,
@@ -453,14 +467,15 @@ a draft and is closed once PR 1 is open.
 
 ### Open questions
 
-1. **GC roots and safety (resolved):** `fsb-store gc` reads the roots from
-   the Kubernetes API and treats young sets and every index entry as roots;
-   a version-ID delete on a versioned bucket closes the sweep window;
-   deletion is an operator-set `mode`, re-read before every batch; the
-   Lease orders writer downgrades after running sweeps; a claimed prefix
-   keeps other clusters' roots out of scope (see "Shared-chunk retention
-   and garbage collection"). `fsb-store gc` runs as its own CronJob; the
-   controller takes no part in GC.
+1. **GC roots and safety (resolved):** fast-sandbox ships no GC; store
+   deletion is an operator-run collector outside the controller and the
+   Fastlet. This FSEP states the requirements it must meet (roots from the
+   Kubernetes API, young sets and every index entry as roots, two marks, a
+   version-ID delete on a versioned bucket, an operator-set `mode` re-read
+   before every batch, a Lease that orders writer downgrades after running
+   sweeps, a claimed prefix) and adds the publisher refresh (PR 4) that
+   makes chunk deletion safe (see "Shared-chunk retention and garbage
+   collection").
 2. **Rollback (resolved):** the `chunkListOnly` finalize step is kept. It
    is safe to defer because `chunkListDigest` is reported only with
    `chunkListOnly: true`, the agent fills a missing `sha256` otherwise, and
@@ -579,8 +594,7 @@ every set published earlier stays restorable.
   - a `chunkListOnly` RootfsOnly set fails readiness on a Fastlet from
     before PR 2 (the downgrade limit); after `chunkListOnly: false` and a
     new snapshot, it boots there.
-- **GC acceptance (PR 4, before destructive mode is enabled):**
-  - dry-run lists candidates and deletes nothing;
+- **Publisher refresh (PR 4):**
   - a publish that reuses an old chunk after mark 1 refreshes and keeps it;
   - the interleaving from "Stale sweep decisions": final `HEAD` (v1), the
     publisher's refresh (v2), manifest and post-publish `HEAD`, then the GC
@@ -589,6 +603,13 @@ every set published earlier stays restorable.
     the chunk, which shows the test can detect the race;
   - known-key expiry: with a fake server clock past `R`, a remembered chunk
     is checked again and refreshed;
+  - a store that refuses the self-copy gets the same bytes uploaded again;
+    a `zstd` chunk whose re-encoding has a different length is bound under
+    its raw key;
+  - a publish that exceeds `P_max` fails before its chunk index is written.
+- **Operator GC acceptance** (not part of fast-sandbox; what an operator
+  GC should show before it deletes):
+  - dry-run lists candidates and deletes nothing;
   - fail closed: one unreadable root means no deletes;
   - paused checkpoint: a Sandbox paused for longer than `G` (shortened for
     the test), with destructive runs in between, resumes cold on another
@@ -631,8 +652,8 @@ every set published earlier stays restorable.
 **Rollout:**
 0. **Gate before enabling `chunked`:** check that no store expiration rule
    (including bucket-wide rules) and no external cleanup job deletes
-   objects under the shared `chunks/` prefix. Turning off the built-in GC
-   does not protect against those deletions.
+   objects under the shared `chunks/` prefix. Not running a GC does not
+   protect against those deletions.
 1. Upgrade every runtime-agent to the release with PR 1 (and PR 2), still
    in `legacy`. The readers are now everywhere.
 2. Upgrade the Fastlets.
@@ -642,10 +663,10 @@ every set published earlier stays restorable.
    downgrade of either below PR 2 is planned, set `chunkListOnly: true` to
    remove the whole-file hash from the pause path. This is the
    "finalize" step, similar to Ceph's `require-osd-release`.
-5. **GC (after PR 4):**
+5. **Operator GC (after PR 4), if the operator runs one:**
    1. enable bucket versioning and a `NoncurrentVersionExpiration` rule;
-   2. run `fsb-store gc claim` for the cluster's prefix;
-   3. run `fsb-store gc` in `mode: dry-run` and review its reports;
+   2. claim the cluster's prefix for its GC;
+   3. run the GC in `mode: dry-run` and review its reports;
    4. set `mode: sets`;
    5. once every runtime-agent has run the release with the publisher
       refresh for longer than `R` + `P_max` (every DaemonSet Pod on that
