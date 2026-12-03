@@ -39,8 +39,14 @@ case "$recovery_mode" in
   *) echo 'OVERLAYBD_RECOVERY_MODE must be off, auto, or manual' >&2; exit 1 ;;
 esac
 recovery_timeout=${OVERLAYBD_RECOVERY_TIMEOUT:-60}
+case "$recovery_timeout" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
+    exit 1
+    ;;
+esac
 if ! { [ "$recovery_timeout" -ge 1 ] && [ "$recovery_timeout" -le 600 ]; } 2>/dev/null; then
-  echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600' >&2
+  echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
   exit 1
 fi
 # With recovery enabled, overlaybd-ublkd completes startup recovery and pool
