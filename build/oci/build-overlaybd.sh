@@ -4,7 +4,7 @@ set -eu
 out=${1:?usage: build-overlaybd.sh OUTPUT_DIR}
 tools_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=${OVERLAYBD_REPO:-https://github.com/opensandbox-group/overlaybd.git}
-revision=${OVERLAYBD_REV:-291be6ee7e6b0ae9bee3680a75767c590d9c9811}
+revision=${OVERLAYBD_REV:-b2af821dee55dbb6f1d4706a2f6e82762022ed78}
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

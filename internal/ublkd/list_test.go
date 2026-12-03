@@ -1,6 +1,7 @@
 package ublkd
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -97,4 +98,21 @@ func TestRetryDialRetriesOnlyDialErrors(t *testing.T) {
 	})
 	require.ErrorIs(t, err, postConnect)
 	require.Equal(t, 1, attempts)
+}
+
+func TestRetryDialCancelPreservesContextAndDialErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dialErr := &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+
+	err := RetryDial(ctx, time.Second, func() error {
+		return dialErr
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, IsDialError(err))
 }

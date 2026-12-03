@@ -33,6 +33,13 @@ func IsDialError(err error) bool {
 	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
+func wrapDialContextErr(ctxErr, dialErr error) error {
+	if errors.Is(dialErr, ctxErr) {
+		return dialErr
+	}
+	return fmt.Errorf("%w: %w", ctxErr, dialErr)
+}
+
 // RetryDial retries fn only while it fails with a Unix-socket dial error
 // (request never sent) until budget or ctx expires.
 func RetryDial(ctx context.Context, budget time.Duration, fn func() error) error {
@@ -43,6 +50,9 @@ func RetryDial(ctx context.Context, budget time.Duration, fn func() error) error
 	deadline := time.Now().Add(budget)
 	backoff := 100 * time.Millisecond
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return wrapDialContextErr(ctxErr, err)
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return err
@@ -55,7 +65,7 @@ func RetryDial(ctx context.Context, budget time.Duration, fn func() error) error
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return err
+			return wrapDialContextErr(ctx.Err(), err)
 		case <-timer.C:
 		}
 		err = fn()
