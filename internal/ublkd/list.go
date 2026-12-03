@@ -169,8 +169,12 @@ func PingSocket(ctx context.Context, socket string) (PingInfo, error) {
 	}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	budget := DefaultDialRetryBudget
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = time.Until(deadline)
+	}
 	var info PingInfo
-	err := RetryDial(ctx, DefaultDialRetryBudget, func() error {
+	err := RetryDial(ctx, budget, func() error {
 		var callErr error
 		info, callErr = Ping(ctx, client)
 		return callErr

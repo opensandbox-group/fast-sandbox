@@ -78,6 +78,9 @@ type CheckConfig struct {
 	StateRoot string
 	// OCIEnabled skips the XFS/reflink requirement with a performance warning.
 	OCIEnabled bool
+	// OCICheckTimeout bounds the node ublkd ping/dial-retry wait when OCIEnabled
+	// is true (0 = DefaultOCICheckTimeout).
+	OCICheckTimeout time.Duration
 	// AssetsDir is the Firecracker asset directory (binary/jailer).
 	AssetsDir string
 	// MinFreeBytes is the minimum free space on the StateRoot filesystem.
@@ -90,6 +93,10 @@ type CheckConfig struct {
 const (
 	DefaultMinFreeBytes = int64(10) << 30 // 10GiB
 	DefaultMinMemBytes  = int64(2) << 30  // 2GiB
+	// DefaultOCICheckTimeout matches overlaybd-node's default startup recovery
+	// + pool prewarm window (60s recovery timeout + 30s headroom) so a rolling
+	// restart does not strip node scheduling labels while ublkd is recovering.
+	DefaultOCICheckTimeout = 90 * time.Second
 	// minKernelMajor/minor is the host kernel floor: Linux 5.10 (LTS,
 	// the baseline Firecracker CI validates).
 	minKernelMajor, minKernelMinor = 5, 10
@@ -106,12 +113,19 @@ var stateRootSubdirs = []string{"images", "cache", "jails"}
 // failed stateroot-dirs check. The Firecracker assets are only verified
 // here — InstallAssets performs the download when the node manager runs.
 func RunChecks(config CheckConfig, probes Probes) Report {
+	return runChecks(context.Background(), config, probes)
+}
+
+func runChecks(parent context.Context, config CheckConfig, probes Probes) Report {
 	probes = withDefaults(probes)
 	if config.MinFreeBytes <= 0 {
 		config.MinFreeBytes = DefaultMinFreeBytes
 	}
 	if config.MinMemBytes <= 0 {
 		config.MinMemBytes = DefaultMinMemBytes
+	}
+	if config.OCICheckTimeout <= 0 {
+		config.OCICheckTimeout = DefaultOCICheckTimeout
 	}
 	report := Report{}
 	checkArch(&report, probes)
@@ -128,9 +142,7 @@ func RunChecks(config CheckConfig, probes Probes) Report {
 		if probe == nil {
 			probe = CheckOCI
 		}
-		// Allow enough budget for a brief overlaybd-ublkd restart/recovery window
-		// so a rolling restart does not flap the node's FirecrackerReady condition.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parent, config.OCICheckTimeout)
 		err := probe(ctx)
 		cancel()
 		if err != nil {

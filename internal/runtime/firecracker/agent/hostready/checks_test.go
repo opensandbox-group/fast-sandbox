@@ -364,3 +364,18 @@ func TestCheckOCISocketRetriesAcrossDaemonRestart(t *testing.T) {
 	defer cancel()
 	require.NoError(t, checkOCISocket(ctx, socket))
 }
+
+func TestRunChecksSizesOCIDeadlineToRecoveryWindow(t *testing.T) {
+	fake, assets := healthyProbes(t)
+	probes := fake.probes(assets)
+	var observed time.Duration
+	probes.CheckOCI = func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok, "OCI probe context must carry a deadline")
+		observed = time.Until(deadline)
+		return nil
+	}
+	report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: true}, probes)
+	require.True(t, report.Ready, report.String())
+	require.Greater(t, observed, DefaultOCICheckTimeout-5*time.Second)
+}
