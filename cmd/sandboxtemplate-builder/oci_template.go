@@ -271,7 +271,7 @@ func prepareOCISource(ctx context.Context, spec apiv1alpha2.SandboxTemplateSpec,
 	if err != nil {
 		return "", "", err
 	}
-	if err := writeImageEnv(image, workdir); err != nil {
+	if err := writeImageConfig(image, workdir); err != nil {
 		return "", "", err
 	}
 	if spec.Execd != "" {

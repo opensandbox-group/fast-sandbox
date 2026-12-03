@@ -288,6 +288,10 @@ func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir, opt string
 // env, and /etc/hosts into the mounted rootfs, returning the baked MITM CA
 // lineage (nil when none).
 func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint string) ([]mitmCALineage, error) {
+	workingDir, err := readImageWorkingDir(workdir)
+	if err != nil {
+		return nil, err
+	}
 	control, err := injectGuestControl(spec, mountPoint)
 	if err != nil {
 		return nil, err
@@ -315,7 +319,7 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 	if err := os.MkdirAll(filepath.Dir(guestInit), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(guestInit, []byte(renderGuestInitWithControl(spec, control)), 0o755); err != nil { //nolint:gosec // executable guest init inside the built rootfs image
+	if err := os.WriteFile(guestInit, []byte(renderGuestInitWithControl(spec, control, workingDir)), 0o755); err != nil { //nolint:gosec // executable guest init inside the built rootfs image
 		return nil, err
 	}
 
@@ -423,6 +427,21 @@ func entrypointCommand(spec apiv1alpha2.SandboxTemplateSpec) string {
 // exported by the guest init, so a crafted name must not break it.
 var validEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+func readImageWorkingDir(workdir string) (string, error) {
+	payload, err := os.ReadFile(filepath.Join(workdir, imageWorkingDirFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", imageWorkingDirFileName, err)
+	}
+	workingDir := string(payload)
+	if workingDir != "" && (!strings.HasPrefix(workingDir, "/") || strings.ContainsRune(workingDir, '\x00')) {
+		return "", fmt.Errorf("image WorkingDir %q must be an absolute guest directory without NUL bytes", workingDir)
+	}
+	return workingDir, nil
+}
+
 // readImageEnvs parses the source image's OCI Config.Env persisted by the
 // pull stage; a missing file means no inherited env. Entries that are not
 // KEY=VALUE with a valid shell variable name are skipped.
@@ -490,10 +509,24 @@ var hostBusyboxCandidates = []string{"/bin/busybox", "/usr/bin/busybox"}
 // the host can verify the guest is alive after a snapshot restore (the init
 // does not re-run after resume).
 
-func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bool) string {
+func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bool, workingDir string) string {
 	controlStart := ""
 	if control {
 		controlStart = "setsid /usr/local/sbin/fsb-guest-control --mount / --port 1234 </dev/null >/dev/console 2>&1 &\n"
+	}
+	workdirStart := ""
+	workdirCommand := ""
+	if workingDir != "" {
+		// Check in the guest, never create or resolve an image path on the host.
+		// Only the user command changes cwd; bootstrap/execd and readiness keep
+		// the init's cwd. Check synchronously before any readiness can succeed.
+		cd := "cd " + shellQuote(workingDir)
+		workdirStart = "(" + cd + `) || {
+  echo "SANDBOX_STARTUP_FAILED invalid_workdir"
+  exit 1
+}
+`
+		workdirCommand = shellQuote(cd + " || exit 1; ")
 	}
 	var readiness []string
 	if spec.Readiness.Probe != "" {
@@ -539,13 +572,13 @@ hostname sandbox
 grep -Eq '^[[:space:]]*[^#].*[[:space:]]sandbox([[:space:]]|$)' /etc/hosts 2>/dev/null || echo "127.0.0.1 sandbox" >> /etc/hosts
 ` + firecrackerconfig.RenderFreePageReportingCheck() + controlStart + `
 [ -f /etc/sandbox-init.env ] && . /etc/sandbox-init.env
-if [ -x /opt/opensandbox/bootstrap.sh ]; then
+` + workdirStart + `if [ -x /opt/opensandbox/bootstrap.sh ]; then
   # The entrypoint becomes the bootstrap's user command: bootstrap.sh TERMs
   # execd once its command exits, and its no-command fallback (an
   # interactive shell) exits instantly on the EOF serial console stdin.
-  BOOTSTRAP_CMD="${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh /opt/opensandbox/bootstrap.sh &
+  BOOTSTRAP_CMD=` + workdirCommand + `"${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh /opt/opensandbox/bootstrap.sh &
 elif [ -n "${ENTRYPOINT:-}" ]; then
-  setsid /bin/sh -c "$ENTRYPOINT" &
+  setsid /bin/sh -c ` + workdirCommand + `"$ENTRYPOINT" &
 fi
 ` + readinessBlock + `
 select_nc() {
