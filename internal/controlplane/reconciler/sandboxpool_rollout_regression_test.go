@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -52,6 +53,130 @@ func TestRolloutRegressionFullReplacement(t *testing.T) {
 	plan := resourcePoolPlan{}
 	s.planReadyRetirements(resourcePoolCapacity{steady: 1, target: 1}, &plan)
 	require.Len(t, plan.advance, 1, "an already fenced and covered old Pod can finish its drain")
+}
+
+func TestRolloutRegressionProtectsAdoptedReplacementUntilOldExits(t *testing.T) {
+	for _, alreadyDraining := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement-already-draining=%t", alreadyDraining), func(t *testing.T) {
+			ctx := t.Context()
+			h := newPlannedUpgradeHarness(t, 1, 2, true)
+			h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 2}
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			h.drainer.respond = resourcePoolEmptyDrainACK
+			reconcile := func() {
+				t.Helper()
+				_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+				require.NoError(t, err)
+			}
+			observeEmpty := func(pod *corev1.Pod) {
+				t.Helper()
+				h.registry.RemoveIfPodUID(placement.NewFastletID(pod.Namespace, pod.Name), string(pod.UID))
+				seedControllerRegistry(t, h.registry, resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, *h.now))
+			}
+
+			reconcile()
+			replacements := newTemplatePods(h.pods(t))
+			require.Len(t, replacements, 1)
+			replacement := replacements[0]
+			replacement.Status.Phase = corev1.PodRunning
+			replacement.Status.PodIP = "10.0.1.99"
+			replacement.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			require.NoError(t, h.client.Status().Update(ctx, &replacement))
+			observeEmpty(&replacement)
+			reconcile()
+			reconcile()
+
+			old := getFastletPod(t, h.client, "old-0")
+			drainID := old.Annotations[placement.AnnotationDrainID]
+			require.NotEmpty(t, drainID)
+			require.Equal(t, placement.DrainReasonPlannedUpgrade, old.Annotations[placement.AnnotationDrainReason])
+			require.Equal(t, drainID, old.Annotations[placement.AnnotationDrainAckedID])
+			adoption := poolAdoptionKey(old.UID, drainID)
+			current := getFastletPod(t, h.client, replacement.Name)
+			require.Equal(t, adoption, current.Annotations[annotationPoolAdoption])
+
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+			h.pool.Spec.Capacity.PoolMin = 0
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			if alreadyDraining {
+				const startedDrain = "ordinary-drain"
+				require.NoError(t, h.reconciler.startResourcePoolDrain(ctx, resourcePoolAction{
+					pod: current, reason: placement.DrainReasonScaleDown, drainID: startedDrain,
+				}))
+				require.Equal(t, startedDrain, current.Annotations[placement.AnnotationDrainAckedID])
+
+				// A persisted plan can reach its Delete check before the next
+				// reconcile has a chance to cancel the ordinary drain.
+				demand, err := h.reconciler.observePoolDemand(ctx, h.pool, h.pods(t))
+				require.NoError(t, err)
+				snapshot := makeResourcePoolSnapshot(h.pool, h.pods(t), &replacement, resourceAwareCommitmentCapacity(h.pool), demand)
+				require.NoError(t, h.reconciler.advanceResourcePoolDrain(ctx, snapshot, current, h.pool.Generation))
+				require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, replacement.Name)))
+
+				reconcile()
+				cancel := h.drainer.requests[len(h.drainer.requests)-1]
+				require.False(t, cancel.Draining)
+				require.Equal(t, startedDrain, cancel.DrainID)
+				require.Equal(t, string(replacement.UID), cancel.FastletPodUID)
+			}
+
+			for range 2 {
+				*h.now = h.now.Add(time.Minute + time.Second)
+				observeEmpty(&replacement)
+				reconcile()
+				require.Len(t, h.pods(t), 2)
+				current := getFastletPod(t, h.client, replacement.Name)
+				require.Equal(t, replacement.UID, current.UID)
+				require.Equal(t, adoption, current.Annotations[annotationPoolAdoption])
+				require.False(t, placement.PodDrainRequested(current))
+				require.Equal(t, drainID, getFastletPod(t, h.client, old.Name).Annotations[placement.AnnotationDrainID])
+			}
+
+			var sandbox apiv1alpha2.Sandbox
+			require.NoError(t, h.client.Get(ctx, client.ObjectKey{Namespace: h.pool.Namespace, Name: "sandbox-0"}, &sandbox))
+			require.Equal(t, apiv1alpha2.RuntimeReady, sandbox.Status.Runtime.State)
+			require.Equal(t, old.UID, sandbox.Status.Placement.FastletPodUID)
+			sandbox.Status.Runtime.State = apiv1alpha2.RuntimeStopped
+			sandbox.Status.Placement = apiv1alpha2.PlacementStatus{}
+			require.NoError(t, h.client.Status().Update(ctx, &sandbox))
+			observeEmpty(old)
+			reconcile()
+			require.True(t, apierrors.IsNotFound(h.client.Get(ctx, client.ObjectKeyFromObject(old), &corev1.Pod{})))
+			reconcile()
+			*h.now = h.now.Add(time.Minute + time.Second)
+			observeEmpty(&replacement)
+			reconcile()
+			require.Equal(t, placement.DrainReasonScaleDown, getFastletPod(t, h.client, replacement.Name).Annotations[placement.AnnotationDrainReason])
+			reconcile()
+			reconcile()
+			require.Empty(t, h.pods(t), "the original replacement can shrink to zero once the old Pod is gone")
+		})
+	}
+}
+
+func TestRolloutRegressionStaleAdoptionAllowsScaleDown(t *testing.T) {
+	pool := resourceAwareScalingPool()
+	pool.UID = "pool"
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMax: 1}
+	old := surgeTestPod("old", "v1", true)
+	replacement := surgeTestPod("replacement", "v2", true)
+	for _, pod := range []*corev1.Pod{&old, &replacement} {
+		pod.UID = types.UID(pod.Name)
+		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))}
+	}
+	old.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+	old.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonPlannedUpgrade
+	old.Annotations[placement.AnnotationDrainID] = "active-drain"
+	replacement.Annotations[annotationPoolAdoption] = poolAdoptionKey(old.UID, "previous-drain")
+
+	now := time.Now()
+	info := resourceAwareControllerFastlet(replacement.Name, string(replacement.UID), 0, fastletapi.AdmissionStateOpen, now)
+	info.ResourceReceivedAt = now
+	demand := poolDemand{observedAt: now, observedFastlets: map[string]placement.FastletInfo{podIdentity(&replacement): info}}
+	snapshot := makeResourcePoolSnapshot(pool, []corev1.Pod{old, replacement}, &replacement, resourceAwareCommitmentCapacity(pool), demand)
+	plan := snapshot.planCapacity(&SandboxPoolReconciler{}, nil)
+	require.Len(t, plan.drain, 1, "a different drain on the same old UID must not protect the replacement")
+	require.Equal(t, replacement.UID, plan.drain[0].UID)
 }
 
 func TestRolloutRegressionResumeIntent(t *testing.T) {
