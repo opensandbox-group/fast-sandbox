@@ -1017,6 +1017,9 @@ func (s resourcePoolSnapshot) canAdvanceOrdinaryDrain(pod *corev1.Pod, target in
 }
 
 func (s resourcePoolSnapshot) planCompletedDrainsWithReservation(capacityPlan resourcePoolCapacity, plan *resourcePoolPlan) {
+	if plan.earlyRemoval == nil {
+		return
+	}
 	excess := max(0, capacityPlan.steady-capacityPlan.target)
 	for i := range s.pods {
 		pod := &s.pods[i]
@@ -1174,9 +1177,7 @@ func (r *SandboxPoolReconciler) reconcileResourceAwarePool(ctx context.Context, 
 	}
 	stable, condition := r.stabilizeResourceAwareScaleDown(pool, int32(capacityPlan.steady), int32(capacityPlan.target))
 	s.planResourcePoolScaling(capacityPlan, int(stable), &plan)
-	if plan.earlyRemoval != nil {
-		s.planCompletedDrainsWithReservation(capacityPlan, &plan)
-	}
+	s.planCompletedDrainsWithReservation(capacityPlan, &plan)
 
 	servingRevision := pool.Status.FastletRevision
 	if !s.oldAdmissionOpen() && s.readyTargets() > 0 && s.canServeWithout(nil) {
