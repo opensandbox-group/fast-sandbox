@@ -168,7 +168,7 @@ func TestCopyUpperReportsThePathThatFailed(t *testing.T) {
 	// The extent walk (or the sparse scan it falls back to) is chosen from the
 	// first data extent of a readable source; the failure that follows must
 	// still name it.
-	method, err := copyUpperExtents(source, output, 1<<20)
+	method, err := copyUpperExtents(source, output, 1<<20, upperCopyPolicy{})
 	require.Error(t, err)
 	require.Contains(t, []string{upperCopyExtent, upperCopySparseScan}, method)
 
@@ -213,7 +213,7 @@ func TestCopyUpperSparseFallbackPreservesHolesAndTail(t *testing.T) {
 			require.NoError(t, err)
 			defer output.Close()
 			require.NoError(t, output.Truncate(length))
-			method, err := copyUpperExtentsWithSeek(source, output, length, func(int, int64, int) (int64, error) { return 0, unix.EINVAL })
+			method, err := copyUpperExtentsWithSeek(source, output, length, upperCopyPolicy{}, func(int, int64, int) (int64, error) { return 0, unix.EINVAL })
 			require.NoError(t, err)
 			require.Equal(t, upperCopySparseScan, method, "a filesystem that cannot seek extents must report the full scan")
 			expected := sha256.New()
@@ -425,4 +425,67 @@ func TestDriverUpperCopyPolicy(t *testing.T) {
 
 	t.Setenv(snapshotAllowCopyFallbackEnv, "true")
 	require.Equal(t, upperCopyPolicy{RequireReflink: false}, qualified.upperCopyPolicy())
+}
+
+func TestCopyUpperExtentsRejectsSparseScanExceedingLogicalCap(t *testing.T) {
+	dir := t.TempDir()
+	source, err := os.Create(filepath.Join(dir, "sparse_upper"))
+	require.NoError(t, err)
+	defer source.Close()
+	logical := int64(1 << 30) // 1 GiB logical, 4 KiB allocated
+	require.NoError(t, source.Truncate(logical))
+	_, err = source.WriteAt([]byte("dirty"), 4096)
+	require.NoError(t, err)
+
+	output, err := os.Create(filepath.Join(dir, "copy"))
+	require.NoError(t, err)
+	defer output.Close()
+	require.NoError(t, output.Truncate(logical))
+
+	// A 64 MiB FallbackMaxBytes cap permits allocated-only extent copies of
+	// this sparse file, but must reject degrading to sparse_scan (which reads
+	// the entire 1 GiB logical address space).
+	strictCap := upperCopyPolicy{RequireReflink: true, FallbackMaxBytes: 64 << 20}
+	for _, tc := range []struct {
+		name string
+		seek func(int, int64, int) (int64, error)
+	}{
+		{
+			name: "seek_data_unsupported",
+			seek: func(int, int64, int) (int64, error) { return 0, unix.ENOTSUP },
+		},
+		{
+			name: "seek_hole_unsupported",
+			seek: func(_ int, offset int64, whence int) (int64, error) {
+				if whence == unix.SEEK_DATA {
+					return offset, nil
+				}
+				return 0, unix.EINVAL
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			method, err := copyUpperExtentsWithSeek(source, output, logical, strictCap, tc.seek)
+			require.ErrorIs(t, err, errReflinkCopyFallbackRejected)
+			require.Empty(t, method)
+		})
+	}
+
+	// Small logical upper within FallbackMaxBytes still allows sparse_scan.
+	smallLen := int64(8 << 10)
+	smallSrc, err := os.Create(filepath.Join(dir, "small_src"))
+	require.NoError(t, err)
+	defer smallSrc.Close()
+	require.NoError(t, smallSrc.Truncate(smallLen))
+	_, err = smallSrc.WriteAt([]byte("ok"), 0)
+	require.NoError(t, err)
+	smallDst, err := os.Create(filepath.Join(dir, "small_dst"))
+	require.NoError(t, err)
+	defer smallDst.Close()
+	require.NoError(t, smallDst.Truncate(smallLen))
+	method, err := copyUpperExtentsWithSeek(smallSrc, smallDst, smallLen, upperCopyPolicy{RequireReflink: true, FallbackMaxBytes: smallLen}, func(int, int64, int) (int64, error) {
+		return 0, unix.EINVAL
+	})
+	require.NoError(t, err)
+	require.Equal(t, upperCopySparseScan, method)
 }

@@ -47,10 +47,14 @@ type upperCopyPolicy struct {
 	// copying multi-GiB uppers while the source VM is paused.
 	RequireReflink bool
 	// FallbackMaxBytes optionally permits a bounded byte-copy fallback even
-	// when RequireReflink is true, if the source upper's estimated copy bytes
-	// (min of allocated and logical size) do not exceed this limit (0 disables
-	// size-based fallback).
+	// when RequireReflink is true, if the fallback's byte budget does not
+	// exceed this limit (min of allocated and logical size for extent_copy;
+	// full logical size for sparse_scan). 0 disables size-based fallback.
 	FallbackMaxBytes int64
+}
+
+func (p upperCopyPolicy) allowsFallback(bytes int64) bool {
+	return !p.RequireReflink || (p.FallbackMaxBytes > 0 && bytes <= p.FallbackMaxBytes)
 }
 
 func resolveUpperCopyPolicy(reflinkQualified bool) upperCopyPolicy {
@@ -90,36 +94,12 @@ func probeReflinkDir(dir string) bool {
 	return reflinkOnly(src, dst) == nil
 }
 
-type ociUpperPaths struct {
-	data  string
-	index string
-}
-
-// resolveOCIUpperPaths reads the sandbox's OverlayBD config and verifies that
-// both upper files stay strictly inside <ociRoot>/sandboxes/<sandboxID>/upper.
-func resolveOCIUpperPaths(ociRoot, sandboxID string) (ociUpperPaths, error) {
-	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
-	raw, err := os.ReadFile(filepath.Join(home, "rootfs.config.v1.json"))
-	if err != nil {
-		return ociUpperPaths{}, err
+func validateOCIUpperPath(upperDir, path string) error {
+	relative, err := filepath.Rel(upperDir, path)
+	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("rootfs upper outside sandbox directory")
 	}
-	var config struct {
-		Upper struct {
-			Data  string `json:"data"`
-			Index string `json:"index"`
-		} `json:"upper"`
-	}
-	if err = json.Unmarshal(raw, &config); err != nil {
-		return ociUpperPaths{}, err
-	}
-	upperDir := filepath.Join(home, "upper")
-	for _, p := range []string{config.Upper.Data, config.Upper.Index} {
-		relative, e := filepath.Rel(upperDir, p)
-		if e != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
-			return ociUpperPaths{}, fmt.Errorf("rootfs upper outside sandbox directory")
-		}
-	}
-	return ociUpperPaths{data: config.Upper.Data, index: config.Upper.Index}, nil
+	return nil
 }
 
 // captureOCIUpper runs only after snapshot creation has drained/flushed the
@@ -173,11 +153,11 @@ func captureOCIUpper(ctx context.Context, ociRoot, sandboxID, staging string, po
 	if err = upper.Validate(); err != nil {
 		return err
 	}
+	upperDir := filepath.Join(home, "upper")
 	for _, entry := range []struct{ source, name string }{{config.Upper.Data, ocitemplate.UpperDataName}, {config.Upper.Index, ocitemplate.UpperIndexName}} {
 		// Upper files are owned by this sandbox, not arbitrary config paths.
-		relative, e := filepath.Rel(filepath.Join(home, "upper"), entry.source)
-		if e != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
-			return fmt.Errorf("rootfs upper outside sandbox directory")
+		if err = validateOCIUpperPath(upperDir, entry.source); err != nil {
+			return err
 		}
 		if err = copyFrozenUpperFile(ctx, entry.source, filepath.Join(staging, entry.name), policy); err != nil {
 			return err
@@ -329,7 +309,7 @@ func copyFrozenUpperWithReflink(source, target string, policy upperCopyPolicy, c
 		allocated = stat.Blocks * 512
 	}
 	copyBytes := upperCopyBudgetBytes(info.Size(), allocated)
-	if policy.RequireReflink && (policy.FallbackMaxBytes <= 0 || copyBytes > policy.FallbackMaxBytes) {
+	if !policy.allowsFallback(copyBytes) {
 		return "", reflinkErr, fmt.Errorf("reflink frozen upper %s: %w (%w)", filepath.Base(target), reflinkErr, errReflinkCopyFallbackRejected)
 	}
 	input, err := os.Open(source)
@@ -345,19 +325,24 @@ func copyFrozenUpperWithReflink(source, target string, policy upperCopyPolicy, c
 	if err = output.Truncate(info.Size()); err != nil {
 		return "", reflinkErr, err
 	}
-	method, err = copyUpperExtents(input, output, info.Size())
+	method, err = copyUpperExtents(input, output, info.Size(), policy)
 	if err != nil {
+		if errors.Is(err, errReflinkCopyFallbackRejected) {
+			_ = output.Close()
+			_ = os.Remove(target)
+			return "", reflinkErr, fmt.Errorf("reflink frozen upper %s: %w (%w)", filepath.Base(target), reflinkErr, err)
+		}
 		return method, reflinkErr, err
 	}
 
 	return method, reflinkErr, output.Close()
 }
 
-func copyUpperExtents(input, output *os.File, length int64) (string, error) {
-	return copyUpperExtentsWithSeek(input, output, length, unix.Seek)
+func copyUpperExtents(input, output *os.File, length int64, policy upperCopyPolicy) (string, error) {
+	return copyUpperExtentsWithSeek(input, output, length, policy, unix.Seek)
 }
 
-func copyUpperExtentsWithSeek(input, output *os.File, length int64, seek func(int, int64, int) (int64, error)) (string, error) {
+func copyUpperExtentsWithSeek(input, output *os.File, length int64, policy upperCopyPolicy, seek func(int, int64, int) (int64, error)) (string, error) {
 	var err error
 	for offset := int64(0); offset < length; {
 		data, e := seek(int(input.Fd()), offset, unix.SEEK_DATA)
@@ -367,6 +352,9 @@ func copyUpperExtentsWithSeek(input, output *os.File, length int64, seek func(in
 		// A filesystem without extent seeking can still export a consistent upper;
 		// this fallback copies the private upper, never the full stacked rootfs.
 		if errors.Is(e, unix.EINVAL) || errors.Is(e, unix.ENOTSUP) {
+			if !policy.allowsFallback(length) {
+				return "", fmt.Errorf("sparse scan requires reading %d logical bytes: %w", length, errReflinkCopyFallbackRejected)
+			}
 			return upperCopySparseScan, copyUpperSparseScan(input, output, length)
 		}
 		if e != nil {
@@ -377,6 +365,9 @@ func copyUpperExtentsWithSeek(input, output *os.File, length int64, seek func(in
 		// names the path that failed.
 		hole, e := seek(int(input.Fd()), data, unix.SEEK_HOLE)
 		if errors.Is(e, unix.EINVAL) || errors.Is(e, unix.ENOTSUP) {
+			if !policy.allowsFallback(length) {
+				return "", fmt.Errorf("sparse scan requires reading %d logical bytes: %w", length, errReflinkCopyFallbackRejected)
+			}
 			return upperCopySparseScan, copyUpperSparseScan(input, output, length)
 		}
 		if e != nil {

@@ -2,11 +2,13 @@ package firecracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -15,6 +17,37 @@ const (
 	preFlushBlockChunkBytes int64 = 16 << 20
 	preFlushFileChunkBytes  int64 = 32 << 20
 )
+
+type ociUpperPaths struct {
+	data  string
+	index string
+}
+
+// resolveOCIUpperPaths reads the sandbox's OverlayBD config and verifies that
+// both upper files stay strictly inside <ociRoot>/sandboxes/<sandboxID>/upper.
+func resolveOCIUpperPaths(ociRoot, sandboxID string) (ociUpperPaths, error) {
+	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
+	raw, err := os.ReadFile(filepath.Join(home, "rootfs.config.v1.json"))
+	if err != nil {
+		return ociUpperPaths{}, err
+	}
+	var config struct {
+		Upper struct {
+			Data  string `json:"data"`
+			Index string `json:"index"`
+		} `json:"upper"`
+	}
+	if err = json.Unmarshal(raw, &config); err != nil {
+		return ociUpperPaths{}, err
+	}
+	upperDir := filepath.Join(home, "upper")
+	for _, p := range []string{config.Upper.Data, config.Upper.Index} {
+		if err = validateOCIUpperPath(upperDir, p); err != nil {
+			return ociUpperPaths{}, err
+		}
+	}
+	return ociUpperPaths{data: config.Upper.Data, index: config.Upper.Index}, nil
+}
 
 // captureRootfsUpper connects the transaction to the actual block-device flush and existing upper capture function.
 // The lease must resolve and verify the device and path, rather than accepting them directly from requests, and remain valid until return.
@@ -33,16 +66,19 @@ func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, oci
 	var err error
 	if native {
 		if _, _, err = captureNativeIdentity(device); err == nil {
-			err = preFlushRegularFile(device)
+			err = preFlushRegularFile(ctx, device)
 		}
 	} else {
-		err = preFlushOCIBlockAndUpper(device, ociRoot, sandboxID)
+		err = preFlushOCIBlockAndUpper(ctx, device, ociRoot, sandboxID)
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	finishPreFlush(err)
 	if err != nil {
 		return fmt.Errorf("pre-flush rootfs source: %w", err)
 	}
-	return ctx.Err()
+	return nil
 }
 
 // preFlushOCIBlockAndUpper drains dirty pages in two online stages while the
@@ -56,14 +92,14 @@ func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, oci
 //     (writable_data, writable_index) flushes those pages down to storage
 //     before VM.Pause, leaving the authoritative unix.Fsync(device) inside
 //     VM.Pause to commit only the small post-pre-flush delta and metadata.
-func preFlushOCIBlockAndUpper(device *os.File, ociRoot, sandboxID string) error {
-	if err := preFlushBlockDevice(device); err != nil {
+func preFlushOCIBlockAndUpper(ctx context.Context, device *os.File, ociRoot, sandboxID string) error {
+	if err := preFlushBlockDevice(ctx, device); err != nil {
 		return err
 	}
-	return preFlushOCIUpper(ociRoot, sandboxID)
+	return preFlushOCIUpper(ctx, ociRoot, sandboxID)
 }
 
-func preFlushBlockDevice(device *os.File) error {
+func preFlushBlockDevice(ctx context.Context, device *os.File) error {
 	if device == nil {
 		return fmt.Errorf("capture pre-flush requires an open block device")
 	}
@@ -78,35 +114,39 @@ func preFlushBlockDevice(device *os.File) error {
 	if err != nil {
 		return fmt.Errorf("size capture device for pre-flush: %w", err)
 	}
+	defer func() { _, _ = device.Seek(0, io.SeekStart) }()
 	if size <= 0 {
 		return nil
 	}
-	return syncFileRangeWindowed(int(device.Fd()), size, preFlushBlockChunkBytes, false)
+	return syncFileRangeWindowed(ctx, int(device.Fd()), size, preFlushBlockChunkBytes, false)
 }
 
-func preFlushOCIUpper(ociRoot, sandboxID string) error {
+func preFlushOCIUpper(ctx context.Context, ociRoot, sandboxID string) error {
 	paths, err := resolveOCIUpperPaths(ociRoot, sandboxID)
 	if err != nil {
 		return fmt.Errorf("resolve oci upper for pre-flush: %w", err)
 	}
 	for _, path := range []string{paths.data, paths.index} {
-		if err := preFlushFilePath(path); err != nil {
+		if err := preFlushFilePath(ctx, path); err != nil {
 			return fmt.Errorf("pre-flush %s: %w", filepath.Base(path), err)
 		}
 	}
 	return nil
 }
 
-func preFlushFilePath(path string) error {
-	file, err := os.Open(path)
+func preFlushFilePath(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	return preFlushRegularFile(file)
+	return preFlushRegularFile(ctx, file)
 }
 
-func preFlushRegularFile(file *os.File) error {
+func preFlushRegularFile(ctx context.Context, file *os.File) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err
@@ -118,7 +158,10 @@ func preFlushRegularFile(file *os.File) error {
 	if size <= 0 {
 		return nil
 	}
-	if err := syncFileRangeWindowed(int(file.Fd()), size, preFlushFileChunkBytes, true); err != nil {
+	if err := syncFileRangeWindowed(ctx, int(file.Fd()), size, preFlushFileChunkBytes, true); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// Commit XFS extent/log metadata for the flushed upper inside
@@ -131,42 +174,51 @@ func preFlushRegularFile(file *os.File) error {
 // When pipeline is false (block device), each chunk completes before starting
 // the next so in-flight ublk writeback stays bounded to one chunk; when true
 // (backing XFS file), one chunk is queued ahead to keep NVMe busy.
-func syncFileRangeWindowed(fd int, size, chunkBytes int64, pipeline bool) error {
+func syncFileRangeWindowed(ctx context.Context, fd int, size, chunkBytes int64, pipeline bool) error {
+	return syncFileRangeWindowedWith(ctx, fd, size, chunkBytes, pipeline, unix.SyncFileRange)
+}
+
+func isSyncFileRangeUnsupported(err error) bool {
+	return errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP)
+}
+
+func syncFileRangeWindowedWith(ctx context.Context, fd int, size, chunkBytes int64, pipeline bool, syncRange func(int, int64, int64, int) error) error {
 	const waitFlags = unix.SYNC_FILE_RANGE_WAIT_BEFORE | unix.SYNC_FILE_RANGE_WRITE | unix.SYNC_FILE_RANGE_WAIT_AFTER
 	var prevOffset, prevLen int64
 	for offset := int64(0); offset < size; offset += chunkBytes {
-		length := chunkBytes
-		if remaining := size - offset; remaining < length {
-			length = remaining
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		length := min(chunkBytes, size-offset)
 		if !pipeline {
-			if err := unix.SyncFileRange(fd, offset, length, waitFlags); err != nil {
-				if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+			if err := syncRange(fd, offset, length, waitFlags); err != nil {
+				if isSyncFileRangeUnsupported(err) {
 					return nil
 				}
 				return err
 			}
 			continue
 		}
-		if err := unix.SyncFileRange(fd, offset, length, unix.SYNC_FILE_RANGE_WRITE); err != nil {
-			if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+		if err := syncRange(fd, offset, length, unix.SYNC_FILE_RANGE_WRITE); err != nil {
+			if isSyncFileRangeUnsupported(err) {
 				return nil
 			}
 			return err
 		}
 		if prevLen > 0 {
-			if err := unix.SyncFileRange(fd, prevOffset, prevLen, waitFlags); err != nil {
+			if err := syncRange(fd, prevOffset, prevLen, waitFlags); err != nil {
 				return err
 			}
 		}
 		prevOffset, prevLen = offset, length
 	}
-	if pipeline && prevLen > 0 {
-		if err := unix.SyncFileRange(fd, prevOffset, prevLen, waitFlags); err != nil {
-			return err
-		}
+	if !pipeline || prevLen == 0 {
+		return nil
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return syncRange(fd, prevOffset, prevLen, waitFlags)
 }
 
 // flushCapturedBlock flushes an open block device; it does not drain the VMM.
