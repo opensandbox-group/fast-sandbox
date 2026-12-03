@@ -100,6 +100,14 @@ func TestResolveKernelWithFallback(t *testing.T) {
 	require.False(t, fellBack)
 	require.Equal(t, legacyOld, got)
 
+	// Bare custom kernel filename matches without triggering fallback.
+	bareKernel := filepath.Join(shared, "custom-kernel")
+	require.NoError(t, os.WriteFile(bareKernel, []byte("custom-bare"), 0o644))
+	got, fellBack, err = ResolveKernelWithFallback([]string{shared, legacy}, "custom-kernel", "")
+	require.NoError(t, err)
+	require.False(t, fellBack)
+	require.Equal(t, bareKernel, got)
+
 	// Missing version falls back to default vmlinux.bin in primary dir.
 	got, fellBack, err = ResolveKernelWithFallback([]string{shared, legacy}, "5.10.0", "")
 	require.NoError(t, err)

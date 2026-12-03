@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -87,7 +88,10 @@ func (p *HostCapabilityProber) Probe(_ context.Context, profile runtimecatalog.R
 			break
 		}
 		p.requirePath(&report, profile.Firecracker.BinaryPath, "RuntimeBinaryUnavailable")
-		if profile.Firecracker.KernelPath != "" {
+		// Only probe standalone operator-pinned kernel paths; a managed subdir
+		// under VMMDir (e.g. {vmmDir}/kernels) may not exist yet on older nodes
+		// during rolling upgrades and is validated on rootfs-only cold boots.
+		if profile.Firecracker.KernelPath != "" && !kernelPathUnderVMMDir(profile.Firecracker.KernelPath, profile.Firecracker.VMMDir) {
 			p.requirePath(&report, profile.Firecracker.KernelPath, "RuntimeKernelUnavailable")
 		}
 		p.requirePath(&report, profile.Firecracker.StateRoot, "RuntimeStateRootUnavailable")
@@ -100,6 +104,17 @@ func (p *HostCapabilityProber) Probe(_ context.Context, profile runtimecatalog.R
 		report.Message = fmt.Sprintf("runtime dependencies are unavailable: %v", report.Missing)
 	}
 	return report
+}
+
+func kernelPathUnderVMMDir(kernelPath, vmmDir string) bool {
+	if kernelPath == "" || vmmDir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(vmmDir), filepath.Clean(kernelPath))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func hasActiveTOMLSetting(contents, key, value string) bool {

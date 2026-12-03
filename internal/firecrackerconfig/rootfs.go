@@ -91,17 +91,16 @@ func ResolveKernelWithFallback(kernelDirs []string, kernelVersion, override stri
 	if kernelVersion == "" || filepath.Base(kernelVersion) != kernelVersion || kernelVersion == "." || kernelVersion == ".." || strings.ContainsAny(kernelVersion, "\x00\\/") {
 		return "", false, fmt.Errorf("invalid kernel.version %q", kernelVersion)
 	}
-	name := "vmlinux-" + kernelVersion
-	if kernelVersion == "vmlinux.bin" {
-		name = kernelVersion
-	}
+	names := exactKernelCandidates(kernelVersion)
 	for _, dir := range kernelDirs {
 		if dir == "" {
 			continue
 		}
-		candidate := filepath.Join(dir, name)
-		if info, statErr := os.Stat(candidate); statErr == nil && info.Mode().IsRegular() {
-			return candidate, false, nil
+		for _, name := range names {
+			candidate := filepath.Join(dir, name)
+			if info, statErr := os.Stat(candidate); statErr == nil && info.Mode().IsRegular() {
+				return candidate, false, nil
+			}
 		}
 	}
 	// FIXME(2.x): refuse mismatched kernel recovery instead of falling back.
@@ -114,6 +113,13 @@ func ResolveKernelWithFallback(kernelDirs []string, kernelVersion, override stri
 		}
 	}
 	return "", false, fmt.Errorf("kernel %q not found in %v", kernelVersion, kernelDirs)
+}
+
+func exactKernelCandidates(kernelVersion string) []string {
+	if kernelVersion == "vmlinux.bin" || strings.HasPrefix(kernelVersion, "vmlinux-") {
+		return []string{kernelVersion}
+	}
+	return []string{"vmlinux-" + kernelVersion, kernelVersion}
 }
 
 func findFallbackKernel(dir string) (string, bool) {

@@ -598,7 +598,7 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	// stays in the template's namespace and the builder reads the files. The
 	// platform endpoint (when configured) wins over the mounted secret's
 	// endpoint, so the build targets the store the node agents pull from.
-	kernelPath := r.resolveBuilderKernelPath(ctx)
+	kernelPath, builderNodeSelector := r.resolveBuilderKernelConfig(ctx)
 	env = append(env, corev1.EnvVar{Name: "FAST_SANDBOX_KERNEL_DIR", Value: kernelPath})
 	volumeMounts, volumes := builderBaseVolumes(kernelPath)
 	volumeMounts = append(volumeMounts, componentLogVolumeMounts()...)
@@ -707,9 +707,9 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		Spec: corev1.PodSpec{
 			RestartPolicy:      corev1.RestartPolicyNever,
 			ServiceAccountName: sandboxTemplateBuilderServiceAccount,
-			// The builder needs /dev/kvm and /dev/net/tun; label the
-			// KVM-capable nodes accordingly.
-			NodeSelector:          map[string]string{sandboxTemplateKVMNodeLabel: "true"},
+			// The builder needs /dev/kvm and /dev/net/tun; merge the selected
+			// Firecracker runtime environment's nodeSelector when configured.
+			NodeSelector:          builderNodeSelector,
 			ActiveDeadlineSeconds: ptr(buildDeadlineSeconds),
 			Containers: []corev1.Container{{
 				Name:            "build",
@@ -758,9 +758,10 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	return nil
 }
 
-func (r *SandboxTemplateReconciler) resolveBuilderKernelPath(ctx context.Context) string {
+func (r *SandboxTemplateReconciler) resolveBuilderKernelConfig(ctx context.Context) (string, map[string]string) {
+	selector := map[string]string{sandboxTemplateKVMNodeLabel: strconv.FormatBool(true)}
 	if r.Client == nil {
-		return sandboxTemplateKernelsHostPath
+		return sandboxTemplateKernelsHostPath, selector
 	}
 	namespace := r.RuntimeEnvironmentNamespace
 	if namespace == "" {
@@ -772,30 +773,35 @@ func (r *SandboxTemplateReconciler) resolveBuilderKernelPath(ctx context.Context
 	}
 	var source corev1.ConfigMap
 	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &source); err != nil {
-		return sandboxTemplateKernelsHostPath
+		return sandboxTemplateKernelsHostPath, selector
 	}
 	raw, found := source.Data[runtimeenv.ConfigMapKey]
 	if !found {
-		return sandboxTemplateKernelsHostPath
+		return sandboxTemplateKernelsHostPath, selector
 	}
 	cfg, err := runtimeenv.Parse([]byte(raw))
 	if err != nil {
 		klog.ErrorS(err, "parse runtime environment ConfigMap for builder kernelPath; using default", "namespace", namespace, "name", name)
-		return sandboxTemplateKernelsHostPath
+		return sandboxTemplateKernelsHostPath, selector
 	}
 	for _, envCfg := range cfg.Environments {
 		binding, ok := envCfg.Runtimes[apiv1alpha2.RuntimeFirecracker]
 		if !ok || binding.Firecracker == nil {
 			continue
 		}
+		for k, v := range envCfg.NodeSelector {
+			if k != sandboxTemplateKVMNodeLabel {
+				selector[k] = v
+			}
+		}
 		if binding.Firecracker.KernelPath != "" {
-			return binding.Firecracker.KernelPath
+			return binding.Firecracker.KernelPath, selector
 		}
 		if binding.Firecracker.VMMDir != "" {
-			return filepath.Join(binding.Firecracker.VMMDir, "kernels")
+			return filepath.Join(binding.Firecracker.VMMDir, "kernels"), selector
 		}
 	}
-	return sandboxTemplateKernelsHostPath
+	return sandboxTemplateKernelsHostPath, selector
 }
 
 func builderBaseVolumes(kernelPath string) ([]corev1.VolumeMount, []corev1.Volume) {
