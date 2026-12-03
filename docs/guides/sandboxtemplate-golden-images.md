@@ -125,6 +125,8 @@ work is driven through execd/SDK). An explicit value fully replaces the
 default. At runtime `CreateSandboxRequest.entrypoint` overrides the template
 value.
 
+For both native and OverlayBD templates, the command starts in the source image's OCI `Config.WorkingDir` (Dockerfile `WORKDIR`). An empty working directory keeps the existing default. A nonempty working directory must be absolute and accessible inside the guest; an inaccessible directory fails startup before the command or readiness checks run. The directory applies only to the template workload command, leaving the init, execd bootstrap, guest control, and readiness commands in their existing directories. The builder does not inherit the source image's `ENTRYPOINT`, `CMD`, or `USER`. Rebuild existing templates to apply this behavior; full snapshots retain the workload's working directory, while RootfsOnly templates apply it on cold boot.
+
 ### `spec.execd`
 
 Optional. The OpenSandbox execd image whose runtime files are injected into
