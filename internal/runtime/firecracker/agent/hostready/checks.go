@@ -3,8 +3,6 @@ package hostready
 import (
 	"context"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	"fast-sandbox/internal/ublkd"
 )
 
 // FsStat is the filesystem summary of one directory.
@@ -129,7 +128,9 @@ func RunChecks(config CheckConfig, probes Probes) Report {
 		if probe == nil {
 			probe = CheckOCI
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		// Allow enough budget for a brief overlaybd-ublkd restart/recovery window
+		// so a rolling restart does not flap the node's FirecrackerReady condition.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := probe(ctx)
 		cancel()
 		if err != nil {
@@ -390,21 +391,12 @@ func CheckOCI(ctx context.Context) error {
 			return fmt.Errorf("OCI tool %s is not executable", name)
 		}
 	}
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
-	}}
-	defer transport.CloseIdleConnections()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ublkd/v1/ping", nil)
-	if err != nil {
-		return err
-	}
-	response, err := (&http.Client{Transport: transport}).Do(request)
-	if err != nil {
+	return checkOCISocket(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
+}
+
+func checkOCISocket(ctx context.Context, socket string) error {
+	if _, err := ublkd.PingSocket(ctx, socket); err != nil {
 		return fmt.Errorf("node ublkd: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("node ublkd ping returned %s", response.Status)
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -89,4 +90,56 @@ func TestReleaseReportsDaemonError(t *testing.T) {
 
 	err := client.Release(context.Background(), 7)
 	require.ErrorContains(t, err, "no such device: 7")
+}
+
+func TestAcquireRetriesDialErrorsAcrossRestart(t *testing.T) {
+	attempts := 0
+	client := acquireClient(t, func(r *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts < 3 {
+			return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+		}
+		var body map[string]string
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		require.Equal(t, "/state/sb/rootfs.config.v1.json", body[ublkdConfigKey])
+		return fenceReply(200, `{"ok":true,"dev_id":9,"dev":"/dev/ublkb9","mode":"exclusive","refcount":1}`), nil
+	})
+	client.dialRetryBudget = time.Second
+
+	devID, dev, err := client.Acquire(context.Background(), "/state/sb/rootfs.config.v1.json")
+	require.NoError(t, err)
+	require.Equal(t, 3, attempts)
+	require.Equal(t, 9, devID)
+	require.Equal(t, "/dev/ublkb9", dev)
+}
+
+func TestAcquireNeverRetriesPostConnectError(t *testing.T) {
+	attempts := 0
+	client := acquireClient(t, func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, errors.New("lost response after write")
+	})
+	client.dialRetryBudget = time.Second
+
+	_, _, err := client.Acquire(context.Background(), "/state/sb/rootfs.config.v1.json")
+	require.ErrorIs(t, err, errAddOutcomeUnknown)
+	require.Equal(t, 1, attempts)
+}
+
+func TestListRetriesDialErrorsAcrossRestart(t *testing.T) {
+	attempts := 0
+	client := acquireClient(t, func(*http.Request) (*http.Response, error) {
+		attempts++
+		if attempts < 2 {
+			return nil, &net.OpError{Op: "dial", Err: errors.New("no such file or directory")}
+		}
+		return fenceReply(200, `{"ok":true,"devices":[{"dev_id":3,"dev":"/dev/ublkb3"}]}`), nil
+	})
+	client.dialRetryBudget = time.Second
+
+	devices, err := client.List(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	require.Len(t, devices, 1)
+	require.Equal(t, 3, devices[0].DevID)
 }

@@ -35,19 +35,21 @@ func (err *ublkdRequestError) Unwrap() error { return err.err }
 // Every transport failure after a connection was established is ambiguous: the
 // daemon may have accepted the request even though no response reached us.
 func (err *ublkdRequestError) definitelyNotSent() bool {
-	var opErr *net.OpError
-	return errors.As(err.err, &opErr) && opErr.Op == "dial"
+	return ublkd.IsDialError(err.err)
 }
 
 // ublkdClient talks to overlaybd-ublkd's HTTP-over-unix-socket control API
 // (ADR-002): POST /v1/add, POST /v1/del, GET /v1/list, GET /v1/ping.
 type ublkdClient struct {
-	httpClient *http.Client
-	socket     string
+	httpClient      *http.Client
+	socket          string
+	dialRetryBudget time.Duration
 }
 
 // newUblkdClient dials the ublkd control socket. add blocks until the device
-// is ready, so the timeout is generous.
+// is ready, so the timeout is generous. Transient Unix-socket dial failures
+// are retried across an overlaybd-ublkd restart window; post-connect transport
+// errors are never retried.
 func newUblkdClient(socket string) *ublkdClient {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -55,8 +57,9 @@ func newUblkdClient(socket string) *ublkdClient {
 		},
 	}
 	return &ublkdClient{
-		httpClient: &http.Client{Transport: transport, Timeout: 5 * time.Minute},
-		socket:     socket,
+		httpClient:      &http.Client{Transport: transport, Timeout: 5 * time.Minute},
+		socket:          socket,
+		dialRetryBudget: ublkd.DefaultDialRetryBudget,
 	}
 }
 
@@ -163,7 +166,13 @@ func (c *ublkdClient) Release(ctx context.Context, devID int) error {
 
 // List enumerates the devices currently served by the daemon.
 func (c *ublkdClient) List(ctx context.Context) ([]ublkdDevice, error) {
-	return ublkd.List(ctx, c.httpClient)
+	var devices []ublkdDevice
+	err := ublkd.RetryDial(ctx, c.dialRetryBudget, func() error {
+		var callErr error
+		devices, callErr = ublkd.List(ctx, c.httpClient)
+		return callErr
+	})
+	return devices, err
 }
 
 func (c *ublkdClient) do(ctx context.Context, method, path string, input, output any) error {
@@ -172,44 +181,59 @@ func (c *ublkdClient) do(ctx context.Context, method, path string, input, output
 }
 
 func (c *ublkdClient) doStatus(ctx context.Context, method, path string, input, output any) (int, error) {
-	var body io.Reader
+	var encoded []byte
 	if input != nil {
-		payload, err := json.Marshal(input)
+		var err error
+		encoded, err = json.Marshal(input)
 		if err != nil {
 			return 0, err
 		}
-		body = bytes.NewReader(payload)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, "http://ublkd"+path, body)
-	if err != nil {
-		return 0, err
-	}
-	if input != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	response, err := c.httpClient.Do(request)
+	var statusCode int
+	var status string
+	var payload []byte
+	var readErr error
+	err := ublkd.RetryDial(ctx, c.dialRetryBudget, func() error {
+		var body io.Reader
+		if encoded != nil {
+			body = bytes.NewReader(encoded)
+		}
+		request, reqErr := http.NewRequestWithContext(ctx, method, "http://ublkd"+path, body)
+		if reqErr != nil {
+			return reqErr
+		}
+		if encoded != nil {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		response, doErr := c.httpClient.Do(request)
+		if doErr != nil {
+			return doErr
+		}
+		defer response.Body.Close()
+		statusCode = response.StatusCode
+		status = response.Status
+		payload, readErr = io.ReadAll(io.LimitReader(response.Body, maxUblkdResponseBytes))
+		return nil
+	})
 	if err != nil {
 		return 0, &ublkdRequestError{err: err}
 	}
-	defer response.Body.Close()
-	limited := io.LimitReader(response.Body, maxUblkdResponseBytes)
-	payload, err := io.ReadAll(limited)
-	if err != nil {
-		return response.StatusCode, fmt.Errorf("read ublkd response: %w", err)
+	if readErr != nil {
+		return statusCode, fmt.Errorf("read ublkd response: %w", readErr)
 	}
 	// The daemon reports failures with a non-2xx status and a JSON body
 	// carrying "error"; decode regardless so callers can surface it.
 	if output != nil && len(payload) > 0 {
 		if err := json.Unmarshal(payload, output); err != nil {
-			return response.StatusCode, fmt.Errorf("decode ublkd response (%s): %w", bytes.TrimSpace(payload), err)
+			return statusCode, fmt.Errorf("decode ublkd response (%s): %w", bytes.TrimSpace(payload), err)
 		}
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	if statusCode < 200 || statusCode >= 300 {
 		if output == nil {
-			return response.StatusCode, fmt.Errorf("ublkd %s %s: %s: %s", method, path, response.Status, bytes.TrimSpace(payload))
+			return statusCode, fmt.Errorf("ublkd %s %s: %s: %s", method, path, status, bytes.TrimSpace(payload))
 		}
 	}
-	return response.StatusCode, nil
+	return statusCode, nil
 }
 
 // FenceAdd disables future Adds of a retained pack config and waits for the
