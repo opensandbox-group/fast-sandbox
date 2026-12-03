@@ -18,17 +18,92 @@ import (
 	"fast-sandbox/internal/firecrackerconfig"
 )
 
-// resolveKernel maps the spec kernel name to the embedded file in the
-// builder image.
+// resolveKernel locates spec.kernel in the shared host kernel directory
+// populated by firecracker-runtime, falling back to the legacy embedded
+// builder path for backward compatibility. Symlinks (e.g. vmlinux.bin ->
+// vmlinux-6.18.36) are resolved so manifest.json records the real version.
 func resolveKernel(name string) (string, error) {
+	return resolveKernelInDirs(name, kernelSearchDirs())
+}
+
+func kernelSearchDirs() []string {
+	primary := strings.TrimSpace(os.Getenv(kernelDirEnv))
+	if primary == "" {
+		primary = defaultKernelDir
+	}
+	dirs := []string{primary}
+	if primary != legacyKernelDir {
+		dirs = append(dirs, legacyKernelDir)
+	}
+	return dirs
+}
+
+func resolveKernelInDirs(name string, dirs []string) (string, error) {
 	if name == "" {
 		return "", errors.New("spec.kernel is required")
 	}
-	path := filepath.Join(kernelDir, filepath.Base(name))
-	if _, err := os.Stat(path); err != nil {
-		return "", fmt.Errorf("kernel %s not embedded in the builder image: %w", path, err)
+	base := filepath.Base(name)
+	if base == "." || base == ".." || base != name || strings.ContainsAny(name, "\x00\\/") {
+		return "", fmt.Errorf("invalid spec.kernel %q", name)
 	}
-	return path, nil
+	candidates := []string{base}
+	if base != "vmlinux.bin" && !strings.HasPrefix(base, "vmlinux-") {
+		candidates = append(candidates, "vmlinux-"+base)
+	}
+	var tried []string
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		// Compatibility: when FAST_SANDBOX_KERNEL_DIR is set to a legacy single
+		// kernel file path (from firecracker.kernelPath), use that file directly.
+		if info, err := os.Stat(dir); err == nil && info.Mode().IsRegular() {
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				return resolved, nil
+			}
+			return dir, nil
+		}
+		for _, candidate := range candidates {
+			path := filepath.Join(dir, candidate)
+			tried = append(tried, path)
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if resolved, err := filepath.EvalSymlinks(path); err == nil {
+				path = resolved
+			}
+			path = resolveHardLinkedVersionedKernel(path, info)
+			if dir == legacyKernelDir && len(dirs) > 1 && dirs[0] != legacyKernelDir {
+				// FIXME(2.x): remove embedded legacyKernelDir fallback once all
+				// nodes distribute kernels via firecracker-runtime.
+				klog.Warningf("kernel %q not found in %s; falling back to legacy embedded path %s (FIXME(2.x): will fail in 2.x)", name, dirs[0], path)
+			}
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("kernel %q not found (checked %s)", name, strings.Join(tried, ", "))
+}
+
+// resolveHardLinkedVersionedKernel recovers a versioned sibling filename
+// (vmlinux-<version>) when vmlinux.bin is a hard link (used in the 1.x
+// embedded fallback so `docker cp` extracts a regular file), allowing
+// manifest.json to record the real kernel version instead of "vmlinux.bin".
+func resolveHardLinkedVersionedKernel(path string, info os.FileInfo) string {
+	if filepath.Base(path) != "vmlinux.bin" || info == nil {
+		return path
+	}
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), "vmlinux-*"))
+	if err != nil || len(matches) == 0 {
+		return path
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	for _, match := range matches {
+		if siblingInfo, statErr := os.Stat(match); statErr == nil && os.SameFile(info, siblingInfo) {
+			return match
+		}
+	}
+	return path
 }
 
 // ensureLoopDevices creates the loop device nodes the rootfs loop mount

@@ -39,6 +39,17 @@ import (
 // bootPollInterval is the VM state polling interval after start/resume.
 const bootPollInterval = 250 * time.Millisecond
 
+func isPathWithinDir(target, dir string) bool {
+	if target == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // Driver starts one Firecracker microVM per Sandbox create request,
 // restored from the golden snapshot set (or an instance checkpoint on
 // resume). The VM runs in the Fastlet Pod; nothing is pre-warmed.
@@ -420,8 +431,10 @@ func (d *Driver) ProbeCapabilities(ctx context.Context) CapabilityReport {
 		{"/dev/net/tun", "TapDeviceUnavailable"},
 		{config.BinaryPath, "RuntimeBinaryUnavailable"},
 	}
-	// The node-side kernel is optional; only a pinned path is probed.
-	if config.KernelPath != "" {
+	// Probe only standalone operator-pinned kernel paths; a managed subdir
+	// under VMMDir (e.g. {vmmDir}/kernels) is optional for Full restores and
+	// checked on rootfs-only cold boots so rolling upgrades do not degrade nodes.
+	if config.KernelPath != "" && !isPathWithinDir(config.KernelPath, config.VMMDir) {
 		checks = append(checks, struct {
 			path   string
 			reason string

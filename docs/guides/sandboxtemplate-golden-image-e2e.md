@@ -31,7 +31,7 @@ from source on first run (docker layer cache keeps rebuilds fast):
 |-----------|------------------|
 | oci2rootfs | built from source (no upstream release), used to materialize the OCI layout into a sparse ext4 rootfs |
 | Firecracker | v1.16.1 |
-| Kernel | `vmlinux.bin` (firecracker quickstart image; `KERNEL_NAME`/`KERNEL_URL` build args, overridable together) |
+| Kernel | `vmlinux.bin` (distributed by `firecracker-runtime` into `/opt/fast-sandbox/firecracker/kernels` via `KERNEL_VERSION`/`KERNEL_URL` build args; standalone E2E mounts a downloaded kernel into that directory) |
 | aws CLI | v2 (official installer — the ubuntu v1 package ignores `AWS_ENDPOINT_URL`); the builder also passes `--endpoint-url` explicitly. Publishing is not exercised by the E2E (`publish` is unset) |
 
 ## Pipeline
