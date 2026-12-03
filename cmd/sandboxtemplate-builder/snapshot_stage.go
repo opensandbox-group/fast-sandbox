@@ -143,13 +143,10 @@ func runSnapshotStage(args []string) error {
 	bootLog := filepath.Join(workdir, "boot.console.log")
 	bootSocket := filepath.Join(workdir, "boot.sock")
 	phaseStarted := time.Now()
-	// random.trust_cpu=on seeds the guest CRNG from RDRAND at boot. The
-	// microVM has no other entropy source (no virtio-rng device, and
-	// Firecracker snapshots preserve the CPUID mask), so without it the CRNG
-	// stays uninitialized and any getrandom()/crypto/rand caller — e.g. execd
-	// generating a session id for POST /command — blocks forever. The golden
-	// snapshot carries the initialized CRNG, so every restored instance is
-	// fixed too.
+	// Trust CPU entropy during the bake boot so getrandom callers can initialize.
+	// BuildBoot also attaches virtio-rng. Neither this boot argument nor an
+	// initialized CRNG in the snapshot guarantees reseeding before restored
+	// applications run; VMGenID notification processing is asynchronous.
 	bootArgs := "console=ttyS0 reboot=k panic=1 pci=off nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
 	bootArgs += " init=" + guestInitPath(spec)
 	bootArgs, err = bakedNetworkBootArgs(bootArgs)
