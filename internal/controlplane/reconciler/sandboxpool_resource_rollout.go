@@ -930,8 +930,11 @@ func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolC
 	if rollout {
 		budget += poolSurgeLimit(s.pool)
 	}
-	if plan.action.kind != poolHold {
-		if early != nil && (plan.action.kind == poolCancelDrain || plan.action.kind == poolAdvanceDrain) {
+	if action := plan.action; action.kind != poolHold {
+		recoveringCurrentTemplate := action.kind == poolCancelDrain && fastletPodTemplateCurrent(action.pod, s.revision) &&
+			action.pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade
+		handlingEarlyRemoval := early != nil && (action.kind == poolCancelDrain || action.kind == poolAdvanceDrain)
+		if recoveringCurrentTemplate || handlingEarlyRemoval {
 			if count := min(capacityPlan.target-capacityPlan.steady, budget); count > 0 {
 				plan.independentCreate = resourcePoolAction{kind: poolCreate, count: count}
 			}

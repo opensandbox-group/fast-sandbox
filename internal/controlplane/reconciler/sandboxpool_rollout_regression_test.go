@@ -199,6 +199,59 @@ func TestRolloutRegressionRetryStillAppliesIndependentCreate(t *testing.T) {
 	require.False(t, poolIsSurge(&created))
 }
 
+func TestRolloutRegressionRollbackCancelDoesNotStarveExpansion(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 0, 2, false)
+	ctx := t.Context()
+	h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 2}
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	pods := h.pods(t)
+	require.Len(t, pods, 1)
+	original := &pods[0]
+	revision := original.Annotations[placement.AnnotationPodTemplateHash]
+	require.NotEmpty(t, revision)
+	original.Status.Phase = corev1.PodRunning
+	original.Status.PodIP = "10.0.0.1"
+	require.NoError(t, h.client.Status().Update(ctx, original))
+	original.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+	original.Annotations[placement.AnnotationDrainID] = "retire-a"
+	original.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonPlannedUpgrade
+	require.NoError(t, h.client.Update(ctx, original))
+	// Recreate the state after rolling back to the original Pod's template.
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	h.pool.Spec.Capacity.PoolMin = 2
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	h.drainer.respond = func(*fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+		return &fastletapi.SetDrainingResponse{Draining: true}
+	}
+
+	for round := range 2 {
+		_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+		require.ErrorContains(t, err, "inconsistent drain state")
+		pods := h.pods(t)
+		require.Len(t, pods, 2, "round %d: the steady Pod is created once despite the failed cancellation", round)
+		for _, pod := range pods {
+			require.Equal(t, revision, pod.Annotations[placement.AnnotationPodTemplateHash])
+			require.False(t, poolIsSurge(&pod))
+		}
+		current := getFastletPod(t, h.client, original.Name)
+		require.True(t, placement.PodDrainRequested(current))
+		require.Equal(t, "retire-a", current.Annotations[placement.AnnotationDrainID])
+		require.Len(t, h.drainer.requests, round+1)
+		require.False(t, h.drainer.requests[round].Draining)
+		require.Equal(t, "retire-a", h.drainer.requests[round].DrainID)
+	}
+
+	h.drainer.respond = nil
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	current := getFastletPod(t, h.client, original.Name)
+	require.False(t, placement.PodDrainRequested(current))
+	require.Empty(t, current.Annotations[placement.AnnotationDrainID])
+	require.Len(t, h.pods(t), 2)
+}
+
 func TestRolloutRegressionRetargetTransfersAdoptionOnce(t *testing.T) {
 	h := newPlannedUpgradeHarness(t, 0, 2, false)
 	ctx := t.Context()
