@@ -324,3 +324,89 @@ func TestRootfsCaptureRecordsFailedStageOnItsOwnSpan(t *testing.T) {
 		})
 	}
 }
+
+func TestRootfsCapturePreFlushRunsOnlineBeforeFreezeAndRecordsSpan(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	ctx, caller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.capture")
+	f := &captureFixture{}
+	tx := f.transaction()
+	tx.PreFlush = func() error { return f.step("pre_flush") }
+	err := tx.run(ctx)
+	caller.End()
+	require.NoError(t, err)
+	require.Equal(t, []string{"verify", "pre_flush", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
+
+	traceID := caller.SpanContext().TraceID()
+	var previousEnd time.Time
+	for _, stage := range []string{"pre_flush", "guest_freeze", "vm_pause", "flush", "cut", "vm_resume", "guest_thaw"} {
+		recorded := spans.Named("fastlet.firecracker.snapshot." + stage)
+		require.Len(t, recorded, 1, "expected one %s span", stage)
+		require.Equal(t, traceID, recorded[0].SpanContext().TraceID())
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID())
+		if !previousEnd.IsZero() {
+			require.False(t, recorded[0].StartTime().Before(previousEnd), "%s must not open before previous stage closed", stage)
+		}
+		previousEnd = recorded[0].EndTime()
+	}
+}
+
+func TestRootfsCapturePreFlushFailureSkipsProtectedWindowAndReleasesLease(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	f := &captureFixture{fail: "pre_flush"}
+	tx := f.transaction()
+	tx.PreFlush = func() error { return f.step("pre_flush") }
+	require.ErrorContains(t, tx.run(t.Context()), "pre-flush rootfs source")
+	require.Equal(t, []string{"verify", "pre_flush", "release"}, f.calls,
+		"pre-flush runs while the VM is still running, so failure must skip freeze/pause/resume/thaw/quarantine")
+	failed := spans.Named("fastlet.firecracker.snapshot.pre_flush")
+	require.Len(t, failed, 1)
+	require.Equal(t, codes.Error, failed[0].Status().Code)
+	require.Empty(t, spans.Named("fastlet.firecracker.snapshot.guest_freeze"))
+	require.Empty(t, spans.Named("fastlet.firecracker.snapshot.vm_pause"))
+}
+
+func TestRootfsCapturePreFlushCancellationSkipsFreezeAndPause(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	f := &captureFixture{}
+	tx := f.transaction()
+	tx.PreFlush = func() error {
+		cancel()
+		return f.step("pre_flush")
+	}
+	require.ErrorIs(t, tx.run(ctx), context.Canceled)
+	require.Equal(t, []string{"verify", "pre_flush", "release"}, f.calls)
+}
+
+func TestRootfsCapturePreFlushDoesNotConsumeGuestFreezeLease(t *testing.T) {
+	f := &captureFixture{}
+	tx := f.transaction()
+	tx.Request.LeaseMillis = 30
+	tx.PreFlush = func() error {
+		time.Sleep(45 * time.Millisecond)
+		return f.step("pre_flush")
+	}
+	require.NoError(t, tx.run(t.Context()))
+	require.Equal(t, []string{"verify", "pre_flush", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
+}
+
+type slowFreezingProgress struct {
+	delay time.Duration
+}
+
+func (s slowFreezingProgress) Record(phase capturePhase) error {
+	if phase == captureFreezing {
+		time.Sleep(s.delay)
+	}
+	return nil
+}
+
+func (s slowFreezingProgress) Quarantine(error) error { return nil }
+
+func TestRootfsCaptureFreezingJournalPersistDoesNotConsumeGuestFreezeLease(t *testing.T) {
+	f := &captureFixture{}
+	tx := f.transaction()
+	tx.Progress = slowFreezingProgress{delay: 45 * time.Millisecond}
+	tx.Request.LeaseMillis = 30
+	require.NoError(t, tx.run(t.Context()))
+	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
+}

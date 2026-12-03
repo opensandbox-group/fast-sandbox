@@ -4,19 +4,169 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
 
+const (
+	preFlushBlockChunkBytes int64 = 16 << 20
+	preFlushFileChunkBytes  int64 = 32 << 20
+)
+
 // captureRootfsUpper connects the transaction to the actual block-device flush and existing upper capture function.
 // The lease must resolve and verify the device and path, rather than accepting them directly from requests, and remain valid until return.
 // Staging must be private to this operation. Only a nil return permits subsequent packing and publication.
-func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, ociRoot, sandboxID, staging string) error {
+func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
 	tx.Flush = func() error { return flushCapturedBlock(device) }
-	tx.Cut = func(ctx context.Context) error { return captureOCIUpper(ctx, ociRoot, sandboxID, staging) }
+	tx.Cut = func(ctx context.Context) error { return captureOCIUpper(ctx, ociRoot, sandboxID, staging, policy) }
 	return tx.run(ctx)
+}
+
+func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, ociRoot, sandboxID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, finishPreFlush := startStage(ctx, "snapshot.pre_flush")
+	var err error
+	if native {
+		if _, _, err = captureNativeIdentity(device); err == nil {
+			err = preFlushRegularFile(device)
+		}
+	} else {
+		err = preFlushOCIBlockAndUpper(device, ociRoot, sandboxID)
+	}
+	finishPreFlush(err)
+	if err != nil {
+		return fmt.Errorf("pre-flush rootfs source: %w", err)
+	}
+	return ctx.Err()
+}
+
+// preFlushOCIBlockAndUpper drains dirty pages in two online stages while the
+// source VM stays running:
+//  1. Chunked sync_file_range on the /dev/ublkb* block device (16 MiB per step)
+//     pushes host block-device page-cache dirties through overlaybd-ublkd into
+//     the backing XFS upper files without submitting a monolithic 4+ GiB
+//     UBLK_IO_OP_FLUSH barrier that would starve Firecracker's single Sync VMM
+//     event loop (shared by virtio-blk and virtio-net).
+//  2. Chunked sync_file_range on the backing host XFS upper files
+//     (writable_data, writable_index) flushes those pages down to storage
+//     before VM.Pause, leaving the authoritative unix.Fsync(device) inside
+//     VM.Pause to commit only the small post-pre-flush delta and metadata.
+func preFlushOCIBlockAndUpper(device *os.File, ociRoot, sandboxID string) error {
+	if err := preFlushBlockDevice(device); err != nil {
+		return err
+	}
+	return preFlushOCIUpper(ociRoot, sandboxID)
+}
+
+func preFlushBlockDevice(device *os.File) error {
+	if device == nil {
+		return fmt.Errorf("capture pre-flush requires an open block device")
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(device.Fd()), &stat); err != nil {
+		return fmt.Errorf("stat capture device for pre-flush: %w", err)
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFBLK {
+		return fmt.Errorf("capture pre-flush requires a block device")
+	}
+	size, err := device.Seek(0, io.SeekEnd)
+	if err != nil {
+		return fmt.Errorf("size capture device for pre-flush: %w", err)
+	}
+	if size <= 0 {
+		return nil
+	}
+	return syncFileRangeWindowed(int(device.Fd()), size, preFlushBlockChunkBytes, false)
+}
+
+func preFlushOCIUpper(ociRoot, sandboxID string) error {
+	paths, err := resolveOCIUpperPaths(ociRoot, sandboxID)
+	if err != nil {
+		return fmt.Errorf("resolve oci upper for pre-flush: %w", err)
+	}
+	for _, path := range []string{paths.data, paths.index} {
+		if err := preFlushFilePath(path); err != nil {
+			return fmt.Errorf("pre-flush %s: %w", filepath.Base(path), err)
+		}
+	}
+	return nil
+}
+
+func preFlushFilePath(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return preFlushRegularFile(file)
+}
+
+func preFlushRegularFile(file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("pre-flush requires a regular file")
+	}
+	size := info.Size()
+	if size <= 0 {
+		return nil
+	}
+	if err := syncFileRangeWindowed(int(file.Fd()), size, preFlushFileChunkBytes, true); err != nil {
+		return err
+	}
+	// Commit XFS extent/log metadata for the flushed upper inside
+	// snapshot.pre_flush so the subsequent journal persistence fsync on the
+	// same filesystem does not stall before Guest.FreezeAndWait.
+	return unix.Fdatasync(int(file.Fd()))
+}
+
+// syncFileRangeWindowed drains [0, size) in bounded chunks via sync_file_range.
+// When pipeline is false (block device), each chunk completes before starting
+// the next so in-flight ublk writeback stays bounded to one chunk; when true
+// (backing XFS file), one chunk is queued ahead to keep NVMe busy.
+func syncFileRangeWindowed(fd int, size, chunkBytes int64, pipeline bool) error {
+	const waitFlags = unix.SYNC_FILE_RANGE_WAIT_BEFORE | unix.SYNC_FILE_RANGE_WRITE | unix.SYNC_FILE_RANGE_WAIT_AFTER
+	var prevOffset, prevLen int64
+	for offset := int64(0); offset < size; offset += chunkBytes {
+		length := chunkBytes
+		if remaining := size - offset; remaining < length {
+			length = remaining
+		}
+		if !pipeline {
+			if err := unix.SyncFileRange(fd, offset, length, waitFlags); err != nil {
+				if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+					return nil
+				}
+				return err
+			}
+			continue
+		}
+		if err := unix.SyncFileRange(fd, offset, length, unix.SYNC_FILE_RANGE_WRITE); err != nil {
+			if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+				return nil
+			}
+			return err
+		}
+		if prevLen > 0 {
+			if err := unix.SyncFileRange(fd, prevOffset, prevLen, waitFlags); err != nil {
+				return err
+			}
+		}
+		prevOffset, prevLen = offset, length
+	}
+	if pipeline && prevLen > 0 {
+		if err := unix.SyncFileRange(fd, prevOffset, prevLen, waitFlags); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // flushCapturedBlock flushes an open block device; it does not drain the VMM.

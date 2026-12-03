@@ -52,11 +52,16 @@ type rootfsCaptureGuest interface {
 // The context Cut receives carries only the stage span, never the request's
 // cancellation, so the protected window cannot observe a canceled request.
 type rootfsCapture struct {
-	Progress        captureProgress
-	Lease           rootfsCaptureLease
-	VM              rootfsCaptureVM
-	Guest           rootfsCaptureGuest
-	Request         guestcontrol.Request
+	Progress captureProgress
+	Lease    rootfsCaptureLease
+	VM       rootfsCaptureVM
+	Guest    rootfsCaptureGuest
+	Request  guestcontrol.Request
+	// PreFlush optionally flushes dirty host pages online while the VM is still
+	// running (after Lease.Verify and before Guest.FreezeAndWait / VM.Pause),
+	// shifting multi-GiB writeback out of the paused downtime window and out of
+	// the guest freeze lease.
+	PreFlush        func() error
 	Flush           func() error
 	Cut             func(context.Context) error
 	RecoveryTimeout time.Duration
@@ -93,11 +98,16 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	// Use the host monotonic time before sending as a conservative lease boundary to avoid acknowledging Pause after freeze expires.
-	freezeDeadline := time.Now().Add(time.Duration(t.Request.LeaseMillis) * time.Millisecond)
+	if err = t.runPreFlush(ctx); err != nil {
+		return err
+	}
 	if err = t.record(captureFreezing); err != nil {
 		return err
 	}
+	// Use the host monotonic time right before sending FreezeAndWait as a
+	// conservative lease boundary so journal persistence never consumes the
+	// guest's freeze lease.
+	freezeDeadline := time.Now().Add(time.Duration(t.Request.LeaseMillis) * time.Millisecond)
 	freezeAttempted = true
 	freezeCtx, finishFreeze := startStage(ctx, "snapshot.guest_freeze")
 	response, freezeErr := t.Guest.FreezeAndWait(freezeCtx, t.Request)
@@ -159,6 +169,22 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	finishCut(err)
 	if err != nil {
 		return fmt.Errorf("capture rootfs upper: %w", err)
+	}
+	return ctx.Err()
+}
+
+// runPreFlush flushes accumulated dirty pages while the source VM is still
+// running (before the guest freeze lease starts or vCPUs pause), leaving the
+// final Flush inside VM.Pause to write only the incremental delta.
+func (t rootfsCapture) runPreFlush(ctx context.Context) error {
+	if t.PreFlush == nil {
+		return nil
+	}
+	_, finishPreFlush := startStage(context.WithoutCancel(ctx), "snapshot.pre_flush")
+	err := t.PreFlush()
+	finishPreFlush(err)
+	if err != nil {
+		return fmt.Errorf("pre-flush rootfs source: %w", err)
 	}
 	return ctx.Err()
 }
