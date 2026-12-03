@@ -220,6 +220,14 @@ credentials) see the sections below.
   the manifest hashing with the dump window (per-file SHA256 currently
   serializes ~15.5 s before the upload starts).
 
+## RootfsOnly capture latency
+
+RootfsOnly performs one synchronous online preflush after verifying source identity under the lifecycle lock, before guest filesystem freeze and VM Pause. OCI sources flush the held ublk device; native sources sync the held disk image. This moves accumulated host writeback ahead of the protected window. The freeze lease starts afterward, and a preflush error or cancellation prevents freeze and Pause. Cancellation waits for an in-flight fsync to return before releasing the source lifecycle fence.
+
+Guest freeze and VM Pause still precede a final flush and the upper cut. The preflush does not synchronize application buffers or establish a consistent snapshot: writes may continue during it, and the final flush remains mandatory. Sustained writes and storage bandwidth can still make the protected window long. Measure online preflush, guest freeze-to-thaw, vCPU Pause-to-Resume, and total snapshot latency separately; there is no fixed downtime or speedup guarantee. OCI upper capture retains its sparse-copy fallback when reflink fails.
+
+The capture journal records `preflushing` before online I/O. Prepared and preflushing records keep runtime access available because neither phase has attempted freeze or Pause; they still fence deletion, replacement, and overlapping capture. From the freezing phase onward, incomplete capture records suspend access until recovery is confirmed. Interrupted captures use the existing identity-checked recovery path and never publish incomplete staging. Before downgrading to a build that does not recognize this phase, finish or reconcile pending captures with the current build; an older build rejects an interrupted `preflushing` record and keeps the source fenced.
+
 ## RootfsOnly runtime recovery
 
 A failed RootfsOnly source recovery temporarily suspends its Proxy route without deleting the route generation. Fastlet resumes access only after runtime recovery and Infra checks succeed. The Proxy control API uses `POST /v1/routes/{sandboxUID}/availability?routeGeneration=...` with `{ "revision": <snapshot revision>, "suspended": true|false }`; stale revisions are rejected, and ordinary route publication cannot clear suspension. Permanent deletion still creates an irreversible generation tombstone. Deploy matching Fastlet and Fastlet Proxy builds when enabling this recovery path; an older Proxy does not implement the availability endpoint.

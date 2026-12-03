@@ -58,7 +58,7 @@ func TestSandboxLifecycleLockRejectsSymlink(t *testing.T) {
 }
 
 func TestSandboxMutationFencedByCaptureIntent(t *testing.T) {
-	for _, phase := range []capturePhase{capturePrepared, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering, captureQuarantined, captureRecovered} {
+	for _, phase := range []capturePhase{capturePrepared, capturePreflushing, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering, captureQuarantined, captureRecovered} {
 		t.Run(string(phase), func(t *testing.T) {
 			root := t.TempDir()
 			dir := filepath.Join(root, sandboxStateDir, "sandbox")
@@ -134,4 +134,43 @@ func TestRootfsRecoveryRequiredOverridesLiveAPI(t *testing.T) {
 			require.Empty(t, fixture.killCalls)
 		})
 	}
+}
+
+func TestRootfsOnlineCapturePreservesAccessButFencesMutation(t *testing.T) {
+	fixture := newDriverFixture(t)
+	require.NoError(t, fixture.driver.Initialize(t.Context(), ""))
+	id := fixture.sandboxSpec.Identity.SandboxUID
+	directory, err := ensureSandboxDir(fixture.stateRoot, id)
+	require.NoError(t, err)
+	require.NoError(t, saveState(directory, &SandboxState{Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: fixture.server.socket}))
+	_, err = fixture.manager.Acquire(t.Context(), fixture.driver.networkOwner(&fixture.sandboxSpec))
+	require.NoError(t, err)
+	f := &captureFixture{}
+	journal, err := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &fixture.sandboxSpec.Identity, Incarnation: "boot", Device: "/dev/test", Staging: "/tmp/cut", Request: f.transaction().Request})
+	require.NoError(t, err)
+	for _, phase := range []capturePhase{capturePrepared, capturePreflushing, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering, captureQuarantined} {
+		t.Run(string(phase), func(t *testing.T) {
+			journal.record.Phase = phase
+			require.NoError(t, journal.persist())
+			observed, err := fixture.driver.InspectSandbox(t.Context(), id)
+			require.NoError(t, err)
+			_, accessErr := fixture.driver.GetAccessDescriptor(id)
+			online := phase == capturePrepared || phase == capturePreflushing
+			require.Equal(t, !online, observed.RecoveryRequired)
+			if online {
+				require.NoError(t, accessErr)
+			} else {
+				require.ErrorContains(t, accessErr, "capture fence")
+			}
+			unlock, err := lockSandboxMutation(t.Context(), fixture.stateRoot, id)
+			require.ErrorContains(t, err, "capture fence")
+			require.Nil(t, unlock)
+		})
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(journal.directory, "capture.json"), []byte("invalid"), 0600))
+	observed, err := fixture.driver.InspectSandbox(t.Context(), id)
+	require.NoError(t, err)
+	require.True(t, observed.RecoveryRequired)
+	_, err = fixture.driver.GetAccessDescriptor(id)
+	require.ErrorContains(t, err, "capture fence")
 }

@@ -29,7 +29,7 @@ func (f *recoveryFixture) VMState(context.Context) (string, error) {
 	return f.state, nil
 }
 func TestCaptureRestartRecovery(t *testing.T) {
-	for _, phase := range []capturePhase{capturePrepared, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering} {
+	for _, phase := range []capturePhase{capturePrepared, capturePreflushing, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering} {
 		for _, scenario := range []string{"running", "paused", "identity-mismatch", "resume-error", "thaw-error"} {
 			t.Run(string(phase)+"/"+scenario, func(t *testing.T) {
 				f := &recoveryFixture{captureFixture: &captureFixture{}, state: "Running"}

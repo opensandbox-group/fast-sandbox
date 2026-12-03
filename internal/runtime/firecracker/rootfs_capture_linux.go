@@ -20,7 +20,8 @@ func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, 
 }
 
 // flushCapturedBlock flushes an open block device; it does not drain the VMM.
-// Callers must first freeze the Guest, pause vCPUs, and verify that neither the VMM nor the backend can submit writes beyond this boundary.
+// Online callers may use it to reduce dirty host data, without establishing a capture boundary.
+// For the final capture barrier, callers must first freeze the Guest, pause vCPUs, and verify that neither the VMM nor the backend can submit writes beyond this boundary.
 // Sync and Async both rely on a verified Guest filesystem completion boundary; this function neither submits nor consumes VMM queue entries.
 // The descriptor must identify the source VM lease's device and remain open throughout capture.
 //

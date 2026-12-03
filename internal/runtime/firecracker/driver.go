@@ -1065,7 +1065,7 @@ func (d *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*Sandbox
 		}
 		return nil, err
 	}
-	if fenceErr := checkSandboxCaptureFence(stateRoot, sandboxID); fenceErr != nil {
+	if fenceErr := checkSandboxCaptureAccess(stateRoot, sandboxID); fenceErr != nil {
 		metadata := existingMetadata(state)
 		metadata.RecoveryRequired = true
 		metadata.Phase = "RecoveryRequired"
@@ -1567,7 +1567,7 @@ func (d *Driver) bootTimeoutOrDefault() int32 {
 
 // GetAccessDescriptor returns the pod-side DirectIP descriptor of the Sandbox.
 func (d *Driver) GetAccessDescriptor(sandboxID string) (dataplane.AccessDescriptor, error) {
-	if err := checkSandboxCaptureFence(d.config.StateRoot, sandboxID); err != nil {
+	if err := checkSandboxCaptureAccess(d.config.StateRoot, sandboxID); err != nil {
 		return dataplane.AccessDescriptor{}, err
 	}
 	directory, err := sandboxDir(d.config.StateRoot, sandboxID)

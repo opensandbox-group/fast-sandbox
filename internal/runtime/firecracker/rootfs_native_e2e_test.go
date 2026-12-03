@@ -373,6 +373,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			journal, err := prepareRootfsJournal(directory, record)
 			require.NoError(t, err)
 			require.NoError(t, prepareCaptureStaging(record.Staging, identity))
+			require.NoError(t, journal.Record(capturePreflushing))
 			require.NoError(t, journal.Record(captureFreezing))
 			_, err = guest.FreezeAndWait(ctx, record.Request)
 			require.NoError(t, err)

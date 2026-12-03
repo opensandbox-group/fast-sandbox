@@ -16,6 +16,7 @@ type capturePhase string
 
 const (
 	capturePrepared    capturePhase = "prepared"
+	capturePreflushing capturePhase = "preflushing"
 	captureFreezing    capturePhase = "freezing"
 	capturePausing     capturePhase = "pausing"
 	captureFlushing    capturePhase = "flushing"
@@ -122,7 +123,7 @@ func loadCaptureJournal(directory string) (*captureJournal, error) {
 		return nil, errors.New("invalid capture recovery record")
 	}
 	switch r.Phase {
-	case capturePrepared, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering, captureRecovered, captureAborted, captureQuarantined:
+	case capturePrepared, capturePreflushing, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering, captureRecovered, captureAborted, captureQuarantined:
 	default:
 		return nil, errors.New("unknown capture recovery phase")
 	}
@@ -152,7 +153,7 @@ func (j *captureJournal) Record(next capturePhase) error {
 	defer j.mu.Unlock()
 	current := j.record.Phase
 	valid := next == captureRecovering && current != captureRecovered && current != captureQuarantined && current != captureAborted ||
-		current == capturePrepared && next == captureFreezing || current == captureFreezing && next == capturePausing ||
+		current == capturePrepared && next == capturePreflushing || current == capturePreflushing && next == captureFreezing || current == captureFreezing && next == capturePausing ||
 		current == capturePausing && next == captureFlushing || current == captureFlushing && next == captureCutting ||
 		current == captureRecovering && next == captureRecovered ||
 		next == captureAborted && current != captureRecovered && current != captureAborted

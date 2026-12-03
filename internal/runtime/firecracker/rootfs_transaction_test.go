@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -65,9 +66,14 @@ func (f *captureFixture) ThawAndWait(ctx context.Context, request guestcontrol.R
 }
 func (f *captureFixture) transaction() rootfsCapture {
 	f.boundary = rootfsCaptureBoundary{IOEngine: "Sync", Filesystem: "ext4", FilesystemExclusive: true}
+	flushes := 0
 	return rootfsCapture{
 		Lease: f, VM: f, Guest: f, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: "epoch", Generation: 1, OperationID: "capture", LeaseMillis: 60000}, RecoveryTimeout: time.Second,
 		Flush: func() error {
+			flushes++
+			if flushes == 1 {
+				return f.step("preflush")
+			}
 			if f.cancel != nil {
 				f.cancel()
 			}
@@ -81,15 +87,16 @@ func TestRootfsCaptureRecovery(t *testing.T) {
 		fail string
 		want []string
 	}{
-		{"", []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}},
+		{"", []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}},
 		{"verify", []string{"verify", "release"}},
-		{"freeze", []string{"verify", "freeze", "thaw", "release"}},
-		{"pause", []string{"verify", "freeze", "pause", "resume", "thaw", "quarantine"}},
-		{"flush", []string{"verify", "freeze", "pause", "flush", "resume", "thaw", "release"}},
-		{"cut", []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}},
-		{"resume", []string{"verify", "freeze", "pause", "flush", "cut", "resume", "quarantine"}},
-		{"thaw", []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "quarantine"}},
-		{"release", []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release", "quarantine"}},
+		{"preflush", []string{"verify", "preflush", "release"}},
+		{"freeze", []string{"verify", "preflush", "freeze", "thaw", "release"}},
+		{"pause", []string{"verify", "preflush", "freeze", "pause", "resume", "thaw", "quarantine"}},
+		{"flush", []string{"verify", "preflush", "freeze", "pause", "flush", "resume", "thaw", "release"}},
+		{"cut", []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}},
+		{"resume", []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "quarantine"}},
+		{"thaw", []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "thaw", "quarantine"}},
+		{"release", []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "thaw", "release", "quarantine"}},
 	} {
 		t.Run("failure_"+tc.fail, func(t *testing.T) {
 			f := &captureFixture{fail: tc.fail}
@@ -109,7 +116,15 @@ func TestRootfsCaptureCanceledFlushWaitsBeforeRecovery(t *testing.T) {
 	f := &captureFixture{}
 	tx := f.transaction()
 	entered, finish := make(chan struct{}), make(chan struct{})
-	tx.Flush = func() error { close(entered); <-finish; return f.step("flush") }
+	flush := tx.Flush
+	tx.Flush = func() error {
+		if len(f.calls) == 1 {
+			return flush()
+		}
+		close(entered)
+		<-finish
+		return flush()
+	}
 	done := make(chan error, 1)
 	go func() { done <- tx.run(ctx) }()
 	<-entered
@@ -122,7 +137,7 @@ func TestRootfsCaptureCanceledFlushWaitsBeforeRecovery(t *testing.T) {
 	close(finish)
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.True(t, f.recovered)
-	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "resume", "thaw", "release"}, f.calls)
+	require.Equal(t, []string{"verify", "preflush", "freeze", "pause", "flush", "resume", "thaw", "release"}, f.calls)
 }
 
 func captureResponse(r guestcontrol.Request, state guestcontrol.State) guestcontrol.Response {
@@ -170,9 +185,9 @@ func TestRootfsCaptureRejectsUnconfirmedGuestState(t *testing.T) {
 			err := f.transaction().run(t.Context())
 			require.Error(t, err)
 			if name == "epoch" || name == "generation" || name == "protocol" {
-				require.Equal(t, []string{"verify", "freeze", "thaw", "quarantine"}, f.calls)
+				require.Equal(t, []string{"verify", "preflush", "freeze", "thaw", "quarantine"}, f.calls)
 			} else {
-				require.Equal(t, []string{"verify", "freeze", "thaw", "release"}, f.calls)
+				require.Equal(t, []string{"verify", "preflush", "freeze", "thaw", "release"}, f.calls)
 			}
 		})
 		t.Run("thaw/"+name, func(t *testing.T) {
@@ -225,7 +240,7 @@ func TestRootfsCaptureCanceledCutWaitsBeforeRecovery(t *testing.T) {
 	}
 	close(finish)
 	require.ErrorIs(t, <-done, context.Canceled)
-	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
+	require.Equal(t, []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
 	require.True(t, f.recovered)
 	require.NoError(t, cutCtxErr, "the cut context carries the stage span only; a canceled request must not reach the protected window")
 }
@@ -235,7 +250,7 @@ func TestRootfsCaptureFreezeDeadlineRejectsLateAcquisition(t *testing.T) {
 	tx := f.transaction()
 	tx.Request.LeaseMillis = 1
 	require.ErrorContains(t, tx.run(t.Context()), "expired before pause")
-	require.Equal(t, []string{"verify", "freeze", "thaw", "release"}, f.calls)
+	require.Equal(t, []string{"verify", "preflush", "freeze", "thaw", "release"}, f.calls)
 }
 
 func TestRootfsCapturePanicRecoversSourceButRetainsFence(t *testing.T) {
@@ -243,7 +258,7 @@ func TestRootfsCapturePanicRecoversSourceButRetainsFence(t *testing.T) {
 	tx := f.transaction()
 	tx.Cut = func(context.Context) error { f.step("cut"); panic("unexpected copy failure") }
 	require.PanicsWithValue(t, "unexpected copy failure", func() { _ = tx.run(t.Context()) })
-	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "quarantine"}, f.calls)
+	require.Equal(t, []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "thaw", "quarantine"}, f.calls)
 }
 
 func TestRootfsCaptureCanceledQualificationDoesNotFreeze(t *testing.T) {
@@ -288,7 +303,7 @@ func TestRootfsCaptureRecordsTransactionSpans(t *testing.T) {
 	// window attributes its stall to the device fsync or to the upper copy.
 	traceID := caller.SpanContext().TraceID()
 	var previousEnd time.Time
-	for _, stage := range []string{"guest_freeze", "vm_pause", "flush", "cut", "vm_resume", "guest_thaw"} {
+	for _, stage := range []string{"preflush", "guest_freeze", "vm_pause", "flush", "cut", "vm_resume", "guest_thaw"} {
 		name := "fastlet.firecracker.snapshot." + stage
 		recorded := spans.Named(name)
 		require.Len(t, recorded, 1, "expected one %s span", name)
@@ -305,7 +320,7 @@ func TestRootfsCaptureRecordsTransactionSpans(t *testing.T) {
 }
 
 func TestRootfsCaptureRecordsFailedStageOnItsOwnSpan(t *testing.T) {
-	for _, tc := range []struct{ step, span string }{{"pause", "vm_pause"}, {"flush", "flush"}, {"cut", "cut"}, {"resume", "vm_resume"}} {
+	for _, tc := range []struct{ step, span string }{{"preflush", "preflush"}, {"pause", "vm_pause"}, {"flush", "flush"}, {"cut", "cut"}, {"resume", "vm_resume"}} {
 		t.Run(tc.step, func(t *testing.T) {
 			spans := observabilitytest.Install(t)
 			f := &captureFixture{fail: tc.step}
@@ -313,7 +328,7 @@ func TestRootfsCaptureRecordsFailedStageOnItsOwnSpan(t *testing.T) {
 			failed := spans.Named("fastlet.firecracker.snapshot." + tc.span)
 			require.Len(t, failed, 1)
 			require.Equal(t, codes.Error, failed[0].Status().Code)
-			for _, sibling := range []string{"guest_freeze", "vm_pause", "flush", "cut", "vm_resume", "guest_thaw"} {
+			for _, sibling := range []string{"preflush", "guest_freeze", "vm_pause", "flush", "cut", "vm_resume", "guest_thaw"} {
 				if sibling == tc.span {
 					continue
 				}
@@ -323,4 +338,53 @@ func TestRootfsCaptureRecordsFailedStageOnItsOwnSpan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRootfsCaptureCanceledPreflushWaitsBeforeRelease(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &captureFixture{}
+	tx := f.transaction()
+	entered, finish := make(chan struct{}), make(chan struct{})
+	tx.Flush = func() error {
+		close(entered)
+		<-finish
+		return f.step("preflush")
+	}
+	done := make(chan error, 1)
+	go func() { done <- tx.run(ctx) }()
+	<-entered
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("returned and released the source while preflush was still running")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(finish)
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Equal(t, []string{"verify", "preflush", "release"}, f.calls)
+}
+
+func TestRootfsCapturePreflushDoesNotConsumeFreezeLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &captureFixture{}
+		tx := f.transaction()
+		flush := tx.Flush
+		tx.Flush = func() error {
+			if len(f.calls) == 1 {
+				time.Sleep(time.Duration(tx.Request.LeaseMillis+1) * time.Millisecond)
+			}
+			return flush()
+		}
+		require.NoError(t, tx.run(t.Context()))
+		require.Equal(t, []string{"verify", "preflush", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
+	})
+}
+
+func TestRootfsCapturePreflushPanicRetainsFenceWithoutFreezing(t *testing.T) {
+	f := &captureFixture{}
+	tx := f.transaction()
+	tx.Flush = func() error { _ = f.step("preflush"); panic("unexpected flush failure") }
+	require.PanicsWithValue(t, "unexpected flush failure", func() { _ = tx.run(t.Context()) })
+	require.Equal(t, []string{"verify", "preflush", "quarantine"}, f.calls)
 }

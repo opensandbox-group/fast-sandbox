@@ -242,6 +242,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 			journal, e := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &identity, Incarnation: incarnation, Device: filepath.Join(filepath.Dir(state.APIAddress), "rootfs.dev"), Staging: snapshotStagingPath(driver.config.StateRoot, pod, request.OperationID, true), Request: request})
 			release()
 			require.NoError(t, e)
+			require.NoError(t, journal.Record(capturePreflushing))
 			require.NoError(t, journal.Record(captureFreezing))
 			_, e = guest.FreezeAndWait(ctx, request)
 			require.NoError(t, e)

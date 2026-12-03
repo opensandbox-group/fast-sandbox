@@ -47,6 +47,7 @@ type rootfsCaptureGuest interface {
 }
 
 // rootfsCapture handles only capture transactions with an exclusive lease; it does not publish artifacts.
+// Flush must support online writes as well as the frozen boundary.
 // Flush/Cut must return synchronously; context cancellation must not leave background writes or copies running.
 // Cut must fix all upper files within the protected window; failed artifacts must never be published.
 // The context Cut receives carries only the stage span, never the request's
@@ -89,6 +90,21 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	}
 	if err = boundary.validate(); err != nil {
 		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = t.record(capturePreflushing); err != nil {
+		return err
+	}
+	// Move accumulated host writeback ahead of downtime while the lifecycle
+	// lease pins the source. Online writes can race this flush, so it cannot
+	// replace the final flush under the frozen/paused boundary below.
+	_, finishPreflush := startStage(context.WithoutCancel(ctx), "snapshot.preflush")
+	err = t.Flush()
+	finishPreflush(err)
+	if err != nil {
+		return fmt.Errorf("preflush rootfs source: %w", err)
 	}
 	if err = ctx.Err(); err != nil {
 		return err
@@ -139,8 +155,8 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 		return err
 	}
 	// The source stays frozen across Pause, Flush, and Cut, and that whole
-	// window scales with dirty upper bytes: each step gets its own stage so a
-	// long capture attributes its stall to the device fsync or the upper copy
+	// window scales with remaining dirty upper bytes. Separate stages attribute
+	// a long capture to the device fsync or the upper copy
 	// rather than to an uninstrumented gap between freeze and thaw.
 	_, finishFlush := startStage(context.WithoutCancel(ctx), "snapshot.flush")
 	err = t.Flush()

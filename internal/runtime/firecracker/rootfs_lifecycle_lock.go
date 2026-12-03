@@ -73,6 +73,17 @@ func lockSandboxMutation(ctx context.Context, stateRoot, id string) (func(), err
 }
 
 func checkSandboxCaptureFence(stateRoot, id string) error {
+	return checkSandboxCaptureState(stateRoot, id, false)
+}
+
+// Prepared and preflushing have not attempted any Guest/VM state changes.
+// Keep access available during online writeback; the mutation fence still
+// applies, including after restart, until capture completes or is reconciled.
+func checkSandboxCaptureAccess(stateRoot, id string) error {
+	return checkSandboxCaptureState(stateRoot, id, true)
+}
+
+func checkSandboxCaptureState(stateRoot, id string, allowOnline bool) error {
 	directory := filepath.Join(stateRoot, sandboxStateDir, id, "rootfs-capture")
 	if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -80,8 +91,12 @@ func checkSandboxCaptureFence(stateRoot, id string) error {
 		return err
 	}
 	journal, err := loadCaptureJournal(directory)
-	if err == nil && journal.record.Phase != captureRecovered && journal.record.Phase != captureAborted {
-		err = fmt.Errorf("rootfs capture requires reconciliation (%s)", journal.record.Phase)
+	if err == nil {
+		phase := journal.record.Phase
+		online := allowOnline && (phase == capturePrepared || phase == capturePreflushing)
+		if !online && phase != captureRecovered && phase != captureAborted {
+			err = fmt.Errorf("rootfs capture requires reconciliation (%s)", phase)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("sandbox %s capture fence: %w", id, err)

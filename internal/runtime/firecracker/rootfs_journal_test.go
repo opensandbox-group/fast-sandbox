@@ -18,10 +18,16 @@ func TestCaptureJournalPersistsBeforeEffects(t *testing.T) {
 	j, err := newCaptureJournal(dir, captureRecord{Incarnation: "boot-1", Device: "/dev/ublkb0", Staging: "/tmp/cut", Request: tx.Request})
 	require.NoError(t, err)
 	tx.Progress = j
+	flushes := 0
 	tx.Flush = func() error {
+		flushes++
 		recovered, e := loadCaptureJournal(dir)
 		require.NoError(t, e)
-		require.Equal(t, captureFlushing, recovered.record.Phase)
+		if flushes == 1 {
+			require.Equal(t, capturePreflushing, recovered.record.Phase)
+		} else {
+			require.Equal(t, captureFlushing, recovered.record.Phase)
+		}
 		return nil
 	}
 	tx.Cut = func(context.Context) error {
@@ -57,6 +63,7 @@ func TestCaptureJournalQuarantineSurvivesReload(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "capture")
 	j, err := newCaptureJournal(dir, captureRecord{Incarnation: "boot-1", Device: "/dev/ublkb0", Staging: "/tmp/cut", Request: tx.Request})
 	require.NoError(t, err)
+	require.NoError(t, j.Record(capturePreflushing))
 	require.NoError(t, j.Record(captureFreezing))
 	require.NoError(t, j.Quarantine(errors.New("guest epoch changed")))
 	recovered, err := loadCaptureJournal(dir)
@@ -134,4 +141,18 @@ func TestNativeCaptureJournalVersionAndIdentity(t *testing.T) {
 		_, err = loadCaptureJournal(path)
 		require.Error(t, err)
 	}
+}
+
+func TestCapturePreflushFailurePersistsRecovery(t *testing.T) {
+	f := &captureFixture{fail: "preflush"}
+	tx := f.transaction()
+	dir := filepath.Join(t.TempDir(), "capture")
+	journal, err := newCaptureJournal(dir, captureRecord{Incarnation: "boot-1", Device: "/dev/ublkb0", Staging: "/tmp/cut", Request: tx.Request})
+	require.NoError(t, err)
+	tx.Progress = journal
+	require.ErrorContains(t, tx.run(t.Context()), "preflush rootfs source")
+	saved, err := loadCaptureJournal(dir)
+	require.NoError(t, err)
+	require.Equal(t, captureRecovered, saved.record.Phase)
+	require.Equal(t, []string{"verify", "preflush", "release"}, f.calls)
 }

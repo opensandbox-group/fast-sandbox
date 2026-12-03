@@ -106,12 +106,14 @@ func TestRootfsCaptureTransactionIntegration(t *testing.T) {
 			journal, err := newCaptureJournal(filepath.Join(staging, "journal"), captureRecord{Incarnation: "disposable-lab-vm", Device: device.Name(), Staging: staging, Request: request})
 			require.NoError(t, err)
 			copied := false
+			flushes := 0
 			tx := rootfsCapture{Progress: journal, Lease: lease, VM: vm, Guest: guest, Request: request, RecoveryTimeout: 5 * time.Second,
 				Flush: func() error {
+					flushes++
 					if err := flushCapturedBlock(device); err != nil {
 						return err
 					}
-					if scenario == "flush-error" {
+					if scenario == "flush-error" && flushes == 2 {
 						return errors.New("injected flush failure")
 					}
 					return nil
@@ -197,6 +199,7 @@ func TestRootfsCaptureRestartIntegration(t *testing.T) {
 			j, e := newCaptureJournal(dir, captureRecord{Incarnation: "disposable-lab-vm", Device: os.Getenv("FSB_TEST_FLUSH_BLOCK_DEVICE"), Staging: dir, Request: req})
 			require.NoError(t, e)
 			if phase != capturePrepared {
+				require.NoError(t, j.Record(capturePreflushing))
 				require.NoError(t, j.Record(captureFreezing))
 				_, e = guest.FreezeAndWait(t.Context(), req)
 				require.NoError(t, e)
