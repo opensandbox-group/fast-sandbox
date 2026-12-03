@@ -143,6 +143,10 @@ type Driver struct {
 	// tests to hold publication mid-flight and prove EnsureSandbox does not
 	// wait for it.
 	writeVMMetadataPayload func(file *os.File, payload []byte) error
+	// reflinkQualified records whether StateRoot passed a FICLONE probe during
+	// Initialize, enabling strict reflink policy for frozen upper captures by
+	// default on qualified nodes. Guarded by mu.
+	reflinkQualified bool
 }
 
 // defaultImageGCInterval bounds the image cache by usage without coupling GC
@@ -195,6 +199,8 @@ func (d *Driver) Initialize(ctx context.Context, _ string) error {
 			return fmt.Errorf("validate Firecracker StateRoot storage: %w", err)
 		}
 	}
+	d.reflinkQualified = probeReflinkDir(d.config.StateRoot)
+	klog.InfoS("firecracker state root reflink probe completed", "stateRoot", d.config.StateRoot, "reflinkQualified", d.reflinkQualified)
 	d.initialized = true
 	interval := d.imageGCInterval
 	d.gcStop = make(chan struct{})
@@ -211,6 +217,16 @@ func (d *Driver) Initialize(ctx context.Context, _ string) error {
 	d.mu.Unlock()
 	go d.imageGCLoop(interval, stop)
 	return nil
+}
+
+// upperCopyPolicy returns the reflink/fallback policy for frozen OCI upper
+// captures on this node, defaulting to strict reflink on nodes whose StateRoot
+// passed the FICLONE probe unless explicitly overridden by environment flags.
+func (d *Driver) upperCopyPolicy() upperCopyPolicy {
+	d.mu.RLock()
+	qualified := d.reflinkQualified
+	d.mu.RUnlock()
+	return resolveUpperCopyPolicy(qualified)
 }
 
 // touchImage records a use of a cached image for the LFU eviction order. It
