@@ -24,10 +24,7 @@ addition to CPU and memory.
 
 ### LegacySlot
 
-A flat `sandboxResources.cpu` and `.memory` profile keeps the existing slot
-model. The first Fastlet container may declare an explicit aggregate request
-and limit, including a limit lower than the sum of per-Sandbox limits. Existing
-Pool manifests and aggregate overcommit behavior are unchanged.
+LegacySlot is deprecated and available on a best-effort basis for existing Pools. A flat `sandboxResources.cpu` and `.memory` profile keeps the slot model. The first Fastlet container may declare an explicit aggregate request and limit, including a limit lower than the sum of per-Sandbox limits. Use ResourceAware for new Pools and supported rolling upgrade behavior.
 
 ### ResourceAware
 
@@ -177,7 +174,9 @@ The Pool Controller maintains steady Fastlet counts and spare capacity. For Reso
 
 Ordinary ResourceAware scale-down begins after the continuous excess window tracked by `ScaleDownCandidate`. It ranks safe candidates by estimated time to empty and can cancel a drain when the Pod can restore useful capacity. Switching to an empty candidate first restores the previous Fastlet, then checks and drains the new candidate in a later Reconcile. Delete requires a matching empty drain acknowledgement and cleared assignments and admissions.
 
-During a compatible ResourceAware rollout, healthy old and new Fastlets can both accept new work until they drain individually. New Fastlets use the desired revision. A held early-removal reservation survives controller restarts and target revision changes until a replacement can serve. Existing Sandboxes stay on their assigned Fastlets throughout the rollout. The [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) describes scheduling limits, state transitions, and recovery.
+During a compatible ResourceAware rollout, healthy old and new Fastlets can both accept new work until they drain individually. New Fastlets use the desired revision. A held early-removal reservation survives controller restarts and target revision changes until a replacement can serve. Other drains can finish when they meet their deletion requirements. Existing Sandboxes stay on their assigned Fastlets throughout the rollout. The [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) describes scheduling limits, state transitions, and recovery.
+
+For a compatible rollout, both Fastlet revisions must support the Sandbox requests the Pool accepts during the transition. Use a separate Pool for changes that require newly introduced Infra Components, ActionHandlers, or security behavior on every new Sandbox.
 
 ## Node-scoped cleanup
 

@@ -126,7 +126,7 @@ func shouldProbeUpdate(previous, current any) bool {
 	}
 	oldInfo := fastletInfoFromPod(oldPod)
 	return !oldInfo.PodReady || oldInfo.PodUID != newInfo.PodUID || oldInfo.PodIP != newInfo.PodIP ||
-		oldInfo.DrainRequested && !newInfo.DrainRequested
+		(oldInfo.DrainRequested && !newInfo.DrainRequested)
 }
 
 func (l *Loop) onPodUpdate(previous, current any) {

@@ -50,8 +50,8 @@ func PoolEarlyRemovalFromAnnotation(pool *apiv1alpha2.SandboxPool) (PoolEarlyRem
 	if err := json.Unmarshal([]byte(raw), &reservation); err != nil {
 		return PoolEarlyRemoval{}, false, fmt.Errorf("parse %s annotation: %w", AnnotationPoolEarlyRemoval, err)
 	}
-	if reservation.OldPodUID == "" || reservation.DrainID == "" {
-		return PoolEarlyRemoval{}, false, fmt.Errorf("invalid %s annotation: oldPodUID and drainID are required", AnnotationPoolEarlyRemoval)
+	if err := reservation.validate(); err != nil {
+		return PoolEarlyRemoval{}, false, err
 	}
 	return reservation, true, nil
 }
@@ -64,6 +64,9 @@ func SetPoolEarlyRemovalAnnotation(pool *apiv1alpha2.SandboxPool, reservation *P
 		delete(pool.Annotations, AnnotationPoolEarlyRemoval)
 		return nil
 	}
+	if err := reservation.validate(); err != nil {
+		return err
+	}
 	payload, err := json.Marshal(reservation)
 	if err != nil {
 		return fmt.Errorf("encode %s annotation: %w", AnnotationPoolEarlyRemoval, err)
@@ -72,5 +75,12 @@ func SetPoolEarlyRemovalAnnotation(pool *apiv1alpha2.SandboxPool, reservation *P
 		pool.Annotations = make(map[string]string)
 	}
 	pool.Annotations[AnnotationPoolEarlyRemoval] = string(payload)
+	return nil
+}
+
+func (r PoolEarlyRemoval) validate() error {
+	if r.OldPodUID == "" || r.DrainID == "" {
+		return fmt.Errorf("invalid %s annotation: oldPodUID and drainID are required", AnnotationPoolEarlyRemoval)
+	}
 	return nil
 }

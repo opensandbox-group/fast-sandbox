@@ -994,7 +994,7 @@ func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolC
 		return
 	}
 	for _, pod := range ordinaryScaleDownDrains(s.pods, "") {
-		if s.canServeWithout(pod) || capacityPlan.target == 0 && len(s.demand.pendingDemands) == 0 && s.pool.Spec.Capacity.BufferMin == 0 {
+		if s.canAdvanceOrdinaryDrain(pod, capacityPlan.target) {
 			if len(s.work[podIdentity(pod)]) > 0 && s.canSwitchOrdinaryDrain(pod, capacityPlan) {
 				plan.action = resourcePoolAction{kind: poolCancelDrain, pod: pod, switchDrain: true}
 				return
@@ -1008,6 +1008,44 @@ func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolC
 		if surge := s.usableSurge(); surge != nil {
 			plan.action = resourcePoolAction{kind: poolAdoptSurge, pod: surge}
 		}
+	}
+}
+
+func (s resourcePoolSnapshot) canAdvanceOrdinaryDrain(pod *corev1.Pod, target int) bool {
+	return s.canServeWithout(pod) ||
+		(target == 0 && len(s.demand.pendingDemands) == 0 && s.pool.Spec.Capacity.BufferMin == 0)
+}
+
+func (s resourcePoolSnapshot) planCompletedDrainsWithReservation(capacityPlan resourcePoolCapacity, plan *resourcePoolPlan) {
+	excess := max(0, capacityPlan.steady-capacityPlan.target)
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if string(pod.UID) == plan.earlyRemoval.OldPodUID || (plan.action.pod != nil && pod.UID == plan.action.pod.UID) ||
+			!placement.PodDrainRequested(pod) ||
+			pod.Annotations[placement.AnnotationDrainID] == "" || !s.empty(pod) {
+			continue
+		}
+		switch pod.Annotations[placement.AnnotationDrainReason] {
+		case placement.DrainReasonScaleDown:
+			if s.isActiveRetirementReplacement(pod) || !s.canAdvanceOrdinaryDrain(pod, capacityPlan.target) {
+				continue
+			}
+		case placement.DrainReasonPlannedUpgrade:
+			if fastletPodTemplateCurrent(pod, s.revision) {
+				continue
+			}
+			if !s.retirementCovered(pod) {
+				if !s.canServeWithout(pod) || (!poolIsSurge(pod) && excess == 0) {
+					continue
+				}
+				if !poolIsSurge(pod) {
+					excess--
+				}
+			}
+		default:
+			continue
+		}
+		plan.advance = append(plan.advance, pod)
 	}
 }
 
@@ -1123,7 +1161,7 @@ func (r *SandboxPoolReconciler) reconcileResourceAwarePool(ctx context.Context, 
 	s := makeResourcePoolSnapshot(pool, pods, desired, prerequisites.resources.CommitmentCapacity, demand)
 	parsedEarly, hasEarly, err := placement.PoolEarlyRemovalFromAnnotation(pool)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.observeInvalidEarlyRemoval(ctx, s, prerequisites, readyPods, err)
 	}
 	var early *placement.PoolEarlyRemoval
 	if hasEarly {
@@ -1136,6 +1174,9 @@ func (r *SandboxPoolReconciler) reconcileResourceAwarePool(ctx context.Context, 
 	}
 	stable, condition := r.stabilizeResourceAwareScaleDown(pool, int32(capacityPlan.steady), int32(capacityPlan.target))
 	s.planResourcePoolScaling(capacityPlan, int(stable), &plan)
+	if plan.earlyRemoval != nil {
+		s.planCompletedDrainsWithReservation(capacityPlan, &plan)
+	}
 
 	servingRevision := pool.Status.FastletRevision
 	if !s.oldAdmissionOpen() && s.readyTargets() > 0 && s.canServeWithout(nil) {
@@ -1207,6 +1248,57 @@ func (r *SandboxPoolReconciler) reconcileResourceAwarePool(ctx context.Context, 
 	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 }
 
+func (r *SandboxPoolReconciler) observeInvalidEarlyRemoval(ctx context.Context, s resourcePoolSnapshot,
+	prerequisites poolPrerequisites, readyPods int32, parseErr error,
+) (ctrl.Result, error) {
+	pool := s.pool
+	var desired int32
+	if pool.Status.Fastlets != nil {
+		desired = pool.Status.Fastlets.Desired
+	}
+	now := r.now()
+	observation := r.buildPoolObservation(pool, s.pods, prerequisites, s.demand, poolObservationInputs{
+		desiredPods: desired, readyPods: readyPods, fastletRevision: pool.Status.FastletRevision,
+		scaleDownCandidate: &metav1.Condition{
+			Type: apiv1alpha2.PoolConditionScaleDownCandidate, Status: metav1.ConditionUnknown,
+			Reason: "InvalidEarlyRemovalReservation", Message: "Scale-down requires a valid early-removal reservation",
+			ObservedGeneration: pool.Generation, LastTransitionTime: metav1.NewTime(now),
+		},
+	})
+	previous := pool.Status.Upgrade
+	upgradeDesired := desired
+	if previous != nil {
+		upgradeDesired = previous.Desired
+	}
+	status := s.buildUpgradeStatus(previous, now, upgradeDesired, apiv1alpha2.PoolUpgradePhaseBlocked,
+		fmt.Sprintf("Early-removal reservation needs a valid record: %v", parseErr))
+	generation, raw := pool.Generation, pool.Annotations[placement.AnnotationPoolEarlyRemoval]
+	matched := false
+	err := r.updatePoolStatus(ctx, pool, func(current *apiv1alpha2.SandboxPool) bool {
+		matched = current.UID == pool.UID && current.Generation == generation && current.DeletionTimestamp == nil &&
+			current.Annotations[placement.AnnotationPoolEarlyRemoval] == raw && reflect.DeepEqual(current.Status.Upgrade, previous)
+		if !matched {
+			return false
+		}
+		changed := observation.apply(current)
+		if !reflect.DeepEqual(current.Status.Upgrade, status) {
+			current.Status.Upgrade = status
+			changed = true
+		}
+		return changed
+	})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if matched && (previous == nil || previous.TargetRevision != status.TargetRevision ||
+		previous.Phase != status.Phase || previous.Message != status.Message) {
+		klog.FromContext(ctx).Info("Fastlet upgrade blocked by invalid early-removal reservation", "error", parseErr)
+	}
+	// The old Pod may already be gone. Keep the reservation fenced until
+	// the persisted replacement baseline can be restored.
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+}
+
 func (r *SandboxPoolReconciler) persistPoolEarlyRemoval(
 	ctx context.Context,
 	pool *apiv1alpha2.SandboxPool,
@@ -1264,7 +1356,7 @@ func (r *SandboxPoolReconciler) applyResourcePoolPlan(ctx context.Context, s res
 	var result error
 	if plan.action.kind != poolHold {
 		result = r.applyResourcePoolAction(ctx, s, desired, capacityPlan, plan, generation)
-		if result != nil || plan.action.kind == poolStartDrain || plan.action.kind == poolAdvanceDrain {
+		if result != nil || (plan.earlyRemoval == nil && (plan.action.kind == poolStartDrain || plan.action.kind == poolAdvanceDrain)) {
 			return result
 		}
 	}
