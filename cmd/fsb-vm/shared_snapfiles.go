@@ -128,6 +128,7 @@ func currentSharedSnapfilesKey(scope string) (string, error) {
 		return "", err
 	}
 	found := false
+	uninitialized := ""
 	for _, entry := range entries {
 		key := entry.Name()
 		if !entry.IsDir() || !validSharedSnapfilesKey(key) || sharedSnapfilesScope(key) != scope {
@@ -135,12 +136,21 @@ func currentSharedSnapfilesKey(scope string) (string, error) {
 		}
 		found = true
 		cached, err := readSharedSnapfiles(filepath.Join(sharedSnapfilesRoot(), key))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
+			if uninitialized == "" {
+				uninitialized = key
+			}
+			continue
+		}
+		if err != nil {
 			return "", err
 		}
 		if !cached.Retired {
 			return key, nil
 		}
+	}
+	if uninitialized != "" {
+		return uninitialized, nil
 	}
 	if !found {
 		return scope, nil
@@ -535,9 +545,9 @@ func releaseSharedSnapfilesLease(home string, state *sandboxState) error {
 	if err := os.Remove(filepath.Join(home, snapfilesMount)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	// Failed Adds must not extend retention on each retry.
+	// Failed Adds and retired generations must not extend retention on each retry.
 	homePath := filepath.Join(sharedSnapfilesRoot(), state.SharedSnapfiles)
-	if cached, err := readSharedSnapfiles(homePath); err == nil && ((cached.Device != nil && cached.Device.DevPath != "") || cached.RootfsOnly) {
+	if cached, err := readSharedSnapfiles(homePath); err == nil && !cached.Retired && ((cached.Device != nil && cached.Device.DevPath != "") || cached.RootfsOnly) {
 		now := time.Now()
 		_ = os.Chtimes(statePath(homePath), now, now)
 	}
@@ -598,6 +608,10 @@ func pruneSharedSnapfiles(ctx context.Context, client *ublkdClient, all bool) er
 		}
 		info, err := os.Stat(statePath(filepath.Join(sharedSnapfilesRoot(), entry.Name())))
 		if errors.Is(err, os.ErrNotExist) {
+			// Include orphaned generation directories missing state.json (e.g.
+			// interrupted prune or crash before persist) so cleanup removes them
+			// instead of leaving stale directories that block Janitor.
+			candidates = append(candidates, candidate{entry.Name(), time.Time{}})
 			continue
 		}
 		if err != nil {
@@ -645,17 +659,23 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 	// Recheck recency under the lock: a concurrent create may have just used it.
 	info, err := os.Stat(statePath(home))
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		if _, statErr := os.Stat(home); errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		if err := unmount(filepath.Join(home, snapfilesMount)); err != nil {
+			return false, err
+		}
+		return false, os.RemoveAll(home)
 	}
 	if err != nil {
 		return false, err
-	}
-	if !all && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
-		return true, nil
 	}
 	cached, err := readSharedSnapfiles(home)
 	if err != nil {
 		return false, err
+	}
+	if !all && !cached.Retired && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
+		return true, nil
 	}
 	if err := unmount(filepath.Join(home, snapfilesMount)); err != nil {
 		return false, err
@@ -670,7 +690,7 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 			return false, err
 		}
 	}
-	return true, os.RemoveAll(home)
+	return false, os.RemoveAll(home)
 }
 
 func newPruneSnapfilesCommand() *cobra.Command {
