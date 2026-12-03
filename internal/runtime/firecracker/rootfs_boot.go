@@ -127,9 +127,13 @@ func (d *Driver) rootfsKernel(m artifacts.VMManifest) (string, error) {
 	if d.config.KernelPath != "" {
 		info, err := os.Stat(d.config.KernelPath)
 		if err != nil {
-			return "", fmt.Errorf("configured kernelPath %s unavailable: %w", d.config.KernelPath, err)
-		}
-		if info.IsDir() {
+			// During rolling upgrades a managed subdir under VMMDir (e.g.
+			// {vmmDir}/kernels) may not exist yet on older nodes; allow
+			// falling through to legacy kernel dirs instead of failing early.
+			if !errors.Is(err, os.ErrNotExist) || !isPathWithinDir(d.config.KernelPath, d.config.VMMDir) {
+				return "", fmt.Errorf("configured kernelPath %s unavailable: %w", d.config.KernelPath, err)
+			}
+		} else if info.IsDir() {
 			extraDirs = append(extraDirs, d.config.KernelPath)
 		} else {
 			override = d.config.KernelPath

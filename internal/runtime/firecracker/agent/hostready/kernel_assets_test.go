@@ -37,6 +37,24 @@ func TestInstallKernelBundleInstallsAndLinksDefault(t *testing.T) {
 
 	// Second call is idempotent.
 	require.NoError(t, cfg.installKernelBundle(t.Context()))
+
+	// Upgrading to a newer kernel bundle preserves older kernel checksums in SHA256SUMS.
+	bundle2 := t.TempDir()
+	srcKernels2 := filepath.Join(bundle2, "kernels")
+	require.NoError(t, os.MkdirAll(srcKernels2, 0o755))
+	payload2 := []byte("fake-vmlinux-6.19.0-payload")
+	sum2 := sha256.Sum256(payload2)
+	hexSum2 := hex.EncodeToString(sum2[:])
+	require.NoError(t, os.WriteFile(filepath.Join(srcKernels2, "vmlinux-6.19.0"), payload2, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(srcKernels2, "SHA256SUMS"), []byte(hexSum2+"  vmlinux-6.19.0\n"), 0o644))
+	require.NoError(t, os.Symlink("vmlinux-6.19.0", filepath.Join(srcKernels2, "vmlinux.bin")))
+
+	cfg2 := AssetConfig{Dir: dest, BundleDir: bundle2}
+	require.NoError(t, cfg2.installKernelBundle(t.Context()))
+	mergedSums, err := parseSHA256Sums(filepath.Join(dest, "kernels", "SHA256SUMS"))
+	require.NoError(t, err)
+	require.Equal(t, hexSum, mergedSums["vmlinux-6.18.36"])
+	require.Equal(t, hexSum2, mergedSums["vmlinux-6.19.0"])
 }
 
 func TestInstallKernelBundleSkipsWhenAbsent(t *testing.T) {

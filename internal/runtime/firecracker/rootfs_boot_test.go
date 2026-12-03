@@ -169,4 +169,18 @@ func TestDriverRootfsKernelUsesVMMDirKernelsAndFallsBack(t *testing.T) {
 	got, err = driver.rootfsKernel(exact)
 	require.NoError(t, err)
 	require.Equal(t, singleFile, got)
+
+	// Missing standalone KernelPath fails immediately, whereas a missing managed
+	// subdir under VMMDir falls through without failing at os.Stat.
+	driver.config.KernelPath = filepath.Join(t.TempDir(), "missing-standalone")
+	_, err = driver.rootfsKernel(exact)
+	require.ErrorContains(t, err, "configured kernelPath")
+
+	unupgradedVMM := t.TempDir()
+	driver.config.VMMDir = unupgradedVMM
+	driver.config.KernelPath = filepath.Join(unupgradedVMM, "kernels")
+	_, err = driver.rootfsKernel(exact)
+	if err != nil {
+		require.NotContains(t, err.Error(), "configured kernelPath")
+	}
 }

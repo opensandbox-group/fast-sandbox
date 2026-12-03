@@ -100,9 +100,12 @@ func TestResolveKernelWithFallback(t *testing.T) {
 	require.False(t, fellBack)
 	require.Equal(t, legacyOld, got)
 
-	// Bare custom kernel filename matches without triggering fallback.
+	// Bare custom kernel filename matches without triggering fallback and takes
+	// precedence over a coexisting vmlinux-prefixed file (matching builder).
 	bareKernel := filepath.Join(shared, "custom-kernel")
+	prefixedKernel := filepath.Join(shared, "vmlinux-custom-kernel")
 	require.NoError(t, os.WriteFile(bareKernel, []byte("custom-bare"), 0o644))
+	require.NoError(t, os.WriteFile(prefixedKernel, []byte("custom-prefixed"), 0o644))
 	got, fellBack, err = ResolveKernelWithFallback([]string{shared, legacy}, "custom-kernel", "")
 	require.NoError(t, err)
 	require.False(t, fellBack)

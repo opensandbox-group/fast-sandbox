@@ -119,7 +119,9 @@ func exactKernelCandidates(kernelVersion string) []string {
 	if kernelVersion == "vmlinux.bin" || strings.HasPrefix(kernelVersion, "vmlinux-") {
 		return []string{kernelVersion}
 	}
-	return []string{"vmlinux-" + kernelVersion, kernelVersion}
+	// Match builder (cmd/sandboxtemplate-builder/convert.go) precedence:
+	// literal bare filename first, then vmlinux-<version>.
+	return []string{kernelVersion, "vmlinux-" + kernelVersion}
 }
 
 func findFallbackKernel(dir string) (string, bool) {

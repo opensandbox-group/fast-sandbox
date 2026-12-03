@@ -73,6 +73,7 @@ func resolveKernelInDirs(name string, dirs []string) (string, error) {
 			if resolved, err := filepath.EvalSymlinks(path); err == nil {
 				path = resolved
 			}
+			path = resolveHardLinkedVersionedKernel(path, info)
 			if dir == legacyKernelDir && len(dirs) > 1 && dirs[0] != legacyKernelDir {
 				// FIXME(2.x): remove embedded legacyKernelDir fallback once all
 				// nodes distribute kernels via firecracker-runtime.
@@ -82,6 +83,27 @@ func resolveKernelInDirs(name string, dirs []string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("kernel %q not found (checked %s)", name, strings.Join(tried, ", "))
+}
+
+// resolveHardLinkedVersionedKernel recovers a versioned sibling filename
+// (vmlinux-<version>) when vmlinux.bin is a hard link (used in the 1.x
+// embedded fallback so `docker cp` extracts a regular file), allowing
+// manifest.json to record the real kernel version instead of "vmlinux.bin".
+func resolveHardLinkedVersionedKernel(path string, info os.FileInfo) string {
+	if filepath.Base(path) != "vmlinux.bin" || info == nil {
+		return path
+	}
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), "vmlinux-*"))
+	if err != nil || len(matches) == 0 {
+		return path
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	for _, match := range matches {
+		if siblingInfo, statErr := os.Stat(match); statErr == nil && os.SameFile(info, siblingInfo) {
+			return match
+		}
+	}
+	return path
 }
 
 // ensureLoopDevices creates the loop device nodes the rootfs loop mount

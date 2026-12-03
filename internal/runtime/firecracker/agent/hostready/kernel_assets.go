@@ -27,12 +27,10 @@ const (
 // directory are skipped so older images and bare-process runs stay compatible.
 func (c AssetConfig) installKernelBundle(ctx context.Context) error {
 	sourceDir := filepath.Join(c.bundleDir(), kernelsSubdir)
-	sumsRaw, err := os.ReadFile(filepath.Join(sourceDir, "SHA256SUMS"))
-	if errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(sourceDir, "SHA256SUMS")); errors.Is(err, os.ErrNotExist) {
 		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read bundled kernel SHA256SUMS: %w", err)
+	} else if err != nil {
+		return fmt.Errorf("stat bundled kernel SHA256SUMS: %w", err)
 	}
 	if err := requireAssetDirectory(sourceDir); err != nil {
 		return err
@@ -105,10 +103,41 @@ func (c AssetConfig) installKernelBundle(ctx context.Context) error {
 	if err := installKernelAlias(sourceDir, destDir, sums); err != nil {
 		return err
 	}
-	if err := writeAtomicFile(filepath.Join(destDir, "SHA256SUMS"), sumsRaw, 0o644); err != nil {
+	mergedSums := formatMergedKernelSHA256Sums(destDir, sums)
+	if err := writeAtomicFile(filepath.Join(destDir, "SHA256SUMS"), mergedSums, 0o644); err != nil {
 		return err
 	}
 	return syncAssetDirectory(destDir)
+}
+
+// formatMergedKernelSHA256Sums merges existing checksums for retained older
+// kernel files in destDir with the newly installed bundle entries so upgrades
+// do not drop digests for older coexisting kernels.
+func formatMergedKernelSHA256Sums(destDir string, current map[string]string) []byte {
+	merged := make(map[string]string, len(current))
+	if existing, err := parseSHA256Sums(filepath.Join(destDir, "SHA256SUMS")); err == nil {
+		for name, digest := range existing {
+			if !isSafeAssetFilename(name) {
+				continue
+			}
+			if info, statErr := os.Lstat(filepath.Join(destDir, name)); statErr == nil && info.Mode().IsRegular() {
+				merged[name] = digest
+			}
+		}
+	}
+	for name, digest := range current {
+		merged[name] = digest
+	}
+	names := make([]string, 0, len(merged))
+	for name := range merged {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var buf bytes.Buffer
+	for _, name := range names {
+		fmt.Fprintf(&buf, "%s  %s\n", merged[name], name)
+	}
+	return buf.Bytes()
 }
 
 func isSafeAssetFilename(name string) bool {

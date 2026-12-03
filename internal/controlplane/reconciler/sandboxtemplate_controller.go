@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -598,7 +599,10 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	// stays in the template's namespace and the builder reads the files. The
 	// platform endpoint (when configured) wins over the mounted secret's
 	// endpoint, so the build targets the store the node agents pull from.
-	kernelPath, builderNodeSelector := r.resolveBuilderKernelConfig(ctx)
+	kernelPath, builderNodeSelector, err := r.resolveBuilderKernelConfig(ctx)
+	if err != nil {
+		return err
+	}
 	env = append(env, corev1.EnvVar{Name: "FAST_SANDBOX_KERNEL_DIR", Value: kernelPath})
 	volumeMounts, volumes := builderBaseVolumes(kernelPath)
 	volumeMounts = append(volumeMounts, componentLogVolumeMounts()...)
@@ -758,10 +762,10 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	return nil
 }
 
-func (r *SandboxTemplateReconciler) resolveBuilderKernelConfig(ctx context.Context) (string, map[string]string) {
-	selector := map[string]string{sandboxTemplateKVMNodeLabel: strconv.FormatBool(true)}
+func (r *SandboxTemplateReconciler) resolveBuilderKernelConfig(ctx context.Context) (string, map[string]string, error) {
+	defaultSelector := mergeBuilderNodeSelector(nil)
 	if r.Client == nil {
-		return sandboxTemplateKernelsHostPath, selector
+		return sandboxTemplateKernelsHostPath, defaultSelector, nil
 	}
 	namespace := r.RuntimeEnvironmentNamespace
 	if namespace == "" {
@@ -772,36 +776,61 @@ func (r *SandboxTemplateReconciler) resolveBuilderKernelConfig(ctx context.Conte
 		name = runtimeenv.ConfigMapName
 	}
 	var source corev1.ConfigMap
-	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &source); err != nil {
-		return sandboxTemplateKernelsHostPath, selector
+	err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &source)
+	if apierrors.IsNotFound(err) {
+		return sandboxTemplateKernelsHostPath, defaultSelector, nil
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("read runtime environment ConfigMap %s/%s: %w", namespace, name, err)
 	}
 	raw, found := source.Data[runtimeenv.ConfigMapKey]
 	if !found {
-		return sandboxTemplateKernelsHostPath, selector
+		return "", nil, fmt.Errorf("configMap %s/%s must contain %s", namespace, name, runtimeenv.ConfigMapKey)
 	}
 	cfg, err := runtimeenv.Parse([]byte(raw))
 	if err != nil {
-		klog.ErrorS(err, "parse runtime environment ConfigMap for builder kernelPath; using default", "namespace", namespace, "name", name)
-		return sandboxTemplateKernelsHostPath, selector
+		return "", nil, fmt.Errorf("parse runtime environment ConfigMap %s/%s: %w", namespace, name, err)
 	}
-	for _, envCfg := range cfg.Environments {
+	for _, envName := range orderedRuntimeEnvironmentNames(cfg.Environments) {
+		envCfg := cfg.Environments[envName]
 		binding, ok := envCfg.Runtimes[apiv1alpha2.RuntimeFirecracker]
 		if !ok || binding.Firecracker == nil {
 			continue
 		}
-		for k, v := range envCfg.NodeSelector {
-			if k != sandboxTemplateKVMNodeLabel {
-				selector[k] = v
-			}
-		}
 		if binding.Firecracker.KernelPath != "" {
-			return binding.Firecracker.KernelPath, selector
+			return binding.Firecracker.KernelPath, mergeBuilderNodeSelector(envCfg.NodeSelector), nil
 		}
 		if binding.Firecracker.VMMDir != "" {
-			return filepath.Join(binding.Firecracker.VMMDir, "kernels"), selector
+			return filepath.Join(binding.Firecracker.VMMDir, "kernels"), mergeBuilderNodeSelector(envCfg.NodeSelector), nil
 		}
 	}
-	return sandboxTemplateKernelsHostPath, selector
+	return sandboxTemplateKernelsHostPath, defaultSelector, nil
+}
+
+func orderedRuntimeEnvironmentNames(envs map[string]runtimeenv.NodeRuntimeEnvironment) []string {
+	names := make([]string, 0, len(envs))
+	hasDefault := false
+	for name := range envs {
+		if name == runtimeenv.DefaultEnvironment {
+			hasDefault = true
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if hasDefault {
+		return append([]string{runtimeenv.DefaultEnvironment}, names...)
+	}
+	return names
+}
+
+func mergeBuilderNodeSelector(envSelector map[string]string) map[string]string {
+	selector := make(map[string]string, len(envSelector)+1)
+	for k, v := range envSelector {
+		selector[k] = v
+	}
+	selector[sandboxTemplateKVMNodeLabel] = strconv.FormatBool(true)
+	return selector
 }
 
 func builderBaseVolumes(kernelPath string) ([]corev1.VolumeMount, []corev1.Volume) {
