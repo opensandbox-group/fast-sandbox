@@ -56,3 +56,13 @@ func Attribute(span sdktrace.ReadOnlySpan, key string) (string, bool) {
 	}
 	return "", false
 }
+
+// IntAttribute returns an INT64 span attribute; ok is false when the key is absent.
+func IntAttribute(span sdktrace.ReadOnlySpan, key string) (int64, bool) {
+	for _, item := range span.Attributes() {
+		if string(item.Key) == key {
+			return item.Value.AsInt64(), true
+		}
+	}
+	return 0, false
+}

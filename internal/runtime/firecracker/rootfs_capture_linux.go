@@ -15,7 +15,7 @@ import (
 // Staging must be private to this operation. Only a nil return permits subsequent packing and publication.
 func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, ociRoot, sandboxID, staging string) error {
 	tx.Flush = func() error { return flushCapturedBlock(device) }
-	tx.Cut = func() error { return captureOCIUpper(ociRoot, sandboxID, staging) }
+	tx.Cut = func(ctx context.Context) error { return captureOCIUpper(ctx, ociRoot, sandboxID, staging) }
 	return tx.run(ctx)
 }
 
@@ -91,6 +91,6 @@ func captureNativeRootfs(ctx context.Context, tx rootfsCapture, source *os.File,
 		}
 		return source.Sync()
 	}
-	tx.Cut = func() error { return cutNativeRootfs(source, staging) }
+	tx.Cut = func(context.Context) error { return cutNativeRootfs(source, staging) }
 	return tx.run(ctx)
 }

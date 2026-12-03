@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -58,6 +59,7 @@ type controllerFastlet struct {
 	snapshotInspectStatus *fastletapi.SnapshotStatus
 	snapshotDeleteCall    int
 	lastSnapshotInspect   *fastletapi.SnapshotIdentity
+	snapshotCreateTrace   oteltrace.SpanContext
 }
 
 func (f *controllerFastlet) CreateSandbox(_ context.Context, _ string, request *fastletapi.CreateSandboxRequest) (*fastletapi.CreateSandboxResponse, error) {
@@ -122,9 +124,10 @@ func (f *controllerFastlet) ReconcileBindings(_ context.Context, _ string, reque
 	}}, nil
 }
 
-func (f *controllerFastlet) CreateSnapshot(_ context.Context, _ string, request *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+func (f *controllerFastlet) CreateSnapshot(ctx context.Context, _ string, request *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.snapshotCreateTrace = oteltrace.SpanContextFromContext(ctx)
 	if f.snapshotCreateErr != nil {
 		return &fastletapi.CreateSnapshotResponse{}, f.snapshotCreateErr
 	}

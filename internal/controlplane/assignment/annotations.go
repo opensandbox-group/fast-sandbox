@@ -17,6 +17,13 @@ const (
 	AnnotationRequestID = "sandbox.fast.io/request-id"
 	// AnnotationCreateSpecHash binds a request ID to its immutable create intent.
 	AnnotationCreateSpecHash = "sandbox.fast.io/create-spec-hash"
+	// AnnotationTraceParent persists the W3C traceparent of the API request
+	// behind a one-shot intent, so a Controller trigger that reaches the
+	// Fastlet first continues that request's trace instead of running under
+	// the reconciler's unsampled context. AnnotationTraceState carries the
+	// tracestate that rode with it; both travel together.
+	AnnotationTraceParent = "sandbox.fast.io/traceparent"
+	AnnotationTraceState  = "sandbox.fast.io/tracestate"
 	// AnnotationResourcePolicyHash identifies the Pool policy used to derive
 	// the diagnostic request projection.
 	AnnotationResourcePolicyHash    = "fast-sandbox.io/resource-policy-hash"

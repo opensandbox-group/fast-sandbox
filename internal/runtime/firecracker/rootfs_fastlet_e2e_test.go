@@ -106,7 +106,8 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	bundle := filepath.Join(root, "seed")
 	require.NoError(t, os.Mkdir(bundle, 0700))
 	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
-		require.NoError(t, copyFrozenUpper(filepath.Join(seed, "bundle", name), filepath.Join(bundle, name)))
+		_, _, err := copyFrozenUpper(filepath.Join(seed, "bundle", name), filepath.Join(bundle, name))
+		require.NoError(t, err)
 	}
 	upper, err := ocitemplate.ReadRootfsUpper(filepath.Join(seed, "bundle"))
 	require.NoError(t, err)
