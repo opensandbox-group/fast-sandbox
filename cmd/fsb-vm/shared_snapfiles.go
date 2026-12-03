@@ -364,7 +364,7 @@ func materializeRootfsOnlySnapfiles(ctx context.Context, client *ublkdClient, ho
 	_ = os.Remove(configPath)
 	_ = os.RemoveAll(filepath.Join(home, ".local-blobs"))
 	cached.Device = nil
-	if err := os.Remove(state.MountPoint); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.RemoveAll(state.MountPoint); err != nil {
 		_ = persist()
 		return err
 	}
@@ -409,6 +409,13 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 	}
 	freshAttach := false
 	if cached.Device == nil {
+		// Clear leftover unmounted snapfiles/ contents when reusing an
+		// orphaned uninitialized generation directory from an interrupted prune.
+		if !isMounted(state.MountPoint) {
+			if err := os.RemoveAll(state.MountPoint); err != nil {
+				return err
+			}
+		}
 		// Persist cleanup ownership before local lower hard links are created.
 		if err := persist(); err != nil {
 			return err

@@ -244,6 +244,10 @@ spec:
         env:
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "false"
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         - name: FAST_SANDBOX_STATE_ROOT
           value: /var/lib/fast-sandbox/firecracker
         - name: OVERLAYBD_CACHE_SIZE_GB

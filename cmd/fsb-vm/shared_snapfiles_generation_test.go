@@ -546,3 +546,140 @@ func TestSharedSnapfilesMaterializedRootfsOnlyFastPathAfterRetirement(t *testing
 	require.NoError(t, err)
 	require.Equal(t, artifacts.SHA256Of(manifestRaw), artifacts.SHA256Of(gotManifest))
 }
+
+func TestSharedSnapfilesMaterializeCleansLeftoverUninitializedMountDir(t *testing.T) {
+	freshManifest := []byte(`{
+  "schemaVersion": 1,
+  "runtime": "firecracker",
+  "machine": {"vcpuCount": 2, "memoryMiB": 512, "rootfsSizeMiB": 1024, "rootfsDriveID": "rootfs", "rootfsDrivePath": "rootfs.dev"},
+  "kernel": {"version": "6.1.0", "cmdline": "root=/dev/vda rw"},
+  "compatibility": {"cpuArch": "x86_64", "firecrackerVersion": "1.17.0"},
+  "platform": {"snapshotMode": "rootfsOnly"}
+}`)
+
+	t.Run("reuses-uninitialized-dir-with-leftover-snapfiles", func(t *testing.T) {
+		setupManifestCache(t)
+		global.runtimeDir = t.TempDir()
+		sourceMount := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(sourceMount, inDiskManifest), freshManifest, 0o600))
+
+		bin := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s '"+sourceMount+"' \"$6\"\n"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nif [ -L \"$1\" ]; then rm \"$1\"; fi\n"), 0o755))
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+		var mu sync.Mutex
+		var devices []ublkdDevice
+		nextID := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/v1/add":
+				var body struct {
+					Config string `json:"config"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				nextID++
+				d := ublkdDevice{DevID: nextID, Dev: fmt.Sprintf("/dev/ublkb%d", nextID), Config: body.Config}
+				devices = append(devices, d)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": d.DevID, "dev": d.Dev})
+			case "/v1/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "devices": devices})
+			case "/v1/del", "/v1/release":
+				var body struct {
+					ID int `json:"dev_id"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				for i, d := range devices {
+					if d.DevID == body.ID {
+						devices = append(devices[:i], devices[i+1:]...)
+						break
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			default:
+				http.Error(w, "unexpected request", 500)
+			}
+		}))
+		t.Cleanup(server.Close)
+		target, err := url.Parse(server.URL)
+		require.NoError(t, err)
+		client := &ublkdClient{httpClient: &http.Client{Transport: snapfilesTransport{target}}}
+
+		image := resolvedImage{RepoBlobURL: "https://r.example/v2/team/t/blobs", Lowers: []lowerLayer{{Digest: "sha256:" + strings.Repeat("d", 64), Size: 4096}}}
+		scope, err := sharedSnapfilesKey("r.example/team/t:leftover", image, dockerConfig{})
+		require.NoError(t, err)
+
+		// Simulate an interrupted os.RemoveAll(home) on a materialized RootfsOnly
+		// generation that removed state.json but left snapfiles/vm-manifest.json behind.
+		orphanHome := filepath.Join(sharedSnapfilesRoot(), scope)
+		orphanMount := filepath.Join(orphanHome, snapfilesMount)
+		require.NoError(t, os.MkdirAll(orphanMount, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(orphanMount, inDiskManifest), []byte(`{"stale":true}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(orphanMount, "stale-extra"), []byte("leftover"), 0o600))
+
+		state := &sandboxState{SandboxID: "reuse-leftover", SnapfilesRef: "r.example/team/t:leftover"}
+		require.NoError(t, claimSandbox(newSandboxLayout(state.SandboxID), state.SandboxID))
+		require.NoError(t, acquireSharedSnapfiles(context.Background(), client, global.sandboxHome(state.SandboxID), state, image, dockerConfig{}))
+
+		gotManifest, err := os.ReadFile(filepath.Join(state.MountPoint, inDiskManifest))
+		require.NoError(t, err)
+		require.Equal(t, artifacts.SHA256Of(freshManifest), artifacts.SHA256Of(gotManifest))
+		require.NoFileExists(t, filepath.Join(state.MountPoint, "stale-extra"))
+		cached, err := readSharedSnapfiles(orphanHome)
+		require.NoError(t, err)
+		require.True(t, cached.RootfsOnly)
+		require.Nil(t, cached.Device)
+	})
+
+	t.Run("materialize-cleans-non-empty-mountpoint-after-unmount", func(t *testing.T) {
+		setupManifestCache(t)
+		global.runtimeDir = t.TempDir()
+		sourceMount := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(sourceMount, inDiskManifest), freshManifest, 0o600))
+
+		// Simulate real kernel umount exposing a leftover non-empty directory
+		// underneath the unmounted mountpoint.
+		bin := t.TempDir()
+		umountScript := "#!/bin/sh\nset -eu\nrm -f \"$1\"\nmkdir -p \"$1\"\nprintf 'stale' > \"$1/vm-manifest.json\"\n"
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte(umountScript), 0o755))
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+		var devices []ublkdDevice
+		home := filepath.Join(sharedSnapfilesRoot(), "direct-materialize")
+		mountPoint := filepath.Join(home, snapfilesMount)
+		configPath := filepath.Join(home, snapfilesConfigName)
+		require.NoError(t, os.MkdirAll(home, 0o700))
+		require.NoError(t, os.WriteFile(configPath, []byte(`{}`), 0o600))
+		require.NoError(t, os.Symlink(sourceMount, mountPoint))
+		devices = append(devices, ublkdDevice{DevID: 7, Dev: "/dev/ublkb7", Config: configPath})
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "devices": devices})
+			case "/v1/del", "/v1/release":
+				devices = nil
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			default:
+				http.Error(w, "unexpected request", 500)
+			}
+		}))
+		t.Cleanup(server.Close)
+		target, err := url.Parse(server.URL)
+		require.NoError(t, err)
+		client := &ublkdClient{httpClient: &http.Client{Transport: snapfilesTransport{target}}}
+
+		state := &sandboxState{SandboxID: "mat-direct", SharedSnapfiles: "direct-materialize", MountPoint: mountPoint}
+		cached := sharedSnapfilesState{Device: &deviceRecord{Config: configPath, DevID: 7, DevPath: "/dev/ublkb7"}}
+		persist := func() error { return writeSharedSnapfiles(home, cached) }
+		require.NoError(t, materializeRootfsOnlySnapfiles(context.Background(), client, home, state, &cached, persist))
+
+		gotManifest, err := os.ReadFile(filepath.Join(mountPoint, inDiskManifest))
+		require.NoError(t, err)
+		require.Equal(t, artifacts.SHA256Of(freshManifest), artifacts.SHA256Of(gotManifest))
+		require.True(t, cached.RootfsOnly)
+		require.Nil(t, cached.Device)
+	})
+}

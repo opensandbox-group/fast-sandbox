@@ -56,13 +56,34 @@ socket_wait_attempts=100
 if [ "$recovery_mode" != off ]; then
   socket_wait_attempts=$(( (recovery_timeout + 30) * 10 ))
 fi
+# Persist a per-node instance tag under $cache/daemon/instance-id so restarts
+# on the same node keep identical ublksrv_flags while sibling nodes sharing a
+# host kernel /dev/ublk-control (e.g. Kind) never collide.
+instance_tag=${OVERLAYBD_INSTANCE_TAG:-}
+if [ -z "$instance_tag" ]; then
+  mkdir -p "$cache/daemon"
+  instance_id_file="$cache/daemon/instance-id"
+  if [ -s "$instance_id_file" ]; then
+    IFS= read -r instance_tag < "$instance_id_file" || true
+  fi
+  if [ -z "$instance_tag" ]; then
+    node_part=${NODE_NAME:-$(uname -n 2>/dev/null || echo node)}
+    rand_part=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    instance_tag="${node_part}:${cache}:${rand_part}"
+    tmp_id="${instance_id_file}.tmp.$$"
+    printf '%s\n' "$instance_tag" > "$tmp_id"
+    chmod 0600 "$tmp_id"
+    mv "$tmp_id" "$instance_id_file"
+  fi
+fi
 "$tools/overlaybd-ublkd" --socket-path "$socket_dir/ublkd.sock" \
      --service-config "$socket_dir/service.json" --cache-dir "$cache" \
      --pool-low "$pool_low" \
      --pool-high "$pool_high" \
      --pool-size-gb "$pool_size" \
      --recovery "$recovery_mode" \
-     --recovery-timeout "$recovery_timeout" &
+     --recovery-timeout "$recovery_timeout" \
+     --instance-tag "$instance_tag" &
 daemon_pid=$!
 cleanup() {
   rm -f "$socket_dir/ublkd.sock.qualification.json"
