@@ -171,8 +171,9 @@ today.
 - Upload order: chunks → `chunks.json` → small bundles and `SHA256SUMS` →
   `manifest.json` → index object (none for checkpoints). A reader never sees
   a manifest whose chunks are missing.
-- Raw chunk `PUT`s are SigV4 payload-signed with the chunk's own digest,
-  which the store verifies.
+- Chunk and `chunks.json` `PUT`s are SigV4 payload-signed with the
+  payload's own digest, which the store verifies. Large whole files and
+  manifests stream with `UNSIGNED-PAYLOAD`, as today.
 
 **Pull (runtime-agent):**
 - Verify `chunks.json` against the manifest.
@@ -181,7 +182,7 @@ today.
 - Commit a file only after every one of its chunks was fetched and
   verified; a cancelled or failed pull commits nothing. Each committed file
   is recorded in #244's verified-digest memo.
-- Chunk requests use a 10 s per-attempt timeout with retries.
+- Chunk requests use a 10 s per-attempt timeout with retries (PR 3).
 - In chunked mode, store traffic uses a pooled transport: 64 idle
   connections per host, 30 s idle timeout.
 
@@ -192,7 +193,9 @@ today.
   `chunkListOnly: true`.
 - Older agents omit the fields, which means legacy with whole-file hashes.
 - Stages native files with `sizeBytes` only when the agent reported
-  `chunkListDigest`; otherwise it hashes them as today.
+  `chunkListDigest`; otherwise it hashes them as today. Only full snapshots
+  are staged this way; RootfsOnly sets are always hashed, so they always
+  carry `sha256`.
 - Calls `Health` right before it decides whether to skip whole-file hashes.
   A `Health` error clears the cached capability, so the Fastlet falls back
   to hashing.
@@ -425,6 +428,10 @@ transfer:
   native files (see "Rollout and rollback", step 4). With the default
   `false`, chunked sets keep `sha256` next to `chunkList`, and older chunk
   readers can still restore them.
+- For a set without hashed state files (no vault or policy files), the
+  agent computes the whole-file hash during the publish, so with
+  `chunkListOnly: true` the hashing moves from the Fastlet's pause path
+  into the publish rather than disappearing.
 - In the OpenSandbox chart (OpenSandbox#2422) this is
   `runtime.transfer.*`. The default renders exactly as today, and a hash of
   the effective settings is a pod annotation, so any change rolls the
@@ -454,9 +461,9 @@ transfer:
 | #244 | Verified-digest memo, same-node cache commit (#57) | merged |
 | cache | Fsynced cache writes, single-flighted cache ensures, independent of `transfer.format` | – |
 | #61 | Parallel and overlapped snapshot hashing, independent of `transfer.format` | – |
-| 1 | Chunk format, `chunks.json`, chunked publish and pull (recording into the #244 memo), always-on chunk reader, `transfer.format` and `transfer.compression`, staged-manifest acceptance and the pre-manifest digest check, inherited `chunks` dropped by the publisher and both Fastlet assemblers, a chunk transfer cancelled between jobs fails instead of committing, a coalesced chunk upload counted once, docs | this FSEP accepted, cache |
-| 2 | `chunkList` digest, digest-signed `PUT`s, `chunkListOnly` and the capability rule, completion of size-only entries (agent `sha256` fill-in and `SHA256SUMS` rewrite), Fastlet `Health` refresh | 1, same release |
-| 3 | Pooled store transport; P2P gateway pooling per open question 3 | 1 |
+| 1 | Chunk format, `chunks.json`, chunked publish and pull (recording into the #244 memo), always-on chunk reader, `transfer.format` and `transfer.compression`, the `transferFormat` field in `HealthResponse` and `PublishImageResponse`, digest-signed chunk and `chunks.json` `PUT`s, staged-manifest acceptance and the pre-manifest digest check, inherited `chunks` dropped by the publisher and both Fastlet assemblers, a chunk transfer cancelled between jobs fails instead of committing, a coalesced chunk upload counted once, docs | this FSEP accepted, cache |
+| 2 | `chunkList` digest, `chunkListOnly` and the capability rule, completion of size-only entries (agent `sha256` fill-in and `SHA256SUMS` rewrite), Fastlet `Health` refresh | 1, same release |
+| 3 | Pooled store transport and the 10 s per-attempt chunk timeout | 1 |
 | 4 | Publisher refresh in the agent only (server-time `R`, self-copy, known-key expiry, `P_max`, `refreshedChunks` in the publish stats). No Fastlet, controller, API or chart change. fast-sandbox ships no GC: store deletion is an operator-run GC that meets the requirements in "Shared-chunk retention and garbage collection" | 1 (built on 2 and 3, whose code it touches); an operator GC deletes chunks only after it has run on every agent for longer than `R` + `P_max` |
 | – | OpenSandbox chart value and pin bump (OpenSandbox#2422) | 1 merged |
 
@@ -485,7 +492,8 @@ a draft and is closed once PR 1 is open.
    configured. Its client uses the default HTTP transport (2 idle
    connections per host), so parallel pulls churn connections. Should it
    get the pooled transport, or should chunk `GET`s bypass the gateway,
-   since dedup already removes most of the traffic?
+   since dedup already removes most of the traffic? Not part of PRs 1–4;
+   a follow-up once this is answered.
 
 ## Compatibility
 
@@ -519,7 +527,7 @@ a draft and is closed once PR 1 is open.
 | old | new | The Fastlet sees no capability and behaves as today. |
 | new, `chunked` | new | Chunked sets. With the default `chunkListOnly: false`, whole-file `sha256` is kept, and the agent fills it in if a stale Fastlet staged without it. |
 | new, `chunked`, `chunkListOnly: true` | new | Whole-file `sha256` of native files is omitted. Only agents and Fastlets with PR 2 can read these manifests. |
-| new, `chunked`, `chunkListOnly: true` | old | **Not allowed.** The old Fastlet's readiness check (`ImageReady`) requires a whole-file `sha256` and reports such a set, including a RootfsOnly set, as `ErrImageNotReady`. |
+| new, `chunked`, `chunkListOnly: true` | old | **Not allowed.** The old Fastlet's readiness check (`ImageReady`) requires a whole-file `sha256` and reports such a set as `ErrImageNotReady`. |
 
 Once every agent and Fastlet runs PR 2 or later, configuration switches
 (`legacy` ↔ `chunked` ↔ `chunkListOnly`) are safe in any direction: the
@@ -591,9 +599,6 @@ every set published earlier stays restorable.
   - stage size-only with `chunkListOnly: true`, switch the agent to
     `legacy` before publish, and verify the set restores cold on another
     node;
-  - a `chunkListOnly` RootfsOnly set fails readiness on a Fastlet from
-    before PR 2 (the downgrade limit); after `chunkListOnly: false` and a
-    new snapshot, it boots there.
 - **Publisher refresh (PR 4):**
   - a publish that reuses an old chunk after mark 1 refreshes and keeps it;
   - the interleaving from "Stale sweep decisions": final `HEAD` (v1), the
@@ -657,8 +662,10 @@ every set published earlier stays restorable.
 1. Upgrade every runtime-agent to the release with PR 1 (and PR 2), still
    in `legacy`. The readers are now everywhere.
 2. Upgrade the Fastlets.
-3. Switch `transfer.format: chunked`, one pool or node group at a time. The
-   OpenSandbox chart rolls the DaemonSet on any transfer setting change.
+3. Switch `transfer.format: chunked`. The setting is cluster-wide (one
+   DaemonSet, one value in the OpenSandbox chart); the DaemonSet roll
+   applies it one node at a time. Change the image and the transfer
+   settings in separate upgrades, never in one.
 4. Optionally, once every agent and Fastlet runs PR 2 or later and no
    downgrade of either below PR 2 is planned, set `chunkListOnly: true` to
    remove the whole-file hash from the pause path. This is the
@@ -716,7 +723,7 @@ start.
   and running sweeps"). GC does not detect a rollback that skips this.
 - **Fastlet below PR 2 after `chunkListOnly: true`:** its readiness check
   requires the whole-file `sha256`, so it cannot boot sets published
-  without one, RootfsOnly sets included. Same rule as for the agent.
+  without one. Same rule as for the agent.
 - **Fastlet below PR 2 otherwise:** safe. Older Fastlets ignore the new
   fields and write whole-file hashes.
 - **Recovery plan for a forced downgrade:** keep one pool on the new
