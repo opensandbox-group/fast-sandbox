@@ -26,6 +26,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -93,11 +94,25 @@ func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *or
 	}
 }
 
+// continueStateTrace resumes the persisted W3C trace context on a Sandbox CR
+// when it was recorded for the matching spec.state transition (Paused or
+// Running). Unmatched, missing, or unsampled annotations keep ctx suppressed.
+func continueStateTrace(ctx context.Context, sandbox *apiv1alpha2.Sandbox, target apiv1alpha2.SandboxState) context.Context {
+	if sandbox == nil || sandbox.Annotations[assignment.AnnotationTraceTarget] != string(target) {
+		return ctx
+	}
+	return observability.ContinueTrace(ctx, observability.TraceContext{
+		Parent: sandbox.Annotations[assignment.AnnotationTraceParent],
+		State:  sandbox.Annotations[assignment.AnnotationTraceState],
+	})
+}
+
 // triggerPause registers the checkpoint task. Admission is idempotent per
 // derived checkpoint id, so an unknown outcome replays the same task.
 func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	checkpointID := pauseCheckpointID(sandbox)
-	observed, err := orchestrator.CreateCheckpoint(ctx, sandbox, checkpointID)
+	triggerCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
+	observed, err := orchestrator.CreateCheckpoint(triggerCtx, sandbox, checkpointID)
 	if err != nil {
 		return r.handlePauseCallError(ctx, sandbox, checkpointID, err)
 	}
@@ -199,13 +214,14 @@ func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrat
 		return ctrl.Result{}, err
 	}
 	if envelope != nil {
-		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+		releaseCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
+		done, err := r.ensureRuntimeDeleted(releaseCtx, orchestrator, sandbox)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
 		}
 		// The checkpoint address is persisted: node-local task records are
 		// best-effort cleanup while the assignment still resolves the Fastlet.
-		if err := orchestrator.DeleteCheckpoint(ctx, sandbox, checkpointID); err != nil {
+		if err := orchestrator.DeleteCheckpoint(releaseCtx, sandbox, checkpointID); err != nil {
 			var failure *fastletapi.FastletError
 			if !errors.As(err, &failure) || failure.Code != fastletapi.ErrorNotFound {
 				klog.FromContext(ctx).Error(err, "Checkpoint task cleanup deferred", "sandbox", sandbox.Name)

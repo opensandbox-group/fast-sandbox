@@ -24,6 +24,10 @@ const (
 	// tracestate that rode with it; both travel together.
 	AnnotationTraceParent = "sandbox.fast.io/traceparent"
 	AnnotationTraceState  = "sandbox.fast.io/tracestate"
+	// AnnotationTraceTarget scopes AnnotationTraceParent on a reusable Sandbox
+	// CR to the specific spec.state transition (Paused or Running) that wrote
+	// it, so an earlier transition's trace never leaks into a later reconcile.
+	AnnotationTraceTarget = "sandbox.fast.io/trace-target"
 	// AnnotationResourcePolicyHash identifies the Pool policy used to derive
 	// the diagnostic request projection.
 	AnnotationResourcePolicyHash    = "fast-sandbox.io/resource-policy-hash"
