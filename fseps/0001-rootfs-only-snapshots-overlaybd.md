@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
   - "@Yeaury"
 creation-date: 2026-11-05
-last-updated: 2026-11-18
+last-updated: 2026-12-04
 status: implemented
 ---
 
@@ -22,43 +22,55 @@ This proposal introduces **rootfs-only snapshots** on the OverlayBD (OCI) path: 
 
 ### Goals
 
-- Add a `mode` option to live sandbox snapshots (`CreateSandboxSnapshot` / `SandboxSnapshot` CRD): `Full` (default, unchanged) or `RootfsOnly`, **OverlayBD path only** in this proposal.
-- Produce a rootfs-only artifact as the existing OCI pair shape with a degenerate snapfiles layer, so resolution, digest addressing, immutable-tag publishing, and owner fencing are unchanged.
+- Add a `mode` option to live sandbox snapshots (`CreateSandboxSnapshot` / `SandboxSnapshot` CRD): `Full` (default, unchanged) or `RootfsOnly`, scoped to the **OverlayBD path** in this proposal (native/S3 parity landed in follow-up work).
+- Produce a rootfs-only artifact as a **single `<id>_rootfs` OCI image** carrying `VMManifest` and optional state files inside its OCI image config descriptor (no `<id>_snapfiles` image or ublkd attach at pack/boot metadata time), while remaining backward-compatible with historical two-image RootfsOnly pairs.
 - Make restore **data-driven**: the artifact's manifest declares the mode; the runtime branches on it. `CreateSandboxRequest`, `PauseSandboxRequest`, `ResumeSandboxRequest`, and `RestoreSpec` do not change.
-- Add the missing production cold-boot branch (today the driver is restore-only, `restore.go:3-12`) by reusing the template builder's boot recipe, including activation of the ADR-004 guest-kernel hook on nodes.
-- Capture a guest-filesystem-consistent rootfs without generating a RAM dump. The primary path bypasses `PUT /snapshot/create`, retains VM Pause, and measures guest filesystem freeze time separately from vCPU pause time.
+- Add the missing production cold-boot branch (today the driver is restore-only, `restore.go:3-12`) by reusing the template builder's boot recipe, including node-side guest-kernel distribution via `firecracker-runtime`.
+- Capture a guest-filesystem-consistent rootfs without generating a RAM dump. The primary path bypasses `PUT /snapshot/create`, drains dirty upper pages online before `VM.Pause`, retains `VM.Pause` only for the final delta flush and reflink cut, and measures pre-flush, guest freeze, vCPU pause, and cut latencies separately.
 
 ### Non-goals
 
 - Application-transaction consistency, multi-volume atomic snapshots, live upper restacking, or eliminating VM Pause. Applications must flush their own user-space state when they require transaction-level guarantees.
 
-- The S3/native artifact path. It can adopt the same mode later; this proposal rejects `RootfsOnly` there.
-- `PauseSandbox` (checkpoint kind) with rootfs-only semantics. Changing what "Paused and resumed" means for a live sandbox is a separate decision; `SnapshotKindCheckpoint + RootfsOnly` is rejected by validation in this proposal.
+- The S3/native artifact path was out of scope for the initial FSEP-0001 delivery (native/S3 `RootfsOnly` parity was added in follow-up work under a separate capability gate, `nativeRootfsOnlySnapshots`).
+- `PauseSandbox` (checkpoint kind) with rootfs-only semantics. Changing what "Paused and resumed" means for a live sandbox is a separate decision; `SnapshotKindCheckpoint + RootfsOnly` remains rejected by validation.
 - Diff or incremental memory snapshots (issue #56), same-node prewarming (#57), and manifest hashing overlap (#61).
-- Per-instance entrypoint or env overrides at boot time. Cold boot makes this possible later; it is not specified here.
+- Per-instance CPU, memory, or entrypoint overrides at boot time (CPU and memory overrides are specified separately in [FSEP-0005](0005-rootfs-only-create-overrides.md)).
 
 ## Proposal and tradeoffs
 
-### Artifact contract: a degenerate pair, self-describing
+### Artifact contract: single-image `<id>_rootfs` with OCI config metadata (and legacy pair compatibility)
 
-A rootfs-only snapshot keeps the exact shape of today's OCI checkpoint publish (`oci_checkpoint.go:100-158`, `pack.go:52-127`):
+An OverlayBD rootfs-only snapshot is published directly as a **single OCI image** (`cmd/fsb-vm/pack.go` `writeRootfsMetadataImage`, `internal/ocitemplate/rootfs_metadata.go`):
 
 ```
-<id>_rootfs:     layers = [...inherited parent layers (remote refs), frozen upper committed as one new zfile]
-<id>_snapfiles:  single ext4 layer containing manifest.json (+ optional vault/policy state files) — no vmstate.bin, no memfile
+<id>_rootfs:
+  annotations:
+    io.fast-sandbox.rootfs-metadata: "v1"
+    io.fast-sandbox.rootfs.base-layers: "<N>" (when > 0)
+  config (bound by config.digest, <= 8 MiB):
+    standard OCI image config fields +
+    "io.fast-sandbox.rootfs-only.v1": {
+      "manifest": <VMManifest JSON, <= 1 MiB>,
+      "stateFiles": { "vault.json" (<= 4 MiB), "policy.json" (<= 1 MiB) } (optional)
+    }
+  layers = [...inherited parent layers (remote refs), frozen upper committed as one new zfile]
 ```
 
-The rootfs manifest is unchanged in shape; this is the key observation that makes the proposal cheap: **the rootfs half of the pair already is the disk-only snapshot**. Only the snapfiles half degenerates from a memory-sized layer to a kilobyte-scale one. `manifest.json` stays exactly where it is today — a plain file on the snapfiles ext4 layer (`cmd/fsb-vm/build.go:719`) — so it remains the pair's resolution anchor and the first artifact mounted at create (`cmd/fsb-vm/create.go:186-196`, where the ordering exists precisely because manifest.json supplies the rootfs size; it now also carries `snapshotMode` and `kernel.cmdline`). The degenerate snapfiles disk is no longer sized from `memoryMiB`; it becomes a small fixed ext4 holding manifest.json plus optional state files. `resolvePair` digest addressing, `pushImmutableManifest` one-shot tags, `layoutIndex` two-image validation, and checkpoint owner annotations all continue to work unmodified.
+The initial FSEP-0001 prototype kept the two-image pair shape (`<id>_rootfs` plus a kilobyte-scale `<id>_snapfiles` ext4 image carrying `manifest.json`). On `main`, the implementation evolved to eliminate the second image altogether for RootfsOnly publications:
 
-The shared `VMManifest` (`internal/artifacts/manifest.go`) gains the following additive, optional fields:
+- **Single-image publish (`fsb-vm pack --rootfs-only`).** `writeRootfsMetadataImage` encodes `VMManifest` and optional opaque state files (`vault.json`, `policy.json`) into the `<id>_rootfs` OCI image config blob (`EncodeRootfsConfig`), attaches the `io.fast-sandbox.rootfs-metadata: "v1"` manifest annotation, and writes a single-entry `layoutIndex`. Packing no longer builds an ext4 image or talks to `overlaybd-ublkd`, and publishing pushes only one manifest (`pushRootfsMetadataImage`). `manifest_ref` (`oci://repository@sha256:...`) points directly to the `<id>_rootfs` manifest digest; snapshot deletion (`deleteRootfsMetadataImage` in `internal/ocitemplate/pair.go`) deletes that single manifest.
+- **Zero-ublk metadata preparation on create.** When `ocitemplate.ResolveFrom` resolves a manifest annotated with `io.fast-sandbox.rootfs-metadata: "v1"`, it fetches and verifies the config blob (checking that `platform.snapshotMode == "rootfsOnly"` and that every state file's name, size, and SHA-256 matches `platform.stateFiles`). `fsb-vm create --prepare-only` (`prepareTemplateMetadata` in `cmd/fsb-vm/create.go`) writes `manifest.json` and any state files directly into the Sandbox mount directory, records `RootfsMetadataSHA256`, and attaches only the rootfs block device — no snapfiles ublk device, no ext4 mount, and no `ublkd.List` probe.
+- **Backward compatibility for legacy two-image RootfsOnly pairs.** Historical two-image RootfsOnly pairs (`<id>_rootfs` + degenerate `<id>_snapfiles` ext4) remain fully readable and deletable alongside Full snapshots. On the first create from a legacy pair, `acquireSharedSnapfiles` (`cmd/fsb-vm/shared_snapfiles.go`) mounts the snapfiles ext4 image, immediately copies its small metadata and state files into a plain host directory (`materializeRootfsOnlySnapfiles`), unmounts the ext4 image, releases the ublk device, and marks the shared entry `RootfsOnly: true`. Subsequent creates hit the `LOCK_SH` fast path (`tryAcquireMaterializedRootfsOnly`) and reuse the materialized host directory without holding a ublk device or ext4 mount.
+
+The shared `VMManifest` (`internal/artifacts/manifest.go`) carries the following additive, optional fields:
 
 - `platform.snapshotMode`: `"full"` (absent = full, for all existing manifests) or `"rootfsOnly"`.
-- `kernel.cmdline`: the complete kernel boot arguments needed to cold-boot the disk (captured from the source template's build; see the restore section). `kernel.version` already exists and becomes the node-side kernel asset key.
+- `platform.stateFiles`: optional map of state-file names (`vault.json`, `policy.json`) to size and SHA-256 digests, cross-checked against `stateFiles` in the OCI config on single-image resolution.
+- `kernel.cmdline`: the complete kernel boot arguments needed to cold-boot the disk (captured from the source template's build; see the restore section). `kernel.version` and `kernel.sha256` identify and attest the guest kernel asset.
 - `guestControl`: the template capability declaration described below; capture requires a live compatible helper in addition to this metadata.
 
-Why not a single image without the pair? Every consumer (`ocitemplate.ResolveFrom`, `resolvePair`, `ValidateDigestReference`, resume references recorded in `status.runtime.checkpoint` and `SandboxSnapshotStatus`) addresses the pair by the snapfiles manifest digest. Dropping the pair would churn the entire resolution contract for no functional gain. The degenerate snapfiles layer costs kilobytes.
-
-Why data-driven restore instead of a request field? The artifact knows what it is; the requesters should not have to say so, and pause/resume flows that carry only `{ManifestRef, ArtifactDigest}` keep working without protocol changes. This also matches the "snapshot content vs restore policy are orthogonal" split: a future `resumeWithoutMemory` option would be a request-side choice over a full artifact, the mirror image of this proposal.
+Why data-driven restore instead of a request field? The artifact knows what it is; the requesters should not have to say so, and create/restore flows that carry only `{ManifestRef, ArtifactDigest}` (or a single-image `oci://repository@sha256:...` ref) keep working without protocol changes. This also matches the "snapshot content vs restore policy are orthogonal" split: a future `resumeWithoutMemory` option would be a request-side choice over a full artifact, the mirror image of this proposal.
 
 ### RPC and contract changes
 
@@ -75,9 +87,9 @@ enum SnapshotMode {
 
 message CreateSandboxSnapshotRequest {
   // ... existing fields 1-4 unchanged ...
-  // mode selects what the snapshot persists. FULL (default) captures memory
-  // and device state; ROOTFS_ONLY persists only the writable rootfs layer and
-  // consumers boot from disk. ROOTFS_ONLY requires the OverlayBD artifact path.
+  // mode selects what the snapshot persists. FULL (default, also when
+  // UNSPECIFIED) captures memory and device state; ROOTFS_ONLY persists only
+  // the writable rootfs layer and consumers boot from disk.
   SnapshotMode mode = 5;
 }
 
@@ -87,7 +99,7 @@ message SandboxSnapshotInfo {
 }
 ```
 
-`CreateSandboxSnapshot` rejects `ROOTFS_ONLY` with `INVALID_ARGUMENT` before persisting the intent when the sandbox is not on the OCI path — the sandbox is not touched, matching the fail-fast style of the existing reentrancy checks (`fastpath/snapshot.go:117-131`). `SandboxSnapshotInfo.mode` reports the mode of an existing snapshot so clients can tell artifact classes apart.
+`CreateSandboxSnapshot` verifies that the target Fastlet advertises the required rootfs-only capability (`rootfsOnlySnapshots` for an OCI source, or `nativeRootfsOnlySnapshots` on the follow-up native/S3 path) before persisting intent — when unsupported, it fails fast without touching the sandbox, matching the style of the existing reentrancy checks (`internal/controlplane/fastpath/snapshot.go`). `SandboxSnapshotInfo.mode` reports the mode of an existing snapshot so clients can tell artifact classes apart.
 
 **SandboxSnapshot CRD** (`api/v1alpha2/sandboxsnapshot_types.go`):
 
@@ -97,17 +109,17 @@ message SandboxSnapshotInfo {
 type SandboxSnapshotMode string
 
 type SandboxSnapshotSpec struct {
-    SandboxRef  SandboxRef          `json:"sandboxRef"`
-    TemplateName string             `json:"templateName,omitempty"`
-    // Mode selects what the snapshot persists. RootfsOnly requires the
-    // OverlayBD artifact path and is rejected for checkpoint-style use.
-    Mode SandboxSnapshotMode        `json:"mode,omitempty"`
+    SandboxRef   SandboxRef          `json:"sandboxRef"`
+    TemplateName string              `json:"templateName,omitempty"`
+    // Mode selects what the snapshot persists. RootfsOnly persists only the
+    // writable rootfs layer and is rejected for checkpoint-style use.
+    Mode SandboxSnapshotMode         `json:"mode,omitempty"`
 }
 ```
 
 The spec stays immutable by convention (one-shot intent). Normalize absent, UNSPECIFIED, and explicit Full before computing `SnapshotSpecHash`, preserving existing Full hashes. A replay that changes the effective mode is rejected as spec drift.
 
-**Fastlet protocol** (`internal/protocol/fastlet/types.go`): `SnapshotSpec.Mode` (`full` default / `rootfsOnly`). `validateSnapshotRequest` (`internal/fastlet/sandbox/snapshot.go:176-193`) rejects `rootfsOnly` for non-OCI sandboxes and for `SnapshotKindCheckpoint`.
+**Fastlet protocol** (`internal/protocol/fastlet/types.go`): `SnapshotSpec.Mode` (`full` default / `rootfsOnly`). `validateSnapshotRequest` (`internal/fastlet/sandbox/snapshot.go`) enforces capability qualification for `rootfsOnly` and rejects `SnapshotKindCheckpoint` with `rootfsOnly`.
 
 **Runtime contract** (`internal/runtime/contract/runtime.go`): `SnapshotInput.Mode` with the same two values. The contract requires confirmed guest filesystem freeze before VM Pause, an explicit storage barrier before upper capture, and bounded recovery of backend writes, VM execution, and guest filesystem writes on both success and failure paths. An unrecoverable source must be reported as unhealthy/lost, never as a successful snapshot with a healthy source.
 
@@ -128,47 +140,50 @@ sequenceDiagram
     participant F as Fastlet
     participant G as Guest control agent
     participant V as Firecracker
-    participant O as Storage quiesce integration
+    participant O as Host block / OverlayBD storage
     F->>F: Validate capabilities and reserve capture space
+    F->>O: Online two-stage pre-flush (chunked sync_file_range + upper fdatasync)
     F->>G: Freeze root filesystem with operation token
     G-->>F: Confirm freeze completed
     F->>V: Pause VM
-    F->>O: Drain and flush through validated replacement path
+    F->>O: Authoritative block fsync (delta flush)
     O-->>F: Stable upper boundary confirmed
-    F->>F: Copy upper data and index under protection
-    F->>O: Release any acquired backend protection
+    F->>F: Copy upper data and index (strict reflink by default)
     F->>V: Resume VM
     F->>G: Thaw root filesystem
     G-->>F: Confirm filesystem writable again
-    F->>F: Commit and publish independent captured files
+    F->>F: Pack single-image <id>_rootfs and publish asynchronously
 ```
 
-1. **Preflight.** Verify guest freeze/thaw support, a tested storage-quiesce capability, boot metadata, ownership/generation, and reserved space before freezing. Existing templates without the required guest protocol or boot recipe are rejected until rebuilt or explicitly migrated. Rootfs-only is not silently converted to Full.
-2. **Guest freeze.** An authenticated, privileged guest control channel performs the filesystem freeze operation, such as `FIFREEZE` on the ext4 root mount, while vCPUs are still running. Plain `sync` is insufficient: writes can occur between sync completion and Pause. Freeze/thaw must be serialized, idempotent for an operation token, and usable without writing to the frozen filesystem. The agent must enforce a bounded freeze lease/watchdog and report whether protection expired. A lost acknowledgement is an ambiguous freeze, not proof that no freeze occurred.
-3. **Pause.** Pause vCPUs only after freeze confirmation. Prevent overlapping lifecycle/capture operations. If the freeze lease expires before Pause, abort capture. Lease expiry while paused must also invalidate capture unless the protected interval is conclusively established; recovery resumes the VM before requesting guest thaw.
-4. **Backend barrier, drain, and flush.** Establish an explicit boundary that allows earlier writes to complete while preventing later mutations from racing capture. Account for Firecracker file-engine work, kernel block-device writeback, ublk requests, and OverlayBD data/index state. Verify the virtio cache/flush configuration and propagate failures across the supported stack. A barrier that blocks the writes needed to drain can deadlock. Empty ublkd queues or unchanged upper file sizes/timestamps are not a completion proof.
-5. **Cut.** With the boundary held, reuse the copying machinery in `captureOCIUpper`: reflink, sparse extent copy, or sparse scan, producing independent `rootfs.upper.data/index` and `rootfs-upper.json`. The helper's existing snapshot-create precondition must be satisfied by the validated replacement path; the copy implementation remains reusable. Two reflinks are not a multi-file transaction: protection remains held until both files and their capture metadata are complete. v1 does not seal or restack the live upper. A partial capture is never published.
-6. **Recover the source.** Release any explicitly acquired backend protection, Resume vCPUs, and confirm guest thaw, in that order. Only then hand independent capture files to asynchronous commit, pack, squash, and push. Upload failure must not refreeze the source.
+1. **Preflight.** Verify guest freeze/thaw support, deployment-derived qualification, boot metadata, ownership/generation, and reserved space before any capture side effects. Existing templates without the required guest protocol or boot recipe are rejected until rebuilt or explicitly migrated. Rootfs-only is not silently converted to Full.
+2. **Online pre-flush (`preFlushRootfsSource` in `rootfs_capture_linux.go`).** Before persisting the capture journal or freezing the guest, Fastlet drains dirty upper pages while the VM continues running normally. On the OCI path (`preFlushOCIBlockAndUpper`), this runs in two chunked stages: (a) 16 MiB sequential `sync_file_range` windows on `/dev/ublkb*` to push host block-device page-cache dirties through `overlaybd-ublkd` without issuing a monolithic multi-GiB `UBLK_IO_OP_FLUSH` that would stall Firecracker's `Sync` VMM event loop (shared by `virtio-blk` and `virtio-net`), followed by (b) 32 MiB `sync_file_range` windows plus `fdatasync` on the host XFS `writable_data` and `writable_index` files. Per-chunk context cancellation aborts cleanly before any VM pause occurs.
+3. **Guest freeze.** An authenticated, privileged guest control channel performs the filesystem freeze operation (`FIFREEZE` on the ext4 root mount) while vCPUs are still running. Plain `sync` is insufficient: writes can occur between sync completion and Pause. Freeze/thaw must be serialized, idempotent for an operation token, and usable without writing to the frozen filesystem. The agent enforces a bounded freeze lease/watchdog and reports whether protection expired. A lost acknowledgement is an ambiguous freeze, not proof that no freeze occurred.
+4. **Pause.** Pause vCPUs only after freeze confirmation. Prevent overlapping lifecycle/capture operations. Compute the freeze deadline after persisting the freezing journal phase; if the freeze lease expires before Pause, abort capture. Lease expiry while paused also invalidates capture unless the protected interval is conclusively established; recovery resumes the VM before requesting guest thaw.
+5. **Backend flush (`flushCapturedBlock`).** With vCPUs paused and the Sync block engine quiescent, issue the authoritative `unix.Fsync` on the verified `/dev/ublkb*` block device to commit the small post-pre-flush delta and metadata through `overlaybd-ublkd` to the backing upper files. Because bulk dirty pages were drained in step 2, this flush completes in milliseconds even for multi-GiB dirty uppers.
+6. **Cut (`captureOCIUpper` in `oci_upper.go`).** With the boundary held, copy `writable_data` and `writable_index` into staging and emit `rootfs-upper.json`. On `StateRoot`s that passed the startup `FICLONE` probe (`reflinkQualified`), Fastlet enforces **strict reflink (`FICLONE`)** by default and rejects silent fallback to sparse/full copies (which would stall the pause window for seconds); non-reflink fallback is available only via explicit opt-in (`FAST_SANDBOX_UPPER_COPY_ALLOW_FALLBACK`, bounded by `FAST_SANDBOX_UPPER_COPY_FALLBACK_MAX_BYTES`). Two reflinks are not a multi-file transaction: protection remains held until both files and their capture metadata are complete. v1 does not seal or restack the live upper. A partial capture is never published.
+7. **Recover the source.** Resume vCPUs and confirm guest thaw, in that order. If source recovery fails, Fastlet temporarily suspends the Sandbox's Proxy route via `POST /v1/routes/{sandboxUID}/availability` without deleting the route generation until reconciliation completes. Only after confirmed recovery are the independent captured files handed to asynchronous single-image pack, squash, and push. Upload failure must not refreeze the source.
 
-**Implementation gate.** The current FSB clients do not expose a standalone VMM disk-drain or ublkd quiesce API. The above is a required protocol, not a claim that these calls already exist. Do not rely on RAM-dump duration to allow incidental backend work to finish. Before enabling RootfsOnly, the implementation must specify and test the concrete guest channel and backend operations, including the proof that no delayed VMM write can arrive after the acknowledged boundary. In particular, guest freeze completion must be validated against actual cache/flush semantics; backend idle polling is not a substitute. If the deployed stack cannot provide this boundary without a VMM change, keep the mode disabled and revisit the alternative below instead of weakening consistency.
+**Implementation gate (satisfied for the Sync-engine Firecracker 1.17.0 stack).** The deployed capture path enforces the Sync block engine (`rootfsCaptureBoundary.validate()`), Firecracker 1.17.0 (fixing the plain Pause → Resume vsock regression seen in v1.16.1), exclusive OverlayBD device binding (`ublkd.ListSocket`), online two-stage pre-flush (`preFlushOCIBlockAndUpper`), paused `unix.Fsync(device)`, and strict reflink copy (`captureOCIUpper`). Async VMM file engines remain excluded until an explicit drain boundary is qualified for them; backend idle polling is never used as a completion proof.
 
 **Failure recovery.** Persist capture phase, source generation, operation token, and cleanup obligations before issuing freeze/Pause/barrier actions. Cleanup runs on success, errors, timeouts, and cancellation, with its own bounded context rather than an already-cancelled request context. Fastlet restart reconciles unfinished operations. Resolve ambiguous Pause outcomes under the lifecycle fence; resolve freeze/barrier outcomes using the terminal-token and late-completion rules below, not status polling or idempotency alone; release backend protection before Resume and thaw only after the guest can execute. A timed-out request does not cancel an in-flight VMM or storage operation. Discard an ambiguous capture and establish completion or failure before ordering Resume, thaw, or a successor operation. If completion cannot be established within the recovery budget, quarantine the source for reconciliation. A watchdog alone cannot thaw a paused VM. If Resume or thaw cannot be confirmed, mark the source unhealthy/lost and fail the operation; VMM death cannot be repaired by Resume. Do not report success merely because captured files exist.
 
-**Resources and packaging.** Reserve space for the upper copy, pack/squash intermediates, and metadata with concurrent admission accounting; rootfs-only has no RAM-sized spill or staging allocation. Derive the reservation from actual copy/packing behavior rather than assuming a fixed `2*upper` formula. Full snapshots retain their existing spill behavior. `fsb-vm pack --rootfs-only` stops requiring vmstate/memory files and writes metadata-only snapfiles; lower inheritance, zfile commit, and pair publishing are reused.
+**Resources and packaging.** Reserve space for the upper copy, pack/squash intermediates, and metadata with concurrent admission accounting; rootfs-only has no RAM-sized spill or staging allocation. Derive the reservation from allocated upper blocks (`allocatedUpperBytes`) rather than assuming a fixed `2*upper` formula. Full snapshots retain their existing spill behavior. `fsb-vm pack --rootfs-only` stops requiring vmstate/memory files or `overlaybd-ublkd`, and writes the single-image `<id>_rootfs` artifact (`writeRootfsMetadataImage`) while reusing lower inheritance, zfile commit, and layer-tail squashing.
 
-**Latency.** Removing the RAM dump eliminates that component of capture cost, not all pauses. Report guest freeze-to-thaw time, vCPU Pause-to-Resume time, upper-copy time, and publish time separately. Sparse-copy fallback can dominate the protected interval. The historical 512MiB spill measurement is a comparison baseline, not a guarantee for this new protocol.
+**Latency.** Removing the RAM dump eliminates that component of capture cost, and online two-stage pre-flush plus strict reflink keeps the protected pause window to a few milliseconds even for multi-GiB dirty uppers. Report `snapshot.pre_flush`, `snapshot.freeze`, `snapshot.flush`, `snapshot.upper_copy`, and publish timings separately via OTel spans. Sparse-copy fallback is rejected by default on reflink-qualified `StateRoot`s so fallback copies cannot silently dominate the protected interval.
 
-### Deployment-derived qualification (Issue #184)
+### Deployment-derived qualification (Issues #184 and #224)
 
-The default OverlayBD deployment uses the source instance's persisted managed Firecracker selection. Versioned delivery verifies the executable pair; capture compares the running VMM with that selected binary, rather than a separate global checksum manifest. Only Firecracker 1.17.0 is accepted for capture, including custom binaries; an explicit digest cannot bypass this lifecycle gate. Older templates keep their selected version and Full restore rules. This does not enable cross-version restoration or rewrite manifests.
+The default OverlayBD deployment uses the source instance's persisted managed Firecracker selection ([FSEP-0002](0002-firecracker-multi-version-delivery.md)). Versioned delivery verifies the executable pair; capture compares the running VMM with that selected binary, rather than a separate global checksum manifest. Only Firecracker 1.17.0 is accepted for capture; older templates keep their selected version and Full restore rules. This does not enable cross-version restoration or rewrite manifests.
 
-The kernel expectation comes from the source manifest's boot provenance. Resolve the OCI `current` link once per qualification so its checksum entries and `REVISION` belong to one release, and require `REVISION` to match the checksum-manifest digest. The node daemon always attempts to publish its observed process digest bound to the socket and boot ID. Fastlet compares that observation with the release bundle expectation. Attestation failure revokes the record and disables RootfsOnly without stopping healthy Full storage operation.
+The qualification contract (`internal/runtime/firecracker/rootfs_qualification.go`) is derived entirely from the deployment with no authored profile or environment override (`FAST_SANDBOX_ROOTFS_QUALIFICATION` was removed in #225):
 
-`FAST_SANDBOX_ROOTFS_QUALIFICATION` is an optional partial override; explicit malformed values or `exclusiveExt4: false` reject capture. The standard managed VMM directory and state root imply the platform's exclusive-ext4 deployment contract; custom topologies must declare it explicitly, and custom VMMs require an explicit digest. Filesystem detection alone cannot establish absence of raw block, swap or host bypass writers. FSB components are upgraded together; no mixed-FSB-release compatibility is promised. Release validation still qualifies the shipped kernel/storage/VMM combination.
+- The kernel expectation comes from the source manifest's `kernel.sha256` boot provenance.
+- The OCI `current` link (`/opt/fast-sandbox/oci/current`) is resolved once per qualification so its `SHA256SUMS` (`libexec/overlaybd-ublkd`) and `REVISION` belong to one release, and `REVISION` must match the `SHA256SUMS` digest. The node daemon publishes its observed process digest bound to the socket and boot ID, and Fastlet compares that observation with the release bundle expectation; attestation failure revokes the record and disables RootfsOnly without stopping healthy Full storage operation.
+- The standard managed VMM directory (`/opt/fast-sandbox/firecracker`) and standard `StateRoot` (`/var/lib/fast-sandbox/firecracker`) imply the platform's exclusive-ext4 deployment contract; relocated or non-standard topologies cannot attest the absence of host-side bypass writers and reject capture fail-closed. FSB components are upgraded together; no mixed-FSB-release compatibility is promised. Release validation still qualifies the shipped kernel/storage/VMM combination.
 
 ### Guest control: ownership, delivery, and capability gate
 
-**Proposed v1 decision, pending maintainer acceptance.** FSB owns a dedicated `fsb-guest-control` helper and host client, separate from execd and the user-facing data plane. Use a private virtio-vsock control channel for the minimal protocol below, keeping privileged filesystem control independent of user networking, execd availability, and its release cycle. The cost is a new helper and device/template integration. This is new implementation work, not an existing FSB capability. Mandatory guest-filesystem consistency adds helper, device, and template dependencies beyond simply removing a memory dump; accepting this draft explicitly accepts that scope. No OpenSandbox API or execd change is required for freeze/thaw.
+FSB owns a dedicated `fsb-guest-control` helper (`internal/guestcontrol/`) and host client, separate from execd and the user-facing data plane. It uses a private virtio-vsock control channel for the minimal protocol below, keeping privileged filesystem control independent of user networking, execd availability, and its release cycle. No OpenSandbox API or execd change is required for freeze/thaw.
 
 | Owner / component | Required delivery |
 |---|---|
@@ -184,7 +199,7 @@ The helper opens the root mount before freezing. Its control loop, state, watchd
 
 The additive manifest declaration is `guestControl: { protocol: "fsb-freeze-v1", transport: "vsock", port: <reserved-port>, helperVersion: <version> }`. The implementation reserves one port consistently across builder and runtime. The builder must validate the helper, guest-kernel vsock support, device configuration, and freeze/thaw behavior before emitting the declaration. Fastlet requires both this declaration and a live handshake reporting compatible protocol, current agent epoch, and the expected root mount. Missing declaration, unsupported version, failed probe, or incompatible restored-device configuration rejects RootfsOnly before freeze. Old templates remain usable for Full but must be rebuilt to gain this capability; adding metadata alone is not a migration. Rootfs-only descendants retain the helper and declaration, which are revalidated before a subsequent capture.
 
-**Builder injection is unconditional on the OverlayBD build path, with no opt-out.** An earlier implementation gated the helper injection and the build-time freeze/thaw probe behind an `FSB_GUEST_CONTROL_ENABLED` environment variable read only by the builder binary. That switch had no deployment surface: the build Pod's environment is a platform-owned, closed list and no chart value, controller flag, or sample set the variable, so no deployment could ever enable it and every built template lacked the declaration. The gate is removed instead of propagated. OverlayBD builds always inject the statically linked helper, start it from guest-init, and run the probe; an incompatible helper or guest vsock stack fails the build instead of shipping a template that silently cannot capture, and the probe, not operator configuration, is the validation gate. The capability is inert unless a capture uses the control channel, so the helper and vsock device cost nothing at runtime for Full snapshots and Pause/Resume. Native (object-store) templates do not carry the helper because rootfs-only capture is OverlayBD-only. Existing templates are unchanged; rebuilding remains the documented migration path, and capture-time revalidation (declaration plus live freeze/thaw handshake) keeps a broken helper from passing a qualified runtime.
+**Builder injection is unconditional on supported build paths, with no opt-out.** An earlier implementation gated the helper injection and the build-time freeze/thaw probe behind an `FSB_GUEST_CONTROL_ENABLED` environment variable read only by the builder binary. That switch had no deployment surface: the build Pod's environment is a platform-owned, closed list and no chart value, controller flag, or sample set the variable, so no deployment could ever enable it and every built template lacked the declaration. The gate was removed instead of propagated: template builds inject the statically linked `/usr/local/sbin/fsb-guest-control` helper (port `1234`), start it from `guest-init`, and run the live freeze/thaw probe; an incompatible helper or guest vsock stack fails the build instead of shipping a template that silently cannot capture, and the probe, not operator configuration, is the validation gate. The capability is inert unless a capture uses the control channel, so the helper and vsock device cost nothing at runtime for Full snapshots and Pause/Resume. Existing templates built before helper injection are unchanged; rebuilding remains the documented migration path, and capture-time revalidation (declaration plus live freeze/thaw handshake) keeps a broken helper from passing a qualified runtime.
 
 ### Operation protocol: cancellation fences late completion
 
@@ -223,7 +238,7 @@ Fastlet persists the terminal decision before sending cleanup, preventing a rest
 
 ### Replacement drain/flush path: implementation obligations
 
-Fastlet's Firecracker runtime adapter coordinates the capture; the runtime/storage integration owns the replacement completion boundary and its acknowledgement. The concrete API mapping and Linux/KVM/ublk PoC remain prerequisites for enabling the mode. The primary design still bypasses snapshot/create and produces neither RAM nor temporary vmstate. Selecting a custom snapshot API would be a separate design decision.
+Fastlet's Firecracker runtime adapter coordinates the capture (`rootfs_coordinator.go`, `rootfs_capture_linux.go`); the primary implementation bypasses `snapshot/create` and produces neither RAM nor temporary vmstate, qualified on Firecracker 1.17.0 with the Sync block engine. Selecting a custom snapshot API or enabling async I/O engines would require a separate qualification update.
 
 **What a bypass implementation must actually supply.** The current FSB client has no standalone VMM disk-drain API. Calling host `sync`, fsyncing upper files, or polling ublkd cannot observe all VMM-owned in-flight work. A dedicated VMM quiesce operation could reuse existing internals rather than reimplementing them, but it would still require a reviewed API and VMM release. The minimum obligations are:
 
@@ -260,21 +275,24 @@ This alternative is not an automatic fallback. Adopting it requires a reviewed u
 
 ### Restore: booting a new sandbox from a rootfs-only artifact
 
-`EnsureSandbox`'s OCI branch learns one branch point. `readPreparedOCIMetadata` (`oci.go:218-262`) reads the manifest from the (tiny, shared-cached) degenerate snapfiles mount; when `platform.snapshotMode == "rootfsOnly"` the driver takes the new **boot path** instead of `LoadSnapshot`:
+`EnsureSandbox`'s OCI branch learns one branch point. `readPreparedOCIMetadata` (`oci.go`) reads `manifest.json` from the Sandbox's prepared metadata directory; when `platform.snapshotMode == "rootfsOnly"` the driver takes the **boot path** instead of `LoadSnapshot`:
 
-1. `fsb-vm create --prepare-only` keeps the attachment order but gains mode-aware validation: resolve the pair, attach the rootfs device (all layers as lowers, lazy range-read from the registry, fresh blank hybrid upper), acquire the ublk lease. The acquire order is untouched — the degenerate snapfiles still attaches and mounts **first**, because manifest.json on it supplies the rootfs virtual size and now the mode and boot cmdline; degenerate snapfiles ride the existing shared-snapfiles cache, whose key dedupes by layers and credential scope as today, so many sandboxes from the same artifact share one KB-scale mount. Chain snapshots also keep working unchanged: `captureOCIUpper` reads the source manifest from the current sandbox's snapfiles mount, degenerate or not.
-2. `prepareOCIInstance` skips the vmstate/memfile bind mounts and instead bind-mounts the **guest kernel** into the jail root.
-3. The driver issues the boot sequence, reusing the builder's proven recipe (`cmd/sandboxtemplate-builder/snapshot_stage.go:335-393` and `cmd/fsb-vm/build_firecracker.go:135-216` are the references; the runtime `Client` already exposes the calls):
-   - `PUT /machine-config` from `manifest.machine` (`smt=false`; CPU template chosen by host vendor as at build time — **not** required to match the source snapshot's template).
+1. `fsb-vm create --prepare-only` performs mode-aware resolution and preparation:
+   - **Single-image RootfsOnly artifacts (current default):** `ocitemplate.ResolveFrom` decodes and verifies `RootfsMetadata` from the `<id>_rootfs` OCI image config; `prepareTemplateMetadata` (`cmd/fsb-vm/create.go`) writes `manifest.json` and any verified state files directly into the Sandbox mount directory, records `RootfsMetadataSHA256`, and attaches **only** the rootfs block device (all layers as lowers, lazy range-read from the registry, fresh blank hybrid upper) under an exclusive ublk lease — no snapfiles ublk device or ext4 mount is created.
+   - **Legacy two-image RootfsOnly pairs (backward compatibility):** `acquireSharedSnapfiles` (`cmd/fsb-vm/shared_snapfiles.go`) attaches and mounts the degenerate snapfiles ext4 image on first use, immediately copies the small metadata/state files into a plain host directory (`materializeRootfsOnlySnapfiles`), unmounts the ext4 image, and releases the ublk device. Subsequent creates reuse that materialized host directory via the `LOCK_SH` fast path (`tryAcquireMaterializedRootfsOnly`) with zero ublk device or mount overhead.
+   - Chain snapshots work unchanged for both formats: `readPreparedOCIManifest` reads `manifest.json` from the Sandbox's mount directory regardless of whether it was written from OCI config or materialized from a legacy pair.
+2. `prepareRootfsBootInstance` (`rootfs_boot.go`) skips vmstate/memfile bind mounts and instead pins and bind-mounts the verified **guest kernel** into the jail root (`kernel_cache.go`).
+3. The driver issues the boot sequence, reusing the builder's proven recipe (`cmd/sandboxtemplate-builder/snapshot_stage.go` and `cmd/fsb-vm/build_firecracker.go` are the references; the runtime `Client` exposes the calls):
+   - `PUT /machine-config` from `manifest.machine` (or validated per-create overrides per [FSEP-0005](0005-rootfs-only-create-overrides.md); `smt=false`; CPU template chosen by host vendor as at build time — **not** required to match the source snapshot's template).
    - `PUT /balloon` (free-page-reporting) and `PUT /entropy` (virtio-rng; together with `random.trust_cpu=on` this is required or execd's RNG blocks forever at session-id generation).
-   - `PUT /boot-source` with the node kernel asset and `manifest.kernel.cmdline`. The cmdline is captured at template build and carries the baked network (`ip=172.30.0.3::172.30.0.1:...::eth0:off`), `init=<guest-init path>`, `root=/dev/vda rw`, and console arguments — identical strings to `snapshot_stage.go:124-126`.
+   - `PUT /boot-source` with the node kernel asset and `manifest.kernel.cmdline`. The cmdline is captured at template build and carries the baked network (`ip=172.30.0.3::172.30.0.1:...::eth0:off`), `init=<guest-init path>`, `root=/dev/vda rw`, and console arguments.
    - `PUT /drives/rootfs` with the relative `rootfs.dev` path (the existing drive-naming contract).
    - `PUT /network-interfaces/eth0` with the slot tap and the manifest's baked guest MAC.
-   - Configure the private vsock device and host socket declared by `guestControl`; the runtime client and template builder gain this new wiring.
+   - Configure the private vsock device and host socket declared by `guestControl`.
    - `InstanceStart`.
-4. Admission deltas versus restore: `requireStaticGuestNetwork` stays (the boot cmdline needs the baked network); `checkRestoreCompatibility` is **exempted** — CPU family/model/stepping, CPU template, and exact-Firecracker-version matching are vmstate constraints and do not apply to a boot. Apply this separation in the CLI `validateManifest`, shared `VMManifest.Validate`, and driver, not only `checkRestoreCompatibility`: the CLI validates before returning from `--prepare-only`. Keep architecture, schema, machine, kernel/boot and device checks. Source CPU identity is provenance, not cold-boot admission; application ISA and guest-kernel compatibility still constrain portability.
+4. Admission deltas versus restore: `requireStaticGuestNetwork` stays (the boot cmdline needs the baked network); `checkRestoreCompatibility` is **exempted** — CPU family/model/stepping and CPU template matching are vmstate constraints and do not apply to a boot. Cold-boot compatibility (`checkRootfsBootCompatibility` in `rootfs_boot.go`) validates architecture, schema, machine, kernel/boot, device checks, and a supported Firecracker version. Source CPU identity is provenance, not cold-boot admission; application ISA and guest-kernel compatibility still constrain portability.
 
-**Guest kernel assets (activating the ADR-004 hook).** `resolveKernel` (`create.go:353-367`) already defines `<kernel-dir>/vmlinux-<manifest.kernel.version>` but only as an existence check on the standalone path. This proposal activates it: the runtime-agent installs kernel bundles next to the OCI tool bundle using the same immutable release-dir channel (`/opt/fast-sandbox/oci/releases/<digest>` style); `hostready.CheckOCI` verifies `vmlinux-<version>` presence and exports a node label; `fsb-vm create` records the resolved `kernel_path` in `state.json` (also under `--prepare-only`, where the check currently returns early); the driver reads it for the boot-source call. Nodes without the required kernel fail before VM boot; any metadata attachment already acquired must be cleaned up. Snapshot creation needs the boot recipe and guest/storage capture capabilities, but not a host-local boot kernel. Kernel verification today is filename-convention only; recording the kernel blob digest in the manifest for verification at boot is a hardening follow-up listed under open questions.
+**Guest kernel assets.** Bundled guest kernels are distributed to nodes by `firecracker-runtime` (`internal/runtime/firecracker/agent/hostready/kernel_assets.go`) under `{AssetsDir}/kernels` (default `/opt/fast-sandbox/firecracker/kernels`) with atomic installation and merged `SHA256SUMS`. Fastlet resolves `vmlinux-<manifest.kernel.version>` via `rootfsKernel` (`internal/runtime/firecracker/rootfs_boot.go`), searching configured `kernelPath`, `{vmmDir}/kernels`, `/opt/fast-sandbox/firecracker/kernels`, and legacy `/usr/local/share/firecracker`, and pins verified kernels under `<StateRoot>/pinned-kernels` (`kernel_cache.go`) keyed by file identity to avoid per-create re-hashing. Nodes without a matching kernel fail before VM boot and clean up any prepared resources. Snapshot creation needs the boot recipe (`kernel.version`, `kernel.sha256`, `kernel.cmdline`) and guest/storage capture capabilities, but not a host-local boot kernel.
 
 **How the sandbox becomes usable: guest-init, execd, entrypoint.** Reuse the builder's bootstrap contract, with the new FSB control helper started before user workloads:
 
@@ -326,17 +344,17 @@ flowchart LR
 | Route/credentials | Host-side, unchanged | Host-side, unchanged |
 | Resume latency | Milliseconds (restore) | Seconds (boot + readiness re-probe) |
 | CPU compatibility | FMS + CPU template + exact Firecracker version | Architecture and cold-boot contract; application ISA must be supported |
-| Artifacts | Pair + memory-sized snapfiles | Pair + kilobyte snapfiles |
+| Artifacts | Pair (`_rootfs` + memory-sized `_snapfiles`) | Single `<id>_rootfs` image with metadata in OCI config (legacy two-image pairs still readable/deletable) |
 | First-request latency | Guest network stack warm | ARP/neighbor caches cold; first request slower (observed pattern: sub-second settle) |
 
 Explicit constraints:
 
-- **OverlayBD path only.** `RootfsOnly` with the S3/native artifact format is rejected by validation on every layer.
+- **Capability-gated per backend.** This proposal defined the OverlayBD (`rootfsOnlySnapshots`) path; native/S3 `RootfsOnly` parity landed in follow-up work under its own `nativeRootfsOnlySnapshots` capability gate. Unsupported nodes reject capture before side effects.
 - **Template kind only.** `SnapshotKindCheckpoint + RootfsOnly` is rejected; `PauseSandbox` is untouched and keeps producing full checkpoints.
-- **Kernel-present nodes.** Booting a rootfs-only artifact requires the node kernel asset matching `manifest.kernel.version`; admission fails fast when the hostready label is absent.
+- **Kernel-present nodes.** Booting a rootfs-only artifact requires a node kernel asset under the distributed kernel directory (`{vmmDir}/kernels` or `/opt/fast-sandbox/firecracker/kernels`); admission fails before VM boot when unavailable.
 - **Guest contract.** The injected guest-init is idempotent (verified by code audit: mount guards, tmpfs masking, stateless readiness loops). `bootstrap.sh` ships in the execd image outside this repository; its re-run behavior — notably the MITM CA trust-store installation — is an upstream contract item this proposal adds to the execd image's verification checklist. Application-level restart idempotency (locks, one-time migrations) is the user's responsibility and is documented as such.
-- **Layer chain growth.** Each rootfs-only snapshot commits one new zfile layer over the inherited lowers; the 24-layer/16-layer squash with the never-merged `BaseLayers` boundary (`pack.go:228-257`) applies unchanged. Cheaper snapshots invite more frequent checkpointing, which accelerates chain growth and squash-driven blob pulls (`ensureLocalBlob`); per-mode squash thresholds are an open question below.
-- **One-directional artifact class.** A rootfs-only pair cannot later be "upgraded" to a full pair: the memory of that moment is gone. Semantically this is the same as any missed snapshot; stating it prevents surprises.
+- **Layer chain growth.** Each rootfs-only snapshot commits one new zfile layer over the inherited lowers; the 24-layer/16-layer squash with the never-merged `BaseLayers` boundary (`pack.go`) applies unchanged. Cheaper snapshots invite more frequent checkpointing, which accelerates chain growth and squash-driven blob pulls (`ensureLocalBlob`); per-mode squash thresholds remain an open tuning area.
+- **One-directional artifact class.** A rootfs-only artifact cannot later be "upgraded" to a full pair: the memory of that moment is gone. Semantically this is the same as any missed snapshot; stating it prevents surprises.
 
 ### Tradeoffs, risks, and open questions
 
@@ -346,12 +364,12 @@ The main tradeoff is resume latency and process continuity in exchange for artif
 2. **Filesystem and backend quiescence.** v1 requires confirmed guest freeze and a proven cross-layer barrier without snapshot-create. This is an enablement prerequisite, including bounded failure recovery, not a deferred correctness optimization.
 3. **bootstrap.sh re-run semantics** is owned outside this repository; treated as a contract item with an E2E guard (repeated boots from the same artifact).
 
-Open questions for review: per-mode squash thresholds; recording the kernel blob digest in the manifest and verifying at boot; whether `templateName`-addressed creation should require the label-based scheduling hint or rely on fastlet-side failure; the pause-kind (checkpoint) rootfs-only variant and the S3-path variant as separate follow-up proposals.
+Remaining open questions: per-mode squash thresholds; whether `templateName`-addressed creation should require a label-based scheduling hint or rely on fastlet-side failure; and the pause-kind (checkpoint) rootfs-only variant as a separate follow-up proposal.
 
 ## Compatibility
 
 - **Defaults preserve behavior.** `mode` absent or `UNSPECIFIED` means `Full` on every layer; all existing snapshots, manifests, and flows are byte-compatible. `platform.snapshotMode` absent means `full`, so every existing `VMManifest` decodes as before.
-- **Existing resources.** Existing full-snapshot artifacts are unaffected and remain resumable by old and new drivers. New rootfs-only artifacts are only bootable by drivers that implement this proposal; an older driver fails closed with an explicit restore validation error (the degenerate snapfiles layer has no `vmstate.bin`/`memfile`), never a silent full-restore attempt.
+- **Existing resources.** Existing full-snapshot artifacts are unaffected and remain resumable by old and new drivers. Historical two-image RootfsOnly pairs remain readable and deletable alongside single-image `<id>_rootfs` publications (with `shared_snapfiles.go` eagerly copying out metadata and releasing the ublk device on first mount). New single-image RootfsOnly artifacts are only bootable by drivers that understand `io.fast-sandbox.rootfs-metadata: "v1"`; an older driver fails closed during resolution or restore validation rather than silently attempting a Full restore.
 - **Version skew.** Old fastlets may ignore unknown JSON fields and silently execute Full. The controlplane must require an explicit rootfs-only capability before dispatch; the fastlet must verify local guest/storage prerequisites and validate the effective mode. Check the produced artifact mode before reporting success. Old controlplanes omit mode and continue using Full. Test real old binaries, not only rejecting stubs.
 - **Guest/template compatibility.** The new private helper protocol and vsock device require builder/runtime/kernel support plus a validated template declaration and live handshake. Old templates are rejected for RootfsOnly capture, not silently upgraded; their Full behavior remains unchanged. Full templates containing the new vsock device must pass restore/reconnect coverage before being advertised as capable.
 - **Public interfaces.** Additive only: proto enum plus one optional field on two messages; one optional CRD field with a default; internal protocol and runtime-contract structs gain one field. SDKs regenerate stubs (`make generate`); no SDK or CLI breaking change. `PauseSandbox`/`ResumeSandbox`/`CreateSandbox` requests are deliberately untouched (data-driven restore).
@@ -362,8 +380,8 @@ Open questions for review: per-mode squash thresholds; recording the kernel blob
 Unit (run anywhere, `make test SCOPE=unit`):
 
 - Mode plumbing through all four contract layers, including `SnapshotSpecHash` covering the new field (request_id replay with a changed mode must be rejected).
-- Validation matrix: `rootfsOnly` accepted for OCI template-kind; rejected for the S3 path, for `SnapshotKindCheckpoint`, unsupported guest/storage capabilities, and by the dispatch gate for a real old fastlet.
-- `validatePackBundle` rootfs-only branch (no vmstate/memfile requirement); `assembleSnapshotManifest` writes `snapshotMode` and `kernel.cmdline`; `dumpFootprintBytes` OCI branch without the memory term.
+- Validation matrix: `rootfsOnly` accepted for qualified OCI (and follow-up native) template-kind snapshots; rejected for `SnapshotKindCheckpoint`, unsupported guest/storage capabilities, and by the dispatch gate for a real old fastlet.
+- `validatePackBundleMode` and `writeRootfsMetadataImage` single-image rootfs-only packing (no vmstate/memfile or `ublkd` requirement, OCI config digest/size validation); legacy-pair `materializeRootfsOnlySnapfiles` copy-out and immediate ublk unmount; `assembleSnapshotManifest` writing `snapshotMode` and `kernel.cmdline`; `allocatedUpperBytes` staging capacity accounting without the memory term; two-stage online pre-flush and strict reflink policy (`oci_upper_test.go`, `rootfs_preflush_linux_test.go`).
 - Guest protocol state machines: thaw before freeze, duplicate messages, conflicting replay parameters, cancellation during blocking acquisition, expiry, lost acknowledgements, epoch changes, and stale generations. A terminal token never becomes held; no successor is admitted while compensation is pending.
 - Full manifest assembly for cold-booted descendants: replace A compatibility with the persisted effective B tuple, set Full mode, preserve disk lineage, reject missing/incarnation-mismatched records, and ignore later changes to the node-installed VMM binary. Verify both template-kind snapshots and checkpoint-kind artifacts.
 - Admission branch: `readPreparedOCIMetadata` dispatches on `platform.snapshotMode`; compatibility exemption applies only to `rootfsOnly`.
@@ -386,27 +404,28 @@ Acceptance criteria: confirmed guest filesystem consistency and backend capture 
 
 ## Rollout and rollback
 
-Rollout is per-request opt-in and capability-gated; the pieces land inert-first. This draft is not implementation-ready until the replacement drain/completion/flush path and stable capture boundary pass their PoC. Delivery is split as follows:
+Rollout is per-request opt-in and capability-gated; all four stages below are implemented on `main`. Delivery followed this progression:
 
 | Stage | Deliverable | Exit gate |
 |---|---|---|
-| 1. Protocol and storage feasibility | Guest protocol state machine and replacement drain/completion/flush PoC | Both late-completion races and delayed writes are covered, or return to design review |
+| 1. Protocol and storage feasibility | Guest protocol state machine and replacement drain/completion/flush path | Both late-completion races and delayed writes covered |
 | 2. Guest delivery | FSB helper, builder injection, private vsock wiring, manifest capability, and runtime handshake | New templates pass freeze/thaw and full-restore reconnect tests; old templates fail closed for RootfsOnly |
-| 3. Runtime and contracts | Recovery journal, generation fencing, mode plumbing and generated outputs, kernel asset delivery, cold-boot path with durable instance compatibility records, Full descendant manifest refresh, and protected upper capture | Integration, failure injection, and real version-skew tests pass with capture still disabled by default |
-| 4. Opt-in enablement | Workload latency budgets and documentation updates | Maintainer acceptance and successful consistency, portability, and recovery validation |
+| 3. Runtime and contracts | Recovery journal, generation fencing, mode plumbing and generated outputs, kernel asset delivery, cold-boot path with durable instance compatibility records, Full descendant manifest refresh, and protected upper capture | Integration, failure injection, and real version-skew tests pass |
+| 4. Opt-in enablement and post-GA optimizations | Single-image `<id>_rootfs` publishing with legacy-pair materialization, deployment-derived qualification (#225), online two-stage pre-flush and strict reflink policy (#333), and documentation updates | Consistency, portability, recovery, and near-zero downtime validation |
 
-Update `sandbox-snapshots.md`, `overlaybd-oci-sandboxes.md`, `artifact-manifest-reference.md`, and `pause-resume-snapshot-integration.md`, plus the execd-image reboot contract note. Guest freeze remains owned by FSB; execd only participates in the existing bootstrap/readiness contract.
+Keep `sandbox-snapshots.md`, `overlaybd-oci-sandboxes.md`, `artifact-manifest-reference.md`, and `pause-resume-snapshot-integration.md` synchronized with implementation changes, plus the execd-image reboot contract note. Guest freeze remains owned by FSB; execd only participates in the existing bootstrap/readiness contract.
 
-Signals to monitor: snapshot success/failure rates by mode, boot failure and readiness-timeout rates for rootfs-only images, pause-window and boot-latency histograms, layer counts and squash frequency on chains, node kernel-asset label coverage.
+Signals to monitor: snapshot success/failure rates by mode, boot failure and readiness-timeout rates for rootfs-only images, `snapshot.pre_flush`/`snapshot.freeze`/`snapshot.flush`/`snapshot.upper_copy` and boot-latency histograms, layer counts and squash frequency on chains, node kernel-asset coverage.
 
-Rollback triggers: boot failures or readiness timeouts above budget, any consistency finding on frozen images, or version-skew confusion. Rollback first disables new `mode=ROOTFS_ONLY` requests and new creates from rootfs-only templates, then finishes or reconciles in-flight captures using the owning protocol version. Do not remove helpers, any introduced quiesce services, or recovery state while protection may still be held; no component downgrade is required because full snapshots are the untouched default. Limits: rootfs-only artifacts already in the registry cannot be booted by rolled-back drivers (degenerate pair), and their disk data is only reachable by booting a new-mode driver from them or by re-snapshotting a sandbox that is still running from one. Kernel bundles left on nodes are harmless.
+Rollback triggers: boot failures or readiness timeouts above budget, any consistency finding on frozen images, or version-skew confusion. Rollback first disables new `mode=ROOTFS_ONLY` requests and new creates from rootfs-only templates, then finishes or reconciles in-flight captures using the owning protocol version. Do not remove helpers, any introduced quiesce services, or recovery state while protection may still be held; no component downgrade is required because full snapshots are the untouched default. Limits: single-image and legacy-pair rootfs-only artifacts already in the registry cannot be booted by rolled-back drivers that predate their format, and their disk data is only reachable by booting a compatible driver from them or by re-snapshotting a sandbox that is still running from one. Kernel bundles left on nodes are harmless.
 
 ## Related links (optional)
 
 - Reference model: E2B "Filesystem-only snapshots" (docs.e2b.dev/sandbox/filesystem-only-snapshots).
-- Implementation anchors: `internal/runtime/firecracker/{snapshot_driver,oci,oci_upper,oci_checkpoint,restore,driver,client}.go`, `cmd/fsb-vm/{create,pack,overlaybd,build_firecracker}.go`, `internal/ocitemplate/{registry,upper}.go`, `internal/artifacts/manifest.go`, `internal/fastlet/sandbox/snapshot.go`, `internal/controlplane/fastpath/snapshot.go`.
-- Related guides: `docs/guides/sandbox-snapshots.md`, `docs/guides/overlaybd-oci-sandboxes.md`, `docs/guides/snapshot-cpu-compatibility.md`, `docs/design/adr-fsb-vm-cli.en.md` (ADR-004 kernel hook).
-- Follow-ups: pause-kind rootfs-only variant; S3/native path parity; optional live restack and no-Pause capture; per-mode squash thresholds; kernel digest pinning; per-instance entrypoint override at boot.
+- Implementation anchors: `internal/runtime/firecracker/{snapshot_driver,rootfs_capture_linux,rootfs_coordinator,rootfs_qualification,rootfs_boot,kernel_cache,oci,oci_upper,oci_checkpoint,restore,driver,client}.go`, `cmd/fsb-vm/{create,pack,shared_snapfiles,overlaybd,build_firecracker}.go`, `internal/ocitemplate/{rootfs_metadata,pair,registry,upper}.go`, `internal/guestcontrol/`, `internal/artifacts/manifest.go`, `internal/runtime/firecracker/agent/hostready/kernel_assets.go`, `internal/fastlet/sandbox/snapshot.go`, `internal/controlplane/fastpath/snapshot.go`.
+- Related FSEPs and guides: [FSEP-0002](0002-firecracker-multi-version-delivery.md), [FSEP-0005](0005-rootfs-only-create-overrides.md), `docs/guides/sandbox-snapshots.md`, `docs/guides/overlaybd-oci-sandboxes.md`, `docs/guides/snapshot-cpu-compatibility.md`, `docs/design/adr-fsb-vm-cli.en.md`.
+- Completed follow-ups (tracked outside this FSEP): S3/native RootfsOnly parity (#181); deployment-derived qualification without `FAST_SANDBOX_ROOTFS_QUALIFICATION` (#185, #225); per-create CPU/memory overrides ([FSEP-0005](0005-rootfs-only-create-overrides.md), #231); legacy-pair eager materialization (#239); single-image `<id>_rootfs` publishing (#258); `firecracker-runtime` guest-kernel distribution (#327); online two-stage pre-flush and strict reflink policy (#333).
+- Remaining follow-ups: pause-kind rootfs-only variant; optional live restack and no-Pause capture; per-mode squash thresholds; per-instance entrypoint override at boot.
 
 ### Pinned E2B references
 
