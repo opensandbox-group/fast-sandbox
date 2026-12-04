@@ -259,9 +259,17 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	if destPlainHTTP {
 		pushOptions = append(pushOptions, ocitemplate.WithPlainHTTP(true))
 	}
+	snapshotType := artifacts.MemorySnapshotTypeFull
+	if plan.diffMemory {
+		snapshotType = artifacts.MemorySnapshotTypeDiff
+	}
 	pushCtx, pushSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.oci_push",
 		attribute.String("fast_sandbox.snapshot_mode", string(producedMode)),
+		attribute.String("fast_sandbox.snapshot_type", snapshotType),
+		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
 		attribute.Int64("fast_sandbox.size_bytes", sizeBytes),
+		attribute.Int64("fast_sandbox.memory_logical_bytes", plan.memoryLogicalBytes),
+		attribute.Int64("fast_sandbox.memory_allocated_bytes", plan.memoryAllocatedBytes),
 	)
 	published, err := ocitemplate.PushForCache(pushCtx, filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID), publication.destination, raw, credentials, pushOptions...)
 	observability.End(pushSpan, err)
@@ -281,6 +289,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	klog.FromContext(ctx).Info("firecracker snapshot published",
 		"snapshotId", plan.snapshotID, "backend", "oci", "mode", producedMode,
 		"manifestRef", ref, "sizeBytes", sizeBytes,
+		"diffMemory", plan.diffMemory, "memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
 		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
 	return &runtimecontract.SnapshotResult{SnapshotID: plan.snapshotID, ManifestRef: ref, ArtifactDigest: strings.TrimPrefix(parsed.Reference, "sha256:"), SizeBytes: sizeBytes, Mode: producedMode}, nil
 }

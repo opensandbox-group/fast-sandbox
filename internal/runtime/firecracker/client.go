@@ -55,6 +55,7 @@ type SnapshotNetworkOverride struct {
 type SnapshotLoadRequest struct {
 	SnapshotPath     string                    `json:"snapshot_path"`
 	MemBackend       SnapshotMemBackend        `json:"mem_backend"`
+	TrackDirtyPages  bool                      `json:"track_dirty_pages,omitempty"`
 	ResumeVM         bool                      `json:"resume_vm"`
 	NetworkOverrides []SnapshotNetworkOverride `json:"network_overrides,omitempty"`
 }

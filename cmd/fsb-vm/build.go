@@ -827,6 +827,10 @@ type manifestDigests struct {
 // the count of bottom rootfs layers belonging to the immutable template base; it
 // is stamped on the rootfs manifest so checkpoint lineages keep the boundary.
 func writeTemplatePair(layout artifactLayout, output outputNames, root []ocispec.Descriptor, snap ocispec.Descriptor, source string, fetched *fetchedImage, baseLayers int) (manifestDigests, error) {
+	return writeTemplatePairLayers(layout, output, root, []ocispec.Descriptor{snap}, source, fetched, baseLayers, 0)
+}
+
+func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, snap []ocispec.Descriptor, source string, fetched *fetchedImage, baseLayers, snapBaseLayers int) (manifestDigests, error) {
 	config, err := layout.installBytes(minimalImageConfig(), ocispec.MediaTypeImageConfig)
 	if err != nil {
 		return manifestDigests{}, err
@@ -837,10 +841,12 @@ func writeTemplatePair(layout artifactLayout, output outputNames, root []ocispec
 	for _, entry := range []struct {
 		name   string
 		layers []ocispec.Descriptor
-	}{{output.rootfsName(), root}, {output.snapfilesName(), []ocispec.Descriptor{snap}}} {
+	}{{output.rootfsName(), root}, {output.snapfilesName(), snap}} {
 		var annotations map[string]string
 		if entry.name == output.rootfsName() && baseLayers > 0 {
 			annotations = map[string]string{ocitemplate.AnnotationRootfsBaseLayers: strconv.Itoa(baseLayers)}
+		} else if entry.name == output.snapfilesName() && snapBaseLayers > 0 {
+			annotations = map[string]string{ocitemplate.AnnotationSnapfilesBaseLayers: strconv.Itoa(snapBaseLayers)}
 		}
 		payload, desc, err := assembleManifest(config, entry.layers, annotations)
 		if err != nil {

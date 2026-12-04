@@ -287,6 +287,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	klog.FromContext(ctx).Info("firecracker snapshot published",
 		"snapshotId", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
 		"manifestRef", outcome.ManifestRef, "sizeBytes", sizeBytes,
+		"diffMemory", plan.diffMemory, "memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
 		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
 	return result, nil
 }
@@ -637,6 +638,11 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
+		if state.DirtyPagesTracked && diffMemorySnapshotEnabled() {
+			if _, hasParent, parentErr := readOCISnapfilesParent(d.ociRoot(), plan.sandboxID); parentErr == nil && hasParent {
+				return 3*upperBytes + (int64(mib) << 20) + (512 << 20), nil
+			}
+		}
 		return 3*(upperBytes+(int64(mib)<<20)) + (512 << 20), nil
 	}
 	// vmstate is small; the margin covers filesystem overhead.
@@ -657,19 +663,22 @@ func stagingFree(stateRoot string) int64 {
 // reports whether the dump landed on the fast spill area; pauseWindow
 // covers pause→resume (the business-visible interruption).
 type dumpPlan struct {
-	identity      *fastletapi.SandboxIdentity
-	stateRoot     string
-	binaryName    string
-	sandboxID     string
-	snapshotID    string
-	sandboxDir    string
-	staging       string
-	jailed        bool
-	bootTimeout   int32
-	spillRoot     string
-	spilled       bool
-	pauseWindow   time.Duration
-	verifiedFiles map[string]agentpull.VerifiedFile
+	identity             *fastletapi.SandboxIdentity
+	stateRoot            string
+	binaryName           string
+	sandboxID            string
+	snapshotID           string
+	sandboxDir           string
+	staging              string
+	jailed               bool
+	bootTimeout          int32
+	spillRoot            string
+	spilled              bool
+	diffMemory           bool
+	memoryLogicalBytes   int64
+	memoryAllocatedBytes int64
+	pauseWindow          time.Duration
+	verifiedFiles        map[string]agentpull.VerifiedFile
 }
 
 // jailRoot returns the jail root of the plan's Sandbox (jailer mode only).
@@ -829,6 +838,9 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		_ = os.RemoveAll(spillDir)
 	}
 
+	unlinkStaleDumpTargets(plan, vmstateTarget, memoryTarget, spillDir, jailDumpDir)
+	snapParent := d.resolveDiffSnapshotParent(plan, state, ociRoot, spillDir)
+
 	// Clone the instance rootfs BEFORE pausing when the filesystem supports
 	// reflinks: the clone is atomic at the extent level (concurrent guest
 	// writes COW into new extents and never touch the copy), and
@@ -851,6 +863,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		attribute.Bool("fast_sandbox.jailed", plan.jailed),
 		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
 		attribute.Bool("fast_sandbox.oci_root", ociRoot),
+		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
 	)
 	if err := client.Pause(ctx); err != nil {
 		plan.pauseWindow = time.Since(pauseStarted)
@@ -864,8 +877,12 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 				return fmt.Errorf("copy instance rootfs: %w", copyErr)
 			}
 		}
+		snapshotType, saveErr := consumeDirtyTrackingForSnapshot(plan.sandboxDir, state, plan.diffMemory)
+		if saveErr != nil {
+			return saveErr
+		}
 		err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
-			SnapshotType: "Full",
+			SnapshotType: snapshotType,
 			SnapshotPath: vmstateTarget,
 			MemFilePath:  memoryTarget,
 		})
@@ -873,8 +890,8 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 			return fmt.Errorf("create Firecracker snapshot: %w", err)
 		}
 		if ociRoot {
-			if upperErr := captureOCIUpper(context.WithoutCancel(ctx), d.ociRoot(), plan.sandboxID, plan.staging, d.upperCopyPolicy()); upperErr != nil {
-				return fmt.Errorf("freeze OverlayBD private upper: %w", upperErr)
+			if upperErr := d.captureOCISnapshotMetadata(ctx, plan, snapParent); upperErr != nil {
+				return upperErr
 			}
 		}
 		return nil
@@ -898,6 +915,10 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		cleanupSpill()
 		return dumpErr
 	}
+	return finalizeStagedDump(plan, dumpSpan, spillDir, jailDumpDir)
+}
+
+func finalizeStagedDump(plan *dumpPlan, dumpSpan oteltrace.Span, spillDir, jailDumpDir string) error {
 	if !plan.spilled {
 		if plan.jailed {
 			// Move the chroot-local dump into the staging directory: the
@@ -912,6 +933,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 				}
 			}
 		}
+		recordMemoryDumpStats(dumpSpan, plan)
 		return nil
 	}
 
@@ -928,7 +950,26 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		}
 	}
 	_ = os.RemoveAll(spillDir)
+	recordMemoryDumpStats(dumpSpan, plan)
 	return nil
+}
+
+func recordMemoryDumpStats(span oteltrace.Span, plan *dumpPlan) {
+	snapshotType := artifacts.MemorySnapshotTypeFull
+	if plan.diffMemory {
+		snapshotType = artifacts.MemorySnapshotTypeDiff
+	}
+	span.SetAttributes(attribute.String("fast_sandbox.snapshot_type", snapshotType))
+	logical, allocated, err := artifacts.AllocatedFileBytes(filepath.Join(plan.staging, memorySnapshotName))
+	if err != nil {
+		return
+	}
+	plan.memoryLogicalBytes = logical
+	plan.memoryAllocatedBytes = allocated
+	span.SetAttributes(
+		attribute.Int64("fast_sandbox.memory_logical_bytes", logical),
+		attribute.Int64("fast_sandbox.memory_allocated_bytes", allocated),
+	)
 }
 
 // vaultBundleName / policyBundleName are the staged state bundle files of a
@@ -1364,8 +1405,27 @@ func manifestSection(document map[string]json.RawMessage, name string) (map[stri
 type snapshotManifestEntries struct {
 	Files, StateFiles     map[string]artifacts.ManifestFile
 	RootfsSize, SizeBytes int64
+	MemorySnapshot        *artifacts.VMMemorySnapshot
 	Cache                 map[string]string
 	Names                 []string
+}
+
+func inspectStagedMemorySnapshot(staging string, isOCI bool) *artifacts.VMMemorySnapshot {
+	logical, allocated, err := artifacts.AllocatedFileBytes(filepath.Join(staging, memorySnapshotName))
+	if err != nil || logical <= 0 {
+		return nil
+	}
+	snapType := artifacts.MemorySnapshotTypeFull
+	if isOCI {
+		if _, parentErr := os.Stat(filepath.Join(staging, ocitemplate.SnapfilesParentName)); parentErr == nil {
+			snapType = artifacts.MemorySnapshotTypeDiff
+		}
+	}
+	return &artifacts.VMMemorySnapshot{
+		Type:           snapType,
+		LogicalBytes:   logical,
+		AllocatedBytes: allocated,
+	}
 }
 
 func collectSnapshotManifestEntries(staging string, isOCI bool) (snapshotManifestEntries, error) {
@@ -1381,7 +1441,19 @@ func collectSnapshotManifestEntries(staging string, isOCI bool) (snapshotManifes
 	var sizeBytes, rootfsSize int64
 	cache := map[string]string{}
 	for _, name := range bundleFiles {
-		file, err := artifacts.FileEntry(filepath.Join(staging, name), cache)
+		fullPath := filepath.Join(staging, name)
+		if isOCI && (name == vmstateSnapshotName || name == memorySnapshotName) {
+			info, statErr := os.Stat(fullPath)
+			if statErr != nil {
+				return snapshotManifestEntries{}, statErr
+			}
+			if !info.Mode().IsRegular() {
+				return snapshotManifestEntries{}, fmt.Errorf("staged %s is not a regular file", name)
+			}
+			sizeBytes += info.Size()
+			continue
+		}
+		file, err := artifacts.FileEntry(fullPath, cache)
 		if err != nil {
 			return snapshotManifestEntries{}, err
 		}
@@ -1406,7 +1478,15 @@ func collectSnapshotManifestEntries(staging string, isOCI bool) (snapshotManifes
 		rootfsSize = upper.VirtualSizeBytes
 		sizeBytes += rootfsSize
 	}
-	return snapshotManifestEntries{Files: files, StateFiles: stateFiles, RootfsSize: rootfsSize, SizeBytes: sizeBytes, Cache: cache, Names: bundleFiles}, nil
+	return snapshotManifestEntries{
+		Files:          files,
+		StateFiles:     stateFiles,
+		RootfsSize:     rootfsSize,
+		SizeBytes:      sizeBytes,
+		MemorySnapshot: inspectStagedMemorySnapshot(staging, isOCI),
+		Cache:          cache,
+		Names:          bundleFiles,
+	}, nil
 }
 
 func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind) (int64, error) {
@@ -1424,7 +1504,7 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 		return 0, err
 	}
 	rootfsSize := entries.RootfsSize
-	files, stateFiles := entries.Files, entries.StateFiles
+	stateFiles := entries.StateFiles
 	// Modify only the actual disk capacity, preserving unknown machine fields.
 	machine, err := manifestSection(document, "machine")
 	if err != nil {
@@ -1480,17 +1560,8 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 	if err != nil {
 		return 0, err
 	}
-	delete(document, "files")
-	if !isOCI {
-		document["files"], err = json.Marshal(files)
-		if err != nil {
-			return 0, err
-		}
-	}
-	if !isOCI {
-		if err = artifacts.WriteSHA256SUMS(staging, entries.Names, entries.Cache); err != nil {
-			return 0, err
-		}
+	if err := applyManifestFileSections(document, staging, entries, isOCI); err != nil {
+		return 0, err
 	}
 	payload, err := json.MarshalIndent(document, "", "  ")
 	if err != nil {
@@ -1505,10 +1576,100 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 	return entries.SizeBytes, nil
 }
 
+func applyManifestFileSections(document map[string]json.RawMessage, staging string, entries snapshotManifestEntries, isOCI bool) error {
+	delete(document, "memorySnapshot")
+	if entries.MemorySnapshot != nil {
+		raw, err := json.Marshal(entries.MemorySnapshot)
+		if err != nil {
+			return err
+		}
+		document["memorySnapshot"] = raw
+	}
+	delete(document, "files")
+	if isOCI {
+		return nil
+	}
+	rawFiles, err := json.Marshal(entries.Files)
+	if err != nil {
+		return err
+	}
+	document["files"] = rawFiles
+	return artifacts.WriteSHA256SUMS(staging, entries.Names, entries.Cache)
+}
+
 // relocateSpilled is the post-resume relocation of one spilled dump file
 // (a variable so tests can observe it).
-var relocateSpilled = func(_ *dumpPlan, source, target string) error {
+var relocateSpilled = func(plan *dumpPlan, source, target string) error {
+	if plan != nil && plan.diffMemory && filepath.Base(target) == memorySnapshotName {
+		return copySparseExtentsStrict(source, target)
+	}
 	return copyFile(source, target)
+}
+
+// unlinkStaleDumpTargets removes any pre-existing host dump files before
+// CreateSnapshot because Firecracker opens existing memory targets with
+// truncate(false), which would merge a Diff dump onto stale bytes.
+func unlinkStaleDumpTargets(plan *dumpPlan, vmstateTarget, memoryTarget, spillDir, jailDumpDir string) {
+	hostVMStateDump, hostMemoryDump := vmstateTarget, memoryTarget
+	if plan.jailed {
+		if plan.spilled {
+			hostVMStateDump = filepath.Join(spillDir, jailedDumpVMStateName)
+			hostMemoryDump = filepath.Join(spillDir, jailedDumpMemoryName)
+		} else {
+			hostVMStateDump = filepath.Join(jailDumpDir, jailedDumpVMStateName)
+			hostMemoryDump = filepath.Join(jailDumpDir, jailedDumpMemoryName)
+		}
+	}
+	_ = os.Remove(hostVMStateDump)
+	_ = os.Remove(hostMemoryDump)
+}
+
+func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir string) ocitemplate.SnapfilesParent {
+	if !ociRoot || !state.DirtyPagesTracked || !diffMemorySnapshotEnabled() {
+		return ocitemplate.SnapfilesParent{}
+	}
+	candidate, ok, err := readOCISnapfilesParent(d.ociRoot(), plan.sandboxID)
+	if err != nil {
+		klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unavailable", "sandboxID", plan.sandboxID, "err", err)
+		return ocitemplate.SnapfilesParent{}
+	}
+	if !ok {
+		return ocitemplate.SnapfilesParent{}
+	}
+	if !probeSparseHoleDir(plan.staging) || (plan.spilled && !probeSparseHoleDir(spillDir)) {
+		klog.V(2).InfoS("falling back to full memory snapshot; staging/spill filesystem lacks 4KiB SEEK_HOLE support", "sandboxID", plan.sandboxID)
+		return ocitemplate.SnapfilesParent{}
+	}
+	plan.diffMemory = true
+	return candidate
+}
+
+// consumeDirtyTrackingForSnapshot clears DirtyPagesTracked in durable state
+// before CreateSnapshot because both Diff and Full snapshots reset KVM's dirty
+// bitmap relative to the loaded parent snapfiles.
+func consumeDirtyTrackingForSnapshot(sandboxDir string, state *SandboxState, diffMemory bool) (string, error) {
+	if state.DirtyPagesTracked {
+		state.DirtyPagesTracked = false
+		if err := saveStateAtomic(sandboxDir, state); err != nil {
+			return "", fmt.Errorf("persist dirty-page tracking consumption: %w", err)
+		}
+	}
+	if diffMemory {
+		return "Diff", nil
+	}
+	return "Full", nil
+}
+
+func (d *Driver) captureOCISnapshotMetadata(ctx context.Context, plan *dumpPlan, snapParent ocitemplate.SnapfilesParent) error {
+	if err := captureOCIUpper(context.WithoutCancel(ctx), d.ociRoot(), plan.sandboxID, plan.staging, d.upperCopyPolicy()); err != nil {
+		return fmt.Errorf("freeze OverlayBD private upper: %w", err)
+	}
+	if plan.diffMemory {
+		if err := writeOCISnapfilesParent(plan.staging, snapParent); err != nil {
+			return fmt.Errorf("record OverlayBD snapfiles parent: %w", err)
+		}
+	}
+	return nil
 }
 
 func readSourceManifest(stateRoot, ociRoot, image, sandboxID string) ([]byte, error) {

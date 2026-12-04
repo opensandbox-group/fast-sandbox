@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	VMManifestVersion = 1
-	VMManifestName    = "manifest.json"
-	VMRootfsDrivePath = "rootfs.dev"
+	VMManifestVersion      = 1
+	VMManifestName         = "manifest.json"
+	VMRootfsDrivePath      = "rootfs.dev"
+	MemorySnapshotTypeFull = "Full"
+	MemorySnapshotTypeDiff = "Diff"
 )
 
 // VMManifest is the shared snapshot contract for OCI and object storage.
@@ -42,6 +44,19 @@ type VMManifest struct {
 	// configured FPR device. Nil means unrecorded, not disabled. It is
 	// capture-time provenance, not a runtime switch or admission condition.
 	FreePageReporting *bool `json:"freePageReporting,omitempty"`
+
+	// MemorySnapshot records capture-time memory dump provenance (snapshot type,
+	// logical RAM bytes, and dirty/non-hole extent bytes). Nil means unrecorded.
+	MemorySnapshot *VMMemorySnapshot `json:"memorySnapshot,omitempty"`
+}
+
+// VMMemorySnapshot records observational metrics for the memory dump that
+// produced this snapshot without gating restore admission. For Diff snapshots,
+// AllocatedBytes reflects the dirty RAM blocks written by Firecracker.
+type VMMemorySnapshot struct {
+	Type           string `json:"type"`
+	LogicalBytes   int64  `json:"logicalBytes"`
+	AllocatedBytes int64  `json:"allocatedBytes"`
 }
 
 type VMMachine struct {
@@ -165,6 +180,14 @@ func (m VMManifest) Validate() error {
 	}
 	if err := m.validateSnapshotMode(); err != nil {
 		return err
+	}
+	if mem := m.MemorySnapshot; mem != nil {
+		if m.IsRootfsOnly() {
+			return errors.New("rootfsOnly must not contain memorySnapshot")
+		}
+		if (mem.Type != MemorySnapshotTypeFull && mem.Type != MemorySnapshotTypeDiff) || mem.LogicalBytes < 1 || mem.AllocatedBytes < 0 || mem.AllocatedBytes > mem.LogicalBytes {
+			return errors.New("invalid memorySnapshot provenance")
+		}
 	}
 	if network := m.GuestNetwork; network != nil {
 		if _, err := net.ParseMAC(network.MAC); err != nil || network.Iface == "" {

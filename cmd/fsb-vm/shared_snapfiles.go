@@ -31,17 +31,21 @@ const (
 )
 
 type sharedSnapfilesState struct {
-	Device     *deviceRecord `json:"device,omitempty"`
-	RootfsOnly bool          `json:"rootfs_only,omitempty"`
-	Retired    bool          `json:"retired,omitempty"`
+	Device           *deviceRecord `json:"device,omitempty"`
+	VirtualSizeBytes int64         `json:"virtual_size_bytes,omitempty"`
+	Checkpoint       bool          `json:"checkpoint,omitempty"`
+	RootfsOnly       bool          `json:"rootfs_only,omitempty"`
+	Retired          bool          `json:"retired,omitempty"`
 }
+
+var snapfilesDeviceBytes = blockDeviceSize
 
 var rootfsOnlyOptionalEntries = []struct {
 	name     string
 	maxBytes int64
 }{
-	{name: "vault.json", maxBytes: maxRootfsOnlyVaultBytes},
-	{name: "policy.json", maxBytes: maxRootfsOnlyPolicyBytes},
+	{name: inDiskVault, maxBytes: maxRootfsOnlyVaultBytes},
+	{name: inDiskPolicy, maxBytes: maxRootfsOnlyPolicyBytes},
 }
 
 func sharedSnapfilesRoot() string { return filepath.Join(global.stateDir, sharedSnapfilesDir) }
@@ -422,8 +426,38 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 			return err
 		}
 	}
+	if err := recordSharedSnapfilesMetadata(sandboxHome, state, &cached, persist); err != nil {
+		return err
+	}
 	now := time.Now()
 	return os.Chtimes(statePath(home), now, now)
+}
+
+func recordSharedSnapfilesMetadata(sandboxHome string, state *sandboxState, cached *sharedSnapfilesState, persist func() error) error {
+	if cached.RootfsOnly || cached.Device == nil || cached.Device.DevPath == "" {
+		return nil
+	}
+	dirty := false
+	if isCheckpointMetadata(state.TemplateMetadata) && !cached.Checkpoint {
+		cached.Checkpoint = true
+		dirty = true
+	}
+	if cached.VirtualSizeBytes <= 0 {
+		if vsize, err := snapfilesDeviceBytes(cached.Device.DevPath); err == nil && vsize > 0 {
+			cached.VirtualSizeBytes = vsize
+			dirty = true
+		}
+	}
+	if dirty {
+		if err := persist(); err != nil {
+			return err
+		}
+	}
+	if cached.VirtualSizeBytes > 0 && state.SnapfilesVirtualSizeBytes != cached.VirtualSizeBytes {
+		state.SnapfilesVirtualSizeBytes = cached.VirtualSizeBytes
+		return writeStateAtomic(sandboxHome, state)
+	}
+	return nil
 }
 
 func writeSharedSnapfiles(home string, cached sharedSnapfilesState) error {
@@ -650,12 +684,15 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 	if err != nil {
 		return false, err
 	}
-	if !all && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
-		return true, nil
-	}
 	cached, err := readSharedSnapfiles(home)
 	if err != nil {
 		return false, err
+	}
+	// Instance-private checkpoints cannot be reused by other sandboxes; evict
+	// them as soon as their last lease exits so they never displace shared
+	// golden templates from the bounded warm pool.
+	if !all && !cached.Checkpoint && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
+		return true, nil
 	}
 	if err := unmount(filepath.Join(home, snapfilesMount)); err != nil {
 		return false, err
@@ -670,7 +707,7 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 			return false, err
 		}
 	}
-	return true, os.RemoveAll(home)
+	return !cached.Checkpoint, os.RemoveAll(home)
 }
 
 func newPruneSnapfilesCommand() *cobra.Command {

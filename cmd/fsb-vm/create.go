@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -310,12 +311,43 @@ func claimSandbox(layout sandboxLayout, sandboxID string) error {
 	return nil
 }
 
+const disableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
+
+func diffMemorySnapshotEnabled() bool {
+	value := strings.TrimSpace(os.Getenv(disableDiffMemorySnapshotEnv))
+	return value != "1" && !strings.EqualFold(value, "true")
+}
+
+func isCheckpointMetadata(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var envelope struct {
+		Checkpoint *artifacts.CheckpointOwner `json:"checkpoint"`
+	}
+	return json.Unmarshal(raw, &envelope) == nil && envelope.Checkpoint != nil
+}
+
+func resolveSnapfilesBaseLayers(image resolvedImage, metadata json.RawMessage) int {
+	if image.BaseLayers > 0 {
+		return image.BaseLayers
+	}
+	// Pre-existing Golden Templates carry a single unannotated snapfiles layer
+	// whose blocks are shared across sandboxes; legacy single-layer checkpoints
+	// carry checkpoint ownership and have no shared template base.
+	if !isCheckpointMetadata(metadata) {
+		return len(image.Lowers)
+	}
+	return 0
+}
+
 func prepareTemplateMetadata(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig) error {
 	if metadata == nil {
 		image, err := resolveImage(ctx, state.SnapfilesRef, auth)
 		if err != nil {
 			return err
 		}
+		state.SnapfilesBaseLayers = resolveSnapfilesBaseLayers(image, state.TemplateMetadata)
 		return acquireSharedSnapfiles(ctx, ublkd, home, state, image, auth)
 	}
 	if err := os.Mkdir(state.MountPoint, 0o750); err != nil {
@@ -382,7 +414,8 @@ func resumeVM(ctx context.Context, layout sandboxLayout, metadata artifacts.VMMa
 			BackendType: "File",
 			BackendPath: filepath.Join(layout.mountPoint, inDiskMemfile),
 		},
-		ResumeVM: false,
+		TrackDirtyPages: diffMemorySnapshotEnabled(),
+		ResumeVM:        false,
 	}); err != nil {
 		return fmt.Errorf("load snapshot: %w", err)
 	}

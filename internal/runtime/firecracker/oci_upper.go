@@ -125,11 +125,10 @@ func captureOCIUpper(ctx context.Context, ociRoot, sandboxID, staging string, po
 	if err = json.Unmarshal(raw, &config); err != nil {
 		return err
 	}
-	endpoint, err := url.Parse(config.RepoBlobURL)
-	if err != nil || endpoint.Host == "" || !strings.HasPrefix(endpoint.Path, "/v2/") || !strings.HasSuffix(endpoint.Path, "/blobs") {
-		return fmt.Errorf("invalid OverlayBD parent blob URL")
+	repository, err := repositoryFromBlobURL(config.RepoBlobURL)
+	if err != nil {
+		return err
 	}
-	repository := endpoint.Host + strings.TrimSuffix(strings.TrimPrefix(endpoint.Path, "/v2"), "/blobs")
 	raw, err = os.ReadFile(filepath.Join(home, "mnt/manifest.json"))
 	if err != nil {
 		return err
@@ -280,6 +279,217 @@ func readSandboxBaseLayers(home string) (int, error) {
 		return 0, fmt.Errorf("parse sandbox state %s: %w", filepath.Join(home, "state.json"), err)
 	}
 	return state.RootfsBaseLayers, nil
+}
+
+func repositoryFromBlobURL(blobURL string) (string, error) {
+	endpoint, err := url.Parse(blobURL)
+	if err != nil || endpoint.Host == "" || !strings.HasPrefix(endpoint.Path, "/v2/") || !strings.HasSuffix(endpoint.Path, "/blobs") {
+		return "", fmt.Errorf("invalid OverlayBD parent blob URL")
+	}
+	return endpoint.Host + strings.TrimSuffix(strings.TrimPrefix(endpoint.Path, "/v2"), "/blobs"), nil
+}
+
+// readOCISnapfilesParent inspects the shared snapfiles lease recorded by fsb-vm
+// at create time so a Diff memory snapshot can build a layered snapfiles image
+// without re-writing untouched parent memory blocks. Returns ok=false when the
+// sandbox has no OverlayBD snapfiles parent (e.g. a RootfsOnly boot).
+func readOCISnapfilesParent(ociRoot, sandboxID string) (ocitemplate.SnapfilesParent, bool, error) {
+	sandboxesDir := filepath.Join(ociRoot, "sandboxes")
+	home := filepath.Join(sandboxesDir, sandboxID)
+	raw, err := os.ReadFile(filepath.Join(home, "state.json"))
+	if err != nil {
+		return ocitemplate.SnapfilesParent{}, false, err
+	}
+	var state struct {
+		SharedSnapfiles          string `json:"shared_snapfiles,omitempty"`
+		SnapfilesBaseLayers      int    `json:"snapfiles_base_layers,omitempty"`
+		SnapfilesVirtualSizeByte int64  `json:"snapfiles_vsize_bytes,omitempty"`
+	}
+	if err = json.Unmarshal(raw, &state); err != nil {
+		return ocitemplate.SnapfilesParent{}, false, fmt.Errorf("parse sandbox state %s: %w", filepath.Join(home, "state.json"), err)
+	}
+	key := state.SharedSnapfiles
+	if key == "" {
+		return ocitemplate.SnapfilesParent{}, false, nil
+	}
+	if filepath.Base(key) != key || key == "." || key == ".." || strings.ContainsAny(key, `/\`) {
+		return ocitemplate.SnapfilesParent{}, false, fmt.Errorf("invalid shared snapfiles key %q", key)
+	}
+	sharedHome := filepath.Join(sandboxesDir, ".snapfiles", key)
+	vsizeBytes := state.SnapfilesVirtualSizeByte
+	if vsizeBytes <= 0 {
+		if sharedRaw, readErr := os.ReadFile(filepath.Join(sharedHome, "state.json")); readErr == nil {
+			var shared struct {
+				VirtualSizeBytes int64 `json:"virtual_size_bytes,omitempty"`
+				RootfsOnly       bool  `json:"rootfs_only,omitempty"`
+			}
+			if json.Unmarshal(sharedRaw, &shared) == nil {
+				if shared.RootfsOnly {
+					return ocitemplate.SnapfilesParent{}, false, nil
+				}
+				vsizeBytes = shared.VirtualSizeBytes
+			}
+		}
+	}
+	if vsizeBytes <= 0 {
+		return ocitemplate.SnapfilesParent{}, false, nil
+	}
+	configRaw, err := os.ReadFile(filepath.Join(sharedHome, "snapfiles.config.v1.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ocitemplate.SnapfilesParent{}, false, nil
+		}
+		return ocitemplate.SnapfilesParent{}, false, err
+	}
+	var config struct {
+		RepoBlobURL string `json:"repoBlobUrl"`
+		Lowers      []struct {
+			Digest string `json:"digest"`
+			Size   int64  `json:"size"`
+		} `json:"lowers"`
+	}
+	if err = json.Unmarshal(configRaw, &config); err != nil {
+		return ocitemplate.SnapfilesParent{}, false, err
+	}
+	repository, err := repositoryFromBlobURL(config.RepoBlobURL)
+	if err != nil {
+		return ocitemplate.SnapfilesParent{}, false, err
+	}
+	parent := ocitemplate.SnapfilesParent{
+		Repository:       repository,
+		VirtualSizeBytes: vsizeBytes,
+		BaseLayers:       state.SnapfilesBaseLayers,
+	}
+	for _, lower := range config.Lowers {
+		parent.Lowers = append(parent.Lowers, oci.Descriptor{
+			MediaType: ocitemplate.OverlayBDLayerMediaType,
+			Digest:    digest.Digest(lower.Digest),
+			Size:      lower.Size,
+		})
+	}
+	if err = parent.Validate(); err != nil {
+		return ocitemplate.SnapfilesParent{}, false, err
+	}
+	return parent, true, nil
+}
+
+func writeOCISnapfilesParent(staging string, parent ocitemplate.SnapfilesParent) error {
+	raw, err := json.Marshal(parent)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(staging, ocitemplate.SnapfilesParentName), raw, 0600)
+}
+
+const firecrackerPageBytes int64 = 4096
+
+// probeSparseHoleDir verifies that dir preserves 4 KiB unallocated holes across
+// SEEK_HOLE/SEEK_DATA. Diff memory snapshots encode untouched pages as holes
+// rather than zeros, so filesystems that coalesce or materialize 4 KiB holes
+// must fall back to Full snapshots before pausing the VM.
+var probeSparseHoleDir = func(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	file, err := os.CreateTemp(dir, ".sparse-probe-*")
+	if err != nil {
+		return false
+	}
+	name := file.Name()
+	defer func() {
+		_ = file.Close()
+		_ = os.Remove(name)
+	}()
+	if err := file.Truncate(2 * firecrackerPageBytes); err != nil {
+		return false
+	}
+	block := bytes.Repeat([]byte{0x5a}, int(firecrackerPageBytes))
+	if _, err := file.WriteAt(block, firecrackerPageBytes); err != nil {
+		return false
+	}
+	hole, err := unix.Seek(int(file.Fd()), 0, unix.SEEK_HOLE)
+	if err != nil || hole != 0 {
+		return false
+	}
+	data, err := unix.Seek(int(file.Fd()), 0, unix.SEEK_DATA)
+	return err == nil && data == firecrackerPageBytes
+}
+
+// copySparseExtentsStrict relocates a Diff memory snapshot across filesystems
+// while preserving exact SEEK_DATA/SEEK_HOLE boundaries. Unlike rootfs uppers,
+// an allocated all-zero page in a Diff snapshot means the guest zeroed a dirty
+// page and MUST be copied; it therefore never falls back to zero-block scanning
+// or dense copying.
+func copySparseExtentsStrict(source, target string) error {
+	return copySparseExtentsStrictWithSeek(source, target, reflinkOnly, unix.Seek)
+}
+
+func copySparseExtentsStrictWithSeek(source, target string, clone func(string, string) error, seek func(int, int64, int) (int64, error)) (resultErr error) {
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("diff memory snapshot %s is not a regular file", source)
+	}
+	if clone != nil {
+		if err = clone(source, target); err == nil {
+			return nil
+		}
+		_ = os.Remove(target)
+	}
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if resultErr != nil {
+			_ = output.Close()
+			_ = os.Remove(target)
+		}
+	}()
+	length := info.Size()
+	if err = output.Truncate(length); err != nil {
+		return err
+	}
+	for offset := int64(0); offset < length; {
+		data, seekErr := seek(int(input.Fd()), offset, unix.SEEK_DATA)
+		if errors.Is(seekErr, unix.ENXIO) {
+			break
+		}
+		if seekErr != nil {
+			return fmt.Errorf("seek diff snapshot data extent: %w", seekErr)
+		}
+		hole, seekErr := seek(int(input.Fd()), data, unix.SEEK_HOLE)
+		if seekErr != nil {
+			return fmt.Errorf("seek diff snapshot hole extent: %w", seekErr)
+		}
+		if hole > length {
+			hole = length
+		}
+		if hole <= data {
+			return fmt.Errorf("invalid diff snapshot extent [%d, %d)", data, hole)
+		}
+		if _, err = input.Seek(data, io.SeekStart); err != nil {
+			return err
+		}
+		if _, err = output.Seek(data, io.SeekStart); err != nil {
+			return err
+		}
+		if _, err = io.CopyN(output, input, hole-data); err != nil {
+			return err
+		}
+		offset = hole
+	}
+	if err = output.Sync(); err != nil {
+		return err
+	}
+	return output.Close()
 }
 
 // Hybrid uppers have a large sparse address space. Copying only allocated

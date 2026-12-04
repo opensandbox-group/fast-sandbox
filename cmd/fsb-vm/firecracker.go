@@ -48,9 +48,10 @@ type snapshotMemBackend struct {
 // from a vmstate file and a file-backed memory snapshot. It must be the first
 // configuration call after launch.
 type snapshotLoadRequest struct {
-	SnapshotPath string             `json:"snapshot_path"`
-	MemBackend   snapshotMemBackend `json:"mem_backend"`
-	ResumeVM     bool               `json:"resume_vm"`
+	SnapshotPath    string             `json:"snapshot_path"`
+	MemBackend      snapshotMemBackend `json:"mem_backend"`
+	TrackDirtyPages bool               `json:"track_dirty_pages,omitempty"`
+	ResumeVM        bool               `json:"resume_vm"`
 }
 
 type versionResponse struct {

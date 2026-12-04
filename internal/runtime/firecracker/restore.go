@@ -293,7 +293,14 @@ func resolveRestoreSnapshotFiles(stateRoot, image string) (vmstate, memory strin
 // directory). In jailer mode the chroot fixes the working directory to the
 // jail root, so the snapshot files prepared under snapshots/ are addressed
 // with their chroot-relative paths.
-func configureRestoreVM(ctx context.Context, client *Client, slot *fastletnetwork.Slot, vmstatePath, memoryPath string, jailed bool) error {
+const disableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
+
+func diffMemorySnapshotEnabled() bool {
+	value := strings.TrimSpace(os.Getenv(disableDiffMemorySnapshotEnv))
+	return value != "1" && !strings.EqualFold(value, "true")
+}
+
+func configureRestoreVM(ctx context.Context, client *Client, slot *fastletnetwork.Slot, vmstatePath, memoryPath string, jailed, trackDirtyPages bool) error {
 	tapDevice := slot.GuestTap
 	if tapDevice == "" {
 		return fmt.Errorf("%w: slot %s has no pre-provisioned guest tap", ErrNetworkUnavailable, slot.ID)
@@ -308,7 +315,8 @@ func configureRestoreVM(ctx context.Context, client *Client, slot *fastletnetwor
 		MemBackend: SnapshotMemBackend{
 			BackendType: "File", BackendPath: memPath,
 		},
-		ResumeVM: false,
+		TrackDirtyPages: trackDirtyPages,
+		ResumeVM:        false,
 		NetworkOverrides: []SnapshotNetworkOverride{{
 			IfaceID: "eth0", HostDevName: tapDevice,
 		}},

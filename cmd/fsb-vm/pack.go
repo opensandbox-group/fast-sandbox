@@ -17,6 +17,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
 	"fast-sandbox/internal/artifacts"
@@ -72,6 +73,10 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	if err != nil {
 		return err
 	}
+	snapParent, hasSnapParent, err := validatePackSnapfilesParent(bundle, metadata, rootfsOnly)
+	if err != nil {
+		return err
+	}
 	extras, err := packSnapshotExtras(bundle)
 	if err != nil {
 		return err
@@ -121,16 +126,11 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 		}
 		return publishArtifactLayout(layout, final)
 	}
-	ublkd := newUblkdClient(global.ublkdSocket)
-	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
-	// Preserve backing files if this process is killed or resource rollback fails.
-	if err = writePackResources(activeMarker, work, packPhasePrepared); err != nil {
-		return err
+	var snapParentPtr *ocitemplate.SnapfilesParent
+	if hasSnapParent {
+		snapParentPtr = &snapParent
 	}
-	if err = captureSnapfiles(ctx, ublkd, options, work, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), undo); err != nil {
-		return err
-	}
-	snap, err := sealUpper(ctx, layout, work, "snapfiles", true)
+	snapLayers, snapBaseLayers, err := captureAndSealSnapfiles(ctx, bundle, work, layout, metadata, extras, snapParentPtr, activeMarker, maxLayers, squashLayers, undo)
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,7 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	if upper != nil {
 		baseLayers = upper.BaseLayers
 	}
-	if _, err = writeTemplatePair(layout, output, rootLayers, snap, "checkpoint", nil, baseLayers); err != nil {
+	if _, err = writeTemplatePairLayers(layout, output, rootLayers, snapLayers, "checkpoint", nil, baseLayers, snapBaseLayers); err != nil {
 		return err
 	}
 	if err = publishArtifactLayout(layout, final); err != nil {
@@ -152,6 +152,42 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	// Device and mount releases are idempotent; keep rollback armed until every
 	// kernel resource has been released, then discard only the scratch directory.
 	return nil
+}
+
+func captureAndSealSnapfiles(ctx context.Context, bundle, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, activeMarker string, maxLayers, squashLayers int, undo *rollback) ([]ocispec.Descriptor, int, error) {
+	ublkd := newUblkdClient(global.ublkdSocket)
+	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
+	// Preserve backing files if this process is killed or resource rollback fails.
+	if err := writePackResources(activeMarker, work, packPhasePrepared); err != nil {
+		return nil, 0, err
+	}
+	vmstatePath := filepath.Join(bundle, "vmstate.snap")
+	memfilePath := filepath.Join(bundle, packMemorySnapshotName)
+	var err error
+	if snapParent != nil {
+		err = captureIncrementalSnapfiles(ctx, ublkd, options, work, snapParent, vmstatePath, memfilePath, undo)
+	} else {
+		err = captureSnapfiles(ctx, ublkd, options, work, vmstatePath, memfilePath, undo)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	snap, err := sealUpper(ctx, layout, work, "snapfiles", true)
+	if err != nil {
+		return nil, 0, err
+	}
+	if snapParent == nil {
+		return []ocispec.Descriptor{snap}, 0, nil
+	}
+	snapLayers := append(append([]ocispec.Descriptor{}, snapParent.Lowers...), snap)
+	if err = mergeRemoteSources(layout.root, snapParent.Repository, snapParent.Lowers); err != nil {
+		return nil, 0, err
+	}
+	snapLayers, err = squashSnapfilesTail(ctx, layout, snapLayers, snapParent, maxLayers, squashLayers)
+	if err != nil {
+		return nil, 0, err
+	}
+	return snapLayers, resolvePublishedSnapfilesBaseLayers(metadata, snapParent.BaseLayers, len(snapLayers)), nil
 }
 
 func writeRootfsMetadataImage(layout artifactLayout, output outputNames, layers []ocispec.Descriptor, config []byte, baseLayers int) error {
@@ -181,7 +217,7 @@ func writeRootfsMetadataImage(layout artifactLayout, output outputNames, layers 
 // State files keep the native snapshot names and opaque contents in snapfiles.
 func packSnapshotExtras(bundle string) (map[string]string, error) {
 	extras := map[string]string{}
-	for _, name := range []string{"vault.json", "policy.json"} {
+	for _, name := range []string{inDiskVault, inDiskPolicy} {
 		path := filepath.Join(bundle, name)
 		if _, err := os.Stat(path); err == nil {
 			extras[name] = path
@@ -249,6 +285,209 @@ func validatePackBundleMode(bundle string, rootfsOnly bool) ([]byte, *ocitemplat
 	}
 
 	return metadata, upper, nil
+}
+
+func validatePackSnapfilesParent(bundle string, metadata []byte, rootfsOnly bool) (ocitemplate.SnapfilesParent, bool, error) {
+	parent, err := ocitemplate.ReadSnapfilesParent(bundle)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ocitemplate.SnapfilesParent{}, false, nil
+		}
+		return ocitemplate.SnapfilesParent{}, false, err
+	}
+	if rootfsOnly {
+		return ocitemplate.SnapfilesParent{}, false, errors.New("rootfsOnly forbids snapfiles parent")
+	}
+	manifest, err := artifacts.DecodeVMManifest(metadata)
+	if err != nil {
+		return ocitemplate.SnapfilesParent{}, false, err
+	}
+	memBytes := int64(manifest.Machine.MemoryMiB) << 20
+	if parent.VirtualSizeBytes < memBytes || parent.VirtualSizeBytes%(1<<30) != 0 {
+		return ocitemplate.SnapfilesParent{}, false, fmt.Errorf("snapfiles parent size %d cannot hold guest memory %d", parent.VirtualSizeBytes, memBytes)
+	}
+	return *parent, true, nil
+}
+
+func resolvePublishedSnapfilesBaseLayers(metadata []byte, inheritedBase, totalLayers int) int {
+	manifest, err := artifacts.DecodeVMManifest(metadata)
+	if err == nil && (manifest.Platform == nil || manifest.Platform.Checkpoint == nil) {
+		if totalLayers > 1 {
+			return totalLayers
+		}
+		return 0
+	}
+	return inheritedBase
+}
+
+func mergeRemoteSources(layoutRoot, repository string, lowers []ocispec.Descriptor) error {
+	sources := map[string]string{}
+	path := filepath.Join(layoutRoot, ocitemplate.RemoteSourcesName)
+	if raw, err := os.ReadFile(path); err == nil {
+		if err = json.Unmarshal(raw, &sources); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, lower := range lowers {
+		sources[lower.Digest.String()] = repository
+	}
+	raw, err := json.Marshal(sources)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, raw, 0600)
+}
+
+// captureIncrementalSnapfiles mounts the parent snapfiles stack under a fresh
+// hybrid writable upper, patches only the SEEK_DATA extents of a Diff
+// memory.snap into the preallocated memfile, updates vmstate/manifest/state
+// files, and detaches the upper for sealing.
+func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir string, parent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath string, undo *rollback) error {
+	snapConfig, err := writeIncrementalSnapfilesConfig(ctx, workDir, parent)
+	if err != nil {
+		return err
+	}
+	snapfiles := trackDevice(snapConfig, ublkd.Del, func(ctx context.Context, config string) (int, error) {
+		return releaseOwnedDevicesByConfig(ctx, ublkd, config)
+	}, undo)
+	progress := func(phase string) error {
+		if options.snapfilesProgress != nil {
+			return options.snapfilesProgress(phase)
+		}
+		return nil
+	}
+	if err := progress(packPhaseAdding); err != nil {
+		return err
+	}
+	if err := snapfiles.add(ctx, ublkd.Add); err != nil {
+		return err
+	}
+	if err := progress(packPhaseAttached); err != nil {
+		return err
+	}
+	snapMount := filepath.Join(workDir, "mnt-snapfiles")
+	if err := mountReadWrite(snapfiles.devPath, snapMount); err != nil {
+		return err
+	}
+	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
+	if err := patchSnapfilesMemfile(memfilePath, filepath.Join(snapMount, inDiskMemfile)); err != nil {
+		return err
+	}
+	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(snapMount, inDiskManifest), options.snapshotManifest, 0o600); err != nil {
+		return fmt.Errorf("write manifest.json: %w", err)
+	}
+	for _, name := range []string{inDiskVault, inDiskPolicy} {
+		target := filepath.Join(snapMount, name)
+		if source, ok := options.snapshotExtras[name]; ok {
+			if err := copyFile(source, target, 0600); err != nil {
+				return err
+			}
+		} else if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove stale %s: %w", name, err)
+		}
+	}
+	syncFilesystems()
+	if err := unmount(snapMount); err != nil {
+		return err
+	}
+	if err := snapfiles.detach(ctx); err != nil {
+		return err
+	}
+	return progress(packPhaseReleased)
+}
+
+func patchSnapfilesMemfile(diffPath, targetPath string) error {
+	return patchSnapfilesMemfileWithSeek(diffPath, targetPath, unix.Seek)
+}
+
+func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, int64, int) (int64, error)) error {
+	srcInfo, err := os.Stat(diffPath)
+	if err != nil {
+		return err
+	}
+	dstInfo, err := os.Lstat(targetPath)
+	if err != nil {
+		return fmt.Errorf("inspect parent memfile %s: %w", targetPath, err)
+	}
+	if !dstInfo.Mode().IsRegular() {
+		return fmt.Errorf("parent memfile %s is not a regular file", targetPath)
+	}
+	if dstInfo.Size() != srcInfo.Size() {
+		return fmt.Errorf("parent memfile size %d does not match diff snapshot size %d", dstInfo.Size(), srcInfo.Size())
+	}
+	src, err := os.Open(diffPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	// Open without O_TRUNC so untouched blocks keep their parent layer mapping.
+	dst, err := os.OpenFile(targetPath, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	length := srcInfo.Size()
+	buffer := make([]byte, 1<<20)
+	for offset := int64(0); offset < length; {
+		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
+		if errors.Is(seekErr, unix.ENXIO) {
+			break
+		}
+		if seekErr != nil {
+			_ = dst.Close()
+			return fmt.Errorf("seek diff memory data extent: %w", seekErr)
+		}
+		hole, seekErr := seek(int(src.Fd()), data, unix.SEEK_HOLE)
+		if seekErr != nil {
+			_ = dst.Close()
+			return fmt.Errorf("seek diff memory hole extent: %w", seekErr)
+		}
+		if hole > length {
+			hole = length
+		}
+		if hole <= data {
+			_ = dst.Close()
+			return fmt.Errorf("invalid diff memory extent [%d, %d)", data, hole)
+		}
+		for pos := data; pos < hole; {
+			chunk := int64(len(buffer))
+			if hole-pos < chunk {
+				chunk = hole - pos
+			}
+			if _, err := src.ReadAt(buffer[:chunk], pos); err != nil {
+				_ = dst.Close()
+				return err
+			}
+			if _, err := dst.WriteAt(buffer[:chunk], pos); err != nil {
+				_ = dst.Close()
+				return err
+			}
+			pos += chunk
+		}
+		offset = hole
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	return dst.Close()
+}
+
+func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers []ocispec.Descriptor, parent *ocitemplate.SnapfilesParent, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
+	if parent == nil {
+		return snapLayers, nil
+	}
+	equivalent := &ocitemplate.RootfsUpper{
+		Repository:       parent.Repository,
+		VirtualSizeBytes: parent.VirtualSizeBytes,
+		Lowers:           parent.Lowers,
+		BaseLayers:       parent.BaseLayers,
+	}
+	return squashRootfsTail(ctx, layout, snapLayers, equivalent, maxLayers, squashLayers)
 }
 
 func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout, upper *ocitemplate.RootfsUpper) ([]ocispec.Descriptor, error) {

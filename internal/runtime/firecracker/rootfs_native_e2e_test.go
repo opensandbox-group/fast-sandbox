@@ -550,7 +550,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, driver *Driver, n
 			}
 			client := NewClient(socket)
 			defer client.Close()
-			require.NoError(t, configureRestoreVM(ctx, client, slot, vmstate, memory, jail != ""))
+			require.NoError(t, configureRestoreVM(ctx, client, slot, vmstate, memory, jail != "", false))
 			_, err = resumeVM(ctx, client, 30)
 			require.NoError(t, err)
 			require.Eventually(t, func() bool {

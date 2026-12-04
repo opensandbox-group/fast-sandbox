@@ -53,6 +53,7 @@ type SandboxState struct {
 	Config            fastletapi.RuntimeSandboxConfig     `json:"config"`
 	Allocation        fastletapi.RuntimeAllocation        `json:"allocation"`
 	Phase             VMPhase                             `json:"phase"`
+	DirtyPagesTracked bool                                `json:"dirtyPagesTracked,omitempty"`
 	PID               int                                 `json:"pid,omitempty"`
 	APIAddress        string                              `json:"apiAddress,omitempty"`
 	CreatedAt         int64                               `json:"createdAt"`
