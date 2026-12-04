@@ -62,12 +62,18 @@ type Observer struct {
 	setter StateSetter
 	config Config
 
-	state           fastletapi.AdmissionState
-	reason          fastletapi.AdmissionReason
-	highSamples     int
-	recoverySamples int
-	lastOOMKills    uint64
-	initialized     bool
+	publishedState  fastletapi.AdmissionState
+	publishedReason fastletapi.AdmissionReason
+
+	hostState           fastletapi.AdmissionState
+	hostRecoverySamples int
+
+	localState           fastletapi.AdmissionState
+	localReason          fastletapi.AdmissionReason
+	localHighSamples     int
+	localRecoverySamples int
+	lastOOMKills         uint64
+	initialized          bool
 }
 
 func NewObserver(reader Reader, setter StateSetter, config Config) (*Observer, error) {
@@ -77,7 +83,11 @@ func NewObserver(reader Reader, setter StateSetter, config Config) (*Observer, e
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	return &Observer{reader: reader, setter: setter, config: config, state: fastletapi.AdmissionStateUnknown, reason: fastletapi.AdmissionReasonTelemetryMissing}, nil
+	return &Observer{
+		reader: reader, setter: setter, config: config,
+		publishedState: fastletapi.AdmissionStateUnknown, publishedReason: fastletapi.AdmissionReasonTelemetryMissing,
+		hostState: fastletapi.AdmissionStateUnknown, localState: fastletapi.AdmissionStateUnknown,
+	}, nil
 }
 
 func (o *Observer) Run(ctx context.Context) {
@@ -97,7 +107,7 @@ func (o *Observer) Run(ctx context.Context) {
 
 func (o *Observer) ObserveOnce() (fastletapi.AdmissionState, fastletapi.AdmissionReason) {
 	o.observe()
-	return o.state, o.reason
+	return o.publishedState, o.publishedReason
 }
 
 func (o *Observer) observe() {
@@ -105,9 +115,17 @@ func (o *Observer) observe() {
 	hostObservationRequired := o.config.NodeLowWatermark > 0 || o.config.NodeRecoveryWatermark > 0
 	if err != nil || sample.MemoryLimitBytes == 0 ||
 		(hostObservationRequired && !sample.HostMemoryObserved) {
+		o.hostRecoverySamples = 0
+		o.localHighSamples = 0
+		o.localRecoverySamples = 0
+		// A telemetry gap invalidates healthy observations but does not clear pressure.
+		if o.hostState == fastletapi.AdmissionStateOpen {
+			o.hostState = fastletapi.AdmissionStateUnknown
+		}
+		if o.localState == fastletapi.AdmissionStateOpen {
+			o.localState = fastletapi.AdmissionStateUnknown
+		}
 		o.transition(fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
-		o.highSamples = 0
-		o.recoverySamples = 0
 		return
 	}
 
@@ -115,52 +133,82 @@ func (o *Observer) observe() {
 	oomIncreased := o.initialized && sample.OOMKills > o.lastOOMKills
 	o.initialized = true
 	o.lastOOMKills = sample.OOMKills
+
+	o.observeHostMemory(sample.HostAvailableRatio, firstValidSample)
+	o.observeLocalMemory(sample, oomIncreased, firstValidSample)
+
+	switch {
+	case o.hostState == fastletapi.AdmissionStateBlocked:
+		o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
+	case o.localState == fastletapi.AdmissionStateBlocked:
+		o.transition(fastletapi.AdmissionStateBlocked, o.localReason)
+	case o.hostState == fastletapi.AdmissionStateOpen && o.localState == fastletapi.AdmissionStateOpen:
+		o.transition(fastletapi.AdmissionStateOpen, "")
+	default:
+		o.transition(fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
+	}
+}
+
+func (o *Observer) observeHostMemory(availableRatio float64, firstValidSample bool) {
+	switch {
+	case o.config.NodeRecoveryWatermark == 0:
+		o.hostState = fastletapi.AdmissionStateOpen
+	case o.config.NodeLowWatermark > 0 && availableRatio <= o.config.NodeLowWatermark:
+		o.hostRecoverySamples = 0
+		o.hostState = fastletapi.AdmissionStateBlocked
+	case availableRatio >= o.config.NodeRecoveryWatermark && o.hostState != fastletapi.AdmissionStateOpen:
+		o.hostRecoverySamples++
+		if firstValidSample || o.hostRecoverySamples >= o.config.RecoverySamples {
+			o.hostState = fastletapi.AdmissionStateOpen
+		}
+	default:
+		o.hostRecoverySamples = 0
+	}
+}
+
+func (o *Observer) observeLocalMemory(sample Sample, oomIncreased, firstValidSample bool) {
 	usageRatio := float64(sample.MemoryCurrentBytes) / float64(sample.MemoryLimitBytes)
 
 	switch {
 	case oomIncreased:
-		o.highSamples = 0
-		o.recoverySamples = 0
-		o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletOOMEvent)
-		return
-	case o.config.NodeLowWatermark > 0 && sample.HostAvailableRatio <= o.config.NodeLowWatermark:
-		o.highSamples = 0
-		o.recoverySamples = 0
-		o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
-		return
+		o.localHighSamples = 0
+		o.localRecoverySamples = 0
+		o.localState = fastletapi.AdmissionStateBlocked
+		o.localReason = fastletapi.AdmissionReasonFastletOOMEvent
 	case o.config.PSIAvg10Threshold > 0 && sample.MemoryPSIAvg10 >= o.config.PSIAvg10Threshold:
-		o.highSamples = 0
-		o.recoverySamples = 0
-		o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletMemoryPSI)
-		return
+		o.localHighSamples = 0
+		o.localRecoverySamples = 0
+		o.localState = fastletapi.AdmissionStateBlocked
+		o.localReason = fastletapi.AdmissionReasonFastletMemoryPSI
 	case usageRatio >= o.config.HighWatermark:
-		o.highSamples++
-		o.recoverySamples = 0
-		if o.highSamples >= o.config.HighSamples {
-			o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletMemoryHighWatermark)
+		o.localHighSamples++
+		o.localRecoverySamples = 0
+		if o.localHighSamples >= o.config.HighSamples {
+			o.localState = fastletapi.AdmissionStateBlocked
+			o.localReason = fastletapi.AdmissionReasonFastletMemoryHighWatermark
 		}
-		return
-	}
-
-	o.highSamples = 0
-	if usageRatio <= o.config.LowWatermark &&
-		(o.config.NodeRecoveryWatermark == 0 || sample.HostAvailableRatio >= o.config.NodeRecoveryWatermark) {
-		o.recoverySamples++
-		if firstValidSample || o.recoverySamples >= o.config.RecoverySamples {
-			o.transition(fastletapi.AdmissionStateOpen, "")
+	case usageRatio <= o.config.LowWatermark:
+		o.localHighSamples = 0
+		if o.localState != fastletapi.AdmissionStateOpen {
+			o.localRecoverySamples++
+			if firstValidSample || o.localRecoverySamples >= o.config.RecoverySamples {
+				o.localState = fastletapi.AdmissionStateOpen
+				o.localReason = ""
+			}
 		}
-		return
+	default:
+		o.localHighSamples = 0
+		o.localRecoverySamples = 0
 	}
-	o.recoverySamples = 0
 }
 
 func (o *Observer) transition(state fastletapi.AdmissionState, reason fastletapi.AdmissionReason) {
-	if o.state == state && o.reason == reason {
+	if o.publishedState == state && o.publishedReason == reason {
 		return
 	}
 	if err := o.setter.SetResourceAdmissionState(state, reason); err != nil {
 		return
 	}
-	o.state = state
-	o.reason = reason
+	o.publishedState = state
+	o.publishedReason = reason
 }
