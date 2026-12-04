@@ -134,8 +134,10 @@ func (o *Observer) observe() {
 	o.initialized = true
 	o.lastOOMKills = sample.OOMKills
 
+	hostWasBlocked := o.hostState == fastletapi.AdmissionStateBlocked
 	o.observeHostMemory(sample.HostAvailableRatio, firstValidSample)
-	o.observeLocalMemory(sample, oomIncreased, firstValidSample)
+	hostRecovered := hostWasBlocked && o.hostState == fastletapi.AdmissionStateOpen
+	o.observeLocalMemory(sample, oomIncreased, firstValidSample, hostRecovered)
 
 	switch {
 	case o.hostState == fastletapi.AdmissionStateBlocked:
@@ -166,7 +168,7 @@ func (o *Observer) observeHostMemory(availableRatio float64, firstValidSample bo
 	}
 }
 
-func (o *Observer) observeLocalMemory(sample Sample, oomIncreased, firstValidSample bool) {
+func (o *Observer) observeLocalMemory(sample Sample, oomIncreased, firstValidSample, hostRecovered bool) {
 	usageRatio := float64(sample.MemoryCurrentBytes) / float64(sample.MemoryLimitBytes)
 
 	switch {
@@ -183,11 +185,13 @@ func (o *Observer) observeLocalMemory(sample Sample, oomIncreased, firstValidSam
 	case usageRatio >= o.config.HighWatermark:
 		o.localHighSamples++
 		o.localRecoverySamples = 0
-		if o.localHighSamples >= o.config.HighSamples {
+		// When host pressure clears, keep admission closed if local usage is already high.
+		if o.localHighSamples >= o.config.HighSamples || (hostRecovered && o.localState != fastletapi.AdmissionStateBlocked) {
 			o.localState = fastletapi.AdmissionStateBlocked
 			o.localReason = fastletapi.AdmissionReasonFastletMemoryHighWatermark
 		}
-	case usageRatio <= o.config.LowWatermark:
+	case usageRatio <= o.config.LowWatermark &&
+		(o.config.NodeRecoveryWatermark == 0 || sample.HostAvailableRatio >= o.config.NodeRecoveryWatermark):
 		o.localHighSamples = 0
 		if o.localState != fastletapi.AdmissionStateOpen {
 			o.localRecoverySamples++

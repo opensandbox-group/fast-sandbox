@@ -135,7 +135,7 @@ func TestObserverBlocksOOMPSIAndNodePressure(t *testing.T) {
 	}
 }
 
-func TestObserverKeepsHostPressureWhileLocalPressureRecovers(t *testing.T) {
+func TestObserverRestartsBothRecoveriesBelowHostRecoveryWatermark(t *testing.T) {
 	pressured := memorySample(80, 0.05)
 	pressured.OOMKills = 1
 	pressured.MemoryPSIAvg10 = 10
@@ -153,6 +153,9 @@ func TestObserverKeepsHostPressureWhileLocalPressureRecovers(t *testing.T) {
 	for range 5 {
 		samples = append(samples, localBetweenWatermarks)
 	}
+	for range 5 {
+		samples = append(samples, recovering)
+	}
 	setter := &recordingSetter{}
 	observer, err := NewObserver(&sequenceReader{samples: samples}, setter, DefaultConfig())
 	require.NoError(t, err)
@@ -161,8 +164,13 @@ func TestObserverKeepsHostPressureWhileLocalPressureRecovers(t *testing.T) {
 	for range 10 {
 		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
 	}
+	for range 5 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletOOMEvent)
+	}
 	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
-	require.Equal(t, []fastletapi.AdmissionReason{"", fastletapi.AdmissionReasonHostMemoryPressure, ""}, setter.reasons)
+	require.Equal(t, []fastletapi.AdmissionReason{
+		"", fastletapi.AdmissionReasonHostMemoryPressure, fastletapi.AdmissionReasonFastletOOMEvent, "",
+	}, setter.reasons)
 }
 
 func TestObserverReportsLocalPSIWhenHostRecovers(t *testing.T) {
@@ -195,10 +203,13 @@ func TestObserverStartsConservativelyBetweenWatermarks(t *testing.T) {
 		{"local between watermarks", memorySample(85, 0.30), memorySample(80, 0.07)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			observer, err := NewObserver(&sequenceReader{samples: []Sample{tc.first, tc.recovering}}, &recordingSetter{}, testConfig())
+			observer, err := NewObserver(&sequenceReader{samples: []Sample{
+				tc.first, tc.recovering, memorySample(80, 0.10),
+			}}, &recordingSetter{}, testConfig())
 			require.NoError(t, err)
-			requireObservation(t, observer, fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
-			requireObservation(t, observer, fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
+			for range 3 {
+				requireObservation(t, observer, fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
+			}
 			requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
 		})
 	}

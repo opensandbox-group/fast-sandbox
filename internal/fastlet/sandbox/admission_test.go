@@ -19,6 +19,7 @@ import (
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
+	"fast-sandbox/internal/fastlet/resourceadmission"
 	"fast-sandbox/internal/fastletsettings"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -792,6 +793,83 @@ func TestResourceAdmissionRevisionOrdersPressureFeedback(t *testing.T) {
 func TestResourceAdmissionRejectsUnsupportedState(t *testing.T) {
 	manager, _ := newResourceAwareAdmissionManager(t, newAdmissionRuntime(), 10, "10", "50Gi")
 	require.ErrorContains(t, manager.SetResourceAdmissionState(fastletapi.AdmissionState("DEGRADED"), ""), "unsupported resource admission state")
+}
+
+type admissionMemorySample struct {
+	resourceadmission.Sample
+}
+
+func (s *admissionMemorySample) Read() (resourceadmission.Sample, error) {
+	return s.Sample, nil
+}
+
+func TestResourceAdmissionKeepsRejectingCreatesUntilMemoryRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		pressure    resourceadmission.Sample
+		recovering  resourceadmission.Sample
+		fifth       resourceadmission.Sample
+		priorReason fastletapi.AdmissionReason
+		wantReason  fastletapi.AdmissionReason
+	}{
+		{
+			name:        "local PSI clears while host memory stays below recovery watermark",
+			pressure:    resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.07, MemoryPSIAvg10: 10},
+			recovering:  resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.07},
+			fifth:       resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.07},
+			priorReason: fastletapi.AdmissionReasonFastletMemoryPSI,
+			wantReason:  fastletapi.AdmissionReasonFastletMemoryPSI,
+		},
+		{
+			name:        "first local high watermark sample coincides with host recovery",
+			pressure:    resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.04},
+			recovering:  resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.10},
+			fifth:       resourceadmission.Sample{MemoryCurrentBytes: 95, HostAvailableRatio: 0.10},
+			priorReason: fastletapi.AdmissionReasonHostMemoryPressure,
+			wantReason:  fastletapi.AdmissionReasonFastletMemoryHighWatermark,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := newAdmissionRuntime()
+			manager, profile := newResourceAwareAdmissionManager(t, runtime, 10, "10", "50Gi")
+			reader := &admissionMemorySample{}
+			observer, err := resourceadmission.NewObserver(reader, manager, resourceadmission.DefaultConfig())
+			require.NoError(t, err)
+			observe := func(sample resourceadmission.Sample) {
+				sample.MemoryLimitBytes = 100
+				sample.HostMemoryObserved = true
+				reader.Sample = sample
+				observer.ObserveOnce()
+			}
+			request := resourceAwareRequest("sandbox-a", profile)
+			requireRejected := func(reason fastletapi.AdmissionReason) {
+				t.Helper()
+				rejected, err := manager.CreateSandbox(context.Background(), request)
+				requireFastletCode(t, err, fastletapi.ErrorCapacityRejected)
+				require.Equal(t, fastletapi.AdmissionStateBlocked, rejected.Admission.Resources.State)
+				require.Equal(t, reason, rejected.Error.Reason)
+			}
+
+			healthy := resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.10}
+			observe(healthy)
+			observe(tc.pressure)
+			for range 4 {
+				observe(tc.recovering)
+			}
+			requireRejected(tc.priorReason)
+			observe(tc.fifth)
+			requireRejected(tc.wantReason)
+			for range 4 {
+				observe(healthy)
+				requireRejected(tc.wantReason)
+			}
+			require.Zero(t, runtime.ensureCalls)
+			observe(healthy)
+			created, err := manager.CreateSandbox(context.Background(), request)
+			require.NoError(t, err)
+			require.Equal(t, fastletapi.AdmissionStateOpen, created.Admission.Resources.State)
+		})
+	}
 }
 
 func TestDuplicateEnsureCreatesRuntimeOnce(t *testing.T) {
