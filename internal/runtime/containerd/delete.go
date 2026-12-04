@@ -36,12 +36,18 @@ type containerdDeleteTask interface {
 type containerdDeleteClient struct {
 	client      *containerd.Client
 	snapshotter string
+	validate    func(context.Context, containerd.Container) error
 }
 
 func (b containerdDeleteClient) LoadContainer(ctx context.Context, id string) (containerdDeleteContainer, error) {
 	c, err := b.client.LoadContainer(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if b.validate != nil {
+		if err := b.validate(ctx, c); err != nil {
+			return nil, err
+		}
 	}
 	return containerdDeleteContainerAdapter{container: c}, nil
 }

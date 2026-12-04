@@ -294,7 +294,7 @@ func (d *LinuxNetNSDriver) Destroy(ctx context.Context, slot *Slot) error {
 		_, _ = d.runner.Run(ctx, d.ipCommand, "neigh", "del", slot.IP, netDevFlag, slot.Bridge)
 	}
 	if slot.NetNSName != "" {
-		if err := deleteNetNSWithRetry(ctx, d.runner, d.ipCommand, slot.NetNSName); err != nil && !isMissingNetworkResource(err) {
+		if err := d.deleteSlotNetNS(ctx, slot); err != nil && !isMissingNetworkResource(err) {
 			result = errors.Join(result, err)
 		}
 	}
@@ -428,6 +428,23 @@ func isMissingNetworkResource(err error) bool {
 
 func isAlreadyExistsNetworkError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "file exists")
+}
+
+// deleteSlotNetNS also handles copies of a slot mount inherited through the
+// containerd state directory when a Fastlet container restarts.
+func (d *LinuxNetNSDriver) deleteSlotNetNS(ctx context.Context, slot *Slot) error {
+	if slot.NetNSPath != "" {
+		_, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, "delete", slot.NetNSName)
+		if err == nil || isMissingNetworkResource(err) {
+			return nil
+		}
+		if strings.Contains(err.Error(), "Device or resource busy") {
+			if detachErr := detachNetNSAliases(slot.NetNSPath); detachErr != nil {
+				return errors.Join(err, detachErr)
+			}
+		}
+	}
+	return deleteNetNSWithRetry(ctx, d.runner, d.ipCommand, slot.NetNSName)
 }
 
 // deleteNetNSWithRetry removes a slot network namespace. The deletion races

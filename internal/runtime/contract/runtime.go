@@ -56,6 +56,13 @@ type Driver interface {
 	Close() error
 }
 
+// IdentityFencedDeleter fences deletion by full runtime identity because SandboxUID
+// persists across resets, retries, resumes, and recreations; keeping it optional
+// preserves the base Driver contract for runtimes that only delete by UID.
+type IdentityFencedDeleter interface {
+	DeleteSandboxForIdentity(context.Context, fastletapi.SandboxIdentity) error
+}
+
 type ArtifactCache interface {
 	ListImages(ctx context.Context) ([]string, error)
 	PullImage(ctx context.Context, image string) error
@@ -250,6 +257,24 @@ func ValidateProfile(existing *Metadata, requested *fastletapi.RuntimeSandboxCon
 		return fmt.Errorf("%w: existing runtime identity %q has different runtime/resource profile", ErrSandboxProfileMismatch, requested.Identity.SandboxUID)
 	}
 	return nil
+}
+
+// NormalizeRecoveredIdentity fills compatibility defaults for legacy containers
+// recovered from before full runtime identity labels were persisted.
+func NormalizeRecoveredIdentity(identity fastletapi.SandboxIdentity) fastletapi.SandboxIdentity {
+	if identity.InstanceGeneration <= 0 {
+		identity.InstanceGeneration = 1
+	}
+	if identity.RuntimeInstanceID == "" && identity.SandboxUID != "" {
+		identity.RuntimeInstanceID = "legacy-" + identity.SandboxUID
+	}
+	if identity.AssignmentAttempt <= 0 {
+		identity.AssignmentAttempt = 1
+	}
+	if identity.RouteGeneration <= 0 {
+		identity.RouteGeneration = 1
+	}
+	return identity
 }
 
 // SameRuntimeIdentity reports whether an observed runtime belongs to the exact

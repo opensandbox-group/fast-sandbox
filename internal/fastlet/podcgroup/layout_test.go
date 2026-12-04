@@ -70,6 +70,85 @@ func TestRemoveSandboxGroupsRemovesPlainAndKataLeaves(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestVerifySandboxProcessesAbsentFindsSystemdScope(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "cgroup.controllers"), nil, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "cgroup.procs"), nil, 0600))
+	pod := filepath.Join(root, "kubepods.slice", "kubepods-pod"+strings.ReplaceAll(testPodUID, "-", "_")+".slice")
+	leaf := filepath.Join(pod, "fast-sandbox-"+sandboxCgroupName("sandbox-a")+".scope")
+	require.NoError(t, os.MkdirAll(leaf, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 1\n"), 0600))
+	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "populated")
+	require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 0\n"), 0600))
+	require.NoError(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""))
+	require.NoError(t, os.RemoveAll(pod))
+	literal := filepath.Join(root, "system.slice", filepath.Base(pod)+":fast-sandbox:"+sandboxCgroupName("sandbox-a"))
+	require.NoError(t, os.MkdirAll(literal, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(literal, "cgroup.events"), []byte("populated 1\n"), 0600))
+	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "populated")
+}
+
+func TestVerifySandboxProcessesAbsentUsesV1PIDCount(t *testing.T) {
+	root := t.TempDir()
+	hierarchy := filepath.Join(root, "pids")
+	leaf := filepath.Join(hierarchy, "k8s.io", "sandbox-a")
+	require.NoError(t, os.MkdirAll(filepath.Join(leaf, "child"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(hierarchy, "cgroup.procs"), nil, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.procs"), nil, 0600))
+	verify := func() error {
+		return VerifySandboxProcessesAbsent(root, "", "sandbox-a", "/k8s.io/sandbox-a")
+	}
+	require.ErrorIs(t, verify(), os.ErrNotExist)
+	for _, count := range []string{"1\n", "unknown\n"} {
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "pids.current"), []byte(count), 0600))
+		require.Error(t, verify())
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(leaf, "pids.current"), []byte("0\n"), 0600))
+	require.NoError(t, verify())
+	require.NoError(t, os.RemoveAll(leaf))
+	require.NoError(t, verify())
+}
+
+func TestVerifySandboxProcessesAbsentResolvesV1CoMountedPidsHierarchy(t *testing.T) {
+	root := t.TempDir()
+	hierarchy := filepath.Join(root, "cpu,pids")
+	podDir := filepath.Join("kubepods", "burstable", "pod"+testPodUID)
+	sandboxDir := filepath.Join(hierarchy, podDir, "fast-sandbox", sandboxCgroupName("sandbox-a"))
+	require.NoError(t, os.MkdirAll(sandboxDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(hierarchy, "cgroup.procs"), nil, 0o600))
+
+	layout, err := Discover(root, testPodUID)
+	require.NoError(t, err)
+	require.Equal(t, VersionV1, layout.Version)
+
+	require.NoError(t, os.WriteFile(filepath.Join(sandboxDir, "pids.current"), []byte("1\n"), 0o600))
+	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "still contains processes")
+
+	require.NoError(t, os.WriteFile(filepath.Join(sandboxDir, "pids.current"), []byte("0\n"), 0o600))
+	require.NoError(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""))
+
+	// A symlink pointing at the same co-mounted hierarchy must not be treated as ambiguous.
+	require.NoError(t, os.Symlink(hierarchy, filepath.Join(root, "cpu,cpuacct,pids")))
+	require.NoError(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""))
+
+	// Two distinct pids hierarchies must fail closed rather than picking arbitrarily.
+	other := filepath.Join(root, "memory,pids")
+	require.NoError(t, os.MkdirAll(other, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(other, "cgroup.procs"), nil, 0o600))
+	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "multiple cgroup v1 pids hierarchies")
+}
+
+func TestVerifyCgroupEmptyDistinguishesMissingDirFromMissingControlFile(t *testing.T) {
+	for _, unified := range []bool{true, false} {
+		dir := filepath.Join(t.TempDir(), "sandbox.scope")
+		require.NoError(t, verifyCgroupEmpty(dir, unified))
+
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.ErrorIs(t, verifyCgroupEmpty(dir, unified), os.ErrNotExist)
+	}
+	require.ErrorIs(t, verifyLiteralCgroupEmpty(filepath.Join(t.TempDir(), "missing-root"), testPodUID, "sandbox-a", true), os.ErrNotExist)
+}
+
 func TestDiscoverV1AcrossControllers(t *testing.T) {
 	root := t.TempDir()
 	relative := filepath.Join("kubepods", "burstable", "pod"+testPodUID)

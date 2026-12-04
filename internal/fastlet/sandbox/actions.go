@@ -137,6 +137,7 @@ func isLegacyActionAPIVersion(version string) bool {
 	return version == "" || version == actionapi.APIVersion
 }
 
+// requiresStrictActionHandling enables owner-fenced Action v2 lifecycle ordering, requiring Action cleanup before runtime deletion.
 func (m *SandboxManager) requiresStrictActionHandling(version string) bool {
 	if !isLegacyActionAPIVersion(version) {
 		return true
@@ -224,6 +225,16 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 	m.signalReadinessChangedLocked()
 }
 
+func (m *SandboxManager) supportsLiveTerminalFailure() bool {
+	if _, ok := m.runtime.(RuntimeTerminalFailureHandler); !ok {
+		return false
+	}
+	if capability, ok := m.runtime.(interface{ SupportsLiveTerminalFailure() bool }); ok {
+		return capability.SupportsLiveTerminalFailure()
+	}
+	return true
+}
+
 // handleActionTerminalFailure tears down a Sandbox when an exec Action Handler
 // with failurePolicy=FailSandbox fails terminally, waking any synchronous
 // CreateSandbox waiter immediately with the failure reason.
@@ -243,8 +254,7 @@ func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachme
 	m.runtimeMessages[sandboxUID] = message
 	metadata.ActionTerminalFailed = true
 	m.recordDiagnosticLocked(sandboxUID, "error", "action", "fail-sandbox", fmt.Sprintf("handler %s triggered FailSandbox: %s", handlerName, message))
-	_, supportsDurableFailure := m.runtime.(RuntimeTerminalFailureHandler)
-	if !supportsDurableFailure {
+	if !m.supportsLiveTerminalFailure() {
 		if m.terminalFailureWorkers[sandboxUID] == metadata {
 			m.mu.Unlock()
 			return
@@ -291,7 +301,7 @@ func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected 
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("remove route after FailSandbox: %v", err))
 		return
 	}
-	if err := m.runtime.DeleteSandbox(ctx, sandboxUID); err != nil {
+	if err := m.deleteRuntimeForIdentity(ctx, expected.Config.Identity); err != nil {
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("delete runtime after FailSandbox: %v", err))
 		return
 	}

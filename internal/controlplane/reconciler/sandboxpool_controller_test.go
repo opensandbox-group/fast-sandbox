@@ -536,7 +536,7 @@ func TestReconcileDrainingUsesResourceScalePlanIdentity(t *testing.T) {
 
 	_, handled, err := reconciler.reconcileDraining(
 		context.Background(), pool, []corev1.Pod{*fastletA, *fastletB}, nil, 1, desiredHash, true,
-		[]string{"fastlet-b/pod-b"}, nil,
+		[]string{"fastlet-b/pod-b"}, nil, reconciler.now(),
 	)
 	require.NoError(t, err)
 	require.True(t, handled)
@@ -1588,7 +1588,7 @@ func TestBoundedFirecrackerUpgradeNeverForcesLoadedFastlet(t *testing.T) {
 		// drain response changes, reproducing the pre-ACK TOCTOU window.
 		info := resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, now)
 		info.ResourceReceivedAt = now
-		_, _, err := r.reconcileDraining(ctx, pool, []corev1.Pod{*pod}, nil, 0, "", false, nil, map[string]placement.FastletInfo{podIdentity(pod): info})
+		_, _, err := r.reconcileDraining(ctx, pool, []corev1.Pod{*pod}, nil, 0, "", false, nil, map[string]placement.FastletInfo{podIdentity(pod): info}, now)
 		require.NoError(t, err)
 	}
 	var gone corev1.Pod
@@ -1648,7 +1648,7 @@ func TestPlannedUpgradeWaitsForReadySurgeThenDrainsOldTemplate(t *testing.T) {
 	newPod = getFastletPod(t, k8sClient, "fastlet-b")
 	result, handled, err := reconciler.reconcileDraining(context.Background(), pool, []corev1.Pod{*oldPod, *newPod}, []apiv1alpha2.Sandbox{
 		assignedSandbox("sandbox-a", "fastlet-a", "pod-a"),
-	}, 1, desiredHash, false, nil, nil)
+	}, 1, desiredHash, false, nil, nil, reconciler.now())
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Equal(t, drainRequeue, result.RequeueAfter)
@@ -1662,7 +1662,7 @@ func TestPlannedUpgradeWaitsForReadySurgeThenDrainsOldTemplate(t *testing.T) {
 	})
 	_, handled, err = reconciler.reconcileDraining(context.Background(), pool, []corev1.Pod{*oldPod, *newPod}, []apiv1alpha2.Sandbox{
 		assignedSandbox("sandbox-a", "fastlet-a", "pod-a"),
-	}, 1, desiredHash, false, nil, nil)
+	}, 1, desiredHash, false, nil, nil, reconciler.now())
 	require.NoError(t, err)
 	require.True(t, handled)
 	draining := getFastletPod(t, k8sClient, "fastlet-a")
@@ -2223,6 +2223,9 @@ func newDrainHarness(t *testing.T, sandboxes []apiv1alpha2.Sandbox) (*SandboxPoo
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&apiv1alpha2.SandboxPool{}, &apiv1alpha2.Sandbox{}).
+		WithIndex(&corev1.Pod{}, "spec.nodeName", func(obj client.Object) []string {
+			return []string{obj.(*corev1.Pod).Spec.NodeName}
+		}).
 		WithObjects(objects...).Build()
 	drainer := &recordingDrainer{}
 	reconciler := &SandboxPoolReconciler{
