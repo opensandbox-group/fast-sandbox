@@ -16,13 +16,22 @@ var ErrInvalidSandboxResourceProfile = errors.New("invalid sandbox resource prof
 type SandboxResourceMode string
 
 const (
-	SandboxResourceModeInvalid       SandboxResourceMode = ""
+	SandboxResourceModeInvalid SandboxResourceMode = ""
+
+	// SandboxResourceModeLegacySlot is kept only for existing Pools and rejects
+	// per-Sandbox resource overrides.
+	//
+	// Deprecated: use SandboxResourceModeResourceAware. LegacySlot will be
+	// removed after 2.x.
 	SandboxResourceModeLegacySlot    SandboxResourceMode = "LegacySlot"
 	SandboxResourceModeResourceAware SandboxResourceMode = "ResourceAware"
 )
 
 // NewLegacySandboxResourceProfile constructs the flat resource limit shape
 // used by existing SandboxPool clients.
+//
+// Deprecated: use NewResourceAwareSandboxResourceProfile. LegacySlot will be
+// removed after 2.x.
 func NewLegacySandboxResourceProfile(cpu, memory resource.Quantity, pids int64) SandboxResourceProfile {
 	return SandboxResourceProfile{CPU: &cpu, Memory: &memory, PIDs: pids}
 }

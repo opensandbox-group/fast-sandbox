@@ -37,6 +37,8 @@ type SandboxComputeResources struct {
 // in ResourceAware mode, the policy used to derive admission commitments.
 // Omitting Mode preserves the historical LegacySlot interpretation.
 type SandboxResourceProfile struct {
+	// Mode selects the Sandbox resource policy. LegacySlot is deprecated: use
+	// ResourceAware for new Pools. LegacySlot will be removed after 2.x.
 	// +kubebuilder:validation:Enum=LegacySlot;ResourceAware
 	Mode SandboxResourceMode `json:"mode,omitempty"`
 

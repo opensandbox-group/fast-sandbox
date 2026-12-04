@@ -22,13 +22,6 @@ Runtime, resource, and Infra profiles are immutable because changing them would 
 state, network namespaces, file descriptors, and control-plane bookkeeping in
 addition to CPU and memory.
 
-### LegacySlot
-
-A flat `sandboxResources.cpu` and `.memory` profile keeps the existing slot
-model. The first Fastlet container may declare an explicit aggregate request
-and limit, including a limit lower than the sum of per-Sandbox limits. Existing
-Pool manifests and aggregate overcommit behavior are unchanged.
-
 ### ResourceAware
 
 An explicit `sandboxResources.mode: ResourceAware` selects the resource-aware

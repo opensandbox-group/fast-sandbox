@@ -28,10 +28,6 @@ Do not set CPU or memory requests or limits on the first Fastlet container in
 ResourceAware mode. The Controller owns those values. Sidecars may keep their
 own Kubernetes resources.
 
-Existing mode-less Pools remain LegacySlot. They retain flat
-`sandboxResources.cpu`, `.memory`, and `.pids`, explicit first-container
-resources, and slot-only admission.
-
 ## Understand limit, request, capacity, and envelope
 
 For each Sandbox:
