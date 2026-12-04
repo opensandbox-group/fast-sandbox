@@ -771,7 +771,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
 		return err
 	}
-	if err := copyFile(memfilePath, filepath.Join(snapMount, inDiskMemfile), 0o640); err != nil {
+	if err := copySparseMemfile(memfilePath, filepath.Join(snapMount, inDiskMemfile), 0o640); err != nil {
 		return err
 	}
 	metadataPayload := options.snapshotManifest

@@ -492,6 +492,137 @@ func copySparseExtentsStrictWithSeek(source, target string, clone func(string, s
 	return output.Close()
 }
 
+// copySparseZeroSkipping relocates a Full memory snapshot across filesystems.
+// Unlike Diff snapshots (which layer over a non-zero parent), a Full snapshot
+// has no parent memory layer, so both sparse holes and allocated all-zero 4 KiB
+// pages are semantically identical and safe to omit as sparse holes.
+func copySparseZeroSkipping(source, target string) error {
+	return copySparseZeroSkippingWithSeek(source, target, reflinkOnly, unix.Seek)
+}
+
+func copySparseZeroSkippingWithSeek(source, target string, clone func(string, string) error, seek func(int, int64, int) (int64, error)) (resultErr error) {
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("full memory snapshot %s is not a regular file", source)
+	}
+	if clone != nil {
+		if err = clone(source, target); err == nil {
+			return nil
+		}
+		_ = os.Remove(target)
+	}
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640) //nolint:gosec // matches copyFile mode so runtime-agent can publish native snapshots
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if resultErr != nil {
+			_ = output.Close()
+			_ = os.Remove(target)
+		}
+	}()
+	length := info.Size()
+	if err = output.Truncate(length); err != nil {
+		return err
+	}
+	if err = copyFileExtentsZeroSkipping(input, output, length, seek); err != nil {
+		return err
+	}
+	if err = output.Sync(); err != nil {
+		return err
+	}
+	return output.Close()
+}
+
+func copyFileExtentsZeroSkipping(input, output *os.File, length int64, seek func(int, int64, int) (int64, error)) error {
+	buffer := make([]byte, 1<<20)
+	zeros := make([]byte, firecrackerPageBytes)
+	for offset := int64(0); offset < length; {
+		data, seekErr := seek(int(input.Fd()), offset, unix.SEEK_DATA)
+		if errors.Is(seekErr, unix.ENXIO) {
+			return nil
+		}
+		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
+			return copyRangeZeroSkipping(input, output, 0, length, buffer, zeros)
+		}
+		if seekErr != nil {
+			return fmt.Errorf("seek full snapshot data extent: %w", seekErr)
+		}
+		hole, seekErr := seek(int(input.Fd()), data, unix.SEEK_HOLE)
+		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
+			return copyRangeZeroSkipping(input, output, data, length, buffer, zeros)
+		}
+		if seekErr != nil {
+			return fmt.Errorf("seek full snapshot hole extent: %w", seekErr)
+		}
+		if hole > length {
+			hole = length
+		}
+		if hole <= data {
+			return fmt.Errorf("invalid full snapshot extent [%d, %d)", data, hole)
+		}
+		if err := copyRangeZeroSkipping(input, output, data, hole, buffer, zeros); err != nil {
+			return err
+		}
+		offset = hole
+	}
+	return nil
+}
+
+func copyRangeZeroSkipping(input, output *os.File, startOffset, endOffset int64, buffer, zeros []byte) error {
+	for pos := startOffset; pos < endOffset; {
+		size := int64(len(buffer))
+		if endOffset-pos < size {
+			size = endOffset - pos
+		}
+		chunk := buffer[:size]
+		if _, err := input.ReadAt(chunk, pos); err != nil {
+			return err
+		}
+		if err := writeNonZeroPages(chunk, pos, zeros, output); err != nil {
+			return err
+		}
+		pos += size
+	}
+	return nil
+}
+
+func writeNonZeroPages(chunk []byte, baseOffset int64, zeros []byte, output *os.File) error {
+	pageSize := len(zeros)
+	runStart := -1
+	for start := 0; start < len(chunk); start += pageSize {
+		end := start + pageSize
+		if end > len(chunk) {
+			end = len(chunk)
+		}
+		if bytes.Equal(chunk[start:end], zeros[:end-start]) {
+			if runStart >= 0 {
+				if _, err := output.WriteAt(chunk[runStart:start], baseOffset+int64(runStart)); err != nil {
+					return err
+				}
+				runStart = -1
+			}
+			continue
+		}
+		if runStart < 0 {
+			runStart = start
+		}
+	}
+	if runStart >= 0 {
+		_, err := output.WriteAt(chunk[runStart:], baseOffset+int64(runStart))
+		return err
+	}
+	return nil
+}
+
 // Hybrid uppers have a large sparse address space. Copying only allocated
 // extents avoids scanning/materializing holes and never reads the remote base.
 // method is the path that ran, also when the copy failed partway, and is

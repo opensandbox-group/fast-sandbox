@@ -88,6 +88,88 @@ func TestPatchSnapfilesMemfilePreservesParentHolesAndAppliesZeroDirtyPages(t *te
 	}), unix.EINVAL)
 }
 
+func TestCopySparseMemfileAndSubsequentDiffTransitions(t *testing.T) {
+	dir := t.TempDir()
+	const page = int64(4096)
+	const total = 4 * page
+
+	// Full snapshot layout across 4 pages:
+	//   page 0: sparse hole (0x00)          -- Diff leaves untouched -> must stay 0x00
+	//   page 1: allocated all-zero (0x00)   -- Diff writes 0x99      -> must become 0x99
+	//   page 2: non-zero (0x33)             -- Diff writes 0x00      -> must become 0x00
+	//   page 3: non-zero (0x44)             -- Diff leaves untouched -> must stay 0x44
+	fullSrc := filepath.Join(dir, "full-memory.snap")
+	fullFile, err := os.Create(fullSrc)
+	require.NoError(t, err)
+	require.NoError(t, fullFile.Truncate(total))
+	_, err = fullFile.WriteAt(make([]byte, page), page)
+	require.NoError(t, err)
+	_, err = fullFile.WriteAt(bytes.Repeat([]byte{0x33}, int(page)), 2*page)
+	require.NoError(t, err)
+	_, err = fullFile.WriteAt(bytes.Repeat([]byte{0x44}, int(page)), 3*page)
+	require.NoError(t, err)
+	require.NoError(t, fullFile.Close())
+
+	memfilePath := filepath.Join(dir, "memfile")
+	require.NoError(t, copySparseMemfileWithSeek(fullSrc, memfilePath, 0o640, unix.Seek))
+
+	// Also verify EINVAL fallback produces identical base contents.
+	fallbackPath := filepath.Join(dir, "memfile-fallback")
+	require.NoError(t, copySparseMemfileWithSeek(fullSrc, fallbackPath, 0o640, func(int, int64, int) (int64, error) {
+		return 0, unix.EINVAL
+	}))
+	baseBytes, err := os.ReadFile(memfilePath)
+	require.NoError(t, err)
+	fallbackBytes, err := os.ReadFile(fallbackPath)
+	require.NoError(t, err)
+	require.Equal(t, baseBytes, fallbackBytes)
+
+	// Apply a subsequent Diff snapshot onto the sparse Full base memfile.
+	diffSrc := filepath.Join(dir, "diff-memory.snap")
+	diffFile, err := os.Create(diffSrc)
+	require.NoError(t, err)
+	require.NoError(t, diffFile.Truncate(total))
+	_, err = diffFile.WriteAt(bytes.Repeat([]byte{0x99}, int(page)), page)
+	require.NoError(t, err)
+	_, err = diffFile.WriteAt(make([]byte, page), 2*page)
+	require.NoError(t, err)
+	require.NoError(t, diffFile.Close())
+
+	diffExtents := [][2]int64{{page, 3 * page}}
+	fakeDiffSeek := func(_ int, offset int64, whence int) (int64, error) {
+		switch whence {
+		case unix.SEEK_DATA:
+			for _, ext := range diffExtents {
+				if offset < ext[1] {
+					if offset < ext[0] {
+						return ext[0], nil
+					}
+					return offset, nil
+				}
+			}
+			return 0, unix.ENXIO
+		case unix.SEEK_HOLE:
+			for _, ext := range diffExtents {
+				if offset >= ext[0] && offset < ext[1] {
+					return ext[1], nil
+				}
+			}
+			return offset, nil
+		default:
+			return 0, unix.EINVAL
+		}
+	}
+	require.NoError(t, patchSnapfilesMemfileWithSeek(diffSrc, memfilePath, fakeDiffSeek))
+
+	finalBytes, err := os.ReadFile(memfilePath)
+	require.NoError(t, err)
+	require.Len(t, finalBytes, int(total))
+	require.Equal(t, make([]byte, page), finalBytes[0:page], "hole -> hole stays 0x00")
+	require.Equal(t, bytes.Repeat([]byte{0x99}, int(page)), finalBytes[page:2*page], "sparse zero -> non-zero dirty page")
+	require.Equal(t, make([]byte, page), finalBytes[2*page:3*page], "non-zero -> zeroed dirty page")
+	require.Equal(t, bytes.Repeat([]byte{0x44}, int(page)), finalBytes[3*page:4*page], "non-zero -> untouched hole keeps parent")
+}
+
 func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 	for _, isCheckpoint := range []bool{true, false} {
 		name := "live-template"

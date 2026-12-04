@@ -384,3 +384,43 @@ func TestDumpFootprintBytesRelaxedForDiffMemory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3*(upperBytes+(1024<<20))+(512<<20), fullNeed)
 }
+
+func TestCopySparseZeroSkippingSkipsHolesAndZeroPages(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "full-memory.snap")
+	const page = int64(4096)
+	const total = 5 * page
+
+	expected := make([]byte, total)
+	copy(expected[2*page:3*page], bytes.Repeat([]byte{0xaa}, int(page)))
+	copy(expected[3*page:4*page], bytes.Repeat([]byte{0xbb}, int(page)))
+
+	srcFile, err := os.Create(source)
+	require.NoError(t, err)
+	require.NoError(t, srcFile.Truncate(total))
+	// [page, 2*page): allocated all-zero page in Full dump -> must be skipped as hole.
+	_, err = srcFile.WriteAt(make([]byte, page), page)
+	require.NoError(t, err)
+	// [2*page, 4*page): two contiguous non-zero pages -> coalesced write.
+	_, err = srcFile.WriteAt(expected[2*page:4*page], 2*page)
+	require.NoError(t, err)
+	// [4*page, 5*page): allocated all-zero page -> must be skipped as hole.
+	_, err = srcFile.WriteAt(make([]byte, page), 4*page)
+	require.NoError(t, err)
+	require.NoError(t, srcFile.Close())
+
+	noReflink := func(string, string) error { return unix.EXDEV }
+	for _, mode := range []string{"extent-seek", "einval-fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			target := filepath.Join(dir, "relocated-"+mode+".snap")
+			seekFn := unix.Seek
+			if mode == "einval-fallback" {
+				seekFn = func(int, int64, int) (int64, error) { return 0, unix.EINVAL }
+			}
+			require.NoError(t, copySparseZeroSkippingWithSeek(source, target, noReflink, seekFn))
+			got, readErr := os.ReadFile(target)
+			require.NoError(t, readErr)
+			require.Equal(t, expected, got)
+		})
+	}
+}

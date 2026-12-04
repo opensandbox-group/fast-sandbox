@@ -1600,8 +1600,11 @@ func applyManifestFileSections(document map[string]json.RawMessage, staging stri
 // relocateSpilled is the post-resume relocation of one spilled dump file
 // (a variable so tests can observe it).
 var relocateSpilled = func(plan *dumpPlan, source, target string) error {
-	if plan != nil && plan.diffMemory && filepath.Base(target) == memorySnapshotName {
-		return copySparseExtentsStrict(source, target)
+	if filepath.Base(target) == memorySnapshotName {
+		if plan != nil && plan.diffMemory {
+			return copySparseExtentsStrict(source, target)
+		}
+		return copySparseZeroSkipping(source, target)
 	}
 	return copyFile(source, target)
 }
