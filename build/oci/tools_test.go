@@ -38,6 +38,7 @@ func TestNodeDaemonAttestationDoesNotStopStorage(t *testing.T) {
 			for name, contents := range map[string]string{
 				"overlaybd-ublkd": `#!/bin/sh
 echo $$ > "$TEST_NODE_DIR/daemon.pid"
+printf '%s\n' "$@" > "$TEST_NODE_DIR/daemon.args"
 if [ "$TEST_NODE_MODE" = daemon-exit ]; then exit 7; fi
 if [ -S "$TEST_NODE_DIR/socket/ready.sock" ]; then
   mv "$TEST_NODE_DIR/socket/ready.sock" "$TEST_NODE_DIR/socket/ublkd.sock"
@@ -121,6 +122,149 @@ if [ "$TEST_NODE_MODE" = attestation-failure ]; then exit 9; fi
 			require.Equal(t, 143, exit.ExitCode(), "launcher must preserve termination status")
 			require.NoFileExists(t, record, "shutdown must revoke attestation")
 			require.Error(t, syscall.Kill(pid, 0), "shutdown must stop the owned daemon")
+		})
+	}
+}
+
+func TestNodeDaemonRecoveryFlagsAndAttestationWindow(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("node launcher requires Linux flock and process signals")
+	}
+	raw, err := os.ReadFile("node-daemon.sh")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name        string
+		env         []string
+		wantErr     string
+		wantArgs    []string
+		publishPoll int
+	}{
+		{
+			name:     "defaults enable auto recovery",
+			wantArgs: []string{"--recovery", "auto", "--recovery-timeout", "60"},
+		},
+		{
+			name:     "explicit off mode",
+			env:      []string{"OVERLAYBD_RECOVERY_MODE=off", "OVERLAYBD_RECOVERY_TIMEOUT=15"},
+			wantArgs: []string{"--recovery", "off", "--recovery-timeout", "15"},
+		},
+		{
+			name:        "attestation waits past legacy 100-poll limit during recovery",
+			env:         []string{"OVERLAYBD_RECOVERY_MODE=auto", "OVERLAYBD_RECOVERY_TIMEOUT=5"},
+			wantArgs:    []string{"--recovery", "auto", "--recovery-timeout", "5"},
+			publishPoll: 120,
+		},
+		{
+			name:    "invalid mode rejected",
+			env:     []string{"OVERLAYBD_RECOVERY_MODE=bogus"},
+			wantErr: "OVERLAYBD_RECOVERY_MODE must be off, auto, or manual",
+		},
+		{
+			name:    "invalid timeout rejected",
+			env:     []string{"OVERLAYBD_RECOVERY_TIMEOUT=0"},
+			wantErr: "OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			socketDir, tools := filepath.Join(dir, "socket"), filepath.Join(dir, "tools")
+			require.NoError(t, os.MkdirAll(socketDir, 0700))
+			require.NoError(t, os.MkdirAll(tools, 0700))
+			script := strings.NewReplacer("/run/fast-sandbox/overlaybd", socketDir, "/opt/fast-sandbox/oci/current/bin", tools).Replace(string(raw))
+			launcher := filepath.Join(dir, "launcher.sh")
+			require.NoError(t, os.WriteFile(launcher, []byte(script), 0600))
+
+			sleepScript := "#!/bin/sh\nexec /bin/sleep 0.01\n"
+			if tc.publishPoll > 0 {
+				sleepScript = fmt.Sprintf(`#!/bin/sh
+n=0
+if [ -f "$TEST_NODE_DIR/polls" ]; then n=$(cat "$TEST_NODE_DIR/polls"); fi
+n=$((n + 1))
+echo "$n" > "$TEST_NODE_DIR/polls"
+if [ "$n" -eq %d ] && [ -S "$TEST_NODE_DIR/socket/ready.sock" ]; then
+  mv "$TEST_NODE_DIR/socket/ready.sock" "$TEST_NODE_DIR/socket/ublkd.sock"
+fi
+exit 0
+`, tc.publishPoll)
+			}
+			daemonScript := `#!/bin/sh
+echo $$ > "$TEST_NODE_DIR/daemon.pid"
+printf '%s\n' "$@" > "$TEST_NODE_DIR/daemon.args"
+if [ -z "${TEST_DEFER_PUBLISH:-}" ] && [ -S "$TEST_NODE_DIR/socket/ready.sock" ]; then
+  mv "$TEST_NODE_DIR/socket/ready.sock" "$TEST_NODE_DIR/socket/ublkd.sock"
+fi
+exec /bin/sleep 60
+`
+			for name, contents := range map[string]string{
+				"overlaybd-ublkd": daemonScript,
+				"fsb-vm":          "#!/bin/sh\necho record > \"$TEST_NODE_DIR/socket/ublkd.sock.qualification.json\"\n",
+				"sleep":           sleepScript,
+			} {
+				require.NoError(t, os.WriteFile(filepath.Join(tools, name), []byte(contents), 0755))
+			}
+			if tc.wantErr == "" {
+				listener, err := net.Listen("unix", filepath.Join(socketDir, "ready.sock"))
+				require.NoError(t, err)
+				defer listener.Close()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, "sh", launcher)
+			env := append(os.Environ(), "TEST_NODE_DIR="+dir, "FAST_SANDBOX_STATE_ROOT="+filepath.Join(dir, "state"), "PATH="+tools+":"+os.Getenv("PATH"))
+			if tc.publishPoll > 0 {
+				env = append(env, "TEST_DEFER_PUBLISH=1")
+			}
+			command.Env = append(env, tc.env...)
+			if tc.wantErr != "" {
+				out, err := command.CombinedOutput()
+				require.Error(t, err)
+				require.Contains(t, string(out), tc.wantErr)
+				require.NoFileExists(t, filepath.Join(dir, "daemon.pid"))
+				return
+			}
+			logPath := filepath.Join(dir, "launcher.log")
+			log, err := os.Create(logPath)
+			require.NoError(t, err)
+			defer log.Close()
+			command.Stdout, command.Stderr = log, log
+			require.NoError(t, command.Start())
+			t.Cleanup(func() {
+				if command.ProcessState != nil {
+					return
+				}
+				_ = command.Process.Kill()
+				if pidRaw, err := os.ReadFile(filepath.Join(dir, "daemon.pid")); err == nil {
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw))); err == nil {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}
+				_ = command.Wait()
+			})
+			record := filepath.Join(socketDir, "ublkd.sock.qualification.json")
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(record)
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond)
+			argsRaw, err := os.ReadFile(filepath.Join(dir, "daemon.args"))
+			require.NoError(t, err)
+			args := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+			for i := 0; i < len(tc.wantArgs); i += 2 {
+				idx := -1
+				for j, arg := range args {
+					if arg == tc.wantArgs[i] {
+						idx = j
+						break
+					}
+				}
+				require.NotEqual(t, -1, idx, "missing flag %s in %v", tc.wantArgs[i], args)
+				require.Less(t, idx+1, len(args))
+				require.Equal(t, tc.wantArgs[i+1], args[idx+1])
+			}
+			require.NoError(t, command.Process.Signal(syscall.SIGTERM))
+			var exit *exec.ExitError
+			require.ErrorAs(t, command.Wait(), &exit)
+			require.Equal(t, 143, exit.ExitCode())
 		})
 	}
 }

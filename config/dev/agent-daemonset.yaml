@@ -103,6 +103,14 @@ metadata:
     app: fast-sandbox
     component: firecracker-runtime
 spec:
+  # Stop the old Pod before starting its replacement so overlaybd-ublkd can
+  # gracefully detach active ublk devices and release daemon.lock before the
+  # new daemon acquires it and runs startup recovery.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
   selector:
     matchLabels:
       app: fast-sandbox
@@ -122,6 +130,9 @@ spec:
         kubectl.kubernetes.io/default-container: firecracker-agent
     spec:
       serviceAccountName: fast-sandbox-firecracker-runtime
+      # Allow active RW ublk devices time to drain, fdatasync(), and detach on
+      # SIGTERM before kubelet falls back to SIGKILL.
+      terminationGracePeriodSeconds: 60
       # The janitor sidecar needs host PID visibility to kill leaked VMM
       # processes (fastlets delegate exact-ID cleanup over the node-cleanup
       # UDS socket). The agent container does not use it.
@@ -233,6 +244,10 @@ spec:
         env:
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "false"
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         - name: FAST_SANDBOX_STATE_ROOT
           value: /var/lib/fast-sandbox/firecracker
         - name: OVERLAYBD_CACHE_SIZE_GB
@@ -247,6 +262,14 @@ spec:
           value: "8"
         - name: OVERLAYBD_POOL_SIZE_GB
           value: "30"
+        # UBLK_F_USER_RECOVERY: "auto" preserves live /dev/ublkbN devices across
+        # overlaybd-ublkd restarts/crashes and requires Linux >= 6.6 with
+        # UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE (fails fast on
+        # unsupported kernels; set "off" on pre-6.6 nodes).
+        - name: OVERLAYBD_RECOVERY_MODE
+          value: "auto"
+        - name: OVERLAYBD_RECOVERY_TIMEOUT
+          value: "60"
         securityContext:
           privileged: true
         readinessProbe:
