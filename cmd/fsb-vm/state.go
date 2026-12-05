@@ -16,6 +16,8 @@ const (
 	inDiskVMState   = "vmstate.bin"
 	inDiskMemfile   = "memfile"
 	inDiskManifest  = "manifest.json"
+	inDiskVault     = "vault.json"
+	inDiskPolicy    = "policy.json"
 	snapfilesMount  = "mnt"
 	apiSocketName   = "api.sock"
 	serialLogName   = "firecracker.log"
@@ -77,7 +79,9 @@ type sandboxState struct {
 	RootfsMetadataSHA256 string `json:"rootfs_metadata_sha256,omitempty"`
 	// RootfsBaseLayers mirrors the immutable template base boundary of the
 	// rootfs manifest so checkpoint capture can carry it into RootfsUpper.
-	RootfsBaseLayers int `json:"rootfs_base_layers,omitempty"`
+	RootfsBaseLayers          int   `json:"rootfs_base_layers,omitempty"`
+	SnapfilesBaseLayers       int   `json:"snapfiles_base_layers,omitempty"`
+	SnapfilesVirtualSizeBytes int64 `json:"snapfiles_vsize_bytes,omitempty"`
 
 	// A nil device record means "not owned"; a record with an empty DevPath
 	// means an add was issued whose reply was never recorded.

@@ -470,6 +470,7 @@ func marshalRootfsSnapshotManifest(source []byte, manifest artifacts.VMManifest,
 	if err := setSnapshotKernelDigest(document, manifest.Kernel.SHA256); err != nil {
 		return nil, err
 	}
+	delete(document, "memorySnapshot")
 	delete(document, "files")
 	if len(manifest.Files) > 0 {
 		files, err := json.Marshal(manifest.Files)

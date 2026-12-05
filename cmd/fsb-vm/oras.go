@@ -316,12 +316,14 @@ func (cache manifestCachePolicy) resolveImage(ctx context.Context, imageRef stri
 	return resolvedImage{Lowers: lowers, RepoBlobURL: repoBlobURL(ref, global.plainHTTP), BaseLayers: manifestBaseLayers(manifest.Annotations)}, nil
 }
 
-// manifestBaseLayers reads the template base boundary published with the
-// rootfs manifest. Unknown or malformed values mean unknown (0).
+// manifestBaseLayers reads the template base boundary published with a rootfs
+// or snapfiles manifest. Unknown or malformed values mean unknown (0).
 func manifestBaseLayers(annotations map[string]string) int {
-	if value, ok := annotations[ocitemplate.AnnotationRootfsBaseLayers]; ok {
-		if count, err := strconv.Atoi(value); err == nil && count >= 0 {
-			return count
+	for _, key := range []string{ocitemplate.AnnotationRootfsBaseLayers, ocitemplate.AnnotationSnapfilesBaseLayers} {
+		if value, ok := annotations[key]; ok {
+			if count, err := strconv.Atoi(value); err == nil && count >= 0 {
+				return count
+			}
 		}
 	}
 	return 0

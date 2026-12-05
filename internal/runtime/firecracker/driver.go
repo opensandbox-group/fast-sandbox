@@ -874,6 +874,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	// configuration (the preparation VM's static IP is baked into the guest
 	// state), and the NIC host tap is replaced per instance via the load
 	// request's network_overrides. Nothing else is injected into the rootfs.
+	trackDirtyPages := isOCI && !restoreMetadata.IsRootfsOnly() && diffMemorySnapshotEnabled()
 	state := &SandboxState{
 		VMM:    selectedVMM,
 		Config: *config,
@@ -881,8 +882,9 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			SlotID: slot.ID, NamespacePath: slot.HostNetNSPath, IP: slot.IP, Gateway: slot.Gateway,
 			DNSPath: slot.DNSPath, PrivateCIDR: slot.PrivateCIDR, HostVeth: slot.HostVeth,
 		}},
-		Phase:      PhaseStarting,
-		APIAddress: apiAddress, CreatedAt: time.Now().Unix(),
+		Phase:             PhaseStarting,
+		DirtyPagesTracked: trackDirtyPages,
+		APIAddress:        apiAddress, CreatedAt: time.Now().Unix(),
 		InfraServices: infraServices, InfraDiagnostics: infraDiagnostics,
 	}
 	// Full restores execute the kernel already present in RAM, not KernelPath.
@@ -995,7 +997,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	if restoreMetadata.IsRootfsOnly() {
 		err = configureRootfsVM(loadCtx, client, slot, restoreMetadata, rootfsKernel, rootfsDriveName, jailRoot != "")
 	} else {
-		err = configureRestoreVM(loadCtx, client, slot, vmstatePath, memoryPath, jailRoot != "")
+		err = configureRestoreVM(loadCtx, client, slot, vmstatePath, memoryPath, jailRoot != "", trackDirtyPages)
 	}
 	finishLoad(err)
 	if err != nil {
