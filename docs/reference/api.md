@@ -154,22 +154,32 @@ spec:
 | Field | Required | Meaning |
 | --- | ---: | --- |
 | `capacity` | Yes | Pool size and idle-buffer bounds |
+| `upgradeStrategy.maxSurge` | No | Extra non-terminating Fastlet Pods allowed above the ResourceAware steady target during a rolling upgrade. Positive integer, defaults to `1`. |
 | `maxSandboxesPerPod` | Yes | Fastlet-authoritative admission limit |
 | `runtime` | Yes | Immutable runtime name |
 | `sandboxResources` | Yes | Flat default CPU/memory limits and PID limit; `mode: ResourceAware` adds separate CPU/memory overcommit ratios |
 | `warmImages` | No | Asynchronous cache inputs. Warm images pulled into the runtime image cache are protected from ordinary cache GC. Firecracker OCI template metadata can be evicted by the node's metadata LRU. |
 | `infraComponents` | No | Inline immutable artifact/process/health/endpoint definitions |
+
 | `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions; protocol mode is platform-owned runtime configuration, not part of the public Pool API |
 | `fastletTemplate` | Yes | Kubernetes Pod template for image, environment, scheduling, security, and sidecars; ResourceAware runtime-owner CPU and memory are Controller-derived |
+
+For ResourceAware pools, `bufferMin` and `bufferMax` are thresholds measured in immediately placeable standard Sandbox slots. Crossing a threshold sizes that batch toward the integer midpoint. `status.upgrade` reports the target revision, the Pool's rollout phase, replica counts, and timestamps. See the [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) for the status contract and operation ordering.
+
+For ResourceAware pools, `status.fastletRevision` and FastPath `PoolInfo.fastlet_revision` summarize the serving revision. They advance after outdated Fastlets stop admitting new work and the desired revision can serve on its own. Read `status.upgrade.targetRevision` for the rollout target.
+
+Set `maxSurge` to a small value, starting with the default of `1`. Larger values can issue more Pod creates and associated API reads in one reconciliation and use more temporary cluster capacity. Increase the value according to available scheduling capacity and the desired rollout parallelism.
+
+Mixed admission assumes old and new Fastlets can both serve the Pool's Sandbox requests. During the rollout, a request can land on either revision, including when the Pod template adds an Infra Component or ActionHandler. Use a separate SandboxPool when new requests require capabilities or policy changes unavailable on the old revision.
 
 Runtime names are `container`, `gvisor`, `kata-qemu`, `kata-clh`, `kata-fc`,
 `kata-dragonball`, and `firecracker`.
 
 For Firecracker OCI references, prewarming is optional for Create. `status.warmImages[].cachedFastlets` counts Fastlets whose latest preparation verified and cached the required template metadata. A digest can reuse metadata within the same repository, transport, and credential scope. Tags require remote resolution. OCI prewarming requires a matching Fastlet and node `fsb-vm` toolkit with `prewarm` support. See [OverlayBD OCI sandboxes](../guides/overlaybd-oci-sandboxes.md#usage-notes).
 
-Existing mode-less Pools keep the flat `cpu` and `memory` representation as
-LegacySlot. ResourceAware Pools retain those fields as default limits and add
-request-derivation policy:
+LegacySlot is deprecated and remains available on a best-effort basis for basic placement and drain in existing Pools, including Pools that omit `mode`. Use explicit `mode: ResourceAware` for new Pools and for supported rolling upgrade behavior.
+
+ResourceAware Pools retain the flat `cpu` and `memory` fields as default limits and add request-derivation policy.
 
 ```yaml
 sandboxResources:

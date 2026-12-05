@@ -103,6 +103,7 @@ type Orchestrator struct {
 // Pool against the watched Fastlet profile. Fastlet remains authoritative for
 // the concrete CPU/memory/PID values it injects into the runtime request.
 type RuntimeParameters struct {
+	PoolUID               string
 	RuntimeName           apiv1alpha2.RuntimeName
 	RuntimeProfileHash    string
 	ResourceProfileHash   string
@@ -112,6 +113,20 @@ type RuntimeParameters struct {
 	ResourceDemand        placement.ResourceDemand
 	ResolvedResources     *fastletapi.ResolvedSandboxResources
 	SensitiveActionInputs map[string]string
+}
+
+// UseCompatibleFastlets scopes mixed placement to the owning Pool. The
+// assignment retains the actual runtime and Infra profiles of its candidate.
+func (o *Orchestrator) UseCompatibleFastlets(parameters *RuntimeParameters, pool *apiv1alpha2.SandboxPool) {
+	if pool.UID == "" || o.EffectivePlacementMode(parameters.ResourceMode) != apiv1alpha2.SandboxResourceModeResourceAware {
+		return
+	}
+	parameters.PoolUID = string(pool.UID)
+	parameters.RuntimeName = pool.Spec.Runtime
+	parameters.ResourceProfileHash = pool.Spec.SandboxResources.Hash()
+	parameters.RuntimeProfileHash = ""
+	parameters.InfraRevision = ""
+	parameters.FastletRevision = ""
 }
 
 func (o *Orchestrator) ResolveRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (RuntimeParameters, error) {
@@ -160,6 +175,7 @@ func (o *Orchestrator) ResolveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 		FastletRevision:     pool.Status.FastletRevision,
 		ResourceMode:        pool.Spec.SandboxResources.ResourceMode(),
 	}
+	o.UseCompatibleFastlets(&parameters, &pool)
 	resolved, demand, err := ResolveSandboxResources(&pool, sandbox)
 	if err != nil {
 		return RuntimeParameters{}, fmt.Errorf("resolve Sandbox resources: %w", err)
@@ -214,7 +230,7 @@ func (o *Orchestrator) Candidates(ctx context.Context, sandbox *apiv1alpha2.Sand
 		return nil, RuntimeParameters{}, err
 	}
 	candidates := o.topK(placement.CandidateRequest{
-		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef,
+		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef, PoolUID: parameters.PoolUID,
 		RuntimeName: parameters.RuntimeName, RuntimeProfileHash: parameters.RuntimeProfileHash,
 		ResourceProfileHash: parameters.ResourceProfileHash, InfraRevision: parameters.InfraRevision,
 		FastletRevision: parameters.FastletRevision,
@@ -240,7 +256,7 @@ func (o *Orchestrator) FastPathCandidatesMatching(sandbox *apiv1alpha2.Sandbox, 
 		return nil, errors.New("Sandbox is required")
 	}
 	candidates := o.topK(placement.CandidateRequest{
-		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef,
+		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef, PoolUID: parameters.PoolUID,
 		Image: sandbox.Spec.Image, StableKey: stableKey, RequiredCapability: requiredCreateCapability(sandbox),
 		RuntimeName: parameters.RuntimeName, RuntimeProfileHash: parameters.RuntimeProfileHash,
 		ResourceProfileHash: parameters.ResourceProfileHash, InfraRevision: parameters.InfraRevision,

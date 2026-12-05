@@ -125,7 +125,8 @@ func shouldProbeUpdate(previous, current any) bool {
 		return true
 	}
 	oldInfo := fastletInfoFromPod(oldPod)
-	return !oldInfo.PodReady || oldInfo.PodUID != newInfo.PodUID || oldInfo.PodIP != newInfo.PodIP
+	return !oldInfo.PodReady || oldInfo.PodUID != newInfo.PodUID || oldInfo.PodIP != newInfo.PodIP ||
+		(oldInfo.DrainRequested && !newInfo.DrainRequested)
 }
 
 func (l *Loop) onPodUpdate(previous, current any) {
@@ -175,10 +176,19 @@ func fastletInfoFromPod(pod *corev1.Pod) placement.FastletInfo {
 			resourceCapacity.Memory = decoded.Memory
 		}
 	}
+	var poolUID string
+	for _, owner := range pod.OwnerReferences {
+		if owner.Controller != nil && *owner.Controller && owner.APIVersion == apiv1alpha2.GroupVersion.String() &&
+			owner.Kind == "SandboxPool" && owner.Name == pod.Labels["fast-sandbox.io/pool"] {
+			poolUID = string(owner.UID)
+			break
+		}
+	}
 	return placement.FastletInfo{
 		ID: placement.NewFastletID(pod.Namespace, pod.Name), Namespace: pod.Namespace,
 		PodName: pod.Name, PodUID: string(pod.UID), PodIP: pod.Status.PodIP,
 		NodeName: pod.Spec.NodeName, PoolName: pod.Labels["fast-sandbox.io/pool"],
+		PoolUID:             poolUID,
 		RuntimeName:         apiv1alpha2.RuntimeName(pod.Labels["fast-sandbox.io/runtime"]),
 		RuntimeProfileHash:  pod.Annotations["fast-sandbox.io/runtime-profile-hash"],
 		ResourceProfileHash: pod.Annotations["fast-sandbox.io/resource-profile-hash"],
@@ -293,10 +303,10 @@ func (l *Loop) probeUntilSchedulable(ctx context.Context, observed placement.Fas
 
 	for attempt := 1; ; attempt++ {
 		current, exists := l.Registry.GetFastletByID(observed.ID)
-		if !exists || current.PodUID != observed.PodUID || !current.PodReady || current.DrainRequested || current.Draining {
+		if !exists || current.PodUID != observed.PodUID || !current.PodReady || current.DrainRequested {
 			return
 		}
-		if current.RuntimeReady && current.InfraReady && current.Capacity() > 0 && !current.LastHeartbeat.IsZero() {
+		if !current.Draining && current.RuntimeReady && current.InfraReady && current.Capacity() > 0 && !current.LastHeartbeat.IsZero() {
 			return
 		}
 

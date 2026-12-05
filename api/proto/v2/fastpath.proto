@@ -385,6 +385,8 @@ message PoolInfo {
   int32 idle_fastlets = 10;
   string runtime_revision = 11;
   string infra_revision = 12;
+  // For ResourceAware pools, this advances when the old revision stops
+  // admitting new work and the desired revision can serve on its own.
   string fastlet_revision = 13;
   int32 prepared_fastlets = 14;
   repeated ComponentCapability components = 15;
