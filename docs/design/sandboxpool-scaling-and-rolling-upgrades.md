@@ -114,6 +114,8 @@ Pod granularity makes the exact midpoint optional. If adding the smallest allowe
 
 If a template change makes a live Fastlet with an ordinary planned-upgrade drain current again, cancel that drain using its original Pod UID and drain ID. Count the Fastlet as serving after a fresh, healthy observation. If a replacement adopted that steady position, keep its credit until the original Fastlet recovers, then return the replacement to surge accounting. The persisted cancellation marker lets a restarted controller release the matching adoption. A Pod whose deletion has started finishes deleting.
 
+When another rollout starts before an earlier drain completes, a Fastlet that owns the still-draining Pod's steady position continues to serve. A newer Fastlet may join admission as surge. Wait for the original retirement to finish before starting the replacement's own drain. If the replacement was already fenced for planned upgrade, recover it and return its successor to surge accounting after a fresh heartbeat.
+
 ### Recovering the reserved position
 
 After the old Pod has been deleted, release the reservation only when an eligible Pod at the current target revision has filled the outstanding steady position and fresh serving capacity can cover outstanding requests and `bufferMin`. Record the replacement's steady-capacity adoption against the reserved old UID and drain ID on the replacement Pod before clearing the Pool reservation. A restart can then recover the same adoption without crediting the replacement twice.

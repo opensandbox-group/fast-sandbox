@@ -154,6 +154,108 @@ func TestRolloutRegressionProtectsAdoptedReplacementUntilOldExits(t *testing.T) 
 	}
 }
 
+func TestRolloutRegressionSuccessiveUpgradesPreserveAdoption(t *testing.T) {
+	for _, alreadyDraining := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement-already-draining=%t", alreadyDraining), func(t *testing.T) {
+			ctx := t.Context()
+			h := newPlannedUpgradeHarness(t, 1, 1, true)
+			h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1}
+			h.pool.Spec.UpgradeStrategy = &apiv1alpha2.PoolUpgradeStrategy{MaxSurge: 2}
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			h.drainer.respond = resourcePoolEmptyDrainACK
+			reconcile := func() {
+				t.Helper()
+				_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+				require.NoError(t, err)
+			}
+			markReady := func(pod *corev1.Pod, ip string) {
+				t.Helper()
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.PodIP = ip
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				require.NoError(t, h.client.Status().Update(ctx, pod))
+				observeRolloutFastlet(t, h, pod, 0)
+			}
+
+			reconcile()
+			initial := newTemplatePods(h.pods(t))
+			require.Len(t, initial, 1)
+			b := &initial[0]
+			markReady(b, "10.0.1.98")
+			reconcile()
+			reconcile()
+			a := getFastletPod(t, h.client, "old-0")
+			adoption := poolAdoptionKey(a.UID, a.Annotations[placement.AnnotationDrainID])
+			require.NotEmpty(t, a.Annotations[placement.AnnotationDrainID])
+			b = getFastletPod(t, h.client, b.Name)
+			require.Equal(t, adoption, b.Annotations[annotationPoolAdoption])
+
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+			h.pool.Spec.FastletTemplate.Annotations = map[string]string{"test.fast-sandbox.io/retarget": "c"}
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			reconcile()
+			templates := newTemplatePods(h.pods(t))
+			require.Len(t, templates, 2)
+			c := &templates[0]
+			if c.UID == b.UID {
+				c = &templates[1]
+			}
+			markReady(c, "10.0.1.99")
+			if alreadyDraining {
+				const drainID = "persisted-retirement-of-b"
+				require.NoError(t, h.reconciler.startResourcePoolDrain(ctx, resourcePoolAction{
+					pod: b, reason: placement.DrainReasonPlannedUpgrade, drainID: drainID,
+				}))
+				delete(c.Annotations, annotationPoolSurge)
+				c.Annotations[annotationPoolAdoption] = poolAdoptionKey(b.UID, drainID)
+				require.NoError(t, h.client.Update(ctx, c))
+
+				demand, err := h.reconciler.observePoolDemand(ctx, h.pool, h.pods(t))
+				require.NoError(t, err)
+				snapshot := makeResourcePoolSnapshot(h.pool, h.pods(t), c, resourceAwareCommitmentCapacity(h.pool), demand)
+				require.NoError(t, h.reconciler.advanceResourcePoolDrain(ctx, snapshot, b, h.pool.Generation))
+				require.Equal(t, drainID, getFastletPod(t, h.client, b.Name).Annotations[placement.AnnotationDrainAckedID])
+				reconcile()
+				require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, b.Name)))
+				*h.now = h.now.Add(time.Second)
+				observeRolloutFastlet(t, h, b, 0)
+				reconcile()
+				require.Empty(t, getFastletPod(t, h.client, c.Name).Annotations[annotationPoolAdoption])
+			}
+			for range 2 {
+				*h.now = h.now.Add(time.Minute + time.Second)
+				observeRolloutFastlet(t, h, b, 0)
+				observeRolloutFastlet(t, h, c, 0)
+				reconcile()
+				require.Len(t, h.pods(t), 3)
+				current := getFastletPod(t, h.client, b.Name)
+				require.Equal(t, adoption, current.Annotations[annotationPoolAdoption])
+				require.False(t, placement.PodDrainRequested(current), "B must keep serving while it owns A's slot")
+				require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, c.Name)))
+				require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+				require.Contains(t, h.pool.Status.Upgrade.Message, "earlier Fastlet drain")
+			}
+
+			var sandbox apiv1alpha2.Sandbox
+			require.NoError(t, h.client.Get(ctx, client.ObjectKey{Namespace: h.pool.Namespace, Name: "sandbox-0"}, &sandbox))
+			require.Equal(t, a.UID, sandbox.Status.Placement.FastletPodUID)
+			sandbox.Status.Runtime.State = apiv1alpha2.RuntimeStopped
+			sandbox.Status.Placement = apiv1alpha2.PlacementStatus{}
+			require.NoError(t, h.client.Status().Update(ctx, &sandbox))
+			observeRolloutFastlet(t, h, a, 0)
+			for range 5 {
+				reconcile()
+			}
+			remaining := h.pods(t)
+			require.Len(t, remaining, 1)
+			require.Equal(t, c.UID, remaining[0].UID)
+			require.False(t, placement.PodDrainRequested(&remaining[0]))
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+			require.Equal(t, apiv1alpha2.PoolUpgradePhaseCompleted, h.pool.Status.Upgrade.Phase)
+		})
+	}
+}
+
 func TestRolloutRegressionStaleAdoptionAllowsScaleDown(t *testing.T) {
 	pool := resourceAwareScalingPool()
 	pool.UID = "pool"
@@ -446,8 +548,8 @@ func TestRolloutRegressionRestoresCurrentTemplateDrainAcrossRestart(t *testing.T
 
 	forward := nowCurrent
 	forward.revision = "c"
-	require.NotEqual(t, poolCancelDrain, forward.planCurrentTemplateRecovery(nil).kind)
-	require.Equal(t, poolHold, nowCurrent.planCurrentTemplateRecovery(&placement.PoolEarlyRemoval{OldPodUID: string(old.UID)}).kind)
+	require.NotEqual(t, poolCancelDrain, forward.planUpgradeDrainRecovery(nil).kind)
+	require.Equal(t, poolHold, nowCurrent.planUpgradeDrainRecovery(&placement.PoolEarlyRemoval{OldPodUID: string(old.UID)}).kind)
 
 	plan, err := h.reconciler.planResourcePoolUpgrade(nowCurrent, capacity)
 	require.NoError(t, err)
