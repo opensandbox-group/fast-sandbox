@@ -23,6 +23,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 const ociSnapshotRepositoryEnv = "FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY"
@@ -207,7 +208,7 @@ func (d *Driver) publishOCISnapshot(ctx context.Context, plan dumpPlan, sizeByte
 func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func()) (*runtimecontract.SnapshotResult, error) {
 	publishStarted := time.Now()
 	defer func() {
-		if _, err := os.Stat(filepath.Join(plan.staging, ".pack-resources-active")); err == nil {
+		if _, err := os.Lstat(filepath.Join(plan.staging, snapshotcapacity.PackActiveMarker)); !errors.Is(err, os.ErrNotExist) {
 			klog.ErrorS(fmt.Errorf("pack resources may still be active"), "checkpoint backing files retained for recovery", "staging", plan.staging)
 			return
 		}
@@ -247,10 +248,21 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		args = append(args, "--rootfs-only")
 	}
 	packCtx, finishPack := startStage(ctx, "snapshot.oci_pack")
-	output, packErr := exec.CommandContext(packCtx, "fsb-vm", args...).CombinedOutput()
+	if plan.capacity != nil {
+		args = append(args, fmt.Sprintf("--max-rootfs-layers=%d", snapshotcapacity.PackLegacyLayerLimit))
+	}
+	pack := exec.CommandContext(packCtx, "fsb-vm", args...)
+	if plan.capacity != nil {
+		pack.Env = append(os.Environ(), snapshotcapacity.PackStateRootEnv+"="+plan.stateRoot)
+		// Pack may keep writing after the Fastlet exits.
+		pack.ExtraFiles = []*os.File{plan.capacity.File}
+	}
+	output, packErr := pack.CombinedOutput()
 	finishPack(packErr)
 	if packErr != nil {
-		return nil, fmt.Errorf("package OCI snapshot: %w: %s", packErr, output)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return nil, errors.Join(fmt.Errorf("package OCI snapshot: %w: %s", packErr, output), d.cleanupSnapshotStaging(cleanup, plan.staging))
 	}
 	if onPublishing != nil {
 		onPublishing()
@@ -271,7 +283,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	ref := published.Reference
 	// Cache population is best effort, but finishes before Paused is reported.
 	// Publication remains authoritative if local cache admission fails.
-	if cacheErr := d.cacheOCICheckpoint(ctx, plan.staging, plan.snapshotID, published); cacheErr != nil {
+	if cacheErr := d.cacheOCICheckpoint(ctx, plan, published); cacheErr != nil {
 		klog.ErrorS(cacheErr, "OCI checkpoint cache population skipped", "snapshotID", plan.snapshotID)
 	}
 	parsed, err := registry.ParseReference(strings.TrimPrefix(ref, ocitemplate.Prefix))
@@ -325,10 +337,9 @@ func prepareOCISnapshot(plan dumpPlan) (bool, error) {
 
 // cleanupSnapshotStaging must release pack mounts and devices before deleting their backing files.
 func (d *Driver) cleanupSnapshotStaging(ctx context.Context, staging string) error {
-	if _, err := os.Stat(filepath.Join(staging, ".pack-resources-active")); err == nil {
-		args := append(d.fsbArgs(), "--build-work-dir", filepath.Join(staging, "pack-work"), "cleanup-pack", "--bundle-dir", staging)
-		if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("recover checkpoint pack resources: %w: %s", err, output)
+	if _, err := os.Lstat(filepath.Join(staging, snapshotcapacity.PackActiveMarker)); err == nil {
+		if err := d.cleanupSnapshotPack(ctx, staging); err != nil {
+			return err
 		}
 	} else if !os.IsNotExist(err) {
 		return err
@@ -336,22 +347,39 @@ func (d *Driver) cleanupSnapshotStaging(ctx context.Context, staging string) err
 	return os.RemoveAll(staging)
 }
 
+// The CLI holds the bundle lock while recovering its mount and device. The
+// caller may own only a ledger record and leave bundle deletion to its owner.
+func (d *Driver) cleanupSnapshotPack(ctx context.Context, staging string) error {
+	args := append(d.fsbArgs(), "--build-work-dir", filepath.Join(staging, "pack-work"), "cleanup-pack", "--bundle-dir", staging)
+	command := exec.CommandContext(ctx, "fsb-vm", args...)
+	command.WaitDelay = 200 * time.Millisecond
+	if output, err := command.CombinedOutput(); err != nil {
+		return fmt.Errorf("recover checkpoint pack resources: %w: %s", err, output)
+	}
+	return nil
+}
+
 // Reclaim before capture, when old cache entries would otherwise prevent the
 // staging files from being created. The final capacity probe remains authoritative.
-func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) error {
+func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, need snapshotcapacity.Footprint, metadata bool) error {
 	if _, err := os.Stat(filepath.Join(d.config.StateRoot, "oci/blobs/sha256")); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(minFree, 10))
+	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(need.Bytes, 10))
+	if metadata {
+		// Leave room for the reservation directory and admission lock on
+		// a fresh StateRoot as well as the snapshot's staging footprint.
+		args = append(args, "--reclaim-files", strconv.FormatInt(need.Inodes+2, 10))
+	}
 	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)
 	}
 	return nil
 }
 
-func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID string, published *ocitemplate.PublishedCheckpoint) error {
+func (d *Driver) cacheOCICheckpoint(ctx context.Context, plan dumpPlan, published *ocitemplate.PublishedCheckpoint) error {
 	credential, err := checkpointCredential(strings.TrimPrefix(published.Reference, ocitemplate.Prefix))
 	if err != nil {
 		return err
@@ -371,7 +399,7 @@ func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID str
 	if err != nil {
 		return err
 	}
-	metadataFile, authFile := filepath.Join(staging, "cache-published.json"), filepath.Join(staging, "cache-auth.json")
+	metadataFile, authFile := filepath.Join(plan.staging, "cache-published.json"), filepath.Join(plan.staging, "cache-auth.json")
 	if err := os.WriteFile(metadataFile, raw, 0600); err != nil {
 		return err
 	}
@@ -382,8 +410,13 @@ func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID str
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	args := append(d.fsbArgsWithPlainHTTP(ociPlainHTTP() || credential.PlainHTTP), "cache-checkpoint", "--published", metadataFile, "--docker-auth-file", authFile,
-		"--artifacts", filepath.Join(staging, "artifacts", "snapshot_"+snapshotID))
-	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
+		"--artifacts", filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID))
+	cache := exec.CommandContext(ctx, "fsb-vm", args...)
+	if plan.capacity != nil {
+		// The cache writer can outlive Fastlet just as the pack writer can.
+		cache.ExtraFiles = []*os.File{plan.capacity.File}
+	}
+	if output, err := cache.CombinedOutput(); err != nil {
 		return fmt.Errorf("populate OCI checkpoint cache: %w: %s", err, output)
 	}
 	return nil

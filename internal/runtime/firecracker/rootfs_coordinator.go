@@ -23,6 +23,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 	"fast-sandbox/internal/ublkd"
 )
 
@@ -239,10 +240,11 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 		return nil, err
 	}
 	native := !strings.HasPrefix(source, "oci://")
-	device, plan, upperBytes, err := d.prepareRootfsCut(input, source, native)
+	device, plan, upperBytes, err := d.prepareRootfsCut(ctx, input, source, native)
 	if err != nil {
 		return nil, err
 	}
+	defer plan.capacity.Release()
 	defer device.Close()
 	captureCtx, finishCapture := startStage(ctx, "snapshot.capture")
 	var captureErr error
@@ -258,11 +260,8 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	if captureErr = preFlushRootfsSource(captureCtx, device, native, d.ociRoot(), input.SandboxID); captureErr != nil {
 		return nil, captureErr
 	}
-	if captureErr = d.cleanupSnapshotStaging(ctx, plan.staging); captureErr != nil {
-		return nil, captureErr
-	}
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
-	journal, err := prepareDeviceJournal(dir, &record, device, native)
+	journal, err := prepareRootfsCapture(dir, &record, device, native)
 	if err != nil {
 		captureErr = err
 		return nil, err
@@ -276,9 +275,6 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 			resultErr = errors.Join(resultErr, d.cleanupUnpublishedCapture(cleanupCtx, state, journal))
 		}
 	}()
-	if captureErr = prepareCaptureStaging(plan.staging, state.Config.Identity); captureErr != nil {
-		return nil, captureErr
-	}
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
 	tx := rootfsCapture{Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second}
 	if native {
@@ -824,7 +820,7 @@ func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *
 }
 
 // Resolve source ownership and capacity before acquiring filesystem protection.
-func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source string, native bool) (_ *os.File, _ dumpPlan, _ int64, resultErr error) {
+func (d *Driver) prepareRootfsCut(ctx context.Context, input *runtimecontract.SnapshotInput, source string, native bool) (_ *os.File, _ dumpPlan, _ int64, resultErr error) {
 	if native && input.TemplateName == "" {
 		return nil, dumpPlan{}, 0, errors.New("native RootfsOnly requires templateName")
 	}
@@ -871,8 +867,18 @@ func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source s
 			return nil, dumpPlan{}, 0, err
 		}
 	}
-	if stagingFree(d.config.StateRoot) < 3*upperBytes+(512<<20) {
-		return nil, dumpPlan{}, 0, runtimecontract.ErrInsufficientStorage
+	if upperBytes < 0 || upperBytes > (math.MaxInt64-(512<<20))/3 {
+		return nil, dumpPlan{}, 0, errors.New("RootfsOnly snapshot staging footprint is out of range")
+	}
+	if err = d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
+		return nil, dumpPlan{}, 0, err
+	}
+	admission, cancel := d.snapshotAdmissionContext(ctx)
+	defer cancel()
+	need := snapshotStagingFootprint(3*upperBytes+(512<<20), !native)
+	plan.capacity, err = d.reserveSnapshotStaging(admission, plan.stateRoot, need)
+	if err != nil {
+		return nil, dumpPlan{}, 0, snapshotcapacity.AdmissionError(ctx, admission, err)
 	}
 	return device, plan, upperBytes, nil
 }
@@ -905,7 +911,7 @@ func recordRootfsBootMetadata(manifest *artifacts.VMManifest, state *SandboxStat
 	return nil
 }
 
-func prepareDeviceJournal(directory string, record *captureRecord, device *os.File, native bool) (*captureJournal, error) {
+func prepareRootfsCapture(directory string, record *captureRecord, device *os.File, native bool) (*captureJournal, error) {
 	if native {
 		record.Backend = captureBackendNative
 		dev, inode, err := captureNativeIdentity(device)
@@ -916,7 +922,13 @@ func prepareDeviceJournal(directory string, record *captureRecord, device *os.Fi
 	}
 	journal, err := prepareRootfsJournal(directory, *record)
 	if err != nil {
-		return nil, errors.Join(err, os.RemoveAll(record.Staging))
+		return nil, errors.Join(snapshotcapacity.MetadataError(fmt.Errorf("prepare RootfsOnly journal: %w", err)), os.RemoveAll(record.Staging))
+	}
+	if err := prepareCaptureStaging(record.Staging, *record.Owner); err != nil {
+		// The lifecycle lock still covers preparation and no freeze has
+		// been sent, so the new journal and partial staging can be removed.
+		return nil, errors.Join(snapshotcapacity.MetadataError(fmt.Errorf("prepare RootfsOnly staging: %w", err)),
+			os.RemoveAll(record.Staging), os.RemoveAll(journal.directory), syncCaptureDirectory(directory))
 	}
 	return journal, nil
 }

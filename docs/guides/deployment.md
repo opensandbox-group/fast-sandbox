@@ -73,6 +73,12 @@ The default overlay contains:
 
 Production deployments must create `fast-sandbox-route-keys` through a secret manager. Do not copy the public development key from `config/dev`.
 
+### Firecracker snapshot capacity upgrade
+
+The snapshot capacity ledger coordinates Firecracker Fastlets that share a `StateRoot` filesystem. Before crossing the upgrade boundary that introduces the ledger, isolate Fastlets with and without ledger support on separate nodes with separate staging filesystems. Apply this rule across all SandboxPools, including during rollback. A per-Pool surge-and-drain rollout can overlap Fastlets from different generations on a node.
+
+For a rollout with spare nodes, use the SandboxPool's `spec.fastletTemplate.spec.nodeSelector` to place each generation on a separate node group. Before moving a node between groups, stop placing Fastlets of the outgoing generation there, drain their sandboxes, and wait for those Fastlet Pods and their snapshot captures, pack processes, and cache writers on that filesystem to exit. On a single-node deployment, use a maintenance window and complete the same drain before starting Fastlets of the incoming generation.
+
 ### Guest network CIDR
 
 Set `FAST_SANDBOX_NETWORK_CIDR` on the Controller Deployment during cluster bootstrap if the default `172.30.0.0/24` does not provide enough slots per Fastlet (for example `172.30.0.0/20` for >126 Firecracker sandboxes per Fastlet; valid range is IPv4 `/8`–`/29`). The controller validates the CIDR at startup and propagates it to both `sandboxtemplate-builder` Pods and `SandboxPool` Fastlet Pods.

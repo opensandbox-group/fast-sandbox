@@ -70,12 +70,12 @@ func TestLocalBlobPinsSurviveEvictionUntilDeviceCleanup(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, os.SameFile(source, pin))
 	require.Equal(t, desc.Digest.String(), lowers[0].Digest)
-	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.ErrorContains(t, trimBlobCache(0, 0, 0, 0), "live device files retained")
 	require.FileExists(t, blobCachePath(desc.Digest))
 	require.Equal(t, lowers, cachedLowers(home, image), "pin creation is idempotent")
 	// Existing teardown removes the owning directory after device release.
 	require.NoError(t, os.RemoveAll(home))
-	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoError(t, trimBlobCache(0, 0, 0, 0))
 	require.Empty(t, cachedLowers(t.TempDir(), image)[0].File, "evicted blobs use remote digest/size")
 }
 
@@ -85,7 +85,7 @@ func TestLocalBlobCacheEvictsOldestAndProtectsPinnedBudget(t *testing.T) {
 	second, _ := retainTestBlob(t, "new")
 	old := time.Now().Add(-time.Hour)
 	require.NoError(t, os.Chtimes(blobCachePath(first.Digest), old, old))
-	require.NoError(t, trimBlobCache(3, 1, 0))
+	require.NoError(t, trimBlobCache(3, 1, 0, 0))
 	require.NoFileExists(t, blobCachePath(first.Digest))
 	require.FileExists(t, blobCachePath(second.Digest))
 	image := blobTestImage(t, second)
@@ -96,7 +96,7 @@ func TestLocalBlobCacheEvictsOldestAndProtectsPinnedBudget(t *testing.T) {
 	require.Error(t, retainBlob(path, digest.FromString("add"), 3))
 	require.FileExists(t, path, "rejected admission leaves staging for normal cleanup")
 	require.FileExists(t, blobCachePath(second.Digest))
-	require.Error(t, trimBlobCache(100, 100, ^uint64(0)), "free-space protection preserves live files")
+	require.Error(t, trimBlobCache(100, 100, ^uint64(0), 0), "free-space protection preserves live files")
 }
 
 func TestLocalBlobCacheBusyDisabledAndInvalidSource(t *testing.T) {
@@ -304,4 +304,17 @@ func TestTrimBlobCacheForSnapshotCapacity(t *testing.T) {
 	unlock()
 	require.NoError(t, run(0))
 	require.NoFileExists(t, blobCachePath(pinned.Digest))
+}
+
+func TestTrimBlobCacheReclaimsFilesWhenAlreadyWithinBudget(t *testing.T) {
+	setupBlobCache(t)
+	pinned, _ := retainTestBlob(t, "pinned")
+	evictable, _ := retainTestBlob(t, "evictable")
+	lower := cachedLowers(t.TempDir(), blobTestImage(t, pinned))[0]
+	require.NotEmpty(t, lower.File)
+	command := newTrimBlobCacheCommand()
+	command.SetArgs([]string{"--min-free-bytes", "0", "--reclaim-files", "1"})
+	require.NoError(t, command.Execute())
+	require.NoFileExists(t, blobCachePath(evictable.Digest))
+	require.FileExists(t, blobCachePath(pinned.Digest))
 }

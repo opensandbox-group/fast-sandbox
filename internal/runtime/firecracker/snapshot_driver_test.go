@@ -21,6 +21,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 // seedRunningSandbox writes a durable Running Sandbox state plus its
@@ -76,7 +77,13 @@ func (f *snapshotAgentFake) PublishImage(_ context.Context, _, kind, key, dir st
 // withSnapshotSpill points the driver at a per-test spill root.
 func withSnapshotSpill(t *testing.T) string {
 	t.Helper()
-	spill := t.TempDir()
+	free, err := snapshotcapacity.Free("/dev/shm")
+	if err != nil || free < 66<<20 {
+		t.Skip("requires a separate spill filesystem with at least 66 MiB free")
+	}
+	spill, err := os.MkdirTemp("/dev/shm", "fc-spill-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(spill) })
 	t.Setenv("FAST_SANDBOX_SNAPSHOT_SPILL_DIR", spill)
 	return spill
 }
@@ -84,6 +91,7 @@ func withSnapshotSpill(t *testing.T) string {
 func TestCreateSnapshotSpillsDumpOutsideStateRoot(t *testing.T) {
 	fixture, agent := newSnapshotFixture(t)
 	spill := withSnapshotSpill(t)
+	fixture.sandboxSpec.Limits.Memory = "1Mi"
 	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
 
 	result, err := fixture.driver.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
@@ -115,6 +123,7 @@ func TestCreateSnapshotSpillsDumpOutsideStateRoot(t *testing.T) {
 func TestCreateSnapshotRelocatesSpillOutsidePauseWindowLock(t *testing.T) {
 	fixture, _ := newSnapshotFixture(t)
 	withSnapshotSpill(t)
+	fixture.sandboxSpec.Limits.Memory = "1Mi"
 	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
 	var lockedDuringRelocation []bool
 	original := relocateSpilled
@@ -138,7 +147,7 @@ func TestCreateSnapshotRelocatesSpillOutsidePauseWindowLock(t *testing.T) {
 func TestCreateSnapshotFallsBackWhenSpillUnavailable(t *testing.T) {
 	fixture, agent := newSnapshotFixture(t)
 	// A spill root that does not exist: the capacity guard fails and the
-	// dump falls back to the staging directory (legacy absolute paths).
+	// dump falls back to a private directory under staging.
 	t.Setenv("FAST_SANDBOX_SNAPSHOT_SPILL_DIR", filepath.Join(t.TempDir(), "missing"))
 	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
 
@@ -147,8 +156,9 @@ func TestCreateSnapshotFallsBackWhenSpillUnavailable(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, fixture.server.snapshotDumps, 1)
-	require.Equal(t, filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-1", vmstateSnapshotName),
-		fixture.server.snapshotDumps[0].SnapshotPath)
+	require.Equal(t, filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-1"),
+		filepath.Dir(filepath.Dir(fixture.server.snapshotDumps[0].SnapshotPath)))
+	require.Equal(t, jailedDumpVMStateName, filepath.Base(fixture.server.snapshotDumps[0].SnapshotPath))
 	require.Len(t, agent.manifest["files"].(map[string]any), 3)
 }
 
@@ -273,7 +283,7 @@ func TestCreateSnapshotRequiresSourceManifestFacts(t *testing.T) {
 
 func TestCreateSnapshotRejectsInsufficientStagingBeforePause(t *testing.T) {
 	fixture, agent := newSnapshotFixture(t)
-	fixture.driver.snapshotCapacityWait = 0 // no GC self-heal wait
+	fixture.driver.snapshotCapacityWait = 100 * time.Millisecond
 	// An absurd memory size makes the footprint exceed any tmpdir's free
 	// space without touching the disk.
 	fixture.sandboxSpec.Limits.Memory = "99999Gi"

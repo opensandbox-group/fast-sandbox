@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -21,6 +20,7 @@ import (
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/runtime/firecracker/snapshotcapacity"
 )
 
 // Checkpoint rootfs chain policy: at maxRootfsLayers, merge the newest
@@ -43,7 +43,11 @@ func newPackCommand() *cobra.Command {
 		if maxLayers <= squashLayers {
 			return fmt.Errorf("--max-rootfs-layers (%d) must exceed --squash-layers (%d)", maxLayers, squashLayers)
 		}
-		return packCapturedBundle(cmd.Context(), bundle, output, maxLayers, squashLayers, rootfsOnly)
+		stateRoot := os.Getenv(snapshotcapacity.PackStateRootEnv)
+		if stateRoot != "" && maxLayers == snapshotcapacity.PackLegacyLayerLimit {
+			maxLayers = defaultMaxRootfsLayers
+		}
+		return packCapturedBundle(cmd.Context(), bundle, output, maxLayers, squashLayers, rootfsOnly, stateRoot)
 	}}
 	cmd.Flags().BoolVar(&rootfsOnly, "rootfs-only", false, "package an explicit rootfsOnly template as a single rootfs image without RAM or VM state")
 	cmd.Flags().StringVar(&bundle, "bundle-dir", "", "captured checkpoint directory")
@@ -55,7 +59,7 @@ func newPackCommand() *cobra.Command {
 	return cmd
 }
 
-func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int, rootfsOnly bool) (resultErr error) {
+func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int, rootfsOnly bool, stateRoot string) (resultErr error) {
 	releaseBundle, err := lockPackBundle(bundle)
 	if err != nil {
 		return err
@@ -96,11 +100,7 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	undo := &rollback{}
 	activeMarker := filepath.Join(bundle, packActiveMarker)
 	defer func() {
-		if e := undo.run(); e != nil {
-			resultErr = errors.Join(resultErr, e)
-		} else if e := os.Remove(activeMarker); e != nil && !os.IsNotExist(e) {
-			resultErr = errors.Join(resultErr, e)
-		}
+		resultErr = errors.Join(resultErr, undo.run())
 	}()
 	undo.push("staging "+layout.root, func() error { return os.RemoveAll(layout.root) })
 	work, err := createBuildWorkDir(name, false, undo)
@@ -112,7 +112,7 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 		return err
 	}
 	if rootfsOnly {
-		rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers)
+		rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers, stateRoot)
 		if err != nil {
 			return err
 		}
@@ -124,6 +124,13 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	ublkd := newUblkdClient(global.ublkdSocket)
 	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
 	// Preserve backing files if this process is killed or resource rollback fails.
+	// Rollback clears the marker after unmount and detach, before deleting work.
+	undo.push("pack device marker", func() error {
+		if err := os.Remove(activeMarker); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
 	if err = writePackResources(activeMarker, work, packPhasePrepared); err != nil {
 		return err
 	}
@@ -135,7 +142,7 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 		return err
 	}
 	// Complete mandatory snapfiles before optional compaction can consume space.
-	rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers)
+	rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers, stateRoot)
 	if err != nil {
 		return err
 	}
@@ -292,7 +299,7 @@ func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout,
 // chain reaches maxLayers, keeping the template base layers at the bottom.
 // Squashing repeats until the published chain is below the bound. A failed
 // optimization keeps the un-squashed chain; failed cleanup aborts publication.
-func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
+func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int, stateRoot string) ([]ocispec.Descriptor, error) {
 	if upper == nil {
 		return rootLayers, nil
 	}
@@ -310,7 +317,7 @@ func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []o
 		return credentials, nil
 	}
 	for len(rootLayers) >= maxLayers {
-		next, err := squashOnce(ctx, layout, rootLayers, upper, resolveCredentials, squashLayers)
+		next, err := squashOnce(ctx, layout, rootLayers, upper, resolveCredentials, squashLayers, stateRoot)
 		if err != nil {
 			if errors.Is(err, errSquashCleanup) {
 				return nil, err
@@ -328,7 +335,7 @@ func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []o
 
 // squashOnce merges the newest non-base layers into one. It returns the input
 // unchanged when no merge is possible.
-func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, resolveCredentials func() (ocitemplate.CredentialFunc, error), squashLayers int) (_ []ocispec.Descriptor, resultErr error) {
+func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, resolveCredentials func() (ocitemplate.CredentialFunc, error), squashLayers int, stateRoot string) (_ []ocispec.Descriptor, resultErr error) {
 	tailCount := squashLayers
 	if tailCount > len(rootLayers)-1 {
 		tailCount = len(rootLayers) - 1
@@ -346,8 +353,12 @@ func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	}
 	bottom := rootLayers[:len(rootLayers)-tailCount]
 	tail := rootLayers[len(rootLayers)-tailCount:]
-	if err := checkSquashCapacity(layout, tail, upper.VirtualSizeBytes); err != nil {
+	reservation, err := reserveSquashCapacity(ctx, stateRoot, layout, tail, upper.VirtualSizeBytes)
+	if err != nil {
 		return rootLayers, err
+	}
+	if reservation != nil {
+		defer reservation.Release()
 	}
 	fetched := make([]string, 0, len(tail))
 	defer func() {
@@ -386,6 +397,9 @@ func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	}
 	arguments := []string{mergeConfig, merged}
 	command := exec.CommandContext(ctx, global.overlaybdMerge, arguments...)
+	if reservation != nil {
+		command.ExtraFiles = []*os.File{reservation.File}
+	}
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	command.Stdout = io.Discard
@@ -563,19 +577,42 @@ func packCredentials() (ocitemplate.CredentialFunc, error) {
 
 var errSquashCleanup = errors.New("optional squash cleanup failed")
 
-// Reserve missing compressed inputs plus two full virtual-disk outputs (merge
+func reserveSquashCapacity(ctx context.Context, stateRoot string, layout artifactLayout, tail []ocispec.Descriptor, virtualBytes int64) (*snapshotcapacity.Reservation, error) {
+	required, err := squashFootprint(layout, tail, virtualBytes)
+	if err != nil {
+		return nil, err
+	}
+	if stateRoot != "" {
+		admission, cancel := context.WithTimeout(ctx, snapshotcapacity.DefaultWait)
+		defer cancel()
+		// Besides fetched layers, budget the record, merge config and
+		// output, and the temporary zfile used to install the merged blob.
+		footprint := snapshotcapacity.Footprint{Bytes: required, Inodes: int64(len(tail)) + 4}
+		return snapshotcapacity.Reserve(admission, stateRoot, footprint, squashAvailableBytes)
+	}
+	free, err := squashAvailableBytes(layout.root)
+	if err != nil {
+		return nil, err
+	}
+	if free < required {
+		return nil, fmt.Errorf("insufficient space for optional rootfs squash: need %d bytes, have %d", required, free)
+	}
+	return nil, nil //nolint:nilnil // Standalone pack uses a free-space check without a shared reservation.
+}
+
+// Account for missing compressed inputs plus two full virtual-disk outputs (merge
 // and blob installation), allowing 12.5% encoding overhead and 64 MiB metadata.
 // Compressed input sizes cannot bound a decompressed/re-encoded merge output.
-func checkSquashCapacity(layout artifactLayout, tail []ocispec.Descriptor, virtualBytes int64) error {
+func squashFootprint(layout artifactLayout, tail []ocispec.Descriptor, virtualBytes int64) (int64, error) {
 	const headroom int64 = 64 << 20
 	if virtualBytes <= 0 || virtualBytes > (math.MaxInt64-headroom)/3 {
-		return errors.New("unknown or overflowing squash virtual size")
+		return 0, errors.New("unknown or overflowing squash virtual size")
 	}
 	required := 2*(virtualBytes+virtualBytes/8) + headroom
 	seen := make(map[digest.Digest]bool)
 	for _, layer := range tail {
 		if layer.Size < 0 || layer.Digest.Validate() != nil {
-			return errors.New("invalid squash layer descriptor")
+			return 0, errors.New("invalid squash layer descriptor")
 		}
 		if seen[layer.Digest] {
 			continue
@@ -583,32 +620,16 @@ func checkSquashCapacity(layout artifactLayout, tail []ocispec.Descriptor, virtu
 		seen[layer.Digest] = true
 		if info, err := os.Stat(layout.blobPath(layer.Digest)); os.IsNotExist(err) {
 			if layer.Size > math.MaxInt64-required {
-				return errors.New("squash capacity overflows")
+				return 0, errors.New("squash capacity overflows")
 			}
 			required += layer.Size
 		} else if err != nil {
-			return err
+			return 0, err
 		} else if !info.Mode().IsRegular() || info.Size() != layer.Size {
-			return errors.New("existing squash blob has invalid size/type")
+			return 0, errors.New("existing squash blob has invalid size/type")
 		}
 	}
-	free, err := squashAvailableBytes(layout.root)
-	if err != nil {
-		return err
-	}
-	if free < required {
-		return fmt.Errorf("insufficient space for optional rootfs squash: need %d bytes, have %d", required, free)
-	}
-	return nil
+	return required, nil
 }
 
-var squashAvailableBytes = func(path string) (int64, error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(path, &stat); err != nil {
-		return 0, err
-	}
-	if stat.Bsize <= 0 || uint64(stat.Bavail) > uint64(math.MaxInt64)/uint64(stat.Bsize) {
-		return 0, errors.New("invalid filesystem capacity")
-	}
-	return int64(stat.Bavail) * int64(stat.Bsize), nil
-}
+var squashAvailableBytes = snapshotcapacity.Free

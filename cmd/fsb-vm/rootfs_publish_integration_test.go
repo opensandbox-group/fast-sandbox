@@ -110,7 +110,7 @@ func TestRootfsPackPublishIntegration(t *testing.T) {
 	raw, err = json.Marshal(m)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "manifest.json"), raw, 0600))
-	require.NoError(t, packCapturedBundle(t.Context(), bundle, "rootfs:test", 24, 16, true))
+	require.NoError(t, packCapturedBundle(t.Context(), bundle, "rootfs:test", 24, 16, true, ""))
 	auth := filepath.Join(root, "auth.json")
 	require.NoError(t, os.WriteFile(auth, []byte(`{"auths":{}}`), 0600))
 	destination := strings.TrimPrefix(server.URL, "http://") + "/rootfs/published:test"
