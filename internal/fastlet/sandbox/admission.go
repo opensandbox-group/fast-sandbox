@@ -228,15 +228,7 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 	if m.draining {
 		return reject(fastletError(fastletapi.ErrorDraining, m.drainReason, true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
-	// Terminal records are projected but occupy no slot or resource commitment:
-	// they must not block unrelated creates while awaiting Controller ACK.
-	active := 0
-	for _, managed := range m.sandboxes {
-		if managed.Phase != sandboxStateCreateFailed && managed.Phase != sandboxStateRuntimeFailed {
-			active++
-		}
-	}
-	if active >= m.capacity {
+	if result.admission.Used >= m.capacity {
 		return reject(admissionError(fastletapi.AdmissionReasonSlotFull, "Fastlet admission capacity is exhausted"), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
 	if failure := m.resourceCapacityFailureLocked(requests); failure != nil {
