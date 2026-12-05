@@ -156,13 +156,51 @@ func ExtractHTTP(ctx context.Context, header http.Header) context.Context {
 }
 
 func InjectHTTP(ctx context.Context, header http.Header) {
+	inject(ctx, propagation.HeaderCarrier(header))
+}
+
+// TraceContext pairs the W3C fields that must travel together for a later
+// trigger to continue a request trace faithfully: the traceparent and the
+// vendor tracestate that rode with it. Persisting one without the other would
+// silently strip vendor sampling and routing state from the continued subtree.
+type TraceContext struct {
+	Parent string
+	State  string
+}
+
+// TraceFromContext returns the W3C trace context of the active span: an
+// unsampled one under WithoutTracing, like every other outbound carrier. It
+// serves channels that are neither headers nor metadata, such as an intent
+// persisted for a later trigger.
+func TraceFromContext(ctx context.Context) TraceContext {
+	carrier := propagation.HeaderCarrier{}
+	inject(ctx, carrier)
+	return TraceContext{Parent: carrier.Get("traceparent"), State: carrier.Get("tracestate")}
+}
+
+// ContinueTrace makes spans started under the result join the trace that
+// from names, with its tracestate, even when ctx is suppressed by
+// WithoutTracing; identity and logger values are kept. A parent that is
+// missing, malformed, or unsampled leaves ctx untouched so the sampling
+// decision made at the originating request still stands.
+func ContinueTrace(ctx context.Context, from TraceContext) context.Context {
+	extracted := wirePropagator.Extract(ctx, propagation.HeaderCarrier{"Traceparent": {from.Parent}, "Tracestate": {from.State}})
+	sc := trace.SpanContextFromContext(extracted)
+	if !sc.IsValid() || !sc.IsRemote() || !sc.IsSampled() {
+		return ctx
+	}
+	ctx = context.WithValue(ctx, tracingSuppressedKey{}, false)
+	return trace.ContextWithSpanContext(ctx, sc)
+}
+
+func inject(ctx context.Context, carrier propagation.TextMapCarrier) {
 	if suppressed, _ := ctx.Value(tracingSuppressedKey{}).(bool); suppressed {
 		sc := trace.SpanContextFromContext(ctx)
 		if !sc.IsValid() || sc.IsSampled() {
 			ctx = trace.ContextWithSpanContext(ctx, unsampledSpanContext())
 		}
 	}
-	wirePropagator.Inject(ctx, propagation.HeaderCarrier(header))
+	wirePropagator.Inject(ctx, carrier)
 }
 
 // StartHTTPServer extracts an upstream W3C context before starting a server span.

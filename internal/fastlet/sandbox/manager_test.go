@@ -443,7 +443,7 @@ func TestPrepareCreateInputSeparatesDesiredStateFromResolvedLimits(t *testing.T)
 		},
 	}
 
-	input, failure := manager.prepareCreateInput(request)
+	input, _, failure := manager.prepareCreateInput(request)
 	require.Nil(t, failure)
 	require.Equal(t, fastletapi.SandboxRuntimeLimits{CPU: "500m", Memory: "256Mi", PIDs: 128}, input.Sandbox.Limits)
 	require.Equal(t, "caller", request.Sandbox.Env["OWNER"])

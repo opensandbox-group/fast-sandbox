@@ -26,13 +26,48 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // PauseRetryInterval back off a pause attempt that failed transiently
 // (Fastlet unavailable or draining, dump interrupted): the runtime keeps
 // running and the Controller retries with a new checkpoint attempt epoch.
-const PauseRetryInterval = 5 * time.Second
+const (
+	PauseRetryInterval       = 5 * time.Second
+	PausePollInitialInterval = 100 * time.Millisecond
+)
+
+func (r *SandboxReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// pausePollInterval ramps poll cadence from PausePollInitialInterval up to
+// maxInterval as a pause or runtime-release phase ages. Fast incremental Diff
+// checkpoints (~0.5–1s) and runtime deletes (~0.4s) finish without waiting for
+// full 1s ticks, while slow Full snapshots still settle back to maxInterval.
+func pausePollInterval(since *metav1.Time, now time.Time, maxInterval time.Duration) time.Duration {
+	if maxInterval <= 0 {
+		maxInterval = ObservationPollInterval
+	}
+	if since == nil || since.IsZero() {
+		return min(PausePollInitialInterval, maxInterval)
+	}
+	elapsed := now.Sub(since.Time)
+	switch {
+	case elapsed < time.Second:
+		return min(PausePollInitialInterval, maxInterval)
+	case elapsed < 3*time.Second:
+		return min(250*time.Millisecond, maxInterval)
+	case elapsed < 6*time.Second:
+		return min(500*time.Millisecond, maxInterval)
+	default:
+		return maxInterval
+	}
+}
 
 // pauseCheckpointID derives the deterministic Fastlet task id of one pause
 // attempt: (Sandbox UID, spec generation, pause attempt epoch). The epoch is
@@ -93,18 +128,32 @@ func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *or
 	}
 }
 
+// continueStateTrace resumes the persisted W3C trace context on a Sandbox CR
+// when it was recorded for the matching spec.state transition (Paused or
+// Running). Unmatched, missing, or unsampled annotations keep ctx suppressed.
+func continueStateTrace(ctx context.Context, sandbox *apiv1alpha2.Sandbox, target apiv1alpha2.SandboxState) context.Context {
+	if sandbox == nil || sandbox.Annotations[assignment.AnnotationTraceTarget] != string(target) {
+		return ctx
+	}
+	return observability.ContinueTrace(ctx, observability.TraceContext{
+		Parent: sandbox.Annotations[assignment.AnnotationTraceParent],
+		State:  sandbox.Annotations[assignment.AnnotationTraceState],
+	})
+}
+
 // triggerPause registers the checkpoint task. Admission is idempotent per
 // derived checkpoint id, so an unknown outcome replays the same task.
 func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	checkpointID := pauseCheckpointID(sandbox)
-	observed, err := orchestrator.CreateCheckpoint(ctx, sandbox, checkpointID)
+	triggerCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
+	observed, err := orchestrator.CreateCheckpoint(triggerCtx, sandbox, checkpointID)
 	if err != nil {
 		return r.handlePauseCallError(ctx, sandbox, checkpointID, err)
 	}
 	if observed == nil {
 		klog.FromContext(ctx).V(2).Info("sandbox pause trigger returned no observation; retrying",
 			"sandbox", sandbox.Name, "checkpointID", checkpointID)
-		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+		return ctrl.Result{RequeueAfter: pausePollInterval(sandbox.Status.Runtime.LastTransitionTime, r.now(), ObservationPollInterval)}, nil
 	}
 	return r.projectPauseObservation(ctx, orchestrator, sandbox, checkpointID, observed)
 }
@@ -127,7 +176,7 @@ func (r *SandboxReconciler) observePause(ctx context.Context, orchestrator *orch
 	if observed == nil {
 		klog.FromContext(ctx).V(2).Info("sandbox pause observation returned no status; retrying",
 			"sandbox", sandbox.Name, "checkpointID", checkpointID)
-		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+		return ctrl.Result{RequeueAfter: pausePollInterval(sandbox.Status.Runtime.LastTransitionTime, r.now(), ObservationPollInterval)}, nil
 	}
 	return r.projectPauseObservation(ctx, orchestrator, sandbox, checkpointID, observed)
 }
@@ -155,7 +204,7 @@ func (r *SandboxReconciler) projectPauseObservation(ctx context.Context, orchest
 		}); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+		return ctrl.Result{RequeueAfter: pausePollInterval(sandbox.Status.Runtime.LastTransitionTime, r.now(), ObservationPollInterval)}, nil
 	}
 }
 
@@ -199,13 +248,18 @@ func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrat
 		return ctrl.Result{}, err
 	}
 	if envelope != nil {
-		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+		releaseCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
+		done, err := r.ensureRuntimeDeleted(releaseCtx, orchestrator, sandbox)
 		if err != nil || !done {
-			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+			var since *metav1.Time
+			if sandbox.Status.Runtime.Checkpoint != nil {
+				since = sandbox.Status.Runtime.Checkpoint.PausedAt
+			}
+			return ctrl.Result{RequeueAfter: pausePollInterval(since, r.now(), DeletionPollInterval)}, err
 		}
 		// The checkpoint address is persisted: node-local task records are
 		// best-effort cleanup while the assignment still resolves the Fastlet.
-		if err := orchestrator.DeleteCheckpoint(ctx, sandbox, checkpointID); err != nil {
+		if err := orchestrator.DeleteCheckpoint(releaseCtx, sandbox, checkpointID); err != nil {
 			var failure *fastletapi.FastletError
 			if !errors.As(err, &failure) || failure.Code != fastletapi.ErrorNotFound {
 				klog.FromContext(ctx).Error(err, "Checkpoint task cleanup deferred", "sandbox", sandbox.Name)

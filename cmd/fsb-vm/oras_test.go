@@ -193,7 +193,7 @@ func TestFetchManifestJSONDirectAndIndex(t *testing.T) {
 	if err := store.Tag(ctx, manifestDesc, "direct"); err != nil {
 		t.Fatalf("tag direct: %v", err)
 	}
-	desc, raw, err := fetchManifestJSON(ctx, store, "direct")
+	desc, raw, err := fetchManifestJSON(ctx, store, "direct", 0)
 	if err != nil {
 		t.Fatalf("fetch direct manifest: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestFetchManifestJSONDirectAndIndex(t *testing.T) {
 	if err := store.Tag(ctx, indexDesc, "indexed"); err != nil {
 		t.Fatalf("tag indexed: %v", err)
 	}
-	desc, raw, err = fetchManifestJSON(ctx, store, "indexed")
+	desc, raw, err = fetchManifestJSON(ctx, store, "indexed", 0)
 	if err != nil {
 		t.Fatalf("fetch through index: %v", err)
 	}
@@ -416,7 +416,7 @@ func (s *invalidManifestSource) Fetch(context.Context, ocispec.Descriptor) (io.R
 
 func TestFetchManifestJSONRejectsMalformedDigestBeforeFetch(t *testing.T) {
 	source := &invalidManifestSource{}
-	if _, _, err := fetchManifestJSON(context.Background(), source, "latest"); err == nil || !strings.Contains(err.Error(), "invalid digest") {
+	if _, _, err := fetchManifestJSON(context.Background(), source, "latest", 0); err == nil || !strings.Contains(err.Error(), "invalid digest") {
 		t.Fatalf("malformed manifest digest error = %v", err)
 	}
 	if source.fetchCalled {

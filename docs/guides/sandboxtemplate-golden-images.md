@@ -44,8 +44,9 @@ SandboxTemplate CR (spec)
 | Pod security | The template's namespace must permit **privileged** Pods (e.g. PodSecurityAdmission `allow` privileged), so the builder can mount `/dev/kvm` and `/dev/net/tun` |
 | Controller | The SandboxTemplate reconciler must be running (it drives the build Pod and status) |
 
-The builder image is `build/Dockerfile.sandboxtemplate-builder` (oci2rootfs,
-firecracker v1.16.1, embedded guest kernel, OverlayBD toolchain, aws CLI v2).
+| Runtime kernels | `firecracker-runtime` DaemonSet running on KVM nodes so guest kernels are populated into `firecracker.kernelPath` (default `/opt/fast-sandbox/firecracker/kernels`) |
+
+The builder image is `build/Dockerfile.sandboxtemplate-builder` (oci2rootfs, firecracker v1.16.1, OverlayBD toolchain, aws CLI v2). Guest kernels are bundled in `build/Dockerfile.firecracker-runtime` (`KERNEL_VERSION`/`KERNEL_URL` build args) and distributed by `firecracker-runtime` into the shared node kernel directory mounted by both builder Pods and Fastlets.
 
 Build it with `make images COMPONENT=sandboxtemplate-builder`. Builder and runtime-agent copy OCI tools from the same artifact image; set `OCI_TOOLS_IMAGE` to the same published digest for both. See [OCI image builds](overlaybd-oci-sandboxes.md#1-prepare-the-pool) for the commands.
 
@@ -99,11 +100,7 @@ by `sha256(image)` verbatim, and both sides reject empty references.
 
 ### `spec.kernel`
 
-Required. The guest kernel name embedded in the builder image
-(`/usr/local/share/firecracker/<name>`, default `vmlinux.bin`; the
-`KERNEL_NAME`/`KERNEL_URL` build args pin it). The kernel is a **build-time
-asset**: nodes never preinstall it, restore does not boot a kernel. Its digest
-is recorded in the manifest for compatibility matching.
+Required. The guest kernel name or version (default `vmlinux.bin`, or a versioned name such as `6.18.36` / `vmlinux-6.18.36`) resolved from the shared node kernel directory configured by `firecracker.kernelPath` (default `/opt/fast-sandbox/firecracker/kernels`, populated by `firecracker-runtime` from its `KERNEL_VERSION`/`KERNEL_URL` build args; legacy `/usr/local/share/firecracker` remains supported as a fallback). Full snapshots bake the booted kernel into memory, whereas rootfs-only snapshots cold-boot from the same node kernel directory. Its version and digest are recorded in the manifest for compatibility matching.
 
 ### `spec.machine`
 
@@ -124,6 +121,8 @@ Optional. The guest business command as an argv list; empty defaults to
 work is driven through execd/SDK). An explicit value fully replaces the
 default. At runtime `CreateSandboxRequest.entrypoint` overrides the template
 value.
+
+For both native and OverlayBD templates, the command starts in the source image's OCI `Config.WorkingDir` (Dockerfile `WORKDIR`). An empty working directory keeps the existing default. A nonempty working directory must be absolute and accessible inside the guest; an inaccessible directory fails startup before the command or readiness checks run. The directory applies only to the template workload command, leaving the init, execd bootstrap, guest control, and readiness commands in their existing directories. The builder does not inherit the source image's `ENTRYPOINT`, `CMD`, or `USER`. Rebuild existing templates to apply this behavior; full snapshots retain the workload's working directory, while RootfsOnly templates apply it on cold boot.
 
 ### `spec.execd`
 

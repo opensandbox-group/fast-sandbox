@@ -42,6 +42,8 @@ type SandboxManagerConfig struct {
 }
 
 type SandboxManager struct {
+	startupRecoveryMu sync.Mutex
+
 	// Serialize recovery observations so an older successful probe cannot
 	// clear a fence observed by a concurrent snapshot failure callback.
 	recoveryMu      sync.Mutex
@@ -58,6 +60,7 @@ type SandboxManager struct {
 	resourceProfileHash         string
 	resourceAdmission           *fastletsettings.ResourceAdmissionSettings
 	staticResourceAdmission     bool
+	resourceCommitments         resourceCommitmentLedger
 	resourceEpoch               string
 	resourceRevision            uint64
 	resourceLastUsed            int
@@ -246,8 +249,12 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 	var group sync.WaitGroup
 	var mu sync.Mutex
 	var result error
-	for _, image := range m.warmImages {
-
+	for _, state := range m.WarmImageStates() {
+		// Keep completed prewarms out of later passes to avoid resolving their tags again.
+		if state.State == "Cached" {
+			continue
+		}
+		image := state.Image
 		group.Add(1)
 		go func() {
 			defer group.Done()
@@ -536,7 +543,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 			RuntimeInstanceID: identity.RuntimeInstanceID, AssignmentAttempt: identity.AssignmentAttempt,
 			FastletPodUID: identity.FastletPodUID,
 		})
-		delete(m.sandboxes, sandboxID)
+		m.removeSandboxLocked(sandboxID)
 		delete(m.runtimeMessages, sandboxID)
 		delete(m.createDeletePending, sandboxID)
 		m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
@@ -664,7 +671,7 @@ func (m *SandboxManager) cleanupTerminalFailure(sandboxID string, expected *Sand
 	if m.sandboxes[sandboxID] != expected || expected.Phase != sandboxStateRuntimeFailureCleanup {
 		return
 	}
-	expected.Phase = sandboxStateRuntimeFailed
+	m.setCommitmentPhaseLocked(expected, sandboxStateRuntimeFailed)
 	m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 	m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 	m.recordDiagnosticLocked(sandboxID, "info", "runtime", sandboxStateRuntimeFailed, "runtime resources were reclaimed; terminal identity retained for Controller acknowledgement")

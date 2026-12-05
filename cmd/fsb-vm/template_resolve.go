@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/opencontainers/go-digest"
@@ -21,6 +20,10 @@ import (
 // layer-manifest resolution. Fastlet never needs its own registry/cache client.
 // Existing explicit-pair CLI inputs continue to work without an envelope.
 func resolveTemplate(ctx context.Context, template *templateFile, config dockerConfig) error {
+	return manifestCachePolicy(nil).resolveTemplate(ctx, template, config)
+}
+
+func (cache manifestCachePolicy) resolveTemplate(ctx context.Context, template *templateFile, config dockerConfig) error {
 	reference := template.Template.Reference
 	named := reference == ""
 	if named {
@@ -40,9 +43,10 @@ func resolveTemplate(ctx context.Context, template *templateFile, config dockerC
 	var payload []byte
 	var pair *ocitemplate.Pair
 	if cachePath != "" {
-		if cachedPayload, ok := readCachedManifest(cachePath + ".template"); ok {
+		if cachedPayload, ok := cache.read(cachePath+".template", "", ocitemplate.MaxMetadataBytes); ok {
 			if cachedPair, err := templatePair(cachedPayload, ref); err == nil && cachedPair.Metadata == nil {
 				payload, pair = cachedPayload, cachedPair
+				cache.record(cachePath+".template", digest.FromBytes(payload).String(), len(payload))
 			}
 		}
 	}
@@ -51,7 +55,7 @@ func resolveTemplate(ctx context.Context, template *templateFile, config dockerC
 		if err != nil {
 			return err
 		}
-		cached := &templateRepository{MetadataRepository: repository, ref: ref, config: config}
+		cached := &templateRepository{MetadataRepository: repository, ref: ref, config: config, cache: cache}
 		resolve := ocitemplate.ResolveFrom
 		if named {
 			resolve = ocitemplate.ResolveNamed
@@ -64,15 +68,43 @@ func resolveTemplate(ctx context.Context, template *templateFile, config dockerC
 		if err != nil {
 			return err
 		}
-		if cachePath != "" && pair.Metadata == nil {
-			if err := cacheManifestFile(cachePath+".template", payload); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: cache template metadata: %v\n", err)
+		if pair.Metadata == nil {
+			if err := cache.storeTemplatePair(cachePath, pair.Snapfiles, payload, config); err != nil {
+				return err
 			}
 		}
 	}
 	template.Template.Rootfs, template.Template.Snapfiles = pair.Rootfs, pair.Snapfiles
 	template.Metadata = payload
 	template.RootfsMetadata = pair.Metadata
+	return nil
+}
+
+func (cache manifestCachePolicy) storeTemplatePair(path, snapfiles string, payload []byte, config dockerConfig) error {
+	if path == "" {
+		if cache == nil {
+			return nil
+		}
+		// Tags always resolve remotely. Seed the pair under its immutable publication digest.
+		ref, err := parseRegistryReference(snapfiles)
+		if err != nil {
+			return err
+		}
+		path, err = createManifestCachePath(ref, config)
+		if err != nil {
+			return err
+		}
+	}
+	path += ".template"
+	var expected string
+	if cache != nil {
+		expected = digest.FromBytes(payload).String()
+		if raw, ok := cache.read(path, expected, ocitemplate.MaxMetadataBytes); ok {
+			cache.record(path, expected, len(raw))
+			return nil
+		}
+	}
+	cache.store(path, expected, payload, "cache template metadata")
 	return nil
 }
 
@@ -94,6 +126,12 @@ func templatePair(payload []byte, ref registry.Reference) (*ocitemplate.Pair, er
 		pair.Rootfs != ref.Registry+"/"+ref.Repository+"@"+ref.Reference {
 		return nil, fmt.Errorf("RootfsOnly OCI metadata references a different rootfs digest")
 	}
+	if pair.Metadata == nil && strings.HasPrefix(ref.Reference, "sha256:") {
+		_, snapDigest, _ := strings.Cut(pair.Snapfiles, "@")
+		if snapDigest != ref.Reference {
+			return nil, fmt.Errorf("OCI template pair references a different snapfiles digest")
+		}
+	}
 	return pair, nil
 }
 
@@ -103,21 +141,22 @@ type templateRepository struct {
 	ocitemplate.MetadataRepository
 	ref    registry.Reference
 	config dockerConfig
+	cache  manifestCachePolicy
 }
 
-func (r *templateRepository) cached(reference string) ([]byte, string, error) {
+func (r *templateRepository) cached(reference string, maxBytes int64) ([]byte, string, error) {
 	ref := r.ref
 	ref.Reference = reference
 	path, err := createManifestCachePath(ref, r.config)
 	if err != nil {
 		return nil, "", err
 	}
-	raw, _ := readCachedImageManifest(path, reference)
+	raw, _ := r.cache.read(path, reference, maxBytes)
 	return raw, path, nil
 }
 
 func (r *templateRepository) Resolve(ctx context.Context, reference string) (oci.Descriptor, error) {
-	raw, _, err := r.cached(reference)
+	raw, _, err := r.cached(reference, ocitemplate.MaxMetadataBytes)
 	if err != nil {
 		return oci.Descriptor{}, err
 	}
@@ -129,18 +168,22 @@ func (r *templateRepository) Resolve(ctx context.Context, reference string) (oci
 			return oci.Descriptor{MediaType: manifest.MediaType, Digest: digest.Digest(reference), Size: int64(len(raw))}, nil
 		}
 	}
-	return r.MetadataRepository.Resolve(ctx, reference)
+	desc, err := r.MetadataRepository.Resolve(ctx, reference)
+	if err == nil && r.cache != nil {
+		err = validateManifestSize(desc.Size, ocitemplate.MaxMetadataBytes)
+	}
+	return desc, err
 }
 
 func (r *templateRepository) Fetch(ctx context.Context, desc oci.Descriptor) (io.ReadCloser, error) {
-	limit := int64(1 << 20)
+	limit := int64(ocitemplate.MaxMetadataBytes)
 	if desc.MediaType == oci.MediaTypeImageConfig {
 		limit = ocitemplate.MaxRootfsConfigBytes
 	}
 	if desc.Size < 0 || desc.Size > limit {
 		return nil, fmt.Errorf("template metadata exceeds %d bytes", limit)
 	}
-	raw, path, err := r.cached(desc.Digest.String())
+	raw, path, err := r.cached(desc.Digest.String(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -149,9 +192,11 @@ func (r *templateRepository) Fetch(ctx context.Context, desc oci.Descriptor) (io
 		if err != nil {
 			return nil, err
 		}
-		if err := cacheImageManifest(path, desc.Digest.String(), raw); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: cache template manifest: %v\n", err)
+		if err := r.cache.storeImage(path, desc.Digest.String(), raw, "cache template metadata content"); err != nil {
+			return nil, err
 		}
+	} else {
+		r.cache.record(path, desc.Digest.String(), len(raw))
 	}
 	return io.NopCloser(bytes.NewReader(raw)), nil
 }

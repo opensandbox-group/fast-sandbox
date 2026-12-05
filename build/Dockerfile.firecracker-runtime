@@ -39,12 +39,23 @@ RUN git init /src/dart \
 # --- firecracker assets (bundled, pinned) -------------------------------------
 # x86_64 only (matches the assetArch gate); find tolerates any tarball
 # nesting; the manifest self-check fails the build on a bad extraction.
+# Guest kernel is bundled alongside VMM assets so firecracker-runtime
+# distributes one canonical kernel set to /opt/fast-sandbox/firecracker/kernels
+# for both sandboxtemplate-builder and fastlet.
 FROM alpine:3.19 AS fc-assets
+
+ARG KERNEL_VERSION=6.18.36
+ARG KERNEL_URL=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260729-c69d0c0490e6-0/x86_64/vmlinux-6.18.36
 
 COPY internal/firecrackervmm/releases.json /releases.json
 COPY build/firecracker/package.sh /package.sh
 RUN apk add --no-cache curl jq coreutils \
-    && sh /package.sh /releases.json /bundle x86_64
+    && sh /package.sh /releases.json /bundle x86_64 \
+    && mkdir -p /bundle/kernels \
+    && curl -fsSL --retry 5 "${KERNEL_URL}" -o "/bundle/kernels/vmlinux-${KERNEL_VERSION}" \
+    && chmod 0644 "/bundle/kernels/vmlinux-${KERNEL_VERSION}" \
+    && (cd /bundle/kernels && sha256sum "vmlinux-${KERNEL_VERSION}" > SHA256SUMS && sha256sum -c SHA256SUMS) \
+    && ln -s "vmlinux-${KERNEL_VERSION}" /bundle/kernels/vmlinux.bin
 
 # --- runtime image -----------------------------------------------------------
 FROM ubuntu:22.04

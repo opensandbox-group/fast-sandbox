@@ -246,9 +246,24 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	}
 	defer plan.capacity.Release()
 	defer device.Close()
+	captureCtx, finishCapture := startStage(ctx, "snapshot.capture")
+	var captureErr error
+	defer func() {
+		if finishCapture != nil {
+			finishCapture(captureErr)
+		}
+	}()
+	// Drain accumulated dirty pages while the source VM is still running and
+	// before creating the on-disk capture journal fence, so periodic Fastlet
+	// heartbeats never mistake an active online pre-flush for a stalled capture
+	// requiring route quarantine.
+	if captureErr = preFlushRootfsSource(captureCtx, device, native, d.ociRoot(), input.SandboxID); captureErr != nil {
+		return nil, captureErr
+	}
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
 	journal, err := prepareRootfsCapture(dir, &record, device, native)
 	if err != nil {
+		captureErr = err
 		return nil, err
 	}
 	// Retain the copy and journal if recovery fails; delete only after source recovery and before publication takes ownership.
@@ -262,15 +277,15 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	}()
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
 	tx := rootfsCapture{Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second}
-	captureCtx, finishCapture := startStage(ctx, "snapshot.capture")
 	if native {
-		err = captureNativeRootfs(captureCtx, tx, device, plan.staging)
+		captureErr = captureNativeRootfs(captureCtx, tx, device, plan.staging)
 	} else {
-		err = captureRootfsUpper(captureCtx, tx, device, d.ociRoot(), input.SandboxID, plan.staging)
+		captureErr = captureRootfsUpper(captureCtx, tx, device, d.ociRoot(), input.SandboxID, plan.staging, d.upperCopyPolicy())
 	}
-	finishCapture(err)
-	if err != nil {
-		return nil, err
+	finishCapture(captureErr)
+	finishCapture = nil
+	if captureErr != nil {
+		return nil, captureErr
 	}
 	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
 	publication, err := d.prepareRootfsPublication(ctx, &plan, raw, manifest, native, state.Config.Limits)

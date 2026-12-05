@@ -154,6 +154,7 @@ func init() {
 	rootCmd.MarkFlagsMutuallyExclusive("vmm-dir", "firecracker")
 	rootCmd.AddCommand(newQualifyBackendCommand())
 	rootCmd.AddCommand(newCreateCommand())
+	rootCmd.AddCommand(newPrewarmCommand())
 	rootCmd.AddCommand(newListCommand())
 	rootCmd.AddCommand(newDeleteCommand())
 	rootCmd.AddCommand(newPruneSnapfilesCommand())

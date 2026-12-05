@@ -9,6 +9,7 @@ package fastpath
 import (
 	"context"
 
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/client-go/util/retry"
@@ -17,6 +18,7 @@ import (
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/observability"
 )
 
@@ -121,6 +123,26 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 			return nil
 		}
 		current.Spec.State = state
+		// Persist a sampled request trace for the asynchronous reconciler
+		// transition; clear stale annotations on unsampled transitions so an
+		// earlier request's trace never leaks into this transition.
+		if oteltrace.SpanContextFromContext(ctx).IsSampled() {
+			requestTrace := observability.TraceFromContext(ctx)
+			if current.Annotations == nil {
+				current.Annotations = map[string]string{}
+			}
+			current.Annotations[assignment.AnnotationTraceParent] = requestTrace.Parent
+			if requestTrace.State != "" {
+				current.Annotations[assignment.AnnotationTraceState] = requestTrace.State
+			} else {
+				delete(current.Annotations, assignment.AnnotationTraceState)
+			}
+			current.Annotations[assignment.AnnotationTraceTarget] = string(state)
+		} else if current.Annotations != nil {
+			delete(current.Annotations, assignment.AnnotationTraceParent)
+			delete(current.Annotations, assignment.AnnotationTraceState)
+			delete(current.Annotations, assignment.AnnotationTraceTarget)
+		}
 		if err := s.K8sClient.Update(ctx, &current); err != nil {
 			return err
 		}

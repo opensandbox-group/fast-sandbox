@@ -134,7 +134,7 @@ involvement). It is a single-host data-plane tool.
 - **Process safety**: state records PID, `/proc/<pid>/stat` starttime, and boot_id;
   identity is rechecked before signals are sent through pidfd, preventing PID-reuse kills.
 - **Layout**: state directory `/var/lib/fsb-vm/sandboxes/<id>/` (upper,
-  config.v1.json, snapfiles alias, state.json); shared read-only device config, mount and ownership record under `/var/lib/fsb-vm/sandboxes/.snapfiles/<key>/`; runtime directory
+  config.v1.json, snapfiles alias, state.json); shared read-only device config, mount and ownership record under `/var/lib/fsb-vm/sandboxes/.snapfiles/<key>/` (or `<key>-<generation>/` after retiring a missing device with active leases); runtime directory
   `/run/fsb-vm/sandboxes/<id>/` (api socket, serial log, `rootfs.dev` link).
 
 ### ADR-010 Networking: NetworkProvider abstraction, MVP supports none

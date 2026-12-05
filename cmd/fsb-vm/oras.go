@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -168,12 +169,15 @@ func selectPlatformManifest(index ocispec.Index) (ocispec.Descriptor, error) {
 // fetchManifestJSON resolves reference on source and returns the platform
 // manifest, traversing one index level when the tag points at an index. The
 // returned bytes are digest-verified (content.FetchAll checks the descriptor).
-func fetchManifestJSON(ctx context.Context, source ocitemplate.MetadataRepository, reference string) (ocispec.Descriptor, []byte, error) {
+func fetchManifestJSON(ctx context.Context, source ocitemplate.MetadataRepository, reference string, maxBytes int64) (ocispec.Descriptor, []byte, error) {
 	desc, err := source.Resolve(ctx, reference)
 	if err != nil {
 		return ocispec.Descriptor{}, nil, fmt.Errorf("resolve %q: %w", reference, err)
 	}
 	if err := validateSHA256Descriptor(desc, "resolved manifest"); err != nil {
+		return ocispec.Descriptor{}, nil, err
+	}
+	if err := validateManifestSize(desc.Size, maxBytes); err != nil {
 		return ocispec.Descriptor{}, nil, err
 	}
 	raw, err := content.FetchAll(ctx, source, desc)
@@ -194,11 +198,23 @@ func fetchManifestJSON(ctx context.Context, source ocitemplate.MetadataRepositor
 	if err := validateSHA256Descriptor(child, "platform manifest"); err != nil {
 		return ocispec.Descriptor{}, nil, err
 	}
+	if err := validateManifestSize(child.Size, maxBytes); err != nil {
+		return ocispec.Descriptor{}, nil, err
+	}
 	raw, err = content.FetchAll(ctx, source, child)
 	if err != nil {
 		return ocispec.Descriptor{}, nil, fmt.Errorf("fetch platform manifest %s: %w", child.Digest, err)
 	}
 	return child, raw, nil
+}
+
+var errManifestSize = errors.New("OCI manifest size is outside the 1 MiB limit")
+
+func validateManifestSize(size, maxBytes int64) error {
+	if maxBytes > 0 && (size < 0 || size > maxBytes) {
+		return errManifestSize
+	}
+	return nil
 }
 
 type buildSourceKind uint8
@@ -228,7 +244,7 @@ func validateManifestDescriptors(manifest ocispec.Manifest, imageRef string) err
 }
 
 func resolveBuildSource(ctx context.Context, source ocitemplate.MetadataRepository, ref registry.Reference) (resolvedBuildSource, error) {
-	manifestDesc, raw, err := fetchManifestJSON(ctx, source, ref.Reference)
+	manifestDesc, raw, err := fetchManifestJSON(ctx, source, ref.Reference, 0)
 	if err != nil {
 		return resolvedBuildSource{}, fmt.Errorf("pull manifest %q: %w", ref.String(), err)
 	}
@@ -251,6 +267,10 @@ func resolveBuildSource(ctx context.Context, source ocitemplate.MetadataReposito
 // only the manifest and returns the ordered (bottom-up) lower layers plus the
 // repoBlobUrl overlaybd range-reads from. No blob is downloaded.
 func resolveImage(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
+	return manifestCachePolicy(nil).resolveImage(ctx, imageRef, config)
+}
+
+func (cache manifestCachePolicy) resolveImage(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
 	ref, err := parseRegistryReference(imageRef)
 	if err != nil {
 		return resolvedImage{}, err
@@ -259,13 +279,17 @@ func resolveImage(ctx context.Context, imageRef string, config dockerConfig) (re
 	if err != nil {
 		return resolvedImage{}, err
 	}
-	raw, cached := readCachedImageManifest(cachePath, ref.Reference)
+	raw, cached := cache.read(cachePath, ref.Reference, ocitemplate.MaxMetadataBytes)
 	if !cached {
 		repository, err := newRemoteRepository(ref, config, global.plainHTTP)
 		if err != nil {
 			return resolvedImage{}, err
 		}
-		_, raw, err = fetchManifestJSON(ctx, repository, ref.Reference)
+		var maxBytes int64
+		if cache != nil {
+			maxBytes = ocitemplate.MaxMetadataBytes
+		}
+		_, raw, err = fetchManifestJSON(ctx, repository, ref.Reference, maxBytes)
 		if err != nil {
 			return resolvedImage{}, fmt.Errorf("pull manifest %q: %w", imageRef, err)
 		}
@@ -284,10 +308,10 @@ func resolveImage(ctx context.Context, imageRef string, config dockerConfig) (re
 	if len(lowers) == 0 {
 		return resolvedImage{}, fmt.Errorf("image %q has no layers", imageRef)
 	}
-	if !cached {
-		if err := cacheImageManifest(cachePath, ref.Reference, raw); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: cache image manifest: %v\n", err)
-		}
+	if cached {
+		cache.record(cachePath, ref.Reference, len(raw))
+	} else if err := cache.storeImage(cachePath, ref.Reference, raw, "cache image manifest"); err != nil {
+		return resolvedImage{}, err
 	}
 	return resolvedImage{Lowers: lowers, RepoBlobURL: repoBlobURL(ref, global.plainHTTP), BaseLayers: manifestBaseLayers(manifest.Annotations)}, nil
 }

@@ -332,14 +332,16 @@ BUILD_DIR="$WORK/build"
 # A fresh build dir: a crashed run leaves stale unix sockets (boot.sock /
 # restore.sock) that make the next firecracker bind fail and its API
 # wait-for-file pass against the dead socket.
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR"
+rm -rf "$BUILD_DIR" "$WORK/kernels"
+mkdir -p "$BUILD_DIR" "$WORK/kernels"
+cp -f "$FC_KERNEL" "$WORK/kernels/vmlinux.bin"
 if ! docker run --rm \
     --privileged \
     --device /dev/kvm:/dev/kvm \
     --device /dev/net/tun:/dev/net/tun \
     --add-host host.docker.internal:host-gateway \
     -v "$WORK/input":/input:ro \
+    -v "$WORK/kernels":/opt/fast-sandbox/firecracker/kernels:ro \
     -v "$BUILD_DIR":/build \
     -e SANDBOX_TEMPLATE_SPEC="$SPEC_JSON" \
     -e SANDBOX_TEMPLATE_WORKDIR=/build \

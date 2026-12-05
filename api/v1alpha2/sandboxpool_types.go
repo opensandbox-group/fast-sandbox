@@ -258,8 +258,11 @@ type SandboxPoolSpec struct {
 	// convention-only: no CEL rule enforces it at the API server.
 	SandboxResources SandboxResourceProfile `json:"sandboxResources"`
 
-	// WarmImages are asynchronously pulled and protected from ordinary cache GC.
-	// Fastlet readiness does not wait for this list to finish warming.
+	// WarmImages are prepared asynchronously without delaying Fastlet readiness.
+	// Warm images pulled into the runtime image cache are protected from ordinary
+	// cache GC. For Firecracker OCI templates, prewarming is optional for
+	// Create and prepares only template metadata. The node's metadata LRU can
+	// evict this metadata.
 	// +kubebuilder:validation:MaxItems=128
 	WarmImages []string `json:"warmImages,omitempty"`
 
