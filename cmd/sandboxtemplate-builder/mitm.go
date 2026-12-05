@@ -97,11 +97,15 @@ func injectEgressMITMCertificate(spec apiv1alpha2.SandboxTemplateSpec, mountPoin
 	// Bake the re-encoded certificates, never the entry verbatim: the
 	// published bytes are then exactly what the lineage fingerprints cover.
 	baked := encodeCertificates(certificates)
-	target := filepath.Join(mountPoint, strings.TrimPrefix(guestMITMCertPath, "/"))
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	root, err := os.OpenRoot(mountPoint)
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(target, baked, 0o644); err != nil { //nolint:gosec // guest CA certificate, world-readable by design
+	defer root.Close()
+	if err := ensureTrustedDirs(root, "opt/opensandbox", true); err != nil {
+		return nil, err
+	}
+	if err := writeTrustedExecdFile(root, strings.TrimPrefix(guestMITMCertPath, "/"), baked, 0o644); err != nil {
 		return nil, err
 	}
 	return certificateLineage(certificates)

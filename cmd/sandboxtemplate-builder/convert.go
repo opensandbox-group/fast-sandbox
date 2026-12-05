@@ -211,22 +211,63 @@ func guestInitPath(spec apiv1alpha2.SandboxTemplateSpec) string {
 // unprivileged guests. Removing first makes the fresh file inherit the
 // builder's ownership; O_EXCL refuses any surviving link; the explicit
 // chmod removes umask dependence.
-func writeTrustedExecdFile(target string, payload []byte) error {
-	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+func writeTrustedExecdFile(root *os.Root, rel string, payload []byte, mode os.FileMode) error {
+	info, err := root.Lstat(rel)
+	if err == nil && info.IsDir() {
+		return fmt.Errorf("guest path /%s is a directory", rel)
+	} else if err == nil {
+		err = root.Remove(rel)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755) //nolint:gosec // executable file mode inside the built rootfs image
+	f, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode&os.ModePerm)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(payload); err != nil {
-		_ = f.Close()
-		return err
+	if _, err = f.Write(payload); err == nil && os.Geteuid() == 0 {
+		err = f.Chown(0, 0)
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if err == nil {
+		err = f.Chmod(mode & os.ModePerm)
 	}
-	return os.Chmod(target, 0o755)
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = root.Remove(rel)
+	}
+	return err
+}
+
+func ensureTrustedDirs(root *os.Root, dir string, hardenExisting bool) error {
+	cur, statFn := ".", root.Stat
+	if hardenExisting {
+		statFn = root.Lstat
+	}
+	for _, comp := range append([]string{""}, strings.Split(dir, "/")...) {
+		if comp != "" {
+			cur = strings.TrimPrefix(strings.TrimPrefix(cur, ".")+"/"+comp, "/")
+		}
+		info, err := statFn(cur)
+		created := errors.Is(err, os.ErrNotExist)
+		if created {
+			err = root.Mkdir(cur, 0o755)
+		} else if err == nil && !info.IsDir() {
+			err = fmt.Errorf("guest /%s must be a directory, got %s", cur, info.Mode().Type())
+		}
+		if err == nil && (created || hardenExisting) {
+			if os.Geteuid() == 0 {
+				err = root.Lchown(cur, 0, 0)
+			}
+			if err == nil && (created || cur != ".") {
+				err = root.Chmod(cur, 0o755)
+			} else if err == nil && (info.Mode().Perm()&0o022 != 0 || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0) {
+				err = root.Chmod(cur, info.Mode().Perm()&^0o022)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ensureTrustedAssetsDir rebuilds /opt/opensandbox so the execd assets land
@@ -240,45 +281,47 @@ func writeTrustedExecdFile(target string, payload []byte) error {
 // image. In the builder the fresh tree is root-owned (loop mounts require
 // root); the explicit chown only has to repair a baked-in /opt and is
 // skipped when unprivileged (unit tests own the fresh tree themselves).
-func ensureTrustedAssetsDir(opt string) error {
-	if err := os.RemoveAll(opt); err != nil {
+func ensureTrustedAssetsDir(root *os.Root) error {
+	if err := ensureTrustedDirs(root, "opt", true); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(opt, 0o755); err != nil {
+	if err := root.RemoveAll("opt/opensandbox"); err != nil {
 		return err
 	}
-	parent := filepath.Dir(opt)
-	if err := os.Chmod(parent, 0o755); err != nil {
-		return err
-	}
-	if err := os.Chmod(opt, 0o755); err != nil {
-		return err
-	}
-	if os.Geteuid() != 0 {
-		return nil
-	}
-	return os.Chown(parent, 0, 0)
+	return ensureTrustedDirs(root, "opt/opensandbox", true)
 }
 
 // injectExecdAssets stages the runtime files extracted from the execd image
 // into /opt/opensandbox. A file missing from the image is a warning, not an
 // error, so older execd images keep building.
-func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir, opt string) error {
-	execdRoot := filepath.Join(workdir, "execd-root")
+func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir string, root *os.Root) error {
+	execdRoot, err := os.OpenRoot(filepath.Join(workdir, "execd-root"))
+	if errors.Is(err, os.ErrNotExist) && spec.Execd == "" {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	defer execdRoot.Close()
 	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
-		source := filepath.Join(execdRoot, name)
-		if info, err := os.Stat(source); err == nil && info.Mode().IsRegular() {
-			payload, err := os.ReadFile(source)
-			if err != nil {
-				return err
+		info, err := execdRoot.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			if spec.Execd != "" && name == execdAssetName {
+				return fmt.Errorf("staged execd directory is missing required %q binary", execdAssetName)
+			} else if spec.Execd != "" {
+				klog.V(2).InfoS("execd file missing from execd image", "file", name, execdAssetName, spec.Execd)
 			}
-			if err := writeTrustedExecdFile(filepath.Join(opt, name), payload); err != nil {
-				return err
-			}
-		} else if spec.Execd != "" {
-			// execd is requested but this file is missing from the image:
-			// warn instead of failing silently.
-			klog.V(2).InfoS("execd file missing from execd image", "file", name, execdAssetName, spec.Execd)
+			continue
+		} else if err != nil {
+			return err
+		} else if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxExecdAssetBytes {
+			return fmt.Errorf("staged execd asset %q must be a non-empty regular file within %d bytes", name, maxExecdAssetBytes)
+		}
+		payload, err := execdRoot.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		if err := writeTrustedExecdFile(root, "opt/opensandbox/"+name, payload, 0o755); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -296,11 +339,15 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 	if err != nil {
 		return nil, err
 	}
-	opt := filepath.Join(mountPoint, "opt", "opensandbox")
-	if err := ensureTrustedAssetsDir(opt); err != nil {
+	root, err := os.OpenRoot(mountPoint)
+	if err != nil {
 		return nil, err
 	}
-	if err := injectExecdAssets(spec, workdir, opt); err != nil {
+	defer root.Close()
+	if err := ensureTrustedAssetsDir(root); err != nil {
+		return nil, err
+	}
+	if err := injectExecdAssets(spec, workdir, root); err != nil {
 		return nil, err
 	}
 	injectStaticBusybox(mountPoint)
@@ -383,30 +430,40 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 // injectStaticBusybox copies the builder image's static busybox into the
 // rootfs; absence only logs, and the init surfaces the gap at the gate.
 func injectStaticBusybox(mountPoint string) {
-	if !injectBusyboxFrom(hostBusyboxCandidates, mountPoint) {
-		klog.V(2).InfoS("no static busybox in the builder image; guest init falls back to image-local ip/ifconfig",
-			"candidates", hostBusyboxCandidates)
-	}
+	_ = injectBusyboxFrom(hostBusyboxCandidates, mountPoint)
 }
 
 // injectBusyboxFrom copies the first readable candidate into the rootfs and
 // reports whether one was injected.
 func injectBusyboxFrom(candidates []string, mountPoint string) bool {
+	injected, err := installBusyboxFrom(candidates, mountPoint)
+	if err != nil {
+		klog.Warningf("failed to inject static busybox into guest rootfs: %v", err)
+	} else if !injected {
+		klog.V(2).InfoS("no static busybox in the builder image; guest init falls back to image-local ip/ifconfig",
+			"candidates", candidates)
+	}
+	return err == nil && injected
+}
+
+func installBusyboxFrom(candidates []string, mountPoint string) (bool, error) {
 	for _, candidate := range candidates {
 		payload, err := os.ReadFile(candidate)
 		if err != nil {
 			continue
 		}
-		target := filepath.Join(mountPoint, guestBusyboxPath)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return false
+		root, err := os.OpenRoot(mountPoint)
+		if err != nil {
+			return false, err
 		}
-		if err := os.WriteFile(target, payload, 0o755); err != nil { //nolint:gosec // executable helper inside the built rootfs image
-			return false
+		defer root.Close()
+		rel := strings.TrimPrefix(guestBusyboxPath, "/")
+		if err = ensureTrustedDirs(root, rel[:strings.LastIndexByte(rel, '/')], false); err == nil {
+			err = writeTrustedExecdFile(root, rel, payload, 0o755)
 		}
-		return true
+		return err == nil, err
 	}
-	return false
+	return false, nil
 }
 
 // entrypointCommand renders the spec entrypoint (default tail -f /dev/null)
