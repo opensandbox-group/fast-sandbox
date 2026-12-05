@@ -2134,12 +2134,12 @@ func TestReconcilePodCreationPreservesStatusAndDrainOrder(t *testing.T) {
 		{name: "surge persists observation before creation", wantPods: 5, wantEvents: []string{"summary", "create"}},
 		{name: "failed surge preserves the observation", failAttempt: 1, wantPods: 4, wantEvents: []string{"summary", "create"}},
 		{
-			name: "scale-up recovers and re-observes before creating", scaleUp: true,
-			wantPods: 6, wantEvents: []string{"summary", "cancel", "create", "create"},
+			name: "scale-up publishes status before independent creates and cancellation", scaleUp: true,
+			wantPods: 6, wantEvents: []string{"summary", "create", "create", "cancel"},
 		},
 		{
-			name: "partial scale-up retains the first creation", scaleUp: true,
-			failAttempt: 2, wantPods: 5, wantEvents: []string{"summary", "cancel", "create", "create"},
+			name: "partial scale-up retains the first creation and still cancels the drain", scaleUp: true,
+			failAttempt: 2, wantPods: 5, wantEvents: []string{"summary", "create", "create", "cancel"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2192,11 +2192,6 @@ func TestReconcilePodCreationPreservesStatusAndDrainOrder(t *testing.T) {
 			}
 
 			result, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
-			if tt.scaleUp {
-				require.NoError(t, err)
-				require.Equal(t, []string{"summary", "cancel"}, events)
-				result, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
-			}
 			if tt.failAttempt > 0 {
 				require.ErrorIs(t, err, createErr)
 				require.Equal(t, ctrl.Result{}, result)
@@ -2208,7 +2203,7 @@ func TestReconcilePodCreationPreservesStatusAndDrainOrder(t *testing.T) {
 			require.Len(t, h.pods(t), tt.wantPods)
 			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
 			require.True(t, apiMeta.IsStatusConditionTrue(h.pool.Status.Conditions, apiv1alpha2.PoolConditionCapacityAvailable))
-			if tt.scaleUp && tt.failAttempt == 0 {
+			if tt.scaleUp {
 				require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, "old-0")))
 			}
 			require.Equal(t, "old-template", h.pool.Status.FastletRevision)

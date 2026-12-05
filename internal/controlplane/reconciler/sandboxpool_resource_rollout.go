@@ -983,13 +983,11 @@ func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolC
 		recoveringReplacement := action.kind == poolCancelDrain && s.isActiveRetirementReplacement(action.pod)
 		handlingEarlyRemoval := early != nil && (action.kind == poolCancelDrain || action.kind == poolAdvanceDrain)
 		if recoveringCurrentTemplate || recoveringReplacement || handlingEarlyRemoval {
-			if count := min(capacityPlan.target-capacityPlan.steady, budget); count > 0 {
-				plan.independentCreate = resourcePoolAction{kind: poolCreate, count: count}
-			}
+			plan.independentCreate = planSteadyFastletCreation(capacityPlan.target-capacityPlan.steady, budget)
 		}
 		return
 	}
-	if action := s.planPoolExpansion(capacityPlan, budget, early); action.kind != poolHold {
+	if action := s.planPoolExpansion(capacityPlan, budget, plan); action.kind != poolHold {
 		plan.action = action
 		return
 	}
@@ -1066,11 +1064,12 @@ func (s resourcePoolSnapshot) planCompletedDrainsWithReservation(capacityPlan re
 	}
 }
 
-func (s resourcePoolSnapshot) planPoolExpansion(capacityPlan resourcePoolCapacity, budget int, early *placement.PoolEarlyRemoval) resourcePoolAction {
+func (s resourcePoolSnapshot) planPoolExpansion(capacityPlan resourcePoolCapacity, budget int, plan *resourcePoolPlan) resourcePoolAction {
 	deficit := capacityPlan.target - capacityPlan.steady
 	if deficit <= 0 {
 		return resourcePoolAction{}
 	}
+	early := plan.earlyRemoval
 	if surge := s.usableSurge(); surge != nil && early == nil {
 		return resourcePoolAction{kind: poolAdoptSurge, pod: surge}
 	}
@@ -1082,9 +1081,16 @@ func (s resourcePoolSnapshot) planPoolExpansion(capacityPlan resourcePoolCapacit
 		useful := capacityPlan.steady < int(s.pool.Spec.Capacity.PoolMin) || resourceDemandFits(s.standard, bin) ||
 			slices.ContainsFunc(s.demand.pendingDemands, func(demand placement.ResourceDemand) bool { return resourceDemandFits(demand, bin) })
 		if usable && useful {
+			// The canceled drain can restore one steady position. The remaining
+			// creates can proceed even if the Fastlet rejects cancellation.
+			plan.independentCreate = planSteadyFastletCreation(deficit-1, budget)
 			return resourcePoolAction{kind: poolCancelDrain, pod: pod}
 		}
 	}
+	return planSteadyFastletCreation(deficit, budget)
+}
+
+func planSteadyFastletCreation(deficit, budget int) resourcePoolAction {
 	if needed := min(deficit, budget); needed > 0 {
 		return resourcePoolAction{kind: poolCreate, count: needed}
 	}
@@ -1363,14 +1369,21 @@ func (r *SandboxPoolReconciler) applyResourcePoolPlan(ctx context.Context, s res
 	if err := r.checkPoolPlan(ctx, s.pool, generation); err != nil {
 		return err
 	}
+	var result error
 	if plan.independentCreate.kind == poolCreate {
-		if err := r.createResourcePoolPods(ctx, s, desired, capacityPlan, plan.independentCreate, generation); err != nil {
-			return err
+		result = r.createResourcePoolPods(ctx, s, desired, capacityPlan, plan.independentCreate, generation)
+		// Canceling a drain can still restore capacity after a partial create.
+		if result != nil && (errors.Is(result, errStalePoolPlan) || plan.action.kind != poolCancelDrain) {
+			return result
+		}
+		if plan.action.kind == poolCancelDrain {
+			if err := r.checkPoolPlan(ctx, s.pool, generation); err != nil {
+				return errors.Join(result, err)
+			}
 		}
 	}
-	var result error
 	if plan.action.kind != poolHold {
-		result = r.applyResourcePoolAction(ctx, s, desired, capacityPlan, plan, generation)
+		result = errors.Join(result, r.applyResourcePoolAction(ctx, s, desired, capacityPlan, plan, generation))
 		if result != nil || (plan.earlyRemoval == nil && (plan.action.kind == poolStartDrain || plan.action.kind == poolAdvanceDrain)) {
 			return result
 		}

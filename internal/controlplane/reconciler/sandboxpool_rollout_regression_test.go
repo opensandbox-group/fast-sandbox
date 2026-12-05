@@ -426,6 +426,67 @@ func TestRolloutRegressionRetryStillAppliesIndependentCreate(t *testing.T) {
 	require.False(t, poolIsSurge(&created))
 }
 
+func TestRolloutRegressionOrdinaryCancelDoesNotStarveExpansion(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 0, 4, false)
+	ctx := t.Context()
+	h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 2, PoolMax: 4}
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	initial := h.pods(t)
+	require.Len(t, initial, 2)
+	for i := range initial {
+		pod := &initial[i]
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.PodIP = fmt.Sprintf("10.0.0.%d", i+1)
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		require.NoError(t, h.client.Status().Update(ctx, pod))
+		seedControllerRegistry(t, h.registry, resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, *h.now))
+	}
+	draining := &initial[0]
+	draining.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+	draining.Annotations[placement.AnnotationDrainID] = "ordinary-attempt"
+	draining.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonScaleDown
+	require.NoError(t, h.client.Update(ctx, draining))
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	h.pool.Spec.Capacity.PoolMin = 4
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	h.drainer.respond = func(*fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+		return &fastletapi.SetDrainingResponse{Draining: true}
+	}
+
+	var created []types.UID
+	for round := range 2 {
+		_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+		require.ErrorContains(t, err, "inconsistent drain state")
+		pods := h.pods(t)
+		require.Equal(t, 4, len(pods), "independent steady capacity must be created even if cancellation fails")
+		var uids []types.UID
+		for _, pod := range pods {
+			require.False(t, poolIsSurge(&pod))
+			uids = append(uids, pod.UID)
+		}
+		if round == 0 {
+			created = uids
+		} else {
+			require.ElementsMatch(t, created, uids)
+		}
+		current := getFastletPod(t, h.client, draining.Name)
+		require.Equal(t, "ordinary-attempt", current.Annotations[placement.AnnotationDrainID])
+		require.Len(t, h.drainer.requests, round+1)
+		require.False(t, h.drainer.requests[round].Draining)
+		require.Equal(t, "ordinary-attempt", h.drainer.requests[round].DrainID)
+	}
+
+	h.drainer.respond = nil
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	current := getFastletPod(t, h.client, draining.Name)
+	require.Equal(t, draining.UID, current.UID)
+	require.False(t, placement.PodDrainRequested(current))
+	require.Len(t, h.pods(t), 4)
+}
+
 func TestRolloutRegressionRollbackCancelDoesNotStarveExpansion(t *testing.T) {
 	h := newPlannedUpgradeHarness(t, 0, 2, false)
 	ctx := t.Context()
