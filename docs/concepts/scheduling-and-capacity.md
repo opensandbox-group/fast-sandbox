@@ -159,11 +159,11 @@ Fastlet heartbeats report an image inventory and cache revision. Normalized imag
 
 Inventory is a placement hint. It does not prove that a specific Create avoided pull or unpack work, so per-request cache metrics remain `unknown` unless the RuntimeDriver reports a trustworthy result.
 
-`warmImages` are pulled asynchronously and protected from ordinary cache garbage collection. New Fastlets become Ready before every warm image is present; scheduling naturally improves as cache state arrives.
+`warmImages` are prepared asynchronously. Firecracker OCI template metadata can be evicted by the node's metadata LRU. Fastlets can become Ready before prewarming finishes, and the scheduler uses cache state as it arrives.
 
 Protected cache classes include:
 
-- Pool warm images;
+- Pool warm images pulled into the runtime image cache;
 - Infra Component artifacts;
 - active runtime content;
 - recently hot images.

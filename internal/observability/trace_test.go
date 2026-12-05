@@ -3,6 +3,7 @@ package observability
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 
@@ -138,4 +139,61 @@ func TestWithoutTracingPropagatesUnsampledTraceparentAcrossHTTP(t *testing.T) {
 
 	require.False(t, serverSpan.SpanContext().IsSampled())
 	require.Empty(t, spans.Ended(), "unsampled traceparent must suppress downstream spans under ParentBased sampling")
+}
+
+func TestTraceFromContextFollowsSamplingDecision(t *testing.T) {
+	observabilitytest.Install(t)
+	recordedCtx, recorded := Start(context.Background(), "caller")
+	require.Equal(t, fmt.Sprintf("00-%s-%s-01", recorded.SpanContext().TraceID(), recorded.SpanContext().SpanID()), TraceFromContext(recordedCtx).Parent)
+	recorded.End()
+	require.Regexp(t, `^00-[0-9a-f]{32}-[0-9a-f]{16}-00$`, TraceFromContext(WithoutTracing(context.Background())).Parent, "a suppressed caller must not opt a later trigger into sampling")
+}
+
+func TestContinueTraceResumesPersistedTraceUnderSuppression(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	// The request arrived with vendor state. A direct Fast-Path hop carries
+	// both W3C fields downstream, and so must a persisted trigger.
+	incoming := httptest.NewRequest("POST", "http://fastpath/fastpath.v2.FastPathService/CreateSandboxSnapshot", nil)
+	incoming.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	incoming.Header.Set("Tracestate", "vendor=abc")
+	requestCtx, request := Start(ExtractHTTP(incoming.Context(), incoming.Header), "grpc.server CreateSandboxSnapshot")
+	persisted := TraceFromContext(requestCtx)
+	request.End()
+	require.Equal(t, "vendor=abc", persisted.State)
+
+	// A Controller reconcile runs under WithoutTracing; the trigger must still
+	// continue the request that created the intent, with its state and identity.
+	reconcile := WithIdentity(WithoutTracing(context.Background()), Identity{SandboxUID: "uid-a"})
+	triggerCtx, trigger := Start(ContinueTrace(reconcile, persisted), "fastlet.client snapshots/create")
+	outbound := httptest.NewRequest("POST", "http://fastlet/api/v2/fastlet/snapshots/create", nil)
+	InjectHTTP(triggerCtx, outbound.Header)
+	trigger.End()
+	recorded := spans.Named("fastlet.client snapshots/create")
+	require.Len(t, recorded, 1)
+	require.Equal(t, request.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
+	require.Equal(t, request.SpanContext().SpanID(), recorded[0].Parent().SpanID())
+	require.Equal(t, "vendor=abc", recorded[0].SpanContext().TraceState().String(), "the continued subtree keeps the vendor state")
+	require.Equal(t, Identity{SandboxUID: "uid-a"}, IdentityFromContext(triggerCtx))
+	require.Regexp(t, `^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`, outbound.Header.Get("Traceparent"), "downstream calls from the trigger are sampled again")
+	require.Equal(t, "vendor=abc", outbound.Header.Get("Tracestate"))
+}
+
+func TestContinueTraceKeepsSuppressionWithoutSampledParent(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	unsampled := TraceFromContext(WithoutTracing(context.Background()))
+	for name, parent := range map[string]TraceContext{
+		"missing": {}, "malformed": {Parent: "not-a-traceparent"}, "unsampled": unsampled,
+	} {
+		t.Run(name, func(t *testing.T) {
+			reconcile := WithIdentity(WithoutTracing(context.Background()), Identity{SandboxUID: "uid-a"})
+			ctx, span := Start(ContinueTrace(reconcile, parent), "fastlet.client snapshots/create")
+			span.End()
+			require.Empty(t, spans.Ended())
+			require.Equal(t, Identity{SandboxUID: "uid-a"}, IdentityFromContext(ctx), "identity still flows")
+		})
+	}
+	plain, span := Start(ContinueTrace(context.Background(), TraceContext{}), "plain")
+	span.End()
+	require.Len(t, spans.Named("plain"), 1, "a context that was never suppressed is returned unchanged")
+	require.False(t, oteltrace.SpanContextFromContext(plain).IsRemote())
 }

@@ -81,9 +81,12 @@ type ContainerdConfig struct {
 // set; nothing is pre-warmed.
 type FirecrackerConfig struct {
 	// VMMDir enables manifest-driven selection from a managed installation.
-	VMMDir             string `json:"vmmDir,omitempty"`
-	BinaryPath         string `json:"binaryPath"`
-	JailerPath         string `json:"jailerPath,omitempty"`
+	VMMDir     string `json:"vmmDir,omitempty"`
+	BinaryPath string `json:"binaryPath"`
+	JailerPath string `json:"jailerPath,omitempty"`
+	// KernelPath is the shared guest-kernel path coordinated across
+	// firecracker-runtime, sandboxtemplate-builder, and fastlet (a multi-version
+	// kernel directory is recommended; a single kernel file remains supported).
 	KernelPath         string `json:"kernelPath"`
 	RootfsPath         string `json:"rootfsPath"`
 	StateRoot          string `json:"stateRoot"`

@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/fastlet/resourceadmission"
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/testutil"
@@ -307,6 +308,111 @@ func TestTopKPropagatesFreshNodeMemoryPressureAcrossFastlets(t *testing.T) {
 	selected := registry.TopK(resourceAwareCandidate("alpine:latest"), 10)
 	require.Len(t, selected, 1)
 	require.Equal(t, FastletID("other-node-open"), selected[0].ID)
+}
+
+type admissionSample resourceadmission.Sample
+
+func (s *admissionSample) Read() (resourceadmission.Sample, error) {
+	return resourceadmission.Sample(*s), nil
+}
+
+type heartbeatAdmissionSetter struct {
+	status *fastletapi.ResourceAdmissionStatus
+}
+
+func (s heartbeatAdmissionSetter) SetResourceAdmissionState(state fastletapi.AdmissionState, reason fastletapi.AdmissionReason) error {
+	s.status.State = state
+	s.status.Reason = reason
+	s.status.Revision++
+	return nil
+}
+
+func TestTopKRecoversAcrossPoolsWhenHostMemoryPressureClears(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		localPressure bool
+	}{
+		{name: "both pools recover"},
+		{name: "only the pool with local pressure stays blocked", localPressure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := NewInMemoryRegistry()
+			config := resourceadmission.DefaultConfig()
+			now := registryNow
+			fastlets := []FastletInfo{
+				resourceAwareFastlet("fastlet-a", 0, fastletapi.AdmissionStateUnknown, 1),
+				resourceAwareFastlet("fastlet-b", 0, fastletapi.AdmissionStateUnknown, 1),
+			}
+			fastlets[1].PoolName = "pool-b"
+			var samples [2]admissionSample
+			var observers [2]*resourceadmission.Observer
+			for i, info := range fastlets {
+				samples[i] = admissionSample{MemoryLimitBytes: 100, HostMemoryObserved: true}
+				observer, err := resourceadmission.NewObserver(&samples[i], heartbeatAdmissionSetter{info.Admission.Resources}, config)
+				require.NoError(t, err)
+				observers[i] = observer
+			}
+
+			heartbeat := func(i int, usage uint64, hostAvailable float64) {
+				samples[i].MemoryCurrentBytes = usage
+				samples[i].HostAvailableRatio = hostAvailable
+				observers[i].ObserveOnce()
+				fastlets[i].LastHeartbeat = now
+				seedFastlet(t, registry, fastlets[i])
+			}
+			observe := func(usageA uint64, hostAvailable float64) {
+				now = now.Add(time.Second)
+				heartbeat(0, usageA, hostAvailable)
+				heartbeat(1, 50, hostAvailable)
+			}
+			assertCandidates := func(wantA, wantB int) {
+				t.Helper()
+				for i, want := range []int{wantA, wantB} {
+					info := fastlets[i]
+					request := resourceAwareCandidate("alpine:latest")
+					request.PoolName = info.PoolName
+					request.Now = now
+					selected := registry.TopK(request, 1)
+					require.Len(t, selected, want, "candidates for %s", info.PoolName)
+					if want > 0 {
+						require.Equal(t, info.ID, selected[0].ID)
+					}
+				}
+			}
+
+			observe(50, 0.30)
+			assertCandidates(1, 1)
+			now = now.Add(time.Second)
+			heartbeat(0, 85, 0.04)
+			assertCandidates(0, 0)
+			heartbeat(1, 50, 0.04)
+
+			if tc.localPressure {
+				for range 3 {
+					observe(92, 0.04)
+					assertCandidates(0, 0)
+				}
+			}
+
+			for range 4 {
+				observe(85, 0.30)
+				assertCandidates(0, 0)
+			}
+			observe(85, 0.30)
+			if tc.localPressure {
+				assertCandidates(0, 1)
+				stored, ok := registry.GetFastletByID(fastlets[0].ID)
+				require.True(t, ok)
+				require.Equal(t, fastletapi.AdmissionReasonFastletMemoryHighWatermark, stored.Admission.Resources.Reason)
+				for range 4 {
+					observe(80, 0.30)
+					assertCandidates(0, 1)
+				}
+				observe(80, 0.30)
+			}
+			assertCandidates(1, 1)
+		})
+	}
 }
 
 func TestStablePerturbationIsDeterministic(t *testing.T) {

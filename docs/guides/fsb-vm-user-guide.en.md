@@ -461,7 +461,9 @@ Do not reuse a `sandbox_id` that still exists locally.
 
 Snapfiles devices and mounts are shared by default for identical resolved layers and credential scope within the same `--state-dir` and mount namespace. Writable rootfs devices and uppers remain private. Each Sandbox keeps a durable snapfiles lease until deletion.
 
-If a cached snapfiles device disappears, for example after an `overlaybd-ublkd` restart, the next create rebuilds it from the template after safely unmounting and cleaning up the stale attachment. Recovery is allowed only when no other Sandbox holds a lease; otherwise creation fails without replacing the shared device. Delete the affected Sandboxes before retrying rather than manually removing the shared cache.
+If a cached snapfiles device disappears, for example after an `overlaybd-ublkd` restart, the next create rebuilds it from the template. An idle entry is safely unmounted and cleaned up before reuse. If other Sandboxes still hold leases, fsb-vm retires that entry and attaches a fresh generation with its own config and mount path. Existing leases, aliases, mounts, and backing files remain owned by the retired generation until their Sandboxes are deleted; new creates share the replacement. This restores new-create availability but does not recover the existing VMs or their lost devices. Unreadable lease state still prevents recovery and cleanup. Do not manually remove shared cache directories.
+
+Generation entries use `.snapfiles/<key>-<generation>` alongside the original `.snapfiles/<key>` layout, and both layouts use the original key lock. Use matching fsb-vm versions for creates, deletes, and Janitor cleanup within a state root. Before downgrading to a version without generation support, drain the affected Sandboxes and run `cleanup-snapfiles` with the newer binary.
 
 ## 8. Inspect VMs
 

@@ -20,15 +20,14 @@ import (
 	"fast-sandbox/internal/firecrackerconfig"
 )
 
-// TestWriteImageEnv: the pull stage persists the image's OCI Config.Env.
-func TestWriteImageEnv(t *testing.T) {
+func TestWriteImageConfig(t *testing.T) {
 	image, err := mutate.Config(empty.Image, v1.Config{Env: []string{"PATH=/usr/bin", "JAVA_HOME=/opt/java"}})
 	if err != nil {
 		t.Fatalf("mutate config: %v", err)
 	}
 	workdir := t.TempDir()
-	if err := writeImageEnv(image, workdir); err != nil {
-		t.Fatalf("writeImageEnv: %v", err)
+	if err := writeImageConfig(image, workdir); err != nil {
+		t.Fatalf("writeImageConfig: %v", err)
 	}
 	payload, err := os.ReadFile(filepath.Join(workdir, imageEnvFileName))
 	if err != nil {

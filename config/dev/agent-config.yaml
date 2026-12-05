@@ -65,9 +65,9 @@ data:
     nodeReadiness:
       # The host-check / firecracker-asset-install / node-label loop.
       # Requires FAST_SANDBOX_NODE_NAME (injected by the DaemonSet).
-      # The asset install prefers the release bundled in the agent image;
-      # this pin routes to downloads when set away from it. No guest
-      # kernel is installed (snapshots bake their own).
+      # The asset install prefers the release and guest kernels bundled in the
+      # agent image (installed under assetsDir and assetsDir/kernels); this
+      # pin routes VMM binaries to downloads when set away from it.
       enabled: true
       assetsDir: /opt/fast-sandbox/firecracker
       fcVersion: v1.16.1

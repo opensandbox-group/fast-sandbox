@@ -873,7 +873,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 			return fmt.Errorf("create Firecracker snapshot: %w", err)
 		}
 		if ociRoot {
-			if upperErr := captureOCIUpper(d.ociRoot(), plan.sandboxID, plan.staging); upperErr != nil {
+			if upperErr := captureOCIUpper(context.WithoutCancel(ctx), d.ociRoot(), plan.sandboxID, plan.staging, d.upperCopyPolicy()); upperErr != nil {
 				return fmt.Errorf("freeze OverlayBD private upper: %w", upperErr)
 			}
 		}

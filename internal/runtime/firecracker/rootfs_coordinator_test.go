@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -179,7 +180,7 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 			require.NoError(t, err)
 			tx.Progress = journal
 			if strings.HasPrefix(scenario, "partial-upper") {
-				tx.Cut = func() error { return errors.New("index copy failed") }
+				tx.Cut = func(context.Context) error { return errors.New("index copy failed") }
 				require.ErrorContains(t, tx.run(t.Context()), "index copy failed")
 			} else {
 				require.NoError(t, tx.run(t.Context()))

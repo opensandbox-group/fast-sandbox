@@ -187,7 +187,17 @@ func (r *SandboxSnapshotReconciler) resolveTarget(ctx context.Context, snapshot 
 }
 
 func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
-	observed, err := r.Orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
+	// This reconcile races the Fast-Path trigger for the same intent, and the
+	// Fastlet spawns the snapshot worker for whoever arrives first. Without
+	// the persisted request trace the whole worker subtree would run under
+	// the reconciler's unsampled context and never be exported. Only the
+	// Fastlet call continues that trace: status writes and error handling
+	// below stay on the suppressed reconcile context.
+	triggerCtx := observability.ContinueTrace(ctx, observability.TraceContext{
+		Parent: snapshot.Annotations[assignment.AnnotationTraceParent],
+		State:  snapshot.Annotations[assignment.AnnotationTraceState],
+	})
+	observed, err := r.Orchestrator.CreateSnapshot(triggerCtx, snapshot, sandbox)
 	if err != nil {
 		return r.handleSnapshotCallError(ctx, snapshot, sandbox, err)
 	}

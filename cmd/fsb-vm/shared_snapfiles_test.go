@@ -160,34 +160,62 @@ func TestSharedSnapfilesDeleteKeepsOtherLeaseAndRetainsFailedRelease(t *testing.
 	require.Equal(t, []int{4}, releaser.deleted)
 }
 
-func TestSharedSnapfilesMissingDeviceFailsClosed(t *testing.T) {
+func TestSharedSnapfilesMissingDeviceWithLeases(t *testing.T) {
 	for _, lease := range []string{"state", "alias", "unreadable-state"} {
 		t.Run(lease, func(t *testing.T) {
-			client, adds, _ := sharedSnapfilesFixture(t)
+			client, adds, deletes := sharedSnapfilesFixture(t)
+			ctx := context.Background()
 			image := resolvedImage{RepoBlobURL: "https://r.example/v2/team/t/blobs"}
-			state := &sandboxState{SandboxID: "first", SnapfilesRef: "r.example/team/t:v1"}
-			home := global.sandboxHome(state.SandboxID)
-			require.NoError(t, os.MkdirAll(home, 0750))
-			require.NoError(t, acquireSharedSnapfiles(context.Background(), client, home, state, image, dockerConfig{}))
-			cached, err := readSharedSnapfiles(filepath.Dir(state.MountPoint))
+			first := &sandboxState{SandboxID: "first", SnapfilesRef: "r.example/team/t:v1"}
+			layout := newSandboxLayout(first.SandboxID)
+			require.NoError(t, claimSandbox(layout, first.SandboxID))
+			require.NoError(t, acquireSharedSnapfiles(ctx, client, layout.home, first, image, dockerConfig{}))
+			cached, err := readSharedSnapfiles(filepath.Dir(first.MountPoint))
 			require.NoError(t, err)
 			config, err := os.ReadFile(cached.Device.Config)
 			require.NoError(t, err)
 			switch lease {
 			case "alias":
-				require.NoError(t, os.Remove(statePath(home)))
+				require.NoError(t, os.Remove(statePath(layout.home)))
 			case "unreadable-state":
-				require.NoError(t, os.WriteFile(statePath(home), []byte("invalid"), 0600))
+				require.NoError(t, os.WriteFile(statePath(layout.home), []byte("invalid"), 0600))
 			}
-			require.NoError(t, client.Del(context.Background(), 1))
-			second := &sandboxState{SandboxID: "second", SnapfilesRef: state.SnapfilesRef}
-			require.NoError(t, os.MkdirAll(global.sandboxHome(second.SandboxID), 0750))
-			require.Error(t, acquireSharedSnapfiles(context.Background(), client, global.sandboxHome(second.SandboxID), second, image, dockerConfig{}))
-			require.Equal(t, 1, *adds, "must not silently replace a device held by another VM")
-			require.True(t, isMounted(state.MountPoint))
+			require.NoError(t, client.Del(ctx, cached.Device.DevID))
+			second := &sandboxState{SandboxID: "second", SnapfilesRef: first.SnapfilesRef}
+			secondLayout := newSandboxLayout(second.SandboxID)
+			require.NoError(t, claimSandbox(secondLayout, second.SandboxID))
+			err = acquireSharedSnapfiles(ctx, client, secondLayout.home, second, image, dockerConfig{})
+			if lease == "unreadable-state" {
+				require.Error(t, err)
+				require.Equal(t, 1, *adds)
+			} else {
+				require.NoError(t, err, "a stale lease must not block new admissions")
+				require.Equal(t, 2, *adds)
+				require.NotEqual(t, first.SharedSnapfiles, second.SharedSnapfiles)
+				require.NotEqual(t, first.MountPoint, second.MountPoint)
+				alias, aliasErr := sharedSnapfilesAlias(secondLayout.home)
+				require.NoError(t, aliasErr)
+				require.Equal(t, second.SharedSnapfiles, alias)
+			}
+			require.True(t, isMounted(first.MountPoint))
 			after, err := os.ReadFile(cached.Device.Config)
 			require.NoError(t, err)
-			require.Equal(t, config, after, "must not fence a config with other Sandbox leases")
+			require.Equal(t, config, after, "rotation must not fence a config with live leases")
+			require.Equal(t, 1, *deletes, "rotation must not release old devices")
+			if lease == "unreadable-state" {
+				return
+			}
+			require.NoError(t, pruneSharedSnapfiles(ctx, client, false))
+			require.True(t, isMounted(first.MountPoint))
+			if lease == "alias" {
+				first = &sandboxState{SandboxID: first.SandboxID, MountPoint: first.MountPoint}
+			}
+			require.NoError(t, releaseSandbox(ctx, client, layout, first))
+			require.NoError(t, releaseSandbox(ctx, client, secondLayout, second))
+			require.NoError(t, pruneSharedSnapfiles(ctx, client, true))
+			require.NoDirExists(t, filepath.Dir(first.MountPoint))
+			require.NoDirExists(t, filepath.Dir(second.MountPoint))
+			require.Equal(t, 2, *deletes)
 		})
 	}
 }

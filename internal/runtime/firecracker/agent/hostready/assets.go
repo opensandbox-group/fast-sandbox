@@ -19,9 +19,9 @@ import (
 )
 
 // Firecracker asset pins: the release the runtime plan points at
-// (config/runtime-environments.yaml binaryPath). No guest kernel: it is
-// a build-time asset baked into the snapshots, and restore never boots
-// one (#84).
+// (config/runtime-environments.yaml binaryPath). Bundled guest kernels are
+// also distributed under {Dir}/kernels so builder pods and fastlets share
+// one canonical kernel set.
 const (
 	// DefaultFCVersion is the pinned Firecracker release.
 	DefaultFCVersion = "v1.16.1"
@@ -103,6 +103,9 @@ func assetArch() (string, error) {
 func (c AssetConfig) Ensure(ctx context.Context) error {
 	dir := c.dir()
 	if err := c.installVersionedBundle(ctx); err != nil {
+		return err
+	}
+	if err := c.installKernelBundle(ctx); err != nil {
 		return err
 	}
 	if err := c.verify(); err == nil {

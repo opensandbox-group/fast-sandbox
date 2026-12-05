@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 
 	"fast-sandbox/internal/guestcontrol"
 	"fast-sandbox/internal/observability"
@@ -71,7 +72,7 @@ func (f *captureFixture) transaction() rootfsCapture {
 				f.cancel()
 			}
 			return f.step("flush")
-		}, Cut: func() error { return f.step("cut") },
+		}, Cut: func(context.Context) error { return f.step("cut") },
 	}
 }
 
@@ -206,7 +207,13 @@ func TestRootfsCaptureCanceledCutWaitsBeforeRecovery(t *testing.T) {
 	f := &captureFixture{}
 	tx := f.transaction()
 	entered, finish := make(chan struct{}), make(chan struct{})
-	tx.Cut = func() error { close(entered); <-finish; return f.step("cut") }
+	var cutCtxErr error
+	tx.Cut = func(cutCtx context.Context) error {
+		close(entered)
+		<-finish
+		cutCtxErr = cutCtx.Err()
+		return f.step("cut")
+	}
 	done := make(chan error, 1)
 	go func() { done <- tx.run(ctx) }()
 	<-entered
@@ -220,6 +227,7 @@ func TestRootfsCaptureCanceledCutWaitsBeforeRecovery(t *testing.T) {
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
 	require.True(t, f.recovered)
+	require.NoError(t, cutCtxErr, "the cut context carries the stage span only; a canceled request must not reach the protected window")
 }
 
 func TestRootfsCaptureFreezeDeadlineRejectsLateAcquisition(t *testing.T) {
@@ -233,7 +241,7 @@ func TestRootfsCaptureFreezeDeadlineRejectsLateAcquisition(t *testing.T) {
 func TestRootfsCapturePanicRecoversSourceButRetainsFence(t *testing.T) {
 	f := &captureFixture{}
 	tx := f.transaction()
-	tx.Cut = func() error { f.step("cut"); panic("unexpected copy failure") }
+	tx.Cut = func(context.Context) error { f.step("cut"); panic("unexpected copy failure") }
 	require.PanicsWithValue(t, "unexpected copy failure", func() { _ = tx.run(t.Context()) })
 	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "quarantine"}, f.calls)
 }
@@ -276,22 +284,65 @@ func TestRootfsCaptureRecordsTransactionSpans(t *testing.T) {
 	caller.End()
 	require.NoError(t, err)
 
+	// Every step between freeze and thaw is its own stage, so a long freeze
+	// window attributes its stall to the device fsync or to the upper copy.
 	traceID := caller.SpanContext().TraceID()
-	for _, name := range []string{
-		"fastlet.firecracker.snapshot.guest_freeze",
-		"fastlet.firecracker.snapshot.guest_thaw",
-	} {
+	var previousEnd time.Time
+	for _, stage := range []string{"guest_freeze", "vm_pause", "flush", "cut", "vm_resume", "guest_thaw"} {
+		name := "fastlet.firecracker.snapshot." + stage
 		recorded := spans.Named(name)
 		require.Len(t, recorded, 1, "expected one %s span", name)
 		require.Equal(t, traceID, recorded[0].SpanContext().TraceID())
-		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID())
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID(), "%s must nest directly under capture", stage)
+		if !previousEnd.IsZero() {
+			require.False(t, recorded[0].StartTime().Before(previousEnd), "%s must not open before the previous stage closed", stage)
+		}
+		previousEnd = recorded[0].EndTime()
 	}
-	for _, removed := range []string{
-		"fastlet.firecracker.snapshot.verify_lease",
-		"fastlet.firecracker.snapshot.flush",
-		"fastlet.firecracker.snapshot.cut",
-		"fastlet.firecracker.snapshot.recover",
-	} {
+	for _, removed := range []string{"fastlet.firecracker.snapshot.verify_lease", "fastlet.firecracker.snapshot.recover"} {
 		require.Empty(t, spans.Named(removed), "%s micro-step should not emit a span", removed)
 	}
+}
+
+func TestRootfsCaptureRecordsFailedStageOnItsOwnSpan(t *testing.T) {
+	for _, tc := range []struct{ step, span string }{{"pause", "vm_pause"}, {"flush", "flush"}, {"cut", "cut"}, {"resume", "vm_resume"}} {
+		t.Run(tc.step, func(t *testing.T) {
+			spans := observabilitytest.Install(t)
+			f := &captureFixture{fail: tc.step}
+			require.ErrorContains(t, f.transaction().run(t.Context()), tc.step)
+			failed := spans.Named("fastlet.firecracker.snapshot." + tc.span)
+			require.Len(t, failed, 1)
+			require.Equal(t, codes.Error, failed[0].Status().Code)
+			for _, sibling := range []string{"guest_freeze", "vm_pause", "flush", "cut", "vm_resume", "guest_thaw"} {
+				if sibling == tc.span {
+					continue
+				}
+				for _, span := range spans.Named("fastlet.firecracker.snapshot." + sibling) {
+					require.Equal(t, codes.Unset, span.Status().Code, "%s must not inherit the %s failure", sibling, tc.span)
+				}
+			}
+		})
+	}
+}
+
+type slowFreezingProgress struct {
+	delay time.Duration
+}
+
+func (s slowFreezingProgress) Record(phase capturePhase) error {
+	if phase == captureFreezing {
+		time.Sleep(s.delay)
+	}
+	return nil
+}
+
+func (s slowFreezingProgress) Quarantine(error) error { return nil }
+
+func TestRootfsCaptureFreezingJournalPersistDoesNotConsumeGuestFreezeLease(t *testing.T) {
+	f := &captureFixture{}
+	tx := f.transaction()
+	tx.Progress = slowFreezingProgress{delay: 45 * time.Millisecond}
+	tx.Request.LeaseMillis = 30
+	require.NoError(t, tx.run(t.Context()))
+	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
 }

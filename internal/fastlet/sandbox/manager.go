@@ -249,8 +249,12 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 	var group sync.WaitGroup
 	var mu sync.Mutex
 	var result error
-	for _, image := range m.warmImages {
-
+	for _, state := range m.WarmImageStates() {
+		// Keep completed prewarms out of later passes to avoid resolving their tags again.
+		if state.State == "Cached" {
+			continue
+		}
+		image := state.Image
 		group.Add(1)
 		go func() {
 			defer group.Done()

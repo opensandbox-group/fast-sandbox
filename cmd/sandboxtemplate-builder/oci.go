@@ -31,9 +31,11 @@ var linuxAMD64 = v1.Platform{OS: "linux", Architecture: "amd64"}
 // Config.Env, written by the pull stage and merged by the convert stage.
 const imageEnvFileName = "image-config.env"
 
-// writeImageEnv persists the source image's OCI Config.Env for the convert
-// stage. An image without config envs produces an empty file.
-func writeImageEnv(image v1.Image, workdir string) error {
+const imageWorkingDirFileName = "image-config.workdir"
+
+// writeImageConfig persists the source image's environment and working directory
+// for both native conversion and OCI runtime injection.
+func writeImageConfig(image v1.Image, workdir string) error {
 	config, err := image.ConfigFile()
 	if err != nil {
 		return fmt.Errorf("read image config: %w", err)
@@ -41,6 +43,10 @@ func writeImageEnv(image v1.Image, workdir string) error {
 	if err := os.WriteFile(filepath.Join(workdir, imageEnvFileName),
 		[]byte(strings.Join(config.Config.Env, "\n")+"\n"), 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", imageEnvFileName, err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, imageWorkingDirFileName),
+		[]byte(config.Config.WorkingDir), 0o600); err != nil {
+		return fmt.Errorf("write %s: %w", imageWorkingDirFileName, err)
 	}
 	return nil
 }
@@ -78,7 +84,7 @@ func pullOCILayout(ctx context.Context, spec apiv1alpha2.SandboxTemplateSpec, wo
 	if err := writeOCILayout(image, workdir); err != nil {
 		return "", err
 	}
-	if err := writeImageEnv(image, workdir); err != nil {
+	if err := writeImageConfig(image, workdir); err != nil {
 		return "", err
 	}
 	if spec.Execd != "" {
@@ -97,7 +103,7 @@ func pullOCILayoutFromTar(ctx context.Context, spec apiv1alpha2.SandboxTemplateS
 	if err := writeOCILayout(image, workdir); err != nil {
 		return "", err
 	}
-	if err := writeImageEnv(image, workdir); err != nil {
+	if err := writeImageConfig(image, workdir); err != nil {
 		return "", err
 	}
 	if spec.Execd != "" {

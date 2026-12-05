@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -23,7 +24,7 @@ func TestCaptureJournalPersistsBeforeEffects(t *testing.T) {
 		require.Equal(t, captureFlushing, recovered.record.Phase)
 		return nil
 	}
-	tx.Cut = func() error {
+	tx.Cut = func(context.Context) error {
 		recovered, e := loadCaptureJournal(dir)
 		require.NoError(t, e)
 		require.Equal(t, captureCutting, recovered.record.Phase)
