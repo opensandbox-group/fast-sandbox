@@ -984,6 +984,18 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		}
 	}
 
+	trackDirtyPages := !isOCI && !restoreMetadata.IsRootfsOnly() && os.Getenv("FAST_SANDBOX_NATIVE_MEMORY_DIFF") == "1"
+	if trackDirtyPages {
+		var pinErr error
+		memoryPath, pinErr = pinRestoreMemory(directory, jailRoot, memoryPath)
+		if pinErr != nil {
+			// With no baseline the first capture is a Full and can seed the
+			// next Diff on the instance filesystem, even after EXDEV.
+			_, statErr := os.Lstat(filepath.Join(directory, memoryDiffBaseName))
+			trackDirtyPages = errors.Is(statErr, os.ErrNotExist)
+			klog.Warningf("cannot pin initial memory diff base for %s: %v", identity.SandboxUID, pinErr)
+		}
+	}
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
 	configureStarted := time.Now()
@@ -995,7 +1007,13 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	if restoreMetadata.IsRootfsOnly() {
 		err = configureRootfsVM(loadCtx, client, slot, restoreMetadata, rootfsKernel, rootfsDriveName, jailRoot != "")
 	} else {
-		err = configureRestoreVM(loadCtx, client, slot, vmstatePath, memoryPath, jailRoot != "")
+		state.TrackDirtyPages, err = configureRestoreVM(loadCtx, client, slot, vmstatePath, memoryPath, jailRoot != "", trackDirtyPages)
+		if state.TrackDirtyPages {
+			state.SnapshotMemoryMiB = restoreMetadata.Machine.MemoryMiB
+		}
+		if trackDirtyPages && !state.TrackDirtyPages {
+			_ = os.Remove(filepath.Join(directory, memoryDiffBaseName))
+		}
 	}
 	finishLoad(err)
 	if err != nil {

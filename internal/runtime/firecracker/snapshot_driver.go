@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -181,12 +182,6 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		return nil, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
 	}
 
-	// Capacity gate BEFORE any pause: a dump that cannot land wastes the
-	// business interruption. Reclaim unused image and checkpoint caches first.
-	if err := d.ensureDumpCapacity(ctx, plan); err != nil {
-		return nil, err
-	}
-
 	dumpCtx, finishDump := startStage(ctx, "snapshot.dump")
 	dumpErr := d.dumpRunningSandbox(dumpCtx, &plan)
 	finishDump(dumpErr)
@@ -194,6 +189,10 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		_ = os.RemoveAll(plan.staging)
 		return nil, dumpErr
 	}
+	klog.InfoS("firecracker sandbox dumped",
+		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID,
+		"pauseWindow", plan.pauseWindow.String(), "spillMove", plan.spillMove.String(),
+		"spilled", plan.spilled, "snapshotType", plan.snapshotType, "memoryMerge", plan.memoryMerge.String())
 
 	// Both snapshot kinds carry the egress-owned state files (vault,
 	// recorded policy) — the snapshot must be a COMPLETE capture:
@@ -603,6 +602,38 @@ func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) error {
 	}
 }
 
+func snapshotMemoryQuantity(state *SandboxState, dir string) string {
+	if state.SnapshotMemoryMiB > 0 {
+		return fmt.Sprintf("%dMi", state.SnapshotMemoryMiB)
+	}
+	if state.Config.Limits.Memory == "" && state.TrackDirtyPages {
+		// Older tracked instances can recover the logical size from their baseline.
+		if info, err := os.Stat(filepath.Join(dir, memoryDiffBaseName)); err == nil && info.Size() > 0 {
+			return strconv.FormatInt(info.Size(), 10)
+		}
+	}
+	return state.Config.Limits.Memory
+}
+
+func (d *Driver) captureMemoryQuantity(ctx context.Context, state *SandboxState, dir string) (string, error) {
+	memoryQuantity := snapshotMemoryQuantity(state, dir)
+	if state.TrackDirtyPages && memoryQuantity == "" {
+		// Older tracked instances may lack both the persisted size and a
+		// baseline after a failed capture. Ask the running VM before pause.
+		client := d.newClient(state.APIAddress)
+		machine, err := client.DescribeMachine(ctx)
+		client.Close()
+		if err != nil {
+			return "", fmt.Errorf("read tracked sandbox memory size: %w", err)
+		}
+		if machine.MemSizeMiB <= 0 {
+			return "", errors.New("tracked sandbox reported no memory size")
+		}
+		memoryQuantity = fmt.Sprintf("%dMi", machine.MemSizeMiB)
+	}
+	return memoryQuantity, nil
+}
+
 // dumpFootprintBytes computes the full artifact set size: the instance
 // rootfs logical size plus the guest memory with margin.
 func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
@@ -610,10 +641,14 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if state.Config.Limits.Memory == "" {
+	memoryQuantity := plan.memoryQuantity
+	if memoryQuantity == "" {
+		memoryQuantity = snapshotMemoryQuantity(state, plan.sandboxDir)
+	}
+	if memoryQuantity == "" {
 		return 0, fmt.Errorf("sandbox spec carries no memory size")
 	}
-	mib, err := parseMemMiB(state.Config.Limits.Memory)
+	mib, err := parseMemMiB(memoryQuantity)
 	if err != nil {
 		return 0, err
 	}
@@ -640,7 +675,17 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 		return 3*(upperBytes+(int64(mib)<<20)) + (512 << 20), nil
 	}
 	// vmstate is small; the margin covers filesystem overhead.
-	return rootBytes + int64(mib)<<20 + (64 << 20) + int64(mib)<<20/8, nil
+	memoryBytes := int64(mib) << 20
+	need := rootBytes + memoryBytes + (64 << 20) + memoryBytes/8
+	if plan.snapshotType == diffSnapshotType {
+		// A dense local Diff coexists with its merged output.
+		var staging, spill syscall.Stat_t
+		if !plan.spilled || syscall.Stat(plan.stateRoot, &staging) != nil ||
+			syscall.Stat(plan.spillRoot, &spill) != nil || staging.Dev == spill.Dev {
+			need += memoryBytes
+		}
+	}
+	return need, nil
 }
 
 // stagingFree reports the free bytes of the filesystem holding the
@@ -657,24 +702,43 @@ func stagingFree(stateRoot string) int64 {
 // reports whether the dump landed on the fast spill area; pauseWindow
 // covers pause→resume (the business-visible interruption).
 type dumpPlan struct {
-	identity      *fastletapi.SandboxIdentity
-	stateRoot     string
-	binaryName    string
-	sandboxID     string
-	snapshotID    string
-	sandboxDir    string
-	staging       string
-	jailed        bool
-	bootTimeout   int32
-	spillRoot     string
-	spilled       bool
-	pauseWindow   time.Duration
-	verifiedFiles map[string]agentpull.VerifiedFile
+	identity       *fastletapi.SandboxIdentity
+	stateRoot      string
+	binaryName     string
+	sandboxID      string
+	snapshotID     string
+	sandboxDir     string
+	staging        string
+	jailed         bool
+	bootTimeout    int32
+	spillRoot      string
+	spilled        bool
+	pauseWindow    time.Duration
+	spillMove      time.Duration
+	memoryQuantity string
+	snapshotType   string
+	memoryMerge    time.Duration
+	verifiedFiles  map[string]agentpull.VerifiedFile
 }
 
 // jailRoot returns the jail root of the plan's Sandbox (jailer mode only).
 func (p dumpPlan) jailRoot() string {
 	return jailerRoot(filepath.Join(p.stateRoot, jailerChrootBaseDir), p.binaryName, truncatedSandboxID(p.sandboxID))
+}
+
+// captureTargets returns snapshot paths as seen by the VMM after spill admission.
+func (p dumpPlan) captureTargets(spillDir string) (vmstate, memory string) {
+	if !p.jailed && !p.spilled {
+		return filepath.Join(p.staging, vmstateSnapshotName), filepath.Join(p.staging, memorySnapshotName)
+	}
+	dir := spillDir
+	if p.jailed {
+		dir = filepath.Join("/", jailerSnapshotDumpDir)
+		if p.spilled {
+			dir = filepath.Join("/", jailerSpillDirName, p.snapshotID)
+		}
+	}
+	return filepath.Join(dir, jailedDumpVMStateName), filepath.Join(dir, jailedDumpMemoryName)
 }
 
 // snapshotSpillRoot returns the configured spill root ("" disables
@@ -697,24 +761,7 @@ func (d *Driver) spillDirFor(snapshotID, memoryQuantity string) string {
 	if err := validateSandboxID(snapshotID); err != nil {
 		return ""
 	}
-	memBytes := int64(512 << 20)
-	if memoryQuantity != "" {
-		if mib, err := parseMemMiB(memoryQuantity); err == nil && mib > 0 {
-			memBytes = int64(mib) << 20
-		} else {
-			return ""
-		}
-	}
-	// vmstate is small; the margin covers filesystem overhead growth.
-	need := memBytes + memBytes/8 + (64 << 20)
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(root, &stat); err != nil {
-		return ""
-	}
-	free := int64(stat.Bavail) * int64(stat.Bsize)
-	if free < need {
-		klog.InfoS("firecracker snapshot spill area too small, falling back to staging dump",
-			"spillRoot", root, "freeBytes", free, "needBytes", need)
+	if !d.spillHasCapacity(root, memoryQuantity) {
 		return ""
 	}
 	dir := filepath.Join(root, snapshotID)
@@ -722,6 +769,40 @@ func (d *Driver) spillDirFor(snapshotID, memoryQuantity string) string {
 		return ""
 	}
 	return dir
+}
+
+func (d *Driver) spillHasCapacity(root, memoryQuantity string) bool {
+	memBytes := int64(512 << 20)
+	if memoryQuantity != "" {
+		if mib, err := parseMemMiB(memoryQuantity); err == nil && mib > 0 {
+			memBytes = int64(mib) << 20
+		} else {
+			return false
+		}
+	}
+	// vmstate is small; the margin covers filesystem overhead growth.
+	need := memBytes + memBytes/8 + (64 << 20)
+	freeBytes := d.snapshotFree
+	if freeBytes == nil {
+		freeBytes = stagingFree
+	}
+	free := freeBytes(root)
+	if free < need {
+		klog.InfoS("firecracker snapshot spill area too small, falling back to staging dump",
+			"spillRoot", root, "freeBytes", free, "needBytes", need)
+		return false
+	}
+	return true
+}
+
+// Older jails may have no bind mount for the configured spill root.
+func (plan *dumpPlan) checkJailSpillMount(spillDir string) {
+	if plan.spilled {
+		if _, err := os.Stat(filepath.Join(plan.jailRoot(), jailerSpillDirName, plan.snapshotID)); err != nil {
+			plan.spilled = false
+			_ = os.RemoveAll(spillDir)
+		}
+	}
 }
 
 // dumpRunningSandbox performs the pause/dump/resume window. The rootfs copy
@@ -737,15 +818,6 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		return err
 	}
 	defer releaseLifecycle()
-	snapshotMu.Lock()
-	locked := true
-	releasePauseWindow := func() {
-		if locked {
-			locked = false
-			snapshotMu.Unlock()
-		}
-	}
-	defer releasePauseWindow()
 
 	state, err := loadState(plan.sandboxDir)
 	if err != nil {
@@ -769,25 +841,17 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 
 	// Resolve the spill area BEFORE pausing: an unspillable dump falls back
 	// up front, never mid-window.
-	spillDir := d.spillDirFor(plan.snapshotID, state.Config.Limits.Memory)
+	memoryQuantity, err := d.captureMemoryQuantity(ctx, state, plan.sandboxDir)
+	if err != nil {
+		return err
+	}
+	plan.memoryQuantity = memoryQuantity
+	spillDir := d.spillDirFor(plan.snapshotID, memoryQuantity)
 	plan.spilled = spillDir != ""
 
 	// The instance root drive: the state-directory copy in direct mode, the
 	// jail-root copy in jailer mode.
 	rootfs := filepath.Join(plan.sandboxDir, instanceRootfsName)
-	// Snapshot paths as the (possibly jailed) VMM sees them:
-	//   - direct + no spill: absolute staging paths;
-	//   - direct + spill: absolute paths inside the spill area;
-	//   - jailed (either way): chroot-relative under snapshots/, with the
-	//     spill area bind-mounted over the jail's snapshots/ when spilled —
-	//     the restore hard links in that directory are never touched
-	//     (dedicated dump file names, and hidden behind the bind anyway).
-	vmstateTarget := filepath.Join(plan.staging, vmstateSnapshotName)
-	memoryTarget := filepath.Join(plan.staging, memorySnapshotName)
-	if plan.spilled && !plan.jailed {
-		vmstateTarget = filepath.Join(spillDir, jailedDumpVMStateName)
-		memoryTarget = filepath.Join(spillDir, jailedDumpMemoryName)
-	}
 	jailDumpDir := ""
 	if plan.jailed {
 		rootfs = filepath.Join(plan.jailRoot(), rootfsImageName)
@@ -795,23 +859,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		if err := os.MkdirAll(jailDumpDir, 0o750); err != nil {
 			return err
 		}
-		if plan.spilled {
-			// The spill root was bind-mounted into the jail at instance
-			// creation; the per-snapshot directory is reachable behind it.
-			// A sandbox created before the spill was configured (or whose
-			// bind failed) falls back to the in-jail dump.
-			if _, err := os.Stat(filepath.Join(plan.jailRoot(), jailerSpillDirName, plan.snapshotID)); err != nil {
-				plan.spilled = false
-				_ = os.RemoveAll(spillDir)
-			}
-		}
-		if plan.spilled {
-			vmstateTarget = filepath.ToSlash(filepath.Join("/", jailerSpillDirName, plan.snapshotID, jailedDumpVMStateName))
-			memoryTarget = filepath.ToSlash(filepath.Join("/", jailerSpillDirName, plan.snapshotID, jailedDumpMemoryName))
-		} else {
-			vmstateTarget = filepath.ToSlash(filepath.Join("/", jailerSnapshotDumpDir, jailedDumpVMStateName))
-			memoryTarget = filepath.ToSlash(filepath.Join("/", jailerSnapshotDumpDir, jailedDumpMemoryName))
-		}
+		plan.checkJailSpillMount(spillDir)
 	}
 
 	sourceRef, err := restoreReference(state.Config.Desired)
@@ -827,6 +875,52 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 			return
 		}
 		_ = os.RemoveAll(spillDir)
+	}
+
+	// Check after spill fallback is resolved, before invalidating the baseline or pausing.
+	trackDirtyPages := !ociRoot && state.TrackDirtyPages
+	plan.selectMemoryCapture(trackDirtyPages, jailDumpDir, spillDir)
+	if err := d.ensureDumpCapacity(ctx, *plan); err != nil {
+		cleanupSpill()
+		return err
+	}
+	snapshotMu.Lock()
+	locked := true
+	releasePauseWindow := func() {
+		if locked {
+			locked = false
+			snapshotMu.Unlock()
+		}
+	}
+	defer releasePauseWindow()
+	// The previous VM may still be relocating its spill after resume.
+	// Choose the final destination under the pause lock, after its dump
+	// allocated blocks, and keep the lock through our own dump.
+	if plan.spilled && !d.spillHasCapacity(filepath.Dir(spillDir), memoryQuantity) {
+		cleanupSpill()
+		plan.spilled = false
+		releasePauseWindow()
+		// A local Diff may also need room for its merged image. Recovery
+		// can wait on GC, so leave other VMs free to capture during it.
+		plan.selectMemoryCapture(trackDirtyPages, jailDumpDir, spillDir)
+		if err := d.ensureDumpCapacity(ctx, *plan); err != nil {
+			return err
+		}
+		snapshotMu.Lock()
+		locked = true
+	}
+	vmstateTarget, memoryTarget := plan.captureTargets(spillDir)
+
+	klog.InfoS("firecracker sandbox dump starting",
+		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID,
+		"staging", plan.staging, "jailed", plan.jailed, "spilled", plan.spilled)
+	basePath, err := prepareSelectedMemoryCapture(plan, trackDirtyPages, jailDumpDir, spillDir)
+	if err != nil {
+		cleanupSpill()
+		return err
+	}
+	if basePath != "" {
+		defer os.Remove(basePath)
 	}
 
 	// Clone the instance rootfs BEFORE pausing when the filesystem supports
@@ -865,7 +959,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 			}
 		}
 		err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
-			SnapshotType: "Full",
+			SnapshotType: plan.snapshotType,
 			SnapshotPath: vmstateTarget,
 			MemFilePath:  memoryTarget,
 		})
@@ -898,36 +992,18 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		cleanupSpill()
 		return dumpErr
 	}
-	if !plan.spilled {
-		if plan.jailed {
-			// Move the chroot-local dump into the staging directory: the
-			// jailed VMM wrote under its own credentials, but the files are
-			// regular and movable by this (privileged) driver.
-			for dumped, staged := range map[string]string{
-				jailedDumpVMStateName: vmstateSnapshotName,
-				jailedDumpMemoryName:  memorySnapshotName,
-			} {
-				if err := os.Rename(filepath.Join(jailDumpDir, dumped), filepath.Join(plan.staging, staged)); err != nil {
-					return fmt.Errorf("move dumped %s out of the jail root: %w", dumped, err)
-				}
-			}
-		}
-		return nil
+	if err := stageCapturedMemory(plan, basePath, jailDumpDir, spillDir); err != nil {
+		cleanupSpill()
+		return err
 	}
-
-	// Spilled: relocate the dump into the publish staging OUTSIDE the pause
-	// window (cross-device tmpfs→StateRoot is a plain copy). The jail's
-	// spill bind persists with the sandbox and is released at its deletion.
-	for dumped, staged := range map[string]string{
-		jailedDumpVMStateName: vmstateSnapshotName,
-		jailedDumpMemoryName:  memorySnapshotName,
-	} {
-		if err := relocateSpilled(plan, filepath.Join(spillDir, dumped), filepath.Join(plan.staging, staged)); err != nil {
-			_ = os.RemoveAll(spillDir)
-			return fmt.Errorf("move spilled %s into the staging directory: %w", dumped, err)
+	cleanupSpill()
+	if trackDirtyPages {
+		memory := filepath.Join(plan.staging, memorySnapshotName)
+		if err := os.Link(memory, filepath.Join(plan.sandboxDir, memoryDiffBaseName)); err != nil {
+			// The staged result is still complete. The next capture uses Full.
+			klog.Warningf("cannot retain memory diff base for %s: %v", plan.sandboxID, err)
 		}
 	}
-	_ = os.RemoveAll(spillDir)
 	return nil
 }
 
