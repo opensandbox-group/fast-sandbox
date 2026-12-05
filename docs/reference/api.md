@@ -157,13 +157,15 @@ spec:
 | `maxSandboxesPerPod` | Yes | Fastlet-authoritative admission limit |
 | `runtime` | Yes | Immutable runtime name |
 | `sandboxResources` | Yes | Flat default CPU/memory limits and PID limit; `mode: ResourceAware` adds separate CPU/memory overcommit ratios |
-| `warmImages` | No | Asynchronous, GC-protected cache inputs |
+| `warmImages` | No | Asynchronous cache inputs. Warm images pulled into the runtime image cache are protected from ordinary cache GC. Firecracker OCI template metadata can be evicted by the node's metadata LRU. |
 | `infraComponents` | No | Inline immutable artifact/process/health/endpoint definitions |
 | `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions; protocol mode is platform-owned runtime configuration, not part of the public Pool API |
 | `fastletTemplate` | Yes | Kubernetes Pod template for image, environment, scheduling, security, and sidecars; ResourceAware runtime-owner CPU and memory are Controller-derived |
 
 Runtime names are `container`, `gvisor`, `kata-qemu`, `kata-clh`, `kata-fc`,
 `kata-dragonball`, and `firecracker`.
+
+For Firecracker OCI references, prewarming is optional for Create. `status.warmImages[].cachedFastlets` counts Fastlets whose latest preparation verified and cached the required template metadata. A digest can reuse metadata within the same repository, transport, and credential scope. Tags require remote resolution. OCI prewarming requires a matching Fastlet and node `fsb-vm` toolkit with `prewarm` support. See [OverlayBD OCI sandboxes](../guides/overlaybd-oci-sandboxes.md#usage-notes).
 
 Existing mode-less Pools keep the flat `cpu` and `memory` representation as
 LegacySlot. ResourceAware Pools retain those fields as default limits and add
