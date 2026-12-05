@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -71,9 +72,15 @@ func (c ClientsetNodeClient) PatchNodeStatus(ctx context.Context, name string, p
 // NodeReconciler converges one node's labels and condition onto the
 // readiness report. Patches are computed against the observed node, so an
 // unchanged pass is a no-op (the 5-minute recheck does not churn the API).
+// The same GetNode observes spec.unschedulable, so the agent reports a
+// cordon without a second read and without any new RBAC.
 type NodeReconciler struct {
 	client   NodeClient
 	nodeName string
+
+	mu            sync.RWMutex
+	unschedulable bool
+	observed      bool
 }
 
 // NewNodeReconciler builds the reconciler for one node.
@@ -90,6 +97,7 @@ func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, 
 	if err != nil {
 		return fmt.Errorf("get node %s: %w", r.nodeName, err)
 	}
+	r.recordCordon(node.Spec.Unschedulable)
 	if patch := labelPatch(node, report.Ready, cpuTemplate, cpuIdentity); patch != nil {
 		if err := r.client.PatchNode(ctx, r.nodeName, patch); err != nil {
 			return fmt.Errorf("patch node %s labels: %w", r.nodeName, err)
@@ -101,6 +109,26 @@ func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, 
 		}
 	}
 	return nil
+}
+
+// recordCordon stores the cordon observed by the pass. A failed read keeps
+// the previous observation: the agent cannot tell "uncordoned" from "cannot
+// read", and the Fastlet fence must not flap on a transient API error.
+func (r *NodeReconciler) recordCordon(unschedulable bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unschedulable = unschedulable
+	r.observed = true
+}
+
+// Cordoned reports whether the last observed Node carried spec.unschedulable
+// (kubectl cordon), and whether any pass has observed the Node yet. The
+// second value is false while the reconciler has not read the Node, so
+// consumers can tell "not cordoned" from "unknown".
+func (r *NodeReconciler) Cordoned() (bool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.unschedulable, r.observed
 }
 
 // labelPatch returns the metadata patch moving the labels to the desired

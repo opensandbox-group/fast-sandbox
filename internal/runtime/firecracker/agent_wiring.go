@@ -46,6 +46,37 @@ func (d *Driver) SetAgentSocket(socketPath string) {
 	}
 }
 
+// nodeCordonProbeTimeout bounds one cordon probe. The health call is a
+// local UDS round trip; the timeout only keeps a wedged agent from stalling
+// the admission observer.
+const nodeCordonProbeTimeout = 2 * time.Second
+
+// NodeCordonProbe returns a probe of the node's cordon state
+// (spec.unschedulable) read from the runtime-agent health endpoint over the
+// existing UDS socket. The agent is the only component allowed to read the
+// Node (the control plane is not), so this is the Fastlet's whole view of a
+// cordon.
+//
+// It returns nil in local mode (no agent socket): a Fastlet without an agent
+// keeps its historical behaviour. The probe is best-effort — an unreachable
+// agent, or an agent that does not run the node reconciler, reports
+// "not observed" and the caller decides what that means.
+func (d *Driver) NodeCordonProbe() func() (bool, bool) {
+	client, err := d.agentClientOrNil()
+	if err != nil || client == nil {
+		return nil
+	}
+	return func() (bool, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), nodeCordonProbeTimeout)
+		defer cancel()
+		health, err := client.HostHealth(ctx)
+		if err != nil || health.HostUnschedulable == nil {
+			return false, false
+		}
+		return *health.HostUnschedulable, true
+	}
+}
+
 // agentClientOrNil returns the lazily built agent client, or nil in local
 // mode. The build runs once; the cached instance is reused.
 func (d *Driver) agentClientOrNil() (AgentClient, error) {

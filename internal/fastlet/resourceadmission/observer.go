@@ -15,6 +15,15 @@ type Sample struct {
 	MemoryPSIAvg10     float64
 	HostAvailableRatio float64
 	HostMemoryObserved bool
+	// NodeCordoned reports that the node is cordoned (spec.unschedulable),
+	// as observed through the runtime-agent. It is a maintenance fence, not
+	// a memory signal: it blocks admission regardless of the memory
+	// telemetry.
+	NodeCordoned bool
+	// NodeCordonedObserved reports whether the cordon state was observed
+	// for this sample. False when the Fastlet has no runtime-agent socket
+	// (local mode) or the agent is unreachable.
+	NodeCordonedObserved bool
 }
 
 type Reader interface {
@@ -102,6 +111,21 @@ func (o *Observer) ObserveOnce() (fastletapi.AdmissionState, fastletapi.Admissio
 
 func (o *Observer) observe() {
 	sample, err := o.reader.Read()
+	if sample.NodeCordonedObserved {
+		if sample.NodeCordoned {
+			// The node is cordoned: stop new admissions before any memory
+			// reasoning. The fence outranks the memory verdict, so it holds
+			// even while the cgroup or meminfo read is failing.
+			o.highSamples = 0
+			o.recoverySamples = 0
+			o.transition(fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonNodeUnschedulable)
+			return
+		}
+	} else if o.reason == fastletapi.AdmissionReasonNodeUnschedulable {
+		// Blind to the Node: hold the fence instead of guessing, so an
+		// unreachable agent can neither lift a cordon nor flap admission.
+		return
+	}
 	hostObservationRequired := o.config.NodeLowWatermark > 0 || o.config.NodeRecoveryWatermark > 0
 	if err != nil || sample.MemoryLimitBytes == 0 ||
 		(hostObservationRequired && !sample.HostMemoryObserved) {
@@ -109,6 +133,15 @@ func (o *Observer) observe() {
 		o.highSamples = 0
 		o.recoverySamples = 0
 		return
+	}
+
+	if o.state == fastletapi.AdmissionStateBlocked && o.reason == fastletapi.AdmissionReasonNodeUnschedulable {
+		// The cordon lifted. It was never a memory observation, so do not
+		// make the node wait for the memory hysteresis: reopen from a clean
+		// baseline and let the cases below re-block on a fresh signal.
+		o.highSamples = 0
+		o.recoverySamples = 0
+		o.transition(fastletapi.AdmissionStateOpen, "")
 	}
 
 	firstValidSample := !o.initialized

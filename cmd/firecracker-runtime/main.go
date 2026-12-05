@@ -161,6 +161,9 @@ func run() error {
 			Settings: readinessSettings(configPath, stateRoot),
 		})
 		serviceOptions = append(serviceOptions, agentserver.WithHostReadyProbe(hostReadyManager.Health))
+		// The same pass observes spec.unschedulable; the Fastlets read it
+		// through the health endpoint to fence a cordoned node.
+		serviceOptions = append(serviceOptions, agentserver.WithNodeCordonProbe(hostReadyManager.Cordoned))
 		klog.InfoS("node readiness manager enabled", "node", nodeName,
 			"assetsDir", config.NodeReadiness.AssetsDir, "config", configPath)
 	}
