@@ -311,11 +311,8 @@ func claimSandbox(layout sandboxLayout, sandboxID string) error {
 	return nil
 }
 
-const disableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
-
 func diffMemorySnapshotEnabled() bool {
-	value := strings.TrimSpace(os.Getenv(disableDiffMemorySnapshotEnv))
-	return value != "1" && !strings.EqualFold(value, "true")
+	return artifacts.DiffMemorySnapshotEnabled(func(msg string) { fmt.Fprintln(os.Stderr, "warning:", msg) })
 }
 
 func isCheckpointMetadata(raw json.RawMessage) bool {

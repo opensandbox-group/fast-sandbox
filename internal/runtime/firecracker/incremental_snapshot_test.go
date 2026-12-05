@@ -17,11 +17,12 @@ import (
 	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
 	t.Run("oci-default-enabled", func(t *testing.T) {
-		t.Setenv(disableDiffMemorySnapshotEnv, "")
+		t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "")
 		fixture := newDriverFixture(t)
 		require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
 		image := "oci://r.example/templates/base@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -42,7 +43,7 @@ func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
 	})
 
 	t.Run("oci-kill-switch-disabled", func(t *testing.T) {
-		t.Setenv(disableDiffMemorySnapshotEnv, "true")
+		t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "yes")
 		fixture := newDriverFixture(t)
 		require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
 		image := "oci://r.example/templates/base@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -63,7 +64,7 @@ func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
 	})
 
 	t.Run("native-restore-stays-disabled", func(t *testing.T) {
-		t.Setenv(disableDiffMemorySnapshotEnv, "")
+		t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "")
 		fixture := newDriverFixture(t)
 		require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
 		fixture.prepareCachedImage(t, fixture.sandboxSpec.Desired.Image)
@@ -164,7 +165,7 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 
 func TestDumpRunningSandboxDiffOnceThenFullFallback(t *testing.T) {
 	spans := observabilitytest.Install(t)
-	t.Setenv(disableDiffMemorySnapshotEnv, "")
+	t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "")
 	origProbe := probeSparseHoleDir
 	probeSparseHoleDir = func(string) bool { return true }
 	t.Cleanup(func() { probeSparseHoleDir = origProbe })
@@ -172,8 +173,6 @@ func TestDumpRunningSandboxDiffOnceThenFullFallback(t *testing.T) {
 	fixture := newSnapshotDriverFixture(t)
 	sandboxID, expectedParent := seedOCISandboxWithSnapfilesParent(t, fixture, true)
 
-	// Pre-populate a stale memory.snap in staging to verify unlinkStaleDumpTargets
-	// removes it before CreateSnapshot (Firecracker uses truncate(false)).
 	staging1 := filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-diff-1")
 	require.NoError(t, os.MkdirAll(staging1, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(staging1, memorySnapshotName), []byte("stale-leftover-memory-bytes-longer-than-dump"), 0o600))
@@ -267,7 +266,7 @@ func TestDumpRunningSandboxDiffOnceThenFullFallback(t *testing.T) {
 }
 
 func TestDumpRunningSandboxFallsBackToFullWithoutSparseHoleSupport(t *testing.T) {
-	t.Setenv(disableDiffMemorySnapshotEnv, "")
+	t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "")
 	origProbe := probeSparseHoleDir
 	probeSparseHoleDir = func(string) bool { return false }
 	t.Cleanup(func() { probeSparseHoleDir = origProbe })
@@ -364,7 +363,11 @@ func TestCopySparseExtentsStrictPreservesHolesAndZeroedDirtyPages(t *testing.T) 
 }
 
 func TestDumpFootprintBytesRelaxedForDiffMemory(t *testing.T) {
-	t.Setenv(disableDiffMemorySnapshotEnv, "")
+	t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "")
+	origProbe := probeSparseHoleDir
+	probeSparseHoleDir = func(string) bool { return true }
+	t.Cleanup(func() { probeSparseHoleDir = origProbe })
+
 	fixture := newSnapshotDriverFixture(t)
 	sandboxID, _ := seedOCISandboxWithSnapfilesParent(t, fixture, true)
 	plan := dumpPlan{
@@ -379,7 +382,13 @@ func TestDumpFootprintBytesRelaxedForDiffMemory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3*upperBytes+(1024<<20)+(512<<20), diffNeed)
 
-	t.Setenv(disableDiffMemorySnapshotEnv, "true")
+	probeSparseHoleDir = func(string) bool { return false }
+	noSparseNeed, err := fixture.driver.dumpFootprintBytes(plan)
+	require.NoError(t, err)
+	require.Equal(t, 3*(upperBytes+(1024<<20))+(512<<20), noSparseNeed)
+
+	probeSparseHoleDir = func(string) bool { return true }
+	t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "true")
 	fullNeed, err := fixture.driver.dumpFootprintBytes(plan)
 	require.NoError(t, err)
 	require.Equal(t, 3*(upperBytes+(1024<<20))+(512<<20), fullNeed)
@@ -423,4 +432,54 @@ func TestCopySparseZeroSkippingSkipsHolesAndZeroPages(t *testing.T) {
 			require.Equal(t, expected, got)
 		})
 	}
+}
+
+func TestProbeSparseHoleDirAndDumpTargetGuards(t *testing.T) {
+	dir := t.TempDir()
+	require.False(t, probeSparseHoleDir(""))
+	require.False(t, probeSparseHoleDir(filepath.Join(dir, "missing")))
+	_ = probeSparseHoleDir(dir)
+	_ = probeExistingOrAncestorSparseDir(filepath.Join(dir, "not-created-yet", "snap-1"))
+
+	// Unremovable stale dump target must fail closed before pausing the VM.
+	fixture := newSnapshotDriverFixture(t)
+	sandboxID, _ := seedOCISandboxWithSnapfilesParent(t, fixture, true)
+	staging := filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-blocked")
+	nonEmpty := filepath.Join(staging, memorySnapshotName)
+	require.NoError(t, os.MkdirAll(nonEmpty, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(nonEmpty, "pin"), []byte("x"), 0o600))
+
+	plan := dumpPlan{
+		stateRoot:   fixture.stateRoot,
+		binaryName:  filepath.Base(fixture.driver.config.BinaryPath),
+		sandboxID:   sandboxID,
+		snapshotID:  "snap-blocked",
+		sandboxDir:  filepath.Join(fixture.stateRoot, sandboxStateDir, sandboxID),
+		staging:     staging,
+		bootTimeout: 5,
+	}
+	err := fixture.driver.dumpRunningSandbox(context.Background(), &plan)
+	require.ErrorContains(t, err, "remove stale snapshot dump target")
+	require.Empty(t, fixture.server.snapshotDumps)
+
+	// Jailed non-spilled mode must probe jailDumpDir as well as staging.
+	origProbe := probeSparseHoleDir
+	t.Cleanup(func() { probeSparseHoleDir = origProbe })
+	jailDir := filepath.Join(dir, "jail-snapshots")
+	probeSparseHoleDir = func(p string) bool { return p != jailDir }
+	state, err := loadState(plan.sandboxDir)
+	require.NoError(t, err)
+	jailedPlan := dumpPlan{sandboxID: sandboxID, staging: dir, jailed: true}
+	fixture.driver.resolveDiffSnapshotParent(&jailedPlan, state, true, "", jailDir)
+	require.False(t, jailedPlan.diffMemory)
+
+	// Post-dump pack capacity check must reject high-dirty Diff dumps before pack.
+	fixture.driver.snapshotCapacityWait = 1
+	fixture.driver.snapshotFree = func(string) int64 { return 100 << 20 }
+	err = fixture.driver.ensurePostDumpPackCapacity(context.Background(), dumpPlan{
+		staging:              dir,
+		diffMemory:           true,
+		memoryAllocatedBytes: 512 << 20,
+	}, true)
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 }

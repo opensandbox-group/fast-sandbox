@@ -358,6 +358,37 @@ func TestVMManifestContract(t *testing.T) {
 	}
 }
 
+func TestParseDiffMemoryDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		disabled bool
+		valid    bool
+	}{
+		{"", false, true},
+		{"0", false, true},
+		{"false", false, true},
+		{"NO", false, true},
+		{"off", false, true},
+		{"1", true, true},
+		{"TRUE", true, true},
+		{"yes", true, true},
+		{"On", true, true},
+		{"invalid", false, false},
+	} {
+		disabled, valid := ParseDiffMemoryDisabled(tc.raw)
+		require.Equal(t, tc.disabled, disabled, tc.raw)
+		require.Equal(t, tc.valid, valid, tc.raw)
+	}
+
+	var warned string
+	t.Setenv(DisableDiffMemorySnapshotEnv, "bogus")
+	require.True(t, DiffMemorySnapshotEnabled(func(msg string) { warned = msg }))
+	require.Contains(t, warned, DisableDiffMemorySnapshotEnv)
+
+	t.Setenv(DisableDiffMemorySnapshotEnv, "yes")
+	require.False(t, DiffMemorySnapshotEnabled(nil))
+}
+
 func TestRootfsManifestRetainsArchitectureButNotCPUState(t *testing.T) {
 	m := VMManifest{SchemaVersion: 1, Runtime: "firecracker", Machine: VMMachine{VCPUCount: 1, MemoryMiB: 256, RootfsSizeMiB: 1024, RootfsDrivePath: VMRootfsDrivePath}, Kernel: VMKernel{Version: "6.1.177", Cmdline: "root=/dev/vda rw init=/init"}, Compatibility: SnapshotCompatibility{CPUArch: "aarch64", FirecrackerVersion: "1.16.1"}, Platform: &VMPlatform{SnapshotMode: "rootfsOnly"}}
 	require.NoError(t, m.Validate())

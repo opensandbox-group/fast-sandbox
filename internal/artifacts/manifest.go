@@ -18,12 +18,43 @@ import (
 )
 
 const (
-	VMManifestVersion      = 1
-	VMManifestName         = "manifest.json"
-	VMRootfsDrivePath      = "rootfs.dev"
-	MemorySnapshotTypeFull = "Full"
-	MemorySnapshotTypeDiff = "Diff"
+	VMManifestVersion            = 1
+	VMManifestName               = "manifest.json"
+	VMRootfsDrivePath            = "rootfs.dev"
+	MemorySnapshotTypeFull       = "Full"
+	MemorySnapshotTypeDiff       = "Diff"
+	DisableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
 )
+
+func ParseDiffMemoryDisabled(raw string) (disabled, valid bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, true
+	}
+	switch strings.ToLower(trimmed) {
+	case "yes", "on":
+		return true, true
+	case "no", "off":
+		return false, true
+	}
+	parsed, err := strconv.ParseBool(trimmed)
+	if err != nil {
+		return false, false
+	}
+	return parsed, true
+}
+
+func DiffMemorySnapshotEnabled(warn func(string)) bool {
+	raw := os.Getenv(DisableDiffMemorySnapshotEnv)
+	disabled, valid := ParseDiffMemoryDisabled(raw)
+	if !valid {
+		if warn != nil {
+			warn(fmt.Sprintf("ignoring invalid %s=%q (expected boolean)", DisableDiffMemorySnapshotEnv, raw))
+		}
+		return true
+	}
+	return !disabled
+}
 
 // VMManifest is the shared snapshot contract for OCI and object storage.
 // Platform is optional for standalone fsb-vm use. Files lists native VM
@@ -43,16 +74,12 @@ type VMManifest struct {
 	// FreePageReporting records guest support detected for the builder's
 	// configured FPR device. Nil means unrecorded, not disabled. It is
 	// capture-time provenance, not a runtime switch or admission condition.
-	FreePageReporting *bool `json:"freePageReporting,omitempty"`
-
-	// MemorySnapshot records capture-time memory dump provenance (snapshot type,
-	// logical RAM bytes, and dirty/non-hole extent bytes). Nil means unrecorded.
-	MemorySnapshot *VMMemorySnapshot `json:"memorySnapshot,omitempty"`
+	FreePageReporting *bool             `json:"freePageReporting,omitempty"`
+	MemorySnapshot    *VMMemorySnapshot `json:"memorySnapshot,omitempty"`
 }
 
-// VMMemorySnapshot records observational metrics for the memory dump that
-// produced this snapshot without gating restore admission. For Diff snapshots,
-// AllocatedBytes reflects the dirty RAM blocks written by Firecracker.
+// VMMemorySnapshot records observational dump metrics; AllocatedBytes uses
+// st_blocks*512 and may reflect cluster or speculative preallocation rounding.
 type VMMemorySnapshot struct {
 	Type           string `json:"type"`
 	LogicalBytes   int64  `json:"logicalBytes"`

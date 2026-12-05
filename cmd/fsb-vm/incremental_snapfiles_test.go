@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -203,17 +204,18 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 
 			bin := filepath.Join(root, "bin")
 			require.NoError(t, os.MkdirAll(bin, 0o750))
-			// Incremental snapfiles pack must NEVER format a fresh ext4 filesystem.
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte("#!/bin/sh\necho 'mkfs.ext4 must not run on incremental snapfiles' >&2\nexit 1\n"), 0o755))
-			// mountReadWrite invokes: mount -t ext4 -o rw,noatime <dev> <mountpoint> ($6).
+			// mountReadWrite invokes: mount -t ext4 -o rw,nodev,nosuid <dev> <mountpoint> ($6).
 			mountScript := "#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s " + parentBacking + " \"$6\"\n"
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte(mountScript), 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nrm \"$1\"\n"), 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "sync"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			// Fake ublkd UNIX socket server recording the incremental snapfiles config.
-			sockPath := filepath.Join(root, "ublkd.sock")
+			shortDir, err := os.MkdirTemp("", "fsb-u-")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+			sockPath := filepath.Join(shortDir, "s.sock")
 			global.ublkdSocket = sockPath
 			var observedSnapConfig string
 			var activeDevices []ublkdDevice
@@ -327,11 +329,7 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rawSnapManifest, &snapManifest))
 			require.Len(t, snapManifest.Layers, 2)
 			require.Equal(t, snapBase, snapManifest.Layers[0])
-			wantBase := "1"
-			if !isCheckpoint {
-				wantBase = "2"
-			}
-			require.Equal(t, wantBase, snapManifest.Annotations[ocitemplate.AnnotationSnapfilesBaseLayers])
+			require.Equal(t, "1", snapManifest.Annotations[ocitemplate.AnnotationSnapfilesBaseLayers])
 
 			rawSources, err := os.ReadFile(filepath.Join(published, ocitemplate.RemoteSourcesName))
 			require.NoError(t, err)
@@ -344,8 +342,9 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 }
 
 func TestSquashSnapfilesTailPreservesBaseLayers(t *testing.T) {
-	previous := global
-	t.Cleanup(func() { global = previous })
+	previous, previousSpace := global, squashAvailableBytes
+	t.Cleanup(func() { global = previous; squashAvailableBytes = previousSpace })
+	squashAvailableBytes = func(string) (int64, error) { return math.MaxInt64, nil }
 	dir := t.TempDir()
 	squashTestStubs(t, dir)
 	global.overlaybdCommit = filepath.Join(dir, "overlaybd-commit")
@@ -425,6 +424,20 @@ func TestPruneSharedSnapfilesEvictsUnreferencedCheckpointsImmediately(t *testing
 	require.Equal(t, 1, *deletes, "only the unreferenced checkpoint snapfiles should be evicted")
 	require.NoDirExists(t, ckptSharedDir)
 	require.DirExists(t, tplSharedDir, "shared template snapfiles must remain in the warm pool")
+}
+
+func TestResolveSnapfilesBaseLayersAndDiffSwitch(t *testing.T) {
+	layers := []lowerLayer{{Digest: "sha256:" + strings.Repeat("a", 64), Size: 4096}, {Digest: "sha256:" + strings.Repeat("b", 64), Size: 4096}}
+	require.Equal(t, 1, resolveSnapfilesBaseLayers(resolvedImage{Lowers: layers, BaseLayers: 1}, nil))
+	require.Equal(t, 2, resolveSnapfilesBaseLayers(resolvedImage{Lowers: layers}, json.RawMessage(`{"oci":{}}`)))
+	require.Equal(t, 0, resolveSnapfilesBaseLayers(resolvedImage{Lowers: layers}, json.RawMessage(`{"checkpoint":{"sandboxUID":"sb","namespace":"ns"}}`)))
+
+	t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "")
+	require.True(t, diffMemorySnapshotEnabled())
+	t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "on")
+	require.False(t, diffMemorySnapshotEnabled())
+	t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "invalid")
+	require.True(t, diffMemorySnapshotEnabled())
 }
 
 func startUnixHTTPServer(t *testing.T, sockPath string, handler http.Handler) *httptest.Server {

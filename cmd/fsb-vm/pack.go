@@ -187,7 +187,7 @@ func captureAndSealSnapfiles(ctx context.Context, bundle, work string, layout ar
 	if err != nil {
 		return nil, 0, err
 	}
-	return snapLayers, resolvePublishedSnapfilesBaseLayers(metadata, snapParent.BaseLayers, len(snapLayers)), nil
+	return snapLayers, snapParent.BaseLayers, nil
 }
 
 func writeRootfsMetadataImage(layout artifactLayout, output outputNames, layers []ocispec.Descriptor, config []byte, baseLayers int) error {
@@ -309,17 +309,6 @@ func validatePackSnapfilesParent(bundle string, metadata []byte, rootfsOnly bool
 	return *parent, true, nil
 }
 
-func resolvePublishedSnapfilesBaseLayers(metadata []byte, inheritedBase, totalLayers int) int {
-	manifest, err := artifacts.DecodeVMManifest(metadata)
-	if err == nil && (manifest.Platform == nil || manifest.Platform.Checkpoint == nil) {
-		if totalLayers > 1 {
-			return totalLayers
-		}
-		return 0
-	}
-	return inheritedBase
-}
-
 func mergeRemoteSources(layoutRoot, repository string, lowers []ocispec.Descriptor) error {
 	sources := map[string]string{}
 	path := filepath.Join(layoutRoot, ocitemplate.RemoteSourcesName)
@@ -405,123 +394,12 @@ func patchSnapfilesMemfile(diffPath, targetPath string) error {
 	return patchSnapfilesMemfileWithSeek(diffPath, targetPath, unix.Seek)
 }
 
-// copySparseMemfile populates a freshly formatted ext4 memfile on a blank
-// hybrid upper (Full snapshot / template build). Because no lower snapfiles
-// layer sits underneath, both SEEK_HOLE regions and allocated all-zero 4 KiB
-// pages can stay unwritten ext4 holes without writing or compressing zeros.
 func copySparseMemfile(srcPath, dstPath string, mode os.FileMode) error {
 	return copySparseMemfileWithSeek(srcPath, dstPath, mode, unix.Seek)
 }
 
 func copySparseMemfileWithSeek(srcPath, dstPath string, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
-	info, err := os.Stat(srcPath)
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", srcPath, err)
-	}
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", srcPath, err)
-	}
-	defer src.Close()
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", dstPath, err)
-	}
-	length := info.Size()
-	if err := dst.Truncate(length); err != nil {
-		_ = dst.Close()
-		return fmt.Errorf("truncate %s: %w", dstPath, err)
-	}
-	if err := copyMemfileExtentsNonZero(src, dst, length, seek); err != nil {
-		_ = dst.Close()
-		return err
-	}
-	if err := dst.Sync(); err != nil {
-		_ = dst.Close()
-		return fmt.Errorf("sync %s: %w", dstPath, err)
-	}
-	return dst.Close()
-}
-
-func copyMemfileExtentsNonZero(src, dst *os.File, length int64, seek func(int, int64, int) (int64, error)) error {
-	buffer := make([]byte, 1<<20)
-	zeros := make([]byte, 4096)
-	for offset := int64(0); offset < length; {
-		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
-		if errors.Is(seekErr, unix.ENXIO) {
-			return nil
-		}
-		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
-			return copyMemfileRangeNonZero(src, dst, 0, length, buffer, zeros)
-		}
-		if seekErr != nil {
-			return fmt.Errorf("seek full memory data extent: %w", seekErr)
-		}
-		hole, seekErr := seek(int(src.Fd()), data, unix.SEEK_HOLE)
-		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
-			return copyMemfileRangeNonZero(src, dst, data, length, buffer, zeros)
-		}
-		if seekErr != nil {
-			return fmt.Errorf("seek full memory hole extent: %w", seekErr)
-		}
-		if hole > length {
-			hole = length
-		}
-		if hole <= data {
-			return fmt.Errorf("invalid full memory extent [%d, %d)", data, hole)
-		}
-		if err := copyMemfileRangeNonZero(src, dst, data, hole, buffer, zeros); err != nil {
-			return err
-		}
-		offset = hole
-	}
-	return nil
-}
-
-func copyMemfileRangeNonZero(src, dst *os.File, startOffset, endOffset int64, buffer, zeros []byte) error {
-	for pos := startOffset; pos < endOffset; {
-		size := int64(len(buffer))
-		if endOffset-pos < size {
-			size = endOffset - pos
-		}
-		chunk := buffer[:size]
-		if _, err := src.ReadAt(chunk, pos); err != nil {
-			return err
-		}
-		if err := writeMemfileNonZeroPages(chunk, pos, zeros, dst); err != nil {
-			return err
-		}
-		pos += size
-	}
-	return nil
-}
-
-func writeMemfileNonZeroPages(chunk []byte, baseOffset int64, zeros []byte, dst *os.File) error {
-	pageSize := len(zeros)
-	runStart := -1
-	for start := 0; start < len(chunk); start += pageSize {
-		end := start + pageSize
-		if end > len(chunk) {
-			end = len(chunk)
-		}
-		if bytes.Equal(chunk[start:end], zeros[:end-start]) {
-			if runStart >= 0 {
-				if _, err := dst.WriteAt(chunk[runStart:start], baseOffset+int64(runStart)); err != nil {
-					return err
-				}
-				runStart = -1
-			}
-			continue
-		}
-		if runStart < 0 {
-			runStart = start
-		}
-	}
-	if runStart >= 0 {
-		_, err := dst.WriteAt(chunk[runStart:], baseOffset+int64(runStart))
-		return err
-	}
-	return nil
+	return artifacts.CopyFileSparseZeroSkipping(srcPath, dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode, seek)
 }
 
 func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, int64, int) (int64, error)) error {
@@ -606,7 +484,7 @@ func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers 
 		Lowers:           parent.Lowers,
 		BaseLayers:       parent.BaseLayers,
 	}
-	return squashRootfsTail(ctx, layout, snapLayers, equivalent, maxLayers, squashLayers)
+	return squashTail(ctx, layout, snapLayers, equivalent, maxLayers, squashLayers, "snapfiles")
 }
 
 func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout, upper *ocitemplate.RootfsUpper) ([]ocispec.Descriptor, error) {
@@ -651,6 +529,10 @@ func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout,
 // Squashing repeats until the published chain is below the bound. A failed
 // optimization keeps the un-squashed chain; failed cleanup aborts publication.
 func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
+	return squashTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers, "rootfs")
+}
+
+func squashTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int, role string) ([]ocispec.Descriptor, error) {
 	if upper == nil {
 		return rootLayers, nil
 	}
@@ -668,7 +550,7 @@ func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []o
 		return credentials, nil
 	}
 	for len(rootLayers) >= maxLayers {
-		next, err := squashOnce(ctx, layout, rootLayers, upper, resolveCredentials, squashLayers)
+		next, err := squashOnce(ctx, layout, rootLayers, upper, resolveCredentials, squashLayers, role)
 		if err != nil {
 			if errors.Is(err, errSquashCleanup) {
 				return nil, err
@@ -686,7 +568,7 @@ func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []o
 
 // squashOnce merges the newest non-base layers into one. It returns the input
 // unchanged when no merge is possible.
-func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, resolveCredentials func() (ocitemplate.CredentialFunc, error), squashLayers int) (_ []ocispec.Descriptor, resultErr error) {
+func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, resolveCredentials func() (ocitemplate.CredentialFunc, error), squashLayers int, role string) (_ []ocispec.Descriptor, resultErr error) {
 	tailCount := squashLayers
 	if tailCount > len(rootLayers)-1 {
 		tailCount = len(rootLayers) - 1
@@ -755,7 +637,7 @@ func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(os.Stderr, "squashed %d rootfs layers into %s\n", tailCount, desc.Digest)
+	fmt.Fprintf(os.Stderr, "squashed %d %s layers into %s\n", tailCount, role, desc.Digest)
 	removeSquashedBlobs(layout, tail, bottom, desc)
 	fetched = nil
 	return append(bottom, desc), nil

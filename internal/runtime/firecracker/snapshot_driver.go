@@ -194,6 +194,10 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		_ = os.RemoveAll(plan.staging)
 		return nil, dumpErr
 	}
+	if capErr := d.ensurePostDumpPackCapacity(ctx, plan, ociSnapshot); capErr != nil {
+		_ = os.RemoveAll(plan.staging)
+		return nil, capErr
+	}
 
 	// Both snapshot kinds carry the egress-owned state files (vault,
 	// recorded policy) — the snapshot must be a COMPLETE capture:
@@ -566,6 +570,26 @@ func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) error {
 		// unmeasurable inputs (e.g. a vanished state directory).
 		return nil //nolint:nilerr // unmeasurable footprint must not block the dump; the dump itself reports the precise error
 	}
+	return d.ensureStagingSpace(ctx, need)
+}
+
+// ensurePostDumpPackCapacity guards StateRoot before fsb-vm pack when a Diff
+// dump dirtied >1/3 of RAM (exceeding the optimistic 1x-RAM pre-pause gate).
+func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, ociSnapshot bool) error {
+	if !ociSnapshot || !plan.diffMemory {
+		return nil
+	}
+	var stagedUpperBytes int64
+	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+		if _, allocated, err := artifacts.AllocatedFileBytes(filepath.Join(plan.staging, name)); err == nil {
+			stagedUpperBytes += allocated
+		}
+	}
+	need := 2*stagedUpperBytes + 3*plan.memoryAllocatedBytes + (512 << 20)
+	return d.ensureStagingSpace(ctx, need)
+}
+
+func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	d.mu.RUnlock()
@@ -638,10 +662,8 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		if state.DirtyPagesTracked && diffMemorySnapshotEnabled() {
-			if _, hasParent, parentErr := readOCISnapfilesParent(d.ociRoot(), plan.sandboxID); parentErr == nil && hasParent {
-				return 3*upperBytes + (int64(mib) << 20) + (512 << 20), nil
-			}
+		if d.canUseDiffMemoryForFootprint(plan, state) {
+			return 3*upperBytes + (int64(mib) << 20) + (512 << 20), nil
 		}
 		return 3*(upperBytes+(int64(mib)<<20)) + (512 << 20), nil
 	}
@@ -838,8 +860,11 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		_ = os.RemoveAll(spillDir)
 	}
 
-	unlinkStaleDumpTargets(plan, vmstateTarget, memoryTarget, spillDir, jailDumpDir)
-	snapParent := d.resolveDiffSnapshotParent(plan, state, ociRoot, spillDir)
+	snapParent, prepErr := d.prepareDumpTargets(plan, state, ociRoot, vmstateTarget, memoryTarget, spillDir, jailDumpDir)
+	if prepErr != nil {
+		cleanupSpill()
+		return prepErr
+	}
 
 	// Clone the instance rootfs BEFORE pausing when the filesystem supports
 	// reflinks: the clone is atomic at the extent level (concurrent guest
@@ -1609,10 +1634,9 @@ var relocateSpilled = func(plan *dumpPlan, source, target string) error {
 	return copyFile(source, target)
 }
 
-// unlinkStaleDumpTargets removes any pre-existing host dump files before
-// CreateSnapshot because Firecracker opens existing memory targets with
-// truncate(false), which would merge a Diff dump onto stale bytes.
-func unlinkStaleDumpTargets(plan *dumpPlan, vmstateTarget, memoryTarget, spillDir, jailDumpDir string) {
+// Firecracker opens existing memory targets with truncate(false); fail closed
+// if a stale target cannot be removed before CreateSnapshot.
+func unlinkStaleDumpTargets(plan *dumpPlan, vmstateTarget, memoryTarget, spillDir, jailDumpDir string) error {
 	hostVMStateDump, hostMemoryDump := vmstateTarget, memoryTarget
 	if plan.jailed {
 		if plan.spilled {
@@ -1623,33 +1647,78 @@ func unlinkStaleDumpTargets(plan *dumpPlan, vmstateTarget, memoryTarget, spillDi
 			hostMemoryDump = filepath.Join(jailDumpDir, jailedDumpMemoryName)
 		}
 	}
-	_ = os.Remove(hostVMStateDump)
-	_ = os.Remove(hostMemoryDump)
+	for _, target := range []string{hostVMStateDump, hostMemoryDump} {
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove stale snapshot dump target %s: %w", target, err)
+		}
+	}
+	return nil
 }
 
-func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir string) ocitemplate.SnapfilesParent {
-	if !ociRoot || !state.DirtyPagesTracked || !diffMemorySnapshotEnabled() {
-		return ocitemplate.SnapfilesParent{}
+func (d *Driver) prepareDumpTargets(plan *dumpPlan, state *SandboxState, ociRoot bool, vmstateTarget, memoryTarget, spillDir, jailDumpDir string) (ocitemplate.SnapfilesParent, error) {
+	if err := unlinkStaleDumpTargets(plan, vmstateTarget, memoryTarget, spillDir, jailDumpDir); err != nil {
+		return ocitemplate.SnapfilesParent{}, err
 	}
-	candidate, ok, err := readOCISnapfilesParent(d.ociRoot(), plan.sandboxID)
+	return d.resolveDiffSnapshotParent(plan, state, ociRoot, spillDir, jailDumpDir), nil
+}
+
+func (d *Driver) diffSnapshotParent(sandboxID string, state *SandboxState, logFallback bool, probeFn func(string) bool, dirs ...string) (ocitemplate.SnapfilesParent, bool) {
+	if !state.DirtyPagesTracked || !diffMemorySnapshotEnabled() {
+		return ocitemplate.SnapfilesParent{}, false
+	}
+	candidate, ok, err := readOCISnapfilesParent(d.ociRoot(), sandboxID)
 	if err != nil {
-		klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unavailable", "sandboxID", plan.sandboxID, "err", err)
-		return ocitemplate.SnapfilesParent{}
+		if logFallback {
+			klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unavailable", "sandboxID", sandboxID, "err", err)
+		}
+		return ocitemplate.SnapfilesParent{}, false
 	}
 	if !ok {
+		return ocitemplate.SnapfilesParent{}, false
+	}
+	for _, dir := range dirs {
+		if dir != "" && !probeFn(dir) {
+			if logFallback {
+				klog.V(2).InfoS("falling back to full memory snapshot; filesystem lacks 4KiB SEEK_HOLE support", "sandboxID", sandboxID)
+			}
+			return ocitemplate.SnapfilesParent{}, false
+		}
+	}
+	return candidate, true
+}
+
+func (d *Driver) canUseDiffMemoryForFootprint(plan dumpPlan, state *SandboxState) bool {
+	stagingCheck := plan.staging
+	if stagingCheck == "" {
+		stagingCheck = plan.stateRoot
+	}
+	jailCheck := ""
+	if plan.jailed && plan.spillRoot == "" {
+		jailCheck = plan.jailRoot()
+	}
+	_, ok := d.diffSnapshotParent(plan.sandboxID, state, false, probeExistingOrAncestorSparseDir, stagingCheck, plan.spillRoot, jailCheck)
+	return ok
+}
+
+func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string) ocitemplate.SnapfilesParent {
+	if !ociRoot {
 		return ocitemplate.SnapfilesParent{}
 	}
-	if !probeSparseHoleDir(plan.staging) || (plan.spilled && !probeSparseHoleDir(spillDir)) {
-		klog.V(2).InfoS("falling back to full memory snapshot; staging/spill filesystem lacks 4KiB SEEK_HOLE support", "sandboxID", plan.sandboxID)
-		return ocitemplate.SnapfilesParent{}
+	spillCheck, jailCheck := "", ""
+	if plan.spilled {
+		spillCheck = spillDir
+	} else if plan.jailed {
+		jailCheck = jailDumpDir
 	}
-	plan.diffMemory = true
+	candidate, ok := d.diffSnapshotParent(plan.sandboxID, state, true, probeSparseHoleDir, plan.staging, spillCheck, jailCheck)
+	if ok {
+		plan.diffMemory = true
+	}
 	return candidate
 }
 
-// consumeDirtyTrackingForSnapshot clears DirtyPagesTracked in durable state
-// before CreateSnapshot because both Diff and Full snapshots reset KVM's dirty
-// bitmap relative to the loaded parent snapfiles.
+// Both Diff and Full CreateSnapshot reset KVM's dirty bitmap; persist
+// consumption before invoking Firecracker.
 func consumeDirtyTrackingForSnapshot(sandboxDir string, state *SandboxState, diffMemory bool) (string, error) {
 	if state.DirtyPagesTracked {
 		state.DirtyPagesTracked = false

@@ -150,10 +150,8 @@ func feedZeros(digest io.Writer, n int64, chunk []byte) error {
 	return nil
 }
 
-// AllocatedFileBytes returns the logical file size and allocated block bytes
-// (st_blocks*512, clamped to [0, logicalBytes]) via a single stat(2) call.
-// Avoiding an O(extents) SEEK_DATA/SEEK_HOLE walk prevents millions of lseek
-// syscalls on 4 KiB-fragmented multi-GiB Diff memory snapshots.
+// AllocatedFileBytes uses a single stat(2) instead of SEEK_DATA walking so
+// fragmented 4 KiB Diff dumps never incur O(extents) lseek overhead.
 func AllocatedFileBytes(path string) (logicalBytes, allocatedBytes int64, err error) {
 	info, err := os.Stat(path)
 	if err != nil {

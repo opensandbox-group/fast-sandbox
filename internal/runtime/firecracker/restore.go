@@ -293,11 +293,8 @@ func resolveRestoreSnapshotFiles(stateRoot, image string) (vmstate, memory strin
 // directory). In jailer mode the chroot fixes the working directory to the
 // jail root, so the snapshot files prepared under snapshots/ are addressed
 // with their chroot-relative paths.
-const disableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
-
 func diffMemorySnapshotEnabled() bool {
-	value := strings.TrimSpace(os.Getenv(disableDiffMemorySnapshotEnv))
-	return value != "1" && !strings.EqualFold(value, "true")
+	return artifacts.DiffMemorySnapshotEnabled(func(msg string) { klog.Warning(msg) })
 }
 
 func configureRestoreVM(ctx context.Context, client *Client, slot *fastletnetwork.Slot, vmstatePath, memoryPath string, jailed, trackDirtyPages bool) error {
