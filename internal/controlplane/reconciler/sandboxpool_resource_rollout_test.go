@@ -247,6 +247,7 @@ func TestResourcePoolReservationAllowsOtherCompletedDrains(t *testing.T) {
 			if test.reason == placement.DrainReasonPlannedUpgrade {
 				replacement := &newPods[0]
 				delete(replacement.Annotations, annotationPoolSurge)
+				replacement.Annotations[placement.AnnotationSurgeAdmission] = placement.SurgeAdmissionOpen
 				replacement.Annotations[annotationPoolAdoption] = poolAdoptionKey(drained.UID, "finished")
 				require.NoError(t, h.client.Update(ctx, replacement))
 				replacement.Status.Phase = corev1.PodRunning
@@ -402,9 +403,40 @@ func TestResourcePoolObsoletePendingCleanup(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(&snapshot, &pod)
 			}
-			require.Equal(t, tc.want, snapshot.canDeleteObsoletePending(&pod))
+			require.Equal(t, tc.want, snapshot.canDeleteObsoleteFastlet(&pod))
 		})
 	}
+}
+
+func TestResourcePoolObsoleteCrashLoopingSurgeCleanup(t *testing.T) {
+	pod := surgeTestPod("obsolete", "v2", true)
+	pod.Annotations[annotationPoolSurge] = poolAnnotationTrue
+	pod.Annotations[placement.AnnotationSurgeAdmission] = placement.SurgeAdmissionPending
+	pod.Spec.NodeName = "worker"
+	pod.Spec.Containers = []corev1.Container{{Name: "fastlet"}}
+	pod.Status.Conditions = nil
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "fastlet", RestartCount: 2, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	}}
+	identity := podIdentity(&pod)
+	s := resourcePoolSnapshot{revision: "v3", demand: poolDemand{observedFastlets: map[string]placement.FastletInfo{
+		identity: {LastHeartbeat: time.Now()},
+	}}}
+	require.True(t, s.canDeleteObsoleteFastlet(&pod), "a heartbeat alone does not open a fenced surge")
+	s.work = map[string][]*apiv1alpha2.Sandbox{identity: {{}}}
+	require.False(t, s.canDeleteObsoleteFastlet(&pod), "retain a Pod with a durable assignment")
+	s.work = nil
+	s.demand.observedFastlets[identity] = placement.FastletInfo{InFlightSlots: 1}
+	require.False(t, s.canDeleteObsoleteFastlet(&pod), "retain a Pod with an in-flight request")
+	delete(s.demand.observedFastlets, identity)
+	pod.Annotations[placement.AnnotationSurgeAdmission] = placement.SurgeAdmissionOpen
+	require.False(t, s.canDeleteObsoleteFastlet(&pod), "opening survives later crashes and lost observations")
+	delete(pod.Annotations, placement.AnnotationSurgeAdmission)
+	require.False(t, s.canDeleteObsoleteFastlet(&pod), "an older surge has unknown admission history")
+	pod.Annotations[placement.AnnotationSurgeAdmission] = placement.SurgeAdmissionOpen
+	pod.Status.Phase = corev1.PodPending
+	pod.Status.ContainerStatuses[0] = corev1.ContainerStatus{Name: "fastlet", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull"}}}
+	require.False(t, s.canDeleteObsoleteFastlet(&pod), "an open surge also stays protected if kubelet loses the prior container state")
 }
 
 func TestResourcePoolObsoletePendingCleanupRechecksBeforeDelete(t *testing.T) {
@@ -423,7 +455,7 @@ func TestResourcePoolObsoletePendingCleanupRechecksBeforeDelete(t *testing.T) {
 	s := resourcePoolSnapshot{pool: h.pool, revision: "v3", pods: []corev1.Pod{pod}}
 	plan, err := h.reconciler.planResourcePoolUpgrade(s, resourcePoolCapacity{target: 1})
 	require.NoError(t, err)
-	require.Equal(t, poolDeleteObsoletePending, plan.action.kind)
+	require.Equal(t, poolDeleteObsoleteFastlet, plan.action.kind)
 
 	current := pod.DeepCopy()
 	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(&pod), current))
@@ -571,7 +603,7 @@ func TestResourcePoolRetargetKeepsEarlyRemovalWhenSupersededPodLeaves(t *testing
 
 	plan, err := reconciler.planResourcePoolUpgrade(snapshot, resourcePoolCapacity{target: 2})
 	require.NoError(t, err)
-	require.Equal(t, poolDeleteObsoletePending, plan.action.kind)
+	require.Equal(t, poolDeleteObsoleteFastlet, plan.action.kind)
 	require.Equal(t, "v3", plan.status.TargetRevision)
 	require.Equal(t, record, plan.earlyRemoval)
 

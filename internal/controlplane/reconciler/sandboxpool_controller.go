@@ -1716,6 +1716,7 @@ func (r *SandboxPoolReconciler) constructPodWithResolvedResources(
 	delete(pod.Annotations, annotationPoolSurge)
 	delete(pod.Annotations, annotationPoolAdoption)
 	delete(pod.Annotations, annotationPoolRecovery)
+	delete(pod.Annotations, placement.AnnotationSurgeAdmission)
 	if err := stampFastletPodTemplateHash(pod); err != nil {
 		return nil, err
 	}

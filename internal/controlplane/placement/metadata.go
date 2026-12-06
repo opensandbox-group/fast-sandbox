@@ -19,6 +19,9 @@ const (
 	AnnotationDrainAckedID     = "fast-sandbox.io/drain-acked-id"
 	AnnotationPodTemplateHash  = "fast-sandbox.io/pod-template-hash"
 	AnnotationPoolEarlyRemoval = "fast-sandbox.io/pool-early-removal"
+	AnnotationSurgeAdmission   = "fast-sandbox.io/surge-admission"
+	SurgeAdmissionPending      = "pending"
+	SurgeAdmissionOpen         = "open"
 
 	DrainReasonScaleDown      = "scale-down"
 	DrainReasonPlannedUpgrade = "planned-upgrade"
@@ -37,6 +40,10 @@ type PoolEarlyRemoval struct {
 
 func PodDrainRequested(pod *corev1.Pod) bool {
 	return pod != nil && pod.Annotations[AnnotationDraining] == "true"
+}
+
+func PodAwaitingSurgeAdmission(pod *corev1.Pod) bool {
+	return pod != nil && pod.Annotations[AnnotationSurgeAdmission] == SurgeAdmissionPending
 }
 
 func PoolEarlyRemovalFromAnnotation(pool *apiv1alpha2.SandboxPool) (PoolEarlyRemoval, bool, error) {

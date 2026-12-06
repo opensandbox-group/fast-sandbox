@@ -124,6 +124,8 @@ The reservation retains `readyTargetPodsBefore` as a historical observation. A h
 
 For cleanup after a retarget, directly delete an obsolete Pending Pod if it is unbound or if it is a bound surge whose Fastlet container is waiting on its first failed image pull. The bound surge must have no observed Fastlet runtime activity. Both paths recheck Sandbox assignments through the durable assignment annotation and projected placement. Delete with both UID and resourceVersion preconditions on the verified Pod. A concurrent bind, startup, or ambiguous observation requires re-observation. A bound Fastlet that may have admitted work follows the regular drain and empty-ACK path.
 
+New ResourceAware surge Pods start with `fast-sandbox.io/surge-admission: pending`. Both placement paths exclude them until the Pool controller observes a ready Pod and healthy Fastlet admission, and persists `open`. The `open` record stays on that Pod UID for the rest of its lifetime. An obsolete surge whose runtime container is in `CrashLoopBackOff` can use the same direct cleanup when the Pod still has the controller's `pending` record and assignment and in-flight checks pass. An `open` Pod keeps normal drain protection. Existing surge Pods without the marker retain their previous cleanup rules. Upgrade the FastPath admission replicas before rolling out the controller that creates fenced surges, so every candidate reader honors the marker before it can be used for cleanup.
+
 ## 4. Reconcile flow and write order
 
 ```mermaid

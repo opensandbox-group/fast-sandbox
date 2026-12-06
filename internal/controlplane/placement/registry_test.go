@@ -45,7 +45,7 @@ func seedFastlet(tb testing.TB, registry *InMemoryRegistry, info FastletInfo) {
 		RuntimeName: info.RuntimeName, RuntimeProfileHash: info.RuntimeProfileHash,
 		ResourceProfileHash: info.ResourceProfileHash,
 		InfraRevision:       info.InfraRevision, PodReady: info.PodReady, PodObservedAt: info.PodObservedAt,
-		ResourceCapacity: info.ResourceCapacity,
+		ResourceCapacity: info.ResourceCapacity, AwaitingSurgeAdmission: info.AwaitingSurgeAdmission,
 	}
 	registry.UpsertPod(pod)
 	sequence := info.HeartbeatSequence
@@ -268,6 +268,18 @@ func TestTopKResourceAwareRequiresFreshOpenState(t *testing.T) {
 	selected := registry.TopK(resourceAwareCandidate("alpine:latest"), 10)
 	require.Len(t, selected, 1)
 	require.Equal(t, FastletID("open-cache-miss"), selected[0].ID)
+}
+
+func TestTopKWaitsForFirstSurgeAdmission(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	info := resourceAwareFastlet("surge", 0, fastletapi.AdmissionStateOpen, 1)
+	info.AwaitingSurgeAdmission = true
+	seedFastlet(t, registry, info)
+	request := resourceAwareCandidate("alpine:latest")
+	require.Empty(t, registry.TopK(request, 1))
+	info.AwaitingSurgeAdmission = false
+	registry.UpsertPod(info)
+	require.Len(t, registry.TopK(request, 1), 1)
 }
 
 func TestResourceSchedulabilityAppliesRejectionCooldownToEveryConsumer(t *testing.T) {

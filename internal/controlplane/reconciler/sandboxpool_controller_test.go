@@ -2034,6 +2034,11 @@ func (h *plannedUpgradeHarness) markSurgeReady(t *testing.T) {
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	require.NoError(t, h.client.Status().Update(t.Context(), &pod))
 	seedControllerRegistry(t, h.registry, resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, *h.now))
+	if placement.PodAwaitingSurgeAdmission(&pod) {
+		_, err := h.reconciler.Reconcile(t.Context(), poolRequest(h.pool))
+		require.NoError(t, err)
+		require.Equal(t, placement.SurgeAdmissionOpen, getFastletPod(t, h.client, pod.Name).Annotations[placement.AnnotationSurgeAdmission])
+	}
 }
 
 func TestReconcileInvalidPoolConditionAndTerminalPodCleanup(t *testing.T) {

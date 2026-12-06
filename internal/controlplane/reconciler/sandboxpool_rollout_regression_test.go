@@ -85,6 +85,7 @@ func TestRolloutRegressionProtectsAdoptedReplacementUntilOldExits(t *testing.T) 
 			observeEmpty(&replacement)
 			reconcile()
 			reconcile()
+			reconcile()
 
 			old := getFastletPod(t, h.client, "old-0")
 			drainID := old.Annotations[placement.AnnotationDrainID]
@@ -184,6 +185,7 @@ func TestRolloutRegressionSuccessiveUpgradesPreserveAdoption(t *testing.T) {
 			markReady(b, "10.0.1.98")
 			reconcile()
 			reconcile()
+			reconcile()
 			a := getFastletPod(t, h.client, "old-0")
 			adoption := poolAdoptionKey(a.UID, a.Annotations[placement.AnnotationDrainID])
 			require.NotEmpty(t, a.Annotations[placement.AnnotationDrainID])
@@ -201,6 +203,9 @@ func TestRolloutRegressionSuccessiveUpgradesPreserveAdoption(t *testing.T) {
 				c = &templates[1]
 			}
 			markReady(c, "10.0.1.99")
+			reconcile()
+			c = getFastletPod(t, h.client, c.Name)
+			require.Equal(t, placement.SurgeAdmissionOpen, c.Annotations[placement.AnnotationSurgeAdmission])
 			if alreadyDraining {
 				const drainID = "persisted-retirement-of-b"
 				require.NoError(t, h.reconciler.startResourcePoolDrain(ctx, resourcePoolAction{
