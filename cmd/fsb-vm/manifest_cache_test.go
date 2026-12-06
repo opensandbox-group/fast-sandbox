@@ -402,7 +402,7 @@ func TestManifestCacheEvictsOldestEntriesByBytesAndCount(t *testing.T) {
 				}
 			}
 			// A read refreshes recency, so a recently reused entry beats a newer write.
-			if _, ok := readCachedManifest(paths[0]); !ok {
+			if _, ok := readCachedManifest(paths[0], 0); !ok {
 				t.Fatal("cache read failed")
 			}
 			if err := trimManifestCache(root, limit.bytes, limit.files); err != nil {

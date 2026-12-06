@@ -39,6 +39,17 @@ import (
 // bootPollInterval is the VM state polling interval after start/resume.
 const bootPollInterval = 250 * time.Millisecond
 
+func isPathWithinDir(target, dir string) bool {
+	if target == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // Driver starts one Firecracker microVM per Sandbox create request,
 // restored from the golden snapshot set (or an instance checkpoint on
 // resume). The VM runs in the Fastlet Pod; nothing is pre-warmed.
@@ -132,6 +143,10 @@ type Driver struct {
 	// tests to hold publication mid-flight and prove EnsureSandbox does not
 	// wait for it.
 	writeVMMetadataPayload func(file *os.File, payload []byte) error
+	// reflinkQualified records whether StateRoot passed a FICLONE probe during
+	// Initialize, enabling strict reflink policy for frozen upper captures by
+	// default on qualified nodes. Guarded by mu.
+	reflinkQualified bool
 }
 
 // defaultImageGCInterval bounds the image cache by usage without coupling GC
@@ -184,6 +199,8 @@ func (d *Driver) Initialize(ctx context.Context, _ string) error {
 			return fmt.Errorf("validate Firecracker StateRoot storage: %w", err)
 		}
 	}
+	d.reflinkQualified = probeReflinkDir(d.config.StateRoot)
+	klog.InfoS("firecracker state root reflink probe completed", "stateRoot", d.config.StateRoot, "reflinkQualified", d.reflinkQualified)
 	d.initialized = true
 	interval := d.imageGCInterval
 	d.gcStop = make(chan struct{})
@@ -200,6 +217,16 @@ func (d *Driver) Initialize(ctx context.Context, _ string) error {
 	d.mu.Unlock()
 	go d.imageGCLoop(interval, stop)
 	return nil
+}
+
+// upperCopyPolicy returns the reflink/fallback policy for frozen OCI upper
+// captures on this node, defaulting to strict reflink on nodes whose StateRoot
+// passed the FICLONE probe unless explicitly overridden by environment flags.
+func (d *Driver) upperCopyPolicy() upperCopyPolicy {
+	d.mu.RLock()
+	qualified := d.reflinkQualified
+	d.mu.RUnlock()
+	return resolveUpperCopyPolicy(qualified)
 }
 
 // touchImage records a use of a cached image for the LFU eviction order. It
@@ -420,8 +447,10 @@ func (d *Driver) ProbeCapabilities(ctx context.Context) CapabilityReport {
 		{"/dev/net/tun", "TapDeviceUnavailable"},
 		{config.BinaryPath, "RuntimeBinaryUnavailable"},
 	}
-	// The node-side kernel is optional; only a pinned path is probed.
-	if config.KernelPath != "" {
+	// Probe only standalone operator-pinned kernel paths; a managed subdir
+	// under VMMDir (e.g. {vmmDir}/kernels) is optional for Full restores and
+	// checked on rootfs-only cold boots so rolling upgrades do not degrade nodes.
+	if config.KernelPath != "" && !isPathWithinDir(config.KernelPath, config.VMMDir) {
 		checks = append(checks, struct {
 			path   string
 			reason string
@@ -845,6 +874,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	// configuration (the preparation VM's static IP is baked into the guest
 	// state), and the NIC host tap is replaced per instance via the load
 	// request's network_overrides. Nothing else is injected into the rootfs.
+	trackDirtyPages := isOCI && !restoreMetadata.IsRootfsOnly() && diffMemorySnapshotEnabled()
 	state := &SandboxState{
 		VMM:    selectedVMM,
 		Config: *config,
@@ -852,8 +882,9 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			SlotID: slot.ID, NamespacePath: slot.HostNetNSPath, IP: slot.IP, Gateway: slot.Gateway,
 			DNSPath: slot.DNSPath, PrivateCIDR: slot.PrivateCIDR, HostVeth: slot.HostVeth,
 		}},
-		Phase:      PhaseStarting,
-		APIAddress: apiAddress, CreatedAt: time.Now().Unix(),
+		Phase:             PhaseStarting,
+		DirtyPagesTracked: trackDirtyPages,
+		APIAddress:        apiAddress, CreatedAt: time.Now().Unix(),
 		InfraServices: infraServices, InfraDiagnostics: infraDiagnostics,
 	}
 	// Full restores execute the kernel already present in RAM, not KernelPath.
@@ -966,7 +997,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	if restoreMetadata.IsRootfsOnly() {
 		err = configureRootfsVM(loadCtx, client, slot, restoreMetadata, rootfsKernel, rootfsDriveName, jailRoot != "")
 	} else {
-		err = configureRestoreVM(loadCtx, client, slot, vmstatePath, memoryPath, jailRoot != "")
+		err = configureRestoreVM(loadCtx, client, slot, vmstatePath, memoryPath, jailRoot != "", trackDirtyPages)
 	}
 	finishLoad(err)
 	if err != nil {

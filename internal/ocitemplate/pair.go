@@ -26,6 +26,9 @@ const (
 	// published pair so checkpoint lineages keep the boundary that keeps
 	// base blobs shared across sandboxes.
 	AnnotationRootfsBaseLayers = "io.fast-sandbox.rootfs.base-layers"
+	// AnnotationSnapfilesBaseLayers records how many bottom layers of a
+	// snapfiles manifest belong to the immutable template base.
+	AnnotationSnapfilesBaseLayers = "io.fast-sandbox.snapfiles.base-layers"
 )
 
 // validatePairID validates both derived tag names, including the registry tag length

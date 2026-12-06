@@ -11,6 +11,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"fast-sandbox/internal/ocitemplate"
 )
 
 // OverlayBDBSConfig is overlaybd's device config (config.v1.json). The schema
@@ -259,6 +261,43 @@ func writeBuildSnapfilesConfig(ctx context.Context, workDir string, sizeGiB int)
 		Lowers:     []OverlayBDBSConfigLower{},
 		Upper:      OverlayBDBSConfigUpper{Index: indexFile, Data: dataFile, Vsize: sizeGiB},
 		ResultFile: filepath.Join(workDir, "snapfiles."+overlaybdResultName),
+	}
+	return writeConfig(filepath.Join(workDir, snapfilesConfigName), config)
+}
+
+// writeIncrementalSnapfilesConfig stacks a writable hybrid upper on top of an
+// existing snapfiles lower chain so a Diff memory snapshot updates only the
+// modified blocks in the preallocated ext4 memfile.
+func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent *ocitemplate.SnapfilesParent) (string, error) {
+	if parent == nil {
+		return "", fmt.Errorf("incremental snapfiles config requires a parent stack")
+	}
+	if parent.VirtualSizeBytes <= 0 || parent.VirtualSizeBytes%(1<<30) != 0 {
+		return "", fmt.Errorf("snapfiles parent virtual size %d must be a positive whole GiB", parent.VirtualSizeBytes)
+	}
+	sizeGiB := int(parent.VirtualSizeBytes >> 30)
+	ref, err := parseRegistryReference(parent.Repository + ":parent")
+	if err != nil {
+		return "", err
+	}
+	lowers := make([]lowerLayer, 0, len(parent.Lowers))
+	for _, layer := range parent.Lowers {
+		lowers = append(lowers, lowerLayer{Digest: layer.Digest.String(), Size: layer.Size})
+	}
+	resolved := resolvedImage{
+		Lowers:      lowers,
+		RepoBlobURL: repoBlobURL(ref, global.plainHTTP),
+		BaseLayers:  parent.BaseLayers,
+	}
+	dataFile, indexFile := buildUpperPaths(workDir, "snapfiles")
+	if err := createHybridUpper(ctx, global.overlaybdCreate, dataFile, indexFile, sizeGiB); err != nil {
+		return "", err
+	}
+	config := OverlayBDBSConfig{
+		RepoBlobURL: resolved.RepoBlobURL,
+		Lowers:      cachedLowers(workDir, resolved),
+		Upper:       OverlayBDBSConfigUpper{Index: indexFile, Data: dataFile, Vsize: sizeGiB},
+		ResultFile:  filepath.Join(workDir, "snapfiles."+overlaybdResultName),
 	}
 	return writeConfig(filepath.Join(workDir, snapfilesConfigName), config)
 }

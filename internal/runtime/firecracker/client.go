@@ -55,6 +55,7 @@ type SnapshotNetworkOverride struct {
 type SnapshotLoadRequest struct {
 	SnapshotPath     string                    `json:"snapshot_path"`
 	MemBackend       SnapshotMemBackend        `json:"mem_backend"`
+	TrackDirtyPages  bool                      `json:"track_dirty_pages,omitempty"`
 	ResumeVM         bool                      `json:"resume_vm"`
 	NetworkOverrides []SnapshotNetworkOverride `json:"network_overrides,omitempty"`
 }
@@ -63,7 +64,7 @@ type SnapshotLoadRequest struct {
 // the golden snapshot preparation path (E2E self-bootstrap): cold-boot a
 // preparation VM, pause it, and dump vmstate + memory.
 type SnapshotCreateRequest struct {
-	SnapshotType string `json:"snapshot_type"` // "Full"
+	SnapshotType string `json:"snapshot_type"` // "Full" or "Diff"
 	SnapshotPath string `json:"snapshot_path"`
 	MemFilePath  string `json:"mem_file_path"`
 }

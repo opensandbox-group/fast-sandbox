@@ -344,10 +344,10 @@ func checkStateRootFS(report *Report, probes Probes, config CheckConfig) {
 	}
 }
 
-// checkAssets verifies the installed Firecracker binaries run. The node
-// carries no guest kernel — snapshots bake their own and restore never
-// boots one (#84). The manager installs missing assets before the checks;
-// in check-only mode a missing install surfaces here.
+// checkAssets verifies the installed Firecracker binaries run. The manager
+// installs missing assets (VMM binaries and bundled guest kernels under
+// {AssetsDir}/kernels) before the checks; in check-only mode a missing binary
+// install surfaces here.
 func checkAssets(report *Report, config CheckConfig, probes Probes) {
 	binary := filepath.Join(config.AssetsDir, assetFirecracker)
 	jailer := filepath.Join(config.AssetsDir, assetJailer)

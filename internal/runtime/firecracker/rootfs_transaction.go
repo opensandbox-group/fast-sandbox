@@ -93,11 +93,13 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	// Use the host monotonic time before sending as a conservative lease boundary to avoid acknowledging Pause after freeze expires.
-	freezeDeadline := time.Now().Add(time.Duration(t.Request.LeaseMillis) * time.Millisecond)
 	if err = t.record(captureFreezing); err != nil {
 		return err
 	}
+	// Use the host monotonic time right before sending FreezeAndWait as a
+	// conservative lease boundary so journal persistence never consumes the
+	// guest's freeze lease.
+	freezeDeadline := time.Now().Add(time.Duration(t.Request.LeaseMillis) * time.Millisecond)
 	freezeAttempted = true
 	freezeCtx, finishFreeze := startStage(ctx, "snapshot.guest_freeze")
 	response, freezeErr := t.Guest.FreezeAndWait(freezeCtx, t.Request)

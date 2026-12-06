@@ -324,3 +324,25 @@ func TestRootfsCaptureRecordsFailedStageOnItsOwnSpan(t *testing.T) {
 		})
 	}
 }
+
+type slowFreezingProgress struct {
+	delay time.Duration
+}
+
+func (s slowFreezingProgress) Record(phase capturePhase) error {
+	if phase == captureFreezing {
+		time.Sleep(s.delay)
+	}
+	return nil
+}
+
+func (s slowFreezingProgress) Quarantine(error) error { return nil }
+
+func TestRootfsCaptureFreezingJournalPersistDoesNotConsumeGuestFreezeLease(t *testing.T) {
+	f := &captureFixture{}
+	tx := f.transaction()
+	tx.Progress = slowFreezingProgress{delay: 45 * time.Millisecond}
+	tx.Request.LeaseMillis = 30
+	require.NoError(t, tx.run(t.Context()))
+	require.Equal(t, []string{"verify", "freeze", "pause", "flush", "cut", "resume", "thaw", "release"}, f.calls)
+}

@@ -21,7 +21,8 @@
 #   - Linux x86_64 with /dev/kvm (root; the script re-invokes itself with sudo)
 #   - docker (default mode only: image prep + builder container),
 #   - --local mode instead needs on the host: go, oci2rootfs, firecracker
-#     (v1.16.x), the guest kernel at /usr/local/share/firecracker/vmlinux.bin,
+#     (v1.16.x), the guest kernel under /opt/fast-sandbox/firecracker/kernels
+#     (or legacy /usr/local/share/firecracker/vmlinux.bin),
 #     e2fsprogs, jq (manifest display/assertions)
 #
 # Usage:
@@ -147,10 +148,21 @@ if [[ "$LOCAL_MODE" -eq 1 ]]; then
             "$WORK/sandboxtemplate-builder"
     }
 else
+    log "preparing guest kernel from $KERNEL_URL"
+    mkdir -p "$WORK/kernels"
+    KERNEL_FILE="$(basename "${KERNEL_URL%%\?*}")"
+    [[ -n "$KERNEL_FILE" ]] || KERNEL_FILE="vmlinux.bin"
+    if [[ ! -f "$WORK/kernels/$KERNEL_FILE" ]]; then
+        curl -fsSL --retry 5 "$KERNEL_URL" -o "$WORK/kernels/$KERNEL_FILE" || die "kernel download failed: $KERNEL_URL"
+        chmod 0644 "$WORK/kernels/$KERNEL_FILE"
+    fi
+    if [[ "$KERNEL_FILE" != "vmlinux.bin" ]]; then
+        ln -sf "$KERNEL_FILE" "$WORK/kernels/vmlinux.bin"
+    fi
     log "building builder image from build/Dockerfile.sandboxtemplate-builder"
     (cd "$REPO_ROOT" && make images COMPONENT=sandboxtemplate-builder \
         SANDBOX_TEMPLATE_BUILDER_IMAGE="$BUILDER_IMAGE" \
-        DOCKER_BUILD_FLAGS="--progress=plain --build-arg KERNEL_URL=$(printf '%q' "$KERNEL_URL")") || die "docker build failed"
+        DOCKER_BUILD_FLAGS="--progress=plain") || die "docker build failed"
     run_pipeline() {
         local fmt_dir=$1
         docker run --rm \
@@ -158,6 +170,7 @@ else
             --device /dev/kvm:/dev/kvm \
             --device /dev/net/tun:/dev/net/tun \
             -v "$WORK/input":/input:ro \
+            -v "$WORK/kernels":/opt/fast-sandbox/firecracker/kernels:ro \
             -v "$fmt_dir/build":/build \
             -e SANDBOX_TEMPLATE_SPEC="$(cat "$fmt_dir/spec.json")" \
             -e SANDBOX_TEMPLATE_WORKDIR=/build \

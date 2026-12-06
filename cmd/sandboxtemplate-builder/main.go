@@ -51,9 +51,11 @@ const (
 
 // Tool paths inside the builder image.
 const (
-	oci2rootfsBin = "oci2rootfs"
-	awsBin        = "aws"
-	kernelDir     = "/usr/local/share/firecracker"
+	oci2rootfsBin    = "oci2rootfs"
+	awsBin           = "aws"
+	defaultKernelDir = "/opt/fast-sandbox/firecracker/kernels"
+	legacyKernelDir  = "/usr/local/share/firecracker"
+	kernelDirEnv     = "FAST_SANDBOX_KERNEL_DIR"
 )
 
 var firecrackerBin = "firecracker"
