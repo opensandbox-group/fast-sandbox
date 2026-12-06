@@ -3,6 +3,7 @@ package memoryreclaim
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -104,19 +105,19 @@ func ConfigFromEnv() (Config, error) {
 
 // Validate checks bounds and ordering invariants of Config.
 func (c Config) Validate() error {
-	if c.SoftWatermark <= 0 || c.SoftWatermark >= 1 || c.TargetWatermark <= 0 || c.TargetWatermark >= c.SoftWatermark {
+	if !(c.TargetWatermark > 0 && c.TargetWatermark < c.SoftWatermark && c.SoftWatermark < 1) {
 		return errors.New("soft memory reclaim watermarks must satisfy 0 < target < soft < 1")
 	}
 	if c.Interval <= 0 || c.IdleDuration <= 0 {
 		return errors.New("soft memory reclaim interval and idle duration must be positive")
 	}
-	if c.IdleCPUThreshold <= 0 || c.ActiveCPUThreshold <= c.IdleCPUThreshold || c.ActiveCPUThreshold > 1 {
+	if !(c.IdleCPUThreshold > 0 && c.IdleCPUThreshold < c.ActiveCPUThreshold && c.ActiveCPUThreshold <= 1) {
 		return errors.New("soft memory reclaim CPU thresholds must satisfy 0 < idle < active <= 1")
 	}
 	if c.BalloonSafetyFloorMiB <= 0 {
 		return errors.New("balloon safety floor must be positive")
 	}
-	if c.BalloonInflateRatio <= 0 || c.BalloonInflateRatio > 0.95 {
+	if !(c.BalloonInflateRatio > 0 && c.BalloonInflateRatio <= 0.95) {
 		return errors.New("balloon inflate ratio must be in (0, 0.95]")
 	}
 	if c.BalloonMinStepMiB <= 0 || c.BalloonMaxStepMiB < c.BalloonMinStepMiB {
@@ -145,6 +146,9 @@ func parseFloatEnv(name string, target *float64) error {
 	val, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
 		return fmt.Errorf("parse %s: %w", name, err)
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return fmt.Errorf("parse %s: must be a finite number", name)
 	}
 	*target = val
 	return nil

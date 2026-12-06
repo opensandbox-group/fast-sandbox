@@ -3,6 +3,7 @@ package memoryreclaim
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -29,6 +30,31 @@ func TestConfigFromEnvDisabledByDefault(t *testing.T) {
 	t.Setenv(EnvTargetWatermark, "0.80")
 	_, err = ConfigFromEnv()
 	require.Error(t, err)
+
+	for _, bad := range []string{"NaN", "Inf", "-Inf"} {
+		t.Setenv(EnvSoftWatermark, "0.78")
+		t.Setenv(EnvTargetWatermark, bad)
+		_, err = ConfigFromEnv()
+		require.Error(t, err)
+
+		t.Setenv(EnvSoftWatermark, bad)
+		t.Setenv(EnvTargetWatermark, "0.70")
+		_, err = ConfigFromEnv()
+		require.Error(t, err)
+	}
+
+	for _, mutate := range []func(*Config){
+		func(c *Config) { c.SoftWatermark = math.NaN() },
+		func(c *Config) { c.TargetWatermark = math.NaN() },
+		func(c *Config) { c.SoftWatermark = math.Inf(1) },
+		func(c *Config) { c.IdleCPUThreshold = math.NaN() },
+		func(c *Config) { c.ActiveCPUThreshold = math.NaN() },
+		func(c *Config) { c.BalloonInflateRatio = math.NaN() },
+	} {
+		invalid := DefaultConfig()
+		mutate(&invalid)
+		require.Error(t, invalid.Validate())
+	}
 }
 
 func TestReclaimerBelowWatermarkAndDeletedSandboxNoSideEffects(t *testing.T) {
