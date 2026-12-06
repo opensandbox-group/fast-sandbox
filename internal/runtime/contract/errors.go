@@ -38,4 +38,11 @@ var (
 	// process is shutting down; drivers preserve staging and cache pins on disk
 	// so same-Pod restart recovery can resume publication.
 	ErrFastletShutdown = errors.New("fastlet process is shutting down")
+	// ErrBalloonUnsupported reports that the runtime instance has no configured
+	// virtio-balloon device or the runtime does not expose balloon control.
+	ErrBalloonUnsupported = errors.New("sandbox runtime does not support memory ballooning")
+	// ErrBalloonStatsDisabled reports that the virtio-balloon device was
+	// configured without statistics polling at boot (stats_polling_interval_s=0)
+	// and therefore cannot toggle or report guest memory statistics at runtime.
+	ErrBalloonStatsDisabled = errors.New("sandbox balloon statistics are disabled")
 )

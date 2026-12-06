@@ -1,0 +1,137 @@
+package firecracker
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
+)
+
+func seedRunningSandboxState(t *testing.T, stateRoot, sandboxID, apiSocket string) {
+	t.Helper()
+	dir, err := ensureSandboxDir(stateRoot, sandboxID)
+	require.NoError(t, err)
+	state := &SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID},
+		},
+		Phase:      PhaseRunning,
+		APIAddress: apiSocket,
+		CreatedAt:  1,
+	}
+	require.NoError(t, saveState(dir, state))
+}
+
+func TestDriverBalloonOperations(t *testing.T) {
+	stateRoot := t.TempDir()
+	var gotAmount int
+	var gotInterval int
+
+	socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/balloon":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":65535,"free_page_reporting":true}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/balloon":
+			var req BalloonUpdateRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotAmount = req.AmountMiB
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPatch && r.URL.Path == "/balloon/statistics":
+			var req BalloonStatsUpdateRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotInterval = req.StatsPollingIntervalS
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/balloon/statistics":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"target_pages":65536,"actual_pages":65536,"target_mib":256,"actual_mib":256,"available_memory":1073741824,"free_memory":536870912,"total_memory":2147483648,"disk_caches":536870912,"oom_kill":0,"alloc_stall":1}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	seedRunningSandboxState(t, stateRoot, "sb-balloon", socket)
+	driver := &Driver{
+		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
+		newClient: NewClient,
+	}
+
+	cfg, err := driver.GetBalloonConfig(context.Background(), "sb-balloon")
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.BalloonConfig{
+		AmountMiB:             0,
+		DeflateOnOOM:          true,
+		StatsPollingIntervalS: 65535,
+		FreePageReporting:     true,
+	}, cfg)
+
+	require.NoError(t, driver.UpdateBalloon(context.Background(), "sb-balloon", 256))
+	require.Equal(t, 256, gotAmount)
+
+	require.NoError(t, driver.UpdateBalloonStatsInterval(context.Background(), "sb-balloon", 2))
+	require.Equal(t, 2, gotInterval)
+
+	stats, err := driver.GetBalloonStats(context.Background(), "sb-balloon")
+	require.NoError(t, err)
+	require.Equal(t, 256, stats.ActualMiB)
+	require.Equal(t, uint64(1073741824), stats.AvailableMemoryBytes)
+	require.Equal(t, uint64(536870912), stats.DiskCachesBytes)
+	require.Equal(t, uint64(1), stats.AllocStall)
+}
+
+func TestDriverBalloonUnsupportedAndDisabledMapping(t *testing.T) {
+	stateRoot := t.TempDir()
+	socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"fault_message":"device not configured or stats disabled"}`))
+	})
+	seedRunningSandboxState(t, stateRoot, "sb-legacy", socket)
+	driver := &Driver{
+		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
+		newClient: NewClient,
+	}
+
+	_, err := driver.GetBalloonConfig(context.Background(), "sb-legacy")
+	require.ErrorIs(t, err, runtimecontract.ErrBalloonUnsupported)
+
+	err = driver.UpdateBalloon(context.Background(), "sb-legacy", 128)
+	require.ErrorIs(t, err, runtimecontract.ErrBalloonUnsupported)
+
+	err = driver.UpdateBalloonStatsInterval(context.Background(), "sb-legacy", 2)
+	require.ErrorIs(t, err, runtimecontract.ErrBalloonStatsDisabled)
+
+	_, err = driver.GetBalloonStats(context.Background(), "sb-legacy")
+	require.ErrorIs(t, err, runtimecontract.ErrBalloonStatsDisabled)
+
+	_, err = driver.GetBalloonConfig(context.Background(), "missing")
+	require.ErrorIs(t, err, runtimecontract.ErrSandboxNotFound)
+
+	require.ErrorIs(t, driver.UpdateBalloon(context.Background(), "sb-legacy", -1), ErrInvalidConfig)
+	require.ErrorIs(t, driver.UpdateBalloonStatsInterval(context.Background(), "sb-legacy", 70000), ErrInvalidConfig)
+}
+
+func TestDriverUpdateBalloonValidation400NotMappedToUnsupported(t *testing.T) {
+	stateRoot := t.TempDir()
+	socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"fault_message":"The requested balloon amount is greater than the VM memory"}`))
+	})
+	seedRunningSandboxState(t, stateRoot, "sb-range", socket)
+	driver := &Driver{
+		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
+		newClient: NewClient,
+	}
+
+	err := driver.UpdateBalloon(context.Background(), "sb-range", 99999)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, runtimecontract.ErrBalloonUnsupported)
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+}

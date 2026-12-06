@@ -19,6 +19,13 @@ const (
 	// advertise FPR kernel support during template build.
 	FreePageReportingUnavailableWarning = "guest free-page reporting unavailable; snapshot will retain legacy memory behavior"
 
+	// DefaultBalloonStatsIdleIntervalSeconds is the maximum u16 polling
+	// interval (~18.2 hours). Firecracker only negotiates VIRTIO_BALLOON_F_STATS_VQ
+	// when stats_polling_interval_s > 0 at boot and rejects 0 <-> non-zero
+	// runtime transitions, so parking at 65535 enables runtime stats polling
+	// for soft memory reclamation with negligible idle overhead.
+	DefaultBalloonStatsIdleIntervalSeconds = 65535
+
 	pathMachineConfig = "/machine-config"
 	pathBalloon       = "/balloon"
 	pathEntropy       = "/entropy"
@@ -44,12 +51,14 @@ type BuildBootSpec struct {
 }
 
 // FreePageReportingBalloon returns the zero-target Firecracker PUT /balloon
-// configuration that enables free-page reporting with stats polling disabled.
+// configuration that enables free-page reporting and negotiates the stats
+// virtqueue at the maximum idle polling interval so runtime L1 reclamation can
+// shorten and re-park stats polling without template rebuilds.
 func FreePageReportingBalloon() map[string]any {
 	return map[string]any{
 		"amount_mib":               0,
 		"deflate_on_oom":           true,
-		"stats_polling_interval_s": 0,
+		"stats_polling_interval_s": DefaultBalloonStatsIdleIntervalSeconds,
 		"free_page_reporting":      true,
 	}
 }
