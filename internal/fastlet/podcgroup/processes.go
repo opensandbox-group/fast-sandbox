@@ -148,5 +148,6 @@ func resolveV1PidsRoot(root string) (string, error) {
 	if match == "" {
 		return "", fmt.Errorf("locate pids hierarchy below %q: %w", root, fs.ErrNotExist)
 	}
-	return match, nil
+	// WalkDir does not descend into a symlink root.
+	return filepath.EvalSymlinks(match)
 }

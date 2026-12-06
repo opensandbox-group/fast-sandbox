@@ -138,6 +138,19 @@ func TestVerifySandboxProcessesAbsentResolvesV1CoMountedPidsHierarchy(t *testing
 	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "multiple cgroup v1 pids hierarchies")
 }
 
+func TestVerifySandboxProcessesAbsentFollowsV1PidsRootSymlink(t *testing.T) {
+	root := t.TempDir()
+	hierarchy := filepath.Join(root, "cpu,pids")
+	slice := "kubepods-pod" + strings.ReplaceAll(testPodUID, "-", "_") + ".slice"
+	literal := filepath.Join(hierarchy, "system.slice", slice+":fast-sandbox:"+sandboxCgroupName("sandbox-a"))
+	require.NoError(t, os.MkdirAll(literal, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(hierarchy, "cgroup.procs"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(literal, "pids.current"), []byte("1\n"), 0o600))
+	require.NoError(t, os.Symlink(filepath.Base(hierarchy), filepath.Join(root, "pids")))
+
+	require.ErrorContains(t, VerifySandboxProcessesAbsent(root, testPodUID, "sandbox-a", ""), "still contains processes")
+}
+
 func TestVerifyCgroupEmptyDistinguishesMissingDirFromMissingControlFile(t *testing.T) {
 	for _, unified := range []bool{true, false} {
 		dir := filepath.Join(t.TempDir(), "sandbox.scope")
