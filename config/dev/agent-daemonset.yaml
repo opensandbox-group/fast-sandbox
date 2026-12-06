@@ -179,6 +179,12 @@ spec:
               fieldPath: metadata.uid
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "false"
+        # Keep in sync with overlaybd-ublkd so readiness waits through the full
+        # startup recovery window when OVERLAYBD_RECOVERY_TIMEOUT is customized.
+        - name: OVERLAYBD_RECOVERY_MODE
+          value: "auto"
+        - name: OVERLAYBD_RECOVERY_TIMEOUT
+          value: "60"
         - name: FAST_SANDBOX_AGENT_CONFIG
           value: /etc/fast-sandbox/agent-config/agent.yaml
         # Node readiness: spec.nodeName enables the host-check loop (the

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"fast-sandbox/internal/ublkd"
 )
 
 // acquireClient wires Acquire/Release to a fake transport, no daemon needed.
@@ -142,4 +144,83 @@ func TestListRetriesDialErrorsAcrossRestart(t *testing.T) {
 	require.Equal(t, 2, attempts)
 	require.Len(t, devices, 1)
 	require.Equal(t, 3, devices[0].DevID)
+}
+
+func TestReleaseNeverRetriesDialError(t *testing.T) {
+	attempts := 0
+	client := acquireClient(t, func(*http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+		}
+		return fenceReply(200, `{"ok":true,"refcount":0}`), nil
+	})
+	client.dialRetryBudget = time.Second
+
+	err := client.Release(context.Background(), 7)
+	require.Error(t, err)
+	require.True(t, ublkd.IsDialError(err), "Release must preserve dial error for caller ownership revalidation")
+	require.Equal(t, 1, attempts, "Release must never resend a bare dev_id across a daemon restart")
+}
+
+func TestDelNeverRetriesDialError(t *testing.T) {
+	attempts := 0
+	client := acquireClient(t, func(*http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &net.OpError{Op: "dial", Err: errors.New("no such file or directory")}
+		}
+		return fenceReply(200, `{"ok":true}`), nil
+	})
+	client.dialRetryBudget = time.Second
+
+	err := client.Del(context.Background(), 7)
+	require.Error(t, err)
+	require.True(t, ublkd.IsDialError(err), "Del must preserve dial error for caller ownership revalidation")
+	require.Equal(t, 1, attempts, "Del must never resend a bare dev_id across a daemon restart")
+}
+
+// Regression test: if ublkd restarts between List and Release and reassigns the
+// old dev_id to another sandbox, Release must return the dial error rather than
+// retrying the stale dev_id so the next cleanup pass revalidates ownership.
+func TestReleaseOwnedDevicesByConfigRevalidatesAfterDialError(t *testing.T) {
+	const (
+		sbAConfig = "/state/sb-a/rootfs.config.v1.json"
+		sbBConfig = "/state/sb-b/rootfs.config.v1.json"
+	)
+	listCalls := 0
+	var releasedIDs []int
+	client := acquireClient(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/list":
+			listCalls++
+			if listCalls == 1 {
+				return fenceReply(200, `{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"`+sbAConfig+`"}]}`), nil
+			}
+			// Replacement daemon reassigned dev_id 7 to sb-b and recovered sb-a as dev_id 11.
+			return fenceReply(200, `{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"`+sbBConfig+`"},{"dev_id":11,"dev":"/dev/ublkb11","config":"`+sbAConfig+`"}]}`), nil
+		case "/v1/release":
+			var body map[string]int
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			if listCalls == 1 {
+				return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+			}
+			releasedIDs = append(releasedIDs, body["dev_id"])
+			return fenceReply(200, `{"ok":true,"refcount":0}`), nil
+		default:
+			t.Fatalf("unexpected ublkd path %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	client.dialRetryBudget = time.Second
+
+	_, err := releaseOwnedDevicesByConfig(context.Background(), client, sbAConfig)
+	require.Error(t, err)
+	require.True(t, ublkd.IsDialError(err))
+	require.Empty(t, releasedIDs, "stale dev_id 7 must never be retried after dial error")
+
+	matches, err := releaseOwnedDevicesByConfig(context.Background(), client, sbAConfig)
+	require.NoError(t, err)
+	require.Equal(t, 1, matches)
+	require.Equal(t, []int{11}, releasedIDs, "fresh ownership lookup must release only sb-a's current dev_id")
 }

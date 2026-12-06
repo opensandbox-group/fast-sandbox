@@ -48,8 +48,10 @@ type ublkdClient struct {
 
 // newUblkdClient dials the ublkd control socket. add blocks until the device
 // is ready, so the timeout is generous. Transient Unix-socket dial failures
-// are retried across an overlaybd-ublkd restart window; post-connect transport
-// errors are never retried.
+// are retried across an overlaybd-ublkd restart window for read-only and
+// config-addressed calls; dev_id-addressed calls (Release, Del) return dial
+// errors directly so callers revalidate ownership from /v1/list, and
+// post-connect transport errors are never retried.
 func newUblkdClient(socket string) *ublkdClient {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -136,12 +138,13 @@ func (c *ublkdClient) Acquire(ctx context.Context, configPath string) (int, stri
 	return response.DevID, response.Dev, nil
 }
 
-// Del detaches a device by dev_id. It is idempotent from the caller's
-// perspective: an already-gone device is reported by the daemon.
+// Del detaches a device by dev_id. It does not retry dial failures internally:
+// if ublkd restarted, dev_id may now belong to another Sandbox, so callers must
+// re-list and match ownership by config path before retrying.
 func (c *ublkdClient) Del(ctx context.Context, devID int) error {
 	request := map[string]int{"dev_id": devID}
 	var response ublkdOKResponse
-	if err := c.do(ctx, http.MethodPost, "/v1/del", request, &response); err != nil {
+	if err := c.doNoDialRetry(ctx, http.MethodPost, "/v1/del", request, &response); err != nil {
 		return err
 	}
 	if !response.OK {
@@ -152,10 +155,12 @@ func (c *ublkdClient) Del(ctx context.Context, devID int) error {
 
 // Release drops one lease. A pooled device is parked back in the idle pool;
 // any other exclusive device is torn down once its last lease returns, which
-// makes Release safe for devices created by Add too.
+// makes Release safe for devices created by Add too. Dial failures are returned
+// immediately without retrying the same dev_id so callers revalidate device
+// ownership via /v1/list if ublkd restarted and reassigned IDs.
 func (c *ublkdClient) Release(ctx context.Context, devID int) error {
 	var response ublkdOKResponse
-	if err := c.do(ctx, http.MethodPost, "/v1/release", map[string]int{"dev_id": devID}, &response); err != nil {
+	if err := c.doNoDialRetry(ctx, http.MethodPost, "/v1/release", map[string]int{"dev_id": devID}, &response); err != nil {
 		return err
 	}
 	if !response.OK {
@@ -176,11 +181,16 @@ func (c *ublkdClient) List(ctx context.Context) ([]ublkdDevice, error) {
 }
 
 func (c *ublkdClient) do(ctx context.Context, method, path string, input, output any) error {
-	_, err := c.doStatus(ctx, method, path, input, output)
+	_, err := c.doStatus(ctx, method, path, input, output, true)
 	return err
 }
 
-func (c *ublkdClient) doStatus(ctx context.Context, method, path string, input, output any) (int, error) {
+func (c *ublkdClient) doNoDialRetry(ctx context.Context, method, path string, input, output any) error {
+	_, err := c.doStatus(ctx, method, path, input, output, false)
+	return err
+}
+
+func (c *ublkdClient) doStatus(ctx context.Context, method, path string, input, output any, retryDial bool) (int, error) {
 	var encoded []byte
 	if input != nil {
 		var err error
@@ -193,7 +203,7 @@ func (c *ublkdClient) doStatus(ctx context.Context, method, path string, input, 
 	var status string
 	var payload []byte
 	var readErr error
-	err := ublkd.RetryDial(ctx, c.dialRetryBudget, func() error {
+	attempt := func() error {
 		var body io.Reader
 		if encoded != nil {
 			body = bytes.NewReader(encoded)
@@ -214,7 +224,13 @@ func (c *ublkdClient) doStatus(ctx context.Context, method, path string, input, 
 		status = response.Status
 		payload, readErr = io.ReadAll(io.LimitReader(response.Body, maxUblkdResponseBytes))
 		return nil
-	})
+	}
+	var err error
+	if retryDial {
+		err = ublkd.RetryDial(ctx, c.dialRetryBudget, attempt)
+	} else {
+		err = attempt()
+	}
 	if err != nil {
 		return 0, &ublkdRequestError{err: err}
 	}
@@ -249,7 +265,7 @@ func (c *ublkdClient) FenceAdd(ctx context.Context, config string) error {
 	defer cancel()
 	for {
 		var response ublkdAddResponse
-		code, err := c.doStatus(ctx, http.MethodPost, "/v1/add", map[string]string{ublkdConfigKey: config}, &response)
+		code, err := c.doStatus(ctx, http.MethodPost, "/v1/add", map[string]string{ublkdConfigKey: config}, &response, true)
 		if err != nil {
 			return fmt.Errorf("fence retained pack add: %w", err)
 		}

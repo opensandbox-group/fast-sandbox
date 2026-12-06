@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,15 @@ const (
 	// defaultStateRoot mirrors the fastlet driver's StateRoot, so the
 	// shared cache (images/) and the driver's resolveRootfsImage agree.
 	defaultStateRoot = "/var/lib/fast-sandbox/firecracker"
+
+	// Match build/oci/node-daemon.sh's recovery timeout bounds and headroom so
+	// host readiness waits through the full configured startup recovery window.
+	defaultOverlayBDRecoveryMode       = "auto"
+	defaultOverlayBDRecoveryTimeoutSec = 60
+	minOverlayBDRecoveryTimeoutSec     = 1
+	maxOverlayBDRecoveryTimeoutSec     = 600
+	overlayBDRecoveryHeadroom          = 30 * time.Second
+	overlayBDDisabledCheckTimeout      = 10 * time.Second
 )
 
 func main() {
@@ -409,13 +419,21 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 				return agenthostready.Settings{}, fmt.Errorf("nodeReadiness.interval %q: expected a positive duration like 5m", readiness.Interval)
 			}
 		}
+		ociEnabled := getEnv("FAST_SANDBOX_OCI_ENABLED", "false") == "true"
+		var ociCheckTimeout time.Duration
+		if ociEnabled {
+			if ociCheckTimeout, err = ociCheckTimeoutFromEnv(); err != nil {
+				return agenthostready.Settings{}, err
+			}
+		}
 		return agenthostready.Settings{
 			Check: agenthostready.CheckConfig{
-				StateRoot:    stateRoot,
-				OCIEnabled:   getEnv("FAST_SANDBOX_OCI_ENABLED", "false") == "true",
-				AssetsDir:    readiness.AssetsDir,
-				MinFreeBytes: minFree,
-				MinMemBytes:  minMemory,
+				StateRoot:       stateRoot,
+				OCIEnabled:      ociEnabled,
+				OCICheckTimeout: ociCheckTimeout,
+				AssetsDir:       readiness.AssetsDir,
+				MinFreeBytes:    minFree,
+				MinMemBytes:     minMemory,
 			},
 			Assets: &agenthostready.AssetConfig{
 				Dir:       readiness.AssetsDir,
@@ -424,6 +442,42 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 			Interval: interval,
 		}, nil
 	}
+}
+
+func ociCheckTimeoutFromEnv() (time.Duration, error) {
+	mode := getEnv("OVERLAYBD_RECOVERY_MODE", defaultOverlayBDRecoveryMode)
+	switch mode {
+	case "off", "auto", "manual":
+	default:
+		return 0, fmt.Errorf("OVERLAYBD_RECOVERY_MODE %q: expected off, auto, or manual", mode)
+	}
+	timeoutSec := defaultOverlayBDRecoveryTimeoutSec
+	if raw := os.Getenv("OVERLAYBD_RECOVERY_TIMEOUT"); raw != "" {
+		var err error
+		if timeoutSec, err = parseOverlayBDRecoveryTimeout(raw); err != nil {
+			return 0, err
+		}
+	}
+	if mode == "off" {
+		return overlayBDDisabledCheckTimeout, nil
+	}
+	return time.Duration(timeoutSec)*time.Second + overlayBDRecoveryHeadroom, nil
+}
+
+func parseOverlayBDRecoveryTimeout(raw string) (int, error) {
+	if raw == "" || raw[0] == '0' {
+		return 0, fmt.Errorf("OVERLAYBD_RECOVERY_TIMEOUT %q: expected integer between %d and %d without leading zeros", raw, minOverlayBDRecoveryTimeoutSec, maxOverlayBDRecoveryTimeoutSec)
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("OVERLAYBD_RECOVERY_TIMEOUT %q: expected integer between %d and %d without leading zeros", raw, minOverlayBDRecoveryTimeoutSec, maxOverlayBDRecoveryTimeoutSec)
+		}
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds < minOverlayBDRecoveryTimeoutSec || seconds > maxOverlayBDRecoveryTimeoutSec {
+		return 0, fmt.Errorf("OVERLAYBD_RECOVERY_TIMEOUT %q: expected integer between %d and %d without leading zeros", raw, minOverlayBDRecoveryTimeoutSec, maxOverlayBDRecoveryTimeoutSec)
+	}
+	return seconds, nil
 }
 
 func hostnameOrEmpty() string {
