@@ -64,7 +64,11 @@ func (m *SandboxManager) InvokeHandler(ctx context.Context, req *fastletapi.Invo
 	}
 	actionManager := m.actionManager
 	attachment := actionAttachment(metadata)
+	reclaimHooks := m.reclaimHooks
 	m.mu.Unlock()
+	if reclaimHooks != nil {
+		reclaimHooks.MarkActive(req.Identity.SandboxUID, "invoke_handler")
+	}
 	if actionManager == nil {
 		failure := fastletError(fastletapi.ErrorActionUnavailable, "Fastlet has no Sandbox Action configuration", false)
 		return &fastletapi.InvokeHandlerResponse{Error: failure}, failure

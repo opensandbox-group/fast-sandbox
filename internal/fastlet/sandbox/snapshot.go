@@ -436,6 +436,18 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 
 	m.setSnapshotPhase(task, fastletapi.SnapshotPhaseCreating, "capturing sandbox artifacts")
 	identityCopy := task.identity
+	releaseReclaimFence := func() {}
+	if hooks := m.memoryReclaimHooks(); hooks != nil {
+		release, fenceErr := hooks.BeginSnapshot(ctx, sandboxUID)
+		if release != nil {
+			releaseReclaimFence = release
+		}
+		if fenceErr != nil {
+			klog.InfoS("sandbox snapshot memory reclaim fence reported warning", "sandboxID", sandboxUID, "err", fenceErr)
+		}
+	}
+	defer releaseReclaimFence()
+
 	result, err := snapshotter.CreateSnapshot(ctx, &RuntimeSnapshotInput{
 		Mode: task.mode, Identity: &task.identity.Sandbox,
 		SnapshotIdentity: &identityCopy,
@@ -448,6 +460,7 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 		// staged set is complete: from that moment the task no longer
 		// touches the VM and the sandbox fence releases.
 		OnPublishing: func(info SnapshotPublishingInfo) {
+			releaseReclaimFence()
 			m.mu.Lock()
 			m.setSnapshotPhaseLocked(task, fastletapi.SnapshotPhasePublishing, "artifact set staged; publishing to the artifact store")
 			localConsumable := info.LocalConsumable &&

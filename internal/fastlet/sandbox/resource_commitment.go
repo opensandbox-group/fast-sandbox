@@ -71,6 +71,9 @@ func (m *SandboxManager) removeSandboxLocked(uid string) {
 		delete(m.resourceCommitments.entries, uid)
 	}
 	delete(m.sandboxes, uid)
+	if m.reclaimHooks != nil {
+		m.reclaimHooks.ForgetSandbox(uid)
+	}
 }
 
 func (m *SandboxManager) rebuildResourceCommitments(recovered map[string]*SandboxMetadata) resourceCommitmentLedger {

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"fast-sandbox/internal/dataplane/fastletproxy"
 	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
+	fastletmemoryreclaim "fast-sandbox/internal/fastlet/memoryreclaim"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
 	fastletresourceadmission "fast-sandbox/internal/fastlet/resourceadmission"
@@ -88,13 +90,14 @@ func stopWithTimeout(timeout time.Duration, stop func(context.Context) error) fu
 }
 
 type backgroundLoopConfig struct {
-	sandboxManager     *fastletsandbox.SandboxManager
-	proxyControlClient *fastletproxy.ControlClient
-	actionManager      *fastletaction.Manager
-	resourceAdmission  *fastletsettings.ResourceAdmissionSettings
-	podUID             string
-	aggregatePodCgroup bool
-	runtimeCgroups     *podcgroup.RuntimeManager
+	sandboxManager       *fastletsandbox.SandboxManager
+	proxyControlClient   *fastletproxy.ControlClient
+	actionManager        *fastletaction.Manager
+	resourceAdmission    *fastletsettings.ResourceAdmissionSettings
+	podUID               string
+	aggregatePodCgroup   bool
+	runtimeCgroups       *podcgroup.RuntimeManager
+	startMemoryReclaimer func(context.Context, *sync.WaitGroup)
 }
 
 type fastletDeps struct {
@@ -318,6 +321,10 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	cleanups.add("sandbox manager", func() error {
 		return deps.closeSandboxManager(sandboxManager)
 	})
+	startMemoryReclaimer, err := prepareExperimentalSoftMemoryReclaimer(rt, sandboxManager, resourceAdmission, runtimeCgroups, proxyControlClient)
+	if err != nil {
+		return fmt.Errorf("configure experimental soft memory reclaimer: %w", err)
+	}
 
 	authenticator, authIssuer, err := deps.newAuthenticator()
 	if err != nil {
@@ -339,13 +346,14 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	}
 
 	waitBackgroundLoops := deps.startBackgroundLoops(runCtx, backgroundLoopConfig{
-		sandboxManager:     sandboxManager,
-		proxyControlClient: proxyControlClient,
-		actionManager:      actionManager,
-		resourceAdmission:  resourceAdmission,
-		podUID:             podUID,
-		aggregatePodCgroup: runtimeProfile.Driver == runtimecatalog.DriverKindContainerd,
-		runtimeCgroups:     runtimeCgroups,
+		sandboxManager:       sandboxManager,
+		proxyControlClient:   proxyControlClient,
+		actionManager:        actionManager,
+		resourceAdmission:    resourceAdmission,
+		podUID:               podUID,
+		aggregatePodCgroup:   runtimeProfile.Driver == runtimecatalog.DriverKindContainerd,
+		runtimeCgroups:       runtimeCgroups,
+		startMemoryReclaimer: startMemoryReclaimer,
 	})
 	cleanups.add("background loops", func() error {
 		cancelRun()
@@ -367,6 +375,9 @@ func startFastletBackgroundLoops(ctx context.Context, cfg backgroundLoopConfig) 
 		if err := startResourceAdmissionObserver(ctx, &wg, cfg.sandboxManager, cfg.resourceAdmission, cfg.podUID, cfg.aggregatePodCgroup, cfg.runtimeCgroups); err != nil {
 			klog.ErrorS(err, "Resource admission telemetry is unavailable; admission remains UNKNOWN")
 		}
+	}
+	if cfg.startMemoryReclaimer != nil {
+		cfg.startMemoryReclaimer(ctx, &wg)
 	}
 	if cfg.actionManager != nil {
 		cfg.actionManager.Start(ctx)
@@ -563,6 +574,97 @@ func startResourceAdmissionObserver(
 		observer.Run(ctx)
 	})
 	return nil
+}
+
+type sandboxReclaimLister struct {
+	manager *fastletsandbox.SandboxManager
+}
+
+func (l sandboxReclaimLister) ListRunningSandboxesForReclaim() []fastletmemoryreclaim.ManagedSandbox {
+	items := l.manager.ListRunningSandboxesForReclaim()
+	result := make([]fastletmemoryreclaim.ManagedSandbox, 0, len(items))
+	for _, item := range items {
+		result = append(result, fastletmemoryreclaim.ManagedSandbox{
+			SandboxUID: item.SandboxUID,
+			MemoryMiB:  item.MemoryMiB,
+		})
+	}
+	return result
+}
+
+func prepareExperimentalSoftMemoryReclaimer(
+	rt runtimecontract.Driver,
+	manager *fastletsandbox.SandboxManager,
+	settings *fastletsettings.ResourceAdmissionSettings,
+	runtimeCgroups *podcgroup.RuntimeManager,
+	proxyControlClient *fastletproxy.ControlClient,
+) (func(context.Context, *sync.WaitGroup), error) {
+	cfg, err := fastletmemoryreclaim.ConfigFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	if runtimeCgroups == nil || settings == nil || !settings.MemoryAdmission {
+		klog.InfoS("experimental soft memory reclaimer enabled but skipped because bounded runtime cgroups or memory admission are inactive")
+		return nil, nil
+	}
+	if observerCfg, obsErr := memoryObserverConfigFromEnvironment(); obsErr == nil && cfg.SoftWatermark >= observerCfg.LowWatermark {
+		klog.Warningf("experimental soft memory reclaimer softWatermark (%.2f) >= admission observer lowWatermark (%.2f); soft reclamation may trigger too late to buffer admission pressure",
+			cfg.SoftWatermark, observerCfg.LowWatermark)
+	}
+	limit, err := resourceAdmissionObserverMemoryLimit(settings, false, true)
+	if err != nil {
+		klog.ErrorS(err, "experimental soft memory reclaimer telemetry is unavailable; soft reclamation disabled")
+		return nil, nil
+	}
+	reader, err := fastletresourceadmission.NewCgroupPathReader(runtimeCgroups.AggregateFilesystemPath(), "/proc/meminfo", uint64(limit))
+	if err != nil {
+		klog.ErrorS(err, "experimental soft memory reclaimer cgroup reader is unavailable; soft reclamation disabled")
+		return nil, nil
+	}
+	balloon, hasBalloon := rt.(runtimecontract.MemoryBalloonController)
+	reclaimer, err := fastletmemoryreclaim.New(cfg, fastletmemoryreclaim.Dependencies{
+		AggregateReader: reader,
+		LeafCgroup:      runtimeCgroups,
+		Sandboxes:       sandboxReclaimLister{manager: manager},
+		Balloon:         balloon,
+	})
+	if err != nil {
+		klog.ErrorS(err, "experimental soft memory reclaimer failed to initialize; soft reclamation disabled")
+		return nil, nil
+	}
+	return func(ctx context.Context, wg *sync.WaitGroup) {
+		manager.SetMemoryReclaimHooks(reclaimer)
+		spawnTracked(wg, func() {
+			reclaimer.Run(ctx)
+		})
+		if proxyControlClient != nil {
+			spawnTracked(wg, func() {
+				reclaimer.RunActivityWatcher(
+					ctx,
+					func(watchCtx context.Context, onSandbox func(string) error) error {
+						return proxyControlClient.WatchActivity(watchCtx, func(ev fastletproxy.ActivityEvent) error {
+							return onSandbox(ev.SandboxUID)
+						})
+					},
+					func(watchErr error) bool {
+						var ctrlErr *fastletproxy.ControlError
+						return errors.As(watchErr, &ctrlErr) && ctrlErr.StatusCode == http.StatusNotFound
+					},
+				)
+			})
+		}
+		klog.InfoS("experimental L1 soft memory reclaimer started",
+			"softWatermark", cfg.SoftWatermark,
+			"targetWatermark", cfg.TargetWatermark,
+			"idleCPUThreshold", cfg.IdleCPUThreshold,
+			"idleDuration", cfg.IdleDuration.String(),
+			"balloonSafetyFloorMiB", cfg.BalloonSafetyFloorMiB,
+			"cgroupStepMiB", cfg.CgroupReclaimStepMiB,
+			"balloonSupported", hasBalloon)
+	}, nil
 }
 
 func resourceAdmissionObserverMemoryLimit(settings *fastletsettings.ResourceAdmissionSettings, aggregatePodCgroup, runtimeSubtree bool) (int64, error) {
