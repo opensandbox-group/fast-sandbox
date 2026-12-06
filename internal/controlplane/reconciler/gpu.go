@@ -105,6 +105,34 @@ func gpuBlockedSurge(pods []corev1.Pod, desiredPodHash string) *corev1.Pod {
 	return nil
 }
 
+// Re-verify before deleting an emptied old GPU Fastlet: node labels, taints, or
+// anti-affinity may change while waiting for active Sandboxes to exit.
+func (r *SandboxPoolReconciler) gpuPlannedUpgradeDeleteAllowed(
+	ctx context.Context, pods []corev1.Pod, pod *corev1.Pod, desiredHash string,
+	surge *corev1.Pod, observed map[string]placement.FastletInfo, now time.Time,
+) (allowDelete, cancelDrain bool, err error) {
+	if fastletPodTemplateCurrent(pod, desiredHash) {
+		return false, true, nil
+	}
+	if gpuCurrentTemplatePodsReady(pods, desiredHash, observed, now) {
+		return true, false, nil
+	}
+	if surge != nil {
+		candidates, err := gpuDrainCandidates(ctx, r.durableReader(), surge, []*corev1.Pod{pod}, desiredHash)
+		return len(candidates) > 0, err == nil && len(candidates) == 0, err
+	}
+	starting := slices.ContainsFunc(pods, func(p corev1.Pod) bool {
+		if p.Name == pod.Name || !fastletPodTemplateCurrent(&p, desiredHash) || p.DeletionTimestamp != nil ||
+			p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+			return false
+		}
+		return p.Spec.NodeName != "" || !slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse
+		})
+	})
+	return false, !starting, nil
+}
+
 // The scheduler's shortage message aggregates all nodes. Check the old Pod's node
 // before bypassing the readiness gate. Leave complex placement to the scheduler.
 func gpuDrainCandidates(ctx context.Context, reader client.Reader, surge *corev1.Pod, available []*corev1.Pod, desiredHash string) ([]*corev1.Pod, error) {
@@ -172,7 +200,7 @@ type gpuAntiAffinityBlock struct {
 }
 
 // A Pod in any namespace on another node can block placement when both nodes share its topology value.
-// Uses the direct reader because informer caches may be namespace-scoped, and only runs during GPU-starved rollouts with no active drain.
+// Uses the direct reader because informer caches may be namespace-scoped, and only runs during GPU-starved rollouts.
 func gpuAntiAffinityBlocks(ctx context.Context, reader client.Reader, surge *corev1.Pod) ([]gpuAntiAffinityBlock, error) {
 	var pods corev1.PodList
 	if err := reader.List(ctx, &pods); err != nil {

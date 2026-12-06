@@ -156,6 +156,114 @@ func TestGPUUpgradeDrainsOldPodWhenSurgeCannotGetGPU(t *testing.T) {
 	}
 }
 
+func TestGPUUpgradeReverifiesPlacementBeforeDeletingOldPod(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mutate      func(t *testing.T, c client.Client, node *corev1.Node, oldPod, newPod *corev1.Pod, now time.Time) (string, map[string]placement.FastletInfo)
+		wantDeleted bool
+		wantDrain   bool
+	}{
+		{
+			name: "selector mismatch cancels drain",
+			mutate: func(t *testing.T, c client.Client, node *corev1.Node, _, newPod *corev1.Pod, _ time.Time) (string, map[string]placement.FastletInfo) {
+				delete(node.Labels, "gpu-node")
+				require.NoError(t, c.Update(t.Context(), node))
+				newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, Message: "0/1 nodes are available: 1 node(s) didn't match Pod's node affinity/selector."}}
+				require.NoError(t, c.Status().Update(t.Context(), newPod))
+				return "new", nil
+			},
+		},
+		{
+			name: "label removed before scheduler updates cancels drain",
+			mutate: func(t *testing.T, c client.Client, node *corev1.Node, _, _ *corev1.Pod, _ time.Time) (string, map[string]placement.FastletInfo) {
+				delete(node.Labels, "gpu-node")
+				require.NoError(t, c.Update(t.Context(), node))
+				return "new", nil
+			},
+		},
+		{
+			name:      "bound replacement starting waits without cancelling drain",
+			wantDrain: true,
+			mutate: func(t *testing.T, c client.Client, _ *corev1.Node, _, newPod *corev1.Pod, _ time.Time) (string, map[string]placement.FastletInfo) {
+				newPod.Spec.NodeName = "node-b"
+				require.NoError(t, c.Update(t.Context(), newPod))
+				newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+				require.NoError(t, c.Status().Update(t.Context(), newPod))
+				return "new", nil
+			},
+		},
+		{
+			name:        "ready replacement allows delete",
+			wantDeleted: true,
+			mutate: func(t *testing.T, c client.Client, _ *corev1.Node, _, newPod *corev1.Pod, now time.Time) (string, map[string]placement.FastletInfo) {
+				newPod.Spec.NodeName = "node-b"
+				require.NoError(t, c.Update(t.Context(), newPod))
+				newPod.Status.Phase = corev1.PodRunning
+				newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				require.NoError(t, c.Status().Update(t.Context(), newPod))
+				return "new", map[string]placement.FastletInfo{podIdentity(newPod): {PodReady: true, RuntimeReady: true, InfraReady: true, LastHeartbeat: now}}
+			},
+		},
+		{
+			name: "template reverted cancels drain",
+			mutate: func(_ *testing.T, _ client.Client, _ *corev1.Node, oldPod, _ *corev1.Pod, _ time.Time) (string, map[string]placement.FastletInfo) {
+				return oldPod.Annotations[placement.AnnotationPodTemplateHash], nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, c, _, pool := newDrainHarness(t, nil)
+			pool.Spec.SandboxResources.GPUs = 1
+			r.DrainTimeout = time.Second
+			now := time.Now()
+			r.Now = func() time.Time { return now }
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"gpu-node": "a"}},
+				Status: corev1.NodeStatus{
+					Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")},
+				},
+			}
+			require.NoError(t, c.Create(t.Context(), node))
+			oldPod := getFastletPod(t, c, "fastlet-a")
+			oldPod.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "old"}
+			oldPod.Spec.NodeName = "node-a"
+			oldPod.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
+			require.NoError(t, c.Update(t.Context(), oldPod))
+			newPod := getFastletPod(t, c, "fastlet-b")
+			newPod.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "new"}
+			newPod.Spec.NodeSelector = map[string]string{"gpu-node": "a"}
+			newPod.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
+			require.NoError(t, c.Update(t.Context(), newPod))
+			newPod.Status.Phase = corev1.PodPending
+			newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, Message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu."}}
+			require.NoError(t, c.Status().Update(t.Context(), newPod))
+
+			active := []apiv1alpha2.Sandbox{assignedSandbox("sandbox-a", oldPod.Name, string(oldPod.UID))}
+			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, active, 1, "new", false, nil, nil, now)
+			require.NoError(t, err)
+			oldPod = getFastletPod(t, c, "fastlet-a")
+			require.True(t, placement.PodDrainRequested(oldPod))
+
+			now = now.Add(2 * time.Second)
+			desiredHash, observed := tc.mutate(t, c, node, oldPod, newPod, now)
+			_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, desiredHash, false, nil, observed, now)
+			require.NoError(t, err)
+			if tc.wantDeleted {
+				require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(oldPod), &corev1.Pod{})))
+				return
+			}
+			oldPod = getFastletPod(t, c, "fastlet-a")
+			require.Equal(t, tc.wantDrain, placement.PodDrainRequested(oldPod))
+			if !tc.wantDrain {
+				_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, desiredHash, false, nil, observed, now)
+				require.NoError(t, err)
+				require.False(t, placement.PodDrainRequested(getFastletPod(t, c, "fastlet-a")))
+			}
+		})
+	}
+}
+
 func gpuRequests(count string) corev1.ResourceRequirements {
 	return corev1.ResourceRequirements{Requests: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse(count)}}
 }

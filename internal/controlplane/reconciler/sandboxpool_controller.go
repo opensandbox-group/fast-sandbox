@@ -1132,6 +1132,23 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo,mai
 		// Legacy ACKs carry no attempt-bound inventory. Even after timeout,
 		// deletion requires a fresh empty snapshot fetched after this ACK.
 		if err == nil && (empty || timedOut && !legacy) {
+			if isGPUPool && plannedUpgrade {
+				allowDelete, shouldCancel, checkErr := r.gpuPlannedUpgradeDeleteAllowed(
+					ctx, pods, pod, desiredPodHash, surge, observedFastlets, observedAt,
+				)
+				if checkErr != nil {
+					return ctrl.Result{RequeueAfter: drainRequeue}, true, checkErr
+				}
+				if shouldCancel {
+					if err := r.cancelDrain(ctx, pod); err != nil {
+						return ctrl.Result{RequeueAfter: drainRequeue}, true, err
+					}
+					klog.FromContext(ctx).Info("cancelled GPU planned-upgrade drain because replacement is no longer schedulable", "pod", pod.Name)
+				}
+				if !allowDelete {
+					continue
+				}
+			}
 			if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, true, err
 			}
