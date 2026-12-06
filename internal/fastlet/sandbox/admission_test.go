@@ -689,6 +689,43 @@ func TestAdmissionNeverExceedsCapacityUnderConcurrency(t *testing.T) {
 	require.Equal(t, 5, admission.Running)
 }
 
+func TestCreateAdmissionUsesLastSlotWithTerminalRecords(t *testing.T) {
+	runtime := newAdmissionRuntime()
+	manager, profile := newResourceAwareAdmissionManager(t, runtime, 4, "4", "20Gi")
+	for uid, phase := range map[string]string{
+		"sandbox-creating":       sandboxStateCreating,
+		"sandbox-running":        sandboxStateRunning,
+		"sandbox-deleting":       sandboxStateDeleting,
+		"sandbox-create-failed":  sandboxStateCreateFailed,
+		"sandbox-runtime-failed": sandboxStateRuntimeFailed,
+	} {
+		manager.sandboxes[uid] = commitmentMetadata(resourceAwareRequest(uid, profile), phase)
+	}
+	manager.resourceCommitments = manager.rebuildResourceCommitments(manager.sandboxes)
+	initial, _, _ := manager.State()
+	require.Equal(t, 3, initial.Used)
+	require.Equal(t, fastletapi.SandboxResourceVector{CPU: "3", Memory: "15Gi"}, initial.Resources.Committed)
+
+	created, err := manager.CreateSandbox(t.Context(), resourceAwareRequest("sandbox-last-slot", profile))
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionCreated, created.Disposition)
+	require.Equal(t, 4, created.Admission.Used)
+	require.Equal(t, fastletapi.SandboxResourceVector{CPU: "4", Memory: "20Gi"}, created.Admission.Resources.Committed)
+	require.Equal(t, initial.Resources.Revision+1, created.Admission.Resources.Revision)
+
+	rejectedRequest := resourceAwareRequest("sandbox-rejected", profile)
+	rejected, err := manager.CreateSandbox(t.Context(), rejectedRequest)
+	requireFastletCode(t, err, fastletapi.ErrorCapacityRejected)
+	require.Equal(t, fastletapi.AdmissionReasonSlotFull, rejected.Error.Reason)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, rejected.Disposition)
+	require.Equal(t, created.Admission, rejected.Admission)
+	require.NotContains(t, manager.sandboxes, rejectedRequest.Identity.SandboxUID)
+	require.NotContains(t, manager.resourceCommitments.entries, rejectedRequest.Identity.SandboxUID)
+	ensures, deletes := runtime.counts()
+	require.Equal(t, 1, ensures)
+	require.Zero(t, deletes)
+}
+
 func TestResourceAwareAdmissionUsesTighterCPUCommitment(t *testing.T) {
 	manager, profile := newResourceAwareAdmissionManager(t, newAdmissionRuntime(), 10, "8", "50Gi")
 	for index := 0; index < 8; index++ {
