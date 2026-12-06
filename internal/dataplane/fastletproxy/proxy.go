@@ -106,6 +106,7 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeProxyError(writer, http.StatusForbidden, dataplane.ProxyErrorCredentialRejected, "route credential rejected")
 		return
 	}
+	p.Store.RecordActivity(route.SandboxUID)
 	var upstream string
 	transport := p.Transport
 	switch route.Access.Kind {

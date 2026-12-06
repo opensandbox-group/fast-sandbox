@@ -103,11 +103,13 @@ type Store struct {
 	revision     uint64
 	nextWatcher  uint64
 	watchers     map[uint64]chan Event
+	activity     *activityHub
 }
 
 func NewStore() *Store {
 	store := &Store{
 		availability: make(map[string]routeAvailability), highWater: make(map[string]int64), watchers: make(map[uint64]chan Event),
+		activity: newActivityHub(),
 	}
 	return store
 }
@@ -195,6 +197,7 @@ func (s *Store) Delete(sandboxUID string, generation int64) (uint64, error) {
 	}
 	s.highWater[sandboxUID] = generation
 	s.active.Delete(sandboxUID)
+	s.activity.forget(sandboxUID)
 	s.revision++
 	s.publishLocked(Event{Revision: s.revision, Type: EventDeleted, Key: RouteKey{SandboxUID: sandboxUID, RouteGeneration: generation}})
 	return s.revision, nil
