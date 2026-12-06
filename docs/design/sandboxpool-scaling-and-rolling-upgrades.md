@@ -126,6 +126,8 @@ For cleanup after a retarget, directly delete an obsolete Pending Pod if it is u
 
 New ResourceAware surge Pods start with `fast-sandbox.io/surge-admission: pending`. Both placement paths exclude them until the Pool controller observes a ready Pod and healthy Fastlet admission, and persists `open`. The `open` record stays on that Pod UID for the rest of its lifetime. An obsolete surge whose runtime container is in `CrashLoopBackOff` can use the same direct cleanup when the Pod still has the controller's `pending` record and assignment and in-flight checks pass. An `open` Pod keeps normal drain protection. Existing surge Pods without the marker retain their previous cleanup rules. Upgrade the FastPath admission replicas before rolling out the controller that creates fenced surges, so every candidate reader honors the marker before it can be used for cleanup.
 
+After a retarget, a superseded Running surge without a steady-slot adoption can begin planned drain before the target revision has a Ready Fastlet if the remaining Fastlets can serve the Pool. Its surge slot becomes available to the target after the usual drain and deletion checks pass.
+
 ## 4. Reconcile flow and write order
 
 ```mermaid

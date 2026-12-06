@@ -959,7 +959,8 @@ func (s resourcePoolSnapshot) planReadyRetirements(capacityPlan resourcePoolCapa
 	excess := max(0, capacityPlan.steady-capacityPlan.target)
 	surge := s.usableSurge()
 	uncoveredRetirement := false
-	for _, pod := range s.orderedCandidates() {
+	candidates := s.orderedCandidates()
+	for _, pod := range candidates {
 		if fastletPodTemplateCurrent(pod, s.revision) || pod.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade ||
 			s.isActiveRetirementReplacement(pod) {
 			continue
@@ -988,16 +989,19 @@ func (s resourcePoolSnapshot) planReadyRetirements(capacityPlan resourcePoolCapa
 			uncoveredRetirement = true
 		}
 	}
-	return s.planNextReadyRetirement(plan, excess > 0 || surge != nil, uncoveredRetirement)
+	return s.planNextReadyRetirement(candidates, plan, excess > 0 || surge != nil, uncoveredRetirement)
 }
 
-func (s resourcePoolSnapshot) planNextReadyRetirement(plan *resourcePoolPlan, covered, uncoveredRetirement bool) (waitingForEarlierDrain bool) {
-	if s.readyTargets() == 0 {
-		return false
-	}
-	for _, pod := range s.orderedCandidates() {
+func (s resourcePoolSnapshot) planNextReadyRetirement(candidates []*corev1.Pod, plan *resourcePoolPlan, covered, uncoveredRetirement bool) (waitingForEarlierDrain bool) {
+	targetReady := s.readyTargets() > 0
+	for _, pod := range candidates {
 		if fastletPodTemplateCurrent(pod, s.revision) || placement.PodDrainRequested(pod) || pod.Status.Phase != corev1.PodRunning ||
 			s.unknownAssignments {
+			continue
+		}
+		surge := poolIsSurge(pod)
+		// A superseded surge may be holding the only slot for the new target.
+		if !targetReady && (!surge || pod.Annotations[annotationPoolAdoption] != "") {
 			continue
 		}
 		if s.isActiveRetirementReplacement(pod) {
@@ -1009,7 +1013,7 @@ func (s resourcePoolSnapshot) planNextReadyRetirement(plan *resourcePoolPlan, co
 		}
 		// One busy old Fastlet can start waiting for its Sandboxes to exit.
 		// Empty Fastlets keep serving until their retirement can advance.
-		if !covered && !poolIsSurge(pod) && (uncoveredRetirement || len(s.work[podIdentity(pod)]) == 0) {
+		if !covered && !surge && (uncoveredRetirement || len(s.work[podIdentity(pod)]) == 0) {
 			continue
 		}
 		plan.action = resourcePoolAction{kind: poolStartDrain, pod: pod, reason: placement.DrainReasonPlannedUpgrade}

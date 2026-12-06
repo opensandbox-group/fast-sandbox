@@ -748,3 +748,140 @@ func TestRolloutRegressionRestoresCurrentTemplateDrainAcrossRestart(t *testing.T
 	steady, _ := snapshot(*recovered, *surge).steadyProjection(restarted, nil)
 	require.Equal(t, 1, steady)
 }
+
+func TestRolloutRegressionRetargetRetiresRunningSurge(t *testing.T) {
+	for _, tc := range []struct {
+		name, admission string
+		busy            bool
+	}{
+		{name: "pending admission", admission: placement.SurgeAdmissionPending},
+		{name: "open admission without Sandbox", admission: placement.SurgeAdmissionOpen},
+		{name: "open admission with Sandbox", admission: placement.SurgeAdmissionOpen, busy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := newPlannedUpgradeHarness(t, 1, 1, false)
+			h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1}
+			h.pool.Spec.UpgradeStrategy = &apiv1alpha2.PoolUpgradeStrategy{MaxSurge: 1}
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			reconcile := func() {
+				t.Helper()
+				_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+				require.NoError(t, err)
+			}
+			observe := func(pod *corev1.Pod, used int) {
+				t.Helper()
+				info := resourceAwareControllerFastlet(pod.Name, string(pod.UID), used, fastletapi.AdmissionStateOpen, *h.now)
+				info.AwaitingSurgeAdmission = placement.PodAwaitingSurgeAdmission(pod)
+				info.Draining = placement.PodDrainRequested(pod)
+				info.DrainRequested = info.Draining
+				h.registry.RemoveIfPodUID(info.ID, info.PodUID)
+				seedControllerRegistry(t, h.registry, info)
+			}
+			markRunning := func(pod *corev1.Pod, ip string) {
+				t.Helper()
+				pod.Spec.NodeName = "worker"
+				require.NoError(t, h.client.Update(ctx, pod))
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.PodIP = ip
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				require.NoError(t, h.client.Status().Update(ctx, pod))
+				observe(pod, 0)
+			}
+
+			reconcile()
+			a := getFastletPod(t, h.client, "old-0")
+			observe(a, 0)
+			surges := newTemplatePods(h.pods(t))
+			require.Len(t, surges, 1)
+			b := &surges[0]
+			markRunning(b, "10.0.2.1")
+			if tc.admission == placement.SurgeAdmissionOpen {
+				reconcile()
+				b = getFastletPod(t, h.client, b.Name)
+			}
+			require.Equal(t, tc.admission, b.Annotations[placement.AnnotationSurgeAdmission])
+			require.True(t, poolIsSurge(b))
+			require.Empty(t, b.Annotations[annotationPoolAdoption])
+			require.Empty(t, h.drainer.requests)
+
+			sandbox := assignedSandbox("held-by-b", b.Name, string(b.UID))
+			if tc.busy {
+				sandbox.Status.Runtime.State = apiv1alpha2.RuntimeReady
+				require.NoError(t, h.client.Create(ctx, &sandbox))
+				observe(b, 1)
+			}
+
+			matchingACK, emptyACK := false, false
+			h.drainer.respond = func(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+				response := resourcePoolEmptyDrainACK(request)
+				if request.FastletPodUID == string(b.UID) {
+					if !matchingACK {
+						response.DrainID = "previous-drain"
+					}
+					if !emptyACK {
+						response.Admission.Used = 1
+					}
+				}
+				return response
+			}
+
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+			h.pool.Spec.FastletTemplate.Annotations = map[string]string{"test.fast-sandbox.io/retarget": "c"}
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			require.ErrorContains(t, err, "returned a drain snapshot for another Pod or attempt")
+			b = getFastletPod(t, h.client, b.Name)
+			require.Equal(t, placement.DrainReasonPlannedUpgrade, b.Annotations[placement.AnnotationDrainReason])
+			drainID := b.Annotations[placement.AnnotationDrainID]
+			require.NotEmpty(t, drainID)
+			require.Empty(t, b.Annotations[placement.AnnotationDrainAckedID])
+			require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, a.Name)))
+
+			reconcile()
+			require.Len(t, h.pods(t), 2, "a stale ACK cannot free the surge slot")
+			matchingACK = true
+			reconcile()
+			b = getFastletPod(t, h.client, b.Name)
+			require.Equal(t, drainID, b.Annotations[placement.AnnotationDrainAckedID])
+			require.Len(t, h.pods(t), 2, "a matching nonempty ACK cannot free the surge slot")
+
+			if tc.busy {
+				for range 2 {
+					reconcile()
+					require.Len(t, h.pods(t), 2, "B still owns a Sandbox after the drain ACK")
+					require.Equal(t, b.UID, getFastletPod(t, h.client, b.Name).UID)
+				}
+				require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(&sandbox), &sandbox))
+				require.Equal(t, apiv1alpha2.RuntimeReady, sandbox.Status.Runtime.State)
+				require.Equal(t, b.UID, sandbox.Status.Placement.FastletPodUID)
+				sandbox.Status.Runtime.State = apiv1alpha2.RuntimeStopped
+				sandbox.Status.Placement = apiv1alpha2.PlacementStatus{}
+				require.NoError(t, h.client.Status().Update(ctx, &sandbox))
+				observe(b, 0)
+			}
+
+			emptyACK = true
+			reconcile()
+			require.True(t, apierrors.IsNotFound(h.client.Get(ctx, client.ObjectKeyFromObject(b), &corev1.Pod{})))
+			require.Len(t, h.pods(t), 1, "C can only be created after B releases the surge slot")
+			reconcile()
+			surges = newTemplatePods(h.pods(t))
+			require.Len(t, surges, 1)
+			c := &surges[0]
+			require.NotEqual(t, b.UID, c.UID)
+			require.Equal(t, "c", c.Annotations["test.fast-sandbox.io/retarget"])
+			markRunning(c, "10.0.2.2")
+			reconcile()
+			observe(getFastletPod(t, h.client, c.Name), 0)
+			for range 5 {
+				reconcile()
+			}
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+			require.Equal(t, apiv1alpha2.PoolUpgradePhaseCompleted, h.pool.Status.Upgrade.Phase)
+			remaining := h.pods(t)
+			require.Len(t, remaining, 1)
+			require.Equal(t, c.UID, remaining[0].UID)
+		})
+	}
+}
