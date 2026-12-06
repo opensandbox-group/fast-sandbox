@@ -1,0 +1,361 @@
+package memoryreclaim
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"k8s.io/klog/v2"
+
+	runtimecontract "fast-sandbox/internal/runtime/contract"
+)
+
+func (r *Reclaimer) ensureBalloonStatsReadyLocked(
+	ctx context.Context,
+	entry *sandboxEntry,
+	expectedEpoch uint64,
+) (int, int, pathOutcome, bool) {
+	r.mu.Lock()
+	checked := entry.balloonChecked
+	unsupported := entry.balloonUnsupported
+	statsInterval := entry.statsInterval
+	statsActivatedAt := entry.statsActivatedAt
+	lastBalloonUpdate := entry.lastBalloonUpdate
+	inflated := entry.inflatedMiB
+	memMiB := entry.memoryMiB
+	r.mu.Unlock()
+
+	if unsupported {
+		return 0, 0, pathOutcomeExhausted, false
+	}
+	probed := false
+	if !checked {
+		probed = true
+		if !r.probeBalloonCapabilityLocked(ctx, entry) {
+			r.mu.Lock()
+			unsupported = entry.balloonUnsupported
+			r.mu.Unlock()
+			if unsupported {
+				return 0, 0, pathOutcomeExhausted, false
+			}
+			r.deferSandbox(entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
+			return 0, 0, pathOutcomeWaitingIPC, false
+		}
+		r.mu.Lock()
+		statsInterval = entry.statsInterval
+		statsActivatedAt = entry.statsActivatedAt
+		lastBalloonUpdate = entry.lastBalloonUpdate
+		inflated = entry.inflatedMiB
+		r.mu.Unlock()
+	}
+
+	if statsInterval != r.config.StatsActiveIntervalS {
+		if !r.entryEligible(entry, expectedEpoch) {
+			return 0, 0, pathOutcomeWaitingIPC, false
+		}
+		if !r.setStatsIntervalLocked(ctx, entry, r.config.StatsActiveIntervalS) {
+			r.mu.Lock()
+			unsupported = entry.balloonUnsupported
+			r.mu.Unlock()
+			if unsupported {
+				return 0, 0, pathOutcomeExhausted, false
+			}
+			r.deferSandbox(entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
+			return 0, 0, pathOutcomeWaitingIPC, false
+		}
+		// If MarkActive raced while switching to active polling, park back
+		// immediately while still holding opMu so short polling cannot leak.
+		r.mu.Lock()
+		eligible := r.isEntryEligibleLocked(entry, expectedEpoch)
+		snapshotting := entry.snapshotting
+		r.mu.Unlock()
+		if !eligible && !snapshotting {
+			rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), balloonCallTimeout)
+			r.setStatsIntervalLocked(rollbackCtx, entry, r.config.StatsIdleIntervalS)
+			rollbackCancel()
+			return 0, 0, pathOutcomeWaitingIPC, false
+		}
+		// Wait at least one active stats polling interval before reading stats
+		// so we never inflate on stale pre-activation Firecracker latest_stats.
+		return 0, 0, pathOutcomeActivated, false
+	}
+
+	if !r.balloonWaitElapsed(statsActivatedAt, lastBalloonUpdate, r.now()) {
+		if probed {
+			return 0, 0, pathOutcomeWaitingIPC, false
+		}
+		return 0, 0, pathOutcomeWaitingNoIPC, false
+	}
+	return inflated, memMiB, 0, true
+}
+
+// balloonWaitElapsed reports whether both the initial post-activation warmup
+// (1 * StatsActiveIntervalS) and post-inflation phase margin
+// (2 * StatsActiveIntervalS) have elapsed so available_memory is fresh.
+func (r *Reclaimer) balloonWaitElapsed(statsActivatedAt, lastBalloonUpdate, now time.Time) bool {
+	minWait := time.Duration(r.config.StatsActiveIntervalS) * time.Second
+	if !statsActivatedAt.IsZero() && now.Sub(statsActivatedAt) < minWait {
+		return false
+	}
+	if !lastBalloonUpdate.IsZero() && now.Sub(lastBalloonUpdate) < 2*minWait {
+		return false
+	}
+	return true
+}
+
+func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxEntry, expectedEpoch uint64) pathOutcome {
+	inflated, memMiB, waitOutcome, ready := r.ensureBalloonStatsReadyLocked(ctx, entry, expectedEpoch)
+	if !ready {
+		return waitOutcome
+	}
+
+	minWait := time.Duration(r.config.StatsActiveIntervalS) * time.Second
+	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
+	started := time.Now()
+	stats, err := r.balloon.GetBalloonStats(callCtx, entry.uid)
+	cancel()
+	if err != nil {
+		result := metricResultError
+		if errors.Is(err, runtimecontract.ErrBalloonStatsDisabled) {
+			result = metricResultUnsupported
+			r.markBalloonUnsupported(entry)
+			observeBalloonCall("get_stats", result, started)
+			return pathOutcomeExhausted
+		}
+		observeBalloonCall("get_stats", result, started)
+		r.deferSandbox(entry, expectedEpoch, minWait)
+		return pathOutcomeWaitingIPC
+	}
+	observeBalloonCall("get_stats", metricResultSuccess, started)
+
+	// Guest has not populated the first stats sample yet; defer briefly rather
+	// than treating an empty startup sample as exhausted.
+	if stats.TotalMemoryBytes == 0 && stats.AvailableMemoryBytes == 0 {
+		r.deferSandbox(entry, expectedEpoch, minWait)
+		return pathOutcomeWaitingIPC
+	}
+	r.recordBalloonActualProgress(entry, stats.ActualMiB)
+
+	if r.detectGuestOOMAndAbortLocked(ctx, entry, stats.OOMKill) {
+		return pathOutcomeWaitingIPC
+	}
+
+	if !r.entryEligible(entry, expectedEpoch) {
+		return pathOutcomeWaitingIPC
+	}
+
+	// Wait until the previous asynchronous PATCH /balloon (inflate or deflate)
+	// converges in the guest before computing another step; defer briefly so a
+	// slow or wedged guest cannot starve healthy sandboxes behind it.
+	if stats.ActualMiB != inflated {
+		r.deferSandbox(entry, expectedEpoch, 2*minWait)
+		return pathOutcomeWaitingIPC
+	}
+
+	nextTarget, ok := r.computeNextBalloonTarget(stats, inflated, memMiB)
+	if !ok {
+		return pathOutcomeExhausted
+	}
+
+	inflateCtx, inflateCancel := context.WithTimeout(ctx, balloonCallTimeout)
+	inflateStart := time.Now()
+	err = r.balloon.UpdateBalloon(inflateCtx, entry.uid, nextTarget)
+	inflateCancel()
+	if err != nil {
+		result := metricResultError
+		if errors.Is(err, runtimecontract.ErrSandboxNotFound) {
+			result = metricResultUnsupported
+			r.clearGoneSandboxBalloon(entry)
+			observeBalloonCall("inflate", result, inflateStart)
+			return pathOutcomeExhausted
+		}
+		observeBalloonCall("inflate", result, inflateStart)
+		r.deferSandbox(entry, expectedEpoch, minWait)
+		return pathOutcomeWaitingIPC
+	}
+	observeBalloonCall("inflate", metricResultSuccess, inflateStart)
+
+	now := r.now()
+	r.mu.Lock()
+	// Always record the live Firecracker balloon target once UpdateBalloon
+	// succeeds so a racing MarkActive or BeginSnapshot cannot observe
+	// inflatedMiB == 0 and leave the balloon stuck inflated.
+	entry.inflatedMiB = nextTarget
+	entry.lastBalloonUpdate = now
+	eligible := r.isEntryEligibleLocked(entry, expectedEpoch)
+	snapshotting := entry.snapshotting
+	if eligible {
+		entry.state = stateReclaiming
+	}
+	r.updateGaugesLocked()
+	r.mu.Unlock()
+
+	if !eligible && !snapshotting {
+		// MarkActive or ForgetSandbox raced while UpdateBalloon was in flight;
+		// roll back synchronously while we still hold opMu. When snapshotting
+		// is true, deflateForSnapshot is waiting on opMu and will perform the
+		// synchronous deflate + ActualMiB == 0 wait + stats park itself.
+		rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), wakeDeflateTimeout)
+		r.deflateAndParkLocked(rollbackCtx, entry)
+		rollbackCancel()
+		return pathOutcomeWaitingIPC
+	}
+	return pathOutcomeReclaimed
+}
+
+func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB int) {
+	r.mu.Lock()
+	if actualMiB > entry.lastObservedActualMiB {
+		deltaBytes := uint64(actualMiB-entry.lastObservedActualMiB) * mibBytes
+		reclaimedBytesTotal.WithLabelValues("balloon").Add(float64(deltaBytes))
+	}
+	entry.lastObservedActualMiB = actualMiB
+	r.mu.Unlock()
+}
+
+func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *sandboxEntry) bool {
+	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
+	started := time.Now()
+	cfg, err := r.balloon.GetBalloonConfig(callCtx, entry.uid)
+	cancel()
+	if err != nil {
+		result := metricResultError
+		if errors.Is(err, runtimecontract.ErrBalloonUnsupported) || errors.Is(err, runtimecontract.ErrSandboxNotFound) {
+			result = metricResultUnsupported
+			r.markBalloonUnsupported(entry)
+		}
+		observeBalloonCall("get_config", result, started)
+		return false
+	}
+	observeBalloonCall("get_config", metricResultSuccess, started)
+
+	// Legacy templates built with stats_polling_interval_s=0 cannot toggle
+	// VIRTIO_BALLOON_F_STATS_VQ post-boot; skip blind inflation to preserve 0 OOM.
+	if !cfg.DeflateOnOOM || cfg.StatsPollingIntervalS == 0 {
+		klog.V(1).InfoS("sandbox balloon lacks deflate_on_oom or pre-boot stats queue; falling back to cgroup memory.reclaim only",
+			"sandboxUID", entry.uid, "deflateOnOOM", cfg.DeflateOnOOM, "statsIntervalS", cfg.StatsPollingIntervalS)
+		r.mu.Lock()
+		entry.inflatedMiB = cfg.AmountMiB
+		entry.lastObservedActualMiB = cfg.AmountMiB
+		entry.balloonChecked = true
+		entry.balloonUnsupported = true
+		r.updateGaugesLocked()
+		r.mu.Unlock()
+		return false
+	}
+
+	now := r.now()
+	r.mu.Lock()
+	entry.balloonChecked = true
+	entry.statsInterval = cfg.StatsPollingIntervalS
+	if cfg.StatsPollingIntervalS == r.config.StatsActiveIntervalS {
+		entry.statsActivatedAt = now
+	} else {
+		entry.statsActivatedAt = time.Time{}
+	}
+	entry.inflatedMiB = cfg.AmountMiB
+	entry.lastObservedActualMiB = cfg.AmountMiB
+	if cfg.AmountMiB > 0 {
+		r.updateGaugesLocked()
+	}
+	r.mu.Unlock()
+	return true
+}
+
+func (r *Reclaimer) setStatsIntervalLocked(ctx context.Context, entry *sandboxEntry, intervalS int) bool {
+	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
+	started := time.Now()
+	err := r.balloon.UpdateBalloonStatsInterval(callCtx, entry.uid, intervalS)
+	cancel()
+	if err != nil {
+		result := metricResultError
+		if errors.Is(err, runtimecontract.ErrBalloonStatsDisabled) || errors.Is(err, runtimecontract.ErrBalloonUnsupported) {
+			result = metricResultUnsupported
+			r.markBalloonUnsupported(entry)
+		}
+		observeBalloonCall("stats_interval", result, started)
+		return false
+	}
+	observeBalloonCall("stats_interval", metricResultSuccess, started)
+	now := r.now()
+	r.mu.Lock()
+	entry.statsInterval = intervalS
+	if intervalS == r.config.StatsActiveIntervalS {
+		entry.statsActivatedAt = now
+	} else {
+		entry.statsActivatedAt = time.Time{}
+	}
+	r.mu.Unlock()
+	return true
+}
+
+func (r *Reclaimer) detectGuestOOMAndAbortLocked(ctx context.Context, entry *sandboxEntry, guestOOM uint64) bool {
+	var delta uint64
+	r.mu.Lock()
+	if entry.hasGuestOOM && guestOOM > entry.lastGuestOOM {
+		delta = guestOOM - entry.lastGuestOOM
+		entry.cooldownUntil = r.now().Add(r.config.OOMCooldown)
+		entry.state = stateActive
+		entry.idleSince = time.Time{}
+		entry.epoch++
+		resetBackoffLocked(entry)
+		r.updateGaugesLocked()
+	}
+	entry.lastGuestOOM = guestOOM
+	entry.hasGuestOOM = true
+	r.mu.Unlock()
+
+	if delta == 0 {
+		return false
+	}
+	reclaimOOMEventsTotal.WithLabelValues("guest", "reclaimed_sandbox").Add(float64(delta))
+	klog.InfoS("guest OOM observed in balloon stats; deflating sandbox immediately", "sandboxUID", entry.uid, "guestOOMKills", guestOOM, "delta", delta)
+	r.deflateAndParkLocked(ctx, entry)
+	return true
+}
+
+// computeNextBalloonTarget steps target_mib iteratively relative to live
+// actual_mib so large free_memory pools are crossed cleanly before reclaiming
+// Guest Page Cache, while never encroaching on BalloonSafetyFloorMiB.
+func (r *Reclaimer) computeNextBalloonTarget(stats runtimecontract.BalloonStats, currentTargetMiB, configuredMemMiB int) (int, bool) {
+	availableBytes := stats.AvailableMemoryBytes
+	if availableBytes == 0 {
+		availableBytes = stats.FreeMemoryBytes + stats.DiskCachesBytes
+	}
+	availableMiB := int(availableBytes / mibBytes)
+	headroomMiB := availableMiB - r.config.BalloonSafetyFloorMiB
+	if headroomMiB < r.config.BalloonMinStepMiB {
+		return 0, false
+	}
+
+	stepMiB := int(float64(headroomMiB) * r.config.BalloonInflateRatio)
+	if stepMiB < r.config.BalloonMinStepMiB {
+		stepMiB = r.config.BalloonMinStepMiB
+	}
+	if stepMiB > r.config.BalloonMaxStepMiB {
+		stepMiB = r.config.BalloonMaxStepMiB
+	}
+
+	nextTarget := stats.ActualMiB + stepMiB
+
+	totalMiB := configuredMemMiB
+	if stats.TotalMemoryBytes > 0 {
+		guestTotalMiB := int(stats.TotalMemoryBytes/mibBytes) + stats.ActualMiB
+		if totalMiB <= 0 || guestTotalMiB < totalMiB {
+			totalMiB = guestTotalMiB
+		}
+	}
+	if totalMiB > 0 {
+		maxAllowed := totalMiB - r.config.BalloonSafetyFloorMiB
+		if maxAllowed <= 0 {
+			return 0, false
+		}
+		if nextTarget > maxAllowed {
+			nextTarget = maxAllowed
+		}
+	}
+	if nextTarget < currentTargetMiB+r.config.BalloonMinStepMiB {
+		return 0, false
+	}
+	return nextTarget, true
+}
