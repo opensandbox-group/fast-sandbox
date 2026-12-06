@@ -556,7 +556,7 @@ func TestRolloutRegressionRetargetTransfersAdoptionOnce(t *testing.T) {
 		require.NoError(t, h.client.Create(ctx, pod))
 	}
 	s := resourcePoolSnapshot{pool: h.pool, revision: "v3", pods: []corev1.Pod{previous, next}, healthy: map[types.UID]bool{next.UID: true}}
-	for _, kind := range []poolActionKind{poolReleaseObsoleteAdoption, poolAdoptSurge} {
+	for _, kind := range []poolActionKind{poolReleaseAdoption, poolAdoptSurge} {
 		action, released := s.recoverEarlyRemoval(early)
 		require.False(t, released)
 		require.Equal(t, kind, action.kind)
@@ -566,6 +566,104 @@ func TestRolloutRegressionRetargetTransfersAdoptionOnce(t *testing.T) {
 	require.True(t, released)
 	require.Empty(t, getFastletPod(t, h.client, previous.Name).Annotations[annotationPoolAdoption])
 	require.Equal(t, key, getFastletPod(t, h.client, next.Name).Annotations[annotationPoolAdoption])
+}
+
+func TestRolloutRegressionTransfersBlockedCurrentAdoption(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 0, 2, false)
+	ctx := t.Context()
+	h.pool.Spec.Capacity.BufferMin = 0
+	early := &placement.PoolEarlyRemoval{OldPodUID: "gone-uid", DrainID: "early", TargetRevision: "v2"}
+	key := poolAdoptionKey(types.UID(early.OldPodUID), early.DrainID)
+	previous := surgeTestPod("previous", "v2", true)
+	previous.Annotations[annotationPoolAdoption] = key
+	next := surgeTestPod("next", "v2", true)
+	next.Annotations[annotationPoolSurge] = poolAnnotationTrue
+	for _, pod := range []*corev1.Pod{&previous, &next} {
+		pod.Namespace, pod.UID = h.pool.Namespace, types.UID(pod.Name)
+		require.NoError(t, h.client.Create(ctx, pod))
+	}
+	require.NoError(t, placement.SetPoolEarlyRemovalAnnotation(h.pool, early))
+	capacity := resourcePoolCapacity{target: 2, steady: 2}
+	snapshot := resourcePoolSnapshot{pool: h.pool, revision: "v2", pods: []corev1.Pod{previous, next}, healthy: map[types.UID]bool{next.UID: true}}
+	now := *h.now
+	snapshot.demand.observedAt = now
+	previousID := podIdentity(&previous)
+	stale := now.Add(-placement.DefaultObservationStaleAfter - time.Second)
+	observation := resourceAwareControllerFastlet(previous.Name, string(previous.UID), 0, fastletapi.AdmissionStateBlocked, stale)
+	observation.ResourceReceivedAt = stale
+	snapshot.demand.observedFastlets = map[string]placement.FastletInfo{previousID: observation}
+	plan := func() resourcePoolPlan {
+		t.Helper()
+		result, err := h.reconciler.planResourcePoolUpgrade(snapshot, capacity)
+		require.NoError(t, err)
+		return result
+	}
+	require.Equal(t, poolHold, plan().action.kind, "stale evidence keeps the existing adoption")
+	observation.LastHeartbeat, observation.ResourceReceivedAt = now, now
+	snapshot.demand.observedFastlets[previousID] = observation
+
+	first := plan()
+	require.Equal(t, poolReleaseAdoption, first.action.kind)
+	require.Equal(t, previous.UID, first.action.pod.UID)
+	require.Equal(t, early, first.earlyRemoval)
+	require.NoError(t, h.reconciler.applyResourcePoolAction(ctx, snapshot, nil, capacity, first, h.pool.Generation))
+	snapshot.pods[0] = *getFastletPod(t, h.client, previous.Name)
+	require.Empty(t, snapshot.pods[0].Annotations[annotationPoolAdoption])
+	require.True(t, poolIsSurge(&snapshot.pods[0]))
+
+	delete(snapshot.healthy, next.UID)
+	require.Equal(t, poolHold, plan().action.kind)
+	require.Equal(t, early, plan().earlyRemoval, "preserve the reservation when S2 loses health during handoff")
+	snapshot.healthy[next.UID] = true
+	second := plan()
+	require.Equal(t, poolAdoptSurge, second.action.kind)
+	require.Equal(t, next.UID, second.action.pod.UID)
+	require.Equal(t, early, second.earlyRemoval)
+	require.NoError(t, h.reconciler.applyResourcePoolAction(ctx, snapshot, nil, capacity, second, h.pool.Generation))
+	snapshot.pods[1] = *getFastletPod(t, h.client, next.Name)
+	require.Equal(t, key, snapshot.pods[1].Annotations[annotationPoolAdoption])
+	require.False(t, poolIsSurge(&snapshot.pods[1]))
+	require.Nil(t, plan().earlyRemoval)
+}
+
+func TestRolloutRegressionReleasesReservationAtUnchangedReadyCount(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 0, 1, false)
+	h.pool.Spec.Capacity.BufferMin = 0
+	early := &placement.PoolEarlyRemoval{OldPodUID: "gone-uid", DrainID: "early", TargetRevision: "v2", ReadyTargetPodsBefore: 1}
+	replacement := surgeTestPod("replacement", "v2", true)
+	replacement.Namespace, replacement.UID = h.pool.Namespace, "s2"
+	s := resourcePoolSnapshot{pool: h.pool, revision: "v2", pods: []corev1.Pod{replacement}, healthy: map[types.UID]bool{replacement.UID: true}}
+	capacity := resourcePoolCapacity{target: 1, steady: 1}
+	require.EqualValues(t, early.ReadyTargetPodsBefore, s.readyTargets())
+	require.NoError(t, placement.SetPoolEarlyRemovalAnnotation(h.pool, early))
+	plan, err := h.reconciler.planResourcePoolUpgrade(s, capacity)
+	require.NoError(t, err)
+	require.Equal(t, poolHold, plan.action.kind, "an existing steady Pod does not prove replacement")
+	require.Equal(t, early, plan.earlyRemoval)
+
+	replacement.Annotations[annotationPoolSurge] = poolAnnotationTrue
+	require.NoError(t, h.client.Create(t.Context(), &replacement))
+	s.pods[0] = replacement
+	plan, err = h.reconciler.planResourcePoolUpgrade(s, capacity)
+	require.NoError(t, err)
+	require.Equal(t, early, plan.earlyRemoval, "persist adoption before releasing the reservation")
+	require.Equal(t, poolAdoptSurge, plan.action.kind)
+	require.Equal(t, replacement.UID, plan.action.pod.UID)
+	require.Equal(t, poolAdoptionKey(types.UID(early.OldPodUID), early.DrainID), plan.action.adoption)
+	require.NoError(t, h.reconciler.applyResourcePoolAction(t.Context(), s, nil, capacity, plan, h.pool.Generation))
+	s.pods[0] = *getFastletPod(t, h.client, replacement.Name)
+	require.False(t, poolIsSurge(&s.pods[0]))
+	require.Equal(t, plan.action.adoption, s.pods[0].Annotations[annotationPoolAdoption])
+
+	h.pool.Spec.Capacity.BufferMin = 1
+	plan, err = h.reconciler.planResourcePoolUpgrade(s, capacity)
+	require.NoError(t, err)
+	require.Equal(t, early, plan.earlyRemoval, "adoption alone does not satisfy the serving-capacity check")
+	h.pool.Spec.Capacity.BufferMin = 0
+	plan, err = h.reconciler.planResourcePoolUpgrade(s, capacity)
+	require.NoError(t, err)
+	require.Nil(t, plan.earlyRemoval)
+	require.Equal(t, poolHold, plan.action.kind)
 }
 
 func TestRolloutRegressionRestoresCurrentTemplateDrainAcrossRestart(t *testing.T) {
@@ -637,7 +735,7 @@ func TestRolloutRegressionRestoresCurrentTemplateDrainAcrossRestart(t *testing.T
 	ready := snapshot(*recovered, replacement)
 	plan, err = restarted.planResourcePoolUpgrade(ready, capacity)
 	require.NoError(t, err)
-	require.Equal(t, poolReleaseObsoleteAdoption, plan.action.kind)
+	require.Equal(t, poolReleaseAdoption, plan.action.kind)
 	require.NoError(t, restarted.applyResourcePoolPlan(ctx, ready, &old, capacity, plan, h.pool.Generation))
 	surge := getFastletPod(t, h.client, replacement.Name)
 	require.Empty(t, surge.Annotations[annotationPoolAdoption])

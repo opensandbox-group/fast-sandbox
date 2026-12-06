@@ -27,11 +27,12 @@ const (
 // PoolEarlyRemoval reserves one steady position on the Pool while an idle
 // outdated Fastlet Pod is retired ahead of an unschedulable replacement.
 type PoolEarlyRemoval struct {
-	OldPodName            string `json:"oldPodName"`
-	OldPodUID             string `json:"oldPodUID"`
-	DrainID               string `json:"drainID"`
-	TargetRevision        string `json:"targetRevision"`
-	ReadyTargetPodsBefore int32  `json:"readyTargetPodsBefore"`
+	OldPodName     string `json:"oldPodName"`
+	OldPodUID      string `json:"oldPodUID"`
+	DrainID        string `json:"drainID"`
+	TargetRevision string `json:"targetRevision"`
+	// ReadyTargetPodsBefore records the Ready count when the slot was reserved.
+	ReadyTargetPodsBefore int32 `json:"readyTargetPodsBefore"`
 }
 
 func PodDrainRequested(pod *corev1.Pod) bool {

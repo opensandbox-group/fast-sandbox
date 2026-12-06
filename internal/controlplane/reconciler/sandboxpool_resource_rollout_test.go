@@ -349,12 +349,89 @@ func TestResourcePoolConfigurableSurgeDoesNotInflateSteadyTarget(t *testing.T) {
 	require.Empty(t, h.drainer.requests)
 }
 
-func TestPoolBoundPendingPodRequiresDrain(t *testing.T) {
-	snapshot := resourcePoolSnapshot{}
-	pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending}}
-	require.True(t, snapshot.canDeleteUnbound(pod))
+func TestResourcePoolObsoletePendingCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*resourcePoolSnapshot, *corev1.Pod)
+		want  bool
+	}{
+		{name: "bound surge fails its first image pull", want: true},
+		{name: "unbound Pending", want: true, setup: func(_ *resourcePoolSnapshot, pod *corev1.Pod) {
+			pod.Spec.NodeName = ""
+			pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+		}},
+		{name: "current template", setup: func(s *resourcePoolSnapshot, pod *corev1.Pod) {
+			pod.Annotations[placement.AnnotationPodTemplateHash] = s.revision
+		}},
+		{name: "bound steady Pod", setup: func(_ *resourcePoolSnapshot, pod *corev1.Pod) {
+			delete(pod.Annotations, annotationPoolSurge)
+		}},
+		{name: "bound Pod has no runtime container status", setup: func(_ *resourcePoolSnapshot, pod *corev1.Pod) {
+			pod.Status.ContainerStatuses = pod.Status.ContainerStatuses[1:]
+		}},
+		{name: "runtime container is starting", setup: func(_ *resourcePoolSnapshot, pod *corev1.Pod) {
+			pod.Status.ContainerStatuses[0].State.Waiting.Reason = "ContainerCreating"
+		}},
+		{name: "runtime container previously ran", setup: func(_ *resourcePoolSnapshot, pod *corev1.Pod) {
+			pod.Status.ContainerStatuses[0].LastTerminationState.Terminated = &corev1.ContainerStateTerminated{}
+		}},
+		{name: "runtime heartbeat observed", setup: func(s *resourcePoolSnapshot, pod *corev1.Pod) {
+			s.demand.observedFastlets = map[string]placement.FastletInfo{podIdentity(pod): {LastHeartbeat: time.Now()}}
+		}},
+		{name: "durable assignment", setup: func(s *resourcePoolSnapshot, pod *corev1.Pod) {
+			s.work = map[string][]*apiv1alpha2.Sandbox{podIdentity(pod): {{}}}
+		}},
+		{name: "ambiguous assignment", setup: func(s *resourcePoolSnapshot, _ *corev1.Pod) {
+			s.unknownAssignments = true
+		}},
+		{name: "active replacement", setup: func(s *resourcePoolSnapshot, pod *corev1.Pod) {
+			pod.Annotations[annotationPoolAdoption] = "old/attempt"
+			s.plannedUpgradeDrainIDs = map[types.UID]string{"old": "attempt"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := resourcePoolSnapshot{revision: "v3"}
+			pod := surgeTestPod("obsolete", "v2", false)
+			pod.Annotations[annotationPoolSurge] = poolAnnotationTrue
+			pod.Spec.NodeName = "worker"
+			pod.Spec.Containers = []corev1.Container{{Name: "runtime-owner"}, {Name: "proxy"}}
+			pod.Status = corev1.PodStatus{Phase: corev1.PodPending, PodIP: "10.0.0.1", ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "runtime-owner", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}},
+				{Name: "proxy", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			}}
+			if tc.setup != nil {
+				tc.setup(&snapshot, &pod)
+			}
+			require.Equal(t, tc.want, snapshot.canDeleteObsoletePending(&pod))
+		})
+	}
+}
+
+func TestResourcePoolObsoletePendingCleanupRechecksBeforeDelete(t *testing.T) {
+	h := newPlannedUpgradeHarness(t, 0, 1, false)
+	ctx := t.Context()
+	pod := surgeTestPod("obsolete", "v2", false)
+	pod.Namespace, pod.UID = h.pool.Namespace, "obsolete-uid"
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(h.pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))}
+	pod.Annotations[annotationPoolSurge] = poolAnnotationTrue
 	pod.Spec.NodeName = "worker"
-	require.False(t, snapshot.canDeleteUnbound(pod))
+	pod.Spec.Containers = []corev1.Container{{Name: "runtime-owner"}}
+	pod.Status = corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{
+		Name: "runtime-owner", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull"}},
+	}}}
+	require.NoError(t, h.client.Create(ctx, &pod))
+	s := resourcePoolSnapshot{pool: h.pool, revision: "v3", pods: []corev1.Pod{pod}}
+	plan, err := h.reconciler.planResourcePoolUpgrade(s, resourcePoolCapacity{target: 1})
+	require.NoError(t, err)
+	require.Equal(t, poolDeleteObsoletePending, plan.action.kind)
+
+	current := pod.DeepCopy()
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(&pod), current))
+	current.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	require.NoError(t, h.client.Status().Update(ctx, current))
+	require.ErrorIs(t, h.reconciler.applyResourcePoolPlan(ctx, s, nil, resourcePoolCapacity{}, plan, h.pool.Generation), errStalePoolPlan)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(&pod), current))
+	require.NotNil(t, current.Status.ContainerStatuses[0].State.Running)
 }
 
 func TestResourcePoolLateAssignmentPreventsDeleteAfterEmptyACK(t *testing.T) {
@@ -494,7 +571,7 @@ func TestResourcePoolRetargetKeepsEarlyRemovalWhenSupersededPodLeaves(t *testing
 
 	plan, err := reconciler.planResourcePoolUpgrade(snapshot, resourcePoolCapacity{target: 2})
 	require.NoError(t, err)
-	require.Equal(t, poolDeleteUnbound, plan.action.kind)
+	require.Equal(t, poolDeleteObsoletePending, plan.action.kind)
 	require.Equal(t, "v3", plan.status.TargetRevision)
 	require.Equal(t, record, plan.earlyRemoval)
 
