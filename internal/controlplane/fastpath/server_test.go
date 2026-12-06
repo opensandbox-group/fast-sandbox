@@ -27,6 +27,8 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -793,6 +795,38 @@ func TestExplicitRejectionCASesToSecondCandidate(t *testing.T) {
 	require.Equal(t, "fastlet-b", envelope.FastletName)
 	require.Equal(t, int64(2), envelope.Attempt)
 	require.Equal(t, int64(2), envelope.RouteGeneration)
+}
+
+func TestCreateSandboxRecordsTopKRetryStagesOnCallerTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	server, _, registry, fastlet := newV2Server(t)
+	second := testCandidate("fastlet-b", "pod-b", "10.0.0.2")
+	registry.candidates = append(registry.candidates, second)
+	registry.fastlets[second.ID] = second
+	fastlet.createFailures = map[string]error{"10.0.0.1": &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Message: "full", Retryable: true},
+	}}
+	// Stands in for the span the gRPC interceptor owns in production.
+	ctx, rpc := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandbox")
+	defer rpc.End()
+
+	_, err := server.CreateSandbox(ctx, createRequest("request-a"))
+	require.NoError(t, err)
+
+	for name, count := range map[string]int{
+		"fastpath.create.crd_create": 1, "fastpath.create.assignment_cas": 1,
+	} {
+		matched := spans.Named(name)
+		require.Len(t, matched, count, name)
+		for _, span := range matched {
+			require.Equal(t, rpc.SpanContext().TraceID(), span.SpanContext().TraceID(), name)
+			require.Equal(t, rpc.SpanContext().SpanID(), span.Parent().SpanID(), name)
+		}
+	}
+	require.Empty(t, spans.Named("fastpath.create.candidate_selection"), "sub-millisecond candidate selection stays metrics-only")
+	require.Empty(t, spans.Named("fastpath.create.fastlet_create"), "fastlet_create is a 1:1 wrapper around fastlet.client and should not duplicate spans")
+	require.Len(t, spans.Named("fastpath.create.rollback"), 0, "a successful retry never rolls the intent back")
 }
 
 func TestFallbackCASConflictAbortsBeforeCallingSecondCandidate(t *testing.T) {

@@ -207,9 +207,11 @@ type SandboxTemplateSpec struct {
 	// +optional
 	IndexKey string `json:"indexKey,omitempty"`
 
-	// Kernel is the guest kernel to embed; it must be present in the builder
-	// image under this name (the builder image embeds one kernel at build
-	// time via the KERNEL_NAME build arg).
+	// Kernel is the guest kernel name or version (e.g. "vmlinux.bin" or
+	// "6.18.36") resolved from the shared node kernel path configured by
+	// firecracker.kernelPath (distributed by firecracker-runtime into
+	// /opt/fast-sandbox/firecracker/kernels; legacy /usr/local/share/firecracker
+	// remains supported as a fallback).
 	// +kubebuilder:validation:Required
 	Kernel string `json:"kernel"`
 

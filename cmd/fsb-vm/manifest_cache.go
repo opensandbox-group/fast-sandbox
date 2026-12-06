@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -52,12 +56,23 @@ func createManifestCachePath(ref registry.Reference, config dockerConfig) (strin
 	return filepath.Join(manifestCacheRoot(), digest.FromBytes(scope).Encoded(), expected.Encoded()+".json"), nil
 }
 
-func readCachedManifest(path string) ([]byte, bool) {
+func readCachedManifest(path string, maxBytes int64) ([]byte, bool) {
 	if path == "" {
 		return nil, false
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	var raw []byte
+	var err error
+	if maxBytes > 0 {
+		file, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, false
+		}
+		defer file.Close()
+		raw, err = io.ReadAll(io.LimitReader(file, maxBytes+1))
+	} else {
+		raw, err = os.ReadFile(path)
+	}
+	if err != nil || (maxBytes > 0 && int64(len(raw)) > maxBytes) {
 		return nil, false
 	}
 	now := time.Now()
@@ -65,21 +80,94 @@ func readCachedManifest(path string) ([]byte, bool) {
 	return raw, true
 }
 
-func readCachedImageManifest(path, reference string) ([]byte, bool) {
-	raw, ok := readCachedManifest(path)
-	if !ok || digest.FromBytes(raw).String() != reference {
+func cacheImageManifest(path, reference string, raw []byte) error {
+	// fetchManifestJSON may have selected a platform manifest from an index.
+	// Never install that child's bytes under its parent's digest.
+	if !isCacheableImageManifest(path, reference, raw) {
+		return nil
+	}
+	return cacheManifestFile(path, raw)
+}
+
+func isCacheableImageManifest(path, reference string, raw []byte) bool {
+	return path != "" && digest.FromBytes(raw).String() == reference
+}
+
+// A nil policy keeps Create best-effort. Prewarm stages writes until all
+// metadata passes validation, then checks that the entries survived eviction.
+type manifestCachePolicy map[string]manifestCacheEntry
+
+type manifestCacheEntry struct {
+	digest string
+	size   int64
+	raw    []byte
+}
+
+func (cache manifestCachePolicy) read(path, expectedDigest string, maxBytes int64) ([]byte, bool) {
+	if cache == nil {
+		maxBytes = 0
+	}
+	if entry := cache[path]; entry.raw != nil {
+		if entry.size <= maxBytes && (expectedDigest == "" || entry.digest == expectedDigest) {
+			return entry.raw, true
+		}
+		return nil, false
+	}
+	raw, ok := readCachedManifest(path, maxBytes)
+	if !ok || (expectedDigest != "" && digest.FromBytes(raw).String() != expectedDigest) {
 		return nil, false
 	}
 	return raw, true
 }
 
-func cacheImageManifest(path, reference string, raw []byte) error {
-	// fetchManifestJSON may have selected a platform manifest from an index.
-	// Never install that child's bytes under its parent's digest.
-	if path == "" || digest.FromBytes(raw).String() != reference {
+func (cache manifestCachePolicy) record(path, expectedDigest string, size int) {
+	if _, tracked := cache[path]; cache != nil && !tracked {
+		cache[path] = manifestCacheEntry{digest: expectedDigest, size: int64(size)}
+	}
+}
+
+func (cache manifestCachePolicy) commit(ctx context.Context) error {
+	for path, entry := range cache {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.raw != nil {
+			if err := cacheManifestFile(path, entry.raw); err != nil {
+				if errors.Is(err, fs.ErrPermission) {
+					return errors.New("write OCI metadata cache: permission denied")
+				}
+				return errors.New("write OCI metadata cache: failed to store entry")
+			}
+		}
+	}
+	for path, entry := range cache {
+		raw, ok := readCachedManifest(path, entry.size)
+		if !ok || digest.FromBytes(raw).String() != entry.digest {
+			return errors.New("verify OCI metadata cache: missing or invalid entry")
+		}
+	}
+	return nil
+}
+
+func (cache manifestCachePolicy) store(path, expectedDigest string, raw []byte, stage string) {
+	if cache != nil {
+		cache[path] = manifestCacheEntry{digest: expectedDigest, size: int64(len(raw)), raw: raw}
+		return
+	}
+	if err := cacheManifestFile(path, raw); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %s: %v\n", stage, err)
+	}
+}
+
+func (cache manifestCachePolicy) storeImage(path, reference string, raw []byte, stage string) error {
+	if !isCacheableImageManifest(path, reference, raw) {
+		if cache != nil {
+			return fmt.Errorf("%s: immutable metadata digest mismatch", stage)
+		}
 		return nil
 	}
-	return cacheManifestFile(path, raw)
+	cache.store(path, reference, raw, stage)
+	return nil
 }
 
 func cacheManifestFile(path string, raw []byte) error {

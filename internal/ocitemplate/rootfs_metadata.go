@@ -11,6 +11,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
@@ -23,7 +24,8 @@ const (
 	annotationRootfsID       = "io.fast-sandbox.rootfs-metadata.snapshot-id"
 	RootfsMetadataVersion    = "v1"
 	rootfsMetadataConfigKey  = "io.fast-sandbox.rootfs-only.v1"
-	maxMetadataBytes         = 1 << 20
+	// MaxMetadataBytes bounds OCI and VM manifests.
+	MaxMetadataBytes = 1 << 20
 	// The config also carries up to 5 MiB of state as base64.
 	MaxRootfsConfigBytes = 8 << 20
 )
@@ -36,7 +38,7 @@ type RootfsMetadata struct {
 }
 
 func (m *RootfsMetadata) validate() error {
-	if len(m.Manifest) > maxMetadataBytes {
+	if len(m.Manifest) > MaxMetadataBytes {
 		return errors.New("RootfsOnly VM manifest exceeds 1 MiB")
 	}
 	document, err := artifacts.DecodeVMManifest(m.Manifest)
@@ -83,7 +85,7 @@ func EncodeRootfsConfig(config, manifest []byte, extras map[string]string) ([]by
 	if err := json.Unmarshal(config, &fields); err != nil {
 		return nil, err
 	}
-	if fields == nil || len(manifest) > maxMetadataBytes {
+	if fields == nil || len(manifest) > MaxMetadataBytes {
 		return nil, errors.New("invalid RootfsOnly image config or oversized VM manifest")
 	}
 	metadata := RootfsMetadata{Manifest: manifest, StateFiles: make(map[string][]byte, len(extras))}
@@ -165,7 +167,7 @@ func pushRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref r
 	if filepath.Base(image.File) != image.File {
 		return nil, errors.New("invalid rootfs manifest file")
 	}
-	raw, err := readMetadataFile(filepath.Join(dir, "manifest", image.File), maxMetadataBytes)
+	raw, err := readMetadataFile(filepath.Join(dir, "manifest", image.File), MaxMetadataBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -191,10 +193,12 @@ func pushRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref r
 	if err != nil {
 		return nil, err
 	}
-	raw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, image, sources, credentials, map[string]string{annotationRootfsID: ref.Reference})
+	var stats ociPushStats
+	raw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, image, sources, credentials, map[string]string{annotationRootfsID: ref.Reference}, &stats)
 	if err != nil {
 		return nil, err
 	}
+	stats.recordOn(oteltrace.SpanFromContext(ctx))
 	payload, err := rootfsMetadataEnvelope(immutable, metadata)
 	if err != nil {
 		return nil, err

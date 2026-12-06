@@ -145,7 +145,7 @@ func (m *SandboxManager) requiresStrictActionHandling(version string) bool {
 	return m.actionManager != nil && m.actionManager.APIVersion() != actionapi.APIVersion
 }
 
-func (m *SandboxManager) registerDesiredActions(metadata *SandboxMetadata, generation int64, bindings []fastletapi.ActionBindingInput) error {
+func (m *SandboxManager) registerDesiredActions(ctx context.Context, metadata *SandboxMetadata, generation int64, bindings []fastletapi.ActionBindingInput) error {
 	m.mu.RLock()
 	uid := metadata.Config.Identity.SandboxUID
 	// Admission registers desired Bindings before creating the runtime.
@@ -162,10 +162,10 @@ func (m *SandboxManager) registerDesiredActions(metadata *SandboxMetadata, gener
 		}
 		return nil
 	}
-	return m.actionManager.RegisterDesired(actionAttachment(metadata), generation, desiredActionInputs(bindings))
+	return m.actionManager.RegisterDesiredContext(ctx, actionAttachment(metadata), generation, desiredActionInputs(bindings))
 }
 
-func (m *SandboxManager) recordActionHook(metadata *SandboxMetadata, hook actionapi.LifecycleHook, sequence int64) {
+func (m *SandboxManager) recordActionHook(ctx context.Context, metadata *SandboxMetadata, hook actionapi.LifecycleHook, sequence int64) {
 	if m.actionManager == nil {
 		return
 	}
@@ -176,7 +176,7 @@ func (m *SandboxManager) recordActionHook(metadata *SandboxMetadata, hook action
 		return
 	}
 	sandboxUID := metadata.Config.Identity.SandboxUID
-	if err := m.actionManager.RecordHook(sandboxUID, actionAttachment(metadata), hook, sequence); err != nil {
+	if err := m.actionManager.RecordHookContext(ctx, sandboxUID, actionAttachment(metadata), hook, sequence); err != nil {
 		m.recordDiagnostic(sandboxUID, "error", "action", "hook-pending", fmt.Sprintf("record lifecycle Hook %s: %v", hook, err))
 	}
 }
@@ -308,7 +308,7 @@ func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sandboxes[sandboxUID] == expected && expected.Phase == sandboxStateRuntimeFailureCleanup {
-		expected.Phase = sandboxStateRuntimeFailed
+		m.setCommitmentPhaseLocked(expected, sandboxStateRuntimeFailed)
 		m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 		m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 		m.signalReadinessChangedLocked()

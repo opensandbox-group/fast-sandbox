@@ -18,10 +18,43 @@ import (
 )
 
 const (
-	VMManifestVersion = 1
-	VMManifestName    = "manifest.json"
-	VMRootfsDrivePath = "rootfs.dev"
+	VMManifestVersion            = 1
+	VMManifestName               = "manifest.json"
+	VMRootfsDrivePath            = "rootfs.dev"
+	MemorySnapshotTypeFull       = "Full"
+	MemorySnapshotTypeDiff       = "Diff"
+	DisableDiffMemorySnapshotEnv = "FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT"
 )
+
+func ParseDiffMemoryDisabled(raw string) (disabled, valid bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, true
+	}
+	switch strings.ToLower(trimmed) {
+	case "yes", "on":
+		return true, true
+	case "no", "off":
+		return false, true
+	}
+	parsed, err := strconv.ParseBool(trimmed)
+	if err != nil {
+		return false, false
+	}
+	return parsed, true
+}
+
+func DiffMemorySnapshotEnabled(warn func(string)) bool {
+	raw := os.Getenv(DisableDiffMemorySnapshotEnv)
+	disabled, valid := ParseDiffMemoryDisabled(raw)
+	if !valid {
+		if warn != nil {
+			warn(fmt.Sprintf("ignoring invalid %s=%q (expected boolean)", DisableDiffMemorySnapshotEnv, raw))
+		}
+		return true
+	}
+	return !disabled
+}
 
 // VMManifest is the shared snapshot contract for OCI and object storage.
 // Platform is optional for standalone fsb-vm use. Files lists native VM
@@ -41,7 +74,16 @@ type VMManifest struct {
 	// FreePageReporting records guest support detected for the builder's
 	// configured FPR device. Nil means unrecorded, not disabled. It is
 	// capture-time provenance, not a runtime switch or admission condition.
-	FreePageReporting *bool `json:"freePageReporting,omitempty"`
+	FreePageReporting *bool             `json:"freePageReporting,omitempty"`
+	MemorySnapshot    *VMMemorySnapshot `json:"memorySnapshot,omitempty"`
+}
+
+// VMMemorySnapshot records observational dump metrics; AllocatedBytes uses
+// st_blocks*512 and may reflect cluster or speculative preallocation rounding.
+type VMMemorySnapshot struct {
+	Type           string `json:"type"`
+	LogicalBytes   int64  `json:"logicalBytes"`
+	AllocatedBytes int64  `json:"allocatedBytes"`
 }
 
 type VMMachine struct {
@@ -165,6 +207,14 @@ func (m VMManifest) Validate() error {
 	}
 	if err := m.validateSnapshotMode(); err != nil {
 		return err
+	}
+	if mem := m.MemorySnapshot; mem != nil {
+		if m.IsRootfsOnly() {
+			return errors.New("rootfsOnly must not contain memorySnapshot")
+		}
+		if (mem.Type != MemorySnapshotTypeFull && mem.Type != MemorySnapshotTypeDiff) || mem.LogicalBytes < 1 || mem.AllocatedBytes < 0 || mem.AllocatedBytes > mem.LogicalBytes {
+			return errors.New("invalid memorySnapshot provenance")
+		}
 	}
 	if network := m.GuestNetwork; network != nil {
 		if _, err := net.ParseMAC(network.MAC); err != nil || network.Iface == "" {

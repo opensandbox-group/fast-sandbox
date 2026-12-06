@@ -20,15 +20,14 @@ import (
 	"fast-sandbox/internal/firecrackerconfig"
 )
 
-// TestWriteImageEnv: the pull stage persists the image's OCI Config.Env.
-func TestWriteImageEnv(t *testing.T) {
+func TestWriteImageConfig(t *testing.T) {
 	image, err := mutate.Config(empty.Image, v1.Config{Env: []string{"PATH=/usr/bin", "JAVA_HOME=/opt/java"}})
 	if err != nil {
 		t.Fatalf("mutate config: %v", err)
 	}
 	workdir := t.TempDir()
-	if err := writeImageEnv(image, workdir); err != nil {
-		t.Fatalf("writeImageEnv: %v", err)
+	if err := writeImageConfig(image, workdir); err != nil {
+		t.Fatalf("writeImageConfig: %v", err)
 	}
 	payload, err := os.ReadFile(filepath.Join(workdir, imageEnvFileName))
 	if err != nil {
@@ -283,6 +282,84 @@ func TestInjectRuntimeDefaultHostsIncludesSandbox(t *testing.T) {
 	}
 	if !strings.Contains(string(got), "127.0.0.1 sandbox\n") {
 		t.Fatalf("injected /etc/hosts = %q, want 127.0.0.1 sandbox", got)
+	}
+}
+
+// TestInjectRuntimeOverwriteNormalizesExecMode: the source image may bake
+// its own /opt/opensandbox tree — non-executable files, hard links, extra
+// content, a workload-owned directory. Injection must rebuild the directory
+// and recreate every trusted file on a fresh inode (fresh ownership), so
+// baked links keep seeing the stale payload and baked content is dropped.
+func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
+	workdir := t.TempDir()
+	mountPoint := t.TempDir()
+	opt := filepath.Join(mountPoint, "opt", "opensandbox")
+	if err := os.MkdirAll(filepath.Join(mountPoint, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
+		source := filepath.Join(workdir, "execd-root", name)
+		if err := os.MkdirAll(filepath.Dir(source), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(source, []byte("test-runtime"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(opt, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-existing non-executable file the source image baked, with a
+		// hard link outside /opt/opensandbox that survives the directory
+		// rebuild: after injection it must still see the stale payload,
+		// proving the trusted file is a fresh inode rather than an
+		// in-place overwrite.
+		if err := os.WriteFile(filepath.Join(opt, name), []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(opt, name), filepath.Join(mountPoint, name+".link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Extra image-baked content under the trusted path is workload
+	// controlled and must not survive the rebuild.
+	if err := os.WriteFile(filepath.Join(opt, "extra-tool"), []byte("baked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, workdir, mountPoint); err != nil {
+		t.Fatalf("injectRuntime: %v", err)
+	}
+	info, err := os.Stat(opt)
+	if err != nil {
+		t.Fatalf("stat rebuilt %s: %v", opt, err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("rebuilt assets dir mode = %o, want 755", info.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(opt, "extra-tool")); !os.IsNotExist(err) {
+		t.Fatalf("image-baked extra content survived the rebuild: %v", err)
+	}
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
+		info, err := os.Stat(filepath.Join(opt, name))
+		if err != nil {
+			t.Fatalf("stat injected %s: %v", name, err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("injected %s mode = %o, want 755", name, info.Mode().Perm())
+		}
+		payload, err := os.ReadFile(filepath.Join(opt, name))
+		if err != nil {
+			t.Fatalf("read injected %s: %v", name, err)
+		}
+		if string(payload) != "test-runtime" {
+			t.Fatalf("injected %s = %q, want the trusted payload", name, payload)
+		}
+		linked, err := os.ReadFile(filepath.Join(mountPoint, name+".link"))
+		if err != nil {
+			t.Fatalf("read %s hard link: %v", name, err)
+		}
+		if string(linked) != "stale" {
+			t.Fatalf("injected %s reused the image inode: its old hard link sees %q, want \"stale\"", name, linked)
+		}
 	}
 }
 

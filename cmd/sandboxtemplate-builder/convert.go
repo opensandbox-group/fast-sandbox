@@ -18,17 +18,92 @@ import (
 	"fast-sandbox/internal/firecrackerconfig"
 )
 
-// resolveKernel maps the spec kernel name to the embedded file in the
-// builder image.
+// resolveKernel locates spec.kernel in the shared host kernel directory
+// populated by firecracker-runtime, falling back to the legacy embedded
+// builder path for backward compatibility. Symlinks (e.g. vmlinux.bin ->
+// vmlinux-6.18.36) are resolved so manifest.json records the real version.
 func resolveKernel(name string) (string, error) {
+	return resolveKernelInDirs(name, kernelSearchDirs())
+}
+
+func kernelSearchDirs() []string {
+	primary := strings.TrimSpace(os.Getenv(kernelDirEnv))
+	if primary == "" {
+		primary = defaultKernelDir
+	}
+	dirs := []string{primary}
+	if primary != legacyKernelDir {
+		dirs = append(dirs, legacyKernelDir)
+	}
+	return dirs
+}
+
+func resolveKernelInDirs(name string, dirs []string) (string, error) {
 	if name == "" {
 		return "", errors.New("spec.kernel is required")
 	}
-	path := filepath.Join(kernelDir, filepath.Base(name))
-	if _, err := os.Stat(path); err != nil {
-		return "", fmt.Errorf("kernel %s not embedded in the builder image: %w", path, err)
+	base := filepath.Base(name)
+	if base == "." || base == ".." || base != name || strings.ContainsAny(name, "\x00\\/") {
+		return "", fmt.Errorf("invalid spec.kernel %q", name)
 	}
-	return path, nil
+	candidates := []string{base}
+	if base != "vmlinux.bin" && !strings.HasPrefix(base, "vmlinux-") {
+		candidates = append(candidates, "vmlinux-"+base)
+	}
+	var tried []string
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		// Compatibility: when FAST_SANDBOX_KERNEL_DIR is set to a legacy single
+		// kernel file path (from firecracker.kernelPath), use that file directly.
+		if info, err := os.Stat(dir); err == nil && info.Mode().IsRegular() {
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				return resolved, nil
+			}
+			return dir, nil
+		}
+		for _, candidate := range candidates {
+			path := filepath.Join(dir, candidate)
+			tried = append(tried, path)
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if resolved, err := filepath.EvalSymlinks(path); err == nil {
+				path = resolved
+			}
+			path = resolveHardLinkedVersionedKernel(path, info)
+			if dir == legacyKernelDir && len(dirs) > 1 && dirs[0] != legacyKernelDir {
+				// FIXME(2.x): remove embedded legacyKernelDir fallback once all
+				// nodes distribute kernels via firecracker-runtime.
+				klog.Warningf("kernel %q not found in %s; falling back to legacy embedded path %s (FIXME(2.x): will fail in 2.x)", name, dirs[0], path)
+			}
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("kernel %q not found (checked %s)", name, strings.Join(tried, ", "))
+}
+
+// resolveHardLinkedVersionedKernel recovers a versioned sibling filename
+// (vmlinux-<version>) when vmlinux.bin is a hard link (used in the 1.x
+// embedded fallback so `docker cp` extracts a regular file), allowing
+// manifest.json to record the real kernel version instead of "vmlinux.bin".
+func resolveHardLinkedVersionedKernel(path string, info os.FileInfo) string {
+	if filepath.Base(path) != "vmlinux.bin" || info == nil {
+		return path
+	}
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), "vmlinux-*"))
+	if err != nil || len(matches) == 0 {
+		return path
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	for _, match := range matches {
+		if siblingInfo, statErr := os.Stat(match); statErr == nil && os.SameFile(info, siblingInfo) {
+			return match
+		}
+	}
+	return path
 }
 
 // ensureLoopDevices creates the loop device nodes the rootfs loop mount
@@ -129,34 +204,104 @@ func guestInitPath(spec apiv1alpha2.SandboxTemplateSpec) string {
 	return defaultGuestInit
 }
 
-// injectRuntime writes the execd files, the rendered guest init, the sandbox
-// env, and /etc/hosts into the mounted rootfs, returning the baked MITM CA
-// lineage (nil when none).
-func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint string) ([]mitmCALineage, error) {
-	control, err := injectGuestControl(spec, mountPoint)
+// writeTrustedExecdFile replaces target with payload on a fresh inode: the
+// source image may ship its own /opt/opensandbox entry owned by a workload
+// UID, hard-linked, or a symlink, and an in-place overwrite would keep that
+// inode — leaving a file execd executes writable (or redirectable) by
+// unprivileged guests. Removing first makes the fresh file inherit the
+// builder's ownership; O_EXCL refuses any surviving link; the explicit
+// chmod removes umask dependence.
+func writeTrustedExecdFile(target string, payload []byte) error {
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755) //nolint:gosec // executable file mode inside the built rootfs image
 	if err != nil {
-		return nil, err
+		return err
 	}
-	opt := filepath.Join(mountPoint, "opt", "opensandbox")
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(target, 0o755)
+}
+
+// ensureTrustedAssetsDir rebuilds /opt/opensandbox so the execd assets land
+// on a fresh builder-owned tree inside a non-writable parent: unlink and
+// rename are governed by the parent directory's permissions, so a source
+// image that bakes /opt/opensandbox (or /opt itself) with a workload UID as
+// owner could discard or swap the trusted files no matter how the files
+// themselves are protected. Rebuilding also drops any image-baked content
+// under the path — everything execd resolves from /opt/opensandbox must
+// come from the trusted execd image, never the workload-controlled source
+// image. In the builder the fresh tree is root-owned (loop mounts require
+// root); the explicit chown only has to repair a baked-in /opt and is
+// skipped when unprivileged (unit tests own the fresh tree themselves).
+func ensureTrustedAssetsDir(opt string) error {
+	if err := os.RemoveAll(opt); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(opt, 0o755); err != nil {
-		return nil, err
+		return err
 	}
+	parent := filepath.Dir(opt)
+	if err := os.Chmod(parent, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(opt, 0o755); err != nil {
+		return err
+	}
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	return os.Chown(parent, 0, 0)
+}
+
+// injectExecdAssets stages the runtime files extracted from the execd image
+// into /opt/opensandbox. A file missing from the image is a warning, not an
+// error, so older execd images keep building.
+func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir, opt string) error {
 	execdRoot := filepath.Join(workdir, "execd-root")
-	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "bwrap"} {
+	for _, name := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
 		source := filepath.Join(execdRoot, name)
 		if info, err := os.Stat(source); err == nil && info.Mode().IsRegular() {
 			payload, err := os.ReadFile(source)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if err := os.WriteFile(filepath.Join(opt, name), payload, 0o755); err != nil { //nolint:gosec // executable file mode inside the built rootfs image
-				return nil, err
+			if err := writeTrustedExecdFile(filepath.Join(opt, name), payload); err != nil {
+				return err
 			}
 		} else if spec.Execd != "" {
 			// execd is requested but this file is missing from the image:
 			// warn instead of failing silently.
 			klog.V(2).InfoS("execd file missing from execd image", "file", name, execdAssetName, spec.Execd)
 		}
+	}
+	return nil
+}
+
+// injectRuntime writes the execd files, the rendered guest init, the sandbox
+// env, and /etc/hosts into the mounted rootfs, returning the baked MITM CA
+// lineage (nil when none).
+func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint string) ([]mitmCALineage, error) {
+	workingDir, err := readImageWorkingDir(workdir)
+	if err != nil {
+		return nil, err
+	}
+	control, err := injectGuestControl(spec, mountPoint)
+	if err != nil {
+		return nil, err
+	}
+	opt := filepath.Join(mountPoint, "opt", "opensandbox")
+	if err := ensureTrustedAssetsDir(opt); err != nil {
+		return nil, err
+	}
+	if err := injectExecdAssets(spec, workdir, opt); err != nil {
+		return nil, err
 	}
 	injectStaticBusybox(mountPoint)
 
@@ -174,7 +319,7 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 	if err := os.MkdirAll(filepath.Dir(guestInit), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(guestInit, []byte(renderGuestInitWithControl(spec, control)), 0o755); err != nil { //nolint:gosec // executable guest init inside the built rootfs image
+	if err := os.WriteFile(guestInit, []byte(renderGuestInitWithControl(spec, control, workingDir)), 0o755); err != nil { //nolint:gosec // executable guest init inside the built rootfs image
 		return nil, err
 	}
 
@@ -282,6 +427,21 @@ func entrypointCommand(spec apiv1alpha2.SandboxTemplateSpec) string {
 // exported by the guest init, so a crafted name must not break it.
 var validEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+func readImageWorkingDir(workdir string) (string, error) {
+	payload, err := os.ReadFile(filepath.Join(workdir, imageWorkingDirFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", imageWorkingDirFileName, err)
+	}
+	workingDir := string(payload)
+	if workingDir != "" && (!strings.HasPrefix(workingDir, "/") || strings.ContainsRune(workingDir, '\x00')) {
+		return "", fmt.Errorf("image WorkingDir %q must be an absolute guest directory without NUL bytes", workingDir)
+	}
+	return workingDir, nil
+}
+
 // readImageEnvs parses the source image's OCI Config.Env persisted by the
 // pull stage; a missing file means no inherited env. Entries that are not
 // KEY=VALUE with a valid shell variable name are skipped.
@@ -349,10 +509,24 @@ var hostBusyboxCandidates = []string{"/bin/busybox", "/usr/bin/busybox"}
 // the host can verify the guest is alive after a snapshot restore (the init
 // does not re-run after resume).
 
-func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bool) string {
+func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bool, workingDir string) string {
 	controlStart := ""
 	if control {
 		controlStart = "setsid /usr/local/sbin/fsb-guest-control --mount / --port 1234 </dev/null >/dev/console 2>&1 &\n"
+	}
+	workdirStart := ""
+	workdirCommand := ""
+	if workingDir != "" {
+		// Check in the guest, never create or resolve an image path on the host.
+		// Only the user command changes cwd; bootstrap/execd and readiness keep
+		// the init's cwd. Check synchronously before any readiness can succeed.
+		cd := "cd " + shellQuote(workingDir)
+		workdirStart = "(" + cd + `) || {
+  echo "SANDBOX_STARTUP_FAILED invalid_workdir"
+  exit 1
+}
+`
+		workdirCommand = shellQuote(cd + " || exit 1; ")
 	}
 	var readiness []string
 	if spec.Readiness.Probe != "" {
@@ -398,13 +572,13 @@ hostname sandbox
 grep -Eq '^[[:space:]]*[^#].*[[:space:]]sandbox([[:space:]]|$)' /etc/hosts 2>/dev/null || echo "127.0.0.1 sandbox" >> /etc/hosts
 ` + firecrackerconfig.RenderFreePageReportingCheck() + controlStart + `
 [ -f /etc/sandbox-init.env ] && . /etc/sandbox-init.env
-if [ -x /opt/opensandbox/bootstrap.sh ]; then
+` + workdirStart + `if [ -x /opt/opensandbox/bootstrap.sh ]; then
   # The entrypoint becomes the bootstrap's user command: bootstrap.sh TERMs
   # execd once its command exits, and its no-command fallback (an
   # interactive shell) exits instantly on the EOF serial console stdin.
-  BOOTSTRAP_CMD="${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh /opt/opensandbox/bootstrap.sh &
+  BOOTSTRAP_CMD=` + workdirCommand + `"${ENTRYPOINT:-tail -f /dev/null}" setsid /bin/sh /opt/opensandbox/bootstrap.sh &
 elif [ -n "${ENTRYPOINT:-}" ]; then
-  setsid /bin/sh -c "$ENTRYPOINT" &
+  setsid /bin/sh -c ` + workdirCommand + `"$ENTRYPOINT" &
 fi
 ` + readinessBlock + `
 select_nc() {

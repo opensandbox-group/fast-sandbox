@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	fastletaction "fast-sandbox/internal/fastlet/action"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -18,6 +23,18 @@ import (
 // Handler status is a result, while relay failures surface as Fastlet
 // errors.
 func (m *SandboxManager) InvokeHandler(ctx context.Context, req *fastletapi.InvokeHandlerRequest) (*fastletapi.InvokeHandlerResponse, error) {
+	if req != nil {
+		ctx = observability.WithIdentity(ctx, runtimeIdentity(req.Identity))
+		method := req.Method
+		if method == "" {
+			method = http.MethodPost
+		}
+		oteltrace.SpanFromContext(ctx).SetAttributes(
+			attribute.String("fast_sandbox.action_handler", req.Handler),
+			attribute.String("http.request.method", method),
+			attribute.String("url.path", req.Path),
+		)
+	}
 	if req == nil || req.Handler == "" {
 		failure := fastletError(fastletapi.ErrorConflict, "handler is required", false)
 		return &fastletapi.InvokeHandlerResponse{Error: failure}, failure
@@ -61,5 +78,6 @@ func (m *SandboxManager) InvokeHandler(ctx context.Context, req *fastletapi.Invo
 		failure := fastletErrorWithCause(fastletapi.ErrorActionUnavailable, fmt.Sprintf("relay to Action Handler %q: %v", req.Handler, relayErr), true, relayErr)
 		return &fastletapi.InvokeHandlerResponse{Error: failure}, failure
 	}
+	oteltrace.SpanFromContext(ctx).SetAttributes(attribute.Int("http.response.status_code", status))
 	return &fastletapi.InvokeHandlerResponse{Status: int32(status), Body: body}, nil
 }

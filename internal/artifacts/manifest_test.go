@@ -3,6 +3,8 @@ package artifacts
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -275,6 +277,19 @@ func TestVMManifestContract(t *testing.T) {
 			t.Fatalf("freePageReporting = %v, want recorded %t", decoded.FreePageReporting, supported)
 		}
 	}
+	memDoc := valid
+	memDoc.MemorySnapshot = &VMMemorySnapshot{Type: MemorySnapshotTypeDiff, LogicalBytes: 1 << 30, AllocatedBytes: 16 << 10}
+	raw, err = MarshalVMManifest(memDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err = DecodeVMManifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.MemorySnapshot == nil || *decoded.MemorySnapshot != *memDoc.MemorySnapshot {
+		t.Fatalf("memorySnapshot = %+v, want %+v", decoded.MemorySnapshot, memDoc.MemorySnapshot)
+	}
 	for _, test := range []struct {
 		name   string
 		change func(*VMManifest)
@@ -294,6 +309,17 @@ func TestVMManifestContract(t *testing.T) {
 		{"cpu template", func(m *VMManifest) { m.Compatibility.CPUTemplate = "other" }},
 		{"network", func(m *VMManifest) { m.GuestNetwork = &VMGuestNetwork{Iface: "eth0"} }},
 		{"owner", func(m *VMManifest) { m.Platform = &VMPlatform{Checkpoint: &CheckpointOwner{SandboxUID: "owner"}} }},
+		{"memorySnapshot-type", func(m *VMManifest) {
+			m.MemorySnapshot = &VMMemorySnapshot{Type: "Unknown", LogicalBytes: 4096, AllocatedBytes: 0}
+		}},
+		{"memorySnapshot-allocated-exceeds-logical", func(m *VMManifest) {
+			m.MemorySnapshot = &VMMemorySnapshot{Type: MemorySnapshotTypeDiff, LogicalBytes: 4096, AllocatedBytes: 8192}
+		}},
+		{"memorySnapshot-on-rootfsOnly", func(m *VMManifest) {
+			m.Platform = &VMPlatform{SnapshotMode: "rootfsOnly"}
+			m.Kernel.Cmdline = "console=ttyS0 root=/dev/vda rw init=/init"
+			m.MemorySnapshot = &VMMemorySnapshot{Type: MemorySnapshotTypeFull, LogicalBytes: 4096, AllocatedBytes: 0}
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			doc := valid
@@ -307,6 +333,60 @@ func TestVMManifestContract(t *testing.T) {
 			}
 		})
 	}
+
+	sparseFile := filepath.Join(t.TempDir(), "sparse-memory.snap")
+	f, err := os.Create(sparseFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const logical = int64(64 << 20)
+	if _, err := f.WriteAt([]byte("dirty"), 32<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(logical); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gotLogical, gotAllocated, err := AllocatedFileBytes(sparseFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotLogical != logical || gotAllocated <= 0 || gotAllocated >= 4<<20 {
+		t.Fatalf("AllocatedFileBytes = (%d, %d), want (%d, (0, 4MiB))", gotLogical, gotAllocated, logical)
+	}
+}
+
+func TestParseDiffMemoryDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		disabled bool
+		valid    bool
+	}{
+		{"", false, true},
+		{"0", false, true},
+		{"false", false, true},
+		{"NO", false, true},
+		{"off", false, true},
+		{"1", true, true},
+		{"TRUE", true, true},
+		{"yes", true, true},
+		{"On", true, true},
+		{"invalid", false, false},
+	} {
+		disabled, valid := ParseDiffMemoryDisabled(tc.raw)
+		require.Equal(t, tc.disabled, disabled, tc.raw)
+		require.Equal(t, tc.valid, valid, tc.raw)
+	}
+
+	var warned string
+	t.Setenv(DisableDiffMemorySnapshotEnv, "bogus")
+	require.True(t, DiffMemorySnapshotEnabled(func(msg string) { warned = msg }))
+	require.Contains(t, warned, DisableDiffMemorySnapshotEnv)
+
+	t.Setenv(DisableDiffMemorySnapshotEnv, "yes")
+	require.False(t, DiffMemorySnapshotEnabled(nil))
 }
 
 func TestRootfsManifestRetainsArchitectureButNotCPUState(t *testing.T) {

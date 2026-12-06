@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"k8s.io/klog/v2"
-
-	"fast-sandbox/internal/observability"
 )
 
 const currentSlotVersion = 1
@@ -270,13 +268,11 @@ func (m *Manager) Reconcile(ctx context.Context, runtimeOwners []Owner) error {
 	return m.Replenish(ctx)
 }
 
-func (m *Manager) Acquire(ctx context.Context, owner Owner) (_ *Slot, resultErr error) {
+func (m *Manager) Acquire(ctx context.Context, owner Owner) (*Slot, error) {
 	started := time.Now()
-	ctx, span := observability.Start(ctx, "fastlet.network.acquire")
 	result := metricResultError
 	defer func() {
 		observeSlotAcquire(result, started)
-		observability.End(span, resultErr)
 	}()
 	if owner.SandboxUID == "" || owner.InstanceGeneration <= 0 || owner.AssignmentAttempt <= 0 {
 		return nil, fmt.Errorf("invalid network slot owner")
@@ -310,10 +306,8 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner) (_ *Slot, resultErr 
 		candidate.BoundAt = &now
 		candidate.Access = AccessDescriptor{Kind: AccessKindDirectIP, Address: candidate.IP, NetNSPath: candidate.HostNetNSPath}
 		persistStarted := time.Now()
-		persistContext, persistSpan := observability.Start(ctx, "fastlet.network.acquire.persist")
-		err := m.store.Save(persistContext, &candidate)
+		err := m.store.Save(ctx, &candidate)
 		observeSlotPersist(persistStarted, err)
-		observability.End(persistSpan, err)
 		if err != nil {
 			return nil, err
 		}
@@ -380,7 +374,7 @@ type guestDataPlane interface {
 // concurrent release cannot be overwritten. Drivers without a guest data
 // plane (container runtimes) record nothing.
 func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) error {
-	_, finishLookup := startGuestApplyStage(ctx, "owner_lookup")
+	finishLookup := observeGuestApplyStage("owner_lookup")
 	m.mu.Lock()
 	var applied *Slot
 	for _, slot := range m.slots {
@@ -396,8 +390,8 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 	}
 	finishLookup(nil)
 	if guestDriver, ok := m.driver.(guestDataPlane); ok {
-		driverCtx, finishDriver := startGuestApplyStage(ctx, "driver_apply")
-		err := guestDriver.ApplyGuest(driverCtx, applied, guestIP)
+		finishDriver := observeGuestApplyStage("driver_apply")
+		err := guestDriver.ApplyGuest(ctx, applied, guestIP)
 		finishDriver(err)
 		if err != nil {
 			return err
@@ -405,7 +399,7 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 	} else {
 		applied.GuestIP = guestIP
 	}
-	_, finishWait := startGuestApplyStage(ctx, "persist_lock_wait")
+	finishWait := observeGuestApplyStage("persist_lock_wait")
 	m.mu.Lock()
 	finishWait(nil)
 	defer m.mu.Unlock()
@@ -414,8 +408,8 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 		return ErrSlotNotFound
 	}
 	*current = *applied
-	persistCtx, finishPersist := startGuestApplyStage(ctx, "persist")
-	err := m.store.Save(persistCtx, current)
+	finishPersist := observeGuestApplyStage("persist")
+	err := m.store.Save(ctx, current)
 	finishPersist(err)
 	return err
 }

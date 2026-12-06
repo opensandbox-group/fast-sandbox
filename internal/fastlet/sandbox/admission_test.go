@@ -19,6 +19,7 @@ import (
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
+	"fast-sandbox/internal/fastlet/resourceadmission"
 	"fast-sandbox/internal/fastletsettings"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -40,6 +41,7 @@ type admissionRuntime struct {
 	deleteBlock   chan struct{}
 	pullEntered   chan struct{}
 	pullBlock     chan struct{}
+	pullErrors    map[string]error
 	listEntered   chan struct{}
 	listRelease   chan struct{}
 	pulledImages  []string
@@ -468,7 +470,10 @@ func (r *admissionRuntime) PullImage(_ context.Context, image string) error {
 	r.mu.Lock()
 	entered, block := r.pullEntered, r.pullBlock
 	r.pulledImages = append(r.pulledImages, image)
-	r.images = append(r.images, image)
+	err := r.pullErrors[image]
+	if err == nil {
+		r.images = append(r.images, image)
+	}
 	r.mu.Unlock()
 	if entered != nil {
 		select {
@@ -479,7 +484,7 @@ func (r *admissionRuntime) PullImage(_ context.Context, image string) error {
 	if block != nil {
 		<-block
 	}
-	return nil
+	return err
 }
 
 func (r *admissionRuntime) counts() (int, int) {
@@ -498,13 +503,20 @@ func newAdmissionManager(t *testing.T, runtime RuntimeDriver, capacity int) *San
 }
 
 func newResourceAwareAdmissionManager(
-	t *testing.T,
+	t testing.TB,
 	runtime RuntimeDriver,
 	slots int,
 	capacityCPU string,
 	capacityMemory string,
 ) (*SandboxManager, apiv1alpha2.SandboxResourceProfile) {
 	t.Helper()
+	config, profile := resourceAwareAdmissionConfig(slots, capacityCPU, capacityMemory)
+	manager, err := NewSandboxManagerWithConfig(runtime, config)
+	require.NoError(t, err)
+	return manager, profile
+}
+
+func resourceAwareAdmissionConfig(slots int, capacityCPU, capacityMemory string) (SandboxManagerConfig, apiv1alpha2.SandboxResourceProfile) {
 	profile := apiv1alpha2.NewResourceAwareSandboxResourceProfile(
 		resource.MustParse("2"), resource.MustParse("10Gi"), resource.MustParse("2"), resource.MustParse("2"), 256,
 	)
@@ -523,12 +535,10 @@ func newResourceAwareAdmissionManager(
 		PodMemoryBudget:     resource.MustParse(capacityMemory),
 		ResourceProfileHash: profile.Hash(),
 	}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	return SandboxManagerConfig{
 		Capacity: slots, FastletPodUID: "pod-uid-a", ResourceProfile: &profile,
 		ResourceAdmission: settings, ResourceEpoch: "resource-epoch-a",
-	})
-	require.NoError(t, err)
-	return manager, profile
+	}, profile
 }
 
 func ensureRequest(uid string, generation, attempt int64) *fastletapi.CreateSandboxRequest {
@@ -682,6 +692,43 @@ func TestAdmissionNeverExceedsCapacityUnderConcurrency(t *testing.T) {
 	require.Equal(t, 5, admission.Running)
 }
 
+func TestCreateAdmissionUsesLastSlotWithTerminalRecords(t *testing.T) {
+	runtime := newAdmissionRuntime()
+	manager, profile := newResourceAwareAdmissionManager(t, runtime, 4, "4", "20Gi")
+	for uid, phase := range map[string]string{
+		"sandbox-creating":       sandboxStateCreating,
+		"sandbox-running":        sandboxStateRunning,
+		"sandbox-deleting":       sandboxStateDeleting,
+		"sandbox-create-failed":  sandboxStateCreateFailed,
+		"sandbox-runtime-failed": sandboxStateRuntimeFailed,
+	} {
+		manager.sandboxes[uid] = commitmentMetadata(resourceAwareRequest(uid, profile), phase)
+	}
+	manager.resourceCommitments = manager.rebuildResourceCommitments(manager.sandboxes)
+	initial, _, _ := manager.State()
+	require.Equal(t, 3, initial.Used)
+	require.Equal(t, fastletapi.SandboxResourceVector{CPU: "3", Memory: "15Gi"}, initial.Resources.Committed)
+
+	created, err := manager.CreateSandbox(t.Context(), resourceAwareRequest("sandbox-last-slot", profile))
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionCreated, created.Disposition)
+	require.Equal(t, 4, created.Admission.Used)
+	require.Equal(t, fastletapi.SandboxResourceVector{CPU: "4", Memory: "20Gi"}, created.Admission.Resources.Committed)
+	require.Equal(t, initial.Resources.Revision+1, created.Admission.Resources.Revision)
+
+	rejectedRequest := resourceAwareRequest("sandbox-rejected", profile)
+	rejected, err := manager.CreateSandbox(t.Context(), rejectedRequest)
+	requireFastletCode(t, err, fastletapi.ErrorCapacityRejected)
+	require.Equal(t, fastletapi.AdmissionReasonSlotFull, rejected.Error.Reason)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, rejected.Disposition)
+	require.Equal(t, created.Admission, rejected.Admission)
+	require.NotContains(t, manager.sandboxes, rejectedRequest.Identity.SandboxUID)
+	require.NotContains(t, manager.resourceCommitments.entries, rejectedRequest.Identity.SandboxUID)
+	ensures, deletes := runtime.counts()
+	require.Equal(t, 1, ensures)
+	require.Zero(t, deletes)
+}
+
 func TestResourceAwareAdmissionUsesTighterCPUCommitment(t *testing.T) {
 	manager, profile := newResourceAwareAdmissionManager(t, newAdmissionRuntime(), 10, "8", "50Gi")
 	for index := 0; index < 8; index++ {
@@ -751,13 +798,15 @@ func TestResourceAwareAdmissionAccountsHeterogeneousSandboxRequests(t *testing.T
 }
 
 func TestResourceAwareAdmissionFeatureGatesAreIndependent(t *testing.T) {
-	manager, _ := newResourceAwareAdmissionManager(t, newAdmissionRuntime(), 10, "2", "10Gi")
+	manager, profile := newResourceAwareAdmissionManager(t, newAdmissionRuntime(), 10, "2", "10Gi")
 	manager.staticResourceAdmission = false
 	manager.resourceAdmission.MemoryAdmission = false
 	manager.resourceState = fastletapi.AdmissionStateBlocked
 	manager.resourceReason = fastletapi.AdmissionReasonFastletMemoryHighWatermark
 
-	require.Nil(t, manager.resourceCapacityFailureLocked(&fastletapi.RuntimeSandboxConfig{Limits: fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "10Gi", PIDs: 256}}),
+	requests, ok := profile.RequestResources()
+	require.True(t, ok)
+	require.Nil(t, manager.resourceCapacityFailureLocked(requests),
 		"shadow telemetry may remain active while static and memory admission decisions are disabled")
 }
 
@@ -788,6 +837,83 @@ func TestResourceAdmissionRevisionOrdersPressureFeedback(t *testing.T) {
 func TestResourceAdmissionRejectsUnsupportedState(t *testing.T) {
 	manager, _ := newResourceAwareAdmissionManager(t, newAdmissionRuntime(), 10, "10", "50Gi")
 	require.ErrorContains(t, manager.SetResourceAdmissionState(fastletapi.AdmissionState("DEGRADED"), ""), "unsupported resource admission state")
+}
+
+type admissionMemorySample struct {
+	resourceadmission.Sample
+}
+
+func (s *admissionMemorySample) Read() (resourceadmission.Sample, error) {
+	return s.Sample, nil
+}
+
+func TestResourceAdmissionKeepsRejectingCreatesUntilMemoryRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		pressure    resourceadmission.Sample
+		recovering  resourceadmission.Sample
+		fifth       resourceadmission.Sample
+		priorReason fastletapi.AdmissionReason
+		wantReason  fastletapi.AdmissionReason
+	}{
+		{
+			name:        "local PSI clears while host memory stays below recovery watermark",
+			pressure:    resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.07, MemoryPSIAvg10: 10},
+			recovering:  resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.07},
+			fifth:       resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.07},
+			priorReason: fastletapi.AdmissionReasonFastletMemoryPSI,
+			wantReason:  fastletapi.AdmissionReasonFastletMemoryPSI,
+		},
+		{
+			name:        "first local high watermark sample coincides with host recovery",
+			pressure:    resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.04},
+			recovering:  resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.10},
+			fifth:       resourceadmission.Sample{MemoryCurrentBytes: 95, HostAvailableRatio: 0.10},
+			priorReason: fastletapi.AdmissionReasonHostMemoryPressure,
+			wantReason:  fastletapi.AdmissionReasonFastletMemoryHighWatermark,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := newAdmissionRuntime()
+			manager, profile := newResourceAwareAdmissionManager(t, runtime, 10, "10", "50Gi")
+			reader := &admissionMemorySample{}
+			observer, err := resourceadmission.NewObserver(reader, manager, resourceadmission.DefaultConfig())
+			require.NoError(t, err)
+			observe := func(sample resourceadmission.Sample) {
+				sample.MemoryLimitBytes = 100
+				sample.HostMemoryObserved = true
+				reader.Sample = sample
+				observer.ObserveOnce()
+			}
+			request := resourceAwareRequest("sandbox-a", profile)
+			requireRejected := func(reason fastletapi.AdmissionReason) {
+				t.Helper()
+				rejected, err := manager.CreateSandbox(context.Background(), request)
+				requireFastletCode(t, err, fastletapi.ErrorCapacityRejected)
+				require.Equal(t, fastletapi.AdmissionStateBlocked, rejected.Admission.Resources.State)
+				require.Equal(t, reason, rejected.Error.Reason)
+			}
+
+			healthy := resourceadmission.Sample{MemoryCurrentBytes: 50, HostAvailableRatio: 0.10}
+			observe(healthy)
+			observe(tc.pressure)
+			for range 4 {
+				observe(tc.recovering)
+			}
+			requireRejected(tc.priorReason)
+			observe(tc.fifth)
+			requireRejected(tc.wantReason)
+			for range 4 {
+				observe(healthy)
+				requireRejected(tc.wantReason)
+			}
+			require.Zero(t, runtime.ensureCalls)
+			observe(healthy)
+			created, err := manager.CreateSandbox(context.Background(), request)
+			require.NoError(t, err)
+			require.Equal(t, fastletapi.AdmissionStateOpen, created.Admission.Resources.State)
+		})
+	}
 }
 
 func TestDuplicateEnsureCreatesRuntimeOnce(t *testing.T) {
@@ -1207,7 +1333,7 @@ func TestRecoverRetriesStrictOwnerRetirementBeforeRuntimeCleanup(t *testing.T) {
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
 	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
-		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
+		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RecoverOnStart: true,
 	})
 	require.NoError(t, err)
 
@@ -1483,6 +1609,7 @@ func TestRecoveryBlocksReadinessAndRestoresCapacity(t *testing.T) {
 	release()
 	require.NoError(t, <-done)
 	require.True(t, manager.Ready())
+	require.ErrorContains(t, manager.Recover(t.Context()), "startup recovery")
 	admission, recovering, _ := manager.State()
 	require.False(t, recovering)
 	require.Equal(t, 1, admission.Running)
@@ -1844,6 +1971,35 @@ func TestWarmImagesAreAsynchronousAndProtectedFromEviction(t *testing.T) {
 	require.ElementsMatch(t, []string{"alpine:latest", "ubuntu:24.04"}, runtime.pulledImages)
 	runtime.mu.Unlock()
 	require.Equal(t, []string{"cold:1"}, manager.PlanCacheEviction([]string{"ubuntu:24.04", "cold:1", "alpine:latest"}))
+}
+
+func TestWarmCacheRetriesOnlyUnsuccessfulImages(t *testing.T) {
+	const validTag = "oci://registry.example/team/template:latest"
+	const missingTag = "oci://registry.example/team/template:missing"
+	missing := errors.New("registry HTTP 404")
+	runtime := newAdmissionRuntime()
+	runtime.pullErrors = map[string]error{missingTag: missing}
+	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+		Capacity: 1, FastletPodUID: "pod-uid-a", WarmImages: []string{validTag, missingTag},
+	})
+	require.NoError(t, err)
+
+	cached := fastletapi.WarmImageState{Image: validTag, State: "Cached"}
+	failed := fastletapi.WarmImageState{Image: missingTag, State: "Failed", Message: missing.Error()}
+	require.ErrorIs(t, manager.WarmCache(t.Context()), missing)
+	require.Equal(t, []fastletapi.WarmImageState{cached, failed}, manager.WarmImageStates())
+	require.ElementsMatch(t, []string{validTag, missingTag}, runtime.pulledImages)
+
+	// A redundant request for the already-warmed tag would now be rate limited.
+	runtime.pullErrors[validTag] = errors.New("registry HTTP 429")
+	require.ErrorIs(t, manager.WarmCache(t.Context()), missing)
+	require.Equal(t, []fastletapi.WarmImageState{cached, failed}, manager.WarmImageStates())
+	require.ElementsMatch(t, []string{validTag, missingTag, missingTag}, runtime.pulledImages)
+
+	delete(runtime.pullErrors, missingTag)
+	require.NoError(t, manager.WarmCache(t.Context()))
+	require.Equal(t, []fastletapi.WarmImageState{cached, {Image: missingTag, State: "Cached"}}, manager.WarmImageStates())
+	require.ElementsMatch(t, []string{validTag, missingTag, missingTag, missingTag}, runtime.pulledImages)
 }
 
 func TestDeleteBeforeCreateFencesDelayedAdmission(t *testing.T) {

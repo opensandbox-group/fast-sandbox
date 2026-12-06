@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -29,16 +31,21 @@ const (
 )
 
 type sharedSnapfilesState struct {
-	Device     *deviceRecord `json:"device,omitempty"`
-	RootfsOnly bool          `json:"rootfs_only,omitempty"`
+	Device           *deviceRecord `json:"device,omitempty"`
+	VirtualSizeBytes int64         `json:"virtual_size_bytes,omitempty"`
+	Checkpoint       bool          `json:"checkpoint,omitempty"`
+	RootfsOnly       bool          `json:"rootfs_only,omitempty"`
+	Retired          bool          `json:"retired,omitempty"`
 }
+
+var snapfilesDeviceBytes = blockDeviceSize
 
 var rootfsOnlyOptionalEntries = []struct {
 	name     string
 	maxBytes int64
 }{
-	{name: "vault.json", maxBytes: maxRootfsOnlyVaultBytes},
-	{name: "policy.json", maxBytes: maxRootfsOnlyPolicyBytes},
+	{name: inDiskVault, maxBytes: maxRootfsOnlyVaultBytes},
+	{name: inDiskPolicy, maxBytes: maxRootfsOnlyPolicyBytes},
 }
 
 func sharedSnapfilesRoot() string { return filepath.Join(global.stateDir, sharedSnapfilesDir) }
@@ -71,6 +78,7 @@ func lockSharedSnapfilesRead(ctx context.Context, key string) (func(), error) {
 }
 
 func lockSharedSnapfilesMode(ctx context.Context, key string, acquire func(string, string) (func(), error)) (func(), error) {
+	key = sharedSnapfilesScope(key)
 	for {
 		unlock, err := acquire(sharedSnapfilesRoot(), key)
 		if !errors.Is(err, errBusy) {
@@ -86,6 +94,68 @@ func lockSharedSnapfilesMode(ctx context.Context, key string, acquire func(strin
 	}
 }
 
+// Every generation of a credential-scoped image uses the original key's lock,
+// including eviction, so retiring one generation and leasing the next is atomic
+// with respect to other creates and cleanup.
+func sharedSnapfilesScope(key string) string {
+	scope, _, _ := strings.Cut(key, "-")
+	return scope
+}
+
+func validSharedSnapfilesKey(key string) bool {
+	parts := strings.Split(key, "-")
+	if len(parts) > 2 || len(parts[0]) != 64 || (len(parts) == 2 && len(parts[1]) != 32) {
+		return false
+	}
+	for _, part := range parts {
+		for _, c := range part {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Called under the scope lock. Retired directories remain at their original
+// paths for old leases and late Adds; selection never renames or reuses them.
+func currentSharedSnapfilesKey(scope string) (string, error) {
+	cached, err := readSharedSnapfiles(filepath.Join(sharedSnapfilesRoot(), scope))
+	if err == nil && !cached.Retired {
+		return scope, nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	entries, err := os.ReadDir(sharedSnapfilesRoot())
+	if err != nil {
+		return "", err
+	}
+	found := false
+	for _, entry := range entries {
+		key := entry.Name()
+		if !entry.IsDir() || !validSharedSnapfilesKey(key) || sharedSnapfilesScope(key) != scope {
+			continue
+		}
+		found = true
+		cached, err := readSharedSnapfiles(filepath.Join(sharedSnapfilesRoot(), key))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if !cached.Retired {
+			return key, nil
+		}
+	}
+	if !found {
+		return scope, nil
+	}
+	var generation [16]byte
+	if _, err := rand.Read(generation[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s-%x", scope, generation), nil
+}
+
 func readSharedSnapfiles(home string) (sharedSnapfilesState, error) {
 	var state sharedSnapfilesState
 	raw, err := os.ReadFile(statePath(home))
@@ -97,7 +167,7 @@ func readSharedSnapfiles(home string) (sharedSnapfilesState, error) {
 }
 
 func hasMaterializedRootfsOnly(home string, cached sharedSnapfilesState) bool {
-	if !cached.RootfsOnly || cached.Device != nil {
+	if cached.Retired || !cached.RootfsOnly || cached.Device != nil {
 		return false
 	}
 	info, err := os.Stat(filepath.Join(home, snapfilesMount, inDiskManifest))
@@ -115,12 +185,17 @@ func installSharedSnapfilesLease(sandboxHome, key, home string, state *sandboxSt
 // tryAcquireMaterializedRootfsOnly serves warm RootfsOnly snapfiles under a
 // shared lock without calling ublkd.List, mounting ext4, or serializing
 // concurrent sandbox creates on the same snapshot.
-func tryAcquireMaterializedRootfsOnly(ctx context.Context, sandboxHome, key, home string, state *sandboxState) (bool, error) {
+func tryAcquireMaterializedRootfsOnly(ctx context.Context, sandboxHome, key string, state *sandboxState) (bool, error) {
 	unlock, err := lockSharedSnapfilesRead(ctx, key)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
+	key, err = currentSharedSnapfilesKey(key)
+	if err != nil {
+		return false, err
+	}
+	home := filepath.Join(sharedSnapfilesRoot(), key)
 	cached, err := readSharedSnapfiles(home)
 	if err != nil || !hasMaterializedRootfsOnly(home, cached) {
 		return false, nil
@@ -301,8 +376,7 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 	if err != nil {
 		return err
 	}
-	home := filepath.Join(sharedSnapfilesRoot(), key)
-	if reused, err := tryAcquireMaterializedRootfsOnly(ctx, sandboxHome, key, home, state); err != nil || reused {
+	if reused, err := tryAcquireMaterializedRootfsOnly(ctx, sandboxHome, key, state); err != nil || reused {
 		return err
 	}
 	unlock, err := lockSharedSnapfiles(ctx, key)
@@ -310,6 +384,12 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 		return err
 	}
 	defer unlock()
+	key, cached, err := recoverSharedSnapfilesGeneration(ctx, client, key, state.SandboxID)
+	if err != nil {
+		return err
+	}
+	home := filepath.Join(sharedSnapfilesRoot(), key)
+	persist := func() error { return writeSharedSnapfiles(home, cached) }
 	if err := os.MkdirAll(home, 0700); err != nil {
 		return err
 	}
@@ -317,25 +397,9 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 	if err := installSharedSnapfilesLease(sandboxHome, key, home, state); err != nil {
 		return err
 	}
-	cached, err := readSharedSnapfiles(home)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	if hasMaterializedRootfsOnly(home, cached) {
 		now := time.Now()
 		return os.Chtimes(statePath(home), now, now)
-	}
-	persist := func() error {
-		raw, err := json.Marshal(cached)
-		if err != nil {
-			return err
-		}
-		return writeFileAtomic(statePath(home), raw, 0600)
-	}
-	if cached.Device != nil {
-		if err := recoverSharedSnapfilesDevice(ctx, client, state, &cached, persist); err != nil {
-			return err
-		}
 	}
 	freshAttach := false
 	if cached.Device == nil {
@@ -362,8 +426,73 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 			return err
 		}
 	}
+	if err := recordSharedSnapfilesMetadata(sandboxHome, state, &cached, persist); err != nil {
+		return err
+	}
 	now := time.Now()
 	return os.Chtimes(statePath(home), now, now)
+}
+
+func recordSharedSnapfilesMetadata(sandboxHome string, state *sandboxState, cached *sharedSnapfilesState, persist func() error) error {
+	if cached.RootfsOnly || cached.Device == nil || cached.Device.DevPath == "" {
+		return nil
+	}
+	dirty := false
+	if isCheckpointMetadata(state.TemplateMetadata) && !cached.Checkpoint {
+		cached.Checkpoint = true
+		dirty = true
+	}
+	if cached.VirtualSizeBytes <= 0 {
+		if vsize, err := snapfilesDeviceBytes(cached.Device.DevPath); err == nil && vsize > 0 {
+			cached.VirtualSizeBytes = vsize
+			dirty = true
+		}
+	}
+	if dirty {
+		if err := persist(); err != nil {
+			return err
+		}
+	}
+	if cached.VirtualSizeBytes > 0 && state.SnapfilesVirtualSizeBytes != cached.VirtualSizeBytes {
+		state.SnapfilesVirtualSizeBytes = cached.VirtualSizeBytes
+		return writeStateAtomic(sandboxHome, state)
+	}
+	return nil
+}
+
+func writeSharedSnapfiles(home string, cached sharedSnapfilesState) error {
+	raw, err := json.Marshal(cached)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(statePath(home), raw, 0600)
+}
+
+func recoverSharedSnapfilesGeneration(ctx context.Context, client *ublkdClient, scope, sandboxID string) (string, sharedSnapfilesState, error) {
+	for {
+		key, err := currentSharedSnapfilesKey(scope)
+		if err != nil {
+			return "", sharedSnapfilesState{}, err
+		}
+		home := filepath.Join(sharedSnapfilesRoot(), key)
+		cached, err := readSharedSnapfiles(home)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", cached, err
+		}
+		if cached.Device != nil {
+			candidate := &sandboxState{SandboxID: sandboxID, SharedSnapfiles: key, MountPoint: filepath.Join(home, snapfilesMount)}
+			persist := func() error { return writeSharedSnapfiles(home, cached) }
+			if err := recoverSharedSnapfilesDevice(ctx, client, candidate, &cached, persist); err != nil {
+				return "", cached, err
+			}
+			if cached.Retired {
+				// Interrupted pruning can leave multiple non-retired entries.
+				// The successor may already have leases and need recovery too.
+				continue
+			}
+		}
+		return key, cached, nil
+	}
 }
 
 // A pending Add can finish after its caller exits. Fence it before replacing the
@@ -388,7 +517,10 @@ func recoverSharedSnapfilesDevice(ctx context.Context, client *ublkdClient, stat
 		return err
 	}
 	if referenced {
-		return fmt.Errorf("shared snapfiles device missing: %s; other Sandbox leases remain; retained for cleanup", cached.Device.Config)
+		// Preserve the old mount, config and device record. A late Add still
+		// belongs to this generation and is fenced only after its leases exit.
+		cached.Retired = true
+		return persist()
 	}
 	if err := unmount(state.MountPoint); err != nil {
 		return err
@@ -422,7 +554,7 @@ func sharedSnapfilesAlias(home string) (string, error) {
 		return "", err
 	}
 	key := filepath.Base(filepath.Dir(target))
-	if len(key) != 64 || target != filepath.Join(sharedSnapfilesRoot(), key, snapfilesMount) {
+	if !validSharedSnapfilesKey(key) || target != filepath.Join(sharedSnapfilesRoot(), key, snapfilesMount) {
 		return "", fmt.Errorf("invalid shared snapfiles alias: %s", path)
 	}
 	return key, nil
@@ -495,7 +627,7 @@ func pruneSharedSnapfiles(ctx context.Context, client *ublkdClient, all bool) er
 	}
 	var candidates []candidate
 	for _, entry := range entries {
-		if !entry.IsDir() || len(entry.Name()) != 64 {
+		if !entry.IsDir() || !validSharedSnapfilesKey(entry.Name()) {
 			continue
 		}
 		info, err := os.Stat(statePath(filepath.Join(sharedSnapfilesRoot(), entry.Name())))
@@ -522,7 +654,7 @@ func pruneSharedSnapfiles(ctx context.Context, client *ublkdClient, all bool) er
 }
 
 func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key string, all bool, idleCount int) (bool, error) {
-	unlock, err := tryLock(sharedSnapfilesRoot(), key)
+	unlock, err := tryLock(sharedSnapfilesRoot(), sharedSnapfilesScope(key))
 	if errors.Is(err, errBusy) {
 		if all {
 			return false, err
@@ -552,12 +684,15 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 	if err != nil {
 		return false, err
 	}
-	if !all && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
-		return true, nil
-	}
 	cached, err := readSharedSnapfiles(home)
 	if err != nil {
 		return false, err
+	}
+	// Instance-private checkpoints cannot be reused by other sandboxes; evict
+	// them as soon as their last lease exits so they never displace shared
+	// golden templates from the bounded warm pool.
+	if !all && !cached.Checkpoint && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
+		return true, nil
 	}
 	if err := unmount(filepath.Join(home, snapfilesMount)); err != nil {
 		return false, err
@@ -572,7 +707,7 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 			return false, err
 		}
 	}
-	return true, os.RemoveAll(home)
+	return !cached.Checkpoint, os.RemoveAll(home)
 }
 
 func newPruneSnapfilesCommand() *cobra.Command {

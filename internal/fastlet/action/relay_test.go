@@ -14,8 +14,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	actionapi "fast-sandbox/internal/protocol/action"
 )
 
@@ -232,4 +236,113 @@ func TestHTTPCallerActionsV2UsesDedicatedRoutesAndFullOwner(t *testing.T) {
 	require.Equal(t, actionapi.APIVersionV2, actionVersion)
 	require.Equal(t, owner.SandboxUID, actionOwner)
 	require.Equal(t, "/_fastlet/v2/relay/vault/uid-a", relayPath)
+}
+
+func TestHTTPCallerRelayAndInvokeRecordClientSpansAndPropagateTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	var relayTraceparent, invokeTraceparent string
+	handlerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case requestPath:
+			invokeTraceparent = r.Header.Get("Traceparent")
+			w.WriteHeader(http.StatusOK)
+		default:
+			relayTraceparent = r.Header.Get("Traceparent")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	t.Cleanup(handlerServer.Close)
+	port := int32(handlerServer.Listener.Addr().(*net.TCPAddr).Port)
+	caller := NewHTTPCaller()
+
+	ctx, callerSpan := observability.Start(t.Context(), "fastlet.handler.invoke")
+	status, _, err := caller.Relay(ctx, port, actionapi.APIVersion, actionapi.Owner{SandboxUID: "uid-a"}, http.MethodPut, "/vault/uid-a", []byte(`{}`))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, status)
+	require.NoError(t, caller.Invoke(ctx, port, actionapi.Request{
+		APIVersion: actionapi.APIVersion, Operation: actionapi.OperationSetBinding,
+		Sandbox: actionapi.SandboxIdentity{UID: "uid-a"},
+	}))
+	callerSpan.End()
+
+	traceID := callerSpan.SpanContext().TraceID()
+	require.Contains(t, relayTraceparent, traceID.String())
+	require.Contains(t, invokeTraceparent, traceID.String())
+
+	relaySpans := spans.Named("action.handler.relay")
+	require.Len(t, relaySpans, 1)
+	require.Equal(t, oteltrace.SpanKindClient, relaySpans[0].SpanKind())
+	require.Equal(t, traceID, relaySpans[0].SpanContext().TraceID())
+	require.Equal(t, callerSpan.SpanContext().SpanID(), relaySpans[0].Parent().SpanID())
+	require.Contains(t, relaySpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusAccepted))
+
+	invokeSpans := spans.Named("action.handler.invoke")
+	require.Len(t, invokeSpans, 1)
+	require.Equal(t, oteltrace.SpanKindClient, invokeSpans[0].SpanKind())
+	require.Equal(t, traceID, invokeSpans[0].SpanContext().TraceID())
+	require.Equal(t, callerSpan.SpanContext().SpanID(), invokeSpans[0].Parent().SpanID())
+	require.Contains(t, invokeSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusOK))
+}
+
+func TestRegisterDesiredAndRecordHookContextPropagateTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	type seenCall struct {
+		op          string
+		traceparent string
+	}
+	calls := make(chan seenCall, 4)
+	handlerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == statusPath {
+			_ = json.NewEncoder(w).Encode(actionapi.HandlerStatus{
+				APIVersion: actionapi.APIVersion, InstanceID: "handler-1", Ready: true,
+			})
+			return
+		}
+		var req actionapi.Request
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		calls <- seenCall{op: string(req.Operation), traceparent: r.Header.Get("Traceparent")}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(handlerServer.Close)
+	port := int32(handlerServer.Listener.Addr().(*net.TCPAddr).Port)
+
+	manager, err := NewManager([]apiv1alpha2.ActionHandler{
+		handler("egress", port, apiv1alpha2.LifecycleHookRuntimeReady),
+	}, nil)
+	require.NoError(t, err)
+	probeCtx, cancelProbe := context.WithCancel(t.Context())
+	t.Cleanup(cancelProbe)
+	manager.Start(probeCtx)
+	require.Eventually(t, manager.Ready, 5*time.Second, 10*time.Millisecond)
+
+	att := attachment("uid-trace")
+	att.APIVersion = actionapi.APIVersion
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	ctx, caller := observability.Start(reqCtx, "fastlet.create Sandbox")
+	require.NoError(t, manager.RegisterDesiredContext(ctx, att, 1, []DesiredInput{{Handler: "egress", Input: `{}`}}))
+	require.NoError(t, manager.RecordHookContext(ctx, "uid-trace", att, actionapi.LifecycleHookRuntimeReady, 1))
+	caller.End()
+	cancelReq()
+
+	traceID := caller.SpanContext().TraceID()
+	seenOps := map[string]bool{}
+	for len(seenOps) < 2 {
+		select {
+		case c := <-calls:
+			require.Contains(t, c.traceparent, traceID.String(), "operation %s must inherit CreateSandbox trace", c.op)
+			seenOps[c.op] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for SetBinding and LifecycleHook calls; saw %v", seenOps)
+		}
+	}
+	require.Eventually(t, func() bool {
+		count := 0
+		for _, span := range spans.Named("action.handler.invoke") {
+			if span.SpanContext().TraceID() == traceID {
+				count++
+			}
+		}
+		return count >= 2
+	}, 5*time.Second, 10*time.Millisecond)
 }

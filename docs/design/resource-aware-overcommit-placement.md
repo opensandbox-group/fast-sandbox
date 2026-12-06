@@ -367,27 +367,20 @@ not configure CPU weight, `memory.low`, priority, or per-Sandbox QoS.
 
 ### Exact heterogeneous accounting
 
-Fastlet stores each accepted Sandbox's resolved limits in durable runtime
-metadata. It recomputes that Sandbox's request from the immutable Pool ratio
-when constructing the aggregate ledger.
+Fastlet stores each accepted Sandbox's resolved limits in durable runtime metadata. During Create, it derives the exact request once from the immutable Pool policy, validates it against the supplied request, and uses the derived request both to check capacity and to charge the placeholder. It retains the request with the managed record and updates the in-memory CPU and memory totals as the record enters or leaves a charged phase. Admission reads the totals under the same lock used for reservation and release.
 
 ```text
-committed.cpu    = sum(derived request CPU of each live reservation)
-committed.memory = sum(derived request memory of each live reservation)
+committed.cpu    = sum(derived request CPU of each charged record)
+committed.memory = sum(derived request memory of each charged record)
 ```
 
-The ledger does not multiply the number of active Sandboxes by a default
-request. This is essential once Sandboxes have different sizes.
+On restart, Fastlet derives requests from the final recovered inventory after cleanup and filtering, then publishes the inventory and ledger together. An invalid request on a charged record makes the snapshot `Unknown` with reason `UnsupportedProtocol` and rejects static resource admission. Once the last invalid record leaves the charged set, admission again uses the valid total and the current resource admission state.
 
 ### Lifecycle accounting
 
-A commitment is acquired before runtime side effects and is retained while a
-Sandbox is Creating, Running, Pausing, or Resuming. It is released only when
-runtime absence is proven after successful delete, completed pause, failed
-create cleanup, or startup recovery.
+The placeholder holds its commitment through image delivery, runtime creation, and replacement by the committed runtime record. Cleanup phases continue to hold the commitment while route removal, owner retirement, or runtime cleanup is pending or has failed. The commitment is released when the record is removed or reaches `CreateFailed` or `RuntimeFailed`. Those terminal records remain visible to the Controller. If Delete moves one to `Terminating`, it is charged again until the record is removed.
 
-An accepted Creating or Resuming Sandbox is already included in the Fastlet
-ledger and must not also be counted as central pending demand.
+An accepted Creating or Resuming Sandbox is already included in the Fastlet ledger and must not also be counted as central pending demand.
 
 ### Atomic admission
 

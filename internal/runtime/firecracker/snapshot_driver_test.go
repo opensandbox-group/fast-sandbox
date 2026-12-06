@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
@@ -1194,5 +1196,85 @@ touch "$TEST_PACK_STAGING/cleaned"
 				}
 			})
 		}
+	}
+}
+
+func TestCreateSnapshotRecordsStageAndPublishSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	fixture, _ := newSnapshotFixture(t)
+	// Seed a masked CPU template so manifest validation succeeds on darwin hosts where HostCPUIdentity is empty.
+	manifestPath := cachedManifestPath(fixture.stateRoot, fixture.sandboxSpec.Desired.Image)
+	raw, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	doc["compatibility"].(map[string]any)["cpuTemplate"] = "T2"
+	updated, err := json.Marshal(doc)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestPath, updated, 0o600))
+	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
+
+	ctx, caller := observability.Start(t.Context(), "fastlet.snapshot.worker")
+	_, err = fixture.driver.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID: sandboxID, SnapshotID: "snap-trace", TemplateName: "app-v2",
+		Identity: &fixture.sandboxSpec.Identity,
+	})
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	for _, name := range []string{
+		"fastlet.firecracker.snapshot.dump",
+		"fastlet.firecracker.snapshot.state_export",
+		"fastlet.firecracker.snapshot.manifest_assemble",
+	} {
+		recorded := spans.Named(name)
+		require.Len(t, recorded, 1, "expected one %s span", name)
+		require.Equal(t, traceID, recorded[0].SpanContext().TraceID(), "%s must stay on snapshot trace", name)
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID(), "%s must nest directly under fastlet.snapshot.worker", name)
+	}
+	for _, removed := range []string{
+		"fastlet.firecracker.snapshot",
+		"fastlet.firecracker.snapshot.capacity_check",
+		"fastlet.firecracker.snapshot.pause_window",
+		"fastlet.firecracker.snapshot.publish",
+		"fastlet.firecracker.snapshot.cache_commit",
+		"firecracker.api PATCH /vm",
+		"firecracker.api PUT /snapshot/create",
+	} {
+		require.Empty(t, spans.Named(removed), "%s wrapper/micro-step should not emit a span", removed)
+	}
+}
+
+func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	fixture, _ := newSnapshotFixture(t)
+	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
+
+	ctx, caller := observability.Start(t.Context(), "fastlet.delete.worker")
+	err := fixture.driver.DeleteSandbox(ctx, sandboxID)
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	for _, name := range []string{
+		"fastlet.firecracker.delete.kill_vm",
+		"fastlet.firecracker.delete.network_release",
+		"fastlet.firecracker.delete.oci_release",
+	} {
+		recorded := spans.Named(name)
+		require.Len(t, recorded, 1, "expected one %s span", name)
+		require.Equal(t, traceID, recorded[0].SpanContext().TraceID(), "%s must stay on delete trace", name)
+		require.Equal(t, caller.SpanContext().SpanID(), recorded[0].Parent().SpanID(), "%s must nest directly under fastlet.delete.worker", name)
+	}
+	for _, removed := range []string{
+		"fastlet.firecracker.delete",
+		"fastlet.network.release",
+		"fastlet.firecracker.delete.capture_reconcile",
+		"fastlet.firecracker.delete.agent_release",
+		"fastlet.firecracker.delete.cgroup_remove",
+		"fastlet.firecracker.delete.state_cleanup",
+	} {
+		require.Empty(t, spans.Named(removed), "%s wrapper/micro-step should not emit a span", removed)
 	}
 }

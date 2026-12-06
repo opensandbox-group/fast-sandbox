@@ -18,9 +18,13 @@ import (
 	specs "github.com/opencontainers/image-spec/specs-go"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote/retry"
+
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func TestSingleImageRootfsPublishAndResolve(t *testing.T) {
@@ -272,7 +276,7 @@ func TestPublishResolveMetadataOnly(t *testing.T) {
 	require.True(t, present)
 	// A parent blob missing in both repositories cannot be inherited.
 	missing := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, []byte("missing parent"))
-	err = inheritBlob(context.Background(), copied, missing, strings.TrimPrefix(server.URL, "https://")+"/absent/base", nil)
+	_, err = inheritBlob(context.Background(), copied, missing, strings.TrimPrefix(server.URL, "https://")+"/absent/base", "rootfs", nil)
 	require.Error(t, err)
 	// A corrupted local blob must not publish a new template commit point.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "blobs/sha256", layer.Digest.Encoded()), []byte("broken"), 0640))
@@ -381,4 +385,51 @@ func resolveTestPair(t *testing.T, ctx context.Context, reference string, creden
 		return nil, err
 	}
 	return ResolveFrom(ctx, ref, repo)
+}
+
+func TestPushForCacheRecordsOCIArtifactPushSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	server := httptest.NewTLSServer(registrytest.New())
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	destination := strings.TrimPrefix(server.URL, "https://") + "/ns/pair:trace-push"
+	ctx, caller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.oci_push")
+	_, err := PushForCache(ctx, localPairFixture(t), destination, []byte("{}"), nil)
+	caller.End()
+	require.NoError(t, err)
+
+	traceID := caller.SpanContext().TraceID()
+	for _, removed := range []string{"ocitemplate.push", "ocitemplate.push.image", "ocitemplate.push.blob", "ocitemplate.push.manifest"} {
+		require.Empty(t, spans.Named(removed), "%s wrapper should stay flattened onto oci_push", removed)
+	}
+	pushSpans := spans.Named("fastlet.firecracker.snapshot.oci_push")
+	require.Len(t, pushSpans, 1)
+	require.Equal(t, traceID, pushSpans[0].SpanContext().TraceID())
+	require.Contains(t, pushSpans[0].Attributes(), attribute.Int("fast_sandbox.oci_image_count", 2))
+	uploadedAttr := int64(0)
+	for _, attr := range pushSpans[0].Attributes() {
+		if attr.Key == "fast_sandbox.uploaded_blobs_count" {
+			uploadedAttr = attr.Value.AsInt64()
+		}
+	}
+	require.Positive(t, uploadedAttr)
+
+	// Re-pushing the same blobs records reused counts and 0 uploaded blobs/bytes on oci_push.
+	repushCtx, repushCaller := observability.Start(t.Context(), "fastlet.firecracker.snapshot.oci_push")
+	_, err = PushForCache(repushCtx, localPairFixture(t), destination, []byte("{}"), nil)
+	repushCaller.End()
+	require.NoError(t, err)
+	repushTraceID := repushCaller.SpanContext().TraceID()
+	foundRepush := false
+	for _, span := range spans.Named("fastlet.firecracker.snapshot.oci_push") {
+		if span.SpanContext().TraceID() == repushTraceID {
+			foundRepush = true
+			require.Contains(t, span.Attributes(), attribute.Int("fast_sandbox.uploaded_blobs_count", 0))
+			require.Contains(t, span.Attributes(), attribute.Int64("fast_sandbox.uploaded_bytes", 0))
+		}
+	}
+	require.True(t, foundRepush)
 }

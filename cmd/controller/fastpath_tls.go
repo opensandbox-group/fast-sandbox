@@ -1,11 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"fmt"
 	"os"
 	"sync"
-	"time"
 )
 
 func fastPathTLS(certFile, keyFile string) (*tls.Config, error) {
@@ -13,32 +13,32 @@ func fastPathTLS(certFile, keyFile string) (*tls.Config, error) {
 		return nil, fmt.Errorf("FastPath TLS certificate and key are required")
 	}
 	var (
-		mu                        sync.Mutex
-		cached                    *tls.Certificate
-		certModTime, keyModTime   time.Time
-		certFileSize, keyFileSize int64
+		mu                sync.Mutex
+		cached            *tls.Certificate
+		certHash, keyHash [sha256.Size]byte
 	)
 	load := func() (*tls.Certificate, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		certInfo, err := os.Stat(certFile)
+		certPEM, err := os.ReadFile(certFile)
 		if err != nil {
 			return nil, err
 		}
-		keyInfo, err := os.Stat(keyFile)
+		keyPEM, err := os.ReadFile(keyFile)
 		if err != nil {
 			return nil, err
 		}
-		if cached != nil && certInfo.ModTime().Equal(certModTime) && certInfo.Size() == certFileSize && keyInfo.ModTime().Equal(keyModTime) && keyInfo.Size() == keyFileSize {
+		// Rotation can preserve file sizes and modification times.
+		newCertHash, newKeyHash := sha256.Sum256(certPEM), sha256.Sum256(keyPEM)
+		if cached != nil && newCertHash == certHash && newKeyHash == keyHash {
 			return cached, nil
 		}
-		pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
 			return nil, err
 		}
 		cached = &pair
-		certModTime, certFileSize = certInfo.ModTime(), certInfo.Size()
-		keyModTime, keyFileSize = keyInfo.ModTime(), keyInfo.Size()
+		certHash, keyHash = newCertHash, newKeyHash
 		return cached, nil
 	}
 	if _, err := load(); err != nil {

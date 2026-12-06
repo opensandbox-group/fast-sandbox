@@ -767,7 +767,7 @@ func TestSquashBudgetSkipsBeforeRemoteFetch(t *testing.T) {
 	require.NoError(t, checkSquashCapacity(layout, layers[1:], upper.VirtualSizeBytes))
 	free = 2 << 30 // tiny compressed inputs do not imply a tiny merge workspace
 	called := false
-	_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { called = true; return nil, errors.New("must not fetch") }, 2)
+	_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { called = true; return nil, errors.New("must not fetch") }, 2, "rootfs")
 	require.ErrorContains(t, err, "insufficient space")
 	require.False(t, called)
 	got, err := squashRootfsTail(t.Context(), layout, layers, upper, 3, 2)
@@ -807,7 +807,7 @@ func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
 				layers = append(layers, ocispec.Descriptor{Digest: digest.FromString("missing"), Size: 4})
 			}
 			upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 20, BaseLayers: 1, Repository: strings.TrimPrefix(server.URL, "http://") + "/layers"}
-			_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { return nil, nil }, len(layers)-1)
+			_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { return nil, nil }, len(layers)-1, "rootfs")
 			require.Error(t, err)
 			require.Positive(t, fetched.Load())
 			require.NoFileExists(t, layout.blobPath(remote.Digest))

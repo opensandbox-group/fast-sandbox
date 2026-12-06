@@ -116,10 +116,10 @@ func TestRootfsCaptureTransactionIntegration(t *testing.T) {
 					}
 					return nil
 				},
-				Cut: func() error {
+				Cut: func(context.Context) error {
 					copied = true
 					for j, source := range sources {
-						if err := copyFrozenUpper(source, filepath.Join(staging, []string{"data", "index"}[j])); err != nil {
+						if _, _, err := copyFrozenUpperWithReflink(source, filepath.Join(staging, []string{"data", "index"}[j]), upperCopyPolicy{}, nil); err != nil {
 							return err
 						}
 						if j == 0 && scenario == "cut-error" {

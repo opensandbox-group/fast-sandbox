@@ -11,6 +11,30 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
+// The READY completion wait outlives the sub-second stage buckets, so it has
+// its own histogram; a RUNTIME_READY create must not sample it.
+func TestReadyWaitHasItsOwnHistogram(t *testing.T) {
+	runtime := newAdmissionRuntime()
+	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", RuntimeName: "test-runtime"})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		sandbox    string
+		completion fastletapi.CreateCompletion
+	}{
+		{"sb-runtime-ready", fastletapi.CreateCompletionRuntimeReady},
+		{"sb-ready", fastletapi.CreateCompletionReady},
+	} {
+		_, err := manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID: "request-" + tc.sandbox, SpecGeneration: 1, Completion: tc.completion,
+			Identity: fastletapi.SandboxIdentity{SandboxUID: tc.sandbox, Namespace: "default", Name: tc.sandbox, InstanceGeneration: 1, RuntimeInstanceID: "runtime-" + tc.sandbox, AssignmentAttempt: 1, FastletPodUID: "pod-uid-a"},
+			Sandbox:  fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		})
+		require.NoError(t, err)
+	}
+	require.Equal(t, uint64(1), gatheredHistogramSamples(t, "fast_sandbox_fastlet_ready_wait_latency_seconds",
+		map[string]string{"runtime": "test-runtime", "result": "success"}))
+}
+
 func TestAdmissionMetricsUseBoundedOutcomeLabels(t *testing.T) {
 	accepted := fastletAdmissionTotal.WithLabelValues("test-reserve", "accepted", "none")
 	rejected := fastletAdmissionTotal.WithLabelValues("test-reserve", "rejected", string(fastletapi.ErrorCapacityRejected))
@@ -86,6 +110,36 @@ func TestUserProcessStartMetricsRejectUnprovenSupervisorStart(t *testing.T) {
 	require.Equal(t, histogramBefore+1, gatheredHistogramCount(t, "fast_sandbox_user_process_start_latency_seconds", map[string]string{
 		"runtime": "test-runtime", "infra_revision": "test-revision", "source": string(fastletapi.UserProcessStartRuntimeDirect),
 	}))
+}
+
+// gatheredHistogramSamples sums the sample count of the histogram series
+// carrying exactly labels, or zero when the series does not exist yet.
+func gatheredHistogramSamples(t *testing.T, name string, labels map[string]string) uint64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	var count uint64
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.Metric {
+			if metric.Histogram == nil || len(metric.Label) != len(labels) {
+				continue
+			}
+			matched := true
+			for _, pair := range metric.Label {
+				if labels[pair.GetName()] != pair.GetValue() {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				count += metric.Histogram.GetSampleCount()
+			}
+		}
+	}
+	return count
 }
 
 func gatheredMetricValue(t *testing.T, name string, labels map[string]string) float64 {

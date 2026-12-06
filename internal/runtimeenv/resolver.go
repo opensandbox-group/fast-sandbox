@@ -207,9 +207,13 @@ func replaceFirecrackerHostPaths(values []runtimecatalog.HostPathRequirement, co
 		runtimecatalog.HostPathRequirement{Name: "firecracker-rootfs", HostPath: config.RootfsPath, MountPath: config.RootfsPath, Type: corev1.HostPathDirectoryOrCreate},
 		runtimecatalog.HostPathRequirement{Name: "firecracker-state", HostPath: config.StateRoot, MountPath: config.StateRoot, Type: corev1.HostPathDirectoryOrCreate},
 	)
-	// The kernel mounts only when an operator pins kernelPath (#84).
-	if config.KernelPath != "" {
-		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-kernel", HostPath: config.KernelPath, MountPath: config.KernelPath, Type: corev1.HostPathFile, ReadOnly: true})
+	// Mount KernelPath with HostPathUnset so it supports both the recommended
+	// multi-version kernel directory and legacy single-file overrides. When
+	// KernelPath already lives under VMMDir (e.g. {vmmDir}/kernels), the
+	// firecracker-versions directory mount already exposes it without blocking
+	// Fastlet startup on older nodes that have not yet created the subdir.
+	if config.KernelPath != "" && !pathWithinDir(config.KernelPath, config.VMMDir) {
+		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-kernel", HostPath: config.KernelPath, MountPath: config.KernelPath, Type: corev1.HostPathUnset, ReadOnly: true})
 	}
 	if config.JailerPath != "" {
 		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-jailer", HostPath: config.JailerPath, MountPath: config.JailerPath, Type: corev1.HostPathFile, ReadOnly: true})
@@ -218,6 +222,17 @@ func replaceFirecrackerHostPaths(values []runtimecatalog.HostPathRequirement, co
 		kept = append(kept, runtimecatalog.HostPathRequirement{Name: "firecracker-versions", HostPath: config.VMMDir, MountPath: config.VMMDir, Type: corev1.HostPathDirectory, ReadOnly: true})
 	}
 	return kept
+}
+
+func pathWithinDir(target, dir string) bool {
+	if target == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func resolvedContainerdEnvironment(environment ContainerdEnvironment, profile runtimecatalog.RuntimeProfile) ResolvedContainerdEnvironment {

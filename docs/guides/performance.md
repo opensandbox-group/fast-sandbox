@@ -283,6 +283,7 @@ Relevant series include:
 - `fast_sandbox_create_runtime_ready_latency_seconds`;
 - `fast_sandbox_create_stage_latency_seconds`;
 - `fast_sandbox_fastlet_create_stage_latency_seconds`;
+- `fast_sandbox_fastlet_ready_wait_latency_seconds`;
 - `fast_sandbox_runtime_create_latency_seconds`;
 - `fast_sandbox_containerd_create_stage_latency_seconds`;
 - `fast_sandbox_user_process_start_latency_seconds`;

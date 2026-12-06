@@ -3,6 +3,8 @@ package fastpath
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -20,6 +22,8 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -32,7 +36,7 @@ func newSnapshotServer(t *testing.T) (*Server, *countingUIDClient, *fastpathFast
 	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&apiv1alpha2.Sandbox{}, &apiv1alpha2.SandboxSnapshot{}).
-		WithObjects(assignedReadySandbox(t, "sandbox-a", "sandbox-uid-a"), assignedReadySandbox(t, "sandbox-b", "sandbox-uid-b")).
+		WithObjects(assignedReadySandbox(t, "sandbox-a", "sandbox-uid-a"), assignedReadySandbox(t, "sandbox-b", "sandbox-uid-b"), assignedReadySandbox(t, "sandbox-c", "sandbox-uid-c")).
 		Build()
 	k8sClient := &countingUIDClient{Client: baseClient}
 	candidate := testCandidate("fastlet-a", "pod-a", "10.0.0.1")
@@ -66,11 +70,15 @@ func assignedReadySandbox(t *testing.T, name, uid string) *apiv1alpha2.Sandbox {
 }
 
 func snapshotCreateRequest(requestID, templateName string) *fastpathv2.CreateSandboxSnapshotRequest {
+	return snapshotCreateRequestOn("sandbox-a", "sandbox-uid-a", requestID, templateName)
+}
+
+func snapshotCreateRequestOn(sandbox, uid, requestID, templateName string) *fastpathv2.CreateSandboxSnapshotRequest {
 	return &fastpathv2.CreateSandboxSnapshotRequest{
 		RequestId: requestID, TemplateName: templateName,
 		Sandbox: &fastpathv2.SandboxReference{
-			NamespacedName: &fastpathv2.NamespacedName{Name: "sandbox-a", Namespace: "default"},
-			ExpectedUid:    "sandbox-uid-a",
+			NamespacedName: &fastpathv2.NamespacedName{Name: sandbox, Namespace: "default"},
+			ExpectedUid:    uid,
 		},
 	}
 }
@@ -599,4 +607,112 @@ func TestGetAndDeleteSandboxSnapshot(t *testing.T) {
 		Snapshot: &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Name: "snap-a", Namespace: "default"}},
 	})
 	require.NoError(t, err, "delete is idempotent")
+}
+
+func TestCreateSandboxSnapshotAndPauseRecordStageSpans(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	server, _, _ := newSnapshotServer(t)
+
+	snapCtx, snapRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
+	_, err := server.CreateSandboxSnapshot(snapCtx, snapshotCreateRequest("snap-trace", "app-v2"))
+	snapRPC.End()
+	require.NoError(t, err)
+
+	for _, stage := range []string{
+		"fastpath.snapshot.intent_create",
+		"fastpath.snapshot.status_patch",
+	} {
+		recorded := spans.Named(stage)
+		require.Len(t, recorded, 1, "expected one %s span", stage)
+		require.Equal(t, snapRPC.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
+		require.Equal(t, snapRPC.SpanContext().SpanID(), recorded[0].Parent().SpanID())
+	}
+	for _, omitted := range []string{
+		"fastpath.snapshot.reentrancy_check",
+		"fastpath.snapshot.fastlet_trigger",
+	} {
+		require.Empty(t, spans.Named(omitted), "%s wrapper/micro-step should not emit a standalone span", omitted)
+	}
+
+	// Idempotent replay succeeds without adding a redundant intent_adopt span.
+	replayCtx, replayRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
+	_, err = server.CreateSandboxSnapshot(replayCtx, snapshotCreateRequest("snap-trace", "app-v2"))
+	replayRPC.End()
+	require.NoError(t, err)
+	require.Empty(t, spans.Named("fastpath.snapshot.intent_adopt"))
+
+	// PauseSandbox attaches lifecycle identity directly to the gRPC span without a 1:1 wrapper.
+	pauseCtx, pauseRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/PauseSandbox")
+	_, err = server.PauseSandbox(pauseCtx, &fastpathv2.PauseSandboxRequest{
+		RequestId: "pause-trace",
+		Sandbox:   &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Name: "sandbox-b", Namespace: "default"}},
+	})
+	pauseRPC.End()
+	require.NoError(t, err)
+	require.Empty(t, spans.Named("fastpath.pause.patch_state"))
+	pauseSpans := spans.Named("grpc.server /fastpath.v2.FastPathService/PauseSandbox")
+	require.Len(t, pauseSpans, 1)
+	uidAttr, ok := observabilitytest.Attribute(pauseSpans[0], "fast_sandbox.sandbox_uid")
+	require.True(t, ok)
+	require.Equal(t, "sandbox-uid-b", uidAttr)
+
+	// DeleteSandbox spans the CRD deletion with Sandbox identity.
+	delCtx, delRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/DeleteSandbox")
+	_, err = server.DeleteSandbox(delCtx, &fastpathv2.DeleteRequest{
+		Sandbox: &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Name: "sandbox-b", Namespace: "default"}},
+	})
+	delRPC.End()
+	require.NoError(t, err)
+	deleted := spans.Named("fastpath.delete.crd_delete")
+	require.Len(t, deleted, 1)
+	require.Equal(t, delRPC.SpanContext().TraceID(), deleted[0].SpanContext().TraceID())
+	require.Equal(t, delRPC.SpanContext().SpanID(), deleted[0].Parent().SpanID())
+}
+
+func TestCreateSandboxSnapshotPersistsRequestTraceForControllerTrigger(t *testing.T) {
+	observabilitytest.Install(t)
+	server, k8sClient, _ := newSnapshotServer(t)
+	persistedSnapshot := func(name string) apiv1alpha2.SandboxSnapshot {
+		var persisted apiv1alpha2.SandboxSnapshot
+		require.NoError(t, k8sClient.Client.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: name}, &persisted))
+		return persisted
+	}
+
+	// A request that arrived with vendor state: both W3C fields are persisted,
+	// as a direct Fast-Path hop would have forwarded both.
+	incoming := httptest.NewRequest("POST", "http://fastpath/fastpath.v2.FastPathService/CreateSandboxSnapshot", nil)
+	incoming.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	incoming.Header.Set("Tracestate", "vendor=abc")
+	snapCtx, snapRPC := observability.Start(observability.ExtractHTTP(incoming.Context(), incoming.Header), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
+	_, err := server.CreateSandboxSnapshot(snapCtx, snapshotCreateRequest("snap-trace-parent", "app-v2"))
+	snapRPC.End()
+	require.NoError(t, err)
+	persisted := persistedSnapshot("snap-trace-parent")
+	parent := persisted.Annotations[assignment.AnnotationTraceParent]
+	require.Equal(t, fmt.Sprintf("00-%s-%s-01", snapRPC.SpanContext().TraceID(), snapRPC.SpanContext().SpanID()), parent,
+		"the intent must carry the sampled W3C traceparent of the request that created it")
+	require.Equal(t, "vendor=abc", persisted.Annotations[assignment.AnnotationTraceState])
+
+	// A replay is a no-op on the persisted intent: a later request must not
+	// re-parent a trigger that may already be running under the original trace.
+	replayCtx, replayRPC := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
+	_, err = server.CreateSandboxSnapshot(replayCtx, snapshotCreateRequest("snap-trace-parent", "app-v2"))
+	replayRPC.End()
+	require.NoError(t, err)
+	require.Equal(t, parent, persistedSnapshot("snap-trace-parent").Annotations[assignment.AnnotationTraceParent])
+	require.Equal(t, "vendor=abc", persistedSnapshot("snap-trace-parent").Annotations[assignment.AnnotationTraceState])
+
+	// Without vendor state only the parent is written; no empty annotation.
+	plainCtx, _ := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandboxSnapshot")
+	_, err = server.CreateSandboxSnapshot(plainCtx, snapshotCreateRequestOn("sandbox-b", "sandbox-uid-b", "snap-trace-plain", "app-v3"))
+	require.NoError(t, err)
+	require.Regexp(t, `^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`, persistedSnapshot("snap-trace-plain").Annotations[assignment.AnnotationTraceParent])
+	require.NotContains(t, persistedSnapshot("snap-trace-plain").Annotations, assignment.AnnotationTraceState)
+
+	// An unsampled request has nothing for the trigger to continue; neither
+	// field is written. (Another Sandbox: earlier snapshots hold their fences.)
+	_, err = server.CreateSandboxSnapshot(observability.WithoutTracing(t.Context()), snapshotCreateRequestOn("sandbox-c", "sandbox-uid-c", "snap-trace-unsampled", "app-v4"))
+	require.NoError(t, err)
+	require.NotContains(t, persistedSnapshot("snap-trace-unsampled").Annotations, assignment.AnnotationTraceParent)
+	require.NotContains(t, persistedSnapshot("snap-trace-unsampled").Annotations, assignment.AnnotationTraceState)
 }
