@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -239,44 +240,13 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		taskOpts = append(taskOpts, containerd.WithShimCgroup(r.podCgroup.ShimPath()))
 	}
 
-	taskCreateStarted := time.Now()
-	taskContext, finishTaskCreate := startContainerdCreateStage(ctx, string(r.runtimeName), "task_create")
-	ioCreator := cio.NewCreator(cioOpts...)
-	instrumentedIOCreator := func(id string) (cio.IO, error) {
-		_, finishIO := startContainerdCreateStage(taskContext, string(r.runtimeName), "task_io")
-		taskIO, createErr := ioCreator(id)
-		finishIO(createErr)
-		return taskIO, createErr
-	}
-	task, err := container.NewTask(taskContext, instrumentedIOCreator, taskOpts...)
-	finishTaskCreate(err)
+	task, taskCreateDuration, taskStartDuration, err := r.createAndStartContainerTask(
+		ctx, logger, container, cio.NewCreator(cioOpts...), taskOpts, logFile, logPath, allocation.GPU != nil,
+	)
 	if err != nil {
-		logger.Error(err, "Failed to create containerd task", "logPath", logPath)
-		logFile.Close()
-		if deleteErr := container.Delete(ctx, containerd.WithSnapshotCleanup); deleteErr != nil {
-			logger.V(2).Info("container cleanup on failed task create leaked resources", "err", deleteErr)
-		}
-		return nil, fmt.Errorf("failed to create task: %w", err)
-	}
-	taskCreateDuration := time.Since(taskCreateStarted)
-
-	logger.Info("starting containerd task", "pid", task.Pid())
-	taskStartStarted := time.Now()
-	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
-	err = task.Start(taskStartContext)
-	finishTaskStart(err)
-	if err != nil {
-		logger.Error(err, "Failed to start containerd task")
-		if _, deleteErr := task.Delete(ctx, containerd.WithProcessKill); deleteErr != nil {
-			logger.V(2).Info("task cleanup on failed start leaked resources", "err", deleteErr)
-		}
-		if deleteErr := container.Delete(ctx, containerd.WithSnapshotCleanup); deleteErr != nil {
-			logger.V(2).Info("container cleanup on failed start leaked resources", "err", deleteErr)
-		}
-		return nil, fmt.Errorf("failed to start task: %w", err)
+		return nil, err
 	}
 	userProcessStartedAt, userProcessStartSource := userProcessStartAfterTaskStart(infraInstance, time.Now())
-	taskStartDuration := time.Since(taskStartStarted)
 
 	totalDuration := time.Since(totalStart)
 
@@ -305,6 +275,72 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	created = true
 	logger.Info("sandbox created successfully", "pid", task.Pid())
 	return metadata, nil
+}
+
+func (r *Driver) createAndStartContainerTask(
+	ctx context.Context,
+	logger klog.Logger,
+	container containerd.Container,
+	ioCreator cio.Creator,
+	taskOpts []containerd.NewTaskOpts,
+	logFile io.Closer,
+	logPath string,
+	hasGPU bool,
+) (containerd.Task, time.Duration, time.Duration, error) {
+	taskCreateStarted := time.Now()
+	taskCreateCtx := ctx
+	cancelTaskCreate := func() {}
+	if hasGPU && ctx.Err() == nil {
+		// An interrupted runc create can leave an init process without a task handle.
+		taskCreateCtx, cancelTaskCreate = context.WithTimeout(context.WithoutCancel(ctx), defaultOperationTimeout)
+	}
+	taskContext, finishTaskCreate := startContainerdCreateStage(taskCreateCtx, string(r.runtimeName), "task_create")
+	instrumentedIOCreator := func(id string) (cio.IO, error) {
+		_, finishIO := startContainerdCreateStage(taskContext, string(r.runtimeName), "task_io")
+		taskIO, createErr := ioCreator(id)
+		finishIO(createErr)
+		return taskIO, createErr
+	}
+	task, err := container.NewTask(taskContext, instrumentedIOCreator, taskOpts...)
+	cancelTaskCreate()
+	finishTaskCreate(err)
+	if err != nil {
+		logger.Error(err, "Failed to create containerd task", "logPath", logPath)
+		logFile.Close()
+		rollbackFailedContainerTask(ctx, container, nil)
+		return nil, 0, 0, fmt.Errorf("failed to create task: %w", err)
+	}
+	taskCreateDuration := time.Since(taskCreateStarted)
+
+	logger.Info("starting containerd task", "pid", task.Pid())
+	taskStartStarted := time.Now()
+	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
+	err = ctx.Err()
+	if err == nil {
+		err = task.Start(taskStartContext)
+	}
+	finishTaskStart(err)
+	if err != nil {
+		logger.Error(err, "Failed to start containerd task")
+		rollbackFailedContainerTask(ctx, container, task)
+		logFile.Close()
+		return nil, 0, 0, fmt.Errorf("failed to start task: %w", err)
+	}
+	return task, taskCreateDuration, time.Since(taskStartStarted), nil
+}
+
+func rollbackFailedContainerTask(ctx context.Context, container containerd.Container, task containerd.Task) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer cancel()
+	logger := klog.FromContext(ctx).WithValues("sandboxID", container.ID())
+	if task != nil {
+		if _, err := task.Delete(ctx, containerd.WithProcessKill); err != nil {
+			logger.V(2).Info("task cleanup after failed create leaked resources", "err", err)
+		}
+	}
+	if err := container.Delete(ctx, containerd.WithSnapshotCleanup); err != nil {
+		logger.V(2).Info("container cleanup after failed create leaked resources", "err", err)
+	}
 }
 
 // EnsureSandbox is idempotent for a Sandbox runtime identity. It returns the
@@ -392,7 +428,11 @@ func (r *Driver) ensureExistingSandbox(ctx context.Context, input *fastletapi.En
 			"requestedFastletPodUID", identity.FastletPodUID,
 			"existingInstanceGeneration", existing.Config.Identity.InstanceGeneration,
 			"requestedInstanceGeneration", identity.InstanceGeneration)
-		if err := r.DeleteSandboxForIdentity(ctx, existing.Config.Identity); err != nil {
+		deleteIdentity := previous
+		if existing.Allocation.GPU == nil {
+			deleteIdentity = runtimecontract.NormalizeRecoveredIdentity(deleteIdentity)
+		}
+		if err := r.DeleteSandboxForIdentity(ctx, deleteIdentity); err != nil {
 			return nil, fmt.Errorf("replace stale Sandbox runtime: %w", err)
 		}
 		return nil, ErrSandboxNotFound
@@ -723,37 +763,16 @@ func (r *Driver) deleteSandbox(ctx context.Context, sandboxID string, expected *
 		}
 		hasGPULease = false
 	}
+	allowLegacyNetworkOwner := !hasGPULease && r.gpuManager == nil
 	// Verify network ownership before deleting containerd state so a stale caller
 	// cannot tear down a newer instance's snapshot or runtime resources.
 	if expected != nil {
-		if _, _, err := r.networkCleanupOwner(sandboxID, expected); err != nil {
+		if _, _, err := r.networkCleanupOwner(sandboxID, expected, allowLegacyNetworkOwner); err != nil {
 			return err
 		}
 	}
 	validate := func(ctx context.Context, container containerd.Container) error {
-		info, err := container.Info(ctx, containerd.WithoutRefreshedMetadata)
-		if err != nil {
-			return err
-		}
-		isGPU := hasGPULease || info.Labels["fast-sandbox.io/gpu-devices"] != ""
-		if expected == nil && !isGPU {
-			return nil
-		}
-		owner := containerdRuntimeIdentity(container.ID(), info.Labels)
-		if !isGPU {
-			owner = runtimecontract.NormalizeRecoveredIdentity(owner)
-		}
-		// Terminal-failed GPU containers retain GPU labels after lease release and must stay identity-fenced.
-		podMismatch := isGPU && (owner.FastletPodUID == "" || owner.FastletPodUID != r.fastletPodUID)
-		if podMismatch ||
-			(expected != nil && !runtimecontract.SameRuntimeIdentity(owner, *expected)) ||
-			(hasGPULease && !lease.MatchesOwner(owner)) {
-			if isGPU {
-				return errors.New("cannot delete a GPU runtime owned by another Fastlet or runtime instance")
-			}
-			return errors.New("cannot delete a runtime owned by another Fastlet or runtime instance")
-		}
-		return nil
+		return r.validateContainerDelete(ctx, container, expected, lease, hasGPULease)
 	}
 	runtimeErr := r.deleteContainerdSandbox(ctx, sandboxID, validate)
 	var gpuErr error
@@ -763,10 +782,60 @@ func (r *Driver) deleteSandbox(ctx context.Context, sandboxID string, expected *
 	if runtimeErr != nil {
 		return errors.Join(runtimeErr, gpuErr)
 	}
-	return errors.Join(gpuErr, r.removeSandboxResources(ctx, sandboxID, expected))
+	return errors.Join(gpuErr, r.removeSandboxResources(ctx, sandboxID, expected, allowLegacyNetworkOwner))
 }
 
-func (r *Driver) networkCleanupOwner(sandboxID string, expected *fastletapi.SandboxIdentity) (fastletnetwork.Owner, bool, error) {
+func (r *Driver) validateContainerDelete(
+	ctx context.Context,
+	container containerd.Container,
+	expected *fastletapi.SandboxIdentity,
+	lease gpu.Lease,
+	hasGPULease bool,
+) error {
+	info, err := container.Info(ctx, containerd.WithoutRefreshedMetadata)
+	if err != nil {
+		return err
+	}
+	isGPU := hasGPULease || info.Labels["fast-sandbox.io/gpu-devices"] != ""
+	if expected == nil && !isGPU {
+		return nil
+	}
+	owner := containerdRuntimeIdentity(container.ID(), info.Labels)
+	expectedIdentity := expected
+	if !isGPU {
+		owner = runtimecontract.NormalizeRecoveredIdentity(owner)
+		if expectedIdentity != nil {
+			normalized := runtimecontract.NormalizeRecoveredIdentity(*expectedIdentity)
+			expectedIdentity = &normalized
+		}
+	}
+	// Terminal-failed GPU containers retain GPU labels after lease release and must stay identity-fenced.
+	podMismatch := isGPU && (owner.FastletPodUID == "" || owner.FastletPodUID != r.fastletPodUID)
+	if podMismatch ||
+		(expectedIdentity != nil && !runtimecontract.SameRuntimeIdentity(owner, *expectedIdentity)) ||
+		(hasGPULease && !lease.MatchesOwner(owner)) {
+		if isGPU {
+			return errors.New("cannot delete a GPU runtime owned by another Fastlet or runtime instance")
+		}
+		return errors.New("cannot delete a runtime owned by another Fastlet or runtime instance")
+	}
+	return nil
+}
+
+func normalizeLegacyNetworkOwner(owner fastletnetwork.Owner) fastletnetwork.Owner {
+	if owner.InstanceGeneration <= 0 {
+		owner.InstanceGeneration = 1
+	}
+	if owner.AssignmentAttempt <= 0 {
+		owner.AssignmentAttempt = 1
+	}
+	if owner.RuntimeInstanceID == "" && owner.SandboxUID != "" {
+		owner.RuntimeInstanceID = "legacy-" + owner.SandboxUID
+	}
+	return owner
+}
+
+func (r *Driver) networkCleanupOwner(sandboxID string, expected *fastletapi.SandboxIdentity, allowLegacy bool) (fastletnetwork.Owner, bool, error) {
 	if r.networkManager == nil {
 		return fastletnetwork.Owner{}, false, nil
 	}
@@ -778,14 +847,19 @@ func (r *Driver) networkCleanupOwner(sandboxID string, expected *fastletapi.Sand
 		return slot.Owner, true, nil
 	}
 	owner := r.networkOwner(&fastletapi.RuntimeSandboxConfig{Identity: *expected})
-	if !slot.Owner.Equal(owner) {
+	matched := slot.Owner.Equal(owner)
+	if !matched && allowLegacy {
+		matched = normalizeLegacyNetworkOwner(slot.Owner).Equal(normalizeLegacyNetworkOwner(owner))
+	}
+	if !matched {
 		return fastletnetwork.Owner{}, false, fmt.Errorf("%w: network slot %q is owned by another runtime instance", fastletnetwork.ErrOwnerConflict, slot.ID)
 	}
-	return owner, true, nil
+	// Release with the persisted slot owner so legacy slots with empty RuntimeInstanceID match Manager.Release.
+	return slot.Owner, true, nil
 }
 
-func (r *Driver) removeSandboxResources(ctx context.Context, sandboxID string, expected *fastletapi.SandboxIdentity) error {
-	releaseOwner, hasNetworkSlot, err := r.networkCleanupOwner(sandboxID, expected)
+func (r *Driver) removeSandboxResources(ctx context.Context, sandboxID string, expected *fastletapi.SandboxIdentity, allowLegacyNetworkOwner bool) error {
+	releaseOwner, hasNetworkSlot, err := r.networkCleanupOwner(sandboxID, expected, allowLegacyNetworkOwner)
 	if err != nil {
 		return err
 	}

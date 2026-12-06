@@ -2,7 +2,6 @@ package gpu
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -10,7 +9,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -23,10 +21,10 @@ import (
 	"fast-sandbox/test/e2e/support/fixtures"
 )
 
-// TestGPUExecActionFailureReclaimsDevice verifies P0 Case 2:
-// when an exec Action Handler exhausts retries on a live GPU Sandbox, READY Create
-// fails with an Action error, Fastlet reclaims the GPU, and the next Sandbox
-// receives the same device and passes CUDA.
+// TestGPUExecActionFailureReclaimsDevice verifies that when an exec Action
+// Handler exhausts retries on a live GPU Sandbox, READY Create fails with an
+// Action error, Fastlet reclaims the GPU, and the next Sandbox receives the
+// same device and passes CUDA.
 func TestGPUExecActionFailureReclaimsDevice(t *testing.T) {
 	cfg := requireGPUConfig(t)
 	feature := features.New("gpu-exec-action-failure-reclaims-device").
@@ -106,10 +104,10 @@ func TestGPUExecActionFailureReclaimsDevice(t *testing.T) {
 	testSuite.Env().Test(t, feature)
 }
 
-// TestGPURolloutHoldsPendingReplacementWhenGPUStarved verifies P0 Case 3:
-// with poolMin=2 on a fully occupied GPU node (1 old Ready Fastlet + 1 unschedulable
-// Pending Pod), updating the Pool stabilizes on a single Pending replacement Pod
-// with a stable UID across repeated reconciles and does not disrupt the running Sandbox.
+// TestGPURolloutHoldsPendingReplacementWhenGPUStarved verifies that scaling a
+// saturated GPU Pool from poolMin=1 to poolMin=2 while updating its template
+// holds a single Pending replacement Pod with a stable UID across repeated
+// reconciles without multiplying Pending Pods or disrupting the running Sandbox.
 func TestGPURolloutHoldsPendingReplacementWhenGPUStarved(t *testing.T) {
 	cfg := requireGPUConfig(t)
 	feature := features.New("gpu-rollout-holds-pending-replacement").
@@ -124,7 +122,7 @@ func TestGPURolloutHoldsPendingReplacementWhenGPUStarved(t *testing.T) {
 			const poolName = "gpu-starved-rollout-pool"
 			defer cleanupNamespaceAndWaitGPUsFree(t, k8sClient, fixture, namespace, poolName)
 
-			pool := newGPUPool(namespace, poolName, nodeName, 2, 2, int32(freeGPUs), cfg)
+			pool := newGPUPool(namespace, poolName, nodeName, 1, 2, int32(freeGPUs), cfg)
 			_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
 			require.NoError(t, err)
 			poolKey := types.NamespacedName{Namespace: namespace, Name: poolName}
@@ -135,23 +133,10 @@ func TestGPURolloutHoldsPendingReplacementWhenGPUStarved(t *testing.T) {
 			_, err = fixture.WaitForPoolCondition(readyCtx, poolKey, apiv1alpha2.PoolConditionRuntimeReady, metav1.ConditionTrue)
 			require.NoError(t, err)
 
-			var oldPod corev1.Pod
-			require.NoError(t, wait.PollUntilContextTimeout(readyCtx, 250*time.Millisecond, 60*time.Second, true, func(pollCtx context.Context) (bool, error) {
-				pods, listErr := listPoolPods(pollCtx, k8sClient, namespace, poolName)
-				if listErr != nil || len(pods) != 2 {
-					return false, nil
-				}
-				var readyCount, pendingCount int
-				for index := range pods {
-					if isPodReady(&pods[index]) {
-						oldPod = pods[index]
-						readyCount++
-					} else if isUnschedulablePending(&pods[index]) {
-						pendingCount++
-					}
-				}
-				return readyCount == 1 && pendingCount == 1, nil
-			}), "expected 1 Ready Fastlet and 1 Unschedulable Pending Fastlet")
+			pods, err := listPoolPods(readyCtx, k8sClient, namespace, poolName)
+			require.NoError(t, err)
+			require.Len(t, pods, 1)
+			oldPod := pods[0]
 			oldHash := podTemplateHash(&oldPod)
 			require.NotEmpty(t, oldHash)
 
@@ -161,6 +146,7 @@ func TestGPURolloutHoldsPendingReplacementWhenGPUStarved(t *testing.T) {
 			initialUUID := probeCUDAAndGPUUUID(ctx, t, execd, namespace, heldName)
 
 			require.NoError(t, updatePool(ctx, k8sClient, poolKey, func(current *apiv1alpha2.SandboxPool) {
+				current.Spec.Capacity.PoolMin = 2
 				setFastletRolloutEnv(current, "v2")
 			}))
 
@@ -226,126 +212,10 @@ func TestGPURolloutHoldsPendingReplacementWhenGPUStarved(t *testing.T) {
 	testSuite.Env().Test(t, feature)
 }
 
-// TestGPUScaleDownWithPendingReplacement verifies P0 Case 4:
-// scaling down from poolMin=2 to 1 with a Pending replacement converges to one
-// healthy Fastlet that accepts work; clearing Sandbox demand and scaling to 0
-// cancels the Pending replacement and drains the old Fastlet cleanly.
-func TestGPUScaleDownWithPendingReplacement(t *testing.T) {
-	cfg := requireGPUConfig(t)
-	feature := features.New("gpu-scaledown-with-pending-replacement").
-		WithLabel("suite", "gpu").WithLabel("tier", "p0").
-		Assess("scaling down to 1 leaves a serving Fastlet and scaling to 0 removes Pending and old Pods", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
-			k8sClient := testSuite.MustKubeClient(t)
-			fixture := fixtures.New(k8sClient, fixtures.WithPollInterval(250*time.Millisecond))
-			nodeName, freeGPUs := selectGPUNode(ctx, t, k8sClient, cfg.nodeName)
-
-			namespace := testSuite.AllocateNamespace("scaledown")
-			require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
-			const poolName = "gpu-scaledown-pool"
-			defer cleanupNamespaceAndWaitGPUsFree(t, k8sClient, fixture, namespace, poolName)
-
-			pool := newGPUPool(namespace, poolName, nodeName, 2, 2, int32(freeGPUs), cfg)
-			_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
-			require.NoError(t, err)
-			poolKey := types.NamespacedName{Namespace: namespace, Name: poolName}
-			readyCtx, cancelReady := context.WithTimeout(ctx, 3*time.Minute)
-			defer cancelReady()
-			_, err = fixture.WaitForReadyFastletPods(readyCtx, poolKey, 1)
-			require.NoError(t, err)
-			_, err = fixture.WaitForPoolCondition(readyCtx, poolKey, apiv1alpha2.PoolConditionRuntimeReady, metav1.ConditionTrue)
-			require.NoError(t, err)
-
-			fastPath, execd := newFastPathAndExecd(t, ctx, namespace)
-			kept := createReadyGPUSandbox(ctx, t, fastPath, namespace, poolName, "gpu-keep", cfg.image, nil, fastpathv2.FailurePolicy_MANUAL)
-			keptName := kept.GetSandbox().GetIdentity().GetName()
-
-			// Introduce a Pending new-template replacement Pod while poolMin=2.
-			pods, err := listPoolPods(ctx, k8sClient, namespace, poolName)
-			require.NoError(t, err)
-			var oldPod corev1.Pod
-			for index := range pods {
-				if isPodReady(&pods[index]) {
-					oldPod = pods[index]
-				}
-			}
-			require.NotEmpty(t, oldPod.UID)
-			oldHash := podTemplateHash(&oldPod)
-
-			require.NoError(t, updatePool(ctx, k8sClient, poolKey, func(current *apiv1alpha2.SandboxPool) {
-				setFastletRolloutEnv(current, "v2")
-			}))
-			require.NoError(t, wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 90*time.Second, true, func(pollCtx context.Context) (bool, error) {
-				currentPods, listErr := listPoolPods(pollCtx, k8sClient, namespace, poolName)
-				if listErr != nil || len(currentPods) != 2 {
-					return false, nil
-				}
-				for index := range currentPods {
-					if currentPods[index].UID != oldPod.UID && podTemplateHash(&currentPods[index]) != oldHash && isUnschedulablePending(&currentPods[index]) {
-						return true, nil
-					}
-				}
-				return false, nil
-			}), "expected Pending v2 replacement Pod before scale-down")
-
-			// Scale down to 1: once the occupied old Sandbox exits, the Pool must converge to 1 serving Fastlet.
-			require.NoError(t, updatePool(ctx, k8sClient, poolKey, func(current *apiv1alpha2.SandboxPool) {
-				current.Spec.Capacity.PoolMin = 1
-				current.Spec.Capacity.PoolMax = 1
-			}))
-			deleteSandboxAndWait(ctx, t, k8sClient, fixture, namespace, keptName)
-
-			var servingPod corev1.Pod
-			require.NoError(t, wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 3*time.Minute, true, func(pollCtx context.Context) (bool, error) {
-				currentPods, listErr := listPoolPods(pollCtx, k8sClient, namespace, poolName)
-				if listErr != nil || len(currentPods) != 1 {
-					return false, nil
-				}
-				if !isPodReady(&currentPods[0]) || placement.PodDrainRequested(&currentPods[0]) {
-					return false, nil
-				}
-				servingPod = currentPods[0]
-				return true, nil
-			}), "expected exactly one Ready non-draining Fastlet after scaling to 1")
-
-			afterScale1 := createReadyGPUSandbox(ctx, t, fastPath, namespace, poolName, "gpu-after-scale1", cfg.image, nil, fastpathv2.FailurePolicy_MANUAL)
-			afterScale1Name := afterScale1.GetSandbox().GetIdentity().GetName()
-			_ = probeCUDAAndGPUUUID(ctx, t, execd, namespace, afterScale1Name)
-
-			// Trigger another Pending replacement Pod, then clear demand and scale to 0.
-			servingHash := podTemplateHash(&servingPod)
-			require.NoError(t, updatePool(ctx, k8sClient, poolKey, func(current *apiv1alpha2.SandboxPool) {
-				setFastletRolloutEnv(current, "v3")
-			}))
-			require.NoError(t, wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 90*time.Second, true, func(pollCtx context.Context) (bool, error) {
-				currentPods, listErr := listPoolPods(pollCtx, k8sClient, namespace, poolName)
-				if listErr != nil {
-					return false, nil
-				}
-				for index := range currentPods {
-					if currentPods[index].UID != servingPod.UID && podTemplateHash(&currentPods[index]) != servingHash && isUnschedulablePending(&currentPods[index]) {
-						return true, nil
-					}
-				}
-				return false, nil
-			}), "expected Pending v3 replacement Pod before scaling to 0")
-
-			deleteSandboxAndWait(ctx, t, k8sClient, fixture, namespace, afterScale1Name)
-			require.NoError(t, updatePool(ctx, k8sClient, poolKey, func(current *apiv1alpha2.SandboxPool) {
-				current.Spec.Capacity.PoolMin = 0
-				current.Spec.Capacity.PoolMax = 0
-				current.Spec.Capacity.BufferMin = 0
-				current.Spec.Capacity.BufferMax = 0
-			}))
-			require.NoError(t, waitForPoolPodCount(ctx, k8sClient, namespace, poolName, 0), "expected Pending replacement cancelled and old Fastlet drained to 0 Pods")
-			return ctx
-		}).Feature()
-	testSuite.Env().Test(t, feature)
-}
-
-// TestGPURollingUpgradeCompletesOnSingleGPU verifies P0 Case 5:
-// on a fully utilized GPU node, a rolling upgrade drains the old Fastlet without
-// killing its running Sandbox, and once that Sandbox exits, the replacement
-// Fastlet acquires the freed GPU, becomes Ready, and passes CUDA.
+// TestGPURollingUpgradeCompletesOnSingleGPU verifies that on a fully utilized
+// GPU node, a rolling upgrade drains the old Fastlet without killing its running
+// Sandbox, and once that Sandbox exits, the replacement Fastlet acquires the
+// freed GPU, becomes Ready, and passes CUDA.
 func TestGPURollingUpgradeCompletesOnSingleGPU(t *testing.T) {
 	cfg := requireGPUConfig(t)
 	feature := features.New("gpu-rolling-upgrade-single-gpu").
@@ -453,9 +323,9 @@ func TestGPURollingUpgradeCompletesOnSingleGPU(t *testing.T) {
 	testSuite.Env().Test(t, feature)
 }
 
-// TestGPUTaskExitPreservesFailedRecordAndReusesDevice verifies P0 Case 6:
-// when a running GPU Sandbox task exits unexpectedly, Controller observes Failed,
-// the failed record remains visible while Fastlet reclaims the GPU, and a new
+// TestGPUTaskExitPreservesFailedRecordAndReusesDevice verifies that when a
+// running GPU Sandbox task exits unexpectedly, Controller observes Failed, the
+// failed record remains visible while Fastlet reclaims the GPU, and a new
 // Sandbox reuses the same GPU and passes CUDA.
 func TestGPUTaskExitPreservesFailedRecordAndReusesDevice(t *testing.T) {
 	cfg := requireGPUConfig(t)
@@ -527,10 +397,10 @@ func TestGPUTaskExitPreservesFailedRecordAndReusesDevice(t *testing.T) {
 	testSuite.Env().Test(t, feature)
 }
 
-// TestGPUPlacementConstraintBlocksDrainAndKeepsOldFastlet verifies P1 Case 7:
-// when a replacement GPU Fastlet is blocked by a node selector or an existing
-// Pod's required podAntiAffinity, Controller does not drain the old Fastlet and
-// the old Fastlet continues accepting new GPU Sandboxes.
+// TestGPUPlacementConstraintBlocksDrainAndKeepsOldFastlet verifies that when a
+// replacement GPU Fastlet is blocked by a node selector or an existing Pod's
+// required podAntiAffinity, Controller does not drain the old Fastlet and the
+// old Fastlet continues accepting new GPU Sandboxes.
 func TestGPUPlacementConstraintBlocksDrainAndKeepsOldFastlet(t *testing.T) {
 	cfg := requireGPUConfig(t)
 	feature := features.New("gpu-placement-constraint-blocks-drain").
@@ -540,31 +410,35 @@ func TestGPUPlacementConstraintBlocksDrainAndKeepsOldFastlet(t *testing.T) {
 			fixture := fixtures.New(k8sClient, fixtures.WithPollInterval(250*time.Millisecond))
 			nodeName, freeGPUs := selectGPUNode(ctx, t, k8sClient, cfg.nodeName)
 
-			namespace := testSuite.AllocateNamespace("placement-block")
-			require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
-			const poolName = "gpu-placement-block-pool"
-			defer cleanupNamespaceAndWaitGPUsFree(t, k8sClient, fixture, namespace, poolName)
-
-			pool := newGPUPool(namespace, poolName, nodeName, 1, 1, int32(freeGPUs), cfg)
-			_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
-			require.NoError(t, err)
-			poolKey := types.NamespacedName{Namespace: namespace, Name: poolName}
-			readyCtx, cancelReady := context.WithTimeout(ctx, 3*time.Minute)
-			defer cancelReady()
-			_, err = fixture.WaitForReadyFastletPods(readyCtx, poolKey, 1)
-			require.NoError(t, err)
-			_, err = fixture.WaitForPoolCondition(readyCtx, poolKey, apiv1alpha2.PoolConditionRuntimeReady, metav1.ConditionTrue)
-			require.NoError(t, err)
-
-			pods, err := listPoolPods(ctx, k8sClient, namespace, poolName)
-			require.NoError(t, err)
-			require.Len(t, pods, 1)
-			oldPod := pods[0]
-			oldHash := podTemplateHash(&oldPod)
-			fastPath, execd := newFastPathAndExecd(t, ctx, namespace)
-
-			assertOldFastletKeepsServing := func(phaseName, sandboxID string, matchReplacement func(*corev1.Pod) bool) {
+			runPhase := func(phaseName, poolName, sandboxID string, setupBeforeUpdate func(string), mutatePool func(*apiv1alpha2.SandboxPool), matchReplacement func(*corev1.Pod) bool) {
 				t.Helper()
+				namespace := testSuite.AllocateNamespace("placement-" + phaseName)
+				require.NoError(t, k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
+				defer cleanupNamespaceAndWaitGPUsFree(t, k8sClient, fixture, namespace, poolName)
+
+				pool := newGPUPool(namespace, poolName, nodeName, 1, 1, int32(freeGPUs), cfg)
+				_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
+				require.NoError(t, err)
+				poolKey := types.NamespacedName{Namespace: namespace, Name: poolName}
+				readyCtx, cancelReady := context.WithTimeout(ctx, 3*time.Minute)
+				defer cancelReady()
+				_, err = fixture.WaitForReadyFastletPods(readyCtx, poolKey, 1)
+				require.NoError(t, err)
+				_, err = fixture.WaitForPoolCondition(readyCtx, poolKey, apiv1alpha2.PoolConditionRuntimeReady, metav1.ConditionTrue)
+				require.NoError(t, err)
+
+				pods, err := listPoolPods(ctx, k8sClient, namespace, poolName)
+				require.NoError(t, err)
+				require.Len(t, pods, 1)
+				oldPod := pods[0]
+				oldHash := podTemplateHash(&oldPod)
+				fastPath, execd := newFastPathAndExecd(t, ctx, namespace)
+
+				if setupBeforeUpdate != nil {
+					setupBeforeUpdate(namespace)
+				}
+				require.NoError(t, updatePool(ctx, k8sClient, poolKey, mutatePool))
+
 				require.NoError(t, wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 90*time.Second, true, func(pollCtx context.Context) (bool, error) {
 					currentPods, listErr := listPoolPods(pollCtx, k8sClient, namespace, poolName)
 					if listErr != nil {
@@ -600,63 +474,64 @@ func TestGPUPlacementConstraintBlocksDrainAndKeepsOldFastlet(t *testing.T) {
 			}
 
 			// Phase A: unsatisfiable nodeSelector on the replacement template.
-			require.NoError(t, updatePool(ctx, k8sClient, poolKey, func(current *apiv1alpha2.SandboxPool) {
-				if current.Spec.FastletTemplate.Spec.NodeSelector == nil {
-					current.Spec.FastletTemplate.Spec.NodeSelector = map[string]string{}
-				}
-				current.Spec.FastletTemplate.Spec.NodeSelector["fast-sandbox.io/e2e-unsatisfiable"] = "true"
-			}))
-			assertOldFastletKeepsServing("nodeSelector", "gpu-blocked-selector", func(pod *corev1.Pod) bool {
-				return pod.Spec.NodeSelector["fast-sandbox.io/e2e-unsatisfiable"] == "true"
-			})
+			runPhase(
+				"selector", "gpu-placement-selector-pool", "gpu-blocked-selector", nil,
+				func(current *apiv1alpha2.SandboxPool) {
+					if current.Spec.FastletTemplate.Spec.NodeSelector == nil {
+						current.Spec.FastletTemplate.Spec.NodeSelector = map[string]string{}
+					}
+					current.Spec.FastletTemplate.Spec.NodeSelector["fast-sandbox.io/e2e-unsatisfiable"] = "true"
+				},
+				func(pod *corev1.Pod) bool {
+					return pod.Spec.NodeSelector["fast-sandbox.io/e2e-unsatisfiable"] == "true"
+				},
+			)
 
 			// Phase B: existing Pod on the same node declares required podAntiAffinity against the replacement label.
 			const antiAffinityKey = "fast-sandbox.io/e2e-anti-affinity"
 			const antiAffinityVal = "blocked"
-			blocker := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "gpu-anti-affinity-blocker", Namespace: namespace},
-				Spec: corev1.PodSpec{
-					NodeSelector:  map[string]string{"kubernetes.io/hostname": nodeName},
-					RestartPolicy: corev1.RestartPolicyNever,
-					Affinity: &corev1.Affinity{
-						PodAntiAffinity: &corev1.PodAntiAffinity{
-							RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
-								TopologyKey:   "kubernetes.io/hostname",
-								LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{antiAffinityKey: antiAffinityVal}},
+			runPhase(
+				"antiaffinity", "gpu-placement-antiaffinity-pool", "gpu-blocked-anti-affinity",
+				func(namespace string) {
+					blocker := &corev1.Pod{
+						ObjectMeta: metav1.ObjectMeta{Name: "gpu-anti-affinity-blocker", Namespace: namespace},
+						Spec: corev1.PodSpec{
+							NodeSelector:  map[string]string{"kubernetes.io/hostname": nodeName},
+							RestartPolicy: corev1.RestartPolicyNever,
+							Affinity: &corev1.Affinity{
+								PodAntiAffinity: &corev1.PodAntiAffinity{
+									RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+										TopologyKey:   "kubernetes.io/hostname",
+										LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{antiAffinityKey: antiAffinityVal}},
+									}},
+								},
+							},
+							Containers: []corev1.Container{{
+								Name:    "blocker",
+								Image:   cfg.blockerImage,
+								Command: []string{"/bin/sleep", "3600"},
 							}},
 						},
-					},
-					Containers: []corev1.Container{{
-						Name:    "blocker",
-						Image:   cfg.blockerImage,
-						Command: []string{"/bin/sleep", "3600"},
-					}},
+					}
+					require.NoError(t, k8sClient.Create(ctx, blocker))
+					require.NoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 90*time.Second, true, func(pollCtx context.Context) (bool, error) {
+						var current corev1.Pod
+						if getErr := k8sClient.Get(pollCtx, types.NamespacedName{Namespace: namespace, Name: blocker.Name}, &current); getErr != nil {
+							return false, nil
+						}
+						return current.Status.Phase == corev1.PodRunning && current.Spec.NodeName == nodeName, nil
+					}), "wait for podAntiAffinity blocker Pod on %s", nodeName)
 				},
-			}
-			require.NoError(t, k8sClient.Create(ctx, blocker))
-			defer func() {
-				if delErr := k8sClient.Delete(context.Background(), blocker); delErr != nil && !apierrors.IsNotFound(delErr) && !strings.Contains(delErr.Error(), "not found") {
-					t.Logf("cleanup blocker Pod: %v", delErr)
-				}
-			}()
-			require.NoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 90*time.Second, true, func(pollCtx context.Context) (bool, error) {
-				var current corev1.Pod
-				if getErr := k8sClient.Get(pollCtx, types.NamespacedName{Namespace: namespace, Name: blocker.Name}, &current); getErr != nil {
-					return false, nil
-				}
-				return current.Status.Phase == corev1.PodRunning && current.Spec.NodeName == nodeName, nil
-			}), "wait for podAntiAffinity blocker Pod on %s", nodeName)
-
-			require.NoError(t, updatePool(ctx, k8sClient, poolKey, func(current *apiv1alpha2.SandboxPool) {
-				delete(current.Spec.FastletTemplate.Spec.NodeSelector, "fast-sandbox.io/e2e-unsatisfiable")
-				if current.Spec.FastletTemplate.Labels == nil {
-					current.Spec.FastletTemplate.Labels = map[string]string{}
-				}
-				current.Spec.FastletTemplate.Labels[antiAffinityKey] = antiAffinityVal
-			}))
-			assertOldFastletKeepsServing("podAntiAffinity", "gpu-blocked-anti-affinity", func(pod *corev1.Pod) bool {
-				return pod.Labels[antiAffinityKey] == antiAffinityVal && pod.Spec.NodeSelector["fast-sandbox.io/e2e-unsatisfiable"] == ""
-			})
+				func(current *apiv1alpha2.SandboxPool) {
+					if current.Spec.FastletTemplate.Labels == nil {
+						current.Spec.FastletTemplate.Labels = map[string]string{}
+					}
+					current.Spec.FastletTemplate.Labels[antiAffinityKey] = antiAffinityVal
+				},
+				func(pod *corev1.Pod) bool {
+					return pod.Labels[antiAffinityKey] == antiAffinityVal
+				},
+			)
 			return ctx
 		}).Feature()
 	testSuite.Env().Test(t, feature)

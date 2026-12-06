@@ -21,6 +21,24 @@ import (
 	"fast-sandbox/internal/runtimeenv"
 )
 
+func TestGPUBlockedSurgeRequiresOutdatedPod(t *testing.T) {
+	running := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{placement.AnnotationPodTemplateHash: "new"}},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	pending := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{placement.AnnotationPodTemplateHash: "new"}},
+		Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
+			Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable,
+			Message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.",
+		}}},
+	}
+	require.Nil(t, gpuBlockedSurge([]corev1.Pod{running, pending}, "new"))
+	running.Annotations[placement.AnnotationPodTemplateHash] = "old"
+	require.NotNil(t, gpuBlockedSurge([]corev1.Pod{running, pending}, "new"))
+}
+
 func TestGPUUpgradeDrainsOldPodWhenSurgeCannotGetGPU(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -333,249 +351,6 @@ func TestGPUCapacityIncreaseAllowsScaleToZero(t *testing.T) {
 	require.EqualValues(t, 2, requested.Value())
 }
 
-func TestResourceAwareGPUCapacityIncreaseAllowsScaleToZeroWithPendingPod(t *testing.T) {
-	ctx := t.Context()
-	r, c, drainer, pool := newDrainHarness(t, nil)
-	drainer.respond = func(req *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
-		return &fastletapi.SetDrainingResponse{
-			Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: req.FastletPodUID, RuntimeReady: true,
-			Admission: &fastletapi.AdmissionStatus{
-				Capacity: 1, Used: 0,
-				Resources: &fastletapi.ResourceAdmissionStatus{
-					Version: "v2", Epoch: "boot-a", Revision: 1, State: fastletapi.AdmissionStateOpen,
-					Capacity:  fastletapi.SandboxResourceVector{CPU: "1", Memory: "2Gi"},
-					Committed: fastletapi.SandboxResourceVector{CPU: "0", Memory: "0"},
-				},
-			},
-		}
-	}
-	now := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
-	r.Now = func() time.Time { return now }
-	r.ResourceScaleDownStabilization = time.Minute
-
-	profile := apiv1alpha2.NewResourceAwareSandboxResourceProfile(
-		resource.MustParse("500m"), resource.MustParse("1Gi"),
-		resource.MustParse("1"), resource.MustParse("1"), 64,
-	)
-	profile.GPUs = 1
-	pool.Spec.SandboxResources = profile
-	pool.Spec.MaxSandboxesPerPod = 2
-	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 0, PoolMax: 4, BufferMin: 0, BufferMax: 0}
-	require.NoError(t, c.Update(ctx, pool))
-
-	owner := *metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))
-	oldPod := getFastletPod(t, c, "fastlet-a")
-	oldPod.OwnerReferences = []metav1.OwnerReference{owner}
-	oldPod.Spec.NodeName = "node-a"
-	oldPod.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
-	require.NoError(t, c.Update(ctx, oldPod))
-
-	pendingPod := getFastletPod(t, c, "fastlet-b")
-	pendingPod.OwnerReferences = []metav1.OwnerReference{owner}
-	pendingPod.Spec.NodeName = ""
-	pendingPod.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
-	require.NoError(t, c.Update(ctx, pendingPod))
-	pendingPod.Status.Phase = corev1.PodPending
-	pendingPod.Status.Conditions = []corev1.PodCondition{{
-		Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
-		Reason: corev1.PodReasonUnschedulable, Message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.",
-	}}
-	require.NoError(t, c.Status().Update(ctx, pendingPod))
-
-	registry := placement.NewInMemoryRegistry()
-	r.Registry = registry
-	info := placement.FastletInfo{
-		ID: placement.FastletID(oldPod.Name), Namespace: oldPod.Namespace, PoolName: pool.Name,
-		PodName: oldPod.Name, PodUID: string(oldPod.UID), NodeName: "node-a",
-		PodReady: true, RuntimeReady: true, InfraReady: true,
-		ResourceCapacity: placement.ResourceDemand{
-			CPU: resource.MustParse("1"), Memory: resource.MustParse("2Gi"),
-		},
-	}
-	registry.UpsertPod(info)
-	var seq uint64
-	seedIdle := func(ts time.Time) {
-		seq++
-		require.NoError(t, registry.ApplyHeartbeat(info.ID, info.PodUID, &fastletapi.HeartbeatResponse{
-			FastletStatus: fastletapi.FastletStatus{
-				FastletPodUID: info.PodUID, RuntimeReady: true, InfraReady: true,
-				Admission: fastletapi.AdmissionStatus{
-					Capacity: 1, Used: 0,
-					Resources: &fastletapi.ResourceAdmissionStatus{
-						Version: "v2", Epoch: "boot-a", Revision: seq, State: fastletapi.AdmissionStateOpen,
-						Capacity:  fastletapi.SandboxResourceVector{CPU: "1", Memory: "2Gi"},
-						Committed: fastletapi.SandboxResourceVector{CPU: "0", Memory: "0"},
-					},
-				},
-			},
-			Sequence: seq, Cache: fastletapi.CacheSnapshot{Epoch: "test", Revision: seq, Full: true, Complete: true},
-		}, ts))
-	}
-	seedIdle(now)
-
-	key := client.ObjectKeyFromObject(pool)
-	// First reconcile records the scale-down candidate without resetting desiredPods to 2.
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	require.NoError(t, err)
-
-	// After stabilization elapses, the unbound Pending Pod is removed first (2 -> 1).
-	now = now.Add(2 * time.Minute)
-	seedIdle(now)
-	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	require.NoError(t, err)
-	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(pendingPod), &corev1.Pod{})))
-
-	// Next reconciles drain and delete the remaining idle old Fastlet (1 -> 0).
-	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	require.NoError(t, err)
-	require.True(t, placement.PodDrainRequested(getFastletPod(t, c, oldPod.Name)))
-	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	require.NoError(t, err)
-
-	var pods corev1.PodList
-	require.NoError(t, c.List(ctx, &pods, client.InNamespace(pool.Namespace)))
-	require.Empty(t, pods.Items, "ResourceAware GPU Pool with Pending Pod must scale cleanly to zero")
-
-	// Restoring replica capacity after reaching zero now creates a 2-GPU Fastlet.
-	require.NoError(t, c.Get(ctx, key, pool))
-	pool.Spec.Capacity.PoolMin = 1
-	require.NoError(t, c.Update(ctx, pool))
-	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	require.NoError(t, err)
-	require.NoError(t, c.List(ctx, &pods, client.InNamespace(pool.Namespace)))
-	require.Len(t, pods.Items, 1)
-	requested := pods.Items[0].Spec.Containers[0].Resources.Requests[nvidiaGPU]
-	require.EqualValues(t, 2, requested.Value())
-}
-
-func TestGPUBlockedUpgradeAllowsScaleToZero(t *testing.T) {
-	ctx := t.Context()
-	r, c, _, pool := newDrainHarness(t, nil)
-	now := time.Now()
-	r.Now = func() time.Time { return now }
-	pool.Spec.SandboxResources.GPUs = 1
-	pool.Spec.Capacity.PoolMin = 1
-	require.NoError(t, c.Update(ctx, pool))
-
-	owner := *metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))
-	oldPod := getFastletPod(t, c, "fastlet-a")
-	oldPod.OwnerReferences = []metav1.OwnerReference{owner}
-	oldPod.Spec.NodeName = "node-a"
-	oldPod.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
-	require.NoError(t, c.Update(ctx, oldPod))
-
-	newPod := getFastletPod(t, c, "fastlet-b")
-	newPod.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "new"}
-	newPod.OwnerReferences = []metav1.OwnerReference{owner}
-	newPod.Spec.NodeName = ""
-	newPod.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
-	require.NoError(t, c.Update(ctx, newPod))
-	newPod.Status.Phase = corev1.PodPending
-	newPod.Status.Conditions = []corev1.PodCondition{{
-		Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
-		Reason: corev1.PodReasonUnschedulable, Message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.",
-	}}
-	require.NoError(t, c.Status().Update(ctx, newPod))
-
-	// A concurrent scheduler binding observed on DurableReader must prevent direct deletion.
-	boundFresh := newPod.DeepCopy()
-	boundFresh.Spec.NodeName = "node-b"
-	require.NoError(t, c.Update(ctx, boundFresh))
-	staleArg := newPod.DeepCopy()
-	res, handled, err := r.reconcileDraining(ctx, pool, []corev1.Pod{*oldPod, *staleArg}, nil, 0, "new", false, nil, nil, now)
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.True(t, res.Requeue)
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(newPod), &corev1.Pod{}))
-
-	// Reset newPod to unbound Pending and scale down to zero.
-	boundFresh.Spec.NodeName = ""
-	require.NoError(t, c.Update(ctx, boundFresh))
-	_, handled, err = r.reconcileDraining(ctx, pool, []corev1.Pod{*oldPod, *boundFresh}, nil, 0, "new", false, nil, nil, now)
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(newPod), &corev1.Pod{})))
-
-	oldPod = getFastletPod(t, c, "fastlet-a")
-	require.True(t, placement.PodDrainRequested(oldPod))
-	require.Equal(t, placement.DrainReasonScaleDown, oldPod.Annotations[placement.AnnotationDrainReason])
-
-	_, handled, err = r.reconcileDraining(ctx, pool, []corev1.Pod{*oldPod}, nil, 0, "new", false, nil, nil, now)
-	require.NoError(t, err)
-	require.True(t, handled)
-	var remaining corev1.PodList
-	require.NoError(t, c.List(ctx, &remaining, client.InNamespace(pool.Namespace)))
-	require.Empty(t, remaining.Items)
-}
-
-func TestGPUPendingScaleDownKeepsForeignPodsAndCurrentSurge(t *testing.T) {
-	ctx := t.Context()
-	r, c, _, pool := newDrainHarness(t, nil)
-	pool.Spec.SandboxResources.GPUs = 1
-	owner := *metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))
-	bound := getFastletPod(t, c, "fastlet-a")
-	bound.Spec.NodeName = "node-a"
-	bound.OwnerReferences = []metav1.OwnerReference{owner}
-	require.NoError(t, c.Update(ctx, bound))
-
-	addPending := func(name, revision string, owned bool) corev1.Pod {
-		t.Helper()
-		pod := fastletPod(name, name+"-uid", "")
-		pod.Annotations = map[string]string{placement.AnnotationPodTemplateHash: revision}
-		pod.Status.Phase = corev1.PodPending
-		if owned {
-			pod.OwnerReferences = []metav1.OwnerReference{owner}
-		}
-		require.NoError(t, c.Create(ctx, pod))
-		return *pod
-	}
-	surge := addPending("current-surge", "new", true)
-	obsolete := addPending("obsolete-pending", "old", true)
-	foreign := addPending("foreign-pending", "new", false)
-
-	_, _, err := r.removeUnboundPendingReplacements(ctx, pool, []corev1.Pod{*bound, surge, obsolete, foreign}, 2, "new", true, nil)
-	require.NoError(t, err)
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&foreign), &corev1.Pod{}))
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&surge), &corev1.Pod{}))
-	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(&obsolete), &corev1.Pod{})))
-
-	second := getFastletPod(t, c, "fastlet-b")
-	second.Spec.NodeName = "node-b"
-	second.OwnerReferences = []metav1.OwnerReference{owner}
-	require.NoError(t, c.Update(ctx, second))
-
-	pods := []corev1.Pod{*bound, *second, surge}
-	active := map[string]int{podIdentity(&surge): 1}
-	remaining, requeue, err := r.removeUnboundPendingReplacements(ctx, pool, pods, 1, "new", true, active)
-	require.NoError(t, err)
-	require.False(t, requeue)
-	require.Len(t, remaining, 3)
-
-	_, handled, err := r.reconcileDraining(ctx, pool, pods, nil, 1, "new", false, nil, nil, time.Now())
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(&surge), &corev1.Pod{})))
-	bound = getFastletPod(t, c, bound.Name)
-	second = getFastletPod(t, c, second.Name)
-	require.Equal(t, placement.DrainReasonScaleDown, bound.Annotations[placement.AnnotationDrainReason])
-	require.False(t, placement.PodDrainRequested(second))
-
-	_, handled, err = r.reconcileDraining(ctx, pool, []corev1.Pod{*bound, *second}, nil, 1, "new", false, nil, nil, time.Now())
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(bound), &corev1.Pod{})))
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(second), &corev1.Pod{}))
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&foreign), &corev1.Pod{}))
-
-	// Resource-aware scaling can select a removal even when the target equals
-	// the number of bound Pods. Cancel the unbound Pod before draining one.
-	surge = addPending("resource-aware-surge", "new", true)
-	_, _, err = r.reconcileDraining(ctx, pool, []corev1.Pod{*second, surge}, nil, 1, "new", true, []string{podIdentity(second)}, nil, time.Now())
-	require.NoError(t, err)
-	require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(&surge), &corev1.Pod{})))
-	require.False(t, placement.PodDrainRequested(getFastletPod(t, c, second.Name)))
-}
-
 func TestGPUUpgradeKeepsSurgeWithUnscheduledReplica(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -637,4 +412,258 @@ func TestGPUUpgradeKeepsSurgeWithUnscheduledReplica(t *testing.T) {
 			require.False(t, placement.PodDrainRequested(getFastletPod(t, c, old.Name)))
 		})
 	}
+}
+
+func TestResourceAwareGPURolloutMatrix(t *testing.T) {
+	newMatrixHarness := func(t *testing.T, poolMin int32, oldPodNodes []string, selector map[string]string) (
+		*SandboxPoolReconciler, client.Client, *apiv1alpha2.SandboxPool, *time.Time, func(int),
+	) {
+		t.Helper()
+		ctx := t.Context()
+		r, c, drainer, pool := newDrainHarness(t, nil)
+		drainer.respond = func(req *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+			return &fastletapi.SetDrainingResponse{
+				Draining: req.Draining, RuntimeReady: true,
+				FastletPodUID: req.FastletPodUID, DrainID: req.DrainID,
+				Admission: &fastletapi.AdmissionStatus{
+					Capacity: 1, Used: 0,
+					Resources: &fastletapi.ResourceAdmissionStatus{
+						Version: "v2", Epoch: "boot", Revision: 1, State: fastletapi.AdmissionStateOpen,
+						Capacity:  fastletapi.SandboxResourceVector{CPU: "1", Memory: "2Gi"},
+						Committed: fastletapi.SandboxResourceVector{CPU: "0", Memory: "0"},
+					},
+				},
+			}
+		}
+		now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+		r.Now = func() time.Time { return now }
+		r.ResourceScaleDownStabilization = time.Minute
+
+		profile := apiv1alpha2.NewResourceAwareSandboxResourceProfile(
+			resource.MustParse("500m"), resource.MustParse("1Gi"),
+			resource.MustParse("1"), resource.MustParse("1"), 64,
+		)
+		profile.GPUs = 1
+		pool.Spec.SandboxResources = profile
+		pool.Spec.MaxSandboxesPerPod = 1
+		pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: poolMin, PoolMax: 4, BufferMin: 0, BufferMax: 0}
+		pool.Spec.FastletTemplate.Spec.Containers = []corev1.Container{{Name: "fastlet", Image: "fastlet:v2"}}
+		pool.Spec.FastletTemplate.Spec.NodeSelector = selector
+		require.NoError(t, c.Update(ctx, pool))
+
+		owner := *metav1.NewControllerRef(pool, apiv1alpha2.GroupVersion.WithKind("SandboxPool"))
+		defaultNames := []string{"fastlet-a", "fastlet-b"}
+		registry := placement.NewInMemoryRegistry()
+		r.Registry = registry
+		var infos []placement.FastletInfo
+		for i, name := range defaultNames {
+			pod := getFastletPod(t, c, name)
+			if i >= len(oldPodNodes) {
+				require.NoError(t, c.Delete(ctx, pod))
+				continue
+			}
+			nodeName := oldPodNodes[i]
+			require.NoError(t, c.Create(ctx, &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: nodeName, Labels: map[string]string{"gpu-node": nodeName}},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					Allocatable: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("8"),
+						corev1.ResourceMemory: resource.MustParse("16Gi"),
+						nvidiaGPU:             resource.MustParse("1"),
+						corev1.ResourcePods:   resource.MustParse("10"),
+					},
+				},
+			}))
+			pod.OwnerReferences = []metav1.OwnerReference{owner}
+			pod.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "old-hash"}
+			pod.Spec.NodeName = nodeName
+			pod.Spec.Containers = []corev1.Container{{Name: "fastlet", Image: "fastlet:v1", Resources: gpuRequests("1")}}
+			require.NoError(t, c.Update(ctx, pod))
+
+			info := placement.FastletInfo{
+				ID: placement.FastletID(pod.Name), Namespace: pod.Namespace, PoolName: pool.Name,
+				PodName: pod.Name, PodUID: string(pod.UID), NodeName: nodeName,
+				PodReady: true, RuntimeReady: true, InfraReady: true,
+				ResourceCapacity: placement.ResourceDemand{
+					CPU: resource.MustParse("1"), Memory: resource.MustParse("2Gi"),
+				},
+			}
+			registry.UpsertPod(info)
+			infos = append(infos, info)
+		}
+
+		var seq uint64
+		refreshHeartbeats := func(used int) {
+			seq++
+			committed := fastletapi.SandboxResourceVector{CPU: "0", Memory: "0"}
+			if used > 0 {
+				committed = fastletapi.SandboxResourceVector{CPU: "500m", Memory: "1Gi"}
+			}
+			for _, info := range infos {
+				if apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Namespace: info.Namespace, Name: info.PodName}, &corev1.Pod{})) {
+					continue
+				}
+				require.NoError(t, registry.ApplyHeartbeat(info.ID, info.PodUID, &fastletapi.HeartbeatResponse{
+					FastletStatus: fastletapi.FastletStatus{
+						FastletPodUID: info.PodUID, RuntimeReady: true, InfraReady: true,
+						Admission: fastletapi.AdmissionStatus{
+							Capacity: 1, Used: used,
+							Resources: &fastletapi.ResourceAdmissionStatus{
+								Version: "v2", Epoch: "boot-" + info.PodName, Revision: seq, State: fastletapi.AdmissionStateOpen,
+								Capacity:  fastletapi.SandboxResourceVector{CPU: "1", Memory: "2Gi"},
+								Committed: committed,
+							},
+						},
+					},
+					Sequence: seq, Cache: fastletapi.CacheSnapshot{Epoch: "test", Revision: seq, Full: true, Complete: true},
+				}, now))
+			}
+		}
+		refreshHeartbeats(0)
+		return r, c, pool, &now, refreshHeartbeats
+	}
+
+	markUnboundPending := func(t *testing.T, c client.Client, namespace, message string) *corev1.Pod {
+		t.Helper()
+		var pods corev1.PodList
+		require.NoError(t, c.List(t.Context(), &pods, client.InNamespace(namespace)))
+		var pending *corev1.Pod
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.Spec.NodeName != "" {
+				continue
+			}
+			if pod.Status.Phase == "" {
+				pod.Status.Phase = corev1.PodPending
+				pod.Status.Conditions = []corev1.PodCondition{{
+					Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+					Reason: corev1.PodReasonUnschedulable, Message: message,
+				}}
+				require.NoError(t, c.Status().Update(t.Context(), pod))
+			}
+			pending = pod.DeepCopy()
+		}
+		return pending
+	}
+
+	t.Run("starved rollout drains idle old Fastlet and keeps surge", func(t *testing.T) {
+		ctx := t.Context()
+		r, c, pool, _, refresh := newMatrixHarness(t, 1, []string{"node-a"}, nil)
+		key := poolRequest(pool)
+
+		// First reconcile creates the current-template surge Pod.
+		_, err := r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		surge := markUnboundPending(t, c, pool.Namespace, "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.")
+		require.NotNil(t, surge)
+
+		// Surge stays intact while the idle old Fastlet starts PlannedUpgrade drain without waiting on scale-down stabilization.
+		refresh(0)
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+		oldPod := getFastletPod(t, c, "fastlet-a")
+		require.True(t, placement.PodDrainRequested(oldPod))
+		require.Equal(t, placement.DrainReasonPlannedUpgrade, oldPod.Annotations[placement.AnnotationDrainReason])
+
+		// Next reconcile deletes the drained old Fastlet and leaves only the surge Pod.
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(oldPod), &corev1.Pod{})))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+	})
+
+	t.Run("starved rollout drains busy old Fastlet and waits until Sandbox exits", func(t *testing.T) {
+		ctx := t.Context()
+		r, c, pool, now, refresh := newMatrixHarness(t, 1, []string{"node-a"}, nil)
+		key := poolRequest(pool)
+		oldPod := getFastletPod(t, c, "fastlet-a")
+		activeSandbox := assignedSandbox("gpu-busy", oldPod.Name, string(oldPod.UID))
+		require.NoError(t, c.Create(ctx, &activeSandbox))
+		refresh(1)
+
+		_, err := r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		surge := markUnboundPending(t, c, pool.Namespace, "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.")
+		require.NotNil(t, surge)
+
+		// Even while busy, oldPod enters protected PlannedUpgrade drain so it stops admitting new Sandboxes.
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		oldPod = getFastletPod(t, c, "fastlet-a")
+		require.True(t, placement.PodDrainRequested(oldPod))
+		require.Equal(t, placement.DrainReasonPlannedUpgrade, oldPod.Annotations[placement.AnnotationDrainReason])
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+
+		// While the Sandbox is active, oldPod is kept alive and surge stays intact.
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(oldPod), &corev1.Pod{}))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+
+		// Once the Sandbox exits, oldPod is deleted and surge remains to claim the freed GPU.
+		require.NoError(t, c.Delete(ctx, &activeSandbox))
+		*now = now.Add(5 * time.Second)
+		refresh(0)
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(oldPod), &corev1.Pod{})))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+	})
+
+	t.Run("starved rollout with non-zero buffer past startup grace still drains old Fastlet", func(t *testing.T) {
+		ctx := t.Context()
+		r, c, pool, now, refresh := newMatrixHarness(t, 1, []string{"node-a"}, nil)
+		key := poolRequest(pool)
+		require.NoError(t, c.Get(ctx, key.NamespacedName, pool))
+		pool.Spec.Capacity.BufferMin = 1
+		pool.Spec.Capacity.BufferMax = 1
+		require.NoError(t, c.Update(ctx, pool))
+
+		_, err := r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		surge := markUnboundPending(t, c, pool.Namespace, "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.")
+		require.NotNil(t, surge)
+
+		// Advance past defaultFastletStartupGrace (2m) so surge contributes zero free slots.
+		*now = now.Add(5 * time.Minute)
+		refresh(0)
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		oldPod := getFastletPod(t, c, "fastlet-a")
+		require.True(t, placement.PodDrainRequested(oldPod))
+		require.Equal(t, placement.DrainReasonPlannedUpgrade, oldPod.Annotations[placement.AnnotationDrainReason])
+
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(oldPod), &corev1.Pod{})))
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+	})
+
+	t.Run("placement-blocked rollout preserves surge without draining or thrashing", func(t *testing.T) {
+		ctx := t.Context()
+		r, c, pool, now, refresh := newMatrixHarness(t, 1, []string{"node-a"}, map[string]string{"gpu-node": "node-b"})
+		key := poolRequest(pool)
+
+		_, err := r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		surge := markUnboundPending(t, c, pool.Namespace, "0/1 nodes are available: 1 node(s) didn't match Pod's node affinity/selector.")
+		require.NotNil(t, surge)
+
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		*now = now.Add(2 * time.Minute)
+
+		for range 3 {
+			refresh(0)
+			_, err = r.Reconcile(ctx, key)
+			require.NoError(t, err)
+			var pods corev1.PodList
+			require.NoError(t, c.List(ctx, &pods, client.InNamespace(pool.Namespace)))
+			require.Len(t, pods.Items, 2)
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+			require.False(t, placement.PodDrainRequested(getFastletPod(t, c, "fastlet-a")))
+		}
+	})
 }

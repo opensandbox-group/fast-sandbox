@@ -83,6 +83,12 @@ func gpuCurrentTemplatePodsReady(pods []corev1.Pod, desiredPodHash string, obser
 }
 
 func gpuBlockedSurge(pods []corev1.Pod, desiredPodHash string) *corev1.Pod {
+	hasOldPod := slices.ContainsFunc(pods, func(pod corev1.Pod) bool {
+		return pod.Spec.NodeName != "" && pod.DeletionTimestamp == nil && !fastletPodTemplateCurrent(&pod, desiredPodHash)
+	})
+	if !hasOldPod {
+		return nil
+	}
 	for i := range pods {
 		pod := &pods[i]
 		if !fastletPodTemplateCurrent(pod, desiredPodHash) || pod.Spec.NodeName != "" ||
@@ -369,5 +375,6 @@ func applyGPUResources(pool *apiv1alpha2.SandboxPool, plan runtimeenv.ResolvedRu
 	if plan.Kubelet.Root == "" {
 		return fmt.Errorf("GPU Pool requires a kubelet root in the runtime environment")
 	}
+	// TODO: Validate hostPath.type, subPath, and subPathExpr in the shared runtime mount merger.
 	return mergeRuntimeHostPaths(pod, owner, requirements)
 }

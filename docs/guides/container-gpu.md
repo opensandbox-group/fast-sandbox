@@ -32,6 +32,8 @@ sandboxResources:
 
 The Controller requests and limits `nvidia.com/gpu: 2` on Fastlet. Leave `nvidia.com/gpu` out of the container template. For model selection, use homogeneous GPU nodes and set `sandboxResources.gpuRequirements.model` to the exact `nvidia.com/gpu.product` label value. Fastlet checks each assigned device against the configured model and `minimumMemory` (for example, `30Gi`). Either constraint requires working `nvidia-smi` in Fastlet. Create a new Pool to change its resource profile. To increase `maxSandboxesPerPod` on an existing GPU Pool, set `poolMin`, `bufferMin`, and `bufferMax` to zero and let Sandbox demand clear. Wait for all old Fastlets to drain before restoring replica capacity.
 
+An unbound Pending Fastlet can prevent scale-down from completing because it has no running Fastlet to acknowledge drain. Handling that case belongs to the shared Pool scale-down flow for CPU and GPU Pools.
+
 ```bash
 kubectl apply -f gpu-pool.yaml
 kubectl -n fast-sandbox get pods -l fast-sandbox.io/pool=gpu-pool -w

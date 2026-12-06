@@ -13,6 +13,7 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/klog/v2"
 	cdilib "tags.cncf.io/container-device-interface/pkg/cdi"
 
 	"fast-sandbox/internal/fastlet/gpu"
@@ -310,4 +312,249 @@ func (c *orphanGPUTaskClient) List(ctx context.Context, _ *tasksapi.ListTasksReq
 	}
 	c.namespace, _ = namespaces.Namespace(ctx)
 	return &tasksapi.ListTasksResponse{Tasks: c.tasks}, c.err
+}
+
+func TestGPUCreateTaskCancelRollsBackCleanly(t *testing.T) {
+	t.Run("GPU NewTask stays uncanceled, preserves namespace, skips Start, and rolls back task and container", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(namespaces.WithNamespace(t.Context(), "k8s.io"))
+		defer cancel()
+
+		task := &fakeRollbackTask{pid: 4242}
+		container := &fakeRollbackContainer{
+			id: "gpu-sandbox-1",
+			onNewTask: func(taskCtx context.Context) (containerd.Task, error) {
+				cancel()
+				// Caller canceled during NewTask, but taskCtx must remain live and retain namespace.
+				require.NoError(t, taskCtx.Err())
+				ns, ok := namespaces.Namespace(taskCtx)
+				require.True(t, ok)
+				require.Equal(t, "k8s.io", ns)
+				return task, nil
+			},
+		}
+		logCloser := &fakeCloser{}
+		driver := newTestContainerdRuntime()
+
+		_, _, _, err := driver.createAndStartContainerTask(
+			ctx, klog.Background(), container, cio.NullIO, nil, logCloser, "/tmp/test.log", true,
+		)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, task.started, "task.Start must be skipped when caller canceled during NewTask")
+		require.True(t, task.deleted, "created task must be deleted during rollback")
+		require.NoError(t, task.deleteCtxErr)
+		require.Equal(t, "k8s.io", task.deleteNamespace)
+		require.True(t, container.deleted, "container must be deleted during rollback")
+		require.NoError(t, container.deleteCtxErr)
+		require.Equal(t, "k8s.io", container.deleteNamespace)
+		require.True(t, logCloser.closed)
+	})
+
+	t.Run("already canceled context fails NewTask immediately and still rolls back container", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(namespaces.WithNamespace(t.Context(), "k8s.io"))
+		cancel()
+
+		container := &fakeRollbackContainer{
+			id: "gpu-sandbox-2",
+			onNewTask: func(taskCtx context.Context) (containerd.Task, error) {
+				return nil, taskCtx.Err()
+			},
+		}
+		logCloser := &fakeCloser{}
+		driver := newTestContainerdRuntime()
+
+		_, _, _, err := driver.createAndStartContainerTask(
+			ctx, klog.Background(), container, cio.NullIO, nil, logCloser, "/tmp/test.log", true,
+		)
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, container.deleted)
+		require.NoError(t, container.deleteCtxErr)
+		require.Equal(t, "k8s.io", container.deleteNamespace)
+		require.True(t, logCloser.closed)
+	})
+
+	t.Run("non-GPU NewTask observes caller cancellation and still rolls back container", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(namespaces.WithNamespace(t.Context(), "k8s.io"))
+		defer cancel()
+
+		container := &fakeRollbackContainer{
+			id: "cpu-sandbox-1",
+			onNewTask: func(taskCtx context.Context) (containerd.Task, error) {
+				cancel()
+				return nil, taskCtx.Err()
+			},
+		}
+		logCloser := &fakeCloser{}
+		driver := newTestContainerdRuntime()
+
+		_, _, _, err := driver.createAndStartContainerTask(
+			ctx, klog.Background(), container, cio.NullIO, nil, logCloser, "/tmp/test.log", false,
+		)
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, container.deleted)
+		require.NoError(t, container.deleteCtxErr)
+		require.Equal(t, "k8s.io", container.deleteNamespace)
+		require.True(t, logCloser.closed)
+	})
+
+	for _, hasGPU := range []bool{true, false} {
+		label := "CPU"
+		if hasGPU {
+			label = "GPU"
+		}
+		t.Run(label+" task.Start failure rolls back created task and container with uncanceled namespace ctx", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(namespaces.WithNamespace(t.Context(), "k8s.io"))
+			defer cancel()
+
+			startErr := fmt.Errorf("simulated start failure")
+			task := &fakeRollbackTask{
+				pid: 5151,
+				onStart: func(context.Context) error {
+					cancel()
+					return startErr
+				},
+			}
+			container := &fakeRollbackContainer{
+				id: "start-fail-" + label,
+				onNewTask: func(context.Context) (containerd.Task, error) {
+					return task, nil
+				},
+			}
+			logCloser := &fakeCloser{}
+			driver := newTestContainerdRuntime()
+
+			_, _, _, err := driver.createAndStartContainerTask(
+				ctx, klog.Background(), container, cio.NullIO, nil, logCloser, "/tmp/test.log", hasGPU,
+			)
+			require.ErrorIs(t, err, startErr)
+			require.True(t, task.started)
+			require.True(t, task.deleted)
+			require.NoError(t, task.deleteCtxErr)
+			require.Equal(t, "k8s.io", task.deleteNamespace)
+			require.True(t, container.deleted)
+			require.NoError(t, container.deleteCtxErr)
+			require.Equal(t, "k8s.io", container.deleteNamespace)
+			require.True(t, logCloser.closed)
+		})
+	}
+}
+
+func TestGPUNewTaskTimeoutRetainsLeaseUntilCgroupDrains(t *testing.T) {
+	cgroupRoot := emptyGPUCgroup(t)
+	sandboxCgroup := filepath.Join(cgroupRoot, "k8s.io", "gpu-timeout-sb")
+	require.NoError(t, os.MkdirAll(sandboxCgroup, 0o755))
+	eventsPath := filepath.Join(sandboxCgroup, "cgroup.events")
+	require.NoError(t, os.WriteFile(eventsPath, []byte("populated 1\nfrozen 0\n"), 0o600))
+
+	manager, err := gpu.New(t.TempDir(), []string{testGPUUUID}, 1, "pod-a", "k8s.io", gpu.DefaultContainerdSocket)
+	require.NoError(t, err)
+	defer manager.Close()
+
+	driver := newTestContainerdRuntime()
+	driver.config.Namespace = "k8s.io"
+	driver.fastletPodUID = "pod-a"
+	driver.gpuCgroupRoot = cgroupRoot
+	driver.gpuManager = manager
+	driver.client, err = containerd.New("", containerd.WithDefaultRuntime("io.containerd.runc.v2"), containerd.WithServices(
+		containerd.WithContainerStore(&missingGPUContainerStore{}),
+		containerd.WithTaskClient(&orphanGPUTaskClient{}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID: "gpu-timeout-sb", FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-1",
+		InstanceGeneration: 1, AssignmentAttempt: 1,
+	}
+	_, err = manager.Acquire(identity)
+	require.NoError(t, err)
+	require.False(t, manager.Available())
+
+	// Simulate NewTask hitting its own runtime timeout while a residual process keeps cgroup populated.
+	container := &fakeRollbackContainer{
+		id: identity.SandboxUID,
+		onNewTask: func(context.Context) (containerd.Task, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}
+	logCloser := &fakeCloser{}
+	ctx := namespaces.WithNamespace(t.Context(), "k8s.io")
+	_, _, _, err = driver.createAndStartContainerTask(ctx, klog.Background(), container, cio.NullIO, nil, logCloser, "/tmp/test.log", true)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, container.deleted)
+	require.True(t, logCloser.closed)
+
+	// Cleanup must fail closed and retain the GPU lease while cgroup reports populated 1.
+	err = driver.DeleteSandboxForIdentity(t.Context(), identity)
+	require.ErrorContains(t, err, "is populated or its population is unknown")
+	require.False(t, manager.Available(), "GPU lease must remain held while residual processes exist")
+
+	// Once the residual process exits (populated 0), retry converges and frees the GPU for reuse.
+	require.NoError(t, os.WriteFile(eventsPath, []byte("populated 0\nfrozen 0\n"), 0o600))
+	require.NoError(t, driver.DeleteSandboxForIdentity(t.Context(), identity))
+	require.True(t, manager.Available())
+
+	nextIdentity := fastletapi.SandboxIdentity{
+		SandboxUID: "gpu-next-sb", FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-2",
+		InstanceGeneration: 1, AssignmentAttempt: 1,
+	}
+	alloc, err := manager.Acquire(nextIdentity)
+	require.NoError(t, err)
+	require.Equal(t, []string{gpu.ResourceName + "=" + testGPUUUID}, alloc.Devices)
+}
+
+type fakeCloser struct{ closed bool }
+
+func (f *fakeCloser) Close() error {
+	f.closed = true
+	return nil
+}
+
+type fakeRollbackContainer struct {
+	containerd.Container
+	id              string
+	onNewTask       func(context.Context) (containerd.Task, error)
+	deleted         bool
+	deleteCtxErr    error
+	deleteNamespace string
+}
+
+func (f *fakeRollbackContainer) ID() string { return f.id }
+
+func (f *fakeRollbackContainer) NewTask(ctx context.Context, _ cio.Creator, _ ...containerd.NewTaskOpts) (containerd.Task, error) {
+	return f.onNewTask(ctx)
+}
+
+func (f *fakeRollbackContainer) Delete(ctx context.Context, _ ...containerd.DeleteOpts) error {
+	f.deleted = true
+	f.deleteCtxErr = ctx.Err()
+	f.deleteNamespace, _ = namespaces.Namespace(ctx)
+	return nil
+}
+
+type fakeRollbackTask struct {
+	containerd.Task
+	pid             uint32
+	onStart         func(context.Context) error
+	started         bool
+	deleted         bool
+	deleteCtxErr    error
+	deleteNamespace string
+}
+
+func (f *fakeRollbackTask) Pid() uint32 { return f.pid }
+
+func (f *fakeRollbackTask) Start(ctx context.Context) error {
+	f.started = true
+	if f.onStart != nil {
+		return f.onStart(ctx)
+	}
+	return nil
+}
+
+func (f *fakeRollbackTask) Delete(ctx context.Context, _ ...containerd.ProcessDeleteOpts) (*containerd.ExitStatus, error) {
+	f.deleted = true
+	f.deleteCtxErr = ctx.Err()
+	f.deleteNamespace, _ = namespaces.Namespace(ctx)
+	return nil, nil
 }

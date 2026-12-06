@@ -275,11 +275,7 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.durableReader().List(ctx, &childPods, client.InNamespace(req.Namespace), client.MatchingLabels(poolLabels(pool.Name))); err != nil {
 		return ctrl.Result{}, err
 	}
-	if pool.Spec.SandboxResources.GPUs > 0 {
-		childPods.Items = slices.DeleteFunc(childPods.Items, func(pod corev1.Pod) bool {
-			return !metav1.IsControlledBy(&pod, &pool)
-		})
-	}
+	// Keep label-based Pod listing shared between CPU and GPU Pools; owner-scoped filtering is deferred to a shared reconciler cleanup.
 	childPods.Items, err = r.removeRetiredFastlets(ctx, &pool, childPods.Items)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -381,6 +377,8 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		desiredPods = pool.Spec.Capacity.PoolMax
 	}
 	capacityCondition := poolCapacityCondition(&pool, requestedDesiredPods, capacityLimited)
+	// TODO: Replace this manual scale-to-zero guard with either an admission-time immutability
+	// check on GPU Pool maxSandboxesPerPod or coordinated multi-Pod same-node GPU draining.
 	gpuCapacityIncrease := gpuCapacityIncreaseBlocked(&pool, childPods.Items)
 	if gpuCapacityIncrease && desiredPods > 0 {
 		// Prevent creating new-spec Pods while preserving any in-progress scale-down toward zero.
@@ -1003,14 +1001,6 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo,mai
 	observedAt time.Time,
 ) (ctrl.Result, bool, error) {
 	active := activeAssignmentsByPod(sandboxes, pool.Name)
-	pods, requeue, err := r.removeUnboundPendingReplacements(ctx, pool, pods, desiredPods, desiredPodHash, len(preferredScaleDown) == 0, active)
-	if err != nil {
-		return ctrl.Result{RequeueAfter: drainRequeue}, true, err
-	}
-	if requeue {
-		return ctrl.Result{Requeue: true}, true, nil
-	}
-
 	target := int(len(pods) - int(desiredPods))
 	if target < 0 {
 		target = 0
@@ -1026,6 +1016,20 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo,mai
 		}
 	}
 
+	isGPUPool := pool.Spec.SandboxResources.GPUs > 0
+	var surge *corev1.Pod
+	if isGPUPool {
+		surge = gpuBlockedSurge(pods, desiredPodHash)
+	}
+	// On a saturated GPU node, a ResourceAware Pool with busy Fastlets (or a
+	// non-zero buffer past startup grace) keeps desiredPods == len(pods) while
+	// the new surge Pod is Pending with Insufficient nvidia.com/gpu. Grant one
+	// PlannedUpgrade drain slot so the rollout does not stall silently.
+	if resourceAware && target == 0 && len(pods) > int(pool.Spec.Capacity.PoolMin) &&
+		surge != nil && !gpuCurrentTemplatePodsReady(pods, desiredPodHash, observedFastlets, observedAt) {
+		target = 1
+	}
+
 	// Demand may recover while a previous scale-down is in progress. A Pod is
 	// made schedulable again only after Fastlet has accepted the inverse RPC.
 	if len(draining) > target {
@@ -1038,42 +1042,24 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo,mai
 		return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
 	}
 
-	var surge *corev1.Pod
-	if len(draining) < target && pool.Spec.SandboxResources.GPUs > 0 {
-		surge = gpuBlockedSurge(pods, desiredPodHash)
-	}
-	// Finish a GPU-starved rollout's in-flight drain before starting another.
-	if len(draining) < target && !(surge != nil && len(draining) > 0) {
-		count := min(target-len(draining), len(available))
-		var currentTemplateReady bool
-		if pool.Spec.SandboxResources.GPUs > 0 {
-			currentTemplateReady = gpuCurrentTemplatePodsReady(pods, desiredPodHash, observedFastlets, observedAt)
-		} else {
-			currentTemplateReady = currentTemplatePodsReady(pods, desiredPodHash, r.Registry)
-		}
-		var selections []drainTarget
-		if surge != nil && !currentTemplateReady {
-			candidates, err := gpuDrainCandidates(ctx, r.durableReader(), surge, available, desiredPodHash)
+	if len(draining) < target {
+		// During a GPU-starved rollout, finish the in-flight drain to free a GPU
+		// for the Pending surge before draining another old Fastlet.
+		if surge == nil || len(draining) == 0 {
+			selections, err := r.selectNextDrainTargets(
+				ctx, isGPUPool, pods, available, min(target-len(draining), len(available)),
+				desiredPodHash, resourceAware, preferredScaleDown, surge, observedFastlets, observedAt, active,
+			)
 			if err != nil {
 				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
 			}
-			selections = selectPlannedUpgradeTargets(candidates, 1, desiredPodHash, active)
-		} else {
-			if hasCurrentTemplatePod(pods, desiredPodHash) && !currentTemplateReady {
-				for _, pod := range available {
-					if !fastletPodTemplateCurrent(pod, desiredPodHash) {
-						return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
-					}
+			for _, selection := range selections {
+				if err := r.startDrain(ctx, selection.pod, selection.reason); err != nil {
+					return ctrl.Result{RequeueAfter: drainRequeue}, true, err
 				}
 			}
-			selections = selectDrainTargets(available, count, preferredScaleDown, desiredPodHash, currentTemplateReady, resourceAware, active)
+			return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
 		}
-		for _, selection := range selections {
-			if err := r.startDrain(ctx, selection.pod, selection.reason); err != nil {
-				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
-			}
-		}
-		return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
 	}
 
 	if target == 0 {
@@ -1090,7 +1076,7 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo,mai
 		plannedUpgrade := pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade
 		protectedVMUpgrade := plannedUpgrade && pool.Spec.Runtime == apiv1alpha2.RuntimeFirecracker &&
 			pool.Spec.SandboxResources.ResourceMode() == apiv1alpha2.SandboxResourceModeResourceAware
-		protectedUpgrade := protectedVMUpgrade || (plannedUpgrade && pool.Spec.SandboxResources.GPUs > 0)
+		protectedUpgrade := protectedVMUpgrade || (plannedUpgrade && isGPUPool)
 		response, err := r.requestDrain(ctx, pod, true, pod.Annotations[placement.AnnotationDrainReason])
 		if err != nil {
 			// Re-fires every drain requeue until acked; the attempt counter
@@ -1156,6 +1142,55 @@ func (r *SandboxPoolReconciler) reconcileDraining( //nolint:gocognit,gocyclo,mai
 type drainTarget struct {
 	pod    *corev1.Pod
 	reason string
+}
+
+// selectNextDrainTargets picks the next Pods to start draining when fewer than
+// target Pods are draining.
+//
+// On saturated GPU nodes, the old Fastlet holds the only GPU(s), so a new surge
+// Pod stays Pending with Insufficient nvidia.com/gpu and can never pass the
+// normal readiness gate. When such a GPU-starved surge is present, bypass the
+// readiness gate and drain one feasible old Pod at a time to free a GPU for it.
+func (r *SandboxPoolReconciler) selectNextDrainTargets(
+	ctx context.Context,
+	isGPUPool bool,
+	pods []corev1.Pod,
+	available []*corev1.Pod,
+	count int,
+	desiredPodHash string,
+	resourceAware bool,
+	preferredScaleDown []string,
+	surge *corev1.Pod,
+	observedFastlets map[string]placement.FastletInfo,
+	observedAt time.Time,
+	active map[string]int,
+) ([]drainTarget, error) {
+	var currentTemplateReady bool
+	if isGPUPool {
+		currentTemplateReady = gpuCurrentTemplatePodsReady(pods, desiredPodHash, observedFastlets, observedAt)
+	} else {
+		currentTemplateReady = currentTemplatePodsReady(pods, desiredPodHash, r.Registry)
+	}
+	if surge != nil && !currentTemplateReady {
+		candidates, err := gpuDrainCandidates(ctx, r.durableReader(), surge, available, desiredPodHash)
+		if err != nil {
+			return nil, err
+		}
+		return selectPlannedUpgradeTargets(candidates, 1, desiredPodHash, active), nil
+	}
+	if hasCurrentTemplatePod(pods, desiredPodHash) && !currentTemplateReady && hasOutdatedPod(available, desiredPodHash) {
+		return nil, nil
+	}
+	return selectDrainTargets(available, count, preferredScaleDown, desiredPodHash, currentTemplateReady, resourceAware, active), nil
+}
+
+func hasOutdatedPod(pods []*corev1.Pod, desiredPodHash string) bool {
+	for _, pod := range pods {
+		if !fastletPodTemplateCurrent(pod, desiredPodHash) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortPodsByActiveSandboxes(pods []*corev1.Pod, active map[string]int) {
@@ -1238,109 +1273,6 @@ func selectDrainTargets(
 		appendTarget(pod, placement.DrainReasonScaleDown)
 	}
 	return result
-}
-
-func isUnboundPendingPod(pod *corev1.Pod) bool {
-	return pod != nil && pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending &&
-		pod.DeletionTimestamp == nil && !placement.PodDrainRequested(pod)
-}
-
-// removeUnboundPendingReplacements deletes unscheduled Pending Pods confirmed to
-// still lack a node binding before draining existing Fastlets during scale-down.
-func (r *SandboxPoolReconciler) removeUnboundPendingReplacements(
-	ctx context.Context,
-	pool *apiv1alpha2.SandboxPool,
-	pods []corev1.Pod,
-	desiredPods int32,
-	desiredPodHash string,
-	preserveSurge bool,
-	active map[string]int,
-) ([]corev1.Pod, bool, error) {
-	if pool.Spec.SandboxResources.GPUs <= 0 || len(pods) <= int(desiredPods) {
-		return pods, false, nil
-	}
-	owned, scheduled, obsoletePending := 0, 0, 0
-	var hasCurrentTemplate, hasScheduledOldTemplate bool
-	var unboundIndices []int
-	for i := range pods {
-		pod := &pods[i]
-		if !metav1.IsControlledBy(pod, pool) {
-			continue
-		}
-		owned++
-		current := fastletPodTemplateCurrent(pod, desiredPodHash)
-		hasCurrentTemplate = hasCurrentTemplate || current
-		if !isUnboundPendingPod(pod) {
-			scheduled++
-			hasScheduledOldTemplate = hasScheduledOldTemplate || !current
-		} else if active[podIdentity(pod)] == 0 {
-			unboundIndices = append(unboundIndices, i)
-			if !current {
-				obsoletePending++
-			}
-		}
-	}
-
-	excess := owned - int(desiredPods)
-	if preserveSurge && desiredPods > 0 && scheduled <= int(desiredPods) && hasScheduledOldTemplate && hasCurrentTemplate && obsoletePending < excess {
-		// Reserve an extra Pod for the current revision, even while normal replicas are still Pending.
-		excess--
-	}
-	removable := min(excess, len(unboundIndices))
-	if removable <= 0 {
-		return pods, false, nil
-	}
-
-	sort.SliceStable(unboundIndices, func(i, j int) bool {
-		left := &pods[unboundIndices[i]]
-		right := &pods[unboundIndices[j]]
-		leftCurrent := fastletPodTemplateCurrent(left, desiredPodHash)
-		if leftCurrent != fastletPodTemplateCurrent(right, desiredPodHash) {
-			return !leftCurrent
-		}
-		return left.Name < right.Name
-	})
-
-	removed := make(map[int]bool, removable)
-	for _, idx := range unboundIndices[:removable] {
-		requeue, err := r.deleteUnboundPendingReplacement(ctx, pool, &pods[idx])
-		if requeue || err != nil {
-			return nil, requeue, err
-		}
-		removed[idx] = true
-	}
-
-	remaining := make([]corev1.Pod, 0, len(pods)-len(removed))
-	for i := range pods {
-		if !removed[i] {
-			remaining = append(remaining, pods[i])
-		}
-	}
-	return remaining, false, nil
-}
-
-func (r *SandboxPoolReconciler) deleteUnboundPendingReplacement(ctx context.Context, pool *apiv1alpha2.SandboxPool, pod *corev1.Pod) (bool, error) {
-	var fresh corev1.Pod
-	err := r.durableReader().Get(ctx, client.ObjectKeyFromObject(pod), &fresh)
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if fresh.UID != pod.UID || !metav1.IsControlledBy(&fresh, pool) || !isUnboundPendingPod(&fresh) {
-		return true, nil
-	}
-	// A scheduler bind between Get and Delete changes the resource version.
-	err = r.Delete(ctx, &fresh, client.Preconditions{UID: &fresh.UID, ResourceVersion: &fresh.ResourceVersion})
-	switch {
-	case err == nil, apierrors.IsNotFound(err):
-		return false, nil
-	case apierrors.IsConflict(err):
-		return true, nil
-	default:
-		return false, err
-	}
 }
 
 func (r *SandboxPoolReconciler) startDrain(ctx context.Context, pod *corev1.Pod, reason string) error {

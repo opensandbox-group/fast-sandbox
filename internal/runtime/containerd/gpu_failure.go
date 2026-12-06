@@ -123,7 +123,7 @@ func (r *Driver) CleanupTerminalFailure(ctx context.Context, identity fastletapi
 			return err
 		}
 	}
-	return r.removeSandboxResources(ctx, identity.SandboxUID, &identity)
+	return r.removeSandboxResources(ctx, identity.SandboxUID, &identity, false)
 }
 
 func (r *Driver) recoverGPUTerminalFailures(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {

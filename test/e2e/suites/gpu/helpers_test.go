@@ -342,12 +342,14 @@ func runExecdCommand(ctx context.Context, adapter *sandboxclient.OpenSandboxExec
 
 func probeCUDAAndGPUUUID(ctx context.Context, t *testing.T, adapter *sandboxclient.OpenSandboxExecd, namespace, sandboxName string) string {
 	t.Helper()
-	command := fmt.Sprintf("PY=$(command -v python3 || command -v python); \"$PY\" -c %q", cudaProbeScript)
+	args, err := sandboxclient.ShellJoin([]string{"-c", cudaProbeScript})
+	require.NoError(t, err)
+	command := `PY=$(command -v python3 || command -v python); "$PY" ` + args
 	var uuid string
 	var lastOut, lastErr string
 	var lastExit int
 	var lastRunErr error
-	err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 90*time.Second, true, func(pollCtx context.Context) (bool, error) {
+	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 90*time.Second, true, func(pollCtx context.Context) (bool, error) {
 		attemptCtx, cancel := context.WithTimeout(pollCtx, 45*time.Second)
 		defer cancel()
 		stdout, stderr, exitCode, runErr := runExecdCommand(attemptCtx, adapter, namespace, sandboxName, command)
