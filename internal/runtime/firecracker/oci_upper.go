@@ -7,15 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 
-	"github.com/opencontainers/go-digest"
-	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
@@ -94,79 +91,13 @@ func probeReflinkDir(dir string) bool {
 	return reflinkOnly(src, dst) == nil
 }
 
-func validateOCIUpperPath(upperDir, path string) error {
-	relative, err := filepath.Rel(upperDir, path)
-	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("rootfs upper outside sandbox directory")
-	}
-	return nil
-}
-
-// captureOCIUpper runs only after snapshot creation has drained/flushed the
-// drive, while vCPUs are paused. It never modifies the live writable layer.
-// ctx carries the stage span only; the copy must finish once started.
+// captureOCIUpper runs after the capture transaction drains and flushes the
+// drive while vCPUs are paused. ctx records tracing but cannot cancel a cut
+// once it has started.
 func captureOCIUpper(ctx context.Context, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
-	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
-	raw, err := os.ReadFile(filepath.Join(home, "rootfs.config.v1.json"))
-	if err != nil {
-		return err
-	}
-	var config struct {
-		RepoBlobURL string `json:"repoBlobUrl"`
-		Lowers      []struct {
-			Digest string `json:"digest"`
-			Size   int64  `json:"size"`
-		} `json:"lowers"`
-		Upper struct {
-			Data  string `json:"data"`
-			Index string `json:"index"`
-		} `json:"upper"`
-	}
-	if err = json.Unmarshal(raw, &config); err != nil {
-		return err
-	}
-	repository, err := repositoryFromBlobURL(config.RepoBlobURL)
-	if err != nil {
-		return err
-	}
-	raw, err = os.ReadFile(filepath.Join(home, "mnt/manifest.json"))
-	if err != nil {
-		return err
-	}
-	manifest, err := artifacts.DecodeVMManifest(raw)
-	if err != nil {
-		return err
-	}
-	upper := ocitemplate.RootfsUpper{Repository: repository, VirtualSizeBytes: manifest.Machine.RootfsSizeMiB << 20}
-	for _, lower := range config.Lowers {
-		upper.Lowers = append(upper.Lowers, oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.Digest(lower.Digest), Size: lower.Size})
-	}
-	// The template base boundary was recorded at attach time from the
-	// published rootfs manifest; carrying it into the upper keeps the squash
-	// policy from ever merging shared template base layers.
-	state, err := readSandboxBaseLayers(home)
-	if err != nil {
-		return err
-	}
-	upper.BaseLayers = state
-	if err = upper.Validate(); err != nil {
-		return err
-	}
-	upperDir := filepath.Join(home, "upper")
-	for _, entry := range []struct{ source, name string }{{config.Upper.Data, ocitemplate.UpperDataName}, {config.Upper.Index, ocitemplate.UpperIndexName}} {
-		// Upper files are owned by this sandbox, not arbitrary config paths.
-		if err = validateOCIUpperPath(upperDir, entry.source); err != nil {
-			return err
-		}
-		if err = copyFrozenUpperFile(ctx, entry.source, filepath.Join(staging, entry.name), policy); err != nil {
-			return err
-		}
-	}
-	raw, err = json.Marshal(upper)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName), raw, 0600)
+	return ociSandboxLayout(ociRoot, sandboxID).StageRootfsUpper(ctx, staging, func(ctx context.Context, source, target string) error {
+		return copyFrozenUpperFile(ctx, source, target, policy)
+	})
 }
 
 // copyFrozenUpperFile stages one frozen upper file under its own stage. The
@@ -262,115 +193,6 @@ func upperFileBytes(path string) (logical, allocated int64, err error) {
 		return info.Size(), stat.Blocks * 512, nil
 	}
 	return info.Size(), info.Size(), nil
-}
-
-// readSandboxBaseLayers reads the template base boundary fsb-vm persisted in
-// the sandbox state at attach time. Legacy states without the field mean
-// unknown (0).
-func readSandboxBaseLayers(home string) (int, error) {
-	raw, err := os.ReadFile(filepath.Join(home, "state.json"))
-	if err != nil {
-		return 0, err
-	}
-	var state struct {
-		RootfsBaseLayers int `json:"rootfs_base_layers,omitempty"`
-	}
-	if err = json.Unmarshal(raw, &state); err != nil {
-		return 0, fmt.Errorf("parse sandbox state %s: %w", filepath.Join(home, "state.json"), err)
-	}
-	return state.RootfsBaseLayers, nil
-}
-
-func repositoryFromBlobURL(blobURL string) (string, error) {
-	endpoint, err := url.Parse(blobURL)
-	if err != nil || endpoint.Host == "" || !strings.HasPrefix(endpoint.Path, "/v2/") || !strings.HasSuffix(endpoint.Path, "/blobs") {
-		return "", fmt.Errorf("invalid OverlayBD parent blob URL")
-	}
-	return endpoint.Host + strings.TrimSuffix(strings.TrimPrefix(endpoint.Path, "/v2"), "/blobs"), nil
-}
-
-// readOCISnapfilesParent inspects the shared snapfiles lease recorded by fsb-vm
-// at create time so a Diff memory snapshot can build a layered snapfiles image
-// without re-writing untouched parent memory blocks. Returns ok=false when the
-// sandbox has no OverlayBD snapfiles parent (e.g. a RootfsOnly boot).
-func readOCISnapfilesParent(ociRoot, sandboxID string) (ocitemplate.SnapfilesParent, bool, error) {
-	sandboxesDir := filepath.Join(ociRoot, "sandboxes")
-	home := filepath.Join(sandboxesDir, sandboxID)
-	raw, err := os.ReadFile(filepath.Join(home, "state.json"))
-	if err != nil {
-		return ocitemplate.SnapfilesParent{}, false, err
-	}
-	var state struct {
-		SharedSnapfiles          string `json:"shared_snapfiles,omitempty"`
-		SnapfilesBaseLayers      int    `json:"snapfiles_base_layers,omitempty"`
-		SnapfilesVirtualSizeByte int64  `json:"snapfiles_vsize_bytes,omitempty"`
-	}
-	if err = json.Unmarshal(raw, &state); err != nil {
-		return ocitemplate.SnapfilesParent{}, false, fmt.Errorf("parse sandbox state %s: %w", filepath.Join(home, "state.json"), err)
-	}
-	key := state.SharedSnapfiles
-	if key == "" {
-		return ocitemplate.SnapfilesParent{}, false, nil
-	}
-	if filepath.Base(key) != key || key == "." || key == ".." || strings.ContainsAny(key, `/\`) {
-		return ocitemplate.SnapfilesParent{}, false, fmt.Errorf("invalid shared snapfiles key %q", key)
-	}
-	sharedHome := filepath.Join(sandboxesDir, ".snapfiles", key)
-	vsizeBytes := state.SnapfilesVirtualSizeByte
-	if vsizeBytes <= 0 {
-		if sharedRaw, readErr := os.ReadFile(filepath.Join(sharedHome, "state.json")); readErr == nil {
-			var shared struct {
-				VirtualSizeBytes int64 `json:"virtual_size_bytes,omitempty"`
-				RootfsOnly       bool  `json:"rootfs_only,omitempty"`
-			}
-			if json.Unmarshal(sharedRaw, &shared) == nil {
-				if shared.RootfsOnly {
-					return ocitemplate.SnapfilesParent{}, false, nil
-				}
-				vsizeBytes = shared.VirtualSizeBytes
-			}
-		}
-	}
-	if vsizeBytes <= 0 {
-		return ocitemplate.SnapfilesParent{}, false, nil
-	}
-	configRaw, err := os.ReadFile(filepath.Join(sharedHome, "snapfiles.config.v1.json"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ocitemplate.SnapfilesParent{}, false, nil
-		}
-		return ocitemplate.SnapfilesParent{}, false, err
-	}
-	var config struct {
-		RepoBlobURL string `json:"repoBlobUrl"`
-		Lowers      []struct {
-			Digest string `json:"digest"`
-			Size   int64  `json:"size"`
-		} `json:"lowers"`
-	}
-	if err = json.Unmarshal(configRaw, &config); err != nil {
-		return ocitemplate.SnapfilesParent{}, false, err
-	}
-	repository, err := repositoryFromBlobURL(config.RepoBlobURL)
-	if err != nil {
-		return ocitemplate.SnapfilesParent{}, false, err
-	}
-	parent := ocitemplate.SnapfilesParent{
-		Repository:       repository,
-		VirtualSizeBytes: vsizeBytes,
-		BaseLayers:       state.SnapfilesBaseLayers,
-	}
-	for _, lower := range config.Lowers {
-		parent.Lowers = append(parent.Lowers, oci.Descriptor{
-			MediaType: ocitemplate.OverlayBDLayerMediaType,
-			Digest:    digest.Digest(lower.Digest),
-			Size:      lower.Size,
-		})
-	}
-	if err = parent.Validate(); err != nil {
-		return ocitemplate.SnapfilesParent{}, false, err
-	}
-	return parent, true, nil
 }
 
 func writeOCISnapfilesParent(staging string, parent ocitemplate.SnapfilesParent) error {

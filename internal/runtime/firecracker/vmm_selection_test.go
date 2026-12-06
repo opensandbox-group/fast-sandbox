@@ -55,14 +55,11 @@ func TestPreparedVMMRequiresMatchingCLISelection(t *testing.T) {
 	manifest := artifacts.VMManifest{Compatibility: artifacts.SnapshotCompatibility{FirecrackerVersion: "1.17.0"}}
 	selected, err := d.selectVMM(t.Context(), "1.17.0")
 	require.NoError(t, err)
-	dir := filepath.Join(d.ociRoot(), "sandboxes", "vm")
-	require.NoError(t, os.MkdirAll(dir, 0755))
 	for _, version := range []string{"1.16.1", "1.17.0"} {
 		selected.Version = version
-		raw, err := json.Marshal(map[string]any{"vmm": selected})
+		raw, err := json.Marshal(selected)
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "state.json"), raw, 0600))
-		_, err = d.preparedVMM(t.Context(), "vm", manifest)
+		_, err = d.preparedVMM(t.Context(), raw, manifest)
 		if version == "1.17.0" {
 			require.NoError(t, err)
 		} else {

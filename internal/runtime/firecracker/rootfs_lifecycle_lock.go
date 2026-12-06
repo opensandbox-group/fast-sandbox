@@ -111,6 +111,8 @@ func (d *Driver) lockSandboxEnsure(ctx context.Context, stateRoot, id string) (f
 	return release, nil
 }
 
+const orphanedCaptureFailure = "previous Pod capture resources reclaimed; interrupted artifact discarded"
+
 func (d *Driver) reconcileOrphanedCapture(state *SandboxState, directory string) error {
 	path := filepath.Join(directory, "rootfs-capture")
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
@@ -162,6 +164,6 @@ func (d *Driver) reconcileOrphanedCapture(state *SandboxState, directory string)
 	// Never let ordinary stale cleanup signal a PID that may have been reused.
 	state.PID, state.APIAddress = 0, ""
 	state.Phase = PhaseFailed
-	state.FailureMessage = "previous Pod capture resources reclaimed; interrupted artifact discarded"
+	state.FailureMessage = orphanedCaptureFailure
 	return saveState(directory, state)
 }

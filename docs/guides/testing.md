@@ -54,6 +54,12 @@ runtime-agent, and driver restore chain. These require root, `/dev/kvm`,
 [Firecracker runtime driver E2E](firecracker-runtime-e2e.md) and
 [Firecracker full-chain E2E](firecracker-chain-e2e.md) for setup and commands.
 
+For FSEP-0006, run the public Pause/Resume test on a prepared Firecracker cluster. Set `FSB_TEST_FIRECRACKER_OCI_TEMPLATE` to a Full OCI template running the [in-memory marker service](../../test/e2e/testdata/firecracker-marker/main.go) on port 18080. Build its static binary for the guest with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o fsep-http-fixture ./test/e2e/testdata/firecracker-marker` and start it before capturing the template. Each test writes a fresh value through the proxy after the Sandbox starts. The test waits for a durable Checkpoint and old runtime release before resuming, then reads the same marker through the proxy.
+
+The OCI Checkpoint-chain test accepts `FSB_TEST_OCI_FULL_ROOTFS_CAPTURE=1` on a dedicated node with a managed Firecracker release, the standard StateRoot, an attested OverlayBD daemon, and a Full fixture with guest control. It verifies that capture uses the restored instance’s writable attachment, then starts new sandboxes from both the published Full template and the RootfsOnly image. Set `FSB_TEST_OCI_RESTORE_INFRA=1` with the marker-service template to verify that both the Full-template guest and the Checkpoint-restored guest can read the Infra payload written for that attempt. The `TestFirecrackerRunningCommitRecoveryE2E` case uses the same Full fixture and a disposable `FSB_TEST_RUNNING_RECOVERY_DIR` to exercise real `SIGKILL` before and after the runtime commit.
+
+For cross-node orphan cleanup, point the cleanupjanitor suite at a prepared two-node kind cluster and set `FSB_TEST_JANITOR_SOURCE_NODE` and `FSB_TEST_JANITOR_REPLACEMENT_NODE`. The test checks containerd on both nodes after the same Sandbox is assigned to another Fastlet. To test inventory read failure and stale deletion against a live local containerd daemon, set `FSB_TEST_CONTAINERD_ROOTFS` to a disposable Linux rootfs containing `/bin/sleep` and run `go test -count=1 ./internal/runtime/containerd -run TestLiveInventoryHoldsBoundSlotWhenContainerdGetFails` as root.
+
 ## Suite coverage
 
 | Suite | Coverage |

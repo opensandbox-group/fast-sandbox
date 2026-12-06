@@ -12,50 +12,21 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"fast-sandbox/internal/ocistorage"
 	"fast-sandbox/internal/ocitemplate"
 )
 
-// OverlayBDBSConfig is overlaybd's device config (config.v1.json). The schema
-// matches accelerated-container-image pkg/types/types.go so the generated
-// files are consumable by the same overlaybd runtime (ADR-003). A config with
-// an empty upper describes a read-only device; a populated upper makes the
-// device writable.
-type OverlayBDBSConfig struct {
-	RepoBlobURL string                   `json:"repoBlobUrl"`
-	Lowers      []OverlayBDBSConfigLower `json:"lowers"`
-	Upper       OverlayBDBSConfigUpper   `json:"upper"`
-	ResultFile  string                   `json:"resultFile"`
-}
-
-// OverlayBDBSConfigLower is a lower layer entry. Remote layers are addressed
-// by digest+size and fetched from RepoBlobURL at runtime.
-type OverlayBDBSConfigLower struct {
-	Digest string `json:"digest,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-	File   string `json:"file,omitempty"`
-	Dir    string `json:"dir,omitempty"`
-}
-
-// OverlayBDBSConfigUpper is the writable top layer (index/data on the local
-// filesystem). Vsize is the virtual device size in GiB. When CreateIfMissing is
-// true, overlaybd-ublkd creates the empty LSMT RW upper layer in-process via
-// LSMT::create_file_rw (containerd/overlaybd#487) instead of spawning an
-// external overlaybd-create subprocess on the hot create path.
-type OverlayBDBSConfigUpper struct {
-	Index           string `json:"index,omitempty"`
-	Data            string `json:"data,omitempty"`
-	Vsize           int    `json:"vsize,omitempty"`
-	CreateIfMissing bool   `json:"createIfMissing,omitempty"`
-	RWType          string `json:"rwType,omitempty"`
-}
+type OverlayBDBSConfig = ocistorage.OverlayBDBSConfig
+type OverlayBDBSConfigLower = ocistorage.OverlayBDBSConfigLower
+type OverlayBDBSConfigUpper = ocistorage.OverlayBDBSConfigUpper
 
 // overlaybd upper filenames inside a sandbox's upper/ directory.
 const (
-	upperDirName   = "upper"
+	upperDirName   = ocistorage.UpperDirName
 	upperDataName  = "writable_data"
 	upperIndexName = "writable_index"
 
-	rootfsConfigName    = "rootfs.config.v1.json"
+	rootfsConfigName    = ocistorage.RootfsConfigName
 	snapfilesConfigName = "snapfiles.config.v1.json"
 	overlaybdResultName = "result"
 )

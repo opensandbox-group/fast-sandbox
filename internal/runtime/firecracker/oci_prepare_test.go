@@ -70,6 +70,15 @@ func preparedMetadata(t *testing.T) map[string]any {
 	return document
 }
 
+func readPreparedMetadataForTest(ociRoot, id string) (ociRestoreMetadata, error) {
+	layout := ociSandboxLayout(ociRoot, id)
+	state, err := layout.ReadState()
+	if err != nil {
+		return ociRestoreMetadata{}, err
+	}
+	return readPreparedOCIMetadata(layout, state)
+}
+
 func TestOCIMetadataComesOnlyFromMountedManifest(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "oci/sandboxes", "sandbox-1")
@@ -81,13 +90,13 @@ func TestOCIMetadataComesOnlyFromMountedManifest(t *testing.T) {
 	state, err := json.Marshal(map[string]any{"template_metadata": envelope})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), state, 0600))
-	_, err = readPreparedOCIMetadata(filepath.Join(root, "oci"), "sandbox-1")
+	_, err = readPreparedMetadataForTest(filepath.Join(root, "oci"), "sandbox-1")
 	require.ErrorIs(t, err, os.ErrNotExist, "registry metadata must not bypass a missing manifest.json")
 	raw, err := json.Marshal(preparedMetadata(t))
 	require.NoError(t, err)
 	manifest := filepath.Join(home, "mnt", snapshotManifestName)
 	require.NoError(t, os.WriteFile(manifest, raw, 0600))
-	metadata, err := readPreparedOCIMetadata(filepath.Join(root, "oci"), "sandbox-1")
+	metadata, err := readPreparedMetadataForTest(filepath.Join(root, "oci"), "sandbox-1")
 	require.NoError(t, err)
 	require.Equal(t, 2, metadata.Machine.VCPUCount)
 	require.Equal(t, int64(1024), metadata.Machine.MemoryMiB)
@@ -96,10 +105,10 @@ func TestOCIMetadataComesOnlyFromMountedManifest(t *testing.T) {
 	state, err = json.Marshal(map[string]any{"template_metadata": envelope})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), state, 0600))
-	_, err = readPreparedOCIMetadata(filepath.Join(root, "oci"), "sandbox-1")
+	_, err = readPreparedMetadataForTest(filepath.Join(root, "oci"), "sandbox-1")
 	require.ErrorContains(t, err, "checkpoint owner disagrees")
 	require.NoError(t, os.WriteFile(manifest, []byte(`{"machine":`), 0600))
-	_, err = readPreparedOCIMetadata(filepath.Join(root, "oci"), "sandbox-1")
+	_, err = readPreparedMetadataForTest(filepath.Join(root, "oci"), "sandbox-1")
 	require.Error(t, err)
 }
 
@@ -118,11 +127,11 @@ func TestPreparedOCIRootfsMetadataChecksum(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), state, 0600))
 	manifest := filepath.Join(home, "mnt", snapshotManifestName)
 	require.NoError(t, os.WriteFile(manifest, raw, 0600))
-	metadata, err := readPreparedOCIMetadata(root, "sandbox-1")
+	metadata, err := readPreparedMetadataForTest(root, "sandbox-1")
 	require.NoError(t, err)
 	require.True(t, metadata.IsRootfsOnly())
 	require.NoError(t, os.WriteFile(manifest, append(raw, '\n'), 0600))
-	_, err = readPreparedOCIMetadata(root, "sandbox-1")
+	_, err = readPreparedMetadataForTest(root, "sandbox-1")
 	require.ErrorContains(t, err, "disagrees with OCI metadata")
 }
 
@@ -252,10 +261,10 @@ esac
 			if mode == "existing-home" {
 				require.NoError(t, os.MkdirAll(home, 0750))
 			}
-			device, _, _, err := d.attachOCI(context.Background(), "sandbox-1", image)
+			state, err := d.attachOCI(context.Background(), "sandbox-1", image)
 			if mode == "success" {
 				require.NoError(t, err)
-				require.Equal(t, "/dev/ublkb42", device)
+				require.Equal(t, "/dev/ublkb42", state.Rootfs.Path)
 				require.DirExists(t, home)
 				require.NoFileExists(t, filepath.Join(root, "deleted"))
 			} else {
@@ -326,10 +335,13 @@ touch "$TEST_OCI_ROOT/recovered"
 	var state SandboxState
 	require.NoError(t, json.Unmarshal(raw, &state))
 	require.Equal(t, fixture.sandboxSpec, state.Config)
-	require.Equal(t, PhaseStarting, state.Phase)
+	require.Equal(t, PhasePreparing, state.Phase)
 	require.Zero(t, state.PID)
 	// Model process death immediately after prepare-only succeeded: only the
 	// ownership record exists; neither API address nor VMM PID was persisted.
+	directory, err := ensureSandboxDir(fixture.stateRoot, state.Config.Identity.SandboxUID)
+	require.NoError(t, err)
+	require.NoError(t, saveState(directory, &state))
 	home := filepath.Join(fixture.stateRoot, "oci/sandboxes/sandbox-1")
 	require.NoError(t, os.MkdirAll(home, 0750))
 	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), []byte(`{"rootfs_device":{"dev_id":42}}`), 0600))
@@ -350,7 +362,7 @@ func TestOCITokenOnlyCredentialsFailBeforeAttachment(t *testing.T) {
 	d := &Driver{config: firecrackerConfigForTest(t, root)}
 	image := "oci://r.example/templates/base:build"
 	installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", IdentityToken: "private-token"})
-	_, _, _, err := d.attachOCI(context.Background(), "sandbox-1", image)
+	_, err := d.attachOCI(context.Background(), "sandbox-1", image)
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.ErrorContains(t, err, "identitytoken-only credentials are not supported")
 	require.NoDirExists(t, filepath.Join(root, "oci/inputs"))
@@ -381,9 +393,9 @@ printf '{"rootfs_device":{"dev_path":"/dev/ublkb0"}}' > "$TEST_OCI_HOME/state.js
 `), 0755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			rootfs, _, _, err := d.attachOCI(context.Background(), "sandbox-1", "oci://bench-registry.ns.svc:5000/templates/py:v1")
+			state, err := d.attachOCI(context.Background(), "sandbox-1", "oci://bench-registry.ns.svc:5000/templates/py:v1")
 			require.NoError(t, err)
-			require.Equal(t, "/dev/ublkb0", rootfs)
+			require.Equal(t, "/dev/ublkb0", state.Rootfs.Path)
 			raw, err := os.ReadFile(argsOut)
 			require.NoError(t, err)
 			args := strings.Split(strings.TrimSpace(string(raw)), "\n")

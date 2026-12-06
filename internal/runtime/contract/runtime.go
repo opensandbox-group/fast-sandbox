@@ -15,7 +15,9 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
-type Metadata struct {
+// Sandbox reports runtime-owned facts alongside the existing readiness projection inputs.
+type Sandbox struct {
+	Observation RuntimeObservation
 	// RecoveryRequired keeps a live runtime unavailable without declaring it
 	// dead or allowing destructive cleanup. Reconciliation must clear the fence.
 	RecoveryRequired    bool
@@ -45,16 +47,7 @@ type Metadata struct {
 	ActionBindingStatuses  []fastletapi.ActionBindingStatus
 }
 
-type Driver interface {
-	Initialize(ctx context.Context, socketPath string) error
-	SetNamespace(ns string)
-	ProbeCapabilities(ctx context.Context) CapabilityReport
-	EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*Metadata, error)
-	InspectSandbox(ctx context.Context, sandboxID string) (*Metadata, error)
-	DeleteSandbox(ctx context.Context, sandboxID string) error
-	ListManagedSandboxes(ctx context.Context) ([]*Metadata, error)
-	Close() error
-}
+type Metadata = Sandbox
 
 type ArtifactCache interface {
 	ListImages(ctx context.Context) ([]string, error)

@@ -2,7 +2,6 @@ package firecracker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +10,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 const (
@@ -18,43 +19,19 @@ const (
 	preFlushFileChunkBytes  int64 = 32 << 20
 )
 
-type ociUpperPaths struct {
-	data  string
-	index string
-}
-
-// resolveOCIUpperPaths reads the sandbox's OverlayBD config and verifies that
-// both upper files stay strictly inside <ociRoot>/sandboxes/<sandboxID>/upper.
-func resolveOCIUpperPaths(ociRoot, sandboxID string) (ociUpperPaths, error) {
-	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
-	raw, err := os.ReadFile(filepath.Join(home, "rootfs.config.v1.json"))
-	if err != nil {
-		return ociUpperPaths{}, err
-	}
-	var config struct {
-		Upper struct {
-			Data  string `json:"data"`
-			Index string `json:"index"`
-		} `json:"upper"`
-	}
-	if err = json.Unmarshal(raw, &config); err != nil {
-		return ociUpperPaths{}, err
-	}
-	upperDir := filepath.Join(home, "upper")
-	for _, p := range []string{config.Upper.Data, config.Upper.Index} {
-		if err = validateOCIUpperPath(upperDir, p); err != nil {
-			return ociUpperPaths{}, err
-		}
-	}
-	return ociUpperPaths{data: config.Upper.Data, index: config.Upper.Index}, nil
-}
-
 // captureRootfsUpper connects the transaction to the actual block-device flush and existing upper capture function.
 // The lease must resolve and verify the device and path, rather than accepting them directly from requests, and remain valid until return.
 // Staging must be private to this operation. Only a nil return permits subsequent packing and publication.
 func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
 	tx.Flush = func() error { return flushCapturedBlock(device) }
-	tx.Cut = func(ctx context.Context) error { return captureOCIUpper(ctx, ociRoot, sandboxID, staging, policy) }
+	if tx.Disk.VM.Identity.SandboxUID != sandboxID {
+		return errCaptureIdentityMismatch
+	}
+	cutter := ociDiskCutter{root: ociRoot, disk: tx.Disk, policy: policy}
+	tx.Cut = func(ctx context.Context) error {
+		_, err := cutter.CutRootFS(ctx, tx.Disk, staging)
+		return err
+	}
 	return tx.run(ctx)
 }
 
@@ -122,11 +99,11 @@ func preFlushBlockDevice(ctx context.Context, device *os.File) error {
 }
 
 func preFlushOCIUpper(ctx context.Context, ociRoot, sandboxID string) error {
-	paths, err := resolveOCIUpperPaths(ociRoot, sandboxID)
+	upper, err := ociSandboxLayout(ociRoot, sandboxID).WritableUpper()
 	if err != nil {
 		return fmt.Errorf("resolve oci upper for pre-flush: %w", err)
 	}
-	for _, path := range []string{paths.data, paths.index} {
+	for _, path := range []string{upper.Data, upper.Index} {
 		if err := preFlushFilePath(ctx, path); err != nil {
 			return fmt.Errorf("pre-flush %s: %w", filepath.Base(path), err)
 		}
@@ -293,6 +270,41 @@ func captureNativeRootfs(ctx context.Context, tx rootfsCapture, source *os.File,
 		}
 		return source.Sync()
 	}
-	tx.Cut = func(context.Context) error { return cutNativeRootfs(source, staging) }
+	cutter := nativeDiskCutter{source: source, disk: tx.Disk}
+	tx.Cut = func(ctx context.Context) error {
+		_, err := cutter.CutRootFS(ctx, tx.Disk, staging)
+		return err
+	}
 	return tx.run(ctx)
 }
+
+// The capture lease already verified the instance, the device, and its
+// ownership. The cutters stay bound to that verified input until release.
+type ociDiskCutter struct {
+	root   string
+	disk   directvm.DiskRef
+	policy upperCopyPolicy
+}
+
+func (c ociDiskCutter) CutRootFS(ctx context.Context, disk directvm.DiskRef, staging string) (directvm.ArtifactRef, error) {
+	if disk != c.disk {
+		return directvm.ArtifactRef{}, errCaptureIdentityMismatch
+	}
+	err := captureOCIUpper(ctx, c.root, disk.VM.Identity.SandboxUID, staging, c.policy)
+	return directvm.ArtifactRef{Reference: staging}, err
+}
+
+type nativeDiskCutter struct {
+	source *os.File
+	disk   directvm.DiskRef
+}
+
+func (c nativeDiskCutter) CutRootFS(_ context.Context, disk directvm.DiskRef, staging string) (directvm.ArtifactRef, error) {
+	if disk != c.disk {
+		return directvm.ArtifactRef{}, errCaptureIdentityMismatch
+	}
+	return directvm.ArtifactRef{Reference: staging}, cutNativeRootfs(c.source, staging)
+}
+
+var _ directvm.RootfsCutter = ociDiskCutter{}
+var _ directvm.RootfsCutter = nativeDiskCutter{}

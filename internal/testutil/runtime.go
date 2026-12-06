@@ -9,7 +9,7 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
-var _ runtimecontract.Driver = (*FakeRuntime)(nil)
+var _ RuntimeFixture = (*FakeRuntime)(nil)
 
 // FakeRuntime provides deterministic hooks for Fastlet lifecycle tests. It is
 // intentionally kept behind the current Runtime interface and will evolve with

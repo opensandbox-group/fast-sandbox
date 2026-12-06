@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"fast-sandbox/internal/guestcontrol"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // rootfsCaptureBoundary must come from a verifier holding a lifecycle lease, never directly from an API request.
@@ -52,6 +53,7 @@ type rootfsCaptureGuest interface {
 // The context Cut receives carries only the stage span, never the request's
 // cancellation, so the protected window cannot observe a canceled request.
 type rootfsCapture struct {
+	Disk            directvm.DiskRef
 	Progress        captureProgress
 	Lease           rootfsCaptureLease
 	VM              rootfsCaptureVM

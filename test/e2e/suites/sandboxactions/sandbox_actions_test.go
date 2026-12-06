@@ -425,8 +425,8 @@ func restartPodContainerAndWait(t *testing.T, ctx context.Context, k8sClient ctr
 		t.Fatalf("container %s status not found", containerName)
 	}
 	command := exec.CommandContext(ctx, "kubectl", "--kubeconfig", testSuite.Config().KubeconfigFile(),
-		"exec", "-n", namespace, podName, "-c", containerName, "--", "kill", "1")
-	_, _ = command.CombinedOutput() // the connection commonly closes with PID 1
+		"exec", "-n", namespace, podName, "-c", containerName, "--", "/bin/sh", "-c", "kill -TERM 1")
+	output, signalErr := command.CombinedOutput()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -441,7 +441,7 @@ func restartPodContainerAndWait(t *testing.T, ctx context.Context, k8sClient ctr
 		}
 		select {
 		case <-waitCtx.Done():
-			t.Fatalf("wait for container %s restart: %v", containerName, waitCtx.Err())
+			t.Fatalf("wait for container %s restart in Pod %s: %v (signal: %v, output: %s)", containerName, podUID, waitCtx.Err(), signalErr, output)
 		case <-time.After(500 * time.Millisecond):
 		}
 	}

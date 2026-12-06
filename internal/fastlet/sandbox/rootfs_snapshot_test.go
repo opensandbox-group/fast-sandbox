@@ -12,7 +12,27 @@ import (
 
 	"fast-sandbox/internal/dataplane/fastletproxy"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+func TestRecoveryHoldClearsOnRunningObservationWithoutReconciler(t *testing.T) {
+	r := newSnapshotRuntime()
+	m := newSnapshotManager(t, r)
+	m.capabilities.LiveRecovery = nil
+	meta := m.sandboxes["uid-a"]
+	meta.Phase = sandboxStateInfraPending
+	meta.RecoveryRequired = true
+	observed := &SandboxMetadata{Config: meta.Config, Phase: "running", Observation: runtimecontract.RuntimeRunning, RecoveryRequired: true}
+	r.admissionRuntime.sandboxes["uid-a"] = observed
+	status := m.GetSandboxStatuses(t.Context())
+	require.Equal(t, fastletapi.RuntimeStateUnavailable, status[0].Runtime.State)
+	observed.RecoveryRequired = false
+	status = m.GetSandboxStatuses(t.Context())
+	require.NotEqual(t, fastletapi.RuntimeStateUnavailable, status[0].Runtime.State)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	require.False(t, meta.RecoveryRequired)
+}
 
 func TestRootfsSnapshotAdmissionAndModeFence(t *testing.T) {
 	for _, tc := range []struct {
@@ -163,9 +183,11 @@ func TestRootfsSnapshotFailureWithdrawsReadinessAndRetriesRecovery(t *testing.T)
 				return done && r.recoveryCalls == 1
 			}, time.Second, time.Millisecond)
 			require.Zero(t, r.deleteCalls)
-			require.ErrorIs(t, m.ReconcileProxyRoutes(t.Context()), ErrInfraUnavailable)
+			require.NoError(t, m.ReconcileProxyRoutes(t.Context()))
 			publisher.mu.Lock()
-			require.Empty(t, publisher.reconciled, "quarantined routes must not be permanently deleted during reconciliation")
+			require.Len(t, publisher.reconciled, 1)
+			require.Len(t, publisher.reconciled[0], 1)
+			require.True(t, publisher.reconciled[0][0].Suspended, "quarantine must preserve route ownership")
 			publisher.mu.Unlock()
 			_, err = m.CreateSnapshot(t.Context(), snapshotRequest("another"))
 			requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
@@ -262,15 +284,11 @@ func testRecoveryRestoresRealProxyRoute(t *testing.T, boot bool) {
 	m.refreshRuntimeRecovery(t.Context(), r.identity, false)
 	_, err = store.Lookup("uid-a")
 	require.ErrorIs(t, err, fastletproxy.ErrRouteDraining)
-	if boot {
-		require.NoError(t, m.ReconcileProxyRoutes(t.Context()))
-		m.refreshRuntimeRecovery(t.Context(), r.identity, false)
-		require.True(t, m.Ready())
-		_, err = store.Lookup("uid-a")
-		require.ErrorIs(t, err, fastletproxy.ErrRouteDraining)
-	} else {
-		require.ErrorIs(t, m.ReconcileProxyRoutes(t.Context()), ErrInfraUnavailable)
-	}
+	require.NoError(t, m.ReconcileProxyRoutes(t.Context()))
+	m.refreshRuntimeRecovery(t.Context(), r.identity, false)
+	require.True(t, m.Ready())
+	_, err = store.Lookup("uid-a")
+	require.ErrorIs(t, err, fastletproxy.ErrRouteDraining)
 	require.Len(t, store.Snapshot().Routes, 1, "temporary quarantine must retain route ownership")
 	r.recoveryMu.Lock()
 	r.required = false

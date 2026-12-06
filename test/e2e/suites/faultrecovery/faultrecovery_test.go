@@ -263,12 +263,14 @@ func TestControlledRecovery(t *testing.T) {
 			t.Log("Testing manual reset via ResetRevision...")
 			resetTime := metav1.Now()
 
-			resetSandbox := &apiv1alpha2.Sandbox{}
-			if err := k8sClient.Get(ctx, types.NamespacedName{Name: "sb-recovery", Namespace: namespace}, resetSandbox); err != nil {
-				t.Fatalf("get sandbox for reset: %v", err)
-			}
-			resetSandbox.Spec.ResetRevision = &resetTime
-			if err := k8sClient.Update(ctx, resetSandbox); err != nil {
+			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				resetSandbox := &apiv1alpha2.Sandbox{}
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: "sb-recovery", Namespace: namespace}, resetSandbox); err != nil {
+					return err
+				}
+				resetSandbox.Spec.ResetRevision = &resetTime
+				return k8sClient.Update(ctx, resetSandbox)
+			}); err != nil {
 				t.Fatalf("update sandbox with reset revision: %v", err)
 			}
 
@@ -281,7 +283,8 @@ func TestControlledRecovery(t *testing.T) {
 				}
 				// Check if accepted reset revision has the same second as spec reset revision
 				// Kubernetes truncates timestamps to seconds, so we compare at second precision
-				return resetTime.Time.Truncate(time.Second).Equal(sb.Status.Runtime.AcceptedResetRevision.Time.Truncate(time.Second))
+				return resetTime.Time.Truncate(time.Second).Equal(sb.Status.Runtime.AcceptedResetRevision.Time.Truncate(time.Second)) &&
+					sb.Status.Runtime.Generation > runningSandbox.Status.Runtime.Generation && sb.Status.Runtime.State == apiv1alpha2.RuntimeReady
 			})
 			if err != nil {
 				currentSandbox := &apiv1alpha2.Sandbox{}
@@ -309,21 +312,22 @@ func TestControlledRecovery(t *testing.T) {
 				t.Fatalf("update sandbox with AutoRecreate policy: %v", updateErr)
 			}
 
-			time.Sleep(2 * time.Second)
-
-			currentSandbox := &apiv1alpha2.Sandbox{}
-			if err := k8sClient.Get(ctx, types.NamespacedName{Name: "sb-recovery", Namespace: namespace}, currentSandbox); err != nil {
-				t.Fatalf("get sandbox: %v", err)
-			}
-			if currentSandbox.Status.Placement.FastletName == "" {
-				t.Fatal("sandbox lost its assignment before AutoRecreate test")
+			policyCtx, cancelPolicy := context.WithTimeout(ctx, 60*time.Second)
+			defer cancelPolicy()
+			key := types.NamespacedName{Name: "sb-recovery", Namespace: namespace}
+			currentSandbox, err := fixture.WaitForSandbox(policyCtx, key, func(sb *apiv1alpha2.Sandbox) bool {
+				return sb.Status.ObservedGeneration >= autoRecreateSandbox.Generation &&
+					sb.Status.Runtime.State == apiv1alpha2.RuntimeReady && sb.Status.Placement.FastletPodUID != ""
+			})
+			if err != nil {
+				t.Fatalf("wait for AutoRecreate policy on the ready reset instance: %v", err)
 			}
 			currentPod := currentSandbox.Status.Placement.FastletName
 
 			t.Logf("Deleting fastlet pod %s to trigger AutoRecreate...", currentPod)
 			fastletPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: currentPod, Namespace: namespace}}
 			if err := k8sClient.Delete(ctx, fastletPod); err != nil && !errors.IsNotFound(err) {
-				t.Logf("Warning: delete fastlet pod: %v", err)
+				t.Fatalf("delete fastlet pod: %v", err)
 			}
 
 			t.Log("Waiting for AutoRecreate to trigger...")
@@ -331,9 +335,16 @@ func TestControlledRecovery(t *testing.T) {
 			defer cancel()
 
 			_, err = fixture.WaitForSandbox(recreateWaitCtx, types.NamespacedName{Name: "sb-recovery", Namespace: namespace}, func(sb *apiv1alpha2.Sandbox) bool {
-				return sb.Status.Placement.FastletName != "" && sb.Status.Placement.FastletName != oldPod && sb.Status.Runtime.State == apiv1alpha2.RuntimeReady
+				return sb.Status.Placement.FastletPodUID != "" &&
+					sb.Status.Placement.FastletPodUID != currentSandbox.Status.Placement.FastletPodUID &&
+					sb.Status.Placement.Attempt > currentSandbox.Status.Placement.Attempt &&
+					sb.Status.Runtime.State == apiv1alpha2.RuntimeReady
 			})
 			if err != nil {
+				var last apiv1alpha2.Sandbox
+				if getErr := k8sClient.Get(ctx, key, &last); getErr == nil {
+					t.Logf("AutoRecreate ended in state=%s pod=%s attempt=%d conditions=%+v", last.Status.Runtime.State, last.Status.Placement.FastletPodUID, last.Status.Placement.Attempt, last.Status.Conditions)
+				}
 				t.Fatalf("wait for AutoRecreate to reschedule the Sandbox: %v", err)
 			}
 			t.Log("✓ AutoRecreate triggered, sandbox rescheduled to new pod")

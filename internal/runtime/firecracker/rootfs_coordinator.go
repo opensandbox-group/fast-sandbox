@@ -22,6 +22,7 @@ import (
 	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	"fast-sandbox/internal/ublkd"
 )
@@ -136,7 +137,7 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 		if err != nil {
 			return rootfsCaptureBoundary{}, err
 		}
-		expectedConfig := filepath.Join(l.driver.ociRoot(), "sandboxes", l.state.Config.Identity.SandboxUID, "rootfs.config.v1.json")
+		expectedConfig := ociSandboxLayout(l.driver.ociRoot(), l.state.Config.Identity.SandboxUID).RootfsConfig
 		matched := false
 		for _, dev := range devices {
 			actual, e := os.Stat(dev.Dev)
@@ -209,13 +210,14 @@ func resolveCaptureGuest(ctx context.Context, state *SandboxState, m artifacts.V
 	return guestcontrol.Client{SocketPath: socket, Port: m.GuestControl.Port, Timeout: 2 * time.Second}, nil
 }
 
-func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (result *runtimecontract.SnapshotResult, resultErr error) {
+func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (_ directvm.BootArtifact, resultErr error) {
+	d := c.driver
 	if err := validateRootfsSnapshotInput(input); err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	release, err := lockSandboxLifecycle(ctx, d.config.StateRoot, input.SandboxID)
 	if err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	defer func() {
 		if release != nil {
@@ -225,23 +227,23 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	dir := filepath.Join(d.config.StateRoot, sandboxStateDir, input.SandboxID)
 	state, err := loadState(dir)
 	if err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) || state.Phase != PhaseRunning || state.BootRecoveryError != "" {
-		return nil, errors.New("snapshot source identity or phase changed")
+		return directvm.BootArtifact{}, errors.New("snapshot source identity or phase changed")
 	}
 	raw, manifest, source, identity, client, guest, caps, err := d.qualifyAndInspectRootfsSource(ctx, state)
 	if err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	defer client.Close()
 	if err := recordRootfsBootMetadata(&manifest, state, caps.HelperVersion); err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	native := !strings.HasPrefix(source, "oci://")
 	device, plan, upperBytes, err := d.prepareRootfsCut(input, source, native)
 	if err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	defer device.Close()
 	captureCtx, finishCapture := startStage(ctx, "snapshot.capture")
@@ -256,16 +258,16 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	// heartbeats never mistake an active online pre-flush for a stalled capture
 	// requiring route quarantine.
 	if captureErr = preFlushRootfsSource(captureCtx, device, native, d.ociRoot(), input.SandboxID); captureErr != nil {
-		return nil, captureErr
+		return directvm.BootArtifact{}, captureErr
 	}
 	if captureErr = d.cleanupSnapshotStaging(ctx, plan.staging); captureErr != nil {
-		return nil, captureErr
+		return directvm.BootArtifact{}, captureErr
 	}
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
 	journal, err := prepareDeviceJournal(dir, &record, device, native)
 	if err != nil {
 		captureErr = err
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	// Retain the copy and journal if recovery fails; delete only after source recovery and before publication takes ownership.
 	publicationOwned := false
@@ -277,10 +279,13 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 		}
 	}()
 	if captureErr = prepareCaptureStaging(plan.staging, state.Config.Identity); captureErr != nil {
-		return nil, captureErr
+		return directvm.BootArtifact{}, captureErr
 	}
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
-	tx := rootfsCapture{Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second}
+	tx := rootfsCapture{
+		Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second,
+		Disk: directvm.DiskRef{VM: directvm.VMRef{Identity: state.Config.Identity, Directory: dir}},
+	}
 	if native {
 		captureErr = captureNativeRootfs(captureCtx, tx, device, plan.staging)
 	} else {
@@ -289,30 +294,27 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	finishCapture(captureErr)
 	finishCapture = nil
 	if captureErr != nil {
-		return nil, captureErr
+		return directvm.BootArtifact{}, captureErr
 	}
 	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
 	publication, err := d.prepareRootfsPublication(ctx, &plan, raw, manifest, native, state.Config.Limits)
 	if err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	journal.record.PublicationOwned = true
 	if err = journal.persist(); err != nil {
 		journal.record.PublicationOwned = false
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	publicationOwned = true
 	release()
 	release = nil
-	if native {
-		result, err = d.publishNativeRootfs(ctx, plan, input, upperBytes)
-	} else {
-		result, err = d.publishPreparedOCISnapshot(ctx, plan, upperBytes, publication, input.OnPublishing)
+	c.plan, c.oci, c.publication, c.rootfsOnly = plan, !native, publication, true
+	artifact := directvm.BootArtifact{StagingDir: plan.staging, SizeBytes: upperBytes}
+	if state.Config.Limits.CPU != "" || state.Config.Limits.Memory != "" {
+		artifact.ResourceLimits = &fastletapi.SandboxResourceVector{CPU: state.Config.Limits.CPU, Memory: state.Config.Limits.Memory}
 	}
-	if err == nil && result != nil && (state.Config.Limits.CPU != "" || state.Config.Limits.Memory != "") {
-		result.ResourceLimits = &fastletapi.SandboxResourceVector{CPU: state.Config.Limits.CPU, Memory: state.Config.Limits.Memory}
-	}
-	return result, err
+	return artifact, nil
 }
 
 // ReconcileSandbox retries source recovery without accepting or publishing an
@@ -334,10 +336,16 @@ func (d *Driver) ReconcileSandbox(ctx context.Context, identity fastletapi.Sandb
 	if err != nil || dead {
 		return err
 	}
-	if err := d.recoverRootfsCapture(ctx, state); err != nil || state.BootRecoveryError == "" {
+	if err := d.recoverRootfsCapture(ctx, state); err != nil {
 		return err
 	}
 	directory := filepath.Join(d.config.StateRoot, sandboxStateDir, identity.SandboxUID)
+	if state.BootRecoveryError == "" {
+		if state.ResumePending && !d.recordedVMMExited(state) {
+			return d.recoverVMRunState(ctx, directory, state)
+		}
+		return nil
+	}
 	d.mu.RLock()
 	cgroups := d.runtimeCgroups
 	d.mu.RUnlock()
@@ -583,6 +591,7 @@ func writeRootfsCapturedManifest(staging string, raw []byte, manifest artifacts.
 	manifest.Platform.SnapshotMode = "rootfsOnly"
 	manifest.Platform.Checkpoint = nil
 	manifest.Platform.StateFiles = nil
+	manifest.MemorySnapshot = nil
 	manifest.Files = nil
 	// A native cut owns an entire disk file; OCI cuts own upper metadata instead.
 	hashCache := map[string]string{}
@@ -867,7 +876,7 @@ func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source s
 		if _, err = checkpointDestinationForSource(source, input.SnapshotID); err != nil {
 			return nil, dumpPlan{}, 0, err
 		}
-		upperBytes, err = allocatedUpperBytes(filepath.Join(d.ociRoot(), "sandboxes", input.SandboxID, "upper"))
+		upperBytes, err = allocatedUpperBytes(ociSandboxLayout(d.ociRoot(), input.SandboxID).UpperDir)
 		if err != nil {
 			return nil, dumpPlan{}, 0, err
 		}

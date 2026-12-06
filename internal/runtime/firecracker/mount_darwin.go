@@ -11,7 +11,5 @@ func bindMount(_, _ string) error {
 	return errors.New("bind mounts are not supported on this platform")
 }
 
-// unmountPath mirrors bindMount's platform stub.
-func unmountPath(_ string) error {
-	return errors.New("bind mounts are not supported on this platform")
-}
+// A Darwin test jail has no bind mounts.
+func unmountPath(_ string) error { return nil }

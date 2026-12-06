@@ -92,7 +92,7 @@ func TestPrepareOCISnapshotKeepsNativeFlowIndependentOfRegistry(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidConfig)
 }
 
-func TestPublishOCISnapshotCleansStagingWhenPreparationFails(t *testing.T) {
+func TestPrepareOCISnapshotPublicationCleansStagingOnFailure(t *testing.T) {
 	root := t.TempDir()
 	d := &Driver{config: firecrackerConfigForTest(t, root)}
 	stateDir := filepath.Join(root, sandboxStateDir, "source")
@@ -107,7 +107,7 @@ func TestPublishOCISnapshotCleansStagingWhenPreparationFails(t *testing.T) {
 	require.NoError(t, os.Mkdir(staging, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(staging, "memory.snap"), []byte("partial snapshot"), 0o600))
 	require.NoError(t, os.Mkdir(filepath.Join(staging, ".pack-owner.json"), 0o700))
-	_, err := d.publishOCISnapshot(t.Context(), dumpPlan{sandboxDir: stateDir, staging: staging, snapshotID: "snapshot"}, 1, fastletapi.SnapshotKindTemplate, nil)
+	_, err := d.prepareOCISnapshotPublication(t.Context(), dumpPlan{sandboxDir: stateDir, staging: staging, snapshotID: "snapshot"})
 	require.ErrorContains(t, err, ".pack-owner.json")
 	_, statErr := os.Stat(staging)
 	require.ErrorIs(t, statErr, os.ErrNotExist)

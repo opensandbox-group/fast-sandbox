@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ type snapshotRuntime struct {
 	mu                    sync.Mutex
 	createCalls           int
 	lastInput             *RuntimeSnapshotInput
+	check                 func(context.Context) error
 	createErr             error
 	block                 chan struct{}
 	blockBeforePublishing bool
@@ -27,6 +29,13 @@ type snapshotRuntime struct {
 
 func newSnapshotRuntime() *snapshotRuntime {
 	return &snapshotRuntime{admissionRuntime: newAdmissionRuntime()}
+}
+
+func (r *snapshotRuntime) CheckSnapshot(ctx context.Context, _ *RuntimeSnapshotInput) error {
+	if r.check != nil {
+		return r.check(ctx)
+	}
+	return nil
 }
 
 func (r *snapshotRuntime) CreateSnapshot(_ context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
@@ -220,6 +229,95 @@ func TestCreateSnapshotRedeliveryIsDeduplicated(t *testing.T) {
 	runtime.mu.Lock()
 	require.Equal(t, 1, runtime.createCalls)
 	runtime.mu.Unlock()
+}
+
+func TestCreateSnapshotRechecksAdmissionAfterRuntimeProbe(t *testing.T) {
+	for _, race := range []struct {
+		name string
+		want fastletapi.FastletErrorCode
+	}{
+		{name: "drain", want: fastletapi.ErrorDraining},
+		{name: "new assignment", want: fastletapi.ErrorStaleGeneration},
+		{name: "same request"},
+		{name: "competing request", want: fastletapi.ErrorSnapshotInProgress},
+	} {
+		t.Run(race.name, func(t *testing.T) {
+			runtime := newSnapshotRuntime()
+			runtime.block = make(chan struct{})
+			defer close(runtime.block)
+			probeStarted := make(chan struct{})
+			releaseProbe := make(chan struct{})
+			var firstProbeStarted atomic.Bool
+			runtime.check = func(ctx context.Context) error {
+				if !firstProbeStarted.CompareAndSwap(false, true) {
+					return nil
+				}
+				close(probeStarted)
+				select {
+				case <-releaseProbe:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			manager := newSnapshotManager(t, runtime)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+
+			type outcome struct {
+				response *fastletapi.CreateSnapshotResponse
+				err      error
+			}
+			slow := make(chan outcome, 1)
+			go func() {
+				response, err := manager.CreateSnapshot(ctx, snapshotRequest("snap-a"))
+				slow <- outcome{response: response, err: err}
+			}()
+			select {
+			case <-probeStarted:
+			case <-ctx.Done():
+				t.Fatal("snapshot probe did not start")
+			}
+
+			var admitted *fastletapi.CreateSnapshotResponse
+			switch race.name {
+			case "drain":
+				_, err := manager.SetDraining(&fastletapi.SetDrainingRequest{Draining: true})
+				require.NoError(t, err)
+			case "new assignment":
+				manager.mu.Lock()
+				manager.sandboxes["uid-a"].Config.Identity.AssignmentAttempt++
+				manager.mu.Unlock()
+			case "same request", "competing request":
+				uid := "snap-a"
+				if race.name == "competing request" {
+					uid = "snap-b"
+				}
+				var err error
+				admitted, err = manager.CreateSnapshot(ctx, snapshotRequest(uid))
+				require.NoError(t, err)
+				require.Equal(t, fastletapi.CreateDispositionCreated, admitted.Disposition)
+			}
+			require.NoError(t, ctx.Err(), "admission waited for the blocked VMM probe")
+			close(releaseProbe)
+
+			select {
+			case got := <-slow:
+				if race.want == "" {
+					require.NoError(t, got.err)
+					require.Equal(t, fastletapi.CreateDispositionExisting, got.response.Disposition)
+					require.Equal(t, admitted.Snapshot.SnapshotID, got.response.Snapshot.SnapshotID)
+				} else {
+					var failure *fastletapi.FastletError
+					require.ErrorAs(t, got.err, &failure)
+					require.Equal(t, race.want, failure.Code)
+					require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, got.response.Disposition)
+				}
+			case <-ctx.Done():
+				t.Fatal("snapshot request did not finish after the probe was released")
+			}
+		})
+	}
 }
 
 func TestCreateSnapshotRejectsConcurrentSnapshotForSameSandbox(t *testing.T) {

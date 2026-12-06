@@ -459,7 +459,7 @@ sudo "$FSB_VM" \
 
 Do not reuse a `sandbox_id` that still exists locally.
 
-Snapfiles devices and mounts are shared by default for identical resolved layers and credential scope within the same `--state-dir` and mount namespace. Writable rootfs devices and uppers remain private. Each Sandbox keeps a durable snapfiles lease until deletion.
+Snapfiles devices and mounts are shared by default for identical resolved layers and credential scope within the same `--state-dir` and mount namespace. Writable rootfs devices and uppers remain private. Each Sandbox keeps a durable snapfiles lease until deletion. If a device attach result was never recorded, deletion waits for the prior request to finish before inspecting and releasing devices. A failed wait preserves the local backing files for retry.
 
 If a cached snapfiles device disappears, for example after an `overlaybd-ublkd` restart, the next create rebuilds it from the template. An idle entry is safely unmounted and cleaned up before reuse. If other Sandboxes still hold leases, fsb-vm retires that entry and attaches a fresh generation with its own config and mount path. Existing leases, aliases, mounts, and backing files remain owned by the retired generation until their Sandboxes are deleted; new creates share the replacement. This restores new-create availability but does not recover the existing VMs or their lost devices. Unreadable lease state still prevents recovery and cleanup. Do not manually remove shared cache directories.
 

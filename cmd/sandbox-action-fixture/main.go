@@ -9,8 +9,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	actionapi "fast-sandbox/internal/protocol/action"
@@ -31,6 +33,8 @@ type bindingState struct {
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	instanceID, err := idgen.GenerateRequestID()
 	if err != nil {
 		log.Fatal(err)
@@ -57,7 +61,7 @@ func main() {
 			}
 		}()
 	}
-	select {}
+	<-ctx.Done()
 }
 
 func (f *fixture) status(writer http.ResponseWriter, request *http.Request) {

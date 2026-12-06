@@ -25,6 +25,7 @@ import (
 	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/testutil"
 )
 
 type serverRuntime struct {
@@ -89,9 +90,9 @@ func (r *serverRuntime) PullImage(_ context.Context, image string) error {
 	return nil
 }
 
-func newServerManager(t *testing.T, driver runtimecontract.Driver, recoverOnStart bool) *fastletsandbox.SandboxManager {
+func newServerManager(t *testing.T, driver testutil.RuntimeFixture, recoverOnStart bool) *fastletsandbox.SandboxManager {
 	t.Helper()
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(driver, fastletsandbox.SandboxManagerConfig{
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(testutil.BackendForFixture(driver), driver, fastletsandbox.SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RecoverOnStart: recoverOnStart,
 	})
 	require.NoError(t, err)

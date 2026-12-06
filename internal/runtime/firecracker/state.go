@@ -33,9 +33,10 @@ const processLogName = "firecracker.log"
 type VMPhase string
 
 const (
-	PhaseStarting VMPhase = "Starting"
-	PhaseRunning  VMPhase = vmRunning
-	PhaseStopped  VMPhase = "Stopped"
+	PhasePreparing VMPhase = "Preparing"
+	PhaseStarting  VMPhase = "Starting"
+	PhaseRunning   VMPhase = vmRunning
+	PhaseStopped   VMPhase = "Stopped"
 	// PhaseFailed is a durable terminal observation. Physical resources may
 	// already be reclaimed, but the identity remains until Controller ACK.
 	PhaseFailed VMPhase = "runtime-failed"
@@ -45,6 +46,7 @@ const (
 // runtime configuration separate from Driver-produced allocation state so
 // restart recovery preserves both authority boundaries.
 type SandboxState struct {
+	ResumePending     bool                                `json:"resumePending,omitempty"`
 	BootRecoveryError string                              `json:"bootRecoveryError,omitempty"`
 	BootMachine       *artifacts.VMMachine                `json:"bootMachine,omitempty"`
 	VMM               *firecrackervmm.Selection           `json:"vmm,omitempty"`
@@ -95,18 +97,6 @@ func sandboxDir(stateRoot, sandboxID string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(stateRoot, sandboxStateDir, sandboxID), nil
-}
-
-// ensureSandboxDir creates the per-Sandbox state directory.
-func ensureSandboxDir(stateRoot, sandboxID string) (string, error) {
-	directory, err := sandboxDir(stateRoot, sandboxID)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(directory, 0o750); err != nil {
-		return "", err
-	}
-	return directory, nil
 }
 
 // metaPath returns the meta file path for a Sandbox state directory.

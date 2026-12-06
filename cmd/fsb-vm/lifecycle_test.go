@@ -275,12 +275,20 @@ func TestClaimSandboxIsAtomic(t *testing.T) {
 type fakeReleaser struct {
 	devices []ublkdDevice
 	listErr error
+	fence   func(string) error
 	delErr  map[int]error
 	deleted []int
 }
 
 func (f *fakeReleaser) List(context.Context) ([]ublkdDevice, error) {
 	return f.devices, f.listErr
+}
+
+func (f *fakeReleaser) FenceAdd(_ context.Context, config string) error {
+	if f.fence == nil {
+		return nil
+	}
+	return f.fence(config)
 }
 
 func (f *fakeReleaser) Release(_ context.Context, devID int) error {
@@ -362,32 +370,64 @@ func TestReleaseSandboxReclaimsByConfig(t *testing.T) {
 	}
 }
 
-func TestReleaseSandboxKeepsUnknownAddStateWhenListIsEmpty(t *testing.T) {
+func TestReleaseSandboxFencesPendingAttachmentAfterRestart(t *testing.T) {
 	layout, state := newReleaseFixture(t)
-	state.Rootfs.addOutcomeUnknown = true
-	releaser := &fakeReleaser{devices: []ublkdDevice{{DevID: 5, Config: layout.snapfilesConfig}}}
+	state.Rootfs.DevPath = ""
+	state.Snapfiles.DevPath = "/dev/ublkb5"
+	require.NoError(t, writeState(layout.home, state))
 
-	err := releaseSandbox(context.Background(), releaser, layout, state)
-	if err == nil || !strings.Contains(err.Error(), "may still be in flight") {
-		t.Fatalf("releaseSandbox = %v, want in-flight Add error", err)
+	persisted, err := readState(layout.home)
+	require.NoError(t, err)
+	releaser := &fakeReleaser{
+		fence: func(config string) error {
+			require.Equal(t, layout.rootfsConfig, config)
+			return context.DeadlineExceeded
+		},
 	}
-	if state.Rootfs == nil || state.Snapfiles != nil {
-		t.Fatalf("only the unknown rootfs Add must remain: %+v", state)
+	err = releaseSandbox(t.Context(), releaser, layout, &persisted)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, releaser.deleted)
+	retained, err := readState(layout.home)
+	require.NoError(t, err)
+	require.NotNil(t, retained.Rootfs)
+	require.NotNil(t, retained.Snapfiles)
+
+	// ublkd can finish the earlier Acquire while delete is waiting on the fence.
+	fenced := false
+	releaser.fence = func(config string) error {
+		require.Equal(t, layout.rootfsConfig, config)
+		fenced = true
+		releaser.devices = []ublkdDevice{
+			{DevID: 4, Config: config},
+			{DevID: 5, Config: layout.snapfilesConfig},
+			{DevID: 9, Config: "/other/rootfs.config.v1.json"},
+		}
+		return nil
 	}
-	persisted, readErr := readState(layout.home)
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	if persisted.Rootfs == nil || persisted.Rootfs.addOutcomeUnknown {
-		t.Fatalf("persisted rootfs = %+v, want retryable record without process-local marker", persisted.Rootfs)
-	}
-	// A later explicit delete has no in-process Add to wait for and may accept
-	// the empty listing as confirmation that there is no device to release.
-	if err := releaseSandbox(context.Background(), &fakeReleaser{}, layout, &persisted); err != nil {
-		t.Fatalf("explicit delete retry: %v", err)
-	}
-	if persisted.Rootfs != nil {
-		t.Fatalf("retry kept rootfs record: %+v", persisted.Rootfs)
+	require.NoError(t, releaseSandbox(t.Context(), releaser, layout, &retained))
+	require.True(t, fenced)
+	require.Equal(t, []int{4, 5}, releaser.deleted)
+	require.Nil(t, retained.Rootfs)
+	require.Nil(t, retained.Snapfiles)
+}
+
+func TestDeletePreservesUnverifiedAttachmentState(t *testing.T) {
+	for _, invalid := range []struct {
+		name   string
+		record string
+		expect string
+	}{
+		{"unreadable", "{broken", "read ownership"},
+		{"wrong-owner", `{"format_version":2,"sandbox_id":"other"}`, "does not match"},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			layout, _ := newReleaseFixture(t)
+			require.NoError(t, os.WriteFile(statePath(layout.home), []byte(invalid.record), 0600))
+			require.ErrorContains(t, runDelete(t.Context(), "sb"), invalid.expect)
+			preserved, err := os.ReadFile(statePath(layout.home))
+			require.NoError(t, err)
+			require.Equal(t, invalid.record, string(preserved))
+		})
 	}
 }
 

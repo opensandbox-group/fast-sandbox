@@ -2,12 +2,21 @@ package factory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/runtime/containerd"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	firecrackerdriver "fast-sandbox/internal/runtime/firecracker"
 )
+
+// OpenedRuntime is the startup-only handle used to bind node-local dependencies.
+type OpenedRuntime interface {
+	runtimecontract.NodeProbe
+	Backend() runtimecontract.Backend
+	Close() error
+}
 
 type Factory struct {
 	catalog *runtimecatalog.Catalog
@@ -24,26 +33,23 @@ func New(catalog *runtimecatalog.Catalog, prober CapabilityProber) *Factory {
 	return &Factory{catalog: catalog, prober: prober}
 }
 
-// CreateProfile constructs a driver from the immutable runtime plan delivered
+// OpenProfile constructs a driver from the immutable runtime plan delivered
 // to Fastlet. It deliberately does not resolve the built-in catalog again.
-func (f *Factory) CreateProfile(ctx context.Context, profile runtimecatalog.RuntimeProfile, socketPath string) (RuntimeDriver, CapabilityReport, error) {
-	report := f.prober.Probe(ctx, profile, socketPath)
+func (f *Factory) OpenProfile(ctx context.Context, profile runtimecatalog.RuntimeProfile, options OpenOptions) (OpenedRuntime, CapabilityReport, error) {
+	report := f.prober.Probe(ctx, profile, options.ContainerdSocket)
 	if report.State == runtimecatalog.CapabilityUnsupported || report.State == runtimecatalog.CapabilityDegraded {
 		return nil, report, fmt.Errorf("%w: %s: %s", ErrRuntimeCapabilityUnavailable, report.Reason, report.Message)
 	}
 
-	driver, err := buildDriver(profile)
+	driver, err := openBackend(ctx, profile, options)
 	if err != nil {
-		report.State = runtimecatalog.CapabilityUnsupported
-		report.Reason = "RuntimeDriverUnsupported"
-		report.Message = err.Error()
-		return nil, report, err
-	}
-	if err := driver.Initialize(ctx, socketPath); err != nil {
 		report.State = runtimecatalog.CapabilityDegraded
 		report.Reason = "RuntimeDriverInitializeFailed"
-		report.Message = err.Error()
-		_ = driver.Close()
+		if errors.Is(err, ErrUnsupportedRuntime) {
+			report.State = runtimecatalog.CapabilityUnsupported
+			report.Reason = "RuntimeDriverUnsupported"
+			return nil, report, err
+		}
 		return nil, report, fmt.Errorf("%w: %w", ErrRuntimeCapabilityUnavailable, err)
 	}
 	report = driver.ProbeCapabilities(ctx)
@@ -54,12 +60,17 @@ func (f *Factory) CreateProfile(ctx context.Context, profile runtimecatalog.Runt
 	return driver, report, nil
 }
 
-func buildDriver(profile runtimecatalog.RuntimeProfile) (RuntimeDriver, error) {
+type OpenOptions struct {
+	Namespace        string
+	ContainerdSocket string
+}
+
+func openBackend(ctx context.Context, profile runtimecatalog.RuntimeProfile, options OpenOptions) (OpenedRuntime, error) {
 	switch profile.Driver {
 	case runtimecatalog.DriverKindContainerd:
-		return containerd.New(profile)
+		return containerd.Open(ctx, profile, options.Namespace, options.ContainerdSocket)
 	case runtimecatalog.DriverKindFirecracker:
-		return firecrackerdriver.New(profile)
+		return firecrackerdriver.Open(ctx, profile, options.Namespace)
 	default:
 		return nil, fmt.Errorf("%w: driver kind %q", ErrUnsupportedRuntime, profile.Driver)
 	}

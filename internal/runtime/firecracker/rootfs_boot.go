@@ -46,7 +46,7 @@ func (d *Driver) finishVerifiedRootfsAdoption(ctx context.Context, directory str
 	spec, id := state.Config.Desired, state.Config.Identity
 	bundle := filepath.Dir(cachedManifestPath(d.config.StateRoot, spec.Image))
 	if strings.HasPrefix(spec.Image, ocitemplate.Prefix) {
-		bundle = filepath.Join(d.ociRoot(), "sandboxes", id.SandboxUID, "mnt")
+		bundle = ociSandboxLayout(d.ociRoot(), id.SandboxUID).BundleDir
 	}
 	d.importTemplateCarry(ctx, spec, spec.Image, bundle, id.SandboxUID)
 	state.Phase = PhaseRunning
@@ -150,7 +150,7 @@ func (d *Driver) rootfsKernel(m artifacts.VMManifest) (string, error) {
 	}
 	return path, nil
 }
-func (d *Driver) prepareRootfsBootInstance(id, directory, rootfs, kernel, driveName string) (devicePath, jailPath, socketPath string, resultErr error) {
+func (d *Driver) prepareRootfsBootInstance(id, directory, rootfs, kernel, driveName string) (devicePath, jailPath, socketPath string, err error) {
 	if d.config.JailerPath == "" {
 		if driveName == rootfsImageName {
 			// Native boot already owns directory/rootfs.img. Keep the same
@@ -163,12 +163,6 @@ func (d *Driver) prepareRootfsBootInstance(id, directory, rootfs, kernel, driveN
 	if err := os.MkdirAll(root, 0750); err != nil {
 		return "", "", "", err
 	}
-	// Boot has not started; roll back existing mounts if any bind step fails.
-	defer func() {
-		if resultErr != nil {
-			d.removeJailRoot(id)
-		}
-	}()
 	for _, entry := range []struct{ source, target string }{{rootfs, driveName}, {kernel, "rootfs-kernel"}} {
 		target := filepath.Join(root, entry.target)
 		f, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, 0640)

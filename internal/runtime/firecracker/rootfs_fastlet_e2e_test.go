@@ -100,7 +100,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 			t.Errorf("keep backing files %s: cleanup failed: %v: %s", root, e, output)
 		}
 	}()
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(driver, fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: pod, RuntimeName: apiv1alpha2.RuntimeFirecracker})
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(driver.Backend(), driver, fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: pod, RuntimeName: apiv1alpha2.RuntimeFirecracker})
 	require.NoError(t, err)
 
 	bundle := filepath.Join(root, "seed")

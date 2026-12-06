@@ -159,7 +159,8 @@ func TestRecoverPackKeepsUncertainAddBackingFiles(t *testing.T) {
 			require.NoError(t, os.MkdirAll(work, 0750))
 			marker := filepath.Join(bundle, packActiveMarker)
 			require.NoError(t, writePackResources(marker, work, phase))
-			err := recoverPack(context.Background(), bundle, &fakeReleaser{}, func(string) error { return nil })
+			devices := struct{ deviceReleaser }{&fakeReleaser{}}
+			err := recoverPack(context.Background(), bundle, devices, func(string) error { return nil })
 			if phase == "adding" {
 				require.ErrorContains(t, err, "may still be in flight")
 				require.DirExists(t, work)

@@ -59,7 +59,7 @@ func TestTerminalFailureCleanupRetryDoesNotSignalPersistedPID(t *testing.T) {
 			state, err := loadState(directory)
 			require.NoError(t, err)
 			require.Equal(t, PhaseFailed, state.Phase)
-			require.Equal(t, 777, state.PID, "cleanup has not reached its final durable update")
+			require.Zero(t, state.PID, "exit proof must survive interrupted cleanup")
 
 			retry := func() error {
 				if operation == "controller-delete" {
@@ -74,7 +74,7 @@ func TestTerminalFailureCleanupRetryDoesNotSignalPersistedPID(t *testing.T) {
 			state, err = loadState(directory)
 			require.NoError(t, err)
 			require.Equal(t, identity, state.Config.Identity)
-			require.Equal(t, 777, state.PID)
+			require.Zero(t, state.PID)
 
 			require.NoError(t, os.Remove(events))
 			require.NoError(t, retry())

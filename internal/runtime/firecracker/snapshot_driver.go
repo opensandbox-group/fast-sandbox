@@ -32,6 +32,7 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
@@ -133,28 +134,50 @@ func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.Snap
 			RouteGeneration: input.Identity.RouteGeneration,
 		})
 	}
-	if mode == fastletapi.SnapshotModeRootfsOnly {
-		return d.createRootfsSnapshot(ctx, input)
-	}
-	return d.createFullSnapshot(ctx, input)
+	operation := &snapshotCapture{driver: d}
+	return directvm.Capture(ctx, operation, operation, input)
 }
 
-func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+type snapshotCapture struct {
+	driver      *Driver
+	plan        dumpPlan
+	publication ociPublication
+	oci         bool
+	rootfsOnly  bool
+}
+
+func (c *snapshotCapture) Capture(ctx context.Context, input *runtimecontract.SnapshotInput) (directvm.BootArtifact, error) {
+	if fastletapi.NormalizeSnapshotMode(input.Mode) == fastletapi.SnapshotModeRootfsOnly {
+		return c.captureRootfsSnapshot(ctx, input)
+	}
+	return c.captureFullSnapshot(ctx, input)
+}
+
+func (c *snapshotCapture) PublishTemplate(ctx context.Context, input *runtimecontract.SnapshotInput, artifact directvm.BootArtifact) (*runtimecontract.SnapshotResult, error) {
+	if c.oci {
+		return c.driver.publishPreparedOCISnapshot(ctx, c.plan, artifact.SizeBytes, c.publication, input.OnPublishing)
+	}
+	if c.rootfsOnly {
+		return c.driver.publishNativeRootfs(ctx, c.plan, input, artifact.SizeBytes)
+	}
+	return c.driver.publishNativeFullSnapshot(ctx, c.plan, input, artifact.SizeBytes, fastletapi.SnapshotKindTemplate)
+}
+
+func (c *snapshotCapture) PublishCheckpoint(ctx context.Context, input *runtimecontract.SnapshotInput, artifact directvm.BootArtifact) (*runtimecontract.SnapshotResult, error) {
+	if c.oci {
+		return c.driver.publishPreparedOCISnapshot(ctx, c.plan, artifact.SizeBytes, c.publication, input.OnPublishing)
+	}
+	return c.driver.publishNativeFullSnapshot(ctx, c.plan, input, artifact.SizeBytes, fastletapi.SnapshotKindCheckpoint)
+}
+
+func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (directvm.BootArtifact, error) {
+	d := c.driver
 	kind := input.Kind
 	if kind == "" {
 		kind = fastletapi.SnapshotKindTemplate
 	}
-	switch kind {
-	case fastletapi.SnapshotKindTemplate:
-	case fastletapi.SnapshotKindCheckpoint:
-		if input.TemplateName != "" {
-			return nil, fmt.Errorf("%w: checkpoint snapshots publish no template index; templateName must be empty", ErrInvalidConfig)
-		}
-	default:
-		return nil, fmt.Errorf("%w: unknown snapshot kind %q", ErrInvalidConfig, kind)
-	}
 	if err := validateSandboxID(input.SnapshotID); err != nil {
-		return nil, fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
+		return directvm.BootArtifact{}, fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
 	}
 	d.mu.RLock()
 	plan := dumpPlan{
@@ -171,20 +194,20 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	plan.sandboxDir = filepath.Join(plan.stateRoot, sandboxStateDir, plan.sandboxID)
 	ociSnapshot, err := prepareOCISnapshot(plan)
 	if err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 	if !ociSnapshot && kind == fastletapi.SnapshotKindTemplate && input.TemplateName == "" {
-		return nil, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
+		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
 	plan.staging = snapshotStagingPath(plan.stateRoot, d.podUID, plan.snapshotID, ociSnapshot)
 	if err := d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
-		return nil, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
+		return directvm.BootArtifact{}, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
 	}
 
 	// Capacity gate BEFORE any pause: a dump that cannot land wastes the
 	// business interruption. Reclaim unused image and checkpoint caches first.
 	if err := d.ensureDumpCapacity(ctx, plan); err != nil {
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
 
 	dumpCtx, finishDump := startStage(ctx, "snapshot.dump")
@@ -192,11 +215,11 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	finishDump(dumpErr)
 	if dumpErr != nil {
 		_ = os.RemoveAll(plan.staging)
-		return nil, dumpErr
+		return directvm.BootArtifact{}, dumpErr
 	}
 	if capErr := d.ensurePostDumpPackCapacity(ctx, plan, ociSnapshot); capErr != nil {
 		_ = os.RemoveAll(plan.staging)
-		return nil, capErr
+		return directvm.BootArtifact{}, capErr
 	}
 
 	// Both snapshot kinds carry the egress-owned state files (vault,
@@ -227,7 +250,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	finishStateExport(stateExportErr)
 	if stateExportErr != nil {
 		_ = os.RemoveAll(plan.staging)
-		return nil, stateExportErr
+		return directvm.BootArtifact{}, stateExportErr
 	}
 
 	_, finishAssemble := startStage(ctx, "snapshot.manifest_assemble")
@@ -235,12 +258,20 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	finishAssemble(err)
 	if err != nil {
 		_ = os.RemoveAll(plan.staging)
-		return nil, err
+		return directvm.BootArtifact{}, err
 	}
-
 	if ociSnapshot {
-		return d.publishOCISnapshot(ctx, plan, sizeBytes, kind, input.OnPublishing)
+		publication, err := d.prepareOCISnapshotPublication(ctx, plan)
+		if err != nil {
+			return directvm.BootArtifact{}, err
+		}
+		c.publication = publication
 	}
+	c.oci, c.plan = ociSnapshot, plan
+	return directvm.BootArtifact{StagingDir: plan.staging, SizeBytes: sizeBytes}, nil
+}
+
+func (d *Driver) publishNativeFullSnapshot(ctx context.Context, plan dumpPlan, input *runtimecontract.SnapshotInput, sizeBytes int64, kind fastletapi.SnapshotKind) (*runtimecontract.SnapshotResult, error) {
 	client, err := d.agentClientOrNil()
 	if err != nil {
 		_ = os.RemoveAll(plan.staging)
@@ -657,7 +688,7 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
 		// Frozen upper extents, snapfiles and compressed output are staged;
 		// remote parent data is never materialized in local scratch space.
-		home := filepath.Join(d.ociRoot(), "sandboxes", plan.sandboxID, "upper")
+		home := ociSandboxLayout(d.ociRoot(), plan.sandboxID).UpperDir
 		upperBytes, err := allocatedUpperBytes(home)
 		if err != nil {
 			return 0, err
@@ -1666,7 +1697,7 @@ func (d *Driver) diffSnapshotParent(sandboxID string, state *SandboxState, logFa
 	if !state.DirtyPagesTracked || !diffMemorySnapshotEnabled() {
 		return ocitemplate.SnapfilesParent{}, false
 	}
-	candidate, ok, err := readOCISnapfilesParent(d.ociRoot(), sandboxID)
+	candidate, ok, err := ociSandboxLayout(d.ociRoot(), sandboxID).ReadSnapfilesParent()
 	if err != nil {
 		if logFallback {
 			klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unavailable", "sandboxID", sandboxID, "err", err)

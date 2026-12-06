@@ -6,7 +6,6 @@ import (
 )
 
 type SandboxMetadata = runtimecontract.Metadata
-type RuntimeDriver = runtimecontract.Driver
 type RuntimeArtifactCache = runtimecontract.ArtifactCache
 type RuntimeResourceRecoverer = runtimecontract.ResourceRecoverer
 type RuntimeResourceAdmission = runtimecontract.ResourceAdmission

@@ -212,10 +212,9 @@ func (c *ublkdClient) doStatus(ctx context.Context, method, path string, input, 
 	return response.StatusCode, nil
 }
 
-// FenceAdd disables future Adds of a retained pack config and waits for the
-// daemon's per-config guard to become free. The pinned ublkd holds that guard
-// through start(), including failures. Its 500 start-failure response to this
-// invalid config therefore acknowledges that earlier Adds have finished.
+// FenceAdd retires a config before waiting on ublkd's per-config guard.
+// The pinned ublkd holds the same guard throughout Add and Acquire. A start
+// failure for the retired config therefore proves the prior request finished.
 // A timeout, disconnect, or unfamiliar response is never treated as success.
 func (c *ublkdClient) FenceAdd(ctx context.Context, config string) error {
 	if err := writeFileAtomic(config, []byte("fsb-vm: retired pack config\n"), 0600); err != nil {
@@ -227,13 +226,13 @@ func (c *ublkdClient) FenceAdd(ctx context.Context, config string) error {
 		var response ublkdAddResponse
 		code, err := c.doStatus(ctx, http.MethodPost, "/v1/add", map[string]string{ublkdConfigKey: config}, &response)
 		if err != nil {
-			return fmt.Errorf("fence retained pack add: %w", err)
+			return fmt.Errorf("fence pending device attachment: %w", err)
 		}
 		if code == http.StatusInternalServerError && !response.OK && response.Error == "device failed to start (see daemon log)" {
 			return nil
 		}
 		if code != http.StatusConflict || response.Error != "an add of this image is already in progress" {
-			return fmt.Errorf("ublkd did not acknowledge retired pack config: status %d: %s", code, response.Error)
+			return fmt.Errorf("ublkd did not acknowledge retired device config: status %d: %s", code, response.Error)
 		}
 		timer := time.NewTimer(100 * time.Millisecond)
 		select {

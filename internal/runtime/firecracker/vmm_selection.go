@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
@@ -53,22 +52,18 @@ func (d *Driver) selectCachedVMM(ctx context.Context, image string) (*firecracke
 	return d.selectVMM(ctx, manifest.Compatibility.FirecrackerVersion)
 }
 
-func (d *Driver) preparedVMM(ctx context.Context, id string, manifest artifacts.VMManifest) (*firecrackervmm.Selection, error) {
+func (d *Driver) preparedVMM(ctx context.Context, raw json.RawMessage, manifest artifacts.VMManifest) (*firecrackervmm.Selection, error) {
 	selected, err := d.selectVMM(ctx, manifest.Compatibility.FirecrackerVersion)
 	if err != nil || selected == nil {
 		return selected, err
 	}
-	raw, err := os.ReadFile(filepath.Join(d.ociRoot(), "sandboxes", id, "state.json"))
-	if err != nil {
-		return nil, err
+	var prepared *firecrackervmm.Selection
+	if len(raw) > 0 {
+		if err = json.Unmarshal(raw, &prepared); err != nil {
+			return nil, err
+		}
 	}
-	var state struct {
-		VMM *firecrackervmm.Selection `json:"vmm"`
-	}
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return nil, err
-	}
-	if state.VMM == nil || state.VMM.BinaryPath != selected.BinaryPath || state.VMM.Version != selected.Version {
+	if prepared == nil || prepared.BinaryPath != selected.BinaryPath || prepared.Version != selected.Version {
 		return nil, fmt.Errorf("prepared OCI VMM selection disagrees with manifest")
 	}
 	return selected, nil

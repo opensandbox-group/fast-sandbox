@@ -237,8 +237,7 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	tRootfsCfg := time.Since(t0)
 	t0 = time.Now()
 	persistPreAttach := func() error { return writeStateAtomic(layout.home, state) }
-	rootfsDevPath, err := acquireSandboxDevice(ctx, ublkd, rootfsConfig, &state.Rootfs, persistPreAttach, persist)
-	if err != nil {
+	if _, err := acquireSandboxDevice(ctx, ublkd, rootfsConfig, &state.Rootfs, persistPreAttach, persist); err != nil {
 		return err
 	}
 	tAcquireDev := time.Since(t0)
@@ -249,39 +248,42 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 		created = true
 		return nil
 	}
+	if err := startPreparedVM(ctx, layout, state, metadata, provider, options.kernel); err != nil {
+		return err
+	}
+	created = true
+	printSandbox(state)
+	return nil
+}
+
+func startPreparedVM(ctx context.Context, layout sandboxLayout, state *sandboxState, metadata artifacts.VMManifest, provider networkProvider, kernelOverride string) error {
 	// Step 6: resolve the kernel path (ADR-004). Firecracker snapshot restore
 	// carries the guest kernel in the memory state, but the ADR requires the
 	// host-local vmlinux to be present and version-matched.
-	kernel, err := resolveKernel(global.kernelDir, metadata.Kernel.Version, options.kernel)
+	kernel, err := resolveKernel(global.kernelDir, metadata.Kernel.Version, kernelOverride)
 	if err != nil {
 		return err
 	}
 
 	// Step 7: point the snapshot's relative rootfs drive path at this host's
 	// device, launch Firecracker inside the runtime directory and resume.
-	if _, err := linkRootfsDrive(layout.runtime, rootfsDevPath); err != nil {
+	if _, err := linkRootfsDrive(layout.runtime, state.Rootfs.DevPath); err != nil {
 		return err
 	}
-	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, template.SandboxID, layout.serialLog)
+	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, state.SandboxID, layout.serialLog)
 	if err != nil {
 		return err
 	}
 	state.Firecracker = &process
-	if err := persist(); err != nil {
+	if err := writeState(layout.home, state); err != nil {
 		return err
 	}
 	if err := startTemplateVM(ctx, layout, metadata, provider, kernel); err != nil {
 		return err
 	}
 
-	// Step 8: mark the sandbox running and report.
 	state.Phase = phaseRunning
-	if err := persist(); err != nil {
-		return err
-	}
-	created = true
-	printSandbox(state)
-	return nil
+	return writeState(layout.home, state)
 }
 
 // claimSandbox atomically takes ownership of the sandbox id: os.Mkdir fails
@@ -384,7 +386,6 @@ func attachSandboxDevice(ctx context.Context, attach func(context.Context, strin
 	}
 	devID, devPath, err := attach(ctx, (*record).Config)
 	if err != nil {
-		(*record).addOutcomeUnknown = errors.Is(err, errAddOutcomeUnknown)
 		return "", err
 	}
 	(*record).DevID, (*record).DevPath = devID, devPath

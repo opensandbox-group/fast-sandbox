@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"fast-sandbox/internal/firecrackervmm"
+	"fast-sandbox/internal/ocistorage"
 )
 
 // In-disk layout convention of the snapfiles ext4 filesystem (ADR-006). These
@@ -15,13 +16,13 @@ import (
 const (
 	inDiskVMState   = "vmstate.bin"
 	inDiskMemfile   = "memfile"
-	inDiskManifest  = "manifest.json"
+	inDiskManifest  = ocistorage.ManifestName
 	inDiskVault     = "vault.json"
 	inDiskPolicy    = "policy.json"
-	snapfilesMount  = "mnt"
+	snapfilesMount  = ocistorage.BundleDirName
 	apiSocketName   = "api.sock"
 	serialLogName   = "firecracker.log"
-	stateFileName   = "state.json"
+	stateFileName   = ocistorage.StateFileName
 	stateFileFormat = 2
 )
 
@@ -48,11 +49,6 @@ type deviceRecord struct {
 	DevPath string `json:"dev_path,omitempty"`
 	// Acquired records that the device came from /v1/acquire rather than /v1/add.
 	Acquired bool `json:"acquired,omitempty"`
-
-	// addOutcomeUnknown is deliberately process-local. If create loses the Add
-	// response, its immediate rollback must retain the backing files when List
-	// is empty. A later explicit delete can safely retry from persisted state.
-	addOutcomeUnknown bool `json:"-"`
 }
 
 // path returns the recorded device path for display ("-" when none).

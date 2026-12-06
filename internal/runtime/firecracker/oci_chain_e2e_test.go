@@ -15,14 +15,22 @@ package firecracker
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	orasreg "oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
@@ -30,6 +38,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -72,6 +81,12 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 	binary := envOr("FC_BINARY", "")
 	kernel := envOr("FC_KERNEL", "")
 	jailer := envOr("FC_JAILER", "")
+	verifyRootfsCapture := os.Getenv("FSB_TEST_OCI_FULL_ROOTFS_CAPTURE") == "1"
+	vmmDir := os.Getenv("FC_VMM_DIR")
+	if verifyRootfsCapture {
+		require.Equal(t, "/opt/fast-sandbox/firecracker", vmmDir)
+		require.Equal(t, runtimecatalog.FirecrackerStateRootDir, os.Getenv("FC_STATE_ROOT"))
+	}
 	require.NotEmpty(t, binary, "FC_BINARY")
 	require.NotEmpty(t, kernel, "FC_KERNEL")
 	require.FileExists(t, binary)
@@ -112,7 +127,7 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 	profile := runtimecatalog.RuntimeProfile{
 		Name: apiv1alpha2.RuntimeFirecracker, ProfileHash: "e2e-profile",
 		Firecracker: &runtimecatalog.FirecrackerConfig{
-			BinaryPath: binary, KernelPath: kernel, StateRoot: stateRoot,
+			BinaryPath: binary, VMMDir: vmmDir, KernelPath: kernel, StateRoot: stateRoot, RootfsPath: envOr("FC_ROOTFS", "/unused-oci-rootfs"),
 			JailerPath:   jailer,
 			DefaultVCPUs: 1, DefaultMemory: "512Mi", BootTimeoutSeconds: 120,
 			BootArgs: bootArgs,
@@ -122,6 +137,13 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 	driver, err := New(profile)
 	require.NoError(t, err)
 	driver.SetNetworkManager(manager)
+	var infraPayload string
+	if os.Getenv("FSB_TEST_OCI_RESTORE_INFRA") == "1" {
+		sandboxInit := filepath.Join(t.TempDir(), "sandbox-init")
+		infraPayload = "#!/bin/sh\n# " + rand.Text() + "\n"
+		require.NoError(t, os.WriteFile(sandboxInit, []byte(infraPayload), 0755))
+		driver.SetInfraManager(newE2EInfraManager(t, profile, sandboxInit))
+	}
 	driver.SetFastletPodUID(podUID)
 	require.NoError(t, driver.Initialize(ctx, ""))
 	t.Cleanup(func() {
@@ -129,39 +151,94 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 		_ = driver.Close()
 	})
 
+	backend := driver.Backend()
 	manifestRef, artifactDigest := templateRef, ""
+	var priorIdentity fastletapi.SandboxIdentity
+	var rootfsRef, fullTemplateRef string
 	maxObserved, squashes, prevLayers := 0, 0, 0
 	var totalRestore, totalCheckpoint, totalDelete time.Duration
 	chainStart := time.Now()
 	for cycle := 1; cycle <= cycles; cycle++ {
 		spec := ociChainSpec(podUID)
+		spec.Identity.InstanceGeneration = int64(cycle)
+		spec.Identity.RuntimeInstanceID = fmt.Sprintf("oci-chain-ri-%d", cycle)
 		if cycle == 1 {
 			spec.Desired.Image = templateRef
 		} else {
 			spec.Desired.Restore = &fastletapi.RestoreSpec{ManifestRef: manifestRef, ArtifactDigest: artifactDigest}
 		}
+		if infraPayload != "" {
+			spec.Desired.InfraRevision = driver.infraMgr.Revision()
+		}
 		cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		restoreStart := time.Now()
-		metadata, err := driver.EnsureSandbox(cycleCtx, ensureInput(spec))
+		metadata, err := backend.Runtime.EnsureSandbox(cycleCtx, ensureInput(spec))
 		restoreDur := time.Since(restoreStart)
 		require.NoErrorf(t, err, "cycle %d: restore", cycle)
+		if infraPayload != "" {
+			t.Run(fmt.Sprintf("guest-infra-cycle-%d", cycle), func(t *testing.T) {
+				attachment, err := ociSandboxLayout(driver.ociRoot(), spec.Identity.SandboxUID).ReadState()
+				require.NoError(t, err)
+				output, err := exec.CommandContext(cycleCtx, "debugfs", "-R", "cat /.fast/bin/sandbox-init", attachment.Rootfs.Path).CombinedOutput()
+				require.NoError(t, err)
+				require.Contains(t, string(output), infraPayload)
+				t.Logf("host device %s contains the current Infra payload %q", attachment.Rootfs.Path, infraPayload)
+				assertRestoredGuestInfra(t, cycleCtx, metadata.Allocation.Network.IP, infraPayload)
+			})
+		}
+		if cycle == 1 {
+			replayed, err := backend.Runtime.EnsureSandbox(cycleCtx, ensureInput(spec))
+			require.NoError(t, err)
+			require.Equal(t, metadata.PID, replayed.PID)
+			require.Equal(t, metadata.Allocation.Network.SlotID, replayed.Allocation.Network.SlotID)
+			t.Logf("same identity replay retained VM pid=%d slot=%s after an unacknowledged create", replayed.PID, replayed.Allocation.Network.SlotID)
+		}
 		require.Positive(t, metadata.PID, "cycle %d: VM must be running", cycle)
+		require.Equal(t, runtimecontract.RuntimeRunning, metadata.Observation)
+		assertAdopted := func(runtime runtimecontract.SandboxRuntime) {
+			inventory, err := runtime.Recover(cycleCtx, nil)
+			require.NoError(t, err)
+			require.Len(t, inventory, 1)
+			require.Equal(t, spec.Identity, inventory[0].Config.Identity)
+			require.Equal(t, metadata.PID, inventory[0].PID)
+			require.False(t, inventory[0].RecoveryRequired)
+		}
+		assertAdopted(backend.Runtime)
+		if cycle > 1 {
+			require.ErrorIs(t, backend.Runtime.DeleteSandbox(cycleCtx, priorIdentity), runtimecontract.ErrSandboxIdentityMismatch)
+			observed, err := backend.Runtime.InspectSandbox(cycleCtx, spec.Identity)
+			require.NoError(t, err)
+			require.Equal(t, metadata.PID, observed.PID)
+		}
+		priorIdentity = spec.Identity
+		if cycle == 2 && verifyRootfsCapture {
+			rootfsRef = verifyRootfsCaptureAfterOCIFullRestore(t, cycleCtx, driver, backend, spec.Identity, metadata)
+			full := &runtimecontract.SnapshotInput{SandboxID: spec.Identity.SandboxUID, SnapshotID: "full-after-restore", Identity: &spec.Identity, Mode: fastletapi.SnapshotModeFull, Kind: fastletapi.SnapshotKindTemplate, TemplateName: "full-after-restore"}
+			require.NoError(t, backend.Capabilities.Snapshots.CheckSnapshot(cycleCtx, full))
+			published, err := backend.Capabilities.Snapshots.CreateSnapshot(cycleCtx, full)
+			require.NoError(t, err)
+			require.NotEmpty(t, published.ManifestRef)
+			fullTemplateRef = published.ManifestRef
+		}
 
 		snapshotID := fmt.Sprintf("chain-%06d", cycle)
 		// CreateSnapshot covers the pause window plus offline pack + push;
 		// the driver's klog line breaks the pause window down further.
 		checkpointStart := time.Now()
-		result, err := driver.CreateSnapshot(cycleCtx, &runtimecontract.SnapshotInput{
+		input := &runtimecontract.SnapshotInput{
 			SandboxID:  spec.Identity.SandboxUID,
 			SnapshotID: snapshotID,
 			Kind:       fastletapi.SnapshotKindCheckpoint,
-		})
+			Identity:   &spec.Identity,
+		}
+		require.NoError(t, backend.Capabilities.Snapshots.CheckSnapshot(cycleCtx, input))
+		result, err := backend.Capabilities.Snapshots.CreateSnapshot(cycleCtx, input)
 		checkpointDur := time.Since(checkpointStart)
 		require.NoErrorf(t, err, "cycle %d: checkpoint", cycle)
 
-		layers := fetchPublishedRootfsLayers(t, templateRef, snapshotID)
+		layers := fetchPublishedRootfsLayers(t, result.ManifestRef)
 		deleteStart := time.Now()
-		require.NoError(t, driver.DeleteSandbox(context.Background(), spec.Identity.SandboxUID))
+		require.NoError(t, backend.Runtime.DeleteSandbox(context.Background(), spec.Identity))
 		waitForCleanSlot(t, manager, 1)
 		deleteDur := time.Since(deleteStart)
 		totalRestore, totalCheckpoint, totalDelete = totalRestore+restoreDur, totalCheckpoint+checkpointDur, totalDelete+deleteDur
@@ -179,6 +256,44 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 		cancel()
 		manifestRef, artifactDigest = result.ManifestRef, result.ArtifactDigest
 	}
+	if fullTemplateRef != "" {
+		for _, artifact := range []struct {
+			name, ref string
+			full      bool
+		}{
+			{"full-template-clone", fullTemplateRef, true}, {"oci-rootfs-after-full", rootfsRef, false},
+		} {
+			t.Run(artifact.name, func(t *testing.T) {
+				spec := ociChainSpec(podUID)
+				spec.Identity.SandboxUID = artifact.name
+				spec.Identity.Name = spec.Identity.SandboxUID
+				spec.Identity.RuntimeInstanceID = artifact.name + "-runtime"
+				spec.Desired.Image = artifact.ref
+				if infraPayload != "" {
+					spec.Desired.InfraRevision = driver.infraMgr.Revision()
+				}
+				defer func() {
+					require.NoError(t, backend.Runtime.DeleteSandbox(ctx, spec.Identity))
+					waitForCleanSlot(t, manager, 1)
+				}()
+				booted, err := backend.Runtime.EnsureSandbox(ctx, ensureInput(spec))
+				require.NoError(t, err)
+				require.Equal(t, runtimecontract.RuntimeRunning, booted.Observation)
+				require.Positive(t, booted.PID)
+				layout := ociSandboxLayout(driver.ociRoot(), spec.Identity.SandboxUID)
+				attached, err := layout.ReadState()
+				require.NoError(t, err)
+				require.Equal(t, artifact.full, attached.SharedSnapfiles != "", "only Full clones attach a shared snapfiles lease")
+				probeCtx, cancelProbe := context.WithTimeout(ctx, time.Minute)
+				defer cancelProbe()
+				require.Eventually(t, func() bool {
+					out, err := exec.CommandContext(probeCtx, "ping", "-c", "1", "-W", "1", booted.Allocation.Network.IP).CombinedOutput()
+					return err == nil && len(out) > 0
+				}, 45*time.Second, time.Second, "cloned guest must respond on its private slot")
+				t.Logf("cloned %s from %s: pid=%d slot=%s", artifact.name, artifact.ref, booted.PID, booted.Allocation.Network.SlotID)
+			})
+		}
+	}
 	wall := time.Since(chainStart)
 	t.Logf("CHAIN summary cycles=%d maxLayers=%d wall=%s avgCycle=%s avgRestore=%s avgCheckpoint=%s avgDelete=%s",
 		cycles, maxObserved, wall.Round(time.Second),
@@ -189,7 +304,77 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 	// A working squash collapses the candidate chain at the cap before
 	// publication, so the observed maximum stays below the bound; require a
 	// squash to have happened instead of an exact published maximum.
-	require.Greaterf(t, squashes, 0, "the cap must trigger a squash within %d cycles", cycles)
+	if cycles >= bound {
+		require.Greaterf(t, squashes, 0, "the cap must trigger a squash within %d cycles", cycles)
+	}
+}
+
+// Verify that a Full OCI checkpoint restore still uses the same joint attachment
+// for RootfsOnly capture, including the on-disk recovery fence.
+// Read through the restored guest so its own filesystem cache participates.
+func assertRestoredGuestInfra(t *testing.T, ctx context.Context, slotIP, want string) {
+	t.Helper()
+	url := "http://" + net.JoinHostPort(slotIP, "18080") + "/infra"
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(attempt *assert.CollectT) {
+		resp, err := client.Do(req)
+		require.NoError(attempt, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 256))
+		require.NoError(attempt, err)
+		require.Equal(attempt, http.StatusOK, resp.StatusCode, "%s", body)
+		require.Equal(attempt, want, string(body))
+	}, 15*time.Second, 250*time.Millisecond)
+	t.Logf("restored guest read the current Infra payload %q", want)
+}
+
+func verifyRootfsCaptureAfterOCIFullRestore(t *testing.T, ctx context.Context, driver *Driver, backend runtimecontract.Backend, owner fastletapi.SandboxIdentity, restored *runtimecontract.Sandbox) string {
+	t.Helper()
+	layout := ociSandboxLayout(driver.ociRoot(), owner.SandboxUID)
+	attachment, err := layout.ReadState()
+	require.NoError(t, err)
+	require.NotEmpty(t, attachment.SharedSnapfiles)
+	manifest, err := readPreparedOCIMetadata(layout, attachment)
+	require.NoError(t, err)
+	require.False(t, manifest.IsRootfsOnly())
+	require.NotNil(t, manifest.GuestControl)
+	disk, err := os.Stat(attachment.Rootfs.Path)
+	require.NoError(t, err)
+	require.NotEqual(t, os.FileMode(0), disk.Mode()&os.ModeDevice)
+
+	input := &runtimecontract.SnapshotInput{
+		SandboxID: owner.SandboxUID, SnapshotID: "rootfs-after-oci-full",
+		Identity: &owner, Mode: fastletapi.SnapshotModeRootfsOnly, Kind: fastletapi.SnapshotKindTemplate,
+	}
+	require.NoError(t, backend.Capabilities.Snapshots.CheckSnapshot(ctx, input))
+	result, err := backend.Capabilities.Snapshots.CreateSnapshot(ctx, input)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.SnapshotModeRootfsOnly, result.Mode)
+	require.True(t, strings.HasPrefix(result.ManifestRef, ocitemplate.Prefix))
+	require.Positive(t, fetchPublishedRootfsLayers(t, result.ManifestRef))
+
+	journal, err := loadCaptureJournal(filepath.Join(driver.config.StateRoot, sandboxStateDir, owner.SandboxUID, "rootfs-capture"))
+	require.NoError(t, err)
+	require.Equal(t, captureRecovered, journal.record.Phase)
+	require.Equal(t, 1, journal.record.Version, "OverlayBD must keep its existing journal format")
+	require.Equal(t, owner, *journal.record.Owner)
+	journalDisk, err := os.Stat(journal.record.Device)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(disk, journalDisk), "capture journal must identify the provider device")
+	observed, err := backend.Runtime.InspectSandbox(ctx, owner)
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.RuntimeRunning, observed.Observation)
+	require.Equal(t, restored.PID, observed.PID)
+	require.Equal(t, restored.Allocation.Network.SlotID, observed.Allocation.Network.SlotID)
+	current, err := layout.ReadState()
+	require.NoError(t, err)
+	require.Equal(t, attachment.Rootfs.Path, current.Rootfs.Path)
+	require.Equal(t, attachment.SharedSnapfiles, current.SharedSnapfiles)
+	t.Logf("OCI Full restore -> RootfsOnly passed: pid=%d slot=%s retained device=%s, manifest=%s",
+		observed.PID, observed.Allocation.Network.SlotID, attachment.Rootfs.Path, result.ManifestRef)
+	return result.ManifestRef
 }
 
 const ociChainSandboxID = "oci-chain-sandbox"
@@ -206,24 +391,25 @@ func ociChainSpec(podUID string) *fastletapi.RuntimeSandboxConfig {
 	}
 }
 
-// fetchPublishedRootfsLayers returns the layer count of the cycle's
-// published rootfs manifest (tag <snapshotID>_rootfs).
-func fetchPublishedRootfsLayers(t *testing.T, templateRef, snapshotID string) int {
+// fetchPublishedRootfsLayers reads the rootfs pinned by the published pair.
+func fetchPublishedRootfsLayers(t *testing.T, manifestRef string) int {
 	t.Helper()
-	repository := envOr("FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY", "")
-	if repository == "" {
-		parsed, err := orasreg.ParseReference(templateRef)
-		require.NoError(t, err)
-		repository = parsed.Registry + "/" + parsed.Repository
-	}
-	rootfsRef, err := orasreg.ParseReference(repository + ":" + snapshotID + "_rootfs")
+	published, err := orasreg.ParseReference(strings.TrimPrefix(manifestRef, ocitemplate.Prefix))
 	require.NoError(t, err)
-	repo, err := remote.NewRepository(rootfsRef.Registry + "/" + rootfsRef.Repository)
+	repo, err := remote.NewRepository(published.Registry + "/" + published.Repository)
 	require.NoError(t, err)
 	repo.PlainHTTP = ociPlainHTTP()
+	payload, err := ocitemplate.ResolveFrom(t.Context(), published, repo)
+	require.NoError(t, err)
+	pair, err := ocitemplate.Decode(payload)
+	require.NoError(t, err)
+	require.NotNil(t, pair)
+	rootfsRef, err := orasreg.ParseReference(pair.Rootfs)
+	require.NoError(t, err)
 	descriptor, err := repo.Manifests().Resolve(context.Background(), rootfsRef.Reference)
 	require.NoErrorf(t, err, "resolve rootfs manifest %s", rootfsRef.Reference)
-	manifestReader, err := repo.Manifests().Fetch(context.Background(), descriptor)
+	manifestReader, err := repo.Manifests().Fetch(t.Context(), descriptor)
+	require.NoError(t, err)
 	defer manifestReader.Close()
 	var manifest struct {
 		Layers []json.RawMessage `json:"layers"`

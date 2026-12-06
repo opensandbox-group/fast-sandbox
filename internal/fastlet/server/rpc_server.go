@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel/attribute"
@@ -41,9 +42,27 @@ func (s *FastletServer) SetAuthenticator(authenticator *fastletauth.Authenticato
 	s.authenticator = authenticator
 }
 
-// Start starts the HTTP server.
-func (s *FastletServer) Start() error {
-	return http.ListenAndServe(s.addr, s.Handler())
+// Start stops accepting work and drains active requests when Fastlet shuts down.
+func (s *FastletServer) Start(ctx context.Context) error {
+	server := &http.Server{Addr: s.addr, Handler: s.Handler()}
+	serveDone := make(chan struct{})
+	defer close(serveDone)
+	shutdown := make(chan error, 1)
+	go func() {
+		select {
+		case <-serveDone:
+			return
+		case <-ctx.Done():
+		}
+		drain, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		shutdown <- server.Shutdown(drain)
+	}()
+	err := server.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return <-shutdown
+	}
+	return err
 }
 
 // Handler exposes the Fastlet control protocol. It is separated from Start so

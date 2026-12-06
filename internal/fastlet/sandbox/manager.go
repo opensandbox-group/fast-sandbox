@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +18,7 @@ import (
 	"fast-sandbox/internal/fastletsettings"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/pkg/util/idgen"
 )
 
@@ -43,6 +42,12 @@ type SandboxManagerConfig struct {
 
 type SandboxManager struct {
 	startupRecoveryMu sync.Mutex
+	workerMu          sync.Mutex
+	workers           sync.WaitGroup
+	workerClosed      bool
+	workerContext     context.Context
+	cancelWorkers     context.CancelFunc
+	stopping          bool
 
 	// Serialize recovery observations so an older successful probe cannot
 	// clear a fence observed by a concurrent snapshot failure callback.
@@ -52,7 +57,9 @@ type SandboxManager struct {
 	// routeMu orders route writes and removal before runtime/network cleanup.
 	// Acquire it before mu; never wait for routeMu while holding mu.
 	routeMu                     sync.Mutex
-	runtime                     RuntimeDriver
+	runtime                     runtimecontract.SandboxRuntime
+	capabilities                runtimecontract.Capabilities
+	probe                       runtimecontract.NodeProbe
 	runtimeName                 string
 	capacity                    int
 	runtimeProfileHash          string
@@ -121,13 +128,8 @@ type SandboxManager struct {
 	snapshots map[string]*snapshotTask
 }
 
-func NewSandboxManager(runtime RuntimeDriver) *SandboxManager {
-	manager, _ := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: capacityFromEnvironment()})
-	return manager
-}
-
-func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerConfig) (*SandboxManager, error) {
-	if runtime == nil {
+func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtimecontract.NodeProbe, config SandboxManagerConfig) (*SandboxManager, error) {
+	if backend.Runtime == nil || probe == nil {
 		return nil, ErrRuntimeNotInitialized
 	}
 	if config.Capacity <= 0 {
@@ -184,10 +186,6 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 	} else if profile != nil && profile.ResourceMode() == apiv1alpha2.SandboxResourceModeResourceAware {
 		return nil, fmt.Errorf("%w: ResourceAware profile requires resource admission settings", ErrInvalidConfig)
 	}
-	var cacheSource fastletcache.ImageSource
-	if source, ok := runtime.(RuntimeArtifactCache); ok {
-		cacheSource = source
-	}
 	protection := fastletcache.NewProtectionIndex(config.Clock.Now)
 	warmImageStates := make(map[string]fastletapi.WarmImageState, len(config.WarmImages))
 	for _, image := range config.WarmImages {
@@ -200,7 +198,7 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 		}
 	}
 	manager := &SandboxManager{
-		runtime: runtime, runtimeName: string(config.RuntimeName), capacity: config.Capacity,
+		runtime: backend.Runtime, capabilities: backend.Capabilities, probe: probe, runtimeName: string(config.RuntimeName), capacity: config.Capacity,
 		runtimeProfileHash: config.RuntimeProfileHash,
 		resourceProfile:    profile, resourceProfileHash: resourceHash,
 		resourceAdmission: resourceAdmission, resourceEpoch: resourceEpoch, resourceLastUsed: -1,
@@ -215,7 +213,7 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 		routeReady:      config.RoutePublisher == nil || !config.RecoverOnStart,
 		tombstones:      make(map[string]fastletapi.SandboxIdentity),
 		diagnostics:     make(map[string][]fastletapi.SandboxDiagnosticEvent),
-		cacheTracker:    fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
+		cacheTracker:    fastletcache.NewTracker(backend.Capabilities.Cache, config.CacheEpoch, fastletcache.DefaultMaxInventory),
 		cacheProtection: protection, warmImages: append([]string(nil), config.WarmImages...),
 		warmImageStates:        warmImageStates,
 		readinessChanged:       make(chan struct{}),
@@ -234,6 +232,7 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 		manager.actionManager.SetChangeNotifier(manager.actionStateChanged)
 		manager.actionManager.SetTerminalFailureCallback(manager.handleActionTerminalFailure)
 	}
+	manager.workerContext, manager.cancelWorkers = context.WithCancel(context.Background())
 	return manager, nil
 }
 
@@ -241,8 +240,8 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 	if len(m.warmImages) == 0 {
 		return nil
 	}
-	cache, ok := m.runtime.(RuntimeArtifactCache)
-	if !ok {
+	cache := m.capabilities.Cache
+	if cache == nil {
 		return ErrUnsupportedRuntime
 	}
 	semaphore := make(chan struct{}, 2)
@@ -256,7 +255,7 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 		}
 		image := state.Image
 		group.Add(1)
-		go func() {
+		m.StartWorker(func() {
 			defer group.Done()
 			select {
 			case semaphore <- struct{}{}:
@@ -277,7 +276,7 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 				recordWarmImagePull(nil)
 				m.setWarmImageState(image, "Cached", "")
 			}
-		}()
+		})
 	}
 	group.Wait()
 	return result
@@ -397,16 +396,6 @@ func (m *SandboxManager) RuntimeProfileHash() string {
 	return m.runtimeProfileHash
 }
 
-func capacityFromEnvironment() int {
-	capVal := 5
-	if capStr := os.Getenv("FASTLET_CAPACITY"); capStr != "" {
-		if v, err := strconv.Atoi(capStr); err == nil && v > 0 {
-			capVal = v
-		}
-	}
-	return capVal
-}
-
 func (m *SandboxManager) validateProfiles(spec *fastletapi.SandboxDesiredSpec) error {
 	if m.runtimeProfileHash != "" && spec.RuntimeProfileHash != m.runtimeProfileHash {
 		return fmt.Errorf("%w: runtime profile hash %q does not match Fastlet profile %q", ErrSandboxProfileMismatch, spec.RuntimeProfileHash, m.runtimeProfileHash)
@@ -451,7 +440,7 @@ func (m *SandboxManager) retryFailedDeletion(meta SandboxMetadata) {
 	retry := current != nil && current.Config.Identity == meta.Config.Identity && current.Phase == sandboxStateDeleteFailed
 	m.mu.RUnlock()
 	if retry {
-		go m.asyncDelete(context.Background(), id, current)
+		m.StartWorker(func() { m.asyncDelete(context.Background(), id, current) })
 	}
 }
 
@@ -487,7 +476,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		}
 		m.mu.Unlock()
 		if retry {
-			go m.asyncDelete(observability.DetachRequest(ctx), sandboxID, expected)
+			m.StartWorker(func() { m.asyncDelete(observability.DetachRequest(ctx), sandboxID, expected) })
 		}
 	}()
 	if m.requiresStrictActionHandling(expected.Config.ActionsAPIVersion) {
@@ -522,7 +511,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		klog.ErrorS(routeErr, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
 		return
 	}
-	err := m.runtime.DeleteSandbox(ctx, sandboxID)
+	err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -557,7 +546,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 // record is being written, and after the runtime enters cleanup or deletion.
 // Callers hold m.mu; physical cleanup still waits for durable failure recording.
 func (m *SandboxManager) runtimeWorkAllowedLocked(metadata *SandboxMetadata) bool {
-	if metadata == nil || metadata.RecoveryRequired {
+	if m.stopping || metadata == nil || metadata.RecoveryRequired {
 		return false
 	}
 	id := metadata.Config.Identity.SandboxUID
@@ -565,8 +554,8 @@ func (m *SandboxManager) runtimeWorkAllowedLocked(metadata *SandboxMetadata) boo
 }
 
 func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string) {
-	handler, ok := m.runtime.(RuntimeTerminalFailureHandler)
-	if !ok {
+	handler := m.capabilities.TerminalFailure
+	if handler == nil {
 		return
 	}
 	m.mu.Lock()
@@ -599,7 +588,7 @@ func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID st
 	m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateRuntimeFailureCleanup, message)
 	m.signalReadinessChangedLocked()
 	m.mu.Unlock()
-	go m.cleanupTerminalFailure(sandboxID, metadata)
+	m.StartWorker(func() { m.cleanupTerminalFailure(sandboxID, metadata) })
 }
 
 func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected *SandboxMetadata) {
@@ -609,13 +598,13 @@ func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected 
 		return
 	}
 	m.terminalFailureWorkers[sandboxID] = expected
-	_, supportsDurableFailure := m.runtime.(RuntimeTerminalFailureHandler)
+	supportsDurableFailure := m.capabilities.TerminalFailure != nil
 	m.mu.Unlock()
 	if !supportsDurableFailure {
-		go m.reclaimFailedActionSandbox(sandboxID, expected)
+		m.StartWorker(func() { m.reclaimFailedActionSandbox(sandboxID, expected) })
 		return
 	}
-	go m.cleanupTerminalFailure(sandboxID, expected)
+	m.StartWorker(func() { m.cleanupTerminalFailure(sandboxID, expected) })
 }
 
 func (m *SandboxManager) finishTerminalFailureWorker(sandboxID string, expected *SandboxMetadata) {
@@ -627,7 +616,7 @@ func (m *SandboxManager) finishTerminalFailureWorker(sandboxID string, expected 
 		(expected.Phase == sandboxStateTerminating || expected.Phase == sandboxStateDeleting)
 	m.mu.Unlock()
 	if deleteAccepted {
-		go m.asyncDelete(context.Background(), sandboxID, expected)
+		m.StartWorker(func() { m.asyncDelete(context.Background(), sandboxID, expected) })
 	}
 }
 
@@ -657,8 +646,8 @@ func (m *SandboxManager) cleanupTerminalFailure(sandboxID string, expected *Sand
 		m.recordTerminalCleanupError(sandboxID, expected, err.Error())
 		return
 	}
-	handler, ok := m.runtime.(RuntimeTerminalFailureHandler)
-	if !ok {
+	handler := m.capabilities.TerminalFailure
+	if handler == nil {
 		m.recordTerminalCleanupError(sandboxID, expected, "runtime cannot retain terminal failure records")
 		return
 	}
@@ -689,8 +678,8 @@ func (m *SandboxManager) recordTerminalCleanupError(sandboxID string, expected *
 }
 
 func (m *SandboxManager) ListImages(ctx context.Context) ([]string, error) {
-	cache, ok := m.runtime.(RuntimeArtifactCache)
-	if !ok {
+	cache := m.capabilities.Cache
+	if cache == nil {
 		return nil, ErrUnsupportedRuntime
 	}
 	return cache.ListImages(ctx)
@@ -715,58 +704,63 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 
 	result := make([]fastletapi.SandboxStatus, 0, len(snapshots))
 	for sandboxID, meta := range snapshots {
-		meta, inspected := m.refreshRecoveryMetadata(ctx, meta)
-		m.retryFailedDeletion(meta)
-		if meta.Phase == sandboxStateRuntimeFailureCleanup {
-			m.mu.RLock()
-			current := m.sandboxes[sandboxID]
-			m.mu.RUnlock()
-			if current != nil {
-				m.startTerminalFailureCleanup(sandboxID, current)
-			}
-		}
-		identity := meta.Config.Identity
-		dataPlaneReady := proxyReady && routeReadyForPhase(meta.Phase)
-		runtimeObservation, dataPlaneObservation := observationsForPhase(meta.Phase, dataPlaneReady)
-		if message := messages[sandboxID]; message != "" {
-			runtimeObservation.Message = message
-		}
-		if inspected != nil {
-			if runtimeObservation.State != fastletapi.RuntimeStateFailed || messages[sandboxID] == "" {
-				runtimeObservation.Message = inspected.Phase
-			}
-			if runtimeObservation.State == fastletapi.RuntimeStateReady && strings.EqualFold(strings.TrimSpace(inspected.Phase), "stopped") {
-				runtimeObservation.State = fastletapi.RuntimeStateFailed
-				dataPlaneObservation.State = fastletapi.DataPlaneStateFailed
-				dataPlaneObservation.Message = "runtime reported stopped"
-				if checker, ok := m.runtime.(interface{ SandboxRuntimeExited(string) bool }); ok && checker.SandboxRuntimeExited(sandboxID) {
-					m.preserveExitedRuntime(ctx, sandboxID, identity, "runtime reported stopped and its dedicated cgroup is empty")
-				}
-			}
-		}
-		dataPlaneReady = dataPlaneReady && !meta.RecoveryRequired
-		runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)
-		result = append(result, fastletapi.SandboxStatus{
-			SandboxID:          sandboxID,
-			InstanceGeneration: identity.InstanceGeneration,
-			RuntimeInstanceID:  identity.RuntimeInstanceID,
-			AssignmentAttempt:  identity.AssignmentAttempt,
-			RouteGeneration:    identity.RouteGeneration,
-			AcceptedGeneration: meta.AcceptedGeneration,
-			AppliedGeneration:  meta.AppliedGeneration,
-			Runtime:            runtimeObservation,
-			DataPlane:          dataPlaneObservation,
-			InfraComponents:    apiInfraDiagnostics(meta.InfraDiagnostics, meta.InfraServices, identity.RouteGeneration, dataPlaneReady),
-			ActionBindings:     append([]fastletapi.ActionBindingStatus(nil), meta.ActionBindingStatuses...),
-			CreatedAt:          meta.CreatedAt,
-		})
+		result = append(result, m.sandboxStatus(ctx, sandboxID, meta, messages[sandboxID], proxyReady))
 	}
-
 	return result
 }
 
+func (m *SandboxManager) sandboxStatus(ctx context.Context, sandboxID string, meta SandboxMetadata, message string, proxyReady bool) fastletapi.SandboxStatus {
+	meta, inspected := m.refreshRecoveryMetadata(ctx, meta)
+	m.retryFailedDeletion(meta)
+	if meta.Phase == sandboxStateRuntimeFailureCleanup {
+		m.mu.RLock()
+		current := m.sandboxes[sandboxID]
+		m.mu.RUnlock()
+		if current != nil {
+			m.startTerminalFailureCleanup(sandboxID, current)
+		}
+	}
+	identity := meta.Config.Identity
+	dataPlaneReady := proxyReady && routeReadyForPhase(meta.Phase)
+	runtimeObservation, dataPlaneObservation := observationsForPhase(meta.Phase, dataPlaneReady)
+	if message != "" {
+		runtimeObservation.Message = message
+	}
+	if inspected != nil {
+		if runtimeObservation.State != fastletapi.RuntimeStateFailed || message == "" {
+			runtimeObservation.Message = inspected.Phase
+		}
+		exited := inspected.Observation == runtimecontract.RuntimeExited ||
+			(inspected.Observation == "" && strings.EqualFold(strings.TrimSpace(inspected.Phase), "stopped"))
+		if runtimeObservation.State == fastletapi.RuntimeStateReady && exited {
+			runtimeObservation.State = fastletapi.RuntimeStateFailed
+			dataPlaneObservation.State = fastletapi.DataPlaneStateFailed
+			dataPlaneObservation.Message = "runtime reported stopped"
+			if checker := m.capabilities.ProcessExit; checker != nil && checker.SandboxRuntimeExited(sandboxID) {
+				m.preserveExitedRuntime(ctx, sandboxID, identity, "runtime reported stopped and its dedicated cgroup is empty")
+			}
+		}
+	}
+	dataPlaneReady = dataPlaneReady && !meta.RecoveryRequired
+	runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)
+	return fastletapi.SandboxStatus{
+		SandboxID:          sandboxID,
+		InstanceGeneration: identity.InstanceGeneration,
+		RuntimeInstanceID:  identity.RuntimeInstanceID,
+		AssignmentAttempt:  identity.AssignmentAttempt,
+		RouteGeneration:    identity.RouteGeneration,
+		AcceptedGeneration: meta.AcceptedGeneration,
+		AppliedGeneration:  meta.AppliedGeneration,
+		Runtime:            runtimeObservation,
+		DataPlane:          dataPlaneObservation,
+		InfraComponents:    apiInfraDiagnostics(meta.InfraDiagnostics, meta.InfraServices, identity.RouteGeneration, dataPlaneReady),
+		ActionBindings:     append([]fastletapi.ActionBindingStatus(nil), meta.ActionBindingStatuses...),
+		CreatedAt:          meta.CreatedAt,
+	}
+}
+
 func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.RuntimeDiagnostics {
-	report := m.runtime.ProbeCapabilities(ctx)
+	report := m.probe.ProbeCapabilities(ctx)
 	infraRevision, infraReady, _, infraMessage := m.InfraStatus()
 	infraState := "Preparing"
 	if infraReady {
@@ -783,8 +777,4 @@ func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.Runt
 
 func (m *SandboxManager) FastletPodUID() string {
 	return m.fastletPodUID
-}
-
-func (m *SandboxManager) Close() error {
-	return m.runtime.Close()
 }

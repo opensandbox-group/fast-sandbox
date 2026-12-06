@@ -25,6 +25,7 @@ import (
 	infracontract "fast-sandbox/internal/infra/contract"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // firecrackerConfigForTest returns the built-in Firecracker configuration with
@@ -234,6 +235,20 @@ func (s *statefulFakeServer) recordedSnapshotLoads() []SnapshotLoadRequest {
 
 // driverFixture wires a Driver with fake Firecracker, process, and network
 // backends.
+type infraRunner struct {
+	commands []string
+	failOn   string
+}
+
+func (r *infraRunner) Run(_ context.Context, command string, args ...string) ([]byte, error) {
+	line := command + " " + strings.Join(args, " ")
+	r.commands = append(r.commands, line)
+	if r.failOn != "" && strings.Contains(line, r.failOn) {
+		return nil, os.ErrPermission
+	}
+	return nil, nil
+}
+
 type driverFixture struct {
 	driver      *Driver
 	runner      *infraRunner
@@ -655,7 +670,7 @@ func TestEnsureSandboxCleansStaleRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "sandbox-1", metadata.ContainerID)
 	require.Len(t, fixture.launcher.started, 1)
-	require.Contains(t, fixture.killCalls, 999)
+	require.Empty(t, fixture.killCalls, "a confirmed exited PID must never be signaled")
 }
 
 func TestInspectSandbox(t *testing.T) {
@@ -765,7 +780,7 @@ func TestRecoverRuntimeResourcesRetainsDeadRunningVMAsTerminalFailure(t *testing
 	require.Equal(t, PhaseFailed, state.Phase)
 	require.Equal(t, "runtime exited unexpectedly", state.FailureMessage)
 	require.Zero(t, state.PID)
-	require.Contains(t, fixture.killCalls, 777)
+	require.Empty(t, fixture.killCalls, "a confirmed exited PID must never be signaled")
 	require.Equal(t, 0, fixture.manager.Snapshot().Bound)
 }
 
@@ -787,6 +802,7 @@ func TestTerminalFailureRecordSurvivesCleanupUntilDeleteAcknowledges(t *testing.
 	require.Equal(t, fixture.sandboxSpec.Identity, state.Config.Identity)
 	require.Equal(t, "runtime exited", state.FailureMessage)
 
+	fixture.driver.probeProcess = func(int) error { return os.ErrNotExist }
 	require.NoError(t, fixture.driver.CleanupTerminalFailure(t.Context(), fixture.sandboxSpec.Identity))
 	state, err = loadState(directory)
 	require.NoError(t, err)
@@ -1264,12 +1280,12 @@ func TestRecoveryRetriesLiveVMWithUnavailableAPI(t *testing.T) {
 	fixture.server.mu.Unlock()
 
 	for range 2 {
-		err := fixture.driver.RecoverRuntimeResources(t.Context(), nil, nil)
-		require.ErrorContains(t, err, "still contains processes")
-		require.ErrorContains(t, err, "sandbox "+fixture.sandboxSpec.Identity.SandboxUID)
-		require.ErrorContains(t, err, "PID 777")
-		require.ErrorContains(t, err, "Fastlet Pod "+fixture.sandboxSpec.Identity.FastletPodUID)
-		require.ErrorContains(t, err, "phase Running")
+		inventory, err := fixture.driver.Backend().Runtime.Recover(t.Context(), nil)
+		require.NoError(t, err)
+		require.Len(t, inventory, 1)
+		require.True(t, inventory[0].RecoveryRequired)
+		require.Equal(t, runtimecontract.RuntimeUnknown, inventory[0].Observation)
+		require.Equal(t, fixture.sandboxSpec.Identity, inventory[0].Config.Identity)
 		state, loadErr := loadState(directory)
 		require.NoError(t, loadErr)
 		require.Equal(t, PhaseRunning, state.Phase, "temporary API errors must not become a durable terminal failure")

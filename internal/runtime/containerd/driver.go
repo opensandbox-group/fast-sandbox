@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	runtimeoptions "github.com/containerd/containerd/api/types/runtimeoptions/v1"
@@ -18,6 +20,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
+	"github.com/containerd/errdefs"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"google.golang.org/grpc"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -36,6 +39,8 @@ import (
 )
 
 type Driver struct {
+	mutations          [64]sync.Mutex
+	ownerDir           string
 	socketPath         string
 	client             *containerd.Client
 	fastletPodName     string
@@ -84,6 +89,19 @@ func newWithConfig(rt apiv1alpha2.RuntimeName, profileHash string, cfg RuntimeCo
 	}
 }
 
+func Open(ctx context.Context, profile runtimecatalog.RuntimeProfile, namespace, socketPath string) (*Driver, error) {
+	driver, err := New(profile)
+	if err != nil {
+		return nil, err
+	}
+	driver.SetNamespace(namespace)
+	if err := driver.Initialize(ctx, socketPath); err != nil {
+		_ = driver.Close()
+		return nil, err
+	}
+	return driver, nil
+}
+
 func (r *Driver) Initialize(ctx context.Context, socketPath string) error {
 	r.socketPath = socketPath
 	if r.socketPath == "" {
@@ -92,6 +110,11 @@ func (r *Driver) Initialize(ctx context.Context, socketPath string) error {
 	r.fastletPodName = os.Getenv("POD_NAME")
 	r.fastletPodUID = os.Getenv("POD_UID")
 	if r.fastletPodUID != "" {
+		stateRoot := os.Getenv("FAST_SANDBOX_NETWORK_STATE_ROOT")
+		if stateRoot == "" {
+			stateRoot = fastletnetwork.DefaultConfig(1, r.fastletPodUID).StateRoot
+		}
+		r.ownerDir = filepath.Join(stateRoot, r.fastletPodUID, "containerd-owners")
 		layout, err := podcgroup.Discover(podcgroup.HostRoot, r.fastletPodUID)
 		if err != nil {
 			return fmt.Errorf("discover Fastlet Pod cgroup: %w", err)
@@ -251,7 +274,7 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	logger.Info("starting containerd task", "pid", task.Pid())
 	taskStartStarted := time.Now()
 	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
-	err = task.Start(taskStartContext)
+	observation, err := startTask(taskStartContext, task)
 	finishTaskStart(err)
 	if err != nil {
 		logger.Error(err, "Failed to start containerd task")
@@ -282,6 +305,8 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		Allocation:             allocation,
 		ContainerID:            containerID,
 		Phase:                  "running",
+		Observation:            observation,
+		RecoveryRequired:       observation == runtimecontract.RuntimeUnknown,
 		CreatedAt:              time.Now().Unix(),
 		PID:                    int(task.Pid()),
 		UserProcessStartedAt:   userProcessStartedAt,
@@ -295,6 +320,29 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	return metadata, nil
 }
 
+// A failed Start RPC can have taken effect at the shim. Observe the same task
+// through a fresh bounded context before deciding whether it is safe to tear down.
+func startTask(ctx context.Context, task containerd.Task) (runtimecontract.RuntimeObservation, error) {
+	err := task.Start(ctx)
+	if err == nil {
+		return runtimecontract.RuntimeRunning, nil
+	}
+	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer cancel()
+	state, inspectErr := task.Status(probe)
+	switch {
+	case inspectErr != nil && !errdefs.IsNotFound(inspectErr):
+		return runtimecontract.RuntimeUnknown, nil
+	case inspectErr == nil && state.Status == containerd.Running:
+		return runtimecontract.RuntimeRunning, nil
+	case inspectErr == nil && state.Status != containerd.Stopped &&
+		(errdefs.IsUnavailable(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+		return runtimecontract.RuntimeUnknown, nil
+	default:
+		return runtimecontract.RuntimeExited, err
+	}
+}
+
 // EnsureSandbox is idempotent for a Sandbox runtime identity. It returns the
 // existing managed runtime when a retry observes an already-created Sandbox.
 func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
@@ -303,6 +351,15 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 	config := &input.Sandbox
 	identity := config.Identity
+	unlock := r.lockMutation(identity.SandboxUID)
+	defer unlock()
+	anchor, err := r.readOwner(identity.SandboxUID)
+	if err != nil {
+		return nil, err
+	}
+	if anchor != nil && anchor.Deleting && runtimecontract.SameRuntimeIdentity(anchor.Identity, identity) {
+		return nil, fmt.Errorf("containerd deletion is still pending for %q", identity.SandboxUID)
+	}
 	inspectContext, finishInspect := startContainerdCreateStage(ctx, string(r.runtimeName), "inspect_existing")
 	existing, err := r.InspectSandbox(inspectContext, identity.SandboxUID)
 	inspectErr := err
@@ -318,18 +375,35 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			existing.UserProcessStartSource = fastletapi.UserProcessStartExistingRuntime
 			return existing, nil
 		}
+		if runtimecontract.IdentityOrder(identity, existing.Config.Identity) <= 0 {
+			return nil, runtimecontract.ErrSandboxIdentityMismatch
+		}
+		if err := r.checkPreviousPod(identity, existing.Config.Identity); err != nil {
+			return nil, err
+		}
 		klog.InfoS("replacing stale runtime owned by a previous Sandbox instance",
 			"sandbox", identity.SandboxUID,
 			"existingFastletPodUID", existing.Config.Identity.FastletPodUID,
 			"requestedFastletPodUID", identity.FastletPodUID,
 			"existingInstanceGeneration", existing.Config.Identity.InstanceGeneration,
 			"requestedInstanceGeneration", identity.InstanceGeneration)
-		if err := r.DeleteSandbox(ctx, identity.SandboxUID); err != nil {
+		if err := r.deleteOwnedSandbox(ctx, existing.Config.Identity); err != nil {
 			return nil, fmt.Errorf("replace stale Sandbox runtime: %w", err)
 		}
 		err = ErrSandboxNotFound
 	}
 	if !errors.Is(err, ErrSandboxNotFound) {
+		return nil, err
+	}
+	if anchor != nil && !runtimecontract.SameRuntimeIdentity(anchor.Identity, identity) {
+		if runtimecontract.IdentityOrder(identity, anchor.Identity) <= 0 {
+			return nil, runtimecontract.ErrSandboxIdentityMismatch
+		}
+		if err := r.deleteOwnedSandbox(ctx, anchor.Identity); err != nil {
+			return nil, err
+		}
+	}
+	if err := r.writeOwner(ownerRecord{Identity: identity, ActionsAPIVersion: config.ActionsAPIVersion}); err != nil {
 		return nil, err
 	}
 	allocation := fastletapi.RuntimeAllocation{}
@@ -348,11 +422,27 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		}
 	}
 	metadata, createErr := r.CreateSandbox(ctx, input, allocation)
-	if createErr != nil && r.networkManager != nil {
-		releaseErr := r.networkManager.Release(ctx, owner)
-		return nil, errors.Join(createErr, releaseErr)
+	if createErr == nil {
+		return metadata, nil
 	}
-	return metadata, createErr
+	return r.cleanupFailedCreate(ctx, identity, createErr)
+}
+
+func (r *Driver) cleanupFailedCreate(ctx context.Context, identity fastletapi.SandboxIdentity, createErr error) (*SandboxMetadata, error) {
+	// A lost task-start response can leave the exact attempt running.
+	// Keep its slot and let the retry re-observe it before deciding teardown.
+	probe, stop := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer stop()
+	observed, err := r.InspectSandbox(probe, identity.SandboxUID)
+	if err == nil && observed.Observation == runtimecontract.RuntimeRunning && runtimecontract.SameRuntimeIdentity(observed.Config.Identity, identity) {
+		return observed, nil
+	}
+	if err != nil && !errors.Is(err, ErrSandboxNotFound) {
+		return nil, errors.Join(createErr, err)
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer cancel()
+	return nil, errors.Join(createErr, r.deleteOwnedSandbox(cleanup, identity))
 }
 
 func userProcessStartAfterTaskStart(instance *infra.PreparedInstance, observedAt time.Time) (time.Time, fastletapi.UserProcessStartSource) {
@@ -630,10 +720,30 @@ func (r *Driver) SetNodeCleanupClient(client nodecleanup.RuntimeProcessCleaner) 
 	r.nodeCleanup = client
 }
 
+var mutationHashSeed = maphash.MakeSeed()
+
+func (r *Driver) lockMutation(sandboxID string) func() {
+	lock := &r.mutations[maphash.String(mutationHashSeed, sandboxID)%uint64(len(r.mutations))]
+	lock.Lock()
+	return lock.Unlock
+}
+
 func (r *Driver) DeleteSandbox(ctx context.Context, sandboxID string) error {
+	unlock := r.lockMutation(sandboxID)
+	defer unlock()
+	return r.deleteSandboxByUID(ctx, sandboxID)
+}
+
+func (r *Driver) deleteSandboxByUID(ctx context.Context, sandboxID string) error {
 	var owner fastletnetwork.Owner
 	if r.networkManager != nil {
-		if slot, exists := r.networkManager.Lookup(sandboxID); exists {
+		anchor, err := r.readOwner(sandboxID)
+		if err != nil {
+			return err
+		}
+		if anchor != nil {
+			owner = r.networkOwner(&fastletapi.RuntimeSandboxConfig{Identity: anchor.Identity})
+		} else if slot, exists := r.networkManager.Lookup(sandboxID); exists {
 			owner = slot.Owner
 		}
 	}
@@ -646,13 +756,15 @@ func (r *Driver) DeleteSandbox(ctx context.Context, sandboxID string) error {
 			infraErr = fmt.Errorf("remove Infra instance state: %w", err)
 		}
 	}
-	var networkErr error
+	if infraErr != nil {
+		return infraErr
+	}
 	if r.networkManager != nil && owner.SandboxUID != "" {
 		if err := r.networkManager.Release(ctx, owner); err != nil {
-			networkErr = fmt.Errorf("release network slot: %w", err)
+			return fmt.Errorf("release network slot: %w", err)
 		}
 	}
-	return errors.Join(infraErr, networkErr)
+	return r.forgetOwner(sandboxID)
 }
 
 func (r *Driver) deleteContainerdSandbox(ctx context.Context, sandboxID string) error {
@@ -720,12 +832,20 @@ func (r *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*Sandbox
 	ctx = r.withNamespace(ctx)
 	container, err := r.client.LoadContainer(ctx, sandboxID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
+		if errdefs.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
+		}
+		return nil, fmt.Errorf("load container %q: %w", sandboxID, err)
 	}
 	info, err := container.Info(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read container %q: %w", sandboxID, err)
 	}
+	return inspectContainer(ctx, container, info)
+}
+
+func inspectContainer(ctx context.Context, container containerd.Container, info containers.Container) (*SandboxMetadata, error) {
+	sandboxID := container.ID()
 	metadata := &SandboxMetadata{
 		Config: fastletapi.RuntimeSandboxConfig{
 			Desired: fastletapi.SandboxDesiredSpec{
@@ -752,16 +872,32 @@ func (r *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*Sandbox
 		ContainerID: sandboxID,
 		CreatedAt:   info.CreatedAt.Unix(),
 		Phase:       "stopped",
+		Observation: runtimecontract.RuntimeExited,
 	}
 	metadata.Config.Limits.PIDs, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/resource-pids"], 10, 64)
 	metadata.Config.Identity.InstanceGeneration, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/instance-generation"], 10, 64)
 	metadata.Config.Identity.AssignmentAttempt, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/assignment-attempt"], 10, 64)
 	metadata.Config.Identity.RouteGeneration, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/route-generation"], 10, 64)
-	if task, taskErr := container.Task(ctx, nil); taskErr == nil {
-		metadata.PID = int(task.Pid())
-		if status, statusErr := task.Status(ctx); statusErr == nil {
-			metadata.Phase = string(status.Status)
+	task, err := container.Task(ctx, nil)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return metadata, nil
 		}
+		return nil, fmt.Errorf("read task for container %q: %w", sandboxID, err)
+	}
+	status, err := task.Status(ctx)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return metadata, nil
+		}
+		return nil, fmt.Errorf("read task status for container %q: %w", sandboxID, err)
+	}
+	metadata.PID = int(task.Pid())
+	metadata.Phase = string(status.Status)
+	if status.Status == containerd.Running {
+		metadata.Observation = runtimecontract.RuntimeRunning
+	} else if status.Status != containerd.Stopped {
+		metadata.Observation = runtimecontract.RuntimeUnknown
 	}
 	return metadata, nil
 }
@@ -779,7 +915,8 @@ func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 		network := metadata.Allocation.Network
 		slot, exists := r.networkManager.Lookup(identity.SandboxUID)
 		if !exists || network.SlotID == "" || network.SlotID != slot.ID ||
-			network.NamespacePath != slot.HostNetNSPath || network.IP != slot.IP {
+			network.NamespacePath != slot.HostNetNSPath || network.IP != slot.IP ||
+			(identity.FastletPodUID != "" && slot.OwnerPodUID != identity.FastletPodUID) {
 			return fmt.Errorf("%w: runtime sandbox %s does not match its durable network descriptor", fastletnetwork.ErrStateInconsistent, identity.SandboxUID)
 		}
 		owners = append(owners, r.networkOwner(&metadata.Config))
@@ -828,18 +965,24 @@ func (r *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, 
 	if err != nil {
 		return nil, err
 	}
+	return r.readManagedInventory(ctx, containers)
+}
+
+func (r *Driver) readManagedInventory(ctx context.Context, containers []containerd.Container) ([]*SandboxMetadata, error) {
 	managed := make([]*SandboxMetadata, 0, len(containers))
 	for _, container := range containers {
 		info, err := container.Info(ctx)
-		if err != nil || info.Labels["fast-sandbox.io/managed"] != "true" {
-			continue
-		}
-		if r.fastletPodUID != "" && info.Labels["fast-sandbox.io/fastlet-uid"] != r.fastletPodUID {
-			continue
-		}
-		metadata, err := r.InspectSandbox(ctx, container.ID())
 		if err != nil {
+			return nil, fmt.Errorf("containerd inventory is incomplete at %q: %w", container.ID(), err)
+		}
+		if info.Labels["fast-sandbox.io/managed"] != "true" ||
+			(r.fastletPodUID != "" && info.Labels["fast-sandbox.io/fastlet-uid"] != r.fastletPodUID) ||
+			(r.fastletNamespace != "" && info.Labels["fast-sandbox.io/sandbox-namespace"] != r.fastletNamespace) {
 			continue
+		}
+		metadata, err := inspectContainer(ctx, container, info)
+		if err != nil {
+			return nil, err
 		}
 		managed = append(managed, metadata)
 	}

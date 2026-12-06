@@ -44,9 +44,9 @@ func (m *SandboxManager) initializeInfraInstance(ctx context.Context, metadata *
 	network := metadata.Allocation.Network
 	if network.IP != "" {
 		instance, err = m.infraManager.InitializeInstance(ctx, &metadata.Config, network.IP)
-	} else if provider, ok := m.runtime.(AccessDescriptorProvider); ok {
+	} else if provider := m.capabilities.Access; provider != nil {
 		var access dataplane.AccessDescriptor
-		access, err = provider.GetAccessDescriptor(identity.SandboxUID)
+		access, err = provider.GetAccessDescriptor(ctx, identity)
 		if err == nil {
 			switch access.Kind {
 			case dataplane.AccessKindDirectIP:
@@ -100,7 +100,7 @@ func (m *SandboxManager) startDataPlaneReconcile(ctx context.Context, metadata *
 	m.dataPlaneWorkers[sandboxUID] = dataPlaneWorker{metadata: metadata, cancel: cancel}
 	m.mu.Unlock()
 
-	go func() {
+	m.StartWorker(func() {
 		defer func() {
 			cancel()
 			m.mu.Lock()
@@ -154,7 +154,7 @@ func (m *SandboxManager) startDataPlaneReconcile(ctx context.Context, metadata *
 			}
 			retryDelay = min(retryDelay*2, maxDataPlaneRetry)
 		}
-	}()
+	})
 }
 
 // monitorDataPlaneHealth keeps a named component routable only while its

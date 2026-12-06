@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"k8s.io/klog/v2"
 )
@@ -127,7 +128,9 @@ func (ExecProcessRunner) start(cgroupPath, workingDir, name string, args []strin
 }
 
 type execProcess struct {
-	command *exec.Cmd
+	command  *exec.Cmd
+	waitOnce sync.Once
+	waitErr  error
 }
 
 func (p *execProcess) PID() int {
@@ -148,7 +151,8 @@ func (p *execProcess) Wait() error {
 	if p.command.Process == nil {
 		return nil
 	}
-	return p.command.Wait()
+	p.waitOnce.Do(func() { p.waitErr = p.command.Wait() })
+	return p.waitErr
 }
 
 // launchConfig is the immutable per-Sandbox Firecracker launch plan.

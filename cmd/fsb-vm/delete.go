@@ -43,13 +43,15 @@ func runDelete(ctx context.Context, sandboxID string) error {
 	layout := newSandboxLayout(sandboxID)
 	state, err := readState(layout.home)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read ownership for sandbox %q: %w", sandboxID, err)
+		}
 		if !pathExists(layout.home) && !pathExists(layout.runtime) {
 			return fmt.Errorf("sandbox %q not found", sandboxID)
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "warning: ignoring unreadable state of sandbox %s: %v\n", sandboxID, err)
-		}
 		state = sandboxState{SandboxID: sandboxID}
+	} else if state.SandboxID != sandboxID {
+		return fmt.Errorf("sandbox state owner %q does not match %q", state.SandboxID, sandboxID)
 	}
 
 	ublkd := newUblkdClient(global.ublkdSocket)
@@ -72,25 +74,14 @@ type deviceReleaser interface {
 	Release(ctx context.Context, devID int) error
 }
 
-// releaseSandbox frees every resource of a sandbox, shared by delete and by
-// the create rollback. Resources are identified by the sandbox layout, not by
-// recorded numbers alone: Firecracker by its verified process identity (or,
-// if the PID was never recorded, by its unique --api-sock argument) and the
-// ublk devices by the config path ublkd lists them under. Each released
-// resource is cleared from state as it goes; the returned error lists the
-// steps that still hold resources.
-func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLayout, state *sandboxState) error {
-	var failures []error
-	persist := func() {
-		// The home may already be gone (a create that crashed before its
-		// first write); there is nothing to record into then.
-		if !pathExists(layout.home) {
-			return
-		}
-		if err := writeState(layout.home, state); err != nil {
-			failures = append(failures, err)
-		}
-	}
+type sandboxStorageReleaser interface {
+	deviceReleaser
+	FenceAdd(ctx context.Context, config string) error
+}
+
+// releaseSandbox composes process teardown with storage cleanup for delete and
+// create rollback. Stop must prove that the VM is no longer using its devices.
+func releaseSandbox(ctx context.Context, ublkd sandboxStorageReleaser, layout sandboxLayout, state *sandboxState) error {
 	alias, err := sharedSnapfilesAlias(layout.home)
 	if err != nil {
 		return err
@@ -102,15 +93,45 @@ func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLay
 		state.SharedSnapfiles = alias
 	}
 	state.Phase = phaseDeleting
-	persist()
-
-	// The VMM holds both devices open; nothing below is safe while it runs.
+	if err := persistDeleteState(layout, state); err != nil {
+		return err
+	}
 	if err := stopFirecracker(state.Firecracker, layout.apiSocket); err != nil {
-		return errors.Join(append(failures, fmt.Errorf("stop firecracker: %w", err))...)
+		return fmt.Errorf("stop firecracker: %w", err)
 	}
 	state.Firecracker = nil
-	persist()
+	if err := persistDeleteState(layout, state); err != nil {
+		return err
+	}
+	return releaseSandboxStorage(ctx, ublkd, layout, state)
+}
 
+func persistDeleteState(layout sandboxLayout, state *sandboxState) error {
+	if !pathExists(layout.home) {
+		return nil
+	}
+	return writeState(layout.home, state)
+}
+
+// releaseSandboxStorage retires private attachments and then drops the attempt's
+// shared lease. A missing device path in the durable record can mean that the
+// daemon is still handling the request, even if its caller has exited.
+func releaseSandboxStorage(ctx context.Context, ublkd sandboxStorageReleaser, layout sandboxLayout, state *sandboxState) (resultErr error) {
+	defer func() {
+		resultErr = errors.Join(resultErr, persistDeleteState(layout, state))
+	}()
+	if state.Rootfs != nil && state.Rootfs.DevPath == "" {
+		if err := ublkd.FenceAdd(ctx, layout.rootfsConfig); err != nil {
+			return fmt.Errorf("resolve pending rootfs attachment: %w", err)
+		}
+	}
+	if state.SharedSnapfiles == "" && state.Snapfiles != nil && state.Snapfiles.DevPath == "" {
+		if err := ublkd.FenceAdd(ctx, layout.snapfilesConfig); err != nil {
+			return fmt.Errorf("resolve pending snapfiles attachment: %w", err)
+		}
+	}
+
+	var failures []error
 	if err := os.Remove(layout.rootfsLink); err != nil && !os.IsNotExist(err) {
 		failures = append(failures, fmt.Errorf("remove rootfs drive link: %w", err))
 	}
@@ -126,32 +147,21 @@ func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLay
 	if err != nil {
 		return errors.Join(append(failures, fmt.Errorf("list ublkd devices: %w", err))...)
 	}
-	rootfsMatches, err := releaseOwnedDevices(ctx, ublkd, devices, layout.rootfsConfig)
-	if err != nil {
+	if _, err := releaseOwnedDevices(ctx, ublkd, devices, layout.rootfsConfig); err != nil {
 		failures = append(failures, fmt.Errorf("release rootfs device: %w", err))
-	} else if state.Rootfs != nil && state.Rootfs.addOutcomeUnknown && rootfsMatches == 0 {
-		failures = append(failures, fmt.Errorf("ublkd add of %s may still be in flight; keeping its backing files", layout.rootfsConfig))
 	} else {
 		state.Rootfs = nil
 	}
-	// The snapfiles device stays attached while its filesystem is mounted.
 	if unmountErr == nil && state.SharedSnapfiles == "" {
-		snapfilesMatches, releaseErr := releaseOwnedDevices(ctx, ublkd, devices, layout.snapfilesConfig)
-		if releaseErr != nil {
-			failures = append(failures, fmt.Errorf("release snapfiles device: %w", releaseErr))
-		} else if state.Snapfiles != nil && state.Snapfiles.addOutcomeUnknown && snapfilesMatches == 0 {
-			failures = append(failures, fmt.Errorf("ublkd add of %s may still be in flight; keeping its backing files", layout.snapfilesConfig))
+		if _, err := releaseOwnedDevices(ctx, ublkd, devices, layout.snapfilesConfig); err != nil {
+			failures = append(failures, fmt.Errorf("release snapfiles device: %w", err))
 		} else {
 			state.Snapfiles = nil
 		}
 	}
-	// Only drop the shared lease after the VMM is stopped and private devices released.
 	if len(failures) == 0 {
-		if err := releaseSharedSnapfilesLease(layout.home, state); err != nil {
-			failures = append(failures, err)
-		}
+		return releaseSharedSnapfilesLease(layout.home, state)
 	}
-	persist()
 	return errors.Join(failures...)
 }
 

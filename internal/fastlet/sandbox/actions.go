@@ -243,7 +243,7 @@ func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachme
 	m.runtimeMessages[sandboxUID] = message
 	metadata.ActionTerminalFailed = true
 	m.recordDiagnosticLocked(sandboxUID, "error", "action", "fail-sandbox", fmt.Sprintf("handler %s triggered FailSandbox: %s", handlerName, message))
-	_, supportsDurableFailure := m.runtime.(RuntimeTerminalFailureHandler)
+	supportsDurableFailure := m.capabilities.TerminalFailure != nil
 	if !supportsDurableFailure {
 		if m.terminalFailureWorkers[sandboxUID] == metadata {
 			m.mu.Unlock()
@@ -256,7 +256,7 @@ func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachme
 		metadata.Phase = sandboxStateRuntimeFailureCleanup
 		m.signalReadinessChangedLocked()
 		m.mu.Unlock()
-		go m.reclaimFailedActionSandbox(sandboxUID, metadata)
+		m.StartWorker(func() { m.reclaimFailedActionSandbox(sandboxUID, metadata) })
 		return
 	}
 	m.mu.Unlock()
@@ -291,7 +291,7 @@ func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected 
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("remove route after FailSandbox: %v", err))
 		return
 	}
-	if err := m.runtime.DeleteSandbox(ctx, sandboxUID); err != nil {
+	if err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity); err != nil {
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("delete runtime after FailSandbox: %v", err))
 		return
 	}

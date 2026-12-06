@@ -18,6 +18,7 @@ const (
 	// sandboxStateRuntimeFailed retains only the terminal identity; runtime
 	// resources no longer consume admission capacity.
 	sandboxStateRuntimeFailed = "runtime-failed"
+	sandboxStateRuntimeExited = "runtime-exited"
 )
 
 const (

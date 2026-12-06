@@ -175,7 +175,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		require.NoError(t, cg.Prepare())
 		require.NoError(t, driver.SetRuntimeCgroupManager(cg))
 	}
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(driver, cfg)
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(driver.Backend(), driver, cfg)
 	require.NoError(t, err)
 	sums := map[string]string{}
 	kernelEntry, err := artifacts.FileEntry(kernel, sums)

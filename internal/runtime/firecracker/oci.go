@@ -23,6 +23,7 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
 	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/ocistorage"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
@@ -214,23 +215,27 @@ func redactOCIRegistryCredential(message string, credential registryconfig.Crede
 	return strings.NewReplacer(replacements...).Replace(message)
 }
 
-func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmstate, memory string, resultErr error) {
+func ociSandboxLayout(ociRoot, id string) ocistorage.Layout {
+	return ocistorage.NewLayout(filepath.Join(ociRoot, "sandboxes", id))
+}
+
+func (d *Driver) attachOCI(ctx context.Context, id, image string) (state ocistorage.State, resultErr error) {
 	invocation, err := d.ociTemplateInput(image, id)
 	if err != nil {
-		return "", "", "", err
+		return ocistorage.State{}, err
 	}
 	dir := filepath.Join(d.ociRoot(), "inputs")
 	if err = os.MkdirAll(dir, 0700); err != nil {
-		return "", "", "", err
+		return ocistorage.State{}, err
 	}
 	file := filepath.Join(dir, id+".json")
 	if err = os.WriteFile(file, invocation.input, 0600); err != nil {
-		return "", "", "", err
+		return ocistorage.State{}, err
 	}
 	defer os.Remove(file)
-	home := filepath.Join(d.ociRoot(), "sandboxes", id)
-	if _, err = os.Stat(home); !errors.Is(err, os.ErrNotExist) {
-		return "", "", "", fmt.Errorf("OCI sandbox home already exists or is inaccessible: %s", home)
+	layout := ociSandboxLayout(d.ociRoot(), id)
+	if _, err = os.Stat(layout.Home); !errors.Is(err, os.ErrNotExist) {
+		return ocistorage.State{}, fmt.Errorf("OCI sandbox home already exists or is inaccessible: %s", layout.Home)
 	}
 	// fsb-vm rolls back normal failures. Retry teardown if it retained resources,
 	// or if attachment succeeded but reading the resulting state fails.
@@ -242,27 +247,19 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 	args := append(invocation.args, "create", "--prepare-only", "-f", file)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	if err != nil {
-		return "", "", "", fmt.Errorf("attach OCI template: %w: %s", err, output)
+		return ocistorage.State{}, fmt.Errorf("attach OCI template: %w: %s", err, output)
 	}
 	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
 		klog.V(2).InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
 	}
-	var state struct {
-		Rootfs struct {
-			Path string `json:"dev_path"`
-		} `json:"rootfs_device"`
-	}
-	raw, err := os.ReadFile(filepath.Join(home, "state.json"))
+	state, err = layout.ReadState()
 	if err != nil {
-		return "", "", "", err
-	}
-	if err = json.Unmarshal(raw, &state); err != nil {
-		return "", "", "", err
+		return ocistorage.State{}, err
 	}
 	if state.Rootfs.Path == "" {
-		return "", "", "", fmt.Errorf("OCI attachment state has no rootfs device")
+		return ocistorage.State{}, fmt.Errorf("OCI attachment state has no rootfs device")
 	}
-	return state.Rootfs.Path, filepath.Join(home, "mnt/vmstate.bin"), filepath.Join(home, "mnt/memfile"), nil
+	return state, nil
 }
 
 // Platform metadata comes from the prepared files, backed by the OCI config
@@ -276,7 +273,7 @@ type ociAttachment struct {
 	duration                time.Duration
 }
 
-func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference string, config *fastletapi.RuntimeSandboxConfig) (attachment ociAttachment, resultErr error) {
+func (d *Driver) prepareOCIRestore(ctx context.Context, reference string, config *fastletapi.RuntimeSandboxConfig) (attachment ociAttachment, resultErr error) {
 	started := time.Now()
 	ctx, span := observability.Start(ctx, "fastlet.firecracker.oci.prepare")
 	defer func() {
@@ -284,26 +281,25 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 		observability.End(span, resultErr)
 	}()
 	id := config.Identity.SandboxUID
-	// Record ownership before CLI side effects for crash recovery.
-	if err := saveStateAtomic(directory, &SandboxState{Config: *config, Phase: PhaseStarting}); err != nil {
-		return attachment, err
-	}
-	var err error
-	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference)
+	state, err := d.attachOCI(ctx, id, reference)
 	if err != nil {
 		return attachment, err
 	}
+	layout := ociSandboxLayout(d.ociRoot(), id)
+	attachment.rootfs = state.Rootfs.Path
+	attachment.vmstate = filepath.Join(layout.BundleDir, "vmstate.bin")
+	attachment.memory = filepath.Join(layout.BundleDir, "memfile")
 	defer func() {
 		if resultErr != nil {
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	attachment.metadata, err = readPreparedOCIMetadata(d.ociRoot(), id)
+	attachment.metadata, err = readPreparedOCIMetadata(layout, state)
 	if err != nil {
 		return attachment, err
 	}
 	metadata := attachment.metadata
-	attachment.vmm, err = d.preparedVMM(ctx, id, metadata)
+	attachment.vmm, err = d.preparedVMM(ctx, state.VMM, metadata)
 	if err != nil {
 		return attachment, err
 	}
@@ -329,9 +325,9 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 	return attachment, nil
 }
 
-func readPreparedOCIMetadata(ociRoot, id string) (ociRestoreMetadata, error) {
+func readPreparedOCIMetadata(layout ocistorage.Layout, state ocistorage.State) (ociRestoreMetadata, error) {
 	var metadata ociRestoreMetadata
-	raw, err := readPreparedOCIManifest(ociRoot, id)
+	raw, err := layout.ReadManifest()
 	if err != nil {
 		return metadata, err
 	}
@@ -344,31 +340,20 @@ func readPreparedOCIMetadata(ociRoot, id string) (ociRestoreMetadata, error) {
 	}
 	// Pair resolution authenticates checkpoint ownership through the OCI
 	// manifest. The embedded platform manifest must agree before admission.
-	stateRaw, err := os.ReadFile(filepath.Join(ociRoot, "sandboxes", id, "state.json"))
-	if err != nil {
-		return metadata, err
-	}
-	var state struct {
-		Metadata             json.RawMessage `json:"template_metadata"`
-		RootfsMetadataSHA256 string          `json:"rootfs_metadata_sha256"`
-	}
-	if err := json.Unmarshal(stateRaw, &state); err != nil {
-		return metadata, err
-	}
 	if state.RootfsMetadataSHA256 != "" {
 		if !metadata.IsRootfsOnly() || artifacts.SHA256Of(raw) != state.RootfsMetadataSHA256 {
 			return metadata, fmt.Errorf("%w: prepared RootfsOnly VM manifest disagrees with OCI metadata", ErrInvalidConfig)
 		}
 		return metadata, nil
 	}
-	pair, err := ocitemplate.Decode(state.Metadata)
+	pair, err := ocitemplate.Decode(state.TemplateMetadata)
 	if err != nil || pair == nil || pair.Metadata != nil {
 		return metadata, fmt.Errorf("%w: fsb-vm prepared state has no valid OCI artifact", ErrInvalidConfig)
 	}
 	var envelope struct {
 		Checkpoint *artifacts.CheckpointOwner `json:"checkpoint"`
 	}
-	if err := json.Unmarshal(state.Metadata, &envelope); err != nil {
+	if err := json.Unmarshal(state.TemplateMetadata, &envelope); err != nil {
 		return metadata, err
 	}
 	owner := envelope.Checkpoint
@@ -383,11 +368,11 @@ func readPreparedOCIMetadata(ociRoot, id string) (ociRestoreMetadata, error) {
 }
 
 func readPreparedOCIManifest(ociRoot, id string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(ociRoot, "sandboxes", id, "mnt", snapshotManifestName))
+	return ociSandboxLayout(ociRoot, id).ReadManifest()
 }
 func (d *Driver) releaseOCI(ctx context.Context, id string) error {
-	home := filepath.Join(d.ociRoot(), "sandboxes", id)
-	if _, err := os.Stat(home); errors.Is(err, os.ErrNotExist) {
+	layout := ociSandboxLayout(d.ociRoot(), id)
+	if _, err := os.Stat(layout.Home); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	args := append(d.fsbArgs(), "delete", id)

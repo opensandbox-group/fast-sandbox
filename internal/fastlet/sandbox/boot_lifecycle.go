@@ -47,16 +47,16 @@ func (m *SandboxManager) deliveryForCreate(input *fastletapi.EnsureSandboxInput)
 		return nil, false
 	}
 	if restore := input.Sandbox.Desired.Restore; restore != nil {
-		delivery, ok := m.runtime.(CheckpointDelivery)
-		if !ok {
+		delivery := m.capabilities.CheckpointDelivery
+		if delivery == nil {
 			return nil, false
 		}
 		return func(ctx context.Context) (ImageDeliveryStatus, error) {
 			return delivery.DeliverCheckpoint(ctx, restore)
 		}, true
 	}
-	delivery, ok := m.runtime.(ImageDelivery)
-	if !ok {
+	delivery := m.capabilities.ImageDelivery
+	if delivery == nil {
 		return nil, false
 	}
 	return func(ctx context.Context) (ImageDeliveryStatus, error) {
@@ -84,7 +84,7 @@ func (m *SandboxManager) parkForImageDelivery(ctx context.Context, req *fastleta
 	if placeholder.Phase == sandboxStateTerminating {
 		delete(m.createDeletePending, sandboxUID)
 		admission := m.admissionStatusLocked()
-		go m.asyncDelete(ctx, sandboxUID, placeholder)
+		m.StartWorker(func() { m.asyncDelete(ctx, sandboxUID, placeholder) })
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while image delivery was starting", false), admission)
 	}
@@ -125,10 +125,10 @@ func (m *SandboxManager) startImageBootWorker(ctx context.Context, metadata *San
 	reqCopy := *req
 	reqCopy.ActionBindings = append([]fastletapi.ActionBindingInput(nil), req.ActionBindings...)
 	inputCopy := *input
-	go func() {
+	m.StartWorker(func() {
 		defer cancel()
 		m.runImageBootWorker(ctx, metadata, &reqCopy, &inputCopy, started)
-	}()
+	})
 }
 
 // runImageBootWorker polls the async image delivery until it commits, boots
@@ -152,7 +152,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		}
 		m.mu.Unlock()
 		if terminating {
-			go m.asyncDelete(ctx, uid, metadata)
+			m.StartWorker(func() { m.asyncDelete(ctx, uid, metadata) })
 		}
 	}()
 

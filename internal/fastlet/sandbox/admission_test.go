@@ -939,6 +939,65 @@ func TestEnsureFailureReleasesCapacity(t *testing.T) {
 	require.Equal(t, 1, admission.Running)
 }
 
+type createOwnerGate struct{ err error }
+
+func (g *createOwnerGate) CheckCreateOwner(context.Context, fastletapi.SandboxIdentity) error {
+	return g.err
+}
+
+func TestPreviousPodBlocksActionRegistrationUntilJanitorReclaimsIt(t *testing.T) {
+	rt := newAdmissionRuntime()
+	caller := &strictDeleteActionCaller{}
+	actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
+		Name: "egress", TargetHTTPPort: 18080,
+	}}, actionapi.APIVersionV2, caller)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	actions.Start(ctx)
+	require.Eventually(t, actions.Ready, time.Second, 10*time.Millisecond)
+	manager, err := NewSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions,
+	})
+	require.NoError(t, err)
+	gate := &createOwnerGate{runtimecontract.ErrPreviousOwnerPending}
+	manager.capabilities.CreateOwner = gate
+	request := ensureRequest("sandbox-a", 2, 3)
+	request.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: "{}"}}
+	response, err := manager.CreateSandbox(ctx, request)
+	requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
+	ensures, deletes := rt.counts()
+	require.Zero(t, ensures)
+	require.Zero(t, deletes)
+	caller.mu.Lock()
+	registered, retired := caller.ownerSet, caller.retired
+	caller.mu.Unlock()
+	require.False(t, registered)
+	require.False(t, retired)
+	gate.err = nil
+	response, err = manager.CreateSandbox(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
+}
+
+func TestPreviousOwnerPendingRejectsWithoutDeletingAndAllowsRetry(t *testing.T) {
+	rt := newAdmissionRuntime()
+	rt.ensureError = runtimecontract.ErrPreviousOwnerPending
+	manager := newAdmissionManager(t, rt, 1)
+	request := ensureRequest("sandbox-a", 2, 1)
+	response, err := manager.CreateSandbox(context.Background(), request)
+	requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
+	_, deletes := rt.counts()
+	require.Zero(t, deletes)
+	rt.mu.Lock()
+	rt.ensureError = nil
+	rt.mu.Unlock()
+	_, err = manager.CreateSandbox(context.Background(), request)
+	require.NoError(t, err)
+}
+
 func TestFailedCreateCleanupIsRetriedBySameIdentity(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	runtime.ensureError = errors.New("create failed")
@@ -1527,7 +1586,10 @@ func TestRecoveryBlocksReadinessAndRestoresCapacity(t *testing.T) {
 
 func TestRoutePublicationContinuesAfterRuntimeReadyWithoutRecreatingRuntime(t *testing.T) {
 	runtime := newAdmissionRuntime()
-	publisher := &admissionRoutePublisher{applyError: errors.New("proxy control unavailable")}
+	publishGate := make(chan struct{})
+	releasePublish := sync.OnceFunc(func() { close(publishGate) })
+	t.Cleanup(releasePublish)
+	publisher := &admissionRoutePublisher{applyError: errors.New("proxy control unavailable"), applyBlock: publishGate}
 	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
@@ -1539,6 +1601,7 @@ func TestRoutePublicationContinuesAfterRuntimeReadyWithoutRecreatingRuntime(t *t
 	require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
 	require.Equal(t, fastletapi.RuntimeStateReady, response.Sandbox.Runtime.State)
 	require.Equal(t, fastletapi.DataPlaneStatePublishing, response.Sandbox.DataPlane.State)
+	releasePublish()
 	ensures, _ := runtime.counts()
 	require.Equal(t, 1, ensures)
 	require.Eventually(t, func() bool {

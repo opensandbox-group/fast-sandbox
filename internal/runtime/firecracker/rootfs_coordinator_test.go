@@ -124,6 +124,27 @@ func TestRootfsSnapshotPreservesExtensionsAndDropsMemory(t *testing.T) {
 	require.Nil(t, decoded.Platform.ResourceLimits)
 }
 
+func TestWriteRootfsCapturedManifestDropsFullMemoryProvenance(t *testing.T) {
+	manifest := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 256, RootfsSizeMiB: 1024, RootfsDriveID: "rootfs", RootfsDrivePath: "rootfs.dev"}, "6.1.177", "", artifacts.CPUTemplateNone)
+	manifest.Compatibility.CPUArch = artifacts.HostCPUArch()
+	manifest.Compatibility.FirecrackerVersion = "1.17.0"
+	manifest.Kernel.SHA256 = strings.Repeat("c", 64)
+	manifest.Kernel.Cmdline = "root=/dev/vda rw"
+	manifest.MemorySnapshot = &artifacts.VMMemorySnapshot{Type: artifacts.MemorySnapshotTypeDiff, LogicalBytes: 4096, AllocatedBytes: 512}
+	raw, err := artifacts.MarshalVMManifest(manifest)
+	require.NoError(t, err)
+
+	staging := t.TempDir()
+	_, err = writeRootfsCapturedManifest(staging, raw, manifest, fastletapi.SandboxRuntimeLimits{})
+	require.NoError(t, err)
+	captured, err := os.ReadFile(filepath.Join(staging, snapshotManifestName))
+	require.NoError(t, err)
+	rootfs, err := artifacts.DecodeVMManifest(captured)
+	require.NoError(t, err)
+	require.True(t, rootfs.IsRootfsOnly())
+	require.Nil(t, rootfs.MemorySnapshot)
+}
+
 func TestRootfsPublicationRetainsOwnerAfterSourceDeletion(t *testing.T) {
 	t.Setenv(ociSnapshotRepositoryEnv, "registry.example/snapshots")
 	root := t.TempDir()

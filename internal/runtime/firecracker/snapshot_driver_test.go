@@ -1250,9 +1250,16 @@ func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
 	spans := observabilitytest.Install(t)
 	fixture, _ := newSnapshotFixture(t)
 	sandboxID := seedRunningSandbox(t, fixture, PhaseRunning)
+	directory, err := sandboxDir(fixture.stateRoot, sandboxID)
+	require.NoError(t, err)
+	state, err := loadState(directory)
+	require.NoError(t, err)
+	state.PID = 777
+	require.NoError(t, saveState(directory, state))
+	fixture.driver.probeProcess = func(int) error { return os.ErrNotExist }
 
 	ctx, caller := observability.Start(t.Context(), "fastlet.delete.worker")
-	err := fixture.driver.DeleteSandbox(ctx, sandboxID)
+	err = fixture.driver.DeleteSandbox(ctx, sandboxID)
 	caller.End()
 	require.NoError(t, err)
 

@@ -1,4 +1,4 @@
-package firecracker
+package directvm
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // ensureLoopDevices creates the loop device nodes the rootfs loop mount
@@ -46,24 +47,24 @@ func ensureLoopDevices() error {
 	return nil
 }
 
-// deliverGuestInfra performs the GuestCopy Infra delivery by mounting the
+// DeliverOfflineInfra performs the GuestCopy Infra delivery by mounting the
 // per-instance rootfs and copying every prepared artifact to its guest
 // destination (sandbox-init, infra.json, component mappings).
 // Kernel-journaled writes survive the guest's later read-write mount, which
 // non-journaled debugfs writes do not. OCI block devices are mounted directly;
 // native rootfs files require a loop device.
-func deliverGuestInfra(ctx context.Context, runner fastletnetwork.CommandRunner, rootfsImage string, instance fastletinfra.PreparedInstance, blockDevice bool) error {
+func DeliverOfflineInfra(ctx context.Context, runner fastletnetwork.CommandRunner, rootfsImage string, instance fastletinfra.PreparedInstance, blockDevice bool) error {
 	if runner == nil {
-		return fmt.Errorf("%w: command runner is required for Infra delivery", ErrInvalidConfig)
+		return fmt.Errorf("%w: command runner is required for Infra delivery", runtimecontract.ErrInvalidConfig)
 	}
 	if len(instance.Mounts) == 0 {
 		return nil
 	}
-	mountpoint, err := os.MkdirTemp("", "fc-infra")
+	mountpoint, err := os.MkdirTemp("", "sandbox-infra")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(mountpoint)
+	defer os.Remove(mountpoint)
 	args := []string{rootfsImage, mountpoint}
 	if !blockDevice {
 		if err := ensureLoopDevices(); err != nil {
@@ -88,7 +89,7 @@ func deliverGuestInfra(ctx context.Context, runner fastletnetwork.CommandRunner,
 		}
 		// The runner executes on the Fastlet's container filesystem: use the
 		// container-visible path (GuestSource, e.g. /opt/fast-sandbox/infra)
-		// and fall back to the host path. deliverGuestInfra runs inside the
+		// and fall back to the host path. DeliverOfflineInfra runs inside the
 		// pod, so a host view like /var/lib/kubelet/... is not reachable.
 		source := mount.GuestSource
 		if source == "" {

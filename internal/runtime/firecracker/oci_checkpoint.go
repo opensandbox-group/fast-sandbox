@@ -185,23 +185,12 @@ func persistSnapshotOwner(staging string, owner fastletapi.SandboxIdentity) erro
 	return syncCaptureDirectory(filepath.Dir(staging))
 }
 
-func (d *Driver) publishOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, kind fastletapi.SnapshotKind, onPublishing func()) (result *runtimecontract.SnapshotResult, resultErr error) {
-	// Preparation writes ownership metadata into staging before packing starts.
-	// Keep cleanup ownership here until preparation succeeds; otherwise a
-	// failed metadata write can orphan a full-snapshot staging directory.
-	prepared := false
-	defer func() {
-		if prepared {
-			return
-		}
-		resultErr = errors.Join(resultErr, d.cleanupSnapshotStaging(ctx, plan.staging))
-	}()
+func (d *Driver) prepareOCISnapshotPublication(ctx context.Context, plan dumpPlan) (ociPublication, error) {
 	publication, err := prepareOCIPublication(plan)
 	if err != nil {
-		return nil, err
+		return ociPublication{}, errors.Join(err, d.cleanupSnapshotStaging(ctx, plan.staging))
 	}
-	prepared = true
-	return d.publishPreparedOCISnapshot(ctx, plan, sizeBytes, publication, onPublishing)
+	return publication, nil
 }
 
 func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func()) (*runtimecontract.SnapshotResult, error) {
