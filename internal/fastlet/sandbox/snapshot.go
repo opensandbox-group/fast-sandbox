@@ -26,15 +26,17 @@ import (
 // upload, which can legitimately take minutes for multi-GiB memory files.
 var snapshotWorkerTimeout = 30 * time.Minute
 
+// postPublishAckTTL bounds how long an unacknowledged terminal snapshot's local
+// pins can keep ActivePublishingTasks > 0 when the runtime does not implement
+// SnapshotPinObserver. Matches Firecracker's defaultPostPublishPinTTL.
+var postPublishAckTTL = 10 * time.Minute
+
 // snapshotTask is the in-memory state of one snapshot task keyed by the
 // SandboxSnapshot UID (template snapshots) or the pause checkpoint task id
-// (checkpoints). Tasks are deliberately ephemeral: a Fastlet restart loses
-// them and the control plane terminates or retries the intent instead of
-// resuming a half-published artifact set (snapshots are non-reentrant).
-// Terminal tasks are retained until the object is deleted (the finalizer
-// cleanup path removes them): the map is bounded by the number of snapshots
-// ever taken toward this Fastlet since start, which is accepted as a small,
-// inspectable leak.
+// (checkpoints). Pre-Publishing tasks are ephemeral and lost on restart;
+// locally pinned Publishing tasks are persisted by the runtime and
+// reconstructed on same-Pod restart so uploads resume without losing pins.
+// Terminal tasks remain inspectable until DeleteSnapshot acknowledges cleanup.
 type snapshotTask struct {
 	mode            fastletapi.SnapshotMode
 	identity        fastletapi.SnapshotIdentity
@@ -644,8 +646,11 @@ func (m *SandboxManager) snapshotTemplateConflictLocked(req *fastletapi.CreateSn
 
 // activePublishingTasksLocked counts snapshot/checkpoint tasks that are still
 // uploading or holding unacknowledged local cache pins until control-plane
-// DeleteSnapshot/DeleteCheckpoint completes.
+// DeleteSnapshot/DeleteCheckpoint completes or the post-publish safety TTL
+// releases those pins.
 func (m *SandboxManager) activePublishingTasksLocked() int {
+	now := m.clock.Now()
+	observer, hasObserver := m.runtime.(SnapshotPinObserver)
 	count := 0
 	for _, task := range m.snapshots {
 		if !fastletapi.SnapshotPhaseTerminal(task.phase) {
@@ -653,6 +658,15 @@ func (m *SandboxManager) activePublishingTasksLocked() int {
 			continue
 		}
 		if task.phase == fastletapi.SnapshotPhaseSucceeded && task.localConsumable {
+			if hasObserver {
+				if !observer.HasRetainedPublishingPin(task.snapshotID) {
+					task.localConsumable = false
+					continue
+				}
+			} else if postPublishAckTTL > 0 && !task.completedAt.IsZero() && now.Sub(task.completedAt) >= postPublishAckTTL {
+				task.localConsumable = false
+				continue
+			}
 			count++
 		}
 	}

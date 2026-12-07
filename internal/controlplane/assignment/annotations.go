@@ -212,7 +212,7 @@ func MatchesPauseFence(sandbox *apiv1alpha2.Sandbox, requestID string, expectedG
 	if fence.RequestID != requestID || fence.PreGeneration != expectedGeneration {
 		return false
 	}
-	return sandbox.Generation == fence.PreGeneration || sandbox.Generation == fence.PreGeneration+1
+	return sandbox.Generation == fence.PreGeneration+1
 }
 
 // ResolvedResourceAnnotations returns the canonical diagnostic projection of

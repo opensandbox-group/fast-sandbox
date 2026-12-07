@@ -690,9 +690,6 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		klog.FromContext(ctx).Info("sandbox assigned and runtime observed", "sandbox", sandbox.Name, "fastlet", assigned.Status.Placement.FastletName, "runtimeState", observed.Runtime.State)
 	}
 	if observationReady(assigned, observed) {
-		if _, relErr := r.releaseSatisfiedPlacementAffinity(ctx, assigned); relErr != nil {
-			klog.FromContext(ctx).Error(relErr, "Failed to release satisfied placement affinity on Ready Sandbox", "sandbox", assigned.Name)
-		}
 		return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil

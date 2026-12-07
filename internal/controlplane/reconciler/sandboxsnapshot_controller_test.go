@@ -997,3 +997,51 @@ func TestSnapshotReconcilePublishingConvergesWhenSourceSandboxFailsOrIsDeleted(t
 		})
 	}
 }
+
+func TestSnapshotReconcileRetriesTransientTerminalAck(t *testing.T) {
+	digest := strings.Repeat("e", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "snap-ack-retry", Namespace: "default", UID: "snapshot-uid-ack-retry",
+			Annotations: map[string]string{assignment.AnnotationRequestID: "req-ack-retry"},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			Mode:       apiv1alpha2.SandboxSnapshotModeFull,
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotCreateStatus = &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-id-ack",
+		Mode:            fastletapi.SnapshotModeFull,
+		Phase:           fastletapi.SnapshotPhaseSucceeded,
+		LocalConsumable: true,
+		ManifestRef:     manifestRef,
+		ArtifactDigest:  digest,
+		SizeBytes:       2048,
+	}
+	harness.fastlet.snapshotDeleteErr = &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "recovering", Retryable: true}
+	harness.fastlet.mu.Unlock()
+
+	// Finalizer + trigger observes Succeeded; DeleteSnapshot ack fails transiently and requeues.
+	_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-ack-retry"))
+	require.NoError(t, err)
+	res, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-ack-retry"))
+	require.NoError(t, err)
+	require.Equal(t, SnapshotRetryInterval, res.RequeueAfter)
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-ack-retry").Status.Phase)
+
+	// Next reconcile retries DeleteSnapshot even though CR is already terminal, then stops requeuing.
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotDeleteErr = nil
+	harness.fastlet.mu.Unlock()
+	res, err = harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-ack-retry"))
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+
+	harness.fastlet.mu.Lock()
+	require.Equal(t, 2, harness.fastlet.snapshotDeleteCall)
+	harness.fastlet.mu.Unlock()
+}

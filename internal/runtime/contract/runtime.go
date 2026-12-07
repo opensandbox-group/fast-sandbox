@@ -319,3 +319,9 @@ type SnapshotPublishRecoverer interface {
 	RecoverPublishingTasks(ctx context.Context) ([]RecoveredPublishingTask, error)
 	ResumePublishingTask(ctx context.Context, snapshotID string) (*SnapshotResult, error)
 }
+
+// SnapshotPinObserver is an optional Snapshotter extension reporting whether a
+// terminal snapshot still holds post-publish local cache pins on disk.
+type SnapshotPinObserver interface {
+	HasRetainedPublishingPin(snapshotID string) bool
+}

@@ -31,6 +31,7 @@ const (
 	defaultMaxPublishingPinnedBytes   = 16 << 30
 	defaultOCIPushRetryInitialBackoff = 2 * time.Second
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
+	defaultDetachedPublishTimeout     = 6 * time.Hour
 	defaultPostPublishPinTTL          = 10 * time.Minute
 	publishTaskFileName               = ".publish-task.json"
 	publishTaskRecordVersion          = 1
@@ -344,6 +345,22 @@ func (d *Driver) postPublishPinExpiry() time.Duration {
 	return defaultPostPublishPinTTL
 }
 
+func (d *Driver) detachedPublishCeiling() time.Duration {
+	if d.ociPublishMaxDuration > 0 {
+		return d.ociPublishMaxDuration
+	}
+	return defaultDetachedPublishTimeout
+}
+
+// HasRetainedPublishingPin reports whether post-publish local cache pins for
+// snapshotID are still held on disk (neither acknowledged nor TTL-expired).
+func (d *Driver) HasRetainedPublishingPin(snapshotID string) bool {
+	d.publishingMu.Lock()
+	defer d.publishingMu.Unlock()
+	_, ok := d.retainedPins[snapshotID]
+	return ok
+}
+
 func (d *Driver) protectStaging(staging string) {
 	if staging == "" {
 		return
@@ -409,6 +426,20 @@ func (d *Driver) retainPublishingPin(snapshotID, staging string, release func())
 	d.publishingMu.Unlock()
 }
 
+// finalizePostPublishPin persists PublishedRemotely, prunes bulky staging
+// artifacts only when that write succeeds (preserving restart recovery), and
+// hands off .cache-pins to the post-publish safety TTL until DeleteSnapshot.
+func (d *Driver) finalizePostPublishPin(snapshotID, staging string, record persistedPublishTask, release func()) {
+	record.PublishedRemotely = true
+	if writeErr := writePublishTaskAtomic(staging, record); writeErr != nil {
+		klog.ErrorS(writeErr, "failed to persist PublishedRemotely state; skipping staging prune to preserve restart recovery",
+			"snapshotID", snapshotID, "staging", staging)
+	} else {
+		prunePostPublishStaging(staging)
+	}
+	d.retainPublishingPin(snapshotID, staging, release)
+}
+
 func (d *Driver) expireRetainedPin(snapshotID, staging string) {
 	d.publishingMu.Lock()
 	entry, ok := d.retainedPins[snapshotID]
@@ -420,7 +451,11 @@ func (d *Driver) expireRetainedPin(snapshotID, staging string) {
 	delete(d.protectedStaging, staging)
 	d.publishingMu.Unlock()
 	if staging != "" {
-		_ = os.RemoveAll(staging)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := d.cleanupSnapshotStaging(cleanupCtx, staging); err != nil {
+			klog.ErrorS(err, "expired publishing pin staging cleanup failed", "snapshotID", snapshotID, "staging", staging)
+		}
 	}
 	if entry.release != nil {
 		entry.release()
@@ -694,10 +729,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		// Retain .cache-pins and pin budget until control-plane ack invokes
 		// DeleteSnapshot, so concurrent LocalOnly creates never race with LRU
 		// eviction before Succeeded/Published is observed.
-		taskRecord.PublishedRemotely = true
-		_ = writePublishTaskAtomic(plan.staging, taskRecord)
-		prunePostPublishStaging(plan.staging)
-		d.retainPublishingPin(plan.snapshotID, plan.staging, releasePinBudget)
+		d.finalizePostPublishPin(plan.snapshotID, plan.staging, taskRecord, releasePinBudget)
 		releasePinBudget = nil
 		preserveStaging = true
 	}
@@ -782,18 +814,42 @@ func (d *Driver) pushPreparedOCIWithRetry(
 ) error {
 	shouldRetry := kind == fastletapi.SnapshotKindCheckpoint && localConsumable
 	retryBackoff, maxBackoff := d.ociPushRetryBackoff()
+	ceiling := d.detachedPublishCeiling()
+	var deadline time.Time
+	if shouldRetry && ceiling > 0 {
+		deadline = time.Now().Add(ceiling)
+	}
 	for attempt := 1; ; attempt++ {
-		err := ocitemplate.PushPrepared(ctx, prepared, artifactsDir, credentials, pushOptions...)
+		attemptCtx := ctx
+		var cancelAttempt context.CancelFunc
+		if !deadline.IsZero() {
+			attemptCtx, cancelAttempt = context.WithDeadline(ctx, deadline)
+		}
+		err := ocitemplate.PushPrepared(attemptCtx, prepared, artifactsDir, credentials, pushOptions...)
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
 		if err == nil {
 			return nil
 		}
-		if !shouldRetry || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if !shouldRetry || ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return err
+		}
+		if !deadline.IsZero() && (time.Now().After(deadline) || errors.Is(attemptCtx.Err(), context.DeadlineExceeded)) {
+			return fmt.Errorf("checkpoint background publish exceeded %s ceiling: %w", ceiling, err)
 		}
 		klog.ErrorS(err, "OCI checkpoint push failed while locally pinned; retrying with backoff",
 			"snapshotID", plan.snapshotID, "manifestRef", prepared.Published.Reference,
 			"attempt", attempt, "backoff", retryBackoff.String())
-		timer := time.NewTimer(retryBackoff)
+		sleep := retryBackoff
+		if !deadline.IsZero() {
+			if remaining := time.Until(deadline); remaining <= 0 {
+				return fmt.Errorf("checkpoint background publish exceeded %s ceiling: %w", ceiling, err)
+			} else if sleep > remaining {
+				sleep = remaining
+			}
+		}
+		timer := time.NewTimer(sleep)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -923,6 +979,9 @@ func (d *Driver) cacheOCICheckpointWithPin(ctx context.Context, staging, snapsho
 // durable .publish-task.json records so unexpected same-Pod restarts preserve
 // cache pins and resume background uploads.
 func (d *Driver) RecoverPublishingTasks(ctx context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+	d.publishingMu.Lock()
+	d.deferStagingOrphanCleanup = false
+	d.publishingMu.Unlock()
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	podUID := d.podUID
@@ -939,6 +998,9 @@ func (d *Driver) RecoverPublishingTasks(ctx context.Context) ([]runtimecontract.
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
+		d.publishingMu.Lock()
+		d.deferStagingOrphanCleanup = true
+		d.publishingMu.Unlock()
 		return nil, err
 	}
 	var recovered []runtimecontract.RecoveredPublishingTask
@@ -1150,10 +1212,7 @@ func (d *Driver) ResumePublishingTask(ctx context.Context, snapshotID string) (*
 		}
 		return nil, fmt.Errorf("resume OCI snapshot publish: %w", pushErr)
 	}
-	rec.record.PublishedRemotely = true
-	_ = writePublishTaskAtomic(rec.staging, rec.record)
-	prunePostPublishStaging(rec.staging)
-	d.retainPublishingPin(rec.record.SnapshotID, rec.staging, releasePinBudget)
+	d.finalizePostPublishPin(rec.record.SnapshotID, rec.staging, rec.record, releasePinBudget)
 	releasePinBudget = nil
 	preserveStaging = true
 	return &runtimecontract.SnapshotResult{

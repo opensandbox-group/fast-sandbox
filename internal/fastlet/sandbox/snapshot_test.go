@@ -979,3 +979,103 @@ func TestRecoverReconstructsPublishingTasksAndResumesUpload(t *testing.T) {
 		return curErr == nil && cur.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
 	}, 2*time.Second, 10*time.Millisecond)
 }
+
+type pinObserverStubRuntime struct {
+	*stubPublishRecovererRuntime
+	mu       sync.Mutex
+	retained map[string]bool
+}
+
+func (r *pinObserverStubRuntime) HasRetainedPublishingPin(snapshotID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.retained[snapshotID]
+}
+
+type testAdvanceClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testAdvanceClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testAdvanceClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func TestActivePublishingTasksUnblocksAfterPinExpiryOrTTL(t *testing.T) {
+	t.Run("driver-pin-observer-clears-count-when-ttl-expires", func(t *testing.T) {
+		base := &stubPublishRecovererRuntime{
+			snapshotRuntime: newSnapshotRuntime(),
+			recovered: []RecoveredPublishingTask{
+				{
+					Identity:         snapshotIdentityFor("uid-retained"),
+					SnapshotID:       "snap-retained",
+					Kind:             fastletapi.SnapshotKindCheckpoint,
+					Mode:             fastletapi.SnapshotModeFull,
+					LocalConsumable:  true,
+					AlreadyPublished: true,
+				},
+			},
+		}
+		rt := &pinObserverStubRuntime{
+			stubPublishRecovererRuntime: base,
+			retained:                    map[string]bool{"snap-retained": true},
+		}
+		manager, err := NewSandboxManagerWithConfig(rt, SandboxManagerConfig{
+			Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, manager.Recover(t.Context()))
+
+		resp, err := manager.SetDraining(&fastletapi.SetDrainingRequest{Draining: true, DrainID: "d-1", FastletPodUID: "pod-a"})
+		require.NoError(t, err)
+		require.Equal(t, 1, resp.ActivePublishingTasks)
+
+		// Simulate driver post-publish pin TTL expiring without a control-plane DeleteSnapshot ack.
+		rt.mu.Lock()
+		rt.retained["snap-retained"] = false
+		rt.mu.Unlock()
+
+		resp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{Draining: true, DrainID: "d-1", FastletPodUID: "pod-a"})
+		require.NoError(t, err)
+		require.Zero(t, resp.ActivePublishingTasks, "expired driver pin must unblock drain even if ack was lost")
+	})
+
+	t.Run("clock-ttl-fallback-clears-count-without-observer", func(t *testing.T) {
+		clk := &testAdvanceClock{now: time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)}
+		base := &stubPublishRecovererRuntime{
+			snapshotRuntime: newSnapshotRuntime(),
+			recovered: []RecoveredPublishingTask{
+				{
+					Identity:         snapshotIdentityFor("uid-ttl"),
+					SnapshotID:       "snap-ttl",
+					Kind:             fastletapi.SnapshotKindTemplate,
+					Mode:             fastletapi.SnapshotModeFull,
+					LocalConsumable:  true,
+					AlreadyPublished: true,
+				},
+			},
+		}
+		manager, err := NewSandboxManagerWithConfig(base, SandboxManagerConfig{
+			Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true, Clock: clk,
+		})
+		require.NoError(t, err)
+		require.NoError(t, manager.Recover(t.Context()))
+
+		resp, err := manager.SetDraining(&fastletapi.SetDrainingRequest{Draining: true, DrainID: "d-2", FastletPodUID: "pod-a"})
+		require.NoError(t, err)
+		require.Equal(t, 1, resp.ActivePublishingTasks)
+
+		clk.Advance(postPublishAckTTL + time.Second)
+		resp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{Draining: true, DrainID: "d-2", FastletPodUID: "pod-a"})
+		require.NoError(t, err)
+		require.Zero(t, resp.ActivePublishingTasks, "postPublishAckTTL fallback must unblock drain when ack is lost")
+	})
+}

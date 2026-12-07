@@ -24,6 +24,7 @@ import (
 	"k8s.io/klog/v2"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote/auth"
+	"oras.land/oras-go/v2/registry/remote/errcode"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -180,11 +181,7 @@ func (r *SandboxReconciler) probeRemoteOCICheckpoint(ctx context.Context, sandbo
 		return false, nil
 	}
 	var secret corev1.Secret
-	err := r.Get(ctx, client.ObjectKey{Namespace: sandbox.Namespace, Name: registrySecretName(sandbox.Spec.PoolRef)}, &secret)
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: sandbox.Namespace, Name: registrySecretName(sandbox.Spec.PoolRef)}, &secret); err != nil {
 		return false, err
 	}
 	compiled, err := registryconfig.ParseCompiled(secret.Data[registryconfig.SecretKey])
@@ -230,7 +227,7 @@ func (r *SandboxReconciler) handlePublishingCheckpointLoss(
 		published, probeErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
 		if probeErr != nil {
 			klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently; deferring CheckpointPublishLost",
-				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", probeErr.Error())
+				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "reason", redactRemoteProbeError(probeErr))
 			return ctrl.Result{RequeueAfter: PauseRetryInterval}, nil
 		}
 		if published {
@@ -246,6 +243,26 @@ func (r *SandboxReconciler) handlePublishingCheckpointLoss(
 		}
 	}
 	return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMessage)
+}
+
+func redactRemoteProbeError(err error) string {
+	var response *errcode.ErrorResponse
+	switch {
+	case err == nil:
+		return ""
+	case apierrors.IsNotFound(err):
+		return "registry secret not found"
+	case apierrors.IsForbidden(err):
+		return "registry secret access forbidden"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "probe timed out"
+	case errors.Is(err, context.Canceled):
+		return "probe canceled"
+	case errors.As(err, &response):
+		return fmt.Sprintf("registry HTTP %d", response.StatusCode)
+	default:
+		return fmt.Sprintf("probe error (%T)", err)
+	}
 }
 
 // probePublishingCheckpoint inspects a Publishing checkpoint on its producing

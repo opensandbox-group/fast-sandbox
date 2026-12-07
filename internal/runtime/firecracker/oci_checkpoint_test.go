@@ -1110,3 +1110,110 @@ func TestRecoverPublishingTaskInvalidatesCorruptedLocalArtifacts(t *testing.T) {
 	require.Contains(t, tasks[0].FailedMessage, missingBlob)
 	require.NoDirExists(t, staging, "corrupted staging must be reclaimed after invalidation")
 }
+
+func TestExpireRetainedPinUsesCleanupSnapshotStagingAndReleasesBudget(t *testing.T) {
+	stateRoot := t.TempDir()
+	eventsFile := filepath.Join(t.TempDir(), "events.log")
+	installFakePublishCLI(t, fakePublishCLIConfig{eventsFile: eventsFile, stateRoot: stateRoot})
+
+	d := &Driver{postPublishPinTTL: 25 * time.Millisecond}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	staging := snapshotStagingPath(stateRoot, "pod-a", "snap-expire", true)
+	require.NoError(t, os.MkdirAll(filepath.Join(staging, ".cache-pins"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ".pack-resources-active"), []byte("1"), 0o600))
+
+	release, ok := d.reservePublishingPinBudget(4096)
+	require.True(t, ok)
+	d.retainPublishingPin("snap-expire", staging, release)
+	require.True(t, d.HasRetainedPublishingPin("snap-expire"))
+
+	require.Eventually(t, func() bool {
+		if d.HasRetainedPublishingPin("snap-expire") {
+			return false
+		}
+		if _, statErr := os.Stat(staging); !os.IsNotExist(statErr) {
+			return false
+		}
+		d.publishingMu.Lock()
+		released := d.publishingTasks == 0 && d.publishingPinnedBytes == 0
+		d.publishingMu.Unlock()
+		return released
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Contains(t, readEventLines(t, eventsFile), "cleanup-pack:"+staging,
+		"expireRetainedPin must invoke cleanupSnapshotStaging to release active pack resources")
+}
+
+func TestPushPreparedOCIWithRetryRespectsDetachedCeiling(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "true")
+
+	var attempts atomic.Int32
+	regHandler := registrytest.New()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") {
+			attempts.Add(1)
+			http.Error(w, "registry outage", http.StatusBadRequest)
+			return
+		}
+		regHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	installOCIRegistryConfig(t, registryconfig.Credential{Host: host, PlainHTTP: true})
+
+	stateRoot := t.TempDir()
+	staging := filepath.Join(stateRoot, snapshotStagingDir, "pod-a", "ckpt-ceil")
+	require.NoError(t, os.MkdirAll(staging, 0o700))
+	stagePackedFullCheckpoint(t, staging, "ckpt-ceil", nil, "")
+
+	eventsFile := filepath.Join(t.TempDir(), "events.log")
+	installFakePublishCLI(t, fakePublishCLIConfig{eventsFile: eventsFile, stateRoot: stateRoot})
+
+	d := &Driver{
+		ociPushRetryInitial:   5 * time.Millisecond,
+		ociPushRetryMax:       10 * time.Millisecond,
+		ociPublishMaxDuration: 250 * time.Millisecond,
+	}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	_, pushErr := d.publishPreparedOCISnapshot(t.Context(), dumpPlan{
+		staging:    staging,
+		snapshotID: "ckpt-ceil",
+	}, 2048, fastletapi.SnapshotKindCheckpoint, ociPublication{
+		source:      "oci://" + host + "/ns/base:v1",
+		destination: host + "/ns/base:ckpt-ceil",
+	}, nil)
+	require.Error(t, pushErr)
+	require.Contains(t, pushErr.Error(), "ceiling")
+	require.GreaterOrEqual(t, attempts.Load(), int32(2), "should retry transient failures before hitting detached ceiling")
+}
+
+func TestRecoverPublishingTasksErrorDefersOrphanStagingCleanup(t *testing.T) {
+	stateRoot := t.TempDir()
+	// Make stagingRoot a regular file so os.ReadDir fails cleanly regardless of UID/root.
+	stagingRoot := filepath.Join(stateRoot, snapshotStagingDir, "pod-a")
+	require.NoError(t, os.MkdirAll(filepath.Dir(stagingRoot), 0o700))
+	require.NoError(t, os.WriteFile(stagingRoot, []byte("not-a-dir"), 0o600))
+
+	d := &Driver{}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	_, err := d.RecoverPublishingTasks(t.Context())
+	require.Error(t, err)
+
+	// Swap in a real directory with an orphan staging entry and verify
+	// reclaimOrphanedSnapshotStaging defers cleanup while deferStagingOrphanCleanup is set.
+	require.NoError(t, os.Remove(stagingRoot))
+	preserved := filepath.Join(stagingRoot, "uninspected-staging")
+	require.NoError(t, os.MkdirAll(preserved, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(preserved, "keep"), []byte("1"), 0o600))
+
+	d.reclaimOrphanedSnapshotStaging(t.Context(), stateRoot, "pod-a")
+	require.FileExists(t, filepath.Join(preserved, "keep"),
+		"orphan staging cleanup must be deferred after a failed RecoverPublishingTasks")
+}
