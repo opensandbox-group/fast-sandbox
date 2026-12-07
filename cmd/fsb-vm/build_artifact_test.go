@@ -138,6 +138,38 @@ func TestInstallFile(t *testing.T) {
 	}
 }
 
+func TestInstallFileRenamesInPlaceOnSameFilesystem(t *testing.T) {
+	parent := t.TempDir()
+	layout := artifactLayout{root: filepath.Join(parent, "artifacts")}
+	source := filepath.Join(parent, "work.zfile")
+	payload := bytes.Repeat([]byte("zfile"), 4096)
+	if err := os.WriteFile(source, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	desc, err := layout.installFile(source, overlaybdZfileLayerMediaType, nil)
+	if err != nil {
+		t.Fatalf("installFile: %v", err)
+	}
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("same-filesystem installFile should move source, stat err=%v", err)
+	}
+	afterInfo, err := os.Stat(layout.blobPath(desc.Digest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatalf("same-filesystem installFile copied instead of renaming in place")
+	}
+	if afterInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("blob mode = %o, want 0600", afterInfo.Mode().Perm())
+	}
+}
+
 func TestImportVerifiedFile(t *testing.T) {
 	layout := artifactLayout{root: t.TempDir()}
 	source := filepath.Join(t.TempDir(), "overlaybd.commit")

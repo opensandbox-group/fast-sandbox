@@ -19,9 +19,12 @@ import (
 	specs "github.com/opencontainers/image-spec/specs-go"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
@@ -1216,4 +1219,137 @@ func TestRecoverPublishingTasksErrorDefersOrphanStagingCleanup(t *testing.T) {
 	d.reclaimOrphanedSnapshotStaging(t.Context(), stateRoot, "pod-a")
 	require.FileExists(t, filepath.Join(preserved, "keep"),
 		"orphan staging cleanup must be deferred after a failed RecoverPublishingTasks")
+}
+
+func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind) (int64, error) {
+	return assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir, kind, "", "")
+}
+
+func TestFinalizeStagedDumpSkipsRelocationForOCISpill(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	spillDir := t.TempDir()
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(spillDir, jailedDumpVMStateName), []byte("vmstate"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(spillDir, jailedDumpMemoryName), make([]byte, 8192), 0o600))
+
+	relocated := false
+	original := relocateSpilled
+	relocateSpilled = func(plan *dumpPlan, source, target string) error {
+		relocated = true
+		return original(plan, source, target)
+	}
+	t.Cleanup(func() { relocateSpilled = original })
+
+	plan := dumpPlan{
+		staging:     staging,
+		spillDir:    spillDir,
+		ociSnapshot: true,
+		spilled:     true,
+	}
+	_, dumpSpan := observability.Start(t.Context(), "fastlet.firecracker.snapshot.dump")
+	err := finalizeStagedDump(&plan, dumpSpan, spillDir, "")
+	dumpSpan.End()
+	require.NoError(t, err)
+	require.False(t, relocated, "OCI spill dump must not be copied onto StateRoot")
+	require.Equal(t, int64(8192), plan.memoryLogicalBytes)
+	require.FileExists(t, filepath.Join(spillDir, jailedDumpMemoryName), "spill dir stays intact until fsb-vm pack consumes it")
+	require.NoFileExists(t, filepath.Join(staging, memorySnapshotName))
+
+	recorded := spans.Named("fastlet.firecracker.snapshot.dump")
+	require.Len(t, recorded, 1)
+	require.Contains(t, recorded[0].Attributes(), attribute.Bool("fast_sandbox.spill_direct", true))
+	require.Contains(t, recorded[0].Attributes(), attribute.Int64("fast_sandbox.spill_relocate_ms", 0))
+}
+
+func TestPublishPreparedOCISnapshotDirectSpillAndPackTimingSpans(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "true")
+	spans := observabilitytest.Install(t)
+
+	regHandler := registrytest.New()
+	server := httptest.NewServer(regHandler)
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	installOCIRegistryConfig(t, registryconfig.Credential{Host: host, PlainHTTP: true})
+
+	stateRoot := t.TempDir()
+	staging := filepath.Join(stateRoot, snapshotStagingDir, "pod-a", "snap-spill")
+	require.NoError(t, os.MkdirAll(staging, 0o700))
+	stagePackedFullCheckpoint(t, staging, "snap-spill", nil, "")
+
+	spillDir := filepath.Join(t.TempDir(), "snap-spill")
+	require.NoError(t, os.MkdirAll(spillDir, 0o750))
+	spillVMState := filepath.Join(spillDir, jailedDumpVMStateName)
+	spillMemory := filepath.Join(spillDir, jailedDumpMemoryName)
+	require.NoError(t, os.WriteFile(spillVMState, []byte("vmstate"), 0o600))
+	require.NoError(t, os.WriteFile(spillMemory, []byte("memory"), 0o600))
+
+	packArgsFile := filepath.Join(t.TempDir(), "pack-args.txt")
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+cmd=""
+pin_dir=""
+for arg in "$@"; do
+    if [ "$arg" = "pack" ] || [ "$arg" = "cache-checkpoint" ]; then
+        cmd="$arg"
+    fi
+done
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--pin-dir" ]; then pin_dir="$arg"; fi
+    prev="$arg"
+done
+case "$cmd" in
+    pack)
+        printf '%s\n' "$@" > "$TEST_PACK_ARGS_FILE"
+        echo "fsb-vm pack timing: rootfs_ms=120 snap_capture_ms=340 snap_seal_ms=560 total_ms=900" >&2
+        ;;
+    cache-checkpoint)
+        mkdir -p "$pin_dir/manifests" "$pin_dir/blobs"
+        echo "pinned" > "$pin_dir/manifests/manifest.pin"
+        ;;
+esac
+`
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "fsb-vm"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEST_PACK_ARGS_FILE", packArgsFile)
+
+	d := &Driver{}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	_, err := d.publishPreparedOCISnapshot(t.Context(), dumpPlan{
+		staging:     staging,
+		snapshotID:  "snap-spill",
+		spillDir:    spillDir,
+		ociSnapshot: true,
+		spilled:     true,
+	}, 4096, fastletapi.SnapshotKindCheckpoint, ociPublication{
+		source:      "oci://" + host + "/ns/base:v1",
+		destination: host + "/ns/base:snap-spill",
+	}, func(info runtimecontract.SnapshotPublishingInfo) {
+		require.True(t, info.LocalConsumable)
+		require.NoDirExists(t, spillDir, "spill directory must be reclaimed as soon as fsb-vm pack completes")
+	})
+	require.NoError(t, err)
+
+	rawArgs, err := os.ReadFile(packArgsFile)
+	require.NoError(t, err)
+	args := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	require.Contains(t, args, "--vmstate-file")
+	require.Contains(t, args, spillVMState)
+	require.Contains(t, args, "--memory-file")
+	require.Contains(t, args, spillMemory)
+
+	packSpans := spans.Named("fastlet.firecracker.snapshot.oci_pack")
+	require.Len(t, packSpans, 1)
+	require.Contains(t, packSpans[0].Attributes(), attribute.Bool("fast_sandbox.spill_direct", true))
+	require.Contains(t, packSpans[0].Attributes(), attribute.Int64("fast_sandbox.pack_rootfs_ms", 120))
+	require.Contains(t, packSpans[0].Attributes(), attribute.Int64("fast_sandbox.pack_snapfiles_capture_ms", 340))
+	require.Contains(t, packSpans[0].Attributes(), attribute.Int64("fast_sandbox.pack_snapfiles_seal_ms", 560))
+
+	prepSpans := spans.Named("fastlet.firecracker.snapshot.oci_prepare_publish")
+	require.Len(t, prepSpans, 1)
+	require.Contains(t, prepSpans[0].Attributes(), attribute.Bool("fast_sandbox.local_consumable", true))
 }

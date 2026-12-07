@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -596,32 +597,68 @@ func emitOnPublishing(onPublishing func(runtimecontract.SnapshotPublishingInfo),
 	onPublishing(info)
 }
 
-func (d *Driver) packOCISnapshot(ctx context.Context, plan dumpPlan, destPlainHTTP bool) (raw []byte, producedMode fastletapi.SnapshotMode, resourceLimits *fastletapi.SandboxResourceVector, artifactsDir string, err error) {
+type ociPackResult struct {
+	raw            []byte
+	producedMode   fastletapi.SnapshotMode
+	resourceLimits *fastletapi.SandboxResourceVector
+	artifactsDir   string
+	spillDirect    bool
+	duration       time.Duration
+	timings        ociPackTiming
+	hasTimings     bool
+}
+
+func (d *Driver) packOCISnapshot(ctx context.Context, plan *dumpPlan, destPlainHTTP bool) (ociPackResult, error) {
 	manifestPath := filepath.Join(plan.staging, snapshotManifestName)
-	raw, err = os.ReadFile(manifestPath)
+	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return nil, "", nil, "", err
+		return ociPackResult{}, err
 	}
 	args := append(d.fsbArgsWithPlainHTTP(destPlainHTTP), "--build-work-dir", filepath.Join(plan.staging, "pack-work"), "--build-output-dir", filepath.Join(plan.staging, "artifacts"), "pack", "--bundle-dir", plan.staging, "--output", "snapshot:"+plan.snapshotID)
 	document, err := artifacts.DecodeVMManifest(raw)
 	if err != nil {
-		return nil, "", nil, "", err
+		return ociPackResult{}, err
 	}
 	// Report the artifact class from the manifest that was actually packed
 	// and published: the produced mode, not the caller's request.
-	producedMode = fastletapi.SnapshotModeFull
+	producedMode := fastletapi.SnapshotModeFull
 	if document.IsRootfsOnly() {
 		producedMode = fastletapi.SnapshotModeRootfsOnly
 		args = append(args, "--rootfs-only")
+	} else if plan.spillDirect() {
+		args = append(args, "--vmstate-file", plan.vmstateFilePath(), "--memory-file", plan.memoryFilePath())
 	}
-	resourceLimits = snapshotResourceLimits(document)
+	resourceLimits := snapshotResourceLimits(document)
+	spillDirect := plan.spillDirect()
+	packStarted := time.Now()
 	packCtx, finishPack := startStage(ctx, "snapshot.oci_pack")
+	packSpan := oteltrace.SpanFromContext(packCtx)
+	packSpan.SetAttributes(attribute.Bool("fast_sandbox.spill_direct", spillDirect))
 	output, packErr := exec.CommandContext(packCtx, "fsb-vm", args...).CombinedOutput()
+	plan.cleanupSpill()
+	packDuration := time.Since(packStarted)
+	packTimings, hasPackTimings := parseOCIPackTiming(output)
+	if hasPackTimings {
+		packSpan.SetAttributes(
+			attribute.Int64("fast_sandbox.pack_rootfs_ms", packTimings.rootfsMs),
+			attribute.Int64("fast_sandbox.pack_snapfiles_capture_ms", packTimings.snapCaptureMs),
+			attribute.Int64("fast_sandbox.pack_snapfiles_seal_ms", packTimings.snapSealMs),
+		)
+	}
 	finishPack(packErr)
 	if packErr != nil {
-		return nil, "", nil, "", fmt.Errorf("package OCI snapshot: %w: %s", packErr, output)
+		return ociPackResult{}, fmt.Errorf("package OCI snapshot: %w: %s", packErr, output)
 	}
-	return raw, producedMode, resourceLimits, filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID), nil
+	return ociPackResult{
+		raw:            raw,
+		producedMode:   producedMode,
+		resourceLimits: resourceLimits,
+		artifactsDir:   filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID),
+		spillDirect:    spillDirect,
+		duration:       packDuration,
+		timings:        packTimings,
+		hasTimings:     hasPackTimings,
+	}, nil
 }
 
 func resolveOCIPublicationProtocol(publication ociPublication) (ocitemplate.CredentialFunc, bool, error) {
@@ -649,6 +686,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	var releasePinBudget func()
 	preserveStaging := false
 	defer func() {
+		plan.cleanupSpill()
 		if preserveStaging {
 			return
 		}
@@ -665,15 +703,16 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	if err != nil {
 		return nil, err
 	}
-	raw, producedMode, resourceLimits, artifactsDir, err := d.packOCISnapshot(ctx, plan, destPlainHTTP)
+	packed, err := d.packOCISnapshot(ctx, &plan, destPlainHTTP)
 	if err != nil {
 		return nil, err
 	}
+	raw, producedMode, resourceLimits, artifactsDir := packed.raw, packed.producedMode, packed.resourceLimits, packed.artifactsDir
 	pushOptions := []ocitemplate.RepositoryOption{}
 	if destPlainHTTP {
 		pushOptions = append(pushOptions, ocitemplate.WithPlainHTTP(true))
 	}
-	prepared, localConsumable, pinBytes, release, err := d.prepareAndPinOCIPublish(ctx, plan, artifactsDir, sizeBytes, raw, publication, credentials, pushOptions)
+	prepared, localConsumable, pinBytes, release, prepTimings, err := d.prepareAndPinOCIPublish(ctx, plan, artifactsDir, sizeBytes, raw, publication, credentials, pushOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -733,11 +772,25 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		releasePinBudget = nil
 		preserveStaging = true
 	}
-	klog.FromContext(ctx).Info("firecracker snapshot published",
+	logFields := []any{
 		"snapshotId", plan.snapshotID, "backend", "oci", "mode", producedMode,
 		"manifestRef", ref, "sizeBytes", sizeBytes, "localConsumable", localConsumable,
-		"diffMemory", plan.diffMemory, "memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
-		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
+		"diffMemory", plan.diffMemory, "spillDirect", packed.spillDirect,
+		"memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
+		"pauseWindow", plan.pauseWindow.String(),
+		"pack", packed.duration.String(),
+		"preparePublish", prepTimings.prepareDuration.String(),
+		"cachePin", prepTimings.pinDuration.String(),
+		"publish", time.Since(publishStarted).String(),
+	}
+	if packed.hasTimings {
+		logFields = append(logFields,
+			"packRootfsMs", packed.timings.rootfsMs,
+			"packSnapCaptureMs", packed.timings.snapCaptureMs,
+			"packSnapSealMs", packed.timings.snapSealMs,
+		)
+	}
+	klog.FromContext(ctx).Info("firecracker snapshot published", logFields...)
 	return &runtimecontract.SnapshotResult{
 		SnapshotID:     plan.snapshotID,
 		ManifestRef:    ref,
@@ -746,6 +799,51 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		Mode:           producedMode,
 		ResourceLimits: resourceLimits,
 	}, nil
+}
+
+type ociPackTiming struct {
+	rootfsMs      int64
+	snapCaptureMs int64
+	snapSealMs    int64
+}
+
+func parseOCIPackTiming(output []byte) (ociPackTiming, bool) {
+	const prefix = "fsb-vm pack timing:"
+	var timing ociPackTiming
+	found := false
+	for _, line := range strings.Split(string(output), "\n") {
+		idx := strings.Index(line, prefix)
+		if idx < 0 {
+			continue
+		}
+		for _, field := range strings.Fields(line[idx+len(prefix):]) {
+			key, raw, ok := strings.Cut(field, "=")
+			if !ok {
+				continue
+			}
+			val, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				continue
+			}
+			switch key {
+			case "rootfs_ms":
+				timing.rootfsMs = val
+				found = true
+			case "snap_capture_ms":
+				timing.snapCaptureMs = val
+				found = true
+			case "snap_seal_ms":
+				timing.snapSealMs = val
+				found = true
+			}
+		}
+	}
+	return timing, found
+}
+
+type ociPrepareTimings struct {
+	prepareDuration time.Duration
+	pinDuration     time.Duration
 }
 
 func (d *Driver) prepareAndPinOCIPublish(
@@ -757,7 +855,19 @@ func (d *Driver) prepareAndPinOCIPublish(
 	publication ociPublication,
 	credentials ocitemplate.CredentialFunc,
 	pushOptions []ocitemplate.RepositoryOption,
-) (*ocitemplate.PreparedPublish, bool, int64, func(), error) {
+) (*ocitemplate.PreparedPublish, bool, int64, func(), ociPrepareTimings, error) {
+	var timings ociPrepareTimings
+	prepCtx, finishPrep := startStage(ctx, "snapshot.oci_prepare_publish")
+	prepSpan := oteltrace.SpanFromContext(prepCtx)
+	var prepErr error
+	defer func() {
+		prepSpan.SetAttributes(
+			attribute.Int64("fast_sandbox.prepare_ms", timings.prepareDuration.Milliseconds()),
+			attribute.Int64("fast_sandbox.cache_pin_ms", timings.pinDuration.Milliseconds()),
+		)
+		finishPrep(prepErr)
+	}()
+
 	pinBytes := publishingPinBytes(artifactsDir, sizeBytes)
 	release, budgetOK := d.reservePublishingPinBudget(pinBytes)
 	if !budgetOK {
@@ -767,15 +877,19 @@ func (d *Driver) prepareAndPinOCIPublish(
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	d.mu.RUnlock()
-	prepared, err := ocitemplate.PreparePublish(ctx, artifactsDir, publication.destination, raw, credentials, filepath.Join(stateRoot, "oci/blobs"), pushOptions...)
+	prepareStarted := time.Now()
+	prepared, err := ocitemplate.PreparePublishVerifiedStaging(prepCtx, artifactsDir, publication.destination, raw, credentials, filepath.Join(stateRoot, "oci/blobs"), pushOptions...)
+	timings.prepareDuration = time.Since(prepareStarted)
 	if err != nil {
 		if release != nil {
 			release()
 		}
-		return nil, false, 0, nil, fmt.Errorf("prepare OCI snapshot publish: %w", err)
+		prepErr = fmt.Errorf("prepare OCI snapshot publish: %w", err)
+		return nil, false, 0, nil, timings, prepErr
 	}
 	localConsumable := false
 	if budgetOK && prepared.LocalConsumable {
+		pinStarted := time.Now()
 		pinDir := filepath.Join(plan.staging, ".cache-pins")
 		namespace := ""
 		if plan.snapshotIdentity != nil {
@@ -783,19 +897,21 @@ func (d *Driver) prepareAndPinOCIPublish(
 		} else if plan.identity != nil {
 			namespace = plan.identity.Namespace
 		}
-		if pinErr := d.cacheOCICheckpointWithPin(ctx, plan.staging, plan.snapshotID, prepared.Published, pinDir, namespace); pinErr != nil {
+		if pinErr := d.cacheOCICheckpointWithPin(prepCtx, plan.staging, plan.snapshotID, prepared.Published, pinDir, namespace); pinErr != nil {
 			klog.ErrorS(pinErr, "OCI pre-publish local pin failed; degrading to LocalConsumable=false",
 				"snapshotID", plan.snapshotID, "manifestRef", prepared.Published.Reference)
 			_ = os.RemoveAll(pinDir)
 		} else {
 			localConsumable = true
 		}
+		timings.pinDuration = time.Since(pinStarted)
 	}
+	prepSpan.SetAttributes(attribute.Bool("fast_sandbox.local_consumable", localConsumable))
 	if !localConsumable && release != nil {
 		release()
 		release = nil
 	}
-	return prepared, localConsumable, pinBytes, release, nil
+	return prepared, localConsumable, pinBytes, release, timings, nil
 }
 
 // pushPreparedOCIWithRetry uploads a prepared OCI artifact. For locally

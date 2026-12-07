@@ -798,7 +798,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		}
 	}
 
-	syncFilesystems()
+	syncFilesystem(snapMount)
 	if err := unmount(snapMount); err != nil {
 		return err
 	}

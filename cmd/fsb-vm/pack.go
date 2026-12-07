@@ -12,7 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -32,9 +34,21 @@ const (
 	defaultSquashLayers    = 16
 )
 
+type packInputOverrides struct {
+	vmstateFile string
+	memoryFile  string
+}
+
+type packTiming struct {
+	rootfsMs      int64
+	snapCaptureMs int64
+	snapSealMs    int64
+}
+
 // pack exports an already captured checkpoint. It never boots a new VM.
 func newPackCommand() *cobra.Command {
 	var bundle, output string
+	var vmstateFile, memoryFile string
 	var maxLayers, squashLayers int
 	var rootfsOnly bool
 	cmd := &cobra.Command{Use: "pack", Short: "Package a captured snapshot as an OverlayBD artifact", RunE: func(cmd *cobra.Command, _ []string) error {
@@ -44,11 +58,19 @@ func newPackCommand() *cobra.Command {
 		if maxLayers <= squashLayers {
 			return fmt.Errorf("--max-rootfs-layers (%d) must exceed --squash-layers (%d)", maxLayers, squashLayers)
 		}
-		return packCapturedBundle(cmd.Context(), bundle, output, maxLayers, squashLayers, rootfsOnly)
+		if rootfsOnly && (vmstateFile != "" || memoryFile != "") {
+			return errors.New("--vmstate-file and --memory-file are incompatible with --rootfs-only")
+		}
+		return packCapturedBundleWithInputs(cmd.Context(), bundle, output, maxLayers, squashLayers, rootfsOnly, packInputOverrides{
+			vmstateFile: vmstateFile,
+			memoryFile:  memoryFile,
+		})
 	}}
 	cmd.Flags().BoolVar(&rootfsOnly, "rootfs-only", false, "package an explicit rootfsOnly template as a single rootfs image without RAM or VM state")
 	cmd.Flags().StringVar(&bundle, "bundle-dir", "", "captured checkpoint directory")
 	cmd.Flags().StringVar(&output, "output", "", "local logical output name:tag")
+	cmd.Flags().StringVar(&vmstateFile, "vmstate-file", "", "optional vmstate snapshot file path overriding <bundle-dir>/vmstate.snap")
+	cmd.Flags().StringVar(&memoryFile, "memory-file", "", "optional memory snapshot file path overriding <bundle-dir>/memory.snap")
 	cmd.Flags().IntVar(&maxLayers, "max-rootfs-layers", defaultMaxRootfsLayers, "squash the inherited rootfs layer chain once it reaches this many layers")
 	cmd.Flags().IntVar(&squashLayers, "squash-layers", defaultSquashLayers, "number of newest rootfs layers merged per squash")
 	_ = cmd.MarkFlagRequired("bundle-dir")
@@ -56,7 +78,8 @@ func newPackCommand() *cobra.Command {
 	return cmd
 }
 
-func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int, rootfsOnly bool) (resultErr error) {
+func packCapturedBundleWithInputs(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int, rootfsOnly bool, inputs packInputOverrides) (resultErr error) {
+	packStarted := time.Now()
 	releaseBundle, err := lockPackBundle(bundle)
 	if err != nil {
 		return err
@@ -69,7 +92,7 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	if err != nil {
 		return err
 	}
-	metadata, upper, err := validatePackBundleMode(bundle, rootfsOnly)
+	metadata, upper, err := validatePackBundleModeWithInputs(bundle, rootfsOnly, inputs)
 	if err != nil {
 		return err
 	}
@@ -80,13 +103,6 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	extras, err := packSnapshotExtras(bundle)
 	if err != nil {
 		return err
-	}
-	var rootfsConfig []byte
-	if rootfsOnly {
-		rootfsConfig, err = ocitemplate.EncodeRootfsConfig(minimalImageConfig(), metadata, extras)
-		if err != nil {
-			return err
-		}
 	}
 	name := sanitizeFileName(outputName)
 	release, err := tryLock(global.buildOutputDir, name)
@@ -112,29 +128,87 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	if err != nil {
 		return err
 	}
-	rootLayers, err := packRootfs(ctx, bundle, work, layout, upper)
-	if err != nil {
-		return err
-	}
 	if rootfsOnly {
-		rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers)
-		if err != nil {
-			return err
-		}
-		if err := writeRootfsMetadataImage(layout, output, rootLayers, rootfsConfig, upper.BaseLayers); err != nil {
-			return err
-		}
-		return publishArtifactLayout(layout, final)
+		return packRootfsOnlyBundle(ctx, bundle, work, layout, final, output, metadata, extras, upper, maxLayers, squashLayers, packStarted)
 	}
 	var snapParentPtr *ocitemplate.SnapfilesParent
 	if hasSnapParent {
 		snapParentPtr = &snapParent
 	}
-	snapLayers, snapBaseLayers, err := captureAndSealSnapfiles(ctx, bundle, work, layout, metadata, extras, snapParentPtr, activeMarker, maxLayers, squashLayers, undo)
+	return packFullBundle(ctx, bundle, work, layout, final, output, metadata, extras, upper, snapParentPtr, inputs, activeMarker, maxLayers, squashLayers, undo, packStarted)
+}
+
+func packRootfsOnlyBundle(ctx context.Context, bundle, work string, layout, final artifactLayout, output outputNames, metadata []byte, extras map[string]string, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int, packStarted time.Time) error {
+	rootfsConfig, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), metadata, extras)
 	if err != nil {
 		return err
 	}
+	rootfsStarted := time.Now()
+	rootLayers, err := packRootfs(ctx, bundle, work, layout, upper)
+	rootfsMs := time.Since(rootfsStarted).Milliseconds()
+	if err != nil {
+		return err
+	}
+	if err := mergePackRemoteSources(layout.root, upper, nil); err != nil {
+		return err
+	}
+	rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers)
+	if err != nil {
+		return err
+	}
+	if err := writeRootfsMetadataImage(layout, output, rootLayers, rootfsConfig, upper.BaseLayers); err != nil {
+		return err
+	}
+	if err := publishArtifactLayout(layout, final); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "fsb-vm pack timing: rootfs_ms=%d snap_capture_ms=0 snap_seal_ms=0 total_ms=%d\n",
+		rootfsMs, time.Since(packStarted).Milliseconds())
+	return nil
+}
+
+func packFullBundle(ctx context.Context, bundle, work string, layout, final artifactLayout, output outputNames, metadata []byte, extras map[string]string, upper *ocitemplate.RootfsUpper, snapParent *ocitemplate.SnapfilesParent, inputs packInputOverrides, activeMarker string, maxLayers, squashLayers int, undo *rollback, packStarted time.Time) error {
+	vmstatePath, memfilePath := resolvePackSnapshotPaths(bundle, inputs)
+	// Rootfs upper commit and snapfiles capture+commit touch disjoint backing
+	// files and blob paths; run them concurrently and merge remote-sources.json
+	// once both complete.
+	packCtx, cancelPack := context.WithCancel(ctx)
+	defer cancelPack()
+	var (
+		timing         packTiming
+		rootLayers     []ocispec.Descriptor
+		rootErr        error
+		snapLayers     []ocispec.Descriptor
+		snapBaseLayers int
+		snapErr        error
+		wg             sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rootfsStarted := time.Now()
+		rootLayers, rootErr = packRootfs(packCtx, bundle, work, layout, upper)
+		timing.rootfsMs = time.Since(rootfsStarted).Milliseconds()
+		if rootErr != nil {
+			cancelPack()
+		}
+	}()
+	snapLayers, snapBaseLayers, snapErr = captureAndSealSnapfiles(packCtx, work, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, maxLayers, squashLayers, undo, &timing)
+	if snapErr != nil {
+		cancelPack()
+	}
+	wg.Wait()
+	if snapErr != nil {
+		return snapErr
+	}
+	if rootErr != nil {
+		return rootErr
+	}
+	if err := mergePackRemoteSources(layout.root, upper, snapParent); err != nil {
+		return err
+	}
 	// Complete mandatory snapfiles before optional compaction can consume space.
+	var err error
 	rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers)
 	if err != nil {
 		return err
@@ -149,30 +223,64 @@ func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayer
 	if err = publishArtifactLayout(layout, final); err != nil {
 		return err
 	}
+	fmt.Fprintf(os.Stderr, "fsb-vm pack timing: rootfs_ms=%d snap_capture_ms=%d snap_seal_ms=%d total_ms=%d\n",
+		timing.rootfsMs, timing.snapCaptureMs, timing.snapSealMs, time.Since(packStarted).Milliseconds())
 	// Device and mount releases are idempotent; keep rollback armed until every
 	// kernel resource has been released, then discard only the scratch directory.
 	return nil
 }
 
-func captureAndSealSnapfiles(ctx context.Context, bundle, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, activeMarker string, maxLayers, squashLayers int, undo *rollback) ([]ocispec.Descriptor, int, error) {
+func mergePackRemoteSources(layoutRoot string, upper *ocitemplate.RootfsUpper, snapParent *ocitemplate.SnapfilesParent) error {
+	if upper != nil {
+		if err := mergeRemoteSources(layoutRoot, upper.Repository, upper.Lowers); err != nil {
+			return err
+		}
+	}
+	if snapParent != nil {
+		if err := mergeRemoteSources(layoutRoot, snapParent.Repository, snapParent.Lowers); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolvePackSnapshotPaths(bundle string, inputs packInputOverrides) (vmstatePath, memfilePath string) {
+	vmstatePath = inputs.vmstateFile
+	if vmstatePath == "" {
+		vmstatePath = filepath.Join(bundle, "vmstate.snap")
+	}
+	memfilePath = inputs.memoryFile
+	if memfilePath == "" {
+		memfilePath = filepath.Join(bundle, packMemorySnapshotName)
+	}
+	return vmstatePath, memfilePath
+}
+
+func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, maxLayers, squashLayers int, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
 	ublkd := newUblkdClient(global.ublkdSocket)
 	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
 	// Preserve backing files if this process is killed or resource rollback fails.
 	if err := writePackResources(activeMarker, work, packPhasePrepared); err != nil {
 		return nil, 0, err
 	}
-	vmstatePath := filepath.Join(bundle, "vmstate.snap")
-	memfilePath := filepath.Join(bundle, packMemorySnapshotName)
+	captureStarted := time.Now()
 	var err error
 	if snapParent != nil {
 		err = captureIncrementalSnapfiles(ctx, ublkd, options, work, snapParent, vmstatePath, memfilePath, undo)
 	} else {
 		err = captureSnapfiles(ctx, ublkd, options, work, vmstatePath, memfilePath, undo)
 	}
+	if timing != nil {
+		timing.snapCaptureMs = time.Since(captureStarted).Milliseconds()
+	}
 	if err != nil {
 		return nil, 0, err
 	}
+	sealStarted := time.Now()
 	snap, err := sealUpper(ctx, layout, work, "snapfiles", true)
+	if timing != nil {
+		timing.snapSealMs = time.Since(sealStarted).Milliseconds()
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -180,9 +288,6 @@ func captureAndSealSnapfiles(ctx context.Context, bundle, work string, layout ar
 		return []ocispec.Descriptor{snap}, 0, nil
 	}
 	snapLayers := append(append([]ocispec.Descriptor{}, snapParent.Lowers...), snap)
-	if err = mergeRemoteSources(layout.root, snapParent.Repository, snapParent.Lowers); err != nil {
-		return nil, 0, err
-	}
 	snapLayers, err = squashSnapfilesTail(ctx, layout, snapLayers, snapParent, maxLayers, squashLayers)
 	if err != nil {
 		return nil, 0, err
@@ -228,7 +333,7 @@ func packSnapshotExtras(bundle string) (map[string]string, error) {
 	return extras, nil
 }
 
-func validatePackBundleMode(bundle string, rootfsOnly bool) ([]byte, *ocitemplate.RootfsUpper, error) {
+func validatePackBundleModeWithInputs(bundle string, rootfsOnly bool, inputs packInputOverrides) ([]byte, *ocitemplate.RootfsUpper, error) {
 	metadata, err := os.ReadFile(filepath.Join(bundle, inDiskManifest))
 	if err != nil {
 		return nil, nil, err
@@ -246,8 +351,12 @@ func validatePackBundleMode(bundle string, rootfsOnly bool) ([]byte, *ocitemplat
 	if upperErr != nil && !errors.Is(upperErr, os.ErrNotExist) {
 		return nil, nil, upperErr
 	}
-	required := []string{"vmstate.snap", packMemorySnapshotName, "manifest.json"}
-	sizes := map[string]int64{packMemorySnapshotName: int64(machine.MemoryMiB) << 20}
+	type requiredFile struct {
+		label string
+		path  string
+		size  int64
+	}
+	var required []requiredFile
 	if rootfsOnly {
 		if upper == nil {
 			return nil, nil, errors.New("rootfsOnly requires an OverlayBD upper")
@@ -257,30 +366,37 @@ func validatePackBundleMode(bundle string, rootfsOnly bool) ([]byte, *ocitemplat
 				return nil, nil, fmt.Errorf("rootfsOnly forbids %s or cannot verify its absence", name)
 			}
 		}
-		required = []string{"manifest.json"}
-		sizes = map[string]int64{}
+		required = []requiredFile{{label: "manifest.json", path: filepath.Join(bundle, "manifest.json")}}
+	} else {
+		vmstatePath, memfilePath := resolvePackSnapshotPaths(bundle, inputs)
+		required = []requiredFile{
+			{label: "vmstate.snap", path: vmstatePath},
+			{label: packMemorySnapshotName, path: memfilePath, size: int64(machine.MemoryMiB) << 20},
+			{label: "manifest.json", path: filepath.Join(bundle, "manifest.json")},
+		}
 	}
 	if upper != nil {
 		if upper.VirtualSizeBytes != int64(machine.RootfsSizeMiB)<<20 {
 			return nil, nil, fmt.Errorf("rootfs upper size does not match machine metadata")
 		}
-		required = append(required, ocitemplate.UpperDataName, ocitemplate.UpperIndexName)
+		required = append(required,
+			requiredFile{label: ocitemplate.UpperDataName, path: filepath.Join(bundle, ocitemplate.UpperDataName)},
+			requiredFile{label: ocitemplate.UpperIndexName, path: filepath.Join(bundle, ocitemplate.UpperIndexName)},
+		)
 	} else {
-		required = append(required, "rootfs.ext4")
-		sizes["rootfs.ext4"] = int64(machine.RootfsSizeMiB) << 20
+		required = append(required, requiredFile{
+			label: "rootfs.ext4",
+			path:  filepath.Join(bundle, "rootfs.ext4"),
+			size:  int64(machine.RootfsSizeMiB) << 20,
+		})
 	}
-	for _, name := range required {
-		if info, err := os.Stat(filepath.Join(bundle, name)); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			return nil, nil, fmt.Errorf("checkpoint is missing non-empty regular %s", name)
+	for _, entry := range required {
+		info, err := os.Stat(entry.path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return nil, nil, fmt.Errorf("checkpoint is missing non-empty regular %s", entry.label)
 		}
-	}
-	for name, want := range sizes {
-		info, err := os.Stat(filepath.Join(bundle, name))
-		if err != nil {
-			return nil, nil, err
-		}
-		if info.Size() != want {
-			return nil, nil, fmt.Errorf("checkpoint %s size %d does not match machine metadata %d", name, info.Size(), want)
+		if entry.size > 0 && info.Size() != entry.size {
+			return nil, nil, fmt.Errorf("checkpoint %s size %d does not match machine metadata %d", entry.label, info.Size(), entry.size)
 		}
 	}
 
@@ -380,7 +496,7 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 			return fmt.Errorf("remove stale %s: %w", name, err)
 		}
 	}
-	syncFilesystems()
+	syncFilesystem(snapMount)
 	if err := unmount(snapMount); err != nil {
 		return err
 	}
@@ -495,17 +611,6 @@ func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout,
 			return nil, err
 		}
 		rootLayers = append(rootLayers, upper.Lowers...)
-		sources := map[string]string{}
-		for _, lower := range upper.Lowers {
-			sources[lower.Digest.String()] = upper.Repository
-		}
-		raw, e := json.Marshal(sources)
-		if e != nil {
-			return nil, e
-		}
-		if err := os.WriteFile(filepath.Join(layout.root, ocitemplate.RemoteSourcesName), raw, 0600); err != nil {
-			return nil, err
-		}
 	} else {
 		rawLayer := filepath.Join(work, "rootfs.sealed")
 		importer := exec.CommandContext(ctx, "overlaybd-import-raw", filepath.Join(bundle, "rootfs.ext4"), filepath.Join(work, "rootfs.data"), filepath.Join(work, "rootfs.index"), rawLayer)
