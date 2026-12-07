@@ -227,9 +227,10 @@ func fetchSmall(ctx context.Context, repo MetadataRepository, desc oci.Descripto
 // PublishedCheckpoint contains the exact immutable metadata that was published.
 // It can seed the existing restore cache without another registry round trip.
 type PublishedCheckpoint struct {
-	Reference string                     `json:"reference"`
-	Metadata  json.RawMessage            `json:"metadata"`
-	Manifests map[string]json.RawMessage `json:"manifests"`
+	Reference          string                     `json:"reference"`
+	Metadata           json.RawMessage            `json:"metadata"`
+	Manifests          map[string]json.RawMessage `json:"manifests"`
+	RequiredLocalBlobs []string                   `json:"requiredLocalBlobs,omitempty"`
 }
 
 // PreparedPublish holds the final pre-encoded OCI manifests and metadata
@@ -361,7 +362,7 @@ func PreparePublish(ctx context.Context, dir, destination string, metadata []byt
 		return nil, err
 	}
 	images := []preparedImage{rootPrepared, snapPrepared}
-	localConsumable, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir)
+	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir)
 	if err != nil {
 		return nil, err
 	}
@@ -377,6 +378,7 @@ func PreparePublish(ctx context.Context, dir, destination string, metadata []byt
 				rootPrepared.immutable: rootPrepared.raw,
 				snapPrepared.immutable: snapPrepared.raw,
 			},
+			RequiredLocalBlobs: requiredLocalBlobs,
 		},
 		ArtifactDigest:    snapPrepared.desc.Digest.Encoded(),
 		LocalConsumable:   localConsumable,
@@ -571,62 +573,94 @@ func prepareLocalImage(repo *remote.Repository, dir, tag string, image localImag
 	}, nil
 }
 
-func preparePublishBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, localBlobCacheDir string) (bool, error) {
-	seen := make(map[digest.Digest]bool)
-	localConsumable := true
+func collectUniquePublishDescriptors(images []preparedImage) ([]oci.Descriptor, error) {
+	seen := make(map[digest.Digest]int64)
+	var descriptors []oci.Descriptor
 	for _, image := range images {
 		for _, desc := range append([]oci.Descriptor{image.manifest.Config}, image.manifest.Layers...) {
 			if desc.Digest.Algorithm() != digest.SHA256 {
-				return false, fmt.Errorf("unsupported blob digest")
+				return nil, fmt.Errorf("unsupported blob digest")
 			}
 			if err := desc.Digest.Validate(); err != nil {
-				return false, err
+				return nil, err
 			}
-			if seen[desc.Digest] {
+			if desc.Size < 0 {
+				return nil, fmt.Errorf("invalid negative blob size for %s", desc.Digest)
+			}
+			if prevSize, ok := seen[desc.Digest]; ok {
+				if prevSize != desc.Size {
+					return nil, fmt.Errorf("conflicting blob size for %s: %d vs %d", desc.Digest, prevSize, desc.Size)
+				}
 				continue
 			}
-			seen[desc.Digest] = true
-			blobPath := filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded())
-			err := verifyLocalBlobFile(blobPath, desc)
-			if err == nil {
-				continue
-			}
-			if !os.IsNotExist(err) {
-				return false, err
-			}
-			source := sources[desc.Digest.String()]
-			if source == "" {
-				return false, err
-			}
-			if !localConsumable {
-				continue
-			}
-			if !ensureInheritedBlobLocallyConsumable(ctx, repo, desc, source, localBlobCacheDir) {
-				localConsumable = false
-			}
+			seen[desc.Digest] = desc.Size
+			descriptors = append(descriptors, desc)
 		}
 	}
-	return localConsumable, nil
+	return descriptors, nil
 }
 
-func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repository, desc oci.Descriptor, source, localBlobCacheDir string) bool {
+func preparePublishBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, localBlobCacheDir string) (bool, []string, error) {
+	descriptors, err := collectUniquePublishDescriptors(images)
+	if err != nil {
+		return false, nil, err
+	}
+	localConsumable := true
+	var requiredLocalBlobs []string
+	for _, desc := range descriptors {
+		blobPath := filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded())
+		err := verifyLocalBlobFile(blobPath, desc)
+		if err == nil {
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return false, nil, err
+		}
+		source := sources[desc.Digest.String()]
+		if source == "" {
+			return false, nil, err
+		}
+		if !localConsumable {
+			continue
+		}
+		consumable, requiresLocal := ensureInheritedBlobLocallyConsumable(ctx, repo, desc, source, localBlobCacheDir)
+		if !consumable {
+			localConsumable = false
+			requiredLocalBlobs = nil
+			continue
+		}
+		if requiresLocal {
+			requiredLocalBlobs = append(requiredLocalBlobs, desc.Digest.String())
+		}
+	}
+	return localConsumable, requiredLocalBlobs, nil
+}
+
+// ensureInheritedBlobLocallyConsumable returns whether the inherited blob can
+// be consumed locally during Publishing, and whether local consumption relies
+// on pinning an existing copy in localBlobCacheDir (because the blob is not
+// yet present in the destination repository).
+func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repository, desc oci.Descriptor, source, localBlobCacheDir string) (consumable bool, requiresLocal bool) {
 	parsed, err := registry.ParseReference(strings.TrimPrefix(source, Prefix) + "@" + desc.Digest.String())
 	if err != nil {
-		return false
+		return false, false
 	}
 	if parsed.Registry == repo.Reference.Registry && parsed.Repository == repo.Reference.Repository {
-		return true
+		return true, false
 	}
 	exists, err := repo.Blobs().Exists(ctx, desc)
 	if err == nil && exists {
-		return true
+		return true, false
 	}
 	if err == nil && parsed.Registry == repo.Reference.Registry {
 		if mountErr := repo.Mount(ctx, desc, parsed.Repository, refuseMountStream); mountErr == nil {
-			return true
+			return true, false
 		}
 	}
-	return hasValidLocalBlob(localBlobCacheDir, desc)
+	if hasValidLocalBlob(localBlobCacheDir, desc) {
+		return true, true
+	}
+	return false, false
 }
 
 func verifyLocalBlobFile(path string, desc oci.Descriptor) error {

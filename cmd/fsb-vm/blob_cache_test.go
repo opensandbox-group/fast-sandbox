@@ -528,4 +528,40 @@ func TestCacheCheckpointWithPinProtectsInheritedCachedBlobsAbsentFromStaging(t *
 	require.NoError(t, trimBlobCache(0, 0, 0))
 	require.NoFileExists(t, blobCachePath(inheritedDesc.Digest))
 	require.NoFileExists(t, blobCachePath(newDesc.Digest))
+
+	// When a required local blob vanished from the blob cache before pinning
+	// acquired the cache lock, cacheCheckpointWithPin must fail closed and
+	// release any manifest pins created during the same call.
+	vanishedStaging := t.TempDir()
+	vanishedArtifacts := filepath.Join(vanishedStaging, "artifacts")
+	vanishedPinDir := filepath.Join(vanishedStaging, ".cache-pins")
+	require.NoError(t, os.MkdirAll(filepath.Join(vanishedArtifacts, "blobs/sha256"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(vanishedArtifacts, "blobs/sha256", newDesc.Digest.Encoded()), []byte("new-delta-layer"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(vanishedArtifacts, "blobs/sha256", digest.FromString("snap-delta-layer").Encoded()), []byte("snap-delta-layer"), 0o600))
+	result.RequiredLocalBlobs = []string{inheritedDesc.Digest.String()}
+	err = cacheCheckpointWithPin(t.Context(), result, dockerConfig{}, vanishedArtifacts, vanishedPinDir)
+	require.ErrorContains(t, err, "missing from local cache")
+	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
+	require.NoFileExists(t, testManifestCachePath(t, rootRef, dockerConfig{}))
+
+	// Conflicting sizes for the same digest across rootfs and snapfiles must be rejected.
+	var conflictSnap oci.Manifest
+	require.NoError(t, json.Unmarshal(snapRaw, &conflictSnap))
+	conflictSnap.Layers = []oci.Descriptor{{
+		MediaType: overlaybdZfileLayerMediaType,
+		Digest:    newDesc.Digest,
+		Size:      newDesc.Size + 1,
+	}}
+	conflictSnapRaw, err := json.Marshal(conflictSnap)
+	require.NoError(t, err)
+	conflictSnapRef := reg.reference(digest.FromBytes(conflictSnapRaw).String())
+	conflictMeta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: conflictSnapRef}})
+	require.NoError(t, err)
+	conflictResult := &ocitemplate.PublishedCheckpoint{
+		Reference: ocitemplate.Prefix + conflictSnapRef,
+		Metadata:  conflictMeta,
+		Manifests: map[string]json.RawMessage{rootRef: rootRaw, conflictSnapRef: conflictSnapRaw},
+	}
+	err = cacheCheckpointWithPin(t.Context(), conflictResult, dockerConfig{}, vanishedArtifacts, filepath.Join(t.TempDir(), "pins"))
+	require.ErrorContains(t, err, "conflicting checkpoint layer size")
 }

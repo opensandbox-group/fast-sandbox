@@ -19,11 +19,14 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 )
 
-// Cache only immutable, already-published content. No devices or mounts are
-// retained here; blobs use a separate bounded local cache.
+// Cache immutable OCI checkpoint metadata and layer blobs. Without --pin-dir,
+// this runs after remote publication and moves staging blobs into the cache.
+// With --pin-dir, it runs before remote push on prepared metadata, hardlinking
+// blobs and manifests (Nlink >= 2) so staging stays intact for upload and LRU
+// eviction skips in-flight Publishing entries.
 func newCacheCheckpointCommand() *cobra.Command {
 	var published, authFile, artifacts, pinDir string
-	cmd := &cobra.Command{Use: "cache-checkpoint", Short: "Cache a locally published OCI checkpoint", Hidden: true,
+	cmd := &cobra.Command{Use: "cache-checkpoint", Short: "Cache or pin prepared/published OCI checkpoint metadata and blobs", Hidden: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			raw, err := os.ReadFile(published)
 			if err != nil {
@@ -92,6 +95,10 @@ func cacheCheckpointWithPin(ctx context.Context, result *ocitemplate.PublishedCh
 	if err != nil {
 		return err
 	}
+	requiredLocal, err := parseRequiredLocalBlobs(result.RequiredLocalBlobs)
+	if err != nil {
+		return err
+	}
 	var createdPins []string
 	defer func() {
 		if retErr == nil {
@@ -126,7 +133,7 @@ func cacheCheckpointWithPin(ctx context.Context, result *ocitemplate.PublishedCh
 		if pinDir == "" {
 			return retainCheckpointLayers(ctx, layers, artifacts)
 		}
-		return retainCheckpointLayersWithPin(ctx, layers, artifacts, pinDir)
+		return retainCheckpointLayersWithPin(ctx, layers, artifacts, pinDir, requiredLocal)
 	}
 	path, err := createManifestCachePath(ref, config)
 	if err != nil {
@@ -142,7 +149,19 @@ func cacheCheckpointWithPin(ctx context.Context, result *ocitemplate.PublishedCh
 	if pinDir == "" {
 		return retainCheckpointLayers(ctx, layers, artifacts)
 	}
-	return retainCheckpointLayersWithPin(ctx, layers, artifacts, pinDir)
+	return retainCheckpointLayersWithPin(ctx, layers, artifacts, pinDir, requiredLocal)
+}
+
+func parseRequiredLocalBlobs(raw []string) (map[digest.Digest]bool, error) {
+	required := make(map[digest.Digest]bool, len(raw))
+	for _, value := range raw {
+		sum := digest.Digest(value)
+		if sum.Validate() != nil || sum.Algorithm() != digest.SHA256 {
+			return nil, fmt.Errorf("invalid required local blob digest %q", value)
+		}
+		required[sum] = true
+	}
+	return required, nil
 }
 
 func collectPublishedCheckpointLayers(pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint) ([]oci.Descriptor, error) {
@@ -215,10 +234,10 @@ func cacheRootfsConfigPinned(ref registry.Reference, config dockerConfig, artifa
 // descriptors. Retain the same inode instead of copying and hashing it again.
 // Missing inherited layers continue to use registry reads.
 func retainCheckpointLayers(ctx context.Context, layers []oci.Descriptor, artifacts string) error {
-	return retainCheckpointLayersWithPin(ctx, layers, artifacts, "")
+	return retainCheckpointLayersWithPin(ctx, layers, artifacts, "", nil)
 }
 
-func retainCheckpointLayersWithPin(ctx context.Context, layers []oci.Descriptor, artifacts, pinDir string) (retErr error) {
+func retainCheckpointLayersWithPin(ctx context.Context, layers []oci.Descriptor, artifacts, pinDir string, requiredLocal map[digest.Digest]bool) (retErr error) {
 	if global.blobCacheMaxBytes <= 0 {
 		if pinDir != "" {
 			return fmt.Errorf("cannot pin checkpoint blobs when local blob cache is disabled")
@@ -239,7 +258,7 @@ func retainCheckpointLayersWithPin(ctx context.Context, layers []oci.Descriptor,
 			_ = os.Remove(pin)
 		}
 	}()
-	seen := map[digest.Digest]bool{}
+	seen := map[digest.Digest]int64{}
 	for _, layer := range layers {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -247,11 +266,14 @@ func retainCheckpointLayersWithPin(ctx context.Context, layers []oci.Descriptor,
 		if layer.Digest.Validate() != nil || layer.Digest.Algorithm() != digest.SHA256 || layer.Size <= 0 {
 			return fmt.Errorf("invalid checkpoint layer")
 		}
-		if seen[layer.Digest] {
+		if prevSize, ok := seen[layer.Digest]; ok {
+			if prevSize != layer.Size {
+				return fmt.Errorf("conflicting checkpoint layer size for %s: %d vs %d", layer.Digest, prevSize, layer.Size)
+			}
 			continue
 		}
-		seen[layer.Digest] = true
-		pinPath, err := retainSingleCheckpointLayer(artifacts, layer, pinDir)
+		seen[layer.Digest] = layer.Size
+		pinPath, err := retainSingleCheckpointLayer(artifacts, layer, pinDir, requiredLocal[layer.Digest])
 		if err != nil {
 			return err
 		}
@@ -259,10 +281,15 @@ func retainCheckpointLayersWithPin(ctx context.Context, layers []oci.Descriptor,
 			blobPins = append(blobPins, pinPath)
 		}
 	}
+	for sum := range requiredLocal {
+		if _, ok := seen[sum]; !ok {
+			return fmt.Errorf("required local checkpoint blob %s is not referenced by any layer", sum)
+		}
+	}
 	return nil
 }
 
-func retainSingleCheckpointLayer(artifacts string, layer oci.Descriptor, pinDir string) (string, error) {
+func retainSingleCheckpointLayer(artifacts string, layer oci.Descriptor, pinDir string, requiredLocal bool) (string, error) {
 	path, err := filepath.Abs(filepath.Join(artifacts, "blobs/sha256", layer.Digest.Encoded()))
 	if err != nil {
 		return "", err
@@ -272,7 +299,7 @@ func retainSingleCheckpointLayer(artifacts string, layer oci.Descriptor, pinDir 
 		if pinDir == "" {
 			return "", nil // inherited layers already belong to the shared cache
 		}
-		return pinExistingBlobCacheEntry(layer, pinDir)
+		return pinExistingBlobCacheEntry(layer, pinDir, requiredLocal)
 	}
 	if err != nil {
 		return "", err
@@ -290,13 +317,17 @@ func retainSingleCheckpointLayer(artifacts string, layer oci.Descriptor, pinDir 
 }
 
 // pinExistingBlobCacheEntry pins an inherited layer that is absent from staging
-// whenever a valid copy exists in the shared blob cache. This protects
-// cross-registry and failed-parent chain layers from LRU eviction after the
-// source sandbox releases its own .local-blobs hardlink during Publishing.
-func pinExistingBlobCacheEntry(layer oci.Descriptor, pinDir string) (string, error) {
+// whenever a valid copy exists in the shared blob cache. When requiredLocal is
+// true (the destination registry does not yet hold the blob), a missing cache
+// entry fails closed so callers cannot expose LocalConsumable=true after an
+// eviction race between PreparePublish and cache-checkpoint.
+func pinExistingBlobCacheEntry(layer oci.Descriptor, pinDir string, requiredLocal bool) (string, error) {
 	target := blobCachePath(layer.Digest)
 	info, err := os.Lstat(target)
 	if os.IsNotExist(err) {
+		if requiredLocal {
+			return "", fmt.Errorf("required local checkpoint blob %s is missing from local cache", layer.Digest)
+		}
 		return "", nil
 	}
 	if err != nil {

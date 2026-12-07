@@ -646,6 +646,40 @@ func TestPreparePublishCrossRepoAndCrossRegistryLocalConsumable(t *testing.T) {
 		preparedWithCache, err := PreparePublish(ctx, dir, dstHost+"/dst/snap:s3", []byte(`{}`), nil, localCache, WithPlainHTTP(true))
 		require.NoError(t, err)
 		require.True(t, preparedWithCache.LocalConsumable, "cross-registry with verified local parent blob is locally consumable")
+		require.Equal(t, []string{layerDesc.Digest.String()}, preparedWithCache.Published.RequiredLocalBlobs,
+			"inherited blobs served only from local cache must be tracked for fail-closed pinning")
+	})
+
+	t.Run("conflicting-duplicate-descriptor-size-rejected", func(t *testing.T) {
+		dir := localPairFixture(t)
+		snapPath := filepath.Join(dir, "manifest/snapfiles.json")
+		raw, err := os.ReadFile(snapPath)
+		require.NoError(t, err)
+		var snap oci.Manifest
+		require.NoError(t, json.Unmarshal(raw, &snap))
+		snap.Layers[0].Size++
+		updated, err := json.Marshal(snap)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(snapPath, updated, 0640))
+
+		indexPath := filepath.Join(dir, "manifest/index.json")
+		indexRaw, err := os.ReadFile(indexPath)
+		require.NoError(t, err)
+		var index struct {
+			Images []localImage `json:"images"`
+		}
+		require.NoError(t, json.Unmarshal(indexRaw, &index))
+		for i := range index.Images {
+			if strings.HasSuffix(index.Images[i].Name, "_snapfiles") {
+				index.Images[i].Digest = digest.FromBytes(updated).String()
+			}
+		}
+		updatedIndex, err := json.Marshal(index)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(indexPath, updatedIndex, 0640))
+
+		_, err = PreparePublish(ctx, dir, "registry.example/ns/pair:bad-size", []byte(`{}`), nil, "")
+		require.ErrorContains(t, err, "conflicting blob size")
 	})
 }
 

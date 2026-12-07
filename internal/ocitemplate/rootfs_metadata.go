@@ -197,7 +197,7 @@ func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, re
 		return nil, err
 	}
 	images := []preparedImage{preparedImg}
-	localConsumable, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir)
+	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir)
 	if err != nil {
 		return nil, err
 	}
@@ -207,9 +207,10 @@ func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, re
 	}
 	return &PreparedPublish{
 		Published: &PublishedCheckpoint{
-			Reference: Prefix + preparedImg.immutable,
-			Metadata:  payload,
-			Manifests: map[string]json.RawMessage{preparedImg.immutable: preparedImg.raw},
+			Reference:          Prefix + preparedImg.immutable,
+			Metadata:           payload,
+			Manifests:          map[string]json.RawMessage{preparedImg.immutable: preparedImg.raw},
+			RequiredLocalBlobs: requiredLocalBlobs,
 		},
 		ArtifactDigest:    preparedImg.desc.Digest.Encoded(),
 		LocalConsumable:   localConsumable,
