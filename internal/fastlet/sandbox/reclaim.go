@@ -2,8 +2,12 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/klog/v2"
+
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // RunningSandboxMemory describes a running Sandbox's identity and configured
@@ -38,6 +42,31 @@ func (m *SandboxManager) memoryReclaimHooks() MemoryReclaimHooks {
 	hooks := m.reclaimHooks
 	m.mu.RUnlock()
 	return hooks
+}
+
+func (m *SandboxManager) beginSnapshotReclaimFence(ctx context.Context, task *snapshotTask) (func(), error) {
+	releaseReclaimFence := func() {}
+	hooks := m.memoryReclaimHooks()
+	if hooks == nil {
+		return releaseReclaimFence, nil
+	}
+	sandboxUID := task.identity.Sandbox.SandboxUID
+	release, fenceErr := hooks.BeginSnapshot(ctx, sandboxUID)
+	if release != nil {
+		releaseReclaimFence = release
+	}
+	if fenceErr != nil {
+		if fastletapi.NormalizeSnapshotMode(task.mode) == fastletapi.SnapshotModeFull {
+			releaseReclaimFence()
+			err := fmt.Errorf("prepare sandbox balloon before snapshot: %w", fenceErr)
+			klog.ErrorS(fenceErr, "Sandbox snapshot aborted because memory reclaim fence failed before VM pause",
+				"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "kind", task.kind)
+			return func() {}, err
+		}
+		klog.InfoS("sandbox RootfsOnly snapshot proceeding despite balloon cleanup warning; reclaim fence remains active",
+			"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "err", fenceErr)
+	}
+	return releaseReclaimFence, nil
 }
 
 func (m *SandboxManager) reconcileRecoveredMemoryReclaim(ctx context.Context, recovered map[string]*SandboxMetadata) {

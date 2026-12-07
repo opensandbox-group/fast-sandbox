@@ -436,24 +436,11 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 
 	m.setSnapshotPhase(task, fastletapi.SnapshotPhaseCreating, "capturing sandbox artifacts")
 	identityCopy := task.identity
-	releaseReclaimFence := func() {}
-	if hooks := m.memoryReclaimHooks(); hooks != nil {
-		release, fenceErr := hooks.BeginSnapshot(ctx, sandboxUID)
-		if release != nil {
-			releaseReclaimFence = release
-		}
-		if fenceErr != nil {
-			if fastletapi.NormalizeSnapshotMode(task.mode) == fastletapi.SnapshotModeFull {
-				releaseReclaimFence()
-				workerErr = fmt.Errorf("prepare sandbox balloon before snapshot: %w", fenceErr)
-				klog.ErrorS(fenceErr, "Sandbox snapshot aborted because memory reclaim fence failed before VM pause",
-					"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "kind", task.kind)
-				m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, "BalloonDeflateFailed", workerErr.Error())
-				return
-			}
-			klog.InfoS("sandbox RootfsOnly snapshot proceeding despite balloon cleanup warning; reclaim fence remains active",
-				"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "err", fenceErr)
-		}
+	releaseReclaimFence, fenceErr := m.beginSnapshotReclaimFence(ctx, task)
+	if fenceErr != nil {
+		workerErr = fenceErr
+		m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, "BalloonDeflateFailed", workerErr.Error())
+		return
 	}
 	defer releaseReclaimFence()
 
