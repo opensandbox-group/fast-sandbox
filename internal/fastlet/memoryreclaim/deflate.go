@@ -63,6 +63,7 @@ func (r *Reclaimer) deflateBalloonLocked(ctx context.Context, entry *sandboxEntr
 	r.mu.Lock()
 	entry.inflatedMiB = 0
 	entry.lastObservedActualMiB = 0
+	entry.deflateUnconfirmed = true
 	entry.lastBalloonUpdate = time.Time{}
 	r.updateGaugesLocked()
 	r.mu.Unlock()
@@ -122,17 +123,21 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 	checked := entry.balloonChecked
 	unsupported := entry.balloonUnsupported
 	inflated := entry.inflatedMiB
+	deflateUnconfirmed := entry.deflateUnconfirmed
 	statsInterval := entry.statsInterval
 	r.mu.Unlock()
 
 	// Probe untracked sandboxes (e.g. after Fastlet restart recovery) so an
-	// already-inflated or actively-polling VM is never snapshotted dirty.
+	// already-inflated, still-deflating, or actively-polling VM is never
+	// snapshotted dirty.
+	probed := false
 	if !checked && !unsupported {
-		r.probeBalloonCapabilityLocked(ctx, entry)
+		probed = r.probeBalloonCapabilityLocked(ctx, entry)
 		r.mu.Lock()
 		checked = entry.balloonChecked
 		unsupported = entry.balloonUnsupported
 		inflated = entry.inflatedMiB
+		deflateUnconfirmed = entry.deflateUnconfirmed
 		statsInterval = entry.statsInterval
 		r.mu.Unlock()
 	}
@@ -140,7 +145,8 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 	if unsupported && inflated == 0 {
 		return nil
 	}
-	if inflated == 0 && !r.needsStatsPark(statsInterval) {
+	needsWait := !unsupported && (inflated > 0 || deflateUnconfirmed || probed)
+	if inflated == 0 && !needsWait && !r.needsStatsPark(statsInterval) {
 		return nil
 	}
 
@@ -152,10 +158,12 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 		}
 		if err != nil {
 			firstErr = err
-		} else if !unsupported {
-			if waitErr := r.waitBalloonDeflatedLocked(ctx, entry); waitErr != nil {
-				firstErr = waitErr
-			}
+			needsWait = false
+		}
+	}
+	if needsWait {
+		if waitErr := r.waitBalloonDeflatedLocked(ctx, entry); waitErr != nil {
+			firstErr = waitErr
 		}
 	}
 	if !unsupported && r.needsStatsPark(statsInterval) {
@@ -164,6 +172,10 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 	return firstErr
 }
 
+// waitBalloonDeflatedLocked polls GET /balloon/statistics until actual_mib == 0.
+// Firecracker reads actual_pages live from VirtIO config_space whenever
+// stats_polling_interval_s > 0, so waiting does not require shortening a parked
+// 65535s stats interval.
 func (r *Reclaimer) waitBalloonDeflatedLocked(ctx context.Context, entry *sandboxEntry) error {
 	if r.config.SnapshotDeflateTimeout <= 0 {
 		return nil
@@ -184,6 +196,10 @@ func (r *Reclaimer) waitBalloonDeflatedLocked(ctx context.Context, entry *sandbo
 			return err
 		}
 		if stats.ActualMiB == 0 {
+			r.mu.Lock()
+			entry.lastObservedActualMiB = 0
+			entry.deflateUnconfirmed = false
+			r.mu.Unlock()
 			observeBalloonCall("wait_deflate", metricResultSuccess, started)
 			return nil
 		}

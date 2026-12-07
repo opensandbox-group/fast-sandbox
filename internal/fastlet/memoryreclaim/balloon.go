@@ -181,6 +181,7 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 	// succeeds so a racing MarkActive or BeginSnapshot cannot observe
 	// inflatedMiB == 0 and leave the balloon stuck inflated.
 	entry.inflatedMiB = nextTarget
+	entry.deflateUnconfirmed = false
 	entry.lastBalloonUpdate = now
 	eligible := r.isEntryEligibleLocked(entry, expectedEpoch)
 	snapshotting := entry.snapshotting
@@ -210,6 +211,9 @@ func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB i
 		reclaimedBytesTotal.WithLabelValues("balloon").Add(float64(deltaBytes))
 	}
 	entry.lastObservedActualMiB = actualMiB
+	if actualMiB == 0 && entry.inflatedMiB == 0 {
+		entry.deflateUnconfirmed = false
+	}
 	r.mu.Unlock()
 }
 

@@ -83,6 +83,7 @@ type sandboxEntry struct {
 	balloonChecked        bool
 	balloonUnsupported    bool
 	deflatePending        bool
+	deflateUnconfirmed    bool
 	lastGuestOOM          uint64
 	hasGuestOOM           bool
 	lastLeafOOM           uint64
@@ -449,6 +450,7 @@ func (r *Reclaimer) clearGoneSandboxBalloon(entry *sandboxEntry) {
 	entry.balloonUnsupported = true
 	entry.inflatedMiB = 0
 	entry.lastObservedActualMiB = 0
+	entry.deflateUnconfirmed = false
 	entry.lastBalloonUpdate = time.Time{}
 	entry.statsActivatedAt = time.Time{}
 	resetBackoffLocked(entry)

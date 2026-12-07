@@ -193,6 +193,93 @@ func TestReclaimerBeginSnapshot(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "timed out")
 	})
+
+	t.Run("waits_for_in_flight_async_deflate", func(t *testing.T) {
+		h := newTestHarness(t, 850, 1000, func(_ *Config, h *reclaimHarness) {
+			h.balloon.asyncMode = true
+		})
+		h.addSandbox("sb-async-snap", 2048, 1500, 0)
+		h.inflateOnce()
+		require.Equal(t, []int{512}, h.balloon.updateCalls["sb-async-snap"])
+		h.balloon.converge("sb-async-snap", 512)
+
+		// Wake sends PATCH /balloon 0 and parks stats=65535 while guest actual_mib
+		// is still converging from 512 -> 0.
+		h.rec.MarkActive("sb-async-snap", "fastlet_proxy")
+		h.rec.wakeWG.Wait()
+		require.Equal(t, []int{512, 0}, h.balloon.updateCalls["sb-async-snap"])
+		require.Equal(t, []int{2, 65535}, h.balloon.intervalCalls["sb-async-snap"])
+		require.Zero(t, h.entryView("sb-async-snap").inflatedMiB)
+
+		h.balloon.mu.Lock()
+		statsBefore := h.balloon.statsCalls["sb-async-snap"]
+		h.balloon.mu.Unlock()
+
+		snapDone := make(chan struct{})
+		var release func()
+		var snapErr error
+		go func() {
+			release, snapErr = h.rec.BeginSnapshot(context.Background(), "sb-async-snap")
+			close(snapDone)
+		}()
+
+		require.Eventually(t, func() bool {
+			h.balloon.mu.Lock()
+			defer h.balloon.mu.Unlock()
+			return h.balloon.statsCalls["sb-async-snap"] > statsBefore
+		}, time.Second, 5*time.Millisecond)
+		select {
+		case <-snapDone:
+			t.Fatal("BeginSnapshot returned before in-flight async deflation converged")
+		default:
+		}
+
+		h.balloon.converge("sb-async-snap", 0)
+		<-snapDone
+		require.NoError(t, snapErr)
+		release()
+		require.Equal(t, []int{512, 0}, h.balloon.updateCalls["sb-async-snap"])
+
+		// Once actual_mib == 0 is confirmed, a subsequent snapshot skips stats polling.
+		h.balloon.mu.Lock()
+		statsAfterFirst := h.balloon.statsCalls["sb-async-snap"]
+		h.balloon.mu.Unlock()
+		release2, err := h.rec.BeginSnapshot(context.Background(), "sb-async-snap")
+		require.NoError(t, err)
+		release2()
+		h.balloon.mu.Lock()
+		require.Equal(t, statsAfterFirst, h.balloon.statsCalls["sb-async-snap"])
+		h.balloon.mu.Unlock()
+	})
+
+	t.Run("probes_after_restart_in_flight_deflate", func(t *testing.T) {
+		h := newTestHarness(t, 500, 1000, func(_ *Config, h *reclaimHarness) {
+			h.balloon.asyncMode = true
+		})
+		// Simulate Fastlet restart after PATCH /balloon 0 while guest actual_mib is still 256.
+		h.seedBalloon("sb-rec-inflight", 0, 65535, 1024)
+		h.balloon.converge("sb-rec-inflight", 256)
+
+		snapDone := make(chan struct{})
+		var release func()
+		var snapErr error
+		go func() {
+			release, snapErr = h.rec.BeginSnapshot(context.Background(), "sb-rec-inflight")
+			close(snapDone)
+		}()
+
+		require.Eventually(t, func() bool {
+			h.balloon.mu.Lock()
+			defer h.balloon.mu.Unlock()
+			return h.balloon.statsCalls["sb-rec-inflight"] > 0
+		}, time.Second, 5*time.Millisecond)
+		h.balloon.converge("sb-rec-inflight", 0)
+		<-snapDone
+		require.NoError(t, snapErr)
+		release()
+		require.Empty(t, h.balloon.updateCalls["sb-rec-inflight"])
+		h.assertDeflatedParked("sb-rec-inflight")
+	})
 }
 
 func TestReclaimerFallbacksAndGuestOOM(t *testing.T) {
