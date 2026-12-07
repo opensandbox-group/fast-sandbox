@@ -32,6 +32,9 @@ import (
 )
 
 const (
+	// SnapshotManifestRefIndex indexes SandboxSnapshot objects by
+	// status.manifestRef on the informer cache for O(1) affinity lookups.
+	SnapshotManifestRefIndex = "status.manifestRef"
 	// SandboxSnapshotFinalizerName gates object deletion on published OCI
 	// artifact deletion and best-effort node-local cleanup.
 	SandboxSnapshotFinalizerName = assignment.SnapshotCleanupFinalizer
@@ -467,7 +470,26 @@ func (r *SandboxSnapshotReconciler) patchStatus(ctx context.Context, snapshot *a
 	})
 }
 
+// SnapshotManifestRefIndexValues extracts the index key for
+// SnapshotManifestRefIndex. Empty manifest references are omitted.
+func SnapshotManifestRefIndexValues(object client.Object) []string {
+	snapshot, ok := object.(*apiv1alpha2.SandboxSnapshot)
+	if !ok || snapshot.Status.ManifestRef == "" {
+		return nil
+	}
+	return []string{snapshot.Status.ManifestRef}
+}
+
+// IndexSnapshotManifestRef registers SnapshotManifestRefIndex on indexer so
+// cached SandboxSnapshot lookups by status.manifestRef execute in O(1).
+func IndexSnapshotManifestRef(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues)
+}
+
 func (r *SandboxSnapshotReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if err := IndexSnapshotManifestRef(context.Background(), manager.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index SandboxSnapshot manifestRef: %w", err)
+	}
 	return ctrl.NewControllerManagedBy(manager).
 		For(&apiv1alpha2.SandboxSnapshot{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
