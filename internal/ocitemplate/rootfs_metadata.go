@@ -11,7 +11,6 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
-	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
@@ -163,7 +162,7 @@ func rootfsMetadataEnvelope(reference string, metadata *RootfsMetadata) ([]byte,
 	}{Pair{Rootfs: reference, Metadata: metadata}})
 }
 
-func pushRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref registry.Reference, dir string, image localImage, sources map[string]string, credentials CredentialFunc) (*PublishedCheckpoint, error) {
+func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref registry.Reference, destination, dir string, image localImage, sources map[string]string, localBlobCacheDir string, options []RepositoryOption) (*PreparedPublish, error) {
 	if filepath.Base(image.File) != image.File {
 		return nil, errors.New("invalid rootfs manifest file")
 	}
@@ -193,17 +192,34 @@ func pushRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref r
 	if err != nil {
 		return nil, err
 	}
-	var stats ociPushStats
-	raw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, image, sources, credentials, map[string]string{annotationRootfsID: ref.Reference}, &stats)
+	preparedImg, err := prepareLocalImage(repo, dir, ref.Reference, image, map[string]string{annotationRootfsID: ref.Reference})
 	if err != nil {
 		return nil, err
 	}
-	stats.recordOn(oteltrace.SpanFromContext(ctx))
-	payload, err := rootfsMetadataEnvelope(immutable, metadata)
+	images := []preparedImage{preparedImg}
+	localConsumable, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir)
 	if err != nil {
 		return nil, err
 	}
-	return &PublishedCheckpoint{Reference: Prefix + immutable, Metadata: payload, Manifests: map[string]json.RawMessage{immutable: raw}}, nil
+	payload, err := rootfsMetadataEnvelope(preparedImg.immutable, metadata)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedPublish{
+		Published: &PublishedCheckpoint{
+			Reference: Prefix + preparedImg.immutable,
+			Metadata:  payload,
+			Manifests: map[string]json.RawMessage{preparedImg.immutable: preparedImg.raw},
+		},
+		ArtifactDigest:    preparedImg.desc.Digest.Encoded(),
+		LocalConsumable:   localConsumable,
+		destination:       destination,
+		ref:               ref,
+		options:           append([]RepositoryOption(nil), options...),
+		localBlobCacheDir: localBlobCacheDir,
+		sources:           sources,
+		images:            images,
+	}, nil
 }
 
 func deleteRootfsMetadataImage(ctx context.Context, repo *remote.Repository, reference, id string) (oci.Descriptor, oci.Manifest, bool, error) {

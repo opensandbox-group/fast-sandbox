@@ -305,3 +305,165 @@ func TestTrimBlobCacheForSnapshotCapacity(t *testing.T) {
 	require.NoError(t, run(0))
 	require.NoFileExists(t, blobCachePath(pinned.Digest))
 }
+
+func TestCacheCheckpointWithPinProtectsBlobsAndManifestsDuringUpload(t *testing.T) {
+	setupBlobCache(t)
+	root, snap := cacheTestManifest(t, "inherited"), cacheTestManifest(t, "publishing-layer")
+	registry := newManifestCacheRegistry(t, root)
+	registry.byDigest[digest.FromBytes(snap).String()] = snap
+	rootRef := registry.reference(digest.FromBytes(root).String())
+	snapRef := registry.reference(digest.FromBytes(snap).String())
+	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
+	require.NoError(t, err)
+	result := &ocitemplate.PublishedCheckpoint{
+		Reference: ocitemplate.Prefix + snapRef,
+		Metadata:  metadata,
+		Manifests: map[string]json.RawMessage{rootRef: root, snapRef: snap},
+	}
+
+	staging := t.TempDir()
+	artifactsDir := filepath.Join(staging, "artifacts")
+	pinDir := filepath.Join(staging, ".cache-pins")
+	layerSum := digest.FromString("publishing-layer")
+	stagedBlob := filepath.Join(artifactsDir, "blobs/sha256", layerSum.Encoded())
+	require.NoError(t, os.MkdirAll(filepath.Dir(stagedBlob), 0700))
+	require.NoError(t, os.WriteFile(stagedBlob, []byte("publishing-layer"), 0600))
+
+	// Exercise the CLI command with --pin-dir end-to-end.
+	publishedFile := filepath.Join(staging, "published.json")
+	authFile := filepath.Join(staging, "auth.json")
+	pubBytes, err := json.Marshal(result)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(publishedFile, pubBytes, 0600))
+	require.NoError(t, os.WriteFile(authFile, []byte(`{"auths":{}}`), 0600))
+	cmd := newCacheCheckpointCommand()
+	cmd.SetArgs([]string{
+		"--published", publishedFile,
+		"--docker-auth-file", authFile,
+		"--artifacts", artifactsDir,
+		"--pin-dir", pinDir,
+	})
+	require.NoError(t, cmd.Execute())
+
+	// Staging blob must still exist (hardlinked, not moved) and share inode with cache (Nlink == 2).
+	stagedInfo, err := os.Stat(stagedBlob)
+	require.NoError(t, err)
+	cachedBlobInfo, err := os.Stat(blobCachePath(layerSum))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(stagedInfo, cachedBlobInfo))
+	require.EqualValues(t, 2, cachedBlobInfo.Sys().(*syscall.Stat_t).Nlink)
+
+	// Root manifest, snapfiles manifest, and .template must all have Nlink == 2.
+	rootCachePath := testManifestCachePath(t, rootRef, dockerConfig{})
+	snapCachePath := testManifestCachePath(t, snapRef, dockerConfig{})
+	templateCachePath := snapCachePath + ".template"
+	for _, path := range []string{rootCachePath, snapCachePath, templateCachePath} {
+		info, statErr := os.Stat(path)
+		require.NoError(t, statErr)
+		require.EqualValues(t, 2, info.Sys().(*syscall.Stat_t).Nlink, "expected Nlink==2 for %s", path)
+	}
+
+	// Aggressive eviction must preserve 100% of pinned blobs and manifests.
+	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.FileExists(t, blobCachePath(layerSum))
+	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
+	for _, path := range []string{rootCachePath, snapCachePath, templateCachePath} {
+		require.FileExists(t, path)
+	}
+
+	// Removing staging drops Nlink back to 1 and allows normal LRU reclamation.
+	require.NoError(t, os.RemoveAll(staging))
+	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoFileExists(t, blobCachePath(layerSum))
+	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
+	for _, path := range []string{rootCachePath, snapCachePath, templateCachePath} {
+		require.NoFileExists(t, path)
+	}
+}
+
+func TestCacheCheckpointWithPinRootfsOnlyAndPreexistingBlob(t *testing.T) {
+	setupBlobCache(t)
+	policy := []byte("{\"allow\":[\"example.com\"]}\n")
+	policyFile := filepath.Join(t.TempDir(), "policy.json")
+	require.NoError(t, os.WriteFile(policyFile, policy, 0600))
+	doc := rootfsBootManifest()
+	doc.Platform.StateFiles = map[string]artifacts.ManifestFile{
+		"policy.json": {SHA256: digest.FromBytes(policy).Encoded(), SizeBytes: int64(len(policy))},
+	}
+	vm, err := json.Marshal(doc)
+	require.NoError(t, err)
+	configBytes, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), vm, map[string]string{"policy.json": policyFile})
+	require.NoError(t, err)
+	configDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, configBytes)
+	var image oci.Manifest
+	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "rootfs-pinned"), &image))
+	image.Config = configDesc
+	image.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	rootBytes, err := json.Marshal(image)
+	require.NoError(t, err)
+	registry := newManifestCacheRegistry(t, rootBytes)
+	ref := registry.reference(digest.FromBytes(rootBytes).String())
+	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{
+		Rootfs:   ref,
+		Metadata: &ocitemplate.RootfsMetadata{Manifest: vm, StateFiles: map[string][]byte{"policy.json": policy}},
+	}})
+	require.NoError(t, err)
+	result := &ocitemplate.PublishedCheckpoint{
+		Reference: ocitemplate.Prefix + ref,
+		Metadata:  metadata,
+		Manifests: map[string]json.RawMessage{ref: rootBytes},
+	}
+
+	// Pre-populate the blob cache with a separate inode (Nlink == 1) to verify
+	// cacheCheckpointWithPin still pins the existing cache entry via pinDir.
+	layerDesc := image.Layers[0]
+	retainTestBlob(t, "rootfs-pinned")
+	beforeInfo, err := os.Stat(blobCachePath(layerDesc.Digest))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, beforeInfo.Sys().(*syscall.Stat_t).Nlink)
+
+	staging := t.TempDir()
+	artifactsDir := filepath.Join(staging, "artifacts")
+	pinDir := filepath.Join(staging, ".cache-pins")
+	require.NoError(t, os.MkdirAll(filepath.Join(artifactsDir, "blobs/sha256"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", configDesc.Digest.Encoded()), configBytes, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", layerDesc.Digest.Encoded()), []byte("rootfs-pinned"), 0600))
+
+	require.NoError(t, cacheCheckpointWithPin(t.Context(), result, dockerConfig{}, artifactsDir, pinDir))
+
+	// Both the pre-existing blob and RootfsOnly manifest + config must be pinned (Nlink == 2).
+	afterBlobInfo, err := os.Stat(blobCachePath(layerDesc.Digest))
+	require.NoError(t, err)
+	require.EqualValues(t, 2, afterBlobInfo.Sys().(*syscall.Stat_t).Nlink)
+
+	rootCachePath := testManifestCachePath(t, ref, dockerConfig{})
+	configRef, err := parseRegistryReference(ref)
+	require.NoError(t, err)
+	configRef.Reference = configDesc.Digest.String()
+	configCachePath, err := createManifestCachePath(configRef, dockerConfig{})
+	require.NoError(t, err)
+	for _, path := range []string{rootCachePath, configCachePath} {
+		info, statErr := os.Stat(path)
+		require.NoError(t, statErr)
+		require.EqualValues(t, 2, info.Sys().(*syscall.Stat_t).Nlink)
+	}
+
+	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
+	require.FileExists(t, blobCachePath(layerDesc.Digest))
+	require.FileExists(t, rootCachePath)
+	require.FileExists(t, configCachePath)
+
+	// Disabling blob cache fails closed when pinDir is requested.
+	global.blobCacheMaxBytes = 0
+	require.ErrorContains(t, cacheCheckpointWithPin(t.Context(), result, dockerConfig{}, artifactsDir, filepath.Join(t.TempDir(), "pins")), "disabled")
+
+	// After removing pinDir, pre-existing blob and RootfsOnly manifests reclaim normally.
+	global.blobCacheMaxBytes = 1 << 20
+	require.NoError(t, os.RemoveAll(pinDir))
+	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoFileExists(t, blobCachePath(layerDesc.Digest))
+	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
+	require.NoFileExists(t, rootCachePath)
+	require.NoFileExists(t, configCachePath)
+}

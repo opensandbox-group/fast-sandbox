@@ -426,3 +426,54 @@ func TestManifestCacheEvictsOldestEntriesByBytesAndCount(t *testing.T) {
 		})
 	}
 }
+
+func TestTrimManifestCacheSkipsPinnedEntriesUntilUnpinned(t *testing.T) {
+	setupManifestCache(t)
+	root := manifestCacheRoot()
+	pinDir := filepath.Join(t.TempDir(), "pins")
+	pinnedManifest := filepath.Join(root, "scope-a", "pinned.json")
+	pinnedTemplate := filepath.Join(root, "scope-a", "pinned.json.template")
+	unpinnedManifest := filepath.Join(root, "scope-b", "unpinned.json")
+
+	if err := cacheManifestFilePinned(pinnedManifest, []byte(`{"pinned":1}`), filepath.Join(pinDir, "pinned.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheManifestFilePinned(pinnedTemplate, []byte(`{"oci":{}}`), filepath.Join(pinDir, "pinned.json.template")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheManifestFile(unpinnedManifest, []byte(`{"unpinned":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	// Make pinned entries older than unpinned entry to prove Nlink>1 beats LRU order.
+	old := time.Unix(1, 0)
+	for _, p := range []string{pinnedManifest, pinnedTemplate} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := trimManifestCache(root, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(unpinnedManifest); !os.IsNotExist(err) {
+		t.Fatalf("unpinned entry survived eviction: %v", err)
+	}
+	for _, p := range []string{pinnedManifest, pinnedTemplate} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("pinned entry evicted: %s: %v", p, err)
+		}
+	}
+
+	// Removing pinDir unpins the entries so normal LRU eviction reclaims them.
+	if err := os.RemoveAll(pinDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := trimManifestCache(root, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{pinnedManifest, pinnedTemplate} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("unpinned entry was not reclaimed: %s: %v", p, err)
+		}
+	}
+}

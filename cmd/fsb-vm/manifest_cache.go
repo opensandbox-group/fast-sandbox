@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -87,6 +89,16 @@ func cacheImageManifest(path, reference string, raw []byte) error {
 		return nil
 	}
 	return cacheManifestFile(path, raw)
+}
+
+func cacheImageManifestPinned(path, reference string, raw []byte, pinPath string) error {
+	if pinPath == "" {
+		return cacheImageManifest(path, reference, raw)
+	}
+	if !isCacheableImageManifest(path, reference, raw) {
+		return fmt.Errorf("cannot pin manifest: digest mismatch for %s", reference)
+	}
+	return cacheManifestFilePinned(path, raw, pinPath)
 }
 
 func isCacheableImageManifest(path, reference string, raw []byte) bool {
@@ -180,8 +192,99 @@ func cacheManifestFile(path string, raw []byte) error {
 	return trimManifestCache(manifestCacheRoot(), manifestCacheMaxBytes, manifestCacheMaxFiles)
 }
 
-// Eviction only removes metadata, never mounted devices or VM backing files.
-// Atomic writes and cache-miss fallback also tolerate concurrent CLI processes.
+// cacheManifestFilePinned writes raw into path and pins it via hardlink at
+// pinPath before LRU eviction runs, so Nlink >= 2 holds without an eviction window.
+func cacheManifestFilePinned(path string, raw []byte, pinPath string) error {
+	if pinPath == "" {
+		return cacheManifestFile(path, raw)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(pinPath), 0o700); err != nil {
+		return err
+	}
+	// Reuse an identical existing inode so concurrent Publishing pins share Nlink.
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, raw) {
+		if err := ensureHardlink(path, pinPath); err == nil {
+			pathInfo, err1 := os.Lstat(path)
+			pinInfo, err2 := os.Lstat(pinPath)
+			if err1 == nil && err2 == nil && os.SameFile(pathInfo, pinInfo) {
+				now := time.Now()
+				_ = os.Chtimes(path, now, now)
+				return trimManifestCache(manifestCacheRoot(), manifestCacheMaxBytes, manifestCacheMaxFiles)
+			}
+		} else if errors.Is(err, syscall.EXDEV) {
+			return err
+		}
+	}
+	if err := writePinnedFileAtomic(path, pinPath, raw, 0o600); err != nil {
+		return err
+	}
+	return trimManifestCache(manifestCacheRoot(), manifestCacheMaxBytes, manifestCacheMaxFiles)
+}
+
+func writePinnedFileAtomic(path, pinPath string, payload []byte, mode os.FileMode) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".write-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if err := temp.Chmod(mode); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if _, err := temp.Write(payload); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	if err := os.Remove(pinPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Link(tempName, pinPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tempName, path); err != nil {
+		_ = os.Remove(pinPath)
+		return err
+	}
+	return nil
+}
+
+func ensureHardlink(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	dstInfo, err := os.Lstat(dst)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Link(src, dst)
+}
+
+// Eviction removes only unpinned metadata (Nlink == 1), preserving entries
+// pinned by in-flight Publishing uploads. Atomic writes and cache-miss fallback
+// also tolerate concurrent CLI processes.
 func trimManifestCache(root string, maxBytes int64, maxFiles int) error {
 	type entry struct {
 		path string
@@ -227,6 +330,9 @@ func trimManifestCache(root string, maxBytes int64, maxFiles int) error {
 	for _, item := range entries {
 		if total <= maxBytes && count <= maxFiles {
 			break
+		}
+		if stat, ok := item.info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+			continue
 		}
 		if err := os.Remove(item.path); err != nil && !os.IsNotExist(err) {
 			return err

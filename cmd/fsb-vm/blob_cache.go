@@ -56,6 +56,16 @@ func blobCachePath(sum digest.Digest) string {
 // staging files may enter this cache. Cross-filesystem rename is a cache miss;
 // never turn the optimization into a second copy on the publication path.
 func retainBlob(source string, sum digest.Digest, size int64) error {
+	return retainBlobWithMode(source, sum, size, false)
+}
+
+// retainBlobLink runs under the cache lock and hardlinks source into the blob
+// cache so staging keeps a second link (Nlink >= 2) while remote upload runs.
+func retainBlobLink(source string, sum digest.Digest, size int64) error {
+	return retainBlobWithMode(source, sum, size, true)
+}
+
+func retainBlobWithMode(source string, sum digest.Digest, size int64, link bool) error {
 	target := blobCachePath(sum)
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return err
@@ -75,8 +85,14 @@ func retainBlob(source string, sum digest.Digest, size int64) error {
 	if err := trimBlobCache(global.blobCacheMaxBytes-size, blobCacheMaxFiles-1, blobCacheMinFreeBytes); err != nil {
 		return err
 	}
-	if err := os.Rename(source, target); err != nil {
-		return fmt.Errorf("retain checkpoint blob: %w", err)
+	if link {
+		if err := os.Link(source, target); err != nil {
+			return fmt.Errorf("retain checkpoint blob link: %w", err)
+		}
+	} else {
+		if err := os.Rename(source, target); err != nil {
+			return fmt.Errorf("retain checkpoint blob: %w", err)
+		}
 	}
 	now := time.Now()
 	return os.Chtimes(target, now, now)

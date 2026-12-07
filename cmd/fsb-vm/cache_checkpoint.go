@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
@@ -20,7 +21,7 @@ import (
 // Cache only immutable, already-published content. No devices or mounts are
 // retained here; blobs use a separate bounded local cache.
 func newCacheCheckpointCommand() *cobra.Command {
-	var published, authFile, artifacts string
+	var published, authFile, artifacts, pinDir string
 	cmd := &cobra.Command{Use: "cache-checkpoint", Short: "Cache a locally published OCI checkpoint", Hidden: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			raw, err := os.ReadFile(published)
@@ -39,11 +40,19 @@ func newCacheCheckpointCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if pinDir != "" {
+				pinDir, err = filepath.Abs(pinDir)
+				if err != nil {
+					return err
+				}
+				return cacheCheckpointWithPin(cmd.Context(), &result, config, artifacts, pinDir)
+			}
 			return cacheCheckpoint(cmd.Context(), &result, config, artifacts)
 		}}
 	cmd.Flags().StringVar(&published, "published", "", "published immutable metadata file")
 	cmd.Flags().StringVar(&authFile, "docker-auth-file", "", "restore credential file")
 	cmd.Flags().StringVar(&artifacts, "artifacts", "", "local packed artifact directory")
+	cmd.Flags().StringVar(&pinDir, "pin-dir", "", "optional staging directory to hardlink-pin cached manifests and blobs during upload")
 	for _, flag := range []string{"published", "docker-auth-file", "artifacts"} {
 		_ = cmd.MarkFlagRequired(flag)
 	}
@@ -51,6 +60,17 @@ func newCacheCheckpointCommand() *cobra.Command {
 }
 
 func cacheCheckpoint(ctx context.Context, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts string) error {
+	return cacheCheckpointWithPin(ctx, result, config, artifacts, "")
+}
+
+func manifestPinPath(pinDir, cachePath string) string {
+	if pinDir == "" || cachePath == "" {
+		return ""
+	}
+	return filepath.Join(pinDir, "manifests", filepath.Base(filepath.Dir(cachePath))+"_"+filepath.Base(cachePath))
+}
+
+func cacheCheckpointWithPin(ctx context.Context, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir string) (retErr error) {
 	ref, err := parseRegistryReference(strings.TrimPrefix(result.Reference, ocitemplate.Prefix))
 	if err != nil {
 		return err
@@ -67,95 +87,141 @@ func cacheCheckpoint(ctx context.Context, result *ocitemplate.PublishedCheckpoin
 		return fmt.Errorf("published checkpoint pair mismatch")
 	}
 	// Validate all manifests before writing metadata or requesting blob imports.
-	var layers []oci.Descriptor
-	for _, reference := range pair.ImageRefs() {
-		imageRef, err := parseRegistryReference(reference)
-		if err != nil {
-			return err
-		}
-		raw := result.Manifests[reference]
-		if digest.FromBytes(raw).String() != imageRef.Reference {
-			return fmt.Errorf("published manifest digest mismatch")
-		}
-		var manifest oci.Manifest
-		if err := json.Unmarshal(raw, &manifest); err != nil {
-			return err
-		}
-		layers = append(layers, manifest.Layers...)
+	layers, err := collectPublishedCheckpointLayers(pair, result)
+	if err != nil {
+		return err
 	}
+	var createdPins []string
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		for _, pin := range createdPins {
+			_ = os.Remove(pin)
+		}
+	}()
 	for _, reference := range pair.ImageRefs() {
 		imageRef, _ := parseRegistryReference(reference)
 		path, err := createManifestCachePath(imageRef, config)
 		if err != nil {
 			return err
 		}
-		if err := cacheImageManifest(path, imageRef.Reference, result.Manifests[reference]); err != nil {
+		pinPath := manifestPinPath(pinDir, path)
+		if err := cacheImageManifestPinned(path, imageRef.Reference, result.Manifests[reference], pinPath); err != nil {
 			return err
+		}
+		if pinPath != "" {
+			createdPins = append(createdPins, pinPath)
 		}
 	}
 	if pair.Metadata != nil {
-		if err := cacheRootfsConfig(ref, config, artifacts, result.Manifests[pair.Rootfs]); err != nil {
+		configPin, err := cacheRootfsConfigPinned(ref, config, artifacts, result.Manifests[pair.Rootfs], pinDir)
+		if err != nil {
 			return err
 		}
-		return retainCheckpointLayers(ctx, layers, artifacts)
+		if configPin != "" {
+			createdPins = append(createdPins, configPin)
+		}
+		if pinDir == "" {
+			return retainCheckpointLayers(ctx, layers, artifacts)
+		}
+		return retainCheckpointLayersWithPin(ctx, layers, artifacts, pinDir)
 	}
 	path, err := createManifestCachePath(ref, config)
 	if err != nil {
 		return err
 	}
-	if err := cacheManifestFile(path+".template", result.Metadata); err != nil {
+	templatePin := manifestPinPath(pinDir, path+".template")
+	if err := cacheManifestFilePinned(path+".template", result.Metadata, templatePin); err != nil {
 		return err
 	}
-	return retainCheckpointLayers(ctx, layers, artifacts)
+	if templatePin != "" {
+		createdPins = append(createdPins, templatePin)
+	}
+	if pinDir == "" {
+		return retainCheckpointLayers(ctx, layers, artifacts)
+	}
+	return retainCheckpointLayersWithPin(ctx, layers, artifacts, pinDir)
 }
 
-func cacheRootfsConfig(ref registry.Reference, config dockerConfig, artifacts string, manifestBytes []byte) error {
+func collectPublishedCheckpointLayers(pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint) ([]oci.Descriptor, error) {
+	var layers []oci.Descriptor
+	for _, reference := range pair.ImageRefs() {
+		imageRef, err := parseRegistryReference(reference)
+		if err != nil {
+			return nil, err
+		}
+		raw := result.Manifests[reference]
+		if digest.FromBytes(raw).String() != imageRef.Reference {
+			return nil, fmt.Errorf("published manifest digest mismatch")
+		}
+		var manifest oci.Manifest
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			return nil, err
+		}
+		layers = append(layers, manifest.Layers...)
+	}
+	return layers, nil
+}
+
+func cacheRootfsConfigPinned(ref registry.Reference, config dockerConfig, artifacts string, manifestBytes []byte, pinDir string) (string, error) {
 	var manifest oci.Manifest
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return err
+		return "", err
 	}
 	configDigest := manifest.Config.Digest
 	if configDigest.Validate() != nil || configDigest.Algorithm() != digest.SHA256 {
-		return fmt.Errorf("published RootfsOnly config requires a valid sha256 digest")
+		return "", fmt.Errorf("published RootfsOnly config requires a valid sha256 digest")
 	}
 	if manifest.Config.Size < 0 || manifest.Config.Size > ocitemplate.MaxRootfsConfigBytes {
-		return fmt.Errorf("published RootfsOnly config size mismatch")
+		return "", fmt.Errorf("published RootfsOnly config size mismatch")
 	}
 	configRef := ref
 	configRef.Reference = configDigest.String()
 	path, err := createManifestCachePath(configRef, config)
 	if err != nil {
-		return err
+		return "", err
 	}
 	// Config payloads are private staging files written by pack.
 	blob := filepath.Join(artifacts, "blobs", "sha256", configDigest.Encoded())
 	info, err := os.Lstat(blob)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !info.Mode().IsRegular() || info.Size() != manifest.Config.Size {
-		return fmt.Errorf("published RootfsOnly config size or type mismatch")
+		return "", fmt.Errorf("published RootfsOnly config size or type mismatch")
 	}
 	file, err := os.Open(blob)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, ocitemplate.MaxRootfsConfigBytes+1))
 	if err != nil {
-		return err
+		return "", err
 	}
 	if int64(len(raw)) != manifest.Config.Size || digest.FromBytes(raw) != configDigest {
-		return fmt.Errorf("published RootfsOnly config digest or size mismatch")
+		return "", fmt.Errorf("published RootfsOnly config digest or size mismatch")
 	}
-	return cacheImageManifest(path, configRef.Reference, raw)
+	pinPath := manifestPinPath(pinDir, path)
+	if err := cacheImageManifestPinned(path, configRef.Reference, raw, pinPath); err != nil {
+		return "", err
+	}
+	return pinPath, nil
 }
 
 // The publisher has already verified these private staging files against their
-// descriptors. Retain the same inode after publication instead of copying and
-// hashing it again. Missing inherited layers continue to use registry reads.
+// descriptors. Retain the same inode instead of copying and hashing it again.
+// Missing inherited layers continue to use registry reads.
 func retainCheckpointLayers(ctx context.Context, layers []oci.Descriptor, artifacts string) error {
+	return retainCheckpointLayersWithPin(ctx, layers, artifacts, "")
+}
+
+func retainCheckpointLayersWithPin(ctx context.Context, layers []oci.Descriptor, artifacts, pinDir string) (retErr error) {
 	if global.blobCacheMaxBytes <= 0 {
+		if pinDir != "" {
+			return fmt.Errorf("cannot pin checkpoint blobs when local blob cache is disabled")
+		}
 		return nil
 	}
 	unlock, err := tryLock(blobCacheRoot(), "cache")
@@ -163,6 +229,15 @@ func retainCheckpointLayers(ctx context.Context, layers []oci.Descriptor, artifa
 		return err
 	}
 	defer unlock()
+	var blobPins []string
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		for _, pin := range blobPins {
+			_ = os.Remove(pin)
+		}
+	}()
 	seen := map[digest.Digest]bool{}
 	for _, layer := range layers {
 		if err := ctx.Err(); err != nil {
@@ -175,23 +250,69 @@ func retainCheckpointLayers(ctx context.Context, layers []oci.Descriptor, artifa
 			continue
 		}
 		seen[layer.Digest] = true
-		path, err := filepath.Abs(filepath.Join(artifacts, "blobs/sha256", layer.Digest.Encoded()))
+		pinPath, err := retainSingleCheckpointLayer(artifacts, layer, pinDir)
 		if err != nil {
 			return err
 		}
-		info, err := os.Lstat(path)
-		if os.IsNotExist(err) {
-			continue
-		} // inherited layers already belong to the shared cache
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() || info.Size() != layer.Size {
-			return fmt.Errorf("local checkpoint layer size or type mismatch")
-		}
-		if err := retainBlob(path, layer.Digest, layer.Size); err != nil {
-			return err
+		if pinPath != "" {
+			blobPins = append(blobPins, pinPath)
 		}
 	}
 	return nil
+}
+
+func retainSingleCheckpointLayer(artifacts string, layer oci.Descriptor, pinDir string) (string, error) {
+	path, err := filepath.Abs(filepath.Join(artifacts, "blobs/sha256", layer.Digest.Encoded()))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", nil // inherited layers already belong to the shared cache
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() != layer.Size {
+		return "", fmt.Errorf("local checkpoint layer size or type mismatch")
+	}
+	if pinDir == "" {
+		return "", retainBlob(path, layer.Digest, layer.Size)
+	}
+	if err := retainBlobLink(path, layer.Digest, layer.Size); err != nil {
+		return "", err
+	}
+	return ensureBlobCacheLinkCount(info, layer.Digest, pinDir)
+}
+
+// ensureBlobCacheLinkCount guarantees Nlink >= 2 on the blob cache entry. When
+// the cache already held an earlier inode for this digest, link it into pinDir.
+func ensureBlobCacheLinkCount(sourceInfo os.FileInfo, sum digest.Digest, pinDir string) (string, error) {
+	target := blobCachePath(sum)
+	targetInfo, err := os.Lstat(target)
+	if err != nil {
+		return "", err
+	}
+	pinPath := ""
+	if !os.SameFile(sourceInfo, targetInfo) {
+		pinPath = filepath.Join(pinDir, "blobs", sum.Encoded())
+		if err := os.MkdirAll(filepath.Dir(pinPath), 0o700); err != nil {
+			return "", err
+		}
+		if err := ensureHardlink(target, pinPath); err != nil {
+			return "", err
+		}
+		targetInfo, err = os.Lstat(target)
+		if err != nil {
+			_ = os.Remove(pinPath)
+			return "", err
+		}
+	}
+	if stat, ok := targetInfo.Sys().(*syscall.Stat_t); ok && stat.Nlink < 2 {
+		if pinPath != "" {
+			_ = os.Remove(pinPath)
+		}
+		return "", fmt.Errorf("pinned checkpoint blob %s has link count %d", sum, stat.Nlink)
+	}
+	return pinPath, nil
 }
