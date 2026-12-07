@@ -155,25 +155,57 @@ func (r *SandboxReconciler) promoteCheckpointToPublished(ctx context.Context, or
 	return &updated, nil
 }
 
-// tryPromotePublishingCheckpoint opportunistically polls the producing Fastlet
-// so a Publishing checkpoint whose background upload has already Succeeded is
-// immediately promoted to Published, relaxing hard affinity to Preferred.
-func (r *SandboxReconciler) tryPromotePublishingCheckpoint(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (*apiv1alpha2.Sandbox, bool, error) {
+type publishingCheckpointProbe int
+
+const (
+	publishingProbeInProgress publishingCheckpointProbe = iota
+	publishingProbePromoted
+	publishingProbeLost
+)
+
+// probePublishingCheckpoint inspects a Publishing checkpoint on its producing
+// Fastlet during resume. Succeeded promotes the checkpoint to Published so
+// placement relaxes to Preferred; terminal Failed or NotFound reports the
+// upload as permanently lost so blocked retries mark CheckpointPublishLost
+// instead of spinning in Resuming forever.
+func (r *SandboxReconciler) probePublishingCheckpoint(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+) (*apiv1alpha2.Sandbox, publishingCheckpointProbe, string, error) {
 	checkpoint := orchestration.ResumeCheckpoint(sandbox)
 	if !isPublishingCheckpoint(checkpoint) {
-		return sandbox, false, nil
+		return sandbox, publishingProbeInProgress, "", nil
 	}
 	observed, err := orchestrator.ObserveCheckpoint(ctx, sandbox, checkpoint.CheckpointID)
-	if err != nil || observed == nil || observed.Phase != fastletapi.SnapshotPhaseSucceeded {
-		return sandbox, false, nil //nolint:nilerr // opportunistic probe: failure leaves Publishing state for normal retry/classification
-	}
-	updated, err := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, observed)
 	if err != nil {
-		return nil, false, err
+		if orchestration.IsNotFound(err) {
+			return sandbox, publishingProbeLost, "Producing Fastlet no longer reports the publishing checkpoint task", nil
+		}
+		return sandbox, publishingProbeInProgress, "", nil //nolint:nilerr // transient/unavailable probe leaves normal affinity and pod-loss classification in charge
 	}
-	klog.FromContext(ctx).Info("publishing checkpoint upload completed during resume; promoted to Published",
-		"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
-	return updated, true, nil
+	if observed == nil {
+		return sandbox, publishingProbeInProgress, "", nil
+	}
+	switch observed.Phase {
+	case fastletapi.SnapshotPhaseSucceeded:
+		updated, promoteErr := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, observed)
+		if promoteErr != nil {
+			return nil, publishingProbeInProgress, "", promoteErr
+		}
+		klog.FromContext(ctx).Info("publishing checkpoint upload completed during resume; promoted to Published",
+			"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
+		return updated, publishingProbePromoted, "", nil
+	case fastletapi.SnapshotPhaseFailed:
+		cleanupCheckpointTaskBestEffort(ctx, orchestrator, sandbox, checkpoint.CheckpointID, "Failed publishing checkpoint task cleanup deferred")
+		message := observed.Message
+		if message == "" {
+			message = "Checkpoint background upload failed after runtime release"
+		}
+		return sandbox, publishingProbeLost, message, nil
+	default:
+		return sandbox, publishingProbeInProgress, "", nil
+	}
 }
 
 // bumpPauseAttempt advances the durable retry epoch; the next checkpoint id

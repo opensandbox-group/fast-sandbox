@@ -476,3 +476,126 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_RUNNING, pubResp.Sandbox.State)
 	require.Equal(t, fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHED, pubResp.Sandbox.Checkpoint.PublishState)
 }
+
+func TestPauseSandboxAbortsWithoutReleasingVMOnConcurrentResume(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-cancel-pause"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-cancel-pause"}
+
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		// Simulate a concurrent ResumeSandbox canceling the pause before the
+		// checkpoint is persisted.
+		_, resumeErr := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-cancel-pause"},
+				ExpectedUid:    created.Sandbox.Identity.Uid,
+			},
+		})
+		require.NoError(t, resumeErr)
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/checkpoints/canceled@sha256:ccc",
+				ArtifactDigest:  "sha256:ccc",
+				SizeBytes:       1024,
+			},
+		}, nil
+	}
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-cancel-pause"},
+			ExpectedUid:    created.Sandbox.Identity.Uid,
+		},
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, persisted.Spec.State)
+	require.Nil(t, persisted.Status.Runtime.Checkpoint, "canceled pause must not persist checkpoint")
+	require.NotEqual(t, apiv1alpha2.RuntimePublishing, persisted.Status.Runtime.State)
+	require.NotEqual(t, apiv1alpha2.RuntimePaused, persisted.Status.Runtime.State)
+
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.deleteCalls, "canceled pause must not release the live VM")
+	require.Len(t, fastlet.deleteSnapReqs, 1)
+	require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing, "unused checkpoint task should be canceled best-effort")
+	fastlet.mu.Unlock()
+}
+
+func TestPauseSandboxStatusWritesFenceOriginalUID(t *testing.T) {
+	t.Run("recreated-during-checkpoint-capture", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-recreated-capture"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sandbox-recreated-capture"}
+
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			// Delete and recreate the Sandbox under the same name with a new UID.
+			var old apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &old))
+			old.Finalizers = nil
+			require.NoError(t, k8sClient.Update(context.Background(), &old))
+			require.NoError(t, k8sClient.Delete(context.Background(), &old))
+			replacement := &apiv1alpha2.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sandbox-recreated-capture", Namespace: "default", UID: types.UID("uid-replacement-1"), Generation: 1},
+				Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+			}
+			require.NoError(t, k8sClient.Create(context.Background(), replacement))
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+					Phase:           fastletapi.SnapshotPhasePublishing,
+					LocalConsumable: true,
+					ManifestRef:     "oci://registry.example/checkpoints/recreated@sha256:ddd",
+					ArtifactDigest:  "sha256:ddd",
+					SizeBytes:       1024,
+				},
+			}, nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-recreated-capture"},
+				ExpectedUid:    created.Sandbox.Identity.Uid,
+			},
+		})
+		require.Equal(t, codes.Aborted, status.Code(err))
+
+		var replacement apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &replacement))
+		require.Equal(t, types.UID("uid-replacement-1"), replacement.UID)
+		require.Empty(t, replacement.Status.Runtime.State, "replacement Sandbox status must remain untouched")
+		require.Nil(t, replacement.Status.Runtime.Checkpoint)
+		fastlet.mu.Lock()
+		require.Zero(t, fastlet.deleteCalls)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("recreated-before-final-status-write", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		original := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-recreated-final", Namespace: "default", UID: types.UID("uid-original-2"), Generation: 1},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+		}
+		replacement := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-recreated-final", Namespace: "default", UID: types.UID("uid-replacement-2"), Generation: 1},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStateRunning},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), replacement))
+
+		_, err := server.finalizeFastPathPausedStatus(context.Background(), original, original.UID, apiv1alpha2.CheckpointPublishStatePublishing)
+		require.Equal(t, codes.Aborted, status.Code(err))
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-recreated-final"}, &persisted))
+		require.Equal(t, types.UID("uid-replacement-2"), persisted.UID)
+		require.Empty(t, persisted.Status.Runtime.State, "UID-fenced status patch must not overwrite replacement Sandbox")
+	})
+}

@@ -445,6 +445,46 @@ func TestResumePublishingCheckpointRetriesPromotesCancelsAndHandlesPodLoss(t *te
 		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
 		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
 	})
+
+	t.Run("blocked-resume-marks-lost-when-publishing-task-fails-or-vanishes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			inspectResp *fastletapi.SnapshotStatus
+			inspectErr  error
+		}{
+			{
+				name:        "task-failed",
+				inspectResp: &fastletapi.SnapshotStatus{Phase: fastletapi.SnapshotPhaseFailed, Message: "upload deadline exceeded"},
+			},
+			{
+				name:       "task-not-found",
+				inspectErr: &fastletapi.FastletError{Code: fastletapi.ErrorNotFound, Message: "checkpoint task lost"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reconciler, registry, fastlet, sandbox := seedResumingPublishing(t)
+				// Source Pod stays alive, but placement is blocked by capacity.
+				registry.requiredErr = &placement.AffinityRejectionError{
+					Reason:      placement.AffinityFastletFull,
+					FastletName: "fastlet-b",
+					PodUID:      "pod-b",
+					Message:     "fastlet-b has no free slots",
+				}
+				fastlet.mu.Lock()
+				fastlet.snapshotInspectStatus = tc.inspectResp
+				fastlet.snapshotInspectErr = tc.inspectErr
+				fastlet.mu.Unlock()
+
+				res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+				require.NoError(t, err)
+				require.Zero(t, res.RequeueAfter)
+				current := getControllerSandbox(t, reconciler, sandbox.Name)
+				require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+				require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+				require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+			})
+		}
+	})
 }
 
 func TestFastPathPauseActiveYieldsReconcileUntilRelease(t *testing.T) {

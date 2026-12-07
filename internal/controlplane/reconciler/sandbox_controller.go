@@ -244,21 +244,26 @@ func (r *SandboxReconciler) handleAssignError(ctx context.Context, orchestrator 
 func (r *SandboxReconciler) handleEnsureAffinityRejection(ctx context.Context, orchestrator *orchestration.Orchestrator, assigned *apiv1alpha2.Sandbox, affinityErr *placement.AffinityRejectionError) (ctrl.Result, error) {
 	publishingResume := isPublishingCheckpoint(orchestration.ResumeCheckpoint(assigned))
 	if publishingResume {
-		promoted, didPromote, promoteErr := r.tryPromotePublishingCheckpoint(ctx, orchestrator, assigned)
-		if promoteErr != nil {
-			return ctrl.Result{}, promoteErr
+		probed, outcome, lostMsg, probeErr := r.probePublishingCheckpoint(ctx, orchestrator, assigned)
+		if probeErr != nil {
+			return ctrl.Result{}, probeErr
 		}
-		if didPromote {
-			assigned = promoted
+		switch outcome {
+		case publishingProbeLost:
+			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+		case publishingProbePromoted:
+			assigned = probed
 			publishingResume = false
-		} else if affinityErr.Reason == placement.AffinityFastletGone {
-			lost, podErr := r.checkpointPodLost(ctx, assigned)
-			if podErr != nil {
-				return ctrl.Result{}, podErr
-			}
-			if lost {
-				return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned,
-					fmt.Sprintf("Producing Fastlet Pod %s was deleted or replaced before checkpoint upload completed", affinityErr.FastletName))
+		default:
+			if affinityErr.Reason == placement.AffinityFastletGone {
+				lost, podErr := r.checkpointPodLost(ctx, assigned)
+				if podErr != nil {
+					return ctrl.Result{}, podErr
+				}
+				if lost {
+					return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned,
+						fmt.Sprintf("Producing Fastlet Pod %s was deleted or replaced before checkpoint upload completed", affinityErr.FastletName))
+				}
 			}
 		}
 	}
@@ -299,18 +304,15 @@ func (r *SandboxReconciler) handlePublishingLocalArtifactUnavailable(ctx context
 	if !isPublishingCheckpoint(checkpoint) {
 		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 	}
-	observed, obsErr := orchestrator.ObserveCheckpoint(ctx, assigned, checkpoint.CheckpointID)
-	if obsErr == nil && observed != nil && observed.Phase == fastletapi.SnapshotPhaseSucceeded {
-		if _, err := r.promoteCheckpointToPublished(ctx, orchestrator, assigned, checkpoint, observed); err != nil {
-			return ctrl.Result{}, err
-		}
-		klog.FromContext(ctx).Info("publishing checkpoint upload completed after local artifact miss; promoted to Published",
-			"sandbox", assigned.Name, "checkpointID", checkpoint.CheckpointID)
-		return ctrl.Result{Requeue: true}, nil
+	_, outcome, lostMsg, probeErr := r.probePublishingCheckpoint(ctx, orchestrator, assigned)
+	if probeErr != nil {
+		return ctrl.Result{}, probeErr
 	}
-	if orchestration.IsNotFound(obsErr) || (obsErr == nil && observed != nil && observed.Phase == fastletapi.SnapshotPhaseFailed) {
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned,
-			"Local checkpoint artifact is unavailable on the producing Fastlet and background upload did not complete")
+	switch outcome {
+	case publishingProbePromoted:
+		return ctrl.Result{Requeue: true}, nil
+	case publishingProbeLost:
+		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 	}
 	lost, podErr := r.checkpointPodLost(ctx, assigned)
 	if podErr != nil {
@@ -336,17 +338,22 @@ func publishingExplicitRescheduleReason(err error) string {
 
 func (r *SandboxReconciler) handleEnsurePodLost(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	if isPublishingCheckpoint(orchestration.ResumeCheckpoint(sandbox)) {
-		promoted, didPromote, promoteErr := r.tryPromotePublishingCheckpoint(ctx, orchestrator, sandbox)
-		if promoteErr != nil {
-			return ctrl.Result{}, promoteErr
+		probed, outcome, lostMsg, probeErr := r.probePublishingCheckpoint(ctx, orchestrator, sandbox)
+		if probeErr != nil {
+			return ctrl.Result{}, probeErr
 		}
-		if didPromote {
-			sandbox = promoted
-		} else if cpLost, cpErr := r.checkpointPodLost(ctx, sandbox); cpErr != nil {
-			return ctrl.Result{}, cpErr
-		} else if cpLost {
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox,
-				fmt.Sprintf("Producing Fastlet Pod %s was deleted or replaced before checkpoint upload completed", sandbox.Status.Runtime.Checkpoint.FastletName))
+		switch outcome {
+		case publishingProbeLost:
+			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+		case publishingProbePromoted:
+			sandbox = probed
+		default:
+			if cpLost, cpErr := r.checkpointPodLost(ctx, sandbox); cpErr != nil {
+				return ctrl.Result{}, cpErr
+			} else if cpLost {
+				return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox,
+					fmt.Sprintf("Producing Fastlet Pod %s was deleted or replaced before checkpoint upload completed", sandbox.Status.Runtime.Checkpoint.FastletName))
+			}
 		}
 	}
 	return r.reconcilePodLost(ctx, orchestrator, sandbox)
@@ -354,11 +361,14 @@ func (r *SandboxReconciler) handleEnsurePodLost(ctx context.Context, orchestrato
 
 func (r *SandboxReconciler) handleEnsureAssignedUnavailable(ctx context.Context, orchestrator *orchestration.Orchestrator, assigned *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	if isPublishingCheckpoint(orchestration.ResumeCheckpoint(assigned)) {
-		_, didPromote, promoteErr := r.tryPromotePublishingCheckpoint(ctx, orchestrator, assigned)
-		if promoteErr != nil {
-			return ctrl.Result{}, promoteErr
+		_, outcome, lostMsg, probeErr := r.probePublishingCheckpoint(ctx, orchestrator, assigned)
+		if probeErr != nil {
+			return ctrl.Result{}, probeErr
 		}
-		if didPromote {
+		switch outcome {
+		case publishingProbeLost:
+			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+		case publishingProbePromoted:
 			return ctrl.Result{Requeue: true}, nil
 		}
 		lost, podErr := r.checkpointPodLost(ctx, assigned)
@@ -383,12 +393,15 @@ func (r *SandboxReconciler) handleEnsureAssignedUnavailable(ctx context.Context,
 func (r *SandboxReconciler) handleEnsureExplicitReschedule(ctx context.Context, orchestrator *orchestration.Orchestrator, assigned *apiv1alpha2.Sandbox, err error) (ctrl.Result, error) {
 	publishingResume := isPublishingCheckpoint(orchestration.ResumeCheckpoint(assigned))
 	if publishingResume {
-		promoted, didPromote, promoteErr := r.tryPromotePublishingCheckpoint(ctx, orchestrator, assigned)
-		if promoteErr != nil {
-			return ctrl.Result{}, promoteErr
+		probed, outcome, lostMsg, probeErr := r.probePublishingCheckpoint(ctx, orchestrator, assigned)
+		if probeErr != nil {
+			return ctrl.Result{}, probeErr
 		}
-		if didPromote {
-			assigned = promoted
+		switch outcome {
+		case publishingProbeLost:
+			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+		case publishingProbePromoted:
+			assigned = probed
 			publishingResume = false
 		}
 	}
@@ -480,12 +493,15 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		}
 	}
 	if sandbox.Status.Placement.FastletName == "" && isPublishingCheckpoint(orchestration.ResumeCheckpoint(sandbox)) {
-		promoted, didPromote, promoteErr := r.tryPromotePublishingCheckpoint(ctx, orchestrator, sandbox)
-		if promoteErr != nil {
-			return ctrl.Result{}, promoteErr
+		probed, outcome, lostMsg, probeErr := r.probePublishingCheckpoint(ctx, orchestrator, sandbox)
+		if probeErr != nil {
+			return ctrl.Result{}, probeErr
 		}
-		if didPromote {
-			sandbox = promoted
+		switch outcome {
+		case publishingProbeLost:
+			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+		case publishingProbePromoted:
+			sandbox = probed
 		}
 	}
 	affinity, isResume := resumePlacementAffinity(sandbox)

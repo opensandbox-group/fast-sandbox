@@ -34,6 +34,8 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
+var errPauseSuperseded = errors.New("Sandbox pause was superseded by a concurrent update")
+
 var pausePollBackoff = []time.Duration{
 	50 * time.Millisecond,
 	100 * time.Millisecond,
@@ -159,6 +161,17 @@ func (s *Server) captureAndPersistPauseCheckpoint(ctx context.Context, orchestra
 	if observed.Phase == fastletapi.SnapshotPhasePublishing && observed.LocalConsumable {
 		publishState = apiv1alpha2.CheckpointPublishStatePublishing
 	}
+	return s.persistFastPathPauseCheckpoint(ctx, orchestrator, sandbox, checkpointID, observed, publishState)
+}
+
+func (s *Server) persistFastPathPauseCheckpoint(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	checkpointID string,
+	observed *fastletapi.SnapshotStatus,
+	publishState apiv1alpha2.CheckpointPublishState,
+) (*apiv1alpha2.Sandbox, error) {
 	envelope, err := assignment.EffectiveAssignment(sandbox)
 	if err != nil {
 		return nil, grpcKubernetesError(err)
@@ -180,7 +193,15 @@ func (s *Server) captureAndPersistPauseCheckpoint(ctx context.Context, orchestra
 		InstanceGeneration: envelope.InstanceGeneration,
 		AssignmentAttempt:  envelope.Attempt,
 	}
-	updated, err := s.patchSandboxStatus(ctx, client.ObjectKeyFromObject(sandbox), func(status *apiv1alpha2.SandboxStatus, generation int64) {
+	updated, err := s.patchSandboxStatus(ctx, client.ObjectKeyFromObject(sandbox), sandbox.UID, func(current *apiv1alpha2.Sandbox) error {
+		if current.DeletionTimestamp != nil {
+			return status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
+		}
+		if current.Generation != sandbox.Generation || current.Spec.State != apiv1alpha2.SandboxStatePaused {
+			return errPauseSuperseded
+		}
+		return nil
+	}, func(status *apiv1alpha2.SandboxStatus, generation int64) {
 		status.Runtime.Checkpoint = checkpoint.DeepCopy()
 		message := "Checkpoint is durable in the artifact store; releasing the runtime"
 		suspendedReason := "CheckpointPublished"
@@ -193,12 +214,33 @@ func (s *Server) captureAndPersistPauseCheckpoint(ctx context.Context, orchestra
 		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation, suspendedReason, message)
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, status.FromContextError(ctx.Err()).Err()
-		}
-		return nil, grpcKubernetesError(err)
+		return nil, s.handlePersistPauseCheckpointError(ctx, orchestrator, sandbox, checkpointID, err)
 	}
 	return updated, nil
+}
+
+func (s *Server) handlePersistPauseCheckpointError(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string, err error) error {
+	if errors.Is(err, errPauseSuperseded) || status.Code(err) == codes.Aborted || status.Code(err) == codes.FailedPrecondition {
+		// Pause was canceled, deleted, or superseded by a recreated object
+		// before committing checkpoint persistence; leave the live runtime
+		// untouched and cancel the unused checkpoint task best-effort.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if delErr := orchestrator.DeleteCheckpointWithCancel(cleanupCtx, sandbox, checkpointID, true); delErr != nil {
+			var failure *fastletapi.FastletError
+			if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+				klog.FromContext(ctx).Error(delErr, "Superseded pause checkpoint cleanup deferred", "sandbox", sandbox.Name, "checkpointID", checkpointID)
+			}
+		}
+		if errors.Is(err, errPauseSuperseded) {
+			return status.Error(codes.Aborted, errPauseSuperseded.Error())
+		}
+		return err
+	}
+	if ctx.Err() != nil {
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	return grpcKubernetesError(err)
 }
 
 func (s *Server) waitPauseCheckpointConsumable(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string) (*fastletapi.SnapshotStatus, error) {
@@ -241,7 +283,10 @@ func (s *Server) releaseFastPathPausedRuntime(ctx context.Context, orchestrator 
 		}
 		return nil, grpcKubernetesError(err)
 	}
-	return s.finalizeFastPathPausedStatus(ctx, cleared, publishState)
+	if cleared.UID != sandbox.UID {
+		return nil, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", sandbox.UID, cleared.UID)
+	}
+	return s.finalizeFastPathPausedStatus(ctx, cleared, sandbox.UID, publishState)
 }
 
 func (s *Server) deleteFastPathPausedRuntime(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus, publishState apiv1alpha2.CheckpointPublishState) (*apiv1alpha2.Sandbox, error) {
@@ -262,6 +307,9 @@ func (s *Server) deleteFastPathPausedRuntime(ctx context.Context, orchestrator *
 				return nil, status.FromContextError(ctx.Err()).Err()
 			}
 			return nil, grpcKubernetesError(projErr)
+		}
+		if projected.UID != sandbox.UID {
+			return nil, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", sandbox.UID, projected.UID)
 		}
 		sandbox = projected
 	}
@@ -311,8 +359,8 @@ func waitFastPathRuntimeDeleted(ctx context.Context, orchestrator *orchestration
 	}
 }
 
-func (s *Server) finalizeFastPathPausedStatus(ctx context.Context, cleared *apiv1alpha2.Sandbox, publishState apiv1alpha2.CheckpointPublishState) (*apiv1alpha2.Sandbox, error) {
-	finalized, err := s.patchSandboxStatus(ctx, client.ObjectKeyFromObject(cleared), func(status *apiv1alpha2.SandboxStatus, generation int64) {
+func (s *Server) finalizeFastPathPausedStatus(ctx context.Context, cleared *apiv1alpha2.Sandbox, expectedUID types.UID, publishState apiv1alpha2.CheckpointPublishState) (*apiv1alpha2.Sandbox, error) {
+	finalized, err := s.patchSandboxStatus(ctx, client.ObjectKeyFromObject(cleared), expectedUID, nil, func(status *apiv1alpha2.SandboxStatus, generation int64) {
 		if publishState == apiv1alpha2.CheckpointPublishStatePublishing {
 			message := "Checkpoint is locally consumable while uploading to the artifact store; runtime released"
 			setFastPathSandboxStates(status, apiv1alpha2.RuntimePublishing, apiv1alpha2.DataPlaneUnavailable, message)
@@ -326,6 +374,9 @@ func (s *Server) finalizeFastPathPausedStatus(ctx context.Context, cleared *apiv
 		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionTrue, generation, "CheckpointPublished", message)
 	})
 	if err != nil {
+		if status.Code(err) != codes.Unknown {
+			return nil, err
+		}
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
@@ -435,12 +486,26 @@ func waitPausePollTick(ctx context.Context, attempt int) error {
 	}
 }
 
-func (s *Server) patchSandboxStatus(ctx context.Context, key client.ObjectKey, mutate func(*apiv1alpha2.SandboxStatus, int64)) (*apiv1alpha2.Sandbox, error) {
+func (s *Server) patchSandboxStatus(
+	ctx context.Context,
+	key client.ObjectKey,
+	expectedUID types.UID,
+	validate func(*apiv1alpha2.Sandbox) error,
+	mutate func(*apiv1alpha2.SandboxStatus, int64),
+) (*apiv1alpha2.Sandbox, error) {
 	var result *apiv1alpha2.Sandbox
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
 			return err
+		}
+		if expectedUID != "" && current.UID != expectedUID {
+			return status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", expectedUID, current.UID)
+		}
+		if validate != nil {
+			if err := validate(&current); err != nil {
+				return err
+			}
 		}
 		before := current.DeepCopy().Status
 		mutate(&current.Status, current.Generation)
