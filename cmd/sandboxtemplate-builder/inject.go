@@ -95,14 +95,14 @@ func injectRuntime(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 	}
 	busyboxInjected := injectBusyboxFrom(hostBusyboxCandidates, mountPoint)
 
-	if err := writeGuestInit(spec, mountPoint, control, workingDir); err != nil {
+	if err := writeGuestInit(spec, root, control, workingDir); err != nil {
 		return nil, err
 	}
-	mitmCA, envCount, envSkipped, err := writeGuestEnv(spec, workdir, mountPoint)
+	mitmCA, envCount, envSkipped, err := writeGuestEnv(spec, workdir, root)
 	if err != nil {
 		return nil, err
 	}
-	netCfg, err := writeGuestNetworkFiles(mountPoint)
+	netCfg, err := writeGuestNetworkFiles(root)
 	if err != nil {
 		return nil, err
 	}
@@ -240,20 +240,21 @@ func injectExecdAssets(spec apiv1alpha2.SandboxTemplateSpec, workdir string, roo
 	return nil
 }
 
-func writeGuestInit(spec apiv1alpha2.SandboxTemplateSpec, mountPoint string, control bool, workingDir string) error {
+func writeGuestInit(spec apiv1alpha2.SandboxTemplateSpec, root *os.Root, control bool, workingDir string) error {
 	initPath := guestInitPath(spec)
 	relative := filepath.Clean(strings.TrimPrefix(initPath, "/"))
-	if !strings.HasPrefix(initPath, "/") || relative == ".." || strings.HasPrefix(relative, "../") {
+	if !strings.HasPrefix(initPath, "/") || strings.HasSuffix(initPath, "/") || relative == "." || !filepath.IsLocal(relative) {
 		return fmt.Errorf("init path %q must be an absolute path inside the rootfs", initPath)
 	}
-	guestInit := filepath.Join(mountPoint, relative)
-	if err := os.MkdirAll(filepath.Dir(guestInit), 0o755); err != nil {
-		return err
+	if dir := filepath.Dir(relative); dir != "." {
+		if err := ensureTrustedDirs(root, dir, false); err != nil {
+			return err
+		}
 	}
-	return os.WriteFile(guestInit, []byte(renderGuestInitWithControl(spec, control, workingDir)), 0o755) //nolint:gosec // executable guest init inside the built rootfs image
+	return writeTrustedExecdFile(root, relative, []byte(renderGuestInitWithControl(spec, control, workingDir)), 0o755)
 }
 
-func writeGuestEnv(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint string) ([]mitmCALineage, int, int, error) {
+func writeGuestEnv(spec apiv1alpha2.SandboxTemplateSpec, workdir string, root *os.Root) ([]mitmCALineage, int, int, error) {
 	envLines := []string{"export ENTRYPOINT=" + shellQuote(entrypointCommand(spec))}
 	merged, skipped, err := mergeGuestEnvs(spec, workdir)
 	if err != nil {
@@ -270,7 +271,7 @@ func writeGuestEnv(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 	}
 	var mitmCA []mitmCALineage
 	if spec.EgressMITMCertificate != nil {
-		lineage, err := injectEgressMITMCertificate(spec, mountPoint)
+		lineage, err := injectEgressMITMCertificate(spec, root.Name())
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -282,26 +283,35 @@ func writeGuestEnv(spec apiv1alpha2.SandboxTemplateSpec, workdir, mountPoint str
 			"export "+guestMITMWatchInterval+"=0",
 		)
 	}
-	if err := os.WriteFile(filepath.Join(mountPoint, "etc", "sandbox-init.env"),
+	if err := ensureTrustedDirs(root, "etc", false); err != nil {
+		return nil, 0, 0, err
+	}
+	if err := writeTrustedExecdFile(root, "etc/sandbox-init.env",
 		[]byte(strings.Join(envLines, "\n")+"\n"), 0o600); err != nil {
 		return nil, 0, 0, err
 	}
 	return mitmCA, len(merged), skipped, nil
 }
 
-func writeGuestNetworkFiles(mountPoint string) (bakedGuestNetwork, error) {
-	hosts := filepath.Join(mountPoint, "etc", "hosts")
-	if _, err := os.Stat(hosts); err != nil {
-		if err := os.WriteFile(hosts, []byte("127.0.0.1 localhost\n127.0.0.1 sandbox\n::1 localhost ip6-localhost ip6-loopback\n"), 0o644); err != nil { //nolint:gosec // guest /etc/hosts, world-readable by design
+func writeGuestNetworkFiles(root *os.Root) (bakedGuestNetwork, error) {
+	if err := ensureTrustedDirs(root, "etc", false); err != nil {
+		return bakedGuestNetwork{}, err
+	}
+	// Lstat avoids following an image-baked dangling or escaping /etc/hosts symlink.
+	if _, err := root.Lstat("etc/hosts"); errors.Is(err, os.ErrNotExist) {
+		if err := writeTrustedExecdFile(root, "etc/hosts",
+			[]byte("127.0.0.1 localhost\n127.0.0.1 sandbox\n::1 localhost ip6-localhost ip6-loopback\n"), 0o644); err != nil {
 			return bakedGuestNetwork{}, err
 		}
+	} else if err != nil {
+		return bakedGuestNetwork{}, err
 	}
 	netCfg, err := resolveBakedGuestNetwork()
 	if err != nil {
 		return bakedGuestNetwork{}, err
 	}
 	// Bake DNS alongside the static gateway so Create never mutates the rootfs.
-	if err := os.WriteFile(filepath.Join(mountPoint, "etc", "resolv.conf"), //nolint:gosec // guest resolv.conf, world-readable by design
+	if err := writeTrustedExecdFile(root, "etc/resolv.conf",
 		[]byte("nameserver "+netCfg.Gateway+"\n"), 0o644); err != nil {
 		return bakedGuestNetwork{}, err
 	}
