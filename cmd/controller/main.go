@@ -190,6 +190,10 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			klog.ErrorS(parseErr, "route-verify-public-key is invalid; data plane fails closed")
 			os.Exit(1)
 		}
+		if err := reconciler.ValidateNetworkCIDR(os.Getenv(reconciler.EnvFastSandboxNetworkCIDR)); err != nil {
+			klog.ErrorS(err, "Invalid controller network CIDR", "env", reconciler.EnvFastSandboxNetworkCIDR)
+			os.Exit(1)
+		}
 	}
 	var credentialIssuer *routeauth.Issuer
 	if role.RunsFastPath() {
@@ -300,7 +304,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		if err := (&reconciler.SandboxTemplateReconciler{
 			Client: manager.GetClient(), Scheme: manager.GetScheme(),
 			BuilderImage: sandboxTemplateBuilderImage, BuildTTL: 24 * time.Hour,
-			ArtifactStore: artifactstore.Loader{},
+			ArtifactStore:               artifactstore.Loader{},
+			RuntimeEnvironmentNamespace: runtimeEnvironmentNamespace, RuntimeEnvironmentConfigMap: runtimeEnvironmentConfigMap,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxTemplate controller")
 			os.Exit(1)

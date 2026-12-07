@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -402,7 +405,7 @@ func TestManifestCacheEvictsOldestEntriesByBytesAndCount(t *testing.T) {
 				}
 			}
 			// A read refreshes recency, so a recently reused entry beats a newer write.
-			if _, ok := readCachedManifest(paths[0]); !ok {
+			if _, ok := readCachedManifest(paths[0], 0); !ok {
 				t.Fatal("cache read failed")
 			}
 			if err := trimManifestCache(root, limit.bytes, limit.files); err != nil {
@@ -424,5 +427,213 @@ func TestManifestCacheEvictsOldestEntriesByBytesAndCount(t *testing.T) {
 				t.Fatalf("evicted scopes remain: %v %v", items, err)
 			}
 		})
+	}
+}
+
+func TestTrimManifestCacheSkipsPinnedEntriesUntilUnpinned(t *testing.T) {
+	setupManifestCache(t)
+	root := manifestCacheRoot()
+	pinDir := filepath.Join(t.TempDir(), "pins")
+	pinnedManifest := filepath.Join(root, "scope-a", "pinned.json")
+	pinnedTemplate := filepath.Join(root, "scope-a", "pinned.json.template")
+	unpinnedManifest := filepath.Join(root, "scope-b", "unpinned.json")
+
+	if err := cacheManifestFilePinned(pinnedManifest, []byte(`{"pinned":1}`), filepath.Join(pinDir, "pinned.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheManifestFilePinned(pinnedTemplate, []byte(`{"oci":{}}`), filepath.Join(pinDir, "pinned.json.template")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheManifestFile(unpinnedManifest, []byte(`{"unpinned":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	// Make pinned entries older than unpinned entry to prove Nlink>1 beats LRU order.
+	old := time.Unix(1, 0)
+	for _, p := range []string{pinnedManifest, pinnedTemplate} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := trimManifestCache(root, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(unpinnedManifest); !os.IsNotExist(err) {
+		t.Fatalf("unpinned entry survived eviction: %v", err)
+	}
+	for _, p := range []string{pinnedManifest, pinnedTemplate} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("pinned entry evicted: %s: %v", p, err)
+		}
+	}
+
+	// Removing pinDir unpins the entries so normal LRU eviction reclaims them.
+	if err := os.RemoveAll(pinDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := trimManifestCache(root, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{pinnedManifest, pinnedTemplate} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("unpinned entry was not reclaimed: %s: %v", p, err)
+		}
+	}
+}
+
+func TestManifestPinSerializesWithConcurrentEvictionAndUnpinnedWrites(t *testing.T) {
+	setupManifestCache(t)
+	root := manifestCacheRoot()
+	pinDir := filepath.Join(t.TempDir(), "pins")
+	manifestPath := filepath.Join(root, "scope-race", "entry.json")
+	pinPath := filepath.Join(pinDir, "entry.json")
+	payload := []byte(`{"schemaVersion":2}`)
+
+	// Start with an existing unpinned entry (Nlink == 1), then race pinning
+	// against aggressive LRU eviction and unpinned identical rewrites.
+	if err := cacheManifestFile(manifestPath, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheManifestFilePinned(manifestPath, payload, pinPath); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				if err := trimManifestCache(root, 0, 0); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				if err := cacheManifestFile(manifestPath, payload); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// The manifest-cache pathname must remain intact and linked to pinPath.
+	cacheInfo, err := os.Lstat(manifestPath)
+	if err != nil {
+		t.Fatalf("pinned manifest pathname disappeared under concurrent trim: %v", err)
+	}
+	pinInfo, err := os.Lstat(pinPath)
+	if err != nil {
+		t.Fatalf("pin file disappeared: %v", err)
+	}
+	if !os.SameFile(cacheInfo, pinInfo) {
+		t.Fatal("unpinned write replaced pinned manifest inode")
+	}
+}
+
+func TestEnsureHardlinkHandlesExistingSameAndStaleTargets(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("current"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh link.
+	if err := ensureHardlink(src, dst); err != nil {
+		t.Fatalf("fresh ensureHardlink failed: %v", err)
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstInfo, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("fresh link did not share inode")
+	}
+	// ErrExist with same inode is an idempotent no-op.
+	if err := ensureHardlink(src, dst); err != nil {
+		t.Fatalf("idempotent ensureHardlink failed: %v", err)
+	}
+	// ErrExist with a stale unrelated file replaces dst with a hardlink to src.
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureHardlink(src, dst); err != nil {
+		t.Fatalf("stale-target ensureHardlink failed: %v", err)
+	}
+	dstInfo, err = os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("stale destination was not replaced with hardlink to src")
+	}
+}
+
+func TestManifestCacheLockHelperProcess(t *testing.T) {
+	root := os.Getenv("FSB_MANIFEST_LOCK_HELPER_DIR")
+	if root == "" {
+		return
+	}
+	unlock, err := lockManifestCache(root)
+	if err != nil {
+		t.Fatalf("helper lockManifestCache: %v", err)
+	}
+	fmt.Println("LOCKED")
+	time.Sleep(250 * time.Millisecond)
+	unlock()
+}
+
+func TestManifestCacheLockExcludesAcrossProcesses(t *testing.T) {
+	root := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestManifestCacheLockHelperProcess$")
+	cmd.Env = append(os.Environ(), "FSB_MANIFEST_LOCK_HELPER_DIR="+root)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	scanner := bufio.NewScanner(stdout)
+	locked := false
+	for scanner.Scan() {
+		if scanner.Text() == "LOCKED" {
+			locked = true
+			break
+		}
+	}
+	if !locked {
+		_ = cmd.Wait()
+		t.Fatal("helper process did not report LOCKED")
+	}
+	started := time.Now()
+	if err := trimManifestCache(root, 0, 0); err != nil {
+		_ = cmd.Wait()
+		t.Fatalf("trimManifestCache failed: %v", err)
+	}
+	elapsed := time.Since(started)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper process failed: %v", err)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("trimManifestCache did not wait for cross-process lock (elapsed=%s)", elapsed)
 	}
 }

@@ -12,11 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
@@ -99,7 +101,31 @@ func checkpointCredentials(destination string) (ocitemplate.CredentialFunc, erro
 }
 
 // Fix publication inputs while holding the source instance lock; packing and upload must not reread meta.json, which may be deleted or replaced.
-type ociPublication struct{ destination string }
+type ociPublication struct {
+	source      string
+	destination string
+}
+
+func ociPlainHTTPForReference(reference string) (bool, error) {
+	if ociPlainHTTP() {
+		return true, nil
+	}
+	if strings.TrimSpace(reference) == "" {
+		return false, nil
+	}
+	path := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
+	if path == "" {
+		path = registryconfig.MountPath
+	}
+	credential, found, err := registryconfig.NewFileProvider(path).Credentials(strings.TrimPrefix(reference, ocitemplate.Prefix))
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	return credential.PlainHTTP, nil
+}
 
 func prepareOCIPublication(plan dumpPlan) (ociPublication, error) {
 	state, err := loadState(plan.sandboxDir)
@@ -117,7 +143,7 @@ func prepareOCIPublication(plan dumpPlan) (ociPublication, error) {
 	if err := persistSnapshotOwner(plan.staging, state.Config.Identity); err != nil {
 		return ociPublication{}, err
 	}
-	return ociPublication{destination: destination}, nil
+	return ociPublication{source: sourceRef, destination: destination}, nil
 }
 
 func prepareCaptureStaging(staging string, owner fastletapi.SandboxIdentity) error {
@@ -159,7 +185,7 @@ func persistSnapshotOwner(staging string, owner fastletapi.SandboxIdentity) erro
 	return syncCaptureDirectory(filepath.Dir(staging))
 }
 
-func (d *Driver) publishOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, kind fastletapi.SnapshotKind, onPublishing func()) (result *runtimecontract.SnapshotResult, resultErr error) {
+func (d *Driver) publishOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, kind fastletapi.SnapshotKind, onPublishing func(runtimecontract.SnapshotPublishingInfo)) (result *runtimecontract.SnapshotResult, resultErr error) {
 	// Preparation writes ownership metadata into staging before packing starts.
 	// Keep cleanup ownership here until preparation succeeds; otherwise a
 	// failed metadata write can orphan a full-snapshot staging directory.
@@ -178,7 +204,8 @@ func (d *Driver) publishOCISnapshot(ctx context.Context, plan dumpPlan, sizeByte
 	return d.publishPreparedOCISnapshot(ctx, plan, sizeBytes, publication, onPublishing)
 }
 
-func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func()) (*runtimecontract.SnapshotResult, error) {
+func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func(runtimecontract.SnapshotPublishingInfo)) (*runtimecontract.SnapshotResult, error) {
+	publishStarted := time.Now()
 	defer func() {
 		if _, err := os.Stat(filepath.Join(plan.staging, ".pack-resources-active")); err == nil {
 			klog.ErrorS(fmt.Errorf("pack resources may still be active"), "checkpoint backing files retained for recovery", "staging", plan.staging)
@@ -190,12 +217,24 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	if err != nil {
 		return nil, err
 	}
+	destPlainHTTP, err := ociPlainHTTPForReference(publication.destination)
+	if err != nil {
+		return nil, err
+	}
+	sourcePlainHTTP, err := ociPlainHTTPForReference(publication.source)
+	if err != nil {
+		return nil, err
+	}
+	if destPlainHTTP != sourcePlainHTTP {
+		return nil, fmt.Errorf("%w: OCI snapshot source (%s, plainHTTP=%t) and destination (%s, plainHTTP=%t) must use the same protocol; mixing HTTP and HTTPS or promoting HTTP artifacts to HTTPS is not supported",
+			ErrInvalidConfig, publication.source, sourcePlainHTTP, publication.destination, destPlainHTTP)
+	}
 	manifestPath := filepath.Join(plan.staging, snapshotManifestName)
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return nil, err
 	}
-	args := append(d.fsbArgs(), "--build-work-dir", filepath.Join(plan.staging, "pack-work"), "--build-output-dir", filepath.Join(plan.staging, "artifacts"), "pack", "--bundle-dir", plan.staging, "--output", "snapshot:"+plan.snapshotID)
+	args := append(d.fsbArgsWithPlainHTTP(destPlainHTTP), "--build-work-dir", filepath.Join(plan.staging, "pack-work"), "--build-output-dir", filepath.Join(plan.staging, "artifacts"), "pack", "--bundle-dir", plan.staging, "--output", "snapshot:"+plan.snapshotID)
 	document, err := artifacts.DecodeVMManifest(raw)
 	if err != nil {
 		return nil, err
@@ -207,30 +246,51 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		producedMode = fastletapi.SnapshotModeRootfsOnly
 		args = append(args, "--rootfs-only")
 	}
-	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("package OCI snapshot: %w: %s", err, output)
+	packCtx, finishPack := startStage(ctx, "snapshot.oci_pack")
+	output, packErr := exec.CommandContext(packCtx, "fsb-vm", args...).CombinedOutput()
+	finishPack(packErr)
+	if packErr != nil {
+		return nil, fmt.Errorf("package OCI snapshot: %w: %s", packErr, output)
 	}
 	if onPublishing != nil {
-		onPublishing()
+		onPublishing(runtimecontract.SnapshotPublishingInfo{})
 	}
 	pushOptions := []ocitemplate.RepositoryOption{}
-	if ociPlainHTTP() {
+	if destPlainHTTP {
 		pushOptions = append(pushOptions, ocitemplate.WithPlainHTTP(true))
 	}
-	published, err := ocitemplate.PushForCache(ctx, filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID), publication.destination, raw, credentials, pushOptions...)
+	snapshotType := artifacts.MemorySnapshotTypeFull
+	if plan.diffMemory {
+		snapshotType = artifacts.MemorySnapshotTypeDiff
+	}
+	pushCtx, pushSpan := observability.Start(ctx, "fastlet.firecracker.snapshot.oci_push",
+		attribute.String("fast_sandbox.snapshot_mode", string(producedMode)),
+		attribute.String("fast_sandbox.snapshot_type", snapshotType),
+		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
+		attribute.Int64("fast_sandbox.size_bytes", sizeBytes),
+		attribute.Int64("fast_sandbox.memory_logical_bytes", plan.memoryLogicalBytes),
+		attribute.Int64("fast_sandbox.memory_allocated_bytes", plan.memoryAllocatedBytes),
+	)
+	published, err := ocitemplate.PushForCache(pushCtx, filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID), publication.destination, raw, credentials, pushOptions...)
+	observability.End(pushSpan, err)
 	if err != nil {
 		return nil, fmt.Errorf("publish OCI snapshot: %w", err)
 	}
 	ref := published.Reference
 	// Cache population is best effort, but finishes before Paused is reported.
 	// Publication remains authoritative if local cache admission fails.
-	if err := d.cacheOCICheckpoint(ctx, plan.staging, plan.snapshotID, published); err != nil {
-		klog.ErrorS(err, "OCI checkpoint cache population skipped", "snapshotID", plan.snapshotID)
+	if cacheErr := d.cacheOCICheckpoint(ctx, plan.staging, plan.snapshotID, published); cacheErr != nil {
+		klog.ErrorS(cacheErr, "OCI checkpoint cache population skipped", "snapshotID", plan.snapshotID)
 	}
 	parsed, err := registry.ParseReference(strings.TrimPrefix(ref, ocitemplate.Prefix))
 	if err != nil {
 		return nil, err
 	}
+	klog.FromContext(ctx).Info("firecracker snapshot published",
+		"snapshotId", plan.snapshotID, "backend", "oci", "mode", producedMode,
+		"manifestRef", ref, "sizeBytes", sizeBytes,
+		"diffMemory", plan.diffMemory, "memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
+		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
 	return &runtimecontract.SnapshotResult{SnapshotID: plan.snapshotID, ManifestRef: ref, ArtifactDigest: strings.TrimPrefix(parsed.Reference, "sha256:"), SizeBytes: sizeBytes, Mode: producedMode}, nil
 }
 
@@ -301,7 +361,6 @@ func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) erro
 }
 
 func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID string, published *ocitemplate.PublishedCheckpoint) error {
-	started := time.Now()
 	credential, err := checkpointCredential(strings.TrimPrefix(published.Reference, ocitemplate.Prefix))
 	if err != nil {
 		return err
@@ -331,11 +390,10 @@ func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID str
 	defer os.Remove(authFile)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	args := append(d.fsbArgs(), "cache-checkpoint", "--published", metadataFile, "--docker-auth-file", authFile,
+	args := append(d.fsbArgsWithPlainHTTP(ociPlainHTTP() || credential.PlainHTTP), "cache-checkpoint", "--published", metadataFile, "--docker-auth-file", authFile,
 		"--artifacts", filepath.Join(staging, "artifacts", "snapshot_"+snapshotID))
 	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("populate OCI checkpoint cache: %w: %s", err, output)
 	}
-	klog.InfoS("OCI checkpoint cache populated", "reference", published.Reference, "duration", time.Since(started))
 	return nil
 }

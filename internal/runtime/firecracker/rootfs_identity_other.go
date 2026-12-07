@@ -18,7 +18,11 @@ func capturePIDAbsent(int) (bool, error) { return false, errors.New("requires Li
 
 func stopVerifiedSocketPeer(context.Context, string, int) error { return errors.New("requires Linux") }
 
-func captureRootfsUpper(context.Context, rootfsCapture, *os.File, string, string, string) error {
+func preFlushRootfsSource(context.Context, *os.File, bool, string, string) error {
+	return errors.New("rootfs pre-flush requires Linux")
+}
+
+func captureRootfsUpper(context.Context, rootfsCapture, *os.File, string, string, string, upperCopyPolicy) error {
 	return errors.New("rootfs capture requires Linux")
 }
 

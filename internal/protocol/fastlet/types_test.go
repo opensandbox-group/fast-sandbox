@@ -143,3 +143,45 @@ func TestAuthErrorCodesMatchFastletAuthEnvelope(t *testing.T) {
 	require.Equal(t, string(ErrorAuthNotAllowed), fastletauth.CodeAuthNotAllowed)
 	require.Equal(t, string(ErrorAuthUnavailable), fastletauth.CodeAuthUnavailable)
 }
+
+func TestPublishingLocalConsumeProtocolFields(t *testing.T) {
+	require.Equal(t, "publishingLocalConsume", CapabilityPublishingLocalConsume)
+	require.Equal(t, FastletErrorCode("LocalArtifactUnavailable"), ErrorLocalArtifactUnavailable)
+
+	desired := SandboxDesiredSpec{Image: "oci://r.example/ns/snap@sha256:aaaa", LocalOnly: true}
+	require.True(t, desired.DeepCopy().LocalOnly)
+	desiredRaw, err := json.Marshal(desired)
+	require.NoError(t, err)
+	var desiredObj map[string]any
+	require.NoError(t, json.Unmarshal(desiredRaw, &desiredObj))
+	require.Equal(t, true, desiredObj["localOnly"])
+
+	defaultDesiredRaw, err := json.Marshal(SandboxDesiredSpec{Image: "alpine:latest"})
+	require.NoError(t, err)
+	var defaultDesiredObj map[string]any
+	require.NoError(t, json.Unmarshal(defaultDesiredRaw, &defaultDesiredObj))
+	require.NotContains(t, defaultDesiredObj, "localOnly")
+
+	snapStatus := SnapshotStatus{
+		SnapshotID:      "snap-1",
+		Phase:           SnapshotPhasePublishing,
+		ManifestRef:     "oci://r.example/ns/snap@sha256:aaaa",
+		ArtifactDigest:  "aaaa",
+		LocalConsumable: true,
+	}
+	snapRaw, err := json.Marshal(snapStatus)
+	require.NoError(t, err)
+	var snapDecoded SnapshotStatus
+	require.NoError(t, json.Unmarshal(snapRaw, &snapDecoded))
+	require.Equal(t, snapStatus, snapDecoded)
+
+	deleteReq := DeleteSnapshotRequest{
+		Identity:         SnapshotIdentity{SnapshotUID: "ckpt-1"},
+		CancelPublishing: true,
+	}
+	deleteRaw, err := json.Marshal(deleteReq)
+	require.NoError(t, err)
+	var deleteDecoded DeleteSnapshotRequest
+	require.NoError(t, json.Unmarshal(deleteRaw, &deleteDecoded))
+	require.Equal(t, deleteReq, deleteDecoded)
+}

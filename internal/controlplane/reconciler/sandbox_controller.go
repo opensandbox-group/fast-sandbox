@@ -50,10 +50,9 @@ type SandboxReconciler struct {
 	MaxConcurrentReconciles int
 }
 
-func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (_ ctrl.Result, resultErr error) {
+func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
+	ctx = observability.WithoutTracing(ctx)
 	ctx = observability.WithIdentity(ctx, observability.Identity{Namespace: request.Namespace, SandboxName: request.Name})
-	ctx, span := observability.Start(ctx, "controller.reconcile Sandbox")
-	defer func() { observability.End(span, resultErr) }()
 	var sandbox apiv1alpha2.Sandbox
 	if err := r.Get(ctx, request.NamespacedName, &sandbox); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -164,8 +163,10 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 	// store pull. Best-effort — a missing/replaced Fastlet or a cache miss
 	// falls back to the normal Top-K / pull path.
 	preferredFastlet, preferredPodUID := "", ""
+	isResume := false
 	if checkpoint := orchestration.ResumeCheckpoint(sandbox); checkpoint != nil {
 		preferredFastlet, preferredPodUID = checkpoint.FastletName, string(checkpoint.FastletPodUID)
+		isResume = true
 	}
 	assigned, newlyAssigned, err := orchestrator.AssignDeclarativePreferring(ctx, sandbox, string(sandbox.UID), preferredFastlet, preferredPodUID)
 	if err != nil {
@@ -204,12 +205,16 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 	}
 
 	var observed *fastletapi.SandboxStatus
+	ensureCtx := ctx
+	if isResume {
+		ensureCtx = continueStateTrace(ctx, assigned, apiv1alpha2.SandboxStateRunning)
+	}
 	if newlyAssigned {
-		observed, err = orchestrator.EnsureRuntime(ctx, assigned)
+		observed, err = orchestrator.EnsureRuntime(ensureCtx, assigned)
 	} else {
 		observed, err = orchestrator.ObserveRuntime(ctx, assigned)
 		if orchestration.IsNotFound(err) {
-			observed, err = orchestrator.EnsureRuntime(ctx, assigned)
+			observed, err = orchestrator.EnsureRuntime(ensureCtx, assigned)
 		}
 	}
 	if err != nil {

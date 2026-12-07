@@ -62,7 +62,7 @@ func (s *FastletServer) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/fastlet/snapshots/create", s.handleSnapshotCreate)
 	mux.HandleFunc("/api/v2/fastlet/snapshots/inspect", s.handleSnapshotInspect)
 	mux.HandleFunc("/api/v2/fastlet/snapshots/delete", s.handleSnapshotDelete)
-	mux.HandleFunc("/api/v2/fastlet/heartbeat", s.handleHeartbeat)
+	mux.HandleFunc(fastletapi.HeartbeatPath, s.handleHeartbeat)
 	mux.HandleFunc("/api/v2/fastlet/runtime-diagnostics", s.handleRuntimeDiagnostics)
 	mux.HandleFunc("/api/v2/fastlet/diagnostics/sandbox", s.handleSandboxDiagnostics)
 	mux.HandleFunc("/api/v2/fastlet/draining", s.handleSetDraining)
@@ -83,6 +83,13 @@ func (s *FastletServer) Handler() http.Handler {
 func traceFastletAPI(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if !strings.HasPrefix(request.URL.Path, "/api/") {
+			next.ServeHTTP(writer, request)
+			return
+		}
+		if request.URL.Path == fastletapi.HeartbeatPath {
+			// The heartbeat is periodic fleet-wide traffic, and so are the
+			// per-Sandbox recovery probes it triggers; neither is traced.
+			request = request.WithContext(observability.WithoutTracing(request.Context()))
 			next.ServeHTTP(writer, request)
 			return
 		}
@@ -149,8 +156,8 @@ func (s *FastletServer) handleInspect(w http.ResponseWriter, r *http.Request) {
 	if !decodePost(w, r, &req) {
 		return
 	}
-	_ = r.WithContext(withFastletRequestIdentity(r.Context(), req.Identity))
-	response, err := s.sandboxManager.InspectSandbox(&req)
+	r = r.WithContext(withFastletRequestIdentity(r.Context(), req.Identity))
+	response, err := s.sandboxManager.InspectSandboxContext(r.Context(), &req)
 	writeResponse(w, response, err)
 }
 
@@ -190,6 +197,7 @@ func (s *FastletServer) handleSnapshotCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	r = r.WithContext(withFastletRequestIdentity(r.Context(), req.Identity.Sandbox))
+	r = r.WithContext(observability.WithIdentity(r.Context(), observability.Identity{RequestID: req.RequestID}))
 	response, err := s.sandboxManager.CreateSnapshot(r.Context(), &req)
 	writeResponse(w, response, err)
 }

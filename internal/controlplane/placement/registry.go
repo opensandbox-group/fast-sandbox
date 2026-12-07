@@ -58,6 +58,7 @@ type FastletInfo struct {
 	PodIP     string
 	NodeName  string
 	PoolName  string
+	PoolUID   string
 
 	RuntimeName         apiv1alpha2.RuntimeName
 	RuntimeProfileHash  string
@@ -71,11 +72,12 @@ type FastletInfo struct {
 	// (fastletapi.CapabilityXxx). Dispatch sites gate on them so a request
 	// whose semantics an old Fastlet would silently ignore never reaches
 	// that Fastlet; an absent list means baseline-only behavior.
-	Capabilities   []string
-	PodReady       bool
-	RuntimeReady   bool
-	DrainRequested bool
-	Draining       bool
+	Capabilities           []string
+	PodReady               bool
+	RuntimeReady           bool
+	DrainRequested         bool
+	Draining               bool
+	AwaitingSurgeAdmission bool
 
 	Admission fastletapi.AdmissionStatus
 	// ResourceCapacity is the Controller-resolved Sandbox commitment capacity
@@ -135,6 +137,7 @@ type CandidateRequest struct {
 	RequiredCapability  string
 	Namespace           string
 	PoolName            string
+	PoolUID             string
 	RuntimeName         apiv1alpha2.RuntimeName
 	RuntimeProfileHash  string
 	ResourceProfileHash string
@@ -557,10 +560,10 @@ func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Dura
 	if _, excluded := request.ExcludedFastlets[info.ID]; excluded {
 		return false
 	}
-	if info.Namespace != request.Namespace || info.PoolName != request.PoolName {
+	if info.Namespace != request.Namespace || info.PoolName != request.PoolName || (request.PoolUID != "" && info.PoolUID != request.PoolUID) {
 		return false
 	}
-	if !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.LastHeartbeat.IsZero() {
+	if info.AwaitingSurgeAdmission || !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.LastHeartbeat.IsZero() {
 		return false
 	}
 	if request.Now.Sub(info.LastHeartbeat) > staleAfter || request.Now.Before(info.RejectedUntil) {
@@ -645,15 +648,21 @@ func (v SchedulabilityView) Fits(demand ResourceDemand) bool {
 		demand.CPU.Cmp(v.FreeResources.CPU) <= 0 && demand.Memory.Cmp(v.FreeResources.Memory) <= 0
 }
 
+// ResourceAdmissionHealthy reports whether a Fastlet has a fresh, open
+// resource admission ledger. A full Fastlet can still be healthy.
+func ResourceAdmissionHealthy(info FastletInfo, now time.Time, staleAfter time.Duration) bool {
+	status := info.Admission.Resources
+	return !info.AwaitingSurgeAdmission && info.PodReady && info.RuntimeReady && info.InfraReady && !info.Draining && !info.DrainRequested &&
+		!info.LastHeartbeat.IsZero() && now.Sub(info.LastHeartbeat) <= staleAfter && !now.Before(info.RejectedUntil) &&
+		status != nil && status.Version == "v2" && !info.ResourceReceivedAt.IsZero() &&
+		now.Sub(info.ResourceReceivedAt) <= staleAfter && status.State == fastletapi.AdmissionStateOpen
+}
+
 // ResourceSchedulability is the shared Fastlet capacity view used by placement,
 // Pool scaling, and the operator summary. Profile and node-pressure filters are
 // deliberately applied by their callers.
 func ResourceSchedulability(info FastletInfo, now time.Time, staleAfter time.Duration) SchedulabilityView {
-	status := info.Admission.Resources
-	if !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.DrainRequested || info.LastHeartbeat.IsZero() ||
-		now.Sub(info.LastHeartbeat) > staleAfter || now.Before(info.RejectedUntil) || status == nil || status.Version != "v2" ||
-		info.ResourceReceivedAt.IsZero() || now.Sub(info.ResourceReceivedAt) > staleAfter ||
-		status.State != fastletapi.AdmissionStateOpen {
+	if !ResourceAdmissionHealthy(info, now, staleAfter) {
 		return SchedulabilityView{}
 	}
 	free := ResourceDemand{CPU: info.ResourceCapacity.CPU.DeepCopy(), Memory: info.ResourceCapacity.Memory.DeepCopy()}

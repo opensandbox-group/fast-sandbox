@@ -31,9 +31,13 @@ func (r *sequenceReader) Read() (Sample, error) {
 type recordingSetter struct {
 	states  []fastletapi.AdmissionState
 	reasons []fastletapi.AdmissionReason
+	err     error
 }
 
 func (s *recordingSetter) SetResourceAdmissionState(state fastletapi.AdmissionState, reason fastletapi.AdmissionReason) error {
+	if s.err != nil {
+		return s.err
+	}
 	s.states = append(s.states, state)
 	s.reasons = append(s.reasons, reason)
 	return nil
@@ -45,6 +49,17 @@ func testConfig() Config {
 	config.HighSamples = 2
 	config.RecoverySamples = 2
 	return config
+}
+
+func memorySample(usage uint64, hostAvailable float64) Sample {
+	return Sample{MemoryCurrentBytes: usage, MemoryLimitBytes: 100, HostAvailableRatio: hostAvailable, HostMemoryObserved: true}
+}
+
+func requireObservation(t *testing.T, observer *Observer, wantState fastletapi.AdmissionState, wantReason fastletapi.AdmissionReason) {
+	t.Helper()
+	state, reason := observer.ObserveOnce()
+	require.Equal(t, wantState, state)
+	require.Equal(t, wantReason, reason)
 }
 
 func TestObserverAppliesHighLowWatermarkHysteresis(t *testing.T) {
@@ -120,17 +135,131 @@ func TestObserverBlocksOOMPSIAndNodePressure(t *testing.T) {
 	}
 }
 
-func TestObserverFailsClosedWhenTelemetryDisappears(t *testing.T) {
+func TestObserverRestartsBothRecoveriesBelowHostRecoveryWatermark(t *testing.T) {
+	pressured := memorySample(80, 0.05)
+	pressured.OOMKills = 1
+	pressured.MemoryPSIAvg10 = 10
+	recovering := memorySample(80, 0.10)
+	recovering.OOMKills = 1
+	hostRecoveryInterrupted := recovering
+	hostRecoveryInterrupted.HostAvailableRatio = 0.07
+	localBetweenWatermarks := recovering
+	localBetweenWatermarks.MemoryCurrentBytes = 85
+	samples := []Sample{memorySample(50, 0.30), pressured}
+	for range 4 {
+		samples = append(samples, recovering)
+	}
+	samples = append(samples, hostRecoveryInterrupted)
+	for range 5 {
+		samples = append(samples, localBetweenWatermarks)
+	}
+	for range 5 {
+		samples = append(samples, recovering)
+	}
+	setter := &recordingSetter{}
+	observer, err := NewObserver(&sequenceReader{samples: samples}, setter, DefaultConfig())
+	require.NoError(t, err)
+
+	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+	for range 10 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
+	}
+	for range 5 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletOOMEvent)
+	}
+	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+	require.Equal(t, []fastletapi.AdmissionReason{
+		"", fastletapi.AdmissionReasonHostMemoryPressure, fastletapi.AdmissionReasonFastletOOMEvent, "",
+	}, setter.reasons)
+}
+
+func TestObserverReportsLocalPSIWhenHostRecovers(t *testing.T) {
+	highPSI := memorySample(80, 0.30)
+	highPSI.MemoryPSIAvg10 = 10
+	observer, err := NewObserver(&sequenceReader{samples: []Sample{
+		memorySample(50, 0.30), memorySample(50, 0.04),
+		memorySample(50, 0.30), highPSI,
+		memorySample(80, 0.30), highPSI, memorySample(80, 0.30), memorySample(80, 0.30),
+	}}, &recordingSetter{}, testConfig())
+	require.NoError(t, err)
+
+	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+	for range 2 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
+	}
+	for range 4 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletMemoryPSI)
+	}
+	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+}
+
+func TestObserverStartsConservativelyBetweenWatermarks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		first      Sample
+		recovering Sample
+	}{
+		{"host between watermarks", memorySample(50, 0.07), memorySample(85, 0.10)},
+		{"local between watermarks", memorySample(85, 0.30), memorySample(80, 0.07)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observer, err := NewObserver(&sequenceReader{samples: []Sample{
+				tc.first, tc.recovering, memorySample(80, 0.10),
+			}}, &recordingSetter{}, testConfig())
+			require.NoError(t, err)
+			for range 3 {
+				requireObservation(t, observer, fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
+			}
+			requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+		})
+	}
+}
+
+func TestObserverFailsClosedAndRestartsRecoveryWhenTelemetryDisappears(t *testing.T) {
+	healthy := memorySample(50, 0.30)
+	pressured := memorySample(50, 0.04)
+	pressured.MemoryPSIAvg10 = 10
 	reader := &sequenceReader{
-		samples: []Sample{{MemoryCurrentBytes: 50, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true}, {}},
-		errs:    []error{nil, errors.New("cgroup removed")},
+		samples: []Sample{healthy, pressured, healthy, {}, healthy, memorySample(85, 0.30), healthy, healthy},
+		errs:    []error{nil, nil, nil, errors.New("cgroup removed")},
 	}
 	observer, err := NewObserver(reader, &recordingSetter{}, testConfig())
 	require.NoError(t, err)
-	observer.ObserveOnce()
-	state, reason := observer.ObserveOnce()
-	require.Equal(t, fastletapi.AdmissionStateUnknown, state)
-	require.Equal(t, fastletapi.AdmissionReasonTelemetryMissing, reason)
+
+	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+	for range 2 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
+	}
+	requireObservation(t, observer, fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonTelemetryMissing)
+	requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
+	for range 2 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletMemoryPSI)
+	}
+	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+}
+
+func TestObserverRetriesPublishingLocalOOMAfterHostRecovers(t *testing.T) {
+	recovering := memorySample(85, 0.30)
+	recovering.OOMKills = 1
+	hostBetweenWatermarks := recovering
+	hostBetweenWatermarks.HostAvailableRatio = 0.07
+	setter := &recordingSetter{}
+	observer, err := NewObserver(&sequenceReader{samples: []Sample{
+		memorySample(50, 0.30), memorySample(50, 0.04), recovering, recovering, hostBetweenWatermarks,
+	}}, setter, testConfig())
+	require.NoError(t, err)
+
+	requireObservation(t, observer, fastletapi.AdmissionStateOpen, "")
+	for range 2 {
+		requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
+	}
+	setter.err = errors.New("admission update failed")
+	requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonHostMemoryPressure)
+	setter.err = nil
+	requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonFastletOOMEvent)
+	require.Equal(t, []fastletapi.AdmissionReason{
+		"", fastletapi.AdmissionReasonHostMemoryPressure, fastletapi.AdmissionReasonFastletOOMEvent,
+	}, setter.reasons)
 }
 
 func TestObserverFailsClosedWhenHostMemoryTelemetryIsMissing(t *testing.T) {

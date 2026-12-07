@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/placement"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -47,6 +48,7 @@ func TestLegacyDrainRequiresFreshValidHeartbeat(t *testing.T) {
 		heartbeatError bool
 		nilHeartbeat   bool
 		noHeartbeater  bool
+		protected      bool
 		deleted        bool
 	}{
 		{name: "empty", deleted: true},
@@ -64,24 +66,29 @@ func TestLegacyDrainRequiresFreshValidHeartbeat(t *testing.T) {
 		{name: "creating", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Creating = 1 }},
 		{name: "running", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Running = 1 }},
 		{name: "deleting", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Deleting = 1 }},
-		{name: "missing-resources", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources = nil }},
-		{name: "wrong-resource-version", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Version = "v1" }},
-		{name: "missing-resource-epoch", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Epoch = "" }},
-		{name: "unsupported-resources", mutate: func(h *fastletapi.HeartbeatResponse) {
+		{name: "slots-only-heartbeat", deleted: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources = nil }},
+		{name: "protected-empty", protected: true, deleted: true},
+		{name: "missing-resources", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources = nil }},
+		{name: "wrong-resource-version", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Version = "v1" }},
+		{name: "missing-resource-epoch", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Epoch = "" }},
+		{name: "unsupported-resources", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) {
 			h.Admission.Resources.Reason = fastletapi.AdmissionReasonUnsupportedProtocol
 		}},
-		{name: "invalid-cpu", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.CPU = "invalid" }},
-		{name: "invalid-memory", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.Memory = "invalid" }},
-		{name: "committed-cpu", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.CPU = "1" }},
-		{name: "committed-memory", mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.Memory = "1Gi" }},
+		{name: "invalid-cpu", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.CPU = "invalid" }},
+		{name: "invalid-memory", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.Memory = "invalid" }},
+		{name: "committed-cpu", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.CPU = "1" }},
+		{name: "committed-memory", protected: true, mutate: func(h *fastletapi.HeartbeatResponse) { h.Admission.Resources.Committed.Memory = "1Gi" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			now := time.Now()
 			r, k8s, _, pool := newDrainHarness(t, nil)
 			r.Now = func() time.Time { return now }
 			pod := getFastletPod(t, k8s, "fastlet-a")
-			// Use a non-protected planned replacement past its timeout: legacy
-			// verification failures must not fall through to forced deletion.
+			if test.protected {
+				pool.Spec.Runtime = apiv1alpha2.RuntimeFirecracker
+				pool.Spec.SandboxResources = resourceAwareScalingPool().Spec.SandboxResources
+			}
+			// A timed-out drain still needs a fresh heartbeat after a legacy ACK.
 			pod.Annotations = map[string]string{
 				placement.AnnotationDraining: "true", placement.AnnotationDrainID: "drain-b",
 				placement.AnnotationDrainReason:    placement.DrainReasonPlannedUpgrade,
@@ -123,7 +130,7 @@ func TestLegacyDrainRequiresFreshValidHeartbeat(t *testing.T) {
 					return &fastletapi.SetDrainingResponse{Draining: request.Draining}
 				}}
 			}
-			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, nil)
+			_, _, err := r.reconcileSlotBasedDrains(t.Context(), pool, []corev1.Pod{*pod}, poolDemand{}, slotBasedDrainPlan{})
 			require.NoError(t, err)
 			require.Equal(t, !test.drainError && !test.nilDrain && !test.noHeartbeater, heartbeatCalled)
 			var remaining corev1.Pod
@@ -179,13 +186,13 @@ func TestLegacyDrainRejectsEarlierAttemptHeartbeatArrivingAfterCurrentAck(t *tes
 	require.True(t, cached.Draining)
 	require.Zero(t, cached.Admission.Used)
 	observed := map[string]placement.FastletInfo{podIdentity(pod): cached}
-	_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, observed)
+	_, _, err = r.reconcileSlotBasedDrains(t.Context(), pool, []corev1.Pod{*pod}, poolDemand{observedFastlets: observed}, slotBasedDrainPlan{})
 	require.NoError(t, err)
 	pod = getFastletPod(t, k8s, pod.Name)
 	require.Equal(t, 1, heartbeatCalls, "the delayed Registry response cannot replace a fresh post-ACK read")
 
 	heartbeat = emptyLegacyDrainHeartbeat(pod)
-	_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", true, nil, observed)
+	_, _, err = r.reconcileSlotBasedDrains(t.Context(), pool, []corev1.Pod{*pod}, poolDemand{observedFastlets: observed}, slotBasedDrainPlan{})
 	require.NoError(t, err)
 	var gone corev1.Pod
 	require.True(t, apierrors.IsNotFound(k8s.Get(t.Context(), client.ObjectKeyFromObject(pod), &gone)))
@@ -227,7 +234,7 @@ func TestModernPlannedDrainRequiresAckForTimeoutPolicy(t *testing.T) {
 					return nil, nil
 				},
 			}
-			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, nil, 0, "", false, nil, nil)
+			_, _, err := r.reconcileSlotBasedDrains(t.Context(), pool, []corev1.Pod{*pod}, poolDemand{}, slotBasedDrainPlan{})
 			require.NoError(t, err)
 			var remaining corev1.Pod
 			err = k8s.Get(t.Context(), client.ObjectKeyFromObject(pod), &remaining)

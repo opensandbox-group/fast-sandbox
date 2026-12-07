@@ -28,6 +28,8 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
@@ -604,6 +606,72 @@ func TestModeDriftedSnapshotDeletionCleansPublishedArtifacts(t *testing.T) {
 	mu.Unlock()
 }
 
+func TestDeletePublishedOCISnapshotUsesPlainHTTPFromRegistryConfig(t *testing.T) {
+	harness, _ := newSnapshotReconcilerHarness(t)
+	rootBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id"}}`)
+	snapBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id"}}`)
+	rootSum := digest.FromBytes(rootBody).String()
+	snapSum := digest.FromBytes(snapBody).String()
+	var mu sync.Mutex
+	objects := map[string][]byte{
+		"snapshot-id_rootfs": rootBody,
+		rootSum:              rootBody,
+		snapSum:              snapBody,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/v2/snapshots/test/manifests/")
+		mu.Lock()
+		defer mu.Unlock()
+		body, ok := objects[name]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			delete(objects, name)
+			if name == rootSum {
+				delete(objects, "snapshot-id_rootfs")
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", oci.MediaTypeImageManifest)
+		w.Header().Set("Docker-Content-Digest", digest.FromBytes(body).String())
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{Host: host, PlainHTTP: true}})
+	require.NoError(t, err)
+	payload, err := json.Marshal(compiled)
+	require.NoError(t, err)
+	require.NoError(t, harness.k8sClient.Create(t.Context(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: registrySecretName("pool-a")},
+		Data:       map[string][]byte{registryconfig.SecretKey: payload},
+	}))
+
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "default",
+			Name:        "snap-http",
+			Annotations: map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			SnapshotID:     "snapshot-id",
+			ManifestRef:    ocitemplate.Prefix + host + "/snapshots/test@" + snapSum,
+			ArtifactDigest: strings.TrimPrefix(snapSum, "sha256:"),
+		},
+	}
+	require.NoError(t, harness.reconciler.deletePublishedOCISnapshot(t.Context(), snapshot))
+	mu.Lock()
+	require.Empty(t, objects)
+	mu.Unlock()
+}
+
 func TestSnapshotObservePinnedAcrossReassignment(t *testing.T) {
 	harness, _ := newSnapshotReconcilerHarness(t)
 	_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-a"))
@@ -643,4 +711,56 @@ func TestSnapshotObservePinnedAcrossReassignment(t *testing.T) {
 	require.Equal(t, "runtime-a", lastIdentity.Sandbox.RuntimeInstanceID)
 	require.Equal(t, "pod-a", lastIdentity.Sandbox.FastletPodUID)
 	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
+}
+
+func TestSnapshotReconcileSuppressesTracing(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	harness, _ := newSnapshotReconcilerHarness(t)
+
+	// Reconcile 1: finalizer, Reconcile 2: trigger, Reconcile 3: observe -> Succeeded.
+	for range 3 {
+		_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-a"))
+		require.NoError(t, err)
+	}
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
+	require.Empty(t, spans.Ended(), "background SandboxSnapshot reconciles must not emit spans")
+}
+
+func TestSnapshotReconcileTriggerContinuesPersistedRequestTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	// The request arrived with vendor state; the trigger must carry both W3C
+	// fields to the Fastlet exactly like the Fast-Path hop would have.
+	incoming := httptest.NewRequest("POST", "http://fastpath/fastpath.v2.FastPathService/CreateSandboxSnapshot", nil)
+	incoming.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	incoming.Header.Set("Tracestate", "vendor=abc")
+	requestCtx, request := observability.Start(observability.ExtractHTTP(incoming.Context(), incoming.Header), "grpc.server CreateSandboxSnapshot")
+	persisted := observability.TraceFromContext(requestCtx)
+	request.End()
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-a", Namespace: "default", UID: types.UID("snapshot-uid-a"),
+			Annotations: map[string]string{assignment.AnnotationTraceParent: persisted.Parent, assignment.AnnotationTraceState: persisted.State}},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef:   apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			TemplateName: "app-v2",
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+
+	// Reconcile 1: finalizer, Reconcile 2: trigger, Reconcile 3: observe -> Succeeded.
+	for range 3 {
+		_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-a"))
+		require.NoError(t, err)
+	}
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-a").Status.Phase)
+
+	harness.fastlet.mu.Lock()
+	trigger := harness.fastlet.snapshotCreateTrace
+	harness.fastlet.mu.Unlock()
+	require.True(t, trigger.IsSampled(), "the Fastlet trigger must reach the Fastlet sampled, or its whole worker subtree is dropped")
+	require.Equal(t, request.SpanContext().TraceID(), trigger.TraceID())
+	require.Equal(t, request.SpanContext().SpanID(), trigger.SpanID(), "the trigger nests under the request that created the intent")
+	require.Equal(t, "vendor=abc", trigger.TraceState().String(), "the vendor state rides along with the parent")
+	ended := spans.Ended()
+	require.Len(t, ended, 1, "only this test's own request span may be recorded; the reconcile and its observe polls stay under WithoutTracing")
+	require.Equal(t, "grpc.server CreateSandboxSnapshot", ended[0].Name())
 }

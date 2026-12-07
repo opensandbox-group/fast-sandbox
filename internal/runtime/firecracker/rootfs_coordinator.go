@@ -230,30 +230,11 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) || state.Phase != PhaseRunning || state.BootRecoveryError != "" {
 		return nil, errors.New("snapshot source identity or phase changed")
 	}
-	if err = d.recoverRootfsCapture(ctx, state); err != nil {
-		return nil, err
-	}
-	raw, manifest, source, err := d.readRootfsCaptureManifest(state)
+	raw, manifest, source, identity, client, guest, caps, err := d.qualifyAndInspectRootfsSource(ctx, state)
 	if err != nil {
 		return nil, err
 	}
-	identity, err := d.qualifyRootfsSource(ctx, state, manifest)
-	if err != nil {
-		return nil, err
-	}
-	client := d.newClient(state.APIAddress)
 	defer client.Close()
-	version, err := client.Version(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkRootfsCaptureVersion(state.VMM, version); err != nil {
-		return nil, err
-	}
-	guest, caps, err := d.captureGuest(ctx, state, manifest, client)
-	if err != nil {
-		return nil, err
-	}
 	if err := recordRootfsBootMetadata(&manifest, state, caps.HelperVersion); err != nil {
 		return nil, err
 	}
@@ -263,12 +244,27 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 		return nil, err
 	}
 	defer device.Close()
-	if err = d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
-		return nil, err
+	captureCtx, finishCapture := startStage(ctx, "snapshot.capture")
+	var captureErr error
+	defer func() {
+		if finishCapture != nil {
+			finishCapture(captureErr)
+		}
+	}()
+	// Drain accumulated dirty pages while the source VM is still running and
+	// before creating the on-disk capture journal fence, so periodic Fastlet
+	// heartbeats never mistake an active online pre-flush for a stalled capture
+	// requiring route quarantine.
+	if captureErr = preFlushRootfsSource(captureCtx, device, native, d.ociRoot(), input.SandboxID); captureErr != nil {
+		return nil, captureErr
+	}
+	if captureErr = d.cleanupSnapshotStaging(ctx, plan.staging); captureErr != nil {
+		return nil, captureErr
 	}
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
 	journal, err := prepareDeviceJournal(dir, &record, device, native)
 	if err != nil {
+		captureErr = err
 		return nil, err
 	}
 	// Retain the copy and journal if recovery fails; delete only after source recovery and before publication takes ownership.
@@ -280,18 +276,20 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 			resultErr = errors.Join(resultErr, d.cleanupUnpublishedCapture(cleanupCtx, state, journal))
 		}
 	}()
-	if err = prepareCaptureStaging(plan.staging, state.Config.Identity); err != nil {
-		return nil, err
+	if captureErr = prepareCaptureStaging(plan.staging, state.Config.Identity); captureErr != nil {
+		return nil, captureErr
 	}
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
 	tx := rootfsCapture{Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second}
 	if native {
-		err = captureNativeRootfs(ctx, tx, device, plan.staging)
+		captureErr = captureNativeRootfs(captureCtx, tx, device, plan.staging)
 	} else {
-		err = captureRootfsUpper(ctx, tx, device, d.ociRoot(), input.SandboxID, plan.staging)
+		captureErr = captureRootfsUpper(captureCtx, tx, device, d.ociRoot(), input.SandboxID, plan.staging, d.upperCopyPolicy())
 	}
-	if err != nil {
-		return nil, err
+	finishCapture(captureErr)
+	finishCapture = nil
+	if captureErr != nil {
+		return nil, captureErr
 	}
 	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
 	publication, err := d.prepareRootfsPublication(ctx, &plan, raw, manifest, native, state.Config.Limits)
@@ -472,6 +470,7 @@ func marshalRootfsSnapshotManifest(source []byte, manifest artifacts.VMManifest,
 	if err := setSnapshotKernelDigest(document, manifest.Kernel.SHA256); err != nil {
 		return nil, err
 	}
+	delete(document, "memorySnapshot")
 	delete(document, "files")
 	if len(manifest.Files) > 0 {
 		files, err := json.Marshal(manifest.Files)
@@ -772,6 +771,36 @@ func (d *Driver) reconcileCaptureForDelete(ctx context.Context, state *SandboxSt
 	return d.recoverRootfsCapture(ctx, state)
 }
 
+func (d *Driver) qualifyAndInspectRootfsSource(ctx context.Context, state *SandboxState) ([]byte, artifacts.VMManifest, string, string, *Client, guestcontrol.Client, guestcontrol.Response, error) {
+	if err := d.recoverRootfsCapture(ctx, state); err != nil {
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	raw, manifest, source, err := d.readRootfsCaptureManifest(state)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	identity, err := d.qualifyRootfsSource(ctx, state, manifest)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	client := d.newClient(state.APIAddress)
+	version, err := client.Version(ctx)
+	if err != nil {
+		client.Close()
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	if err := checkRootfsCaptureVersion(state.VMM, version); err != nil {
+		client.Close()
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	guest, caps, err := d.captureGuest(ctx, state, manifest, client)
+	if err != nil {
+		client.Close()
+		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err
+	}
+	return raw, manifest, source, identity, client, guest, caps, nil
+}
+
 func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *runtimecontract.SnapshotInput, size int64) (result *runtimecontract.SnapshotResult, resultErr error) {
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(plan.staging)) }()
 	client, err := d.agentClientOrNil()
@@ -782,7 +811,7 @@ func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *
 		return nil, errors.New("native RootfsOnly requires runtime-agent publication")
 	}
 	if input.OnPublishing != nil {
-		input.OnPublishing()
+		input.OnPublishing(runtimecontract.SnapshotPublishingInfo{})
 	}
 	out, err := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(fastletapi.SnapshotKindTemplate), input.TemplateName, plan.staging)
 	if err != nil {

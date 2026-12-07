@@ -1,13 +1,18 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,7 +28,10 @@ import (
 	"fast-sandbox/internal/registryconfig"
 )
 
-const ociEnabled = "true"
+const (
+	ociEnabled        = "true"
+	ociPrewarmTimeout = 30 * time.Second
+)
 
 func validateOCISupport(image string) error {
 	if !strings.HasPrefix(image, ocitemplate.Prefix) {
@@ -37,7 +45,7 @@ func validateOCISupport(image string) error {
 		return fmt.Errorf("%w: FAST_SANDBOX_OCI_ENABLED must be true or false", ErrInvalidConfig)
 	}
 	switch strings.TrimSpace(os.Getenv("FAST_SANDBOX_OCI_PLAIN_HTTP")) {
-	case "", "false", "0", "true", "1":
+	case "", "false", "0", ociEnabled, "1":
 	default:
 		return fmt.Errorf("%w: FAST_SANDBOX_OCI_PLAIN_HTTP must be true or false", ErrInvalidConfig)
 	}
@@ -73,6 +81,10 @@ func ociPlainHTTP() bool {
 }
 
 func (d *Driver) fsbArgs() []string {
+	return d.fsbArgsWithPlainHTTP(ociPlainHTTP())
+}
+
+func (d *Driver) fsbArgsWithPlainHTTP(plainHTTP bool) []string {
 	tools := filepath.Join(runtimecatalog.OCIToolsDir, "current", "bin")
 	if resolved, err := filepath.EvalSymlinks(tools); err == nil {
 		tools = resolved
@@ -97,7 +109,7 @@ func (d *Driver) fsbArgs() []string {
 	} else {
 		args = append(args, "--firecracker", d.config.BinaryPath)
 	}
-	if ociPlainHTTP() {
+	if plainHTTP {
 		args = append(args, "--plain-http")
 	}
 	if budget := os.Getenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES"); budget != "" {
@@ -105,9 +117,16 @@ func (d *Driver) fsbArgs() []string {
 	}
 	return args
 }
-func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmstate, memory string, resultErr error) {
+
+type ociTemplateInvocation struct {
+	args       []string
+	input      []byte
+	credential registryconfig.Credential
+}
+
+func (d *Driver) ociTemplateInput(image, id string) (ociTemplateInvocation, error) {
 	if err := validateOCIReference(image); err != nil {
-		return "", "", "", err
+		return ociTemplateInvocation{}, err
 	}
 	registryPath := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
 	if registryPath == "" {
@@ -115,10 +134,10 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 	}
 	credential, _, err := registryconfig.NewFileProvider(registryPath).Credentials(strings.TrimPrefix(image, ocitemplate.Prefix))
 	if err != nil {
-		return "", "", "", err
+		return ociTemplateInvocation{}, fmt.Errorf("load Pool registry credentials: %w", err)
 	}
 	if _, err := ocitemplate.BasicCredential(credential.Username, credential.Password, credential.IdentityToken); err != nil {
-		return "", "", "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		return ociTemplateInvocation{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	key := credential.Host
 	if credential.RepositoryPrefix != "" {
@@ -126,10 +145,77 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 	}
 	auth, err := json.Marshal(map[string]any{"auths": map[string]any{key: map[string]string{"username": credential.Username, "password": credential.Password}}})
 	if err != nil {
-		return "", "", "", err
+		return ociTemplateInvocation{}, err
 	}
-	document := map[string]any{"sandbox_id": id, "template": map[string]any{"reference": image, "auth": map[string]string{"dockerAuth": string(auth)}}}
+	document := map[string]any{"template": map[string]any{"reference": image, "auth": map[string]string{"dockerAuth": string(auth)}}}
+	if id != "" {
+		document["sandbox_id"] = id
+	}
 	raw, err := json.Marshal(document)
+	if err != nil {
+		return ociTemplateInvocation{}, err
+	}
+	return ociTemplateInvocation{
+		args:       d.fsbArgsWithPlainHTTP(ociPlainHTTP() || credential.PlainHTTP),
+		input:      raw,
+		credential: credential,
+	}, nil
+}
+
+func (d *Driver) prewarmOCI(ctx context.Context, image string) error {
+	ctx, cancel := context.WithTimeout(ctx, ociPrewarmTimeout)
+	defer cancel()
+	invocation, err := d.ociTemplateInput(image, "")
+	if err != nil {
+		return fmt.Errorf("configure OCI prewarm: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, "fsb-vm", append(invocation.args, "prewarm")...)
+	cmd.Stdin = bytes.NewReader(invocation.input)
+	output, err := cmd.CombinedOutput()
+	return ociPrewarmError(ctx, err, output, invocation.credential)
+}
+
+func ociPrewarmError(ctx context.Context, err error, output []byte, credential registryconfig.Credential) error {
+	if err == nil {
+		return nil
+	}
+	if cause := ctx.Err(); cause != nil {
+		err = cause
+	}
+	detail := redactOCIRegistryCredential(strings.TrimSpace(string(output)), credential)
+	if detail != "" {
+		return fmt.Errorf("prewarm OCI template: %w: %s", err, detail)
+	}
+	return fmt.Errorf("prewarm OCI template: %w", err)
+}
+
+func redactOCIRegistryCredential(message string, credential registryconfig.Credential) string {
+	var secrets []string
+	for _, value := range []string{credential.Username, credential.Password, credential.IdentityToken} {
+		if value == "" {
+			continue
+		}
+		jsonValue, _ := json.Marshal(value)
+		jsonString := string(jsonValue[1 : len(jsonValue)-1])
+		nested, _ := json.Marshal(jsonString)
+		goString := strconv.Quote(value)
+		secrets = append(secrets, value, url.QueryEscape(value), url.PathEscape(value),
+			jsonString, string(nested[1:len(nested)-1]), goString[1:len(goString)-1])
+	}
+	if credential.Username != "" || credential.Password != "" {
+		basic := base64.StdEncoding.EncodeToString([]byte(credential.Username + ":" + credential.Password))
+		secrets = append(secrets, strings.TrimRight(basic, "="), basic)
+	}
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	replacements := make([]string, 0, 2*len(secrets))
+	for _, secret := range secrets {
+		replacements = append(replacements, secret, "[redacted]")
+	}
+	return strings.NewReplacer(replacements...).Replace(message)
+}
+
+func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmstate, memory string, resultErr error) {
+	invocation, err := d.ociTemplateInput(image, id)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -138,7 +224,7 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 		return "", "", "", err
 	}
 	file := filepath.Join(dir, id+".json")
-	if err = os.WriteFile(file, raw, 0600); err != nil {
+	if err = os.WriteFile(file, invocation.input, 0600); err != nil {
 		return "", "", "", err
 	}
 	defer os.Remove(file)
@@ -153,20 +239,20 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	args := append(d.fsbArgs(), "create", "--prepare-only", "-f", file)
+	args := append(invocation.args, "create", "--prepare-only", "-f", file)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	if err != nil {
 		return "", "", "", fmt.Errorf("attach OCI template: %w: %s", err, output)
 	}
 	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
-		klog.InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
+		klog.V(2).InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
 	}
 	var state struct {
 		Rootfs struct {
 			Path string `json:"dev_path"`
 		} `json:"rootfs_device"`
 	}
-	raw, err = os.ReadFile(filepath.Join(home, "state.json"))
+	raw, err := os.ReadFile(filepath.Join(home, "state.json"))
 	if err != nil {
 		return "", "", "", err
 	}
@@ -179,7 +265,8 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 	return state.Rootfs.Path, filepath.Join(home, "mnt/vmstate.bin"), filepath.Join(home, "mnt/memfile"), nil
 }
 
-// Platform metadata comes from the mounted snapfiles, never registry annotations.
+// Platform metadata comes from the prepared files, backed by the OCI config
+// for single-image RootfsOnly artifacts or snapfiles for legacy pairs.
 type ociRestoreMetadata = artifacts.VMManifest
 
 type ociAttachment struct {
@@ -202,9 +289,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 		return attachment, err
 	}
 	var err error
-	t0 := time.Now()
 	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference)
-	attachDur := time.Since(t0)
 	if err != nil {
 		return attachment, err
 	}
@@ -213,24 +298,15 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	t0 = time.Now()
 	attachment.metadata, err = readPreparedOCIMetadata(d.ociRoot(), id)
-	metaDur := time.Since(t0)
 	if err != nil {
 		return attachment, err
 	}
 	metadata := attachment.metadata
-	t0 = time.Now()
 	attachment.vmm, err = d.preparedVMM(ctx, id, metadata)
-	vmmDur := time.Since(t0)
 	if err != nil {
 		return attachment, err
 	}
-	klog.InfoS("firecracker oci prepare timing",
-		"sandboxID", id, "rootfsOnly", metadata.IsRootfsOnly(),
-		"total", time.Since(started).String(), "attachCLI", attachDur.String(),
-		"metadata", metaDur.String(), "vmmSelect", vmmDur.String(),
-	)
 
 	if err := validateOCIResumeOwner(metadata, config); err != nil {
 		return attachment, err
@@ -273,14 +349,21 @@ func readPreparedOCIMetadata(ociRoot, id string) (ociRestoreMetadata, error) {
 		return metadata, err
 	}
 	var state struct {
-		Metadata json.RawMessage `json:"template_metadata"`
+		Metadata             json.RawMessage `json:"template_metadata"`
+		RootfsMetadataSHA256 string          `json:"rootfs_metadata_sha256"`
 	}
 	if err := json.Unmarshal(stateRaw, &state); err != nil {
 		return metadata, err
 	}
+	if state.RootfsMetadataSHA256 != "" {
+		if !metadata.IsRootfsOnly() || artifacts.SHA256Of(raw) != state.RootfsMetadataSHA256 {
+			return metadata, fmt.Errorf("%w: prepared RootfsOnly VM manifest disagrees with OCI metadata", ErrInvalidConfig)
+		}
+		return metadata, nil
+	}
 	pair, err := ocitemplate.Decode(state.Metadata)
-	if err != nil || pair == nil {
-		return metadata, fmt.Errorf("%w: fsb-vm prepared state has no valid template pair", ErrInvalidConfig)
+	if err != nil || pair == nil || pair.Metadata != nil {
+		return metadata, fmt.Errorf("%w: fsb-vm prepared state has no valid OCI artifact", ErrInvalidConfig)
 	}
 	var envelope struct {
 		Checkpoint *artifacts.CheckpointOwner `json:"checkpoint"`

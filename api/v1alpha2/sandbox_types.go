@@ -127,7 +127,7 @@ type ActionBinding struct {
 }
 
 // RuntimeState is the lifecycle of the concrete Sandbox runtime.
-// +kubebuilder:validation:Enum=Unknown;Pending;Creating;Ready;Pausing;Paused;Resuming;Stopping;Stopped;Failed;Unavailable
+// +kubebuilder:validation:Enum=Unknown;Pending;Creating;Ready;Pausing;Publishing;Paused;Resuming;Stopping;Stopped;Failed;Unavailable
 type RuntimeState string
 
 const (
@@ -136,9 +136,15 @@ const (
 	RuntimeCreating RuntimeState = "Creating"
 	RuntimeReady    RuntimeState = "Ready"
 	// RuntimePausing means the checkpoint window is running: the Fastlet is
-	// dumping vmstate/memory/rootfs and publishing the artifact set. The
+	// dumping vmstate/memory/rootfs and preparing the artifact set. The
 	// runtime is neither usable nor resumable yet.
 	RuntimePausing RuntimeState = "Pausing"
+	// RuntimePublishing means local checkpoint capture and cache pinning have
+	// completed, the source runtime and Fastlet capacity have been released,
+	// and the background upload is still running on the producing Fastlet.
+	// Setting spec.state back to Running resumes via hard affinity to that
+	// Fastlet.
+	RuntimePublishing RuntimeState = "Publishing"
 	// RuntimePaused means the checkpoint is durable in the artifact store,
 	// the runtime has been released, and the Sandbox occupies no Fastlet
 	// capacity. Setting spec.state back to Running resumes it.
@@ -169,27 +175,52 @@ type RuntimeStatus struct {
 	// +optional
 	PauseAttempt int64 `json:"pauseAttempt,omitempty"`
 
-	// Checkpoint is the artifact-store checkpoint a Paused Sandbox resumes
-	// from. It is authoritative only while State is Pausing, Paused, or
-	// Resuming (see CheckpointActive); in any other state it must be read
-	// as "no checkpoint" and is cleared by the controller. A Paused
+	// Checkpoint is the artifact-store checkpoint a paused Sandbox resumes
+	// from. It is authoritative only while State is Pausing, Publishing,
+	// Paused, or Resuming (see CheckpointActive); in any other state it must
+	// be read as "no checkpoint" and is cleared by the controller. A Paused
 	// Sandbox without a checkpoint cannot be resumed and must be reset.
 	// +optional
 	Checkpoint *CheckpointStatus `json:"checkpoint,omitempty"`
 }
 
-// CheckpointStatus describes one published checkpoint: the artifact-store
-// address a Paused Sandbox resumes from. Unlike a SandboxSnapshot it is
-// instance-private — no template-name index is written, so the set is not
-// addressable as a CreateSandbox image.
+// CheckpointPublishState reports whether a recorded checkpoint is still
+// uploading on the producing Fastlet or is durably published in the artifact
+// store.
+// +kubebuilder:validation:Enum=Publishing;Published
+type CheckpointPublishState string
+
+const (
+	// CheckpointPublishStatePublishing means the checkpoint is pinned locally
+	// on the producing Fastlet while background upload is in flight.
+	CheckpointPublishStatePublishing CheckpointPublishState = "Publishing"
+	// CheckpointPublishStatePublished means the checkpoint is durable in the
+	// remote artifact store and resumable from any eligible Fastlet.
+	CheckpointPublishStatePublished CheckpointPublishState = "Published"
+)
+
+// NormalizeCheckpointPublishState resolves an absent publish state to
+// Published for backward compatibility with checkpoints recorded before
+// RuntimePublishing existed.
+func NormalizeCheckpointPublishState(state CheckpointPublishState) CheckpointPublishState {
+	if state == "" {
+		return CheckpointPublishStatePublished
+	}
+	return state
+}
+
+// CheckpointStatus describes one checkpoint: the artifact address a paused
+// Sandbox resumes from. Unlike a SandboxSnapshot it is instance-private — no
+// template-name index is written, so the set is not addressable as a
+// CreateSandbox image.
 type CheckpointStatus struct {
 	// CheckpointID is the Fastlet-side task identity that produced the
 	// checkpoint, derived from the Sandbox UID, the spec generation that
 	// requested the pause, and the pause attempt epoch.
 	CheckpointID string `json:"checkpointID"`
 
-	// ManifestRef is the s3:// URI of the checkpoint manifest, published in
-	// the standard artifact-set layout (rootfs/vmstate/memory/SHA256SUMS).
+	// ManifestRef is the s3:// URI or immutable oci:// reference of the
+	// checkpoint manifest.
 	ManifestRef string `json:"manifestRef"`
 	// ArtifactDigest is the sha256 of the manifest document. It addresses
 	// the artifact set independently of ManifestRef.
@@ -201,12 +232,28 @@ type CheckpointStatus struct {
 	// +optional
 	PausedAt *metav1.Time `json:"pausedAt,omitempty"`
 	// FastletName/FastletPodUID locate the Fastlet that captured the
-	// checkpoint. Diagnostics only: the Fastlet may already be gone and is
-	// never the resume target contract.
+	// checkpoint. While PublishState is Publishing they pin hard affinity and
+	// detached task observation; once Published they serve as soft affinity
+	// hints and diagnostics.
 	// +optional
 	FastletName string `json:"fastletName,omitempty"`
 	// +optional
 	FastletPodUID types.UID `json:"fastletPodUID,omitempty"`
+	// PublishState distinguishes a checkpoint still uploading locally on the
+	// producing Fastlet (Publishing) from a remote-durable checkpoint
+	// (Published). Empty normalizes to Published.
+	// +optional
+	PublishState CheckpointPublishState `json:"publishState,omitempty"`
+	// RuntimeInstanceID, InstanceGeneration, and AssignmentAttempt pin the
+	// source Sandbox identity fence captured at pause time so the controller
+	// can observe or clean up the checkpoint task after RuntimePublishing
+	// clears the live assignment.
+	// +optional
+	RuntimeInstanceID string `json:"runtimeInstanceID,omitempty"`
+	// +optional
+	InstanceGeneration int64 `json:"instanceGeneration,omitempty"`
+	// +optional
+	AssignmentAttempt int64 `json:"assignmentAttempt,omitempty"`
 }
 
 // CheckpointActive reports whether Status.Runtime.Checkpoint is
@@ -216,7 +263,7 @@ func (s *RuntimeStatus) CheckpointActive() bool {
 		return false
 	}
 	switch s.State {
-	case RuntimePausing, RuntimePaused, RuntimeResuming:
+	case RuntimePausing, RuntimePublishing, RuntimePaused, RuntimeResuming:
 		return true
 	default:
 		return false

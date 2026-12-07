@@ -18,6 +18,7 @@ import (
 	fastletcache "fast-sandbox/internal/fastlet/cache"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	"fast-sandbox/internal/fastletsettings"
+	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/pkg/util/idgen"
 )
@@ -41,6 +42,8 @@ type SandboxManagerConfig struct {
 }
 
 type SandboxManager struct {
+	startupRecoveryMu sync.Mutex
+
 	// Serialize recovery observations so an older successful probe cannot
 	// clear a fence observed by a concurrent snapshot failure callback.
 	recoveryMu      sync.Mutex
@@ -57,6 +60,7 @@ type SandboxManager struct {
 	resourceProfileHash         string
 	resourceAdmission           *fastletsettings.ResourceAdmissionSettings
 	staticResourceAdmission     bool
+	resourceCommitments         resourceCommitmentLedger
 	resourceEpoch               string
 	resourceRevision            uint64
 	resourceLastUsed            int
@@ -228,6 +232,7 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 	}
 	if manager.actionManager != nil {
 		manager.actionManager.SetChangeNotifier(manager.actionStateChanged)
+		manager.actionManager.SetTerminalFailureCallback(manager.handleActionTerminalFailure)
 	}
 	return manager, nil
 }
@@ -244,8 +249,12 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 	var group sync.WaitGroup
 	var mu sync.Mutex
 	var result error
-	for _, image := range m.warmImages {
-
+	for _, state := range m.WarmImageStates() {
+		// Keep completed prewarms out of later passes to avoid resolving their tags again.
+		if state.State == "Cached" {
+			continue
+		}
+		image := state.Image
 		group.Add(1)
 		go func() {
 			defer group.Done()
@@ -442,11 +451,11 @@ func (m *SandboxManager) retryFailedDeletion(meta SandboxMetadata) {
 	retry := current != nil && current.Config.Identity == meta.Config.Identity && current.Phase == sandboxStateDeleteFailed
 	m.mu.RUnlock()
 	if retry {
-		go m.asyncDelete(id, current)
+		go m.asyncDelete(context.Background(), id, current)
 	}
 }
 
-func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata) {
+func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expected *SandboxMetadata) {
 	const gracefulTimeout = 10 * time.Second
 	m.mu.Lock()
 	if m.sandboxes[sandboxID] != expected {
@@ -461,7 +470,13 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 	m.deleteWorkers[sandboxID] = expected
 	delete(m.deleteRetryRequested, sandboxID)
 	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(observability.InheritTrace(observability.DetachRequest(ctx), ctx), gracefulTimeout+5*time.Second)
+	defer cancel()
+	ctx = observability.WithIdentity(ctx, runtimeIdentity(expected.Config.Identity))
+	ctx, span := observability.Start(ctx, "fastlet.delete.worker")
+	var deleteErr error
 	defer func() {
+		observability.End(span, deleteErr)
 		m.mu.Lock()
 		if m.deleteWorkers[sandboxID] == expected {
 			delete(m.deleteWorkers, sandboxID)
@@ -472,19 +487,20 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 		}
 		m.mu.Unlock()
 		if retry {
-			go m.asyncDelete(sandboxID, expected)
+			go m.asyncDelete(observability.DetachRequest(ctx), sandboxID, expected)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), gracefulTimeout+5*time.Second)
-	defer cancel()
 	if m.requiresStrictActionHandling(expected.Config.ActionsAPIVersion) {
+		confirmCtx, confirmSpan := observability.Start(ctx, "fastlet.delete.action_confirm")
 		var err error
 		if m.actionManager == nil {
 			err = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
 		} else {
-			err = m.actionManager.ConfirmOwnerRetired(ctx, actionAttachment(expected))
+			err = m.actionManager.ConfirmOwnerRetired(confirmCtx, actionAttachment(expected))
 		}
+		observability.End(confirmSpan, err)
 		if err != nil {
+			deleteErr = err
 			m.mu.Lock()
 			if m.sandboxes[sandboxID] == expected {
 				expected.Phase = sandboxStateDeleteFailed
@@ -495,20 +511,22 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 			return
 		}
 	}
-	if err := m.removeRoute(ctx, expected); err != nil {
+	if routeErr := m.removeRoute(ctx, expected); routeErr != nil {
+		deleteErr = routeErr
 		m.mu.Lock()
 		if m.sandboxes[sandboxID] == expected {
 			expected.Phase = sandboxStateDeleteFailed
-			m.recordDiagnosticLocked(sandboxID, "error", "route", sandboxStateDeleteFailed, err.Error())
+			m.recordDiagnosticLocked(sandboxID, "error", "route", sandboxStateDeleteFailed, routeErr.Error())
 		}
 		m.mu.Unlock()
-		klog.ErrorS(err, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
+		klog.ErrorS(routeErr, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
 		return
 	}
 	err := m.runtime.DeleteSandbox(ctx, sandboxID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
+		deleteErr = err
 		if m.sandboxes[sandboxID] == expected {
 			expected.Phase = sandboxStateDeleteFailed
 			m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateDeleteFailed, err.Error())
@@ -525,13 +543,13 @@ func (m *SandboxManager) asyncDelete(sandboxID string, expected *SandboxMetadata
 			RuntimeInstanceID: identity.RuntimeInstanceID, AssignmentAttempt: identity.AssignmentAttempt,
 			FastletPodUID: identity.FastletPodUID,
 		})
-		delete(m.sandboxes, sandboxID)
+		m.removeSandboxLocked(sandboxID)
 		delete(m.runtimeMessages, sandboxID)
 		delete(m.createDeletePending, sandboxID)
 		m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 		m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 		m.recordDiagnosticLocked(sandboxID, "info", "fastlet", "deleted", "proxy route and runtime resources were deleted")
-		klog.InfoS("sandbox deletion completed", "sandboxID", sandboxID)
+		klog.FromContext(ctx).Info("sandbox deletion completed")
 	}
 }
 
@@ -591,7 +609,12 @@ func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected 
 		return
 	}
 	m.terminalFailureWorkers[sandboxID] = expected
+	_, supportsDurableFailure := m.runtime.(RuntimeTerminalFailureHandler)
 	m.mu.Unlock()
+	if !supportsDurableFailure {
+		go m.reclaimFailedActionSandbox(sandboxID, expected)
+		return
+	}
 	go m.cleanupTerminalFailure(sandboxID, expected)
 }
 
@@ -604,7 +627,7 @@ func (m *SandboxManager) finishTerminalFailureWorker(sandboxID string, expected 
 		(expected.Phase == sandboxStateTerminating || expected.Phase == sandboxStateDeleting)
 	m.mu.Unlock()
 	if deleteAccepted {
-		go m.asyncDelete(sandboxID, expected)
+		go m.asyncDelete(context.Background(), sandboxID, expected)
 	}
 }
 
@@ -648,7 +671,7 @@ func (m *SandboxManager) cleanupTerminalFailure(sandboxID string, expected *Sand
 	if m.sandboxes[sandboxID] != expected || expected.Phase != sandboxStateRuntimeFailureCleanup {
 		return
 	}
-	expected.Phase = sandboxStateRuntimeFailed
+	m.setCommitmentPhaseLocked(expected, sandboxStateRuntimeFailed)
 	m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 	m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 	m.recordDiagnosticLocked(sandboxID, "info", "runtime", sandboxStateRuntimeFailed, "runtime resources were reclaimed; terminal identity retained for Controller acknowledgement")

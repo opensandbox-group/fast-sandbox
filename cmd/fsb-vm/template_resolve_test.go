@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"oras.land/oras-go/v2/content"
 
 	"fast-sandbox/internal/ocitemplate"
 )
@@ -117,4 +120,116 @@ func TestTemplateTagIsResolvedAgainAndCacheCorruptionIsRepaired(t *testing.T) {
 	template = templateFile{Template: templateRef{Reference: tag}}
 	require.NoError(t, resolveTemplate(context.Background(), &template, config))
 	require.Greater(t, requests.Load(), before, "mutable tags must not silently become immutable")
+}
+
+func TestLocalManifestOnlyHitsCacheWithoutNetworkAndFailsDeterministicallyOnMiss(t *testing.T) {
+	setupBlobCache(t)
+
+	// 1. Full pair cached locally via cacheCheckpointWithPin resolves with zero network requests.
+	reference, config, requests, _ := templateRegistry(t)
+	warm := templateFile{Template: templateRef{Reference: reference}}
+	require.NoError(t, resolveTemplate(t.Context(), &warm, config))
+	_, err := resolveImage(t.Context(), warm.rootfsRef(), config)
+	require.NoError(t, err)
+	_, err = resolveImage(t.Context(), warm.snapfilesRef(), config)
+	require.NoError(t, err)
+	coldRequests := requests.Load()
+
+	localHit := templateFile{Template: templateRef{Reference: reference}}
+	require.NoError(t, resolveTemplateLocalOnly(t.Context(), &localHit, config))
+	require.Equal(t, warm.rootfsRef(), localHit.rootfsRef())
+	require.Equal(t, warm.snapfilesRef(), localHit.snapfilesRef())
+	_, err = resolveImageLocalOnly(t.Context(), localHit.rootfsRef(), config)
+	require.NoError(t, err)
+	_, err = resolveImageLocalOnly(t.Context(), localHit.snapfilesRef(), config)
+	require.NoError(t, err)
+	require.Equal(t, coldRequests, requests.Load(), "local-manifest-only hit must make zero registry requests")
+
+	// 2. Missing local entries return errLocalArtifactUnavailable with prefix and zero network requests.
+	missingRef := strings.SplitN(reference, "@", 2)[0] + "@" + digest.FromString("absent-manifest").String()
+	missingTpl := templateFile{Template: templateRef{Reference: missingRef}}
+	err = resolveTemplateLocalOnly(t.Context(), &missingTpl, config)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
+	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
+
+	_, err = resolveImageLocalOnly(t.Context(), strings.TrimPrefix(missingRef, ocitemplate.Prefix), config)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
+	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
+
+	// 3. Mutable tags are rejected without hitting the registry.
+	tagRef := strings.SplitN(reference, "@", 2)[0] + ":checkpoint-1"
+	tagTpl := templateFile{Template: templateRef{Reference: tagRef}}
+	err = resolveTemplateLocalOnly(t.Context(), &tagTpl, config)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
+	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
+
+	_, err = resolveImageLocalOnly(t.Context(), strings.TrimPrefix(tagRef, ocitemplate.Prefix), config)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
+	require.Equal(t, coldRequests, requests.Load(), "local-manifest-only misses must never contact the registry")
+
+	// 4. RootfsOnly cached via cacheCheckpointWithPin resolves manifest + config locally with zero network.
+	doc := rootfsBootManifest()
+	vm, err := json.Marshal(doc)
+	require.NoError(t, err)
+	cfgBytes, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), vm, nil)
+	require.NoError(t, err)
+	cfgDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, cfgBytes)
+	var rootManifest oci.Manifest
+	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "rootfs-local-only"), &rootManifest))
+	rootManifest.Config = cfgDesc
+	rootManifest.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	rootRaw, err := json.Marshal(rootManifest)
+	require.NoError(t, err)
+	reg := newManifestCacheRegistry(t, rootRaw)
+	reg.mu.Lock()
+	reg.deny = true
+	reg.mu.Unlock()
+	rootRef := reg.reference(digest.FromBytes(rootRaw).String())
+	meta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{
+		Rootfs:   rootRef,
+		Metadata: &ocitemplate.RootfsMetadata{Manifest: vm},
+	}})
+	require.NoError(t, err)
+	published := &ocitemplate.PublishedCheckpoint{
+		Reference: ocitemplate.Prefix + rootRef,
+		Metadata:  meta,
+		Manifests: map[string]json.RawMessage{rootRef: rootRaw},
+	}
+	staging := t.TempDir()
+	artifactsDir := filepath.Join(staging, "artifacts")
+	require.NoError(t, os.MkdirAll(filepath.Join(artifactsDir, "blobs/sha256"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", cfgDesc.Digest.Encoded()), cfgBytes, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", rootManifest.Layers[0].Digest.Encoded()), []byte("rootfs-local-only"), 0600))
+	require.NoError(t, cacheCheckpointWithPin(t.Context(), published, dockerConfig{}, artifactsDir, filepath.Join(staging, "pins")))
+
+	rootfsTpl := templateFile{Template: templateRef{Reference: published.Reference}}
+	require.NoError(t, resolveTemplateLocalOnly(t.Context(), &rootfsTpl, dockerConfig{}))
+	require.NotNil(t, rootfsTpl.RootfsMetadata)
+	_, err = resolveImageLocalOnly(t.Context(), rootfsTpl.rootfsRef(), dockerConfig{})
+	require.NoError(t, err)
+	require.Zero(t, reg.requestCount())
+
+	// Missing/corrupt RootfsOnly config fails with errLocalArtifactUnavailable and zero network requests.
+	parsedRoot, err := parseRegistryReference(rootRef)
+	require.NoError(t, err)
+	parsedRoot.Reference = cfgDesc.Digest.String()
+	cfgCachePath, err := createManifestCachePath(parsedRoot, dockerConfig{})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(cfgCachePath))
+	rootfsMiss := templateFile{Template: templateRef{Reference: published.Reference}}
+	err = resolveTemplateLocalOnly(t.Context(), &rootfsMiss, dockerConfig{})
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
+	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
+	require.Zero(t, reg.requestCount())
+
+	// 5. Verify create CLI command registers --local-manifest-only.
+	createCmd := newCreateCommand()
+	flag := createCmd.Flags().Lookup("local-manifest-only")
+	require.NotNil(t, flag)
+	require.Equal(t, "false", flag.DefValue)
 }

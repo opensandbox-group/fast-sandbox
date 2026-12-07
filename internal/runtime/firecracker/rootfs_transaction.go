@@ -49,6 +49,8 @@ type rootfsCaptureGuest interface {
 // rootfsCapture handles only capture transactions with an exclusive lease; it does not publish artifacts.
 // Flush/Cut must return synchronously; context cancellation must not leave background writes or copies running.
 // Cut must fix all upper files within the protected window; failed artifacts must never be published.
+// The context Cut receives carries only the stage span, never the request's
+// cancellation, so the protected window cannot observe a canceled request.
 type rootfsCapture struct {
 	Progress        captureProgress
 	Lease           rootfsCaptureLease
@@ -56,7 +58,7 @@ type rootfsCapture struct {
 	Guest           rootfsCaptureGuest
 	Request         guestcontrol.Request
 	Flush           func() error
-	Cut             func() error
+	Cut             func(context.Context) error
 	RecoveryTimeout time.Duration
 }
 
@@ -91,13 +93,16 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	// Use the host monotonic time before sending as a conservative lease boundary to avoid acknowledging Pause after freeze expires.
-	freezeDeadline := time.Now().Add(time.Duration(t.Request.LeaseMillis) * time.Millisecond)
 	if err = t.record(captureFreezing); err != nil {
 		return err
 	}
+	// Use the host monotonic time right before sending FreezeAndWait as a
+	// conservative lease boundary so journal persistence never consumes the
+	// guest's freeze lease.
+	freezeDeadline := time.Now().Add(time.Duration(t.Request.LeaseMillis) * time.Millisecond)
 	freezeAttempted = true
-	response, freezeErr := t.Guest.FreezeAndWait(ctx, t.Request)
+	freezeCtx, finishFreeze := startStage(ctx, "snapshot.guest_freeze")
+	response, freezeErr := t.Guest.FreezeAndWait(freezeCtx, t.Request)
 	err = freezeErr
 	if err == nil {
 		err = t.checkGuestResponse(response, true)
@@ -105,6 +110,7 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 			sourceUncertain = true
 		}
 	}
+	finishFreeze(err)
 	if err != nil {
 		return fmt.Errorf("freeze rootfs source: %w", err)
 	}
@@ -118,7 +124,10 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 		return err
 	}
 	pauseAttempted = true
-	if err = t.VM.Pause(ctx); err != nil {
+	pauseCtx, finishPause := startStage(ctx, "snapshot.vm_pause")
+	err = t.VM.Pause(pauseCtx)
+	finishPause(err)
+	if err != nil {
 		sourceUncertain = true
 		return fmt.Errorf("pause rootfs source: %w", err)
 	}
@@ -131,7 +140,14 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = t.record(captureFlushing); err != nil {
 		return err
 	}
-	if err = t.Flush(); err != nil {
+	// The source stays frozen across Pause, Flush, and Cut, and that whole
+	// window scales with dirty upper bytes: each step gets its own stage so a
+	// long capture attributes its stall to the device fsync or the upper copy
+	// rather than to an uninstrumented gap between freeze and thaw.
+	_, finishFlush := startStage(context.WithoutCancel(ctx), "snapshot.flush")
+	err = t.Flush()
+	finishFlush(err)
+	if err != nil {
 		return fmt.Errorf("flush rootfs source: %w", err)
 	}
 	if err = ctx.Err(); err != nil {
@@ -140,7 +156,10 @@ func (t rootfsCapture) run(ctx context.Context) (err error) {
 	if err = t.record(captureCutting); err != nil {
 		return err
 	}
-	if err = t.Cut(); err != nil {
+	cutCtx, finishCut := startStage(context.WithoutCancel(ctx), "snapshot.cut")
+	err = t.Cut(cutCtx)
+	finishCut(err)
+	if err != nil {
 		return fmt.Errorf("capture rootfs upper: %w", err)
 	}
 	return ctx.Err()
@@ -188,24 +207,31 @@ func (t rootfsCapture) quarantine(cause error) error {
 
 func (t rootfsCapture) recoverSource(ctx context.Context, freezeAttempted, pauseAttempted, sourceUncertain bool, err error) error {
 	// Cleanup does not inherit a canceled request; Resume can begin only after synchronous capture work has actually returned.
+	recoverCtx := context.WithoutCancel(ctx)
 	var recoveryErr error
 	progressErr := t.record(captureRecovering)
 	if pauseAttempted {
-		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.RecoveryTimeout)
+		// The source vCPUs stay stopped from snapshot.vm_pause until this
+		// returns: it is the end of the stall the source Sandbox observes.
+		resumeCtx, finishResume := startStage(recoverCtx, "snapshot.vm_resume")
+		recovery, cancel := context.WithTimeout(resumeCtx, t.RecoveryTimeout)
 		recoveryErr = t.VM.Resume(recovery)
 		cancel()
 		if recoveryErr != nil {
 			recoveryErr = fmt.Errorf("resume rootfs source: %w", recoveryErr)
 		}
+		finishResume(recoveryErr)
 	}
 	if freezeAttempted && recoveryErr == nil {
-		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.RecoveryTimeout)
+		thawCtx, finishThaw := startStage(recoverCtx, "snapshot.guest_thaw")
+		recovery, cancel := context.WithTimeout(thawCtx, t.RecoveryTimeout)
 		response, thawErr := t.Guest.ThawAndWait(recovery, t.Request)
 		recoveryErr = thawErr
 		if recoveryErr == nil {
 			recoveryErr = t.checkGuestResponse(response, false)
 		}
 		cancel()
+		finishThaw(recoveryErr)
 		if recoveryErr != nil {
 			recoveryErr = fmt.Errorf("thaw rootfs source: %w", recoveryErr)
 		}

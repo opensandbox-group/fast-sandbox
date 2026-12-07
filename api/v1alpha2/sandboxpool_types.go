@@ -191,15 +191,46 @@ const (
 	LifecycleHookDataPlaneReady LifecycleHook = "sandbox.data-plane-ready"
 )
 
-// ActionHandler declares one Pod-local HTTP receiver served on loopback.
+// ExecActionHandler declares a Fastlet-local command template executed directly
+// via execve without invoking a shell. Binding input is piped to stdin,
+// checkpoint restores and Fastlet recoveries skip re-execution, and exhausting
+// maxRetries fails the Sandbox.
+type ExecActionHandler struct {
+	// Command is the argv template executed directly via execve.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	Command []string `json:"command"`
+
+	// TimeoutSeconds bounds a single command invocation. Defaults to 15.
+	// +kubebuilder:default=15
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=300
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+
+	// MaxRetries limits retries after the initial attempt.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	MaxRetries int32 `json:"maxRetries,omitempty"`
+}
+
+// ActionHandler declares either one Pod-local HTTP receiver served on loopback
+// (targetHTTPPort) or one Fastlet-local execve command handler (exec).
 type ActionHandler struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:MaxLength=63
 	Name string `json:"name"`
 
+	// TargetHTTPPort selects a Pod-local HTTP loopback receiver. Mutually
+	// exclusive with Exec.
+	// +optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
-	TargetHTTPPort int32 `json:"targetHTTPPort"`
+	TargetHTTPPort int32 `json:"targetHTTPPort,omitempty"`
+
+	// Exec selects a Fastlet-local command template executed via execve.
+	// Mutually exclusive with TargetHTTPPort.
+	// +optional
+	Exec *ExecActionHandler `json:"exec,omitempty"`
 
 	// Hooks selects the lifecycle checkpoints delivered to this Handler. An
 	// empty list makes the Handler config-only: it receives SetBinding and
@@ -211,7 +242,8 @@ type ActionHandler struct {
 
 // SandboxPoolSpec defines the desired state of SandboxPool.
 type SandboxPoolSpec struct {
-	Capacity PoolCapacity `json:"capacity"`
+	Capacity        PoolCapacity         `json:"capacity"`
+	UpgradeStrategy *PoolUpgradeStrategy `json:"upgradeStrategy,omitempty"`
 
 	// +kubebuilder:validation:Minimum=1
 	MaxSandboxesPerPod int32 `json:"maxSandboxesPerPod"`
@@ -227,8 +259,11 @@ type SandboxPoolSpec struct {
 	// convention-only: no CEL rule enforces it at the API server.
 	SandboxResources SandboxResourceProfile `json:"sandboxResources"`
 
-	// WarmImages are asynchronously pulled and protected from ordinary cache GC.
-	// Fastlet readiness does not wait for this list to finish warming.
+	// WarmImages are prepared asynchronously without delaying Fastlet readiness.
+	// Warm images pulled into the runtime image cache are protected from ordinary
+	// cache GC. For Firecracker OCI templates, prewarming is optional for
+	// Create and prepares only template metadata. The node's metadata LRU can
+	// evict this metadata.
 	// +kubebuilder:validation:MaxItems=128
 	WarmImages []string `json:"warmImages,omitempty"`
 
@@ -239,7 +274,8 @@ type SandboxPoolSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	InfraComponents []InfraComponent `json:"infraComponents,omitempty"`
 
-	// ActionHandlers are Pod-local HTTP receivers used by ordered per-Sandbox
+	// ActionHandlers are Pod-local HTTP receivers (targetHTTPPort) or
+	// Fastlet-local execve command handlers (exec) used by ordered per-Sandbox
 	// Action Bindings.
 	// +listType=map
 	// +listMapKey=name
@@ -251,6 +287,14 @@ type SandboxPoolSpec struct {
 	// +kubebuilder:validation:Schemaless
 	// +kubebuilder:pruning:PreserveUnknownFields
 	FastletTemplate corev1.PodTemplateSpec `json:"fastletTemplate"`
+}
+
+// PoolUpgradeStrategy bounds temporary Pods during a ResourceAware rollout.
+type PoolUpgradeStrategy struct {
+	// MaxSurge defaults to one when the strategy is omitted.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	MaxSurge int32 `json:"maxSurge,omitempty"`
 }
 
 // PoolCapacity describes the sizing policy of the fastlet pool.
@@ -267,7 +311,8 @@ type PoolCapacity struct {
 
 // SandboxPoolStatus defines the observed state of SandboxPool.
 type SandboxPoolStatus struct {
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	Upgrade            *PoolUpgradeStatus `json:"upgrade,omitempty"`
 
 	CurrentPods  int32 `json:"currentPods,omitempty"`
 	ReadyPods    int32 `json:"readyPods,omitempty"`
@@ -285,6 +330,34 @@ type SandboxPoolStatus struct {
 	PreparedFastlets int32              `json:"preparedFastlets,omitempty"`
 	WarmImages       []WarmImageStatus  `json:"warmImages,omitempty"`
 	Conditions       []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// PoolUpgradePhase describes the lifecycle phase of a Fastlet template rollout.
+// +kubebuilder:validation:Enum=RollingOut;Draining;Blocked;Completed
+type PoolUpgradePhase string
+
+const (
+	PoolUpgradePhaseRollingOut PoolUpgradePhase = "RollingOut"
+	PoolUpgradePhaseDraining   PoolUpgradePhase = "Draining"
+	PoolUpgradePhaseBlocked    PoolUpgradePhase = "Blocked"
+	PoolUpgradePhaseCompleted  PoolUpgradePhase = "Completed"
+)
+
+// PoolUpgradeStatus describes observed rollout progress toward TargetRevision.
+type PoolUpgradeStatus struct {
+	TargetRevision string           `json:"targetRevision"`
+	Phase          PoolUpgradePhase `json:"phase"`
+
+	Desired  int32 `json:"desired"`
+	Updated  int32 `json:"updated"`
+	Ready    int32 `json:"ready"`
+	Outdated int32 `json:"outdated"`
+	Surge    int32 `json:"surge,omitempty"`
+
+	Message string `json:"message,omitempty"`
+
+	StartedAt          *metav1.Time `json:"startedAt,omitempty"`
+	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
 type SandboxPoolFastletSummary struct {

@@ -14,8 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/registryconfig"
 )
 
@@ -170,7 +172,7 @@ func (c *s3Client) put(ctx context.Context, storeKey string, size int64, open fu
 		if openErr != nil {
 			return openErr
 		}
-		err := c.putOnce(ctx, urlString, key, body, size)
+		err := c.putOnce(ctx, urlString, key, body, size, attempt+1)
 		_ = body.Close()
 		if err == nil {
 			if attempt > 0 {
@@ -191,7 +193,14 @@ func (c *s3Client) put(ctx context.Context, storeKey string, size int64, open fu
 // putOnce performs a single signed PUT. The payload is signed as
 // UNSIGNED-PAYLOAD so multi-GiB artifacts stream from disk without a second
 // read for the content hash; Content-Length still carries the exact size.
-func (c *s3Client) putOnce(ctx context.Context, urlString, key string, body io.Reader, size int64) error {
+func (c *s3Client) putOnce(ctx context.Context, urlString, key string, body io.Reader, size int64, attempt int) (resultErr error) {
+	ctx, span := observability.StartClient(ctx, "s3.put",
+		attribute.String("http.request.method", http.MethodPut),
+		attribute.String("fast_sandbox.s3_bucket", c.bucket),
+		attribute.Int64("fast_sandbox.size_bytes", size),
+		attribute.Int("fast_sandbox.attempt", attempt),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPut, urlString, body)
 	if err != nil {
 		return err
@@ -203,6 +212,7 @@ func (c *s3Client) putOnce(ctx context.Context, urlString, key string, body io.R
 		return err
 	}
 	defer response.Body.Close()
+	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		payload, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		if response.StatusCode == http.StatusNotFound {

@@ -293,7 +293,7 @@ sudo "$FSB_VM" --plain-http build ...
 缓存按 registry、repository、HTTP/HTTPS 和当前凭证隔离，不保存凭证。
 使用 `template.reference` 时，同目录还缓存由平台入口解析出的不可变 pair 和元数据，
 并将镜像配对和 checkpoint 归属记录到 sandbox 的 `state.json.template_metadata`；平台信息从挂载的 `manifest.json` 读取。
-删除单个 sandbox 不会删除这份共享缓存。通过 `--manifest-cache-dir` 可让同一节点上不同 sandbox 状态目录共用缓存。Fastlet 使用 `<StateRoot>/oci/manifest-cache`，Pod 重建后无需重新获取已缓存的 registry manifest。缓存超过 128 MiB 或 4,096 个文件时按最近访问时间淘汰；凭证隔离与可变 tag 回源规则不变。
+删除单个 sandbox 不会删除这份共享缓存。通过 `--manifest-cache-dir` 可让同一节点上不同 sandbox 状态目录共用缓存。Fastlet 使用 `<StateRoot>/oci/manifest-cache`，Pod 重建后无需重新获取已缓存的 registry manifest。缓存超过 128 MiB 或 4,096 个文件时按最近访问时间淘汰未 pin 条目（`Nlink == 1`），跳过硬链接 pin 条目（`Nlink > 1`）；凭证隔离与可变 tag 回源规则不变。为 `create` 传入 `--local-manifest-only` 时仅从本地缓存解析不可变元数据，未命中直接返回 `local artifact unavailable` 而不访问 registry。
 
 缓存缺失或损坏时重新从 registry 获取并原子写入；缓存写入失败不会阻止使用已验证的
 远端 manifest。可变 tag 始终回源解析，指向多架构 index 的 digest 保持现有平台选择流程。

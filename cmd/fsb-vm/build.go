@@ -31,7 +31,6 @@ type buildOptions struct {
 	guestControlVersion string
 	kernelSHA256        string
 	freePageReporting   bool
-	rootfsOnly          bool
 	snapfilesProgress   func(string) error
 	snapshotManifest    []byte
 	snapshotExtras      map[string]string
@@ -265,10 +264,6 @@ func bytesToGiBCeil(size int64) (int, error) {
 // vmstate + 256 MiB of ext4/metadata headroom, rounded up to whole GiB with
 // a 2 GiB floor (a 1 GiB memory file alone needs more than 1 GiB of disk).
 func snapfilesSizeGiB(options *buildOptions, vmstatePath, memfilePath string) (int, error) {
-	// Size the metadata disk independently of Guest memory; do not access RAM files.
-	if options.rootfsOnly {
-		return 1, nil
-	}
 	if options.snapfilesSizeMB > 0 {
 		return gibCeil(options.snapfilesSizeMB), nil
 	}
@@ -364,6 +359,7 @@ type deviceAttachment struct {
 	config            string
 	devID             int
 	devPath           string
+	stamp             ublkdSocketStamp
 	attached          bool
 	addOutcomeUnknown bool
 	release           func(context.Context, int) error
@@ -386,7 +382,9 @@ func (attachment *deviceAttachment) add(ctx context.Context, add func(context.Co
 	attachment.addOutcomeUnknown = false
 	attachment.devID = -1
 	attachment.devPath = ""
-	devID, devPath, err := add(ctx, attachment.config)
+	attachment.stamp = ublkdSocketStamp{}
+	captureCtx := context.WithValue(ctx, socketCaptureKey{}, &attachment.stamp)
+	devID, devPath, err := add(captureCtx, attachment.config)
 	if err != nil {
 		attachment.addOutcomeUnknown = errors.Is(err, errAddOutcomeUnknown)
 		return err
@@ -409,15 +407,20 @@ func (attachment *deviceAttachment) detach(ctx context.Context) error {
 	}
 	var releaseErr error
 	if attachment.devID >= 0 {
-		if releaseErr = attachment.release(ctx, attachment.devID); releaseErr == nil {
+		releaseCtx := ctx
+		if attachment.stamp.target != "" {
+			releaseCtx = context.WithValue(ctx, socketPinKey{}, attachment.stamp)
+		}
+		if releaseErr = attachment.release(releaseCtx, attachment.devID); releaseErr == nil {
 			attachment.attached = false
 			attachment.addOutcomeUnknown = false
 			return nil
 		}
-		// Del may have succeeded despite a lost response. Do not retry a dev_id
-		// that the daemon could already have recycled; switch to config recovery.
+		// Del may have succeeded despite a lost response, or the daemon socket
+		// generation changed across a restart. Switch to config recovery.
 		attachment.devID = -1
 		attachment.devPath = ""
+		attachment.stamp = ublkdSocketStamp{}
 	}
 	matches, err := attachment.recoverOwned(ctx, attachment.config)
 	if err != nil {
@@ -773,13 +776,11 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		return err
 	}
 	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
-	if !options.rootfsOnly {
-		if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
-			return err
-		}
-		if err := copyFile(memfilePath, filepath.Join(snapMount, inDiskMemfile), 0o640); err != nil {
-			return err
-		}
+	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
+		return err
+	}
+	if err := copySparseMemfile(memfilePath, filepath.Join(snapMount, inDiskMemfile), 0o640); err != nil {
+		return err
 	}
 	metadataPayload := options.snapshotManifest
 	if len(metadataPayload) == 0 {
@@ -834,6 +835,10 @@ type manifestDigests struct {
 // the count of bottom rootfs layers belonging to the immutable template base; it
 // is stamped on the rootfs manifest so checkpoint lineages keep the boundary.
 func writeTemplatePair(layout artifactLayout, output outputNames, root []ocispec.Descriptor, snap ocispec.Descriptor, source string, fetched *fetchedImage, baseLayers int) (manifestDigests, error) {
+	return writeTemplatePairLayers(layout, output, root, []ocispec.Descriptor{snap}, source, fetched, baseLayers, 0)
+}
+
+func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, snap []ocispec.Descriptor, source string, fetched *fetchedImage, baseLayers, snapBaseLayers int) (manifestDigests, error) {
 	config, err := layout.installBytes(minimalImageConfig(), ocispec.MediaTypeImageConfig)
 	if err != nil {
 		return manifestDigests{}, err
@@ -844,10 +849,12 @@ func writeTemplatePair(layout artifactLayout, output outputNames, root []ocispec
 	for _, entry := range []struct {
 		name   string
 		layers []ocispec.Descriptor
-	}{{output.rootfsName(), root}, {output.snapfilesName(), []ocispec.Descriptor{snap}}} {
+	}{{output.rootfsName(), root}, {output.snapfilesName(), snap}} {
 		var annotations map[string]string
 		if entry.name == output.rootfsName() && baseLayers > 0 {
 			annotations = map[string]string{ocitemplate.AnnotationRootfsBaseLayers: strconv.Itoa(baseLayers)}
+		} else if entry.name == output.snapfilesName() && snapBaseLayers > 0 {
+			annotations = map[string]string{ocitemplate.AnnotationSnapfilesBaseLayers: strconv.Itoa(snapBaseLayers)}
 		}
 		payload, desc, err := assembleManifest(config, entry.layers, annotations)
 		if err != nil {

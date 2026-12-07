@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
-
-	"k8s.io/klog/v2"
 )
+
+const execRunnerWaitDelay = 2 * time.Second
 
 // Shared iproute2 literals used to build `ip` command lines.
 const (
@@ -27,6 +29,10 @@ const (
 	execSubcommand = "exec"
 	// ipSetSubcommand is the `ip link set` device configuration subcommand.
 	ipSetSubcommand = "set"
+	// ipAddSubcommand is the `ip ... add` creation subcommand.
+	ipAddSubcommand = "add"
+	// ipMTUArg is the `ip link ... mtu` argument.
+	ipMTUArg = "mtu"
 	// eth0Name is the in-namespace name of the sandbox interface.
 	eth0Name = "eth0"
 )
@@ -49,6 +55,19 @@ func (ExecRunner) Run(ctx context.Context, command string, args ...string) ([]by
 
 func (ExecRunner) RunInput(ctx context.Context, input []byte, command string, args ...string) ([]byte, error) {
 	process := exec.CommandContext(ctx, command, args...)
+	// Isolate subprocesses in their own process group and bound pipe drain so
+	// canceled commands kill descendants and never hang Wait on leaked FDs.
+	process.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	process.Cancel = func() error {
+		if process.Process == nil {
+			return nil
+		}
+		if err := syscall.Kill(-process.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	process.WaitDelay = execRunnerWaitDelay
 	if input != nil {
 		process.Stdin = bytes.NewReader(input)
 	}
@@ -69,11 +88,20 @@ type LinuxDriverConfig struct {
 }
 
 type LinuxNetNSDriver struct {
-	runner          CommandRunner
-	resolverPath    string
-	ipCommand       string
-	iptablesCommand string
-	sysctlCommand   string
+	runner                 CommandRunner
+	inputRunner            inputCommandRunner
+	restoreRunner          inputCommandRunner
+	resolverPath           string
+	ipCommand              string
+	iptablesCommand        string
+	iptablesRestoreCommand string
+	sysctlCommand          string
+
+	hostMu           sync.Mutex
+	readyBridge      string
+	readyGatewayCIDR string
+	readyPrivateCIDR string
+	readyEgress      string
 }
 
 func NewLinuxNetNSDriver(config LinuxDriverConfig) *LinuxNetNSDriver {
@@ -89,26 +117,73 @@ func NewLinuxNetNSDriver(config LinuxDriverConfig) *LinuxNetNSDriver {
 	if config.IPTablesCommand == "" {
 		config.IPTablesCommand = "iptables"
 	}
+	if config.IPTablesRestoreCommand == "" {
+		config.IPTablesRestoreCommand = config.IPTablesCommand + "-restore"
+	}
 	if config.SysctlCommand == "" {
 		config.SysctlCommand = "sysctl"
 	}
+	inputRunner, _ := config.Runner.(inputCommandRunner)
+	restoreRunner := inputRunner
+	switch config.Runner.(type) {
+	case ExecRunner, *ExecRunner:
+		if _, err := exec.LookPath(config.IPTablesRestoreCommand); err != nil {
+			restoreRunner = nil
+		}
+	}
 	return &LinuxNetNSDriver{
-		runner: config.Runner, resolverPath: config.ResolverPath,
-		ipCommand: config.IPCommand, iptablesCommand: config.IPTablesCommand, sysctlCommand: config.SysctlCommand,
+		runner: config.Runner, inputRunner: inputRunner, restoreRunner: restoreRunner,
+		resolverPath: config.ResolverPath, ipCommand: config.IPCommand,
+		iptablesCommand: config.IPTablesCommand, iptablesRestoreCommand: config.IPTablesRestoreCommand,
+		sysctlCommand: config.SysctlCommand,
 	}
 }
 
-func (d *LinuxNetNSDriver) Prepare(ctx context.Context, slot *Slot) (result error) {
+func (d *LinuxNetNSDriver) runIPBatch(ctx context.Context, netns string, commands [][]string) error {
+	if len(commands) == 0 {
+		return nil
+	}
+	if d.inputRunner != nil {
+		var buf bytes.Buffer
+		for _, args := range commands {
+			buf.WriteString(strings.Join(args, " "))
+			buf.WriteByte('\n')
+		}
+		batchArgs := []string{"-batch", "-"}
+		if netns != "" {
+			batchArgs = []string{"-n", netns, "-batch", "-"}
+		}
+		_, err := d.inputRunner.RunInput(ctx, buf.Bytes(), d.ipCommand, batchArgs...)
+		return err
+	}
+	for _, args := range commands {
+		runArgs := args
+		if netns != "" {
+			runArgs = append([]string{"-n", netns}, args...)
+		}
+		if _, err := d.runner.Run(ctx, d.ipCommand, runArgs...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *LinuxNetNSDriver) restoreIPTables(ctx context.Context, netns, payload string) error {
+	if d.restoreRunner == nil {
+		return fmt.Errorf("iptables batch restore requires a stdin command runner")
+	}
+	_, err := d.restoreRunner.RunInput(ctx, []byte(payload), d.ipCommand,
+		ipObjectNetns, execSubcommand, netns, d.iptablesRestoreCommand, "--noflush")
+	return err
+}
+
+func (d *LinuxNetNSDriver) prepareBaseNetwork(ctx context.Context, slot *Slot, extraNSCommands [][]string) error {
 	if err := validateLinuxSlot(slot); err != nil {
 		return err
 	}
-	defer func() {
-		if result != nil {
-			if destroyErr := d.Destroy(context.Background(), slot); destroyErr != nil {
-				klog.V(2).InfoS("slot destroy after failed preparation leaked resources", "slot", slot.ID, "err", destroyErr)
-			}
-		}
-	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(slot.NetNSPath), 0o755); err != nil {
 		return err
 	}
@@ -123,42 +198,47 @@ func (d *LinuxNetNSDriver) Prepare(ctx context.Context, slot *Slot) (result erro
 		return fmt.Errorf("write slot resolver configuration: %w", err)
 	}
 
-	if err := d.ensureBridge(ctx, slot); err != nil {
+	if err := d.ensureHostNetwork(ctx, slot); err != nil {
 		return err
 	}
-	if err := d.ensureEgress(ctx, slot); err != nil {
+	if _, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, ipAddSubcommand, slot.NetNSName); err != nil {
 		return err
 	}
-	if _, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, "add", slot.NetNSName); err != nil {
+	hostCommands := [][]string{
+		{linkSubcommand, ipAddSubcommand, slot.HostVeth, ipMTUArg, strconv.Itoa(slot.MTU), "type", "veth", "peer", "name", slot.PeerVeth},
+		{linkSubcommand, ipSetSubcommand, slot.HostVeth, "master", slot.Bridge},
+		{linkSubcommand, ipSetSubcommand, slot.HostVeth, "up"},
+		{linkSubcommand, ipSetSubcommand, slot.PeerVeth, ipObjectNetns, slot.NetNSName},
+	}
+	if err := d.runIPBatch(ctx, "", hostCommands); err != nil {
 		return err
 	}
-	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, "add", slot.HostVeth, "mtu", strconv.Itoa(slot.MTU), "type", "veth", "peer", "name", slot.PeerVeth); err != nil {
+	nsCommands := make([][]string, 0, 6+len(extraNSCommands))
+	nsCommands = append(nsCommands,
+		[]string{linkSubcommand, ipSetSubcommand, "lo", "up"},
+		[]string{linkSubcommand, ipSetSubcommand, slot.PeerVeth, "name", eth0Name},
+		[]string{linkSubcommand, ipSetSubcommand, eth0Name, ipMTUArg, strconv.Itoa(slot.MTU)},
+		[]string{"addr", ipAddSubcommand, slot.Address, netDevFlag, eth0Name},
+		[]string{linkSubcommand, ipSetSubcommand, eth0Name, "up"},
+		[]string{"route", ipAddSubcommand, "default", "via", slot.Gateway, netDevFlag, eth0Name},
+	)
+	nsCommands = append(nsCommands, extraNSCommands...)
+	return d.runIPBatch(ctx, slot.NetNSName, nsCommands)
+}
+
+func (d *LinuxNetNSDriver) Prepare(ctx context.Context, slot *Slot) error {
+	if err := d.prepareBaseNetwork(ctx, slot, nil); err != nil {
 		return err
-	}
-	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipSetSubcommand, slot.HostVeth, "master", slot.Bridge); err != nil {
-		return err
-	}
-	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipSetSubcommand, slot.HostVeth, "up"); err != nil {
-		return err
-	}
-	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipSetSubcommand, slot.PeerVeth, ipObjectNetns, slot.NetNSName); err != nil {
-		return err
-	}
-	commands := [][]string{
-		{"-n", slot.NetNSName, linkSubcommand, ipSetSubcommand, "lo", "up"},
-		{"-n", slot.NetNSName, linkSubcommand, ipSetSubcommand, slot.PeerVeth, "name", eth0Name},
-		{"-n", slot.NetNSName, linkSubcommand, ipSetSubcommand, eth0Name, "mtu", strconv.Itoa(slot.MTU)},
-		{"-n", slot.NetNSName, "addr", "add", slot.Address, netDevFlag, eth0Name},
-		{"-n", slot.NetNSName, linkSubcommand, ipSetSubcommand, eth0Name, "up"},
-		{"-n", slot.NetNSName, "route", "add", "default", "via", slot.Gateway, netDevFlag, eth0Name},
-	}
-	for _, args := range commands {
-		if _, err := d.runner.Run(ctx, d.ipCommand, args...); err != nil {
-			return err
-		}
 	}
 	// A Sandbox cannot reach a sibling private IP. The gateway remains
 	// reachable for egress, and Fastlet Proxy ingress is unaffected.
+	if d.restoreRunner != nil {
+		payload := fmt.Sprintf(
+			"*filter\n-A OUTPUT -d %s/32 -j ACCEPT\n-A OUTPUT -d %s -j REJECT\nCOMMIT\n",
+			slot.Gateway, slot.PrivateCIDR,
+		)
+		return d.restoreIPTables(ctx, slot.NetNSName, payload)
+	}
 	if _, err := d.runner.Run(ctx, d.ipCommand, ipObjectNetns, execSubcommand, slot.NetNSName,
 		d.iptablesCommand, "-A", "OUTPUT", "-d", slot.Gateway+"/32", "-j", "ACCEPT"); err != nil {
 		return err
@@ -226,12 +306,45 @@ func (d *LinuxNetNSDriver) Destroy(ctx context.Context, slot *Slot) error {
 	return result
 }
 
+// ensureHostNetwork serializes and caches one-time host bridge and MASQUERADE
+// setup so parallel slot preparations neither race on bridge/iptables creation
+// nor repeat six host-namespace execs on every slot.
+func (d *LinuxNetNSDriver) ensureHostNetwork(ctx context.Context, slot *Slot) error {
+	d.hostMu.Lock()
+	defer d.hostMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	gwPrefix := gatewayPrefix(slot)
+	if d.readyBridge == slot.Bridge &&
+		d.readyGatewayCIDR == gwPrefix &&
+		d.readyPrivateCIDR == slot.PrivateCIDR &&
+		d.readyEgress != "" &&
+		(slot.EgressDevice == "" || slot.EgressDevice == d.readyEgress) {
+		if slot.EgressDevice == "" {
+			slot.EgressDevice = d.readyEgress
+		}
+		return nil
+	}
+	if err := d.ensureBridge(ctx, slot); err != nil {
+		return err
+	}
+	if err := d.ensureEgress(ctx, slot); err != nil {
+		return err
+	}
+	d.readyBridge = slot.Bridge
+	d.readyGatewayCIDR = gwPrefix
+	d.readyPrivateCIDR = slot.PrivateCIDR
+	d.readyEgress = slot.EgressDevice
+	return nil
+}
+
 func (d *LinuxNetNSDriver) ensureBridge(ctx context.Context, slot *Slot) error {
 	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, "show", netDevFlag, slot.Bridge); err != nil {
-		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, "add", slot.Bridge, "type", "bridge"); addErr != nil {
+		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipAddSubcommand, slot.Bridge, "type", "bridge"); addErr != nil && !isAlreadyExistsNetworkError(addErr) {
 			return addErr
 		}
-		if _, addrErr := d.runner.Run(ctx, d.ipCommand, "addr", "add", gatewayPrefix(slot), netDevFlag, slot.Bridge); addrErr != nil {
+		if _, addrErr := d.runner.Run(ctx, d.ipCommand, "addr", ipAddSubcommand, gatewayPrefix(slot), netDevFlag, slot.Bridge); addrErr != nil && !isAlreadyExistsNetworkError(addrErr) {
 			return addrErr
 		}
 	}
@@ -239,6 +352,10 @@ func (d *LinuxNetNSDriver) ensureBridge(ctx context.Context, slot *Slot) error {
 	if err != nil {
 		return err
 	}
+	// Disable multicast snooping on the shared bridge to reduce rtnl_lock work
+	// across hundreds of churning veth ports. Best-effort: tuning must never
+	// fail slot preparation.
+	_, _ = d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipSetSubcommand, slot.Bridge, "type", "bridge", "mcast_snooping", "0")
 	// Faster ARP re-resolution on the shared bridge (default retransmit is
 	// 1 s; a stale neighbour entry then stalls first packets for seconds).
 	// Best-effort: the tuning is a latency optimization and must never fail
@@ -301,22 +418,34 @@ func defaultRouteDevice(output string) string {
 }
 
 func isMissingNetworkResource(err error) bool {
+	if err == nil {
+		return false
+	}
 	message := strings.ToLower(err.Error())
 	return strings.Contains(message, "cannot find device") || strings.Contains(message, "no such file") ||
 		strings.Contains(message, "no such device") || strings.Contains(message, "cannot open network namespace")
+}
+
+func isAlreadyExistsNetworkError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "file exists")
 }
 
 // deleteNetNSWithRetry removes a slot network namespace. The deletion races
 // a VMM that is still exiting and returns EBUSY, which would otherwise leak
 // the namespace (and its private addresses) onto the shared bridge — a
 // stale namespace still owning a slot IP answers ARP and shadows the live
-// netns. The retry is patient (5 x 500 ms) so the dying VMM's references
-// drain before the leak is accepted.
+// netns. Missing namespaces return immediately so failed preparations never
+// stall on retry sleeps.
 func deleteNetNSWithRetry(ctx context.Context, runner CommandRunner, ipCommand, name string) error {
+	const maxAttempts = 5
 	var err error
-	for range 5 {
-		if _, err = runner.Run(ctx, ipCommand, ipObjectNetns, "delete", name); err == nil {
+	for attempt := range maxAttempts {
+		_, err = runner.Run(ctx, ipCommand, ipObjectNetns, "delete", name)
+		if err == nil || isMissingNetworkResource(err) {
 			return nil
+		}
+		if attempt == maxAttempts-1 {
+			break
 		}
 		select {
 		case <-ctx.Done():

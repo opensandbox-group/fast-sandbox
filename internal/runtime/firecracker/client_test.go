@@ -10,8 +10,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func TestVerifyRootfsBootMachine(t *testing.T) {
@@ -78,6 +81,34 @@ func TestClientVersion(t *testing.T) {
 	version, err := client.Version(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "1.15.1", version)
+}
+
+func TestClientRecordsAPISpanPerCall(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	socketPath := startFakeFirecracker(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"firecracker_version":"1.15.1"}`))
+	})
+	client := NewClient(socketPath)
+	t.Cleanup(client.Close)
+	ctx, caller := observability.Start(context.Background(), "test driver stage")
+	defer caller.End()
+
+	_, err := client.Version(ctx)
+	require.NoError(t, err)
+	err = client.Pause(ctx)
+	require.NoError(t, err)
+
+	version := spans.Named("firecracker.api GET /version")
+	require.Len(t, version, 1)
+	require.Equal(t, oteltrace.SpanKindClient, version[0].SpanKind())
+	require.Equal(t, caller.SpanContext().TraceID(), version[0].SpanContext().TraceID())
+	require.Equal(t, caller.SpanContext().SpanID(), version[0].Parent().SpanID())
+	method, _ := observabilitytest.Attribute(version[0], "http.request.method")
+	path, _ := observabilitytest.Attribute(version[0], "url.path")
+	require.Equal(t, http.MethodGet, method)
+	require.Equal(t, "/version", path)
+	require.Empty(t, spans.Named("firecracker.api PATCH /vm"), "sub-millisecond PATCH /vm calls must not emit standalone API spans")
 }
 
 func TestInterruptedRootfsBootRequiresRunningMatchingMachine(t *testing.T) {

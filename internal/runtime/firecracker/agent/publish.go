@@ -20,9 +20,11 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
+	"fast-sandbox/internal/observability"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
 
@@ -51,10 +53,14 @@ type PublishResult struct {
 // publication mode: a template set (default) requires key and writes the
 // image index last; a checkpoint set carries no key and writes no index —
 // the instance-private set is addressed by its returned ref + digest.
-func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (PublishResult, error) {
+func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (_ PublishResult, resultErr error) {
 	if kind == "" {
 		kind = agentprotocol.PublishKindTemplate
 	}
+	ctx, span := observability.Start(ctx, "runtime-agent.publish",
+		attribute.String("fast_sandbox.publish_kind", kind),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	switch kind {
 	case agentprotocol.PublishKindTemplate:
 		if strings.TrimSpace(key) == "" {
@@ -87,7 +93,6 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (Publi
 	artifactDigest := artifacts.SHA256Of(manifestBytes)
 	base := artifacts.Digest16(manifestBytes)
 	started := time.Now()
-	klog.InfoS("runtime-agent publish started", "kind", kind, "key", key, "digest", artifactDigest, "stagingDir", dir)
 
 	// Artifacts and SHA256SUMS first: the namespace stays incomplete (and
 	// unaddressable) until the manifest lands. The optional state bundle
@@ -103,25 +108,29 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (Publi
 		if _, err := os.Stat(filepath.Join(dir, bundleName)); err == nil {
 			entries = append(entries, bundleName)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", bundleName)
+			klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", bundleName)
 			return PublishResult{}, fmt.Errorf("stat staged %s: %w", bundleName, err)
 		}
 	}
 	entries = append(entries, artifacts.SHA256SUMSName)
+	span.SetAttributes(
+		attribute.String("fast_sandbox.artifact_digest", artifactDigest),
+		attribute.Int("fast_sandbox.file_count", len(entries)+1),
+	)
 	for _, name := range entries {
 		if err := c.putFile(ctx, dir, name, base+"/"+name); err != nil {
-			klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", name, "elapsed", time.Since(started).String())
+			klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", name, "elapsed", time.Since(started).String())
 			return PublishResult{}, fmt.Errorf("publish %s: %w", name, err)
 		}
 	}
 	manifestURI := c.s3.storeRootURI() + "/" + base + "/" + publishManifestName
 	if err := c.putFile(ctx, dir, publishManifestName, base+"/"+publishManifestName); err != nil {
-		klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", publishManifestName, "elapsed", time.Since(started).String())
+		klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", publishManifestName, "elapsed", time.Since(started).String())
 		return PublishResult{}, fmt.Errorf("publish manifest: %w", err)
 	}
 	if kind == agentprotocol.PublishKindCheckpoint {
 		// No index: the set is complete and addressed by ref + digest only.
-		klog.InfoS("runtime-agent publish completed", "kind", kind, "key", key, "manifestRef", manifestURI, "elapsed", time.Since(started).String())
+		klog.FromContext(ctx).Info("runtime-agent publish completed", "kind", kind, "manifestRef", manifestURI, "elapsed", time.Since(started).String())
 		return PublishResult{ManifestRef: manifestURI, ArtifactDigest: artifactDigest}, nil
 	}
 
@@ -134,25 +143,35 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (Publi
 	}
 	indexKey := "index/" + artifacts.ImageIndexKey(key) + ".json"
 	payload := string(indexPayload)
-	if err := c.s3.put(ctx, indexKey, int64(len(payload)), func() (io.ReadCloser, error) {
+	indexCtx, indexSpan := observability.Start(ctx, "runtime-agent.publish.index",
+		attribute.Int64("fast_sandbox.size_bytes", int64(len(payload))),
+	)
+	indexErr := c.s3.put(indexCtx, indexKey, int64(len(payload)), func() (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader(payload)), nil
-	}); err != nil {
-		klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", indexKey, "elapsed", time.Since(started).String())
-		return PublishResult{}, fmt.Errorf("publish index: %w", err)
+	})
+	observability.End(indexSpan, indexErr)
+	if indexErr != nil {
+		klog.FromContext(ctx).Error(indexErr, "runtime-agent publish failed", "kind", kind, "key", key, "file", indexKey, "elapsed", time.Since(started).String())
+		return PublishResult{}, fmt.Errorf("publish index: %w", indexErr)
 	}
-	klog.InfoS("runtime-agent publish completed", "kind", kind, "key", key, "manifestRef", manifestURI, "elapsed", time.Since(started).String())
+	klog.FromContext(ctx).Info("runtime-agent publish completed", "kind", kind, "key", key, "manifestRef", manifestURI, "elapsed", time.Since(started).String())
 	return PublishResult{ManifestRef: manifestURI, ArtifactDigest: artifactDigest}, nil
 }
 
 // putFile streams one staged file into the store under a store-relative
-// key. The opener reopens the file per attempt (net/http closes request
-// bodies), so a transient failure retries against a fresh reader.
-func (c *Client) putFile(ctx context.Context, dir, name, storeKey string) error {
+// key. Single PUT retries reopen the file because net/http closes request
+// bodies. Multipart retries create a fresh section reader for each attempt.
+func (c *Client) putFile(ctx context.Context, dir, name, storeKey string) (resultErr error) {
 	path := filepath.Join(dir, name)
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
+	ctx, span := observability.Start(ctx, "runtime-agent.publish.file",
+		attribute.String("fast_sandbox.artifact_file", name),
+		attribute.Int64("fast_sandbox.size_bytes", info.Size()),
+	)
+	defer func() { observability.End(span, resultErr) }()
 	if info.Size() > maxSinglePUTSize {
 		file, err := os.Open(path)
 		if err != nil {

@@ -2,14 +2,84 @@
 package ublkd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"time"
 )
+
+// DefaultDialRetryBudget covers an overlaybd-ublkd restart/recovery window
+// (graceful detach is typically <2s; Linux 6.6 SIGKILL idle quiesce takes ~5s).
+const DefaultDialRetryBudget = 10 * time.Second
+
+// PingInfo is the response returned by GET /v1/ping.
+type PingInfo struct {
+	OK       bool   `json:"ok"`
+	Version  string `json:"version"`
+	Recovery string `json:"recovery"`
+	Error    string `json:"error"`
+}
+
+// IsDialError reports whether err failed while establishing the Unix socket
+// connection, meaning the request never reached overlaybd-ublkd and is safe
+// to retry across a daemon restart window.
+func IsDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func wrapDialContextErr(ctxErr, dialErr error) error {
+	if errors.Is(dialErr, ctxErr) {
+		return dialErr
+	}
+	return fmt.Errorf("%w: %w", ctxErr, dialErr)
+}
+
+// RetryDial retries fn only while it fails with a Unix-socket dial error
+// (request never sent) until budget or ctx expires.
+func RetryDial(ctx context.Context, budget time.Duration, fn func() error) error {
+	err := fn()
+	if err == nil || budget <= 0 || !IsDialError(err) {
+		return err
+	}
+	deadline := time.Now().Add(budget)
+	backoff := 100 * time.Millisecond
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return wrapDialContextErr(ctxErr, err)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		wait := backoff
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return wrapDialContextErr(ctx.Err(), err)
+		case <-timer.C:
+		}
+		err = fn()
+		if err == nil || !IsDialError(err) {
+			return err
+		}
+		if backoff < 500*time.Millisecond {
+			backoff *= 2
+			if backoff > 500*time.Millisecond {
+				backoff = 500 * time.Millisecond
+			}
+		}
+	}
+}
 
 type Device struct {
 	DevID    int    `json:"dev_id"`
@@ -60,5 +130,64 @@ func ListSocket(ctx context.Context, socket string) ([]Device, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}
 	defer transport.CloseIdleConnections()
-	return List(ctx, &http.Client{Transport: transport, Timeout: 10 * time.Second})
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	var devices []Device
+	err := RetryDial(ctx, DefaultDialRetryBudget, func() error {
+		var callErr error
+		devices, callErr = List(ctx, client)
+		return callErr
+	})
+	return devices, err
+}
+
+func Ping(ctx context.Context, client *http.Client) (PingInfo, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ublkd/v1/ping", nil)
+	if err != nil {
+		return PingInfo{}, err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return PingInfo{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return PingInfo{}, fmt.Errorf("ublkd ping HTTP status %d", response.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, (64<<10)+1))
+	if err != nil {
+		return PingInfo{}, err
+	}
+	if len(raw) > 64<<10 {
+		return PingInfo{}, fmt.Errorf("ublkd ping exceeds response limit")
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return PingInfo{OK: true}, nil
+	}
+	var info PingInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return PingInfo{}, err
+	}
+	if !info.OK {
+		return PingInfo{}, fmt.Errorf("ublkd ping: %s", info.Error)
+	}
+	return info, nil
+}
+
+func PingSocket(ctx context.Context, socket string) (PingInfo, error) {
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	budget := DefaultDialRetryBudget
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = time.Until(deadline)
+	}
+	var info PingInfo
+	err := RetryDial(ctx, budget, func() error {
+		var callErr error
+		info, callErr = Ping(ctx, client)
+		return callErr
+	})
+	return info, err
 }

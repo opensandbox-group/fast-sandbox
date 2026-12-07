@@ -9,6 +9,11 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
+
+	"fast-sandbox/internal/observability"
 )
 
 // maxResponseBytes bounds Firecracker API responses read by the driver.
@@ -50,6 +55,7 @@ type SnapshotNetworkOverride struct {
 type SnapshotLoadRequest struct {
 	SnapshotPath     string                    `json:"snapshot_path"`
 	MemBackend       SnapshotMemBackend        `json:"mem_backend"`
+	TrackDirtyPages  bool                      `json:"track_dirty_pages,omitempty"`
 	ResumeVM         bool                      `json:"resume_vm"`
 	NetworkOverrides []SnapshotNetworkOverride `json:"network_overrides,omitempty"`
 }
@@ -58,7 +64,7 @@ type SnapshotLoadRequest struct {
 // the golden snapshot preparation path (E2E self-bootstrap): cold-boot a
 // preparation VM, pause it, and dump vmstate + memory.
 type SnapshotCreateRequest struct {
-	SnapshotType string `json:"snapshot_type"` // "Full"
+	SnapshotType string `json:"snapshot_type"` // "Full" or "Diff"
 	SnapshotPath string `json:"snapshot_path"`
 	MemFilePath  string `json:"mem_file_path"`
 }
@@ -214,7 +220,19 @@ func (c *Client) VMState(ctx context.Context) (string, error) {
 	return response.State, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, input, output any) error {
+// do issues one request against the per-Sandbox VMM socket. Only GET /version
+// (the Inspect liveness probe) records a standalone CLIENT span; sub-millisecond
+// GET/PATCH calls are suppressed, and heavy snapshot load/dump calls are spanned
+// directly by vm.snapshot_load and snapshot.dump without 1:1 nesting.
+func (c *Client) do(ctx context.Context, method, path string, input, output any) (err error) {
+	if method == http.MethodGet && path == "/version" {
+		var span oteltrace.Span
+		ctx, span = observability.StartClient(ctx, "firecracker.api "+method+" "+path,
+			attribute.String("http.request.method", method),
+			attribute.String("url.path", path),
+		)
+		defer func() { observability.End(span, err) }()
+	}
 	var body io.Reader
 	if input != nil {
 		payload, err := json.Marshal(input)

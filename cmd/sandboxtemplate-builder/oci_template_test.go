@@ -154,6 +154,9 @@ fi
 			failedPhase := ""
 			if test.wantErr == "" {
 				require.NoError(t, err)
+				require.Contains(t, logs, `"runtime injection completed"`)
+				require.Contains(t, logs, `"OCI template build summary"`)
+				require.Contains(t, logs, `artifactDigest="sha256:abc"`)
 			} else {
 				require.EqualError(t, err, test.wantErr)
 				require.Contains(t, logs, fmt.Sprintf("err=%q", err.Error()))
@@ -215,7 +218,7 @@ fi
 			require.NoError(t, err)
 			require.Contains(t, string(raw), "export SOURCE_ARCH='amd64'")
 			require.Contains(t, string(raw), "export OVERRIDE='from-spec'")
-			for _, asset := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "bwrap"} {
+			for _, asset := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, launcherAssetName, "bwrap"} {
 				raw, err = os.ReadFile(filepath.Join(value("--inject-dir"), "opt/opensandbox", asset))
 				require.NoError(t, err)
 				require.Equal(t, "test-runtime", string(raw))
@@ -334,7 +337,7 @@ func ociTestExecd(t *testing.T) v1.Image {
 	t.Helper()
 	var buf bytes.Buffer
 	writer := tar.NewWriter(&buf)
-	for _, file := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "usr/local/bin/bwrap"} {
+	for _, file := range []string{execdAssetName, bootstrapScriptName, prepareScriptName, "usr/local/libexec/opensandbox-launcher", "usr/local/bin/bwrap"} {
 		require.NoError(t, writer.WriteHeader(&tar.Header{Name: file, Mode: 0755, Size: int64(len("test-runtime"))}))
 		_, err := writer.Write([]byte("test-runtime"))
 		require.NoError(t, err)
@@ -343,6 +346,11 @@ func ociTestExecd(t *testing.T) v1.Image {
 	layer, err := tarball.LayerFromReader(&buf)
 	require.NoError(t, err)
 	image, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	cfg, err := image.ConfigFile()
+	require.NoError(t, err)
+	cfg.OS, cfg.Architecture = "linux", "amd64"
+	image, err = mutate.ConfigFile(image, cfg)
 	require.NoError(t, err)
 	return image
 }
@@ -363,7 +371,7 @@ func TestObjectStoreSourceStillStagesLocalTar(t *testing.T) {
 	archive := filepath.Join(dir, "source.tar")
 	require.NoError(t, tarball.WriteToFile(archive, tag, image))
 	t.Setenv("SANDBOX_TEMPLATE_IMAGE_TAR", archive)
-	sum, err := pullOCILayout(context.Background(), apiv1alpha2.SandboxTemplateSpec{Image: tag.String()}, dir)
+	sum, _, err := pullOCILayout(context.Background(), apiv1alpha2.SandboxTemplateSpec{Image: tag.String()}, dir)
 	require.NoError(t, err)
 	want, err := image.Digest()
 	require.NoError(t, err)
@@ -410,4 +418,101 @@ func TestOCIBuilderRejectsTaggedOrInvalidPublishBeforeBuild(t *testing.T) {
 			require.Empty(t, entries, "invalid output must fail before credentials, source pull or build setup")
 		})
 	}
+}
+
+func TestParseOCIReferenceSchemeForNonLocalhost(t *testing.T) {
+	const rawRef = "opensandbox-bench-registry.opensandbox-bench.svc:5000/opensandbox/tpl:latest"
+
+	httpRef, err := parseOCIReference(rawRef, true)
+	require.NoError(t, err)
+	require.Equal(t, "http", httpRef.Context().Registry.Scheme())
+
+	httpsRef, err := parseOCIReference(rawRef, false)
+	require.NoError(t, err)
+	require.Equal(t, "https", httpsRef.Context().Registry.Scheme())
+}
+
+func TestOCIBuilderPlainHTTPPerRegistry(t *testing.T) {
+	t.Run("missing-config-file-defaults-to-https", func(t *testing.T) {
+		t.Setenv(registryConfigFileEnv, filepath.Join(t.TempDir(), "absent-registries.yaml"))
+		policy, err := loadBuilderRegistryPolicy()
+		require.NoError(t, err)
+		require.False(t, policy.plainHTTP("opensandbox-bench-registry.ns.svc:5000/templates:v1"))
+	})
+
+	t.Run("per-registry-plain-http-only-applies-to-matching-target", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("DOCKER_CONFIG", dir)
+		t.Setenv("SANDBOX_TEMPLATE_IMAGE_TAR", "")
+		t.Setenv("KUBERNETES_SERVICE_HOST", "")
+
+		amd64 := ociTestImage(t, "amd64")
+		handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+		server := httptest.NewServer(handler)
+		defer server.Close()
+		host := strings.TrimPrefix(server.URL, "http://")
+		tag, err := name.NewTag(host + "/base:v1")
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(tag, amd64))
+
+		// Configure only the destination repository as plainHTTP: true; the source
+		// is on a different repository prefix without plainHTTP, so only push gets --plain-http.
+		regCfgPath := filepath.Join(dir, "registries.yaml")
+		require.NoError(t, os.WriteFile(regCfgPath, []byte(fmt.Sprintf(`
+registries:
+  - host: %s
+    repositoryPrefix: templates
+    plainHTTP: true
+`, host)), 0600))
+		t.Setenv(registryConfigFileEnv, regCfgPath)
+
+		t.Setenv(publishCredentialsDirEnv, dir)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".dockerconfigjson"), []byte(`{"auths":{}}`), 0600))
+		bin := t.TempDir()
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("TEST_OCI_COMMANDS", dir)
+		setGuestControlHelper(t, staticHelperBinary(t))
+		buildID := uuid.NewString()
+		t.Setenv(buildIDEnvName, buildID)
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "ip"), []byte("#!/bin/sh\nexit 0\n"), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "fsb-vm"), []byte(`#!/bin/sh
+if [ "$1" = push ]; then
+  printf '%s\n' "$@" > "$TEST_OCI_COMMANDS/push-args"
+  printf '%s\n' '{"manifestRef":"oci://registry.example.com/templates@sha256:abc","artifactDigest":"sha256:abc"}'
+  exit 0
+fi
+printf '%s\n' "$@" > "$TEST_OCI_COMMANDS/fsb-args"
+`), 0755))
+
+		spec := apiv1alpha2.SandboxTemplateSpec{
+			Image:   tag.String(),
+			Machine: apiv1alpha2.MachineSpec{VCPU: "1", Memory: "512Mi"},
+			Output:  apiv1alpha2.OutputSpec{Format: apiv1alpha2.ArtifactFormatOverlayBD, RootfsSize: "1Gi", Publish: "oci://" + host + "/templates/py"},
+		}
+		require.NoError(t, buildOCITemplate(context.Background(), spec, dir, "/kernels/vmlinux-6.1.0"))
+
+		buildRaw, err := os.ReadFile(filepath.Join(dir, "fsb-args"))
+		require.NoError(t, err)
+		require.NotContains(t, strings.Split(strings.TrimSpace(string(buildRaw)), "\n"), "--plain-http")
+
+		pushRaw, err := os.ReadFile(filepath.Join(dir, "push-args"))
+		require.NoError(t, err)
+		require.Contains(t, strings.Split(strings.TrimSpace(string(pushRaw)), "\n"), "--plain-http")
+
+		// Now enable plainHTTP for the whole host and verify both build and push receive --plain-http.
+		require.NoError(t, os.WriteFile(regCfgPath, []byte(fmt.Sprintf(`
+registries:
+  - host: %s
+    plainHTTP: true
+`, host)), 0600))
+		require.NoError(t, buildOCITemplate(context.Background(), spec, dir, "/kernels/vmlinux-6.1.0"))
+
+		buildRaw, err = os.ReadFile(filepath.Join(dir, "fsb-args"))
+		require.NoError(t, err)
+		require.Contains(t, strings.Split(strings.TrimSpace(string(buildRaw)), "\n"), "--plain-http")
+
+		pushRaw, err = os.ReadFile(filepath.Join(dir, "push-args"))
+		require.NoError(t, err)
+		require.Contains(t, strings.Split(strings.TrimSpace(string(pushRaw)), "\n"), "--plain-http")
+	})
 }

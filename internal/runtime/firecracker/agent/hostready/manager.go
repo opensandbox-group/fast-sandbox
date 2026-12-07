@@ -16,6 +16,11 @@ import (
 // reloaded), rare enough to be free.
 const DefaultInterval = 5 * time.Minute
 
+// DefaultFailureRetryInterval is the shorter recheck cadence used after a
+// failed readiness pass so a node whose daemon recovers shortly after a
+// timeout is relabeled promptly instead of waiting the full DefaultInterval.
+const DefaultFailureRetryInterval = 15 * time.Second
+
 // Settings is the mutable subset of the manager configuration, re-read
 // before every pass (a mounted ConfigMap file can retune the thresholds,
 // the asset source and the cadence without a restart).
@@ -38,6 +43,9 @@ type ManagerConfig struct {
 	Assets *AssetConfig
 	// Interval is the recheck cadence (0 = DefaultInterval).
 	Interval time.Duration
+	// FailureRetryInterval is the recheck cadence after a failed pass
+	// (0 = DefaultFailureRetryInterval, capped by Interval).
+	FailureRetryInterval time.Duration
 	// Settings re-reads the mutable subset before every pass (hot config
 	// reload); nil keeps the static config above. A reload error keeps
 	// the previous settings (a broken config edit never stops the loop).
@@ -105,9 +113,9 @@ func (m *Manager) reloadSettings() {
 // manager never takes the agent down (the node keeps serving pulls).
 func (m *Manager) Run(ctx context.Context) {
 	m.reloadSettings()
-	m.pass(ctx)
+	ready := m.pass(ctx)
 	for {
-		timer := time.NewTimer(m.current.Interval)
+		timer := time.NewTimer(m.nextDelay(ready))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -115,12 +123,26 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-timer.C:
 		}
 		m.reloadSettings()
-		m.pass(ctx)
+		ready = m.pass(ctx)
 	}
 }
 
-// pass runs one full check/install/label cycle.
-func (m *Manager) pass(ctx context.Context) {
+func (m *Manager) nextDelay(ready bool) time.Duration {
+	if ready {
+		return m.current.Interval
+	}
+	retry := m.config.FailureRetryInterval
+	if retry <= 0 {
+		retry = DefaultFailureRetryInterval
+	}
+	if retry > m.current.Interval {
+		return m.current.Interval
+	}
+	return retry
+}
+
+// pass runs one full check/install/label cycle and reports whether the host is ready.
+func (m *Manager) pass(ctx context.Context) bool {
 	klog.InfoS("host readiness pass started")
 	var assetErr error
 	if m.current.Assets != nil {
@@ -131,7 +153,7 @@ func (m *Manager) pass(ctx context.Context) {
 			klog.ErrorS(err, "firecracker asset installation failed; the fc-assets check will report the outcome")
 		}
 	}
-	report := RunChecks(m.current.Check, m.config.Probes)
+	report := runChecks(ctx, m.current.Check, m.config.Probes)
 	if assetErr != nil {
 		report.fail("fc-assets-install", assetErr.Error())
 		report.summarize()
@@ -166,6 +188,7 @@ func (m *Manager) pass(ctx context.Context) {
 		klog.InfoS("host readiness check failed", "summary", report.Summary)
 	}
 	klog.V(2).InfoS("host readiness detail", "report", report.String())
+	return report.Ready
 }
 
 // Snapshot returns the last report and whether one has completed.

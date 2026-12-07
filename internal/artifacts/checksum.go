@@ -150,6 +150,24 @@ func feedZeros(digest io.Writer, n int64, chunk []byte) error {
 	return nil
 }
 
+// AllocatedFileBytes uses a single stat(2) instead of SEEK_DATA walking so
+// fragmented 4 KiB Diff dumps never incur O(extents) lseek overhead.
+func AllocatedFileBytes(path string) (logicalBytes, allocatedBytes int64, err error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	logicalBytes = info.Size()
+	allocatedBytes = logicalBytes
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		blocksBytes := stat.Blocks * 512
+		if blocksBytes >= 0 && blocksBytes < allocatedBytes {
+			allocatedBytes = blocksBytes
+		}
+	}
+	return logicalBytes, allocatedBytes, nil
+}
+
 // seekData and seekHole wrap lseek(2) SEEK_DATA/SEEK_HOLE; the constants
 // differ per OS (Linux DATA=3/HOLE=4, macOS DATA=4/HOLE=3), see
 // lseek_linux.go / lseek_darwin.go.

@@ -1,7 +1,10 @@
 # sandboxtemplate-builder — golden-image build pipeline (SandboxTemplate).
 #
 # Contains the platform toolchain (oci2rootfs, firecracker, e2fsprogs,
-# fsb-vm, OverlayBD tools, aws CLI) plus the embedded guest kernel.
+# fsb-vm, OverlayBD tools, aws CLI). Guest kernels are distributed by
+# firecracker-runtime into /opt/fast-sandbox/firecracker/kernels (mounted
+# read-only into builder pods); legacy /usr/local/share/firecracker remains
+# supported as a fallback when explicitly mounted.
 # Native output uses oci2rootfs → snapshot → object-store publication;
 # OverlayBD output uses fsb-vm build → OCI publication. The snapshot stage
 # entry is the same binary under a symlinked name. OCI tools are copied from
@@ -53,6 +56,7 @@ COPY internal/guestnetwork ./internal/guestnetwork
 COPY internal/guestcontrol ./internal/guestcontrol
 COPY cmd/fsb-guest-control ./cmd/fsb-guest-control
 COPY internal/ocitemplate ./internal/ocitemplate
+COPY internal/registryconfig ./internal/registryconfig
 COPY cmd/sandboxtemplate-builder ./cmd/sandboxtemplate-builder
 RUN CGO_ENABLED=0 go build -o /out/sandboxtemplate-builder ./cmd/sandboxtemplate-builder \
     && CGO_ENABLED=0 go build -o /out/fsb-guest-control ./cmd/fsb-guest-control
@@ -61,17 +65,11 @@ RUN CGO_ENABLED=0 go build -o /out/sandboxtemplate-builder ./cmd/sandboxtemplate
 FROM ubuntu:22.04
 
 ARG OCI2ROOTFS_REV
-# The default pins the Firecracker CI Amazon microvm kernel (6.18, ACPI +
-# VMGenID) under its real name; override both together to embed a
-# different kernel. NOTE: the historical "quickstart" vmlinux.bin is
-# Linux 4.14.174 — too old to run modern execd sanely after a snapshot
-# restore: it lacks random.trust_cpu support AND VMGenID, so the CRNG
-# initialized during the bake boot is left without a reseed source on every
-# resume and getrandom() blocks forever (execd POST /command, OpenSandbox
-# #1695). Refresh the pinned artifact via:
-#   curl -sS "https://s3.amazonaws.com/spec.ccfc.min?list-type=2&prefix=firecracker-ci/x86_64&max-keys=2000" | grep -o "<Key>[^<]*vmlinux[^<]*</Key>"
-# and pick the newest x86_64/vmlinux-6.18.<x> (or 6.1.17x) key.
-ARG KERNEL_NAME=vmlinux.bin
+# FIXME(2.x): remove the embedded fallback kernel once all nodes run a
+# firecracker-runtime release that distributes kernels into
+# /opt/fast-sandbox/firecracker/kernels. Kept in 1.x so rolling upgrades of
+# controller/builder can land on older KVM nodes without failing builds.
+ARG KERNEL_VERSION=6.18.36
 ARG KERNEL_URL=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260729-c69d0c0490e6-0/x86_64/vmlinux-6.18.36
 
 ENV OCI2ROOTFS_REV=${OCI2ROOTFS_REV}
@@ -109,12 +107,17 @@ ENV LD_LIBRARY_PATH=/opt/overlaybd/lib
 ENV PATH=/opt/overlaybd/bin:${PATH}
 ENV FAST_SANDBOX_OCI_ENABLED=auto
 ENV FAST_SANDBOX_VMM_DIR=/opt/fast-sandbox/firecracker
+ENV FAST_SANDBOX_KERNEL_DIR=/opt/fast-sandbox/firecracker/kernels
 
-# Guest kernel, embedded in the builder image so builds do not download a
-# kernel at build time. Override KERNEL_URL to pin a specific build.
+# 1.x migration fallback kernel (preferred path is host-mounted
+# /opt/fast-sandbox/firecracker/kernels distributed by firecracker-runtime).
+# Hard-link vmlinux.bin (not a symlink) so external tooling that extracts
+# /usr/local/share/firecracker/vmlinux.bin via `docker cp` gets a regular file.
+# FIXME(2.x): remove this embedded kernel download in 2.x.
 RUN mkdir -p /usr/local/share/firecracker \
-    && curl -fsSL --retry 5 "${KERNEL_URL}" -o "/usr/local/share/firecracker/${KERNEL_NAME}" \
-    && chmod 0644 "/usr/local/share/firecracker/${KERNEL_NAME}" \
+    && curl -fsSL --retry 5 "${KERNEL_URL}" -o "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" \
+    && chmod 0644 "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" \
+    && ln "/usr/local/share/firecracker/vmlinux-${KERNEL_VERSION}" /usr/local/share/firecracker/vmlinux.bin \
     && ln -s /usr/local/bin/sandboxtemplate-builder /usr/local/bin/sandbox-snapshot-stage
 
 WORKDIR /build

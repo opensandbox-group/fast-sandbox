@@ -168,7 +168,7 @@ ready. That path never involves the control plane or the manifest.
 
 | Symptom | Cause / action |
 | --- | --- |
-| `Failed` with `Completed.reason=InsufficientStorage` | Node-local staging space cannot hold the artifact set; the snapshot was **rejected before the VM was ever paused** (a best-effort image-cache GC already ran). Free node space and re-issue with a new `request_id` — distinct from a genuine failure, nothing was interrupted or staged |
+| `Failed` with `Completed.reason=InsufficientStorage` | Node-local staging space cannot hold the artifact set; rejected **before pausing** when the pre-dump budget (`3*upper + 1*RAM + 512MiB` for eligible OCI `Diff`, `3*(upper + RAM) + 512MiB` for OCI `Full`) fails, or **before `oci_pack`** if a high-dirty `Diff` dump exceeds remaining staging headroom (`2*upper + 3*allocatedMem + 512MiB`). Nothing was published; free node space and re-issue with a new `request_id` |
 | `Failed: ... Forbidden`-family at publish | Agent has no write credential for the store; contact the platform operator |
 | `Failed: SandboxNotFound` / `SandboxUIDMismatch` | Target was deleted or recreated under the same name; re-issue against the current Sandbox |
 | `Failed: SnapshotLost` | The fastlet that owned the task restarted mid-flight; re-issue with a new `request_id` |
@@ -199,21 +199,36 @@ credentials) see the sections below.
   directly; the controller converges (trigger/observe to terminal), pins
   observations to the trigger-time placement, and enforces terminal-phase
   monotonicity plus deadlines (10 min unadmitted, 45 min unobservable).
-- **Pause window**: pause → rootfs reflink → vmstate/memory dump → resume.
-  With `FAST_SANDBOX_SNAPSHOT_SPILL_DIR` pointing at a tmpfs/emptyDir
-  (Memory)/local NVMe, the dump lands there and moves to staging after the
-  resume — measured 7.2 s → 258 ms for a 512 Mi Sandbox on a network-backed
-  StateRoot. Jailed VMs get the spill bind-mounted into the jail root at
-  instance creation.
-- **Artifacts**: byte-identical to SandboxTemplate builds
+- **Pause window & incremental OCI memory**: pause → rootfs reflink / upper
+  freeze → vmstate/memory dump → resume. OCI non-`RootfsOnly` restores enable
+  Firecracker dirty-page tracking (`track_dirty_pages: true`) by default so the
+  first Full-mode snapshot on a restored VM dumps a `Diff` `memory.snap` and
+  stacks an incremental `_snapfiles` OverlayBD layer over the parent chain
+  (`io.fast-sandbox.snapfiles.base-layers` protects Golden Template base layers
+  across tail squashes; unreferenced private checkpoint `.snapfiles` devices
+  are evicted immediately). Because Firecracker resets KVM's dirty bitmap on
+  every snapshot, `dirtyPagesTracked` is consumed atomically before dumping:
+  any second snapshot on the same un-restarted VMM (or on a staging/spill/jail
+  filesystem without 4 KiB `SEEK_HOLE` support) automatically falls back to a
+  sparse zero-skipping `Full` dump. Set
+  `FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT=true` (`1`/`yes`/`on`) on Fastlet
+  to force `Full` memory snapshots. With `FAST_SANDBOX_SNAPSHOT_SPILL_DIR`
+  pointing at a tmpfs/emptyDir (Memory)/local NVMe, the dump lands there and
+  moves to staging after the resume — measured 7.2 s → 258 ms for a 512 Mi
+  Sandbox on a network-backed StateRoot. Jailed VMs get the spill bind-mounted
+  into the jail root at instance creation.
+- **Artifacts**: native S3 sets remain byte-identical to SandboxTemplate builds
   (`<store>/<sha256(manifest)[:16]>/{rootfs.ext4,vmstate.snap,memory.snap,
   SHA256SUMS,manifest.json}` + `index/<sha256(templateName)>.json` written
   last). The manifest copies `machine`/`guestNetwork`/`kernel`/`platform.envs`
   verbatim from the source image (they describe the vmstate lineage that
-  restore validates). Only the template-name index is written — never a
-  default `sha256(image)` key, which would pollute the golden image.
+  restore validates) and records observational `memorySnapshot` (`type`,
+  `logicalBytes`, `allocatedBytes`) metadata. Only the template-name index is
+  written — never a default `sha256(image)` key, which would pollute the golden
+  image.
 - **Follow-ups**: [#56](https://github.com/opensandbox-group/fast-sandbox/issues/56)
-  diff snapshots (pause window proportional to dirty pages),
+  diff snapshots on native S3 sets (OCI sets already use `Diff` + layered
+  `_snapfiles`),
   [#57](https://github.com/opensandbox-group/fast-sandbox/issues/57)
   same-node prewarm of a freshly published set,
   [#61](https://github.com/opensandbox-group/fast-sandbox/issues/61) overlap

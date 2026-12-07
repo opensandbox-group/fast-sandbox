@@ -174,10 +174,10 @@ func (c *agentConfig) normalize() error {
 	if c.NodeReadiness.FCVersion == "" {
 		c.NodeReadiness.FCVersion = agenthostready.DefaultFCVersion
 	}
-	// No guest kernel install: snapshots bake their own and restore
-	// never boots one (#84). minFree/minMemory/interval are resolved by
-	// the readiness settings loader against the hostready package
-	// defaults — no duplicated default literals here.
+	// Bundled guest kernels are installed alongside the VMM assets under
+	// {AssetsDir}/kernels when present in the runtime image. minFree/minMemory/
+	// interval are resolved by the readiness settings loader against the
+	// hostready package defaults — no duplicated default literals here.
 	return nil
 }
 

@@ -27,6 +27,8 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -155,7 +157,8 @@ func (r *fastpathRegistry) TopK(request placement.CandidateRequest, k int) []pla
 		if _, excluded := request.ExcludedFastlets[candidate.ID]; excluded {
 			continue
 		}
-		if request.FastletRevision != "" && candidate.FastletRevision != request.FastletRevision ||
+		if request.PoolUID != "" && candidate.PoolUID != request.PoolUID ||
+			request.FastletRevision != "" && candidate.FastletRevision != request.FastletRevision ||
 			request.RuntimeProfileHash != "" && candidate.RuntimeProfileHash != request.RuntimeProfileHash ||
 			request.ResourceProfileHash != "" && candidate.ResourceProfileHash != request.ResourceProfileHash ||
 			request.InfraRevision != "" && candidate.InfraRevision != request.InfraRevision {
@@ -176,12 +179,23 @@ func TestCreatePassesResourceDemandToInitialAndRefreshedPlacement(t *testing.T) 
 	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
 		resource.MustParse("2"), resource.MustParse("5Gi"), resource.MustParse("8"), resource.MustParse("1.25"), 128,
 	)
-	require.NoError(t, k8sClient.Update(context.Background(), &pool))
+	pool.UID = "pool-uid"
+	pool.Status.FastletRevision = "old-revision"
+	require.NoError(t, k8sClient.Update(t.Context(), &pool))
 
-	registry.candidates = nil
+	previousPool := testCandidate("previous-pool-fastlet", "previous-pool-pod", "10.0.0.9")
+	previousPool.PoolUID = "previous-pool-uid"
+	previousPool.ResourceProfileHash = pool.Spec.SandboxResources.Hash()
+	registry.candidates = []placement.FastletInfo{previousPool}
 	fastlet.createFailures = make(map[string]error)
 	for i := 0; i < 4; i++ {
 		candidate := testCandidate(fmt.Sprintf("fastlet-%d", i), fmt.Sprintf("pod-%d", i), fmt.Sprintf("10.0.0.%d", i+1))
+		candidate.PoolUID = string(pool.UID)
+		candidate.ResourceProfileHash = pool.Spec.SandboxResources.Hash()
+		candidate.FastletRevision, candidate.RuntimeProfileHash, candidate.InfraRevision = "old-revision", "old-runtime", "old-infra"
+		if i == 3 {
+			candidate.FastletRevision, candidate.RuntimeProfileHash, candidate.InfraRevision = "new-revision", "new-runtime", "new-infra"
+		}
 		registry.candidates = append(registry.candidates, candidate)
 		registry.fastlets[candidate.ID] = candidate
 		if i < 3 {
@@ -191,12 +205,19 @@ func TestCreatePassesResourceDemandToInitialAndRefreshedPlacement(t *testing.T) 
 
 	_, err := server.CreateSandbox(context.Background(), createRequest("resource-aware-refresh"))
 	require.NoError(t, err)
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"}, fastlet.createIPs)
 	registry.mu.Lock()
 	requests := append([]placement.CandidateRequest(nil), registry.requests...)
 	registry.mu.Unlock()
 	require.Len(t, requests, 2, "the fourth candidate is discovered through one registry refresh")
 	for _, request := range requests {
 		require.Equal(t, apiv1alpha2.SandboxResourceModeResourceAware, request.ResourceMode)
+		require.Equal(t, string(pool.UID), request.PoolUID)
+		require.Equal(t, pool.Spec.Runtime, request.RuntimeName)
+		require.Equal(t, pool.Spec.SandboxResources.Hash(), request.ResourceProfileHash)
+		require.Empty(t, request.FastletRevision)
+		require.Empty(t, request.RuntimeProfileHash)
+		require.Empty(t, request.InfraRevision)
 		require.Equal(t, "250m", request.Demand.CPU.String())
 		require.Equal(t, "4Gi", request.Demand.Memory.String())
 	}
@@ -793,6 +814,38 @@ func TestExplicitRejectionCASesToSecondCandidate(t *testing.T) {
 	require.Equal(t, "fastlet-b", envelope.FastletName)
 	require.Equal(t, int64(2), envelope.Attempt)
 	require.Equal(t, int64(2), envelope.RouteGeneration)
+}
+
+func TestCreateSandboxRecordsTopKRetryStagesOnCallerTrace(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	server, _, registry, fastlet := newV2Server(t)
+	second := testCandidate("fastlet-b", "pod-b", "10.0.0.2")
+	registry.candidates = append(registry.candidates, second)
+	registry.fastlets[second.ID] = second
+	fastlet.createFailures = map[string]error{"10.0.0.1": &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Message: "full", Retryable: true},
+	}}
+	// Stands in for the span the gRPC interceptor owns in production.
+	ctx, rpc := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/CreateSandbox")
+	defer rpc.End()
+
+	_, err := server.CreateSandbox(ctx, createRequest("request-a"))
+	require.NoError(t, err)
+
+	for name, count := range map[string]int{
+		"fastpath.create.crd_create": 1, "fastpath.create.assignment_cas": 1,
+	} {
+		matched := spans.Named(name)
+		require.Len(t, matched, count, name)
+		for _, span := range matched {
+			require.Equal(t, rpc.SpanContext().TraceID(), span.SpanContext().TraceID(), name)
+			require.Equal(t, rpc.SpanContext().SpanID(), span.Parent().SpanID(), name)
+		}
+	}
+	require.Empty(t, spans.Named("fastpath.create.candidate_selection"), "sub-millisecond candidate selection stays metrics-only")
+	require.Empty(t, spans.Named("fastpath.create.fastlet_create"), "fastlet_create is a 1:1 wrapper around fastlet.client and should not duplicate spans")
+	require.Len(t, spans.Named("fastpath.create.rollback"), 0, "a successful retry never rolls the intent back")
 }
 
 func TestFallbackCASConflictAbortsBeforeCallingSecondCandidate(t *testing.T) {

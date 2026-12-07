@@ -1,4 +1,4 @@
-// Package ocitemplate publishes and resolves fsb-vm template pairs. Only small
+// Package ocitemplate publishes and resolves fsb-vm OCI artifacts. Only small
 // metadata is fetched here; OverlayBD owns the remote layer reads.
 package ocitemplate
 
@@ -12,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
@@ -27,8 +30,16 @@ import (
 const Prefix = "oci://"
 
 type Pair struct {
-	Rootfs    string `json:"rootfs"`
-	Snapfiles string `json:"snapfiles"`
+	Rootfs    string          `json:"rootfs"`
+	Snapfiles string          `json:"snapfiles,omitempty"`
+	Metadata  *RootfsMetadata `json:"rootfsMetadata,omitempty"`
+}
+
+func (p Pair) ImageRefs() []string {
+	if p.Metadata != nil {
+		return []string{p.Rootfs}
+	}
+	return []string{p.Rootfs, p.Snapfiles}
 }
 
 // MetadataRepository is the small registry surface needed to resolve a template.
@@ -101,7 +112,15 @@ func Decode(payload []byte) (*Pair, error) {
 		return nil, err
 	}
 	if document.OCI != nil {
-		for _, value := range []string{document.OCI.Rootfs, document.OCI.Snapfiles} {
+		if document.OCI.Metadata != nil {
+			if document.OCI.Snapfiles != "" {
+				return nil, errors.New("RootfsOnly OCI metadata cannot also reference snapfiles")
+			}
+			if err := document.OCI.Metadata.validate(); err != nil {
+				return nil, err
+			}
+		}
+		for _, value := range document.OCI.ImageRefs() {
 			ref, err := registry.ParseReference(value)
 			if err != nil || !strings.HasPrefix(ref.Reference, "sha256:") {
 				return nil, fmt.Errorf("template pair must use immutable sha256 references")
@@ -116,12 +135,39 @@ func Decode(payload []byte) (*Pair, error) {
 
 // ResolveFrom resolves the platform envelope through the caller's registry/cache.
 func ResolveFrom(ctx context.Context, ref registry.Reference, repo MetadataRepository) ([]byte, error) {
-	desc, err := repo.Resolve(ctx, ref.Reference)
-	if errors.Is(err, errdef.ErrNotFound) && !strings.HasPrefix(ref.Reference, "sha256:") {
-		desc, err = repo.Resolve(ctx, ref.Reference+"_snapfiles")
+	return resolveArtifact(ctx, ref, repo, false)
+}
+
+// ResolveNamed resolves the conventional tags used by repo + template_id.
+func ResolveNamed(ctx context.Context, ref registry.Reference, repo MetadataRepository) ([]byte, error) {
+	if err := validatePairID(ref.Reference); err != nil {
+		return nil, err
 	}
+	return resolveArtifact(ctx, ref, repo, true)
+}
+
+func resolvePublication(ctx context.Context, ref registry.Reference, repo MetadataRepository, named bool) (oci.Descriptor, string, error) {
+	if !named {
+		desc, err := repo.Resolve(ctx, ref.Reference)
+		if !errors.Is(err, errdef.ErrNotFound) || strings.HasPrefix(ref.Reference, "sha256:") {
+			return desc, ref.Reference, err
+		}
+	}
+	desc, err := repo.Resolve(ctx, ref.Reference+"_snapfiles")
+	if !errors.Is(err, errdef.ErrNotFound) {
+		return desc, ref.Reference + "_snapfiles", err
+	}
+	desc, err = repo.Resolve(ctx, ref.Reference+"_rootfs")
+	return desc, ref.Reference + "_rootfs", err
+}
+
+func resolveArtifact(ctx context.Context, ref registry.Reference, repo MetadataRepository, named bool) ([]byte, error) {
+	desc, resolvedReference, err := resolvePublication(ctx, ref, repo, named)
 	if err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(ref.Reference, "sha256:") && desc.Digest.String() != ref.Reference {
+		return nil, errors.New("registry returned an unexpected OCI manifest digest")
 	}
 	if desc.MediaType != oci.MediaTypeImageManifest {
 		return nil, fmt.Errorf("unexpected template manifest media type %q", desc.MediaType)
@@ -137,11 +183,42 @@ func ResolveFrom(ctx context.Context, ref registry.Reference, repo MetadataRepos
 	if manifest.Config.MediaType != oci.MediaTypeImageConfig {
 		return nil, fmt.Errorf("unexpected template config media type %q; rebuild the template as a rootfs/snapfiles pair", manifest.Config.MediaType)
 	}
+	if version, marked := manifest.Annotations[AnnotationRootfsMetadata]; marked {
+		if version != RootfsMetadataVersion || len(manifest.Layers) == 0 {
+			return nil, fmt.Errorf("unsupported or incomplete RootfsOnly OCI manifest (metadata version %q)", version)
+		}
+		if manifest.Config.Digest.Validate() != nil || manifest.Config.Digest.Algorithm() != digest.SHA256 {
+			return nil, errors.New("RootfsOnly config requires a valid sha256 digest")
+		}
+		if manifest.Config.Size < 0 || manifest.Config.Size > MaxRootfsConfigBytes {
+			return nil, errors.New("RootfsOnly image config exceeds 8 MiB")
+		}
+		config, err := content.FetchAll(ctx, repo, manifest.Config)
+		if err != nil {
+			return nil, err
+		}
+		metadata, err := decodeRootfsConfig(config)
+		if err != nil {
+			return nil, err
+		}
+		return rootfsMetadataEnvelope(ref.Registry+"/"+ref.Repository+"@"+desc.Digest.String(), metadata)
+	}
+	if strings.HasSuffix(resolvedReference, "_rootfs") {
+		return nil, errors.New("legacy OCI artifact is missing its snapfiles manifest")
+	}
+	if named {
+		// The explicit name has always selected both tags by convention,
+		// including direct CLI publications without a pairing annotation.
+		if manifest.Annotations == nil {
+			manifest.Annotations = make(map[string]string)
+		}
+		manifest.Annotations[AnnotationTemplateID] = ref.Reference
+	}
 	return resolvePair(ctx, repo, ref, desc, manifest)
 }
 
 func fetchSmall(ctx context.Context, repo MetadataRepository, desc oci.Descriptor) ([]byte, error) {
-	if desc.Size < 0 || desc.Size > 1<<20 {
+	if desc.Size < 0 || desc.Size > MaxMetadataBytes {
 		return nil, fmt.Errorf("template metadata exceeds 1 MiB")
 	}
 	return content.FetchAll(ctx, repo, desc)
@@ -150,12 +227,44 @@ func fetchSmall(ctx context.Context, repo MetadataRepository, desc oci.Descripto
 // PublishedCheckpoint contains the exact immutable metadata that was published.
 // It can seed the existing restore cache without another registry round trip.
 type PublishedCheckpoint struct {
-	Reference string                     `json:"reference"`
-	Metadata  json.RawMessage            `json:"metadata"`
-	Manifests map[string]json.RawMessage `json:"manifests"`
+	Reference          string                     `json:"reference"`
+	Metadata           json.RawMessage            `json:"metadata"`
+	Manifests          map[string]json.RawMessage `json:"manifests"`
+	RequiredLocalBlobs []string                   `json:"requiredLocalBlobs,omitempty"`
 }
 
-// Push publishes rootfs first and the snapfiles manifest last as the publication point.
+// PreparedPublish holds the final pre-encoded OCI manifests and metadata
+// computed before remote upload starts, so PushPrepared publishes byte-identical
+// manifests with the same immutable digest.
+type PreparedPublish struct {
+	Published       *PublishedCheckpoint
+	ArtifactDigest  string
+	LocalConsumable bool
+
+	destination       string
+	ref               registry.Reference
+	options           []RepositoryOption
+	localBlobCacheDir string
+	sources           map[string]string
+	images            []preparedImage
+}
+
+type preparedImage struct {
+	role      string
+	tag       string
+	raw       []byte
+	desc      oci.Descriptor
+	manifest  oci.Manifest
+	immutable string
+}
+
+var errMountRequiresStream = errors.New("cross-repository mount requires blob streaming")
+
+func refuseMountStream() (io.ReadCloser, error) {
+	return nil, errMountRequiresStream
+}
+
+// Push publishes a RootfsOnly image or a pair with snapfiles as its publication point.
 func Push(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, options ...RepositoryOption) (string, string, error) {
 	result, err := PushForCache(ctx, dir, destination, metadata, credentials, options...)
 	if err != nil {
@@ -167,6 +276,27 @@ func Push(ctx context.Context, dir, destination string, metadata []byte, credent
 
 // PushForCache also returns the published immutable metadata for local cache population.
 func PushForCache(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, options ...RepositoryOption) (*PublishedCheckpoint, error) {
+	// Skip prepare-stage local-consumability probing and blob pre-hashing:
+	// PushForCache does not expose LocalConsumable before PushPrepared, which
+	// already verifies each staging blob once and resolves inherited layers.
+	prepared, err := preparePublish(ctx, dir, destination, metadata, credentials, "", false, options...)
+	if err != nil {
+		return nil, err
+	}
+	if err := PushPrepared(ctx, prepared, dir, credentials, options...); err != nil {
+		return nil, err
+	}
+	return prepared.Published, nil
+}
+
+// PreparePublish validates the local packed layout, encodes the final annotated
+// manifests once, verifies local blob integrity, and evaluates whether the
+// artifact can be consumed locally before remote upload completes.
+func PreparePublish(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, localBlobCacheDir string, options ...RepositoryOption) (*PreparedPublish, error) {
+	return preparePublish(ctx, dir, destination, metadata, credentials, localBlobCacheDir, true, options...)
+}
+
+func preparePublish(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, localBlobCacheDir string, evaluateLocal bool, options ...RepositoryOption) (*PreparedPublish, error) {
 	repo, ref, err := Repository(destination, credentials, options...)
 	if err != nil {
 		return nil, err
@@ -185,8 +315,8 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	if err = json.Unmarshal(raw, &index); err != nil {
 		return nil, err
 	}
-	if len(index.Images) != 2 {
-		return nil, fmt.Errorf("expected exactly two template images")
+	if len(index.Images) != 1 && len(index.Images) != 2 {
+		return nil, fmt.Errorf("expected a RootfsOnly image or a template pair")
 	}
 	// Incremental exports carry descriptors for inherited remote layers, not
 	// local copies. Keep those blobs reachable from the checkpoint repository.
@@ -201,6 +331,13 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	annotations, err := pairAnnotations(ref.Reference, metadata)
 	if err != nil {
 		return nil, err
+	}
+	if len(index.Images) == 1 {
+		root := index.Images[0]
+		if !strings.HasSuffix(root.Name, "_rootfs") || annotations[AnnotationSandboxUID] != "" {
+			return nil, errors.New("single-image OCI artifacts require an unowned RootfsOnly rootfs")
+		}
+		return prepareRootfsMetadataImage(ctx, repo, ref, destination, dir, root, sources, localBlobCacheDir, evaluateLocal, options)
 	}
 	var root, snap *localImage
 	for i := range index.Images {
@@ -223,26 +360,71 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 	if root == nil || snap == nil {
 		return nil, fmt.Errorf("template requires rootfs and snapfiles")
 	}
-	rootRaw, rootRef, err := pushLocalImage(ctx, repo, dir, ref.Reference, *root, sources, credentials, map[string]string{AnnotationTemplateID: ref.Reference})
+	rootPrepared, err := prepareLocalImage(repo, dir, ref.Reference, *root, map[string]string{AnnotationTemplateID: ref.Reference})
 	if err != nil {
 		return nil, err
 	}
-	snapRaw, immutable, err := pushLocalImage(ctx, repo, dir, ref.Reference, *snap, sources, credentials, annotations)
+	snapPrepared, err := prepareLocalImage(repo, dir, ref.Reference, *snap, annotations)
 	if err != nil {
 		return nil, err
 	}
-	snapDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, snapRaw)
-	rootDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, rootRaw)
-	var manifest oci.Manifest
-	if err := json.Unmarshal(snapRaw, &manifest); err != nil {
-		return nil, err
-	}
-	payload, err := pairMetadata(ref, snapDesc, rootDesc, manifest)
+	images := []preparedImage{rootPrepared, snapPrepared}
+	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir, evaluateLocal)
 	if err != nil {
 		return nil, err
 	}
-	return &PublishedCheckpoint{Reference: Prefix + immutable, Metadata: payload,
-		Manifests: map[string]json.RawMessage{rootRef: rootRaw, immutable: snapRaw}}, nil
+	payload, err := pairMetadata(ref, snapPrepared.desc, rootPrepared.desc, snapPrepared.manifest)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedPublish{
+		Published: &PublishedCheckpoint{
+			Reference: Prefix + snapPrepared.immutable,
+			Metadata:  payload,
+			Manifests: map[string]json.RawMessage{
+				rootPrepared.immutable: rootPrepared.raw,
+				snapPrepared.immutable: snapPrepared.raw,
+			},
+			RequiredLocalBlobs: requiredLocalBlobs,
+		},
+		ArtifactDigest:    snapPrepared.desc.Digest.Encoded(),
+		LocalConsumable:   localConsumable,
+		destination:       destination,
+		ref:               ref,
+		options:           append([]RepositoryOption(nil), options...),
+		localBlobCacheDir: localBlobCacheDir,
+		sources:           sources,
+		images:            images,
+	}, nil
+}
+
+// PushPrepared uploads the blobs and exact pre-encoded manifests produced by PreparePublish.
+func PushPrepared(ctx context.Context, prepared *PreparedPublish, dir string, credentials CredentialFunc, options ...RepositoryOption) error {
+	if prepared == nil || prepared.Published == nil || len(prepared.images) == 0 {
+		return errors.New("prepared OCI publish is empty")
+	}
+	effectiveOptions := options
+	if len(effectiveOptions) == 0 {
+		effectiveOptions = prepared.options
+	}
+	repo, ref, err := Repository(prepared.destination, credentials, effectiveOptions...)
+	if err != nil {
+		return err
+	}
+	parentSpan := oteltrace.SpanFromContext(ctx)
+	parentSpan.SetAttributes(
+		attribute.String("fast_sandbox.oci_registry", ref.Registry),
+		attribute.String("fast_sandbox.oci_repository", ref.Repository),
+		attribute.Int("fast_sandbox.oci_image_count", len(prepared.images)),
+	)
+	var stats ociPushStats
+	for _, image := range prepared.images {
+		if err := pushPreparedImage(ctx, repo, dir, image, prepared.sources, credentials, prepared.localBlobCacheDir, &stats); err != nil {
+			return err
+		}
+	}
+	stats.recordOn(parentSpan)
+	return nil
 }
 
 // ValidateDigestReference binds a checkpoint's immutable address to its durable
@@ -262,38 +444,79 @@ func ValidateDigestReference(reference, sum string) error {
 	return nil
 }
 
+const (
+	slowBlobEventDuration = 50 * time.Millisecond
+	largeBlobEventBytes   = 1 << 20
+)
+
+type ociPushStats struct {
+	inherited int
+	reused    int
+	uploaded  int
+	bytes     int64
+}
+
+func (s *ociPushStats) recordOn(span oteltrace.Span) {
+	if s == nil {
+		return
+	}
+	span.SetAttributes(
+		attribute.Int("fast_sandbox.inherited_blobs_count", s.inherited),
+		attribute.Int("fast_sandbox.reused_blobs_count", s.reused),
+		attribute.Int("fast_sandbox.uploaded_blobs_count", s.uploaded),
+		attribute.Int64("fast_sandbox.uploaded_bytes", s.bytes),
+	)
+}
+
+func recordBlobTransferEvent(ctx context.Context, role, action string, desc oci.Descriptor, elapsed time.Duration) {
+	if elapsed < slowBlobEventDuration && desc.Size < largeBlobEventBytes {
+		return
+	}
+	oteltrace.SpanFromContext(ctx).AddEvent("ocitemplate.blob_uploaded", oteltrace.WithAttributes(
+		attribute.String("fast_sandbox.oci_image_role", role),
+		attribute.String("fast_sandbox.oci_blob_action", action),
+		attribute.Int64("fast_sandbox.blob_bytes", desc.Size),
+		attribute.Int64("fast_sandbox.duration_ms", elapsed.Milliseconds()),
+	))
+}
+
 // inheritBlob avoids downloading the parent's rootfs to local checkpoint
 // staging. Already present blobs need no transfer; registry mounts avoid the
 // first cross-repository transfer when supported. ORAS streams on mount fallback.
-func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source string, credentials CredentialFunc) error {
+func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source, role string, credentials CredentialFunc) (bool, error) {
 	exists, err := destination.Blobs().Exists(ctx, desc)
 	if err != nil || exists {
-		return err
+		return false, err
 	}
 	from, parsed, err := Repository(source+"@"+desc.Digest.String(), credentials, WithPlainHTTP(destination.PlainHTTP))
 	if err != nil {
-		return err
+		return false, err
 	}
 	getContent := func() (io.ReadCloser, error) { return from.Blobs().Fetch(ctx, desc) }
 	if parsed.Registry == destination.Reference.Registry {
 		err = destination.Mount(ctx, desc, parsed.Repository, getContent)
 		if err == nil {
-			return nil
+			return false, nil
 		}
 		// A destination writer may lack source-read permission. Some registries
 		// reject the mount instead of offering an upload; stream with the two
 		// separate accounts in that case.
 		var response *errcode.ErrorResponse
 		if !errors.As(err, &response) || (response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden) {
-			return err
+			return false, err
 		}
 	}
+	started := time.Now()
 	stream, err := getContent()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer stream.Close()
-	return destination.Blobs().Push(ctx, desc, stream)
+	if err := destination.Blobs().Push(ctx, desc, stream); err != nil {
+		return false, err
+	}
+	recordBlobTransferEvent(ctx, role, "streamed", desc, time.Since(started))
+	return true, nil
 }
 
 type localImage struct {
@@ -302,26 +525,36 @@ type localImage struct {
 	Digest string `json:"manifest_digest"`
 }
 
-func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag string, image localImage, sources map[string]string, credentials CredentialFunc, annotations map[string]string) ([]byte, string, error) {
+func prepareLocalImage(repo *remote.Repository, dir, tag string, image localImage, annotations map[string]string) (preparedImage, error) {
 	if filepath.Base(image.File) != image.File {
-		return nil, "", fmt.Errorf("invalid manifest file")
+		return preparedImage{}, fmt.Errorf("invalid manifest file")
+	}
+	suffix := ""
+	role := ""
+	switch {
+	case strings.HasSuffix(image.Name, "_rootfs"):
+		suffix, role = "_rootfs", "rootfs"
+	case strings.HasSuffix(image.Name, "_snapfiles"):
+		suffix, role = "_snapfiles", "snapfiles"
+	default:
+		return preparedImage{}, fmt.Errorf("unknown pair image %q", image.Name)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "manifest", image.File))
 	if err != nil {
-		return nil, "", err
+		return preparedImage{}, err
 	}
 	if digest.FromBytes(raw).String() != image.Digest {
-		return nil, "", fmt.Errorf("manifest digest mismatch")
+		return preparedImage{}, fmt.Errorf("manifest digest mismatch")
 	}
 	var manifest oci.Manifest
 	if err = json.Unmarshal(raw, &manifest); err != nil {
-		return nil, "", err
+		return preparedImage{}, err
 	}
 	if len(annotations) != 0 {
 		if manifest.Annotations == nil {
 			manifest.Annotations = make(map[string]string)
 		}
-		for _, key := range []string{AnnotationSandboxUID, AnnotationNamespace, AnnotationCheckpointID} {
+		for _, key := range []string{AnnotationSandboxUID, AnnotationNamespace, AnnotationCheckpointID, AnnotationTemplateID, annotationRootfsID} {
 			delete(manifest.Annotations, key)
 		}
 		for key, value := range annotations {
@@ -329,70 +562,292 @@ func pushLocalImage(ctx context.Context, repo *remote.Repository, dir, tag strin
 		}
 		raw, err = json.Marshal(manifest)
 		if err != nil {
-			return nil, "", err
+			return preparedImage{}, err
 		}
-		if len(raw) > 1<<20 {
-			return nil, "", fmt.Errorf("snapfiles manifest exceeds 1 MiB metadata limit")
+		if len(raw) > MaxMetadataBytes {
+			return preparedImage{}, fmt.Errorf("OCI manifest exceeds 1 MiB metadata limit")
 		}
-	}
-	for _, desc := range append([]oci.Descriptor{manifest.Config}, manifest.Layers...) {
-		if err = pushLocalBlob(ctx, repo, dir, desc, sources, credentials); err != nil {
-			return nil, "", err
-		}
-	}
-
-	suffix := ""
-	if strings.HasSuffix(image.Name, "_rootfs") {
-		suffix = "_rootfs"
-	} else if strings.HasSuffix(image.Name, "_snapfiles") {
-		suffix = "_snapfiles"
-	} else {
-		return nil, "", fmt.Errorf("unknown pair image %q", image.Name)
 	}
 	desc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, raw)
-	if err = pushImmutableManifest(ctx, repo, tag+suffix, desc, raw); err != nil {
-		return nil, "", err
-	}
 	immutable := repo.Reference.Registry + "/" + repo.Reference.Repository + "@" + desc.Digest.String()
-	return raw, immutable, nil
+	return preparedImage{
+		role:      role,
+		tag:       tag + suffix,
+		raw:       raw,
+		desc:      desc,
+		manifest:  manifest,
+		immutable: immutable,
+	}, nil
 }
 
-func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, sources map[string]string, credentials CredentialFunc) error {
+type publishBlobDescriptor struct {
+	desc    oci.Descriptor
+	isLayer bool
+}
+
+func collectUniquePublishDescriptors(images []preparedImage) ([]publishBlobDescriptor, error) {
+	seen := make(map[digest.Digest]int)
+	var descriptors []publishBlobDescriptor
+	record := func(desc oci.Descriptor, isLayer bool) error {
+		if desc.Digest.Algorithm() != digest.SHA256 {
+			return fmt.Errorf("unsupported blob digest")
+		}
+		if err := desc.Digest.Validate(); err != nil {
+			return err
+		}
+		if desc.Size < 0 {
+			return fmt.Errorf("invalid negative blob size for %s", desc.Digest)
+		}
+		if idx, ok := seen[desc.Digest]; ok {
+			if descriptors[idx].desc.Size != desc.Size {
+				return fmt.Errorf("conflicting blob size for %s: %d vs %d", desc.Digest, descriptors[idx].desc.Size, desc.Size)
+			}
+			if isLayer {
+				descriptors[idx].isLayer = true
+			}
+			return nil
+		}
+		seen[desc.Digest] = len(descriptors)
+		descriptors = append(descriptors, publishBlobDescriptor{desc: desc, isLayer: isLayer})
+		return nil
+	}
+	for _, image := range images {
+		if err := record(image.manifest.Config, false); err != nil {
+			return nil, err
+		}
+		for _, layer := range image.manifest.Layers {
+			if err := record(layer, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return descriptors, nil
+}
+
+func preparePublishBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, localBlobCacheDir string, evaluateLocal bool) (bool, []string, error) {
+	descriptors, err := collectUniquePublishDescriptors(images)
+	if err != nil {
+		return false, nil, err
+	}
+	if !evaluateLocal {
+		return false, nil, nil
+	}
+	localConsumable := true
+	var requiredLocalBlobs []string
+	for _, item := range descriptors {
+		blobPath := filepath.Join(dir, "blobs/sha256", item.desc.Digest.Encoded())
+		err := verifyLocalBlobFile(blobPath, item.desc)
+		if err == nil {
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return false, nil, err
+		}
+		source := sources[item.desc.Digest.String()]
+		if source == "" {
+			return false, nil, err
+		}
+		if !localConsumable {
+			continue
+		}
+		// Only layer descriptors are tracked and pinned in cache-checkpoint;
+		// a non-layer (config) missing from staging cannot rely on localBlobCacheDir.
+		consumable, requiresLocal := ensureInheritedBlobLocallyConsumable(ctx, repo, item.desc, source, localBlobCacheDir, item.isLayer)
+		if !consumable {
+			localConsumable = false
+			requiredLocalBlobs = nil
+			continue
+		}
+		if requiresLocal {
+			requiredLocalBlobs = append(requiredLocalBlobs, item.desc.Digest.String())
+		}
+	}
+	return localConsumable, requiredLocalBlobs, nil
+}
+
+// ensureInheritedBlobLocallyConsumable verifies whether an inherited blob is
+// reachable in the destination repository (via Exists or same-registry
+// metadata-only Mount) or present in localBlobCacheDir. It never assumes a
+// same-repository parent blob exists remotely because a chained snapshot can
+// descend from an earlier Publishing parent whose upload failed or is still in
+// flight; such cache-only parents return requiresLocal=true so cache-checkpoint
+// fails closed if they vanish before pinning.
+func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repository, desc oci.Descriptor, source, localBlobCacheDir string, allowLocalCache bool) (consumable bool, requiresLocal bool) {
+	parsed, err := registry.ParseReference(strings.TrimPrefix(source, Prefix) + "@" + desc.Digest.String())
+	if err != nil {
+		return false, false
+	}
+	exists, err := repo.Blobs().Exists(ctx, desc)
+	if err == nil && exists {
+		return true, false
+	}
+	if err == nil && parsed.Registry == repo.Reference.Registry && parsed.Repository != repo.Reference.Repository {
+		if mountErr := repo.Mount(ctx, desc, parsed.Repository, refuseMountStream); mountErr == nil {
+			return true, false
+		}
+	}
+	if allowLocalCache && hasValidLocalBlob(localBlobCacheDir, desc) {
+		return true, true
+	}
+	return false, false
+}
+
+func verifyLocalBlobFile(path string, desc oci.Descriptor) error {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !linfo.Mode().IsRegular() || linfo.Size() != desc.Size {
+		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(linfo, info) || !info.Mode().IsRegular() || info.Size() != desc.Size {
+		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+	}
+	verifier := desc.Digest.Verifier()
+	n, err := io.Copy(verifier, file)
+	if err != nil || n != desc.Size || !verifier.Verified() {
+		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+	}
+	return nil
+}
+
+func hasValidLocalBlob(localBlobCacheDir string, desc oci.Descriptor) bool {
+	if localBlobCacheDir == "" {
+		return false
+	}
+	return verifyLocalBlobFile(filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded()), desc) == nil
+}
+
+func pushPreparedImage(ctx context.Context, repo *remote.Repository, dir string, image preparedImage, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string, stats *ociPushStats) error {
+	for _, desc := range append([]oci.Descriptor{image.manifest.Config}, image.manifest.Layers...) {
+		outcome, pushErr := pushLocalBlob(ctx, repo, dir, desc, image.role, sources, credentials, localBlobCacheDir)
+		if pushErr != nil {
+			return pushErr
+		}
+		if stats != nil {
+			switch outcome {
+			case blobPushInherited:
+				stats.inherited++
+			case blobPushReused:
+				stats.reused++
+			case blobPushUploaded:
+				stats.uploaded++
+				stats.bytes += desc.Size
+			}
+		}
+	}
+	return pushImmutableManifest(ctx, repo, image.tag, image.desc, image.raw)
+}
+
+type blobPushOutcome uint8
+
+const (
+	blobPushInherited blobPushOutcome = iota + 1
+	blobPushReused
+	blobPushUploaded
+)
+
+func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, role string, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string) (blobPushOutcome, error) {
 	if desc.Digest.Algorithm() != digest.SHA256 {
-		return fmt.Errorf("unsupported blob digest")
+		return 0, fmt.Errorf("unsupported blob digest")
 	}
 	if err := desc.Digest.Validate(); err != nil {
-		return err
+		return 0, err
 	}
 	file, e := os.Open(filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded()))
 	if os.IsNotExist(e) && sources[desc.Digest.String()] != "" {
-		if e = inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], credentials); e != nil {
-			return e
+		if localBlobCacheDir != "" {
+			exists, existsErr := repo.Blobs().Exists(ctx, desc)
+			if existsErr != nil {
+				return 0, existsErr
+			}
+			if exists {
+				return blobPushInherited, nil
+			}
+			pushed, localErr := pushBlobFromLocalCache(ctx, repo, localBlobCacheDir, desc, role)
+			if localErr != nil {
+				return 0, localErr
+			}
+			if pushed {
+				return blobPushUploaded, nil
+			}
 		}
-		return nil
+		streamed, inheritErr := inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], role, credentials)
+		if inheritErr != nil {
+			return 0, inheritErr
+		}
+		if streamed {
+			return blobPushUploaded, nil
+		}
+		return blobPushInherited, nil
 	}
 	if e != nil {
-		return e
+		return 0, e
 	}
+	defer file.Close()
 	verifier := desc.Digest.Verifier()
 	n, e := io.Copy(verifier, file)
 	if e != nil || n != desc.Size || !verifier.Verified() {
-		file.Close()
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return 0, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
-	_, e = file.Seek(0, 0)
-	if e == nil {
-		var exists bool
-		exists, e = repo.Blobs().Exists(ctx, desc)
-		if e == nil && !exists {
-			e = repo.Blobs().Push(ctx, desc, file)
-		}
+	if _, e = file.Seek(0, 0); e != nil {
+		return 0, e
 	}
-	file.Close()
+	exists, e := repo.Blobs().Exists(ctx, desc)
 	if e != nil {
-		return e
+		return 0, e
 	}
-	return nil
+	if exists {
+		return blobPushReused, nil
+	}
+	started := time.Now()
+	if e = repo.Blobs().Push(ctx, desc, file); e != nil {
+		return 0, e
+	}
+	recordBlobTransferEvent(ctx, role, "pushed", desc, time.Since(started))
+	return blobPushUploaded, nil
+}
+
+// pushBlobFromLocalCache repairs chain-snapshot parent layers that were
+// consumed during an earlier Publishing window whose upload later failed.
+func pushBlobFromLocalCache(ctx context.Context, repo *remote.Repository, localBlobCacheDir string, desc oci.Descriptor, role string) (bool, error) {
+	path := filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded())
+	linfo, err := os.Lstat(path)
+	if err != nil || !linfo.Mode().IsRegular() || linfo.Size() != desc.Size {
+		return false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false, nil
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !os.SameFile(linfo, info) || !info.Mode().IsRegular() || info.Size() != desc.Size {
+		return false, nil
+	}
+	verifier := desc.Digest.Verifier()
+	n, err := io.Copy(verifier, file)
+	if err != nil || n != desc.Size || !verifier.Verified() {
+		return false, nil
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return false, nil
+	}
+	started := time.Now()
+	if err := repo.Blobs().Push(ctx, desc, file); err != nil {
+		return false, err
+	}
+	recordBlobTransferEvent(ctx, role, "pushed", desc, time.Since(started))
+	return true, nil
 }
 
 // BasicCredential keeps OCI metadata and native OverlayBD reads on the same

@@ -12,6 +12,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/observability/observabilitytest"
 )
 
 func TestImmediatePauseAdvancesUnprojectedRuntime(t *testing.T) {
@@ -219,4 +220,28 @@ func TestPauseReleaseRecoversAfterAssignmentCleanupWriteFailure(t *testing.T) {
 			require.Equal(t, checkpoint.ManifestRef, f.lastCreateRequest.Sandbox.Restore.ManifestRef)
 		})
 	}
+}
+
+func TestSandboxReconcileSuppressesTracing(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	r, _, f, sb := newControllerHarness(t)
+	current := seedReadyControllerAssignment(t, r, sb, apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1})
+	f.runtimes[string(current.UID)] = "running"
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, r.Update(context.Background(), current))
+
+	for range 4 {
+		_, err := r.Reconcile(context.Background(), requestFor(sb.Name))
+		require.NoError(t, err)
+		if getControllerSandbox(t, r, sb.Name).Status.Runtime.State == apiv1alpha2.RuntimePaused {
+			break
+		}
+	}
+	require.Equal(t, apiv1alpha2.RuntimePaused, getControllerSandbox(t, r, sb.Name).Status.Runtime.State)
+
+	current = getControllerSandbox(t, r, sb.Name)
+	require.NoError(t, r.Delete(context.Background(), current))
+	_, err := r.Reconcile(context.Background(), requestFor(sb.Name))
+	require.NoError(t, err)
+	require.Empty(t, spans.Ended(), "background Sandbox reconciles must not emit spans")
 }

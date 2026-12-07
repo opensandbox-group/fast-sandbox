@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,16 +16,18 @@ import (
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackerconfig"
 	"fast-sandbox/internal/firecrackervmm"
+	"fast-sandbox/internal/ocitemplate"
 )
 
 // createOptions holds the create-command flags (ADR-007/009/010). The machine
 // sizing is fixed by the snapshot, so create takes no vCPU/memory flags.
 type createOptions struct {
-	prepareOnly  bool
-	templateFile string
-	kernel       string
-	network      string
-	force        bool
+	prepareOnly       bool
+	localManifestOnly bool
+	templateFile      string
+	kernel            string
+	network           string
+	force             bool
 }
 
 func newCreateCommand() *cobra.Command {
@@ -38,6 +41,7 @@ func newCreateCommand() *cobra.Command {
 	}
 	flags := command.Flags()
 	flags.BoolVar(&options.prepareOnly, "prepare-only", false, "attach template disks for an external Firecracker lifecycle owner")
+	flags.BoolVar(&options.localManifestOnly, "local-manifest-only", false, "resolve OCI manifests from local cache only without querying the registry")
 	flags.StringVarP(&options.templateFile, "file", "f", "", "path to template.json (required)")
 	flags.StringVar(&options.kernel, "kernel", "", "override the resolved vmlinux path")
 	flags.StringVar(&options.network, "network", networkNone, "network provider (only 'none' is supported)")
@@ -113,7 +117,11 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	}
 	tPing := time.Since(tStart)
 	t0 := time.Now()
-	if err := resolveTemplate(ctx, &template, dockerAuth); err != nil {
+	resolveTpl := resolveTemplate
+	if options.localManifestOnly {
+		resolveTpl = resolveTemplateLocalOnly
+	}
+	if err := resolveTpl(ctx, &template, dockerAuth); err != nil {
 		return err
 	}
 	tResolveTpl := time.Since(t0)
@@ -139,6 +147,10 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 		APISocket:        layout.apiSocket,
 		SerialLog:        layout.serialLog,
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+	}
+	if template.RootfsMetadata != nil {
+		state.RootfsMetadataSHA256 = artifacts.SHA256Of(template.RootfsMetadata.Manifest)
+		state.TemplateMetadata = nil
 	}
 	// The creating record is the first durable write: from here on a crash
 	// leaves state.json behind, and delete reclaims whatever was allocated.
@@ -169,7 +181,11 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	// Step 3: hand the credential to overlaybd's global cred.json before any
 	// device add, or overlaybd's on-demand pulls fail with 401.
 	t0 = time.Now()
-	handoff, err := overlaybdCredentials(dockerAuth, state.RootfsRef, state.SnapfilesRef)
+	imageRefs := []string{state.RootfsRef}
+	if state.SnapfilesRef != "" {
+		imageRefs = append(imageRefs, state.SnapfilesRef)
+	}
+	handoff, err := overlaybdCredentials(dockerAuth, imageRefs...)
 	if err != nil {
 		return err
 	}
@@ -178,28 +194,27 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	}
 	tCred := time.Since(t0)
 
-	// Step 2: resolve both manifests into ordered lower-layer lists.
+	// Resolve rootfs lowers before preparing the VM metadata files.
 	t0 = time.Now()
-	rootfsImage, err := resolveImage(ctx, state.RootfsRef, dockerAuth)
+	resolveImg := resolveImage
+	if options.localManifestOnly {
+		resolveImg = resolveImageLocalOnly
+	}
+	rootfsImage, err := resolveImg(ctx, state.RootfsRef, dockerAuth)
 	if err != nil {
 		return err
 	}
 	// The base boundary rides with the rootfs manifest; record it before the
 	// next persist so checkpoint capture finds it in state.json.
 	state.RootfsBaseLayers = rootfsImage.BaseLayers
-	snapfilesImage, err := resolveImage(ctx, state.SnapfilesRef, dockerAuth)
-	if err != nil {
-		return err
-	}
 	tResolveImg := time.Since(t0)
 
-	// Step 4/5: the snapfiles device is attached and mounted first (a minor
-	// reordering of the ADR's illustrative sequence) because manifest.json —
-	// which lives on it — supplies the disk size that sets the rootfs hybrid
-	// upper's virtual size. Attaching snapfiles read-only carries no such
-	// dependency, so it is the safe first step.
 	t0 = time.Now()
-	if err := acquireSharedSnapfiles(ctx, ublkd, layout.home, state, snapfilesImage, dockerAuth); err != nil {
+	if options.localManifestOnly {
+		if err := prepareTemplateMetadataLocalOnly(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth); err != nil {
+			return err
+		}
+	} else if err := prepareTemplateMetadata(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth); err != nil {
 		return err
 	}
 	tSnapfiles := time.Since(t0)
@@ -310,6 +325,64 @@ func claimSandbox(layout sandboxLayout, sandboxID string) error {
 	return nil
 }
 
+func diffMemorySnapshotEnabled() bool {
+	return artifacts.DiffMemorySnapshotEnabled(func(msg string) { fmt.Fprintln(os.Stderr, "warning:", msg) })
+}
+
+func isCheckpointMetadata(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var envelope struct {
+		Checkpoint *artifacts.CheckpointOwner `json:"checkpoint"`
+	}
+	return json.Unmarshal(raw, &envelope) == nil && envelope.Checkpoint != nil
+}
+
+func resolveSnapfilesBaseLayers(image resolvedImage, metadata json.RawMessage) int {
+	if image.BaseLayers > 0 {
+		return image.BaseLayers
+	}
+	// Pre-existing Golden Templates carry a single unannotated snapfiles layer
+	// whose blocks are shared across sandboxes; legacy single-layer checkpoints
+	// carry checkpoint ownership and have no shared template base.
+	if !isCheckpointMetadata(metadata) {
+		return len(image.Lowers)
+	}
+	return 0
+}
+
+func prepareTemplateMetadata(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig) error {
+	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, resolveImage)
+}
+
+func prepareTemplateMetadataLocalOnly(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig) error {
+	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, resolveImageLocalOnly)
+}
+
+func prepareTemplateMetadataWithResolver(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig, resolve func(context.Context, string, dockerConfig) (resolvedImage, error)) error {
+	if metadata == nil {
+		image, err := resolve(ctx, state.SnapfilesRef, auth)
+		if err != nil {
+			return err
+		}
+		state.SnapfilesBaseLayers = resolveSnapfilesBaseLayers(image, state.TemplateMetadata)
+		return acquireSharedSnapfiles(ctx, ublkd, home, state, image, auth)
+	}
+	if err := os.Mkdir(state.MountPoint, 0o750); err != nil {
+		return err
+	}
+	if err := writeFileAtomicNoSync(filepath.Join(state.MountPoint, inDiskManifest), metadata.Manifest, 0o600); err != nil {
+		return err
+	}
+	for name, raw := range metadata.StateFiles {
+		if err := writeFileAtomicNoSync(filepath.Join(state.MountPoint, name), raw, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // addSandboxDevice attaches config through ublkd add, used for the shared
 // read-only snapfiles that the pool does not serve.
 func addSandboxDevice(ctx context.Context, ublkd *ublkdClient, config string, record **deviceRecord, persist func() error) (string, error) {
@@ -360,7 +433,8 @@ func resumeVM(ctx context.Context, layout sandboxLayout, metadata artifacts.VMMa
 			BackendType: "File",
 			BackendPath: filepath.Join(layout.mountPoint, inDiskMemfile),
 		},
-		ResumeVM: false,
+		TrackDirtyPages: diffMemorySnapshotEnabled(),
+		ResumeVM:        false,
 	}); err != nil {
 		return fmt.Errorf("load snapshot: %w", err)
 	}
@@ -394,7 +468,7 @@ func printSandbox(state *sandboxState) {
 	fmt.Printf("  rootfs device   : %s (dev_id %d)\n", state.Rootfs.DevPath, state.Rootfs.DevID)
 	if state.SharedSnapfiles != "" {
 		fmt.Printf("  snapfiles shared: %s\n", state.MountPoint)
-	} else {
+	} else if state.Snapfiles != nil {
 		fmt.Printf("  snapfiles device: %s (dev_id %d)\n", state.Snapfiles.DevPath, state.Snapfiles.DevID)
 	}
 	fmt.Printf("  vcpu / memory   : %d / %d MiB\n", state.VCPU, state.MemoryMB)

@@ -17,29 +17,44 @@ import (
 	"fast-sandbox/internal/artifacts"
 )
 
-// guestMITMCertPath is the execd bootstrap contract path the certificate
-// must land at for the runtime trust flow to fire.
-const guestMITMCertPath = "/opt/opensandbox/mitmproxy-ca-cert.pem"
+const (
+	guestMITMCertPath  = "/opt/opensandbox/mitmproxy-ca-cert.pem"
+	guestMITMTrustGate = "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"
+	// Baked VM CAs are static, so skip bootstrap's 15s sidecar wait and 30s watcher loop.
+	guestMITMStabilizeWindow = "MITM_CA_STABILIZE_WINDOW"
+	guestMITMWatchInterval   = "MITM_CA_WATCH_INTERVAL"
+)
 
-// guestMITMTrustGate enables the bootstrap's MITM trust installation
-// (system store, merged bundle, NSS, JDK keystores, client env vars).
-const guestMITMTrustGate = "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"
-
-// guestMITMStabilizeWindow overrides execd bootstrap's default 15s CA
-// stabilization wait. Firecracker VMs bake the CA statically into the rootfs
-// rather than sharing a dynamic sidecar volume, so waiting for an egress
-// purge/re-export would stall every template build and RootfsOnly cold boot.
-const guestMITMStabilizeWindow = "MITM_CA_STABILIZE_WINDOW"
-
-// mitmCALineage is one baked certificate's public-key identity for the
-// manifest lineage (lineage.egressMitmCA.certificates[]) — fingerprints
-// only, never key or Secret material.
 type mitmCALineage = artifacts.CertificateFingerprint
 
-// injectEgressMITMCertificate bakes the mounted MITM CA certificates into
-// the guest rootfs at the bootstrap contract path and returns their lineage
-// fingerprints. The trust installation itself stays owned by the execd
-// bootstrap script, which runs at this build's snapshot boot.
+func renderMITMCAReadinessGate(spec apiv1alpha2.SandboxTemplateSpec) string {
+	if spec.EgressMITMCertificate == nil {
+		return ""
+	}
+	// Penultimate base64 line sits inside the signature, avoiding ASN.1 header collisions.
+	return `mitm_ca_line="$(grep -v '^-----' ` + guestMITMCertPath + ` 2>/dev/null | tail -n 2 | head -n 1 || true)"
+if [ -z "$mitm_ca_line" ]; then
+  echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
+  exit 1
+fi
+if command -v update-ca-certificates >/dev/null 2>&1; then
+  if [ ! -s /usr/local/share/ca-certificates/opensandbox-mitmproxy-ca.crt ] || ! grep -Fq "$mitm_ca_line" /etc/ssl/certs/ca-certificates.crt 2>/dev/null; then
+    echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
+    exit 1
+  fi
+  echo "mitm CA verified in system trust store (update-ca-certificates)"
+elif command -v update-ca-trust >/dev/null 2>&1; then
+  if [ ! -s /etc/pki/ca-trust/source/anchors/opensandbox-mitmproxy-ca.pem ] || ! grep -Fq "$mitm_ca_line" /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem 2>/dev/null; then
+    echo "SANDBOX_STARTUP_FAILED mitm_ca_not_installed"
+    exit 1
+  fi
+  echo "mitm CA verified in system trust store (update-ca-trust)"
+else
+  echo "mitm CA trust-store check skipped (no update-ca-certificates or update-ca-trust)"
+fi
+`
+}
+
 func injectEgressMITMCertificate(spec apiv1alpha2.SandboxTemplateSpec, mountPoint string) ([]mitmCALineage, error) {
 	if spec.Execd == "" {
 		return nil, errors.New("spec.egressMitmCertificate requires spec.execd: the guest trust installation lives in the execd bootstrap")
@@ -56,24 +71,22 @@ func injectEgressMITMCertificate(spec apiv1alpha2.SandboxTemplateSpec, mountPoin
 	if err != nil {
 		return nil, err
 	}
-	// Bake the re-encoded certificates, never the entry verbatim: the
-	// published bytes are then exactly what the lineage fingerprints cover.
+	// Re-encode so baked bytes match the fingerprinted certificates exactly.
 	baked := encodeCertificates(certificates)
-	target := filepath.Join(mountPoint, strings.TrimPrefix(guestMITMCertPath, "/"))
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	root, err := os.OpenRoot(mountPoint)
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(target, baked, 0o644); err != nil { //nolint:gosec // guest CA certificate, world-readable by design
+	defer root.Close()
+	if err := ensureTrustedDirs(root, "opt/opensandbox", true); err != nil {
+		return nil, err
+	}
+	if err := writeTrustedExecdFile(root, strings.TrimPrefix(guestMITMCertPath, "/"), baked, 0o644); err != nil {
 		return nil, err
 	}
 	return certificateLineage(certificates)
 }
 
-// parseCACertificates is the second gate after the controller's key-only
-// projection: the entry must consist solely of PEM CERTIFICATE blocks (plus
-// whitespace) and hold at least one valid X.509 certificate — private-key
-// blocks, other PEM blocks, and trailing non-PEM data are rejected outright.
-// CA constraints (BasicConstraints CA:TRUE) are not verified.
 func parseCACertificates(payload []byte) ([]*x509.Certificate, error) {
 	if len(bytes.TrimSpace(payload)) == 0 {
 		return nil, errors.New("mounted mitm certificate entry is empty")
@@ -107,7 +120,6 @@ func parseCACertificates(payload []byte) ([]*x509.Certificate, error) {
 	return certificates, nil
 }
 
-// encodeCertificates re-encodes the parsed certificates as canonical PEM.
 func encodeCertificates(certificates []*x509.Certificate) []byte {
 	var baked []byte
 	for _, certificate := range certificates {
@@ -116,8 +128,6 @@ func encodeCertificates(certificates []*x509.Certificate) []byte {
 	return baked
 }
 
-// certificateLineage fingerprints the parsed certificates for the manifest
-// lineage.
 func certificateLineage(certificates []*x509.Certificate) ([]mitmCALineage, error) {
 	lineage := make([]mitmCALineage, 0, len(certificates))
 	for _, certificate := range certificates {

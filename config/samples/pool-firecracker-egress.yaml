@@ -58,6 +58,13 @@ spec:
         env:
         - name: OPENSANDBOX_EGRESS_PROFILE
           value: "fast-sandbox"
+        # This Pool runs network policy only, without transparent MITM, so it
+        # opts out of the egress image's credential-bound default
+        # (opensandbox-group/OpenSandbox#3109): that default requires
+        # transparent MITM and fails startup validation when the mode is
+        # left unset.
+        - name: OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE
+          value: "all"
         # dns+nft: DNS-based domain policy plus the per-subject nft rules
         # (table opensandbox-fast-sandbox, subj_ chains). dns-only would neither
         # block IP-direct traffic nor create the subj_ chains the

@@ -103,14 +103,30 @@ type Orchestrator struct {
 // Pool against the watched Fastlet profile. Fastlet remains authoritative for
 // the concrete CPU/memory/PID values it injects into the runtime request.
 type RuntimeParameters struct {
-	RuntimeName         apiv1alpha2.RuntimeName
-	RuntimeProfileHash  string
-	ResourceProfileHash string
-	InfraRevision       string
-	FastletRevision     string
-	ResourceMode        apiv1alpha2.SandboxResourceMode
-	ResourceDemand      placement.ResourceDemand
-	ResolvedResources   *fastletapi.ResolvedSandboxResources
+	PoolUID               string
+	RuntimeName           apiv1alpha2.RuntimeName
+	RuntimeProfileHash    string
+	ResourceProfileHash   string
+	InfraRevision         string
+	FastletRevision       string
+	ResourceMode          apiv1alpha2.SandboxResourceMode
+	ResourceDemand        placement.ResourceDemand
+	ResolvedResources     *fastletapi.ResolvedSandboxResources
+	SensitiveActionInputs map[string]string
+}
+
+// UseCompatibleFastlets scopes mixed placement to the owning Pool. The
+// assignment retains the actual runtime and Infra profiles of its candidate.
+func (o *Orchestrator) UseCompatibleFastlets(parameters *RuntimeParameters, pool *apiv1alpha2.SandboxPool) {
+	if pool.UID == "" || o.EffectivePlacementMode(parameters.ResourceMode) != apiv1alpha2.SandboxResourceModeResourceAware {
+		return
+	}
+	parameters.PoolUID = string(pool.UID)
+	parameters.RuntimeName = pool.Spec.Runtime
+	parameters.ResourceProfileHash = pool.Spec.SandboxResources.Hash()
+	parameters.RuntimeProfileHash = ""
+	parameters.InfraRevision = ""
+	parameters.FastletRevision = ""
 }
 
 func (o *Orchestrator) ResolveRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (RuntimeParameters, error) {
@@ -159,6 +175,7 @@ func (o *Orchestrator) ResolveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 		FastletRevision:     pool.Status.FastletRevision,
 		ResourceMode:        pool.Spec.SandboxResources.ResourceMode(),
 	}
+	o.UseCompatibleFastlets(&parameters, &pool)
 	resolved, demand, err := ResolveSandboxResources(&pool, sandbox)
 	if err != nil {
 		return RuntimeParameters{}, fmt.Errorf("resolve Sandbox resources: %w", err)
@@ -213,7 +230,7 @@ func (o *Orchestrator) Candidates(ctx context.Context, sandbox *apiv1alpha2.Sand
 		return nil, RuntimeParameters{}, err
 	}
 	candidates := o.topK(placement.CandidateRequest{
-		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef,
+		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef, PoolUID: parameters.PoolUID,
 		RuntimeName: parameters.RuntimeName, RuntimeProfileHash: parameters.RuntimeProfileHash,
 		ResourceProfileHash: parameters.ResourceProfileHash, InfraRevision: parameters.InfraRevision,
 		FastletRevision: parameters.FastletRevision,
@@ -239,7 +256,7 @@ func (o *Orchestrator) FastPathCandidatesMatching(sandbox *apiv1alpha2.Sandbox, 
 		return nil, errors.New("Sandbox is required")
 	}
 	candidates := o.topK(placement.CandidateRequest{
-		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef,
+		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef, PoolUID: parameters.PoolUID,
 		Image: sandbox.Spec.Image, StableKey: stableKey, RequiredCapability: requiredCreateCapability(sandbox),
 		RuntimeName: parameters.RuntimeName, RuntimeProfileHash: parameters.RuntimeProfileHash,
 		ResourceProfileHash: parameters.ResourceProfileHash, InfraRevision: parameters.InfraRevision,
@@ -533,6 +550,7 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 	if err != nil {
 		return nil, err
 	}
+	attachSensitiveActionInputs(bindings, parameters.SensitiveActionInputs)
 	spec := fastletapi.SandboxDesiredSpec{
 		Image:              sandbox.Spec.Image,
 		RuntimeProfileHash: envelope.RuntimeProfileHash, ResourceProfileHash: envelope.ResourceProfileHash,
@@ -577,6 +595,10 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 		if !errors.As(createErr, &failure) {
 			createErr = fmt.Errorf("%w: %w", ErrUnknownFastletOutcome, createErr)
 		}
+	}
+	if IsTerminalSandboxActionFailure(createErr) {
+		o.recordAdmissionSnapshot(fastlet, response)
+		return response, createErr
 	}
 	o.recordFeedback(fastlet, response, createErr)
 	return response, createErr
@@ -954,6 +976,14 @@ func envMap(values []corev1.EnvVar) map[string]string {
 	return result
 }
 
+// IsTerminalSandboxActionFailure reports a per-Sandbox terminal Action failure
+// (such as an exec Action Handler triggering FailSandbox). It must not penalize
+// the Fastlet candidate or trigger candidate retries.
+func IsTerminalSandboxActionFailure(err error) bool {
+	var failure *fastletapi.FastletError
+	return errors.As(err, &failure) && failure.Code == fastletapi.ErrorActionFailed
+}
+
 func IsCandidateRejection(err error) bool {
 	var failure *fastletapi.FastletError
 	if !errors.As(err, &failure) || fastletapi.CreateDispositionFromError(err) != fastletapi.CreateDispositionRejectedBeforeSideEffects {
@@ -1010,6 +1040,17 @@ func setReadyCondition(status *apiv1alpha2.SandboxStatus, generation int64, read
 		Type: ConditionReady, Status: conditionStatus, Reason: reason, Message: message,
 		ObservedGeneration: generation, LastTransitionTime: metav1.Now(),
 	})
+}
+
+func attachSensitiveActionInputs(bindings []fastletapi.ActionBindingInput, sensitive map[string]string) {
+	if len(sensitive) == 0 {
+		return
+	}
+	for index := range bindings {
+		if secret, ok := sensitive[bindings[index].Handler]; ok {
+			bindings[index].SensitiveInput = secret
+		}
+	}
 }
 
 func compileActionBindings(bindings []apiv1alpha2.ActionBinding) ([]fastletapi.ActionBindingInput, error) {

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,6 +15,8 @@ import (
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -192,4 +195,26 @@ func TestInvokeHandlerActionSurfacesFastletFailures(t *testing.T) {
 			require.Contains(t, status.Convert(err).Message(), "invalid handler status")
 		}
 	})
+}
+
+func TestInvokeHandlerActionRecordsRelaySpan(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	server, _, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(t.Context(), createRequest("relay-trace"))
+	require.NoError(t, err)
+	fastlet.invokeResponse = &fastletapi.InvokeHandlerResponse{Status: http.StatusCreated, Body: []byte(`{"ok":true}`)}
+
+	ctx, rpc := observability.Start(t.Context(), "grpc.server /fastpath.v2.FastPathService/InvokeHandlerAction")
+	resp, err := server.InvokeHandlerAction(ctx, relayRequest("relay-trace", "egress", []byte(`{"revision":1}`)))
+	rpc.End()
+	require.NoError(t, err)
+	require.Equal(t, uint32(http.StatusCreated), resp.GetResult().GetStatus())
+
+	rpcSpans := spans.Named("grpc.server /fastpath.v2.FastPathService/InvokeHandlerAction")
+	require.Len(t, rpcSpans, 1)
+	handlerName, ok := observabilitytest.Attribute(rpcSpans[0], "fast_sandbox.action_handler")
+	require.True(t, ok)
+	require.Equal(t, "egress", handlerName)
+	require.Contains(t, rpcSpans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusCreated))
+	require.Empty(t, spans.Named("fastpath.handler_relay.fastlet_invoke"), "handler relay wrapper should not duplicate the RPC span")
 }

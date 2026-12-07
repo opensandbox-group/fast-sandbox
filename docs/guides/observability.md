@@ -41,8 +41,11 @@ Synchronous chains include:
 
 ```text
 fastctl / Go SDK / Python SDK
-  -> Fast-Path gRPC
+  -> Fast-Path gRPC (CreateSandbox / PauseSandbox / CreateSandboxSnapshot)
   -> Fastlet control API
+  -> Firecracker VMM API (per-call CLIENT spans)
+  -> runtime-agent UDS API -> S3 PUT (native artifact publish)
+  -> OCI Registry push (OCI blob/manifest CLIENT spans)
 
 Infra SDK
   -> Sandbox Proxy
@@ -50,7 +53,93 @@ Infra SDK
   -> Infra Component
 ```
 
-Kubernetes watches trigger asynchronous reconciliation. A Reconcile creates a new root span rather than pretending to be a synchronous child of the Create RPC. Lifecycle identity fields correlate the traces.
+Fastlet work that outlives the request which started it keeps that request's trace context while dropping its cancellation, so the backend shows one trace per request rather than a detached root span per worker:
+
+- the snapshot dump and publish worker of a `CreateSandboxSnapshot` continues the request that admitted it, whether the Fast-Path or a Controller reconcile triggered it (the Controller side through the trace persisted on the intent, see below). A pause checkpoint is different: it is always triggered by the `Sandbox` controller's pause reconcile, which persists no trace and runs under `WithoutTracing`, so that worker is not traced;
+- the asynchronous deletion worker continues the `DeleteSandbox` request that retired the Sandbox;
+- the image boot worker continues the Create request that parked a cold Sandbox, so an asynchronous boot is the tail of that Create;
+- the runtime probe of an Inspect continues the Inspect request;
+- data-plane convergence (Infra Component initialization and route publication) continues a Create request only while that request is still open, which a `READY` Create waits for. Once the request has returned, after a cold boot hands off to it, or once readiness was observed, further retries and the steady-state health probes record root spans, so a Component that never becomes ready cannot grow one trace without bound.
+
+The periodic Fastlet heartbeat is not traced on either side, and the per-Sandbox recovery probes it triggers record nothing either: it is fleet-wide traffic that would drown the low-volume lifecycle spans next to it.
+
+Kubernetes watches trigger asynchronous reconciliation. Reconciles run under `WithoutTracing`: they record no spans and propagate an unsampled `traceparent` rather than pretending to be synchronous children of the RPC that wrote the intent, and Lifecycle identity fields correlate their logs. The `SandboxSnapshot` trigger is the one exception, because it is not background work: it races the Fast-Path trigger for the same intent, and the Fastlet spawns the snapshot worker for whoever arrives first. The Fast-Path therefore persists the request's `traceparent` and `tracestate` in the `sandbox.fast.io/traceparent` and `sandbox.fast.io/tracestate` annotations when it creates the intent, and only when that trace is sampled, and a Controller trigger continues that trace, vendor state included, instead of running the worker under an unsampled context that would never be exported. Observe and cleanup reconciles stay untraced, an intent without a sampled annotation is triggered untraced, and an idempotent replay never rewrites the annotation.
+
+## Propagating traces from callers
+
+External services and SDKs calling Fast-Path gRPC (`CreateSandbox`, `PauseSandbox`, `ResumeSandbox`, `CreateSandboxSnapshot`, and other `FastPathService` RPCs) attach their trace context using **W3C Trace Context** in gRPC request metadata.
+
+### Wire contract
+
+| Key (lowercase in gRPC metadata) | Required | Format / notes |
+|---|---|---|
+| `traceparent` | Yes | `00-<32-hex-trace-id>-<16-hex-parent-span-id>-<2-hex-flags>` (for example, `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`) |
+| `tracestate` | Optional | W3C vendor key-value pairs forwarded across hops |
+
+- Only W3C Trace Context is extracted; B3 (`x-b3-*`), Jaeger (`uber-trace-id`), and W3C `baggage` headers are ignored.
+- Fast Sandbox uses the OpenTelemetry default `ParentBased(AlwaysSample)` sampler. Set the sampled flag to `01` in `traceparent` to record downstream spans; if a caller sends `00` (unsampled), Fast Sandbox honors the parent decision and records no spans for that request.
+- For data-plane HTTP traffic sent through Sandbox Proxy, pass the same `traceparent` / `tracestate` headers as standard HTTP headers.
+
+### Caller integration examples
+
+**Go (`google.golang.org/grpc`)**: configure W3C propagation once at startup and attach the standard `otelgrpc` client handler (or inject `traceparent` into outgoing `metadata.MD` when not using `otelgrpc`):
+
+```go
+otel.SetTextMapPropagator(propagation.TraceContext{})
+
+conn, err := grpc.NewClient(
+    endpoint,
+    grpc.WithTransportCredentials(creds),
+    grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+)
+```
+
+Without `otelgrpc`, inject the active span context into outgoing gRPC metadata before calling the stub:
+
+```go
+carrier := propagation.MapCarrier{}
+propagation.TraceContext{}.Inject(ctx, carrier)
+md := metadata.New(carrier)
+ctx = metadata.NewOutgoingContext(ctx, md)
+resp, err := client.CreateSandboxSnapshot(ctx, req)
+```
+
+**Python (`fast-sandbox` SDK or raw `grpcio`)**: install the `telemetry` extra (`pip install 'fast-sandbox[telemetry]'`) so `Client` methods automatically inject the active OpenTelemetry context into gRPC metadata. For RPCs called directly on `client.stub` (such as `PauseSandbox`, `ResumeSandbox`, or `CreateSandboxSnapshot`), pass the injected metadata explicitly:
+
+```python
+from fast_sandbox.telemetry import grpc_metadata
+
+response = client.stub.CreateSandboxSnapshot(
+    request,
+    metadata=grpc_metadata(),
+)
+```
+
+If you do not use the Python SDK, pass lowercase W3C metadata tuples directly to `grpcio`:
+
+```python
+metadata = (("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),)
+response = stub.CreateSandbox(request, metadata=metadata)
+```
+
+**Manual testing (`grpcurl`)**:
+
+```bash
+grpcurl -plaintext \
+  -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
+  -d '{"request_id":"demo-1","pool_ref":"default","image":"python:3.12"}' \
+  localhost:9090 fastpath.v2.FastPathService/CreateSandbox
+```
+
+### Trace continuity vs. asynchronous correlation
+
+| Operation | Same `trace_id` as caller | Background reconciliation |
+|---|---|---|
+| `CreateSandbox` | Fast-Path `crd_create` / retry `assignment_cas`, Fastlet `oci.prepare`, `runtime.prepare`, `vm.launch`, `vm.snapshot_load`, `vm.guest_clock_sync`, `ready_wait`, async Action Handler `SetBinding` and lifecycle hooks (`sandbox.runtime-ready`, `sandbox.data-plane-ready`), cold-boot `EnsureSandbox` | K8s Controller reconcilers run under `WithoutTracing` (propagating an unsampled W3C `traceparent` with flag `00`) so background reconcile loops do not emit orphan Fastlet traces |
+| `CreateSandboxSnapshot` | Fast-Path `intent_create` / `status_patch`, Fastlet `fastlet.snapshot.worker` with flat stages (`capture` with online `pre_flush` + the freeze window `guest_freeze` -> `vm_pause` -> `flush` -> `cut` (per-file `upper_copy`) -> `vm_resume` -> `guest_thaw` for RootfsOnly; `dump` + `manifest_assemble` for Full; `state_export` -> egress; `oci_pack` + `oci_push` or native `runtime-agent /v1/images/publish` -> `s3.put`) | K8s `SandboxSnapshot` controller observe/cleanup reconciles run under `WithoutTracing` (unsampled `traceparent`); the trigger reconcile continues the request trace persisted in the `sandbox.fast.io/traceparent` / `tracestate` annotations |
+| `PauseSandbox` / `ResumeSandbox` | Fast-Path gRPC server span (with Sandbox identity attached) | K8s `Sandbox` controller pause/resume reconciles run under `WithoutTracing` (unsampled `traceparent`); correlate background logs via `sandbox_uid` / `checkpoint_id` |
+| `DeleteSandbox` | Fast-Path gRPC server span and `fastpath.delete.crd_delete` | K8s `Sandbox` controller deletion reconciles run under `WithoutTracing` (unsampled `traceparent`); correlate background logs via `sandbox_uid` |
+| `InvokeHandlerAction` | Fast-Path gRPC server span, Fastlet HTTP server span, and Action Handler `action.handler.relay` (CLIENT, propagates W3C `traceparent` to the Handler over loopback) | None (fully synchronous end to end) |
 
 ## Lifecycle identity
 
@@ -80,7 +169,7 @@ OTEL_SERVICE_NAME=fast-sandbox-fastpath
 OTEL_RESOURCE_ATTRIBUTES=deployment.environment=prod,service.namespace=fast-sandbox
 ```
 
-`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is also supported. Use the standard OTLP gRPC header, TLS, insecure, and timeout environment variables. Set `OTEL_SDK_DISABLED=true` to disable export.
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is also supported. Use the standard OTLP gRPC header, TLS, insecure, and timeout environment variables. Set `OTEL_SDK_DISABLED=true` to disable export. On `SandboxPool` Pods, the controller automatically forwards `OTEL_*` environment variables (excluding `OTEL_SERVICE_NAME`) from the Fastlet container in `fastletTemplate` to the injected `fastlet-proxy` sidecar so both containers export to the same Collector while keeping distinct service names.
 
 Default service names are:
 
@@ -90,6 +179,7 @@ Default service names are:
 | Controller | `fast-sandbox-controller` |
 | All-in-one | `fast-sandbox-all` |
 | Fastlet | `fast-sandbox-fastlet` |
+| Firecracker Runtime Agent | `firecracker-runtime` |
 | Sandbox Proxy | `fast-sandbox-proxy` |
 | Fastlet Proxy | `fast-sandbox-fastlet-proxy` |
 | fastctl | `fastctl` |
@@ -110,19 +200,31 @@ Important metric families cover:
 
 `fast_sandbox_warm_image_pull_total{result}` records actual cache pull results without image, Pool, Pod, or Sandbox labels.
 
-The synchronous Create trace is decomposed without changing the public RPC
-boundary:
+The synchronous Create trace is decomposed without changing the public RPC boundary:
 
 | Process | Bounded stages |
 |---|---|
-| Fast-Path | candidate selection, CRD create, idempotency read, assignment CAS, Fastlet create |
-| Fastlet | validation, admission, runtime ensure |
-| Network | slot acquire and durable owner binding |
-| Infra | per-instance config/state persistence |
-| containerd | existing-runtime inspect, network acquire, image, spec, container, log, task create, task start |
+| Fast-Path | CRD create (`fastpath.create.crd_create`), idempotent intent adoption (with its idempotency read), assignment CAS (with the projection wait), rollback (`candidate_selection` and `fastlet_create` remain in Prometheus stage histograms only) |
+| Fastlet | READY wait (`fastlet.create.ready_wait`) and Action Handler calls (`action.handler.{invoke,relay}`); `validation`, `admission`, `binding_registration`, and `runtime_ensure` remain in Prometheus stage histograms only |
+| Firecracker | Flat stages directly under the Fastlet HTTP server span: `oci.prepare`, `runtime.prepare` (combining network slot acquire/guest apply, rootfs/instance prep, Infra prep, state save, and cgroup; records `fast_sandbox.network_acquire_ms`, `fast_sandbox.network_apply_ms`, and `fast_sandbox.infra_prepare_ms` attributes while keeping per-stage network/Infra Prometheus histograms unchanged), `vm.launch`, `vm.snapshot_load` (or `vm.configure` for RootfsOnly), `vm.guest_clock_sync`, and `firecracker.api GET /version` on Inspect |
+| containerd | existing-runtime inspect, image, spec, container, log, task create, task start |
 
-Stage names and results are safe Prometheus labels. Request, Sandbox, and Fastlet
-identities remain trace/log fields only.
+Pause, snapshot, and delete traces follow the same flat, high-signal decomposition (targeting 3–15 spans and depth <= 5 per critical path) without adding high-cardinality Prometheus labels:
+
+| Process | Traced stages |
+|---|---|
+| Fast-Path | `fastpath.delete.crd_delete`, `fastpath.snapshot.{intent_create,status_patch}` (`fastlet.client /api/v2/fastlet/{inspect,snapshots/inspect}` records `fast_sandbox.fastlet_error_code=NotFound` without marking the span as error) |
+| Controller | Reconciler entry points (`Sandbox`, `SandboxSnapshot`, `SandboxPool`, `SandboxTemplate`) run under `WithoutTracing` and inject an unsampled W3C `traceparent` (`00`) on outbound Fastlet HTTP requests; the `SandboxSnapshot` trigger reconcile alone continues the request trace persisted in the `sandbox.fast.io/traceparent` / `tracestate` annotations, so the Fastlet `snapshots/create` call is sampled whichever side triggers first |
+| Fastlet | `fastlet.snapshot.{worker,delete}`, `fastlet.delete.{action_retire,worker,action_confirm}`, `action.handler.{relay,invoke}` (CLIENT, injects W3C `traceparent`) |
+| Firecracker | Flat stages directly under `fastlet.snapshot.worker` (Full: `snapshot.dump` (with per-file `snapshot.upper_copy` for every Full snapshot of an OCI-backed Sandbox, template or checkpoint), `snapshot.state_export`, `snapshot.manifest_assemble`; RootfsOnly: `snapshot.capture` with online `snapshot.pre_flush` followed by the freeze-window stages `snapshot.guest_freeze`, `snapshot.vm_pause`, `snapshot.flush`, `snapshot.cut` (per-file `snapshot.upper_copy`), `snapshot.vm_resume`, `snapshot.guest_thaw`; OCI publish: `snapshot.oci_pack`, `snapshot.oci_push`) and under `fastlet.delete.worker` (`delete.kill_vm`, `delete.network_release`, `delete.oci_release`) |
+| Artifact push (native) | `runtime-agent /v1/images/publish` (CLIENT -> SERVER), `runtime-agent.publish`, per-file `runtime-agent.publish.file`, `runtime-agent.publish.index`, and per-attempt `s3.put` CLIENT spans (`/v1/health` probes are silent) |
+| Artifact push (OCI) | Flattened onto `fastlet.firecracker.snapshot.oci_push` with attributes (`oci_registry`, `oci_repository`, `oci_image_count`, `inherited_blobs_count`, `reused_blobs_count`, `uploaded_blobs_count`, `uploaded_bytes`, `snapshot_mode`, `snapshot_type`, `diff_memory`, `memory_logical_bytes`, `memory_allocated_bytes`) and `ocitemplate.blob_uploaded` span events for slow or large blob transfers |
+
+The RootfsOnly freeze window is the only interval in which the source VM is paused, and its duration scales with the dirty upper rather than with the template, so its stages split the window by cause. `snapshot.pre_flush` drains dirty host pages online while the source VM is still running (before writing the on-disk capture journal fence, before `snapshot.guest_freeze`, and outside the guest freeze lease): on OCI-backed uppers it first runs chunked `sync_file_range` on the `/dev/ublkb*` block device (pushing block-device page-cache dirties into `overlaybd-ublkd` without submitting a monolithic `UBLK_IO_OP_FLUSH` barrier that would stall Firecracker's shared `Sync` VMM event loop) and then runs chunked `sync_file_range` plus `fdatasync` on the backing host upper files, leaving `snapshot.flush` inside `VM.Pause` to commit only the small incremental delta written after pre-flush; note that pre-flush shifts writeback out of the paused window rather than shortening total `snapshot_create` latency, and sustained heavy guest writes (or unsynced guest page cache flushed during `guest_freeze`) can still leave incremental dirty bytes for `snapshot.flush`. `snapshot.vm_pause` and `snapshot.vm_resume` bound the time the source vCPUs stay stopped, which is the stall the source Sandbox observes. `snapshot.flush` is the device fsync (`unix.Fsync` on the ublk device, `Sync` on a native image) and `snapshot.cut` is the upper capture; each `snapshot.upper_copy` under `cut` (or under `dump` for any Full snapshot of an OCI-backed Sandbox) records which path actually moved one file. `fast_sandbox.upper_copy_method` is `reflink` (metadata-only clone), `extent_copy` (walks the allocated extents only), or `sparse_scan` (reads the whole logical file in blocks on a filesystem without `SEEK_DATA`/`SEEK_HOLE`, so its cost tracks the virtual disk size instead of the dirty bytes); it is also reported when the copy failed partway, and absent only when no path had been selected yet. `fast_sandbox.upper_file` names the staged file, and `fast_sandbox.upper_logical_bytes` / `fast_sandbox.upper_allocated_bytes` are measured on the source after the fsync, so they are the bytes a copy had to consider where the pre-capture capacity estimate behind `fast_sandbox.size_bytes` may still be far smaller. When a clone fails on a reflink-qualified node (where `StateRoot` passed the startup `FICLONE` probe), byte-copy fallback is rejected by default (`fast_sandbox.reflink_fallback_rejected=true`) so the source VM resumes immediately unless explicitly overridden via `FAST_SANDBOX_SNAPSHOT_ALLOW_COPY_FALLBACK=true` or bounded by `FAST_SANDBOX_SNAPSHOT_COPY_FALLBACK_MAX_BYTES`; every refusal or fallback records `fast_sandbox.reflink_error` (`EXDEV` across mounts, `ENOTSUP` without reflink), logs a warning, and increments `fast_sandbox_firecracker_snapshot_upper_reflink_fallback_total{reason,outcome}`. A failed stage sets the error status on itself and its ancestors, never on its siblings inside the window, so the stage that broke a capture is read directly from the trace.
+
+Full-mode `snapshot.dump` and `snapshot.oci_push` also record `fast_sandbox.diff_memory` (`bool`), `fast_sandbox.snapshot_type` (`Diff` or `Full`), `fast_sandbox.memory_logical_bytes`, and `fast_sandbox.memory_allocated_bytes` (mirrored into `manifest.json` under `memorySnapshot`). `memory_allocated_bytes` is read in `O(1)` from `st_blocks * 512` (clamped to `memory_logical_bytes`) outside the pause window; on tmpfs/ext4 it matches dirty page blocks, while filesystems with cluster allocation (ext4 `bigalloc`) or speculative preallocation (XFS) may round block counts upward without affecting sparse hole fidelity.
+
+Stage names and results are safe Prometheus labels. Request, Sandbox, and Fastlet identities remain trace/log fields only. The `fastpath.create.*` Kubernetes write stages (`intent_adopt`, `assignment_cas`, `rollback`), the Firecracker sub-stages, and the VMM API calls are trace-only; the latency histograms keep the bounded stage set below. Each component additionally logs one summary line per Create with the big stages only (Fast-Path: `prep` and `runtime`; Fastlet: `admission`, `runtime`, and `readyWait`; Firecracker: `acquire`, `rootfs`, `infra`, `launch`, `configure`, and `boot`), and one completion summary line per Snapshot/Publish (`pauseWindow` and `publish` on Firecracker, `elapsed` on runtime-agent); the sub-stage breakdown lives in the span tree.
 
 See [Performance](performance.md) for the complete latency boundary and benchmark contract.
 
@@ -144,21 +246,16 @@ Trace tests must verify:
 - W3C HTTP and gRPC propagation;
 - correct client/server span kinds;
 - lifecycle identity attributes;
-- one trace ID across both proxy hops and the final upstream.
+- one trace ID across both proxy hops and the final upstream;
+- one trace ID across each Fastlet worker boundary (snapshot worker, image boot worker, data-plane convergence, Inspect runtime probe);
+- one trace ID across the Controller snapshot trigger, so a trigger that wins the race with the Fast-Path still records the Fastlet worker subtree;
+- the freeze-window stages of a RootfsOnly capture nest under `snapshot.capture` in order, with only the capture journal's durability barriers between them left untraced, and a failed stage marks only itself and its ancestors as error.
 
 Cluster validation should connect a temporary Collector and confirm that Create, asynchronous Reconcile, and Infra proxy traces can be found independently.
 
 ## Assignment projection convergence
 
-`fast_sandbox_create_stage_latency_seconds{stage="assignment_projection_wait",result}`
-measures the bounded wait used only when a rejected candidate's current durable
-assignment has not yet been projected into status. Logs record the Sandbox,
-expected attempt and route generation, wait duration, and final error. The
-complete annotation is compared before status; a real assignment change aborts
-immediately. An exhausted projection wait returns `Aborted` with
-`assignment status projection did not converge`, distinguishing it from
-`assignment changed concurrently`. This stage is included in Create RPC latency,
-not Firecracker runtime stage latency. Absent samples mean no projection wait occurred.
+`fast_sandbox_create_stage_latency_seconds{stage="assignment_projection_wait",result}` measures the bounded wait used only when a rejected candidate's current durable assignment has not yet been projected into status. Logs record the Sandbox, expected attempt and route generation, and the final error; the wait itself is the stage span and metric. The complete annotation is compared before status; a real assignment change aborts immediately. An exhausted projection wait returns `Aborted` with `assignment status projection did not converge`, distinguishing it from `assignment changed concurrently`. This stage is included in Create RPC latency, not Firecracker runtime stage latency. Absent samples mean no projection wait occurred.
 
 The colocated Controller still projects status during an active Fast-Path
 Create, but defers runtime ensure/reassignment using a process-local tracker.

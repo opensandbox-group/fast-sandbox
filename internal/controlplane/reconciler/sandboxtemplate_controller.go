@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +31,10 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/artifactstore"
+	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/registryconfig"
+	"fast-sandbox/internal/runtimeenv"
 )
 
 const (
@@ -74,6 +79,10 @@ const (
 	sandboxTemplateGenerationLabel   = "sandbox.fast.io/generation"
 	sandboxTemplateManifestRefAnnot  = "sandbox.fast.io/manifest-ref"
 	sandboxTemplateArtifactDigestAnn = "sandbox.fast.io/artifact-digest"
+	// sandboxTemplateKernelsHostPath is the node directory populated by
+	// firecracker-runtime with canonical guest kernels shared between builder
+	// pods and fastlets.
+	sandboxTemplateKernelsHostPath = "/opt/fast-sandbox/firecracker/kernels"
 	// sandboxTemplateKVMNodeLabel selects nodes that expose /dev/kvm and
 	// /dev/net/tun; the build Pod is pinned to them via nodeSelector.
 	sandboxTemplateKVMNodeLabel = "sandbox.fast.io/kvm"
@@ -85,8 +94,10 @@ const (
 // the path to the builder and is only set when the reference exists; unset
 // means the build relies on ambient credentials (IRSA / node metadata).
 const (
-	sandboxTemplatePublishSecretDir = "/etc/fast-sandbox/publish-credentials"
-	publishCredentialsDirEnv        = "SANDBOX_TEMPLATE_PUBLISH_SECRET_DIR"
+	sandboxTemplatePublishSecretDir  = "/etc/fast-sandbox/publish-credentials"
+	publishCredentialsDirEnv         = "SANDBOX_TEMPLATE_PUBLISH_SECRET_DIR"
+	sandboxTemplateRegistryConfigDir = "/etc/fast-sandbox/registry-config"
+	registryConfigFileEnv            = "SANDBOX_TEMPLATE_REGISTRY_CONFIG"
 )
 
 // SandboxTemplateReconciler reconciles SandboxTemplate resources by driving
@@ -114,10 +125,16 @@ type SandboxTemplateReconciler struct {
 	// against a non-empty one, so the builder and the node agents cannot
 	// silently diverge; empty disables both behaviors.
 	ArtifactStore artifactstore.Loader
+	// RuntimeEnvironmentNamespace and RuntimeEnvironmentConfigMap locate the
+	// shared runtime-environments ConfigMap so builder pods mount the same
+	// firecracker.kernelPath configured for fastlets.
+	RuntimeEnvironmentNamespace string
+	RuntimeEnvironmentConfigMap string
 }
 
 // Reconcile drives one SandboxTemplate towards its desired build state.
 func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) { //nolint:gocognit,maintidx // pre-existing reconcile state machine; refactor tracked separately
+	ctx = observability.WithoutTracing(ctx)
 	logger := klog.FromContext(ctx)
 	var template apiv1alpha2.SandboxTemplate
 	if err := r.Get(ctx, request.NamespacedName, &template); err != nil {
@@ -566,7 +583,7 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		return err
 	}
 	env := []corev1.EnvVar{{
-		Name: builderImageEnv, Value: string(payload),
+		Name: builderImageEnv, Value: escapeKubeEnvValue(string(payload)),
 	}, {
 		Name: workdirEnvName, Value: sandboxTemplateBuildDir,
 	}, {
@@ -582,29 +599,12 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	// stays in the template's namespace and the builder reads the files. The
 	// platform endpoint (when configured) wins over the mounted secret's
 	// endpoint, so the build targets the store the node agents pull from.
-	volumeMounts := []corev1.VolumeMount{
-		{Name: "workspace", MountPath: sandboxTemplateBuildDir},
-		{Name: "kvm", MountPath: "/dev/kvm"},
-		{Name: "net-tun", MountPath: "/dev/net/tun"},
+	kernelPath, builderNodeSelector, err := r.resolveBuilderKernelConfig(ctx)
+	if err != nil {
+		return err
 	}
-	volumes := []corev1.Volume{
-		{
-			Name:         "workspace",
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-		},
-		{
-			Name: "kvm",
-			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
-				Path: "/dev/kvm", Type: ptr(corev1.HostPathCharDev),
-			}},
-		},
-		{
-			Name: "net-tun",
-			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
-				Path: "/dev/net/tun", Type: ptr(corev1.HostPathCharDev),
-			}},
-		},
-	}
+	env = append(env, corev1.EnvVar{Name: "FAST_SANDBOX_KERNEL_DIR", Value: kernelPath})
+	volumeMounts, volumes := builderBaseVolumes(kernelPath)
 	volumeMounts = append(volumeMounts, componentLogVolumeMounts()...)
 	volumes = append(volumes, componentLogVolumes()...)
 	if strings.HasPrefix(output.Publish, "oci://") {
@@ -612,6 +612,24 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: "host-dev", MountPath: "/dev"})
 		volumes = append(volumes, corev1.Volume{Name: "host-dev", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/dev", Type: ptr(corev1.HostPathDirectory)}}})
 	}
+	// Mount the namespace's optional fast-sandbox-registry ConfigMap so the
+	// builder honors per-registry settings such as plainHTTP: true without
+	// requiring the ConfigMap to exist.
+	env = append(env, corev1.EnvVar{Name: registryConfigFileEnv, Value: sandboxTemplateRegistryConfigDir + "/" + registryconfig.ConfigMapKey})
+	volumeMounts = append(volumeMounts, corev1.VolumeMount{
+		Name: "registry-config", MountPath: sandboxTemplateRegistryConfigDir, ReadOnly: true,
+	})
+	volumes = append(volumes, corev1.Volume{
+		Name: "registry-config",
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: registryconfig.ConfigMapName},
+			Optional:             ptr(true),
+			Items: []corev1.KeyToPath{{
+				Key:  registryconfig.ConfigMapKey,
+				Path: registryconfig.ConfigMapKey,
+			}},
+		}},
+	})
 	if ref := template.Spec.Output.PublishSecretRef; ref != nil {
 		env = append(env, corev1.EnvVar{Name: publishCredentialsDirEnv, Value: sandboxTemplatePublishSecretDir})
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{
@@ -648,6 +666,7 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	if endpoint != "" {
 		env = append(env, corev1.EnvVar{Name: "AWS_ENDPOINT_URL", Value: endpoint})
 	}
+	env = appendControllerNetworkCIDREnv(env)
 
 	// The build Pod runs the sandbox template builder: privileged for the
 	// loop mount, with the host's KVM/tun devices passed through via hostPath
@@ -692,9 +711,9 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		Spec: corev1.PodSpec{
 			RestartPolicy:      corev1.RestartPolicyNever,
 			ServiceAccountName: sandboxTemplateBuilderServiceAccount,
-			// The builder needs /dev/kvm and /dev/net/tun; label the
-			// KVM-capable nodes accordingly.
-			NodeSelector:          map[string]string{sandboxTemplateKVMNodeLabel: "true"},
+			// The builder needs /dev/kvm and /dev/net/tun; merge the selected
+			// Firecracker runtime environment's nodeSelector when configured.
+			NodeSelector:          builderNodeSelector,
 			ActiveDeadlineSeconds: ptr(buildDeadlineSeconds),
 			Containers: []corev1.Container{{
 				Name:            "build",
@@ -741,6 +760,118 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		return err
 	}
 	return nil
+}
+
+func (r *SandboxTemplateReconciler) resolveBuilderKernelConfig(ctx context.Context) (string, map[string]string, error) {
+	defaultSelector := mergeBuilderNodeSelector(nil)
+	if r.Client == nil {
+		return sandboxTemplateKernelsHostPath, defaultSelector, nil
+	}
+	namespace := r.RuntimeEnvironmentNamespace
+	if namespace == "" {
+		namespace = runtimeenv.SystemNamespace
+	}
+	name := r.RuntimeEnvironmentConfigMap
+	if name == "" {
+		name = runtimeenv.ConfigMapName
+	}
+	var source corev1.ConfigMap
+	err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &source)
+	if apierrors.IsNotFound(err) {
+		return sandboxTemplateKernelsHostPath, defaultSelector, nil
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("read runtime environment ConfigMap %s/%s: %w", namespace, name, err)
+	}
+	raw, found := source.Data[runtimeenv.ConfigMapKey]
+	if !found {
+		return "", nil, fmt.Errorf("configMap %s/%s must contain %s", namespace, name, runtimeenv.ConfigMapKey)
+	}
+	cfg, err := runtimeenv.Parse([]byte(raw))
+	if err != nil {
+		return "", nil, fmt.Errorf("parse runtime environment ConfigMap %s/%s: %w", namespace, name, err)
+	}
+	for _, envName := range orderedRuntimeEnvironmentNames(cfg.Environments) {
+		envCfg := cfg.Environments[envName]
+		binding, ok := envCfg.Runtimes[apiv1alpha2.RuntimeFirecracker]
+		if !ok || binding.Firecracker == nil {
+			continue
+		}
+		if binding.Firecracker.KernelPath != "" {
+			return binding.Firecracker.KernelPath, mergeBuilderNodeSelector(envCfg.NodeSelector), nil
+		}
+		if binding.Firecracker.VMMDir != "" {
+			return filepath.Join(binding.Firecracker.VMMDir, "kernels"), mergeBuilderNodeSelector(envCfg.NodeSelector), nil
+		}
+	}
+	return sandboxTemplateKernelsHostPath, defaultSelector, nil
+}
+
+func orderedRuntimeEnvironmentNames(envs map[string]runtimeenv.NodeRuntimeEnvironment) []string {
+	names := make([]string, 0, len(envs))
+	hasDefault := false
+	for name := range envs {
+		if name == runtimeenv.DefaultEnvironment {
+			hasDefault = true
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if hasDefault {
+		return append([]string{runtimeenv.DefaultEnvironment}, names...)
+	}
+	return names
+}
+
+func mergeBuilderNodeSelector(envSelector map[string]string) map[string]string {
+	selector := make(map[string]string, len(envSelector)+1)
+	for k, v := range envSelector {
+		selector[k] = v
+	}
+	selector[sandboxTemplateKVMNodeLabel] = strconv.FormatBool(true)
+	return selector
+}
+
+func builderBaseVolumes(kernelPath string) ([]corev1.VolumeMount, []corev1.Volume) {
+	if kernelPath == "" {
+		kernelPath = sandboxTemplateKernelsHostPath
+	}
+	kernelHostPathType := corev1.HostPathUnset
+	if kernelPath == sandboxTemplateKernelsHostPath {
+		kernelHostPathType = corev1.HostPathDirectoryOrCreate
+	}
+	mounts := []corev1.VolumeMount{
+		{Name: "workspace", MountPath: sandboxTemplateBuildDir},
+		{Name: "kvm", MountPath: "/dev/kvm"},
+		{Name: "net-tun", MountPath: "/dev/net/tun"},
+		{Name: "firecracker-kernels", MountPath: kernelPath, ReadOnly: true},
+	}
+	vols := []corev1.Volume{
+		{
+			Name:         "workspace",
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		},
+		{
+			Name: "kvm",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: "/dev/kvm", Type: ptr(corev1.HostPathCharDev),
+			}},
+		},
+		{
+			Name: "net-tun",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: "/dev/net/tun", Type: ptr(corev1.HostPathCharDev),
+			}},
+		},
+		{
+			Name: "firecracker-kernels",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+				Path: kernelPath, Type: &kernelHostPathType,
+			}},
+		},
+	}
+	return mounts, vols
 }
 
 // ensureBuilderRBAC converges the builder ServiceAccount, Role and
@@ -976,6 +1107,12 @@ func exitCodeSuffix(exitCode int32) string {
 		return ""
 	}
 	return fmt.Sprintf(" (exit code %d)", exitCode)
+}
+
+// escapeKubeEnvValue escapes literal '$' characters for Kubernetes EnvVar.Value
+// so kubelet's $(VAR)/$$ expansion delivers the original string verbatim.
+func escapeKubeEnvValue(value string) string {
+	return strings.ReplaceAll(value, "$", "$$")
 }
 
 // ptr returns a pointer to the given value.
