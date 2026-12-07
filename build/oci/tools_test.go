@@ -39,9 +39,10 @@ func TestNodeDaemonAttestationDoesNotStopStorage(t *testing.T) {
 				"overlaybd-ublkd": `#!/bin/sh
 echo $$ > "$TEST_NODE_DIR/daemon.pid"
 printf '%s\n' "$@" > "$TEST_NODE_DIR/daemon.args"
+echo "$2" > "$TEST_NODE_DIR/daemon.sock"
 if [ "$TEST_NODE_MODE" = daemon-exit ]; then exit 7; fi
 if [ -S "$TEST_NODE_DIR/socket/ready.sock" ]; then
-  mv "$TEST_NODE_DIR/socket/ready.sock" "$TEST_NODE_DIR/socket/ublkd.sock"
+  mv "$TEST_NODE_DIR/socket/ready.sock" "$2"
 fi
 exec /bin/sleep 60
 `,
@@ -182,8 +183,8 @@ n=0
 if [ -f "$TEST_NODE_DIR/polls" ]; then n=$(cat "$TEST_NODE_DIR/polls"); fi
 n=$((n + 1))
 echo "$n" > "$TEST_NODE_DIR/polls"
-if [ "$n" -eq %d ] && [ -S "$TEST_NODE_DIR/socket/ready.sock" ]; then
-  mv "$TEST_NODE_DIR/socket/ready.sock" "$TEST_NODE_DIR/socket/ublkd.sock"
+if [ "$n" -eq %d ] && [ -S "$TEST_NODE_DIR/socket/ready.sock" ] && [ -f "$TEST_NODE_DIR/daemon.sock" ]; then
+  mv "$TEST_NODE_DIR/socket/ready.sock" "$(cat "$TEST_NODE_DIR/daemon.sock")"
 fi
 exit 0
 `, tc.publishPoll)
@@ -191,8 +192,9 @@ exit 0
 			daemonScript := `#!/bin/sh
 echo $$ > "$TEST_NODE_DIR/daemon.pid"
 printf '%s\n' "$@" > "$TEST_NODE_DIR/daemon.args"
+echo "$2" > "$TEST_NODE_DIR/daemon.sock"
 if [ -z "${TEST_DEFER_PUBLISH:-}" ] && [ -S "$TEST_NODE_DIR/socket/ready.sock" ]; then
-  mv "$TEST_NODE_DIR/socket/ready.sock" "$TEST_NODE_DIR/socket/ublkd.sock"
+  mv "$TEST_NODE_DIR/socket/ready.sock" "$2"
 fi
 exec /bin/sleep 60
 `
@@ -261,10 +263,17 @@ exec /bin/sleep 60
 				require.Less(t, idx+1, len(args))
 				require.Equal(t, tc.wantArgs[i+1], args[idx+1])
 			}
+			sockRaw, err := os.ReadFile(filepath.Join(dir, "daemon.sock"))
+			require.NoError(t, err)
+			bootSock := strings.TrimSpace(string(sockRaw))
+			linkTarget, err := os.Readlink(filepath.Join(socketDir, "ublkd.sock"))
+			require.NoError(t, err)
+			require.Equal(t, filepath.Base(bootSock), linkTarget)
 			require.NoError(t, command.Process.Signal(syscall.SIGTERM))
 			var exit *exec.ExitError
 			require.ErrorAs(t, command.Wait(), &exit)
 			require.Equal(t, 143, exit.ExitCode())
+			require.NoFileExists(t, bootSock)
 		})
 	}
 }

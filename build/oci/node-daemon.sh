@@ -9,7 +9,15 @@ mkdir -p "$socket_dir" "$cache"
 chmod 0700 "$socket_dir"
 exec 9>"$socket_dir/daemon.lock"
 flock -n 9 || { echo 'another node ublkd owns the socket/cache' >&2; exit 1; }
-rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock"
+rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock" "$socket_dir"/ublkd.*.sock
+boot_id=$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')
+if [ -z "$boot_id" ]; then
+  echo 'failed to generate ublkd boot id' >&2
+  exit 1
+fi
+boot_sock_name="ublkd.${boot_id}.sock"
+boot_sock="$socket_dir/$boot_sock_name"
+ln -s "$boot_sock_name" "$socket_dir/ublkd.sock"
 cat > "$socket_dir/service.json" <<EOF_JSON
 {
   "logConfig": {"logLevel": 1, "logPath": "/dev/stdout"},
@@ -76,7 +84,7 @@ if [ -z "$instance_tag" ]; then
     mv "$tmp_id" "$instance_id_file"
   fi
 fi
-"$tools/overlaybd-ublkd" --socket-path "$socket_dir/ublkd.sock" \
+"$tools/overlaybd-ublkd" --socket-path "$boot_sock" \
      --service-config "$socket_dir/service.json" --cache-dir "$cache" \
      --pool-low "$pool_low" \
      --pool-high "$pool_high" \
@@ -86,9 +94,10 @@ fi
      --instance-tag "$instance_tag" &
 daemon_pid=$!
 cleanup() {
-  rm -f "$socket_dir/ublkd.sock.qualification.json"
+  rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock"
   kill "$daemon_pid" 2>/dev/null || true
   wait "$daemon_pid" 2>/dev/null || true
+  rm -f "$boot_sock"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM

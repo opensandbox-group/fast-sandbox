@@ -6,6 +6,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -257,4 +260,143 @@ func TestReleaseSandboxRevalidatesBothDevicesAcrossRestart(t *testing.T) {
 	require.Equal(t, []int{14, 15}, releasedIDs, "both rootfs and snapfiles must use refreshed post-restart dev_ids")
 	require.Nil(t, state.Rootfs)
 	require.Nil(t, state.Snapfiles)
+}
+
+// Regression test: even if ublkd restarts after /v1/list and the replacement
+// daemon has ALREADY rebound ublkd.sock before /v1/release dials, pinning
+// Release to the listed socket generation must reject sending the stale dev_id
+// to the replacement daemon and re-list first.
+func TestReleaseOwnedDevicesByConfigRejectsReboundReplacementDaemon(t *testing.T) {
+	const (
+		sbAConfig = "/state/sb-a/rootfs.config.v1.json"
+		sbBConfig = "/state/sb-b/rootfs.config.v1.json"
+	)
+	dir, err := os.MkdirTemp("", "u")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockLink := filepath.Join(dir, "ublkd.sock")
+	boot1 := filepath.Join(dir, "ublkd.b1.sock")
+	boot2 := filepath.Join(dir, "ublkd.b2.sock")
+	require.NoError(t, os.Symlink("ublkd.b1.sock", sockLink))
+
+	var mu sync.Mutex
+	var gen2Released []int
+
+	ln2, err := net.Listen("unix", boot2)
+	require.NoError(t, err)
+	srv2 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/list":
+			_, _ = w.Write([]byte(`{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"` + sbBConfig + `"},{"dev_id":11,"dev":"/dev/ublkb11","config":"` + sbAConfig + `"}]}`))
+		case "/v1/release":
+			var body map[string]int
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			gen2Released = append(gen2Released, body["dev_id"])
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"refcount":0}`))
+		}
+	})}
+	go func() { _ = srv2.Serve(ln2) }()
+	t.Cleanup(func() { _ = srv2.Close() })
+
+	ln1, err := net.Listen("unix", boot1)
+	require.NoError(t, err)
+	var srv1 *http.Server
+	srv1 = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/list":
+			_, _ = w.Write([]byte(`{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"` + sbAConfig + `"}]}`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			// Simulate ublkd restarting and rebinding ublkd.sock BEFORE /v1/release dials.
+			tmpLink := filepath.Join(dir, "ublkd.sock.next")
+			_ = os.Symlink("ublkd.b2.sock", tmpLink)
+			_ = os.Rename(tmpLink, sockLink)
+			_ = os.Remove(boot1)
+			go func() { _ = srv1.Close() }()
+		case "/v1/release":
+			t.Errorf("old daemon received /v1/release after restart")
+		}
+	})}
+	go func() { _ = srv1.Serve(ln1) }()
+	t.Cleanup(func() { _ = srv1.Close() })
+
+	client := newUblkdClient(sockLink)
+	client.dialRetryBudget = time.Second
+
+	matches, err := releaseOwnedDevicesByConfig(context.Background(), client, sbAConfig)
+	require.NoError(t, err)
+	require.Equal(t, 1, matches)
+	mu.Lock()
+	require.Equal(t, []int{11}, gen2Released, "replacement daemon must never receive stale dev_id 7")
+	mu.Unlock()
+
+	// Also verify deviceAttachment.detach switches from Del(dev_id) to config
+	// recovery if ublkd restarted and rebound ublkd.sock while the device was attached.
+	dirAttach, err := os.MkdirTemp("", "u")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dirAttach) })
+	attachLink := filepath.Join(dirAttach, "ublkd.sock")
+	aBoot1 := filepath.Join(dirAttach, "ublkd.a1.sock")
+	aBoot2 := filepath.Join(dirAttach, "ublkd.a2.sock")
+	require.NoError(t, os.Symlink("ublkd.a1.sock", attachLink))
+
+	var delGen2 []int
+	var relGen2 []int
+	lnA2, err := net.Listen("unix", aBoot2)
+	require.NoError(t, err)
+	srvA2 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/list":
+			_, _ = w.Write([]byte(`{"ok":true,"devices":[{"dev_id":9,"dev":"/dev/ublkb9","config":"` + sbBConfig + `"},{"dev_id":12,"dev":"/dev/ublkb12","config":"` + sbAConfig + `"}]}`))
+		case "/v1/del":
+			var body map[string]int
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			delGen2 = append(delGen2, body["dev_id"])
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/v1/release":
+			var body map[string]int
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			relGen2 = append(relGen2, body["dev_id"])
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"refcount":0}`))
+		}
+	})}
+	go func() { _ = srvA2.Serve(lnA2) }()
+	t.Cleanup(func() { _ = srvA2.Close() })
+
+	lnA1, err := net.Listen("unix", aBoot1)
+	require.NoError(t, err)
+	srvA1 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"dev_id":9,"dev":"/dev/ublkb9"}`))
+	})}
+	go func() { _ = srvA1.Serve(lnA1) }()
+	t.Cleanup(func() { _ = srvA1.Close() })
+
+	attachClient := newUblkdClient(attachLink)
+	attachClient.dialRetryBudget = time.Second
+	undo := &rollback{}
+	att := trackDevice(sbAConfig, attachClient.Del, func(ctx context.Context, cfg string) (int, error) {
+		return releaseOwnedDevicesByConfig(ctx, attachClient, cfg)
+	}, undo)
+	require.NoError(t, att.add(context.Background(), attachClient.Add))
+
+	// Restart daemon and rebind attachLink before detach runs.
+	nextLink := filepath.Join(dirAttach, "ublkd.sock.next")
+	require.NoError(t, os.Symlink("ublkd.a2.sock", nextLink))
+	require.NoError(t, os.Rename(nextLink, attachLink))
+	_ = srvA1.Close()
+	_ = os.Remove(aBoot1)
+
+	require.NoError(t, att.detach(context.Background()))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, delGen2, "replacement daemon must never receive Del with pre-restart dev_id 9")
+	require.Equal(t, []int{12}, relGen2, "config recovery must release only sb-a's recovered dev_id 12")
 }

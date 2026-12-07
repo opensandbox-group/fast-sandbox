@@ -9,9 +9,27 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"fast-sandbox/internal/ublkd"
+)
+
+var errDaemonSocketChanged = errors.New("ublkd socket replaced across restart")
+
+type ublkdSocketStamp struct {
+	target string
+	dev    uint64
+	ino    uint64
+	sec    int64
+	nsec   int64
+}
+
+type (
+	socketPinKey     struct{}
+	socketCaptureKey struct{}
 )
 
 // maxUblkdResponseBytes bounds the control-API responses read from ublkd.
@@ -54,8 +72,9 @@ type ublkdClient struct {
 // post-connect transport errors are never retried.
 func newUblkdClient(socket string) *ublkdClient {
 	transport := &http.Transport{
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+			return dialUblkdSocket(ctx, socket)
 		},
 	}
 	return &ublkdClient{
@@ -63,6 +82,91 @@ func newUblkdClient(socket string) *ublkdClient {
 		socket:          socket,
 		dialRetryBudget: ublkd.DefaultDialRetryBudget,
 	}
+}
+
+func dialUnixError(err error) error {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return err
+	}
+	return &net.OpError{Op: "dial", Net: "unix", Err: err}
+}
+
+func statSocketTarget(path string) (ublkdSocketStamp, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return ublkdSocketStamp{}, dialUnixError(err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return ublkdSocketStamp{}, dialUnixError(fmt.Errorf("%s is not a unix socket", path))
+	}
+	return ublkdSocketStamp{
+		target: path,
+		dev:    uint64(st.Dev),
+		ino:    st.Ino,
+		sec:    st.Ctim.Sec,
+		nsec:   st.Ctim.Nsec,
+	}, nil
+}
+
+func resolveSocketStamp(socket string) (ublkdSocketStamp, error) {
+	target, err := filepath.EvalSymlinks(socket)
+	if err != nil {
+		return ublkdSocketStamp{}, dialUnixError(err)
+	}
+	return statSocketTarget(target)
+}
+
+// Pinning Release to the exact socket instance (resolved path + dev/ino/ctime)
+// observed during List prevents sending a stale dev_id if a replacement daemon
+// already rebound ublkd.sock before Release dials.
+func dialUblkdSocket(ctx context.Context, socket string) (net.Conn, error) {
+	if pinned, ok := ctx.Value(socketPinKey{}).(ublkdSocketStamp); ok && pinned.target != "" {
+		current, err := resolveSocketStamp(socket)
+		if err != nil {
+			return nil, err
+		}
+		targetStamp, err := statSocketTarget(pinned.target)
+		if err != nil {
+			return nil, err
+		}
+		if current != pinned || targetStamp != pinned {
+			return nil, dialUnixError(errDaemonSocketChanged)
+		}
+		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", pinned.target)
+		if err != nil {
+			return nil, err
+		}
+		after, err := statSocketTarget(pinned.target)
+		if err != nil || after != pinned {
+			_ = conn.Close()
+			if err != nil {
+				return nil, err
+			}
+			return nil, dialUnixError(errDaemonSocketChanged)
+		}
+		return conn, nil
+	}
+	before, err := resolveSocketStamp(socket)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", before.target)
+	if err != nil {
+		return nil, err
+	}
+	after, err := statSocketTarget(before.target)
+	if err != nil || after != before {
+		_ = conn.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, dialUnixError(errDaemonSocketChanged)
+	}
+	if out, ok := ctx.Value(socketCaptureKey{}).(*ublkdSocketStamp); ok && out != nil {
+		*out = before
+	}
+	return conn, nil
 }
 
 // ublkdDevice is one device entry returned by /v1/list (and the shape shared
@@ -171,17 +275,28 @@ func (c *ublkdClient) Release(ctx context.Context, devID int) error {
 
 // List enumerates the devices currently served by the daemon.
 func (c *ublkdClient) List(ctx context.Context) ([]ublkdDevice, error) {
-	return c.listWithBudget(ctx, c.dialRetryBudget)
+	devices, _, err := c.listGeneration(ctx, c.dialRetryBudget)
+	return devices, err
 }
 
-func (c *ublkdClient) listWithBudget(ctx context.Context, budget time.Duration) ([]ublkdDevice, error) {
+func (c *ublkdClient) listGeneration(ctx context.Context, budget time.Duration) ([]ublkdDevice, ublkdSocketStamp, error) {
 	var devices []ublkdDevice
+	var stamp ublkdSocketStamp
+	captureCtx := context.WithValue(ctx, socketCaptureKey{}, &stamp)
 	err := ublkd.RetryDial(ctx, budget, func() error {
+		stamp = ublkdSocketStamp{}
 		var callErr error
-		devices, callErr = ublkd.List(ctx, c.httpClient)
+		devices, callErr = ublkd.List(captureCtx, c.httpClient)
 		return callErr
 	})
-	return devices, err
+	return devices, stamp, err
+}
+
+func (c *ublkdClient) releaseGeneration(ctx context.Context, devID int, stamp ublkdSocketStamp) error {
+	if stamp.target != "" {
+		ctx = context.WithValue(ctx, socketPinKey{}, stamp)
+	}
+	return c.Release(ctx, devID)
 }
 
 func (c *ublkdClient) do(ctx context.Context, method, path string, input, output any) error {
