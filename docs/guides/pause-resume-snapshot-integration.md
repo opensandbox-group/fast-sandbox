@@ -52,8 +52,7 @@ the task (`UNIMPLEMENTED` on the snapshot trigger, a `SnapshotUnsupported`
 
 ### Pause
 
-`PauseSandbox` records the desired state `spec.state=Paused` and returns as
-soon as the intent is durable. It does **not** wait for the checkpoint.
+`PauseSandbox` persists `spec.state=Paused` and synchronously waits until the checkpoint reaches its consumable point, releases the source Firecracker VM, ublk device, and durable assignment, and returns the finalized `SandboxInfo` with `checkpoint` populated. On the OverlayBD (OCI) path, `PauseSandbox` returns as soon as local pack and cache pinning finish (`RUNTIME_STATE_PUBLISHING`, `checkpoint.publish_state=CHECKPOINT_PUBLISH_STATE_PUBLISHING`) while remote registry upload continues in the background; on Native/S3 pools or older Fastlets (`local_consumable=false`), it waits until remote upload finishes (`RUNTIME_STATE_PAUSED`, `CHECKPOINT_PUBLISH_STATE_PUBLISHED`). Align the RPC deadline with `CreateSandbox` (for example, 2 minutes). Client timeouts or disconnects never cancel an in-flight capture task: the controller finishes convergence asynchronously and replaying `PauseSandbox` is idempotent.
 
 ```proto
 PauseSandbox(
@@ -68,7 +67,7 @@ Request fields:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `request_id` | No | Idempotency/tracing key. Pause is a desired state, so replaying an effective pause is naturally idempotent and returns the current state. |
+| `request_id` | No | Idempotency/tracing key. Pause is a desired state, so replaying an effective pause (including when already `PUBLISHING` or `PAUSED`) is idempotent and returns the current state. |
 | `sandbox.namespaced_name` | Yes | Target Sandbox. An omitted namespace resolves to the server default. |
 | `sandbox.expected_uid` | Recommended | Rejects with `Aborted` if the Sandbox was deleted and recreated under the same name. Always send it if you hold the UID from create. |
 | `expected_generation` | Optional | CAS against concurrent spec updates; `Aborted` on mismatch. |
@@ -78,55 +77,46 @@ Rejection codes:
 | Code | Condition |
 | --- | --- |
 | `InvalidArgument` | Missing reference, malformed `request_id` |
-| `NotFound` | Sandbox does not exist |
-| `FailedPrecondition` | Sandbox is being deleted, or its runtime is `Stopped`/`Stopping`/`Failed` (only a live runtime can be paused; an in-flight create may be paused and simply waits for Ready) |
-| `Aborted` | `expected_uid` or `expected_generation` fence mismatch |
+| `NotFound` | Sandbox does not exist (or the assigned Fastlet no longer manages the runtime) |
+| `FailedPrecondition` | Sandbox is being deleted, its runtime is not `Ready` (confirmed against the live assigned Fastlet when CR status lags), or another snapshot is currently dumping the Sandbox |
+| `Unimplemented` | The pool's runtime does not support checkpoints (pre-release rejection rolls `spec.state` back to `Running`) |
+| `ResourceExhausted` | Insufficient local storage or pinned-cache budget on the producing Fastlet before release (rolls `spec.state` back to `Running`) |
+| `Aborted` | `expected_uid`, `expected_generation`, or deterministic Fastlet fence mismatch (pre-release conflict rolls `spec.state` back to `Running`) |
+| `DeadlineExceeded` / `Canceled` | Caller context expired before reaching the consumable point; `spec.state=Paused` stays persisted so the controller finishes convergence |
 
 ### Observe the pause converging
 
-Completion is asynchronous. Poll `GetSandbox` (or watch the Sandbox status)
-and surface this state machine to your caller:
+Because `PauseSandbox` returns at the consumable point, callers can invoke `ResumeSandbox` immediately upon a `PUBLISHING` or `PAUSED` return without polling `GetSandbox`. Callers that require remote durability (cold-storage safety) can continue polling `GetSandbox` (or watching the Sandbox status) until `PAUSED`:
 
 ```text
-runtime_state: READY ──► PAUSING ──► PAUSED
-                                │
-        runtime keeps serving ──┘  (the checkpoint must be durable first)
+runtime_state: READY ──► PAUSING ──► PUBLISHING ──► PAUSED
+                            │             │
+    runtime keeps serving ──┘             └── runtime + assignment released;
+    (local pin or remote store first)         background OCI push converges to PAUSED
 ```
 
-- `PAUSING`: the dump/upload is running. `checkpoint` is populated as soon as
-  the artifact set is durable; the runtime is still being released. Not
-  resumable yet.
-- `PAUSED`: the checkpoint is complete, the runtime and its durable
-  assignment are released, and no Fastlet capacity is occupied. The aggregate
-  `Ready` condition flips to `False` with reason `Suspended`, and the
-  `Suspended` condition is `True`.
-- `checkpoint` is authoritative only while the runtime state is `PAUSING`,
-  `PAUSED`, or `RESUMING` (`CheckpointInfo`: `checkpoint_id`, `manifest_ref`,
-  `artifact_digest`, `size_bytes`, `paused_unix_seconds`, `fastlet_name`).
+- `PAUSING`: the local dump/pack (and, on non-local paths, upload) is running. The runtime keeps serving until the checkpoint is persisted; not resumable yet.
+- `PUBLISHING`: OCI local pack and hardlink pinning succeeded, `checkpoint` is populated with `publish_state=CHECKPOINT_PUBLISH_STATE_PUBLISHING`, and the source runtime and assignment are already released (zero Fastlet compute capacity occupied). Resuming is immediately allowed via hard affinity to the producing Fastlet while the background OCI upload continues. The `Ready` condition is `False` with reason `Publishing` and `Suspended` is `False` with reason `CheckpointLocalPublishing`.
+- `PAUSED`: the checkpoint is remote-durable (`publish_state=CHECKPOINT_PUBLISH_STATE_PUBLISHED`), the runtime and its durable assignment are released, and no Fastlet capacity is occupied. The aggregate `Ready` condition is `False` with reason `Suspended`, and the `Suspended` condition is `True` with reason `CheckpointPublished`.
+- `checkpoint` is authoritative only while the runtime state is `PAUSING`, `PUBLISHING`, `PAUSED`, or `RESUMING` (`CheckpointInfo`: `checkpoint_id`, `manifest_ref`, `artifact_digest`, `size_bytes`, `paused_unix_seconds`, `fastlet_name`, `publish_state`).
 
-A paused Sandbox has no placement, so `GetSandbox` serves the durable CRD
-projection instead of a live Fastlet inspection — the read never fails
-because the runtime is gone.
+A `PUBLISHING` or `PAUSED` Sandbox has no placement, so `GetSandbox` serves the durable CRD projection instead of a live Fastlet inspection — the read never fails because the runtime is gone.
 
-Failure behavior: the runtime keeps serving through every pause failure (the
-dump resumes the VM on each failure path). The controller retries with a new
-attempt epoch (`status.runtime.pauseAttempt`); a deterministic rejection
-surfaces as a `Ready` condition reason such as `PauseUnsupported`. Do not
-treat `PAUSING` as downtime, and do not time out the pause before the
-checkpoint is durable.
+Failure behavior: before the runtime is released (`PAUSING`), the runtime keeps serving through every pause failure (the dump resumes the VM on each failure path). Pre-release deterministic rejections roll `spec.state` back to `Running` via generation-fenced CAS; transient controller retries advance `status.runtime.pauseAttempt`. After the runtime is released into `PUBLISHING`, the producing Fastlet retries transient OCI upload errors in place with bounded backoff; if the producing Fastlet Pod is permanently deleted or replaced (or the upload task fails terminally) before reaching `PAUSED`, the controller transitions the Sandbox to `Failed` with reason `CheckpointPublishLost` instead of silently cold-booting a blank Sandbox.
 
-While paused, remember for your user-facing model:
+While paused or publishing, remember for your user-facing model:
 
-- `expireTime` still applies — a paused Sandbox can expire;
-- `CreateSandboxSnapshot` on this Sandbox is rejected (it requires a running
-  runtime);
+- `expireTime` still applies — a `PUBLISHING` or `PAUSED` Sandbox can expire;
+- `CreateSandboxSnapshot` on this Sandbox is rejected (it requires a running runtime);
 - reset (`resetRevision`) and expiry drop the checkpoint lineage;
 - deletion removes the checkpoint together with the object.
 
 ### Resume
 
-`ResumeSandbox` flips the desired state back to `Running` and schedules the
-recorded checkpoint, possibly on a different Fastlet.
+`ResumeSandbox` accepts both `RUNTIME_STATE_PUBLISHING` and `RUNTIME_STATE_PAUSED`, flips the desired state back to `Running`, and schedules the recorded checkpoint. Affinity depends on `checkpoint.publish_state`:
+
+- **`CHECKPOINT_PUBLISH_STATE_PUBLISHING` (hard affinity / `Required`)**: the artifact exists only in the producing Fastlet's pinned local cache. Before mutating `spec.state`, `ResumeSandbox` runs a synchronous placement precheck against the producing `(fastlet_name, fastlet_pod_uid)`. If the target Fastlet is full, not ready/draining, incompatible, or gone, `ResumeSandbox` returns the explicit gRPC error below without mutating `spec.state`, leaving the Sandbox cleanly in `PUBLISHING`.
+- **`CHECKPOINT_PUBLISH_STATE_PUBLISHED` (soft affinity / `Preferred`)**: the artifact is remote-durable. Placement prefers the producing Fastlet before Top-K truncation for warm local cache hits and falls back seamlessly to another eligible Fastlet (pulling from the registry) if needed.
 
 ```proto
 ResumeSandbox(
@@ -134,45 +124,42 @@ ResumeSandbox(
   sandbox                = { namespaced_name = { namespace: "default", name: "my-sandbox" },
                              expected_uid    = "<uid>" },
   expected_generation    = 8,
-  expected_checkpoint_id = "<checkpoint_id-from-GetSandbox>"
+  expected_checkpoint_id = "<checkpoint_id-from-PauseSandbox-or-GetSandbox>"
 )
 ```
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `expected_checkpoint_id` | Recommended | Fences the resume against a re-pause that happened between your `GetSandbox` and this call; mismatch returns `Aborted`. |
+| `expected_checkpoint_id` | Recommended | Fences the resume against a re-pause that happened between your `PauseSandbox`/`GetSandbox` and this call; mismatch returns `Aborted`. |
 | `expected_generation`, `expected_uid` | Optional | Same CAS fences as pause. |
 
 Rejection codes:
 
 | Code | Condition |
 | --- | --- |
-| `FailedPrecondition` | The Sandbox is durably `Paused` with **no** recorded checkpoint (resume is impossible; a fresh instance requires `resetRevision`), or the Sandbox is being deleted |
+| `ResourceExhausted` | `Publishing` checkpoint precheck failed because the producing Fastlet is at capacity (`AffinityFastletFull`); `spec.state` is not modified. Retry later or wait for `PAUSED` to enable cross-host resume |
+| `Unavailable` | `Publishing` checkpoint precheck failed because the producing Fastlet is draining, not ready, or has stale telemetry (`AffinityFastletNotReady`); `spec.state` is not modified |
+| `FailedPrecondition` | The Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), the Sandbox is being deleted, or `Publishing` checkpoint precheck failed because the producing Fastlet is gone/replaced (`AffinityFastletGone`) or incompatible (`AffinityFastletIncompatible`); `spec.state` is not modified |
 | `Aborted` | Fence mismatches, including `expected_checkpoint_id` |
-| — | Resuming a Sandbox that is already `Running` (or one whose pause is still converging) is an idempotent success; before the runtime is released it simply cancels the pause |
+| — | Resuming a Sandbox that is already `Running` (or one whose pause is still converging before release) is an idempotent success; before the runtime is released it simply cancels the pause |
 
 Observe completion the same way:
 
 ```text
-runtime_state: PAUSED ──► RESUMING ──► READY
+runtime_state: PUBLISHING / PAUSED ──► RESUMING ──► READY
 ```
+
+If a `Publishing` checkpoint hits a capacity or reachability race after `spec.state=Running` is committed, the controller never drifts to another Fastlet: the Sandbox remains in `RESUMING` with retryable `Ready=False` condition reasons (`AffinityFastletFull`, `AffinityFastletUnavailable`). On each retry tick, the controller opportunistically probes the producing Fastlet; if the background upload has reached `Succeeded`, it automatically promotes `checkpoint.publish_state` to `Published` and unlocks cross-host fallback. If the producing Fastlet Pod is permanently lost before the upload succeeds, the Sandbox transitions to `Failed` with reason `CheckpointPublishLost`.
 
 Integration obligations when `READY` returns:
 
-- The one-shot checkpoint is consumed: `checkpoint` is cleared. A second
-  resume of the same paused period is impossible.
-- The Sandbox may be on a different Fastlet: the route generation advanced,
-  so every previously resolved endpoint and route credential is stale. Drop
-  cached `ResolveEndpoint` results taken before the pause and re-resolve.
-- The first restore on a node pulls the artifact set from the store
-  (seconds to minutes for multi-GiB sets); later restores on that node are
-  fast. Size the user-visible resume timeout accordingly.
+- The one-shot checkpoint is consumed: `checkpoint` is cleared. If the checkpoint was still `Publishing`, the controller also best-effort cancels the now-superseded background OCI upload on the producing Fastlet. A second resume of the same paused period is impossible.
+- The Sandbox may be on a different Fastlet (for `Published` resumes): the route generation advanced, so every previously resolved endpoint and route credential is stale. Drop cached `ResolveEndpoint` results taken before the pause and re-resolve.
+- A local-cache restore on the producing Fastlet (including `Publishing` resumes) avoids remote pulls; the first cross-host restore on another node pulls the artifact set from the store (seconds to minutes for multi-GiB sets). Size the user-visible resume timeout accordingly.
 
 ### Snapshot
 
-`CreateSandboxSnapshot` takes a live checkpoint of a Ready Sandbox and
-publishes it as a bootable image. It returns after the intent is persisted
-and the snapshot is triggered; it does not wait for the dump.
+`CreateSandboxSnapshot` takes a live checkpoint of a Ready Sandbox and publishes it as a bootable image. On the OverlayBD (OCI) path it synchronously waits until the artifact reaches its consumable point (`Publishing` with `local_consumable=true`, or `Succeeded` on non-local paths) and persists the status before returning, so callers can pass the returned `manifest_ref` (or snapshot name for `CreateRootfsSandbox`) immediately without polling `GetSandboxSnapshot`. Align the RPC deadline with `CreateSandbox` (for example, 2 minutes).
 
 ```proto
 CreateSandboxSnapshot(
@@ -298,10 +285,11 @@ Status mapping between the surfaces:
 | Concept | FastPath v2 | Sandbox CR / SandboxSnapshot CR |
 | --- | --- | --- |
 | Desired state | `SandboxInfo.state` (`RUNNING`/`PAUSED`) | `spec.state` (`Running`/`Paused`) |
-| Runtime state | `runtime.state` (`PAUSING`/`PAUSED`/`RESUMING`) | `status.runtime.state` |
-| Checkpoint | `SandboxInfo.checkpoint` | `status.runtime.checkpoint` (+ `pauseAttempt`) |
-| Paused condition | `ready=false`, checkpoint set | `Ready=False` reason `Suspended`; `Suspended=True` |
-| Snapshot lifecycle | `SnapshotPhase` | `status.phase` (+ `Completed` condition) |
+| Runtime state | `runtime.state` (`PAUSING`/`PUBLISHING`/`PAUSED`/`RESUMING`) | `status.runtime.state` |
+| Checkpoint | `SandboxInfo.checkpoint` (+ `publish_state`) | `status.runtime.checkpoint` (+ `publishState`, `pauseAttempt`) |
+| Publishing condition | `ready=false`, `runtime.state=PUBLISHING`, `publish_state=PUBLISHING` | `Ready=False` reason `Publishing`; `Suspended=False` reason `CheckpointLocalPublishing` |
+| Paused condition | `ready=false`, `runtime.state=PAUSED`, `publish_state=PUBLISHED` | `Ready=False` reason `Suspended`; `Suspended=True` reason `CheckpointPublished` |
+| Snapshot lifecycle | `SnapshotPhase` (+ `local_consumable`) | `status.phase` (+ `localConsumable`, `Completed` condition) |
 
 Declarative pause/resume has no request fencing: concurrent spec writers can
 race. If your apiserver already serializes user intent, that is equivalent;
@@ -313,9 +301,9 @@ Desired state (`spec.state`) flips between `Running` and `Paused`; the calls
 and patches declare intent, the controller converges the observed states:
 
 ```text
-runtime_state:  READY ──► PAUSING ──► PAUSED ──► RESUMING ──► READY
-                  ▲           │                        (checkpoint cleared)
-                  └───────────┘
+runtime_state:  READY ──► PAUSING ──► PUBLISHING ──► PAUSED ──► RESUMING ──► READY
+                  ▲           │            │                        ▲   (checkpoint cleared;
+                  └───────────┘            └────────────────────────┘    Publishing push canceled)
         dump failures keep the runtime READY and serving; the controller
         retries with a new pauseAttempt epoch (~5 s cadence)
 ```
@@ -326,20 +314,20 @@ Observed runtime states and their meaning:
 | --- | --- |
 | `Unknown` / `Pending` / `Creating` | No observation yet / runtime queued / runtime starting |
 | `Ready` | Running and serving; the only state that accepts snapshots and enters the pause window |
-| `Pausing` | Checkpoint window (dump + upload). The runtime still serves (durable-first) but is **not resumable**; resuming here just cancels the pause |
-| `Paused` | Checkpoint durable in the store, runtime and assignment released, zero Fastlet capacity. `GetSandbox` serves the CRD projection |
-| `Resuming` | A runtime is materializing from the checkpoint (possibly cross-host); `data_plane=PENDING`, old routes are already invalid |
-| `Stopping` / `Stopped` / `Failed` / `Unavailable` | Delete/reset path, terminated, or transiently unobservable |
+| `Pausing` | Checkpoint window (local dump/pack, plus upload on non-local paths). The runtime still serves until persisted and is **not resumable**; resuming here just cancels the pause |
+| `Publishing` | Checkpoint locally pinned on the producing Fastlet, source runtime and assignment released (zero Fastlet compute capacity), background OCI upload in progress. Resumable immediately via hard affinity to the producing Fastlet; `GetSandbox` serves the CRD projection |
+| `Paused` | Checkpoint remote-durable in the store, runtime and assignment released, zero Fastlet capacity. Resumable on any eligible Fastlet (preferring the producing Fastlet); `GetSandbox` serves the CRD projection |
+| `Resuming` | A runtime is materializing from the checkpoint; `data_plane=PENDING`, old routes are already invalid. For `Publishing` checkpoints, retryable obstructions surface `Ready=False` reasons `AffinityFastletFull` or `AffinityFastletUnavailable` without drifting |
+| `Stopping` / `Stopped` / `Failed` / `Unavailable` | Delete/reset path, terminated (including `Failed` with reason `CheckpointPublishLost` if a `Publishing` checkpoint's producing Fastlet Pod is permanently lost before upload completes), or transiently unobservable |
 
-The `Suspended` condition marks the pause lifecycle; it is `True` only for a
-durably paused Sandbox (`Paused`, reason `CheckpointPublished`) — use it as
-the accurate "capacity released" signal:
+The `Suspended` condition marks the pause lifecycle; it is `True` only for a remote-durable paused Sandbox (`Paused`, reason `CheckpointPublished`):
 
 | Status | Reasons | Meaning |
 | --- | --- | --- |
-| `False` | `Resuming`, `CheckpointPublished`, dump-phase codes | Pause window in progress |
-| `False` | `PauseFailed`, `FastletUnavailable`, `PauseWaitingRuntime`, deterministic rejection codes (e.g. `SnapshotUnsupported`) | Pause blocked or rejected; the runtime stays `Ready` and serving |
-| `True` | `CheckpointPublished` | Durably paused: no capacity occupied |
+| `False` | `Resuming`, `CheckpointLocalPublishing`, `CheckpointPublished`, dump-phase codes | Pause window, local `Publishing` upload, or resume in progress |
+| `False` | `PauseFailed`, `FastletUnavailable`, `PauseWaitingRuntime`, deterministic rejection codes (e.g. `SnapshotUnsupported`) | Pause blocked or rejected before release; the runtime stays `Ready` and serving |
+| `False` | `CheckpointPublishLost` | Producing Fastlet Pod or upload was permanently lost during `Publishing` after runtime release; Sandbox is `Failed` (use `resetRevision` or delete) |
+| `True` | `CheckpointPublished` | Remote-durable pause: no capacity occupied and checkpoint is safe in the artifact store |
 | `False` | `Resumed` | Restored from the checkpoint |
 
 Snapshot phases and fences:
@@ -366,11 +354,8 @@ gRPC enums map one-to-one onto CRD status values: `SandboxInfo.runtime.state`
 An apiserver exposing these operations should:
 
 1. Gate the feature to Firecracker pools (check `GetPool().runtime`).
-2. Return immediately to the user after the RPC/patch succeeds — the call
-   acknowledges durable intent, not completion.
-3. Poll `GetSandbox` until `PAUSED` (pause) or `READY` (resume), with
-   timeouts sized for an artifact-store round trip, and expose
-   `runtime_state` plus `checkpoint.size_bytes` as progress.
+2. Size `PauseSandbox` and `CreateSandboxSnapshot` RPC deadlines for synchronous consumable-point completion (for example, 2 minutes, matching `CreateSandbox`). Once `PauseSandbox` returns `PUBLISHING` or `PAUSED` (or `CreateSandboxSnapshot` returns `Publishing` with `local_consumable=true` or `Succeeded`), callers can resume or create immediately without polling.
+3. If your platform requires remote cold-storage durability before reporting a pause as complete, continue polling `GetSandbox` until `PAUSED` (`Suspended=True`, `CheckpointPublished`). For `ResumeSandbox`, handle `ResourceExhausted` / `Unavailable` precheck errors cleanly while in `PUBLISHING`, and poll `GetSandbox` until `READY` with timeouts sized for an artifact-store round trip when resuming cross-host.
 4. On resume success, invalidate every cached endpoint/route credential for
    the Sandbox (route generation advanced) and re-resolve lazily.
 5. Send `expected_uid` on every call, and `expected_generation` /

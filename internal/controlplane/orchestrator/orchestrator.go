@@ -98,6 +98,8 @@ type Orchestrator struct {
 	DisableResourceAwarePlacement bool
 	activeCreatesMu               sync.Mutex
 	activeCreates                 map[types.NamespacedName]int
+	activePausesMu                sync.Mutex
+	activePauses                  map[types.NamespacedName]int
 }
 
 // RuntimeParameters are used only by the declarative Controller to validate a

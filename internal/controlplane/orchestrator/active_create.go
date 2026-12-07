@@ -33,3 +33,31 @@ func (o *Orchestrator) FastPathCreateActive(key types.NamespacedName) bool {
 	defer o.activeCreatesMu.Unlock()
 	return o.activeCreates[key] > 0
 }
+
+// BeginFastPathPause marks synchronous PauseSandbox RPC ownership so the
+// colocated reconciler yields status and runtime mutations until the RPC exits.
+// This is process-local coordination; a crash drops the tracker so the
+// controller finishes convergence seamlessly.
+func (o *Orchestrator) BeginFastPathPause(key types.NamespacedName) func() {
+	o.activePausesMu.Lock()
+	if o.activePauses == nil {
+		o.activePauses = make(map[types.NamespacedName]int)
+	}
+	o.activePauses[key]++
+	o.activePausesMu.Unlock()
+	return sync.OnceFunc(func() {
+		o.activePausesMu.Lock()
+		defer o.activePausesMu.Unlock()
+		if o.activePauses[key] <= 1 {
+			delete(o.activePauses, key)
+		} else {
+			o.activePauses[key]--
+		}
+	})
+}
+
+func (o *Orchestrator) FastPathPauseActive(key types.NamespacedName) bool {
+	o.activePausesMu.Lock()
+	defer o.activePausesMu.Unlock()
+	return o.activePauses[key] > 0
+}

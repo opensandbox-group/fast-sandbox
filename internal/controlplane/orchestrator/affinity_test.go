@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -579,4 +580,78 @@ func TestMalformedPlacementAffinityAnnotationFailsClosed(t *testing.T) {
 			require.ErrorContains(t, err, "placement affinity annotation")
 		})
 	}
+}
+
+func TestPauseCheckpointIDDeterministicAndScoped(t *testing.T) {
+	require.Empty(t, PauseCheckpointID(nil))
+	sandbox := &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-1"), Generation: 3}}
+	first := PauseCheckpointID(sandbox)
+	require.NotEmpty(t, first)
+	require.Equal(t, first, PauseCheckpointID(sandbox))
+	sandbox.Status.Runtime.PauseAttempt = 1
+	require.Equal(t, first, PauseCheckpointID(sandbox), "attempt 0 and attempt 1 normalize identically")
+	sandbox.Status.Runtime.PauseAttempt = 2
+	second := PauseCheckpointID(sandbox)
+	require.NotEqual(t, first, second)
+	sandbox.Generation = 4
+	require.NotEqual(t, second, PauseCheckpointID(sandbox))
+}
+
+func TestCheckResumeAffinityPublishingPrecheck(t *testing.T) {
+	o, _, _, sandbox := newHarness(t)
+	params, err := o.ResolveRuntime(context.Background(), sandbox)
+	require.NoError(t, err)
+
+	registry := placement.NewInMemoryRegistry()
+	o.Registry = registry
+	sandbox.UID = "sandbox-uid-precheck"
+	sandbox.Spec.State = apiv1alpha2.SandboxStatePaused
+	// Rootfs-boot annotation must not trigger CapabilityRootfsBootCreate during resume precheck.
+	sandbox.Annotations[assignment.AnnotationRootfsBootDigest] = "sha256:rootfs"
+	sandbox.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State: apiv1alpha2.RuntimePublishing,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-pub",
+			ManifestRef:    "oci://registry.example/ckpt@sha256:abc",
+			ArtifactDigest: "sha256:abc",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+			FastletName:    "fastlet-pinned",
+			FastletPodUID:  "uid-fastlet-pinned",
+		},
+	}
+
+	// Missing fastlet -> AffinityFastletGone.
+	seedInMemoryFastlet(t, registry, params, "fastlet-other", 0, 10, "alpine:latest")
+	err = o.CheckResumeAffinity(context.Background(), sandbox)
+	var rejErr *placement.AffinityRejectionError
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, placement.AffinityFastletGone, rejErr.Reason)
+
+	// Full pinned fastlet -> AffinityFastletFull.
+	seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 10, 10, "alpine:latest")
+	err = o.CheckResumeAffinity(context.Background(), sandbox)
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, placement.AffinityFastletFull, rejErr.Reason)
+
+	// Draining pinned fastlet -> AffinityFastletNotReady.
+	draining := seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 0, 10, "alpine:latest")
+	draining.DrainRequested = true
+	registry.UpsertPod(draining)
+	err = o.CheckResumeAffinity(context.Background(), sandbox)
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, placement.AffinityFastletNotReady, rejErr.Reason)
+
+	// Eligible pinned fastlet -> succeeds with zero side effects on Sandbox.
+	seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 1, 10, "alpine:latest")
+	require.NoError(t, o.CheckResumeAffinity(context.Background(), sandbox))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, sandbox.Spec.State)
+	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
+	require.NoError(t, envErr)
+	require.Nil(t, envelope)
+
+	// Published checkpoint bypasses hard-affinity precheck even when source fastlet is absent.
+	sandbox.Status.Runtime.Checkpoint.PublishState = apiv1alpha2.CheckpointPublishStatePublished
+	sandbox.Status.Runtime.Checkpoint.FastletName = "fastlet-deleted"
+	sandbox.Status.Runtime.Checkpoint.FastletPodUID = "uid-deleted"
+	require.NoError(t, o.CheckResumeAffinity(context.Background(), sandbox))
 }

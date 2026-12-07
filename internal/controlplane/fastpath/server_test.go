@@ -413,6 +413,11 @@ type fastpathFastlet struct {
 	snapshotInspectErr      error
 	snapshotInspectStatuses []*fastletapi.SnapshotStatus
 	snapshotInspectCalls    int
+	deletedRuntimes         map[string]bool
+	deleteCalls             int
+	deleteSnapReqs          []*fastletapi.DeleteSnapshotRequest
+	createSnapFn            func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error)
+	inspectSnapFn           func(*fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error)
 	invokeResponse          *fastletapi.InvokeHandlerResponse
 	invokeFailure           error
 	invokeRequests          []*fastletapi.InvokeHandlerRequest
@@ -425,6 +430,7 @@ func (f *fastpathFastlet) CreateSandbox(_ context.Context, fastletIP string, req
 	if f.beforeCreate != nil {
 		f.beforeCreate(request)
 	}
+	delete(f.deletedRuntimes, request.Identity.SandboxUID)
 	f.createRequests = append(f.createRequests, request)
 	f.createIPs = append(f.createIPs, fastletIP)
 	if f.createFailure != nil {
@@ -456,6 +462,10 @@ func (f *fastpathFastlet) InspectSandbox(_ context.Context, _ string, request *f
 	if f.inspectError != nil {
 		return nil, f.inspectError
 	}
+	if f.deletedRuntimes[request.Identity.SandboxUID] {
+		failure := &fastletapi.FastletError{Code: fastletapi.ErrorNotFound, Message: "sandbox not found"}
+		return &fastletapi.InspectSandboxResponse{Error: failure}, failure
+	}
 	if f.inspectStatus != nil {
 		copy := *f.inspectStatus
 		return &fastletapi.InspectSandboxResponse{Sandbox: &copy}, nil
@@ -463,7 +473,16 @@ func (f *fastpathFastlet) InspectSandbox(_ context.Context, _ string, request *f
 	return &fastletapi.InspectSandboxResponse{Sandbox: testObservedStatus(request.Identity.SandboxUID, "running", 1, nil)}, nil
 }
 
-func (*fastpathFastlet) DeleteSandbox(context.Context, string, *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+func (f *fastpathFastlet) DeleteSandbox(_ context.Context, _ string, request *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteCalls++
+	if f.deletedRuntimes == nil {
+		f.deletedRuntimes = map[string]bool{}
+	}
+	if request != nil {
+		f.deletedRuntimes[request.Identity.SandboxUID] = true
+	}
 	return &fastletapi.DeleteSandboxResponse{}, nil
 }
 
@@ -472,10 +491,14 @@ func (f *fastpathFastlet) CreateSnapshot(ctx context.Context, _ string, request 
 	snapshotErr := f.snapshotErr
 	snapshotStatus := f.snapshotStatus
 	createFn := f.snapshotCreateFn
+	createSnapFn := f.createSnapFn
 	f.snapshotSpecs = append(f.snapshotSpecs, request.Snapshot)
 	f.mu.Unlock()
 	if createFn != nil {
 		return createFn(ctx, request)
+	}
+	if createSnapFn != nil {
+		return createSnapFn(request)
 	}
 	if snapshotErr != nil {
 		return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects}, snapshotErr
@@ -493,6 +516,19 @@ func (f *fastpathFastlet) CreateSnapshot(ctx context.Context, _ string, request 
 			Snapshot:    &copied,
 		}, nil
 	}
+	if request.Snapshot.Kind == fastletapi.SnapshotKindCheckpoint {
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-" + request.Identity.SnapshotUID,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/checkpoints/" + request.Identity.SnapshotUID + "@sha256:ckpt",
+				ArtifactDigest:  "sha256:ckpt",
+				SizeBytes:       1024,
+			},
+		}, nil
+	}
 	return &fastletapi.CreateSnapshotResponse{
 		Disposition: fastletapi.CreateDispositionCreated,
 		Snapshot: &fastletapi.SnapshotStatus{
@@ -504,8 +540,13 @@ func (f *fastpathFastlet) CreateSnapshot(ctx context.Context, _ string, request 
 
 func (f *fastpathFastlet) InspectSnapshot(_ context.Context, _ string, request *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.snapshotInspectCalls++
+	inspectSnapFn := f.inspectSnapFn
+	if inspectSnapFn != nil {
+		f.mu.Unlock()
+		return inspectSnapFn(request)
+	}
+	defer f.mu.Unlock()
 	if f.snapshotInspectErr != nil {
 		return nil, f.snapshotInspectErr
 	}
@@ -524,7 +565,13 @@ func (f *fastpathFastlet) InspectSnapshot(_ context.Context, _ string, request *
 	}}, nil
 }
 
-func (*fastpathFastlet) DeleteSnapshot(context.Context, string, *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
+func (f *fastpathFastlet) DeleteSnapshot(_ context.Context, _ string, request *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if request != nil {
+		copyReq := *request
+		f.deleteSnapReqs = append(f.deleteSnapReqs, &copyReq)
+	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
 }
 

@@ -1223,6 +1223,7 @@ func sandboxNeedsPlacement(sandbox *apiv1alpha2.Sandbox) bool {
 	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimeStopping ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimeStopped ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimeResuming {
 		return false
@@ -1245,6 +1246,7 @@ func sandboxNeedsResourceCapacity(
 		apiv1alpha2.RuntimeStopping,
 		apiv1alpha2.RuntimeStopped,
 		apiv1alpha2.RuntimePausing,
+		apiv1alpha2.RuntimePublishing,
 		apiv1alpha2.RuntimePaused:
 		return false
 	case apiv1alpha2.RuntimeResuming:
@@ -2867,7 +2869,7 @@ func summarizePoolSandboxes(sandboxes []apiv1alpha2.Sandbox, poolName string) *a
 		switch sandbox.Status.Runtime.State {
 		case apiv1alpha2.RuntimeReady:
 			summary.Running++
-		case apiv1alpha2.RuntimePaused, apiv1alpha2.RuntimePausing:
+		case apiv1alpha2.RuntimePaused, apiv1alpha2.RuntimePausing, apiv1alpha2.RuntimePublishing:
 			summary.Paused++
 		case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeUnavailable:
 			summary.Failed++
