@@ -592,13 +592,87 @@ func TestPauseSandboxStatusWritesFenceOriginalUID(t *testing.T) {
 		}
 		require.NoError(t, k8sClient.Create(context.Background(), replacement))
 
-		_, err := server.finalizeFastPathPausedStatus(context.Background(), original, original.UID, apiv1alpha2.CheckpointPublishStatePublishing)
+		_, err := server.finalizeFastPathPausedStatus(context.Background(), server.Orchestrator, original, original.UID, &apiv1alpha2.CheckpointStatus{CheckpointID: "ckpt-1"}, apiv1alpha2.CheckpointPublishStatePublishing)
 		require.Equal(t, codes.Aborted, status.Code(err))
 
 		var persisted apiv1alpha2.Sandbox
 		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-recreated-final"}, &persisted))
 		require.Equal(t, types.UID("uid-replacement-2"), persisted.UID)
 		require.Empty(t, persisted.Status.Runtime.State, "UID-fenced status patch must not overwrite replacement Sandbox")
+	})
+
+	t.Run("concurrent-reset-before-final-status-write-aborts-and-cancels-upload", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-reset-final", Namespace: "default", UID: types.UID("uid-reset-final"), Generation: 2},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		key := types.NamespacedName{Namespace: "default", Name: "sandbox-reset-final"}
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		// Simulate reconcileReset having cleared the checkpoint and transitioned to RuntimePending.
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePending, Generation: 2}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+		checkpoint := &apiv1alpha2.CheckpointStatus{
+			CheckpointID:       "ckpt-reset",
+			FastletName:        "fastlet-a",
+			FastletPodUID:      "pod-a",
+			PublishState:       apiv1alpha2.CheckpointPublishStatePublishing,
+			RuntimeInstanceID:  "runtime-reset",
+			InstanceGeneration: 1,
+			AssignmentAttempt:  1,
+		}
+		_, err := server.finalizeFastPathPausedStatus(context.Background(), server.Orchestrator, sbx, sbx.UID, checkpoint, apiv1alpha2.CheckpointPublishStatePublishing)
+		require.Equal(t, codes.Aborted, status.Code(err))
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Equal(t, apiv1alpha2.RuntimePending, persisted.Status.Runtime.State, "concurrent reset state must not be overwritten to Publishing/Paused")
+		require.Nil(t, persisted.Status.Runtime.Checkpoint)
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.deleteSnapReqs, 1)
+		require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing)
+		require.Equal(t, "ckpt-reset", fastlet.deleteSnapReqs[0].Identity.SnapshotUID)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("deleted-during-checkpoint-capture-returns-notfound-and-cancels-upload", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-deleted-capture"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sandbox-deleted-capture"}
+
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			var old apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &old))
+			old.Finalizers = nil
+			require.NoError(t, k8sClient.Update(context.Background(), &old))
+			require.NoError(t, k8sClient.Delete(context.Background(), &old))
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+					Phase:           fastletapi.SnapshotPhasePublishing,
+					LocalConsumable: true,
+					ManifestRef:     "oci://registry.example/checkpoints/del@sha256:del",
+					ArtifactDigest:  "sha256:del",
+					SizeBytes:       1024,
+				},
+			}, nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-deleted-capture"},
+				ExpectedUid:    created.Sandbox.Identity.Uid,
+			},
+		})
+		require.Equal(t, codes.NotFound, status.Code(err))
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.deleteSnapReqs, 1)
+		require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing, "API NotFound during checkpoint persist must cancel the orphaned upload")
+		fastlet.mu.Unlock()
 	})
 }
 

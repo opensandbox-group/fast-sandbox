@@ -14,13 +14,15 @@ import (
 var pauseCmd = &cobra.Command{
 	Use:   "pause <sandbox-name>",
 	Short: "Pause (checkpoint) a sandbox and release its runtime",
-	Long: `Pause a running sandbox: the controller checkpoints its memory and rootfs to
-the artifact store, releases the Fastlet runtime, and keeps the Sandbox object
+	Long: `Pause a running sandbox: Fast Sandbox checkpoints its memory and rootfs,
+releases the Fastlet runtime and assignment, and keeps the Sandbox object
 (same name/UID) as the resume ticket.
 
-The call returns as soon as the desired state is persisted. Completion is
-asynchronous: poll with "fastctl get <sandbox-name>" until the runtime state is
-PAUSED and status.runtime.checkpoint is populated.`,
+The call waits until the checkpoint reaches its consumable point (PUBLISHING
+with local cache pinning on the OCI path, or PAUSED once remote upload
+finishes on non-local paths) and returns the populated checkpoint info. While
+in PUBLISHING, background upload continues to PAUSED and the sandbox can be
+resumed immediately.`,
 	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		sandboxName := args[0]
@@ -39,8 +41,11 @@ PAUSED and status.runtime.checkpoint is populated.`,
 			klog.ErrorS(err, "PauseSandbox request failed", "sandboxName", sandboxName, "namespace", namespace)
 			exitWithError(err)
 		}
-		fmt.Printf("Sandbox %s pause requested\n", sandboxName)
-		fmt.Printf("  state: %s (watch status.runtime.state until PAUSED)\n", response.GetSandbox().GetState())
+		fmt.Printf("Sandbox %s paused\n", sandboxName)
+		fmt.Printf("  state: %s  runtime: %s\n", response.GetSandbox().GetState(), response.GetSandbox().GetRuntime().GetState())
+		if ckpt := response.GetSandbox().GetCheckpoint(); ckpt != nil {
+			fmt.Printf("  checkpoint: %s  publishState: %s\n", ckpt.GetCheckpointId(), ckpt.GetPublishState())
+		}
 	},
 }
 
