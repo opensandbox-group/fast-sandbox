@@ -553,7 +553,7 @@ func (r *InMemoryRegistry) SelectCandidates(request CandidateRequest, k int) ([]
 
 func (r *InMemoryRegistry) selectRequired(request CandidateRequest, staleAfter time.Duration) ([]FastletInfo, error) {
 	reject := func(reason AffinityRejectionReason, message string) ([]FastletInfo, error) {
-		recordPlacementAffinity(AffinityRequired, string(reason))
+		RecordPlacementAffinity(AffinityRequired, string(reason))
 		return nil, &AffinityRejectionError{
 			Reason:      reason,
 			FastletName: request.Affinity.FastletName,
@@ -586,7 +586,7 @@ func (r *InMemoryRegistry) selectRequired(request CandidateRequest, staleAfter t
 		}
 	}
 
-	recordPlacementAffinity(AffinityRequired, "hit")
+	RecordPlacementAffinity(AffinityRequired, "hit")
 	return []FastletInfo{selected}, nil
 }
 
@@ -742,9 +742,9 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	selectedImageHit := eligibleCount > 0 && ranked[0].imageHit
 	if wantPreferred {
 		if eligibleCount > 0 && ranked[0].affinityHit {
-			recordPlacementAffinity(AffinityPreferred, "hit")
+			RecordPlacementAffinity(AffinityPreferred, "hit")
 		} else {
-			recordPlacementAffinity(AffinityPreferred, "miss")
+			RecordPlacementAffinity(AffinityPreferred, "miss")
 		}
 	}
 	if k > 0 && len(ranked) > k {

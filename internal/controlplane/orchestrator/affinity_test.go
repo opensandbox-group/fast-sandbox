@@ -463,3 +463,120 @@ func TestObserveCheckpointFallsBackToLiveAssignmentWhilePausing(t *testing.T) {
 	require.Equal(t, int64(2), inspectedReq.Identity.Sandbox.InstanceGeneration)
 	require.Equal(t, int64(4), inspectedReq.Identity.Sandbox.AssignmentAttempt)
 }
+
+func TestSelectCandidatesNilRegistryRequiredReturnsGone(t *testing.T) {
+	o, _, _, sandbox := newHarness(t)
+	o.Registry = nil
+
+	candidates, err := o.FastPathCandidatesWithAffinity(sandbox, "req-nil", RuntimeParameters{}, nil, placement.FastletAffinity{
+		Mode:        placement.AffinityRequired,
+		FastletName: "fastlet-a",
+		PodUID:      "pod-a",
+	})
+	require.Nil(t, candidates)
+	var rejErr *placement.AffinityRejectionError
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, placement.AffinityFastletGone, rejErr.Reason)
+}
+
+func TestCreateRuntimeMismatchedAssignmentRejectsAndReassignRecoversToPinnedTarget(t *testing.T) {
+	o, _, fastletClient, sandbox := newHarness(t)
+	params, err := o.ResolveRuntime(context.Background(), sandbox)
+	require.NoError(t, err)
+	sandbox.UID = "sandbox-uid-mismatch"
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(sandbox, assignment.PlacementAffinity{
+		Mode:          assignment.PlacementAffinityModeRequired,
+		FastletName:   "fastlet-pinned",
+		FastletPodUID: "uid-fastlet-pinned",
+	}))
+
+	registry := placement.NewInMemoryRegistry()
+	o.Registry = registry
+	wrong := seedInMemoryFastlet(t, registry, params, "fastlet-wrong", 0, 10, "alpine:latest")
+	seedInMemoryFastlet(t, registry, params, "fastlet-third", 0, 10, "alpine:latest")
+	seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 10, 10, "ubuntu:24.04")
+
+	envelope, err := AssignmentForCandidate(wrong, 1, 1, 1, "runtime-wrong")
+	require.NoError(t, err)
+	require.NoError(t, assignment.SetAssignmentAnnotation(sandbox, envelope))
+	require.NoError(t, o.Client.Create(context.Background(), sandbox))
+
+	createCalled := false
+	fastletClient.create = func(string, *fastletapi.CreateSandboxRequest) (*fastletapi.CreateSandboxResponse, error) {
+		createCalled = true
+		return nil, nil
+	}
+
+	// CreateRuntime refuses to dispatch to fastlet-wrong when affinity pins fastlet-pinned.
+	_, err = o.CreateRuntime(context.Background(), sandbox)
+	require.False(t, createCalled)
+	var rejErr *placement.AffinityRejectionError
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, placement.AffinityFastletGone, rejErr.Reason)
+
+	// While fastlet-pinned is full, Reassign never drifts to fastlet-third.
+	_, moved, err := o.ReassignDeclarativeAfterRejection(context.Background(), sandbox, string(sandbox.UID))
+	require.False(t, moved)
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, placement.AffinityFastletFull, rejErr.Reason)
+
+	// Once fastlet-pinned has capacity, Reassign CASes directly to fastlet-pinned.
+	seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 9, 10, "ubuntu:24.04")
+	updated, moved, err := o.ReassignDeclarativeAfterRejection(context.Background(), sandbox, string(sandbox.UID))
+	require.NoError(t, err)
+	require.True(t, moved)
+	after, err := assignment.AssignmentFromAnnotation(updated)
+	require.NoError(t, err)
+	require.Equal(t, "fastlet-pinned", after.FastletName)
+	require.Equal(t, "uid-fastlet-pinned", after.FastletPodUID)
+}
+
+func TestMalformedPlacementAffinityAnnotationFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*Orchestrator, *apiv1alpha2.Sandbox) error
+	}{
+		{
+			name: "AssignDeclarative",
+			call: func(o *Orchestrator, s *apiv1alpha2.Sandbox) error {
+				_, _, err := o.AssignDeclarative(context.Background(), s, string(s.UID))
+				return err
+			},
+		},
+		{
+			name: "ReassignDeclarativeAfterRejection",
+			call: func(o *Orchestrator, s *apiv1alpha2.Sandbox) error {
+				_, _, err := o.ReassignDeclarativeAfterRejection(context.Background(), s, string(s.UID))
+				return err
+			},
+		},
+		{
+			name: "CreateRuntime",
+			call: func(o *Orchestrator, s *apiv1alpha2.Sandbox) error {
+				_, err := o.CreateRuntime(context.Background(), s)
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, registry, _, sandbox := newHarness(t)
+			params, err := o.ResolveRuntime(context.Background(), sandbox)
+			require.NoError(t, err)
+			sandbox.UID = "sandbox-uid-malformed"
+			sandbox.Annotations[assignment.AnnotationPlacementAffinity] = "{not-valid-json"
+			candidate := candidateFor(params)
+			registry.candidates = []placement.FastletInfo{candidate}
+			registry.fastlets[candidate.ID] = candidate
+			if tc.name != "AssignDeclarative" {
+				envelope, err := AssignmentForCandidate(candidate, 1, 1, 1, "runtime-a")
+				require.NoError(t, err)
+				require.NoError(t, assignment.SetAssignmentAnnotation(sandbox, envelope))
+			}
+			require.NoError(t, o.Client.Create(context.Background(), sandbox))
+
+			err = tc.call(o, sandbox)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "placement affinity annotation")
+		})
+	}
+}

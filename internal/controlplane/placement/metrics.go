@@ -93,6 +93,9 @@ func recordTopK(watched, eligible int, requestedImage string, selectedImageHit b
 	imageAffinityResult.WithLabelValues(result).Inc()
 }
 
-func recordPlacementAffinity(mode AffinityMode, result string) {
+// RecordPlacementAffinity records a bounded-label placement affinity outcome.
+// Orchestrator-level hard-affinity rejections (such as ReserveLocal conflicts)
+// share this counter with registry-level selections.
+func RecordPlacementAffinity(mode AffinityMode, result string) {
 	placementAffinityResult.WithLabelValues(string(mode), result).Inc()
 }

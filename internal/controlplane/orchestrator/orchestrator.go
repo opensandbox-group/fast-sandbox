@@ -329,6 +329,7 @@ func requiredCreateCapability(sandbox *apiv1alpha2.Sandbox) string {
 func (o *Orchestrator) selectCandidates(request placement.CandidateRequest) ([]placement.FastletInfo, error) {
 	if o.Registry == nil {
 		if request.Affinity.Mode == placement.AffinityRequired {
+			placement.RecordPlacementAffinity(placement.AffinityRequired, string(placement.AffinityFastletGone))
 			return nil, &placement.AffinityRejectionError{
 				Reason:      placement.AffinityFastletGone,
 				FastletName: request.Affinity.FastletName,
@@ -457,19 +458,18 @@ func validateResolvedResourceAnnotations(sandbox *apiv1alpha2.Sandbox, parameter
 
 // ReassignDeclarativeAfterRejection atomically moves a durable assignment to
 // a different eligible Fastlet. Sandboxes bound by hard placement affinity
-// never drift to another Fastlet. When no alternative exists it deliberately
-// preserves the current annotation, so CRD-first never exposes an unassigned
-// window between rejection and a later Pool scale-up or heartbeat refresh.
+// never drift away from their pinned Fastlet; if a durable assignment somehow
+// points elsewhere before any runtime runs, it may only CAS back to the single
+// required target. When no alternative exists it deliberately preserves the
+// current annotation, so CRD-first never exposes an unassigned window between
+// rejection and a later Pool scale-up or heartbeat refresh.
 func (o *Orchestrator) ReassignDeclarativeAfterRejection(ctx context.Context, sandbox *apiv1alpha2.Sandbox, stableKey string) (*apiv1alpha2.Sandbox, bool, error) {
 	if sandbox == nil || sandbox.UID == "" {
 		return nil, false, errors.New("persisted Sandbox UID is required")
 	}
-	_, hasRequiredAffinity, err := RequiredAffinity(sandbox)
+	required, hasRequiredAffinity, err := RequiredAffinity(sandbox)
 	if err != nil {
 		return nil, false, err
-	}
-	if hasRequiredAffinity {
-		return sandbox.DeepCopy(), false, nil
 	}
 	current, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
@@ -478,7 +478,14 @@ func (o *Orchestrator) ReassignDeclarativeAfterRejection(ctx context.Context, sa
 	if current == nil {
 		return sandbox.DeepCopy(), false, nil
 	}
-	candidates, _, err := o.Candidates(ctx, sandbox, stableKey)
+	var affinity placement.FastletAffinity
+	if hasRequiredAffinity {
+		if current.FastletName == required.FastletName && current.FastletPodUID == required.PodUID {
+			return sandbox.DeepCopy(), false, nil
+		}
+		affinity = required
+	}
+	candidates, _, err := o.CandidatesWithAffinity(ctx, sandbox, stableKey, affinity)
 	if errors.Is(err, ErrNoCandidate) {
 		return sandbox.DeepCopy(), false, nil
 	}
@@ -563,6 +570,7 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 		return nil, err
 	}
 	if hasRequiredAffinity && (envelope.FastletName != requiredAffinity.FastletName || envelope.FastletPodUID != requiredAffinity.PodUID) {
+		placement.RecordPlacementAffinity(placement.AffinityRequired, string(placement.AffinityFastletGone))
 		return nil, &placement.AffinityRejectionError{
 			Reason:      placement.AffinityFastletGone,
 			FastletName: requiredAffinity.FastletName,
@@ -676,6 +684,7 @@ func (o *Orchestrator) reserveLocalForCreate(
 		return func() { local.ReleaseLocal(fastlet.ID, demand) }, nil
 	}
 	if hasRequiredAffinity {
+		placement.RecordPlacementAffinity(placement.AffinityRequired, string(placement.AffinityFastletFull))
 		return nil, &placement.AffinityRejectionError{
 			Reason:      placement.AffinityFastletFull,
 			FastletName: requiredAffinity.FastletName,
