@@ -78,6 +78,7 @@ type FastletClient interface {
 type Registry interface {
 	ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error
 	TopK(placement.CandidateRequest, int) []placement.FastletInfo
+	SelectCandidates(placement.CandidateRequest, int) ([]placement.FastletInfo, error)
 	GetFastletByID(placement.FastletID) (placement.FastletInfo, bool)
 	RecordFeedback(placement.FastletID, placement.LocalFeedback)
 }
@@ -225,20 +226,25 @@ func ResolveSandboxResources(pool *apiv1alpha2.SandboxPool, sandbox *apiv1alpha2
 }
 
 func (o *Orchestrator) Candidates(ctx context.Context, sandbox *apiv1alpha2.Sandbox, stableKey string) ([]placement.FastletInfo, RuntimeParameters, error) {
+	return o.CandidatesWithAffinity(ctx, sandbox, stableKey, placement.FastletAffinity{})
+}
+
+func (o *Orchestrator) CandidatesWithAffinity(ctx context.Context, sandbox *apiv1alpha2.Sandbox, stableKey string, affinity placement.FastletAffinity) ([]placement.FastletInfo, RuntimeParameters, error) {
 	parameters, err := o.ResolveRuntime(ctx, sandbox)
 	if err != nil {
 		return nil, RuntimeParameters{}, err
 	}
-	candidates := o.topK(placement.CandidateRequest{
+	candidates, err := o.selectCandidates(placement.CandidateRequest{
 		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef, PoolUID: parameters.PoolUID,
 		RuntimeName: parameters.RuntimeName, RuntimeProfileHash: parameters.RuntimeProfileHash,
 		ResourceProfileHash: parameters.ResourceProfileHash, InfraRevision: parameters.InfraRevision,
 		FastletRevision: parameters.FastletRevision,
 		ResourceMode:    o.EffectivePlacementMode(parameters.ResourceMode), Demand: parameters.ResourceDemand,
 		Image: sandbox.Spec.Image, StableKey: stableKey, RequiredCapability: requiredCreateCapability(sandbox),
+		Affinity: affinity,
 	})
-	if len(candidates) == 0 {
-		return nil, parameters, ErrNoCandidate
+	if err != nil {
+		return nil, parameters, err
 	}
 	return candidates, parameters, nil
 }
@@ -252,21 +258,24 @@ func (o *Orchestrator) FastPathCandidates(sandbox *apiv1alpha2.Sandbox, stableKe
 // FastPathCandidatesMatching filters before Top-K without additional Kubernetes IO.
 // Exclusions are scoped to this create and do not change Registry admission.
 func (o *Orchestrator) FastPathCandidatesMatching(sandbox *apiv1alpha2.Sandbox, stableKey string, parameters RuntimeParameters, excluded map[placement.FastletID]struct{}) ([]placement.FastletInfo, error) {
+	return o.FastPathCandidatesWithAffinity(sandbox, stableKey, parameters, excluded, placement.FastletAffinity{})
+}
+
+// FastPathCandidatesWithAffinity applies native Required/Preferred Fastlet
+// affinity in the placement registry without issuing Kubernetes API calls.
+func (o *Orchestrator) FastPathCandidatesWithAffinity(sandbox *apiv1alpha2.Sandbox, stableKey string, parameters RuntimeParameters, excluded map[placement.FastletID]struct{}, affinity placement.FastletAffinity) ([]placement.FastletInfo, error) {
 	if sandbox == nil {
 		return nil, errors.New("Sandbox is required")
 	}
-	candidates := o.topK(placement.CandidateRequest{
+	return o.selectCandidates(placement.CandidateRequest{
 		Namespace: sandbox.Namespace, PoolName: sandbox.Spec.PoolRef, PoolUID: parameters.PoolUID,
 		Image: sandbox.Spec.Image, StableKey: stableKey, RequiredCapability: requiredCreateCapability(sandbox),
 		RuntimeName: parameters.RuntimeName, RuntimeProfileHash: parameters.RuntimeProfileHash,
 		ResourceProfileHash: parameters.ResourceProfileHash, InfraRevision: parameters.InfraRevision,
 		FastletRevision: parameters.FastletRevision, ExcludedFastlets: excluded,
 		ResourceMode: o.EffectivePlacementMode(parameters.ResourceMode), Demand: parameters.ResourceDemand,
+		Affinity: affinity,
 	})
-	if len(candidates) == 0 {
-		return nil, ErrNoCandidate
-	}
-	return candidates, nil
 }
 
 // EffectivePlacementMode includes the controller-wide placement switch.
@@ -277,6 +286,39 @@ func (o *Orchestrator) EffectivePlacementMode(mode apiv1alpha2.SandboxResourceMo
 	return mode
 }
 
+// RequiredAffinity returns the durable hard-affinity constraint bound to a
+// Sandbox, if any. A resuming Publishing checkpoint pins its producing Fastlet;
+// an initial create carrying AnnotationPlacementAffinity pins its snapshot
+// Fastlet. A Published checkpoint resume deliberately ignores any initial
+// create annotation so it can fail over to remote artifacts.
+func RequiredAffinity(sandbox *apiv1alpha2.Sandbox) (placement.FastletAffinity, bool, error) {
+	if sandbox == nil {
+		return placement.FastletAffinity{}, false, nil
+	}
+	if checkpoint := ResumeCheckpoint(sandbox); checkpoint != nil {
+		if apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
+			return placement.FastletAffinity{
+				Mode:        placement.AffinityRequired,
+				FastletName: checkpoint.FastletName,
+				PodUID:      string(checkpoint.FastletPodUID),
+			}, true, nil
+		}
+		return placement.FastletAffinity{}, false, nil
+	}
+	pinned, err := assignment.PlacementAffinityFromAnnotation(sandbox)
+	if err != nil {
+		return placement.FastletAffinity{}, false, err
+	}
+	if pinned != nil && pinned.Mode == assignment.PlacementAffinityModeRequired {
+		return placement.FastletAffinity{
+			Mode:        placement.AffinityRequired,
+			FastletName: pinned.FastletName,
+			PodUID:      pinned.FastletPodUID,
+		}, true, nil
+	}
+	return placement.FastletAffinity{}, false, nil
+}
+
 func requiredCreateCapability(sandbox *apiv1alpha2.Sandbox) string {
 	if sandbox.Annotations[assignment.AnnotationRootfsBootDigest] != "" && ResumeCheckpoint(sandbox) == nil {
 		return fastletapi.CapabilityRootfsBootCreate
@@ -284,21 +326,33 @@ func requiredCreateCapability(sandbox *apiv1alpha2.Sandbox) string {
 	return ""
 }
 
-func (o *Orchestrator) topK(request placement.CandidateRequest) []placement.FastletInfo {
+func (o *Orchestrator) selectCandidates(request placement.CandidateRequest) ([]placement.FastletInfo, error) {
 	if o.Registry == nil {
-		return nil
+		if request.Affinity.Mode == placement.AffinityRequired {
+			return nil, &placement.AffinityRejectionError{
+				Reason:      placement.AffinityFastletGone,
+				FastletName: request.Affinity.FastletName,
+				PodUID:      request.Affinity.PodUID,
+				Message:     "placement registry is not configured",
+			}
+		}
+		return nil, ErrNoCandidate
 	}
 	if request.Now.IsZero() {
-		request.Now = time.Now()
-		if o.Now != nil {
-			request.Now = o.Now()
-		}
+		request.Now = o.now()
 	}
 	k := o.TopK
 	if k <= 0 {
 		k = 3
 	}
-	return o.Registry.TopK(request, k)
+	candidates, err := o.Registry.SelectCandidates(request, k)
+	if err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, ErrNoCandidate
+	}
+	return candidates, nil
 }
 
 func AssignmentForCandidate(candidate placement.FastletInfo, attempt, instanceGeneration, routeGeneration int64, runtimeInstanceID string) (assignment.AssignmentEnvelope, error) {
@@ -323,17 +377,14 @@ func AssignmentForCandidate(candidate placement.FastletInfo, attempt, instanceGe
 // first honors any FastPath-written annotation, then performs Pool validation
 // and registry selection only when no durable assignment exists.
 func (o *Orchestrator) AssignDeclarative(ctx context.Context, sandbox *apiv1alpha2.Sandbox, stableKey string) (*apiv1alpha2.Sandbox, bool, error) {
-	return o.AssignDeclarativePreferring(ctx, sandbox, stableKey, "", "")
+	return o.AssignDeclarativeWithAffinity(ctx, sandbox, stableKey, placement.FastletAffinity{})
 }
 
-// AssignDeclarativePreferring is AssignDeclarative with a resume hint: the
-// candidate matching the recorded pausing Fastlet (PodName + PodUID) is moved
-// to the front of the Top-K order, so the checkpoint's node-local cache can
-// serve the restore instead of the full pull. The hint is best-effort — a
-// missing/replaced Fastlet, a drained node, or a rejected candidate degrades
-// to the normal order and rejection retry, and a cache miss falls back to the
-// store pull in the runtime delivery layer.
-func (o *Orchestrator) AssignDeclarativePreferring(ctx context.Context, sandbox *apiv1alpha2.Sandbox, stableKey, preferredFastlet, preferredPodUID string) (*apiv1alpha2.Sandbox, bool, error) {
+// AssignDeclarativeWithAffinity assigns an unassigned Sandbox using native
+// placement affinity (Required or Preferred) before Top-K truncation. When no
+// explicit affinity is passed, any durable hard affinity recorded on the
+// Sandbox (Publishing checkpoint or AnnotationPlacementAffinity) is enforced.
+func (o *Orchestrator) AssignDeclarativeWithAffinity(ctx context.Context, sandbox *apiv1alpha2.Sandbox, stableKey string, affinity placement.FastletAffinity) (*apiv1alpha2.Sandbox, bool, error) {
 	if sandbox == nil || sandbox.UID == "" {
 		return nil, false, errors.New("persisted Sandbox UID is required")
 	}
@@ -357,11 +408,19 @@ func (o *Orchestrator) AssignDeclarativePreferring(ctx context.Context, sandbox 
 		return projected, false, err
 	}
 
-	candidates, parameters, err := o.Candidates(ctx, sandbox, stableKey)
+	if affinity.Mode == placement.AffinityNone {
+		required, hasRequired, err := RequiredAffinity(sandbox)
+		if err != nil {
+			return nil, false, err
+		}
+		if hasRequired {
+			affinity = required
+		}
+	}
+	candidates, parameters, err := o.CandidatesWithAffinity(ctx, sandbox, stableKey, affinity)
 	if err != nil {
 		return nil, false, err
 	}
-	candidates = preferFastlet(candidates, preferredFastlet, preferredPodUID)
 	runtimeInstanceID, err := idgen.GenerateRequestID()
 	if err != nil {
 		return nil, false, fmt.Errorf("generate runtime instance ID: %w", err)
@@ -396,41 +455,21 @@ func validateResolvedResourceAnnotations(sandbox *apiv1alpha2.Sandbox, parameter
 	return nil
 }
 
-// preferFastlet moves the candidate matching (PodName, PodUID) to the front
-// of the candidate list. UID matching keeps the hint precise across a Fastlet
-// Pod replacement under the same name; an empty or unmatched hint leaves the
-// order untouched.
-func preferFastlet(candidates []placement.FastletInfo, name, podUID string) []placement.FastletInfo {
-	if name == "" {
-		return candidates
-	}
-	for index := range candidates {
-		candidate := candidates[index]
-		if candidate.PodName != name {
-			continue
-		}
-		if podUID != "" && candidate.PodUID != podUID {
-			continue
-		}
-		if index == 0 {
-			return candidates
-		}
-		reordered := make([]placement.FastletInfo, 0, len(candidates))
-		reordered = append(reordered, candidate)
-		reordered = append(reordered, candidates[:index]...)
-		reordered = append(reordered, candidates[index+1:]...)
-		return reordered
-	}
-	return candidates
-}
-
 // ReassignDeclarativeAfterRejection atomically moves a durable assignment to
-// a different eligible Fastlet. When no alternative exists it deliberately
+// a different eligible Fastlet. Sandboxes bound by hard placement affinity
+// never drift to another Fastlet. When no alternative exists it deliberately
 // preserves the current annotation, so CRD-first never exposes an unassigned
 // window between rejection and a later Pool scale-up or heartbeat refresh.
 func (o *Orchestrator) ReassignDeclarativeAfterRejection(ctx context.Context, sandbox *apiv1alpha2.Sandbox, stableKey string) (*apiv1alpha2.Sandbox, bool, error) {
 	if sandbox == nil || sandbox.UID == "" {
 		return nil, false, errors.New("persisted Sandbox UID is required")
+	}
+	_, hasRequiredAffinity, err := RequiredAffinity(sandbox)
+	if err != nil {
+		return nil, false, err
+	}
+	if hasRequiredAffinity {
+		return sandbox.DeepCopy(), false, nil
 	}
 	current, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
@@ -519,33 +558,26 @@ func (o *Orchestrator) CreateRuntimeOnCandidateWithCompletion(ctx context.Contex
 }
 
 func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1alpha2.Sandbox, fastlet placement.FastletInfo, envelope assignment.AssignmentEnvelope, identity fastletapi.SandboxIdentity, completion fastletapi.CreateCompletion, parameters RuntimeParameters, declarative bool) (*fastletapi.CreateSandboxResponse, error) {
-	if capability := requiredCreateCapability(sandbox); capability != "" {
-		current, ok := o.Registry.GetFastletByID(fastlet.ID)
-		if !ok || current.PodUID != envelope.FastletPodUID || !current.SupportsCapability(capability) {
-			failure := &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Reason: fastletapi.AdmissionReasonUnsupportedProtocol, Message: "assigned Fastlet does not advertise " + capability, Retryable: true}
-			if !ok || current.PodUID != envelope.FastletPodUID {
-				failure.Reason = fastletapi.AdmissionReasonTelemetryStale
-				failure.Message = "assigned Fastlet disappeared or was replaced in the placement registry"
-			}
-			return nil, &fastletapi.CreateCallError{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects, Failure: failure}
+	requiredAffinity, hasRequiredAffinity, err := RequiredAffinity(sandbox)
+	if err != nil {
+		return nil, err
+	}
+	if hasRequiredAffinity && (envelope.FastletName != requiredAffinity.FastletName || envelope.FastletPodUID != requiredAffinity.PodUID) {
+		return nil, &placement.AffinityRejectionError{
+			Reason:      placement.AffinityFastletGone,
+			FastletName: requiredAffinity.FastletName,
+			PodUID:      requiredAffinity.PodUID,
+			Message:     fmt.Sprintf("assigned Fastlet %s/%s does not match required affinity %s/%s", envelope.FastletName, envelope.FastletPodUID, requiredAffinity.FastletName, requiredAffinity.PodUID),
 		}
 	}
-	if local, ok := o.Registry.(localReservationRegistry); ok && createNeedsLocalReservation(sandbox, fastlet, identity) {
-		if !local.ReserveLocal(fastlet.ID, parameters.ResourceDemand) {
-			if declarative {
-				// A Sandbox reconciler owns one serialized durable operation. No
-				// Fastlet RPC has started, so it may safely select another target.
-				failure := &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Reason: fastletapi.AdmissionReasonSlotFull, Message: "Controller local capacity view rejects the assigned Fastlet", Retryable: true}
-				return nil, &fastletapi.CreateCallError{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects, Failure: failure}
-			}
-			// This is a conflict in one FastPath replica's eventually-consistent
-			// cache, not a rejection reported by the assigned Fastlet. Treating it
-			// as a candidate rejection would allow a concurrent idempotent Create
-			// to move the durable assignment while another call is already using it.
-			return nil, fmt.Errorf("%w: fastlet=%s", ErrLocalReservationConflict, fastlet.ID)
-		}
-		defer local.ReleaseLocal(fastlet.ID, parameters.ResourceDemand)
+	if err := o.checkCreateCapability(sandbox, fastlet, envelope); err != nil {
+		return nil, err
 	}
+	releaseLocal, err := o.reserveLocalForCreate(sandbox, fastlet, identity, parameters.ResourceDemand, declarative, requiredAffinity, hasRequiredAffinity)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLocal()
 	bindings, err := compileActionBindings(sandbox.Spec.ActionBindings)
 	if err != nil {
 		return nil, err
@@ -556,6 +588,7 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 		RuntimeProfileHash: envelope.RuntimeProfileHash, ResourceProfileHash: envelope.ResourceProfileHash,
 		InfraRevision: envelope.InfraRevision,
 		Command:       sandbox.Spec.Command, Args: sandbox.Spec.Args, Env: envMap(sandbox.Spec.Envs), WorkingDir: sandbox.Spec.WorkingDir,
+		LocalOnly: hasRequiredAffinity,
 	}
 	// A Sandbox resuming from a pause checkpoint restores its memory lineage
 	// instead of booting the image from scratch: the checkpoint reference
@@ -602,6 +635,65 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 	}
 	o.recordFeedback(fastlet, response, createErr)
 	return response, createErr
+}
+
+func (o *Orchestrator) checkCreateCapability(sandbox *apiv1alpha2.Sandbox, fastlet placement.FastletInfo, envelope assignment.AssignmentEnvelope) error {
+	capability := requiredCreateCapability(sandbox)
+	if capability == "" {
+		return nil
+	}
+	current, ok := o.Registry.GetFastletByID(fastlet.ID)
+	if ok && current.PodUID == envelope.FastletPodUID && current.SupportsCapability(capability) {
+		return nil
+	}
+	failure := &fastletapi.FastletError{
+		Code:      fastletapi.ErrorCapacityRejected,
+		Reason:    fastletapi.AdmissionReasonUnsupportedProtocol,
+		Message:   "assigned Fastlet does not advertise " + capability,
+		Retryable: true,
+	}
+	if !ok || current.PodUID != envelope.FastletPodUID {
+		failure.Reason = fastletapi.AdmissionReasonTelemetryStale
+		failure.Message = "assigned Fastlet disappeared or was replaced in the placement registry"
+	}
+	return &fastletapi.CreateCallError{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects, Failure: failure}
+}
+
+func (o *Orchestrator) reserveLocalForCreate(
+	sandbox *apiv1alpha2.Sandbox,
+	fastlet placement.FastletInfo,
+	identity fastletapi.SandboxIdentity,
+	demand placement.ResourceDemand,
+	declarative bool,
+	requiredAffinity placement.FastletAffinity,
+	hasRequiredAffinity bool,
+) (func(), error) {
+	local, ok := o.Registry.(localReservationRegistry)
+	if !ok || !createNeedsLocalReservation(sandbox, fastlet, identity) {
+		return func() {}, nil
+	}
+	if local.ReserveLocal(fastlet.ID, demand) {
+		return func() { local.ReleaseLocal(fastlet.ID, demand) }, nil
+	}
+	if hasRequiredAffinity {
+		return nil, &placement.AffinityRejectionError{
+			Reason:      placement.AffinityFastletFull,
+			FastletName: requiredAffinity.FastletName,
+			PodUID:      requiredAffinity.PodUID,
+			Message:     fmt.Sprintf("required Fastlet %s has no local capacity available for reservation", fastlet.PodName),
+		}
+	}
+	if declarative {
+		// A Sandbox reconciler owns one serialized durable operation. No
+		// Fastlet RPC has started, so it may safely select another target.
+		failure := &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Reason: fastletapi.AdmissionReasonSlotFull, Message: "Controller local capacity view rejects the assigned Fastlet", Retryable: true}
+		return nil, &fastletapi.CreateCallError{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects, Failure: failure}
+	}
+	// This is a conflict in one FastPath replica's eventually-consistent
+	// cache, not a rejection reported by the assigned Fastlet. Treating it
+	// as a candidate rejection would allow a concurrent idempotent Create
+	// to move the durable assignment while another call is already using it.
+	return nil, fmt.Errorf("%w: fastlet=%s", ErrLocalReservationConflict, fastlet.ID)
 }
 
 func (o *Orchestrator) recordAdmissionSnapshot(fastlet placement.FastletInfo, response *fastletapi.CreateSandboxResponse) {

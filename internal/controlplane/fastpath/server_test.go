@@ -149,6 +149,14 @@ type recordedFeedback struct {
 }
 
 func (r *fastpathRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
+	selected, err := r.SelectCandidates(request, k)
+	if err != nil {
+		return nil
+	}
+	return selected
+}
+
+func (r *fastpathRegistry) SelectCandidates(request placement.CandidateRequest, k int) ([]placement.FastletInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.requests = append(r.requests, request)
@@ -164,12 +172,37 @@ func (r *fastpathRegistry) TopK(request placement.CandidateRequest, k int) []pla
 			request.InfraRevision != "" && candidate.InfraRevision != request.InfraRevision {
 			continue
 		}
+		if request.Affinity.Mode == placement.AffinityRequired {
+			if candidate.PodName == request.Affinity.FastletName && candidate.PodUID == request.Affinity.PodUID {
+				return []placement.FastletInfo{candidate}, nil
+			}
+			continue
+		}
 		selected = append(selected, candidate)
-		if len(selected) == k {
-			break
+	}
+	if request.Affinity.Mode == placement.AffinityRequired {
+		return nil, &placement.AffinityRejectionError{
+			Reason:      placement.AffinityFastletGone,
+			FastletName: request.Affinity.FastletName,
+			PodUID:      request.Affinity.PodUID,
 		}
 	}
-	return selected
+	if request.Affinity.Mode == placement.AffinityPreferred && request.Affinity.FastletName != "" {
+		for index, candidate := range selected {
+			if candidate.PodName == request.Affinity.FastletName &&
+				(request.Affinity.PodUID == "" || candidate.PodUID == request.Affinity.PodUID) {
+				if index > 0 {
+					copy(selected[1:index+1], selected[:index])
+					selected[0] = candidate
+				}
+				break
+			}
+		}
+	}
+	if k > 0 && len(selected) > k {
+		selected = selected[:k]
+	}
+	return selected, nil
 }
 
 func TestCreatePassesResourceDemandToInitialAndRefreshedPlacement(t *testing.T) {

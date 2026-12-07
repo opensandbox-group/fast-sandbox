@@ -32,8 +32,41 @@ type controllerRegistry struct {
 	fastlets   map[placement.FastletID]placement.FastletInfo
 }
 
-func (r *controllerRegistry) TopK(placement.CandidateRequest, int) []placement.FastletInfo {
-	return append([]placement.FastletInfo(nil), r.candidates...)
+func (r *controllerRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
+	candidates, err := r.SelectCandidates(request, k)
+	if err != nil {
+		return nil
+	}
+	return candidates
+}
+
+func (r *controllerRegistry) SelectCandidates(request placement.CandidateRequest, _ int) ([]placement.FastletInfo, error) {
+	if request.Affinity.Mode == placement.AffinityRequired {
+		for _, candidate := range r.candidates {
+			if candidate.PodName == request.Affinity.FastletName && candidate.PodUID == request.Affinity.PodUID {
+				return []placement.FastletInfo{candidate}, nil
+			}
+		}
+		return nil, &placement.AffinityRejectionError{
+			Reason:      placement.AffinityFastletGone,
+			FastletName: request.Affinity.FastletName,
+			PodUID:      request.Affinity.PodUID,
+		}
+	}
+	selected := append([]placement.FastletInfo(nil), r.candidates...)
+	if request.Affinity.Mode == placement.AffinityPreferred && request.Affinity.FastletName != "" {
+		for index, candidate := range selected {
+			if candidate.PodName == request.Affinity.FastletName &&
+				(request.Affinity.PodUID == "" || candidate.PodUID == request.Affinity.PodUID) {
+				if index > 0 {
+					copy(selected[1:index+1], selected[:index])
+					selected[0] = candidate
+				}
+				break
+			}
+		}
+	}
+	return selected, nil
 }
 
 func (r *controllerRegistry) GetFastletByID(id placement.FastletID) (placement.FastletInfo, bool) {

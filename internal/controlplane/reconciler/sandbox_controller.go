@@ -24,6 +24,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -146,6 +147,25 @@ func sandboxObservabilityIdentity(sandbox *apiv1alpha2.Sandbox) observability.Id
 	return identity
 }
 
+func resumePlacementAffinity(sandbox *apiv1alpha2.Sandbox) (placement.FastletAffinity, bool) {
+	checkpoint := orchestration.ResumeCheckpoint(sandbox)
+	if checkpoint == nil {
+		return placement.FastletAffinity{}, false
+	}
+	if checkpoint.FastletName == "" {
+		return placement.FastletAffinity{}, true
+	}
+	mode := placement.AffinityPreferred
+	if apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
+		mode = placement.AffinityRequired
+	}
+	return placement.FastletAffinity{
+		Mode:        mode,
+		FastletName: checkpoint.FastletName,
+		PodUID:      string(checkpoint.FastletPodUID),
+	}, true
+}
+
 func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) { //nolint:gocognit,gocyclo // pre-existing reconcile state machine; refactor tracked separately
 	// During an active create, status may still name a rejected candidate.
 	// Project the durable assignment before interpreting that Pod's loss.
@@ -158,17 +178,8 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 			return r.reconcilePodLost(ctx, orchestrator, sandbox)
 		}
 	}
-	// A resume prefers the Fastlet that captured the checkpoint: its
-	// node-local cache turns the restore into a local load instead of a
-	// store pull. Best-effort — a missing/replaced Fastlet or a cache miss
-	// falls back to the normal Top-K / pull path.
-	preferredFastlet, preferredPodUID := "", ""
-	isResume := false
-	if checkpoint := orchestration.ResumeCheckpoint(sandbox); checkpoint != nil {
-		preferredFastlet, preferredPodUID = checkpoint.FastletName, string(checkpoint.FastletPodUID)
-		isResume = true
-	}
-	assigned, newlyAssigned, err := orchestrator.AssignDeclarativePreferring(ctx, sandbox, string(sandbox.UID), preferredFastlet, preferredPodUID)
+	affinity, isResume := resumePlacementAffinity(sandbox)
+	assigned, newlyAssigned, err := orchestrator.AssignDeclarativeWithAffinity(ctx, sandbox, string(sandbox.UID), affinity)
 	if err != nil {
 		var resolutionErr *orchestration.SandboxResourceResolutionError
 		if errors.As(err, &resolutionErr) {

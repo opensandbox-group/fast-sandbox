@@ -24,6 +24,10 @@ var (
 		Name: "fast_sandbox_image_affinity_result_total",
 		Help: "Image-affinity outcome for Top-K selections.",
 	}, []string{"result"})
+	placementAffinityResult = controlPlaneMetricFactory.NewCounterVec(prometheus.CounterOpts{
+		Name: "fast_sandbox_placement_affinity_result_total",
+		Help: "Fastlet placement-affinity outcome by mode and result.",
+	}, []string{"mode", "result"})
 )
 
 type heartbeatAgeState struct {
@@ -87,4 +91,8 @@ func recordTopK(watched, eligible int, requestedImage string, selectedImageHit b
 		}
 	}
 	imageAffinityResult.WithLabelValues(result).Inc()
+}
+
+func recordPlacementAffinity(mode AffinityMode, result string) {
+	placementAffinityResult.WithLabelValues(string(mode), result).Inc()
 }
