@@ -1888,6 +1888,99 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	require.Equal(t, placement.AffinityNone, server.resolveSnapshotAffinity(t.Context(), "default", manifestRef2).Mode)
 }
 
+func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *testing.T) {
+	digest := strings.Repeat("e", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     manifestRef,
+			ArtifactDigest:  digest,
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	server, k8sClient, registry, fastlet := newAffinityTestServer(t, snap)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 2, true)
+
+	// Pre-seed a durable Sandbox CR created during an earlier cross-replica lag
+	// attempt that exited before persistPlacementAffinity: assigned to non-producing
+	// fastlet-a with no AnnotationPlacementAffinity.
+	req := createRequest("sb-adopted-404")
+	req.Image = manifestRef
+	specHash, err := CreateSpecHash(req)
+	require.NoError(t, err)
+	preExisting := sandboxFromCreateRequest(req, nil, nil, specHash)
+	require.NoError(t, assignment.SetAssignmentAnnotation(preExisting, assignment.AssignmentEnvelope{
+		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-fastlet-a",
+		Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-initial",
+		RuntimeProfileHash: "runtime-hash", ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-hash",
+	}))
+	require.NoError(t, k8sClient.Create(t.Context(), preExisting))
+
+	fastlet.createFailures = map[string]error{
+		"10.0.0.1": &fastletapi.CreateCallError{
+			Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+			Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "pull manifest failed: 404 Not Found (MANIFEST_UNKNOWN)", Retryable: true},
+		},
+	}
+
+	// Retry with the same request_id adopts the existing CR (accepted.created=false),
+	// gets 404 from fastlet-a, durably repairs AnnotationPlacementAffinity + assignment
+	// to fastlet-b, and succeeds with LocalOnly=true.
+	resp, err := server.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	fastlet.mu.Lock()
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, fastlet.createIPs)
+	require.False(t, fastlet.createRequests[0].Sandbox.LocalOnly)
+	require.True(t, fastlet.createRequests[1].Sandbox.LocalOnly)
+	fastlet.mu.Unlock()
+
+	var repaired apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: req.RequestId}, &repaired))
+	pinned, err := assignment.PlacementAffinityFromAnnotation(&repaired)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	require.Equal(t, "fastlet-b", pinned.FastletName)
+	require.Equal(t, "pod-b", pinned.FastletPodUID)
+	envelope, err := assignment.AssignmentFromAnnotation(&repaired)
+	require.NoError(t, err)
+	require.Equal(t, "fastlet-b", envelope.FastletName)
+	require.Equal(t, int64(2), envelope.Attempt)
+
+	// Adopted CR when producing fastlet-b is currently full: must still persist
+	// AnnotationPlacementAffinity (for Controller recovery), keep the adopted CR
+	// (no delete), and return ResourceExhausted.
+	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 8, true)
+	reqFull := createRequest("sb-adopted-404-full")
+	reqFull.Image = manifestRef
+	specHashFull, err := CreateSpecHash(reqFull)
+	require.NoError(t, err)
+	preExistingFull := sandboxFromCreateRequest(reqFull, nil, nil, specHashFull)
+	require.NoError(t, assignment.SetAssignmentAnnotation(preExistingFull, assignment.AssignmentEnvelope{
+		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-fastlet-a",
+		Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-initial-full",
+		RuntimeProfileHash: "runtime-hash", ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-hash",
+	}))
+	require.NoError(t, k8sClient.Create(t.Context(), preExistingFull))
+
+	_, err = server.CreateSandbox(t.Context(), reqFull)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	var persistedFull apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: reqFull.RequestId}, &persistedFull))
+	require.Nil(t, persistedFull.DeletionTimestamp, "adopted CR must not be deleted when producer is full")
+	pinnedFull, err := assignment.PlacementAffinityFromAnnotation(&persistedFull)
+	require.NoError(t, err)
+	require.NotNil(t, pinnedFull, "required affinity must still be durably persisted on adopted CR")
+	require.Equal(t, "fastlet-b", pinnedFull.FastletName)
+}
+
 func TestCreateSandboxCrossReplicaManifest404FallsBackToPublishingFastlet(t *testing.T) {
 	digest := strings.Repeat("7", 64)
 	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest

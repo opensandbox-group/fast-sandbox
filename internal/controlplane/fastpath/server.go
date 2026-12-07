@@ -607,6 +607,17 @@ func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreat
 		return nil, true, status.Errorf(codes.Unavailable, "read existing Sandbox assignment: %v", err)
 	}
 	if existingEnvelope == nil && len(plan.candidates) > 0 {
+		if plan.affinity.Mode == placement.AffinityRequired {
+			updated, affinityErr := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(&existing), assignment.PlacementAffinity{
+				Mode:          assignment.PlacementAffinityModeRequired,
+				FastletName:   plan.affinity.FastletName,
+				FastletPodUID: plan.affinity.PodUID,
+			})
+			if affinityErr != nil {
+				return nil, true, grpcKubernetesError(affinityErr)
+			}
+			existing = *updated
+		}
 		initialized, _, initializeErr := assignment.InitializeAssignmentAnnotation(
 			ctx, s.K8sClient, client.ObjectKeyFromObject(&existing), plan.assignment,
 		)
@@ -718,7 +729,6 @@ func hasRequiredAffinity(accepted *acceptedCreate) bool {
 
 func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alreadyTried bool) bool {
 	return !alreadyTried &&
-		accepted.created &&
 		accepted.affinity.Mode == placement.AffinityNone &&
 		isDigestOCITemplate(accepted.sandbox.Spec.Image) &&
 		fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects &&
@@ -839,6 +849,21 @@ func (s *Server) tryManifest404PublishingFallback(
 	if failedCandidate.PodName == required.FastletName && failedCandidate.PodUID == required.PodUID {
 		return nil, false, nil
 	}
+	// For an adopted durable CR (!accepted.created), persist the recovered
+	// required affinity before candidate checks so the Controller never drifts
+	// it or keeps retrying the non-producing Fastlet if the producer is full.
+	if !accepted.created {
+		updated, err := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(accepted.sandbox), assignment.PlacementAffinity{
+			Mode:          assignment.PlacementAffinityModeRequired,
+			FastletName:   required.FastletName,
+			FastletPodUID: required.PodUID,
+		})
+		if err != nil {
+			return nil, true, grpcKubernetesError(err)
+		}
+		accepted.sandbox = updated
+		accepted.affinity = required
+	}
 	candidates, err := s.Orchestrator.FastPathCandidatesWithAffinity(accepted.sandbox, accepted.sandbox.Name, accepted.parameters, nil, required)
 	if err != nil {
 		if rollbackErr := s.rollbackRejectedCreate(ctx, accepted, err); rollbackErr != nil {
@@ -861,16 +886,18 @@ func (s *Server) tryManifest404PublishingFallback(
 		return nil, true, status.Error(codes.FailedPrecondition, "required Fastlet does not have the current Pool compatibility revision")
 	}
 	target := candidates[0]
-	updated, err := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(accepted.sandbox), assignment.PlacementAffinity{
-		Mode:          assignment.PlacementAffinityModeRequired,
-		FastletName:   required.FastletName,
-		FastletPodUID: required.PodUID,
-	})
-	if err != nil {
-		return nil, true, grpcKubernetesError(err)
+	if accepted.created {
+		updated, err := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(accepted.sandbox), assignment.PlacementAffinity{
+			Mode:          assignment.PlacementAffinityModeRequired,
+			FastletName:   required.FastletName,
+			FastletPodUID: required.PodUID,
+		})
+		if err != nil {
+			return nil, true, grpcKubernetesError(err)
+		}
+		accepted.sandbox = updated
+		accepted.affinity = required
 	}
-	accepted.sandbox = updated
-	accepted.affinity = required
 	if err := s.advanceCreateAssignment(ctx, accepted, target); err != nil {
 		return nil, true, err
 	}

@@ -28,6 +28,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -380,8 +381,10 @@ func (s *Server) waitSnapshotConsumable(
 		}
 		observed, obsErr := orchestrator.ObserveSnapshot(ctx, snapshot, sandbox)
 		if obsErr != nil {
-			if terminalErr, stop := s.handleObserveSnapshotError(ctx, snapshot, obsErr); stop {
-				return nil, terminalErr
+			if resp, updated, terminalErr, stop := s.handleObserveSnapshotError(ctx, snapshot, obsErr); stop {
+				return resp, terminalErr
+			} else if updated != nil {
+				snapshot = updated
 			}
 			continue
 		}
@@ -422,19 +425,72 @@ func (s *Server) waitSnapshotPollTick(ctx context.Context, attempt int, immediat
 	}
 }
 
-func (s *Server) handleObserveSnapshotError(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, obsErr error) (error, bool) {
+func (s *Server) handleObserveSnapshotError(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, obsErr error) (*fastpathv2.CreateSandboxSnapshotResponse, *apiv1alpha2.SandboxSnapshot, error, bool) {
 	if ctx.Err() != nil {
-		return status.FromContextError(ctx.Err()).Err(), true
+		return nil, nil, status.FromContextError(ctx.Err()).Err(), true
 	}
 	if code, reason, message, deterministic := snapshotRejection(obsErr); deterministic {
 		if _, markErr := s.markSnapshotFailed(ctx, client.ObjectKeyFromObject(snapshot), reason, message); markErr != nil {
 			klog.FromContext(ctx).Error(markErr, "Mark SandboxSnapshot Failed", "snapshot", snapshot.Name)
 		}
-		return status.Error(code, message), true
+		return nil, nil, status.Error(code, message), true
+	}
+	// Re-read the durable CR on transient ObserveSnapshot errors so we observe
+	// controller-written terminal/consumable transitions (e.g. SnapshotLost,
+	// SnapshotDeadlineExceeded, Succeeded) or deletion instead of polling a
+	// stale in-memory copy indefinitely.
+	resp, refreshed, err, stop := s.checkDurableSnapshotStatus(ctx, snapshot)
+	if stop {
+		return resp, refreshed, err, true
+	}
+	if refreshed != nil {
+		snapshot = refreshed
+	}
+	if deadlineErr, exceeded := s.checkSnapshotActiveDeadline(ctx, snapshot); exceeded {
+		return nil, snapshot, deadlineErr, true
 	}
 	klog.FromContext(ctx).V(2).Info("transient ObserveSnapshot failure while waiting for consumable point; retrying",
 		"snapshot", snapshot.Name, "err", obsErr)
-	return nil, false
+	return nil, snapshot, nil, false
+}
+
+func (s *Server) checkDurableSnapshotStatus(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (*fastpathv2.CreateSandboxSnapshotResponse, *apiv1alpha2.SandboxSnapshot, error, bool) {
+	if s.K8sClient == nil {
+		return nil, nil, nil, false
+	}
+	var current apiv1alpha2.SandboxSnapshot
+	if err := s.K8sClient.Get(ctx, client.ObjectKeyFromObject(snapshot), &current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, status.Error(codes.NotFound, "SandboxSnapshot was deleted while waiting for completion"), true
+		}
+		return nil, nil, nil, false
+	}
+	if current.DeletionTimestamp != nil {
+		return nil, &current, status.Error(codes.FailedPrecondition, "SandboxSnapshot is being deleted"), true
+	}
+	if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(&current, nil); done {
+		return resp, &current, doneErr, true
+	}
+	return nil, &current, nil, false
+}
+
+func (s *Server) checkSnapshotActiveDeadline(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (error, bool) {
+	if snapshot == nil || snapshot.CreationTimestamp.IsZero() || snapshot.Status.Phase.Terminal() {
+		return nil, false
+	}
+	deadline := reconciler.SnapshotActiveDeadline
+	if snapshot.Status.SnapshotID == "" {
+		deadline = reconciler.SnapshotPendingDeadline
+	}
+	elapsed := s.clockNow().Sub(snapshot.CreationTimestamp.Time)
+	if elapsed <= deadline {
+		return nil, false
+	}
+	message := fmt.Sprintf("snapshot did not reach a terminal phase within %s; reentrancy fence released, retry with a new request", elapsed.Round(time.Second))
+	if _, markErr := s.markSnapshotFailed(ctx, client.ObjectKeyFromObject(snapshot), "SnapshotDeadlineExceeded", message); markErr != nil {
+		klog.FromContext(ctx).Error(markErr, "Mark SandboxSnapshot Failed after active deadline", "snapshot", snapshot.Name)
+	}
+	return status.Error(codes.DeadlineExceeded, message), true
 }
 
 func snapshotObservationChanged(snapshot *apiv1alpha2.SandboxSnapshot, observed *fastletapi.SnapshotStatus) bool {

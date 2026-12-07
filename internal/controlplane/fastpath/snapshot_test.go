@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -913,4 +914,97 @@ func TestCreateSandboxSnapshotContextTimeoutPreservesIntentAndReplayConverges(t 
 	require.True(t, replay.Snapshot.LocalConsumable)
 	require.Equal(t, manifestRef, replay.Snapshot.ManifestRef)
 	require.Len(t, fastlet.snapshotSpecs, 1, "replay of already-admitted snapshot observes instead of re-triggering")
+}
+
+func TestCreateSandboxSnapshotPollObservesDurableTerminalStatusOnTransientObserveFailure(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	fastlet.mu.Lock()
+	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-lost-node",
+		Phase:      fastletapi.SnapshotPhaseCreating,
+		Mode:       fastletapi.SnapshotModeFull,
+	}
+	fastlet.snapshotInspectErr = errors.New("connection refused")
+	fastlet.mu.Unlock()
+
+	// Simulate the reconciler marking the CR Failed/SnapshotDeadlineExceeded
+	// while FastPath's ObserveSnapshot keeps failing transiently.
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var current apiv1alpha2.SandboxSnapshot
+			if err := k8sClient.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "snap-durable-fail"}, &current); err == nil && current.Status.SnapshotID != "" {
+				now := metav1.Now()
+				current.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
+				current.Status.Message = "snapshot exceeded active deadline"
+				current.Status.CompletedAt = &now
+				apiMeta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type: apiv1alpha2.SandboxSnapshotConditionCompleted, Status: metav1.ConditionFalse,
+					Reason: "SnapshotDeadlineExceeded", Message: current.Status.Message, LastTransitionTime: now,
+				})
+				if err := k8sClient.Status().Update(context.Background(), &current); err == nil {
+					return
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	resp, err := server.CreateSandboxSnapshot(ctx, snapshotCreateRequest("snap-durable-fail", "app-v2"))
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.ErrorContains(t, err, "snapshot exceeded active deadline")
+}
+
+func TestCreateSandboxSnapshotPollEnforcesActiveDeadlineWithoutController(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	now := time.Now()
+	server.now = func() time.Time { return now }
+
+	// Seed an aged admitted snapshot whose pinned fastlet is unreachable and no
+	// reconciler updates the CR.
+	req := snapshotCreateRequest("snap-aged", "app-v2")
+	specHash, err := SnapshotSpecHash(req)
+	require.NoError(t, err)
+	aged := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-aged",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(now.Add(-(reconciler.SnapshotActiveDeadline + time.Minute))),
+			Annotations: map[string]string{
+				assignment.AnnotationRequestID:      req.RequestId,
+				assignment.AnnotationCreateSpecHash: specHash,
+			},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef:   apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			TemplateName: "app-v2",
+			Mode:         apiv1alpha2.SandboxSnapshotModeFull,
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			SnapshotID: "snap-aged-id",
+			Phase:      apiv1alpha2.SandboxSnapshotPhaseCreating,
+			Triggered:  &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), aged))
+	require.NoError(t, k8sClient.Status().Update(t.Context(), aged))
+	fastlet.mu.Lock()
+	fastlet.snapshotInspectErr = errors.New("connection refused")
+	fastlet.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	resp, err := server.CreateSandboxSnapshot(ctx, req)
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	var persisted apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-aged"}, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseFailed, persisted.Status.Phase)
+	cond := apiMeta.FindStatusCondition(persisted.Status.Conditions, apiv1alpha2.SandboxSnapshotConditionCompleted)
+	require.NotNil(t, cond)
+	require.Equal(t, "SnapshotDeadlineExceeded", cond.Reason)
 }

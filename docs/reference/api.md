@@ -350,10 +350,11 @@ spec:
 
 | Field | Meaning |
 | --- | --- |
-| `phase` | `Pending` → `Creating` (pause window) → `Publishing` (upload only, VM resumed) → `Succeeded`/`Failed` |
-| `triggered` | Placement + identity fence pinned at trigger time; observations resolve it across later reassignments |
+| `phase` | `Pending` → `Creating` (pause window) → `Publishing` (upload only, VM resumed; locally consumable on the OCI path when `localConsumable=true`) → `Succeeded`/`Failed` |
+| `triggered` | Placement + identity fence pinned at trigger time; observations and snapshot-create affinity resolve it across later reassignments |
 | `fastletName`/`fastletPodUID`, `snapshotID`, `sandboxUID` | Placement projection and node-local task identity |
-| `manifestRef`, `artifactDigest`, `sizeBytes` | Published artifact facts (Succeeded only) |
+| `manifestRef`, `artifactDigest`, `sizeBytes`, `resourceLimits` | Immutable artifact facts; populated as soon as `Publishing` reaches `localConsumable=true` (OCI) and preserved on `Succeeded` |
+| `localConsumable` | Whether the producing Fastlet holds pinned local OCI artifacts during `Publishing` so `CreateSandbox` / `CreateRootfsSandbox` can consume the snapshot before upload finishes |
 | `conditions` | `Completed` (True on Succeeded; False + reason on Failed) |
 
 Fences are split by resource: the **Sandbox** fence covers only
@@ -372,14 +373,15 @@ The protobuf contract is
 
 | RPC | Semantics |
 | --- | --- |
-| `CreateSandbox` | Atomic durable intent followed by Fastlet admission; omitted completion waits for aggregate `READY`, explicit `RUNTIME_READY` returns early |
+| `CreateSandbox` | Atomic durable intent followed by Fastlet admission; omitted completion waits for aggregate `READY`, explicit `RUNTIME_READY` returns early. For digest-pinned `oci://...@sha256:` images matching a same-namespace `SandboxSnapshot`, `Publishing` (`localConsumable=true`) enforces hard affinity (`Required`, `LocalOnly=true`, failing with `ResourceExhausted`/`Unavailable`/`FailedPrecondition` rather than drifting) and `Succeeded` applies soft affinity (`Preferred`) to the producing Fastlet |
+| `CreateRootfsSandbox` | ResourceAware Firecracker create from a `RootfsOnly` `SandboxSnapshot` (`Publishing` with `localConsumable=true` under hard affinity, or `Succeeded` under soft affinity) or `SandboxTemplate`, pinning `artifactDigest` and applying CPU/memory overrides |
 | `GetSandbox` | Fenced point-in-time live view from the assigned Fastlet |
 | `ListSandboxes` | Lightweight CRD-backed identity/generation summaries with metadata filtering |
 | `UpdateSandbox` | Asynchronously commit a typed desired-state mutation, complete ordered Binding replacement, or metadata upsert/delete; the returned generation is not an applied/Ready acknowledgement |
 | `DeleteSandbox` | Submit declarative deletion |
 | `GetSandboxDiagnostics` | Lifecycle and Fastlet diagnostics, not process stdout |
 | `ResolveEndpoint` | Non-blocking resolution of a named component or raw user port in central/direct mode; requires live aggregate Ready |
-| `CreateSandboxSnapshot` | One-shot live checkpoint of a Ready Sandbox; `request_id` is the idempotency key, sandbox fence until `Publishing`, template-name fence until terminal |
+| `CreateSandboxSnapshot` | One-shot live checkpoint of a Ready Sandbox; `request_id` is the idempotency key, sandbox fence until `Publishing`, template-name fence until terminal. Synchronously waits until the consumable point (`Publishing` with `local_consumable=true`, or `Succeeded` when local consumption is unavailable) before returning; returns a gRPC error on `Failed` (e.g., `ResourceExhausted` for `InsufficientStorage`) and preserves the durable intent on timeout/cancel for Controller convergence and idempotent replay |
 | `GetSandboxSnapshot` | CR-backed phase/artifact/placement observation |
 | `DeleteSandboxSnapshot` | Accepts deletion (`expected_uid` fenced); for OCI, deletes both published manifests before the object disappears. Native store lifecycle is managed separately |
 | `PauseSandbox` | Persist `spec.state=Paused` (`expected_uid`/`expected_generation` fenced); completion (`PAUSED`, checkpoint durable) is observed via `GetSandbox` |

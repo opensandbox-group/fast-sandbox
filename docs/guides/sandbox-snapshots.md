@@ -95,24 +95,26 @@ kubectl get sandboxsnapshot ckpt-2026-09-11-01 -w
 | --- | --- |
 | `Pending` | Intent persisted, not yet admitted by a fastlet (placement catch-up, retry window) |
 | `Creating` | The pause window: VM paused, memory + disk dumped, VM resumed. Business-visible interruption lives here (sub-second with a spill area) |
-| `Publishing` | Dump complete, VM already resumed; the artifact set is uploading |
-| `Succeeded` | `status.manifestRef` / `artifactDigest` / `sizeBytes` describe the published set |
+| `Publishing` | Dump complete, VM already resumed; the artifact set is uploading asynchronously. On the OCI path with local cache pinning (`status.localConsumable=true`), `status.manifestRef`, `artifactDigest`, `sizeBytes`, and (for `RootfsOnly`) `resourceLimits` are already populated and immediately consumable on the producing Fastlet |
+| `Succeeded` | Remote upload complete; `status.manifestRef` / `artifactDigest` / `sizeBytes` describe the durable remote set, consumable cluster-wide with soft affinity to the producing Fastlet |
 | `Failed` | Terminal. `status.conditions[Completed].reason` explains; retry with a **new** `request_id` |
 
-gRPC polling: `GetSandboxSnapshot` (supports `expected_uid` fencing).
+`CreateSandboxSnapshot` synchronously waits until the snapshot reaches its consumable point (`Publishing` with `local_consumable=true`, or `Succeeded` when local consumption is unavailable) and persists the status before returning, so callers can create new Sandboxes from the returned `manifest_ref` (or `snapshot_name`) without polling. If the task reaches `Failed`, `CreateSandboxSnapshot` returns a gRPC error (such as `ResourceExhausted` for `InsufficientStorage`) instead of a successful response; if the client deadline expires or cancels mid-wait, the persisted `SandboxSnapshot` continues converging under the Controller and replaying with the same `request_id` idempotently resumes waiting. `GetSandboxSnapshot` (supports `expected_uid` fencing) remains available to observe background upload progress to `Succeeded`.
 
 ## Boot from the snapshot
 
-Nothing snapshot-specific — the template name is just an image reference:
+Nothing snapshot-specific — pass the template name or the digest-pinned `oci://...@sha256:` `manifest_ref` as the image reference (or `snapshot_name` on `CreateRootfsSandbox` for `RootfsOnly` snapshots):
 
 ```bash
 fastctl run my-sandbox-v2 --image my-app-v2 --pool firecracker-pool
-# or: CreateSandbox(image="my-app-v2", pool_ref="firecracker-pool", ...)
+# or: CreateSandbox(image="oci://<registry>/<repo>@sha256:<digest>", pool_ref="firecracker-pool", ...)
 ```
 
-The first create on a node pulls and verifies the artifact set into the
-node cache (multi-GiB sets take seconds to minutes over the store/P2P
-path); later creates on that node restore in milliseconds.
+Scheduling affinity matches the snapshot's durability state automatically (strictly scoped to the caller's namespace, with zero extra request fields):
+
+- **During `Publishing` (`localConsumable=true`)**: `CreateSandbox` (matching `oci://...@sha256:` `manifest_ref`) and `CreateRootfsSandbox` (matching `snapshot_name`) apply **hard affinity (`Required`)** to the producing `(fastletName, fastletPodUID)` with `LocalOnly=true` so the new Sandbox boots directly from the producing node's pinned local OCI cache without waiting for remote registry upload. Hard-affinity creates never drift to another Fastlet: if the producing Fastlet is full, not ready, gone/replaced, incompatible, or missing the local artifact, the RPC fails explicitly with `ResourceExhausted`, `Unavailable`, or `FailedPrecondition` (without leaving a drifting Sandbox CRD).
+- **After `Succeeded`**: `CreateSandbox` and `CreateRootfsSandbox` apply **soft affinity (`Preferred`)** to the producing Fastlet (ranked before Top-K truncation) to reuse its warm local cache whenever eligible, and fall back transparently to another Fastlet via remote pull when the producing Fastlet is full or unavailable. If both `Publishing` and `Succeeded` snapshots exist for the same digest in a namespace, `Succeeded` wins.
+- **Native / S3 or cold nodes**: The first create on a node without a warm local cache pulls and verifies the artifact set from the remote store (multi-GiB sets take seconds to minutes over the store/P2P path); later creates on that node restore in milliseconds.
 
 ## Network policy on restore
 
@@ -174,7 +176,8 @@ ready. That path never involves the control plane or the manifest.
 | `Failed: SnapshotLost` | The fastlet that owned the task restarted mid-flight; re-issue with a new `request_id` |
 | `Failed: SnapshotDeadlineExceeded` | Wedged unadmitted or unobservable task timed out; fences released, retry |
 | `FailedPrecondition ... retry once it reaches Publishing` | The Sandbox still has a snapshot in its pause window; retry after `Publishing` |
-| Restore pulls are slow on the snapshotting node | Expected in v1: the snapshot deletes its local copies after publishing (same-node prewarm is issue #57) |
+| `ResourceExhausted` / `Unavailable` / `FailedPrecondition` creating from a `Publishing` snapshot | Hard affinity pins `Publishing` (`localConsumable=true`) creates to the producing Fastlet and never drifts across nodes; retry when capacity frees on that Fastlet or wait until `Succeeded` for cluster-wide scheduling |
+| Restore pulls are slow on another node or on native/S3 pools | On the OCI path, `Publishing` (`localConsumable=true`) and `Succeeded` snapshots use hard/soft affinity to hit the producing Fastlet's local cache; creates that fall back to another node or use native/S3 stores still pull from the remote store on first use |
 
 ## Try it end to end
 
