@@ -151,7 +151,7 @@ func TestImageWorkingDirSources(t *testing.T) {
 			if source == "oci-registry" {
 				_, _, err = prepareOCISource(context.Background(), spec, workdir, builderRegistryPolicy{})
 			} else {
-				_, err = pullOCILayout(context.Background(), spec, workdir)
+				_, _, err = pullOCILayout(context.Background(), spec, workdir)
 			}
 			require.NoError(t, err)
 			workingDir, err := readImageWorkingDir(workdir)
@@ -221,7 +221,7 @@ func TestImageWorkingDirChroot(t *testing.T) {
 			require.NoError(t, tarball.WriteToFile(archive, tag, image))
 			t.Setenv("SANDBOX_TEMPLATE_IMAGE_TAR", archive)
 			spec := apiv1alpha2.SandboxTemplateSpec{Image: tag.String(), Entrypoint: []string{"./start.sh"}}
-			_, err = pullOCILayout(context.Background(), spec, workdir)
+			_, _, err = pullOCILayout(context.Background(), spec, workdir)
 			require.NoError(t, err)
 			reader := mutate.Extract(image)
 			defer reader.Close()
