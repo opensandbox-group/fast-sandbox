@@ -12,8 +12,36 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	infracontract "fast-sandbox/internal/infra/contract"
+	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+// RuntimeSnapshot reports runtime-owned facts alongside the existing readiness projection inputs.
+type RuntimeSnapshot struct {
+	Observation RuntimeObservation
+	// RecoveryRequired keeps a live runtime unavailable without declaring it
+	// dead or allowing destructive cleanup. Reconciliation must clear the fence.
+	RecoveryRequired    bool
+	BootRecoveryPending bool
+	CaptureOperation    string
+	// Recovered marks a Sandbox reconstructed during Fastlet startup recovery
+	// (in-place daemon restart) so one-shot exec handlers with SkipOnRestore do
+	// not re-execute.
+	Recovered              bool
+	Config                 fastletapi.RuntimeSandboxConfig
+	Allocation             fastletapi.RuntimeAllocation
+	ContainerID            string
+	PID                    int
+	Phase                  string
+	RuntimeMessage         string
+	CreatedAt              int64
+	UserProcessStartedAt   time.Time
+	UserProcessStartSource fastletapi.UserProcessStartSource
+	InfraServices          []infracontract.ServiceEndpoint
+	InfraDiagnostics       []infracontract.ComponentDiagnostic
+}
+
+type Sandbox = RuntimeSnapshot
 
 type Metadata struct {
 	// RecoveryRequired keeps a live runtime unavailable without declaring it
@@ -152,6 +180,10 @@ type SnapshotInput struct {
 	// published under. Required for Template snapshots, must be empty for
 	// Checkpoint snapshots.
 	TemplateName string
+	// SuspendSource withdraws access synchronously before the engine mutates the guest.
+	SuspendSource func(context.Context) error
+	// SourceReleased restores eligibility after the coordinator durably verifies the source.
+	SourceReleased func()
 	// OnPublishing is invoked once the pause window has closed and the
 	// local artifact set is complete — right before the store upload
 	// begins. The caller uses it to surface the Publishing phase (and any
@@ -190,6 +222,31 @@ type Snapshotter interface {
 // produce a Full artifact.
 type RootfsOnlySnapshotCapability interface {
 	SupportsRootfsOnlySnapshots() bool
+}
+
+// RetireActionBindings gates destructive recovery of one dead runtime.
+// Implementations call it after confirming the runtime is dead and before
+// releasing any sandbox-owned resources. A failure must leave those resources
+// intact so recovery can be retried.
+type RetireActionBindings func(ctx context.Context, sandbox RecoveredSandbox) error
+
+// BeforeRelease enforces retirement for nonlegacy Actions even without a callback.
+func (retire RetireActionBindings) BeforeRelease(ctx context.Context, sandbox RecoveredSandbox) error {
+	if retire != nil {
+		return retire(ctx, sandbox)
+	}
+	version := sandbox.Config.ActionsAPIVersion
+	if version != "" && version != actionapi.APIVersion {
+		return fmt.Errorf("Actions apiVersion %q requires owner retirement before recovering dead Sandbox %s", version, sandbox.Config.Identity.SandboxUID)
+	}
+	return nil
+}
+
+// RecoveredSandbox retains the original Action binding identity, including its
+// route generation, independently of runtime instance equality.
+type RecoveredSandbox struct {
+	Config     fastletapi.RuntimeSandboxConfig
+	Allocation fastletapi.RuntimeAllocation
 }
 
 // ResourceRecoveryOwnerRetirer gates destructive recovery of one dead runtime.

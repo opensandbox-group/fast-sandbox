@@ -373,6 +373,31 @@ type SandboxIdentity struct {
 	FastletPodUID      string `json:"fastletPodUid"`
 }
 
+// SandboxInstanceRef identifies one runtime incarnation throughout route updates.
+type SandboxInstanceRef struct {
+	SandboxUID, Namespace, Name string
+	InstanceGeneration          int64
+	RuntimeInstanceID           string
+	AssignmentAttempt           int64
+	FastletPodUID               string
+}
+
+func (id SandboxIdentity) InstanceRef() SandboxInstanceRef {
+	return SandboxInstanceRef{
+		SandboxUID: id.SandboxUID, Namespace: id.Namespace, Name: id.Name,
+		InstanceGeneration: id.InstanceGeneration, RuntimeInstanceID: id.RuntimeInstanceID,
+		AssignmentAttempt: id.AssignmentAttempt, FastletPodUID: id.FastletPodUID,
+	}
+}
+
+func (ref SandboxInstanceRef) Identity(routeGeneration int64) SandboxIdentity {
+	return SandboxIdentity{
+		SandboxUID: ref.SandboxUID, Namespace: ref.Namespace, Name: ref.Name,
+		InstanceGeneration: ref.InstanceGeneration, RuntimeInstanceID: ref.RuntimeInstanceID,
+		AssignmentAttempt: ref.AssignmentAttempt, FastletPodUID: ref.FastletPodUID, RouteGeneration: routeGeneration,
+	}
+}
+
 type AdmissionStatus struct {
 	Capacity  int                      `json:"capacity"`
 	Creating  int                      `json:"creating"`

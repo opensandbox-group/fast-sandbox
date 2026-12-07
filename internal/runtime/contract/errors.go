@@ -3,8 +3,11 @@ package contract
 import "errors"
 
 var (
-	ErrUnsupportedRuntime           = errors.New("unsupported container runtime")
-	ErrSandboxNotFound              = errors.New("sandbox not found")
+	ErrUnsupportedRuntime      = errors.New("unsupported container runtime")
+	ErrSandboxNotFound         = errors.New("sandbox not found")
+	ErrSandboxIdentityMismatch = errors.New("sandbox runtime identity no longer owns the instance")
+	// ErrPreviousOwnerPending means the newer attempt has made no runtime changes.
+	ErrPreviousOwnerPending         = errors.New("previous Fastlet owner is awaiting node cleanup")
 	ErrSandboxAlreadyExists         = errors.New("sandbox already exists")
 	ErrRuntimeNotInitialized        = errors.New("runtime not initialized")
 	ErrRuntimeCapabilityUnavailable = errors.New("runtime capability unavailable")

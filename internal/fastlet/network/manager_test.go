@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 type fakeDriver struct {
@@ -702,4 +703,39 @@ func TestManagerCanceledContextSkipsSlotAllocation(t *testing.T) {
 	require.ErrorIs(t, manager.Initialize(canceledCtx), context.Canceled)
 	require.Empty(t, driver.prepared)
 	require.Empty(t, driver.destroyed)
+}
+
+func TestSlotMatchesPersistedRouteAllocation(t *testing.T) {
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID: "sandbox", Namespace: "tenant", FastletPodUID: "pod",
+		InstanceGeneration: 2, RuntimeInstanceID: "vm", AssignmentAttempt: 3,
+	}
+	slot := &Slot{
+		ID: "slot", OwnerPodUID: identity.FastletPodUID,
+		Owner: SandboxOwner(identity, runtimecatalog.ResidualProcessFirecracker),
+	}
+
+	require.True(t, slot.MatchesAllocation(identity, slot.ID))
+	require.True(t, slot.OwnedBy(identity))
+	require.False(t, slot.MatchesAllocation(identity, ""))
+	require.False(t, slot.MatchesAllocation(identity, "other-slot"))
+	require.False(t, (*Slot)(nil).MatchesAllocation(identity, slot.ID))
+
+	for _, test := range []struct {
+		name   string
+		change func(*Slot)
+	}{
+		{"other pod", func(slot *Slot) { slot.OwnerPodUID = "other-pod" }},
+		{"other namespace", func(slot *Slot) { slot.Owner.SandboxNamespace = "other-tenant" }},
+		{"missing namespace", func(slot *Slot) { slot.Owner.SandboxNamespace = "" }},
+		{"other generation", func(slot *Slot) { slot.Owner.InstanceGeneration++ }},
+		{"other instance", func(slot *Slot) { slot.Owner.RuntimeInstanceID = "other-vm" }},
+		{"other attempt", func(slot *Slot) { slot.Owner.AssignmentAttempt++ }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := *slot
+			test.change(&candidate)
+			require.False(t, candidate.MatchesAllocation(identity, slot.ID))
+		})
+	}
 }
