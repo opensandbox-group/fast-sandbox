@@ -239,12 +239,12 @@ Run on a Linux host with KVM, TUN, XFS reflink, `overlaybd-ublkd`, and a local O
 
 ### Staged rollout
 
-Implementation and rollout proceed in two phases:
+Implementation and rollout proceed in two phases with **no extra feature flags**; both phases are enabled by default on the OCI path and naturally gated by the `publishingLocalConsume` Fastlet capability and per-task `LocalConsumable` field (Native/S3 pools, older Fastlets, and degraded local pins transparently fall back to existing behavior):
 
 1. **Phase 1 (Cache pre-commit + Placement affinity + `SandboxSnapshot` `Publishing` consumption)**:
-   - Ship `ocitemplate` split, `fsb-vm` hardlink pinning, `placement.FastletAffinity`, and `RouteCache` `manifestRef` indexing **enabled by default on the OCI path with no extra node environment flag**. Phase 1 does not alter durability boundaries (the source VM keeps running and background upload always runs to `Succeeded`), fails closed to `LocalConsumable=false` whenever local pinning cannot be established (`EXDEV`, cache budget exhaustion, or cross-registry streaming), and is naturally gated during rolling upgrades by the `publishingLocalConsume` heartbeat capability and per-snapshot `LocalConsumable` field.
+   - Ship `ocitemplate` split, `fsb-vm` hardlink pinning, `placement.FastletAffinity`, and `RouteCache` `manifestRef` indexing. Phase 1 does not alter durability boundaries (the source VM keeps running and background upload always runs to `Succeeded`), and fails closed to `LocalConsumable=false` whenever local pinning cannot be established (`EXDEV`, cache budget exhaustion, or cross-registry streaming).
 2. **Phase 2 (`Sandbox` `RuntimePublishing` for `PauseSandbox` / `ResumeSandbox`)**:
-   - Ship `RuntimePublishing` CRD/proto fields, early VM release, push retry, and Resume pre-check + upload cancellation, gated behind a controller flag (`--enable-pause-publishing-early-release`, default `false` initially) requiring Fastlet capability `publishingLocalConsume`, because early VM release introduces the single-node upload-window durability tradeoff.
+   - Ship `RuntimePublishing` CRD/proto fields, early VM release, push retry, and Resume pre-check + upload cancellation. Roll out the controller first, then roll out Fastlets pool by pool (only Fastlets advertising `publishingLocalConsume` and reporting `LocalConsumable=true` enter `RuntimePublishing`).
 
 ### Signals to monitor
 
@@ -256,11 +256,9 @@ Implementation and rollout proceed in two phases:
 
 ### Rollback
 
-- **Phase 2 zero-downtime rollback**:
-  - Setting `--enable-pause-publishing-early-release=false` on the controller immediately stops new pauses from entering `RuntimePublishing` and returns to releasing the source VM only after remote upload finishes.
-  - In-flight `RuntimePublishing` checkpoints continue their background OCI uploads to `Paused` and clean up staging normally; already-resumed Sandboxes keep running unaffected via their own `.local-blobs` hardlinks.
-- **Phase 1 rollback and binary downgrade**:
+- **Phase 1 rollback**:
   - Phase 1 introduces no persisted format breaks and keeps `ManifestRef` and `ArtifactDigest` identical before and after upload; rolling back simply downgrades the controller and/or Fastlet binaries (older versions ignore the additive `localConsumable` field, and already-created Sandboxes continue running unaffected via their own `.local-blobs` hardlinks).
+- **Phase 2 downgrade**:
   - Before downgrading Phase 2 binaries, drain in-flight `RuntimePublishing` Sandboxes to `Paused` (or resume them), because an older controller does not reconcile `RuntimePublishing` and an older Fastlet does not retry detached checkpoint pushes. Any `RuntimePublishing` Sandbox whose source Fastlet already completed upload can be recovered by setting `status.runtime.state=Paused` once the manifest is verified in the registry, or via `resetRevision` if the upload was lost.
 
 ## Related links
