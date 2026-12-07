@@ -35,7 +35,16 @@ func testNativePublish(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode) {
 	}
 	workdir := filepath.Dir(rootfs)
 	spec.Output.Publish = "s3://bucket/templates"
-	raw, err := stageManifest(spec, "sha256:source", kernel, rootfs, vmstate, memory, workdir, nativeManifestPhases(t, kernel), nil)
+	raw, err := stageManifest(manifestInput{
+		Spec:         spec,
+		SourceDigest: "sha256:source",
+		Kernel:       kernel,
+		Rootfs:       rootfs,
+		VMState:      vmstate,
+		Memory:       memory,
+		Workdir:      workdir,
+		Phases:       nativeManifestPhases(t, kernel),
+	})
 	require.NoError(t, err)
 	for _, kind := range []string{"rootfs", "memory"} {
 		dir := filepath.Join(workdir, "overlaybd", kind)
@@ -47,12 +56,15 @@ func testNativePublish(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode) {
 	log := filepath.Join(workdir, "uploads")
 	t.Setenv("TEST_UPLOAD_LOG", log)
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "aws"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_UPLOAD_LOG\"\n"), 0755))
-	ref, err := publish(context.Background(), spec, workdir, raw, publishCredentials{})
+	ref, stats, err := publish(context.Background(), spec, workdir, raw, publishCredentials{})
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(ref, "/manifest.json"))
+	require.Equal(t, 1, stats.indexKeys)
+	require.Zero(t, stats.retries)
 	uploads, err := os.ReadFile(log)
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(string(uploads)), "\n")
+	require.Equal(t, len(lines), stats.objects)
 	if mode == apiv1alpha2.SandboxSnapshotModeRootfsOnly {
 		manifest, err := artifacts.DecodeVMManifest(raw)
 		require.NoError(t, err)
@@ -74,9 +86,6 @@ func testNativePublish(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode) {
 	require.Contains(t, lines[5], "/index/")
 }
 
-// TestImageIndexKeyMatchesConsumerCacheKey verifies the index key derivation
-// matches the consumer-side cache key (sha256 of the image reference string),
-// so the addressing chain Image -> index works without control-plane help.
 func TestImageIndexKeyMatchesConsumerCacheKey(t *testing.T) {
 	const image = "registry.example.com/sandbox:v1.0.21"
 	digest := sha256.Sum256([]byte(image))
@@ -88,8 +97,6 @@ func TestImageIndexKeyMatchesConsumerCacheKey(t *testing.T) {
 	}
 }
 
-// TestImageIndexPayload verifies the index document shape: manifestRef,
-// artifactDigest, and an RFC3339 updatedAt timestamp.
 func TestImageIndexPayload(t *testing.T) {
 	const (
 		image          = "registry.example.com/sandbox:v1.0.21"
@@ -123,12 +130,9 @@ func TestImageIndexPayload(t *testing.T) {
 	}
 }
 
-// TestPublishImageIndexRejectsEmptyImage verifies the empty-reference guard:
-// an empty image must not silently hash into a valid index key (the
-// consumer side rejects empty images the same way).
 func TestPublishImageIndexRejectsEmptyImage(t *testing.T) {
 	for _, image := range []string{"", "   ", "\t\n"} {
-		err := publishImageIndex(context.Background(), "aws", []string{"s3", "cp"}, nil, image,
+		_, _, err := publishImageIndex(context.Background(), "aws", []string{"s3", "cp"}, nil, image,
 			"s3://bucket/sandbox-images/0123456789abcdef/manifest.json",
 			"deadbeef", "s3://bucket/sandbox-images", "")
 		if err == nil {
@@ -140,9 +144,6 @@ func TestPublishImageIndexRejectsEmptyImage(t *testing.T) {
 	}
 }
 
-// TestIndexKeys verifies which index keys a build publishes under: the raw
-// image reference always, plus the exact spec.indexKey identity when set
-// (deduplicated and whitespace-trimmed).
 func TestIndexKeys(t *testing.T) {
 	const image = "alpine:3.19"
 	if got := indexKeys(image, ""); len(got) != 1 || got[0] != image {
@@ -160,10 +161,6 @@ func TestIndexKeys(t *testing.T) {
 	}
 }
 
-// TestImageIndexPayloadMatchesKey verifies the per-key identity contract:
-// the payload written under a key carries that key in its image field, so
-// pull-side byte matching accepts requests by either the source image or
-// the exact template key.
 func TestImageIndexPayloadMatchesKey(t *testing.T) {
 	for _, key := range []string{"alpine:3.19", "tpl-796f5f33-1183"} {
 		payload, err := imageIndexPayload(key, "s3://b/m", "digest")

@@ -330,7 +330,7 @@ func (d *Driver) publishNativeFullSnapshot(ctx context.Context, plan dumpPlan, i
 	// Publishing before the (potentially long) upload — the caller may
 	// admit the next snapshot of this Sandbox from here on.
 	if input.OnPublishing != nil {
-		input.OnPublishing()
+		input.OnPublishing(runtimecontract.SnapshotPublishingInfo{})
 	}
 	publishStarted := time.Now()
 	outcome, publishErr := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(kind), input.TemplateName, plan.staging)

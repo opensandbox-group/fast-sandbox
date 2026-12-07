@@ -38,7 +38,6 @@ func TestWriteImageConfig(t *testing.T) {
 	}
 }
 
-// TestMergeGuestEnvs: image env inherited, spec env wins, spec envs strict.
 func TestMergeGuestEnvs(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -98,7 +97,7 @@ func TestMergeGuestEnvs(t *testing.T) {
 					t.Fatalf("stage image env file: %v", err)
 				}
 			}
-			merged, err := mergeGuestEnvs(apiv1alpha2.SandboxTemplateSpec{Envs: test.specEnvs}, workdir)
+			merged, _, err := mergeGuestEnvs(apiv1alpha2.SandboxTemplateSpec{Envs: test.specEnvs}, workdir)
 			if test.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantError) {
 					t.Fatalf("mergeGuestEnvs error = %v, want containing %q", err, test.wantError)
@@ -115,9 +114,8 @@ func TestMergeGuestEnvs(t *testing.T) {
 	}
 }
 
-// TestReadImageEnvsMissingFileIsNoInheritance: missing file, no failure.
 func TestReadImageEnvsMissingFileIsNoInheritance(t *testing.T) {
-	envs, err := readImageEnvs(t.TempDir())
+	envs, _, err := readImageEnvs(t.TempDir())
 	if err != nil {
 		t.Fatalf("readImageEnvs: %v", err)
 	}
@@ -126,14 +124,13 @@ func TestReadImageEnvsMissingFileIsNoInheritance(t *testing.T) {
 	}
 }
 
-// TestMergeGuestEnvsNamesAreSorted: deterministic byte-identical rendering.
 func TestMergeGuestEnvsNamesAreSorted(t *testing.T) {
 	workdir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(workdir, imageEnvFileName),
 		[]byte("ZEBRA=1\nALPHA=2\n"), 0o644); err != nil {
 		t.Fatalf("stage image env file: %v", err)
 	}
-	merged, err := mergeGuestEnvs(apiv1alpha2.SandboxTemplateSpec{}, workdir)
+	merged, _, err := mergeGuestEnvs(apiv1alpha2.SandboxTemplateSpec{}, workdir)
 	if err != nil {
 		t.Fatalf("mergeGuestEnvs: %v", err)
 	}
@@ -147,11 +144,6 @@ func TestMergeGuestEnvsNamesAreSorted(t *testing.T) {
 	}
 }
 
-// TestRenderGuestInitLoopbackGate: when the readiness gate dials loopback
-// (execd ping, or a tcp://127.* probe), an image without ip/ifconfig must
-// fail loudly instead of silently running down the readiness timeout;
-// otherwise loopback setup stays best-effort so warmup-only templates keep
-// building on such images.
 func TestRenderGuestInitLoopbackGate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -285,11 +277,35 @@ func TestInjectRuntimeDefaultHostsIncludesSandbox(t *testing.T) {
 	}
 }
 
-// TestInjectRuntimeOverwriteNormalizesExecMode: the source image may bake
-// its own /opt/opensandbox tree — non-executable files, hard links, extra
-// content, a workload-owned directory. Injection must rebuild the directory
-// and recreate every trusted file on a fresh inode (fresh ownership), so
-// baked links keep seeing the stale payload and baked content is dropped.
+func TestInjectRuntimeLogsAggregatedSummary(t *testing.T) {
+	workdir, mountPoint := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(mountPoint, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workdir, "execd-root"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "execd-root", execdAssetName), []byte("execd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, imageEnvFileName), []byte("OK=1\nBAD NAME=x\nnoequals\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readLogs := captureOCIBuildLogs(t)
+	if _, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{Execd: "opensandbox/execd:v1"}, workdir, mountPoint); err != nil {
+		t.Fatalf("injectRuntime: %v", err)
+	}
+	logs := readLogs()
+	if !strings.Contains(logs, `"runtime injection completed"`) {
+		t.Fatalf("expected aggregated runtime injection log, got:\n%s", logs)
+	}
+	for _, want := range []string{"envCount=1", "envSkipped=2", "execdInjected=1", "execdMissing=["} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in aggregated log, got:\n%s", want, logs)
+		}
+	}
+}
+
 func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
 	workdir := t.TempDir()
 	mountPoint := t.TempDir()
@@ -363,8 +379,6 @@ func TestInjectRuntimeOverwriteNormalizesExecMode(t *testing.T) {
 	}
 }
 
-// TestInjectBusyboxFrom: the builder's static busybox lands at the path the
-// init's fallback chain references; no readable candidate reports false.
 func TestInjectBusyboxFrom(t *testing.T) {
 	workdir := t.TempDir()
 	source := filepath.Join(workdir, "busybox")
@@ -469,6 +483,76 @@ printf 'busybox %s\n' "$*" >> "$CALLS"
 			want := test.wantTool + " -w 1 127.0.0.1 " + port + "\n"
 			if err != nil || string(payload) != want {
 				t.Fatalf("TCP calls = %q, %v; want %q", payload, err, want)
+			}
+		})
+	}
+}
+
+func TestRenderGuestInitFlushesNeighboursBeforeReady(t *testing.T) {
+	script := renderGuestInit(apiv1alpha2.SandboxTemplateSpec{
+		Execd: "docker.io/opensandbox/execd:latest",
+	})
+	readyMarker := "\necho SANDBOX_READY\n"
+	readyIdx := strings.Index(script, readyMarker)
+	if readyIdx < 0 {
+		t.Fatalf("rendered script missing SANDBOX_READY marker:\n%s", script)
+	}
+	beforeReady := script[:readyIdx]
+	lastNL := strings.LastIndex(beforeReady, "\n")
+	flushLine := beforeReady[lastNL+1:]
+	if !strings.Contains(flushLine, "ip neigh flush all") || !strings.Contains(flushLine, guestBusyboxPath+" ip neigh flush all") {
+		t.Fatalf("expected neighbour flush immediately before SANDBOX_READY, got %q", flushLine)
+	}
+
+	tests := []struct {
+		name     string
+		hasIP    bool
+		hasBB    bool
+		wantCall string
+	}{
+		{name: "uses image ip when present", hasIP: true, hasBB: true, wantCall: "ip neigh flush all\n"},
+		{name: "falls back to injected busybox ip", hasIP: false, hasBB: true, wantCall: "busybox ip neigh flush all\n"},
+		{name: "tolerates missing ip and busybox", hasIP: false, hasBB: false, wantCall: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			writeExec := func(name, body string) string {
+				p := filepath.Join(dir, name)
+				if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			if tc.hasIP {
+				writeExec("ip", `printf 'ip %s\n' "$*" >> "$CALLS"; echo "noisy stdout"`)
+			}
+			busybox := filepath.Join(dir, "busybox")
+			if tc.hasBB {
+				writeExec("busybox", `printf 'busybox %s\n' "$*" >> "$CALLS"; echo "*** Round 1, deleting 1 entries ***"`)
+			}
+			snippet := strings.ReplaceAll(flushLine, guestBusyboxPath, shellQuote(busybox))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-eu", "-c", snippet)
+			cmd.Env = []string{"PATH=" + dir, "CALLS=" + calls}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("flush snippet failed: %v: %s", err, out)
+			}
+			if len(out) != 0 {
+				t.Fatalf("expected silenced output, got %q", out)
+			}
+			got, readErr := os.ReadFile(calls)
+			if tc.wantCall == "" {
+				if !os.IsNotExist(readErr) {
+					t.Fatalf("expected no calls, got %q (%v)", got, readErr)
+				}
+				return
+			}
+			if readErr != nil || string(got) != tc.wantCall {
+				t.Fatalf("calls = %q (%v), want %q", got, readErr, tc.wantCall)
 			}
 		})
 	}

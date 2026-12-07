@@ -7,19 +7,24 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
+	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/placement"
+	e2eenv "fast-sandbox/test/e2e/env"
 	"fast-sandbox/test/e2e/support/fixtures"
 	"fast-sandbox/test/e2e/support/suiteenv"
 )
@@ -143,9 +148,15 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 			var pods corev1.PodList
 			requireNoError(t, k8sClient.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"fast-sandbox.io/pool": pool.Name}), "list ResourceAware Fastlets")
 			for index := range pods.Items {
-				pod := &pods.Items[index]
-				requireNoError(t, addPodFinalizer(ctx, k8sClient, client.ObjectKeyFromObject(pod), holdFinalizer), "hold ResourceAware Fastlet deletion")
+				key := client.ObjectKeyFromObject(&pods.Items[index])
+				requireNoError(t, addPodFinalizer(ctx, k8sClient, key, holdFinalizer), "hold ResourceAware Fastlet deletion")
+				defer func() {
+					if err := removePodFinalizer(ctx, k8sClient, key, holdFinalizer); err != nil {
+						t.Errorf("release hold on %s: %v", key.Name, err)
+					}
+				}()
 			}
+			scaleDownRequestedAt := time.Now()
 			requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				var current apiv1alpha2.SandboxPool
 				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), &current); err != nil {
@@ -173,6 +184,12 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 				drainingPod.Annotations[placement.AnnotationDrainStartedAt] == "" || drainingPod.Annotations[placement.AnnotationDrainAckedAt] == "" {
 				t.Fatalf("ResourceAware drain metadata is incomplete: %#v", drainingPod.Annotations)
 			}
+			started, err := time.Parse(time.RFC3339Nano, drainingPod.Annotations[placement.AnnotationDrainStartedAt])
+			requireNoError(t, err, "parse ordinary drain start")
+			if elapsed := started.Sub(scaleDownRequestedAt); elapsed < time.Minute {
+				t.Fatalf("ordinary drain started after %v, want at least one minute", elapsed)
+			}
+			t.Logf("ordinary scale-down request to drain: %v", started.Sub(scaleDownRequestedAt))
 
 			restartControllerLeader(ctx, t, k8sClient)
 			var persisted corev1.Pod
@@ -194,6 +211,11 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 				var current corev1.Pod
 				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&drainingPod), &current)
 				if apierrors.IsNotFound(err) {
+					// Keep the serving Fastlet available until its remaining runtimes acknowledge deletion.
+					for _, sandbox := range []*apiv1alpha2.Sandbox{second, third} {
+						requireNoError(t, k8sClient.Delete(waitCtx, sandbox), "delete remaining ResourceAware Sandbox")
+						requireNoError(t, fixture.WaitForSandboxDeleted(waitCtx, client.ObjectKeyFromObject(sandbox)), "wait for remaining Sandbox deletion")
+					}
 					return ctx
 				}
 				requireNoError(t, err, "wait for ResourceAware draining Fastlet deletion")
@@ -255,10 +277,11 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 
 			_, err = fixture.WaitForReadyFastletPods(waitCtx, client.ObjectKeyFromObject(pool), 2)
 			requireNoError(t, err, "wait for Ready surge Fastlet")
-			var drainingOld corev1.Pod
-			var replacement corev1.Pod
+			var drainingOld, replacement corev1.Pod
+			drainAcknowledged := false
 			deadline := time.Now().Add(90 * time.Second)
 			for time.Now().Before(deadline) {
+				drainingOld, replacement = corev1.Pod{}, corev1.Pod{}
 				var pods corev1.PodList
 				requireNoError(t, k8sClient.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"fast-sandbox.io/pool": pool.Name}), "list upgrade Fastlets")
 				for index := range pods.Items {
@@ -273,7 +296,12 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 						replacement = pod
 					}
 				}
-				if drainingOld.Name != "" && replacement.Name != "" {
+				// The controller persists the drain intent before the Fastlet acknowledges it.
+				annotations := drainingOld.Annotations
+				drainID := annotations[placement.AnnotationDrainID]
+				drainAcknowledged = drainID != "" && annotations[placement.AnnotationDrainAckedID] == drainID &&
+					annotations[placement.AnnotationDrainAckedAt] != ""
+				if replacement.Name != "" && drainAcknowledged {
 					break
 				}
 				time.Sleep(250 * time.Millisecond)
@@ -284,7 +312,7 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 			if drainingOld.Name == "" {
 				t.Fatal("outdated loaded Fastlet was not durably drained after replacement became Ready")
 			}
-			if drainingOld.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade || drainingOld.Annotations[placement.AnnotationDrainAckedAt] == "" {
+			if drainingOld.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade || !drainAcknowledged {
 				t.Fatalf("planned upgrade drain metadata is incomplete: %#v", drainingOld.Annotations)
 			}
 
@@ -303,6 +331,187 @@ func TestPoolPlannedUpgradeUsesReadySurgeAndDurableDrain(t *testing.T) {
 			return ctx
 		}).Feature()
 	testSuite.Env().Test(t, feature)
+}
+
+func TestResourceAwareFixedPoolUpgradeSwitchesRevision(t *testing.T) {
+	suiteenv.RequireBasic(t)
+	for _, size := range []int32{1, 2} {
+		t.Run(fmt.Sprintf("fixed-%d", size), func(t *testing.T) {
+			feature := features.New("resource-aware-upgrade-revision").WithLabel("suite", "drain").WithLabel("tier", "smoke").
+				Assess("hold the serving revision until the scheduled surge can replace a busy Fastlet", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+					checkFixedPoolUpgrade(ctx, t, size)
+					return ctx
+				}).Feature()
+			testSuite.Env().Test(t, feature)
+		})
+	}
+}
+
+func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
+	t.Helper()
+	const gateLabel = "drain-e2e.fast-sandbox.io/release"
+	kube := testSuite.MustKubeClient(t)
+	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
+	namespace := testSuite.AllocateNamespace(fmt.Sprintf("upgrade-%d", size))
+	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create upgrade namespace")
+	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	pool := resourceAwareDrainPool(namespace)
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: size, PoolMax: size, BufferMin: 1, BufferMax: 4}
+	pool.Spec.FastletTemplate.Labels = map[string]string{gateLabel: "held"}
+	_, err := fixture.CreateSandboxPool(ctx, namespace, pool)
+	requireNoError(t, err, "create fixed-size resource-aware Pool")
+	poolKey := client.ObjectKeyFromObject(pool)
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	_, err = fixture.WaitForReadyFastletPods(waitCtx, poolKey, size)
+	requireNoError(t, err, "wait for old Fastlets")
+
+	for i := range 2*size - 1 {
+		sandbox := drainSandbox(namespace, fmt.Sprintf("loaded-%d", i), pool.Name, "docker.io/library/alpine:latest")
+		requireNoError(t, kube.Create(ctx, sandbox), "create Sandbox to load the old Fastlets")
+		waitAssigned(ctx, t, fixture, sandbox)
+	}
+	var oldPods corev1.PodList
+	labels := client.MatchingLabels{"fast-sandbox.io/pool": pool.Name}
+	requireNoError(t, kube.List(ctx, &oldPods, client.InNamespace(namespace), labels), "list old Fastlets")
+	if len(oldPods.Items) != int(size) {
+		t.Fatalf("old Pod count=%d, want %d", len(oldPods.Items), size)
+	}
+	var nodes corev1.NodeList
+	requireNoError(t, kube.List(ctx, &nodes), "list nodes for the scheduler gate")
+	occupied := make(map[string]bool)
+	for _, pod := range oldPods.Items {
+		occupied[pod.Spec.NodeName] = true
+	}
+	var gates []*corev1.Pod
+	for i, node := range nodes.Items {
+		if occupied[node.Name] {
+			continue
+		}
+		gate := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: fmt.Sprintf("scheduler-gate-%d", i), Labels: map[string]string{gateLabel: "held"}},
+			Spec: corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{
+				Name: "gate", Image: suiteenv.FastletImage(), Command: []string{"/bin/sleep", "300"},
+			}}},
+		}
+		requireNoError(t, kube.Create(ctx, gate), "close gate on an unoccupied node")
+		gates = append(gates, gate)
+	}
+	oldRevision := oldPods.Items[0].Annotations[placement.AnnotationPodTemplateHash]
+	requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := kube.Get(ctx, poolKey, pool); err != nil {
+			return err
+		}
+		delete(pool.Spec.FastletTemplate.Labels, gateLabel)
+		pool.Spec.FastletTemplate.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{gateLabel: "held"}}, TopologyKey: "kubernetes.io/hostname",
+			}},
+		}}
+		return kube.Update(ctx, pool)
+	}), "hold the new revision at the scheduler")
+
+	var surge corev1.Pod
+	readUpgrade := func(ctx context.Context) ([]corev1.Pod, error) {
+		var pods corev1.PodList
+		if err := kube.List(ctx, &pods, client.InNamespace(namespace), labels); err != nil {
+			return nil, err
+		}
+		live := 0
+		for _, pod := range pods.Items {
+			if pod.DeletionTimestamp == nil {
+				live++
+			}
+		}
+		if live > int(size)+1 {
+			return nil, fmt.Errorf("found %d non-terminating Pods, want at most %d", live, size+1)
+		}
+		for _, pod := range pods.Items {
+			if pod.Annotations[placement.AnnotationPodTemplateHash] != oldRevision && (surge.UID == "" || pod.UID == surge.UID) {
+				surge = pod
+			}
+		}
+		return pods.Items, kube.Get(ctx, poolKey, pool)
+	}
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, time.Minute, true, func(ctx context.Context) (bool, error) {
+		pods, err := readUpgrade(ctx)
+		if err != nil || len(pods) != int(size)+1 {
+			return false, err
+		}
+		for _, condition := range surge.Status.Conditions {
+			if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionFalse && condition.Reason == corev1.PodReasonUnschedulable {
+				return pool.Status.CurrentPods == size+1, nil
+			}
+		}
+		return false, nil
+	}), "observe exactly one unschedulable surge and a fresh Pool status")
+	if pool.Status.FastletRevision != oldRevision {
+		t.Fatalf("Pending surge changed serving revision to %q", pool.Status.FastletRevision)
+	}
+	surgeUID := surge.UID
+
+	endpoint, forward, err := e2eenv.StartControllerPortForward(ctx, testSuite.ControllerNamespace())
+	requireNoError(t, err, "forward FastPath service")
+	defer func() { requireNoError(t, forward.Cleanup(), "close FastPath port forward") }()
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	requireNoError(t, err, "connect to FastPath")
+	defer conn.Close()
+	fastPath := fastpathv2.NewFastPathServiceClient(conn)
+	create := func(name string) types.UID {
+		_, err := fastPath.CreateSandbox(waitCtx, &fastpathv2.CreateSandboxRequest{
+			RequestId: name, Namespace: namespace, PoolRef: pool.Name, Image: "docker.io/library/alpine:latest", Command: []string{"/bin/sleep", "3600"},
+		})
+		requireNoError(t, err, "create "+name+" through FastPath")
+		return waitAssigned(ctx, t, fixture, &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}).Status.Placement.FastletPodUID
+	}
+	before := create("before-cutover")
+	if before == surgeUID || before == "" {
+		t.Fatalf("pre-cutover Create assigned to %q, want an old Fastlet", before)
+	}
+	for index := range oldPods.Items {
+		old := &oldPods.Items[index]
+		beforeLabel := old.DeepCopy()
+		delete(old.Labels, gateLabel)
+		requireNoError(t, kube.Patch(ctx, old, client.MergeFrom(beforeLabel)), "release the scheduler gate")
+	}
+	for _, gate := range gates {
+		requireNoError(t, kube.Delete(ctx, gate, client.GracePeriodSeconds(0)), "release the gate on an unoccupied node")
+	}
+
+	var draining corev1.Pod
+	requireNoError(t, wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 90*time.Second, true, func(ctx context.Context) (bool, error) {
+		pods, err := readUpgrade(ctx)
+		if err != nil || !podReady(&surge) || pool.Status.FastletRevision != surge.Annotations[placement.AnnotationPodTemplateHash] {
+			return false, err
+		}
+		for _, pod := range pods {
+			a := pod.Annotations
+			if a[placement.AnnotationPodTemplateHash] == oldRevision && a[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade &&
+				a[placement.AnnotationDrainID] != "" && a[placement.AnnotationDrainAckedID] == a[placement.AnnotationDrainID] {
+				draining = pod
+				return true, nil
+			}
+		}
+		return false, nil
+	}), "wait for revision cutover and matching upgrade drain ACK")
+	started, err := time.Parse(time.RFC3339Nano, draining.Annotations[placement.AnnotationDrainStartedAt])
+	requireNoError(t, err, "parse upgrade drain start")
+	for _, condition := range surge.Status.Conditions {
+		if condition.Type == corev1.PodReady {
+			delay := started.Sub(condition.LastTransitionTime.Time)
+			if delay < 0 || delay >= 40*time.Second {
+				t.Fatalf("replacement to drain took %v, want a drain after readiness and before the scale-down window", delay)
+			}
+			t.Logf("replacement Ready to planned drain: %v", delay)
+		}
+	}
+	after := create("after-cutover")
+	for _, old := range oldPods.Items {
+		if after == old.UID {
+			t.Fatalf("after cutover Create assigned to old Fastlet %q", after)
+		}
+	}
+	t.Logf("fixed %d/%d: old Create UID=%s, replacement Create UID=%s, planned drain UID=%s", size, size, before, surgeUID, draining.UID)
 }
 
 func drainPool(namespace string) *apiv1alpha2.SandboxPool {

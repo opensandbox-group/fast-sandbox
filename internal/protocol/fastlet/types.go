@@ -34,6 +34,10 @@ type SandboxDesiredSpec struct {
 	// scratch: the driver delivers and validates the set, loads vmstate and
 	// memory, and resumes the guest. Only a Sandbox resume produces it.
 	Restore *RestoreSpec `json:"restore,omitempty"`
+	// LocalOnly restricts OCI artifact resolution to the node-local cache
+	// without falling back to remote registry fetches. Set only for
+	// hard-affinity consumption of a Publishing artifact.
+	LocalOnly bool `json:"localOnly,omitempty"`
 }
 
 func (s SandboxDesiredSpec) DeepCopy() SandboxDesiredSpec {
@@ -276,6 +280,11 @@ const CapabilityNativeRootfsOnlySnapshots = "nativeRootfsOnlySnapshots"
 // CapabilityRootfsBootCreate advertises digest-pinned creates with admitted limits.
 const CapabilityRootfsBootCreate = "rootfsBootCreate"
 
+// CapabilityPublishingLocalConsume marks a Fastlet whose runtime driver pins
+// OCI snapshot/checkpoint artifacts locally before remote upload completes so
+// hard-affinity consumers can use Publishing artifacts on the same node.
+const CapabilityPublishingLocalConsume = "publishingLocalConsume"
+
 const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
 
 // HeartbeatPath is the periodic heartbeat, excluded from tracing on both sides.
@@ -326,6 +335,9 @@ const (
 	// class from ErrorUnknownOutcome: the request provably never reached
 	// admission, so a rejected Create is always safe to retry.
 	ErrorAuthUnavailable FastletErrorCode = "AuthUnavailable"
+	// ErrorLocalArtifactUnavailable reports that a LocalOnly create could not
+	// find the required manifest or layer blob in the Fastlet's local cache.
+	ErrorLocalArtifactUnavailable FastletErrorCode = "LocalArtifactUnavailable"
 )
 
 type FastletError struct {
@@ -704,9 +716,12 @@ type SnapshotStatus struct {
 	// Mode is the artifact class of the task: the admitted mode while
 	// in flight, the produced artifact's mode once terminal. Empty means
 	// Full (a pre-mode Fastlet never sets it).
-	Mode        SnapshotMode `json:"mode,omitempty"`
-	StartedAt   time.Time    `json:"startedAt,omitempty"`
-	CompletedAt time.Time    `json:"completedAt,omitempty"`
+	Mode SnapshotMode `json:"mode,omitempty"`
+	// LocalConsumable reports whether the producing Fastlet holds a pinned
+	// local copy of the snapshot artifacts during Publishing.
+	LocalConsumable bool      `json:"localConsumable,omitempty"`
+	StartedAt       time.Time `json:"startedAt,omitempty"`
+	CompletedAt     time.Time `json:"completedAt,omitempty"`
 }
 
 // CreateSnapshotRequest registers one snapshot task. The response returns
@@ -735,10 +750,14 @@ type InspectSnapshotResponse struct {
 }
 
 // DeleteSnapshotRequest discards the node-local artifacts of a terminal
-// snapshot task. A non-terminal task is rejected with ErrorInProgress: the
-// Fastlet never aborts a running dump.
+// snapshot task, or cancels the background upload of a Publishing Checkpoint
+// task when CancelPublishing is true. Creating tasks and Template uploads
+// are still rejected with ErrorInProgress.
 type DeleteSnapshotRequest struct {
 	Identity SnapshotIdentity `json:"identity"`
+	// CancelPublishing requests best-effort cancellation of a Publishing
+	// SnapshotKindCheckpoint upload once its resume has succeeded.
+	CancelPublishing bool `json:"cancelPublishing,omitempty"`
 }
 
 type DeleteSnapshotResponse struct {

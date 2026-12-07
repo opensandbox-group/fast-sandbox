@@ -193,7 +193,7 @@ func (d *Driver) prepareOCISnapshotPublication(ctx context.Context, plan dumpPla
 	return publication, nil
 }
 
-func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func()) (*runtimecontract.SnapshotResult, error) {
+func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func(runtimecontract.SnapshotPublishingInfo)) (*runtimecontract.SnapshotResult, error) {
 	publishStarted := time.Now()
 	defer func() {
 		if _, err := os.Stat(filepath.Join(plan.staging, ".pack-resources-active")); err == nil {
@@ -242,7 +242,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		return nil, fmt.Errorf("package OCI snapshot: %w: %s", packErr, output)
 	}
 	if onPublishing != nil {
-		onPublishing()
+		onPublishing(runtimecontract.SnapshotPublishingInfo{})
 	}
 	pushOptions := []ocitemplate.RepositoryOption{}
 	if destPlainHTTP {

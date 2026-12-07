@@ -306,7 +306,7 @@ func TestReleaseOwnedDevicesMatchesConfig(t *testing.T) {
 		{DevID: 2, Config: "/state/other/rootfs.config.v1.json"},
 		{DevID: 3, Config: "/state/sb/rootfs.config.v1.json"},
 	}
-	matches, err := releaseOwnedDevices(context.Background(), releaser, devices, "/state/sb/rootfs.config.v1.json")
+	matches, err := releaseOwnedDevices(context.Background(), releaser, listedDevices{devices: devices}, "/state/sb/rootfs.config.v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}

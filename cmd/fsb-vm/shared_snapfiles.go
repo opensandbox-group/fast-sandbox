@@ -132,6 +132,7 @@ func currentSharedSnapfilesKey(scope string) (string, error) {
 		return "", err
 	}
 	found := false
+	uninitialized := ""
 	for _, entry := range entries {
 		key := entry.Name()
 		if !entry.IsDir() || !validSharedSnapfilesKey(key) || sharedSnapfilesScope(key) != scope {
@@ -139,12 +140,21 @@ func currentSharedSnapfilesKey(scope string) (string, error) {
 		}
 		found = true
 		cached, err := readSharedSnapfiles(filepath.Join(sharedSnapfilesRoot(), key))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
+			if uninitialized == "" {
+				uninitialized = key
+			}
+			continue
+		}
+		if err != nil {
 			return "", err
 		}
 		if !cached.Retired {
 			return key, nil
 		}
+	}
+	if uninitialized != "" {
+		return uninitialized, nil
 	}
 	if !found {
 		return scope, nil
@@ -358,7 +368,7 @@ func materializeRootfsOnlySnapfiles(ctx context.Context, client *ublkdClient, ho
 	_ = os.Remove(configPath)
 	_ = os.RemoveAll(filepath.Join(home, ".local-blobs"))
 	cached.Device = nil
-	if err := os.Remove(state.MountPoint); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.RemoveAll(state.MountPoint); err != nil {
 		_ = persist()
 		return err
 	}
@@ -403,6 +413,13 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 	}
 	freshAttach := false
 	if cached.Device == nil {
+		// Clear leftover unmounted snapfiles/ contents when reusing an
+		// orphaned uninitialized generation directory from an interrupted prune.
+		if !isMounted(state.MountPoint) {
+			if err := os.RemoveAll(state.MountPoint); err != nil {
+				return err
+			}
+		}
 		// Persist cleanup ownership before local lower hard links are created.
 		if err := persist(); err != nil {
 			return err
@@ -569,9 +586,9 @@ func releaseSharedSnapfilesLease(home string, state *sandboxState) error {
 	if err := os.Remove(filepath.Join(home, snapfilesMount)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	// Failed Adds must not extend retention on each retry.
+	// Failed Adds and retired generations must not extend retention on each retry.
 	homePath := filepath.Join(sharedSnapfilesRoot(), state.SharedSnapfiles)
-	if cached, err := readSharedSnapfiles(homePath); err == nil && ((cached.Device != nil && cached.Device.DevPath != "") || cached.RootfsOnly) {
+	if cached, err := readSharedSnapfiles(homePath); err == nil && !cached.Retired && ((cached.Device != nil && cached.Device.DevPath != "") || cached.RootfsOnly) {
 		now := time.Now()
 		_ = os.Chtimes(statePath(homePath), now, now)
 	}
@@ -632,6 +649,10 @@ func pruneSharedSnapfiles(ctx context.Context, client *ublkdClient, all bool) er
 		}
 		info, err := os.Stat(statePath(filepath.Join(sharedSnapfilesRoot(), entry.Name())))
 		if errors.Is(err, os.ErrNotExist) {
+			// Include orphaned generation directories missing state.json (e.g.
+			// interrupted prune or crash before persist) so cleanup removes them
+			// instead of leaving stale directories that block Janitor.
+			candidates = append(candidates, candidate{entry.Name(), time.Time{}})
 			continue
 		}
 		if err != nil {
@@ -679,7 +700,13 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 	// Recheck recency under the lock: a concurrent create may have just used it.
 	info, err := os.Stat(statePath(home))
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		if _, statErr := os.Stat(home); errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		if err := unmount(filepath.Join(home, snapfilesMount)); err != nil {
+			return false, err
+		}
+		return false, os.RemoveAll(home)
 	}
 	if err != nil {
 		return false, err
@@ -688,10 +715,10 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 	if err != nil {
 		return false, err
 	}
-	// Instance-private checkpoints cannot be reused by other sandboxes; evict
-	// them as soon as their last lease exits so they never displace shared
-	// golden templates from the bounded warm pool.
-	if !all && !cached.Checkpoint && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
+	// Retired generations and instance-private checkpoints cannot be reused
+	// by future sandboxes; evict them as soon as their last lease exits so
+	// they never displace shared golden templates from the bounded warm pool.
+	if !all && !cached.Retired && !cached.Checkpoint && idleCount < sharedSnapfilesMaxIdle && time.Since(info.ModTime()) < sharedSnapfilesIdleTTL {
 		return true, nil
 	}
 	if err := unmount(filepath.Join(home, snapfilesMount)); err != nil {
@@ -707,7 +734,7 @@ func pruneSharedSnapfilesEntry(ctx context.Context, client *ublkdClient, key str
 			return false, err
 		}
 	}
-	return !cached.Checkpoint, os.RemoveAll(home)
+	return false, os.RemoveAll(home)
 }
 
 func newPruneSnapfilesCommand() *cobra.Command {

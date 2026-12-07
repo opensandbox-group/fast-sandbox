@@ -22,8 +22,6 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 )
 
-// testCACert generates a self-signed CA certificate with real DER and
-// returns it with its PEM encoding.
 func testCACert(t *testing.T, commonName string) (*x509.Certificate, []byte) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -56,8 +54,6 @@ func testCACertificatePEM(t *testing.T) []byte {
 	return pemBytes
 }
 
-// expectedLineage computes the fingerprints the lineage must carry,
-// independently of the code under test.
 func expectedLineage(t *testing.T, certificate *x509.Certificate) mitmCALineage {
 	t.Helper()
 	spki, err := x509.MarshalPKIXPublicKey(certificate.PublicKey)
@@ -83,9 +79,6 @@ func stageMitmCertificate(t *testing.T, payload []byte) string {
 	return dir
 }
 
-// TestParseCACertificates: the entry must consist solely of valid PEM
-// CERTIFICATE blocks — private keys, other blocks, and trailing data never
-// pass.
 func TestParseCACertificates(t *testing.T) {
 	valid := testCACertificatePEM(t)
 	privateKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not really der")})
@@ -152,8 +145,6 @@ func TestParseCACertificates(t *testing.T) {
 	}
 }
 
-// TestParseCACertificatesOrder: every CERTIFICATE block is returned, in the
-// order it appears in the entry.
 func TestParseCACertificatesOrder(t *testing.T) {
 	_, firstPEM := testCACert(t, "ca-one.test")
 	_, secondPEM := testCACert(t, "ca-two.test")
@@ -171,9 +162,6 @@ func TestParseCACertificatesOrder(t *testing.T) {
 	}
 }
 
-// TestInjectEgressMITMCertificate: the certificates land re-encoded at the
-// contract path with their lineage; missing prerequisites and invalid
-// entries fail the build.
 func TestInjectEgressMITMCertificate(t *testing.T) {
 	certificate, certPEM := testCACert(t, "opensandbox-mitm-ca.test")
 
@@ -243,14 +231,18 @@ func TestInjectEgressMITMCertificate(t *testing.T) {
 	})
 }
 
-// TestInjectRuntimeBakesMitmCertificateAndGate: the gate line follows the
-// merged envs, so it wins over spec.envs, and the lineage is returned.
 func TestInjectRuntimeBakesMitmCertificateAndGate(t *testing.T) {
 	stageMitmCertificate(t, testCACertificatePEM(t))
 	workdir, rootfs := t.TempDir(), t.TempDir()
 	// injectRuntime assumes a real-rootfs shape: etc must exist.
 	if err := os.MkdirAll(filepath.Join(rootfs, "etc"), 0o755); err != nil {
 		t.Fatalf("stage etc: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(workdir, "execd-root"), 0o755); err != nil {
+		t.Fatalf("stage execd-root: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "execd-root", execdAssetName), []byte("execd"), 0o755); err != nil {
+		t.Fatalf("stage execd: %v", err)
 	}
 	spec := apiv1alpha2.SandboxTemplateSpec{
 		Execd: "opensandbox/execd:1.1.0",
@@ -301,7 +293,6 @@ func TestInjectRuntimeBakesMitmCertificateAndGate(t *testing.T) {
 	}
 }
 
-// TestInjectRuntimeWithoutMitmCertificate: no CA configured, no lineage or MITM envs.
 func TestInjectRuntimeWithoutMitmCertificate(t *testing.T) {
 	workdir, rootfs := t.TempDir(), t.TempDir()
 	if err := os.MkdirAll(filepath.Join(rootfs, "etc"), 0o755); err != nil {

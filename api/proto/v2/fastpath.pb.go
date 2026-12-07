@@ -86,6 +86,10 @@ const (
 	RuntimeState_RUNTIME_STATE_PAUSED RuntimeState = 10
 	// RESUMING: a runtime is materializing from the recorded checkpoint.
 	RuntimeState_RUNTIME_STATE_RESUMING RuntimeState = 11
+	// PUBLISHING: local checkpoint capture and pinning completed, the source
+	// runtime and Fastlet capacity are released, and background upload is still
+	// running on the producing Fastlet. Resumable via hard affinity to it.
+	RuntimeState_RUNTIME_STATE_PUBLISHING RuntimeState = 12
 )
 
 // Enum value maps for RuntimeState.
@@ -103,6 +107,7 @@ var (
 		9:  "RUNTIME_STATE_PAUSING",
 		10: "RUNTIME_STATE_PAUSED",
 		11: "RUNTIME_STATE_RESUMING",
+		12: "RUNTIME_STATE_PUBLISHING",
 	}
 	RuntimeState_value = map[string]int32{
 		"RUNTIME_STATE_UNSPECIFIED": 0,
@@ -117,6 +122,7 @@ var (
 		"RUNTIME_STATE_PAUSING":     9,
 		"RUNTIME_STATE_PAUSED":      10,
 		"RUNTIME_STATE_RESUMING":    11,
+		"RUNTIME_STATE_PUBLISHING":  12,
 	}
 )
 
@@ -369,6 +375,57 @@ func (ActionState) EnumDescriptor() ([]byte, []int) {
 	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{5}
 }
 
+// CheckpointPublishState distinguishes a checkpoint still uploading locally on
+// the producing Fastlet from a remote-durable checkpoint.
+type CheckpointPublishState int32
+
+const (
+	CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_UNSPECIFIED CheckpointPublishState = 0
+	CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHING  CheckpointPublishState = 1
+	CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHED   CheckpointPublishState = 2
+)
+
+// Enum value maps for CheckpointPublishState.
+var (
+	CheckpointPublishState_name = map[int32]string{
+		0: "CHECKPOINT_PUBLISH_STATE_UNSPECIFIED",
+		1: "CHECKPOINT_PUBLISH_STATE_PUBLISHING",
+		2: "CHECKPOINT_PUBLISH_STATE_PUBLISHED",
+	}
+	CheckpointPublishState_value = map[string]int32{
+		"CHECKPOINT_PUBLISH_STATE_UNSPECIFIED": 0,
+		"CHECKPOINT_PUBLISH_STATE_PUBLISHING":  1,
+		"CHECKPOINT_PUBLISH_STATE_PUBLISHED":   2,
+	}
+)
+
+func (x CheckpointPublishState) Enum() *CheckpointPublishState {
+	p := new(CheckpointPublishState)
+	*p = x
+	return p
+}
+
+func (x CheckpointPublishState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CheckpointPublishState) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_proto_v2_fastpath_proto_enumTypes[6].Descriptor()
+}
+
+func (CheckpointPublishState) Type() protoreflect.EnumType {
+	return &file_api_proto_v2_fastpath_proto_enumTypes[6]
+}
+
+func (x CheckpointPublishState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CheckpointPublishState.Descriptor instead.
+func (CheckpointPublishState) EnumDescriptor() ([]byte, []int) {
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{6}
+}
+
 type CreateCompletion int32
 
 const (
@@ -402,11 +459,11 @@ func (x CreateCompletion) String() string {
 }
 
 func (CreateCompletion) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[6].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[7].Descriptor()
 }
 
 func (CreateCompletion) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[6]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[7]
 }
 
 func (x CreateCompletion) Number() protoreflect.EnumNumber {
@@ -415,7 +472,7 @@ func (x CreateCompletion) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CreateCompletion.Descriptor instead.
 func (CreateCompletion) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{6}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{7}
 }
 
 type EndpointAccessMode int32
@@ -448,11 +505,11 @@ func (x EndpointAccessMode) String() string {
 }
 
 func (EndpointAccessMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[7].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[8].Descriptor()
 }
 
 func (EndpointAccessMode) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[7]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[8]
 }
 
 func (x EndpointAccessMode) Number() protoreflect.EnumNumber {
@@ -461,7 +518,7 @@ func (x EndpointAccessMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EndpointAccessMode.Descriptor instead.
 func (EndpointAccessMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{7}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{8}
 }
 
 type SandboxResourceMode int32
@@ -497,11 +554,11 @@ func (x SandboxResourceMode) String() string {
 }
 
 func (SandboxResourceMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[8].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[9].Descriptor()
 }
 
 func (SandboxResourceMode) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[8]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[9]
 }
 
 func (x SandboxResourceMode) Number() protoreflect.EnumNumber {
@@ -510,7 +567,7 @@ func (x SandboxResourceMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SandboxResourceMode.Descriptor instead.
 func (SandboxResourceMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{8}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{9}
 }
 
 // SnapshotPhase is the lifecycle of one SandboxSnapshot. Pending means the
@@ -559,11 +616,11 @@ func (x SnapshotPhase) String() string {
 }
 
 func (SnapshotPhase) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[9].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[10].Descriptor()
 }
 
 func (SnapshotPhase) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[9]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[10]
 }
 
 func (x SnapshotPhase) Number() protoreflect.EnumNumber {
@@ -572,7 +629,7 @@ func (x SnapshotPhase) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SnapshotPhase.Descriptor instead.
 func (SnapshotPhase) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{9}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{10}
 }
 
 // SnapshotMode selects what a snapshot persists. UNSPECIFIED resolves to
@@ -610,11 +667,11 @@ func (x SnapshotMode) String() string {
 }
 
 func (SnapshotMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[10].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[11].Descriptor()
 }
 
 func (SnapshotMode) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[10]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[11]
 }
 
 func (x SnapshotMode) Number() protoreflect.EnumNumber {
@@ -623,7 +680,7 @@ func (x SnapshotMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SnapshotMode.Descriptor instead.
 func (SnapshotMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{10}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{11}
 }
 
 type NamespacedName struct {
@@ -1017,7 +1074,7 @@ type SandboxInfo struct {
 	Ready             bool                   `protobuf:"varint,7,opt,name=ready,proto3" json:"ready,omitempty"`
 	State             SandboxState           `protobuf:"varint,8,opt,name=state,proto3,enum=fastpath.v2.SandboxState" json:"state,omitempty"`
 	// checkpoint is the resume source of a paused Sandbox. It is set only in
-	// runtime states PAUSING, PAUSED, and RESUMING.
+	// runtime states PAUSING, PUBLISHING, PAUSED, and RESUMING.
 	Checkpoint    *CheckpointInfo              `protobuf:"bytes,9,opt,name=checkpoint,proto3" json:"checkpoint,omitempty"`
 	Resources     *SandboxResourceRequirements `protobuf:"bytes,10,opt,name=resources,proto3" json:"resources,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1124,7 +1181,7 @@ func (x *SandboxInfo) GetResources() *SandboxResourceRequirements {
 	return nil
 }
 
-// CheckpointInfo is the published checkpoint of a paused Sandbox.
+// CheckpointInfo is the recorded checkpoint of a paused Sandbox.
 type CheckpointInfo struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	CheckpointId      string                 `protobuf:"bytes,1,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"`
@@ -1133,6 +1190,7 @@ type CheckpointInfo struct {
 	SizeBytes         int64                  `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
 	PausedUnixSeconds int64                  `protobuf:"varint,5,opt,name=paused_unix_seconds,json=pausedUnixSeconds,proto3" json:"paused_unix_seconds,omitempty"`
 	FastletName       string                 `protobuf:"bytes,6,opt,name=fastlet_name,json=fastletName,proto3" json:"fastlet_name,omitempty"`
+	PublishState      CheckpointPublishState `protobuf:"varint,7,opt,name=publish_state,json=publishState,proto3,enum=fastpath.v2.CheckpointPublishState" json:"publish_state,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -1207,6 +1265,13 @@ func (x *CheckpointInfo) GetFastletName() string {
 		return x.FastletName
 	}
 	return ""
+}
+
+func (x *CheckpointInfo) GetPublishState() CheckpointPublishState {
+	if x != nil {
+		return x.PublishState
+	}
+	return CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_UNSPECIFIED
 }
 
 type ActionBinding struct {
@@ -3062,19 +3127,21 @@ func (x *SandboxResourceProfileInfo) GetOvercommitRatio() *ComputeResourceProfil
 }
 
 type PoolInfo struct {
-	state                  protoimpl.MessageState      `protogen:"open.v1"`
-	Namespace              string                      `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	Name                   string                      `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Runtime                string                      `protobuf:"bytes,3,opt,name=runtime,proto3" json:"runtime,omitempty"`
-	SandboxCpu             string                      `protobuf:"bytes,4,opt,name=sandbox_cpu,json=sandboxCpu,proto3" json:"sandbox_cpu,omitempty"`
-	SandboxMemory          string                      `protobuf:"bytes,5,opt,name=sandbox_memory,json=sandboxMemory,proto3" json:"sandbox_memory,omitempty"`
-	SandboxPids            int64                       `protobuf:"varint,6,opt,name=sandbox_pids,json=sandboxPids,proto3" json:"sandbox_pids,omitempty"`
-	MaxSandboxesPerPod     int32                       `protobuf:"varint,7,opt,name=max_sandboxes_per_pod,json=maxSandboxesPerPod,proto3" json:"max_sandboxes_per_pod,omitempty"`
-	TotalFastlets          int32                       `protobuf:"varint,8,opt,name=total_fastlets,json=totalFastlets,proto3" json:"total_fastlets,omitempty"`
-	ReadyFastlets          int32                       `protobuf:"varint,9,opt,name=ready_fastlets,json=readyFastlets,proto3" json:"ready_fastlets,omitempty"`
-	IdleFastlets           int32                       `protobuf:"varint,10,opt,name=idle_fastlets,json=idleFastlets,proto3" json:"idle_fastlets,omitempty"`
-	RuntimeRevision        string                      `protobuf:"bytes,11,opt,name=runtime_revision,json=runtimeRevision,proto3" json:"runtime_revision,omitempty"`
-	InfraRevision          string                      `protobuf:"bytes,12,opt,name=infra_revision,json=infraRevision,proto3" json:"infra_revision,omitempty"`
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Namespace          string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Name               string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Runtime            string                 `protobuf:"bytes,3,opt,name=runtime,proto3" json:"runtime,omitempty"`
+	SandboxCpu         string                 `protobuf:"bytes,4,opt,name=sandbox_cpu,json=sandboxCpu,proto3" json:"sandbox_cpu,omitempty"`
+	SandboxMemory      string                 `protobuf:"bytes,5,opt,name=sandbox_memory,json=sandboxMemory,proto3" json:"sandbox_memory,omitempty"`
+	SandboxPids        int64                  `protobuf:"varint,6,opt,name=sandbox_pids,json=sandboxPids,proto3" json:"sandbox_pids,omitempty"`
+	MaxSandboxesPerPod int32                  `protobuf:"varint,7,opt,name=max_sandboxes_per_pod,json=maxSandboxesPerPod,proto3" json:"max_sandboxes_per_pod,omitempty"`
+	TotalFastlets      int32                  `protobuf:"varint,8,opt,name=total_fastlets,json=totalFastlets,proto3" json:"total_fastlets,omitempty"`
+	ReadyFastlets      int32                  `protobuf:"varint,9,opt,name=ready_fastlets,json=readyFastlets,proto3" json:"ready_fastlets,omitempty"`
+	IdleFastlets       int32                  `protobuf:"varint,10,opt,name=idle_fastlets,json=idleFastlets,proto3" json:"idle_fastlets,omitempty"`
+	RuntimeRevision    string                 `protobuf:"bytes,11,opt,name=runtime_revision,json=runtimeRevision,proto3" json:"runtime_revision,omitempty"`
+	InfraRevision      string                 `protobuf:"bytes,12,opt,name=infra_revision,json=infraRevision,proto3" json:"infra_revision,omitempty"`
+	// For ResourceAware pools, this advances when the old revision stops
+	// admitting new work and the desired revision can serve on its own.
 	FastletRevision        string                      `protobuf:"bytes,13,opt,name=fastlet_revision,json=fastletRevision,proto3" json:"fastlet_revision,omitempty"`
 	PreparedFastlets       int32                       `protobuf:"varint,14,opt,name=prepared_fastlets,json=preparedFastlets,proto3" json:"prepared_fastlets,omitempty"`
 	Components             []*ComponentCapability      `protobuf:"bytes,15,rep,name=components,proto3" json:"components,omitempty"`
@@ -3487,7 +3554,8 @@ type SandboxSnapshotInfo struct {
 	// from the target Sandbox's assignment at trigger time).
 	FastletName string `protobuf:"bytes,7,opt,name=fastlet_name,json=fastletName,proto3" json:"fastlet_name,omitempty"`
 	// manifest_ref is the published s3:// manifest.json or immutable oci://
-	// snapfiles reference (terminal success only).
+	// snapfiles reference (set on terminal success, and during PUBLISHING when
+	// local_consumable is true).
 	ManifestRef string `protobuf:"bytes,8,opt,name=manifest_ref,json=manifestRef,proto3" json:"manifest_ref,omitempty"`
 	// artifact_digest is the sha256 of the manifest document.
 	ArtifactDigest string `protobuf:"bytes,9,opt,name=artifact_digest,json=artifactDigest,proto3" json:"artifact_digest,omitempty"`
@@ -3501,9 +3569,12 @@ type SandboxSnapshotInfo struct {
 	// mode reports the artifact class of the produced snapshot (the mode the
 	// Fastlet confirmed, not the raw request) so clients can tell Full and
 	// RootfsOnly snapshots apart.
-	Mode          SnapshotMode `protobuf:"varint,14,opt,name=mode,proto3,enum=fastpath.v2.SnapshotMode" json:"mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Mode SnapshotMode `protobuf:"varint,14,opt,name=mode,proto3,enum=fastpath.v2.SnapshotMode" json:"mode,omitempty"`
+	// local_consumable reports whether the producing Fastlet holds a pinned
+	// local copy of the snapshot artifacts during PUBLISHING.
+	LocalConsumable bool `protobuf:"varint,15,opt,name=local_consumable,json=localConsumable,proto3" json:"local_consumable,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SandboxSnapshotInfo) Reset() {
@@ -3632,6 +3703,13 @@ func (x *SandboxSnapshotInfo) GetMode() SnapshotMode {
 		return x.Mode
 	}
 	return SnapshotMode_SNAPSHOT_MODE_UNSPECIFIED
+}
+
+func (x *SandboxSnapshotInfo) GetLocalConsumable() bool {
+	if x != nil {
+		return x.LocalConsumable
+	}
+	return false
 }
 
 type CreateSandboxSnapshotResponse struct {
@@ -4340,7 +4418,7 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"checkpoint\x18\t \x01(\v2\x1b.fastpath.v2.CheckpointInfoR\n" +
 	"checkpoint\x12F\n" +
 	"\tresources\x18\n" +
-	" \x01(\v2(.fastpath.v2.SandboxResourceRequirementsR\tresources\"\xf3\x01\n" +
+	" \x01(\v2(.fastpath.v2.SandboxResourceRequirementsR\tresources\"\xbd\x02\n" +
 	"\x0eCheckpointInfo\x12#\n" +
 	"\rcheckpoint_id\x18\x01 \x01(\tR\fcheckpointId\x12!\n" +
 	"\fmanifest_ref\x18\x02 \x01(\tR\vmanifestRef\x12'\n" +
@@ -4348,7 +4426,8 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\n" +
 	"size_bytes\x18\x04 \x01(\x03R\tsizeBytes\x12.\n" +
 	"\x13paused_unix_seconds\x18\x05 \x01(\x03R\x11pausedUnixSeconds\x12!\n" +
-	"\ffastlet_name\x18\x06 \x01(\tR\vfastletName\"h\n" +
+	"\ffastlet_name\x18\x06 \x01(\tR\vfastletName\x12H\n" +
+	"\rpublish_state\x18\a \x01(\x0e2#.fastpath.v2.CheckpointPublishStateR\fpublishState\"h\n" +
 	"\rActionBinding\x12\x18\n" +
 	"\ahandler\x18\x01 \x01(\tR\ahandler\x12\x14\n" +
 	"\x05input\x18\x02 \x01(\tR\x05input\x12'\n" +
@@ -4549,7 +4628,7 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\x04mode\x18\x05 \x01(\x0e2\x19.fastpath.v2.SnapshotModeR\x04mode\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xca\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf5\x04\n" +
 	"\x13SandboxSnapshotInfo\x128\n" +
 	"\bidentity\x18\x01 \x01(\v2\x1c.fastpath.v2.SandboxIdentityR\bidentity\x12!\n" +
 	"\fsandbox_name\x18\x02 \x01(\tR\vsandboxName\x12\x1f\n" +
@@ -4568,7 +4647,8 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\x16completed_unix_seconds\x18\f \x01(\x03R\x14completedUnixSeconds\x12\x1f\n" +
 	"\vsnapshot_id\x18\r \x01(\tR\n" +
 	"snapshotId\x12-\n" +
-	"\x04mode\x18\x0e \x01(\x0e2\x19.fastpath.v2.SnapshotModeR\x04mode\"]\n" +
+	"\x04mode\x18\x0e \x01(\x0e2\x19.fastpath.v2.SnapshotModeR\x04mode\x12)\n" +
+	"\x10local_consumable\x18\x0f \x01(\bR\x0flocalConsumable\"]\n" +
 	"\x1dCreateSandboxSnapshotResponse\x12<\n" +
 	"\bsnapshot\x18\x01 \x01(\v2 .fastpath.v2.SandboxSnapshotInfoR\bsnapshot\"w\n" +
 	"\x19GetSandboxSnapshotRequest\x127\n" +
@@ -4614,7 +4694,7 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\rFailurePolicy\x12\n" +
 	"\n" +
 	"\x06MANUAL\x10\x00\x12\x11\n" +
-	"\rAUTO_RECREATE\x10\x01*\xd9\x02\n" +
+	"\rAUTO_RECREATE\x10\x01*\xf7\x02\n" +
 	"\fRuntimeState\x12\x1d\n" +
 	"\x19RUNTIME_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15RUNTIME_STATE_UNKNOWN\x10\x01\x12\x19\n" +
@@ -4628,7 +4708,8 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\x15RUNTIME_STATE_PAUSING\x10\t\x12\x18\n" +
 	"\x14RUNTIME_STATE_PAUSED\x10\n" +
 	"\x12\x1a\n" +
-	"\x16RUNTIME_STATE_RESUMING\x10\v*b\n" +
+	"\x16RUNTIME_STATE_RESUMING\x10\v\x12\x1c\n" +
+	"\x18RUNTIME_STATE_PUBLISHING\x10\f*b\n" +
 	"\fSandboxState\x12\x1d\n" +
 	"\x19SANDBOX_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15SANDBOX_STATE_RUNNING\x10\x01\x12\x18\n" +
@@ -4652,7 +4733,11 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\x14ACTION_STATE_PENDING\x10\x01\x12\x19\n" +
 	"\x15ACTION_STATE_APPLYING\x10\x02\x12\x16\n" +
 	"\x12ACTION_STATE_READY\x10\x03\x12\x17\n" +
-	"\x13ACTION_STATE_FAILED\x10\x04*w\n" +
+	"\x13ACTION_STATE_FAILED\x10\x04*\x93\x01\n" +
+	"\x16CheckpointPublishState\x12(\n" +
+	"$CHECKPOINT_PUBLISH_STATE_UNSPECIFIED\x10\x00\x12'\n" +
+	"#CHECKPOINT_PUBLISH_STATE_PUBLISHING\x10\x01\x12&\n" +
+	"\"CHECKPOINT_PUBLISH_STATE_PUBLISHED\x10\x02*w\n" +
 	"\x10CreateCompletion\x12!\n" +
 	"\x1dCREATE_COMPLETION_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17CREATE_COMPLETION_READY\x10\x01\x12#\n" +
@@ -4706,7 +4791,7 @@ func file_api_proto_v2_fastpath_proto_rawDescGZIP() []byte {
 	return file_api_proto_v2_fastpath_proto_rawDescData
 }
 
-var file_api_proto_v2_fastpath_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
+var file_api_proto_v2_fastpath_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
 var file_api_proto_v2_fastpath_proto_msgTypes = make([]protoimpl.MessageInfo, 59)
 var file_api_proto_v2_fastpath_proto_goTypes = []any{
 	(FailurePolicy)(0),                    // 0: fastpath.v2.FailurePolicy
@@ -4715,176 +4800,178 @@ var file_api_proto_v2_fastpath_proto_goTypes = []any{
 	(DataPlaneState)(0),                   // 3: fastpath.v2.DataPlaneState
 	(InfraComponentState)(0),              // 4: fastpath.v2.InfraComponentState
 	(ActionState)(0),                      // 5: fastpath.v2.ActionState
-	(CreateCompletion)(0),                 // 6: fastpath.v2.CreateCompletion
-	(EndpointAccessMode)(0),               // 7: fastpath.v2.EndpointAccessMode
-	(SandboxResourceMode)(0),              // 8: fastpath.v2.SandboxResourceMode
-	(SnapshotPhase)(0),                    // 9: fastpath.v2.SnapshotPhase
-	(SnapshotMode)(0),                     // 10: fastpath.v2.SnapshotMode
-	(*NamespacedName)(nil),                // 11: fastpath.v2.NamespacedName
-	(*SandboxReference)(nil),              // 12: fastpath.v2.SandboxReference
-	(*SandboxIdentity)(nil),               // 13: fastpath.v2.SandboxIdentity
-	(*RuntimeInfo)(nil),                   // 14: fastpath.v2.RuntimeInfo
-	(*DataPlaneInfo)(nil),                 // 15: fastpath.v2.DataPlaneInfo
-	(*InfraComponentInfo)(nil),            // 16: fastpath.v2.InfraComponentInfo
-	(*ActionBindingInfo)(nil),             // 17: fastpath.v2.ActionBindingInfo
-	(*SandboxInfo)(nil),                   // 18: fastpath.v2.SandboxInfo
-	(*CheckpointInfo)(nil),                // 19: fastpath.v2.CheckpointInfo
-	(*ActionBinding)(nil),                 // 20: fastpath.v2.ActionBinding
-	(*CreateSandboxRequest)(nil),          // 21: fastpath.v2.CreateSandboxRequest
-	(*CreateRootfsSandboxRequest)(nil),    // 22: fastpath.v2.CreateRootfsSandboxRequest
-	(*CreateSandboxResponse)(nil),         // 23: fastpath.v2.CreateSandboxResponse
-	(*GetSandboxRequest)(nil),             // 24: fastpath.v2.GetSandboxRequest
-	(*GetSandboxResponse)(nil),            // 25: fastpath.v2.GetSandboxResponse
-	(*SandboxSummary)(nil),                // 26: fastpath.v2.SandboxSummary
-	(*ListSandboxesRequest)(nil),          // 27: fastpath.v2.ListSandboxesRequest
-	(*ListSandboxesResponse)(nil),         // 28: fastpath.v2.ListSandboxesResponse
-	(*DeleteRequest)(nil),                 // 29: fastpath.v2.DeleteRequest
-	(*DeleteResponse)(nil),                // 30: fastpath.v2.DeleteResponse
-	(*ReplaceActionBindings)(nil),         // 31: fastpath.v2.ReplaceActionBindings
-	(*UpdateSandboxRequest)(nil),          // 32: fastpath.v2.UpdateSandboxRequest
-	(*UpdateSandboxResponse)(nil),         // 33: fastpath.v2.UpdateSandboxResponse
-	(*SandboxDiagnosticsRequest)(nil),     // 34: fastpath.v2.SandboxDiagnosticsRequest
-	(*SandboxDiagnosticEvent)(nil),        // 35: fastpath.v2.SandboxDiagnosticEvent
-	(*SandboxDiagnosticsResponse)(nil),    // 36: fastpath.v2.SandboxDiagnosticsResponse
-	(*EndpointTarget)(nil),                // 37: fastpath.v2.EndpointTarget
-	(*ResolveEndpointRequest)(nil),        // 38: fastpath.v2.ResolveEndpointRequest
-	(*ResolvedEndpoint)(nil),              // 39: fastpath.v2.ResolvedEndpoint
-	(*ResolveEndpointResponse)(nil),       // 40: fastpath.v2.ResolveEndpointResponse
-	(*ComponentCapability)(nil),           // 41: fastpath.v2.ComponentCapability
-	(*WarmImageInfo)(nil),                 // 42: fastpath.v2.WarmImageInfo
-	(*ComputeResourceProfile)(nil),        // 43: fastpath.v2.ComputeResourceProfile
-	(*SandboxResourceRequirements)(nil),   // 44: fastpath.v2.SandboxResourceRequirements
-	(*SandboxResourceProfileInfo)(nil),    // 45: fastpath.v2.SandboxResourceProfileInfo
-	(*PoolInfo)(nil),                      // 46: fastpath.v2.PoolInfo
-	(*GetPoolRequest)(nil),                // 47: fastpath.v2.GetPoolRequest
-	(*ListPoolsRequest)(nil),              // 48: fastpath.v2.ListPoolsRequest
-	(*ListPoolsResponse)(nil),             // 49: fastpath.v2.ListPoolsResponse
-	(*CreateSandboxSnapshotRequest)(nil),  // 50: fastpath.v2.CreateSandboxSnapshotRequest
-	(*SandboxSnapshotInfo)(nil),           // 51: fastpath.v2.SandboxSnapshotInfo
-	(*CreateSandboxSnapshotResponse)(nil), // 52: fastpath.v2.CreateSandboxSnapshotResponse
-	(*GetSandboxSnapshotRequest)(nil),     // 53: fastpath.v2.GetSandboxSnapshotRequest
-	(*GetSandboxSnapshotResponse)(nil),    // 54: fastpath.v2.GetSandboxSnapshotResponse
-	(*DeleteSandboxSnapshotRequest)(nil),  // 55: fastpath.v2.DeleteSandboxSnapshotRequest
-	(*DeleteSandboxSnapshotResponse)(nil), // 56: fastpath.v2.DeleteSandboxSnapshotResponse
-	(*PauseSandboxRequest)(nil),           // 57: fastpath.v2.PauseSandboxRequest
-	(*PauseSandboxResponse)(nil),          // 58: fastpath.v2.PauseSandboxResponse
-	(*ResumeSandboxRequest)(nil),          // 59: fastpath.v2.ResumeSandboxRequest
-	(*ResumeSandboxResponse)(nil),         // 60: fastpath.v2.ResumeSandboxResponse
-	(*InvokeHandlerActionRequest)(nil),    // 61: fastpath.v2.InvokeHandlerActionRequest
-	(*HandlerActionResult)(nil),           // 62: fastpath.v2.HandlerActionResult
-	(*InvokeHandlerActionResponse)(nil),   // 63: fastpath.v2.InvokeHandlerActionResponse
-	nil,                                   // 64: fastpath.v2.CreateSandboxRequest.EnvsEntry
-	nil,                                   // 65: fastpath.v2.CreateSandboxRequest.MetadataEntry
-	nil,                                   // 66: fastpath.v2.ListSandboxesRequest.MetadataEntry
-	nil,                                   // 67: fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
-	nil,                                   // 68: fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
-	nil,                                   // 69: fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
+	(CheckpointPublishState)(0),           // 6: fastpath.v2.CheckpointPublishState
+	(CreateCompletion)(0),                 // 7: fastpath.v2.CreateCompletion
+	(EndpointAccessMode)(0),               // 8: fastpath.v2.EndpointAccessMode
+	(SandboxResourceMode)(0),              // 9: fastpath.v2.SandboxResourceMode
+	(SnapshotPhase)(0),                    // 10: fastpath.v2.SnapshotPhase
+	(SnapshotMode)(0),                     // 11: fastpath.v2.SnapshotMode
+	(*NamespacedName)(nil),                // 12: fastpath.v2.NamespacedName
+	(*SandboxReference)(nil),              // 13: fastpath.v2.SandboxReference
+	(*SandboxIdentity)(nil),               // 14: fastpath.v2.SandboxIdentity
+	(*RuntimeInfo)(nil),                   // 15: fastpath.v2.RuntimeInfo
+	(*DataPlaneInfo)(nil),                 // 16: fastpath.v2.DataPlaneInfo
+	(*InfraComponentInfo)(nil),            // 17: fastpath.v2.InfraComponentInfo
+	(*ActionBindingInfo)(nil),             // 18: fastpath.v2.ActionBindingInfo
+	(*SandboxInfo)(nil),                   // 19: fastpath.v2.SandboxInfo
+	(*CheckpointInfo)(nil),                // 20: fastpath.v2.CheckpointInfo
+	(*ActionBinding)(nil),                 // 21: fastpath.v2.ActionBinding
+	(*CreateSandboxRequest)(nil),          // 22: fastpath.v2.CreateSandboxRequest
+	(*CreateRootfsSandboxRequest)(nil),    // 23: fastpath.v2.CreateRootfsSandboxRequest
+	(*CreateSandboxResponse)(nil),         // 24: fastpath.v2.CreateSandboxResponse
+	(*GetSandboxRequest)(nil),             // 25: fastpath.v2.GetSandboxRequest
+	(*GetSandboxResponse)(nil),            // 26: fastpath.v2.GetSandboxResponse
+	(*SandboxSummary)(nil),                // 27: fastpath.v2.SandboxSummary
+	(*ListSandboxesRequest)(nil),          // 28: fastpath.v2.ListSandboxesRequest
+	(*ListSandboxesResponse)(nil),         // 29: fastpath.v2.ListSandboxesResponse
+	(*DeleteRequest)(nil),                 // 30: fastpath.v2.DeleteRequest
+	(*DeleteResponse)(nil),                // 31: fastpath.v2.DeleteResponse
+	(*ReplaceActionBindings)(nil),         // 32: fastpath.v2.ReplaceActionBindings
+	(*UpdateSandboxRequest)(nil),          // 33: fastpath.v2.UpdateSandboxRequest
+	(*UpdateSandboxResponse)(nil),         // 34: fastpath.v2.UpdateSandboxResponse
+	(*SandboxDiagnosticsRequest)(nil),     // 35: fastpath.v2.SandboxDiagnosticsRequest
+	(*SandboxDiagnosticEvent)(nil),        // 36: fastpath.v2.SandboxDiagnosticEvent
+	(*SandboxDiagnosticsResponse)(nil),    // 37: fastpath.v2.SandboxDiagnosticsResponse
+	(*EndpointTarget)(nil),                // 38: fastpath.v2.EndpointTarget
+	(*ResolveEndpointRequest)(nil),        // 39: fastpath.v2.ResolveEndpointRequest
+	(*ResolvedEndpoint)(nil),              // 40: fastpath.v2.ResolvedEndpoint
+	(*ResolveEndpointResponse)(nil),       // 41: fastpath.v2.ResolveEndpointResponse
+	(*ComponentCapability)(nil),           // 42: fastpath.v2.ComponentCapability
+	(*WarmImageInfo)(nil),                 // 43: fastpath.v2.WarmImageInfo
+	(*ComputeResourceProfile)(nil),        // 44: fastpath.v2.ComputeResourceProfile
+	(*SandboxResourceRequirements)(nil),   // 45: fastpath.v2.SandboxResourceRequirements
+	(*SandboxResourceProfileInfo)(nil),    // 46: fastpath.v2.SandboxResourceProfileInfo
+	(*PoolInfo)(nil),                      // 47: fastpath.v2.PoolInfo
+	(*GetPoolRequest)(nil),                // 48: fastpath.v2.GetPoolRequest
+	(*ListPoolsRequest)(nil),              // 49: fastpath.v2.ListPoolsRequest
+	(*ListPoolsResponse)(nil),             // 50: fastpath.v2.ListPoolsResponse
+	(*CreateSandboxSnapshotRequest)(nil),  // 51: fastpath.v2.CreateSandboxSnapshotRequest
+	(*SandboxSnapshotInfo)(nil),           // 52: fastpath.v2.SandboxSnapshotInfo
+	(*CreateSandboxSnapshotResponse)(nil), // 53: fastpath.v2.CreateSandboxSnapshotResponse
+	(*GetSandboxSnapshotRequest)(nil),     // 54: fastpath.v2.GetSandboxSnapshotRequest
+	(*GetSandboxSnapshotResponse)(nil),    // 55: fastpath.v2.GetSandboxSnapshotResponse
+	(*DeleteSandboxSnapshotRequest)(nil),  // 56: fastpath.v2.DeleteSandboxSnapshotRequest
+	(*DeleteSandboxSnapshotResponse)(nil), // 57: fastpath.v2.DeleteSandboxSnapshotResponse
+	(*PauseSandboxRequest)(nil),           // 58: fastpath.v2.PauseSandboxRequest
+	(*PauseSandboxResponse)(nil),          // 59: fastpath.v2.PauseSandboxResponse
+	(*ResumeSandboxRequest)(nil),          // 60: fastpath.v2.ResumeSandboxRequest
+	(*ResumeSandboxResponse)(nil),         // 61: fastpath.v2.ResumeSandboxResponse
+	(*InvokeHandlerActionRequest)(nil),    // 62: fastpath.v2.InvokeHandlerActionRequest
+	(*HandlerActionResult)(nil),           // 63: fastpath.v2.HandlerActionResult
+	(*InvokeHandlerActionResponse)(nil),   // 64: fastpath.v2.InvokeHandlerActionResponse
+	nil,                                   // 65: fastpath.v2.CreateSandboxRequest.EnvsEntry
+	nil,                                   // 66: fastpath.v2.CreateSandboxRequest.MetadataEntry
+	nil,                                   // 67: fastpath.v2.ListSandboxesRequest.MetadataEntry
+	nil,                                   // 68: fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
+	nil,                                   // 69: fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
+	nil,                                   // 70: fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
 }
 var file_api_proto_v2_fastpath_proto_depIdxs = []int32{
-	11, // 0: fastpath.v2.SandboxReference.namespaced_name:type_name -> fastpath.v2.NamespacedName
+	12, // 0: fastpath.v2.SandboxReference.namespaced_name:type_name -> fastpath.v2.NamespacedName
 	1,  // 1: fastpath.v2.RuntimeInfo.state:type_name -> fastpath.v2.RuntimeState
 	3,  // 2: fastpath.v2.DataPlaneInfo.state:type_name -> fastpath.v2.DataPlaneState
 	4,  // 3: fastpath.v2.InfraComponentInfo.state:type_name -> fastpath.v2.InfraComponentState
 	5,  // 4: fastpath.v2.ActionBindingInfo.state:type_name -> fastpath.v2.ActionState
-	13, // 5: fastpath.v2.SandboxInfo.identity:type_name -> fastpath.v2.SandboxIdentity
-	14, // 6: fastpath.v2.SandboxInfo.runtime:type_name -> fastpath.v2.RuntimeInfo
-	15, // 7: fastpath.v2.SandboxInfo.data_plane:type_name -> fastpath.v2.DataPlaneInfo
-	16, // 8: fastpath.v2.SandboxInfo.infra_components:type_name -> fastpath.v2.InfraComponentInfo
-	17, // 9: fastpath.v2.SandboxInfo.action_bindings:type_name -> fastpath.v2.ActionBindingInfo
+	14, // 5: fastpath.v2.SandboxInfo.identity:type_name -> fastpath.v2.SandboxIdentity
+	15, // 6: fastpath.v2.SandboxInfo.runtime:type_name -> fastpath.v2.RuntimeInfo
+	16, // 7: fastpath.v2.SandboxInfo.data_plane:type_name -> fastpath.v2.DataPlaneInfo
+	17, // 8: fastpath.v2.SandboxInfo.infra_components:type_name -> fastpath.v2.InfraComponentInfo
+	18, // 9: fastpath.v2.SandboxInfo.action_bindings:type_name -> fastpath.v2.ActionBindingInfo
 	2,  // 10: fastpath.v2.SandboxInfo.state:type_name -> fastpath.v2.SandboxState
-	19, // 11: fastpath.v2.SandboxInfo.checkpoint:type_name -> fastpath.v2.CheckpointInfo
-	44, // 12: fastpath.v2.SandboxInfo.resources:type_name -> fastpath.v2.SandboxResourceRequirements
-	64, // 13: fastpath.v2.CreateSandboxRequest.envs:type_name -> fastpath.v2.CreateSandboxRequest.EnvsEntry
-	65, // 14: fastpath.v2.CreateSandboxRequest.metadata:type_name -> fastpath.v2.CreateSandboxRequest.MetadataEntry
-	0,  // 15: fastpath.v2.CreateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
-	20, // 16: fastpath.v2.CreateSandboxRequest.action_bindings:type_name -> fastpath.v2.ActionBinding
-	6,  // 17: fastpath.v2.CreateSandboxRequest.completion:type_name -> fastpath.v2.CreateCompletion
-	44, // 18: fastpath.v2.CreateSandboxRequest.resources:type_name -> fastpath.v2.SandboxResourceRequirements
-	21, // 19: fastpath.v2.CreateRootfsSandboxRequest.create:type_name -> fastpath.v2.CreateSandboxRequest
-	43, // 20: fastpath.v2.CreateRootfsSandboxRequest.source_limits:type_name -> fastpath.v2.ComputeResourceProfile
-	18, // 21: fastpath.v2.CreateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	6,  // 22: fastpath.v2.CreateSandboxResponse.completion:type_name -> fastpath.v2.CreateCompletion
-	12, // 23: fastpath.v2.GetSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	18, // 24: fastpath.v2.GetSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	13, // 25: fastpath.v2.SandboxSummary.identity:type_name -> fastpath.v2.SandboxIdentity
-	66, // 26: fastpath.v2.ListSandboxesRequest.metadata:type_name -> fastpath.v2.ListSandboxesRequest.MetadataEntry
-	26, // 27: fastpath.v2.ListSandboxesResponse.items:type_name -> fastpath.v2.SandboxSummary
-	12, // 28: fastpath.v2.DeleteRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	20, // 29: fastpath.v2.ReplaceActionBindings.items:type_name -> fastpath.v2.ActionBinding
-	12, // 30: fastpath.v2.UpdateSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	0,  // 31: fastpath.v2.UpdateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
-	31, // 32: fastpath.v2.UpdateSandboxRequest.action_bindings:type_name -> fastpath.v2.ReplaceActionBindings
-	67, // 33: fastpath.v2.UpdateSandboxRequest.metadata_upsert:type_name -> fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
-	13, // 34: fastpath.v2.UpdateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxIdentity
-	18, // 35: fastpath.v2.SandboxDiagnosticsResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	35, // 36: fastpath.v2.SandboxDiagnosticsResponse.events:type_name -> fastpath.v2.SandboxDiagnosticEvent
-	12, // 37: fastpath.v2.ResolveEndpointRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	37, // 38: fastpath.v2.ResolveEndpointRequest.target:type_name -> fastpath.v2.EndpointTarget
-	7,  // 39: fastpath.v2.ResolveEndpointRequest.access_mode:type_name -> fastpath.v2.EndpointAccessMode
-	39, // 40: fastpath.v2.ResolveEndpointResponse.endpoint:type_name -> fastpath.v2.ResolvedEndpoint
-	68, // 41: fastpath.v2.ResolveEndpointResponse.required_headers:type_name -> fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
-	43, // 42: fastpath.v2.SandboxResourceRequirements.limits:type_name -> fastpath.v2.ComputeResourceProfile
-	8,  // 43: fastpath.v2.SandboxResourceProfileInfo.mode:type_name -> fastpath.v2.SandboxResourceMode
-	43, // 44: fastpath.v2.SandboxResourceProfileInfo.requests:type_name -> fastpath.v2.ComputeResourceProfile
-	43, // 45: fastpath.v2.SandboxResourceProfileInfo.limits:type_name -> fastpath.v2.ComputeResourceProfile
-	43, // 46: fastpath.v2.SandboxResourceProfileInfo.overcommit_ratio:type_name -> fastpath.v2.ComputeResourceProfile
-	41, // 47: fastpath.v2.PoolInfo.components:type_name -> fastpath.v2.ComponentCapability
-	42, // 48: fastpath.v2.PoolInfo.warm_images:type_name -> fastpath.v2.WarmImageInfo
-	45, // 49: fastpath.v2.PoolInfo.sandbox_resource_profile:type_name -> fastpath.v2.SandboxResourceProfileInfo
-	46, // 50: fastpath.v2.ListPoolsResponse.items:type_name -> fastpath.v2.PoolInfo
-	12, // 51: fastpath.v2.CreateSandboxSnapshotRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	69, // 52: fastpath.v2.CreateSandboxSnapshotRequest.metadata:type_name -> fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
-	10, // 53: fastpath.v2.CreateSandboxSnapshotRequest.mode:type_name -> fastpath.v2.SnapshotMode
-	13, // 54: fastpath.v2.SandboxSnapshotInfo.identity:type_name -> fastpath.v2.SandboxIdentity
-	9,  // 55: fastpath.v2.SandboxSnapshotInfo.phase:type_name -> fastpath.v2.SnapshotPhase
-	10, // 56: fastpath.v2.SandboxSnapshotInfo.mode:type_name -> fastpath.v2.SnapshotMode
-	51, // 57: fastpath.v2.CreateSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
-	11, // 58: fastpath.v2.GetSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.NamespacedName
-	51, // 59: fastpath.v2.GetSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
-	12, // 60: fastpath.v2.DeleteSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.SandboxReference
-	12, // 61: fastpath.v2.PauseSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	18, // 62: fastpath.v2.PauseSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	12, // 63: fastpath.v2.ResumeSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	18, // 64: fastpath.v2.ResumeSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	12, // 65: fastpath.v2.InvokeHandlerActionRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	62, // 66: fastpath.v2.InvokeHandlerActionResponse.result:type_name -> fastpath.v2.HandlerActionResult
-	22, // 67: fastpath.v2.FastPathService.CreateRootfsSandbox:input_type -> fastpath.v2.CreateRootfsSandboxRequest
-	21, // 68: fastpath.v2.FastPathService.CreateSandbox:input_type -> fastpath.v2.CreateSandboxRequest
-	29, // 69: fastpath.v2.FastPathService.DeleteSandbox:input_type -> fastpath.v2.DeleteRequest
-	32, // 70: fastpath.v2.FastPathService.UpdateSandbox:input_type -> fastpath.v2.UpdateSandboxRequest
-	27, // 71: fastpath.v2.FastPathService.ListSandboxes:input_type -> fastpath.v2.ListSandboxesRequest
-	24, // 72: fastpath.v2.FastPathService.GetSandbox:input_type -> fastpath.v2.GetSandboxRequest
-	34, // 73: fastpath.v2.FastPathService.GetSandboxDiagnostics:input_type -> fastpath.v2.SandboxDiagnosticsRequest
-	38, // 74: fastpath.v2.FastPathService.ResolveEndpoint:input_type -> fastpath.v2.ResolveEndpointRequest
-	47, // 75: fastpath.v2.FastPathService.GetPool:input_type -> fastpath.v2.GetPoolRequest
-	48, // 76: fastpath.v2.FastPathService.ListPools:input_type -> fastpath.v2.ListPoolsRequest
-	50, // 77: fastpath.v2.FastPathService.CreateSandboxSnapshot:input_type -> fastpath.v2.CreateSandboxSnapshotRequest
-	53, // 78: fastpath.v2.FastPathService.GetSandboxSnapshot:input_type -> fastpath.v2.GetSandboxSnapshotRequest
-	55, // 79: fastpath.v2.FastPathService.DeleteSandboxSnapshot:input_type -> fastpath.v2.DeleteSandboxSnapshotRequest
-	57, // 80: fastpath.v2.FastPathService.PauseSandbox:input_type -> fastpath.v2.PauseSandboxRequest
-	59, // 81: fastpath.v2.FastPathService.ResumeSandbox:input_type -> fastpath.v2.ResumeSandboxRequest
-	61, // 82: fastpath.v2.FastPathService.InvokeHandlerAction:input_type -> fastpath.v2.InvokeHandlerActionRequest
-	23, // 83: fastpath.v2.FastPathService.CreateRootfsSandbox:output_type -> fastpath.v2.CreateSandboxResponse
-	23, // 84: fastpath.v2.FastPathService.CreateSandbox:output_type -> fastpath.v2.CreateSandboxResponse
-	30, // 85: fastpath.v2.FastPathService.DeleteSandbox:output_type -> fastpath.v2.DeleteResponse
-	33, // 86: fastpath.v2.FastPathService.UpdateSandbox:output_type -> fastpath.v2.UpdateSandboxResponse
-	28, // 87: fastpath.v2.FastPathService.ListSandboxes:output_type -> fastpath.v2.ListSandboxesResponse
-	25, // 88: fastpath.v2.FastPathService.GetSandbox:output_type -> fastpath.v2.GetSandboxResponse
-	36, // 89: fastpath.v2.FastPathService.GetSandboxDiagnostics:output_type -> fastpath.v2.SandboxDiagnosticsResponse
-	40, // 90: fastpath.v2.FastPathService.ResolveEndpoint:output_type -> fastpath.v2.ResolveEndpointResponse
-	46, // 91: fastpath.v2.FastPathService.GetPool:output_type -> fastpath.v2.PoolInfo
-	49, // 92: fastpath.v2.FastPathService.ListPools:output_type -> fastpath.v2.ListPoolsResponse
-	52, // 93: fastpath.v2.FastPathService.CreateSandboxSnapshot:output_type -> fastpath.v2.CreateSandboxSnapshotResponse
-	54, // 94: fastpath.v2.FastPathService.GetSandboxSnapshot:output_type -> fastpath.v2.GetSandboxSnapshotResponse
-	56, // 95: fastpath.v2.FastPathService.DeleteSandboxSnapshot:output_type -> fastpath.v2.DeleteSandboxSnapshotResponse
-	58, // 96: fastpath.v2.FastPathService.PauseSandbox:output_type -> fastpath.v2.PauseSandboxResponse
-	60, // 97: fastpath.v2.FastPathService.ResumeSandbox:output_type -> fastpath.v2.ResumeSandboxResponse
-	63, // 98: fastpath.v2.FastPathService.InvokeHandlerAction:output_type -> fastpath.v2.InvokeHandlerActionResponse
-	83, // [83:99] is the sub-list for method output_type
-	67, // [67:83] is the sub-list for method input_type
-	67, // [67:67] is the sub-list for extension type_name
-	67, // [67:67] is the sub-list for extension extendee
-	0,  // [0:67] is the sub-list for field type_name
+	20, // 11: fastpath.v2.SandboxInfo.checkpoint:type_name -> fastpath.v2.CheckpointInfo
+	45, // 12: fastpath.v2.SandboxInfo.resources:type_name -> fastpath.v2.SandboxResourceRequirements
+	6,  // 13: fastpath.v2.CheckpointInfo.publish_state:type_name -> fastpath.v2.CheckpointPublishState
+	65, // 14: fastpath.v2.CreateSandboxRequest.envs:type_name -> fastpath.v2.CreateSandboxRequest.EnvsEntry
+	66, // 15: fastpath.v2.CreateSandboxRequest.metadata:type_name -> fastpath.v2.CreateSandboxRequest.MetadataEntry
+	0,  // 16: fastpath.v2.CreateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
+	21, // 17: fastpath.v2.CreateSandboxRequest.action_bindings:type_name -> fastpath.v2.ActionBinding
+	7,  // 18: fastpath.v2.CreateSandboxRequest.completion:type_name -> fastpath.v2.CreateCompletion
+	45, // 19: fastpath.v2.CreateSandboxRequest.resources:type_name -> fastpath.v2.SandboxResourceRequirements
+	22, // 20: fastpath.v2.CreateRootfsSandboxRequest.create:type_name -> fastpath.v2.CreateSandboxRequest
+	44, // 21: fastpath.v2.CreateRootfsSandboxRequest.source_limits:type_name -> fastpath.v2.ComputeResourceProfile
+	19, // 22: fastpath.v2.CreateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	7,  // 23: fastpath.v2.CreateSandboxResponse.completion:type_name -> fastpath.v2.CreateCompletion
+	13, // 24: fastpath.v2.GetSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	19, // 25: fastpath.v2.GetSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	14, // 26: fastpath.v2.SandboxSummary.identity:type_name -> fastpath.v2.SandboxIdentity
+	67, // 27: fastpath.v2.ListSandboxesRequest.metadata:type_name -> fastpath.v2.ListSandboxesRequest.MetadataEntry
+	27, // 28: fastpath.v2.ListSandboxesResponse.items:type_name -> fastpath.v2.SandboxSummary
+	13, // 29: fastpath.v2.DeleteRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	21, // 30: fastpath.v2.ReplaceActionBindings.items:type_name -> fastpath.v2.ActionBinding
+	13, // 31: fastpath.v2.UpdateSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	0,  // 32: fastpath.v2.UpdateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
+	32, // 33: fastpath.v2.UpdateSandboxRequest.action_bindings:type_name -> fastpath.v2.ReplaceActionBindings
+	68, // 34: fastpath.v2.UpdateSandboxRequest.metadata_upsert:type_name -> fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
+	14, // 35: fastpath.v2.UpdateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxIdentity
+	19, // 36: fastpath.v2.SandboxDiagnosticsResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	36, // 37: fastpath.v2.SandboxDiagnosticsResponse.events:type_name -> fastpath.v2.SandboxDiagnosticEvent
+	13, // 38: fastpath.v2.ResolveEndpointRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	38, // 39: fastpath.v2.ResolveEndpointRequest.target:type_name -> fastpath.v2.EndpointTarget
+	8,  // 40: fastpath.v2.ResolveEndpointRequest.access_mode:type_name -> fastpath.v2.EndpointAccessMode
+	40, // 41: fastpath.v2.ResolveEndpointResponse.endpoint:type_name -> fastpath.v2.ResolvedEndpoint
+	69, // 42: fastpath.v2.ResolveEndpointResponse.required_headers:type_name -> fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
+	44, // 43: fastpath.v2.SandboxResourceRequirements.limits:type_name -> fastpath.v2.ComputeResourceProfile
+	9,  // 44: fastpath.v2.SandboxResourceProfileInfo.mode:type_name -> fastpath.v2.SandboxResourceMode
+	44, // 45: fastpath.v2.SandboxResourceProfileInfo.requests:type_name -> fastpath.v2.ComputeResourceProfile
+	44, // 46: fastpath.v2.SandboxResourceProfileInfo.limits:type_name -> fastpath.v2.ComputeResourceProfile
+	44, // 47: fastpath.v2.SandboxResourceProfileInfo.overcommit_ratio:type_name -> fastpath.v2.ComputeResourceProfile
+	42, // 48: fastpath.v2.PoolInfo.components:type_name -> fastpath.v2.ComponentCapability
+	43, // 49: fastpath.v2.PoolInfo.warm_images:type_name -> fastpath.v2.WarmImageInfo
+	46, // 50: fastpath.v2.PoolInfo.sandbox_resource_profile:type_name -> fastpath.v2.SandboxResourceProfileInfo
+	47, // 51: fastpath.v2.ListPoolsResponse.items:type_name -> fastpath.v2.PoolInfo
+	13, // 52: fastpath.v2.CreateSandboxSnapshotRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	70, // 53: fastpath.v2.CreateSandboxSnapshotRequest.metadata:type_name -> fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
+	11, // 54: fastpath.v2.CreateSandboxSnapshotRequest.mode:type_name -> fastpath.v2.SnapshotMode
+	14, // 55: fastpath.v2.SandboxSnapshotInfo.identity:type_name -> fastpath.v2.SandboxIdentity
+	10, // 56: fastpath.v2.SandboxSnapshotInfo.phase:type_name -> fastpath.v2.SnapshotPhase
+	11, // 57: fastpath.v2.SandboxSnapshotInfo.mode:type_name -> fastpath.v2.SnapshotMode
+	52, // 58: fastpath.v2.CreateSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
+	12, // 59: fastpath.v2.GetSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.NamespacedName
+	52, // 60: fastpath.v2.GetSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
+	13, // 61: fastpath.v2.DeleteSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.SandboxReference
+	13, // 62: fastpath.v2.PauseSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	19, // 63: fastpath.v2.PauseSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	13, // 64: fastpath.v2.ResumeSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	19, // 65: fastpath.v2.ResumeSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	13, // 66: fastpath.v2.InvokeHandlerActionRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	63, // 67: fastpath.v2.InvokeHandlerActionResponse.result:type_name -> fastpath.v2.HandlerActionResult
+	23, // 68: fastpath.v2.FastPathService.CreateRootfsSandbox:input_type -> fastpath.v2.CreateRootfsSandboxRequest
+	22, // 69: fastpath.v2.FastPathService.CreateSandbox:input_type -> fastpath.v2.CreateSandboxRequest
+	30, // 70: fastpath.v2.FastPathService.DeleteSandbox:input_type -> fastpath.v2.DeleteRequest
+	33, // 71: fastpath.v2.FastPathService.UpdateSandbox:input_type -> fastpath.v2.UpdateSandboxRequest
+	28, // 72: fastpath.v2.FastPathService.ListSandboxes:input_type -> fastpath.v2.ListSandboxesRequest
+	25, // 73: fastpath.v2.FastPathService.GetSandbox:input_type -> fastpath.v2.GetSandboxRequest
+	35, // 74: fastpath.v2.FastPathService.GetSandboxDiagnostics:input_type -> fastpath.v2.SandboxDiagnosticsRequest
+	39, // 75: fastpath.v2.FastPathService.ResolveEndpoint:input_type -> fastpath.v2.ResolveEndpointRequest
+	48, // 76: fastpath.v2.FastPathService.GetPool:input_type -> fastpath.v2.GetPoolRequest
+	49, // 77: fastpath.v2.FastPathService.ListPools:input_type -> fastpath.v2.ListPoolsRequest
+	51, // 78: fastpath.v2.FastPathService.CreateSandboxSnapshot:input_type -> fastpath.v2.CreateSandboxSnapshotRequest
+	54, // 79: fastpath.v2.FastPathService.GetSandboxSnapshot:input_type -> fastpath.v2.GetSandboxSnapshotRequest
+	56, // 80: fastpath.v2.FastPathService.DeleteSandboxSnapshot:input_type -> fastpath.v2.DeleteSandboxSnapshotRequest
+	58, // 81: fastpath.v2.FastPathService.PauseSandbox:input_type -> fastpath.v2.PauseSandboxRequest
+	60, // 82: fastpath.v2.FastPathService.ResumeSandbox:input_type -> fastpath.v2.ResumeSandboxRequest
+	62, // 83: fastpath.v2.FastPathService.InvokeHandlerAction:input_type -> fastpath.v2.InvokeHandlerActionRequest
+	24, // 84: fastpath.v2.FastPathService.CreateRootfsSandbox:output_type -> fastpath.v2.CreateSandboxResponse
+	24, // 85: fastpath.v2.FastPathService.CreateSandbox:output_type -> fastpath.v2.CreateSandboxResponse
+	31, // 86: fastpath.v2.FastPathService.DeleteSandbox:output_type -> fastpath.v2.DeleteResponse
+	34, // 87: fastpath.v2.FastPathService.UpdateSandbox:output_type -> fastpath.v2.UpdateSandboxResponse
+	29, // 88: fastpath.v2.FastPathService.ListSandboxes:output_type -> fastpath.v2.ListSandboxesResponse
+	26, // 89: fastpath.v2.FastPathService.GetSandbox:output_type -> fastpath.v2.GetSandboxResponse
+	37, // 90: fastpath.v2.FastPathService.GetSandboxDiagnostics:output_type -> fastpath.v2.SandboxDiagnosticsResponse
+	41, // 91: fastpath.v2.FastPathService.ResolveEndpoint:output_type -> fastpath.v2.ResolveEndpointResponse
+	47, // 92: fastpath.v2.FastPathService.GetPool:output_type -> fastpath.v2.PoolInfo
+	50, // 93: fastpath.v2.FastPathService.ListPools:output_type -> fastpath.v2.ListPoolsResponse
+	53, // 94: fastpath.v2.FastPathService.CreateSandboxSnapshot:output_type -> fastpath.v2.CreateSandboxSnapshotResponse
+	55, // 95: fastpath.v2.FastPathService.GetSandboxSnapshot:output_type -> fastpath.v2.GetSandboxSnapshotResponse
+	57, // 96: fastpath.v2.FastPathService.DeleteSandboxSnapshot:output_type -> fastpath.v2.DeleteSandboxSnapshotResponse
+	59, // 97: fastpath.v2.FastPathService.PauseSandbox:output_type -> fastpath.v2.PauseSandboxResponse
+	61, // 98: fastpath.v2.FastPathService.ResumeSandbox:output_type -> fastpath.v2.ResumeSandboxResponse
+	64, // 99: fastpath.v2.FastPathService.InvokeHandlerAction:output_type -> fastpath.v2.InvokeHandlerActionResponse
+	84, // [84:100] is the sub-list for method output_type
+	68, // [68:84] is the sub-list for method input_type
+	68, // [68:68] is the sub-list for extension type_name
+	68, // [68:68] is the sub-list for extension extendee
+	0,  // [0:68] is the sub-list for field type_name
 }
 
 func init() { file_api_proto_v2_fastpath_proto_init() }
@@ -4912,7 +4999,7 @@ func file_api_proto_v2_fastpath_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_v2_fastpath_proto_rawDesc), len(file_api_proto_v2_fastpath_proto_rawDesc)),
-			NumEnums:      11,
+			NumEnums:      12,
 			NumMessages:   59,
 			NumExtensions: 0,
 			NumServices:   1,

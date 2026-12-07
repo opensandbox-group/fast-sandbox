@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -955,7 +956,9 @@ func firstSchedulableNode(ctx context.Context, t *testing.T, k8sClient client.Cl
 	}
 	for index := range nodes.Items {
 		node := &nodes.Items[index]
-		if node.Spec.Unschedulable {
+		if node.Spec.Unschedulable || slices.ContainsFunc(node.Spec.Taints, func(taint corev1.Taint) bool {
+			return taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute
+		}) {
 			continue
 		}
 		for _, condition := range node.Status.Conditions {

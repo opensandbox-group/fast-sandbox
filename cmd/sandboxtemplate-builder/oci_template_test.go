@@ -154,6 +154,9 @@ fi
 			failedPhase := ""
 			if test.wantErr == "" {
 				require.NoError(t, err)
+				require.Contains(t, logs, `"runtime injection completed"`)
+				require.Contains(t, logs, `"OCI template build summary"`)
+				require.Contains(t, logs, `artifactDigest="sha256:abc"`)
 			} else {
 				require.EqualError(t, err, test.wantErr)
 				require.Contains(t, logs, fmt.Sprintf("err=%q", err.Error()))
@@ -344,6 +347,11 @@ func ociTestExecd(t *testing.T) v1.Image {
 	require.NoError(t, err)
 	image, err := mutate.AppendLayers(empty.Image, layer)
 	require.NoError(t, err)
+	cfg, err := image.ConfigFile()
+	require.NoError(t, err)
+	cfg.OS, cfg.Architecture = "linux", "amd64"
+	image, err = mutate.ConfigFile(image, cfg)
+	require.NoError(t, err)
 	return image
 }
 
@@ -363,7 +371,7 @@ func TestObjectStoreSourceStillStagesLocalTar(t *testing.T) {
 	archive := filepath.Join(dir, "source.tar")
 	require.NoError(t, tarball.WriteToFile(archive, tag, image))
 	t.Setenv("SANDBOX_TEMPLATE_IMAGE_TAR", archive)
-	sum, err := pullOCILayout(context.Background(), apiv1alpha2.SandboxTemplateSpec{Image: tag.String()}, dir)
+	sum, _, err := pullOCILayout(context.Background(), apiv1alpha2.SandboxTemplateSpec{Image: tag.String()}, dir)
 	require.NoError(t, err)
 	want, err := image.Digest()
 	require.NoError(t, err)

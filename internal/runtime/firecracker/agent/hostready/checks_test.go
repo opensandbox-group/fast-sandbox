@@ -3,10 +3,13 @@ package hostready
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -326,4 +329,53 @@ func TestOCIDaemonFailureBlocksOnlyEnabledNodes(t *testing.T) {
 			require.Equal(t, StatusFail, checkByName(report, "oci-runtime").Status)
 		}
 	}
+}
+
+func TestCheckOCISocketRetriesAcrossDaemonRestart(t *testing.T) {
+	// Keep the Unix socket path short to stay within macOS's 104-byte sun_path limit.
+	dir, err := os.MkdirTemp("/tmp", "fsb-ublkd-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "ublkd.sock")
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/v1/ping", r.URL.Path)
+		_, _ = w.Write([]byte(`{"ok":true,"version":"1.0","recovery":"auto"}`))
+	})}
+	ready := make(chan net.Listener, 1)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		time.Sleep(150 * time.Millisecond)
+		ln, err := net.Listen("unix", socket)
+		if err != nil {
+			close(ready)
+			return
+		}
+		ready <- ln
+		_ = server.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		if ln, ok := <-ready; ok && ln != nil {
+			_ = server.Close()
+		}
+		<-serveDone
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, checkOCISocket(ctx, socket))
+}
+
+func TestRunChecksSizesOCIDeadlineToRecoveryWindow(t *testing.T) {
+	fake, assets := healthyProbes(t)
+	probes := fake.probes(assets)
+	var observed time.Duration
+	probes.CheckOCI = func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok, "OCI probe context must carry a deadline")
+		observed = time.Until(deadline)
+		return nil
+	}
+	report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: true}, probes)
+	require.True(t, report.Ready, report.String())
+	require.Greater(t, observed, DefaultOCICheckTimeout-5*time.Second)
 }

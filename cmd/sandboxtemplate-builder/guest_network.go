@@ -5,10 +5,27 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"strings"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/guestnetwork"
 )
 
-const networkCIDREnv = "FAST_SANDBOX_NETWORK_CIDR"
+const (
+	networkCIDREnv    = "FAST_SANDBOX_NETWORK_CIDR"
+	buildTap          = "fc-build-tap"
+	bakedGuestIface   = "eth0"
+	bakedGuestMAC     = "02:00:00:00:00:01"
+	bakedGuestIP      = "172.30.0.3"
+	bakedGuestGateway = "172.30.0.1"
+	bakedGuestNetmask = "255.255.255.0"
+	bakedGuestMTU     = 1500
+
+	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()
+	// callers (e.g. execd) do not block after restore.
+	baseGuestBootArgs = "console=ttyS0 reboot=k panic=1 pci=off nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
+)
 
 type bakedGuestNetwork struct {
 	MAC     string
@@ -57,4 +74,38 @@ func resolveBakedGuestNetworkFromCIDR(raw string) (bakedGuestNetwork, error) {
 		Netmask: fmt.Sprintf("%d.%d.%d.%d", mask[0], mask[1], mask[2], mask[3]),
 		MTU:     bakedGuestMTU,
 	}, nil
+}
+
+func buildGuestBootArgs(spec apiv1alpha2.SandboxTemplateSpec) (string, error) {
+	return bakedNetworkBootArgs(baseGuestBootArgs + " init=" + guestInitPath(spec))
+}
+
+func bakedNetworkBootArgs(base string) (string, error) {
+	if strings.Contains(base, " ip=") {
+		return base, nil
+	}
+	netCfg, err := resolveBakedGuestNetwork()
+	if err != nil {
+		return "", err
+	}
+	return base + " ip=" + netCfg.IP + "::" + netCfg.Gateway + ":" + netCfg.Netmask + "::" + bakedGuestIface + ":off", nil
+}
+
+// ensureBuildTap creates the transient host TAP and brings it up so guest TX
+// does not fail with EIO while the build VM runs.
+func ensureBuildTap() error {
+	if err := runCmd("ip", "tuntap", "add", "dev", buildTap, "mode", "tap"); err != nil {
+		return fmt.Errorf("create build tap %s: %w", buildTap, err)
+	}
+	if err := runCmd("ip", "link", "set", "dev", buildTap, "address", guestnetwork.GatewayMAC); err != nil {
+		return fmt.Errorf("set build tap %s gateway MAC: %w", buildTap, err)
+	}
+	if err := runCmd("ip", "link", "set", "dev", buildTap, "up"); err != nil {
+		return fmt.Errorf("bring build tap %s up: %w", buildTap, err)
+	}
+	return nil
+}
+
+func deleteBuildTap() {
+	_, _ = exec.Command("ip", "link", "del", buildTap).CombinedOutput()
 }

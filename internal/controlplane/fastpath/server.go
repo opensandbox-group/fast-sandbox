@@ -144,6 +144,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		return nil, status.Errorf(codes.InvalidArgument, "resolve Sandbox resources: %v", err)
 	}
 	parameters.SensitiveActionInputs = sensitiveInputs
+	orchestrator.UseCompatibleFastlets(&parameters, pool)
 	assignment.ProjectResolvedResourceAnnotations(sandbox, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
 	rankedFastlets, envelope, selectionErr := s.selectFastletsForPool(ctx, orchestrator, sandbox, request.RequestId, parameters)
 	if selectionErr != nil && status.Code(selectionErr) != codes.ResourceExhausted {
@@ -525,6 +526,9 @@ func (s *Server) refreshCreateCandidates(ctx context.Context, accepted *accepted
 		FastletRevision: candidate.FastletRevision,
 		ResourceMode:    accepted.parameters.ResourceMode,
 		ResourceDemand:  accepted.parameters.ResourceDemand,
+	}
+	if accepted.parameters.PoolUID != "" {
+		parameters = accepted.parameters
 	}
 	finishSelection := observeCreateStage("candidate_selection")
 	more, selectionErr := s.Orchestrator.FastPathCandidatesMatching(accepted.sandbox, accepted.sandbox.Name, parameters, tried)

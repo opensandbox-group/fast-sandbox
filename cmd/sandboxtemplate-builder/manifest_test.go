@@ -22,7 +22,16 @@ func TestNativeManifestExcludesStaleOverlayBDLayers(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dir, 0755))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "layer.lsmt"), []byte("stale-layer"), 0600))
 	}
-	raw, err := stageManifest(spec, "sha256:source", kernel, rootfs, vmstate, memory, workdir, nativeManifestPhases(t, kernel), nil)
+	raw, err := stageManifest(manifestInput{
+		Spec:         spec,
+		SourceDigest: "sha256:source",
+		Kernel:       kernel,
+		Rootfs:       rootfs,
+		VMState:      vmstate,
+		Memory:       memory,
+		Workdir:      workdir,
+		Phases:       nativeManifestPhases(t, kernel),
+	})
 	require.NoError(t, err)
 	var manifest struct {
 		Format string         `json:"format"`
@@ -39,9 +48,6 @@ func TestNativeManifestExcludesStaleOverlayBDLayers(t *testing.T) {
 	require.NotContains(t, string(sums), "overlaybd")
 }
 
-// TestCompatibilityCPUTemplate: the manifest records the template the
-// snapshot stage actually booted with; an empty effective template (the raw
-// host CPUID fallback) is recorded as "none" instead of an empty field.
 func TestCompatibilityCPUTemplate(t *testing.T) {
 	if got, want := compatibilityCPUTemplate("T2"), "T2"; got != want {
 		t.Fatalf("compatibilityCPUTemplate = %q, want %q", got, want)
@@ -80,7 +86,16 @@ func TestManifestRecordsFreePageReporting(t *testing.T) {
 			require.Equal(t, test.want, fields["freePageReporting"], "the stage report must include false explicitly")
 			var phases snapshotPhaseTimings
 			require.NoError(t, json.Unmarshal(report, &phases))
-			raw, err := stageManifest(spec, "sha256:source", kernel, rootfs, vmstate, memory, workdir, phases, nil)
+			raw, err := stageManifest(manifestInput{
+				Spec:         spec,
+				SourceDigest: "sha256:source",
+				Kernel:       kernel,
+				Rootfs:       rootfs,
+				VMState:      vmstate,
+				Memory:       memory,
+				Workdir:      workdir,
+				Phases:       phases,
+			})
 			require.NoError(t, err)
 			manifest, err := artifacts.DecodeVMManifest(raw)
 			require.NoError(t, err)
@@ -90,7 +105,6 @@ func TestManifestRecordsFreePageReporting(t *testing.T) {
 	}
 }
 
-// buildManifestFixture stages the files buildManifest checksums.
 func buildManifestFixture(t *testing.T) (apiv1alpha2.SandboxTemplateSpec, string, string, string, string) {
 	t.Helper()
 	workdir := t.TempDir()
@@ -119,13 +133,19 @@ func buildManifestFixture(t *testing.T) (apiv1alpha2.SandboxTemplateSpec, string
 		filepath.Join(workdir, memoryFileName)
 }
 
-// TestBuildManifestMitmCALineage: platform.egressMitmCA is present exactly
-// when the build baked a CA.
 func TestBuildManifestMitmCALineage(t *testing.T) {
 	spec, kernel, rootfs, vmstate, memory := buildManifestFixture(t)
+	baseInput := manifestInput{
+		Spec:         spec,
+		SourceDigest: "sha256:source",
+		Kernel:       kernel,
+		Rootfs:       rootfs,
+		VMState:      vmstate,
+		Memory:       memory,
+		Phases:       snapshotPhaseTimings{CPUTemplate: "T2"},
+	}
 
-	manifest, err := buildManifest(spec, "sha256:source", kernel, rootfs, vmstate, memory,
-		map[string]string{}, 1, "T2", false, nil)
+	manifest, err := buildManifest(baseInput, map[string]string{}, 1)
 	if err != nil {
 		t.Fatalf("buildManifest: %v", err)
 	}
@@ -136,8 +156,9 @@ func TestBuildManifestMitmCALineage(t *testing.T) {
 		SPKISHA256: "6a21c9f0e0d2e0d0f76b4b1e5f0e8e5e7e9d0c1b2a3f4b5c6d7e8f9a0b1c2d3e",
 		NotAfter:   "2036-01-01T00:00:00Z",
 	}
-	manifest, err = buildManifest(spec, "sha256:source", kernel, rootfs, vmstate, memory,
-		map[string]string{}, 1, "T2", false, []mitmCALineage{wantEntry})
+	withCA := baseInput
+	withCA.MitmCA = []mitmCALineage{wantEntry}
+	manifest, err = buildManifest(withCA, map[string]string{}, 1)
 	if err != nil {
 		t.Fatalf("buildManifest: %v", err)
 	}

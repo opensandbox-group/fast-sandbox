@@ -50,7 +50,7 @@ func (r *snapshotRuntime) CreateSnapshot(_ context.Context, input *RuntimeSnapsh
 	r.mu.Unlock()
 	if blockBeforePublishing && input.OnPublishing != nil {
 		// Surface Publishing, then stall inside the (excluded) upload.
-		input.OnPublishing()
+		input.OnPublishing(SnapshotPublishingInfo{})
 	}
 	if block != nil {
 		<-block
