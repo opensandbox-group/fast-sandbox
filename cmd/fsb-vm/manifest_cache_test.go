@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -536,5 +539,101 @@ func TestManifestPinSerializesWithConcurrentEvictionAndUnpinnedWrites(t *testing
 	}
 	if !os.SameFile(cacheInfo, pinInfo) {
 		t.Fatal("unpinned write replaced pinned manifest inode")
+	}
+}
+
+func TestEnsureHardlinkHandlesExistingSameAndStaleTargets(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("current"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh link.
+	if err := ensureHardlink(src, dst); err != nil {
+		t.Fatalf("fresh ensureHardlink failed: %v", err)
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstInfo, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("fresh link did not share inode")
+	}
+	// ErrExist with same inode is an idempotent no-op.
+	if err := ensureHardlink(src, dst); err != nil {
+		t.Fatalf("idempotent ensureHardlink failed: %v", err)
+	}
+	// ErrExist with a stale unrelated file replaces dst with a hardlink to src.
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureHardlink(src, dst); err != nil {
+		t.Fatalf("stale-target ensureHardlink failed: %v", err)
+	}
+	dstInfo, err = os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("stale destination was not replaced with hardlink to src")
+	}
+}
+
+func TestManifestCacheLockHelperProcess(t *testing.T) {
+	root := os.Getenv("FSB_MANIFEST_LOCK_HELPER_DIR")
+	if root == "" {
+		return
+	}
+	unlock, err := lockManifestCache(root)
+	if err != nil {
+		t.Fatalf("helper lockManifestCache: %v", err)
+	}
+	fmt.Println("LOCKED")
+	time.Sleep(250 * time.Millisecond)
+	unlock()
+}
+
+func TestManifestCacheLockExcludesAcrossProcesses(t *testing.T) {
+	root := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestManifestCacheLockHelperProcess$")
+	cmd.Env = append(os.Environ(), "FSB_MANIFEST_LOCK_HELPER_DIR="+root)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	scanner := bufio.NewScanner(stdout)
+	locked := false
+	for scanner.Scan() {
+		if scanner.Text() == "LOCKED" {
+			locked = true
+			break
+		}
+	}
+	if !locked {
+		_ = cmd.Wait()
+		t.Fatal("helper process did not report LOCKED")
+	}
+	started := time.Now()
+	if err := trimManifestCache(root, 0, 0); err != nil {
+		_ = cmd.Wait()
+		t.Fatalf("trimManifestCache failed: %v", err)
+	}
+	elapsed := time.Since(started)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper process failed: %v", err)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("trimManifestCache did not wait for cross-process lock (elapsed=%s)", elapsed)
 	}
 }

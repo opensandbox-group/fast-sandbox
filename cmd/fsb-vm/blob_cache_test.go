@@ -565,3 +565,57 @@ func TestCacheCheckpointWithPinProtectsInheritedCachedBlobsAbsentFromStaging(t *
 	err = cacheCheckpointWithPin(t.Context(), conflictResult, dockerConfig{}, vanishedArtifacts, filepath.Join(t.TempDir(), "pins"))
 	require.ErrorContains(t, err, "conflicting checkpoint layer size")
 }
+
+func TestCacheCheckpointWithPinEXDEVFailsClosedAtBothStages(t *testing.T) {
+	setupBlobCache(t)
+	otherFS, err := os.MkdirTemp("/dev/shm", "fsb-exdev-pin-test-")
+	if err != nil {
+		t.Skip("separate tmpfs unavailable")
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(otherFS) })
+
+	localInfo, err := os.Stat(global.stateDir)
+	require.NoError(t, err)
+	otherInfo, err := os.Stat(otherFS)
+	require.NoError(t, err)
+	if localInfo.Sys().(*syscall.Stat_t).Dev == otherInfo.Sys().(*syscall.Stat_t).Dev {
+		t.Skip("test requires separate filesystems")
+	}
+
+	root, snap := cacheTestManifest(t, "exdev-root"), cacheTestManifest(t, "exdev-snap")
+	reg := newManifestCacheRegistry(t, root)
+	reg.byDigest[digest.FromBytes(snap).String()] = snap
+	rootRef := reg.reference(digest.FromBytes(root).String())
+	snapRef := reg.reference(digest.FromBytes(snap).String())
+	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
+	require.NoError(t, err)
+	result := &ocitemplate.PublishedCheckpoint{
+		Reference: ocitemplate.Prefix + snapRef,
+		Metadata:  metadata,
+		Manifests: map[string]json.RawMessage{rootRef: root, snapRef: snap},
+	}
+
+	// Stage 1: EXDEV at manifest pinning leaves zero pins in otherFS.
+	localArtifacts := filepath.Join(t.TempDir(), "artifacts")
+	require.NoError(t, os.MkdirAll(filepath.Join(localArtifacts, "blobs/sha256"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(localArtifacts, "blobs/sha256", digest.FromString("exdev-snap").Encoded()), []byte("exdev-snap"), 0o600))
+	crossPinDir := filepath.Join(otherFS, "pins")
+	err = cacheCheckpointWithPin(t.Context(), result, dockerConfig{}, localArtifacts, crossPinDir)
+	require.ErrorIs(t, err, syscall.EXDEV)
+	entries, readErr := os.ReadDir(filepath.Join(crossPinDir, "manifests"))
+	require.True(t, os.IsNotExist(readErr) || len(entries) == 0)
+
+	// Stage 2: manifests pin on the same fs, then blob pinning hits EXDEV;
+	// manifest pins must be rolled back (evictable) and staging blob stays intact.
+	crossArtifacts := filepath.Join(otherFS, "artifacts")
+	stagedBlob := filepath.Join(crossArtifacts, "blobs/sha256", digest.FromString("exdev-snap").Encoded())
+	require.NoError(t, os.MkdirAll(filepath.Dir(stagedBlob), 0o700))
+	require.NoError(t, os.WriteFile(stagedBlob, []byte("exdev-snap"), 0o600))
+	localPinDir := filepath.Join(t.TempDir(), "pins")
+	err = cacheCheckpointWithPin(t.Context(), result, dockerConfig{}, crossArtifacts, localPinDir)
+	require.ErrorIs(t, err, syscall.EXDEV)
+	require.FileExists(t, stagedBlob)
+	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
+	require.NoFileExists(t, testManifestCachePath(t, rootRef, dockerConfig{}))
+	require.NoFileExists(t, testManifestCachePath(t, snapRef, dockerConfig{}))
+}

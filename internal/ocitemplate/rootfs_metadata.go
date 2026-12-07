@@ -162,7 +162,7 @@ func rootfsMetadataEnvelope(reference string, metadata *RootfsMetadata) ([]byte,
 	}{Pair{Rootfs: reference, Metadata: metadata}})
 }
 
-func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref registry.Reference, destination, dir string, image localImage, sources map[string]string, localBlobCacheDir string, options []RepositoryOption) (*PreparedPublish, error) {
+func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref registry.Reference, destination, dir string, image localImage, sources map[string]string, localBlobCacheDir string, evaluateLocal bool, options []RepositoryOption) (*PreparedPublish, error) {
 	if filepath.Base(image.File) != image.File {
 		return nil, errors.New("invalid rootfs manifest file")
 	}
@@ -197,7 +197,7 @@ func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, re
 		return nil, err
 	}
 	images := []preparedImage{preparedImg}
-	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir)
+	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir, evaluateLocal)
 	if err != nil {
 		return nil, err
 	}

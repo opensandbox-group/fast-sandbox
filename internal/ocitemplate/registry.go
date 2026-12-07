@@ -276,7 +276,10 @@ func Push(ctx context.Context, dir, destination string, metadata []byte, credent
 
 // PushForCache also returns the published immutable metadata for local cache population.
 func PushForCache(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, options ...RepositoryOption) (*PublishedCheckpoint, error) {
-	prepared, err := PreparePublish(ctx, dir, destination, metadata, credentials, "", options...)
+	// Skip prepare-stage local-consumability probing and blob pre-hashing:
+	// PushForCache does not expose LocalConsumable before PushPrepared, which
+	// already verifies each staging blob once and resolves inherited layers.
+	prepared, err := preparePublish(ctx, dir, destination, metadata, credentials, "", false, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -290,6 +293,10 @@ func PushForCache(ctx context.Context, dir, destination string, metadata []byte,
 // manifests once, verifies local blob integrity, and evaluates whether the
 // artifact can be consumed locally before remote upload completes.
 func PreparePublish(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, localBlobCacheDir string, options ...RepositoryOption) (*PreparedPublish, error) {
+	return preparePublish(ctx, dir, destination, metadata, credentials, localBlobCacheDir, true, options...)
+}
+
+func preparePublish(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, localBlobCacheDir string, evaluateLocal bool, options ...RepositoryOption) (*PreparedPublish, error) {
 	repo, ref, err := Repository(destination, credentials, options...)
 	if err != nil {
 		return nil, err
@@ -330,7 +337,7 @@ func PreparePublish(ctx context.Context, dir, destination string, metadata []byt
 		if !strings.HasSuffix(root.Name, "_rootfs") || annotations[AnnotationSandboxUID] != "" {
 			return nil, errors.New("single-image OCI artifacts require an unowned RootfsOnly rootfs")
 		}
-		return prepareRootfsMetadataImage(ctx, repo, ref, destination, dir, root, sources, localBlobCacheDir, options)
+		return prepareRootfsMetadataImage(ctx, repo, ref, destination, dir, root, sources, localBlobCacheDir, evaluateLocal, options)
 	}
 	var root, snap *localImage
 	for i := range index.Images {
@@ -362,7 +369,7 @@ func PreparePublish(ctx context.Context, dir, destination string, metadata []byt
 		return nil, err
 	}
 	images := []preparedImage{rootPrepared, snapPrepared}
-	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir)
+	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir, evaluateLocal)
 	if err != nil {
 		return nil, err
 	}
@@ -573,91 +580,113 @@ func prepareLocalImage(repo *remote.Repository, dir, tag string, image localImag
 	}, nil
 }
 
-func collectUniquePublishDescriptors(images []preparedImage) ([]oci.Descriptor, error) {
-	seen := make(map[digest.Digest]int64)
-	var descriptors []oci.Descriptor
-	for _, image := range images {
-		for _, desc := range append([]oci.Descriptor{image.manifest.Config}, image.manifest.Layers...) {
-			if desc.Digest.Algorithm() != digest.SHA256 {
-				return nil, fmt.Errorf("unsupported blob digest")
+type publishBlobDescriptor struct {
+	desc    oci.Descriptor
+	isLayer bool
+}
+
+func collectUniquePublishDescriptors(images []preparedImage) ([]publishBlobDescriptor, error) {
+	seen := make(map[digest.Digest]int)
+	var descriptors []publishBlobDescriptor
+	record := func(desc oci.Descriptor, isLayer bool) error {
+		if desc.Digest.Algorithm() != digest.SHA256 {
+			return fmt.Errorf("unsupported blob digest")
+		}
+		if err := desc.Digest.Validate(); err != nil {
+			return err
+		}
+		if desc.Size < 0 {
+			return fmt.Errorf("invalid negative blob size for %s", desc.Digest)
+		}
+		if idx, ok := seen[desc.Digest]; ok {
+			if descriptors[idx].desc.Size != desc.Size {
+				return fmt.Errorf("conflicting blob size for %s: %d vs %d", desc.Digest, descriptors[idx].desc.Size, desc.Size)
 			}
-			if err := desc.Digest.Validate(); err != nil {
+			if isLayer {
+				descriptors[idx].isLayer = true
+			}
+			return nil
+		}
+		seen[desc.Digest] = len(descriptors)
+		descriptors = append(descriptors, publishBlobDescriptor{desc: desc, isLayer: isLayer})
+		return nil
+	}
+	for _, image := range images {
+		if err := record(image.manifest.Config, false); err != nil {
+			return nil, err
+		}
+		for _, layer := range image.manifest.Layers {
+			if err := record(layer, true); err != nil {
 				return nil, err
 			}
-			if desc.Size < 0 {
-				return nil, fmt.Errorf("invalid negative blob size for %s", desc.Digest)
-			}
-			if prevSize, ok := seen[desc.Digest]; ok {
-				if prevSize != desc.Size {
-					return nil, fmt.Errorf("conflicting blob size for %s: %d vs %d", desc.Digest, prevSize, desc.Size)
-				}
-				continue
-			}
-			seen[desc.Digest] = desc.Size
-			descriptors = append(descriptors, desc)
 		}
 	}
 	return descriptors, nil
 }
 
-func preparePublishBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, localBlobCacheDir string) (bool, []string, error) {
+func preparePublishBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, localBlobCacheDir string, evaluateLocal bool) (bool, []string, error) {
 	descriptors, err := collectUniquePublishDescriptors(images)
 	if err != nil {
 		return false, nil, err
 	}
+	if !evaluateLocal {
+		return false, nil, nil
+	}
 	localConsumable := true
 	var requiredLocalBlobs []string
-	for _, desc := range descriptors {
-		blobPath := filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded())
-		err := verifyLocalBlobFile(blobPath, desc)
+	for _, item := range descriptors {
+		blobPath := filepath.Join(dir, "blobs/sha256", item.desc.Digest.Encoded())
+		err := verifyLocalBlobFile(blobPath, item.desc)
 		if err == nil {
 			continue
 		}
 		if !os.IsNotExist(err) {
 			return false, nil, err
 		}
-		source := sources[desc.Digest.String()]
+		source := sources[item.desc.Digest.String()]
 		if source == "" {
 			return false, nil, err
 		}
 		if !localConsumable {
 			continue
 		}
-		consumable, requiresLocal := ensureInheritedBlobLocallyConsumable(ctx, repo, desc, source, localBlobCacheDir)
+		// Only layer descriptors are tracked and pinned in cache-checkpoint;
+		// a non-layer (config) missing from staging cannot rely on localBlobCacheDir.
+		consumable, requiresLocal := ensureInheritedBlobLocallyConsumable(ctx, repo, item.desc, source, localBlobCacheDir, item.isLayer)
 		if !consumable {
 			localConsumable = false
 			requiredLocalBlobs = nil
 			continue
 		}
 		if requiresLocal {
-			requiredLocalBlobs = append(requiredLocalBlobs, desc.Digest.String())
+			requiredLocalBlobs = append(requiredLocalBlobs, item.desc.Digest.String())
 		}
 	}
 	return localConsumable, requiredLocalBlobs, nil
 }
 
-// ensureInheritedBlobLocallyConsumable returns whether the inherited blob can
-// be consumed locally during Publishing, and whether local consumption relies
-// on pinning an existing copy in localBlobCacheDir (because the blob is not
-// yet present in the destination repository).
-func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repository, desc oci.Descriptor, source, localBlobCacheDir string) (consumable bool, requiresLocal bool) {
+// ensureInheritedBlobLocallyConsumable verifies whether an inherited blob is
+// reachable in the destination repository (via Exists or same-registry
+// metadata-only Mount) or present in localBlobCacheDir. It never assumes a
+// same-repository parent blob exists remotely because a chained snapshot can
+// descend from an earlier Publishing parent whose upload failed or is still in
+// flight; such cache-only parents return requiresLocal=true so cache-checkpoint
+// fails closed if they vanish before pinning.
+func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repository, desc oci.Descriptor, source, localBlobCacheDir string, allowLocalCache bool) (consumable bool, requiresLocal bool) {
 	parsed, err := registry.ParseReference(strings.TrimPrefix(source, Prefix) + "@" + desc.Digest.String())
 	if err != nil {
 		return false, false
-	}
-	if parsed.Registry == repo.Reference.Registry && parsed.Repository == repo.Reference.Repository {
-		return true, false
 	}
 	exists, err := repo.Blobs().Exists(ctx, desc)
 	if err == nil && exists {
 		return true, false
 	}
-	if err == nil && parsed.Registry == repo.Reference.Registry {
+	if err == nil && parsed.Registry == repo.Reference.Registry && parsed.Repository != repo.Reference.Repository {
 		if mountErr := repo.Mount(ctx, desc, parsed.Repository, refuseMountStream); mountErr == nil {
 			return true, false
 		}
 	}
-	if hasValidLocalBlob(localBlobCacheDir, desc) {
+	if allowLocalCache && hasValidLocalBlob(localBlobCacheDir, desc) {
 		return true, true
 	}
 	return false, false
