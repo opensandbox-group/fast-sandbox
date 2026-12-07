@@ -131,7 +131,7 @@ func (s Snapshots[P]) CreateSnapshot(ctx context.Context, input *runtimecontract
 	} else {
 		result, err = s.Publisher.PublishTemplate(ctx, input, artifact)
 	}
-	if err == nil && result != nil {
+	if err == nil && result != nil && result.ResourceLimits == nil {
 		result.ResourceLimits = artifact.ResourceLimits
 	}
 	return result, err

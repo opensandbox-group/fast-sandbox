@@ -262,7 +262,7 @@ esac
 			if mode == "existing-home" {
 				require.NoError(t, os.MkdirAll(home, 0750))
 			}
-			state, err := d.attachOCI(context.Background(), "sandbox-1", image, "")
+			state, err := d.attachOCI(context.Background(), "sandbox-1", image, "", false)
 			if mode == "success" {
 				require.NoError(t, err)
 				require.Equal(t, "/dev/ublkb42", state.Rootfs.Path)
@@ -363,7 +363,7 @@ func TestOCITokenOnlyCredentialsFailBeforeAttachment(t *testing.T) {
 	d := &Driver{registry: fixtureRegistry{}, config: firecrackerConfigForTest(t, root)}
 	image := "oci://r.example/templates/base:build"
 	installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", IdentityToken: "private-token"})
-	_, err := d.attachOCI(context.Background(), "sandbox-1", image, "")
+	_, err := d.attachOCI(context.Background(), "sandbox-1", image, "", false)
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.ErrorContains(t, err, "identitytoken-only credentials are not supported")
 	require.NoDirExists(t, filepath.Join(root, "oci/inputs"))
@@ -394,7 +394,7 @@ printf '{"rootfs_device":{"dev_path":"/dev/ublkb0"}}' > "$TEST_OCI_HOME/state.js
 `), 0755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			state, err := d.attachOCI(context.Background(), "sandbox-1", "oci://bench-registry.ns.svc:5000/templates/py:v1", "")
+			state, err := d.attachOCI(context.Background(), "sandbox-1", "oci://bench-registry.ns.svc:5000/templates/py:v1", "", false)
 			require.NoError(t, err)
 			require.Equal(t, "/dev/ublkb0", state.Rootfs.Path)
 			raw, err := os.ReadFile(argsOut)

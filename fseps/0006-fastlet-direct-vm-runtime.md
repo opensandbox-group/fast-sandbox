@@ -88,6 +88,7 @@ type NodeCapabilities struct {
     RootfsOnlySnapshots       bool
     NativeRootfsOnlySnapshots bool
     RootfsBootCreate          bool
+    PublishingLocalConsume    bool
 }
 
 type Capabilities struct {
@@ -112,7 +113,7 @@ type Backend struct {
 
 Fastlet supplies `RetireActionBindings` only during startup recovery. After confirming exit, the runtime invokes it before releasing the slot or disk. Fastlet reconstructs the original Action owner from the recovered configuration, including its persisted route generation and the attachment ID derived from that identity. For Actions v2, Fastlet requires acknowledged deletion or a matching read-back before recovery can release the resources. Normal Delete uses Fastlet's existing Action cleanup path.
 
-**Heartbeat declaration.** The configured backend and the node and runtime profile determine the effective `NodeCapabilities`. Fastlet maps them to `CapabilityRootfsOnlySnapshots`, `CapabilityNativeRootfsOnlySnapshots`, and `CapabilityRootfsBootCreate`. RootfsOnly capture and creation from a RootfsOnly artifact are separate capabilities. Heartbeats use this node-scoped view without an instance or snapshot request. The control plane uses the existing tokens to gate dispatch to the assigned Fastlet, including during version skew. See [current heartbeat capability selection](../internal/fastlet/sandbox/snapshot.go#L76) and [snapshot dispatch](../internal/controlplane/orchestrator/snapshot.go#L144).
+**Heartbeat declaration.** The configured backend and the node and runtime profile determine the effective `NodeCapabilities`. Fastlet maps them to `CapabilityRootfsOnlySnapshots`, `CapabilityNativeRootfsOnlySnapshots`, `CapabilityRootfsBootCreate`, and `CapabilityPublishingLocalConsume`. RootfsOnly capture and creation from a RootfsOnly artifact are separate capabilities. Publishing local consumption requires a prepared, pinned artifact in the node cache and supports a local-only restore. Heartbeats use this node-scoped view without an instance or snapshot request. The control plane uses the existing tokens to gate dispatch to the assigned Fastlet, including during version skew. See [current heartbeat capability selection](../internal/fastlet/sandbox/snapshot.go#L76) and [snapshot dispatch](../internal/controlplane/orchestrator/snapshot.go#L144).
 
 **Request admission.** The existing `CreateSnapshot` endpoint validates Sandbox identity and lifecycle state. Within that request, Fastlet invokes `CheckSnapshot` on the configured backend before registering a new task. DirectVM checks the exact attempt, live Running observation, and fences. The backend checks mode, kind, backing, and node eligibility. The worker repeats both checks under the attempt lock before cleaning staging or persisting the capture fence. See [current snapshot admission](../internal/fastlet/sandbox/snapshot.go#L146).
 

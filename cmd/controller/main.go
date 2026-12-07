@@ -316,6 +316,11 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			klog.ErrorS(err, "Register SandboxSnapshot controller")
 			os.Exit(1)
 		}
+	} else if role.RunsFastPath() {
+		if err := reconciler.IndexSnapshotManifestRef(context.Background(), manager.GetFieldIndexer()); err != nil {
+			klog.ErrorS(err, "Index SandboxSnapshot manifestRef for FastPath cache")
+			os.Exit(1)
+		}
 	}
 
 	runContext := ctrl.SetupSignalHandler()

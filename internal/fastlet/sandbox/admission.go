@@ -353,6 +353,9 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 	} else if errors.Is(runtimeErr, ErrIncompatibleArtifact) {
 		code = fastletapi.ErrorProfileMismatch
 		retryable = false
+	} else if errors.Is(runtimeErr, ErrLocalArtifactUnavailable) {
+		code = fastletapi.ErrorLocalArtifactUnavailable
+		retryable = false
 	}
 	message := runtimeErr.Error()
 	if cleanupErr != nil {
@@ -1307,7 +1310,7 @@ func fastletErrorWithCause(code fastletapi.FastletErrorCode, message string, ret
 
 func defaultCreateDisposition(code fastletapi.FastletErrorCode) fastletapi.CreateDisposition {
 	switch code {
-	case fastletapi.ErrorCapacityRejected, fastletapi.ErrorDraining, fastletapi.ErrorProfileMismatch:
+	case fastletapi.ErrorCapacityRejected, fastletapi.ErrorDraining, fastletapi.ErrorProfileMismatch, fastletapi.ErrorLocalArtifactUnavailable:
 		return fastletapi.CreateDispositionRejectedBeforeSideEffects
 	case fastletapi.ErrorInProgress:
 		return fastletapi.CreateDispositionInProgress

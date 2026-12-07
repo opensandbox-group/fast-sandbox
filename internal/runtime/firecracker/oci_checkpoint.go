@@ -25,7 +25,13 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
-const ociSnapshotRepositoryEnv = "FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY"
+const (
+	ociSnapshotRepositoryEnv          = "FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY"
+	defaultMaxPublishingTasks         = 8
+	defaultMaxPublishingPinnedBytes   = 16 << 30
+	defaultOCIPushRetryInitialBackoff = 2 * time.Second
+	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
+)
 
 func checkpointDestination(repository, id string) (string, error) {
 	repository = strings.TrimPrefix(strings.TrimSpace(repository), ocitemplate.Prefix)
@@ -189,14 +195,111 @@ func (d *Driver) prepareOCISnapshotPublication(ctx context.Context, plan dumpPla
 	return publication, nil
 }
 
-func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, publication ociPublication, onPublishing func(runtimecontract.SnapshotPublishingInfo)) (*runtimecontract.SnapshotResult, error) {
+func (d *Driver) publishingPinLimits() (int, int64) {
+	maxTasks := d.maxPublishingTasks
+	if maxTasks <= 0 {
+		maxTasks = defaultMaxPublishingTasks
+	}
+	if d.maxPublishingPinBytes > 0 {
+		return maxTasks, d.maxPublishingPinBytes
+	}
+	if raw := strings.TrimSpace(os.Getenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if parsed <= 0 {
+				return maxTasks, 0
+			}
+			return maxTasks, parsed
+		}
+	}
+	return maxTasks, defaultMaxPublishingPinnedBytes
+}
+
+func (d *Driver) reservePublishingPinBudget(pinBytes int64) (func(), bool) {
+	if pinBytes < 0 {
+		pinBytes = 0
+	}
+	d.publishingMu.Lock()
+	defer d.publishingMu.Unlock()
+	maxTasks, maxBytes := d.publishingPinLimits()
+	if maxBytes <= 0 || d.publishingTasks >= maxTasks || d.publishingPinnedBytes+pinBytes > maxBytes {
+		return nil, false
+	}
+	d.publishingTasks++
+	d.publishingPinnedBytes += pinBytes
+	released := false
+	return func() {
+		d.publishingMu.Lock()
+		defer d.publishingMu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		d.publishingTasks--
+		d.publishingPinnedBytes -= pinBytes
+	}, true
+}
+
+func publishingPinBytes(artifactsDir string, fallbackBytes int64) int64 {
+	entries, err := os.ReadDir(filepath.Join(artifactsDir, "blobs", "sha256"))
+	if err != nil {
+		if fallbackBytes > 0 {
+			return fallbackBytes
+		}
+		return 0
+	}
+	var total int64
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+	}
+	if total == 0 && fallbackBytes > 0 {
+		return fallbackBytes
+	}
+	return total
+}
+
+func (d *Driver) ociPushRetryBackoff() (time.Duration, time.Duration) {
+	initial := d.ociPushRetryInitial
+	if initial <= 0 {
+		initial = defaultOCIPushRetryInitialBackoff
+	}
+	maxDelay := d.ociPushRetryMax
+	if maxDelay <= 0 {
+		maxDelay = defaultOCIPushRetryMaxBackoff
+	}
+	if maxDelay < initial {
+		maxDelay = initial
+	}
+	return initial, maxDelay
+}
+
+func snapshotResourceLimits(document artifacts.VMManifest) *fastletapi.SandboxResourceVector {
+	if document.Platform == nil || document.Platform.ResourceLimits == nil {
+		return nil
+	}
+	limits := document.Platform.ResourceLimits
+	if limits.CPU == "" && limits.Memory == "" {
+		return nil
+	}
+	return &fastletapi.SandboxResourceVector{CPU: limits.CPU, Memory: limits.Memory}
+}
+
+func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, sizeBytes int64, kind fastletapi.SnapshotKind, publication ociPublication, onPublishing func(runtimecontract.SnapshotPublishingInfo)) (*runtimecontract.SnapshotResult, error) {
 	publishStarted := time.Now()
+	var releasePinBudget func()
 	defer func() {
 		if _, err := os.Stat(filepath.Join(plan.staging, ".pack-resources-active")); err == nil {
 			klog.ErrorS(fmt.Errorf("pack resources may still be active"), "checkpoint backing files retained for recovery", "staging", plan.staging)
-			return
+		} else {
+			_ = os.RemoveAll(plan.staging)
 		}
-		_ = os.RemoveAll(plan.staging)
+		if releasePinBudget != nil {
+			releasePinBudget()
+		}
 	}()
 	credentials, err := checkpointCredentials(d.registry, publication.destination)
 	if err != nil {
@@ -231,18 +334,36 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		producedMode = fastletapi.SnapshotModeRootfsOnly
 		args = append(args, "--rootfs-only")
 	}
+	resourceLimits := snapshotResourceLimits(document)
 	packCtx, finishPack := startStage(ctx, "snapshot.oci_pack")
 	output, packErr := exec.CommandContext(packCtx, "fsb-vm", args...).CombinedOutput()
 	finishPack(packErr)
 	if packErr != nil {
 		return nil, fmt.Errorf("package OCI snapshot: %w: %s", packErr, output)
 	}
-	if onPublishing != nil {
-		onPublishing(runtimecontract.SnapshotPublishingInfo{})
-	}
+	artifactsDir := filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID)
 	pushOptions := []ocitemplate.RepositoryOption{}
 	if destPlainHTTP {
 		pushOptions = append(pushOptions, ocitemplate.WithPlainHTTP(true))
+	}
+	prepared, localConsumable, release, err := d.prepareAndPinOCIPublish(ctx, plan, artifactsDir, sizeBytes, raw, publication, credentials, pushOptions)
+	if err != nil {
+		return nil, err
+	}
+	releasePinBudget = release
+	if onPublishing != nil {
+		var info runtimecontract.SnapshotPublishingInfo
+		if localConsumable {
+			info = runtimecontract.SnapshotPublishingInfo{
+				ManifestRef:     prepared.Published.Reference,
+				ArtifactDigest:  prepared.ArtifactDigest,
+				SizeBytes:       sizeBytes,
+				Mode:            producedMode,
+				ResourceLimits:  resourceLimits,
+				LocalConsumable: true,
+			}
+		}
+		onPublishing(info)
 	}
 	snapshotType := artifacts.MemorySnapshotTypeFull
 	if plan.diffMemory {
@@ -252,31 +373,119 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		attribute.String("fast_sandbox.snapshot_mode", string(producedMode)),
 		attribute.String("fast_sandbox.snapshot_type", snapshotType),
 		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
+		attribute.Bool("fast_sandbox.local_consumable", localConsumable),
 		attribute.Int64("fast_sandbox.size_bytes", sizeBytes),
 		attribute.Int64("fast_sandbox.memory_logical_bytes", plan.memoryLogicalBytes),
 		attribute.Int64("fast_sandbox.memory_allocated_bytes", plan.memoryAllocatedBytes),
 	)
-	published, err := ocitemplate.PushForCache(pushCtx, filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID), publication.destination, raw, credentials, pushOptions...)
-	observability.End(pushSpan, err)
-	if err != nil {
-		return nil, fmt.Errorf("publish OCI snapshot: %w", err)
+	pushErr := d.pushPreparedOCIWithRetry(pushCtx, plan, prepared, artifactsDir, kind, localConsumable, credentials, pushOptions)
+	observability.End(pushSpan, pushErr)
+	if pushErr != nil {
+		return nil, fmt.Errorf("publish OCI snapshot: %w", pushErr)
 	}
-	ref := published.Reference
-	// Cache population is best effort, but finishes before Paused is reported.
-	// Publication remains authoritative if local cache admission fails.
-	if cacheErr := d.cacheOCICheckpoint(ctx, plan.staging, plan.snapshotID, published); cacheErr != nil {
-		klog.ErrorS(cacheErr, "OCI checkpoint cache population skipped", "snapshotID", plan.snapshotID)
-	}
-	parsed, err := registry.ParseReference(strings.TrimPrefix(ref, ocitemplate.Prefix))
-	if err != nil {
-		return nil, err
+	ref := prepared.Published.Reference
+	if !localConsumable {
+		// Cache population is best effort, but finishes before Paused/Succeeded is
+		// reported. Publication remains authoritative if local cache admission fails.
+		if cacheErr := d.cacheOCICheckpoint(ctx, plan.staging, plan.snapshotID, prepared.Published); cacheErr != nil {
+			klog.ErrorS(cacheErr, "OCI checkpoint cache population skipped", "snapshotID", plan.snapshotID)
+		}
 	}
 	klog.FromContext(ctx).Info("firecracker snapshot published",
 		"snapshotId", plan.snapshotID, "backend", "oci", "mode", producedMode,
-		"manifestRef", ref, "sizeBytes", sizeBytes,
+		"manifestRef", ref, "sizeBytes", sizeBytes, "localConsumable", localConsumable,
 		"diffMemory", plan.diffMemory, "memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
 		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
-	return &runtimecontract.SnapshotResult{SnapshotID: plan.snapshotID, ManifestRef: ref, ArtifactDigest: strings.TrimPrefix(parsed.Reference, "sha256:"), SizeBytes: sizeBytes, Mode: producedMode}, nil
+	return &runtimecontract.SnapshotResult{
+		SnapshotID:     plan.snapshotID,
+		ManifestRef:    ref,
+		ArtifactDigest: prepared.ArtifactDigest,
+		SizeBytes:      sizeBytes,
+		Mode:           producedMode,
+		ResourceLimits: resourceLimits,
+	}, nil
+}
+
+func (d *Driver) prepareAndPinOCIPublish(
+	ctx context.Context,
+	plan dumpPlan,
+	artifactsDir string,
+	sizeBytes int64,
+	raw []byte,
+	publication ociPublication,
+	credentials ocitemplate.CredentialFunc,
+	pushOptions []ocitemplate.RepositoryOption,
+) (*ocitemplate.PreparedPublish, bool, func(), error) {
+	pinBytes := publishingPinBytes(artifactsDir, sizeBytes)
+	release, budgetOK := d.reservePublishingPinBudget(pinBytes)
+	if !budgetOK {
+		klog.V(1).InfoS("OCI pre-publish pin budget exhausted; degrading to LocalConsumable=false",
+			"snapshotID", plan.snapshotID, "pinBytes", pinBytes)
+	}
+	d.mu.RLock()
+	stateRoot := d.config.StateRoot
+	d.mu.RUnlock()
+	prepared, err := ocitemplate.PreparePublish(ctx, artifactsDir, publication.destination, raw, credentials, filepath.Join(stateRoot, "oci/blobs"), pushOptions...)
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, false, nil, fmt.Errorf("prepare OCI snapshot publish: %w", err)
+	}
+	localConsumable := false
+	if budgetOK && prepared.LocalConsumable {
+		pinDir := filepath.Join(plan.staging, ".cache-pins")
+		if pinErr := d.cacheOCICheckpointWithPin(ctx, plan.staging, plan.snapshotID, prepared.Published, pinDir); pinErr != nil {
+			klog.ErrorS(pinErr, "OCI pre-publish local pin failed; degrading to LocalConsumable=false",
+				"snapshotID", plan.snapshotID, "manifestRef", prepared.Published.Reference)
+			_ = os.RemoveAll(pinDir)
+		} else {
+			localConsumable = true
+		}
+	}
+	if !localConsumable && release != nil {
+		release()
+		release = nil
+	}
+	return prepared, localConsumable, release, nil
+}
+
+// pushPreparedOCIWithRetry uploads a prepared OCI artifact. For locally
+// consumable Checkpoints, the source VM can already be released during
+// Publishing, so transient push errors retry in place with bounded exponential
+// backoff while staging and hardlink pins stay intact.
+func (d *Driver) pushPreparedOCIWithRetry(
+	ctx context.Context,
+	plan dumpPlan,
+	prepared *ocitemplate.PreparedPublish,
+	artifactsDir string,
+	kind fastletapi.SnapshotKind,
+	localConsumable bool,
+	credentials ocitemplate.CredentialFunc,
+	pushOptions []ocitemplate.RepositoryOption,
+) error {
+	shouldRetry := kind == fastletapi.SnapshotKindCheckpoint && localConsumable
+	retryBackoff, maxBackoff := d.ociPushRetryBackoff()
+	for attempt := 1; ; attempt++ {
+		err := ocitemplate.PushPrepared(ctx, prepared, artifactsDir, credentials, pushOptions...)
+		if err == nil {
+			return nil
+		}
+		if !shouldRetry || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		klog.ErrorS(err, "OCI checkpoint push failed while locally pinned; retrying with backoff",
+			"snapshotID", plan.snapshotID, "manifestRef", prepared.Published.Reference,
+			"attempt", attempt, "backoff", retryBackoff.String())
+		timer := time.NewTimer(retryBackoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		retryBackoff = min(retryBackoff*2, maxBackoff)
+	}
 }
 
 // Checkpoints are instance-private even though their bytes use an OCI envelope.
@@ -346,6 +555,10 @@ func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) erro
 }
 
 func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID string, published *ocitemplate.PublishedCheckpoint) error {
+	return d.cacheOCICheckpointWithPin(ctx, staging, snapshotID, published, "")
+}
+
+func (d *Driver) cacheOCICheckpointWithPin(ctx context.Context, staging, snapshotID string, published *ocitemplate.PublishedCheckpoint, pinDir string) error {
 	credential, err := checkpointCredential(d.registry, strings.TrimPrefix(published.Reference, ocitemplate.Prefix))
 	if err != nil {
 		return err
@@ -377,6 +590,9 @@ func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID str
 	defer cancel()
 	args := append(d.fsbArgsWithPlainHTTP(ociPlainHTTP() || credential.PlainHTTP), "cache-checkpoint", "--published", metadataFile, "--docker-auth-file", authFile,
 		"--artifacts", filepath.Join(staging, "artifacts", "snapshot_"+snapshotID))
+	if pinDir != "" {
+		args = append(args, "--pin-dir", pinDir)
+	}
 	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("populate OCI checkpoint cache: %w: %s", err, output)
 	}

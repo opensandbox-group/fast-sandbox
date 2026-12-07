@@ -25,7 +25,10 @@ type snapshotRuntime struct {
 	check                 func(context.Context) error
 	createErr             error
 	block                 chan struct{}
+	createStarted         chan struct{}
+	ctxCanceled           chan struct{}
 	blockBeforePublishing bool
+	publishInfo           *SnapshotPublishingInfo
 	deleted               []string
 }
 
@@ -51,17 +54,40 @@ func (r *snapshotRuntime) CreateSnapshot(ctx context.Context, input *RuntimeSnap
 	r.lastInput = input
 	err := r.createErr
 	block := r.block
+	createStarted := r.createStarted
+	ctxCanceled := r.ctxCanceled
 	blockBeforePublishing := r.blockBeforePublishing
+	publishInfo := r.publishInfo
 	r.mu.Unlock()
+	if createStarted != nil {
+		select {
+		case createStarted <- struct{}{}:
+		default:
+		}
+	}
 	if blockBeforePublishing && input.OnPublishing != nil {
 		if input.SourceReleased != nil {
 			input.SourceReleased()
 		}
 		// Surface Publishing, then stall inside the (excluded) upload.
-		input.OnPublishing(SnapshotPublishingInfo{})
+		var info SnapshotPublishingInfo
+		if publishInfo != nil {
+			info = *publishInfo
+		}
+		input.OnPublishing(info)
 	}
 	if block != nil {
-		<-block
+		select {
+		case <-block:
+		case <-ctx.Done():
+			if ctxCanceled != nil {
+				select {
+				case ctxCanceled <- struct{}{}:
+				default:
+				}
+			}
+			return nil, ctx.Err()
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -69,12 +95,20 @@ func (r *snapshotRuntime) CreateSnapshot(ctx context.Context, input *RuntimeSnap
 	if !blockBeforePublishing && input.SourceReleased != nil {
 		input.SourceReleased()
 	}
-	return &SnapshotResult{
+	result := &SnapshotResult{
 		SnapshotID: input.SnapshotID, ManifestRef: "s3://bucket/publish/" + input.SnapshotID[:8] + "/manifest.json",
 		ArtifactDigest: "digest-" + input.SnapshotID, SizeBytes: 1234,
 		// A mode-aware runtime reports the artifact class it produced.
 		Mode: fastletapi.NormalizeSnapshotMode(input.Mode),
-	}, nil
+	}
+	if publishInfo != nil && publishInfo.LocalConsumable {
+		result.ManifestRef = publishInfo.ManifestRef
+		result.ArtifactDigest = publishInfo.ArtifactDigest
+		result.SizeBytes = publishInfo.SizeBytes
+		result.Mode = publishInfo.Mode
+		result.ResourceLimits = publishInfo.ResourceLimits
+	}
+	return result, nil
 }
 
 func (r *snapshotRuntime) DeleteSnapshot(_ context.Context, snapshotID string) error {
@@ -157,14 +191,16 @@ func TestCreateSnapshotAllowsNextSandboxSnapshotWhilePublishing(t *testing.T) {
 	runtime := newSnapshotRuntime()
 	runtime.block = make(chan struct{})
 	runtime.blockBeforePublishing = true
+	runtime.publishInfo = &SnapshotPublishingInfo{
+		ManifestRef:    "oci://r.example/ns/snap@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ArtifactDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SizeBytes:      1234, Mode: fastletapi.SnapshotModeFull, LocalConsumable: true,
+	}
 	manager := newSnapshotManager(t, runtime)
-	_, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
+	first, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
 	require.NoError(t, err)
-	// The task reached Publishing and is stalled in its upload.
-	require.Eventually(t, func() bool {
-		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("snap-a")})
-		return err == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhasePublishing
-	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, fastletapi.SnapshotPhasePublishing, first.Snapshot.Phase)
+	require.True(t, first.Snapshot.LocalConsumable)
 
 	// Same Sandbox, DIFFERENT template name: admitted while the upload runs.
 	second := snapshotRequest("snap-b")
@@ -172,6 +208,7 @@ func TestCreateSnapshotAllowsNextSandboxSnapshotWhilePublishing(t *testing.T) {
 	response, err := manager.CreateSnapshot(context.Background(), second)
 	require.NoError(t, err)
 	require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
+	require.Equal(t, fastletapi.SnapshotPhasePublishing, response.Snapshot.Phase)
 
 	close(runtime.block)
 	for _, id := range []string{"snap-a", "snap-b"} {
@@ -186,14 +223,16 @@ func TestCreateSnapshotRejectsSameTemplateNameWhilePublishing(t *testing.T) {
 	runtime := newSnapshotRuntime()
 	runtime.block = make(chan struct{})
 	runtime.blockBeforePublishing = true
+	runtime.publishInfo = &SnapshotPublishingInfo{
+		ManifestRef:    "oci://r.example/ns/snap@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ArtifactDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SizeBytes:      1234, Mode: fastletapi.SnapshotModeFull, LocalConsumable: true,
+	}
 	defer close(runtime.block)
 	manager := newSnapshotManager(t, runtime)
-	_, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
+	first, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
 	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("snap-a")})
-		return err == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhasePublishing
-	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, fastletapi.SnapshotPhasePublishing, first.Snapshot.Phase)
 
 	// Same template name on the SAME Sandbox (whose sandbox fence already
 	// released at Publishing): the index key stays exclusive until the
@@ -225,20 +264,29 @@ func TestSnapshotInsufficientStorageFailsWithDistinctReason(t *testing.T) {
 func TestCreateSnapshotRedeliveryIsDeduplicated(t *testing.T) {
 	runtime := newSnapshotRuntime()
 	runtime.block = make(chan struct{})
+	runtime.createStarted = make(chan struct{}, 1)
 	manager := newSnapshotManager(t, runtime)
-	first, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
-	require.NoError(t, err)
 
-	second, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	first, err := manager.CreateSnapshot(shortCtx, snapshotRequest("snap-a"))
 	require.NoError(t, err)
-	require.Equal(t, fastletapi.CreateDispositionExisting, second.Disposition)
-	require.Equal(t, first.Snapshot.SnapshotID, second.Snapshot.SnapshotID)
+	require.Equal(t, fastletapi.CreateDispositionCreated, first.Disposition)
+	<-runtime.createStarted
+
+	replayDone := make(chan *fastletapi.CreateSnapshotResponse, 1)
+	go func() {
+		second, replayErr := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
+		require.NoError(t, replayErr)
+		replayDone <- second
+	}()
 
 	close(runtime.block)
-	require.Eventually(t, func() bool {
-		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("snap-a")})
-		return err == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
-	}, 2*time.Second, 10*time.Millisecond)
+	second := <-replayDone
+	require.Equal(t, fastletapi.CreateDispositionExisting, second.Disposition)
+	require.Equal(t, first.Snapshot.SnapshotID, second.Snapshot.SnapshotID)
+	require.Equal(t, fastletapi.SnapshotPhaseSucceeded, second.Snapshot.Phase)
+
 	runtime.mu.Lock()
 	require.Equal(t, 1, runtime.createCalls)
 	runtime.mu.Unlock()
@@ -257,7 +305,9 @@ func TestCreateSnapshotRechecksAdmissionAfterRuntimeProbe(t *testing.T) {
 		t.Run(race.name, func(t *testing.T) {
 			runtime := newSnapshotRuntime()
 			runtime.block = make(chan struct{})
-			defer close(runtime.block)
+			finishCapture := sync.OnceFunc(func() { close(runtime.block) })
+			defer finishCapture()
+			runtime.createStarted = make(chan struct{}, 1)
 			probeStarted := make(chan struct{})
 			releaseProbe := make(chan struct{})
 			var firstProbeStarted atomic.Bool
@@ -306,13 +356,29 @@ func TestCreateSnapshotRechecksAdmissionAfterRuntimeProbe(t *testing.T) {
 				if race.name == "competing request" {
 					uid = "snap-b"
 				}
-				var err error
-				admitted, err = manager.CreateSnapshot(ctx, snapshotRequest(uid))
-				require.NoError(t, err)
+				caller, cancelCaller := context.WithCancel(ctx)
+				defer cancelCaller()
+				admission := make(chan outcome, 1)
+				go func() {
+					response, err := manager.CreateSnapshot(caller, snapshotRequest(uid))
+					admission <- outcome{response: response, err: err}
+				}()
+				select {
+				case <-runtime.createStarted:
+					cancelCaller()
+				case <-ctx.Done():
+					t.Fatal("the other request could not admit while the probe was blocked")
+				}
+				result := <-admission
+				require.NoError(t, result.err)
+				admitted = result.response
 				require.Equal(t, fastletapi.CreateDispositionCreated, admitted.Disposition)
 			}
 			require.NoError(t, ctx.Err(), "admission waited for the blocked VMM probe")
 			close(releaseProbe)
+			if race.name == "same request" {
+				finishCapture()
+			}
 
 			select {
 			case got := <-slow:
@@ -336,16 +402,24 @@ func TestCreateSnapshotRechecksAdmissionAfterRuntimeProbe(t *testing.T) {
 func TestCreateSnapshotRejectsConcurrentSnapshotForSameSandbox(t *testing.T) {
 	runtime := newSnapshotRuntime()
 	runtime.block = make(chan struct{})
-	defer close(runtime.block)
+	runtime.createStarted = make(chan struct{}, 1)
 	manager := newSnapshotManager(t, runtime)
-	_, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
-	require.NoError(t, err)
 
-	_, err = manager.CreateSnapshot(context.Background(), snapshotRequest("snap-b"))
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
+		firstDone <- err
+	}()
+	<-runtime.createStarted
+
+	_, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-b"))
 	require.Error(t, err)
 	var failure *fastletapi.FastletError
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, fastletapi.ErrorSnapshotInProgress, failure.Code)
+
+	close(runtime.block)
+	require.NoError(t, <-firstDone)
 }
 
 func TestCreateSnapshotRejectsMissingOrNotRunningSandbox(t *testing.T) {
@@ -405,20 +479,25 @@ func TestInspectSnapshotUnknownTaskIsNotFound(t *testing.T) {
 func TestDeleteSnapshotWaitsForTerminalThenCleansArtifacts(t *testing.T) {
 	runtime := newSnapshotRuntime()
 	runtime.block = make(chan struct{})
+	runtime.createStarted = make(chan struct{}, 1)
 	manager := newSnapshotManager(t, runtime)
-	response, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
-	require.NoError(t, err)
 
-	_, err = manager.DeleteSnapshot(context.Background(), &fastletapi.DeleteSnapshotRequest{Identity: snapshotIdentityFor("snap-a")})
+	created := make(chan *fastletapi.CreateSnapshotResponse, 1)
+	go func() {
+		response, err := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-a"))
+		require.NoError(t, err)
+		created <- response
+	}()
+	<-runtime.createStarted
+
+	_, err := manager.DeleteSnapshot(context.Background(), &fastletapi.DeleteSnapshotRequest{Identity: snapshotIdentityFor("snap-a")})
 	var failure *fastletapi.FastletError
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, fastletapi.ErrorInProgress, failure.Code)
 
 	close(runtime.block)
-	require.Eventually(t, func() bool {
-		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("snap-a")})
-		return err == nil && fastletapi.SnapshotPhaseTerminal(inspected.Snapshot.Phase)
-	}, 2*time.Second, 10*time.Millisecond)
+	response := <-created
+	require.Equal(t, fastletapi.SnapshotPhaseSucceeded, response.Snapshot.Phase)
 
 	_, err = manager.DeleteSnapshot(context.Background(), &fastletapi.DeleteSnapshotRequest{Identity: snapshotIdentityFor("snap-a")})
 	require.NoError(t, err)
@@ -487,6 +566,11 @@ func TestCreateOCITemplateSnapshotUsesIndependentUUIDsWithoutNameFence(t *testin
 	runtime := newSnapshotRuntime()
 	runtime.block = make(chan struct{})
 	runtime.blockBeforePublishing = true
+	runtime.publishInfo = &SnapshotPublishingInfo{
+		ManifestRef:    "oci://r.example/ns/snap@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		ArtifactDigest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		SizeBytes:      512, Mode: fastletapi.SnapshotModeFull, LocalConsumable: true,
+	}
 	defer close(runtime.block)
 	manager := newSnapshotManager(t, runtime)
 	manager.sandboxes["uid-a"].Config.Desired.Image = "oci://r.example/ns/template:base"
@@ -496,13 +580,10 @@ func TestCreateOCITemplateSnapshotUsesIndependentUUIDsWithoutNameFence(t *testin
 		request.Snapshot.TemplateName = ""
 		response, err := manager.CreateSnapshot(t.Context(), request)
 		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, response.Snapshot.Phase)
 		_, err = uuid.Parse(response.Snapshot.SnapshotID)
 		require.NoError(t, err)
 		ids = append(ids, response.Snapshot.SnapshotID)
-		require.Eventually(t, func() bool {
-			v, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor(taskID)})
-			return err == nil && v.Snapshot.Phase == fastletapi.SnapshotPhasePublishing
-		}, 2*time.Second, 10*time.Millisecond)
 	}
 	require.NotEqual(t, ids[0], ids[1])
 	manager.mu.RLock()
@@ -568,6 +649,14 @@ type capableSnapshotRuntime struct{ *snapshotRuntime }
 
 func (capableSnapshotRuntime) SupportsRootfsOnlySnapshots() bool { return true }
 
+// publishingLocalConsumeRuntime advertises pre-publish local consumption.
+type publishingLocalConsumeRuntime struct {
+	*capableSnapshotRuntime
+	supported bool
+}
+
+func (r publishingLocalConsumeRuntime) SupportsPublishingLocalConsume() bool { return r.supported }
+
 func TestSnapshotCapabilitiesFollowRuntimeSupport(t *testing.T) {
 	// A runtime without the Snapshotter extension reports nothing.
 	require.Empty(t, newSnapshotManager(t, newAdmissionRuntime()).SnapshotCapabilities())
@@ -577,4 +666,259 @@ func TestSnapshotCapabilitiesFollowRuntimeSupport(t *testing.T) {
 	// A runtime with the rootfs-only branch advertises exactly that.
 	require.Equal(t, []string{fastletapi.CapabilityRootfsOnlySnapshots},
 		newSnapshotManager(t, &capableSnapshotRuntime{snapshotRuntime: newSnapshotRuntime()}).SnapshotCapabilities())
+	// Advertising publishingLocalConsume appends the capability to both
+	// SnapshotCapabilities and Capabilities (heartbeat projection).
+	disabled := publishingLocalConsumeRuntime{
+		capableSnapshotRuntime: &capableSnapshotRuntime{snapshotRuntime: newSnapshotRuntime()},
+		supported:              false,
+	}
+	require.Equal(t, []string{fastletapi.CapabilityRootfsOnlySnapshots}, newSnapshotManager(t, disabled).SnapshotCapabilities())
+	enabled := publishingLocalConsumeRuntime{
+		capableSnapshotRuntime: &capableSnapshotRuntime{snapshotRuntime: newSnapshotRuntime()},
+		supported:              true,
+	}
+	mgr := newSnapshotManager(t, enabled)
+	require.Equal(t, []string{fastletapi.CapabilityRootfsOnlySnapshots, fastletapi.CapabilityPublishingLocalConsume}, mgr.SnapshotCapabilities())
+	require.Contains(t, mgr.Capabilities(), fastletapi.CapabilityPublishingLocalConsume)
+}
+
+func TestCreateSnapshotReturnsImmediatelyAtPublishingLocalConsumable(t *testing.T) {
+	runtime := newSnapshotRuntime()
+	runtime.block = make(chan struct{})
+	runtime.blockBeforePublishing = true
+	limits := &fastletapi.SandboxResourceVector{CPU: "2", Memory: "1Gi"}
+	runtime.publishInfo = &SnapshotPublishingInfo{
+		ManifestRef:     "oci://r.example/ns/snap@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		ArtifactDigest:  "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		SizeBytes:       4096,
+		Mode:            fastletapi.SnapshotModeRootfsOnly,
+		ResourceLimits:  limits,
+		LocalConsumable: true,
+	}
+	manager := newSnapshotManager(t, runtime)
+	manager.sandboxes["uid-a"].Config.Desired.Image = "oci://r.example/ns/template:base"
+	req := snapshotRequest("snap-local-ready")
+	req.Snapshot.Mode = fastletapi.SnapshotModeRootfsOnly
+	req.Snapshot.TemplateName = ""
+
+	resp, err := manager.CreateSnapshot(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionCreated, resp.Disposition)
+	require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+	require.True(t, resp.Snapshot.LocalConsumable)
+	require.Equal(t, runtime.publishInfo.ManifestRef, resp.Snapshot.ManifestRef)
+	require.Equal(t, runtime.publishInfo.ArtifactDigest, resp.Snapshot.ArtifactDigest)
+	require.Equal(t, int64(4096), resp.Snapshot.SizeBytes)
+	require.Equal(t, fastletapi.SnapshotModeRootfsOnly, resp.Snapshot.Mode)
+	require.Equal(t, limits, resp.Snapshot.ResourceLimits)
+
+	// Unblock upload and verify terminal Succeeded preserves identical identity.
+	close(runtime.block)
+	require.Eventually(t, func() bool {
+		inspected, inspectErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("snap-local-ready")})
+		return inspectErr == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
+	}, 2*time.Second, 10*time.Millisecond)
+	inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("snap-local-ready")})
+	require.NoError(t, err)
+	require.Equal(t, runtime.publishInfo.ManifestRef, inspected.Snapshot.ManifestRef)
+	require.Equal(t, runtime.publishInfo.ArtifactDigest, inspected.Snapshot.ArtifactDigest)
+}
+
+func TestCreateSnapshotWaitsForSucceededWhenNotLocalConsumable(t *testing.T) {
+	runtime := newSnapshotRuntime()
+	runtime.block = make(chan struct{})
+	runtime.blockBeforePublishing = true
+	manager := newSnapshotManager(t, runtime)
+
+	done := make(chan *fastletapi.CreateSnapshotResponse, 1)
+	go func() {
+		resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-non-local"))
+		require.NoError(t, err)
+		done <- resp
+	}()
+
+	require.Eventually(t, func() bool {
+		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("snap-non-local")})
+		return err == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhasePublishing && !inspected.Snapshot.LocalConsumable
+	}, 2*time.Second, 10*time.Millisecond)
+
+	select {
+	case resp := <-done:
+		t.Fatalf("CreateSnapshot returned prematurely while LocalConsumable=false: %+v", resp.Snapshot)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(runtime.block)
+	resp := <-done
+	require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+	require.False(t, resp.Snapshot.LocalConsumable)
+	require.NotEmpty(t, resp.Snapshot.ManifestRef)
+}
+
+func TestCreateSnapshotLocalFailureReturnsSynchronously(t *testing.T) {
+	runtime := newSnapshotRuntime()
+	runtime.createErr = ErrInsufficientStorage
+	manager := newSnapshotManager(t, runtime)
+
+	resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-fail-sync"))
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionCreated, resp.Disposition)
+	require.Equal(t, fastletapi.SnapshotPhaseFailed, resp.Snapshot.Phase)
+	require.Equal(t, "InsufficientStorage", resp.Snapshot.Reason)
+	require.False(t, resp.Snapshot.LocalConsumable)
+}
+
+func TestCreateSnapshotCallerCancelDoesNotCancelWorkerAndReplayWaits(t *testing.T) {
+	runtime := newSnapshotRuntime()
+	runtime.block = make(chan struct{})
+	runtime.createStarted = make(chan struct{}, 1)
+	runtime.ctxCanceled = make(chan struct{}, 1)
+	manager := newSnapshotManager(t, runtime)
+
+	callerCtx, callerCancel := context.WithCancel(t.Context())
+	firstDone := make(chan *fastletapi.CreateSnapshotResponse, 1)
+	go func() {
+		resp, err := manager.CreateSnapshot(callerCtx, snapshotRequest("snap-cancel-caller"))
+		require.NoError(t, err)
+		firstDone <- resp
+	}()
+	<-runtime.createStarted
+	callerCancel()
+
+	first := <-firstDone
+	require.Equal(t, fastletapi.CreateDispositionCreated, first.Disposition)
+	require.Equal(t, fastletapi.SnapshotPhaseCreating, first.Snapshot.Phase)
+	select {
+	case <-runtime.ctxCanceled:
+		t.Fatal("caller context cancellation must never cancel the detached snapshot worker")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	replayDone := make(chan *fastletapi.CreateSnapshotResponse, 1)
+	go func() {
+		resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-cancel-caller"))
+		require.NoError(t, err)
+		replayDone <- resp
+	}()
+	select {
+	case resp := <-replayDone:
+		t.Fatalf("EXISTING replay returned before task became consumable: %+v", resp.Snapshot)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(runtime.block)
+	replay := <-replayDone
+	require.Equal(t, fastletapi.CreateDispositionExisting, replay.Disposition)
+	require.Equal(t, first.Snapshot.SnapshotID, replay.Snapshot.SnapshotID)
+	require.Equal(t, fastletapi.SnapshotPhaseSucceeded, replay.Snapshot.Phase)
+	runtime.mu.Lock()
+	require.Equal(t, 1, runtime.createCalls)
+	runtime.mu.Unlock()
+}
+
+func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testing.T) {
+	t.Run("rejects-creating-checkpoint", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.createStarted = make(chan struct{}, 1)
+		runtime.ctxCanceled = make(chan struct{}, 1)
+		manager := newSnapshotManager(t, runtime)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-creating"))
+			done <- err
+		}()
+		<-runtime.createStarted
+
+		_, err := manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-creating"),
+			CancelPublishing: true,
+		})
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorInProgress, failure.Code)
+		select {
+		case <-runtime.ctxCanceled:
+			t.Fatal("Creating checkpoint must not be canceled by CancelPublishing")
+		case <-time.After(30 * time.Millisecond):
+		}
+		close(runtime.block)
+		require.NoError(t, <-done)
+	})
+
+	t.Run("rejects-publishing-template", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.ctxCanceled = make(chan struct{}, 1)
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:    "oci://r.example/ns/snap@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+			ArtifactDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+			SizeBytes:      1234, Mode: fastletapi.SnapshotModeFull, LocalConsumable: true,
+		}
+		manager := newSnapshotManager(t, runtime)
+
+		resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("tpl-publishing"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("tpl-publishing"),
+			CancelPublishing: true,
+		})
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorInProgress, failure.Code)
+		select {
+		case <-runtime.ctxCanceled:
+			t.Fatal("Publishing template snapshot must never be canceled by CancelPublishing")
+		case <-time.After(30 * time.Millisecond):
+		}
+		close(runtime.block)
+	})
+
+	t.Run("cancels-publishing-checkpoint", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.ctxCanceled = make(chan struct{}, 1)
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:    "oci://r.example/ns/ckpt@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+			ArtifactDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+			SizeBytes:      1234, Mode: fastletapi.SnapshotModeFull, LocalConsumable: true,
+		}
+		manager := newSnapshotManager(t, runtime)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-publishing"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+		require.True(t, resp.Snapshot.LocalConsumable)
+
+		// Without CancelPublishing, deletion still waits for terminal.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-publishing"),
+			CancelPublishing: false,
+		})
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorInProgress, failure.Code)
+
+		// With CancelPublishing=true, the background upload context is canceled.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-publishing"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
+
+		select {
+		case <-runtime.ctxCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Publishing checkpoint upload context was not canceled")
+		}
+		require.Eventually(t, func() bool {
+			inspected, inspectErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-publishing")})
+			return inspectErr == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhaseFailed && !inspected.Snapshot.LocalConsumable
+		}, 2*time.Second, 10*time.Millisecond)
+	})
 }

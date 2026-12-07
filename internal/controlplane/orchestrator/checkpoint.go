@@ -10,12 +10,32 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/placement"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+// PauseCheckpointID derives the deterministic Fastlet task id of one pause
+// attempt: (Sandbox UID, spec generation, pause attempt epoch). The epoch is
+// persisted in status.runtime.pauseAttempt, so an unknown-outcome retry
+// replays the same task while a new attempt after a terminal failure never
+// reuses a retired id.
+func PauseCheckpointID(sandbox *apiv1alpha2.Sandbox) string {
+	if sandbox == nil {
+		return ""
+	}
+	attempt := sandbox.Status.Runtime.PauseAttempt
+	if attempt < 1 {
+		attempt = 1
+	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", sandbox.UID, sandbox.Generation, attempt)))
+	return hex.EncodeToString(digest[:])
+}
 
 // CreateCheckpoint registers (or replays) the checkpoint task of a pause on
 // the Sandbox's assigned Fastlet. The Sandbox runtime must be running there;
@@ -50,11 +70,42 @@ func (o *Orchestrator) CreateCheckpoint(ctx context.Context, sandbox *apiv1alpha
 	return response.Snapshot, callErr
 }
 
-// ObserveCheckpoint reports the checkpoint task state on the assigned
-// Fastlet. The pause FSM resolves the assignment live: the task exists only
-// while the runtime (and therefore the durable assignment) is still live.
+// checkpointTarget resolves the Fastlet that owns a pause checkpoint task.
+// Once CheckpointStatus pins the source Fastlet and Sandbox identity fence
+// (for RuntimePublishing after assignment release, or post-resume cleanup),
+// observations and cleanup target that pinned fence directly; otherwise they
+// fall back to the live assignment during Pausing.
+func (o *Orchestrator) checkpointTarget(sandbox *apiv1alpha2.Sandbox, checkpointID string) (fastletapi.SnapshotIdentity, placement.FastletInfo, error) {
+	if sandbox == nil || sandbox.UID == "" {
+		return fastletapi.SnapshotIdentity{}, placement.FastletInfo{}, errors.New("target Sandbox is required")
+	}
+	if checkpoint := sandbox.Status.Runtime.Checkpoint; checkpoint != nil &&
+		(checkpoint.CheckpointID == "" || checkpoint.CheckpointID == checkpointID) &&
+		checkpoint.FastletName != "" && checkpoint.FastletPodUID != "" &&
+		checkpoint.RuntimeInstanceID != "" && checkpoint.InstanceGeneration > 0 && checkpoint.AssignmentAttempt > 0 {
+		fastlet, ok := o.Registry.GetFastletByID(placement.NewFastletID(sandbox.Namespace, checkpoint.FastletName))
+		if !ok || fastlet.PodUID != string(checkpoint.FastletPodUID) || fastlet.PodIP == "" {
+			return fastletapi.SnapshotIdentity{}, placement.FastletInfo{},
+				fmt.Errorf("%w: pinned checkpoint fastlet %s is unavailable", ErrAssignedFastletUnavailable, checkpoint.FastletName)
+		}
+		identity := fastletapi.SnapshotIdentity{
+			SnapshotUID: checkpointID, Namespace: sandbox.Namespace, Name: sandbox.Name,
+			Sandbox: fastletapi.SandboxIdentity{
+				SandboxUID: string(sandbox.UID), Namespace: sandbox.Namespace, Name: sandbox.Name,
+				InstanceGeneration: checkpoint.InstanceGeneration, RuntimeInstanceID: checkpoint.RuntimeInstanceID,
+				AssignmentAttempt: checkpoint.AssignmentAttempt, FastletPodUID: string(checkpoint.FastletPodUID),
+			},
+		}
+		return identity, fastlet, nil
+	}
+	return o.snapshotIdentityOnAssigned(sandbox, checkpointID, sandbox.Namespace, sandbox.Name)
+}
+
+// ObserveCheckpoint reports the checkpoint task state on the producing Fastlet.
+// It uses the pinned CheckpointStatus identity fence when recorded and falls
+// back to the live assignment while Pausing.
 func (o *Orchestrator) ObserveCheckpoint(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpointID string) (*fastletapi.SnapshotStatus, error) {
-	identity, fastlet, err := o.snapshotIdentityOnAssigned(sandbox, checkpointID, sandbox.Namespace, sandbox.Name)
+	identity, fastlet, err := o.checkpointTarget(sandbox, checkpointID)
 	if err != nil {
 		return nil, err
 	}
@@ -73,11 +124,20 @@ func (o *Orchestrator) ObserveCheckpoint(ctx context.Context, sandbox *apiv1alph
 // checkpoint address is persisted in the Sandbox status (or the intent is
 // abandoned) and treat the outcome as best-effort.
 func (o *Orchestrator) DeleteCheckpoint(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpointID string) error {
-	identity, fastlet, err := o.snapshotIdentityOnAssigned(sandbox, checkpointID, sandbox.Namespace, sandbox.Name)
+	return o.DeleteCheckpointWithCancel(ctx, sandbox, checkpointID, false)
+}
+
+// DeleteCheckpointWithCancel discards the node-local checkpoint task record on
+// the producing Fastlet and optionally cancels an in-flight Publishing upload.
+func (o *Orchestrator) DeleteCheckpointWithCancel(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpointID string, cancelPublishing bool) error {
+	identity, fastlet, err := o.checkpointTarget(sandbox, checkpointID)
 	if err != nil {
 		return err
 	}
-	_, err = o.FastletClient.DeleteSnapshot(ctx, fastlet.PodIP, &fastletapi.DeleteSnapshotRequest{Identity: identity})
+	_, err = o.FastletClient.DeleteSnapshot(ctx, fastlet.PodIP, &fastletapi.DeleteSnapshotRequest{
+		Identity:         identity,
+		CancelPublishing: cancelPublishing,
+	})
 	return err
 }
 
@@ -101,4 +161,30 @@ func ResumeCheckpoint(sandbox *apiv1alpha2.Sandbox) *apiv1alpha2.CheckpointStatu
 		}
 	}
 	return sandbox.Status.Runtime.Checkpoint
+}
+
+// CheckResumeAffinity validates that a Publishing checkpoint's producing
+// Fastlet can satisfy hard-affinity placement before ResumeSandbox commits
+// spec.state=Running. It performs no assignment write and leaves no side
+// effects. Published checkpoints (and Sandboxes without a checkpoint) are not
+// hard-pinned and pass immediately.
+func (o *Orchestrator) CheckResumeAffinity(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
+	if sandbox == nil {
+		return nil
+	}
+	// Evaluate against the prospective Running intent so ResumeCheckpoint and
+	// requiredCreateCapability match post-patch scheduling semantics even while
+	// spec.state is still Paused.
+	resuming := sandbox.DeepCopy()
+	resuming.Spec.State = apiv1alpha2.SandboxStateRunning
+	checkpoint := ResumeCheckpoint(resuming)
+	if checkpoint == nil || apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublishing {
+		return nil
+	}
+	_, _, err := o.CandidatesWithAffinity(ctx, resuming, string(resuming.UID), placement.FastletAffinity{
+		Mode:        placement.AffinityRequired,
+		FastletName: checkpoint.FastletName,
+		PodUID:      string(checkpoint.FastletPodUID),
+	})
+	return err
 }

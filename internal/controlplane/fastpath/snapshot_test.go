@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -22,6 +24,7 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
@@ -35,6 +38,7 @@ func newSnapshotServer(t *testing.T) (*Server, *countingUIDClient, *fastpathFast
 	scheme := runtime.NewScheme()
 	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotManifestRefIndex, reconciler.SnapshotManifestRefIndexValues).
 		WithStatusSubresource(&apiv1alpha2.Sandbox{}, &apiv1alpha2.SandboxSnapshot{}).
 		WithObjects(assignedReadySandbox(t, "sandbox-a", "sandbox-uid-a"), assignedReadySandbox(t, "sandbox-b", "sandbox-uid-b"), assignedReadySandbox(t, "sandbox-c", "sandbox-uid-c")).
 		Build()
@@ -46,7 +50,7 @@ func newSnapshotServer(t *testing.T) (*Server, *countingUIDClient, *fastpathFast
 	}
 	fastlet := &fastpathFastlet{}
 	orchestrator := &orchestration.Orchestrator{Client: k8sClient, Registry: registry, FastletClient: fastlet}
-	return &Server{K8sClient: k8sClient, RouteCache: baseClient, Orchestrator: orchestrator}, k8sClient, fastlet
+	return &Server{K8sClient: k8sClient, RouteCache: baseClient, Orchestrator: orchestrator, snapshotPollBackoff: []time.Duration{time.Millisecond, 2 * time.Millisecond}}, k8sClient, fastlet
 }
 
 func assignedReadySandbox(t *testing.T, name, uid string) *apiv1alpha2.Sandbox {
@@ -88,7 +92,7 @@ func TestCreateSandboxSnapshotPersistsTriggersAndProjects(t *testing.T) {
 	response, err := server.CreateSandboxSnapshot(context.Background(), snapshotCreateRequest("snap-a", "app-v2"))
 	require.NoError(t, err)
 	require.Equal(t, "snap-a", response.Snapshot.Identity.GetName())
-	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_CREATING, response.Snapshot.Phase)
+	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_SUCCEEDED, response.Snapshot.Phase)
 	require.Equal(t, "app-v2", response.Snapshot.TemplateName)
 	require.Equal(t, "fastlet-a", response.Snapshot.FastletName)
 	require.NotEmpty(t, response.Snapshot.Identity.GetUid())
@@ -99,7 +103,7 @@ func TestCreateSandboxSnapshotPersistsTriggersAndProjects(t *testing.T) {
 	require.Equal(t, types.UID("sandbox-uid-a"), persisted.Spec.SandboxRef.UID)
 	require.Equal(t, "app-v2", persisted.Spec.TemplateName)
 	require.NotEmpty(t, persisted.Annotations[assignment.AnnotationCreateSpecHash])
-	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseCreating, persisted.Status.Phase)
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, persisted.Status.Phase)
 	require.Equal(t, "fastlet-a", persisted.Status.FastletName)
 	require.NotEmpty(t, persisted.Status.SnapshotID)
 	require.Contains(t, persisted.Finalizers, assignment.SnapshotCleanupFinalizer, "protect artifacts before the direct Fastlet trigger")
@@ -320,14 +324,14 @@ func TestCreateSandboxSnapshotUnobservedCapabilityStaysPendingUntilHeartbeat(t *
 	grantRootfsOnlyCapability(t, server)
 	response, err = server.CreateSandboxSnapshot(t.Context(), request)
 	require.NoError(t, err, "the pending intent must recover once the capability is observed")
-	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_CREATING, response.Snapshot.Phase)
+	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_SUCCEEDED, response.Snapshot.Phase)
 	fastlet.mu.Lock()
 	defer fastlet.mu.Unlock()
 	require.Len(t, fastlet.snapshotSpecs, 1)
 	require.Equal(t, fastletapi.SnapshotModeRootfsOnly, fastlet.snapshotSpecs[0].Mode)
 	var persisted apiv1alpha2.SandboxSnapshot
 	require.NoError(t, k8sClient.Client.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "snap-rootfs"}, &persisted))
-	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseCreating, persisted.Status.Phase)
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, persisted.Status.Phase)
 }
 
 func TestSnapshotSpecHashNormalizesFullMode(t *testing.T) {
@@ -451,10 +455,19 @@ func TestCreateSandboxSnapshotAcceptsReadyBehindLaggingProjection(t *testing.T) 
 
 func TestCreateSandboxSnapshotRejectsNonTerminalPredecessor(t *testing.T) {
 	server, _, _ := newSnapshotServer(t)
-	_, err := server.CreateSandboxSnapshot(context.Background(), snapshotCreateRequest("snap-first", "app-v2"))
-	require.NoError(t, err)
+	// Seed an in-flight Creating predecessor on sandbox-a.
+	inFlight := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-first", Namespace: "default"},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef:   apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			TemplateName: "app-v2",
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhaseCreating},
+	}
+	require.NoError(t, server.K8sClient.Create(context.Background(), inFlight))
+	require.NoError(t, server.K8sClient.Status().Update(context.Background(), inFlight))
 
-	_, err = server.CreateSandboxSnapshot(context.Background(), snapshotCreateRequest("snap-second", "app-v3"))
+	_, err := server.CreateSandboxSnapshot(context.Background(), snapshotCreateRequest("snap-second", "app-v3"))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.Contains(t, err.Error(), "snap-first")
 
@@ -575,7 +588,7 @@ func TestGetAndDeleteSandboxSnapshot(t *testing.T) {
 		Snapshot: &fastpathv2.NamespacedName{Name: "snap-a", Namespace: "default"}, ExpectedUid: created.Snapshot.Identity.GetUid(),
 	})
 	require.NoError(t, err)
-	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_CREATING, fetched.Snapshot.Phase)
+	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_SUCCEEDED, fetched.Snapshot.Phase)
 
 	_, err = server.GetSandboxSnapshot(context.Background(), &fastpathv2.GetSandboxSnapshotRequest{
 		Snapshot: &fastpathv2.NamespacedName{Name: "snap-a", Namespace: "default"}, ExpectedUid: "wrong-uid",
@@ -715,4 +728,327 @@ func TestCreateSandboxSnapshotPersistsRequestTraceForControllerTrigger(t *testin
 	require.NoError(t, err)
 	require.NotContains(t, persistedSnapshot("snap-trace-unsampled").Annotations, assignment.AnnotationTraceParent)
 	require.NotContains(t, persistedSnapshot("snap-trace-unsampled").Annotations, assignment.AnnotationTraceState)
+}
+
+func TestCreateSandboxSnapshotReturnsSynchronouslyAtPublishingLocalConsumable(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	grantRootfsOnlyCapability(t, server)
+
+	digest := strings.Repeat("a", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/template@sha256:" + digest
+	fastlet.mu.Lock()
+	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-local-pub",
+		Mode:            fastletapi.SnapshotModeRootfsOnly,
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		ManifestRef:     manifestRef,
+		ArtifactDigest:  digest,
+		SizeBytes:       2048,
+		LocalConsumable: true,
+		ResourceLimits:  &fastletapi.SandboxResourceVector{CPU: "500m", Memory: "1Gi"},
+	}
+	fastlet.mu.Unlock()
+
+	resp, err := server.CreateSandboxSnapshot(t.Context(), snapshotModeRequest("snap-pub", "", fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY))
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_PUBLISHING, resp.Snapshot.Phase)
+	require.True(t, resp.Snapshot.LocalConsumable)
+	require.Equal(t, manifestRef, resp.Snapshot.ManifestRef)
+	require.Equal(t, digest, resp.Snapshot.ArtifactDigest)
+	require.Equal(t, int64(2048), resp.Snapshot.SizeBytes)
+	require.Zero(t, fastlet.snapshotInspectCalls, "consumable CreateSnapshot response must return immediately without polling")
+
+	var persisted apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-pub"}, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhasePublishing, persisted.Status.Phase)
+	require.True(t, persisted.Status.LocalConsumable)
+	require.Equal(t, manifestRef, persisted.Status.ManifestRef)
+	require.NotNil(t, persisted.Status.Triggered)
+	require.Equal(t, "fastlet-a", persisted.Status.Triggered.FastletName)
+	require.Equal(t, "pod-a", persisted.Status.Triggered.FastletPodUID)
+	require.NotNil(t, persisted.Status.ResourceLimits)
+
+	// Hot map is populated before return: even with an empty RouteCache (simulating
+	// Informer lag on the same replica), resolveSnapshotAffinity hits Required immediately.
+	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Client.Scheme()).Build()
+	affinity := server.resolveSnapshotAffinity(t.Context(), "default", manifestRef)
+	require.Equal(t, placement.AffinityRequired, affinity.Mode)
+	require.Equal(t, "fastlet-a", affinity.FastletName)
+	require.Equal(t, "pod-a", affinity.PodUID)
+
+	// Cross-namespace isolation on the hot map.
+	otherNS := server.resolveSnapshotAffinity(t.Context(), "other", manifestRef)
+	require.Equal(t, placement.AffinityNone, otherNS.Mode)
+
+	// Idempotent replay of a Publishing && LocalConsumable snapshot returns immediately.
+	replay, err := server.CreateSandboxSnapshot(t.Context(), snapshotModeRequest("snap-pub", "", fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY))
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_PUBLISHING, replay.Snapshot.Phase)
+	require.True(t, replay.Snapshot.LocalConsumable)
+	require.Zero(t, fastlet.snapshotInspectCalls)
+}
+
+func TestCreateSandboxSnapshotPollsWhenNotLocallyConsumableUntilSucceeded(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	fastlet.mu.Lock()
+	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-legacy",
+		Phase:      fastletapi.SnapshotPhasePending,
+		Mode:       fastletapi.SnapshotModeFull,
+	}
+	fastlet.snapshotInspectStatuses = []*fastletapi.SnapshotStatus{
+		{SnapshotID: "snap-legacy", Phase: fastletapi.SnapshotPhaseCreating, Mode: fastletapi.SnapshotModeFull},
+		{SnapshotID: "snap-legacy", Phase: fastletapi.SnapshotPhasePublishing, LocalConsumable: false, Mode: fastletapi.SnapshotModeFull},
+		{
+			SnapshotID:     "snap-legacy",
+			Phase:          fastletapi.SnapshotPhaseSucceeded,
+			Mode:           fastletapi.SnapshotModeFull,
+			ManifestRef:    "s3://bucket/publish/snap-legacy/manifest.json",
+			ArtifactDigest: strings.Repeat("c", 64),
+			SizeBytes:      4096,
+		},
+	}
+	fastlet.mu.Unlock()
+
+	resp, err := server.CreateSandboxSnapshot(t.Context(), snapshotCreateRequest("snap-poll", "app-v2"))
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_SUCCEEDED, resp.Snapshot.Phase)
+	require.False(t, resp.Snapshot.LocalConsumable)
+	require.Equal(t, "s3://bucket/publish/snap-legacy/manifest.json", resp.Snapshot.ManifestRef)
+	require.Equal(t, 3, fastlet.snapshotInspectCalls)
+
+	var persisted apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-poll"}, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, persisted.Status.Phase)
+	require.Equal(t, int64(4096), persisted.Status.SizeBytes)
+}
+
+func TestCreateSandboxSnapshotFailedReturnsErrorNotFakeSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reason   string
+		message  string
+		wantCode codes.Code
+	}{
+		{"insufficient-storage", "InsufficientStorage", "staging needs 1Gi, 100Mi free", codes.ResourceExhausted},
+		{"generic-worker-failure", "", "pack failed", codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, k8sClient, fastlet := newSnapshotServer(t)
+			fastlet.mu.Lock()
+			fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+				SnapshotID: "snap-fail",
+				Phase:      fastletapi.SnapshotPhaseFailed,
+				Reason:     tc.reason,
+				Message:    tc.message,
+				Mode:       fastletapi.SnapshotModeFull,
+			}
+			fastlet.mu.Unlock()
+
+			resp, err := server.CreateSandboxSnapshot(t.Context(), snapshotCreateRequest("snap-fail", "app-v2"))
+			require.Nil(t, resp)
+			require.Equal(t, tc.wantCode, status.Code(err))
+			require.ErrorContains(t, err, tc.message)
+
+			var persisted apiv1alpha2.SandboxSnapshot
+			require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-fail"}, &persisted))
+			require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseFailed, persisted.Status.Phase)
+			require.False(t, persisted.Status.LocalConsumable)
+
+			// Replaying the failed request_id must still return the error, not fake success.
+			resp, err = server.CreateSandboxSnapshot(t.Context(), snapshotCreateRequest("snap-fail", "app-v2"))
+			require.Nil(t, resp)
+			require.Equal(t, tc.wantCode, status.Code(err))
+		})
+	}
+}
+
+func TestCreateSandboxSnapshotContextTimeoutPreservesIntentAndReplayConverges(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	digest := strings.Repeat("d", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/template@sha256:" + digest
+
+	fastlet.mu.Lock()
+	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-slow",
+		Phase:      fastletapi.SnapshotPhaseCreating,
+		Mode:       fastletapi.SnapshotModeFull,
+	}
+	fastlet.snapshotInspectStatuses = []*fastletapi.SnapshotStatus{
+		{SnapshotID: "snap-slow", Phase: fastletapi.SnapshotPhaseCreating, Mode: fastletapi.SnapshotModeFull},
+	}
+	fastlet.mu.Unlock()
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+	defer cancel()
+	resp, err := server.CreateSandboxSnapshot(shortCtx, snapshotCreateRequest("snap-timeout", ""))
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	// Intent and initial Creating status remain persisted for Controller and client replay.
+	var persisted apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-timeout"}, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseCreating, persisted.Status.Phase)
+	require.Equal(t, "snap-slow", persisted.Status.SnapshotID)
+	require.NotNil(t, persisted.Status.Triggered)
+
+	// Task finishes local pack and enters Publishing && LocalConsumable; client replays same request_id.
+	fastlet.mu.Lock()
+	fastlet.snapshotInspectStatuses = []*fastletapi.SnapshotStatus{
+		{
+			SnapshotID:      "snap-slow",
+			Phase:           fastletapi.SnapshotPhasePublishing,
+			Mode:            fastletapi.SnapshotModeFull,
+			ManifestRef:     manifestRef,
+			ArtifactDigest:  digest,
+			LocalConsumable: true,
+		},
+	}
+	fastlet.mu.Unlock()
+
+	replay, err := server.CreateSandboxSnapshot(t.Context(), snapshotCreateRequest("snap-timeout", ""))
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SnapshotPhase_SNAPSHOT_PHASE_PUBLISHING, replay.Snapshot.Phase)
+	require.True(t, replay.Snapshot.LocalConsumable)
+	require.Equal(t, manifestRef, replay.Snapshot.ManifestRef)
+	require.Len(t, fastlet.snapshotSpecs, 1, "replay of already-admitted snapshot observes instead of re-triggering")
+}
+
+func TestCreateSandboxSnapshotPollObservesDurableTerminalStatusOnTransientObserveFailure(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	fastlet.mu.Lock()
+	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-lost-node",
+		Phase:      fastletapi.SnapshotPhaseCreating,
+		Mode:       fastletapi.SnapshotModeFull,
+	}
+	fastlet.snapshotInspectErr = errors.New("connection refused")
+	fastlet.mu.Unlock()
+
+	// Simulate the reconciler marking the CR Failed/SnapshotDeadlineExceeded
+	// while FastPath's ObserveSnapshot keeps failing transiently.
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var current apiv1alpha2.SandboxSnapshot
+			if err := k8sClient.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "snap-durable-fail"}, &current); err == nil && current.Status.SnapshotID != "" {
+				now := metav1.Now()
+				current.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
+				current.Status.Message = "snapshot exceeded active deadline"
+				current.Status.CompletedAt = &now
+				apiMeta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type: apiv1alpha2.SandboxSnapshotConditionCompleted, Status: metav1.ConditionFalse,
+					Reason: "SnapshotDeadlineExceeded", Message: current.Status.Message, LastTransitionTime: now,
+				})
+				if err := k8sClient.Status().Update(context.Background(), &current); err == nil {
+					return
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	resp, err := server.CreateSandboxSnapshot(ctx, snapshotCreateRequest("snap-durable-fail", "app-v2"))
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.ErrorContains(t, err, "snapshot exceeded active deadline")
+}
+
+func TestCreateSandboxSnapshotPollEnforcesActiveDeadlineWithoutController(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	now := time.Now()
+	server.now = func() time.Time { return now }
+
+	// Seed an aged admitted snapshot whose pinned fastlet is unreachable and no
+	// reconciler updates the CR.
+	req := snapshotCreateRequest("snap-aged", "app-v2")
+	specHash, err := SnapshotSpecHash(req)
+	require.NoError(t, err)
+	aged := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-aged",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(now.Add(-(reconciler.SnapshotActiveDeadline + time.Minute))),
+			Annotations: map[string]string{
+				assignment.AnnotationRequestID:      req.RequestId,
+				assignment.AnnotationCreateSpecHash: specHash,
+			},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef:   apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			TemplateName: "app-v2",
+			Mode:         apiv1alpha2.SandboxSnapshotModeFull,
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			SnapshotID: "snap-aged-id",
+			Phase:      apiv1alpha2.SandboxSnapshotPhaseCreating,
+			Triggered:  &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), aged))
+	require.NoError(t, k8sClient.Status().Update(t.Context(), aged))
+	fastlet.mu.Lock()
+	fastlet.snapshotInspectErr = errors.New("connection refused")
+	fastlet.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	resp, err := server.CreateSandboxSnapshot(ctx, req)
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	var persisted apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-aged"}, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseFailed, persisted.Status.Phase)
+	cond := apiMeta.FindStatusCondition(persisted.Status.Conditions, apiv1alpha2.SandboxSnapshotConditionCompleted)
+	require.NotNil(t, cond)
+	require.Equal(t, "SnapshotDeadlineExceeded", cond.Reason)
+}
+
+func TestCreateSandboxSnapshotPollObservesDurableFailureOnWedgedCreatingObservation(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	fastlet.mu.Lock()
+	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-wedged",
+		Phase:      fastletapi.SnapshotPhaseCreating,
+		Mode:       fastletapi.SnapshotModeFull,
+	}
+	fastlet.snapshotInspectStatuses = []*fastletapi.SnapshotStatus{
+		{SnapshotID: "snap-wedged", Phase: fastletapi.SnapshotPhaseCreating, Mode: fastletapi.SnapshotModeFull},
+	}
+	fastlet.mu.Unlock()
+
+	// Fastlet keeps reporting unchanged Creating, while the reconciler marks
+	// the durable CR Failed/SnapshotDeadlineExceeded.
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var current apiv1alpha2.SandboxSnapshot
+			if err := k8sClient.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "snap-wedged"}, &current); err == nil && current.Status.SnapshotID != "" {
+				now := metav1.Now()
+				current.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
+				current.Status.Message = "wedged snapshot exceeded deadline"
+				current.Status.CompletedAt = &now
+				apiMeta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type: apiv1alpha2.SandboxSnapshotConditionCompleted, Status: metav1.ConditionFalse,
+					Reason: "SnapshotDeadlineExceeded", Message: current.Status.Message, LastTransitionTime: now,
+				})
+				if err := k8sClient.Status().Update(context.Background(), &current); err == nil {
+					return
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	resp, err := server.CreateSandboxSnapshot(ctx, snapshotCreateRequest("snap-wedged", "app-v2"))
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.ErrorContains(t, err, "wedged snapshot exceeded deadline")
 }

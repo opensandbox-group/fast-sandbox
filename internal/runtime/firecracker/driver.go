@@ -146,6 +146,16 @@ type Driver struct {
 	// Initialize, enabling strict reflink policy for frozen upper captures by
 	// default on qualified nodes. Guarded by mu.
 	reflinkQualified bool
+	// publishingMu guards concurrent OCI pre-publish pin accounting.
+	publishingMu          sync.Mutex
+	publishingTasks       int
+	publishingPinnedBytes int64
+	maxPublishingTasks    int
+	maxPublishingPinBytes int64
+	// ociPushRetryInitial and ociPushRetryMax tune checkpoint upload retries
+	// while locally pinned; zero values select the package defaults.
+	ociPushRetryInitial time.Duration
+	ociPushRetryMax     time.Duration
 }
 
 // defaultImageGCInterval bounds the image cache by usage without coupling GC
@@ -589,6 +599,70 @@ func (d *Driver) RecoverRuntimeResources(ctx context.Context, _ []*SandboxMetada
 		return err
 	}
 	return d.coordinator().RecoverInstances(ctx, records, retireOwner)
+}
+
+// reclaimOrphanedSnapshotStaging removes snapshot staging directories left
+// behind by this Fastlet process before restart (releasing active pack
+// resources first and dropping any .cache-pins hardlinks into oci/blobs and
+// oci/manifest-cache). When podUID is set, only this Pod's private
+// snapshots/<podUID>/ subtree is swept so a replacement Pod never disturbs
+// another Pod's staging (which Janitor owns).
+func (d *Driver) reclaimOrphanedSnapshotStaging(ctx context.Context, stateRoot, podUID string) {
+	stagingRoot := filepath.Join(stateRoot, snapshotStagingDir)
+	if podUID != "" {
+		stagingRoot = filepath.Join(stagingRoot, podUID)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			klog.ErrorS(err, "read snapshot staging root for orphaned staging cleanup failed", "stagingRoot", stagingRoot)
+		}
+		return
+	}
+	protected, err := d.protectedCaptureStaging(ctx)
+	if err != nil {
+		klog.ErrorS(err, "cannot verify capture staging ownership", "stagingRoot", stagingRoot)
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		staging := filepath.Join(stagingRoot, entry.Name())
+		if _, preserve := protected[staging]; preserve {
+			continue
+		}
+		if cleanupErr := d.cleanupSnapshotStaging(ctx, staging); cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "reclaim orphaned snapshot staging failed", "staging", staging)
+		}
+	}
+}
+
+// A capture that recovery put on hold still owns its staging directory.
+func (d *Driver) protectedCaptureStaging(ctx context.Context) (map[string]struct{}, error) {
+	records, err := (instanceStore{driver: d}).List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	protected := make(map[string]struct{})
+	for _, state := range records {
+		if fence := state.CaptureFence; fence != nil {
+			operation := fence.OperationID
+			protected[snapshotStagingPath(d.config.StateRoot, d.podUID, operation, true)] = struct{}{}
+			protected[snapshotStagingPath(d.config.StateRoot, d.podUID, operation, false)] = struct{}{}
+		}
+		journal, err := (captureRecovery{driver: d}).journal(state)
+		if errors.Is(err, errNoCaptureJournal) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if journal.record.Phase != captureRecovered && journal.record.Phase != captureAborted {
+			protected[filepath.Clean(journal.record.Staging)] = struct{}{}
+		}
+	}
+	return protected, nil
 }
 
 const interruptedStartExitTimeout = 2 * time.Second

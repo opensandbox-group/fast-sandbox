@@ -216,6 +216,55 @@ func TestProjectSnapshotStatusFailsClosedOnModeDrift(t *testing.T) {
 	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, succeeded.Phase)
 }
 
+func TestProjectSnapshotStatusProjectsPublishingLocalConsumableAndLimits(t *testing.T) {
+	status := &apiv1alpha2.SandboxSnapshotStatus{}
+	ProjectSnapshotStatus(status, apiv1alpha2.SandboxSnapshotModeRootfsOnly, &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-1",
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		Mode:            fastletapi.SnapshotModeRootfsOnly,
+		ManifestRef:     "oci://r.example/ns/snap@sha256:abc",
+		ArtifactDigest:  "abc",
+		SizeBytes:       128,
+		LocalConsumable: true,
+		ResourceLimits:  &fastletapi.SandboxResourceVector{CPU: "500m", Memory: "384Mi"},
+	})
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhasePublishing, status.Phase)
+	require.True(t, status.LocalConsumable)
+	require.Equal(t, "oci://r.example/ns/snap@sha256:abc", status.ManifestRef)
+	require.Equal(t, "abc", status.ArtifactDigest)
+	require.Equal(t, int64(128), status.SizeBytes)
+	require.Equal(t, &apiv1alpha2.SnapshotResourceLimits{CPU: "500m", Memory: "384Mi"}, status.ResourceLimits)
+
+	// Failed clears LocalConsumable even if the observation had it set.
+	ProjectSnapshotStatus(status, apiv1alpha2.SandboxSnapshotModeRootfsOnly, &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-1",
+		Phase:           fastletapi.SnapshotPhaseFailed,
+		Mode:            fastletapi.SnapshotModeRootfsOnly,
+		LocalConsumable: true,
+		Message:         "upload failed",
+	})
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseFailed, status.Phase)
+	require.False(t, status.LocalConsumable)
+}
+
+func TestProjectSnapshotStatusDetectsModeDriftDuringPublishing(t *testing.T) {
+	status := &apiv1alpha2.SandboxSnapshotStatus{}
+	ProjectSnapshotStatus(status, apiv1alpha2.SandboxSnapshotModeRootfsOnly, &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-1",
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		Mode:            fastletapi.SnapshotModeFull,
+		ManifestRef:     "oci://r.example/ns/snap@sha256:abc",
+		ArtifactDigest:  "abc",
+		SizeBytes:       64,
+		LocalConsumable: true,
+	})
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseFailed, status.Phase)
+	require.False(t, status.LocalConsumable, "mode-drifted snapshot must never be exposed as locally consumable")
+	require.NotNil(t, status.CompletedAt)
+	require.Equal(t, "oci://r.example/ns/snap@sha256:abc", status.ManifestRef)
+	require.Equal(t, "SnapshotModeDrift", status.Conditions[len(status.Conditions)-1].Reason)
+}
+
 func TestNativeRootfsRequiresDistinctCapability(t *testing.T) {
 	for _, native := range []bool{false, true} {
 		caps := []string{fastletapi.CapabilityRootfsOnlySnapshots}

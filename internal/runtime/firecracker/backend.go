@@ -82,6 +82,7 @@ func (d *Driver) backend(coordinator *Coordinator) runtimecontract.Backend {
 				RootfsOnlySnapshots:       os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled || nativeCapture,
 				NativeRootfsOnlySnapshots: nativeCapture,
 				RootfsBootCreate:          rootfsBoot,
+				PublishingLocalConsume:    d.SupportsPublishingLocalConsume(),
 			},
 			Snapshots: d.snapshots(coordinator), Cache: d, ImageDelivery: d, CheckpointDelivery: d,
 			ResourceAdmission: coordinator, LiveRecovery: coordinator,
@@ -205,8 +206,10 @@ func (a captureRecovery) DiscardRecoveredStaging(ctx context.Context, state *San
 	(captureRecovery{driver: a.driver}).discardRecoveredStaging(ctx, state)
 }
 
-func (a *bootArtifacts) reclaimStaging() {
-	reclaimOrphanedSnapshotCacheStaging(a.driver.config.StateRoot)
+func (a *bootArtifacts) reclaimStaging(ctx context.Context) {
+	d := a.driver
+	reclaimOrphanedSnapshotCacheStaging(d.config.StateRoot)
+	d.reclaimOrphanedSnapshotStaging(ctx, d.config.StateRoot, d.podUID)
 }
 
 func (a engineAdapter) Cleanup(ctx context.Context, state *SandboxState) error {

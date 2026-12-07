@@ -28,12 +28,49 @@ import (
 )
 
 type controllerRegistry struct {
-	candidates []placement.FastletInfo
-	fastlets   map[placement.FastletID]placement.FastletInfo
+	candidates  []placement.FastletInfo
+	fastlets    map[placement.FastletID]placement.FastletInfo
+	requiredErr error
 }
 
-func (r *controllerRegistry) TopK(placement.CandidateRequest, int) []placement.FastletInfo {
-	return append([]placement.FastletInfo(nil), r.candidates...)
+func (r *controllerRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
+	candidates, err := r.SelectCandidates(request, k)
+	if err != nil {
+		return nil
+	}
+	return candidates
+}
+
+func (r *controllerRegistry) SelectCandidates(request placement.CandidateRequest, _ int) ([]placement.FastletInfo, error) {
+	if request.Affinity.Mode == placement.AffinityRequired {
+		if r.requiredErr != nil {
+			return nil, r.requiredErr
+		}
+		for _, candidate := range r.candidates {
+			if candidate.PodName == request.Affinity.FastletName && candidate.PodUID == request.Affinity.PodUID {
+				return []placement.FastletInfo{candidate}, nil
+			}
+		}
+		return nil, &placement.AffinityRejectionError{
+			Reason:      placement.AffinityFastletGone,
+			FastletName: request.Affinity.FastletName,
+			PodUID:      request.Affinity.PodUID,
+		}
+	}
+	selected := append([]placement.FastletInfo(nil), r.candidates...)
+	if request.Affinity.Mode == placement.AffinityPreferred && request.Affinity.FastletName != "" {
+		for index, candidate := range selected {
+			if candidate.PodName == request.Affinity.FastletName &&
+				(request.Affinity.PodUID == "" || candidate.PodUID == request.Affinity.PodUID) {
+				if index > 0 {
+					copy(selected[1:index+1], selected[:index])
+					selected[0] = candidate
+				}
+				break
+			}
+		}
+	}
+	return selected, nil
 }
 
 func (r *controllerRegistry) GetFastletByID(id placement.FastletID) (placement.FastletInfo, bool) {
@@ -54,10 +91,13 @@ type controllerFastlet struct {
 	deleteCall            int
 	lastCreateRequest     *fastletapi.CreateSandboxRequest
 	snapshotCreateErr     error
+	snapshotCreateStatus  *fastletapi.SnapshotStatus
 	snapshotInspectErr    error
 	snapshotInspectPhase  fastletapi.SnapshotPhase
 	snapshotInspectStatus *fastletapi.SnapshotStatus
 	snapshotDeleteCall    int
+	snapshotDeleteErr     error
+	lastSnapshotDelete    *fastletapi.DeleteSnapshotRequest
 	lastSnapshotInspect   *fastletapi.SnapshotIdentity
 	snapshotCreateTrace   oteltrace.SpanContext
 }
@@ -132,11 +172,19 @@ func (f *controllerFastlet) CreateSnapshot(ctx context.Context, _ string, reques
 		return &fastletapi.CreateSnapshotResponse{}, f.snapshotCreateErr
 	}
 	f.runtimes[request.Identity.Sandbox.SandboxUID] = "running"
+	status := &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-" + request.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating,
+	}
+	if f.snapshotCreateStatus != nil {
+		copied := *f.snapshotCreateStatus
+		if copied.SnapshotID == "" {
+			copied.SnapshotID = status.SnapshotID
+		}
+		status = &copied
+	}
 	return &fastletapi.CreateSnapshotResponse{
 		Disposition: fastletapi.CreateDispositionCreated,
-		Snapshot: &fastletapi.SnapshotStatus{
-			SnapshotID: "snap-" + request.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating,
-		},
+		Snapshot:    status,
 	}, nil
 }
 
@@ -161,10 +209,17 @@ func (f *controllerFastlet) InspectSnapshot(_ context.Context, _ string, request
 	}}, nil
 }
 
-func (f *controllerFastlet) DeleteSnapshot(_ context.Context, _ string, _ *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
+func (f *controllerFastlet) DeleteSnapshot(_ context.Context, _ string, request *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.snapshotDeleteCall++
+	if request != nil {
+		copied := *request
+		f.lastSnapshotDelete = &copied
+	}
+	if f.snapshotDeleteErr != nil {
+		return nil, f.snapshotDeleteErr
+	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
 }
 
@@ -824,6 +879,116 @@ func TestResumePrefersCheckpointFastlet(t *testing.T) {
 	require.Equal(t, "fastlet-b", current.Status.Placement.FastletName,
 		"resume must prefer the Fastlet that captured the checkpoint")
 	require.Equal(t, types.UID("pod-b"), current.Status.Placement.FastletPodUID)
+}
+
+func TestResumePublishingCheckpointRequiredAffinitySurfacesRejectionAndSucceeds(t *testing.T) {
+	reconciler, registry, fastlet, sandbox := newControllerHarness(t)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.State = apiv1alpha2.SandboxStateRunning
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	// Empty FastletName on a Publishing checkpoint fails closed consistently.
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Status = apiv1alpha2.SandboxStatus{
+		Runtime: apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePublishing, Generation: 1, PauseAttempt: 1,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID: "ckpt-pub", ManifestRef: "oci://r.example/ns/ckpt@sha256:abc", ArtifactDigest: "abc",
+				PublishState: apiv1alpha2.CheckpointPublishStatePublishing,
+			},
+		},
+		DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlaneUnavailable, RouteGeneration: 1},
+	}
+	require.NoError(t, reconciler.Status().Update(context.Background(), current))
+	affinity, isResume := resumePlacementAffinity(current)
+	require.True(t, isResume)
+	require.Equal(t, placement.AffinityRequired, affinity.Mode)
+
+	// Alive Pod missing from placement registry (e.g. awaiting first heartbeat)
+	// surfaces retryable AffinityFastletGone without marking CheckpointPublishLost.
+	require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
+	}))
+	current.Status.Runtime.Checkpoint.FastletName = "fastlet-b"
+	current.Status.Runtime.Checkpoint.FastletPodUID = "pod-b"
+	require.NoError(t, reconciler.Status().Update(context.Background(), current))
+	res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, PauseRetryInterval, res.RequeueAfter)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeResuming, current.Status.Runtime.State)
+	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, string(placement.AffinityFastletGone)))
+	require.Empty(t, current.Status.Placement.FastletName, "must never drift to fastlet-a")
+
+	// Once fastlet-b appears, resume binds strictly to fastlet-b with LocalOnly=true.
+	second := placement.FastletInfo{
+		ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
+		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
+		ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1", InfraReady: true,
+	}
+	registry.candidates = append(registry.candidates, second)
+	registry.fastlets[second.ID] = second
+
+	reconcileTwice(t, reconciler, sandbox.Name)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+	require.Equal(t, "fastlet-b", current.Status.Placement.FastletName)
+	require.Equal(t, types.UID("pod-b"), current.Status.Placement.FastletPodUID)
+	fastlet.mu.Lock()
+	require.NotNil(t, fastlet.lastCreateRequest)
+	require.True(t, fastlet.lastCreateRequest.Sandbox.LocalOnly)
+	fastlet.mu.Unlock()
+}
+
+func TestReconcileRecoversFromMismatchedRequiredAffinityAssignment(t *testing.T) {
+	reconciler, registry, fastlet, sandbox := newControllerHarness(t)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+	pinned := placement.FastletInfo{
+		ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
+		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
+		ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1", InfraReady: true,
+	}
+	registry.candidates = append(registry.candidates, pinned)
+	registry.fastlets[pinned.ID] = pinned
+
+	// Seed a Sandbox whose durable assignment points to fastlet-a while
+	// AnnotationPlacementAffinity pins fastlet-b (with no runtime on fastlet-a).
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(current, assignment.PlacementAffinity{
+		Mode:          assignment.PlacementAffinityModeRequired,
+		FastletName:   "fastlet-b",
+		FastletPodUID: "pod-b",
+	}))
+	wrongEnvelope, err := orchestration.AssignmentForCandidate(registry.candidates[0], 1, 1, 1, "runtime-wrong")
+	require.NoError(t, err)
+	require.NoError(t, assignment.SetAssignmentAnnotation(current, wrongEnvelope))
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	// First reconcile detects the mismatch, CASes back to fastlet-b, and requeues immediately.
+	res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.True(t, res.Requeue)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	envelope, err := assignment.AssignmentFromAnnotation(current)
+	require.NoError(t, err)
+	require.Equal(t, "fastlet-b", envelope.FastletName)
+
+	// Next reconcile projects fastlet-b and brings the runtime Ready with LocalOnly=true.
+	_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+	require.Equal(t, "fastlet-b", current.Status.Placement.FastletName)
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.ensureCall)
+	require.True(t, fastlet.lastCreateRequest.Sandbox.LocalOnly)
+	fastlet.mu.Unlock()
 }
 
 func TestActiveFastPathCreateProjectsStatusAndDefersRuntimeUntilRelease(t *testing.T) {

@@ -56,7 +56,7 @@ type DirectVM[Record OwnedInstance, BootInputs any] struct {
 	Infra           *infra.Manager
 	Cgroups         *podcgroup.RuntimeManager
 	PrepareInfra    func(context.Context, *fastletapi.RuntimeSandboxConfig) (infra.PreparedInstance, error)
-	AfterInventory  func()
+	AfterInventory  func(context.Context)
 	TracePrefix     string
 	PodUID          string
 	Namespace       string
@@ -182,7 +182,7 @@ func (d *DirectVM[Record, BootInputs]) RecoverInstances(ctx context.Context, rec
 		}
 	}
 	if d.AfterInventory != nil {
-		d.AfterInventory()
+		d.AfterInventory(ctx)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package placement
 
 import (
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"sort"
 	"sync"
@@ -133,6 +134,46 @@ type FastletRegistry interface {
 	GetFastletByID(id FastletID) (FastletInfo, bool)
 }
 
+type AffinityMode string
+
+const (
+	AffinityNone      AffinityMode = ""
+	AffinityPreferred AffinityMode = "Preferred"
+	AffinityRequired  AffinityMode = "Required"
+)
+
+type FastletAffinity struct {
+	Mode        AffinityMode
+	FastletName string
+	PodUID      string
+}
+
+type AffinityRejectionReason string
+
+const (
+	AffinityFastletGone         AffinityRejectionReason = "AffinityFastletGone"
+	AffinityFastletNotReady     AffinityRejectionReason = "AffinityFastletNotReady"
+	AffinityFastletIncompatible AffinityRejectionReason = "AffinityFastletIncompatible"
+	AffinityFastletFull         AffinityRejectionReason = "AffinityFastletFull"
+)
+
+type AffinityRejectionError struct {
+	Reason      AffinityRejectionReason
+	FastletName string
+	PodUID      string
+	Message     string
+}
+
+func (e *AffinityRejectionError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("required affinity Fastlet %s rejected (%s)", e.FastletName, e.Reason)
+}
+
 type CandidateRequest struct {
 	RequiredCapability  string
 	Namespace           string
@@ -150,6 +191,7 @@ type CandidateRequest struct {
 	Now                 time.Time
 	// ExcludedFastlets is request-local; selection never reserves capacity.
 	ExcludedFastlets map[FastletID]struct{}
+	Affinity         FastletAffinity
 }
 
 type LocalFeedback struct {
@@ -172,6 +214,7 @@ type fastletSlot struct {
 type rankedFastlet struct {
 	slot        *fastletSlot
 	id          FastletID
+	affinityHit bool
 	imageHit    bool
 	loadBucket  int
 	serverOrder uint64
@@ -481,10 +524,162 @@ func resourceRejectionCleared(info FastletInfo) bool {
 }
 
 func (r *InMemoryRegistry) TopK(request CandidateRequest, k int) []FastletInfo {
+	selected, err := r.SelectCandidates(request, k)
+	if err != nil {
+		return nil
+	}
+	return selected
+}
+
+func (r *InMemoryRegistry) SelectCandidates(request CandidateRequest, k int) ([]FastletInfo, error) {
 	if request.Now.IsZero() {
 		request.Now = r.clock()
 	}
 	staleAfter := time.Duration(r.staleAfter.Load())
+	switch request.Affinity.Mode {
+	case AffinityRequired:
+		return r.selectRequired(request, staleAfter)
+	case AffinityNone, AffinityPreferred:
+		return r.selectRanked(request, k, staleAfter), nil
+	default:
+		return nil, &AffinityRejectionError{
+			Reason:      AffinityFastletIncompatible,
+			FastletName: request.Affinity.FastletName,
+			PodUID:      request.Affinity.PodUID,
+			Message:     fmt.Sprintf("unsupported placement affinity mode %q", request.Affinity.Mode),
+		}
+	}
+}
+
+func (r *InMemoryRegistry) selectRequired(request CandidateRequest, staleAfter time.Duration) ([]FastletInfo, error) {
+	reject := func(reason AffinityRejectionReason, message string) ([]FastletInfo, error) {
+		RecordPlacementAffinity(AffinityRequired, string(reason))
+		return nil, &AffinityRejectionError{
+			Reason:      reason,
+			FastletName: request.Affinity.FastletName,
+			PodUID:      request.Affinity.PodUID,
+			Message:     message,
+		}
+	}
+	if request.Affinity.FastletName == "" || request.Affinity.PodUID == "" {
+		return reject(AffinityFastletGone, "required affinity must specify both fastletName and podUID")
+	}
+	id := NewFastletID(request.Namespace, request.Affinity.FastletName)
+	r.mu.RLock()
+	slot := r.fastlets[id]
+	r.mu.RUnlock()
+	if slot == nil {
+		return reject(AffinityFastletGone, fmt.Sprintf("required Fastlet %s is not present in the placement registry", request.Affinity.FastletName))
+	}
+
+	slot.mu.RLock()
+	if reason, message := requiredAffinityRejection(slot.info, request, staleAfter); reason != "" {
+		slot.mu.RUnlock()
+		return reject(reason, message)
+	}
+	selected := cloneInfo(slot.info)
+	slot.mu.RUnlock()
+
+	if request.ResourceMode == apiv1alpha2.SandboxResourceModeResourceAware && selected.NodeName != "" {
+		if r.hasFreshHostMemoryPressureOnNode(selected.NodeName, request.Now, staleAfter) {
+			return reject(AffinityFastletFull, fmt.Sprintf("required Fastlet %s host node %s is blocked by memory pressure", selected.PodName, selected.NodeName))
+		}
+	}
+
+	RecordPlacementAffinity(AffinityRequired, "hit")
+	return []FastletInfo{selected}, nil
+}
+
+func requiredAffinityRejection(info FastletInfo, request CandidateRequest, staleAfter time.Duration) (AffinityRejectionReason, string) {
+	if info.Namespace != request.Namespace || info.PodName != request.Affinity.FastletName || info.PodUID != request.Affinity.PodUID {
+		return AffinityFastletGone, fmt.Sprintf("required Fastlet %s PodUID mismatch (want %s, got %s)", request.Affinity.FastletName, request.Affinity.PodUID, info.PodUID)
+	}
+	if info.PoolName != request.PoolName || (request.PoolUID != "" && info.PoolUID != request.PoolUID) {
+		return AffinityFastletIncompatible, fmt.Sprintf("required Fastlet %s belongs to pool %s, not %s", info.PodName, info.PoolName, request.PoolName)
+	}
+	// Check readiness and heartbeat freshness before heartbeat-derived
+	// capabilities so a restarted control plane stays retryable until the first
+	// heartbeat arrives.
+	if info.AwaitingSurgeAdmission || !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.DrainRequested {
+		return AffinityFastletNotReady, fmt.Sprintf("required Fastlet %s is not ready or is draining", info.PodName)
+	}
+	if info.LastHeartbeat.IsZero() || request.Now.Sub(info.LastHeartbeat) > staleAfter {
+		return AffinityFastletNotReady, fmt.Sprintf("required Fastlet %s heartbeat is missing or stale", info.PodName)
+	}
+	if reason, msg := requiredAffinityCompatibilityRejection(info, request); reason != "" {
+		return reason, msg
+	}
+	return requiredAffinityCapacityRejection(info, request, staleAfter)
+}
+
+func requiredAffinityCompatibilityRejection(info FastletInfo, request CandidateRequest) (AffinityRejectionReason, string) {
+	if request.RequiredCapability != "" && !info.SupportsCapability(request.RequiredCapability) {
+		return AffinityFastletIncompatible, fmt.Sprintf("required Fastlet %s does not advertise capability %q", info.PodName, request.RequiredCapability)
+	}
+	if request.RuntimeName != "" && info.RuntimeName != request.RuntimeName {
+		return AffinityFastletIncompatible, fmt.Sprintf("required Fastlet %s runtime %q does not match %q", info.PodName, info.RuntimeName, request.RuntimeName)
+	}
+	if request.RuntimeProfileHash != "" && info.RuntimeProfileHash != request.RuntimeProfileHash {
+		return AffinityFastletIncompatible, fmt.Sprintf("required Fastlet %s runtime profile hash mismatch", info.PodName)
+	}
+	if request.ResourceProfileHash != "" && info.ResourceProfileHash != request.ResourceProfileHash {
+		return AffinityFastletIncompatible, fmt.Sprintf("required Fastlet %s resource profile hash mismatch", info.PodName)
+	}
+	if request.InfraRevision != "" && info.InfraRevision != request.InfraRevision {
+		return AffinityFastletIncompatible, fmt.Sprintf("required Fastlet %s infra revision mismatch", info.PodName)
+	}
+	if request.FastletRevision != "" && info.FastletRevision != request.FastletRevision {
+		return AffinityFastletIncompatible, fmt.Sprintf("required Fastlet %s revision mismatch", info.PodName)
+	}
+	return "", ""
+}
+
+func requiredAffinityCapacityRejection(info FastletInfo, request CandidateRequest, staleAfter time.Duration) (AffinityRejectionReason, string) {
+	if _, excluded := request.ExcludedFastlets[info.ID]; excluded {
+		return AffinityFastletFull, fmt.Sprintf("required Fastlet %s is excluded after a prior rejection", info.PodName)
+	}
+	if request.Now.Before(info.RejectedUntil) {
+		return AffinityFastletFull, fmt.Sprintf("required Fastlet %s is in rejection cooldown", info.PodName)
+	}
+	if info.Capacity() <= 0 || info.SchedulingUsed() >= info.Capacity() {
+		return AffinityFastletFull, fmt.Sprintf("required Fastlet %s has no free sandbox slots", info.PodName)
+	}
+	if request.ResourceMode != apiv1alpha2.SandboxResourceModeResourceAware {
+		return "", ""
+	}
+	status := info.Admission.Resources
+	if status == nil || status.Version != "v2" || info.ResourceReceivedAt.IsZero() ||
+		request.Now.Sub(info.ResourceReceivedAt) > staleAfter || status.State == fastletapi.AdmissionStateUnknown {
+		return AffinityFastletNotReady, fmt.Sprintf("required Fastlet %s resource admission telemetry is unavailable or stale", info.PodName)
+	}
+	if status.State != fastletapi.AdmissionStateOpen {
+		return AffinityFastletFull, fmt.Sprintf("required Fastlet %s resource admission is blocked (%s)", info.PodName, status.Reason)
+	}
+	if !ResourceSchedulability(info, request.Now, staleAfter).Fits(request.Demand) {
+		return AffinityFastletFull, fmt.Sprintf("required Fastlet %s has insufficient CPU or memory capacity", info.PodName)
+	}
+	return "", ""
+}
+
+func (r *InMemoryRegistry) hasFreshHostMemoryPressureOnNode(nodeName string, now time.Time, staleAfter time.Duration) bool {
+	r.mu.RLock()
+	slots := make([]*fastletSlot, 0, len(r.fastlets))
+	for _, slot := range r.fastlets {
+		slots = append(slots, slot)
+	}
+	r.mu.RUnlock()
+	for _, slot := range slots {
+		slot.mu.RLock()
+		blocked := slot.info.NodeName == nodeName && HasFreshHostMemoryPressure(slot.info, now, staleAfter)
+		slot.mu.RUnlock()
+		if blocked {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAfter time.Duration) []FastletInfo {
 	r.mu.RLock()
 	slots := make([]*fastletSlot, 0, len(r.fastlets))
 	for _, slot := range r.fastlets {
@@ -494,6 +689,7 @@ func (r *InMemoryRegistry) TopK(request CandidateRequest, k int) []FastletInfo {
 
 	heartbeats := heartbeatAgeSummary{}
 	blockedNodes := resourceBlockedNodes(slots, request.Now, staleAfter)
+	wantPreferred := request.Affinity.Mode == AffinityPreferred && request.Affinity.FastletName != ""
 	ranked := make([]rankedFastlet, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()
@@ -508,9 +704,13 @@ func (r *InMemoryRegistry) TopK(request CandidateRequest, k int) []FastletInfo {
 		if r.serverSeed != "" {
 			serverOrder = stableOrder(r.serverSeed, info.ID)
 		}
+		affinityHit := wantPreferred &&
+			info.PodName == request.Affinity.FastletName &&
+			(request.Affinity.PodUID == "" || info.PodUID == request.Affinity.PodUID)
 		ranked = append(ranked, rankedFastlet{
 			slot:        slot,
 			id:          info.ID,
+			affinityHit: affinityHit,
 			imageHit:    imageHit(info, request.Image),
 			loadBucket:  int(load * 10),
 			serverOrder: serverOrder,
@@ -521,6 +721,9 @@ func (r *InMemoryRegistry) TopK(request CandidateRequest, k int) []FastletInfo {
 	recordHeartbeatAgeSummary(heartbeats)
 	sort.Slice(ranked, func(i, j int) bool {
 		left, right := ranked[i], ranked[j]
+		if left.affinityHit != right.affinityHit {
+			return left.affinityHit
+		}
 		if left.imageHit != right.imageHit {
 			return left.imageHit
 		}
@@ -537,6 +740,13 @@ func (r *InMemoryRegistry) TopK(request CandidateRequest, k int) []FastletInfo {
 	})
 	eligibleCount := len(ranked)
 	selectedImageHit := eligibleCount > 0 && ranked[0].imageHit
+	if wantPreferred {
+		if eligibleCount > 0 && ranked[0].affinityHit {
+			RecordPlacementAffinity(AffinityPreferred, "hit")
+		} else {
+			RecordPlacementAffinity(AffinityPreferred, "miss")
+		}
+	}
 	if k > 0 && len(ranked) > k {
 		ranked = ranked[:k]
 	}

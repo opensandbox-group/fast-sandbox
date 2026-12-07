@@ -42,6 +42,7 @@ func ProjectSnapshotStatus(status *apiv1alpha2.SandboxSnapshotStatus, requestedM
 	status.ManifestRef = observed.ManifestRef
 	status.ArtifactDigest = observed.ArtifactDigest
 	status.SizeBytes = observed.SizeBytes
+	status.LocalConsumable = observed.LocalConsumable
 	status.ResourceLimits = nil
 	if !observed.StartedAt.IsZero() {
 		started := metav1.NewTime(observed.StartedAt)
@@ -53,16 +54,20 @@ func ProjectSnapshotStatus(status *apiv1alpha2.SandboxSnapshotStatus, requestedM
 	} else if fastletapi.SnapshotPhaseTerminal(observed.Phase) && status.CompletedAt == nil {
 		status.CompletedAt = &now
 	}
-	if observed.Phase == fastletapi.SnapshotPhaseSucceeded && produced != requested {
-		// Mode drift fence: a success whose produced artifact class does
-		// not match the requested mode is never reported as success. This
-		// is the projection-side counterpart of the dispatch capability
-		// gate: an old Fastlet that ignored the mode field would report a
-		// Full artifact (no mode echo) from a RootfsOnly request. The
-		// artifact facts copied above stay on the status so the deletion
-		// path keeps remote cleanup ownership.
+	if (observed.Phase == fastletapi.SnapshotPhaseSucceeded || observed.Phase == fastletapi.SnapshotPhasePublishing) && produced != requested {
+		// Mode drift fence: an artifact class that does not match the
+		// requested mode is never exposed as Publishing or Succeeded. This is
+		// the projection-side counterpart of the dispatch capability gate: an
+		// old Fastlet that ignored the mode field would report a Full artifact
+		// (no mode echo) from a RootfsOnly request. The artifact facts copied
+		// above stay on the status so the deletion path keeps remote cleanup
+		// ownership.
+		status.LocalConsumable = false
 		status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
 		status.Message = fmt.Sprintf("snapshot produced %s artifacts for a %s request", produced, requested)
+		if status.CompletedAt == nil {
+			status.CompletedAt = &now
+		}
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 			Type: apiv1alpha2.SandboxSnapshotConditionCompleted, Status: metav1.ConditionFalse,
 			Reason: "SnapshotModeDrift", Message: status.Message, LastTransitionTime: now,
@@ -72,6 +77,10 @@ func ProjectSnapshotStatus(status *apiv1alpha2.SandboxSnapshotStatus, requestedM
 	status.Phase = apiv1alpha2.SandboxSnapshotPhase(observed.Phase)
 	status.Message = observed.Message
 	switch observed.Phase {
+	case fastletapi.SnapshotPhasePublishing:
+		if observed.ResourceLimits != nil && observed.ArtifactDigest != "" && produced == fastletapi.SnapshotModeRootfsOnly {
+			status.ResourceLimits = &apiv1alpha2.SnapshotResourceLimits{CPU: observed.ResourceLimits.CPU, Memory: observed.ResourceLimits.Memory}
+		}
 	case fastletapi.SnapshotPhaseSucceeded:
 		if observed.ResourceLimits != nil && observed.ArtifactDigest != "" && produced == fastletapi.SnapshotModeRootfsOnly {
 			status.ResourceLimits = &apiv1alpha2.SnapshotResourceLimits{CPU: observed.ResourceLimits.CPU, Memory: observed.ResourceLimits.Memory}
@@ -82,6 +91,7 @@ func ProjectSnapshotStatus(status *apiv1alpha2.SandboxSnapshotStatus, requestedM
 			LastTransitionTime: now,
 		})
 	case fastletapi.SnapshotPhaseFailed:
+		status.LocalConsumable = false
 		reason := "SnapshotFailed"
 		if observed.Reason != "" {
 			// Stable classification from the fastlet (e.g. InsufficientStorage):

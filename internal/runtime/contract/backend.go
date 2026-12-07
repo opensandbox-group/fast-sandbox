@@ -71,6 +71,7 @@ type NodeCapabilities struct {
 	RootfsOnlySnapshots       bool
 	NativeRootfsOnlySnapshots bool
 	RootfsBootCreate          bool
+	PublishingLocalConsume    bool
 }
 
 type Capabilities struct {

@@ -16,6 +16,7 @@ import (
 	pb "fast-sandbox/api/proto/v2"
 	api "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/ocitemplate"
 )
 
@@ -58,12 +59,12 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 		}
 		limits := prior.Spec.Resources.Limits
 		req.Resources = &pb.SandboxResourceRequirements{Limits: &pb.ComputeResourceProfile{Cpu: limits.CPU.String(), Memory: limits.Memory.String()}}
-		return s.createSandbox(ctx, req, pinned, intentHash, prior.UID)
+		return s.createSandbox(ctx, req, pinned, intentHash, prior.UID, placement.FastletAffinity{})
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
-	sum, defaults, err := s.resolveRootfsSource(ctx, req, in)
+	sum, defaults, affinity, err := s.resolveRootfsSource(ctx, req, in)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +91,7 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 	limits.Limits.Cpu = resources.Limits.CPU.String()
 	limits.Limits.Memory = resources.Limits.Memory.String()
 	req.Resources = limits
-	return s.createSandbox(ctx, req, sum, intentHash, "")
+	return s.createSandbox(ctx, req, sum, intentHash, "", affinity)
 }
 
 // Preserve omission in the intent hash. CanonicalizeBytes serializes the
@@ -108,29 +109,24 @@ func canonicalOverrideQuantity(value string, format resource.Format) (string, er
 	return string(number) + string(suffix), nil
 }
 
-func (s *Server) resolveRootfsSource(ctx context.Context, req *pb.CreateSandboxRequest, in *pb.CreateRootfsSandboxRequest) (string, *pb.ComputeResourceProfile, error) {
+func (s *Server) resolveRootfsSource(ctx context.Context, req *pb.CreateSandboxRequest, in *pb.CreateRootfsSandboxRequest) (string, *pb.ComputeResourceProfile, placement.FastletAffinity, error) {
 	var ref, sum, native string
+	var affinity placement.FastletAffinity
 	defaults := in.GetSourceLimits()
+	var err error
 	switch {
 	case in.GetSnapshotName() != "":
-		var snap api.SandboxSnapshot
-		if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: in.GetSnapshotName()}, &snap); err != nil {
-			return "", nil, grpcKubernetesError(err)
-		}
-		if snap.Status.Phase != api.SandboxSnapshotPhaseSucceeded || snap.Status.Mode != api.SandboxSnapshotModeRootfsOnly || !snap.DeletionTimestamp.IsZero() {
-			return "", nil, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly snapshot")
-		}
-		ref, sum, native = snap.Status.ManifestRef, snap.Status.ArtifactDigest, snap.Spec.TemplateName
-		if recorded := snap.Status.ResourceLimits; recorded != nil {
-			defaults = &pb.ComputeResourceProfile{Cpu: recorded.CPU, Memory: recorded.Memory}
+		ref, sum, native, defaults, affinity, err = s.resolveRootfsSnapshotSource(ctx, req.Namespace, in.GetSnapshotName(), defaults)
+		if err != nil {
+			return "", nil, placement.FastletAffinity{}, err
 		}
 	case in.GetTemplateName() != "":
 		var tmpl api.SandboxTemplate
 		if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: in.GetTemplateName()}, &tmpl); err != nil {
-			return "", nil, grpcKubernetesError(err)
+			return "", nil, placement.FastletAffinity{}, grpcKubernetesError(err)
 		}
 		if tmpl.Status.Phase != api.SandboxTemplatePhaseSucceeded || tmpl.Status.Mode != api.SandboxSnapshotModeRootfsOnly || !tmpl.DeletionTimestamp.IsZero() {
-			return "", nil, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly template")
+			return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly template")
 		}
 		ref, sum, native = tmpl.Status.ManifestRef, tmpl.Status.ArtifactDigest, tmpl.Spec.Image
 		if tmpl.Spec.IndexKey != "" {
@@ -138,18 +134,65 @@ func (s *Server) resolveRootfsSource(ctx context.Context, req *pb.CreateSandboxR
 		}
 		defaults = &pb.ComputeResourceProfile{Cpu: tmpl.Spec.Machine.VCPU, Memory: tmpl.Spec.Machine.Memory}
 	default:
-		return "", nil, status.Error(codes.InvalidArgument, "snapshot_name or template_name required")
+		return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "snapshot_name or template_name required")
 	}
 	decoded, err := hex.DecodeString(sum)
 	if err != nil || len(decoded) != 32 {
-		return "", nil, status.Error(codes.FailedPrecondition, "source has no valid artifact digest")
+		return "", nil, placement.FastletAffinity{}, status.Error(codes.FailedPrecondition, "source has no valid artifact digest")
 	}
 	if strings.HasPrefix(ref, ocitemplate.Prefix) {
 		if ref != req.Image || ocitemplate.ValidateDigestReference(ref, sum) != nil {
-			return "", nil, status.Error(codes.InvalidArgument, "source OCI identity mismatch")
+			return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source OCI identity mismatch")
 		}
 	} else if !strings.HasPrefix(ref, "s3://") || native != req.Image {
-		return "", nil, status.Error(codes.InvalidArgument, "source native identity mismatch")
+		return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source native identity mismatch")
 	}
-	return sum, defaults, nil
+	return sum, defaults, affinity, nil
+}
+
+func (s *Server) resolveRootfsSnapshotSource(ctx context.Context, namespace, snapshotName string, defaults *pb.ComputeResourceProfile) (string, string, string, *pb.ComputeResourceProfile, placement.FastletAffinity, error) {
+	var snap api.SandboxSnapshot
+	if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: snapshotName}, &snap); err != nil {
+		return "", "", "", nil, placement.FastletAffinity{}, grpcKubernetesError(err)
+	}
+	if snap.Status.Mode != api.SandboxSnapshotModeRootfsOnly || !snap.DeletionTimestamp.IsZero() {
+		return "", "", "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly snapshot")
+	}
+	affinity, err := rootfsSnapshotAffinity(&snap)
+	if err != nil {
+		return "", "", "", nil, placement.FastletAffinity{}, err
+	}
+	if recorded := snap.Status.ResourceLimits; recorded != nil {
+		defaults = &pb.ComputeResourceProfile{Cpu: recorded.CPU, Memory: recorded.Memory}
+	}
+	return snap.Status.ManifestRef, snap.Status.ArtifactDigest, snap.Spec.TemplateName, defaults, affinity, nil
+}
+
+func rootfsSnapshotAffinity(snap *api.SandboxSnapshot) (placement.FastletAffinity, error) {
+	switch snap.Status.Phase {
+	case api.SandboxSnapshotPhaseSucceeded:
+		if triggered := snap.Status.Triggered; triggered != nil && triggered.FastletName != "" && triggered.FastletPodUID != "" {
+			return placement.FastletAffinity{
+				Mode:        placement.AffinityPreferred,
+				FastletName: triggered.FastletName,
+				PodUID:      triggered.FastletPodUID,
+			}, nil
+		}
+		return placement.FastletAffinity{}, nil
+	case api.SandboxSnapshotPhasePublishing:
+		if !snap.Status.LocalConsumable {
+			return placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly snapshot")
+		}
+		triggered := snap.Status.Triggered
+		if triggered == nil || triggered.FastletName == "" || triggered.FastletPodUID == "" {
+			return placement.FastletAffinity{}, status.Error(codes.FailedPrecondition, "publishing snapshot is missing producing fastlet placement")
+		}
+		return placement.FastletAffinity{
+			Mode:        placement.AffinityRequired,
+			FastletName: triggered.FastletName,
+			PodUID:      triggered.FastletPodUID,
+		}, nil
+	default:
+		return placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source must be a ready RootfsOnly snapshot")
+	}
 }

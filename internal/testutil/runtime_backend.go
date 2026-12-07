@@ -29,6 +29,9 @@ func BackendForFixture(fixture RuntimeFixture) runtimecontract.Backend {
 	capabilities.ProcessExit, _ = fixture.(runtimecontract.ProcessExitObserver)
 	if snapshots, ok := fixture.(runtimecontract.Snapshotter); ok {
 		capabilities.Snapshots = snapshotFixture{snapshots}
+		if supported, ok := snapshots.(runtimecontract.PublishingLocalConsumeCapability); ok {
+			capabilities.Node.PublishingLocalConsume = supported.SupportsPublishingLocalConsume()
+		}
 		if supported, ok := snapshots.(runtimecontract.RootfsOnlySnapshotCapability); ok {
 			capabilities.Node.RootfsOnlySnapshots = supported.SupportsRootfsOnlySnapshots()
 		}

@@ -31,8 +31,9 @@ import (
 )
 
 const (
-	ociEnabled        = "true"
-	ociPrewarmTimeout = 30 * time.Second
+	ociEnabled                        = "true"
+	ociPrewarmTimeout                 = 30 * time.Second
+	fsbLocalArtifactUnavailableMarker = "local artifact unavailable"
 )
 
 func validateOCISupport(image string) error {
@@ -223,7 +224,7 @@ func attachmentOwner(identity fastletapi.SandboxIdentity) string {
 	return artifacts.SHA256Of(raw)
 }
 
-func (d *Driver) attachOCI(ctx context.Context, id, image, owner string) (state ocistorage.State, resultErr error) {
+func (d *Driver) attachOCI(ctx context.Context, id, image, owner string, localOnly bool) (state ocistorage.State, resultErr error) {
 	invocation, err := d.ociTemplateInput(image, id)
 	if err != nil {
 		return ocistorage.State{}, err
@@ -248,9 +249,17 @@ func (d *Driver) attachOCI(ctx context.Context, id, image, owner string) (state 
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id, owner))
 		}
 	}()
-	args := append(invocation.args, "create", "--prepare-only", "--attachment-owner", owner, "-f", file)
+	args := append(invocation.args, "create", "--prepare-only", "--attachment-owner", owner)
+	if localOnly {
+		args = append(args, "--local-manifest-only")
+	}
+	args = append(args, "-f", file)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	if err != nil {
+		if localOnly && strings.Contains(string(output), fsbLocalArtifactUnavailableMarker) {
+			detail := redactOCIRegistryCredential(strings.TrimSpace(string(output)), invocation.credential)
+			return ocistorage.State{}, fmt.Errorf("%w: %w: %s", runtimecontract.ErrLocalArtifactUnavailable, err, detail)
+		}
 		return ocistorage.State{}, fmt.Errorf("attach OCI template: %w: %s", err, output)
 	}
 	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
@@ -288,7 +297,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, reference string, config
 		observability.End(span, resultErr)
 	}()
 	id := config.Identity.SandboxUID
-	state, err := d.attachOCI(ctx, id, reference, attachmentOwner(config.Identity))
+	state, err := d.attachOCI(ctx, id, reference, attachmentOwner(config.Identity), config.Desired.LocalOnly)
 	if err != nil {
 		return attachment, err
 	}

@@ -83,8 +83,11 @@ const snapshotManifestName = "manifest.json"
 // direct-to-staging dump.
 const snapshotSpillDirEnv = "FAST_SANDBOX_SNAPSHOT_SPILL_DIR"
 
-// Driver implements the optional snapshot extension.
-var _ runtimecontract.Snapshotter = (*Driver)(nil)
+// Driver implements the optional snapshot extensions.
+var (
+	_ runtimecontract.Snapshotter                      = (*Driver)(nil)
+	_ runtimecontract.PublishingLocalConsumeCapability = (*Driver)(nil)
+)
 
 // SupportsRootfsOnlySnapshots advertises the rootfs-only capture branch
 // (runtimecontract.RootfsOnlySnapshotCapability): SnapshotInput.Mode ==
@@ -102,6 +105,12 @@ func (d *Driver) SupportsRootfsOnlySnapshots() bool { return true }
 func (d *Driver) SupportsNativeRootfsOnlySnapshots() bool {
 	return filepath.Clean(d.config.VMMDir) == firecrackervmm.DefaultDir &&
 		filepath.Clean(d.config.StateRoot) == runtimecatalog.FirecrackerStateRootDir
+}
+
+// SupportsPublishingLocalConsume advertises pre-publish local cache pinning
+// and LocalOnly restores on the OCI path without requiring extra feature flags.
+func (d *Driver) SupportsPublishingLocalConsume() bool {
+	return os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled
 }
 
 // snapshotMu serializes the pause/dump/resume window across all Sandboxes of
@@ -229,7 +238,7 @@ func (p snapshotPublisher) publish(ctx context.Context, input *runtimecontract.S
 		plan.verifiedFiles = verified
 	}
 	if details.oci != nil {
-		return p.driver.publishPreparedOCISnapshot(ctx, plan, artifact.SizeBytes, *details.oci, input.OnPublishing)
+		return p.driver.publishPreparedOCISnapshot(ctx, plan, artifact.SizeBytes, kind, *details.oci, input.OnPublishing)
 	}
 	if details.rootfsOnly {
 		return p.driver.publishNativeRootfs(ctx, plan, input, artifact.SizeBytes)
@@ -640,10 +649,17 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 	}
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
+	podUID := d.podUID
 	d.mu.RUnlock()
 	staging := filepath.Join(stateRoot, snapshotStagingDir, snapshotID)
 	if err := d.cleanupSnapshotStaging(ctx, staging); err != nil {
 		return fmt.Errorf("remove snapshot staging %s: %w", staging, err)
+	}
+	if podUID != "" {
+		ociStaging := snapshotStagingPath(stateRoot, podUID, snapshotID, true)
+		if err := d.cleanupSnapshotStaging(ctx, ociStaging); err != nil {
+			return fmt.Errorf("remove OCI snapshot staging %s: %w", ociStaging, err)
+		}
 	}
 	return nil
 }

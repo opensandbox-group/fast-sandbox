@@ -764,3 +764,133 @@ func TestSnapshotReconcileTriggerContinuesPersistedRequestTrace(t *testing.T) {
 	require.Len(t, ended, 1, "only this test's own request span may be recorded; the reconcile and its observe polls stay under WithoutTracing")
 	require.Equal(t, "grpc.server CreateSandboxSnapshot", ended[0].Name())
 }
+
+type recordingFieldIndexer struct {
+	mu      sync.Mutex
+	calls   int
+	field   string
+	extract client.IndexerFunc
+}
+
+func (f *recordingFieldIndexer) IndexField(_ context.Context, _ client.Object, field string, extract client.IndexerFunc) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.field = field
+	f.extract = extract
+	return nil
+}
+
+func TestSnapshotManifestRefIndexRegistrationAndQuery(t *testing.T) {
+	indexer := &recordingFieldIndexer{}
+	require.NoError(t, IndexSnapshotManifestRef(context.Background(), indexer))
+	require.Equal(t, 1, indexer.calls)
+	require.Equal(t, SnapshotManifestRefIndex, indexer.field)
+	require.Nil(t, indexer.extract(&apiv1alpha2.SandboxSnapshot{}))
+
+	digestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + strings.Repeat("a", 64)
+	snapMatch := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-match", Namespace: "default"},
+		Status:     apiv1alpha2.SandboxSnapshotStatus{ManifestRef: digestRef, Phase: apiv1alpha2.SandboxSnapshotPhasePublishing, LocalConsumable: true},
+	}
+	snapOtherNS := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-other-ns", Namespace: "other"},
+		Status:     apiv1alpha2.SandboxSnapshotStatus{ManifestRef: digestRef, Phase: apiv1alpha2.SandboxSnapshotPhasePublishing, LocalConsumable: true},
+	}
+	snapEmpty := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-empty", Namespace: "default"},
+		Status:     apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhaseCreating},
+	}
+	require.Equal(t, []string{digestRef}, indexer.extract(snapMatch))
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	indexedClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+		WithObjects(snapMatch, snapOtherNS, snapEmpty).
+		Build()
+
+	var list apiv1alpha2.SandboxSnapshotList
+	require.NoError(t, indexedClient.List(context.Background(), &list,
+		client.InNamespace("default"),
+		client.MatchingFields{SnapshotManifestRefIndex: digestRef},
+	))
+	require.Len(t, list.Items, 1)
+	require.Equal(t, "snap-match", list.Items[0].Name)
+}
+
+func TestSnapshotReconcilePublishingProjectsLocalConsumableAndMetadata(t *testing.T) {
+	digest := strings.Repeat("b", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default", UID: types.UID("snapshot-uid-pub")},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			Mode:       apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+	// Seed OCI sandbox image and rootfs-only capability on fastlet-a.
+	var sandbox apiv1alpha2.Sandbox
+	require.NoError(t, harness.k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-a"}, &sandbox))
+	sandbox.Spec.Image = ocitemplate.Prefix + "r.example/ns/repo:base"
+	require.NoError(t, harness.k8sClient.Update(context.Background(), &sandbox))
+
+	registry := harness.reconciler.Orchestrator.Registry.(*controllerRegistry)
+	candidate := registry.fastlets["fastlet-a"]
+	candidate.Capabilities = []string{fastletapi.CapabilityRootfsOnlySnapshots}
+	candidate.LastHeartbeat = time.Now()
+	registry.fastlets["fastlet-a"] = candidate
+	registry.candidates[0] = candidate
+
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-snapshot-uid-pub",
+		Mode:            fastletapi.SnapshotModeRootfsOnly,
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		ManifestRef:     manifestRef,
+		ArtifactDigest:  digest,
+		SizeBytes:       12345,
+		LocalConsumable: true,
+		ResourceLimits:  &fastletapi.SandboxResourceVector{CPU: "500m", Memory: "1Gi"},
+	}
+	harness.fastlet.mu.Unlock()
+
+	// Reconcile 1: finalizer. Reconcile 2: trigger (Creating).
+	_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-pub"))
+	require.NoError(t, err)
+	_, err = harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-pub"))
+	require.NoError(t, err)
+
+	// Reconcile 3: observe Publishing with LocalConsumable=true.
+	result, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-pub"))
+	require.NoError(t, err)
+	require.Equal(t, SnapshotObservationPollInterval, result.RequeueAfter)
+
+	publishing := getSnapshot(t, harness, "snap-pub")
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhasePublishing, publishing.Status.Phase)
+	require.True(t, publishing.Status.LocalConsumable)
+	require.Equal(t, manifestRef, publishing.Status.ManifestRef)
+	require.Equal(t, digest, publishing.Status.ArtifactDigest)
+	require.Equal(t, int64(12345), publishing.Status.SizeBytes)
+	require.Equal(t, apiv1alpha2.SandboxSnapshotModeRootfsOnly, publishing.Status.Mode)
+	require.NotNil(t, publishing.Status.ResourceLimits)
+	require.Equal(t, "500m", publishing.Status.ResourceLimits.CPU)
+	require.Equal(t, "1Gi", publishing.Status.ResourceLimits.Memory)
+	require.NotNil(t, publishing.Status.Triggered)
+	require.Equal(t, "fastlet-a", publishing.Status.Triggered.FastletName)
+	require.Equal(t, "pod-a", publishing.Status.Triggered.FastletPodUID)
+
+	// Reconcile 4: remote push completes -> Succeeded with identical identity.
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotInspectStatus.Phase = fastletapi.SnapshotPhaseSucceeded
+	harness.fastlet.mu.Unlock()
+	result, err = harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-pub"))
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	succeeded := getSnapshot(t, harness, "snap-pub")
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, succeeded.Status.Phase)
+	require.Equal(t, manifestRef, succeeded.Status.ManifestRef)
+	require.Equal(t, digest, succeeded.Status.ArtifactDigest)
+	require.NotNil(t, succeeded.Status.ResourceLimits)
+}
