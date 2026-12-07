@@ -556,6 +556,11 @@ func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bo
   exit 1
 }`
 	}
+	// Flush any INCOMPLETE/STALE neighbour entries (e.g. for the baked gateway
+	// 172.30.0.1, which has no ARP responder on fc-build-tap during template
+	// build) right before SANDBOX_READY so restored snapshots do not inherit a
+	// frozen ARP retransmit timer that stalls the first outbound packets.
+	neighFlush := `ip neigh flush all >/dev/null 2>&1 || ` + guestBusyboxPath + ` ip neigh flush all >/dev/null 2>&1 || true`
 	return `#!/bin/sh
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -609,7 +614,8 @@ else
     until /bin/sh -c "$HEALTHCHECK" >/dev/null 2>&1; do sleep 1; done
   fi
 fi
-` + renderMITMCAReadinessGate(spec) + `echo SANDBOX_READY
+` + renderMITMCAReadinessGate(spec) + neighFlush + `
+echo SANDBOX_READY
 while true; do echo SANDBOX_HEARTBEAT; sleep 5; done
 `
 }

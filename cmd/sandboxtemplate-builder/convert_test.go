@@ -473,3 +473,73 @@ printf 'busybox %s\n' "$*" >> "$CALLS"
 		})
 	}
 }
+
+func TestRenderGuestInitFlushesNeighboursBeforeReady(t *testing.T) {
+	script := renderGuestInit(apiv1alpha2.SandboxTemplateSpec{
+		Execd: "docker.io/opensandbox/execd:latest",
+	})
+	readyMarker := "\necho SANDBOX_READY\n"
+	readyIdx := strings.Index(script, readyMarker)
+	if readyIdx < 0 {
+		t.Fatalf("rendered script missing SANDBOX_READY marker:\n%s", script)
+	}
+	beforeReady := script[:readyIdx]
+	lastNL := strings.LastIndex(beforeReady, "\n")
+	flushLine := beforeReady[lastNL+1:]
+	if !strings.Contains(flushLine, "ip neigh flush all") || !strings.Contains(flushLine, guestBusyboxPath+" ip neigh flush all") {
+		t.Fatalf("expected neighbour flush immediately before SANDBOX_READY, got %q", flushLine)
+	}
+
+	tests := []struct {
+		name     string
+		hasIP    bool
+		hasBB    bool
+		wantCall string
+	}{
+		{name: "uses image ip when present", hasIP: true, hasBB: true, wantCall: "ip neigh flush all\n"},
+		{name: "falls back to injected busybox ip", hasIP: false, hasBB: true, wantCall: "busybox ip neigh flush all\n"},
+		{name: "tolerates missing ip and busybox", hasIP: false, hasBB: false, wantCall: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			writeExec := func(name, body string) string {
+				p := filepath.Join(dir, name)
+				if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			if tc.hasIP {
+				writeExec("ip", `printf 'ip %s\n' "$*" >> "$CALLS"; echo "noisy stdout"`)
+			}
+			busybox := filepath.Join(dir, "busybox")
+			if tc.hasBB {
+				writeExec("busybox", `printf 'busybox %s\n' "$*" >> "$CALLS"; echo "*** Round 1, deleting 1 entries ***"`)
+			}
+			snippet := strings.ReplaceAll(flushLine, guestBusyboxPath, shellQuote(busybox))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-eu", "-c", snippet)
+			cmd.Env = []string{"PATH=" + dir, "CALLS=" + calls}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("flush snippet failed: %v: %s", err, out)
+			}
+			if len(out) != 0 {
+				t.Fatalf("expected silenced output, got %q", out)
+			}
+			got, readErr := os.ReadFile(calls)
+			if tc.wantCall == "" {
+				if !os.IsNotExist(readErr) {
+					t.Fatalf("expected no calls, got %q (%v)", got, readErr)
+				}
+				return
+			}
+			if readErr != nil || string(got) != tc.wantCall {
+				t.Fatalf("calls = %q (%v), want %q", got, readErr, tc.wantCall)
+			}
+		})
+	}
+}
