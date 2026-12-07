@@ -138,9 +138,4 @@ func TestSandboxManagerRecoverReconcilesMemoryReclaim(t *testing.T) {
 	manager.SetMemoryReclaimHooks(hooks)
 	require.NoError(t, manager.Recover(context.Background()))
 	require.Equal(t, []string{"uid-live"}, hooks.reconciled)
-
-	manager.mu.Lock()
-	manager.setCommitmentPhaseLocked(manager.sandboxes["uid-live"], sandboxStateRuntimeFailed)
-	manager.mu.Unlock()
-	require.Equal(t, []string{"uid-live"}, hooks.forgotCalls)
 }

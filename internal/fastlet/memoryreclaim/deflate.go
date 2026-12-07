@@ -2,13 +2,10 @@ package memoryreclaim
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
 	"k8s.io/klog/v2"
-
-	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func (r *Reclaimer) launchAsyncDeflate(entry *sandboxEntry, source string) {
@@ -46,18 +43,7 @@ func (r *Reclaimer) deflateBalloonLocked(ctx context.Context, entry *sandboxEntr
 	started := time.Now()
 	err = r.balloon.UpdateBalloon(ctx, entry.uid, 0)
 	if err != nil {
-		result := metricResultError
-		if errors.Is(err, runtimecontract.ErrSandboxNotFound) {
-			result = metricResultUnsupported
-			r.clearGoneSandboxBalloon(entry)
-			terminal = true
-		} else if !checked && errors.Is(err, runtimecontract.ErrBalloonUnsupported) {
-			result = metricResultUnsupported
-			r.markBalloonUnsupported(entry)
-			terminal = true
-		}
-		observeBalloonCall("deflate", result, started)
-		return terminal, err
+		return r.classifyBalloonError("deflate", entry, err, started, !checked), err
 	}
 	observeBalloonCall("deflate", metricResultSuccess, started)
 	r.mu.Lock()

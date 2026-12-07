@@ -33,8 +33,7 @@ func (f *fakeAggregateReader) Read() (resourceadmission.Sample, error) {
 
 func (f *fakeAggregateReader) setUsage(current, limit uint64) {
 	f.mu.Lock()
-	f.sample.MemoryCurrentBytes = current
-	f.sample.MemoryLimitBytes = limit
+	f.sample.MemoryCurrentBytes, f.sample.MemoryLimitBytes = current, limit
 	f.mu.Unlock()
 }
 
@@ -51,11 +50,8 @@ type fakeLeafCgroup struct {
 
 func newFakeLeafCgroup() *fakeLeafCgroup {
 	return &fakeLeafCgroup{
-		cpuUsec:      make(map[string]uint64),
-		memStats:     make(map[string]podcgroup.SandboxMemoryStat),
-		reclaimCalls: make(map[string][]uint64),
-		noEvict:      make(map[string]bool),
-		memStatReads: make(map[string]int),
+		cpuUsec: map[string]uint64{}, memStats: map[string]podcgroup.SandboxMemoryStat{},
+		reclaimCalls: map[string][]uint64{}, noEvict: map[string]bool{}, memStatReads: map[string]int{},
 	}
 }
 
@@ -110,6 +106,7 @@ type fakeBalloonController struct {
 	stats              map[string]runtimecontract.BalloonStats
 	configErr          map[string]error
 	statsErr           map[string]error
+	intervalErr        map[string]error
 	updateErr          map[string]error
 	updateApplyThenErr map[string]error
 	updateCalls        map[string][]int
@@ -121,15 +118,10 @@ type fakeBalloonController struct {
 
 func newFakeBalloonController() *fakeBalloonController {
 	return &fakeBalloonController{
-		configs:            make(map[string]runtimecontract.BalloonConfig),
-		stats:              make(map[string]runtimecontract.BalloonStats),
-		configErr:          make(map[string]error),
-		statsErr:           make(map[string]error),
-		updateErr:          make(map[string]error),
-		updateApplyThenErr: make(map[string]error),
-		updateCalls:        make(map[string][]int),
-		intervalCalls:      make(map[string][]int),
-		statsCalls:         make(map[string]int),
+		configs: map[string]runtimecontract.BalloonConfig{}, stats: map[string]runtimecontract.BalloonStats{},
+		configErr: map[string]error{}, statsErr: map[string]error{}, intervalErr: map[string]error{},
+		updateErr: map[string]error{}, updateApplyThenErr: map[string]error{},
+		updateCalls: map[string][]int{}, intervalCalls: map[string][]int{}, statsCalls: map[string]int{},
 	}
 }
 
@@ -184,8 +176,7 @@ func applyActualDelta(st *runtimecontract.BalloonStats, actualMiB int) {
 	delta := actualMiB - st.ActualMiB
 	st.ActualMiB = actualMiB
 	if delta > 0 {
-		deltaBytes := uint64(delta) * mibBytes
-		if st.AvailableMemoryBytes > deltaBytes {
+		if deltaBytes := uint64(delta) * mibBytes; st.AvailableMemoryBytes > deltaBytes {
 			st.AvailableMemoryBytes -= deltaBytes
 		} else {
 			st.AvailableMemoryBytes = 0
@@ -198,6 +189,9 @@ func applyActualDelta(st *runtimecontract.BalloonStats, actualMiB int) {
 func (f *fakeBalloonController) UpdateBalloonStatsInterval(_ context.Context, id string, interval int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.intervalErr[id]; err != nil {
+		return err
+	}
 	f.intervalCalls[id] = append(f.intervalCalls[id], interval)
 	cfg := f.configs[id]
 	cfg.StatsPollingIntervalS = interval
@@ -215,8 +209,13 @@ func (f *fakeBalloonController) GetBalloonStats(_ context.Context, id string) (r
 	return f.stats[id], nil
 }
 
+func (f *fakeBalloonController) statsCallCount(id string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.statsCalls[id]
+}
+
 type entryView struct {
-	exists             bool
 	inflatedMiB        int
 	statsInterval      int
 	backoffStep        int
@@ -260,11 +259,7 @@ func newTestHarness(t *testing.T, usage, limit uint64, opts ...func(*Config, *re
 	}
 	var err error
 	h.rec, err = New(cfg, Dependencies{
-		AggregateReader: h.agg,
-		LeafCgroup:      h.leaves,
-		Sandboxes:       h.lister,
-		Balloon:         balloonCtrl,
-		Now:             h.currentTime,
+		AggregateReader: h.agg, LeafCgroup: h.leaves, Sandboxes: h.lister, Balloon: balloonCtrl, Now: h.currentTime,
 	})
 	require.NoError(t, err)
 	return h
@@ -290,21 +285,17 @@ func (h *reclaimHarness) addSandbox(uid string, memMiB, availMiB, fileMappedMiB 
 	h.leaves.mu.Lock()
 	h.leaves.cpuUsec[uid] = 1_000
 	h.leaves.memStats[uid] = podcgroup.SandboxMemoryStat{
-		CurrentBytes:    uint64(memMiB/2) * mibBytes,
-		AnonBytes:       uint64(memMiB/2) * mibBytes,
+		CurrentBytes: uint64(memMiB/2) * mibBytes, AnonBytes: uint64(memMiB/2) * mibBytes,
 		FileMappedBytes: uint64(fileMappedMiB) * mibBytes,
 	}
 	h.leaves.mu.Unlock()
 
 	if h.balloon != nil {
+		h.seedBalloon(uid, 0, 65535, availMiB)
 		h.balloon.mu.Lock()
-		h.balloon.configs[uid] = runtimecontract.BalloonConfig{
-			AmountMiB: 0, DeflateOnOOM: true, StatsPollingIntervalS: 65535, FreePageReporting: true,
-		}
-		h.balloon.stats[uid] = runtimecontract.BalloonStats{
-			TotalMemoryBytes:     uint64(memMiB) * mibBytes,
-			AvailableMemoryBytes: uint64(availMiB) * mibBytes,
-		}
+		st := h.balloon.stats[uid]
+		st.TotalMemoryBytes = uint64(memMiB) * mibBytes
+		h.balloon.stats[uid] = st
 		h.balloon.mu.Unlock()
 	}
 }
@@ -375,6 +366,30 @@ func (h *reclaimHarness) assertDeflatedParked(uid string) {
 	require.Equal(h.t, 65535, h.balloon.configs[uid].StatsPollingIntervalS)
 }
 
+func (h *reclaimHarness) awaitSnapshotConverge(uid string) {
+	h.t.Helper()
+	statsBefore := h.balloon.statsCallCount(uid)
+	done := make(chan struct{})
+	var release func()
+	var snapErr error
+	go func() {
+		release, snapErr = h.rec.BeginSnapshot(context.Background(), uid)
+		close(done)
+	}()
+	require.Eventually(h.t, func() bool {
+		return h.balloon.statsCallCount(uid) > statsBefore
+	}, time.Second, 5*time.Millisecond)
+	select {
+	case <-done:
+		h.t.Fatal("BeginSnapshot returned before in-flight deflation converged")
+	default:
+	}
+	h.balloon.converge(uid, 0)
+	<-done
+	require.NoError(h.t, snapErr)
+	release()
+}
+
 func (h *reclaimHarness) entryView(uid string) entryView {
 	h.rec.mu.Lock()
 	defer h.rec.mu.Unlock()
@@ -383,13 +398,8 @@ func (h *reclaimHarness) entryView(uid string) entryView {
 		return entryView{}
 	}
 	return entryView{
-		exists:             true,
-		inflatedMiB:        e.inflatedMiB,
-		statsInterval:      e.statsInterval,
-		backoffStep:        e.reclaimBackoffStep,
-		balloonUnsupported: e.balloonUnsupported,
-		snapshotting:       e.snapshotting,
-		cooldownUntil:      e.cooldownUntil,
-		backoffUntil:       e.reclaimBackoffUntil,
+		inflatedMiB: e.inflatedMiB, statsInterval: e.statsInterval,
+		backoffStep: e.reclaimBackoffStep, balloonUnsupported: e.balloonUnsupported,
+		snapshotting: e.snapshotting, cooldownUntil: e.cooldownUntil, backoffUntil: e.reclaimBackoffUntil,
 	}
 }

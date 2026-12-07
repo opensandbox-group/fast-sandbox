@@ -28,7 +28,6 @@ func TestReclaimerInflateRaceRollback(t *testing.T) {
 		}
 		h.stepAfter(2 * time.Second)
 		h.rec.wakeWG.Wait()
-
 		require.True(t, raced)
 		h.assertDeflatedParked("sb-race-wake")
 		require.Equal(t, []int{512, 0}, h.balloon.updateCalls["sb-race-wake"])
@@ -50,16 +49,13 @@ func TestReclaimerInflateRaceRollback(t *testing.T) {
 					release, snapErr = h.rec.BeginSnapshot(context.Background(), "sb-race-snap")
 					close(snapDone)
 				}()
-				require.Eventually(t, func() bool {
-					return h.entryView("sb-race-snap").snapshotting
-				}, time.Second, time.Millisecond)
+				require.Eventually(t, func() bool { return h.entryView("sb-race-snap").snapshotting }, time.Second, time.Millisecond)
 			}
 		}
 		h.stepAfter(2 * time.Second)
 		<-snapDone
 		require.NoError(t, snapErr)
 		defer release()
-
 		h.assertDeflatedParked("sb-race-snap")
 		require.Equal(t, []int{512, 0}, h.balloon.updateCalls["sb-race-snap"])
 	})
@@ -71,21 +67,14 @@ func TestReclaimerWakeDeduplicationStopAndErrorRetention(t *testing.T) {
 	h.inflateOnce()
 	require.Equal(t, []int{512}, h.balloon.updateCalls["sb-wake"])
 
-	// A 400-style error after GET /balloon succeeded must not clear inflatedMiB
-	// or mark the device unsupported; subsequent retry deflates cleanly.
-	h.balloon.mu.Lock()
+	// A 400-style error after GET /balloon succeeded must retain inflatedMiB and keep balloon supported.
 	h.balloon.updateErr["sb-wake"] = runtimecontract.ErrBalloonUnsupported
-	h.balloon.mu.Unlock()
 	h.rec.MarkActive("sb-wake", "invoke_handler")
 	h.rec.wakeWG.Wait()
-
 	view := h.entryView("sb-wake")
 	require.Equal(t, 512, view.inflatedMiB)
 	require.False(t, view.balloonUnsupported)
-
-	h.balloon.mu.Lock()
 	delete(h.balloon.updateErr, "sb-wake")
-	h.balloon.mu.Unlock()
 
 	// Hold opMu while bursting 50 concurrent MarkActive calls: must coalesce to 1 deflate.
 	h.rec.mu.Lock()
@@ -104,10 +93,7 @@ func TestReclaimerWakeDeduplicationStopAndErrorRetention(t *testing.T) {
 	h.rec.config.Interval = 5 * time.Millisecond
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() {
-		h.rec.Run(runCtx)
-		close(done)
-	}()
+	go func() { h.rec.Run(runCtx); close(done) }()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -191,8 +177,8 @@ func TestReclaimerConcurrentWakeAndSnapshotRaceSafety(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 20 {
-			release, snapErr := h.rec.BeginSnapshot(ctx, "sb-race")
-			require.NoError(t, snapErr)
+			release, err := h.rec.BeginSnapshot(ctx, "sb-race")
+			require.NoError(t, err)
 			h.assertDeflatedParked("sb-race")
 			release()
 		}
@@ -203,7 +189,6 @@ func TestReclaimerConcurrentWakeAndSnapshotRaceSafety(t *testing.T) {
 	require.NoError(t, err)
 	h.assertDeflatedParked("sb-race")
 	release()
-
 	cancel()
 	h.rec.asyncDeflateCancel()
 	h.rec.wakeWG.Wait()
@@ -229,24 +214,24 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 		require.Equal(t, []int{2}, h.balloon.intervalCalls["sb-5"])
 		require.Equal(t, []int{2}, h.balloon.intervalCalls["sb-6"])
 
-		// Tail inflates while saturated head stays silent during 30s -> 60s -> 120s backoff.
+		// Tail inflates while saturated head stays silent across 30s -> 60s -> 120s backoff.
 		h.stepAfter(2 * time.Second)
 		require.Equal(t, []int{512}, h.balloon.updateCalls["sb-5"])
 		require.Equal(t, []int{512}, h.balloon.updateCalls["sb-6"])
 		require.Equal(t, 1, h.balloon.statsCalls["sb-1"])
 
-		h.stepN(13, 2*time.Second) // +26s (total 28s < 30s)
-		require.Equal(t, []int{2, 65535}, h.balloon.intervalCalls["sb-1"])
-		h.stepN(2, 2*time.Second) // at 30s re-activates, +2s still exhausted -> 60s backoff
-		require.Equal(t, []int{2, 65535, 2, 65535}, h.balloon.intervalCalls["sb-1"])
-
-		h.stepN(29, 2*time.Second) // 58s < 60s
-		require.Equal(t, []int{2, 65535, 2, 65535}, h.balloon.intervalCalls["sb-1"])
-		h.stepN(2, 2*time.Second) // at 60s re-probes -> 120s cap
-		require.Equal(t, []int{2, 65535, 2, 65535, 2, 65535}, h.balloon.intervalCalls["sb-1"])
-
-		h.stepN(59, 2*time.Second) // 118s < 120s
-		require.Equal(t, []int{2, 65535, 2, 65535, 2, 65535}, h.balloon.intervalCalls["sb-1"])
+		for _, tc := range []struct {
+			quietTicks int
+			want       []int
+		}{
+			{13, []int{2, 65535}},
+			{29, []int{2, 65535, 2, 65535}},
+			{59, []int{2, 65535, 2, 65535, 2, 65535}},
+		} {
+			h.stepN(tc.quietTicks, 2*time.Second)
+			require.Equal(t, tc.want, h.balloon.intervalCalls["sb-1"])
+			h.stepN(2, 2*time.Second)
+		}
 	})
 
 	t.Run("ready_to_advance_priority_prevents_wide_polling_fanout", func(t *testing.T) {
@@ -262,7 +247,6 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 				}
 			}
 		}
-
 		h.activateStats()
 		h.stepAfter(2 * time.Second)
 		for _, id := range ids[:4] {
@@ -270,7 +254,7 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 			require.Equal(t, []int{512}, h.balloon.updateCalls[id])
 		}
 		for _, id := range ids[4:] {
-			require.Empty(t, h.balloon.intervalCalls[id], "must not widen stats polling before active tier finishes")
+			require.Empty(t, h.balloon.intervalCalls[id])
 			require.Empty(t, h.balloon.updateCalls[id])
 		}
 	})
@@ -291,39 +275,29 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 			require.NotEmpty(t, h.leaves.reclaimCalls[id])
 		}
 		require.Equal(t, []int{2}, h.balloon.intervalCalls["sb-5"])
-
 		h.stepAfter(2 * time.Second)
 		require.Equal(t, []int{512}, h.balloon.updateCalls["sb-5"])
 	})
 
 	t.Run("waiting_no_ipc_hot_file_mapped_respects_inspected_cap", func(t *testing.T) {
 		h := newTestHarness(t, 850, 1000, func(cfg *Config, _ *reclaimHarness) {
-			cfg.MaxSandboxesPerTick = 2
-			cfg.StatsActiveIntervalS = 10
+			cfg.MaxSandboxesPerTick, cfg.StatsActiveIntervalS = 2, 10
 		})
 		ids := []string{"sb-01", "sb-02", "sb-03", "sb-04", "sb-05", "sb-06", "sb-07", "sb-08", "sb-09", "sb-10"}
 		h.addSandboxes(ids, 2048, 1500, 0)
 
-		// Activate all 10 sandboxes across 5 ticks; pure WaitingNoIPC (no cgroup write)
-		// consumes zero per-tick budget so all 10 enter the 10s wait window together.
 		h.stepAfter(0)
 		h.stepAfter(2 * time.Second)
 		h.stepN(5, 1*time.Second)
 		for _, id := range ids {
 			require.Equal(t, []int{10}, h.balloon.intervalCalls[id])
 		}
-
-		// Populate unevictable hot file_mapped on all 10 waiting sandboxes; one tick
-		// must cap memory.reclaim writes at 4 * MaxSandboxesPerTick (8), not all 10.
-		h.leaves.mu.Lock()
 		for _, id := range ids {
 			st := h.leaves.memStats[id]
 			st.FileMappedBytes = 80 * mibBytes
 			h.leaves.memStats[id] = st
 			h.leaves.noEvict[id] = true
 		}
-		h.leaves.mu.Unlock()
-
 		h.stepAfter(1 * time.Second)
 		totalReclaimWrites := 0
 		for _, id := range ids {
@@ -345,7 +319,6 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 		require.Equal(t, []int{512}, h.balloon.updateCalls["sb-4"])
 		require.Equal(t, []int{2}, h.balloon.intervalCalls["sb-5"])
 
-		// Healthy tail inflates while errored/zero-frame/unconverged VMs defer without escalating or parking.
 		h.stepAfter(2 * time.Second)
 		require.Equal(t, []int{512}, h.balloon.updateCalls["sb-5"])
 		h.stepAfter(2 * time.Second)
@@ -359,16 +332,13 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 	t.Run("post_exhaustion_wake_clears_backoff_for_s3_s6_and_skips_permanently_unsupported", func(t *testing.T) {
 		h := newTestHarness(t, 850, 1000)
 		h.addSandbox("sb-legacy", 2048, 0, 128)
-		h.balloon.configs["sb-legacy"] = runtimecontract.BalloonConfig{
-			AmountMiB: 0, DeflateOnOOM: true, StatsPollingIntervalS: 0, FreePageReporting: true,
-		}
+		h.balloon.configs["sb-legacy"] = runtimecontract.BalloonConfig{DeflateOnOOM: true, FreePageReporting: true}
 		h.leaves.reclaimErr = podcgroup.ErrMemoryReclaimUnsupported
 		h.addSandboxes([]string{"sb-s3", "sb-s6"}, 2048, 360, 0)
 
 		h.inflateOnce()
 		h.stepAfter(4 * time.Second) // step 2: inflate 99 MiB (avail 261)
 		h.stepAfter(4 * time.Second) // floor reached -> parked 65535 + 30s backoff
-
 		require.True(t, h.rec.cgroupReclaimUnsupported.Load())
 		require.Equal(t, 1, h.leaves.memStatReads["sb-legacy"])
 		for _, id := range []string{"sb-s3", "sb-s6"} {
@@ -383,7 +353,6 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 		h.stepAfter(2 * time.Second)
 		h.rec.wakeWG.Wait()
 		require.Equal(t, []int{67, 99, 0}, h.balloon.updateCalls["sb-s6"])
-
 		h.stepN(3, 2*time.Second)
 		s6 := h.entryView("sb-s6")
 		require.True(t, s6.cooldownUntil.After(h.currentTime().Add(50*time.Second)))

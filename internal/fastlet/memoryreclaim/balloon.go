@@ -115,14 +115,9 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 	stats, err := r.balloon.GetBalloonStats(callCtx, entry.uid)
 	cancel()
 	if err != nil {
-		result := metricResultError
-		if errors.Is(err, runtimecontract.ErrBalloonStatsDisabled) {
-			result = metricResultUnsupported
-			r.markBalloonUnsupported(entry)
-			observeBalloonCall("get_stats", result, started)
+		if r.classifyBalloonError("get_stats", entry, err, started, true) {
 			return pathOutcomeExhausted
 		}
-		observeBalloonCall("get_stats", result, started)
 		r.deferSandbox(entry, expectedEpoch, minWait)
 		return pathOutcomeWaitingIPC
 	}
@@ -162,14 +157,9 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 	err = r.balloon.UpdateBalloon(inflateCtx, entry.uid, nextTarget)
 	inflateCancel()
 	if err != nil {
-		result := metricResultError
-		if errors.Is(err, runtimecontract.ErrSandboxNotFound) {
-			result = metricResultUnsupported
-			r.clearGoneSandboxBalloon(entry)
-			observeBalloonCall("inflate", result, inflateStart)
+		if r.classifyBalloonError("inflate", entry, err, inflateStart, false) {
 			return pathOutcomeExhausted
 		}
-		observeBalloonCall("inflate", result, inflateStart)
 		return r.reconcileInflateErrorLocked(ctx, entry, expectedEpoch, inflated, nextTarget)
 	}
 	observeBalloonCall("inflate", metricResultSuccess, inflateStart)
@@ -268,21 +258,42 @@ func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB i
 	r.mu.Unlock()
 }
 
+// classifyBalloonError classifies a failed balloon IPC, records its metric,
+// and updates entry state when entry is non-nil. terminal is true when the
+// sandbox is gone or the balloon feature is permanently unsupported.
+func (r *Reclaimer) classifyBalloonError(
+	op string,
+	entry *sandboxEntry,
+	err error,
+	started time.Time,
+	allowUnsupported bool,
+) (terminal bool) {
+	result := metricResultError
+	switch {
+	case errors.Is(err, runtimecontract.ErrSandboxNotFound):
+		result = metricResultUnsupported
+		if entry != nil {
+			r.clearGoneSandboxBalloon(entry)
+		}
+		terminal = true
+	case allowUnsupported && (errors.Is(err, runtimecontract.ErrBalloonUnsupported) || errors.Is(err, runtimecontract.ErrBalloonStatsDisabled)):
+		result = metricResultUnsupported
+		if entry != nil {
+			r.markBalloonUnsupported(entry)
+		}
+		terminal = true
+	}
+	observeBalloonCall(op, result, started)
+	return terminal
+}
+
 func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *sandboxEntry) bool {
 	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
 	started := time.Now()
 	cfg, err := r.balloon.GetBalloonConfig(callCtx, entry.uid)
 	cancel()
 	if err != nil {
-		result := metricResultError
-		if errors.Is(err, runtimecontract.ErrSandboxNotFound) {
-			result = metricResultUnsupported
-			r.clearGoneSandboxBalloon(entry)
-		} else if errors.Is(err, runtimecontract.ErrBalloonUnsupported) {
-			result = metricResultUnsupported
-			r.markBalloonUnsupported(entry)
-		}
-		observeBalloonCall("get_config", result, started)
+		r.classifyBalloonError("get_config", entry, err, started, true)
 		return false
 	}
 	observeBalloonCall("get_config", metricResultSuccess, started)
@@ -330,12 +341,7 @@ func (r *Reclaimer) setStatsIntervalLocked(ctx context.Context, entry *sandboxEn
 	err := r.balloon.UpdateBalloonStatsInterval(callCtx, entry.uid, intervalS)
 	cancel()
 	if err != nil {
-		result := metricResultError
-		if errors.Is(err, runtimecontract.ErrBalloonStatsDisabled) || errors.Is(err, runtimecontract.ErrBalloonUnsupported) {
-			result = metricResultUnsupported
-			r.markBalloonUnsupported(entry)
-		}
-		observeBalloonCall("stats_interval", result, started)
+		r.classifyBalloonError("stats_interval", entry, err, started, true)
 		return false
 	}
 	observeBalloonCall("stats_interval", metricResultSuccess, started)

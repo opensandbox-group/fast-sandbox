@@ -82,7 +82,6 @@ type sandboxEntry struct {
 	lastBalloonUpdate     time.Time
 	balloonChecked        bool
 	balloonUnsupported    bool
-	recoveredPending      bool
 	deflatePending        bool
 	deflateUnconfirmed    bool
 	lastGuestOOM          uint64
@@ -267,9 +266,10 @@ func (r *Reclaimer) MarkActive(sandboxUID, source string) {
 	}
 }
 
-// ReconcileRecovered probes live balloons for sandboxes recovered after a
-// Fastlet restart and seeds tracking state only for those still inflated or
-// actively polling statistics, keeping clean VMs zero-overhead below watermark.
+// ReconcileRecovered resets any surviving Firecracker balloons left inflated or
+// actively polling across a Fastlet restart back to 0 MiB and StatsIdleIntervalS
+// without populating r.sandboxes. If aggregate pressure remains above the soft
+// watermark, the normal reclaim loop re-reclaims genuinely idle sandboxes.
 func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string) {
 	if r == nil || r.balloon == nil || len(sandboxUIDs) == 0 {
 		return
@@ -278,72 +278,51 @@ func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string
 		if uid == "" || ctx.Err() != nil {
 			continue
 		}
-		r.reconcileRecoveredSandbox(ctx, uid)
+		r.resetRecoveredBalloon(ctx, uid)
 	}
 }
 
-func (r *Reclaimer) reconcileRecoveredSandbox(ctx context.Context, uid string) {
-	r.mu.Lock()
-	_, tracked := r.sandboxes[uid]
-	r.mu.Unlock()
-	if tracked {
-		return
-	}
-
+func (r *Reclaimer) resetRecoveredBalloon(ctx context.Context, uid string) {
 	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
 	started := time.Now()
 	cfg, err := r.balloon.GetBalloonConfig(callCtx, uid)
 	cancel()
 	if err != nil {
-		if errors.Is(err, runtimecontract.ErrSandboxNotFound) || errors.Is(err, runtimecontract.ErrBalloonUnsupported) {
-			observeBalloonCall("get_config", metricResultUnsupported, started)
-			return
+		if !r.classifyBalloonError("get_config", nil, err, started, true) {
+			klog.V(2).InfoS("failed to probe recovered sandbox balloon", "sandboxUID", uid, "err", err)
 		}
-		observeBalloonCall("get_config", metricResultError, started)
-		klog.V(2).InfoS("failed to probe recovered sandbox balloon", "sandboxUID", uid, "err", err)
 		return
 	}
 	observeBalloonCall("get_config", metricResultSuccess, started)
 
-	unsupported := !cfg.DeflateOnOOM || cfg.StatsPollingIntervalS == 0
-	if cfg.AmountMiB == 0 && (unsupported || !r.needsStatsPark(cfg.StatsPollingIntervalS)) {
-		return
-	}
-
-	var cpuUsec uint64
-	var hasCPU bool
 	if cfg.AmountMiB > 0 {
-		if usec, cpuErr := r.leaves.ReadSandboxCPUUsageUsec(uid); cpuErr == nil {
-			cpuUsec, hasCPU = usec, true
+		deflateCtx, deflateCancel := context.WithTimeout(ctx, wakeDeflateTimeout)
+		deflateStart := time.Now()
+		err := r.balloon.UpdateBalloon(deflateCtx, uid, 0)
+		deflateCancel()
+		if err != nil {
+			if r.classifyBalloonError("deflate", nil, err, deflateStart, true) {
+				return
+			}
+			klog.V(2).InfoS("failed to deflate recovered sandbox balloon", "sandboxUID", uid, "amountMiB", cfg.AmountMiB, "err", err)
+		} else {
+			observeBalloonCall("deflate", metricResultSuccess, deflateStart)
 		}
 	}
 
-	now := r.now()
-	r.mu.Lock()
-	if _, exists := r.sandboxes[uid]; !exists {
-		entry := &sandboxEntry{
-			uid:                   uid,
-			state:                 stateActive,
-			inflatedMiB:           cfg.AmountMiB,
-			lastObservedActualMiB: cfg.AmountMiB,
-			statsInterval:         cfg.StatsPollingIntervalS,
-			balloonChecked:        true,
-			balloonUnsupported:    unsupported,
-			recoveredPending:      true,
+	if cfg.DeflateOnOOM && r.needsStatsPark(cfg.StatsPollingIntervalS) {
+		parkCtx, parkCancel := context.WithTimeout(ctx, balloonCallTimeout)
+		parkStart := time.Now()
+		err := r.balloon.UpdateBalloonStatsInterval(parkCtx, uid, r.config.StatsIdleIntervalS)
+		parkCancel()
+		if err != nil {
+			if !r.classifyBalloonError("stats_interval", nil, err, parkStart, true) {
+				klog.V(2).InfoS("failed to park recovered sandbox balloon stats interval", "sandboxUID", uid, "intervalS", cfg.StatsPollingIntervalS, "err", err)
+			}
+		} else {
+			observeBalloonCall("stats_interval", metricResultSuccess, parkStart)
 		}
-		if cfg.AmountMiB > 0 {
-			entry.state = stateReclaiming
-		}
-		if !unsupported && cfg.StatsPollingIntervalS == r.config.StatsActiveIntervalS {
-			entry.statsActivatedAt = now
-		}
-		if hasCPU {
-			entry.lastCPUUsec, entry.lastCPUSample, entry.hasCPUSample = cpuUsec, now, true
-		}
-		r.sandboxes[uid] = entry
-		r.updateGaugesLocked()
 	}
-	r.mu.Unlock()
 }
 
 // ForgetSandbox removes per-sandbox tracking state once a Sandbox is deleted.
@@ -528,7 +507,6 @@ func (r *Reclaimer) clearGoneSandboxBalloon(entry *sandboxEntry) {
 	r.mu.Lock()
 	entry.balloonChecked = true
 	entry.balloonUnsupported = true
-	entry.recoveredPending = false
 	entry.inflatedMiB = 0
 	entry.lastObservedActualMiB = 0
 	entry.deflateUnconfirmed = false
