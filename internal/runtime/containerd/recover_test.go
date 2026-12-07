@@ -108,7 +108,7 @@ func recoverMetadataFor(slot *fastletnetwork.Slot) *SandboxMetadata {
 func TestRecoverRuntimeResourcesWithoutManagerIsNoOp(t *testing.T) {
 	driver := newTestContainerdRuntime()
 	metadata := recoverMetadataFor(&fastletnetwork.Slot{Owner: fastletnetwork.Owner{SandboxUID: recoverTestSandboxUID}})
-	require.NoError(t, driver.RecoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverNetwork(context.Background(), []*SandboxMetadata{metadata}))
 }
 
 func TestRecoverRuntimeResourcesRetainsMatchingSandbox(t *testing.T) {
@@ -119,12 +119,12 @@ func TestRecoverRuntimeResourcesRetainsMatchingSandbox(t *testing.T) {
 	slot := acquireRecoverSlot(t, manager)
 	metadata := recoverMetadataFor(slot)
 
-	require.NoError(t, driver.RecoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverNetwork(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, manager.Snapshot().Bound, "the bound slot must survive recovery")
 
 	// A Fastlet restart re-runs recovery against the same inventory and
 	// must stay idempotent.
-	require.NoError(t, driver.RecoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverNetwork(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, manager.Snapshot().Bound)
 }
 
@@ -149,7 +149,7 @@ func TestRecoverRuntimeResourcesRejectsDescriptorDrift(t *testing.T) {
 			metadata := recoverMetadataFor(slot)
 			drift.shift(metadata)
 
-			err := driver.RecoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil)
+			err := driver.recoverNetwork(context.Background(), []*SandboxMetadata{metadata})
 			require.ErrorIs(t, err, fastletnetwork.ErrStateInconsistent)
 			require.Equal(t, 1, manager.Snapshot().Bound, "a drift failure must not release the slot")
 		})
@@ -164,8 +164,8 @@ func TestRecoverRuntimeResourcesSkipsNilInventoryEntries(t *testing.T) {
 	slot := acquireRecoverSlot(t, manager)
 	metadata := recoverMetadataFor(slot)
 
-	require.NoError(t, driver.RecoverRuntimeResources(context.Background(),
-		[]*SandboxMetadata{nil, metadata, nil}, nil))
+	require.NoError(t, driver.recoverNetwork(context.Background(),
+		[]*SandboxMetadata{nil, metadata, nil}))
 	require.Equal(t, 1, manager.Snapshot().Bound)
 }
 
@@ -182,7 +182,7 @@ func TestRecoverRuntimeResourcesFencesStaleOwnerGeneration(t *testing.T) {
 	metadata := recoverMetadataFor(slot)
 	metadata.Config.Identity.InstanceGeneration = 2
 
-	err := driver.RecoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil)
+	err := driver.recoverNetwork(context.Background(), []*SandboxMetadata{metadata})
 	require.ErrorIs(t, err, fastletnetwork.ErrStateInconsistent)
 	require.Equal(t, 1, manager.Snapshot().Bound)
 }
@@ -199,6 +199,6 @@ func TestRecoverRuntimeResourcesDefaultsMissingIdentityCounters(t *testing.T) {
 	metadata.Config.Identity.InstanceGeneration = 0
 	metadata.Config.Identity.AssignmentAttempt = 0
 
-	require.NoError(t, driver.RecoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, driver.recoverNetwork(context.Background(), []*SandboxMetadata{metadata}))
 	require.Equal(t, 1, manager.Snapshot().Bound)
 }

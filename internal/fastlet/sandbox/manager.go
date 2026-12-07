@@ -20,6 +20,7 @@ import (
 	"fast-sandbox/internal/fastletsettings"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/pkg/util/idgen"
 )
 
@@ -52,7 +53,9 @@ type SandboxManager struct {
 	// routeMu orders route writes and removal before runtime/network cleanup.
 	// Acquire it before mu; never wait for routeMu while holding mu.
 	routeMu                     sync.Mutex
-	runtime                     RuntimeDriver
+	runtime                     runtimecontract.NodeDriver
+	legacyRuntime               RuntimeDriver
+	backend                     runtimecontract.Backend
 	runtimeName                 string
 	capacity                    int
 	runtimeProfileHash          string
@@ -126,9 +129,10 @@ func NewSandboxManager(runtime RuntimeDriver) *SandboxManager {
 	return manager
 }
 
-func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerConfig) (*SandboxManager, error) {
-	if runtime == nil {
-		return nil, ErrRuntimeNotInitialized
+func NewSandboxManagerWithConfig(runtime runtimecontract.NodeDriver, config SandboxManagerConfig) (*SandboxManager, error) {
+	backend, legacy, err := backendForNode(runtime)
+	if err != nil {
+		return nil, err
 	}
 	if config.Capacity <= 0 {
 		return nil, fmt.Errorf("%w: capacity must be greater than zero", ErrInvalidConfig)
@@ -184,10 +188,7 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 	} else if profile != nil && profile.ResourceMode() == apiv1alpha2.SandboxResourceModeResourceAware {
 		return nil, fmt.Errorf("%w: ResourceAware profile requires resource admission settings", ErrInvalidConfig)
 	}
-	var cacheSource fastletcache.ImageSource
-	if source, ok := runtime.(RuntimeArtifactCache); ok {
-		cacheSource = source
-	}
+	cacheSource := cacheForBackend(runtime, backend)
 	protection := fastletcache.NewProtectionIndex(config.Clock.Now)
 	warmImageStates := make(map[string]fastletapi.WarmImageState, len(config.WarmImages))
 	for _, image := range config.WarmImages {
@@ -200,7 +201,7 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 		}
 	}
 	manager := &SandboxManager{
-		runtime: runtime, runtimeName: string(config.RuntimeName), capacity: config.Capacity,
+		runtime: runtime, legacyRuntime: legacy, backend: backend, runtimeName: string(config.RuntimeName), capacity: config.Capacity,
 		runtimeProfileHash: config.RuntimeProfileHash,
 		resourceProfile:    profile, resourceProfileHash: resourceHash,
 		resourceAdmission: resourceAdmission, resourceEpoch: resourceEpoch, resourceLastUsed: -1,
@@ -241,8 +242,8 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 	if len(m.warmImages) == 0 {
 		return nil
 	}
-	cache, ok := m.runtime.(RuntimeArtifactCache)
-	if !ok {
+	cache := cacheForBackend(m.runtime, m.backend)
+	if cache == nil {
 		return ErrUnsupportedRuntime
 	}
 	semaphore := make(chan struct{}, 2)
@@ -522,7 +523,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		klog.ErrorS(routeErr, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
 		return
 	}
-	err := m.runtime.DeleteSandbox(ctx, sandboxID)
+	err := m.deleteRuntimeSandbox(ctx, expected.Config.Identity)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -689,8 +690,8 @@ func (m *SandboxManager) recordTerminalCleanupError(sandboxID string, expected *
 }
 
 func (m *SandboxManager) ListImages(ctx context.Context) ([]string, error) {
-	cache, ok := m.runtime.(RuntimeArtifactCache)
-	if !ok {
+	cache := cacheForBackend(m.runtime, m.backend)
+	if cache == nil {
 		return nil, ErrUnsupportedRuntime
 	}
 	return cache.ListImages(ctx)
@@ -738,7 +739,7 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 			if runtimeObservation.State == fastletapi.RuntimeStateReady && strings.EqualFold(strings.TrimSpace(inspected.Phase), "stopped") {
 				runtimeObservation.State = fastletapi.RuntimeStateFailed
 				dataPlaneObservation.State = fastletapi.DataPlaneStateFailed
-				dataPlaneObservation.Message = "runtime reported stopped"
+				dataPlaneObservation.Message = runtimeStoppedMessage
 				if checker, ok := m.runtime.(interface{ SandboxRuntimeExited(string) bool }); ok && checker.SandboxRuntimeExited(sandboxID) {
 					m.preserveExitedRuntime(ctx, sandboxID, identity, "runtime reported stopped and its dedicated cgroup is empty")
 				}

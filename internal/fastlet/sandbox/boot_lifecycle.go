@@ -198,7 +198,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		// the same regardless of the delivery path.
 		klog.InfoS("sandbox artifacts delivered; booting runtime", "sandboxID", uid, "image", input.Sandbox.Desired.Image)
 		bootCtx, cancel := context.WithTimeout(ctx, imageBootTimeout)
-		result, ensureErr := m.runtime.EnsureSandbox(bootCtx, input)
+		result, ensureErr := m.ensureRuntimeSandbox(bootCtx, input)
 		cancel()
 		if ensureErr != nil {
 			if errors.Is(ensureErr, ErrImageNotReady) {

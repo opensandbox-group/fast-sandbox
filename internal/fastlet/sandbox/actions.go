@@ -291,7 +291,7 @@ func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected 
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("remove route after FailSandbox: %v", err))
 		return
 	}
-	if err := m.runtime.DeleteSandbox(ctx, sandboxUID); err != nil {
+	if err := m.deleteRuntimeSandbox(ctx, expected.Config.Identity); err != nil {
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("delete runtime after FailSandbox: %v", err))
 		return
 	}

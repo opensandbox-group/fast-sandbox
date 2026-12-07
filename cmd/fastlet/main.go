@@ -84,7 +84,7 @@ func main() {
 	klog.InfoS("runtime resolved", "runtime", runtimeName, "socket", runtimeSocket, "settingsDir", startup.settingsDir)
 
 	ctx := context.Background()
-	var rt runtimecontract.Driver
+	var rt runtimecontract.NodeDriver
 
 	rt, _, err = runtimefactory.New(runtimecatalog.Builtin(), runtimefactory.NewHostCapabilityProber()).CreateProfile(ctx, runtimeProfile, runtimeSocket)
 
@@ -214,7 +214,7 @@ func main() {
 // use a dedicated netns: slot CIDR conflict detection, the network manager,
 // and the driver binding. It is a no-op otherwise. Fatal misconfigurations
 // exit the process, matching main's startup posture.
-func setupFastletNetwork(ctx context.Context, rt runtimecontract.Driver, podUID string, runtimeProfile runtimecatalog.RuntimeProfile) *fastletnetwork.Manager {
+func setupFastletNetwork(ctx context.Context, rt runtimecontract.NodeDriver, podUID string, runtimeProfile runtimecatalog.RuntimeProfile) *fastletnetwork.Manager {
 	if !runtimeProfile.UsesFastletNetNS() {
 		return nil
 	}
@@ -472,7 +472,7 @@ type runtimeCgroupConfigurable interface {
 }
 
 func configureRuntimeCgroups(
-	rt runtimecontract.Driver,
+	rt runtimecontract.NodeDriver,
 	settings *fastletsettings.ResourceAdmissionSettings,
 	podUID string,
 ) (*podcgroup.RuntimeManager, error) {

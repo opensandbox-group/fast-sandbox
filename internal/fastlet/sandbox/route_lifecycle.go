@@ -32,7 +32,7 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 	var suspended []RoutePublication
 	for _, sandbox := range m.sandboxes {
 		if sandbox.RecoveryRequired {
-			if sandbox.BootRecoveryPending && runtimeCreatedPhase(sandbox.Phase) {
+			if (m.backend.Runtime != nil || sandbox.BootRecoveryPending) && runtimeCreatedPhase(sandbox.Phase) {
 				suspended = append(suspended, suspendedRoutePublication(sandbox.Config.Identity))
 			} else if !sandbox.BootRecoveryPending {
 				pendingInfra = true
@@ -65,7 +65,7 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		if !allowed {
 			continue
 		}
-		publication, err := m.routePublication(&metadata[index])
+		publication, err := m.routePublication(ctx, &metadata[index])
 		if err != nil {
 			m.MarkProxyRouteUnavailable()
 			return err
@@ -97,16 +97,12 @@ func (m *SandboxManager) MarkProxyRouteUnavailable() {
 	m.mu.Unlock()
 }
 
-func (m *SandboxManager) routePublication(metadata *SandboxMetadata) (RoutePublication, error) {
+func (m *SandboxManager) routePublication(ctx context.Context, metadata *SandboxMetadata) (RoutePublication, error) {
 	if m.routePublisher == nil {
 		return RoutePublication{}, nil
 	}
-	provider, ok := m.runtime.(AccessDescriptorProvider)
-	if !ok {
-		return RoutePublication{}, fmt.Errorf("runtime does not provide an AccessDescriptor")
-	}
 	identity := metadata.Config.Identity
-	access, err := provider.GetAccessDescriptor(identity.SandboxUID)
+	access, err := m.runtimeAccess(ctx, identity)
 	if err != nil {
 		return RoutePublication{}, fmt.Errorf("resolve runtime AccessDescriptor: %w", err)
 	}
@@ -151,7 +147,7 @@ func (m *SandboxManager) publishRoute(ctx context.Context, metadata *SandboxMeta
 	snapshot := *metadata
 	snapshot.InfraServices = slices.Clone(metadata.InfraServices)
 	m.mu.RUnlock()
-	publication, err := m.routePublication(&snapshot)
+	publication, err := m.routePublication(ctx, &snapshot)
 	if err != nil {
 		m.MarkProxyRouteUnavailable()
 		return err
@@ -202,8 +198,8 @@ func (m *SandboxManager) refreshRuntimeRecovery(ctx context.Context, identity fa
 }
 
 func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fastletapi.SandboxIdentity, retry bool) (observed *SandboxMetadata, inspectErr error) {
-	reconciler, supported := m.runtime.(runtimecontract.RecoveryReconciler)
-	if !supported {
+	reconciler := m.runtimeRecoveryReconciler()
+	if m.backend.Runtime == nil && reconciler == nil {
 		return observed, inspectErr
 	}
 	m.recoveryMu.Lock()
@@ -221,11 +217,11 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		}
 	}
 	m.mu.RUnlock()
-	observed, inspectErr = m.runtime.InspectSandbox(ctx, identity.SandboxUID)
+	observed, inspectErr = m.inspectRuntimeSandbox(ctx, identity)
 	if inspectErr != nil {
 		return nil, inspectErr
 	}
-	if observed == nil || !runtimecontract.SameRuntimeIdentity(observed.Config.Identity, identity) {
+	if observed == nil || (m.backend.Runtime == nil && !runtimecontract.SameRuntimeIdentity(observed.Config.Identity, identity)) {
 		return nil, errors.New("runtime inspection returned no matching owner")
 	}
 	if !observed.RecoveryRequired && observed.Phase == sandboxStateRuntimeFailed {
@@ -245,6 +241,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 	wasRequired := metadata.RecoveryRequired
 	metadata.RecoveryRequired = observed.RecoveryRequired
 	metadata.BootRecoveryPending = observed.BootRecoveryPending
+	metadata.Observation = observed.Observation
 	if observed.RecoveryRequired {
 		metadata.RuntimeMessage = observed.RuntimeMessage
 	} else if wasRequired {
@@ -259,7 +256,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 			m.MarkProxyRouteUnavailable()
 			klog.ErrorS(err, "cannot withdraw route during runtime recovery", "sandboxID", identity.SandboxUID)
 		}
-		if retry {
+		if retry && reconciler != nil {
 			m.startRuntimeRecovery(metadata, reconciler)
 		}
 	} else if restartDataPlane {
@@ -275,7 +272,7 @@ func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata S
 	observed, err := m.observeRuntimeRecovery(ctx, metadata.Config.Identity, true)
 	if observed == nil && err == nil {
 		// Runtimes without recovery support and terminal phases still need one probe.
-		observed, err = m.runtime.InspectSandbox(ctx, metadata.Config.Identity.SandboxUID)
+		observed, err = m.inspectRuntimeSandbox(ctx, metadata.Config.Identity)
 	}
 	if err != nil {
 		observed = nil
@@ -290,6 +287,10 @@ func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata S
 
 func applyRecoveryObservation(metadata *SandboxMetadata, runtime fastletapi.RuntimeObservation, dataPlane fastletapi.DataPlaneObservation) (fastletapi.RuntimeObservation, fastletapi.DataPlaneObservation) {
 	if metadata.RecoveryRequired {
+		if metadata.Observation == runtimecontract.RuntimeExited {
+			return fastletapi.RuntimeObservation{State: fastletapi.RuntimeStateFailed, Message: runtimeStoppedMessage},
+				fastletapi.DataPlaneObservation{State: fastletapi.DataPlaneStateFailed, Message: runtimeStoppedMessage}
+		}
 		return fastletapi.RuntimeObservation{State: fastletapi.RuntimeStateUnavailable, Message: metadata.RuntimeMessage},
 			fastletapi.DataPlaneObservation{State: fastletapi.DataPlaneStateUnavailable, Message: "runtime recovery required"}
 	}

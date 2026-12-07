@@ -2,7 +2,7 @@ package containerd
 
 import runtimecontract "fast-sandbox/internal/runtime/contract"
 
-type SandboxMetadata = runtimecontract.Metadata
+type SandboxMetadata = runtimecontract.RuntimeSnapshot
 type RuntimeConfig = runtimecontract.Config
 type CapabilityReport = runtimecontract.CapabilityReport
 

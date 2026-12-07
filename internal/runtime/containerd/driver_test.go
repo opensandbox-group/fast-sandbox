@@ -497,23 +497,10 @@ func TestContainerdRuntime_CreateSandbox_Validation(t *testing.T) {
 	}
 }
 
-func TestContainerdRuntime_DeleteSandbox_NotFound(t *testing.T) {
-	// Note: With nil client, this will panic. Test documents this behavior.
-	cr := &Driver{
-		client: nil,
-	}
-
-	panicked := false
-	defer func() {
-		if r := recover(); r != nil {
-			panicked = true
-		}
-	}()
-
-	ctx := context.Background()
-	err := cr.DeleteSandbox(ctx, "non-existent-sandbox")
-
-	assert.True(t, panicked || err != nil, "DeleteSandbox should panic or error without initialized client")
+func TestContainerdRuntime_DeleteSandbox_NotInitialized(t *testing.T) {
+	driver := &Driver{}
+	ref := fastletapi.SandboxInstanceRef{SandboxUID: "sandbox"}
+	assert.ErrorIs(t, driver.DeleteSandbox(t.Context(), ref), ErrRuntimeNotInitialized)
 }
 
 func TestContainerdRuntime_prepareLabels(t *testing.T) {

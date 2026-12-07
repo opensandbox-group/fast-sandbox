@@ -26,7 +26,7 @@ func New(catalog *runtimecatalog.Catalog, prober CapabilityProber) *Factory {
 
 // CreateProfile constructs a driver from the immutable runtime plan delivered
 // to Fastlet. It deliberately does not resolve the built-in catalog again.
-func (f *Factory) CreateProfile(ctx context.Context, profile runtimecatalog.RuntimeProfile, socketPath string) (RuntimeDriver, CapabilityReport, error) {
+func (f *Factory) CreateProfile(ctx context.Context, profile runtimecatalog.RuntimeProfile, socketPath string) (NodeDriver, CapabilityReport, error) {
 	report := f.prober.Probe(ctx, profile, socketPath)
 	if report.State == runtimecatalog.CapabilityUnsupported || report.State == runtimecatalog.CapabilityDegraded {
 		return nil, report, fmt.Errorf("%w: %s: %s", ErrRuntimeCapabilityUnavailable, report.Reason, report.Message)
@@ -54,7 +54,7 @@ func (f *Factory) CreateProfile(ctx context.Context, profile runtimecatalog.Runt
 	return driver, report, nil
 }
 
-func buildDriver(profile runtimecatalog.RuntimeProfile) (RuntimeDriver, error) {
+func buildDriver(profile runtimecatalog.RuntimeProfile) (NodeDriver, error) {
 	switch profile.Driver {
 	case runtimecatalog.DriverKindContainerd:
 		return containerd.New(profile)

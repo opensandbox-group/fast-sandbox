@@ -44,6 +44,7 @@ type RuntimeSnapshot struct {
 type Sandbox = RuntimeSnapshot
 
 type Metadata struct {
+	Observation RuntimeObservation
 	// RecoveryRequired keeps a live runtime unavailable without declaring it
 	// dead or allowing destructive cleanup. Reconciliation must clear the fence.
 	RecoveryRequired    bool
@@ -73,15 +74,19 @@ type Metadata struct {
 	ActionBindingStatuses  []fastletapi.ActionBindingStatus
 }
 
-type Driver interface {
+type NodeDriver interface {
 	Initialize(ctx context.Context, socketPath string) error
 	SetNamespace(ns string)
 	ProbeCapabilities(ctx context.Context) CapabilityReport
+	Close() error
+}
+
+type Driver interface {
+	NodeDriver
 	EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*Metadata, error)
 	InspectSandbox(ctx context.Context, sandboxID string) (*Metadata, error)
 	DeleteSandbox(ctx context.Context, sandboxID string) error
 	ListManagedSandboxes(ctx context.Context) ([]*Metadata, error)
-	Close() error
 }
 
 type ArtifactCache interface {
@@ -311,13 +316,20 @@ type CapabilityProber interface {
 }
 
 func ValidateProfile(existing *Metadata, requested *fastletapi.RuntimeSandboxConfig) error {
+	if existing == nil {
+		return ValidateConfigProfile(nil, requested)
+	}
+	return ValidateConfigProfile(&existing.Config, requested)
+}
+
+func ValidateConfigProfile(existing, requested *fastletapi.RuntimeSandboxConfig) error {
 	if existing == nil || requested == nil {
 		return fmt.Errorf("%w: existing and requested runtime specs are required", ErrSandboxProfileMismatch)
 	}
-	if existing.Config.Desired.RuntimeProfileHash != requested.Desired.RuntimeProfileHash ||
-		existing.Config.Desired.ResourceProfileHash != requested.Desired.ResourceProfileHash ||
-		existing.Config.Desired.InfraRevision != requested.Desired.InfraRevision ||
-		existing.Config.Limits != requested.Limits {
+	if existing.Desired.RuntimeProfileHash != requested.Desired.RuntimeProfileHash ||
+		existing.Desired.ResourceProfileHash != requested.Desired.ResourceProfileHash ||
+		existing.Desired.InfraRevision != requested.Desired.InfraRevision ||
+		existing.Limits != requested.Limits {
 		return fmt.Errorf("%w: existing runtime identity %q has different runtime/resource profile", ErrSandboxProfileMismatch, requested.Identity.SandboxUID)
 	}
 	return nil
