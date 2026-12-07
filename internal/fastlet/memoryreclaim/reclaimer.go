@@ -82,6 +82,7 @@ type sandboxEntry struct {
 	lastBalloonUpdate     time.Time
 	balloonChecked        bool
 	balloonUnsupported    bool
+	recoveredPending      bool
 	deflatePending        bool
 	deflateUnconfirmed    bool
 	lastGuestOOM          uint64
@@ -266,6 +267,85 @@ func (r *Reclaimer) MarkActive(sandboxUID, source string) {
 	}
 }
 
+// ReconcileRecovered probes live balloons for sandboxes recovered after a
+// Fastlet restart and seeds tracking state only for those still inflated or
+// actively polling statistics, keeping clean VMs zero-overhead below watermark.
+func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string) {
+	if r == nil || r.balloon == nil || len(sandboxUIDs) == 0 {
+		return
+	}
+	for _, uid := range sandboxUIDs {
+		if uid == "" || ctx.Err() != nil {
+			continue
+		}
+		r.reconcileRecoveredSandbox(ctx, uid)
+	}
+}
+
+func (r *Reclaimer) reconcileRecoveredSandbox(ctx context.Context, uid string) {
+	r.mu.Lock()
+	_, tracked := r.sandboxes[uid]
+	r.mu.Unlock()
+	if tracked {
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
+	started := time.Now()
+	cfg, err := r.balloon.GetBalloonConfig(callCtx, uid)
+	cancel()
+	if err != nil {
+		if errors.Is(err, runtimecontract.ErrSandboxNotFound) || errors.Is(err, runtimecontract.ErrBalloonUnsupported) {
+			observeBalloonCall("get_config", metricResultUnsupported, started)
+			return
+		}
+		observeBalloonCall("get_config", metricResultError, started)
+		klog.V(2).InfoS("failed to probe recovered sandbox balloon", "sandboxUID", uid, "err", err)
+		return
+	}
+	observeBalloonCall("get_config", metricResultSuccess, started)
+
+	unsupported := !cfg.DeflateOnOOM || cfg.StatsPollingIntervalS == 0
+	if cfg.AmountMiB == 0 && (unsupported || !r.needsStatsPark(cfg.StatsPollingIntervalS)) {
+		return
+	}
+
+	var cpuUsec uint64
+	var hasCPU bool
+	if cfg.AmountMiB > 0 {
+		if usec, cpuErr := r.leaves.ReadSandboxCPUUsageUsec(uid); cpuErr == nil {
+			cpuUsec, hasCPU = usec, true
+		}
+	}
+
+	now := r.now()
+	r.mu.Lock()
+	if _, exists := r.sandboxes[uid]; !exists {
+		entry := &sandboxEntry{
+			uid:                   uid,
+			state:                 stateActive,
+			inflatedMiB:           cfg.AmountMiB,
+			lastObservedActualMiB: cfg.AmountMiB,
+			statsInterval:         cfg.StatsPollingIntervalS,
+			balloonChecked:        true,
+			balloonUnsupported:    unsupported,
+			recoveredPending:      true,
+		}
+		if cfg.AmountMiB > 0 {
+			entry.state = stateReclaiming
+		}
+		if !unsupported && cfg.StatsPollingIntervalS == r.config.StatsActiveIntervalS {
+			entry.statsActivatedAt = now
+		}
+		if hasCPU {
+			entry.lastCPUUsec, entry.lastCPUSample, entry.hasCPUSample = cpuUsec, now, true
+		}
+		r.sandboxes[uid] = entry
+		r.updateGaugesLocked()
+	}
+	r.mu.Unlock()
+}
+
 // ForgetSandbox removes per-sandbox tracking state once a Sandbox is deleted.
 func (r *Reclaimer) ForgetSandbox(sandboxUID string) {
 	if r == nil || sandboxUID == "" {
@@ -448,6 +528,7 @@ func (r *Reclaimer) clearGoneSandboxBalloon(entry *sandboxEntry) {
 	r.mu.Lock()
 	entry.balloonChecked = true
 	entry.balloonUnsupported = true
+	entry.recoveredPending = false
 	entry.inflatedMiB = 0
 	entry.lastObservedActualMiB = 0
 	entry.deflateUnconfirmed = false

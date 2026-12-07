@@ -357,3 +357,34 @@ func TestRunActivityWatcher(t *testing.T) {
 		require.Less(t, timestamps[2].Sub(timestamps[1]), 90*time.Millisecond)
 	})
 }
+
+func TestReclaimerReconcileRecovered(t *testing.T) {
+	h := newTestHarness(t, 500, 1000)
+	h.seedBalloon("sb-proxy", 512, 65535, 1024)
+	h.seedBalloon("sb-cpu", 512, 2, 1024)
+	h.seedBalloon("sb-clean", 0, 65535, 1500)
+	h.leaves.cpuUsec["sb-proxy"], h.leaves.cpuUsec["sb-cpu"] = 1_000, 1_000
+
+	h.rec.ReconcileRecovered(context.Background(), []string{"sb-proxy", "sb-cpu", "sb-clean"})
+	require.Equal(t, 512, h.entryView("sb-proxy").inflatedMiB)
+	require.Equal(t, 512, h.entryView("sb-cpu").inflatedMiB)
+	require.False(t, h.entryView("sb-clean").exists)
+
+	// Below-watermark MarkActive immediately deflates the recovered VM.
+	h.rec.MarkActive("sb-proxy", "fastlet_proxy")
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-proxy")
+	require.Equal(t, []int{0}, h.balloon.updateCalls["sb-proxy"])
+
+	// Above watermark before entering lister (infra-pending): entry is preserved and CPU rebound deflates.
+	h.agg.setUsage(850, 1000)
+	h.stepAfter(2 * time.Second)
+	require.True(t, h.entryView("sb-cpu").exists)
+	h.agg.setUsage(500, 1000)
+	h.addCPU("sb-cpu", 500_000)
+	h.stepAfter(2 * time.Second)
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-cpu")
+	require.Equal(t, []int{65535}, h.balloon.intervalCalls["sb-cpu"])
+	require.Equal(t, []int{0}, h.balloon.updateCalls["sb-cpu"])
+}

@@ -170,8 +170,7 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 			return pathOutcomeExhausted
 		}
 		observeBalloonCall("inflate", result, inflateStart)
-		r.deferSandbox(entry, expectedEpoch, minWait)
-		return pathOutcomeWaitingIPC
+		return r.reconcileInflateErrorLocked(ctx, entry, expectedEpoch, inflated, nextTarget)
 	}
 	observeBalloonCall("inflate", metricResultSuccess, inflateStart)
 
@@ -204,6 +203,58 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 	return pathOutcomeReclaimed
 }
 
+// reconcileInflateErrorLocked resolves ambiguous UpdateBalloon errors by
+// re-reading GET /balloon under opMu. If the probe also fails transiently, it
+// clears balloonChecked and conservatively raises inflatedMiB so subsequent
+// wakes, snapshots, and reclaim cycles re-probe or issue an idempotent deflate.
+func (r *Reclaimer) reconcileInflateErrorLocked(
+	ctx context.Context,
+	entry *sandboxEntry,
+	expectedEpoch uint64,
+	prevInflated, attemptedTarget int,
+) pathOutcome {
+	reconcileCtx := context.WithoutCancel(ctx)
+	probed := r.probeBalloonCapabilityLocked(reconcileCtx, entry)
+
+	now := r.now()
+	r.mu.Lock()
+	unsupported := entry.balloonUnsupported
+	if probed {
+		if entry.inflatedMiB > prevInflated {
+			entry.deflateUnconfirmed = false
+			entry.lastBalloonUpdate = now
+		}
+	} else if !unsupported {
+		entry.balloonChecked = false
+		if attemptedTarget > entry.inflatedMiB {
+			entry.inflatedMiB = attemptedTarget
+			entry.deflateUnconfirmed = false
+			entry.lastBalloonUpdate = now
+			r.updateGaugesLocked()
+		}
+	}
+	reconciledInflated := entry.inflatedMiB
+	eligible := r.isEntryEligibleLocked(entry, expectedEpoch)
+	snapshotting := entry.snapshotting
+	if eligible && reconciledInflated > prevInflated && entry.state != stateReclaiming {
+		entry.state = stateReclaiming
+		r.updateGaugesLocked()
+	}
+	r.mu.Unlock()
+
+	if !eligible && !snapshotting {
+		rollbackCtx, rollbackCancel := context.WithTimeout(reconcileCtx, wakeDeflateTimeout)
+		r.deflateAndParkLocked(rollbackCtx, entry)
+		rollbackCancel()
+		return pathOutcomeWaitingIPC
+	}
+	if unsupported && reconciledInflated == 0 {
+		return pathOutcomeExhausted
+	}
+	r.deferSandbox(entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
+	return pathOutcomeWaitingIPC
+}
+
 func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB int) {
 	r.mu.Lock()
 	if actualMiB > entry.lastObservedActualMiB {
@@ -224,7 +275,10 @@ func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *san
 	cancel()
 	if err != nil {
 		result := metricResultError
-		if errors.Is(err, runtimecontract.ErrBalloonUnsupported) || errors.Is(err, runtimecontract.ErrSandboxNotFound) {
+		if errors.Is(err, runtimecontract.ErrSandboxNotFound) {
+			result = metricResultUnsupported
+			r.clearGoneSandboxBalloon(entry)
+		} else if errors.Is(err, runtimecontract.ErrBalloonUnsupported) {
 			result = metricResultUnsupported
 			r.markBalloonUnsupported(entry)
 		}
@@ -250,6 +304,8 @@ func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *san
 
 	now := r.now()
 	r.mu.Lock()
+	wasChecked := entry.balloonChecked
+	prevInflated := entry.inflatedMiB
 	entry.balloonChecked = true
 	entry.statsInterval = cfg.StatsPollingIntervalS
 	if cfg.StatsPollingIntervalS == r.config.StatsActiveIntervalS {
@@ -258,8 +314,10 @@ func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *san
 		entry.statsActivatedAt = time.Time{}
 	}
 	entry.inflatedMiB = cfg.AmountMiB
-	entry.lastObservedActualMiB = cfg.AmountMiB
-	if cfg.AmountMiB > 0 {
+	if !wasChecked || cfg.AmountMiB < entry.lastObservedActualMiB {
+		entry.lastObservedActualMiB = cfg.AmountMiB
+	}
+	if cfg.AmountMiB != prevInflated {
 		r.updateGaugesLocked()
 	}
 	r.mu.Unlock()

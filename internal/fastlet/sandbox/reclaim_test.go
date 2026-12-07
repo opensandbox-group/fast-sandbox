@@ -16,6 +16,7 @@ type fakeMemoryReclaimHooks struct {
 	mu           sync.Mutex
 	activeCalls  []string
 	forgotCalls  []string
+	reconciled   []string
 	snapBegun    []string
 	snapReleased int
 	snapErr      error
@@ -31,6 +32,12 @@ func (f *fakeMemoryReclaimHooks) MarkActive(sandboxUID, source string) {
 func (f *fakeMemoryReclaimHooks) ForgetSandbox(sandboxUID string) {
 	f.mu.Lock()
 	f.forgotCalls = append(f.forgotCalls, sandboxUID)
+	f.mu.Unlock()
+}
+
+func (f *fakeMemoryReclaimHooks) ReconcileRecovered(_ context.Context, sandboxUIDs []string) {
+	f.mu.Lock()
+	f.reconciled = append(f.reconciled, sandboxUIDs...)
 	f.mu.Unlock()
 }
 
@@ -114,4 +121,26 @@ func TestSandboxManagerSnapshotReleasesFenceOnError(t *testing.T) {
 		defer hooks.mu.Unlock()
 		return len(hooks.snapBegun) == 1 && hooks.snapReleased == 1
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestSandboxManagerRecoverReconcilesMemoryReclaim(t *testing.T) {
+	rt := newSnapshotRuntime()
+	rt.managed = []*SandboxMetadata{
+		{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "uid-live"}}, Phase: sandboxStateRunning},
+		{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "uid-fenced"}}, Phase: sandboxStateRunning, RecoveryRequired: true},
+		{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "uid-failed"}}, Phase: sandboxStateRuntimeFailed},
+	}
+	manager, err := NewSandboxManagerWithConfig(rt, SandboxManagerConfig{Capacity: 4, RecoverOnStart: true})
+	require.NoError(t, err)
+	defer manager.Close()
+
+	hooks := &fakeMemoryReclaimHooks{}
+	manager.SetMemoryReclaimHooks(hooks)
+	require.NoError(t, manager.Recover(context.Background()))
+	require.Equal(t, []string{"uid-live"}, hooks.reconciled)
+
+	manager.mu.Lock()
+	manager.setCommitmentPhaseLocked(manager.sandboxes["uid-live"], sandboxStateRuntimeFailed)
+	manager.mu.Unlock()
+	require.Equal(t, []string{"uid-live"}, hooks.forgotCalls)
 }

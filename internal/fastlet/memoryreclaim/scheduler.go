@@ -119,10 +119,17 @@ func (r *Reclaimer) sampleAndRankCandidates(ctx context.Context, running []Manag
 
 	var candidates []reclaimCandidate
 	var toWake []*sandboxEntry
+	var pendingWake []*sandboxEntry
 
 	r.mu.Lock()
 	for uid, entry := range r.sandboxes {
 		if _, alive := liveSet[uid]; !alive && !entry.snapshotting {
+			if entry.recoveredPending {
+				if entry.inflatedMiB > 0 {
+					pendingWake = append(pendingWake, entry)
+				}
+				continue
+			}
 			delete(r.sandboxes, uid)
 		}
 	}
@@ -141,6 +148,9 @@ func (r *Reclaimer) sampleAndRankCandidates(ctx context.Context, running []Manag
 
 	for _, entry := range toWake {
 		r.launchAsyncDeflate(entry, "cpu_rebound")
+	}
+	if len(pendingWake) > 0 {
+		r.checkInflatedSandboxesWakeUp(ctx, pendingWake)
 	}
 
 	// Prefer already-activated sandboxes whose stats wait window has elapsed so
@@ -164,6 +174,7 @@ func (r *Reclaimer) classifySandboxLocked(
 	now time.Time,
 ) (*reclaimCandidate, *sandboxEntry) {
 	entry := r.getOrCreateEntryLocked(sb.SandboxUID, sb.MemoryMiB)
+	entry.recoveredPending = false
 	if sb.MemoryMiB > 0 {
 		entry.memoryMiB = sb.MemoryMiB
 	}

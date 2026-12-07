@@ -17,12 +17,13 @@ type RunningSandboxMemory struct {
 // into SandboxManager without importing a concrete reclaimer implementation.
 //
 // Lock ordering: ForgetSandbox may be invoked while SandboxManager.mu is held
-// and MUST NOT call back into SandboxManager. MarkActive and BeginSnapshot are
-// always invoked without SandboxManager.mu held.
+// and MUST NOT call back into SandboxManager. MarkActive, BeginSnapshot, and
+// ReconcileRecovered are always invoked without SandboxManager.mu held.
 type MemoryReclaimHooks interface {
 	MarkActive(sandboxUID, source string)
 	ForgetSandbox(sandboxUID string)
 	BeginSnapshot(ctx context.Context, sandboxUID string) (release func(), err error)
+	ReconcileRecovered(ctx context.Context, sandboxUIDs []string)
 }
 
 // SetMemoryReclaimHooks installs optional L1 soft memory reclamation hooks.
@@ -37,6 +38,23 @@ func (m *SandboxManager) memoryReclaimHooks() MemoryReclaimHooks {
 	hooks := m.reclaimHooks
 	m.mu.RUnlock()
 	return hooks
+}
+
+func (m *SandboxManager) reconcileRecoveredMemoryReclaim(ctx context.Context, recovered map[string]*SandboxMetadata) {
+	hooks := m.memoryReclaimHooks()
+	if hooks == nil || len(recovered) == 0 {
+		return
+	}
+	uids := make([]string, 0, len(recovered))
+	for uid, metadata := range recovered {
+		if metadata == nil || metadata.Phase == sandboxStateRuntimeFailed || metadata.RecoveryRequired {
+			continue
+		}
+		uids = append(uids, uid)
+	}
+	if len(uids) > 0 {
+		hooks.ReconcileRecovered(ctx, uids)
+	}
 }
 
 // ListRunningSandboxesForReclaim returns all currently running, non-fenced

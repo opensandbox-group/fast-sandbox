@@ -401,3 +401,54 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 		require.Zero(t, s3.backoffStep)
 	})
 }
+
+func TestReclaimerAmbiguousInflateErrorReconciliation(t *testing.T) {
+	t.Run("reconciles_applied_target_and_advances", func(t *testing.T) {
+		h := newTestHarness(t, 850, 1000)
+		h.addSandbox("sb-ambig", 4096, 3000, 0)
+		h.activateStats()
+
+		h.balloon.updateApplyThenErr["sb-ambig"] = context.DeadlineExceeded
+		h.stepAfter(2 * time.Second)
+		require.Equal(t, 512, h.entryView("sb-ambig").inflatedMiB)
+
+		h.stepN(2, 2*time.Second)
+		require.Equal(t, []int{512, 1024}, h.balloon.updateCalls["sb-ambig"])
+		h.rec.MarkActive("sb-ambig", "fastlet_proxy")
+		h.rec.wakeWG.Wait()
+		h.assertDeflatedParked("sb-ambig")
+	})
+
+	t.Run("rolls_back_racing_mark_active", func(t *testing.T) {
+		h := newTestHarness(t, 850, 1000)
+		h.addSandbox("sb-race", 2048, 1500, 0)
+		h.activateStats()
+
+		h.balloon.updateApplyThenErr["sb-race"] = context.DeadlineExceeded
+		h.balloon.onUpdateBalloon = func(id string, amountMiB int) {
+			if id == "sb-race" && amountMiB > 0 {
+				h.rec.MarkActive(id, "fastlet_proxy")
+			}
+		}
+		h.stepAfter(2 * time.Second)
+		h.rec.wakeWG.Wait()
+		h.assertDeflatedParked("sb-race")
+		require.Equal(t, []int{512, 0}, h.balloon.updateCalls["sb-race"])
+	})
+
+	t.Run("double_failure_conservatively_tracks_and_deflates", func(t *testing.T) {
+		h := newTestHarness(t, 850, 1000)
+		h.addSandbox("sb-dbl", 2048, 1500, 0)
+		h.activateStats()
+
+		h.balloon.updateApplyThenErr["sb-dbl"] = context.DeadlineExceeded
+		h.balloon.configErr["sb-dbl"] = context.DeadlineExceeded
+		h.stepAfter(2 * time.Second)
+		require.Equal(t, 512, h.entryView("sb-dbl").inflatedMiB)
+
+		h.rec.MarkActive("sb-dbl", "invoke_handler")
+		h.rec.wakeWG.Wait()
+		h.assertDeflatedParked("sb-dbl")
+		require.Equal(t, []int{512, 0}, h.balloon.updateCalls["sb-dbl"])
+	})
+}

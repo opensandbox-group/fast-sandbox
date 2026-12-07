@@ -105,33 +105,40 @@ func (f *fakeSandboxLister) ListRunningSandboxesForReclaim() []ManagedSandbox {
 }
 
 type fakeBalloonController struct {
-	mu              sync.Mutex
-	configs         map[string]runtimecontract.BalloonConfig
-	stats           map[string]runtimecontract.BalloonStats
-	statsErr        map[string]error
-	updateErr       map[string]error
-	updateCalls     map[string][]int
-	intervalCalls   map[string][]int
-	statsCalls      map[string]int
-	asyncMode       bool
-	onUpdateBalloon func(sandboxID string, amountMiB int)
+	mu                 sync.Mutex
+	configs            map[string]runtimecontract.BalloonConfig
+	stats              map[string]runtimecontract.BalloonStats
+	configErr          map[string]error
+	statsErr           map[string]error
+	updateErr          map[string]error
+	updateApplyThenErr map[string]error
+	updateCalls        map[string][]int
+	intervalCalls      map[string][]int
+	statsCalls         map[string]int
+	asyncMode          bool
+	onUpdateBalloon    func(sandboxID string, amountMiB int)
 }
 
 func newFakeBalloonController() *fakeBalloonController {
 	return &fakeBalloonController{
-		configs:       make(map[string]runtimecontract.BalloonConfig),
-		stats:         make(map[string]runtimecontract.BalloonStats),
-		statsErr:      make(map[string]error),
-		updateErr:     make(map[string]error),
-		updateCalls:   make(map[string][]int),
-		intervalCalls: make(map[string][]int),
-		statsCalls:    make(map[string]int),
+		configs:            make(map[string]runtimecontract.BalloonConfig),
+		stats:              make(map[string]runtimecontract.BalloonStats),
+		configErr:          make(map[string]error),
+		statsErr:           make(map[string]error),
+		updateErr:          make(map[string]error),
+		updateApplyThenErr: make(map[string]error),
+		updateCalls:        make(map[string][]int),
+		intervalCalls:      make(map[string][]int),
+		statsCalls:         make(map[string]int),
 	}
 }
 
 func (f *fakeBalloonController) GetBalloonConfig(_ context.Context, id string) (runtimecontract.BalloonConfig, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.configErr[id]; err != nil {
+		return runtimecontract.BalloonConfig{}, err
+	}
 	cfg, ok := f.configs[id]
 	if !ok {
 		return runtimecontract.BalloonConfig{}, runtimecontract.ErrBalloonUnsupported
@@ -145,6 +152,8 @@ func (f *fakeBalloonController) UpdateBalloon(_ context.Context, id string, amou
 		f.mu.Unlock()
 		return err
 	}
+	applyErr := f.updateApplyThenErr[id]
+	delete(f.updateApplyThenErr, id)
 	f.updateCalls[id] = append(f.updateCalls[id], amountMiB)
 	cfg := f.configs[id]
 	cfg.AmountMiB = amountMiB
@@ -160,7 +169,7 @@ func (f *fakeBalloonController) UpdateBalloon(_ context.Context, id string, amou
 	if cb != nil {
 		cb(id, amountMiB)
 	}
-	return nil
+	return applyErr
 }
 
 func (f *fakeBalloonController) converge(id string, actualMiB int) {
@@ -207,6 +216,7 @@ func (f *fakeBalloonController) GetBalloonStats(_ context.Context, id string) (r
 }
 
 type entryView struct {
+	exists             bool
 	inflatedMiB        int
 	statsInterval      int
 	backoffStep        int
@@ -373,6 +383,7 @@ func (h *reclaimHarness) entryView(uid string) entryView {
 		return entryView{}
 	}
 	return entryView{
+		exists:             true,
 		inflatedMiB:        e.inflatedMiB,
 		statsInterval:      e.statsInterval,
 		backoffStep:        e.reclaimBackoffStep,
