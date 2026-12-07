@@ -53,7 +53,7 @@ type Capabilities struct {
 }
 
 type ProcessExitObserver interface {
-	SandboxRuntimeExited(string) bool
+	SandboxRuntimeExited(context.Context, fastletapi.SandboxIdentity) bool
 }
 
 type Backend struct {

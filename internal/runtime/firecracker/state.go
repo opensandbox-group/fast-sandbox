@@ -10,8 +10,7 @@ import (
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
-	infracontract "fast-sandbox/internal/infra/contract"
-	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // sandboxStateDir holds one directory per managed Sandbox under the runtime
@@ -29,39 +28,29 @@ const sandboxMetaName = "meta.json"
 // processLogName receives the firecracker process stdout/stderr of a Sandbox.
 const processLogName = "firecracker.log"
 
-// VMPhase mirrors the Firecracker machine state tracked by the driver.
-type VMPhase string
+type VMPhase = directvm.Phase
+type InstanceRecord = directvm.InstanceRecord
 
 const (
-	PhasePreparing VMPhase = "Preparing"
-	PhaseStarting  VMPhase = "Starting"
-	PhaseRunning   VMPhase = vmRunning
-	PhaseStopped   VMPhase = "Stopped"
-	// PhaseFailed is a durable terminal observation. Physical resources may
-	// already be reclaimed, but the identity remains until Controller ACK.
-	PhaseFailed VMPhase = "runtime-failed"
+	PhasePreparing = directvm.Preparing
+	PhaseStarting  = directvm.Starting
+	PhaseRunning   = directvm.Running
+	PhaseStopped   = directvm.Stopped
+	PhaseFailed    = directvm.Failed
 )
 
 // SandboxState is the durable per-Sandbox driver record. It keeps stable
 // runtime configuration separate from Driver-produced allocation state so
 // restart recovery preserves both authority boundaries.
 type SandboxState struct {
-	ResumePending     bool                                `json:"resumePending,omitempty"`
-	BootRecoveryError string                              `json:"bootRecoveryError,omitempty"`
-	BootMachine       *artifacts.VMMachine                `json:"bootMachine,omitempty"`
-	VMM               *firecrackervmm.Selection           `json:"vmm,omitempty"`
-	BootKernelSHA256  string                              `json:"bootKernelSHA256,omitempty"`
-	BootCompatibility *artifacts.SnapshotCompatibility    `json:"bootCompatibility,omitempty"`
-	Config            fastletapi.RuntimeSandboxConfig     `json:"config"`
-	Allocation        fastletapi.RuntimeAllocation        `json:"allocation"`
-	Phase             VMPhase                             `json:"phase"`
-	DirtyPagesTracked bool                                `json:"dirtyPagesTracked,omitempty"`
-	PID               int                                 `json:"pid,omitempty"`
-	APIAddress        string                              `json:"apiAddress,omitempty"`
-	CreatedAt         int64                               `json:"createdAt"`
-	FailureMessage    string                              `json:"failureMessage,omitempty"`
-	InfraServices     []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
-	InfraDiagnostics  []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
+	InstanceRecord
+	BootMachine       *artifacts.VMMachine             `json:"bootMachine,omitempty"`
+	VMM               *firecrackervmm.Selection        `json:"vmm,omitempty"`
+	BootKernelSHA256  string                           `json:"bootKernelSHA256,omitempty"`
+	BootCompatibility *artifacts.SnapshotCompatibility `json:"bootCompatibility,omitempty"`
+	DirtyPagesTracked bool                             `json:"dirtyPagesTracked,omitempty"`
+	PID               int                              `json:"pid,omitempty"`
+	APIAddress        string                           `json:"apiAddress,omitempty"`
 	// StageDurations records the per-stage create timing of the Sandbox
 	// (acquire/rootfs/infra/launch/configure/boot) for load bottleneck
 	// analysis (serial vs parallel clone batches).

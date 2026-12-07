@@ -41,6 +41,7 @@ func TestBuiltinCatalogProfiles(t *testing.T) {
 	kata, err := catalog.Resolve(apiv1alpha2.RuntimeKataFc)
 	require.NoError(t, err)
 	require.Equal(t, DriverKindContainerd, kata.Driver)
+	require.False(t, kata.UsesFastletRuntimeCgroups())
 	require.True(t, kata.Deployment.RequiresKVM)
 	require.Contains(t, kata.Containerd.ConfigPath, "configuration-fc.toml")
 	require.Equal(t, CapabilityConfigured, kata.Capabilities.DefaultState)
@@ -53,6 +54,8 @@ func TestBuiltinCatalogProfiles(t *testing.T) {
 	firecracker, err := catalog.Resolve(apiv1alpha2.RuntimeFirecracker)
 	require.NoError(t, err)
 	require.Equal(t, DriverKindFirecracker, firecracker.Driver)
+	require.True(t, firecracker.UsesFastletRuntimeCgroups())
+	require.Equal(t, NetworkModeTap, firecracker.NetworkMode)
 	require.Equal(t, CapabilityConfigured, firecracker.Capabilities.DefaultState)
 	require.Equal(t, ResidualProcessFirecracker, firecracker.ResidualProcess)
 	require.True(t, firecracker.Deployment.RequiresKVM)
@@ -105,7 +108,7 @@ func TestRuntimeProfilesUsingFastletNetworkHaveRequiredMounts(t *testing.T) {
 	} {
 		profile, err := catalog.Resolve(name)
 		require.NoError(t, err)
-		require.True(t, profile.UsesFastletNetNS(), "%s must use a Fastlet-owned netns", name)
+		require.True(t, profile.UsesFastletNetwork(), "%s must use a Fastlet-owned netns", name)
 		require.True(t, hasHostPath(profile.Deployment.HostPaths, "/run/fast-sandbox/netns"), "%s is missing the named-netns mount", name)
 		require.True(t, hasHostPath(profile.Deployment.HostPaths, "/run/fast-sandbox/network"), "%s is missing the network-state mount", name)
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -12,7 +11,6 @@ import (
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/pkg/util/idgen"
@@ -161,7 +159,9 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 	if checkErr != nil {
 		m.mu.Unlock()
 		code := fastletapi.ErrorRuntimeUnavailable
-		if errors.Is(checkErr, runtimecontract.ErrSnapshotUnsupported) {
+		if errors.Is(checkErr, runtimecontract.ErrInvalidConfig) {
+			code = fastletapi.ErrorConflict
+		} else if errors.Is(checkErr, runtimecontract.ErrSnapshotUnsupported) {
 			code = fastletapi.ErrorSnapshotUnsupported
 		}
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, fastletErrorWithCause(code, checkErr.Error(), code == fastletapi.ErrorRuntimeUnavailable, checkErr))
@@ -224,19 +224,6 @@ func (m *SandboxManager) checkSnapshotAdmissionLocked(req *fastletapi.CreateSnap
 	if metadata.Phase != sandboxStateRunning || metadata.RecoveryRequired {
 		return rejectSnapshotAdmission(fastletError(fastletapi.ErrorRuntimeUnavailable,
 			fmt.Sprintf("target Sandbox runtime is %q, not running", metadata.Phase), true))
-	}
-	image := metadata.Config.Desired.Image
-	if metadata.Config.Desired.Restore != nil {
-		image = metadata.Config.Desired.Restore.ManifestRef
-	}
-	if req.Snapshot.Mode == fastletapi.SnapshotModeRootfsOnly && !strings.HasPrefix(image, ocitemplate.Prefix) {
-		if !m.capabilities.Node.NativeRootfsOnlySnapshots {
-			return rejectSnapshotAdmission(fastletError(fastletapi.ErrorSnapshotUnsupported, "native RootfsOnly capture is not qualified on this node", false))
-		}
-	}
-	if req.Snapshot.Kind != fastletapi.SnapshotKindCheckpoint && req.Snapshot.TemplateName == "" && !strings.HasPrefix(image, ocitemplate.Prefix) {
-		return rejectSnapshotAdmission(fastletError(fastletapi.ErrorConflict,
-			"templateName is required for a native template snapshot", false))
 	}
 	// Sandbox fence — only the pause window (Pending/Creating) is
 	// exclusive: a task in Publishing no longer touches the VM, and its

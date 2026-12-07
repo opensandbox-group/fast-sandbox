@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -12,95 +15,195 @@ import (
 	"fast-sandbox/internal/runtime/directvm"
 )
 
+const recoveryProbeTimeout = 3 * time.Second
+
 type engineAdapter struct{ driver *Driver }
+
+type Coordinator = directvm.DirectVM[*SandboxState, bootInputs]
+
+type coordinator = Coordinator
+
+// RuntimeComponents provides Firecracker mechanics. The factory supplies the
+// shared Fastlet managers when constructing the direct runtime.
+func (d *Driver) RuntimeComponents() Coordinator {
+	return Coordinator{
+		Instances: instanceStore{driver: d}, Adapter: engineAdapter{driver: d},
+		Capture: captureRecovery{driver: d}, Artifacts: &bootArtifacts{driver: d},
+		StateImporter: stateImporter{driver: d}, InfraRunner: d.runner, PrepareInfra: d.prepareInfra,
+		TracePrefix: "fastlet.firecracker", ResidualProcess: d.residualProcessKind(),
+	}
+}
+
+func (d *Driver) BindCoordinator(coordinator *Coordinator) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.direct = coordinator
+}
+
+func (d *Driver) coordinator() *coordinator {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.direct != nil {
+		return d.direct
+	}
+	runtime := d.RuntimeComponents()
+	runtime.Infra, runtime.Cgroups = d.infraMgr, d.runtimeCgroups
+	runtime.PodUID, runtime.Namespace = d.podUID, d.namespace
+	if d.networkManager != nil {
+		runtime.Network = d.networkManager
+	}
+	return &runtime
+}
 
 func (d *Driver) Backend() runtimecontract.Backend {
 	d.mu.RLock()
-	rootfsBoot, networkManager := d.runtimeCgroups != nil, d.networkManager
+	rootfsBoot := d.runtimeCgroups != nil
+	nativeCapture := (d.agentClient != nil || d.newAgentClient != nil) && d.SupportsNativeRootfsOnlySnapshots()
 	d.mu.RUnlock()
-	coordinator := &directvm.DirectVM[*SandboxState]{
-		Instances: instanceStore{driver: d}, Adapter: engineAdapter{driver: d}, Network: networkManager,
-	}
+	coordinator := d.coordinator()
 	return runtimecontract.Backend{
 		Runtime: coordinator,
 		Capabilities: runtimecontract.Capabilities{
 			Node: runtimecontract.NodeCapabilities{
-				RootfsOnlySnapshots:       d.SupportsRootfsOnlySnapshots(),
-				NativeRootfsOnlySnapshots: d.SupportsNativeRootfsOnlySnapshots(),
+				RootfsOnlySnapshots:       os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled || nativeCapture,
+				NativeRootfsOnlySnapshots: nativeCapture,
 				RootfsBootCreate:          rootfsBoot,
 			},
-			Snapshots: d, Cache: d, ImageDelivery: d, CheckpointDelivery: d,
-			Access: coordinator, ResourceAdmission: d, LiveRecovery: d,
-			TerminalFailure: d, ProcessExit: d,
+			CreateOwner: coordinator, Snapshots: d.snapshots(coordinator), Cache: d, ImageDelivery: d, CheckpointDelivery: d,
+			Access: coordinator, ResourceAdmission: coordinator, LiveRecovery: coordinator,
+			TerminalFailure: coordinator, ProcessExit: coordinator,
 		},
 	}
 }
 
-func (a engineAdapter) PlanSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*directvm.CreateAttempt[*SandboxState], *runtimecontract.Sandbox, error) {
-	return a.driver.planSandbox(ctx, input)
-}
-
-func (a engineAdapter) DeleteOwned(ctx context.Context, identity fastletapi.SandboxIdentity) error {
-	return a.driver.deleteSandbox(ctx, identity.SandboxUID, false, &identity)
-}
-
-func (a engineAdapter) Observe(ctx context.Context, state *SandboxState) (*runtimecontract.Sandbox, error) {
-	return a.driver.observeState(ctx, state), nil
-}
-
-func (a engineAdapter) RecoverOwners(ctx context.Context, records []*SandboxState, retire runtimecontract.RetireOwner) error {
-	return a.driver.recoverOwners(ctx, records, retire)
-}
-
-func (a engineAdapter) RecoverCapture(ctx context.Context, attempt directvm.VMRef) error {
-	state, err := (instanceStore{driver: a.driver}).FindExact(ctx, attempt.Identity)
-	if err != nil {
+func (a engineAdapter) VerifyRunning(ctx context.Context, state *SandboxState, requested *fastletapi.RuntimeSandboxConfig) error {
+	d := a.driver
+	if requested.Desired.RootfsBootDigest != state.Config.Desired.RootfsBootDigest {
+		return fmt.Errorf("%w: pinned rootfs digest differs for existing Sandbox", ErrInvalidConfig)
+	}
+	if err := validateExistingRuntimeProfile(existingMetadata(state), requested); err != nil {
 		return err
 	}
-	return a.driver.recoverRootfsCapture(ctx, state)
+	if err := d.verifyExistingBoot(ctx, state); err != nil {
+		return err
+	}
+	return recoverRuntimeCgroup(d.runtimeCgroups, requested, state.PID)
 }
 
-func (a engineAdapter) Cleanup(_ context.Context, attempt directvm.VMRef) error {
-	return a.driver.removeJailRoot(attempt.Identity.SandboxUID)
+func (a engineAdapter) AbandonPreviousCapture(ctx context.Context, state *SandboxState) (bool, error) {
+	return a.driver.abandonOrphanedCapture(ctx, state)
 }
 
-func (a engineAdapter) AccessLock(ctx context.Context, identity fastletapi.SandboxIdentity) (func(), error) {
-	return lockSandboxMutation(ctx, a.driver.config.StateRoot, identity.SandboxUID)
+func (a engineAdapter) CleanupPrevious(state *SandboxState) error {
+	return a.driver.removeJailRoot(state.Config.Identity.SandboxUID)
 }
 
-// CheckSnapshot checks the durable owner and its backing before Fastlet registers a worker.
-// The worker repeats the checks under its capture fence.
-func (d *Driver) CheckSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) error {
+func (a engineAdapter) Stop(ctx context.Context, state *SandboxState) error {
+	d := a.driver
+	killCtx, finish := startStage(ctx, "delete.kill_vm")
+	err := d.stopOwnedVM(killCtx, state, d.runtimeCgroups)
+	finish(err)
+	return err
+}
+
+func (a engineAdapter) ClearRuntimeHandles(state *SandboxState) bool {
+	changed := state.PID != 0 || state.APIAddress != "" || state.BootRecoveryError != "" || state.ResumePending
+	state.PID, state.APIAddress, state.BootRecoveryError, state.ResumePending = 0, "", "", false
+	return changed
+}
+
+func (a engineAdapter) InspectAttempt(ctx context.Context, state *SandboxState) directvm.AttemptEvidence {
+	d := a.driver
+	facts := directvm.AttemptEvidence{
+		PID: state.PID, LaunchRecorded: state.APIAddress != "", ProcessRecorded: state.PID > 0, ProtectedNativeDisk: state.BootMachine != nil && state.BootKernelSHA256 != "",
+		Exited: d.recordedVMMExited(state), VerifyBoot: state.Config.Desired.RootfsBootDigest != "",
+	}
+	if facts.Exited || !facts.LaunchRecorded || state.Phase == PhaseStarting && !facts.ProcessRecorded && d.runtimeCgroups != nil {
+		return facts
+	}
+	// A responsive version endpoint does not guarantee that VM state responds.
+	// Bound both requests before they can hold up all inventory recovery.
+	ctx, cancel := context.WithTimeout(ctx, recoveryProbeTimeout)
+	defer cancel()
+	facts.Reachable, _ = d.probeVM(ctx, state)
+	if facts.Reachable {
+		client := d.newClient(state.APIAddress)
+		defer client.Close()
+		observed, err := client.VMState(ctx)
+		if err == nil {
+			facts.BootIncomplete = observed == "Not started" || observed == "NotStarted"
+			if observed == vmRunning {
+				facts.State = runtimecontract.RuntimeRunning
+			}
+		}
+	}
+	return facts
+}
+
+func (a engineAdapter) VerifyBoot(ctx context.Context, state *SandboxState) error {
+	ctx, cancel := context.WithTimeout(ctx, recoveryProbeTimeout)
+	defer cancel()
+	if state.PID <= 0 {
+		if a.driver.runtimeCgroups == nil {
+			return unattributedBootError(state)
+		}
+		return errors.New("rootfs boot has no recorded VMM PID")
+	}
+	if alive, err := a.driver.probeVM(ctx, state); err != nil || !alive {
+		return fmt.Errorf("rootfs VMM is unavailable (PID %d)", state.PID)
+	}
+	return a.driver.verifyExistingBoot(ctx, state)
+}
+
+func (a engineAdapter) AttachProcess(state *SandboxState) error {
+	if err := recoverRuntimeCgroup(a.driver.runtimeCgroups, &state.Config, state.PID); err != nil {
+		id := state.Config.Identity
+		return fmt.Errorf("adopt Firecracker sandbox %s (PID %d, Fastlet Pod %s, phase %s): %w", id.SandboxUID, state.PID, id.FastletPodUID, state.Phase, err)
+	}
+	return nil
+}
+
+func (a engineAdapter) Resume(ctx context.Context, state *SandboxState) error {
+	return a.driver.resumePausedVM(ctx, state)
+}
+
+func (a engineAdapter) PublishAdoption(state *SandboxState) {
+	a.driver.publishVMMetadata(filepath.Dir(state.APIAddress), state.Config.Identity)
+}
+
+func (a engineAdapter) DiscardRecoveredStaging(ctx context.Context, state *SandboxState) {
+	(captureRecovery{driver: a.driver}).discardRecoveredStaging(ctx, state)
+}
+
+func (a engineAdapter) AfterRecovery() {
+	reclaimOrphanedSnapshotCacheStaging(a.driver.config.StateRoot)
+}
+
+func (a engineAdapter) Cleanup(ctx context.Context, state *SandboxState) error {
+	if err := (captureRecovery{driver: a.driver}).cleanupStagingAfterExit(ctx, state); err != nil {
+		return fmt.Errorf("clean Firecracker capture staging: %w", err)
+	}
+	uid := state.Config.Identity.SandboxUID
+	if err := a.driver.removeJailRoot(uid); err != nil {
+		return err
+	}
+	a.driver.ensureResidualProcessAbsent(ctx, uid)
+	return nil
+}
+
+func (d *Driver) CheckSnapshotBacking(ctx context.Context, input *runtimecontract.SnapshotInput, config fastletapi.RuntimeSandboxConfig) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if input == nil || input.Identity == nil || input.Identity.SandboxUID != input.SandboxID {
-		return runtimecontract.ErrInvalidConfig
-	}
-	directory, err := sandboxDir(d.config.StateRoot, input.SandboxID)
-	if err != nil {
-		return err
-	}
-	state, err := loadState(directory)
-	if err != nil {
-		return err
-	}
-	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) {
-		return runtimecontract.ErrSandboxIdentityMismatch
-	}
-	if state.Phase != PhaseRunning || state.BootRecoveryError != "" {
-		return fmt.Errorf("%w: Sandbox is not eligible for capture", runtimecontract.ErrRuntimeCapabilityUnavailable)
-	}
-	observed := d.observeState(ctx, state)
-	if observed.Observation != runtimecontract.RuntimeRunning || observed.RecoveryRequired {
-		return fmt.Errorf("%w: Sandbox does not have a verified, unfenced VMM", runtimecontract.ErrRuntimeCapabilityUnavailable)
-	}
-	source, err := restoreReference(state.Config.Desired)
+	source, err := restoreReference(config.Desired)
 	if err != nil {
 		return err
 	}
 	if err := validateOCISupport(source); err != nil {
 		return err
+	}
+	if input.Kind != fastletapi.SnapshotKindCheckpoint && input.TemplateName == "" && !strings.HasPrefix(source, ocitemplate.Prefix) {
+		return fmt.Errorf("%w: templateName is required for a native template snapshot", runtimecontract.ErrInvalidConfig)
 	}
 	switch fastletapi.NormalizeSnapshotMode(input.Mode) {
 	case fastletapi.SnapshotModeFull:

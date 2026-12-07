@@ -736,7 +736,7 @@ func (m *SandboxManager) sandboxStatus(ctx context.Context, sandboxID string, me
 			runtimeObservation.State = fastletapi.RuntimeStateFailed
 			dataPlaneObservation.State = fastletapi.DataPlaneStateFailed
 			dataPlaneObservation.Message = "runtime reported stopped"
-			if checker := m.capabilities.ProcessExit; checker != nil && checker.SandboxRuntimeExited(sandboxID) {
+			if checker := m.capabilities.ProcessExit; checker != nil && checker.SandboxRuntimeExited(ctx, identity) {
 				m.preserveExitedRuntime(ctx, sandboxID, identity, "runtime reported stopped and its dedicated cgroup is empty")
 			}
 		}

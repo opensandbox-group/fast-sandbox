@@ -95,54 +95,13 @@ func runFastlet() error { //nolint:gocognit // Ordered process assembly and tear
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	rt, _, err := runtimefactory.New(runtimecatalog.Builtin(), runtimefactory.NewHostCapabilityProber()).OpenProfile(ctx, runtimeProfile, runtimefactory.OpenOptions{
-		Namespace: namespace, ContainerdSocket: runtimeSocket,
-	})
-
+	runtimeCgroups, err := configureRuntimeCgroups(runtimeProfile, resourceAdmission, podUID)
 	if err != nil {
-		klog.ErrorS(err, "Failed to initialize runtime")
 		return err
 	}
-	runtimeSafeToClose := true
-	defer func() {
-		if runtimeSafeToClose {
-			if err := rt.Close(); err != nil {
-				klog.ErrorS(err, "Failed to close Fastlet runtime")
-			}
-		}
-	}()
-
-	runtimeCgroups, err := configureRuntimeCgroups(rt, resourceAdmission, podUID)
-	if err != nil {
-		klog.ErrorS(err, "Failed to configure bounded Sandbox runtime cgroups")
-		return err
-	}
+	var nodeCleaner nodecleanup.RuntimeProcessCleaner
 	if runtimeProfile.ResidualProcess != runtimecatalog.ResidualProcessNone {
-		configurable, ok := rt.(nodeCleanupConfigurable)
-		if !ok {
-			klog.ErrorS(runtimecontract.ErrUnsupportedRuntime, "Runtime profile requires node process cleanup but driver is not configurable", "kind", runtimeProfile.ResidualProcess)
-			return runtimecontract.ErrUnsupportedRuntime
-		}
-		configurable.SetNodeCleanupClient(nodecleanup.NewClient(getEnv("FAST_SANDBOX_NODE_CLEANUP_SOCKET", nodecleanup.DefaultSocketPath)))
-	}
-	// The firecracker driver optionally talks to the node-level firecracker
-	// runtime-agent over its UDS socket (FAST_SANDBOX_RUNTIME_AGENT_SOCKET;
-	// empty = local mode: no remote pulls, warm images behave as before).
-	// The agent's deployment carrier is a deployment decision, so the env is
-	// only injected by the deployer via the pool fastletTemplate, never by
-	// the control plane.
-	if configurable, ok := rt.(agentClientConfigurable); ok {
-		configurable.SetFastletPodUID(podUID)
-		configurable.SetAgentSocket(getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""))
-	}
-	// The driver-invoked egress state transfers (OSEP-0022 vault, plus the
-	// recorded network policy): checkpoints stage the subject's vault and
-	// policy files into the bundle before the runtime release, restores
-	// import them before the data plane becomes ready. Optional: drivers
-	// without the capability (and pools without an egress handler) simply
-	// never move state files.
-	if configurable, ok := rt.(stateMoverConfigurable); ok {
-		configurable.SetStateMover(actionManager)
+		nodeCleaner = nodecleanup.NewClient(getEnv("FAST_SANDBOX_NODE_CLEANUP_SOCKET", nodecleanup.DefaultSocketPath))
 	}
 	registryProvider := registryconfig.NewFileProvider(getEnv("FAST_SANDBOX_REGISTRY_CONFIG_PATH", registryconfig.MountPath))
 	if err := registryProvider.Refresh(); err != nil {
@@ -150,10 +109,7 @@ func runFastlet() error { //nolint:gocognit // Ordered process assembly and tear
 		return err
 	}
 	klog.InfoS("registry configuration loaded")
-	if configurable, ok := rt.(registryConfigurable); ok {
-		configurable.SetRegistryProvider(registryProvider)
-	}
-	networkManager, err := setupFastletNetwork(ctx, rt, podUID, runtimeProfile)
+	networkManager, err := setupFastletNetwork(ctx, podUID, runtimeProfile)
 	if err != nil {
 		return err
 	}
@@ -179,12 +135,23 @@ func runFastlet() error { //nolint:gocognit // Ordered process assembly and tear
 		klog.ErrorS(err, "Failed to configure Infra Components")
 		return err
 	}
-	infraConfigurable, ok := rt.(infraConfigurable)
-	if !ok {
-		klog.ErrorS(runtimecontract.ErrUnsupportedRuntime, "Runtime driver cannot accept an Infra Component plan")
-		return runtimecontract.ErrUnsupportedRuntime
+	rt, _, err := runtimefactory.New(runtimecatalog.Builtin(), runtimefactory.NewHostCapabilityProber()).OpenProfile(ctx, runtimeProfile, runtimefactory.OpenOptions{
+		Namespace: namespace, ContainerdSocket: runtimeSocket, FastletPodUID: podUID,
+		AgentSocket: getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""),
+		Network:     networkManager, Infra: infraManager, RuntimeCgroups: runtimeCgroups,
+		Registry: registryProvider, NodeCleanup: nodeCleaner, StateMover: actionManager,
+	})
+	if err != nil {
+		return err
 	}
-	infraConfigurable.SetInfraManager(infraManager)
+	runtimeSafeToClose := true
+	defer func() {
+		if runtimeSafeToClose {
+			if err := rt.Close(); err != nil {
+				klog.ErrorS(err, "Failed to close Fastlet runtime")
+			}
+		}
+	}()
 
 	klog.InfoS("runtime initialized successfully", "name", runtimeName)
 
@@ -236,8 +203,8 @@ func runFastlet() error { //nolint:gocognit // Ordered process assembly and tear
 	return fastletServer.Start(ctx)
 }
 
-func setupFastletNetwork(ctx context.Context, rt runtimefactory.OpenedRuntime, podUID string, runtimeProfile runtimecatalog.RuntimeProfile) (*fastletnetwork.Manager, error) {
-	if !runtimeProfile.UsesFastletNetNS() {
+func setupFastletNetwork(ctx context.Context, podUID string, runtimeProfile runtimecatalog.RuntimeProfile) (*fastletnetwork.Manager, error) {
+	if !runtimeProfile.UsesFastletNetwork() {
 		return nil, nil //nolint:nilnil // Profiles that own their network omit the Fastlet manager.
 	}
 	tuneNeighborGCThresholds()
@@ -257,11 +224,6 @@ func setupFastletNetwork(ctx context.Context, rt runtimefactory.OpenedRuntime, p
 	if err := networkManager.Initialize(ctx); err != nil {
 		return nil, fmt.Errorf("initialize Fastlet-owned network: %w", err)
 	}
-	configurable, ok := rt.(networkConfigurable)
-	if !ok {
-		return nil, fmt.Errorf("%w: runtime profile requires Linux netns", runtimecontract.ErrUnsupportedRuntime)
-	}
-	configurable.SetNetworkManager(networkManager)
 	klog.InfoS("fastlet-owned network initialized", "capacity", networkManager.Snapshot().Capacity, "cleanSlots", networkManager.Snapshot().Clean)
 	return networkManager, nil
 }
@@ -325,7 +287,7 @@ func loadFastletStartupSettings() (fastletStartupSettings, error) {
 	var resourceAdmission *fastletsettings.ResourceAdmissionSettings
 	if resourceAdmissionFound {
 		resourceAdmission = &resourceAdmissionValue
-		bounded := runtimePlan.Profile.Driver == runtimecatalog.DriverKindFirecracker
+		bounded := runtimePlan.Profile.UsesFastletRuntimeCgroups()
 		if bounded != (resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion) {
 			return fastletStartupSettings{}, fmt.Errorf("runtime driver %q and resource admission settings version %q do not match: bounded Firecracker requires %q", runtimePlan.Profile.Driver, resourceAdmission.Version, fastletsettings.BoundedFirecrackerVersion)
 		}
@@ -475,30 +437,21 @@ func newNetworkManager(capacity int, podUID string, networkMode runtimecatalog.N
 	config.MTU = mtu
 	store := fastletnetwork.NewFileStateStore(filepath.Join(config.StateRoot, podUID))
 	var driver fastletnetwork.Driver = fastletnetwork.NewLinuxNetNSDriver(fastletnetwork.LinuxDriverConfig{})
-	if networkMode == runtimecatalog.NetworkModeFirecracker {
+	if networkMode == runtimecatalog.NetworkModeTap {
 		driver = fastletnetwork.NewGuestVMNetNSDriver(fastletnetwork.LinuxDriverConfig{})
 	}
 	return fastletnetwork.NewManager(config, driver, store)
 }
 
-type networkConfigurable interface {
-	SetNetworkManager(*fastletnetwork.Manager)
-}
-
-type runtimeCgroupConfigurable interface {
-	SetRuntimeCgroupManager(*podcgroup.RuntimeManager) error
-}
-
 func configureRuntimeCgroups(
-	rt runtimefactory.OpenedRuntime,
+	profile runtimecatalog.RuntimeProfile,
 	settings *fastletsettings.ResourceAdmissionSettings,
 	podUID string,
 ) (*podcgroup.RuntimeManager, error) {
 	if settings == nil || settings.Version != fastletsettings.BoundedFirecrackerVersion {
 		return nil, nil //nolint:nilnil // no runtime cgroup manager is expected for other admission modes
 	}
-	configurable, ok := rt.(runtimeCgroupConfigurable)
-	if !ok {
+	if !profile.UsesFastletRuntimeCgroups() {
 		return nil, errors.New("runtime cannot enforce the bounded Firecracker cgroup contract")
 	}
 	manager, err := podcgroup.NewRuntimeManager(podcgroup.HostRoot, podUID, podcgroup.RuntimeBudget{
@@ -509,9 +462,6 @@ func configureRuntimeCgroups(
 		return nil, err
 	}
 	if err := manager.Prepare(); err != nil {
-		return nil, err
-	}
-	if err := configurable.SetRuntimeCgroupManager(manager); err != nil {
 		return nil, err
 	}
 	if err := manager.RegisterMetrics(prometheus.DefaultRegisterer); err != nil {
@@ -543,32 +493,6 @@ func tuneNeighborGCThresholds() {
 			klog.Warningf("raise sysctl %s failed: %v: %s", tuning.name, err, strings.TrimSpace(string(output)))
 		}
 	}
-}
-
-type infraConfigurable interface {
-	SetInfraManager(*fastletinfra.Manager)
-}
-
-type registryConfigurable interface {
-	SetRegistryProvider(registryconfig.Provider)
-}
-
-type nodeCleanupConfigurable interface {
-	SetNodeCleanupClient(nodecleanup.RuntimeProcessCleaner)
-}
-
-// agentClientConfigurable wires the optional firecracker runtime-agent
-// client into the driver (empty socket = local mode).
-type agentClientConfigurable interface {
-	SetFastletPodUID(podUID string)
-	SetAgentSocket(socketPath string)
-}
-
-// stateMoverConfigurable is the optional driver capability for the
-// egress-owned state transfers (credential vault, recorded network policy)
-// across pause/resume.
-type stateMoverConfigurable interface {
-	SetStateMover(mover runtimecontract.StateMover)
 }
 
 func recoverUntilReady(ctx context.Context, manager *fastletsandbox.SandboxManager, proxyClient *fastletproxy.ControlClient) {

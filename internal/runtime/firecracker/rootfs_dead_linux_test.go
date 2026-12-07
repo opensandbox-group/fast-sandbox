@@ -21,6 +21,7 @@ import (
 
 	"fast-sandbox/internal/fastlet/podcgroup"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // Requires a disposable cgroup v2 Pod subtree and a real Firecracker binary.
@@ -54,7 +55,7 @@ func TestPIDLessOverrideLauncherCrash(t *testing.T) {
 			dir, err := ensureSandboxDir(f.stateRoot, id.SandboxUID)
 			require.NoError(t, err)
 			socket := filepath.Join(dir, "api.sock")
-			require.NoError(t, saveState(dir, &SandboxState{Phase: PhaseStarting, Config: f.sandboxSpec, APIAddress: socket}))
+			require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseStarting, Config: f.sandboxSpec}, APIAddress: socket}))
 			leaf, err := cg.EnsureSandbox(id.SandboxUID, podcgroup.SandboxLimits{CPU: resource.MustParse("1"), CPURequest: resource.MustParse("1"), PIDs: 128})
 			require.NoError(t, err)
 			t.Cleanup(func() {
@@ -95,7 +96,7 @@ func TestRootfsDeadCaptureAbortsWithoutGuestOrDevice(t *testing.T) {
 			require.NoError(t, os.MkdirAll(directory, 0700))
 			command := exec.Command("true")
 			require.NoError(t, command.Run())
-			state := &SandboxState{PID: command.Process.Pid, Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: owner}}
+			state := &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: owner}}, PID: command.Process.Pid}
 			require.NoError(t, saveState(directory, state))
 			fixture := &captureFixture{}
 			request := fixture.transaction().Request
@@ -105,23 +106,29 @@ func TestRootfsDeadCaptureAbortsWithoutGuestOrDevice(t *testing.T) {
 			require.NoError(t, err)
 			journal.record.Phase = phase
 			require.NoError(t, journal.persist())
-			_, err = d.abortDeadRootfsCapture(t.Context(), state, directory, func(string) error { return errors.New("cgroup still populated") })
-			require.ErrorContains(t, err, "cgroup still populated")
-			require.Equal(t, PhaseRunning, state.Phase)
+			resolver := captureRecovery{driver: d}
+			fence := directvm.CaptureFence{Mode: fastletapi.SnapshotModeRootfsOnly, OperationID: request.OperationID}
+			wrong := fence
+			wrong.OperationID += "-stale"
+			verdict, err := resolver.ResolveCapture(t.Context(), state, wrong)
+			require.ErrorIs(t, err, errCaptureIdentityMismatch)
+			require.Equal(t, directvm.CaptureUnresolved, verdict)
 			require.DirExists(t, staging)
-			dead, err := d.abortDeadRootfsCapture(t.Context(), state, directory, nil)
+			verdict, err = resolver.ResolveCapture(t.Context(), state, fence)
 			require.NoError(t, err)
-			require.True(t, dead)
-			require.Equal(t, 0, state.PID)
-			require.Equal(t, PhaseFailed, state.Phase)
-			require.NoDirExists(t, staging)
+			require.Equal(t, directvm.SourceExited, verdict)
+			require.Equal(t, command.Process.Pid, state.PID, "only DirectVM can clear the recorded handles")
+			require.Equal(t, PhaseRunning, state.Phase)
+			require.DirExists(t, staging, "source evidence is independent of staging cleanup")
 			saved, err := loadCaptureJournal(journal.directory)
 			require.NoError(t, err)
 			require.Equal(t, captureAborted, saved.record.Phase)
 			require.Error(t, saved.Record(captureRecovering))
-			dead, err = d.abortDeadRootfsCapture(t.Context(), state, directory, nil)
+			verdict, err = resolver.ResolveCapture(t.Context(), state, fence)
 			require.NoError(t, err)
-			require.True(t, dead)
+			require.Equal(t, directvm.SourceExited, verdict)
+			require.NoError(t, resolver.cleanupStagingAfterExit(t.Context(), state))
+			require.NoDirExists(t, staging)
 		})
 	}
 }
@@ -168,6 +175,28 @@ func TestRootfsProcessIdentityFencesSocketReuse(t *testing.T) {
 	require.ErrorContains(t, err, "recorded VMM PID")
 }
 
+// Ensure may retire a lost Pod's fence only after node-level cleanup has
+// removed its resources. It never adopts, signals, or deletes another Pod's VM.
+func (d *Driver) lockSandboxEnsure(ctx context.Context, stateRoot, id string) (func(), error) {
+	release, err := lockSandboxLifecycle(ctx, stateRoot, id)
+	if err != nil {
+		return nil, err
+	}
+	directory := filepath.Join(stateRoot, sandboxStateDir, id)
+	state, readErr := loadState(directory)
+	if readErr == nil && d.podUID != "" && state.Config.Identity.FastletPodUID != d.podUID {
+		err = d.coordinator().CheckPreviousOwnerLocked(ctx, state)
+	}
+	if err == nil && readErr == nil {
+		err = d.coordinator().CheckCaptureFence(ctx, state)
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
 func TestRootfsLostPodFenceWaitsForResourceCleanup(t *testing.T) {
 	for _, phase := range []capturePhase{captureFreezing, captureCutting, captureQuarantined, captureAborted} {
 		t.Run(string(phase), func(t *testing.T) {
@@ -176,7 +205,7 @@ func TestRootfsLostPodFenceWaitsForResourceCleanup(t *testing.T) {
 			owner := fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "old-pod"}
 			directory := filepath.Join(root, sandboxStateDir, owner.SandboxUID)
 			require.NoError(t, os.MkdirAll(directory, 0700))
-			state := &SandboxState{PID: os.Getpid(), Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: owner}}
+			state := &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: owner}}, PID: os.Getpid()}
 			state.Allocation.Network = fastletapi.NetworkAllocation{SlotID: "old-slot", DNSPath: filepath.Join(root, "network", owner.FastletPodUID, "old-slot.resolv.conf")}
 			networkRecord := filepath.Join(filepath.Dir(state.Allocation.Network.DNSPath), "old-slot.json")
 			require.NoError(t, os.MkdirAll(filepath.Dir(networkRecord), 0700))
@@ -245,7 +274,7 @@ func TestRootfsLostPodCaptureAllowsSameNodeEnsureAfterCleanup(t *testing.T) {
 	require.NoError(t, err)
 	process := exec.Command("true")
 	require.NoError(t, process.Run())
-	state := &SandboxState{Config: old, PID: process.Process.Pid, Phase: PhaseRunning}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Config: old, Phase: PhaseRunning}, PID: process.Process.Pid}
 	state.Allocation.Network = fastletapi.NetworkAllocation{SlotID: "old-slot", DNSPath: filepath.Join(fixture.stateRoot, "network", "old-pod", "old-slot.resolv.conf")}
 	require.NoError(t, saveState(directory, state))
 	f := &captureFixture{}
@@ -273,7 +302,7 @@ func TestRootfsRuntimeRecoveryAbortsExitedQuarantine(t *testing.T) {
 	require.NoError(t, err)
 	process := exec.Command("true")
 	require.NoError(t, process.Run())
-	state := &SandboxState{Config: fastletapi.RuntimeSandboxConfig{Identity: owner}, PID: process.Process.Pid, APIAddress: "/absent/socket", Phase: PhaseRunning}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: owner, Desired: fastletapi.SandboxDesiredSpec{Image: "legacy-template"}}, Phase: PhaseRunning}, PID: process.Process.Pid, APIAddress: "/absent/socket"}
 	require.NoError(t, saveState(dir, state))
 	fixture := &captureFixture{}
 	req := fixture.transaction().Request
@@ -288,12 +317,14 @@ func TestRootfsRuntimeRecoveryAbortsExitedQuarantine(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, observed.RecoveryRequired)
 	require.Equal(t, string(PhaseFailed), observed.Phase)
-	require.NoDirExists(t, staging)
+	require.DirExists(t, staging, "live reconciliation commits terminal status before discarding staging")
 	require.NoError(t, checkSandboxCaptureFence(root, owner.SandboxUID))
 	require.NoError(t, d.ReconcileSandbox(t.Context(), owner))
 	j, err = loadCaptureJournal(j.directory)
 	require.NoError(t, err)
 	require.Equal(t, captureAborted, j.record.Phase)
+	require.NoError(t, d.CleanupTerminalFailure(t.Context(), owner))
+	require.NoDirExists(t, staging)
 }
 
 func TestRootfsDeleteReconcilesCaptureBeforeCleanup(t *testing.T) {
@@ -305,7 +336,7 @@ func TestRootfsDeleteReconcilesCaptureBeforeCleanup(t *testing.T) {
 	process := exec.Command("sleep", "60")
 	require.NoError(t, process.Start())
 	t.Cleanup(func() { _ = process.Process.Kill(); _ = process.Wait() })
-	state := &SandboxState{Config: fixture.sandboxSpec, PID: process.Process.Pid, APIAddress: "/absent/socket", Phase: PhaseRunning}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Config: fixture.sandboxSpec, Phase: PhaseRunning}, PID: process.Process.Pid, APIAddress: "/absent/socket"}
 	require.NoError(t, saveState(directory, state))
 	f := &captureFixture{}
 	req := f.transaction().Request

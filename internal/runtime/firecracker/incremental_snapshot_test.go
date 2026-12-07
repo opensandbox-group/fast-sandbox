@@ -91,10 +91,12 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	require.NoError(t, os.MkdirAll(sandboxDir, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(sandboxDir, rootfsDeviceName), []byte("block-placeholder"), 0o600))
 	state := &SandboxState{
-		Config:            fixture.sandboxSpec,
-		Phase:             PhaseRunning,
+		InstanceRecord: InstanceRecord{
+			Config:    fixture.sandboxSpec,
+			Phase:     PhaseRunning,
+			CreatedAt: 1720000000,
+		},
 		APIAddress:        fixture.server.socket,
-		CreatedAt:         1720000000,
 		DirtyPagesTracked: dirtyTracked,
 	}
 	require.NoError(t, saveState(sandboxDir, state))

@@ -15,6 +15,27 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
+func TestObservationWithdrawsAnExistingRouteWithoutRepairSupport(t *testing.T) {
+	r := newSnapshotRuntime()
+	m := newSnapshotManager(t, r)
+	m.capabilities.LiveRecovery = nil
+	publisher := &admissionRoutePublisher{}
+	m.routePublisher, m.routeReady = publisher, true
+	meta := m.sandboxes["uid-a"]
+	r.sandboxes["uid-a"] = &SandboxMetadata{Config: meta.Config, Observation: runtimecontract.RuntimeRunning}
+	require.NoError(t, m.publishRoute(t.Context(), meta))
+
+	r.sandboxes["uid-a"].Observation = runtimecontract.RuntimeUnknown
+	r.sandboxes["uid-a"].RecoveryRequired = true
+	status := m.GetSandboxStatuses(t.Context())
+	require.Equal(t, fastletapi.DataPlaneStateUnavailable, status[0].DataPlane.State)
+	require.True(t, meta.RecoveryRequired)
+	publisher.mu.Lock()
+	require.NotEmpty(t, publisher.removed)
+	publisher.mu.Unlock()
+	require.Zero(t, r.deleteCalls)
+}
+
 func TestRecoveryHoldClearsOnRunningObservationWithoutReconciler(t *testing.T) {
 	r := newSnapshotRuntime()
 	m := newSnapshotManager(t, r)
@@ -51,6 +72,9 @@ func TestRootfsSnapshotAdmissionAndModeFence(t *testing.T) {
 			runtime := newSnapshotRuntime()
 			manager := newSnapshotManager(t, runtime)
 			manager.sandboxes["uid-a"].Config.Desired.Image = tc.image
+			if tc.name == "native" {
+				runtime.check = func(context.Context) error { return runtimecontract.ErrSnapshotUnsupported }
+			}
 			req := snapshotRequest("mode-test")
 			req.Snapshot.Mode = tc.mode
 			req.Snapshot.Kind = tc.kind

@@ -7,6 +7,7 @@ import (
 
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 var (
@@ -43,6 +44,16 @@ type Owner struct {
 	// NodeJanitor remove a VMM which outlived both its containerd object and the
 	// Fastlet Pod without scanning or killing unrelated host processes.
 	ResidualProcess runtimecatalog.ResidualProcessKind `json:"residualProcess,omitempty"`
+}
+
+// SandboxOwner preserves the normalized attempt identity and durable cleanup
+// hint used by both slot allocation and NodeJanitor.
+func SandboxOwner(identity fastletapi.SandboxIdentity, residualProcess runtimecatalog.ResidualProcessKind) Owner {
+	return Owner{
+		SandboxUID: identity.SandboxUID, SandboxName: identity.Name, SandboxNamespace: identity.Namespace,
+		InstanceGeneration: max(1, identity.InstanceGeneration), RuntimeInstanceID: identity.RuntimeInstanceID,
+		AssignmentAttempt: max(1, identity.AssignmentAttempt), ResidualProcess: residualProcess,
+	}
 }
 
 func (o Owner) Equal(other Owner) bool {
@@ -96,6 +107,17 @@ type Slot struct {
 	Access        AccessDescriptor `json:"access"`
 	CreatedAt     time.Time        `json:"createdAt"`
 	BoundAt       *time.Time       `json:"boundAt,omitempty"`
+}
+
+func (s *Slot) OwnedBy(identity fastletapi.SandboxIdentity) bool {
+	return s != nil && s.OwnerPodUID == identity.FastletPodUID &&
+		s.Owner.SandboxNamespace == identity.Namespace &&
+		s.Owner.Equal(SandboxOwner(identity, runtimecatalog.ResidualProcessNone))
+}
+
+// MatchesAllocation requires a persisted slot ID before publishing access.
+func (s *Slot) MatchesAllocation(identity fastletapi.SandboxIdentity, slotID string) bool {
+	return slotID != "" && s.OwnedBy(identity) && s.ID == slotID
 }
 
 type Driver interface {

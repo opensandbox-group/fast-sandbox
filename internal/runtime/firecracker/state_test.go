@@ -25,11 +25,13 @@ func TestStateRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	state := &SandboxState{
-		Config:     fastletapi.RuntimeSandboxConfig{Desired: fastletapi.SandboxDesiredSpec{Image: "example.com/app:v1"}, Identity: fastletapi.SandboxIdentity{SandboxUID: "sandbox-1"}},
-		Phase:      PhaseRunning,
+		InstanceRecord: InstanceRecord{
+			Config:    fastletapi.RuntimeSandboxConfig{Desired: fastletapi.SandboxDesiredSpec{Image: "example.com/app:v1"}, Identity: fastletapi.SandboxIdentity{SandboxUID: "sandbox-1"}},
+			Phase:     PhaseRunning,
+			CreatedAt: 1720000000,
+		},
 		PID:        4242,
 		APIAddress: filepath.Join(directory, "api.sock"),
-		CreatedAt:  1720000000,
 	}
 	require.NoError(t, saveState(directory, state))
 
@@ -79,7 +81,7 @@ func TestRemoveSandboxDirRefusesRoot(t *testing.T) {
 
 func TestSaveStateReplacesWithoutTruncatingPreviousRecord(t *testing.T) {
 	directory := t.TempDir()
-	state := &SandboxState{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "sandbox-1"}}, Phase: PhaseStarting}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "sandbox-1"}}, Phase: PhaseStarting}}
 	require.NoError(t, saveState(directory, state))
 	old, err := os.Open(metaPath(directory))
 	require.NoError(t, err)

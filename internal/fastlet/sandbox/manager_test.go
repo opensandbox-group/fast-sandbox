@@ -15,6 +15,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // MockRuntime is a mock implementation of the Runtime interface for testing.
@@ -37,7 +38,9 @@ type terminalFailureMockRuntime struct {
 	cleanupCalls int
 }
 
-func (m *terminalFailureMockRuntime) SandboxRuntimeExited(string) bool { return true }
+func (m *terminalFailureMockRuntime) SandboxRuntimeExited(context.Context, fastletapi.SandboxIdentity) bool {
+	return true
+}
 
 func (m *terminalFailureMockRuntime) RecordTerminalFailure(_ context.Context, identity fastletapi.SandboxIdentity, message string) error {
 	m.mu.Lock()
@@ -104,6 +107,7 @@ func (m *MockRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.Ensur
 		ContainerID: "container-" + sandboxUID,
 		PID:         1234,
 		Phase:       "created",
+		Observation: runtimecontract.RuntimeRunning,
 		CreatedAt:   time.Now().Unix(),
 	}
 	m.sandboxes[sandboxUID] = metadata
@@ -144,6 +148,12 @@ func (m *MockRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*Sa
 	if sandbox, ok := m.sandboxes[sandboxID]; ok {
 		copy := *sandbox
 		copy.Phase = status
+		switch status {
+		case "Stopped", "stopped":
+			copy.Observation = runtimecontract.RuntimeExited
+		case sandboxStateRuntimeFailed:
+			copy.Observation = runtimecontract.RuntimeFailed
+		}
 		return &copy, nil
 	}
 	return &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID}}, Phase: status}, nil

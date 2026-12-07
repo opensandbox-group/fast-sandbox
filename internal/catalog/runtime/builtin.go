@@ -107,7 +107,7 @@ func builtinProfiles() map[apiv1alpha2.RuntimeName]RuntimeProfile {
 				// Unsupported/Degraded); the driver probes node assets at
 				// fastlet start.
 				Capabilities:       Capabilities{DefaultState: CapabilityConfigured, SupportsNetwork: true, SupportsCache: true, SupportsRecovery: true},
-				NetworkMode:        NetworkModeFirecracker,
+				NetworkMode:        NetworkModeTap,
 				InfraDeliveryModes: []InfraDeliveryMode{InfraDeliveryTemplateBake, InfraDeliveryPreinstalled, InfraDeliveryGuestCopy, InfraDeliveryHostProcess},
 			},
 			ResidualProcessFirecracker,

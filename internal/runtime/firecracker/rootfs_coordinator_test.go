@@ -151,7 +151,7 @@ func TestRootfsPublicationRetainsOwnerAfterSourceDeletion(t *testing.T) {
 	plan := dumpPlan{sandboxDir: filepath.Join(root, "source"), staging: filepath.Join(root, "staging"), snapshotID: "snapshot"}
 	require.NoError(t, os.MkdirAll(plan.sandboxDir, 0700))
 	require.NoError(t, os.MkdirAll(plan.staging, 0700))
-	state := &SandboxState{Phase: PhaseRunning}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseRunning}}
 	state.Config.Identity = fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
 	state.Config.Desired.Image = "oci://registry.example/templates@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	require.NoError(t, saveState(plan.sandboxDir, state))
@@ -185,7 +185,7 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			d := &Driver{config: firecrackerConfigForTest(t, root), newClient: NewClient}
-			state := &SandboxState{Phase: PhaseRunning}
+			state := &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseRunning}}
 			state.Config.Identity = fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
 			directory := filepath.Join(root, sandboxStateDir, "source")
 			require.NoError(t, os.MkdirAll(directory, 0700))
@@ -266,7 +266,7 @@ func TestRootfsCaptureOwnerVisibleBeforePublicationAfterPodReplacement(t *testin
 	replacement.SetFastletPodUID("replacement-pod")
 	directory := filepath.Join(root, sandboxStateDir, old.SandboxUID)
 	require.NoError(t, os.MkdirAll(directory, 0700))
-	state := &SandboxState{Phase: PhaseRunning}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseRunning}}
 	state.Config.Identity = old
 	require.NoError(t, saveState(directory, state))
 	fixture := &captureFixture{}
@@ -294,7 +294,7 @@ func TestRootfsQualificationUsesRunningKernelProvenance(t *testing.T) {
 	// Full RAM may hold B while this host has a qualified A installation.
 	// No current host path is consulted to promote B to a qualified kernel.
 	require.ErrorContains(t, qualifyBootKernel(strings.Repeat("b", 64), qualified), "running guest kernel")
-	state := &SandboxState{BootKernelSHA256: qualified, Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "kernel-source"}}, Phase: PhaseRunning}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "kernel-source"}}, Phase: PhaseRunning}, BootKernelSHA256: qualified}
 	directory := t.TempDir()
 	require.NoError(t, saveState(directory, state))
 	restored, err := loadState(directory)

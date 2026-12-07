@@ -3,13 +3,12 @@ package directvm
 import (
 	"context"
 
-	"fast-sandbox/internal/artifacts"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 type ArtifactRef struct {
-	Reference string
-	Digest    string
+	Reference string `json:"reference"`
+	Digest    string `json:"digest,omitempty"`
 }
 
 type DiskRef struct {
@@ -17,12 +16,15 @@ type DiskRef struct {
 }
 
 type DiskAttachment struct {
-	Path string
+	Path        string
+	BlockDevice bool
 }
 
-type PreparedBoot struct {
-	Manifest       artifacts.VMManifest
-	State          VMStateFiles
+type PreparedBoot[BootData any] struct {
+	Mode           BootMode
+	Data           BootData
+	GuestNetwork   *GuestNetwork
+	PlatformState  PlatformState
 	AttachedRootfs *DiskAttachment
 }
 
@@ -30,15 +32,30 @@ type PreparedBoot struct {
 // formats, such as a joint rootfs/snapfiles attachment, also own the writable
 // disk. A lost preparation response is recovered by VMRef, even without
 // PreparedBoot.
-type ArtifactStore interface {
+type ArtifactStore[BootData any] interface {
+	Source(fastletapi.RuntimeSandboxConfig) (ArtifactRef, error)
 	ResolveBoot(context.Context, fastletapi.RuntimeSandboxConfig) (ArtifactRef, error)
-	PrepareBoot(context.Context, VMRef, ArtifactRef, fastletapi.RuntimeSandboxConfig) (PreparedBoot, error)
-	RecoverBoot(context.Context, VMRef, ArtifactRef, *PreparedBoot) error
-	ReleaseBoot(context.Context, VMRef) error
+	PrepareBoot(context.Context, VMRef, ArtifactRef, fastletapi.RuntimeSandboxConfig) (PreparedBoot[BootData], error)
+	RecoverBoot(context.Context, VMRef, ArtifactRef) (PlatformState, error)
+	ReleaseBoot(context.Context, VMRef, ArtifactRef) error
+	ConfirmPreviousOwnerAbsent(context.Context, VMRef) error
+	Storage(ArtifactRef) InstanceStorage
 }
 
 type InstanceStorage interface {
 	Prepare(context.Context, DiskRef, ArtifactRef) (DiskAttachment, error)
 	Recover(context.Context, DiskRef) (DiskAttachment, error)
 	Release(context.Context, DiskRef) error
+}
+
+// PlatformState is the handoff from the artifact provider to Fastlet's egress
+// state importer. The provider verifies format-specific artifact provenance.
+type PlatformState struct {
+	TemplateDirectory   string
+	CheckpointDirectory string
+}
+
+type PlatformStateImporter interface {
+	ImportTemplate(context.Context, fastletapi.RuntimeSandboxConfig, ArtifactRef, string)
+	ImportCheckpoint(context.Context, fastletapi.RuntimeSandboxConfig, ArtifactRef, string)
 }

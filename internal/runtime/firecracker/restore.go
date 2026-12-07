@@ -87,34 +87,6 @@ func readCachedManifestMachine(stateRoot, image string) (manifestMachine, bool, 
 	return document.Machine, true, nil
 }
 
-// manifestGuestNetwork is the guest network baked into a template snapshot
-// (clone networking model). MTU is 0 for manifests recorded before the field
-// existed (the kernel default was baked implicitly).
-type manifestGuestNetwork = artifacts.VMGuestNetwork
-
-// readCachedManifestGuestNetwork loads the baked guest network from the
-// cached manifest (builder records guestNetwork.ip, guestNetwork.mtu). It
-// reports false when the manifest is absent or carries no guest network
-// (hand-seeded local cache); the caller falls back to the BakedGuestIP
-// convention.
-func readCachedManifestGuestNetwork(stateRoot, image string) (manifestGuestNetwork, bool, error) {
-	payload, err := os.ReadFile(cachedManifestPath(stateRoot, image))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return manifestGuestNetwork{}, false, nil
-		}
-		return manifestGuestNetwork{}, false, err
-	}
-	document, err := artifacts.DecodeVMManifest(payload)
-	if err != nil {
-		return manifestGuestNetwork{}, false, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	if err := requireStaticGuestNetwork(document.GuestNetwork); err != nil {
-		return manifestGuestNetwork{}, false, err
-	}
-	return *document.GuestNetwork, true, nil
-}
-
 func requireStaticGuestNetwork(network *artifacts.VMGuestNetwork) error {
 	if network == nil || network.IP == "" || network.Gateway == "" || network.Netmask == "" || network.MTU <= 0 {
 		return fmt.Errorf("%w: Fastlet requires a complete guestNetwork", ErrInvalidConfig)

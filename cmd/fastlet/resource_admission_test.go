@@ -7,13 +7,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/fastletsettings"
 )
 
 func TestBoundedSettingsRequireCgroupCapableDriver(t *testing.T) {
-	_, err := configureRuntimeCgroups(nil, &fastletsettings.ResourceAdmissionSettings{Version: fastletsettings.BoundedFirecrackerVersion}, "pod")
+	_, err := configureRuntimeCgroups(runtimecatalog.RuntimeProfile{}, &fastletsettings.ResourceAdmissionSettings{Version: fastletsettings.BoundedFirecrackerVersion}, "pod")
 	require.ErrorContains(t, err, "cannot enforce")
-	manager, err := configureRuntimeCgroups(nil, &fastletsettings.ResourceAdmissionSettings{Version: "v2"}, "pod")
+	manager, err := configureRuntimeCgroups(runtimecatalog.RuntimeProfile{}, &fastletsettings.ResourceAdmissionSettings{Version: "v2"}, "pod")
 	require.NoError(t, err)
 	require.Nil(t, manager)
 }

@@ -22,9 +22,7 @@ import (
 	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
-	"fast-sandbox/internal/runtime/directvm"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
-	"fast-sandbox/internal/ublkd"
 )
 
 func captureFileHash(path string) (string, error) {
@@ -41,13 +39,14 @@ func captureFileHash(path string) (string, error) {
 }
 
 type productionCaptureLease struct {
-	driver   *Driver
-	state    *SandboxState
-	client   *Client
-	device   *os.File
-	record   captureRecord
-	journal  *captureJournal
-	boundary rootfsCaptureBoundary
+	driver     *Driver
+	state      *SandboxState
+	client     *Client
+	device     *os.File
+	record     captureRecord
+	journal    *captureJournal
+	boundary   rootfsCaptureBoundary
+	attachment verifiedRootfsAttachment
 }
 
 func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRecord) error {
@@ -128,26 +127,11 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 		return rootfsCaptureBoundary{}, err
 	}
 	if l.record.Backend != captureBackendNative {
-		// A block-device rootfs.dev is insufficient to copy upper: verify that the daemon binds the device to the same config.
-		devices, err := ublkd.ListSocket(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
+		attachment, err := (&bootArtifacts{driver: l.driver}).captureAttachment(ctx, l.state, l.device)
 		if err != nil {
 			return rootfsCaptureBoundary{}, err
 		}
-		held, err := l.device.Stat()
-		if err != nil {
-			return rootfsCaptureBoundary{}, err
-		}
-		expectedConfig := ociSandboxLayout(l.driver.ociRoot(), l.state.Config.Identity.SandboxUID).RootfsConfig
-		matched := false
-		for _, dev := range devices {
-			actual, e := os.Stat(dev.Dev)
-			if e == nil && os.SameFile(actual, held) && dev.Config == expectedConfig && dev.Writable && dev.State == "running" && dev.Mode == "exclusive" {
-				matched = true
-			}
-		}
-		if !matched {
-			return rootfsCaptureBoundary{}, errors.New("OverlayBD device is not exclusively bound to the captured upper config")
-		}
+		l.attachment = attachment
 	}
 	state, err := l.client.VMState(ctx)
 	if err != nil {
@@ -158,6 +142,12 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 	}
 	return l.boundary, nil
 }
+func (l *productionCaptureLease) cutRootfs(staging string, virtualSizeBytes int64, policy upperCopyPolicy) func(context.Context) error {
+	return func(ctx context.Context) error {
+		return l.attachment.cut(ctx, staging, virtualSizeBytes, policy)
+	}
+}
+
 func (l *productionCaptureLease) VMState(ctx context.Context) (string, error) {
 	return l.client.VMState(ctx)
 }
@@ -210,40 +200,31 @@ func resolveCaptureGuest(ctx context.Context, state *SandboxState, m artifacts.V
 	return guestcontrol.Client{SocketPath: socket, Port: m.GuestControl.Port, Timeout: 2 * time.Second}, nil
 }
 
-func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (_ directvm.BootArtifact, resultErr error) {
+func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (_ stagedSnapshot, resultErr error) {
 	d := c.driver
 	if err := validateRootfsSnapshotInput(input); err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
-	release, err := lockSandboxLifecycle(ctx, d.config.StateRoot, input.SandboxID)
-	if err != nil {
-		return directvm.BootArtifact{}, err
-	}
-	defer func() {
-		if release != nil {
-			release()
-		}
-	}()
 	dir := filepath.Join(d.config.StateRoot, sandboxStateDir, input.SandboxID)
 	state, err := loadState(dir)
 	if err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) || state.Phase != PhaseRunning || state.BootRecoveryError != "" {
-		return directvm.BootArtifact{}, errors.New("snapshot source identity or phase changed")
+		return stagedSnapshot{}, errors.New("snapshot source identity or phase changed")
 	}
 	raw, manifest, source, identity, client, guest, caps, err := d.qualifyAndInspectRootfsSource(ctx, state)
 	if err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	defer client.Close()
 	if err := recordRootfsBootMetadata(&manifest, state, caps.HelperVersion); err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	native := !strings.HasPrefix(source, "oci://")
 	device, plan, upperBytes, err := d.prepareRootfsCut(input, source, native)
 	if err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	defer device.Close()
 	captureCtx, finishCapture := startStage(ctx, "snapshot.capture")
@@ -258,16 +239,16 @@ func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runt
 	// heartbeats never mistake an active online pre-flush for a stalled capture
 	// requiring route quarantine.
 	if captureErr = preFlushRootfsSource(captureCtx, device, native, d.ociRoot(), input.SandboxID); captureErr != nil {
-		return directvm.BootArtifact{}, captureErr
+		return stagedSnapshot{}, captureErr
 	}
 	if captureErr = d.cleanupSnapshotStaging(ctx, plan.staging); captureErr != nil {
-		return directvm.BootArtifact{}, captureErr
+		return stagedSnapshot{}, captureErr
 	}
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
 	journal, err := prepareDeviceJournal(dir, &record, device, native)
 	if err != nil {
 		captureErr = err
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	// Retain the copy and journal if recovery fails; delete only after source recovery and before publication takes ownership.
 	publicationOwned := false
@@ -279,38 +260,38 @@ func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runt
 		}
 	}()
 	if captureErr = prepareCaptureStaging(plan.staging, state.Config.Identity); captureErr != nil {
-		return directvm.BootArtifact{}, captureErr
+		return stagedSnapshot{}, captureErr
 	}
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
 	tx := rootfsCapture{
 		Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second,
-		Disk: directvm.DiskRef{VM: directvm.VMRef{Identity: state.Config.Identity, Directory: dir}},
 	}
 	if native {
 		captureErr = captureNativeRootfs(captureCtx, tx, device, plan.staging)
 	} else {
-		captureErr = captureRootfsUpper(captureCtx, tx, device, d.ociRoot(), input.SandboxID, plan.staging, d.upperCopyPolicy())
+		captureErr = captureRootfsUpper(captureCtx, tx, device, lease.cutRootfs(plan.staging, manifest.Machine.RootfsSizeMiB<<20, d.upperCopyPolicy()))
 	}
 	finishCapture(captureErr)
 	finishCapture = nil
 	if captureErr != nil {
-		return directvm.BootArtifact{}, captureErr
+		return stagedSnapshot{}, captureErr
 	}
 	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
 	publication, err := d.prepareRootfsPublication(ctx, &plan, raw, manifest, native, state.Config.Limits)
 	if err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	journal.record.PublicationOwned = true
 	if err = journal.persist(); err != nil {
 		journal.record.PublicationOwned = false
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	publicationOwned = true
-	release()
-	release = nil
-	c.plan, c.oci, c.publication, c.rootfsOnly = plan, !native, publication, true
-	artifact := directvm.BootArtifact{StagingDir: plan.staging, SizeBytes: upperBytes}
+	var destination *ociPublication
+	if !native {
+		destination = &publication
+	}
+	artifact := stagedArtifact(plan, upperBytes, true, destination)
 	if state.Config.Limits.CPU != "" || state.Config.Limits.Memory != "" {
 		artifact.ResourceLimits = &fastletapi.SandboxResourceVector{CPU: state.Config.Limits.CPU, Memory: state.Config.Limits.Memory}
 	}
@@ -320,52 +301,7 @@ func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runt
 // ReconcileSandbox retries source recovery without accepting or publishing an
 // interrupted cut. The caller must supply the complete current runtime identity.
 func (d *Driver) ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
-	release, err := lockSandboxLifecycle(ctx, d.config.StateRoot, identity.SandboxUID)
-	if err != nil {
-		return err
-	}
-	defer release()
-	state, err := loadState(filepath.Join(d.config.StateRoot, sandboxStateDir, identity.SandboxUID))
-	if err != nil {
-		return err
-	}
-	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, identity) || (d.podUID != "" && d.podUID != identity.FastletPodUID) {
-		return errCaptureIdentityMismatch
-	}
-	dead, err := d.abortExitedRootfsCapture(ctx, state, filepath.Join(d.config.StateRoot, sandboxStateDir, identity.SandboxUID))
-	if err != nil || dead {
-		return err
-	}
-	if err := d.recoverRootfsCapture(ctx, state); err != nil {
-		return err
-	}
-	directory := filepath.Join(d.config.StateRoot, sandboxStateDir, identity.SandboxUID)
-	if state.BootRecoveryError == "" {
-		if state.ResumePending && !d.recordedVMMExited(state) {
-			return d.recoverVMRunState(ctx, directory, state)
-		}
-		return nil
-	}
-	d.mu.RLock()
-	cgroups := d.runtimeCgroups
-	d.mu.RUnlock()
-	exited := cgroups != nil && cgroups.ConfirmAbsent(identity.SandboxUID) == nil
-	if cgroups == nil {
-		exited = d.recordedVMMExited(state)
-	}
-	if !exited {
-		err := d.adoptPinnedBoot(ctx, directory, state, cgroups)
-		if err == nil || state.Phase != PhaseStarting || cgroups == nil || ctx.Err() != nil {
-			return err
-		}
-		if stopErr := d.stopInterruptedStart(ctx, state, cgroups); stopErr != nil {
-			return errors.Join(err, stopErr)
-		}
-	}
-	// The manager retires the Action owner before releasing this instance.
-	state.Phase, state.PID, state.BootRecoveryError = PhaseFailed, 0, ""
-	state.FailureMessage = "rootfs VMM exited during boot recovery"
-	return saveState(directory, state)
+	return d.coordinator().ReconcileSandbox(ctx, identity)
 }
 
 func (d *Driver) recoverRootfsCapture(ctx context.Context, state *SandboxState) (resultErr error) {
@@ -384,10 +320,14 @@ func (d *Driver) recoverRootfsCapture(ctx context.Context, state *SandboxState) 
 	if err != nil {
 		return fmt.Errorf("capture fence: %w", err)
 	}
-	if journal.record.Phase == captureRecovered {
-		return d.cleanupUnpublishedCapture(ctx, state, journal)
+	if err := d.recoverRootfsSource(ctx, state, journal); err != nil {
+		return err
 	}
-	if journal.record.Phase == captureAborted {
+	return d.cleanupUnpublishedCapture(ctx, state, journal)
+}
+
+func (d *Driver) recoverRootfsSource(ctx context.Context, state *SandboxState, journal *captureJournal) error {
+	if journal.record.Phase == captureRecovered || journal.record.Phase == captureAborted {
 		return nil
 	}
 	client := d.newClient(state.APIAddress)
@@ -419,10 +359,7 @@ func (d *Driver) recoverRootfsCapture(ctx context.Context, state *SandboxState) 
 	if err != nil {
 		return err
 	}
-	if err := reconcileCapture(ctx, journal, lease, guest, 10*time.Second); err != nil {
-		return err
-	}
-	return d.cleanupUnpublishedCapture(ctx, state, journal)
+	return reconcileCapture(ctx, journal, lease, guest, 10*time.Second)
 }
 
 // Record admitted quotas separately from guest hardware, dropping stale parent limits.
@@ -488,64 +425,6 @@ func marshalRootfsSnapshotManifest(source []byte, manifest artifacts.VMManifest,
 		document["files"] = files
 	}
 	return json.MarshalIndent(document, "", "  ")
-}
-
-// Do not Resume/Thaw a dead source; persist terminal state before reclaiming independent staging.
-// Keep the source quarantined if its PID still exists, including reuse, or absence cannot be confirmed; API failure never proves death.
-func (d *Driver) abortDeadRootfsCapture(ctx context.Context, state *SandboxState, directory string, confirmAbsent func(string) error) (bool, error) {
-	path := filepath.Join(directory, "rootfs-capture")
-	if _, err := os.Lstat(path); os.IsNotExist(err) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	journal, err := loadCaptureJournal(path)
-	if err != nil {
-		return false, err
-	}
-	if journal.record.Phase == captureRecovered {
-		return false, d.cleanupUnpublishedCapture(ctx, state, journal)
-	}
-	if journal.record.Owner == nil || !runtimecontract.SameRuntimeIdentity(*journal.record.Owner, state.Config.Identity) {
-		return false, errors.New("dead capture owner mismatch")
-	}
-	if journal.record.Phase != captureAborted {
-		absent, err := capturePIDAbsent(state.PID)
-		if err != nil {
-			return false, err
-		}
-		if !absent {
-			return false, nil
-		}
-		// When cgroup management is configured, also confirm that the owned cgroup has no processes to avoid misclassification from a changed PID view.
-		if confirmAbsent != nil {
-			if err := confirmAbsent(state.Config.Identity.SandboxUID); err != nil {
-				return false, err
-			}
-		}
-		if err := journal.Record(captureAborted); err != nil {
-			return false, err
-		}
-	}
-	// Clear the stale PID before resource cleanup so retries cannot kill an unrelated process that reused it.
-	d.mu.Lock()
-	delete(d.processes, state.Config.Identity.SandboxUID)
-	d.mu.Unlock()
-	state.PID = 0
-	state.APIAddress = ""
-	state.Phase = PhaseFailed
-	state.FailureMessage = "rootfs capture source exited; captured artifact discarded"
-	if err := saveState(directory, state); err != nil {
-		return true, err
-	}
-	expected := snapshotStagingPath(d.config.StateRoot, state.Config.Identity.FastletPodUID, journal.record.Request.OperationID, true)
-	if journal.record.Staging != expected {
-		return true, errors.New("dead capture staging ownership mismatch")
-	}
-	if err := d.cleanupSnapshotStaging(ctx, expected); err != nil {
-		return true, err
-	}
-	return true, nil
 }
 
 func (d *Driver) qualifyRootfsSource(ctx context.Context, state *SandboxState, manifest artifacts.VMManifest) (string, error) {
@@ -748,38 +627,6 @@ func validateCaptureHelper(expected *artifacts.VMGuestControl, actual guestcontr
 }
 
 // Both live reconciliation and cleanup retry use the configured cgroup fence.
-func (d *Driver) abortExitedRootfsCapture(ctx context.Context, state *SandboxState, directory string) (bool, error) {
-	d.mu.RLock()
-	cgroups := d.runtimeCgroups
-	d.mu.RUnlock()
-	var confirmAbsent func(string) error
-	if cgroups != nil {
-		confirmAbsent = cgroups.ConfirmAbsent
-	}
-	return d.abortDeadRootfsCapture(ctx, state, directory, confirmAbsent)
-}
-
-// Deletion owns the lifecycle lock and never republishes the recovered source.
-// A transient recovery failure keeps all source resources for a later retry.
-func (d *Driver) reconcileCaptureForDelete(ctx context.Context, state *SandboxState, directory string) (resultErr error) {
-	defer func() {
-		if resultErr != nil {
-			resultErr = fmt.Errorf("capture fence: %w", resultErr)
-		}
-	}()
-	if err := checkSandboxCaptureFence(d.config.StateRoot, state.Config.Identity.SandboxUID); err == nil {
-		return nil
-	}
-	if d.podUID != "" && state.Config.Identity.FastletPodUID != d.podUID {
-		return errCaptureIdentityMismatch
-	}
-	dead, err := d.abortExitedRootfsCapture(ctx, state, directory)
-	if err != nil || dead {
-		return err
-	}
-	return d.recoverRootfsCapture(ctx, state)
-}
-
 func (d *Driver) qualifyAndInspectRootfsSource(ctx context.Context, state *SandboxState) ([]byte, artifacts.VMManifest, string, string, *Client, guestcontrol.Client, guestcontrol.Response, error) {
 	if err := d.recoverRootfsCapture(ctx, state); err != nil {
 		return nil, artifacts.VMManifest{}, "", "", nil, guestcontrol.Client{}, guestcontrol.Response{}, err

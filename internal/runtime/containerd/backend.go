@@ -66,15 +66,20 @@ func (a *sandboxRuntime) InspectSandbox(ctx context.Context, identity fastletapi
 	if err != nil {
 		return nil, err
 	}
+	return meta, applyOwnerObservation(meta, anchor)
+}
+
+func applyOwnerObservation(meta *runtimecontract.Sandbox, anchor *ownerRecord) error {
 	meta.RecoveryRequired = meta.Observation == runtimecontract.RuntimeUnknown
-	if anchor != nil {
-		if !runtimecontract.SameRuntimeIdentity(anchor.Identity, identity) {
-			return nil, runtimecontract.ErrSandboxIdentityMismatch
-		}
-		meta.Config.ActionsAPIVersion = anchor.ActionsAPIVersion
-		meta.RecoveryRequired = anchor.Deleting || meta.Observation == runtimecontract.RuntimeUnknown
+	if anchor == nil {
+		return nil
 	}
-	return meta, nil
+	if !runtimecontract.SameRuntimeIdentity(anchor.Identity, meta.Config.Identity) {
+		return runtimecontract.ErrSandboxIdentityMismatch
+	}
+	meta.Config.ActionsAPIVersion = anchor.ActionsAPIVersion
+	meta.RecoveryRequired = meta.RecoveryRequired || anchor.Deleting
+	return nil
 }
 
 func (a *sandboxRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
@@ -137,11 +142,9 @@ func (a *sandboxRuntime) Recover(ctx context.Context, retire runtimecontract.Ret
 	}
 	for _, anchor := range anchors {
 		if found := present[anchor.Identity.SandboxUID]; found != nil {
-			if !runtimecontract.SameRuntimeIdentity(anchor.Identity, found.Config.Identity) {
-				return nil, runtimecontract.ErrSandboxIdentityMismatch
+			if err := applyOwnerObservation(found, &anchor); err != nil {
+				return nil, err
 			}
-			found.Config.ActionsAPIVersion = anchor.ActionsAPIVersion
-			found.RecoveryRequired = anchor.Deleting || found.Observation == runtimecontract.RuntimeUnknown
 		}
 	}
 	for _, anchor := range anchors {
@@ -192,8 +195,7 @@ func (a *sandboxRuntime) GetAccessDescriptor(ctx context.Context, identity fastl
 		return dataplane.AccessDescriptor{}, runtimecontract.ErrNetworkUnavailable
 	}
 	slot, ok := a.driver.networkManager.Lookup(identity.SandboxUID)
-	if !ok || slot.OwnerPodUID != identity.FastletPodUID || !slot.Owner.Equal(a.driver.networkOwner(&meta.Config)) ||
-		slot.ID != meta.Allocation.Network.SlotID {
+	if !ok || !slot.MatchesAllocation(identity, meta.Allocation.Network.SlotID) {
 		return dataplane.AccessDescriptor{}, fmt.Errorf("%w: containerd task does not own its slot", runtimecontract.ErrNetworkUnavailable)
 	}
 	return slot.Access, slot.Access.Validate()

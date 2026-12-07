@@ -16,6 +16,13 @@ type instanceStore struct{ driver *Driver }
 
 var _ directvm.InstanceStore[*SandboxState] = instanceStore{}
 
+func (s instanceStore) LockLifecycle(ctx context.Context, identity fastletapi.SandboxIdentity) (func(), error) {
+	if s.driver.podUID != "" && identity.FastletPodUID != s.driver.podUID {
+		return nil, runtimecontract.ErrSandboxIdentityMismatch
+	}
+	return lockSandboxLifecycle(ctx, s.driver.config.StateRoot, identity.SandboxUID)
+}
+
 func (s instanceStore) List(ctx context.Context) ([]*SandboxState, error) {
 	d := s.driver
 	d.mu.RLock()
@@ -63,7 +70,9 @@ func (s instanceStore) FindExact(ctx context.Context, id fastletapi.SandboxIdent
 	if err != nil {
 		return nil, err
 	}
-	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, id) {
+	if (s.driver.podUID != "" && id.FastletPodUID != s.driver.podUID) ||
+		(s.driver.namespace != "" && id.Namespace != s.driver.namespace) ||
+		!runtimecontract.SameRuntimeIdentity(state.Config.Identity, id) {
 		return nil, runtimecontract.ErrSandboxIdentityMismatch
 	}
 	return state, nil
@@ -114,11 +123,15 @@ func publishPreparingState(dir string, state *SandboxState) error {
 }
 
 func (s instanceStore) Forget(ctx context.Context, id fastletapi.SandboxIdentity) error {
-	if _, err := s.FindExact(ctx, id); err != nil {
-		if errors.Is(err, ErrSandboxNotFound) {
-			return nil
-		}
+	state, err := s.Current(ctx, id.SandboxUID)
+	if errors.Is(err, ErrSandboxNotFound) {
+		return nil
+	}
+	if err != nil {
 		return err
+	}
+	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, id) {
+		return runtimecontract.ErrSandboxIdentityMismatch
 	}
 	dir, err := sandboxDir(s.driver.config.StateRoot, id.SandboxUID)
 	if err != nil {

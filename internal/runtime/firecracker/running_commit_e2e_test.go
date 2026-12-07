@@ -28,7 +28,7 @@ import (
 )
 
 // Kill a separate process running the real DirectVM backend. A file barrier
-// tells the parent that the VMM reached Running without racing the disk commit.
+// lets the parent select the exact snapshot load or Running commit boundary.
 func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 	template := os.Getenv("FC_OCI_TEMPLATE_REF")
 	root := os.Getenv("FSB_TEST_RUNNING_RECOVERY_DIR")
@@ -42,7 +42,7 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 		return
 	}
 
-	for _, boundary := range []string{"before", "after"} {
+	for _, boundary := range []string{"before-load", "before", "after", "capture-intent", "capture-paused", "capture-terminal"} {
 		t.Run(boundary, func(t *testing.T) {
 			stateDir, err := os.MkdirTemp(root, boundary+"-")
 			require.NoError(t, err)
@@ -70,7 +70,7 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 			runtimeDir := filepath.Join(stateDir, sandboxStateDir, sandboxID)
 			original, err := loadState(runtimeDir)
 			require.NoError(t, err)
-			if boundary == "before" {
+			if boundary == "before" || boundary == "before-load" {
 				require.Equal(t, PhaseStarting, original.Phase)
 			} else {
 				require.Equal(t, PhaseRunning, original.Phase)
@@ -80,7 +80,14 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 			defer live.Close()
 			phase, err := live.VMState(ctx)
 			require.NoError(t, err)
-			require.Equal(t, vmRunning, phase)
+			switch boundary {
+			case "before-load":
+				require.Contains(t, []string{"Not started", "NotStarted"}, phase)
+			case "capture-paused":
+				require.Equal(t, vmPaused, phase)
+			default:
+				require.Equal(t, vmRunning, phase)
+			}
 
 			require.NoError(t, cmd.Process.Kill())
 			var killed *exec.ExitError
@@ -99,12 +106,43 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 			diskBefore, err := os.Stat(attachedBefore.Rootfs.Path)
 			require.NoError(t, err)
 
+			if original.CaptureFence != nil {
+				observed, err := backend.Runtime.InspectSandbox(ctx, spec.Identity)
+				require.NoError(t, err)
+				require.True(t, observed.RecoveryRequired)
+				_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, spec.Identity)
+				require.ErrorIs(t, err, runtimecontract.ErrNetworkUnavailable)
+				stale := spec.Identity
+				stale.AssignmentAttempt--
+				require.ErrorIs(t, backend.Runtime.DeleteSandbox(ctx, stale), runtimecontract.ErrSandboxIdentityMismatch)
+			}
 			inventory, err := backend.Runtime.Recover(ctx, nil)
 			require.NoError(t, err)
+			if boundary == "before-load" {
+				require.Empty(t, inventory)
+				require.True(t, driver.recordedVMMExited(original))
+				require.NoDirExists(t, runtimeDir)
+				require.NoDirExists(t, layout.Home)
+				_, stillBound := network.Lookup(sandboxID)
+				require.False(t, stillBound)
+				t.Logf("before snapshot load: confirmed PID %d exited, then released slot %s and attachment %s",
+					original.PID, original.Allocation.Network.SlotID, attachedBefore.Rootfs.Path)
+				return
+			}
 			require.Len(t, inventory, 1)
 			recovered := inventory[0]
 			require.Equal(t, spec.Identity, recovered.Config.Identity)
 			require.Equal(t, original.PID, recovered.PID)
+			if original.CaptureFence != nil {
+				onDisk, err := loadState(runtimeDir)
+				require.NoError(t, err)
+				require.Nil(t, onDisk.CaptureFence)
+				require.False(t, recovered.RecoveryRequired)
+				phase, err := live.VMState(ctx)
+				require.NoError(t, err)
+				require.Equal(t, vmRunning, phase)
+				t.Logf("recovered operation %s on VM PID %d; access gated until fence cleared", original.CaptureFence.OperationID, original.PID)
+			}
 			slot, ok := network.Lookup(sandboxID)
 			require.True(t, ok)
 			require.Equal(t, original.Allocation.Network.SlotID, slot.ID)
@@ -116,12 +154,19 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 			require.True(t, os.SameFile(diskBefore, diskAfter))
 
 			if boundary == "before" {
-				require.Equal(t, runtimecontract.RuntimeStarting, recovered.Observation)
-				_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, spec.Identity)
-				require.ErrorIs(t, err, runtimecontract.ErrNetworkUnavailable)
+				assertHeldRestore(t, ctx, backend, spec, recovered, original.PID)
+				onDisk, err := loadState(runtimeDir)
+				require.NoError(t, err)
+				require.Equal(t, PhaseStarting, onDisk.Phase)
+				require.NotEmpty(t, onDisk.BootRecoveryError)
+				phase, err := live.VMState(ctx)
+				require.NoError(t, err)
+				require.Equal(t, vmRunning, phase)
+				t.Logf("before Running commit: Recover, Reconcile and Ensure held PID %d, slot %s and device %s with access fenced",
+					original.PID, slot.ID, attachedAfter.Rootfs.Path)
 			} else {
 				require.Equal(t, runtimecontract.RuntimeRunning, recovered.Observation)
-				if attachedAfter.SharedSnapfiles != "" {
+				if boundary == "after" && attachedAfter.SharedSnapfiles != "" {
 					t.Run("missing-snapfiles-lease", func(t *testing.T) {
 						path := filepath.Join(layout.Home, "state.json")
 						original, err := os.ReadFile(path)
@@ -166,6 +211,21 @@ func firecrackerRecoverySpec(root, image string) *fastletapi.RuntimeSandboxConfi
 	return spec
 }
 
+func assertHeldRestore(t *testing.T, ctx context.Context, backend runtimecontract.Backend, spec *fastletapi.RuntimeSandboxConfig, recovered *runtimecontract.Sandbox, pid int) {
+	t.Helper()
+	require.Equal(t, runtimecontract.RuntimeUnknown, recovered.Observation)
+	require.True(t, recovered.BootRecoveryPending)
+	require.ErrorContains(t, backend.Capabilities.LiveRecovery.ReconcileSandbox(ctx, spec.Identity), "boot could not be verified")
+	again, err := backend.Runtime.EnsureSandbox(ctx, ensureInput(spec))
+	require.NoError(t, err)
+	require.Equal(t, spec.Identity, again.Config.Identity)
+	require.Equal(t, pid, again.PID)
+	require.Equal(t, runtimecontract.RuntimeUnknown, again.Observation)
+	require.True(t, again.RecoveryRequired)
+	_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, spec.Identity)
+	require.ErrorIs(t, err, runtimecontract.ErrNetworkUnavailable)
+}
+
 func newFirecrackerRecoveryDriver(t *testing.T, ctx context.Context, root, pod string) (*Driver, *fastletnetwork.Manager) {
 	t.Helper()
 	profile := runtimecatalog.RuntimeProfile{
@@ -205,25 +265,68 @@ func runFirecrackerRecoveryChild(t *testing.T, ctx context.Context, root, image,
 		<-ctx.Done()
 		return errors.New("parent did not kill the owner process")
 	}
-	if boundary == "before" {
+	if boundary == "before" || boundary == "before-load" {
 		driver.newClient = func(socket string) *Client {
 			c := NewClient(socket)
-			c.httpClient.Transport = runningBoundaryTransport{next: c.httpClient.Transport, hold: hold}
+			c.httpClient.Transport = runningBoundaryTransport{next: c.httpClient.Transport, hold: hold, beforeLoad: boundary == "before-load"}
 			return c
 		}
 	}
 	_, err := driver.Backend().Runtime.EnsureSandbox(ctx, ensureInput(spec))
 	require.NoError(t, err)
-	require.Equal(t, "after", boundary)
-	require.NoError(t, hold())
+	if boundary == "after" {
+		require.NoError(t, hold())
+		return
+	}
+	input := &runtimecontract.SnapshotInput{
+		Identity: &spec.Identity, SandboxID: spec.Identity.SandboxUID,
+		SnapshotID: boundary, Mode: fastletapi.SnapshotModeFull,
+	}
+	if boundary == "capture-terminal" {
+		input.Mode = fastletapi.SnapshotModeRootfsOnly
+	}
+	require.NoError(t, driver.coordinator().RunCapture(ctx, input, nil, func(ctx context.Context, _ *runtimecontract.SnapshotInput) error {
+		directory := filepath.Join(root, sandboxStateDir, input.SandboxID)
+		state, err := loadState(directory)
+		require.NoError(t, err)
+		require.Equal(t, input.SnapshotID, state.CaptureFence.OperationID)
+		switch boundary {
+		case "capture-paused":
+			client := NewClient(state.APIAddress)
+			defer client.Close()
+			require.NoError(t, client.Pause(ctx))
+			require.NoDirExists(t, filepath.Join(directory, "rootfs-capture"))
+		case "capture-terminal":
+			fixture := &captureFixture{}
+			request := fixture.transaction().Request
+			request.OperationID = input.SnapshotID
+			incarnation, err := captureProcessIdentity(ctx, state.APIAddress, state.PID)
+			require.NoError(t, err)
+			journal, err := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{
+				Owner: &spec.Identity, Incarnation: incarnation,
+				Device: "/dev/null", Staging: snapshotStagingPath(root, spec.Identity.FastletPodUID, request.OperationID, true), Request: request,
+			})
+			require.NoError(t, err)
+			require.NoError(t, journal.Record(captureRecovering))
+			require.NoError(t, journal.Record(captureRecovered))
+		}
+		return hold()
+	}))
 }
 
 type runningBoundaryTransport struct {
-	next http.RoundTripper
-	hold func() error
+	next       http.RoundTripper
+	hold       func() error
+	beforeLoad bool
 }
 
 func (r runningBoundaryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if r.beforeLoad {
+		if req.Method == http.MethodPut && req.URL.Path == "/snapshot/load" {
+			return nil, r.hold()
+		}
+		return r.next.RoundTrip(req)
+	}
 	resp, err := r.next.RoundTrip(req)
 	if err != nil || req.Method != http.MethodGet || req.URL.Path != "/" || resp.StatusCode != http.StatusOK {
 		return resp, err

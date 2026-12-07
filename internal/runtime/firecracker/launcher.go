@@ -262,14 +262,14 @@ func launch(ctx context.Context, runner ProcessRunner, config launchConfig) (Pro
 }
 
 // prepareJailRoot assembles the jail root of a Sandbox before launch: the
-// instance rootfs reflink copy at the chroot root (so the relative
+// instance rootfs link at the chroot root (so the relative
 // "rootfs.img" path baked in the vmstate resolves inside the chroot) and
 // hard links of the golden snapshot files under snapshots/ (restore
 // addresses them with the chroot-relative /snapshots/ paths; memory.snap is
 // COW-read, so sharing the cached file is safe). Hard links fall back to
 // copies across filesystems. A stale jail root from a crashed run is removed
 // first.
-func prepareJailRoot(jailRoot, cachedRootfs, vmstatePath, memoryPath string) error {
+func prepareJailRoot(jailRoot, instanceDisk, vmstatePath, memoryPath string) error {
 	if jailRoot == "" || filepath.Base(jailRoot) != jailerChrootRootDir {
 		return fmt.Errorf("%w: invalid jail root %q", ErrInvalidConfig, jailRoot)
 	}
@@ -281,8 +281,8 @@ func prepareJailRoot(jailRoot, cachedRootfs, vmstatePath, memoryPath string) err
 	if err := os.MkdirAll(filepath.Join(jailRoot, jailerChrootSnapshotsDir), 0o750); err != nil {
 		return fmt.Errorf("create jail root: %w", err)
 	}
-	if err := copyReflinkOrCopy(cachedRootfs, filepath.Join(jailRoot, rootfsImageName)); err != nil {
-		return fmt.Errorf("copy instance rootfs into the jail root: %w", err)
+	if err := os.Link(instanceDisk, filepath.Join(jailRoot, rootfsImageName)); err != nil {
+		return fmt.Errorf("link instance rootfs into the jail root: %w", err)
 	}
 	for source, name := range map[string]string{
 		vmstatePath: vmstateSnapshotName,

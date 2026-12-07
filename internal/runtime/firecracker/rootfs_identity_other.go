@@ -22,7 +22,7 @@ func preFlushRootfsSource(context.Context, *os.File, bool, string, string) error
 	return errors.New("rootfs pre-flush requires Linux")
 }
 
-func captureRootfsUpper(context.Context, rootfsCapture, *os.File, string, string, string, upperCopyPolicy) error {
+func captureRootfsUpper(context.Context, rootfsCapture, *os.File, func(context.Context) error) error {
 	return errors.New("rootfs capture requires Linux")
 }
 

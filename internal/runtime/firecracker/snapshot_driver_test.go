@@ -28,10 +28,12 @@ import (
 func seedRunningSandbox(t *testing.T, fixture *driverFixture, phase VMPhase) string {
 	t.Helper()
 	state := &SandboxState{
-		Config:     fixture.sandboxSpec,
-		Phase:      phase,
+		InstanceRecord: InstanceRecord{
+			Config:    fixture.sandboxSpec,
+			Phase:     phase,
+			CreatedAt: 1720000000,
+		},
 		APIAddress: fixture.server.socket,
-		CreatedAt:  1720000000,
 	}
 	dir := filepath.Join(fixture.stateRoot, sandboxStateDir, state.Config.Identity.SandboxUID)
 	require.NoError(t, os.MkdirAll(dir, 0o750))
@@ -233,11 +235,16 @@ func TestCreateSnapshotResumesAfterFailedDump(t *testing.T) {
 func TestCreateSnapshotRequiresRunningSandbox(t *testing.T) {
 	fixture, agent := newSnapshotFixture(t)
 	sandboxID := seedRunningSandbox(t, fixture, PhaseStopped)
+	staging := filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-1")
+	require.NoError(t, os.MkdirAll(staging, 0750))
+	marker := filepath.Join(staging, "existing")
+	require.NoError(t, os.WriteFile(marker, []byte("retained"), 0600))
 
 	_, err := fixture.driver.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
 		SandboxID: sandboxID, SnapshotID: "snap-1", TemplateName: "app-v2",
 	})
-	require.ErrorIs(t, err, ErrInvalidConfig)
+	require.ErrorIs(t, err, runtimecontract.ErrRuntimeCapabilityUnavailable)
+	require.FileExists(t, marker)
 	require.Empty(t, agent.fakeAgentClient.publishes)
 }
 
@@ -1156,9 +1163,12 @@ func TestSnapshotStagingRecoveryBeforeRetryAndDelete(t *testing.T) {
 	for _, operation := range []string{"retry", "delete"} {
 		for _, failed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/fail=%t", operation, failed), func(t *testing.T) {
-				fixture := newDriverFixture(t)
-				require.NoError(t, os.MkdirAll(filepath.Join(fixture.driver.config.StateRoot, sandboxStateDir, fixture.sandboxSpec.Identity.SandboxUID), 0750))
-				require.NoError(t, saveState(filepath.Join(fixture.driver.config.StateRoot, sandboxStateDir, fixture.sandboxSpec.Identity.SandboxUID), &SandboxState{Config: fixture.sandboxSpec, Phase: PhaseStopped}))
+				fixture, _ := newSnapshotFixture(t)
+				phase := PhaseRunning
+				if operation == "delete" {
+					phase = PhaseStopped
+				}
+				sandboxID := seedRunningSandbox(t, fixture, phase)
 				staging := filepath.Join(fixture.driver.config.StateRoot, snapshotStagingDir, "snap-1")
 				require.NoError(t, os.MkdirAll(staging, 0750))
 				marker := filepath.Join(staging, ".pack-resources-active")
@@ -1179,8 +1189,7 @@ touch "$TEST_PACK_STAGING/cleaned"
 				if operation == "delete" {
 					err = fixture.driver.DeleteSnapshot(context.Background(), "snap-1")
 				} else {
-					// Invalid live state makes the snapshot fail after stale staging recovery.
-					_, err = fixture.driver.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{SandboxID: fixture.sandboxSpec.Identity.SandboxUID, SnapshotID: "snap-1", Kind: fastletapi.SnapshotKindCheckpoint})
+					_, err = fixture.driver.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{SandboxID: sandboxID, SnapshotID: "snap-1", Kind: fastletapi.SnapshotKindCheckpoint})
 				}
 				if failed {
 					require.ErrorContains(t, err, "recover checkpoint pack resources")
@@ -1189,9 +1198,7 @@ touch "$TEST_PACK_STAGING/cleaned"
 					require.NoError(t, readErr)
 					require.Contains(t, string(raw), "cleanup-pack\n--bundle-dir\n"+staging)
 				} else {
-					if operation == "delete" {
-						require.NoError(t, err)
-					}
+					require.NoError(t, err)
 					require.NoDirExists(t, staging)
 				}
 			})
@@ -1284,4 +1291,13 @@ func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
 	} {
 		require.Empty(t, spans.Named(removed), "%s wrapper/micro-step should not emit a span", removed)
 	}
+}
+
+func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
+	releaseLifecycle, err := lockSandboxMutation(ctx, plan.stateRoot, plan.sandboxID)
+	if err != nil {
+		return err
+	}
+	defer releaseLifecycle()
+	return d.dumpOwnedSandbox(ctx, plan)
 }

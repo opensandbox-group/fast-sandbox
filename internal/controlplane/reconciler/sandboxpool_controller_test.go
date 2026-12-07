@@ -2789,7 +2789,7 @@ func TestBuildFastletSettingsIncludesSidecarsInPodMemoryBudget(t *testing.T) {
 	require.NoError(t, err)
 	proxyResources := DefaultFastletProxyResources()
 	proxyResources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
-	configuredSettings, err := buildFastletSettingsFromResolved(pool, resolved, proxyResources)
+	configuredSettings, err := buildFastletSettingsFromResolved(pool, profile, resolved, proxyResources)
 	require.NoError(t, err)
 	require.Equal(t, "6912Mi", configuredSettings.ResourceAdmission.PodMemoryBudget.String(),
 		"the aggregate Pod observer uses the configured platform proxy memory limit")

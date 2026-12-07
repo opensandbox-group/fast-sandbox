@@ -67,6 +67,10 @@ type SandboxRuntime interface {
 
 type RetireOwner func(ctx context.Context, sandbox *Sandbox) error
 
+type CreateOwnerChecker interface {
+    CheckCreateOwner(ctx context.Context, identity fastletapi.SandboxIdentity) error
+}
+
 type AccessProvider interface {
     GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error)
 }
@@ -83,6 +87,7 @@ type NodeCapabilities struct {
 }
 
 type Capabilities struct {
+    CreateOwner        CreateOwnerChecker
     Node               NodeCapabilities
     Snapshots          SnapshotCapability
     Cache              runtimecontract.ArtifactCache
@@ -105,21 +110,24 @@ type Backend struct {
 
 **Heartbeat declaration.** The configured backend and the node and runtime profile determine the effective `NodeCapabilities`. Fastlet maps them to `CapabilityRootfsOnlySnapshots`, `CapabilityNativeRootfsOnlySnapshots`, and `CapabilityRootfsBootCreate`. RootfsOnly capture and creation from a RootfsOnly artifact are separate capabilities. Heartbeats use this node-scoped view without an instance or snapshot request. The control plane uses the existing tokens to gate dispatch to the assigned Fastlet, including during version skew. See [current heartbeat capability selection](../internal/fastlet/sandbox/snapshot.go#L76) and [snapshot dispatch](../internal/controlplane/orchestrator/snapshot.go#L144).
 
-**Request admission.** The existing `CreateSnapshot` endpoint validates Sandbox identity and lifecycle state. Within that request, Fastlet invokes `CheckSnapshot` on the configured backend before registering a new task. The backend checks the requested mode and kind against the actual instance, artifact backing, and current node eligibility. The worker starts capture only after admission. See [current snapshot admission](../internal/fastlet/sandbox/snapshot.go#L216).
+**Request admission.** The existing `CreateSnapshot` endpoint validates Sandbox identity and lifecycle state. Within that request, Fastlet invokes `CheckSnapshot` on the configured backend before registering a new task. DirectVM checks the exact attempt, live Running observation, and fences. The backend checks mode, kind, backing, and node eligibility. The worker repeats both checks under the attempt lock before cleaning staging or persisting the capture fence. See [current snapshot admission](../internal/fastlet/sandbox/snapshot.go#L146).
 
 #### Boot inputs and writable storage
 
 ```go
-type ArtifactStore interface {
+type ArtifactStore[BootData any] interface {
+    Source(config fastletapi.RuntimeSandboxConfig) (ArtifactRef, error)
     ResolveBoot(ctx context.Context, config fastletapi.RuntimeSandboxConfig) (ArtifactRef, error)
-    PrepareBoot(ctx context.Context, attempt VMRef, source ArtifactRef, config fastletapi.RuntimeSandboxConfig) (PreparedBoot, error)
-    RecoverBoot(ctx context.Context, attempt VMRef, source ArtifactRef, prepared *PreparedBoot) error
-    ReleaseBoot(ctx context.Context, attempt VMRef) error
+    PrepareBoot(ctx context.Context, attempt VMRef, source ArtifactRef, config fastletapi.RuntimeSandboxConfig) (PreparedBoot[BootData], error)
+    RecoverBoot(ctx context.Context, attempt VMRef, source ArtifactRef) (PlatformState, error)
+    ReleaseBoot(ctx context.Context, attempt VMRef, source ArtifactRef) error
+    ConfirmPreviousOwnerAbsent(ctx context.Context, attempt VMRef) error
+    Storage(source ArtifactRef) InstanceStorage
 }
 
-type SnapshotPublisher interface {
-    PublishTemplate(ctx context.Context, input *runtimecontract.SnapshotInput, artifact BootArtifact) (*runtimecontract.SnapshotResult, error)
-    PublishCheckpoint(ctx context.Context, input *runtimecontract.SnapshotInput, artifact BootArtifact) (*runtimecontract.SnapshotResult, error)
+type SnapshotPublisher[Publication any] interface {
+    PublishTemplate(ctx context.Context, input *runtimecontract.SnapshotInput, artifact BootArtifact[Publication]) (*runtimecontract.SnapshotResult, error)
+    PublishCheckpoint(ctx context.Context, input *runtimecontract.SnapshotInput, artifact BootArtifact[Publication]) (*runtimecontract.SnapshotResult, error)
 }
 
 type InstanceStorage interface {
@@ -132,55 +140,67 @@ type RootfsCutter interface {
     CutRootFS(ctx context.Context, disk DiskRef, stagingDir string) (ArtifactRef, error)
 }
 
-type InstanceStore interface {
-    List(ctx context.Context) ([]InstanceRecord, error)
-    Current(ctx context.Context, sandboxUID string) (*InstanceRecord, error)
-    FindExact(ctx context.Context, identity fastletapi.SandboxIdentity) (*InstanceRecord, error)
-    Commit(ctx context.Context, record InstanceRecord) error
+type OwnedInstance interface {
+    Lifecycle() *InstanceRecord
+}
+
+type InstanceStore[Record OwnedInstance] interface {
+    LockLifecycle(ctx context.Context, identity fastletapi.SandboxIdentity) (func(), error)
+    List(ctx context.Context) ([]Record, error)
+    Current(ctx context.Context, sandboxUID string) (Record, error)
+    FindExact(ctx context.Context, identity fastletapi.SandboxIdentity) (Record, error)
+    Commit(ctx context.Context, record Record) error
     Forget(ctx context.Context, identity fastletapi.SandboxIdentity) error
 }
 ```
 
-`ArtifactRef` identifies a source by reference and digest. `PreparedBoot` carries the verified boot parameters, the local rootfs source or jointly attached writable disk, and, for Full restore, local state and memory files. `BootArtifact` describes staged capture inputs for publication. `VMRef` and `DiskRef` carry the exact attempt identity and the local resource location. `DiskAttachment` identifies the file or block device presented to the VMM. `InstanceRecord` keeps the attempt, phase, source, prepared inputs when known, and allocation through verified cleanup. `InstanceStore` scopes the inventory to the current Fastlet Pod and namespace and serializes writes and forget operations by Sandbox UID.
+`ArtifactRef` identifies a source by reference and digest. `PreparedBoot[BootData]` carries an explicit cold-boot or restore mode, the typed inputs for the selected engine, and the shared network, storage, and platform state inputs. Engine data can carry a manifest, kernel selection, or restore files without exposing their layouts to DirectVM. `BootArtifact` describes staged capture inputs for publication. `VMRef` and `DiskRef` carry the exact attempt identity. The engine and storage provider resolve their local paths from that identity. `DiskAttachment` identifies the file or block device presented to the VMM. `InstanceRecord` keeps the attempt, phase, source, prepared inputs when known, and allocation through verified cleanup. `InstanceStore` scopes the inventory to the current Fastlet Pod and namespace and serializes writes and forget operations by Sandbox UID.
 
 #### VMM lifecycle and state
 
 ```go
-type VMM interface {
+type LaunchSession interface {
     Start(ctx context.Context, spec VMStartSpec) error
-    Inspect(ctx context.Context, vm VMRef, expected BootParameters) (VMObservation, error)
-    Stop(ctx context.Context, vm VMRef) error
-    Cleanup(ctx context.Context, vm VMRef) error
+    Restore(ctx context.Context, spec VMStartSpec) error
+    InspectBoot(ctx context.Context) (VMObservation, error)
+    Abort(ctx context.Context) error
+    FinishBoot(ctx context.Context, infraDuration time.Duration)
+    DidStart(ctx context.Context)
+    Close()
 }
 
-type SnapshotEngine interface {
-    Capture(ctx context.Context, input *runtimecontract.SnapshotInput) (BootArtifact, error)
+type SnapshotEngine[Publication any] interface {
+    PrepareCapture(ctx context.Context, input *runtimecontract.SnapshotInput) error
+    Capture(ctx context.Context, input *runtimecontract.SnapshotInput) (BootArtifact[Publication], error)
 }
 
-type CaptureRecovery interface {
-    RecoverCapture(ctx context.Context, vm VMRef) error
+type SnapshotControl interface {
+    CheckSnapshotBacking(ctx context.Context, input *runtimecontract.SnapshotInput, config fastletapi.RuntimeSandboxConfig) error
+    DeleteSnapshot(ctx context.Context, snapshotID string) error
 }
 
-type Restorer interface {
-    Restore(ctx context.Context, spec VMStartSpec, state VMStateFiles) error
+type CaptureRecovery[Record OwnedInstance] interface {
+    LegacyCaptureFence(ctx context.Context, record Record) (CaptureFence, error)
+    ResolveCapture(ctx context.Context, record Record, fence CaptureFence) (CaptureVerdict, error)
+    InspectCaptureSource(ctx context.Context, record Record) (VMObservation, error)
 }
 ```
 
-`VMStartSpec` carries the attempt reference, verified machine and kernel parameters, prepared disk, and network slot. `VMObservation` reports the attempt's process state and whether its boot was verified. An ambiguous control endpoint or failed read yields an unknown observation. A successful `Stop` proves the owned VM has exited, and `Cleanup` removes engine-private resources after any required Action retirement. For RootfsOnly, the engine invokes the provider’s cut for the verified disk while the guest and VMM are quiesced. `RecoverCapture` uses the durable capture journal to recover the source. `VMStateFiles` contains the local state and memory inputs for a Full restore.
+`LaunchSession` is bound to one prepared attempt. `VMStartSpec` carries its identity, slot, cgroup, and the coordinator's callback for persisting runtime handles. The engine retains the private boot inputs and prepared disk from launch preparation. The coordinator keeps the abort guard active through the durable Running commit. A successful `Abort` proves exit before create rollback can release host resources. `VMObservation` reports the attempt's process state and whether its boot was verified. An ambiguous control endpoint or failed read yields an unknown observation. A successful `Stop` proves the owned VM has exited, and `Cleanup` removes engine-private resources after any required Action retirement. For RootfsOnly, the engine invokes the provider’s cut for the verified disk while the guest and VMM are quiesced. `ResolveCapture` uses engine-owned durable evidence to recover the source for the named operation.
 
 ### How the interfaces compose across the Sandbox lifecycle
 
-`SandboxManager` uses [`SandboxRuntime` and the capabilities in `Backend`](#fastlet-facing-contract) for either runtime family. The containerd implementation composes OCI tasks and snapshotter operations with Fastlet's shared managers. For direct Firecracker and Dragonball, `DirectVM` coordinates the same lifecycle using independent artifact, ownership, resource, and engine interfaces.
+`SandboxManager` uses [`SandboxRuntime` and the capabilities in `Backend`](#fastlet-facing-contract) for either runtime family. The containerd implementation composes OCI tasks and snapshotter operations with Fastlet's shared managers. For direct Firecracker and Dragonball, `DirectVM` coordinates the same lifecycle using independent artifact, ownership, resource, and engine interfaces. The runtime profile selects Fastlet network slots and the network model, declares support for Fastlet-managed runtime cgroups, and supplies the residual-process cleanup hint.
 
 | Lifecycle | Fastlet-facing entry | Containerd | DirectVM |
 | --- | --- | --- | --- |
-| Create | `EnsureSandbox` | Uses `network.Manager` and `infra.Manager` to prepare the OCI spec, then creates the rootfs and task through containerd. | Resolves the source, commits ownership, and prepares verified local inputs. The coordinator prepares the remaining resources and calls `VMM.Start` or `Restorer.Restore`. |
-| Observe | `InspectSandbox`, `ListSandboxes` | Reads the owned containerd inventory and task state. An incomplete inventory blocks cleanup. | Reads `InstanceStore` and uses `VMM.Inspect` to observe an exact attempt. |
+| Create | `EnsureSandbox` | Uses `network.Manager` and `infra.Manager` to prepare the OCI spec, then creates the rootfs and task through containerd. | Resolves the source, commits ownership, and prepares verified local inputs. The coordinator prepares the remaining resources and calls `LaunchSession.Start` or `LaunchSession.Restore`. |
+| Observe | `InspectSandbox`, `ListSandboxes` | Reads the owned containerd inventory and task state. An incomplete inventory blocks cleanup. | Reads `InstanceStore` and uses the engine adapter to observe an exact attempt. |
 | Recover | `Recover` | Reconciles slots once there is a healthy daemon probe and a complete inventory. | Adopts verified attempts and preserves the allocations of identified, fenced attempts. Confirmed exits can be cleaned up. Terminal records that still need acknowledgement survive resource release. |
-| Delete | `DeleteSandbox` | Removes the owned task and rootfs snapshot, then releases its Fastlet resources. | Uses `VMM.Stop` and `VMM.Cleanup`, releases the owned resources through their managers, then updates `InstanceStore`. |
-| Route access | `Capabilities.Access` | Checks the exact running task and its slot. | Requires verified runtime eligibility and matching slot ownership. Fastlet publishes the route. |
+| Delete | `DeleteSandbox` | Removes the owned task and rootfs snapshot, then releases its Fastlet resources. | Uses the engine adapter to confirm exit and clean up engine-private resources, releases the owned resources through their managers, then updates `InstanceStore`. |
+| Route access | `Capabilities.Access` | Checks the exact running task and its slot. | Requires verified runtime eligibility and matching slot ownership. Both paths verify the same Pod, namespace, attempt, and persisted slot ID before Fastlet publishes the route. |
 | Capture | `Capabilities.Snapshots` | Unavailable in the current adapter. | Uses `SnapshotEngine.Capture` and `ArtifactStore` to publish a template or a private Checkpoint. |
-| Pause and resume | Checkpoint capture and `DeleteSandbox`, then `EnsureSandbox` with `RestoreSpec` | Requires the Sandbox Checkpoint capability. | The control plane orchestrates pause and resume. `ArtifactStore` resolves the private Checkpoint and `Restorer.Restore` starts the new attempt. |
+| Pause and resume | Checkpoint capture and `DeleteSandbox`, then `EnsureSandbox` with `RestoreSpec` | Requires the Sandbox Checkpoint capability. | The control plane orchestrates pause and resume. `ArtifactStore` resolves the private Checkpoint and `LaunchSession.Restore` starts the new attempt. |
 
 #### Create with containerd
 
@@ -225,11 +245,11 @@ sequenceDiagram
     D->>S: Commit Starting
     alt Cold boot or RootfsOnly
         D->>H: Deliver offline guest Infra
-        D->>V: VMM.Start
+        D->>V: LaunchSession.Start
     else Full template or private Checkpoint
-        D->>V: Restorer.Restore with local state files
+        D->>V: LaunchSession.Restore
     end
-    D->>V: VMM.Inspect
+    D->>V: LaunchSession.InspectBoot
     V-->>D: Ownership and boot observation
     D->>S: Commit Running after verification
     D-->>F: Sandbox instance and allocation
@@ -241,11 +261,13 @@ The resource lane groups [`network.Manager`](../internal/fastlet/network/manager
 
 **Joint OverlayBD attachments.** A single provider owns the rootfs and snapfiles transaction and its `fsb-vm` state. That provider prepares and recovers the attachment, supplies `RootfsCutter` for its writable disk, and releases the attempt's private rootfs and snapfiles lease after confirmed VM exit and private cleanup. The provider reclaims shared snapfiles generations under its cache policy after their leases are released. `InstanceStorage` manages only separately prepared disks and supplies the cut for disks it owns. For example, a RootfsOnly capture of a VM restored from an OCI Full template uses the joint attachment provider's cut. The same ownership applies when the provider delegates device operations to a node daemon. The implementation review determines which operations move to `firecracker-runtime`.
 
-When `PrepareBoot` attaches devices but its result is lost, the recorded attempt and source still identify the provider. `RecoverBoot` accepts a nil prepared result and reconciles the provider's durable attachment record. `ReleaseBoot` can look up and release the exact attempt idempotently after the usual cleanup gates. `AttachedRootDisk` describes a successful preparation result. Recovery and cleanup are keyed by the recorded attempt and provider, including when that result was never committed.
+When `PrepareBoot` attaches devices but its result is lost, the recorded attempt and source still identify the provider. `RecoverBoot` reconciles the provider's durable attachment record by attempt and source. `ReleaseBoot` uses the same identity to release resources idempotently after the usual cleanup gates. `AttachedRootfs` describes a successful preparation result. Recovery and cleanup are keyed by the recorded attempt and provider, including when that result was never committed.
 
 The shared offline Infra delivery implementation is for cold boot and RootfsOnly. Full and Checkpoint restore require a qualified strategy for an already initialized guest, such as an already compatible guest image or a validated in-guest delivery mechanism. Validate the strategy before mutating the restored disk or starting the VM. Existing Firecracker currently calls [host-side GuestCopy](../internal/runtime/firecracker/create_attempt.go#L301) in the common launch path. Measure affected profiles and verify restore consistency before changing the shipped behavior. Import carried platform state before returning the runtime instance for readiness reconciliation.
 
 #### Recover and delete share owned resource cleanup
+
+An attempt still in Starting uses the same boot evidence on Ensure retry, startup recovery, and live reconciliation. A verified boot can be adopted. An incomplete launch can be stopped when the engine can attribute it to that owner, and release follows confirmed exit. An already running VMM with an unverified boot and no Running commit stays fenced with its original resources until the outcome can be established.
 
 ```mermaid
 flowchart TD
@@ -264,7 +286,7 @@ flowchart TD
 
 **Incomplete owner inventory.** When an unreadable record or an unverified owner prevents a complete inventory, `Recover` returns an error before any destructive slot reconciliation. A missing entry in that inventory cannot establish that a bound slot is an orphan. Fastlet keeps recovery pending. See [slot reconciliation](../internal/fastlet/network/manager.go#L232).
 
-**Known owner behind a fence.** When there is evidence of interrupted capture, run `CaptureRecovery.RecoverCapture` and recheck the attempt. If an identified attempt remains fenced and may still be alive, restore applicable artifact protection through `RecoverBoot`, retain any separately managed disk, and include its verified bound slot owner in reconciliation. Return the attempt as active with `RecoveryRequired` so Fastlet preserves active image protection and the CPU and memory commitment while access stays fenced. If recovery cannot verify ownership or safely preserve protection, keep recovery pending and retain the resources. See [Fastlet's recovered inventory and cache protection](../internal/fastlet/sandbox/admission.go#L856) and [Firecracker's paused VM recovery](../internal/runtime/firecracker/backend.go#L55).
+**Known owner behind a fence.** When there is evidence of interrupted capture, use `CaptureRecovery.ResolveCapture` and recheck the exact attempt and operation. If an identified attempt remains fenced and may still be alive, restore applicable artifact protection through `RecoverBoot`, retain any separately managed disk, and include its verified bound slot owner in reconciliation. Return the attempt as active with `RecoveryRequired` so Fastlet preserves active image protection and the CPU and memory commitment while access stays fenced. If recovery cannot verify ownership or safely preserve protection, keep recovery pending and retain the resources. See [Fastlet's recovered inventory and cache protection](../internal/fastlet/sandbox/admission.go#L856) and [Firecracker capture recovery](../internal/runtime/firecracker/capture_recovery.go#L56).
 
 For recovery cleanup, confirm exit, persist any required terminal state, and complete required Action retirement before engine-private cleanup and resource release. Explicit deletion checks the exact attempt after the caller's route and Action fences, then uses the same exit and ownership checks. Release the prepared boot inputs, any separately owned disk, slot, and cgroup through their owners. A failed release preserves the record for retry. Keep terminal records until controller acknowledgement when required, including some interrupted starts. See [Firecracker terminal record retention](../internal/runtime/firecracker/driver.go#L620).
 
@@ -294,11 +316,11 @@ flowchart TD
     Root --> Resolve["ResolveBoot and PrepareBoot in EnsureSandbox"]
     Full --> Resolve
     Checkpoint --> Resolve
-    Resolve -->|Cold boot from disk| Start["VMM.Start"]
-    Resolve -->|Full VM state| Restore["Restorer.Restore"]
+    Resolve -->|Cold boot from disk| Start["LaunchSession.Start"]
+    Resolve -->|Full VM state| Restore["LaunchSession.Restore"]
 ```
 
-The engine controls quiescence and recovery. For RootfsOnly, the coordinator binds the owned storage cut and the engine calls it inside the capture fence. Use `RecoverCapture` with the durable capture journal to verify recovery of a paused or frozen guest. The coordinator finishes state export and staging, signals `OnPublishing` once the source fence is resolved and before upload, then assembles `SnapshotResult` with the produced mode, size, admitted limits when available, and publication reference. Local cache population remains best effort. Full restore retains the engine's root drive layout and existing best-effort clock synchronization. For Pause, the control plane persists the Checkpoint reference before asking Fastlet to delete the old attempt. Resume passes that reference in a new `EnsureSandbox` call. See [Checkpoint persistence before release](../internal/controlplane/reconciler/sandbox_pause.go#L162).
+The engine controls quiescence and recovery. For RootfsOnly, the coordinator binds the owned storage cut and the engine calls it inside the capture fence. Before pausing or freezing the source, DirectVM durably records a capture fence keyed by the exact runtime attempt and operation ID, including the capture mode. The engine retains its recovery journal and returns `SourceRecovered`, `SourceExited`, or `Unresolved` for that operation. DirectVM clears the matching fence after a fresh verified running observation, or commits a terminal record after confirmed exit. An unresolved operation retains the fence and the source resources. The coordinator finishes state export and staging, signals `OnPublishing` once the source fence is resolved and before upload, then assembles `SnapshotResult` with the produced mode, size, admitted limits when available, and publication reference. Local cache population remains best effort. Full restore retains the engine's root drive layout and existing best-effort clock synchronization. For Pause, the control plane persists the Checkpoint reference before asking Fastlet to delete the old attempt. Resume passes that reference in a new `EnsureSandbox` call. See [Checkpoint persistence before release](../internal/controlplane/reconciler/sandbox_pause.go#L162).
 
 ### What changes in the Fastlet-facing interface
 
@@ -351,7 +373,7 @@ Keep the implementation-neutral outer contracts in `internal/runtime/contract` w
 
 The target is an internal Go refactor. Existing FastPath, Fastlet JSON, heartbeat, and CRD contracts, current readiness and Pause semantics, runtime plan revisions, and artifact formats are preserved for shipped runtimes.
 
-The initial refactor continues to read and write the existing persisted state formats. Verify that a new Fastlet process can adopt the same Sandbox attempt after a crash and restart within the same Pod. If a later release writes state that the previous binary cannot read, stop new placement and drain the affected cohort with a compatible binary before downgrading.
+Existing capture journals keep their format. DirectVM imports an unresolved legacy journal into the optional `captureFence` field before recovery. A missing journal is only evidence of a capture that did not start when that engine and mode write a durable journal before any source effects. Previous binaries ignore the new field, so stop new captures and resolve all active fences with a compatible binary before downgrade. Drain affected instances when recovery cannot clear their fences. Verify that a new Fastlet process can adopt the same Sandbox attempt after a crash and restart within the same Pod. If a later release writes state that the previous binary cannot read, stop new placement and drain the affected cohort with a compatible binary before downgrading.
 
 A future direct Dragonball profile needs a separately reviewed catalog and placement change. A node must advertise only operations it can serve for that profile. The first rollout preserves backend-specific state formats and does not assume that Full artifacts can move between engines. Existing containerd Kata profiles keep their current compatibility and deployment paths.
 

@@ -28,7 +28,6 @@ import (
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -126,58 +125,108 @@ func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.Snap
 	if mode != fastletapi.SnapshotModeFull && mode != fastletapi.SnapshotModeRootfsOnly {
 		return nil, fmt.Errorf("%w: unknown snapshot mode", ErrInvalidConfig)
 	}
-	if input.Identity != nil {
-		ctx = observability.WithIdentity(ctx, observability.Identity{
-			Namespace: input.Identity.Namespace, SandboxName: input.Identity.Name,
-			SandboxUID: input.Identity.SandboxUID, FastletPodUID: input.Identity.FastletPodUID,
-			InstanceGeneration: input.Identity.InstanceGeneration, AssignmentAttempt: input.Identity.AssignmentAttempt,
-			RouteGeneration: input.Identity.RouteGeneration,
-		})
+	if input.Identity == nil {
+		if mode == fastletapi.SnapshotModeRootfsOnly {
+			return nil, runtimecontract.ErrInvalidConfig
+		}
+		record, err := (instanceStore{driver: d}).Current(ctx, input.SandboxID)
+		if err != nil {
+			return nil, err
+		}
+		exact := *input
+		exact.Identity = &record.Config.Identity
+		input = &exact
 	}
-	operation := &snapshotCapture{driver: d}
-	return directvm.Capture(ctx, operation, operation, input)
+	return d.snapshots(d.coordinator()).CreateSnapshot(ctx, input)
 }
 
-type snapshotCapture struct {
-	driver      *Driver
-	plan        dumpPlan
-	publication ociPublication
-	oci         bool
-	rootfsOnly  bool
+func (d *Driver) snapshots(coordinator *coordinator) directvm.Snapshots[publicationInputs] {
+	return directvm.Snapshots[publicationInputs]{
+		Source: coordinator, Engine: &snapshotCapture{driver: d},
+		Publisher: snapshotPublisher{driver: d}, Control: d,
+	}
 }
 
-func (c *snapshotCapture) Capture(ctx context.Context, input *runtimecontract.SnapshotInput) (directvm.BootArtifact, error) {
+type snapshotCapture struct{ driver *Driver }
+type snapshotPublisher struct{ driver *Driver }
+
+type stagedSnapshot = directvm.BootArtifact[publicationInputs]
+
+type publicationInputs struct {
+	oci                                      *ociPublication
+	rootfsOnly                               bool
+	diffMemory                               bool
+	memoryLogicalBytes, memoryAllocatedBytes int64
+	pauseWindow                              time.Duration
+	verifiedFiles                            map[string]agentpull.VerifiedFile
+}
+
+func stagedArtifact(plan dumpPlan, size int64, rootfsOnly bool, oci *ociPublication) stagedSnapshot {
+	return stagedSnapshot{StagingDir: plan.staging, SizeBytes: size, Publication: publicationInputs{
+		oci: oci, rootfsOnly: rootfsOnly, diffMemory: plan.diffMemory,
+		memoryLogicalBytes: plan.memoryLogicalBytes, memoryAllocatedBytes: plan.memoryAllocatedBytes,
+		pauseWindow: plan.pauseWindow, verifiedFiles: plan.verifiedFiles,
+	}}
+}
+
+func (c *snapshotCapture) PrepareCapture(ctx context.Context, input *runtimecontract.SnapshotInput) error {
+	if fastletapi.NormalizeSnapshotMode(input.Mode) == fastletapi.SnapshotModeRootfsOnly {
+		return nil
+	}
+	if err := validateSandboxID(input.SnapshotID); err != nil {
+		return fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
+	}
+	d := c.driver
+	stateRoot := d.config.StateRoot
+	plan := dumpPlan{sandboxDir: filepath.Join(stateRoot, sandboxStateDir, input.SandboxID), snapshotID: input.SnapshotID}
+	oci, err := prepareOCISnapshot(plan)
+	if err != nil {
+		return err
+	}
+	staging := snapshotStagingPath(stateRoot, d.podUID, input.SnapshotID, oci)
+	if err := d.cleanupSnapshotStaging(ctx, staging); err != nil {
+		return fmt.Errorf("clear stale snapshot staging %s: %w", staging, err)
+	}
+	return nil
+}
+
+func (c *snapshotCapture) Capture(ctx context.Context, input *runtimecontract.SnapshotInput) (stagedSnapshot, error) {
 	if fastletapi.NormalizeSnapshotMode(input.Mode) == fastletapi.SnapshotModeRootfsOnly {
 		return c.captureRootfsSnapshot(ctx, input)
 	}
 	return c.captureFullSnapshot(ctx, input)
 }
 
-func (c *snapshotCapture) PublishTemplate(ctx context.Context, input *runtimecontract.SnapshotInput, artifact directvm.BootArtifact) (*runtimecontract.SnapshotResult, error) {
-	if c.oci {
-		return c.driver.publishPreparedOCISnapshot(ctx, c.plan, artifact.SizeBytes, c.publication, input.OnPublishing)
-	}
-	if c.rootfsOnly {
-		return c.driver.publishNativeRootfs(ctx, c.plan, input, artifact.SizeBytes)
-	}
-	return c.driver.publishNativeFullSnapshot(ctx, c.plan, input, artifact.SizeBytes, fastletapi.SnapshotKindTemplate)
+func (p snapshotPublisher) PublishTemplate(ctx context.Context, input *runtimecontract.SnapshotInput, artifact stagedSnapshot) (*runtimecontract.SnapshotResult, error) {
+	return p.publish(ctx, input, artifact, fastletapi.SnapshotKindTemplate)
 }
 
-func (c *snapshotCapture) PublishCheckpoint(ctx context.Context, input *runtimecontract.SnapshotInput, artifact directvm.BootArtifact) (*runtimecontract.SnapshotResult, error) {
-	if c.oci {
-		return c.driver.publishPreparedOCISnapshot(ctx, c.plan, artifact.SizeBytes, c.publication, input.OnPublishing)
-	}
-	return c.driver.publishNativeFullSnapshot(ctx, c.plan, input, artifact.SizeBytes, fastletapi.SnapshotKindCheckpoint)
+func (p snapshotPublisher) PublishCheckpoint(ctx context.Context, input *runtimecontract.SnapshotInput, artifact stagedSnapshot) (*runtimecontract.SnapshotResult, error) {
+	return p.publish(ctx, input, artifact, fastletapi.SnapshotKindCheckpoint)
 }
 
-func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (directvm.BootArtifact, error) {
+func (p snapshotPublisher) publish(ctx context.Context, input *runtimecontract.SnapshotInput, artifact stagedSnapshot, kind fastletapi.SnapshotKind) (*runtimecontract.SnapshotResult, error) {
+	details := artifact.Publication
+	plan := dumpPlan{staging: artifact.StagingDir, sandboxID: input.SandboxID, snapshotID: input.SnapshotID,
+		diffMemory: details.diffMemory, memoryLogicalBytes: details.memoryLogicalBytes, memoryAllocatedBytes: details.memoryAllocatedBytes,
+		pauseWindow: details.pauseWindow, verifiedFiles: details.verifiedFiles}
+	if details.oci != nil {
+		return p.driver.publishPreparedOCISnapshot(ctx, plan, artifact.SizeBytes, *details.oci, input.OnPublishing)
+	}
+	if details.rootfsOnly {
+		return p.driver.publishNativeRootfs(ctx, plan, input, artifact.SizeBytes)
+	}
+	return p.driver.publishNativeFullSnapshot(ctx, plan, input, artifact.SizeBytes, kind)
+}
+
+func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (stagedSnapshot, error) {
 	d := c.driver
 	kind := input.Kind
 	if kind == "" {
 		kind = fastletapi.SnapshotKindTemplate
 	}
 	if err := validateSandboxID(input.SnapshotID); err != nil {
-		return directvm.BootArtifact{}, fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
+		return stagedSnapshot{}, fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
 	}
 	d.mu.RLock()
 	plan := dumpPlan{
@@ -194,32 +243,29 @@ func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtim
 	plan.sandboxDir = filepath.Join(plan.stateRoot, sandboxStateDir, plan.sandboxID)
 	ociSnapshot, err := prepareOCISnapshot(plan)
 	if err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	if !ociSnapshot && kind == fastletapi.SnapshotKindTemplate && input.TemplateName == "" {
-		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
+		return stagedSnapshot{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
 	plan.staging = snapshotStagingPath(plan.stateRoot, d.podUID, plan.snapshotID, ociSnapshot)
-	if err := d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
-		return directvm.BootArtifact{}, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
-	}
 
 	// Capacity gate BEFORE any pause: a dump that cannot land wastes the
 	// business interruption. Reclaim unused image and checkpoint caches first.
 	if err := d.ensureDumpCapacity(ctx, plan); err != nil {
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 
 	dumpCtx, finishDump := startStage(ctx, "snapshot.dump")
-	dumpErr := d.dumpRunningSandbox(dumpCtx, &plan)
+	dumpErr := d.dumpOwnedSandbox(dumpCtx, &plan)
 	finishDump(dumpErr)
 	if dumpErr != nil {
 		_ = os.RemoveAll(plan.staging)
-		return directvm.BootArtifact{}, dumpErr
+		return stagedSnapshot{}, dumpErr
 	}
 	if capErr := d.ensurePostDumpPackCapacity(ctx, plan, ociSnapshot); capErr != nil {
 		_ = os.RemoveAll(plan.staging)
-		return directvm.BootArtifact{}, capErr
+		return stagedSnapshot{}, capErr
 	}
 
 	// Both snapshot kinds carry the egress-owned state files (vault,
@@ -250,7 +296,7 @@ func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtim
 	finishStateExport(stateExportErr)
 	if stateExportErr != nil {
 		_ = os.RemoveAll(plan.staging)
-		return directvm.BootArtifact{}, stateExportErr
+		return stagedSnapshot{}, stateExportErr
 	}
 
 	_, finishAssemble := startStage(ctx, "snapshot.manifest_assemble")
@@ -258,17 +304,16 @@ func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtim
 	finishAssemble(err)
 	if err != nil {
 		_ = os.RemoveAll(plan.staging)
-		return directvm.BootArtifact{}, err
+		return stagedSnapshot{}, err
 	}
 	if ociSnapshot {
 		publication, err := d.prepareOCISnapshotPublication(ctx, plan)
 		if err != nil {
-			return directvm.BootArtifact{}, err
+			return stagedSnapshot{}, err
 		}
-		c.publication = publication
+		return stagedArtifact(plan, sizeBytes, false, &publication), nil
 	}
-	c.oci, c.plan = ociSnapshot, plan
-	return directvm.BootArtifact{StagingDir: plan.staging, SizeBytes: sizeBytes}, nil
+	return stagedArtifact(plan, sizeBytes, false, nil), nil
 }
 
 func (d *Driver) publishNativeFullSnapshot(ctx context.Context, plan dumpPlan, input *runtimecontract.SnapshotInput, sizeBytes int64, kind fastletapi.SnapshotKind) (*runtimecontract.SnapshotResult, error) {
@@ -786,19 +831,8 @@ func (d *Driver) spillDirFor(snapshotID, memoryQuantity string) string {
 	return dir
 }
 
-// dumpRunningSandbox performs the pause/dump/resume window. The rootfs copy
-// and the vmstate/memory dump both happen inside the pause window for
-// consistency; when a spill area is available the dump lands THERE and the
-// relocation into the publish staging runs after the resume, so the pause
-// window pays the spill area's bandwidth (tmpfs/local NVMe) instead of the
-// StateRoot filesystem. The Sandbox keeps running on every failure path,
-// with a failed resume joined after (and never masking) the dump error.
-func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error { //nolint:gocognit,maintidx // pre-existing pause/dump/resume window; refactor tracked separately
-	releaseLifecycle, err := lockSandboxMutation(ctx, plan.stateRoot, plan.sandboxID)
-	if err != nil {
-		return err
-	}
-	defer releaseLifecycle()
+// dumpOwnedSandbox pauses and resumes the VM while its caller holds the lifecycle lock.
+func (d *Driver) dumpOwnedSandbox(ctx context.Context, plan *dumpPlan) error { //nolint:gocognit,maintidx // Serialized pause, capture and resume.
 	snapshotMu.Lock()
 	locked := true
 	releasePauseWindow := func() {
@@ -912,6 +946,10 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
+	if err := (captureRecovery{driver: d}).verifySourcePeer(ctx, state); err != nil {
+		cleanupSpill()
+		return err
+	}
 	pauseStarted := time.Now()
 	dumpSpan := oteltrace.SpanFromContext(ctx)
 	dumpSpan.SetAttributes(
@@ -933,7 +971,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 				return fmt.Errorf("copy instance rootfs: %w", copyErr)
 			}
 		}
-		snapshotType, saveErr := consumeDirtyTrackingForSnapshot(plan.sandboxDir, state, plan.diffMemory)
+		snapshotType, saveErr := d.consumeDirtyTrackingForSnapshot(ctx, state, plan.diffMemory)
 		if saveErr != nil {
 			return saveErr
 		}
@@ -954,7 +992,9 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	}()
 	// The VM resumes regardless of the dump outcome: the business-visible
 	// pause window closes here.
-	_, resumeErr := resumeVM(ctx, client, plan.bootTimeout)
+	resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	_, resumeErr := resumeVM(resumeCtx, client, plan.bootTimeout)
+	cancel()
 	plan.pauseWindow = time.Since(pauseStarted)
 	dumpSpan.SetAttributes(attribute.Int64("fast_sandbox.pause_window_ms", plan.pauseWindow.Milliseconds()))
 	// The pause window is closed: the next VM of this Fastlet may pause while
@@ -962,10 +1002,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	releasePauseWindow()
 	if resumeErr != nil {
 		cleanupSpill()
-		if dumpErr != nil {
-			return errors.Join(dumpErr, fmt.Errorf("resume microVM after failed dump: %w", resumeErr))
-		}
-		return fmt.Errorf("resume microVM after snapshot: %w", resumeErr)
+		return errors.Join(dumpErr, fmt.Errorf("resume microVM after snapshot: %w", resumeErr))
 	}
 	if dumpErr != nil {
 		cleanupSpill()
@@ -1750,10 +1787,10 @@ func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, 
 
 // Both Diff and Full CreateSnapshot reset KVM's dirty bitmap; persist
 // consumption before invoking Firecracker.
-func consumeDirtyTrackingForSnapshot(sandboxDir string, state *SandboxState, diffMemory bool) (string, error) {
+func (d *Driver) consumeDirtyTrackingForSnapshot(ctx context.Context, state *SandboxState, diffMemory bool) (string, error) {
 	if state.DirtyPagesTracked {
 		state.DirtyPagesTracked = false
-		if err := saveStateAtomic(sandboxDir, state); err != nil {
+		if err := (instanceStore{driver: d}).Commit(ctx, state); err != nil {
 			return "", fmt.Errorf("persist dirty-page tracking consumption: %w", err)
 		}
 	}

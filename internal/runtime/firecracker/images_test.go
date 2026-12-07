@@ -115,8 +115,10 @@ func TestGarbageCollectImages(t *testing.T) {
 	directory, err := ensureSandboxDir(root, "sbx-1")
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fastletapi.RuntimeSandboxConfig{Desired: fastletapi.SandboxDesiredSpec{Image: "example.com/used:v1"}, Identity: fastletapi.SandboxIdentity{SandboxUID: "sbx-1"}},
-		Phase:  PhaseRunning,
+		InstanceRecord: InstanceRecord{
+			Config: fastletapi.RuntimeSandboxConfig{Desired: fastletapi.SandboxDesiredSpec{Image: "example.com/used:v1"}, Identity: fastletapi.SandboxIdentity{SandboxUID: "sbx-1"}},
+			Phase:  PhaseRunning,
+		},
 	}))
 
 	// Unknown content in the cache root is never collected.
@@ -187,13 +189,15 @@ func TestGarbageCollectImagesPinsRestoreCheckpoint(t *testing.T) {
 	directory, err := ensureSandboxDir(root, "sbx-resumed")
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fastletapi.RuntimeSandboxConfig{
-			Desired: fastletapi.SandboxDesiredSpec{Image: "tpl-resumed", Restore: &fastletapi.RestoreSpec{
-				ManifestRef: "s3://bucket/publish/abababababababab/manifest.json", ArtifactDigest: digest,
-			}},
-			Identity: fastletapi.SandboxIdentity{SandboxUID: "sbx-resumed"},
+		InstanceRecord: InstanceRecord{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Desired: fastletapi.SandboxDesiredSpec{Image: "tpl-resumed", Restore: &fastletapi.RestoreSpec{
+					ManifestRef: "s3://bucket/publish/abababababababab/manifest.json", ArtifactDigest: digest,
+				}},
+				Identity: fastletapi.SandboxIdentity{SandboxUID: "sbx-resumed"},
+			},
+			Phase: PhaseRunning,
 		},
-		Phase: PhaseRunning,
 	}))
 
 	// The limit (6 bytes) fits only one entry: every unpinned entry goes,

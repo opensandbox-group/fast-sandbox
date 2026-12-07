@@ -10,8 +10,6 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
-
-	"fast-sandbox/internal/runtime/directvm"
 )
 
 const (
@@ -19,19 +17,9 @@ const (
 	preFlushFileChunkBytes  int64 = 32 << 20
 )
 
-// captureRootfsUpper connects the transaction to the actual block-device flush and existing upper capture function.
-// The lease must resolve and verify the device and path, rather than accepting them directly from requests, and remain valid until return.
-// Staging must be private to this operation. Only a nil return permits subsequent packing and publication.
-func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
+func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, cut func(context.Context) error) error {
 	tx.Flush = func() error { return flushCapturedBlock(device) }
-	if tx.Disk.VM.Identity.SandboxUID != sandboxID {
-		return errCaptureIdentityMismatch
-	}
-	cutter := ociDiskCutter{root: ociRoot, disk: tx.Disk, policy: policy}
-	tx.Cut = func(ctx context.Context) error {
-		_, err := cutter.CutRootFS(ctx, tx.Disk, staging)
-		return err
-	}
+	tx.Cut = cut
 	return tx.run(ctx)
 }
 
@@ -270,41 +258,6 @@ func captureNativeRootfs(ctx context.Context, tx rootfsCapture, source *os.File,
 		}
 		return source.Sync()
 	}
-	cutter := nativeDiskCutter{source: source, disk: tx.Disk}
-	tx.Cut = func(ctx context.Context) error {
-		_, err := cutter.CutRootFS(ctx, tx.Disk, staging)
-		return err
-	}
+	tx.Cut = func(context.Context) error { return cutNativeRootfs(source, staging) }
 	return tx.run(ctx)
 }
-
-// The capture lease already verified the instance, the device, and its
-// ownership. The cutters stay bound to that verified input until release.
-type ociDiskCutter struct {
-	root   string
-	disk   directvm.DiskRef
-	policy upperCopyPolicy
-}
-
-func (c ociDiskCutter) CutRootFS(ctx context.Context, disk directvm.DiskRef, staging string) (directvm.ArtifactRef, error) {
-	if disk != c.disk {
-		return directvm.ArtifactRef{}, errCaptureIdentityMismatch
-	}
-	err := captureOCIUpper(ctx, c.root, disk.VM.Identity.SandboxUID, staging, c.policy)
-	return directvm.ArtifactRef{Reference: staging}, err
-}
-
-type nativeDiskCutter struct {
-	source *os.File
-	disk   directvm.DiskRef
-}
-
-func (c nativeDiskCutter) CutRootFS(_ context.Context, disk directvm.DiskRef, staging string) (directvm.ArtifactRef, error) {
-	if disk != c.disk {
-		return directvm.ArtifactRef{}, errCaptureIdentityMismatch
-	}
-	return directvm.ArtifactRef{Reference: staging}, cutNativeRootfs(c.source, staging)
-}
-
-var _ directvm.RootfsCutter = ociDiskCutter{}
-var _ directvm.RootfsCutter = nativeDiskCutter{}

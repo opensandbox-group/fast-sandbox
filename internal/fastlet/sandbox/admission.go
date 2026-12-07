@@ -114,12 +114,12 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 		return m.handleRuntimeCreateFailure(ctx, &input, placeholder, err)
 	}
 	ensured = time.Now()
-	held := metadata.RecoveryRequired
+	canAdvance := readyForRuntimeWork(metadata)
 	status, admission, dataPlaneReady, commitFailure := m.commitRuntimeCreate(req, input, placeholder, metadata)
 	if commitFailure != nil {
 		return createFailure(commitFailure, admission)
 	}
-	if !held {
+	if canAdvance {
 		m.recordRuntimeReadyAndDispatchHooks(ctx, metadata, req, dataPlaneReady)
 		m.continueDataPlaneCreation(ctx, metadata, started, dataPlaneReady)
 	}
@@ -372,8 +372,20 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 	return createFailureWithDisposition(fastletErrorWithCause(code, message, retryable, errors.Join(runtimeErr, cleanupErr)), admission, disposition)
 }
 
+func readyForRuntimeWork(metadata *SandboxMetadata) bool {
+	return !metadata.RecoveryRequired && metadata.Observation == runtimecontract.RuntimeRunning
+}
+
 func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxRequest, input fastletapi.EnsureSandboxInput, placeholder, metadata *SandboxMetadata) (fastletapi.SandboxStatus, fastletapi.AdmissionStatus, bool, *fastletapi.FastletError) {
 	metadata.Phase, metadata.Config = sandboxStateInfraPending, input.Sandbox
+	switch {
+	case !metadata.RecoveryRequired && metadata.Observation == runtimecontract.RuntimeExited:
+		metadata.Phase = sandboxStateRuntimeExited
+	case !metadata.RecoveryRequired && metadata.Observation == runtimecontract.RuntimeFailed:
+		metadata.Phase = sandboxStateRuntimeFailed
+	default:
+		metadata.RecoveryRequired = !readyForRuntimeWork(metadata)
+	}
 	metadata.ActionBindingStatuses = pendingActionBindingStatuses(req.ActionBindings)
 	metadata.AcceptedGeneration = req.SpecGeneration
 	if len(req.ActionBindings) == 0 {
@@ -401,7 +413,7 @@ func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxReques
 		return fastletapi.SandboxStatus{}, admission, false, fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while creation was in progress", false)
 	}
 	m.sandboxes[sandboxUID] = metadata
-	if !metadata.RecoveryRequired && m.infraManager == nil && m.routePublisher == nil {
+	if readyForRuntimeWork(metadata) && m.infraManager == nil && m.routePublisher == nil {
 		if len(req.ActionBindings) > 0 {
 			metadata.Phase = sandboxStateActionPending
 		} else {

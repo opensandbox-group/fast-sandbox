@@ -26,9 +26,9 @@ const (
 type NetworkMode string
 
 const (
-	NetworkModeLinuxNetNS  NetworkMode = "linux-netns"
-	NetworkModeGuestNetNS  NetworkMode = "guest-netns"
-	NetworkModeFirecracker NetworkMode = "firecracker-tap"
+	NetworkModeLinuxNetNS NetworkMode = "linux-netns"
+	NetworkModeGuestNetNS NetworkMode = "guest-netns"
+	NetworkModeTap        NetworkMode = "firecracker-tap" // Persisted profile value.
 )
 
 const DefaultContainerdNamespace = "k8s.io"
@@ -146,13 +146,17 @@ type RuntimeDefinition struct {
 // applied. Keeping the alias avoids duplicating the capability contract.
 type RuntimeProfile = RuntimeDefinition
 
-// UsesFastletNetNS reports whether the runtime consumes a Fastlet-owned Linux
-// network namespace. GuestNetNS runtimes turn that namespace into a guest NIC,
-// but retain the same slot lifecycle and DirectIP access contract. The
-// firecracker-tap mode uses the slot for IP and access-descriptor allocation
-// and prepares its tap inside the slot lifecycle.
-func (p RuntimeProfile) UsesFastletNetNS() bool {
-	return p.NetworkMode == NetworkModeLinuxNetNS || p.NetworkMode == NetworkModeGuestNetNS || p.NetworkMode == NetworkModeFirecracker
+// UsesFastletNetwork reports whether the profile consumes Fastlet-owned slots.
+// Linux and guest netns modes hand off a namespace. Tap mode prepares a guest
+// interface inside the same slot lifecycle.
+func (p RuntimeProfile) UsesFastletNetwork() bool {
+	return p.NetworkMode == NetworkModeLinuxNetNS || p.NetworkMode == NetworkModeGuestNetNS || p.NetworkMode == NetworkModeTap
+}
+
+// UsesFastletRuntimeCgroups indicates support for the existing bounded
+// runtime cgroup contract independently of the network transport.
+func (p RuntimeProfile) UsesFastletRuntimeCgroups() bool {
+	return p.Driver == DriverKindFirecracker
 }
 
 // ContainerdNamespace returns the namespace used by runtime and artifact

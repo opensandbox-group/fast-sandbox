@@ -6,6 +6,11 @@ import (
 	"fmt"
 
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	"fast-sandbox/internal/fastlet/infra"
+	"fast-sandbox/internal/fastlet/network"
+	"fast-sandbox/internal/fastlet/podcgroup"
+	"fast-sandbox/internal/nodecleanup"
+	"fast-sandbox/internal/registryconfig"
 	"fast-sandbox/internal/runtime/containerd"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	firecrackerdriver "fast-sandbox/internal/runtime/firecracker"
@@ -63,15 +68,74 @@ func (f *Factory) OpenProfile(ctx context.Context, profile runtimecatalog.Runtim
 type OpenOptions struct {
 	Namespace        string
 	ContainerdSocket string
+	FastletPodUID    string
+	AgentSocket      string
+	Network          *network.Manager
+	Infra            *infra.Manager
+	RuntimeCgroups   *podcgroup.RuntimeManager
+	Registry         registryconfig.Provider
+	NodeCleanup      nodecleanup.RuntimeProcessCleaner
+	StateMover       runtimecontract.StateMover
 }
 
 func openBackend(ctx context.Context, profile runtimecatalog.RuntimeProfile, options OpenOptions) (OpenedRuntime, error) {
 	switch profile.Driver {
 	case runtimecatalog.DriverKindContainerd:
-		return containerd.Open(ctx, profile, options.Namespace, options.ContainerdSocket)
+		if err := validateDependencies(profile, options); err != nil {
+			return nil, err
+		}
+		driver, err := containerd.Open(ctx, profile, options.Namespace, options.ContainerdSocket)
+		if err != nil {
+			return nil, err
+		}
+		driver.SetInfraManager(options.Infra)
+		driver.SetNetworkManager(options.Network)
+		driver.SetNodeCleanupClient(options.NodeCleanup)
+		driver.SetRegistryProvider(options.Registry)
+		return driver, nil
 	case runtimecatalog.DriverKindFirecracker:
-		return firecrackerdriver.Open(ctx, profile, options.Namespace)
+		if err := validateDependencies(profile, options); err != nil {
+			return nil, err
+		}
+		if options.Network == nil {
+			return nil, fmt.Errorf("%w: Firecracker requires a network manager", runtimecontract.ErrInvalidConfig)
+		}
+		driver, err := firecrackerdriver.Open(ctx, profile, options.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		driver.SetInfraManager(options.Infra)
+		driver.SetNetworkManager(options.Network)
+		driver.SetNodeCleanupClient(options.NodeCleanup)
+		driver.SetFastletPodUID(options.FastletPodUID)
+		driver.SetAgentSocket(options.AgentSocket)
+		driver.SetStateMover(options.StateMover)
+		if options.RuntimeCgroups != nil {
+			if err := driver.SetRuntimeCgroupManager(options.RuntimeCgroups); err != nil {
+				return nil, errors.Join(err, driver.Close())
+			}
+		}
+		runtime := driver.RuntimeComponents()
+		runtime.Network, runtime.Infra, runtime.Cgroups = options.Network, options.Infra, options.RuntimeCgroups
+		runtime.Namespace, runtime.PodUID = options.Namespace, options.FastletPodUID
+		driver.BindCoordinator(&runtime)
+		return driver, nil
 	default:
 		return nil, fmt.Errorf("%w: driver kind %q", ErrUnsupportedRuntime, profile.Driver)
+	}
+}
+
+func validateDependencies(profile runtimecatalog.RuntimeProfile, options OpenOptions) error {
+	switch {
+	case options.Infra == nil:
+		return fmt.Errorf("%w: runtime profile requires an Infra manager", runtimecontract.ErrInvalidConfig)
+	case profile.UsesFastletNetwork() && options.Network == nil:
+		return fmt.Errorf("%w: runtime profile requires a network manager", runtimecontract.ErrInvalidConfig)
+	case profile.ResidualProcess != runtimecatalog.ResidualProcessNone && options.NodeCleanup == nil:
+		return fmt.Errorf("%w: runtime profile requires node process cleanup", runtimecontract.ErrInvalidConfig)
+	case options.RuntimeCgroups != nil && !profile.UsesFastletRuntimeCgroups():
+		return fmt.Errorf("%w: runtime profile does not use the Fastlet runtime cgroup manager", runtimecontract.ErrInvalidConfig)
+	default:
+		return nil
 	}
 }

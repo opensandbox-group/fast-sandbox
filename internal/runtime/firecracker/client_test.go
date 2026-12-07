@@ -129,7 +129,7 @@ func TestInterruptedRootfsBootRequiresRunningMatchingMachine(t *testing.T) {
 					http.NotFound(w, r)
 				}
 			})
-			state := &SandboxState{Phase: PhaseStarting, APIAddress: socket, BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}
+			state := &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseStarting}, APIAddress: socket, BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}
 			state.Config.Desired.RootfsBootDigest = "pinned"
 			err := d.verifyExistingBoot(t.Context(), state)
 			if tc.wantErr == "" {

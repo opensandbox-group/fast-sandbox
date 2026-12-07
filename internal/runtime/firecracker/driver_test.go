@@ -26,6 +26,7 @@ import (
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // firecrackerConfigForTest returns the built-in Firecracker configuration with
@@ -280,8 +281,9 @@ func newDriverFixture(t *testing.T) *driverFixture {
 	driver := &Driver{
 		profile: profile, config: config, fcVersion: "1.16.1",
 		runner: runner, launcher: launcher,
-		newClient: func(string) *Client { return NewClient(server.socket) },
-		stat:      func(string) (os.FileInfo, error) { return fakeFileInfoForTest{}, nil },
+		newClient:           func(string) *Client { return NewClient(server.socket) },
+		identifyCapturePeer: func(context.Context, string, int) (string, error) { return "test-peer", nil },
+		stat:                func(string) (os.FileInfo, error) { return fakeFileInfoForTest{}, nil },
 		killProcess: func(pid int) error {
 			fixture.killCalls = append(fixture.killCalls, pid)
 			return nil
@@ -657,7 +659,12 @@ func TestEnsureSandboxCleansStaleRecord(t *testing.T) {
 	directory, err := ensureSandboxDir(fixture.stateRoot, "sandbox-1")
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 999, APIAddress: filepath.Join(directory, "dead.sock"),
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseRunning,
+		},
+		PID:        999,
+		APIAddress: filepath.Join(directory, "dead.sock"),
 	}))
 	fixture.driver.probeProcess = func(pid int) error {
 		if pid == 999 {
@@ -771,7 +778,12 @@ func TestRecoverRuntimeResourcesRetainsDeadRunningVMAsTerminalFailure(t *testing
 	directory, err := ensureSandboxDir(fixture.stateRoot, "sandbox-1")
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: filepath.Join(directory, "dead.sock"),
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseRunning,
+		},
+		PID:        777,
+		APIAddress: filepath.Join(directory, "dead.sock"),
 	}))
 
 	require.NoError(t, fixture.driver.RecoverRuntimeResources(context.Background(), nil, nil))
@@ -792,7 +804,12 @@ func TestTerminalFailureRecordSurvivesCleanupUntilDeleteAcknowledges(t *testing.
 	directory, err := ensureSandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: filepath.Join(directory, "dead.sock"),
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseRunning,
+		},
+		PID:        777,
+		APIAddress: filepath.Join(directory, "dead.sock"),
 	}))
 
 	require.NoError(t, fixture.driver.RecordTerminalFailure(t.Context(), fixture.sandboxSpec.Identity, "runtime exited"))
@@ -826,7 +843,7 @@ func TestRecordTerminalFailureCannotFenceReplacementIdentity(t *testing.T) {
 	replacement.Identity.InstanceGeneration++
 	replacement.Identity.AssignmentAttempt++
 	replacement.Identity.RuntimeInstanceID = "runtime-g8"
-	require.NoError(t, saveState(directory, &SandboxState{Config: replacement, Phase: PhaseRunning, PID: 888}))
+	require.NoError(t, saveState(directory, &SandboxState{InstanceRecord: InstanceRecord{Config: replacement, Phase: PhaseRunning}, PID: 888}))
 
 	err = fixture.driver.RecordTerminalFailure(t.Context(), fixture.sandboxSpec.Identity, "stale G7 exit")
 	require.ErrorContains(t, err, "no longer matches")
@@ -851,7 +868,11 @@ func TestRecoverInterruptedStartBeforeSocketProbe(t *testing.T) {
 				apiAddress = fixture.server.socket
 			}
 			require.NoError(t, saveState(directory, &SandboxState{
-				Config: fixture.sandboxSpec, Phase: PhaseStarting, APIAddress: apiAddress,
+				InstanceRecord: InstanceRecord{
+					Config: fixture.sandboxSpec,
+					Phase:  PhaseStarting,
+				},
+				APIAddress: apiAddress,
 			}))
 
 			runtimeCgroups, leaf := interruptedStartCgroup(t, fixture.sandboxSpec.Identity)
@@ -893,7 +914,11 @@ func TestRecoverInterruptedStartPreservesUnknownCgroupOwnership(t *testing.T) {
 	directory, err := ensureSandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseStarting, APIAddress: fixture.server.socket,
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseStarting,
+		},
+		APIAddress: fixture.server.socket,
 	}))
 	runtimeCgroups, leaf := interruptedStartCgroup(t, fixture.sandboxSpec.Identity)
 	require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 1\n"), 0o600))
@@ -904,8 +929,10 @@ func TestRecoverInterruptedStartPreservesUnknownCgroupOwnership(t *testing.T) {
 		return NewClient(address)
 	}
 
-	err = fixture.driver.RecoverRuntimeResources(t.Context(), nil, nil)
-	require.ErrorContains(t, err, "read Sandbox cgroup processes")
+	require.NoError(t, fixture.driver.RecoverRuntimeResources(t.Context(), nil, nil))
+	state, err := loadState(directory)
+	require.NoError(t, err)
+	require.ErrorContains(t, errors.New(state.BootRecoveryError), "read Sandbox cgroup processes")
 	require.Zero(t, clientCalls)
 	require.Empty(t, fixture.killCalls)
 	require.Equal(t, 1, fixture.manager.Snapshot().Bound)
@@ -931,7 +958,7 @@ func TestRecoverRunningOverrideBeforeCreateCommit(t *testing.T) {
 		}
 	})
 	f.driver.newClient = NewClient
-	require.NoError(t, saveState(dir, &SandboxState{Config: f.sandboxSpec, Phase: PhaseStarting, PID: 4321, APIAddress: socket, BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}))
+	require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Config: f.sandboxSpec, Phase: PhaseStarting}, PID: 4321, APIAddress: socket, BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}))
 	require.NoError(t, f.driver.RecoverRuntimeResources(t.Context(), nil, nil))
 	f.driver.metadataPublication.Wait()
 	state, err := loadState(dir)
@@ -961,7 +988,7 @@ func TestLegacyPIDLessOverrideRetainsSlot(t *testing.T) {
 	require.NoError(t, err)
 	dir, err := ensureSandboxDir(f.stateRoot, id.SandboxUID)
 	require.NoError(t, err)
-	require.NoError(t, saveState(dir, &SandboxState{Config: f.sandboxSpec, Phase: PhaseStarting}))
+	require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Config: f.sandboxSpec, Phase: PhaseStarting}}))
 	require.NoError(t, f.driver.RecoverRuntimeResources(t.Context(), nil, nil))
 	meta, err := f.driver.InspectSandbox(t.Context(), id.SandboxUID)
 	require.NoError(t, err)
@@ -982,7 +1009,7 @@ func TestRecoverQuarantinedRootfsWithoutCgroups(t *testing.T) {
 	dir, err := ensureSandboxDir(f.stateRoot, id.SandboxUID)
 	require.NoError(t, err)
 	// An unreachable socket with a live PID does not prove exit.
-	require.NoError(t, saveState(dir, &SandboxState{Config: f.sandboxSpec, Phase: PhaseRunning, PID: 4321}))
+	require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Config: f.sandboxSpec, Phase: PhaseRunning}, PID: 4321}))
 	f.driver.probeProcess = func(int) error { return nil }
 	require.NoError(t, f.driver.RecoverRuntimeResources(t.Context(), nil, nil))
 	meta, err := f.driver.InspectSandbox(t.Context(), id.SandboxUID)
@@ -999,6 +1026,10 @@ func TestRecoverQuarantinedRootfsWithoutCgroups(t *testing.T) {
 	require.NoError(t, f.driver.DeleteSandbox(t.Context(), id.SandboxUID))
 	require.NoDirExists(t, dir)
 	require.Empty(t, f.killCalls)
+}
+
+func (d *Driver) networkOwner(config *fastletapi.RuntimeSandboxConfig) fastletnetwork.Owner {
+	return fastletnetwork.SandboxOwner(config.Identity, d.residualProcessKind())
 }
 
 func TestRecoverInterruptedRootfsStartWithRecordedPID(t *testing.T) {
@@ -1042,7 +1073,7 @@ func TestRecoverInterruptedRootfsStartWithRecordedPID(t *testing.T) {
 				}
 			})
 			f.driver.newClient = NewClient
-			require.NoError(t, saveState(dir, &SandboxState{Config: f.sandboxSpec, Phase: tc.phase, PID: 4321, APIAddress: socket, BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}))
+			require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Config: f.sandboxSpec, Phase: tc.phase}, PID: 4321, APIAddress: socket, BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}))
 			cg, leaf := interruptedStartCgroup(t, id)
 			f.driver.runtimeCgroups = cg
 			f.driver.probeProcess = func(int) error { return nil }
@@ -1064,7 +1095,7 @@ func TestRecoverInterruptedRootfsStartWithRecordedPID(t *testing.T) {
 			later.Identity.SandboxUID = "sandbox-2"
 			nextDir, err := ensureSandboxDir(f.stateRoot, later.Identity.SandboxUID)
 			require.NoError(t, err)
-			require.NoError(t, saveState(nextDir, &SandboxState{Config: later, Phase: PhaseStarting}))
+			require.NoError(t, saveState(nextDir, &SandboxState{InstanceRecord: InstanceRecord{Config: later, Phase: PhaseStarting}}))
 			require.NoError(t, f.driver.RecoverRuntimeResources(t.Context(), nil, nil))
 			require.NoDirExists(t, nextDir)
 			if tc.foreignPID || tc.phase == PhaseRunning {
@@ -1115,7 +1146,11 @@ func TestRecoverInterruptedStartCleansMissingCgroup(t *testing.T) {
 	directory, err := ensureSandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseStarting, APIAddress: fixture.server.socket,
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseStarting,
+		},
+		APIAddress: fixture.server.socket,
 	}))
 	runtimeCgroups, leaf := interruptedStartCgroup(t, fixture.sandboxSpec.Identity)
 	require.NoError(t, os.Remove(leaf))
@@ -1207,7 +1242,12 @@ func TestRecoveryRetriesDeadVMLeafRemoval(t *testing.T) {
 	directory, err := ensureSandboxDir(fixture.stateRoot, identity.SandboxUID)
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: filepath.Join(directory, "dead.sock"),
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseRunning,
+		},
+		PID:        777,
+		APIAddress: filepath.Join(directory, "dead.sock"),
 	}))
 
 	root := t.TempDir()
@@ -1263,7 +1303,12 @@ func TestRecoveryRetriesLiveVMWithUnavailableAPI(t *testing.T) {
 	directory, err := ensureSandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: fixture.server.socket,
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseRunning,
+		},
+		PID:        777,
+		APIAddress: fixture.server.socket,
 	}))
 	runtimeCgroups, leaf := interruptedStartCgroup(t, fixture.sandboxSpec.Identity)
 	for _, path := range []string{filepath.Dir(leaf), filepath.Dir(filepath.Dir(leaf))} {
@@ -1520,6 +1565,19 @@ func TestResolveRestoreSnapshotFilesRequiresBothArtifacts(t *testing.T) {
 	require.Equal(t, filepath.Join(dir, memorySnapshotName), memory)
 }
 
+func resolveBakedGuestIP(stateRoot, image string, slot *fastletnetwork.Slot) (string, int, error) {
+	manifest, present, err := readCachedManifest(stateRoot, image)
+	if err != nil {
+		return "", 0, err
+	}
+	guest, err := nativeGuestAttachment(manifest, present)
+	if err != nil {
+		return "", 0, err
+	}
+	ip, err := directvm.ResolveGuestNetwork(slot, *guest)
+	return ip, guest.MTU, err
+}
+
 func TestResolveBakedGuestIPFallsBackWithoutManifest(t *testing.T) {
 	stateRoot := t.TempDir()
 	image := "example.com/app:v1"
@@ -1727,7 +1785,12 @@ func TestRecoverRuntimeResourcesRemovesJailRoot(t *testing.T) {
 	directory, err := ensureSandboxDir(fixture.stateRoot, "sandbox-1")
 	require.NoError(t, err)
 	require.NoError(t, saveState(directory, &SandboxState{
-		Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: filepath.Join(directory, "dead.sock"),
+		InstanceRecord: InstanceRecord{
+			Config: fixture.sandboxSpec,
+			Phase:  PhaseRunning,
+		},
+		PID:        777,
+		APIAddress: filepath.Join(directory, "dead.sock"),
 	}))
 	jailDir := filepath.Dir(jailerRoot(filepath.Join(fixture.stateRoot, jailerChrootBaseDir), "firecracker", "sandbox-1"))
 	require.NoError(t, os.MkdirAll(filepath.Join(jailDir, "root"), 0o750))
@@ -1798,7 +1861,7 @@ func TestRecoveryDoesNotInspectAnotherFastletPodVM(t *testing.T) {
 	other.Identity.FastletPodUID = "live-other-pod"
 	directory, err := ensureSandboxDir(fixture.stateRoot, other.Identity.SandboxUID)
 	require.NoError(t, err)
-	require.NoError(t, saveState(directory, &SandboxState{Config: other, Phase: PhaseRunning, PID: 123}))
+	require.NoError(t, saveState(directory, &SandboxState{InstanceRecord: InstanceRecord{Config: other, Phase: PhaseRunning}, PID: 123}))
 	fixture.driver.probeProcess = func(int) error { t.Fatal("must not probe another Pod's PID in this PID namespace"); return nil }
 	managed, err := fixture.driver.ListManagedSandboxes(context.Background())
 	require.NoError(t, err)

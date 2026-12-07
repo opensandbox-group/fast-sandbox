@@ -94,7 +94,7 @@ func TestPrepareInstanceMixedGuestAndHostProcessComponents(t *testing.T) {
 	sandboxInit := filepath.Join(root, "sandbox-init")
 	require.NoError(t, os.WriteFile(sandboxInit, []byte("sandbox-init"), 0555))
 	profile := runtimecatalog.RuntimeProfile{
-		Name: apiv1alpha2.RuntimeFirecracker, NetworkMode: runtimecatalog.NetworkModeFirecracker,
+		Name: apiv1alpha2.RuntimeFirecracker, NetworkMode: runtimecatalog.NetworkModeTap,
 		InfraDeliveryModes: []runtimecatalog.InfraDeliveryMode{
 			runtimecatalog.InfraDeliveryGuestCopy, runtimecatalog.InfraDeliveryHostProcess,
 		},

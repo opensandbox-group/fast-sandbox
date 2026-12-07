@@ -36,18 +36,22 @@ func TestInventoryBeforeFirstOwnerCommit(t *testing.T) {
 	require.NoError(t, err)
 	neighbor := f.sandboxSpec
 	neighbor.Identity.SandboxUID = "neighbor"
-	require.NoError(t, saveState(dir, &SandboxState{Config: neighbor, Phase: PhaseRunning}))
-	attempt, _, err := f.driver.planSandbox(ctx, ensureInput(&f.sandboxSpec))
+	require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Config: neighbor, Phase: PhaseRunning}}))
+	record, err := (engineAdapter{driver: f.driver}).NewInstance(f.sandboxSpec)
 	require.NoError(t, err)
-	defer attempt.Unlock()
-	stage := filepath.Join(filepath.Dir(attempt.VM.Directory), "!preparing-"+f.sandboxSpec.Identity.SandboxUID)
+	unlock, err := (instanceStore{driver: f.driver}).LockLifecycle(ctx, record.Config.Identity)
+	require.NoError(t, err)
+	defer unlock()
+	directory, err := sandboxDir(f.stateRoot, record.Config.Identity.SandboxUID)
+	require.NoError(t, err)
+	stage := filepath.Join(filepath.Dir(directory), "!preparing-"+f.sandboxSpec.Identity.SandboxUID)
 	require.NoError(t, os.MkdirAll(stage, 0750))
 	store := instanceStore{driver: f.driver}
 	inventory, err := store.List(ctx)
 	require.NoError(t, err)
 	require.Len(t, inventory, 1)
 	require.Equal(t, "neighbor", inventory[0].Config.Identity.SandboxUID)
-	require.NoError(t, store.Commit(ctx, attempt.Record))
+	require.NoError(t, store.Commit(ctx, record))
 	inventory, err = store.List(ctx)
 	require.NoError(t, err)
 	require.Len(t, inventory, 2)
@@ -65,7 +69,7 @@ func TestFailedResumeFencesAccessUntilVMRunning(t *testing.T) {
 	require.NoError(t, err)
 	dir, err := ensureSandboxDir(f.stateRoot, f.sandboxSpec.Identity.SandboxUID)
 	require.NoError(t, err)
-	require.NoError(t, saveState(dir, &SandboxState{Config: f.sandboxSpec, Phase: PhaseRunning, PID: 1234, APIAddress: "vm.sock", Allocation: fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{SlotID: slot.ID}}}))
+	require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Config: f.sandboxSpec, Phase: PhaseRunning, Allocation: fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{SlotID: slot.ID}}}, PID: 1234, APIAddress: "vm.sock"}))
 	var allowResume, running atomic.Bool
 	socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

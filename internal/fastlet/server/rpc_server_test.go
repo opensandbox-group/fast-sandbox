@@ -47,7 +47,7 @@ func (*serverRuntime) ProbeCapabilities(context.Context) runtimecontract.Capabil
 func (r *serverRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Metadata, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	metadata := &runtimecontract.Metadata{Config: input.Sandbox, Phase: "running"}
+	metadata := &runtimecontract.Metadata{Config: input.Sandbox, Phase: "running", Observation: runtimecontract.RuntimeRunning}
 	r.sandboxes[input.Sandbox.Identity.SandboxUID] = metadata
 	copy := *metadata
 	return &copy, nil

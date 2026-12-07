@@ -117,6 +117,26 @@ func (s *FileStateStore) Delete(ctx context.Context, slotID string) error {
 	return syncDirectory(s.root)
 }
 
+// ConfirmPreviousSlotAbsent checks the file-backed binding left by a
+// previous Pod. Janitor deletes the slot record after its process cleanup.
+func ConfirmPreviousSlotAbsent(podUID, slotID, dnsPath string) error {
+	podDir := filepath.Dir(dnsPath)
+	if !safeSlotID.MatchString(slotID) || !filepath.IsAbs(dnsPath) ||
+		filepath.Base(dnsPath) != slotID+".resolv.conf" || filepath.Base(podDir) != podUID {
+		return errors.New("invalid previous Pod network allocation")
+	}
+	for _, path := range []string{filepath.Join(podDir, slotID+".json"), dnsPath} {
+		_, err := os.Lstat(path)
+		switch {
+		case err == nil:
+			return fmt.Errorf("previous Pod still owns network resource %s", path)
+		case !errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("inspect previous Pod network resource %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
 func syncDirectory(path string) error {
 	directory, err := os.Open(path)
 	if err != nil {

@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 type snapshotRuntime struct {
@@ -455,8 +457,12 @@ func TestCreateCheckpointRejectsTemplateName(t *testing.T) {
 	require.Contains(t, failure.Message, "templateName must be empty")
 }
 
-func TestCreateTemplateSnapshotStillRequiresTemplateName(t *testing.T) {
-	manager := newSnapshotManager(t, newSnapshotRuntime())
+func TestCreateTemplateSnapshotPropagatesBackendNamingRequirement(t *testing.T) {
+	backend := newSnapshotRuntime()
+	backend.check = func(context.Context) error {
+		return fmt.Errorf("%w: templateName is required", runtimecontract.ErrInvalidConfig)
+	}
+	manager := newSnapshotManager(t, backend)
 	request := snapshotRequest("snap-a")
 	request.Snapshot.TemplateName = ""
 	_, err := manager.CreateSnapshot(context.Background(), request)

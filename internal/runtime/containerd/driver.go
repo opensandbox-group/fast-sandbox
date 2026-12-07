@@ -373,7 +373,7 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 				return nil, err
 			}
 			existing.UserProcessStartSource = fastletapi.UserProcessStartExistingRuntime
-			return existing, nil
+			return existing, applyOwnerObservation(existing, anchor)
 		}
 		if runtimecontract.IdentityOrder(identity, existing.Config.Identity) <= 0 {
 			return nil, runtimecontract.ErrSandboxIdentityMismatch
@@ -898,6 +898,7 @@ func inspectContainer(ctx context.Context, container containerd.Container, info 
 		metadata.Observation = runtimecontract.RuntimeRunning
 	} else if status.Status != containerd.Stopped {
 		metadata.Observation = runtimecontract.RuntimeUnknown
+		metadata.RecoveryRequired = true
 	}
 	return metadata, nil
 }
@@ -940,20 +941,7 @@ func (r *Driver) GetAccessDescriptor(sandboxID string) (dataplane.AccessDescript
 }
 
 func (r *Driver) networkOwner(config *fastletapi.RuntimeSandboxConfig) fastletnetwork.Owner {
-	identity := config.Identity
-	generation := identity.InstanceGeneration
-	if generation <= 0 {
-		generation = 1
-	}
-	attempt := identity.AssignmentAttempt
-	if attempt <= 0 {
-		attempt = 1
-	}
-	return fastletnetwork.Owner{
-		SandboxUID: identity.SandboxUID, SandboxName: identity.Name, SandboxNamespace: identity.Namespace,
-		InstanceGeneration: generation, RuntimeInstanceID: identity.RuntimeInstanceID,
-		AssignmentAttempt: attempt, ResidualProcess: r.residualProcess,
-	}
+	return fastletnetwork.SandboxOwner(config.Identity, r.residualProcess)
 }
 
 func (r *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, error) {

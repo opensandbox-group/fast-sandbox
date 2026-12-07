@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,24 +18,24 @@ import (
 	"fast-sandbox/internal/ublkd"
 )
 
-// bootArtifacts binds the artifact policy to Firecracker's manifest and
-// release chain. Selection belongs to the adapter, not the shared VM spec.
-type bootArtifacts struct {
-	driver    *Driver
+type bootInputs struct {
+	manifest  artifacts.VMManifest
 	selection *firecrackervmm.Selection
+	snapshot  restoreFiles
 }
 
-var _ directvm.ArtifactStore = (*bootArtifacts)(nil)
+type restoreFiles struct {
+	state  string
+	memory string
+}
 
-func (a *bootArtifacts) ResolveBoot(_ context.Context, config fastletapi.RuntimeSandboxConfig) (directvm.ArtifactRef, error) {
+type bootArtifacts struct{ driver *Driver }
+
+var _ directvm.ArtifactStore[bootInputs] = (*bootArtifacts)(nil)
+
+func (a *bootArtifacts) Source(config fastletapi.RuntimeSandboxConfig) (directvm.ArtifactRef, error) {
 	ref, err := restoreReference(config.Desired)
 	if err != nil {
-		return directvm.ArtifactRef{}, err
-	}
-	if err := validateOCISupport(ref); err != nil {
-		return directvm.ArtifactRef{}, err
-	}
-	if err := verifyRestorableImage(a.driver.config.StateRoot, ref); err != nil {
 		return directvm.ArtifactRef{}, err
 	}
 	digest := config.Desired.RootfsBootDigest
@@ -44,89 +45,206 @@ func (a *bootArtifacts) ResolveBoot(_ context.Context, config fastletapi.Runtime
 	return directvm.ArtifactRef{Reference: ref, Digest: digest}, nil
 }
 
-func (a *bootArtifacts) PrepareBoot(ctx context.Context, attempt directvm.VMRef, source directvm.ArtifactRef, config fastletapi.RuntimeSandboxConfig) (directvm.PreparedBoot, error) {
+func (a *bootArtifacts) ResolveBoot(_ context.Context, config fastletapi.RuntimeSandboxConfig) (directvm.ArtifactRef, error) {
+	source, err := a.Source(config)
+	if err != nil {
+		return directvm.ArtifactRef{}, err
+	}
+	if err := validateOCISupport(source.Reference); err != nil {
+		return directvm.ArtifactRef{}, err
+	}
+	if err := verifyRestorableImage(a.driver.config.StateRoot, source.Reference); err != nil {
+		return directvm.ArtifactRef{}, err
+	}
+	return source, nil
+}
+
+func (a *bootArtifacts) PrepareBoot(ctx context.Context, attempt directvm.VMRef, source directvm.ArtifactRef, config fastletapi.RuntimeSandboxConfig) (directvm.PreparedBoot[bootInputs], error) {
 	if !runtimecontract.SameRuntimeIdentity(attempt.Identity, config.Identity) {
-		return directvm.PreparedBoot{}, runtimecontract.ErrSandboxIdentityMismatch
+		return directvm.PreparedBoot[bootInputs]{}, runtimecontract.ErrSandboxIdentityMismatch
 	}
 	if strings.HasPrefix(source.Reference, ocitemplate.Prefix) {
-		attachment, err := a.driver.prepareOCIRestore(ctx, source.Reference, &config)
-		if err != nil {
-			return directvm.PreparedBoot{}, err
-		}
-		a.selection = attachment.vmm
-		return directvm.PreparedBoot{
-			Manifest:       attachment.metadata,
-			State:          directvm.VMStateFiles{State: attachment.vmstate, Memory: attachment.memory},
-			AttachedRootfs: &directvm.DiskAttachment{Path: attachment.rootfs},
-		}, nil
+		return a.prepareOCIBoot(ctx, attempt, source, config)
 	}
+	return a.prepareNativeBoot(ctx, source, config)
+}
+
+func (a *bootArtifacts) prepareOCIBoot(ctx context.Context, attempt directvm.VMRef, source directvm.ArtifactRef, config fastletapi.RuntimeSandboxConfig) (directvm.PreparedBoot[bootInputs], error) {
+	attachment, err := a.driver.prepareOCIRestore(ctx, source.Reference, &config)
+	if err != nil {
+		return directvm.PreparedBoot[bootInputs]{}, err
+	}
+	manifest := attachment.metadata
+	if err := a.qualifyRootfsBoot(&manifest, source, config); err != nil {
+		return directvm.PreparedBoot[bootInputs]{}, err
+	}
+	if manifest.GuestNetwork == nil {
+		return directvm.PreparedBoot[bootInputs]{}, fmt.Errorf("%w: missing guestNetwork", ErrInvalidConfig)
+	}
+	layout := ociSandboxLayout(a.driver.ociRoot(), attempt.Identity.SandboxUID)
+	prepared := directvm.PreparedBoot[bootInputs]{
+		Mode:           directvm.BootCold,
+		Data:           bootInputs{manifest: manifest, selection: attachment.vmm},
+		AttachedRootfs: &directvm.DiskAttachment{Path: attachment.rootfs, BlockDevice: true},
+		GuestNetwork:   guestAttachment(manifest.GuestNetwork),
+		PlatformState:  directvm.PlatformState{TemplateDirectory: layout.BundleDir, CheckpointDirectory: layout.BundleDir},
+	}
+	if !manifest.IsRootfsOnly() {
+		prepared.Mode = directvm.BootRestore
+		prepared.Data.snapshot = restoreFiles{state: attachment.vmstate, memory: attachment.memory}
+	}
+	return prepared, nil
+}
+
+func (a *bootArtifacts) prepareNativeBoot(ctx context.Context, source directvm.ArtifactRef, config fastletapi.RuntimeSandboxConfig) (directvm.PreparedBoot[bootInputs], error) {
 	var manifest artifacts.VMManifest
 	stateRoot := a.driver.config.StateRoot
 	payload, err := os.ReadFile(cachedManifestPath(stateRoot, source.Reference))
 	switch {
 	case err == nil:
 		if sum := config.Desired.RootfsBootDigest; sum != "" && artifacts.SHA256Of(payload) != sum {
-			return directvm.PreparedBoot{}, fmt.Errorf("%w: native rootfs manifest digest mismatch", ErrInvalidConfig)
+			return directvm.PreparedBoot[bootInputs]{}, fmt.Errorf("%w: native rootfs manifest digest mismatch", ErrInvalidConfig)
 		}
 		manifest, err = artifacts.DecodeVMManifest(payload)
 		if err != nil {
-			return directvm.PreparedBoot{}, err
+			return directvm.PreparedBoot[bootInputs]{}, err
 		}
 		if manifest.IsRootfsOnly() && config.Desired.Restore != nil {
-			return directvm.PreparedBoot{}, fmt.Errorf("%w: RootfsOnly cannot resume a checkpoint", ErrInvalidConfig)
+			return directvm.PreparedBoot[bootInputs]{}, fmt.Errorf("%w: RootfsOnly cannot resume a checkpoint", ErrInvalidConfig)
 		}
 	case !os.IsNotExist(err):
-		return directvm.PreparedBoot{}, err
+		return directvm.PreparedBoot[bootInputs]{}, err
 	}
-	a.selection, err = a.driver.selectCachedVMM(ctx, source.Reference)
+	selection, err := a.driver.selectCachedVMM(ctx, source.Reference)
 	if err != nil {
-		return directvm.PreparedBoot{}, err
+		return directvm.PreparedBoot[bootInputs]{}, err
 	}
-	return directvm.PreparedBoot{Manifest: manifest}, nil
+	if err := a.qualifyRootfsBoot(&manifest, source, config); err != nil {
+		return directvm.PreparedBoot[bootInputs]{}, err
+	}
+	if config.Desired.RootfsBootDigest == "" {
+		if err := validateRestoreMachineConfig(config.Limits, a.driver.config, stateRoot, source.Reference); err != nil {
+			return directvm.PreparedBoot[bootInputs]{}, err
+		}
+	}
+	if err := a.driver.validateRestoreCompatibility(stateRoot, source.Reference); err != nil {
+		return directvm.PreparedBoot[bootInputs]{}, err
+	}
+	guest, err := nativeGuestAttachment(manifest, len(payload) > 0)
+	if err != nil {
+		return directvm.PreparedBoot[bootInputs]{}, err
+	}
+	prepared := directvm.PreparedBoot[bootInputs]{
+		Mode:          directvm.BootCold,
+		Data:          bootInputs{manifest: manifest, selection: selection},
+		GuestNetwork:  guest,
+		PlatformState: directvm.PlatformState{TemplateDirectory: filepath.Dir(cachedManifestPath(stateRoot, source.Reference))},
+	}
+	if !manifest.IsRootfsOnly() {
+		prepared.Mode = directvm.BootRestore
+		snapshot := &prepared.Data.snapshot
+		snapshot.state, snapshot.memory, err = resolveRestoreSnapshotFiles(stateRoot, source.Reference)
+		prepared.PlatformState.CheckpointDirectory = filepath.Dir(snapshot.state)
+	}
+	a.driver.touchImage(source.Reference)
+	return prepared, err
 }
 
-func (a *bootArtifacts) RecoverBoot(ctx context.Context, attempt directvm.VMRef, source directvm.ArtifactRef, _ *directvm.PreparedBoot) error {
+func nativeGuestAttachment(manifest artifacts.VMManifest, present bool) (*directvm.GuestNetwork, error) {
+	if present {
+		if err := requireStaticGuestNetwork(manifest.GuestNetwork); err != nil {
+			return nil, err
+		}
+	}
+	return guestAttachment(manifest.GuestNetwork), nil
+}
+
+func guestAttachment(network *artifacts.VMGuestNetwork) *directvm.GuestNetwork {
+	if network == nil {
+		return &directvm.GuestNetwork{UseSlotDefault: true}
+	}
+	return &directvm.GuestNetwork{IP: network.IP, Gateway: network.Gateway, Netmask: network.Netmask, MTU: network.MTU}
+}
+
+func (a *bootArtifacts) qualifyRootfsBoot(manifest *artifacts.VMManifest, source directvm.ArtifactRef, config fastletapi.RuntimeSandboxConfig) error {
+	sum := config.Desired.RootfsBootDigest
+	if sum == "" {
+		return nil
+	}
+	if !manifest.IsRootfsOnly() || config.Desired.Restore != nil {
+		return fmt.Errorf("%w: expected a RootfsOnly template", ErrInvalidConfig)
+	}
+	if strings.HasPrefix(source.Reference, ocitemplate.Prefix) && ocitemplate.ValidateDigestReference(source.Reference, sum) != nil {
+		return fmt.Errorf("%w: OCI rootfs digest mismatch", ErrInvalidConfig)
+	}
+	machine, err := resolveMachineConfig(config.Limits, a.driver.config)
+	if err != nil {
+		return err
+	}
+	manifest.Machine.VCPUCount, manifest.Machine.MemoryMiB = machine.VCPUs, int64(machine.MemSizeMiB)
+	return nil
+}
+
+func (a *bootArtifacts) RecoverBoot(ctx context.Context, attempt directvm.VMRef, source directvm.ArtifactRef) (directvm.PlatformState, error) {
 	id := attempt.Identity.SandboxUID
 	if !strings.HasPrefix(source.Reference, ocitemplate.Prefix) {
 		a.driver.touchImage(source.Reference)
-		return nil
+		return directvm.PlatformState{TemplateDirectory: filepath.Dir(cachedManifestPath(a.driver.config.StateRoot, source.Reference))}, nil
 	}
 	layout := ociSandboxLayout(a.driver.ociRoot(), id)
 	ownership, err := layout.ReadState()
 	if err != nil {
-		return err
+		return directvm.PlatformState{}, err
 	}
 	listed, err := ublkd.ListSocket(ctx, filepath.Join(runtime.OCISocketDir, "ublkd.sock"))
 	if err != nil {
-		return err
+		return directvm.PlatformState{}, err
 	}
-	return layout.VerifyBootDevices(ownership, listed)
+	return directvm.PlatformState{TemplateDirectory: layout.BundleDir, CheckpointDirectory: layout.BundleDir}, layout.VerifyBootDevices(ownership, listed)
 }
 
-func (d *Driver) recoverBootProtection(ctx context.Context, directory string, state *SandboxState) error {
-	source, err := restoreReference(state.Config.Desired)
-	if err != nil {
-		return err
+func (a *bootArtifacts) ReleaseBoot(ctx context.Context, attempt directvm.VMRef, source directvm.ArtifactRef) error {
+	a.driver.releaseAgentSandbox(ctx, attempt.Identity.SandboxUID, source.Reference)
+	if !strings.HasPrefix(source.Reference, ocitemplate.Prefix) {
+		return nil
 	}
-	ref := directvm.VMRef{Identity: state.Config.Identity, Directory: directory}
-	if err := (&bootArtifacts{driver: d}).RecoverBoot(ctx, ref, directvm.ArtifactRef{Reference: source}, nil); err != nil {
-		return err
-	}
-	if state.BootMachine != nil && state.BootKernelSHA256 != "" && !strings.HasPrefix(source, ocitemplate.Prefix) {
-		_, err = (nativeInstanceStorage{stateRoot: d.config.StateRoot}).Recover(ctx, directvm.DiskRef{VM: ref})
-	}
-	return err
-}
-
-func (a *bootArtifacts) ReleaseBoot(ctx context.Context, attempt directvm.VMRef) error {
 	return a.driver.releaseOCI(ctx, attempt.Identity.SandboxUID)
 }
 
-func (d *Driver) releaseBootResources(ctx context.Context, attempt directvm.VMRef, source string) error {
-	if strings.HasPrefix(source, ocitemplate.Prefix) {
-		return (&bootArtifacts{driver: d}).ReleaseBoot(ctx, attempt)
+// The Pod-scoped attachment directory survives until device teardown.
+func (a *bootArtifacts) ConfirmPreviousOwnerAbsent(ctx context.Context, attempt directvm.VMRef) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return (nativeInstanceStorage{stateRoot: d.config.StateRoot}).Release(ctx, directvm.DiskRef{VM: attempt})
+	id := attempt.Identity
+	layout := ociSandboxLayout(ociRootForPod(a.driver.config.StateRoot, id.FastletPodUID), id.SandboxUID)
+	_, err := os.Lstat(layout.Home)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("inspect previous Pod boot attachment: %w", err)
+	default:
+		return fmt.Errorf("previous Pod still owns boot attachment %s", layout.Home)
+	}
+}
+
+func (a *bootArtifacts) Storage(source directvm.ArtifactRef) directvm.InstanceStorage {
+	if strings.HasPrefix(source.Reference, ocitemplate.Prefix) {
+		return nil
+	}
+	return nativeInstanceStorage{stateRoot: a.driver.config.StateRoot}
+}
+
+type stateImporter struct{ driver *Driver }
+
+func (p stateImporter) ImportTemplate(ctx context.Context, config fastletapi.RuntimeSandboxConfig, source directvm.ArtifactRef, bundle string) {
+	p.driver.importTemplateCarry(ctx, config.Desired, source.Reference, bundle, config.Identity.SandboxUID)
+}
+
+func (p stateImporter) ImportCheckpoint(ctx context.Context, config fastletapi.RuntimeSandboxConfig, source directvm.ArtifactRef, bundle string) {
+	p.driver.importRestoreVault(ctx, config.Desired, source.Reference, filepath.Join(bundle, vmstateSnapshotName), config.Identity.SandboxUID)
+	p.driver.importRestorePolicy(ctx, config.Desired, source.Reference, filepath.Join(bundle, vmstateSnapshotName), config.Identity.SandboxUID)
 }
 
 type nativeInstanceStorage struct{ stateRoot string }
@@ -134,19 +252,20 @@ type nativeInstanceStorage struct{ stateRoot string }
 var _ directvm.InstanceStorage = nativeInstanceStorage{}
 
 func (s nativeInstanceStorage) Prepare(_ context.Context, disk directvm.DiskRef, artifact directvm.ArtifactRef) (directvm.DiskAttachment, error) {
-	source, err := resolveRootfsImage(s.stateRoot, artifact.Reference)
+	directory, err := sandboxDir(s.stateRoot, disk.VM.Identity.SandboxUID)
 	if err != nil {
 		return directvm.DiskAttachment{}, err
 	}
-	path := filepath.Join(disk.VM.Directory, instanceRootfsName)
-	if err := copyReflinkOrCopy(source, path); err != nil {
-		return directvm.DiskAttachment{}, err
-	}
-	return directvm.DiskAttachment{Path: path}, nil
+	path, err := prepareInstanceRootfs(s.stateRoot, artifact.Reference, directory)
+	return directvm.DiskAttachment{Path: path}, err
 }
 
 func (s nativeInstanceStorage) Recover(_ context.Context, disk directvm.DiskRef) (directvm.DiskAttachment, error) {
-	path := filepath.Join(disk.VM.Directory, instanceRootfsName)
+	directory, err := sandboxDir(s.stateRoot, disk.VM.Identity.SandboxUID)
+	if err != nil {
+		return directvm.DiskAttachment{}, err
+	}
+	path := filepath.Join(directory, instanceRootfsName)
 	info, err := os.Stat(path)
 	if err != nil {
 		return directvm.DiskAttachment{}, err
@@ -158,7 +277,11 @@ func (s nativeInstanceStorage) Recover(_ context.Context, disk directvm.DiskRef)
 }
 
 func (s nativeInstanceStorage) Release(_ context.Context, disk directvm.DiskRef) error {
-	err := os.Remove(filepath.Join(disk.VM.Directory, instanceRootfsName))
+	directory, err := sandboxDir(s.stateRoot, disk.VM.Identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	err = os.Remove(filepath.Join(directory, instanceRootfsName))
 	if os.IsNotExist(err) {
 		return nil
 	}

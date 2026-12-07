@@ -219,8 +219,9 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		if !stillPending {
 			return
 		}
+		canAdvance := readyForRuntimeWork(result)
 		_, _, dataPlaneReady, commitFailure := m.commitRuntimeCreate(req, *input, metadata, result)
-		if commitFailure != nil {
+		if commitFailure != nil || !canAdvance {
 			return
 		}
 		m.recordRuntimeReadyAndDispatchHooks(observability.DetachRequest(ctx), result, req, dataPlaneReady)

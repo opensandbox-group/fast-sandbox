@@ -92,7 +92,7 @@ func TestDriverLifecyclePreservesUnreconciledCapture(t *testing.T) {
 	require.NoError(t, fixture.driver.Initialize(t.Context(), ""))
 	directory, err := ensureSandboxDir(fixture.stateRoot, "sandbox-1")
 	require.NoError(t, err)
-	require.NoError(t, saveState(directory, &SandboxState{Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: filepath.Join(directory, "api.sock")}))
+	require.NoError(t, saveState(directory, &SandboxState{InstanceRecord: InstanceRecord{Config: fixture.sandboxSpec, Phase: PhaseRunning}, PID: 777, APIAddress: filepath.Join(directory, "api.sock")}))
 	f := &captureFixture{}
 	tx := f.transaction()
 	_, err = newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Incarnation: "boot-1", Device: "/dev/ublkb0", Staging: "/tmp/cut", Request: tx.Request})
@@ -116,7 +116,7 @@ func TestRootfsRecoveryRequiredOverridesLiveAPI(t *testing.T) {
 			fixture := newDriverFixture(t)
 			directory, err := ensureSandboxDir(fixture.stateRoot, "sandbox-1")
 			require.NoError(t, err)
-			state := &SandboxState{Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: "/unused/api.sock"}
+			state := &SandboxState{InstanceRecord: InstanceRecord{Config: fixture.sandboxSpec, Phase: PhaseRunning}, PID: 777, APIAddress: "/unused/api.sock"}
 			require.NoError(t, saveState(directory, state))
 			f := &captureFixture{}
 			j, err := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &state.Config.Identity, Incarnation: "boot", Device: "/dev/test", Staging: "/tmp/cut", Request: f.transaction().Request})
@@ -134,4 +134,18 @@ func TestRootfsRecoveryRequiredOverridesLiveAPI(t *testing.T) {
 			require.Empty(t, fixture.killCalls)
 		})
 	}
+}
+
+// Unreconciled capture intent blocks create/replace/delete, Full capture, and generic Resume.
+// The reconciler must hold the same underlying lock and confirm source recovery before lifting this gate.
+func lockSandboxMutation(ctx context.Context, stateRoot, id string) (func(), error) {
+	release, err := lockSandboxLifecycle(ctx, stateRoot, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSandboxCaptureFence(stateRoot, id); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }

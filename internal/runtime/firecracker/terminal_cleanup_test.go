@@ -33,7 +33,7 @@ func terminalCleanupFixture(t *testing.T, networkDriver *flakyDestroyDriver) (*d
 	require.NoError(t, err)
 	directory, err := ensureSandboxDir(config.StateRoot, spec.Identity.SandboxUID)
 	require.NoError(t, err)
-	require.NoError(t, saveState(directory, &SandboxState{Config: spec, Phase: PhaseRunning, PID: 777}))
+	require.NoError(t, saveState(directory, &SandboxState{InstanceRecord: InstanceRecord{Config: spec, Phase: PhaseRunning}, PID: 777}))
 	runtimeCgroups, leaf := interruptedStartCgroup(t, spec.Identity)
 	fixture.driver.runtimeCgroups = runtimeCgroups
 	process := &fakeProcess{pid: 777}

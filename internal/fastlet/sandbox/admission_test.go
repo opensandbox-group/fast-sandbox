@@ -387,7 +387,7 @@ func (r *admissionRuntime) EnsureSandbox(_ context.Context, input *fastletapi.En
 	}
 	config := input.Sandbox
 	sandboxUID := config.Identity.SandboxUID
-	metadata := &SandboxMetadata{Config: config, Allocation: r.allocation, ContainerID: sandboxUID, Phase: "running", CreatedAt: time.Now().Unix()}
+	metadata := &SandboxMetadata{Config: config, Allocation: r.allocation, ContainerID: sandboxUID, Phase: "running", Observation: runtimecontract.RuntimeRunning, CreatedAt: time.Now().Unix()}
 	r.mu.Lock()
 	r.sandboxes[sandboxUID] = metadata
 	r.mu.Unlock()

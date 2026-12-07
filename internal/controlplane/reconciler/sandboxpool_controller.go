@@ -297,7 +297,7 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	settings, err := buildFastletSettingsFromResolved(&pool, resolvedResources, fastletProxyResources)
+	settings, err := buildFastletSettingsFromResolved(&pool, runtimePlan.Profile, resolvedResources, fastletProxyResources)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1524,7 +1524,7 @@ func (r *SandboxPoolReconciler) constructPodWithRuntimePlan(pool *apiv1alpha2.Sa
 	if err != nil {
 		return nil, err
 	}
-	settings, err := buildFastletSettingsFromResolved(pool, resolvedResources, fastletProxyResources)
+	settings, err := buildFastletSettingsFromResolved(pool, profile, resolvedResources, fastletProxyResources)
 	if err != nil {
 		return nil, err
 	}
@@ -2155,11 +2155,12 @@ func buildFastletSettings(pool *apiv1alpha2.SandboxPool, profile runtimecatalog.
 	if err != nil {
 		return fastletsettings.Bundle{}, err
 	}
-	return buildFastletSettingsFromResolved(pool, resolved, DefaultFastletProxyResources())
+	return buildFastletSettingsFromResolved(pool, profile, resolved, DefaultFastletProxyResources())
 }
 
 func buildFastletSettingsFromResolved(
 	pool *apiv1alpha2.SandboxPool,
+	profile runtimecatalog.RuntimeProfile,
 	resolved resolvedFastletResources,
 	fastletProxyResources corev1.ResourceRequirements,
 ) (fastletsettings.Bundle, error) {
@@ -2205,7 +2206,7 @@ func buildFastletSettingsFromResolved(
 		PodMemoryBudget:     podMemoryBudget,
 		ResourceProfileHash: pool.Spec.SandboxResources.Hash(),
 	}
-	if pool.Spec.Runtime == apiv1alpha2.RuntimeFirecracker {
+	if profile.UsesFastletRuntimeCgroups() {
 		bundle.ResourceAdmission.Version = fastletsettings.BoundedFirecrackerVersion
 	}
 	return bundle, nil

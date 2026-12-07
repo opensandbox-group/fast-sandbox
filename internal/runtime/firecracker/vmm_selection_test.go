@@ -40,7 +40,7 @@ func TestManagedVMMSelectionsRemainPerInstance(t *testing.T) {
 			require.Equal(t, version, d.selectionVersion(selected))
 			require.Equal(t, filepath.Join(root, "versions", version, "jailer"), selected.JailerPath)
 			directory := t.TempDir()
-			require.NoError(t, saveState(directory, &SandboxState{VMM: selected, Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: version}}}))
+			require.NoError(t, saveState(directory, &SandboxState{InstanceRecord: InstanceRecord{Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: version}}}, VMM: selected}))
 			state, err := loadState(directory)
 			require.NoError(t, err)
 			require.Equal(t, selected, state.VMM, "restart must retain the original selection")

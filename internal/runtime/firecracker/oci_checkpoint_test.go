@@ -96,7 +96,7 @@ func TestPrepareOCISnapshotPublicationCleansStagingOnFailure(t *testing.T) {
 	root := t.TempDir()
 	d := &Driver{config: firecrackerConfigForTest(t, root)}
 	stateDir := filepath.Join(root, sandboxStateDir, "source")
-	state := &SandboxState{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "source", Namespace: "tenant"}}}
+	state := &SandboxState{InstanceRecord: InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "source", Namespace: "tenant"}}}}
 	state.Config.Desired.Image = "oci://r.example/templates/base:seed"
 	state.Phase = PhaseRunning
 	require.NoError(t, os.MkdirAll(stateDir, 0o750))

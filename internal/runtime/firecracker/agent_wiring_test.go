@@ -258,6 +258,7 @@ func TestDeleteOCIResumeDoesNotUnpinAgentImages(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	checkpoint := "oci://registry.example/checkpoints@sha256:" + digest
 	state.Config.Desired.Restore = &fastletapi.RestoreSpec{ManifestRef: checkpoint, ArtifactDigest: digest}
+	state.BootSource = nil // Emulate an OCI resume record persisted before boot sources were stored.
 	require.NoError(t, saveState(directory, state))
 	require.NoError(t, fixture.driver.DeleteSandbox(context.Background(), fixture.sandboxSpec.Identity.SandboxUID))
 	_, unpins, _ := agent.snapshot()

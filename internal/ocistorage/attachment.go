@@ -215,7 +215,7 @@ func (l Layout) WritableUpper() (OverlayBDBSConfigUpper, error) {
 // StageRootfsUpper stages the owned writable layer and the metadata needed to
 // repack it. The caller must keep the guest quiesced and the drive flushed
 // throughout staging and use a directory private to this capture.
-func (l Layout) StageRootfsUpper(ctx context.Context, staging string, stageFile func(context.Context, string, string) error) error {
+func (l Layout) StageRootfsUpper(ctx context.Context, staging string, virtualSizeBytes int64, stageFile func(context.Context, string, string) error) error {
 	config, err := l.readWritableRootfsConfig()
 	if err != nil {
 		return err
@@ -224,15 +224,10 @@ func (l Layout) StageRootfsUpper(ctx context.Context, staging string, stageFile 
 	if err != nil {
 		return err
 	}
-	raw, err := l.ReadManifest()
-	if err != nil {
-		return err
+	if virtualSizeBytes <= 0 {
+		return errors.New("rootfs virtual size must be positive")
 	}
-	manifest, err := artifacts.DecodeVMManifest(raw)
-	if err != nil {
-		return err
-	}
-	upper := ocitemplate.RootfsUpper{Repository: repository, VirtualSizeBytes: manifest.Machine.RootfsSizeMiB << 20}
+	upper := ocitemplate.RootfsUpper{Repository: repository, VirtualSizeBytes: virtualSizeBytes}
 	for _, lower := range config.Lowers {
 		upper.Lowers = append(upper.Lowers, oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.Digest(lower.Digest), Size: lower.Size})
 	}
@@ -252,7 +247,7 @@ func (l Layout) StageRootfsUpper(ctx context.Context, staging string, stageFile 
 			return err
 		}
 	}
-	raw, err = json.Marshal(upper)
+	raw, err := json.Marshal(upper)
 	if err != nil {
 		return err
 	}
