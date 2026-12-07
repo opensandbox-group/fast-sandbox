@@ -428,3 +428,71 @@ func TestReclaimerReconcileRecovered(t *testing.T) {
 	require.Empty(t, h.rec.pendingRecoveryReset)
 	h.rec.mu.Unlock()
 }
+
+func TestReclaimerPendingRecoveryResetBoundedAndFair(t *testing.T) {
+	h := newTestHarness(t, 500, 1000)
+	ids := []string{
+		"sb-01", "sb-02", "sb-03", "sb-04", "sb-05", "sb-06",
+		"sb-07", "sb-08", "sb-09", "sb-10", "sb-11", "sb-12",
+	}
+	for _, id := range ids {
+		h.seedBalloon(id, 256, 2, 1024)
+		h.balloon.configErr[id] = context.DeadlineExceeded
+	}
+	h.rec.ReconcileRecovered(context.Background(), ids)
+	h.rec.mu.Lock()
+	require.Len(t, h.rec.pendingRecoveryReset, 12)
+	h.rec.mu.Unlock()
+
+	// Keep the first 8 failing transiently while the tail 4 recover, and block
+	// the first drain wave to verify concurrency never exceeds recoveryResetConcurrency.
+	for _, id := range ids[8:] {
+		delete(h.balloon.configErr, id)
+	}
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	inFlight, maxConcurrent, totalStarted := 0, 0, 0
+	allEightEntered := make(chan struct{})
+	var eightOnce sync.Once
+	h.balloon.mu.Lock()
+	h.balloon.onGetBalloonConfig = func(_ string) {
+		mu.Lock()
+		inFlight++
+		totalStarted++
+		if inFlight > maxConcurrent {
+			maxConcurrent = inFlight
+		}
+		if totalStarted == recoveryResetConcurrency {
+			eightOnce.Do(func() { close(allEightEntered) })
+		}
+		mu.Unlock()
+		<-gate
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+	}
+	h.balloon.mu.Unlock()
+
+	h.stepAfter(2 * time.Second)
+	<-allEightEntered
+	// A second tick while all 8 slots are occupied must not launch extra goroutines.
+	h.stepAfter(2 * time.Second)
+	mu.Lock()
+	require.Equal(t, recoveryResetConcurrency, totalStarted)
+	require.LessOrEqual(t, maxConcurrent, recoveryResetConcurrency)
+	mu.Unlock()
+
+	close(gate)
+	h.rec.wakeWG.Wait()
+
+	// Next tick rotates fairly to the tail 4 even though the first 8 keep failing.
+	h.stepAfter(2 * time.Second)
+	h.rec.wakeWG.Wait()
+	for _, id := range ids[8:] {
+		h.assertDeflatedParked(id)
+	}
+	h.rec.mu.Lock()
+	require.Len(t, h.rec.pendingRecoveryReset, 8)
+	require.Zero(t, h.rec.recoveryResetInFlight)
+	h.rec.mu.Unlock()
+}

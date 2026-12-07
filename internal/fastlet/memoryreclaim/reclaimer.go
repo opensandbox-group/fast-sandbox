@@ -3,6 +3,7 @@ package memoryreclaim
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -108,6 +109,11 @@ type Dependencies struct {
 	Now             func() time.Time
 }
 
+type recoveryResetState struct {
+	inFlight    chan struct{}
+	lastAttempt time.Time
+}
+
 // Reclaimer coordinates watermark-driven L1 soft memory reclamation for
 // short-idle microVMs without pausing vCPUs.
 type Reclaimer struct {
@@ -120,17 +126,18 @@ type Reclaimer struct {
 
 	cgroupReclaimUnsupported atomic.Bool
 
-	mu                   sync.Mutex
-	stopped              bool
-	reclaimActive        bool
-	lastAggregateOOM     uint64
-	hasAggregateOOM      bool
-	sandboxes            map[string]*sandboxEntry
-	pendingRecoveryReset map[string]chan struct{}
-	asyncDeflateCancel   context.CancelFunc
-	asyncDeflateCtx      context.Context
-	wakeWG               sync.WaitGroup
-	activityRetryMin     time.Duration
+	mu                    sync.Mutex
+	stopped               bool
+	reclaimActive         bool
+	lastAggregateOOM      uint64
+	hasAggregateOOM       bool
+	sandboxes             map[string]*sandboxEntry
+	pendingRecoveryReset  map[string]*recoveryResetState
+	recoveryResetInFlight int
+	asyncDeflateCancel    context.CancelFunc
+	asyncDeflateCtx       context.Context
+	wakeWG                sync.WaitGroup
+	activityRetryMin      time.Duration
 }
 
 // New constructs a validated Reclaimer. Callers should only construct and run
@@ -155,7 +162,7 @@ func New(cfg Config, deps Dependencies) (*Reclaimer, error) {
 		balloon:              deps.Balloon,
 		now:                  nowFn,
 		sandboxes:            make(map[string]*sandboxEntry),
-		pendingRecoveryReset: make(map[string]chan struct{}),
+		pendingRecoveryReset: make(map[string]*recoveryResetState),
 		asyncDeflateCtx:      asyncCtx,
 		asyncDeflateCancel:   asyncCancel,
 	}, nil
@@ -251,7 +258,7 @@ func (r *Reclaimer) MarkActive(sandboxUID, source string) {
 		_, pendingReset := r.pendingRecoveryReset[sandboxUID]
 		r.mu.Unlock()
 		if pendingReset {
-			r.launchAsyncRecoveryReset(sandboxUID)
+			r.launchAsyncRecoveryReset(sandboxUID, false)
 		}
 		return
 	}
@@ -275,7 +282,7 @@ func (r *Reclaimer) MarkActive(sandboxUID, source string) {
 	r.mu.Unlock()
 
 	if needsRecoveryReset {
-		r.launchAsyncRecoveryReset(sandboxUID)
+		r.launchAsyncRecoveryReset(sandboxUID, false)
 	} else if needsDeflate || needsPark {
 		r.launchAsyncDeflate(entry, source)
 	}
@@ -316,8 +323,10 @@ func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string
 					return
 				}
 				uid := uids[idx]
-				if resetCtx.Err() != nil || !r.resetRecoveredBalloon(resetCtx, uid) {
-					r.queuePendingRecoveryReset(uid)
+				if resetCtx.Err() != nil {
+					r.queuePendingRecoveryReset(uid, false)
+				} else if !r.resetRecoveredBalloon(resetCtx, uid) {
+					r.queuePendingRecoveryReset(uid, true)
 				}
 			}
 		}()
@@ -325,29 +334,38 @@ func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string
 	wg.Wait()
 }
 
-func (r *Reclaimer) queuePendingRecoveryReset(uid string) {
+func (r *Reclaimer) queuePendingRecoveryReset(uid string, attempted bool) {
+	var lastAttempt time.Time
+	if attempted {
+		lastAttempt = r.now()
+	}
 	r.mu.Lock()
 	if !r.stopped {
 		if _, exists := r.pendingRecoveryReset[uid]; !exists {
-			r.pendingRecoveryReset[uid] = nil
+			r.pendingRecoveryReset[uid] = &recoveryResetState{lastAttempt: lastAttempt}
 		}
 	}
 	r.mu.Unlock()
 }
 
-func (r *Reclaimer) launchAsyncRecoveryReset(uid string) {
+func (r *Reclaimer) launchAsyncRecoveryReset(uid string, respectLimit bool) bool {
 	if r.balloon == nil || uid == "" {
-		return
+		return false
 	}
+	now := r.now()
 	r.mu.Lock()
-	inFlight, pending := r.pendingRecoveryReset[uid]
+	state, pending := r.pendingRecoveryReset[uid]
 	entry := r.sandboxes[uid]
-	if r.stopped || !pending || inFlight != nil || (entry != nil && (entry.snapshotting || entry.balloonChecked)) {
+	if r.stopped || !pending || state.inFlight != nil ||
+		(respectLimit && r.recoveryResetInFlight >= recoveryResetConcurrency) ||
+		(entry != nil && (entry.snapshotting || entry.balloonChecked)) {
 		r.mu.Unlock()
-		return
+		return false
 	}
 	doneCh := make(chan struct{})
-	r.pendingRecoveryReset[uid] = doneCh
+	state.inFlight = doneCh
+	state.lastAttempt = now
+	r.recoveryResetInFlight++
 	r.wakeWG.Add(1)
 	r.mu.Unlock()
 
@@ -356,21 +374,28 @@ func (r *Reclaimer) launchAsyncRecoveryReset(uid string) {
 		defer close(doneCh)
 		done := r.resetRecoveredBalloon(r.asyncDeflateCtx, uid)
 		r.mu.Lock()
-		if current, stillPending := r.pendingRecoveryReset[uid]; stillPending && current == doneCh {
+		r.recoveryResetInFlight--
+		if current, stillPending := r.pendingRecoveryReset[uid]; stillPending && current.inFlight == doneCh {
 			if done {
 				delete(r.pendingRecoveryReset, uid)
 			} else {
-				r.pendingRecoveryReset[uid] = nil
+				current.inFlight = nil
 			}
 		}
 		r.mu.Unlock()
 	}()
+	return true
 }
 
 func (r *Reclaimer) drainPendingRecoveryResets() {
+	type pendingItem struct {
+		uid         string
+		lastAttempt time.Time
+	}
 	r.mu.Lock()
-	var uids []string
-	for uid, inFlight := range r.pendingRecoveryReset {
+	slots := recoveryResetConcurrency - r.recoveryResetInFlight
+	var items []pendingItem
+	for uid, state := range r.pendingRecoveryReset {
 		if entry, tracked := r.sandboxes[uid]; tracked {
 			if entry.balloonChecked {
 				delete(r.pendingRecoveryReset, uid)
@@ -380,13 +405,27 @@ func (r *Reclaimer) drainPendingRecoveryResets() {
 				continue
 			}
 		}
-		if inFlight == nil {
-			uids = append(uids, uid)
+		if state.inFlight == nil && slots > 0 {
+			items = append(items, pendingItem{uid: uid, lastAttempt: state.lastAttempt})
 		}
 	}
 	r.mu.Unlock()
-	for _, uid := range uids {
-		r.launchAsyncRecoveryReset(uid)
+	if slots <= 0 || len(items) == 0 {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].lastAttempt.Equal(items[j].lastAttempt) {
+			return items[i].lastAttempt.Before(items[j].lastAttempt)
+		}
+		return items[i].uid < items[j].uid
+	})
+	for _, item := range items {
+		if slots <= 0 {
+			break
+		}
+		if r.launchAsyncRecoveryReset(item.uid, true) {
+			slots--
+		}
 	}
 }
 
@@ -476,7 +515,10 @@ func (r *Reclaimer) BeginSnapshot(ctx context.Context, sandboxUID string) (func(
 	entry.idleSince = time.Time{}
 	entry.lastActivity = now
 	resetBackoffLocked(entry)
-	inFlightRecovery := r.pendingRecoveryReset[sandboxUID]
+	var inFlightRecovery chan struct{}
+	if pending := r.pendingRecoveryReset[sandboxUID]; pending != nil {
+		inFlightRecovery = pending.inFlight
+	}
 	r.updateGaugesLocked()
 	r.mu.Unlock()
 
