@@ -87,6 +87,7 @@ const snapshotSpillDirEnv = "FAST_SANDBOX_SNAPSHOT_SPILL_DIR"
 var (
 	_ runtimecontract.Snapshotter                      = (*Driver)(nil)
 	_ runtimecontract.PublishingLocalConsumeCapability = (*Driver)(nil)
+	_ runtimecontract.SnapshotPublishRecoverer         = (*Driver)(nil)
 )
 
 // SupportsRootfsOnlySnapshots advertises the rootfs-only capture branch
@@ -167,14 +168,16 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	}
 	d.mu.RLock()
 	plan := dumpPlan{
-		identity:    input.Identity,
-		stateRoot:   d.config.StateRoot,
-		binaryName:  filepath.Base(d.config.BinaryPath),
-		sandboxID:   input.SandboxID,
-		snapshotID:  input.SnapshotID,
-		jailed:      d.config.JailerPath != "",
-		bootTimeout: d.config.BootTimeoutSeconds,
-		spillRoot:   d.snapshotSpillRoot(),
+		identity:         input.Identity,
+		snapshotIdentity: input.SnapshotIdentity,
+		templateName:     input.TemplateName,
+		stateRoot:        d.config.StateRoot,
+		binaryName:       filepath.Base(d.config.BinaryPath),
+		sandboxID:        input.SandboxID,
+		snapshotID:       input.SnapshotID,
+		jailed:           d.config.JailerPath != "",
+		bootTimeout:      d.config.BootTimeoutSeconds,
+		spillRoot:        d.snapshotSpillRoot(),
 	}
 	d.mu.RUnlock()
 	plan.sandboxDir = filepath.Join(plan.stateRoot, sandboxStateDir, plan.sandboxID)
@@ -556,12 +559,15 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 	stateRoot := d.config.StateRoot
 	podUID := d.podUID
 	d.mu.RUnlock()
+	d.releaseRetainedPin(snapshotID)
 	staging := filepath.Join(stateRoot, snapshotStagingDir, snapshotID)
+	d.unprotectStaging(staging)
 	if err := d.cleanupSnapshotStaging(ctx, staging); err != nil {
 		return fmt.Errorf("remove snapshot staging %s: %w", staging, err)
 	}
 	if podUID != "" {
 		ociStaging := snapshotStagingPath(stateRoot, podUID, snapshotID, true)
+		d.unprotectStaging(ociStaging)
 		if err := d.cleanupSnapshotStaging(ctx, ociStaging); err != nil {
 			return fmt.Errorf("remove OCI snapshot staging %s: %w", ociStaging, err)
 		}
@@ -702,6 +708,8 @@ func stagingFree(stateRoot string) int64 {
 // covers pause→resume (the business-visible interruption).
 type dumpPlan struct {
 	identity             *fastletapi.SandboxIdentity
+	snapshotIdentity     *fastletapi.SnapshotIdentity
+	templateName         string
 	stateRoot            string
 	binaryName           string
 	sandboxID            string

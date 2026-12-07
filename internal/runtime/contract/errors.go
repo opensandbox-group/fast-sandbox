@@ -31,4 +31,11 @@ var (
 	// ErrLocalArtifactUnavailable reports that a LocalOnly create could not
 	// resolve its required manifest or layer blob from the node-local OCI cache.
 	ErrLocalArtifactUnavailable = errors.New("required local artifact is unavailable in the node cache")
+	// ErrPublishingCanceled is the cancellation cause passed when the control
+	// plane explicitly cancels a superseded Publishing checkpoint upload.
+	ErrPublishingCanceled = errors.New("publishing upload canceled by control plane")
+	// ErrFastletShutdown is the cancellation cause passed when the Fastlet
+	// process is shutting down; drivers preserve staging and cache pins on disk
+	// so same-Pod restart recovery can resume publication.
+	ErrFastletShutdown = errors.New("fastlet process is shutting down")
 )

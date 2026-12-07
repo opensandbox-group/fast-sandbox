@@ -1909,7 +1909,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 		},
 	}
 	server.recordPublishingSnapshot(snap)
-	got := server.resolveSnapshotAffinity(t.Context(), "default", manifestRef)
+	got, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
 	require.Equal(t, placement.AffinityRequired, got.Mode)
 	require.Equal(t, "fastlet-a", got.FastletName)
 
@@ -1919,7 +1919,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	failed.Status.LocalConsumable = false
 	require.NoError(t, k8sClient.Create(t.Context(), failed))
 	require.NoError(t, k8sClient.Status().Update(t.Context(), failed))
-	got = server.resolveSnapshotAffinity(t.Context(), "default", manifestRef)
+	got, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
 	require.Equal(t, placement.AffinityNone, got.Mode)
 
 	// Re-record under a fresh digest and verify TTL expiration.
@@ -1930,9 +1930,11 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	snap2.Status.ManifestRef = manifestRef2
 	snap2.Status.ArtifactDigest = digest2
 	server.recordPublishingSnapshot(snap2)
-	require.Equal(t, placement.AffinityRequired, server.resolveSnapshotAffinity(t.Context(), "default", manifestRef2).Mode)
+	got2, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2)
+	require.Equal(t, placement.AffinityRequired, got2.Mode)
 	now = now.Add(31 * time.Second)
-	require.Equal(t, placement.AffinityNone, server.resolveSnapshotAffinity(t.Context(), "default", manifestRef2).Mode)
+	got2, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2)
+	require.Equal(t, placement.AffinityNone, got2.Mode)
 }
 
 func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *testing.T) {

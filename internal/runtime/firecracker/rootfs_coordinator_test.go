@@ -441,6 +441,43 @@ func TestNativeRootfsCapturedManifestAndReadiness(t *testing.T) {
 	require.ErrorIs(t, verifyRestorableImage(root, image), ErrImageNotReady)
 }
 
+func TestWriteRootfsCapturedManifestClearsParentMemorySnapshot(t *testing.T) {
+	staging := t.TempDir()
+	m := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 2, MemoryMiB: 512, RootfsSizeMiB: 1, RootfsDriveID: "rootfs", RootfsDrivePath: "rootfs.img"}, "vmlinux.bin", "", artifacts.CPUTemplateNone)
+	m.Compatibility.FirecrackerVersion = "1.17.0"
+	m.Compatibility.Vendor = "GenuineIntel"
+	m.Compatibility.CPUFamily = 6
+	m.Compatibility.CPUModel = 85
+	m.Compatibility.CPUStepping = 4
+	m.Kernel.Cmdline = "root=/dev/vda rw"
+	m.Kernel.SHA256 = strings.Repeat("b", 64)
+	m.Platform = &artifacts.VMPlatform{
+		Checkpoint: &artifacts.CheckpointOwner{SandboxUID: "sb-1", Namespace: "tenant-a"},
+	}
+	m.MemorySnapshot = &artifacts.VMMemorySnapshot{
+		Type:           artifacts.MemorySnapshotTypeFull,
+		LogicalBytes:   512 << 20,
+		AllocatedBytes: 128 << 20,
+	}
+	raw, err := artifacts.MarshalVMManifest(m)
+	require.NoError(t, err)
+
+	_, err = writeRootfsCapturedManifest(staging, raw, m, fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"})
+	require.NoError(t, err)
+
+	payload, err := os.ReadFile(filepath.Join(staging, snapshotManifestName))
+	require.NoError(t, err)
+	require.NotContains(t, string(payload), `"memorySnapshot"`)
+	got, err := artifacts.DecodeVMManifest(payload)
+	require.NoError(t, err)
+	require.True(t, got.IsRootfsOnly())
+	require.Nil(t, got.MemorySnapshot)
+	require.Nil(t, got.Platform.Checkpoint)
+	require.Equal(t, &artifacts.VMResourceLimits{CPU: "2", Memory: "1Gi"}, got.Platform.ResourceLimits)
+	// Caller's parent manifest platform struct must not be mutated in place.
+	require.NotNil(t, m.Platform.Checkpoint)
+}
+
 func TestPublishNativeRootfsCommitsLocalCache(t *testing.T) {
 	root := t.TempDir()
 	templateName := "native-rootfs-template-v1"

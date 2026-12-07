@@ -579,10 +579,14 @@ func writeRootfsCapturedManifest(staging string, raw []byte, manifest artifacts.
 	var err error
 	if manifest.Platform == nil {
 		manifest.Platform = &artifacts.VMPlatform{}
+	} else {
+		platformCopy := *manifest.Platform
+		manifest.Platform = &platformCopy
 	}
 	manifest.Platform.SnapshotMode = "rootfsOnly"
 	manifest.Platform.Checkpoint = nil
 	manifest.Platform.StateFiles = nil
+	manifest.MemorySnapshot = nil
 	manifest.Files = nil
 	// A native cut owns an entire disk file; OCI cuts own upper metadata instead.
 	hashCache := map[string]string{}
@@ -852,7 +856,16 @@ func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source s
 			device.Close()
 		}
 	}()
-	plan := dumpPlan{stateRoot: d.config.StateRoot, sandboxDir: dir, sandboxID: input.SandboxID, snapshotID: input.SnapshotID, staging: snapshotStagingPath(d.config.StateRoot, d.podUID, input.SnapshotID, true)}
+	plan := dumpPlan{
+		identity:         input.Identity,
+		snapshotIdentity: input.SnapshotIdentity,
+		templateName:     input.TemplateName,
+		stateRoot:        d.config.StateRoot,
+		sandboxDir:       dir,
+		sandboxID:        input.SandboxID,
+		snapshotID:       input.SnapshotID,
+		staging:          snapshotStagingPath(d.config.StateRoot, d.podUID, input.SnapshotID, true),
+	}
 	var upperBytes int64
 	if native {
 		if _, _, err := captureNativeIdentity(device); err != nil {

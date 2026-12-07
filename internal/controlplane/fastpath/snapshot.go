@@ -347,10 +347,27 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 			return &fastpathv2.CreateSandboxSnapshotResponse{Snapshot: snapshotInfo(snapshot)}, nil
 		}
 		if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(snapshot, observed); done {
+			if snapshot.Status.Phase.Terminal() {
+				ackTerminalSnapshotBestEffort(ctx, orchestrator, snapshot, sandbox)
+			}
 			return resp, doneErr
 		}
 	}
 	return s.waitSnapshotConsumable(ctx, orchestrator, snapshot, sandbox, envelope, immediateObserve)
+}
+
+func ackTerminalSnapshotBestEffort(ctx context.Context, orchestrator *orchestration.Orchestrator, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) {
+	if orchestrator == nil || snapshot == nil || sandbox == nil || snapshot.Status.SnapshotID == "" {
+		return
+	}
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if delErr := orchestrator.DeleteSnapshot(ackCtx, snapshot, sandbox); delErr != nil {
+		var failure *fastletapi.FastletError
+		if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+			klog.FromContext(ctx).Error(delErr, "Terminal snapshot task cleanup deferred", "snapshot", snapshot.Name)
+		}
+	}
 }
 
 func (s *Server) consumableOrFailedSnapshotResponse(snapshot *apiv1alpha2.SandboxSnapshot, observed *fastletapi.SnapshotStatus) (*fastpathv2.CreateSandboxSnapshotResponse, bool, error) {
@@ -396,6 +413,9 @@ func (s *Server) waitSnapshotConsumable(
 			}
 		}
 		if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(snapshot, observed); done {
+			if snapshot.Status.Phase.Terminal() {
+				ackTerminalSnapshotBestEffort(ctx, orchestrator, snapshot, sandbox)
+			}
 			return resp, doneErr
 		}
 		// Even when InspectSnapshot keeps returning the same non-terminal phase

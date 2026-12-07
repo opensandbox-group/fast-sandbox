@@ -137,6 +137,9 @@ type SnapshotInput struct {
 	Mode fastletapi.SnapshotMode
 	// Identity binds the asynchronous task to the runtime incarnation verified at admission.
 	Identity *fastletapi.SandboxIdentity
+	// SnapshotIdentity carries the full control-plane snapshot identity
+	// persisted in staging so same-Pod restart recovery can reconstruct the task.
+	SnapshotIdentity *fastletapi.SnapshotIdentity
 	// SandboxID identifies the running Sandbox to snapshot.
 	SandboxID string
 	// SnapshotID is the node-local identity of the snapshot; it scopes the
@@ -291,4 +294,34 @@ type NativeRootfsOnlySnapshotCapability interface {
 // remote upload finishes and supports LocalOnly local-cache creates.
 type PublishingLocalConsumeCapability interface {
 	SupportsPublishingLocalConsume() bool
+}
+
+// RecoveredPublishingTask describes a locally pinned Publishing task
+// reconstructed from durable staging metadata during same-Pod Fastlet startup
+// recovery.
+type RecoveredPublishingTask struct {
+	Identity         fastletapi.SnapshotIdentity
+	SnapshotID       string
+	Kind             fastletapi.SnapshotKind
+	Mode             fastletapi.SnapshotMode
+	TemplateName     string
+	Result           SnapshotResult
+	LocalConsumable  bool
+	AlreadyPublished bool
+	FailedReason     string
+	FailedMessage    string
+}
+
+// SnapshotPublishRecoverer is an optional Snapshotter extension for
+// reconstructing locally pinned Publishing tasks from durable staging files
+// before orphan staging cleanup runs, and for resuming their remote upload.
+type SnapshotPublishRecoverer interface {
+	RecoverPublishingTasks(ctx context.Context) ([]RecoveredPublishingTask, error)
+	ResumePublishingTask(ctx context.Context, snapshotID string) (*SnapshotResult, error)
+}
+
+// SnapshotPinObserver is an optional Snapshotter extension reporting whether a
+// terminal snapshot still holds post-publish local cache pins on disk.
+type SnapshotPinObserver interface {
+	HasRetainedPublishingPin(snapshotID string) bool
 }

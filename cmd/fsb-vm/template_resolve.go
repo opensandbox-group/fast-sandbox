@@ -35,18 +35,18 @@ func (localOnlyMetadataRepository) Fetch(_ context.Context, desc oci.Descriptor)
 // layer-manifest resolution. Fastlet never needs its own registry/cache client.
 // Existing explicit-pair CLI inputs continue to work without an envelope.
 func resolveTemplate(ctx context.Context, template *templateFile, config dockerConfig) error {
-	return manifestCachePolicy(nil).resolveTemplateWithOptions(ctx, template, config, false)
+	return manifestCachePolicy(nil).resolveTemplateWithOptions(ctx, template, config, false, "")
 }
 
-func resolveTemplateLocalOnly(ctx context.Context, template *templateFile, config dockerConfig) error {
-	return manifestCachePolicy(nil).resolveTemplateWithOptions(ctx, template, config, true)
+func resolveTemplateLocalOnlyInNamespace(ctx context.Context, template *templateFile, config dockerConfig, namespace string) error {
+	return manifestCachePolicy(nil).resolveTemplateWithOptions(ctx, template, config, true, namespace)
 }
 
 func (cache manifestCachePolicy) resolveTemplate(ctx context.Context, template *templateFile, config dockerConfig) error {
-	return cache.resolveTemplateWithOptions(ctx, template, config, false)
+	return cache.resolveTemplateWithOptions(ctx, template, config, false, "")
 }
 
-func (cache manifestCachePolicy) resolveTemplateWithOptions(ctx context.Context, template *templateFile, config dockerConfig, localOnly bool) error {
+func (cache manifestCachePolicy) resolveTemplateWithOptions(ctx context.Context, template *templateFile, config dockerConfig, localOnly bool, namespace string) error {
 	reference := template.Template.Reference
 	named := reference == ""
 	if named {
@@ -67,8 +67,15 @@ func (cache manifestCachePolicy) resolveTemplateWithOptions(ctx context.Context,
 		return fmt.Errorf("%w: template reference %q is not an immutable digest", errLocalArtifactUnavailable, reference)
 	}
 	payload, pair := cache.readCachedTemplatePair(cachePath, ref)
+	if pair == nil && localOnly && namespace != "" {
+		if pinnedPayload, ok := readPinnedPublication(namespace, ref, ".template", "", ocitemplate.MaxMetadataBytes); ok {
+			if pinnedPair, pairErr := templatePair(pinnedPayload, ref); pairErr == nil && pinnedPair.Metadata == nil {
+				payload, pair = pinnedPayload, pinnedPair
+			}
+		}
+	}
 	if pair == nil {
-		payload, pair, err = cache.resolveTemplateFromRepository(ctx, ref, cachePath, config, named, localOnly)
+		payload, pair, err = cache.resolveTemplateFromRepository(ctx, ref, cachePath, config, named, localOnly, namespace)
 		if err != nil {
 			return err
 		}
@@ -95,7 +102,7 @@ func (cache manifestCachePolicy) readCachedTemplatePair(cachePath string, ref re
 	return cachedPayload, cachedPair
 }
 
-func (cache manifestCachePolicy) resolveTemplateFromRepository(ctx context.Context, ref registry.Reference, cachePath string, config dockerConfig, named, localOnly bool) ([]byte, *ocitemplate.Pair, error) {
+func (cache manifestCachePolicy) resolveTemplateFromRepository(ctx context.Context, ref registry.Reference, cachePath string, config dockerConfig, named, localOnly bool, namespace string) ([]byte, *ocitemplate.Pair, error) {
 	var upstream ocitemplate.MetadataRepository
 	if localOnly {
 		upstream = localOnlyMetadataRepository{}
@@ -106,7 +113,7 @@ func (cache manifestCachePolicy) resolveTemplateFromRepository(ctx context.Conte
 		}
 		upstream = repository
 	}
-	cached := &templateRepository{MetadataRepository: upstream, ref: ref, config: config, cache: cache}
+	cached := &templateRepository{MetadataRepository: upstream, ref: ref, config: config, cache: cache, localOnly: localOnly, namespace: namespace}
 	resolve := ocitemplate.ResolveFrom
 	if named {
 		resolve = ocitemplate.ResolveNamed
@@ -189,9 +196,11 @@ func templatePair(payload []byte, ref registry.Reference) (*ocitemplate.Pair, er
 // resolveImage. Cold envelope reads therefore also warm the snapfiles manifest.
 type templateRepository struct {
 	ocitemplate.MetadataRepository
-	ref    registry.Reference
-	config dockerConfig
-	cache  manifestCachePolicy
+	ref       registry.Reference
+	config    dockerConfig
+	cache     manifestCachePolicy
+	localOnly bool
+	namespace string
 }
 
 func (r *templateRepository) cached(reference string, maxBytes int64) ([]byte, string, error) {
@@ -201,7 +210,10 @@ func (r *templateRepository) cached(reference string, maxBytes int64) ([]byte, s
 	if err != nil {
 		return nil, "", err
 	}
-	raw, _ := r.cache.read(path, reference, maxBytes)
+	raw, ok := r.cache.read(path, reference, maxBytes)
+	if !ok && r.localOnly && r.namespace != "" {
+		raw, _ = readPinnedPublication(r.namespace, ref, "", reference, maxBytes)
+	}
 	return raw, path, nil
 }
 

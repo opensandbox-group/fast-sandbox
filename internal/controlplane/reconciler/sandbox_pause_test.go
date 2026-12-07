@@ -2,21 +2,32 @@ package reconciler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"oras.land/oras-go/v2/registry/remote/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 )
 
 func TestPauseEntersRuntimePublishingOnLocalConsumableAndKeepsUploadTask(t *testing.T) {
@@ -777,4 +788,366 @@ func TestLifecycleTerminationCancelsPublishingCheckpointUpload(t *testing.T) {
 		require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
 		fastlet.mu.Unlock()
 	})
+}
+
+func TestPublishingCheckpointRemoteOCIProbePromotesBeforeDeclaringLost(t *testing.T) {
+	seedPublishing := func(t *testing.T, state apiv1alpha2.SandboxState, runtimeState apiv1alpha2.RuntimeState) (*SandboxReconciler, *controllerRegistry, *controllerFastlet, *apiv1alpha2.Sandbox) {
+		t.Helper()
+		reconciler, registry, fastlet, sandbox := newControllerHarness(t)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = state
+		require.NoError(t, reconciler.Update(context.Background(), current))
+		now := metav1.Now()
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Status = apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State: runtimeState, Generation: 1, PauseAttempt: 1,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:       "ckpt-probe",
+					ManifestRef:        "oci://registry.example/ckpt@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					ArtifactDigest:     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					SizeBytes:          2048,
+					PausedAt:           &now,
+					FastletName:        "fastlet-a",
+					FastletPodUID:      "pod-a",
+					PublishState:       apiv1alpha2.CheckpointPublishStatePublishing,
+					RuntimeInstanceID:  "runtime-a",
+					InstanceGeneration: 1,
+					AssignmentAttempt:  1,
+				},
+			},
+			DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlaneUnavailable, RouteGeneration: 2},
+		}
+		require.NoError(t, reconciler.Status().Update(context.Background(), current))
+		return reconciler, registry, fastlet, current
+	}
+
+	t.Run("pause-pod-lost-promotes-when-remote-exists", func(t *testing.T) {
+		reconciler, registry, _, sandbox := seedPublishing(t, apiv1alpha2.SandboxStatePaused, apiv1alpha2.RuntimePublishing)
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+
+		probeCalls := 0
+		reconciler.ProbeRemoteCheckpoint = func(_ context.Context, _ *apiv1alpha2.Sandbox, _ *apiv1alpha2.CheckpointStatus) (bool, error) {
+			probeCalls++
+			return true, nil
+		}
+
+		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Equal(t, 1, probeCalls)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimePaused, current.Status.Runtime.State)
+		require.Equal(t, apiv1alpha2.CheckpointPublishStatePublished, current.Status.Runtime.Checkpoint.PublishState)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionTrue, "CheckpointPublished"))
+	})
+
+	t.Run("pause-pod-lost-transient-remote-probe-error-requeues", func(t *testing.T) {
+		reconciler, registry, _, sandbox := seedPublishing(t, apiv1alpha2.SandboxStatePaused, apiv1alpha2.RuntimePublishing)
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+
+		reconciler.ProbeRemoteCheckpoint = func(_ context.Context, _ *apiv1alpha2.Sandbox, _ *apiv1alpha2.CheckpointStatus) (bool, error) {
+			return false, errors.New("registry 503 temporary outage")
+		}
+
+		res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Equal(t, PauseRetryInterval, res.RequeueAfter)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimePublishing, current.Status.Runtime.State)
+	})
+
+	t.Run("resume-pod-lost-promotes-and-resumes-on-other-fastlet", func(t *testing.T) {
+		reconciler, registry, _, sandbox := seedPublishing(t, apiv1alpha2.SandboxStateRunning, apiv1alpha2.RuntimePublishing)
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+		other := placement.FastletInfo{
+			ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
+			RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
+			ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1", InfraReady: true,
+		}
+		registry.candidates = []placement.FastletInfo{other}
+		registry.fastlets = map[placement.FastletID]placement.FastletInfo{other.ID: other}
+		require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
+		}))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+
+		reconciler.ProbeRemoteCheckpoint = func(_ context.Context, _ *apiv1alpha2.Sandbox, _ *apiv1alpha2.CheckpointStatus) (bool, error) {
+			return true, nil
+		}
+
+		res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.True(t, res.Requeue)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.CheckpointPublishStatePublished, current.Status.Runtime.Checkpoint.PublishState)
+
+		reconcileTwice(t, reconciler, sandbox.Name)
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+		require.Equal(t, "fastlet-b", current.Status.Placement.FastletName)
+	})
+}
+
+func TestDrainResponseEmptyAndPublishingCheckpointsByPod(t *testing.T) {
+	emptyResp := &fastletapi.SetDrainingResponse{
+		Draining:     true,
+		RuntimeReady: true,
+		Admission:    &fastletapi.AdmissionStatus{Capacity: 4, Used: 0},
+	}
+	require.True(t, drainResponseEmpty(emptyResp, false))
+
+	busyResp := *emptyResp
+	busyResp.ActivePublishingTasks = 1
+	require.False(t, drainResponseEmpty(&busyResp, false), "active publishing tasks/pins must block Pod deletion during drain")
+
+	counts := publishingCheckpointsByPod([]apiv1alpha2.Sandbox{
+		{
+			Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
+			Status: apiv1alpha2.SandboxStatus{Runtime: apiv1alpha2.RuntimeStatus{
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					FastletName:   "fastlet-a",
+					FastletPodUID: "pod-a",
+					PublishState:  apiv1alpha2.CheckpointPublishStatePublishing,
+				},
+			}},
+		},
+		{
+			Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
+			Status: apiv1alpha2.SandboxStatus{Runtime: apiv1alpha2.RuntimeStatus{
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					FastletName:   "fastlet-b",
+					FastletPodUID: "pod-b",
+					PublishState:  apiv1alpha2.CheckpointPublishStatePublished,
+				},
+			}},
+		},
+	}, "pool-a")
+	require.Equal(t, 1, counts["fastlet-a/pod-a"])
+	require.Zero(t, counts["fastlet-b/pod-b"])
+}
+
+func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
+	vmManifest := []byte(`{
+		"schemaVersion":1,"runtime":"firecracker",
+		"machine":{"vcpuCount":1,"memoryMiB":256,"rootfsSizeMiB":1024,"rootfsDrivePath":"rootfs.img"},
+		"kernel":{"version":"6.1.177","cmdline":"root=/dev/vda rw"},
+		"compatibility":{"cpuArch":"x86_64","firecrackerVersion":"1.17.0"},
+		"platform":{"snapshotMode":"rootfsOnly"}
+	}`)
+	configBytes, err := ocitemplate.EncodeRootfsConfig([]byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`), vmManifest, nil)
+	require.NoError(t, err)
+	configDigest := digest.FromBytes(configBytes)
+	layerDigest := digest.FromBytes([]byte("layer"))
+	manifestBytes, err := json.Marshal(oci.Manifest{
+		MediaType: oci.MediaTypeImageManifest,
+		Config: oci.Descriptor{
+			MediaType: oci.MediaTypeImageConfig,
+			Digest:    configDigest,
+			Size:      int64(len(configBytes)),
+		},
+		Layers: []oci.Descriptor{{
+			MediaType: oci.MediaTypeImageLayer,
+			Digest:    layerDigest,
+			Size:      5,
+		}},
+		Annotations: map[string]string{
+			ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion,
+		},
+	})
+	require.NoError(t, err)
+	manifestDigest := digest.FromBytes(manifestBytes)
+
+	statusCode := http.StatusOK
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch statusCode {
+		case http.StatusOK:
+			if strings.Contains(r.URL.Path, "/blobs/") {
+				w.Header().Set("Content-Type", oci.MediaTypeImageConfig)
+				w.Header().Set("Docker-Content-Digest", configDigest.String())
+				w.Header().Set("Content-Length", strconv.Itoa(len(configBytes)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(configBytes)
+				}
+				return
+			}
+			w.Header().Set("Content-Type", oci.MediaTypeImageManifest)
+			w.Header().Set("Docker-Content-Digest", manifestDigest.String())
+			w.Header().Set("Content-Length", strconv.Itoa(len(manifestBytes)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(manifestBytes)
+			}
+		case http.StatusNotFound:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}`))
+		case http.StatusUnauthorized:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"errors":[{"code":"UNAUTHORIZED","message":"secret-token-should-not-leak"}]}`))
+		default:
+			w.WriteHeader(statusCode)
+		}
+	}))
+	defer server.Close()
+	previousClient := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = previousClient }()
+
+	parsedURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	host := parsedURL.Host
+	manifestRef := ocitemplate.Prefix + host + "/checkpoints/sbx@" + manifestDigest.String()
+
+	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{Host: host, PlainHTTP: true}})
+	require.NoError(t, err)
+	payload, err := compiled.Marshal()
+	require.NoError(t, err)
+
+	seed := func(t *testing.T, withSecret bool) (*SandboxReconciler, *apiv1alpha2.Sandbox) {
+		t.Helper()
+		reconciler, registry, _, sandbox := newControllerHarness(t)
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+		if withSecret {
+			require.NoError(t, reconciler.Create(context.Background(), &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: registrySecretName("pool-a"), Namespace: "default"},
+				Data:       map[string][]byte{registryconfig.SecretKey: payload},
+			}))
+		}
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = apiv1alpha2.SandboxStatePaused
+		require.NoError(t, reconciler.Update(context.Background(), current))
+		now := metav1.Now()
+		current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePublishing,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-real-probe",
+				ManifestRef:    manifestRef,
+				ArtifactDigest: manifestDigest.Encoded(),
+				SizeBytes:      1024,
+				PausedAt:       &now,
+				FastletName:    "fastlet-a",
+				FastletPodUID:  "pod-a",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+			},
+		}
+		require.NoError(t, reconciler.Status().Update(context.Background(), current))
+		return reconciler, current
+	}
+
+	t.Run("200-durable-promotes-to-published", func(t *testing.T) {
+		statusCode = http.StatusOK
+		reconciler, sandbox := seed(t, true)
+		_, recErr := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, recErr)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimePaused, current.Status.Runtime.State)
+		require.Equal(t, apiv1alpha2.CheckpointPublishStatePublished, current.Status.Runtime.Checkpoint.PublishState)
+	})
+
+	t.Run("404-not-found-marks-lost", func(t *testing.T) {
+		statusCode = http.StatusNotFound
+		reconciler, sandbox := seed(t, true)
+		_, recErr := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, recErr)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "CheckpointPublishLost"))
+	})
+
+	for _, tc := range []struct {
+		name       string
+		code       int
+		withSecret bool
+		wantReason string
+	}{
+		{name: "401-unauthorized-requeues-and-redacts", code: http.StatusUnauthorized, withSecret: true, wantReason: "registry HTTP 401"},
+		{name: "503-transient-requeues", code: http.StatusServiceUnavailable, withSecret: true, wantReason: "registry HTTP 503"},
+		{name: "secret-not-found-requeues-not-lost", code: http.StatusOK, withSecret: false, wantReason: "registry secret not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusCode = tc.code
+			reconciler, sandbox := seed(t, tc.withSecret)
+			published, probeErr := reconciler.probeRemoteOCICheckpoint(context.Background(), sandbox, sandbox.Status.Runtime.Checkpoint)
+			require.False(t, published)
+			require.Error(t, probeErr)
+			redacted := redactRemoteProbeError(probeErr)
+			require.Equal(t, tc.wantReason, redacted)
+			require.NotContains(t, redacted, "secret-token-should-not-leak")
+
+			res, recErr := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+			require.NoError(t, recErr)
+			require.Equal(t, PauseRetryInterval, res.RequeueAfter)
+			current := getControllerSandbox(t, reconciler, sandbox.Name)
+			require.Equal(t, apiv1alpha2.RuntimePublishing, current.Status.Runtime.State)
+		})
+	}
+}
+
+func TestCheckPublishingAffinityPodLossOnEnsureRejection(t *testing.T) {
+	for _, remoteDurable := range []bool{true, false} {
+		name := "remote-lost"
+		if remoteDurable {
+			name = "remote-durable"
+		}
+		t.Run(name, func(t *testing.T) {
+			reconciler, registry, _, sandbox := newControllerHarness(t)
+			delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+			var pod corev1.Pod
+			require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+			require.NoError(t, reconciler.Delete(context.Background(), &pod))
+
+			current := getControllerSandbox(t, reconciler, sandbox.Name)
+			current.Finalizers = []string{FinalizerName}
+			current.Spec.State = apiv1alpha2.SandboxStateRunning
+			require.NoError(t, reconciler.Update(context.Background(), current))
+			now := metav1.Now()
+			current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+				State: apiv1alpha2.RuntimeResuming,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:   "ckpt-ensure-loss",
+					ManifestRef:    ocitemplate.Prefix + "r.example/ns/ckpt@sha256:" + strings.Repeat("d", 64),
+					ArtifactDigest: strings.Repeat("d", 64),
+					PausedAt:       &now,
+					FastletName:    "fastlet-a",
+					FastletPodUID:  "pod-a",
+					PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+				},
+			}
+			require.NoError(t, reconciler.Status().Update(context.Background(), current))
+
+			reconciler.ProbeRemoteCheckpoint = func(_ context.Context, _ *apiv1alpha2.Sandbox, _ *apiv1alpha2.CheckpointStatus) (bool, error) {
+				return remoteDurable, nil
+			}
+			res, handled, err := reconciler.checkPublishingAffinityPodLoss(context.Background(), reconciler.Orchestrator, current, &placement.AffinityRejectionError{
+				Reason:      placement.AffinityFastletGone,
+				FastletName: "fastlet-a",
+			})
+			require.NoError(t, err)
+			require.True(t, handled)
+			updated := getControllerSandbox(t, reconciler, sandbox.Name)
+			if remoteDurable {
+				require.True(t, res.Requeue)
+				require.Equal(t, apiv1alpha2.CheckpointPublishStatePublished, updated.Status.Runtime.Checkpoint.PublishState)
+			} else {
+				require.Equal(t, apiv1alpha2.RuntimeFailed, updated.Status.Runtime.State)
+				require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "CheckpointPublishLost"))
+			}
+		})
+	}
 }

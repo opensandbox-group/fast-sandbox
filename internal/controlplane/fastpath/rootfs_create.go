@@ -59,7 +59,7 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 		}
 		limits := prior.Spec.Resources.Limits
 		req.Resources = &pb.SandboxResourceRequirements{Limits: &pb.ComputeResourceProfile{Cpu: limits.CPU.String(), Memory: limits.Memory.String()}}
-		return s.createSandbox(ctx, req, pinned, intentHash, prior.UID, placement.FastletAffinity{})
+		return s.createSandbox(ctx, req, pinned, intentHash, prior.UID, placement.FastletAffinity{}, "")
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
@@ -91,7 +91,7 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 	limits.Limits.Cpu = resources.Limits.CPU.String()
 	limits.Limits.Memory = resources.Limits.Memory.String()
 	req.Resources = limits
-	return s.createSandbox(ctx, req, sum, intentHash, "", affinity)
+	return s.createSandbox(ctx, req, sum, intentHash, "", affinity, in.GetSnapshotName())
 }
 
 // Preserve omission in the intent hash. CanonicalizeBytes serializes the

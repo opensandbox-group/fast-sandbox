@@ -956,6 +956,7 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 	}
 
 	active := activeAssignmentsByPod(demand.sandboxes, pool.Name)
+	publishingCheckpoints := publishingCheckpointsByPod(demand.sandboxes, pool.Name)
 	count := len(available) - int(plan.desiredPods)
 	scaleDown := count > 0 && !plan.waitingForUpgrade && len(plan.cancel) == 0
 	if scaleDown {
@@ -1020,7 +1021,7 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 			}
 			empty = empty && awaitingAdmission[identity] == 0
 		}
-		if active[identity] != 0 {
+		if active[identity] != 0 || publishingCheckpoints[identity] != 0 {
 			empty = false
 		}
 		timedOut := !drainStartedAt(pod).IsZero() && now.Sub(drainStartedAt(pod)) >= timeout
@@ -1141,6 +1142,7 @@ func legacyDrainResponse(response *fastletapi.SetDrainingResponse) bool {
 
 func drainResponseEmpty(response *fastletapi.SetDrainingResponse, requireResources bool) bool {
 	return response != nil && response.Draining && response.RuntimeReady && !response.Recovering &&
+		response.ActivePublishingTasks == 0 &&
 		admissionSnapshotEmpty(response.Admission, requireResources)
 }
 
@@ -1193,6 +1195,22 @@ func activeAssignmentsByPod(sandboxes []apiv1alpha2.Sandbox, poolName string) ma
 		}
 		placement := sandbox.Status.Placement
 		result[placement.FastletName+"/"+string(placement.FastletPodUID)]++
+	}
+	return result
+}
+
+func publishingCheckpointsByPod(sandboxes []apiv1alpha2.Sandbox, poolName string) map[string]int {
+	result := make(map[string]int)
+	for index := range sandboxes {
+		sandbox := &sandboxes[index]
+		if sandbox.Spec.PoolRef != poolName || sandbox.DeletionTimestamp != nil {
+			continue
+		}
+		cp := sandbox.Status.Runtime.Checkpoint
+		if !isPublishingCheckpoint(cp) || cp.FastletName == "" || cp.FastletPodUID == "" {
+			continue
+		}
+		result[cp.FastletName+"/"+string(cp.FastletPodUID)]++
 	}
 	return result
 }

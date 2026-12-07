@@ -894,3 +894,154 @@ func TestSnapshotReconcilePublishingProjectsLocalConsumableAndMetadata(t *testin
 	require.Equal(t, digest, succeeded.Status.ArtifactDigest)
 	require.NotNil(t, succeeded.Status.ResourceLimits)
 }
+
+func TestSnapshotReconcilePublishingConvergesWhenSourceSandboxFailsOrIsDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mutateSource func(t *testing.T, harness *snapshotHarness)
+	}{
+		{
+			name: "source-sandbox-failed-after-same-pod-restart",
+			mutateSource: func(t *testing.T, harness *snapshotHarness) {
+				var current apiv1alpha2.Sandbox
+				require.NoError(t, harness.k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-a"}, &current))
+				current.Status.Runtime.State = apiv1alpha2.RuntimeFailed
+				current.Status.Runtime.Message = "runtime exited unexpectedly"
+				require.NoError(t, harness.k8sClient.Status().Update(context.Background(), &current))
+			},
+		},
+		{
+			name: "source-sandbox-deleted-while-publishing",
+			mutateSource: func(t *testing.T, harness *snapshotHarness) {
+				require.NoError(t, harness.k8sClient.Delete(context.Background(), snapshotTargetSandbox(t)))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			digest := strings.Repeat("c", 64)
+			manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+			snapshot := &apiv1alpha2.SandboxSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "snap-detached", Namespace: "default", UID: "snapshot-uid-detached",
+					Annotations: map[string]string{
+						assignment.AnnotationRequestID: "req-detached",
+					},
+				},
+				Spec: apiv1alpha2.SandboxSnapshotSpec{
+					SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+					Mode:       apiv1alpha2.SandboxSnapshotModeFull,
+				},
+			}
+			harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+			harness.fastlet.mu.Lock()
+			harness.fastlet.snapshotCreateStatus = &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-id-detached",
+				Mode:            fastletapi.SnapshotModeFull,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     manifestRef,
+				ArtifactDigest:  digest,
+				SizeBytes:       4096,
+			}
+			harness.fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-id-detached",
+				Mode:            fastletapi.SnapshotModeFull,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     manifestRef,
+				ArtifactDigest:  digest,
+				SizeBytes:       4096,
+			}
+			harness.fastlet.mu.Unlock()
+
+			// Finalizer + trigger into detached Publishing with status.triggered pinned.
+			_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-detached"))
+			require.NoError(t, err)
+			_, err = harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-detached"))
+			require.NoError(t, err)
+
+			publishing := getSnapshot(t, harness, "snap-detached")
+			require.Equal(t, apiv1alpha2.SandboxSnapshotPhasePublishing, publishing.Status.Phase)
+			require.NotNil(t, publishing.Status.Triggered)
+
+			// Source Sandbox becomes Failed (same-Pod crash) or is deleted while upload is still in flight.
+			tc.mutateSource(t, harness)
+
+			// While Fastlet is still recovering (ErrorRuntimeUnavailable), stay in Publishing and retry.
+			harness.fastlet.mu.Lock()
+			harness.fastlet.snapshotInspectErr = &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "recovering", Retryable: true}
+			harness.fastlet.mu.Unlock()
+			res, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-detached"))
+			require.NoError(t, err)
+			require.Equal(t, SnapshotRetryInterval, res.RequeueAfter)
+			stillPub := getSnapshot(t, harness, "snap-detached")
+			require.Equal(t, apiv1alpha2.SandboxSnapshotPhasePublishing, stillPub.Status.Phase)
+
+			// Once Fastlet recovers and finishes upload, SandboxSnapshot converges to Succeeded and acknowledges DeleteSnapshot.
+			harness.fastlet.mu.Lock()
+			harness.fastlet.snapshotInspectErr = nil
+			harness.fastlet.snapshotInspectStatus.Phase = fastletapi.SnapshotPhaseSucceeded
+			harness.fastlet.mu.Unlock()
+			res, err = harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-detached"))
+			require.NoError(t, err)
+			require.Zero(t, res.RequeueAfter)
+
+			succeeded := getSnapshot(t, harness, "snap-detached")
+			require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, succeeded.Status.Phase)
+			require.Equal(t, manifestRef, succeeded.Status.ManifestRef)
+			require.Equal(t, digest, succeeded.Status.ArtifactDigest)
+
+			harness.fastlet.mu.Lock()
+			require.Equal(t, 1, harness.fastlet.snapshotDeleteCall, "must acknowledge terminal snapshot on Fastlet to release local pins")
+			harness.fastlet.mu.Unlock()
+		})
+	}
+}
+
+func TestSnapshotReconcileRetriesTransientTerminalAck(t *testing.T) {
+	digest := strings.Repeat("e", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	snapshot := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "snap-ack-retry", Namespace: "default", UID: "snapshot-uid-ack-retry",
+			Annotations: map[string]string{assignment.AnnotationRequestID: "req-ack-retry"},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			SandboxRef: apiv1alpha2.SandboxRef{Name: "sandbox-a", Namespace: "default", UID: "sandbox-uid-a"},
+			Mode:       apiv1alpha2.SandboxSnapshotModeFull,
+		},
+	}
+	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotCreateStatus = &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-id-ack",
+		Mode:            fastletapi.SnapshotModeFull,
+		Phase:           fastletapi.SnapshotPhaseSucceeded,
+		LocalConsumable: true,
+		ManifestRef:     manifestRef,
+		ArtifactDigest:  digest,
+		SizeBytes:       2048,
+	}
+	harness.fastlet.snapshotDeleteErr = &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "recovering", Retryable: true}
+	harness.fastlet.mu.Unlock()
+
+	// Finalizer + trigger observes Succeeded; DeleteSnapshot ack fails transiently and requeues.
+	_, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-ack-retry"))
+	require.NoError(t, err)
+	res, err := harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-ack-retry"))
+	require.NoError(t, err)
+	require.Equal(t, SnapshotRetryInterval, res.RequeueAfter)
+	require.Equal(t, apiv1alpha2.SandboxSnapshotPhaseSucceeded, getSnapshot(t, harness, "snap-ack-retry").Status.Phase)
+
+	// Next reconcile retries DeleteSnapshot even though CR is already terminal, then stops requeuing.
+	harness.fastlet.mu.Lock()
+	harness.fastlet.snapshotDeleteErr = nil
+	harness.fastlet.mu.Unlock()
+	res, err = harness.reconciler.Reconcile(context.Background(), snapshotRequestFor("snap-ack-retry"))
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+
+	harness.fastlet.mu.Lock()
+	require.Equal(t, 2, harness.fastlet.snapshotDeleteCall)
+	harness.fastlet.mu.Unlock()
+}

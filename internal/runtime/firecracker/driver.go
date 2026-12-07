@@ -147,16 +147,22 @@ type Driver struct {
 	// Initialize, enabling strict reflink policy for frozen upper captures by
 	// default on qualified nodes. Guarded by mu.
 	reflinkQualified bool
-	// publishingMu guards concurrent OCI pre-publish pin accounting.
-	publishingMu          sync.Mutex
-	publishingTasks       int
-	publishingPinnedBytes int64
-	maxPublishingTasks    int
-	maxPublishingPinBytes int64
-	// ociPushRetryInitial and ociPushRetryMax tune checkpoint upload retries
-	// while locally pinned; zero values select the package defaults.
-	ociPushRetryInitial time.Duration
-	ociPushRetryMax     time.Duration
+	// publishingMu guards concurrent OCI pre-publish pin accounting and recovery state.
+	publishingMu              sync.Mutex
+	publishingTasks           int
+	publishingPinnedBytes     int64
+	maxPublishingTasks        int
+	maxPublishingPinBytes     int64
+	retainedPins              map[string]retainedPublishingPin
+	postPublishPinTTL         time.Duration
+	protectedStaging          map[string]struct{}
+	deferStagingOrphanCleanup bool
+	recoveredPublishes        map[string]*recoveredOCIPublish
+	// ociPushRetryInitial, ociPushRetryMax, and ociPublishMaxDuration tune
+	// checkpoint upload retries while locally pinned; zero values select defaults.
+	ociPushRetryInitial   time.Duration
+	ociPushRetryMax       time.Duration
+	ociPublishMaxDuration time.Duration
 }
 
 // defaultImageGCInterval bounds the image cache by usage without coupling GC
@@ -1386,6 +1392,13 @@ func (d *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 // snapshots/<podUID>/ subtree is swept so a replacement Pod never disturbs
 // another Pod's staging (which Janitor owns).
 func (d *Driver) reclaimOrphanedSnapshotStaging(ctx context.Context, stateRoot, podUID string) {
+	d.publishingMu.Lock()
+	deferred := d.deferStagingOrphanCleanup
+	d.publishingMu.Unlock()
+	if deferred {
+		klog.InfoS("skipping orphaned snapshot staging cleanup: publishing task recovery failed")
+		return
+	}
 	stagingRoot := filepath.Join(stateRoot, snapshotStagingDir)
 	if podUID != "" {
 		stagingRoot = filepath.Join(stagingRoot, podUID)
@@ -1402,6 +1415,9 @@ func (d *Driver) reclaimOrphanedSnapshotStaging(ctx context.Context, stateRoot, 
 			continue
 		}
 		staging := filepath.Join(stagingRoot, entry.Name())
+		if d.isStagingProtected(staging) {
+			continue
+		}
 		if cleanupErr := d.cleanupSnapshotStaging(ctx, staging); cleanupErr != nil {
 			klog.ErrorS(cleanupErr, "reclaim orphaned snapshot staging failed", "staging", staging)
 		}

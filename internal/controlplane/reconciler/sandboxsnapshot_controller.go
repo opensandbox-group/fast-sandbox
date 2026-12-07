@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -55,6 +56,10 @@ const (
 	// exceeds the Fastlet worker's own dump/publish timeout, so a live task
 	// always terminates itself before the Controller gives up on it.
 	SnapshotActiveDeadline = 45 * time.Minute
+	// maxTerminalAckRetries caps controller-side retries of terminal
+	// DeleteSnapshot cleanup acknowledgments before falling back to Fastlet's
+	// post-publish safety TTL.
+	maxTerminalAckRetries = 5
 )
 
 // SandboxSnapshotReconciler converges one SandboxSnapshot: it resolves the
@@ -70,6 +75,9 @@ type SandboxSnapshotReconciler struct {
 	// MaxConcurrentReconciles parallelizes independent snapshots; the
 	// workqueue still guarantees a single in-flight reconcile per key.
 	MaxConcurrentReconciles int
+
+	pendingAckMu sync.Mutex
+	pendingAck   map[types.NamespacedName]int
 }
 
 func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
@@ -87,6 +95,7 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 		return ctrl.Result{}, errors.New("Sandbox orchestrator is not configured")
 	}
 	if snapshot.DeletionTimestamp != nil {
+		r.clearPendingAck(request.NamespacedName)
 		return r.reconcileDeletion(ctx, &snapshot)
 	}
 	if !controllerutil.ContainsFinalizer(&snapshot, SandboxSnapshotFinalizerName) {
@@ -97,6 +106,10 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 		return ctrl.Result{Requeue: true}, nil
 	}
 	if snapshot.Status.Phase.Terminal() {
+		if r.hasPendingAck(request.NamespacedName) {
+			ctx = enrichDetachedSnapshotIdentity(ctx, &snapshot)
+			return r.ackTerminalSnapshot(ctx, &snapshot, nil), nil
+		}
 		return ctrl.Result{}, nil
 	}
 	now := time.Now()
@@ -104,8 +117,23 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 		now = r.Now()
 	}
 	if exceeded, elapsed := snapshotDeadlineExceeded(&snapshot, now); exceeded {
-		return ctrl.Result{}, r.markSnapshotFailed(ctx, &snapshot, "SnapshotDeadlineExceeded",
-			fmt.Sprintf("snapshot did not reach a terminal phase within %s; reentrancy fence released, retry with a new request", elapsed.Round(time.Second)))
+		if err := r.markSnapshotFailed(ctx, &snapshot, "SnapshotDeadlineExceeded",
+			fmt.Sprintf("snapshot did not reach a terminal phase within %s; reentrancy fence released, retry with a new request", elapsed.Round(time.Second))); err != nil {
+			return ctrl.Result{}, err
+		}
+		if snapshot.Status.Triggered != nil && snapshot.Status.Triggered.FastletName != "" {
+			ctx = enrichDetachedSnapshotIdentity(ctx, &snapshot)
+			return r.ackTerminalSnapshot(ctx, &snapshot, nil), nil
+		}
+		return ctrl.Result{}, nil
+	}
+	// Once capture finishes and the task is Publishing on a pinned producing
+	// Fastlet, the background upload is detached from the source VM. Keep
+	// observing via status.triggered even if the source Sandbox later becomes
+	// Failed (e.g. same-Pod Fastlet crash recovery) or is deleted.
+	if isDetachedPublishingSnapshot(&snapshot) {
+		ctx = enrichDetachedSnapshotIdentity(ctx, &snapshot)
+		return r.reconcileObserve(ctx, &snapshot, nil)
 	}
 
 	sandbox, result, err := r.resolveTarget(ctx, &snapshot)
@@ -131,6 +159,34 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 		return r.reconcileTrigger(ctx, &snapshot, sandbox)
 	}
 	return r.reconcileObserve(ctx, &snapshot, sandbox)
+}
+
+func isDetachedPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot) bool {
+	return snapshot != nil &&
+		snapshot.Status.Phase == apiv1alpha2.SandboxSnapshotPhasePublishing &&
+		snapshot.Status.SnapshotID != "" &&
+		snapshot.Status.Triggered != nil &&
+		snapshot.Status.Triggered.FastletName != "" &&
+		snapshot.Status.Triggered.FastletPodUID != ""
+}
+
+func enrichDetachedSnapshotIdentity(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) context.Context {
+	if snapshot == nil {
+		return ctx
+	}
+	ns := snapshot.Spec.SandboxRef.Namespace
+	if ns == "" {
+		ns = snapshot.Namespace
+	}
+	uid := string(snapshot.Status.SandboxUID)
+	if uid == "" {
+		uid = string(snapshot.Spec.SandboxRef.UID)
+	}
+	return observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   ns,
+		SandboxName: snapshot.Spec.SandboxRef.Name,
+		SandboxUID:  uid,
+	})
 }
 
 // enrichSnapshotIdentity re-keys the logger to the snapshot's target Sandbox
@@ -211,7 +267,7 @@ func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapsh
 		return ctrl.Result{}, err
 	}
 	if fastletapi.SnapshotPhaseTerminal(observed.Phase) {
-		return ctrl.Result{}, nil
+		return r.ackTerminalSnapshot(ctx, snapshot, sandbox), nil
 	}
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil
 }
@@ -235,9 +291,68 @@ func (r *SandboxSnapshotReconciler) reconcileObserve(ctx context.Context, snapsh
 		return ctrl.Result{}, err
 	}
 	if fastletapi.SnapshotPhaseTerminal(observed.Phase) {
-		return ctrl.Result{}, nil
+		return r.ackTerminalSnapshot(ctx, snapshot, sandbox), nil
 	}
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil
+}
+
+func (r *SandboxSnapshotReconciler) hasPendingAck(key types.NamespacedName) bool {
+	r.pendingAckMu.Lock()
+	defer r.pendingAckMu.Unlock()
+	return r.pendingAck[key] > 0
+}
+
+func (r *SandboxSnapshotReconciler) clearPendingAck(key types.NamespacedName) {
+	r.pendingAckMu.Lock()
+	delete(r.pendingAck, key)
+	r.pendingAckMu.Unlock()
+}
+
+// ackTerminalSnapshot notifies Fastlet to release pre-publish local cache pins
+// and staging directories after a snapshot reaches a terminal phase, retrying
+// transient failures with bounded backoff before deferring to Fastlet's TTL.
+func (r *SandboxSnapshotReconciler) ackTerminalSnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) ctrl.Result {
+	key := client.ObjectKeyFromObject(snapshot)
+	delErr := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox)
+	if delErr == nil || orchestration.IsNotFound(delErr) {
+		r.clearPendingAck(key)
+		return ctrl.Result{}
+	}
+	if isRetryableTerminalAckError(delErr) {
+		r.pendingAckMu.Lock()
+		if r.pendingAck == nil {
+			r.pendingAck = make(map[types.NamespacedName]int)
+		}
+		r.pendingAck[key]++
+		attempts := r.pendingAck[key]
+		if attempts > maxTerminalAckRetries {
+			delete(r.pendingAck, key)
+		}
+		r.pendingAckMu.Unlock()
+		if attempts <= maxTerminalAckRetries {
+			klog.FromContext(ctx).Info("Terminal snapshot acknowledgment failed transiently; requeuing",
+				"snapshot", snapshot.Name, "attempt", attempts, "err", delErr.Error())
+			return ctrl.Result{RequeueAfter: SnapshotRetryInterval}
+		}
+	} else {
+		r.clearPendingAck(key)
+	}
+	klog.FromContext(ctx).Error(delErr, "Terminal snapshot task cleanup deferred", "snapshot", snapshot.Name)
+	return ctrl.Result{}
+}
+
+func isRetryableTerminalAckError(err error) bool {
+	if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
+		return true
+	}
+	var failure *fastletapi.FastletError
+	if errors.As(err, &failure) {
+		switch failure.Code {
+		case fastletapi.ErrorRuntimeUnavailable, fastletapi.ErrorUnknownOutcome, fastletapi.ErrorInProgress:
+			return true
+		}
+	}
+	return false
 }
 
 // handleSnapshotCallError maps trigger/observe failures onto the one-shot
@@ -256,10 +371,10 @@ func (r *SandboxSnapshotReconciler) handleSnapshotCallError(ctx context.Context,
 		case fastletapi.ErrorSnapshotInProgress, fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorNotFound,
 			fastletapi.ErrorConflict, fastletapi.ErrorStaleAssignment, fastletapi.ErrorStaleGeneration, fastletapi.ErrorGenerationFenced:
 			return ctrl.Result{}, r.markSnapshotFailed(ctx, snapshot, string(failure.Code), failure.Message)
-		case fastletapi.ErrorDraining, fastletapi.ErrorInProgress:
-			// Draining and in-progress states are transient (rollout,
-			// restart): keep the intent Pending instead of terminating a
-			// one-shot snapshot over an ambient condition.
+		case fastletapi.ErrorDraining, fastletapi.ErrorInProgress, fastletapi.ErrorRuntimeUnavailable:
+			// Draining, in-progress, and startup-recovery states are transient
+			// (rollout, same-Pod restart): keep the intent non-terminal instead
+			// of terminating a one-shot snapshot over an ambient condition.
 			if statusErr := r.markSnapshotPending(ctx, snapshot, string(failure.Code), failure.Message); statusErr != nil {
 				return ctrl.Result{}, statusErr
 			}
@@ -270,9 +385,13 @@ func (r *SandboxSnapshotReconciler) handleSnapshotCallError(ctx context.Context,
 }
 
 func (r *SandboxSnapshotReconciler) projectObservation(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SnapshotStatus) error {
-	envelope, err := assignment.EffectiveAssignment(sandbox)
-	if err != nil {
-		return err
+	var envelope *assignment.AssignmentEnvelope
+	if sandbox != nil {
+		var err error
+		envelope, err = assignment.EffectiveAssignment(sandbox)
+		if err != nil {
+			return err
+		}
 	}
 	return r.patchStatus(ctx, snapshot, func(status *apiv1alpha2.SandboxSnapshotStatus) {
 		if envelope != nil {
@@ -288,7 +407,9 @@ func (r *SandboxSnapshotReconciler) projectObservation(ctx context.Context, snap
 				}
 			}
 		}
-		status.SandboxUID = sandbox.UID
+		if sandbox != nil && sandbox.UID != "" {
+			status.SandboxUID = sandbox.UID
+		}
 		orchestration.ProjectSnapshotStatus(status, snapshot.Spec.Mode, observed)
 	})
 }
@@ -310,9 +431,19 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 	}
 	// Node-local leftovers remain best-effort; remote artifact deletion above
 	// is mandatory even when the source Sandbox or Fastlet no longer exists.
-	sandbox, result, resolveErr := r.resolveTarget(ctx, snapshot)
-	if resolveErr == nil && result == nil && sandbox != nil {
-		ctx = enrichSnapshotIdentity(ctx, sandbox)
+	hasPinnedTrigger := snapshot.Status.Triggered != nil && snapshot.Status.Triggered.FastletName != ""
+	var sandbox *apiv1alpha2.Sandbox
+	var result *ctrl.Result
+	var resolveErr error
+	if !hasPinnedTrigger {
+		sandbox, result, resolveErr = r.resolveTarget(ctx, snapshot)
+	}
+	if hasPinnedTrigger || (resolveErr == nil && result == nil && sandbox != nil) {
+		if sandbox != nil {
+			ctx = enrichSnapshotIdentity(ctx, sandbox)
+		} else {
+			ctx = enrichDetachedSnapshotIdentity(ctx, snapshot)
+		}
 		deleteErr := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox)
 		if deleteErr != nil && !orchestration.IsNotFound(deleteErr) {
 			var failure *fastletapi.FastletError
@@ -390,11 +521,16 @@ func (r *SandboxSnapshotReconciler) waitSnapshotTerminal(ctx context.Context, sn
 	if exceeded, _ := snapshotDeadlineExceeded(snapshot, now); exceeded {
 		return true, nil
 	}
-	sandbox, result, err := r.resolveTarget(ctx, snapshot)
-	if err != nil || result != nil {
-		// The target (or its placement) is gone; the node task cannot be
-		// observed or cleaned up any further.
-		return true, err
+	var sandbox *apiv1alpha2.Sandbox
+	if !isDetachedPublishingSnapshot(snapshot) {
+		var result *ctrl.Result
+		var err error
+		sandbox, result, err = r.resolveTarget(ctx, snapshot)
+		if err != nil || result != nil {
+			// The target (or its placement) is gone; the node task cannot be
+			// observed or cleaned up any further.
+			return true, err
+		}
 	}
 	observed, observeErr := r.Orchestrator.ObserveSnapshot(ctx, snapshot, sandbox)
 	if observeErr != nil {

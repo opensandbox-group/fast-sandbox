@@ -569,7 +569,18 @@ func TestPublishPreparedOCISnapshotPrePublishPinAndOnPublishing(t *testing.T) {
 			require.Len(t, events, 2, "must run pack then pre-publish pin, without redundant post-push cache")
 			require.Equal(t, "pack", events[0])
 			require.Equal(t, "cache-checkpoint:pin:"+filepath.Join(staging, ".cache-pins"), events[1])
-			require.NoDirExists(t, staging, "staging and pins must be cleaned after push completes")
+			// Pin handoff: .cache-pins and pin budget remain intact until control-plane ack calls DeleteSnapshot.
+			require.DirExists(t, filepath.Join(staging, ".cache-pins"), "pins must survive until control-plane ack")
+			require.FileExists(t, filepath.Join(staging, publishTaskFileName))
+			require.NoDirExists(t, filepath.Join(staging, "artifacts"), "bulky staging artifacts must be pruned after push")
+
+			d.publishingMu.Lock()
+			require.Equal(t, 1, d.publishingTasks)
+			require.Positive(t, d.publishingPinnedBytes)
+			d.publishingMu.Unlock()
+
+			require.NoError(t, d.DeleteSnapshot(t.Context(), "snap-1"))
+			require.NoDirExists(t, staging, "staging and pins must be cleaned after DeleteSnapshot ack")
 
 			d.publishingMu.Lock()
 			require.Zero(t, d.publishingTasks)
@@ -738,6 +749,8 @@ func TestPublishPreparedOCISnapshotCheckpointRetriesAndKeepsStagingPinned(t *tes
 		require.Equal(t, observed.ArtifactDigest, result.ArtifactDigest)
 		require.GreaterOrEqual(t, manifestPutAttempts.Load(), int32(3))
 		require.EqualValues(t, 2, stagingSeenOnFailure.Load(), "staging and pins must stay intact across transient failures")
+		require.DirExists(t, filepath.Join(staging, ".cache-pins"), "pins stay alive until control-plane DeleteSnapshot ack")
+		require.NoError(t, d.DeleteSnapshot(t.Context(), "ckpt-retry"))
 		require.NoDirExists(t, staging)
 
 		d.publishingMu.Lock()
@@ -937,4 +950,270 @@ func TestRecoverRuntimeResourcesReclaimsOrphanedSnapshotStaging(t *testing.T) {
 
 	events := readEventLines(t, eventsFile)
 	require.Contains(t, events, "cleanup-pack:"+activePackStaging)
+}
+
+func TestRecoverAndResumePublishingTaskAcrossSamePodRestart(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "true")
+
+	blockPush := make(chan struct{})
+	pushBlocked := make(chan struct{}, 1)
+	regHandler := registrytest.New()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") {
+			select {
+			case pushBlocked <- struct{}{}:
+			default:
+			}
+			select {
+			case <-blockPush:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		regHandler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	installOCIRegistryConfig(t, registryconfig.Credential{Host: host, PlainHTTP: true})
+
+	stateRoot := t.TempDir()
+	staging := snapshotStagingPath(stateRoot, "pod-a", "ckpt-restart", true)
+	require.NoError(t, os.MkdirAll(staging, 0o700))
+	stagePackedFullCheckpoint(t, staging, "ckpt-restart", nil, "")
+
+	// Also plant a pre-Publishing orphan staging (without .publish-task.json) to confirm it is still reclaimed.
+	orphanStaging := snapshotStagingPath(stateRoot, "pod-a", "orphan-pre-pub", true)
+	require.NoError(t, os.MkdirAll(orphanStaging, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(orphanStaging, "partial"), []byte("tmp"), 0o600))
+
+	eventsFile := filepath.Join(t.TempDir(), "events.log")
+	installFakePublishCLI(t, fakePublishCLIConfig{eventsFile: eventsFile, stateRoot: stateRoot})
+
+	d1 := &Driver{}
+	d1.config.StateRoot = stateRoot
+	d1.podUID = "pod-a"
+
+	pubCtx, cancelPub := context.WithCancelCause(t.Context())
+	var publishedInfo runtimecontract.SnapshotPublishingInfo
+	onPubReady := make(chan struct{})
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := d1.publishPreparedOCISnapshot(pubCtx, dumpPlan{
+			staging:    staging,
+			snapshotID: "ckpt-restart",
+			snapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: "uid-ckpt-restart",
+				Namespace:   "tenant-a",
+				Name:        "ckpt-restart",
+				Sandbox:     fastletapi.SandboxIdentity{SandboxUID: "sb-1", Namespace: "tenant-a", Name: "sb-1", FastletPodUID: "pod-a"},
+			},
+		}, 4096, fastletapi.SnapshotKindCheckpoint, ociPublication{
+			source:      "oci://" + host + "/ns/base:v1",
+			destination: host + "/ns/base:ckpt-restart",
+		}, func(info runtimecontract.SnapshotPublishingInfo) {
+			publishedInfo = info
+			close(onPubReady)
+		})
+		doneCh <- err
+	}()
+
+	<-onPubReady
+	require.True(t, publishedInfo.LocalConsumable)
+	<-pushBlocked
+
+	// Simulate graceful shutdown / drain timeout while upload is still blocked.
+	cancelPub(runtimecontract.ErrFastletShutdown)
+	require.Error(t, <-doneCh)
+
+	// Staging, .cache-pins, and .publish-task.json must all survive shutdown.
+	require.DirExists(t, filepath.Join(staging, ".cache-pins"))
+	require.FileExists(t, filepath.Join(staging, publishTaskFileName))
+
+	// Construct a fresh Driver in the same Pod (same podUID + stateRoot), unblock registry, and recover.
+	close(blockPush)
+	d2 := &Driver{}
+	d2.config.StateRoot = stateRoot
+	d2.podUID = "pod-a"
+
+	tasks, err := d2.RecoverPublishingTasks(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, "uid-ckpt-restart", tasks[0].Identity.SnapshotUID)
+	require.Equal(t, "ckpt-restart", tasks[0].SnapshotID)
+	require.True(t, tasks[0].LocalConsumable)
+	require.False(t, tasks[0].AlreadyPublished)
+	require.Empty(t, tasks[0].FailedMessage)
+
+	// Orphan cleanup runs after RecoverPublishingTasks: live staging is protected while pre-Publishing orphan is reclaimed.
+	require.NoError(t, d2.RecoverRuntimeResources(t.Context(), nil, nil))
+	require.DirExists(t, staging)
+	require.NoDirExists(t, orphanStaging)
+
+	// Resume upload and verify byte-identical digest + pin handoff until DeleteSnapshot.
+	resumed, err := d2.ResumePublishingTask(t.Context(), "ckpt-restart")
+	require.NoError(t, err)
+	require.Equal(t, publishedInfo.ManifestRef, resumed.ManifestRef)
+	require.Equal(t, publishedInfo.ArtifactDigest, resumed.ArtifactDigest)
+	require.DirExists(t, filepath.Join(staging, ".cache-pins"))
+
+	require.NoError(t, d2.DeleteSnapshot(t.Context(), "ckpt-restart"))
+	require.NoDirExists(t, staging)
+	d2.publishingMu.Lock()
+	require.Zero(t, d2.publishingTasks)
+	require.Zero(t, d2.publishingPinnedBytes)
+	d2.publishingMu.Unlock()
+}
+
+func (d *Driver) attachOCI(ctx context.Context, id, image string, localOnly bool) (rootfs, vmstate, memory string, resultErr error) {
+	return d.attachOCIInNamespace(ctx, id, image, localOnly, "")
+}
+
+func TestRecoverPublishingTaskInvalidatesCorruptedLocalArtifacts(t *testing.T) {
+	stateRoot := t.TempDir()
+	staging := snapshotStagingPath(stateRoot, "pod-a", "ckpt-corrupt", true)
+	require.NoError(t, os.MkdirAll(filepath.Join(staging, ".cache-pins"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ".cache-pins", "marker"), []byte("1"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), []byte(`{}`), 0o600))
+	artifactsDir := filepath.Join(staging, "artifacts", "snapshot_ckpt-corrupt")
+	require.NoError(t, os.MkdirAll(filepath.Join(artifactsDir, "manifest"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "manifest", "index.json"), []byte(`{}`), 0o600))
+
+	missingBlob := "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+	require.NoError(t, writePublishTaskAtomic(staging, persistedPublishTask{
+		Identity: fastletapi.SnapshotIdentity{
+			SnapshotUID: "uid-corrupt",
+			Namespace:   "tenant-a",
+			Name:        "ckpt-corrupt",
+		},
+		SnapshotID:     "ckpt-corrupt",
+		Kind:           fastletapi.SnapshotKindCheckpoint,
+		Mode:           fastletapi.SnapshotModeFull,
+		ProducerPodUID: "pod-a",
+		Destination:    "registry.example/ns/base:ckpt-corrupt",
+		ArtifactDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Published: &ocitemplate.PublishedCheckpoint{
+			Reference:          "oci://registry.example/ns/base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			RequiredLocalBlobs: []string{missingBlob},
+		},
+	}))
+
+	d := &Driver{}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	tasks, err := d.RecoverPublishingTasks(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.False(t, tasks[0].LocalConsumable)
+	require.Equal(t, "PublishingArtifactCorrupted", tasks[0].FailedReason)
+	require.Contains(t, tasks[0].FailedMessage, missingBlob)
+	require.NoDirExists(t, staging, "corrupted staging must be reclaimed after invalidation")
+}
+
+func TestExpireRetainedPinUsesCleanupSnapshotStagingAndReleasesBudget(t *testing.T) {
+	stateRoot := t.TempDir()
+	eventsFile := filepath.Join(t.TempDir(), "events.log")
+	installFakePublishCLI(t, fakePublishCLIConfig{eventsFile: eventsFile, stateRoot: stateRoot})
+
+	d := &Driver{postPublishPinTTL: 25 * time.Millisecond}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	staging := snapshotStagingPath(stateRoot, "pod-a", "snap-expire", true)
+	require.NoError(t, os.MkdirAll(filepath.Join(staging, ".cache-pins"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ".pack-resources-active"), []byte("1"), 0o600))
+
+	release, ok := d.reservePublishingPinBudget(4096)
+	require.True(t, ok)
+	d.retainPublishingPin("snap-expire", staging, release)
+	require.True(t, d.HasRetainedPublishingPin("snap-expire"))
+
+	require.Eventually(t, func() bool {
+		if d.HasRetainedPublishingPin("snap-expire") {
+			return false
+		}
+		if _, statErr := os.Stat(staging); !os.IsNotExist(statErr) {
+			return false
+		}
+		d.publishingMu.Lock()
+		released := d.publishingTasks == 0 && d.publishingPinnedBytes == 0
+		d.publishingMu.Unlock()
+		return released
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Contains(t, readEventLines(t, eventsFile), "cleanup-pack:"+staging,
+		"expireRetainedPin must invoke cleanupSnapshotStaging to release active pack resources")
+}
+
+func TestPushPreparedOCIWithRetryRespectsDetachedCeiling(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "true")
+
+	var attempts atomic.Int32
+	regHandler := registrytest.New()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") {
+			attempts.Add(1)
+			http.Error(w, "registry outage", http.StatusBadRequest)
+			return
+		}
+		regHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	installOCIRegistryConfig(t, registryconfig.Credential{Host: host, PlainHTTP: true})
+
+	stateRoot := t.TempDir()
+	staging := filepath.Join(stateRoot, snapshotStagingDir, "pod-a", "ckpt-ceil")
+	require.NoError(t, os.MkdirAll(staging, 0o700))
+	stagePackedFullCheckpoint(t, staging, "ckpt-ceil", nil, "")
+
+	eventsFile := filepath.Join(t.TempDir(), "events.log")
+	installFakePublishCLI(t, fakePublishCLIConfig{eventsFile: eventsFile, stateRoot: stateRoot})
+
+	d := &Driver{
+		ociPushRetryInitial:   5 * time.Millisecond,
+		ociPushRetryMax:       10 * time.Millisecond,
+		ociPublishMaxDuration: 250 * time.Millisecond,
+	}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	_, pushErr := d.publishPreparedOCISnapshot(t.Context(), dumpPlan{
+		staging:    staging,
+		snapshotID: "ckpt-ceil",
+	}, 2048, fastletapi.SnapshotKindCheckpoint, ociPublication{
+		source:      "oci://" + host + "/ns/base:v1",
+		destination: host + "/ns/base:ckpt-ceil",
+	}, nil)
+	require.Error(t, pushErr)
+	require.Contains(t, pushErr.Error(), "ceiling")
+	require.GreaterOrEqual(t, attempts.Load(), int32(2), "should retry transient failures before hitting detached ceiling")
+}
+
+func TestRecoverPublishingTasksErrorDefersOrphanStagingCleanup(t *testing.T) {
+	stateRoot := t.TempDir()
+	// Make stagingRoot a regular file so os.ReadDir fails cleanly regardless of UID/root.
+	stagingRoot := filepath.Join(stateRoot, snapshotStagingDir, "pod-a")
+	require.NoError(t, os.MkdirAll(filepath.Dir(stagingRoot), 0o700))
+	require.NoError(t, os.WriteFile(stagingRoot, []byte("not-a-dir"), 0o600))
+
+	d := &Driver{}
+	d.config.StateRoot = stateRoot
+	d.podUID = "pod-a"
+
+	_, err := d.RecoverPublishingTasks(t.Context())
+	require.Error(t, err)
+
+	// Swap in a real directory with an orphan staging entry and verify
+	// reclaimOrphanedSnapshotStaging defers cleanup while deferStagingOrphanCleanup is set.
+	require.NoError(t, os.Remove(stagingRoot))
+	preserved := filepath.Join(stagingRoot, "uninspected-staging")
+	require.NoError(t, os.MkdirAll(preserved, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(preserved, "keep"), []byte("1"), 0o600))
+
+	d.reclaimOrphanedSnapshotStaging(t.Context(), stateRoot, "pod-a")
+	require.FileExists(t, filepath.Join(preserved, "keep"),
+		"orphan staging cleanup must be deferred after a failed RecoverPublishingTasks")
 }
