@@ -79,6 +79,10 @@ enum RuntimeState {
   RUNTIME_STATE_PAUSED = 10;
   // RESUMING: a runtime is materializing from the recorded checkpoint.
   RUNTIME_STATE_RESUMING = 11;
+  // PUBLISHING: local checkpoint capture and pinning completed, the source
+  // runtime and Fastlet capacity are released, and background upload is still
+  // running on the producing Fastlet. Resumable via hard affinity to it.
+  RUNTIME_STATE_PUBLISHING = 12;
 }
 
 // SandboxState is the desired runtime lifecycle (spec.state): what the
@@ -146,12 +150,20 @@ message SandboxInfo {
   bool ready = 7;
   SandboxState state = 8;
   // checkpoint is the resume source of a paused Sandbox. It is set only in
-  // runtime states PAUSING, PAUSED, and RESUMING.
+  // runtime states PAUSING, PUBLISHING, PAUSED, and RESUMING.
   CheckpointInfo checkpoint = 9;
   SandboxResourceRequirements resources = 10;
 }
 
-// CheckpointInfo is the published checkpoint of a paused Sandbox.
+// CheckpointPublishState distinguishes a checkpoint still uploading locally on
+// the producing Fastlet from a remote-durable checkpoint.
+enum CheckpointPublishState {
+  CHECKPOINT_PUBLISH_STATE_UNSPECIFIED = 0;
+  CHECKPOINT_PUBLISH_STATE_PUBLISHING = 1;
+  CHECKPOINT_PUBLISH_STATE_PUBLISHED = 2;
+}
+
+// CheckpointInfo is the recorded checkpoint of a paused Sandbox.
 message CheckpointInfo {
   string checkpoint_id = 1;
   string manifest_ref = 2;
@@ -159,6 +171,7 @@ message CheckpointInfo {
   int64 size_bytes = 4;
   int64 paused_unix_seconds = 5;
   string fastlet_name = 6;
+  CheckpointPublishState publish_state = 7;
 }
 
 message ActionBinding {
@@ -473,7 +486,8 @@ message SandboxSnapshotInfo {
   // from the target Sandbox's assignment at trigger time).
   string fastlet_name = 7;
   // manifest_ref is the published s3:// manifest.json or immutable oci://
-  // snapfiles reference (terminal success only).
+  // snapfiles reference (set on terminal success, and during PUBLISHING when
+  // local_consumable is true).
   string manifest_ref = 8;
   // artifact_digest is the sha256 of the manifest document.
   string artifact_digest = 9;
@@ -488,6 +502,9 @@ message SandboxSnapshotInfo {
   // Fastlet confirmed, not the raw request) so clients can tell Full and
   // RootfsOnly snapshots apart.
   SnapshotMode mode = 14;
+  // local_consumable reports whether the producing Fastlet holds a pinned
+  // local copy of the snapshot artifacts during PUBLISHING.
+  bool local_consumable = 15;
 }
 
 message CreateSandboxSnapshotResponse {

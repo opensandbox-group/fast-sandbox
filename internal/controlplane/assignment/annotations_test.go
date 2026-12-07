@@ -31,3 +31,41 @@ func TestResolvedResourceAnnotationsOmitLegacyResources(t *testing.T) {
 	ProjectResolvedResourceAnnotations(sandbox, "", nil)
 	require.Nil(t, sandbox.Annotations)
 }
+
+func TestPlacementAffinityAnnotationRoundTripAndValidation(t *testing.T) {
+	sandbox := &apiv1alpha2.Sandbox{}
+	parsed, err := PlacementAffinityFromAnnotation(sandbox)
+	require.NoError(t, err)
+	require.Nil(t, parsed)
+
+	want := PlacementAffinity{
+		Mode:          PlacementAffinityModeRequired,
+		FastletName:   "fastlet-1",
+		FastletPodUID: "pod-uid-1",
+	}
+	require.NoError(t, SetPlacementAffinityAnnotation(sandbox, want))
+	require.JSONEq(t, `{"mode":"Required","fastletName":"fastlet-1","fastletPodUid":"pod-uid-1"}`, sandbox.Annotations[AnnotationPlacementAffinity])
+
+	got, err := PlacementAffinityFromAnnotation(sandbox)
+	require.NoError(t, err)
+	require.Equal(t, &want, got)
+
+	_, err = PlacementAffinityFromAnnotation(nil)
+	require.Error(t, err)
+	require.Error(t, SetPlacementAffinityAnnotation(nil, want))
+
+	for _, invalid := range []PlacementAffinity{
+		{Mode: "", FastletName: "fastlet-1", FastletPodUID: "pod-uid-1"},
+		{Mode: "Preferred", FastletName: "fastlet-1", FastletPodUID: "pod-uid-1"},
+		{Mode: PlacementAffinityModeRequired, FastletName: "", FastletPodUID: "pod-uid-1"},
+		{Mode: PlacementAffinityModeRequired, FastletName: "fastlet-1", FastletPodUID: ""},
+	} {
+		_, err := EncodePlacementAffinity(invalid)
+		require.Error(t, err)
+	}
+
+	_, err = ParsePlacementAffinity("{not-json")
+	require.Error(t, err)
+	_, err = ParsePlacementAffinity(`{"mode":"Required","fastletName":"fastlet-1"}`)
+	require.Error(t, err)
+}
