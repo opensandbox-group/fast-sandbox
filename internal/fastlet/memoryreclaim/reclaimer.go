@@ -15,16 +15,19 @@ import (
 )
 
 const (
-	mibBytes                = 1 << 20
-	wakeDeflateTimeout      = 3 * time.Second
-	snapshotPollStep        = 25 * time.Millisecond
-	balloonCallTimeout      = 2 * time.Second
-	activityRetryMin        = 1 * time.Second
-	activityRetryMax        = 15 * time.Second
-	metricResultSuccess     = "success"
-	metricResultError       = "error"
-	metricResultUnsupported = "unsupported"
-	metricResultTimeout     = "timeout"
+	mibBytes                 = 1 << 20
+	wakeDeflateTimeout       = 3 * time.Second
+	snapshotPollStep         = 25 * time.Millisecond
+	snapshotRetryBackoff     = 50 * time.Millisecond
+	balloonCallTimeout       = 2 * time.Second
+	recoveryResetTimeout     = 5 * time.Second
+	recoveryResetConcurrency = 8
+	activityRetryMin         = 1 * time.Second
+	activityRetryMax         = 15 * time.Second
+	metricResultSuccess      = "success"
+	metricResultError        = "error"
+	metricResultUnsupported  = "unsupported"
+	metricResultTimeout      = "timeout"
 )
 
 // AggregateMemoryReader reads the shared Pod runtime cgroup memory sample
@@ -91,6 +94,8 @@ type sandboxEntry struct {
 	cooldownUntil         time.Time
 	reclaimBackoffUntil   time.Time
 	reclaimBackoffStep    int
+	consecutiveDefers     int
+	cgroupBackoffUntil    time.Time
 	snapshotting          bool
 }
 
@@ -115,16 +120,17 @@ type Reclaimer struct {
 
 	cgroupReclaimUnsupported atomic.Bool
 
-	mu                 sync.Mutex
-	stopped            bool
-	reclaimActive      bool
-	lastAggregateOOM   uint64
-	hasAggregateOOM    bool
-	sandboxes          map[string]*sandboxEntry
-	asyncDeflateCancel context.CancelFunc
-	asyncDeflateCtx    context.Context
-	wakeWG             sync.WaitGroup
-	activityRetryMin   time.Duration
+	mu                   sync.Mutex
+	stopped              bool
+	reclaimActive        bool
+	lastAggregateOOM     uint64
+	hasAggregateOOM      bool
+	sandboxes            map[string]*sandboxEntry
+	pendingRecoveryReset map[string]chan struct{}
+	asyncDeflateCancel   context.CancelFunc
+	asyncDeflateCtx      context.Context
+	wakeWG               sync.WaitGroup
+	activityRetryMin     time.Duration
 }
 
 // New constructs a validated Reclaimer. Callers should only construct and run
@@ -142,15 +148,16 @@ func New(cfg Config, deps Dependencies) (*Reclaimer, error) {
 	}
 	asyncCtx, asyncCancel := context.WithCancel(context.Background())
 	return &Reclaimer{
-		config:             cfg,
-		agg:                deps.AggregateReader,
-		leaves:             deps.LeafCgroup,
-		lister:             deps.Sandboxes,
-		balloon:            deps.Balloon,
-		now:                nowFn,
-		sandboxes:          make(map[string]*sandboxEntry),
-		asyncDeflateCtx:    asyncCtx,
-		asyncDeflateCancel: asyncCancel,
+		config:               cfg,
+		agg:                  deps.AggregateReader,
+		leaves:               deps.LeafCgroup,
+		lister:               deps.Sandboxes,
+		balloon:              deps.Balloon,
+		now:                  nowFn,
+		sandboxes:            make(map[string]*sandboxEntry),
+		pendingRecoveryReset: make(map[string]chan struct{}),
+		asyncDeflateCtx:      asyncCtx,
+		asyncDeflateCancel:   asyncCancel,
 	}, nil
 }
 
@@ -241,7 +248,11 @@ func (r *Reclaimer) MarkActive(sandboxUID, source string) {
 	// baseline plus a full IdleDuration before reclamation can start.
 	entry, ok := r.sandboxes[sandboxUID]
 	if !ok {
+		_, pendingReset := r.pendingRecoveryReset[sandboxUID]
 		r.mu.Unlock()
+		if pendingReset {
+			r.launchAsyncRecoveryReset(sandboxUID)
+		}
 		return
 	}
 	entry.lastActivity = now
@@ -256,45 +267,147 @@ func (r *Reclaimer) MarkActive(sandboxUID, source string) {
 	entry.state = stateActive
 	needsDeflate := entry.inflatedMiB > 0
 	needsPark := r.needsStatsPark(entry.statsInterval)
+	_, pendingReset := r.pendingRecoveryReset[sandboxUID]
+	needsRecoveryReset := !entry.balloonChecked && pendingReset
 	if prevState != stateActive {
 		r.updateGaugesLocked()
 	}
 	r.mu.Unlock()
 
-	if needsDeflate || needsPark {
+	if needsRecoveryReset {
+		r.launchAsyncRecoveryReset(sandboxUID)
+	} else if needsDeflate || needsPark {
 		r.launchAsyncDeflate(entry, source)
 	}
 }
 
 // ReconcileRecovered resets any surviving Firecracker balloons left inflated or
 // actively polling across a Fastlet restart back to 0 MiB and StatsIdleIntervalS
-// without populating r.sandboxes. If aggregate pressure remains above the soft
-// watermark, the normal reclaim loop re-reclaims genuinely idle sandboxes.
+// without populating r.sandboxes. Any sandbox whose reset hits a transient error
+// or overall recovery deadline is queued in pendingRecoveryReset for retry on
+// subsequent MarkActive events or Step ticks.
 func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string) {
 	if r == nil || r.balloon == nil || len(sandboxUIDs) == 0 {
 		return
 	}
+	uids := make([]string, 0, len(sandboxUIDs))
 	for _, uid := range sandboxUIDs {
-		if uid == "" || ctx.Err() != nil {
-			continue
+		if uid != "" {
+			uids = append(uids, uid)
 		}
-		r.resetRecoveredBalloon(ctx, uid)
+	}
+	if len(uids) == 0 {
+		return
+	}
+
+	resetCtx, cancel := context.WithTimeout(ctx, recoveryResetTimeout)
+	defer cancel()
+
+	workers := min(len(uids), recoveryResetConcurrency)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(uids) {
+					return
+				}
+				uid := uids[idx]
+				if resetCtx.Err() != nil || !r.resetRecoveredBalloon(resetCtx, uid) {
+					r.queuePendingRecoveryReset(uid)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (r *Reclaimer) queuePendingRecoveryReset(uid string) {
+	r.mu.Lock()
+	if !r.stopped {
+		if _, exists := r.pendingRecoveryReset[uid]; !exists {
+			r.pendingRecoveryReset[uid] = nil
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *Reclaimer) launchAsyncRecoveryReset(uid string) {
+	if r.balloon == nil || uid == "" {
+		return
+	}
+	r.mu.Lock()
+	inFlight, pending := r.pendingRecoveryReset[uid]
+	entry := r.sandboxes[uid]
+	if r.stopped || !pending || inFlight != nil || (entry != nil && (entry.snapshotting || entry.balloonChecked)) {
+		r.mu.Unlock()
+		return
+	}
+	doneCh := make(chan struct{})
+	r.pendingRecoveryReset[uid] = doneCh
+	r.wakeWG.Add(1)
+	r.mu.Unlock()
+
+	go func() {
+		defer r.wakeWG.Done()
+		defer close(doneCh)
+		done := r.resetRecoveredBalloon(r.asyncDeflateCtx, uid)
+		r.mu.Lock()
+		if current, stillPending := r.pendingRecoveryReset[uid]; stillPending && current == doneCh {
+			if done {
+				delete(r.pendingRecoveryReset, uid)
+			} else {
+				r.pendingRecoveryReset[uid] = nil
+			}
+		}
+		r.mu.Unlock()
+	}()
+}
+
+func (r *Reclaimer) drainPendingRecoveryResets() {
+	r.mu.Lock()
+	var uids []string
+	for uid, inFlight := range r.pendingRecoveryReset {
+		if entry, tracked := r.sandboxes[uid]; tracked {
+			if entry.balloonChecked {
+				delete(r.pendingRecoveryReset, uid)
+				continue
+			}
+			if entry.snapshotting {
+				continue
+			}
+		}
+		if inFlight == nil {
+			uids = append(uids, uid)
+		}
+	}
+	r.mu.Unlock()
+	for _, uid := range uids {
+		r.launchAsyncRecoveryReset(uid)
 	}
 }
 
-func (r *Reclaimer) resetRecoveredBalloon(ctx context.Context, uid string) {
+// resetRecoveredBalloon probes a recovered sandbox and resets any non-zero
+// target or active stats polling interval. It returns true when the sandbox is
+// confirmed clean or permanently gone/unsupported, and false on transient error.
+func (r *Reclaimer) resetRecoveredBalloon(ctx context.Context, uid string) bool {
 	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
 	started := time.Now()
 	cfg, err := r.balloon.GetBalloonConfig(callCtx, uid)
 	cancel()
 	if err != nil {
-		if !r.classifyBalloonError("get_config", nil, err, started, true) {
-			klog.V(2).InfoS("failed to probe recovered sandbox balloon", "sandboxUID", uid, "err", err)
+		if r.classifyBalloonError("get_config", nil, err, started, true) {
+			return true
 		}
-		return
+		klog.V(1).InfoS("failed to probe recovered sandbox balloon; will retry", "sandboxUID", uid, "err", err)
+		return false
 	}
 	observeBalloonCall("get_config", metricResultSuccess, started)
 
+	allReset := true
 	if cfg.AmountMiB > 0 {
 		deflateCtx, deflateCancel := context.WithTimeout(ctx, wakeDeflateTimeout)
 		deflateStart := time.Now()
@@ -302,9 +415,10 @@ func (r *Reclaimer) resetRecoveredBalloon(ctx context.Context, uid string) {
 		deflateCancel()
 		if err != nil {
 			if r.classifyBalloonError("deflate", nil, err, deflateStart, true) {
-				return
+				return true
 			}
-			klog.V(2).InfoS("failed to deflate recovered sandbox balloon", "sandboxUID", uid, "amountMiB", cfg.AmountMiB, "err", err)
+			klog.V(1).InfoS("failed to deflate recovered sandbox balloon; will retry", "sandboxUID", uid, "amountMiB", cfg.AmountMiB, "err", err)
+			allReset = false
 		} else {
 			observeBalloonCall("deflate", metricResultSuccess, deflateStart)
 		}
@@ -316,13 +430,16 @@ func (r *Reclaimer) resetRecoveredBalloon(ctx context.Context, uid string) {
 		err := r.balloon.UpdateBalloonStatsInterval(parkCtx, uid, r.config.StatsIdleIntervalS)
 		parkCancel()
 		if err != nil {
-			if !r.classifyBalloonError("stats_interval", nil, err, parkStart, true) {
-				klog.V(2).InfoS("failed to park recovered sandbox balloon stats interval", "sandboxUID", uid, "intervalS", cfg.StatsPollingIntervalS, "err", err)
+			if r.classifyBalloonError("stats_interval", nil, err, parkStart, true) {
+				return true
 			}
+			klog.V(1).InfoS("failed to park recovered sandbox balloon stats interval; will retry", "sandboxUID", uid, "intervalS", cfg.StatsPollingIntervalS, "err", err)
+			allReset = false
 		} else {
 			observeBalloonCall("stats_interval", metricResultSuccess, parkStart)
 		}
 	}
+	return allReset
 }
 
 // ForgetSandbox removes per-sandbox tracking state once a Sandbox is deleted.
@@ -331,6 +448,7 @@ func (r *Reclaimer) ForgetSandbox(sandboxUID string) {
 		return
 	}
 	r.mu.Lock()
+	delete(r.pendingRecoveryReset, sandboxUID)
 	if entry, ok := r.sandboxes[sandboxUID]; ok {
 		delete(r.sandboxes, sandboxUID)
 		if entry.inflatedMiB > 0 || entry.state != stateActive {
@@ -358,6 +476,7 @@ func (r *Reclaimer) BeginSnapshot(ctx context.Context, sandboxUID string) (func(
 	entry.idleSince = time.Time{}
 	entry.lastActivity = now
 	resetBackoffLocked(entry)
+	inFlightRecovery := r.pendingRecoveryReset[sandboxUID]
 	r.updateGaugesLocked()
 	r.mu.Unlock()
 
@@ -378,17 +497,30 @@ func (r *Reclaimer) BeginSnapshot(ctx context.Context, sandboxUID string) (func(
 		})
 	}
 
-	if err := r.deflateForSnapshot(ctx, entry); err != nil {
-		// Log and keep the fence active so snapshot is not aborted on a
-		// best-effort balloon cleanup issue; release is always returned.
-		klog.InfoS("pre-snapshot balloon deflation incomplete", "sandboxUID", sandboxUID, "err", err)
+	// Wait for any in-flight async recovery reset on this UID before probing or
+	// entering the snapshot pause window so no concurrent VMM balloon IPC runs.
+	if inFlightRecovery != nil {
+		select {
+		case <-inFlightRecovery:
+		case <-ctx.Done():
+			return release, ctx.Err()
+		}
 	}
+
+	if err := r.deflateForSnapshot(ctx, entry); err != nil {
+		return release, err
+	}
+	r.mu.Lock()
+	delete(r.pendingRecoveryReset, sandboxUID)
+	r.mu.Unlock()
 	return release, nil
 }
 
 // Step executes one observation and (when above SoftWatermark) bounded reclaim
 // cycle. Exposed for deterministic unit tests.
 func (r *Reclaimer) Step(ctx context.Context) {
+	r.drainPendingRecoveryResets()
+
 	sample, err := r.agg.Read()
 	if err != nil || sample.MemoryLimitBytes == 0 {
 		return
@@ -404,13 +536,16 @@ func (r *Reclaimer) Step(ctx context.Context) {
 		r.reclaimActive = false
 	}
 	active := r.reclaimActive
-	var inflatedEntries, parkEntries []*sandboxEntry
+	var inflatedEntries, retryDeflateEntries, parkEntries []*sandboxEntry
 	if !active {
-		inflatedEntries, parkEntries = r.collectBelowWatermarkWorkLocked()
+		inflatedEntries, retryDeflateEntries, parkEntries = r.collectBelowWatermarkWorkLocked()
 	}
 	r.mu.Unlock()
 
 	if !active {
+		for _, entry := range retryDeflateEntries {
+			r.launchAsyncDeflate(entry, "deflate_retry")
+		}
 		for _, entry := range parkEntries {
 			r.parkStatsInterval(ctx, entry)
 		}
@@ -438,19 +573,25 @@ func (r *Reclaimer) recordAggregateOOMLocked(currentOOM uint64) {
 	r.hasAggregateOOM = true
 }
 
-func (r *Reclaimer) collectBelowWatermarkWorkLocked() (inflated, toPark []*sandboxEntry) {
+func (r *Reclaimer) collectBelowWatermarkWorkLocked() (inflated, retryDeflate, toPark []*sandboxEntry) {
 	for _, entry := range r.sandboxes {
 		if entry.snapshotting {
 			continue
 		}
+		retryingDeflate := false
 		if entry.inflatedMiB > 0 {
-			inflated = append(inflated, entry)
+			if entry.state == stateActive {
+				retryDeflate = append(retryDeflate, entry)
+				retryingDeflate = true
+			} else {
+				inflated = append(inflated, entry)
+			}
 		}
-		if !entry.balloonUnsupported && r.needsStatsPark(entry.statsInterval) {
+		if !retryingDeflate && !entry.balloonUnsupported && r.needsStatsPark(entry.statsInterval) {
 			toPark = append(toPark, entry)
 		}
 	}
-	return inflated, toPark
+	return inflated, retryDeflate, toPark
 }
 
 func (r *Reclaimer) checkInflatedSandboxesWakeUp(ctx context.Context, entries []*sandboxEntry) {

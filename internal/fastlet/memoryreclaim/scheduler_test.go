@@ -111,6 +111,36 @@ func TestReclaimerWakeDeduplicationStopAndErrorRetention(t *testing.T) {
 	wg.Wait()
 }
 
+func TestReclaimerRetriesFailedActivityDeflateWithoutCPURebound(t *testing.T) {
+	h := newTestHarness(t, 850, 1000)
+	h.addSandboxes([]string{"sb-high", "sb-low"}, 2048, 1500, 0)
+	h.inflateOnce()
+
+	h.balloon.updateErr["sb-high"] = context.DeadlineExceeded
+	h.balloon.updateErr["sb-low"] = context.DeadlineExceeded
+	h.rec.MarkActive("sb-high", "fastlet_proxy")
+	h.rec.MarkActive("sb-low", "invoke_handler")
+	h.rec.wakeWG.Wait()
+	require.Equal(t, 512, h.entryView("sb-high").inflatedMiB)
+	require.Equal(t, 512, h.entryView("sb-low").inflatedMiB)
+
+	// Above watermark: Step retries active inflated VM even with zero CPU rebound.
+	delete(h.balloon.updateErr, "sb-high")
+	h.stepAfter(2 * time.Second)
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-high")
+	require.Zero(t, h.entryView("sb-high").inflatedMiB)
+
+	// Below watermark: Step retries remaining active inflated VM without CPU rebound or duplicate sync park.
+	delete(h.balloon.updateErr, "sb-low")
+	h.agg.setUsage(500, 1000)
+	h.stepAfter(2 * time.Second)
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-low")
+	require.Zero(t, h.entryView("sb-low").inflatedMiB)
+	require.Equal(t, []int{2, 65535}, h.balloon.intervalCalls["sb-low"])
+}
+
 func TestReclaimerEarlyTargetExitAndIdleCPUGuards(t *testing.T) {
 	t.Run("early_mid_cycle_exit_parks_stats", func(t *testing.T) {
 		h := newTestHarness(t, 850, 1000)
@@ -304,6 +334,16 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 			totalReclaimWrites += len(h.leaves.reclaimCalls[id])
 		}
 		require.Equal(t, 8, totalReclaimWrites)
+
+		// On the next wait tick, the first 8 hot leaves stay in cgroup backoff (no
+		// repeat writes or inspected burn), allowing sb-09 and sb-10 to be scanned once.
+		h.stepAfter(1 * time.Second)
+		totalReclaimWrites = 0
+		for _, id := range ids {
+			require.Equal(t, 1, len(h.leaves.reclaimCalls[id]))
+			totalReclaimWrites += len(h.leaves.reclaimCalls[id])
+		}
+		require.Equal(t, 10, totalReclaimWrites)
 	})
 
 	t.Run("unconverged_and_transient_error_defer_without_starvation", func(t *testing.T) {
@@ -327,6 +367,31 @@ func TestReclaimerNoStarvationAndExponentialBackoff(t *testing.T) {
 			require.Zero(t, v.backoffStep)
 			require.Equal(t, 2, v.statsInterval)
 		}
+
+		// After the 4th consecutive defer, permanently errored/zero-frame guests
+		// escalate to 30s backoff and park stats polling back to 65535.
+		h.stepAfter(2 * time.Second)
+		for _, id := range []string{"sb-1", "sb-2"} {
+			v := h.entryView(id)
+			require.Equal(t, 1, v.backoffStep)
+			require.Equal(t, 65535, v.statsInterval)
+		}
+	})
+
+	t.Run("moderate_cpu_parks_stats_and_resets_idle_state", func(t *testing.T) {
+		h := newTestHarness(t, 850, 1000)
+		h.addSandbox("sb-mod", 2048, 1500, 0)
+		h.activateStats()
+		require.Equal(t, stateIdle, h.entryView("sb-mod").state)
+		require.Equal(t, 2, h.entryView("sb-mod").statsInterval)
+
+		// 5% CPU (100_000 usec / 2s): between IdleCPUThreshold (2%) and ActiveCPUThreshold (10%).
+		h.addCPU("sb-mod", 100_000)
+		h.stepAfter(2 * time.Second)
+		v := h.entryView("sb-mod")
+		require.Equal(t, stateActive, v.state)
+		require.Equal(t, 65535, v.statsInterval)
+		require.Empty(t, h.balloon.updateCalls["sb-mod"])
 	})
 
 	t.Run("post_exhaustion_wake_clears_backoff_for_s3_s6_and_skips_permanently_unsupported", func(t *testing.T) {

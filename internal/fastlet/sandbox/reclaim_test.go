@@ -90,14 +90,18 @@ func TestSandboxManagerMemoryReclaimHooks(t *testing.T) {
 	hooks.mu.Unlock()
 
 	// CreateSnapshot must acquire BeginSnapshot before pausing and release once OnPublishing fires.
-	_, err = manager.CreateSnapshot(context.Background(), snapshotRequest("snap-1"))
-	require.NoError(t, err)
+	createDone := make(chan error, 1)
+	go func() {
+		_, createErr := manager.CreateSnapshot(context.Background(), snapshotRequest("snap-1"))
+		createDone <- createErr
+	}()
 	require.Eventually(t, func() bool {
 		hooks.mu.Lock()
 		defer hooks.mu.Unlock()
 		return len(hooks.snapBegun) == 1 && hooks.snapBegun[0] == "uid-a" && hooks.snapReleased == 1
 	}, 2*time.Second, 10*time.Millisecond)
 	close(rt.block)
+	require.NoError(t, <-createDone)
 
 	// Removing sandbox notifies ForgetSandbox.
 	manager.mu.Lock()
@@ -121,6 +125,35 @@ func TestSandboxManagerSnapshotReleasesFenceOnError(t *testing.T) {
 		defer hooks.mu.Unlock()
 		return len(hooks.snapBegun) == 1 && hooks.snapReleased == 1
 	}, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		status, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{
+			Identity: snapshotRequest("snap-err").Identity,
+		})
+		return err == nil && status.Snapshot != nil && status.Snapshot.Phase == fastletapi.SnapshotPhaseFailed
+	}, 2*time.Second, 10*time.Millisecond)
+	rt.mu.Lock()
+	require.Zero(t, rt.createCalls, "failed reclaim fence must abort Full snapshot before pausing VM")
+	rt.mu.Unlock()
+
+	// RootfsOnly snapshots do not export VM memory/device state: retain the fence
+	// but proceed despite balloon cleanup warnings.
+	rtRootfs := capableSnapshotRuntime{snapshotRuntime: newSnapshotRuntime()}
+	mgrRootfs := newSnapshotManager(t, rtRootfs)
+	mgrRootfs.sandboxes["uid-a"].Config.Desired.Image = "oci://r.example/ns/template:base"
+	rootfsHooks := &fakeMemoryReclaimHooks{snapErr: errors.New("deflate timeout")}
+	mgrRootfs.SetMemoryReclaimHooks(rootfsHooks)
+	req := snapshotRequest("snap-rootfs-err")
+	req.Snapshot.Mode = fastletapi.SnapshotModeRootfsOnly
+	_, err = mgrRootfs.CreateSnapshot(context.Background(), req)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		rootfsHooks.mu.Lock()
+		defer rootfsHooks.mu.Unlock()
+		return len(rootfsHooks.snapBegun) == 1 && rootfsHooks.snapReleased == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	rtRootfs.mu.Lock()
+	require.Equal(t, 1, rtRootfs.createCalls)
+	rtRootfs.mu.Unlock()
 }
 
 func TestSandboxManagerRecoverReconcilesMemoryReclaim(t *testing.T) {
@@ -138,4 +171,9 @@ func TestSandboxManagerRecoverReconcilesMemoryReclaim(t *testing.T) {
 	manager.SetMemoryReclaimHooks(hooks)
 	require.NoError(t, manager.Recover(context.Background()))
 	require.Equal(t, []string{"uid-live"}, hooks.reconciled)
+
+	manager.mu.Lock()
+	manager.setCommitmentPhaseLocked(manager.sandboxes["uid-live"], sandboxStateRuntimeFailed)
+	manager.mu.Unlock()
+	require.Equal(t, []string{"uid-live"}, hooks.forgotCalls)
 }

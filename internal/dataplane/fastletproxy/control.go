@@ -177,11 +177,11 @@ func (s *ControlServer) watchActivity(writer http.ResponseWriter, request *http.
 		http.Error(writer, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	events, cancel := s.Store.SubscribeActivity()
+	defer cancel()
 	writer.Header().Set("Content-Type", "application/x-ndjson")
 	writer.WriteHeader(http.StatusOK)
 	flusher.Flush()
-	events, cancel := s.Store.SubscribeActivity()
-	defer cancel()
 	encoder := json.NewEncoder(writer)
 	for {
 		select {

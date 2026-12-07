@@ -443,7 +443,16 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 			releaseReclaimFence = release
 		}
 		if fenceErr != nil {
-			klog.InfoS("sandbox snapshot memory reclaim fence reported warning", "sandboxID", sandboxUID, "err", fenceErr)
+			if fastletapi.NormalizeSnapshotMode(task.mode) == fastletapi.SnapshotModeFull {
+				releaseReclaimFence()
+				workerErr = fmt.Errorf("prepare sandbox balloon before snapshot: %w", fenceErr)
+				klog.ErrorS(fenceErr, "Sandbox snapshot aborted because memory reclaim fence failed before VM pause",
+					"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "kind", task.kind)
+				m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, "BalloonDeflateFailed", workerErr.Error())
+				return
+			}
+			klog.InfoS("sandbox RootfsOnly snapshot proceeding despite balloon cleanup warning; reclaim fence remains active",
+				"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "err", fenceErr)
 		}
 	}
 	defer releaseReclaimFence()

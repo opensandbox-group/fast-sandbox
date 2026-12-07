@@ -76,7 +76,7 @@ func (r *Reclaimer) deflateAndParkLocked(ctx context.Context, entry *sandboxEntr
 		}
 	}
 	if !unsupported && r.needsStatsPark(statsInterval) {
-		r.setStatsIntervalLocked(ctx, entry, r.config.StatsIdleIntervalS)
+		_ = r.setStatsIntervalLocked(ctx, entry, r.config.StatsIdleIntervalS)
 	}
 }
 
@@ -90,7 +90,7 @@ func (r *Reclaimer) parkStatsInterval(ctx context.Context, entry *sandboxEntry) 
 	needsPark := !entry.balloonUnsupported && r.needsStatsPark(entry.statsInterval)
 	r.mu.Unlock()
 	if needsPark {
-		r.setStatsIntervalLocked(ctx, entry, r.config.StatsIdleIntervalS)
+		_ = r.setStatsIntervalLocked(ctx, entry, r.config.StatsIdleIntervalS)
 	}
 }
 
@@ -113,12 +113,10 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 	statsInterval := entry.statsInterval
 	r.mu.Unlock()
 
-	// Probe untracked sandboxes (e.g. after Fastlet restart recovery) so an
-	// already-inflated, still-deflating, or actively-polling VM is never
-	// snapshotted dirty.
 	probed := false
 	if !checked && !unsupported {
-		probed = r.probeBalloonCapabilityLocked(ctx, entry)
+		var probeErr error
+		probed, probeErr = r.probeForSnapshotLocked(ctx, entry)
 		r.mu.Lock()
 		checked = entry.balloonChecked
 		unsupported = entry.balloonUnsupported
@@ -126,6 +124,9 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 		deflateUnconfirmed = entry.deflateUnconfirmed
 		statsInterval = entry.statsInterval
 		r.mu.Unlock()
+		if probeErr != nil {
+			return probeErr
+		}
 	}
 
 	if unsupported && inflated == 0 {
@@ -138,7 +139,7 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 
 	var firstErr error
 	if inflated > 0 {
-		terminal, err := r.deflateBalloonLocked(ctx, entry, checked)
+		terminal, err := r.deflateStepForSnapshotLocked(ctx, entry, checked)
 		if terminal {
 			return nil
 		}
@@ -148,14 +149,84 @@ func (r *Reclaimer) deflateForSnapshot(ctx context.Context, entry *sandboxEntry)
 		}
 	}
 	if needsWait {
-		if waitErr := r.waitBalloonDeflatedLocked(ctx, entry); waitErr != nil {
+		if waitErr := r.waitBalloonDeflatedLocked(ctx, entry); waitErr != nil && firstErr == nil {
 			firstErr = waitErr
 		}
 	}
-	if !unsupported && r.needsStatsPark(statsInterval) {
-		r.setStatsIntervalLocked(ctx, entry, r.config.StatsIdleIntervalS)
+	if parkErr := r.parkForSnapshotLocked(ctx, entry); parkErr != nil && firstErr == nil {
+		firstErr = parkErr
 	}
 	return firstErr
+}
+
+// probeForSnapshotLocked probes an untracked sandbox (e.g. post-restart) with
+// one retry on transient error so unknown live balloon state is never treated as 0.
+func (r *Reclaimer) probeForSnapshotLocked(ctx context.Context, entry *sandboxEntry) (bool, error) {
+	var lastErr error
+	for attempt := range 2 {
+		probed, err := r.probeBalloonCapabilityLocked(ctx, entry)
+		r.mu.Lock()
+		unsupported := entry.balloonUnsupported
+		r.mu.Unlock()
+		if probed || unsupported || err == nil {
+			return probed, nil
+		}
+		lastErr = err
+		if attempt == 1 || !sleepWithContext(ctx, snapshotRetryBackoff) {
+			break
+		}
+	}
+	return false, fmt.Errorf("probe balloon config before snapshot: %w", lastErr)
+}
+
+func (r *Reclaimer) deflateStepForSnapshotLocked(ctx context.Context, entry *sandboxEntry, checked bool) (bool, error) {
+	var lastErr error
+	for attempt := range 2 {
+		terminal, err := r.deflateBalloonLocked(ctx, entry, checked)
+		if terminal || err == nil {
+			return terminal, nil
+		}
+		lastErr = err
+		if attempt == 1 || !sleepWithContext(ctx, snapshotRetryBackoff) {
+			break
+		}
+	}
+	return false, lastErr
+}
+
+func (r *Reclaimer) parkForSnapshotLocked(ctx context.Context, entry *sandboxEntry) error {
+	r.mu.Lock()
+	needsPark := !entry.balloonUnsupported && r.needsStatsPark(entry.statsInterval)
+	r.mu.Unlock()
+	if !needsPark {
+		return nil
+	}
+	var lastErr error
+	for attempt := range 2 {
+		err := r.setStatsIntervalLocked(ctx, entry, r.config.StatsIdleIntervalS)
+		r.mu.Lock()
+		unsupported := entry.balloonUnsupported
+		r.mu.Unlock()
+		if err == nil || unsupported {
+			return nil
+		}
+		lastErr = err
+		if attempt == 1 || !sleepWithContext(ctx, snapshotRetryBackoff) {
+			break
+		}
+	}
+	return fmt.Errorf("park balloon stats interval before snapshot: %w", lastErr)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // waitBalloonDeflatedLocked polls GET /balloon/statistics until actual_mib == 0.
@@ -178,7 +249,9 @@ func (r *Reclaimer) waitBalloonDeflatedLocked(ctx context.Context, entry *sandbo
 				return fmt.Errorf("balloon deflate wait timed out after %s (last actual_mib=%d): %w",
 					r.config.SnapshotDeflateTimeout, lastActual, deadlineCtx.Err())
 			}
-			observeBalloonCall("wait_deflate", metricResultError, started)
+			if r.classifyBalloonError("wait_deflate", entry, err, started, true) {
+				return nil
+			}
 			return err
 		}
 		if stats.ActualMiB == 0 {

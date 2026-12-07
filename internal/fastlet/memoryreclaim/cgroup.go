@@ -1,6 +1,7 @@
 package memoryreclaim
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 const cgroupMinProgressBytes = 1 * mibBytes
 
 func (r *Reclaimer) reclaimViaCgroupLocked(
+	ctx context.Context,
 	entry *sandboxEntry,
 	expectedEpoch uint64,
 	beforeStat podcgroup.SandboxMemoryStat,
@@ -20,9 +22,16 @@ func (r *Reclaimer) reclaimViaCgroupLocked(
 	if r.cgroupReclaimUnsupported.Load() {
 		return pathOutcomeExhausted, false
 	}
+	now := r.now()
+	r.mu.Lock()
+	cgroupBackedOff := !entry.cgroupBackoffUntil.IsZero() && now.Before(entry.cgroupBackoffUntil)
+	r.mu.Unlock()
+	if cgroupBackedOff {
+		return pathOutcomeExhausted, false
+	}
 	minWait := time.Duration(r.config.StatsActiveIntervalS) * time.Second
 	if beforeErr != nil {
-		r.deferSandbox(entry, expectedEpoch, minWait)
+		r.deferSandbox(ctx, entry, expectedEpoch, minWait)
 		return pathOutcomeWaitingIPC, false
 	}
 	minBytes := uint64(r.config.MinFileMappedReclaimMiB) * mibBytes
@@ -41,13 +50,13 @@ func (r *Reclaimer) reclaimViaCgroupLocked(
 			}
 			return pathOutcomeExhausted, true
 		}
-		r.deferSandbox(entry, expectedEpoch, minWait)
+		r.deferSandbox(ctx, entry, expectedEpoch, minWait)
 		return pathOutcomeWaitingIPC, true
 	}
 
 	afterStat, afterErr := r.leaves.ReadSandboxMemoryStat(entry.uid)
 	if afterErr != nil {
-		r.deferSandbox(entry, expectedEpoch, minWait)
+		r.deferSandbox(ctx, entry, expectedEpoch, minWait)
 		return pathOutcomeWaitingIPC, true
 	}
 	var evictedBytes uint64
@@ -56,9 +65,14 @@ func (r *Reclaimer) reclaimViaCgroupLocked(
 		reclaimedBytesTotal.WithLabelValues("cgroup_reclaim").Add(float64(evictedBytes))
 	}
 	// Linux >= 5.19 returns EAGAIN (swallowed as nil by podcgroup) when remaining
-	// file_mapped pages are hot/unevictable; require actual eviction progress so
-	// hot pages above MinFileMappedReclaimMiB do not pin the sandbox at queue head.
+	// file_mapped pages are hot/unevictable; back off this leaf's cgroup path so
+	// multi-step balloon inflation wait ticks do not repeatedly scan hot pages.
 	if evictedBytes < cgroupMinProgressBytes {
+		r.mu.Lock()
+		if r.isEntryEligibleLocked(entry, expectedEpoch) {
+			entry.cgroupBackoffUntil = r.now().Add(reclaimExhaustedBackoffMin)
+		}
+		r.mu.Unlock()
 		return pathOutcomeExhausted, true
 	}
 

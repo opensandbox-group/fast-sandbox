@@ -31,14 +31,14 @@ func (r *Reclaimer) ensureBalloonStatsReadyLocked(
 	probed := false
 	if !checked {
 		probed = true
-		if !r.probeBalloonCapabilityLocked(ctx, entry) {
+		if ok, _ := r.probeBalloonCapabilityLocked(ctx, entry); !ok {
 			r.mu.Lock()
 			unsupported = entry.balloonUnsupported
 			r.mu.Unlock()
 			if unsupported {
 				return 0, 0, pathOutcomeExhausted, false
 			}
-			r.deferSandbox(entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
+			r.deferSandbox(ctx, entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
 			return 0, 0, pathOutcomeWaitingIPC, false
 		}
 		r.mu.Lock()
@@ -53,14 +53,14 @@ func (r *Reclaimer) ensureBalloonStatsReadyLocked(
 		if !r.entryEligible(entry, expectedEpoch) {
 			return 0, 0, pathOutcomeWaitingIPC, false
 		}
-		if !r.setStatsIntervalLocked(ctx, entry, r.config.StatsActiveIntervalS) {
+		if err := r.setStatsIntervalLocked(ctx, entry, r.config.StatsActiveIntervalS); err != nil {
 			r.mu.Lock()
 			unsupported = entry.balloonUnsupported
 			r.mu.Unlock()
 			if unsupported {
 				return 0, 0, pathOutcomeExhausted, false
 			}
-			r.deferSandbox(entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
+			r.deferSandbox(ctx, entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
 			return 0, 0, pathOutcomeWaitingIPC, false
 		}
 		// If MarkActive raced while switching to active polling, park back
@@ -71,7 +71,7 @@ func (r *Reclaimer) ensureBalloonStatsReadyLocked(
 		r.mu.Unlock()
 		if !eligible && !snapshotting {
 			rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), balloonCallTimeout)
-			r.setStatsIntervalLocked(rollbackCtx, entry, r.config.StatsIdleIntervalS)
+			_ = r.setStatsIntervalLocked(rollbackCtx, entry, r.config.StatsIdleIntervalS)
 			rollbackCancel()
 			return 0, 0, pathOutcomeWaitingIPC, false
 		}
@@ -118,7 +118,7 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 		if r.classifyBalloonError("get_stats", entry, err, started, true) {
 			return pathOutcomeExhausted
 		}
-		r.deferSandbox(entry, expectedEpoch, minWait)
+		r.deferSandbox(ctx, entry, expectedEpoch, minWait)
 		return pathOutcomeWaitingIPC
 	}
 	observeBalloonCall("get_stats", metricResultSuccess, started)
@@ -126,7 +126,7 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 	// Guest has not populated the first stats sample yet; defer briefly rather
 	// than treating an empty startup sample as exhausted.
 	if stats.TotalMemoryBytes == 0 && stats.AvailableMemoryBytes == 0 {
-		r.deferSandbox(entry, expectedEpoch, minWait)
+		r.deferSandbox(ctx, entry, expectedEpoch, minWait)
 		return pathOutcomeWaitingIPC
 	}
 	r.recordBalloonActualProgress(entry, stats.ActualMiB)
@@ -143,7 +143,7 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 	// converges in the guest before computing another step; defer briefly so a
 	// slow or wedged guest cannot starve healthy sandboxes behind it.
 	if stats.ActualMiB != inflated {
-		r.deferSandbox(entry, expectedEpoch, 2*minWait)
+		r.deferSandbox(ctx, entry, expectedEpoch, 2*minWait)
 		return pathOutcomeWaitingIPC
 	}
 
@@ -204,7 +204,7 @@ func (r *Reclaimer) reconcileInflateErrorLocked(
 	prevInflated, attemptedTarget int,
 ) pathOutcome {
 	reconcileCtx := context.WithoutCancel(ctx)
-	probed := r.probeBalloonCapabilityLocked(reconcileCtx, entry)
+	probed, _ := r.probeBalloonCapabilityLocked(reconcileCtx, entry)
 
 	now := r.now()
 	r.mu.Lock()
@@ -213,6 +213,7 @@ func (r *Reclaimer) reconcileInflateErrorLocked(
 		if entry.inflatedMiB > prevInflated {
 			entry.deflateUnconfirmed = false
 			entry.lastBalloonUpdate = now
+			entry.consecutiveDefers = 0
 		}
 	} else if !unsupported {
 		entry.balloonChecked = false
@@ -241,7 +242,10 @@ func (r *Reclaimer) reconcileInflateErrorLocked(
 	if unsupported && reconciledInflated == 0 {
 		return pathOutcomeExhausted
 	}
-	r.deferSandbox(entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
+	if probed && reconciledInflated > prevInflated {
+		return pathOutcomeWaitingIPC
+	}
+	r.deferSandbox(ctx, entry, expectedEpoch, time.Duration(r.config.StatsActiveIntervalS)*time.Second)
 	return pathOutcomeWaitingIPC
 }
 
@@ -250,6 +254,7 @@ func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB i
 	if actualMiB > entry.lastObservedActualMiB {
 		deltaBytes := uint64(actualMiB-entry.lastObservedActualMiB) * mibBytes
 		reclaimedBytesTotal.WithLabelValues("balloon").Add(float64(deltaBytes))
+		entry.consecutiveDefers = 0
 	}
 	entry.lastObservedActualMiB = actualMiB
 	if actualMiB == 0 && entry.inflatedMiB == 0 {
@@ -287,14 +292,14 @@ func (r *Reclaimer) classifyBalloonError(
 	return terminal
 }
 
-func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *sandboxEntry) bool {
+func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *sandboxEntry) (bool, error) {
 	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
 	started := time.Now()
 	cfg, err := r.balloon.GetBalloonConfig(callCtx, entry.uid)
 	cancel()
 	if err != nil {
 		r.classifyBalloonError("get_config", entry, err, started, true)
-		return false
+		return false, err
 	}
 	observeBalloonCall("get_config", metricResultSuccess, started)
 
@@ -310,7 +315,7 @@ func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *san
 		entry.balloonUnsupported = true
 		r.updateGaugesLocked()
 		r.mu.Unlock()
-		return false
+		return false, nil
 	}
 
 	now := r.now()
@@ -332,17 +337,17 @@ func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *san
 		r.updateGaugesLocked()
 	}
 	r.mu.Unlock()
-	return true
+	return true, nil
 }
 
-func (r *Reclaimer) setStatsIntervalLocked(ctx context.Context, entry *sandboxEntry, intervalS int) bool {
+func (r *Reclaimer) setStatsIntervalLocked(ctx context.Context, entry *sandboxEntry, intervalS int) error {
 	callCtx, cancel := context.WithTimeout(ctx, balloonCallTimeout)
 	started := time.Now()
 	err := r.balloon.UpdateBalloonStatsInterval(callCtx, entry.uid, intervalS)
 	cancel()
 	if err != nil {
 		r.classifyBalloonError("stats_interval", entry, err, started, true)
-		return false
+		return err
 	}
 	observeBalloonCall("stats_interval", metricResultSuccess, started)
 	now := r.now()
@@ -354,7 +359,7 @@ func (r *Reclaimer) setStatsIntervalLocked(ctx context.Context, entry *sandboxEn
 		entry.statsActivatedAt = time.Time{}
 	}
 	r.mu.Unlock()
-	return true
+	return nil
 }
 
 func (r *Reclaimer) detectGuestOOMAndAbortLocked(ctx context.Context, entry *sandboxEntry, guestOOM uint64) bool {

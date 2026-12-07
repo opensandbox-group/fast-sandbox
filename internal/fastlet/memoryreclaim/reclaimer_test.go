@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -212,6 +213,51 @@ func TestReclaimerBeginSnapshot(t *testing.T) {
 		require.Empty(t, h.balloon.updateCalls["sb-rec-inflight"])
 		h.assertDeflatedParked("sb-rec-inflight")
 	})
+
+	t.Run("fails_closed_on_transient_probe_and_park_errors", func(t *testing.T) {
+		h := newTestHarness(t, 820, 1000)
+		h.seedBalloon("sb-probe-fail", 512, 2, 1024)
+		h.balloon.configErr["sb-probe-fail"] = context.DeadlineExceeded
+		release, err := h.rec.BeginSnapshot(context.Background(), "sb-probe-fail")
+		require.ErrorContains(t, err, "probe balloon config")
+		release()
+		delete(h.balloon.configErr, "sb-probe-fail")
+		release, err = h.rec.BeginSnapshot(context.Background(), "sb-probe-fail")
+		require.NoError(t, err)
+		release()
+		h.assertDeflatedParked("sb-probe-fail")
+
+		h.addSandbox("sb-park-fail", 2048, 1500, 0)
+		h.inflateOnce()
+		h.balloon.intervalErr["sb-park-fail"] = context.DeadlineExceeded
+		release, err = h.rec.BeginSnapshot(context.Background(), "sb-park-fail")
+		require.ErrorContains(t, err, "park balloon stats interval")
+		release()
+		delete(h.balloon.intervalErr, "sb-park-fail")
+		release, err = h.rec.BeginSnapshot(context.Background(), "sb-park-fail")
+		require.NoError(t, err)
+		release()
+		h.assertDeflatedParked("sb-park-fail")
+
+		// Single transient deflate failure retries once and succeeds.
+		h.seedBalloon("sb-deflate-retry", 512, 2, 1024)
+		h.balloon.updateFailOnce["sb-deflate-retry"] = context.DeadlineExceeded
+		release, err = h.rec.BeginSnapshot(context.Background(), "sb-deflate-retry")
+		require.NoError(t, err)
+		release()
+		h.assertDeflatedParked("sb-deflate-retry")
+	})
+
+	t.Run("wait_deflate_clears_gone_sandbox", func(t *testing.T) {
+		h := newTestHarness(t, 500, 1000, func(_ *Config, h *reclaimHarness) { h.balloon.asyncMode = true })
+		h.seedBalloon("sb-gone-wait", 256, 2, 1024)
+		h.balloon.statsErr["sb-gone-wait"] = runtimecontract.ErrSandboxNotFound
+		release, err := h.rec.BeginSnapshot(context.Background(), "sb-gone-wait")
+		require.NoError(t, err)
+		release()
+		require.True(t, h.entryView("sb-gone-wait").balloonUnsupported)
+		require.Zero(t, h.entryView("sb-gone-wait").inflatedMiB)
+	})
 }
 
 func TestReclaimerFallbacksAndGuestOOM(t *testing.T) {
@@ -301,9 +347,15 @@ func TestReclaimerReconcileRecovered(t *testing.T) {
 	h.seedBalloon("sb-inflated", 512, 65535, 1024)
 	h.seedBalloon("sb-both", 256, 2, 1024)
 	h.seedBalloon("sb-clean", 0, 65535, 1500)
+	h.seedBalloon("sb-retry-active", 512, 2, 1024)
+	h.seedBalloon("sb-retry-step", 256, 2, 1024)
 	h.balloon.configs["sb-legacy"] = runtimecontract.BalloonConfig{DeflateOnOOM: true}
+	h.balloon.configErr["sb-retry-active"] = context.DeadlineExceeded
+	h.balloon.updateErr["sb-retry-step"] = context.DeadlineExceeded
 
-	h.rec.ReconcileRecovered(context.Background(), []string{"sb-inflated", "sb-both", "sb-clean", "sb-legacy"})
+	h.rec.ReconcileRecovered(context.Background(), []string{
+		"sb-inflated", "sb-both", "sb-clean", "sb-legacy", "sb-retry-active", "sb-retry-step",
+	})
 
 	h.assertDeflatedParked("sb-inflated")
 	h.assertDeflatedParked("sb-both")
@@ -315,5 +367,64 @@ func TestReclaimerReconcileRecovered(t *testing.T) {
 	require.Empty(t, h.balloon.updateCalls["sb-legacy"])
 	h.rec.mu.Lock()
 	require.Empty(t, h.rec.sandboxes, "direct recovery reset must not retain tracking entries")
+	require.Contains(t, h.rec.pendingRecoveryReset, "sb-retry-active")
+	require.Contains(t, h.rec.pendingRecoveryReset, "sb-retry-step")
+	h.rec.mu.Unlock()
+
+	// Below-watermark MarkActive retries pending recovery reset even after a failed BeginSnapshot created an unchecked entry.
+	release, err := h.rec.BeginSnapshot(context.Background(), "sb-retry-active")
+	require.ErrorContains(t, err, "probe balloon config")
+	release()
+	delete(h.balloon.configErr, "sb-retry-active")
+	h.rec.MarkActive("sb-retry-active", "fastlet_proxy")
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-retry-active")
+
+	// BeginSnapshot waits for an in-flight async recovery reset to finish before entering the pause window.
+	h.seedBalloon("sb-inflight-rec", 512, 2, 1024)
+	h.balloon.configErr["sb-inflight-rec"] = context.DeadlineExceeded
+	h.rec.ReconcileRecovered(context.Background(), []string{"sb-inflight-rec"})
+	delete(h.balloon.configErr, "sb-inflight-rec")
+	enteredReset := make(chan struct{})
+	releaseReset := make(chan struct{})
+	var blockOnce sync.Once
+	h.balloon.mu.Lock()
+	h.balloon.onGetBalloonConfig = func(id string) {
+		if id == "sb-inflight-rec" {
+			blockOnce.Do(func() {
+				close(enteredReset)
+				<-releaseReset
+			})
+		}
+	}
+	h.balloon.mu.Unlock()
+	h.rec.MarkActive("sb-inflight-rec", "fastlet_proxy")
+	<-enteredReset
+	snapDone := make(chan error, 1)
+	var snapRelease func()
+	go func() {
+		var snapErr error
+		snapRelease, snapErr = h.rec.BeginSnapshot(context.Background(), "sb-inflight-rec")
+		snapDone <- snapErr
+	}()
+	require.Eventually(t, func() bool { return h.entryView("sb-inflight-rec").snapshotting }, time.Second, time.Millisecond)
+	select {
+	case <-snapDone:
+		t.Fatal("BeginSnapshot returned while async recovery reset was still in flight")
+	default:
+	}
+	close(releaseReset)
+	require.NoError(t, <-snapDone)
+	snapRelease()
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-inflight-rec")
+
+	// Subsequent Step drains remaining pending recovery resets even below watermark.
+	delete(h.balloon.updateErr, "sb-retry-step")
+	h.stepAfter(2 * time.Second)
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-retry-step")
+	h.rec.mu.Lock()
+	require.Empty(t, h.rec.pendingRecoveryReset)
 	h.rec.mu.Unlock()
 }

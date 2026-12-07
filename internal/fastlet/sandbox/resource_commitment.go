@@ -62,6 +62,9 @@ func (m *SandboxManager) setCommitmentPhaseLocked(metadata *SandboxMetadata, pha
 		m.resourceCommitments.update(entry, countsResourceCommitment(metadata.Phase), countsResourceCommitment(phase))
 	}
 	metadata.Phase = phase
+	if phase == sandboxStateRuntimeFailed && m.reclaimHooks != nil {
+		m.reclaimHooks.ForgetSandbox(metadata.Config.Identity.SandboxUID)
+	}
 }
 
 // Callers fence the current record by pointer before removing it.

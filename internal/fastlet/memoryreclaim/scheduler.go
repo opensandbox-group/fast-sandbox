@@ -13,6 +13,7 @@ import (
 const (
 	reclaimExhaustedBackoffMin = 30 * time.Second
 	reclaimExhaustedBackoffMax = 120 * time.Second
+	maxConsecutiveDefers       = 4
 )
 
 type reclaimCandidate struct {
@@ -61,7 +62,7 @@ func (r *Reclaimer) runActiveReclaimCycle(ctx context.Context, initialUsage floa
 		observability.End(span, cycleErr)
 	}()
 
-	var parkAfterExit []*sandboxEntry
+	var parkAfterExit, retryDeflateAfterExit []*sandboxEntry
 	maxInspected := r.config.MaxSandboxesPerTick * 4
 	recheckAggregate := false
 	for _, cand := range candidates {
@@ -76,7 +77,7 @@ func (r *Reclaimer) runActiveReclaimCycle(ctx context.Context, initialUsage floa
 				if ratio <= r.config.TargetWatermark {
 					r.mu.Lock()
 					r.reclaimActive = false
-					_, parkAfterExit = r.collectBelowWatermarkWorkLocked()
+					_, retryDeflateAfterExit, parkAfterExit = r.collectBelowWatermarkWorkLocked()
 					r.mu.Unlock()
 					break
 				}
@@ -93,6 +94,9 @@ func (r *Reclaimer) runActiveReclaimCycle(ctx context.Context, initialUsage floa
 			// Pure wait-window skip (zero balloon IPC and zero cgroup reclaim write):
 			// do not consume per-tick budget.
 		}
+	}
+	for _, entry := range retryDeflateAfterExit {
+		r.launchAsyncDeflate(entry, "deflate_retry")
 	}
 	for _, entry := range parkAfterExit {
 		r.parkStatsInterval(cycleCtx, entry)
@@ -119,6 +123,7 @@ func (r *Reclaimer) sampleAndRankCandidates(ctx context.Context, running []Manag
 
 	var candidates []reclaimCandidate
 	var toWake []*sandboxEntry
+	var toPark []*sandboxEntry
 
 	r.mu.Lock()
 	for uid, entry := range r.sandboxes {
@@ -128,9 +133,12 @@ func (r *Reclaimer) sampleAndRankCandidates(ctx context.Context, running []Manag
 	}
 
 	for _, sb := range running {
-		cand, wakeEntry := r.classifySandboxLocked(sb, cpuReadings, now)
+		cand, wakeEntry, parkEntry := r.classifySandboxLocked(sb, cpuReadings, now)
 		if wakeEntry != nil {
 			toWake = append(toWake, wakeEntry)
+		}
+		if parkEntry != nil {
+			toPark = append(toPark, parkEntry)
 		}
 		if cand != nil {
 			candidates = append(candidates, *cand)
@@ -141,6 +149,9 @@ func (r *Reclaimer) sampleAndRankCandidates(ctx context.Context, running []Manag
 
 	for _, entry := range toWake {
 		r.launchAsyncDeflate(entry, "cpu_rebound")
+	}
+	for _, entry := range toPark {
+		r.parkStatsInterval(ctx, entry)
 	}
 
 	// Prefer already-activated sandboxes whose stats wait window has elapsed so
@@ -162,21 +173,30 @@ func (r *Reclaimer) classifySandboxLocked(
 	sb ManagedSandbox,
 	cpuReadings map[string]uint64,
 	now time.Time,
-) (*reclaimCandidate, *sandboxEntry) {
+) (*reclaimCandidate, *sandboxEntry, *sandboxEntry) {
+	if _, pendingReset := r.pendingRecoveryReset[sb.SandboxUID]; pendingReset {
+		return nil, nil, nil
+	}
 	entry := r.getOrCreateEntryLocked(sb.SandboxUID, sb.MemoryMiB)
 	if sb.MemoryMiB > 0 {
 		entry.memoryMiB = sb.MemoryMiB
 	}
 	if entry.snapshotting {
-		return nil, nil
+		return nil, nil, nil
 	}
 	usec, hasCPU := cpuReadings[sb.SandboxUID]
+	if entry.state == stateActive && entry.inflatedMiB > 0 {
+		if hasCPU {
+			sampleCPUUtilLocked(entry, usec, now, 3*r.config.Interval)
+		}
+		return nil, entry, nil
+	}
 	if !hasCPU {
-		return nil, nil
+		return nil, nil, nil
 	}
 	cpuUtil, prevSample, valid := sampleCPUUtilLocked(entry, usec, now, 3*r.config.Interval)
 	if !valid {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// Active/moderate CPU detection MUST run before backoff/unsupported skips so
 	// self-waking inflated VMs always clear backoff and deflate immediately.
@@ -187,34 +207,24 @@ func (r *Reclaimer) classifySandboxLocked(
 		entry.epoch++
 		resetBackoffLocked(entry)
 		if entry.inflatedMiB > 0 || r.needsStatsPark(entry.statsInterval) {
-			return nil, entry
+			return nil, entry, nil
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	if cpuUtil >= r.config.IdleCPUThreshold {
 		entry.idleSince = time.Time{}
 		resetBackoffLocked(entry)
-		return nil, nil
-	}
-	if entry.idleSince.IsZero() {
-		idleStart := prevSample
-		if idleStart.IsZero() {
-			idleStart = now
+		if entry.state == stateIdle {
+			entry.state = stateActive
 		}
-		if !entry.lastActivity.IsZero() && entry.lastActivity.After(idleStart) {
-			idleStart = entry.lastActivity
+		if !entry.balloonUnsupported && r.needsStatsPark(entry.statsInterval) {
+			return nil, nil, entry
 		}
-		entry.idleSince = idleStart
+		return nil, nil, nil
 	}
-	if now.Sub(entry.idleSince) < r.config.IdleDuration ||
-		(!entry.lastActivity.IsZero() && now.Sub(entry.lastActivity) < r.config.IdleDuration) ||
-		!now.After(entry.cooldownUntil) ||
-		(!entry.reclaimBackoffUntil.IsZero() && now.Before(entry.reclaimBackoffUntil)) {
-		return nil, nil
-	}
-	balloonUnavailable := r.balloon == nil || (entry.balloonChecked && entry.balloonUnsupported)
-	if balloonUnavailable && r.cgroupReclaimUnsupported.Load() {
-		return nil, nil
+	r.recordIdleStartLocked(entry, prevSample, now)
+	if !r.isIdleCandidateReadyLocked(entry, now) {
+		return nil, nil, nil
 	}
 	if entry.state == stateActive {
 		entry.state = stateIdle
@@ -227,7 +237,32 @@ func (r *Reclaimer) classifySandboxLocked(
 		epoch:          entry.epoch,
 		idleSince:      entry.idleSince,
 		readyToAdvance: readyToAdvance,
-	}, nil
+	}, nil, nil
+}
+
+func (r *Reclaimer) recordIdleStartLocked(entry *sandboxEntry, prevSample, now time.Time) {
+	if !entry.idleSince.IsZero() {
+		return
+	}
+	idleStart := prevSample
+	if idleStart.IsZero() {
+		idleStart = now
+	}
+	if !entry.lastActivity.IsZero() && entry.lastActivity.After(idleStart) {
+		idleStart = entry.lastActivity
+	}
+	entry.idleSince = idleStart
+}
+
+func (r *Reclaimer) isIdleCandidateReadyLocked(entry *sandboxEntry, now time.Time) bool {
+	if now.Sub(entry.idleSince) < r.config.IdleDuration ||
+		(!entry.lastActivity.IsZero() && now.Sub(entry.lastActivity) < r.config.IdleDuration) ||
+		!now.After(entry.cooldownUntil) ||
+		(!entry.reclaimBackoffUntil.IsZero() && now.Before(entry.reclaimBackoffUntil)) {
+		return false
+	}
+	balloonUnavailable := r.balloon == nil || (entry.balloonChecked && entry.balloonUnsupported)
+	return !(balloonUnavailable && r.cgroupReclaimUnsupported.Load())
 }
 
 func sampleCPUUtilLocked(entry *sandboxEntry, currentUsec uint64, now time.Time, maxAge time.Duration) (float64, time.Time, bool) {
@@ -278,17 +313,27 @@ func (r *Reclaimer) reclaimOneSandbox(ctx context.Context, entry *sandboxEntry, 
 	}
 
 	// Step 2: bounded <leaf>/memory.reclaim to evict cold unmodified file_mapped pages.
-	cgroupOutcome, cgroupDidWrite := r.reclaimViaCgroupLocked(entry, expectedEpoch, beforeStat, beforeErr)
+	cgroupOutcome, cgroupDidWrite := r.reclaimViaCgroupLocked(ctx, entry, expectedEpoch, beforeStat, beforeErr)
 
 	if balloonOutcome == pathOutcomeReclaimed || cgroupOutcome == pathOutcomeReclaimed {
 		r.mu.Lock()
 		if r.isEntryEligibleLocked(entry, expectedEpoch) {
-			resetBackoffLocked(entry)
+			entry.reclaimBackoffUntil = time.Time{}
+			entry.reclaimBackoffStep = 0
+			entry.consecutiveDefers = 0
+			if cgroupOutcome == pathOutcomeReclaimed {
+				entry.cgroupBackoffUntil = time.Time{}
+			}
 		}
 		r.mu.Unlock()
 		return sandboxOutcomeProgressed
 	}
 	if balloonOutcome == pathOutcomeActivated {
+		r.mu.Lock()
+		if r.isEntryEligibleLocked(entry, expectedEpoch) {
+			entry.consecutiveDefers = 0
+		}
+		r.mu.Unlock()
 		return sandboxOutcomeProgressed
 	}
 	if balloonOutcome == pathOutcomeExhausted && cgroupOutcome == pathOutcomeExhausted {
@@ -311,32 +356,44 @@ func (r *Reclaimer) applyExhaustedBackoffAndParkLocked(ctx context.Context, entr
 		if entry.reclaimBackoffStep < 2 {
 			entry.reclaimBackoffStep++
 		}
+		entry.consecutiveDefers = 0
 		shouldPark = r.balloon != nil && !entry.balloonUnsupported && r.needsStatsPark(entry.statsInterval)
 	}
 	r.mu.Unlock()
 
 	if shouldPark {
 		parkCtx, parkCancel := context.WithTimeout(ctx, balloonCallTimeout)
-		r.setStatsIntervalLocked(parkCtx, entry, r.config.StatsIdleIntervalS)
+		_ = r.setStatsIntervalLocked(parkCtx, entry, r.config.StatsIdleIntervalS)
 		parkCancel()
 	}
 }
 
-func (r *Reclaimer) deferSandbox(entry *sandboxEntry, expectedEpoch uint64, delay time.Duration) {
+func (r *Reclaimer) deferSandbox(ctx context.Context, entry *sandboxEntry, expectedEpoch uint64, delay time.Duration) {
 	if delay <= 0 {
 		return
 	}
 	until := r.now().Add(delay)
+	escalate := false
 	r.mu.Lock()
-	if r.isEntryEligibleLocked(entry, expectedEpoch) && until.After(entry.reclaimBackoffUntil) {
-		entry.reclaimBackoffUntil = until
+	if r.isEntryEligibleLocked(entry, expectedEpoch) {
+		entry.consecutiveDefers++
+		if entry.consecutiveDefers >= maxConsecutiveDefers {
+			escalate = true
+		} else if until.After(entry.reclaimBackoffUntil) {
+			entry.reclaimBackoffUntil = until
+		}
 	}
 	r.mu.Unlock()
+	if escalate {
+		r.applyExhaustedBackoffAndParkLocked(ctx, entry, expectedEpoch)
+	}
 }
 
 func resetBackoffLocked(entry *sandboxEntry) {
 	entry.reclaimBackoffUntil = time.Time{}
 	entry.reclaimBackoffStep = 0
+	entry.consecutiveDefers = 0
+	entry.cgroupBackoffUntil = time.Time{}
 }
 
 func exhaustedBackoffDuration(step int) time.Duration {

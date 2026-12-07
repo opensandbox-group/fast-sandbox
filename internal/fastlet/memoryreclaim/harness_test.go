@@ -108,11 +108,13 @@ type fakeBalloonController struct {
 	statsErr           map[string]error
 	intervalErr        map[string]error
 	updateErr          map[string]error
+	updateFailOnce     map[string]error
 	updateApplyThenErr map[string]error
 	updateCalls        map[string][]int
 	intervalCalls      map[string][]int
 	statsCalls         map[string]int
 	asyncMode          bool
+	onGetBalloonConfig func(sandboxID string)
 	onUpdateBalloon    func(sandboxID string, amountMiB int)
 }
 
@@ -120,12 +122,18 @@ func newFakeBalloonController() *fakeBalloonController {
 	return &fakeBalloonController{
 		configs: map[string]runtimecontract.BalloonConfig{}, stats: map[string]runtimecontract.BalloonStats{},
 		configErr: map[string]error{}, statsErr: map[string]error{}, intervalErr: map[string]error{},
-		updateErr: map[string]error{}, updateApplyThenErr: map[string]error{},
+		updateErr: map[string]error{}, updateFailOnce: map[string]error{}, updateApplyThenErr: map[string]error{},
 		updateCalls: map[string][]int{}, intervalCalls: map[string][]int{}, statsCalls: map[string]int{},
 	}
 }
 
 func (f *fakeBalloonController) GetBalloonConfig(_ context.Context, id string) (runtimecontract.BalloonConfig, error) {
+	f.mu.Lock()
+	cb := f.onGetBalloonConfig
+	f.mu.Unlock()
+	if cb != nil {
+		cb(id)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.configErr[id]; err != nil {
@@ -140,6 +148,11 @@ func (f *fakeBalloonController) GetBalloonConfig(_ context.Context, id string) (
 
 func (f *fakeBalloonController) UpdateBalloon(_ context.Context, id string, amountMiB int) error {
 	f.mu.Lock()
+	if err := f.updateFailOnce[id]; err != nil {
+		delete(f.updateFailOnce, id)
+		f.mu.Unlock()
+		return err
+	}
 	if err := f.updateErr[id]; err != nil {
 		f.mu.Unlock()
 		return err
@@ -216,6 +229,7 @@ func (f *fakeBalloonController) statsCallCount(id string) int {
 }
 
 type entryView struct {
+	state              sandboxState
 	inflatedMiB        int
 	statsInterval      int
 	backoffStep        int
@@ -398,7 +412,7 @@ func (h *reclaimHarness) entryView(uid string) entryView {
 		return entryView{}
 	}
 	return entryView{
-		inflatedMiB: e.inflatedMiB, statsInterval: e.statsInterval,
+		state: e.state, inflatedMiB: e.inflatedMiB, statsInterval: e.statsInterval,
 		backoffStep: e.reclaimBackoffStep, balloonUnsupported: e.balloonUnsupported,
 		snapshotting: e.snapshotting, cooldownUntil: e.cooldownUntil, backoffUntil: e.reclaimBackoffUntil,
 	}
