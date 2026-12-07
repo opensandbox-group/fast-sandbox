@@ -7,22 +7,33 @@ import (
 	"k8s.io/klog/v2"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
-	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
-// AttemptEvidence reports what can be attributed to the exact durable owner.
-// VerifyBoot indicates that the engine can re-verify the boot independently
-// after a lost launch reply. Reachability alone cannot promote Starting.
-type AttemptEvidence struct {
-	PID                 int
-	State               runtimecontract.RuntimeObservation
-	Reachable           bool
-	Exited              bool
-	LaunchRecorded      bool
-	BootIncomplete      bool
-	ProcessRecorded     bool
-	ProtectedNativeDisk bool
-	VerifyBoot          bool
+// MachineState describes an observation of the exact runtime instance.
+type MachineState uint8
+
+const (
+	MachineUnreachable MachineState = iota
+	MachineUnconfirmed              // The control plane responded without a usable machine state.
+	MachineNotStarted
+	MachineRunning
+	MachinePaused
+	MachineExited
+)
+
+type LaunchEvidence uint8
+
+const (
+	LaunchUnrecorded LaunchEvidence = iota
+	LaunchPrepared
+	LaunchIdentified
+)
+
+type MachineEvidence struct {
+	PID           int
+	State         MachineState
+	Launch        LaunchEvidence
+	CanVerifyBoot bool
 }
 
 type startingResolution struct {
@@ -35,21 +46,21 @@ var errStartingUnverified = errors.New("interrupted VM boot could not be verifie
 
 // resolveStarting runs under the exact attempt lock. All callers use the
 // same evidence before deciding to promote, stop, or hold the attempt.
-func (d *DirectVM[Record, BootData]) resolveStarting(ctx context.Context, record Record) (startingResolution, error) {
-	facts := d.Adapter.InspectAttempt(ctx, record)
+func (d *DirectVM[Record, BootInputs]) resolveStarting(ctx context.Context, record Record) (startingResolution, error) {
+	facts := d.Engine.InspectAttempt(ctx, record)
 	if err := ctx.Err(); err != nil {
 		return startingResolution{}, err
 	}
-	retain := facts.VerifyBoot && facts.ProcessRecorded
-	if facts.Exited || !facts.Reachable && d.cgroupProvesExit(record) {
+	retain := facts.CanVerifyBoot && facts.Launch == LaunchIdentified
+	if facts.State == MachineExited || facts.State == MachineUnreachable && d.cgroupProvesExit(record) {
 		return startingResolution{exited: true, retain: retain}, nil
 	}
-	if !facts.VerifyBoot && !facts.LaunchRecorded && !facts.ProcessRecorded {
+	if !facts.CanVerifyBoot && facts.Launch == LaunchUnrecorded {
 		return startingResolution{exited: true}, nil
 	}
 
 	cause := errStartingUnverified
-	if facts.VerifyBoot {
+	if facts.CanVerifyBoot {
 		verified, err := d.verifyAdoption(ctx, record)
 		if verified {
 			return startingResolution{}, err
@@ -59,8 +70,8 @@ func (d *DirectVM[Record, BootData]) resolveStarting(ctx context.Context, record
 	if err := ctx.Err(); err != nil {
 		return startingResolution{}, err
 	}
-	if facts.BootIncomplete || d.Cgroups != nil && (facts.VerifyBoot || !facts.ProcessRecorded) {
-		if err := d.Adapter.Stop(ctx, record); err == nil {
+	if facts.State == MachineNotStarted || d.Cgroups != nil && (facts.CanVerifyBoot || facts.Launch != LaunchIdentified) {
+		if err := d.Engine.Stop(ctx, record); err == nil {
 			return startingResolution{exited: true, retain: retain}, nil
 		} else {
 			cause = errors.Join(cause, err)
@@ -69,39 +80,39 @@ func (d *DirectVM[Record, BootData]) resolveStarting(ctx context.Context, record
 	return startingResolution{held: cause}, d.holdBoot(ctx, record, cause)
 }
 
-func (d *DirectVM[Record, BootData]) recoverRunning(ctx context.Context, record Record) (bool, error) {
-	facts := d.Adapter.InspectAttempt(ctx, record)
+func (d *DirectVM[Record, BootInputs]) recoverRunning(ctx context.Context, record Record) (bool, error) {
+	facts := d.Engine.InspectAttempt(ctx, record)
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if facts.Exited || !facts.Reachable && d.cgroupProvesExit(record) {
+	if facts.State == MachineExited || facts.State == MachineUnreachable && d.cgroupProvesExit(record) {
 		return true, nil
 	}
-	if facts.VerifyBoot {
+	if facts.CanVerifyBoot {
 		verified, err := d.verifyAdoption(ctx, record)
 		if verified || ctx.Err() != nil {
 			return false, err
 		}
 		return false, d.holdBoot(ctx, record, err)
 	}
-	if !facts.Reachable {
+	if facts.State == MachineUnreachable {
 		return false, nil
 	}
-	if err := d.Adapter.AttachProcess(record); err != nil {
+	if err := d.Engine.AttachProcess(record); err != nil {
 		return false, err
 	}
-	return false, d.resume(ctx, record)
+	return false, d.recoverControl(ctx, record, facts.State)
 }
 
-func (d *DirectVM[Record, BootData]) cgroupProvesExit(record Record) bool {
+func (d *DirectVM[Record, BootInputs]) cgroupProvesExit(record Record) bool {
 	return d.Cgroups != nil && d.Cgroups.ConfirmAbsent(record.Lifecycle().Config.Identity.SandboxUID) == nil
 }
 
-func (d *DirectVM[Record, BootData]) verifyAdoption(ctx context.Context, record Record) (bool, error) {
-	if err := d.Adapter.VerifyBoot(ctx, record); err != nil {
+func (d *DirectVM[Record, BootInputs]) verifyAdoption(ctx context.Context, record Record) (bool, error) {
+	if err := d.Engine.VerifyBoot(ctx, record); err != nil {
 		return false, err
 	}
-	if err := d.Adapter.AttachProcess(record); err != nil {
+	if err := d.Engine.AttachProcess(record); err != nil {
 		return false, err
 	}
 	state := record.Lifecycle()
@@ -116,17 +127,17 @@ func (d *DirectVM[Record, BootData]) verifyAdoption(ctx context.Context, record 
 		if err := d.commitPhase(ctx, record, Running); err != nil {
 			return true, err
 		}
-		d.Adapter.PublishAdoption(record)
+		d.Engine.PublishAdoption(record)
 	case state.BootRecoveryError != "":
 		state.BootRecoveryError = ""
 		if err := d.Instances.Commit(ctx, record); err != nil {
 			return true, err
 		}
 	}
-	return true, d.resume(ctx, record)
+	return true, d.recoverControl(ctx, record, d.Engine.InspectAttempt(ctx, record).State)
 }
 
-func (d *DirectVM[Record, BootData]) holdBoot(ctx context.Context, record Record, cause error) error {
+func (d *DirectVM[Record, BootInputs]) holdBoot(ctx context.Context, record Record, cause error) error {
 	state := record.Lifecycle()
 	if state.BootRecoveryError == cause.Error() {
 		return nil
@@ -136,9 +147,20 @@ func (d *DirectVM[Record, BootData]) holdBoot(ctx context.Context, record Record
 	return d.Instances.Commit(ctx, record)
 }
 
-func (d *DirectVM[Record, BootData]) resume(ctx context.Context, record Record) error {
+func (d *DirectVM[Record, BootInputs]) recoverControl(ctx context.Context, record Record, observed MachineState) error {
+	if observed == MachineRunning {
+		if record.Lifecycle().ResumePending {
+			record.Lifecycle().ResumePending = false
+			return d.Instances.Commit(ctx, record)
+		}
+		return nil
+	}
+	return d.resume(ctx, record)
+}
+
+func (d *DirectVM[Record, BootInputs]) resume(ctx context.Context, record Record) error {
 	state := record.Lifecycle()
-	err := d.Adapter.Resume(ctx, record)
+	err := d.Engine.Resume(ctx, record)
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "VM resume pending", "sandboxID", state.Config.Identity.SandboxUID)
 	}
@@ -151,7 +173,7 @@ func (d *DirectVM[Record, BootData]) resume(ctx context.Context, record Record) 
 
 // ReconcileSandbox may record a terminal failure. Fastlet retires the
 // Action owner before requesting physical cleanup.
-func (d *DirectVM[Record, BootData]) ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+func (d *DirectVM[Record, BootInputs]) ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	unlock, err := d.Instances.LockLifecycle(ctx, identity)
 	if err != nil {
 		return err
@@ -163,8 +185,8 @@ func (d *DirectVM[Record, BootData]) ReconcileSandbox(ctx context.Context, ident
 	}
 	state := record.Lifecycle()
 	if handled, err := d.ReconcileCaptureLocked(ctx, record); handled || err != nil {
-		if err == nil && state.Phase == Running {
-			d.Adapter.DiscardRecoveredStaging(ctx, record)
+		if err == nil && state.Phase == Running && d.Capture != nil {
+			d.Capture.DiscardRecoveredStaging(ctx, record)
 		}
 		return err
 	}
@@ -182,24 +204,24 @@ func (d *DirectVM[Record, BootData]) ReconcileSandbox(ctx context.Context, ident
 		return nil
 	}
 	if state.BootRecoveryError == "" {
-		if state.ResumePending && !d.Adapter.InspectAttempt(ctx, record).Exited {
+		if state.ResumePending && d.Engine.InspectAttempt(ctx, record).State != MachineExited {
 			return d.resume(ctx, record)
 		}
 		return nil
 	}
-	facts := d.Adapter.InspectAttempt(ctx, record)
-	if facts.Exited || d.cgroupProvesExit(record) {
+	facts := d.Engine.InspectAttempt(ctx, record)
+	if facts.State == MachineExited || d.cgroupProvesExit(record) {
 		return d.recordLiveBootExit(ctx, record)
 	}
-	if !facts.VerifyBoot {
+	if !facts.CanVerifyBoot {
 		return errStartingUnverified
 	}
 	_, err = d.verifyAdoption(ctx, record)
 	return err
 }
 
-func (d *DirectVM[Record, BootData]) recordLiveBootExit(ctx context.Context, record Record) error {
-	d.Adapter.ClearRuntimeHandles(record)
+func (d *DirectVM[Record, BootInputs]) recordLiveBootExit(ctx context.Context, record Record) error {
+	d.Engine.ClearRuntimeHandles(record)
 	record.Lifecycle().FailureMessage = "VMM exited during boot recovery"
 	return d.commitPhase(ctx, record, Failed)
 }

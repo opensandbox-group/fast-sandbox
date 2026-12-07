@@ -518,7 +518,7 @@ func TestResourceCommitmentRecoverAndRemoveInvalidLimits(t *testing.T) {
 		base.sandboxes[record.Config.Identity.SandboxUID] = record
 	}
 	base.mu.Unlock()
-	runtime.recoverFn = func(ctx context.Context, _ []*SandboxMetadata, _ runtimecontract.ResourceRecoveryOwnerRetirer) error {
+	runtime.recoverFn = func(ctx context.Context, _ []*runtimecontract.RuntimeSnapshot, _ runtimecontract.RetireActionBindings) error {
 		return base.DeleteSandbox(ctx, cleaned.Config.Identity.SandboxUID)
 	}
 	// Only the final inventory contributes new commitments.

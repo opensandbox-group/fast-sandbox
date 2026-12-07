@@ -27,9 +27,6 @@ func BackendForFixture(fixture RuntimeFixture) runtimecontract.Backend {
 	capabilities.LiveRecovery, _ = fixture.(runtimecontract.RecoveryReconciler)
 	capabilities.TerminalFailure, _ = fixture.(runtimecontract.TerminalFailureHandler)
 	capabilities.ProcessExit, _ = fixture.(runtimecontract.ProcessExitObserver)
-	if provider, ok := fixture.(runtimecontract.AccessDescriptorProvider); ok {
-		capabilities.Access = accessFixture{provider}
-	}
 	if snapshots, ok := fixture.(runtimecontract.Snapshotter); ok {
 		capabilities.Snapshots = snapshotFixture{snapshots}
 		if supported, ok := snapshots.(runtimecontract.RootfsOnlySnapshotCapability); ok {
@@ -44,38 +41,52 @@ func BackendForFixture(fixture RuntimeFixture) runtimecontract.Backend {
 
 type runtimeFixture struct{ RuntimeFixture }
 
-func (r runtimeFixture) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+func (r runtimeFixture) EnsureSandbox(ctx context.Context, spec runtimecontract.SandboxSpec) (*runtimecontract.Sandbox, error) {
+	return r.RuntimeFixture.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{RequestID: spec.RequestID, Sandbox: spec.Config()})
+}
+
+func (r runtimeFixture) InspectSandbox(ctx context.Context, instance runtimecontract.SandboxInstanceRef) (*runtimecontract.Sandbox, error) {
+	identity := instance.Identity(0)
 	return r.RuntimeFixture.InspectSandbox(ctx, identity.SandboxUID)
 }
 
-func (r runtimeFixture) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+func (r runtimeFixture) DeleteSandbox(ctx context.Context, instance runtimecontract.SandboxInstanceRef) error {
+	identity := instance.Identity(0)
 	return r.RuntimeFixture.DeleteSandbox(ctx, identity.SandboxUID)
 }
 
-func (r runtimeFixture) ListSandboxes(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
-	return r.ListManagedSandboxes(ctx)
+func (r runtimeFixture) ListSandboxes(ctx context.Context) (runtimecontract.Inventory, error) {
+	sandboxes, err := r.ListManagedSandboxes(ctx)
+	return runtimecontract.Inventory{Sandboxes: sandboxes, Complete: err == nil}, err
 }
 
-func (r runtimeFixture) Recover(ctx context.Context, retire runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (r runtimeFixture) Recover(ctx context.Context, retire runtimecontract.RetireActionBindings) (runtimecontract.Inventory, error) {
 	inventory, err := r.ListSandboxes(ctx)
-	if err != nil {
-		return nil, err
+	if err != nil || !inventory.Complete {
+		return inventory, err
 	}
 	if recovery, ok := r.RuntimeFixture.(runtimecontract.ResourceRecoverer); ok {
-		if err := recovery.RecoverRuntimeResources(ctx, inventory, retire); err != nil {
-			return nil, err
+		if err := recovery.RecoverRuntimeResources(ctx, inventory.Sandboxes, retire); err != nil {
+			return runtimecontract.Inventory{}, err
 		}
 		return r.ListSandboxes(ctx)
 	}
 	return inventory, nil
 }
 
-type accessFixture struct {
-	runtimecontract.AccessDescriptorProvider
+func (r runtimeFixture) CheckCreateOwner(ctx context.Context, ref runtimecontract.SandboxInstanceRef) error {
+	if gate, ok := r.RuntimeFixture.(runtimecontract.CreateOwnerChecker); ok {
+		return gate.CheckCreateOwner(ctx, ref)
+	}
+	return nil
 }
 
-func (r accessFixture) GetAccessDescriptor(_ context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
-	return r.AccessDescriptorProvider.GetAccessDescriptor(identity.SandboxUID)
+func (r runtimeFixture) GetAccessDescriptor(_ context.Context, ref runtimecontract.SandboxInstanceRef) (dataplane.AccessDescriptor, error) {
+	provider, ok := r.RuntimeFixture.(runtimecontract.AccessDescriptorProvider)
+	if !ok {
+		return dataplane.AccessDescriptor{}, runtimecontract.ErrNetworkUnavailable
+	}
+	return provider.GetAccessDescriptor(ref.SandboxUID)
 }
 
 type snapshotFixture struct{ runtimecontract.Snapshotter }

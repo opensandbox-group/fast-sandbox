@@ -17,23 +17,21 @@ import (
 
 // LaunchInputs contain resources already prepared by their owners. The
 // engine assembles its jail or launcher with these same attempt resources.
-type LaunchInputs[Record OwnedInstance, BootData any] struct {
+type LaunchInputs[Record OwnedInstance, BootInputs any] struct {
 	Record     Record
 	Ref        VMRef
-	Boot       PreparedBoot[BootData]
+	Boot       PreparedBoot[BootInputs]
 	Disk       DiskAttachment
 	Slot       *network.Slot
 	AcquiredIn time.Duration
 	PreparedIn time.Duration
 }
 
-func (d *DirectVM[Record, BootData]) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
-	if input == nil {
-		return nil, runtimecontract.ErrInvalidConfig
-	}
-	identity := input.Sandbox.Identity
+func (d *DirectVM[Record, BootInputs]) EnsureSandbox(ctx context.Context, spec runtimecontract.SandboxSpec) (*runtimecontract.Sandbox, error) {
+	config := spec.Config()
+	identity := config.Identity
 	ctx = observability.WithIdentity(ctx, observability.Identity{
-		RequestID: input.RequestID, Namespace: identity.Namespace, SandboxName: identity.Name,
+		RequestID: spec.RequestID, Namespace: identity.Namespace, SandboxName: identity.Name,
 		SandboxUID: identity.SandboxUID, FastletPodUID: identity.FastletPodUID,
 		InstanceGeneration: identity.InstanceGeneration, AssignmentAttempt: identity.AssignmentAttempt,
 	})
@@ -41,11 +39,11 @@ func (d *DirectVM[Record, BootData]) EnsureSandbox(ctx context.Context, input *f
 		identity.InstanceGeneration <= 0 || identity.RuntimeInstanceID == "" || identity.AssignmentAttempt <= 0 {
 		return nil, fmt.Errorf("%w: a complete local Sandbox identity is required", runtimecontract.ErrInvalidConfig)
 	}
-	record, err := d.Adapter.NewInstance(input.Sandbox)
+	record, err := d.Instances.NewInstance(config)
 	if err != nil {
 		return nil, err
 	}
-	source, err := d.Artifacts.ResolveBoot(ctx, input.Sandbox)
+	source, err := d.Artifacts.ResolveBoot(ctx, config)
 	if err != nil {
 		return nil, err
 	}
@@ -54,14 +52,14 @@ func (d *DirectVM[Record, BootData]) EnsureSandbox(ctx context.Context, input *f
 		return nil, err
 	}
 	defer unlock()
-	current, err := d.resolveCreateOwner(ctx, &input.Sandbox)
+	current, err := d.resolveCreateOwner(ctx, &config)
 	if err != nil || current.existing != nil {
 		return current.existing, err
 	}
 	return d.create(ctx, record, source)
 }
 
-func (d *DirectVM[Record, BootData]) create(ctx context.Context, record Record, source ArtifactRef) (_ *runtimecontract.Sandbox, resultErr error) {
+func (d *DirectVM[Record, BootInputs]) create(ctx context.Context, record Record, source ArtifactRef) (_ *runtimecontract.Sandbox, resultErr error) {
 	state := record.Lifecycle()
 	ref := VMRef{Identity: state.Config.Identity}
 	state.CreatedAt = time.Now().Unix()
@@ -101,16 +99,16 @@ func (d *DirectVM[Record, BootData]) create(ctx context.Context, record Record, 
 	if err != nil {
 		return nil, err
 	}
-	disk, err := d.prepareDisk(ctx, ref, source, prepared.AttachedRootfs)
-	if err != nil {
-		return nil, err
+	disk := prepared.Disk
+	if disk.Path == "" {
+		return nil, fmt.Errorf("%w: boot provider returned no writable disk", runtimecontract.ErrInvalidConfig)
 	}
 	preparationDuration := time.Since(prepareStarted) - acquiredIn
-	cgroup, infraDuration, err := d.prepareGuest(ctx, record, disk)
+	cgroup, infraDuration, err := d.prepareGuest(ctx, record, disk, prepared.Mode)
 	if err != nil {
 		return nil, err
 	}
-	launch, err := d.Adapter.PrepareLaunch(ctx, LaunchInputs[Record, BootData]{
+	launch, err := d.Engine.PrepareLaunch(ctx, LaunchInputs[Record, BootInputs]{
 		Record: record, Ref: ref, Boot: prepared, Disk: disk, Slot: slot, AcquiredIn: acquiredIn, PreparedIn: preparationDuration,
 	})
 	if err != nil {
@@ -142,12 +140,12 @@ func (d *DirectVM[Record, BootData]) create(ctx context.Context, record Record, 
 	return sandbox, nil
 }
 
-func (d *DirectVM[Record, BootData]) commitPhase(ctx context.Context, record Record, phase Phase) error {
+func (d *DirectVM[Record, BootInputs]) commitPhase(ctx context.Context, record Record, phase Phase) error {
 	record.Lifecycle().Phase = phase
 	return d.Instances.Commit(ctx, record)
 }
 
-func (d *DirectVM[Record, BootData]) prepareNetwork(ctx context.Context, record Record, guest *GuestNetwork) (*network.Slot, time.Duration, error) {
+func (d *DirectVM[Record, BootInputs]) prepareNetwork(ctx context.Context, record Record, guest *GuestNetwork) (*network.Slot, time.Duration, error) {
 	if d.Network == nil {
 		return nil, 0, nil
 	}
@@ -169,14 +167,18 @@ func (d *DirectVM[Record, BootData]) prepareNetwork(ctx context.Context, record 
 	return slot, duration, nil
 }
 
-func (d *DirectVM[Record, BootData]) prepareGuest(ctx context.Context, record Record, disk DiskAttachment) (string, time.Duration, error) {
+func (d *DirectVM[Record, BootInputs]) prepareGuest(ctx context.Context, record Record, disk DiskAttachment, mode BootMode) (string, time.Duration, error) {
 	state := record.Lifecycle()
 	var infraDuration time.Duration
 	if d.PrepareInfra != nil {
 		instance, err := d.PrepareInfra(ctx, &state.Config)
 		if err == nil {
 			started := time.Now()
-			err = DeliverOfflineInfra(ctx, d.InfraRunner, disk.Path, instance, disk.BlockDevice)
+			if mode == BootRestore && len(instance.Mounts) > 0 && d.RestoreInfra != nil {
+				err = d.RestoreInfra.DeliverRestoreInfra(ctx, disk, instance)
+			} else {
+				err = DeliverOfflineInfra(ctx, d.InfraRunner, disk.Path, instance, disk.BlockDevice, mode)
+			}
 			infraDuration = time.Since(started)
 		}
 		if err != nil {

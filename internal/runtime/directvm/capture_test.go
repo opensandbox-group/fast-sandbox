@@ -12,6 +12,7 @@ import (
 )
 
 type captureEvidence struct {
+	CaptureRecovery[*InstanceRecord]
 	legacy      CaptureFence
 	verdict     CaptureVerdict
 	observation VMObservation
@@ -40,11 +41,12 @@ func TestCaptureFenceRequiresMatchingOperationAndRunningProof(t *testing.T) {
 	engine := &testEngine{record: &InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: id}, Phase: Running}}
 	evidence := &captureEvidence{verdict: SourceRecovered}
 	vm := DirectVM[*InstanceRecord, struct{}]{
-		Instances: engine, Adapter: &fakeVM{testEngine: engine, running: true},
+		Instances: engine, Engine: &fakeVM{testEngine: engine, running: true},
 		Capture: evidence, Artifacts: &testBootStore{engine: engine},
 	}
 	request := &runtimecontract.SnapshotInput{Identity: &id, SandboxID: id.SandboxUID, SnapshotID: "checkpoint-1"}
-	err := vm.RunCapture(ctx, request, nil, func(context.Context, *runtimecontract.SnapshotInput) error {
+	err := vm.RunCapture(ctx, request, nil, func(ctx context.Context, _ *runtimecontract.SnapshotInput, window CaptureWindow) error {
+		require.NoError(t, window.Enter(ctx))
 		require.Equal(t, request.SnapshotID, engine.record.CaptureFence.OperationID)
 		newer := CaptureFence{OperationID: "checkpoint-2", Mode: fastletapi.SnapshotModeFull}
 		engine.record.CaptureFence = &newer
@@ -58,7 +60,7 @@ func TestCaptureFenceRequiresMatchingOperationAndRunningProof(t *testing.T) {
 	require.True(t, handled)
 	require.ErrorIs(t, err, ErrCaptureFenced)
 	require.Equal(t, "checkpoint-2", engine.record.CaptureFence.OperationID)
-	observed, err := vm.InspectSandbox(ctx, id)
+	observed, err := vm.InspectSandbox(ctx, id.InstanceRef())
 	require.NoError(t, err)
 	require.True(t, observed.RecoveryRequired)
 	require.Equal(t, runtimecontract.RuntimeUnknown, observed.Observation)
@@ -77,13 +79,13 @@ func TestDeleteImportsLegacyFenceBeforeResolving(t *testing.T) {
 	engine := &testEngine{record: &InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: id}, Phase: Running}}
 	legacy := CaptureFence{OperationID: "legacy", Mode: fastletapi.SnapshotModeRootfsOnly}
 	evidence := &captureEvidence{legacy: legacy}
-	vm := DirectVM[*InstanceRecord, struct{}]{Instances: engine, Adapter: engine, Capture: evidence, Artifacts: &testBootStore{engine: engine}}
-	require.ErrorIs(t, vm.DeleteSandbox(ctx, id), ErrCaptureFenced)
+	vm := DirectVM[*InstanceRecord, struct{}]{Instances: engine, Engine: engine, Capture: evidence, Artifacts: &testBootStore{engine: engine}}
+	require.ErrorIs(t, vm.DeleteSandbox(ctx, id.InstanceRef()), ErrCaptureFenced)
 	require.Equal(t, &legacy, engine.record.CaptureFence)
 	require.Equal(t, []string{"commit"}, engine.stages)
 
 	evidence.verdict = SourceExited
-	require.NoError(t, vm.DeleteSandbox(ctx, id))
+	require.NoError(t, vm.DeleteSandbox(ctx, id.InstanceRef()))
 	require.Nil(t, engine.record)
 	require.Equal(t, []string{"commit", "commit", "cleanup", "release", "forget"}, engine.stages)
 }
@@ -144,7 +146,7 @@ func TestSnapshotWorkerRechecksAdmissionBeforeStaging(t *testing.T) {
 			engine := &fakeVM{testEngine: &testEngine{record: record}, running: true}
 			probe := &captureAdmissionProbe{}
 			store := &captureAdmissionStore{testEngine: engine.testEngine, onLock: func() { test.change(engine, probe) }}
-			coordinator := &DirectVM[*InstanceRecord, struct{}]{Instances: store, Adapter: engine, Capture: &captureEvidence{}}
+			coordinator := &DirectVM[*InstanceRecord, struct{}]{Instances: store, Engine: engine, Capture: &captureEvidence{}}
 			snapshots := Snapshots[struct{}]{Source: coordinator, Engine: probe, Control: probe}
 			input := &runtimecontract.SnapshotInput{Identity: &id, SandboxID: id.SandboxUID, SnapshotID: "capture"}
 
@@ -156,4 +158,42 @@ func TestSnapshotWorkerRechecksAdmissionBeforeStaging(t *testing.T) {
 			require.Empty(t, engine.stages)
 		})
 	}
+}
+
+func TestCaptureWindowReopensSourceBeforeOfflineWork(t *testing.T) {
+	ctx := t.Context()
+	id := fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", RouteGeneration: 5}
+	engine := &testEngine{record: &InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: id}, Phase: Running}}
+	vm := DirectVM[*InstanceRecord, struct{}]{Instances: engine, Engine: &fakeVM{testEngine: engine, running: true},
+		Capture: &captureEvidence{verdict: SourceRecovered, observation: VMObservation{BootVerified: true, State: runtimecontract.RuntimeRunning}}}
+	var events []string
+	input := &runtimecontract.SnapshotInput{Identity: &id, SandboxID: id.SandboxUID, SnapshotID: "snap"}
+	input.SuspendSource = func(context.Context) error { events = append(events, "suspend"); return nil }
+	input.SourceReleased = func() { require.Nil(t, engine.record.CaptureFence); events = append(events, "released") }
+	err := vm.RunCapture(ctx, input, nil, func(ctx context.Context, _ *runtimecontract.SnapshotInput, window CaptureWindow) error {
+		snapshot, err := vm.InspectSandbox(ctx, id.InstanceRef())
+		require.NoError(t, err)
+		require.False(t, snapshot.RecoveryRequired)
+		events = append(events, "preflight")
+		require.NoError(t, window.Enter(ctx))
+		snapshot, err = vm.InspectSandbox(ctx, id.InstanceRef())
+		require.NoError(t, err)
+		require.Equal(t, input.SnapshotID, snapshot.CaptureOperation)
+		require.True(t, snapshot.RecoveryRequired)
+		require.NoError(t, window.Release(ctx))
+		events = append(events, "offline")
+		snapshot, err = vm.InspectSandbox(ctx, id.InstanceRef())
+		require.NoError(t, err)
+		require.False(t, snapshot.RecoveryRequired)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"preflight", "suspend", "released", "offline"}, events)
+	unavailable := errors.New("proxy did not acknowledge suspension")
+	input.SuspendSource = func(context.Context) error { return unavailable }
+	err = vm.RunCapture(ctx, input, nil, func(ctx context.Context, _ *runtimecontract.SnapshotInput, window CaptureWindow) error {
+		return window.Enter(ctx)
+	})
+	require.ErrorIs(t, err, unavailable)
+	require.Nil(t, engine.record.CaptureFence)
 }

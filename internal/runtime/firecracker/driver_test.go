@@ -279,7 +279,8 @@ func newDriverFixture(t *testing.T) *driverFixture {
 		manager: newNetworkManagerForTest(t),
 	}
 	driver := &Driver{
-		profile: profile, config: config, fcVersion: "1.16.1",
+		registry: fixtureRegistry{},
+		profile:  profile, config: config, fcVersion: "1.16.1",
 		runner: runner, launcher: launcher,
 		newClient:           func(string) *Client { return NewClient(server.socket) },
 		identifyCapturePeer: func(context.Context, string, int) (string, error) { return "test-peer", nil },
@@ -1211,7 +1212,7 @@ func TestRecoverRuntimeResourcesRetiresStrictOwnerBeforeCleanup(t *testing.T) {
 
 	unknown := errors.New("owner read-back unavailable")
 	var retirementCalls int
-	retireOwner := func(_ context.Context, metadata *SandboxMetadata) error {
+	retireOwner := func(_ context.Context, metadata runtimecontract.RecoveredSandbox) error {
 		retirementCalls++
 		require.Equal(t, identity, metadata.Config.Identity, "the gate receives the complete persisted owner")
 		require.Equal(t, actionapi.APIVersionV2, metadata.Config.ActionsAPIVersion)
@@ -1223,7 +1224,7 @@ func TestRecoverRuntimeResourcesRetiresStrictOwnerBeforeCleanup(t *testing.T) {
 	require.Equal(t, 1, fixture.manager.Snapshot().Bound)
 	require.Empty(t, fixture.killCalls)
 
-	retireOwner = func(_ context.Context, metadata *SandboxMetadata) error {
+	retireOwner = func(_ context.Context, metadata runtimecontract.RecoveredSandbox) error {
 		require.Equal(t, identity, metadata.Config.Identity)
 		require.Equal(t, actionapi.APIVersionV2, metadata.Config.ActionsAPIVersion)
 		return nil
@@ -1327,10 +1328,10 @@ func TestRecoveryRetriesLiveVMWithUnavailableAPI(t *testing.T) {
 	for range 2 {
 		inventory, err := fixture.driver.Backend().Runtime.Recover(t.Context(), nil)
 		require.NoError(t, err)
-		require.Len(t, inventory, 1)
-		require.True(t, inventory[0].RecoveryRequired)
-		require.Equal(t, runtimecontract.RuntimeUnknown, inventory[0].Observation)
-		require.Equal(t, fixture.sandboxSpec.Identity, inventory[0].Config.Identity)
+		require.Len(t, inventory.Sandboxes, 1)
+		require.True(t, inventory.Sandboxes[0].RecoveryRequired)
+		require.Equal(t, runtimecontract.RuntimeUnknown, inventory.Sandboxes[0].Observation)
+		require.Equal(t, fixture.sandboxSpec.Identity, inventory.Sandboxes[0].Config.Identity)
 		state, loadErr := loadState(directory)
 		require.NoError(t, loadErr)
 		require.Equal(t, PhaseRunning, state.Phase, "temporary API errors must not become a durable terminal failure")
@@ -1371,10 +1372,13 @@ func TestStrictRecoveryRetriesFailedSlotRelease(t *testing.T) {
 	fixture.driver.SetNetworkManager(manager)
 	_, err := fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
 	require.NoError(t, err)
-	retire := func(context.Context, *SandboxMetadata) error { return nil }
+	retire := func(context.Context, runtimecontract.RecoveredSandbox) error { return nil }
 	// A healthy strict VM must not be retired during recovery.
 	require.NoError(t, fixture.driver.RecoverRuntimeResources(context.Background(), nil,
-		func(context.Context, *SandboxMetadata) error { t.Error("retired a healthy VM"); return nil }))
+		func(context.Context, runtimecontract.RecoveredSandbox) error {
+			t.Error("retired a healthy VM")
+			return nil
+		}))
 	fixture.driver.probeProcess = func(int) error { return os.ErrNotExist }
 	directory, err := sandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
 	require.NoError(t, err)
@@ -1869,3 +1873,5 @@ func TestRecoveryDoesNotInspectAnotherFastletPodVM(t *testing.T) {
 	require.NoError(t, fixture.driver.RecoverRuntimeResources(context.Background(), nil, nil))
 	require.FileExists(t, filepath.Join(directory, sandboxMetaName))
 }
+
+func (d *Driver) Backend() runtimecontract.Backend { return d.OpenedRuntime().Backend() }

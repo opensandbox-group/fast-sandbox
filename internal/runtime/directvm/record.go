@@ -67,14 +67,14 @@ func (r *InstanceRecord) Sandbox() *runtimecontract.Sandbox {
 	return result
 }
 
-func projectLiveState(out *runtimecontract.Sandbox, phase Phase, facts AttemptEvidence) {
+func projectLiveState(out *runtimecontract.Sandbox, phase Phase, facts MachineEvidence) {
 	switch {
-	case facts.Exited:
+	case facts.State == MachineExited:
 		out.Phase = string(Stopped)
 		out.Observation = runtimecontract.RuntimeExited
-	case phase == Running && facts.State == runtimecontract.RuntimeRunning:
+	case phase == Running && facts.State == MachineRunning:
 		out.Observation = runtimecontract.RuntimeRunning
-	case phase == Starting && facts.Reachable:
+	case phase == Starting && facts.State != MachineUnreachable:
 		out.Observation = runtimecontract.RuntimeStarting
 	default:
 		out.Observation = runtimecontract.RuntimeUnknown

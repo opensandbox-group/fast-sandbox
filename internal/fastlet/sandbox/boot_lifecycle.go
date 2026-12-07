@@ -18,6 +18,7 @@ import (
 
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const (
@@ -198,7 +199,8 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		// the same regardless of the delivery path.
 		klog.InfoS("sandbox artifacts delivered; booting runtime", "sandboxID", uid, "image", input.Sandbox.Desired.Image)
 		bootCtx, cancel := context.WithTimeout(ctx, imageBootTimeout)
-		result, ensureErr := m.runtime.EnsureSandbox(bootCtx, input)
+		snapshot, ensureErr := m.runtime.EnsureSandbox(bootCtx, runtimecontract.SpecFromInput(input))
+		result := managedSandbox(snapshot)
 		cancel()
 		if ensureErr != nil {
 			if errors.Is(ensureErr, ErrImageNotReady) {

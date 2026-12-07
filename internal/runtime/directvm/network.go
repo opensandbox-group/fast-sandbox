@@ -100,7 +100,7 @@ func ResolveGuestNetwork(slot *fastletnetwork.Slot, guest GuestNetwork) (string,
 	return guest.IP, nil
 }
 
-func (d *DirectVM[Record, BootData]) applyGuestNetwork(ctx context.Context, owner fastletnetwork.Owner, slot *fastletnetwork.Slot, guest *GuestNetwork) error {
+func (d *DirectVM[Record, BootInputs]) applyGuestNetwork(ctx context.Context, owner fastletnetwork.Owner, slot *fastletnetwork.Slot, guest *GuestNetwork) error {
 	if guest == nil {
 		return nil
 	}

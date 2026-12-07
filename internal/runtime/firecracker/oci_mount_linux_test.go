@@ -15,7 +15,7 @@ func TestOCIInstanceBindsSnapshotSpillBeforeLaunch(t *testing.T) {
 		t.Skip("requires a privileged Linux mount namespace")
 	}
 	stateRoot := t.TempDir()
-	driver := &Driver{config: firecrackerConfigForTest(t, stateRoot)}
+	driver := &Driver{registry: fixtureRegistry{}, config: firecrackerConfigForTest(t, stateRoot)}
 	driver.config.JailerPath = "/usr/bin/jailer"
 	spill := t.TempDir()
 	t.Setenv("FAST_SANDBOX_SNAPSHOT_SPILL_DIR", spill)

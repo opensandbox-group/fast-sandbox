@@ -16,11 +16,12 @@ func (r *Driver) Backend() runtimecontract.Backend {
 	adapter := &sandboxRuntime{driver: r}
 	return runtimecontract.Backend{
 		Runtime:      adapter,
-		Capabilities: runtimecontract.Capabilities{CreateOwner: adapter, Cache: r, Access: adapter, ResourceAdmission: r},
+		Capabilities: runtimecontract.Capabilities{Cache: r, ResourceAdmission: r},
 	}
 }
 
-func (a *sandboxRuntime) CheckCreateOwner(ctx context.Context, requested fastletapi.SandboxIdentity) error {
+func (a *sandboxRuntime) CheckCreateOwner(ctx context.Context, ref runtimecontract.SandboxInstanceRef) error {
+	requested := ref.Identity(0)
 	// The first assignment has no superseded Pod. Reassignments can share
 	// the same containerd namespace and container ID with the departed Pod.
 	if requested.AssignmentAttempt <= 1 {
@@ -46,15 +47,20 @@ func (r *Driver) checkPreviousPod(requested, existing fastletapi.SandboxIdentity
 	return runtimecontract.ErrPreviousOwnerPending
 }
 
-func (a *sandboxRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
-	return a.driver.EnsureSandbox(ctx, input)
+func (a *sandboxRuntime) EnsureSandbox(ctx context.Context, spec runtimecontract.SandboxSpec) (*runtimecontract.Sandbox, error) {
+	if spec.Instance.SandboxUID == "" {
+		return nil, runtimecontract.ErrInvalidConfig
+	}
+	return a.driver.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{RequestID: spec.RequestID, Sandbox: spec.Config()})
 }
 
-func (a *sandboxRuntime) ListSandboxes(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
-	return a.driver.ListManagedSandboxes(ctx)
+func (a *sandboxRuntime) ListSandboxes(ctx context.Context) (runtimecontract.Inventory, error) {
+	sandboxes, err := a.driver.ListManagedSandboxes(ctx)
+	return runtimecontract.Inventory{Sandboxes: sandboxes, Complete: err == nil}, err
 }
 
-func (a *sandboxRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+func (a *sandboxRuntime) InspectSandbox(ctx context.Context, instance runtimecontract.SandboxInstanceRef) (*runtimecontract.Sandbox, error) {
+	identity := instance.Identity(0)
 	meta, err := a.driver.InspectSandbox(ctx, identity.SandboxUID)
 	if err != nil {
 		return nil, err
@@ -82,7 +88,8 @@ func applyOwnerObservation(meta *runtimecontract.Sandbox, anchor *ownerRecord) e
 	return nil
 }
 
-func (a *sandboxRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+func (a *sandboxRuntime) DeleteSandbox(ctx context.Context, instance runtimecontract.SandboxInstanceRef) error {
+	identity := instance.Identity(0)
 	unlock := a.driver.lockMutation(identity.SandboxUID)
 	defer unlock()
 	return a.driver.deleteOwnedSandbox(ctx, identity)
@@ -118,6 +125,10 @@ func (r *Driver) deleteOwnedSandbox(ctx context.Context, identity fastletapi.San
 	}
 	if anchor == nil {
 		anchor = &ownerRecord{Identity: identity}
+		if meta != nil {
+			anchor.Identity = meta.Config.Identity
+			anchor.ActionsAPIVersion = meta.Config.ActionsAPIVersion
+		}
 	}
 	anchor.Deleting = true
 	if err := r.writeOwner(*anchor); err != nil {
@@ -126,24 +137,24 @@ func (r *Driver) deleteOwnedSandbox(ctx context.Context, identity fastletapi.San
 	return r.deleteSandboxByUID(ctx, identity.SandboxUID)
 }
 
-func (a *sandboxRuntime) Recover(ctx context.Context, retire runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (a *sandboxRuntime) Recover(ctx context.Context, retire runtimecontract.RetireActionBindings) (runtimecontract.Inventory, error) {
 	inventory, err := a.ListSandboxes(ctx)
-	if err != nil {
-		return nil, err
+	if err != nil || !inventory.Complete {
+		return inventory, err
 	}
 	anchors, err := a.driver.listOwners()
 	if err != nil {
-		return nil, err
+		return runtimecontract.Inventory{}, err
 	}
-	present := make(map[string]*runtimecontract.Sandbox, len(inventory))
-	for _, sandbox := range inventory {
+	present := make(map[string]*runtimecontract.Sandbox, len(inventory.Sandboxes))
+	for _, sandbox := range inventory.Sandboxes {
 		sandbox.RecoveryRequired = sandbox.Observation == runtimecontract.RuntimeUnknown
 		present[sandbox.Config.Identity.SandboxUID] = sandbox
 	}
 	for _, anchor := range anchors {
 		if found := present[anchor.Identity.SandboxUID]; found != nil {
 			if err := applyOwnerObservation(found, &anchor); err != nil {
-				return nil, err
+				return runtimecontract.Inventory{}, err
 			}
 		}
 	}
@@ -158,36 +169,38 @@ func (a *sandboxRuntime) Recover(ctx context.Context, retire runtimecontract.Ret
 			// by Fastlet after the route and Action fences are restored.
 			continue
 		}
-		if retire != nil {
-			meta := &runtimecontract.Sandbox{Config: fastletapi.RuntimeSandboxConfig{
-				Identity: anchor.Identity, ActionsAPIVersion: anchor.ActionsAPIVersion,
-			}}
-			if err := retire(ctx, meta); err != nil {
-				return nil, err
-			}
+		sandbox := runtimecontract.RecoveredSandbox{Config: fastletapi.RuntimeSandboxConfig{
+			Identity: anchor.Identity, ActionsAPIVersion: anchor.ActionsAPIVersion,
+		}}
+		if found != nil {
+			sandbox.Allocation = found.Allocation
 		}
-		if err := a.DeleteSandbox(ctx, anchor.Identity); err != nil {
-			return nil, err
+		if err := retire.BeforeRelease(ctx, sandbox); err != nil {
+			return runtimecontract.Inventory{}, err
+		}
+		if err := a.DeleteSandbox(ctx, anchor.Identity.InstanceRef()); err != nil {
+			return runtimecontract.Inventory{}, err
 		}
 		delete(present, id)
 	}
-	retained := inventory[:0]
-	for _, sandbox := range inventory {
+	retained := inventory.Sandboxes[:0]
+	for _, sandbox := range inventory.Sandboxes {
 		if present[sandbox.Config.Identity.SandboxUID] != nil {
 			retained = append(retained, sandbox)
 		}
 	}
-	inventory = retained
-	if err = a.driver.RecoverRuntimeResources(ctx, inventory, retire); err != nil {
-		return nil, err
+	inventory.Sandboxes = retained
+	if err = a.driver.RecoverRuntimeResources(ctx, inventory.Sandboxes, retire); err != nil {
+		return runtimecontract.Inventory{}, err
 	}
 	return inventory, nil
 }
 
-func (a *sandboxRuntime) GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+func (a *sandboxRuntime) GetAccessDescriptor(ctx context.Context, ref runtimecontract.SandboxInstanceRef) (dataplane.AccessDescriptor, error) {
+	identity := ref.Identity(0)
 	unlock := a.driver.lockMutation(identity.SandboxUID)
 	defer unlock()
-	meta, err := a.InspectSandbox(ctx, identity)
+	meta, err := a.InspectSandbox(ctx, identity.InstanceRef())
 	if err != nil {
 		return dataplane.AccessDescriptor{}, err
 	}

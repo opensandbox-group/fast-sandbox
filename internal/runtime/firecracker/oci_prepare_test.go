@@ -51,7 +51,8 @@ if [ "$1" = delete ]; then
 fi
 cp "$TEST_PREPARE_ROOT/oci/inputs/sandbox-1.json" "$TEST_PREPARE_ROOT/cli-input.json"
 mkdir -p "$home/mnt"
-printf '%s' "$TEST_PREPARE_STATE" > "$home/state.json"
+while [ "$1" != --attachment-owner ]; do shift; done
+printf '{"attachment_owner":"%s",%s' "$2" "${TEST_PREPARE_STATE#?}" > "$home/state.json"
 touch "$home/mnt/vmstate.bin" "$home/mnt/memfile"
 printf '%s' "$TEST_PREPARE_MANIFEST" > "$home/mnt/manifest.json"
 if [ -n "${TEST_PREPARE_BUNDLE:-}" ]; then
@@ -230,7 +231,7 @@ func TestAttachOCIPreservesBasicAuthAndCleansPartialResources(t *testing.T) {
 	for _, mode := range []string{"success", "create-failed", "missing-state", "corrupt-state", "empty-device", "cleanup-failed", "existing-home"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
-			d := &Driver{config: firecrackerConfigForTest(t, root)}
+			d := &Driver{registry: fixtureRegistry{}, config: firecrackerConfigForTest(t, root)}
 			image := "oci://r.example/templates/base:build"
 			installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", RepositoryPrefix: "templates", Username: "reader", Password: "read-secret"})
 			t.Setenv("TEST_OCI_MODE", mode)
@@ -261,7 +262,7 @@ esac
 			if mode == "existing-home" {
 				require.NoError(t, os.MkdirAll(home, 0750))
 			}
-			state, err := d.attachOCI(context.Background(), "sandbox-1", image)
+			state, err := d.attachOCI(context.Background(), "sandbox-1", image, "")
 			if mode == "success" {
 				require.NoError(t, err)
 				require.Equal(t, "/dev/ublkb42", state.Rootfs.Path)
@@ -359,10 +360,10 @@ touch "$TEST_OCI_ROOT/recovered"
 
 func TestOCITokenOnlyCredentialsFailBeforeAttachment(t *testing.T) {
 	root := t.TempDir()
-	d := &Driver{config: firecrackerConfigForTest(t, root)}
+	d := &Driver{registry: fixtureRegistry{}, config: firecrackerConfigForTest(t, root)}
 	image := "oci://r.example/templates/base:build"
 	installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", IdentityToken: "private-token"})
-	_, err := d.attachOCI(context.Background(), "sandbox-1", image)
+	_, err := d.attachOCI(context.Background(), "sandbox-1", image, "")
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.ErrorContains(t, err, "identitytoken-only credentials are not supported")
 	require.NoDirExists(t, filepath.Join(root, "oci/inputs"))
@@ -379,7 +380,7 @@ func TestAttachOCIPropagatesPerRegistryPlainHTTP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "")
 			root := t.TempDir()
-			d := &Driver{config: firecrackerConfigForTest(t, root)}
+			d := &Driver{registry: fixtureRegistry{}, config: firecrackerConfigForTest(t, root)}
 			installOCIRegistryConfig(t, registryconfig.Credential{Host: "bench-registry.ns.svc:5000", PlainHTTP: tc.plainHTTP})
 			bin := t.TempDir()
 			argsOut := filepath.Join(root, "fsb-args.txt")
@@ -393,7 +394,7 @@ printf '{"rootfs_device":{"dev_path":"/dev/ublkb0"}}' > "$TEST_OCI_HOME/state.js
 `), 0755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			state, err := d.attachOCI(context.Background(), "sandbox-1", "oci://bench-registry.ns.svc:5000/templates/py:v1")
+			state, err := d.attachOCI(context.Background(), "sandbox-1", "oci://bench-registry.ns.svc:5000/templates/py:v1", "")
 			require.NoError(t, err)
 			require.Equal(t, "/dev/ublkb0", state.Rootfs.Path)
 			raw, err := os.ReadFile(argsOut)
@@ -419,4 +420,10 @@ func TestPreparedOCIManifestFollowsSharedSnapfiles(t *testing.T) {
 	raw, err := readPreparedOCIManifest(root, "sandbox-1")
 	require.NoError(t, err)
 	require.Equal(t, "shared manifest", string(raw))
+}
+
+type fixtureRegistry struct{}
+
+func (fixtureRegistry) Credentials(ref string) (registryconfig.Credential, bool, error) {
+	return defaultRegistryProvider().Credentials(ref)
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -13,14 +15,19 @@ import (
 )
 
 func newDeleteCommand() *cobra.Command {
-	return &cobra.Command{
+	var storageOnly bool
+	var owner string
+	command := &cobra.Command{
 		Use:   "delete <sandbox_id>",
 		Short: "Stop a microVM and release its devices and state",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDelete(cmd.Context(), args[0])
+			return deleteOwned(cmd.Context(), args[0], storageOnly, owner)
 		},
 	}
+	command.Flags().BoolVar(&storageOnly, "storage-only", false, "release disks after the external runtime has confirmed exit")
+	command.Flags().StringVar(&owner, "attachment-owner", "", "expected external runtime incarnation")
+	return command
 }
 
 // firecrackerStopGrace is how long Firecracker gets to exit on SIGTERM before
@@ -32,7 +39,7 @@ const firecrackerStopGrace = 3 * time.Second
 // keeps state.json (and the writable upper), so delete can simply be re-run
 // (ADR-009). It also cleans up after a create that crashed before writing a
 // complete state: teardown derives every resource from the sandbox id.
-func runDelete(ctx context.Context, sandboxID string) error {
+func deleteOwned(ctx context.Context, sandboxID string, storageOnly bool, owner string) error {
 	if err := validateSandboxID(sandboxID); err != nil {
 		return err
 	}
@@ -48,7 +55,13 @@ func runDelete(ctx context.Context, sandboxID string) error {
 		if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("read ownership for sandbox %q: %w", sandboxID, err)
 		}
+		if storageOnly && owner != "" {
+			return removeUncommittedClaim(layout)
+		}
 		if !pathExists(layout.home) && !pathExists(layout.runtime) {
+			if storageOnly {
+				return nil
+			}
 			return fmt.Errorf("sandbox %q not found", sandboxID)
 		}
 		state = sandboxState{SandboxID: sandboxID}
@@ -56,8 +69,11 @@ func runDelete(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("sandbox state owner %q does not match %q", state.SandboxID, sandboxID)
 	}
 
+	if err := checkDeleteOwner(state, storageOnly, owner); err != nil {
+		return err
+	}
 	ublkd := newUblkdClient(global.ublkdSocket)
-	if err := releaseSandbox(ctx, ublkd, layout, &state); err != nil {
+	if err := releaseOwnedResources(ctx, ublkd, layout, &state, storageOnly); err != nil {
 		return fmt.Errorf("delete sandbox %q is incomplete; state kept, re-run delete to retry: %w", sandboxID, err)
 	}
 	if err := removeSandboxDirs(layout); err != nil {
@@ -67,6 +83,51 @@ func runDelete(ctx context.Context, sandboxID string) error {
 		fmt.Fprintf(os.Stderr, "warning: prune shared snapfiles: %v\n", err)
 	}
 	fmt.Printf("sandbox %s deleted\n", sandboxID)
+	return nil
+}
+
+// The CLI holds its attachment lock here. A crash before the first owner
+// commit can only leave the newly claimed directories and a temporary write.
+func removeUncommittedClaim(layout sandboxLayout) error {
+	var removable []string
+	for _, dir := range []string{layout.runtime, layout.home} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("uncommitted claim is not a directory: %s", dir)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if dir != layout.home || !strings.HasPrefix(entry.Name(), ".write-") || !strings.HasSuffix(entry.Name(), ".tmp") || !entry.Type().IsRegular() {
+				return fmt.Errorf("uncommitted claim retains unverified resources at %s", dir)
+			}
+			removable = append(removable, filepath.Join(dir, entry.Name()))
+		}
+		removable = append(removable, dir)
+	}
+	for _, entry := range removable {
+		if err := os.Remove(entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkDeleteOwner(state sandboxState, storageOnly bool, owner string) error {
+	if state.Owner != owner || owner != "" && !storageOnly {
+		return fmt.Errorf("attachment owner mismatch for %s", state.SandboxID)
+	}
+	if storageOnly && state.Firecracker != nil {
+		return fmt.Errorf("VM is owned by fsb-vm for %s", state.SandboxID)
+	}
 	return nil
 }
 
@@ -84,6 +145,10 @@ type sandboxStorageReleaser interface {
 // releaseSandbox composes process teardown with storage cleanup for delete and
 // create rollback. Stop must prove that the VM is no longer using its devices.
 func releaseSandbox(ctx context.Context, ublkd sandboxStorageReleaser, layout sandboxLayout, state *sandboxState) error {
+	return releaseOwnedResources(ctx, ublkd, layout, state, state.Owner != "")
+}
+
+func releaseOwnedResources(ctx context.Context, ublkd sandboxStorageReleaser, layout sandboxLayout, state *sandboxState, storageOnly bool) error {
 	alias, err := sharedSnapfilesAlias(layout.home)
 	if err != nil {
 		return err
@@ -97,6 +162,9 @@ func releaseSandbox(ctx context.Context, ublkd sandboxStorageReleaser, layout sa
 	state.Phase = phaseDeleting
 	if err := persistDeleteState(layout, state); err != nil {
 		return err
+	}
+	if storageOnly {
+		return releaseSandboxStorage(ctx, ublkd, layout, state)
 	}
 	if err := stopFirecracker(state.Firecracker, layout.apiSocket); err != nil {
 		return fmt.Errorf("stop firecracker: %w", err)

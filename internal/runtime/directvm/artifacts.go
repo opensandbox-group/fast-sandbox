@@ -20,26 +20,31 @@ type DiskAttachment struct {
 	BlockDevice bool
 }
 
-type PreparedBoot[BootData any] struct {
-	Mode           BootMode
-	Data           BootData
-	GuestNetwork   *GuestNetwork
-	PlatformState  PlatformState
-	AttachedRootfs *DiskAttachment
+type PreparedBoot[BootInputs any] struct {
+	Mode          BootMode
+	Inputs        BootInputs
+	GuestNetwork  *GuestNetwork
+	PlatformState PlatformState
+	Disk          DiskAttachment
 }
 
 // ArtifactStore owns boot inputs up to release by the exact attempt. Some
 // formats, such as a joint rootfs/snapfiles attachment, also own the writable
 // disk. A lost preparation response is recovered by VMRef, even without
 // PreparedBoot.
-type ArtifactStore[BootData any] interface {
+type ArtifactStore[BootInputs any] interface {
 	Source(fastletapi.RuntimeSandboxConfig) (ArtifactRef, error)
 	ResolveBoot(context.Context, fastletapi.RuntimeSandboxConfig) (ArtifactRef, error)
-	PrepareBoot(context.Context, VMRef, ArtifactRef, fastletapi.RuntimeSandboxConfig) (PreparedBoot[BootData], error)
+	PrepareBoot(context.Context, VMRef, ArtifactRef, fastletapi.RuntimeSandboxConfig) (PreparedBoot[BootInputs], error)
 	RecoverBoot(context.Context, VMRef, ArtifactRef) (PlatformState, error)
 	ReleaseBoot(context.Context, VMRef, ArtifactRef) error
 	ConfirmPreviousOwnerAbsent(context.Context, VMRef) error
-	Storage(ArtifactRef) InstanceStorage
+}
+
+// RootfsCutter holds the verified attachment from binding through a frozen cut.
+type RootfsCutter interface {
+	Cut(context.Context, string) error
+	Close()
 }
 
 type InstanceStorage interface {

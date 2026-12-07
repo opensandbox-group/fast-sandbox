@@ -423,7 +423,7 @@ func TestDeletePreservesUnverifiedAttachmentState(t *testing.T) {
 		t.Run(invalid.name, func(t *testing.T) {
 			layout, _ := newReleaseFixture(t)
 			require.NoError(t, os.WriteFile(statePath(layout.home), []byte(invalid.record), 0600))
-			require.ErrorContains(t, runDelete(t.Context(), "sb"), invalid.expect)
+			require.ErrorContains(t, deleteOwned(t.Context(), "sb", false, ""), invalid.expect)
 			preserved, err := os.ReadFile(statePath(layout.home))
 			require.NoError(t, err)
 			require.Equal(t, invalid.record, string(preserved))
@@ -873,4 +873,34 @@ func TestInjectionPreservesGuestHostsAndConfinesSymlinks(t *testing.T) {
 			require.Equal(t, "host-private", string(raw))
 		})
 	}
+}
+
+func TestExternalAttachmentRetirementRequiresExactOwner(t *testing.T) {
+	state := sandboxState{SandboxID: "same-uid"}
+	state.Owner = "incarnation-two"
+	require.Error(t, checkDeleteOwner(state, true, "incarnation-one"))
+	require.Error(t, checkDeleteOwner(state, false, ""))
+	require.NoError(t, checkDeleteOwner(state, true, "incarnation-two"))
+	state.Firecracker = &processRecord{PID: 100}
+	require.Error(t, checkDeleteOwner(state, true, "incarnation-two"))
+	state = sandboxState{SandboxID: "legacy"}
+	require.NoError(t, checkDeleteOwner(state, true, ""))
+	require.Error(t, checkDeleteOwner(state, true, "new"))
+}
+
+func TestExternalAttachmentRecoveryMayRemoveAnUncommittedClaim(t *testing.T) {
+	withSandboxRoots(t)
+	layout := newSandboxLayout("source")
+	require.NoError(t, claimSandbox(layout, "source"))
+	require.NoError(t, os.WriteFile(filepath.Join(layout.home, ".write-incomplete.tmp"), nil, 0600))
+	require.NoError(t, deleteOwned(t.Context(), "source", true, "original-instance"))
+	require.NoDirExists(t, layout.home)
+	require.NoDirExists(t, layout.runtime)
+
+	require.NoError(t, claimSandbox(layout, "source"))
+	config := filepath.Join(layout.home, "rootfs.config.v1.json")
+	require.NoError(t, os.WriteFile(config, nil, 0600))
+	require.ErrorContains(t, deleteOwned(t.Context(), "source", true, "original-instance"), "unverified resources")
+	require.FileExists(t, config)
+	require.DirExists(t, layout.runtime)
 }

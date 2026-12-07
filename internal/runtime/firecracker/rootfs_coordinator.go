@@ -22,6 +22,7 @@ import (
 	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 )
 
@@ -46,7 +47,7 @@ type productionCaptureLease struct {
 	record     captureRecord
 	journal    *captureJournal
 	boundary   rootfsCaptureBoundary
-	attachment verifiedRootfsAttachment
+	attachment directvm.RootfsCutter
 }
 
 func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRecord) error {
@@ -131,6 +132,9 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 		if err != nil {
 			return rootfsCaptureBoundary{}, err
 		}
+		if l.attachment != nil {
+			l.attachment.Close()
+		}
 		l.attachment = attachment
 	}
 	state, err := l.client.VMState(ctx)
@@ -142,18 +146,25 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 	}
 	return l.boundary, nil
 }
-func (l *productionCaptureLease) cutRootfs(staging string, virtualSizeBytes int64, policy upperCopyPolicy) func(context.Context) error {
-	return func(ctx context.Context) error {
-		return l.attachment.cut(ctx, staging, virtualSizeBytes, policy)
+func (l *productionCaptureLease) cutRootfs(ctx context.Context) error {
+	if l.attachment == nil {
+		return errors.New("rootfs cut requires a verified storage attachment")
 	}
+	return l.attachment.Cut(ctx, l.record.Staging)
 }
 
 func (l *productionCaptureLease) VMState(ctx context.Context) (string, error) {
 	return l.client.VMState(ctx)
 }
 func (l *productionCaptureLease) Resume(ctx context.Context) error { return l.client.Resume(ctx) }
-func (l *productionCaptureLease) Release() error                   { return nil } // This adapter does not own the lock; the coordinator releases the outer lock after the staging handoff.
-func (l *productionCaptureLease) Quarantine(err error) error       { return l.journal.Quarantine(err) }
+func (l *productionCaptureLease) Release() error {
+	if l.attachment != nil {
+		l.attachment.Close()
+		l.attachment = nil
+	}
+	return nil
+}
+func (l *productionCaptureLease) Quarantine(err error) error { return l.journal.Quarantine(err) }
 
 func (d *Driver) captureGuest(ctx context.Context, state *SandboxState, m artifacts.VMManifest, c *Client) (guestcontrol.Client, guestcontrol.Response, error) {
 	var empty guestcontrol.Response
@@ -200,7 +211,7 @@ func resolveCaptureGuest(ctx context.Context, state *SandboxState, m artifacts.V
 	return guestcontrol.Client{SocketPath: socket, Port: m.GuestControl.Port, Timeout: 2 * time.Second}, nil
 }
 
-func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (_ stagedSnapshot, resultErr error) {
+func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput, window directvm.CaptureWindow) (_ stagedSnapshot, resultErr error) {
 	d := c.driver
 	if err := validateRootfsSnapshotInput(input); err != nil {
 		return stagedSnapshot{}, err
@@ -244,6 +255,9 @@ func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runt
 	if captureErr = d.cleanupSnapshotStaging(ctx, plan.staging); captureErr != nil {
 		return stagedSnapshot{}, captureErr
 	}
+	if err := window.Enter(ctx); err != nil {
+		return stagedSnapshot{}, err
+	}
 	record := captureRecord{Owner: &state.Config.Identity, Incarnation: identity, Device: device.Name(), Staging: plan.staging, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: input.SnapshotID, LeaseMillis: 10000}}
 	journal, err := prepareDeviceJournal(dir, &record, device, native)
 	if err != nil {
@@ -263,23 +277,34 @@ func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runt
 		return stagedSnapshot{}, captureErr
 	}
 	lease := &productionCaptureLease{driver: d, state: state, client: client, device: device, record: record, journal: journal}
+	defer func() { resultErr = errors.Join(resultErr, lease.Release()) }()
 	tx := rootfsCapture{
 		Progress: journal, Lease: lease, VM: client, Guest: guest, Request: record.Request, RecoveryTimeout: 10 * time.Second,
 	}
 	if native {
 		captureErr = captureNativeRootfs(captureCtx, tx, device, plan.staging)
 	} else {
-		captureErr = captureRootfsUpper(captureCtx, tx, device, lease.cutRootfs(plan.staging, manifest.Machine.RootfsSizeMiB<<20, d.upperCopyPolicy()))
+		captureErr = captureRootfsUpper(captureCtx, tx, device, lease.cutRootfs)
 	}
 	finishCapture(captureErr)
 	finishCapture = nil
 	if captureErr != nil {
 		return stagedSnapshot{}, captureErr
 	}
-	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
-	publication, err := d.prepareRootfsPublication(ctx, &plan, raw, manifest, native, state.Config.Limits)
-	if err != nil {
+	if err := window.Release(ctx); err != nil {
 		return stagedSnapshot{}, err
+	}
+	// Once ownership and destination are fixed, pack/upload consume independent staging without holding the source lifecycle lock.
+	if err := d.stageTemplateState(ctx, plan.sandboxID, plan.staging); err != nil {
+		return stagedSnapshot{}, err
+	}
+	var destination *ociPublication
+	if !native {
+		publication, err := prepareOCIPublication(plan)
+		if err != nil {
+			return stagedSnapshot{}, err
+		}
+		destination = &publication
 	}
 	journal.record.PublicationOwned = true
 	if err = journal.persist(); err != nil {
@@ -287,11 +312,8 @@ func (c *snapshotCapture) captureRootfsSnapshot(ctx context.Context, input *runt
 		return stagedSnapshot{}, err
 	}
 	publicationOwned = true
-	var destination *ociPublication
-	if !native {
-		destination = &publication
-	}
 	artifact := stagedArtifact(plan, upperBytes, true, destination)
+	artifact.Publication.rootfsManifest = &rootfsManifestInputs{raw: raw, manifest: manifest, limits: state.Config.Limits}
 	if state.Config.Limits.CPU != "" || state.Config.Limits.Memory != "" {
 		artifact.ResourceLimits = &fastletapi.SandboxResourceVector{CPU: state.Config.Limits.CPU, Memory: state.Config.Limits.Memory}
 	}
@@ -593,20 +615,10 @@ func (d *Driver) cleanupUnpublishedCapture(ctx context.Context, state *SandboxSt
 	return d.cleanupSnapshotStaging(ctx, expected)
 }
 
-// If template file or publication ownership preparation fails, the capture coordinator remains responsible for reclaiming the copy.
-func (d *Driver) prepareRootfsPublication(ctx context.Context, plan *dumpPlan, raw []byte, manifest artifacts.VMManifest, native bool, limits fastletapi.SandboxRuntimeLimits) (ociPublication, error) {
-	if err := d.stageTemplateState(ctx, plan.sandboxID, plan.staging); err != nil {
-		return ociPublication{}, err
-	}
-	verified, err := writeRootfsCapturedManifest(plan.staging, raw, manifest, limits)
-	if err != nil {
-		return ociPublication{}, err
-	}
-	plan.verifiedFiles = verified
-	if native {
-		return ociPublication{}, nil
-	}
-	return prepareOCIPublication(*plan)
+type rootfsManifestInputs struct {
+	raw      []byte
+	manifest artifacts.VMManifest
+	limits   fastletapi.SandboxRuntimeLimits
 }
 
 func qualifyBootKernel(actual, qualified string) error {

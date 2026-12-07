@@ -25,6 +25,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // Kill a separate process running the real DirectVM backend. A file barrier
@@ -98,7 +99,7 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 			defer network.Close(context.Background())
 			defer driver.Close()
 			backend := driver.Backend()
-			defer backend.Runtime.DeleteSandbox(context.Background(), spec.Identity)
+			defer backend.Runtime.DeleteSandbox(context.Background(), spec.Identity.InstanceRef())
 			layout := ociSandboxLayout(driver.ociRoot(), sandboxID)
 			attachedBefore, err := layout.ReadState()
 			require.NoError(t, err)
@@ -107,19 +108,19 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 			require.NoError(t, err)
 
 			if original.CaptureFence != nil {
-				observed, err := backend.Runtime.InspectSandbox(ctx, spec.Identity)
+				observed, err := backend.Runtime.InspectSandbox(ctx, spec.Identity.InstanceRef())
 				require.NoError(t, err)
 				require.True(t, observed.RecoveryRequired)
-				_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, spec.Identity)
+				_, err = backend.Runtime.GetAccessDescriptor(ctx, spec.Identity.InstanceRef())
 				require.ErrorIs(t, err, runtimecontract.ErrNetworkUnavailable)
 				stale := spec.Identity
 				stale.AssignmentAttempt--
-				require.ErrorIs(t, backend.Runtime.DeleteSandbox(ctx, stale), runtimecontract.ErrSandboxIdentityMismatch)
+				require.ErrorIs(t, backend.Runtime.DeleteSandbox(ctx, stale.InstanceRef()), runtimecontract.ErrSandboxIdentityMismatch)
 			}
 			inventory, err := backend.Runtime.Recover(ctx, nil)
 			require.NoError(t, err)
 			if boundary == "before-load" {
-				require.Empty(t, inventory)
+				require.Empty(t, inventory.Sandboxes)
 				require.True(t, driver.recordedVMMExited(original))
 				require.NoDirExists(t, runtimeDir)
 				require.NoDirExists(t, layout.Home)
@@ -129,8 +130,8 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 					original.PID, original.Allocation.Network.SlotID, attachedBefore.Rootfs.Path)
 				return
 			}
-			require.Len(t, inventory, 1)
-			recovered := inventory[0]
+			require.Len(t, inventory.Sandboxes, 1)
+			recovered := inventory.Sandboxes[0]
 			require.Equal(t, spec.Identity, recovered.Config.Identity)
 			require.Equal(t, original.PID, recovered.PID)
 			if original.CaptureFence != nil {
@@ -186,15 +187,15 @@ func TestFirecrackerRunningCommitRecoveryE2E(t *testing.T) {
 					_, err = backend.Runtime.Recover(ctx, nil)
 					require.NoError(t, err)
 				}
-				replayed, err := backend.Runtime.EnsureSandbox(ctx, ensureInput(spec))
+				replayed, err := backend.Runtime.EnsureSandbox(ctx, runtimecontract.SpecFromInput(ensureInput(spec)))
 				require.NoError(t, err)
 				require.Equal(t, original.PID, replayed.PID)
-				_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, spec.Identity)
+				_, err = backend.Runtime.GetAccessDescriptor(ctx, spec.Identity.InstanceRef())
 				require.NoError(t, err)
 			}
 			t.Logf("SIGKILL %s durable Running: child=%d VM=%d phase=%s slot=%s disk=%s owner=%s", boundary,
 				cmd.Process.Pid, recovered.PID, recovered.Observation, slot.ID, attachedAfter.Rootfs.Path, slot.Owner.RuntimeInstanceID)
-			require.NoError(t, backend.Runtime.DeleteSandbox(ctx, spec.Identity))
+			require.NoError(t, backend.Runtime.DeleteSandbox(ctx, spec.Identity.InstanceRef()))
 			_, found := network.Lookup(sandboxID)
 			require.False(t, found)
 			require.NoDirExists(t, layout.Home)
@@ -216,13 +217,13 @@ func assertHeldRestore(t *testing.T, ctx context.Context, backend runtimecontrac
 	require.Equal(t, runtimecontract.RuntimeUnknown, recovered.Observation)
 	require.True(t, recovered.BootRecoveryPending)
 	require.ErrorContains(t, backend.Capabilities.LiveRecovery.ReconcileSandbox(ctx, spec.Identity), "boot could not be verified")
-	again, err := backend.Runtime.EnsureSandbox(ctx, ensureInput(spec))
+	again, err := backend.Runtime.EnsureSandbox(ctx, runtimecontract.SpecFromInput(ensureInput(spec)))
 	require.NoError(t, err)
 	require.Equal(t, spec.Identity, again.Config.Identity)
 	require.Equal(t, pid, again.PID)
 	require.Equal(t, runtimecontract.RuntimeUnknown, again.Observation)
 	require.True(t, again.RecoveryRequired)
-	_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, spec.Identity)
+	_, err = backend.Runtime.GetAccessDescriptor(ctx, spec.Identity.InstanceRef())
 	require.ErrorIs(t, err, runtimecontract.ErrNetworkUnavailable)
 }
 
@@ -272,7 +273,7 @@ func runFirecrackerRecoveryChild(t *testing.T, ctx context.Context, root, image,
 			return c
 		}
 	}
-	_, err := driver.Backend().Runtime.EnsureSandbox(ctx, ensureInput(spec))
+	_, err := driver.Backend().Runtime.EnsureSandbox(ctx, runtimecontract.SpecFromInput(ensureInput(spec)))
 	require.NoError(t, err)
 	if boundary == "after" {
 		require.NoError(t, hold())
@@ -285,7 +286,8 @@ func runFirecrackerRecoveryChild(t *testing.T, ctx context.Context, root, image,
 	if boundary == "capture-terminal" {
 		input.Mode = fastletapi.SnapshotModeRootfsOnly
 	}
-	require.NoError(t, driver.coordinator().RunCapture(ctx, input, nil, func(ctx context.Context, _ *runtimecontract.SnapshotInput) error {
+	require.NoError(t, driver.coordinator().RunCapture(ctx, input, nil, func(ctx context.Context, _ *runtimecontract.SnapshotInput, window directvm.CaptureWindow) error {
+		require.NoError(t, window.Enter(ctx))
 		directory := filepath.Join(root, sandboxStateDir, input.SandboxID)
 		state, err := loadState(directory)
 		require.NoError(t, err)

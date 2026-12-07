@@ -43,6 +43,7 @@ const (
 // runtime configuration separate from Driver-produced allocation state so
 // restart recovery preserves both authority boundaries.
 type SandboxState struct {
+	AttachmentOwner string `json:"attachmentOwner,omitempty"`
 	InstanceRecord
 	BootMachine       *artifacts.VMMachine             `json:"bootMachine,omitempty"`
 	VMM               *firecrackervmm.Selection        `json:"vmm,omitempty"`

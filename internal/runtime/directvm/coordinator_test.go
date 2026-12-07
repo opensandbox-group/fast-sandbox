@@ -32,7 +32,7 @@ func (b *testBootStore) PrepareBoot(_ context.Context, _ VMRef, _ ArtifactRef, _
 	}
 	b.disk = true
 	b.engine.stages = append(b.engine.stages, "attach")
-	return PreparedBoot[struct{}]{Mode: BootCold, AttachedRootfs: &DiskAttachment{Path: "/test/rootfs", BlockDevice: true}}, nil
+	return PreparedBoot[struct{}]{Mode: BootCold, Disk: DiskAttachment{Path: "/test/rootfs", BlockDevice: true}}, nil
 }
 
 func (b *testBootStore) RecoverBoot(_ context.Context, vm VMRef, _ ArtifactRef) (PlatformState, error) {
@@ -51,8 +51,6 @@ func (b *testBootStore) ReleaseBoot(ctx context.Context, vm VMRef, source Artifa
 }
 
 func (*testBootStore) ConfirmPreviousOwnerAbsent(context.Context, VMRef) error { return nil }
-
-func (*testBootStore) Storage(ArtifactRef) InstanceStorage { return nil }
 
 func (e *testEngine) Current(ctx context.Context, _ string) (*InstanceRecord, error) {
 	if e.record == nil {
@@ -79,7 +77,7 @@ type fakeVM struct {
 	loseLaunchResponse bool
 }
 
-func (*fakeVM) NewInstance(config fastletapi.RuntimeSandboxConfig) (*InstanceRecord, error) {
+func (*testEngine) NewInstance(config fastletapi.RuntimeSandboxConfig) (*InstanceRecord, error) {
 	return &InstanceRecord{Config: config}, nil
 }
 
@@ -90,13 +88,13 @@ func (v *fakeVM) PrepareLaunch(_ context.Context, input LaunchInputs[*InstanceRe
 	return (*fakeLaunch)(v), nil
 }
 
-func (v *fakeVM) InspectAttempt(context.Context, *InstanceRecord) AttemptEvidence {
+func (v *fakeVM) InspectAttempt(context.Context, *InstanceRecord) MachineEvidence {
 	if !v.running {
-		return AttemptEvidence{Exited: true}
+		return MachineEvidence{State: MachineExited}
 	}
-	return AttemptEvidence{
-		PID: 1337, State: runtimecontract.RuntimeRunning, Reachable: true,
-		LaunchRecorded: true, ProcessRecorded: true, VerifyBoot: true,
+	return MachineEvidence{
+		PID: 1337, State: MachineRunning,
+		Launch: LaunchIdentified, CanVerifyBoot: true,
 	}
 }
 
@@ -193,13 +191,13 @@ func TestDirectVMRecoversLostLaunchAndRejectsStaleDelete(t *testing.T) {
 	engine := &fakeVM{testEngine: &testEngine{}, loseLaunchResponse: true}
 	artifacts, slots := &testBootStore{engine: engine.testEngine}, &testSlots{}
 	vm := DirectVM[*InstanceRecord, struct{}]{
-		Instances: engine.testEngine, Adapter: engine, Artifacts: artifacts, Network: slots, PodUID: "pod",
+		Instances: engine.testEngine, Engine: engine, Artifacts: artifacts, Network: slots, PodUID: "pod",
 	}
 	identity := fastletapi.SandboxIdentity{
 		Namespace: "ns", SandboxUID: "example", FastletPodUID: "pod", InstanceGeneration: 1, RuntimeInstanceID: "instance", AssignmentAttempt: 2,
 	}
 	input := &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{Identity: identity}}
-	_, err := vm.EnsureSandbox(ctx, input)
+	_, err := vm.EnsureSandbox(ctx, runtimecontract.SpecFromInput(input))
 	var hold *BootFailure
 	require.ErrorAs(t, err, &hold)
 	require.ErrorContains(t, err, "launch reply lost")
@@ -209,28 +207,30 @@ func TestDirectVMRecoversLostLaunchAndRejectsStaleDelete(t *testing.T) {
 	require.Zero(t, slots.release)
 
 	restarted := DirectVM[*InstanceRecord, struct{}]{
-		Instances: engine.testEngine, Adapter: engine, Artifacts: artifacts, Network: slots, PodUID: "pod",
+		Instances: engine.testEngine, Engine: engine, Artifacts: artifacts, Network: slots, PodUID: "pod",
 	}
 	inventory, err := restarted.Recover(ctx, nil)
 	require.NoError(t, err)
-	require.Len(t, inventory, 1)
-	require.Equal(t, identity, inventory[0].Config.Identity)
-	require.Equal(t, runtimecontract.RuntimeRunning, inventory[0].Observation)
-	require.Equal(t, "slot", inventory[0].Allocation.Network.SlotID)
-	require.Equal(t, 1337, inventory[0].PID)
+	require.Len(t, inventory.Sandboxes, 1)
+	require.Equal(t, identity, inventory.Sandboxes[0].Config.Identity)
+	require.Equal(t, runtimecontract.RuntimeRunning, inventory.Sandboxes[0].Observation)
+	require.Equal(t, "slot", inventory.Sandboxes[0].Allocation.Network.SlotID)
+	require.Equal(t, 1337, inventory.Sandboxes[0].PID)
 
-	again, err := restarted.EnsureSandbox(ctx, input)
+	input.Sandbox.Identity.RouteGeneration++
+	require.Equal(t, identity.InstanceRef(), input.Sandbox.Identity.InstanceRef())
+	again, err := restarted.EnsureSandbox(ctx, runtimecontract.SpecFromInput(input))
 	require.NoError(t, err)
 	require.Equal(t, identity, again.Config.Identity)
 	require.Equal(t, 1, engine.launches)
 	stale := identity
 	stale.AssignmentAttempt--
-	require.ErrorIs(t, restarted.DeleteSandbox(ctx, stale), runtimecontract.ErrSandboxIdentityMismatch)
+	require.ErrorIs(t, restarted.DeleteSandbox(ctx, stale.InstanceRef()), runtimecontract.ErrSandboxIdentityMismatch)
 	require.True(t, engine.running)
 	require.True(t, artifacts.disk)
 	require.Zero(t, slots.release)
 
-	require.NoError(t, restarted.DeleteSandbox(ctx, identity))
+	require.NoError(t, restarted.DeleteSandbox(ctx, identity.InstanceRef()))
 	require.False(t, engine.running)
 	require.False(t, artifacts.disk)
 	require.Equal(t, 1, slots.release)

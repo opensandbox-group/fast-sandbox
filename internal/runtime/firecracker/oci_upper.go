@@ -18,11 +18,9 @@ import (
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
-	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocistorage"
 	"fast-sandbox/internal/ocitemplate"
-	"fast-sandbox/internal/ublkd"
 )
 
 // How the frozen upper reached staging. reflink is a metadata-only clone;
@@ -94,60 +92,11 @@ func probeReflinkDir(dir string) bool {
 	return reflinkOnly(src, dst) == nil
 }
 
-// captureOCIUpper runs after the capture transaction drains and flushes the
-// drive while vCPUs are paused. ctx records tracing but cannot cancel a cut
-// once it has started.
-func captureOCIUpper(ctx context.Context, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
-	layout := ociSandboxLayout(ociRoot, sandboxID)
-	raw, err := layout.ReadManifest()
-	if err != nil {
-		return err
-	}
-	manifest, err := artifacts.DecodeVMManifest(raw)
-	if err != nil {
-		return err
-	}
-	return stageOCIUpper(ctx, layout, staging, manifest.Machine.RootfsSizeMiB<<20, policy)
-}
-
-// verifiedRootfsAttachment binds a cut to the same storage-owned device
-// verified against the engine's open rootfs descriptor.
-type verifiedRootfsAttachment struct {
-	layout ocistorage.Layout
-}
-
-func (a *bootArtifacts) captureAttachment(ctx context.Context, record *SandboxState, device *os.File) (verifiedRootfsAttachment, error) {
+func (a *bootArtifacts) captureAttachment(ctx context.Context, record *SandboxState, device *os.File) (*ocistorage.RootfsCutter, error) {
 	layout := ociSandboxLayout(a.driver.ociRoot(), record.Config.Identity.SandboxUID)
-	held, err := device.Stat()
-	if err != nil {
-		return verifiedRootfsAttachment{}, err
-	}
-	devices, err := ublkd.ListSocket(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
-	if err != nil {
-		return verifiedRootfsAttachment{}, err
-	}
-	for _, current := range devices {
-		if current.Config != layout.RootfsConfig || !current.Writable || current.State != "running" || current.Mode != "exclusive" {
-			continue
-		}
-		if info, err := os.Stat(current.Dev); err == nil && os.SameFile(info, held) {
-			return verifiedRootfsAttachment{layout: layout}, nil
-		}
-	}
-	return verifiedRootfsAttachment{}, errors.New("OverlayBD device is not exclusively bound to the captured upper config")
-}
-
-func (a verifiedRootfsAttachment) cut(ctx context.Context, staging string, virtualSizeBytes int64, policy upperCopyPolicy) error {
-	if a.layout.Home == "" {
-		return errors.New("rootfs cut requires a verified OverlayBD attachment")
-	}
-	return stageOCIUpper(ctx, a.layout, staging, virtualSizeBytes, policy)
-}
-
-func stageOCIUpper(ctx context.Context, layout ocistorage.Layout, staging string, virtualSizeBytes int64, policy upperCopyPolicy) error {
-	return layout.StageRootfsUpper(ctx, staging, virtualSizeBytes, func(ctx context.Context, source, target string) error {
-		return copyFrozenUpperFile(ctx, source, target, policy)
-	})
+	policy := a.driver.upperCopyPolicy()
+	return layout.BindRootfs(ctx, record.AttachmentOwner, device, a.driver.overlaySocket,
+		func(ctx context.Context, src, dst string) error { return copyFrozenUpperFile(ctx, src, dst, policy) })
 }
 
 // copyFrozenUpperFile stages one frozen upper file under its own stage. The

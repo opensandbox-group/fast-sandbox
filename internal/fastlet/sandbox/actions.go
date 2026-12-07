@@ -112,15 +112,19 @@ func desiredActionInputs(bindings []fastletapi.ActionBindingInput) []fastletacti
 }
 
 func actionAttachment(metadata *SandboxMetadata) fastletaction.Attachment {
-	identity := metadata.Config.Identity
-	network := metadata.Allocation.Network
+	return actionAttachmentFromRecord(metadata.Config, metadata.Allocation, metadata.Recovered)
+}
+
+func actionAttachmentFromRecord(config fastletapi.RuntimeSandboxConfig, allocation fastletapi.RuntimeAllocation, recovered bool) fastletaction.Attachment {
+	identity := config.Identity
+	network := allocation.Network
 	return fastletaction.Attachment{
-		ID: actionAttachmentID(metadata), APIVersion: effectiveSandboxActionAPIVersion(metadata.Config.ActionsAPIVersion),
+		ID: attachmentIDForIdentity(identity), APIVersion: effectiveSandboxActionAPIVersion(config.ActionsAPIVersion),
 		FastletPodUID: identity.FastletPodUID, InstanceGeneration: identity.InstanceGeneration,
 		AssignmentAttempt: identity.AssignmentAttempt, RuntimeInstanceID: identity.RuntimeInstanceID, RouteGeneration: identity.RouteGeneration,
 		SandboxUID: identity.SandboxUID, SandboxName: identity.Name, Namespace: identity.Namespace,
-		Restored:  metadata.Config.Desired.Restore != nil,
-		Recovered: metadata.Recovered,
+		Restored:  config.Desired.Restore != nil,
+		Recovered: recovered,
 		IP:        network.IP, Gateway: network.Gateway, NetNSPath: network.NamespacePath,
 		PrivateCIDR: network.PrivateCIDR, HostVeth: network.HostVeth,
 	}
@@ -183,7 +187,10 @@ func (m *SandboxManager) recordActionHook(ctx context.Context, metadata *Sandbox
 // actionAttachmentID is deliberately opaque outside Fastlet. It changes when
 // the concrete runtime, assignment, or published route is replaced.
 func actionAttachmentID(metadata *SandboxMetadata) string {
-	identity := metadata.Config.Identity
+	return attachmentIDForIdentity(metadata.Config.Identity)
+}
+
+func attachmentIDForIdentity(identity fastletapi.SandboxIdentity) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%s",
 		identity.FastletPodUID, identity.AssignmentAttempt, identity.InstanceGeneration,
 		identity.RouteGeneration, identity.RuntimeInstanceID)))
@@ -291,7 +298,7 @@ func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected 
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("remove route after FailSandbox: %v", err))
 		return
 	}
-	if err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity); err != nil {
+	if err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity.InstanceRef()); err != nil {
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("delete runtime after FailSandbox: %v", err))
 		return
 	}

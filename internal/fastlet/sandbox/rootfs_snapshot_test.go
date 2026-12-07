@@ -134,14 +134,14 @@ type recoverySnapshotRuntime struct {
 	identity      fastletapi.SandboxIdentity
 }
 
-func (r *recoverySnapshotRuntime) InspectSandbox(context.Context, string) (*SandboxMetadata, error) {
+func (r *recoverySnapshotRuntime) InspectSandbox(context.Context, string) (*runtimecontract.RuntimeSnapshot, error) {
 	r.recoveryMu.Lock()
 	defer r.recoveryMu.Unlock()
 	r.inspectCalls++
 	if r.inspectErr != nil {
 		return nil, r.inspectErr
 	}
-	return &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: r.identity}, Phase: "Running", RecoveryRequired: r.required, BootRecoveryPending: r.boot && r.required, RuntimeMessage: "recovery pending"}, nil
+	return &runtimecontract.RuntimeSnapshot{Config: fastletapi.RuntimeSandboxConfig{Identity: r.identity}, Phase: "Running", RecoveryRequired: r.required, BootRecoveryPending: r.boot && r.required, RuntimeMessage: "recovery pending"}, nil
 }
 func (r *recoverySnapshotRuntime) ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	r.recoveryMu.Lock()

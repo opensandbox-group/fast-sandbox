@@ -153,10 +153,10 @@ func (c *blockingStrictDeleteActionCaller) Relay(ctx context.Context, port int32
 
 type recoveryAdmissionRuntime struct {
 	*admissionRuntime
-	recoverFn func(context.Context, []*SandboxMetadata, runtimecontract.ResourceRecoveryOwnerRetirer) error
+	recoverFn func(context.Context, []*runtimecontract.RuntimeSnapshot, runtimecontract.RetireActionBindings) error
 }
 
-func (r *recoveryAdmissionRuntime) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
+func (r *recoveryAdmissionRuntime) RecoverRuntimeResources(ctx context.Context, managed []*runtimecontract.RuntimeSnapshot, retireOwner runtimecontract.RetireActionBindings) error {
 	if r.recoverFn == nil {
 		return nil
 	}
@@ -367,7 +367,7 @@ func (*admissionRuntime) ProbeCapabilities(context.Context) CapabilityReport {
 	return CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}
 }
 
-func (r *admissionRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
+func (r *admissionRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.RuntimeSnapshot, error) {
 	r.mu.Lock()
 	r.ensureCalls++
 	err := r.ensureError
@@ -392,10 +392,10 @@ func (r *admissionRuntime) EnsureSandbox(_ context.Context, input *fastletapi.En
 	r.sandboxes[sandboxUID] = metadata
 	r.mu.Unlock()
 	copy := *metadata
-	return &copy, nil
+	return fixtureSnapshot(&copy), nil
 }
 
-func (r *admissionRuntime) InspectSandbox(_ context.Context, sandboxID string) (*SandboxMetadata, error) {
+func (r *admissionRuntime) InspectSandbox(_ context.Context, sandboxID string) (*runtimecontract.RuntimeSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	metadata := r.sandboxes[sandboxID]
@@ -403,7 +403,7 @@ func (r *admissionRuntime) InspectSandbox(_ context.Context, sandboxID string) (
 		return nil, ErrSandboxNotFound
 	}
 	copy := *metadata
-	return &copy, nil
+	return fixtureSnapshot(&copy), nil
 }
 
 func (r *admissionRuntime) DeleteSandbox(_ context.Context, sandboxID string) error {
@@ -430,7 +430,7 @@ func (r *admissionRuntime) DeleteSandbox(_ context.Context, sandboxID string) er
 	return nil
 }
 
-func (r *admissionRuntime) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, error) {
+func (r *admissionRuntime) ListManagedSandboxes(ctx context.Context) ([]*runtimecontract.RuntimeSnapshot, error) {
 	if r.listRelease != nil {
 		close(r.listEntered)
 		select {
@@ -442,17 +442,17 @@ func (r *admissionRuntime) ListManagedSandboxes(ctx context.Context) ([]*Sandbox
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.managed != nil {
-		result := make([]*SandboxMetadata, 0, len(r.managed))
+		result := make([]*runtimecontract.RuntimeSnapshot, 0, len(r.managed))
 		for _, metadata := range r.managed {
 			copy := *metadata
-			result = append(result, &copy)
+			result = append(result, fixtureSnapshot(&copy))
 		}
 		return result, nil
 	}
-	result := make([]*SandboxMetadata, 0, len(r.sandboxes))
+	result := make([]*runtimecontract.RuntimeSnapshot, 0, len(r.sandboxes))
 	for _, metadata := range r.sandboxes {
 		copy := *metadata
-		result = append(result, &copy)
+		result = append(result, fixtureSnapshot(&copy))
 	}
 	return result, nil
 }
@@ -976,9 +976,12 @@ func TestEnsureFailureReleasesCapacity(t *testing.T) {
 	require.Equal(t, 1, admission.Running)
 }
 
-type createOwnerGate struct{ err error }
+type createOwnerGate struct {
+	runtimecontract.SandboxRuntime
+	err error
+}
 
-func (g *createOwnerGate) CheckCreateOwner(context.Context, fastletapi.SandboxIdentity) error {
+func (g *createOwnerGate) CheckCreateOwner(context.Context, runtimecontract.SandboxInstanceRef) error {
 	return g.err
 }
 
@@ -997,8 +1000,8 @@ func TestPreviousPodBlocksActionRegistrationUntilJanitorReclaimsIt(t *testing.T)
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions,
 	})
 	require.NoError(t, err)
-	gate := &createOwnerGate{runtimecontract.ErrPreviousOwnerPending}
-	manager.capabilities.CreateOwner = gate
+	gate := &createOwnerGate{manager.runtime, runtimecontract.ErrPreviousOwnerPending}
+	manager.runtime = gate
 	request := ensureRequest("sandbox-a", 2, 3)
 	request.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: "{}"}}
 	response, err := manager.CreateSandbox(ctx, request)
@@ -1314,9 +1317,9 @@ func TestRecoverRetriesStrictOwnerRetirementBeforeRuntimeCleanup(t *testing.T) {
 	baseRuntime.managed = []*SandboxMetadata{metadata}
 	runtime := &recoveryAdmissionRuntime{admissionRuntime: baseRuntime}
 	cleanupCalls := 0
-	runtime.recoverFn = func(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
+	runtime.recoverFn = func(ctx context.Context, managed []*runtimecontract.RuntimeSnapshot, retireOwner runtimecontract.RetireActionBindings) error {
 		require.Len(t, managed, 1)
-		if err := retireOwner(ctx, managed[0]); err != nil {
+		if err := retireOwner(ctx, runtimecontract.RecoveredSandbox{Config: managed[0].Config, Allocation: managed[0].Allocation}); err != nil {
 			return err
 		}
 		cleanupCalls++
@@ -2086,3 +2089,19 @@ func (p *admissionRoutePublisher) SuspendRoute(ctx context.Context, route RouteP
 	return p.RemoveRoute(ctx, route)
 }
 func (p *admissionRoutePublisher) ResumeRoute(context.Context, RoutePublication) error { return nil }
+
+func TestRecoveredActionOwnerUsesOriginalRouteGeneration(t *testing.T) {
+	req := ensureRequest("source", 2, 3)
+	config := fastletapi.RuntimeSandboxConfig{Identity: req.Identity, ActionsAPIVersion: actionapi.APIVersionV2}
+	config.Identity.RouteGeneration = 7
+	recovered := runtimecontract.SpecFromInput(&fastletapi.EnsureSandboxInput{Sandbox: config}).Config()
+	allocation := fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{IP: "192.0.2.4", SlotID: "slot-1"}}
+	attachment := actionAttachmentFromRecord(recovered, allocation, false)
+	require.Equal(t, actionAttachment(&SandboxMetadata{Config: config, Allocation: allocation}), attachment)
+	require.Equal(t, int64(7), attachment.RouteGeneration)
+	require.Equal(t, allocation.Network.IP, attachment.IP)
+	next := config.Identity
+	next.RouteGeneration++
+	require.Equal(t, config.Identity.InstanceRef(), next.InstanceRef())
+	require.NotEqual(t, attachment.ID, attachmentIDForIdentity(next))
+}

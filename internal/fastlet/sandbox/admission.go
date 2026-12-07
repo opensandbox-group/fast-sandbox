@@ -255,11 +255,8 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 func (m *SandboxManager) registerDesiredBindings(ctx context.Context, placeholder *SandboxMetadata, req *fastletapi.CreateSandboxRequest) (*fastletapi.FastletError, fastletapi.AdmissionStatus) {
 	var err error
 	strict := m.requiresStrictActionHandling(placeholder.Config.ActionsAPIVersion)
-	var ownerErr error
-	if check := m.capabilities.CreateOwner; check != nil {
-		ownerErr = check.CheckCreateOwner(ctx, placeholder.Config.Identity)
-		err = ownerErr
-	}
+	ownerErr := m.runtime.CheckCreateOwner(ctx, placeholder.Config.Identity.InstanceRef())
+	err = ownerErr
 	if err == nil && strict && m.actionManager != nil {
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err = m.actionManager.CheckCreateOwner(checkCtx, actionAttachment(placeholder))
@@ -294,7 +291,8 @@ func (m *SandboxManager) registerDesiredBindings(ctx context.Context, placeholde
 func (m *SandboxManager) ensureRuntimeForCreate(ctx context.Context, createStarted time.Time, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
 	runtimeStarted := time.Now()
 	finishRuntime := observeFastletCreateStage(m.runtimeName, "runtime_ensure")
-	metadata, err := m.runtime.EnsureSandbox(ctx, input)
+	snapshot, err := m.runtime.EnsureSandbox(ctx, runtimecontract.SpecFromInput(input))
+	metadata := managedSandbox(snapshot)
 	finishRuntime(err)
 	observeRuntimeCreate(m.runtimeName, runtimeStarted, err)
 	observeUserProcessStart(m.runtimeName, m.infraRevision, createStarted, metadata)
@@ -309,7 +307,7 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 		if errors.Is(runtimeErr, runtimecontract.ErrPreviousOwnerPending) {
 			return nil
 		}
-		return m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
+		return m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity.InstanceRef())
 	}
 	var cleanupErr error
 	if strictActions {
@@ -550,10 +548,10 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 			cancel()
 		}
 		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
+			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity.InstanceRef())
 		}
 	} else {
-		cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
+		cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity.InstanceRef())
 		if m.actionManager != nil {
 			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			cleanupErr = errors.Join(cleanupErr, m.actionManager.Delete(cleanupCtx, sandboxUID))
@@ -793,25 +791,26 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	if !report.Ready() {
 		return fmt.Errorf("runtime capability is not ready: %s: %s", report.Reason, report.Message)
 	}
-	retireOwner := func(retireCtx context.Context, metadata *SandboxMetadata) error {
-		if metadata == nil {
-			return errors.New("runtime recovery cannot retire an owner without metadata")
-		}
-		if !m.requiresStrictActionHandling(metadata.Config.ActionsAPIVersion) {
+	retire := func(retireCtx context.Context, sandbox runtimecontract.RecoveredSandbox) error {
+		if !m.requiresStrictActionHandling(sandbox.Config.ActionsAPIVersion) {
 			return nil
 		}
 		if m.actionManager == nil {
 			return errors.New("strict Action Handler is unavailable; runtime recovery is blocked")
 		}
-		return m.actionManager.DeleteOwned(retireCtx, actionAttachment(metadata))
+		return m.actionManager.DeleteOwned(retireCtx, actionAttachmentFromRecord(sandbox.Config, sandbox.Allocation, false))
 	}
-	managed, err := m.runtime.Recover(ctx, retireOwner)
+	inventory, err := m.runtime.Recover(ctx, retire)
 	if err != nil {
 		return fmt.Errorf("recover runtime resources: %w", err)
 	}
-	recovered := make(map[string]*SandboxMetadata, len(managed))
+	if !inventory.Complete {
+		return errors.New("runtime recovery returned an incomplete inventory")
+	}
+	recovered := make(map[string]*SandboxMetadata, len(inventory.Sandboxes))
 	recoveredMessages := make(map[string]string)
-	for _, metadata := range managed {
+	for _, snapshot := range inventory.Sandboxes {
+		metadata := managedSandbox(snapshot)
 		if metadata == nil || metadata.Config.Identity.SandboxUID == "" {
 			continue
 		}

@@ -172,7 +172,7 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 		}
 		cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		restoreStart := time.Now()
-		metadata, err := backend.Runtime.EnsureSandbox(cycleCtx, ensureInput(spec))
+		metadata, err := backend.Runtime.EnsureSandbox(cycleCtx, runtimecontract.SpecFromInput(ensureInput(spec)))
 		restoreDur := time.Since(restoreStart)
 		require.NoErrorf(t, err, "cycle %d: restore", cycle)
 		if infraPayload != "" {
@@ -187,7 +187,7 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 			})
 		}
 		if cycle == 1 {
-			replayed, err := backend.Runtime.EnsureSandbox(cycleCtx, ensureInput(spec))
+			replayed, err := backend.Runtime.EnsureSandbox(cycleCtx, runtimecontract.SpecFromInput(ensureInput(spec)))
 			require.NoError(t, err)
 			require.Equal(t, metadata.PID, replayed.PID)
 			require.Equal(t, metadata.Allocation.Network.SlotID, replayed.Allocation.Network.SlotID)
@@ -198,15 +198,15 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 		assertAdopted := func(runtime runtimecontract.SandboxRuntime) {
 			inventory, err := runtime.Recover(cycleCtx, nil)
 			require.NoError(t, err)
-			require.Len(t, inventory, 1)
-			require.Equal(t, spec.Identity, inventory[0].Config.Identity)
-			require.Equal(t, metadata.PID, inventory[0].PID)
-			require.False(t, inventory[0].RecoveryRequired)
+			require.Len(t, inventory.Sandboxes, 1)
+			require.Equal(t, spec.Identity, inventory.Sandboxes[0].Config.Identity)
+			require.Equal(t, metadata.PID, inventory.Sandboxes[0].PID)
+			require.False(t, inventory.Sandboxes[0].RecoveryRequired)
 		}
 		assertAdopted(backend.Runtime)
 		if cycle > 1 {
-			require.ErrorIs(t, backend.Runtime.DeleteSandbox(cycleCtx, priorIdentity), runtimecontract.ErrSandboxIdentityMismatch)
-			observed, err := backend.Runtime.InspectSandbox(cycleCtx, spec.Identity)
+			require.ErrorIs(t, backend.Runtime.DeleteSandbox(cycleCtx, priorIdentity.InstanceRef()), runtimecontract.ErrSandboxIdentityMismatch)
+			observed, err := backend.Runtime.InspectSandbox(cycleCtx, spec.Identity.InstanceRef())
 			require.NoError(t, err)
 			require.Equal(t, metadata.PID, observed.PID)
 		}
@@ -238,7 +238,7 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 
 		layers := fetchPublishedRootfsLayers(t, result.ManifestRef)
 		deleteStart := time.Now()
-		require.NoError(t, backend.Runtime.DeleteSandbox(context.Background(), spec.Identity))
+		require.NoError(t, backend.Runtime.DeleteSandbox(context.Background(), spec.Identity.InstanceRef()))
 		waitForCleanSlot(t, manager, 1)
 		deleteDur := time.Since(deleteStart)
 		totalRestore, totalCheckpoint, totalDelete = totalRestore+restoreDur, totalCheckpoint+checkpointDur, totalDelete+deleteDur
@@ -273,10 +273,10 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 					spec.Desired.InfraRevision = driver.infraMgr.Revision()
 				}
 				defer func() {
-					require.NoError(t, backend.Runtime.DeleteSandbox(ctx, spec.Identity))
+					require.NoError(t, backend.Runtime.DeleteSandbox(ctx, spec.Identity.InstanceRef()))
 					waitForCleanSlot(t, manager, 1)
 				}()
-				booted, err := backend.Runtime.EnsureSandbox(ctx, ensureInput(spec))
+				booted, err := backend.Runtime.EnsureSandbox(ctx, runtimecontract.SpecFromInput(ensureInput(spec)))
 				require.NoError(t, err)
 				require.Equal(t, runtimecontract.RuntimeRunning, booted.Observation)
 				require.Positive(t, booted.PID)
@@ -363,7 +363,7 @@ func verifyRootfsCaptureAfterOCIFullRestore(t *testing.T, ctx context.Context, d
 	journalDisk, err := os.Stat(journal.record.Device)
 	require.NoError(t, err)
 	require.True(t, os.SameFile(disk, journalDisk), "capture journal must identify the provider device")
-	observed, err := backend.Runtime.InspectSandbox(ctx, owner)
+	observed, err := backend.Runtime.InspectSandbox(ctx, owner.InstanceRef())
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.RuntimeRunning, observed.Observation)
 	require.Equal(t, restored.PID, observed.PID)

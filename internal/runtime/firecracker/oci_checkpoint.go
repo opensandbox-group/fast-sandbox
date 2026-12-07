@@ -47,12 +47,16 @@ func checkpointDestinationForSource(source, id string) (string, error) {
 	}
 	return checkpointDestination(repository, id)
 }
-func checkpointCredential(reference string) (registryconfig.Credential, error) {
+func defaultRegistryProvider() registryconfig.Provider {
 	path := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
 	if path == "" {
 		path = registryconfig.MountPath
 	}
-	credential, found, err := registryconfig.NewFileProvider(path).Credentials(reference)
+	return registryconfig.NewFileProvider(path)
+}
+
+func checkpointCredential(provider registryconfig.Provider, reference string) (registryconfig.Credential, error) {
+	credential, found, err := provider.Credentials(reference)
 	if err != nil {
 		return credential, err
 	}
@@ -64,8 +68,8 @@ func checkpointCredential(reference string) (registryconfig.Credential, error) {
 
 // A repository may have separate read and write accounts. Only the destination
 // receives its write credential; inherited parent blobs use their own read rule.
-func checkpointCredentials(destination string) (ocitemplate.CredentialFunc, error) {
-	credential, err := checkpointCredential(destination)
+func checkpointCredentials(provider registryconfig.Provider, destination string) (ocitemplate.CredentialFunc, error) {
+	credential, err := checkpointCredential(provider, destination)
 	if err != nil {
 		return nil, err
 	}
@@ -87,11 +91,7 @@ func checkpointCredentials(destination string) (ocitemplate.CredentialFunc, erro
 		}
 		value := credential
 		if ref.Registry != target.Registry || ref.Repository != target.Repository {
-			path := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
-			if path == "" {
-				path = registryconfig.MountPath
-			}
-			value, _, err = registryconfig.NewFileProvider(path).Credentials(reference)
+			value, _, err = provider.Credentials(reference)
 		}
 		if err != nil {
 			return auth.EmptyCredential, err
@@ -106,18 +106,14 @@ type ociPublication struct {
 	destination string
 }
 
-func ociPlainHTTPForReference(reference string) (bool, error) {
+func ociPlainHTTPForReference(provider registryconfig.Provider, reference string) (bool, error) {
 	if ociPlainHTTP() {
 		return true, nil
 	}
 	if strings.TrimSpace(reference) == "" {
 		return false, nil
 	}
-	path := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
-	if path == "" {
-		path = registryconfig.MountPath
-	}
-	credential, found, err := registryconfig.NewFileProvider(path).Credentials(strings.TrimPrefix(reference, ocitemplate.Prefix))
+	credential, found, err := provider.Credentials(strings.TrimPrefix(reference, ocitemplate.Prefix))
 	if err != nil {
 		return false, err
 	}
@@ -202,15 +198,15 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 		}
 		_ = os.RemoveAll(plan.staging)
 	}()
-	credentials, err := checkpointCredentials(publication.destination)
+	credentials, err := checkpointCredentials(d.registry, publication.destination)
 	if err != nil {
 		return nil, err
 	}
-	destPlainHTTP, err := ociPlainHTTPForReference(publication.destination)
+	destPlainHTTP, err := ociPlainHTTPForReference(d.registry, publication.destination)
 	if err != nil {
 		return nil, err
 	}
-	sourcePlainHTTP, err := ociPlainHTTPForReference(publication.source)
+	sourcePlainHTTP, err := ociPlainHTTPForReference(d.registry, publication.source)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +346,7 @@ func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) erro
 }
 
 func (d *Driver) cacheOCICheckpoint(ctx context.Context, staging, snapshotID string, published *ocitemplate.PublishedCheckpoint) error {
-	credential, err := checkpointCredential(strings.TrimPrefix(published.Reference, ocitemplate.Prefix))
+	credential, err := checkpointCredential(d.registry, strings.TrimPrefix(published.Reference, ocitemplate.Prefix))
 	if err != nil {
 		return err
 	}

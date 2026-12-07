@@ -116,7 +116,17 @@ type DeploymentRequirements struct {
 	Overhead     corev1.ResourceList   `json:"overhead,omitempty"`
 }
 
+type RuntimeCgroupOwner string
+
+const (
+	RuntimeCgroupsFastlet RuntimeCgroupOwner = "Fastlet"
+	RuntimeCgroupsBackend RuntimeCgroupOwner = "Backend"
+)
+
 type Capabilities struct {
+	// Empty preserves the serialized plan and profile hash used by existing Pools.
+	RuntimeCgroups RuntimeCgroupOwner `json:"runtimeCgroups,omitempty"`
+
 	DefaultState     CapabilityState `json:"defaultState"`
 	SupportsNetwork  bool            `json:"supportsNetwork"`
 	SupportsCache    bool            `json:"supportsCache"`
@@ -156,6 +166,10 @@ func (p RuntimeProfile) UsesFastletNetwork() bool {
 // UsesFastletRuntimeCgroups indicates support for the existing bounded
 // runtime cgroup contract independently of the network transport.
 func (p RuntimeProfile) UsesFastletRuntimeCgroups() bool {
+	if p.Capabilities.RuntimeCgroups != "" {
+		return p.Capabilities.RuntimeCgroups == RuntimeCgroupsFastlet
+	}
+	// Existing resolved plans predate explicit cgroup ownership.
 	return p.Driver == DriverKindFirecracker
 }
 

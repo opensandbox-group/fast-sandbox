@@ -173,3 +173,11 @@ func TestBuiltinCatalogIncludesRegisteredExtension(t *testing.T) {
 	require.Equal(t, "io.containerd.extension.v2", profile.Containerd.Handler)
 	require.NotEmpty(t, profile.ProfileHash)
 }
+
+func TestRuntimeCgroupOwnerIndependentOfDriver(t *testing.T) {
+	profile := RuntimeProfile{Driver: DriverKind("direct-test"), Capabilities: Capabilities{RuntimeCgroups: RuntimeCgroupsFastlet}}
+	require.True(t, profile.UsesFastletRuntimeCgroups())
+	profile.Driver = DriverKindFirecracker
+	profile.Capabilities.RuntimeCgroups = RuntimeCgroupsBackend
+	require.False(t, profile.UsesFastletRuntimeCgroups())
+}

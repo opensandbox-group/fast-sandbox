@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
@@ -18,6 +21,7 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/ublkd"
 )
 
 func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
@@ -104,7 +108,7 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	ociRoot := fixture.driver.ociRoot()
 	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, "upper"), 0o750))
-	require.NoError(t, os.MkdirAll(filepath.Join(home, "mnt"), 0o750))
+
 	upperData := filepath.Join(home, "upper", "writable_data")
 	upperIndex := filepath.Join(home, "upper", "writable_index")
 	f, err := os.Create(upperData)
@@ -114,7 +118,6 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 	require.NoError(t, os.WriteFile(upperIndex, []byte("index-bytes"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(home, "mnt", snapshotManifestName), mustPreparedManifest(t), 0o600))
 
 	rootfsDigest := digest.FromString("rootfs-base")
 	rootfsCfg := map[string]any{
@@ -137,7 +140,11 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	raw, err = json.Marshal(snapCfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(sharedHome, "snapfiles.config.v1.json"), raw, 0o600))
-	sharedState, err := json.Marshal(map[string]any{"virtual_size_bytes": int64(2 << 30)})
+	bundle := filepath.Join(sharedHome, "mnt")
+	require.NoError(t, os.MkdirAll(bundle, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, snapshotManifestName), mustPreparedManifest(t), 0o600))
+	require.NoError(t, os.Symlink(bundle, filepath.Join(home, "mnt")))
+	sharedState, err := json.Marshal(map[string]any{"virtual_size_bytes": int64(2 << 30), "device": map[string]string{"dev_path": "/dev/snapfiles"}})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(sharedHome, "state.json"), sharedState, 0o600))
 
@@ -146,6 +153,7 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 		"sandbox_id":            sandboxID,
 		"shared_snapfiles":      sharedKey,
 		"rootfs_base_layers":    1,
+		"rootfs_device":         map[string]string{"dev_path": filepath.Join(sandboxDir, rootfsDeviceName)},
 		"snapfiles_base_layers": 1,
 		"snapfiles_vsize_bytes": int64(2 << 30),
 	}
@@ -153,6 +161,11 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), raw, 0o600))
 
+	devices := []ublkd.Device{
+		{Dev: filepath.Join(sandboxDir, rootfsDeviceName), Config: filepath.Join(home, "rootfs.config.v1.json"), Writable: true, State: "running", Mode: "exclusive"},
+		{Dev: "/dev/snapfiles", Config: filepath.Join(sharedHome, "snapfiles.config.v1.json")},
+	}
+	fixture.driver.overlaySocket = serveCaptureDevices(t, devices)
 	return sandboxID, ocitemplate.SnapfilesParent{
 		Repository:       "r.example/templates/snapbase",
 		VirtualSizeBytes: 2 << 30,
@@ -484,4 +497,22 @@ func TestProbeSparseHoleDirAndDumpTargetGuards(t *testing.T) {
 		memoryAllocatedBytes: 512 << 20,
 	}, true)
 	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+}
+
+func serveCaptureDevices(t *testing.T, devices []ublkd.Device) string {
+	t.Helper()
+	// Use a short socket path even when the fixture test name is long.
+	dir, err := os.MkdirTemp("", "ublk-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	socket := filepath.Join(dir, "s")
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "devices": devices})
+	})}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() { require.NoError(t, server.Close()); require.ErrorIs(t, <-done, http.ErrServerClosed) })
+	return socket
 }

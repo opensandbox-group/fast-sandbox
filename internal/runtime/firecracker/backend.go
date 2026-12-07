@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"fast-sandbox/internal/fastlet/infra"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 )
@@ -26,26 +28,18 @@ type coordinator = Coordinator
 // RuntimeComponents provides Firecracker mechanics. The factory supplies the
 // shared Fastlet managers when constructing the direct runtime.
 func (d *Driver) RuntimeComponents() Coordinator {
+	provider := &bootArtifacts{driver: d}
 	return Coordinator{
-		Instances: instanceStore{driver: d}, Adapter: engineAdapter{driver: d},
-		Capture: captureRecovery{driver: d}, Artifacts: &bootArtifacts{driver: d},
-		StateImporter: stateImporter{driver: d}, InfraRunner: d.runner, PrepareInfra: d.prepareInfra,
+		Instances: instanceStore{driver: d}, Engine: engineAdapter{driver: d},
+		Capture: captureRecovery{driver: d}, Artifacts: provider, AfterInventory: provider.reclaimStaging,
+		StateImporter: stateImporter{driver: d}, InfraRunner: d.runner, RestoreInfra: engineAdapter{driver: d}, PrepareInfra: d.prepareInfra,
 		TracePrefix: "fastlet.firecracker", ResidualProcess: d.residualProcessKind(),
 	}
 }
 
-func (d *Driver) BindCoordinator(coordinator *Coordinator) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.direct = coordinator
-}
-
-func (d *Driver) coordinator() *coordinator {
+func (d *Driver) coordinator() *Coordinator {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.direct != nil {
-		return d.direct
-	}
 	runtime := d.RuntimeComponents()
 	runtime.Infra, runtime.Cgroups = d.infraMgr, d.runtimeCgroups
 	runtime.PodUID, runtime.Namespace = d.podUID, d.namespace
@@ -55,12 +49,32 @@ func (d *Driver) coordinator() *coordinator {
 	return &runtime
 }
 
-func (d *Driver) Backend() runtimecontract.Backend {
+// OpenedRuntime binds each Fastlet to a single coordinator.
+type OpenedRuntime struct {
+	driver  *Driver
+	runtime *Coordinator
+}
+
+func (d *Driver) SetRegistryProvider(provider registryconfig.Provider) {
+	if provider != nil {
+		d.registry = provider
+	}
+}
+
+func (d *Driver) OpenedRuntime() *OpenedRuntime {
+	return &OpenedRuntime{driver: d, runtime: d.coordinator()}
+}
+func (r *OpenedRuntime) Close() error { return r.driver.Close() }
+func (r *OpenedRuntime) ProbeCapabilities(ctx context.Context) runtimecontract.CapabilityReport {
+	return r.driver.ProbeCapabilities(ctx)
+}
+func (r *OpenedRuntime) Backend() runtimecontract.Backend { return r.driver.backend(r.runtime) }
+
+func (d *Driver) backend(coordinator *Coordinator) runtimecontract.Backend {
 	d.mu.RLock()
 	rootfsBoot := d.runtimeCgroups != nil
 	nativeCapture := (d.agentClient != nil || d.newAgentClient != nil) && d.SupportsNativeRootfsOnlySnapshots()
 	d.mu.RUnlock()
-	coordinator := d.coordinator()
 	return runtimecontract.Backend{
 		Runtime: coordinator,
 		Capabilities: runtimecontract.Capabilities{
@@ -69,11 +83,17 @@ func (d *Driver) Backend() runtimecontract.Backend {
 				NativeRootfsOnlySnapshots: nativeCapture,
 				RootfsBootCreate:          rootfsBoot,
 			},
-			CreateOwner: coordinator, Snapshots: d.snapshots(coordinator), Cache: d, ImageDelivery: d, CheckpointDelivery: d,
-			Access: coordinator, ResourceAdmission: coordinator, LiveRecovery: coordinator,
+			Snapshots: d.snapshots(coordinator), Cache: d, ImageDelivery: d, CheckpointDelivery: d,
+			ResourceAdmission: coordinator, LiveRecovery: coordinator,
 			TerminalFailure: coordinator, ProcessExit: coordinator,
 		},
 	}
+}
+
+// DeliverRestoreInfra preserves the existing Firecracker guest-copy behavior for
+// deployed profiles that restore a Full image with a nonempty Infra plan.
+func (a engineAdapter) DeliverRestoreInfra(ctx context.Context, disk directvm.DiskAttachment, instance infra.PreparedInstance) error {
+	return directvm.CopyGuestFiles(ctx, a.driver.runner, disk, instance)
 }
 
 func (a engineAdapter) VerifyRunning(ctx context.Context, state *SandboxState, requested *fastletapi.RuntimeSandboxConfig) error {
@@ -90,7 +110,7 @@ func (a engineAdapter) VerifyRunning(ctx context.Context, state *SandboxState, r
 	return recoverRuntimeCgroup(d.runtimeCgroups, requested, state.PID)
 }
 
-func (a engineAdapter) AbandonPreviousCapture(ctx context.Context, state *SandboxState) (bool, error) {
+func (a captureRecovery) AbandonPreviousCapture(ctx context.Context, state *SandboxState) (bool, error) {
 	return a.driver.abandonOrphanedCapture(ctx, state)
 }
 
@@ -112,29 +132,39 @@ func (a engineAdapter) ClearRuntimeHandles(state *SandboxState) bool {
 	return changed
 }
 
-func (a engineAdapter) InspectAttempt(ctx context.Context, state *SandboxState) directvm.AttemptEvidence {
+func (a engineAdapter) InspectAttempt(ctx context.Context, state *SandboxState) directvm.MachineEvidence {
 	d := a.driver
-	facts := directvm.AttemptEvidence{
-		PID: state.PID, LaunchRecorded: state.APIAddress != "", ProcessRecorded: state.PID > 0, ProtectedNativeDisk: state.BootMachine != nil && state.BootKernelSHA256 != "",
-		Exited: d.recordedVMMExited(state), VerifyBoot: state.Config.Desired.RootfsBootDigest != "",
+	facts := directvm.MachineEvidence{PID: state.PID, CanVerifyBoot: state.Config.Desired.RootfsBootDigest != ""}
+	switch {
+	case state.PID > 0:
+		facts.Launch = directvm.LaunchIdentified
+	case state.APIAddress != "":
+		facts.Launch = directvm.LaunchPrepared
 	}
-	if facts.Exited || !facts.LaunchRecorded || state.Phase == PhaseStarting && !facts.ProcessRecorded && d.runtimeCgroups != nil {
+	if d.recordedVMMExited(state) {
+		facts.State = directvm.MachineExited
 		return facts
 	}
-	// A responsive version endpoint does not guarantee that VM state responds.
-	// Bound both requests before they can hold up all inventory recovery.
+	if state.APIAddress == "" || state.Phase == PhaseStarting && state.PID <= 0 && d.runtimeCgroups != nil {
+		return facts
+	}
 	ctx, cancel := context.WithTimeout(ctx, recoveryProbeTimeout)
 	defer cancel()
-	facts.Reachable, _ = d.probeVM(ctx, state)
-	if facts.Reachable {
-		client := d.newClient(state.APIAddress)
-		defer client.Close()
-		observed, err := client.VMState(ctx)
-		if err == nil {
-			facts.BootIncomplete = observed == "Not started" || observed == "NotStarted"
-			if observed == vmRunning {
-				facts.State = runtimecontract.RuntimeRunning
-			}
+	if alive, _ := d.probeVM(ctx, state); !alive {
+		return facts
+	}
+	facts.State = directvm.MachineUnconfirmed
+	client := d.newClient(state.APIAddress)
+	defer client.Close()
+	observed, err := client.VMState(ctx)
+	if err == nil {
+		switch observed {
+		case "Not started", "NotStarted":
+			facts.State = directvm.MachineNotStarted
+		case vmRunning:
+			facts.State = directvm.MachineRunning
+		case vmPaused:
+			facts.State = directvm.MachinePaused
 		}
 	}
 	return facts
@@ -171,11 +201,11 @@ func (a engineAdapter) PublishAdoption(state *SandboxState) {
 	a.driver.publishVMMetadata(filepath.Dir(state.APIAddress), state.Config.Identity)
 }
 
-func (a engineAdapter) DiscardRecoveredStaging(ctx context.Context, state *SandboxState) {
+func (a captureRecovery) DiscardRecoveredStaging(ctx context.Context, state *SandboxState) {
 	(captureRecovery{driver: a.driver}).discardRecoveredStaging(ctx, state)
 }
 
-func (a engineAdapter) AfterRecovery() {
+func (a *bootArtifacts) reclaimStaging() {
 	reclaimOrphanedSnapshotCacheStaging(a.driver.config.StateRoot)
 }
 

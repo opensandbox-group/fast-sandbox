@@ -107,12 +107,8 @@ func (m *SandboxManager) routePublication(ctx context.Context, metadata *Sandbox
 	if m.routePublisher == nil {
 		return RoutePublication{}, nil
 	}
-	provider := m.capabilities.Access
-	if provider == nil {
-		return RoutePublication{}, fmt.Errorf("runtime does not provide an AccessDescriptor")
-	}
 	identity := metadata.Config.Identity
-	access, err := provider.GetAccessDescriptor(ctx, identity)
+	access, err := m.runtime.GetAccessDescriptor(ctx, identity.InstanceRef())
 	if err != nil {
 		return RoutePublication{}, fmt.Errorf("resolve runtime AccessDescriptor: %w", err)
 	}
@@ -147,7 +143,7 @@ func (m *SandboxManager) routePublication(ctx context.Context, metadata *Sandbox
 // window between a snapshot worker suspending access and verifying recovery.
 func (m *SandboxManager) routeHeldByCaptureLocked(identity fastletapi.SandboxIdentity) bool {
 	for _, snapshot := range m.snapshots {
-		if holdsPauseWindow(snapshot.phase) && sameSnapshotSandboxClaim(snapshot.identity.Sandbox, identity) {
+		if snapshot.sourceHeld && sameSnapshotSandboxClaim(snapshot.identity.Sandbox, identity) {
 			return true
 		}
 	}
@@ -231,12 +227,21 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 	required := metadata.RecoveryRequired
 	retry = retry && !m.captureHoldsPauseWindowLocked(identity.SandboxUID)
 	m.mu.RUnlock()
-	observed, inspectErr = m.runtime.InspectSandbox(ctx, identity)
+	snapshot, inspectErr := m.runtime.InspectSandbox(ctx, identity.InstanceRef())
+	observed = managedSandbox(snapshot)
 	if inspectErr != nil {
 		return nil, inspectErr
 	}
 	if observed == nil || !runtimecontract.SameRuntimeIdentity(observed.Config.Identity, identity) {
 		return nil, errors.New("runtime inspection returned no matching owner")
+	}
+	if observed.CaptureOperation != "" {
+		m.mu.RLock()
+		expected := m.captureOwnsFenceLocked(identity, observed.CaptureOperation)
+		m.mu.RUnlock()
+		if expected {
+			return observed, nil
+		}
 	}
 	if !observed.RecoveryRequired && (observed.Observation == runtimecontract.RuntimeFailed || observed.Phase == sandboxStateRuntimeFailed) {
 		// The driver has durably confirmed process exit. Use the existing
@@ -299,6 +304,17 @@ func (m *SandboxManager) applyRuntimeObservation(ctx context.Context, identity f
 	return wasRequired, restartDataPlane
 }
 
+// A live worker has already withdrawn the route. A recovered or unknown
+// operation still goes through ordinary recovery and readiness reconciliation.
+func (m *SandboxManager) captureOwnsFenceLocked(id fastletapi.SandboxIdentity, operation string) bool {
+	for _, task := range m.snapshots {
+		if task.sourceHeld && task.snapshotID == operation && sameSnapshotSandboxClaim(task.identity.Sandbox, id) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *SandboxManager) captureHoldsPauseWindowLocked(uid string) bool {
 	for _, task := range m.snapshots {
 		if task.identity.Sandbox.SandboxUID == uid && holdsPauseWindow(task.phase) {
@@ -312,7 +328,9 @@ func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata S
 	observed, err := m.observeRuntimeRecovery(ctx, metadata.Config.Identity, true)
 	if observed == nil && err == nil {
 		// Terminal phases still need one read for status projection.
-		observed, err = m.runtime.InspectSandbox(ctx, metadata.Config.Identity)
+		var snapshot *runtimecontract.RuntimeSnapshot
+		snapshot, err = m.runtime.InspectSandbox(ctx, metadata.Config.Identity.InstanceRef())
+		observed = managedSandbox(snapshot)
 	}
 	if err != nil {
 		observed = nil

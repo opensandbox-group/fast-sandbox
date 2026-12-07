@@ -40,7 +40,12 @@ func (r *snapshotRuntime) CheckSnapshot(ctx context.Context, _ *RuntimeSnapshotI
 	return nil
 }
 
-func (r *snapshotRuntime) CreateSnapshot(_ context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+func (r *snapshotRuntime) CreateSnapshot(ctx context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+	if input.SuspendSource != nil {
+		if err := input.SuspendSource(ctx); err != nil {
+			return nil, err
+		}
+	}
 	r.mu.Lock()
 	r.createCalls++
 	r.lastInput = input
@@ -49,6 +54,9 @@ func (r *snapshotRuntime) CreateSnapshot(_ context.Context, input *RuntimeSnapsh
 	blockBeforePublishing := r.blockBeforePublishing
 	r.mu.Unlock()
 	if blockBeforePublishing && input.OnPublishing != nil {
+		if input.SourceReleased != nil {
+			input.SourceReleased()
+		}
 		// Surface Publishing, then stall inside the (excluded) upload.
 		input.OnPublishing(SnapshotPublishingInfo{})
 	}
@@ -57,6 +65,9 @@ func (r *snapshotRuntime) CreateSnapshot(_ context.Context, input *RuntimeSnapsh
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !blockBeforePublishing && input.SourceReleased != nil {
+		input.SourceReleased()
 	}
 	return &SnapshotResult{
 		SnapshotID: input.SnapshotID, ManifestRef: "s3://bucket/publish/" + input.SnapshotID[:8] + "/manifest.json",

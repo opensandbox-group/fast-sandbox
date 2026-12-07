@@ -138,7 +138,8 @@ func runFastlet() error { //nolint:gocognit // Ordered process assembly and tear
 	rt, _, err := runtimefactory.New(runtimecatalog.Builtin(), runtimefactory.NewHostCapabilityProber()).OpenProfile(ctx, runtimeProfile, runtimefactory.OpenOptions{
 		Namespace: namespace, ContainerdSocket: runtimeSocket, FastletPodUID: podUID,
 		AgentSocket: getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""),
-		Network:     networkManager, Infra: infraManager, RuntimeCgroups: runtimeCgroups,
+		PodName:     podName, ContainerdOwnerStateRoot: os.Getenv("FAST_SANDBOX_NETWORK_STATE_ROOT"),
+		Network: networkManager, Infra: infraManager, RuntimeCgroups: runtimeCgroups,
 		Registry: registryProvider, NodeCleanup: nodeCleaner, StateMover: actionManager,
 	})
 	if err != nil {

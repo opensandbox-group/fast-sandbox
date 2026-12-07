@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // asyncBootRuntime is a MockRuntime with an ImageDelivery switch: the test
@@ -61,7 +62,7 @@ func (r *asyncBootRuntime) deliveryPollCount() int {
 // InspectSandbox mirrors the Firecracker driver: a runtime that never booted
 // reports not-found so the manager message (not a fake "unknown" phase) is
 // projected.
-func (r *asyncBootRuntime) InspectSandbox(_ context.Context, sandboxID string) (*SandboxMetadata, error) {
+func (r *asyncBootRuntime) InspectSandbox(_ context.Context, sandboxID string) (*runtimecontract.RuntimeSnapshot, error) {
 	if !r.MockRuntime.HasSandbox(sandboxID) {
 		return nil, ErrSandboxNotFound
 	}

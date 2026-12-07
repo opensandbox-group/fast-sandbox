@@ -53,20 +53,33 @@ func ensureLoopDevices() error {
 // Kernel-journaled writes survive the guest's later read-write mount, which
 // non-journaled debugfs writes do not. OCI block devices are mounted directly;
 // native rootfs files require a loop device.
-func DeliverOfflineInfra(ctx context.Context, runner fastletnetwork.CommandRunner, rootfsImage string, instance fastletinfra.PreparedInstance, blockDevice bool) error {
-	if runner == nil {
-		return fmt.Errorf("%w: command runner is required for Infra delivery", runtimecontract.ErrInvalidConfig)
-	}
+type RestoreInfraDelivery interface {
+	DeliverRestoreInfra(context.Context, DiskAttachment, fastletinfra.PreparedInstance) error
+}
+
+func DeliverOfflineInfra(ctx context.Context, runner fastletnetwork.CommandRunner, rootfsImage string, instance fastletinfra.PreparedInstance, blockDevice bool, mode BootMode) error {
 	if len(instance.Mounts) == 0 {
 		return nil
+	}
+	// Restored guest memory can contain dirty pages for this filesystem.
+	if mode != BootCold {
+		return fmt.Errorf("%w: offline Infra writes require a cold boot", runtimecontract.ErrInfraUnavailable)
+	}
+	return CopyGuestFiles(ctx, runner, DiskAttachment{Path: rootfsImage, BlockDevice: blockDevice}, instance)
+}
+
+// CopyGuestFiles is the low-level mount/copy operation. The caller owns the boot-mode policy.
+func CopyGuestFiles(ctx context.Context, runner fastletnetwork.CommandRunner, disk DiskAttachment, instance fastletinfra.PreparedInstance) error {
+	if runner == nil {
+		return fmt.Errorf("%w: command runner is required for Infra delivery", runtimecontract.ErrInvalidConfig)
 	}
 	mountpoint, err := os.MkdirTemp("", "sandbox-infra")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(mountpoint)
-	args := []string{rootfsImage, mountpoint}
-	if !blockDevice {
+	args := []string{disk.Path, mountpoint}
+	if !disk.BlockDevice {
 		if err := ensureLoopDevices(); err != nil {
 			return err
 		}

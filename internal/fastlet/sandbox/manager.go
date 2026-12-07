@@ -511,7 +511,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		klog.ErrorS(routeErr, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
 		return
 	}
-	err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity)
+	err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity.InstanceRef())
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {

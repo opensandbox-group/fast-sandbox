@@ -12,11 +12,12 @@ import (
 
 const abandonedCapture = "previous Pod capture resources reclaimed; interrupted artifact discarded"
 
-func (d *DirectVM[Record, BootData]) ownsIdentity(id fastletapi.SandboxIdentity) bool {
+func (d *DirectVM[Record, BootInputs]) ownsIdentity(id fastletapi.SandboxIdentity) bool {
 	return (d.PodUID == "" || id.FastletPodUID == d.PodUID) && (d.Namespace == "" || id.Namespace == d.Namespace)
 }
 
-func (d *DirectVM[Record, BootData]) CheckCreateOwner(ctx context.Context, requested fastletapi.SandboxIdentity) error {
+func (d *DirectVM[Record, BootInputs]) CheckCreateOwner(ctx context.Context, ref runtimecontract.SandboxInstanceRef) error {
+	requested := ref.Identity(0)
 	current, err := d.Instances.Current(ctx, requested.SandboxUID)
 	switch {
 	case errors.Is(err, runtimecontract.ErrSandboxNotFound):
@@ -34,7 +35,7 @@ type createResolution struct {
 	existing *runtimecontract.Sandbox
 }
 
-func (d *DirectVM[Record, BootData]) resolveCreateOwner(ctx context.Context, config *fastletapi.RuntimeSandboxConfig) (createResolution, error) {
+func (d *DirectVM[Record, BootInputs]) resolveCreateOwner(ctx context.Context, config *fastletapi.RuntimeSandboxConfig) (createResolution, error) {
 	record, err := d.Instances.Current(ctx, config.Identity.SandboxUID)
 	if errors.Is(err, runtimecontract.ErrSandboxNotFound) {
 		return createResolution{}, nil
@@ -61,7 +62,7 @@ func (d *DirectVM[Record, BootData]) resolveCreateOwner(ctx context.Context, con
 	return createResolution{}, d.reclaimForCreate(ctx, record)
 }
 
-func (d *DirectVM[Record, BootData]) resolveSameAttempt(ctx context.Context, config *fastletapi.RuntimeSandboxConfig, record Record) (createResolution, error) {
+func (d *DirectVM[Record, BootInputs]) resolveSameAttempt(ctx context.Context, config *fastletapi.RuntimeSandboxConfig, record Record) (createResolution, error) {
 	state := record.Lifecycle()
 	if state.Phase == Starting {
 		resolved, err := d.resolveStarting(ctx, record)
@@ -89,20 +90,20 @@ func (d *DirectVM[Record, BootData]) resolveSameAttempt(ctx context.Context, con
 		return createResolution{existing: observation}, nil
 	}
 	if state.Phase == Running && observation.Observation == runtimecontract.RuntimeRunning {
-		err := d.Adapter.VerifyRunning(ctx, record, config)
+		err := d.Engine.VerifyRunning(ctx, record, config)
 		return createResolution{existing: observation}, err
 	}
 	return createResolution{}, d.reclaimForCreate(ctx, record)
 }
 
-func (d *DirectVM[Record, BootData]) reclaimForCreate(ctx context.Context, record Record) error {
+func (d *DirectVM[Record, BootInputs]) reclaimForCreate(ctx context.Context, record Record) error {
 	if err := d.confirmAndRecordExit(ctx, record, false); err != nil {
 		return err
 	}
 	return d.releaseForCreate(ctx, record)
 }
 
-func (d *DirectVM[Record, BootData]) releaseForCreate(ctx context.Context, record Record) error {
+func (d *DirectVM[Record, BootInputs]) releaseForCreate(ctx context.Context, record Record) error {
 	if err := d.releaseOwned(ctx, record, false); err != nil {
 		return err
 	}
@@ -112,7 +113,7 @@ func (d *DirectVM[Record, BootData]) releaseForCreate(ctx context.Context, recor
 	return nil
 }
 
-func (d *DirectVM[Record, BootData]) previousOwnerAbsent(ctx context.Context, record Record) error {
+func (d *DirectVM[Record, BootInputs]) previousOwnerAbsent(ctx context.Context, record Record) error {
 	state := record.Lifecycle()
 	if state.ResourcesReleased {
 		return nil
@@ -128,11 +129,14 @@ func (d *DirectVM[Record, BootData]) previousOwnerAbsent(ctx context.Context, re
 }
 
 // CheckPreviousOwnerLocked never inspects or signals PIDs from the old Pod.
-func (d *DirectVM[Record, BootData]) CheckPreviousOwnerLocked(ctx context.Context, record Record) error {
+func (d *DirectVM[Record, BootInputs]) CheckPreviousOwnerLocked(ctx context.Context, record Record) error {
 	if err := d.previousOwnerAbsent(ctx, record); err != nil {
 		return errors.Join(err, d.CheckCaptureFence(ctx, record))
 	}
-	abandoned, err := d.Adapter.AbandonPreviousCapture(ctx, record)
+	if d.Capture == nil {
+		return nil
+	}
+	abandoned, err := d.Capture.AbandonPreviousCapture(ctx, record)
 	if err != nil {
 		return errors.Join(runtimecontract.ErrPreviousOwnerPending, fmt.Errorf("capture fence: %w", err))
 	}
@@ -142,7 +146,7 @@ func (d *DirectVM[Record, BootData]) CheckPreviousOwnerLocked(ctx context.Contex
 	return nil
 }
 
-func (d *DirectVM[Record, BootData]) replacePreviousOwner(ctx context.Context, requested fastletapi.SandboxIdentity, record Record) error {
+func (d *DirectVM[Record, BootInputs]) replacePreviousOwner(ctx context.Context, requested fastletapi.SandboxIdentity, record Record) error {
 	state := record.Lifecycle()
 	current := state.Config.Identity
 	if requested.Namespace != current.Namespace {
@@ -154,7 +158,7 @@ func (d *DirectVM[Record, BootData]) replacePreviousOwner(ctx context.Context, r
 	if state.FailureMessage != abandonedCapture && runtimecontract.IdentityOrder(requested, current) <= 0 {
 		return runtimecontract.ErrSandboxIdentityMismatch
 	}
-	if err := d.Adapter.CleanupPrevious(record); err != nil {
+	if err := d.Engine.CleanupPrevious(record); err != nil {
 		return err
 	}
 	return d.Instances.Forget(ctx, current)

@@ -172,7 +172,7 @@ func testRootfsMetadataColdBoot(t *testing.T, root, kernel, repo, templateID str
 	layout := newSandboxLayout(id)
 	defer func() {
 		if pathExists(layout.home) {
-			require.NoError(t, runDelete(context.Background(), id))
+			require.NoError(t, deleteOwned(context.Background(), id, false, ""))
 		}
 	}()
 	require.NoError(t, runCreate(t.Context(), &createOptions{templateFile: path, kernel: kernel}))

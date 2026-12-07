@@ -153,6 +153,8 @@ type snapshotPublisher struct{ driver *Driver }
 type stagedSnapshot = directvm.BootArtifact[publicationInputs]
 
 type publicationInputs struct {
+	rootfsManifest                           *rootfsManifestInputs
+	fullManifest                             *snapshotManifestInputs
 	oci                                      *ociPublication
 	rootfsOnly                               bool
 	diffMemory                               bool
@@ -190,11 +192,11 @@ func (c *snapshotCapture) PrepareCapture(ctx context.Context, input *runtimecont
 	return nil
 }
 
-func (c *snapshotCapture) Capture(ctx context.Context, input *runtimecontract.SnapshotInput) (stagedSnapshot, error) {
+func (c *snapshotCapture) Capture(ctx context.Context, input *runtimecontract.SnapshotInput, window directvm.CaptureWindow) (stagedSnapshot, error) {
 	if fastletapi.NormalizeSnapshotMode(input.Mode) == fastletapi.SnapshotModeRootfsOnly {
-		return c.captureRootfsSnapshot(ctx, input)
+		return c.captureRootfsSnapshot(ctx, input, window)
 	}
-	return c.captureFullSnapshot(ctx, input)
+	return c.captureFullSnapshot(ctx, input, window)
 }
 
 func (p snapshotPublisher) PublishTemplate(ctx context.Context, input *runtimecontract.SnapshotInput, artifact stagedSnapshot) (*runtimecontract.SnapshotResult, error) {
@@ -210,6 +212,22 @@ func (p snapshotPublisher) publish(ctx context.Context, input *runtimecontract.S
 	plan := dumpPlan{staging: artifact.StagingDir, sandboxID: input.SandboxID, snapshotID: input.SnapshotID,
 		diffMemory: details.diffMemory, memoryLogicalBytes: details.memoryLogicalBytes, memoryAllocatedBytes: details.memoryAllocatedBytes,
 		pauseWindow: details.pauseWindow, verifiedFiles: details.verifiedFiles}
+	if details.fullManifest != nil {
+		_, finish := startStage(ctx, "snapshot.manifest_assemble")
+		size, err := details.fullManifest.assemble(plan.staging, kind)
+		finish(err)
+		if err != nil {
+			return nil, errors.Join(err, p.driver.cleanupSnapshotStaging(ctx, plan.staging))
+		}
+		artifact.SizeBytes = size
+	}
+	if manifest := details.rootfsManifest; manifest != nil {
+		verified, err := writeRootfsCapturedManifest(plan.staging, manifest.raw, manifest.manifest, manifest.limits)
+		if err != nil {
+			return nil, errors.Join(err, p.driver.cleanupSnapshotStaging(ctx, plan.staging))
+		}
+		plan.verifiedFiles = verified
+	}
 	if details.oci != nil {
 		return p.driver.publishPreparedOCISnapshot(ctx, plan, artifact.SizeBytes, *details.oci, input.OnPublishing)
 	}
@@ -219,7 +237,7 @@ func (p snapshotPublisher) publish(ctx context.Context, input *runtimecontract.S
 	return p.driver.publishNativeFullSnapshot(ctx, plan, input, artifact.SizeBytes, kind)
 }
 
-func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (stagedSnapshot, error) {
+func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput, window directvm.CaptureWindow) (stagedSnapshot, error) {
 	d := c.driver
 	kind := input.Kind
 	if kind == "" {
@@ -257,7 +275,7 @@ func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtim
 	}
 
 	dumpCtx, finishDump := startStage(ctx, "snapshot.dump")
-	dumpErr := d.dumpOwnedSandbox(dumpCtx, &plan)
+	dumpErr := d.dumpOwnedSandbox(dumpCtx, &plan, window)
 	finishDump(dumpErr)
 	if dumpErr != nil {
 		_ = os.RemoveAll(plan.staging)
@@ -299,21 +317,22 @@ func (c *snapshotCapture) captureFullSnapshot(ctx context.Context, input *runtim
 		return stagedSnapshot{}, stateExportErr
 	}
 
-	_, finishAssemble := startStage(ctx, "snapshot.manifest_assemble")
-	sizeBytes, err := assembleSnapshotManifest(plan.stateRoot, d.ociRoot(), plan.staging, plan.sandboxDir, kind)
-	finishAssemble(err)
+	manifest, err := readSnapshotManifestInputs(plan.stateRoot, d.ociRoot(), plan.sandboxDir)
 	if err != nil {
 		_ = os.RemoveAll(plan.staging)
 		return stagedSnapshot{}, err
 	}
+	var destination *ociPublication
 	if ociSnapshot {
 		publication, err := d.prepareOCISnapshotPublication(ctx, plan)
 		if err != nil {
 			return stagedSnapshot{}, err
 		}
-		return stagedArtifact(plan, sizeBytes, false, &publication), nil
+		destination = &publication
 	}
-	return stagedArtifact(plan, sizeBytes, false, nil), nil
+	artifact := stagedArtifact(plan, 0, false, destination)
+	artifact.Publication.fullManifest = manifest
+	return artifact, nil
 }
 
 func (d *Driver) publishNativeFullSnapshot(ctx context.Context, plan dumpPlan, input *runtimecontract.SnapshotInput, sizeBytes int64, kind fastletapi.SnapshotKind) (*runtimecontract.SnapshotResult, error) {
@@ -832,7 +851,7 @@ func (d *Driver) spillDirFor(snapshotID, memoryQuantity string) string {
 }
 
 // dumpOwnedSandbox pauses and resumes the VM while its caller holds the lifecycle lock.
-func (d *Driver) dumpOwnedSandbox(ctx context.Context, plan *dumpPlan) error { //nolint:gocognit,maintidx // Serialized pause, capture and resume.
+func (d *Driver) dumpOwnedSandbox(ctx context.Context, plan *dumpPlan, window directvm.CaptureWindow) error { //nolint:gocognit,maintidx // Serialized pause, capture and resume.
 	snapshotMu.Lock()
 	locked := true
 	releasePauseWindow := func() {
@@ -915,9 +934,21 @@ func (d *Driver) dumpOwnedSandbox(ctx context.Context, plan *dumpPlan) error { /
 		return err
 	}
 	ociRoot := strings.HasPrefix(sourceRef, "oci://")
+	var cutter directvm.RootfsCutter
 	if ociRoot {
 		rootfs = filepath.Join(filepath.Dir(rootfs), rootfsDeviceName)
+		dev, err := os.Open(rootfs)
+		if err != nil {
+			return err
+		}
+		defer dev.Close()
+		cutter, err = (&bootArtifacts{driver: d}).captureAttachment(ctx, state, dev)
+		if err != nil {
+			return err
+		}
+		defer cutter.Close()
 	}
+
 	cleanupSpill := func() {
 		if !plan.spilled {
 			return
@@ -947,6 +978,16 @@ func (d *Driver) dumpOwnedSandbox(ctx context.Context, plan *dumpPlan) error { /
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
 	if err := (captureRecovery{driver: d}).verifySourcePeer(ctx, state); err != nil {
+		cleanupSpill()
+		return err
+	}
+	if err := window.Enter(ctx); err != nil {
+		cleanupSpill()
+		return err
+	}
+	// Dirty-tracking persists the engine record. Include the newly committed fence.
+	state, err = loadState(plan.sandboxDir)
+	if err != nil {
 		cleanupSpill()
 		return err
 	}
@@ -984,7 +1025,7 @@ func (d *Driver) dumpOwnedSandbox(ctx context.Context, plan *dumpPlan) error { /
 			return fmt.Errorf("create Firecracker snapshot: %w", err)
 		}
 		if ociRoot {
-			if upperErr := d.captureOCISnapshotMetadata(ctx, plan, snapParent); upperErr != nil {
+			if upperErr := d.captureOCISnapshotMetadata(ctx, plan, snapParent, cutter); upperErr != nil {
 				return upperErr
 			}
 		}
@@ -1003,6 +1044,10 @@ func (d *Driver) dumpOwnedSandbox(ctx context.Context, plan *dumpPlan) error { /
 	if resumeErr != nil {
 		cleanupSpill()
 		return errors.Join(dumpErr, fmt.Errorf("resume microVM after snapshot: %w", resumeErr))
+	}
+	if err := window.Release(ctx); err != nil {
+		cleanupSpill()
+		return errors.Join(dumpErr, err)
 	}
 	if dumpErr != nil {
 		cleanupSpill()
@@ -1582,16 +1627,26 @@ func collectSnapshotManifestEntries(staging string, isOCI bool) (snapshotManifes
 	}, nil
 }
 
-func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind) (int64, error) {
+type snapshotManifestInputs struct {
+	document map[string]json.RawMessage
+	config   fastletapi.RuntimeSandboxConfig
+	oci      bool
+}
+
+func readSnapshotManifestInputs(stateRoot, ociRoot, sandboxDir string) (*snapshotManifestInputs, error) {
 	state, err := loadState(sandboxDir)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	document, sourceRef, err := snapshotSourceDocument(stateRoot, ociRoot, state)
+	document, ref, err := snapshotSourceDocument(stateRoot, ociRoot, state)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	isOCI := strings.HasPrefix(sourceRef, ocitemplate.Prefix)
+	return &snapshotManifestInputs{document: document, config: state.Config, oci: strings.HasPrefix(ref, ocitemplate.Prefix)}, nil
+}
+
+func (inputs *snapshotManifestInputs) assemble(staging string, kind fastletapi.SnapshotKind) (int64, error) {
+	document, isOCI := inputs.document, inputs.oci
 	entries, err := collectSnapshotManifestEntries(staging, isOCI)
 	if err != nil {
 		return 0, err
@@ -1618,7 +1673,7 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 	if err != nil {
 		return 0, err
 	}
-	image, err := json.Marshal(state.Config.Desired.Image)
+	image, err := json.Marshal(inputs.config.Desired.Image)
 	if err != nil {
 		return 0, err
 	}
@@ -1631,13 +1686,13 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 	if err != nil {
 		return 0, err
 	}
-	if err := setSnapshotResourceLimits(platform, state.Config.Limits); err != nil {
+	if err := setSnapshotResourceLimits(platform, inputs.config.Limits); err != nil {
 		return 0, err
 	}
 	delete(platform, "snapshotMode")
 	delete(platform, "checkpoint")
 	if kind == fastletapi.SnapshotKindCheckpoint {
-		platform["checkpoint"], err = json.Marshal(artifacts.CheckpointOwner{SandboxUID: state.Config.Identity.SandboxUID, Namespace: state.Config.Identity.Namespace})
+		platform["checkpoint"], err = json.Marshal(artifacts.CheckpointOwner{SandboxUID: inputs.config.Identity.SandboxUID, Namespace: inputs.config.Identity.Namespace})
 		if err != nil {
 			return 0, err
 		}
@@ -1800,8 +1855,8 @@ func (d *Driver) consumeDirtyTrackingForSnapshot(ctx context.Context, state *San
 	return "Full", nil
 }
 
-func (d *Driver) captureOCISnapshotMetadata(ctx context.Context, plan *dumpPlan, snapParent ocitemplate.SnapfilesParent) error {
-	if err := captureOCIUpper(context.WithoutCancel(ctx), d.ociRoot(), plan.sandboxID, plan.staging, d.upperCopyPolicy()); err != nil {
+func (d *Driver) captureOCISnapshotMetadata(ctx context.Context, plan *dumpPlan, snapParent ocitemplate.SnapfilesParent, cutter directvm.RootfsCutter) error {
+	if err := cutter.Cut(context.WithoutCancel(ctx), plan.staging); err != nil {
 		return fmt.Errorf("freeze OverlayBD private upper: %w", err)
 	}
 	if plan.diffMemory {

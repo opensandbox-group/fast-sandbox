@@ -15,6 +15,7 @@ import (
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func startCallerTrace(ctx context.Context) (context.Context, oteltrace.Span) {
@@ -93,7 +94,7 @@ func (*tracedBootRuntime) GetAccessDescriptor(string) (dataplane.AccessDescripto
 	return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "10.42.0.2"}, nil
 }
 
-func (r *tracedBootRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
+func (r *tracedBootRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.RuntimeSnapshot, error) {
 	_, span := observability.Start(ctx, "test.runtime.ensure")
 	metadata, err := r.asyncBootRuntime.MockRuntime.EnsureSandbox(ctx, input)
 	span.End()
@@ -143,7 +144,7 @@ func (*tracedInspectRuntime) ReconcileSandbox(context.Context, fastletapi.Sandbo
 	return nil
 }
 
-func (r *tracedInspectRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
+func (r *tracedInspectRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*runtimecontract.RuntimeSnapshot, error) {
 	select {
 	case r.probed <- oteltrace.SpanContextFromContext(ctx):
 	default:

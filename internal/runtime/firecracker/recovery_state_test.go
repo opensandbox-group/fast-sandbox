@@ -37,7 +37,7 @@ func TestInventoryBeforeFirstOwnerCommit(t *testing.T) {
 	neighbor := f.sandboxSpec
 	neighbor.Identity.SandboxUID = "neighbor"
 	require.NoError(t, saveState(dir, &SandboxState{InstanceRecord: InstanceRecord{Config: neighbor, Phase: PhaseRunning}}))
-	record, err := (engineAdapter{driver: f.driver}).NewInstance(f.sandboxSpec)
+	record, err := (instanceStore{driver: f.driver}).NewInstance(f.sandboxSpec)
 	require.NoError(t, err)
 	unlock, err := (instanceStore{driver: f.driver}).LockLifecycle(ctx, record.Config.Identity)
 	require.NoError(t, err)
@@ -96,14 +96,14 @@ func TestFailedResumeFencesAccessUntilVMRunning(t *testing.T) {
 	backend := f.driver.Backend()
 	inventory, err := backend.Runtime.Recover(ctx, nil)
 	require.NoError(t, err)
-	require.Len(t, inventory, 1)
-	require.True(t, inventory[0].RecoveryRequired)
-	require.Equal(t, runtimecontract.RuntimeUnknown, inventory[0].Observation)
-	_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, f.sandboxSpec.Identity)
+	require.Len(t, inventory.Sandboxes, 1)
+	require.True(t, inventory.Sandboxes[0].RecoveryRequired)
+	require.Equal(t, runtimecontract.RuntimeUnknown, inventory.Sandboxes[0].Observation)
+	_, err = backend.Runtime.GetAccessDescriptor(ctx, f.sandboxSpec.Identity.InstanceRef())
 	require.ErrorIs(t, err, runtimecontract.ErrNetworkUnavailable)
 	allowResume.Store(true)
 	require.NoError(t, f.driver.ReconcileSandbox(ctx, f.sandboxSpec.Identity))
 	require.True(t, running.Load())
-	_, err = backend.Capabilities.Access.GetAccessDescriptor(ctx, f.sandboxSpec.Identity)
+	_, err = backend.Runtime.GetAccessDescriptor(ctx, f.sandboxSpec.Identity.InstanceRef())
 	require.NoError(t, err)
 }

@@ -209,7 +209,10 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 			switch scenario {
 			case "prepare-failed":
 				plan := dumpPlan{sandboxID: "source", sandboxDir: directory, staging: staging}
-				_, err = d.prepareRootfsPublication(t.Context(), &plan, nil, artifacts.VMManifest{}, false, fastletapi.SandboxRuntimeLimits{})
+				err = d.stageTemplateState(t.Context(), plan.sandboxID, plan.staging)
+				if err == nil {
+					_, err = writeRootfsCapturedManifest(plan.staging, nil, artifacts.VMManifest{}, fastletapi.SandboxRuntimeLimits{})
+				}
 				require.Error(t, err)
 			case "partial-upper-live":
 				require.NoError(t, d.cleanupUnpublishedCapture(t.Context(), state, journal))

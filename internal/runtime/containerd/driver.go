@@ -89,28 +89,32 @@ func newWithConfig(rt apiv1alpha2.RuntimeName, profileHash string, cfg RuntimeCo
 	}
 }
 
-func Open(ctx context.Context, profile runtimecatalog.RuntimeProfile, namespace, socketPath string) (*Driver, error) {
+type OpenOptions struct {
+	Namespace, SocketPath, PodName, PodUID, OwnerStateRoot string
+}
+
+func Open(ctx context.Context, profile runtimecatalog.RuntimeProfile, options OpenOptions) (*Driver, error) {
 	driver, err := New(profile)
 	if err != nil {
 		return nil, err
 	}
-	driver.SetNamespace(namespace)
-	if err := driver.Initialize(ctx, socketPath); err != nil {
+	driver.SetNamespace(options.Namespace)
+	if err := driver.initialize(ctx, options); err != nil {
 		_ = driver.Close()
 		return nil, err
 	}
 	return driver, nil
 }
 
-func (r *Driver) Initialize(ctx context.Context, socketPath string) error {
-	r.socketPath = socketPath
+func (r *Driver) initialize(ctx context.Context, options OpenOptions) error {
+	r.socketPath = options.SocketPath
 	if r.socketPath == "" {
 		r.socketPath = "/run/containerd/containerd.sock"
 	}
-	r.fastletPodName = os.Getenv("POD_NAME")
-	r.fastletPodUID = os.Getenv("POD_UID")
+	r.fastletPodName = options.PodName
+	r.fastletPodUID = options.PodUID
 	if r.fastletPodUID != "" {
-		stateRoot := os.Getenv("FAST_SANDBOX_NETWORK_STATE_ROOT")
+		stateRoot := options.OwnerStateRoot
 		if stateRoot == "" {
 			stateRoot = fastletnetwork.DefaultConfig(1, r.fastletPodUID).StateRoot
 		}
@@ -903,7 +907,7 @@ func inspectContainer(ctx context.Context, container containerd.Container, info 
 	return metadata, nil
 }
 
-func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, _ runtimecontract.ResourceRecoveryOwnerRetirer) error {
+func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, _ runtimecontract.RetireActionBindings) error {
 	if r.networkManager == nil {
 		return nil
 	}

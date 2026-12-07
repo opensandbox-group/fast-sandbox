@@ -7,6 +7,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/fastletsettings"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/testutil"
 )
 
@@ -36,4 +37,24 @@ func capacityFromEnvironment() int {
 		}
 	}
 	return capVal
+}
+
+func fixtureSnapshot(s *SandboxMetadata) *runtimecontract.RuntimeSnapshot {
+	return &runtimecontract.RuntimeSnapshot{
+		Observation:            s.Observation,
+		RecoveryRequired:       s.RecoveryRequired,
+		BootRecoveryPending:    s.BootRecoveryPending,
+		Recovered:              s.Recovered,
+		Config:                 s.Config,
+		Allocation:             s.Allocation,
+		ContainerID:            s.ContainerID,
+		PID:                    s.PID,
+		Phase:                  s.Phase,
+		RuntimeMessage:         s.RuntimeMessage,
+		CreatedAt:              s.CreatedAt,
+		UserProcessStartedAt:   s.UserProcessStartedAt,
+		UserProcessStartSource: s.UserProcessStartSource,
+		InfraServices:          s.InfraServices,
+		InfraDiagnostics:       s.InfraDiagnostics,
+	}
 }

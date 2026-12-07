@@ -91,7 +91,7 @@ func (m *MockRuntime) ProbeCapabilities(context.Context) CapabilityReport {
 
 func (m *MockRuntime) SetNamespace(ns string) {}
 
-func (m *MockRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
+func (m *MockRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.RuntimeSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.createCalled = true
@@ -113,7 +113,7 @@ func (m *MockRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.Ensur
 	m.sandboxes[sandboxUID] = metadata
 	m.containers[sandboxUID] = metadata.ContainerID
 
-	return metadata, nil
+	return fixtureSnapshot(metadata), nil
 }
 
 func (m *MockRuntime) DeleteSandbox(ctx context.Context, sandboxID string) error {
@@ -138,7 +138,7 @@ func (m *MockRuntime) GetSandboxStatus(ctx context.Context, sandboxID string) (s
 	return "unknown", nil
 }
 
-func (m *MockRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
+func (m *MockRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*runtimecontract.RuntimeSnapshot, error) {
 	status, err := m.GetSandboxStatus(ctx, sandboxID)
 	if err != nil {
 		return nil, err
@@ -154,18 +154,18 @@ func (m *MockRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*Sa
 		case sandboxStateRuntimeFailed:
 			copy.Observation = runtimecontract.RuntimeFailed
 		}
-		return &copy, nil
+		return fixtureSnapshot(&copy), nil
 	}
-	return &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID}}, Phase: status}, nil
+	return &runtimecontract.RuntimeSnapshot{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID}}, Phase: status}, nil
 }
 
-func (m *MockRuntime) ListManagedSandboxes(context.Context) ([]*SandboxMetadata, error) {
+func (m *MockRuntime) ListManagedSandboxes(context.Context) ([]*runtimecontract.RuntimeSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	result := make([]*SandboxMetadata, 0, len(m.sandboxes))
+	result := make([]*runtimecontract.RuntimeSnapshot, 0, len(m.sandboxes))
 	for _, sandbox := range m.sandboxes {
 		copy := *sandbox
-		result = append(result, &copy)
+		result = append(result, fixtureSnapshot(&copy))
 	}
 	return result, nil
 }

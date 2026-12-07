@@ -23,6 +23,7 @@ import (
 // sizing is fixed by the snapshot, so create takes no vCPU/memory flags.
 type createOptions struct {
 	prepareOnly       bool
+	attachmentOwner   string
 	localManifestOnly bool
 	templateFile      string
 	kernel            string
@@ -40,6 +41,7 @@ func newCreateCommand() *cobra.Command {
 		},
 	}
 	flags := command.Flags()
+	flags.StringVar(&options.attachmentOwner, "attachment-owner", "", "external runtime incarnation owning these disks")
 	flags.BoolVar(&options.prepareOnly, "prepare-only", false, "attach template disks for an external Firecracker lifecycle owner")
 	flags.BoolVar(&options.localManifestOnly, "local-manifest-only", false, "resolve OCI manifests from local cache only without querying the registry")
 	flags.StringVarP(&options.templateFile, "file", "f", "", "path to template.json (required)")
@@ -95,6 +97,9 @@ func (r *rollback) run() error {
 func (r *rollback) disarm() { r.steps = nil }
 
 func runCreate(ctx context.Context, options *createOptions) error { //nolint:gocognit,maintidx // ordered device transaction keeps rollback ownership visible
+	if options.attachmentOwner != "" && !options.prepareOnly {
+		return errors.New("attachment-owner requires prepare-only")
+	}
 	provider, err := selectNetworkProvider(options.network)
 	if err != nil {
 		return err
@@ -152,9 +157,14 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 		state.RootfsMetadataSHA256 = artifacts.SHA256Of(template.RootfsMetadata.Manifest)
 		state.TemplateMetadata = nil
 	}
-	// The creating record is the first durable write: from here on a crash
-	// leaves state.json behind, and delete reclaims whatever was allocated.
-	if err := writeStateAtomic(layout.home, state); err != nil {
+	state.Owner = options.attachmentOwner
+	// An external owner may recover after this process or the node restarts.
+	// Sync its anchor before the daemon can receive any attachment request.
+	persistBeforeAttach := writeStateAtomic
+	if state.Owner != "" {
+		persistBeforeAttach = writeExternalOwnerState
+	}
+	if err := persistBeforeAttach(layout.home, state); err != nil {
 		return errors.Join(err, removeSandboxDirs(layout))
 	}
 
@@ -250,7 +260,7 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	}
 	tRootfsCfg := time.Since(t0)
 	t0 = time.Now()
-	persistPreAttach := func() error { return writeStateAtomic(layout.home, state) }
+	persistPreAttach := func() error { return persistBeforeAttach(layout.home, state) }
 	if _, err := acquireSandboxDevice(ctx, ublkd, rootfsConfig, &state.Rootfs, persistPreAttach, persist); err != nil {
 		return err
 	}

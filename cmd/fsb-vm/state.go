@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,6 +65,7 @@ func (r *deviceRecord) path() string {
 // step; teardown clears each record once that resource is released. It is the
 // source of truth for list and for a retryable delete.
 type sandboxState struct {
+	ocistorage.AttachmentOwner
 	FormatVersion    int             `json:"format_version"`
 	SandboxID        string          `json:"sandbox_id"`
 	Phase            sandboxPhase    `json:"phase"`
@@ -136,6 +138,25 @@ func statePath(home string) string {
 // sandbox home.
 func writeState(home string, state *sandboxState) error {
 	return commitState(home, state, true)
+}
+
+// Sync the parent entries so teardown can still find a pending device request
+// after the node restarts before fsb-vm records the daemon's reply.
+func writeExternalOwnerState(home string, state *sandboxState) error {
+	if err := writeState(home, state); err != nil {
+		return err
+	}
+	for _, dir := range []string{home, filepath.Dir(home)} {
+		file, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		syncErr := file.Sync()
+		if err := errors.Join(syncErr, file.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeStateAtomic replaces state.json atomically (tmp+rename) without fsync

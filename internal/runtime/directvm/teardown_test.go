@@ -12,7 +12,7 @@ import (
 )
 
 type testEngine struct {
-	Adapter[*InstanceRecord, struct{}]
+	VMMEngine[*InstanceRecord, struct{}]
 	InstanceStore[*InstanceRecord]
 	record     *InstanceRecord
 	stages     []string
@@ -24,7 +24,7 @@ func (e *testEngine) FindExact(_ context.Context, id fastletapi.SandboxIdentity)
 	if e.record == nil {
 		return nil, runtimecontract.ErrSandboxNotFound
 	}
-	if e.record.Config.Identity != id {
+	if !runtimecontract.SameRuntimeIdentity(e.record.Config.Identity, id) {
 		return nil, runtimecontract.ErrSandboxIdentityMismatch
 	}
 	copy := *e.record
@@ -71,8 +71,8 @@ func TestRecoveryRetainsTerminalIdentityAndRetriesRelease(t *testing.T) {
 	record := &InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: identity}, Phase: Running}
 	restoreError := errors.New("storage unavailable")
 	engine := &testEngine{record: record, releaseErr: restoreError}
-	vm := DirectVM[*InstanceRecord, struct{}]{Instances: engine, Adapter: engine, Artifacts: &testBootStore{engine: engine}}
-	retire := func(_ context.Context, sandbox *runtimecontract.Sandbox) error {
+	vm := DirectVM[*InstanceRecord, struct{}]{Instances: engine, Engine: engine, Artifacts: &testBootStore{engine: engine}}
+	retire := func(_ context.Context, sandbox runtimecontract.RecoveredSandbox) error {
 		require.Equal(t, identity, sandbox.Config.Identity)
 		require.Equal(t, Failed, engine.record.Phase)
 		engine.stages = append(engine.stages, "retire")
@@ -85,7 +85,7 @@ func TestRecoveryRetainsTerminalIdentityAndRetriesRelease(t *testing.T) {
 
 	stale := identity
 	stale.AssignmentAttempt--
-	require.ErrorIs(t, vm.DeleteSandbox(ctx, stale), runtimecontract.ErrSandboxIdentityMismatch)
+	require.ErrorIs(t, vm.DeleteSandbox(ctx, stale.InstanceRef()), runtimecontract.ErrSandboxIdentityMismatch)
 	require.Len(t, engine.stages, 5)
 
 	engine.releaseErr = nil
@@ -94,7 +94,7 @@ func TestRecoveryRetainsTerminalIdentityAndRetriesRelease(t *testing.T) {
 	require.Equal(t, Failed, engine.record.Phase)
 	require.Equal(t, []string{"stop", "retire", "cleanup", "release", "commit"}, engine.stages[5:])
 
-	require.NoError(t, vm.DeleteSandbox(ctx, identity))
+	require.NoError(t, vm.DeleteSandbox(ctx, identity.InstanceRef()))
 	require.Nil(t, engine.record)
 	require.Equal(t, "forget", engine.stages[len(engine.stages)-1])
 }
@@ -103,9 +103,9 @@ func TestDeleteKeepsResourcesWhenStopCannotProveExit(t *testing.T) {
 	identity := fastletapi.SandboxIdentity{SandboxUID: "example"}
 	errExitUnknown := errors.New("process state is unknown")
 	engine := &testEngine{record: &InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: identity}, Phase: Running}, stopErr: errExitUnknown}
-	vm := DirectVM[*InstanceRecord, struct{}]{Instances: engine, Adapter: engine, Artifacts: &testBootStore{engine: engine}}
+	vm := DirectVM[*InstanceRecord, struct{}]{Instances: engine, Engine: engine, Artifacts: &testBootStore{engine: engine}}
 
-	require.ErrorIs(t, vm.DeleteSandbox(t.Context(), identity), errExitUnknown)
+	require.ErrorIs(t, vm.DeleteSandbox(t.Context(), identity.InstanceRef()), errExitUnknown)
 	require.Equal(t, []string{"stop"}, engine.stages)
 	require.Equal(t, Running, engine.record.Phase)
 	require.False(t, engine.record.ResourcesReleased)

@@ -5,14 +5,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/runtime/directvm"
 )
 
-func (a engineAdapter) NewInstance(config fastletapi.RuntimeSandboxConfig) (*SandboxState, error) {
+func (a instanceStore) NewInstance(config fastletapi.RuntimeSandboxConfig) (*SandboxState, error) {
 	d := a.driver
 	d.mu.RLock()
 	manager, cgroups := d.networkManager, d.runtimeCgroups
@@ -24,7 +26,15 @@ func (a engineAdapter) NewInstance(config fastletapi.RuntimeSandboxConfig) (*San
 	if manager == nil {
 		return nil, fmt.Errorf("%w: firecracker requires the Fastlet network manager", ErrNetworkUnavailable)
 	}
-	return &SandboxState{InstanceRecord: InstanceRecord{Config: config, Phase: PhasePreparing}}, nil
+	state := &SandboxState{InstanceRecord: InstanceRecord{Config: config, Phase: PhasePreparing}}
+	source, err := restoreReference(config.Desired)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(source, ocitemplate.Prefix) {
+		state.AttachmentOwner = attachmentOwner(config.Identity)
+	}
+	return state, nil
 }
 
 func (a engineAdapter) PrepareLaunch(ctx context.Context, input directvm.LaunchInputs[*SandboxState, bootInputs]) (_ directvm.LaunchSession, resultErr error) {
@@ -37,7 +47,7 @@ func (a engineAdapter) PrepareLaunch(ctx context.Context, input directvm.LaunchI
 		return nil, err
 	}
 	started := time.Now()
-	manifest, selected := prepared.Data.manifest, prepared.Data.selection
+	manifest, selected := prepared.Inputs.manifest, prepared.Inputs.selection
 	binaryPath, jailerPath := d.config.BinaryPath, d.config.JailerPath
 	if selected != nil {
 		binaryPath, jailerPath = selected.BinaryPath, selected.JailerPath
@@ -77,7 +87,7 @@ func (a engineAdapter) PrepareLaunch(ctx context.Context, input directvm.LaunchI
 	boot := &launchSession{
 		driver: d, state: state, metadata: manifest, rootfsDriveName: drive,
 		binaryPath: binaryPath, jailerPath: jailerPath, jailRoot: jailRoot, logDir: logDir, directory: directory,
-		pinnedKernel: rootfsKernel, snapshot: prepared.Data.snapshot, acquireDur: input.AcquiredIn, rootfsDur: input.PreparedIn + time.Since(started),
+		pinnedKernel: rootfsKernel, snapshot: prepared.Inputs.snapshot, acquireDur: input.AcquiredIn, rootfsDur: input.PreparedIn + time.Since(started),
 	}
 	return boot, nil
 }
@@ -103,9 +113,9 @@ func (d *Driver) prepareEngineFiles(input directvm.LaunchInputs[*SandboxState, b
 	case input.Boot.Mode == directvm.BootCold:
 		_, jail, socket, err = d.prepareRootfsBootInstance(uid, dir, input.Disk.Path, kernel, drive)
 	case input.Disk.BlockDevice:
-		_, jail, socket, err = d.prepareOCIInstance(uid, dir, input.Disk.Path, input.Boot.Data.snapshot.state, input.Boot.Data.snapshot.memory)
+		_, jail, socket, err = d.prepareOCIInstance(uid, dir, input.Disk.Path, input.Boot.Inputs.snapshot.state, input.Boot.Inputs.snapshot.memory)
 	default:
-		jail, socket, err = d.prepareNativeRestore(uid, dir, input.Disk.Path, input.Boot.Data.snapshot)
+		jail, socket, err = d.prepareNativeRestore(uid, dir, input.Disk.Path, input.Boot.Inputs.snapshot)
 	}
 	return jail, socket, err
 }

@@ -26,6 +26,7 @@ import (
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	"fast-sandbox/internal/runtime/firecracker/agent/hostready"
@@ -49,15 +50,16 @@ func isPathWithinDir(target, dir string) bool {
 // restored from the golden snapshot set (or an instance checkpoint on
 // resume). The VM runs in the Fastlet Pod; nothing is pre-warmed.
 type Driver struct {
-	mu          sync.RWMutex
-	profile     runtimecatalog.RuntimeProfile
-	config      runtimecatalog.FirecrackerConfig
-	namespace   string
-	podUID      string
-	initialized bool
-	direct      *Coordinator
-	runner      fastletnetwork.CommandRunner
-	launcher    ProcessRunner
+	mu            sync.RWMutex
+	profile       runtimecatalog.RuntimeProfile
+	config        runtimecatalog.FirecrackerConfig
+	namespace     string
+	podUID        string
+	initialized   bool
+	registry      registryconfig.Provider
+	overlaySocket string
+	runner        fastletnetwork.CommandRunner
+	launcher      ProcessRunner
 	// alignJailKVM rebinds the jailed /dev/kvm inode to the host device
 	// numbers before the first restore API call (jailer mode only; see
 	// kvm_device.go; tests stub it).
@@ -156,7 +158,7 @@ func New(profile runtimecatalog.RuntimeProfile) (*Driver, error) {
 		return nil, fmt.Errorf("firecracker runtime profile %q has no private configuration", profile.Name)
 	}
 	return &Driver{
-		profile: profile, config: *profile.Firecracker,
+		profile: profile, config: *profile.Firecracker, registry: defaultRegistryProvider(), overlaySocket: filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"),
 		runner: fastletnetwork.ExecRunner{}, launcher: ExecProcessRunner{},
 		newClient: NewClient, identifyCapturePeer: captureProcessIdentity, stat: os.Stat, killProcess: killPID, probeProcess: pidAlive,
 		alignJailKVM: defaultAlignJailKVM,
@@ -518,7 +520,7 @@ func startStage(ctx context.Context, name string) (context.Context, func(error))
 // reference). The call is idempotent and emits an OTel span tree correlated
 // by the Sandbox identity.
 func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
-	return d.Backend().Runtime.EnsureSandbox(ctx, input)
+	return d.coordinator().EnsureSandbox(ctx, runtimecontract.SpecFromInput(input))
 }
 
 // InspectSandbox returns the metadata of a managed microVM. An unreachable
@@ -530,7 +532,7 @@ func (d *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*Sandbox
 	if err != nil {
 		return nil, err
 	}
-	return d.coordinator().InspectSandbox(ctx, state.Config.Identity)
+	return d.coordinator().InspectSandbox(ctx, state.Config.Identity.InstanceRef())
 }
 
 // DeleteSandbox stops the microVM, releases its network slot, and removes the
@@ -564,7 +566,7 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retain boo
 	if retain {
 		return d.coordinator().CleanupTerminalFailure(ctx, *identity)
 	}
-	return d.coordinator().DeleteSandbox(ctx, *identity)
+	return d.coordinator().DeleteSandbox(ctx, identity.InstanceRef())
 }
 
 // ListManagedSandboxes returns the Sandboxes managed by this Fastlet in the
@@ -581,7 +583,7 @@ func (d *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, 
 	return result, nil
 }
 
-func (d *Driver) RecoverRuntimeResources(ctx context.Context, _ []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
+func (d *Driver) RecoverRuntimeResources(ctx context.Context, _ []*SandboxMetadata, retireOwner runtimecontract.RetireActionBindings) error {
 	records, err := (instanceStore{driver: d}).List(ctx)
 	if err != nil {
 		return err

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"syscall"
+
+	"fast-sandbox/internal/ocistorage"
 )
 
 // locksDirName is the directory (under the state or artifact root) holding
@@ -56,8 +58,8 @@ func tryFlock(dir, name string, how int) (func(), error) {
 
 // lockSandbox serializes create and delete of one sandbox id.
 func lockSandbox(sandboxID string) (func(), error) {
-	release, err := tryLock(global.stateDir, sandboxID)
-	if errors.Is(err, errBusy) {
+	release, err := ocistorage.NewLayout(global.sandboxHome(sandboxID)).LockAttachment(true)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil, fmt.Errorf("another create/delete of sandbox %q is in progress", sandboxID)
 	}
 	return release, err

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
@@ -51,7 +52,13 @@ type attachmentDevice struct {
 	Config string `json:"config"`
 }
 
+// AttachmentOwner is recorded by fsb-vm before an external runtime can acquire devices.
+type AttachmentOwner struct {
+	Owner string `json:"attachment_owner,omitempty"`
+}
+
 type State struct {
+	AttachmentOwner
 	Snapfiles *attachmentDevice `json:"snapfiles_device,omitempty"`
 	Rootfs    struct {
 		Path string `json:"dev_path"`
@@ -328,4 +335,100 @@ func (l Layout) ReadSnapfilesParent() (ocitemplate.SnapfilesParent, bool, error)
 		return ocitemplate.SnapfilesParent{}, false, err
 	}
 	return parent, true, nil
+}
+
+// LockAttachment uses the same per-Sandbox file for CLI mutation and VM capture.
+// The inode must remain in place across cleanup and retries.
+func (l Layout) LockAttachment(exclusive bool) (func(), error) {
+	dir := filepath.Join(filepath.Dir(l.Home), ".locks")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(filepath.Join(dir, filepath.Base(l.Home)+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_SH
+	if exclusive {
+		how = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(file.Fd()), how|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return func() { _ = file.Close() }, nil
+}
+
+// RootfsCutter pins the verified writable attachment against concurrent fsb-vm teardown.
+type RootfsCutter struct {
+	layout   Layout
+	size     int64
+	copyFile func(context.Context, string, string) error
+	unlock   func()
+}
+
+func (l Layout) BindRootfs(ctx context.Context, owner string, device *os.File, socket string, copyFile func(context.Context, string, string) error) (*RootfsCutter, error) {
+	unlock, err := l.LockAttachment(false)
+	if err != nil {
+		return nil, err
+	}
+	if err = l.verifyWritable(ctx, owner, device, socket); err != nil {
+		unlock()
+		return nil, err
+	}
+	raw, err := l.ReadManifest()
+	if err == nil {
+		manifest, decodeErr := artifacts.DecodeVMManifest(raw)
+		if decodeErr == nil {
+			return &RootfsCutter{layout: l, unlock: unlock, size: manifest.Machine.RootfsSizeMiB << 20, copyFile: copyFile}, nil
+		}
+		err = decodeErr
+	}
+	unlock()
+	return nil, err
+}
+
+func (l Layout) verifyWritable(ctx context.Context, owner string, device *os.File, socket string) error {
+	record, err := l.ReadState()
+	if err != nil {
+		return err
+	}
+	if record.Owner != owner {
+		return errors.New("OverlayBD attachment owner changed")
+	}
+	held, err := device.Stat()
+	if err != nil {
+		return err
+	}
+	devices, err := ublkd.ListSocket(ctx, socket)
+	if err != nil {
+		return err
+	}
+	if err = l.VerifyBootDevices(record, devices); err != nil {
+		return err
+	}
+	for _, current := range devices {
+		if current.Config != l.RootfsConfig || !current.Writable || current.State != "running" || current.Mode != "exclusive" {
+			continue
+		}
+		info, err := os.Stat(current.Dev)
+		if err == nil && os.SameFile(info, held) {
+			return nil
+		}
+	}
+	return errors.New("OverlayBD writable attachment does not match the open root disk")
+}
+
+func (c *RootfsCutter) Cut(ctx context.Context, staging string) error {
+	if c == nil || c.unlock == nil {
+		return errors.New("rootfs cut requires an active attachment lease")
+	}
+	return c.layout.StageRootfsUpper(ctx, staging, c.size, c.copyFile)
+}
+
+func (c *RootfsCutter) Close() {
+	if c != nil && c.unlock != nil {
+		c.unlock()
+		c.unlock = nil
+	}
 }

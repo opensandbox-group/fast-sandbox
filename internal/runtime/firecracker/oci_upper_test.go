@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -16,8 +17,10 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"golang.org/x/sys/unix"
 
+	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
+	"fast-sandbox/internal/ocistorage"
 	"fast-sandbox/internal/ocitemplate"
 )
 
@@ -488,4 +491,26 @@ func TestCopyUpperExtentsRejectsSparseScanExceedingLogicalCap(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, upperCopySparseScan, method)
+}
+
+// captureOCIUpper runs after the capture transaction drains and flushes the
+// drive while vCPUs are paused. ctx records tracing but cannot cancel a cut
+// once it has started.
+func captureOCIUpper(ctx context.Context, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
+	layout := ociSandboxLayout(ociRoot, sandboxID)
+	raw, err := layout.ReadManifest()
+	if err != nil {
+		return err
+	}
+	manifest, err := artifacts.DecodeVMManifest(raw)
+	if err != nil {
+		return err
+	}
+	return stageOCIUpper(ctx, layout, staging, manifest.Machine.RootfsSizeMiB<<20, policy)
+}
+
+func stageOCIUpper(ctx context.Context, layout ocistorage.Layout, staging string, virtualSizeBytes int64, policy upperCopyPolicy) error {
+	return layout.StageRootfsUpper(ctx, staging, virtualSizeBytes, func(ctx context.Context, source, target string) error {
+		return copyFrozenUpperFile(ctx, source, target, policy)
+	})
 }

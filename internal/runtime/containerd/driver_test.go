@@ -392,7 +392,7 @@ func TestContainerdRuntime_Initialize_ShortMode(t *testing.T) {
 	cr := newTestContainerdRuntime()
 
 	ctx := context.Background()
-	err := cr.Initialize(ctx, "/run/containerd/containerd.sock")
+	err := cr.initialize(ctx, OpenOptions{SocketPath: "/run/containerd/containerd.sock", PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID")})
 
 	// This will likely fail in test environment unless containerd is running
 	if err != nil {
@@ -411,7 +411,7 @@ func TestContainerdRuntime_Initialize_DefaultSocketPath(t *testing.T) {
 
 	ctx := context.Background()
 
-	err := cr.Initialize(ctx, "")
+	err := cr.initialize(ctx, OpenOptions{SocketPath: "", PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID")})
 
 	// Verify the default path was set (even if connection fails)
 	assert.Equal(t, "/run/containerd/containerd.sock", cr.socketPath)
@@ -439,7 +439,7 @@ func TestContainerdRuntime_Initialize_EnvVars(t *testing.T) {
 	cr := newTestContainerdRuntime()
 
 	ctx := context.Background()
-	_ = cr.Initialize(ctx, "") // Connection may fail, but env vars should be read
+	_ = cr.initialize(ctx, OpenOptions{SocketPath: "", PodName: os.Getenv("POD_NAME"), PodUID: os.Getenv("POD_UID")}) // Connection may fail, but env vars should be read
 
 	assert.Equal(t, testPodName, cr.fastletPodName)
 	assert.Equal(t, testPodUID, cr.fastletPodUID)

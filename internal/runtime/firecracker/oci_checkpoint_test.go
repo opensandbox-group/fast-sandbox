@@ -94,7 +94,7 @@ func TestPrepareOCISnapshotKeepsNativeFlowIndependentOfRegistry(t *testing.T) {
 
 func TestPrepareOCISnapshotPublicationCleansStagingOnFailure(t *testing.T) {
 	root := t.TempDir()
-	d := &Driver{config: firecrackerConfigForTest(t, root)}
+	d := &Driver{registry: fixtureRegistry{}, config: firecrackerConfigForTest(t, root)}
 	stateDir := filepath.Join(root, sandboxStateDir, "source")
 	state := &SandboxState{InstanceRecord: InstanceRecord{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "source", Namespace: "tenant"}}}}
 	state.Config.Desired.Image = "oci://r.example/templates/base:seed"
@@ -133,7 +133,7 @@ func TestCheckpointCredentialsSeparateParentReadAndDestinationWrite(t *testing.T
 		registryconfig.Credential{Host: "other.example", RepositoryPrefix: "templates", Username: "other-reader", Password: "other-secret"},
 		registryconfig.Credential{Host: "r.example", RepositoryPrefix: "checkpoints", IdentityToken: "checkpoint-read-token", WriteUsername: "writer", WritePassword: "write-secret"},
 	)
-	credentials, err := checkpointCredentials("r.example/checkpoints/sandbox:pause")
+	credentials, err := checkpointCredentials(defaultRegistryProvider(), "r.example/checkpoints/sandbox:pause")
 	require.NoError(t, err)
 	for _, test := range []struct {
 		reference string
@@ -148,13 +148,13 @@ func TestCheckpointCredentialsSeparateParentReadAndDestinationWrite(t *testing.T
 		require.NoError(t, err)
 		require.Equal(t, test.want, got, test.reference)
 	}
-	_, err = checkpointCredentials("missing.example/checkpoints/sandbox:pause")
+	_, err = checkpointCredentials(defaultRegistryProvider(), "missing.example/checkpoints/sandbox:pause")
 	require.ErrorContains(t, err, "no registry credential")
 }
 
 func TestOCITokenOnlyCredentialsFailBeforePacking(t *testing.T) {
 	installOCIRegistryConfig(t, registryconfig.Credential{Host: "r.example", IdentityToken: "private-token"})
-	_, err := checkpointCredentials("r.example/checkpoints/sandbox:pause")
+	_, err := checkpointCredentials(defaultRegistryProvider(), "r.example/checkpoints/sandbox:pause")
 	require.ErrorContains(t, err, "identitytoken-only credentials are not supported")
 }
 
@@ -173,7 +173,7 @@ done
 	t.Setenv("CACHE_TEST_AUTH_OUTPUT", output)
 	staging := filepath.Join(dir, "staging")
 	require.NoError(t, os.Mkdir(staging, 0700))
-	d := &Driver{}
+	d := &Driver{registry: fixtureRegistry{}}
 	d.config.StateRoot = dir
 	published := &ocitemplate.PublishedCheckpoint{Reference: "oci://r.example/checkpoints/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 	require.NoError(t, d.cacheOCICheckpoint(context.Background(), staging, "checkpoint-id", published))
@@ -199,7 +199,7 @@ func TestCheckpointCacheAndPlainHTTPForReferenceUseRegistryConfig(t *testing.T) 
 		{"oci://secure.example.com/checkpoints/sb:snap-1", false},
 		{"oci://unconfigured.example.com/checkpoints/sb:snap-1", false},
 	} {
-		got, err := ociPlainHTTPForReference(tc.ref)
+		got, err := ociPlainHTTPForReference(defaultRegistryProvider(), tc.ref)
 		require.NoError(t, err, tc.ref)
 		require.Equal(t, tc.want, got, tc.ref)
 	}
@@ -214,7 +214,7 @@ printf '%s\n' "$@" > "$CACHE_TEST_ARGS_OUTPUT"
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	staging := filepath.Join(dir, "staging")
 	require.NoError(t, os.Mkdir(staging, 0700))
-	d := &Driver{}
+	d := &Driver{registry: fixtureRegistry{}}
 	d.config.StateRoot = dir
 	published := &ocitemplate.PublishedCheckpoint{Reference: "oci://bench-registry.ns.svc:5000/checkpoints/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 	require.NoError(t, d.cacheOCICheckpoint(context.Background(), staging, "checkpoint-id", published))
@@ -228,7 +228,7 @@ func TestOCIPlainHTTPForReferencePropagatesConfigErrors(t *testing.T) {
 
 	t.Run("missing-file", func(t *testing.T) {
 		t.Setenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH", filepath.Join(t.TempDir(), "missing.json"))
-		_, err := ociPlainHTTPForReference("oci://bench-registry.ns.svc:5000/checkpoints/sb:snap-1")
+		_, err := ociPlainHTTPForReference(defaultRegistryProvider(), "oci://bench-registry.ns.svc:5000/checkpoints/sb:snap-1")
 		require.ErrorIs(t, err, os.ErrNotExist)
 	})
 
@@ -236,7 +236,7 @@ func TestOCIPlainHTTPForReferencePropagatesConfigErrors(t *testing.T) {
 		badPath := filepath.Join(t.TempDir(), "registry.json")
 		require.NoError(t, os.WriteFile(badPath, []byte("{not-json"), 0600))
 		t.Setenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH", badPath)
-		_, err := ociPlainHTTPForReference("oci://bench-registry.ns.svc:5000/checkpoints/sb:snap-1")
+		_, err := ociPlainHTTPForReference(defaultRegistryProvider(), "oci://bench-registry.ns.svc:5000/checkpoints/sb:snap-1")
 		require.ErrorContains(t, err, "decode compiled registry configuration")
 	})
 }
@@ -267,7 +267,7 @@ func TestPublishPreparedOCISnapshotRejectsMixedHTTPAndHTTPS(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			staging := filepath.Join(t.TempDir(), "staging")
 			require.NoError(t, os.Mkdir(staging, 0700))
-			d := &Driver{}
+			d := &Driver{registry: fixtureRegistry{}}
 			_, err := d.publishPreparedOCISnapshot(context.Background(), dumpPlan{staging: staging, snapshotID: "snap-1"}, 1, ociPublication{
 				source:      tc.source,
 				destination: tc.destination,

@@ -1299,5 +1299,18 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		return err
 	}
 	defer releaseLifecycle()
-	return d.dumpOwnedSandbox(ctx, plan)
+	return d.dumpOwnedSandbox(ctx, plan, dumpTestWindow{})
+}
+
+type dumpTestWindow struct{}
+
+func (dumpTestWindow) Enter(context.Context) error   { return nil }
+func (dumpTestWindow) Release(context.Context) error { return nil }
+
+func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind) (int64, error) {
+	inputs, err := readSnapshotManifestInputs(stateRoot, ociRoot, sandboxDir)
+	if err != nil {
+		return 0, err
+	}
+	return inputs.assemble(staging, kind)
 }

@@ -27,6 +27,7 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const (
@@ -129,11 +130,7 @@ func (d *Driver) ociTemplateInput(image, id string) (ociTemplateInvocation, erro
 	if err := validateOCIReference(image); err != nil {
 		return ociTemplateInvocation{}, err
 	}
-	registryPath := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
-	if registryPath == "" {
-		registryPath = registryconfig.MountPath
-	}
-	credential, _, err := registryconfig.NewFileProvider(registryPath).Credentials(strings.TrimPrefix(image, ocitemplate.Prefix))
+	credential, _, err := d.registry.Credentials(strings.TrimPrefix(image, ocitemplate.Prefix))
 	if err != nil {
 		return ociTemplateInvocation{}, fmt.Errorf("load Pool registry credentials: %w", err)
 	}
@@ -219,7 +216,14 @@ func ociSandboxLayout(ociRoot, id string) ocistorage.Layout {
 	return ocistorage.NewLayout(filepath.Join(ociRoot, "sandboxes", id))
 }
 
-func (d *Driver) attachOCI(ctx context.Context, id, image string) (state ocistorage.State, resultErr error) {
+// The persisted token uses the stable wire encoding with the route generation omitted.
+func attachmentOwner(identity fastletapi.SandboxIdentity) string {
+	identity.RouteGeneration = 0
+	raw, _ := json.Marshal(identity)
+	return artifacts.SHA256Of(raw)
+}
+
+func (d *Driver) attachOCI(ctx context.Context, id, image, owner string) (state ocistorage.State, resultErr error) {
 	invocation, err := d.ociTemplateInput(image, id)
 	if err != nil {
 		return ocistorage.State{}, err
@@ -241,10 +245,10 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (state ocistor
 	// or if attachment succeeded but reading the resulting state fails.
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
+			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id, owner))
 		}
 	}()
-	args := append(invocation.args, "create", "--prepare-only", "-f", file)
+	args := append(invocation.args, "create", "--prepare-only", "--attachment-owner", owner, "-f", file)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	if err != nil {
 		return ocistorage.State{}, fmt.Errorf("attach OCI template: %w: %s", err, output)
@@ -255,6 +259,9 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (state ocistor
 	state, err = layout.ReadState()
 	if err != nil {
 		return ocistorage.State{}, err
+	}
+	if state.Owner != owner {
+		return ocistorage.State{}, runtimecontract.ErrSandboxIdentityMismatch
 	}
 	if state.Rootfs.Path == "" {
 		return ocistorage.State{}, fmt.Errorf("OCI attachment state has no rootfs device")
@@ -281,7 +288,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, reference string, config
 		observability.End(span, resultErr)
 	}()
 	id := config.Identity.SandboxUID
-	state, err := d.attachOCI(ctx, id, reference)
+	state, err := d.attachOCI(ctx, id, reference, attachmentOwner(config.Identity))
 	if err != nil {
 		return attachment, err
 	}
@@ -291,7 +298,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, reference string, config
 	attachment.memory = filepath.Join(layout.BundleDir, "memfile")
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
+			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id, attachmentOwner(config.Identity)))
 		}
 	}()
 	attachment.metadata, err = readPreparedOCIMetadata(layout, state)
@@ -370,12 +377,12 @@ func readPreparedOCIMetadata(layout ocistorage.Layout, state ocistorage.State) (
 func readPreparedOCIManifest(ociRoot, id string) ([]byte, error) {
 	return ociSandboxLayout(ociRoot, id).ReadManifest()
 }
-func (d *Driver) releaseOCI(ctx context.Context, id string) error {
+func (d *Driver) releaseOCI(ctx context.Context, id, owner string) error {
 	layout := ociSandboxLayout(d.ociRoot(), id)
 	if _, err := os.Stat(layout.Home); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	args := append(d.fsbArgs(), "delete", id)
+	args := append(d.fsbArgs(), "delete", "--storage-only", "--attachment-owner", owner, id)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("release OCI template devices: %w: %s", err, output)

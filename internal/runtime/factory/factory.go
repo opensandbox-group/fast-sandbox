@@ -66,16 +66,18 @@ func (f *Factory) OpenProfile(ctx context.Context, profile runtimecatalog.Runtim
 }
 
 type OpenOptions struct {
-	Namespace        string
-	ContainerdSocket string
-	FastletPodUID    string
-	AgentSocket      string
-	Network          *network.Manager
-	Infra            *infra.Manager
-	RuntimeCgroups   *podcgroup.RuntimeManager
-	Registry         registryconfig.Provider
-	NodeCleanup      nodecleanup.RuntimeProcessCleaner
-	StateMover       runtimecontract.StateMover
+	Namespace                string
+	ContainerdSocket         string
+	FastletPodUID            string
+	PodName                  string
+	ContainerdOwnerStateRoot string
+	AgentSocket              string
+	Network                  *network.Manager
+	Infra                    *infra.Manager
+	RuntimeCgroups           *podcgroup.RuntimeManager
+	Registry                 registryconfig.Provider
+	NodeCleanup              nodecleanup.RuntimeProcessCleaner
+	StateMover               runtimecontract.StateMover
 }
 
 func openBackend(ctx context.Context, profile runtimecatalog.RuntimeProfile, options OpenOptions) (OpenedRuntime, error) {
@@ -84,7 +86,7 @@ func openBackend(ctx context.Context, profile runtimecatalog.RuntimeProfile, opt
 		if err := validateDependencies(profile, options); err != nil {
 			return nil, err
 		}
-		driver, err := containerd.Open(ctx, profile, options.Namespace, options.ContainerdSocket)
+		driver, err := containerd.Open(ctx, profile, containerd.OpenOptions{Namespace: options.Namespace, SocketPath: options.ContainerdSocket, PodName: options.PodName, PodUID: options.FastletPodUID, OwnerStateRoot: options.ContainerdOwnerStateRoot})
 		if err != nil {
 			return nil, err
 		}
@@ -109,17 +111,14 @@ func openBackend(ctx context.Context, profile runtimecatalog.RuntimeProfile, opt
 		driver.SetNodeCleanupClient(options.NodeCleanup)
 		driver.SetFastletPodUID(options.FastletPodUID)
 		driver.SetAgentSocket(options.AgentSocket)
+		driver.SetRegistryProvider(options.Registry)
 		driver.SetStateMover(options.StateMover)
 		if options.RuntimeCgroups != nil {
 			if err := driver.SetRuntimeCgroupManager(options.RuntimeCgroups); err != nil {
 				return nil, errors.Join(err, driver.Close())
 			}
 		}
-		runtime := driver.RuntimeComponents()
-		runtime.Network, runtime.Infra, runtime.Cgroups = options.Network, options.Infra, options.RuntimeCgroups
-		runtime.Namespace, runtime.PodUID = options.Namespace, options.FastletPodUID
-		driver.BindCoordinator(&runtime)
-		return driver, nil
+		return driver.OpenedRuntime(), nil
 	default:
 		return nil, fmt.Errorf("%w: driver kind %q", ErrUnsupportedRuntime, profile.Driver)
 	}

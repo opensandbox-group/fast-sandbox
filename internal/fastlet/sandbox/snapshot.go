@@ -36,6 +36,7 @@ type snapshotTask struct {
 	kind         fastletapi.SnapshotKind
 	templateName string
 	snapshotID   string
+	sourceHeld   bool
 	phase        fastletapi.SnapshotPhase
 	reason       string
 	message      string
@@ -277,10 +278,7 @@ func holdsPauseWindow(phase fastletapi.SnapshotPhase) bool {
 }
 
 func sameSnapshotSandboxClaim(existing, requested fastletapi.SandboxIdentity) bool {
-	return existing.SandboxUID == requested.SandboxUID && existing.Namespace == requested.Namespace &&
-		existing.Name == requested.Name && existing.InstanceGeneration == requested.InstanceGeneration &&
-		existing.RuntimeInstanceID == requested.RuntimeInstanceID && existing.AssignmentAttempt == requested.AssignmentAttempt &&
-		existing.FastletPodUID == requested.FastletPodUID
+	return existing.InstanceRef() == requested.InstanceRef()
 }
 
 // runSnapshotWorker executes the one-shot dump+publish. The Sandbox must be
@@ -313,11 +311,6 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 		return
 	}
 
-	if err := m.suspendRecoveryRoute(ctx, metadata); err != nil {
-		workerErr = err
-		m.finishSnapshotTask(task, fastletapi.SnapshotPhaseFailed, err.Error())
-		return
-	}
 	m.setSnapshotPhase(task, fastletapi.SnapshotPhaseCreating, "capturing sandbox artifacts")
 	restoreRoute := func() {
 		if m.routePublisher == nil {
@@ -335,12 +328,24 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 		SnapshotID:   task.snapshotID,
 		Kind:         task.kind,
 		TemplateName: task.templateName,
-		// The driver reports Publishing once the pause window closed and the
-		// staged set is complete: from that moment the task no longer
-		// touches the VM and the sandbox fence releases.
+		SuspendSource: func(ctx context.Context) error {
+			m.mu.Lock()
+			if m.sandboxes[sandboxUID] != metadata || metadata.Phase != sandboxStateRunning {
+				m.mu.Unlock()
+				return ErrSandboxNotFound
+			}
+			task.sourceHeld = true
+			m.mu.Unlock()
+			return m.suspendRecoveryRoute(ctx, metadata)
+		},
+		SourceReleased: func() {
+			m.mu.Lock()
+			task.sourceHeld = false
+			m.mu.Unlock()
+			restoreRoute()
+		},
 		OnPublishing: func(SnapshotPublishingInfo) {
 			m.setSnapshotPhase(task, fastletapi.SnapshotPhasePublishing, "artifact set staged; publishing to the artifact store")
-			restoreRoute()
 		},
 	})
 	if err != nil || result == nil {
@@ -360,6 +365,9 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 		}
 		klog.ErrorS(err, "Sandbox snapshot task failed",
 			"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "kind", task.kind, "reason", reason, "message", message)
+		m.mu.Lock()
+		task.sourceHeld = false
+		m.mu.Unlock()
 		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		m.refreshRuntimeRecovery(probeCtx, task.identity.Sandbox, false)
 		probeCancel()

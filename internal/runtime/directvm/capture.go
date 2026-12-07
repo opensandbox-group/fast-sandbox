@@ -22,7 +22,7 @@ type BootArtifact[Publication any] struct {
 // from its capture fence. The engine owns quiescence and capture recovery.
 type SnapshotEngine[Publication any] interface {
 	PrepareCapture(context.Context, *runtimecontract.SnapshotInput) error
-	Capture(context.Context, *runtimecontract.SnapshotInput) (BootArtifact[Publication], error)
+	Capture(context.Context, *runtimecontract.SnapshotInput, CaptureWindow) (BootArtifact[Publication], error)
 }
 
 type SnapshotPublisher[Publication any] interface {
@@ -47,6 +47,8 @@ const (
 // LegacyCaptureFence reads pre-upgrade evidence when the instance has no fence.
 type CaptureRecovery[Record OwnedInstance] interface {
 	LegacyCaptureFence(context.Context, Record) (CaptureFence, error)
+	AbandonPreviousCapture(context.Context, Record) (bool, error)
+	DiscardRecoveredStaging(context.Context, Record)
 	ResolveCapture(context.Context, Record, CaptureFence) (CaptureVerdict, error)
 	InspectCaptureSource(context.Context, Record) (VMObservation, error)
 }
@@ -59,7 +61,14 @@ type CaptureSource interface {
 }
 
 type CapturePreparation func(context.Context, *runtimecontract.SnapshotInput, fastletapi.RuntimeSandboxConfig) error
-type CaptureStep func(context.Context, *runtimecontract.SnapshotInput) error
+
+// CaptureWindow controls access to the source while its lifecycle lock pins local staging inputs.
+// The engine enters immediately before quiescing and releases as soon as the source is safe.
+type CaptureWindow interface {
+	Enter(context.Context) error
+	Release(context.Context) error
+}
+type CaptureStep func(context.Context, *runtimecontract.SnapshotInput, CaptureWindow) error
 
 // SnapshotControl handles backend-specific admission and local artifact cleanup.
 type SnapshotControl interface {
@@ -108,9 +117,9 @@ func (s Snapshots[P]) CreateSnapshot(ctx context.Context, input *runtimecontract
 		return s.Engine.PrepareCapture(ctx, exact)
 	}
 	var artifact BootArtifact[P]
-	err := s.Source.RunCapture(ctx, input, prepare, func(ctx context.Context, exact *runtimecontract.SnapshotInput) error {
+	err := s.Source.RunCapture(ctx, input, prepare, func(ctx context.Context, exact *runtimecontract.SnapshotInput, window CaptureWindow) error {
 		var err error
-		artifact, err = s.Engine.Capture(ctx, exact)
+		artifact, err = s.Engine.Capture(ctx, exact, window)
 		return err
 	})
 	if err != nil {
@@ -154,7 +163,7 @@ func validateCapture(input *runtimecontract.SnapshotInput) error {
 
 // CheckCaptureTarget checks the source before Fastlet registers its worker.
 // RunCapture repeats the check under the attempt lock before preparation.
-func (d *DirectVM[Record, BootData]) CheckCaptureTarget(ctx context.Context, input *runtimecontract.SnapshotInput) (fastletapi.RuntimeSandboxConfig, error) {
+func (d *DirectVM[Record, BootInputs]) CheckCaptureTarget(ctx context.Context, input *runtimecontract.SnapshotInput) (fastletapi.RuntimeSandboxConfig, error) {
 	if err := d.validateCaptureTarget(input); err != nil {
 		return fastletapi.RuntimeSandboxConfig{}, err
 	}
@@ -165,7 +174,7 @@ func (d *DirectVM[Record, BootData]) CheckCaptureTarget(ctx context.Context, inp
 	return record.Lifecycle().Config, nil
 }
 
-func (d *DirectVM[Record, BootData]) validateCaptureTarget(input *runtimecontract.SnapshotInput) error {
+func (d *DirectVM[Record, BootInputs]) validateCaptureTarget(input *runtimecontract.SnapshotInput) error {
 	if d.Capture == nil || input == nil || input.Identity == nil || input.SandboxID == "" ||
 		input.Identity.SandboxUID != input.SandboxID || input.SnapshotID == "" {
 		return runtimecontract.ErrInvalidConfig
@@ -173,7 +182,7 @@ func (d *DirectVM[Record, BootData]) validateCaptureTarget(input *runtimecontrac
 	return nil
 }
 
-func (d *DirectVM[Record, BootData]) findCaptureTarget(ctx context.Context, identity fastletapi.SandboxIdentity) (Record, error) {
+func (d *DirectVM[Record, BootInputs]) findCaptureTarget(ctx context.Context, identity fastletapi.SandboxIdentity) (Record, error) {
 	record, err := d.Instances.FindExact(ctx, identity)
 	if err != nil {
 		return record, err
@@ -193,7 +202,7 @@ func (d *DirectVM[Record, BootData]) findCaptureTarget(ctx context.Context, iden
 
 // RunCapture revalidates the source before preparing and fencing the attempt.
 // The source can recover independently of staging or publication.
-func (d *DirectVM[Record, BootData]) RunCapture(ctx context.Context, input *runtimecontract.SnapshotInput, prepare CapturePreparation, stage CaptureStep) error {
+func (d *DirectVM[Record, BootInputs]) RunCapture(ctx context.Context, input *runtimecontract.SnapshotInput, prepare CapturePreparation, stage CaptureStep) error {
 	if err := d.validateCaptureTarget(input); err != nil {
 		return err
 	}
@@ -212,33 +221,77 @@ func (d *DirectVM[Record, BootData]) RunCapture(ctx context.Context, input *runt
 			return err
 		}
 	}
-	fence := CaptureFence{OperationID: input.SnapshotID, Mode: fastletapi.NormalizeSnapshotMode(input.Mode)}
-	record.Lifecycle().CaptureFence = &fence
-	if err := d.Instances.Commit(ctx, record); err != nil {
-		return err
+	window := &captureWindow[Record, BootInputs]{vm: d, identity: identity, input: input,
+		fence: CaptureFence{OperationID: input.SnapshotID, Mode: fastletapi.NormalizeSnapshotMode(input.Mode)}}
+	stageErr := stage(ctx, input, window)
+	if !window.entered {
+		if stageErr != nil {
+			return stageErr
+		}
+		return errors.New("capture completed without fencing the source")
 	}
-
-	stageErr := stage(ctx, input)
+	if window.closed {
+		return stageErr
+	}
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	// Staging may have updated engine-private fields. Resolve from a fresh
-	// record and fence so a delayed result cannot overwrite those changes.
-	record, err = d.Instances.FindExact(recoveryCtx, identity)
-	if err != nil {
-		return errors.Join(stageErr, err)
-	}
-	current := record.Lifecycle().CaptureFence
-	if current == nil || *current != fence {
-		return errors.Join(stageErr, ErrCaptureFenced)
-	}
-	verdict, err := d.resolveCapture(recoveryCtx, record, fence)
-	if verdict == SourceExited {
-		return errors.Join(stageErr, err, errors.New("capture source exited before publication"))
-	}
-	return errors.Join(stageErr, err)
+	return errors.Join(stageErr, window.Release(recoveryCtx))
 }
 
-func (d *DirectVM[Record, BootData]) captureFence(ctx context.Context, record Record) (CaptureFence, error) {
+type captureWindow[R OwnedInstance, B any] struct {
+	vm              *DirectVM[R, B]
+	identity        fastletapi.SandboxIdentity
+	input           *runtimecontract.SnapshotInput
+	fence           CaptureFence
+	entered, closed bool
+}
+
+func (w *captureWindow[R, B]) Enter(ctx context.Context) error {
+	if w.entered {
+		return ErrCaptureFenced
+	}
+	record, err := w.vm.findCaptureTarget(ctx, w.identity)
+	if err != nil {
+		return err
+	}
+	if w.input.SuspendSource != nil {
+		if err := w.input.SuspendSource(ctx); err != nil {
+			return err
+		}
+	}
+	record.Lifecycle().CaptureFence = &w.fence
+	// A lost commit response is reconciled from disk by RunCapture.
+	w.entered = true
+	return w.vm.Instances.Commit(ctx, record)
+}
+
+func (w *captureWindow[R, B]) Release(ctx context.Context) error {
+	if !w.entered || w.closed {
+		return ErrCaptureFenced
+	}
+	record, err := w.vm.Instances.FindExact(ctx, w.identity)
+	if err != nil {
+		return err
+	}
+	current := record.Lifecycle().CaptureFence
+	if current == nil || *current != w.fence {
+		return ErrCaptureFenced
+	}
+	verdict, err := w.vm.resolveCapture(ctx, record, w.fence)
+	if err != nil {
+		return err
+	}
+	w.closed = true
+	if verdict != SourceRecovered {
+		return errors.New("capture source exited before publication")
+	}
+	if w.input.SourceReleased != nil {
+		w.input.SourceReleased()
+	}
+	return nil
+}
+
+func (d *DirectVM[Record, BootInputs]) captureFence(ctx context.Context, record Record) (CaptureFence, error) {
 	if fence := record.Lifecycle().CaptureFence; fence != nil {
 		if fence.OperationID == "" {
 			return CaptureFence{}, errors.New("persisted capture fence has no operation ID")
@@ -252,7 +305,7 @@ func (d *DirectVM[Record, BootData]) captureFence(ctx context.Context, record Re
 }
 
 // CheckCaptureFence is also used by Ensure while it holds the instance lock.
-func (d *DirectVM[Record, BootData]) CheckCaptureFence(ctx context.Context, record Record) error {
+func (d *DirectVM[Record, BootInputs]) CheckCaptureFence(ctx context.Context, record Record) error {
 	if fence, err := d.captureFence(ctx, record); fence.OperationID != "" || err != nil {
 		return errors.Join(ErrCaptureFenced, err)
 	}
@@ -261,7 +314,7 @@ func (d *DirectVM[Record, BootData]) CheckCaptureFence(ctx context.Context, reco
 
 // ReconcileCaptureLocked lets live reconciliation use the same boundary as
 // startup recovery. The caller holds the matching instance lock.
-func (d *DirectVM[Record, BootData]) ReconcileCaptureLocked(ctx context.Context, record Record) (bool, error) {
+func (d *DirectVM[Record, BootInputs]) ReconcileCaptureLocked(ctx context.Context, record Record) (bool, error) {
 	fence, err := d.captureFence(ctx, record)
 	if err != nil || fence.OperationID == "" {
 		return false, err
@@ -272,9 +325,9 @@ func (d *DirectVM[Record, BootData]) ReconcileCaptureLocked(ctx context.Context,
 
 // RecordCaptureExitLocked is also used for a previous Pod after node cleanup
 // has verified absence. That path never signals the previous Pod's process.
-func (d *DirectVM[Record, BootData]) RecordCaptureExitLocked(ctx context.Context, record Record, message string) error {
+func (d *DirectVM[Record, BootInputs]) RecordCaptureExitLocked(ctx context.Context, record Record, message string) error {
 	state := record.Lifecycle()
-	d.Adapter.ClearRuntimeHandles(record)
+	d.Engine.ClearRuntimeHandles(record)
 	state.Phase = Failed
 	state.FailureMessage = message
 	state.CaptureFence = nil
@@ -283,7 +336,7 @@ func (d *DirectVM[Record, BootData]) RecordCaptureExitLocked(ctx context.Context
 
 // reconcileCapture runs under the lifecycle lock and imports a legacy fence
 // before taking any recovery action on it.
-func (d *DirectVM[Record, BootData]) reconcileCapture(ctx context.Context, record Record) (CaptureVerdict, error) {
+func (d *DirectVM[Record, BootInputs]) reconcileCapture(ctx context.Context, record Record) (CaptureVerdict, error) {
 	fence, err := d.captureFence(ctx, record)
 	if err != nil {
 		return CaptureUnresolved, fmt.Errorf("read capture fence: %w", err)
@@ -300,7 +353,7 @@ func (d *DirectVM[Record, BootData]) reconcileCapture(ctx context.Context, recor
 	return d.resolveCapture(ctx, record, fence)
 }
 
-func (d *DirectVM[Record, BootData]) resolveCapture(ctx context.Context, record Record, fence CaptureFence) (CaptureVerdict, error) {
+func (d *DirectVM[Record, BootInputs]) resolveCapture(ctx context.Context, record Record, fence CaptureFence) (CaptureVerdict, error) {
 	if d.Capture == nil {
 		return CaptureUnresolved, ErrCaptureFenced
 	}

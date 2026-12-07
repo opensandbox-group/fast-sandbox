@@ -7,24 +7,59 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
-// SandboxRuntime manages the attempts belonging to one Fastlet.
-type SandboxRuntime interface {
-	EnsureSandbox(context.Context, *fastletapi.EnsureSandboxInput) (*Sandbox, error)
-	InspectSandbox(context.Context, fastletapi.SandboxIdentity) (*Sandbox, error)
-	DeleteSandbox(context.Context, fastletapi.SandboxIdentity) error
-	ListSandboxes(context.Context) ([]*Sandbox, error)
-	Recover(context.Context, RetireOwner) ([]*Sandbox, error)
+type SandboxInstanceRef = fastletapi.SandboxInstanceRef
+
+type SandboxSpec struct {
+	Instance SandboxInstanceRef
+	// BindingRouteGeneration retains the Actions fence from admission across restarts.
+	BindingRouteGeneration int64
+	ActionsAPIVersion      string
+	Desired                fastletapi.SandboxDesiredSpec
+	Limits                 fastletapi.SandboxRuntimeLimits
+	CPURequest             string
+	RequestID              string
 }
 
-type RetireOwner = ResourceRecoveryOwnerRetirer
+func SpecFromInput(input *fastletapi.EnsureSandboxInput) SandboxSpec {
+	if input == nil {
+		return SandboxSpec{}
+	}
+	config := input.Sandbox
+	return SandboxSpec{Instance: config.Identity.InstanceRef(), BindingRouteGeneration: config.Identity.RouteGeneration,
+		ActionsAPIVersion: config.ActionsAPIVersion, Desired: config.Desired, Limits: config.Limits,
+		CPURequest: config.CPURequest, RequestID: input.RequestID}
+}
+
+func (s SandboxSpec) Config() fastletapi.RuntimeSandboxConfig {
+	return fastletapi.RuntimeSandboxConfig{Identity: s.Instance.Identity(s.BindingRouteGeneration), ActionsAPIVersion: s.ActionsAPIVersion,
+		Desired: s.Desired, Limits: s.Limits, CPURequest: s.CPURequest}
+}
+
+// SandboxRuntime manages the attempts belonging to one Fastlet.
+type SandboxRuntime interface {
+	CreateOwnerChecker
+	AccessProvider
+	EnsureSandbox(context.Context, SandboxSpec) (*RuntimeSnapshot, error)
+	InspectSandbox(context.Context, SandboxInstanceRef) (*RuntimeSnapshot, error)
+	DeleteSandbox(context.Context, SandboxInstanceRef) error
+	ListSandboxes(context.Context) (Inventory, error)
+	Recover(ctx context.Context, retire RetireActionBindings) (Inventory, error)
+}
+
+// Inventory is complete only when all durable records and runtime objects were inspected.
+// A partial inventory cannot authorize reclaiming resources absent from the list.
+type Inventory struct {
+	Sandboxes []*RuntimeSnapshot
+	Complete  bool
+}
 
 // CreateOwnerChecker detects a conflicting host owner before admission dispatches Action bindings.
 type CreateOwnerChecker interface {
-	CheckCreateOwner(context.Context, fastletapi.SandboxIdentity) error
+	CheckCreateOwner(context.Context, SandboxInstanceRef) error
 }
 
 type AccessProvider interface {
-	GetAccessDescriptor(context.Context, fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error)
+	GetAccessDescriptor(context.Context, SandboxInstanceRef) (dataplane.AccessDescriptor, error)
 }
 
 type SnapshotCapability interface {
@@ -39,13 +74,11 @@ type NodeCapabilities struct {
 }
 
 type Capabilities struct {
-	CreateOwner        CreateOwnerChecker
 	Node               NodeCapabilities
 	Snapshots          SnapshotCapability
 	Cache              ArtifactCache
 	ImageDelivery      ImageDelivery
 	CheckpointDelivery CheckpointDelivery
-	Access             AccessProvider
 	ResourceAdmission  ResourceAdmission
 	LiveRecovery       RecoveryReconciler
 	TerminalFailure    TerminalFailureHandler
