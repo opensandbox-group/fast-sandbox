@@ -509,6 +509,18 @@ func TestGPUUpgradeKeepsSurgeWithUnscheduledReplica(t *testing.T) {
 			second := getFastletPod(t, c, "fastlet-b")
 			if tc.deleteTwo {
 				require.NoError(t, c.Delete(ctx, second))
+				require.NoError(t, c.Create(ctx, &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: old.Spec.NodeName},
+					Status: corev1.NodeStatus{
+						Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+						Allocatable: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("64"),
+							corev1.ResourceMemory: resource.MustParse("128Gi"),
+							nvidiaGPU:             resource.MustParse("1"),
+							corev1.ResourcePods:   resource.MustParse("64"),
+						},
+					},
+				}))
 			} else {
 				second.OwnerReferences = []metav1.OwnerReference{ownerRef}
 				second.Spec.NodeName = "node-b"
@@ -741,6 +753,23 @@ func TestResourceAwareGPURolloutMatrix(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(oldPod), &corev1.Pod{})))
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(surge), &corev1.Pod{}))
+	})
+
+	t.Run("steady Pending Pod holds old Fastlet at replica floor", func(t *testing.T) {
+		ctx := t.Context()
+		r, c, pool, _, refresh := newMatrixHarness(t, 2, []string{"node-a"}, nil)
+		key := poolRequest(pool)
+
+		_, err := r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		pending := markUnboundPending(t, c, pool.Namespace, "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.")
+		require.NotNil(t, pending)
+		require.False(t, poolIsSurge(pending))
+
+		refresh(0)
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+		require.False(t, placement.PodDrainRequested(getFastletPod(t, c, "fastlet-a")))
 	})
 
 	t.Run("starved rollout with non-zero buffer past startup grace still drains old Fastlet", func(t *testing.T) {

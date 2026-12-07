@@ -231,6 +231,9 @@ func (r *SandboxPoolReconciler) planGPUStarvedResourceUpgrade(
 			return nil
 		}
 	}
+	if len(s.pods) <= int(s.pool.Spec.Capacity.PoolMin) {
+		return nil
+	}
 	surge := gpuBlockedSurge(s.pods, s.revision)
 	if surge == nil {
 		return nil

@@ -1857,7 +1857,7 @@ func (r *SandboxPoolReconciler) planSlotBasedUpgrade(
 		currentReady = currentTemplatePodsReady(currentPods, desiredHash, r.Registry)
 	}
 	if !currentReady {
-		if isGPUPool {
+		if isGPUPool && int32(len(oldPods)+len(currentPods)-1) >= target {
 			gpuPlan, ok, err := r.selectGPUStarvedSlotUpgrade(ctx, pool, pods, oldPods, desiredHash, demand.sandboxes)
 			if err != nil || ok {
 				return gpuPlan, err
