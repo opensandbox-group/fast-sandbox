@@ -307,7 +307,7 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	if native {
 		result, err = d.publishNativeRootfs(ctx, plan, input, upperBytes)
 	} else {
-		result, err = d.publishPreparedOCISnapshot(ctx, plan, upperBytes, publication, input.OnPublishing)
+		result, err = d.publishPreparedOCISnapshot(ctx, plan, upperBytes, fastletapi.SnapshotKindTemplate, publication, input.OnPublishing)
 	}
 	if err == nil && result != nil && (state.Config.Limits.CPU != "" || state.Config.Limits.Memory != "") {
 		result.ResourceLimits = &fastletapi.SandboxResourceVector{CPU: state.Config.Limits.CPU, Memory: state.Config.Limits.Memory}

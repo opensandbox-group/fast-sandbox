@@ -961,6 +961,21 @@ func TestEnsureIncompatibleArtifactMapsToProfileMismatch(t *testing.T) {
 	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
 }
 
+func TestEnsureLocalArtifactUnavailableMapsToNonRetryableRejection(t *testing.T) {
+	runtime := newAdmissionRuntime()
+	runtime.ensureError = fmt.Errorf("%w: manifest missing from local cache", runtimecontract.ErrLocalArtifactUnavailable)
+	manager := newAdmissionManager(t, runtime, 1)
+	req := ensureRequest("sandbox-local-only", 1, 1)
+	req.Sandbox.LocalOnly = true
+
+	response, err := manager.CreateSandbox(context.Background(), req)
+	requireFastletCode(t, err, fastletapi.ErrorLocalArtifactUnavailable)
+	var failure *fastletapi.FastletError
+	require.True(t, errors.As(err, &failure))
+	require.False(t, failure.Retryable)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, response.Disposition)
+}
+
 func TestEnsureFailureReleasesCapacity(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	runtime.ensureError = errors.New("create failed")

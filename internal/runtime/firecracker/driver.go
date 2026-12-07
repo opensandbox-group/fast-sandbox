@@ -147,6 +147,16 @@ type Driver struct {
 	// Initialize, enabling strict reflink policy for frozen upper captures by
 	// default on qualified nodes. Guarded by mu.
 	reflinkQualified bool
+	// publishingMu guards concurrent OCI pre-publish pin accounting.
+	publishingMu          sync.Mutex
+	publishingTasks       int
+	publishingPinnedBytes int64
+	maxPublishingTasks    int
+	maxPublishingPinBytes int64
+	// ociPushRetryInitial and ociPushRetryMax tune checkpoint upload retries
+	// while locally pinned; zero values select the package defaults.
+	ociPushRetryInitial time.Duration
+	ociPushRetryMax     time.Duration
 }
 
 // defaultImageGCInterval bounds the image cache by usage without coupling GC
@@ -1365,7 +1375,37 @@ func (d *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 		}
 	}
 	reclaimOrphanedSnapshotCacheStaging(stateRoot)
+	d.reclaimOrphanedSnapshotStaging(ctx, stateRoot, podUID)
 	return nil
+}
+
+// reclaimOrphanedSnapshotStaging removes snapshot staging directories left
+// behind by this Fastlet process before restart (releasing active pack
+// resources first and dropping any .cache-pins hardlinks into oci/blobs and
+// oci/manifest-cache). When podUID is set, only this Pod's private
+// snapshots/<podUID>/ subtree is swept so a replacement Pod never disturbs
+// another Pod's staging (which Janitor owns).
+func (d *Driver) reclaimOrphanedSnapshotStaging(ctx context.Context, stateRoot, podUID string) {
+	stagingRoot := filepath.Join(stateRoot, snapshotStagingDir)
+	if podUID != "" {
+		stagingRoot = filepath.Join(stagingRoot, podUID)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			klog.ErrorS(err, "read snapshot staging root for orphaned staging cleanup failed", "stagingRoot", stagingRoot)
+		}
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		staging := filepath.Join(stagingRoot, entry.Name())
+		if cleanupErr := d.cleanupSnapshotStaging(ctx, staging); cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "reclaim orphaned snapshot staging failed", "staging", staging)
+		}
+	}
 }
 
 const interruptedStartExitTimeout = 2 * time.Second
