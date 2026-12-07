@@ -893,6 +893,9 @@ func (s *Server) tryManifest404PublishingFallback(
 			FastletPodUID: required.PodUID,
 		})
 		if err != nil {
+			if rollbackErr := s.rollbackRejectedCreate(ctx, accepted, err); rollbackErr != nil {
+				return nil, true, rollbackErr
+			}
 			return nil, true, grpcKubernetesError(err)
 		}
 		accepted.sandbox = updated

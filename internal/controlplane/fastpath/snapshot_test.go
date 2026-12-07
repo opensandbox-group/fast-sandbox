@@ -1008,3 +1008,47 @@ func TestCreateSandboxSnapshotPollEnforcesActiveDeadlineWithoutController(t *tes
 	require.NotNil(t, cond)
 	require.Equal(t, "SnapshotDeadlineExceeded", cond.Reason)
 }
+
+func TestCreateSandboxSnapshotPollObservesDurableFailureOnWedgedCreatingObservation(t *testing.T) {
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	fastlet.mu.Lock()
+	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-wedged",
+		Phase:      fastletapi.SnapshotPhaseCreating,
+		Mode:       fastletapi.SnapshotModeFull,
+	}
+	fastlet.snapshotInspectStatuses = []*fastletapi.SnapshotStatus{
+		{SnapshotID: "snap-wedged", Phase: fastletapi.SnapshotPhaseCreating, Mode: fastletapi.SnapshotModeFull},
+	}
+	fastlet.mu.Unlock()
+
+	// Fastlet keeps reporting unchanged Creating, while the reconciler marks
+	// the durable CR Failed/SnapshotDeadlineExceeded.
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var current apiv1alpha2.SandboxSnapshot
+			if err := k8sClient.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "snap-wedged"}, &current); err == nil && current.Status.SnapshotID != "" {
+				now := metav1.Now()
+				current.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
+				current.Status.Message = "wedged snapshot exceeded deadline"
+				current.Status.CompletedAt = &now
+				apiMeta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type: apiv1alpha2.SandboxSnapshotConditionCompleted, Status: metav1.ConditionFalse,
+					Reason: "SnapshotDeadlineExceeded", Message: current.Status.Message, LastTransitionTime: now,
+				})
+				if err := k8sClient.Status().Update(context.Background(), &current); err == nil {
+					return
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	resp, err := server.CreateSandboxSnapshot(ctx, snapshotCreateRequest("snap-wedged", "app-v2"))
+	require.Nil(t, resp)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.ErrorContains(t, err, "wedged snapshot exceeded deadline")
+}

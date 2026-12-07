@@ -388,10 +388,7 @@ func (s *Server) waitSnapshotConsumable(
 			}
 			continue
 		}
-		if observed == nil {
-			continue
-		}
-		if snapshotObservationChanged(snapshot, observed) {
+		if observed != nil && snapshotObservationChanged(snapshot, observed) {
 			if updated, patchErr := s.patchSnapshotObservation(ctx, snapshot, envelope, observed); patchErr != nil {
 				klog.FromContext(ctx).Error(patchErr, "Patch observed SandboxSnapshot status", "snapshot", snapshot.Name)
 			} else {
@@ -400,6 +397,14 @@ func (s *Server) waitSnapshotConsumable(
 		}
 		if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(snapshot, observed); done {
 			return resp, doneErr
+		}
+		// Even when InspectSnapshot keeps returning the same non-terminal phase
+		// (e.g. a wedged Creating task), re-read durable status and enforce the
+		// active deadline so a deadline-less caller cannot poll forever.
+		if resp, updated, terminalErr, stop := s.recheckDurableSnapshotAndDeadline(ctx, snapshot); stop {
+			return resp, terminalErr
+		} else if updated != nil {
+			snapshot = updated
 		}
 	}
 }
@@ -435,10 +440,19 @@ func (s *Server) handleObserveSnapshotError(ctx context.Context, snapshot *apiv1
 		}
 		return nil, nil, status.Error(code, message), true
 	}
-	// Re-read the durable CR on transient ObserveSnapshot errors so we observe
-	// controller-written terminal/consumable transitions (e.g. SnapshotLost,
-	// SnapshotDeadlineExceeded, Succeeded) or deletion instead of polling a
-	// stale in-memory copy indefinitely.
+	resp, refreshed, err, stop := s.recheckDurableSnapshotAndDeadline(ctx, snapshot)
+	if stop {
+		return resp, refreshed, err, true
+	}
+	if refreshed != nil {
+		snapshot = refreshed
+	}
+	klog.FromContext(ctx).V(2).Info("transient ObserveSnapshot failure while waiting for consumable point; retrying",
+		"snapshot", snapshot.Name, "err", obsErr)
+	return nil, snapshot, nil, false
+}
+
+func (s *Server) recheckDurableSnapshotAndDeadline(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (*fastpathv2.CreateSandboxSnapshotResponse, *apiv1alpha2.SandboxSnapshot, error, bool) {
 	resp, refreshed, err, stop := s.checkDurableSnapshotStatus(ctx, snapshot)
 	if stop {
 		return resp, refreshed, err, true
@@ -449,8 +463,6 @@ func (s *Server) handleObserveSnapshotError(ctx context.Context, snapshot *apiv1
 	if deadlineErr, exceeded := s.checkSnapshotActiveDeadline(ctx, snapshot); exceeded {
 		return nil, snapshot, deadlineErr, true
 	}
-	klog.FromContext(ctx).V(2).Info("transient ObserveSnapshot failure while waiting for consumable point; retrying",
-		"snapshot", snapshot.Name, "err", obsErr)
 	return nil, snapshot, nil, false
 }
 

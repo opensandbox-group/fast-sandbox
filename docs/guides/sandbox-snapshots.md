@@ -7,12 +7,12 @@ template name for native + S3, or the returned immutable OCI `manifest_ref` for 
 
 ```text
 your Sandbox (running)
-        │  CreateSandboxSnapshot (one call, returns immediately)
+        │  CreateSandboxSnapshot (waits until consumable: Publishing+localConsumable or Succeeded)
         ▼
   SandboxSnapshot CR  ──  kubectl get -w : Pending → Creating → Publishing → Succeeded
         │
         ▼
-  CreateSandbox(image=<templateName>)  ──  new Sandbox boots from the checkpoint
+  CreateSandbox(image=<manifestRef or templateName>)  ──  new Sandbox boots from the checkpoint
 ```
 
 During the snapshot the source Sandbox keeps running: the only interruption
@@ -64,10 +64,7 @@ CreateSandboxSnapshot(
   An absent, `UNSPECIFIED`, and explicit `FULL` mode are the same intent:
   replays keep working across the field's introduction, while changing the
   effective mode under the same `request_id` is rejected as spec drift.
-- The call returns as soon as the intent is persisted (phase `Pending`);
-  it does not wait for the dump. `GetSandboxSnapshot` reports the produced
-  artifact class in `snapshot.mode` (`FULL` or `ROOT_FS_ONLY`), so clients
-  can tell the two artifact classes apart.
+- When the assigned Fastlet is reachable, the call blocks until the snapshot reaches a consumable point (`Publishing` with `local_consumable=true` on the OCI path, or `Succeeded` when local consumption is unavailable) or terminates `Failed` (returning a gRPC error). If the initial Fastlet trigger is transiently unreachable or the target Sandbox has no durable assignment yet, the call returns `Pending` (empty `manifest_ref`) so the Controller can trigger it asynchronously; callers should check `phase` / `manifest_ref` or wait via `GetSandboxSnapshot` before booting in that degraded case. `GetSandboxSnapshot` also reports the produced artifact class in `snapshot.mode` (`FULL` or `ROOT_FS_ONLY`), so clients can tell the two artifact classes apart.
 
 **Declarative (kubectl)** — the controller drives the same flow:
 
@@ -99,7 +96,7 @@ kubectl get sandboxsnapshot ckpt-2026-09-11-01 -w
 | `Succeeded` | Remote upload complete; `status.manifestRef` / `artifactDigest` / `sizeBytes` describe the durable remote set, consumable cluster-wide with soft affinity to the producing Fastlet |
 | `Failed` | Terminal. `status.conditions[Completed].reason` explains; retry with a **new** `request_id` |
 
-`CreateSandboxSnapshot` synchronously waits until the snapshot reaches its consumable point (`Publishing` with `local_consumable=true`, or `Succeeded` when local consumption is unavailable) and persists the status before returning, so callers can create new Sandboxes from the returned `manifest_ref` (or `snapshot_name`) without polling. If the task reaches `Failed`, `CreateSandboxSnapshot` returns a gRPC error (such as `ResourceExhausted` for `InsufficientStorage`) instead of a successful response; if the client deadline expires or cancels mid-wait, the persisted `SandboxSnapshot` continues converging under the Controller and replaying with the same `request_id` idempotently resumes waiting. `GetSandboxSnapshot` (supports `expected_uid` fencing) remains available to observe background upload progress to `Succeeded`.
+`CreateSandboxSnapshot` synchronously waits until the snapshot reaches its consumable point (`Publishing` with `local_consumable=true`, or `Succeeded` when local consumption is unavailable) and persists the status before returning, so callers can create new Sandboxes from the returned `manifest_ref` (or `snapshot_name`) without polling. Exception: if the initial Fastlet trigger is transiently unreachable, the target Sandbox is unassigned, or a required Fastlet capability has not been observed in a heartbeat yet, `CreateSandboxSnapshot` persists the intent and returns `Pending` (with an empty `manifest_ref`) so the Controller can trigger it asynchronously; callers should check `phase` (or `manifest_ref`) and wait via `GetSandboxSnapshot` or replay with the same `request_id` in that case. If the task reaches `Failed`, `CreateSandboxSnapshot` returns a gRPC error (such as `ResourceExhausted` for `InsufficientStorage`) instead of a successful response; if the client deadline expires or cancels mid-wait, the persisted `SandboxSnapshot` continues converging under the Controller and replaying with the same `request_id` idempotently resumes waiting. `GetSandboxSnapshot` (supports `expected_uid` fencing) remains available to observe background upload progress to `Succeeded`.
 
 ## Boot from the snapshot
 

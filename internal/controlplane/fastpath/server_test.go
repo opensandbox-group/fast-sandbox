@@ -1981,6 +1981,46 @@ func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *te
 	require.Equal(t, "fastlet-b", pinnedFull.FastletName)
 }
 
+func TestCreateSandboxManifest404RollsBackNewCRDWhenAffinityPatchFails(t *testing.T) {
+	digest := strings.Repeat("f", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     manifestRef,
+			ArtifactDigest:  digest,
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	server, k8sClient, registry, fastlet := newAffinityTestServer(t, snap)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Client.Scheme()).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotManifestRefIndex, reconciler.SnapshotManifestRefIndexValues).
+		WithObjects(&pool).
+		Build()
+	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 4, true)
+	fastlet.createFailures = map[string]error{
+		"10.0.0.1": &fastletapi.CreateCallError{
+			Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+			Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "pull manifest failed: 404 Not Found", Retryable: true},
+		},
+	}
+	k8sClient.patchError = errors.New("simulated persistent patch failure")
+
+	req := createRequest("sb-404-patch-fail")
+	req.Image = manifestRef
+	_, err := server.CreateSandbox(t.Context(), req)
+	require.Error(t, err)
+
+	var rolledBack apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: req.RequestId}, &rolledBack))
+	require.NotNil(t, rolledBack.DeletionTimestamp, "newly created CR must be rolled back if recovered affinity cannot be persisted")
+}
+
 func TestCreateSandboxCrossReplicaManifest404FallsBackToPublishingFastlet(t *testing.T) {
 	digest := strings.Repeat("7", 64)
 	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
