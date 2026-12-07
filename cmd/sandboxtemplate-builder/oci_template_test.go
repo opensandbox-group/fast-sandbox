@@ -154,6 +154,9 @@ fi
 			failedPhase := ""
 			if test.wantErr == "" {
 				require.NoError(t, err)
+				require.Contains(t, logs, `"runtime injection completed"`)
+				require.Contains(t, logs, `"OCI template build summary"`)
+				require.Contains(t, logs, `artifactDigest="sha256:abc"`)
 			} else {
 				require.EqualError(t, err, test.wantErr)
 				require.Contains(t, logs, fmt.Sprintf("err=%q", err.Error()))
@@ -368,7 +371,7 @@ func TestObjectStoreSourceStillStagesLocalTar(t *testing.T) {
 	archive := filepath.Join(dir, "source.tar")
 	require.NoError(t, tarball.WriteToFile(archive, tag, image))
 	t.Setenv("SANDBOX_TEMPLATE_IMAGE_TAR", archive)
-	sum, err := pullOCILayout(context.Background(), apiv1alpha2.SandboxTemplateSpec{Image: tag.String()}, dir)
+	sum, _, err := pullOCILayout(context.Background(), apiv1alpha2.SandboxTemplateSpec{Image: tag.String()}, dir)
 	require.NoError(t, err)
 	want, err := image.Digest()
 	require.NoError(t, err)
