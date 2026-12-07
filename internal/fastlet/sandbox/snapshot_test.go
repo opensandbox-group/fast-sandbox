@@ -937,6 +937,14 @@ func TestRecoverReconstructsPublishingTasksAndResumesUpload(t *testing.T) {
 		Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true,
 	})
 	require.NoError(t, err)
+
+	// While startup recovery is still in progress, InspectSnapshot and DeleteSnapshot
+	// must return retryable ErrorRuntimeUnavailable instead of false NotFound/no-op.
+	_, err = manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("uid-live")})
+	requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+	_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{Identity: snapshotIdentityFor("uid-live")})
+	requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+
 	require.NoError(t, manager.Recover(t.Context()))
 
 	// 1. Live recovered task is immediately visible as Publishing & LocalConsumable=true and resumes in background.

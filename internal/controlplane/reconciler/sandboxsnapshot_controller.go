@@ -107,6 +107,14 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 		return ctrl.Result{}, r.markSnapshotFailed(ctx, &snapshot, "SnapshotDeadlineExceeded",
 			fmt.Sprintf("snapshot did not reach a terminal phase within %s; reentrancy fence released, retry with a new request", elapsed.Round(time.Second)))
 	}
+	// Once capture finishes and the task is Publishing on a pinned producing
+	// Fastlet, the background upload is detached from the source VM. Keep
+	// observing via status.triggered even if the source Sandbox later becomes
+	// Failed (e.g. same-Pod Fastlet crash recovery) or is deleted.
+	if isDetachedPublishingSnapshot(&snapshot) {
+		ctx = enrichDetachedSnapshotIdentity(ctx, &snapshot)
+		return r.reconcileObserve(ctx, &snapshot, nil)
+	}
 
 	sandbox, result, err := r.resolveTarget(ctx, &snapshot)
 	if err != nil {
@@ -131,6 +139,34 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 		return r.reconcileTrigger(ctx, &snapshot, sandbox)
 	}
 	return r.reconcileObserve(ctx, &snapshot, sandbox)
+}
+
+func isDetachedPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot) bool {
+	return snapshot != nil &&
+		snapshot.Status.Phase == apiv1alpha2.SandboxSnapshotPhasePublishing &&
+		snapshot.Status.SnapshotID != "" &&
+		snapshot.Status.Triggered != nil &&
+		snapshot.Status.Triggered.FastletName != "" &&
+		snapshot.Status.Triggered.FastletPodUID != ""
+}
+
+func enrichDetachedSnapshotIdentity(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) context.Context {
+	if snapshot == nil {
+		return ctx
+	}
+	ns := snapshot.Spec.SandboxRef.Namespace
+	if ns == "" {
+		ns = snapshot.Namespace
+	}
+	uid := string(snapshot.Status.SandboxUID)
+	if uid == "" {
+		uid = string(snapshot.Spec.SandboxRef.UID)
+	}
+	return observability.WithIdentity(ctx, observability.Identity{
+		Namespace:   ns,
+		SandboxName: snapshot.Spec.SandboxRef.Name,
+		SandboxUID:  uid,
+	})
 }
 
 // enrichSnapshotIdentity re-keys the logger to the snapshot's target Sandbox
@@ -272,10 +308,10 @@ func (r *SandboxSnapshotReconciler) handleSnapshotCallError(ctx context.Context,
 		case fastletapi.ErrorSnapshotInProgress, fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorNotFound,
 			fastletapi.ErrorConflict, fastletapi.ErrorStaleAssignment, fastletapi.ErrorStaleGeneration, fastletapi.ErrorGenerationFenced:
 			return ctrl.Result{}, r.markSnapshotFailed(ctx, snapshot, string(failure.Code), failure.Message)
-		case fastletapi.ErrorDraining, fastletapi.ErrorInProgress:
-			// Draining and in-progress states are transient (rollout,
-			// restart): keep the intent Pending instead of terminating a
-			// one-shot snapshot over an ambient condition.
+		case fastletapi.ErrorDraining, fastletapi.ErrorInProgress, fastletapi.ErrorRuntimeUnavailable:
+			// Draining, in-progress, and startup-recovery states are transient
+			// (rollout, same-Pod restart): keep the intent non-terminal instead
+			// of terminating a one-shot snapshot over an ambient condition.
 			if statusErr := r.markSnapshotPending(ctx, snapshot, string(failure.Code), failure.Message); statusErr != nil {
 				return ctrl.Result{}, statusErr
 			}
@@ -286,9 +322,13 @@ func (r *SandboxSnapshotReconciler) handleSnapshotCallError(ctx context.Context,
 }
 
 func (r *SandboxSnapshotReconciler) projectObservation(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SnapshotStatus) error {
-	envelope, err := assignment.EffectiveAssignment(sandbox)
-	if err != nil {
-		return err
+	var envelope *assignment.AssignmentEnvelope
+	if sandbox != nil {
+		var err error
+		envelope, err = assignment.EffectiveAssignment(sandbox)
+		if err != nil {
+			return err
+		}
 	}
 	return r.patchStatus(ctx, snapshot, func(status *apiv1alpha2.SandboxSnapshotStatus) {
 		if envelope != nil {
@@ -304,7 +344,9 @@ func (r *SandboxSnapshotReconciler) projectObservation(ctx context.Context, snap
 				}
 			}
 		}
-		status.SandboxUID = sandbox.UID
+		if sandbox != nil && sandbox.UID != "" {
+			status.SandboxUID = sandbox.UID
+		}
 		orchestration.ProjectSnapshotStatus(status, snapshot.Spec.Mode, observed)
 	})
 }
@@ -326,9 +368,19 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 	}
 	// Node-local leftovers remain best-effort; remote artifact deletion above
 	// is mandatory even when the source Sandbox or Fastlet no longer exists.
-	sandbox, result, resolveErr := r.resolveTarget(ctx, snapshot)
-	if resolveErr == nil && result == nil && sandbox != nil {
-		ctx = enrichSnapshotIdentity(ctx, sandbox)
+	hasPinnedTrigger := snapshot.Status.Triggered != nil && snapshot.Status.Triggered.FastletName != ""
+	var sandbox *apiv1alpha2.Sandbox
+	var result *ctrl.Result
+	var resolveErr error
+	if !hasPinnedTrigger {
+		sandbox, result, resolveErr = r.resolveTarget(ctx, snapshot)
+	}
+	if hasPinnedTrigger || (resolveErr == nil && result == nil && sandbox != nil) {
+		if sandbox != nil {
+			ctx = enrichSnapshotIdentity(ctx, sandbox)
+		} else {
+			ctx = enrichDetachedSnapshotIdentity(ctx, snapshot)
+		}
 		deleteErr := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox)
 		if deleteErr != nil && !orchestration.IsNotFound(deleteErr) {
 			var failure *fastletapi.FastletError
@@ -406,11 +458,16 @@ func (r *SandboxSnapshotReconciler) waitSnapshotTerminal(ctx context.Context, sn
 	if exceeded, _ := snapshotDeadlineExceeded(snapshot, now); exceeded {
 		return true, nil
 	}
-	sandbox, result, err := r.resolveTarget(ctx, snapshot)
-	if err != nil || result != nil {
-		// The target (or its placement) is gone; the node task cannot be
-		// observed or cleaned up any further.
-		return true, err
+	var sandbox *apiv1alpha2.Sandbox
+	if !isDetachedPublishingSnapshot(snapshot) {
+		var result *ctrl.Result
+		var err error
+		sandbox, result, err = r.resolveTarget(ctx, snapshot)
+		if err != nil || result != nil {
+			// The target (or its placement) is gone; the node task cannot be
+			// observed or cleaned up any further.
+			return true, err
+		}
 	}
 	observed, observeErr := r.Orchestrator.ObserveSnapshot(ctx, snapshot, sandbox)
 	if observeErr != nil {

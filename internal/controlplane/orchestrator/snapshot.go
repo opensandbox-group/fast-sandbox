@@ -234,7 +234,7 @@ func (o *Orchestrator) refreshFastletObservation(ctx context.Context, fastlet pl
 // observeTarget resolves the fastlet an observation (or cleanup) must hit:
 // the pinned trigger placement when present, else the Sandbox's live
 // assignment. Pinning keeps observations on the fastlet that owns the task
-// across a mid-flight Sandbox reassignment.
+// across a mid-flight Sandbox reassignment, failure, or deletion.
 func (o *Orchestrator) observeTarget(snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (fastletapi.SnapshotIdentity, placement.FastletInfo, error) {
 	if triggered := snapshot.Status.Triggered; triggered != nil && triggered.FastletName != "" {
 		fastlet, ok := o.Registry.GetFastletByID(placement.NewFastletID(snapshot.Namespace, triggered.FastletName))
@@ -242,10 +242,30 @@ func (o *Orchestrator) observeTarget(snapshot *apiv1alpha2.SandboxSnapshot, sand
 			return fastletapi.SnapshotIdentity{}, placement.FastletInfo{},
 				fmt.Errorf("%w: pinned fastlet %s is unavailable", ErrAssignedFastletUnavailable, triggered.FastletName)
 		}
+		sandboxUID := string(snapshot.Status.SandboxUID)
+		if sandboxUID == "" {
+			sandboxUID = string(snapshot.Spec.SandboxRef.UID)
+		}
+		sandboxNS := snapshot.Spec.SandboxRef.Namespace
+		if sandboxNS == "" {
+			sandboxNS = snapshot.Namespace
+		}
+		sandboxName := snapshot.Spec.SandboxRef.Name
+		if sandbox != nil {
+			if sandboxUID == "" {
+				sandboxUID = string(sandbox.UID)
+			}
+			if sandboxNS == "" {
+				sandboxNS = sandbox.Namespace
+			}
+			if sandboxName == "" {
+				sandboxName = sandbox.Name
+			}
+		}
 		identity := fastletapi.SnapshotIdentity{
 			SnapshotUID: string(snapshot.UID), Namespace: snapshot.Namespace, Name: snapshot.Name,
 			Sandbox: fastletapi.SandboxIdentity{
-				SandboxUID: string(sandbox.UID), Namespace: sandbox.Namespace, Name: sandbox.Name,
+				SandboxUID: sandboxUID, Namespace: sandboxNS, Name: sandboxName,
 				InstanceGeneration: triggered.InstanceGeneration, RuntimeInstanceID: triggered.RuntimeInstanceID,
 				AssignmentAttempt: triggered.AssignmentAttempt, FastletPodUID: triggered.FastletPodUID,
 			},

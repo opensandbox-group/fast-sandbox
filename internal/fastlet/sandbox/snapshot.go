@@ -523,14 +523,19 @@ func (m *SandboxManager) finishSnapshotTaskWithReason(task *snapshotTask, phase 
 	m.recordDiagnostic(task.identity.Sandbox.SandboxUID, level, "snapshot", string(phase), message)
 }
 
-// InspectSnapshot reports the current task state. An unknown SnapshotUID is
-// NotFound: tasks are in-memory only, so this is also the restart signal the
-// Controller turns into a terminal SnapshotLost.
+// InspectSnapshot reports the current task state. While startup recovery is
+// still running, it returns retryable ErrorRuntimeUnavailable so the control
+// plane never mistakes an unreconstructed Publishing task for SnapshotLost.
 func (m *SandboxManager) InspectSnapshot(req *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error) {
 	if failure := m.validateSnapshotInspectRequest(req); failure != nil {
 		return &fastletapi.InspectSnapshotResponse{Error: failure}, failure
 	}
 	m.mu.RLock()
+	if !m.runtimeReady || m.recovering {
+		m.mu.RUnlock()
+		failure := fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet runtime is recovering; retry later", true)
+		return &fastletapi.InspectSnapshotResponse{Error: failure}, failure
+	}
 	task, found := m.snapshots[req.Identity.SnapshotUID]
 	var status fastletapi.SnapshotStatus
 	if found {
@@ -567,6 +572,11 @@ func (m *SandboxManager) DeleteSnapshot(ctx context.Context, req *fastletapi.Del
 		return &fastletapi.DeleteSnapshotResponse{Error: failure}, failure
 	}
 	m.mu.Lock()
+	if !m.runtimeReady || m.recovering {
+		m.mu.Unlock()
+		failure := fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet runtime is recovering; retry later", true)
+		return &fastletapi.DeleteSnapshotResponse{Error: failure}, failure
+	}
 	task, found := m.snapshots[req.Identity.SnapshotUID]
 	if found && !sameSnapshotSandboxClaim(task.identity.Sandbox, req.Identity.Sandbox) {
 		m.mu.Unlock()
