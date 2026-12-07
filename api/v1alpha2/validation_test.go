@@ -365,3 +365,79 @@ func TestResetRevisionJSONRetainsAbsentAndNullEncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointPublishingContractAndNormalization(t *testing.T) {
+	require.Equal(t, CheckpointPublishStatePublished, NormalizeCheckpointPublishState(""))
+	require.Equal(t, CheckpointPublishStatePublishing, NormalizeCheckpointPublishState(CheckpointPublishStatePublishing))
+	require.Equal(t, CheckpointPublishStatePublished, NormalizeCheckpointPublishState(CheckpointPublishStatePublished))
+
+	checkpoint := &CheckpointStatus{
+		CheckpointID:       "ckpt-1",
+		ManifestRef:        "oci://registry.example/ns/sb@sha256:aaaa",
+		ArtifactDigest:     "aaaa",
+		SizeBytes:          4096,
+		FastletName:        "fastlet-1",
+		FastletPodUID:      "pod-uid-1",
+		PublishState:       CheckpointPublishStatePublishing,
+		RuntimeInstanceID:  "runtime-1",
+		InstanceGeneration: 3,
+		AssignmentAttempt:  2,
+	}
+	for _, state := range []RuntimeState{RuntimePausing, RuntimePublishing, RuntimePaused, RuntimeResuming} {
+		status := RuntimeStatus{State: state, Checkpoint: checkpoint}
+		require.True(t, status.CheckpointActive(), "state %q must keep checkpoint active", state)
+	}
+	for _, state := range []RuntimeState{RuntimePending, RuntimeCreating, RuntimeReady, RuntimeFailed, RuntimeStopped} {
+		status := RuntimeStatus{State: state, Checkpoint: checkpoint}
+		require.False(t, status.CheckpointActive(), "state %q must not keep checkpoint active", state)
+	}
+
+	payload, err := json.Marshal(checkpoint)
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(payload, &fields))
+	require.Equal(t, "Publishing", fields["publishState"])
+	require.Equal(t, "runtime-1", fields["runtimeInstanceID"])
+	require.Equal(t, float64(3), fields["instanceGeneration"])
+	require.Equal(t, float64(2), fields["assignmentAttempt"])
+
+	var decoded CheckpointStatus
+	require.NoError(t, json.Unmarshal(payload, &decoded))
+	require.Equal(t, *checkpoint, decoded)
+
+	legacyPayload, err := json.Marshal(CheckpointStatus{
+		CheckpointID:   "ckpt-legacy",
+		ManifestRef:    "s3://bucket/manifest.json",
+		ArtifactDigest: "bbbb",
+	})
+	require.NoError(t, err)
+	var legacyFields map[string]any
+	require.NoError(t, json.Unmarshal(legacyPayload, &legacyFields))
+	for _, omitted := range []string{"publishState", "runtimeInstanceID", "instanceGeneration", "assignmentAttempt"} {
+		require.NotContains(t, legacyFields, omitted)
+	}
+}
+
+func TestSandboxSnapshotStatusLocalConsumableJSON(t *testing.T) {
+	status := SandboxSnapshotStatus{
+		Phase:           SandboxSnapshotPhasePublishing,
+		ManifestRef:     "oci://registry.example/ns/snap@sha256:cccc",
+		ArtifactDigest:  "cccc",
+		LocalConsumable: true,
+	}
+	payload, err := json.Marshal(status)
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(payload, &fields))
+	require.Equal(t, true, fields["localConsumable"])
+
+	var decoded SandboxSnapshotStatus
+	require.NoError(t, json.Unmarshal(payload, &decoded))
+	require.Equal(t, status, decoded)
+
+	nonLocalPayload, err := json.Marshal(SandboxSnapshotStatus{Phase: SandboxSnapshotPhasePublishing})
+	require.NoError(t, err)
+	var nonLocalFields map[string]any
+	require.NoError(t, json.Unmarshal(nonLocalPayload, &nonLocalFields))
+	require.NotContains(t, nonLocalFields, "localConsumable")
+}

@@ -313,7 +313,7 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 		// The driver reports Publishing once the pause window closed and the
 		// staged set is complete: from that moment the task no longer
 		// touches the VM and the sandbox fence releases.
-		OnPublishing: func() {
+		OnPublishing: func(SnapshotPublishingInfo) {
 			m.setSnapshotPhase(task, fastletapi.SnapshotPhasePublishing, "artifact set staged; publishing to the artifact store")
 		},
 	})

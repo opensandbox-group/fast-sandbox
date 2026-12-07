@@ -811,7 +811,7 @@ func (d *Driver) publishNativeRootfs(ctx context.Context, plan dumpPlan, input *
 		return nil, errors.New("native RootfsOnly requires runtime-agent publication")
 	}
 	if input.OnPublishing != nil {
-		input.OnPublishing()
+		input.OnPublishing(runtimecontract.SnapshotPublishingInfo{})
 	}
 	out, err := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(fastletapi.SnapshotKindTemplate), input.TemplateName, plan.staging)
 	if err != nil {
