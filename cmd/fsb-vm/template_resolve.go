@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -16,14 +17,36 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 )
 
+// errLocalArtifactUnavailable signals that a manifest or metadata blob required
+// for --local-manifest-only resolution is absent from the local cache.
+var errLocalArtifactUnavailable = errors.New("local artifact unavailable")
+
+type localOnlyMetadataRepository struct{}
+
+func (localOnlyMetadataRepository) Resolve(_ context.Context, reference string) (oci.Descriptor, error) {
+	return oci.Descriptor{}, fmt.Errorf("%w: manifest %q not found in local cache", errLocalArtifactUnavailable, reference)
+}
+
+func (localOnlyMetadataRepository) Fetch(_ context.Context, desc oci.Descriptor) (io.ReadCloser, error) {
+	return nil, fmt.Errorf("%w: metadata blob %s not found in local cache", errLocalArtifactUnavailable, desc.Digest)
+}
+
 // resolveTemplate keeps platform-envelope resolution inside the CLI, alongside
 // layer-manifest resolution. Fastlet never needs its own registry/cache client.
 // Existing explicit-pair CLI inputs continue to work without an envelope.
 func resolveTemplate(ctx context.Context, template *templateFile, config dockerConfig) error {
-	return manifestCachePolicy(nil).resolveTemplate(ctx, template, config)
+	return manifestCachePolicy(nil).resolveTemplateWithOptions(ctx, template, config, false)
+}
+
+func resolveTemplateLocalOnly(ctx context.Context, template *templateFile, config dockerConfig) error {
+	return manifestCachePolicy(nil).resolveTemplateWithOptions(ctx, template, config, true)
 }
 
 func (cache manifestCachePolicy) resolveTemplate(ctx context.Context, template *templateFile, config dockerConfig) error {
+	return cache.resolveTemplateWithOptions(ctx, template, config, false)
+}
+
+func (cache manifestCachePolicy) resolveTemplateWithOptions(ctx context.Context, template *templateFile, config dockerConfig, localOnly bool) error {
 	reference := template.Template.Reference
 	named := reference == ""
 	if named {
@@ -40,44 +63,71 @@ func (cache manifestCachePolicy) resolveTemplate(ctx context.Context, template *
 	if err != nil {
 		return err
 	}
-	var payload []byte
-	var pair *ocitemplate.Pair
-	if cachePath != "" {
-		if cachedPayload, ok := cache.read(cachePath+".template", "", ocitemplate.MaxMetadataBytes); ok {
-			if cachedPair, err := templatePair(cachedPayload, ref); err == nil && cachedPair.Metadata == nil {
-				payload, pair = cachedPayload, cachedPair
-				cache.record(cachePath+".template", digest.FromBytes(payload).String(), len(payload))
-			}
-		}
+	if localOnly && cachePath == "" {
+		return fmt.Errorf("%w: template reference %q is not an immutable digest", errLocalArtifactUnavailable, reference)
 	}
+	payload, pair := cache.readCachedTemplatePair(cachePath, ref)
 	if pair == nil {
-		repository, err := newRemoteRepository(ref, config, global.plainHTTP)
+		payload, pair, err = cache.resolveTemplateFromRepository(ctx, ref, cachePath, config, named, localOnly)
 		if err != nil {
 			return err
-		}
-		cached := &templateRepository{MetadataRepository: repository, ref: ref, config: config, cache: cache}
-		resolve := ocitemplate.ResolveFrom
-		if named {
-			resolve = ocitemplate.ResolveNamed
-		}
-		payload, err = resolve(ctx, ref, cached)
-		if err != nil {
-			return fmt.Errorf("resolve OCI template: %w", err)
-		}
-		pair, err = templatePair(payload, ref)
-		if err != nil {
-			return err
-		}
-		if pair.Metadata == nil {
-			if err := cache.storeTemplatePair(cachePath, pair.Snapfiles, payload, config); err != nil {
-				return err
-			}
 		}
 	}
 	template.Template.Rootfs, template.Template.Snapfiles = pair.Rootfs, pair.Snapfiles
 	template.Metadata = payload
 	template.RootfsMetadata = pair.Metadata
 	return nil
+}
+
+func (cache manifestCachePolicy) readCachedTemplatePair(cachePath string, ref registry.Reference) ([]byte, *ocitemplate.Pair) {
+	if cachePath == "" {
+		return nil, nil
+	}
+	cachedPayload, ok := cache.read(cachePath+".template", "", ocitemplate.MaxMetadataBytes)
+	if !ok {
+		return nil, nil
+	}
+	cachedPair, err := templatePair(cachedPayload, ref)
+	if err != nil || cachedPair.Metadata != nil {
+		return nil, nil
+	}
+	cache.record(cachePath+".template", digest.FromBytes(cachedPayload).String(), len(cachedPayload))
+	return cachedPayload, cachedPair
+}
+
+func (cache manifestCachePolicy) resolveTemplateFromRepository(ctx context.Context, ref registry.Reference, cachePath string, config dockerConfig, named, localOnly bool) ([]byte, *ocitemplate.Pair, error) {
+	var upstream ocitemplate.MetadataRepository
+	if localOnly {
+		upstream = localOnlyMetadataRepository{}
+	} else {
+		repository, err := newRemoteRepository(ref, config, global.plainHTTP)
+		if err != nil {
+			return nil, nil, err
+		}
+		upstream = repository
+	}
+	cached := &templateRepository{MetadataRepository: upstream, ref: ref, config: config, cache: cache}
+	resolve := ocitemplate.ResolveFrom
+	if named {
+		resolve = ocitemplate.ResolveNamed
+	}
+	payload, err := resolve(ctx, ref, cached)
+	if err != nil {
+		if errors.Is(err, errLocalArtifactUnavailable) {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("resolve OCI template: %w", err)
+	}
+	pair, err := templatePair(payload, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	if pair.Metadata == nil {
+		if err := cache.storeTemplatePair(cachePath, pair.Snapfiles, payload, config); err != nil {
+			return nil, nil, err
+		}
+	}
+	return payload, pair, nil
 }
 
 func (cache manifestCachePolicy) storeTemplatePair(path, snapfiles string, payload []byte, config dockerConfig) error {
