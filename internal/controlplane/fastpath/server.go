@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -28,9 +29,11 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
+	"fast-sandbox/internal/controlplane/reconciler"
 	routeauth "fast-sandbox/internal/dataplane/auth"
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/pkg/util/idgen"
 )
@@ -46,6 +49,24 @@ type Server struct {
 	CredentialIssuer    *routeauth.Issuer
 	SandboxProxyBaseURL string
 	DefaultNamespace    string
+
+	recentSnapshotsMu   sync.Mutex
+	recentSnapshots     map[snapshotHotKey]recentPublishingSnapshot
+	recentSnapshotTTL   time.Duration
+	snapshotPollBackoff []time.Duration
+	now                 func() time.Time
+}
+
+type snapshotHotKey struct {
+	namespace   string
+	manifestRef string
+}
+
+type recentPublishingSnapshot struct {
+	snapshotName  string
+	fastletName   string
+	fastletPodUID string
+	recordedAt    time.Time
 }
 
 var _ fastpathv2.FastPathServiceServer = &Server{}
@@ -54,6 +75,7 @@ const (
 	metadataLabelPrefix             = "metadata.sandbox.fast.io/"
 	maxCreateCandidateAttempts      = 32
 	assignmentProjectionWaitTimeout = 2 * time.Second
+	defaultRecentPublishingTTL      = 60 * time.Second
 )
 
 type createCompletion struct {
@@ -66,6 +88,7 @@ type plannedCreate struct {
 	candidates []placement.FastletInfo
 	assignment assignment.AssignmentEnvelope
 	parameters orchestration.RuntimeParameters
+	affinity   placement.FastletAffinity
 }
 
 type acceptedCreate struct {
@@ -73,14 +96,15 @@ type acceptedCreate struct {
 	candidates []placement.FastletInfo
 	assignment assignment.AssignmentEnvelope
 	parameters orchestration.RuntimeParameters
+	affinity   placement.FastletAffinity
 	created    bool
 }
 
 func (s *Server) CreateSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
-	return s.createSandbox(ctx, request, "", "", "")
+	return s.createSandbox(ctx, request, "", "", "", placement.FastletAffinity{})
 }
 
-func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
+func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID, affinity placement.FastletAffinity) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
 	started := time.Now()
 	acceptedObserved := false
 	var acceptedPath string
@@ -146,7 +170,8 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	parameters.SensitiveActionInputs = sensitiveInputs
 	orchestrator.UseCompatibleFastlets(&parameters, pool)
 	assignment.ProjectResolvedResourceAnnotations(sandbox, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
-	rankedFastlets, envelope, selectionErr := s.selectFastletsForPool(ctx, orchestrator, sandbox, request.RequestId, parameters)
+	affinity = s.resolveCreateAffinity(ctx, request, rootfsDigest, affinity)
+	rankedFastlets, envelope, selectionErr := s.selectFastletsForPool(ctx, orchestrator, sandbox, request.RequestId, parameters, affinity)
 	if selectionErr != nil && status.Code(selectionErr) != codes.ResourceExhausted {
 		return nil, selectionErr
 	}
@@ -154,7 +179,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	// Capacity exhaustion may still race with an earlier ambiguous attempt, so
 	// look up the same request ID and resume only that already-durable identity.
 	if selectionErr != nil || replayUID != "" {
-		accepted, err := s.loadReplayCandidate(ctx, plannedCreate{sandbox: sandbox, candidates: rankedFastlets, assignment: envelope, parameters: parameters}, selectionErr)
+		accepted, err := s.loadReplayCandidate(ctx, plannedCreate{sandbox: sandbox, candidates: rankedFastlets, assignment: envelope, parameters: parameters, affinity: affinity}, selectionErr)
 		if err != nil {
 			return nil, err
 		}
@@ -171,7 +196,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		}, nil
 	}
 	accepted, err := s.acceptCreateIntent(ctx, plannedCreate{
-		sandbox: sandbox, candidates: rankedFastlets, assignment: envelope, parameters: parameters,
+		sandbox: sandbox, candidates: rankedFastlets, assignment: envelope, parameters: parameters, affinity: affinity,
 	})
 	if err != nil {
 		return nil, err
@@ -311,11 +336,187 @@ func fastPathRuntimeParameters(pool *apiv1alpha2.SandboxPool, sandbox *apiv1alph
 	return parameters, nil
 }
 
-func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, stableKey string, parameters orchestration.RuntimeParameters) ([]placement.FastletInfo, assignment.AssignmentEnvelope, error) {
+func (s *Server) clockNow() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *Server) recentPublishingTTL() time.Duration {
+	if s.recentSnapshotTTL > 0 {
+		return s.recentSnapshotTTL
+	}
+	return defaultRecentPublishingTTL
+}
+
+func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot) {
+	if snapshot == nil || !snapshot.DeletionTimestamp.IsZero() ||
+		snapshot.Status.Phase != apiv1alpha2.SandboxSnapshotPhasePublishing ||
+		!snapshot.Status.LocalConsumable || snapshot.Status.ManifestRef == "" ||
+		snapshot.Status.Triggered == nil || snapshot.Status.Triggered.FastletName == "" || snapshot.Status.Triggered.FastletPodUID == "" {
+		return
+	}
+	now := s.clockNow()
+	ttl := s.recentPublishingTTL()
+	s.recentSnapshotsMu.Lock()
+	defer s.recentSnapshotsMu.Unlock()
+	if s.recentSnapshots == nil {
+		s.recentSnapshots = make(map[snapshotHotKey]recentPublishingSnapshot)
+	}
+	for k, existing := range s.recentSnapshots {
+		if now.Sub(existing.recordedAt) > ttl {
+			delete(s.recentSnapshots, k)
+		}
+	}
+	s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, manifestRef: snapshot.Status.ManifestRef}] = recentPublishingSnapshot{
+		snapshotName:  snapshot.Name,
+		fastletName:   snapshot.Status.Triggered.FastletName,
+		fastletPodUID: snapshot.Status.Triggered.FastletPodUID,
+		recordedAt:    now,
+	}
+}
+
+func (s *Server) deleteRecentPublishingSnapshot(namespace, manifestRef string) {
+	s.recentSnapshotsMu.Lock()
+	defer s.recentSnapshotsMu.Unlock()
+	delete(s.recentSnapshots, snapshotHotKey{namespace: namespace, manifestRef: manifestRef})
+}
+
+func (s *Server) lookupRecentPublishingSnapshot(namespace, manifestRef string, staleNames map[string]struct{}) (placement.FastletAffinity, bool) {
+	now := s.clockNow()
+	ttl := s.recentPublishingTTL()
+	key := snapshotHotKey{namespace: namespace, manifestRef: manifestRef}
+	s.recentSnapshotsMu.Lock()
+	defer s.recentSnapshotsMu.Unlock()
+	entry, ok := s.recentSnapshots[key]
+	if !ok {
+		return placement.FastletAffinity{}, false
+	}
+	if _, stale := staleNames[entry.snapshotName]; stale || now.Sub(entry.recordedAt) > ttl {
+		delete(s.recentSnapshots, key)
+		return placement.FastletAffinity{}, false
+	}
+	return placement.FastletAffinity{
+		Mode:        placement.AffinityRequired,
+		FastletName: entry.fastletName,
+		PodUID:      entry.fastletPodUID,
+	}, true
+}
+
+func isDigestOCITemplate(image string) bool {
+	return strings.HasPrefix(image, ocitemplate.Prefix) && strings.Contains(image, "@sha256:")
+}
+
+func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest string, affinity placement.FastletAffinity) placement.FastletAffinity {
+	if rootfsDigest != "" || affinity.Mode != placement.AffinityNone {
+		return affinity
+	}
+	return s.resolveSnapshotAffinity(ctx, request.Namespace, request.Image)
+}
+
+func (s *Server) resolveSnapshotAffinity(ctx context.Context, namespace, image string) placement.FastletAffinity {
+	if !isDigestOCITemplate(image) {
+		return placement.FastletAffinity{}
+	}
+	var staleNames map[string]struct{}
+	if s.RouteCache != nil {
+		var list apiv1alpha2.SandboxSnapshotList
+		err := s.RouteCache.List(ctx, &list,
+			client.InNamespace(namespace),
+			client.MatchingFields{reconciler.SnapshotManifestRefIndex: image},
+		)
+		if err != nil {
+			// Fake clients in tests (or an unindexed cache) may not register the
+			// field index; fall back to an in-memory namespace scan.
+			klog.FromContext(ctx).V(4).Info("manifestRef index lookup failed; scanning RouteCache namespace", "namespace", namespace, "err", err)
+			list = apiv1alpha2.SandboxSnapshotList{}
+			err = s.RouteCache.List(ctx, &list, client.InNamespace(namespace))
+		}
+		if err == nil && len(list.Items) > 0 {
+			affinity, hasSucceeded, stale := selectSnapshotAffinity(list.Items, image)
+			staleNames = stale
+			if hasSucceeded {
+				s.deleteRecentPublishingSnapshot(namespace, image)
+				return affinity
+			}
+			if affinity.Mode != placement.AffinityNone {
+				return affinity
+			}
+		}
+	}
+	if affinity, ok := s.lookupRecentPublishingSnapshot(namespace, image, staleNames); ok {
+		return affinity
+	}
+	return placement.FastletAffinity{}
+}
+
+func selectSnapshotAffinity(items []apiv1alpha2.SandboxSnapshot, manifestRef string) (affinity placement.FastletAffinity, hasSucceeded bool, staleNames map[string]struct{}) {
+	var publishing placement.FastletAffinity
+	for index := range items {
+		item := &items[index]
+		if item.Status.ManifestRef != manifestRef {
+			continue
+		}
+		if !item.DeletionTimestamp.IsZero() || item.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseFailed {
+			if staleNames == nil {
+				staleNames = make(map[string]struct{})
+			}
+			staleNames[item.Name] = struct{}{}
+			continue
+		}
+		triggered := item.Status.Triggered
+		hasTrigger := triggered != nil && triggered.FastletName != "" && triggered.FastletPodUID != ""
+		if item.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseSucceeded {
+			hasSucceeded = true
+			if hasTrigger && affinity.Mode == placement.AffinityNone {
+				affinity = placement.FastletAffinity{
+					Mode:        placement.AffinityPreferred,
+					FastletName: triggered.FastletName,
+					PodUID:      triggered.FastletPodUID,
+				}
+			}
+			continue
+		}
+		if item.Status.Phase == apiv1alpha2.SandboxSnapshotPhasePublishing && item.Status.LocalConsumable && hasTrigger && publishing.Mode == placement.AffinityNone {
+			publishing = placement.FastletAffinity{
+				Mode:        placement.AffinityRequired,
+				FastletName: triggered.FastletName,
+				PodUID:      triggered.FastletPodUID,
+			}
+		}
+	}
+	if hasSucceeded {
+		return affinity, true, staleNames
+	}
+	return publishing, false, staleNames
+}
+
+func grpcAffinityRejectionError(err *placement.AffinityRejectionError) error {
+	if err == nil {
+		return nil
+	}
+	switch err.Reason {
+	case placement.AffinityFastletFull:
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case placement.AffinityFastletNotReady:
+		return status.Error(codes.Unavailable, err.Error())
+	case placement.AffinityFastletGone, placement.AffinityFastletIncompatible:
+		return status.Error(codes.FailedPrecondition, err.Error())
+	default:
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+}
+
+func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, stableKey string, parameters orchestration.RuntimeParameters, affinity placement.FastletAffinity) ([]placement.FastletInfo, assignment.AssignmentEnvelope, error) {
 	finishCandidates := observeCreateStage("candidate_selection")
-	rankedFastlets, err := orchestrator.FastPathCandidatesMatching(sandbox, stableKey, parameters, nil)
+	rankedFastlets, err := orchestrator.FastPathCandidatesWithAffinity(sandbox, stableKey, parameters, nil, affinity)
 	finishCandidates(err)
 	if err != nil {
+		var affinityErr *placement.AffinityRejectionError
+		if errors.As(err, &affinityErr) {
+			return nil, assignment.AssignmentEnvelope{}, grpcAffinityRejectionError(affinityErr)
+		}
 		if errors.Is(err, orchestration.ErrNoCandidate) {
 			return nil, assignment.AssignmentEnvelope{}, status.Error(codes.ResourceExhausted, err.Error())
 		}
@@ -323,6 +524,9 @@ func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orches
 	}
 	rankedFastlets = compatibleCandidates(rankedFastlets, parameters.FastletRevision)
 	if len(rankedFastlets) == 0 {
+		if affinity.Mode == placement.AffinityRequired {
+			return nil, assignment.AssignmentEnvelope{}, status.Error(codes.FailedPrecondition, "required Fastlet does not have the current Pool compatibility revision")
+		}
 		return nil, assignment.AssignmentEnvelope{}, status.Error(codes.ResourceExhausted, "no Fastlet has the current Pool compatibility revision")
 	}
 	runtimeInstanceID, err := idgen.GenerateRequestID()
@@ -336,6 +540,15 @@ func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orches
 	if err := assignment.SetAssignmentAnnotation(sandbox, envelope); err != nil {
 		return nil, assignment.AssignmentEnvelope{}, status.Errorf(codes.Internal, "encode assignment: %v", err)
 	}
+	if affinity.Mode == placement.AffinityRequired {
+		if err := assignment.SetPlacementAffinityAnnotation(sandbox, assignment.PlacementAffinity{
+			Mode:          assignment.PlacementAffinityModeRequired,
+			FastletName:   affinity.FastletName,
+			FastletPodUID: affinity.PodUID,
+		}); err != nil {
+			return nil, assignment.AssignmentEnvelope{}, status.Errorf(codes.Internal, "encode placement affinity: %v", err)
+		}
+	}
 	return rankedFastlets, envelope, nil
 }
 
@@ -344,7 +557,7 @@ func (s *Server) acceptCreateIntent(ctx context.Context, plan plannedCreate) (*a
 	createErr := s.K8sClient.Create(crdContext, plan.sandbox)
 	finishCRDCreate(createErr)
 	if createErr == nil {
-		return &acceptedCreate{sandbox: plan.sandbox, candidates: plan.candidates, assignment: plan.assignment, parameters: plan.parameters, created: true}, nil
+		return &acceptedCreate{sandbox: plan.sandbox, candidates: plan.candidates, assignment: plan.assignment, parameters: plan.parameters, affinity: plan.affinity, created: true}, nil
 	}
 	accepted, found, err := s.loadExistingCreateIntent(ctx, plan)
 	if err != nil {
@@ -420,6 +633,8 @@ func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreat
 
 func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate, completion fastletapi.CreateCompletion) (*fastletapi.SandboxStatus, error) {
 	tried := make(map[placement.FastletID]struct{})
+	requiredAffinity := hasRequiredAffinity(accepted)
+	manifest404FallbackTried := false
 	for index := 0; index < len(accepted.candidates) && len(tried) < maxCreateCandidateAttempts; index++ {
 		candidate := accepted.candidates[index]
 		if _, duplicate := tried[candidate.ID]; duplicate {
@@ -444,8 +659,8 @@ func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate,
 		if callErr == nil {
 			return nil, status.Error(codes.Unavailable, "Fastlet Create returned no Sandbox observation; Sandbox intent is persisted for Controller recovery")
 		}
-		if err, retryable := s.handleProvisionFailure(ctx, accepted, callErr); !retryable {
-			return nil, err
+		if observed, done, err := s.handleProvisionCandidateFailure(ctx, accepted, candidate, completion, callErr, requiredAffinity, &manifest404FallbackTried); done {
+			return observed, err
 		}
 		hasBudget := len(tried) < maxCreateCandidateAttempts
 		if accepted.created && index+1 == len(accepted.candidates) && hasBudget {
@@ -464,6 +679,234 @@ func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate,
 		return s.finishRejectedCreate(ctx, accepted, callErr)
 	}
 	return nil, status.Error(codes.ResourceExhausted, orchestration.ErrNoCandidate.Error())
+}
+
+func (s *Server) handleProvisionCandidateFailure(
+	ctx context.Context,
+	accepted *acceptedCreate,
+	candidate placement.FastletInfo,
+	completion fastletapi.CreateCompletion,
+	callErr error,
+	requiredAffinity bool,
+	manifest404FallbackTried *bool,
+) (*fastletapi.SandboxStatus, bool, error) {
+	if requiredAffinity {
+		return nil, true, s.handleRequiredAffinityProvisionFailure(ctx, accepted, callErr)
+	}
+	if shouldTryManifest404Fallback(accepted, callErr, *manifest404FallbackTried) {
+		*manifest404FallbackTried = true
+		if observed, handled, fallbackErr := s.tryManifest404PublishingFallback(ctx, accepted, candidate, completion); handled {
+			return observed, true, fallbackErr
+		}
+	}
+	if err, retryable := s.handleProvisionFailure(ctx, accepted, callErr); !retryable {
+		return nil, true, err
+	}
+	return nil, false, nil
+}
+
+func hasRequiredAffinity(accepted *acceptedCreate) bool {
+	if accepted == nil {
+		return false
+	}
+	if accepted.affinity.Mode == placement.AffinityRequired {
+		return true
+	}
+	_, required, err := orchestration.RequiredAffinity(accepted.sandbox)
+	return err == nil && required
+}
+
+func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alreadyTried bool) bool {
+	return !alreadyTried &&
+		accepted.created &&
+		accepted.affinity.Mode == placement.AffinityNone &&
+		isDigestOCITemplate(accepted.sandbox.Spec.Image) &&
+		fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects &&
+		isRegistryManifestNotFoundError(callErr)
+}
+
+func (s *Server) handleRequiredAffinityProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) error {
+	if orchestration.IsTerminalSandboxActionFailure(callErr) {
+		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+			return err
+		}
+		return status.Errorf(codes.FailedPrecondition, "Sandbox Action failed: %v", callErr)
+	}
+	var affinityErr *placement.AffinityRejectionError
+	if errors.As(callErr, &affinityErr) {
+		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+			return err
+		}
+		return grpcAffinityRejectionError(affinityErr)
+	}
+	return s.handleRequiredAffinityFastletError(ctx, accepted, callErr)
+}
+
+func (s *Server) handleRequiredAffinityFastletError(ctx context.Context, accepted *acceptedCreate, callErr error) error {
+	var failure *fastletapi.FastletError
+	if !errors.As(callErr, &failure) {
+		return status.Errorf(codes.Unavailable, "Sandbox intent is persisted and Controller will retry: %v", callErr)
+	}
+	rejectedBeforeSideEffects := fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects
+	code, msg, matched := classifyRequiredAffinityFastletError(failure, callErr, rejectedBeforeSideEffects)
+	if !matched {
+		return status.Errorf(codes.Unavailable, "Sandbox intent is persisted and Controller will retry: %v", callErr)
+	}
+	if rejectedBeforeSideEffects {
+		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+			return err
+		}
+	}
+	return status.Error(code, msg)
+}
+
+func classifyRequiredAffinityFastletError(failure *fastletapi.FastletError, callErr error, rejectedBeforeSideEffects bool) (codes.Code, string, bool) {
+	switch failure.Code {
+	case fastletapi.ErrorLocalArtifactUnavailable:
+		return codes.FailedPrecondition, fmt.Sprintf("required local snapshot artifact unavailable on Fastlet: %v", callErr), true
+	case fastletapi.ErrorCapacityRejected:
+		return codes.ResourceExhausted, fmt.Sprintf("required affinity Fastlet rejected admission: %v", callErr), true
+	}
+	if !rejectedBeforeSideEffects || !orchestration.IsCandidateRejection(callErr) {
+		return codes.Unavailable, "", false
+	}
+	if failure.Code == fastletapi.ErrorProfileMismatch {
+		return codes.FailedPrecondition, fmt.Sprintf("required affinity Fastlet incompatible: %v", callErr), true
+	}
+	return codes.Unavailable, fmt.Sprintf("required affinity Fastlet rejected admission: %v", callErr), true
+}
+
+func isRegistryManifestNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var failure *fastletapi.FastletError
+	if !errors.As(err, &failure) {
+		return false
+	}
+	if failure.Code == fastletapi.ErrorLocalArtifactUnavailable {
+		return false
+	}
+	if failure.Code != fastletapi.ErrorRuntimeUnavailable && failure.Code != fastletapi.ErrorNotFound {
+		return false
+	}
+	lower := strings.ToLower(failure.Message)
+	return strings.Contains(lower, "manifest_unknown") ||
+		strings.Contains(lower, "manifest unknown") ||
+		strings.Contains(lower, "404") ||
+		strings.Contains(lower, "not found")
+}
+
+func (s *Server) findPublishingSnapshotFromAPIServer(ctx context.Context, namespace, image string) (*apiv1alpha2.SandboxSnapshot, placement.FastletAffinity, bool) {
+	if s.K8sClient == nil || !isDigestOCITemplate(image) {
+		return nil, placement.FastletAffinity{}, false
+	}
+	var list apiv1alpha2.SandboxSnapshotList
+	if err := s.K8sClient.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		klog.FromContext(ctx).V(2).Info("fallback SandboxSnapshot list after manifest 404 failed", "namespace", namespace, "err", err)
+		return nil, placement.FastletAffinity{}, false
+	}
+	affinity, hasSucceeded, _ := selectSnapshotAffinity(list.Items, image)
+	if hasSucceeded || affinity.Mode != placement.AffinityRequired {
+		return nil, placement.FastletAffinity{}, false
+	}
+	for index := range list.Items {
+		item := &list.Items[index]
+		if item.Status.ManifestRef == image &&
+			item.DeletionTimestamp.IsZero() &&
+			item.Status.Phase == apiv1alpha2.SandboxSnapshotPhasePublishing &&
+			item.Status.LocalConsumable &&
+			item.Status.Triggered != nil &&
+			item.Status.Triggered.FastletName == affinity.FastletName &&
+			item.Status.Triggered.FastletPodUID == affinity.PodUID {
+			return item.DeepCopy(), affinity, true
+		}
+	}
+	return nil, placement.FastletAffinity{}, false
+}
+
+func (s *Server) tryManifest404PublishingFallback(
+	ctx context.Context,
+	accepted *acceptedCreate,
+	failedCandidate placement.FastletInfo,
+	completion fastletapi.CreateCompletion,
+) (*fastletapi.SandboxStatus, bool, error) {
+	matched, required, ok := s.findPublishingSnapshotFromAPIServer(ctx, accepted.sandbox.Namespace, accepted.sandbox.Spec.Image)
+	if !ok {
+		return nil, false, nil
+	}
+	s.recordPublishingSnapshot(matched)
+	if failedCandidate.PodName == required.FastletName && failedCandidate.PodUID == required.PodUID {
+		return nil, false, nil
+	}
+	candidates, err := s.Orchestrator.FastPathCandidatesWithAffinity(accepted.sandbox, accepted.sandbox.Name, accepted.parameters, nil, required)
+	if err != nil {
+		if rollbackErr := s.rollbackRejectedCreate(ctx, accepted, err); rollbackErr != nil {
+			return nil, true, rollbackErr
+		}
+		var affinityErr *placement.AffinityRejectionError
+		if errors.As(err, &affinityErr) {
+			return nil, true, grpcAffinityRejectionError(affinityErr)
+		}
+		if errors.Is(err, orchestration.ErrNoCandidate) {
+			return nil, true, status.Error(codes.ResourceExhausted, err.Error())
+		}
+		return nil, true, err
+	}
+	candidates = compatibleCandidates(candidates, accepted.parameters.FastletRevision)
+	if len(candidates) == 0 {
+		if rollbackErr := s.rollbackRejectedCreate(ctx, accepted, errors.New("required Fastlet revision mismatch")); rollbackErr != nil {
+			return nil, true, rollbackErr
+		}
+		return nil, true, status.Error(codes.FailedPrecondition, "required Fastlet does not have the current Pool compatibility revision")
+	}
+	target := candidates[0]
+	updated, err := s.persistPlacementAffinity(ctx, client.ObjectKeyFromObject(accepted.sandbox), assignment.PlacementAffinity{
+		Mode:          assignment.PlacementAffinityModeRequired,
+		FastletName:   required.FastletName,
+		FastletPodUID: required.PodUID,
+	})
+	if err != nil {
+		return nil, true, grpcKubernetesError(err)
+	}
+	accepted.sandbox = updated
+	accepted.affinity = required
+	if err := s.advanceCreateAssignment(ctx, accepted, target); err != nil {
+		return nil, true, err
+	}
+	finishFastletCreate := observeCreateStage("fastlet_create")
+	response, callErr := s.Orchestrator.CreateRuntimeOnCandidateWithCompletion(ctx, accepted.sandbox, target, accepted.assignment, completion, accepted.parameters)
+	finishFastletCreate(callErr)
+	if callErr == nil && response != nil && response.Sandbox != nil {
+		return response.Sandbox, true, nil
+	}
+	if callErr == nil {
+		return nil, true, status.Error(codes.Unavailable, "Fastlet Create returned no Sandbox observation; Sandbox intent is persisted for Controller recovery")
+	}
+	return nil, true, s.handleRequiredAffinityProvisionFailure(ctx, accepted, callErr)
+}
+
+func (s *Server) persistPlacementAffinity(ctx context.Context, key client.ObjectKey, affinity assignment.PlacementAffinity) (*apiv1alpha2.Sandbox, error) {
+	var updated *apiv1alpha2.Sandbox
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return err
+		}
+		if current.DeletionTimestamp != nil {
+			return assignment.ErrSandboxDeleting
+		}
+		before := current.DeepCopy()
+		if err := assignment.SetPlacementAffinityAnnotation(&current, affinity); err != nil {
+			return err
+		}
+		if err := s.K8sClient.Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		updated = current.DeepCopy()
+		return nil
+	})
+	return updated, err
 }
 
 func (s *Server) handleProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) (error, bool) {
