@@ -36,6 +36,12 @@ import (
 
 var errPauseSuperseded = errors.New("Sandbox pause was superseded by a concurrent update")
 
+// defaultFastPathPauseTimeout caps synchronous PauseSandbox waiting when a
+// caller provides no RPC deadline (e.g. Native/S3 pools or older Fastlets),
+// preventing unbounded goroutine and FastPathPauseActive retention. On expiry
+// the persisted spec.state=Paused is handed off to SandboxReconciler.
+var defaultFastPathPauseTimeout = 2 * time.Minute
+
 var pausePollBackoff = []time.Duration{
 	50 * time.Millisecond,
 	100 * time.Millisecond,
@@ -82,7 +88,10 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	releasePause := orchestrator.BeginFastPathPause(client.ObjectKeyFromObject(sandbox))
 	defer releasePause()
 
-	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStatePaused, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	pauseCtx, cancelPause := context.WithTimeout(ctx, defaultFastPathPauseTimeout)
+	defer cancelPause()
+
+	updated, err := s.patchSandboxState(pauseCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
 	if err != nil {
 		return nil, err
 	}
@@ -91,17 +100,17 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	}
 
 	if updated.Status.Runtime.State != apiv1alpha2.RuntimePausing || updated.Status.Runtime.Checkpoint == nil {
-		updated, err = s.captureAndPersistPauseCheckpoint(ctx, orchestrator, updated)
+		updated, err = s.captureAndPersistPauseCheckpoint(pauseCtx, orchestrator, updated)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	finalized, err := s.releaseFastPathPausedRuntime(ctx, orchestrator, updated)
+	finalized, err := s.releaseFastPathPausedRuntime(pauseCtx, orchestrator, updated)
 	if err != nil {
 		return nil, err
 	}
-	klog.FromContext(ctx).Info("fastpath sandbox paused", "runtimeState", finalized.Status.Runtime.State)
+	klog.FromContext(pauseCtx).Info("fastpath sandbox paused", "runtimeState", finalized.Status.Runtime.State)
 	return &fastpathv2.PauseSandboxResponse{Sandbox: sandboxInfoFromCRD(finalized), Generation: finalized.Generation}, nil
 }
 
@@ -193,15 +202,21 @@ func (s *Server) persistFastPathPauseCheckpoint(
 		InstanceGeneration: envelope.InstanceGeneration,
 		AssignmentAttempt:  envelope.Attempt,
 	}
+	var supersededPublishing *apiv1alpha2.CheckpointStatus
 	updated, err := s.patchSandboxStatus(ctx, client.ObjectKeyFromObject(sandbox), sandbox.UID, func(current *apiv1alpha2.Sandbox) error {
 		if current.DeletionTimestamp != nil {
 			return status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 		}
-		if current.Generation != sandbox.Generation || current.Spec.State != apiv1alpha2.SandboxStatePaused {
+		if current.Spec.State != apiv1alpha2.SandboxStatePaused || resetRevisionAdvanced(sandbox, current) {
 			return errPauseSuperseded
 		}
 		return nil
 	}, func(status *apiv1alpha2.SandboxStatus, generation int64) {
+		if status.Runtime.Checkpoint != nil &&
+			apiv1alpha2.NormalizeCheckpointPublishState(status.Runtime.Checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing &&
+			status.Runtime.Checkpoint.CheckpointID != checkpointID {
+			supersededPublishing = status.Runtime.Checkpoint.DeepCopy()
+		}
 		status.Runtime.Checkpoint = checkpoint.DeepCopy()
 		message := "Checkpoint is durable in the artifact store; releasing the runtime"
 		suspendedReason := "CheckpointPublished"
@@ -216,7 +231,25 @@ func (s *Server) persistFastPathPauseCheckpoint(
 	if err != nil {
 		return nil, s.handlePersistPauseCheckpointError(ctx, orchestrator, sandbox, checkpointID, err)
 	}
+	if supersededPublishing != nil {
+		cancelTarget := sandbox.DeepCopy()
+		cancelTarget.Status.Runtime.Checkpoint = supersededPublishing
+		if delErr := orchestrator.DeleteCheckpointWithCancel(ctx, cancelTarget, supersededPublishing.CheckpointID, true); delErr != nil {
+			var failure *fastletapi.FastletError
+			if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+				klog.FromContext(ctx).Error(delErr, "Superseded publishing checkpoint upload cancellation deferred",
+					"sandbox", sandbox.Name, "checkpointID", supersededPublishing.CheckpointID)
+			}
+		}
+	}
 	return updated, nil
+}
+
+func resetRevisionAdvanced(before, current *apiv1alpha2.Sandbox) bool {
+	if current.Spec.ResetRevision == nil {
+		return false
+	}
+	return before.Spec.ResetRevision == nil || current.Spec.ResetRevision.After(before.Spec.ResetRevision.Time)
 }
 
 func (s *Server) handlePersistPauseCheckpointError(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string, err error) error {
@@ -430,6 +463,13 @@ func isPauseCheckpointTerminalOrConsumable(observed *fastletapi.SnapshotStatus) 
 	}
 }
 
+// pauseCheckpointRejection classifies Fastlet CreateCheckpoint/ObserveCheckpoint
+// errors on the synchronous FastPath RPC. Deterministic rejections roll
+// spec.state back to Running before runtime release: unlike the declarative
+// reconciler (which waits on ErrorSnapshotInProgress until a concurrent dump
+// window closes), the synchronous RPC surfaces ErrorSnapshotInProgress
+// immediately as FailedPrecondition (mirroring CreateSandboxSnapshot) so
+// callers do not block behind an unrelated snapshot.
 func pauseCheckpointRejection(err error) (codes.Code, string, bool) {
 	var failure *fastletapi.FastletError
 	if !errors.As(err, &failure) {
@@ -566,6 +606,13 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	})
 	if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
+	}
+	// Terminal runtimes (including Failed/CheckpointPublishLost) cannot be
+	// resumed; surface an explicit error rather than flipping spec.state into
+	// a silent no-op.
+	switch sandbox.Status.Runtime.State {
+	case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+		return nil, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q and cannot be resumed; use resetRevision to start a fresh instance", sandbox.Status.Runtime.State)
 	}
 	// The desired state is already Running (a resumed or never-paused
 	// Sandbox): idempotent success. This also covers a replay while the

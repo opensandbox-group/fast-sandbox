@@ -456,7 +456,11 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 		InstanceGeneration: envelope.InstanceGeneration,
 		AssignmentAttempt:  envelope.Attempt,
 	}
+	var supersededPublishing *apiv1alpha2.CheckpointStatus
 	if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
+		if isPublishingCheckpoint(status.Runtime.Checkpoint) && status.Runtime.Checkpoint.CheckpointID != checkpointID {
+			supersededPublishing = status.Runtime.Checkpoint.DeepCopy()
+		}
 		status.Runtime.Checkpoint = checkpoint.DeepCopy()
 		message := "Checkpoint is durable in the artifact store; releasing the runtime"
 		suspendedReason := "CheckpointPublished"
@@ -469,6 +473,9 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 		setSandboxSuspendedCondition(status, sandbox.Generation, false, suspendedReason, message)
 	}); err != nil {
 		return ctrl.Result{}, err
+	}
+	if supersededPublishing != nil {
+		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, supersededPublishing)
 	}
 	// The most safety-critical write of the FSM: the checkpoint is persisted
 	// before the runtime is touched, so this transition must be visible.

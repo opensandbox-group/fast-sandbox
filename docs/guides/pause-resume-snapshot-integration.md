@@ -139,7 +139,7 @@ Rejection codes:
 | --- | --- |
 | `ResourceExhausted` | `Publishing` checkpoint precheck failed because the producing Fastlet is at capacity (`AffinityFastletFull`); `spec.state` is not modified. Retry later or wait for `PAUSED` to enable cross-host resume |
 | `Unavailable` | `Publishing` checkpoint precheck failed because the producing Fastlet is draining, not ready, or has stale telemetry (`AffinityFastletNotReady`); `spec.state` is not modified |
-| `FailedPrecondition` | The Sandbox is `Paused` or `Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), the Sandbox is being deleted, or `Publishing` checkpoint precheck failed because the producing Fastlet is gone/replaced (`AffinityFastletGone`) or incompatible (`AffinityFastletIncompatible`); `spec.state` is not modified |
+| `FailedPrecondition` | The Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), the Sandbox is being deleted, or `Publishing` checkpoint precheck failed because the producing Fastlet is gone/replaced (`AffinityFastletGone`) or incompatible (`AffinityFastletIncompatible`); `spec.state` is not modified |
 | `Aborted` | Fence mismatches, including `expected_checkpoint_id` |
 | — | Resuming a Sandbox that is already `Running` (or one whose pause is still converging before release) is an idempotent success; before the runtime is released it simply cancels the pause |
 
