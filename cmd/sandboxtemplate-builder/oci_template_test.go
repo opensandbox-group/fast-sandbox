@@ -344,6 +344,11 @@ func ociTestExecd(t *testing.T) v1.Image {
 	require.NoError(t, err)
 	image, err := mutate.AppendLayers(empty.Image, layer)
 	require.NoError(t, err)
+	cfg, err := image.ConfigFile()
+	require.NoError(t, err)
+	cfg.OS, cfg.Architecture = "linux", "amd64"
+	image, err = mutate.ConfigFile(image, cfg)
+	require.NoError(t, err)
 	return image
 }
 

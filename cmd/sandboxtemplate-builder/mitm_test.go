@@ -252,6 +252,12 @@ func TestInjectRuntimeBakesMitmCertificateAndGate(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(rootfs, "etc"), 0o755); err != nil {
 		t.Fatalf("stage etc: %v", err)
 	}
+	if err := os.MkdirAll(filepath.Join(workdir, "execd-root"), 0o755); err != nil {
+		t.Fatalf("stage execd-root: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "execd-root", execdAssetName), []byte("execd"), 0o755); err != nil {
+		t.Fatalf("stage execd: %v", err)
+	}
 	spec := apiv1alpha2.SandboxTemplateSpec{
 		Execd: "opensandbox/execd:1.1.0",
 		Envs: []corev1.EnvVar{
