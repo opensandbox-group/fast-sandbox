@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 )
@@ -241,6 +242,203 @@ func TestRootedGuestInstallPreventsSymlinkEscape(t *testing.T) {
 			require.ErrorContains(t, err, "must be a directory")
 		}
 		require.NoFileExists(t, filepath.Join(outside, "opensandbox", "mitmproxy-ca-cert.pem"))
+	})
+
+	t.Run("confines guest init writes, preserves shared dir perms, and rejects invalid init paths", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			linkPath string
+			specInit string
+			relative bool
+		}{
+			{"absolute-default-dir", "usr/local/sbin", "", false},
+			{"relative-default-dir", "usr/local/sbin", "", true},
+			{"absolute-ancestor-dir", "usr/local", "", false},
+			{"relative-custom-dir", "custom/bin", "/custom/bin/init", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				outside, mountPoint := t.TempDir(), t.TempDir()
+				parent := filepath.Dir(filepath.Join(mountPoint, tc.linkPath))
+				require.NoError(t, os.MkdirAll(parent, 0o755))
+				target := outside
+				if tc.relative {
+					var err error
+					target, err = filepath.Rel(parent, outside)
+					require.NoError(t, err)
+				}
+				require.NoError(t, os.Symlink(target, filepath.Join(mountPoint, tc.linkPath)))
+
+				_, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{Init: tc.specInit}, t.TempDir(), mountPoint)
+				require.Error(t, err)
+				entries, err := os.ReadDir(outside)
+				require.NoError(t, err)
+				require.Empty(t, entries)
+			})
+		}
+
+		// File-level symlinks (existing or dangling) and hard links must be replaced on a fresh inode.
+		outside, mountPoint := t.TempDir(), t.TempDir()
+		existingVictim := filepath.Join(outside, "existing-init")
+		danglingVictim := filepath.Join(outside, "dangling-init")
+		require.NoError(t, os.WriteFile(existingVictim, []byte("host-init"), 0o600))
+		sbin := filepath.Join(mountPoint, "usr", "local", "sbin")
+		wantMode := os.ModeSetgid | 0o775
+		require.NoError(t, os.MkdirAll(sbin, 0o755))
+		require.NoError(t, os.Chmod(sbin, wantMode))
+		require.NoError(t, os.Symlink(existingVictim, filepath.Join(sbin, "sandbox-init")))
+
+		_, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, t.TempDir(), mountPoint)
+		require.NoError(t, err)
+		require.Equal(t, "host-init", mustRead(t, existingVictim))
+		info, err := os.Lstat(filepath.Join(sbin, "sandbox-init"))
+		require.NoError(t, err)
+		require.True(t, info.Mode().IsRegular())
+		require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+		dirInfo, err := os.Lstat(sbin)
+		require.NoError(t, err)
+		require.Equal(t, wantMode, dirInfo.Mode()&(os.ModeSetgid|os.ModePerm))
+
+		// Dangling symlink at root-level custom init path.
+		require.NoError(t, os.Symlink(danglingVictim, filepath.Join(mountPoint, "init")))
+		_, err = injectRuntime(apiv1alpha2.SandboxTemplateSpec{Init: "/init"}, t.TempDir(), mountPoint)
+		require.NoError(t, err)
+		require.NoFileExists(t, danglingVictim)
+		info, err = os.Lstat(filepath.Join(mountPoint, "init"))
+		require.NoError(t, err)
+		require.True(t, info.Mode().IsRegular())
+		require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+
+		// Hard link at init path must not be overwritten in place.
+		hardLink := filepath.Join(mountPoint, "init.hardlink")
+		require.NoError(t, os.WriteFile(filepath.Join(sbin, "sandbox-init"), []byte("stale-init"), 0o644))
+		require.NoError(t, os.Link(filepath.Join(sbin, "sandbox-init"), hardLink))
+		_, err = injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, t.TempDir(), mountPoint)
+		require.NoError(t, err)
+		require.Equal(t, "stale-init", mustRead(t, hardLink))
+
+		// In-rootfs directory symlink (e.g. usrmerge /sbin -> usr/sbin) stays allowed and preserves target perms.
+		inRoot := t.TempDir()
+		usrSbin := filepath.Join(inRoot, "usr", "sbin")
+		require.NoError(t, os.MkdirAll(usrSbin, 0o755))
+		require.NoError(t, os.Chmod(usrSbin, wantMode))
+		require.NoError(t, os.Symlink("usr/sbin", filepath.Join(inRoot, "sbin")))
+		_, err = injectRuntime(apiv1alpha2.SandboxTemplateSpec{Init: "/sbin/sandbox-init"}, t.TempDir(), inRoot)
+		require.NoError(t, err)
+		require.Contains(t, mustRead(t, filepath.Join(usrSbin, "sandbox-init")), "#!/bin/sh")
+		dirInfo, err = os.Lstat(usrSbin)
+		require.NoError(t, err)
+		require.Equal(t, wantMode, dirInfo.Mode()&(os.ModeSetgid|os.ModePerm))
+
+		// Lexical path validation rejects relative, root, trailing-slash, and traversal paths.
+		for _, badInit := range []string{"relative/init", "/../outside", "/a/../../outside", "/", "/.", "//../outside", "/usr/local/sbin/"} {
+			_, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{Init: badInit}, t.TempDir(), t.TempDir())
+			require.ErrorContains(t, err, "must be an absolute path inside the rootfs", "init=%q", badInit)
+		}
+	})
+
+	t.Run("confines /etc writes, preserves /etc perms and existing hosts, and blocks symlink escapes", func(t *testing.T) {
+		for _, relative := range []bool{false, true} {
+			name := "absolute-etc-symlink"
+			if relative {
+				name = "relative-etc-symlink"
+			}
+			t.Run(name, func(t *testing.T) {
+				outside, mountPoint := t.TempDir(), t.TempDir()
+				target := outside
+				if relative {
+					var err error
+					target, err = filepath.Rel(mountPoint, outside)
+					require.NoError(t, err)
+				}
+				require.NoError(t, os.Symlink(target, filepath.Join(mountPoint, "etc")))
+
+				_, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{
+					Envs: []corev1.EnvVar{{Name: "TENANT", Value: "x"}},
+				}, t.TempDir(), mountPoint)
+				require.Error(t, err)
+				entries, err := os.ReadDir(outside)
+				require.NoError(t, err)
+				require.Empty(t, entries)
+			})
+		}
+
+		// File-level symlinks under /etc (existing and dangling) must never write outside rootfs.
+		outside, mountPoint := t.TempDir(), t.TempDir()
+		etcDir := filepath.Join(mountPoint, "etc")
+		wantMode := os.ModeSetgid | 0o775
+		require.NoError(t, os.MkdirAll(etcDir, 0o755))
+		require.NoError(t, os.Chmod(etcDir, wantMode))
+
+		envVictim := filepath.Join(outside, "victim-env")
+		resolvVictim := filepath.Join(outside, "victim-resolv")
+		hostsDangling := filepath.Join(outside, "dangling-hosts")
+		require.NoError(t, os.WriteFile(envVictim, []byte("host-env"), 0o600))
+		require.NoError(t, os.WriteFile(resolvVictim, []byte("host-resolv"), 0o600))
+		require.NoError(t, os.Symlink(envVictim, filepath.Join(etcDir, "sandbox-init.env")))
+		require.NoError(t, os.Symlink(resolvVictim, filepath.Join(etcDir, "resolv.conf")))
+		require.NoError(t, os.Symlink(hostsDangling, filepath.Join(etcDir, "hosts")))
+
+		_, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{
+			Envs: []corev1.EnvVar{{Name: "TENANT", Value: "x"}},
+		}, t.TempDir(), mountPoint)
+		require.NoError(t, err)
+		require.Equal(t, "host-env", mustRead(t, envVictim))
+		require.Equal(t, "host-resolv", mustRead(t, resolvVictim))
+		require.NoFileExists(t, hostsDangling)
+
+		envInfo, err := os.Lstat(filepath.Join(etcDir, "sandbox-init.env"))
+		require.NoError(t, err)
+		require.True(t, envInfo.Mode().IsRegular())
+		require.Equal(t, os.FileMode(0o600), envInfo.Mode().Perm())
+		require.Contains(t, mustRead(t, filepath.Join(etcDir, "sandbox-init.env")), "export TENANT='x'")
+
+		resolvInfo, err := os.Lstat(filepath.Join(etcDir, "resolv.conf"))
+		require.NoError(t, err)
+		require.True(t, resolvInfo.Mode().IsRegular())
+		require.Equal(t, os.FileMode(0o644), resolvInfo.Mode().Perm())
+		require.Contains(t, mustRead(t, filepath.Join(etcDir, "resolv.conf")), "nameserver ")
+
+		// Dangling /etc/hosts symlink is skipped rather than followed or clobbered.
+		hostsInfo, err := os.Lstat(filepath.Join(etcDir, "hosts"))
+		require.NoError(t, err)
+		require.NotZero(t, hostsInfo.Mode()&os.ModeSymlink)
+
+		// Existing /etc permissions are preserved.
+		etcInfo, err := os.Lstat(etcDir)
+		require.NoError(t, err)
+		require.Equal(t, wantMode, etcInfo.Mode()&(os.ModeSetgid|os.ModePerm))
+
+		// Hard links on /etc/sandbox-init.env and /etc/resolv.conf must not be overwritten in place.
+		envLink := filepath.Join(mountPoint, "env.hardlink")
+		resolvLink := filepath.Join(mountPoint, "resolv.hardlink")
+		require.NoError(t, os.WriteFile(filepath.Join(etcDir, "sandbox-init.env"), []byte("stale-env"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(etcDir, "resolv.conf"), []byte("stale-resolv"), 0o644))
+		require.NoError(t, os.Link(filepath.Join(etcDir, "sandbox-init.env"), envLink))
+		require.NoError(t, os.Link(filepath.Join(etcDir, "resolv.conf"), resolvLink))
+		_, err = injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, t.TempDir(), mountPoint)
+		require.NoError(t, err)
+		require.Equal(t, "stale-env", mustRead(t, envLink))
+		require.Equal(t, "stale-resolv", mustRead(t, resolvLink))
+
+		// Missing /etc is created inside rootfs and populated with default hosts, env, and resolv.conf.
+		minimalRoot := t.TempDir()
+		_, err = injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, t.TempDir(), minimalRoot)
+		require.NoError(t, err)
+		require.Contains(t, mustRead(t, filepath.Join(minimalRoot, "etc", "hosts")), "127.0.0.1 sandbox\n")
+		require.Contains(t, mustRead(t, filepath.Join(minimalRoot, "etc", "resolv.conf")), "nameserver ")
+		require.Contains(t, mustRead(t, filepath.Join(minimalRoot, "etc", "sandbox-init.env")), "export ENTRYPOINT=")
+
+		// In-rootfs /etc symlink stays allowed and writes inside rootfs.
+		inRoot := t.TempDir()
+		altEtc := filepath.Join(inRoot, "alt-etc")
+		require.NoError(t, os.MkdirAll(altEtc, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(altEtc, "hosts"), []byte("127.0.0.1 custom\n"), 0o644))
+		require.NoError(t, os.Symlink("alt-etc", filepath.Join(inRoot, "etc")))
+		_, err = injectRuntime(apiv1alpha2.SandboxTemplateSpec{}, t.TempDir(), inRoot)
+		require.NoError(t, err)
+		require.Equal(t, "127.0.0.1 custom\n", mustRead(t, filepath.Join(altEtc, "hosts")))
+		require.Contains(t, mustRead(t, filepath.Join(altEtc, "resolv.conf")), "nameserver ")
+		require.Contains(t, mustRead(t, filepath.Join(altEtc, "sandbox-init.env")), "export ENTRYPOINT=")
 	})
 }
 
