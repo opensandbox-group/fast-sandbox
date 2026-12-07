@@ -1093,7 +1093,9 @@ func (s *Server) GetSandbox(ctx context.Context, request *fastpathv2.GetSandboxR
 	// Pause states belong to the controller FSM. The runtime may already be
 	// released while its assignment is still present, and Fastlet cannot
 	// report these states even before release.
-	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused {
+	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused {
 		return &fastpathv2.GetSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
 	}
 	// Without a durable assignment there is no live runtime to inspect: a
@@ -1664,6 +1666,8 @@ func protoCRDRuntimeState(state apiv1alpha2.RuntimeState) fastpathv2.RuntimeStat
 		return fastpathv2.RuntimeState_RUNTIME_STATE_READY
 	case apiv1alpha2.RuntimePausing:
 		return fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING
+	case apiv1alpha2.RuntimePublishing:
+		return fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING
 	case apiv1alpha2.RuntimePaused:
 		return fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED
 	case apiv1alpha2.RuntimeResuming:
@@ -1691,6 +1695,13 @@ func protoSandboxState(state apiv1alpha2.SandboxState) fastpathv2.SandboxState {
 	}
 }
 
+func protoCheckpointPublishState(state apiv1alpha2.CheckpointPublishState) fastpathv2.CheckpointPublishState {
+	if apiv1alpha2.NormalizeCheckpointPublishState(state) == apiv1alpha2.CheckpointPublishStatePublishing {
+		return fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHING
+	}
+	return fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHED
+}
+
 func protoCheckpoint(checkpoint *apiv1alpha2.CheckpointStatus) *fastpathv2.CheckpointInfo {
 	if checkpoint == nil {
 		return nil
@@ -1701,6 +1712,7 @@ func protoCheckpoint(checkpoint *apiv1alpha2.CheckpointStatus) *fastpathv2.Check
 		ArtifactDigest: checkpoint.ArtifactDigest,
 		SizeBytes:      checkpoint.SizeBytes,
 		FastletName:    checkpoint.FastletName,
+		PublishState:   protoCheckpointPublishState(checkpoint.PublishState),
 	}
 	if checkpoint.PausedAt != nil {
 		info.PausedUnixSeconds = checkpoint.PausedAt.Unix()

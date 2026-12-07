@@ -1,0 +1,474 @@
+package reconciler
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/placement"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+)
+
+func TestPauseEntersRuntimePublishingOnLocalConsumableAndKeepsUploadTask(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	placementStatus := apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1}
+	current := seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), placementStatus)
+	fastlet.runtimes[string(current.UID)] = "running"
+	fastlet.snapshotCreateStatus = &fastletapi.SnapshotStatus{
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		LocalConsumable: true,
+		ManifestRef:     "oci://registry.example/ckpt@sha256:pub1",
+		ArtifactDigest:  "sha256:pub1",
+		SizeBytes:       2048,
+	}
+	fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		LocalConsumable: true,
+		ManifestRef:     "oci://registry.example/ckpt@sha256:pub1",
+		ArtifactDigest:  "sha256:pub1",
+		SizeBytes:       2048,
+	}
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	// First reconcile captures Publishing+LocalConsumable, persists checkpoint
+	// with pinned source fence, releases source runtime + assignment, and
+	// transitions to RuntimePublishing without deleting the Fastlet task.
+	res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Positive(t, res.RequeueAfter)
+
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimePublishing, current.Status.Runtime.State)
+	require.Equal(t, apiv1alpha2.DataPlaneUnavailable, current.Status.DataPlane.State)
+	require.Empty(t, current.Status.Placement.FastletName)
+	envelope, envErr := assignment.AssignmentFromAnnotation(current)
+	require.NoError(t, envErr)
+	require.Nil(t, envelope)
+
+	cp := current.Status.Runtime.Checkpoint
+	require.NotNil(t, cp)
+	require.Equal(t, apiv1alpha2.CheckpointPublishStatePublishing, cp.PublishState)
+	require.Equal(t, "oci://registry.example/ckpt@sha256:pub1", cp.ManifestRef)
+	require.Equal(t, "sha256:pub1", cp.ArtifactDigest)
+	require.Equal(t, int64(2048), cp.SizeBytes)
+	require.Equal(t, "fastlet-a", cp.FastletName)
+	require.Equal(t, types.UID("pod-a"), cp.FastletPodUID)
+	require.Equal(t, "runtime-a", cp.RuntimeInstanceID)
+	require.Equal(t, int64(1), cp.InstanceGeneration)
+	require.Equal(t, int64(1), cp.AssignmentAttempt)
+	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "Publishing"))
+	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "CheckpointLocalPublishing"))
+
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.deleteCall, "source VM must be released immediately on Publishing")
+	require.Zero(t, fastlet.snapshotDeleteCall, "background Publishing upload task must not be deleted")
+	fastlet.mu.Unlock()
+
+	// While upload is still Publishing, reconcilePublishingPause stays Publishing.
+	res, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Positive(t, res.RequeueAfter)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimePublishing, current.Status.Runtime.State)
+
+	// Once ObserveCheckpoint reports Succeeded, promote to RuntimePaused (Published)
+	// and clean up the Fastlet task record via the detached pinned fence.
+	fastlet.mu.Lock()
+	fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		Phase:          fastletapi.SnapshotPhaseSucceeded,
+		ManifestRef:    "oci://registry.example/ckpt@sha256:pub1",
+		ArtifactDigest: "sha256:pub1",
+		SizeBytes:      2048,
+	}
+	fastlet.mu.Unlock()
+
+	res, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimePaused, current.Status.Runtime.State)
+	require.NotNil(t, current.Status.Runtime.Checkpoint)
+	require.Equal(t, apiv1alpha2.CheckpointPublishStatePublished, current.Status.Runtime.Checkpoint.PublishState)
+	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "Suspended"))
+	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionTrue, "CheckpointPublished"))
+
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.snapshotDeleteCall)
+	require.NotNil(t, fastlet.lastSnapshotDelete)
+	require.False(t, fastlet.lastSnapshotDelete.CancelPublishing)
+	require.Equal(t, "runtime-a", fastlet.lastSnapshotDelete.Identity.Sandbox.RuntimeInstanceID)
+	fastlet.mu.Unlock()
+}
+
+func TestPauseLocalConsumableFalseWaitsForSucceededBeforeRelease(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	placementStatus := apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1}
+	current := seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), placementStatus)
+	fastlet.runtimes[string(current.UID)] = "running"
+	fastlet.snapshotCreateStatus = &fastletapi.SnapshotStatus{
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		LocalConsumable: false,
+	}
+	fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		LocalConsumable: false,
+	}
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	// LocalConsumable=false keeps RuntimePausing and leaves source VM alive.
+	_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimePausing, current.Status.Runtime.State)
+	require.Nil(t, current.Status.Runtime.Checkpoint)
+	require.Equal(t, "fastlet-a", current.Status.Placement.FastletName)
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.deleteCall)
+	fastlet.mu.Unlock()
+
+	// Once Succeeded arrives, release source VM and enter RuntimePaused directly.
+	fastlet.mu.Lock()
+	fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		Phase:          fastletapi.SnapshotPhaseSucceeded,
+		ManifestRef:    "s3://bucket/publish/legacy/manifest.json",
+		ArtifactDigest: "sha256:legacy",
+		SizeBytes:      512,
+	}
+	fastlet.mu.Unlock()
+
+	_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimePaused, current.Status.Runtime.State)
+	require.NotNil(t, current.Status.Runtime.Checkpoint)
+	require.Equal(t, apiv1alpha2.CheckpointPublishStatePublished, current.Status.Runtime.Checkpoint.PublishState)
+	require.Empty(t, current.Status.Placement.FastletName)
+	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionTrue, "CheckpointPublished"))
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.deleteCall)
+	require.Equal(t, 1, fastlet.snapshotDeleteCall)
+	fastlet.mu.Unlock()
+}
+
+func TestReconcilePublishingPauseFailureAndPodLossModes(t *testing.T) {
+	seedPublishingSandbox := func(t *testing.T) (*SandboxReconciler, *controllerRegistry, *controllerFastlet, *apiv1alpha2.Sandbox) {
+		t.Helper()
+		reconciler, registry, fastlet, sandbox := newControllerHarness(t)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = apiv1alpha2.SandboxStatePaused
+		require.NoError(t, reconciler.Update(context.Background(), current))
+		now := metav1.Now()
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Status = apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State: apiv1alpha2.RuntimePublishing, Generation: 1, PauseAttempt: 1,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:       "ckpt-pub",
+					ManifestRef:        "oci://registry.example/ckpt@sha256:abc",
+					ArtifactDigest:     "sha256:abc",
+					SizeBytes:          1024,
+					PausedAt:           &now,
+					FastletName:        "fastlet-a",
+					FastletPodUID:      "pod-a",
+					PublishState:       apiv1alpha2.CheckpointPublishStatePublishing,
+					RuntimeInstanceID:  "runtime-a",
+					InstanceGeneration: 1,
+					AssignmentAttempt:  1,
+				},
+			},
+			DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlaneUnavailable, RouteGeneration: 2},
+		}
+		require.NoError(t, reconciler.Status().Update(context.Background(), current))
+		return reconciler, registry, fastlet, current
+	}
+
+	t.Run("task-failed", func(t *testing.T) {
+		reconciler, _, fastlet, sandbox := seedPublishingSandbox(t)
+		fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+			Phase:   fastletapi.SnapshotPhaseFailed,
+			Message: "registry upload exceeded deadline",
+		}
+		res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Zero(t, res.RequeueAfter)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+
+		// Subsequent reconcile preserves terminal CheckpointPublishLost without overwriting it.
+		_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+	})
+
+	t.Run("task-not-found-after-fastlet-restart", func(t *testing.T) {
+		reconciler, _, fastlet, sandbox := seedPublishingSandbox(t)
+		fastlet.snapshotInspectErr = &fastletapi.FastletError{Code: fastletapi.ErrorNotFound, Message: "task missing"}
+		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+	})
+
+	t.Run("transient-network-error-while-pod-alive-keeps-polling", func(t *testing.T) {
+		reconciler, _, fastlet, sandbox := seedPublishingSandbox(t)
+		fastlet.snapshotInspectErr = errors.New("connection reset by peer")
+		res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Positive(t, res.RequeueAfter)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimePublishing, current.Status.Runtime.State)
+	})
+
+	t.Run("source-pod-deleted-marks-checkpoint-publish-lost", func(t *testing.T) {
+		reconciler, registry, _, sandbox := seedPublishingSandbox(t)
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+
+		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+	})
+
+	t.Run("source-pod-recreated-with-new-uid-marks-checkpoint-publish-lost", func(t *testing.T) {
+		reconciler, registry, _, sandbox := seedPublishingSandbox(t)
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+		require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "fastlet-a", Namespace: "default", UID: "pod-a-recreated"},
+		}))
+
+		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+	})
+}
+
+func TestResumePublishingCheckpointRetriesPromotesCancelsAndHandlesPodLoss(t *testing.T) {
+	seedResumingPublishing := func(t *testing.T) (*SandboxReconciler, *controllerRegistry, *controllerFastlet, *apiv1alpha2.Sandbox) {
+		t.Helper()
+		reconciler, registry, fastlet, sandbox := newControllerHarness(t)
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+		require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
+		}))
+		second := placement.FastletInfo{
+			ID: placement.NewFastletID("default", "fastlet-b"), PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
+			RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
+			ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1", InfraReady: true,
+		}
+		registry.candidates = append(registry.candidates, second)
+		registry.fastlets[second.ID] = second
+		fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+			Phase:           fastletapi.SnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "oci://registry.example/ckpt@sha256:pub",
+			ArtifactDigest:  "sha256:pub",
+			SizeBytes:       1024,
+		}
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = apiv1alpha2.SandboxStateRunning
+		require.NoError(t, reconciler.Update(context.Background(), current))
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Status = apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State: apiv1alpha2.RuntimePublishing, Generation: 1, PauseAttempt: 1,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:       "ckpt-pub",
+					ManifestRef:        "oci://registry.example/ckpt@sha256:pub",
+					ArtifactDigest:     "sha256:pub",
+					SizeBytes:          1024,
+					FastletName:        "fastlet-b",
+					FastletPodUID:      "pod-b",
+					PublishState:       apiv1alpha2.CheckpointPublishStatePublishing,
+					RuntimeInstanceID:  "runtime-prev",
+					InstanceGeneration: 1,
+					AssignmentAttempt:  1,
+				},
+			},
+			DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlaneUnavailable, RouteGeneration: 2},
+		}
+		require.NoError(t, reconciler.Status().Update(context.Background(), current))
+		return reconciler, registry, fastlet, current
+	}
+
+	t.Run("full-and-not-ready-stay-resuming-then-opportunistically-promote-cross-node", func(t *testing.T) {
+		reconciler, registry, fastlet, sandbox := seedResumingPublishing(t)
+
+		// Source fastlet full -> stays RuntimeResuming with AffinityFastletFull, never drifts to fastlet-a.
+		registry.requiredErr = &placement.AffinityRejectionError{
+			Reason:      placement.AffinityFastletFull,
+			FastletName: "fastlet-b",
+			PodUID:      "pod-b",
+			Message:     "fastlet-b has no free slots",
+		}
+		res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Equal(t, PauseRetryInterval, res.RequeueAfter)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeResuming, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, string(placement.AffinityFastletFull)))
+		require.Empty(t, current.Status.Placement.FastletName)
+
+		// Source fastlet NotReady -> stays RuntimeResuming with AffinityFastletUnavailable, never drifts.
+		registry.requiredErr = &placement.AffinityRejectionError{
+			Reason:      placement.AffinityFastletNotReady,
+			FastletName: "fastlet-b",
+			PodUID:      "pod-b",
+			Message:     "fastlet-b is draining",
+		}
+		res, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Equal(t, PauseRetryInterval, res.RequeueAfter)
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeResuming, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonAffinityFastletUnavailable))
+		require.Empty(t, current.Status.Placement.FastletName)
+
+		// Background upload completes while fastlet-b is still excluded from preferred placement ->
+		// opportunistic promotion flips PublishState=Published and resumes cross-node onto fastlet-a.
+		fastlet.mu.Lock()
+		fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+			Phase:          fastletapi.SnapshotPhaseSucceeded,
+			ManifestRef:    "oci://registry.example/ckpt@sha256:pub",
+			ArtifactDigest: "sha256:pub",
+			SizeBytes:      1024,
+		}
+		fastlet.mu.Unlock()
+		// Keep fastlet-b in registry.fastlets for ObserveCheckpoint, but remove from eligible candidates
+		// so cross-node fallback selects fastlet-a.
+		registry.candidates = registry.candidates[:1]
+		registry.requiredErr = nil
+
+		_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+		require.Equal(t, "fastlet-a", current.Status.Placement.FastletName)
+		require.Nil(t, current.Status.Runtime.Checkpoint)
+		fastlet.mu.Lock()
+		require.NotNil(t, fastlet.lastCreateRequest)
+		require.False(t, fastlet.lastCreateRequest.Sandbox.LocalOnly, "promoted Published resume must allow remote pull")
+		require.Equal(t, 1, fastlet.snapshotDeleteCall)
+		require.False(t, fastlet.lastSnapshotDelete.CancelPublishing)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("permanent-pod-loss-marks-checkpoint-publish-lost", func(t *testing.T) {
+		reconciler, registry, _, sandbox := seedResumingPublishing(t)
+		// Remove fastlet-b from both registry and Kubernetes Pods.
+		registry.candidates = registry.candidates[:1]
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-b"))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-b"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+
+		res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		require.Zero(t, res.RequeueAfter)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+		require.Empty(t, current.Status.Placement.FastletName, "must never silently cold-boot on fastlet-a")
+	})
+
+	t.Run("ready-resume-cancels-superseded-publishing-upload", func(t *testing.T) {
+		reconciler, _, fastlet, sandbox := seedResumingPublishing(t)
+		// Inject a cancel error to verify cancellation is strictly best-effort and does not affect Ready.
+		fastlet.snapshotDeleteErr = errors.New("transient cancel failure")
+
+		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+		require.Equal(t, "fastlet-b", current.Status.Placement.FastletName)
+		require.Nil(t, current.Status.Runtime.Checkpoint)
+
+		fastlet.mu.Lock()
+		require.NotNil(t, fastlet.lastCreateRequest)
+		require.True(t, fastlet.lastCreateRequest.Sandbox.LocalOnly)
+		require.Equal(t, 1, fastlet.snapshotDeleteCall)
+		require.NotNil(t, fastlet.lastSnapshotDelete)
+		require.True(t, fastlet.lastSnapshotDelete.CancelPublishing, "resuming a Publishing checkpoint must cancel the superseded background upload")
+		require.Equal(t, "ckpt-pub", fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+		require.Equal(t, "runtime-prev", fastlet.lastSnapshotDelete.Identity.Sandbox.RuntimeInstanceID)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("local-artifact-unavailable-marks-lost-when-upload-failed", func(t *testing.T) {
+		reconciler, _, fastlet, sandbox := seedResumingPublishing(t)
+		fastlet.ensureErr = &fastletapi.FastletError{Code: fastletapi.ErrorLocalArtifactUnavailable, Message: "local manifest missing"}
+		// First observe before assign sees Publishing; once Ensure fails with LocalArtifactUnavailable,
+		// switch ObserveCheckpoint to Failed to confirm lost artifact + failed upload -> CheckpointPublishLost.
+		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeResuming, current.Status.Runtime.State)
+
+		fastlet.mu.Lock()
+		fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{Phase: fastletapi.SnapshotPhaseFailed, Message: "upload aborted"}
+		fastlet.mu.Unlock()
+
+		_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+	})
+}
+
+func TestFastPathPauseActiveYieldsReconcileUntilRelease(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	placementStatus := apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1}
+	current := seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), placementStatus)
+	fastlet.runtimes[string(current.UID)] = "running"
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	release := reconciler.Orchestrator.BeginFastPathPause(client.ObjectKeyFromObject(current))
+	res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ObservationPollInterval, res.RequeueAfter)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State, "reconciler must not mutate status while FastPathPauseActive")
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.deleteCall)
+	fastlet.mu.Unlock()
+
+	release()
+	_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimePausing, current.Status.Runtime.State)
+}

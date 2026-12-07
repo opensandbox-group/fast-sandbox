@@ -28,8 +28,9 @@ import (
 )
 
 type controllerRegistry struct {
-	candidates []placement.FastletInfo
-	fastlets   map[placement.FastletID]placement.FastletInfo
+	candidates  []placement.FastletInfo
+	fastlets    map[placement.FastletID]placement.FastletInfo
+	requiredErr error
 }
 
 func (r *controllerRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
@@ -42,6 +43,9 @@ func (r *controllerRegistry) TopK(request placement.CandidateRequest, k int) []p
 
 func (r *controllerRegistry) SelectCandidates(request placement.CandidateRequest, _ int) ([]placement.FastletInfo, error) {
 	if request.Affinity.Mode == placement.AffinityRequired {
+		if r.requiredErr != nil {
+			return nil, r.requiredErr
+		}
 		for _, candidate := range r.candidates {
 			if candidate.PodName == request.Affinity.FastletName && candidate.PodUID == request.Affinity.PodUID {
 				return []placement.FastletInfo{candidate}, nil
@@ -87,10 +91,13 @@ type controllerFastlet struct {
 	deleteCall            int
 	lastCreateRequest     *fastletapi.CreateSandboxRequest
 	snapshotCreateErr     error
+	snapshotCreateStatus  *fastletapi.SnapshotStatus
 	snapshotInspectErr    error
 	snapshotInspectPhase  fastletapi.SnapshotPhase
 	snapshotInspectStatus *fastletapi.SnapshotStatus
 	snapshotDeleteCall    int
+	snapshotDeleteErr     error
+	lastSnapshotDelete    *fastletapi.DeleteSnapshotRequest
 	lastSnapshotInspect   *fastletapi.SnapshotIdentity
 	snapshotCreateTrace   oteltrace.SpanContext
 }
@@ -165,11 +172,19 @@ func (f *controllerFastlet) CreateSnapshot(ctx context.Context, _ string, reques
 		return &fastletapi.CreateSnapshotResponse{}, f.snapshotCreateErr
 	}
 	f.runtimes[request.Identity.Sandbox.SandboxUID] = "running"
+	status := &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-" + request.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating,
+	}
+	if f.snapshotCreateStatus != nil {
+		copied := *f.snapshotCreateStatus
+		if copied.SnapshotID == "" {
+			copied.SnapshotID = status.SnapshotID
+		}
+		status = &copied
+	}
 	return &fastletapi.CreateSnapshotResponse{
 		Disposition: fastletapi.CreateDispositionCreated,
-		Snapshot: &fastletapi.SnapshotStatus{
-			SnapshotID: "snap-" + request.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating,
-		},
+		Snapshot:    status,
 	}, nil
 }
 
@@ -194,10 +209,17 @@ func (f *controllerFastlet) InspectSnapshot(_ context.Context, _ string, request
 	}}, nil
 }
 
-func (f *controllerFastlet) DeleteSnapshot(_ context.Context, _ string, _ *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
+func (f *controllerFastlet) DeleteSnapshot(_ context.Context, _ string, request *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.snapshotDeleteCall++
+	if request != nil {
+		copied := *request
+		f.lastSnapshotDelete = &copied
+	}
+	if f.snapshotDeleteErr != nil {
+		return nil, f.snapshotDeleteErr
+	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
 }
 
@@ -886,22 +908,23 @@ func TestResumePublishingCheckpointRequiredAffinitySurfacesRejectionAndSucceeds(
 	require.True(t, isResume)
 	require.Equal(t, placement.AffinityRequired, affinity.Mode)
 
-	// Missing pinned fastlet surfaces AffinityFastletGone in status with steady requeue (nil error).
+	// Alive Pod missing from placement registry (e.g. awaiting first heartbeat)
+	// surfaces retryable AffinityFastletGone without marking CheckpointPublishLost.
+	require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
+	}))
 	current.Status.Runtime.Checkpoint.FastletName = "fastlet-b"
 	current.Status.Runtime.Checkpoint.FastletPodUID = "pod-b"
 	require.NoError(t, reconciler.Status().Update(context.Background(), current))
 	res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Equal(t, DefaultRequeueInterval, res.RequeueAfter)
+	require.Equal(t, PauseRetryInterval, res.RequeueAfter)
 	current = getControllerSandbox(t, reconciler, sandbox.Name)
 	require.Equal(t, apiv1alpha2.RuntimeResuming, current.Status.Runtime.State)
 	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, string(placement.AffinityFastletGone)))
 	require.Empty(t, current.Status.Placement.FastletName, "must never drift to fastlet-a")
 
 	// Once fastlet-b appears, resume binds strictly to fastlet-b with LocalOnly=true.
-	require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
-	}))
 	second := placement.FastletInfo{
 		ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
 		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
