@@ -359,6 +359,7 @@ type deviceAttachment struct {
 	config            string
 	devID             int
 	devPath           string
+	stamp             ublkdSocketStamp
 	attached          bool
 	addOutcomeUnknown bool
 	release           func(context.Context, int) error
@@ -381,7 +382,9 @@ func (attachment *deviceAttachment) add(ctx context.Context, add func(context.Co
 	attachment.addOutcomeUnknown = false
 	attachment.devID = -1
 	attachment.devPath = ""
-	devID, devPath, err := add(ctx, attachment.config)
+	attachment.stamp = ublkdSocketStamp{}
+	captureCtx := context.WithValue(ctx, socketCaptureKey{}, &attachment.stamp)
+	devID, devPath, err := add(captureCtx, attachment.config)
 	if err != nil {
 		attachment.addOutcomeUnknown = errors.Is(err, errAddOutcomeUnknown)
 		return err
@@ -404,15 +407,20 @@ func (attachment *deviceAttachment) detach(ctx context.Context) error {
 	}
 	var releaseErr error
 	if attachment.devID >= 0 {
-		if releaseErr = attachment.release(ctx, attachment.devID); releaseErr == nil {
+		releaseCtx := ctx
+		if attachment.stamp.target != "" {
+			releaseCtx = context.WithValue(ctx, socketPinKey{}, attachment.stamp)
+		}
+		if releaseErr = attachment.release(releaseCtx, attachment.devID); releaseErr == nil {
 			attachment.attached = false
 			attachment.addOutcomeUnknown = false
 			return nil
 		}
-		// Del may have succeeded despite a lost response. Do not retry a dev_id
-		// that the daemon could already have recycled; switch to config recovery.
+		// Del may have succeeded despite a lost response, or the daemon socket
+		// generation changed across a restart. Switch to config recovery.
 		attachment.devID = -1
 		attachment.devPath = ""
+		attachment.stamp = ublkdSocketStamp{}
 	}
 	matches, err := attachment.recoverOwned(ctx, attachment.config)
 	if err != nil {

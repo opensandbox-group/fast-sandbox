@@ -127,3 +127,38 @@ func TestManagerRejectsIncompleteVersionedInstallation(t *testing.T) {
 	require.False(t, report.Ready)
 	require.Contains(t, report.String(), "fc-assets-install")
 }
+
+func TestManagerRetriesPromptlyAfterFailedPass(t *testing.T) {
+	fake, assets := healthyProbes(t)
+	probes := fake.probes(assets)
+	var attempts atomic.Int32
+	probes.CheckOCI = func(context.Context) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("ublkd still recovering")
+		}
+		return nil
+	}
+	manager := NewManager(ManagerConfig{
+		Check:                CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: true, OCICheckTimeout: time.Second},
+		Interval:             5 * time.Minute,
+		FailureRetryInterval: 20 * time.Millisecond,
+		Probes:               probes,
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		manager.Run(ctx)
+		close(done)
+	}()
+	require.Eventually(t, func() bool {
+		report, ok := manager.Snapshot()
+		return ok && report.Ready
+	}, 2*time.Second, 10*time.Millisecond, "manager must recheck on FailureRetryInterval instead of waiting 5m")
+	require.GreaterOrEqual(t, attempts.Load(), int32(2))
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run must exit promptly on context cancel")
+	}
+}

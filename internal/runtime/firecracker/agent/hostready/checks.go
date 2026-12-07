@@ -3,8 +3,6 @@ package hostready
 import (
 	"context"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	"fast-sandbox/internal/ublkd"
 )
 
 // FsStat is the filesystem summary of one directory.
@@ -79,6 +78,9 @@ type CheckConfig struct {
 	StateRoot string
 	// OCIEnabled skips the XFS/reflink requirement with a performance warning.
 	OCIEnabled bool
+	// OCICheckTimeout bounds the node ublkd ping/dial-retry wait when OCIEnabled
+	// is true (0 = DefaultOCICheckTimeout).
+	OCICheckTimeout time.Duration
 	// AssetsDir is the Firecracker asset directory (binary/jailer).
 	AssetsDir string
 	// MinFreeBytes is the minimum free space on the StateRoot filesystem.
@@ -91,6 +93,10 @@ type CheckConfig struct {
 const (
 	DefaultMinFreeBytes = int64(10) << 30 // 10GiB
 	DefaultMinMemBytes  = int64(2) << 30  // 2GiB
+	// DefaultOCICheckTimeout matches overlaybd-node's default startup recovery
+	// + pool prewarm window (60s recovery timeout + 30s headroom) so a rolling
+	// restart does not strip node scheduling labels while ublkd is recovering.
+	DefaultOCICheckTimeout = 90 * time.Second
 	// minKernelMajor/minor is the host kernel floor: Linux 5.10 (LTS,
 	// the baseline Firecracker CI validates).
 	minKernelMajor, minKernelMinor = 5, 10
@@ -107,12 +113,19 @@ var stateRootSubdirs = []string{"images", "cache", "jails"}
 // failed stateroot-dirs check. The Firecracker assets are only verified
 // here — InstallAssets performs the download when the node manager runs.
 func RunChecks(config CheckConfig, probes Probes) Report {
+	return runChecks(context.Background(), config, probes)
+}
+
+func runChecks(parent context.Context, config CheckConfig, probes Probes) Report {
 	probes = withDefaults(probes)
 	if config.MinFreeBytes <= 0 {
 		config.MinFreeBytes = DefaultMinFreeBytes
 	}
 	if config.MinMemBytes <= 0 {
 		config.MinMemBytes = DefaultMinMemBytes
+	}
+	if config.OCICheckTimeout <= 0 {
+		config.OCICheckTimeout = DefaultOCICheckTimeout
 	}
 	report := Report{}
 	checkArch(&report, probes)
@@ -129,7 +142,7 @@ func RunChecks(config CheckConfig, probes Probes) Report {
 		if probe == nil {
 			probe = CheckOCI
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(parent, config.OCICheckTimeout)
 		err := probe(ctx)
 		cancel()
 		if err != nil {
@@ -390,21 +403,12 @@ func CheckOCI(ctx context.Context) error {
 			return fmt.Errorf("OCI tool %s is not executable", name)
 		}
 	}
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
-	}}
-	defer transport.CloseIdleConnections()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ublkd/v1/ping", nil)
-	if err != nil {
-		return err
-	}
-	response, err := (&http.Client{Transport: transport}).Do(request)
-	if err != nil {
+	return checkOCISocket(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
+}
+
+func checkOCISocket(ctx context.Context, socket string) error {
+	if _, err := ublkd.PingSocket(ctx, socket); err != nil {
 		return fmt.Errorf("node ublkd: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("node ublkd ping returned %s", response.Status)
 	}
 	return nil
 }
