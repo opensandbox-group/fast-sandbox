@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"fast-sandbox/internal/ublkd"
 )
 
 func newDeleteCommand() *cobra.Command {
@@ -126,23 +128,16 @@ func releaseSandbox(ctx context.Context, ublkd deviceReleaser, layout sandboxLay
 	if err != nil {
 		return errors.Join(append(failures, fmt.Errorf("list ublkd devices: %w", err))...)
 	}
-	rootfsMatches, err := releaseOwnedDevices(ctx, ublkd, devices, layout.rootfsConfig)
-	if err != nil {
-		failures = append(failures, fmt.Errorf("release rootfs device: %w", err))
-	} else if state.Rootfs != nil && state.Rootfs.addOutcomeUnknown && rootfsMatches == 0 {
-		failures = append(failures, fmt.Errorf("ublkd add of %s may still be in flight; keeping its backing files", layout.rootfsConfig))
-	} else {
-		state.Rootfs = nil
+	devices, rootfsErr := releaseSandboxDevice(ctx, ublkd, devices, layout.rootfsConfig, "rootfs", &state.Rootfs)
+	if rootfsErr != nil {
+		failures = append(failures, rootfsErr)
 	}
 	// The snapfiles device stays attached while its filesystem is mounted.
 	if unmountErr == nil && state.SharedSnapfiles == "" {
-		snapfilesMatches, releaseErr := releaseOwnedDevices(ctx, ublkd, devices, layout.snapfilesConfig)
-		if releaseErr != nil {
-			failures = append(failures, fmt.Errorf("release snapfiles device: %w", releaseErr))
-		} else if state.Snapfiles != nil && state.Snapfiles.addOutcomeUnknown && snapfilesMatches == 0 {
-			failures = append(failures, fmt.Errorf("ublkd add of %s may still be in flight; keeping its backing files", layout.snapfilesConfig))
-		} else {
-			state.Snapfiles = nil
+		if isDialFailure(rootfsErr) {
+			failures = append(failures, fmt.Errorf("release snapfiles device: %w", errors.Unwrap(rootfsErr)))
+		} else if _, snapErr := releaseSandboxDevice(ctx, ublkd, devices, layout.snapfilesConfig, "snapfiles", &state.Snapfiles); snapErr != nil {
+			failures = append(failures, snapErr)
 		}
 	}
 	// Only drop the shared lease after the VMM is stopped and private devices released.
@@ -174,34 +169,98 @@ func stopFirecracker(recorded *processRecord, apiSocket string) error {
 	return terminateProcess(*target, firecrackerStopGrace)
 }
 
+func isDialFailure(err error) bool {
+	return err != nil && ublkd.IsDialError(err)
+}
+
+func releaseSandboxDevice(ctx context.Context, client deviceReleaser, devices []ublkdDevice, config, role string, record **deviceRecord) ([]ublkdDevice, error) {
+	fresh, matches, err := releaseOwnedWithFreshList(ctx, client, devices, config)
+	if err != nil {
+		return fresh, fmt.Errorf("release %s device: %w", role, err)
+	}
+	if *record != nil && (*record).addOutcomeUnknown && matches == 0 {
+		return fresh, fmt.Errorf("ublkd add of %s may still be in flight; keeping its backing files", config)
+	}
+	*record = nil
+	return fresh, nil
+}
+
 // releaseOwnedDevicesByConfig lists the daemon's current devices and releases
 // only those whose config ownership identity matches. It returns the match
 // count so a caller with an unknown Add outcome does not mistake an empty List
 // for proof that an in-flight Add has finished. It never trusts a possibly
 // recycled dev_id.
-func releaseOwnedDevicesByConfig(ctx context.Context, ublkd deviceReleaser, config string) (int, error) {
-	devices, err := ublkd.List(ctx)
+func releaseOwnedDevicesByConfig(ctx context.Context, client deviceReleaser, config string) (int, error) {
+	devices, err := client.List(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("list ublkd devices for config %s: %w", config, err)
 	}
-	return releaseOwnedDevices(ctx, ublkd, devices, config)
+	_, matches, err := releaseOwnedWithFreshList(ctx, client, devices, config)
+	return matches, err
+}
+
+// A dial error during Release means ublkd may have restarted and reassigned
+// dev_ids; discard the snapshot of /v1/list and re-match by config path.
+func releaseOwnedWithFreshList(ctx context.Context, client deviceReleaser, devices []ublkdDevice, config string) ([]ublkdDevice, int, error) {
+	totalMatches, err := releaseOwnedDevices(ctx, client, devices, config)
+	if err == nil || !ublkd.IsDialError(err) {
+		return devices, totalMatches, err
+	}
+	budget := dialBudgetFor(client)
+	if budget <= 0 {
+		return nil, totalMatches, err
+	}
+	deadline := time.Now().Add(budget)
+	retryErr := ublkd.RetryDial(ctx, budget, func() error {
+		fresh, listErr := listDevicesWithBudget(ctx, client, time.Until(deadline))
+		if listErr != nil {
+			return fmt.Errorf("list ublkd devices for config %s: %w", config, listErr)
+		}
+		devices = fresh
+		matches, relErr := releaseOwnedDevices(ctx, client, devices, config)
+		totalMatches += matches
+		return relErr
+	})
+	if retryErr != nil {
+		return nil, totalMatches, retryErr
+	}
+	return devices, totalMatches, nil
+}
+
+func dialBudgetFor(client deviceReleaser) time.Duration {
+	if c, ok := client.(*ublkdClient); ok {
+		return c.dialRetryBudget
+	}
+	return ublkd.DefaultDialRetryBudget
+}
+
+func listDevicesWithBudget(ctx context.Context, client deviceReleaser, budget time.Duration) ([]ublkdDevice, error) {
+	if c, ok := client.(*ublkdClient); ok {
+		return c.listWithBudget(ctx, budget)
+	}
+	return client.List(ctx)
 }
 
 // releaseOwnedDevices detaches every device ublkd lists under config and
 // returns the match count. Release (not Del) parks a pooled device back in the
 // idle pool. Devices match by config path, since a recorded dev_id may already
 // belong to another sandbox.
-func releaseOwnedDevices(ctx context.Context, ublkd deviceReleaser, devices []ublkdDevice, config string) (int, error) {
+func releaseOwnedDevices(ctx context.Context, client deviceReleaser, devices []ublkdDevice, config string) (int, error) {
 	matches := 0
 	var failures []error
 	for _, device := range devices {
 		if device.Config != config {
 			continue
 		}
-		matches++
-		if err := ublkd.Release(ctx, device.DevID); err != nil {
+		if err := client.Release(ctx, device.DevID); err != nil {
+			if ublkd.IsDialError(err) {
+				return matches, err
+			}
+			matches++
 			failures = append(failures, err)
+			continue
 		}
+		matches++
 	}
 	return matches, errors.Join(failures...)
 }

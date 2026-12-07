@@ -171,8 +171,12 @@ func (c *ublkdClient) Release(ctx context.Context, devID int) error {
 
 // List enumerates the devices currently served by the daemon.
 func (c *ublkdClient) List(ctx context.Context) ([]ublkdDevice, error) {
+	return c.listWithBudget(ctx, c.dialRetryBudget)
+}
+
+func (c *ublkdClient) listWithBudget(ctx context.Context, budget time.Duration) ([]ublkdDevice, error) {
 	var devices []ublkdDevice
-	err := ublkd.RetryDial(ctx, c.dialRetryBudget, func() error {
+	err := ublkd.RetryDial(ctx, budget, func() error {
 		var callErr error
 		devices, callErr = ublkd.List(ctx, c.httpClient)
 		return callErr

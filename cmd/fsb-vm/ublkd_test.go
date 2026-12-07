@@ -181,8 +181,8 @@ func TestDelNeverRetriesDialError(t *testing.T) {
 }
 
 // Regression test: if ublkd restarts between List and Release and reassigns the
-// old dev_id to another sandbox, Release must return the dial error rather than
-// retrying the stale dev_id so the next cleanup pass revalidates ownership.
+// old dev_id to another sandbox, cleanup must re-list and match by config path
+// rather than resending the stale dev_id.
 func TestReleaseOwnedDevicesByConfigRevalidatesAfterDialError(t *testing.T) {
 	const (
 		sbAConfig = "/state/sb-a/rootfs.config.v1.json"
@@ -194,11 +194,15 @@ func TestReleaseOwnedDevicesByConfigRevalidatesAfterDialError(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/list":
 			listCalls++
-			if listCalls == 1 {
+			switch listCalls {
+			case 1:
 				return fenceReply(200, `{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"`+sbAConfig+`"}]}`), nil
+			case 2:
+				return nil, &net.OpError{Op: "dial", Err: errors.New("no such file or directory")}
+			default:
+				// Replacement daemon reassigned dev_id 7 to sb-b and recovered sb-a as dev_id 11.
+				return fenceReply(200, `{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"`+sbBConfig+`"},{"dev_id":11,"dev":"/dev/ublkb11","config":"`+sbAConfig+`"}]}`), nil
 			}
-			// Replacement daemon reassigned dev_id 7 to sb-b and recovered sb-a as dev_id 11.
-			return fenceReply(200, `{"ok":true,"devices":[{"dev_id":7,"dev":"/dev/ublkb7","config":"`+sbBConfig+`"},{"dev_id":11,"dev":"/dev/ublkb11","config":"`+sbAConfig+`"}]}`), nil
 		case "/v1/release":
 			var body map[string]int
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
@@ -214,13 +218,43 @@ func TestReleaseOwnedDevicesByConfigRevalidatesAfterDialError(t *testing.T) {
 	})
 	client.dialRetryBudget = time.Second
 
-	_, err := releaseOwnedDevicesByConfig(context.Background(), client, sbAConfig)
-	require.Error(t, err)
-	require.True(t, ublkd.IsDialError(err))
-	require.Empty(t, releasedIDs, "stale dev_id 7 must never be retried after dial error")
-
 	matches, err := releaseOwnedDevicesByConfig(context.Background(), client, sbAConfig)
 	require.NoError(t, err)
 	require.Equal(t, 1, matches)
+	require.GreaterOrEqual(t, listCalls, 3)
 	require.Equal(t, []int{11}, releasedIDs, "fresh ownership lookup must release only sb-a's current dev_id")
+}
+
+func TestReleaseSandboxRevalidatesBothDevicesAcrossRestart(t *testing.T) {
+	layout, state := newReleaseFixture(t)
+	listCalls := 0
+	var releasedIDs []int
+	client := acquireClient(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/list":
+			listCalls++
+			if listCalls == 1 {
+				return fenceReply(200, `{"ok":true,"devices":[{"dev_id":4,"dev":"/dev/ublkb4","config":"`+layout.rootfsConfig+`"},{"dev_id":5,"dev":"/dev/ublkb5","config":"`+layout.snapfilesConfig+`"}]}`), nil
+			}
+			// Replacement daemon reassigned both 4 and 5 to another sandbox and recovered ours as 14 and 15.
+			return fenceReply(200, `{"ok":true,"devices":[{"dev_id":4,"dev":"/dev/ublkb4","config":"/other/rootfs.json"},{"dev_id":5,"dev":"/dev/ublkb5","config":"/other/snap.json"},{"dev_id":14,"dev":"/dev/ublkb14","config":"`+layout.rootfsConfig+`"},{"dev_id":15,"dev":"/dev/ublkb15","config":"`+layout.snapfilesConfig+`"}]}`), nil
+		case "/v1/release":
+			var body map[string]int
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			if listCalls == 1 {
+				return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+			}
+			releasedIDs = append(releasedIDs, body["dev_id"])
+			return fenceReply(200, `{"ok":true,"refcount":0}`), nil
+		default:
+			t.Fatalf("unexpected ublkd path %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	client.dialRetryBudget = time.Second
+
+	require.NoError(t, releaseSandbox(context.Background(), client, layout, state))
+	require.Equal(t, []int{14, 15}, releasedIDs, "both rootfs and snapfiles must use refreshed post-restart dev_ids")
+	require.Nil(t, state.Rootfs)
+	require.Nil(t, state.Snapfiles)
 }
