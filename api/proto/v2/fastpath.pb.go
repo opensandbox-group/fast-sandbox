@@ -3062,19 +3062,21 @@ func (x *SandboxResourceProfileInfo) GetOvercommitRatio() *ComputeResourceProfil
 }
 
 type PoolInfo struct {
-	state                  protoimpl.MessageState      `protogen:"open.v1"`
-	Namespace              string                      `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	Name                   string                      `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Runtime                string                      `protobuf:"bytes,3,opt,name=runtime,proto3" json:"runtime,omitempty"`
-	SandboxCpu             string                      `protobuf:"bytes,4,opt,name=sandbox_cpu,json=sandboxCpu,proto3" json:"sandbox_cpu,omitempty"`
-	SandboxMemory          string                      `protobuf:"bytes,5,opt,name=sandbox_memory,json=sandboxMemory,proto3" json:"sandbox_memory,omitempty"`
-	SandboxPids            int64                       `protobuf:"varint,6,opt,name=sandbox_pids,json=sandboxPids,proto3" json:"sandbox_pids,omitempty"`
-	MaxSandboxesPerPod     int32                       `protobuf:"varint,7,opt,name=max_sandboxes_per_pod,json=maxSandboxesPerPod,proto3" json:"max_sandboxes_per_pod,omitempty"`
-	TotalFastlets          int32                       `protobuf:"varint,8,opt,name=total_fastlets,json=totalFastlets,proto3" json:"total_fastlets,omitempty"`
-	ReadyFastlets          int32                       `protobuf:"varint,9,opt,name=ready_fastlets,json=readyFastlets,proto3" json:"ready_fastlets,omitempty"`
-	IdleFastlets           int32                       `protobuf:"varint,10,opt,name=idle_fastlets,json=idleFastlets,proto3" json:"idle_fastlets,omitempty"`
-	RuntimeRevision        string                      `protobuf:"bytes,11,opt,name=runtime_revision,json=runtimeRevision,proto3" json:"runtime_revision,omitempty"`
-	InfraRevision          string                      `protobuf:"bytes,12,opt,name=infra_revision,json=infraRevision,proto3" json:"infra_revision,omitempty"`
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Namespace          string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Name               string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Runtime            string                 `protobuf:"bytes,3,opt,name=runtime,proto3" json:"runtime,omitempty"`
+	SandboxCpu         string                 `protobuf:"bytes,4,opt,name=sandbox_cpu,json=sandboxCpu,proto3" json:"sandbox_cpu,omitempty"`
+	SandboxMemory      string                 `protobuf:"bytes,5,opt,name=sandbox_memory,json=sandboxMemory,proto3" json:"sandbox_memory,omitempty"`
+	SandboxPids        int64                  `protobuf:"varint,6,opt,name=sandbox_pids,json=sandboxPids,proto3" json:"sandbox_pids,omitempty"`
+	MaxSandboxesPerPod int32                  `protobuf:"varint,7,opt,name=max_sandboxes_per_pod,json=maxSandboxesPerPod,proto3" json:"max_sandboxes_per_pod,omitempty"`
+	TotalFastlets      int32                  `protobuf:"varint,8,opt,name=total_fastlets,json=totalFastlets,proto3" json:"total_fastlets,omitempty"`
+	ReadyFastlets      int32                  `protobuf:"varint,9,opt,name=ready_fastlets,json=readyFastlets,proto3" json:"ready_fastlets,omitempty"`
+	IdleFastlets       int32                  `protobuf:"varint,10,opt,name=idle_fastlets,json=idleFastlets,proto3" json:"idle_fastlets,omitempty"`
+	RuntimeRevision    string                 `protobuf:"bytes,11,opt,name=runtime_revision,json=runtimeRevision,proto3" json:"runtime_revision,omitempty"`
+	InfraRevision      string                 `protobuf:"bytes,12,opt,name=infra_revision,json=infraRevision,proto3" json:"infra_revision,omitempty"`
+	// For ResourceAware pools, this advances when the old revision stops
+	// admitting new work and the desired revision can serve on its own.
 	FastletRevision        string                      `protobuf:"bytes,13,opt,name=fastlet_revision,json=fastletRevision,proto3" json:"fastlet_revision,omitempty"`
 	PreparedFastlets       int32                       `protobuf:"varint,14,opt,name=prepared_fastlets,json=preparedFastlets,proto3" json:"prepared_fastlets,omitempty"`
 	Components             []*ComponentCapability      `protobuf:"bytes,15,rep,name=components,proto3" json:"components,omitempty"`

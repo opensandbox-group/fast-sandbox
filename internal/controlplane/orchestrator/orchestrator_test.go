@@ -142,7 +142,9 @@ func TestCandidatesPassesImmutablePoolResourceDemandToPlacement(t *testing.T) {
 	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
 		resource.MustParse("1"), resource.MustParse("768Mi"), resource.MustParse("4"), resource.MustParse("2"), 256,
 	)
-	require.NoError(t, orchestrator.Client.Update(context.Background(), &pool))
+	pool.UID = "pool-uid"
+	pool.Status.FastletRevision = "old-revision"
+	require.NoError(t, orchestrator.Client.Update(t.Context(), &pool))
 	registry.candidates = []placement.FastletInfo{{ID: "fastlet-a"}}
 
 	_, parameters, err := orchestrator.Candidates(context.Background(), sandbox, "request-a")
@@ -151,6 +153,12 @@ func TestCandidatesPassesImmutablePoolResourceDemandToPlacement(t *testing.T) {
 	require.Equal(t, int64(250), registry.lastRequest.Demand.CPU.MilliValue())
 	expectedMemory := resource.MustParse("384Mi")
 	require.Equal(t, expectedMemory.Value(), registry.lastRequest.Demand.Memory.Value())
+	require.Equal(t, string(pool.UID), registry.lastRequest.PoolUID)
+	require.Equal(t, pool.Spec.Runtime, registry.lastRequest.RuntimeName)
+	require.Equal(t, pool.Spec.SandboxResources.Hash(), registry.lastRequest.ResourceProfileHash)
+	require.Empty(t, registry.lastRequest.FastletRevision)
+	require.Empty(t, registry.lastRequest.RuntimeProfileHash)
+	require.Empty(t, registry.lastRequest.InfraRevision)
 }
 
 func TestResourceAwarePlacementCanBeDisabledWithoutChangingPoolProfile(t *testing.T) {
@@ -160,7 +168,9 @@ func TestResourceAwarePlacementCanBeDisabledWithoutChangingPoolProfile(t *testin
 	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
 		resource.MustParse("1"), resource.MustParse("768Mi"), resource.MustParse("4"), resource.MustParse("2"), 256,
 	)
-	require.NoError(t, orchestrator.Client.Update(context.Background(), &pool))
+	pool.UID = "pool-uid"
+	pool.Status.FastletRevision = "serving-revision"
+	require.NoError(t, orchestrator.Client.Update(t.Context(), &pool))
 	registry.candidates = []placement.FastletInfo{{ID: "fastlet-a"}}
 	orchestrator.DisableResourceAwarePlacement = true
 
@@ -168,6 +178,8 @@ func TestResourceAwarePlacementCanBeDisabledWithoutChangingPoolProfile(t *testin
 	require.NoError(t, err)
 	require.Equal(t, apiv1alpha2.SandboxResourceModeResourceAware, parameters.ResourceMode)
 	require.Equal(t, apiv1alpha2.SandboxResourceModeLegacySlot, registry.lastRequest.ResourceMode)
+	require.Empty(t, registry.lastRequest.PoolUID)
+	require.Equal(t, pool.Status.FastletRevision, registry.lastRequest.FastletRevision)
 }
 
 func TestResolveSandboxResourcesRejectsLegacyOverrides(t *testing.T) {

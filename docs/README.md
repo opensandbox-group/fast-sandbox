@@ -59,14 +59,15 @@ Fast Sandbox documentation is organized by reader intent:
 - [Configuration](reference/configuration.md)
 - [Runtime support](reference/runtime-support.md)
 
-## Design proposals and decisions
+## Design and decisions
 
-These documents record proposed or accepted architecture decisions. A proposed
-design does not replace the current concept or reference contract until its
-implementation is complete.
+These documents explain architectural decisions and the rules they give to an
+implementation. Pages for planned changes identify their implementation status.
 
 - [Resource-aware overcommit placement](design/resource-aware-overcommit-placement.md)
   — implemented from [Issue #115](https://github.com/opensandbox-group/fast-sandbox/issues/115)
+- [SandboxPool scaling and rolling upgrades](design/sandboxpool-scaling-and-rolling-upgrades.md)
+  — ResourceAware scaling, mixed admission, and rollout rules
 
 ## Documentation policy
 
