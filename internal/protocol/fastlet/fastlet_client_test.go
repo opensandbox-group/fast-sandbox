@@ -360,3 +360,45 @@ func TestFastletClientInspectNotFoundDoesNotMarkSpanError(t *testing.T) {
 	require.Len(t, delSpans, 1)
 	require.Equal(t, codes.Error, delSpans[0].Status().Code)
 }
+
+func TestFastletClientCreateSnapshotUsesCreateTimeout(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(120 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/fastlet/snapshots/create":
+			_ = json.NewEncoder(w).Encode(CreateSnapshotResponse{
+				Disposition: CreateDispositionCreated,
+				Snapshot:    &SnapshotStatus{SnapshotID: "snap-1", Phase: SnapshotPhasePublishing, LocalConsumable: true},
+			})
+		case "/api/v2/fastlet/snapshots/inspect":
+			_ = json.NewEncoder(w).Encode(InspectSnapshotResponse{
+				Snapshot: &SnapshotStatus{SnapshotID: "snap-1", Phase: SnapshotPhasePublishing},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	client, endpoint := testFastletClient(t, handler)
+	client.SetTimeout(40 * time.Millisecond)
+	client.SetCreateTimeout(2 * time.Second)
+
+	resp, err := client.CreateSnapshot(context.Background(), endpoint, &CreateSnapshotRequest{})
+	require.NoError(t, err, "CreateSnapshot must use createTimeout instead of the short control timeout")
+	require.Equal(t, SnapshotPhasePublishing, resp.Snapshot.Phase)
+	require.True(t, resp.Snapshot.LocalConsumable)
+
+	// Control observation calls still obey the shorter default timeout.
+	_, err = client.InspectSnapshot(context.Background(), endpoint, &InspectSnapshotRequest{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// Caller ctx deadline still takes precedence over createTimeout.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = client.CreateSnapshot(shortCtx, endpoint, &CreateSnapshotRequest{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

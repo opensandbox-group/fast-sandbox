@@ -433,3 +433,481 @@ func TestPushForCacheRecordsOCIArtifactPushSpans(t *testing.T) {
 	}
 	require.True(t, foundRepush)
 }
+
+func localRootfsOnlyFixture(t *testing.T) (string, []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "manifest"), 0750))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "blobs/sha256"), 0750))
+	state := []byte("{\"opaque\":true}\n")
+	statePath := filepath.Join(dir, "policy.json")
+	require.NoError(t, os.WriteFile(statePath, state, 0600))
+	vm := []byte(`{
+		"schemaVersion":1,"runtime":"firecracker",
+		"machine":{"vcpuCount":1,"memoryMiB":256,"rootfsSizeMiB":1024,"rootfsDrivePath":"rootfs.img"},
+		"kernel":{"version":"6.1.177","cmdline":"root=/dev/vda rw"},
+		"compatibility":{"cpuArch":"x86_64","firecrackerVersion":"1.17.0"},
+		"platform":{"snapshotMode":"rootfsOnly","stateFiles":{"policy.json":{"sha256":"` + digest.FromBytes(state).Encoded() + `","sizeBytes":16}}}
+	}`)
+	encoded, err := EncodeRootfsConfig([]byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`), vm, map[string]string{"policy.json": statePath})
+	require.NoError(t, err)
+	config := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, encoded)
+	layer := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, []byte("rootfs-layer"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "blobs/sha256", config.Digest.Encoded()), encoded, 0640))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "blobs/sha256", layer.Digest.Encoded()), []byte("rootfs-layer"), 0640))
+	manifest, err := json.Marshal(oci.Manifest{
+		Versioned:   specs.Versioned{SchemaVersion: 2},
+		MediaType:   oci.MediaTypeImageManifest,
+		Config:      config,
+		Layers:      []oci.Descriptor{layer},
+		Annotations: map[string]string{AnnotationRootfsMetadata: RootfsMetadataVersion},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest/root.json"), manifest, 0640))
+	index, err := json.Marshal(map[string]any{"images": []localImage{{Name: "snapshot:x_rootfs", File: "root.json", Digest: digest.FromBytes(manifest).String()}}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest/index.json"), index, 0640))
+	return dir, vm
+}
+
+func TestPrepareAndPushPreparedMatchesPushForCacheByteForByte(t *testing.T) {
+	ctx := t.Context()
+	var requests atomic.Int32
+	handler := registrytest.New()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+
+	t.Run("full-pair", func(t *testing.T) {
+		dir := localPairFixture(t)
+		meta := []byte(`{"platform":{"checkpoint":{"sandboxUID":"sb-1","namespace":"tenant-a"}}}`)
+		dest := host + "/ns/pair:cp-1"
+
+		requests.Store(0)
+		prepared, err := PreparePublish(ctx, dir, dest, meta, nil, "")
+		require.NoError(t, err)
+		require.Zero(t, requests.Load(), "same-repo PreparePublish must not hit the registry")
+		require.True(t, prepared.LocalConsumable)
+		require.NotEmpty(t, prepared.ArtifactDigest)
+		require.True(t, strings.HasSuffix(prepared.Published.Reference, "@sha256:"+prepared.ArtifactDigest))
+
+		require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+
+		// Verify remote manifests match prepared bytes identically.
+		repo, _, err := Repository(prepared.Published.Reference, nil)
+		require.NoError(t, err)
+		for refStr, wantBytes := range prepared.Published.Manifests {
+			_, dgst, ok := strings.Cut(refStr, "@")
+			require.True(t, ok)
+			desc, err := repo.Resolve(ctx, dgst)
+			require.NoError(t, err)
+			gotBytes, err := fetchSmall(ctx, repo, desc)
+			require.NoError(t, err)
+			require.Equal(t, []byte(wantBytes), gotBytes, "pushed manifest must be byte-identical to prepared manifest")
+		}
+
+		// Compare against PushForCache on the exact same inputs.
+		fromPushForCache, err := PushForCache(ctx, dir, dest, meta, nil)
+		require.NoError(t, err)
+		require.Equal(t, fromPushForCache.Reference, prepared.Published.Reference)
+		require.Equal(t, fromPushForCache.Metadata, prepared.Published.Metadata)
+		require.Equal(t, fromPushForCache.Manifests, prepared.Published.Manifests)
+	})
+
+	t.Run("rootfs-only", func(t *testing.T) {
+		dir, vm := localRootfsOnlyFixture(t)
+		dest := host + "/ns/rootfs:snap-1"
+
+		requests.Store(0)
+		prepared, err := PreparePublish(ctx, dir, dest, vm, nil, "")
+		require.NoError(t, err)
+		require.Zero(t, requests.Load(), "same-repo RootfsOnly PreparePublish must not hit the registry")
+		require.True(t, prepared.LocalConsumable)
+		require.True(t, strings.HasSuffix(prepared.Published.Reference, "@sha256:"+prepared.ArtifactDigest))
+		require.Len(t, prepared.Published.Manifests, 1)
+
+		require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+
+		fromPushForCache, err := PushForCache(ctx, dir, dest, vm, nil)
+		require.NoError(t, err)
+		require.Equal(t, fromPushForCache.Reference, prepared.Published.Reference)
+		require.Equal(t, fromPushForCache.Metadata, prepared.Published.Metadata)
+		require.Equal(t, fromPushForCache.Manifests, prepared.Published.Manifests)
+	})
+}
+
+func TestPreparePublishCrossRepoAndCrossRegistryLocalConsumable(t *testing.T) {
+	ctx := t.Context()
+	layerData := []byte("snapshot data")
+	layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+
+	setupCrossRepoFixture := func(t *testing.T, sourceRepo string) string {
+		t.Helper()
+		dir := localPairFixture(t)
+		require.NoError(t, os.Remove(filepath.Join(dir, "blobs/sha256", layerDesc.Digest.Encoded())))
+		raw, err := json.Marshal(map[string]string{layerDesc.Digest.String(): sourceRepo})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, RemoteSourcesName), raw, 0600))
+		return dir
+	}
+
+	t.Run("same-registry-cross-repo-mount-succeeds", func(t *testing.T) {
+		srcHandler, dstHandler := registrytest.New(), registrytest.New()
+		var mountCalls atomic.Int32
+		var server *httptest.Server
+		server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/uploads/") &&
+				r.URL.Query().Get("mount") == layerDesc.Digest.String() && r.URL.Query().Get("from") == "src/base" {
+				mountCalls.Add(1)
+				dstRepo, _, repoErr := Repository(strings.TrimPrefix(server.URL, "https://")+"/dst/snap:mount", nil)
+				if repoErr != nil {
+					http.Error(w, repoErr.Error(), http.StatusInternalServerError)
+					return
+				}
+				if pushErr := dstRepo.Blobs().Push(r.Context(), layerDesc, bytes.NewReader(layerData)); pushErr != nil {
+					http.Error(w, pushErr.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Docker-Content-Digest", layerDesc.Digest.String())
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/v2/src/base/") {
+				srcHandler.ServeHTTP(w, r)
+				return
+			}
+			dstHandler.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+
+		host := strings.TrimPrefix(server.URL, "https://")
+		srcRepo, _, err := Repository(host+"/src/base:v1", nil)
+		require.NoError(t, err)
+		require.NoError(t, srcRepo.Blobs().Push(ctx, layerDesc, bytes.NewReader(layerData)))
+
+		dir := setupCrossRepoFixture(t, host+"/src/base")
+		prepared, err := PreparePublish(ctx, dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
+		require.NoError(t, err)
+		require.EqualValues(t, 1, mountCalls.Load(), "PreparePublish must execute metadata-only cross-repo Mount when destination lacks the blob")
+		require.True(t, prepared.LocalConsumable, "successful metadata-only mount makes cross-repo artifact locally consumable")
+		require.Empty(t, prepared.Published.RequiredLocalBlobs)
+
+		dstRepo, _, err := Repository(prepared.Published.Reference, nil)
+		require.NoError(t, err)
+		exists, err := dstRepo.Blobs().Exists(ctx, layerDesc)
+		require.NoError(t, err)
+		require.True(t, exists, "parent layer must already be mounted in destination repository")
+
+		require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+	})
+
+	t.Run("same-registry-cross-repo-mount-202-refuses-stream", func(t *testing.T) {
+		srcHandler, dstHandler := registrytest.New(), registrytest.New()
+		var sourceReads, mountCalls atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Get("mount") != "" && r.URL.Query().Get("from") != "" {
+				mountCalls.Add(1)
+				// Simulate a registry that declines cross-repo mount with 202 Accepted
+				// (opening a normal upload session) to exercise refuseMountStream.
+				reqCopy := r.Clone(r.Context())
+				reqCopy.URL.RawQuery = ""
+				dstHandler.ServeHTTP(w, reqCopy)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/v2/src/base/") {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
+					sourceReads.Add(1)
+				}
+				srcHandler.ServeHTTP(w, r)
+				return
+			}
+			dstHandler.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+
+		host := strings.TrimPrefix(server.URL, "https://")
+		srcRepo, _, err := Repository(host+"/src/base:v1", nil)
+		require.NoError(t, err)
+		require.NoError(t, srcRepo.Blobs().Push(ctx, layerDesc, bytes.NewReader(layerData)))
+
+		dir := setupCrossRepoFixture(t, host+"/src/base")
+		prepared, err := PreparePublish(ctx, dir, host+"/dst/snap:s202", []byte(`{}`), nil, "")
+		require.NoError(t, err)
+		require.EqualValues(t, 1, mountCalls.Load())
+		require.False(t, prepared.LocalConsumable, "202 mount fallback without local blob cache must degrade LocalConsumable=false")
+		require.Zero(t, sourceReads.Load(), "refuseMountStream must prevent PreparePublish from streaming the source blob")
+
+		require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+		require.Positive(t, sourceReads.Load(), "PushPrepared streams the parent blob after 202 mount fallback")
+	})
+
+	t.Run("same-registry-cross-repo-mount-rejected-degrades", func(t *testing.T) {
+		srcHandler, dstHandler := registrytest.New(), registrytest.New()
+		var sourceReads atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("from") != "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/v2/src/base/") {
+				if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
+					sourceReads.Add(1)
+				}
+				srcHandler.ServeHTTP(w, r)
+				return
+			}
+			dstHandler.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+
+		host := strings.TrimPrefix(server.URL, "https://")
+		srcRepo, _, err := Repository(host+"/src/base:v1", nil)
+		require.NoError(t, err)
+		require.NoError(t, srcRepo.Blobs().Push(ctx, layerDesc, bytes.NewReader(layerData)))
+
+		dir := setupCrossRepoFixture(t, host+"/src/base")
+		prepared, err := PreparePublish(ctx, dir, host+"/dst/snap:s2", []byte(`{}`), nil, "")
+		require.NoError(t, err)
+		require.False(t, prepared.LocalConsumable, "mount rejection without local blob cache must degrade LocalConsumable=false")
+		require.Zero(t, sourceReads.Load(), "PreparePublish must never stream parent blobs")
+
+		require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+		require.Positive(t, sourceReads.Load(), "PushPrepared streams the parent blob")
+	})
+
+	t.Run("cross-registry-depends-on-local-blob-cache", func(t *testing.T) {
+		srcServer := httptest.NewServer(registrytest.New())
+		defer srcServer.Close()
+		dstServer := httptest.NewServer(registrytest.New())
+		defer dstServer.Close()
+
+		srcHost := strings.TrimPrefix(srcServer.URL, "http://")
+		dstHost := strings.TrimPrefix(dstServer.URL, "http://")
+		srcRepo, _, err := Repository(srcHost+"/src/base:v1", nil, WithPlainHTTP(true))
+		require.NoError(t, err)
+		require.NoError(t, srcRepo.Blobs().Push(ctx, layerDesc, bytes.NewReader(layerData)))
+
+		dir := setupCrossRepoFixture(t, srcHost+"/src/base")
+		preparedNoCache, err := PreparePublish(ctx, dir, dstHost+"/dst/snap:s3", []byte(`{}`), nil, "", WithPlainHTTP(true))
+		require.NoError(t, err)
+		require.False(t, preparedNoCache.LocalConsumable, "cross-registry without local parent blob must set LocalConsumable=false")
+
+		localCache := t.TempDir()
+		blobFile := filepath.Join(localCache, "sha256", layerDesc.Digest.Encoded())
+		require.NoError(t, os.MkdirAll(filepath.Dir(blobFile), 0700))
+		require.NoError(t, os.WriteFile(blobFile, layerData, 0600))
+		preparedWithCache, err := PreparePublish(ctx, dir, dstHost+"/dst/snap:s3", []byte(`{}`), nil, localCache, WithPlainHTTP(true))
+		require.NoError(t, err)
+		require.True(t, preparedWithCache.LocalConsumable, "cross-registry with verified local parent blob is locally consumable")
+		require.Equal(t, []string{layerDesc.Digest.String()}, preparedWithCache.Published.RequiredLocalBlobs,
+			"inherited blobs served only from local cache must be tracked for fail-closed pinning")
+	})
+
+	t.Run("conflicting-duplicate-descriptor-size-rejected", func(t *testing.T) {
+		dir := localPairFixture(t)
+		snapPath := filepath.Join(dir, "manifest/snapfiles.json")
+		raw, err := os.ReadFile(snapPath)
+		require.NoError(t, err)
+		var snap oci.Manifest
+		require.NoError(t, json.Unmarshal(raw, &snap))
+		snap.Layers[0].Size++
+		updated, err := json.Marshal(snap)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(snapPath, updated, 0640))
+
+		indexPath := filepath.Join(dir, "manifest/index.json")
+		indexRaw, err := os.ReadFile(indexPath)
+		require.NoError(t, err)
+		var index struct {
+			Images []localImage `json:"images"`
+		}
+		require.NoError(t, json.Unmarshal(indexRaw, &index))
+		for i := range index.Images {
+			if strings.HasSuffix(index.Images[i].Name, "_snapfiles") {
+				index.Images[i].Digest = digest.FromBytes(updated).String()
+			}
+		}
+		updatedIndex, err := json.Marshal(index)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(indexPath, updatedIndex, 0640))
+
+		_, err = PreparePublish(ctx, dir, "registry.example/ns/pair:bad-size", []byte(`{}`), nil, "")
+		require.ErrorContains(t, err, "conflicting blob size")
+	})
+
+	t.Run("inherited-config-not-added-to-required-local-blobs", func(t *testing.T) {
+		server := httptest.NewTLSServer(registrytest.New())
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+
+		host := strings.TrimPrefix(server.URL, "https://")
+		cfgBytes := []byte(`{"architecture":"amd64","os":"linux"}`)
+		cfgDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, cfgBytes)
+
+		dir := localPairFixture(t)
+		require.NoError(t, os.Remove(filepath.Join(dir, "blobs/sha256", cfgDesc.Digest.Encoded())))
+		rawSources, err := json.Marshal(map[string]string{cfgDesc.Digest.String(): host + "/ns/src"})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, RemoteSourcesName), rawSources, 0600))
+
+		localCache := t.TempDir()
+		cachedCfg := filepath.Join(localCache, "sha256", cfgDesc.Digest.Encoded())
+		require.NoError(t, os.MkdirAll(filepath.Dir(cachedCfg), 0700))
+		require.NoError(t, os.WriteFile(cachedCfg, cfgBytes, 0600))
+
+		prepared, err := PreparePublish(ctx, dir, host+"/ns/dst:cfg", []byte(`{}`), nil, localCache)
+		require.NoError(t, err)
+		require.False(t, prepared.LocalConsumable, "missing config cannot rely on localBlobCacheDir")
+		require.Empty(t, prepared.Published.RequiredLocalBlobs)
+	})
+}
+
+func TestPushForCacheSkipsPrepareMountProbes(t *testing.T) {
+	ctx := t.Context()
+	srcHandler, dstHandler := registrytest.New(), registrytest.New()
+	var mountPosts atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Get("from") != "" {
+			mountPosts.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v2/src/base/") {
+			srcHandler.ServeHTTP(w, r)
+			return
+		}
+		dstHandler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	layerData := []byte("snapshot data")
+	layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+	srcRepo, _, err := Repository(host+"/src/base:v1", nil)
+	require.NoError(t, err)
+	require.NoError(t, srcRepo.Blobs().Push(ctx, layerDesc, bytes.NewReader(layerData)))
+
+	dir := localPairFixture(t)
+	require.NoError(t, os.Remove(filepath.Join(dir, "blobs/sha256", layerDesc.Digest.Encoded())))
+	rawSources, err := json.Marshal(map[string]string{layerDesc.Digest.String(): host + "/src/base"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, RemoteSourcesName), rawSources, 0600))
+
+	_, err = PushForCache(ctx, dir, host+"/dst/snap:legacy", []byte(`{}`), nil)
+	require.NoError(t, err)
+	// The pair has 2 manifests referencing the same inherited layer; after the
+	// first image uploads it, the second hits Exists==true. Without prepare-stage
+	// probing, only 1 cross-repo mount attempt occurs.
+	require.EqualValues(t, 1, mountPosts.Load(), "PushForCache must not duplicate mount probes in prepare")
+}
+
+func TestPushLocalBlobRepairsMissingParentFromLocalCache(t *testing.T) {
+	ctx := t.Context()
+	server := httptest.NewTLSServer(registrytest.New())
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	layerData := []byte("snapshot data")
+	layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+
+	// Simulate Sandbox B snapshotting after Snapshot A's upload failed: layer D_A is
+	// absent from both staging and the remote registry, but present in localBlobCacheDir.
+	dir := localPairFixture(t)
+	require.NoError(t, os.Remove(filepath.Join(dir, "blobs/sha256", layerDesc.Digest.Encoded())))
+	rawSources, err := json.Marshal(map[string]string{layerDesc.Digest.String(): host + "/ns/chain"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, RemoteSourcesName), rawSources, 0600))
+
+	localCache := t.TempDir()
+	cachedPath := filepath.Join(localCache, "sha256", layerDesc.Digest.Encoded())
+	require.NoError(t, os.MkdirAll(filepath.Dir(cachedPath), 0700))
+
+	// When the same-repo parent layer is absent from both the registry and the
+	// local blob cache, PreparePublish must fail closed (LocalConsumable=false).
+	preparedAbsent, err := PreparePublish(ctx, dir, host+"/ns/chain:snap-absent", []byte(`{}`), nil, localCache)
+	require.NoError(t, err)
+	require.False(t, preparedAbsent.LocalConsumable, "missing same-repo parent absent from local cache must not be locally consumable")
+	require.Empty(t, preparedAbsent.Published.RequiredLocalBlobs)
+
+	// A corrupted local cache file must never be uploaded or marked consumable.
+	require.NoError(t, os.WriteFile(cachedPath, []byte("corrupted!!!!"), 0600))
+	preparedCorrupt, err := PreparePublish(ctx, dir, host+"/ns/chain:snap-corrupt", []byte(`{}`), nil, localCache)
+	require.NoError(t, err)
+	require.False(t, preparedCorrupt.LocalConsumable)
+	require.Empty(t, preparedCorrupt.Published.RequiredLocalBlobs)
+	require.Error(t, PushPrepared(ctx, preparedCorrupt, dir, nil))
+
+	// Restore valid bytes in localBlobCacheDir and verify chain repair push succeeds,
+	// with the cache-only parent recorded in RequiredLocalBlobs for fail-closed pinning.
+	require.NoError(t, os.WriteFile(cachedPath, layerData, 0600))
+	prepared, err := PreparePublish(ctx, dir, host+"/ns/chain:snap-b", []byte(`{}`), nil, localCache)
+	require.NoError(t, err)
+	require.True(t, prepared.LocalConsumable)
+	require.Equal(t, []string{layerDesc.Digest.String()}, prepared.Published.RequiredLocalBlobs)
+	require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+
+	repo, _, err := Repository(prepared.Published.Reference, nil)
+	require.NoError(t, err)
+	exists, err := repo.Blobs().Exists(ctx, layerDesc)
+	require.NoError(t, err)
+	require.True(t, exists, "missing parent layer must be backfilled from local blob cache")
+	resolved, err := resolveTestPair(t, ctx, prepared.Published.Reference, nil)
+	require.NoError(t, err)
+	require.JSONEq(t, string(prepared.Published.Metadata), string(resolved))
+}
+
+func TestPushPreparedRetryIdempotency(t *testing.T) {
+	ctx := t.Context()
+	handler := registrytest.New()
+	var failFirst atomic.Int32
+	failFirst.Store(1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") && failFirst.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	dir := localPairFixture(t)
+	dest := strings.TrimPrefix(server.URL, "https://") + "/ns/retry:cp-1"
+	prepared, err := PreparePublish(ctx, dir, dest, []byte(`{}`), nil, "")
+	require.NoError(t, err)
+
+	require.Error(t, PushPrepared(ctx, prepared, dir, nil), "first upload fails on transient 503")
+	require.NoError(t, PushPrepared(ctx, prepared, dir, nil), "second upload succeeds with identical prepared manifests")
+
+	repo, _, err := Repository(prepared.Published.Reference, nil)
+	require.NoError(t, err)
+	desc, err := repo.Resolve(ctx, "cp-1_snapfiles")
+	require.NoError(t, err)
+	require.Equal(t, "sha256:"+prepared.ArtifactDigest, desc.Digest.String())
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -87,6 +89,16 @@ func cacheImageManifest(path, reference string, raw []byte) error {
 		return nil
 	}
 	return cacheManifestFile(path, raw)
+}
+
+func cacheImageManifestPinned(path, reference string, raw []byte, pinPath string) error {
+	if pinPath == "" {
+		return cacheImageManifest(path, reference, raw)
+	}
+	if !isCacheableImageManifest(path, reference, raw) {
+		return fmt.Errorf("cannot pin manifest: digest mismatch for %s", reference)
+	}
+	return cacheManifestFilePinned(path, raw, pinPath)
 }
 
 func isCacheableImageManifest(path, reference string, raw []byte) bool {
@@ -170,24 +182,178 @@ func (cache manifestCachePolicy) storeImage(path, reference string, raw []byte, 
 	return nil
 }
 
-func cacheManifestFile(path string, raw []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+// lockManifestCache serializes manifest pinning, writes, and LRU eviction on
+// root without creating an extra lock file inside the cache directory tree.
+func lockManifestCache(root string) (func(), error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, err
 	}
-	if err := writeFileAtomic(path, raw, 0o600); err != nil {
+	dir, err := os.Open(root)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(dir.Fd()), syscall.LOCK_UN)
+		_ = dir.Close()
+	}, nil
+}
+
+func cacheManifestFile(path string, raw []byte) error {
+	if err := writeUnpinnedManifestFile(path, raw); err != nil {
 		return err
 	}
 	return trimManifestCache(manifestCacheRoot(), manifestCacheMaxBytes, manifestCacheMaxFiles)
 }
 
-// Eviction only removes metadata, never mounted devices or VM backing files.
-// Atomic writes and cache-miss fallback also tolerate concurrent CLI processes.
-func trimManifestCache(root string, maxBytes int64, maxFiles int) error {
-	type entry struct {
-		path string
-		info fs.FileInfo
+func writeUnpinnedManifestFile(path string, raw []byte) error {
+	unlock, err := lockManifestCache(manifestCacheRoot())
+	if err != nil {
+		return err
 	}
-	var entries []entry
+	defer unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	// Preserve an identical existing inode so an unpinned write cannot clobber
+	// an active Publishing hardlink with an Nlink == 1 replacement.
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, raw) {
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
+		return nil
+	}
+	return writeFileAtomic(path, raw, 0o600)
+}
+
+// cacheManifestFilePinned writes raw into path and pins it via hardlink at
+// pinPath under the manifest cache lock before LRU eviction runs, so Nlink >= 2
+// holds without an eviction race against concurrent trimmers.
+func cacheManifestFilePinned(path string, raw []byte, pinPath string) error {
+	if pinPath == "" {
+		return cacheManifestFile(path, raw)
+	}
+	if err := writePinnedManifestFile(path, raw, pinPath); err != nil {
+		return err
+	}
+	return trimManifestCache(manifestCacheRoot(), manifestCacheMaxBytes, manifestCacheMaxFiles)
+}
+
+func writePinnedManifestFile(path string, raw []byte, pinPath string) error {
+	unlock, err := lockManifestCache(manifestCacheRoot())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(pinPath), 0o700); err != nil {
+		return err
+	}
+	// Reuse an identical existing inode so concurrent Publishing pins share Nlink.
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, raw) {
+		if err := ensureHardlink(path, pinPath); err == nil {
+			now := time.Now()
+			_ = os.Chtimes(path, now, now)
+			return nil
+		} else if errors.Is(err, syscall.EXDEV) {
+			return err
+		}
+	}
+	return writePinnedFileAtomic(path, pinPath, raw, 0o600)
+}
+
+func writePinnedFileAtomic(path, pinPath string, payload []byte, mode os.FileMode) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".write-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if err := temp.Chmod(mode); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if _, err := temp.Write(payload); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	if err := os.Remove(pinPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Link(tempName, pinPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tempName, path); err != nil {
+		_ = os.Remove(pinPath)
+		return err
+	}
+	return nil
+}
+
+func ensureHardlink(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	dstInfo, err := os.Lstat(dst)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Link(src, dst)
+}
+
+// Eviction removes only unpinned metadata (Nlink == 1), serialized with
+// manifest pinning under the root directory lock so in-flight Publishing pins
+// cannot lose their manifest-cache pathname to a stale stat snapshot.
+func trimManifestCache(root string, maxBytes int64, maxFiles int) error {
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	unlock, err := lockManifestCache(root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return trimManifestCacheLocked(root, maxBytes, maxFiles)
+}
+
+type manifestCacheFileInfo struct {
+	path string
+	info fs.FileInfo
+}
+
+func collectManifestCacheEntries(root string) ([]manifestCacheFileInfo, []string, int64, error) {
+	var entries []manifestCacheFileInfo
 	var directories []string
 	var total int64
 	err := filepath.WalkDir(root, func(path string, item fs.DirEntry, err error) error {
@@ -214,11 +380,16 @@ func trimManifestCache(root string, maxBytes int64, maxFiles int) error {
 			return err
 		}
 		if info.Mode().IsRegular() {
-			entries = append(entries, entry{path, info})
+			entries = append(entries, manifestCacheFileInfo{path: path, info: info})
 			total += info.Size()
 		}
 		return nil
 	})
+	return entries, directories, total, err
+}
+
+func trimManifestCacheLocked(root string, maxBytes int64, maxFiles int) error {
+	entries, directories, total, err := collectManifestCacheEntries(root)
 	if err != nil {
 		return err
 	}
@@ -227,6 +398,18 @@ func trimManifestCache(root string, maxBytes int64, maxFiles int) error {
 	for _, item := range entries {
 		if total <= maxBytes && count <= maxFiles {
 			break
+		}
+		info, err := os.Lstat(item.path)
+		if os.IsNotExist(err) {
+			total -= item.info.Size()
+			count--
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+			continue
 		}
 		if err := os.Remove(item.path); err != nil && !os.IsNotExist(err) {
 			return err

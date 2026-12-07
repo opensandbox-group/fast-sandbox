@@ -52,8 +52,6 @@ func TestEnsureBuildTapRejectsGatewayMACFailure(t *testing.T) {
 	}
 }
 
-// TestWaitForAnyMarkerReturnsTheMatchedMarker: the boot gate distinguishes
-// guest readiness from the init's startup-failure exit path.
 func TestWaitForAnyMarkerReturnsTheMatchedMarker(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -103,8 +101,6 @@ func TestWaitForAnyMarkerReturnsTheMatchedMarker(t *testing.T) {
 	}
 }
 
-// TestWaitForAnyMarkerReadsAppendedBytes: the console log grows while the
-// VM boots, so a marker written after polling started must still match.
 func TestWaitForAnyMarkerReadsAppendedBytes(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "boot.console.log")
 	if err := os.WriteFile(logPath, []byte("booting\n"), 0o644); err != nil {
@@ -128,8 +124,6 @@ func TestWaitForAnyMarkerReadsAppendedBytes(t *testing.T) {
 	}
 }
 
-// TestLastMarkerLineReturnsTheLatestMatch: the startup-failure error names
-// the most recent reason the init printed, not an earlier one.
 func TestLastMarkerLineReturnsTheLatestMatch(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "boot.console.log")
 	payload := "SANDBOX_STARTUP_FAILED first\nnoise\nSANDBOX_STARTUP_FAILED no_loopback_tool\n"
@@ -141,19 +135,12 @@ func TestLastMarkerLineReturnsTheLatestMatch(t *testing.T) {
 	}
 }
 
-// TestLastMarkerLineMissingLogFallsBackToMarker: an unreadable log still
-// yields the bare marker instead of an empty failure reason.
 func TestLastMarkerLineMissingLogFallsBackToMarker(t *testing.T) {
 	if got := lastMarkerLine(filepath.Join(t.TempDir(), "missing.log"), startupFailedMarker); got != startupFailedMarker {
 		t.Fatalf("lastMarkerLine = %q, want %q", got, startupFailedMarker)
 	}
 }
 
-// TestCPUTemplateForVendor: the pinned static template follows the host CPU
-// vendor — T2 on Intel, T2A on AMD (the two vendor-native baselines) — and
-// an unknown vendor pins none (the snapshot then carries the raw host
-// CPUID; hosts whose model refuses the vendor template take the
-// bootPreparationVM fallback).
 func TestCPUTemplateForVendor(t *testing.T) {
 	tests := []struct {
 		vendor string
@@ -223,7 +210,7 @@ func TestFreePageReportingDeviceConfiguration(t *testing.T) {
 			go func() { _ = server.Serve(listener) }()
 			t.Cleanup(func() { _ = server.Close() })
 			spec := apiv1alpha2.SandboxTemplateSpec{Machine: apiv1alpha2.MachineSpec{VCPU: "1", Memory: "1Gi"}}
-			err = configureVM(&vmm{socket: socket}, "kernel", "rootfs", "args", spec, "")
+			err = configureVM(&vmm{socket: socket}, "kernel", "args", spec, "")
 			mu.Lock()
 			defer mu.Unlock()
 			if test.rejectAPI {

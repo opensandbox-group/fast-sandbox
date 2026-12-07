@@ -194,9 +194,10 @@ type SandboxSnapshotStatus struct {
 	Mode SandboxSnapshotMode `json:"mode,omitempty"`
 
 	// ManifestRef is the published s3:// manifest.json or immutable oci://
-	// snapfiles manifest reference. Set on Succeeded, and also on a Failed
-	// snapshot whose publication already completed (e.g. a mode-drift
-	// rejection) so deletion retains ownership of remote cleanup.
+	// snapfiles manifest reference. Set on Succeeded, on Publishing when
+	// LocalConsumable is true, and also on a Failed snapshot whose
+	// publication already completed (e.g. a mode-drift rejection) so deletion
+	// retains ownership of remote cleanup.
 	// +optional
 	ManifestRef string `json:"manifestRef,omitempty"`
 	// ArtifactDigest is the sha256 of the published manifest document.
@@ -205,6 +206,11 @@ type SandboxSnapshotStatus struct {
 	// SizeBytes is the total logical size of the published artifact set.
 	// +optional
 	SizeBytes int64 `json:"sizeBytes,omitempty"`
+	// LocalConsumable reports whether the producing Fastlet holds a pinned
+	// local copy of the snapshot artifacts during Publishing so consumers
+	// pinned to that Fastlet can use ManifestRef before remote upload ends.
+	// +optional
+	LocalConsumable bool `json:"localConsumable,omitempty"`
 
 	// StartedAt is when the fastlet accepted the snapshot.
 	// +optional

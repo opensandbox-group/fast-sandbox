@@ -9,7 +9,15 @@ mkdir -p "$socket_dir" "$cache"
 chmod 0700 "$socket_dir"
 exec 9>"$socket_dir/daemon.lock"
 flock -n 9 || { echo 'another node ublkd owns the socket/cache' >&2; exit 1; }
-rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock"
+rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock" "$socket_dir"/ublkd.*.sock
+boot_id=$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')
+if [ -z "$boot_id" ]; then
+  echo 'failed to generate ublkd boot id' >&2
+  exit 1
+fi
+boot_sock_name="ublkd.${boot_id}.sock"
+boot_sock="$socket_dir/$boot_sock_name"
+ln -s "$boot_sock_name" "$socket_dir/ublkd.sock"
 cat > "$socket_dir/service.json" <<EOF_JSON
 {
   "logConfig": {"logLevel": 1, "logPath": "/dev/stdout"},
@@ -33,16 +41,63 @@ elif [ "$pool_low" != 0 ] && [ "$pool_size" = 0 ]; then
   echo 'OVERLAYBD_POOL_SIZE_GB must be set when pool-low > 0' >&2
   exit 1
 fi
-"$tools/overlaybd-ublkd" --socket-path "$socket_dir/ublkd.sock" \
+recovery_mode=${OVERLAYBD_RECOVERY_MODE:-auto}
+case "$recovery_mode" in
+  off|auto|manual) ;;
+  *) echo 'OVERLAYBD_RECOVERY_MODE must be off, auto, or manual' >&2; exit 1 ;;
+esac
+recovery_timeout=${OVERLAYBD_RECOVERY_TIMEOUT:-60}
+case "$recovery_timeout" in
+  ''|0*|*[!0-9]*)
+    echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
+    exit 1
+    ;;
+esac
+if ! { [ "$recovery_timeout" -ge 1 ] && [ "$recovery_timeout" -le 600 ]; } 2>/dev/null; then
+  echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
+  exit 1
+fi
+# With recovery enabled, overlaybd-ublkd completes startup recovery and pool
+# prewarm before binding ublkd.sock; scale the attestation wait accordingly so
+# RootfsOnly qualification does not time out during recovery.
+socket_wait_attempts=100
+if [ "$recovery_mode" != off ]; then
+  socket_wait_attempts=$(( (recovery_timeout + 30) * 10 ))
+fi
+# Persist a per-node instance tag under $cache/daemon/instance-id so restarts
+# on the same node keep identical ublksrv_flags while sibling nodes sharing a
+# host kernel /dev/ublk-control (e.g. Kind) never collide.
+instance_tag=${OVERLAYBD_INSTANCE_TAG:-}
+if [ -z "$instance_tag" ]; then
+  mkdir -p "$cache/daemon"
+  instance_id_file="$cache/daemon/instance-id"
+  if [ -s "$instance_id_file" ]; then
+    IFS= read -r instance_tag < "$instance_id_file" || true
+  fi
+  if [ -z "$instance_tag" ]; then
+    node_part=${NODE_NAME:-$(uname -n 2>/dev/null || echo node)}
+    rand_part=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    instance_tag="${node_part}:${cache}:${rand_part}"
+    tmp_id="${instance_id_file}.tmp.$$"
+    printf '%s\n' "$instance_tag" > "$tmp_id"
+    chmod 0600 "$tmp_id"
+    mv "$tmp_id" "$instance_id_file"
+  fi
+fi
+"$tools/overlaybd-ublkd" --socket-path "$boot_sock" \
      --service-config "$socket_dir/service.json" --cache-dir "$cache" \
      --pool-low "$pool_low" \
      --pool-high "$pool_high" \
-     --pool-size-gb "$pool_size" &
+     --pool-size-gb "$pool_size" \
+     --recovery "$recovery_mode" \
+     --recovery-timeout "$recovery_timeout" \
+     --instance-tag "$instance_tag" &
 daemon_pid=$!
 cleanup() {
-  rm -f "$socket_dir/ublkd.sock.qualification.json"
+  rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock"
   kill "$daemon_pid" 2>/dev/null || true
   wait "$daemon_pid" 2>/dev/null || true
+  rm -f "$boot_sock"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
@@ -54,7 +109,7 @@ attest_backend() {
   until [ -S "$socket_dir/ublkd.sock" ]; do
     kill -0 "$daemon_pid" 2>/dev/null || return 1
     attempts=$((attempts + 1))
-    [ "$attempts" -lt 100 ] || return 1
+    [ "$attempts" -lt "$socket_wait_attempts" ] || return 1
     sleep 0.1
   done
   # bind() exposes the path before listen(); retry transient startup failures.

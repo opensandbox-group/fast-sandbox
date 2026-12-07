@@ -26,12 +26,24 @@ type fakeRegistry struct {
 	feedback    []placement.FastletID
 	feedbacks   []placement.LocalFeedback
 	lastRequest placement.CandidateRequest
+	selectErr   error
 	reserve     func(placement.FastletID, placement.ResourceDemand) bool
 }
 
-func (r *fakeRegistry) TopK(request placement.CandidateRequest, _ int) []placement.FastletInfo {
+func (r *fakeRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
+	candidates, err := r.SelectCandidates(request, k)
+	if err != nil {
+		return nil
+	}
+	return candidates
+}
+
+func (r *fakeRegistry) SelectCandidates(request placement.CandidateRequest, _ int) ([]placement.FastletInfo, error) {
 	r.lastRequest = request
-	return append([]placement.FastletInfo(nil), r.candidates...)
+	if r.selectErr != nil {
+		return nil, r.selectErr
+	}
+	return append([]placement.FastletInfo(nil), r.candidates...), nil
 }
 
 func (r *fakeRegistry) GetFastletByID(id placement.FastletID) (placement.FastletInfo, bool) {
@@ -64,6 +76,8 @@ type fakeFastletClient struct {
 	inspect         func(string, *fastletapi.InspectSandboxRequest) (*fastletapi.InspectSandboxResponse, error)
 	delete          func(string, *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error)
 	createSnapshot  func(string, *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error)
+	inspectSnapshot func(string, *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error)
+	deleteSnapshot  func(string, *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error)
 	inspectCalls    int
 	deleted         bool
 	actions         *fastletapi.ReconcileBindingsRequest
@@ -114,11 +128,17 @@ func (f *fakeFastletClient) CreateSnapshot(_ context.Context, fastletIP string, 
 	return nil, errors.New("snapshot create is not configured in this fake")
 }
 
-func (f *fakeFastletClient) InspectSnapshot(context.Context, string, *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error) {
+func (f *fakeFastletClient) InspectSnapshot(_ context.Context, fastletIP string, request *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error) {
+	if f.inspectSnapshot != nil {
+		return f.inspectSnapshot(fastletIP, request)
+	}
 	return nil, errors.New("snapshot inspect is not configured in this fake")
 }
 
-func (f *fakeFastletClient) DeleteSnapshot(context.Context, string, *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
+func (f *fakeFastletClient) DeleteSnapshot(_ context.Context, fastletIP string, request *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
+	if f.deleteSnapshot != nil {
+		return f.deleteSnapshot(fastletIP, request)
+	}
 	return nil, errors.New("snapshot delete is not configured in this fake")
 }
 
@@ -142,7 +162,9 @@ func TestCandidatesPassesImmutablePoolResourceDemandToPlacement(t *testing.T) {
 	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
 		resource.MustParse("1"), resource.MustParse("768Mi"), resource.MustParse("4"), resource.MustParse("2"), 256,
 	)
-	require.NoError(t, orchestrator.Client.Update(context.Background(), &pool))
+	pool.UID = "pool-uid"
+	pool.Status.FastletRevision = "old-revision"
+	require.NoError(t, orchestrator.Client.Update(t.Context(), &pool))
 	registry.candidates = []placement.FastletInfo{{ID: "fastlet-a"}}
 
 	_, parameters, err := orchestrator.Candidates(context.Background(), sandbox, "request-a")
@@ -151,6 +173,12 @@ func TestCandidatesPassesImmutablePoolResourceDemandToPlacement(t *testing.T) {
 	require.Equal(t, int64(250), registry.lastRequest.Demand.CPU.MilliValue())
 	expectedMemory := resource.MustParse("384Mi")
 	require.Equal(t, expectedMemory.Value(), registry.lastRequest.Demand.Memory.Value())
+	require.Equal(t, string(pool.UID), registry.lastRequest.PoolUID)
+	require.Equal(t, pool.Spec.Runtime, registry.lastRequest.RuntimeName)
+	require.Equal(t, pool.Spec.SandboxResources.Hash(), registry.lastRequest.ResourceProfileHash)
+	require.Empty(t, registry.lastRequest.FastletRevision)
+	require.Empty(t, registry.lastRequest.RuntimeProfileHash)
+	require.Empty(t, registry.lastRequest.InfraRevision)
 }
 
 func TestResourceAwarePlacementCanBeDisabledWithoutChangingPoolProfile(t *testing.T) {
@@ -160,7 +188,9 @@ func TestResourceAwarePlacementCanBeDisabledWithoutChangingPoolProfile(t *testin
 	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
 		resource.MustParse("1"), resource.MustParse("768Mi"), resource.MustParse("4"), resource.MustParse("2"), 256,
 	)
-	require.NoError(t, orchestrator.Client.Update(context.Background(), &pool))
+	pool.UID = "pool-uid"
+	pool.Status.FastletRevision = "serving-revision"
+	require.NoError(t, orchestrator.Client.Update(t.Context(), &pool))
 	registry.candidates = []placement.FastletInfo{{ID: "fastlet-a"}}
 	orchestrator.DisableResourceAwarePlacement = true
 
@@ -168,6 +198,8 @@ func TestResourceAwarePlacementCanBeDisabledWithoutChangingPoolProfile(t *testin
 	require.NoError(t, err)
 	require.Equal(t, apiv1alpha2.SandboxResourceModeResourceAware, parameters.ResourceMode)
 	require.Equal(t, apiv1alpha2.SandboxResourceModeLegacySlot, registry.lastRequest.ResourceMode)
+	require.Empty(t, registry.lastRequest.PoolUID)
+	require.Equal(t, pool.Status.FastletRevision, registry.lastRequest.FastletRevision)
 }
 
 func TestResolveSandboxResourcesRejectsLegacyOverrides(t *testing.T) {
@@ -832,27 +864,6 @@ func newHarness(t *testing.T) (*Orchestrator, *fakeRegistry, *fakeFastletClient,
 		Spec: apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a"},
 	}
 	return orchestrator, registry, fastletClient, sandbox
-}
-
-func TestPreferFastletMovesResumeTargetFirst(t *testing.T) {
-	candidates := []placement.FastletInfo{
-		{ID: "fastlet-a", PodName: "fastlet-a", PodUID: "pod-a"},
-		{ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b"},
-		{ID: "fastlet-c", PodName: "fastlet-c", PodUID: "pod-c"},
-	}
-	preferred := preferFastlet(candidates, "fastlet-c", "pod-c")
-	require.Equal(t, []placement.FastletID{"fastlet-c", "fastlet-a", "fastlet-b"},
-		[]placement.FastletID{preferred[0].ID, preferred[1].ID, preferred[2].ID})
-
-	// A replaced pod under the same name falls back to the normal order.
-	replaced := preferFastlet(candidates, "fastlet-c", "other-pod")
-	require.Equal(t, placement.FastletID("fastlet-a"), replaced[0].ID)
-
-	// Empty or unmatched hints leave the order untouched.
-	require.Equal(t, candidates, preferFastlet(candidates, "", ""))
-	require.Equal(t, candidates, preferFastlet(candidates, "fastlet-z", "pod-z"))
-	// An already-first candidate is a no-op.
-	require.Equal(t, candidates, preferFastlet(candidates, "fastlet-a", "pod-a"))
 }
 
 func TestRuntimeGoneRequiresExplicitAbsence(t *testing.T) {

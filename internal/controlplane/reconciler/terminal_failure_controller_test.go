@@ -141,11 +141,13 @@ func TestTerminalRuntimeFailureDoesNotReservePoolCapacity(t *testing.T) {
 	pods := []corev1.Pod{*fastletPod("fastlet-a", "pod-a", "10.0.0.1")}
 	info := resourceAwareControllerFastlet("fastlet-a", "pod-a", 0, fastletapi.AdmissionStateOpen, now)
 	info.ResourceReceivedAt = now
-	plan := (&SandboxPoolReconciler{}).planResourceAwareScaleWithDemand(
-		pool, pods, sandboxes, nil, resourceAwareCommitmentCapacity(pool), map[string]placement.FastletInfo{identity: info}, nil, now,
-	)
-	require.Zero(t, plan.desiredPods)
-	require.Equal(t, []string{identity}, plan.drainCandidates)
+	snapshot := resourcePoolSnapshotForTest(pool, pods, poolDemand{
+		observedAt: now, sandboxes: sandboxes, observedFastlets: map[string]placement.FastletInfo{identity: info},
+	})
+	plan := snapshot.planCapacity(&SandboxPoolReconciler{}, nil)
+	require.Zero(t, plan.target)
+	require.Len(t, plan.drain, 1)
+	require.Equal(t, identity, podIdentity(plan.drain[0]))
 	current := getControllerSandbox(t, reconciler, failed.Name)
 	require.Equal(t, failed.Status, current.Status)
 	require.Equal(t, failed.Annotations[assignment.AnnotationAssignment], current.Annotations[assignment.AnnotationAssignment])
@@ -213,7 +215,8 @@ func TestTerminalRuntimeFailureDrainWaitsForResourceCleanup(t *testing.T) {
 				}
 			}
 			observed := map[string]placement.FastletInfo{podIdentity(pod): {InFlightSlots: testCase.inFlight}}
-			_, _, err := reconciler.reconcileDraining(t.Context(), pool, []corev1.Pod{*pod}, sandboxes, 0, "", true, nil, observed, reconciler.now())
+			demand := poolDemand{sandboxes: sandboxes, observedFastlets: observed}
+			_, _, err := reconciler.reconcileSlotBasedDrains(t.Context(), pool, []corev1.Pod{*pod}, demand, slotBasedDrainPlan{})
 			require.NoError(t, err)
 			err = k8sClient.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})
 			if testCase.wantGone {

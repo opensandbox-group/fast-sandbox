@@ -126,6 +126,19 @@ type SnapshotResult struct {
 	Mode fastletapi.SnapshotMode
 }
 
+// SnapshotPublishingInfo carries the artifact metadata known once local
+// capture and optional local cache pinning finish, right before remote upload
+// begins. When LocalConsumable is true, ManifestRef and ArtifactDigest are
+// already final and immutable on the producing Fastlet.
+type SnapshotPublishingInfo struct {
+	ManifestRef     string
+	ArtifactDigest  string
+	SizeBytes       int64
+	Mode            fastletapi.SnapshotMode
+	ResourceLimits  *fastletapi.SandboxResourceVector
+	LocalConsumable bool
+}
+
 // SnapshotInput carries one snapshot request to the runtime driver.
 type SnapshotInput struct {
 	Mode fastletapi.SnapshotMode
@@ -148,10 +161,11 @@ type SnapshotInput struct {
 	TemplateName string
 	// OnPublishing is invoked once the pause window has closed and the
 	// local artifact set is complete — right before the store upload
-	// begins. The caller uses it to surface the Publishing phase, which no
-	// longer touches the VM and therefore does not block the next snapshot
-	// of the same Sandbox. Optional; drivers must tolerate nil.
-	OnPublishing func()
+	// begins. The caller uses it to surface the Publishing phase (and any
+	// locally pinned immutable artifact metadata), which no longer touches
+	// the VM and therefore does not block the next snapshot of the same
+	// Sandbox. Optional; drivers must tolerate nil.
+	OnPublishing func(SnapshotPublishingInfo)
 }
 
 // Snapshotter is the optional runtime extension for snapshotting a running
@@ -295,4 +309,11 @@ func SameRuntimeIdentity(existing, requested fastletapi.SandboxIdentity) bool {
 // older OCI-only implementations during rolling upgrades.
 type NativeRootfsOnlySnapshotCapability interface {
 	SupportsNativeRootfsOnlySnapshots() bool
+}
+
+// PublishingLocalConsumeCapability is the optional Snapshotter extension
+// through which a driver advertises that it pins OCI artifacts locally before
+// remote upload finishes and supports LocalOnly local-cache creates.
+type PublishingLocalConsumeCapability interface {
+	SupportsPublishingLocalConsume() bool
 }

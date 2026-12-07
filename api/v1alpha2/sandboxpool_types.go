@@ -266,7 +266,8 @@ type ActionHandler struct {
 
 // SandboxPoolSpec defines the desired state of SandboxPool.
 type SandboxPoolSpec struct {
-	Capacity PoolCapacity `json:"capacity"`
+	Capacity        PoolCapacity         `json:"capacity"`
+	UpgradeStrategy *PoolUpgradeStrategy `json:"upgradeStrategy,omitempty"`
 
 	// +kubebuilder:validation:Minimum=1
 	MaxSandboxesPerPod int32 `json:"maxSandboxesPerPod"`
@@ -312,6 +313,14 @@ type SandboxPoolSpec struct {
 	FastletTemplate corev1.PodTemplateSpec `json:"fastletTemplate"`
 }
 
+// PoolUpgradeStrategy bounds temporary Pods during a ResourceAware rollout.
+type PoolUpgradeStrategy struct {
+	// MaxSurge defaults to one when the strategy is omitted.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	MaxSurge int32 `json:"maxSurge,omitempty"`
+}
+
 // PoolCapacity describes the sizing policy of the fastlet pool.
 type PoolCapacity struct {
 	// +kubebuilder:validation:Minimum=0
@@ -326,7 +335,8 @@ type PoolCapacity struct {
 
 // SandboxPoolStatus defines the observed state of SandboxPool.
 type SandboxPoolStatus struct {
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	Upgrade            *PoolUpgradeStatus `json:"upgrade,omitempty"`
 
 	CurrentPods  int32 `json:"currentPods,omitempty"`
 	ReadyPods    int32 `json:"readyPods,omitempty"`
@@ -344,6 +354,34 @@ type SandboxPoolStatus struct {
 	PreparedFastlets int32              `json:"preparedFastlets,omitempty"`
 	WarmImages       []WarmImageStatus  `json:"warmImages,omitempty"`
 	Conditions       []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// PoolUpgradePhase describes the lifecycle phase of a Fastlet template rollout.
+// +kubebuilder:validation:Enum=RollingOut;Draining;Blocked;Completed
+type PoolUpgradePhase string
+
+const (
+	PoolUpgradePhaseRollingOut PoolUpgradePhase = "RollingOut"
+	PoolUpgradePhaseDraining   PoolUpgradePhase = "Draining"
+	PoolUpgradePhaseBlocked    PoolUpgradePhase = "Blocked"
+	PoolUpgradePhaseCompleted  PoolUpgradePhase = "Completed"
+)
+
+// PoolUpgradeStatus describes observed rollout progress toward TargetRevision.
+type PoolUpgradeStatus struct {
+	TargetRevision string           `json:"targetRevision"`
+	Phase          PoolUpgradePhase `json:"phase"`
+
+	Desired  int32 `json:"desired"`
+	Updated  int32 `json:"updated"`
+	Ready    int32 `json:"ready"`
+	Outdated int32 `json:"outdated"`
+	Surge    int32 `json:"surge,omitempty"`
+
+	Message string `json:"message,omitempty"`
+
+	StartedAt          *metav1.Time `json:"startedAt,omitempty"`
+	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
 type SandboxPoolFastletSummary struct {

@@ -1,6 +1,8 @@
 package reconciler
 
 import (
+	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -136,7 +138,7 @@ func TestGPUUpgradeDrainsOldPodWhenSurgeCannotGetGPU(t *testing.T) {
 			newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, Message: "0/2 nodes are available: 1 Insufficient nvidia.com/gpu, 1 node(s) didn't match Pod's node affinity/selector."}}
 			require.NoError(t, c.Status().Update(t.Context(), newPod))
 
-			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, "new", false, nil, nil, now)
+			_, err := reconcileSlotBasedGPUUpgradeForTest(t.Context(), r, pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, "new", nil, now)
 			require.NoError(t, err)
 			oldPod = getFastletPod(t, c, "fastlet-a")
 			require.Equal(t, tc.wantDrain, placement.PodDrainRequested(oldPod))
@@ -146,14 +148,35 @@ func TestGPUUpgradeDrainsOldPodWhenSurgeCannotGetGPU(t *testing.T) {
 			require.Equal(t, placement.DrainReasonPlannedUpgrade, oldPod.Annotations[placement.AnnotationDrainReason])
 			now = now.Add(2 * time.Second)
 			active := []apiv1alpha2.Sandbox{assignedSandbox("sandbox-a", oldPod.Name, string(oldPod.UID))}
-			_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, active, 1, "new", false, nil, nil, now)
+			_, err = reconcileSlotBasedGPUUpgradeForTest(t.Context(), r, pool, []corev1.Pod{*oldPod, *newPod}, active, 1, "new", nil, now)
 			require.NoError(t, err)
 			oldPod = getFastletPod(t, c, "fastlet-a")
-			_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, "new", false, nil, nil, now)
+			_, err = reconcileSlotBasedGPUUpgradeForTest(t.Context(), r, pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, "new", nil, now)
 			require.NoError(t, err)
 			require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(oldPod), &corev1.Pod{})))
 		})
 	}
+}
+
+func reconcileSlotBasedGPUUpgradeForTest(
+	ctx context.Context, r *SandboxPoolReconciler, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod,
+	sandboxes []apiv1alpha2.Sandbox, desiredPods int32, desiredHash string,
+	observed map[string]placement.FastletInfo, now time.Time,
+) (slotBasedUpgradePlan, error) {
+	demand := poolDemand{sandboxes: sandboxes, observedFastlets: observed, observedAt: now}
+	upgradeDraining := slices.ContainsFunc(pods, func(p corev1.Pod) bool {
+		return placement.PodDrainRequested(&p) && p.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade
+	})
+	upgrade, err := r.planSlotBasedUpgrade(ctx, pool, pods, desiredHash, desiredPods, demand, upgradeDraining)
+	if err != nil {
+		return upgrade, err
+	}
+	if upgrade.replacement != nil {
+		return upgrade, r.startDrain(ctx, upgrade.replacement, placement.DrainReasonPlannedUpgrade)
+	}
+	drainPlan := slotBasedDrainPlan{desiredPods: desiredPods, desiredPodHash: desiredHash, waitingForUpgrade: upgrade.waiting}
+	_, _, err = r.reconcileSlotBasedDrains(ctx, pool, pods, demand, drainPlan)
+	return upgrade, err
 }
 
 func TestGPUUpgradeReverifiesPlacementBeforeDeletingOldPod(t *testing.T) {
@@ -240,14 +263,14 @@ func TestGPUUpgradeReverifiesPlacementBeforeDeletingOldPod(t *testing.T) {
 			require.NoError(t, c.Status().Update(t.Context(), newPod))
 
 			active := []apiv1alpha2.Sandbox{assignedSandbox("sandbox-a", oldPod.Name, string(oldPod.UID))}
-			_, _, err := r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, active, 1, "new", false, nil, nil, now)
+			_, err := reconcileSlotBasedGPUUpgradeForTest(t.Context(), r, pool, []corev1.Pod{*oldPod, *newPod}, active, 1, "new", nil, now)
 			require.NoError(t, err)
 			oldPod = getFastletPod(t, c, "fastlet-a")
 			require.True(t, placement.PodDrainRequested(oldPod))
 
 			now = now.Add(2 * time.Second)
 			desiredHash, observed := tc.mutate(t, c, node, oldPod, newPod, now)
-			_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, desiredHash, false, nil, observed, now)
+			_, err = reconcileSlotBasedGPUUpgradeForTest(t.Context(), r, pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, desiredHash, observed, now)
 			require.NoError(t, err)
 			if tc.wantDeleted {
 				require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(oldPod), &corev1.Pod{})))
@@ -256,7 +279,7 @@ func TestGPUUpgradeReverifiesPlacementBeforeDeletingOldPod(t *testing.T) {
 			oldPod = getFastletPod(t, c, "fastlet-a")
 			require.Equal(t, tc.wantDrain, placement.PodDrainRequested(oldPod))
 			if !tc.wantDrain {
-				_, _, err = r.reconcileDraining(t.Context(), pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, desiredHash, false, nil, observed, now)
+				_, err = reconcileSlotBasedGPUUpgradeForTest(t.Context(), r, pool, []corev1.Pod{*oldPod, *newPod}, nil, 1, desiredHash, observed, now)
 				require.NoError(t, err)
 				require.False(t, placement.PodDrainRequested(getFastletPod(t, c, "fastlet-a")))
 			}
@@ -402,7 +425,7 @@ func TestGPUUpgradeWaitsForFreshReplacementHeartbeat(t *testing.T) {
 				wantRevision = "new"
 			}
 			require.Equal(t, wantRevision, admissionFastletRevision(pool, next, pods, observed, now))
-			_, _, err := r.reconcileDraining(ctx, pool, pods, nil, 1, "new", false, nil, observed, now)
+			_, err := reconcileSlotBasedGPUUpgradeForTest(ctx, r, pool, pods, nil, 1, "new", observed, now)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantDrain, placement.PodDrainRequested(getFastletPod(t, c, old.Name)))
 		})

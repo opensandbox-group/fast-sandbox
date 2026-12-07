@@ -28,4 +28,7 @@ var (
 	// paused, after a best-effort cache GC). It is retryable: the caller
 	// parks the task instead of failing it, and retries when space frees.
 	ErrInsufficientStorage = errors.New("insufficient local storage for the snapshot artifact set")
+	// ErrLocalArtifactUnavailable reports that a LocalOnly create could not
+	// resolve its required manifest or layer blob from the node-local OCI cache.
+	ErrLocalArtifactUnavailable = errors.New("required local artifact is unavailable in the node cache")
 )

@@ -41,11 +41,11 @@ func seedFastlet(tb testing.TB, registry *InMemoryRegistry, info FastletInfo) {
 	tb.Helper()
 	pod := FastletInfo{
 		ID: info.ID, Namespace: info.Namespace, PodName: info.PodName, PodUID: info.PodUID,
-		PodIP: info.PodIP, NodeName: info.NodeName, PoolName: info.PoolName,
+		PodIP: info.PodIP, NodeName: info.NodeName, PoolName: info.PoolName, PoolUID: info.PoolUID,
 		RuntimeName: info.RuntimeName, RuntimeProfileHash: info.RuntimeProfileHash,
 		ResourceProfileHash: info.ResourceProfileHash,
 		InfraRevision:       info.InfraRevision, PodReady: info.PodReady, PodObservedAt: info.PodObservedAt,
-		ResourceCapacity: info.ResourceCapacity,
+		ResourceCapacity: info.ResourceCapacity, AwaitingSurgeAdmission: info.AwaitingSurgeAdmission,
 	}
 	registry.UpsertPod(pod)
 	sequence := info.HeartbeatSequence
@@ -219,6 +219,25 @@ func TestTopKHardFiltersStaleDrainingProfilesAndCapacity(t *testing.T) {
 	require.Equal(t, FastletID("ready"), selected[0].ID)
 }
 
+func TestTopKScopesPoolUIDOnlyWhenRequested(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	owned := readyFastlet("owned", 0, 5)
+	owned.PoolUID = "pool-uid"
+	oldPool := readyFastlet("previous-pool", 0, 5)
+	oldPool.PoolUID = "previous-pool-uid"
+	untagged := readyFastlet("untagged", 0, 5)
+	for _, info := range []FastletInfo{owned, oldPool, untagged} {
+		seedFastlet(t, registry, info)
+	}
+	request := candidate("alpine:latest", "request-a")
+	selected := registry.TopK(request, 3)
+	require.Len(t, selected, 3, "an empty request UID matches by Pool name even when a Fastlet has no UID")
+	request.PoolUID = owned.PoolUID
+	selected = registry.TopK(request, 3)
+	require.Len(t, selected, 1, "UID-scoped placement excludes a previous Pool incarnation and untagged Fastlets")
+	require.Equal(t, owned.ID, selected[0].ID)
+}
+
 func TestTopKResourceAwareFiltersCommitmentBeforeCacheRanking(t *testing.T) {
 	registry := NewInMemoryRegistry()
 	cpuFull := resourceAwareFastlet("cpu-full-cache-hit", 4, fastletapi.AdmissionStateOpen, 1, "alpine:latest")
@@ -249,6 +268,18 @@ func TestTopKResourceAwareRequiresFreshOpenState(t *testing.T) {
 	selected := registry.TopK(resourceAwareCandidate("alpine:latest"), 10)
 	require.Len(t, selected, 1)
 	require.Equal(t, FastletID("open-cache-miss"), selected[0].ID)
+}
+
+func TestTopKWaitsForFirstSurgeAdmission(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	info := resourceAwareFastlet("surge", 0, fastletapi.AdmissionStateOpen, 1)
+	info.AwaitingSurgeAdmission = true
+	seedFastlet(t, registry, info)
+	request := resourceAwareCandidate("alpine:latest")
+	require.Empty(t, registry.TopK(request, 1))
+	info.AwaitingSurgeAdmission = false
+	registry.UpsertPod(info)
+	require.Len(t, registry.TopK(request, 1), 1)
 }
 
 func TestResourceSchedulabilityAppliesRejectionCooldownToEveryConsumer(t *testing.T) {

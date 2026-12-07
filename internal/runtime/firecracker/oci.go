@@ -26,11 +26,13 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const (
-	ociEnabled        = "true"
-	ociPrewarmTimeout = 30 * time.Second
+	ociEnabled                        = "true"
+	ociPrewarmTimeout                 = 30 * time.Second
+	fsbLocalArtifactUnavailableMarker = "local artifact unavailable"
 )
 
 func validateOCISupport(image string) error {
@@ -214,7 +216,7 @@ func redactOCIRegistryCredential(message string, credential registryconfig.Crede
 	return strings.NewReplacer(replacements...).Replace(message)
 }
 
-func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmstate, memory string, resultErr error) {
+func (d *Driver) attachOCI(ctx context.Context, id, image string, localOnly bool) (rootfs, vmstate, memory string, resultErr error) {
 	invocation, err := d.ociTemplateInput(image, id)
 	if err != nil {
 		return "", "", "", err
@@ -239,9 +241,17 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string) (rootfs, vmsta
 			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
 		}
 	}()
-	args := append(invocation.args, "create", "--prepare-only", "-f", file)
+	args := append(invocation.args, "create", "--prepare-only")
+	if localOnly {
+		args = append(args, "--local-manifest-only")
+	}
+	args = append(args, "-f", file)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	if err != nil {
+		if localOnly && strings.Contains(string(output), fsbLocalArtifactUnavailableMarker) {
+			detail := redactOCIRegistryCredential(strings.TrimSpace(string(output)), invocation.credential)
+			return "", "", "", fmt.Errorf("%w: %w: %s", runtimecontract.ErrLocalArtifactUnavailable, err, detail)
+		}
 		return "", "", "", fmt.Errorf("attach OCI template: %w: %s", err, output)
 	}
 	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
@@ -289,7 +299,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 		return attachment, err
 	}
 	var err error
-	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference)
+	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference, config.Desired.LocalOnly)
 	if err != nil {
 		return attachment, err
 	}

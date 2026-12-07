@@ -20,6 +20,7 @@ type ImageDeliveryStatus = runtimecontract.ImageDeliveryStatus
 type CheckpointDelivery = runtimecontract.CheckpointDelivery
 type RuntimeSnapshotter = runtimecontract.Snapshotter
 type SnapshotResult = runtimecontract.SnapshotResult
+type SnapshotPublishingInfo = runtimecontract.SnapshotPublishingInfo
 type RuntimeSnapshotInput = runtimecontract.SnapshotInput
 
 const (
@@ -28,15 +29,16 @@ const (
 )
 
 var (
-	ErrUnsupportedRuntime     = runtimecontract.ErrUnsupportedRuntime
-	ErrSandboxNotFound        = runtimecontract.ErrSandboxNotFound
-	ErrRuntimeNotInitialized  = runtimecontract.ErrRuntimeNotInitialized
-	ErrNetworkUnavailable     = runtimecontract.ErrNetworkUnavailable
-	ErrInfraUnavailable       = runtimecontract.ErrInfraUnavailable
-	ErrIncompatibleArtifact   = runtimecontract.ErrIncompatibleArtifact
-	ErrSandboxProfileMismatch = runtimecontract.ErrSandboxProfileMismatch
-	ErrInvalidConfig          = runtimecontract.ErrInvalidConfig
-	ErrImageNotReady          = runtimecontract.ErrImageNotReady
-	ErrSnapshotUnsupported    = runtimecontract.ErrSnapshotUnsupported
-	ErrInsufficientStorage    = runtimecontract.ErrInsufficientStorage
+	ErrUnsupportedRuntime       = runtimecontract.ErrUnsupportedRuntime
+	ErrSandboxNotFound          = runtimecontract.ErrSandboxNotFound
+	ErrRuntimeNotInitialized    = runtimecontract.ErrRuntimeNotInitialized
+	ErrNetworkUnavailable       = runtimecontract.ErrNetworkUnavailable
+	ErrInfraUnavailable         = runtimecontract.ErrInfraUnavailable
+	ErrIncompatibleArtifact     = runtimecontract.ErrIncompatibleArtifact
+	ErrSandboxProfileMismatch   = runtimecontract.ErrSandboxProfileMismatch
+	ErrInvalidConfig            = runtimecontract.ErrInvalidConfig
+	ErrImageNotReady            = runtimecontract.ErrImageNotReady
+	ErrSnapshotUnsupported      = runtimecontract.ErrSnapshotUnsupported
+	ErrInsufficientStorage      = runtimecontract.ErrInsufficientStorage
+	ErrLocalArtifactUnavailable = runtimecontract.ErrLocalArtifactUnavailable
 )

@@ -22,11 +22,12 @@ import (
 // createOptions holds the create-command flags (ADR-007/009/010). The machine
 // sizing is fixed by the snapshot, so create takes no vCPU/memory flags.
 type createOptions struct {
-	prepareOnly  bool
-	templateFile string
-	kernel       string
-	network      string
-	force        bool
+	prepareOnly       bool
+	localManifestOnly bool
+	templateFile      string
+	kernel            string
+	network           string
+	force             bool
 }
 
 func newCreateCommand() *cobra.Command {
@@ -40,6 +41,7 @@ func newCreateCommand() *cobra.Command {
 	}
 	flags := command.Flags()
 	flags.BoolVar(&options.prepareOnly, "prepare-only", false, "attach template disks for an external Firecracker lifecycle owner")
+	flags.BoolVar(&options.localManifestOnly, "local-manifest-only", false, "resolve OCI manifests from local cache only without querying the registry")
 	flags.StringVarP(&options.templateFile, "file", "f", "", "path to template.json (required)")
 	flags.StringVar(&options.kernel, "kernel", "", "override the resolved vmlinux path")
 	flags.StringVar(&options.network, "network", networkNone, "network provider (only 'none' is supported)")
@@ -115,7 +117,11 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	}
 	tPing := time.Since(tStart)
 	t0 := time.Now()
-	if err := resolveTemplate(ctx, &template, dockerAuth); err != nil {
+	resolveTpl := resolveTemplate
+	if options.localManifestOnly {
+		resolveTpl = resolveTemplateLocalOnly
+	}
+	if err := resolveTpl(ctx, &template, dockerAuth); err != nil {
 		return err
 	}
 	tResolveTpl := time.Since(t0)
@@ -190,7 +196,11 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 
 	// Resolve rootfs lowers before preparing the VM metadata files.
 	t0 = time.Now()
-	rootfsImage, err := resolveImage(ctx, state.RootfsRef, dockerAuth)
+	resolveImg := resolveImage
+	if options.localManifestOnly {
+		resolveImg = resolveImageLocalOnly
+	}
+	rootfsImage, err := resolveImg(ctx, state.RootfsRef, dockerAuth)
 	if err != nil {
 		return err
 	}
@@ -200,7 +210,11 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	tResolveImg := time.Since(t0)
 
 	t0 = time.Now()
-	if err := prepareTemplateMetadata(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth); err != nil {
+	if options.localManifestOnly {
+		if err := prepareTemplateMetadataLocalOnly(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth); err != nil {
+			return err
+		}
+	} else if err := prepareTemplateMetadata(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth); err != nil {
 		return err
 	}
 	tSnapfiles := time.Since(t0)
@@ -339,8 +353,16 @@ func resolveSnapfilesBaseLayers(image resolvedImage, metadata json.RawMessage) i
 }
 
 func prepareTemplateMetadata(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig) error {
+	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, resolveImage)
+}
+
+func prepareTemplateMetadataLocalOnly(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig) error {
+	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, resolveImageLocalOnly)
+}
+
+func prepareTemplateMetadataWithResolver(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig, resolve func(context.Context, string, dockerConfig) (resolvedImage, error)) error {
 	if metadata == nil {
-		image, err := resolveImage(ctx, state.SnapfilesRef, auth)
+		image, err := resolve(ctx, state.SnapfilesRef, auth)
 		if err != nil {
 			return err
 		}
