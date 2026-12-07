@@ -24,6 +24,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -146,6 +147,85 @@ func sandboxObservabilityIdentity(sandbox *apiv1alpha2.Sandbox) observability.Id
 	return identity
 }
 
+func resumePlacementAffinity(sandbox *apiv1alpha2.Sandbox) (placement.FastletAffinity, bool) {
+	checkpoint := orchestration.ResumeCheckpoint(sandbox)
+	if checkpoint == nil {
+		return placement.FastletAffinity{}, false
+	}
+	if apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
+		// Fail closed: a Publishing checkpoint only exists locally on its
+		// producing Fastlet and must never degrade to unconstrained scheduling.
+		return placement.FastletAffinity{
+			Mode:        placement.AffinityRequired,
+			FastletName: checkpoint.FastletName,
+			PodUID:      string(checkpoint.FastletPodUID),
+		}, true
+	}
+	if checkpoint.FastletName == "" {
+		return placement.FastletAffinity{}, true
+	}
+	return placement.FastletAffinity{
+		Mode:        placement.AffinityPreferred,
+		FastletName: checkpoint.FastletName,
+		PodUID:      string(checkpoint.FastletPodUID),
+	}, true
+}
+
+func (r *SandboxReconciler) handleAssignError(ctx context.Context, sandbox *apiv1alpha2.Sandbox, err error) (ctrl.Result, error) {
+	var resolutionErr *orchestration.SandboxResourceResolutionError
+	if errors.As(err, &resolutionErr) {
+		if statusErr := r.markResourceUnresolved(ctx, sandbox, resolutionErr.Reason, resolutionErr.Error()); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+	}
+	var affinityErr *placement.AffinityRejectionError
+	if errors.As(err, &affinityErr) {
+		if statusErr := r.markResourceResolved(ctx, sandbox); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		if statusErr := r.markPending(ctx, sandbox, string(affinityErr.Reason), affinityErr.Error()); statusErr != nil {
+			klog.FromContext(ctx).Error(statusErr, "Failed to mark Sandbox Pending after placement affinity rejection", "sandbox", sandbox.Name, "reason", affinityErr.Reason)
+		}
+		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+	}
+	if errors.Is(err, orchestration.ErrNoCandidate) {
+		if statusErr := r.markResourceResolved(ctx, sandbox); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		if statusErr := r.markPending(ctx, sandbox, "NoCandidate", "No Ready Fastlet currently accepts this Pool/profile"); statusErr != nil {
+			klog.FromContext(ctx).Error(statusErr, "Failed to mark Sandbox Pending after NoCandidate", "sandbox", sandbox.Name)
+		}
+		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+	}
+	if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
+		if statusErr := r.markAssignedFastletUnavailable(ctx, sandbox); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+	}
+	return ctrl.Result{}, err
+}
+
+func (r *SandboxReconciler) handleEnsureAffinityRejection(ctx context.Context, orchestrator *orchestration.Orchestrator, assigned *apiv1alpha2.Sandbox, affinityErr *placement.AffinityRejectionError) (ctrl.Result, error) {
+	_, moved, reassignErr := orchestrator.ReassignDeclarativeAfterRejection(ctx, assigned, string(assigned.UID))
+	if moved {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if reassignErr != nil {
+		var targetErr *placement.AffinityRejectionError
+		if errors.As(reassignErr, &targetErr) {
+			affinityErr = targetErr
+		} else {
+			return ctrl.Result{}, reassignErr
+		}
+	}
+	if statusErr := r.markPending(ctx, assigned, string(affinityErr.Reason), affinityErr.Error()); statusErr != nil {
+		klog.FromContext(ctx).Error(statusErr, "Failed to mark Sandbox Pending after runtime affinity rejection", "sandbox", assigned.Name, "reason", affinityErr.Reason)
+	}
+	return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+}
+
 func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) { //nolint:gocognit,gocyclo // pre-existing reconcile state machine; refactor tracked separately
 	// During an active create, status may still name a rejected candidate.
 	// Project the durable assignment before interpreting that Pod's loss.
@@ -158,41 +238,10 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 			return r.reconcilePodLost(ctx, orchestrator, sandbox)
 		}
 	}
-	// A resume prefers the Fastlet that captured the checkpoint: its
-	// node-local cache turns the restore into a local load instead of a
-	// store pull. Best-effort — a missing/replaced Fastlet or a cache miss
-	// falls back to the normal Top-K / pull path.
-	preferredFastlet, preferredPodUID := "", ""
-	isResume := false
-	if checkpoint := orchestration.ResumeCheckpoint(sandbox); checkpoint != nil {
-		preferredFastlet, preferredPodUID = checkpoint.FastletName, string(checkpoint.FastletPodUID)
-		isResume = true
-	}
-	assigned, newlyAssigned, err := orchestrator.AssignDeclarativePreferring(ctx, sandbox, string(sandbox.UID), preferredFastlet, preferredPodUID)
+	affinity, isResume := resumePlacementAffinity(sandbox)
+	assigned, newlyAssigned, err := orchestrator.AssignDeclarativeWithAffinity(ctx, sandbox, string(sandbox.UID), affinity)
 	if err != nil {
-		var resolutionErr *orchestration.SandboxResourceResolutionError
-		if errors.As(err, &resolutionErr) {
-			if statusErr := r.markResourceUnresolved(ctx, sandbox, resolutionErr.Reason, resolutionErr.Error()); statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
-		}
-		if errors.Is(err, orchestration.ErrNoCandidate) {
-			if statusErr := r.markResourceResolved(ctx, sandbox); statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			if statusErr := r.markPending(ctx, sandbox, "NoCandidate", "No Ready Fastlet currently accepts this Pool/profile"); statusErr != nil {
-				klog.FromContext(ctx).Error(statusErr, "Failed to mark Sandbox Pending after NoCandidate", "sandbox", sandbox.Name)
-			}
-			return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
-		}
-		if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
-			if statusErr := r.markAssignedFastletUnavailable(ctx, sandbox); statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
-		}
-		return ctrl.Result{}, err
+		return r.handleAssignError(ctx, sandbox, err)
 	}
 	if statusErr := r.markResourceResolved(ctx, assigned); statusErr != nil {
 		return ctrl.Result{}, statusErr
@@ -223,6 +272,10 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 				return ctrl.Result{}, statusErr
 			}
 			return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+		}
+		var affinityErr *placement.AffinityRejectionError
+		if errors.As(err, &affinityErr) {
+			return r.handleEnsureAffinityRejection(ctx, orchestrator, assigned, affinityErr)
 		}
 		if explicitReschedule(err) {
 			// A CRD-first assignment is a durable creation fact. Move directly
