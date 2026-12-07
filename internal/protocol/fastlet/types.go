@@ -564,13 +564,14 @@ type SetDrainingRequest struct {
 }
 
 type SetDrainingResponse struct {
-	Draining      bool             `json:"draining"`
-	DrainID       string           `json:"drainId,omitempty"`
-	FastletPodUID string           `json:"fastletPodUid,omitempty"`
-	Admission     *AdmissionStatus `json:"admission,omitempty"`
-	Recovering    bool             `json:"recovering"`
-	RuntimeReady  bool             `json:"runtimeReady"`
-	Error         *FastletError    `json:"error,omitempty"`
+	Draining              bool             `json:"draining"`
+	DrainID               string           `json:"drainId,omitempty"`
+	FastletPodUID         string           `json:"fastletPodUid,omitempty"`
+	Admission             *AdmissionStatus `json:"admission,omitempty"`
+	ActivePublishingTasks int              `json:"activePublishingTasks,omitempty"`
+	Recovering            bool             `json:"recovering"`
+	RuntimeReady          bool             `json:"runtimeReady"`
+	Error                 *FastletError    `json:"error,omitempty"`
 }
 
 type RuntimeDiagnostics struct {

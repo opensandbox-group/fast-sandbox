@@ -786,5 +786,6 @@ func (m *SandboxManager) FastletPodUID() string {
 }
 
 func (m *SandboxManager) Close() error {
+	m.cancelPublishingTasksForShutdown()
 	return m.runtime.Close()
 }

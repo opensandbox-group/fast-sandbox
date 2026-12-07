@@ -72,7 +72,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	// Publishing or Paused under spec.state=Paused.
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
 		(sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused) {
-		if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
+		if err := checkPauseExpectedGeneration(sandbox, request.RequestId, request.ExpectedGeneration); err != nil {
 			return nil, err
 		}
 		return &fastpathv2.PauseSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
@@ -91,7 +91,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 	pauseCtx, cancelPause := context.WithTimeout(ctx, defaultFastPathPauseTimeout)
 	defer cancelPause()
 
-	updated, err := s.patchSandboxState(pauseCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	updated, err := s.patchSandboxState(pauseCtx, sandbox, apiv1alpha2.SandboxStatePaused, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
 	if err != nil {
 		return nil, err
 	}
@@ -482,6 +482,7 @@ func (s *Server) rollbackPauseState(ctx context.Context, paused *apiv1alpha2.San
 			delete(current.Annotations, assignment.AnnotationTraceParent)
 			delete(current.Annotations, assignment.AnnotationTraceState)
 			delete(current.Annotations, assignment.AnnotationTraceTarget)
+			delete(current.Annotations, assignment.AnnotationPauseFence)
 		}
 		return s.K8sClient.Update(rollbackCtx, &current)
 	})
@@ -681,7 +682,7 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 			return nil, grpcResumeAffinityError(err)
 		}
 	}
-	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
 	if err != nil {
 		return nil, err
 	}
@@ -716,11 +717,67 @@ func grpcResumeAffinityError(err error) error {
 	return status.Error(codes.FailedPrecondition, err.Error())
 }
 
+// checkPauseExpectedGeneration allows an idempotent PauseSandbox replay when
+// spec.state=Paused was already committed by the same request_id from
+// expectedGeneration (which incremented metadata.generation to G+1).
+func checkPauseExpectedGeneration(sandbox *apiv1alpha2.Sandbox, requestID string, expectedGeneration int64) error {
+	if err := checkExpectedGeneration(sandbox, expectedGeneration); err == nil {
+		return nil
+	} else if assignment.MatchesPauseFence(sandbox, requestID, expectedGeneration) {
+		return nil
+	} else {
+		return err
+	}
+}
+
+func applyPauseFenceAnnotation(current *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string) error {
+	if state == apiv1alpha2.SandboxStatePaused && requestID != "" && current.Generation > 0 {
+		encodedFence, err := assignment.EncodePauseFence(assignment.PauseFence{
+			RequestID:     requestID,
+			PreGeneration: current.Generation,
+		})
+		if err != nil {
+			return err
+		}
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		current.Annotations[assignment.AnnotationPauseFence] = encodedFence
+		return nil
+	}
+	if current.Annotations != nil {
+		delete(current.Annotations, assignment.AnnotationPauseFence)
+	}
+	return nil
+}
+
+func applyStateTraceAnnotations(ctx context.Context, current *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState) {
+	if oteltrace.SpanContextFromContext(ctx).IsSampled() {
+		requestTrace := observability.TraceFromContext(ctx)
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		current.Annotations[assignment.AnnotationTraceParent] = requestTrace.Parent
+		if requestTrace.State != "" {
+			current.Annotations[assignment.AnnotationTraceState] = requestTrace.State
+		} else {
+			delete(current.Annotations, assignment.AnnotationTraceState)
+		}
+		current.Annotations[assignment.AnnotationTraceTarget] = string(state)
+		return
+	}
+	if current.Annotations != nil {
+		delete(current.Annotations, assignment.AnnotationTraceParent)
+		delete(current.Annotations, assignment.AnnotationTraceState)
+		delete(current.Annotations, assignment.AnnotationTraceTarget)
+	}
+}
+
 // patchSandboxState compare-and-set patches spec.state, fenced by the
 // optional expected generation and UID. A no-op patch (state already
 // desired) still returns the current object, which makes both RPCs replay
 // safe.
-func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, expectedGeneration int64, expectedUID string) (*apiv1alpha2.Sandbox, error) {
+func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64, expectedUID string) (*apiv1alpha2.Sandbox, error) {
 	key := client.ObjectKeyFromObject(sandbox)
 	var updated apiv1alpha2.Sandbox
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -728,7 +785,11 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
 			return err
 		}
-		if err := checkExpectedGeneration(&current, expectedGeneration); err != nil {
+		if state == apiv1alpha2.SandboxStatePaused {
+			if err := checkPauseExpectedGeneration(&current, requestID, expectedGeneration); err != nil {
+				return err
+			}
+		} else if err := checkExpectedGeneration(&current, expectedGeneration); err != nil {
 			return err
 		}
 		if err := checkReferenceUID(&current, expectedUID); err != nil {
@@ -739,26 +800,10 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 			return nil
 		}
 		current.Spec.State = state
-		// Persist a sampled request trace for the asynchronous reconciler
-		// transition; clear stale annotations on unsampled transitions so an
-		// earlier request's trace never leaks into this transition.
-		if oteltrace.SpanContextFromContext(ctx).IsSampled() {
-			requestTrace := observability.TraceFromContext(ctx)
-			if current.Annotations == nil {
-				current.Annotations = map[string]string{}
-			}
-			current.Annotations[assignment.AnnotationTraceParent] = requestTrace.Parent
-			if requestTrace.State != "" {
-				current.Annotations[assignment.AnnotationTraceState] = requestTrace.State
-			} else {
-				delete(current.Annotations, assignment.AnnotationTraceState)
-			}
-			current.Annotations[assignment.AnnotationTraceTarget] = string(state)
-		} else if current.Annotations != nil {
-			delete(current.Annotations, assignment.AnnotationTraceParent)
-			delete(current.Annotations, assignment.AnnotationTraceState)
-			delete(current.Annotations, assignment.AnnotationTraceTarget)
+		if err := applyPauseFenceAnnotation(&current, state, requestID); err != nil {
+			return err
 		}
+		applyStateTraceAnnotations(ctx, &current, state)
 		if err := s.K8sClient.Update(ctx, &current); err != nil {
 			return err
 		}

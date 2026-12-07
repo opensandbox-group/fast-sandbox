@@ -319,7 +319,7 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	registry := placement.NewInMemoryRegistry()
 	server.Orchestrator.Registry = registry
 
-	seedFastlet := func(name, podUID, poolName string, used, capacity int, draining bool) {
+	seedFastlet := func(name, podUID, poolName string, used, capacity int, runtimeReady, draining bool) {
 		now := time.Now()
 		params, err := server.Orchestrator.ResolveRuntime(context.Background(), &apiv1alpha2.Sandbox{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "probe"},
@@ -350,7 +350,7 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 		require.NoError(t, registry.ApplyHeartbeat(info.ID, podUID, &fastletapi.HeartbeatResponse{
 			FastletStatus: fastletapi.FastletStatus{
 				FastletPodUID:       podUID,
-				RuntimeReady:        true,
+				RuntimeReady:        runtimeReady,
 				InfraReady:          true,
 				Draining:            draining,
 				RuntimeProfileHash:  params.RuntimeProfileHash,
@@ -413,15 +413,15 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	assertSpecStillPaused(t)
 
 	// 2. Incompatible (different pool) -> FailedPrecondition.
-	seedFastlet("fastlet-src", "pod-src", "other-pool", 0, 10, false)
+	seedFastlet("fastlet-src", "pod-src", "other-pool", 0, 10, true, false)
 	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
 		Sandbox: expectedReference("pub-sbx", "default"),
 	})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	assertSpecStillPaused(t)
 
-	// 3. NotReady / draining -> Unavailable.
-	seedFastlet("fastlet-src", "pod-src", "pool-a", 0, 10, true)
+	// 3. NotReady (runtime not ready) -> Unavailable.
+	seedFastlet("fastlet-src", "pod-src", "pool-a", 0, 10, false, false)
 	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
 		Sandbox: expectedReference("pub-sbx", "default"),
 	})
@@ -429,15 +429,15 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	assertSpecStillPaused(t)
 
 	// 4. Full -> ResourceExhausted.
-	seedFastlet("fastlet-src", "pod-src", "pool-a", 10, 10, false)
+	seedFastlet("fastlet-src", "pod-src", "pool-a", 10, 10, true, false)
 	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
 		Sandbox: expectedReference("pub-sbx", "default"),
 	})
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	assertSpecStillPaused(t)
 
-	// 5. Eligible -> succeeds and patches spec.state=Running.
-	seedFastlet("fastlet-src", "pod-src", "pool-a", 2, 10, false)
+	// 5. Eligible (including a draining producing Fastlet with free capacity) -> succeeds and patches spec.state=Running.
+	seedFastlet("fastlet-src", "pod-src", "pool-a", 2, 10, true, true)
 	resp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
 		Sandbox:              expectedReference("pub-sbx", "default"),
 		ExpectedCheckpointId: "ckpt-pub-1",
@@ -797,4 +797,95 @@ func TestWaitFastPathRuntimeDeletedAndGrpcResumeAffinityErrorMappings(t *testing
 		err = waitFastPathRuntimeDeleted(context.Background(), server.Orchestrator, &sbx)
 		require.Equal(t, codes.Unavailable, status.Code(err))
 	})
+}
+
+func TestPauseSandboxGenerationFencedIdempotentReplay(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sbx-pause-fence"))
+	require.NoError(t, err)
+
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-pause-fence"}
+	var sbx apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Generation = 5
+	require.NoError(t, k8sClient.Update(context.Background(), &sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Status.Runtime.State = apiv1alpha2.RuntimeReady
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &sbx))
+
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-fence",
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/ckpt@sha256:fence1",
+				ArtifactDigest:  "fence1",
+				SizeBytes:       1024,
+			},
+		}, nil
+	}
+
+	resp, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, resp.Sandbox.Runtime.State)
+
+	// Simulate Kubernetes API server bumping metadata.generation from 5 -> 6 on spec.state=Paused.
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	require.NotEmpty(t, sbx.Annotations[assignment.AnnotationPauseFence])
+	sbx.Generation = 6
+	require.NoError(t, k8sClient.Update(context.Background(), &sbx))
+
+	// Replay with same request_id and original expected_generation=5 succeeds idempotently.
+	replay, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(6), replay.Generation)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, replay.Sandbox.Runtime.State)
+
+	// Different request_id or omitted request_id with expected_generation=5 must fail closed with Aborted.
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-2",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	// A subsequent spec edit bumping generation to 7 invalidates replay of generation 5.
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Generation = 7
+	require.NoError(t, k8sClient.Update(context.Background(), &sbx))
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	// ResumeSandbox clears AnnotationPauseFence.
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Status.Runtime.Checkpoint.PublishState = apiv1alpha2.CheckpointPublishStatePublished
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &sbx))
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		RequestId:          "req-resume-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 7,
+	})
+	require.NoError(t, err)
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	require.Empty(t, sbx.Annotations[assignment.AnnotationPauseFence])
 }

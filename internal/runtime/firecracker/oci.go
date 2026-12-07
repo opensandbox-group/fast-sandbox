@@ -216,7 +216,7 @@ func redactOCIRegistryCredential(message string, credential registryconfig.Crede
 	return strings.NewReplacer(replacements...).Replace(message)
 }
 
-func (d *Driver) attachOCI(ctx context.Context, id, image string, localOnly bool) (rootfs, vmstate, memory string, resultErr error) {
+func (d *Driver) attachOCIInNamespace(ctx context.Context, id, image string, localOnly bool, namespace string) (rootfs, vmstate, memory string, resultErr error) {
 	invocation, err := d.ociTemplateInput(image, id)
 	if err != nil {
 		return "", "", "", err
@@ -244,6 +244,9 @@ func (d *Driver) attachOCI(ctx context.Context, id, image string, localOnly bool
 	args := append(invocation.args, "create", "--prepare-only")
 	if localOnly {
 		args = append(args, "--local-manifest-only")
+		if namespace != "" {
+			args = append(args, "--namespace", namespace)
+		}
 	}
 	args = append(args, "-f", file)
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
@@ -299,7 +302,7 @@ func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference str
 		return attachment, err
 	}
 	var err error
-	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCI(ctx, id, reference, config.Desired.LocalOnly)
+	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCIInNamespace(ctx, id, reference, config.Desired.LocalOnly, config.Identity.Namespace)
 	if err != nil {
 		return attachment, err
 	}

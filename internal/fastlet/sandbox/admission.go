@@ -225,7 +225,7 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 	if tombstone, found := m.tombstones[identity.SandboxUID]; found && identityAtOrBefore(identity.InstanceGeneration, identity.AssignmentAttempt, tombstone) {
 		return reject(fastletError(fastletapi.ErrorGenerationFenced, "Sandbox generation was already deleted", false), fastletapi.CreateDispositionGenerationFenced)
 	}
-	if m.draining {
+	if m.draining && !req.Sandbox.LocalOnly {
 		return reject(fastletError(fastletapi.ErrorDraining, m.drainReason, true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
 	if result.admission.Used >= m.capacity {
@@ -768,6 +768,19 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	if report.State != runtimecatalog.CapabilityReady {
 		return fmt.Errorf("runtime capability is not ready: %s: %s", report.Reason, report.Message)
 	}
+	var recoveredPublishes []RecoveredPublishingTask
+	publishRecoverer, hasPublishRecoverer := m.runtime.(SnapshotPublishRecoverer)
+	if hasPublishRecoverer {
+		// Reconcile durable .publish-task.json records BEFORE RecoverRuntimeResources
+		// runs orphan staging cleanup or cache trimming so live Publishing pins are
+		// protected across unexpected same-Pod restarts.
+		tasks, recErr := publishRecoverer.RecoverPublishingTasks(ctx)
+		if recErr != nil {
+			klog.ErrorS(recErr, "publishing task recovery deferred; preserving staging for retry")
+		} else {
+			recoveredPublishes = tasks
+		}
+	}
 	if recoverer, ok := m.runtime.(RuntimeResourceRecoverer); ok {
 		retireOwner := func(retireCtx context.Context, metadata *SandboxMetadata) error {
 			if metadata == nil {
@@ -860,10 +873,16 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	for sandboxUID, message := range recoveredMessages {
 		m.runtimeMessages[sandboxUID] = message
 	}
+	resumeTasks := m.installRecoveredPublishingTasksLocked(recoveredPublishes)
 	m.recovering = false
 	m.runtimeReady = true
 	m.routeReady = m.routePublisher == nil || !pendingInfra
 	m.mu.Unlock()
+	if hasPublishRecoverer {
+		for _, task := range resumeTasks {
+			go m.runRecoveredPublishWorker(publishRecoverer, task)
+		}
+	}
 	for _, metadata := range recovered {
 		if metadata.Phase == sandboxStateRuntimeFailed || metadata.RecoveryRequired {
 			continue
@@ -874,6 +893,49 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 		}
 	}
 	return nil
+}
+
+func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask) []*snapshotTask {
+	var resumeTasks []*snapshotTask
+	for _, rec := range recovered {
+		if rec.Identity.SnapshotUID == "" || rec.SnapshotID == "" {
+			continue
+		}
+		if _, exists := m.snapshots[rec.Identity.SnapshotUID]; exists {
+			continue
+		}
+		resCopy := rec.Result
+		task := &snapshotTask{
+			mode:            fastletapi.NormalizeSnapshotMode(rec.Mode),
+			identity:        rec.Identity,
+			kind:            rec.Kind,
+			templateName:    rec.TemplateName,
+			snapshotID:      rec.SnapshotID,
+			result:          &resCopy,
+			localConsumable: rec.LocalConsumable,
+			startedAt:       m.clock.Now(),
+			consumableCh:    make(chan struct{}),
+		}
+		switch {
+		case rec.FailedMessage != "":
+			task.phase = fastletapi.SnapshotPhaseFailed
+			task.reason = rec.FailedReason
+			task.message = rec.FailedMessage
+			task.localConsumable = false
+			task.completedAt = m.clock.Now()
+		case rec.AlreadyPublished:
+			task.phase = fastletapi.SnapshotPhaseSucceeded
+			task.message = "artifact published before Fastlet restart; retaining local pins until acknowledged"
+			task.completedAt = m.clock.Now()
+		default:
+			task.phase = fastletapi.SnapshotPhasePublishing
+			task.message = "reconstructed after Fastlet restart; resuming upload to artifact store"
+			resumeTasks = append(resumeTasks, task)
+		}
+		task.markConsumable()
+		m.snapshots[rec.Identity.SnapshotUID] = task
+	}
+	return resumeTasks
 }
 
 func (m *SandboxManager) runtimeResourceAvailable() bool {
@@ -912,7 +974,8 @@ func (m *SandboxManager) SetDraining(req *fastletapi.SetDrainingRequest) (*fastl
 	admission := m.admissionStatusLocked()
 	return &fastletapi.SetDrainingResponse{
 		Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: m.fastletPodUID,
-		Admission: &admission, Recovering: m.recovering, RuntimeReady: m.runtimeReady,
+		Admission: &admission, ActivePublishingTasks: m.activePublishingTasksLocked(),
+		Recovering: m.recovering, RuntimeReady: m.runtimeReady,
 	}, nil
 }
 

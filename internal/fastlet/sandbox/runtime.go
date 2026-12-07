@@ -22,6 +22,8 @@ type RuntimeSnapshotter = runtimecontract.Snapshotter
 type SnapshotResult = runtimecontract.SnapshotResult
 type SnapshotPublishingInfo = runtimecontract.SnapshotPublishingInfo
 type RuntimeSnapshotInput = runtimecontract.SnapshotInput
+type RecoveredPublishingTask = runtimecontract.RecoveredPublishingTask
+type SnapshotPublishRecoverer = runtimecontract.SnapshotPublishRecoverer
 
 const (
 	ImageDelivering = runtimecontract.ImageDelivering

@@ -69,3 +69,28 @@ func TestPlacementAffinityAnnotationRoundTripAndValidation(t *testing.T) {
 	_, err = ParsePlacementAffinity(`{"mode":"Required","fastletName":"fastlet-1"}`)
 	require.Error(t, err)
 }
+
+func TestPauseFenceEncodeParseAndMatch(t *testing.T) {
+	encoded, err := EncodePauseFence(PauseFence{RequestID: "req-pause-1", PreGeneration: 5})
+	require.NoError(t, err)
+	parsed, err := ParsePauseFence(encoded)
+	require.NoError(t, err)
+	require.Equal(t, &PauseFence{RequestID: "req-pause-1", PreGeneration: 5}, parsed)
+
+	sbx := &apiv1alpha2.Sandbox{}
+	sbx.Spec.State = apiv1alpha2.SandboxStatePaused
+	sbx.Generation = 6
+	sbx.Annotations = map[string]string{AnnotationPauseFence: encoded}
+
+	require.True(t, MatchesPauseFence(sbx, "req-pause-1", 5), "G -> G+1 with same request_id matches")
+	require.False(t, MatchesPauseFence(sbx, "req-pause-2", 5), "different request_id must fail closed")
+	require.False(t, MatchesPauseFence(sbx, "", 5), "empty request_id must fail closed")
+	require.False(t, MatchesPauseFence(sbx, "req-pause-1", 4), "wrong expected generation must fail closed")
+
+	sbx.Generation = 7
+	require.False(t, MatchesPauseFence(sbx, "req-pause-1", 5), "subsequent spec mutation G+2 must fail closed")
+
+	sbx.Generation = 6
+	sbx.Spec.State = apiv1alpha2.SandboxStateRunning
+	require.False(t, MatchesPauseFence(sbx, "req-pause-1", 5), "Running spec.state never matches pause fence")
+}

@@ -1675,6 +1675,13 @@ func TestDrainingRejectsNewEnsureButKeepsExistingSandboxIdempotent(t *testing.T)
 
 	_, err = manager.CreateSandbox(context.Background(), ensureRequest("sandbox-b", 1, 1))
 	requireFastletCode(t, err, fastletapi.ErrorDraining)
+
+	// Promised LocalOnly hard-affinity creates/resumes are allowed while draining if capacity remains.
+	localOnlyReq := ensureRequest("sandbox-local-only-drain", 1, 1)
+	localOnlyReq.Sandbox.LocalOnly = true
+	localOnlyResp, err := manager.CreateSandbox(context.Background(), localOnlyReq)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.CreateDispositionCreated, localOnlyResp.Disposition)
 }
 
 func TestSetDrainingReturnsAtomicSnapshotAndFencesAttempt(t *testing.T) {

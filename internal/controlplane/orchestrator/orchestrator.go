@@ -344,6 +344,11 @@ func (o *Orchestrator) selectCandidates(request placement.CandidateRequest) ([]p
 	if request.Now.IsZero() {
 		request.Now = o.now()
 	}
+	if request.Affinity.Mode == placement.AffinityRequired {
+		// Promised LocalOnly creates/resumes for in-flight Publishing artifacts
+		// may still land on a draining producing Fastlet while capacity remains.
+		request.AllowDraining = true
+	}
 	k := o.TopK
 	if k <= 0 {
 		k = 3

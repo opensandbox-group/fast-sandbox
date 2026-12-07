@@ -1169,3 +1169,78 @@ func (*controllerRegistry) ApplyHeartbeat(placement.FastletID, string, *fastleta
 func (*controllerFastlet) Heartbeat(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
 	return &fastletapi.HeartbeatResponse{}, nil
 }
+
+func TestSandboxReconcilerReleasesPlacementAffinityAfterSnapshotSucceeded(t *testing.T) {
+	reconciler, registry, _, sandbox := newControllerHarness(t)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+
+	manifestRef := "oci://registry.example/ns/templates@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{Mode: apiv1alpha2.SandboxSnapshotModeFull},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     manifestRef,
+		},
+	}
+	require.NoError(t, reconciler.Create(context.Background(), snap))
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.Image = manifestRef
+	current.Spec.FailurePolicy = apiv1alpha2.FailurePolicyAutoRecreate
+	current.Spec.RecoveryTimeoutSeconds = 1
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(current, assignment.PlacementAffinity{
+		Mode:               assignment.PlacementAffinityModeRequired,
+		FastletName:        "fastlet-a",
+		FastletPodUID:      "pod-a",
+		SourceSnapshotName: "snap-pub",
+		SourceManifestRef:  manifestRef,
+	}))
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	// While snapshot is still Publishing, affinity annotation stays pinned.
+	reconcileTwice(t, reconciler, sandbox.Name)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+	require.NotEmpty(t, current.Annotations[assignment.AnnotationPlacementAffinity])
+
+	// Once source snapshot transitions to Succeeded, reconcile clears AnnotationPlacementAffinity.
+	snap.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseSucceeded
+	require.NoError(t, reconciler.Update(context.Background(), snap))
+
+	_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Empty(t, current.Annotations[assignment.AnnotationPlacementAffinity], "bootstrap affinity must be released after source snapshot succeeds")
+
+	// After producing Pod fastlet-a is lost under AutoRecreate, Sandbox freely schedules onto fastlet-b.
+	second := placement.FastletInfo{
+		ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
+		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
+		ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1", InfraReady: true,
+	}
+	registry.candidates = []placement.FastletInfo{second}
+	registry.fastlets = map[placement.FastletID]placement.FastletInfo{second.ID: second}
+	require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
+	}))
+	var oldPod corev1.Pod
+	require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &oldPod))
+	require.NoError(t, reconciler.Delete(context.Background(), &oldPod))
+
+	now := time.Now()
+	reconciler.Now = func() time.Time { return now }
+	_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	now = now.Add(2 * time.Second)
+	_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	reconcileTwice(t, reconciler, sandbox.Name)
+
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, "fastlet-b", current.Status.Placement.FastletName)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+}

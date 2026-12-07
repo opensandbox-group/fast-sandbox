@@ -633,13 +633,19 @@ func TestCheckResumeAffinityPublishingPrecheck(t *testing.T) {
 	require.ErrorAs(t, err, &rejErr)
 	require.Equal(t, placement.AffinityFastletFull, rejErr.Reason)
 
-	// Draining pinned fastlet -> AffinityFastletNotReady.
-	draining := seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 0, 10, "alpine:latest")
-	draining.DrainRequested = true
-	registry.UpsertPod(draining)
+	// Not-ready pinned fastlet -> AffinityFastletNotReady.
+	notReady := seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 0, 10, "alpine:latest")
+	notReady.PodReady = false
+	registry.UpsertPod(notReady)
 	err = o.CheckResumeAffinity(context.Background(), sandbox)
 	require.ErrorAs(t, err, &rejErr)
 	require.Equal(t, placement.AffinityFastletNotReady, rejErr.Reason)
+
+	// Draining pinned fastlet with free capacity is still eligible for promised LocalOnly resume.
+	draining := seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 0, 10, "alpine:latest")
+	draining.DrainRequested = true
+	registry.UpsertPod(draining)
+	require.NoError(t, o.CheckResumeAffinity(context.Background(), sandbox))
 
 	// Eligible pinned fastlet -> succeeds with zero side effects on Sandbox.
 	seedInMemoryFastlet(t, registry, params, "fastlet-pinned", 1, 10, "alpine:latest")

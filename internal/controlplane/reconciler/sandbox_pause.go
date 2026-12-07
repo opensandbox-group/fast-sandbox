@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,6 +22,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
+	"oras.land/oras-go/v2/errdef"
+	"oras.land/oras-go/v2/registry/remote/auth"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -28,7 +31,9 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/observability"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 )
 
 // PauseRetryInterval back off a pause attempt that failed transiently
@@ -37,6 +42,7 @@ import (
 const (
 	PauseRetryInterval       = 5 * time.Second
 	PausePollInitialInterval = 100 * time.Millisecond
+	remoteCheckpointProbeTTL = 10 * time.Second
 
 	ReasonCheckpointPublishLost      = "CheckpointPublishLost"
 	ReasonAffinityFastletUnavailable = "AffinityFastletUnavailable"
@@ -163,11 +169,90 @@ const (
 	publishingProbeLost
 )
 
+func (r *SandboxReconciler) probeRemoteOCICheckpoint(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus) (bool, error) {
+	if r.ProbeRemoteCheckpoint != nil {
+		return r.ProbeRemoteCheckpoint(ctx, sandbox, checkpoint)
+	}
+	if sandbox == nil || checkpoint == nil || !strings.HasPrefix(checkpoint.ManifestRef, ocitemplate.Prefix) {
+		return false, nil
+	}
+	if err := ocitemplate.ValidateDigestReference(checkpoint.ManifestRef, checkpoint.ArtifactDigest); err != nil {
+		return false, nil
+	}
+	var secret corev1.Secret
+	err := r.Get(ctx, client.ObjectKey{Namespace: sandbox.Namespace, Name: registrySecretName(sandbox.Spec.PoolRef)}, &secret)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	compiled, err := registryconfig.ParseCompiled(secret.Data[registryconfig.SecretKey])
+	if err != nil {
+		return false, err
+	}
+	credentials := func(_ context.Context, reference string) (auth.Credential, error) {
+		value, _ := compiled.Match(reference)
+		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
+	}
+	var options []ocitemplate.RepositoryOption
+	if matched, ok := compiled.Match(strings.TrimPrefix(checkpoint.ManifestRef, ocitemplate.Prefix)); ok && matched.PlainHTTP {
+		options = append(options, ocitemplate.WithPlainHTTP(true))
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, remoteCheckpointProbeTTL)
+	defer cancel()
+	repo, ref, err := ocitemplate.Repository(checkpoint.ManifestRef, credentials, options...)
+	if err != nil {
+		return false, err
+	}
+	if _, err := ocitemplate.ResolveFrom(probeCtx, ref, repo); err != nil {
+		if errors.Is(err, errdef.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// handlePublishingCheckpointLoss probes the remote OCI registry before
+// declaring permanent CheckpointPublishLost. If PushPrepared already committed
+// the immutable manifest before the Fastlet Pod restarted or died, promote the
+// checkpoint to Published instead of stranding the Sandbox.
+func (r *SandboxReconciler) handlePublishingCheckpointLoss(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	checkpoint *apiv1alpha2.CheckpointStatus,
+	lostMessage string,
+	forPause bool,
+) (ctrl.Result, error) {
+	if checkpoint != nil {
+		published, probeErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+		if probeErr != nil {
+			klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently; deferring CheckpointPublishLost",
+				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", probeErr.Error())
+			return ctrl.Result{RequeueAfter: PauseRetryInterval}, nil
+		}
+		if published {
+			klog.FromContext(ctx).Info("remote OCI probe confirmed publishing checkpoint is durable; promoting to Published",
+				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
+			if forPause {
+				return r.finalizePublishedPause(ctx, orchestrator, sandbox, checkpoint, nil)
+			}
+			if _, err := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, nil); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{Requeue: true}, nil
+		}
+	}
+	return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMessage)
+}
+
 // probePublishingCheckpoint inspects a Publishing checkpoint on its producing
 // Fastlet during resume. Succeeded promotes the checkpoint to Published so
-// placement relaxes to Preferred; terminal Failed or NotFound reports the
-// upload as permanently lost so blocked retries mark CheckpointPublishLost
-// instead of spinning in Resuming forever.
+// placement relaxes to Preferred; terminal Failed or NotFound probes the remote
+// OCI registry first and only reports permanent loss when remote verification
+// confirms the artifact was not published.
 func (r *SandboxReconciler) probePublishingCheckpoint(
 	ctx context.Context,
 	orchestrator *orchestration.Orchestrator,
@@ -180,6 +265,19 @@ func (r *SandboxReconciler) probePublishingCheckpoint(
 	observed, err := orchestrator.ObserveCheckpoint(ctx, sandbox, checkpoint.CheckpointID)
 	if err != nil {
 		if orchestration.IsNotFound(err) {
+			published, remoteErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+			if remoteErr != nil {
+				klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently after Fastlet NotFound",
+					"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", remoteErr.Error())
+				return sandbox, publishingProbeInProgress, "", nil
+			}
+			if published {
+				updated, promoteErr := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, nil)
+				if promoteErr != nil {
+					return nil, publishingProbeInProgress, "", promoteErr
+				}
+				return updated, publishingProbePromoted, "", nil
+			}
 			return sandbox, publishingProbeLost, "Producing Fastlet no longer reports the publishing checkpoint task", nil
 		}
 		return sandbox, publishingProbeInProgress, "", nil //nolint:nilerr // transient/unavailable probe leaves normal affinity and pod-loss classification in charge
@@ -197,6 +295,19 @@ func (r *SandboxReconciler) probePublishingCheckpoint(
 			"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
 		return updated, publishingProbePromoted, "", nil
 	case fastletapi.SnapshotPhaseFailed:
+		published, remoteErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+		if remoteErr != nil {
+			klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently after Fastlet Failed",
+				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", remoteErr.Error())
+			return sandbox, publishingProbeInProgress, "", nil
+		}
+		if published {
+			updated, promoteErr := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, observed)
+			if promoteErr != nil {
+				return nil, publishingProbeInProgress, "", promoteErr
+			}
+			return updated, publishingProbePromoted, "", nil
+		}
 		cleanupCheckpointTaskBestEffort(ctx, orchestrator, sandbox, checkpoint.CheckpointID, "Failed publishing checkpoint task cleanup deferred")
 		message := observed.Message
 		if message == "" {
@@ -347,15 +458,16 @@ func (r *SandboxReconciler) finalizePublishedPause(ctx context.Context, orchestr
 
 func (r *SandboxReconciler) handlePublishingObserveError(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus, err error) (ctrl.Result, error) {
 	if orchestration.IsNotFound(err) {
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, "Producing Fastlet no longer reports the publishing checkpoint task")
+		return r.handlePublishingCheckpointLoss(ctx, orchestrator, sandbox, checkpoint,
+			"Producing Fastlet no longer reports the publishing checkpoint task", true)
 	}
 	lost, podErr := r.checkpointPodLost(ctx, sandbox)
 	if podErr != nil {
 		return ctrl.Result{}, podErr
 	}
 	if lost {
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox,
-			fmt.Sprintf("Producing Fastlet Pod %s was deleted or replaced before checkpoint upload completed", checkpoint.FastletName))
+		return r.handlePublishingCheckpointLoss(ctx, orchestrator, sandbox, checkpoint,
+			fmt.Sprintf("Producing Fastlet Pod %s was deleted or replaced before checkpoint upload completed", checkpoint.FastletName), true)
 	}
 	klog.FromContext(ctx).V(2).Info("publishing checkpoint observation failed transiently; retrying",
 		"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", err.Error())
@@ -395,7 +507,7 @@ func (r *SandboxReconciler) reconcilePublishingPause(ctx context.Context, orches
 		if message == "" {
 			message = "Checkpoint background upload failed after runtime release"
 		}
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, message)
+		return r.handlePublishingCheckpointLoss(ctx, orchestrator, sandbox, checkpoint, message, true)
 	default:
 		return ctrl.Result{RequeueAfter: pausePollInterval(checkpoint.PausedAt, r.now(), ObservationPollInterval)}, nil
 	}

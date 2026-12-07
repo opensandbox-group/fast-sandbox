@@ -147,12 +147,16 @@ type Driver struct {
 	// Initialize, enabling strict reflink policy for frozen upper captures by
 	// default on qualified nodes. Guarded by mu.
 	reflinkQualified bool
-	// publishingMu guards concurrent OCI pre-publish pin accounting.
+	// publishingMu guards concurrent OCI pre-publish pin accounting and recovery state.
 	publishingMu          sync.Mutex
 	publishingTasks       int
 	publishingPinnedBytes int64
 	maxPublishingTasks    int
 	maxPublishingPinBytes int64
+	retainedPins          map[string]retainedPublishingPin
+	postPublishPinTTL     time.Duration
+	protectedStaging      map[string]struct{}
+	recoveredPublishes    map[string]*recoveredOCIPublish
 	// ociPushRetryInitial and ociPushRetryMax tune checkpoint upload retries
 	// while locally pinned; zero values select the package defaults.
 	ociPushRetryInitial time.Duration
@@ -1402,6 +1406,9 @@ func (d *Driver) reclaimOrphanedSnapshotStaging(ctx context.Context, stateRoot, 
 			continue
 		}
 		staging := filepath.Join(stagingRoot, entry.Name())
+		if d.isStagingProtected(staging) {
+			continue
+		}
 		if cleanupErr := d.cleanupSnapshotStaging(ctx, staging); cleanupErr != nil {
 			klog.ErrorS(cleanupErr, "reclaim orphaned snapshot staging failed", "staging", staging)
 		}

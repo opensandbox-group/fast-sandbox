@@ -211,6 +211,14 @@ func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapsh
 		return ctrl.Result{}, err
 	}
 	if fastletapi.SnapshotPhaseTerminal(observed.Phase) {
+		// Acknowledge terminal publication on Fastlet so pre-publish local
+		// cache pins and staging directories are released promptly.
+		if delErr := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox); delErr != nil {
+			var failure *fastletapi.FastletError
+			if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+				klog.FromContext(ctx).Error(delErr, "Terminal snapshot task cleanup deferred", "snapshot", snapshot.Name)
+			}
+		}
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil
@@ -235,6 +243,14 @@ func (r *SandboxSnapshotReconciler) reconcileObserve(ctx context.Context, snapsh
 		return ctrl.Result{}, err
 	}
 	if fastletapi.SnapshotPhaseTerminal(observed.Phase) {
+		// Acknowledge terminal publication on Fastlet so pre-publish local
+		// cache pins and staging directories are released promptly.
+		if delErr := r.Orchestrator.DeleteSnapshot(ctx, snapshot, sandbox); delErr != nil {
+			var failure *fastletapi.FastletError
+			if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+				klog.FromContext(ctx).Error(delErr, "Terminal snapshot task cleanup deferred", "snapshot", snapshot.Name)
+			}
+		}
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil

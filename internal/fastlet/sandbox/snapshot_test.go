@@ -789,3 +789,185 @@ func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testin
 		}, 2*time.Second, 10*time.Millisecond)
 	})
 }
+
+func TestEarlyReleasedCheckpointDetachesFromWorkerTimeoutAndReportsDrainTasks(t *testing.T) {
+	origTimeout := snapshotWorkerTimeout
+	snapshotWorkerTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { snapshotWorkerTimeout = origTimeout })
+
+	t.Run("checkpoint-outlives-capture-timeout-and-blocks-drain-until-ack", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:    "oci://r.example/ns/ckpt@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+			ArtifactDigest: "1111111111111111111111111111111111111111111111111111111111111111",
+			SizeBytes:      2048, Mode: fastletapi.SnapshotModeFull, LocalConsumable: true,
+		}
+		manager := newSnapshotManager(t, runtime)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-long-upload"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+		require.True(t, resp.Snapshot.LocalConsumable)
+
+		// Drain reports ActivePublishingTasks == 1 while upload is in flight.
+		drainResp, err := manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, DrainID: "drain-1", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, drainResp.ActivePublishingTasks)
+
+		// Wait past snapshotWorkerTimeout (80ms) — checkpoint upload must NOT abort.
+		time.Sleep(150 * time.Millisecond)
+		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-long-upload")})
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, inspected.Snapshot.Phase)
+
+		close(runtime.block)
+		require.Eventually(t, func() bool {
+			obs, obsErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-long-upload")})
+			return obsErr == nil && obs.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// Still reports ActivePublishingTasks == 1 until control-plane ack calls DeleteSnapshot.
+		drainResp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, DrainID: "drain-1", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, drainResp.ActivePublishingTasks)
+
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{Identity: snapshotIdentityFor("ckpt-long-upload")})
+		require.NoError(t, err)
+
+		drainResp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, DrainID: "drain-1", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.Zero(t, drainResp.ActivePublishingTasks)
+	})
+}
+
+type stubPublishRecovererRuntime struct {
+	*snapshotRuntime
+	recovered    []RecoveredPublishingTask
+	resumeCh     chan string
+	resumeBlock  chan struct{}
+	resumeResult *SnapshotResult
+	resumeErr    error
+}
+
+func (r *stubPublishRecovererRuntime) RecoverPublishingTasks(_ context.Context) ([]RecoveredPublishingTask, error) {
+	return r.recovered, nil
+}
+
+func (r *stubPublishRecovererRuntime) ResumePublishingTask(ctx context.Context, snapshotID string) (*SnapshotResult, error) {
+	if r.resumeCh != nil {
+		r.resumeCh <- snapshotID
+	}
+	if r.resumeBlock != nil {
+		select {
+		case <-r.resumeBlock:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if r.resumeErr != nil {
+		return nil, r.resumeErr
+	}
+	return r.resumeResult, nil
+}
+
+func TestRecoverReconstructsPublishingTasksAndResumesUpload(t *testing.T) {
+	base := newSnapshotRuntime()
+	rec := &stubPublishRecovererRuntime{
+		snapshotRuntime: base,
+		resumeCh:        make(chan string, 1),
+		resumeBlock:     make(chan struct{}),
+		resumeResult: &SnapshotResult{
+			SnapshotID:     "snap-live",
+			ManifestRef:    "oci://r.example/ns/ckpt@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+			ArtifactDigest: "2222222222222222222222222222222222222222222222222222222222222222",
+			SizeBytes:      4096,
+			Mode:           fastletapi.SnapshotModeFull,
+		},
+		recovered: []RecoveredPublishingTask{
+			{
+				Identity:        snapshotIdentityFor("uid-live"),
+				SnapshotID:      "snap-live",
+				Kind:            fastletapi.SnapshotKindCheckpoint,
+				Mode:            fastletapi.SnapshotModeFull,
+				LocalConsumable: true,
+				Result: SnapshotResult{
+					SnapshotID:     "snap-live",
+					ManifestRef:    "oci://r.example/ns/ckpt@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+					ArtifactDigest: "2222222222222222222222222222222222222222222222222222222222222222",
+					SizeBytes:      4096,
+					Mode:           fastletapi.SnapshotModeFull,
+				},
+			},
+			{
+				Identity:         snapshotIdentityFor("uid-done"),
+				SnapshotID:       "snap-done",
+				Kind:             fastletapi.SnapshotKindTemplate,
+				Mode:             fastletapi.SnapshotModeFull,
+				LocalConsumable:  true,
+				AlreadyPublished: true,
+				Result: SnapshotResult{
+					SnapshotID:     "snap-done",
+					ManifestRef:    "oci://r.example/ns/tpl@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+					ArtifactDigest: "3333333333333333333333333333333333333333333333333333333333333333",
+					SizeBytes:      2048,
+					Mode:           fastletapi.SnapshotModeFull,
+				},
+			},
+			{
+				Identity:        snapshotIdentityFor("uid-corrupt"),
+				SnapshotID:      "snap-corrupt",
+				Kind:            fastletapi.SnapshotKindCheckpoint,
+				Mode:            fastletapi.SnapshotModeFull,
+				LocalConsumable: false,
+				FailedReason:    "PublishingArtifactCorrupted",
+				FailedMessage:   "missing local blob",
+			},
+		},
+	}
+
+	manager, err := NewSandboxManagerWithConfig(rec, SandboxManagerConfig{
+		Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, manager.Recover(t.Context()))
+
+	// 1. Live recovered task is immediately visible as Publishing & LocalConsumable=true and resumes in background.
+	select {
+	case id := <-rec.resumeCh:
+		require.Equal(t, "snap-live", id)
+	case <-time.After(2 * time.Second):
+		t.Fatal("ResumePublishingTask was not invoked for recovered live task")
+	}
+	obs, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("uid-live")})
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.SnapshotPhasePublishing, obs.Snapshot.Phase)
+	require.True(t, obs.Snapshot.LocalConsumable)
+
+	// 2. AlreadyPublished task is visible as Succeeded & LocalConsumable=true until acknowledged.
+	obsDone, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("uid-done")})
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.SnapshotPhaseSucceeded, obsDone.Snapshot.Phase)
+	require.True(t, obsDone.Snapshot.LocalConsumable)
+
+	// 3. Corrupted task is visible as Failed & LocalConsumable=false.
+	obsCorrupt, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("uid-corrupt")})
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.SnapshotPhaseFailed, obsCorrupt.Snapshot.Phase)
+	require.False(t, obsCorrupt.Snapshot.LocalConsumable)
+	require.Equal(t, "PublishingArtifactCorrupted", obsCorrupt.Snapshot.Reason)
+
+	// Unblock resumed upload -> transitions cleanly to Succeeded.
+	close(rec.resumeBlock)
+	require.Eventually(t, func() bool {
+		cur, curErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("uid-live")})
+		return curErr == nil && cur.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
+	}, 2*time.Second, 10*time.Millisecond)
+}
