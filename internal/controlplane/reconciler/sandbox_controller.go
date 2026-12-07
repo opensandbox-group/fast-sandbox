@@ -35,6 +35,11 @@ const (
 	ReadyRequeueInterval    = 30 * time.Second
 	DeletionPollInterval    = time.Second
 	ObservationPollInterval = time.Second
+	// SandboxPlacementAffinityManifestRefIndex indexes Sandboxes carrying a
+	// bootstrap AnnotationPlacementAffinity by their source manifestRef so
+	// SandboxSnapshot Succeeded events immediately enqueue them to release
+	// hard affinity without waiting for ReadyRequeueInterval.
+	SandboxPlacementAffinityManifestRefIndex = "metadata.annotations.placementAffinityManifestRef"
 )
 
 type SandboxReconciler struct {
@@ -103,6 +108,11 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		return r.releasePausedRuntime(ctx, orchestrator, &sandbox, sandbox.Status.Runtime.Checkpoint.CheckpointID)
 	}
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused {
+		if released, relErr := r.releaseSatisfiedPlacementAffinity(ctx, &sandbox); relErr != nil {
+			return ctrl.Result{}, relErr
+		} else {
+			sandbox = *released
+		}
 		return r.reconcilePause(ctx, orchestrator, &sandbox)
 	}
 	return r.reconcileEnsure(ctx, orchestrator, &sandbox)
@@ -1188,6 +1198,28 @@ func setControllerStates(status *apiv1alpha2.SandboxStatus, runtimeState apiv1al
 	status.DataPlane.State, status.DataPlane.Message = dataPlaneState, message
 }
 
+// SandboxPlacementAffinityManifestRefIndexValues extracts the source
+// manifestRef for Sandboxes carrying AnnotationPlacementAffinity. Sandboxes
+// without the bootstrap annotation emit no index keys.
+func SandboxPlacementAffinityManifestRefIndexValues(object client.Object) []string {
+	sandbox, ok := object.(*apiv1alpha2.Sandbox)
+	if !ok || sandbox.Annotations == nil || sandbox.Annotations[assignment.AnnotationPlacementAffinity] == "" {
+		return nil
+	}
+	pinned, err := assignment.PlacementAffinityFromAnnotation(sandbox)
+	if err != nil || pinned == nil || pinned.Mode != assignment.PlacementAffinityModeRequired {
+		return nil
+	}
+	manifestRef := pinned.SourceManifestRef
+	if manifestRef == "" {
+		manifestRef = sandbox.Spec.Image
+	}
+	if manifestRef == "" {
+		return nil
+	}
+	return []string{manifestRef}
+}
+
 func (r *SandboxReconciler) SetupWithManager(manager ctrl.Manager) error {
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &apiv1alpha2.Sandbox{}, "status.placement.fastletName", func(object client.Object) []string {
 		sandbox := object.(*apiv1alpha2.Sandbox)
@@ -1198,11 +1230,33 @@ func (r *SandboxReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index Sandbox assignment: %w", err)
 	}
+	if err := manager.GetFieldIndexer().IndexField(context.Background(), &apiv1alpha2.Sandbox{}, SandboxPlacementAffinityManifestRefIndex, SandboxPlacementAffinityManifestRefIndexValues); err != nil {
+		return fmt.Errorf("index Sandbox placement affinity manifestRef: %w", err)
+	}
 	return ctrl.NewControllerManagedBy(manager).
 		For(&apiv1alpha2.Sandbox{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToSandboxes)).
+		Watches(&apiv1alpha2.SandboxSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.mapSnapshotToSandboxes)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Complete(r)
+}
+
+func (r *SandboxReconciler) mapSnapshotToSandboxes(ctx context.Context, object client.Object) []ctrl.Request {
+	snapshot, ok := object.(*apiv1alpha2.SandboxSnapshot)
+	if !ok || !snapshot.DeletionTimestamp.IsZero() || snapshot.Status.Phase != apiv1alpha2.SandboxSnapshotPhaseSucceeded || snapshot.Status.ManifestRef == "" {
+		return nil
+	}
+	var list apiv1alpha2.SandboxList
+	if err := r.List(ctx, &list, client.InNamespace(snapshot.Namespace), client.MatchingFields{SandboxPlacementAffinityManifestRefIndex: snapshot.Status.ManifestRef}); err != nil {
+		klog.FromContext(ctx).Error(err, "Failed to list Sandboxes for Succeeded SandboxSnapshot event",
+			"snapshot", snapshot.Name, "namespace", snapshot.Namespace)
+		return nil
+	}
+	result := make([]ctrl.Request, 0, len(list.Items))
+	for index := range list.Items {
+		result = append(result, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[index].Namespace, Name: list.Items[index].Name}})
+	}
+	return result
 }
 
 func (r *SandboxReconciler) mapPodToSandboxes(ctx context.Context, object client.Object) []ctrl.Request {

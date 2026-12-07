@@ -579,10 +579,14 @@ func writeRootfsCapturedManifest(staging string, raw []byte, manifest artifacts.
 	var err error
 	if manifest.Platform == nil {
 		manifest.Platform = &artifacts.VMPlatform{}
+	} else {
+		platformCopy := *manifest.Platform
+		manifest.Platform = &platformCopy
 	}
 	manifest.Platform.SnapshotMode = "rootfsOnly"
 	manifest.Platform.Checkpoint = nil
 	manifest.Platform.StateFiles = nil
+	manifest.MemorySnapshot = nil
 	manifest.Files = nil
 	// A native cut owns an entire disk file; OCI cuts own upper metadata instead.
 	hashCache := map[string]string{}

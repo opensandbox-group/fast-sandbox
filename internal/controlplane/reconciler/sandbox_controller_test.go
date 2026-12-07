@@ -1244,3 +1244,69 @@ func TestSandboxReconcilerReleasesPlacementAffinityAfterSnapshotSucceeded(t *tes
 	require.Equal(t, "fastlet-b", current.Status.Placement.FastletName)
 	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
 }
+
+func TestMapSnapshotToSandboxesEnqueuesPinnedSandboxesOnSucceeded(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	manifestRef := "oci://registry.example/ns/templates@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	pinnedA := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-pinned-a", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(pinnedA, assignment.PlacementAffinity{
+		Mode:               assignment.PlacementAffinityModeRequired,
+		FastletName:        "fastlet-a",
+		FastletPodUID:      "pod-a",
+		SourceSnapshotName: "snap-1",
+		SourceManifestRef:  manifestRef,
+	}))
+	// Legacy annotation without explicit sourceManifestRef falls back to spec.image.
+	pinnedLegacy := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-pinned-legacy", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(pinnedLegacy, assignment.PlacementAffinity{
+		Mode:          assignment.PlacementAffinityModeRequired,
+		FastletName:   "fastlet-a",
+		FastletPodUID: "pod-a",
+	}))
+	unpinned := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-unpinned", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	otherNS := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-other-ns", Namespace: "other"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(otherNS, assignment.PlacementAffinity{
+		Mode:              assignment.PlacementAffinityModeRequired,
+		FastletName:       "fastlet-a",
+		FastletPodUID:     "pod-a",
+		SourceManifestRef: manifestRef,
+	}))
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&apiv1alpha2.Sandbox{}, SandboxPlacementAffinityManifestRefIndex, SandboxPlacementAffinityManifestRefIndexValues).
+		WithObjects(pinnedA, pinnedLegacy, unpinned, otherNS).
+		Build()
+	reconciler := &SandboxReconciler{Client: k8sClient, Scheme: scheme}
+
+	// Publishing snapshots do not trigger enqueue.
+	publishingSnap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default"},
+		Status:     apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhasePublishing, ManifestRef: manifestRef},
+	}
+	require.Empty(t, reconciler.mapSnapshotToSandboxes(context.Background(), publishingSnap))
+
+	// Succeeded snapshot immediately enqueues only same-namespace Sandboxes carrying AnnotationPlacementAffinity for that manifestRef.
+	succeededSnap := publishingSnap.DeepCopy()
+	succeededSnap.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseSucceeded
+	reqs := reconciler.mapSnapshotToSandboxes(context.Background(), succeededSnap)
+	names := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		names = append(names, req.Namespace+"/"+req.Name)
+	}
+	require.ElementsMatch(t, []string{"default/sbx-pinned-a", "default/sbx-pinned-legacy"}, names)
+}
