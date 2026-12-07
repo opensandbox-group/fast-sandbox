@@ -467,3 +467,65 @@ func TestCacheCheckpointWithPinRootfsOnlyAndPreexistingBlob(t *testing.T) {
 	require.NoFileExists(t, rootCachePath)
 	require.NoFileExists(t, configCachePath)
 }
+
+func TestCacheCheckpointWithPinProtectsInheritedCachedBlobsAbsentFromStaging(t *testing.T) {
+	setupBlobCache(t)
+	// Seed an inherited layer (e.g. from a failed-parent chain or cross-registry
+	// source) in the shared blob cache with Nlink == 1, while leaving it absent
+	// from staging/artifacts. Also include a remote-only base layer absent from
+	// both staging and the local blob cache.
+	inheritedDesc, _ := retainTestBlob(t, "inherited-chain-layer")
+	remoteBaseDesc := oci.Descriptor{
+		MediaType: overlaybdZfileLayerMediaType,
+		Digest:    digest.FromString("remote-base-layer"),
+		Size:      int64(len("remote-base-layer")),
+	}
+	newDesc := oci.Descriptor{
+		MediaType: overlaybdZfileLayerMediaType,
+		Digest:    digest.FromString("new-delta-layer"),
+		Size:      int64(len("new-delta-layer")),
+	}
+
+	var rootManifest oci.Manifest
+	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "placeholder"), &rootManifest))
+	rootManifest.Layers = []oci.Descriptor{remoteBaseDesc, inheritedDesc, newDesc}
+	rootRaw, err := json.Marshal(rootManifest)
+	require.NoError(t, err)
+	snapRaw := cacheTestManifest(t, "snap-delta-layer")
+
+	reg := newManifestCacheRegistry(t, rootRaw)
+	reg.byDigest[digest.FromBytes(snapRaw).String()] = snapRaw
+	rootRef := reg.reference(digest.FromBytes(rootRaw).String())
+	snapRef := reg.reference(digest.FromBytes(snapRaw).String())
+	meta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
+	require.NoError(t, err)
+	result := &ocitemplate.PublishedCheckpoint{
+		Reference: ocitemplate.Prefix + snapRef,
+		Metadata:  meta,
+		Manifests: map[string]json.RawMessage{rootRef: rootRaw, snapRef: snapRaw},
+	}
+
+	staging := t.TempDir()
+	artifactsDir := filepath.Join(staging, "artifacts")
+	pinDir := filepath.Join(staging, ".cache-pins")
+	require.NoError(t, os.MkdirAll(filepath.Join(artifactsDir, "blobs/sha256"), 0o700))
+	// Only write the newly packed layers into staging; inheritedDesc is absent.
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", newDesc.Digest.Encoded()), []byte("new-delta-layer"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", digest.FromString("snap-delta-layer").Encoded()), []byte("snap-delta-layer"), 0o600))
+
+	require.NoError(t, cacheCheckpointWithPin(t.Context(), result, dockerConfig{}, artifactsDir, pinDir))
+
+	// Inherited cached blob must now have Nlink == 2 via pinDir and survive LRU eviction.
+	inheritedInfo, err := os.Stat(blobCachePath(inheritedDesc.Digest))
+	require.NoError(t, err)
+	require.EqualValues(t, 2, inheritedInfo.Sys().(*syscall.Stat_t).Nlink)
+	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
+	require.FileExists(t, blobCachePath(inheritedDesc.Digest))
+	require.FileExists(t, blobCachePath(newDesc.Digest))
+
+	// Removing staging drops Nlink back to 1 and allows normal LRU reclamation.
+	require.NoError(t, os.RemoveAll(staging))
+	require.NoError(t, trimBlobCache(0, 0, 0))
+	require.NoFileExists(t, blobCachePath(inheritedDesc.Digest))
+	require.NoFileExists(t, blobCachePath(newDesc.Digest))
+}

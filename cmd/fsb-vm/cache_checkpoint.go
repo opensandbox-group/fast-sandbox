@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
@@ -268,7 +269,10 @@ func retainSingleCheckpointLayer(artifacts string, layer oci.Descriptor, pinDir 
 	}
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return "", nil // inherited layers already belong to the shared cache
+		if pinDir == "" {
+			return "", nil // inherited layers already belong to the shared cache
+		}
+		return pinExistingBlobCacheEntry(layer, pinDir)
 	}
 	if err != nil {
 		return "", err
@@ -283,6 +287,43 @@ func retainSingleCheckpointLayer(artifacts string, layer oci.Descriptor, pinDir 
 		return "", err
 	}
 	return ensureBlobCacheLinkCount(info, layer.Digest, pinDir)
+}
+
+// pinExistingBlobCacheEntry pins an inherited layer that is absent from staging
+// whenever a valid copy exists in the shared blob cache. This protects
+// cross-registry and failed-parent chain layers from LRU eviction after the
+// source sandbox releases its own .local-blobs hardlink during Publishing.
+func pinExistingBlobCacheEntry(layer oci.Descriptor, pinDir string) (string, error) {
+	target := blobCachePath(layer.Digest)
+	info, err := os.Lstat(target)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() != layer.Size {
+		return "", fmt.Errorf("conflicting local cache entry %s", layer.Digest)
+	}
+	pinPath := filepath.Join(pinDir, "blobs", layer.Digest.Encoded())
+	if err := os.MkdirAll(filepath.Dir(pinPath), 0o700); err != nil {
+		return "", err
+	}
+	if err := ensureHardlink(target, pinPath); err != nil {
+		return "", err
+	}
+	now := time.Now()
+	_ = os.Chtimes(target, now, now)
+	targetInfo, err := os.Lstat(target)
+	if err != nil {
+		_ = os.Remove(pinPath)
+		return "", err
+	}
+	if stat, ok := targetInfo.Sys().(*syscall.Stat_t); ok && stat.Nlink < 2 {
+		_ = os.Remove(pinPath)
+		return "", fmt.Errorf("pinned inherited checkpoint blob %s has link count %d", layer.Digest, stat.Nlink)
+	}
+	return pinPath, nil
 }
 
 // ensureBlobCacheLinkCount guarantees Nlink >= 2 on the blob cache entry. When

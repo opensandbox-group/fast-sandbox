@@ -477,3 +477,64 @@ func TestTrimManifestCacheSkipsPinnedEntriesUntilUnpinned(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestPinSerializesWithConcurrentEvictionAndUnpinnedWrites(t *testing.T) {
+	setupManifestCache(t)
+	root := manifestCacheRoot()
+	pinDir := filepath.Join(t.TempDir(), "pins")
+	manifestPath := filepath.Join(root, "scope-race", "entry.json")
+	pinPath := filepath.Join(pinDir, "entry.json")
+	payload := []byte(`{"schemaVersion":2}`)
+
+	// Start with an existing unpinned entry (Nlink == 1), then race pinning
+	// against aggressive LRU eviction and unpinned identical rewrites.
+	if err := cacheManifestFile(manifestPath, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheManifestFilePinned(manifestPath, payload, pinPath); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				if err := trimManifestCache(root, 0, 0); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				if err := cacheManifestFile(manifestPath, payload); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// The manifest-cache pathname must remain intact and linked to pinPath.
+	cacheInfo, err := os.Lstat(manifestPath)
+	if err != nil {
+		t.Fatalf("pinned manifest pathname disappeared under concurrent trim: %v", err)
+	}
+	pinInfo, err := os.Lstat(pinPath)
+	if err != nil {
+		t.Fatalf("pin file disappeared: %v", err)
+	}
+	if !os.SameFile(cacheInfo, pinInfo) {
+		t.Fatal("unpinned write replaced pinned manifest inode")
+	}
+}
