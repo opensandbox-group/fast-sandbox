@@ -43,7 +43,6 @@ type fakeLeafCgroup struct {
 	memStats     map[string]podcgroup.SandboxMemoryStat
 	reclaimCalls map[string][]uint64
 	noEvict      map[string]bool
-	memStatReads map[string]int
 	reclaimErr   error
 	cpuReads     int
 }
@@ -51,7 +50,7 @@ type fakeLeafCgroup struct {
 func newFakeLeafCgroup() *fakeLeafCgroup {
 	return &fakeLeafCgroup{
 		cpuUsec: map[string]uint64{}, memStats: map[string]podcgroup.SandboxMemoryStat{},
-		reclaimCalls: map[string][]uint64{}, noEvict: map[string]bool{}, memStatReads: map[string]int{},
+		reclaimCalls: map[string][]uint64{}, noEvict: map[string]bool{},
 	}
 }
 
@@ -65,7 +64,6 @@ func (f *fakeLeafCgroup) ReadSandboxCPUUsageUsec(id string) (uint64, error) {
 func (f *fakeLeafCgroup) ReadSandboxMemoryStat(id string) (podcgroup.SandboxMemoryStat, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.memStatReads[id]++
 	return f.memStats[id], nil
 }
 
@@ -108,13 +106,11 @@ type fakeBalloonController struct {
 	statsErr           map[string]error
 	intervalErr        map[string]error
 	updateErr          map[string]error
-	updateFailOnce     map[string]error
 	updateApplyThenErr map[string]error
 	updateCalls        map[string][]int
 	intervalCalls      map[string][]int
 	statsCalls         map[string]int
 	asyncMode          bool
-	onGetBalloonConfig func(sandboxID string)
 	onUpdateBalloon    func(sandboxID string, amountMiB int)
 }
 
@@ -122,18 +118,12 @@ func newFakeBalloonController() *fakeBalloonController {
 	return &fakeBalloonController{
 		configs: map[string]runtimecontract.BalloonConfig{}, stats: map[string]runtimecontract.BalloonStats{},
 		configErr: map[string]error{}, statsErr: map[string]error{}, intervalErr: map[string]error{},
-		updateErr: map[string]error{}, updateFailOnce: map[string]error{}, updateApplyThenErr: map[string]error{},
+		updateErr: map[string]error{}, updateApplyThenErr: map[string]error{},
 		updateCalls: map[string][]int{}, intervalCalls: map[string][]int{}, statsCalls: map[string]int{},
 	}
 }
 
 func (f *fakeBalloonController) GetBalloonConfig(_ context.Context, id string) (runtimecontract.BalloonConfig, error) {
-	f.mu.Lock()
-	cb := f.onGetBalloonConfig
-	f.mu.Unlock()
-	if cb != nil {
-		cb(id)
-	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.configErr[id]; err != nil {
@@ -148,11 +138,6 @@ func (f *fakeBalloonController) GetBalloonConfig(_ context.Context, id string) (
 
 func (f *fakeBalloonController) UpdateBalloon(_ context.Context, id string, amountMiB int) error {
 	f.mu.Lock()
-	if err := f.updateFailOnce[id]; err != nil {
-		delete(f.updateFailOnce, id)
-		f.mu.Unlock()
-		return err
-	}
 	if err := f.updateErr[id]; err != nil {
 		f.mu.Unlock()
 		return err
@@ -222,12 +207,6 @@ func (f *fakeBalloonController) GetBalloonStats(_ context.Context, id string) (r
 	return f.stats[id], nil
 }
 
-func (f *fakeBalloonController) statsCallCount(id string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.statsCalls[id]
-}
-
 type entryView struct {
 	state              sandboxState
 	inflatedMiB        int
@@ -236,10 +215,8 @@ type entryView struct {
 	balloonUnsupported bool
 	snapshotting       bool
 	cooldownUntil      time.Time
-	backoffUntil       time.Time
 }
 
-// reclaimHarness bundles fakes, a thread-safe fake clock, and common step helpers.
 type reclaimHarness struct {
 	t       *testing.T
 	agg     *fakeAggregateReader
@@ -333,14 +310,11 @@ func (h *reclaimHarness) stepN(n int, d time.Duration) {
 	}
 }
 
-// activateStats advances 3 ticks (0s, +2s, +2s) so idle sandboxes switch stats
-// polling from 65535s to 2s without inflating yet.
 func (h *reclaimHarness) activateStats() {
 	h.stepAfter(0)
 	h.stepN(2, 2*time.Second)
 }
 
-// inflateOnce reaches idle, activates 2s stats, waits one interval, and inflates once.
 func (h *reclaimHarness) inflateOnce() {
 	h.activateStats()
 	h.stepAfter(2 * time.Second)
@@ -380,30 +354,6 @@ func (h *reclaimHarness) assertDeflatedParked(uid string) {
 	require.Equal(h.t, 65535, h.balloon.configs[uid].StatsPollingIntervalS)
 }
 
-func (h *reclaimHarness) awaitSnapshotConverge(uid string) {
-	h.t.Helper()
-	statsBefore := h.balloon.statsCallCount(uid)
-	done := make(chan struct{})
-	var release func()
-	var snapErr error
-	go func() {
-		release, snapErr = h.rec.BeginSnapshot(context.Background(), uid)
-		close(done)
-	}()
-	require.Eventually(h.t, func() bool {
-		return h.balloon.statsCallCount(uid) > statsBefore
-	}, time.Second, 5*time.Millisecond)
-	select {
-	case <-done:
-		h.t.Fatal("BeginSnapshot returned before in-flight deflation converged")
-	default:
-	}
-	h.balloon.converge(uid, 0)
-	<-done
-	require.NoError(h.t, snapErr)
-	release()
-}
-
 func (h *reclaimHarness) entryView(uid string) entryView {
 	h.rec.mu.Lock()
 	defer h.rec.mu.Unlock()
@@ -414,6 +364,6 @@ func (h *reclaimHarness) entryView(uid string) entryView {
 	return entryView{
 		state: e.state, inflatedMiB: e.inflatedMiB, statsInterval: e.statsInterval,
 		backoffStep: e.reclaimBackoffStep, balloonUnsupported: e.balloonUnsupported,
-		snapshotting: e.snapshotting, cooldownUntil: e.cooldownUntil, backoffUntil: e.reclaimBackoffUntil,
+		snapshotting: e.snapshotting, cooldownUntil: e.cooldownUntil,
 	}
 }
