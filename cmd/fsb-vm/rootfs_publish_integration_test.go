@@ -78,8 +78,8 @@ func TestRootfsPackPublishIntegration(t *testing.T) {
 		baseData, baseIndex, baseLayer := filepath.Join(root, "base.data"), filepath.Join(root, "base.index"), filepath.Join(root, "base.zfile")
 		// The source test disk has no remote parent; create an equivalent immutable zero-filled base to verify OCI transfer of the real upper.
 		require.NoError(t, createHybridUpper(t.Context(), global.overlaybdCreate, baseData, baseIndex, 1))
-		require.NoError(t, commitLayer(t.Context(), baseData, baseIndex, baseLayer, true))
-		var err error
+		_, err := commitLayer(t.Context(), baseData, baseIndex, baseLayer, true)
+		require.NoError(t, err)
 		payload, err = os.ReadFile(baseLayer)
 		require.NoError(t, err)
 		desc = oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromBytes(payload), Size: int64(len(payload))}

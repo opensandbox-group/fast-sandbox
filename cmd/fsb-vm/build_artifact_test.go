@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -122,7 +123,7 @@ func TestInstallFile(t *testing.T) {
 	}
 
 	annotations := map[string]string{overlaybdBlobDigestAnnot: "placeholder"}
-	desc, err := layout.installFile(source, overlaybdPlainLayerMediaType, annotations)
+	desc, err := layout.installFile(source, overlaybdPlainLayerMediaType, annotations, "")
 	if err != nil {
 		t.Fatalf("installFile: %v", err)
 	}
@@ -151,7 +152,7 @@ func TestInstallFileRenamesInPlaceOnSameFilesystem(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	desc, err := layout.installFile(source, overlaybdZfileLayerMediaType, nil)
+	desc, err := layout.installFile(source, overlaybdZfileLayerMediaType, nil, "")
 	if err != nil {
 		t.Fatalf("installFile: %v", err)
 	}
@@ -167,6 +168,44 @@ func TestInstallFileRenamesInPlaceOnSameFilesystem(t *testing.T) {
 	}
 	if afterInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("blob mode = %o, want 0600", afterInfo.Mode().Perm())
+	}
+}
+
+func TestInstallFileWithDigestSkipsRehashOnSameFilesystem(t *testing.T) {
+	parent := t.TempDir()
+	layout := artifactLayout{root: filepath.Join(parent, "artifacts")}
+	source := filepath.Join(parent, "work.zfile")
+	payload := []byte("precomputed-digest-payload")
+	if err := os.WriteFile(source, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	precomputed := digest.FromString("distinct-precomputed-digest")
+	desc, err := layout.installFile(source, overlaybdZfileLayerMediaType, nil, precomputed)
+	if err != nil {
+		t.Fatalf("installFile: %v", err)
+	}
+	if desc.Digest != precomputed || desc.Size != int64(len(payload)) {
+		t.Fatalf("got digest=%s size=%d, want %s / %d", desc.Digest, desc.Size, precomputed, len(payload))
+	}
+	afterInfo, err := os.Stat(layout.blobPath(precomputed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatalf("installFile copied instead of renaming in place")
+	}
+
+	badSource := filepath.Join(parent, "bad.zfile")
+	if err := os.WriteFile(badSource, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := layout.installFile(badSource, overlaybdZfileLayerMediaType, nil, "sha256:not-hex"); err == nil {
+		t.Fatalf("expected error for invalid precomputed digest")
 	}
 }
 

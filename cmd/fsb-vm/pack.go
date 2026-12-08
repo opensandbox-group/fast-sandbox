@@ -615,9 +615,14 @@ func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers 
 
 func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout, upper *ocitemplate.RootfsUpper) ([]ocispec.Descriptor, error) {
 	compressed := filepath.Join(work, "rootfs.zfile")
-	var rootLayers []ocispec.Descriptor
+	var (
+		rootLayers   []ocispec.Descriptor
+		commitDigest digest.Digest
+		err          error
+	)
 	if upper != nil {
-		if err := commitLayer(ctx, filepath.Join(bundle, ocitemplate.UpperDataName), filepath.Join(bundle, ocitemplate.UpperIndexName), compressed, true); err != nil {
+		commitDigest, err = commitLayer(ctx, filepath.Join(bundle, ocitemplate.UpperDataName), filepath.Join(bundle, ocitemplate.UpperIndexName), compressed, true)
+		if err != nil {
 			return nil, err
 		}
 		rootLayers = append(rootLayers, upper.Lowers...)
@@ -627,13 +632,13 @@ func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout,
 		if output, e := importer.CombinedOutput(); e != nil {
 			return nil, fmt.Errorf("import checkpoint rootfs: %w: %s", e, output)
 		}
-		args := append([]string{"-f"}, overlaybdCommitCompressArgs("rootfs")...)
-		args = append(args, "--commit_sealed", rawLayer, compressed)
-		if output, e := exec.CommandContext(ctx, global.overlaybdCommit, args...).CombinedOutput(); e != nil {
-			return nil, fmt.Errorf("compress checkpoint rootfs: %w: %s", e, output)
+		args := append(overlaybdCommitCompressArgs("rootfs"), "--commit_sealed", rawLayer, compressed)
+		commitDigest, err = runOverlaybdCommit(ctx, compressed, args...)
+		if err != nil {
+			return nil, fmt.Errorf("compress checkpoint rootfs: %w", err)
 		}
 	}
-	root, err := installCommittedLayer(layout, compressed, true)
+	root, err := installCommittedLayerWithDigest(layout, compressed, true, commitDigest)
 	if err != nil {
 		return nil, err
 	}

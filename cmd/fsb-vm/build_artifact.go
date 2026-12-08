@@ -171,14 +171,18 @@ func (l artifactLayout) installBytes(payload []byte, mediaType string) (ocispec.
 }
 
 // installFile moves srcPath into the blob store under its sha256 digest,
-// renaming in place on the same filesystem and copying across filesystems.
-func (l artifactLayout) installFile(srcPath, mediaType string, annotations map[string]string) (ocispec.Descriptor, error) {
+// skipping the local SHA-256 read pass on the same filesystem when knownDigest
+// was streamed during production.
+func (l artifactLayout) installFile(srcPath, mediaType string, annotations map[string]string, knownDigest digest.Digest) (ocispec.Descriptor, error) {
 	if err := l.ensure(); err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	buf := make([]byte, 1<<20)
+	if knownDigest != "" && (knownDigest.Validate() != nil || knownDigest.Algorithm() != digest.SHA256) {
+		return ocispec.Descriptor{}, fmt.Errorf("invalid precomputed digest %q", knownDigest)
+	}
+	var buf []byte
 	if sameFilesystem(srcPath, l.blobDir()) {
-		d, size, err := hashFileWithBuffer(srcPath, buf)
+		d, size, err := resolveBlobDigestAndSize(srcPath, knownDigest, &buf)
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
@@ -197,7 +201,29 @@ func (l artifactLayout) installFile(srcPath, mediaType string, annotations map[s
 			return ocispec.Descriptor{}, fmt.Errorf("commit blob %s: %w", final, err)
 		}
 	}
-	return l.copyInstallFile(srcPath, mediaType, annotations, buf)
+	if buf == nil {
+		buf = make([]byte, 1<<20)
+	}
+	desc, err := l.copyInstallFile(srcPath, mediaType, annotations, buf)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	if knownDigest != "" && desc.Digest != knownDigest {
+		return ocispec.Descriptor{}, fmt.Errorf("copied blob digest %s does not match precomputed %s", desc.Digest, knownDigest)
+	}
+	return desc, nil
+}
+
+func resolveBlobDigestAndSize(srcPath string, knownDigest digest.Digest, buf *[]byte) (digest.Digest, int64, error) {
+	if knownDigest != "" {
+		info, err := os.Lstat(srcPath)
+		if err != nil {
+			return "", 0, fmt.Errorf("stat %s: %w", srcPath, err)
+		}
+		return knownDigest, info.Size(), nil
+	}
+	*buf = make([]byte, 1<<20)
+	return hashFileWithBuffer(srcPath, *buf)
 }
 
 func sameFilesystem(srcPath, dstDir string) bool {

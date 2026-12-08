@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unsafe"
 
+	"github.com/opencontainers/go-digest"
 	"golang.org/x/sys/unix"
 
 	"fast-sandbox/internal/ocitemplate"
@@ -338,23 +341,50 @@ func overlaybdCommitCompressArgs(stage string) []string {
 }
 
 // commitLayer seals a rootfs writable upper (data/index) into a read-only layer
-// file via overlaybd-commit.
-func commitLayer(ctx context.Context, dataFile, indexFile, outputPath string, compress bool) error {
+// file via overlaybd-commit and returns the precomputed sha256 digest when
+// emitted via --digest-file.
+func commitLayer(ctx context.Context, dataFile, indexFile, outputPath string, compress bool) (digest.Digest, error) {
 	return commitLayerWithStage(ctx, "rootfs", dataFile, indexFile, outputPath, compress)
 }
 
 // commitLayerWithStage seals a writable upper (data/index) into a read-only
 // layer file via overlaybd-commit, selecting stage-specific zfile block size
-// and worker threads when compress is true.
-func commitLayerWithStage(ctx context.Context, stage, dataFile, indexFile, outputPath string, compress bool) error {
-	arguments := []string{"-f"}
+// and worker threads when compress is true, and returns the streamed sha256
+// digest emitted via --digest-file when available.
+func commitLayerWithStage(ctx context.Context, stage, dataFile, indexFile, outputPath string, compress bool) (digest.Digest, error) {
+	var args []string
 	if compress {
-		arguments = append(arguments, overlaybdCommitCompressArgs(stage)...)
+		args = append(args, overlaybdCommitCompressArgs(stage)...)
 	}
-	arguments = append(arguments, dataFile, indexFile, outputPath)
-	command := exec.CommandContext(ctx, global.overlaybdCommit, arguments...)
+	args = append(args, dataFile, indexFile, outputPath)
+	return runOverlaybdCommit(ctx, outputPath, args...)
+}
+
+func runOverlaybdCommit(ctx context.Context, outputPath string, args ...string) (digest.Digest, error) {
+	digestPath := outputPath + ".digest"
+	_ = os.Remove(digestPath)
+	defer os.Remove(digestPath)
+
+	fullArgs := append([]string{"-f", "--digest-file", digestPath}, args...)
+	command := exec.CommandContext(ctx, global.overlaybdCommit, fullArgs...)
 	if output, err := command.CombinedOutput(); err != nil {
-		return fmt.Errorf("overlaybd-commit %s: %w: %s", outputPath, err, output)
+		return "", fmt.Errorf("overlaybd-commit %s: %w: %s", outputPath, err, output)
 	}
-	return nil
+	return readCommitDigestFile(digestPath)
+}
+
+func readCommitDigestFile(path string) (digest.Digest, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read digest file %s: %w", path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	d, err := digest.Parse(trimmed)
+	if err != nil || d.Algorithm() != digest.SHA256 {
+		return "", fmt.Errorf("invalid digest file %s: %q", path, trimmed)
+	}
+	return d, nil
 }
