@@ -83,35 +83,183 @@ const snapshotManifestName = "manifest.json"
 // direct-to-staging dump.
 const snapshotSpillDirEnv = "FAST_SANDBOX_SNAPSHOT_SPILL_DIR"
 
-// Driver implements the optional snapshot extensions.
+// Driver implements the optional snapshot and rootfs-boot capability extensions.
 var (
-	_ runtimecontract.Snapshotter                      = (*Driver)(nil)
-	_ runtimecontract.PublishingLocalConsumeCapability = (*Driver)(nil)
-	_ runtimecontract.SnapshotPublishRecoverer         = (*Driver)(nil)
+	_ runtimecontract.Snapshotter                        = (*Driver)(nil)
+	_ runtimecontract.SnapshotChecker                    = (*Driver)(nil)
+	_ runtimecontract.RootfsOnlySnapshotCapability       = (*Driver)(nil)
+	_ runtimecontract.NativeRootfsOnlySnapshotCapability = (*Driver)(nil)
+	_ runtimecontract.RootfsBootCreateCapability         = (*Driver)(nil)
+	_ runtimecontract.PublishingLocalConsumeCapability   = (*Driver)(nil)
+	_ runtimecontract.SnapshotPublishRecoverer           = (*Driver)(nil)
+)
+
+// standardVMMDir and standardFirecrackerStateRoot define the managed node
+// topology that implies the exclusive-writer storage contract for native
+// RootfsOnly capture. Vars so unit tests can exercise qualified paths in a temp
+// root without writing to host paths.
+var (
+	standardVMMDir               = firecrackervmm.DefaultDir
+	standardFirecrackerStateRoot = runtimecatalog.FirecrackerStateRootDir
 )
 
 // SupportsRootfsOnlySnapshots advertises the rootfs-only capture branch
 // (runtimecontract.RootfsOnlySnapshotCapability): SnapshotInput.Mode ==
-// RootfsOnly dispatches to the rootfs snapshot coordinator. The Fastlet
-// surfaces this as its heartbeat capability, and the control plane refuses
-// to dispatch RootfsOnly snapshots without it.
+// RootfsOnly dispatches to the rootfs snapshot coordinator.
 func (d *Driver) SupportsRootfsOnlySnapshots() bool { return true }
 
 // SupportsNativeRootfsOnlySnapshots advertises the node-level eligibility
 // predicate: the fastlet runs the managed release chain at the standard
 // paths, which implies the exclusive-writer storage contract (#224).
 // Fixed-binary or relocated-path fastlets omit the capability and reject at
-// admission; per-instance VMM, kernel and storage checks stay at capture
-// time.
+// admission via CheckSnapshot; live kernel, helper, and storage checks stay at
+// capture time.
 func (d *Driver) SupportsNativeRootfsOnlySnapshots() bool {
-	return filepath.Clean(d.config.VMMDir) == firecrackervmm.DefaultDir &&
-		filepath.Clean(d.config.StateRoot) == runtimecatalog.FirecrackerStateRootDir
+	d.mu.RLock()
+	vmmDir, stateRoot := d.config.VMMDir, d.config.StateRoot
+	d.mu.RUnlock()
+	return filepath.Clean(vmmDir) == standardVMMDir &&
+		filepath.Clean(stateRoot) == standardFirecrackerStateRoot
 }
+
+// SupportsRootfsBootCreate advertises support for digest-pinned cold boots from
+// RootfsOnly artifacts with admitted resource limits.
+func (d *Driver) SupportsRootfsBootCreate() bool { return true }
 
 // SupportsPublishingLocalConsume advertises pre-publish local cache pinning
 // and LocalOnly restores on the OCI path without requiring extra feature flags.
 func (d *Driver) SupportsPublishingLocalConsume() bool {
 	return os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled
+}
+
+// validateSnapshotInput validates the mode, kind, and identifier constraints
+// shared by CheckSnapshot and CreateSnapshot. CheckSnapshot runs before a
+// snapshotID is generated, so requireSnapshotID is false there.
+func validateSnapshotInput(input *runtimecontract.SnapshotInput, requireSnapshotID bool) (fastletapi.SnapshotMode, fastletapi.SnapshotKind, error) {
+	if input == nil || input.SandboxID == "" {
+		return "", "", fmt.Errorf("%w: sandboxId is required", ErrInvalidConfig)
+	}
+	if err := validateSandboxID(input.SandboxID); err != nil {
+		return "", "", err
+	}
+	if requireSnapshotID {
+		if input.SnapshotID == "" {
+			return "", "", fmt.Errorf("%w: sandboxId and snapshotId are required", ErrInvalidConfig)
+		}
+		if err := validateSandboxID(input.SnapshotID); err != nil {
+			return "", "", fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
+		}
+	} else if input.SnapshotID != "" {
+		if err := validateSandboxID(input.SnapshotID); err != nil {
+			return "", "", fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
+		}
+	}
+	mode := fastletapi.NormalizeSnapshotMode(input.Mode)
+	if mode != fastletapi.SnapshotModeFull && mode != fastletapi.SnapshotModeRootfsOnly {
+		return "", "", fmt.Errorf("%w: unknown snapshot mode %q", ErrInvalidConfig, input.Mode)
+	}
+	kind := input.Kind
+	if kind == "" {
+		kind = fastletapi.SnapshotKindTemplate
+	}
+	switch kind {
+	case fastletapi.SnapshotKindTemplate:
+	case fastletapi.SnapshotKindCheckpoint:
+		if mode == fastletapi.SnapshotModeRootfsOnly {
+			return "", "", fmt.Errorf("%w: RootfsOnly snapshots support templates only", ErrInvalidConfig)
+		}
+		if input.TemplateName != "" {
+			return "", "", fmt.Errorf("%w: checkpoint snapshots publish no template index; templateName must be empty", ErrInvalidConfig)
+		}
+	default:
+		return "", "", fmt.Errorf("%w: unknown snapshot kind %q", ErrInvalidConfig, kind)
+	}
+	return mode, kind, nil
+}
+
+func resolveSnapshotBacking(state *SandboxState) (string, bool, error) {
+	source, err := restoreReference(state.Config.Desired)
+	if err != nil {
+		return "", false, err
+	}
+	return source, strings.HasPrefix(source, ocitemplate.Prefix), nil
+}
+
+func loadSnapshotState(stateRoot, sandboxID string) (*SandboxState, error) {
+	state, err := loadState(filepath.Join(stateRoot, sandboxStateDir, sandboxID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, sandboxID)
+		}
+		return nil, err
+	}
+	return state, nil
+}
+
+func checkRootfsSnapshotInstanceEligibility(state *SandboxState, vmmDir string) error {
+	if !state.VMM.IsManaged(vmmDir) {
+		return fmt.Errorf("%w: RootfsOnly capture requires a managed VMM release layout", runtimecontract.ErrSnapshotUnsupported)
+	}
+	if state.VMM.Version != managedRootfsCaptureVersion {
+		return fmt.Errorf("%w: RootfsOnly capture requires Firecracker %s; running %s",
+			runtimecontract.ErrSnapshotUnsupported, managedRootfsCaptureVersion, state.VMM.Version)
+	}
+	return nil
+}
+
+// CheckSnapshot validates a snapshot request against the target instance state,
+// its artifact backing (OCI vs Native), and node eligibility without pausing
+// the VM, creating staging directories, or mutating any runtime state.
+func (d *Driver) CheckSnapshot(_ context.Context, input *runtimecontract.SnapshotInput) error {
+	mode, kind, err := validateSnapshotInput(input, false)
+	if err != nil {
+		return err
+	}
+	d.mu.RLock()
+	stateRoot := d.config.StateRoot
+	vmmDir := d.config.VMMDir
+	d.mu.RUnlock()
+
+	state, err := loadSnapshotState(stateRoot, input.SandboxID)
+	if err != nil {
+		return err
+	}
+	if input.Identity != nil && !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) {
+		return fmt.Errorf("%w: snapshot source runtime identity changed", ErrInvalidConfig)
+	}
+	if state.Phase != PhaseRunning || state.BootRecoveryError != "" {
+		return fmt.Errorf("sandbox runtime is %q, not running", state.Phase)
+	}
+
+	source, oci, err := resolveSnapshotBacking(state)
+	if err != nil {
+		return err
+	}
+	if oci {
+		if err := validateOCISupport(source); err != nil {
+			return err
+		}
+		if _, err := checkpointDestinationForSource(source, "admission"); err != nil {
+			return err
+		}
+		if mode == fastletapi.SnapshotModeRootfsOnly {
+			return checkRootfsSnapshotInstanceEligibility(state, vmmDir)
+		}
+		return nil
+	}
+
+	if mode == fastletapi.SnapshotModeRootfsOnly {
+		if !d.SupportsNativeRootfsOnlySnapshots() {
+			return fmt.Errorf("%w: native RootfsOnly capture is not qualified on this node", runtimecontract.ErrSnapshotUnsupported)
+		}
+		if err := checkRootfsSnapshotInstanceEligibility(state, vmmDir); err != nil {
+			return err
+		}
+	}
+	if kind == fastletapi.SnapshotKindTemplate && input.TemplateName == "" {
+		return fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
+	}
+	return nil
 }
 
 // snapshotMu serializes the pause/dump/resume window across all Sandboxes of
@@ -128,12 +276,9 @@ var snapshotMu sync.Mutex
 // resumed; a failed dump leaves the Sandbox running and discards the staging
 // directory without publishing anything.
 func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (_ *runtimecontract.SnapshotResult, resultErr error) {
-	if input == nil || input.SandboxID == "" || input.SnapshotID == "" {
-		return nil, fmt.Errorf("%w: sandboxId and snapshotId are required", ErrInvalidConfig)
-	}
-	mode := fastletapi.NormalizeSnapshotMode(input.Mode)
-	if mode != fastletapi.SnapshotModeFull && mode != fastletapi.SnapshotModeRootfsOnly {
-		return nil, fmt.Errorf("%w: unknown snapshot mode", ErrInvalidConfig)
+	mode, kind, err := validateSnapshotInput(input, true)
+	if err != nil {
+		return nil, err
 	}
 	if input.Identity != nil {
 		ctx = observability.WithIdentity(ctx, observability.Identity{
@@ -146,26 +291,10 @@ func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.Snap
 	if mode == fastletapi.SnapshotModeRootfsOnly {
 		return d.createRootfsSnapshot(ctx, input)
 	}
-	return d.createFullSnapshot(ctx, input)
+	return d.createFullSnapshot(ctx, input, kind)
 }
 
-func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
-	kind := input.Kind
-	if kind == "" {
-		kind = fastletapi.SnapshotKindTemplate
-	}
-	switch kind {
-	case fastletapi.SnapshotKindTemplate:
-	case fastletapi.SnapshotKindCheckpoint:
-		if input.TemplateName != "" {
-			return nil, fmt.Errorf("%w: checkpoint snapshots publish no template index; templateName must be empty", ErrInvalidConfig)
-		}
-	default:
-		return nil, fmt.Errorf("%w: unknown snapshot kind %q", ErrInvalidConfig, kind)
-	}
-	if err := validateSandboxID(input.SnapshotID); err != nil {
-		return nil, fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, input.SnapshotID)
-	}
+func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput, kind fastletapi.SnapshotKind) (*runtimecontract.SnapshotResult, error) {
 	d.mu.RLock()
 	plan := dumpPlan{
 		identity:         input.Identity,
@@ -299,12 +428,12 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		}
 	}
 	if cacheErr := d.commitSnapshotCache(cacheRef, result.ArtifactDigest, plan.staging, true, nil); cacheErr != nil {
-		klog.ErrorS(cacheErr, "snapshot local cache commit failed; subsequent restores will pull from the store",
-			"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "kind", kind, "reference", cacheRef, "manifestRef", outcome.ManifestRef)
+		klog.FromContext(ctx).Error(cacheErr, "snapshot local cache commit failed; subsequent restores will pull from the store",
+			"sandboxID", plan.sandboxID, "snapshotID", plan.snapshotID, "kind", kind, "reference", cacheRef, "manifestRef", outcome.ManifestRef)
 	}
 	_ = os.RemoveAll(plan.staging)
 	klog.FromContext(ctx).Info("firecracker snapshot published",
-		"snapshotId", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
+		"snapshotID", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
 		"manifestRef", outcome.ManifestRef, "sizeBytes", sizeBytes,
 		"diffMemory", plan.diffMemory, "memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
 		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
@@ -645,7 +774,7 @@ func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
 	recoveryCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if err := d.reclaimCheckpointBlobs(recoveryCtx, need); err != nil {
-		klog.InfoS("checkpoint blob capacity recovery incomplete", "error", err)
+		klog.FromContext(ctx).Info("checkpoint blob capacity recovery incomplete", "err", err)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -657,7 +786,7 @@ func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
 		select {
 		case <-recoveryCtx.Done():
 			free := freeBytes(stateRoot)
-			klog.InfoS("firecracker snapshot staging space insufficient; parking the task",
+			klog.FromContext(ctx).Info("firecracker snapshot staging space insufficient",
 				"stateRoot", stateRoot, "needBytes", need, "freeBytes", free)
 			return fmt.Errorf("%w: staging needs %d bytes, %d free", runtimecontract.ErrInsufficientStorage, need, free)
 		case <-time.After(3 * time.Second):
