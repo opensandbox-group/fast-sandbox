@@ -739,19 +739,15 @@ func (m *SandboxManager) GetCapacity() int {
 func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.SandboxStatus {
 	m.mu.RLock()
 	snapshots := make(map[string]SandboxMetadata, len(m.sandboxes))
-	messages := make(map[string]string, len(m.sandboxes))
 	for sandboxID, metadata := range m.sandboxes {
 		snapshots[sandboxID] = *metadata
-		if message := m.runtimeMessages[sandboxID]; message != "" && metadata.Phase != sandboxStateRunning {
-			messages[sandboxID] = message
-		}
 	}
 	proxyReady := m.routePublisher == nil || m.routeReady
 	m.mu.RUnlock()
 
 	result := make([]fastletapi.SandboxStatus, 0, len(snapshots))
 	for sandboxID, meta := range snapshots {
-		meta, inspected := m.refreshRecoveryMetadata(ctx, meta)
+		meta, inspected, recordedMessage := m.refreshRecoveryMetadata(ctx, meta)
 		m.retryFailedDeletion(meta)
 		if meta.Phase == sandboxStateRuntimeFailureCleanup {
 			m.mu.RLock()
@@ -764,11 +760,11 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 		identity := meta.Config.Identity
 		dataPlaneReady := proxyReady && routeReadyForPhase(meta.Phase)
 		runtimeObservation, dataPlaneObservation := observationsForPhase(meta.Phase, dataPlaneReady)
-		if message := messages[sandboxID]; message != "" {
-			runtimeObservation.Message = message
+		if recordedMessage != "" {
+			runtimeObservation.Message = recordedMessage
 		}
 		runtimeObservation, dataPlaneObservation = m.applyInspectedObservation(
-			ctx, sandboxID, identity, inspected, messages[sandboxID], proxyReady, runtimeObservation, dataPlaneObservation,
+			ctx, sandboxID, identity, inspected, recordedMessage, proxyReady, runtimeObservation, dataPlaneObservation,
 		)
 		dataPlaneReady = proxyReady && !meta.RecoveryRequired && dataPlaneObservation.State == fastletapi.DataPlaneStateReady
 		runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)

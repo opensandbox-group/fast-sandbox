@@ -322,7 +322,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 	return observed, nil
 }
 
-func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata SandboxMetadata) (SandboxMetadata, *runtimecontract.Sandbox) {
+func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata SandboxMetadata) (SandboxMetadata, *runtimecontract.Sandbox, string) {
 	observed, err := m.observeRuntimeRecovery(ctx, metadata.Config.Identity, true)
 	if observed == nil && err == nil {
 		// Runtimes without recovery support and terminal phases still need one probe.
@@ -333,10 +333,15 @@ func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata S
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if current := m.sandboxes[metadata.Config.Identity.SandboxUID]; current != nil && current.Config.Identity == metadata.Config.Identity {
-		return *current, observed
+	uid := metadata.Config.Identity.SandboxUID
+	if current := m.sandboxes[uid]; current != nil && current.Config.Identity == metadata.Config.Identity {
+		var message string
+		if current.Phase != sandboxStateRunning {
+			message = m.runtimeMessages[uid]
+		}
+		return *current, observed, message
 	}
-	return metadata, observed
+	return metadata, observed, ""
 }
 
 func applyRecoveryObservation(metadata *SandboxMetadata, runtime fastletapi.RuntimeObservation, dataPlane fastletapi.DataPlaneObservation) (fastletapi.RuntimeObservation, fastletapi.DataPlaneObservation) {
