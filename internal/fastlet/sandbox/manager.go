@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -397,16 +395,6 @@ func (m *SandboxManager) SetResourceAdmissionState(state fastletapi.AdmissionSta
 
 func (m *SandboxManager) RuntimeProfileHash() string {
 	return m.runtimeProfileHash
-}
-
-func capacityFromEnvironment() int {
-	capVal := 5
-	if capStr := os.Getenv("FASTLET_CAPACITY"); capStr != "" {
-		if v, err := strconv.Atoi(capStr); err == nil && v > 0 {
-			capVal = v
-		}
-	}
-	return capVal
 }
 
 func (m *SandboxManager) validateProfiles(spec *fastletapi.SandboxDesiredSpec) error {

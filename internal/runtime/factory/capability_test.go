@@ -11,8 +11,6 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
-	"fast-sandbox/internal/runtime/containerd"
-	firecrackerdriver "fast-sandbox/internal/runtime/firecracker"
 )
 
 func TestHostCapabilityProberContainerAvailable(t *testing.T) {
@@ -111,17 +109,3 @@ func (fakeFileInfo) Mode() os.FileMode  { return 0 }
 func (fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (fakeFileInfo) IsDir() bool        { return false }
 func (fakeFileInfo) Sys() any           { return nil }
-
-func TestBuildRuntimeDriverSelection(t *testing.T) {
-	catalog := runtimecatalog.Builtin()
-	container, err := catalog.Resolve(apiv1alpha2.RuntimeContainer)
-	require.NoError(t, err)
-	driver, err := buildDriver(container)
-	require.NoError(t, err)
-	require.IsType(t, &containerd.Driver{}, driver)
-	firecracker, err := catalog.Resolve(apiv1alpha2.RuntimeFirecracker)
-	require.NoError(t, err)
-	driver, err = buildDriver(firecracker)
-	require.NoError(t, err)
-	require.IsType(t, &firecrackerdriver.Driver{}, driver)
-}

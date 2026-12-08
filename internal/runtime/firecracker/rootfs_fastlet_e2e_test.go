@@ -89,8 +89,13 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, network.Initialize(ctx))
 	defer network.Close(context.Background())
 	driver.SetNetworkManager(network)
-	require.NoError(t, driver.Initialize(ctx, ""))
-	defer driver.Close()
+	assembled, err := OpenBackend(ctx, BackendConfig{
+		Profile:        profile,
+		FastletPodUID:  pod,
+		NetworkManager: network,
+	})
+	require.NoError(t, err)
+	defer func() { _ = assembled.Close() }()
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -100,7 +105,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 			t.Errorf("keep backing files %s: cleanup failed: %v: %s", root, e, output)
 		}
 	}()
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(driver, fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: pod, RuntimeName: apiv1alpha2.RuntimeFirecracker})
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(assembled.Backend, assembled.Probe, fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: pod, RuntimeName: apiv1alpha2.RuntimeFirecracker})
 	require.NoError(t, err)
 
 	bundle := filepath.Join(root, "seed")
@@ -145,7 +150,9 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 		response, e := manager.CreateSandbox(ctx, req)
 		require.NoError(t, e)
 		require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
-		defer driver.DeleteSandbox(context.Background(), id)
+		defer func(id fastletapi.SandboxIdentity) {
+			_ = assembled.Backend.Runtime.DeleteSandbox(context.Background(), id)
+		}(identity)
 		state, e := loadState(filepath.Join(driver.config.StateRoot, sandboxStateDir, id))
 		require.NoError(t, e)
 		if profile.Firecracker.VMMDir != "" {

@@ -12,6 +12,7 @@ import (
 
 	"fast-sandbox/internal/dataplane/fastletproxy"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func TestRootfsSnapshotAdmissionAndModeFence(t *testing.T) {
@@ -91,14 +92,19 @@ type recoverySnapshotRuntime struct {
 	identity      fastletapi.SandboxIdentity
 }
 
-func (r *recoverySnapshotRuntime) InspectSandbox(context.Context, string) (*SandboxMetadata, error) {
+func (r *recoverySnapshotRuntime) InspectSandbox(context.Context, fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
 	r.recoveryMu.Lock()
 	defer r.recoveryMu.Unlock()
 	r.inspectCalls++
 	if r.inspectErr != nil {
 		return nil, r.inspectErr
 	}
-	return &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: r.identity}, Phase: "Running", RecoveryRequired: r.required, BootRecoveryPending: r.boot && r.required, RuntimeMessage: "recovery pending"}, nil
+	return &runtimecontract.Sandbox{
+		Config:              fastletapi.RuntimeSandboxConfig{Identity: r.identity},
+		Observation:         runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified, Message: "recovery pending"},
+		RecoveryRequired:    r.required,
+		BootRecoveryPending: r.boot && r.required,
+	}, nil
 }
 func (r *recoverySnapshotRuntime) ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	r.recoveryMu.Lock()
@@ -343,8 +349,12 @@ func TestRootfsHeartbeatUsesOneRuntimeObservation(t *testing.T) {
 
 type nativeSnapshotRuntime struct{ *snapshotRuntime }
 
-func (nativeSnapshotRuntime) SupportsRootfsOnlySnapshots() bool       { return true }
-func (nativeSnapshotRuntime) SupportsNativeRootfsOnlySnapshots() bool { return true }
+func (nativeSnapshotRuntime) testNodeCapabilities(SandboxManagerConfig) runtimecontract.NodeCapabilities {
+	return runtimecontract.NodeCapabilities{
+		RootfsOnlySnapshots:       true,
+		NativeRootfsOnlySnapshots: true,
+	}
+}
 
 func TestNativeRootfsSnapshotAdmission(t *testing.T) {
 	runtime := nativeSnapshotRuntime{newSnapshotRuntime()}

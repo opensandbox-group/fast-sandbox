@@ -146,8 +146,6 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, network.Initialize(ctx))
 	defer network.Close(context.Background())
 	driver.SetNetworkManager(network)
-	require.NoError(t, driver.Initialize(ctx, ""))
-	defer driver.Close()
 	state, err := agentstate.New(filepath.Join(root, "agent-state"))
 	require.NoError(t, err)
 	server := agentserver.New(agentserver.NewService(pull, state, driver.config.StateRoot), filepath.Join(root, "agent.sock"))
@@ -157,6 +155,8 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	go func() { serverDone <- server.Serve(serverCtx) }()
 	defer func() { stopServer(); <-serverDone }()
 	require.Eventually(t, func() bool { _, err := os.Stat(server.SocketPath()); return err == nil }, 5*time.Second, 10*time.Millisecond)
+	agentClient, err := NewAgentClient(server.SocketPath(), "e2e", pod)
+	require.NoError(t, err)
 	driver.agentSocket = server.SocketPath()
 	driver.newAgentClient = func(path string) (AgentClient, error) { return NewAgentClient(path, "e2e", pod) }
 	resourceProfile := apiv1alpha2.NewLegacySandboxResourceProfile(resource.MustParse("1"), resource.MustParse("256Mi"), 128)
@@ -167,15 +167,27 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		budget := apiv1alpha2.SandboxComputeResources{CPU: resource.MustParse("2"), Memory: resource.MustParse("1Gi")}
 		cfg.ResourceAdmission = &fastletsettings.ResourceAdmissionSettings{Version: fastletsettings.BoundedFirecrackerVersion, Mode: apiv1alpha2.SandboxResourceModeResourceAware, StaticAdmission: true, Capacity: budget, SandboxRuntimeBudget: budget, RuntimeEnvelope: budget, PodMemoryBudget: budget.Memory, ResourceProfileHash: resourceProfile.Hash()}
 	}
+	var cg *podcgroup.RuntimeManager
 	checkpointPod := os.Getenv("FSB_TEST_NATIVE_CHECKPOINT_POD_UID")
 	if checkpointPod != "" {
 		require.True(t, override, "managed checkpoint test requires per-Sandbox limits")
-		cg, err := podcgroup.NewRuntimeManager("/sys/fs/cgroup", checkpointPod, podcgroup.RuntimeBudget{CPU: resource.MustParse("2"), Memory: resource.MustParse("1Gi")})
+		cg, err = podcgroup.NewRuntimeManager("/sys/fs/cgroup", checkpointPod, podcgroup.RuntimeBudget{CPU: resource.MustParse("2"), Memory: resource.MustParse("1Gi")})
 		require.NoError(t, err)
 		require.NoError(t, cg.Prepare())
 		require.NoError(t, driver.SetRuntimeCgroupManager(cg))
 	}
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(driver, cfg)
+	assembled, err := OpenBackend(ctx, BackendConfig{
+		Profile:           profile,
+		FastletPodUID:     pod,
+		NetworkManager:    network,
+		RuntimeCgroups:    cg,
+		AgentSocket:       server.SocketPath(),
+		AgentClient:       agentClient,
+		BoundedRootfsBoot: override,
+	})
+	require.NoError(t, err)
+	defer func() { _ = assembled.Close() }()
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(assembled.Backend, assembled.Probe, cfg)
 	require.NoError(t, err)
 	sums := map[string]string{}
 	kernelEntry, err := artifacts.FileEntry(kernel, sums)
@@ -262,7 +274,9 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		response, err := manager.CreateSandbox(ctx, request)
 		require.NoError(t, err)
 		require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
-		defer driver.DeleteSandbox(context.Background(), id)
+		defer func(id fastletapi.SandboxIdentity) {
+			_ = assembled.Backend.Runtime.DeleteSandbox(context.Background(), id)
+		}(identity)
 		live, err := loadState(filepath.Join(driver.config.StateRoot, sandboxStateDir, id))
 		require.NoError(t, err)
 		require.NotNil(t, live.VMM)

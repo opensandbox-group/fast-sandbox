@@ -16,6 +16,7 @@ import (
 	"fast-sandbox/internal/fastletsettings"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 type snapshotRuntime struct {
@@ -100,6 +101,10 @@ func (r *snapshotRuntime) DeleteSnapshot(_ context.Context, snapshotID string) e
 	return nil
 }
 
+func (r *snapshotRuntime) CheckSnapshot(context.Context, *RuntimeSnapshotInput) error {
+	return nil
+}
+
 // checkingSnapshotRuntime wraps snapshotRuntime with an optional CheckSnapshot
 // hook while leaving snapshotRuntime itself without SnapshotChecker to keep
 // legacy-driver compatibility covered.
@@ -159,11 +164,15 @@ type rootfsBootCapableRuntime struct {
 	supported bool
 }
 
-func (r rootfsBootCapableRuntime) SupportsRootfsBootCreate() bool { return r.supported }
+func (r rootfsBootCapableRuntime) testNodeCapabilities(cfg SandboxManagerConfig) runtimecontract.NodeCapabilities {
+	return runtimecontract.NodeCapabilities{
+		RootfsBootCreate: r.supported && cfg.ResourceAdmission != nil && cfg.ResourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion,
+	}
+}
 
-func newSnapshotManager(t *testing.T, runtime RuntimeDriver) *SandboxManager {
+func newSnapshotManager(t *testing.T, runtime runtimecontract.SandboxRuntime) *SandboxManager {
 	t.Helper()
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"})
 	require.NoError(t, err)
 	manager.sandboxes["uid-a"] = &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{
 		SandboxUID: "uid-a", Namespace: "default", Name: "sandbox-a", FastletPodUID: "pod-a",
@@ -586,7 +595,9 @@ func TestSnapshotWorkerFailsClosedOnProducedModeDrift(t *testing.T) {
 // capableSnapshotRuntime advertises the rootfs-only capture branch.
 type capableSnapshotRuntime struct{ *snapshotRuntime }
 
-func (capableSnapshotRuntime) SupportsRootfsOnlySnapshots() bool { return true }
+func (capableSnapshotRuntime) testNodeCapabilities(SandboxManagerConfig) runtimecontract.NodeCapabilities {
+	return runtimecontract.NodeCapabilities{RootfsOnlySnapshots: true}
+}
 
 // publishingLocalConsumeRuntime advertises pre-publish local consumption.
 type publishingLocalConsumeRuntime struct {
@@ -594,7 +605,12 @@ type publishingLocalConsumeRuntime struct {
 	supported bool
 }
 
-func (r publishingLocalConsumeRuntime) SupportsPublishingLocalConsume() bool { return r.supported }
+func (r publishingLocalConsumeRuntime) testNodeCapabilities(SandboxManagerConfig) runtimecontract.NodeCapabilities {
+	return runtimecontract.NodeCapabilities{
+		RootfsOnlySnapshots:    true,
+		PublishingLocalConsume: r.supported,
+	}
+}
 
 func TestSnapshotCapabilitiesFollowRuntimeSupport(t *testing.T) {
 	// A runtime without the Snapshotter extension reports nothing.
@@ -1005,7 +1021,7 @@ func TestRecoverReconstructsPublishingTasksAndResumesUpload(t *testing.T) {
 		},
 	}
 
-	manager, err := NewSandboxManagerWithConfig(rec, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(rec, SandboxManagerConfig{
 		Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true,
 	})
 	require.NoError(t, err)
@@ -1100,7 +1116,7 @@ func TestActivePublishingTasksUnblocksAfterPinExpiryOrTTL(t *testing.T) {
 			stubPublishRecovererRuntime: base,
 			retained:                    map[string]bool{"snap-retained": true},
 		}
-		manager, err := NewSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
 			Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true,
 		})
 		require.NoError(t, err)
@@ -1135,7 +1151,7 @@ func TestActivePublishingTasksUnblocksAfterPinExpiryOrTTL(t *testing.T) {
 				},
 			},
 		}
-		manager, err := NewSandboxManagerWithConfig(base, SandboxManagerConfig{
+		manager, err := newTestSandboxManagerWithConfig(base, SandboxManagerConfig{
 			Capacity: 4, FastletPodUID: "pod-a", RecoverOnStart: true, Clock: clk,
 		})
 		require.NoError(t, err)
@@ -1162,7 +1178,7 @@ func TestRootfsBootCreateCapabilityDecoupledFromRuntimeName(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		runtimeName apiv1alpha2.RuntimeName
-		runtime     RuntimeDriver
+		runtime     runtimecontract.SandboxRuntime
 		baseCfg     SandboxManagerConfig
 		want        bool
 	}{
@@ -1205,7 +1221,7 @@ func TestRootfsBootCreateCapabilityDecoupledFromRuntimeName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.baseCfg
 			cfg.RuntimeName = tc.runtimeName
-			manager, err := NewSandboxManagerWithConfig(tc.runtime, cfg)
+			manager, err := newTestSandboxManagerWithConfig(tc.runtime, cfg)
 			require.NoError(t, err)
 			if tc.want {
 				require.Contains(t, manager.Capabilities(), fastletapi.CapabilityRootfsBootCreate)
@@ -1220,8 +1236,12 @@ type advertisedCheckingRuntime struct {
 	*checkingSnapshotRuntime
 }
 
-func (advertisedCheckingRuntime) SupportsRootfsOnlySnapshots() bool       { return true }
-func (advertisedCheckingRuntime) SupportsNativeRootfsOnlySnapshots() bool { return true }
+func (advertisedCheckingRuntime) testNodeCapabilities(SandboxManagerConfig) runtimecontract.NodeCapabilities {
+	return runtimecontract.NodeCapabilities{
+		RootfsOnlySnapshots:       true,
+		NativeRootfsOnlySnapshots: true,
+	}
+}
 
 func TestCheckSnapshotRejectsIneligibleInstanceDespiteHeartbeatCapability(t *testing.T) {
 	for _, tc := range []struct {

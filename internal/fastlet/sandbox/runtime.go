@@ -7,12 +7,9 @@ import (
 )
 
 type SandboxMetadata = runtimecontract.Metadata
-type RuntimeDriver = runtimecontract.Driver
 type RuntimeArtifactCache = runtimecontract.ArtifactCache
-type RuntimeResourceRecoverer = runtimecontract.ResourceRecoverer
 type RuntimeResourceAdmission = runtimecontract.ResourceAdmission
 type RuntimeTerminalFailureHandler = runtimecontract.TerminalFailureHandler
-type AccessDescriptorProvider = runtimecontract.AccessDescriptorProvider
 type CapabilityReport = runtimecontract.CapabilityReport
 type RoutePublication = dataplane.RoutePublication
 type RoutePublisher = dataplane.RoutePublisher
@@ -20,8 +17,6 @@ type ImageDelivery = runtimecontract.ImageDelivery
 type ImageDeliveryStatus = runtimecontract.ImageDeliveryStatus
 type CheckpointDelivery = runtimecontract.CheckpointDelivery
 type RuntimeSnapshotter = runtimecontract.Snapshotter
-type SnapshotChecker = runtimecontract.SnapshotChecker
-type RootfsBootCreateCapability = runtimecontract.RootfsBootCreateCapability
 type SnapshotResult = runtimecontract.SnapshotResult
 type SnapshotPublishingInfo = runtimecontract.SnapshotPublishingInfo
 type RuntimeSnapshotInput = runtimecontract.SnapshotInput

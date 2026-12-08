@@ -153,14 +153,21 @@ func (c *blockingStrictDeleteActionCaller) Relay(ctx context.Context, port int32
 
 type recoveryAdmissionRuntime struct {
 	*admissionRuntime
-	recoverFn func(context.Context, []*SandboxMetadata, runtimecontract.ResourceRecoveryOwnerRetirer) error
+	recoverFn func(context.Context, []*runtimecontract.Sandbox, runtimecontract.RetireOwner) error
 }
 
-func (r *recoveryAdmissionRuntime) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
-	if r.recoverFn == nil {
-		return nil
+func (r *recoveryAdmissionRuntime) Recover(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	managed, err := r.admissionRuntime.ListSandboxes(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return r.recoverFn(ctx, managed, retireOwner)
+	if r.recoverFn != nil {
+		if err := r.recoverFn(ctx, managed, retireOwner); err != nil {
+			return nil, err
+		}
+		return r.admissionRuntime.ListSandboxes(ctx)
+	}
+	return managed, nil
 }
 
 func (c *strictDeleteActionCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
@@ -294,7 +301,7 @@ func TestInspectUsesProbeInvalidatedActionStatusBeforeControllerProjection(t *te
 	}, 1, []fastletaction.DesiredInput{{Handler: "egress", Input: `{}`}})
 	require.NoError(t, err)
 
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -325,7 +332,7 @@ func TestInspectUsesProbeInvalidatedActionStatusBeforeControllerProjection(t *te
 }
 
 func TestReconcileWithoutActionManagerAdvancesAppliedGeneration(t *testing.T) {
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a"})
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a"})
 	require.NoError(t, err)
 	manager.sandboxes["uid-a"] = &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{
 		SandboxUID: "uid-a", FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-a",
@@ -347,10 +354,10 @@ func (r *admissionRuntime) RuntimeResourceAvailable() bool {
 	return r.resourceReady == nil || *r.resourceReady
 }
 
-func (r *admissionRuntime) GetAccessDescriptor(sandboxID string) (dataplane.AccessDescriptor, error) {
+func (r *admissionRuntime) GetAccessDescriptor(_ context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.sandboxes[sandboxID] == nil && r.managed == nil {
+	if r.sandboxes[identity.SandboxUID] == nil && r.managed == nil {
 		return dataplane.AccessDescriptor{}, ErrSandboxNotFound
 	}
 	return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "10.42.0.2"}, nil
@@ -360,14 +367,11 @@ func newAdmissionRuntime() *admissionRuntime {
 	return &admissionRuntime{sandboxes: make(map[string]*SandboxMetadata)}
 }
 
-func (*admissionRuntime) Initialize(context.Context, string) error { return nil }
-func (*admissionRuntime) SetNamespace(string)                      {}
-func (*admissionRuntime) Close() error                             { return nil }
 func (*admissionRuntime) ProbeCapabilities(context.Context) CapabilityReport {
 	return CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}
 }
 
-func (r *admissionRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
+func (r *admissionRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
 	r.mu.Lock()
 	r.ensureCalls++
 	err := r.ensureError
@@ -392,21 +396,21 @@ func (r *admissionRuntime) EnsureSandbox(_ context.Context, input *fastletapi.En
 	r.sandboxes[sandboxUID] = metadata
 	r.mu.Unlock()
 	copy := *metadata
-	return &copy, nil
+	return sandboxFromTestMetadata(&copy), nil
 }
 
-func (r *admissionRuntime) InspectSandbox(_ context.Context, sandboxID string) (*SandboxMetadata, error) {
+func (r *admissionRuntime) InspectSandbox(_ context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	metadata := r.sandboxes[sandboxID]
+	metadata := r.sandboxes[identity.SandboxUID]
 	if metadata == nil {
 		return nil, ErrSandboxNotFound
 	}
 	copy := *metadata
-	return &copy, nil
+	return sandboxFromTestMetadata(&copy), nil
 }
 
-func (r *admissionRuntime) DeleteSandbox(_ context.Context, sandboxID string) error {
+func (r *admissionRuntime) DeleteSandbox(_ context.Context, identity fastletapi.SandboxIdentity) error {
 	r.mu.Lock()
 	r.deleteCalls++
 	entered, block := r.deleteEntered, r.deleteBlock
@@ -425,12 +429,12 @@ func (r *admissionRuntime) DeleteSandbox(_ context.Context, sandboxID string) er
 		return err
 	}
 	r.mu.Lock()
-	delete(r.sandboxes, sandboxID)
+	delete(r.sandboxes, identity.SandboxUID)
 	r.mu.Unlock()
 	return nil
 }
 
-func (r *admissionRuntime) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, error) {
+func (r *admissionRuntime) ListSandboxes(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	if r.listRelease != nil {
 		close(r.listEntered)
 		select {
@@ -442,19 +446,23 @@ func (r *admissionRuntime) ListManagedSandboxes(ctx context.Context) ([]*Sandbox
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.managed != nil {
-		result := make([]*SandboxMetadata, 0, len(r.managed))
+		result := make([]*runtimecontract.Sandbox, 0, len(r.managed))
 		for _, metadata := range r.managed {
 			copy := *metadata
-			result = append(result, &copy)
+			result = append(result, sandboxFromTestMetadata(&copy))
 		}
 		return result, nil
 	}
-	result := make([]*SandboxMetadata, 0, len(r.sandboxes))
+	result := make([]*runtimecontract.Sandbox, 0, len(r.sandboxes))
 	for _, metadata := range r.sandboxes {
 		copy := *metadata
-		result = append(result, &copy)
+		result = append(result, sandboxFromTestMetadata(&copy))
 	}
 	return result, nil
+}
+
+func (r *admissionRuntime) Recover(ctx context.Context, _ runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	return r.ListSandboxes(ctx)
 }
 
 func (r *admissionRuntime) ListImages(context.Context) ([]string, error) {
@@ -490,9 +498,9 @@ func (r *admissionRuntime) counts() (int, int) {
 	return r.ensureCalls, r.deleteCalls
 }
 
-func newAdmissionManager(t *testing.T, runtime RuntimeDriver, capacity int) *SandboxManager {
+func newAdmissionManager(t *testing.T, runtime runtimecontract.SandboxRuntime, capacity int) *SandboxManager {
 	t.Helper()
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: capacity, FastletPodUID: "pod-uid-a",
 	})
 	require.NoError(t, err)
@@ -501,14 +509,14 @@ func newAdmissionManager(t *testing.T, runtime RuntimeDriver, capacity int) *San
 
 func newResourceAwareAdmissionManager(
 	t testing.TB,
-	runtime RuntimeDriver,
+	runtime runtimecontract.SandboxRuntime,
 	slots int,
 	capacityCPU string,
 	capacityMemory string,
 ) (*SandboxManager, apiv1alpha2.SandboxResourceProfile) {
 	t.Helper()
 	config, profile := resourceAwareAdmissionConfig(slots, capacityCPU, capacityMemory)
-	manager, err := NewSandboxManagerWithConfig(runtime, config)
+	manager, err := newTestSandboxManagerWithConfig(runtime, config)
 	require.NoError(t, err)
 	return manager, profile
 }
@@ -1055,7 +1063,7 @@ func TestActionDeleteFailureDoesNotBlockRuntimeDeletion(t *testing.T) {
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -1086,7 +1094,7 @@ func TestActionsV2DeleteKeepsRuntimeUntilExactRemoveAcknowledged(t *testing.T) {
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -1137,7 +1145,7 @@ func TestActionsV2ColdCreateDeleteWaitsForRetirementAndCanRetry(t *testing.T) {
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -1204,7 +1212,7 @@ func TestActionsV2ColdCreateDeleteQueuesCleanupAfterConcurrentRemoveAck(t *testi
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -1270,7 +1278,7 @@ func TestRecoverRetriesStrictOwnerRetirementBeforeRuntimeCleanup(t *testing.T) {
 	baseRuntime.managed = []*SandboxMetadata{metadata}
 	runtime := &recoveryAdmissionRuntime{admissionRuntime: baseRuntime}
 	cleanupCalls := 0
-	runtime.recoverFn = func(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
+	runtime.recoverFn = func(ctx context.Context, managed []*runtimecontract.Sandbox, retireOwner runtimecontract.RetireOwner) error {
 		require.Len(t, managed, 1)
 		if err := retireOwner(ctx, managed[0]); err != nil {
 			return err
@@ -1292,7 +1300,7 @@ func TestRecoverRetriesStrictOwnerRetirementBeforeRuntimeCleanup(t *testing.T) {
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RecoverOnStart: true,
 	})
 	require.NoError(t, err)
@@ -1319,7 +1327,7 @@ func TestActionsV2DeleteDoesNotDowngradeMissingOrUnknownRuntimeMode(t *testing.T
 			defer cancel()
 			actionManager.Start(probeCtx)
 			require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-			manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager})
+			manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager})
 			require.NoError(t, err)
 			identity := fastletapi.SandboxIdentity{
 				SandboxUID: "uid-unmarked", Namespace: "default", Name: "sandbox-unmarked", FastletPodUID: "pod-uid-a",
@@ -1364,7 +1372,7 @@ func TestActionsV2CreateRejectsSnapshotRestoreBeforeRuntimeEffects(t *testing.T)
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -1392,7 +1400,7 @@ func TestActionsV2HandlerMismatchRejectsCreateBeforeRuntimeEffects(t *testing.T)
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, func() bool { return caller.statusCalls.Load() > 0 }, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager})
 	require.NoError(t, err)
 	response, err := manager.CreateSandbox(context.Background(), ensureRequest("sandbox-v2-mismatch", 1, 1))
 	require.Error(t, err)
@@ -1417,7 +1425,7 @@ func TestCreatePersistsActionsModeFromRuntimePlanNotCallerRequest(t *testing.T) 
 	defer cancel()
 	actionManager.Start(probeCtx)
 	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -1548,7 +1556,7 @@ func TestRecoveryBlocksReadinessAndRestoresCapacity(t *testing.T) {
 		{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "sandbox-a", FastletPodUID: "pod-uid-a", InstanceGeneration: 2, AssignmentAttempt: 3}}, Phase: "running"},
 		{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "stale-sandbox", FastletPodUID: "old-pod-uid", InstanceGeneration: 1, AssignmentAttempt: 1}}, Phase: "running"},
 	}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RecoverOnStart: true,
 	})
 	require.NoError(t, err)
@@ -1580,7 +1588,7 @@ func TestRecoveryBlocksReadinessAndRestoresCapacity(t *testing.T) {
 func TestRoutePublicationContinuesAfterRuntimeReadyWithoutRecreatingRuntime(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	publisher := &admissionRoutePublisher{applyError: errors.New("proxy control unavailable")}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -1624,7 +1632,7 @@ func TestRoutePublicationContinuesAfterRuntimeReadyWithoutRecreatingRuntime(t *t
 func TestDeleteFencesAsynchronousRoutePublication(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	publisher := &admissionRoutePublisher{applyEntered: make(chan struct{}, 1), applyBlock: make(chan struct{})}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -1650,7 +1658,7 @@ func TestDeleteFencesAsynchronousRoutePublication(t *testing.T) {
 }
 
 func TestDrainingRejectsNewEnsureButKeepsExistingSandboxIdempotent(t *testing.T) {
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a",
 	})
 	require.NoError(t, err)
@@ -1685,7 +1693,7 @@ func TestDrainingRejectsNewEnsureButKeepsExistingSandboxIdempotent(t *testing.T)
 }
 
 func TestSetDrainingReturnsAtomicSnapshotAndFencesAttempt(t *testing.T) {
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a",
 	})
 	require.NoError(t, err)
@@ -1724,7 +1732,7 @@ func TestSetDrainingReturnsAtomicSnapshotAndFencesAttempt(t *testing.T) {
 func TestRouteRemovalPrecedesAndGatesRuntimeDeletion(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	publisher := &admissionRoutePublisher{removeError: errors.New("proxy control unavailable")}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -1765,7 +1773,7 @@ func TestRouteRemovalPrecedesAndGatesRuntimeDeletion(t *testing.T) {
 func TestDeleteRemovesRouteWhenRuntimeAccessIsAlreadyAbsent(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	publisher := &admissionRoutePublisher{}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -1813,7 +1821,7 @@ func TestRecoveryIsolatesUnverifiedBootAndPublishesHealthyRoute(t *testing.T) {
 		})
 	}
 	publisher := &admissionRoutePublisher{}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-a", RecoverOnStart: true, RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -1837,7 +1845,7 @@ func TestRecoveryReconcilesRoutesBeforeReadiness(t *testing.T) {
 		InstanceGeneration: 1, AssignmentAttempt: 2, RouteGeneration: 3,
 	}}, Phase: "running"}}
 	publisher := &admissionRoutePublisher{reconcileError: errors.New("proxy recovery pending")}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RecoverOnStart: true, RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -1861,7 +1869,7 @@ func TestRecoveryDefersDestructiveRouteReconcileUntilInfraIsRestored(t *testing.
 		InstanceGeneration: 1, AssignmentAttempt: 2, RouteGeneration: 3,
 	}}, Phase: "running"}}
 	publisher := &admissionRoutePublisher{}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RecoverOnStart: true, RoutePublisher: publisher,
 		InfraManager: &fastletinfra.Manager{},
 	})
@@ -1892,7 +1900,7 @@ func TestRecoveryDefersDestructiveRouteReconcileUntilInfraIsRestored(t *testing.
 func TestProxyControlReconnectRevokesAndRestoresReadiness(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	publisher := &admissionRoutePublisher{}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -1923,7 +1931,7 @@ func TestWarmImagesAreAsynchronousAndProtectedFromEviction(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	runtime.pullEntered = make(chan struct{}, 2)
 	runtime.pullBlock = make(chan struct{})
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", WarmImages: []string{"alpine:latest", "ubuntu:24.04"},
 	})
 	require.NoError(t, err)
@@ -1946,7 +1954,7 @@ func TestWarmCacheRetriesOnlyUnsuccessfulImages(t *testing.T) {
 	missing := errors.New("registry HTTP 404")
 	runtime := newAdmissionRuntime()
 	runtime.pullErrors = map[string]error{missingTag: missing}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", WarmImages: []string{validTag, missingTag},
 	})
 	require.NoError(t, err)
@@ -1994,7 +2002,7 @@ func TestStrictDeleteBeforeCreateSurvivesManagerRestart(t *testing.T) {
 		actions.Start(ctx)
 		require.Eventually(t, actions.Ready, time.Second, 10*time.Millisecond)
 		runtime := newAdmissionRuntime()
-		manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions})
+		manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions})
 		require.NoError(t, err)
 		return manager, runtime
 	}

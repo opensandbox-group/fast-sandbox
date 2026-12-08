@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,7 +39,16 @@ type terminalFailureMockRuntime struct {
 	cleanupCalls int
 }
 
-func (m *terminalFailureMockRuntime) SandboxRuntimeExited(string) bool { return true }
+func (m *terminalFailureMockRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	sb, err := m.MockRuntime.InspectSandbox(ctx, identity)
+	if err != nil || sb == nil {
+		return sb, err
+	}
+	if sb.Observation.State == runtimecontract.ObservationExitedConfirmed && strings.EqualFold(sb.Observation.Message, "stopped") {
+		sb.Observation.Message = "runtime reported stopped and its dedicated cgroup is empty"
+	}
+	return sb, nil
+}
 
 func (m *terminalFailureMockRuntime) RecordTerminalFailure(_ context.Context, identity fastletapi.SandboxIdentity, message string) error {
 	m.mu.Lock()
@@ -79,17 +89,11 @@ func NewMockRuntime() *MockRuntime {
 	}
 }
 
-func (m *MockRuntime) Initialize(ctx context.Context, socketPath string) error {
-	return nil
-}
-
 func (m *MockRuntime) ProbeCapabilities(context.Context) CapabilityReport {
 	return CapabilityReport{State: runtimecatalog.CapabilityReady}
 }
 
-func (m *MockRuntime) SetNamespace(ns string) {}
-
-func (m *MockRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
+func (m *MockRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.createCalled = true
@@ -110,16 +114,16 @@ func (m *MockRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.Ensur
 	m.sandboxes[sandboxUID] = metadata
 	m.containers[sandboxUID] = metadata.ContainerID
 
-	return metadata, nil
+	return sandboxFromTestMetadata(metadata), nil
 }
 
-func (m *MockRuntime) DeleteSandbox(ctx context.Context, sandboxID string) error {
+func (m *MockRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.deleteCalled = true
 
-	delete(m.sandboxes, sandboxID)
-	delete(m.containers, sandboxID)
+	delete(m.sandboxes, identity.SandboxUID)
+	delete(m.containers, identity.SandboxUID)
 	return m.deleteError
 }
 
@@ -135,7 +139,8 @@ func (m *MockRuntime) GetSandboxStatus(ctx context.Context, sandboxID string) (s
 	return "unknown", nil
 }
 
-func (m *MockRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
+func (m *MockRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	sandboxID := identity.SandboxUID
 	status, err := m.GetSandboxStatus(ctx, sandboxID)
 	if err != nil {
 		return nil, err
@@ -145,20 +150,24 @@ func (m *MockRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*Sa
 	if sandbox, ok := m.sandboxes[sandboxID]; ok {
 		copy := *sandbox
 		copy.Phase = status
-		return &copy, nil
+		return sandboxFromTestMetadata(&copy), nil
 	}
-	return &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID}}, Phase: status}, nil
+	return sandboxFromTestMetadata(&SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: identity}, Phase: status}), nil
 }
 
-func (m *MockRuntime) ListManagedSandboxes(context.Context) ([]*SandboxMetadata, error) {
+func (m *MockRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	result := make([]*SandboxMetadata, 0, len(m.sandboxes))
+	result := make([]*runtimecontract.Sandbox, 0, len(m.sandboxes))
 	for _, sandbox := range m.sandboxes {
 		copy := *sandbox
-		result = append(result, &copy)
+		result = append(result, sandboxFromTestMetadata(&copy))
 	}
 	return result, nil
+}
+
+func (m *MockRuntime) Recover(ctx context.Context, _ runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	return m.ListSandboxes(ctx)
 }
 
 func (m *MockRuntime) ListImages(ctx context.Context) ([]string, error) {
@@ -288,7 +297,7 @@ func (m *MockRuntime) Reset() {
 
 func TestNewSandboxManager(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	require.NotNil(t, manager, "Manager should not be nil")
 	assert.Equal(t, 5, manager.GetCapacity(), "Default capacity should be 5")
@@ -337,7 +346,7 @@ func TestNewSandboxManager_CustomCapacity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			os.Setenv("FASTLET_CAPACITY", tc.envValue)
 			mockRuntime := NewMockRuntime()
-			manager := NewSandboxManager(mockRuntime)
+			manager := newTestSandboxManager(mockRuntime)
 
 			assert.Equal(t, tc.expected, manager.GetCapacity(), "Capacity should match env var")
 		})
@@ -385,7 +394,7 @@ func TestNewSandboxManager_InvalidCapacity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			os.Setenv("FASTLET_CAPACITY", tc.envValue)
 			mockRuntime := NewMockRuntime()
-			manager := NewSandboxManager(mockRuntime)
+			manager := newTestSandboxManager(mockRuntime)
 
 			assert.Equal(t, tc.expected, manager.GetCapacity())
 		})
@@ -396,7 +405,7 @@ func TestSandboxManagerResolvesRuntimeLimitsWithoutMutatingDesiredRequest(t *tes
 	profile := apiv1alpha2.NewLegacySandboxResourceProfile(
 		resource.MustParse("500m"), resource.MustParse("256Mi"), 128,
 	)
-	manager, err := NewSandboxManagerWithConfig(NewMockRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(NewMockRuntime(), SandboxManagerConfig{
 		Capacity: 5, RuntimeProfileHash: "runtime-hash", ResourceProfile: &profile,
 	})
 	require.NoError(t, err)
@@ -428,7 +437,7 @@ func TestPrepareCreateInputSeparatesDesiredStateFromResolvedLimits(t *testing.T)
 	profile := apiv1alpha2.NewLegacySandboxResourceProfile(
 		resource.MustParse("500m"), resource.MustParse("256Mi"), 128,
 	)
-	manager, err := NewSandboxManagerWithConfig(NewMockRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(NewMockRuntime(), SandboxManagerConfig{
 		Capacity: 5, RuntimeProfileHash: "runtime-hash", ResourceProfile: &profile,
 	})
 	require.NoError(t, err)
@@ -454,7 +463,7 @@ func TestPrepareCreateInputSeparatesDesiredStateFromResolvedLimits(t *testing.T)
 
 func TestSandboxManager_CreateSandbox_Success(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-1", "test-claim", "alpine:latest")
@@ -477,7 +486,7 @@ func TestSandboxManager_CreateSandbox_Success(t *testing.T) {
 
 func TestSandboxManager_CreateSandbox_Idempotent(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-idempotent", "test-claim", "alpine:latest")
@@ -502,7 +511,7 @@ func TestSandboxManager_CreateSandbox_Idempotent(t *testing.T) {
 
 func TestSandboxManager_CreateSandbox_RuntimeFailure(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-fail", "test-claim", "alpine:latest")
@@ -530,7 +539,7 @@ func TestSandboxManager_CreateSandbox_RuntimeFailure(t *testing.T) {
 
 func TestSandboxManager_CreateSandbox_MultipleSandboxes(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 
@@ -568,7 +577,7 @@ func TestSandboxManager_DeleteSandbox_Success(t *testing.T) {
 	mockRuntime.deleteBlock = make(chan struct{})
 	releaseDelete := sync.OnceFunc(func() { close(mockRuntime.deleteBlock) })
 	t.Cleanup(releaseDelete)
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-delete", "test-claim", "alpine:latest")
@@ -601,7 +610,7 @@ func TestSandboxManager_DeleteSandbox_Success(t *testing.T) {
 
 func TestSandboxManager_DeleteSandbox_Idempotent(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-delete-idempotent", "test-claim", "alpine:latest")
@@ -629,7 +638,7 @@ func TestSandboxManager_DeleteSandbox_Idempotent(t *testing.T) {
 func TestSandboxManager_DeleteSandbox_NonExistent(t *testing.T) {
 	// This follows the principle that DELETE operations should be idempotent
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	// Deleting a non-existent sandbox should succeed (idempotent behavior)
 	resp, err := deleteSandboxForTest(manager, "non-existent-sandbox")
@@ -639,7 +648,7 @@ func TestSandboxManager_DeleteSandbox_NonExistent(t *testing.T) {
 
 func TestSandboxManager_DeleteSandbox_MultipleDeletes(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-multiple-delete", "test-claim", "alpine:latest")
@@ -667,7 +676,7 @@ func TestSandboxManager_DeleteSandbox_MultipleDeletes(t *testing.T) {
 
 func TestSandboxManager_GetSandboxStatuses(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 
@@ -697,7 +706,7 @@ func TestSandboxManager_GetSandboxStatuses(t *testing.T) {
 
 func TestSandboxManager_GetSandboxStatuses_Empty(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	statuses := manager.GetSandboxStatuses(ctx)
@@ -708,7 +717,7 @@ func TestSandboxManager_GetSandboxStatuses_Empty(t *testing.T) {
 
 func TestSandboxManager_GetSandboxStatuses_RuntimeStatus(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sb-status", "test-claim", "alpine:latest")
@@ -729,7 +738,7 @@ func TestSandboxManager_GetSandboxStatuses_RuntimeStatus(t *testing.T) {
 
 func TestSandboxManager_GetSandboxStatuses_StoppedRuntimeFailsWithoutReleasingAdmission(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sb-stopped", "test-claim", "alpine:latest")
 
@@ -751,7 +760,7 @@ func TestSandboxManager_GetSandboxStatuses_StoppedRuntimeFailsWithoutReleasingAd
 
 func TestSandboxManager_ExitedRuntimeRemainsFailedAcrossRestartUntilDelete(t *testing.T) {
 	runtime := &terminalFailureMockRuntime{MockRuntime: NewMockRuntime()}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a"})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a"})
 	require.NoError(t, err)
 	spec := runtimeSpecForTest("test-sb-terminal", "test-claim", "alpine:latest")
 	request := &fastletapi.CreateSandboxRequest{
@@ -780,7 +789,7 @@ func TestSandboxManager_ExitedRuntimeRemainsFailedAcrossRestartUntilDelete(t *te
 		return runtime.recordCalls > 0 && runtime.cleanupCalls > 0 && admission.Used == 0
 	}, time.Second, 10*time.Millisecond)
 
-	restarted, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a", RecoverOnStart: true})
+	restarted, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a", RecoverOnStart: true})
 	require.NoError(t, err)
 	require.NoError(t, restarted.Recover(t.Context()))
 	inspected, err := restarted.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: request.Identity})
@@ -805,7 +814,7 @@ func TestSandboxManager_ExitedRuntimeRemainsFailedAcrossRestartUntilDelete(t *te
 
 func TestSandboxManager_GetSandboxStatuses_MultiplePhases(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 
@@ -848,7 +857,7 @@ func TestSandboxManager_GetSandboxStatuses_MultiplePhases(t *testing.T) {
 
 func TestSandboxManager_GetCapacity(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	capacity := manager.GetCapacity()
 	assert.Equal(t, 5, capacity, "Default capacity should be 5")
@@ -866,7 +875,7 @@ func TestSandboxManager_GetCapacity_Custom(t *testing.T) {
 
 	os.Setenv("FASTLET_CAPACITY", "20")
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	capacity := manager.GetCapacity()
 	assert.Equal(t, 20, capacity, "Capacity should match FASTLET_CAPACITY env var")
@@ -886,7 +895,7 @@ func registerInFlightPublishingTask(manager *SandboxManager, snapshotID string) 
 
 func TestSandboxManager_Close(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 	uploadCtx := registerInFlightPublishingTask(manager, "snap-close-1")
 
 	err := manager.Close()
@@ -898,7 +907,7 @@ func TestSandboxManager_Close(t *testing.T) {
 
 func TestSandboxManager_Close_MultipleCalls(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 	uploadCtx := registerInFlightPublishingTask(manager, "snap-close-repeat")
 
 	require.NoError(t, manager.Close())
@@ -909,7 +918,7 @@ func TestSandboxManager_Close_MultipleCalls(t *testing.T) {
 
 func TestSandboxManager_ListImages(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	images, err := manager.ListImages(ctx)
@@ -923,7 +932,7 @@ func TestSandboxManager_ListImages_CustomList(t *testing.T) {
 	customImages := []string{"custom:latest", "another:v1.0"}
 	mockRuntime.SetListImages(customImages)
 
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	images, err := manager.ListImages(ctx)
@@ -934,7 +943,7 @@ func TestSandboxManager_ListImages_CustomList(t *testing.T) {
 
 func TestSandboxManager_AsyncDelete_Timeout(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-timeout", "test-claim", "alpine:latest")
@@ -955,7 +964,7 @@ func TestSandboxManager_AsyncDelete_Timeout(t *testing.T) {
 
 func TestSandboxManager_AsyncDelete_RuntimeError(t *testing.T) {
 	mockRuntime := NewMockRuntime()
-	manager := NewSandboxManager(mockRuntime)
+	manager := newTestSandboxManager(mockRuntime)
 
 	ctx := context.Background()
 	spec := runtimeSpecForTest("test-sandbox-delete-error", "test-claim", "alpine:latest")

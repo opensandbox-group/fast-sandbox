@@ -29,8 +29,7 @@ func managedVMMSelection(vmmDir, version string) *firecrackervmm.Selection {
 
 func TestDriverSupportsRootfsBootCreateCapability(t *testing.T) {
 	var driver Driver
-	var capability runtimecontract.RootfsBootCreateCapability = &driver
-	require.True(t, capability.SupportsRootfsBootCreate())
+	require.True(t, driver.SupportsRootfsBootCreate())
 }
 
 func TestDriverCheckSnapshot(t *testing.T) {
