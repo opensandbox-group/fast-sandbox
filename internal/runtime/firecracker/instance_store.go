@@ -26,6 +26,8 @@ const (
 	engineMetaVMMJailerPath     = "firecracker.vmm.jailerPath"
 	engineMetaDirtyPagesTracked = "firecracker.dirtyPagesTracked"
 	engineMetaBootCompatibility = "firecracker.bootCompatibility"
+	engineMetaBoolTrue          = "true"
+	engineMetaBoolFalse         = "false"
 	legacyOCIDiskProvider       = "oci"
 )
 
@@ -112,7 +114,7 @@ func (s *FileInstanceStore) List(ctx context.Context) ([]directvm.InstanceRecord
 		if !s.inScope(state.Config.Identity) {
 			continue
 		}
-		record, err := sandboxStateToRecord(state, directory)
+		record, err := sandboxStateToRecord(s.stateRoot, state, directory)
 		if err != nil {
 			return nil, err
 		}
@@ -148,7 +150,7 @@ func (s *FileInstanceStore) Current(ctx context.Context, sandboxUID string) (*di
 	if state == nil || !s.inScope(state.Config.Identity) {
 		return nil, nil //nolint:nilnil // absent or out-of-scope record reports no active attempt
 	}
-	record, err := sandboxStateToRecord(state, directory)
+	record, err := sandboxStateToRecord(s.stateRoot, state, directory)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +215,7 @@ func (s *FileInstanceStore) Commit(ctx context.Context, record directvm.Instance
 		return err
 	}
 	if existing != nil {
-		if _, err := sandboxStateToRecord(existing, directory); err != nil {
+		if _, err := sandboxStateToRecord(s.stateRoot, existing, directory); err != nil {
 			return err
 		}
 		if !s.inScope(existing.Config.Identity) {
@@ -276,7 +278,7 @@ func (s *FileInstanceStore) Forget(ctx context.Context, identity fastletapi.Sand
 	if existing == nil {
 		return nil
 	}
-	if _, err := sandboxStateToRecord(existing, directory); err != nil {
+	if _, err := sandboxStateToRecord(s.stateRoot, existing, directory); err != nil {
 		return err
 	}
 	if !s.inScope(existing.Config.Identity) {
@@ -442,11 +444,11 @@ func recordToSandboxState(record directvm.InstanceRecord, existing *SandboxState
 	return state, nil
 }
 
-func sandboxStateToRecord(state *SandboxState, directory string) (directvm.InstanceRecord, error) {
+func sandboxStateToRecord(stateRoot string, state *SandboxState, directory string) (directvm.InstanceRecord, error) {
 	if state.Direct != nil {
 		return directEnvelopeToRecord(state, directory)
 	}
-	return legacyStateToRecord(state, directory)
+	return legacyStateToRecord(stateRoot, state, directory)
 }
 
 func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.InstanceRecord, error) {
@@ -474,12 +476,18 @@ func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.Ins
 		attempt.ControlEndpoint = state.APIAddress
 	}
 
+	prepared := env.Prepared
+	if !state.DirtyPagesTracked && prepared != nil &&
+		prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolTrue {
+		prepared = clonePreparedWithDirtyTracking(prepared, engineMetaBoolFalse)
+	}
+
 	return directvm.InstanceRecord{
 		Attempt:                    attempt,
 		Config:                     state.Config,
 		Phase:                      env.Phase,
 		Source:                     env.Source,
-		Prepared:                   env.Prepared,
+		Prepared:                   prepared,
 		SeparateDisk:               env.SeparateDisk,
 		Allocation:                 state.Allocation,
 		CgroupPath:                 env.CgroupPath,
@@ -501,7 +509,7 @@ func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.Ins
 // legacyStateToRecord upgrades a pre-DirectVM meta.json record into a
 // directvm.InstanceRecord without losing ownership, allocation, or recovery
 // signals during an in-place Fastlet Pod upgrade.
-func legacyStateToRecord(state *SandboxState, directory string) (directvm.InstanceRecord, error) {
+func legacyStateToRecord(stateRoot string, state *SandboxState, directory string) (directvm.InstanceRecord, error) {
 	var (
 		phase             directvm.InstancePhase
 		resourcesReleased bool
@@ -534,6 +542,22 @@ func legacyStateToRecord(state *SandboxState, directory string) (directvm.Instan
 		prepared.AttachedRootDisk = attachedDisk
 	}
 
+	var (
+		pendingImport    bool
+		recoveryRequired bool
+	)
+	if state.Phase == PhaseStarting {
+		carriedFiles, pending, fence := resolveLegacyPendingPlatformState(stateRoot, state, source)
+		pendingImport = pending
+		recoveryRequired = fence
+		if len(carriedFiles) > 0 {
+			if prepared == nil {
+				prepared = &directvm.PreparedBoot{Source: source}
+			}
+			prepared.PlatformState = carriedFiles
+		}
+	}
+
 	record := directvm.InstanceRecord{
 		Attempt: directvm.VMRef{
 			Identity:        state.Config.Identity,
@@ -541,21 +565,122 @@ func legacyStateToRecord(state *SandboxState, directory string) (directvm.Instan
 			ContainerID:     defaultContainerID(state.Config.Identity),
 			ControlEndpoint: state.APIAddress,
 		},
-		Config:              state.Config,
-		Phase:               phase,
-		Source:              source,
-		Prepared:            prepared,
-		SeparateDisk:        separateDisk,
-		Allocation:          state.Allocation,
-		PID:                 state.PID,
-		CreatedAt:           state.CreatedAt,
-		InfraServices:       state.InfraServices,
-		InfraDiagnostics:    state.InfraDiagnostics,
-		BootRecoveryPending: state.BootRecoveryError != "",
-		FailureMessage:      state.FailureMessage,
-		ResourcesReleased:   resourcesReleased,
+		Config:                     state.Config,
+		Phase:                      phase,
+		Source:                     source,
+		Prepared:                   prepared,
+		SeparateDisk:               separateDisk,
+		Allocation:                 state.Allocation,
+		PID:                        state.PID,
+		CreatedAt:                  state.CreatedAt,
+		InfraServices:              state.InfraServices,
+		InfraDiagnostics:           state.InfraDiagnostics,
+		PendingPlatformStateImport: pendingImport,
+		RecoveryRequired:           recoveryRequired,
+		BootRecoveryPending:        state.BootRecoveryError != "",
+		FailureMessage:             state.FailureMessage,
+		ResourcesReleased:          resourcesReleased,
 	}
 	return record, nil
+}
+
+// resolveLegacyPendingPlatformState checks whether an interrupted legacy
+// PhaseStarting VM still needs vault/policy carry imported before adoption into
+// Running (matching finishVerifiedRootfsAdoption / restore import semantics).
+//
+// When the committed native cache manifest proves carried files exist and pass
+// size/sha256 provenance checks, their paths are returned with pendingImport=true
+// so Coordinator.Recover imports them before committing Running. When carry
+// provenance cannot be verified in the store (OCI bundle, corrupt/missing
+// manifest on RootfsOnly/Restore, or failed carry verification), it retains
+// RecoveryRequired=true so adoption never silently skips carried state.
+func resolveLegacyPendingPlatformState(
+	stateRoot string,
+	state *SandboxState,
+	source directvm.ArtifactRef,
+) (carried map[runtimecontract.StateKind]string, pendingImport, recoveryRequired bool) {
+	desired := state.Config.Desired
+	requiresProvenance := desired.RootfsBootDigest != "" || desired.Restore != nil
+
+	ref, err := restoreReference(desired)
+	if err != nil {
+		if requiresProvenance {
+			return nil, true, true
+		}
+		return nil, false, false
+	}
+	if ref == "" {
+		ref = source.Ref
+	}
+	if strings.HasPrefix(ref, ocitemplate.Prefix) {
+		return nil, true, true
+	}
+	if ref == "" || stateRoot == "" {
+		if requiresProvenance {
+			return nil, true, true
+		}
+		return nil, false, false
+	}
+
+	manifestFile := cachedManifestPath(stateRoot, ref)
+	raw, err := os.ReadFile(manifestFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !requiresProvenance {
+			return nil, false, false
+		}
+		return nil, true, true
+	}
+	document, err := artifacts.DecodeVMManifest(raw)
+	if err != nil {
+		return nil, true, true
+	}
+	if document.Platform == nil || len(document.Platform.StateFiles) == 0 {
+		return nil, false, false
+	}
+
+	bundleDir := filepath.Dir(manifestFile)
+	specs := []struct {
+		kind     runtimecontract.StateKind
+		name     string
+		maxBytes int64
+	}{
+		{runtimecontract.StateKindVault, vaultBundleName, maxVaultBundleBytes},
+		{runtimecontract.StateKindPolicy, policyBundleName, maxPolicyBundleBytes},
+	}
+	files := make(map[runtimecontract.StateKind]string, len(specs))
+	for _, spec := range specs {
+		entry, listed := document.Platform.StateFiles[spec.name]
+		if !listed {
+			continue
+		}
+		path := filepath.Join(bundleDir, spec.name)
+		if !verifyLegacyCarryFile(path, entry, spec.maxBytes) {
+			return nil, true, true
+		}
+		files[spec.kind] = path
+	}
+	if len(files) == 0 {
+		return nil, false, false
+	}
+	return files, true, false
+}
+
+func verifyLegacyCarryFile(path string, expected artifacts.ManifestFile, maxBytes int64) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return false
+	}
+	if expected.SizeBytes > 0 && info.Size() != expected.SizeBytes {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || int64(len(data)) > maxBytes {
+		return false
+	}
+	if expected.SHA256 != "" && artifacts.SHA256Of(data) != expected.SHA256 {
+		return false
+	}
+	return true
 }
 
 // deriveLegacyDiskAttachment reconstructs the writable root disk from a legacy
@@ -672,7 +797,7 @@ func deriveLegacyPreparedBoot(state *SandboxState, source directvm.ArtifactRef) 
 		}
 	}
 	if state.DirtyPagesTracked {
-		meta[engineMetaDirtyPagesTracked] = "true"
+		meta[engineMetaDirtyPagesTracked] = engineMetaBoolTrue
 	}
 	if state.BootCompatibility != nil {
 		if raw, err := json.Marshal(state.BootCompatibility); err == nil {
@@ -715,7 +840,7 @@ func populateLegacyBootFields(state *SandboxState, boot directvm.BootParameters)
 			JailerPath: jailer,
 		}
 	}
-	if boot.EngineMetadata[engineMetaDirtyPagesTracked] == "true" {
+	if boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolTrue {
 		state.DirtyPagesTracked = true
 	}
 	if raw := boot.EngineMetadata[engineMetaBootCompatibility]; raw != "" {
@@ -739,12 +864,39 @@ func mergePreservedLegacyFields(dst, existing *SandboxState) {
 	if dst.BootCompatibility == nil {
 		dst.BootCompatibility = existing.BootCompatibility
 	}
-	if !dst.DirtyPagesTracked {
-		dst.DirtyPagesTracked = existing.DirtyPagesTracked
+	// DirtyPagesTracked is a one-shot latch cleared before KVM snapshot capture
+	// (consumeDirtyTrackingForSnapshot). Once consumed on disk (false), later
+	// commits must never re-enable it from unchanged boot-time EngineMetadata.
+	if !existing.DirtyPagesTracked {
+		dst.DirtyPagesTracked = false
+		if dst.Direct != nil && dst.Direct.Prepared != nil &&
+			dst.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolTrue {
+			dst.Direct.Prepared = clonePreparedWithDirtyTracking(dst.Direct.Prepared, engineMetaBoolFalse)
+		}
+	} else if !explicitDirtyTrackingDisabled(dst) {
+		dst.DirtyPagesTracked = true
 	}
 	if dst.StageDurations == nil {
 		dst.StageDurations = existing.StageDurations
 	}
+}
+
+func explicitDirtyTrackingDisabled(state *SandboxState) bool {
+	if state.Direct == nil || state.Direct.Prepared == nil {
+		return false
+	}
+	return state.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolFalse
+}
+
+func clonePreparedWithDirtyTracking(prepared *directvm.PreparedBoot, value string) *directvm.PreparedBoot {
+	copied := *prepared
+	meta := make(map[string]string, len(prepared.Boot.EngineMetadata))
+	for k, v := range prepared.Boot.EngineMetadata {
+		meta[k] = v
+	}
+	meta[engineMetaDirtyPagesTracked] = value
+	copied.Boot.EngineMetadata = meta
+	return &copied
 }
 
 func defaultContainerID(identity fastletapi.SandboxIdentity) string {

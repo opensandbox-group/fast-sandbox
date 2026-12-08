@@ -1107,6 +1107,293 @@ func TestFileInstanceStoreLegacyAdoptedNativeSupportsSnapshots(t *testing.T) {
 	require.Equal(t, 1, storageFake.cutCalls)
 }
 
+func TestFileInstanceStoreDirtyPagesTrackingLatch(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	uid := "sb-dirty-latch"
+	dir := writeLegacyMeta(t, root, uid, SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: testIdentity(uid),
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "oci://registry.example.com/tpl:v1"},
+		},
+		Phase:             PhaseRunning,
+		PID:               7070,
+		APIAddress:        filepath.Join(root, sandboxStateDir, uid, "api.sock"),
+		DirtyPagesTracked: true,
+	})
+
+	store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1"})
+	require.NoError(t, err)
+
+	adopted, err := store.Current(ctx, uid)
+	require.NoError(t, err)
+	require.NotNil(t, adopted.Prepared)
+	require.Equal(t, engineMetaBoolTrue, adopted.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+
+	// Normal same-attempt commit while unconsumed keeps DirtyPagesTracked=true.
+	adopted.CaptureFenced = true
+	require.NoError(t, store.Commit(ctx, *adopted))
+	onDisk, err := loadState(dir)
+	require.NoError(t, err)
+	require.True(t, onDisk.DirtyPagesTracked)
+
+	// Simulate consumeDirtyTrackingForSnapshot clearing top-level DirtyPagesTracked
+	// before invoking Firecracker CreateSnapshot.
+	_, err = consumeDirtyTrackingForSnapshot(dir, onDisk, true)
+	require.NoError(t, err)
+	onDisk, err = loadState(dir)
+	require.NoError(t, err)
+	require.False(t, onDisk.DirtyPagesTracked)
+
+	// Reading after consumption reflects the consumed latch immediately.
+	afterConsume, err := store.Current(ctx, uid)
+	require.NoError(t, err)
+	require.Equal(t, engineMetaBoolFalse, afterConsume.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+
+	// A subsequent Coordinator Commit holding the stale boot-time EngineMetadata
+	// ("true") must NEVER re-enable top-level DirtyPagesTracked.
+	adopted.CaptureFenced = false
+	require.Equal(t, engineMetaBoolTrue, adopted.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+	require.NoError(t, store.Commit(ctx, *adopted))
+
+	onDisk, err = loadState(dir)
+	require.NoError(t, err)
+	require.False(t, onDisk.DirtyPagesTracked)
+	require.Equal(t, engineMetaBoolFalse, onDisk.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+
+	// Caller's in-memory map was not mutated.
+	require.Equal(t, engineMetaBoolTrue, adopted.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+
+	reloaded, err := store.Current(ctx, uid)
+	require.NoError(t, err)
+	require.Equal(t, engineMetaBoolFalse, reloaded.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+}
+
+func TestFileInstanceStoreLegacyStartingCarriedState(t *testing.T) {
+	ctx := context.Background()
+
+	writeCachedCarryBundle := func(t *testing.T, stateRoot, image string, stateFiles map[string][]byte) string {
+		t.Helper()
+		manifestPath := cachedManifestPath(stateRoot, image)
+		bundleDir := filepath.Dir(manifestPath)
+		require.NoError(t, os.MkdirAll(bundleDir, 0o750))
+
+		manifest := artifacts.NewVMManifest(
+			artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 512, RootfsSizeMiB: 1024, RootfsDriveID: "rootfs", RootfsDrivePath: instanceRootfsName},
+			"6.1",
+			"/usr/bin/firecracker",
+			artifacts.CPUTemplateT2,
+		)
+		manifest.Compatibility.CPUArch = "x86_64"
+		manifest.Compatibility.FirecrackerVersion = "1.16.1"
+		manifest.Kernel.Cmdline = "root=/dev/vda rw"
+		manifest.Kernel.SHA256 = artifacts.SHA256Of([]byte("kernel"))
+		if len(stateFiles) > 0 {
+			manifest.Platform = &artifacts.VMPlatform{
+				SnapshotMode: "rootfsOnly",
+				StateFiles:   make(map[string]artifacts.ManifestFile, len(stateFiles)),
+			}
+			for name, payload := range stateFiles {
+				require.NoError(t, os.WriteFile(filepath.Join(bundleDir, name), payload, 0o600))
+				manifest.Platform.StateFiles[name] = artifacts.ManifestFile{
+					SHA256:    artifacts.SHA256Of(payload),
+					SizeBytes: int64(len(payload)),
+				}
+			}
+		}
+		raw, err := artifacts.MarshalVMManifest(manifest)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(manifestPath, raw, 0o600))
+		return bundleDir
+	}
+
+	t.Run("native-rootfs-starting-imports-verified-carry-on-recover", func(t *testing.T) {
+		root := t.TempDir()
+		image := "example.com/tpl-carry:v1"
+		bundleDir := writeCachedCarryBundle(t, root, image, map[string][]byte{
+			vaultBundleName:  []byte(`{"version":1,"vault":"secret"}`),
+			policyBundleName: []byte(`{"version":1,"policy":"allow"}`),
+		})
+
+		id := testIdentity("sb-carry-ok")
+		dir := filepath.Join(root, sandboxStateDir, id.SandboxUID)
+		writeLegacyMeta(t, root, id.SandboxUID, SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: id,
+				Desired: fastletapi.SandboxDesiredSpec{
+					Image:            image,
+					RootfsBootDigest: "sha256:rootfs-carry",
+				},
+				Limits: fastletapi.SandboxRuntimeLimits{CPU: "1", Memory: "512Mi", PIDs: 128},
+			},
+			Phase:      PhaseStarting,
+			PID:        8080,
+			APIAddress: filepath.Join(dir, "api.sock"),
+		})
+		require.NoError(t, os.WriteFile(filepath.Join(dir, instanceRootfsName), []byte("rootfs"), 0o600))
+
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1", Namespace: "tenant-a"})
+		require.NoError(t, err)
+
+		rec, err := store.Current(ctx, id.SandboxUID)
+		require.NoError(t, err)
+		require.True(t, rec.PendingPlatformStateImport)
+		require.False(t, rec.RecoveryRequired)
+		require.NotNil(t, rec.Prepared)
+		require.Equal(t, filepath.Join(bundleDir, vaultBundleName), rec.Prepared.PlatformState[runtimecontract.StateKindVault])
+		require.Equal(t, filepath.Join(bundleDir, policyBundleName), rec.Prepared.PlatformState[runtimecontract.StateKindPolicy])
+
+		mover := &miniStateMover{}
+		coord, err := directvm.New(directvm.Config{
+			PodUID:     "pod-1",
+			Namespace:  "tenant-a",
+			StateRoot:  root,
+			Artifacts:  &miniArtifactStore{},
+			Storage:    &miniStorage{},
+			Store:      store,
+			VMM:        &miniVMM{running: map[string]int{id.SandboxUID: 8080}},
+			StateMover: mover,
+		})
+		require.NoError(t, err)
+
+		recovered, err := coord.Recover(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, recovered[0].Observation.State)
+		require.Equal(t, []string{
+			"template:vault:" + filepath.Join(bundleDir, vaultBundleName),
+			"template:policy:" + filepath.Join(bundleDir, policyBundleName),
+		}, mover.imports)
+
+		committed, err := store.Current(ctx, id.SandboxUID)
+		require.NoError(t, err)
+		require.Equal(t, directvm.InstancePhaseRunning, committed.Phase)
+		require.False(t, committed.PendingPlatformStateImport)
+	})
+
+	t.Run("native-rootfs-starting-without-carry-in-manifest-adopts-cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		image := "example.com/tpl-nocarry:v1"
+		writeCachedCarryBundle(t, root, image, nil)
+
+		uid := "sb-no-carry"
+		writeLegacyMeta(t, root, uid, SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: testIdentity(uid),
+				Desired: fastletapi.SandboxDesiredSpec{
+					Image:            image,
+					RootfsBootDigest: "sha256:rootfs-nocarry",
+				},
+			},
+			Phase: PhaseStarting,
+		})
+
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1"})
+		require.NoError(t, err)
+		rec, err := store.Current(ctx, uid)
+		require.NoError(t, err)
+		require.False(t, rec.PendingPlatformStateImport)
+		require.False(t, rec.RecoveryRequired)
+	})
+
+	t.Run("tampered-carry-or-missing-manifest-retains-recovery-fence", func(t *testing.T) {
+		root := t.TempDir()
+		image := "example.com/tpl-tampered:v1"
+		bundleDir := writeCachedCarryBundle(t, root, image, map[string][]byte{
+			vaultBundleName: []byte(`{"version":1,"vault":"secret"}`),
+		})
+		// Corrupt the vault bundle so provenance verification fails.
+		require.NoError(t, os.WriteFile(filepath.Join(bundleDir, vaultBundleName), []byte(`{"version":1,"vault":"tampered"}`), 0o600))
+
+		id := testIdentity("sb-tampered")
+		writeLegacyMeta(t, root, id.SandboxUID, SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: id,
+				Desired: fastletapi.SandboxDesiredSpec{
+					Image:            image,
+					RootfsBootDigest: "sha256:rootfs-tampered",
+				},
+			},
+			Phase: PhaseStarting,
+			PID:   8081,
+		})
+
+		// Also seed a RootfsOnly starting VM with no cached manifest at all.
+		writeLegacyMeta(t, root, "sb-no-manifest", SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: testIdentity("sb-no-manifest"),
+				Desired: fastletapi.SandboxDesiredSpec{
+					Image:            "example.com/missing-manifest:v1",
+					RootfsBootDigest: "sha256:rootfs-missing",
+				},
+			},
+			Phase: PhaseStarting,
+		})
+
+		// And an OCI starting VM whose carry bundle cannot be verified from stateRoot alone.
+		writeLegacyMeta(t, root, "sb-oci-start", SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: testIdentity("sb-oci-start"),
+				Desired: fastletapi.SandboxDesiredSpec{
+					Image: "oci://registry.example.com/tpl:v1",
+				},
+			},
+			Phase: PhaseStarting,
+		})
+
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1", Namespace: "tenant-a"})
+		require.NoError(t, err)
+
+		for _, uid := range []string{"sb-tampered", "sb-no-manifest", "sb-oci-start"} {
+			rec, err := store.Current(ctx, uid)
+			require.NoError(t, err)
+			require.True(t, rec.PendingPlatformStateImport, uid)
+			require.True(t, rec.RecoveryRequired, uid)
+		}
+
+		// Verify Coordinator.Recover holds the recovery fence instead of adopting as Running.
+		coord, err := directvm.New(directvm.Config{
+			PodUID:    "pod-1",
+			Namespace: "tenant-a",
+			StateRoot: root,
+			Artifacts: &miniArtifactStore{},
+			Storage:   &miniStorage{},
+			Store:     store,
+			VMM:       &miniVMM{running: map[string]int{"sb-tampered": 8081, "sb-no-manifest": 8082, "sb-oci-start": 8083}},
+		})
+		require.NoError(t, err)
+
+		recovered, err := coord.Recover(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, recovered, 3)
+		for _, sb := range recovered {
+			require.True(t, sb.RecoveryRequired, sb.Config.Identity.SandboxUID)
+		}
+	})
+}
+
+type miniStateMover struct {
+	imports []string
+}
+
+func (m *miniStateMover) ExportState(_ context.Context, _ string, _ runtimecontract.StateKind, _ string) error {
+	return nil
+}
+
+func (m *miniStateMover) ImportState(_ context.Context, _ string, kind runtimecontract.StateKind, path string) error {
+	m.imports = append(m.imports, "restore:"+string(kind)+":"+path)
+	return nil
+}
+
+func (m *miniStateMover) ExportTemplateState(_ context.Context, _ string, _ runtimecontract.StateKind, _ string) error {
+	return nil
+}
+
+func (m *miniStateMover) ImportTemplateState(_ context.Context, _ string, kind runtimecontract.StateKind, path string) error {
+	m.imports = append(m.imports, "template:"+string(kind)+":"+path)
+	return nil
+}
+
 type miniArtifactStore struct {
 	recoverCalls int
 	releaseCalls int
