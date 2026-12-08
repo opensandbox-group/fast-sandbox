@@ -449,7 +449,19 @@ func (d *Driver) ProbeCapabilities(ctx context.Context) CapabilityReport {
 	config := d.config
 	stat := d.stat
 	d.mu.RUnlock()
+	return probeFirecrackerCapabilities(ctx, profile, config, stat, d.agentClientOrNil)
+}
 
+func probeFirecrackerCapabilities(
+	ctx context.Context,
+	profile runtimecatalog.RuntimeProfile,
+	config runtimecatalog.FirecrackerConfig,
+	stat func(string) (os.FileInfo, error),
+	agentClientFn func() (AgentClient, error),
+) CapabilityReport {
+	if stat == nil {
+		stat = os.Stat
+	}
 	report := CapabilityReport{Runtime: profile.Name, ProfileHash: profile.ProfileHash, State: runtimecatalog.CapabilityReady}
 	if profile.Capabilities.DefaultState == runtimecatalog.CapabilityUnsupported {
 		report.State = runtimecatalog.CapabilityUnsupported
@@ -493,21 +505,23 @@ func (d *Driver) ProbeCapabilities(ctx context.Context) CapabilityReport {
 		report.Message = fmt.Sprintf("firecracker runtime dependencies are unavailable: %v", report.Missing)
 		return report
 	}
-	agent, err := d.agentClientOrNil()
-	if err != nil {
-		report.State = runtimecatalog.CapabilityDegraded
-		report.Reason = "AgentUnavailable"
-		report.Message = fmt.Sprintf("firecracker runtime-agent client error: %v", err)
-		return report
-	}
-	if agent != nil {
-		healthCtx, cancel := context.WithTimeout(ctx, agentHealthTimeout)
-		defer cancel()
-		if err := agent.Health(healthCtx); err != nil {
+	if agentClientFn != nil {
+		agent, err := agentClientFn()
+		if err != nil {
 			report.State = runtimecatalog.CapabilityDegraded
 			report.Reason = "AgentUnavailable"
-			report.Message = err.Error()
+			report.Message = fmt.Sprintf("firecracker runtime-agent client error: %v", err)
 			return report
+		}
+		if agent != nil {
+			healthCtx, cancel := context.WithTimeout(ctx, agentHealthTimeout)
+			defer cancel()
+			if err := agent.Health(healthCtx); err != nil {
+				report.State = runtimecatalog.CapabilityDegraded
+				report.Reason = "AgentUnavailable"
+				report.Message = err.Error()
+				return report
+			}
 		}
 	}
 	if os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled {
@@ -1912,11 +1926,17 @@ func (d *Driver) prepareInstance(ctx context.Context, stateRoot, sandboxID, imag
 // removeJailRoot removes the jail directory of a Sandbox. The VMM must be
 // stopped (kill) before the chroot and its snapshot links are deleted.
 func (d *Driver) removeJailRoot(sandboxID string) {
-	if d.config.JailerPath == "" {
-		return
+	if err := removeJailRootDir(d.config.StateRoot, d.config.BinaryPath, d.config.JailerPath, sandboxID); err != nil {
+		klog.V(2).InfoS("remove firecracker jail root failed", "sandboxID", sandboxID, "err", err)
 	}
-	root := jailerRoot(filepath.Join(d.config.StateRoot, jailerChrootBaseDir), filepath.Base(d.config.BinaryPath), truncatedSandboxID(sandboxID))
-	// Release the spill bind before the recursive removal: RemoveAll would
+}
+
+func removeJailRootDir(stateRoot, binaryPath, jailerPath, sandboxID string) error {
+	if jailerPath == "" || stateRoot == "" || binaryPath == "" || sandboxID == "" {
+		return nil
+	}
+	root := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), filepath.Base(binaryPath), truncatedSandboxID(sandboxID))
+	// Release the spill bind before recursive removal: RemoveAll would
 	// otherwise descend into the SHARED spill root and delete other
 	// sandboxes' dumps.
 	_ = unmountPath(filepath.Join(root, jailerSpillDirName))
@@ -1924,12 +1944,13 @@ func (d *Driver) removeJailRoot(sandboxID string) {
 	// A memcg OOM can kill the VMM before the jailer tears that mount down, so
 	// detach it explicitly before RemoveAll or the otherwise-dead jail leaks.
 	_ = unmountPath(jailedKVMDevicePath(root))
-	for _, target := range []string{rootfsDeviceName, rootfsImageName, "rootfs-kernel", filepath.Join(jailerChrootSnapshotsDir, vmstateSnapshotName), filepath.Join(jailerChrootSnapshotsDir, memorySnapshotName)} {
+	for _, target := range []string{rootfsDeviceName, rootfsImageName, jailerRootfsKernelName, filepath.Join(jailerChrootSnapshotsDir, vmstateSnapshotName), filepath.Join(jailerChrootSnapshotsDir, memorySnapshotName)} {
 		_ = unmountPath(filepath.Join(root, target))
 	}
-	if err := os.RemoveAll(filepath.Dir(root)); err != nil {
-		klog.V(2).InfoS("remove firecracker jail root failed", "sandboxID", sandboxID, "err", err)
+	if err := os.RemoveAll(filepath.Dir(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
+	return nil
 }
 
 const (
@@ -2254,17 +2275,22 @@ var _ runtimecontract.Driver = (*Driver)(nil)
 
 // prepareSnapshotSpill binds the spill area before the jailer clones its mount namespace.
 func (d *Driver) prepareSnapshotSpill(jailRoot string) {
-	if spillRoot := d.snapshotSpillRoot(); spillRoot != "" {
-		spillMount := filepath.Join(jailRoot, jailerSpillDirName)
-		// The bind target must exist before MS_BIND (the jail root only
-		// carries snapshots/ from prepareJailRoot).
-		if err := os.MkdirAll(spillRoot, 0o750); err != nil {
-			klog.InfoS("prepare snapshot spill root failed; spilling disabled", "spillRoot", spillRoot, "err", err)
-		} else if err := os.MkdirAll(spillMount, 0o750); err != nil {
-			klog.InfoS("create the jail spill mount point failed; spilling disabled", "err", err)
-		} else if err := bindMount(spillRoot, spillMount); err != nil {
-			klog.InfoS("bind the snapshot spill root into the jail root failed; spilling disabled", "err", err)
-		}
+	prepareSnapshotSpillAt(jailRoot, d.snapshotSpillRoot())
+}
+
+func prepareSnapshotSpillAt(jailRoot, spillRoot string) {
+	if spillRoot == "" {
+		return
+	}
+	spillMount := filepath.Join(jailRoot, jailerSpillDirName)
+	// The bind target must exist before MS_BIND (the jail root only
+	// carries snapshots/ from prepareJailRoot).
+	if err := os.MkdirAll(spillRoot, 0o750); err != nil {
+		klog.InfoS("prepare snapshot spill root failed; spilling disabled", "spillRoot", spillRoot, "err", err)
+	} else if err := os.MkdirAll(spillMount, 0o750); err != nil {
+		klog.InfoS("create the jail spill mount point failed; spilling disabled", "err", err)
+	} else if err := bindMount(spillRoot, spillMount); err != nil {
+		klog.InfoS("bind the snapshot spill root into the jail root failed; spilling disabled", "err", err)
 	}
 }
 

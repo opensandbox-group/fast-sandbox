@@ -73,7 +73,11 @@ func lockSandboxMutation(ctx context.Context, stateRoot, id string) (func(), err
 }
 
 func checkSandboxCaptureFence(stateRoot, id string) error {
-	directory := filepath.Join(stateRoot, sandboxStateDir, id, "rootfs-capture")
+	return checkCaptureFenceInDir(filepath.Join(stateRoot, sandboxStateDir, id), id)
+}
+
+func checkCaptureFenceInDir(sandboxDir, id string) error {
+	directory := filepath.Join(sandboxDir, "rootfs-capture")
 	if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {

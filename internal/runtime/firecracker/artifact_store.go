@@ -48,11 +48,13 @@ const (
 // artifact, joint-cutter, snapshot-eligibility, publishing-metadata, and
 // staging-cleanup contracts.
 var (
-	_ directvm.ArtifactStore              = (*ArtifactStore)(nil)
-	_ directvm.JointRootfsCutterResolver  = (*ArtifactStore)(nil)
-	_ directvm.SnapshotEligibilityChecker = (*ArtifactStore)(nil)
-	_ directvm.PublishingMetadataRecorder = (*ArtifactStore)(nil)
-	_ directvm.SnapshotStagingCleaner     = (*ArtifactStore)(nil)
+	_ directvm.ArtifactStore                   = (*ArtifactStore)(nil)
+	_ directvm.JointRootfsCutterResolver       = (*ArtifactStore)(nil)
+	_ directvm.SnapshotEligibilityChecker      = (*ArtifactStore)(nil)
+	_ directvm.PublishingMetadataRecorder      = (*ArtifactStore)(nil)
+	_ directvm.SnapshotStagingCleaner          = (*ArtifactStore)(nil)
+	_ runtimecontract.SnapshotPublishRecoverer = (*ArtifactStore)(nil)
+	_ runtimecontract.SnapshotPinObserver      = (*ArtifactStore)(nil)
 )
 
 // FSBVMCommandRunner executes one fsb-vm subcommand with optional stdin data.
@@ -78,6 +80,19 @@ type OCIPublishClient interface {
 	) error
 }
 
+// OCIPublishVerifier is optionally implemented by OCIPublishClient to verify
+// staged blob digests on disk when resuming crash-recovered publishing tasks.
+type OCIPublishVerifier interface {
+	PreparePublishVerifyDigest(
+		ctx context.Context,
+		artifactsDir, destination string,
+		manifest []byte,
+		creds ocitemplate.CredentialFunc,
+		blobCacheDir string,
+		opts ...ocitemplate.RepositoryOption,
+	) (*ocitemplate.PreparedPublish, error)
+}
+
 type defaultOCIPublishClient struct{}
 
 func (defaultOCIPublishClient) PreparePublish(
@@ -89,6 +104,17 @@ func (defaultOCIPublishClient) PreparePublish(
 	opts ...ocitemplate.RepositoryOption,
 ) (*ocitemplate.PreparedPublish, error) {
 	return ocitemplate.PreparePublishVerifiedStaging(ctx, artifactsDir, destination, manifest, creds, blobCacheDir, opts...)
+}
+
+func (defaultOCIPublishClient) PreparePublishVerifyDigest(
+	ctx context.Context,
+	artifactsDir, destination string,
+	manifest []byte,
+	creds ocitemplate.CredentialFunc,
+	blobCacheDir string,
+	opts ...ocitemplate.RepositoryOption,
+) (*ocitemplate.PreparedPublish, error) {
+	return ocitemplate.PreparePublish(ctx, artifactsDir, destination, manifest, creds, blobCacheDir, opts...)
 }
 
 func (defaultOCIPublishClient) PushPrepared(
@@ -129,6 +155,7 @@ type ArtifactStoreConfig struct {
 	OCIPublisher OCIPublishClient
 
 	HostCPUIdentity         func() artifacts.CPUIdentity
+	HostKernelRelease       func() string
 	SelectVMM               func(ctx context.Context, version string) (*firecrackervmm.Selection, error)
 	FixedFirecrackerVersion func() string
 	ResolveRootfsKernel     func(manifest artifacts.VMManifest) (string, error)
@@ -158,8 +185,10 @@ type ArtifactStore struct {
 	native *nativeArtifactProvider
 	oci    *ociArtifactProvider
 
-	fcMu      sync.RWMutex
-	fcVersion string
+	fcMu           sync.RWMutex
+	fcVersion      string
+	hostKernelOnce sync.Once
+	hostKernel     string
 }
 
 // NewArtifactStore constructs an ArtifactStore from explicit configuration and hooks.
@@ -429,6 +458,7 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 	if err := validateSandboxID(snapshotID); err != nil {
 		return fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, snapshotID)
 	}
+	cleanupSnapshotSpillForID(snapshotID)
 	candidates := s.oci.releaseRetainedPin(snapshotID)
 	if s.cfg.StagingRoot != "" {
 		candidates = append(candidates, filepath.Join(s.cfg.StagingRoot, snapshotID))
@@ -464,6 +494,19 @@ func (s *ArtifactStore) HasRetainedPublishingPin(snapshotID string) bool {
 	return s.oci.hasRetainedPin(snapshotID)
 }
 
+// RecoverPublishingTasks scans this Pod's snapshot staging directory and
+// reconstructs locally pinned Publishing tasks from durable .publish-task.json
+// records so same-Pod restarts preserve cache pins and resume background uploads.
+func (s *ArtifactStore) RecoverPublishingTasks(ctx context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+	return s.oci.recoverPublishingTasks(ctx)
+}
+
+// ResumePublishingTask finishes pushing a Publishing task reconstructed by
+// RecoverPublishingTasks after an unexpected same-Pod Fastlet restart.
+func (s *ArtifactStore) ResumePublishingTask(ctx context.Context, snapshotID string) (*runtimecontract.SnapshotResult, error) {
+	return s.oci.resumePublishingTask(ctx, snapshotID)
+}
+
 func (s *ArtifactStore) agentClient() (AgentClient, error) {
 	if s.cfg.AgentClientFunc != nil {
 		return s.cfg.AgentClientFunc()
@@ -476,6 +519,34 @@ func (s *ArtifactStore) hostCPUIdentity() artifacts.CPUIdentity {
 		return s.cfg.HostCPUIdentity()
 	}
 	return artifacts.HostCPUIdentity()
+}
+
+func (s *ArtifactStore) hostKernelRelease() string {
+	if s.cfg.HostKernelRelease != nil {
+		return s.cfg.HostKernelRelease()
+	}
+	s.hostKernelOnce.Do(func() {
+		s.hostKernel = artifacts.HostKernelRelease()
+	})
+	return s.hostKernel
+}
+
+// bootCompatibility records the running host's CPU, kernel, and Firecracker
+// provenance for RootfsOnly cold boots so subsequent Full or Checkpoint
+// snapshots reflect the actual runtime host rather than the template builder.
+func (s *ArtifactStore) bootCompatibility(selected *firecrackervmm.Selection) artifacts.SnapshotCompatibility {
+	cpu := s.hostCPUIdentity()
+	return artifacts.SnapshotCompatibility{
+		CPUArch:            artifacts.HostCPUArch(),
+		Vendor:             cpu.Vendor,
+		CPUFamily:          cpu.Family,
+		CPUModel:           cpu.Model,
+		CPUStepping:        cpu.Stepping,
+		CPUModelName:       cpu.ModelName,
+		CPUTemplate:        artifacts.CPUTemplateNone,
+		FirecrackerVersion: s.selectionVersion(selected),
+		HostKernel:         s.hostKernelRelease(),
+	}
 }
 
 func (s *ArtifactStore) selectVMM(ctx context.Context, version string) (*firecrackervmm.Selection, error) {
@@ -694,6 +765,7 @@ func buildBootParameters(
 	fixedVersion string,
 	sourceRef, ociHome string,
 	dirtyPagesTracked bool,
+	bootCompat *artifacts.SnapshotCompatibility,
 ) directvm.BootParameters {
 	boot := directvm.BootParameters{
 		Kind:            kind,
@@ -733,6 +805,11 @@ func buildBootParameters(
 	}
 	if manifest.GuestControl != nil && manifest.GuestControl.HelperVersion != "" {
 		boot.EngineMetadata[EngineMetadataHelperVersion] = manifest.GuestControl.HelperVersion
+	}
+	if bootCompat != nil {
+		if raw, err := json.Marshal(bootCompat); err == nil {
+			boot.EngineMetadata[engineMetaBootCompatibility] = string(raw)
+		}
 	}
 	return boot
 }

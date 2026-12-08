@@ -40,27 +40,57 @@ func captureFileHash(path string) (string, error) {
 }
 
 type productionCaptureLease struct {
-	driver   *Driver
-	state    *SandboxState
-	client   *Client
-	device   *os.File
-	record   captureRecord
-	journal  *captureJournal
-	boundary rootfsCaptureBoundary
+	driver     *Driver
+	stateRoot  string
+	ociRoot    string
+	apiAddress string
+	state      *SandboxState
+	client     *Client
+	device     *os.File
+	record     captureRecord
+	journal    *captureJournal
+	boundary   rootfsCaptureBoundary
+}
+
+func (l *productionCaptureLease) resolvedStateRoot() string {
+	if l.stateRoot != "" {
+		return l.stateRoot
+	}
+	if l.driver != nil {
+		return l.driver.config.StateRoot
+	}
+	return ""
+}
+
+func (l *productionCaptureLease) resolvedOCIRoot() string {
+	if l.ociRoot != "" {
+		return l.ociRoot
+	}
+	if l.driver != nil {
+		return l.driver.ociRoot()
+	}
+	return ""
+}
+
+func (l *productionCaptureLease) resolvedAPIAddress(current *SandboxState) string {
+	if l.apiAddress != "" {
+		return l.apiAddress
+	}
+	return current.APIAddress
 }
 
 func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRecord) error {
 	if r.Owner == nil || !runtimecontract.SameRuntimeIdentity(*r.Owner, l.state.Config.Identity) {
 		return fmt.Errorf("%w: capture durable owner differs from source", errCaptureIdentityMismatch)
 	}
-	current, err := loadState(filepath.Join(l.driver.config.StateRoot, sandboxStateDir, l.state.Config.Identity.SandboxUID))
+	current, err := loadState(filepath.Join(l.resolvedStateRoot(), sandboxStateDir, l.state.Config.Identity.SandboxUID))
 	if err != nil {
 		return err
 	}
 	if !runtimecontract.SameRuntimeIdentity(current.Config.Identity, l.state.Config.Identity) || current.PID != l.state.PID || current.APIAddress != l.state.APIAddress {
 		return fmt.Errorf("%w: capture runtime ownership changed", errCaptureIdentityMismatch)
 	}
-	identity, err := captureProcessIdentity(ctx, current.APIAddress, current.PID)
+	identity, err := captureProcessIdentity(ctx, l.resolvedAPIAddress(current), current.PID)
 	if err != nil {
 		return err
 	}
@@ -136,7 +166,7 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 		if err != nil {
 			return rootfsCaptureBoundary{}, err
 		}
-		expectedConfig := filepath.Join(l.driver.ociRoot(), "sandboxes", l.state.Config.Identity.SandboxUID, "rootfs.config.v1.json")
+		expectedConfig := filepath.Join(l.resolvedOCIRoot(), "sandboxes", l.state.Config.Identity.SandboxUID, "rootfs.config.v1.json")
 		matched := false
 		for _, dev := range devices {
 			actual, e := os.Stat(dev.Dev)
@@ -165,8 +195,12 @@ func (l *productionCaptureLease) Release() error                   { return nil 
 func (l *productionCaptureLease) Quarantine(err error) error       { return l.journal.Quarantine(err) }
 
 func (d *Driver) captureGuest(ctx context.Context, state *SandboxState, m artifacts.VMManifest, c *Client) (guestcontrol.Client, guestcontrol.Response, error) {
+	return captureGuestForVM(ctx, state.PID, m, c)
+}
+
+func captureGuestForVM(ctx context.Context, pid int, m artifacts.VMManifest, c *Client) (guestcontrol.Client, guestcontrol.Response, error) {
 	var empty guestcontrol.Response
-	guest, err := resolveCaptureGuest(ctx, state, m, c)
+	guest, err := resolveCaptureGuestByPID(ctx, pid, m.GuestControl, c)
 	if err != nil {
 		return guest, empty, err
 	}
@@ -185,7 +219,11 @@ func (d *Driver) captureGuest(ctx context.Context, state *SandboxState, m artifa
 
 // Capture and restart recovery share actual vsock path resolution; the Guest need not be running here.
 func resolveCaptureGuest(ctx context.Context, state *SandboxState, m artifacts.VMManifest, c *Client) (guestcontrol.Client, error) {
-	if m.GuestControl == nil || m.GuestControl.Port != 1234 {
+	return resolveCaptureGuestByPID(ctx, state.PID, m.GuestControl, c)
+}
+
+func resolveCaptureGuestByPID(ctx context.Context, pid int, gc *artifacts.VMGuestControl, c *Client) (guestcontrol.Client, error) {
+	if gc == nil || gc.Port != 1234 {
 		return guestcontrol.Client{}, errors.New("template missing supported guest control")
 	}
 	var config struct {
@@ -202,11 +240,11 @@ func resolveCaptureGuest(ctx context.Context, state *SandboxState, m artifacts.V
 	// Restore may retain a build-time socket name; use the actual VMM configuration rather than guessing a new path.
 	socket := config.VSock.Path
 	if filepath.IsAbs(socket) {
-		socket = filepath.Join(fmt.Sprintf("/proc/%d/root", state.PID), socket)
+		socket = filepath.Join(fmt.Sprintf("/proc/%d/root", pid), socket)
 	} else {
-		socket = filepath.Join(fmt.Sprintf("/proc/%d/cwd", state.PID), socket)
+		socket = filepath.Join(fmt.Sprintf("/proc/%d/cwd", pid), socket)
 	}
-	return guestcontrol.Client{SocketPath: socket, Port: m.GuestControl.Port, Timeout: 2 * time.Second}, nil
+	return guestcontrol.Client{SocketPath: socket, Port: gc.Port, Timeout: 2 * time.Second}, nil
 }
 
 func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (result *runtimecontract.SnapshotResult, resultErr error) {

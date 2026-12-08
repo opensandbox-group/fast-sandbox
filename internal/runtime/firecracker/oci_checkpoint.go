@@ -1050,13 +1050,31 @@ func (d *Driver) cleanupSnapshotStaging(ctx context.Context, staging string) err
 // Reclaim before capture, when old cache entries would otherwise prevent the
 // staging files from being created. The final capacity probe remains authoritative.
 func (d *Driver) reclaimCheckpointBlobs(ctx context.Context, minFree int64) error {
-	if _, err := os.Stat(filepath.Join(d.config.StateRoot, "oci/blobs/sha256")); os.IsNotExist(err) {
+	return reclaimCheckpointBlobsWith(ctx, d.config.StateRoot, d.ociRoot(), d.config.VMMDir, d.config.BinaryPath, minFree, nil)
+}
+
+func reclaimCheckpointBlobsWith(
+	ctx context.Context,
+	stateRoot, ociRoot, vmmDir, binaryPath string,
+	minFree int64,
+	runFSBVM FSBVMCommandRunner,
+) error {
+	if _, err := os.Stat(filepath.Join(stateRoot, "oci/blobs/sha256")); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	args := append(d.fsbArgs(), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(minFree, 10))
-	if output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput(); err != nil {
+	args := append(buildFSBArgs(stateRoot, ociRoot, vmmDir, binaryPath, ociPlainHTTP()), "trim-blob-cache", "--min-free-bytes", strconv.FormatInt(minFree, 10))
+	var (
+		output []byte
+		err    error
+	)
+	if runFSBVM != nil {
+		output, err = runFSBVM(ctx, args, nil)
+	} else {
+		output, err = exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
+	}
+	if err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)
 	}
 	return nil

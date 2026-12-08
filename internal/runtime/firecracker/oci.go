@@ -201,15 +201,30 @@ func buildOCITemplateInput(stateRoot, ociRoot, vmmDir, binaryPath, image, id str
 }
 
 func (d *Driver) prewarmOCI(ctx context.Context, image string) error {
+	return prewarmOCIWith(ctx, d.config.StateRoot, d.ociRoot(), d.config.VMMDir, d.config.BinaryPath, image, nil, nil)
+}
+
+func prewarmOCIWith(
+	ctx context.Context,
+	stateRoot, ociRoot, vmmDir, binaryPath, image string,
+	provider registryconfig.Provider,
+	runFSBVM FSBVMCommandRunner,
+) error {
 	ctx, cancel := context.WithTimeout(ctx, ociPrewarmTimeout)
 	defer cancel()
-	invocation, err := d.ociTemplateInput(image, "")
+	invocation, err := buildOCITemplateInput(stateRoot, ociRoot, vmmDir, binaryPath, image, "", provider)
 	if err != nil {
 		return fmt.Errorf("configure OCI prewarm: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "fsb-vm", append(invocation.args, "prewarm")...)
-	cmd.Stdin = bytes.NewReader(invocation.input)
-	output, err := cmd.CombinedOutput()
+	args := append(invocation.args, "prewarm")
+	var output []byte
+	if runFSBVM != nil {
+		output, err = runFSBVM(ctx, args, invocation.input)
+	} else {
+		cmd := exec.CommandContext(ctx, "fsb-vm", args...)
+		cmd.Stdin = bytes.NewReader(invocation.input)
+		output, err = cmd.CombinedOutput()
+	}
 	return ociPrewarmError(ctx, err, output, invocation.credential)
 }
 
