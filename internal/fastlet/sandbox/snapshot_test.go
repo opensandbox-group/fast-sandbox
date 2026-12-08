@@ -3,6 +3,8 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/fastletsettings"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -95,6 +99,67 @@ func (r *snapshotRuntime) DeleteSnapshot(_ context.Context, snapshotID string) e
 	r.deleted = append(r.deleted, snapshotID)
 	return nil
 }
+
+// checkingSnapshotRuntime wraps snapshotRuntime with an optional CheckSnapshot
+// hook while leaving snapshotRuntime itself without SnapshotChecker to keep
+// legacy-driver compatibility covered.
+type checkingSnapshotRuntime struct {
+	*snapshotRuntime
+	checkMu    sync.Mutex
+	checkCalls int
+	lastCheck  *RuntimeSnapshotInput
+	checkFn    func(context.Context, *RuntimeSnapshotInput) error
+}
+
+func newCheckingSnapshotRuntime(checkFn func(context.Context, *RuntimeSnapshotInput) error) *checkingSnapshotRuntime {
+	return &checkingSnapshotRuntime{snapshotRuntime: newSnapshotRuntime(), checkFn: checkFn}
+}
+
+func (r *checkingSnapshotRuntime) CheckSnapshot(ctx context.Context, input *RuntimeSnapshotInput) error {
+	r.checkMu.Lock()
+	r.checkCalls++
+	r.lastCheck = input
+	fn := r.checkFn
+	r.checkMu.Unlock()
+	if fn != nil {
+		return fn(ctx, input)
+	}
+	return nil
+}
+
+// backingAwareSnapshotCheck mirrors Firecracker's OCI-vs-native admission rules
+// against the manager's in-memory Sandbox metadata for Fastlet unit tests.
+func backingAwareSnapshotCheck(manager *SandboxManager, nativeRootfsQualified bool) func(context.Context, *RuntimeSnapshotInput) error {
+	return func(_ context.Context, input *RuntimeSnapshotInput) error {
+		manager.mu.RLock()
+		meta := manager.sandboxes[input.SandboxID]
+		manager.mu.RUnlock()
+		if meta == nil {
+			return ErrSandboxNotFound
+		}
+		image := meta.Config.Desired.Image
+		if meta.Config.Desired.Restore != nil {
+			image = meta.Config.Desired.Restore.ManifestRef
+		}
+		if strings.HasPrefix(image, "oci://") {
+			return nil
+		}
+		if input.Mode == fastletapi.SnapshotModeRootfsOnly && !nativeRootfsQualified {
+			return fmt.Errorf("%w: native RootfsOnly capture is not qualified on this node", ErrSnapshotUnsupported)
+		}
+		if input.Kind != fastletapi.SnapshotKindCheckpoint && input.TemplateName == "" {
+			return fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
+		}
+		return nil
+	}
+}
+
+type rootfsBootCapableRuntime struct {
+	*snapshotRuntime
+	supported bool
+}
+
+func (r rootfsBootCapableRuntime) SupportsRootfsBootCreate() bool { return r.supported }
 
 func newSnapshotManager(t *testing.T, runtime RuntimeDriver) *SandboxManager {
 	t.Helper()
@@ -419,18 +484,24 @@ func TestCreateCheckpointRejectsTemplateName(t *testing.T) {
 }
 
 func TestCreateTemplateSnapshotStillRequiresTemplateName(t *testing.T) {
-	manager := newSnapshotManager(t, newSnapshotRuntime())
+	runtime := newCheckingSnapshotRuntime(nil)
+	manager := newSnapshotManager(t, runtime)
+	runtime.checkFn = backingAwareSnapshotCheck(manager, false)
 	request := snapshotRequest("snap-a")
 	request.Snapshot.TemplateName = ""
-	_, err := manager.CreateSnapshot(context.Background(), request)
+	resp, err := manager.CreateSnapshot(context.Background(), request)
 	var failure *fastletapi.FastletError
 	require.ErrorAs(t, err, &failure)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
 	require.Equal(t, fastletapi.ErrorConflict, failure.Code)
+	require.False(t, failure.Retryable)
 	require.Contains(t, failure.Message, "templateName is required")
+	require.Empty(t, manager.snapshots)
+	require.Zero(t, runtime.createCalls)
 }
 
 func TestCreateOCITemplateSnapshotUsesIndependentUUIDsWithoutNameFence(t *testing.T) {
-	runtime := newSnapshotRuntime()
+	runtime := newCheckingSnapshotRuntime(nil)
 	runtime.block = make(chan struct{})
 	runtime.blockBeforePublishing = true
 	runtime.publishInfo = &SnapshotPublishingInfo{
@@ -440,6 +511,7 @@ func TestCreateOCITemplateSnapshotUsesIndependentUUIDsWithoutNameFence(t *testin
 	}
 	defer close(runtime.block)
 	manager := newSnapshotManager(t, runtime)
+	runtime.checkFn = backingAwareSnapshotCheck(manager, false)
 	manager.sandboxes["uid-a"].Config.Desired.Image = "oci://r.example/ns/template:base"
 	var ids []string
 	for _, taskID := range []string{"first", "second"} {
@@ -1077,5 +1149,332 @@ func TestActivePublishingTasksUnblocksAfterPinExpiryOrTTL(t *testing.T) {
 		resp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{Draining: true, DrainID: "d-2", FastletPodUID: "pod-a"})
 		require.NoError(t, err)
 		require.Zero(t, resp.ActivePublishingTasks, "postPublishAckTTL fallback must unblock drain when ack is lost")
+	})
+}
+
+func TestRootfsBootCreateCapabilityDecoupledFromRuntimeName(t *testing.T) {
+	boundedCfg, _ := resourceAwareAdmissionConfig(2, "4", "16Gi")
+	boundedCfg.ResourceAdmission.Version = fastletsettings.BoundedFirecrackerVersion
+	legacyCfg, _ := resourceAwareAdmissionConfig(2, "4", "16Gi")
+	legacyCfg.ResourceAdmission.Version = "v2"
+	nilAdmissionCfg := SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"}
+
+	for _, tc := range []struct {
+		name        string
+		runtimeName apiv1alpha2.RuntimeName
+		runtime     RuntimeDriver
+		baseCfg     SandboxManagerConfig
+		want        bool
+	}{
+		{
+			name:        "non-firecracker-name-with-capability-and-bounded-admission",
+			runtimeName: apiv1alpha2.RuntimeName("dragonball"),
+			runtime:     rootfsBootCapableRuntime{snapshotRuntime: newSnapshotRuntime(), supported: true},
+			baseCfg:     boundedCfg,
+			want:        true,
+		},
+		{
+			name:        "firecracker-name-without-capability-interface",
+			runtimeName: apiv1alpha2.RuntimeFirecracker,
+			runtime:     newSnapshotRuntime(),
+			baseCfg:     boundedCfg,
+			want:        false,
+		},
+		{
+			name:        "firecracker-name-with-capability-returning-false",
+			runtimeName: apiv1alpha2.RuntimeFirecracker,
+			runtime:     rootfsBootCapableRuntime{snapshotRuntime: newSnapshotRuntime(), supported: false},
+			baseCfg:     boundedCfg,
+			want:        false,
+		},
+		{
+			name:        "capable-runtime-without-bounded-admission",
+			runtimeName: apiv1alpha2.RuntimeName("dragonball"),
+			runtime:     rootfsBootCapableRuntime{snapshotRuntime: newSnapshotRuntime(), supported: true},
+			baseCfg:     legacyCfg,
+			want:        false,
+		},
+		{
+			name:        "capable-runtime-with-nil-admission",
+			runtimeName: apiv1alpha2.RuntimeName("dragonball"),
+			runtime:     rootfsBootCapableRuntime{snapshotRuntime: newSnapshotRuntime(), supported: true},
+			baseCfg:     nilAdmissionCfg,
+			want:        false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.baseCfg
+			cfg.RuntimeName = tc.runtimeName
+			manager, err := NewSandboxManagerWithConfig(tc.runtime, cfg)
+			require.NoError(t, err)
+			if tc.want {
+				require.Contains(t, manager.Capabilities(), fastletapi.CapabilityRootfsBootCreate)
+			} else {
+				require.NotContains(t, manager.Capabilities(), fastletapi.CapabilityRootfsBootCreate)
+			}
+		})
+	}
+}
+
+type advertisedCheckingRuntime struct {
+	*checkingSnapshotRuntime
+}
+
+func (advertisedCheckingRuntime) SupportsRootfsOnlySnapshots() bool       { return true }
+func (advertisedCheckingRuntime) SupportsNativeRootfsOnlySnapshots() bool { return true }
+
+func TestCheckSnapshotRejectsIneligibleInstanceDespiteHeartbeatCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		checkErr      error
+		wantCode      fastletapi.FastletErrorCode
+		wantRetryable bool
+		wantCause     error
+	}{
+		{
+			name:          "unsupported",
+			checkErr:      fmt.Errorf("%w: instance VMM 1.16.1 is not qualified", ErrSnapshotUnsupported),
+			wantCode:      fastletapi.ErrorSnapshotUnsupported,
+			wantRetryable: false,
+			wantCause:     ErrSnapshotUnsupported,
+		},
+		{
+			name:          "invalid-config",
+			checkErr:      fmt.Errorf("%w: templateName is required", ErrInvalidConfig),
+			wantCode:      fastletapi.ErrorConflict,
+			wantRetryable: false,
+			wantCause:     ErrInvalidConfig,
+		},
+		{
+			name:          "sandbox-not-found",
+			checkErr:      fmt.Errorf("%w: uid-a", ErrSandboxNotFound),
+			wantCode:      fastletapi.ErrorNotFound,
+			wantRetryable: false,
+			wantCause:     ErrSandboxNotFound,
+		},
+		{
+			name:          "insufficient-storage",
+			checkErr:      fmt.Errorf("%w: low staging space", ErrInsufficientStorage),
+			wantCode:      fastletapi.ErrorRuntimeUnavailable,
+			wantRetryable: true,
+			wantCause:     ErrInsufficientStorage,
+		},
+		{
+			name:          "transient-runtime-error",
+			checkErr:      errors.New("temporary state read error"),
+			wantCode:      fastletapi.ErrorRuntimeUnavailable,
+			wantRetryable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := advertisedCheckingRuntime{
+				checkingSnapshotRuntime: newCheckingSnapshotRuntime(func(context.Context, *RuntimeSnapshotInput) error {
+					return tc.checkErr
+				}),
+			}
+			manager := newSnapshotManager(t, runtime)
+			require.Contains(t, manager.Capabilities(), fastletapi.CapabilityRootfsOnlySnapshots)
+			require.Contains(t, manager.Capabilities(), fastletapi.CapabilityNativeRootfsOnlySnapshots)
+
+			req := snapshotRequest("snap-reject-" + tc.name)
+			req.Snapshot.Mode = fastletapi.SnapshotModeRootfsOnly
+			resp, err := manager.CreateSnapshot(t.Context(), req)
+			require.Error(t, err)
+			require.NotNil(t, resp)
+			require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+
+			var failure *fastletapi.FastletError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, tc.wantCode, failure.Code)
+			require.Equal(t, tc.wantRetryable, failure.Retryable)
+			if tc.wantCause != nil {
+				require.ErrorIs(t, err, tc.wantCause)
+			}
+
+			runtime.mu.Lock()
+			require.Zero(t, runtime.createCalls)
+			runtime.mu.Unlock()
+			runtime.checkMu.Lock()
+			require.Equal(t, 1, runtime.checkCalls)
+			runtime.checkMu.Unlock()
+
+			manager.mu.RLock()
+			require.Empty(t, manager.snapshots)
+			require.Equal(t, sandboxStateRunning, manager.sandboxes["uid-a"].Phase)
+			require.False(t, manager.sandboxes["uid-a"].RecoveryRequired)
+			manager.mu.RUnlock()
+		})
+	}
+}
+
+func TestCreateSnapshotReleasesLockDuringCheckSnapshotAndRevalidates(t *testing.T) {
+	t.Run("concurrent-duplicate-uid-deduplicates", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstOnce sync.Once
+		runtime := newCheckingSnapshotRuntime(func(_ context.Context, input *RuntimeSnapshotInput) error {
+			blocked := false
+			firstOnce.Do(func() {
+				blocked = true
+				close(firstEntered)
+			})
+			if blocked {
+				<-releaseFirst
+			}
+			return nil
+		})
+		manager := newSnapshotManager(t, runtime)
+
+		type callResult struct {
+			resp *fastletapi.CreateSnapshotResponse
+			err  error
+		}
+		firstCh := make(chan callResult, 1)
+		go func() {
+			resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-dup"))
+			firstCh <- callResult{resp: resp, err: err}
+		}()
+		<-firstEntered
+
+		// Verify m.mu is not held while CheckSnapshot blocks.
+		inspectResp, inspectErr := manager.InspectSandbox(&fastletapi.InspectSandboxRequest{
+			Identity: snapshotRequest("snap-dup").Identity.Sandbox,
+		})
+		require.NoError(t, inspectErr)
+		require.NotNil(t, inspectResp)
+
+		// Second identical request arrives and completes while the first is in CheckSnapshot.
+		secondResp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-dup"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, secondResp.Disposition)
+
+		close(releaseFirst)
+		first := <-firstCh
+		require.NoError(t, first.err)
+		require.Equal(t, fastletapi.CreateDispositionExisting, first.resp.Disposition)
+		require.Equal(t, secondResp.Snapshot.SnapshotID, first.resp.Snapshot.SnapshotID)
+
+		runtime.mu.Lock()
+		require.Equal(t, 1, runtime.createCalls)
+		runtime.mu.Unlock()
+	})
+
+	t.Run("sandbox-deleted-during-check-rejected-on-revalidation", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		runtime := newCheckingSnapshotRuntime(func(context.Context, *RuntimeSnapshotInput) error {
+			close(entered)
+			<-release
+			return nil
+		})
+		manager := newSnapshotManager(t, runtime)
+
+		errCh := make(chan error, 1)
+		respCh := make(chan *fastletapi.CreateSnapshotResponse, 1)
+		go func() {
+			resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-del"))
+			respCh <- resp
+			errCh <- err
+		}()
+		<-entered
+
+		manager.mu.Lock()
+		delete(manager.sandboxes, "uid-a")
+		manager.mu.Unlock()
+		close(release)
+
+		resp := <-respCh
+		err := <-errCh
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+		requireFastletCode(t, err, fastletapi.ErrorNotFound)
+		runtime.mu.Lock()
+		require.Zero(t, runtime.createCalls)
+		runtime.mu.Unlock()
+		manager.mu.RLock()
+		require.Empty(t, manager.snapshots)
+		manager.mu.RUnlock()
+	})
+
+	t.Run("sandbox-phase-changed-during-check-rejected-on-revalidation", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		runtime := newCheckingSnapshotRuntime(func(context.Context, *RuntimeSnapshotInput) error {
+			close(entered)
+			<-release
+			return nil
+		})
+		manager := newSnapshotManager(t, runtime)
+
+		errCh := make(chan error, 1)
+		respCh := make(chan *fastletapi.CreateSnapshotResponse, 1)
+		go func() {
+			resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-phase"))
+			respCh <- resp
+			errCh <- err
+		}()
+		<-entered
+
+		manager.mu.Lock()
+		manager.sandboxes["uid-a"].RecoveryRequired = true
+		manager.mu.Unlock()
+		close(release)
+
+		resp := <-respCh
+		err := <-errCh
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+		requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+		runtime.mu.Lock()
+		require.Zero(t, runtime.createCalls)
+		runtime.mu.Unlock()
+		manager.mu.RLock()
+		require.Empty(t, manager.snapshots)
+		manager.mu.RUnlock()
+	})
+
+	t.Run("pause-window-conflict-during-check-rejected-on-revalidation", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		runtime := newCheckingSnapshotRuntime(func(_ context.Context, input *RuntimeSnapshotInput) error {
+			if input.SnapshotIdentity != nil && input.SnapshotIdentity.SnapshotUID == "snap-slow" {
+				close(entered)
+				<-release
+			}
+			return nil
+		})
+		runtime.block = make(chan struct{})
+		runtime.createStarted = make(chan struct{}, 1)
+		var closeOnce sync.Once
+		t.Cleanup(func() { closeOnce.Do(func() { close(runtime.block) }) })
+		manager := newSnapshotManager(t, runtime)
+
+		errCh := make(chan error, 1)
+		respCh := make(chan *fastletapi.CreateSnapshotResponse, 1)
+		go func() {
+			resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-slow"))
+			respCh <- resp
+			errCh <- err
+		}()
+		<-entered
+
+		fastReq := snapshotRequest("snap-fast")
+		fastReq.Snapshot.TemplateName = "app-v3"
+		fastDone := make(chan error, 1)
+		go func() {
+			_, err := manager.CreateSnapshot(t.Context(), fastReq)
+			fastDone <- err
+		}()
+		<-runtime.createStarted
+
+		close(release)
+		resp := <-respCh
+		err := <-errCh
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+		requireFastletCode(t, err, fastletapi.ErrorSnapshotInProgress)
+
+		runtime.mu.Lock()
+		require.Equal(t, 1, runtime.createCalls)
+		runtime.mu.Unlock()
+		closeOnce.Do(func() { close(runtime.block) })
+		require.NoError(t, <-fastDone)
 	})
 }

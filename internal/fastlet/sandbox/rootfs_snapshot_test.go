@@ -28,8 +28,9 @@ func TestRootfsSnapshotAdmissionAndModeFence(t *testing.T) {
 		{"native", "s3://bucket/template", fastletapi.SnapshotModeRootfsOnly, fastletapi.SnapshotKindTemplate, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runtime := newSnapshotRuntime()
+			runtime := newCheckingSnapshotRuntime(nil)
 			manager := newSnapshotManager(t, runtime)
+			runtime.checkFn = backingAwareSnapshotCheck(manager, false)
 			manager.sandboxes["uid-a"].Config.Desired.Image = tc.image
 			req := snapshotRequest("mode-test")
 			req.Snapshot.Mode = tc.mode

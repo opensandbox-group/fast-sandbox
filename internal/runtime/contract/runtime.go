@@ -184,6 +184,13 @@ type Snapshotter interface {
 	DeleteSnapshot(ctx context.Context, snapshotID string) error
 }
 
+// SnapshotChecker is the optional Snapshotter extension for validating one
+// snapshot request against the target instance state, artifact backing, and
+// current node eligibility without pausing the VM or causing side effects.
+type SnapshotChecker interface {
+	CheckSnapshot(ctx context.Context, input *SnapshotInput) error
+}
+
 // RootfsOnlySnapshotCapability is the optional Snapshotter extension through
 // which a driver advertises that it implements rootfs-only capture
 // (SnapshotInput.Mode == RootfsOnly). A Fastlet whose runtime does not
@@ -193,6 +200,13 @@ type Snapshotter interface {
 // produce a Full artifact.
 type RootfsOnlySnapshotCapability interface {
 	SupportsRootfsOnlySnapshots() bool
+}
+
+// RootfsBootCreateCapability is the optional runtime extension through which a
+// driver advertises support for digest-pinned cold boots from RootfsOnly
+// artifacts with admitted resource limits.
+type RootfsBootCreateCapability interface {
+	SupportsRootfsBootCreate() bool
 }
 
 // ResourceRecoveryOwnerRetirer gates destructive recovery of one dead runtime.
