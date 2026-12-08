@@ -841,19 +841,93 @@ func TestPackCommandRejectsSpillOverridesWithRootfsOnly(t *testing.T) {
 	require.ErrorContains(t, err, "incompatible with --rootfs-only")
 }
 
-func TestPackRunsRootfsAndSnapfilesConcurrentlyWithInputOverrides(t *testing.T) {
+func setupPackTestEnv(t *testing.T, commitScript string, onAdd http.HandlerFunc) (root, bundle string, rootfsBase oci.Descriptor) {
+	t.Helper()
 	previous := global
 	t.Cleanup(func() { global = previous })
 
-	root := t.TempDir()
-	// Coordinate rootfs commit and snapfiles capture through barrier files:
-	// rootfs commit signals it started and waits briefly for snapfiles capture
-	// (mount stub) to signal it started too, proving overlap.
-	rootfsStarted := filepath.Join(root, "rootfs-started")
-	snapStarted := filepath.Join(root, "snap-started")
-	overlapObserved := filepath.Join(root, "overlap-ok")
-
+	root = t.TempDir()
 	commitStub := filepath.Join(root, "overlaybd-commit")
+	require.NoError(t, os.WriteFile(commitStub, []byte(commitScript), 0o755))
+	createStub := filepath.Join(root, "overlaybd-create")
+	require.NoError(t, os.WriteFile(createStub, []byte("#!/bin/sh\nset -eu\nprintf 'data' > \"$2\"\nprintf 'index' > \"$3\"\n"), 0o755))
+
+	global.overlaybdCreate = createStub
+	global.overlaybdCommit = commitStub
+	global.overlaybdMerge = filepath.Join(root, "overlaybd-merge")
+	global.overlaybdServiceConfig = filepath.Join(root, "overlaybd.json")
+	global.stateDir = filepath.Join(root, "state")
+	global.blobCacheDir = filepath.Join(root, "blobs")
+	global.buildWorkDir = filepath.Join(root, "work")
+	global.buildOutputDir = filepath.Join(root, "output")
+
+	shortDir, err := os.MkdirTemp("", "fsb-pack-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	sockPath := filepath.Join(shortDir, "s.sock")
+	global.ublkdSocket = sockPath
+	listener := startUnixHTTPServer(t, sockPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/add":
+			onAdd(w, r)
+		case "/v1/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "devices": []ublkdDevice{}})
+		case "/v1/del", "/v1/release":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.Error(w, "unexpected path", http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(listener.Close)
+
+	bundle = filepath.Join(root, "bundle")
+	require.NoError(t, os.MkdirAll(bundle, 0o750))
+	vmManifest := testVMManifest()
+	if vmManifest.Compatibility.CPUFamily < 1 {
+		vmManifest.Compatibility.CPUArch = "x86_64"
+		vmManifest.Compatibility.Vendor = "GenuineIntel"
+		vmManifest.Compatibility.CPUFamily = 6
+		vmManifest.Compatibility.CPUModel = 85
+		vmManifest.Compatibility.CPUStepping = 4
+	}
+	rawManifest, err := json.Marshal(vmManifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, inDiskManifest), rawManifest, 0o600))
+
+	rootfsBase = oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
+	rawUpper, err := json.Marshal(ocitemplate.RootfsUpper{
+		Repository:       "r.example/templates/rootfs",
+		VirtualSizeBytes: 1 << 20,
+		BaseLayers:       1,
+		Lowers:           []oci.Descriptor{rootfsBase},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), rawUpper, 0o600))
+	for _, f := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+		require.NoError(t, os.WriteFile(filepath.Join(bundle, f), []byte("rootfs-upper"), 0o600))
+	}
+	return root, bundle, rootfsBase
+}
+
+func writePackSnapshotFiles(t *testing.T, vmstateFile, memoryFile, vmstatePayload, memPayload string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(vmstateFile, []byte(vmstatePayload), 0o600))
+	memF, err := os.Create(memoryFile)
+	require.NoError(t, err)
+	require.NoError(t, memF.Truncate(1<<20))
+	_, err = memF.WriteAt([]byte(memPayload), 0)
+	require.NoError(t, err)
+	require.NoError(t, memF.Close())
+}
+
+func TestPackRunsRootfsAndSnapfilesConcurrentlyWithInputOverrides(t *testing.T) {
+	barrierDir := t.TempDir()
+	// Rootfs commit waits briefly for the mount stub to signal snapfiles start,
+	// proving both paths overlap concurrently.
+	rootfsStarted := filepath.Join(barrierDir, "rootfs-started")
+	snapStarted := filepath.Join(barrierDir, "snap-started")
+	overlapObserved := filepath.Join(barrierDir, "overlap-ok")
+
 	commitScript := fmt.Sprintf(`#!/bin/sh
 set -eu
 out="$5"
@@ -876,23 +950,13 @@ case "$out" in
     ;;
 esac
 `, rootfsStarted, snapStarted, overlapObserved)
-	require.NoError(t, os.WriteFile(commitStub, []byte(commitScript), 0o755))
 
-	createStub := filepath.Join(root, "overlaybd-create")
-	require.NoError(t, os.WriteFile(createStub, []byte("#!/bin/sh\nset -eu\nprintf 'data' > \"$2\"\nprintf 'index' > \"$3\"\n"), 0o755))
-
-	global.overlaybdCreate = createStub
-	global.overlaybdCommit = commitStub
-	global.overlaybdMerge = filepath.Join(root, "overlaybd-merge")
-	global.overlaybdServiceConfig = filepath.Join(root, "overlaybd.json")
-	global.stateDir = filepath.Join(root, "state")
-	global.blobCacheDir = filepath.Join(root, "blobs")
-	global.buildWorkDir = filepath.Join(root, "work")
-	global.buildOutputDir = filepath.Join(root, "output")
+	root, bundle, rootfsBase := setupPackTestEnv(t, commitScript, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": 1, "dev": "/dev/ublkb1"})
+	})
 
 	snapBacking := filepath.Join(root, "snap-fs")
 	require.NoError(t, os.MkdirAll(snapBacking, 0o750))
-
 	bin := filepath.Join(root, "bin")
 	require.NoError(t, os.MkdirAll(bin, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
@@ -901,67 +965,13 @@ esac
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nrm \"$1\"\n"), 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	shortDir, err := os.MkdirTemp("", "fsb-par-")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
-	sockPath := filepath.Join(shortDir, "s.sock")
-	global.ublkdSocket = sockPath
-	listener := startUnixHTTPServer(t, sockPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/add":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": 1, "dev": "/dev/ublkb1"})
-		case "/v1/list":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "devices": []ublkdDevice{}})
-		case "/v1/del", "/v1/release":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		default:
-			http.Error(w, "unexpected path", http.StatusInternalServerError)
-		}
-	}))
-	defer listener.Close()
-
-	bundle := filepath.Join(root, "bundle")
-	require.NoError(t, os.MkdirAll(bundle, 0o750))
-	vmManifest := testVMManifest()
-	if vmManifest.Compatibility.CPUFamily < 1 {
-		vmManifest.Compatibility.CPUArch = "x86_64"
-		vmManifest.Compatibility.Vendor = "GenuineIntel"
-		vmManifest.Compatibility.CPUFamily = 6
-		vmManifest.Compatibility.CPUModel = 85
-		vmManifest.Compatibility.CPUStepping = 4
-	}
-	rawManifest, err := json.Marshal(vmManifest)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, inDiskManifest), rawManifest, 0o600))
-
-	rootfsBase := oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
-	upper := ocitemplate.RootfsUpper{
-		Repository:       "r.example/templates/rootfs",
-		VirtualSizeBytes: 1 << 20,
-		BaseLayers:       1,
-		Lowers:           []oci.Descriptor{rootfsBase},
-	}
-	rawUpper, err := json.Marshal(upper)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), rawUpper, 0o600))
-	for _, f := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
-		require.NoError(t, os.WriteFile(filepath.Join(bundle, f), []byte("rootfs-upper"), 0o600))
-	}
-
-	// Place vmstate and memory outside bundle (simulating tmpfs spill dir).
 	spillDir := filepath.Join(root, "spill")
 	require.NoError(t, os.MkdirAll(spillDir, 0o750))
 	vmstateFile := filepath.Join(spillDir, "dump-vmstate.snap")
 	memoryFile := filepath.Join(spillDir, "dump-memory.snap")
-	require.NoError(t, os.WriteFile(vmstateFile, []byte("vmstate-from-spill"), 0o600))
-	memF, err := os.Create(memoryFile)
-	require.NoError(t, err)
-	require.NoError(t, memF.Truncate(1<<20))
-	_, err = memF.WriteAt([]byte("mem-from-spill"), 0)
-	require.NoError(t, err)
-	require.NoError(t, memF.Close())
+	writePackSnapshotFiles(t, vmstateFile, memoryFile, "vmstate-from-spill", "mem-from-spill")
 
-	err = packCapturedBundleWithInputs(context.Background(), bundle, "par:out", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{
+	err := packCapturedBundleWithInputs(context.Background(), bundle, "par:out", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{
 		vmstateFile: vmstateFile,
 		memoryFile:  memoryFile,
 	})
@@ -980,78 +990,13 @@ esac
 }
 
 func TestPackPreservesRootfsErrorWhenCancelingSnapfiles(t *testing.T) {
-	previous := global
-	t.Cleanup(func() { global = previous })
-
-	root := t.TempDir()
-	commitStub := filepath.Join(root, "overlaybd-commit")
-	require.NoError(t, os.WriteFile(commitStub, []byte("#!/bin/sh\necho 'rootfs commit exploded' >&2\nexit 1\n"), 0o755))
-	createStub := filepath.Join(root, "overlaybd-create")
-	require.NoError(t, os.WriteFile(createStub, []byte("#!/bin/sh\nset -eu\nprintf 'data' > \"$2\"\nprintf 'index' > \"$3\"\n"), 0o755))
-
-	global.overlaybdCreate = createStub
-	global.overlaybdCommit = commitStub
-	global.stateDir = filepath.Join(root, "state")
-	global.blobCacheDir = filepath.Join(root, "blobs")
-	global.buildWorkDir = filepath.Join(root, "work")
-	global.buildOutputDir = filepath.Join(root, "output")
-
-	shortDir, err := os.MkdirTemp("", "fsb-err-")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
-	sockPath := filepath.Join(shortDir, "s.sock")
-	global.ublkdSocket = sockPath
-	// Block /v1/add until canceled by packRootfs's failure so captureAndSealSnapfiles
+	// Block /v1/add until canceled by packRootfs failure so captureAndSealSnapfiles
 	// returns a secondary context.Canceled error.
-	listener := startUnixHTTPServer(t, sockPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/add":
-			<-r.Context().Done()
-		case "/v1/list":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "devices": []ublkdDevice{}})
-		case "/v1/del", "/v1/release":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		default:
-			http.Error(w, "unexpected path", http.StatusInternalServerError)
-		}
-	}))
-	defer listener.Close()
+	_, bundle, _ := setupPackTestEnv(t, "#!/bin/sh\necho 'rootfs commit exploded' >&2\nexit 1\n", func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	writePackSnapshotFiles(t, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), "vmstate", "mem")
 
-	bundle := filepath.Join(root, "bundle")
-	require.NoError(t, os.MkdirAll(bundle, 0o750))
-	vmManifest := testVMManifest()
-	if vmManifest.Compatibility.CPUFamily < 1 {
-		vmManifest.Compatibility.CPUArch = "x86_64"
-		vmManifest.Compatibility.Vendor = "GenuineIntel"
-		vmManifest.Compatibility.CPUFamily = 6
-		vmManifest.Compatibility.CPUModel = 85
-		vmManifest.Compatibility.CPUStepping = 4
-	}
-	rawManifest, err := json.Marshal(vmManifest)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, inDiskManifest), rawManifest, 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, "vmstate.snap"), []byte("vmstate"), 0o600))
-	memF, err := os.Create(filepath.Join(bundle, packMemorySnapshotName))
-	require.NoError(t, err)
-	require.NoError(t, memF.Truncate(1<<20))
-	_, err = memF.WriteAt([]byte("mem"), 0)
-	require.NoError(t, err)
-	require.NoError(t, memF.Close())
-
-	rootfsBase := oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
-	upper := ocitemplate.RootfsUpper{
-		Repository:       "r.example/templates/rootfs",
-		VirtualSizeBytes: 1 << 20,
-		BaseLayers:       1,
-		Lowers:           []oci.Descriptor{rootfsBase},
-	}
-	rawUpper, err := json.Marshal(upper)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), rawUpper, 0o600))
-	for _, f := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
-		require.NoError(t, os.WriteFile(filepath.Join(bundle, f), []byte("rootfs-upper"), 0o600))
-	}
-
-	err = packCapturedBundleWithInputs(context.Background(), bundle, "err:out", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{})
+	err := packCapturedBundleWithInputs(context.Background(), bundle, "err:out", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{})
 	require.ErrorContains(t, err, "rootfs commit exploded", "must return rootfs failure instead of secondary context cancellation")
 }

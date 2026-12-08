@@ -601,9 +601,8 @@ func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) error {
 	return d.ensureStagingSpace(ctx, need)
 }
 
-// ensurePostDumpPackCapacity guards StateRoot before fsb-vm pack when a Diff
-// dump dirtied >1/3 of RAM (exceeding the optimistic 1x-RAM pre-pause gate),
-// or when a Full dump expected direct spill but fell back to StateRoot.
+// ensurePostDumpPackCapacity guards StateRoot before fsb-vm pack for high-dirty
+// Diff dumps and Full dumps that fell back from direct spill.
 func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, ociSnapshot bool) error {
 	if !ociSnapshot {
 		return nil
@@ -619,9 +618,7 @@ func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, 
 	}
 	memFactor := int64(3)
 	if plan.spillDirect() || !plan.diffMemory {
-		// Direct spill keeps memory.snap off StateRoot (2x for snapfiles upper
-		// + zfile); a Full fallback already wrote memory.snap onto StateRoot
-		// before this check, so 2x remaining covers packing.
+		// Direct spill keeps memory.snap off StateRoot; Full fallback already wrote it there.
 		memFactor = 2
 	}
 	need := 2*stagedUpperBytes + memFactor*plan.memoryAllocatedBytes + (512 << 20)
@@ -751,25 +748,24 @@ type dumpPlan struct {
 	verifiedFiles        map[string]agentpull.VerifiedFile
 }
 
-// spillDirect reports whether the OCI pack path can read dumped vmstate and
-// memory files straight from the spill directory without relocating them onto
-// StateRoot first.
+// spillDirect reports whether OCI packing reads vmstate/memory straight from spillDir.
 func (p dumpPlan) spillDirect() bool {
 	return p.ociSnapshot && p.spilled && p.spillDir != ""
 }
 
-func (p dumpPlan) vmstateFilePath() string {
+func (p dumpPlan) snapshotFilePath(spillName, stagedName string) string {
 	if p.spillDirect() {
-		return filepath.Join(p.spillDir, jailedDumpVMStateName)
+		return filepath.Join(p.spillDir, spillName)
 	}
-	return filepath.Join(p.staging, vmstateSnapshotName)
+	return filepath.Join(p.staging, stagedName)
+}
+
+func (p dumpPlan) vmstateFilePath() string {
+	return p.snapshotFilePath(jailedDumpVMStateName, vmstateSnapshotName)
 }
 
 func (p dumpPlan) memoryFilePath() string {
-	if p.spillDirect() {
-		return filepath.Join(p.spillDir, jailedDumpMemoryName)
-	}
-	return filepath.Join(p.staging, memorySnapshotName)
+	return p.snapshotFilePath(jailedDumpMemoryName, memorySnapshotName)
 }
 
 func (p *dumpPlan) cleanupSpill() {
@@ -792,13 +788,8 @@ func (d *Driver) snapshotSpillRoot() string {
 }
 
 func spillAreaHasCapacity(root string, memBytes int64) (free, need int64, ok bool) {
-	// vmstate is small; the margin covers filesystem overhead growth.
 	need = memBytes + memBytes/8 + (64 << 20)
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(root, &stat); err != nil {
-		return 0, need, false
-	}
-	free = int64(stat.Bavail) * int64(stat.Bsize)
+	free = stagingFree(root)
 	return free, need, free >= need
 }
 
@@ -1064,9 +1055,7 @@ func finalizeStagedDump(plan *dumpPlan, dumpSpan oteltrace.Span, spillDir, jailD
 	}
 
 	if plan.spillDirect() {
-		// OCI packing consumes vmstate and memory directly from spillDir and
-		// removes spillDir as soon as fsb-vm pack finishes, avoiding a multi-GiB
-		// tmpfs -> StateRoot copy + fsync on the synchronous publish path.
+		// OCI pack reads spillDir directly and removes it on completion.
 		dumpSpan.SetAttributes(
 			attribute.Bool("fast_sandbox.spill_direct", true),
 			attribute.Int64("fast_sandbox.spill_relocate_ms", 0),

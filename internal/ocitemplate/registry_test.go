@@ -927,8 +927,6 @@ func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t 
 		layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
 		layerPath := filepath.Join(dir, "blobs/sha256", layerDesc.Digest.Encoded())
 
-		// Same-size different bytes prove PreparePublishVerifiedStaging checks
-		// metadata only while PreparePublish and PushPrepared still hash bytes.
 		require.NoError(t, os.WriteFile(layerPath, []byte("SNAPSHOT DATA"), 0o640))
 		_, err := PreparePublish(ctx, dir, host+"/ns/pair:full-check", []byte(`{}`), nil, "")
 		require.ErrorContains(t, err, "blob digest/size mismatch")
@@ -939,12 +937,10 @@ func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t 
 		require.ErrorContains(t, PushPrepared(ctx, prepared, dir, nil), "blob digest/size mismatch",
 			"PushPrepared must still verify staging blob digests before uploading")
 
-		// Size mismatch must still fail fast in PreparePublishVerifiedStaging.
 		require.NoError(t, os.WriteFile(layerPath, []byte("short"), 0o640))
 		_, err = PreparePublishVerifiedStaging(ctx, dir, host+"/ns/pair:bad-size", []byte(`{}`), nil, "")
 		require.ErrorContains(t, err, "blob digest/size mismatch")
 
-		// Symlink in staging must still be rejected.
 		target := filepath.Join(t.TempDir(), "real")
 		require.NoError(t, os.WriteFile(target, layerData, 0o640))
 		require.NoError(t, os.Remove(layerPath))

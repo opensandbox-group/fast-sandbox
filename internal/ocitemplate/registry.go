@@ -296,12 +296,9 @@ func PreparePublish(ctx context.Context, dir, destination string, metadata []byt
 	return preparePublish(ctx, dir, destination, metadata, credentials, localBlobCacheDir, true, true, options...)
 }
 
-// PreparePublishVerifiedStaging matches PreparePublish for a private staging
-// directory whose blobs were just hashed and content-addressed by fsb-vm pack.
-// Staging blobs are checked by regular-file type and exact size to avoid a
-// second synchronous multi-GiB SHA-256 pass on the critical path; inherited
-// blobs in localBlobCacheDir are still digest-verified, and PushPrepared
-// verifies staging blob digests before uploading to the registry.
+// PreparePublishVerifiedStaging matches PreparePublish for private staging dirs
+// freshly hashed by fsb-vm pack, checking regular-file type and size only;
+// localBlobCacheDir entries and PushPrepared uploads remain digest-verified.
 func PreparePublishVerifiedStaging(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, localBlobCacheDir string, options ...RepositoryOption) (*PreparedPublish, error) {
 	return preparePublish(ctx, dir, destination, metadata, credentials, localBlobCacheDir, true, false, options...)
 }
@@ -707,24 +704,26 @@ func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repo
 	return false, false
 }
 
-func verifyLocalBlobMeta(path string, desc oci.Descriptor) error {
+func statLocalBlob(path string, desc oci.Descriptor) (os.FileInfo, error) {
 	linfo, err := os.Lstat(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !linfo.Mode().IsRegular() || linfo.Size() != desc.Size {
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return nil, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
-	return nil
+	return linfo, nil
+}
+
+func verifyLocalBlobMeta(path string, desc oci.Descriptor) error {
+	_, err := statLocalBlob(path, desc)
+	return err
 }
 
 func verifyLocalBlobFile(path string, desc oci.Descriptor) error {
-	linfo, err := os.Lstat(path)
+	linfo, err := statLocalBlob(path, desc)
 	if err != nil {
 		return err
-	}
-	if !linfo.Mode().IsRegular() || linfo.Size() != desc.Size {
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
 	file, err := os.Open(path)
 	if err != nil {

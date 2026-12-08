@@ -45,6 +45,11 @@ type packTiming struct {
 	snapSealMs    int64
 }
 
+func (t packTiming) emit(started time.Time) {
+	fmt.Fprintf(os.Stderr, "fsb-vm pack timing: rootfs_ms=%d snap_capture_ms=%d snap_seal_ms=%d total_ms=%d\n",
+		t.rootfsMs, t.snapCaptureMs, t.snapSealMs, time.Since(started).Milliseconds())
+}
+
 // pack exports an already captured checkpoint. It never boots a new VM.
 func newPackCommand() *cobra.Command {
 	var bundle, output string
@@ -145,7 +150,7 @@ func packRootfsOnlyBundle(ctx context.Context, bundle, work string, layout, fina
 	}
 	rootfsStarted := time.Now()
 	rootLayers, err := packRootfs(ctx, bundle, work, layout, upper)
-	rootfsMs := time.Since(rootfsStarted).Milliseconds()
+	timing := packTiming{rootfsMs: time.Since(rootfsStarted).Milliseconds()}
 	if err != nil {
 		return err
 	}
@@ -162,16 +167,14 @@ func packRootfsOnlyBundle(ctx context.Context, bundle, work string, layout, fina
 	if err := publishArtifactLayout(layout, final); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "fsb-vm pack timing: rootfs_ms=%d snap_capture_ms=0 snap_seal_ms=0 total_ms=%d\n",
-		rootfsMs, time.Since(packStarted).Milliseconds())
+	timing.emit(packStarted)
 	return nil
 }
 
 func packFullBundle(ctx context.Context, bundle, work string, layout, final artifactLayout, output outputNames, metadata []byte, extras map[string]string, upper *ocitemplate.RootfsUpper, snapParent *ocitemplate.SnapfilesParent, inputs packInputOverrides, activeMarker string, maxLayers, squashLayers int, undo *rollback, packStarted time.Time) error {
 	vmstatePath, memfilePath := resolvePackSnapshotPaths(bundle, inputs)
-	// Rootfs upper commit and snapfiles capture+commit touch disjoint backing
-	// files and blob paths; run them concurrently and merge remote-sources.json
-	// once both complete.
+	// Rootfs and snapfiles touch disjoint files; pack concurrently and merge
+	// remote-sources.json once both finish.
 	packCtx, cancelPack := context.WithCancel(ctx)
 	defer cancelPack()
 	var (
@@ -228,8 +231,7 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 	if err = publishArtifactLayout(layout, final); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "fsb-vm pack timing: rootfs_ms=%d snap_capture_ms=%d snap_seal_ms=%d total_ms=%d\n",
-		timing.rootfsMs, timing.snapCaptureMs, timing.snapSealMs, time.Since(packStarted).Milliseconds())
+	timing.emit(packStarted)
 	// Device and mount releases are idempotent; keep rollback armed until every
 	// kernel resource has been released, then discard only the scratch directory.
 	return nil

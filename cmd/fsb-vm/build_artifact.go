@@ -170,10 +170,8 @@ func (l artifactLayout) installBytes(payload []byte, mediaType string) (ocispec.
 	return desc, nil
 }
 
-// installFile moves a produced file (an overlaybd-commit output) into the
-// blob store addressed by its content digest. On the same filesystem it hashes
-// in place and renames atomically to avoid copying multi-GiB blobs; across
-// filesystems it streams into a temporary blob while hashing.
+// installFile moves srcPath into the blob store under its sha256 digest,
+// renaming in place on the same filesystem and copying across filesystems.
 func (l artifactLayout) installFile(srcPath, mediaType string, annotations map[string]string) (ocispec.Descriptor, error) {
 	if err := l.ensure(); err != nil {
 		return ocispec.Descriptor{}, err

@@ -122,9 +122,7 @@ func parseExt4Size(output string) (int64, error) {
 	return int64(blockCount * blockSize), nil
 }
 
-// syncFilesystem flushes dirty pages on the filesystem mounted at mountPoint
-// via syncfs(2) before unmount, avoiding a host-wide sync(2) that stalls
-// unrelated mounts and concurrent sandboxes.
+// syncFilesystem flushes mountPoint via syncfs(2) to avoid host-wide sync(2) stalls.
 func syncFilesystem(mountPoint string) {
 	dir, err := os.Open(mountPoint)
 	if err != nil {

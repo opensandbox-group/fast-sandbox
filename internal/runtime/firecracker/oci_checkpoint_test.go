@@ -303,9 +303,11 @@ func TestDriverSupportsPublishingLocalConsume(t *testing.T) {
 }
 
 type fakePublishCLIConfig struct {
-	eventsFile string
-	pinFail    bool
-	stateRoot  string
+	eventsFile   string
+	pinFail      bool
+	stateRoot    string
+	packArgsFile string
+	packStderr   string
 }
 
 func installFakePublishCLI(t *testing.T, cfg fakePublishCLIConfig) {
@@ -333,11 +335,13 @@ for arg in "$@"; do
 done
 case "$cmd" in
     pack)
-        echo "pack" >> "$TEST_OCI_EVENTS_FILE"
+        if [ -n "${TEST_OCI_EVENTS_FILE:-}" ]; then echo "pack" >> "$TEST_OCI_EVENTS_FILE"; fi
+        if [ -n "${TEST_OCI_PACK_ARGS_FILE:-}" ]; then printf '%s\n' "$@" > "$TEST_OCI_PACK_ARGS_FILE"; fi
+        if [ -n "${TEST_OCI_PACK_STDERR:-}" ]; then printf '%s\n' "$TEST_OCI_PACK_STDERR" >&2; fi
         ;;
     cache-checkpoint)
         if [ -n "$pin_dir" ]; then
-            echo "cache-checkpoint:pin:$pin_dir" >> "$TEST_OCI_EVENTS_FILE"
+            if [ -n "${TEST_OCI_EVENTS_FILE:-}" ]; then echo "cache-checkpoint:pin:$pin_dir" >> "$TEST_OCI_EVENTS_FILE"; fi
             if [ "$TEST_OCI_PIN_FAIL" = "1" ]; then
                 echo "link: invalid cross-device link (EXDEV)" >&2
                 exit 1
@@ -345,11 +349,11 @@ case "$cmd" in
             mkdir -p "$pin_dir/manifests" "$pin_dir/blobs"
             echo "pinned" > "$pin_dir/manifests/manifest.pin"
         else
-            echo "cache-checkpoint:post" >> "$TEST_OCI_EVENTS_FILE"
+            if [ -n "${TEST_OCI_EVENTS_FILE:-}" ]; then echo "cache-checkpoint:post" >> "$TEST_OCI_EVENTS_FILE"; fi
         fi
         ;;
     cleanup-pack)
-        echo "cleanup-pack:$bundle_dir" >> "$TEST_OCI_EVENTS_FILE"
+        if [ -n "${TEST_OCI_EVENTS_FILE:-}" ]; then echo "cleanup-pack:$bundle_dir" >> "$TEST_OCI_EVENTS_FILE"; fi
         rm -f "$bundle_dir/.pack-resources-active"
         ;;
     *)
@@ -363,6 +367,8 @@ esac
 	t.Setenv("TEST_OCI_EVENTS_FILE", cfg.eventsFile)
 	t.Setenv("TEST_OCI_PIN_FAIL", pinFailVal)
 	t.Setenv("TEST_OCI_STATE_ROOT", cfg.stateRoot)
+	t.Setenv("TEST_OCI_PACK_ARGS_FILE", cfg.packArgsFile)
+	t.Setenv("TEST_OCI_PACK_STDERR", cfg.packStderr)
 }
 
 func stagePackedFullCheckpoint(t *testing.T, staging, snapshotID string, extraRemoteSources map[string]string, removeBlob digest.Digest) (int64, digest.Digest) {
@@ -1285,35 +1291,11 @@ func TestPublishPreparedOCISnapshotDirectSpillAndPackTimingSpans(t *testing.T) {
 	require.NoError(t, os.WriteFile(spillMemory, []byte("memory"), 0o600))
 
 	packArgsFile := filepath.Join(t.TempDir(), "pack-args.txt")
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-set -eu
-cmd=""
-pin_dir=""
-for arg in "$@"; do
-    if [ "$arg" = "pack" ] || [ "$arg" = "cache-checkpoint" ]; then
-        cmd="$arg"
-    fi
-done
-prev=""
-for arg in "$@"; do
-    if [ "$prev" = "--pin-dir" ]; then pin_dir="$arg"; fi
-    prev="$arg"
-done
-case "$cmd" in
-    pack)
-        printf '%s\n' "$@" > "$TEST_PACK_ARGS_FILE"
-        echo "fsb-vm pack timing: rootfs_ms=120 snap_capture_ms=340 snap_seal_ms=560 total_ms=900" >&2
-        ;;
-    cache-checkpoint)
-        mkdir -p "$pin_dir/manifests" "$pin_dir/blobs"
-        echo "pinned" > "$pin_dir/manifests/manifest.pin"
-        ;;
-esac
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "fsb-vm"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("TEST_PACK_ARGS_FILE", packArgsFile)
+	installFakePublishCLI(t, fakePublishCLIConfig{
+		stateRoot:    stateRoot,
+		packArgsFile: packArgsFile,
+		packStderr:   "fsb-vm pack timing: rootfs_ms=120 snap_capture_ms=340 snap_seal_ms=560 total_ms=900",
+	})
 
 	d := &Driver{}
 	d.config.StateRoot = stateRoot
@@ -1396,7 +1378,6 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	require.Equal(t, 3*upperBytes+2*memBytes+(512<<20), directSpillNeed,
 		"direct OCI spill must not reserve an extra RAM copy on StateRoot")
 
-	// Jailed sandbox without a jail spill bind must retain the 3x fallback gate.
 	jailedNoBindNeed, err := d.dumpFootprintBytes(dumpPlan{
 		stateRoot:  stateRoot,
 		binaryName: "firecracker",
@@ -1408,8 +1389,6 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3*upperBytes+3*memBytes+(512<<20), jailedNoBindNeed)
 
-	// Post-dump Diff gate: space for 2x allocated memory + margin satisfies direct spill
-	// but still rejects the non-spill fallback path that requires 3x.
 	staging := t.TempDir()
 	allocMem := int64(512 << 20)
 	d.snapshotFree = func(string) int64 { return 2*allocMem + (512 << 20) }
@@ -1432,7 +1411,6 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	}, true)
 	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 
-	// Full snapshot whose spill fell back to StateRoot must still verify 2x remaining pack space.
 	d.snapshotFree = func(string) int64 { return allocMem }
 	err = d.ensurePostDumpPackCapacity(t.Context(), dumpPlan{
 		staging:              staging,
