@@ -163,26 +163,25 @@ func (s *LocalFileStorage) Release(ctx context.Context, targetPath string) error
 			return err
 		}
 	}
-	trimmed := strings.TrimSpace(targetPath)
-	if trimmed == "" {
+	if strings.TrimSpace(targetPath) == "" {
 		return fmt.Errorf("%w: writable disk path is required", ErrInvalidConfig)
 	}
-	cleaned := filepath.Clean(trimmed)
+	cleaned := filepath.Clean(targetPath)
 	if cleaned == "." || cleaned == string(filepath.Separator) {
 		return fmt.Errorf("%w: refusing to remove path %q", ErrInvalidConfig, targetPath)
 	}
-	info, err := os.Lstat(cleaned)
+	info, err := os.Lstat(targetPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("stat writable disk %q: %w", cleaned, err)
+		return fmt.Errorf("stat writable disk %q: %w", targetPath, err)
 	}
 	if info.IsDir() {
-		return fmt.Errorf("%w: refusing to remove directory %q as writable disk", ErrInvalidConfig, cleaned)
+		return fmt.Errorf("%w: refusing to remove directory %q as writable disk", ErrInvalidConfig, targetPath)
 	}
-	if err := os.Remove(cleaned); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove writable disk %q: %w", cleaned, err)
+	if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove writable disk %q: %w", targetPath, err)
 	}
 	return nil
 }

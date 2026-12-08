@@ -245,6 +245,17 @@ func TestLocalFileStorageRelease(t *testing.T) {
 	require.NoError(t, storage.Release(context.Background(), disk))
 	require.NoError(t, storage.Release(context.Background(), filepath.Join(root, "never-existed.img")))
 
+	// Preserve exact filenames with trailing whitespace so releasing "rootfs.img "
+	// never deletes a sibling "rootfs.img".
+	plain := writeDiskFixture(t, root, "ws/rootfs.img", []byte("plain"))
+	trailingSpace := writeDiskFixture(t, root, "ws/rootfs.img ", []byte("trailing"))
+	require.NoError(t, storage.Release(context.Background(), trailingSpace))
+	_, err = os.Stat(trailingSpace)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	gotPlain, err := os.ReadFile(plain)
+	require.NoError(t, err)
+	require.Equal(t, []byte("plain"), gotPlain)
+
 	// Reject empty paths, root/dot paths, and directories so parent state is never removed.
 	for _, bad := range []string{"", " ", ".", string(filepath.Separator), filepath.Dir(disk)} {
 		require.ErrorIs(t, storage.Release(context.Background(), bad), ErrInvalidConfig)
