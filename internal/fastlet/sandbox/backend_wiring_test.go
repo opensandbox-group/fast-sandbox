@@ -1024,3 +1024,147 @@ func TestBackendCreateReadyReturnsImmediatelyWhenSandboxExitsWithoutTerminalFail
 	assert.Equal(t, fastletapi.RuntimeStateFailed, resp.Sandbox.Runtime.State)
 	assert.Contains(t, err.Error(), "container exited 137")
 }
+
+func TestBackendRecoverRetiresIdentityOnlyAnchorWithConfiguredActionsV2(t *testing.T) {
+	caller := &strictDeleteActionCaller{}
+	actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
+		Name:           "egress",
+		TargetHTTPPort: 18080,
+	}}, actionapi.APIVersionV2, caller)
+	require.NoError(t, err)
+
+	// Mirrors containerd.sandboxFromAnchor: carries Identity only, leaving
+	// ActionsAPIVersion empty and RouteGeneration zero.
+	anchorOnly := &runtimecontract.Sandbox{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: fastletapi.SandboxIdentity{
+				Namespace: "default", Name: "dead-ctr", SandboxUID: "uid-anchor-only",
+				FastletPodUID: "pod-uid-a", InstanceGeneration: 3,
+				RuntimeInstanceID: "inst-anchor", AssignmentAttempt: 2,
+			},
+		},
+		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationExitedConfirmed},
+		Recovered:   true,
+	}
+
+	retired := false
+	rt := &fakeBackendRuntime{
+		recoverFn: func(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			if err := retireOwner(ctx, anchorOnly); err != nil {
+				return nil, err
+			}
+			retired = true
+			return nil, nil
+		},
+	}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{Runtime: rt},
+		readyProbe,
+		SandboxManagerConfig{
+			Capacity:       1,
+			FastletPodUID:  "pod-uid-a",
+			RecoverOnStart: true,
+			ActionManager:  actions,
+		},
+	)
+	require.NoError(t, err)
+
+	require.NoError(t, manager.Recover(t.Context()))
+	assert.True(t, retired, "identity-only containerd anchor must retire cleanly under Actions v2")
+	assert.True(t, manager.RuntimeReady())
+}
+
+func TestBackendRecoverUnavailablePromotesToRunningAndPublishesRoute(t *testing.T) {
+	identity := ensureRequest("sb-unavail-promote", 1, 1).Identity
+	var mu sync.Mutex
+	currentObs := runtimecontract.RuntimeObservation{
+		State:   runtimecontract.ObservationStarting,
+		Message: "container task created",
+	}
+
+	rt := &fakeBackendRuntime{
+		recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			return []*runtimecontract.Sandbox{{
+				Config: fastletapi.RuntimeSandboxConfig{
+					Identity: identity,
+					Desired:  fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+				},
+				Observation: currentObs,
+				Recovered:   true,
+			}}, nil
+		},
+		inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+			mu.Lock()
+			obs := currentObs
+			mu.Unlock()
+			return &runtimecontract.Sandbox{
+				Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+				Observation: obs,
+			}, nil
+		},
+		accessFn: func(_ context.Context, id fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+			mu.Lock()
+			verified := currentObs.VerifiedRunning()
+			mu.Unlock()
+			if !verified {
+				return dataplane.AccessDescriptor{}, runtimecontract.ErrRuntimeCapabilityUnavailable
+			}
+			return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "172.30.0.22"}, nil
+		},
+	}
+
+	publisher := &admissionRoutePublisher{}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{
+			Runtime:      rt,
+			Capabilities: runtimecontract.Capabilities{Access: rt},
+		},
+		readyProbe,
+		SandboxManagerConfig{
+			Capacity:       1,
+			FastletPodUID:  "pod-uid-a",
+			RecoverOnStart: true,
+			RoutePublisher: publisher,
+		},
+	)
+	require.NoError(t, err)
+	require.NoError(t, manager.Recover(t.Context()))
+
+	// Initially unavailable and unrouted.
+	statuses := manager.GetSandboxStatuses(t.Context())
+	require.Len(t, statuses, 1)
+	assert.Equal(t, fastletapi.RuntimeStateUnavailable, statuses[0].Runtime.State)
+	publisher.mu.Lock()
+	assert.Empty(t, publisher.applied)
+	publisher.mu.Unlock()
+
+	// Task finishes starting / paused container resumes -> RunningVerified.
+	mu.Lock()
+	currentObs = runtimecontract.RuntimeObservation{
+		State:   runtimecontract.ObservationRunningVerified,
+		Message: "running",
+	}
+	mu.Unlock()
+
+	statuses = manager.GetSandboxStatuses(t.Context())
+	require.Len(t, statuses, 1)
+	assert.Equal(t, fastletapi.RuntimeStateReady, statuses[0].Runtime.State)
+
+	// Data-plane worker publishes the route and promotes the Sandbox to running.
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		phase := manager.sandboxes[identity.SandboxUID].Phase
+		manager.mu.RUnlock()
+		return phase == sandboxStateRunning
+	}, time.Second, 5*time.Millisecond)
+
+	publisher.mu.Lock()
+	require.Len(t, publisher.applied, 1)
+	assert.Equal(t, identity.SandboxUID, publisher.applied[0].SandboxUID)
+	publisher.mu.Unlock()
+
+	statuses = manager.GetSandboxStatuses(t.Context())
+	require.Len(t, statuses, 1)
+	assert.Equal(t, fastletapi.RuntimeStateReady, statuses[0].Runtime.State)
+	assert.Equal(t, fastletapi.DataPlaneStateReady, statuses[0].DataPlane.State)
+}

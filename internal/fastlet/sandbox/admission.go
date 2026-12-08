@@ -802,7 +802,15 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 		if m.actionManager == nil {
 			return errors.New("strict Action Handler is unavailable; runtime recovery is blocked")
 		}
-		return m.actionManager.DeleteOwned(retireCtx, actionAttachment(recordFromRuntimeSandbox(sb)))
+		record := recordFromRuntimeSandbox(sb)
+		runtimecontract.NormalizeLegacyIdentity(&record.Config.Identity)
+		// Identity-only recovery anchors (such as containerd owner anchors) do
+		// not persist Desired/ActionsAPIVersion; fall back to the Fastlet's
+		// configured Actions API version so strict DeleteOwned validates it.
+		if record.Config.ActionsAPIVersion == "" {
+			record.Config.ActionsAPIVersion = m.actionManager.APIVersion()
+		}
+		return m.actionManager.DeleteOwned(retireCtx, actionAttachment(record))
 	}
 	managed, err := m.runtime.Recover(ctx, retireOwner)
 	if err != nil {

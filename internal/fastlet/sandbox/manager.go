@@ -19,6 +19,7 @@ import (
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	"fast-sandbox/internal/fastletsettings"
 	"fast-sandbox/internal/observability"
+	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/pkg/util/idgen"
@@ -767,9 +768,9 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 			runtimeObservation.Message = message
 		}
 		runtimeObservation, dataPlaneObservation = m.applyInspectedObservation(
-			ctx, sandboxID, identity, inspected, messages[sandboxID], runtimeObservation, dataPlaneObservation,
+			ctx, sandboxID, identity, inspected, messages[sandboxID], proxyReady, runtimeObservation, dataPlaneObservation,
 		)
-		dataPlaneReady = dataPlaneReady && !meta.RecoveryRequired && dataPlaneObservation.State == fastletapi.DataPlaneStateReady
+		dataPlaneReady = proxyReady && !meta.RecoveryRequired && dataPlaneObservation.State == fastletapi.DataPlaneStateReady
 		runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)
 		result = append(result, fastletapi.SandboxStatus{
 			SandboxID:          sandboxID,
@@ -796,6 +797,7 @@ func (m *SandboxManager) applyInspectedObservation(
 	identity fastletapi.SandboxIdentity,
 	inspected *runtimecontract.Sandbox,
 	recordedMessage string,
+	proxyReady bool,
 	runtimeObs fastletapi.RuntimeObservation,
 	dataPlaneObs fastletapi.DataPlaneObservation,
 ) (fastletapi.RuntimeObservation, fastletapi.DataPlaneObservation) {
@@ -822,6 +824,17 @@ func (m *SandboxManager) applyInspectedObservation(
 		}
 		return runtimeObs, dataPlaneObs
 	}
+	if runtimeObs.State == fastletapi.RuntimeStateUnavailable && !inspected.RecoveryRequired && obs.VerifiedRunning() {
+		if phase, promoted := m.promoteUnavailableToReady(ctx, sandboxID, identity); promoted {
+			runtimeObs, dataPlaneObs = observationsForPhase(phase, proxyReady && routeReadyForPhase(phase))
+			if obs.Message != "" {
+				runtimeObs.Message = obs.Message
+			} else {
+				runtimeObs.Message = string(obs.State)
+			}
+			return runtimeObs, dataPlaneObs
+		}
+	}
 	if runtimeObs.State == fastletapi.RuntimeStateReady && !obs.VerifiedRunning() {
 		runtimeObs.State = fastletapi.RuntimeStateUnavailable
 		dataPlaneObs.State = fastletapi.DataPlaneStateUnavailable
@@ -830,6 +843,50 @@ func (m *SandboxManager) applyInspectedObservation(
 		}
 	}
 	return runtimeObs, dataPlaneObs
+}
+
+// promoteUnavailableToReady transitions a recovered Sandbox out of
+// sandboxStateRuntimeUnavailable once live inspection proves
+// ObservationRunningVerified, resuming normal Infra, route, and Action
+// readiness reconciliation.
+func (m *SandboxManager) promoteUnavailableToReady(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity) (string, bool) {
+	m.mu.Lock()
+	metadata := m.sandboxes[sandboxID]
+	if metadata == nil || metadata.Config.Identity != identity || metadata.Phase != sandboxStateRuntimeUnavailable ||
+		metadata.RecoveryRequired || m.terminalFailureWorkers[sandboxID] == metadata {
+		m.mu.Unlock()
+		return "", false
+	}
+	delete(m.runtimeMessages, sandboxID)
+	startDataPlane := false
+	dataPlaneReady := false
+	switch {
+	case m.infraManager != nil:
+		metadata.Phase = sandboxStateInfraPending
+		startDataPlane = true
+	case m.routePublisher != nil:
+		metadata.Phase = sandboxStateRoutePending
+		startDataPlane = true
+	case m.actionManager != nil && m.actionManager.Required():
+		metadata.Phase = sandboxStateActionPending
+		dataPlaneReady = true
+	default:
+		metadata.Phase = sandboxStateRunning
+		dataPlaneReady = true
+	}
+	phase := metadata.Phase
+	m.recordDiagnosticLocked(sandboxID, "info", "runtime", phase, "recovered Sandbox became verified running; resuming readiness reconciliation")
+	m.signalReadinessChangedLocked()
+	m.mu.Unlock()
+
+	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
+	if dataPlaneReady {
+		m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+	}
+	if startDataPlane {
+		m.startDataPlaneReconcile(ctx, metadata, m.clock.Now())
+	}
+	return phase, true
 }
 
 func (m *SandboxManager) probeRuntime(ctx context.Context) CapabilityReport {
