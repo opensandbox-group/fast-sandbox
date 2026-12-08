@@ -1368,6 +1368,34 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	require.Equal(t, 3*upperBytes+3*memBytes+(512<<20), noSpillNeed)
 
 	spillRoot := t.TempDir()
+	sameFSSpillNeed, err := d.dumpFootprintBytes(dumpPlan{
+		stateRoot:  stateRoot,
+		sandboxID:  sandboxID,
+		sandboxDir: sandboxDir,
+		spillRoot:  spillRoot,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3*upperBytes+3*memBytes+(512<<20), sameFSSpillNeed,
+		"same-filesystem spill shares StateRoot capacity and must keep full 3x RAM reservation")
+
+	staging := t.TempDir()
+	allocMem := int64(512 << 20)
+	d.snapshotFree = func(string) int64 { return 2*allocMem + (512 << 20) }
+	err = d.ensurePostDumpPackCapacity(t.Context(), dumpPlan{
+		stateRoot:            stateRoot,
+		staging:              staging,
+		spillDir:             spillRoot,
+		ociSnapshot:          true,
+		spilled:              true,
+		diffMemory:           true,
+		memoryAllocatedBytes: allocMem,
+	}, true)
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+
+	origDistinctFS := distinctFilesystems
+	distinctFilesystems = func(a, b string) bool { return a != "" && b != "" }
+	t.Cleanup(func() { distinctFilesystems = origDistinctFS })
+
 	directSpillNeed, err := d.dumpFootprintBytes(dumpPlan{
 		stateRoot:  stateRoot,
 		sandboxID:  sandboxID,
@@ -1376,7 +1404,7 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 3*upperBytes+2*memBytes+(512<<20), directSpillNeed,
-		"direct OCI spill must not reserve an extra RAM copy on StateRoot")
+		"off-StateRoot direct OCI spill must not reserve an extra RAM copy on StateRoot")
 
 	jailedPlan := dumpPlan{
 		stateRoot:  stateRoot,
@@ -1392,11 +1420,8 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3*upperBytes+3*memBytes+(512<<20), jailedNoBindNeed)
 
-	staging := t.TempDir()
-	allocMem := int64(512 << 20)
-	d.snapshotFree = func(string) int64 { return 2*allocMem + (512 << 20) }
-
 	require.NoError(t, d.ensurePostDumpPackCapacity(t.Context(), dumpPlan{
+		stateRoot:            stateRoot,
 		staging:              staging,
 		spillDir:             spillRoot,
 		ociSnapshot:          true,

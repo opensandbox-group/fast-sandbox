@@ -617,8 +617,9 @@ func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, 
 		}
 	}
 	memFactor := int64(3)
-	if plan.spillDirect() || !plan.diffMemory {
-		// Direct spill keeps memory.snap off StateRoot; Full fallback already wrote it there.
+	if !plan.diffMemory || (plan.spillDirect() && distinctFilesystems(plan.spillDir, d.stateRootPath(plan))) {
+		// Full fallback already wrote memory.snap onto StateRoot; off-StateRoot
+		// direct spill keeps it on a separate filesystem.
 		memFactor = 2
 	}
 	need := 2*stagedUpperBytes + memFactor*plan.memoryAllocatedBytes + (512 << 20)
@@ -703,7 +704,7 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 			return 3*upperBytes + memBytes + (512 << 20), nil
 		}
 		memFactor := int64(3)
-		if canSpillDirectForFootprint(plan, memBytes) {
+		if canSpillDirectForFootprint(plan, d.stateRootPath(plan), memBytes) {
 			memFactor = 2
 		}
 		return 3*upperBytes + memFactor*memBytes + (512 << 20), nil
@@ -787,14 +788,42 @@ func (d *Driver) snapshotSpillRoot() string {
 	return strings.TrimSpace(os.Getenv(snapshotSpillDirEnv))
 }
 
+func (d *Driver) stateRootPath(plan dumpPlan) string {
+	if plan.stateRoot != "" {
+		return plan.stateRoot
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.config.StateRoot
+}
+
+var distinctFilesystems = pathsOnDistinctFilesystems
+
+func pathsOnDistinctFilesystems(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	var statA, statB syscall.Stat_t
+	if err := syscall.Stat(a, &statA); err != nil {
+		return false
+	}
+	if err := syscall.Stat(b, &statB); err != nil {
+		return false
+	}
+	return statA.Dev != statB.Dev
+}
+
 func spillAreaHasCapacity(root string, memBytes int64) (free, need int64, ok bool) {
 	need = memBytes + memBytes/8 + (64 << 20)
 	free = stagingFree(root)
 	return free, need, free >= need
 }
 
-func canSpillDirectForFootprint(plan dumpPlan, memBytes int64) bool {
+func canSpillDirectForFootprint(plan dumpPlan, stateRoot string, memBytes int64) bool {
 	if plan.spillRoot == "" || memBytes <= 0 {
+		return false
+	}
+	if !distinctFilesystems(plan.spillRoot, stateRoot) {
 		return false
 	}
 	if _, _, ok := spillAreaHasCapacity(plan.spillRoot, memBytes); !ok {

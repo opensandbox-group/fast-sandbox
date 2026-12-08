@@ -1000,3 +1000,94 @@ func TestPackPreservesRootfsErrorWhenCancelingSnapfiles(t *testing.T) {
 	err := packCapturedBundleWithInputs(context.Background(), bundle, "err:out", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{})
 	require.ErrorContains(t, err, "rootfs commit exploded", "must return rootfs failure instead of secondary context cancellation")
 }
+
+func TestPackDefersSnapfilesCompactionUntilRootfsFinishes(t *testing.T) {
+	origAvail := squashAvailableBytes
+	squashAvailableBytes = func(string) (int64, error) { return 100 << 30, nil }
+	t.Cleanup(func() { squashAvailableBytes = origAvail })
+
+	barrierDir := t.TempDir()
+	rootfsDone := filepath.Join(barrierDir, "rootfs-done")
+	mergeObserved := filepath.Join(barrierDir, "merge-observed")
+
+	commitScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+out="$5"
+case "$out" in
+  *rootfs.zfile)
+    sleep 0.08
+    : > %q
+    printf 'rootfs-zfile-payload' > "$out"
+    ;;
+  *)
+    printf 'snapfiles-zfile-payload' > "$out"
+    ;;
+esac
+`, rootfsDone)
+
+	root, bundle, rootfsBase := setupPackTestEnv(t, commitScript, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": 1, "dev": "/dev/ublkb1"})
+	})
+	mergeScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ ! -f %q ]; then
+  echo "snapfiles compaction ran before packRootfs finished" >&2
+  exit 1
+fi
+printf 'merged-snapfiles-layer' > "$2"
+: > %q
+`, rootfsDone, mergeObserved)
+	require.NoError(t, os.WriteFile(global.overlaybdMerge, []byte(mergeScript), 0o755))
+
+	parentBacking := filepath.Join(root, "parent-snap-fs")
+	require.NoError(t, os.MkdirAll(parentBacking, 0o750))
+	writePackSnapshotFiles(t, filepath.Join(parentBacking, inDiskVMState), filepath.Join(parentBacking, inDiskMemfile), "old-vmstate", "old-mem")
+	require.NoError(t, os.WriteFile(filepath.Join(parentBacking, inDiskManifest), []byte("{}"), 0o600))
+
+	bin := filepath.Join(root, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o750))
+	mountScript := fmt.Sprintf("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s %q \"$6\"\n", parentBacking)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte(mountScript), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nrm \"$1\"\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	writePackSnapshotFiles(t, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), "new-vmstate", "new-mem")
+	metadata, err := os.ReadFile(filepath.Join(bundle, inDiskManifest))
+	require.NoError(t, err)
+	upper := &ocitemplate.RootfsUpper{
+		Repository:       "r.example/templates/rootfs",
+		VirtualSizeBytes: 1 << 20,
+		BaseLayers:       1,
+		Lowers:           []oci.Descriptor{rootfsBase},
+	}
+
+	snapBase := oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-base"), Size: 512}
+	snapLayer2Payload := []byte("snap-layer-2-payload")
+	snapLayer2 := oci.Descriptor{
+		MediaType: ocitemplate.OverlayBDLayerMediaType,
+		Digest:    digest.FromBytes(snapLayer2Payload),
+		Size:      int64(len(snapLayer2Payload)),
+	}
+	snapParent := &ocitemplate.SnapfilesParent{
+		Repository:       "r.example/templates/snapfiles",
+		VirtualSizeBytes: 1 << 30,
+		BaseLayers:       1,
+		Lowers:           []oci.Descriptor{snapBase, snapLayer2},
+	}
+
+	layout, final, err := createStagedArtifactLayout(global.buildOutputDir, "defer_squash")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(layout.blobDir(), 0o750))
+	require.NoError(t, os.WriteFile(layout.blobPath(snapLayer2.Digest), snapLayer2Payload, 0o600))
+
+	work := filepath.Join(global.buildWorkDir, "defer_squash")
+	require.NoError(t, os.MkdirAll(work, 0o750))
+	output, err := parseOutput("defer:squash")
+	require.NoError(t, err)
+	undo := &rollback{}
+	t.Cleanup(func() { _ = undo.run() })
+
+	err = packFullBundle(context.Background(), bundle, work, layout, final, output, metadata, nil, upper, snapParent, packInputOverrides{}, filepath.Join(bundle, packActiveMarker), 3, 2, undo, time.Now())
+	require.NoError(t, err)
+	require.FileExists(t, mergeObserved, "snapfiles compaction must run after packRootfs finishes")
+}

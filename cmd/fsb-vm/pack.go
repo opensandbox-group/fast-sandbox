@@ -204,7 +204,7 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 			recordFailure(rootErr)
 		}
 	}()
-	snapLayers, snapBaseLayers, snapErr = captureAndSealSnapfiles(packCtx, work, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, maxLayers, squashLayers, undo, &timing)
+	snapLayers, snapBaseLayers, snapErr = captureAndSealSnapfiles(packCtx, work, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, undo, &timing)
 	if snapErr != nil {
 		recordFailure(snapErr)
 	}
@@ -215,9 +215,14 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 	if err := mergePackRemoteSources(layout.root, upper, snapParent); err != nil {
 		return err
 	}
-	// Complete mandatory snapfiles before optional compaction can consume space.
+	// Run optional compactions only after both mandatory packers finish so
+	// checkSquashCapacity sees the free space remaining for the host.
 	var err error
 	rootLayers, err = squashRootfsTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers)
+	if err != nil {
+		return err
+	}
+	snapLayers, err = squashSnapfilesTail(ctx, layout, snapLayers, snapParent, maxLayers, squashLayers)
 	if err != nil {
 		return err
 	}
@@ -263,7 +268,7 @@ func resolvePackSnapshotPaths(bundle string, inputs packInputOverrides) (vmstate
 	return vmstatePath, memfilePath
 }
 
-func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, maxLayers, squashLayers int, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
+func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
 	ublkd := newUblkdClient(global.ublkdSocket)
 	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
 	// Preserve backing files if this process is killed or resource rollback fails.
@@ -295,10 +300,6 @@ func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLa
 		return []ocispec.Descriptor{snap}, 0, nil
 	}
 	snapLayers := append(append([]ocispec.Descriptor{}, snapParent.Lowers...), snap)
-	snapLayers, err = squashSnapfilesTail(ctx, layout, snapLayers, snapParent, maxLayers, squashLayers)
-	if err != nil {
-		return nil, 0, err
-	}
 	return snapLayers, snapParent.BaseLayers, nil
 }
 
