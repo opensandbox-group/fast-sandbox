@@ -468,6 +468,37 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 	})
 }
 
+func TestRecoverFencedExitedAttemptReturnsClearedFencesMatchingInspect(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-fenced-exit", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	rec, ok := h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	rec.RecoveryRequired = true
+	rec.BootRecoveryPending = true
+	rec.CaptureFenced = true
+	h.store.seed(rec)
+	h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "died while fenced"})
+
+	recovered, err := h.coord.Recover(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
+	require.False(t, recovered[0].RecoveryRequired, "recovered terminal sandbox must not retain stale RecoveryRequired")
+	require.False(t, recovered[0].BootRecoveryPending, "recovered terminal sandbox must not retain stale BootRecoveryPending")
+
+	inspected, err := h.coord.InspectSandbox(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, inspected.Observation, recovered[0].Observation)
+	require.Equal(t, inspected.RecoveryRequired, recovered[0].RecoveryRequired)
+	require.Equal(t, inspected.BootRecoveryPending, recovered[0].BootRecoveryPending)
+}
+
 func indexOf(items []string, target string) int {
 	for i, item := range items {
 		if item == target {

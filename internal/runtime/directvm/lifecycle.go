@@ -319,6 +319,9 @@ func (c *Coordinator) validatePreparedBoot(prepared PreparedBoot) error {
 // rollbackPreLaunch releases resources created before VMM launch. If any
 // release fails, the durable record is preserved in InstanceStore for retry.
 func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceRecord, res preparedResources) {
+	cleanupCtx, cancel := detachCleanupContext(ctx)
+	defer cancel()
+
 	var releaseErrs []error
 	if res.infraPrepared && c.infra != nil {
 		if err := c.infra.RemoveInstance(&record.Config); err != nil {
@@ -331,31 +334,34 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 		}
 	}
 	if res.slotAcquired && c.network != nil {
-		if err := c.network.Release(ctx, c.networkOwner(record.Config.Identity)); err != nil {
+		if err := c.network.Release(cleanupCtx, c.networkOwner(record.Config.Identity)); err != nil {
 			releaseErrs = append(releaseErrs, err)
 		}
 	}
 	if record.SeparateDisk != nil && c.storage != nil {
-		if err := c.storage.Release(ctx, record.SeparateDisk.Ref); err != nil {
+		if err := c.storage.Release(cleanupCtx, record.SeparateDisk.Ref); err != nil {
 			releaseErrs = append(releaseErrs, err)
 		}
 	}
-	if err := c.artifacts.ReleaseBoot(ctx, record.Attempt); err != nil {
+	if err := c.artifacts.ReleaseBoot(cleanupCtx, record.Attempt); err != nil {
 		releaseErrs = append(releaseErrs, err)
 	}
 	if len(releaseErrs) == 0 {
-		_ = c.store.Forget(ctx, record.Config.Identity)
+		_ = c.store.Forget(cleanupCtx, record.Config.Identity)
 	}
 }
 
 // rollbackPostLaunch stops and cleans up a failed or unverified launch. If
 // exit cannot be confirmed, it fences the record instead of releasing resources.
 func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord) {
-	err := c.teardownRecord(ctx, record, false, nil, false, "")
+	cleanupCtx, cancel := detachCleanupContext(ctx)
+	defer cancel()
+
+	err := c.teardownRecord(cleanupCtx, &record, false, nil, false, "")
 	if err != nil && errors.Is(err, ErrExitUnconfirmed) {
 		record.RecoveryRequired = true
 		record.BootRecoveryPending = true
-		_ = c.store.Commit(ctx, record)
+		_ = c.store.Commit(cleanupCtx, record)
 	}
 }
 
@@ -438,7 +444,7 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 	if record.Phase == InstancePhaseTerminalFailed && record.ResourcesReleased {
 		return c.store.Forget(ctx, identity)
 	}
-	return c.teardownRecord(ctx, record, false, nil, false, "")
+	return c.teardownRecord(ctx, &record, false, nil, false, "")
 }
 
 // teardownRecord executes the shared FSEP-0006 cleanup pipeline:
@@ -448,7 +454,7 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 //	[Commit ResourcesReleased | Forget]
 func (c *Coordinator) teardownRecord(
 	ctx context.Context,
-	record InstanceRecord,
+	record *InstanceRecord,
 	alreadyExited bool,
 	retireOwner runtimecontract.RetireOwner,
 	retainTerminal bool,
@@ -460,7 +466,7 @@ func (c *Coordinator) teardownRecord(
 		}
 	}
 
-	if retainTerminal && record.Phase != InstancePhaseTerminalFailed {
+	if retainTerminal && (record.Phase != InstancePhaseTerminalFailed || record.RecoveryRequired || record.BootRecoveryPending || record.CaptureFenced) {
 		record.Phase = InstancePhaseTerminalFailed
 		if terminalMessage != "" {
 			record.FailureMessage = terminalMessage
@@ -468,7 +474,7 @@ func (c *Coordinator) teardownRecord(
 		record.RecoveryRequired = false
 		record.BootRecoveryPending = false
 		record.CaptureFenced = false
-		if err := c.store.Commit(ctx, record); err != nil {
+		if err := c.store.Commit(ctx, *record); err != nil {
 			return err
 		}
 	}
@@ -481,7 +487,7 @@ func (c *Coordinator) teardownRecord(
 		if record.Phase == InstancePhaseTerminalFailed {
 			obs.State = runtimecontract.ObservationTerminalFailed
 		}
-		if err := retireOwner(ctx, projectSandbox(record, obs, true)); err != nil {
+		if err := retireOwner(ctx, projectSandbox(*record, obs, true)); err != nil {
 			return err
 		}
 	}
@@ -489,7 +495,7 @@ func (c *Coordinator) teardownRecord(
 	if err := c.vmm.Cleanup(ctx, record.Attempt); err != nil {
 		return err
 	}
-	if err := c.releaseOwnedResources(ctx, record); err != nil {
+	if err := c.releaseOwnedResources(ctx, *record); err != nil {
 		return err
 	}
 
@@ -497,7 +503,7 @@ func (c *Coordinator) teardownRecord(
 		record.ResourcesReleased = true
 		record.PID = 0
 		record.Allocation = fastletapi.RuntimeAllocation{}
-		return c.store.Commit(ctx, record)
+		return c.store.Commit(ctx, *record)
 	}
 	return c.store.Forget(ctx, record.Config.Identity)
 }

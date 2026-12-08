@@ -104,12 +104,9 @@ func (c *Coordinator) recoverTerminalFailedLocked(
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
-	if err := c.teardownRecord(ctx, record, alreadyExited, retireOwner, true, record.FailureMessage); err != nil {
+	if err := c.teardownRecord(ctx, &record, alreadyExited, retireOwner, true, record.FailureMessage); err != nil {
 		return recoveredEntry{}, err
 	}
-	record.ResourcesReleased = true
-	record.PID = 0
-	record.Allocation = fastletapi.RuntimeAllocation{}
 	return recoveredEntry{
 		sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
 	}, nil
@@ -135,7 +132,7 @@ func (c *Coordinator) recoverPreparingLocked(
 		}
 		record.SeparateDisk = &recoveredDisk
 	}
-	if err := c.teardownRecord(ctx, record, false, retireOwner, false, ""); err != nil {
+	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{}, nil
@@ -210,17 +207,12 @@ func (c *Coordinator) recoverConfirmedExitLocked(
 	if msg == "" {
 		msg = "sandbox VMM exited before recovery"
 	}
-	if err := c.teardownRecord(ctx, record, true, retireOwner, retainTerminal, msg); err != nil {
+	if err := c.teardownRecord(ctx, &record, true, retireOwner, retainTerminal, msg); err != nil {
 		return recoveredEntry{}, err
 	}
 	if !retainTerminal {
 		return recoveredEntry{}, nil
 	}
-	record.Phase = InstancePhaseTerminalFailed
-	record.FailureMessage = msg
-	record.ResourcesReleased = true
-	record.PID = 0
-	record.Allocation = fastletapi.RuntimeAllocation{}
 	return recoveredEntry{
 		sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
 	}, nil
@@ -486,5 +478,5 @@ func (c *Coordinator) CleanupTerminalFailure(ctx context.Context, identity fastl
 	if record.ResourcesReleased {
 		return nil
 	}
-	return c.teardownRecord(ctx, record, false, nil, true, record.FailureMessage)
+	return c.teardownRecord(ctx, &record, false, nil, true, record.FailureMessage)
 }

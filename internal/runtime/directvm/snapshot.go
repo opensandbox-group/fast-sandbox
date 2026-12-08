@@ -237,10 +237,6 @@ func (c *Coordinator) CreateSnapshot(ctx context.Context, input *runtimecontract
 	if producedMode == "" {
 		producedMode = mode
 	}
-	limits := artifact.ResourceLimits
-	if limits == nil && record.Prepared != nil {
-		limits = record.Prepared.Boot.ResourceLimits
-	}
 
 	// Signal OnPublishing strictly after the source fence is cleared and
 	// publishing metadata is durable, before remote upload begins.
@@ -250,7 +246,7 @@ func (c *Coordinator) CreateSnapshot(ctx context.Context, input *runtimecontract
 			ArtifactDigest:  artifact.ArtifactDigest,
 			SizeBytes:       artifact.SizeBytes,
 			Mode:            producedMode,
-			ResourceLimits:  limits,
+			ResourceLimits:  artifact.ResourceLimits,
 			LocalConsumable: artifact.LocalConsumable,
 		})
 	}
@@ -279,7 +275,7 @@ func (c *Coordinator) CreateSnapshot(ctx context.Context, input *runtimecontract
 	}
 	finalLimits := published.ResourceLimits
 	if finalLimits == nil {
-		finalLimits = limits
+		finalLimits = artifact.ResourceLimits
 	}
 
 	return &runtimecontract.SnapshotResult{
@@ -346,16 +342,20 @@ func (c *Coordinator) captureAndStage(
 	if captureErr != nil {
 		return InstanceRecord{}, BootArtifact{}, c.handleCaptureFailureLocked(ctx, record, captureErr)
 	}
-	enrichBootArtifact(&artifact, input, mode, kind, stagingDir)
+	enrichBootArtifact(&artifact, record, input, mode, kind, stagingDir)
 
 	if err := c.exportSnapshotPlatformState(ctx, sandboxUID, kind, &artifact); err != nil {
+		cleanupCtx, cancel := detachCleanupContext(ctx)
+		defer cancel()
 		record.CaptureFenced = false
-		_ = c.store.Commit(ctx, record)
+		_ = c.store.Commit(cleanupCtx, record)
 		return InstanceRecord{}, BootArtifact{}, err
 	}
 
+	cleanupCtx, cancel := detachCleanupContext(ctx)
+	defer cancel()
 	record.CaptureFenced = false
-	if err := c.store.Commit(ctx, record); err != nil {
+	if err := c.store.Commit(cleanupCtx, record); err != nil {
 		return InstanceRecord{}, BootArtifact{}, err
 	}
 	return record, artifact, nil
@@ -371,6 +371,7 @@ func cloneSnapshotIdentity(id *fastletapi.SnapshotIdentity) *fastletapi.Snapshot
 
 func enrichBootArtifact(
 	artifact *BootArtifact,
+	record InstanceRecord,
 	input *runtimecontract.SnapshotInput,
 	mode fastletapi.SnapshotMode,
 	kind fastletapi.SnapshotKind,
@@ -393,6 +394,10 @@ func enrichBootArtifact(
 	}
 	if artifact.Mode == "" {
 		artifact.Mode = mode
+	}
+	if artifact.ResourceLimits == nil && record.Prepared != nil && record.Prepared.Boot.ResourceLimits != nil {
+		copied := *record.Prepared.Boot.ResourceLimits
+		artifact.ResourceLimits = &copied
 	}
 }
 
@@ -444,22 +449,28 @@ func (c *Coordinator) exportSnapshotPlatformState(
 }
 
 func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record InstanceRecord, captureErr error) error {
-	recErr := c.vmmState.RecoverCapture(ctx, record.Attempt)
+	// Detach recovery and durable fence updates from the caller's potentially
+	// canceled/expired context so a timed-out Capture never strands a paused VM
+	// with stale pre-capture fence state.
+	cleanupCtx, cancel := detachCleanupContext(ctx)
+	defer cancel()
+
+	recErr := c.vmmState.RecoverCapture(cleanupCtx, record.Attempt)
 	if recErr != nil {
 		record.RecoveryRequired = true
 		record.CaptureFenced = true
-		_ = c.store.Commit(ctx, record)
+		_ = c.store.Commit(cleanupCtx, record)
 		return errors.Join(captureErr, recErr)
 	}
-	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	obs, inspectErr := c.vmm.Inspect(cleanupCtx, record.Attempt, bootParamsForRecord(record))
 	if inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified && !obs.CaptureInFlight {
 		record.CaptureFenced = false
-		_ = c.store.Commit(ctx, record)
+		_ = c.store.Commit(cleanupCtx, record)
 		return captureErr
 	}
 	record.RecoveryRequired = true
 	record.CaptureFenced = false
-	_ = c.store.Commit(ctx, record)
+	_ = c.store.Commit(cleanupCtx, record)
 	return captureErr
 }
 

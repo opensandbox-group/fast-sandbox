@@ -20,6 +20,15 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
+const defaultCleanupTimeout = 30 * time.Second
+
+func detachCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+}
+
 // Compile-time assertions that Coordinator satisfies the FSEP-0006 outer
 // contracts defined in internal/runtime/contract.
 var (

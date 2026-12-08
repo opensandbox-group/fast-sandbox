@@ -465,8 +465,11 @@ func (s *fakeInstanceStore) FindExact(_ context.Context, identity fastletapi.San
 	return &copied, nil
 }
 
-func (s *fakeInstanceStore) Commit(_ context.Context, record directvm.InstanceRecord) error {
+func (s *fakeInstanceStore) Commit(ctx context.Context, record directvm.InstanceRecord) error {
 	s.events.add("store.Commit:" + string(record.Phase))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.commitErr != nil {
@@ -670,8 +673,11 @@ func (v *fakeVMM) Capture(ctx context.Context, spec directvm.CaptureSpec) (direc
 	return artifact, nil
 }
 
-func (v *fakeVMM) RecoverCapture(_ context.Context, vm directvm.VMRef) error {
+func (v *fakeVMM) RecoverCapture(ctx context.Context, vm directvm.VMRef) error {
 	v.events.add("vmm.RecoverCapture")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.recoverCaptureErr != nil {

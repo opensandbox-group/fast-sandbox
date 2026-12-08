@@ -527,3 +527,79 @@ func TestSnapshotCarriesSnapshotIdentityAndRecordsPublishingBeforeCallback(t *te
 	require.False(t, onPubCalled)
 	require.Len(t, h.artifacts.templates, 1)
 }
+
+func TestCanceledCaptureDetachesRecoverCaptureAndFenceCommit(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	bg := context.Background()
+	id := makeIdentity("sb-cancel-cap", 1, 1)
+	_, err := h.coord.EnsureSandbox(bg, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	reqCtx, cancel := context.WithCancel(bg)
+	h.vmm.onCapture = func(_ context.Context, _ directvm.CaptureSpec) {
+		// Pause VM and cancel caller context mid-capture.
+		h.vmm.setVM(id, fakeVMRuntime{
+			state:           directvm.VMProcessPaused,
+			bootVerified:    true,
+			captureInFlight: true,
+			pid:             1001,
+		})
+		cancel()
+	}
+	h.vmm.captureErr = context.Canceled
+
+	_, err = h.coord.CreateSnapshot(reqCtx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		Identity:     &id,
+		SnapshotID:   "snap-canceled",
+		Mode:         fastletapi.SnapshotModeFull,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tpl-canceled",
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Because recovery and fence commits use a detached cleanup context,
+	// RecoverCapture resumed the VM and cleared CaptureFenced durably.
+	rec, ok := h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	require.False(t, rec.CaptureFenced)
+	require.False(t, rec.RecoveryRequired)
+
+	desc, err := h.coord.GetAccessDescriptor(bg, id)
+	require.NoError(t, err)
+	require.NoError(t, desc.Validate())
+}
+
+func TestSnapshotForwardsFallbackResourceLimitsToPublishingMetadata(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	expectedLimits := &fastletapi.SandboxResourceVector{CPU: "4", Memory: "2Gi"}
+	h.artifacts.resourceLimits = expectedLimits
+	ctx := context.Background()
+	id := makeIdentity("sb-fallback-limits", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	var onPubLimits *fastletapi.SandboxResourceVector
+	res, err := h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		Identity:     &id,
+		SnapshotID:   "snap-limits-1",
+		Mode:         fastletapi.SnapshotModeFull,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tpl-limits",
+		OnPublishing: func(info runtimecontract.SnapshotPublishingInfo) {
+			onPubLimits = info.ResourceLimits
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, expectedLimits, onPubLimits)
+	require.Equal(t, expectedLimits, res.ResourceLimits)
+	require.Len(t, h.artifacts.recordedPublishes, 1)
+	require.Equal(t, expectedLimits, h.artifacts.recordedPublishes[0].ResourceLimits)
+	require.Len(t, h.artifacts.templates, 1)
+	require.Equal(t, expectedLimits, h.artifacts.templates[0].artifact.ResourceLimits)
+}
