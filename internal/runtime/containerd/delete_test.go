@@ -384,8 +384,9 @@ func TestEnsureSandboxReplaceRunsTeardownBeforeRecreating(t *testing.T) {
 	// The replace path must verify the old attempt's teardown (container,
 	// slot, anchor) before the new attempt acquires anything. The new create
 	// fails deterministically at image preparation; the converged failure
-	// state proves the ordering.
-	manager := newRecoverNetworkManager(t)
+	// state proves the ordering. Capacity 2 keeps a clean slot ready without
+	// depending on the asynchronous replenish worker.
+	manager := newNetworkManagerOfCapacity(t, 2, nil)
 	slot := acquireRecoverSlot(t, manager)
 	allocation := allocationFromSlot(slot)
 	staleIdentity := identityFromOwner(slot.Owner, inventoryTestPodUID)
@@ -409,6 +410,89 @@ func TestEnsureSandboxReplaceRunsTeardownBeforeRecreating(t *testing.T) {
 	anchor, anchorErr := store.load(replacement.SandboxUID)
 	require.NoError(t, anchorErr)
 	require.Nil(t, anchor, "the failed new attempt must not leave an anchor")
+}
+
+func TestEnsureSandboxConvergesPendingTeardownBeforeCreate(t *testing.T) {
+	// A retained Deleting anchor (container gone, slot still bound) must be
+	// converged before the create path commits new ownership: a newer-attempt
+	// Ensure releases the recorded slot by owner instead of overwriting the
+	// pending-teardown record, then proceeds with its own create.
+	manager := newNetworkManagerOfCapacity(t, 2, nil)
+	pendingOwner := fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 1,
+	}
+	pendingSlot, err := manager.Acquire(context.Background(), pendingOwner)
+	require.NoError(t, err)
+	tasks := newFakeTaskClient()
+	driver := newAnchoredDriver(t, newFakeContainerStore(), tasks, manager)
+	driver.SetRegistryProvider(failingRegistryProvider{})
+	store := driver.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
+		Identity: identityFromOwner(pendingOwner, inventoryTestPodUID), Allocation: allocationFromSlot(pendingSlot),
+	}))
+
+	requested := anchoredIdentity(recoverTestSandboxUID, 1, 2)
+	_, err = driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: requested, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		},
+	})
+	require.ErrorContains(t, err, "registry unavailable",
+		"the create must run after the pending teardown converged, not fail on the retained slot")
+	require.Equal(t, 0, manager.Snapshot().Bound, "the pending slot must be released by owner before the new acquire")
+	anchor, anchorErr := store.load(requested.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.Nil(t, anchor, "the converged teardown must not leave a record behind")
+}
+
+func TestEnsureSandboxFailsClosedWhenPendingTeardownCannotConverge(t *testing.T) {
+	// If the recorded teardown cannot converge (slot destroy fails), the
+	// create must fail and the retained anchor must stay untouched on disk;
+	// a retry after the transient failure converges and continues.
+	manager := newNetworkManagerOfCapacity(t, 2, newFlakyDestroyNetDriver(1))
+	pendingOwner := fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 1,
+	}
+	pendingSlot, err := manager.Acquire(context.Background(), pendingOwner)
+	require.NoError(t, err)
+	tasks := newFakeTaskClient()
+	driver := newAnchoredDriver(t, newFakeContainerStore(), tasks, manager)
+	driver.SetRegistryProvider(failingRegistryProvider{})
+	store := driver.anchorStore()
+	identity := identityFromOwner(pendingOwner, inventoryTestPodUID)
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
+		Identity: identity, Allocation: allocationFromSlot(pendingSlot),
+	}))
+
+	_, err = driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		},
+	})
+	require.ErrorContains(t, err, "converge retained teardown")
+	anchor, anchorErr := store.load(identity.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.NotNil(t, anchor)
+	require.Equal(t, ownerAnchorPhaseDeleting, anchor.Phase,
+		"a failed convergence must not overwrite or erase the pending-teardown record")
+	require.Equal(t, 1, manager.Snapshot().Destroying)
+
+	// The retry converges the recorded teardown and proceeds into the create
+	// path, which fails deterministically at image preparation.
+	_, err = driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		},
+	})
+	require.ErrorContains(t, err, "registry unavailable")
+	anchor, anchorErr = store.load(identity.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.Nil(t, anchor)
+	require.Equal(t, 0, manager.Snapshot().Destroying)
 }
 
 func TestEnsureSandboxAndDeleteSandboxSerializePerUID(t *testing.T) {

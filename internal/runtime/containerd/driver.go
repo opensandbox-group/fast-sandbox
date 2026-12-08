@@ -365,6 +365,16 @@ func (r *Driver) createAnchoredSandbox(ctx context.Context, input *fastletapi.En
 	config := &input.Sandbox
 	identity := config.Identity
 	store := r.anchorStore()
+	// A retained anchor records an unfinished teardown of this UID (an
+	// interrupted delete or a failed create whose cleanup did not converge).
+	// It must complete before new ownership is committed: otherwise a
+	// same-attempt retry would create over uncleared residual state, and a
+	// newer-attempt retry would erase the pending-teardown record on the
+	// owner conflict it is about to hit. A convergence failure keeps the
+	// record and fails the create.
+	if err := r.convergeRetainedAnchorLocked(ctx, identity.SandboxUID); err != nil {
+		return nil, err
+	}
 	// The Creating anchor precedes slot acquisition: acquiring a slot is the
 	// first external side effect, and a crash after it must still record the
 	// owner of the bound slot.
@@ -436,6 +446,27 @@ func (r *Driver) ensureOwnerAnchor(existing *SandboxMetadata) error {
 func (r *Driver) removeOwnerAnchorBestEffort(sandboxUID string) error {
 	if err := r.anchorStore().remove(sandboxUID); err != nil {
 		return fmt.Errorf("remove owner anchor for sandbox %q: %w", sandboxUID, err)
+	}
+	return nil
+}
+
+// convergeRetainedAnchorLocked finishes the teardown recorded by a retained
+// anchor before the create path commits new ownership. The caller holds the
+// UID lifecycle lock and has already observed that no container lives under
+// this UID, so the per-UID cleanup cannot touch a surviving attempt.
+func (r *Driver) convergeRetainedAnchorLocked(ctx context.Context, sandboxUID string) error {
+	anchor, err := r.anchorStore().load(sandboxUID)
+	if err != nil || anchor == nil {
+		return err
+	}
+	scope := &sandboxTeardown{sandboxID: sandboxUID, anchor: anchor}
+	if slot, hasSlot := r.lookupNetworkSlot(sandboxUID); hasSlot {
+		scope.owner = slot.Owner
+	} else {
+		scope.owner = r.ownerFromIdentity(anchor.Identity)
+	}
+	if err := r.teardownSandboxLocked(ctx, scope); err != nil {
+		return fmt.Errorf("converge retained teardown of sandbox %q: %w", sandboxUID, err)
 	}
 	return nil
 }

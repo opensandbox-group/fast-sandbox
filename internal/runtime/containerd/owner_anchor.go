@@ -28,12 +28,15 @@ const (
 
 const ownerAnchorVersion = 1
 
-// defaultOwnerAnchorRoot must be a host-backed directory writable by the
-// Fastlet Pod: containerd container labels disappear with the container, so
-// the anchor is the only owner evidence that survives a crash between
-// container deletion and slot/cgroup/Infra release. The deployment wiring
-// owns the host mount; tests inject temporary directories.
-const defaultOwnerAnchorRoot = "/run/fast-sandbox/owner-anchors"
+// defaultOwnerAnchorRoot lives inside the network state root because that
+// directory is the only host-backed mount every containerd profile receives
+// today (the shared catalog's fast-sandbox-network HostPath), so anchors
+// survive a Fastlet Pod restart without changing any profile hash. The
+// network FileStateStore reads only top-level *.json files of its own
+// <StateRoot>/<podUID> directory, so this sibling subtree cannot collide.
+// Deployments that override FAST_SANDBOX_NETWORK_STATE_ROOT must override
+// SetOwnerAnchorRoot to stay on the mounted path.
+const defaultOwnerAnchorRoot = "/run/fast-sandbox/network/owner-anchors"
 
 // ownerAnchor is the durable ownership record of one Sandbox attempt's
 // UID-keyed runtime resources (containerd container/snapshot, residual
