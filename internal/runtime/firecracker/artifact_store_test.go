@@ -1043,6 +1043,8 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 			assert.Equal(t, tc.wantKind, prepared.Boot.Kind)
 			assert.Equal(t, tc.wantVCPUs, prepared.Boot.VCPUCount)
 			assert.Equal(t, tc.wantMemMiB, prepared.Boot.MemoryMiB)
+			assert.Equal(t, &fastletapi.SandboxResourceVector{CPU: limits.CPU, Memory: limits.Memory}, prepared.Boot.ResourceLimits)
+			assert.Equal(t, &fastletapi.SandboxResourceVector{CPU: "2", Memory: "1Gi"}, prepared.Source.ResourceLimits)
 			assert.Equal(t, rootfsDeviceName, prepared.Boot.RootfsDrivePath)
 			require.NotNil(t, prepared.Boot.GuestNetwork)
 			assert.Equal(t, "172.30.0.3", prepared.Boot.GuestNetwork.IP)
@@ -1105,9 +1107,152 @@ func TestArtifactStorePrepareAndReleaseNativeCacheProtection(t *testing.T) {
 	h.agent.leaseErr = fmt.Errorf("%w: dial unix failed", errAgentUnreachable)
 	id2 := testIdentity("sb-nat-2", 1, 1)
 	cfg.Identity = id2
+	cfg.Limits = fastletapi.SandboxRuntimeLimits{}
 	prepared2, err := store.PrepareBoot(context.Background(), testVMRef(id2), source, cfg)
 	require.NoError(t, err)
 	assert.Equal(t, rootfsPath, prepared2.RootfsSource.Ref)
+	assert.Nil(t, prepared2.Boot.ResourceLimits, "empty admitted limits must not replay parent template quotas")
+	assert.Equal(t, &fastletapi.SandboxResourceVector{CPU: "2", Memory: "1Gi"}, prepared2.Source.ResourceLimits)
+}
+
+func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+	store1 := h.newStore()
+
+	gen1 := testIdentity("sb-fenced", 1, 1)
+	gen2 := testIdentity("sb-fenced", 2, 1)
+	h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
+		seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb71", testBootManifestDoc(t, false, nil), false, nil)
+		return nil, nil
+	}
+
+	cfg := fastletapi.RuntimeSandboxConfig{
+		Identity: gen2,
+		Desired:  fastletapi.SandboxDesiredSpec{Image: testOCIFullRef},
+		Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
+	}
+	source, err := store1.ResolveBoot(context.Background(), cfg)
+	require.NoError(t, err)
+	_, err = store1.PrepareBoot(context.Background(), testVMRef(gen2), source, cfg)
+	require.NoError(t, err)
+
+	home := filepath.Join(h.ociRoot, "sandboxes", gen2.SandboxUID)
+	fencePath := filepath.Join(h.ociRoot, "attempts", gen2.SandboxUID+".json")
+	require.DirExists(t, home)
+	require.FileExists(t, fencePath)
+
+	// Simulate same-Pod restart: fresh ArtifactStore has an empty in-memory attachment map.
+	store2 := h.newStore()
+
+	// Stale attempt ReleaseBoot must not detach gen2's devices or remove gen2's fence.
+	require.NoError(t, store2.ReleaseBoot(context.Background(), testVMRef(gen1)))
+	assert.Equal(t, []string{"create"}, h.fsb.subcommands(), "stale attempt must not call fsb-vm delete after restart")
+	assert.DirExists(t, home)
+	assert.FileExists(t, fencePath)
+
+	// Stale attempt RecoverBoot must fail closed with ErrIdentityMismatch.
+	err = store2.RecoverBoot(context.Background(), testVMRef(gen1), source, nil)
+	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
+
+	// Exact attempt ReleaseBoot deletes the attachment and cleans the durable fence.
+	require.NoError(t, store2.ReleaseBoot(context.Background(), testVMRef(gen2)))
+	assert.Equal(t, []string{"create", "delete"}, h.fsb.subcommands())
+	assert.NoDirExists(t, home)
+	assert.NoFileExists(t, fencePath)
+
+	// Untracked sandbox home without a durable attempt fence fails closed on direct ReleaseBoot.
+	unowned := testIdentity("sb-unowned", 1, 1)
+	unownedHome := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, unowned.SandboxUID, "/dev/ublkb72", testBootManifestDoc(t, false, nil), false, nil)
+	err = store2.ReleaseBoot(context.Background(), testVMRef(unowned))
+	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
+	assert.DirExists(t, unownedHome)
+}
+
+func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
+	t.Run("repeated-record-publishing-releases-previous-budget-without-deadlock", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxPublishingTasks = 2
+		})
+
+		snapID := "snap-retry-rec"
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		raw, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
+
+		artifact := directvm.BootArtifact{
+			SnapshotID: snapID,
+			Kind:       fastletapi.SnapshotKindTemplate,
+			Mode:       fastletapi.SnapshotModeFull,
+			StagingDir: staging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			SizeBytes:  1024,
+		}
+		first, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		assert.True(t, first.LocalConsumable)
+
+		// Repeating RecordPublishing for the same SnapshotID must not deadlock on publishingMu
+		// and must release the replaced budget cleanly.
+		second, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		assert.True(t, second.LocalConsumable)
+
+		store.oci.publishingMu.Lock()
+		tasks := store.oci.publishingTasks
+		store.oci.publishingMu.Unlock()
+		assert.Equal(t, 1, tasks, "replaced pin budget must be released after unlocking publishingMu")
+	})
+
+	t.Run("publish-checkpoint-repacks-snapfiles-when-owner-is-stamped", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+
+		snapID := "snap-ownerless-ckpt"
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		raw, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
+
+		// RecordPublishing without SnapshotIdentity packs the ownerless manifest first.
+		artifact := directvm.BootArtifact{
+			SnapshotID: snapID,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			Mode:       fastletapi.SnapshotModeFull,
+			StagingDir: staging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			SizeBytes:  2048,
+		}
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+
+		// PublishCheckpoint stamps platform.checkpoint and must invalidate the stale pack layout
+		// so fsb-vm pack rebuilds snapfiles with the owner-bearing manifest.
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-stamped", Namespace: "tenant-a"}
+		published, err := store.PublishCheckpoint(context.Background(), owner, recorded)
+		require.NoError(t, err)
+		assert.NotEqual(t, recorded.ArtifactDigest, published.Digest)
+
+		packCount := 0
+		for _, cmd := range h.fsb.subcommands() {
+			if cmd == "pack" {
+				packCount++
+			}
+		}
+		assert.Equal(t, 2, packCount, "PublishCheckpoint must re-pack snapfiles after stamping checkpoint owner")
+
+		decoded, err := artifacts.DecodeVMManifest(h.ociPub.lastManifest)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.Platform.Checkpoint)
+		assert.Equal(t, owner, *decoded.Platform.Checkpoint)
+	})
 }
 
 // ---------------------------------------------------------------------------

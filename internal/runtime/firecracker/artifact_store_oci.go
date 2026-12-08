@@ -130,6 +130,58 @@ func (p *ociArtifactProvider) sandboxHome(sandboxID string) string {
 	return filepath.Join(p.parent.ociRoot, "sandboxes", sandboxID)
 }
 
+func (p *ociArtifactProvider) attemptFenceDir() string {
+	return filepath.Join(p.parent.ociRoot, "attempts")
+}
+
+func (p *ociArtifactProvider) attemptFencePath(sandboxID string) string {
+	return filepath.Join(p.attemptFenceDir(), sandboxID+".json")
+}
+
+func (p *ociArtifactProvider) writeAttemptFence(identity fastletapi.SandboxIdentity) error {
+	if err := os.MkdirAll(p.attemptFenceDir(), 0o700); err != nil {
+		return fmt.Errorf("create OCI attempt fence directory: %w", err)
+	}
+	raw, err := json.Marshal(identity)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicInDir(p.attemptFenceDir(), identity.SandboxUID+".json", raw, 0o600)
+}
+
+func (p *ociArtifactProvider) readAttemptFence(sandboxID string) (fastletapi.SandboxIdentity, bool, error) {
+	path := p.attemptFencePath(sandboxID)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fastletapi.SandboxIdentity{}, false, nil
+	}
+	if err != nil {
+		return fastletapi.SandboxIdentity{}, false, fmt.Errorf("read OCI attempt fence %q: %w", path, err)
+	}
+	var identity fastletapi.SandboxIdentity
+	if err := json.Unmarshal(raw, &identity); err != nil {
+		return fastletapi.SandboxIdentity{}, false, fmt.Errorf("parse OCI attempt fence %q: %w", path, err)
+	}
+	if identity.SandboxUID == "" || identity.SandboxUID != sandboxID {
+		return fastletapi.SandboxIdentity{}, false, fmt.Errorf("OCI attempt fence %q belongs to sandbox %q, want %q", path, identity.SandboxUID, sandboxID)
+	}
+	return identity, true, nil
+}
+
+func (p *ociArtifactProvider) removeAttemptFence(identity fastletapi.SandboxIdentity) error {
+	recorded, exists, err := p.readAttemptFence(identity.SandboxUID)
+	if err != nil || !exists {
+		return err
+	}
+	if !runtimecontract.SameRuntimeIdentity(recorded, identity) {
+		return nil
+	}
+	if err := os.Remove(p.attemptFencePath(identity.SandboxUID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // resolve validates OCI configuration, reference format, and digest/mode
 // constraints without creating directories or invoking fsb-vm.
 func (p *ociArtifactProvider) resolve(
@@ -265,8 +317,29 @@ func (p *ociArtifactProvider) prepare(
 	}
 
 	id := attempt.Identity.SandboxUID
+	if recorded, exists, fenceErr := p.readAttemptFence(id); fenceErr != nil {
+		return directvm.PreparedBoot{}, fenceErr
+	} else if exists && !runtimecontract.SameRuntimeIdentity(recorded, attempt.Identity) {
+		if _, statErr := os.Stat(p.sandboxHome(id)); statErr == nil {
+			return directvm.PreparedBoot{}, fmt.Errorf("%w: OCI attachment %s is owned by a different runtime attempt", directvm.ErrIdentityMismatch, id)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return directvm.PreparedBoot{}, statErr
+		}
+	}
+	if _, err := os.Stat(p.sandboxHome(id)); !errors.Is(err, os.ErrNotExist) {
+		return directvm.PreparedBoot{}, fmt.Errorf("OCI sandbox home already exists or is inaccessible: %s", p.sandboxHome(id))
+	}
+	// Persist the attempt fence before fsb-vm create so a crash or same-Pod
+	// restart cannot lose ownership or allow a stale attempt to delete a newer VM's devices.
+	if err := p.writeAttemptFence(attempt.Identity); err != nil {
+		return directvm.PreparedBoot{}, err
+	}
+
 	rootfs, vmstate, memory, cred, err := p.attach(ctx, id, ref, config.Desired.LocalOnly, config.Identity.Namespace)
 	if err != nil {
+		if _, statErr := os.Stat(p.sandboxHome(id)); errors.Is(statErr, os.ErrNotExist) {
+			_ = p.removeAttemptFence(attempt.Identity)
+		}
 		return directvm.PreparedBoot{}, err
 	}
 
@@ -275,6 +348,9 @@ func (p *ociArtifactProvider) prepare(
 			return
 		}
 		releaseErr := p.releaseUnchecked(context.Background(), id)
+		if releaseErr == nil {
+			releaseErr = p.removeAttemptFence(attempt.Identity)
+		}
 		redactedErr := redactOCIRegistryCredential(resultErr.Error(), cred)
 		klog.FromContext(ctx).Error(releaseErr, "OCI joint prepare failed; rolled back attachment",
 			"sandboxUID", id, "provider", ArtifactProviderOCI, "sourceRef", ref, "digest", source.Digest,
@@ -327,6 +403,7 @@ func (p *ociArtifactProvider) prepare(
 		bootKind,
 		metadata,
 		true,
+		config.Limits,
 		rootfsDeviceName,
 		kernelPath,
 		kernelSHA256,
@@ -337,7 +414,7 @@ func (p *ociArtifactProvider) prepare(
 		dirtyPagesTracked,
 	)
 
-	resolvedSource := buildResolvedOCISource(ref, source.Digest, mode, boot.ResourceLimits)
+	resolvedSource := buildResolvedOCISource(ref, source.Digest, mode, snapshotResourceLimits(metadata))
 	cutter := p.newJointCutter(attempt, resolvedSource)
 	attachedDisk := &directvm.DiskAttachment{
 		Ref: directvm.DiskRef{
@@ -449,55 +526,87 @@ func (p *ociArtifactProvider) recover(
 	prepared *directvm.PreparedBoot,
 ) error {
 	id := attempt.Identity.SandboxUID
-	home := p.sandboxHome(id)
-
+	recordedFence, hasFence, fenceErr := p.readAttemptFence(id)
+	if fenceErr != nil {
+		return fmt.Errorf("recover OCI attachment for %s: %w", id, fenceErr)
+	}
+	if hasFence && !runtimecontract.SameRuntimeIdentity(recordedFence, attempt.Identity) {
+		return fmt.Errorf("%w: OCI attachment %s belongs to a different runtime attempt", directvm.ErrIdentityMismatch, id)
+	}
 	if prepared == nil {
-		info, err := os.Stat(home)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("stat OCI sandbox home %q during recovery: %w", home, err)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("OCI sandbox home %q is not a directory", home)
-		}
+		return p.recoverUnpersisted(ctx, attempt, source, hasFence)
+	}
+	return p.recoverPrepared(attempt, source, prepared, hasFence)
+}
 
-		state, err := readFSBVMState(home)
-		if err != nil {
-			return fmt.Errorf("recover unpersisted OCI attachment for %s: %w", id, err)
+func (p *ociArtifactProvider) recoverUnpersisted(
+	ctx context.Context,
+	attempt directvm.VMRef,
+	source directvm.ArtifactRef,
+	hasFence bool,
+) error {
+	id := attempt.Identity.SandboxUID
+	home := p.sandboxHome(id)
+	info, err := os.Stat(home)
+	if errors.Is(err, os.ErrNotExist) {
+		if hasFence {
+			return p.removeAttemptFence(attempt.Identity)
 		}
-		if err := validateFSBVMStateForSandbox(state, id); err != nil {
-			return fmt.Errorf("recover unpersisted OCI attachment for %s: %w", id, err)
-		}
-
-		hasRootfs := state.Rootfs != nil && (state.Rootfs.DevPath != "" || state.Rootfs.Config != "")
-		hasSnapfiles := (state.Snapfiles != nil && (state.Snapfiles.DevPath != "" || state.Snapfiles.Config != "")) || state.SharedSnapfiles != ""
-		if !hasRootfs && !hasSnapfiles && state.Phase == "" {
-			return fmt.Errorf("recover unpersisted OCI attachment for %s: state.json has no device or phase record", id)
-		}
-
-		rootfsPath, rootfsCfg := "", ""
-		if state.Rootfs != nil {
-			rootfsPath = state.Rootfs.DevPath
-			rootfsCfg = state.Rootfs.Config
-		}
-		p.mu.Lock()
-		p.attachments[id] = ociTrackedAttachment{
-			identity:   attempt.Identity,
-			sourceRef:  source.Ref,
-			home:       home,
-			rootfsPath: rootfsPath,
-			rootfsCfg:  rootfsCfg,
-		}
-		p.mu.Unlock()
-
-		klog.FromContext(ctx).Info("recovered unpersisted OCI joint attachment from durable fsb-vm state",
-			"sandboxUID", id, "provider", ArtifactProviderOCI, "sourceRef", source.Ref, "digest", source.Digest,
-			"rootfsDevice", rootfsPath, "rootfsConfig", rootfsCfg, "phase", state.Phase)
 		return nil
 	}
+	if err != nil {
+		return fmt.Errorf("stat OCI sandbox home %q during recovery: %w", home, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("OCI sandbox home %q is not a directory", home)
+	}
 
+	state, err := readFSBVMState(home)
+	if err != nil {
+		return fmt.Errorf("recover unpersisted OCI attachment for %s: %w", id, err)
+	}
+	if err := validateFSBVMStateForSandbox(state, id); err != nil {
+		return fmt.Errorf("recover unpersisted OCI attachment for %s: %w", id, err)
+	}
+
+	hasRootfs := state.Rootfs != nil && (state.Rootfs.DevPath != "" || state.Rootfs.Config != "")
+	hasSnapfiles := (state.Snapfiles != nil && (state.Snapfiles.DevPath != "" || state.Snapfiles.Config != "")) || state.SharedSnapfiles != ""
+	if !hasRootfs && !hasSnapfiles && state.Phase == "" {
+		return fmt.Errorf("recover unpersisted OCI attachment for %s: state.json has no device or phase record", id)
+	}
+	if !hasFence {
+		if err := p.writeAttemptFence(attempt.Identity); err != nil {
+			return err
+		}
+	}
+
+	rootfsPath, rootfsCfg := "", ""
+	if state.Rootfs != nil {
+		rootfsPath = state.Rootfs.DevPath
+		rootfsCfg = state.Rootfs.Config
+	}
+	p.recordTrackedAttachment(id, ociTrackedAttachment{
+		identity:   attempt.Identity,
+		sourceRef:  source.Ref,
+		home:       home,
+		rootfsPath: rootfsPath,
+		rootfsCfg:  rootfsCfg,
+	})
+
+	klog.FromContext(ctx).Info("recovered unpersisted OCI joint attachment from durable fsb-vm state",
+		"sandboxUID", id, "provider", ArtifactProviderOCI, "sourceRef", source.Ref, "digest", source.Digest,
+		"rootfsDevice", rootfsPath, "rootfsConfig", rootfsCfg, "phase", state.Phase)
+	return nil
+}
+
+func (p *ociArtifactProvider) recoverPrepared(
+	attempt directvm.VMRef,
+	source directvm.ArtifactRef,
+	prepared *directvm.PreparedBoot,
+	hasFence bool,
+) error {
+	id := attempt.Identity.SandboxUID
+	home := p.sandboxHome(id)
 	if prepared.AttachedRootDisk == nil || prepared.AttachedRootDisk.Path == "" {
 		return fmt.Errorf("%w: prepared OCI boot for %s has no attached root disk", ErrInvalidConfig, id)
 	}
@@ -515,42 +624,85 @@ func (p *ociArtifactProvider) recover(
 		return fmt.Errorf("verify prepared OCI attachment for %s: durable rootfs device %q disagrees with prepared %q",
 			id, state.Rootfs.DevPath, prepared.AttachedRootDisk.Path)
 	}
+	if !hasFence {
+		if err := p.writeAttemptFence(attempt.Identity); err != nil {
+			return err
+		}
+	}
 
 	sourceRef := source.Ref
 	if sourceRef == "" {
 		sourceRef = prepared.Source.Ref
 	}
-	p.mu.Lock()
-	p.attachments[id] = ociTrackedAttachment{
+	p.recordTrackedAttachment(id, ociTrackedAttachment{
 		identity:   attempt.Identity,
 		sourceRef:  sourceRef,
 		home:       home,
 		rootfsPath: state.Rootfs.DevPath,
 		rootfsCfg:  state.Rootfs.Config,
-	}
-	p.mu.Unlock()
+	})
 	return nil
+}
+
+func (p *ociArtifactProvider) recordTrackedAttachment(sandboxID string, attachment ociTrackedAttachment) {
+	p.mu.Lock()
+	p.attachments[sandboxID] = attachment
+	p.mu.Unlock()
 }
 
 func (p *ociArtifactProvider) release(ctx context.Context, attempt directvm.VMRef) error {
 	id := attempt.Identity.SandboxUID
 	p.mu.Lock()
 	tracked, ok := p.attachments[id]
+	p.mu.Unlock()
 	if ok && !runtimecontract.SameRuntimeIdentity(tracked.identity, attempt.Identity) {
-		p.mu.Unlock()
 		return nil
 	}
-	p.mu.Unlock()
+
+	recordedFence, hasFence, fenceErr := p.readAttemptFence(id)
+	if fenceErr != nil {
+		return fenceErr
+	}
+	if hasFence && !runtimecontract.SameRuntimeIdentity(recordedFence, attempt.Identity) {
+		return nil
+	}
+
+	home := p.sandboxHome(id)
+	_, statErr := os.Stat(home)
+	if errors.Is(statErr, os.ErrNotExist) {
+		if hasFence {
+			if err := p.removeAttemptFence(attempt.Identity); err != nil {
+				return err
+			}
+		}
+		p.forgetTrackedAttachment(id, attempt.Identity)
+		return nil
+	}
+	if statErr != nil {
+		return fmt.Errorf("stat OCI sandbox home %q: %w", home, statErr)
+	}
+	// Never run fsb-vm delete on an untracked sandbox directory whose durable
+	// attempt ownership has not been verified via PrepareBoot or RecoverBoot.
+	if !ok && !hasFence {
+		return fmt.Errorf("%w: OCI attachment %s has no durable attempt owner", directvm.ErrIdentityMismatch, id)
+	}
 
 	if err := p.releaseUnchecked(ctx, id); err != nil {
 		return err
 	}
+	if err := p.removeAttemptFence(attempt.Identity); err != nil {
+		return err
+	}
+	p.forgetTrackedAttachment(id, attempt.Identity)
+	return nil
+}
+
+func (p *ociArtifactProvider) forgetTrackedAttachment(sandboxID string, identity fastletapi.SandboxIdentity) {
 	p.mu.Lock()
-	if current, exists := p.attachments[id]; exists && runtimecontract.SameRuntimeIdentity(current.identity, attempt.Identity) {
-		delete(p.attachments, id)
+	if current, exists := p.attachments[sandboxID]; exists && runtimecontract.SameRuntimeIdentity(current.identity, identity) {
+		delete(p.attachments, sandboxID)
 	}
 	p.mu.Unlock()
-	return nil
 }
 
 func (p *ociArtifactProvider) releaseUnchecked(ctx context.Context, sandboxID string) error {
@@ -664,12 +816,16 @@ func (p *ociArtifactProvider) recordPublishing(ctx context.Context, artifact dir
 		return directvm.BootArtifact{}, err
 	}
 
+	var prevRelease func()
 	p.publishingMu.Lock()
-	if prev, exists := p.pendingPublishes[artifact.SnapshotID]; exists && prev.releaseBudget != nil {
-		prev.releaseBudget()
+	if prev, exists := p.pendingPublishes[artifact.SnapshotID]; exists {
+		prevRelease = prev.releaseBudget
 	}
 	p.pendingPublishes[artifact.SnapshotID] = pending
 	p.publishingMu.Unlock()
+	if prevRelease != nil {
+		prevRelease()
+	}
 
 	artifact.Mode = pending.producedMode
 	artifact.ResourceLimits = pending.resourceLimits
@@ -713,9 +869,28 @@ func (p *ociArtifactProvider) publishCheckpoint(
 	}
 	if modified {
 		p.discardPending(artifact.SnapshotID)
+		// Stamping platform.checkpoint mutates manifest.json; drop any packed
+		// snapfiles/pins built from the ownerless manifest so preparePublish repacks.
+		if err := invalidateStagedOCIPack(artifact.StagingDir, artifact.SnapshotID); err != nil {
+			return directvm.ArtifactRef{}, err
+		}
 	}
 	artifact.Kind = fastletapi.SnapshotKindCheckpoint
 	return p.finishPublish(ctx, fastletapi.SnapshotKindCheckpoint, &owner, artifact)
+}
+
+func invalidateStagedOCIPack(stagingDir, snapshotID string) error {
+	paths := []string{
+		filepath.Join(stagingDir, "artifacts", "snapshot_"+snapshotID),
+		filepath.Join(stagingDir, ".cache-pins"),
+		filepath.Join(stagingDir, publishTaskFileName),
+	}
+	for _, target := range paths {
+		if err := os.RemoveAll(target); err != nil {
+			return fmt.Errorf("invalidate stale OCI pack artifact %q: %w", target, err)
+		}
+	}
+	return nil
 }
 
 func (p *ociArtifactProvider) preparePublish(

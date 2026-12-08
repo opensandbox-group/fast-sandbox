@@ -648,10 +648,21 @@ func vmmSelectionFromPrepared(prepared *directvm.PreparedBoot) *firecrackervmm.S
 	}
 }
 
+func admittedResourceLimits(limits fastletapi.SandboxRuntimeLimits) *fastletapi.SandboxResourceVector {
+	if limits.CPU == "" && limits.Memory == "" {
+		return nil
+	}
+	return &fastletapi.SandboxResourceVector{
+		CPU:    limits.CPU,
+		Memory: limits.Memory,
+	}
+}
+
 func buildBootParameters(
 	kind directvm.BootKind,
 	manifest artifacts.VMManifest,
 	hasManifest bool,
+	admittedLimits fastletapi.SandboxRuntimeLimits,
 	rootfsDrivePath string,
 	kernelPath, kernelSHA256 string,
 	selectedVMM *firecrackervmm.Selection,
@@ -671,7 +682,7 @@ func buildBootParameters(
 		KernelCmdline:   manifest.Kernel.Cmdline,
 		KernelVersion:   manifest.Kernel.Version,
 		GuestNetwork:    convertGuestNetwork(manifest.GuestNetwork),
-		ResourceLimits:  snapshotResourceLimits(manifest),
+		ResourceLimits:  admittedResourceLimits(admittedLimits),
 		EngineMetadata:  make(map[string]string),
 	}
 	if hasManifest && manifest.Machine.RootfsDrivePath != "" && rootfsDrivePath == "" {

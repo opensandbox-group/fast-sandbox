@@ -182,6 +182,7 @@ func (p *nativeArtifactProvider) prepare(
 		assets.bootKind,
 		manifest,
 		loaded.present,
+		config.Limits,
 		rootfsImageName,
 		assets.kernelPath,
 		assets.kernelSHA256,
@@ -192,19 +193,20 @@ func (p *nativeArtifactProvider) prepare(
 		false,
 	)
 
+	sourceLimits := snapshotResourceLimits(manifest)
 	resolvedSource := directvm.ArtifactRef{
 		Ref:            ref,
 		Digest:         manifestDigest,
 		Provider:       ArtifactProviderNative,
 		Mode:           assets.mode,
-		ResourceLimits: boot.ResourceLimits,
+		ResourceLimits: sourceLimits,
 	}
 	rootfsSource := directvm.ArtifactRef{
 		Ref:            rootfsSourcePath,
 		Digest:         manifestDigest,
 		Provider:       ArtifactProviderNative,
 		Mode:           assets.mode,
-		ResourceLimits: boot.ResourceLimits,
+		ResourceLimits: sourceLimits,
 	}
 
 	return directvm.PreparedBoot{
