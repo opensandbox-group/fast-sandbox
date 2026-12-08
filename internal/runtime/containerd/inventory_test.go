@@ -2,153 +2,21 @@ package containerd
 
 import (
 	"context"
-	"sort"
-	"sync"
 	"testing"
 	"time"
 
-	taskapi "github.com/containerd/containerd/api/services/tasks/v1"
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 const inventoryTestPodUID = "pod-1"
 
-// inventoryTestUnavailable models a transient containerd daemon failure the
-// way the live daemon reports it: a gRPC Unavailable status that the SDK maps
-// onto errdefs.ErrUnavailable.
-var inventoryTestUnavailable = status.Error(codes.Unavailable, "containerd unavailable")
-
-// fakeContainerStore is an in-memory containers.Store with per-call error
-// injection so tests can model deletion races and transient daemon failures
-// without a live containerd.
-type fakeContainerStore struct {
-	containers.Store
-	mu    sync.Mutex
-	items map[string]containers.Container
-	// getFailures maps container ID to the 0-based Get call indices that must
-	// fail. Call indices are per ID: index 0 is the LoadContainer/List path,
-	// index 1 the follow-up Info read.
-	getFailures map[string]map[int]error
-	gets        map[string]int
-}
-
-func newFakeContainerStore(items ...containers.Container) *fakeContainerStore {
-	store := &fakeContainerStore{
-		items:       make(map[string]containers.Container, len(items)),
-		getFailures: make(map[string]map[int]error),
-		gets:        make(map[string]int),
-	}
-	for _, item := range items {
-		store.items[item.ID] = item
-	}
-	return store
-}
-
-func (s *fakeContainerStore) failGet(id string, call int, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	failures := s.getFailures[id]
-	if failures == nil {
-		failures = make(map[int]error)
-		s.getFailures[id] = failures
-	}
-	failures[call] = err
-}
-
-func (s *fakeContainerStore) remove(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.items, id)
-}
-
-func (s *fakeContainerStore) Get(_ context.Context, id string) (containers.Container, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	call := s.gets[id]
-	s.gets[id] = call + 1
-	if failure, ok := s.getFailures[id][call]; ok {
-		return containers.Container{}, failure
-	}
-	item, ok := s.items[id]
-	if !ok {
-		return containers.Container{}, errdefs.ErrNotFound
-	}
-	return item, nil
-}
-
-func (s *fakeContainerStore) List(_ context.Context, _ ...string) ([]containers.Container, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ids := make([]string, 0, len(s.items))
-	for id := range s.items {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	listed := make([]containers.Container, 0, len(ids))
-	for _, id := range ids {
-		listed = append(listed, s.items[id])
-	}
-	return listed, nil
-}
-
-// fakeTaskClient is an in-memory taskapi.TasksClient. Get serves both the
-// container.Task load and the follow-up task.Status read, so injected failures
-// distinguish the two observation steps by call index.
-type fakeTaskClient struct {
-	taskapi.TasksClient
-	mu          sync.Mutex
-	tasks       map[string]*tasktypes.Process
-	getFailures map[string]map[int]error
-	gets        map[string]int
-}
-
-func newFakeTaskClient(tasks ...*tasktypes.Process) *fakeTaskClient {
-	client := &fakeTaskClient{
-		tasks:       make(map[string]*tasktypes.Process, len(tasks)),
-		getFailures: make(map[string]map[int]error),
-		gets:        make(map[string]int),
-	}
-	for _, task := range tasks {
-		client.tasks[task.ID] = task
-	}
-	return client
-}
-
-func (c *fakeTaskClient) failGet(id string, call int, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	failures := c.getFailures[id]
-	if failures == nil {
-		failures = make(map[int]error)
-		c.getFailures[id] = failures
-	}
-	failures[call] = err
-}
-
-func (c *fakeTaskClient) Get(_ context.Context, req *taskapi.GetRequest, _ ...grpc.CallOption) (*taskapi.GetResponse, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	call := c.gets[req.ContainerID]
-	c.gets[req.ContainerID] = call + 1
-	if failure, ok := c.getFailures[req.ContainerID][call]; ok {
-		return nil, failure
-	}
-	process, ok := c.tasks[req.ContainerID]
-	if !ok {
-		return nil, status.Error(codes.NotFound, "task not found")
-	}
-	return &taskapi.GetResponse{Process: process}, nil
-}
-
+// newInventoryDriver wires an in-memory containerd client into a bare driver.
 func newInventoryDriver(t *testing.T, store *fakeContainerStore, tasks *fakeTaskClient) *Driver {
 	t.Helper()
 	client, err := containerd.New("", containerd.WithServices(
@@ -189,6 +57,12 @@ func managedContainerFixture(id, podUID string, network fastletapi.NetworkAlloca
 
 func runningTaskFixture(id string, pid uint32) *tasktypes.Process {
 	return &tasktypes.Process{ID: id, Pid: pid, Status: tasktypes.Status_RUNNING}
+}
+
+// stoppedTaskFixture returns a STOPPED task so lifecycle tests can exercise
+// task deletion without signaling.
+func stoppedTaskFixture(id string) *tasktypes.Process {
+	return &tasktypes.Process{ID: id, Status: tasktypes.Status_STOPPED}
 }
 
 func TestInspectSandboxClassifiesObservationErrors(t *testing.T) {

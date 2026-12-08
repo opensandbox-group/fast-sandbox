@@ -51,6 +51,11 @@ type Driver struct {
 	registryProvider   registryconfig.Provider
 	residualProcess    runtimecatalog.ResidualProcessKind
 	nodeCleanup        nodecleanup.RuntimeProcessCleaner
+	// ownerAnchorRoot overrides defaultOwnerAnchorRoot when set.
+	ownerAnchorRoot string
+	// lifecycleLocks serializes Ensure/Delete/recovery per Sandbox UID; the
+	// zero value is ready to use.
+	lifecycleLocks sandboxUIDLocks
 }
 
 const (
@@ -172,7 +177,6 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	labels := r.prepareLabels(config, allocation)
 
 	createStart := time.Now()
-	logger.Info("creating containerd container object")
 
 	containerContext, finishContainer := startContainerdCreateStage(ctx, string(r.runtimeName), "container")
 	container, err := r.client.NewContainer(
@@ -208,8 +212,6 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 	finishLog(nil)
 	logDuration := time.Since(logStarted)
-
-	logger.Info("creating containerd task")
 
 	var cioOpts []cio.Opt
 	if r.config.NeedsTTY {
@@ -249,7 +251,6 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 	taskCreateDuration := time.Since(taskCreateStarted)
 
-	logger.Info("starting containerd task", "pid", task.Pid())
 	taskStartStarted := time.Now()
 	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
 	err = task.Start(taskStartContext)
@@ -269,14 +270,17 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 
 	totalDuration := time.Since(totalStart)
 
-	logger.Info("runtime CreateSandbox timing",
-		"total_ms", totalDuration.Milliseconds(),
-		"pull_ms", pullDuration.Milliseconds(),
-		"create_ms", createDuration.Milliseconds(),
-		"log_ms", logDuration.Milliseconds(),
-		"task_create_ms", taskCreateDuration.Milliseconds(),
-		"task_start_ms", taskStartDuration.Milliseconds(),
-		"start_ms", (taskCreateDuration + taskStartDuration).Milliseconds())
+	// One structured summary replaces per-stage narration; failed stages are
+	// reported by their own error logs.
+	logger.Info("sandbox created",
+		"pid", task.Pid(),
+		"totalMs", totalDuration.Milliseconds(),
+		"pullMs", pullDuration.Milliseconds(),
+		"createMs", createDuration.Milliseconds(),
+		"logMs", logDuration.Milliseconds(),
+		"taskCreateMs", taskCreateDuration.Milliseconds(),
+		"taskStartMs", taskStartDuration.Milliseconds(),
+	)
 
 	metadata := &SandboxMetadata{
 		Config:                 *config,
@@ -299,13 +303,22 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 // EnsureSandbox is idempotent for a Sandbox runtime identity. It returns the
 // existing managed runtime when a retry observes an already-created Sandbox.
 // A failed observation of the existing runtime propagates: only a confirmed
-// ErrSandboxNotFound falls through to acquisition and creation.
+// ErrSandboxNotFound falls through to acquisition and creation. Replacement
+// and creation serialize against DeleteSandbox through the per-UID lifecycle
+// lock, and the new attempt's owner anchor is committed before any external
+// side effect so a crash at any point stays trackable and recoverable.
 func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
 	if input == nil {
 		return nil, fmt.Errorf("%w: Sandbox input is required", runtimecontract.ErrInvalidConfig)
 	}
 	config := &input.Sandbox
 	identity := config.Identity
+	releaseLifecycle, err := r.lifecycleLocks.acquire(ctx, identity.SandboxUID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLifecycle()
+
 	inspectContext, finishInspect := startContainerdCreateStage(ctx, string(r.runtimeName), "inspect_existing")
 	existing, err := r.InspectSandbox(inspectContext, identity.SandboxUID)
 	inspectErr := err
@@ -318,16 +331,21 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			if err := validateExistingRuntimeProfile(existing, config); err != nil {
 				return nil, err
 			}
+			if err := r.ensureOwnerAnchor(existing); err != nil {
+				return nil, err
+			}
 			existing.UserProcessStartSource = fastletapi.UserProcessStartExistingRuntime
 			return existing, nil
 		}
-		klog.InfoS("replacing stale runtime owned by a previous Sandbox instance",
-			"sandbox", identity.SandboxUID,
+		klog.FromContext(ctx).Info("replacing stale Sandbox runtime owned by a previous instance",
+			"sandboxUID", identity.SandboxUID,
 			"existingFastletPodUID", existing.Config.Identity.FastletPodUID,
 			"requestedFastletPodUID", identity.FastletPodUID,
 			"existingInstanceGeneration", existing.Config.Identity.InstanceGeneration,
-			"requestedInstanceGeneration", identity.InstanceGeneration)
-		if err := r.DeleteSandbox(ctx, identity.SandboxUID); err != nil {
+			"existingAssignmentAttempt", existing.Config.Identity.AssignmentAttempt,
+			"requestedInstanceGeneration", identity.InstanceGeneration,
+			"requestedAssignmentAttempt", identity.AssignmentAttempt)
+		if err := r.deleteSandboxLocked(ctx, identity.SandboxUID); err != nil {
 			return nil, fmt.Errorf("replace stale Sandbox runtime: %w", err)
 		}
 		err = ErrSandboxNotFound
@@ -335,7 +353,26 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	if !errors.Is(err, ErrSandboxNotFound) {
 		return nil, err
 	}
-	allocation := fastletapi.RuntimeAllocation{}
+	return r.createAnchoredSandbox(ctx, input)
+}
+
+// createAnchoredSandbox acquires the network slot and creates the container
+// only after the owner anchor is durably committed. The caller holds the
+// Sandbox UID lifecycle lock. Every failure after the anchor was written
+// converges through the shared teardown so no acquired resource outlives an
+// untracked owner.
+func (r *Driver) createAnchoredSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
+	config := &input.Sandbox
+	identity := config.Identity
+	store := r.anchorStore()
+	// The Creating anchor precedes slot acquisition: acquiring a slot is the
+	// first external side effect, and a crash after it must still record the
+	// owner of the bound slot.
+	if err := store.save(&ownerAnchor{Version: ownerAnchorVersion, Phase: ownerAnchorPhaseCreating, Identity: identity}); err != nil {
+		return nil, fmt.Errorf("persist owner anchor before resource acquisition: %w", err)
+	}
+
+	var allocation fastletapi.RuntimeAllocation
 	var owner fastletnetwork.Owner
 	if r.networkManager != nil {
 		owner = r.networkOwner(config)
@@ -343,19 +380,64 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		slot, acquireErr := r.networkManager.Acquire(networkContext, owner)
 		finishNetwork(acquireErr)
 		if acquireErr != nil {
-			return nil, fmt.Errorf("%w: %w", ErrNetworkUnavailable, acquireErr)
+			return nil, errors.Join(
+				fmt.Errorf("%w: %w", ErrNetworkUnavailable, acquireErr),
+				r.removeOwnerAnchorBestEffort(identity.SandboxUID),
+			)
 		}
-		allocation.Network = fastletapi.NetworkAllocation{
-			SlotID: slot.ID, NamespacePath: slot.HostNetNSPath, IP: slot.IP,
-			Gateway: slot.Gateway, DNSPath: slot.DNSPath, PrivateCIDR: slot.PrivateCIDR, HostVeth: slot.HostVeth,
-		}
+		allocation = allocationFromSlot(slot)
 	}
+	if err := store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: identity, Allocation: allocation,
+	}); err != nil {
+		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{sandboxID: identity.SandboxUID, owner: owner})
+		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), teardownErr)
+	}
+
 	metadata, createErr := r.CreateSandbox(ctx, input, allocation)
-	if createErr != nil && r.networkManager != nil {
-		releaseErr := r.networkManager.Release(ctx, owner)
-		return nil, errors.Join(createErr, releaseErr)
+	if createErr != nil {
+		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{
+			sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
+		})
+		return nil, errors.Join(createErr, teardownErr)
 	}
-	return metadata, createErr
+	return metadata, nil
+}
+
+// ensureOwnerAnchor aligns the durable owner anchor with an already-created
+// Sandbox. Runtimes created before anchors existed get one backfilled so the
+// next teardown stays trackable after a crash. A pending Deleting anchor for
+// the live attempt is never revived: the teardown it records must converge
+// through the delete path first.
+func (r *Driver) ensureOwnerAnchor(existing *SandboxMetadata) error {
+	identity := existing.Config.Identity
+	store := r.anchorStore()
+	anchor, err := store.load(identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if anchor != nil && anchor.Phase == ownerAnchorPhaseDeleting && sameAnchorAttempt(anchor.Identity, identity) {
+		return fmt.Errorf("sandbox %q has a pending teardown owner anchor; the recorded delete must converge first", identity.SandboxUID)
+	}
+	if anchor != nil && anchor.Phase == ownerAnchorPhaseActive &&
+		sameAnchorAttempt(anchor.Identity, identity) && anchor.Allocation == existing.Allocation {
+		return nil
+	}
+	if err := store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: identity, Allocation: existing.Allocation,
+	}); err != nil {
+		return fmt.Errorf("persist owner anchor for sandbox %q: %w", identity.SandboxUID, err)
+	}
+	return nil
+}
+
+func (r *Driver) removeOwnerAnchorBestEffort(sandboxUID string) error {
+	if err := r.anchorStore().remove(sandboxUID); err != nil {
+		return fmt.Errorf("remove owner anchor for sandbox %q: %w", sandboxUID, err)
+	}
+	return nil
 }
 
 func userProcessStartAfterTaskStart(instance *infra.PreparedInstance, observedAt time.Time) (time.Time, fastletapi.UserProcessStartSource) {
@@ -633,51 +715,55 @@ func (r *Driver) SetNodeCleanupClient(client nodecleanup.RuntimeProcessCleaner) 
 	r.nodeCleanup = client
 }
 
-func (r *Driver) DeleteSandbox(ctx context.Context, sandboxID string) error {
-	var owner fastletnetwork.Owner
-	if r.networkManager != nil {
-		if slot, exists := r.networkManager.Lookup(sandboxID); exists {
-			owner = slot.Owner
-		}
-	}
-	if err := r.deleteContainerdSandbox(ctx, sandboxID); err != nil {
-		return err
-	}
-	var infraErr error
-	if r.infraMgr != nil {
-		if err := r.infraMgr.RemoveSandboxInstances(sandboxID); err != nil {
-			infraErr = fmt.Errorf("remove Infra instance state: %w", err)
-		}
-	}
-	var networkErr error
-	if r.networkManager != nil && owner.SandboxUID != "" {
-		if err := r.networkManager.Release(ctx, owner); err != nil {
-			networkErr = fmt.Errorf("release network slot: %w", err)
-		}
-	}
-	return errors.Join(infraErr, networkErr)
+// SetOwnerAnchorRoot overrides the durable owner anchor directory. It must be
+// a host-backed directory writable by the Fastlet Pod; tests inject temporary
+// directories.
+func (r *Driver) SetOwnerAnchorRoot(root string) {
+	r.ownerAnchorRoot = root
 }
 
-func (r *Driver) deleteContainerdSandbox(ctx context.Context, sandboxID string) error {
+func (r *Driver) anchorStore() *ownerAnchorStore {
+	root := r.ownerAnchorRoot
+	if root == "" {
+		root = defaultOwnerAnchorRoot
+	}
+	return &ownerAnchorStore{root: root, fastletPodUID: r.fastletPodUID}
+}
+
+// ownerFromIdentity rebuilds the fenced slot owner of a recorded attempt. It
+// reuses networkOwner so anchor-derived and acquire-derived owners normalize
+// legacy zero counters identically.
+func (r *Driver) ownerFromIdentity(identity fastletapi.SandboxIdentity) fastletnetwork.Owner {
+	return r.networkOwner(&fastletapi.RuntimeSandboxConfig{Identity: identity})
+}
+
+func (r *Driver) lookupNetworkSlot(sandboxUID string) (*fastletnetwork.Slot, bool) {
+	if r.networkManager == nil {
+		return nil, false
+	}
+	return r.networkManager.Lookup(sandboxUID)
+}
+
+// loadSandboxMetadata observes the container labels of a Sandbox without
+// touching its task. Only a confirmed NotFound reports absence; any other
+// failure is an error so ownership decisions are never made on partial state.
+func (r *Driver) loadSandboxMetadata(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
 	ctx = r.withNamespace(ctx)
-	if err := ensureContainerdSandboxAbsent(
-		ctx,
-		containerdDeleteClient{client: r.client, snapshotter: r.snapshotter()},
-		sandboxID,
-		snapShotName(sandboxID),
-		waitStopTimeout,
-	); err != nil {
-		return err
-	}
-	if err := r.ensureResidualProcessAbsent(ctx, sandboxID); err != nil {
-		return err
-	}
-	if r.podCgroup != nil {
-		if err := r.podCgroup.RemoveSandboxGroups(podcgroup.HostRoot, sandboxID); err != nil {
-			return fmt.Errorf("remove Sandbox cgroup: %w", err)
+	container, err := r.client.LoadContainer(ctx, sandboxID)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil, nil //nolint:nilnil // a confirmed NotFound reports absence, not an observation failure
 		}
+		return nil, fmt.Errorf("load sandbox container %q: %w", sandboxID, err)
 	}
-	return nil
+	info, err := container.Info(ctx)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil, nil //nolint:nilnil // the container was deleted between load and metadata read
+		}
+		return nil, fmt.Errorf("read sandbox container %q metadata: %w", sandboxID, err)
+	}
+	return sandboxMetadataFromInfo(sandboxID, info), nil
 }
 
 func (r *Driver) ensureResidualProcessAbsent(ctx context.Context, sandboxID string) error {
@@ -779,15 +865,52 @@ func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *Sandb
 	return metadata
 }
 
+// RecoverRuntimeResources reconciles the network slot pool against the
+// complete runtime inventory and the persisted owner anchors. Anchor evidence
+// is read fail-closed: one unreadable or corrupt record aborts recovery
+// before destructive slot reconciliation. Anchors recording an unfinished
+// teardown converge through the shared teardown chain before Reconcile, so
+// their bound slots are released by owner instead of being destroyed as
+// orphans; live attempts are only re-anchored, never cleaned up, during
+// recovery.
 func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, _ runtimecontract.ResourceRecoveryOwnerRetirer) error {
 	if r.networkManager == nil {
 		return nil
 	}
-	owners := make([]fastletnetwork.Owner, 0, len(managed))
+	store := r.anchorStore()
+	anchors, err := store.list()
+	if err != nil {
+		return fmt.Errorf("inventory Sandbox owner anchors: %w", err)
+	}
+	liveByUID := make(map[string]*SandboxMetadata, len(managed))
 	for _, metadata := range managed {
 		if metadata == nil {
 			continue
 		}
+		liveByUID[metadata.Config.Identity.SandboxUID] = metadata
+	}
+	anchoredByUID := make(map[string]struct{}, len(anchors))
+
+	convergedTeardowns := 0
+	for _, anchor := range anchors {
+		sandboxUID := anchor.Identity.SandboxUID
+		anchoredByUID[sandboxUID] = struct{}{}
+		releaseLifecycle, err := r.lifecycleLocks.acquire(ctx, sandboxUID)
+		if err != nil {
+			return err
+		}
+		converged, err := r.recoverAnchoredSandbox(ctx, anchor, liveByUID[sandboxUID])
+		releaseLifecycle()
+		if err != nil {
+			return fmt.Errorf("recover owner anchor for sandbox %q: %w", sandboxUID, err)
+		}
+		if converged {
+			convergedTeardowns++
+		}
+	}
+
+	owners := make([]fastletnetwork.Owner, 0, len(liveByUID))
+	for _, metadata := range liveByUID {
 		identity := metadata.Config.Identity
 		network := metadata.Allocation.Network
 		slot, exists := r.networkManager.Lookup(identity.SandboxUID)
@@ -797,7 +920,111 @@ func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 		}
 		owners = append(owners, r.networkOwner(&metadata.Config))
 	}
-	return r.networkManager.Reconcile(ctx, owners)
+
+	// Runtimes created before owner anchors existed keep working: backfill
+	// their anchors so a crash mid-teardown stays trackable after upgrade.
+	for sandboxUID, metadata := range liveByUID {
+		if _, anchored := anchoredByUID[sandboxUID]; anchored {
+			continue
+		}
+		releaseLifecycle, err := r.lifecycleLocks.acquire(ctx, sandboxUID)
+		if err != nil {
+			return err
+		}
+		err = store.save(&ownerAnchor{
+			Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+			Identity: metadata.Config.Identity, Allocation: metadata.Allocation,
+		})
+		releaseLifecycle()
+		if err != nil {
+			return fmt.Errorf("backfill owner anchor for sandbox %q: %w", sandboxUID, err)
+		}
+	}
+
+	if err := r.networkManager.Reconcile(ctx, owners); err != nil {
+		return err
+	}
+	if len(anchors) > 0 || convergedTeardowns > 0 {
+		klog.FromContext(ctx).Info("reconciled runtime resources with owner anchors",
+			"ownerAnchors", len(anchors), "convergedTeardowns", convergedTeardowns,
+			"liveSandboxes", len(owners))
+	}
+	return nil
+}
+
+// recoverAnchoredSandbox converges one persisted owner anchor against the
+// live containerd inventory. It reports whether the anchor's teardown
+// completed during recovery. The caller holds the Sandbox UID lifecycle lock.
+func (r *Driver) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor, live *SandboxMetadata) (bool, error) {
+	sandboxUID := anchor.Identity.SandboxUID
+	switch {
+	case live == nil:
+		// The containerd container is confirmed gone: finish the recorded
+		// teardown by owner so the bound slot and per-UID resources are
+		// released by their owner instead of orphan reconciliation.
+		scope := &sandboxTeardown{sandboxID: sandboxUID, anchor: anchor, owner: r.ownerFromIdentity(anchor.Identity)}
+		if err := r.teardownSandboxLocked(ctx, scope); err != nil {
+			return false, err
+		}
+		return true, nil
+	case !sameAnchorAttempt(anchor.Identity, live.Config.Identity):
+		if !anchorIdentityOlder(anchor.Identity, live.Config.Identity) {
+			return false, fmt.Errorf("%w: owner anchor records sandbox %q attempt %d/%d but the live runtime is attempt %d/%d",
+				fastletnetwork.ErrStateInconsistent, sandboxUID,
+				anchor.Identity.InstanceGeneration, anchor.Identity.AssignmentAttempt,
+				live.Config.Identity.InstanceGeneration, live.Config.Identity.AssignmentAttempt)
+		}
+		// A replacement created a newer attempt while the stale anchor
+		// survived. The live attempt must not be touched: release only the
+		// stale attempt's slot (owner equality makes this safe), then
+		// re-anchor the live attempt.
+		if err := r.releaseStaleAnchorSlot(ctx, anchor); err != nil {
+			return false, err
+		}
+		if err := r.anchorStore().save(&ownerAnchor{
+			Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+			Identity: live.Config.Identity, Allocation: live.Allocation,
+		}); err != nil {
+			return false, fmt.Errorf("re-anchor live sandbox %q after stale anchor: %w", sandboxUID, err)
+		}
+		klog.FromContext(ctx).Info("re-anchored live Sandbox over a stale owner anchor",
+			"sandboxUID", sandboxUID,
+			"staleInstanceGeneration", anchor.Identity.InstanceGeneration,
+			"staleAssignmentAttempt", anchor.Identity.AssignmentAttempt,
+			"liveInstanceGeneration", live.Config.Identity.InstanceGeneration,
+			"liveAssignmentAttempt", live.Config.Identity.AssignmentAttempt)
+		return false, nil
+	case anchor.Phase == ownerAnchorPhaseDeleting:
+		// A teardown was durably requested but its container survived the
+		// crash. Exit is not confirmed, so recovery holds the anchor and the
+		// ordinary delete path converges it behind its own fences.
+		return false, nil
+	case anchor.Phase == ownerAnchorPhaseCreating:
+		// A Creating anchor can only predate a container that never committed;
+		// align it to the observed attempt.
+		anchor.Phase = ownerAnchorPhaseActive
+		anchor.Allocation = live.Allocation
+		if err := r.anchorStore().save(anchor); err != nil {
+			return false, fmt.Errorf("activate owner anchor for sandbox %q: %w", sandboxUID, err)
+		}
+		return false, nil
+	default:
+		return false, nil
+	}
+}
+
+// releaseStaleAnchorSlot releases the slot still bound by a stale attempt. An
+// owner conflict means the slot is already owned by the live attempt; any
+// other failure must keep recovery pending instead of hiding the slot.
+func (r *Driver) releaseStaleAnchorSlot(ctx context.Context, anchor *ownerAnchor) error {
+	err := r.networkManager.Release(ctx, r.ownerFromIdentity(anchor.Identity))
+	if errors.Is(err, fastletnetwork.ErrOwnerConflict) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("release stale network slot of sandbox %q: %w", anchor.Identity.SandboxUID, err)
+	}
+	return nil
 }
 
 func (r *Driver) RuntimeResourceAvailable() bool {
