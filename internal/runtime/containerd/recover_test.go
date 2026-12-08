@@ -24,6 +24,9 @@ func newRecoveryDriver(t *testing.T, manager *fastletnetwork.Manager) *Driver {
 
 func TestRecoverRuntimeResourcesWithoutManagerIsNoOp(t *testing.T) {
 	driver := newTestContainerdRuntime()
+	// Anchor convergence and backfill run without a network manager; keep the
+	// run hermetic instead of touching the default host anchor root.
+	driver.SetOwnerAnchorRoot(t.TempDir())
 	metadata := recoverMetadataFor(&fastletnetwork.Slot{Owner: fastletnetwork.Owner{SandboxUID: recoverTestSandboxUID}})
 	require.NoError(t, driver.RecoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
 }

@@ -65,6 +65,9 @@ const (
 	// gVisor in particular can take 60-90 seconds in nested virtualization environments.
 	defaultOperationTimeout = 120 * time.Second
 	waitStopTimeout         = 10 * time.Second
+	// defaultContainerdSocket is the daemon socket used when the caller does
+	// not pin one explicitly.
+	defaultContainerdSocket = "/run/containerd/containerd.sock"
 )
 
 func New(profile runtimecatalog.RuntimeProfile) (*Driver, error) {
@@ -93,35 +96,17 @@ func newWithConfig(rt apiv1alpha2.RuntimeName, profileHash string, cfg RuntimeCo
 func (r *Driver) Initialize(ctx context.Context, socketPath string) error {
 	r.socketPath = socketPath
 	if r.socketPath == "" {
-		r.socketPath = "/run/containerd/containerd.sock"
+		r.socketPath = defaultContainerdSocket
 	}
 	r.fastletPodName = os.Getenv("POD_NAME")
 	r.fastletPodUID = os.Getenv("POD_UID")
-	if r.fastletPodUID != "" {
-		layout, err := podcgroup.Discover(podcgroup.HostRoot, r.fastletPodUID)
-		if err != nil {
-			return fmt.Errorf("discover Fastlet Pod cgroup: %w", err)
-		}
-		r.podCgroup = &layout
-		if r.runtimeName == apiv1alpha2.RuntimeContainer {
-			if err := layout.EnsureShimGroup(podcgroup.HostRoot); err != nil {
-				return fmt.Errorf("prepare Fastlet shim cgroup: %w", err)
-			}
-		}
-		klog.InfoS("discovered Fastlet Pod cgroup", "version", layout.Version, "path", layout.PodPath, "systemd", layout.Systemd)
-	} else {
-		klog.InfoS("POD_UID is not set; Sandbox cgroup aggregation is disabled outside Kubernetes")
+	if err := r.preparePodCgroup(); err != nil {
+		return err
 	}
 
 	klog.InfoS("initializing runtime", "handler", r.config.Handler, "containerdNamespace", r.containerdNamespace())
 
-	client, err := containerd.New(
-		r.socketPath,
-		containerd.WithDefaultNamespace(r.containerdNamespace()),
-		containerd.WithExtraDialOpts([]grpc.DialOption{
-			grpc.WithChainUnaryInterceptor(containerdCreateRPCInterceptor),
-		}),
-	)
+	client, err := openContainerdClient(r.socketPath, r.containerdNamespace())
 	if err != nil {
 		return fmt.Errorf("failed to create containerd client: %w", err)
 	}
@@ -129,6 +114,44 @@ func (r *Driver) Initialize(ctx context.Context, socketPath string) error {
 	r.client = client
 
 	return nil
+}
+
+// preparePodCgroup discovers the Fastlet Pod cgroup layout unless one was
+// injected before, and prepares the runc shim group below the Pod. Sandbox
+// cgroup aggregation is disabled outside Kubernetes: without a Pod UID there
+// is nothing to discover.
+func (r *Driver) preparePodCgroup() error {
+	if r.podCgroup != nil {
+		return nil
+	}
+	if r.fastletPodUID == "" {
+		klog.InfoS("POD_UID is not set; Sandbox cgroup aggregation is disabled outside Kubernetes")
+		return nil
+	}
+	layout, err := podcgroup.Discover(podcgroup.HostRoot, r.fastletPodUID)
+	if err != nil {
+		return fmt.Errorf("discover Fastlet Pod cgroup: %w", err)
+	}
+	r.podCgroup = &layout
+	if r.runtimeName == apiv1alpha2.RuntimeContainer {
+		if err := layout.EnsureShimGroup(podcgroup.HostRoot); err != nil {
+			return fmt.Errorf("prepare Fastlet shim cgroup: %w", err)
+		}
+	}
+	klog.InfoS("discovered Fastlet Pod cgroup", "version", layout.Version, "path", layout.PodPath, "systemd", layout.Systemd)
+	return nil
+}
+
+// openContainerdClient dials the daemon socket with the driver's daemon
+// namespace and the create-path RPC instrumentation.
+func openContainerdClient(socketPath, containerdNamespace string) (*containerd.Client, error) {
+	return containerd.New(
+		socketPath,
+		containerd.WithDefaultNamespace(containerdNamespace),
+		containerd.WithExtraDialOpts([]grpc.DialOption{
+			grpc.WithChainUnaryInterceptor(containerdCreateRPCInterceptor),
+		}),
+	)
 }
 
 func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput, allocation fastletapi.RuntimeAllocation) (_ *SandboxMetadata, resultErr error) {
@@ -810,42 +833,56 @@ func (r *Driver) ensureResidualProcessAbsent(ctx context.Context, sandboxID stri
 	return nil
 }
 
-func (r *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
+// inspectSandboxByID observes one Sandbox by its containerd container ID. It
+// returns the durable metadata plus the task-absence fact the Backend
+// projection needs: for runtimes with a residual process kind, a missing task
+// does not confirm the runtime exit.
+func (r *Driver) inspectSandboxByID(ctx context.Context, sandboxID string) (*SandboxMetadata, bool, error) {
 	if r.client == nil {
-		return nil, ErrRuntimeNotInitialized
+		return nil, false, ErrRuntimeNotInitialized
 	}
 	ctx = r.withNamespace(ctx)
 	container, err := r.client.LoadContainer(ctx, sandboxID)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
+			return nil, false, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
 		}
 		// A transient observation failure does not prove absence: callers must
 		// not rebuild a sandbox on top of a container that cannot be read.
-		return nil, fmt.Errorf("load sandbox container %q: %w", sandboxID, err)
+		return nil, false, fmt.Errorf("load sandbox container %q: %w", sandboxID, err)
 	}
 	info, err := container.Info(ctx)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
+			return nil, false, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
 		}
-		return nil, fmt.Errorf("read sandbox container %q metadata: %w", sandboxID, err)
+		return nil, false, fmt.Errorf("read sandbox container %q metadata: %w", sandboxID, err)
 	}
 	return inspectSandboxContainer(ctx, container, info)
 }
 
+func (r *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
+	// The legacy face keeps the raw task status in Phase and drops the
+	// task-absence fact: Fastlet's status projection keys its exited detection
+	// off that raw value.
+	metadata, _, err := r.inspectSandboxByID(ctx, sandboxID)
+	return metadata, err
+}
+
 // inspectSandboxContainer maps container metadata into durable sandbox
-// metadata and observes the task. Only a confirmed NotFound reports the task
-// as stopped; a failed observation is an error so callers never mistake an
-// unreadable live sandbox for an exited one.
-func inspectSandboxContainer(ctx context.Context, container containerd.Container, info containers.Container) (*SandboxMetadata, error) {
+// metadata and observes the task. It reports whether the containerd task was
+// confirmed absent rather than observed stopped: only that fact lets the
+// Backend projection fence residual runtimes whose workload may outlive its
+// containerd objects. Any failed task observation is an error so callers
+// never mistake an unreadable live sandbox for an exited one.
+func inspectSandboxContainer(ctx context.Context, container containerd.Container, info containers.Container) (*SandboxMetadata, bool, error) {
 	metadata := sandboxMetadataFromInfo(container.ID(), info)
 	task, err := container.Task(ctx, nil)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
-			return metadata, nil
+			return metadata, true, nil
 		}
-		return nil, fmt.Errorf("load task for sandbox %q: %w", container.ID(), err)
+		return nil, false, fmt.Errorf("load task for sandbox %q: %w", container.ID(), err)
 	}
 	metadata.PID = int(task.Pid())
 	status, err := task.Status(ctx)
@@ -853,12 +890,12 @@ func inspectSandboxContainer(ctx context.Context, container containerd.Container
 		if errdefs.IsNotFound(err) {
 			// The task was reaped between loading and reading its status.
 			metadata.PID = 0
-			return metadata, nil
+			return metadata, true, nil
 		}
-		return nil, fmt.Errorf("observe task status for sandbox %q: %w", container.ID(), err)
+		return nil, false, fmt.Errorf("observe task status for sandbox %q: %w", container.ID(), err)
 	}
 	metadata.Phase = string(status.Status)
-	return metadata, nil
+	return metadata, false, nil
 }
 
 func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *SandboxMetadata {
@@ -905,9 +942,21 @@ func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *Sandb
 // orphans; live attempts are only re-anchored, never cleaned up, during
 // recovery.
 func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, _ runtimecontract.ResourceRecoveryOwnerRetirer) error {
-	if r.networkManager == nil {
-		return nil
-	}
+	// The legacy Driver contract predates the Action retirement boundary: the
+	// caller's callback is dropped until the factory switches to the Backend
+	// assembly, whose Recover retires owners before resource release.
+	return r.recoverRuntimeResources(ctx, managed, nil)
+}
+
+// recoverRuntimeResources implements the reconciliation documented on
+// RecoverRuntimeResources and hands retireOwner every anchor whose container
+// is confirmed gone, so Action retirement completes before the teardown
+// releases any resource. A retireOwner failure must leave the anchor and its
+// resources intact for retry. Anchor convergence and backfill are independent
+// of networking — anchors are committed before slot acquisition and can own
+// containerd, cgroup, and residual-process state without one — while the slot
+// verification and Reconcile steps require the manager.
+func (r *Driver) recoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.RetireOwner) error {
 	store := r.anchorStore()
 	anchors, err := store.list()
 	if err != nil {
@@ -930,7 +979,7 @@ func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 		if err != nil {
 			return err
 		}
-		converged, err := r.recoverAnchoredSandbox(ctx, anchor, liveByUID[sandboxUID])
+		converged, err := r.recoverAnchoredSandbox(ctx, anchor, liveByUID[sandboxUID], retireOwner)
 		releaseLifecycle()
 		if err != nil {
 			return fmt.Errorf("recover owner anchor for sandbox %q: %w", sandboxUID, err)
@@ -941,15 +990,17 @@ func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 	}
 
 	owners := make([]fastletnetwork.Owner, 0, len(liveByUID))
-	for _, metadata := range liveByUID {
-		identity := metadata.Config.Identity
-		network := metadata.Allocation.Network
-		slot, exists := r.networkManager.Lookup(identity.SandboxUID)
-		if !exists || network.SlotID == "" || network.SlotID != slot.ID ||
-			network.NamespacePath != slot.HostNetNSPath || network.IP != slot.IP {
-			return fmt.Errorf("%w: runtime sandbox %s does not match its durable network descriptor", fastletnetwork.ErrStateInconsistent, identity.SandboxUID)
+	if r.networkManager != nil {
+		for _, metadata := range liveByUID {
+			identity := metadata.Config.Identity
+			network := metadata.Allocation.Network
+			slot, exists := r.networkManager.Lookup(identity.SandboxUID)
+			if !exists || network.SlotID == "" || network.SlotID != slot.ID ||
+				network.NamespacePath != slot.HostNetNSPath || network.IP != slot.IP {
+				return fmt.Errorf("%w: runtime sandbox %s does not match its durable network descriptor", fastletnetwork.ErrStateInconsistent, identity.SandboxUID)
+			}
+			owners = append(owners, r.networkOwner(&metadata.Config))
 		}
-		owners = append(owners, r.networkOwner(&metadata.Config))
 	}
 
 	// Runtimes created before owner anchors existed keep working: backfill
@@ -972,8 +1023,10 @@ func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 		}
 	}
 
-	if err := r.networkManager.Reconcile(ctx, owners); err != nil {
-		return err
+	if r.networkManager != nil {
+		if err := r.networkManager.Reconcile(ctx, owners); err != nil {
+			return err
+		}
 	}
 	if len(anchors) > 0 || convergedTeardowns > 0 {
 		klog.FromContext(ctx).Info("reconciled runtime resources with owner anchors",
@@ -986,13 +1039,26 @@ func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 // recoverAnchoredSandbox converges one persisted owner anchor against the
 // live containerd inventory. It reports whether the anchor's teardown
 // completed during recovery. The caller holds the Sandbox UID lifecycle lock.
-func (r *Driver) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor, live *SandboxMetadata) (bool, error) {
+func (r *Driver) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor, live *SandboxMetadata, retireOwner runtimecontract.RetireOwner) (bool, error) {
 	sandboxUID := anchor.Identity.SandboxUID
 	switch {
 	case live == nil:
-		// The containerd container is confirmed gone: finish the recorded
-		// teardown by owner so the bound slot and per-UID resources are
-		// released by their owner instead of orphan reconciliation.
+		// The containerd container is confirmed gone. A residual runtime
+		// process (kata-fc VMs) can still outlive its containerd objects, so
+		// confirm its exit before retiring the Action owner: retiring while
+		// the runtime can still serve would delete Actions for a live Sandbox.
+		// Then finish the recorded teardown by owner so the bound slot and
+		// per-UID resources are released by their owner instead of orphan
+		// reconciliation. A failure here or in retireOwner keeps the anchor
+		// and its resources intact for the next recovery.
+		if err := r.ensureResidualProcessAbsent(ctx, sandboxUID); err != nil {
+			return false, err
+		}
+		if retireOwner != nil {
+			if err := retireOwner(ctx, sandboxFromAnchor(anchor)); err != nil {
+				return false, fmt.Errorf("retire Action owner before recovering resources of sandbox %q: %w", sandboxUID, err)
+			}
+		}
 		scope := &sandboxTeardown{sandboxID: sandboxUID, anchor: anchor, owner: r.ownerFromIdentity(anchor.Identity)}
 		if err := r.teardownSandboxLocked(ctx, scope); err != nil {
 			return false, err
@@ -1090,12 +1156,20 @@ func (r *Driver) networkOwner(config *fastletapi.RuntimeSandboxConfig) fastletne
 	}
 }
 
-// ListManagedSandboxes inventories the Sandboxes this Fastlet manages in its
-// containerd namespace. Upstream recovery treats a missing inventory entry as
-// an orphaned network slot, so an unreadable container must fail the whole
-// inventory instead of being skipped: only a confirmed NotFound (the container
-// was deleted between listing and inspection) may be skipped.
-func (r *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, error) {
+// sandboxObservation carries one managed container's durable metadata plus
+// the task-absence fact the Backend projection needs.
+type sandboxObservation struct {
+	metadata   *SandboxMetadata
+	taskAbsent bool
+}
+
+// observeManagedSandboxes inventories the Sandboxes this Fastlet manages in
+// its containerd namespace, with each container's task-absence fact.
+// Upstream recovery treats a missing inventory entry as an orphaned network
+// slot, so an unreadable container must fail the whole inventory instead of
+// being skipped: only a confirmed NotFound (the container was deleted between
+// listing and inspection) may be skipped.
+func (r *Driver) observeManagedSandboxes(ctx context.Context) ([]sandboxObservation, error) {
 	if r.client == nil {
 		return nil, ErrRuntimeNotInitialized
 	}
@@ -1104,7 +1178,7 @@ func (r *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, 
 	if err != nil {
 		return nil, fmt.Errorf("list containers: %w", err)
 	}
-	managed := make([]*SandboxMetadata, 0, len(listed))
+	observations := make([]sandboxObservation, 0, len(listed))
 	for _, container := range listed {
 		info, err := container.Info(ctx)
 		if err != nil {
@@ -1119,11 +1193,26 @@ func (r *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, 
 		if r.fastletPodUID != "" && info.Labels["fast-sandbox.io/fastlet-uid"] != r.fastletPodUID {
 			continue
 		}
-		metadata, err := inspectSandboxContainer(ctx, container, info)
+		metadata, taskAbsent, err := inspectSandboxContainer(ctx, container, info)
 		if err != nil {
 			return nil, err
 		}
-		managed = append(managed, metadata)
+		observations = append(observations, sandboxObservation{metadata: metadata, taskAbsent: taskAbsent})
+	}
+	return observations, nil
+}
+
+func (r *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, error) {
+	// The legacy face keeps the raw task status in Phase and drops the
+	// task-absence fact: Fastlet's status projection keys its exited detection
+	// off that raw value.
+	observations, err := r.observeManagedSandboxes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	managed := make([]*SandboxMetadata, 0, len(observations))
+	for _, observation := range observations {
+		managed = append(managed, observation.metadata)
 	}
 	return managed, nil
 }
