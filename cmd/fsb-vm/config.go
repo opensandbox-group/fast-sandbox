@@ -33,7 +33,10 @@ const (
 	defaultBuildOutputDir             = "/var/lib/fsb-vm/artifacts"
 	defaultOverlaybdSnapfilesCommitBS = 64
 	defaultOverlaybdRootfsCommitBS    = 16
-	defaultOverlaybdCommitThreads     = 4
+	// Keep 1 thread by default until pinned overlaybd's ZFileBuilderMP signals
+	// sibling workers on write/compress errors instead of deadlocking join().
+	defaultOverlaybdCommitThreads = 1
+	maxOverlaybdCommitThreads     = 64
 )
 
 // config holds the resolved global options shared by every subcommand. It is
@@ -122,8 +125,8 @@ func (c *config) absolutize() error {
 	if err := validateOverlaybdCommitBlockSize("overlaybd-rootfs-commit-bs", c.overlaybdRootfsCommitBS); err != nil {
 		return err
 	}
-	if c.overlaybdCommitThreads < 1 {
-		return fmt.Errorf("overlaybd-commit-threads must be at least 1, got %d", c.overlaybdCommitThreads)
+	if c.overlaybdCommitThreads < 1 || c.overlaybdCommitThreads > maxOverlaybdCommitThreads {
+		return fmt.Errorf("overlaybd-commit-threads must be between 1 and %d, got %d", maxOverlaybdCommitThreads, c.overlaybdCommitThreads)
 	}
 	for _, path := range []*string{&c.credFile, &c.kernelDir, &c.stateDir, &c.runtimeDir, &c.buildWorkDir, &c.buildOutputDir} {
 		absolute, err := filepath.Abs(*path)

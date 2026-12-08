@@ -1133,13 +1133,13 @@ func TestOverlaybdCommitStageOptionsAndValidation(t *testing.T) {
 	require.NoError(t, commitLayerWithStage(context.Background(), "snapfiles", "data", "index", "out.layer", true))
 	raw, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
-	require.Equal(t, []string{"-f", "-z", "--bs", "64", "--compress_threads", "4", "data", "index", "out.layer"},
+	require.Equal(t, []string{"-f", "-z", "--bs", "64", "--compress_threads", "1", "data", "index", "out.layer"},
 		strings.Split(strings.TrimSpace(string(raw)), "\n"))
 
 	require.NoError(t, commitLayerWithStage(context.Background(), "rootfs", "data", "index", "out.layer", true))
 	raw, err = os.ReadFile(argsFile)
 	require.NoError(t, err)
-	require.Equal(t, []string{"-f", "-z", "--bs", "16", "--compress_threads", "4", "data", "index", "out.layer"},
+	require.Equal(t, []string{"-f", "-z", "--bs", "16", "--compress_threads", "1", "data", "index", "out.layer"},
 		strings.Split(strings.TrimSpace(string(raw)), "\n"))
 
 	global.overlaybdSnapfilesCommitBS = 32
@@ -1163,6 +1163,73 @@ func TestOverlaybdCommitStageOptionsAndValidation(t *testing.T) {
 	for _, invalid := range []int{0, 2, 12, 48, 128} {
 		require.Error(t, validateOverlaybdCommitBlockSize("test", invalid))
 	}
+
+	validCfg := func() config {
+		return config{
+			credFile:                   filepath.Join(dir, "cred.json"),
+			kernelDir:                  dir,
+			stateDir:                   dir,
+			runtimeDir:                 dir,
+			buildWorkDir:               dir,
+			buildOutputDir:             dir,
+			overlaybdSnapfilesCommitBS: 64,
+			overlaybdRootfsCommitBS:    16,
+			overlaybdCommitThreads:     1,
+		}
+	}
+	cfg := validCfg()
+	require.NoError(t, cfg.absolutize())
+
+	cfg = validCfg()
+	cfg.overlaybdSnapfilesCommitBS = 12
+	require.ErrorContains(t, cfg.absolutize(), "overlaybd-snapfiles-commit-bs")
+
+	cfg = validCfg()
+	cfg.overlaybdRootfsCommitBS = 128
+	require.ErrorContains(t, cfg.absolutize(), "overlaybd-rootfs-commit-bs")
+
+	for _, badThreads := range []int{0, -1, maxOverlaybdCommitThreads + 1} {
+		cfg = validCfg()
+		cfg.overlaybdCommitThreads = badThreads
+		require.ErrorContains(t, cfg.absolutize(), "overlaybd-commit-threads")
+	}
+}
+
+func TestPackRootfsCommitSealedUsesConfiguredCommitOptions(t *testing.T) {
+	previous := global
+	t.Cleanup(func() { global = previous })
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "overlaybd-import-raw"), []byte("#!/bin/sh\nprintf 'sealed' > \"$4\"\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	argsFile := filepath.Join(dir, "commit.args")
+	commitStub := filepath.Join(dir, "overlaybd-commit")
+	require.NoError(t, os.WriteFile(commitStub, []byte(fmt.Sprintf("#!/bin/sh\nset -eu\nprintf '%%s\\n' \"$@\" > %q\neval \"out=\\${$#}\"\nprintf 'rootfs-zfile' > \"$out\"\n", argsFile)), 0o755))
+	global.overlaybdCommit = commitStub
+	global.overlaybdRootfsCommitBS = 32
+	global.overlaybdCommitThreads = 2
+
+	bundle := filepath.Join(dir, "bundle")
+	work := filepath.Join(dir, "work")
+	require.NoError(t, os.MkdirAll(bundle, 0o750))
+	require.NoError(t, os.MkdirAll(work, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "rootfs.ext4"), []byte("ext4"), 0o600))
+	layout, _, err := createStagedArtifactLayout(filepath.Join(dir, "out"), "sealed_rootfs")
+	require.NoError(t, err)
+
+	layers, err := packRootfs(context.Background(), bundle, work, layout, nil)
+	require.NoError(t, err)
+	require.Len(t, layers, 1)
+
+	raw, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"-f", "-z", "--bs", "32", "--compress_threads", "2", "--commit_sealed",
+		filepath.Join(work, "rootfs.sealed"), filepath.Join(work, "rootfs.zfile"),
+	}, strings.Split(strings.TrimSpace(string(raw)), "\n"))
 }
 
 func TestSyncFilesystemCheckedPropagatesWritebackError(t *testing.T) {
@@ -1173,4 +1240,22 @@ func TestSyncFilesystemCheckedPropagatesWritebackError(t *testing.T) {
 	syncfsFD = func(int) error { return errors.New("injected EIO") }
 	t.Cleanup(func() { syncfsFD = orig })
 	require.ErrorContains(t, syncFilesystemChecked(dir), "injected EIO")
+
+	// Verify captureSnapfiles aborts before sealing when syncfs reports a writeback error.
+	root, bundle, _ := setupPackTestEnv(t, "#!/bin/sh\neval \"out=\\${$#}\"\nprintf 'payload' > \"$out\"\n", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": 1, "dev": "/dev/ublkb1"})
+	})
+	snapBacking := filepath.Join(root, "snap-fs")
+	require.NoError(t, os.MkdirAll(snapBacking, 0o750))
+	bin := filepath.Join(root, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	mountScript := fmt.Sprintf("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s %q \"$6\"\n", snapBacking)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte(mountScript), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nrm -f \"$1\"\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	writePackSnapshotFiles(t, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), "vmstate", "mem")
+	err := packCapturedBundleWithInputs(context.Background(), bundle, "syncfs:fail", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{})
+	require.ErrorContains(t, err, "injected EIO")
 }

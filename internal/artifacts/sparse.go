@@ -65,8 +65,8 @@ func CopyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.File
 }
 
 // CopyFileSparseZeroSkippingNoSync behaves like CopyFileSparseZeroSkipping
-// without calling fsync on dstPath; callers rely on a subsequent filesystem
-// unmount or sync to flush dirty pages.
+// without calling fsync on dstPath; callers must flush and check writeback
+// errors (e.g. via syncfs(2)) before unmounting or sealing.
 func CopyFileSparseZeroSkippingNoSync(srcPath, dstPath string, flags int, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
 	return copyFileSparseZeroSkipping(srcPath, dstPath, flags, mode, false, seek)
 }

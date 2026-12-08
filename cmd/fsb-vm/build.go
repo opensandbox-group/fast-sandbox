@@ -291,7 +291,7 @@ func fileSize(path string) (int64, error) {
 }
 
 // copyFile streams src to dst without per-file fsync; snapfiles callers flush
-// the mounted filesystem on unmount.
+// and validate writeback errors via syncFilesystemChecked before unmount.
 func copyFile(src, dst string, mode os.FileMode) error {
 	source, err := os.Open(src)
 	if err != nil {
