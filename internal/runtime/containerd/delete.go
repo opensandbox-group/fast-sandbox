@@ -11,7 +11,159 @@ import (
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/errdefs"
 	"k8s.io/klog/v2"
+
+	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	"fast-sandbox/internal/fastlet/podcgroup"
 )
+
+// sandboxTeardown is the ownership scope of one UID-level teardown. The
+// anchor is the durable record that a teardown was requested: it is marked
+// Deleting before the first destructive step and removed only after every
+// cleanup step is verified, so a crash at any point leaves a record that the
+// next delete or restart recovery converges.
+type sandboxTeardown struct {
+	sandboxID string
+	anchor    *ownerAnchor
+	owner     fastletnetwork.Owner
+}
+
+// DeleteSandbox removes every UID-keyed resource of the Sandbox: the
+// containerd container and snapshot, residual runtime processes, the Sandbox
+// cgroup, Infra instances, and the bound network slot. The per-UID lifecycle
+// lock serializes it against EnsureSandbox replacement.
+func (r *Driver) DeleteSandbox(ctx context.Context, sandboxID string) error {
+	releaseLifecycle, err := r.lifecycleLocks.acquire(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	defer releaseLifecycle()
+	return r.deleteSandboxLocked(ctx, sandboxID)
+}
+
+// deleteSandboxLocked performs the teardown with the UID lifecycle lock held.
+func (r *Driver) deleteSandboxLocked(ctx context.Context, sandboxID string) error {
+	scope, err := r.prepareSandboxTeardown(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	return r.teardownSandboxLocked(ctx, scope)
+}
+
+// prepareSandboxTeardown resolves the ownership scope of a UID-level teardown
+// and durably marks it Deleting before any destructive step. The anchor is
+// aligned to the observable live attempt first, so a stale anchor can never
+// point the release or the per-UID cleanup at the wrong incarnation. The
+// caller holds the UID lifecycle lock.
+func (r *Driver) prepareSandboxTeardown(ctx context.Context, sandboxID string) (*sandboxTeardown, error) {
+	store := r.anchorStore()
+	anchor, err := store.load(sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	slot, hasSlot := r.lookupNetworkSlot(sandboxID)
+
+	scope := &sandboxTeardown{sandboxID: sandboxID}
+	if hasSlot {
+		scope.owner = slot.Owner
+	}
+	live, err := r.loadSandboxMetadata(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case live != nil:
+		if anchor == nil || !sameAnchorAttempt(anchor.Identity, live.Config.Identity) {
+			// Re-anchor to the observed attempt: only its identity may drive
+			// the release and cleanup steps below.
+			anchor = &ownerAnchor{
+				Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+				Identity: live.Config.Identity, Allocation: live.Allocation,
+			}
+		}
+	case hasSlot:
+		if anchor == nil {
+			anchor = &ownerAnchor{
+				Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+				Identity: identityFromOwner(slot.Owner, r.fastletPodUID), Allocation: allocationFromSlot(slot),
+			}
+		}
+	case anchor == nil:
+		// Nothing is owned at UID level beyond what the containerd teardown
+		// verifies itself; there is no ownership to persist.
+		return scope, nil
+	}
+	if scope.owner.SandboxUID == "" {
+		scope.owner = r.ownerFromIdentity(anchor.Identity)
+	}
+	scope.anchor = anchor
+	if anchor.Phase != ownerAnchorPhaseDeleting {
+		anchor.Phase = ownerAnchorPhaseDeleting
+		if err := store.save(anchor); err != nil {
+			return nil, fmt.Errorf("persist Deleting owner anchor for sandbox %q: %w", sandboxID, err)
+		}
+	}
+	return scope, nil
+}
+
+// teardownSandboxLocked executes the shared teardown chain reused by
+// DeleteSandbox, EnsureSandbox replacement, and recovery convergence: the
+// containerd container and snapshot, residual runtime processes, the Sandbox
+// cgroup, Infra instances, and the network slot release. The caller holds the
+// UID lifecycle lock. Failures after containerd cleanup are collected so one
+// failing step does not hide another; the anchor, when present, is removed
+// only when every step is confirmed, keeping the teardown retryable.
+func (r *Driver) teardownSandboxLocked(ctx context.Context, scope *sandboxTeardown) error {
+	if err := r.deleteContainerdSandbox(ctx, scope.sandboxID); err != nil {
+		return err
+	}
+	var cleanupErrs []error
+	if r.infraMgr != nil {
+		if err := r.infraMgr.RemoveSandboxInstances(scope.sandboxID); err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("remove Infra instance state: %w", err))
+		}
+	}
+	if r.networkManager != nil && scope.owner.SandboxUID != "" {
+		if err := r.networkManager.Release(ctx, scope.owner); err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("release network slot: %w", err))
+		}
+	}
+	if len(cleanupErrs) > 0 {
+		return errors.Join(cleanupErrs...)
+	}
+	if scope.anchor != nil {
+		if err := r.anchorStore().remove(scope.sandboxID); err != nil {
+			return err
+		}
+		klog.FromContext(ctx).Info("removed owner anchor after verified Sandbox teardown",
+			"sandboxUID", scope.sandboxID,
+			"instanceGeneration", scope.anchor.Identity.InstanceGeneration,
+			"assignmentAttempt", scope.anchor.Identity.AssignmentAttempt,
+			"slotID", scope.anchor.Allocation.Network.SlotID)
+	}
+	return nil
+}
+
+func (r *Driver) deleteContainerdSandbox(ctx context.Context, sandboxID string) error {
+	ctx = r.withNamespace(ctx)
+	if err := ensureContainerdSandboxAbsent(
+		ctx,
+		containerdDeleteClient{client: r.client, snapshotter: r.snapshotter()},
+		sandboxID,
+		snapShotName(sandboxID),
+		waitStopTimeout,
+	); err != nil {
+		return err
+	}
+	if err := r.ensureResidualProcessAbsent(ctx, sandboxID); err != nil {
+		return err
+	}
+	if r.podCgroup != nil {
+		if err := r.podCgroup.RemoveSandboxGroups(podcgroup.HostRoot, sandboxID); err != nil {
+			return fmt.Errorf("remove Sandbox cgroup: %w", err)
+		}
+	}
+	return nil
+}
 
 // containerdDeleteBackend is deliberately narrower than containerd.Client so
 // the deletion state machine can be verified without a live containerd daemon.
