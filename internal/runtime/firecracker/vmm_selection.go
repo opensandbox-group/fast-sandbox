@@ -15,13 +15,17 @@ import (
 const managedRootfsCaptureVersion = "1.17.0"
 
 func (d *Driver) selectVMM(ctx context.Context, version string) (*firecrackervmm.Selection, error) {
-	if d.config.VMMDir == "" {
+	return resolveVMMSelection(ctx, d.config.VMMDir, d.config.JailerPath != "", version)
+}
+
+func resolveVMMSelection(ctx context.Context, vmmDir string, jailed bool, version string) (*firecrackervmm.Selection, error) {
+	if vmmDir == "" {
 		return nil, nil //nolint:nilnil // Fixed-binary mode has no managed selection.
 	}
 	if version == "" {
 		return nil, fmt.Errorf("existing artifact has no Firecracker version")
 	}
-	selected, err := firecrackervmm.Resolve(ctx, d.config.VMMDir, version, d.config.JailerPath != "")
+	selected, err := firecrackervmm.Resolve(ctx, vmmDir, version, jailed)
 	if errors.Is(err, firecrackervmm.ErrVersionUnavailable) {
 		return nil, fmt.Errorf("%w: %w", ErrIncompatibleArtifact, err)
 	}
@@ -58,20 +62,30 @@ func (d *Driver) preparedVMM(ctx context.Context, id string, manifest artifacts.
 	if err != nil || selected == nil {
 		return selected, err
 	}
-	raw, err := os.ReadFile(filepath.Join(d.ociRoot(), "sandboxes", id, "state.json"))
-	if err != nil {
+	if err := verifyPreparedOCIVMM(d.ociRoot(), id, selected); err != nil {
 		return nil, err
+	}
+	return selected, nil
+}
+
+func verifyPreparedOCIVMM(ociRoot, id string, selected *firecrackervmm.Selection) error {
+	if selected == nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(ociRoot, "sandboxes", id, "state.json"))
+	if err != nil {
+		return err
 	}
 	var state struct {
 		VMM *firecrackervmm.Selection `json:"vmm"`
 	}
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return nil, err
+		return err
 	}
 	if state.VMM == nil || state.VMM.BinaryPath != selected.BinaryPath || state.VMM.Version != selected.Version {
-		return nil, fmt.Errorf("prepared OCI VMM selection disagrees with manifest")
+		return fmt.Errorf("prepared OCI VMM selection disagrees with manifest")
 	}
-	return selected, nil
+	return nil
 }
 
 func (d *Driver) selectionVersion(selected *firecrackervmm.Selection) string {

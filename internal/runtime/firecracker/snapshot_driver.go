@@ -118,6 +118,10 @@ func (d *Driver) SupportsNativeRootfsOnlySnapshots() bool {
 	d.mu.RLock()
 	vmmDir, stateRoot := d.config.VMMDir, d.config.StateRoot
 	d.mu.RUnlock()
+	return supportsNativeRootfsOnlyTopology(vmmDir, stateRoot)
+}
+
+func supportsNativeRootfsOnlyTopology(vmmDir, stateRoot string) bool {
 	return filepath.Clean(vmmDir) == standardVMMDir &&
 		filepath.Clean(stateRoot) == standardFirecrackerStateRoot
 }
@@ -197,12 +201,16 @@ func loadSnapshotState(stateRoot, sandboxID string) (*SandboxState, error) {
 }
 
 func checkRootfsSnapshotInstanceEligibility(state *SandboxState, vmmDir string) error {
-	if !state.VMM.IsManaged(vmmDir) {
+	return checkRootfsVMMSelectionEligibility(state.VMM, vmmDir)
+}
+
+func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmDir string) error {
+	if !selected.IsManaged(vmmDir) {
 		return fmt.Errorf("%w: RootfsOnly capture requires a managed VMM release layout", runtimecontract.ErrSnapshotUnsupported)
 	}
-	if state.VMM.Version != managedRootfsCaptureVersion {
+	if selected.Version != managedRootfsCaptureVersion {
 		return fmt.Errorf("%w: RootfsOnly capture requires Firecracker %s; running %s",
-			runtimecontract.ErrSnapshotUnsupported, managedRootfsCaptureVersion, state.VMM.Version)
+			runtimecontract.ErrSnapshotUnsupported, managedRootfsCaptureVersion, selected.Version)
 	}
 	return nil
 }
@@ -451,14 +459,23 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 // commits are reclaimed by recovery/GC once the writer exits. Callers remain
 // responsible for removing staging.
 func (d *Driver) commitSnapshotCache(reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile) error {
-	if strings.TrimSpace(reference) == "" {
-		return fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
-	}
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	d.mu.RUnlock()
+	return commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging, full, verified, d.touchImage)
+}
+
+func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) error {
+	touch := func(ref string) {
+		if onTouch != nil {
+			onTouch(ref)
+		}
+	}
+	if strings.TrimSpace(reference) == "" {
+		return fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
+	}
 	if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
-		d.touchImage(reference)
+		touch(reference)
 		return nil
 	}
 	imagesRoot := filepath.Join(stateRoot, imageCacheDir)
@@ -523,7 +540,7 @@ func (d *Driver) commitSnapshotCache(reference, artifactDigest, staging string, 
 		// A concurrent commit won the rename; if it committed the identical
 		// manifest digest, the set is already addressable.
 		if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
-			d.touchImage(reference)
+			touch(reference)
 			return nil
 		}
 		return fmt.Errorf("commit snapshot cache entry: %w", err)
@@ -532,7 +549,7 @@ func (d *Driver) commitSnapshotCache(reference, artifactDigest, staging string, 
 	for to, entry := range trackedOpen {
 		agentpull.RecordVerifiedCacheFile(filepath.Join(cacheDir, to), entry.file, entry.proof.SHA256())
 	}
-	d.touchImage(reference)
+	touch(reference)
 	return nil
 }
 
