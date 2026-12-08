@@ -348,6 +348,39 @@ func TestBackendDeleteIsIdempotentForUnownedUID(t *testing.T) {
 	require.Nil(t, anchor, "an idempotent delete must not persist ownership")
 }
 
+func TestBackendDeleteReleasesLegacySlotOnlyOwnership(t *testing.T) {
+	// A pre-anchor legacy runtime lost its container while its bound slot
+	// survived: the delete must fence the slot-only evidence against the
+	// request and release it (the legacy teardown synthesizes its scope from
+	// the slot owner) instead of declaring the deletion complete with
+	// capacity still held.
+	manager := newRecoverNetworkManager(t)
+	identity, _, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
+
+	require.NoError(t, backend.DeleteSandbox(context.Background(), identity))
+	require.Equal(t, 0, manager.Snapshot().Bound, "the surviving slot must be released")
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor, "the converged slot-only teardown must not leave an anchor")
+}
+
+func TestBackendDeleteRejectsForeignSlotOnlyOwnership(t *testing.T) {
+	// Without a container or anchor, the bound slot is the only ownership
+	// evidence: a delete whose attempt does not match the slot owner must be
+	// rejected instead of silently releasing another attempt's capacity.
+	manager := newRecoverNetworkManager(t)
+	_, err := manager.Acquire(context.Background(), fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 2,
+	})
+	require.NoError(t, err)
+	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
+
+	require.ErrorIs(t, backend.DeleteSandbox(context.Background(), anchoredIdentity(recoverTestSandboxUID, 1, 1)), ErrIdentityMismatch)
+	require.Equal(t, 1, manager.Snapshot().Bound, "the foreign attempt's slot must not be released")
+}
+
 func TestBackendDeleteRejectsSlotOwnedByAnotherAttempt(t *testing.T) {
 	// The container and anchor record attempt 1 while the bound slot records
 	// attempt 2: a delete of attempt 1 must be rejected before the teardown
@@ -613,6 +646,77 @@ func TestBackendRecoverConfirmsResidualExitBeforeRetiringOwner(t *testing.T) {
 	anchor, err = backend.anchorStore().load(identity.SandboxUID)
 	require.NoError(t, err)
 	require.Nil(t, anchor)
+}
+
+func TestBackendInspectFencesAbsentTaskForResidualRuntimes(t *testing.T) {
+	// kata-fc VMs can outlive their containerd objects: a missing task must
+	// fence the observation (Terminal() false) instead of confirming the
+	// exit, while an explicitly reported STOPPED task stays a confirmed exit.
+	identity, allocation, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	backend := newBackendRuntime(t, objects, tasks, nil, nil)
+	backend.Driver.residualProcess = runtimecatalog.ResidualProcessFirecracker
+	ctx := context.Background()
+
+	sandbox, err := backend.InspectSandbox(ctx, identity)
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.ObservationUnknown, sandbox.Observation.State)
+	require.False(t, sandbox.Observation.Terminal())
+	require.Contains(t, sandbox.Observation.Message, "residual firecracker process")
+
+	sandboxes, err := backend.ListSandboxes(ctx)
+	require.NoError(t, err)
+	require.Len(t, sandboxes, 1)
+	require.Equal(t, runtimecontract.ObservationUnknown, sandboxes[0].Observation.State)
+
+	// An explicitly reported task status is the runtime's own exit verdict.
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_STOPPED)
+	sandbox, err = backend.InspectSandbox(ctx, identity)
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.ObservationExitedConfirmed, sandbox.Observation.State)
+	require.True(t, sandbox.Observation.Terminal())
+}
+
+func TestBackendRecoverConvergesAnchorsWithoutNetworkManager(t *testing.T) {
+	// Anchors are committed before slot acquisition, so they can own
+	// containerd, cgroup, and residual-process state without a network
+	// manager: recovery must converge them and retire their owner instead of
+	// returning early.
+	identity, _, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), nil, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, fastletapi.RuntimeAllocation{})
+
+	retired := 0
+	sandboxes, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
+		retired++
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, retired, "the container-gone anchor's owner must be retired without networking")
+	require.Empty(t, sandboxes)
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+}
+
+func TestBackendRecoverBackfillsAnchorsWithoutNetworkManager(t *testing.T) {
+	// A live runtime without an anchor is adopted even without a network
+	// manager so its containerd-owned state stays trackable through teardown.
+	identity, _, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, fastletapi.RuntimeAllocation{}))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, nil, nil)
+
+	sandboxes, err := backend.Recover(context.Background(), nil)
+	require.NoError(t, err)
+	require.Len(t, sandboxes, 1)
+	require.True(t, sandboxes[0].Recovered)
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor)
+	require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
 }
 
 func TestBackendRecoverRetiresOwnerBeforeReleasingResources(t *testing.T) {

@@ -165,7 +165,7 @@ func (r *BackendRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.En
 	if err != nil {
 		return nil, err
 	}
-	return projectSandbox(metadata), nil
+	return r.projectSandbox(metadata, false), nil
 }
 
 // InspectSandbox observes one exact Sandbox attempt. A container that does
@@ -180,37 +180,39 @@ func (r *BackendRuntime) InspectSandbox(ctx context.Context, identity fastletapi
 	if err := r.validatePodScope(identity); err != nil {
 		return nil, err
 	}
-	metadata, err := r.Driver.InspectSandbox(ctx, identity.SandboxUID)
+	metadata, taskAbsent, err := r.inspectSandboxByID(ctx, identity.SandboxUID)
 	if err != nil {
 		return nil, err
 	}
 	if !runtimecontract.SameRuntimeIdentity(metadata.Config.Identity, identity) {
 		return nil, ErrSandboxNotFound
 	}
-	return projectSandbox(metadata), nil
+	return r.projectSandbox(metadata, taskAbsent), nil
 }
 
 // ListSandboxes returns the complete, read-only inventory of the Sandboxes
 // this Fastlet manages. Any single unreadable container fails the whole call:
 // a missing entry cannot prove that a bound slot is orphaned.
 func (r *BackendRuntime) ListSandboxes(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
-	managed, err := r.ListManagedSandboxes(ctx)
+	observations, err := r.observeManagedSandboxes(ctx)
 	if err != nil {
 		return nil, err
 	}
-	sandboxes := make([]*runtimecontract.Sandbox, 0, len(managed))
-	for _, metadata := range managed {
-		sandboxes = append(sandboxes, projectSandbox(metadata))
+	sandboxes := make([]*runtimecontract.Sandbox, 0, len(observations))
+	for _, observation := range observations {
+		sandboxes = append(sandboxes, r.projectSandbox(observation.metadata, observation.taskAbsent))
 	}
 	return sandboxes, nil
 }
 
 // DeleteSandbox verifies the exact SandboxIdentity inside the per-UID
-// deletion boundary before any destructive step. A request whose identity no
-// longer matches the live container or the durable owner anchor is rejected
-// without touching any resource, so an expired delete can never damage a
-// newer attempt; a UID with no surviving ownership evidence is idempotently
-// absent.
+// deletion boundary before any destructive step, fencing every durable owner
+// record: the live container, the owner anchor, and any bound network slot.
+// A request whose identity no longer matches is rejected without touching any
+// resource, so an expired delete can never damage a newer attempt; a UID with
+// no surviving ownership evidence is idempotently absent, while a surviving
+// legacy slot-only binding is fenced against the request and released by its
+// owner instead of being left behind.
 func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	if identity.SandboxUID == "" {
 		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
@@ -228,10 +230,11 @@ func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.
 	if err != nil {
 		return err
 	}
-	if current == nil {
+	slot, hasSlot := r.lookupNetworkSlot(identity.SandboxUID)
+	if current == nil && !hasSlot {
 		return nil
 	}
-	if !runtimecontract.SameRuntimeIdentity(*current, identity) {
+	if current != nil && !runtimecontract.SameRuntimeIdentity(*current, identity) {
 		err := fmt.Errorf("%w: delete target %s does not match durable attempt", ErrIdentityMismatch, identity.SandboxUID)
 		logIdentityRejection(ctx, err, "rejected expired Sandbox delete: durable attempt does not match the requested identity",
 			identity, *current)
@@ -241,13 +244,11 @@ func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.
 	// owner records a different attempt must never be released here, so the
 	// teardown scope cannot drift onto another attempt's slot. A Destroying
 	// slot is invisible to Lookup and converges by its recorded owner.
-	if slot, hasSlot := r.lookupNetworkSlot(identity.SandboxUID); hasSlot {
-		if !slot.Owner.Equal(r.ownerFromIdentity(identity)) {
-			err := fmt.Errorf("%w: delete target %s does not own bound network slot %s", ErrIdentityMismatch, identity.SandboxUID, slot.ID)
-			logIdentityRejection(ctx, err, "rejected Sandbox delete: bound network slot belongs to another attempt",
-				identity, identityFromOwner(slot.Owner, r.fastletPodUID), "slotID", slot.ID)
-			return err
-		}
+	if hasSlot && !slot.Owner.Equal(r.ownerFromIdentity(identity)) {
+		err := fmt.Errorf("%w: delete target %s does not own bound network slot %s", ErrIdentityMismatch, identity.SandboxUID, slot.ID)
+		logIdentityRejection(ctx, err, "rejected Sandbox delete: bound network slot belongs to another attempt",
+			identity, identityFromOwner(slot.Owner, r.fastletPodUID), "slotID", slot.ID)
+		return err
 	}
 	return r.deleteSandboxLocked(ctx, identity.SandboxUID)
 }
@@ -287,13 +288,13 @@ func (r *BackendRuntime) Recover(ctx context.Context, retireOwner runtimecontrac
 	if err := r.recoverRuntimeResources(ctx, managed, retireOwner); err != nil {
 		return nil, err
 	}
-	live, err := r.ListManagedSandboxes(ctx)
+	live, err := r.observeManagedSandboxes(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("re-read runtime inventory after recovery: %w", err)
 	}
 	sandboxes := make([]*runtimecontract.Sandbox, 0, len(live))
-	for _, metadata := range live {
-		sandbox := projectSandbox(metadata)
+	for _, observation := range live {
+		sandbox := r.projectSandbox(observation.metadata, observation.taskAbsent)
 		sandbox.Recovered = true
 		sandboxes = append(sandboxes, sandbox)
 	}
@@ -406,15 +407,15 @@ func logIdentityRejection(ctx context.Context, err error, message string, reques
 	klog.FromContext(ctx).Error(err, message, values...)
 }
 
-// projectSandbox projects containerd's Metadata observation into the
-// runtime-owned Sandbox projection. Fastlet-owned bookkeeping (Action
-// bindings, accepted/applied generations) is deliberately absent: Fastlet
-// derives it from its own admission state, not from the runtime.
-func projectSandbox(metadata *SandboxMetadata) *runtimecontract.Sandbox {
+// projectSandbox projects containerd's observation into the runtime-owned
+// Sandbox projection. Fastlet-owned bookkeeping (Action bindings,
+// accepted/applied generations) is deliberately absent: Fastlet derives it
+// from its own admission state, not from the runtime.
+func (r *BackendRuntime) projectSandbox(metadata *SandboxMetadata, taskAbsent bool) *runtimecontract.Sandbox {
 	sandbox := &runtimecontract.Sandbox{
 		Config:                 metadata.Config,
 		Allocation:             metadata.Allocation,
-		Observation:            observationFromPhase(metadata.Phase),
+		Observation:            r.observationFromPhase(metadata.Phase, taskAbsent),
 		RecoveryRequired:       metadata.RecoveryRequired,
 		BootRecoveryPending:    metadata.BootRecoveryPending,
 		Recovered:              metadata.Recovered,
@@ -434,11 +435,22 @@ func projectSandbox(metadata *SandboxMetadata) *runtimecontract.Sandbox {
 }
 
 // observationFromPhase maps the raw containerd task state recorded in
-// Metadata.Phase onto the typed observation vocabulary. Ambiguous or
-// unrecognized states map to ObservationUnknown with a diagnostic message:
-// they must never be reported as verified running, because route publication
-// and cleanup decisions hang off this verdict.
-func observationFromPhase(phase string) runtimecontract.RuntimeObservation {
+// Metadata.Phase onto the typed observation vocabulary. taskAbsent marks that
+// the containerd task object was confirmed missing rather than observed
+// stopped: for runtimes with a residual process kind the workload may outlive
+// its containerd objects, so absence alone must fence the attempt until node
+// cleanup establishes the exit, never confirm it. Ambiguous or unrecognized
+// states map to ObservationUnknown with a diagnostic message: they must never
+// be reported as verified running, because route publication and cleanup
+// decisions hang off this verdict.
+func (r *BackendRuntime) observationFromPhase(phase string, taskAbsent bool) runtimecontract.RuntimeObservation {
+	if taskAbsent && r.residualProcess != runtimecatalog.ResidualProcessNone {
+		return runtimecontract.RuntimeObservation{
+			State: runtimecontract.ObservationUnknown,
+			Message: fmt.Sprintf("containerd task is absent: the residual %s process may outlive its containerd objects until node cleanup confirms its exit",
+				r.residualProcess),
+		}
+	}
 	switch containerd.ProcessStatus(phase) {
 	case containerd.Running:
 		return runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
