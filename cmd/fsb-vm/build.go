@@ -812,10 +812,11 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 func sealUpper(ctx context.Context, layout artifactLayout, workDir, stage string, compress bool) (ocispec.Descriptor, error) {
 	data, index := buildUpperPaths(workDir, stage)
 	layerPath := filepath.Join(workDir, stage+".layer")
-	if err := commitLayerWithStage(ctx, stage, data, index, layerPath, compress); err != nil {
+	d, err := commitLayerWithStage(ctx, stage, data, index, layerPath, compress)
+	if err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	desc, err := installCommittedLayer(layout, layerPath, compress)
+	desc, err := installCommittedLayerWithDigest(layout, layerPath, compress, d)
 	if err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("install %s layer: %w", stage, err)
 	}
@@ -891,11 +892,15 @@ func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, sn
 // blob-digest annotation equal to the content digest marks the blob as a
 // sealed overlaybd lower for strict consumers (AgentENV convention).
 func installCommittedLayer(layout artifactLayout, layerPath string, compress bool) (ocispec.Descriptor, error) {
+	return installCommittedLayerWithDigest(layout, layerPath, compress, "")
+}
+
+func installCommittedLayerWithDigest(layout artifactLayout, layerPath string, compress bool, knownDigest digest.Digest) (ocispec.Descriptor, error) {
 	mediaType := overlaybdPlainLayerMediaType
 	if compress {
 		mediaType = overlaybdZfileLayerMediaType
 	}
-	desc, err := layout.installFile(layerPath, mediaType, nil)
+	desc, err := layout.installFile(layerPath, mediaType, nil, knownDigest)
 	if err != nil {
 		return ocispec.Descriptor{}, err
 	}

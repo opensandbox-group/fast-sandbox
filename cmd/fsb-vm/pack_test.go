@@ -1130,31 +1130,35 @@ func TestOverlaybdCommitStageOptionsAndValidation(t *testing.T) {
 	global.overlaybdRootfsCommitBS = 0
 	global.overlaybdCommitThreads = 0
 
-	require.NoError(t, commitLayerWithStage(context.Background(), "snapfiles", "data", "index", "out.layer", true))
+	_, err := commitLayerWithStage(context.Background(), "snapfiles", "data", "index", "out.layer", true)
+	require.NoError(t, err)
 	raw, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
-	require.Equal(t, []string{"-f", "-z", "--bs", "64", "--compress_threads", "1", "data", "index", "out.layer"},
+	require.Equal(t, []string{"-f", "--digest-file", "out.layer.digest", "-z", "--bs", "64", "--compress_threads", "1", "data", "index", "out.layer"},
 		strings.Split(strings.TrimSpace(string(raw)), "\n"))
 
-	require.NoError(t, commitLayerWithStage(context.Background(), "rootfs", "data", "index", "out.layer", true))
+	_, err = commitLayerWithStage(context.Background(), "rootfs", "data", "index", "out.layer", true)
+	require.NoError(t, err)
 	raw, err = os.ReadFile(argsFile)
 	require.NoError(t, err)
-	require.Equal(t, []string{"-f", "-z", "--bs", "16", "--compress_threads", "1", "data", "index", "out.layer"},
+	require.Equal(t, []string{"-f", "--digest-file", "out.layer.digest", "-z", "--bs", "16", "--compress_threads", "1", "data", "index", "out.layer"},
 		strings.Split(strings.TrimSpace(string(raw)), "\n"))
 
 	global.overlaybdSnapfilesCommitBS = 32
 	global.overlaybdRootfsCommitBS = 32
 	global.overlaybdCommitThreads = 8
-	require.NoError(t, commitLayerWithStage(context.Background(), "rootfs", "data", "index", "out.layer", true))
+	_, err = commitLayerWithStage(context.Background(), "rootfs", "data", "index", "out.layer", true)
+	require.NoError(t, err)
 	raw, err = os.ReadFile(argsFile)
 	require.NoError(t, err)
-	require.Equal(t, []string{"-f", "-z", "--bs", "32", "--compress_threads", "8", "data", "index", "out.layer"},
+	require.Equal(t, []string{"-f", "--digest-file", "out.layer.digest", "-z", "--bs", "32", "--compress_threads", "8", "data", "index", "out.layer"},
 		strings.Split(strings.TrimSpace(string(raw)), "\n"))
 
-	require.NoError(t, commitLayerWithStage(context.Background(), "snapfiles", "data", "index", "out.layer", false))
+	_, err = commitLayerWithStage(context.Background(), "snapfiles", "data", "index", "out.layer", false)
+	require.NoError(t, err)
 	raw, err = os.ReadFile(argsFile)
 	require.NoError(t, err)
-	require.Equal(t, []string{"-f", "data", "index", "out.layer"},
+	require.Equal(t, []string{"-f", "--digest-file", "out.layer.digest", "data", "index", "out.layer"},
 		strings.Split(strings.TrimSpace(string(raw)), "\n"))
 
 	for _, valid := range []int{4, 8, 16, 32, 64} {
@@ -1227,7 +1231,8 @@ func TestPackRootfsCommitSealedUsesConfiguredCommitOptions(t *testing.T) {
 	raw, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
 	require.Equal(t, []string{
-		"-f", "-z", "--bs", "32", "--compress_threads", "2", "--commit_sealed",
+		"-f", "--digest-file", filepath.Join(work, "rootfs.zfile.digest"),
+		"-z", "--bs", "32", "--compress_threads", "2", "--commit_sealed",
 		filepath.Join(work, "rootfs.sealed"), filepath.Join(work, "rootfs.zfile"),
 	}, strings.Split(strings.TrimSpace(string(raw)), "\n"))
 }
@@ -1258,4 +1263,50 @@ func TestSyncFilesystemCheckedPropagatesWritebackError(t *testing.T) {
 	writePackSnapshotFiles(t, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), "vmstate", "mem")
 	err := packCapturedBundleWithInputs(context.Background(), bundle, "syncfs:fail", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{})
 	require.ErrorContains(t, err, "injected EIO")
+}
+
+func TestCommitLayerReadsDigestFileAndRejectsInvalid(t *testing.T) {
+	previous := global
+	t.Cleanup(func() { global = previous })
+
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "overlaybd-commit")
+	global.overlaybdCommit = stub
+	outPath := filepath.Join(dir, "layer.zfile")
+	want := digest.FromString("streamed-layer")
+
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+dig=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --digest-file) dig="$2"; shift 2 ;;
+    *) out="$1"; shift ;;
+  esac
+done
+printf 'layer-bytes' > "$out"
+if [ -n "$dig" ]; then
+  printf '%%s\n' %q > "$dig"
+fi
+`, want.String())
+	require.NoError(t, os.WriteFile(stub, []byte(script), 0o755))
+
+	got, err := commitLayer(context.Background(), "data", "index", outPath, true)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.NoFileExists(t, outPath+".digest")
+
+	badScript := `#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --digest-file) printf 'not-a-digest\n' > "$2"; shift 2 ;;
+    *) out="$1"; shift ;;
+  esac
+done
+printf 'layer-bytes' > "$out"
+`
+	require.NoError(t, os.WriteFile(stub, []byte(badScript), 0o755))
+	_, err = commitLayer(context.Background(), "data", "index", outPath, true)
+	require.ErrorContains(t, err, "invalid digest file")
 }
