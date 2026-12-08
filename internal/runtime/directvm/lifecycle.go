@@ -1,0 +1,522 @@
+package directvm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+
+	fastletinfra "fast-sandbox/internal/fastlet/infra"
+	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
+)
+
+// EnsureSandbox idempotently creates or adopts one Sandbox attempt.
+//
+// Ordering invariants:
+//  1. ResolveBoot runs without side effects before anything is persisted.
+//  2. InstanceStore.Commit persists Preparing with exact attempt ownership
+//     and resolved source before PrepareBoot or any shared resource allocation.
+//  3. Starting is persisted before VMM.Start or VMMState.Restore runs.
+//  4. Running is persisted only after VMM.Inspect verifies boot.
+//  5. Failed rollbacks keep the durable record when any resource release fails
+//     or VMM exit cannot be confirmed.
+type preparedResources struct {
+	disk          DiskAttachment
+	slot          fastletnetwork.Slot
+	slotAcquired  bool
+	cgroupCreated bool
+	infraPrepared bool
+	preparedInfra *fastletinfra.PreparedInstance
+}
+
+func (c *Coordinator) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
+	if input == nil {
+		return nil, fmt.Errorf("%w: ensure sandbox input is required", runtimecontract.ErrInvalidConfig)
+	}
+	cfg := input.Sandbox
+	id := cfg.Identity
+	if id.SandboxUID == "" || id.InstanceGeneration <= 0 || id.AssignmentAttempt <= 0 {
+		return nil, fmt.Errorf("%w: sandbox UID, instance generation, and assignment attempt are required",
+			runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(id); err != nil {
+		return nil, err
+	}
+
+	unlock, err := c.lockSandbox(ctx, id.SandboxUID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	existing, found, err := c.lookupCurrent(ctx, id.SandboxUID)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return c.ensureExistingLocked(ctx, existing, cfg)
+	}
+
+	return c.createFreshLocked(ctx, cfg)
+}
+
+func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.RuntimeSandboxConfig) (*runtimecontract.Sandbox, error) {
+	id := cfg.Identity
+
+	// Step 1: Side-effect-free source resolution.
+	source, err := c.artifacts.ResolveBoot(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 2: Persist durable Preparing ownership before any side effects.
+	vmRef := c.newVMRef(id)
+	record := InstanceRecord{
+		Attempt:   vmRef,
+		Config:    cfg,
+		Phase:     InstancePhasePreparing,
+		Source:    source,
+		CreatedAt: c.now().Unix(),
+	}
+	if err := c.store.Commit(ctx, record); err != nil {
+		return nil, err
+	}
+
+	// Step 3: Prepare verified local boot inputs (and any joint root disk).
+	prepared, err := c.artifacts.PrepareBoot(ctx, vmRef, source, cfg)
+	if err != nil {
+		c.rollbackPreLaunch(ctx, record, preparedResources{})
+		return nil, err
+	}
+	record.Prepared = &prepared
+
+	if err := c.validatePreparedBoot(prepared); err != nil {
+		c.rollbackPreLaunch(ctx, record, preparedResources{})
+		return nil, err
+	}
+
+	// Step 4: Prepare shared resources (disk, network slot, cgroup, Infra).
+	res, err := c.prepareResourcesLocked(ctx, &record, prepared)
+	if err != nil {
+		c.rollbackPreLaunch(ctx, record, res)
+		return nil, err
+	}
+
+	// Step 5: Persist Starting before offline guest Infra delivery and VMM launch.
+	record.Phase = InstancePhaseStarting
+	if err := c.store.Commit(ctx, record); err != nil {
+		c.rollbackPreLaunch(ctx, record, res)
+		return nil, err
+	}
+
+	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.
+	obs, err := c.launchAndVerifyLocked(ctx, record, prepared, res)
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 8: Import carried platform state on restore before returning for
+	// data-plane readiness reconciliation. Import failure degrades state without
+	// failing the restore.
+	if prepared.Boot.Kind.IsRestore() && prepared.StateFiles != nil {
+		c.importPlatformState(ctx, id.SandboxUID, prepared.StateFiles.PlatformState)
+	}
+
+	// Step 9: Commit Running after verification.
+	record.Phase = InstancePhaseRunning
+	record.PID = obs.PID
+	record.UserProcessStartedAt = c.now()
+	record.UserProcessStartSource = fastletapi.UserProcessStartRuntimeDirect
+	if err := c.store.Commit(ctx, record); err != nil {
+		return nil, err
+	}
+
+	return projectSandbox(record, runtimeObservationFromVM(record, obs, nil), false), nil
+}
+
+func (c *Coordinator) prepareResourcesLocked(
+	ctx context.Context,
+	record *InstanceRecord,
+	prepared PreparedBoot,
+) (preparedResources, error) {
+	var res preparedResources
+	id := record.Config.Identity
+
+	if prepared.AttachedRootDisk != nil {
+		res.disk = *prepared.AttachedRootDisk
+	} else {
+		rootfsSrc := prepared.RootfsSource
+		if rootfsSrc.Ref == "" && rootfsSrc.Digest == "" {
+			rootfsSrc = prepared.Source
+		}
+		attached, err := c.storage.Prepare(ctx, c.newDiskRef(id, rootfsSrc.Provider), rootfsSrc)
+		if err != nil {
+			return res, err
+		}
+		res.disk = attached
+		record.SeparateDisk = &attached
+	}
+
+	if c.network != nil {
+		owner := c.networkOwner(id)
+		acquiredSlot, err := c.network.Acquire(ctx, owner)
+		if err != nil {
+			return res, err
+		}
+		res.slot = *acquiredSlot
+		res.slotAcquired = true
+		record.Allocation.Network = networkAllocationFromSlot(acquiredSlot)
+		if prepared.Boot.GuestNetwork != nil && prepared.Boot.GuestNetwork.IP != "" {
+			if err := c.network.ApplyGuest(ctx, owner, prepared.Boot.GuestNetwork.IP); err != nil {
+				return res, err
+			}
+		}
+	}
+
+	if c.cgroups != nil {
+		limits, err := sandboxLimitsFromConfig(record.Config)
+		if err != nil {
+			return res, err
+		}
+		cgroupPath, err := c.cgroups.EnsureSandbox(id.SandboxUID, limits)
+		if err != nil {
+			return res, err
+		}
+		record.CgroupPath = cgroupPath
+		res.cgroupCreated = true
+	}
+
+	if c.infra != nil {
+		pi, err := c.infra.PrepareInstance(ctx, &record.Config)
+		if err != nil {
+			return res, err
+		}
+		res.preparedInfra = &pi
+		res.infraPrepared = true
+		record.InfraServices = pi.Services
+		record.InfraDiagnostics = pi.Diagnostics
+	}
+
+	// Full and Checkpoint restore require a qualified strategy before mutating
+	// the restored disk or starting the VMM.
+	if prepared.Boot.Kind.IsRestore() && res.preparedInfra != nil && len(res.preparedInfra.Mounts) > 0 {
+		if c.restoreInfra == nil {
+			return res, fmt.Errorf("%w: no restore infra qualifier configured", ErrRestoreInfraUnqualified)
+		}
+		if err := c.restoreInfra.QualifyRestore(ctx, record.Attempt, prepared.Boot, res.disk, *res.preparedInfra); err != nil {
+			return res, err
+		}
+	}
+
+	return res, nil
+}
+
+func (c *Coordinator) launchAndVerifyLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	prepared PreparedBoot,
+	res preparedResources,
+) (VMObservation, error) {
+	if !prepared.Boot.Kind.IsRestore() && c.guestInfra != nil && res.preparedInfra != nil && len(res.preparedInfra.Mounts) > 0 {
+		if err := c.guestInfra.DeliverOffline(ctx, record.Attempt, res.disk, *res.preparedInfra); err != nil {
+			c.rollbackPreLaunch(ctx, record, res)
+			return VMObservation{}, err
+		}
+	}
+
+	startSpec := VMStartSpec{
+		VM:            record.Attempt,
+		Boot:          prepared.Boot,
+		Disk:          res.disk,
+		Slot:          res.slot,
+		CgroupPath:    record.CgroupPath,
+		PreparedInfra: res.preparedInfra,
+	}
+	var launchErr error
+	if prepared.Boot.Kind.IsRestore() {
+		launchErr = c.vmmState.Restore(ctx, startSpec, *prepared.StateFiles)
+	} else {
+		launchErr = c.vmm.Start(ctx, startSpec)
+	}
+	if launchErr != nil {
+		c.rollbackPostLaunch(ctx, record)
+		return VMObservation{}, launchErr
+	}
+
+	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, prepared.Boot)
+	if inspectErr != nil || obs.State != VMProcessRunning || !obs.BootVerified {
+		c.rollbackPostLaunch(ctx, record)
+		if inspectErr != nil {
+			return VMObservation{}, fmt.Errorf("verify sandbox %s boot: %w", record.Config.Identity.SandboxUID, inspectErr)
+		}
+		return VMObservation{}, fmt.Errorf("sandbox %s boot not verified (state=%s, verified=%t): %s",
+			record.Config.Identity.SandboxUID, obs.State, obs.BootVerified, obs.Message)
+	}
+	return obs, nil
+}
+
+func (c *Coordinator) ensureExistingLocked(ctx context.Context, existing InstanceRecord, requested fastletapi.RuntimeSandboxConfig) (*runtimecontract.Sandbox, error) {
+	if !runtimecontract.SameRuntimeIdentity(existing.Config.Identity, requested.Identity) {
+		return nil, fmt.Errorf("%w: sandbox %s is already bound to a different runtime identity",
+			runtimecontract.ErrSandboxAlreadyExists, requested.Identity.SandboxUID)
+	}
+	projected := &runtimecontract.Sandbox{Config: existing.Config}
+	if err := runtimecontract.ValidateSandboxProfile(projected, &requested); err != nil {
+		return nil, err
+	}
+	if existing.Phase == InstancePhaseTerminalFailed {
+		return projectSandbox(existing, runtimeObservationFromVM(existing, VMObservation{}, nil), false), nil
+	}
+	if existing.Phase == InstancePhasePreparing {
+		return nil, fmt.Errorf("%w: sandbox %s is in incomplete preparing state",
+			ErrRecoveryRequired, requested.Identity.SandboxUID)
+	}
+
+	obs, inspectErr := c.vmm.Inspect(ctx, existing.Attempt, bootParamsForRecord(existing))
+	if existing.Phase == InstancePhaseStarting && inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified && !existing.RecoveryRequired && !existing.BootRecoveryPending && !existing.CaptureFenced {
+		existing.Phase = InstancePhaseRunning
+		existing.PID = obs.PID
+		if existing.UserProcessStartedAt.IsZero() {
+			existing.UserProcessStartedAt = c.now()
+			existing.UserProcessStartSource = fastletapi.UserProcessStartRuntimeDirect
+		}
+		if err := c.store.Commit(ctx, existing); err != nil {
+			return nil, err
+		}
+	}
+	if obs.PID > 0 && existing.PID == 0 {
+		existing.PID = obs.PID
+	}
+	return projectSandbox(existing, runtimeObservationFromVM(existing, obs, inspectErr), false), nil
+}
+
+func (c *Coordinator) validatePreparedBoot(prepared PreparedBoot) error {
+	if prepared.Boot.Kind.IsRestore() {
+		if c.vmmState == nil {
+			return fmt.Errorf("%w: VMM engine does not support restore", runtimecontract.ErrRuntimeCapabilityUnavailable)
+		}
+		if prepared.StateFiles == nil {
+			return fmt.Errorf("%w: restore boot requires state files", runtimecontract.ErrInvalidConfig)
+		}
+	}
+	if prepared.AttachedRootDisk == nil && c.storage == nil {
+		return fmt.Errorf("%w: separate writable disk requires InstanceStorage", runtimecontract.ErrInvalidConfig)
+	}
+	return nil
+}
+
+// rollbackPreLaunch releases resources created before VMM launch. If any
+// release fails, the durable record is preserved in InstanceStore for retry.
+func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceRecord, res preparedResources) {
+	var releaseErrs []error
+	if res.infraPrepared && c.infra != nil {
+		if err := c.infra.RemoveInstance(&record.Config); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if res.cgroupCreated && c.cgroups != nil {
+		if err := c.cgroups.RemoveSandbox(record.Config.Identity.SandboxUID); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if res.slotAcquired && c.network != nil {
+		if err := c.network.Release(ctx, c.networkOwner(record.Config.Identity)); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if record.SeparateDisk != nil && c.storage != nil {
+		if err := c.storage.Release(ctx, record.SeparateDisk.Ref); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if err := c.artifacts.ReleaseBoot(ctx, record.Attempt); err != nil {
+		releaseErrs = append(releaseErrs, err)
+	}
+	if len(releaseErrs) == 0 {
+		_ = c.store.Forget(ctx, record.Config.Identity)
+	}
+}
+
+// rollbackPostLaunch stops and cleans up a failed or unverified launch. If
+// exit cannot be confirmed, it fences the record instead of releasing resources.
+func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord) {
+	err := c.teardownRecord(ctx, record, false, nil, false, "")
+	if err != nil && errors.Is(err, ErrExitUnconfirmed) {
+		record.RecoveryRequired = true
+		record.BootRecoveryPending = true
+		_ = c.store.Commit(ctx, record)
+	}
+}
+
+// InspectSandbox observes one exact Sandbox attempt without side effects.
+func (c *Coordinator) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	if identity.SandboxUID == "" {
+		return nil, fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return nil, err
+	}
+	record, found, err := c.lookupExact(ctx, identity)
+	if err != nil {
+		return nil, err
+	}
+	if !found || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return nil, runtimecontract.ErrSandboxNotFound
+	}
+	return c.observeRecord(ctx, record, false), nil
+}
+
+// ListSandboxes returns the complete, scoped read-only inventory of managed
+// Sandbox attempts. Any unreadable InstanceStore entry fails the entire call
+// so callers never mistake a missing entry for an orphan.
+func (c *Coordinator) ListSandboxes(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
+	records, err := c.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].Config.Identity.SandboxUID < records[j].Config.Identity.SandboxUID
+	})
+	sandboxes := make([]*runtimecontract.Sandbox, 0, len(records))
+	for _, record := range records {
+		sandboxes = append(sandboxes, c.observeRecord(ctx, record, false))
+	}
+	return sandboxes, nil
+}
+
+func (c *Coordinator) observeRecord(ctx context.Context, record InstanceRecord, recovered bool) *runtimecontract.Sandbox {
+	if record.Phase == InstancePhaseTerminalFailed {
+		return projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), recovered)
+	}
+	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	if inspectErr == nil && obs.PID > 0 {
+		record.PID = obs.PID
+	}
+	return projectSandbox(record, runtimeObservationFromVM(record, obs, inspectErr), recovered)
+}
+
+// DeleteSandbox verifies the exact SandboxIdentity inside the deletion
+// boundary before any side effect, stops and cleans up the owned VM, releases
+// every owned resource through its manager, and forgets the record only after
+// all releases succeed. For an already-released TerminalFailed record,
+// DeleteSandbox acts as the Controller's acknowledgement and forgets it.
+func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return fmt.Errorf("%w: delete target %s does not match durable attempt",
+			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	if record.Phase == InstancePhaseTerminalFailed && record.ResourcesReleased {
+		return c.store.Forget(ctx, identity)
+	}
+	return c.teardownRecord(ctx, record, false, nil, false, "")
+}
+
+// teardownRecord executes the shared FSEP-0006 cleanup pipeline:
+//
+//	Stop (unless exit already confirmed) -> [Commit TerminalFailed] ->
+//	[RetireOwner] -> VMM.Cleanup -> Release(infra, cgroup, slot, disk, boot) ->
+//	[Commit ResourcesReleased | Forget]
+func (c *Coordinator) teardownRecord(
+	ctx context.Context,
+	record InstanceRecord,
+	alreadyExited bool,
+	retireOwner runtimecontract.RetireOwner,
+	retainTerminal bool,
+	terminalMessage string,
+) error {
+	if !alreadyExited {
+		if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
+			return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
+		}
+	}
+
+	if retainTerminal && record.Phase != InstancePhaseTerminalFailed {
+		record.Phase = InstancePhaseTerminalFailed
+		if terminalMessage != "" {
+			record.FailureMessage = terminalMessage
+		}
+		record.RecoveryRequired = false
+		record.BootRecoveryPending = false
+		record.CaptureFenced = false
+		if err := c.store.Commit(ctx, record); err != nil {
+			return err
+		}
+	}
+
+	if retireOwner != nil {
+		obs := runtimecontract.RuntimeObservation{
+			State:   runtimecontract.ObservationExitedConfirmed,
+			Message: record.FailureMessage,
+		}
+		if record.Phase == InstancePhaseTerminalFailed {
+			obs.State = runtimecontract.ObservationTerminalFailed
+		}
+		if err := retireOwner(ctx, projectSandbox(record, obs, true)); err != nil {
+			return err
+		}
+	}
+
+	if err := c.vmm.Cleanup(ctx, record.Attempt); err != nil {
+		return err
+	}
+	if err := c.releaseOwnedResources(ctx, record); err != nil {
+		return err
+	}
+
+	if retainTerminal {
+		record.ResourcesReleased = true
+		record.PID = 0
+		record.Allocation = fastletapi.RuntimeAllocation{}
+		return c.store.Commit(ctx, record)
+	}
+	return c.store.Forget(ctx, record.Config.Identity)
+}
+
+func (c *Coordinator) releaseOwnedResources(ctx context.Context, record InstanceRecord) error {
+	var releaseErrs []error
+	if c.infra != nil {
+		if err := c.infra.RemoveInstance(&record.Config); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if c.cgroups != nil {
+		if err := c.cgroups.RemoveSandbox(record.Config.Identity.SandboxUID); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if c.network != nil {
+		if err := c.network.Release(ctx, c.networkOwner(record.Config.Identity)); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if record.SeparateDisk != nil && c.storage != nil {
+		if err := c.storage.Release(ctx, record.SeparateDisk.Ref); err != nil {
+			releaseErrs = append(releaseErrs, err)
+		}
+	}
+	if err := c.artifacts.ReleaseBoot(ctx, record.Attempt); err != nil {
+		releaseErrs = append(releaseErrs, err)
+	}
+	return errors.Join(releaseErrs...)
+}

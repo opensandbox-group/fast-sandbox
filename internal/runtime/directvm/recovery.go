@@ -1,0 +1,480 @@
+package directvm
+
+import (
+	"context"
+	"fmt"
+	"sort"
+
+	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
+)
+
+type recoveredEntry struct {
+	sandbox   *runtimecontract.Sandbox
+	slotOwner fastletnetwork.Owner
+	hasSlot   bool
+}
+
+// Recover reconciles the Pod-scoped inventory after a Fastlet restart:
+//   - Any unreadable InstanceStore inventory aborts before destructive network
+//     slot reconciliation runs.
+//   - Verified, unfenced attempts restore artifact protection and are adopted.
+//   - Known-owner fenced or uncertain attempts restore artifact protection,
+//     retain any separate disk and verified bound slot owner, and are returned
+//     with RecoveryRequired=true so Fastlet preserves capacity and cache pins.
+//   - Confirmed exits complete RetireOwner before VMM.Cleanup and resource
+//     release; required terminal records survive resource release until
+//     Controller acknowledgement via DeleteSandbox.
+func (c *Coordinator) Recover(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	records, err := c.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].Config.Identity.SandboxUID < records[j].Config.Identity.SandboxUID
+	})
+
+	recovered := make([]*runtimecontract.Sandbox, 0, len(records))
+	activeSlotOwners := make([]fastletnetwork.Owner, 0, len(records))
+
+	for _, rec := range records {
+		entry, err := c.recoverRecord(ctx, rec, retireOwner)
+		if err != nil {
+			return nil, err
+		}
+		if entry.sandbox != nil {
+			recovered = append(recovered, entry.sandbox)
+		}
+		if entry.hasSlot {
+			activeSlotOwners = append(activeSlotOwners, entry.slotOwner)
+		}
+	}
+
+	if c.network != nil {
+		if err := c.network.Reconcile(ctx, activeSlotOwners); err != nil {
+			return nil, err
+		}
+	}
+	return recovered, nil
+}
+
+func (c *Coordinator) recoverRecord(
+	ctx context.Context,
+	record InstanceRecord,
+	retireOwner runtimecontract.RetireOwner,
+) (recoveredEntry, error) {
+	uid := record.Config.Identity.SandboxUID
+	unlock, err := c.lockSandbox(ctx, uid)
+	if err != nil {
+		return recoveredEntry{}, err
+	}
+	defer unlock()
+
+	// Re-read inside the per-UID lock so we act on the latest committed state.
+	latest, found, err := c.lookupCurrent(ctx, uid)
+	if err != nil {
+		return recoveredEntry{}, err
+	}
+	if !found {
+		return recoveredEntry{}, nil
+	}
+	record = latest
+
+	switch record.Phase {
+	case InstancePhaseTerminalFailed:
+		return c.recoverTerminalFailedLocked(ctx, record, retireOwner)
+	case InstancePhasePreparing:
+		return c.recoverPreparingLocked(ctx, record, retireOwner)
+	default:
+		return c.recoverActiveLocked(ctx, record, retireOwner)
+	}
+}
+
+func (c *Coordinator) recoverTerminalFailedLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	retireOwner runtimecontract.RetireOwner,
+) (recoveredEntry, error) {
+	if record.ResourcesReleased {
+		return recoveredEntry{
+			sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
+		}, nil
+	}
+
+	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
+	if err := c.teardownRecord(ctx, record, alreadyExited, retireOwner, true, record.FailureMessage); err != nil {
+		return recoveredEntry{}, err
+	}
+	record.ResourcesReleased = true
+	record.PID = 0
+	record.Allocation = fastletapi.RuntimeAllocation{}
+	return recoveredEntry{
+		sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
+	}, nil
+}
+
+// recoverPreparingLocked reconciles an attempt that crashed before Starting
+// was persisted (including a lost PrepareBoot result where record.Prepared is
+// nil). RecoverBoot rediscovers any attached joint devices by attempt+source
+// before ReleaseBoot cleans them up.
+func (c *Coordinator) recoverPreparingLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	retireOwner runtimecontract.RetireOwner,
+) (recoveredEntry, error) {
+	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
+		return recoveredEntry{}, err
+	}
+	if err := c.teardownRecord(ctx, record, false, retireOwner, false, ""); err != nil {
+		return recoveredEntry{}, err
+	}
+	return recoveredEntry{}, nil
+}
+
+func (c *Coordinator) recoverActiveLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	retireOwner runtimecontract.RetireOwner,
+) (recoveredEntry, error) {
+	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+
+	// Resolve interrupted capture fences before classifying the attempt.
+	if c.hasCaptureEvidence(record, obs, inspectErr) {
+		resolvedObs, resolvedErr, hold, err := c.recoverInterruptedCaptureLocked(ctx, &record, obs, inspectErr)
+		if err != nil {
+			return recoveredEntry{}, err
+		}
+		if hold {
+			return c.holdFencedAttemptLocked(ctx, record, resolvedObs, resolvedErr)
+		}
+		obs, inspectErr = resolvedObs, resolvedErr
+	}
+
+	if inspectErr == nil && obs.State == VMProcessExited {
+		return c.recoverConfirmedExitLocked(ctx, record, obs, retireOwner)
+	}
+	if isAdoptableRunning(record, obs, inspectErr) {
+		return c.adoptVerifiedRunningLocked(ctx, record, obs)
+	}
+	return c.holdFencedAttemptLocked(ctx, record, obs, inspectErr)
+}
+
+func (c *Coordinator) hasCaptureEvidence(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	if inspectErr == nil && obs.State == VMProcessExited {
+		return false
+	}
+	return record.CaptureFenced || (inspectErr == nil && (obs.CaptureInFlight || obs.State == VMProcessPaused))
+}
+
+func (c *Coordinator) recoverInterruptedCaptureLocked(
+	ctx context.Context,
+	record *InstanceRecord,
+	obs VMObservation,
+	inspectErr error,
+) (VMObservation, error, bool, error) {
+	if c.vmmState == nil {
+		return obs, inspectErr, true, nil
+	}
+	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+		record.CaptureFenced = true
+		return obs, recErr, true, nil
+	}
+	if record.CaptureFenced {
+		record.CaptureFenced = false
+		if err := c.store.Commit(ctx, *record); err != nil {
+			return VMObservation{}, nil, false, err
+		}
+	}
+	nextObs, nextErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(*record))
+	return nextObs, nextErr, false, nil
+}
+
+func (c *Coordinator) recoverConfirmedExitLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+	retireOwner runtimecontract.RetireOwner,
+) (recoveredEntry, error) {
+	retainTerminal := record.Phase == InstancePhaseRunning || record.PID > 0
+	msg := obs.Message
+	if msg == "" {
+		msg = "sandbox VMM exited before recovery"
+	}
+	if err := c.teardownRecord(ctx, record, true, retireOwner, retainTerminal, msg); err != nil {
+		return recoveredEntry{}, err
+	}
+	if !retainTerminal {
+		return recoveredEntry{}, nil
+	}
+	record.Phase = InstancePhaseTerminalFailed
+	record.FailureMessage = msg
+	record.ResourcesReleased = true
+	record.PID = 0
+	record.Allocation = fastletapi.RuntimeAllocation{}
+	return recoveredEntry{
+		sandbox: projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), true),
+	}, nil
+}
+
+func isAdoptableRunning(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	return inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified &&
+		!obs.CaptureInFlight && !record.RecoveryRequired && !record.BootRecoveryPending && !record.CaptureFenced
+}
+
+func (c *Coordinator) adoptVerifiedRunningLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+) (recoveredEntry, error) {
+	if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+		return recoveredEntry{}, err
+	}
+	slotOwner, hasSlot, err := c.verifiedSlotOwner(record)
+	if err != nil {
+		return recoveredEntry{}, err
+	}
+	if record.Phase != InstancePhaseRunning || (obs.PID > 0 && record.PID != obs.PID) {
+		record.Phase = InstancePhaseRunning
+		if obs.PID > 0 {
+			record.PID = obs.PID
+		}
+		if record.UserProcessStartedAt.IsZero() {
+			record.UserProcessStartedAt = c.now()
+			record.UserProcessStartSource = fastletapi.UserProcessStartExistingRuntime
+		}
+		if err := c.store.Commit(ctx, record); err != nil {
+			return recoveredEntry{}, err
+		}
+	}
+	return recoveredEntry{
+		sandbox:   projectSandbox(record, runtimeObservationFromVM(record, obs, nil), true),
+		slotOwner: slotOwner,
+		hasSlot:   hasSlot,
+	}, nil
+}
+
+func (c *Coordinator) holdFencedAttemptLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+	inspectErr error,
+) (recoveredEntry, error) {
+	if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+		return recoveredEntry{}, err
+	}
+	slotOwner, hasSlot, err := c.verifiedSlotOwner(record)
+	if err != nil {
+		return recoveredEntry{}, err
+	}
+
+	record.RecoveryRequired = true
+	if record.Phase == InstancePhaseStarting && (inspectErr != nil || !obs.BootVerified) {
+		record.BootRecoveryPending = true
+	}
+	if err := c.store.Commit(ctx, record); err != nil {
+		return recoveredEntry{}, err
+	}
+	return recoveredEntry{
+		sandbox:   projectSandbox(record, runtimeObservationFromVM(record, obs, inspectErr), true),
+		slotOwner: slotOwner,
+		hasSlot:   hasSlot,
+	}, nil
+}
+
+func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *InstanceRecord) error {
+	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
+		return err
+	}
+	if record.SeparateDisk != nil && c.storage != nil {
+		recoveredDisk, err := c.storage.Recover(ctx, record.SeparateDisk.Ref)
+		if err != nil {
+			return err
+		}
+		record.SeparateDisk = &recoveredDisk
+	}
+	if c.infra != nil {
+		if preparedInfra, err := c.infra.RecoverInstance(ctx, &record.Config); err == nil {
+			record.InfraServices = preparedInfra.Services
+			record.InfraDiagnostics = preparedInfra.Diagnostics
+		}
+	}
+	return nil
+}
+
+func (c *Coordinator) verifiedSlotOwner(record InstanceRecord) (fastletnetwork.Owner, bool, error) {
+	if c.network == nil {
+		return fastletnetwork.Owner{}, false, nil
+	}
+	slot, exists := c.network.Lookup(record.Config.Identity.SandboxUID)
+	if !exists {
+		return fastletnetwork.Owner{}, false, nil
+	}
+	expected := c.networkOwner(record.Config.Identity)
+	if !slot.Owner.Equal(expected) {
+		return fastletnetwork.Owner{}, false, fmt.Errorf("%w: bound slot %s does not belong to sandbox %s attempt",
+			ErrIdentityMismatch, slot.ID, record.Config.Identity.SandboxUID)
+	}
+	return expected, true, nil
+}
+
+// ReconcileSandbox retries live recovery for a fenced attempt addressed by its
+// complete SandboxIdentity, clearing RecoveryRequired/CaptureFenced/BootRecoveryPending
+// once ownership and boot are verified, or committing TerminalFailed if the
+// attempt exited.
+func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return runtimecontract.ErrSandboxNotFound
+	}
+	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return fmt.Errorf("%w: reconcile target %s does not match durable attempt",
+			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	if record.Phase == InstancePhaseTerminalFailed {
+		return nil
+	}
+
+	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	if record.CaptureFenced || (inspectErr == nil && (obs.CaptureInFlight || obs.State == VMProcessPaused)) {
+		if inspectErr == nil && obs.State == VMProcessExited {
+			return c.commitExitedTerminalFailureLocked(ctx, record, obs.Message)
+		}
+		if c.vmmState == nil {
+			return ErrCaptureFenced
+		}
+		if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+			return recErr
+		}
+		record.CaptureFenced = false
+		if err := c.store.Commit(ctx, record); err != nil {
+			return err
+		}
+		obs, inspectErr = c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	}
+
+	if inspectErr != nil {
+		return inspectErr
+	}
+	switch obs.State {
+	case VMProcessExited:
+		return c.commitExitedTerminalFailureLocked(ctx, record, obs.Message)
+	case VMProcessRunning:
+		if !obs.BootVerified || obs.CaptureInFlight {
+			return fmt.Errorf("%w: sandbox %s boot not yet verified", ErrRecoveryRequired, identity.SandboxUID)
+		}
+		if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+			return err
+		}
+		record.Phase = InstancePhaseRunning
+		if obs.PID > 0 {
+			record.PID = obs.PID
+		}
+		record.RecoveryRequired = false
+		record.BootRecoveryPending = false
+		record.CaptureFenced = false
+		return c.store.Commit(ctx, record)
+	default:
+		return fmt.Errorf("%w: sandbox %s observation is %s", ErrRecoveryRequired, identity.SandboxUID, obs.State)
+	}
+}
+
+func (c *Coordinator) commitExitedTerminalFailureLocked(ctx context.Context, record InstanceRecord, message string) error {
+	if message == "" {
+		message = "sandbox VMM exited during recovery"
+	}
+	record.Phase = InstancePhaseTerminalFailed
+	record.FailureMessage = message
+	record.PID = 0
+	record.RecoveryRequired = false
+	record.BootRecoveryPending = false
+	record.CaptureFenced = false
+	return c.store.Commit(ctx, record)
+}
+
+// RecordTerminalFailure durably fences an unexpectedly exited or Action-failed
+// attempt before any physical resource is released.
+func (c *Coordinator) RecordTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return runtimecontract.ErrSandboxNotFound
+	}
+	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return fmt.Errorf("%w: terminal failure target %s does not match durable attempt",
+			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	record.Phase = InstancePhaseTerminalFailed
+	record.FailureMessage = message
+	record.RecoveryRequired = false
+	record.BootRecoveryPending = false
+	record.CaptureFenced = false
+	return c.store.Commit(ctx, record)
+}
+
+// CleanupTerminalFailure idempotently reclaims physical resources of a
+// durably failed attempt while preserving its TerminalFailed record until
+// DeleteSandbox acknowledges the Controller's decision.
+func (c *Coordinator) CleanupTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return runtimecontract.ErrSandboxNotFound
+	}
+	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return fmt.Errorf("%w: terminal cleanup target %s does not match durable attempt",
+			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	if record.Phase != InstancePhaseTerminalFailed {
+		return fmt.Errorf("cannot clean terminal failure for sandbox %s in phase %s",
+			identity.SandboxUID, record.Phase)
+	}
+	if record.ResourcesReleased {
+		return nil
+	}
+	return c.teardownRecord(ctx, record, false, nil, true, record.FailureMessage)
+}
