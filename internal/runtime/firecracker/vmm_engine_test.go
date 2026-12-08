@@ -20,6 +20,7 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
+	"fast-sandbox/internal/firecrackervmm"
 	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -139,20 +140,34 @@ func (s *vmmFakeServer) currentState() string {
 
 // vmmFakeProcess implements Process with observable Kill/Wait behavior.
 type vmmFakeProcess struct {
-	pid     int
-	killed  atomic.Bool
-	block   chan struct{} // when non-nil, Wait blocks until closed
-	waitErr error
+	pid      int
+	killed   atomic.Bool
+	block    chan struct{} // when non-nil, Wait blocks until explicitly closed (ignores Kill)
+	exitCh   chan struct{} // default lifecycle channel closed on Kill or SimulateExit
+	exitOnce sync.Once
+	waitErr  error
 }
 
 func (p *vmmFakeProcess) PID() int { return p.pid }
 func (p *vmmFakeProcess) Kill() error {
 	p.killed.Store(true)
+	if p.block == nil && p.exitCh != nil {
+		p.exitOnce.Do(func() { close(p.exitCh) })
+	}
 	return nil
+}
+func (p *vmmFakeProcess) SimulateExit() {
+	if p.exitCh != nil {
+		p.exitOnce.Do(func() { close(p.exitCh) })
+	}
 }
 func (p *vmmFakeProcess) Wait() error {
 	if p.block != nil {
 		<-p.block
+		return p.waitErr
+	}
+	if p.exitCh != nil {
+		<-p.exitCh
 	}
 	return p.waitErr
 }
@@ -195,7 +210,7 @@ func (l *vmmFakeLauncher) start(args []string) (Process, error) {
 		l.nextPID = 4200
 	}
 	l.nextPID++
-	p := &vmmFakeProcess{pid: l.nextPID, block: l.block}
+	p := &vmmFakeProcess{pid: l.nextPID, block: l.block, exitCh: make(chan struct{})}
 	l.procs = append(l.procs, p)
 	return p, nil
 }
@@ -1056,5 +1071,344 @@ func TestVMMEngineCaptureRootfsOnlyAndRecover(t *testing.T) {
 
 		require.NoError(t, engine.RecoverCapture(context.Background(), spec.VM))
 		assert.Equal(t, vmRunning, server.currentState())
+	})
+}
+
+func TestVMMEngineReviewRegressions(t *testing.T) {
+	t.Run("start_and_restore_validate_baked_guest_network", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		server := newVMMFakeServer(t)
+		launcher := &vmmFakeLauncher{}
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:     testVMMConfig(stateRoot),
+			Launcher:   launcher,
+			NewClient:  func(string) *Client { return NewClient(server.socket) },
+			WaitSocket: func(context.Context, string, time.Duration) error { return nil },
+			VerifyBinaryVersion: func(context.Context, string) (string, error) {
+				return managedRootfsCaptureVersion, nil
+			},
+		})
+		t.Cleanup(func() { require.NoError(t, engine.Close()) })
+
+		// Mismatched baked IP must fail both Start and Restore before launching Firecracker.
+		badStart := testStartSpec(t, stateRoot, "sb-bad-net-start")
+		badStart.Slot.PrivateCIDR = "10.200.0.0/24"
+		badStart.Slot.Gateway = "10.200.0.1"
+		badStart.Boot.GuestNetwork = &directvm.GuestNetworkSpec{
+			Iface:   "eth0",
+			IP:      "10.99.0.3",
+			Gateway: "10.99.0.1",
+			Netmask: "255.255.255.0",
+			MTU:     1400,
+		}
+		err := engine.Start(context.Background(), badStart)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Zero(t, launcher.launches)
+
+		badRestore := testStartSpec(t, stateRoot, "sb-bad-net-restore")
+		badRestore.Boot.Kind = directvm.BootKindFull
+		badRestore.Slot.PrivateCIDR = "10.200.0.0/24"
+		badRestore.Slot.Gateway = "10.200.0.1"
+		badRestore.Boot.GuestNetwork = &directvm.GuestNetworkSpec{
+			Iface:   "eth0",
+			IP:      "10.200.0.3",
+			Gateway: "10.200.0.99", // mismatched gateway
+			Netmask: "255.255.255.0",
+		}
+		stateDir := t.TempDir()
+		vmstate := filepath.Join(stateDir, vmstateSnapshotName)
+		memFile := filepath.Join(stateDir, memorySnapshotName)
+		require.NoError(t, os.WriteFile(vmstate, []byte("vmstate"), 0o600))
+		require.NoError(t, os.WriteFile(memFile, []byte("memory"), 0o600))
+
+		err = engine.Restore(context.Background(), badRestore, directvm.VMStateFiles{StatePath: vmstate, MemoryPath: memFile})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Zero(t, launcher.launches)
+
+		// Valid baked network (even with differing MTU) succeeds.
+		okStart := testStartSpec(t, stateRoot, "sb-ok-net-start")
+		okStart.Slot.PrivateCIDR = "10.200.0.0/24"
+		okStart.Slot.Gateway = "10.200.0.1"
+		okStart.Slot.MTU = 1500
+		okStart.Boot.GuestNetwork = &directvm.GuestNetworkSpec{
+			Iface:   "eth0",
+			IP:      "10.200.0.3",
+			Gateway: "10.200.0.1",
+			Netmask: "255.255.255.0",
+			MTU:     1400,
+		}
+		require.NoError(t, engine.Start(context.Background(), okStart))
+		assert.Equal(t, 1, launcher.launches)
+	})
+
+	t.Run("start_rejects_pinned_kernel_sha256_mismatch", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		server := newVMMFakeServer(t)
+		launcher := &vmmFakeLauncher{}
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:     testVMMConfig(stateRoot),
+			Launcher:   launcher,
+			NewClient:  func(string) *Client { return NewClient(server.socket) },
+			WaitSocket: func(context.Context, string, time.Duration) error { return nil },
+			VerifyBinaryVersion: func(context.Context, string) (string, error) {
+				return managedRootfsCaptureVersion, nil
+			},
+		})
+
+		spec := testStartSpec(t, stateRoot, "sb-kernel-toctou")
+		spec.Boot.KernelSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+		err := engine.Start(context.Background(), spec)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Contains(t, err.Error(), "pinned boot kernel digest")
+		assert.Zero(t, launcher.launches)
+	})
+
+	t.Run("reaper_observes_independent_process_exit_without_stop", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		server := newVMMFakeServer(t)
+		launcher := &vmmFakeLauncher{}
+
+		// Simulate Linux zombie behavior if unreaped: signal-0 probe still returns nil.
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			Launcher:     launcher,
+			NewClient:    func(string) *Client { return NewClient(server.socket) },
+			WaitSocket:   func(context.Context, string, time.Duration) error { return nil },
+			ProbeProcess: func(int) error { return nil },
+			VerifyBinaryVersion: func(context.Context, string) (string, error) {
+				return managedRootfsCaptureVersion, nil
+			},
+		})
+		t.Cleanup(func() { require.NoError(t, engine.Close()) })
+
+		spec := testStartSpec(t, stateRoot, "sb-self-exit")
+		require.NoError(t, engine.Start(context.Background(), spec))
+		require.Len(t, launcher.procs, 1)
+
+		// Process exits independently (e.g., guest shutdown or OOM); API becomes unreachable.
+		server.failPath["GET /"] = http.StatusServiceUnavailable
+		launcher.procs[0].SimulateExit()
+
+		require.Eventually(t, func() bool {
+			obs, err := engine.Inspect(context.Background(), spec.VM, spec.Boot)
+			return err == nil && obs.State == directvm.VMProcessExited
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("stop_keeps_unattributed_vm_fenced_when_api_unreachable", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		uid := "sb-unattributed"
+		dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		id := testIdentity(uid)
+		sock := filepath.Join(dir, "vmm.sock")
+		require.NoError(t, os.WriteFile(sock, []byte("stale"), 0o600))
+		require.NoError(t, saveState(dir, &SandboxState{
+			Config:     fastletapi.RuntimeSandboxConfig{Identity: id},
+			Phase:      PhaseStarting,
+			PID:        0,
+			APIAddress: sock,
+		}))
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config: testVMMConfig(stateRoot),
+			// Neither RuntimeCgroups nor NodeCleanup is configured.
+		})
+
+		err := engine.Stop(context.Background(), directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: sock})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot confirm firecracker process absent")
+
+		// Nonexistent sandbox with nothing on disk stays idempotent.
+		ghostID := testIdentity("sb-ghost-stop")
+		require.NoError(t, engine.Stop(context.Background(), directvm.VMRef{
+			Identity: ghostID,
+			Dir:      filepath.Join(stateRoot, sandboxStateDir, ghostID.SandboxUID),
+		}))
+
+		// With NodeCleanup confirming absence, Stop succeeds for the unattributed attempt.
+		cleanup := &fakeNodeCleanup{}
+		engineWithCleanup := NewVMMEngine(VMMEngineConfig{
+			Config:      testVMMConfig(stateRoot),
+			NodeCleanup: cleanup,
+		})
+		require.NoError(t, engineWithCleanup.Stop(context.Background(), directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: sock}))
+		assert.Equal(t, []string{truncatedSandboxID(uid)}, cleanup.calls)
+	})
+
+	t.Run("same_pod_restart_uses_persisted_managed_vmm_jail_root", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		uid := "sb-managed-jail"
+		dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+
+		managedBin := "/opt/vmm/1.16.1/firecracker-1.16.1"
+		managedJailer := "/opt/vmm/1.16.1/jailer-1.16.1"
+		managedRoot := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), filepath.Base(managedBin), truncatedSandboxID(uid))
+		require.NoError(t, os.MkdirAll(managedRoot, 0o750))
+
+		server := newVMMFakeServer(t)
+		server.state = vmRunning
+		jailedSock := filepath.Join(managedRoot, "api.sock")
+		require.NoError(t, os.WriteFile(jailedSock, []byte("placeholder"), 0o600))
+
+		id := testIdentity(uid)
+		persisted := &SandboxState{
+			VMM: &firecrackervmm.Selection{
+				Version:    managedRootfsCaptureVersion,
+				BinaryPath: managedBin,
+				JailerPath: managedJailer,
+			},
+			Config:     fastletapi.RuntimeSandboxConfig{Identity: id},
+			Phase:      PhaseRunning,
+			PID:        5150,
+			APIAddress: filepath.Join(dir, "vmm.sock"),
+		}
+		require.NoError(t, saveState(dir, persisted))
+
+		cfg := testVMMConfig(stateRoot)
+		cfg.BinaryPath = "/usr/local/bin/firecracker-default"
+		cfg.JailerPath = "/usr/local/bin/jailer-default"
+
+		var dialedEndpoint string
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config: cfg,
+			NewClient: func(ep string) *Client {
+				dialedEndpoint = ep
+				return NewClient(server.socket)
+			},
+		})
+
+		// Inspect after restart (empty e.instances) resolves persisted.VMM's jail socket.
+		obs, err := engine.Inspect(context.Background(), directvm.VMRef{
+			Identity:        id,
+			Dir:             dir,
+			ControlEndpoint: filepath.Join(dir, "vmm.sock"),
+		}, directvm.BootParameters{Kind: directvm.BootKindFull})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessRunning, obs.State)
+		assert.Equal(t, jailedSock, dialedEndpoint)
+
+		// buildRootfsLease threads the resolved jailed socket into productionCaptureLease.
+		lease, _ := engine.buildRootfsLease(persisted, jailedSock, nil, nil, captureRecord{}, nil)
+		prodLease, ok := lease.(*productionCaptureLease)
+		require.True(t, ok)
+		assert.Equal(t, jailedSock, prodLease.resolvedAPIAddress(persisted))
+		prodLease.apiAddress = ""
+		assert.Equal(t, persisted.APIAddress, prodLease.resolvedAPIAddress(persisted))
+
+		// Cleanup after restart (empty e.instances) removes the persisted.VMM jail root.
+		require.NoError(t, engine.Cleanup(context.Background(), directvm.VMRef{
+			Identity:        id,
+			Dir:             dir,
+			ControlEndpoint: filepath.Join(dir, "vmm.sock"),
+		}))
+		assert.NoDirExists(t, filepath.Dir(managedRoot))
+	})
+
+	t.Run("prepare_restore_jail_preserves_native_rootfs_inode", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		diskDir := filepath.Join(stateRoot, sandboxStateDir, "sb-restore-inode")
+		require.NoError(t, os.MkdirAll(diskDir, 0o750))
+		diskPath := filepath.Join(diskDir, instanceRootfsName)
+		require.NoError(t, os.WriteFile(diskPath, []byte("native-disk"), 0o640))
+
+		snapDir := filepath.Join(stateRoot, "snap-src")
+		require.NoError(t, os.MkdirAll(snapDir, 0o750))
+		vmstate := filepath.Join(snapDir, vmstateSnapshotName)
+		mem := filepath.Join(snapDir, memorySnapshotName)
+		require.NoError(t, os.WriteFile(vmstate, []byte("vmstate"), 0o600))
+		require.NoError(t, os.WriteFile(mem, []byte("memory"), 0o600))
+
+		engine := NewVMMEngine(VMMEngineConfig{Config: testVMMConfig(stateRoot)})
+		jailRoot, apiAddr, err := engine.prepareRestoreJail("sb-restore-inode", "/usr/bin/firecracker", "/usr/bin/jailer", diskPath, vmstate, mem, rootfsImageName, false)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(jailRoot, "api.sock"), apiAddr)
+
+		origInfo, err := os.Stat(diskPath)
+		require.NoError(t, err)
+		jailedInfo, err := os.Stat(filepath.Join(jailRoot, rootfsImageName))
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(origInfo, jailedInfo), "jailed native rootfs must share the exact same inode as spec.Disk.Path")
+	})
+
+	t.Run("recover_capture_journal_enforces_staging_boundary_and_cleanup_pack", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		podUID := "pod-1"
+		stagingRoot := filepath.Join(stateRoot, snapshotStagingDir, podUID)
+
+		// Outside staging root must be rejected (never removed).
+		outsideDir := filepath.Join(t.TempDir(), "outside-staging")
+		require.NoError(t, os.MkdirAll(outsideDir, 0o700))
+		id := testIdentity("sb-boundary")
+		vmDir := filepath.Join(stateRoot, sandboxStateDir, id.SandboxUID)
+		require.NoError(t, os.MkdirAll(vmDir, 0o750))
+		jOutside, err := newCaptureJournal(filepath.Join(vmDir, "rootfs-capture"), captureRecord{
+			Backend:     captureBackendNative,
+			FileDevice:  1,
+			FileInode:   1001,
+			Owner:       &id,
+			Incarnation: "boot-1/4201/1",
+			Device:      "/dev/null",
+			Staging:     outsideDir,
+			Request: guestcontrol.Request{
+				Protocol:    guestcontrol.Protocol,
+				Epoch:       "epoch-out",
+				Generation:  1,
+				OperationID: "snap-out",
+				LeaseMillis: 10000,
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, jOutside.Record(captureAborted))
+
+		var cleanupPackArgs [][]string
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:      testVMMConfig(stateRoot),
+			PodUID:      podUID,
+			StagingRoot: stagingRoot,
+			RunFSBVM: func(_ context.Context, args []string, _ []byte) ([]byte, error) {
+				cleanupPackArgs = append(cleanupPackArgs, append([]string(nil), args...))
+				return nil, nil
+			},
+		})
+		err = engine.RecoverCapture(context.Background(), directvm.VMRef{Identity: id, Dir: vmDir})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "outside staging root")
+		assert.DirExists(t, outsideDir, "staging path outside Pod staging root must not be removed")
+
+		// Inside staging root with .pack-resources-active runs fsb-vm cleanup-pack first.
+		insideDir := filepath.Join(stagingRoot, "snap-in")
+		require.NoError(t, os.MkdirAll(insideDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(insideDir, ".pack-resources-active"), []byte("1"), 0o600))
+		require.NoError(t, os.RemoveAll(filepath.Join(vmDir, "rootfs-capture")))
+		jInside, err := newCaptureJournal(filepath.Join(vmDir, "rootfs-capture"), captureRecord{
+			Backend:     captureBackendNative,
+			FileDevice:  1,
+			FileInode:   1001,
+			Owner:       &id,
+			Incarnation: "boot-1/4201/1",
+			Device:      "/dev/null",
+			Staging:     insideDir,
+			Request: guestcontrol.Request{
+				Protocol:    guestcontrol.Protocol,
+				Epoch:       "epoch-in",
+				Generation:  1,
+				OperationID: "snap-in",
+				LeaseMillis: 10000,
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, jInside.Record(captureAborted))
+
+		require.NoError(t, engine.RecoverCapture(context.Background(), directvm.VMRef{Identity: id, Dir: vmDir}))
+		require.Len(t, cleanupPackArgs, 1)
+		assert.Contains(t, cleanupPackArgs[0], "cleanup-pack")
+		assert.NoDirExists(t, insideDir)
 	})
 }

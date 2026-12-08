@@ -31,6 +31,7 @@ import (
 type backendPublishAgent struct {
 	fakeAgentClient
 	mu        sync.Mutex
+	onPublish func(dir string)
 	published []struct {
 		kind string
 		key  string
@@ -40,6 +41,9 @@ type backendPublishAgent struct {
 func (a *backendPublishAgent) Health(context.Context) error { return nil }
 
 func (a *backendPublishAgent) PublishImage(_ context.Context, _, kind, key, dir string) (PublishOutcome, error) {
+	if a.onPublish != nil {
+		a.onPublish(dir)
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, snapshotManifestName))
 	if err != nil {
 		return PublishOutcome{}, err
@@ -276,7 +280,7 @@ func TestFirecrackerBackendAdapters(t *testing.T) {
 		require.NoError(t, err)
 		assert.FileExists(t, cut.Ref)
 		assert.Equal(t, ArtifactProviderNative, cut.Provider)
-		assert.NotEmpty(t, cut.Digest)
+		assert.Empty(t, cut.Digest, "SHA-256 hashing is deferred outside the VM pause window")
 		assert.Equal(t, int64(len("cached-image-data")), cut.SizeBytes)
 
 		require.NoError(t, adapter.Release(context.Background(), attached.Ref))
@@ -599,4 +603,168 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	assert.ErrorIs(t, err, runtimecontract.ErrSandboxNotFound)
 	assert.NoDirExists(t, filepath.Join(stateRoot, sandboxStateDir, id2.SandboxUID))
 	assert.NoDirExists(t, filepath.Join(stateRoot, sandboxStateDir, legacyID.SandboxUID))
+}
+
+func TestFirecrackerBackendRootfsOnlyProvenanceAndPostResumeDigest(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
+
+	stateRoot := t.TempDir()
+	vmmDir := filepath.Join(stateRoot, "vmm")
+	require.NoError(t, os.MkdirAll(filepath.Join(vmmDir, "versions", managedRootfsCaptureVersion), 0o750))
+	prevVMMDir, prevStateRoot := standardVMMDir, standardFirecrackerStateRoot
+	t.Cleanup(func() {
+		standardVMMDir = prevVMMDir
+		standardFirecrackerStateRoot = prevStateRoot
+	})
+	standardVMMDir = vmmDir
+	standardFirecrackerStateRoot = stateRoot
+	kernel := filepath.Join(t.TempDir(), "vmlinux-6.1")
+	require.NoError(t, os.WriteFile(kernel, []byte("fake-kernel"), 0o644))
+
+	// Template built on CPU A (GenuineIntel); booted on host CPU B (AuthenticAMD).
+	tmplDoc := testBootManifestDoc(t, true, nil)
+	tmplDoc["guestControl"] = map[string]any{
+		"protocol":      guestcontrol.Protocol,
+		"transport":     "vsock",
+		"port":          1234,
+		"helperVersion": "v1",
+	}
+	tmplDoc["compatibility"] = map[string]any{
+		"cpuArch":            artifacts.HostCPUArch(),
+		"vendor":             "GenuineIntel",
+		"cpuFamily":          6,
+		"cpuModel":           85,
+		"cpuStepping":        7,
+		"cpuModelName":       "Intel Builder CPU A",
+		"cpuTemplate":        "None",
+		"firecrackerVersion": managedRootfsCaptureVersion,
+		"hostKernel":         "5.15.0-builder",
+	}
+	seedNativeCacheEntry(t, stateRoot, "rootfs-cpu-a:v1", tmplDoc, true, true)
+
+	hostCPUB := artifacts.CPUIdentity{
+		Vendor:    "AuthenticAMD",
+		Family:    25,
+		Model:     17,
+		Stepping:  1,
+		ModelName: "AMD Runtime Host B",
+	}
+
+	server := newVMMFakeServer(t)
+	launcher := &vmmFakeLauncher{}
+	guest := &fakeRootfsGuest{epoch: "epoch-prov", generation: 1}
+	netMgr := newTestMultiSlotNetworkManager(t, 2)
+	var publishedManifestRaw []byte
+	agent := &backendPublishAgent{}
+
+	profile := testFirecrackerProfile(stateRoot, vmmDir)
+	assembled, err := OpenBackend(context.Background(), BackendConfig{
+		Profile:           profile,
+		FastletPodUID:     "pod-prov",
+		FastletNamespace:  "tenant-a",
+		NetworkManager:    netMgr,
+		AgentClient:       agent,
+		BoundedRootfsBoot: true,
+		ProcessRunner:     launcher,
+		NewClient:         func(string) *Client { return NewClient(server.socket) },
+		WaitSocket:        func(context.Context, string, time.Duration) error { return nil },
+		CheckStorage:      func(context.Context, string) error { return nil },
+		VerifyBinaryVersion: func(context.Context, string) (string, error) {
+			return managedRootfsCaptureVersion, nil
+		},
+		HostCPUIdentity: func() artifacts.CPUIdentity { return hostCPUB },
+		SelectVMM: func(_ context.Context, version string) (*firecrackervmm.Selection, error) {
+			if version == "" {
+				version = managedRootfsCaptureVersion
+			}
+			return &firecrackervmm.Selection{
+				Version:    version,
+				BinaryPath: filepath.Join(vmmDir, "versions", managedRootfsCaptureVersion, "firecracker"),
+			}, nil
+		},
+		FixedFirecrackerVersion: func() string { return managedRootfsCaptureVersion },
+		ResolveRootfsKernel:     func(artifacts.VMManifest) (string, error) { return kernel, nil },
+		SnapshotFree:            func(string) int64 { return 20 << 30 },
+		RootfsCaptureHooks: &rootfsCaptureHooks{
+			qualifySource: func(context.Context, *SandboxState, artifacts.VMManifest, *Client) (string, error) {
+				return "boot-prov/4201/1", nil
+			},
+			openGuest: func(context.Context, *SandboxState, artifacts.VMManifest, *Client) (rootfsCaptureGuest, guestcontrol.Response, error) {
+				return guest, guestcontrol.Response{
+					Protocol:       guestcontrol.Protocol,
+					Epoch:          guest.epoch,
+					Generation:     guest.generation,
+					HelperVersion:  "v1",
+					ProtectedMount: "/",
+					Filesystem:     rootfsFilesystem,
+					MaxLeaseMillis: 30000,
+				}, nil
+			},
+			buildLease: func(_ *SandboxState, client *Client, _ *os.File, _ captureRecord, journal *captureJournal) (rootfsCaptureLease, captureRecoveryTarget) {
+				l := &fakeRootfsLease{client: client, journal: journal}
+				return l, l
+			},
+			preFlush: func(context.Context, *os.File, bool, string, string) error { return nil },
+			flush:    func(*os.File, bool) error { return nil },
+			nativeID: func(*os.File) (uint64, uint64, error) { return 1, 777, nil },
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, assembled.Close()) })
+
+	ctx := context.Background()
+	id := testIdentity("sb-prov")
+	id.FastletPodUID = "pod-prov"
+	_, err = assembled.Backend.Runtime.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "rootfs-cpu-a:v1"},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi", PIDs: 256},
+		},
+	})
+	require.NoError(t, err)
+
+	// Persisted meta.json must carry Host B's BootCompatibility.
+	persisted, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id.SandboxUID))
+	require.NoError(t, err)
+	require.NotNil(t, persisted.BootCompatibility)
+	assert.Equal(t, "AuthenticAMD", persisted.BootCompatibility.Vendor)
+	assert.Equal(t, "AMD Runtime Host B", persisted.BootCompatibility.CPUModelName)
+
+	// Capturing a Full template from this RootfsOnly-booted VM must stamp Host B's
+	// compatibility (not builder CPU A) in the staged/published manifest.json.
+	fullStaging := filepath.Join(stateRoot, snapshotStagingDir, "pod-prov", "snap-full-host-b")
+	agent.onPublish = func(stagingDir string) {
+		if stagingDir == fullStaging {
+			publishedManifestRaw, _ = os.ReadFile(filepath.Join(stagingDir, snapshotManifestName))
+		}
+	}
+	fullRes, err := assembled.Backend.Capabilities.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		SnapshotID:   "snap-full-host-b",
+		Kind:         fastletapi.SnapshotKindTemplate,
+		Mode:         fastletapi.SnapshotModeFull,
+		TemplateName: "full-from-host-b:v1",
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.SnapshotModeFull, fullRes.Mode)
+	require.NotEmpty(t, publishedManifestRaw)
+	pubManifest, err := artifacts.DecodeVMManifest(publishedManifestRaw)
+	require.NoError(t, err)
+	require.NotNil(t, pubManifest.Compatibility)
+	assert.Equal(t, "AuthenticAMD", pubManifest.Compatibility.Vendor)
+	assert.Equal(t, "AMD Runtime Host B", pubManifest.Compatibility.CPUModelName)
+
+	// Capturing a RootfsOnly template defers SHA-256 hashing outside the pause window
+	// and populates the final verified digest in the published result/manifest.
+	rootfsRes, err := assembled.Backend.Capabilities.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		SnapshotID:   "snap-rootfs-posthash",
+		Kind:         fastletapi.SnapshotKindTemplate,
+		Mode:         fastletapi.SnapshotModeRootfsOnly,
+		TemplateName: "rootfs-posthash:v1",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, fastletapi.SnapshotModeRootfsOnly, rootfsRes.Mode)
+	assert.NotEmpty(t, rootfsRes.ArtifactDigest)
 }

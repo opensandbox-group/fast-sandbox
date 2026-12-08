@@ -18,6 +18,7 @@ import (
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
+	"fast-sandbox/internal/guestcontrol"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
@@ -494,9 +495,11 @@ type fakeOCIPublisher struct {
 	mu              sync.Mutex
 	localConsumable bool
 	prepareErr      error
+	verifyErr       error
 	pushErr         error
 	pushFailTimes   int
 	prepareCalls    int
+	verifyCalls     int
 	pushCalls       int
 	lastManifest    []byte
 	lastDestination string
@@ -533,6 +536,24 @@ func (f *fakeOCIPublisher) PreparePublish(
 		ArtifactDigest:  sum,
 		LocalConsumable: f.localConsumable,
 	}, nil
+}
+
+func (f *fakeOCIPublisher) PreparePublishVerifyDigest(
+	ctx context.Context,
+	artifactsDir, destination string,
+	manifest []byte,
+	creds ocitemplate.CredentialFunc,
+	blobCacheDir string,
+	opts ...ocitemplate.RepositoryOption,
+) (*ocitemplate.PreparedPublish, error) {
+	f.mu.Lock()
+	f.verifyCalls++
+	verifyErr := f.verifyErr
+	f.mu.Unlock()
+	if verifyErr != nil {
+		return nil, verifyErr
+	}
+	return f.PreparePublish(ctx, artifactsDir, destination, manifest, creds, blobCacheDir, opts...)
 }
 
 func (f *fakeOCIPublisher) PushPrepared(
@@ -2377,4 +2398,250 @@ func (v *stubDirectVMM) Capture(ctx context.Context, spec directvm.CaptureSpec) 
 		return v.onCapture(ctx, spec)
 	}
 	return directvm.BootArtifact{SnapshotID: spec.SnapshotID, StagingDir: spec.StagingDir}, nil
+}
+
+func TestArtifactStoreReviewRegressions(t *testing.T) {
+	t.Run("rootfs_only_prepare_boot_populates_boot_compatibility", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, true, nil), true, true)
+
+		hostCPU := artifacts.CPUIdentity{
+			Vendor:    "AuthenticAMD",
+			Family:    25,
+			Model:     17,
+			Stepping:  1,
+			ModelName: "AMD EPYC Host B",
+		}
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.HostCPUIdentity = func() artifacts.CPUIdentity { return hostCPU }
+			cfg.HostKernelRelease = func() string { return "6.6.42-host-b" }
+		})
+
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: artifactTestIdentity("sb-compat", 1, 1),
+			Desired:  fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
+		}
+		src, err := store.ResolveBoot(context.Background(), cfg)
+		require.NoError(t, err)
+
+		prepared, err := store.PrepareBoot(context.Background(), directvm.VMRef{Identity: cfg.Identity}, src, cfg)
+		require.NoError(t, err)
+		require.Equal(t, directvm.BootKindRootfsOnly, prepared.Boot.Kind)
+
+		rawCompat := prepared.Boot.EngineMetadata[engineMetaBootCompatibility]
+		require.NotEmpty(t, rawCompat)
+		var compat artifacts.SnapshotCompatibility
+		require.NoError(t, json.Unmarshal([]byte(rawCompat), &compat))
+		assert.Equal(t, "AuthenticAMD", compat.Vendor)
+		assert.Equal(t, "AMD EPYC Host B", compat.CPUModelName)
+		assert.Equal(t, "6.6.42-host-b", compat.HostKernel)
+		assert.Equal(t, managedRootfsCaptureVersion, compat.FirecrackerVersion)
+	})
+
+	t.Run("direct_spill_cleaned_on_pack_failure_prepack_failure_and_delete", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+		// 1. Pack failure cleans up direct-spill dir.
+		h.fsb.packErr = errors.New("simulated pack ENOSPC")
+		store := h.newStore()
+
+		manifestBytes, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		stagingPackFail := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-pack-fail")
+		require.NoError(t, os.MkdirAll(stagingPackFail, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(stagingPackFail, snapshotManifestName), manifestBytes, 0o640))
+		spillPackFail := filepath.Join(spillRoot, "snap-pack-fail")
+		require.NoError(t, os.MkdirAll(spillPackFail, 0o750))
+		vmstate1 := filepath.Join(spillPackFail, vmstateSnapshotName)
+		mem1 := filepath.Join(spillPackFail, memorySnapshotName)
+		require.NoError(t, os.WriteFile(vmstate1, []byte("vmstate"), 0o600))
+		require.NoError(t, os.WriteFile(mem1, []byte("memory"), 0o600))
+
+		id := artifactTestIdentity("sb-spill", 1, 1)
+		snapID := fastletapi.SnapshotIdentity{Sandbox: id, Namespace: id.Namespace}
+		_, err = store.PublishTemplate(context.Background(), "tmpl-pack-fail", directvm.BootArtifact{
+			SnapshotID:       "snap-pack-fail",
+			SnapshotIdentity: &snapID,
+			Kind:             fastletapi.SnapshotKindTemplate,
+			Mode:             fastletapi.SnapshotModeFull,
+			StagingDir:       stagingPackFail,
+			ManifestRef:      testOCIFullRef,
+			Rootfs:           directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI, Mode: fastletapi.SnapshotModeFull},
+			StateFiles:       &directvm.VMStateFiles{StatePath: vmstate1, MemoryPath: mem1},
+		})
+		require.Error(t, err)
+		assert.NoDirExists(t, spillPackFail, "direct-spill tmpfs dir must be cleaned when fsb-vm pack fails")
+
+		// 2. Pre-pack failure (corrupt manifest) cleans up direct-spill dir.
+		h.fsb.packErr = nil
+		stagingPreFail := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-prefail")
+		require.NoError(t, os.MkdirAll(stagingPreFail, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(stagingPreFail, snapshotManifestName), []byte("{invalid-json"), 0o640))
+		spillPreFail := filepath.Join(spillRoot, "snap-prefail")
+		require.NoError(t, os.MkdirAll(spillPreFail, 0o750))
+		vmstate2 := filepath.Join(spillPreFail, vmstateSnapshotName)
+		require.NoError(t, os.WriteFile(vmstate2, []byte("vmstate"), 0o600))
+
+		_, err = store.PublishTemplate(context.Background(), "tmpl-prefail", directvm.BootArtifact{
+			SnapshotID:       "snap-prefail",
+			SnapshotIdentity: &snapID,
+			Kind:             fastletapi.SnapshotKindTemplate,
+			Mode:             fastletapi.SnapshotModeFull,
+			StagingDir:       stagingPreFail,
+			ManifestRef:      testOCIFullRef,
+			Rootfs:           directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI, Mode: fastletapi.SnapshotModeFull},
+			StateFiles:       &directvm.VMStateFiles{StatePath: vmstate2, MemoryPath: filepath.Join(spillPreFail, memorySnapshotName)},
+		})
+		require.Error(t, err)
+		assert.NoDirExists(t, spillPreFail, "direct-spill tmpfs dir must be cleaned on pre-pack failure")
+
+		// 3. DeleteSnapshotStaging removes any remaining spill dir for the snapshot ID.
+		spillDel := filepath.Join(spillRoot, "snap-del-spill")
+		require.NoError(t, os.MkdirAll(spillDel, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(spillDel, memorySnapshotName), []byte("mem"), 0o600))
+		require.NoError(t, store.DeleteSnapshotStaging(context.Background(), "snap-del-spill"))
+		assert.NoDirExists(t, spillDel)
+	})
+
+	t.Run("recover_publishing_tasks_releases_budget_sweeps_orphans_and_verifies_digests", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+		stagingRoot := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID)
+		blobDigest := strings.Repeat("f", 64)
+		blobPath := filepath.Join(h.stateRoot, "oci/blobs/sha256", blobDigest)
+		require.NoError(t, os.MkdirAll(filepath.Dir(blobPath), 0o750))
+		require.NoError(t, os.WriteFile(blobPath, []byte("blob-bytes"), 0o640))
+
+		// 1. Valid recoverable publishing task.
+		validStaging := filepath.Join(stagingRoot, "snap-rec-valid")
+		artifactsDir := filepath.Join(validStaging, "artifacts", "snapshot_snap-rec-valid")
+		require.NoError(t, os.MkdirAll(filepath.Join(artifactsDir, "manifest"), 0o750))
+		require.NoError(t, os.MkdirAll(filepath.Join(validStaging, ".cache-pins"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(validStaging, ".cache-pins", blobDigest), []byte("pin"), 0o640))
+		manifestBytes, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(validStaging, snapshotManifestName), manifestBytes, 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "manifest", "index.json"), []byte(`{}`), 0o640))
+		sum := artifacts.SHA256Of(manifestBytes)
+		dest := "r.example/templates/base:snap-rec-valid"
+		rec := persistedPublishTask{
+			Identity:       fastletapi.SnapshotIdentity{Sandbox: artifactTestIdentity("sb-rec", 1, 1), Namespace: "tenant-a"},
+			SnapshotID:     "snap-rec-valid",
+			Kind:           fastletapi.SnapshotKindCheckpoint,
+			Mode:           fastletapi.SnapshotModeFull,
+			ProducerPodUID: h.podUID,
+			Destination:    dest,
+			Source:         testOCIFullRef,
+			SizeBytes:      1024,
+			PinBytes:       4096,
+			ArtifactDigest: sum,
+			Published: &ocitemplate.PublishedCheckpoint{
+				Reference:          ocitemplate.Prefix + "r.example/templates/base@sha256:" + sum,
+				Metadata:           json.RawMessage(`{"oci":{}}`),
+				RequiredLocalBlobs: []string{"sha256:" + blobDigest},
+			},
+		}
+		require.NoError(t, writePublishTaskAtomic(validStaging, rec))
+
+		// 2. Abandoned staging without .publish-task.json (with active pack marker + spill).
+		orphanStaging := filepath.Join(stagingRoot, "snap-orphan")
+		require.NoError(t, os.MkdirAll(orphanStaging, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(orphanStaging, ".pack-resources-active"), []byte("1"), 0o600))
+		orphanSpill := filepath.Join(spillRoot, "snap-orphan")
+		require.NoError(t, os.MkdirAll(orphanSpill, 0o750))
+
+		// 3. Staging referenced by an active rootfs-capture journal (must be protected).
+		activeCaptureStaging := filepath.Join(stagingRoot, "snap-active-capture")
+		require.NoError(t, os.MkdirAll(activeCaptureStaging, 0o750))
+		activeSBDir := filepath.Join(h.stateRoot, sandboxStateDir, "sb-active-cap")
+		require.NoError(t, os.MkdirAll(activeSBDir, 0o750))
+		ownerID := artifactTestIdentity("sb-active-cap", 1, 1)
+		j, err := newCaptureJournal(filepath.Join(activeSBDir, "rootfs-capture"), captureRecord{
+			Backend:     captureBackendNative,
+			FileDevice:  1,
+			FileInode:   1001,
+			Owner:       &ownerID,
+			Incarnation: "boot-1/4201/1",
+			Device:      "/dev/null",
+			Staging:     activeCaptureStaging,
+			Request: guestcontrol.Request{
+				Protocol:    guestcontrol.Protocol,
+				Epoch:       "epoch-active",
+				Generation:  1,
+				OperationID: "snap-active-capture",
+				LeaseMillis: 10000,
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, j.Record(captureFreezing))
+
+		// 4. Staging belonging to another Pod via .pack-owner.json (must be protected).
+		otherPodStaging := filepath.Join(stagingRoot, "snap-other-pod")
+		require.NoError(t, os.MkdirAll(otherPodStaging, 0o750))
+		otherOwner := artifactTestIdentity("sb-other", 1, 1)
+		otherOwner.FastletPodUID = "pod-other"
+		require.NoError(t, persistSnapshotOwner(otherPodStaging, otherOwner))
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.StagingRoot = stagingRoot
+		})
+
+		// First recovery sweeps only orphanStaging (+ orphanSpill) and registers snap-rec-valid.
+		tasks, err := store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		assert.Equal(t, "snap-rec-valid", tasks[0].SnapshotID)
+		assert.NoDirExists(t, orphanStaging, "abandoned staging without .publish-task.json must be swept")
+		assert.NoDirExists(t, orphanSpill, "abandoned staging spill must be swept")
+		assert.DirExists(t, validStaging)
+		assert.DirExists(t, activeCaptureStaging, "staging referenced by active capture journal must survive sweep")
+		assert.DirExists(t, otherPodStaging, "other Pod's staging must survive sweep")
+
+		// Calling RecoverPublishingTasks again must not double-count pin budget.
+		_, err = store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		store.oci.publishingMu.Lock()
+		assert.Equal(t, 1, store.oci.publishingTasks)
+		assert.Equal(t, int64(4096), store.oci.publishingPinnedBytes)
+		store.oci.publishingMu.Unlock()
+
+		// ResumePublishingTask uses PreparePublishVerifyDigest (verifyStagingDigest=true).
+		res, err := store.ResumePublishingTask(context.Background(), "snap-rec-valid")
+		require.NoError(t, err)
+		assert.Equal(t, "snap-rec-valid", res.SnapshotID)
+		assert.Equal(t, 1, h.ociPub.verifyCalls, "ResumePublishingTask must verify staging blob digests")
+
+		// Re-recover another task and delete it via DeleteSnapshotStaging before Resume:
+		// budget and staging must be released cleanly.
+		delStaging := filepath.Join(stagingRoot, "snap-rec-del")
+		delArtifactsDir := filepath.Join(delStaging, "artifacts", "snapshot_snap-rec-del")
+		require.NoError(t, os.MkdirAll(filepath.Join(delArtifactsDir, "manifest"), 0o750))
+		require.NoError(t, os.MkdirAll(filepath.Join(delStaging, ".cache-pins"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(delStaging, ".cache-pins", blobDigest), []byte("pin"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(delStaging, snapshotManifestName), manifestBytes, 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(delArtifactsDir, "manifest", "index.json"), []byte(`{}`), 0o640))
+		recDel := rec
+		recDel.SnapshotID = "snap-rec-del"
+		recDel.PinBytes = 2048
+		require.NoError(t, writePublishTaskAtomic(delStaging, recDel))
+
+		store2 := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.StagingRoot = stagingRoot
+		})
+		tasks2, err := store2.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(tasks2), 1)
+
+		require.NoError(t, store2.DeleteSnapshotStaging(context.Background(), "snap-rec-del"))
+		assert.NoDirExists(t, delStaging)
+		store2.oci.publishingMu.Lock()
+		_, stillRecovered := store2.oci.recoveredPublishes["snap-rec-del"]
+		assert.False(t, stillRecovered)
+		store2.oci.publishingMu.Unlock()
+	})
 }

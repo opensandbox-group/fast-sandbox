@@ -40,15 +40,16 @@ func captureFileHash(path string) (string, error) {
 }
 
 type productionCaptureLease struct {
-	driver    *Driver
-	stateRoot string
-	ociRoot   string
-	state     *SandboxState
-	client    *Client
-	device    *os.File
-	record    captureRecord
-	journal   *captureJournal
-	boundary  rootfsCaptureBoundary
+	driver     *Driver
+	stateRoot  string
+	ociRoot    string
+	apiAddress string
+	state      *SandboxState
+	client     *Client
+	device     *os.File
+	record     captureRecord
+	journal    *captureJournal
+	boundary   rootfsCaptureBoundary
 }
 
 func (l *productionCaptureLease) resolvedStateRoot() string {
@@ -71,6 +72,13 @@ func (l *productionCaptureLease) resolvedOCIRoot() string {
 	return ""
 }
 
+func (l *productionCaptureLease) resolvedAPIAddress(current *SandboxState) string {
+	if l.apiAddress != "" {
+		return l.apiAddress
+	}
+	return current.APIAddress
+}
+
 func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRecord) error {
 	if r.Owner == nil || !runtimecontract.SameRuntimeIdentity(*r.Owner, l.state.Config.Identity) {
 		return fmt.Errorf("%w: capture durable owner differs from source", errCaptureIdentityMismatch)
@@ -82,7 +90,7 @@ func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRe
 	if !runtimecontract.SameRuntimeIdentity(current.Config.Identity, l.state.Config.Identity) || current.PID != l.state.PID || current.APIAddress != l.state.APIAddress {
 		return fmt.Errorf("%w: capture runtime ownership changed", errCaptureIdentityMismatch)
 	}
-	identity, err := captureProcessIdentity(ctx, current.APIAddress, current.PID)
+	identity, err := captureProcessIdentity(ctx, l.resolvedAPIAddress(current), current.PID)
 	if err != nil {
 		return err
 	}

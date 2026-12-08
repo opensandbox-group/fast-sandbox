@@ -192,6 +192,11 @@ func (p *nativeArtifactProvider) prepare(
 	if manifestDigest == "" {
 		manifestDigest = source.Digest
 	}
+	var bootCompat *artifacts.SnapshotCompatibility
+	if assets.bootKind == directvm.BootKindRootfsOnly {
+		compat := p.parent.bootCompatibility(selectedVMM)
+		bootCompat = &compat
+	}
 	boot := buildBootParameters(
 		assets.bootKind,
 		manifest,
@@ -205,6 +210,7 @@ func (p *nativeArtifactProvider) prepare(
 		ref,
 		"",
 		false,
+		bootCompat,
 	)
 
 	sourceLimits := snapshotResourceLimits(manifest)

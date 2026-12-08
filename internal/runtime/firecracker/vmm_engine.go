@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -62,6 +63,7 @@ type VMMEngineConfig struct {
 	Config           runtimecatalog.FirecrackerConfig
 	PodUID           string
 	OCIRoot          string
+	StagingRoot      string
 	RuntimeCgroups   *podcgroup.RuntimeManager
 	NodeCleanup      nodecleanup.RuntimeProcessCleaner
 	LocalStorage     *LocalFileStorage
@@ -90,6 +92,7 @@ type trackedVM struct {
 	proc       Process
 	pid        int
 	exited     bool
+	done       chan struct{}
 	apiAddress string
 	binaryPath string
 	jailerPath string
@@ -186,6 +189,9 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	if spec.Slot.GuestTap == "" {
 		return fmt.Errorf("%w: slot %s has no pre-provisioned guest tap", ErrNetworkUnavailable, spec.Slot.ID)
 	}
+	if err := validateBootGuestNetwork(ctx, spec); err != nil {
+		return err
+	}
 
 	binaryPath, jailerPath, expectedVersion, err := e.resolveAndVerifyVMM(ctx, spec.Boot)
 	if err != nil {
@@ -198,8 +204,14 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	}
 	pinnedKernel := filepath.Join(dir, "boot-kernel")
 	_ = os.Remove(pinnedKernel)
-	if _, err := pinBootKernelCached(&e.kernelCacheMu, &e.kernelCache, e.cfg.Config.StateRoot, kernelSource, pinnedKernel); err != nil {
+	pinnedSHA, err := pinBootKernelCached(&e.kernelCacheMu, &e.kernelCache, e.cfg.Config.StateRoot, kernelSource, pinnedKernel)
+	if err != nil {
 		return fmt.Errorf("pin boot kernel %q: %w", kernelSource, err)
+	}
+	if spec.Boot.KernelSHA256 != "" && pinnedSHA != spec.Boot.KernelSHA256 {
+		_ = os.Remove(pinnedKernel)
+		return fmt.Errorf("%w: pinned boot kernel digest %s does not match prepared digest %s",
+			ErrInvalidConfig, pinnedSHA, spec.Boot.KernelSHA256)
 	}
 	defer os.Remove(pinnedKernel)
 
@@ -298,6 +310,9 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	}
 	if spec.Slot.GuestTap == "" {
 		return fmt.Errorf("%w: slot %s has no pre-provisioned guest tap", ErrNetworkUnavailable, spec.Slot.ID)
+	}
+	if err := validateBootGuestNetwork(ctx, spec); err != nil {
+		return err
 	}
 
 	binaryPath, jailerPath, expectedVersion, err := e.resolveAndVerifyVMM(ctx, spec.Boot)
@@ -539,20 +554,22 @@ func (e *VMMEngine) Stop(ctx context.Context, vm directvm.VMRef) error {
 	if err := e.terminateVMProcesses(ctx, vm, pid, hasTracked, tracked); err != nil {
 		return err
 	}
+	nodeCleanupVerified := false
 	if e.cfg.NodeCleanup != nil {
 		if err := e.cfg.NodeCleanup.EnsureRuntimeProcessesAbsent(ctx, runtimecatalog.ResidualProcessFirecracker, truncatedSandboxID(sandboxID)); err != nil {
 			klog.FromContext(ctx).Error(err, "firecracker VMM stop failed node residual process verification",
 				"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID, "pid", pid)
 			return fmt.Errorf("verify residual firecracker process absent for sandbox %s: %w", sandboxID, err)
 		}
+		nodeCleanupVerified = true
 	}
-	return e.confirmVMStopped(ctx, vm, dir, persisted, tracked, hasTracked, pid)
+	return e.confirmVMStopped(ctx, vm, dir, persisted, tracked, hasTracked, pid, nodeCleanupVerified)
 }
 
 func (e *VMMEngine) terminateVMProcesses(ctx context.Context, vm directvm.VMRef, pid int, hasTracked bool, tracked *trackedVM) error {
 	sandboxID := vm.Identity.SandboxUID
 	if hasTracked && tracked.proc != nil && !tracked.exited {
-		if err := e.terminateTrackedHandle(ctx, sandboxID, tracked.proc); err != nil {
+		if err := e.terminateTrackedHandle(ctx, sandboxID, tracked); err != nil {
 			klog.FromContext(ctx).Error(err, "firecracker VMM stop could not confirm tracked process exit",
 				"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID, "pid", pid)
 			return err
@@ -589,6 +606,7 @@ func (e *VMMEngine) confirmVMStopped(
 	tracked *trackedVM,
 	hasTracked bool,
 	pid int,
+	nodeCleanupVerified bool,
 ) error {
 	sandboxID := vm.Identity.SandboxUID
 	if e.cfg.RuntimeCgroups != nil {
@@ -610,9 +628,31 @@ func (e *VMMEngine) confirmVMStopped(
 		}
 		return nil
 	}
-	// No tracked process, no PID, and no cgroup: verify the control endpoint is
-	// not still answering before confirming absence.
+	if nodeCleanupVerified {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Without cgroup, node residual scan, tracked process handle, or PID, an
+	// unreachable API socket never proves process exit. Only treat Stop as an
+	// idempotent no-op when no state directory or control socket exists at all.
 	endpoint := e.resolveControlEndpoint(vm, dir, persisted, tracked)
+	endpointExists := false
+	if endpoint != "" {
+		if _, err := e.cfg.Stat(endpoint); err == nil {
+			endpointExists = true
+		}
+	}
+	dirExists := false
+	if dir != "" {
+		if _, err := os.Stat(dir); err == nil {
+			dirExists = true
+		}
+	}
+	if persisted == nil && !endpointExists && !dirExists {
+		return nil
+	}
 	if endpoint != "" {
 		client := e.cfg.NewClient(endpoint)
 		defer client.Close()
@@ -623,7 +663,10 @@ func (e *VMMEngine) confirmVMStopped(
 			return err
 		}
 	}
-	return nil
+	err := fmt.Errorf("cannot confirm firecracker process absent for sandbox %s without cgroup, node cleanup, or PID", sandboxID)
+	klog.FromContext(ctx).Error(err, "firecracker VMM stop keeping unattributed attempt fenced",
+		"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID, "endpoint", endpoint)
+	return err
 }
 
 // Cleanup removes engine-private jail roots, control sockets, temporary files,
@@ -642,16 +685,14 @@ func (e *VMMEngine) Cleanup(_ context.Context, vm directvm.VMRef) error {
 		dir = tracked.dir
 	}
 
-	binaryPath := e.cfg.Config.BinaryPath
-	jailerPath := e.cfg.Config.JailerPath
-	if hasTracked {
-		if tracked.binaryPath != "" {
-			binaryPath = tracked.binaryPath
-		}
-		if tracked.jailerPath != "" {
-			jailerPath = tracked.jailerPath
+	var persisted *SandboxState
+	if !hasTracked && dir != "" {
+		if st, err := loadState(dir); err == nil {
+			persisted = st
 		}
 	}
+
+	binaryPath, jailerPath := e.resolveVMMPaths(persisted, tracked)
 
 	var errs []error
 	if jailerPath != "" {
@@ -660,12 +701,15 @@ func (e *VMMEngine) Cleanup(_ context.Context, vm directvm.VMRef) error {
 		}
 	}
 
-	socketCandidates := make([]string, 0, 4)
+	socketCandidates := make([]string, 0, 6)
 	if vm.ControlEndpoint != "" {
 		socketCandidates = append(socketCandidates, vm.ControlEndpoint)
 	}
 	if hasTracked && tracked.apiAddress != "" {
 		socketCandidates = append(socketCandidates, tracked.apiAddress)
+	}
+	if persisted != nil && persisted.APIAddress != "" {
+		socketCandidates = append(socketCandidates, persisted.APIAddress)
 	}
 	if dir != "" {
 		socketCandidates = append(socketCandidates,
@@ -836,14 +880,9 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	}
 
 	tracked, _ := e.getTracked(sandboxID)
-	binaryName := filepath.Base(e.cfg.Config.BinaryPath)
-	if tracked != nil && tracked.binaryPath != "" {
-		binaryName = filepath.Base(tracked.binaryPath)
-	}
-	jailed := e.cfg.Config.JailerPath != ""
-	if tracked != nil && tracked.jailerPath != "" {
-		jailed = true
-	}
+	binaryPath, jailerPath := e.resolveVMMPaths(state, tracked)
+	binaryName := filepath.Base(binaryPath)
+	jailed := jailerPath != ""
 
 	plan := dumpPlan{
 		identity:         &spec.VM.Identity,
@@ -1284,7 +1323,7 @@ func (e *VMMEngine) captureRootfsOnly(ctx context.Context, spec directvm.Capture
 	client := e.cfg.NewClient(inputs.endpoint)
 	defer client.Close()
 
-	incarnation, err := e.qualifyRootfsCaptureSource(ctx, inputs.state, inputs.manifest, client)
+	incarnation, err := e.qualifyRootfsCaptureSource(ctx, inputs.state, inputs.endpoint, inputs.manifest, client)
 	if err != nil {
 		return directvm.BootArtifact{}, err
 	}
@@ -1323,7 +1362,7 @@ func (e *VMMEngine) captureRootfsOnly(ctx context.Context, spec directvm.Capture
 		}
 	}
 
-	lease, _ := e.buildRootfsLease(inputs.state, client, inputs.device, record, journal)
+	lease, _ := e.buildRootfsLease(inputs.state, inputs.endpoint, client, inputs.device, record, journal)
 	var cutRef directvm.ArtifactRef
 	tx := rootfsCapture{
 		Progress:        journal,
@@ -1352,8 +1391,14 @@ func (e *VMMEngine) captureRootfsOnly(ctx context.Context, spec directvm.Capture
 		return directvm.BootArtifact{}, captureErr
 	}
 
-	if _, err := writeRootfsCapturedManifest(absStagingDir, inputs.rawManifest, inputs.manifest, inputs.state.Config.Limits); err != nil {
+	verified, err := writeRootfsCapturedManifest(absStagingDir, inputs.rawManifest, inputs.manifest, inputs.state.Config.Limits)
+	if err != nil {
 		return directvm.BootArtifact{}, err
+	}
+	// Populate native cut digest from the single post-resume hash pass so the
+	// pause window never performs a full-disk SHA-256 read.
+	if file, ok := verified[publishedRootfsName]; ok && cutRef.Digest == "" {
+		cutRef.Digest = file.SHA256()
 	}
 	journal.record.PublicationOwned = true
 	if err := journal.persist(); err != nil {
@@ -1403,14 +1448,16 @@ func (e *VMMEngine) recoverRootfsCaptureJournal(ctx context.Context, vm directvm
 		return fmt.Errorf("capture fence: %w", err)
 	}
 	if journal.record.Phase == captureRecovered {
-		if !journal.record.PublicationOwned && journal.record.Staging != "" {
-			_ = os.RemoveAll(journal.record.Staging)
+		if !journal.record.PublicationOwned {
+			if err := e.cleanupCaptureStagingDir(ctx, journal.record); err != nil {
+				return fmt.Errorf("capture fence: %w", err)
+			}
 		}
 		return nil
 	}
 	if journal.record.Phase == captureAborted {
-		if journal.record.Staging != "" {
-			_ = os.RemoveAll(journal.record.Staging)
+		if err := e.cleanupCaptureStagingDir(ctx, journal.record); err != nil {
+			return fmt.Errorf("capture fence: %w", err)
 		}
 		return nil
 	}
@@ -1431,8 +1478,8 @@ func (e *VMMEngine) recoverRootfsCaptureJournal(ctx context.Context, vm directvm
 			return fmt.Errorf("capture fence: abort dead capture journal: %w", err)
 		}
 		e.popTracked(sandboxID)
-		if journal.record.Staging != "" {
-			_ = os.RemoveAll(journal.record.Staging)
+		if err := e.cleanupCaptureStagingDir(ctx, journal.record); err != nil {
+			return fmt.Errorf("capture fence: %w", err)
 		}
 		return nil
 	}
@@ -1450,7 +1497,7 @@ func (e *VMMEngine) recoverRootfsCaptureJournal(ctx context.Context, vm directvm
 	}
 	defer device.Close()
 
-	_, target := e.buildRootfsLease(state, client, device, journal.record, journal)
+	_, target := e.buildRootfsLease(state, endpoint, client, device, journal.record, journal)
 	if err := target.VerifyIdentity(ctx, journal.record); err != nil {
 		return fmt.Errorf("capture fence: %w", recoveryIdentityError(journal, err))
 	}
@@ -1474,10 +1521,63 @@ func (e *VMMEngine) recoverRootfsCaptureJournal(ctx context.Context, vm directvm
 	if err := reconcileCapture(ctx, journal, target, guest, 10*time.Second); err != nil {
 		return fmt.Errorf("capture fence: %w", err)
 	}
-	if !journal.record.PublicationOwned && journal.record.Staging != "" {
-		_ = os.RemoveAll(journal.record.Staging)
+	if !journal.record.PublicationOwned {
+		if err := e.cleanupCaptureStagingDir(ctx, journal.record); err != nil {
+			return fmt.Errorf("capture fence: %w", err)
+		}
 	}
 	return nil
+}
+
+func (e *VMMEngine) stagingRootDir() string {
+	if e.cfg.StagingRoot != "" {
+		return filepath.Clean(e.cfg.StagingRoot)
+	}
+	root := filepath.Join(e.cfg.Config.StateRoot, snapshotStagingDir)
+	if e.cfg.PodUID != "" {
+		return filepath.Join(root, e.cfg.PodUID)
+	}
+	return root
+}
+
+// cleanupCaptureStagingDir removes an unpublished RootfsOnly capture staging
+// directory only after verifying it sits inside this Pod's staging root and
+// releasing any active OCI pack resources first.
+func (e *VMMEngine) cleanupCaptureStagingDir(ctx context.Context, record captureRecord) error {
+	staging := strings.TrimSpace(record.Staging)
+	if staging == "" {
+		return nil
+	}
+	if record.Owner != nil && record.Owner.FastletPodUID != "" && e.cfg.PodUID != "" && record.Owner.FastletPodUID != e.cfg.PodUID {
+		return fmt.Errorf("capture staging owner pod %q does not match pod %q", record.Owner.FastletPodUID, e.cfg.PodUID)
+	}
+	stagingRoot := e.stagingRootDir()
+	cleaned := filepath.Clean(staging)
+	if stagingRoot != "" && (!isPathWithinDir(cleaned, stagingRoot) || cleaned == stagingRoot) {
+		return fmt.Errorf("capture staging path %q is outside staging root %q", cleaned, stagingRoot)
+	}
+	if _, err := os.Stat(filepath.Join(cleaned, ".pack-resources-active")); err == nil {
+		args := append(
+			buildFSBArgs(e.cfg.Config.StateRoot, e.ociRoot, e.cfg.Config.VMMDir, e.cfg.Config.BinaryPath, ociPlainHTTP()),
+			"--build-work-dir", filepath.Join(cleaned, "pack-work"),
+			"cleanup-pack", "--bundle-dir", cleaned,
+		)
+		var (
+			output []byte
+			runErr error
+		)
+		if e.cfg.RunFSBVM != nil {
+			output, runErr = e.cfg.RunFSBVM(ctx, args, nil)
+		} else {
+			output, runErr = exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
+		}
+		if runErr != nil {
+			return fmt.Errorf("recover capture pack resources in %q: %w: %s", cleaned, runErr, strings.TrimSpace(string(output)))
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.RemoveAll(cleaned)
 }
 
 // --- Internal helpers ---
@@ -1665,8 +1765,21 @@ func (e *VMMEngine) prepareRestoreJail(sandboxID, binaryPath, jailerPath, diskPa
 			}
 		}
 	} else {
-		if err := linkOrCopy(diskPath, filepath.Join(jailRoot, driveName)); err != nil {
-			return "", "", fmt.Errorf("stage rootfs into jail root: %w", err)
+		// Native rootfs.img must share the exact same inode as spec.Disk.Path
+		// so Firecracker mutates the live instance disk in place and capture
+		// identity checks (os.SameFile) never see a stale pre-boot copy.
+		targetRootfs := filepath.Join(jailRoot, driveName)
+		if err := os.Link(diskPath, targetRootfs); err != nil {
+			f, createErr := os.OpenFile(targetRootfs, os.O_CREATE|os.O_RDWR, 0o640)
+			if createErr != nil {
+				return "", "", fmt.Errorf("stage rootfs into jail root: hardlink (%w) and bind-mount target (%w)", err, createErr)
+			}
+			if closeErr := f.Close(); closeErr != nil {
+				return "", "", closeErr
+			}
+			if mountErr := bindMount(diskPath, targetRootfs); mountErr != nil {
+				return "", "", fmt.Errorf("stage rootfs into jail root: hardlink (%w) and bind-mount (%w)", err, mountErr)
+			}
 		}
 		for source, name := range map[string]string{
 			vmstatePath: vmstateSnapshotName,
@@ -1886,25 +1999,31 @@ func (e *VMMEngine) killPIDIgnoringGone(pid int) error {
 	return err
 }
 
-func (e *VMMEngine) terminateTrackedHandle(ctx context.Context, sandboxID string, proc Process) error {
-	if err := proc.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+func (e *VMMEngine) terminateTrackedHandle(ctx context.Context, sandboxID string, tracked *trackedVM) error {
+	if tracked == nil || tracked.proc == nil {
+		return nil
+	}
+	if err := tracked.proc.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
 		return fmt.Errorf("kill tracked firecracker process for sandbox %s: %w", sandboxID, err)
 	}
-	done := make(chan struct{})
-	go func() {
-		_ = proc.Wait()
-		close(done)
-	}()
+	done := tracked.done
+	if done == nil {
+		done = make(chan struct{})
+		go func(p Process) {
+			_ = p.Wait()
+			e.markTrackedExited(sandboxID, p)
+			close(done)
+		}(tracked.proc)
+	}
 	timer := time.NewTimer(vmmStopExitTimeout)
 	defer timer.Stop()
 	select {
 	case <-done:
-		e.markTrackedExited(sandboxID)
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return fmt.Errorf("timed out waiting for firecracker process %d (sandbox %s) to exit", proc.PID(), sandboxID)
+		return fmt.Errorf("timed out waiting for firecracker process %d (sandbox %s) to exit", tracked.proc.PID(), sandboxID)
 	}
 }
 
@@ -1912,12 +2031,18 @@ func (e *VMMEngine) killAndWaitProcess(sandboxID string, proc Process) {
 	if proc == nil {
 		return
 	}
+	tracked, _ := e.getTracked(sandboxID)
 	_ = proc.Kill()
-	done := make(chan struct{})
-	go func() {
-		_ = proc.Wait()
-		close(done)
-	}()
+	var done chan struct{}
+	if tracked != nil && tracked.proc == proc && tracked.done != nil {
+		done = tracked.done
+	} else {
+		done = make(chan struct{})
+		go func() {
+			_ = proc.Wait()
+			close(done)
+		}()
+	}
 	select {
 	case <-done:
 	case <-time.After(vmmStopExitTimeout):
@@ -1988,11 +2113,56 @@ func (e *VMMEngine) directControlEndpoint(vm directvm.VMRef, dir string) string 
 	return filepath.Join(dir, "api.sock")
 }
 
+func (e *VMMEngine) resolveVMMPaths(persisted *SandboxState, tracked *trackedVM) (binaryPath, jailerPath string) {
+	binaryPath = e.cfg.Config.BinaryPath
+	jailerPath = e.cfg.Config.JailerPath
+	if persisted != nil && persisted.VMM != nil {
+		if persisted.VMM.BinaryPath != "" {
+			binaryPath = persisted.VMM.BinaryPath
+		}
+		if persisted.VMM.JailerPath != "" {
+			jailerPath = persisted.VMM.JailerPath
+		}
+	}
+	if tracked != nil {
+		if tracked.binaryPath != "" {
+			binaryPath = tracked.binaryPath
+		}
+		if tracked.jailerPath != "" {
+			jailerPath = tracked.jailerPath
+		}
+	}
+	return binaryPath, jailerPath
+}
+
+func validateBootGuestNetwork(ctx context.Context, spec directvm.VMStartSpec) error {
+	if spec.Boot.GuestNetwork == nil || spec.Boot.GuestNetwork.IP == "" || spec.Slot.PrivateCIDR == "" {
+		return nil
+	}
+	gn := manifestGuestNetwork{
+		Iface:   spec.Boot.GuestNetwork.Iface,
+		MAC:     spec.Boot.GuestNetwork.MAC,
+		IP:      spec.Boot.GuestNetwork.IP,
+		Gateway: spec.Boot.GuestNetwork.Gateway,
+		Netmask: spec.Boot.GuestNetwork.Netmask,
+		MTU:     spec.Boot.GuestNetwork.MTU,
+	}
+	if err := validateManifestGuestNetwork(&spec.Slot, gn); err != nil {
+		return err
+	}
+	if gn.MTU > 0 && spec.Slot.MTU > 0 && gn.MTU != spec.Slot.MTU {
+		klog.FromContext(ctx).Info("guest baked MTU does not match runtime slot MTU; large transfers will rely on PMTUD",
+			"sandboxUID", spec.VM.Identity.SandboxUID, "guestMTU", gn.MTU, "slotMTU", spec.Slot.MTU)
+	}
+	return nil
+}
+
 // resolveControlEndpoint finds the active Firecracker API socket, preferring an
-// existing socket among tracked, explicit ControlEndpoint, jailed api.sock,
-// persisted meta.json APIAddress, and legacy <dir>/api.sock.
+// existing socket among tracked, jailed api.sock (using tracked -> persisted.VMM
+// -> config VMM paths), explicit ControlEndpoint, persisted meta.json
+// APIAddress, and legacy <dir>/api.sock.
 func (e *VMMEngine) resolveControlEndpoint(vm directvm.VMRef, dir string, persisted *SandboxState, tracked *trackedVM) string {
-	candidates := make([]string, 0, 5)
+	candidates := make([]string, 0, 6)
 	appendUnique := func(path string) {
 		if path == "" || slices.Contains(candidates, path) {
 			return
@@ -2001,6 +2171,13 @@ func (e *VMMEngine) resolveControlEndpoint(vm directvm.VMRef, dir string, persis
 	}
 	if tracked != nil {
 		appendUnique(tracked.apiAddress)
+	}
+	binaryPath, jailerPath := e.resolveVMMPaths(persisted, tracked)
+	if jailerPath != "" && e.cfg.Config.StateRoot != "" && binaryPath != "" && vm.Identity.SandboxUID != "" {
+		appendUnique(filepath.Join(
+			jailerRoot(filepath.Join(e.cfg.Config.StateRoot, jailerChrootBaseDir), filepath.Base(binaryPath), truncatedSandboxID(vm.Identity.SandboxUID)),
+			"api.sock",
+		))
 	}
 	if e.cfg.Config.JailerPath != "" && e.cfg.Config.StateRoot != "" && e.cfg.Config.BinaryPath != "" && vm.Identity.SandboxUID != "" {
 		appendUnique(filepath.Join(
@@ -2038,6 +2215,16 @@ func (e *VMMEngine) resolvedPID(persisted *SandboxState, tracked *trackedVM, has
 }
 
 func (e *VMMEngine) trackVM(sandboxID string, inst *trackedVM) {
+	if inst != nil && inst.proc != nil && inst.done == nil {
+		done := make(chan struct{})
+		inst.done = done
+		proc := inst.proc
+		go func() {
+			_ = proc.Wait()
+			e.markTrackedExited(sandboxID, proc)
+			close(done)
+		}()
+	}
 	e.mu.Lock()
 	e.instances[sandboxID] = inst
 	e.mu.Unlock()
@@ -2055,9 +2242,9 @@ func (e *VMMEngine) getTracked(sandboxID string) (*trackedVM, bool) {
 	return &copied, true
 }
 
-func (e *VMMEngine) markTrackedExited(sandboxID string) {
+func (e *VMMEngine) markTrackedExited(sandboxID string, proc Process) {
 	e.mu.Lock()
-	if inst, ok := e.instances[sandboxID]; ok && inst != nil {
+	if inst, ok := e.instances[sandboxID]; ok && inst != nil && (proc == nil || inst.proc == proc) {
 		inst.exited = true
 	}
 	e.mu.Unlock()
@@ -2121,7 +2308,7 @@ func (e *VMMEngine) publishVMMetadata(directory string, identity fastletapi.Sand
 
 // --- RootfsOnly capture primitive dispatch (production Linux + test hooks) ---
 
-func (e *VMMEngine) qualifyRootfsCaptureSource(ctx context.Context, state *SandboxState, manifest artifacts.VMManifest, client *Client) (string, error) {
+func (e *VMMEngine) qualifyRootfsCaptureSource(ctx context.Context, state *SandboxState, endpoint string, manifest artifacts.VMManifest, client *Client) (string, error) {
 	if e.cfg.RootfsCaptureHooks != nil && e.cfg.RootfsCaptureHooks.qualifySource != nil {
 		return e.cfg.RootfsCaptureHooks.qualifySource(ctx, state, manifest, client)
 	}
@@ -2147,7 +2334,11 @@ func (e *VMMEngine) qualifyRootfsCaptureSource(ctx context.Context, state *Sandb
 	if err != nil {
 		return "", err
 	}
-	identity, err := captureProcessIdentity(ctx, state.APIAddress, state.PID)
+	apiAddress := endpoint
+	if apiAddress == "" {
+		apiAddress = state.APIAddress
+	}
+	identity, err := captureProcessIdentity(ctx, apiAddress, state.PID)
 	if err != nil {
 		return "", err
 	}
@@ -2183,18 +2374,19 @@ func (e *VMMEngine) openRootfsRecoverGuest(ctx context.Context, state *SandboxSt
 	return resolveCaptureGuestByPID(ctx, state.PID, manifest.GuestControl, client)
 }
 
-func (e *VMMEngine) buildRootfsLease(state *SandboxState, client *Client, device *os.File, record captureRecord, journal *captureJournal) (rootfsCaptureLease, captureRecoveryTarget) {
+func (e *VMMEngine) buildRootfsLease(state *SandboxState, endpoint string, client *Client, device *os.File, record captureRecord, journal *captureJournal) (rootfsCaptureLease, captureRecoveryTarget) {
 	if e.cfg.RootfsCaptureHooks != nil && e.cfg.RootfsCaptureHooks.buildLease != nil {
 		return e.cfg.RootfsCaptureHooks.buildLease(state, client, device, record, journal)
 	}
 	lease := &productionCaptureLease{
-		stateRoot: e.cfg.Config.StateRoot,
-		ociRoot:   e.ociRoot,
-		state:     state,
-		client:    client,
-		device:    device,
-		record:    record,
-		journal:   journal,
+		stateRoot:  e.cfg.Config.StateRoot,
+		ociRoot:    e.ociRoot,
+		apiAddress: endpoint,
+		state:      state,
+		client:     client,
+		device:     device,
+		record:     record,
+		journal:    journal,
 	}
 	return lease, lease
 }

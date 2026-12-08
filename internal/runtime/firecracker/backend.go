@@ -172,6 +172,7 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		Config:                 fcCfg,
 		PodUID:                 cfg.FastletPodUID,
 		OCIRoot:                ociRoot,
+		StagingRoot:            stagingRoot,
 		RuntimeCgroups:         cfg.RuntimeCgroups,
 		NodeCleanup:            cfg.NodeCleanup,
 		LocalStorage:           localStorage,
@@ -338,17 +339,35 @@ func (a *localStorageAdapter) Release(ctx context.Context, disk directvm.DiskRef
 	return a.storage.Release(ctx, target)
 }
 
+// CutRootFS clones the quiesced root disk into stagingDir using reflink-first
+// semantics without reading the entire disk to compute SHA-256 inside the VM
+// pause window. VMMEngine performs the single digest pass after resuming the
+// source VM in writeRootfsCapturedManifest.
 func (a *localStorageAdapter) CutRootFS(ctx context.Context, disk directvm.DiskRef, stagingDir string) (directvm.ArtifactRef, error) {
-	res, err := a.storage.CutRootFS(ctx, a.resolvePath(disk), stagingDir)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	diskPath := a.resolvePath(disk)
+	if strings.TrimSpace(diskPath) == "" || strings.TrimSpace(stagingDir) == "" {
+		return directvm.ArtifactRef{}, fmt.Errorf("%w: disk path and staging directory are required", ErrInvalidConfig)
+	}
+	if info, err := os.Stat(stagingDir); err == nil && !info.IsDir() {
+		return directvm.ArtifactRef{}, fmt.Errorf("%w: staging path %q is not a directory", ErrInvalidConfig, stagingDir)
+	}
+	stagedPath, err := a.storage.Prepare(ctx, filepath.Join(stagingDir, publishedRootfsName), diskPath)
 	if err != nil {
 		return directvm.ArtifactRef{}, err
 	}
+	info, err := os.Stat(stagedPath)
+	if err != nil {
+		_ = os.Remove(stagedPath)
+		return directvm.ArtifactRef{}, fmt.Errorf("stat staged rootfs %q: %w", stagedPath, err)
+	}
 	return directvm.ArtifactRef{
-		Ref:       res.Path,
-		Digest:    res.SHA256,
+		Ref:       stagedPath,
 		Provider:  ArtifactProviderNative,
 		Mode:      fastletapi.SnapshotModeRootfsOnly,
-		SizeBytes: res.SizeBytes,
+		SizeBytes: info.Size(),
 	}, nil
 }
 
