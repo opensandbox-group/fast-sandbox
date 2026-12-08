@@ -1538,3 +1538,64 @@ func TestBackendHandleActionTerminalFailureWorksInRuntimeUnavailablePhase(t *tes
 	require.Len(t, statuses, 1)
 	assert.Equal(t, fastletapi.RuntimeStateFailed, statuses[0].Runtime.State)
 }
+
+func TestBackendSuspendRecoveryRouteSkipsAfterFenceClears(t *testing.T) {
+	rt := &fakeBackendRuntime{}
+	publisher := &admissionRoutePublisher{}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{
+			Runtime:      rt,
+			Capabilities: runtimecontract.Capabilities{Access: rt},
+		},
+		readyProbe,
+		SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher},
+	)
+	require.NoError(t, err)
+
+	req := ensureRequest("sb-suspend-race", 1, 1)
+	_, err = manager.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		phase := manager.sandboxes[req.Identity.SandboxUID].Phase
+		manager.mu.RUnlock()
+		publisher.mu.Lock()
+		applied := len(publisher.applied)
+		publisher.mu.Unlock()
+		return phase == sandboxStateRunning && applied == 1
+	}, time.Second, 5*time.Millisecond)
+
+	// Simulate an overlapping heartbeat that transitions the Sandbox to
+	// sandboxStateRuntimeUnavailable and blocks before acquiring routeMu while
+	// a newer heartbeat observes RunningVerified and promotes it back.
+	manager.routeMu.Lock()
+	staleDone := make(chan struct{})
+	go func() {
+		defer close(staleDone)
+		manager.markRuntimeUnavailable(t.Context(), req.Identity.SandboxUID, req.Identity, "transient unknown", true)
+	}()
+
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		phase := manager.sandboxes[req.Identity.SandboxUID].Phase
+		manager.mu.RUnlock()
+		return phase == sandboxStateRuntimeUnavailable
+	}, time.Second, 5*time.Millisecond)
+
+	_, promoted := manager.promoteUnavailableToReady(t.Context(), req.Identity.SandboxUID, req.Identity)
+	require.True(t, promoted)
+	manager.routeMu.Unlock()
+
+	<-staleDone
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		phase := manager.sandboxes[req.Identity.SandboxUID].Phase
+		manager.mu.RUnlock()
+		return phase == sandboxStateRunning
+	}, time.Second, 5*time.Millisecond)
+
+	publisher.mu.Lock()
+	assert.Empty(t, publisher.removed, "stale suspendRecoveryRoute must not suspend a route after the unavailable fence cleared")
+	assert.GreaterOrEqual(t, len(publisher.applied), 2)
+	publisher.mu.Unlock()
+}

@@ -402,10 +402,13 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
 	m.mu.RLock()
-	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata && runtimeLiveRecoveryPhase(metadata.Phase)
+	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata &&
+		runtimeLiveRecoveryPhase(metadata.Phase) &&
+		(metadata.RecoveryRequired || metadata.Phase == sandboxStateRuntimeUnavailable)
 	identity := metadata.Config.Identity
 	m.mu.RUnlock()
-	// Accepted deletion owns irreversible withdrawal.
+	// Skip suspension if deletion owns irreversible withdrawal or if a newer
+	// observation already cleared the unavailable/recovery fence.
 	if !current {
 		return nil
 	}
