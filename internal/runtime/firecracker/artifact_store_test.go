@@ -144,7 +144,7 @@ func (p staticRegistryProvider) Credentials(reference string) (registryconfig.Cr
 	return cred, ok, nil
 }
 
-func testIdentity(uid string, gen, attempt int64) fastletapi.SandboxIdentity {
+func artifactTestIdentity(uid string, gen, attempt int64) fastletapi.SandboxIdentity {
 	return fastletapi.SandboxIdentity{
 		SandboxUID:         uid,
 		Namespace:          "tenant-a",
@@ -691,7 +691,7 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 	_, seededCkptDigest := seedNativeCacheEntry(t, h.stateRoot, ckptCacheRef, ckptDoc, false, true)
 	require.Equal(t, ckptDigest, seededCkptDigest)
 
-	baseID := testIdentity("sb-1", 1, 1)
+	baseID := artifactTestIdentity("sb-1", 1, 1)
 
 	tests := []struct {
 		name           string
@@ -950,7 +950,7 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactStoreTestHarness(t)
 			store := h.newStore()
-			id := testIdentity("sb-rb", 1, 1)
+			id := artifactTestIdentity("sb-rb", 1, 1)
 
 			h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
 				doc := testBootManifestDoc(t, false, nil)
@@ -984,7 +984,7 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 func TestArtifactStorePrepareBootOCICredentialRedactionAndLocalOnly(t *testing.T) {
 	h := newArtifactStoreTestHarness(t)
 	store := h.newStore()
-	id := testIdentity("sb-localonly", 1, 1)
+	id := artifactTestIdentity("sb-localonly", 1, 1)
 
 	h.fsb.onCreate = func(_ context.Context, _ string, args []string) ([]byte, error) {
 		assert.Contains(t, args, "--local-manifest-only")
@@ -1019,7 +1019,7 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactStoreTestHarness(t)
 			store := h.newStore()
-			id := testIdentity("sb-oci-ok", 1, 1)
+			id := artifactTestIdentity("sb-oci-ok", 1, 1)
 
 			var owner *artifacts.CheckpointOwner
 			if tc.checkpoint {
@@ -1086,7 +1086,7 @@ func TestArtifactStorePrepareAndReleaseNativeCacheProtection(t *testing.T) {
 	store := h.newStore()
 	rootfsPath, _ := seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, false, nil), false, true)
 
-	id1 := testIdentity("sb-nat", 1, 1)
+	id1 := artifactTestIdentity("sb-nat", 1, 1)
 	cfg := fastletapi.RuntimeSandboxConfig{
 		Identity: id1,
 		Desired:  fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
@@ -1110,7 +1110,7 @@ func TestArtifactStorePrepareAndReleaseNativeCacheProtection(t *testing.T) {
 	assert.Zero(t, h.agent.leaseCalls)
 
 	// A stale attempt's ReleaseBoot must not drop the live attempt's pin.
-	staleID := testIdentity("sb-nat", 1, 0)
+	staleID := artifactTestIdentity("sb-nat", 1, 0)
 	require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(staleID)))
 	assert.Empty(t, h.agent.unpinCalls)
 
@@ -1124,7 +1124,7 @@ func TestArtifactStorePrepareAndReleaseNativeCacheProtection(t *testing.T) {
 	// Opt-in EnableAgentDeviceLeases degrades gracefully when runtime-agent is unreachable.
 	leaseStore := h.newStore(func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true })
 	h.agent.leaseErr = fmt.Errorf("%w: dial unix failed", errAgentUnreachable)
-	id2 := testIdentity("sb-nat-2", 1, 1)
+	id2 := artifactTestIdentity("sb-nat-2", 1, 1)
 	cfg.Identity = id2
 	cfg.Limits = fastletapi.SandboxRuntimeLimits{}
 	prepared2, err := leaseStore.PrepareBoot(context.Background(), testVMRef(id2), source, cfg)
@@ -1139,8 +1139,8 @@ func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
 	h := newArtifactStoreTestHarness(t)
 	store1 := h.newStore()
 
-	gen1 := testIdentity("sb-fenced", 1, 1)
-	gen2 := testIdentity("sb-fenced", 2, 1)
+	gen1 := artifactTestIdentity("sb-fenced", 1, 1)
+	gen2 := artifactTestIdentity("sb-fenced", 2, 1)
 	h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
 		seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb71", testBootManifestDoc(t, false, nil), false, nil)
 		return nil, nil
@@ -1181,7 +1181,7 @@ func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
 	assert.NoFileExists(t, fencePath)
 
 	// Untracked sandbox home without a durable attempt fence fails closed on direct ReleaseBoot.
-	unowned := testIdentity("sb-unowned", 1, 1)
+	unowned := artifactTestIdentity("sb-unowned", 1, 1)
 	unownedHome := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, unowned.SandboxUID, "/dev/ublkb72", testBootManifestDoc(t, false, nil), false, nil)
 	err = store2.ReleaseBoot(context.Background(), testVMRef(unowned))
 	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
@@ -1195,8 +1195,8 @@ func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t
 		withLeases := func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true }
 		store1 := h.newStore(withLeases)
 
-		gen1 := testIdentity("sb-nat-fenced", 1, 1)
-		gen2 := testIdentity("sb-nat-fenced", 2, 1)
+		gen1 := artifactTestIdentity("sb-nat-fenced", 1, 1)
+		gen2 := artifactTestIdentity("sb-nat-fenced", 2, 1)
 		cfg := fastletapi.RuntimeSandboxConfig{
 			Identity: gen2,
 			Desired:  fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
@@ -1239,7 +1239,7 @@ func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t
 			Image:     testNativeImageRef,
 			PodUID:    h.podUID,
 		}
-		err = store2.ReleaseBoot(context.Background(), testVMRef(testIdentity("sb-unowned-nat", 1, 1)))
+		err = store2.ReleaseBoot(context.Background(), testVMRef(artifactTestIdentity("sb-unowned-nat", 1, 1)))
 		require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
 		assert.Contains(t, h.agent.leases, "lease-stray")
 	})
@@ -1249,7 +1249,7 @@ func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t
 		seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, false, nil), false, true)
 		store := h.newStore(func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true })
 
-		id := testIdentity("sb-nat-retry", 1, 1)
+		id := artifactTestIdentity("sb-nat-retry", 1, 1)
 		cfg := fastletapi.RuntimeSandboxConfig{
 			Identity: id,
 			Desired:  fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
@@ -1564,7 +1564,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 	t.Run("oci-recovers-persisted-device-and-releases-idempotently", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
-		id := testIdentity("sb-lost-prep", 1, 1)
+		id := artifactTestIdentity("sb-lost-prep", 1, 1)
 		source := directvm.ArtifactRef{Ref: testOCIFullRef, Digest: testOCIDigestHex, Provider: ArtifactProviderOCI}
 
 		home := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb77", testBootManifestDoc(t, false, nil), false, nil)
@@ -1584,7 +1584,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 	t.Run("oci-recovers-add-outcome-unknown-config-only-state", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
-		id := testIdentity("sb-unknown-add", 1, 1)
+		id := artifactTestIdentity("sb-unknown-add", 1, 1)
 		source := directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI}
 
 		// Mirror fsb-vm persisting rootfs_device.config before Add returned (empty dev_path).
@@ -1608,7 +1608,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 	t.Run("oci-nil-prepared-absent-home-succeeds", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
-		id := testIdentity("sb-never-attached", 1, 1)
+		id := artifactTestIdentity("sb-never-attached", 1, 1)
 		source := directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI}
 		require.NoError(t, store.RecoverBoot(context.Background(), testVMRef(id), source, nil))
 	})
@@ -1628,7 +1628,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				h := newArtifactStoreTestHarness(t)
 				store := h.newStore()
-				id := testIdentity("sb-corrupt", 1, 1)
+				id := artifactTestIdentity("sb-corrupt", 1, 1)
 				home := filepath.Join(h.ociRoot, "sandboxes", id.SandboxUID)
 				require.NoError(t, os.MkdirAll(home, 0o750))
 				if !tc.omitState {
@@ -1644,7 +1644,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 	t.Run("oci-non-nil-prepared-verifies-recorded-device", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
-		id := testIdentity("sb-verify-prep", 1, 1)
+		id := artifactTestIdentity("sb-verify-prep", 1, 1)
 		source := directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI}
 		seedOCISandboxHome(t, h.ociRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb55", testBootManifestDoc(t, false, nil), false, nil)
 
@@ -1664,7 +1664,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 	t.Run("native-restores-cache-touch-and-lease", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore(func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true })
-		id := testIdentity("sb-nat-rec", 1, 1)
+		id := artifactTestIdentity("sb-nat-rec", 1, 1)
 		source := directvm.ArtifactRef{Ref: testNativeImageRef, Provider: ArtifactProviderNative}
 
 		require.NoError(t, store.RecoverBoot(context.Background(), testVMRef(id), source, nil))
@@ -1700,7 +1700,7 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		id := testIdentity("sb-coord-lost", 1, 1)
+		id := artifactTestIdentity("sb-coord-lost", 1, 1)
 		source := directvm.ArtifactRef{Ref: testOCIFullRef, Digest: testOCIDigestHex, Provider: ArtifactProviderOCI}
 		home := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb61", testBootManifestDoc(t, false, nil), false, nil)
 
@@ -1746,7 +1746,7 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		id := testIdentity("sb-oci-full", 1, 1)
+		id := artifactTestIdentity("sb-oci-full", 1, 1)
 		h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
 			seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb88", testBootManifestDoc(t, false, nil), false, nil)
 			return nil, nil
@@ -1871,7 +1871,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			SnapshotUID: "ckpt-uid-1",
 			Namespace:   owner.Namespace,
 			Name:        "ckpt-1",
-			Sandbox:     testIdentity(owner.SandboxUID, 1, 1),
+			Sandbox:     artifactTestIdentity(owner.SandboxUID, 1, 1),
 		}
 		artifact := directvm.BootArtifact{
 			SnapshotID:       snapID,
@@ -2027,7 +2027,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 }
 
 func TestArtifactStoreCheckSnapshot(t *testing.T) {
-	baseID := testIdentity("sb-check", 1, 1)
+	baseID := artifactTestIdentity("sb-check", 1, 1)
 
 	makeRecord := func(provider, ref, vmmDir, vmmVersion string) directvm.InstanceRecord {
 		meta := map[string]string{}
