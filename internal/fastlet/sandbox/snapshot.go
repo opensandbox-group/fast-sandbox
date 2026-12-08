@@ -156,6 +156,23 @@ func normalizedSnapshotKind(kind fastletapi.SnapshotKind) string {
 	return string(kind)
 }
 
+func (m *SandboxManager) lookupSnapshotLocked(req *fastletapi.CreateSnapshotRequest) (*snapshotTask, *fastletapi.FastletError) {
+	existing, found := m.snapshots[req.Identity.SnapshotUID]
+	if !found {
+		return nil, nil
+	}
+	if !sameSnapshotRequest(existing, req) {
+		return nil, fastletError(fastletapi.ErrorConflict, "snapshotUid is already bound to a different target Sandbox claim", false)
+	}
+	return existing, nil
+}
+
+func (m *SandboxManager) waitExistingSnapshot(ctx context.Context, existing *snapshotTask, snapshotID string) (*fastletapi.CreateSnapshotResponse, error) {
+	oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", snapshotID))
+	status := m.waitSnapshotConsumable(ctx, existing)
+	return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionExisting, Snapshot: &status}, nil
+}
+
 // admitSnapshotLocked evaluates all Fastlet-owned admission gates under m.mu.
 // Returning a non-nil task indicates idempotent deduplication of an existing
 // snapshotUID claim; returning a non-nil error rejects before side effects.
@@ -166,11 +183,8 @@ func (m *SandboxManager) admitSnapshotLocked(req *fastletapi.CreateSnapshotReque
 	if m.draining {
 		return nil, fastletError(fastletapi.ErrorDraining, "Fastlet is draining", true)
 	}
-	if existing, found := m.snapshots[req.Identity.SnapshotUID]; found {
-		if !sameSnapshotRequest(existing, req) {
-			return nil, fastletError(fastletapi.ErrorConflict, "snapshotUid is already bound to a different target Sandbox claim", false)
-		}
-		return existing, nil
+	if existing, conflict := m.lookupSnapshotLocked(req); conflict != nil || existing != nil {
+		return existing, conflict
 	}
 	sandboxUID := req.Identity.Sandbox.SandboxUID
 	metadata := m.sandboxes[sandboxUID]
@@ -237,9 +251,7 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 	if existing != nil {
 		snapshotID := existing.snapshotID
 		m.mu.Unlock()
-		oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", snapshotID))
-		status := m.waitSnapshotConsumable(ctx, existing)
-		return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionExisting, Snapshot: &status}, nil
+		return m.waitExistingSnapshot(ctx, existing, snapshotID)
 	}
 
 	if checker, ok := m.runtime.(SnapshotChecker); ok {
@@ -258,8 +270,26 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 		}
 		m.mu.Unlock()
 
-		if err := checker.CheckSnapshot(ctx, checkInput); err != nil {
-			checkFailure := mapSnapshotCheckError(err)
+		checkErr := checker.CheckSnapshot(ctx, checkInput)
+
+		// Re-acquire m.mu before acting on checkErr or registering the task:
+		// an overlapping same-UID request may have already registered the task
+		// (and the source Sandbox may have been deleted after Publishing), so
+		// idempotent replay takes precedence over a stale check failure.
+		m.mu.Lock()
+		if checkErr != nil {
+			existing, conflict := m.lookupSnapshotLocked(req)
+			if conflict != nil {
+				m.mu.Unlock()
+				return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, conflict)
+			}
+			if existing != nil {
+				snapshotID := existing.snapshotID
+				m.mu.Unlock()
+				return m.waitExistingSnapshot(ctx, existing, snapshotID)
+			}
+			m.mu.Unlock()
+			checkFailure := mapSnapshotCheckError(checkErr)
 			klog.FromContext(ctx).Info("sandbox snapshot admission rejected",
 				"snapshotUID", req.Identity.SnapshotUID,
 				"kind", normalizedSnapshotKind(req.Snapshot.Kind),
@@ -267,15 +297,11 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 				"disposition", fastletapi.CreateDispositionRejectedBeforeSideEffects,
 				"code", checkFailure.Code,
 				"retryable", checkFailure.Retryable,
-				"err", err,
+				"err", checkErr,
 			)
 			return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, checkFailure)
 		}
 
-		// Re-acquire m.mu and revalidate every Fastlet gate after the unlocked
-		// check window in case a duplicate request, deletion, or state change
-		// raced in.
-		m.mu.Lock()
 		existing, failure = m.admitSnapshotLocked(req)
 		if failure != nil {
 			m.mu.Unlock()
@@ -284,9 +310,7 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 		if existing != nil {
 			snapshotID := existing.snapshotID
 			m.mu.Unlock()
-			oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", snapshotID))
-			status := m.waitSnapshotConsumable(ctx, existing)
-			return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionExisting, Snapshot: &status}, nil
+			return m.waitExistingSnapshot(ctx, existing, snapshotID)
 		}
 	}
 

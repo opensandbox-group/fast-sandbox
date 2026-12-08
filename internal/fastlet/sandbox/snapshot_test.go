@@ -1477,4 +1477,67 @@ func TestCreateSnapshotReleasesLockDuringCheckSnapshotAndRevalidates(t *testing.
 		closeOnce.Do(func() { close(runtime.block) })
 		require.NoError(t, <-fastDone)
 	})
+
+	t.Run("delayed-failed-check-replays-existing-task-after-source-deleted", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstOnce sync.Once
+		runtime := newCheckingSnapshotRuntime(func(context.Context, *RuntimeSnapshotInput) error {
+			delayed := false
+			firstOnce.Do(func() {
+				delayed = true
+				close(firstEntered)
+			})
+			if delayed {
+				<-releaseFirst
+				return fmt.Errorf("%w: source deleted after publishing", ErrSandboxNotFound)
+			}
+			return nil
+		})
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:     "oci://r.example/ns/snap@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			ArtifactDigest:  "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			SizeBytes:       1024,
+			Mode:            fastletapi.SnapshotModeFull,
+			LocalConsumable: true,
+		}
+		defer close(runtime.block)
+		manager := newSnapshotManager(t, runtime)
+
+		type callResult struct {
+			resp *fastletapi.CreateSnapshotResponse
+			err  error
+		}
+		firstCh := make(chan callResult, 1)
+		go func() {
+			resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-race-del"))
+			firstCh <- callResult{resp: resp, err: err}
+		}()
+		<-firstEntered
+
+		// Overlapping identical request registers the task and reaches Publishing.
+		secondResp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-race-del"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, secondResp.Disposition)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, secondResp.Snapshot.Phase)
+
+		// Source Sandbox is deleted after Publishing; delayed CheckSnapshot fails
+		// with ErrSandboxNotFound, but idempotency must win over the stale error.
+		manager.mu.Lock()
+		delete(manager.sandboxes, "uid-a")
+		manager.mu.Unlock()
+		close(releaseFirst)
+
+		first := <-firstCh
+		require.NoError(t, first.err)
+		require.Equal(t, fastletapi.CreateDispositionExisting, first.resp.Disposition)
+		require.Equal(t, secondResp.Snapshot.SnapshotID, first.resp.Snapshot.SnapshotID)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, first.resp.Snapshot.Phase)
+
+		runtime.mu.Lock()
+		require.Equal(t, 1, runtime.createCalls)
+		runtime.mu.Unlock()
+	})
 }
