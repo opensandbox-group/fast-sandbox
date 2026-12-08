@@ -857,7 +857,41 @@ func discoverPlatformStateFiles(dir string) (map[runtimecontract.StateKind]strin
 		}
 		found[entry.kind] = path
 	}
+	found = appendManifestListedStateFiles(dir, found)
 	return found, nil
+}
+
+// appendManifestListedStateFiles surfaces manifest-authorized but missing
+// state files so import verification reports degradation loudly instead of
+// silently skipping partial cache loss.
+func appendManifestListedStateFiles(dir string, found map[runtimecontract.StateKind]string) map[runtimecontract.StateKind]string {
+	raw, err := os.ReadFile(filepath.Join(dir, snapshotManifestName))
+	if err != nil {
+		return found
+	}
+	doc, err := artifacts.DecodeVMManifest(raw)
+	if err != nil || doc.Platform == nil {
+		return found
+	}
+	for _, entry := range []struct {
+		kind runtimecontract.StateKind
+		name string
+	}{
+		{kind: runtimecontract.StateKindVault, name: vaultBundleName},
+		{kind: runtimecontract.StateKindPolicy, name: policyBundleName},
+	} {
+		if _, listed := doc.Platform.StateFiles[entry.name]; !listed {
+			continue
+		}
+		if _, present := found[entry.kind]; present {
+			continue
+		}
+		if found == nil {
+			found = make(map[runtimecontract.StateKind]string, 2)
+		}
+		found[entry.kind] = filepath.Join(dir, entry.name)
+	}
+	return found
 }
 
 func normalizeSHA256Hex(sum string) string {
