@@ -5,9 +5,11 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/stretchr/testify/require"
 
@@ -791,4 +793,79 @@ func TestBackendRecoverReturnsLiveInventoryMarkedRecovered(t *testing.T) {
 	require.True(t, sandboxes[0].Observation.VerifiedRunning())
 	require.Equal(t, slot.ID, sandboxes[0].Allocation.Network.SlotID)
 	require.Equal(t, 1, manager.Snapshot().Bound, "the verified live attempt keeps its bound slot")
+}
+
+func TestBackendLegacyIdentityRecoverInspectRouteAndDelete(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	ctx := context.Background()
+
+	// Simulate a legacy container persisted before instance-generation,
+	// assignment-attempt, route-generation, and runtime-instance-id labels
+	// existed, together with its legacy slot owner (empty RuntimeInstanceID).
+	slot, err := manager.Acquire(ctx, fastletnetwork.Owner{
+		SandboxUID:         recoverTestSandboxUID,
+		SandboxName:        "legacy-claim",
+		SandboxNamespace:   "tenant-a",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "",
+	})
+	require.NoError(t, err)
+	allocation := allocationFromSlot(slot)
+	legacyContainer := containers.Container{
+		ID:        recoverTestSandboxUID,
+		Image:     "alpine:latest",
+		CreatedAt: time.Unix(1720000000, 0),
+		Labels: map[string]string{
+			"fast-sandbox.io/managed":              "true",
+			"fast-sandbox.io/sandbox-id":           recoverTestSandboxUID,
+			"fast-sandbox.io/sandbox-namespace":    "tenant-a",
+			"fast-sandbox.io/sandbox-name":         "legacy-claim",
+			"fast-sandbox.io/fastlet-uid":          inventoryTestPodUID,
+			"fast-sandbox.io/network-slot-id":      allocation.Network.SlotID,
+			"fast-sandbox.io/network-netns-path":   allocation.Network.NamespacePath,
+			"fast-sandbox.io/network-ip":           allocation.Network.IP,
+			"fast-sandbox.io/network-gateway":      allocation.Network.Gateway,
+			"fast-sandbox.io/network-dns-path":     allocation.Network.DNSPath,
+			"fast-sandbox.io/network-private-cidr": allocation.Network.PrivateCIDR,
+			"fast-sandbox.io/network-host-veth":    allocation.Network.HostVeth,
+		},
+	}
+
+	objects := newFakeContainerStore(legacyContainer)
+	tasks := newFakeTaskClient()
+	tasks.tasks[recoverTestSandboxUID] = backendTask(recoverTestSandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+
+	sandboxes, err := backend.Recover(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, sandboxes, 1)
+	require.Equal(t, 1, manager.Snapshot().Bound, "legacy live container must retain its bound slot across recovery")
+
+	normalized := sandboxes[0].Config.Identity
+	require.Equal(t, int64(1), normalized.InstanceGeneration)
+	require.Equal(t, int64(1), normalized.AssignmentAttempt)
+	require.Equal(t, int64(1), normalized.RouteGeneration)
+	require.Equal(t, runtimecontract.LegacyRuntimeInstanceID(recoverTestSandboxUID), normalized.RuntimeInstanceID)
+
+	inspected, err := backend.InspectSandbox(ctx, normalized)
+	require.NoError(t, err)
+	require.Equal(t, normalized, inspected.Config.Identity)
+	require.True(t, inspected.Observation.VerifiedRunning())
+
+	access, err := backend.GetAccessDescriptor(ctx, normalized)
+	require.NoError(t, err)
+	require.Equal(t, slot.Access, access)
+
+	// A newer or modern identity must still be fenced out before deletion.
+	mismatched := normalized
+	mismatched.InstanceGeneration = 2
+	require.ErrorIs(t, backend.DeleteSandbox(ctx, mismatched), ErrIdentityMismatch)
+	require.Equal(t, 1, manager.Snapshot().Bound)
+
+	// Deleting with the normalized legacy identity must reclaim container and slot.
+	delete(tasks.tasks, recoverTestSandboxUID)
+	require.NoError(t, backend.DeleteSandbox(ctx, normalized))
+	require.False(t, objects.has(recoverTestSandboxUID))
+	require.Equal(t, 0, manager.Snapshot().Bound)
 }

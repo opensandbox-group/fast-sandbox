@@ -876,7 +876,7 @@ func (m *SandboxManager) projectRecoveredSandboxes(managed []*runtimecontract.Sa
 		if m.fastletPodUID != "" && identity.FastletPodUID != "" && identity.FastletPodUID != m.fastletPodUID {
 			continue
 		}
-		normalizeRecoveredIdentity(identity)
+		runtimecontract.NormalizeLegacyIdentity(identity)
 		terminalFailure := sb.Observation.State == runtimecontract.ObservationTerminalFailed
 		exitedConfirmed := sb.Observation.State == runtimecontract.ObservationExitedConfirmed
 		if m.infraManager != nil && !terminalFailure && !exitedConfirmed {
@@ -898,21 +898,6 @@ func (m *SandboxManager) projectRecoveredSandboxes(managed []*runtimecontract.Sa
 		return nil, nil, fmt.Errorf("recovered %d active Sandboxes exceeds Fastlet capacity %d", activeRecovered, m.capacity)
 	}
 	return recovered, recoveredMessages, nil
-}
-
-func normalizeRecoveredIdentity(identity *fastletapi.SandboxIdentity) {
-	if identity.InstanceGeneration <= 0 {
-		identity.InstanceGeneration = 1
-	}
-	if identity.RuntimeInstanceID == "" {
-		identity.RuntimeInstanceID = "legacy-" + identity.SandboxUID
-	}
-	if identity.AssignmentAttempt <= 0 {
-		identity.AssignmentAttempt = 1
-	}
-	if identity.RouteGeneration <= 0 {
-		identity.RouteGeneration = 1
-	}
 }
 
 func (m *SandboxManager) recoveredPhase(sb *runtimecontract.Sandbox, recoveryRequired bool) string {

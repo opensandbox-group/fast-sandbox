@@ -184,7 +184,9 @@ func (r *BackendRuntime) InspectSandbox(ctx context.Context, identity fastletapi
 	if err != nil {
 		return nil, err
 	}
-	if !runtimecontract.SameRuntimeIdentity(metadata.Config.Identity, identity) {
+	observedIdentity := metadata.Config.Identity
+	runtimecontract.NormalizeLegacyIdentity(&observedIdentity)
+	if !runtimecontract.SameRuntimeIdentity(observedIdentity, identity) {
 		return nil, ErrSandboxNotFound
 	}
 	return r.projectSandbox(metadata, taskAbsent), nil
@@ -234,17 +236,21 @@ func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.
 	if current == nil && !hasSlot {
 		return nil
 	}
-	if current != nil && !runtimecontract.SameRuntimeIdentity(*current, identity) {
-		err := fmt.Errorf("%w: delete target %s does not match durable attempt", ErrIdentityMismatch, identity.SandboxUID)
-		logIdentityRejection(ctx, err, "rejected expired Sandbox delete: durable attempt does not match the requested identity",
-			identity, *current)
-		return err
+	if current != nil {
+		ownedIdentity := *current
+		runtimecontract.NormalizeLegacyIdentity(&ownedIdentity)
+		if !runtimecontract.SameRuntimeIdentity(ownedIdentity, identity) {
+			err := fmt.Errorf("%w: delete target %s does not match durable attempt", ErrIdentityMismatch, identity.SandboxUID)
+			logIdentityRejection(ctx, err, "rejected expired Sandbox delete: durable attempt does not match the requested identity",
+				identity, ownedIdentity)
+			return err
+		}
 	}
 	// The fence must cover every durable owner record: a bound slot whose
 	// owner records a different attempt must never be released here, so the
 	// teardown scope cannot drift onto another attempt's slot. A Destroying
 	// slot is invisible to Lookup and converges by its recorded owner.
-	if hasSlot && !slot.Owner.Equal(r.ownerFromIdentity(identity)) {
+	if hasSlot && !r.slotOwnerMatchesIdentity(slot.Owner, identity) {
 		err := fmt.Errorf("%w: delete target %s does not own bound network slot %s", ErrIdentityMismatch, identity.SandboxUID, slot.ID)
 		logIdentityRejection(ctx, err, "rejected Sandbox delete: bound network slot belongs to another attempt",
 			identity, identityFromOwner(slot.Owner, r.fastletPodUID), "slotID", slot.ID)
@@ -333,7 +339,7 @@ func (r *BackendRuntime) GetAccessDescriptor(ctx context.Context, identity fastl
 	if !exists {
 		return dataplane.AccessDescriptor{}, ErrSandboxNotFound
 	}
-	if !slot.Owner.Equal(r.networkOwner(&sandbox.Config)) {
+	if !r.slotOwnerMatchesIdentity(slot.Owner, sandbox.Config.Identity) {
 		err := fmt.Errorf("%w: bound network slot %s belongs to a different attempt", ErrIdentityMismatch, slot.ID)
 		logIdentityRejection(ctx, err, "rejected route eligibility: bound network slot belongs to another attempt",
 			identity, sandbox.Config.Identity, "slotID", slot.ID)
@@ -350,6 +356,22 @@ func (r *BackendRuntime) GetAccessDescriptor(ctx context.Context, identity fastl
 		return dataplane.AccessDescriptor{}, fmt.Errorf("%w: %w", ErrNetworkUnavailable, err)
 	}
 	return slot.Access, nil
+}
+
+// slotOwnerMatchesIdentity checks whether a persisted network slot owner
+// belongs to identity. Legacy slots acquired before runtimeInstanceId was
+// labeled carry an empty RuntimeInstanceID while durable identities are
+// normalized to LegacyRuntimeInstanceID(uid) across the Backend boundary.
+func (r *BackendRuntime) slotOwnerMatchesIdentity(slotOwner fastletnetwork.Owner, identity fastletapi.SandboxIdentity) bool {
+	expected := r.ownerFromIdentity(identity)
+	if slotOwner.Equal(expected) {
+		return true
+	}
+	return slotOwner.RuntimeInstanceID == "" &&
+		identity.RuntimeInstanceID == runtimecontract.LegacyRuntimeInstanceID(identity.SandboxUID) &&
+		slotOwner.SandboxUID == expected.SandboxUID &&
+		slotOwner.InstanceGeneration == expected.InstanceGeneration &&
+		slotOwner.AssignmentAttempt == expected.AssignmentAttempt
 }
 
 // validatePodScope fences identity-addressed operations to the current Fastlet
@@ -412,8 +434,10 @@ func logIdentityRejection(ctx context.Context, err error, message string, reques
 // accepted/applied generations) is deliberately absent: Fastlet derives it
 // from its own admission state, not from the runtime.
 func (r *BackendRuntime) projectSandbox(metadata *SandboxMetadata, taskAbsent bool) *runtimecontract.Sandbox {
+	config := metadata.Config
+	runtimecontract.NormalizeLegacyIdentity(&config.Identity)
 	sandbox := &runtimecontract.Sandbox{
-		Config:                 metadata.Config,
+		Config:                 config,
 		Allocation:             metadata.Allocation,
 		Observation:            r.observationFromPhase(metadata.Phase, taskAbsent),
 		RecoveryRequired:       metadata.RecoveryRequired,
@@ -477,8 +501,10 @@ func (r *BackendRuntime) observationFromPhase(phase string, taskAbsent bool) run
 // depend on one; the observation carries the confirmed absence the recovery
 // path already proved.
 func sandboxFromAnchor(anchor *ownerAnchor) *runtimecontract.Sandbox {
+	identity := anchor.Identity
+	runtimecontract.NormalizeLegacyIdentity(&identity)
 	return &runtimecontract.Sandbox{
-		Config:      fastletapi.RuntimeSandboxConfig{Identity: anchor.Identity},
+		Config:      fastletapi.RuntimeSandboxConfig{Identity: identity},
 		Allocation:  anchor.Allocation,
 		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationExitedConfirmed, Message: "sandbox container is confirmed absent during recovery"},
 		Recovered:   true,
