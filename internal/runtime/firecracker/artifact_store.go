@@ -107,11 +107,19 @@ type ArtifactStoreConfig struct {
 	Config  runtimecatalog.FirecrackerConfig
 	OCIRoot string
 	PodUID  string
+	// StagingRoot optionally mirrors DirectVM's Config.StagingRoot so
+	// DeleteSnapshotStaging cleans custom staging roots even after restart.
+	StagingRoot string
 
 	// RequireCommittedNativeManifest enforces manifest.json presence in the
 	// local native cache (true in runtime-agent mode; false for hand-seeded
 	// local caches).
 	RequireCommittedNativeManifest bool
+
+	// EnableAgentDeviceLeases opts into node-agent LeaseDevices tracking on the
+	// native path. Keep false until a Pod-fenced NodeJanitor backend reclaims
+	// native agent leases after Fastlet Pod loss (matching Driver's current path).
+	EnableAgentDeviceLeases bool
 
 	RegistryProvider registryconfig.Provider
 	AgentClient      AgentClient
@@ -412,7 +420,8 @@ func (s *ArtifactStore) CheckSnapshot(_ context.Context, record directvm.Instanc
 }
 
 // DeleteSnapshotStaging releases retained local publishing pins and removes
-// node-local staging directories for snapshotID without unpublishing objects.
+// node-local staging directories for snapshotID (including any custom staging
+// directory recorded during RecordPublishing/Publish) without unpublishing objects.
 func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -420,16 +429,30 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 	if err := validateSandboxID(snapshotID); err != nil {
 		return fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, snapshotID)
 	}
-	s.oci.releaseRetainedPin(snapshotID)
-	var errs []error
-	nativeStaging := filepath.Join(s.cfg.Config.StateRoot, snapshotStagingDir, snapshotID)
-	if err := s.oci.cleanupSnapshotStaging(ctx, nativeStaging); err != nil {
-		errs = append(errs, fmt.Errorf("remove snapshot staging %s: %w", nativeStaging, err))
+	candidates := s.oci.releaseRetainedPin(snapshotID)
+	if s.cfg.StagingRoot != "" {
+		candidates = append(candidates, filepath.Join(s.cfg.StagingRoot, snapshotID))
 	}
-	if s.cfg.PodUID != "" {
-		ociStaging := snapshotStagingPath(s.cfg.Config.StateRoot, s.cfg.PodUID, snapshotID, true)
-		if err := s.oci.cleanupSnapshotStaging(ctx, ociStaging); err != nil {
-			errs = append(errs, fmt.Errorf("remove OCI snapshot staging %s: %w", ociStaging, err))
+	if s.cfg.Config.StateRoot != "" {
+		candidates = append(candidates, filepath.Join(s.cfg.Config.StateRoot, snapshotStagingDir, snapshotID))
+		if s.cfg.PodUID != "" {
+			candidates = append(candidates, snapshotStagingPath(s.cfg.Config.StateRoot, s.cfg.PodUID, snapshotID, true))
+		}
+	}
+
+	seen := make(map[string]struct{}, len(candidates))
+	var errs []error
+	for _, dir := range candidates {
+		if dir == "" {
+			continue
+		}
+		cleaned := filepath.Clean(dir)
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		if err := s.oci.cleanupSnapshotStaging(ctx, cleaned); err != nil {
+			errs = append(errs, fmt.Errorf("remove snapshot staging %s: %w", cleaned, err))
 		}
 	}
 	return errors.Join(errs...)

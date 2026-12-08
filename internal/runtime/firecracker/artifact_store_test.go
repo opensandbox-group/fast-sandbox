@@ -348,6 +348,7 @@ type fakeFSBVMBackend struct {
 	ociRoot     string
 	calls       [][]string
 	onCreate    func(ctx context.Context, sandboxID string, args []string) ([]byte, error)
+	onPack      func(bundleDir string, args []string) error
 	deleteErr   error
 	packErr     error
 	cachePinErr error
@@ -382,6 +383,7 @@ func (f *fakeFSBVMBackend) run(ctx context.Context, args []string, _ []byte) ([]
 	f.mu.Lock()
 	f.calls = append(f.calls, append([]string(nil), args...))
 	onCreate := f.onCreate
+	onPack := f.onPack
 	deleteErr := f.deleteErr
 	packErr := f.packErr
 	cachePinErr := f.cachePinErr
@@ -430,6 +432,11 @@ func (f *fakeFSBVMBackend) run(ctx context.Context, args []string, _ []byte) ([]
 	case "pack":
 		if packErr != nil {
 			return []byte("pack failed"), packErr
+		}
+		if onPack != nil {
+			if err := onPack(flagValue(args, "--bundle-dir"), args); err != nil {
+				return []byte(err.Error()), err
+			}
 		}
 		outDir := flagValue(args, "--build-output-dir")
 		outputSpec := flagValue(args, "--output")
@@ -1098,31 +1105,34 @@ func TestArtifactStorePrepareAndReleaseNativeCacheProtection(t *testing.T) {
 	assert.FileExists(t, prepared.StateFiles.StatePath)
 	assert.FileExists(t, prepared.StateFiles.MemoryPath)
 	assert.Contains(t, h.touched, testNativeImageRef)
-	assert.Equal(t, 1, h.agent.leaseCalls)
+	// Default mode matches shipped Driver: avoids LeaseDevices until a NodeJanitor
+	// lease-reclamation backend exists, preventing orphaned leases on Pod loss.
+	assert.Zero(t, h.agent.leaseCalls)
 
-	// A stale attempt's ReleaseBoot must not drop the live attempt's lease.
+	// A stale attempt's ReleaseBoot must not drop the live attempt's pin.
 	staleID := testIdentity("sb-nat", 1, 0)
 	require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(staleID)))
-	assert.Empty(t, h.agent.releaseCalls)
+	assert.Empty(t, h.agent.unpinCalls)
 
-	// Releasing the exact attempt releases the lease and unpins the image; a second call is idempotent.
+	// Releasing the exact attempt unpins the image; a second call is idempotent.
 	require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(id1)))
-	assert.Equal(t, []string{"lease-sb-nat-1"}, h.agent.releaseCalls)
 	assert.Equal(t, []string{testNativeImageRef}, h.agent.unpinCalls)
 
 	require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(id1)))
-	assert.Len(t, h.agent.releaseCalls, 1)
+	assert.Len(t, h.agent.unpinCalls, 1)
 
-	// Unreachable runtime-agent degrades gracefully for warm local cache.
+	// Opt-in EnableAgentDeviceLeases degrades gracefully when runtime-agent is unreachable.
+	leaseStore := h.newStore(func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true })
 	h.agent.leaseErr = fmt.Errorf("%w: dial unix failed", errAgentUnreachable)
 	id2 := testIdentity("sb-nat-2", 1, 1)
 	cfg.Identity = id2
 	cfg.Limits = fastletapi.SandboxRuntimeLimits{}
-	prepared2, err := store.PrepareBoot(context.Background(), testVMRef(id2), source, cfg)
+	prepared2, err := leaseStore.PrepareBoot(context.Background(), testVMRef(id2), source, cfg)
 	require.NoError(t, err)
 	assert.Equal(t, rootfsPath, prepared2.RootfsSource.Ref)
 	assert.Nil(t, prepared2.Boot.ResourceLimits, "empty admitted limits must not replay parent template quotas")
 	assert.Equal(t, &fastletapi.SandboxResourceVector{CPU: "2", Memory: "1Gi"}, prepared2.Source.ResourceLimits)
+	assert.Equal(t, 1, h.agent.leaseCalls)
 }
 
 func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
@@ -1182,7 +1192,8 @@ func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t
 	t.Run("durable-attempt-fence-blocks-stale-native-release-after-restart", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, false, nil), false, true)
-		store1 := h.newStore()
+		withLeases := func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true }
+		store1 := h.newStore(withLeases)
 
 		gen1 := testIdentity("sb-nat-fenced", 1, 1)
 		gen2 := testIdentity("sb-nat-fenced", 2, 1)
@@ -1201,7 +1212,7 @@ func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t
 		require.Len(t, h.agent.leases, 1)
 
 		// Simulate same-Pod restart: fresh ArtifactStore has empty in-memory protections.
-		store2 := h.newStore()
+		store2 := h.newStore(withLeases)
 
 		// Stale gen1 ReleaseBoot must not release gen2's active lease or unpin its image.
 		require.NoError(t, store2.ReleaseBoot(context.Background(), testVMRef(gen1)))
@@ -1236,7 +1247,7 @@ func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t
 	t.Run("retry-after-rollback-uses-fresh-lease-request-id", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, false, nil), false, true)
-		store := h.newStore()
+		store := h.newStore(func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true })
 
 		id := testIdentity("sb-nat-retry", 1, 1)
 		cfg := fastletapi.RuntimeSandboxConfig{
@@ -1374,6 +1385,87 @@ func TestArtifactStoreRefreshesCarriedStateFilesBeforePacking(t *testing.T) {
 		require.NotNil(t, decoded.Platform)
 		require.Contains(t, decoded.Platform.StateFiles, vaultBundleName)
 		assert.Equal(t, artifacts.SHA256Of(vaultBytes), decoded.Platform.StateFiles[vaultBundleName].SHA256)
+	})
+}
+
+func TestArtifactStoreOCIPackOwnerAndCustomStagingCleanup(t *testing.T) {
+	t.Run("persists-pack-owner-before-pack-and-cleans-custom-staging-dir", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+
+		var sawPackOwner bool
+		var recordedOwner fastletapi.SandboxIdentity
+		h.fsb.onPack = func(bundleDir string, _ []string) error {
+			raw, err := os.ReadFile(filepath.Join(bundleDir, ".pack-owner.json"))
+			if err != nil {
+				return fmt.Errorf(".pack-owner.json must exist before fsb-vm pack: %w", err)
+			}
+			if err := json.Unmarshal(raw, &recordedOwner); err != nil {
+				return err
+			}
+			sawPackOwner = true
+			return nil
+		}
+
+		// Stage under a custom root outside Config.StateRoot to mirror a custom Coordinator.StagingRoot.
+		customRoot := t.TempDir()
+		snapID := "snap-custom-stage"
+		staging := filepath.Join(customRoot, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		raw, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
+
+		artifact := directvm.BootArtifact{
+			SnapshotID: snapID,
+			Kind:       fastletapi.SnapshotKindTemplate,
+			Mode:       fastletapi.SnapshotModeFull,
+			StagingDir: staging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			SizeBytes:  1024,
+		}
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		assert.True(t, sawPackOwner, ".pack-owner.json must be durable before fsb-vm pack runs")
+		assert.Equal(t, h.podUID, recordedOwner.FastletPodUID)
+
+		_, err = store.PublishTemplate(context.Background(), "", recorded)
+		require.NoError(t, err)
+		require.True(t, store.HasRetainedPublishingPin(snapID))
+		require.DirExists(t, filepath.Join(staging, ".cache-pins"))
+
+		// DeleteSnapshotStaging must clean the recorded custom staging dir and its .cache-pins.
+		require.NoError(t, store.DeleteSnapshotStaging(context.Background(), snapID))
+		assert.False(t, store.HasRetainedPublishingPin(snapID))
+		assert.NoDirExists(t, staging)
+	})
+
+	t.Run("rejects-mismatched-pack-owner-before-packing", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+
+		snapID := "snap-wrong-pack-owner"
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		raw, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+		require.NoError(t, persistSnapshotOwner(staging, fastletapi.SandboxIdentity{
+			SandboxUID:    "sb-other",
+			FastletPodUID: "other-pod",
+		}))
+
+		_, err = store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID: snapID,
+			Kind:       fastletapi.SnapshotKindTemplate,
+			Mode:       fastletapi.SnapshotModeFull,
+			StagingDir: staging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+		})
+		require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
+		assert.Zero(t, h.fsb.callCount(), "fsb-vm pack must not run when .pack-owner.json belongs to another Pod")
 	})
 }
 
@@ -1571,7 +1663,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 
 	t.Run("native-restores-cache-touch-and-lease", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
-		store := h.newStore()
+		store := h.newStore(func(c *ArtifactStoreConfig) { c.EnableAgentDeviceLeases = true })
 		id := testIdentity("sb-nat-rec", 1, 1)
 		source := directvm.ArtifactRef{Ref: testNativeImageRef, Provider: ArtifactProviderNative}
 

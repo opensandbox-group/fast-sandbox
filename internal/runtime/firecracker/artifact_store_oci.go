@@ -940,6 +940,9 @@ func (p *ociArtifactProvider) preparePublish(
 		resourceLimits = snapshotResourceLimits(doc)
 	}
 
+	if err := ensureOCIPackOwner(artifact.StagingDir, p.parent.cfg.PodUID, artifact, owner); err != nil {
+		return nil, err
+	}
 	artifactsDir := filepath.Join(artifact.StagingDir, "artifacts", "snapshot_"+artifact.SnapshotID)
 	if err := p.ensurePackedSnapshot(ctx, artifact, doc, artifactsDir, destPlainHTTP); err != nil {
 		return nil, err
@@ -1046,6 +1049,61 @@ func (p *ociArtifactProvider) resolveOCIPublication(
 		return ociPublication{}, nil, false, err
 	}
 	return publication, credentials, destPlainHTTP, nil
+}
+
+// ensureOCIPackOwner validates an existing .pack-owner.json or atomically
+// persists one before fsb-vm pack allocates devices/mounts, so NodeJanitor's
+// OCI backend (scanning snapshots/*/*/.pack-owner.json) can reclaim orphan
+// pack resources if the Fastlet Pod disappears mid-pack.
+func ensureOCIPackOwner(
+	stagingDir, podUID string,
+	artifact directvm.BootArtifact,
+	owner *artifacts.CheckpointOwner,
+) error {
+	ownerPath := filepath.Join(stagingDir, ".pack-owner.json")
+	raw, err := os.ReadFile(ownerPath)
+	if err == nil {
+		var recorded fastletapi.SandboxIdentity
+		if unmarshalErr := json.Unmarshal(raw, &recorded); unmarshalErr != nil {
+			return fmt.Errorf("%w: parse %s: %w", ErrInvalidConfig, ownerPath, unmarshalErr)
+		}
+		if recorded.FastletPodUID == "" {
+			return fmt.Errorf("%w: %s has empty fastletPodUID", ErrInvalidConfig, ownerPath)
+		}
+		if podUID != "" && recorded.FastletPodUID != podUID {
+			return fmt.Errorf("%w: %s belongs to pod %q, want %q", directvm.ErrIdentityMismatch, ownerPath, recorded.FastletPodUID, podUID)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read %s: %w", ownerPath, err)
+	}
+
+	var packOwner fastletapi.SandboxIdentity
+	if artifact.SnapshotIdentity != nil {
+		packOwner = artifact.SnapshotIdentity.Sandbox
+		if packOwner.Namespace == "" {
+			packOwner.Namespace = artifact.SnapshotIdentity.Namespace
+		}
+	}
+	if owner != nil {
+		if packOwner.SandboxUID == "" {
+			packOwner.SandboxUID = owner.SandboxUID
+		}
+		if packOwner.Namespace == "" {
+			packOwner.Namespace = owner.Namespace
+		}
+	}
+	if packOwner.FastletPodUID == "" {
+		packOwner.FastletPodUID = podUID
+	}
+	if packOwner.FastletPodUID == "" {
+		return fmt.Errorf("%w: OCI pack requires fastletPodUID for NodeJanitor orphan reclamation", ErrInvalidConfig)
+	}
+	if podUID != "" && packOwner.FastletPodUID != podUID {
+		return fmt.Errorf("%w: OCI pack owner pod %q does not match pod %q", directvm.ErrIdentityMismatch, packOwner.FastletPodUID, podUID)
+	}
+	return persistSnapshotOwner(stagingDir, packOwner)
 }
 
 func (p *ociArtifactProvider) ensurePackedSnapshot(
@@ -1506,7 +1564,7 @@ func (p *ociArtifactProvider) expireRetainedPin(snapshotID, staging string) {
 	}
 }
 
-func (p *ociArtifactProvider) releaseRetainedPin(snapshotID string) {
+func (p *ociArtifactProvider) releaseRetainedPin(snapshotID string) []string {
 	p.publishingMu.Lock()
 	entry, ok := p.retainedPins[snapshotID]
 	if ok {
@@ -1517,7 +1575,11 @@ func (p *ociArtifactProvider) releaseRetainedPin(snapshotID string) {
 		delete(p.pendingPublishes, snapshotID)
 	}
 	p.publishingMu.Unlock()
+	var stagings []string
 	if ok {
+		if entry.staging != "" {
+			stagings = append(stagings, entry.staging)
+		}
 		if entry.timer != nil {
 			entry.timer.Stop()
 		}
@@ -1525,9 +1587,15 @@ func (p *ociArtifactProvider) releaseRetainedPin(snapshotID string) {
 			entry.release()
 		}
 	}
-	if hasPending && pending.releaseBudget != nil {
-		pending.releaseBudget()
+	if hasPending {
+		if pending.staging != "" {
+			stagings = append(stagings, pending.staging)
+		}
+		if pending.releaseBudget != nil {
+			pending.releaseBudget()
+		}
 	}
+	return stagings
 }
 
 func (p *ociArtifactProvider) hasRetainedPin(snapshotID string) bool {

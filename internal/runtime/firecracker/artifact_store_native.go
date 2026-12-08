@@ -419,45 +419,47 @@ func (p *nativeArtifactProvider) protectCache(
 
 	p.parent.touchImage(imageRef)
 
-	// Reuse the persisted request ID only within the same un-released
-	// acquisition lifetime; after rollback/release removes the fence, a retry
-	// generates a fresh key so the agent creates a new active lease instead of
-	// replaying a completed-and-released journal entry.
-	leaseReqID := recorded.LeaseRequestID
-	if leaseReqID == "" {
-		leaseReqID = newNativeLeaseRequestID(attempt.Identity)
-	}
 	fence := nativeAttemptFence{
 		Identity:       attempt.Identity,
 		Image:          imageRef,
 		LeaseID:        recorded.LeaseID,
-		LeaseRequestID: leaseReqID,
+		LeaseRequestID: recorded.LeaseRequestID,
 	}
-	if err := p.writeAttemptFence(fence); err != nil {
-		return err
-	}
-
-	client, err := p.parent.agentClient()
-	if err != nil {
-		return err
-	}
-	if client != nil {
-		leaseCfg := *config
-		leaseCfg.Desired.Image = imageRef
-		lease, leaseErr := client.LeaseDevices(ctx, leaseReqID, &leaseCfg)
-		if leaseErr != nil {
-			if !errorsIsAgentUnreachable(leaseErr) {
-				_ = p.removeAttemptFence(attempt.Identity)
-				return fmt.Errorf("lease native cache devices for %s: %w", uid, leaseErr)
-			}
-			klog.FromContext(ctx).V(2).Info("runtime-agent unreachable during native prepare; continuing with local cache",
-				"sandboxUID", uid, "provider", ArtifactProviderNative, "sourceRef", imageRef, "err", leaseErr)
-		} else {
-			fence.LeaseID = lease.LeaseID
-			if err := p.writeAttemptFence(fence); err != nil {
-				return err
+	if p.parent.cfg.EnableAgentDeviceLeases {
+		// Reuse the persisted request ID only within the same un-released
+		// acquisition lifetime; after rollback/release removes the fence, a retry
+		// generates a fresh key so the agent creates a new active lease instead of
+		// replaying a completed-and-released journal entry.
+		if fence.LeaseRequestID == "" {
+			fence.LeaseRequestID = newNativeLeaseRequestID(attempt.Identity)
+		}
+		if err := p.writeAttemptFence(fence); err != nil {
+			return err
+		}
+		client, err := p.parent.agentClient()
+		if err != nil {
+			return err
+		}
+		if client != nil {
+			leaseCfg := *config
+			leaseCfg.Desired.Image = imageRef
+			lease, leaseErr := client.LeaseDevices(ctx, fence.LeaseRequestID, &leaseCfg)
+			if leaseErr != nil {
+				if !errorsIsAgentUnreachable(leaseErr) {
+					_ = p.removeAttemptFence(attempt.Identity)
+					return fmt.Errorf("lease native cache devices for %s: %w", uid, leaseErr)
+				}
+				klog.FromContext(ctx).V(2).Info("runtime-agent unreachable during native prepare; continuing with local cache",
+					"sandboxUID", uid, "provider", ArtifactProviderNative, "sourceRef", imageRef, "err", leaseErr)
+			} else {
+				fence.LeaseID = lease.LeaseID
+				if err := p.writeAttemptFence(fence); err != nil {
+					return err
+				}
 			}
 		}
+	} else if err := p.writeAttemptFence(fence); err != nil {
+		return err
 	}
 
 	p.mu.Lock()
@@ -542,6 +544,9 @@ func (p *nativeArtifactProvider) reconcileRecoveredAgentLease(
 	identity fastletapi.SandboxIdentity,
 	fence *nativeAttemptFence,
 ) error {
+	if !p.parent.cfg.EnableAgentDeviceLeases {
+		return nil
+	}
 	client, err := p.parent.agentClient()
 	if err != nil || client == nil {
 		return err
@@ -640,6 +645,9 @@ func (p *nativeArtifactProvider) releaseAgentProtection(
 	verifiedOwner bool,
 ) error {
 	if !verifiedOwner {
+		if !p.parent.cfg.EnableAgentDeviceLeases {
+			return nil
+		}
 		// Never release an active agent lease after restart without a verified
 		// attempt fence proving it belongs to this exact SandboxIdentity.
 		lease, found, listErr := p.findAgentLease(ctx, client, uid)
@@ -653,7 +661,7 @@ func (p *nativeArtifactProvider) releaseAgentProtection(
 		return nil
 	}
 
-	if entry.leaseID == "" {
+	if entry.leaseID == "" && p.parent.cfg.EnableAgentDeviceLeases {
 		if lease, found, listErr := p.findAgentLease(ctx, client, uid); listErr == nil && found {
 			entry.leaseID = lease.LeaseID
 			if entry.image == "" {
