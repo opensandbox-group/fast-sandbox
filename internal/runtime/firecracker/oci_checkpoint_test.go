@@ -1349,7 +1349,7 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	state.Config.Limits.Memory = "128Mi"
 	require.NoError(t, saveState(sandboxDir, state))
 
-	d := &Driver{snapshotCapacityWait: 1}
+	d := &Driver{snapshotCapacityWait: 1, stat: os.Stat}
 	d.config.StateRoot = stateRoot
 	upperDir := filepath.Join(d.ociRoot(), "sandboxes", sandboxID, "upper")
 	require.NoError(t, os.MkdirAll(upperDir, 0o750))
@@ -1378,14 +1378,17 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	require.Equal(t, 3*upperBytes+2*memBytes+(512<<20), directSpillNeed,
 		"direct OCI spill must not reserve an extra RAM copy on StateRoot")
 
-	jailedNoBindNeed, err := d.dumpFootprintBytes(dumpPlan{
+	jailedPlan := dumpPlan{
 		stateRoot:  stateRoot,
 		binaryName: "firecracker",
 		sandboxID:  sandboxID,
 		sandboxDir: sandboxDir,
 		jailed:     true,
 		spillRoot:  spillRoot,
-	})
+	}
+	require.NoError(t, os.MkdirAll(jailedPlan.jailRoot(), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(jailedPlan.jailRoot(), rootfsDeviceName), []byte("dev"), 0o600))
+	jailedNoBindNeed, err := d.dumpFootprintBytes(jailedPlan)
 	require.NoError(t, err)
 	require.Equal(t, 3*upperBytes+3*memBytes+(512<<20), jailedNoBindNeed)
 
