@@ -1817,9 +1817,14 @@ func (p *ociArtifactProvider) recoverOnePublishingEntry(
 // sweepAbandonedSnapshotStaging removes staging directories that never reached
 // .publish-task.json before a same-Pod crash, while leaving directories owned
 // by another Pod (handled by NodeJanitor) or referenced by an active
-// rootfs-capture journal intact.
+// rootfs-capture journal intact. Fails closed on any I/O or corrupt-journal
+// error so active or foreign staging is never mistakenly removed.
 func (p *ociArtifactProvider) sweepAbandonedSnapshotStaging(ctx context.Context, stateRoot, podUID string, candidates []string) {
-	activeJournalStagings := activeRootfsCaptureStagings(stateRoot)
+	activeJournalStagings, err := activeRootfsCaptureStagings(stateRoot)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "skipping orphaned snapshot staging sweep after capture journal scan error", "stateRoot", stateRoot)
+		return
+	}
 	for _, staging := range candidates {
 		cleaned := filepath.Clean(staging)
 		if _, active := activeJournalStagings[cleaned]; active {
@@ -1836,40 +1841,54 @@ func (p *ociArtifactProvider) sweepAbandonedSnapshotStaging(ctx context.Context,
 	}
 }
 
-func activeRootfsCaptureStagings(stateRoot string) map[string]struct{} {
+func activeRootfsCaptureStagings(stateRoot string) (map[string]struct{}, error) {
+	protected := make(map[string]struct{})
 	if stateRoot == "" {
-		return nil
+		return protected, nil
 	}
 	sandboxesDir := filepath.Join(stateRoot, sandboxStateDir)
 	entries, err := os.ReadDir(sandboxesDir)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return protected, nil
+		}
+		return nil, fmt.Errorf("read sandboxes dir %q: %w", sandboxesDir, err)
 	}
-	protected := make(map[string]struct{})
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		journalDir := filepath.Join(sandboxesDir, entry.Name(), "rootfs-capture")
+		if _, err := os.Lstat(journalDir); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("stat capture journal %q: %w", journalDir, err)
+		}
 		journal, err := loadCaptureJournal(journalDir)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("load capture journal %q: %w", journalDir, err)
 		}
-		if journal.record.Staging != "" && journal.record.Phase != captureAborted && (journal.record.Phase != captureRecovered || journal.record.PublicationOwned) {
+		// Once PublicationOwned is true, staging protection belongs exclusively
+		// to .publish-task.json; a crash between setting PublicationOwned and
+		// writing .publish-task.json leaves an unrecoverable orphan to sweep.
+		if journal.record.Staging != "" && journal.record.Phase != captureAborted && !journal.record.PublicationOwned {
 			protected[filepath.Clean(journal.record.Staging)] = struct{}{}
 		}
 	}
-	return protected
+	return protected, nil
 }
 
 func stagingOwnedByOtherPod(staging, podUID string) bool {
 	raw, err := os.ReadFile(filepath.Join(staging, ".pack-owner.json"))
 	if err != nil {
-		return false
+		// Fail closed on unreadable owner metadata so another Pod's staging is
+		// never deleted on transient or permission errors.
+		return !errors.Is(err, os.ErrNotExist)
 	}
 	var owner fastletapi.SandboxIdentity
 	if err := json.Unmarshal(raw, &owner); err != nil {
-		return false
+		return true
 	}
 	return owner.FastletPodUID != "" && owner.FastletPodUID != podUID
 }

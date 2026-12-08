@@ -100,6 +100,23 @@ type trackedVM struct {
 	dir        string
 }
 
+func (t *trackedVM) hasExited() bool {
+	if t == nil {
+		return false
+	}
+	if t.exited {
+		return true
+	}
+	if t.done != nil {
+		select {
+		case <-t.done:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
 // VMMEngine implements directvm.VMM and directvm.VMMState for Firecracker,
 // reusing Firecracker's launcher, REST client, snapshot restore/capture,
 // capture journal, and jail cleanup primitives.
@@ -568,7 +585,7 @@ func (e *VMMEngine) Stop(ctx context.Context, vm directvm.VMRef) error {
 
 func (e *VMMEngine) terminateVMProcesses(ctx context.Context, vm directvm.VMRef, pid int, hasTracked bool, tracked *trackedVM) error {
 	sandboxID := vm.Identity.SandboxUID
-	if hasTracked && tracked.proc != nil && !tracked.exited {
+	if hasTracked && tracked.proc != nil && !tracked.hasExited() {
 		if err := e.terminateTrackedHandle(ctx, sandboxID, tracked); err != nil {
 			klog.FromContext(ctx).Error(err, "firecracker VMM stop could not confirm tracked process exit",
 				"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID, "pid", pid)
@@ -843,7 +860,7 @@ func (e *VMMEngine) Close() error {
 
 	var errs []error
 	for _, inst := range snapshot {
-		if inst != nil && inst.proc != nil && !inst.exited {
+		if inst != nil && inst.proc != nil && !inst.hasExited() {
 			if err := inst.proc.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
 				errs = append(errs, err)
 			}
@@ -1937,12 +1954,12 @@ func (e *VMMEngine) isExitConfirmed(sandboxID string, pid int, hasTracked bool, 
 		if err := e.cfg.RuntimeCgroups.ConfirmAbsent(sandboxID); err != nil {
 			return false
 		}
-		if hasTracked && !tracked.exited {
+		if hasTracked && !tracked.hasExited() {
 			return pid > 0 && e.isPIDAbsent(pid)
 		}
 		return true
 	}
-	if hasTracked && tracked.exited {
+	if hasTracked && tracked.hasExited() {
 		return true
 	}
 	return pid > 0 && e.isPIDAbsent(pid)
@@ -1967,7 +1984,7 @@ func (e *VMMEngine) isCaptureSourceDead(sandboxID string, pid int, hasTracked bo
 			return false
 		}
 	}
-	if hasTracked && tracked.exited {
+	if hasTracked && tracked.hasExited() {
 		return true
 	}
 	if pid <= 0 {
@@ -2215,19 +2232,25 @@ func (e *VMMEngine) resolvedPID(persisted *SandboxState, tracked *trackedVM, has
 }
 
 func (e *VMMEngine) trackVM(sandboxID string, inst *trackedVM) {
+	var (
+		proc Process
+		done chan struct{}
+	)
+	e.mu.Lock()
 	if inst != nil && inst.proc != nil && inst.done == nil {
-		done := make(chan struct{})
+		done = make(chan struct{})
 		inst.done = done
-		proc := inst.proc
+		proc = inst.proc
+	}
+	e.instances[sandboxID] = inst
+	e.mu.Unlock()
+	if proc != nil {
 		go func() {
 			_ = proc.Wait()
 			e.markTrackedExited(sandboxID, proc)
 			close(done)
 		}()
 	}
-	e.mu.Lock()
-	e.instances[sandboxID] = inst
-	e.mu.Unlock()
 }
 
 func (e *VMMEngine) getTracked(sandboxID string) (*trackedVM, bool) {
@@ -2254,7 +2277,7 @@ func (e *VMMEngine) isTrackedExited(sandboxID string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	inst, ok := e.instances[sandboxID]
-	return ok && inst != nil && inst.exited
+	return ok && inst.hasExited()
 }
 
 func (e *VMMEngine) popTracked(sandboxID string) (*trackedVM, bool) {

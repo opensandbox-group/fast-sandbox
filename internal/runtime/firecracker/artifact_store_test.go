@@ -2644,4 +2644,63 @@ func TestArtifactStoreReviewRegressions(t *testing.T) {
 		assert.False(t, stillRecovered)
 		store2.oci.publishingMu.Unlock()
 	})
+
+	t.Run("orphan_sweep_reclaims_publication_owned_without_task_and_fails_closed_on_corrupt_metadata", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		stagingRoot := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID)
+
+		// 1. Journal with Phase=captureRecovered && PublicationOwned=true but NO
+		// .publish-task.json (crash during pack/publish before persisting task)
+		// must be swept rather than leaking permanently.
+		pubOwnedOrphan := filepath.Join(stagingRoot, "snap-pub-owned-orphan")
+		require.NoError(t, os.MkdirAll(pubOwnedOrphan, 0o750))
+		sbDir := filepath.Join(h.stateRoot, sandboxStateDir, "sb-pub-owned")
+		require.NoError(t, os.MkdirAll(sbDir, 0o750))
+		ownerID := artifactTestIdentity("sb-pub-owned", 1, 1)
+		j, err := newCaptureJournal(filepath.Join(sbDir, "rootfs-capture"), captureRecord{
+			Backend:          captureBackendNative,
+			FileDevice:       1,
+			FileInode:        1002,
+			Owner:            &ownerID,
+			Incarnation:      "boot-1/4201/2",
+			Device:           "/dev/null",
+			Staging:          pubOwnedOrphan,
+			PublicationOwned: true,
+			Request: guestcontrol.Request{
+				Protocol:    guestcontrol.Protocol,
+				Epoch:       "epoch-pub",
+				Generation:  1,
+				OperationID: "snap-pub-owned-orphan",
+				LeaseMillis: 10000,
+			},
+		})
+		require.NoError(t, err)
+		j.record.Phase = captureRecovered
+		j.record.PublicationOwned = true
+		require.NoError(t, j.persist())
+
+		// 2. Corrupt .pack-owner.json fails closed (must NOT be swept).
+		corruptOwnerStaging := filepath.Join(stagingRoot, "snap-corrupt-owner")
+		require.NoError(t, os.MkdirAll(corruptOwnerStaging, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(corruptOwnerStaging, ".pack-owner.json"), []byte("{corrupt"), 0o600))
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.StagingRoot = stagingRoot
+		})
+		_, err = store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		assert.NoDirExists(t, pubOwnedOrphan, "PublicationOwned journal without .publish-task.json must be swept")
+		assert.DirExists(t, corruptOwnerStaging, "corrupt .pack-owner.json must fail closed and be preserved")
+
+		// 3. Corrupt rootfs-capture journal fails closed and skips the entire orphan sweep.
+		corruptJournalSB := filepath.Join(h.stateRoot, sandboxStateDir, "sb-corrupt-journal", "rootfs-capture")
+		require.NoError(t, os.MkdirAll(corruptJournalSB, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(corruptJournalSB, "journal.json"), []byte("{corrupt"), 0o600))
+		unsweptOrphan := filepath.Join(stagingRoot, "snap-preserved-on-journal-err")
+		require.NoError(t, os.MkdirAll(unsweptOrphan, 0o750))
+
+		_, err = store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		assert.DirExists(t, unsweptOrphan, "orphan sweep must skip deletion when capture journal scan fails")
+	})
 }

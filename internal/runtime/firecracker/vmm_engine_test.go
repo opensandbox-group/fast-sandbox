@@ -1411,4 +1411,28 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 		assert.Contains(t, cleanupPackArgs[0], "cleanup-pack")
 		assert.NoDirExists(t, insideDir)
 	})
+
+	t.Run("trackVM_instant_process_exit_never_loses_exited_state", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			ProbeProcess: func(int) error { return nil },
+		})
+
+		// Repeat across many iterations with a process whose Wait() returns
+		// immediately (already closed exitCh) so any lock/goroutine ordering
+		// race between trackVM and markTrackedExited would surface under -race.
+		for i := range 64 {
+			uid := "sb-instant-exit"
+			closed := make(chan struct{})
+			close(closed)
+			proc := &vmmFakeProcess{pid: 7000 + i, exitCh: closed}
+			engine.trackVM(uid, &trackedVM{proc: proc, pid: proc.PID()})
+
+			require.Eventually(t, func() bool {
+				tracked, ok := engine.getTracked(uid)
+				return ok && engine.isTrackedExited(uid) && engine.isExitConfirmed(uid, proc.PID(), true, tracked)
+			}, time.Second, time.Millisecond)
+		}
+	})
 }
