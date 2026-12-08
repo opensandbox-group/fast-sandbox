@@ -807,10 +807,11 @@ func TestFileInstanceStoreScopeAndFailClosed(t *testing.T) {
 			},
 		},
 		{
-			name: "empty-directory-missing-meta",
+			name: "orphaned-capture-journal-missing-meta",
 			setup: func(t *testing.T, root, uid string) {
-				_, err := ensureSandboxDir(root, uid)
+				dir, err := ensureSandboxDir(root, uid)
 				require.NoError(t, err)
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "rootfs-capture"), 0o700))
 			},
 		},
 	}
@@ -844,6 +845,47 @@ func TestFileInstanceStoreScopeAndFailClosed(t *testing.T) {
 			require.NoError(t, statErr)
 		})
 	}
+
+	t.Run("uncommitted-directory-without-meta-ignored", func(t *testing.T) {
+		root := t.TempDir()
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{
+			StateRoot: root,
+			PodUID:    "pod-1",
+			Namespace: "tenant-a",
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, store.Commit(ctx, testFullRecord(root, "sb-good")))
+		residueUID := "sb-residue"
+		residueDir, err := ensureSandboxDir(root, residueUID)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(residueDir, processLogName), []byte("old log"), 0o640))
+
+		listed, err := store.List(ctx)
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		require.Equal(t, "sb-good", listed[0].Config.Identity.SandboxUID)
+
+		cur, err := store.Current(ctx, residueUID)
+		require.NoError(t, err)
+		require.Nil(t, cur)
+
+		exact, err := store.FindExact(ctx, testIdentity(residueUID))
+		require.NoError(t, err)
+		require.Nil(t, exact)
+
+		// Forget must be a no-op without deleting an unowned/concurrently-committing directory.
+		require.NoError(t, store.Forget(ctx, testIdentity(residueUID)))
+		_, statErr := os.Stat(residueDir)
+		require.NoError(t, statErr)
+
+		// Commit succeeds atomically into an existing uncommitted directory.
+		require.NoError(t, store.Commit(ctx, testFullRecord(root, residueUID)))
+		committed, err := store.Current(ctx, residueUID)
+		require.NoError(t, err)
+		require.NotNil(t, committed)
+		require.Equal(t, residueUID, committed.Config.Identity.SandboxUID)
+	})
 }
 
 func TestFileInstanceStoreIdentityFenceTerminalRecordAndConcurrency(t *testing.T) {
