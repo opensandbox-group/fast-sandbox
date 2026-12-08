@@ -1,0 +1,610 @@
+package containerd
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	tasktypes "github.com/containerd/containerd/api/types/task"
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/stretchr/testify/require"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	dataplane "fast-sandbox/internal/dataplane/contract"
+	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	"fast-sandbox/internal/fastlet/podcgroup"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
+)
+
+// readyProbe stands in for the independently wired health check so recovery
+// tests can pass its gate without a live containerd connection.
+func readyProbe(context.Context) runtimecontract.CapabilityReport {
+	return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestProbeReady"}
+}
+
+// unavailableProbe fails the recovery gate the way a degraded daemon does.
+func unavailableProbe(context.Context) runtimecontract.CapabilityReport {
+	return runtimecontract.CapabilityReport{
+		State: runtimecatalog.CapabilityDegraded, Reason: "ContainerdUnavailable", Message: "injected probe failure",
+	}
+}
+
+// newBackendRuntime wires a BackendRuntime over the in-memory containerd
+// harness, mirroring what OpenBackend assembles: the shared Driver core plus
+// an independently wired probe. A nil probe keeps the gate unset.
+func newBackendRuntime(
+	t *testing.T,
+	objects *fakeContainerStore,
+	tasks *fakeTaskClient,
+	manager *fastletnetwork.Manager,
+	probe runtimecontract.ProbeFunc,
+) *BackendRuntime {
+	t.Helper()
+	driver := newAnchoredDriver(t, objects, tasks, manager)
+	if probe == nil {
+		probe = readyProbe
+	}
+	return &BackendRuntime{Driver: driver, probe: probe}
+}
+
+// newInMemoryContainerdClient builds a pre-opened client for OpenBackend tests
+// so assembly never dials a real socket.
+func newInMemoryContainerdClient(t *testing.T) *containerd.Client {
+	t.Helper()
+	client, err := containerd.New("", containerd.WithDefaultRuntime("io.containerd.runc.v2"), containerd.WithServices(
+		containerd.WithContainerStore(newFakeContainerStore()),
+		containerd.WithTaskClient(newFakeTaskClient()),
+		containerd.WithImageClient(notFoundImagesClient{}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": newFakeSnapshotter()}),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	return client
+}
+
+// backendAttempt resolves the identity of one attempt and, when a manager is
+// present, acquires its matching network slot as a pre-restart create would.
+func backendAttempt(
+	t *testing.T,
+	manager *fastletnetwork.Manager,
+	uid string,
+	generation, attempt int64,
+) (fastletapi.SandboxIdentity, fastletapi.RuntimeAllocation, *fastletnetwork.Slot) {
+	t.Helper()
+	identity := anchoredIdentity(uid, generation, attempt)
+	if manager == nil {
+		return identity, fastletapi.RuntimeAllocation{}, nil
+	}
+	slot, err := manager.Acquire(context.Background(), fastletnetwork.Owner{
+		SandboxUID: identity.SandboxUID, SandboxName: identity.Name, SandboxNamespace: identity.Namespace,
+		InstanceGeneration: identity.InstanceGeneration, RuntimeInstanceID: identity.RuntimeInstanceID,
+		AssignmentAttempt: identity.AssignmentAttempt,
+	})
+	require.NoError(t, err)
+	return identity, allocationFromSlot(slot), slot
+}
+
+// backendTask is the task fixture behind one attempt observation.
+func backendTask(uid string, status tasktypes.Status) *tasktypes.Process {
+	return &tasktypes.Process{ID: uid, Pid: 4321, Status: status}
+}
+
+func saveActiveAnchor(t *testing.T, store *ownerAnchorStore, identity fastletapi.SandboxIdentity, allocation fastletapi.RuntimeAllocation) {
+	t.Helper()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: identity, Allocation: allocation,
+	}))
+}
+
+func TestOpenBackendAssemblesBuiltinProfiles(t *testing.T) {
+	for _, name := range []apiv1alpha2.RuntimeName{
+		apiv1alpha2.RuntimeContainer, apiv1alpha2.RuntimeGVisor,
+		apiv1alpha2.RuntimeKataFc, apiv1alpha2.RuntimeKataDragonball,
+	} {
+		t.Run(string(name), func(t *testing.T) {
+			profile, err := runtimecatalog.Builtin().Resolve(name)
+			require.NoError(t, err)
+			require.NotNil(t, profile.Containerd)
+			reference, err := New(profile)
+			require.NoError(t, err)
+
+			client := newInMemoryContainerdClient(t)
+			assembled, err := OpenBackend(context.Background(), BackendConfig{
+				Profile:          profile,
+				Client:           client,
+				FastletPodName:   "fastlet-0",
+				FastletPodUID:    "pod-1",
+				FastletNamespace: "fast-sandbox-system",
+				PodCgroup:        &podcgroup.Layout{},
+			})
+			require.NoError(t, err)
+
+			runtime, ok := assembled.Backend.Runtime.(*BackendRuntime)
+			require.True(t, ok)
+			require.Equal(t, reference.runtimeName, runtime.runtimeName)
+			require.Equal(t, reference.runtimeProfileHash, runtime.runtimeProfileHash, "the runtime plan hash must match the legacy Driver")
+			require.Equal(t, reference.config, runtime.config)
+			require.Equal(t, reference.snapshotter(), runtime.snapshotter())
+			require.Equal(t, reference.residualProcess, runtime.residualProcess)
+			require.Equal(t, profile.Containerd.Namespace, runtime.containerdNamespace())
+			require.Equal(t, defaultContainerdSocket, runtime.socketPath)
+			require.Equal(t, "fast-sandbox-system", runtime.fastletNamespace,
+				"the Fastlet Kubernetes namespace is injected separately from the containerd daemon namespace")
+
+			// Containerd serves cache, access, and admission; it cannot
+			// snapshot a running Sandbox, so Node stays empty and every
+			// unserved capability stays nil for Fastlet's admission checks.
+			require.Equal(t, runtimecontract.NodeCapabilities{}, assembled.Backend.Capabilities.Node)
+			require.NotNil(t, assembled.Backend.Capabilities.Cache)
+			require.NotNil(t, assembled.Backend.Capabilities.Access)
+			require.NotNil(t, assembled.Backend.Capabilities.ResourceAdmission)
+			require.Nil(t, assembled.Backend.Capabilities.Snapshots)
+			require.Nil(t, assembled.Backend.Capabilities.ImageDelivery)
+			require.Nil(t, assembled.Backend.Capabilities.CheckpointDelivery)
+			require.Nil(t, assembled.Backend.Capabilities.LiveRecovery)
+			require.Nil(t, assembled.Backend.Capabilities.TerminalFailure)
+
+			// A caller-provided client is not owned by the assembly, so Close
+			// must leave it usable.
+			require.NoError(t, assembled.Close())
+			_, err = client.Containers(context.Background())
+			require.NoError(t, err, "Close must not close a caller-provided client")
+		})
+	}
+}
+
+func TestOpenBackendUsesConfiguredOrDefaultSocketPath(t *testing.T) {
+	profile, err := runtimecatalog.Builtin().Resolve(apiv1alpha2.RuntimeGVisor)
+	require.NoError(t, err)
+
+	assembled, err := OpenBackend(context.Background(), BackendConfig{
+		Profile: profile, Client: newInMemoryContainerdClient(t), PodCgroup: &podcgroup.Layout{},
+	})
+	require.NoError(t, err)
+	require.Equal(t, defaultContainerdSocket, assembled.Backend.Runtime.(*BackendRuntime).socketPath)
+
+	assembled, err = OpenBackend(context.Background(), BackendConfig{
+		Profile: profile, Client: newInMemoryContainerdClient(t), SocketPath: "/run/containerd/custom.sock",
+		PodCgroup: &podcgroup.Layout{},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "/run/containerd/custom.sock", assembled.Backend.Runtime.(*BackendRuntime).socketPath)
+}
+
+func TestOpenBackendRejectsProfileWithoutContainerdConfig(t *testing.T) {
+	_, err := OpenBackend(context.Background(), BackendConfig{Profile: runtimecatalog.RuntimeProfile{Name: "broken"}})
+	require.ErrorContains(t, err, "has no private configuration")
+}
+
+func TestOpenBackendFailsBeforeOpeningCallerResources(t *testing.T) {
+	// Assembly orders every fallible step before the daemon client is opened,
+	// so a failed assembly cannot leak resources: the Pod cgroup discovery
+	// error surfaces with the caller-provided client untouched.
+	profile, err := runtimecatalog.Builtin().Resolve(apiv1alpha2.RuntimeContainer)
+	require.NoError(t, err)
+	client := newInMemoryContainerdClient(t)
+
+	_, err = OpenBackend(context.Background(), BackendConfig{Profile: profile, FastletPodUID: "pod/invalid", Client: client})
+	require.ErrorContains(t, err, "discover Fastlet Pod cgroup")
+
+	_, err = client.Containers(context.Background())
+	require.NoError(t, err, "the caller-provided client must stay usable after a failed assembly")
+}
+
+func TestBackendInspectMapsObservationStates(t *testing.T) {
+	testCases := []struct {
+		name       string
+		withTask   bool
+		taskStatus tasktypes.Status
+		wantState  runtimecontract.ObservationState
+		wantPID    int
+	}{
+		{"running", true, tasktypes.Status_RUNNING, runtimecontract.ObservationRunningVerified, 4321},
+		{"created", true, tasktypes.Status_CREATED, runtimecontract.ObservationStarting, 4321},
+		{"stopped", true, tasktypes.Status_STOPPED, runtimecontract.ObservationExitedConfirmed, 4321},
+		{"paused", true, tasktypes.Status_PAUSED, runtimecontract.ObservationUnknown, 4321},
+		{"pausing", true, tasktypes.Status_PAUSING, runtimecontract.ObservationUnknown, 4321},
+		{"unrecognized", true, tasktypes.Status(42), runtimecontract.ObservationUnknown, 4321},
+		{"task missing", false, 0, runtimecontract.ObservationExitedConfirmed, 0},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			identity, allocation, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+			objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+			tasks := newFakeTaskClient()
+			if testCase.withTask {
+				tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, testCase.taskStatus)
+			}
+			backend := newBackendRuntime(t, objects, tasks, nil, nil)
+
+			sandbox, err := backend.InspectSandbox(context.Background(), identity)
+			require.NoError(t, err)
+			require.Equal(t, testCase.wantState, sandbox.Observation.State)
+			require.Equal(t, testCase.wantState == runtimecontract.ObservationRunningVerified, sandbox.Observation.VerifiedRunning())
+			require.Equal(t, testCase.wantPID, sandbox.PID)
+			require.Equal(t, identity.SandboxUID, sandbox.ContainerID)
+			require.False(t, sandbox.Recovered)
+			if sandbox.Observation.State == runtimecontract.ObservationUnknown {
+				require.NotEmpty(t, sandbox.Observation.Message, "an ambiguous observation must carry a diagnostic")
+			}
+		})
+	}
+}
+
+func TestBackendInspectFencesExactIdentity(t *testing.T) {
+	identity, allocation, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, nil, nil)
+	ctx := context.Background()
+
+	stale := identity
+	stale.AssignmentAttempt = 2
+	_, err := backend.InspectSandbox(ctx, stale)
+	require.ErrorIs(t, err, ErrSandboxNotFound, "a stale caller must not learn about another attempt")
+
+	foreignPod := identity
+	foreignPod.FastletPodUID = "pod-other"
+	_, err = backend.InspectSandbox(ctx, foreignPod)
+	require.ErrorIs(t, err, ErrIdentityMismatch)
+
+	_, err = backend.InspectSandbox(ctx, fastletapi.SandboxIdentity{})
+	require.ErrorIs(t, err, runtimecontract.ErrInvalidConfig)
+
+	sandbox, err := backend.InspectSandbox(ctx, identity)
+	require.NoError(t, err)
+	require.Equal(t, identity, sandbox.Config.Identity)
+}
+
+func TestBackendInspectPropagatesDaemonFailure(t *testing.T) {
+	identity, allocation, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	objects.failGet(identity.SandboxUID, 0, inventoryTestUnavailable)
+	backend := newBackendRuntime(t, objects, newFakeTaskClient(), nil, nil)
+
+	_, err := backend.InspectSandbox(context.Background(), identity)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrSandboxNotFound, "a failed observation must not read as absence")
+}
+
+func TestBackendEnsureSandboxProjectsExistingRuntime(t *testing.T) {
+	identity, allocation, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, nil, nil)
+	ctx := context.Background()
+
+	sandbox, err := backend.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{Identity: identity}})
+	require.NoError(t, err)
+	require.True(t, sandbox.Observation.VerifiedRunning())
+	require.Equal(t, fastletapi.UserProcessStartExistingRuntime, sandbox.UserProcessStartSource)
+	require.False(t, sandbox.Recovered)
+	require.Equal(t, identity.SandboxUID, sandbox.Config.Identity.SandboxUID)
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor)
+	require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
+	require.Equal(t, allocation.Network.SlotID, anchor.Allocation.Network.SlotID)
+
+	drifted := &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{
+		Identity: identity, Limits: fastletapi.SandboxRuntimeLimits{CPU: "1"},
+	}}
+	_, err = backend.EnsureSandbox(ctx, drifted)
+	require.ErrorIs(t, err, ErrSandboxProfileMismatch)
+}
+
+func TestBackendDeleteFencesStaleIdentityBeforeAnyDestructiveStep(t *testing.T) {
+	for _, testCase := range []struct {
+		name          string
+		containerGone bool
+	}{
+		{"live container", false},
+		{"anchor only", true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			manager := newRecoverNetworkManager(t)
+			identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+			objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+			tasks := newFakeTaskClient()
+			tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_STOPPED)
+			backend := newBackendRuntime(t, objects, tasks, manager, nil)
+			saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+			if testCase.containerGone {
+				objects.remove(identity.SandboxUID)
+			}
+
+			stale := identity
+			stale.AssignmentAttempt = 2
+			err := backend.DeleteSandbox(context.Background(), stale)
+			require.ErrorIs(t, err, ErrIdentityMismatch)
+
+			require.Equal(t, 1, manager.Snapshot().Bound, "a rejected delete must not release the slot")
+			anchor, err := backend.anchorStore().load(identity.SandboxUID)
+			require.NoError(t, err)
+			require.NotNil(t, anchor, "a rejected delete must not remove the owner anchor")
+			require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
+			if !testCase.containerGone {
+				require.True(t, objects.has(identity.SandboxUID), "a rejected delete must not delete the container")
+			}
+		})
+	}
+}
+
+func TestBackendDeleteIsIdempotentForUnownedUID(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
+
+	require.NoError(t, backend.DeleteSandbox(context.Background(), anchoredIdentity("sandbox-missing", 1, 1)))
+	require.Equal(t, 1, manager.Snapshot().Clean, "the clean pool must be untouched")
+	anchor, err := backend.anchorStore().load("sandbox-missing")
+	require.NoError(t, err)
+	require.Nil(t, anchor, "an idempotent delete must not persist ownership")
+}
+
+func TestBackendDeleteTeardownsMatchingIdentity(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+	snapshotter := backend.client.SnapshotService(backend.snapshotter()).(*fakeSnapshotter)
+
+	require.NoError(t, backend.DeleteSandbox(context.Background(), identity))
+
+	require.False(t, objects.has(identity.SandboxUID), "the container must be deleted")
+	require.False(t, snapshotter.hasSnapshot(snapShotName(identity.SandboxUID)), "the snapshot must be removed")
+	require.Equal(t, 0, manager.Snapshot().Bound, "the slot must be released by owner")
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor, "a verified teardown must remove its owner anchor")
+}
+
+func TestBackendListSandboxesScopesToFastletPod(t *testing.T) {
+	identity, allocation, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	foreign := anchoredIdentity("sandbox-foreign", 1, 1)
+	foreign.FastletPodUID = "pod-other"
+	objects := newFakeContainerStore(
+		anchoredContainerFixture(identity, allocation),
+		anchoredContainerFixture(foreign, fastletapi.RuntimeAllocation{}),
+	)
+	backend := newBackendRuntime(t, objects, newFakeTaskClient(), nil, nil)
+
+	sandboxes, err := backend.ListSandboxes(context.Background())
+	require.NoError(t, err)
+	require.Len(t, sandboxes, 1)
+	require.Equal(t, identity.SandboxUID, sandboxes[0].Config.Identity.SandboxUID)
+}
+
+func TestBackendGetAccessDescriptorGrantsVerifiedRunningAttempt(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, slot := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+
+	descriptor, err := backend.GetAccessDescriptor(context.Background(), identity)
+	require.NoError(t, err)
+	require.Equal(t, slot.Access, descriptor)
+}
+
+func TestBackendGetAccessDescriptorRejectsUnverifiedAttempts(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		withTask   bool
+		taskStatus tasktypes.Status
+	}{
+		{"stopped task", true, tasktypes.Status_STOPPED},
+		{"created task", true, tasktypes.Status_CREATED},
+		{"paused task", true, tasktypes.Status_PAUSED},
+		{"missing task", false, 0},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			manager := newRecoverNetworkManager(t)
+			identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+			objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+			tasks := newFakeTaskClient()
+			if testCase.withTask {
+				tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, testCase.taskStatus)
+			}
+			backend := newBackendRuntime(t, objects, tasks, manager, nil)
+
+			_, err := backend.GetAccessDescriptor(context.Background(), identity)
+			require.ErrorIs(t, err, runtimecontract.ErrRuntimeCapabilityUnavailable)
+		})
+	}
+}
+
+func TestBackendGetAccessDescriptorRejectsStaleIdentity(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+
+	stale := identity
+	stale.AssignmentAttempt = 2
+	_, err := backend.GetAccessDescriptor(context.Background(), stale)
+	require.ErrorIs(t, err, ErrSandboxNotFound)
+}
+
+func TestBackendGetAccessDescriptorRejectsForeignSlotOwner(t *testing.T) {
+	// The container belongs to attempt 1 while the slot is bound to attempt 2:
+	// route eligibility must refuse to hand out another attempt's access.
+	manager := newRecoverNetworkManager(t)
+	slot, err := manager.Acquire(context.Background(), fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 2,
+	})
+	require.NoError(t, err)
+	identity := anchoredIdentity(recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocationFromSlot(slot)))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+
+	descriptor, err := backend.GetAccessDescriptor(context.Background(), identity)
+	require.ErrorIs(t, err, ErrIdentityMismatch)
+	require.Equal(t, dataplane.AccessDescriptor{}, descriptor)
+}
+
+func TestBackendGetAccessDescriptorRejectsAllocationSlotDrift(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	container := anchoredContainerFixture(identity, allocation)
+	container.Labels["fast-sandbox.io/network-slot-id"] = "slot-other"
+	objects := newFakeContainerStore(container)
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+
+	_, err := backend.GetAccessDescriptor(context.Background(), identity)
+	require.ErrorIs(t, err, ErrIdentityMismatch)
+}
+
+func TestBackendGetAccessDescriptorRequiresNetworkManager(t *testing.T) {
+	identity, allocation, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, nil, nil)
+
+	_, err := backend.GetAccessDescriptor(context.Background(), identity)
+	require.ErrorIs(t, err, ErrNetworkUnavailable)
+}
+
+func TestBackendRecoverRequiresReadyProbe(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	container := anchoredContainerFixture(identity, allocation)
+
+	t.Run("no probe configured", func(t *testing.T) {
+		backend := newBackendRuntime(t, newFakeContainerStore(container), newFakeTaskClient(), manager, nil)
+		backend.probe = nil
+		_, err := backend.Recover(context.Background(), nil)
+		require.ErrorContains(t, err, "no independent runtime health probe is configured")
+		require.Equal(t, 1, manager.Snapshot().Bound, "a gated recovery must not release the slot")
+	})
+	t.Run("degraded probe", func(t *testing.T) {
+		backend := newBackendRuntime(t, newFakeContainerStore(container), newFakeTaskClient(), manager, unavailableProbe)
+		_, err := backend.Recover(context.Background(), nil)
+		require.ErrorContains(t, err, "runtime health probe reports ContainerdUnavailable")
+		require.Equal(t, 1, manager.Snapshot().Bound, "a gated recovery must not release the slot")
+	})
+}
+
+func TestBackendRecoverBlocksOnIncompleteInventory(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+	objects.failGet(identity.SandboxUID, 0, inventoryTestUnavailable)
+
+	_, err := backend.Recover(context.Background(), nil)
+	require.ErrorContains(t, err, "runtime inventory is incomplete")
+	require.Equal(t, 1, manager.Snapshot().Bound, "an incomplete inventory must not reach destructive reconciliation")
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor)
+}
+
+func TestBackendRecoverBlocksOnCorruptOwnerAnchor(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+	require.NoError(t, writeCorruptAnchor(backend.anchorStore(), "sandbox-corrupt"))
+
+	_, err := backend.Recover(context.Background(), nil)
+	require.ErrorContains(t, err, "owner anchor evidence is incomplete")
+	require.Equal(t, 1, manager.Snapshot().Bound, "incomplete anchor evidence must not reach destructive reconciliation")
+}
+
+func TestBackendRecoverRetiresOwnerBeforeReleasingResources(t *testing.T) {
+	// The container and task were lost in the crash: only the owner anchor and
+	// its bound slot survived. Recovery must retire the Action owner first,
+	// then release the slot by owner and remove the anchor.
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+
+	var retired []*runtimecontract.Sandbox
+	sandboxes, err := backend.Recover(context.Background(), func(_ context.Context, sandbox *runtimecontract.Sandbox) error {
+		retired = append(retired, sandbox)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, retired, 1)
+	require.Equal(t, identity.SandboxUID, retired[0].Config.Identity.SandboxUID)
+	require.Equal(t, runtimecontract.ObservationExitedConfirmed, retired[0].Observation.State)
+	require.Equal(t, allocation.Network.SlotID, retired[0].Allocation.Network.SlotID)
+
+	require.Empty(t, sandboxes, "the converged attempt is no longer live")
+	require.Equal(t, 0, manager.Snapshot().Bound, "the retired attempt's slot must be released by owner")
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+}
+
+func TestBackendRecoverKeepsResourcesWhenRetireOwnerFails(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+
+	failures := 1
+	_, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
+		if failures > 0 {
+			failures--
+			return errors.New("action store unavailable")
+		}
+		return nil
+	})
+	require.ErrorContains(t, err, "retire Action owner")
+	require.Equal(t, 1, manager.Snapshot().Bound, "a failed retirement must keep the slot for retry")
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor, "a failed retirement must keep the anchor for retry")
+
+	sandboxes, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error { return nil })
+	require.NoError(t, err)
+	require.Empty(t, sandboxes)
+	require.Equal(t, 0, manager.Snapshot().Bound)
+	anchor, err = backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+}
+
+func TestBackendRecoverReturnsLiveInventoryMarkedRecovered(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, slot := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+
+	sandboxes, err := backend.Recover(context.Background(), nil)
+	require.NoError(t, err)
+	require.Len(t, sandboxes, 1)
+	require.True(t, sandboxes[0].Recovered)
+	require.True(t, sandboxes[0].Observation.VerifiedRunning())
+	require.Equal(t, slot.ID, sandboxes[0].Allocation.Network.SlotID)
+	require.Equal(t, 1, manager.Snapshot().Bound, "the verified live attempt keeps its bound slot")
+}
