@@ -87,17 +87,21 @@ func (d *Driver) fsbArgs() []string {
 }
 
 func (d *Driver) fsbArgsWithPlainHTTP(plainHTTP bool) []string {
+	return buildFSBArgs(d.config.StateRoot, d.ociRoot(), d.config.VMMDir, d.config.BinaryPath, plainHTTP)
+}
+
+func buildFSBArgs(stateRoot, ociRoot, vmmDir, binaryPath string, plainHTTP bool) []string {
 	tools := filepath.Join(runtimecatalog.OCIToolsDir, "current", "bin")
 	if resolved, err := filepath.EvalSymlinks(tools); err == nil {
 		tools = resolved
 	}
 	args := []string{
-		"--state-dir", filepath.Join(d.ociRoot(), "sandboxes"),
-		"--manifest-cache-dir", filepath.Join(d.config.StateRoot, "oci/manifest-cache"),
-		"--blob-cache-dir", filepath.Join(d.config.StateRoot, "oci/blobs"),
-		"--runtime-dir", filepath.Join(d.ociRoot(), "runtime"),
-		"--build-work-dir", filepath.Join(d.ociRoot(), "builds"),
-		"--build-output-dir", filepath.Join(d.ociRoot(), "artifacts"),
+		"--state-dir", filepath.Join(ociRoot, "sandboxes"),
+		"--manifest-cache-dir", filepath.Join(stateRoot, "oci/manifest-cache"),
+		"--blob-cache-dir", filepath.Join(stateRoot, "oci/blobs"),
+		"--runtime-dir", filepath.Join(ociRoot, "runtime"),
+		"--build-work-dir", filepath.Join(ociRoot, "builds"),
+		"--build-output-dir", filepath.Join(ociRoot, "artifacts"),
 		"--ublkd-socket", filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"),
 		"--cred-file", filepath.Join(runtimecatalog.OCISocketDir, "cred.json"),
 		"--reject-credential-conflicts",
@@ -106,10 +110,10 @@ func (d *Driver) fsbArgsWithPlainHTTP(plainHTTP bool) []string {
 		"--overlaybd-merge", filepath.Join(tools, "overlaybd-merge"),
 		"--overlaybd-resize", filepath.Join(tools, "overlaybd-resize"),
 	}
-	if d.config.VMMDir != "" {
-		args = append(args, "--vmm-dir", d.config.VMMDir)
+	if vmmDir != "" {
+		args = append(args, "--vmm-dir", vmmDir)
 	} else {
-		args = append(args, "--firecracker", d.config.BinaryPath)
+		args = append(args, "--firecracker", binaryPath)
 	}
 	if plainHTTP {
 		args = append(args, "--plain-http")
@@ -130,6 +134,14 @@ func (d *Driver) fsbArgsWithPlainHTTP(plainHTTP bool) []string {
 	return args
 }
 
+func defaultRegistryProvider() registryconfig.Provider {
+	registryPath := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
+	if registryPath == "" {
+		registryPath = registryconfig.MountPath
+	}
+	return registryconfig.NewFileProvider(registryPath)
+}
+
 type ociTemplateInvocation struct {
 	args       []string
 	input      []byte
@@ -137,14 +149,28 @@ type ociTemplateInvocation struct {
 }
 
 func (d *Driver) ociTemplateInput(image, id string) (ociTemplateInvocation, error) {
+	return buildOCITemplateInput(d.config.StateRoot, d.ociRoot(), d.config.VMMDir, d.config.BinaryPath, image, id, nil)
+}
+
+func marshalOCIDockerAuth(key, username, password string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"auths": map[string]any{
+			key: map[string]string{
+				"username": username,
+				"password": password,
+			},
+		},
+	})
+}
+
+func buildOCITemplateInput(stateRoot, ociRoot, vmmDir, binaryPath, image, id string, provider registryconfig.Provider) (ociTemplateInvocation, error) {
 	if err := validateOCIReference(image); err != nil {
 		return ociTemplateInvocation{}, err
 	}
-	registryPath := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
-	if registryPath == "" {
-		registryPath = registryconfig.MountPath
+	if provider == nil {
+		provider = defaultRegistryProvider()
 	}
-	credential, _, err := registryconfig.NewFileProvider(registryPath).Credentials(strings.TrimPrefix(image, ocitemplate.Prefix))
+	credential, _, err := provider.Credentials(strings.TrimPrefix(image, ocitemplate.Prefix))
 	if err != nil {
 		return ociTemplateInvocation{}, fmt.Errorf("load Pool registry credentials: %w", err)
 	}
@@ -155,7 +181,7 @@ func (d *Driver) ociTemplateInput(image, id string) (ociTemplateInvocation, erro
 	if credential.RepositoryPrefix != "" {
 		key += "/" + strings.Trim(credential.RepositoryPrefix, "/")
 	}
-	auth, err := json.Marshal(map[string]any{"auths": map[string]any{key: map[string]string{"username": credential.Username, "password": credential.Password}}})
+	auth, err := marshalOCIDockerAuth(key, credential.Username, credential.Password)
 	if err != nil {
 		return ociTemplateInvocation{}, err
 	}
@@ -168,7 +194,7 @@ func (d *Driver) ociTemplateInput(image, id string) (ociTemplateInvocation, erro
 		return ociTemplateInvocation{}, err
 	}
 	return ociTemplateInvocation{
-		args:       d.fsbArgsWithPlainHTTP(ociPlainHTTP() || credential.PlainHTTP),
+		args:       buildFSBArgs(stateRoot, ociRoot, vmmDir, binaryPath, ociPlainHTTP() || credential.PlainHTTP),
 		input:      raw,
 		credential: credential,
 	}, nil

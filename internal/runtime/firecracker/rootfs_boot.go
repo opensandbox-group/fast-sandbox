@@ -11,6 +11,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/firecrackerconfig"
 	"fast-sandbox/internal/ocitemplate"
@@ -97,7 +98,7 @@ const (
 	legacyKernelDir        = "/usr/local/share/firecracker"
 )
 
-func (d *Driver) rootfsKernelDirs(extra ...string) []string {
+func rootfsKernelDirsForConfig(cfg runtimecatalog.FirecrackerConfig, extra ...string) []string {
 	var dirs []string
 	appendUnique := func(dir string) {
 		if dir == "" {
@@ -113,8 +114,8 @@ func (d *Driver) rootfsKernelDirs(extra ...string) []string {
 	for _, dir := range extra {
 		appendUnique(dir)
 	}
-	if d.config.VMMDir != "" {
-		appendUnique(filepath.Join(d.config.VMMDir, "kernels"))
+	if cfg.VMMDir != "" {
+		appendUnique(filepath.Join(cfg.VMMDir, "kernels"))
 	}
 	appendUnique(defaultSharedKernelDir)
 	appendUnique(legacyKernelDir)
@@ -122,24 +123,28 @@ func (d *Driver) rootfsKernelDirs(extra ...string) []string {
 }
 
 func (d *Driver) rootfsKernel(m artifacts.VMManifest) (string, error) {
+	return resolveRootfsKernelPath(d.config, m)
+}
+
+func resolveRootfsKernelPath(cfg runtimecatalog.FirecrackerConfig, m artifacts.VMManifest) (string, error) {
 	var override string
 	var extraDirs []string
-	if d.config.KernelPath != "" {
-		info, err := os.Stat(d.config.KernelPath)
+	if cfg.KernelPath != "" {
+		info, err := os.Stat(cfg.KernelPath)
 		if err != nil {
 			// During rolling upgrades a managed subdir under VMMDir (e.g.
 			// {vmmDir}/kernels) may not exist yet on older nodes; allow
 			// falling through to legacy kernel dirs instead of failing early.
-			if !errors.Is(err, os.ErrNotExist) || !isPathWithinDir(d.config.KernelPath, d.config.VMMDir) {
-				return "", fmt.Errorf("configured kernelPath %s unavailable: %w", d.config.KernelPath, err)
+			if !errors.Is(err, os.ErrNotExist) || !isPathWithinDir(cfg.KernelPath, cfg.VMMDir) {
+				return "", fmt.Errorf("configured kernelPath %s unavailable: %w", cfg.KernelPath, err)
 			}
 		} else if info.IsDir() {
-			extraDirs = append(extraDirs, d.config.KernelPath)
+			extraDirs = append(extraDirs, cfg.KernelPath)
 		} else {
-			override = d.config.KernelPath
+			override = cfg.KernelPath
 		}
 	}
-	path, fellBack, err := firecrackerconfig.ResolveKernelWithFallback(d.rootfsKernelDirs(extraDirs...), m.Kernel.Version, override)
+	path, fellBack, err := firecrackerconfig.ResolveKernelWithFallback(rootfsKernelDirsForConfig(cfg, extraDirs...), m.Kernel.Version, override)
 	if err != nil {
 		return "", err
 	}

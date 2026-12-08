@@ -90,11 +90,14 @@ func checkpointDestinationForSource(source, id string) (string, error) {
 	return checkpointDestination(repository, id)
 }
 func checkpointCredential(reference string) (registryconfig.Credential, error) {
-	path := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
-	if path == "" {
-		path = registryconfig.MountPath
+	return checkpointCredentialWithProvider(reference, nil)
+}
+
+func checkpointCredentialWithProvider(reference string, provider registryconfig.Provider) (registryconfig.Credential, error) {
+	if provider == nil {
+		provider = defaultRegistryProvider()
 	}
-	credential, found, err := registryconfig.NewFileProvider(path).Credentials(reference)
+	credential, found, err := provider.Credentials(reference)
 	if err != nil {
 		return credential, err
 	}
@@ -107,7 +110,11 @@ func checkpointCredential(reference string) (registryconfig.Credential, error) {
 // A repository may have separate read and write accounts. Only the destination
 // receives its write credential; inherited parent blobs use their own read rule.
 func checkpointCredentials(destination string) (ocitemplate.CredentialFunc, error) {
-	credential, err := checkpointCredential(destination)
+	return checkpointCredentialsWithProvider(destination, nil)
+}
+
+func checkpointCredentialsWithProvider(destination string, provider registryconfig.Provider) (ocitemplate.CredentialFunc, error) {
+	credential, err := checkpointCredentialWithProvider(destination, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -129,11 +136,11 @@ func checkpointCredentials(destination string) (ocitemplate.CredentialFunc, erro
 		}
 		value := credential
 		if ref.Registry != target.Registry || ref.Repository != target.Repository {
-			path := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
-			if path == "" {
-				path = registryconfig.MountPath
+			p := provider
+			if p == nil {
+				p = defaultRegistryProvider()
 			}
-			value, _, err = registryconfig.NewFileProvider(path).Credentials(reference)
+			value, _, err = p.Credentials(reference)
 		}
 		if err != nil {
 			return auth.EmptyCredential, err
@@ -149,17 +156,20 @@ type ociPublication struct {
 }
 
 func ociPlainHTTPForReference(reference string) (bool, error) {
+	return ociPlainHTTPForReferenceWithProvider(reference, nil)
+}
+
+func ociPlainHTTPForReferenceWithProvider(reference string, provider registryconfig.Provider) (bool, error) {
 	if ociPlainHTTP() {
 		return true, nil
 	}
 	if strings.TrimSpace(reference) == "" {
 		return false, nil
 	}
-	path := os.Getenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH")
-	if path == "" {
-		path = registryconfig.MountPath
+	if provider == nil {
+		provider = defaultRegistryProvider()
 	}
-	credential, found, err := registryconfig.NewFileProvider(path).Credentials(strings.TrimPrefix(reference, ocitemplate.Prefix))
+	credential, found, err := provider.Credentials(strings.TrimPrefix(reference, ocitemplate.Prefix))
 	if err != nil {
 		return false, err
 	}
@@ -662,15 +672,25 @@ func (d *Driver) packOCISnapshot(ctx context.Context, plan *dumpPlan, destPlainH
 }
 
 func resolveOCIPublicationProtocol(publication ociPublication) (ocitemplate.CredentialFunc, bool, error) {
-	credentials, err := checkpointCredentials(publication.destination)
+	return resolveOCIPublicationProtocolWithProvider(publication, nil)
+}
+
+func resolveOCIPublicationProtocolWithProvider(publication ociPublication, provider registryconfig.Provider) (ocitemplate.CredentialFunc, bool, error) {
+	credentials, err := checkpointCredentialsWithProvider(publication.destination, provider)
 	if err != nil {
 		return nil, false, err
 	}
-	destPlainHTTP, err := ociPlainHTTPForReference(publication.destination)
+	plainHTTP := ociPlainHTTPForReference
+	if provider != nil {
+		plainHTTP = func(ref string) (bool, error) {
+			return ociPlainHTTPForReferenceWithProvider(ref, provider)
+		}
+	}
+	destPlainHTTP, err := plainHTTP(publication.destination)
 	if err != nil {
 		return nil, false, err
 	}
-	sourcePlainHTTP, err := ociPlainHTTPForReference(publication.source)
+	sourcePlainHTTP, err := plainHTTP(publication.source)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1058,7 +1078,7 @@ func (d *Driver) cacheOCICheckpointWithPin(ctx context.Context, staging, snapsho
 	if err != nil {
 		return err
 	}
-	auth, err := json.Marshal(map[string]any{"auths": map[string]any{ref.Registry + "/" + ref.Repository: map[string]string{"username": credential.Username, "password": credential.Password}}})
+	auth, err := marshalOCIDockerAuth(ref.Registry+"/"+ref.Repository, credential.Username, credential.Password)
 	if err != nil {
 		return err
 	}
