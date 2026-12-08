@@ -18,6 +18,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
+	"github.com/containerd/errdefs"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"google.golang.org/grpc"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -297,6 +298,8 @@ func (r *Driver) CreateSandbox(ctx context.Context, input *fastletapi.EnsureSand
 
 // EnsureSandbox is idempotent for a Sandbox runtime identity. It returns the
 // existing managed runtime when a retry observes an already-created Sandbox.
+// A failed observation of the existing runtime propagates: only a confirmed
+// ErrSandboxNotFound falls through to acquisition and creation.
 func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
 	if input == nil {
 		return nil, fmt.Errorf("%w: Sandbox input is required", runtimecontract.ErrInvalidConfig)
@@ -690,29 +693,6 @@ func (r *Driver) ensureResidualProcessAbsent(ctx context.Context, sandboxID stri
 	return nil
 }
 
-func (r *Driver) GetSandboxStatus(ctx context.Context, sandboxID string) (string, error) {
-	ctx = r.withNamespace(ctx)
-	container, err := r.client.LoadContainer(ctx, sandboxID)
-	if err != nil {
-		// No container object: nothing remains of the sandbox.
-		return "terminated", nil //nolint:nilerr // FIXME: possible swallowed error — a transient containerd failure also lands here and is reported as terminated
-	}
-
-	task, err := container.Task(ctx, nil)
-	if err != nil {
-		// Container object exists but has no running task: the process
-		// already exited.
-		return "stopped", nil //nolint:nilerr // FIXME: possible swallowed error — a transient containerd failure also lands here and is reported as stopped
-	}
-
-	status, err := task.Status(ctx)
-	if err != nil {
-		return "unknown", err
-	}
-
-	return string(status.Status), nil
-}
-
 func (r *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
 	if r.client == nil {
 		return nil, ErrRuntimeNotInitialized
@@ -720,12 +700,51 @@ func (r *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*Sandbox
 	ctx = r.withNamespace(ctx)
 	container, err := r.client.LoadContainer(ctx, sandboxID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
+		if errdefs.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
+		}
+		// A transient observation failure does not prove absence: callers must
+		// not rebuild a sandbox on top of a container that cannot be read.
+		return nil, fmt.Errorf("load sandbox container %q: %w", sandboxID, err)
 	}
 	info, err := container.Info(ctx)
 	if err != nil {
-		return nil, err
+		if errdefs.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: %w", ErrSandboxNotFound, err)
+		}
+		return nil, fmt.Errorf("read sandbox container %q metadata: %w", sandboxID, err)
 	}
+	return inspectSandboxContainer(ctx, container, info)
+}
+
+// inspectSandboxContainer maps container metadata into durable sandbox
+// metadata and observes the task. Only a confirmed NotFound reports the task
+// as stopped; a failed observation is an error so callers never mistake an
+// unreadable live sandbox for an exited one.
+func inspectSandboxContainer(ctx context.Context, container containerd.Container, info containers.Container) (*SandboxMetadata, error) {
+	metadata := sandboxMetadataFromInfo(container.ID(), info)
+	task, err := container.Task(ctx, nil)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return metadata, nil
+		}
+		return nil, fmt.Errorf("load task for sandbox %q: %w", container.ID(), err)
+	}
+	metadata.PID = int(task.Pid())
+	status, err := task.Status(ctx)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			// The task was reaped between loading and reading its status.
+			metadata.PID = 0
+			return metadata, nil
+		}
+		return nil, fmt.Errorf("observe task status for sandbox %q: %w", container.ID(), err)
+	}
+	metadata.Phase = string(status.Status)
+	return metadata, nil
+}
+
+func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *SandboxMetadata {
 	metadata := &SandboxMetadata{
 		Config: fastletapi.RuntimeSandboxConfig{
 			Desired: fastletapi.SandboxDesiredSpec{
@@ -757,13 +776,7 @@ func (r *Driver) InspectSandbox(ctx context.Context, sandboxID string) (*Sandbox
 	metadata.Config.Identity.InstanceGeneration, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/instance-generation"], 10, 64)
 	metadata.Config.Identity.AssignmentAttempt, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/assignment-attempt"], 10, 64)
 	metadata.Config.Identity.RouteGeneration, _ = strconv.ParseInt(info.Labels["fast-sandbox.io/route-generation"], 10, 64)
-	if task, taskErr := container.Task(ctx, nil); taskErr == nil {
-		metadata.PID = int(task.Pid())
-		if status, statusErr := task.Status(ctx); statusErr == nil {
-			metadata.Phase = string(status.Status)
-		}
-	}
-	return metadata, nil
+	return metadata
 }
 
 func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, _ runtimecontract.ResourceRecoveryOwnerRetirer) error {
@@ -819,27 +832,38 @@ func (r *Driver) networkOwner(config *fastletapi.RuntimeSandboxConfig) fastletne
 	}
 }
 
+// ListManagedSandboxes inventories the Sandboxes this Fastlet manages in its
+// containerd namespace. Upstream recovery treats a missing inventory entry as
+// an orphaned network slot, so an unreadable container must fail the whole
+// inventory instead of being skipped: only a confirmed NotFound (the container
+// was deleted between listing and inspection) may be skipped.
 func (r *Driver) ListManagedSandboxes(ctx context.Context) ([]*SandboxMetadata, error) {
 	if r.client == nil {
 		return nil, ErrRuntimeNotInitialized
 	}
 	ctx = r.withNamespace(ctx)
-	containers, err := r.client.Containers(ctx)
+	listed, err := r.client.Containers(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list containers: %w", err)
 	}
-	managed := make([]*SandboxMetadata, 0, len(containers))
-	for _, container := range containers {
+	managed := make([]*SandboxMetadata, 0, len(listed))
+	for _, container := range listed {
 		info, err := container.Info(ctx)
-		if err != nil || info.Labels["fast-sandbox.io/managed"] != "true" {
+		if err != nil {
+			if errdefs.IsNotFound(err) {
+				continue
+			}
+			return nil, fmt.Errorf("read container %q metadata: %w", container.ID(), err)
+		}
+		if info.Labels["fast-sandbox.io/managed"] != "true" {
 			continue
 		}
 		if r.fastletPodUID != "" && info.Labels["fast-sandbox.io/fastlet-uid"] != r.fastletPodUID {
 			continue
 		}
-		metadata, err := r.InspectSandbox(ctx, container.ID())
+		metadata, err := inspectSandboxContainer(ctx, container, info)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		managed = append(managed, metadata)
 	}
