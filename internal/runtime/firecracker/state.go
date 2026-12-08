@@ -12,6 +12,7 @@ import (
 	"fast-sandbox/internal/firecrackervmm"
 	infracontract "fast-sandbox/internal/infra/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // sandboxStateDir holds one directory per managed Sandbox under the runtime
@@ -41,9 +42,13 @@ const (
 	PhaseFailed VMPhase = "runtime-failed"
 )
 
-// SandboxState is the durable per-Sandbox driver record. It keeps stable
-// runtime configuration separate from Driver-produced allocation state so
-// restart recovery preserves both authority boundaries.
+// SandboxState is the durable per-Sandbox record stored in meta.json. It keeps
+// stable runtime configuration separate from allocation state so restart
+// recovery preserves both authority boundaries.
+//
+// When persisted through FileInstanceStore, Direct carries the complete
+// directvm.InstanceRecord extension while top-level fields stay populated for
+// backward-compatible readers (such as image GC and in-place Pod upgrades).
 type SandboxState struct {
 	BootRecoveryError string                              `json:"bootRecoveryError,omitempty"`
 	BootMachine       *artifacts.VMMachine                `json:"bootMachine,omitempty"`
@@ -60,10 +65,31 @@ type SandboxState struct {
 	FailureMessage    string                              `json:"failureMessage,omitempty"`
 	InfraServices     []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
 	InfraDiagnostics  []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
-	// StageDurations records the per-stage create timing of the Sandbox
-	// (acquire/rootfs/infra/launch/configure/boot) for load bottleneck
-	// analysis (serial vs parallel clone batches).
+	// StageDurations records per-stage create timing (acquire/rootfs/infra/
+	// launch/configure/boot) for load bottleneck analysis.
 	StageDurations map[string]time.Duration `json:"stageDurations,omitempty"`
+	// Direct stores directvm.InstanceRecord fields that do not have a 1:1
+	// legacy SandboxState top-level field. Nil indicates a legacy record.
+	Direct *directInstanceEnvelope `json:"direct,omitempty"`
+}
+
+// directInstanceEnvelope carries directvm-specific per-attempt state alongside
+// the legacy top-level SandboxState fields so Commit/Read round-trips remain
+// lossless without breaking older readers of meta.json.
+type directInstanceEnvelope struct {
+	Attempt                    directvm.VMRef                    `json:"attempt"`
+	Phase                      directvm.InstancePhase            `json:"phase"`
+	Source                     directvm.ArtifactRef              `json:"source"`
+	Prepared                   *directvm.PreparedBoot            `json:"prepared,omitempty"`
+	SeparateDisk               *directvm.DiskAttachment          `json:"separateDisk,omitempty"`
+	CgroupPath                 string                            `json:"cgroupPath,omitempty"`
+	UserProcessStartedAt       time.Time                         `json:"userProcessStartedAt,omitempty"`
+	UserProcessStartSource     fastletapi.UserProcessStartSource `json:"userProcessStartSource,omitempty"`
+	PendingPlatformStateImport bool                              `json:"pendingPlatformStateImport,omitempty"`
+	RecoveryRequired           bool                              `json:"recoveryRequired,omitempty"`
+	BootRecoveryPending        bool                              `json:"bootRecoveryPending,omitempty"`
+	CaptureFenced              bool                              `json:"captureFenced,omitempty"`
+	ResourcesReleased          bool                              `json:"resourcesReleased,omitempty"`
 }
 
 // validateSandboxID rejects identities that could escape the StateRoot or
