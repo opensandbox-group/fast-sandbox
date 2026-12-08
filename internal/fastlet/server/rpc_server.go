@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -44,6 +45,11 @@ func (s *FastletServer) SetAuthenticator(authenticator *fastletauth.Authenticato
 // Start starts the HTTP server.
 func (s *FastletServer) Start() error {
 	return http.ListenAndServe(s.addr, s.Handler())
+}
+
+// Serve serves the Fastlet control protocol on an already-bound listener.
+func (s *FastletServer) Serve(listener net.Listener) error {
+	return http.Serve(listener, s.Handler())
 }
 
 // Handler exposes the Fastlet control protocol. It is separated from Start so

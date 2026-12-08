@@ -785,7 +785,9 @@ func (m *SandboxManager) FastletPodUID() string {
 	return m.fastletPodUID
 }
 
+// Close cancels manager-owned background tasks for shutdown. The runtime
+// driver lifecycle is owned by the process assembly layer, not SandboxManager.
 func (m *SandboxManager) Close() error {
 	m.cancelPublishingTasksForShutdown()
-	return m.runtime.Close()
+	return nil
 }

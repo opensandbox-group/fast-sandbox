@@ -613,6 +613,9 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			return nil, fmt.Errorf("rootfs boot recovery pending: %s", existing.BootRecoveryError)
 		}
 		alive, probeErr := d.probeVM(observability.WithoutTracing(ctx), existing)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if probeErr == nil && alive {
 			if runtimecontract.SameRuntimeIdentity(existing.Config.Identity, identity) {
 				if config.Desired.RootfsBootDigest != existing.Config.Desired.RootfsBootDigest {
@@ -1317,6 +1320,9 @@ func (d *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 		return err
 	}
 	for _, directory := range directories {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := func() error {
 			releaseLifecycle, err := lockSandboxLifecycle(ctx, stateRoot, filepath.Base(directory))
 			if err != nil {
@@ -1362,6 +1368,9 @@ func (d *Driver) RecoverRuntimeResources(ctx context.Context, managed []*Sandbox
 				return nil
 			}
 			alive, probeErr := d.probeVM(ctx, state)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			if probeErr != nil || !alive {
 				retainTerminalRecord := state.Phase == PhaseRunning
 				if err := d.recoverDeadSandbox(ctx, state, directory, manager, runtimeCgroups, retireOwner, retainTerminalRecord); err != nil {
@@ -1703,6 +1712,9 @@ func (d *Driver) Close() error {
 // probeVM reports whether the Firecracker process and its API socket are
 // alive; the PID check rejects stale records with recycled identifiers.
 func (d *Driver) probeVM(ctx context.Context, state *SandboxState) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if state == nil || state.APIAddress == "" {
 		return false, ErrInvalidConfig
 	}
@@ -1720,6 +1732,9 @@ func (d *Driver) probeVM(ctx context.Context, state *SandboxState) (bool, error)
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
 	if _, err := client.Version(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		klog.V(2).InfoS("Firecracker API probe failed",
 			"sandboxID", state.Config.Identity.SandboxUID, "PID", state.PID,
 			"fastletPodUID", state.Config.Identity.FastletPodUID, "phase", state.Phase,

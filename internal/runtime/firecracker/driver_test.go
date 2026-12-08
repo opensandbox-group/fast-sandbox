@@ -1222,6 +1222,49 @@ func TestRecoveryRetriesDeadVMLeafRemoval(t *testing.T) {
 	require.Equal(t, PhaseFailed, state.Phase)
 }
 
+func TestRecoverRuntimeResourcesCanceledProbePreservesRunningVM(t *testing.T) {
+	fixture := newDriverFixture(t)
+	_, err := fixture.manager.Acquire(t.Context(), fixture.driver.networkOwner(&fixture.sandboxSpec))
+	require.NoError(t, err)
+	directory, err := ensureSandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
+	require.NoError(t, err)
+
+	recoverCtx, cancelRecover := context.WithCancel(t.Context())
+	versionEntered := make(chan struct{}, 1)
+	socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			select {
+			case versionEntered <- struct{}{}:
+			default:
+			}
+			cancelRecover()
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	fixture.driver.newClient = func(string) *Client { return NewClient(socket) }
+	require.NoError(t, saveState(directory, &SandboxState{
+		Config: fixture.sandboxSpec, Phase: PhaseRunning, PID: 777, APIAddress: socket,
+	}))
+
+	err = fixture.driver.RecoverRuntimeResources(recoverCtx, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-versionEntered:
+	default:
+		t.Fatal("expected /version probe to be canceled mid-flight")
+	}
+
+	state, loadErr := loadState(directory)
+	require.NoError(t, loadErr)
+	require.Equal(t, PhaseRunning, state.Phase, "canceled recovery must not mark a running VM failed")
+	require.Empty(t, state.FailureMessage)
+	require.Equal(t, 777, state.PID)
+	require.Empty(t, fixture.killCalls, "canceled recovery must not kill a running VM")
+	require.Equal(t, 1, fixture.manager.Snapshot().Bound)
+}
+
 func TestRecoverRuntimeResourcesKeepsAliveVM(t *testing.T) {
 	fixture := newDriverFixture(t)
 	fixture.prepareCachedImage(t, fixture.sandboxSpec.Desired.Image)

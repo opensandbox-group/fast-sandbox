@@ -15,6 +15,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // MockRuntime is a mock implementation of the Runtime interface for testing.
@@ -871,30 +872,39 @@ func TestSandboxManager_GetCapacity_Custom(t *testing.T) {
 	assert.Equal(t, 20, capacity, "Capacity should match FASTLET_CAPACITY env var")
 }
 
+func registerInFlightPublishingTask(manager *SandboxManager, snapshotID string) context.Context {
+	uploadCtx, cancelUpload := context.WithCancelCause(context.Background())
+	manager.mu.Lock()
+	manager.snapshots[snapshotID] = &snapshotTask{
+		snapshotID:   snapshotID,
+		phase:        fastletapi.SnapshotPhasePublishing,
+		cancelUpload: cancelUpload,
+	}
+	manager.mu.Unlock()
+	return uploadCtx
+}
+
 func TestSandboxManager_Close(t *testing.T) {
 	mockRuntime := NewMockRuntime()
 	manager := NewSandboxManager(mockRuntime)
+	uploadCtx := registerInFlightPublishingTask(manager, "snap-close-1")
 
 	err := manager.Close()
 
-	assert.NoError(t, err, "Close should succeed")
-	assert.True(t, mockRuntime.GetCloseCalled(), "Runtime Close should be called")
+	require.NoError(t, err)
+	assert.False(t, mockRuntime.GetCloseCalled(), "SandboxManager.Close must not close the underlying runtime")
+	assert.ErrorIs(t, context.Cause(uploadCtx), runtimecontract.ErrFastletShutdown)
 }
 
 func TestSandboxManager_Close_MultipleCalls(t *testing.T) {
 	mockRuntime := NewMockRuntime()
 	manager := NewSandboxManager(mockRuntime)
+	uploadCtx := registerInFlightPublishingTask(manager, "snap-close-repeat")
 
-	// First close
-	err1 := manager.Close()
-	assert.NoError(t, err1)
-
-	// Second close
-	err2 := manager.Close()
-	assert.NoError(t, err2)
-
-	// Both should succeed
-	assert.True(t, mockRuntime.GetCloseCalled(), "Runtime Close should be called")
+	require.NoError(t, manager.Close())
+	require.NoError(t, manager.Close())
+	assert.False(t, mockRuntime.GetCloseCalled(), "SandboxManager.Close must not close the underlying runtime")
+	assert.ErrorIs(t, context.Cause(uploadCtx), runtimecontract.ErrFastletShutdown)
 }
 
 func TestSandboxManager_ListImages(t *testing.T) {
