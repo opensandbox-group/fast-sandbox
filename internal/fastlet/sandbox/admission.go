@@ -11,7 +11,6 @@ import (
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
-	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletcache "fast-sandbox/internal/fastlet/cache"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
@@ -19,6 +18,7 @@ import (
 	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 type Clock interface {
@@ -280,11 +280,18 @@ func (m *SandboxManager) registerDesiredBindings(ctx context.Context, placeholde
 func (m *SandboxManager) ensureRuntimeForCreate(ctx context.Context, createStarted time.Time, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
 	runtimeStarted := time.Now()
 	finishRuntime := observeFastletCreateStage(m.runtimeName, "runtime_ensure")
-	metadata, err := m.runtime.EnsureSandbox(ctx, input)
+	sandbox, err := m.runtime.EnsureSandbox(ctx, input)
 	finishRuntime(err)
 	observeRuntimeCreate(m.runtimeName, runtimeStarted, err)
+	if err != nil {
+		return nil, err
+	}
+	metadata := recordFromRuntimeSandbox(sandbox)
+	if metadata == nil {
+		return nil, fmt.Errorf("%w: runtime returned nil sandbox", ErrRuntimeNotInitialized)
+	}
 	observeUserProcessStart(m.runtimeName, m.infraRevision, createStarted, metadata)
-	return metadata, err
+	return metadata, nil
 }
 
 func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *fastletapi.EnsureSandboxInput, placeholder *SandboxMetadata, runtimeErr error) (*fastletapi.CreateSandboxResponse, error) {
@@ -301,10 +308,10 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 			cancel()
 		}
 		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, sandboxUID)
+			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		}
 	} else {
-		cleanupErr = m.runtime.DeleteSandbox(ctx, sandboxUID)
+		cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		if m.actionManager != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			cleanupErr = errors.Join(cleanupErr, m.actionManager.Delete(cleanupCtx, sandboxUID))
@@ -521,10 +528,10 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 			cancel()
 		}
 		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, sandboxUID)
+			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		}
 	} else {
-		cleanupErr = m.runtime.DeleteSandbox(ctx, sandboxUID)
+		cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		if m.actionManager != nil {
 			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			cleanupErr = errors.Join(cleanupErr, m.actionManager.Delete(cleanupCtx, sandboxUID))
@@ -760,53 +767,54 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 		return errors.New("startup recovery cannot run after the runtime is ready")
 	}
 
-	managed, err := m.runtime.ListManagedSandboxes(ctx)
-	if err != nil {
+	logger := klog.FromContext(ctx)
+	report := m.probeRuntime(ctx)
+	if !report.Ready() {
+		err := fmt.Errorf("runtime capability is not ready: %s: %s", report.Reason, report.Message)
+		logger.Error(err, "sandbox recovery blocked: runtime probe not ready",
+			"runtime", m.runtimeName, "profileHash", m.runtimeProfileHash,
+			"state", report.State, "reason", report.Reason)
 		return err
 	}
-	report := m.runtime.ProbeCapabilities(ctx)
-	if report.State != runtimecatalog.CapabilityReady {
-		return fmt.Errorf("runtime capability is not ready: %s: %s", report.Reason, report.Message)
-	}
+
 	var recoveredPublishes []RecoveredPublishingTask
-	publishRecoverer, hasPublishRecoverer := m.runtime.(SnapshotPublishRecoverer)
-	if hasPublishRecoverer {
-		// Reconcile durable .publish-task.json records BEFORE RecoverRuntimeResources
-		// runs orphan staging cleanup or cache trimming so live Publishing pins are
-		// protected across unexpected same-Pod restarts.
+	publishRecoverer := m.caps.SnapshotPublishRecovery
+	if publishRecoverer != nil {
+		// Reconcile durable .publish-task.json records before runtime.Recover
+		// runs orphan staging cleanup or cache trimming so live Publishing pins
+		// survive same-Pod restarts (FSEP-0007).
 		tasks, recErr := publishRecoverer.RecoverPublishingTasks(ctx)
 		if recErr != nil {
-			klog.ErrorS(recErr, "publishing task recovery deferred; preserving staging for retry")
+			logger.Error(recErr, "publishing task recovery deferred; preserving staging for retry",
+				"runtime", m.runtimeName, "profileHash", m.runtimeProfileHash)
 		} else {
 			recoveredPublishes = tasks
 		}
 	}
-	if recoverer, ok := m.runtime.(RuntimeResourceRecoverer); ok {
-		retireOwner := func(retireCtx context.Context, metadata *SandboxMetadata) error {
-			if metadata == nil {
-				return errors.New("runtime recovery cannot retire an owner without metadata")
-			}
-			if !m.requiresStrictActionHandling(metadata.Config.ActionsAPIVersion) {
-				return nil
-			}
-			if m.actionManager == nil {
-				return errors.New("strict Action Handler is unavailable; runtime recovery is blocked")
-			}
-			return m.actionManager.DeleteOwned(retireCtx, actionAttachment(metadata))
+
+	retireOwner := func(retireCtx context.Context, sb *runtimecontract.Sandbox) error {
+		if sb == nil {
+			return errors.New("runtime recovery cannot retire an owner without sandbox state")
 		}
-		if err := recoverer.RecoverRuntimeResources(ctx, managed, retireOwner); err != nil {
-			return fmt.Errorf("recover runtime resources: %w", err)
+		if !m.requiresStrictActionHandling(sb.Config.ActionsAPIVersion) {
+			return nil
 		}
-		// Resource recovery may have removed dead runtimes. Re-read durable
-		// metadata so a deleted VM is not reintroduced into the live manager map.
-		managed, err = m.runtime.ListManagedSandboxes(ctx)
-		if err != nil {
-			return fmt.Errorf("list Sandboxes after runtime resource recovery: %w", err)
+		if m.actionManager == nil {
+			return errors.New("strict Action Handler is unavailable; runtime recovery is blocked")
 		}
+		return m.actionManager.DeleteOwned(retireCtx, actionAttachment(recordFromRuntimeSandbox(sb)))
 	}
+	managed, err := m.runtime.Recover(ctx, retireOwner)
+	if err != nil {
+		logger.Error(err, "sandbox recovery blocked: runtime recovery failed",
+			"runtime", m.runtimeName, "profileHash", m.runtimeProfileHash)
+		return err
+	}
+
 	recovered := make(map[string]*SandboxMetadata, len(managed))
 	recoveredMessages := make(map[string]string)
-	for _, metadata := range managed {
+	for _, sb := range managed {
+		metadata := recordFromRuntimeSandbox(sb)
 		if metadata == nil || metadata.Config.Identity.SandboxUID == "" {
 			continue
 		}
@@ -826,10 +834,12 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 		if identity.RouteGeneration <= 0 {
 			identity.RouteGeneration = 1
 		}
-		if metadata.Phase == "" {
+		terminalFailure := sb.Observation.State == runtimecontract.ObservationTerminalFailed
+		if terminalFailure {
+			metadata.Phase = sandboxStateRuntimeFailed
+		} else if metadata.Phase == "" {
 			metadata.Phase = sandboxStateUnknown
 		}
-		terminalFailure := metadata.Phase == sandboxStateRuntimeFailed
 		if m.infraManager != nil && !terminalFailure {
 			if metadata.Config.Desired.InfraRevision != m.infraRevision {
 				return fmt.Errorf("recovered Sandbox %s Infra revision does not match Fastlet", identity.SandboxUID)
@@ -878,7 +888,7 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	m.runtimeReady = true
 	m.routeReady = m.routePublisher == nil || !pendingInfra
 	m.mu.Unlock()
-	if hasPublishRecoverer {
+	if publishRecoverer != nil {
 		for _, task := range resumeTasks {
 			go m.runRecoveredPublishWorker(publishRecoverer, task)
 		}
@@ -892,6 +902,10 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 			m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
 		}
 	}
+	logger.Info("sandbox startup recovery completed",
+		"runtime", m.runtimeName, "profileHash", m.runtimeProfileHash,
+		"capabilities", m.Capabilities(), "sandboxes", len(recovered),
+		"recoveredPublishes", len(recoveredPublishes))
 	return nil
 }
 
@@ -939,8 +953,7 @@ func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []Recov
 }
 
 func (m *SandboxManager) runtimeResourceAvailable() bool {
-	admission, ok := m.runtime.(RuntimeResourceAdmission)
-	return !ok || admission.RuntimeResourceAvailable()
+	return m.caps.ResourceAdmission == nil || m.caps.ResourceAdmission.RuntimeResourceAvailable()
 }
 
 func (m *SandboxManager) SetDraining(req *fastletapi.SetDrainingRequest) (*fastletapi.SetDrainingResponse, error) {
@@ -1387,7 +1400,7 @@ func (m *SandboxManager) recoverProxyRoutes(ctx context.Context, recovered map[s
 			pendingInfra = true
 			continue
 		}
-		publication, err := m.routePublication(metadata)
+		publication, err := m.routePublication(ctx, metadata)
 		if err != nil {
 			return false, fmt.Errorf("recover route for Sandbox %s: %w", metadata.Config.Identity.SandboxUID, err)
 		}

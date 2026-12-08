@@ -10,12 +10,17 @@ import (
 	"fast-sandbox/internal/fastletsettings"
 )
 
-func TestBoundedSettingsRequireCgroupCapableDriver(t *testing.T) {
-	_, err := configureRuntimeCgroups(nil, &fastletsettings.ResourceAdmissionSettings{Version: fastletsettings.BoundedFirecrackerVersion}, "pod")
-	require.ErrorContains(t, err, "cannot enforce")
-	manager, err := configureRuntimeCgroups(nil, &fastletsettings.ResourceAdmissionSettings{Version: "v2"}, "pod")
+func TestConfigureRuntimeCgroupsValidatesBoundedMode(t *testing.T) {
+	manager, err := configureRuntimeCgroups(nil, "pod")
 	require.NoError(t, err)
 	require.Nil(t, manager)
+
+	manager, err = configureRuntimeCgroups(&fastletsettings.ResourceAdmissionSettings{Version: "v2"}, "pod")
+	require.NoError(t, err)
+	require.Nil(t, manager)
+
+	_, err = configureRuntimeCgroups(&fastletsettings.ResourceAdmissionSettings{Version: fastletsettings.BoundedFirecrackerVersion}, "pod")
+	require.ErrorContains(t, err, "budget must be greater than zero")
 }
 
 func TestResourceAdmissionObserverMemoryLimitMatchesObservedCgroupScope(t *testing.T) {

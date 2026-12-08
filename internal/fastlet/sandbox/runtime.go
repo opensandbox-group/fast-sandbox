@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	infracontract "fast-sandbox/internal/infra/contract"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
@@ -47,3 +48,49 @@ var (
 	ErrInsufficientStorage      = runtimecontract.ErrInsufficientStorage
 	ErrLocalArtifactUnavailable = runtimecontract.ErrLocalArtifactUnavailable
 )
+
+// recordFromRuntimeSandbox projects a runtime-owned Sandbox into
+// SandboxManager's internal managed record. Fastlet-owned Action and
+// generation fields start empty and are populated by admission or
+// reconciliation.
+func recordFromRuntimeSandbox(sb *runtimecontract.Sandbox) *SandboxMetadata {
+	if sb == nil {
+		return nil
+	}
+	record := &SandboxMetadata{
+		Config:                 sb.Config,
+		Allocation:             sb.Allocation,
+		Phase:                  phaseFromRuntimeObservation(sb.Observation.State),
+		RuntimeMessage:         sb.Observation.Message,
+		RecoveryRequired:       sb.RecoveryRequired,
+		BootRecoveryPending:    sb.BootRecoveryPending,
+		Recovered:              sb.Recovered,
+		ContainerID:            sb.ContainerID,
+		PID:                    sb.PID,
+		CreatedAt:              sb.CreatedAt,
+		UserProcessStartedAt:   sb.UserProcessStartedAt,
+		UserProcessStartSource: sb.UserProcessStartSource,
+	}
+	if len(sb.InfraServices) > 0 {
+		record.InfraServices = append([]infracontract.ServiceEndpoint(nil), sb.InfraServices...)
+	}
+	if len(sb.InfraDiagnostics) > 0 {
+		record.InfraDiagnostics = append([]infracontract.ComponentDiagnostic(nil), sb.InfraDiagnostics...)
+	}
+	return record
+}
+
+func phaseFromRuntimeObservation(state runtimecontract.ObservationState) string {
+	switch state {
+	case runtimecontract.ObservationRunningVerified:
+		return sandboxStateRunning
+	case runtimecontract.ObservationStarting:
+		return sandboxStateCreating
+	case runtimecontract.ObservationTerminalFailed:
+		return sandboxStateRuntimeFailed
+	case runtimecontract.ObservationExitedConfirmed:
+		return "stopped"
+	default:
+		return sandboxStateUnknown
+	}
+}

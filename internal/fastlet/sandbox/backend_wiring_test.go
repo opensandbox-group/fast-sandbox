@@ -1,0 +1,666 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	dataplane "fast-sandbox/internal/dataplane/contract"
+	fastletaction "fast-sandbox/internal/fastlet/action"
+	actionapi "fast-sandbox/internal/protocol/action"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
+)
+
+type fakeBackendRuntime struct {
+	mu                 sync.Mutex
+	ensureFn           func(context.Context, *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error)
+	inspectFn          func(context.Context, fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error)
+	deleteFn           func(context.Context, fastletapi.SandboxIdentity) error
+	listFn             func(context.Context) ([]*runtimecontract.Sandbox, error)
+	recoverFn          func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error)
+	accessFn           func(context.Context, fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error)
+	checkSnapshotFn    func(context.Context, *runtimecontract.SnapshotInput) error
+	createSnapshotFn   func(context.Context, *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error)
+	deleteSnapshotFn   func(context.Context, string) error
+	recoverPublishFn   func(context.Context) ([]runtimecontract.RecoveredPublishingTask, error)
+	resumePublishFn    func(context.Context, string) (*runtimecontract.SnapshotResult, error)
+	reconcileFn        func(context.Context, fastletapi.SandboxIdentity) error
+	recordTerminalFn   func(context.Context, fastletapi.SandboxIdentity, string) error
+	cleanupTerminalFn  func(context.Context, fastletapi.SandboxIdentity) error
+	inspectedIDs       []fastletapi.SandboxIdentity
+	deletedIDs         []fastletapi.SandboxIdentity
+	accessIDs          []fastletapi.SandboxIdentity
+	checkSnapshotCalls int
+	createSnapCalls    int
+	recordCalls        int
+	cleanupCalls       int
+}
+
+func (f *fakeBackendRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
+	if f.ensureFn != nil {
+		return f.ensureFn(ctx, input)
+	}
+	return &runtimecontract.Sandbox{
+		Config:      input.Sandbox,
+		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified},
+		ContainerID: "ctr-" + input.Sandbox.Identity.SandboxUID,
+		CreatedAt:   time.Now().Unix(),
+	}, nil
+}
+
+func (f *fakeBackendRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	f.mu.Lock()
+	f.inspectedIDs = append(f.inspectedIDs, identity)
+	fn := f.inspectFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, identity)
+	}
+	return &runtimecontract.Sandbox{
+		Config:      fastletapi.RuntimeSandboxConfig{Identity: identity},
+		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified},
+	}, nil
+}
+
+func (f *fakeBackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	f.mu.Lock()
+	f.deletedIDs = append(f.deletedIDs, identity)
+	fn := f.deleteFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, identity)
+	}
+	return nil
+}
+
+func (f *fakeBackendRuntime) ListSandboxes(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
+	if f.listFn != nil {
+		return f.listFn(ctx)
+	}
+	return nil, nil
+}
+
+func (f *fakeBackendRuntime) Recover(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	if f.recoverFn != nil {
+		return f.recoverFn(ctx, retireOwner)
+	}
+	return nil, nil
+}
+
+func (f *fakeBackendRuntime) GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+	f.mu.Lock()
+	f.accessIDs = append(f.accessIDs, identity)
+	fn := f.accessFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, identity)
+	}
+	return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "172.30.0.10"}, nil
+}
+
+func (f *fakeBackendRuntime) CheckSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) error {
+	f.mu.Lock()
+	f.checkSnapshotCalls++
+	fn := f.checkSnapshotFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, input)
+	}
+	return nil
+}
+
+func (f *fakeBackendRuntime) CreateSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+	f.mu.Lock()
+	f.createSnapCalls++
+	fn := f.createSnapshotFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, input)
+	}
+	return &runtimecontract.SnapshotResult{
+		SnapshotID: input.SnapshotID,
+		Mode:       input.Mode,
+	}, nil
+}
+
+func (f *fakeBackendRuntime) DeleteSnapshot(ctx context.Context, snapshotID string) error {
+	if f.deleteSnapshotFn != nil {
+		return f.deleteSnapshotFn(ctx, snapshotID)
+	}
+	return nil
+}
+
+func (f *fakeBackendRuntime) RecoverPublishingTasks(ctx context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+	if f.recoverPublishFn != nil {
+		return f.recoverPublishFn(ctx)
+	}
+	return nil, nil
+}
+
+func (f *fakeBackendRuntime) ResumePublishingTask(ctx context.Context, snapshotID string) (*runtimecontract.SnapshotResult, error) {
+	if f.resumePublishFn != nil {
+		return f.resumePublishFn(ctx, snapshotID)
+	}
+	return &runtimecontract.SnapshotResult{SnapshotID: snapshotID}, nil
+}
+
+func (f *fakeBackendRuntime) ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if f.reconcileFn != nil {
+		return f.reconcileFn(ctx, identity)
+	}
+	return nil
+}
+
+func (f *fakeBackendRuntime) RecordTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string) error {
+	f.mu.Lock()
+	f.recordCalls++
+	fn := f.recordTerminalFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, identity, message)
+	}
+	return nil
+}
+
+func (f *fakeBackendRuntime) CleanupTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	f.mu.Lock()
+	f.cleanupCalls++
+	fn := f.cleanupTerminalFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, identity)
+	}
+	return nil
+}
+
+func readyProbe(context.Context) runtimecontract.CapabilityReport {
+	return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady}
+}
+
+func TestBackendCapabilitiesDerivedDirectlyFromNodeCapabilities(t *testing.T) {
+	cases := []struct {
+		name              string
+		node              runtimecontract.NodeCapabilities
+		wantCapabilities  []string
+		wantSnapshotCaps  []string
+		wantRootfsBootHit bool
+	}{
+		{
+			name:             "empty node capabilities",
+			node:             runtimecontract.NodeCapabilities{},
+			wantCapabilities: nil,
+			wantSnapshotCaps: nil,
+		},
+		{
+			name: "native rootfs snapshots without rootfs boot create",
+			node: runtimecontract.NodeCapabilities{
+				RootfsOnlySnapshots:       true,
+				NativeRootfsOnlySnapshots: true,
+			},
+			wantCapabilities: []string{
+				fastletapi.CapabilityRootfsOnlySnapshots,
+				fastletapi.CapabilityNativeRootfsOnlySnapshots,
+			},
+			wantSnapshotCaps: []string{
+				fastletapi.CapabilityRootfsOnlySnapshots,
+				fastletapi.CapabilityNativeRootfsOnlySnapshots,
+			},
+		},
+		{
+			name: "full node capability matrix including publishing local consume and rootfs boot",
+			node: runtimecontract.NodeCapabilities{
+				RootfsOnlySnapshots:       true,
+				NativeRootfsOnlySnapshots: true,
+				PublishingLocalConsume:    true,
+				RootfsBootCreate:          true,
+			},
+			wantCapabilities: []string{
+				fastletapi.CapabilityRootfsOnlySnapshots,
+				fastletapi.CapabilityNativeRootfsOnlySnapshots,
+				fastletapi.CapabilityPublishingLocalConsume,
+				fastletapi.CapabilityRootfsBootCreate,
+			},
+			wantSnapshotCaps: []string{
+				fastletapi.CapabilityRootfsOnlySnapshots,
+				fastletapi.CapabilityNativeRootfsOnlySnapshots,
+				fastletapi.CapabilityPublishingLocalConsume,
+			},
+			wantRootfsBootHit: true,
+		},
+		{
+			name: "native flag ignored without rootfs-only snapshots",
+			node: runtimecontract.NodeCapabilities{
+				NativeRootfsOnlySnapshots: true,
+				RootfsBootCreate:          true,
+			},
+			wantCapabilities:  []string{fastletapi.CapabilityRootfsBootCreate},
+			wantSnapshotCaps:  nil,
+			wantRootfsBootHit: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &fakeBackendRuntime{}
+			manager, err := NewSandboxManagerWithBackend(
+				runtimecontract.Backend{
+					Runtime:      rt,
+					Capabilities: runtimecontract.Capabilities{Node: tc.node},
+				},
+				readyProbe,
+				SandboxManagerConfig{Capacity: 1},
+			)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantCapabilities, manager.Capabilities())
+			assert.Equal(t, tc.wantSnapshotCaps, manager.SnapshotCapabilities())
+			assert.Equal(t, tc.wantRootfsBootHit, manager.supportsRootfsBootCreate())
+		})
+	}
+}
+
+func TestBackendSingleInstanceCallsPassFullSandboxIdentity(t *testing.T) {
+	rt := &fakeBackendRuntime{}
+	publisher := &admissionRoutePublisher{}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{
+			Runtime: rt,
+			Capabilities: runtimecontract.Capabilities{
+				Access:       rt,
+				LiveRecovery: rt,
+			},
+		},
+		readyProbe,
+		SandboxManagerConfig{
+			Capacity:       2,
+			FastletPodUID:  "pod-uid-a",
+			RoutePublisher: publisher,
+		},
+	)
+	require.NoError(t, err)
+
+	req := &fastletapi.CreateSandboxRequest{
+		RequestID:      "req-identity",
+		SpecGeneration: 1,
+		Identity: fastletapi.SandboxIdentity{
+			Namespace:          "tenant-a",
+			Name:               "sb-name",
+			SandboxUID:         "uid-full-id",
+			FastletPodUID:      "pod-uid-a",
+			InstanceGeneration: 4,
+			RuntimeInstanceID:  "inst-4",
+			AssignmentAttempt:  2,
+			RouteGeneration:    3,
+		},
+		Sandbox: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+	}
+
+	_, err = manager.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+
+	// Wait for async route publication to invoke Access.GetAccessDescriptor.
+	require.Eventually(t, func() bool {
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		return len(rt.accessIDs) > 0
+	}, time.Second, 5*time.Millisecond)
+	rt.mu.Lock()
+	assert.Equal(t, req.Identity, rt.accessIDs[0], "GetAccessDescriptor must receive full SandboxIdentity")
+	rt.mu.Unlock()
+
+	_, err = manager.InspectSandboxContext(t.Context(), &fastletapi.InspectSandboxRequest{Identity: req.Identity})
+	require.NoError(t, err)
+	rt.mu.Lock()
+	require.NotEmpty(t, rt.inspectedIDs)
+	assert.Equal(t, req.Identity, rt.inspectedIDs[0], "InspectSandbox must receive full SandboxIdentity")
+	rt.mu.Unlock()
+
+	_, err = manager.DeleteSandboxContext(t.Context(), &fastletapi.DeleteSandboxRequest{Identity: req.Identity})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		return len(rt.deletedIDs) > 0
+	}, time.Second, 5*time.Millisecond)
+	rt.mu.Lock()
+	assert.Equal(t, req.Identity, rt.deletedIDs[0], "DeleteSandbox must receive full SandboxIdentity")
+	rt.mu.Unlock()
+}
+
+func TestBackendObservationStatesDriveExitPreservationAndFencing(t *testing.T) {
+	t.Run("ObservationExitedConfirmed triggers preserveExitedRuntime without anonymous interface", func(t *testing.T) {
+		var recordedIdentity fastletapi.SandboxIdentity
+		var recordedMessage string
+		rt := &fakeBackendRuntime{}
+		rt.recordTerminalFn = func(_ context.Context, id fastletapi.SandboxIdentity, msg string) error {
+			recordedIdentity = id
+			recordedMessage = msg
+			return nil
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					TerminalFailure: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"},
+		)
+		require.NoError(t, err)
+
+		req := ensureRequest("sb-exited", 2, 1)
+		_, err = manager.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+
+		rt.mu.Lock()
+		rt.inspectFn = func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+			return &runtimecontract.Sandbox{
+				Config: fastletapi.RuntimeSandboxConfig{Identity: id},
+				Observation: runtimecontract.RuntimeObservation{
+					State:   runtimecontract.ObservationExitedConfirmed,
+					Message: "vmm exited with status 137",
+				},
+			}, nil
+		}
+		rt.mu.Unlock()
+
+		statuses := manager.GetSandboxStatuses(t.Context())
+		require.Len(t, statuses, 1)
+		assert.Equal(t, fastletapi.RuntimeStateFailed, statuses[0].Runtime.State)
+		assert.Equal(t, fastletapi.DataPlaneStateFailed, statuses[0].DataPlane.State)
+		assert.Equal(t, req.Identity, recordedIdentity)
+		assert.Equal(t, "vmm exited with status 137", recordedMessage)
+
+		require.Eventually(t, func() bool {
+			rt.mu.Lock()
+			defer rt.mu.Unlock()
+			return rt.recordCalls == 1 && rt.cleanupCalls == 1
+		}, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("ObservationUnknown and RecoveryRequired stay fenced without false exit or deletion", func(t *testing.T) {
+		rt := &fakeBackendRuntime{}
+		publisher := &admissionRoutePublisher{}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Access:          rt,
+					LiveRecovery:    rt,
+					TerminalFailure: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher},
+		)
+		require.NoError(t, err)
+
+		req := ensureRequest("sb-fenced", 1, 1)
+		_, err = manager.CreateSandbox(t.Context(), req)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			manager.mu.RLock()
+			defer manager.mu.RUnlock()
+			return manager.sandboxes[req.Identity.SandboxUID].Phase == sandboxStateRunning
+		}, time.Second, 5*time.Millisecond)
+
+		rt.mu.Lock()
+		rt.reconcileFn = func(context.Context, fastletapi.SandboxIdentity) error {
+			return errors.New("guest still thawing")
+		}
+		rt.inspectFn = func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+			return &runtimecontract.Sandbox{
+				Config:           fastletapi.RuntimeSandboxConfig{Identity: id},
+				RecoveryRequired: true,
+				Observation: runtimecontract.RuntimeObservation{
+					State:   runtimecontract.ObservationUnknown,
+					Message: "control socket ambiguous",
+				},
+			}, nil
+		}
+		rt.mu.Unlock()
+
+		statuses := manager.GetSandboxStatuses(t.Context())
+		require.Len(t, statuses, 1)
+		assert.Equal(t, fastletapi.RuntimeStateUnavailable, statuses[0].Runtime.State)
+		assert.Equal(t, fastletapi.DataPlaneStateUnavailable, statuses[0].DataPlane.State)
+
+		// Even if RecoveryRequired clears while Observation remains Unknown,
+		// manager must keep the fence and never publish a route or declare exit.
+		rt.mu.Lock()
+		rt.inspectFn = func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+			return &runtimecontract.Sandbox{
+				Config:           fastletapi.RuntimeSandboxConfig{Identity: id},
+				RecoveryRequired: false,
+				Observation: runtimecontract.RuntimeObservation{
+					State:   runtimecontract.ObservationUnknown,
+					Message: "boot unverified",
+				},
+			}, nil
+		}
+		rt.mu.Unlock()
+
+		statuses = manager.GetSandboxStatuses(t.Context())
+		require.Len(t, statuses, 1)
+		assert.Equal(t, fastletapi.RuntimeStateUnavailable, statuses[0].Runtime.State)
+		rt.mu.Lock()
+		assert.Zero(t, rt.recordCalls, "ObservationUnknown must never trigger terminal failure recording")
+		assert.Empty(t, rt.deletedIDs, "ObservationUnknown must never trigger deletion")
+		rt.mu.Unlock()
+	})
+}
+
+func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
+	t.Run("Probe failure blocks RecoverPublishingTasks and Runtime.Recover", func(t *testing.T) {
+		var steps []string
+		rt := &fakeBackendRuntime{
+			recoverPublishFn: func(context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+				steps = append(steps, "publish")
+				return nil, nil
+			},
+			recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+				steps = append(steps, "runtime")
+				return nil, nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					SnapshotPublishRecovery: rt,
+				},
+			},
+			func(context.Context) runtimecontract.CapabilityReport {
+				steps = append(steps, "probe")
+				return runtimecontract.CapabilityReport{
+					State:   runtimecatalog.CapabilityDegraded,
+					Reason:  "DaemonDown",
+					Message: "socket unavailable",
+				}
+			},
+			SandboxManagerConfig{Capacity: 1, RecoverOnStart: true},
+		)
+		require.NoError(t, err)
+
+		err = manager.Recover(t.Context())
+		require.ErrorContains(t, err, "DaemonDown")
+		assert.Equal(t, []string{"probe"}, steps)
+		assert.False(t, manager.RuntimeReady())
+		assert.False(t, manager.Ready())
+	})
+
+	t.Run("Runtime.Recover failure blocks readiness after Probe and PublishRecovery", func(t *testing.T) {
+		var steps []string
+		rt := &fakeBackendRuntime{
+			recoverPublishFn: func(context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+				steps = append(steps, "publish")
+				return nil, nil
+			},
+			recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+				steps = append(steps, "runtime")
+				return nil, errors.New("inventory incomplete")
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					SnapshotPublishRecovery: rt,
+				},
+			},
+			func(context.Context) runtimecontract.CapabilityReport {
+				steps = append(steps, "probe")
+				return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady}
+			},
+			SandboxManagerConfig{Capacity: 1, RecoverOnStart: true},
+		)
+		require.NoError(t, err)
+
+		err = manager.Recover(t.Context())
+		require.ErrorContains(t, err, "inventory incomplete")
+		assert.Equal(t, []string{"probe", "publish", "runtime"}, steps)
+		assert.False(t, manager.RuntimeReady())
+		assert.False(t, manager.Ready())
+	})
+
+	t.Run("strict order Probe -> RecoverPublishingTasks -> Runtime.Recover with RetireOwner", func(t *testing.T) {
+		var steps []string
+		caller := &strictDeleteActionCaller{}
+		actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
+			Name:           "egress",
+			TargetHTTPPort: 18080,
+		}}, actionapi.APIVersionV2, caller)
+		require.NoError(t, err)
+
+		deadSandbox := &runtimecontract.Sandbox{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: fastletapi.SandboxIdentity{
+					Namespace: "default", Name: "dead-sb", SandboxUID: "uid-dead",
+					FastletPodUID: "pod-uid-a", InstanceGeneration: 1,
+					RuntimeInstanceID: "inst-dead", AssignmentAttempt: 1, RouteGeneration: 1,
+				},
+				ActionsAPIVersion: actionapi.APIVersionV2,
+			},
+			Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationExitedConfirmed},
+		}
+		liveSandbox := &runtimecontract.Sandbox{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: fastletapi.SandboxIdentity{
+					Namespace: "default", Name: "live-sb", SandboxUID: "uid-live",
+					FastletPodUID: "pod-uid-a", InstanceGeneration: 2,
+					RuntimeInstanceID: "inst-live", AssignmentAttempt: 1, RouteGeneration: 1,
+				},
+				Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+			},
+			Observation:         runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified},
+			RecoveryRequired:    true,
+			BootRecoveryPending: true,
+			Recovered:           true,
+		}
+
+		rt := &fakeBackendRuntime{
+			recoverPublishFn: func(context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+				steps = append(steps, "publish")
+				return nil, nil
+			},
+			recoverFn: func(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+				steps = append(steps, "runtime")
+				if err := retireOwner(ctx, deadSandbox); err != nil {
+					return nil, err
+				}
+				steps = append(steps, "retired")
+				return []*runtimecontract.Sandbox{liveSandbox}, nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					SnapshotPublishRecovery: rt,
+				},
+			},
+			func(context.Context) runtimecontract.CapabilityReport {
+				steps = append(steps, "probe")
+				return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady}
+			},
+			SandboxManagerConfig{
+				Capacity:       2,
+				FastletPodUID:  "pod-uid-a",
+				RecoverOnStart: true,
+				ActionManager:  actions,
+			},
+		)
+		require.NoError(t, err)
+
+		require.NoError(t, manager.Recover(t.Context()))
+		assert.Equal(t, []string{"probe", "publish", "runtime", "retired"}, steps)
+		assert.True(t, manager.RuntimeReady())
+
+		manager.mu.RLock()
+		recovered := manager.sandboxes["uid-live"]
+		manager.mu.RUnlock()
+		require.NotNil(t, recovered)
+		assert.True(t, recovered.Recovered)
+		assert.True(t, recovered.RecoveryRequired)
+		assert.True(t, recovered.BootRecoveryPending)
+	})
+}
+
+func TestBackendCreateSnapshotRejectsIneligibleInstanceViaCheckSnapshotWithoutSideEffects(t *testing.T) {
+	var seenInput *runtimecontract.SnapshotInput
+	rt := &fakeBackendRuntime{
+		checkSnapshotFn: func(_ context.Context, input *runtimecontract.SnapshotInput) error {
+			seenInput = input
+			return ErrSnapshotUnsupported
+		},
+	}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{
+			Runtime: rt,
+			Capabilities: runtimecontract.Capabilities{
+				Node: runtimecontract.NodeCapabilities{
+					RootfsOnlySnapshots: true,
+				},
+				Snapshots: rt,
+			},
+		},
+		readyProbe,
+		SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a"},
+	)
+	require.NoError(t, err)
+
+	req := snapshotRequest("snap-ineligible")
+	req.Snapshot.Mode = fastletapi.SnapshotModeRootfsOnly
+	_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+		RequestID:      "create-snap-target",
+		SpecGeneration: 1,
+		Identity:       req.Identity.Sandbox,
+		Sandbox:        fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+	})
+	require.NoError(t, err)
+
+	resp, err := manager.CreateSnapshot(t.Context(), req)
+	requireFastletCode(t, err, fastletapi.ErrorSnapshotUnsupported)
+	require.NotNil(t, resp)
+	assert.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+	require.NotNil(t, seenInput)
+	assert.Equal(t, req.Identity.Sandbox, *seenInput.Identity)
+	assert.Equal(t, fastletapi.SnapshotModeRootfsOnly, seenInput.Mode)
+
+	rt.mu.Lock()
+	assert.Equal(t, 1, rt.checkSnapshotCalls)
+	assert.Zero(t, rt.createSnapCalls, "rejected CheckSnapshot must never start capture")
+	rt.mu.Unlock()
+
+	manager.mu.RLock()
+	assert.Empty(t, manager.snapshots, "rejected CheckSnapshot must not register any snapshot task")
+	manager.mu.RUnlock()
+}
