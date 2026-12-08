@@ -23,13 +23,17 @@ func (r *Reclaimer) launchAsyncDeflate(entry *sandboxEntry, source string) {
 
 	go func() {
 		defer r.wakeWG.Done()
-		ctx, cancel := context.WithTimeout(r.asyncDeflateCtx, wakeDeflateTimeout)
-		defer cancel()
 		entry.opMu.Lock()
 		defer entry.opMu.Unlock()
 		r.mu.Lock()
 		entry.deflatePending = false
+		skip := r.stopped || entry.snapshotting
 		r.mu.Unlock()
+		if skip || r.asyncDeflateCtx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.asyncDeflateCtx, wakeDeflateTimeout)
+		defer cancel()
 		r.deflateAndParkLocked(ctx, entry)
 		klog.V(3).InfoS("soft memory reclaimer woke sandbox", "sandboxUID", entry.uid, "source", source)
 	}()
