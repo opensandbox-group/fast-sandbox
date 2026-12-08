@@ -865,20 +865,29 @@ func mergePreservedLegacyFields(dst, existing *SandboxState) {
 		dst.BootCompatibility = existing.BootCompatibility
 	}
 	// DirtyPagesTracked is a one-shot latch cleared before KVM snapshot capture
-	// (consumeDirtyTrackingForSnapshot). Once consumed on disk (false), later
-	// commits must never re-enable it from unchanged boot-time EngineMetadata.
-	if !existing.DirtyPagesTracked {
-		dst.DirtyPagesTracked = false
-		if dst.Direct != nil && dst.Direct.Prepared != nil &&
-			dst.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolTrue {
-			dst.Direct.Prepared = clonePreparedWithDirtyTracking(dst.Direct.Prepared, engineMetaBoolFalse)
+	// (consumeDirtyTrackingForSnapshot). An initial Preparing commit has
+	// Prepared == nil, so it has not initialized boot tracking yet; once boot
+	// metadata has been persisted (legacy record or Direct.Prepared != nil), a
+	// false top-level bit is latched and later commits must never re-enable it
+	// from unchanged boot-time EngineMetadata.
+	if dirtyTrackingInitialized(existing) {
+		if !existing.DirtyPagesTracked {
+			dst.DirtyPagesTracked = false
+			if dst.Direct != nil && dst.Direct.Prepared != nil &&
+				dst.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolTrue {
+				dst.Direct.Prepared = clonePreparedWithDirtyTracking(dst.Direct.Prepared, engineMetaBoolFalse)
+			}
+		} else if !explicitDirtyTrackingDisabled(dst) {
+			dst.DirtyPagesTracked = true
 		}
-	} else if !explicitDirtyTrackingDisabled(dst) {
-		dst.DirtyPagesTracked = true
 	}
 	if dst.StageDurations == nil {
 		dst.StageDurations = existing.StageDurations
 	}
+}
+
+func dirtyTrackingInitialized(existing *SandboxState) bool {
+	return existing.Direct == nil || existing.Direct.Prepared != nil
 }
 
 func explicitDirtyTrackingDisabled(state *SandboxState) bool {

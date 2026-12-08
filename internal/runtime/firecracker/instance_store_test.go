@@ -1167,6 +1167,49 @@ func TestFileInstanceStoreDirtyPagesTrackingLatch(t *testing.T) {
 	reloaded, err := store.Current(ctx, uid)
 	require.NoError(t, err)
 	require.Equal(t, engineMetaBoolFalse, reloaded.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+
+	// Fresh create: Preparing commit has Prepared==nil, so the subsequent
+	// Starting commit with Prepared boot metadata initializes DirtyPagesTracked=true,
+	// and consumption still latches irreversibly afterward.
+	freshUID := "sb-dirty-fresh"
+	freshDir := filepath.Join(root, sandboxStateDir, freshUID)
+	fresh := testFullRecord(root, freshUID)
+	fresh.Phase = directvm.InstancePhasePreparing
+	fresh.Prepared = nil
+	fresh.SeparateDisk = nil
+	fresh.PID = 0
+	require.NoError(t, store.Commit(ctx, fresh))
+
+	onDisk, err = loadState(freshDir)
+	require.NoError(t, err)
+	require.False(t, onDisk.DirtyPagesTracked)
+
+	fresh.Phase = directvm.InstancePhaseStarting
+	fresh.Prepared = &directvm.PreparedBoot{
+		Source: fresh.Source,
+		Boot: directvm.BootParameters{
+			Kind:           directvm.BootKindFull,
+			EngineMetadata: map[string]string{engineMetaDirtyPagesTracked: engineMetaBoolTrue},
+		},
+	}
+	require.NoError(t, store.Commit(ctx, fresh))
+
+	onDisk, err = loadState(freshDir)
+	require.NoError(t, err)
+	require.True(t, onDisk.DirtyPagesTracked)
+	require.Equal(t, engineMetaBoolTrue, onDisk.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
+
+	// Once consumed after Starting/Running, a subsequent Commit stays false.
+	_, err = consumeDirtyTrackingForSnapshot(freshDir, onDisk, true)
+	require.NoError(t, err)
+	fresh.Phase = directvm.InstancePhaseRunning
+	fresh.PID = 7071
+	require.NoError(t, store.Commit(ctx, fresh))
+
+	onDisk, err = loadState(freshDir)
+	require.NoError(t, err)
+	require.False(t, onDisk.DirtyPagesTracked)
+	require.Equal(t, engineMetaBoolFalse, onDisk.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
 }
 
 func TestFileInstanceStoreLegacyStartingCarriedState(t *testing.T) {
