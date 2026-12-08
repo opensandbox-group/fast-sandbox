@@ -422,8 +422,12 @@ func TestVMMEngineStart(t *testing.T) {
 		require.Error(t, err)
 		require.Len(t, launcher.procs, 1)
 		assert.True(t, launcher.procs[0].killed.Load(), "failed start must kill launched process")
-		_, tracked := engine.getTracked("sb-start-fail")
-		assert.False(t, tracked)
+		tracked, ok := engine.getTracked("sb-start-fail")
+		require.True(t, ok, "exited tracked entry stays until Cleanup so DirectVM rollback Stop can confirm exit")
+		assert.True(t, tracked.hasExited())
+		require.NoError(t, engine.Cleanup(context.Background(), spec.VM))
+		_, ok = engine.getTracked("sb-start-fail")
+		assert.False(t, ok)
 	})
 }
 
@@ -651,6 +655,7 @@ func TestVMMEngineInspect(t *testing.T) {
 					require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte("4321\n"), 0o600))
 					require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 1\n"), 0o600))
 				} else {
+					require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.procs"), nil, 0o600))
 					require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 0\n"), 0o600))
 				}
 			}
@@ -1431,8 +1436,223 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 
 			require.Eventually(t, func() bool {
 				tracked, ok := engine.getTracked(uid)
-				return ok && engine.isTrackedExited(uid) && engine.isExitConfirmed(uid, proc.PID(), true, tracked)
+				return ok && engine.isTrackedExited(uid) && engine.isExitConfirmed(uid, proc.PID(), nil, true, tracked)
 			}, time.Second, time.Millisecond)
 		}
+	})
+
+	t.Run("start_and_restore_failure_rollback_and_preparing_recovery_succeed_without_cgroups_or_node_cleanup", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		server := newVMMFakeServer(t)
+		server.failPath["PUT /drives/rootfs"] = http.StatusInternalServerError
+		launcher := &vmmFakeLauncher{}
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:     testVMMConfig(stateRoot),
+			Launcher:   launcher,
+			NewClient:  func(string) *Client { return NewClient(server.socket) },
+			WaitSocket: func(context.Context, string, time.Duration) error { return nil },
+			VerifyBinaryVersion: func(context.Context, string) (string, error) {
+				return managedRootfsCaptureVersion, nil
+			},
+		})
+
+		// 1. Post-launch Start failure: meta.json already exists with PhaseStarting & PID 0.
+		postSpec := testStartSpec(t, stateRoot, "sb-rb-post")
+		require.NoError(t, saveState(postSpec.VM.Dir, &SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{Identity: postSpec.VM.Identity},
+			Phase:  PhaseStarting,
+			PID:    0,
+		}))
+		require.Error(t, engine.Start(context.Background(), postSpec))
+		require.NoError(t, engine.Stop(context.Background(), postSpec.VM), "Stop during rollback must confirm exited tracked process")
+		require.NoError(t, engine.Cleanup(context.Background(), postSpec.VM))
+		_, stillTracked := engine.getTracked(postSpec.VM.Identity.SandboxUID)
+		assert.False(t, stillTracked)
+
+		// 2. Pre-launch Start failure (bad kernel digest): no child launched, sentinel allows Stop.
+		preSpec := testStartSpec(t, stateRoot, "sb-rb-pre")
+		preSpec.Boot.KernelSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+		require.NoError(t, saveState(preSpec.VM.Dir, &SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{Identity: preSpec.VM.Identity},
+			Phase:  PhaseStarting,
+			PID:    0,
+		}))
+		require.Error(t, engine.Start(context.Background(), preSpec))
+		require.NoError(t, engine.Stop(context.Background(), preSpec.VM), "Stop during pre-launch rollback must confirm unlaunched sentinel")
+		require.NoError(t, engine.Cleanup(context.Background(), preSpec.VM))
+		_, stillTracked = engine.getTracked(preSpec.VM.Identity.SandboxUID)
+		assert.False(t, stillTracked)
+
+		// 3. Crash in InstancePhasePreparing (fresh engine, no tracked entry, no socket): Stop succeeds.
+		prepID := testIdentity("sb-prep-crash")
+		prepDir := filepath.Join(stateRoot, sandboxStateDir, prepID.SandboxUID)
+		require.NoError(t, os.MkdirAll(prepDir, 0o750))
+		require.NoError(t, saveState(prepDir, &SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{Identity: prepID},
+			Phase:  PhaseStarting,
+			PID:    0,
+			Direct: &directInstanceEnvelope{Phase: directvm.InstancePhasePreparing},
+		}))
+		freshEngine := NewVMMEngine(VMMEngineConfig{Config: testVMMConfig(stateRoot)})
+		require.NoError(t, freshEngine.Stop(context.Background(), directvm.VMRef{Identity: prepID, Dir: prepDir}))
+	})
+
+	t.Run("runtime_cgroups_enabled_still_kills_and_verifies_legacy_non_cgroup_pid_and_residual_cgroup_pids", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		legacyID := testIdentity("sb-legacy-nocg")
+		legacyDir := filepath.Join(stateRoot, sandboxStateDir, legacyID.SandboxUID)
+		require.NoError(t, os.MkdirAll(legacyDir, 0o750))
+		require.NoError(t, saveState(legacyDir, &SandboxState{
+			Config:     fastletapi.RuntimeSandboxConfig{Identity: legacyID},
+			Phase:      PhaseRunning,
+			PID:        8811,
+			APIAddress: filepath.Join(legacyDir, "api.sock"),
+		}))
+
+		// RuntimeCgroups points to an empty cgroup root where sb-legacy-nocg has no leaf dir.
+		cgroups, _ := interruptedStartCgroup(t, testIdentity("sb-other-cg"))
+		var killed []int
+		pidGone := atomic.Bool{}
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:         testVMMConfig(stateRoot),
+			RuntimeCgroups: cgroups,
+			KillProcess: func(pid int) error {
+				killed = append(killed, pid)
+				if pid == 8811 {
+					pidGone.Store(true)
+				}
+				return nil
+			},
+			ProbeProcess: func(pid int) error {
+				if pid == 8811 && pidGone.Load() {
+					return syscall.ESRCH
+				}
+				return nil
+			},
+		})
+
+		// While PID 8811 is alive and leaf cgroup never existed, Inspect must fail closed (Unknown).
+		obs, err := engine.Inspect(context.Background(), directvm.VMRef{
+			Identity:        legacyID,
+			Dir:             legacyDir,
+			ControlEndpoint: filepath.Join(legacyDir, "api.sock"),
+		}, directvm.BootParameters{})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessUnknown, obs.State)
+
+		// Stop must kill PID 8811 (even though SandboxProcesses reports exists=false) and verify ESRCH.
+		require.NoError(t, engine.Stop(context.Background(), directvm.VMRef{Identity: legacyID, Dir: legacyDir}))
+		assert.Equal(t, []int{8811}, killed)
+
+		// After PID 8811 exits, Inspect reports Exited.
+		obs, err = engine.Inspect(context.Background(), directvm.VMRef{
+			Identity:        legacyID,
+			Dir:             legacyDir,
+			ControlEndpoint: filepath.Join(legacyDir, "api.sock"),
+		}, directvm.BootParameters{})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessExited, obs.State)
+
+		// When a tracked process is killed under RuntimeCgroups, Stop must also kill
+		// any additional residual PID still present in the leaf cgroup.
+		cgID := testIdentity("sb-cg-residual")
+		cgDir := filepath.Join(stateRoot, sandboxStateDir, cgID.SandboxUID)
+		require.NoError(t, os.MkdirAll(cgDir, 0o750))
+		cgMgr, leaf := interruptedStartCgroup(t, cgID)
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte("9101\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 1\n"), 0o600))
+
+		proc := &vmmFakeProcess{pid: 9100, exitCh: make(chan struct{})}
+		var cgKilled []int
+		cgEngine := NewVMMEngine(VMMEngineConfig{
+			Config:         testVMMConfig(stateRoot),
+			RuntimeCgroups: cgMgr,
+			KillProcess: func(pid int) error {
+				cgKilled = append(cgKilled, pid)
+				if pid == 9101 {
+					_ = os.WriteFile(filepath.Join(leaf, "cgroup.procs"), nil, 0o600)
+					_ = os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 0\n"), 0o600)
+				}
+				return nil
+			},
+		})
+		cgEngine.trackVM(cgID.SandboxUID, &trackedVM{proc: proc, pid: proc.PID(), dir: cgDir, cgroupPath: leaf})
+
+		require.NoError(t, cgEngine.Stop(context.Background(), directvm.VMRef{Identity: cgID, Dir: cgDir}))
+		assert.True(t, proc.killed.Load())
+		assert.Equal(t, []int{9101}, cgKilled)
+	})
+
+	t.Run("recover_capture_dead_source_retains_tracked_entry_for_inspect_and_cleanup", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		uid := "sb-cap-dead-retain"
+		id := testIdentity(uid)
+		dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		disk := filepath.Join(dir, instanceRootfsName)
+		require.NoError(t, os.WriteFile(disk, []byte("rootfs"), 0o640))
+
+		managedBin := "/opt/vmm/1.16.1/firecracker-1.16.1"
+		managedJailer := "/opt/vmm/1.16.1/jailer-1.16.1"
+		managedRoot := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), filepath.Base(managedBin), truncatedSandboxID(uid))
+		require.NoError(t, os.MkdirAll(managedRoot, 0o750))
+
+		require.NoError(t, saveState(dir, &SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{Identity: id},
+			Phase:  PhaseRunning,
+			PID:    0,
+		}))
+
+		staging := filepath.Join(stateRoot, snapshotStagingDir, "snap-dead-retain")
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		j, err := newCaptureJournal(filepath.Join(dir, "rootfs-capture"), captureRecord{
+			Backend:     captureBackendNative,
+			FileDevice:  1,
+			FileInode:   1001,
+			Owner:       &id,
+			Incarnation: "boot-1/7701/1",
+			Device:      disk,
+			Staging:     staging,
+			Request: guestcontrol.Request{
+				Protocol:    guestcontrol.Protocol,
+				Epoch:       "epoch-dead",
+				Generation:  1,
+				OperationID: "snap-dead-retain",
+				LeaseMillis: 10000,
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, j.Record(captureFreezing))
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			ProbeProcess: func(int) error { return nil },
+		})
+		closed := make(chan struct{})
+		close(closed)
+		engine.trackVM(uid, &trackedVM{
+			proc:       &vmmFakeProcess{pid: 7701, exitCh: closed},
+			pid:        7701,
+			exited:     true,
+			done:       closed,
+			binaryPath: managedBin,
+			jailerPath: managedJailer,
+			jailRoot:   managedRoot,
+			dir:        dir,
+		})
+
+		ref := directvm.VMRef{Identity: id, Dir: dir}
+		require.NoError(t, engine.RecoverCapture(context.Background(), ref))
+		assert.NoDirExists(t, staging)
+
+		// Subsequent Inspect must still see the exited tracked entry (not degrade to Unknown).
+		obs, err := engine.Inspect(context.Background(), ref, directvm.BootParameters{})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessExited, obs.State)
+
+		// Subsequent Cleanup must still see tracked binaryPath/jailerPath and remove the jail root.
+		require.NoError(t, engine.Cleanup(context.Background(), ref))
+		assert.NoDirExists(t, filepath.Dir(managedRoot))
 	})
 }

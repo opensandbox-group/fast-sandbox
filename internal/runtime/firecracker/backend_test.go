@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -767,4 +768,23 @@ func TestFirecrackerBackendRootfsOnlyProvenanceAndPostResumeDigest(t *testing.T)
 	require.NoError(t, err)
 	assert.Equal(t, fastletapi.SnapshotModeRootfsOnly, rootfsRes.Mode)
 	assert.NotEmpty(t, rootfsRes.ArtifactDigest)
+
+	// Start failure rollback through DirectVM Coordinator without RuntimeCgroups
+	// or NodeCleanup must release all resources cleanly without ErrExitUnconfirmed.
+	server.mu.Lock()
+	server.failPath["PUT /drives/rootfs"] = http.StatusInternalServerError
+	server.mu.Unlock()
+	failID := testIdentity("sb-start-rb")
+	failID.FastletPodUID = "pod-prov"
+	_, err = assembled.Backend.Runtime.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: failID,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "rootfs-cpu-a:v1"},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi", PIDs: 256},
+		},
+	})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, directvm.ErrExitUnconfirmed)
+	assert.NoFileExists(t, metaPath(filepath.Join(stateRoot, sandboxStateDir, failID.SandboxUID)))
+	assert.NoFileExists(t, filepath.Join(stateRoot, sandboxStateDir, failID.SandboxUID, instanceRootfsName))
 }

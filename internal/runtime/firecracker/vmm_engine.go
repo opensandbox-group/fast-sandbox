@@ -98,6 +98,7 @@ type trackedVM struct {
 	jailerPath string
 	jailRoot   string
 	dir        string
+	cgroupPath string
 }
 
 func (t *trackedVM) hasExited() bool {
@@ -193,6 +194,35 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	if err := validateSandboxID(sandboxID); err != nil {
 		return err
 	}
+
+	started := false
+	var (
+		launchedProc    Process
+		dir             string
+		jailRoot        string
+		binaryPath      string
+		jailerPath      string
+		expectedVersion string
+	)
+	defer func() {
+		if started {
+			return
+		}
+		pid := 0
+		if launchedProc != nil {
+			pid = launchedProc.PID()
+			e.killAndWaitProcess(sandboxID, launchedProc)
+		} else {
+			e.markUnlaunchedExited(sandboxID, dir)
+		}
+		if jailRoot != "" {
+			_ = removeJailRootDir(e.cfg.Config.StateRoot, binaryPath, jailerPath, sandboxID)
+		}
+		klog.FromContext(ctx).Error(resultErr, "firecracker VMM start failed; rolled back process",
+			"sandboxUID", sandboxID, "runtimeInstanceID", spec.VM.Identity.RuntimeInstanceID,
+			"pid", pid, "vmmVersion", expectedVersion)
+	}()
+
 	if strings.TrimSpace(spec.Disk.Path) == "" {
 		return fmt.Errorf("%w: root disk path is required", ErrInvalidConfig)
 	}
@@ -210,12 +240,13 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 		return err
 	}
 
-	binaryPath, jailerPath, expectedVersion, err := e.resolveAndVerifyVMM(ctx, spec.Boot)
+	var err error
+	binaryPath, jailerPath, expectedVersion, err = e.resolveAndVerifyVMM(ctx, spec.Boot)
 	if err != nil {
 		return err
 	}
 
-	dir, err := e.ensureVMDir(spec.VM)
+	dir, err = e.ensureVMDir(spec.VM)
 	if err != nil {
 		return err
 	}
@@ -234,7 +265,6 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 
 	driveName := rootfsDriveNameForSpec(spec.Boot, spec.Disk)
 	var (
-		jailRoot    string
 		apiAddress  string
 		logDir      string
 		kernelAPI   string
@@ -259,26 +289,8 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 		kernelAPI = pinnedKernel
 	}
 
-	started := false
-	var launchedProc Process
-	defer func() {
-		if started {
-			return
-		}
-		pid := 0
-		if launchedProc != nil {
-			pid = launchedProc.PID()
-			e.killAndWaitProcess(sandboxID, launchedProc)
-		}
-		if jailRoot != "" {
-			_ = removeJailRootDir(e.cfg.Config.StateRoot, binaryPath, jailerPath, sandboxID)
-		}
-		klog.FromContext(ctx).Error(resultErr, "firecracker VMM start failed; rolled back process",
-			"sandboxUID", sandboxID, "runtimeInstanceID", spec.VM.Identity.RuntimeInstanceID,
-			"pid", pid, "vmmVersion", expectedVersion)
-	}()
-
-	launchedProc, client, err := e.launchAndDialVMM(ctx, spec, launchVMMParams{
+	var client *Client
+	launchedProc, client, err = e.launchAndDialVMM(ctx, spec, launchVMMParams{
 		binaryPath:      binaryPath,
 		jailerPath:      jailerPath,
 		expectedVersion: expectedVersion,
@@ -319,6 +331,35 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	if err := validateSandboxID(sandboxID); err != nil {
 		return err
 	}
+
+	started := false
+	var (
+		launchedProc    Process
+		dir             string
+		jailRoot        string
+		binaryPath      string
+		jailerPath      string
+		expectedVersion string
+	)
+	defer func() {
+		if started {
+			return
+		}
+		pid := 0
+		if launchedProc != nil {
+			pid = launchedProc.PID()
+			e.killAndWaitProcess(sandboxID, launchedProc)
+		} else {
+			e.markUnlaunchedExited(sandboxID, dir)
+		}
+		if jailRoot != "" {
+			_ = removeJailRootDir(e.cfg.Config.StateRoot, binaryPath, jailerPath, sandboxID)
+		}
+		klog.FromContext(ctx).Error(resultErr, "firecracker VMM restore failed; rolled back process",
+			"sandboxUID", sandboxID, "runtimeInstanceID", spec.VM.Identity.RuntimeInstanceID,
+			"pid", pid, "vmmVersion", expectedVersion)
+	}()
+
 	if strings.TrimSpace(spec.Disk.Path) == "" {
 		return fmt.Errorf("%w: root disk path is required for restore", ErrInvalidConfig)
 	}
@@ -332,12 +373,13 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 		return err
 	}
 
-	binaryPath, jailerPath, expectedVersion, err := e.resolveAndVerifyVMM(ctx, spec.Boot)
+	var err error
+	binaryPath, jailerPath, expectedVersion, err = e.resolveAndVerifyVMM(ctx, spec.Boot)
 	if err != nil {
 		return err
 	}
 
-	dir, err := e.ensureVMDir(spec.VM)
+	dir, err = e.ensureVMDir(spec.VM)
 	if err != nil {
 		return err
 	}
@@ -345,7 +387,6 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	driveName := rootfsDriveNameForSpec(spec.Boot, spec.Disk)
 
 	var (
-		jailRoot   string
 		apiAddress string
 		logDir     string
 	)
@@ -364,26 +405,8 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 		logDir = dir
 	}
 
-	started := false
-	var launchedProc Process
-	defer func() {
-		if started {
-			return
-		}
-		pid := 0
-		if launchedProc != nil {
-			pid = launchedProc.PID()
-			e.killAndWaitProcess(sandboxID, launchedProc)
-		}
-		if jailRoot != "" {
-			_ = removeJailRootDir(e.cfg.Config.StateRoot, binaryPath, jailerPath, sandboxID)
-		}
-		klog.FromContext(ctx).Error(resultErr, "firecracker VMM restore failed; rolled back process",
-			"sandboxUID", sandboxID, "runtimeInstanceID", spec.VM.Identity.RuntimeInstanceID,
-			"pid", pid, "vmmVersion", expectedVersion)
-	}()
-
-	launchedProc, client, err := e.launchAndDialVMM(ctx, spec, launchVMMParams{
+	var client *Client
+	launchedProc, client, err = e.launchAndDialVMM(ctx, spec, launchVMMParams{
 		binaryPath:      binaryPath,
 		jailerPath:      jailerPath,
 		expectedVersion: expectedVersion,
@@ -522,7 +545,7 @@ func (e *VMMEngine) Inspect(ctx context.Context, vm directvm.VMRef, expected dir
 		apiErr = err
 	}
 
-	if e.isExitConfirmed(sandboxID, pid, hasTracked, tracked) {
+	if e.isExitConfirmed(sandboxID, pid, persisted, hasTracked, tracked) {
 		return directvm.VMObservation{
 			State:           directvm.VMProcessExited,
 			CaptureInFlight: captureInFlight,
@@ -568,7 +591,8 @@ func (e *VMMEngine) Stop(ctx context.Context, vm directvm.VMRef) error {
 	}
 
 	pid := e.resolvedPID(persisted, tracked, hasTracked)
-	if err := e.terminateVMProcesses(ctx, vm, pid, hasTracked, tracked); err != nil {
+	cgroupExisted, err := e.terminateVMProcesses(ctx, vm, pid, hasTracked, tracked)
+	if err != nil {
 		return err
 	}
 	nodeCleanupVerified := false
@@ -580,39 +604,41 @@ func (e *VMMEngine) Stop(ctx context.Context, vm directvm.VMRef) error {
 		}
 		nodeCleanupVerified = true
 	}
-	return e.confirmVMStopped(ctx, vm, dir, persisted, tracked, hasTracked, pid, nodeCleanupVerified)
+	return e.confirmVMStopped(ctx, vm, dir, persisted, tracked, hasTracked, pid, cgroupExisted, nodeCleanupVerified)
 }
 
-func (e *VMMEngine) terminateVMProcesses(ctx context.Context, vm directvm.VMRef, pid int, hasTracked bool, tracked *trackedVM) error {
+func (e *VMMEngine) terminateVMProcesses(ctx context.Context, vm directvm.VMRef, pid int, hasTracked bool, tracked *trackedVM) (bool, error) {
 	sandboxID := vm.Identity.SandboxUID
 	if hasTracked && tracked.proc != nil && !tracked.hasExited() {
 		if err := e.terminateTrackedHandle(ctx, sandboxID, tracked); err != nil {
 			klog.FromContext(ctx).Error(err, "firecracker VMM stop could not confirm tracked process exit",
 				"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID, "pid", pid)
-			return err
+			return false, err
 		}
-		return nil
 	}
 	if e.cfg.RuntimeCgroups != nil {
 		pids, exists, err := e.cfg.RuntimeCgroups.SandboxProcesses(sandboxID)
 		if err != nil {
-			return fmt.Errorf("inspect sandbox %s cgroup processes: %w", sandboxID, err)
+			return false, fmt.Errorf("inspect sandbox %s cgroup processes: %w", sandboxID, err)
 		}
 		if exists {
 			for _, p := range pids {
 				if err := e.killPIDIgnoringGone(p); err != nil {
-					return fmt.Errorf("kill firecracker PID %d in sandbox %s cgroup: %w", p, sandboxID, err)
+					return true, fmt.Errorf("kill firecracker PID %d in sandbox %s cgroup: %w", p, sandboxID, err)
 				}
 			}
+			return true, nil
 		}
-		return nil
 	}
-	if pid > 0 {
+	// When no leaf cgroup exists (e.g., local mode or a legacy non-cgroup VM
+	// taken over across upgrade), fall back to killing the recorded PID unless
+	// the tracked child handle has already been reaped.
+	if pid > 0 && !(hasTracked && e.isTrackedExited(sandboxID)) {
 		if err := e.killPIDIgnoringGone(pid); err != nil {
-			return fmt.Errorf("kill firecracker PID %d for sandbox %s: %w", pid, sandboxID, err)
+			return false, fmt.Errorf("kill firecracker PID %d for sandbox %s: %w", pid, sandboxID, err)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func (e *VMMEngine) confirmVMStopped(
@@ -623,6 +649,7 @@ func (e *VMMEngine) confirmVMStopped(
 	tracked *trackedVM,
 	hasTracked bool,
 	pid int,
+	cgroupExisted bool,
 	nodeCleanupVerified bool,
 ) error {
 	sandboxID := vm.Identity.SandboxUID
@@ -632,7 +659,14 @@ func (e *VMMEngine) confirmVMStopped(
 				"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID, "pid", pid)
 			return err
 		}
-		return nil
+		if isCgroupManaged(persisted, tracked, cgroupExisted) {
+			if hasTracked && !e.isTrackedExited(sandboxID) && pid > 0 {
+				if err := e.waitPIDAbsent(ctx, pid); err != nil {
+					return fmt.Errorf("confirm firecracker PID %d exited for sandbox %s: %w", pid, sandboxID, err)
+				}
+			}
+			return nil
+		}
 	}
 	if hasTracked && e.isTrackedExited(sandboxID) {
 		return nil
@@ -648,18 +682,34 @@ func (e *VMMEngine) confirmVMStopped(
 	if nodeCleanupVerified {
 		return nil
 	}
+	return e.confirmUnattributedVMStopped(ctx, vm, dir, persisted, tracked)
+}
+
+// confirmUnattributedVMStopped handles Stop when no cgroup, NodeCleanup,
+// exited tracked handle, or PID can confirm absence. An unreachable API socket
+// never proves exit; only nonexistent state or a Preparing crash with no socket
+// is treated as confirmed absent.
+func (e *VMMEngine) confirmUnattributedVMStopped(
+	ctx context.Context,
+	vm directvm.VMRef,
+	dir string,
+	persisted *SandboxState,
+	tracked *trackedVM,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Without cgroup, node residual scan, tracked process handle, or PID, an
-	// unreachable API socket never proves process exit. Only treat Stop as an
-	// idempotent no-op when no state directory or control socket exists at all.
+	sandboxID := vm.Identity.SandboxUID
 	endpoint := e.resolveControlEndpoint(vm, dir, persisted, tracked)
 	endpointExists := false
 	if endpoint != "" {
 		if _, err := e.cfg.Stat(endpoint); err == nil {
 			endpointExists = true
 		}
+	}
+	if persisted != nil && persisted.Direct != nil &&
+		persisted.Direct.Phase == directvm.InstancePhasePreparing && !endpointExists {
+		return nil
 	}
 	dirExists := false
 	if dir != "" {
@@ -826,7 +876,7 @@ func (e *VMMEngine) RecoverCapture(ctx context.Context, vm directvm.VMRef) error
 	vmState, err := client.VMState(ctx)
 	if err != nil {
 		pid := e.resolvedPID(persisted, tracked, hasTracked)
-		if e.isExitConfirmed(sandboxID, pid, hasTracked, tracked) {
+		if e.isExitConfirmed(sandboxID, pid, persisted, hasTracked, tracked) {
 			return nil
 		}
 		return fmt.Errorf("inspect paused VMM during capture recovery: %w", err)
@@ -1494,7 +1544,6 @@ func (e *VMMEngine) recoverRootfsCaptureJournal(ctx context.Context, vm directvm
 		if err := journal.Record(captureAborted); err != nil {
 			return fmt.Errorf("capture fence: abort dead capture journal: %w", err)
 		}
-		e.popTracked(sandboxID)
 		if err := e.cleanupCaptureStagingDir(ctx, journal.record); err != nil {
 			return fmt.Errorf("capture fence: %w", err)
 		}
@@ -1638,6 +1687,7 @@ func (e *VMMEngine) launchAndDialVMM(ctx context.Context, spec directvm.VMStartS
 		jailerPath: params.jailerPath,
 		jailRoot:   params.jailRoot,
 		dir:        params.dir,
+		cgroupPath: spec.CgroupPath,
 	})
 
 	if err := e.cfg.WaitSocket(ctx, params.apiAddress, firecrackerSocketWaitTimeout); err != nil {
@@ -1949,15 +1999,34 @@ func (e *VMMEngine) verifyRunningBoot(ctx context.Context, client *Client, expec
 	return true, false, ""
 }
 
-func (e *VMMEngine) isExitConfirmed(sandboxID string, pid int, hasTracked bool, tracked *trackedVM) bool {
+func isCgroupManaged(persisted *SandboxState, tracked *trackedVM, cgroupExisted bool) bool {
+	if cgroupExisted {
+		return true
+	}
+	if tracked != nil && tracked.cgroupPath != "" {
+		return true
+	}
+	if persisted != nil && persisted.Direct != nil && persisted.Direct.CgroupPath != "" {
+		return true
+	}
+	return false
+}
+
+func (e *VMMEngine) isExitConfirmed(sandboxID string, pid int, persisted *SandboxState, hasTracked bool, tracked *trackedVM) bool {
 	if e.cfg.RuntimeCgroups != nil {
 		if err := e.cfg.RuntimeCgroups.ConfirmAbsent(sandboxID); err != nil {
 			return false
 		}
-		if hasTracked && !tracked.hasExited() {
-			return pid > 0 && e.isPIDAbsent(pid)
+		_, exists, err := e.cfg.RuntimeCgroups.SandboxProcesses(sandboxID)
+		if err != nil {
+			return false
 		}
-		return true
+		if isCgroupManaged(persisted, tracked, exists) {
+			if hasTracked && !tracked.hasExited() {
+				return pid > 0 && e.isPIDAbsent(pid)
+			}
+			return true
+		}
 	}
 	if hasTracked && tracked.hasExited() {
 		return true
@@ -2064,7 +2133,6 @@ func (e *VMMEngine) killAndWaitProcess(sandboxID string, proc Process) {
 	case <-done:
 	case <-time.After(vmmStopExitTimeout):
 	}
-	e.popTracked(sandboxID)
 }
 
 func (e *VMMEngine) waitCgroupAbsent(ctx context.Context, sandboxID string) error {
@@ -2263,6 +2331,14 @@ func (e *VMMEngine) getTracked(sandboxID string) (*trackedVM, bool) {
 	copied := *inst
 	e.mu.RUnlock()
 	return &copied, true
+}
+
+func (e *VMMEngine) markUnlaunchedExited(sandboxID, dir string) {
+	e.mu.Lock()
+	if existing, ok := e.instances[sandboxID]; !ok || existing == nil || existing.hasExited() {
+		e.instances[sandboxID] = &trackedVM{exited: true, dir: dir}
+	}
+	e.mu.Unlock()
 }
 
 func (e *VMMEngine) markTrackedExited(sandboxID string, proc Process) {
