@@ -1655,4 +1655,76 @@ func TestVMMEngineReviewRegressions(t *testing.T) {
 		require.NoError(t, engine.Cleanup(context.Background(), ref))
 		assert.NoDirExists(t, filepath.Dir(managedRoot))
 	})
+
+	t.Run("inspect_recovers_pid_before_marking_restarted_vm_verified", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		uid := "sb-pid-recover"
+		id := testIdentity(uid)
+		dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+
+		server := newVMMFakeServer(t)
+		server.state = vmRunning
+		require.NoError(t, saveState(dir, &SandboxState{
+			Config:     fastletapi.RuntimeSandboxConfig{Identity: id},
+			Phase:      PhaseStarting,
+			PID:        0, // crashed before Running commit persisted PID
+			APIAddress: server.socket,
+		}))
+		ref := directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: server.socket}
+
+		// 1. Neither socket peer PID nor cgroup available -> Running but BootVerified=false.
+		unattributed := NewVMMEngine(VMMEngineConfig{
+			Config:        testVMMConfig(stateRoot),
+			NewClient:     func(string) *Client { return NewClient(server.socket) },
+			SocketPeerPID: func(context.Context, string) (int, error) { return 0, errors.New("unsupported") },
+		})
+		obs, err := unattributed.Inspect(context.Background(), ref, directvm.BootParameters{Kind: directvm.BootKindFull})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessRunning, obs.State)
+		assert.False(t, obs.BootVerified, "unattributed PID=0 VM must not be marked BootVerified")
+		assert.Zero(t, obs.PID)
+
+		// 2. Socket peer PID matches leaf cgroup -> recovered PID returned with BootVerified=true.
+		cgroups, leaf := interruptedStartCgroup(t, id)
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte("6543\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte("populated 1\n"), 0o600))
+		viaPeer := NewVMMEngine(VMMEngineConfig{
+			Config:         testVMMConfig(stateRoot),
+			RuntimeCgroups: cgroups,
+			NewClient:      func(string) *Client { return NewClient(server.socket) },
+			SocketPeerPID:  func(context.Context, string) (int, error) { return 6543, nil },
+		})
+		obs, err = viaPeer.Inspect(context.Background(), ref, directvm.BootParameters{Kind: directvm.BootKindFull})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessRunning, obs.State)
+		assert.True(t, obs.BootVerified)
+		assert.Equal(t, 6543, obs.PID)
+
+		// 3. Socket peer PID outside leaf cgroup -> rejected (BootVerified=false).
+		mismatchedPeer := NewVMMEngine(VMMEngineConfig{
+			Config:         testVMMConfig(stateRoot),
+			RuntimeCgroups: cgroups,
+			NewClient:      func(string) *Client { return NewClient(server.socket) },
+			SocketPeerPID:  func(context.Context, string) (int, error) { return 9999, nil },
+		})
+		obs, err = mismatchedPeer.Inspect(context.Background(), ref, directvm.BootParameters{Kind: directvm.BootKindFull})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessRunning, obs.State)
+		assert.False(t, obs.BootVerified)
+		assert.Zero(t, obs.PID)
+
+		// 4. Socket peer lookup unavailable, unambiguous single-PID leaf cgroup -> recovered.
+		viaCgroup := NewVMMEngine(VMMEngineConfig{
+			Config:         testVMMConfig(stateRoot),
+			RuntimeCgroups: cgroups,
+			NewClient:      func(string) *Client { return NewClient(server.socket) },
+			SocketPeerPID:  func(context.Context, string) (int, error) { return 0, errors.New("unsupported") },
+		})
+		obs, err = viaCgroup.Inspect(context.Background(), ref, directvm.BootParameters{Kind: directvm.BootKindFull})
+		require.NoError(t, err)
+		assert.Equal(t, directvm.VMProcessRunning, obs.State)
+		assert.True(t, obs.BootVerified)
+		assert.Equal(t, 6543, obs.PID)
+	})
 }

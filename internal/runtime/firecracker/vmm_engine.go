@@ -78,6 +78,7 @@ type VMMEngineConfig struct {
 	Stat                   func(string) (os.FileInfo, error)
 	KillProcess            func(pid int) error
 	ProbeProcess           func(pid int) error
+	SocketPeerPID          func(ctx context.Context, socketPath string) (int, error)
 	SnapshotFree           func(string) int64
 	SnapshotCapacityWait   time.Duration
 	TriggerImageGC         func()
@@ -163,6 +164,9 @@ func NewVMMEngine(cfg VMMEngineConfig) *VMMEngine {
 	}
 	if cfg.ProbeProcess == nil {
 		cfg.ProbeProcess = pidAlive
+	}
+	if cfg.SocketPeerPID == nil {
+		cfg.SocketPeerPID = captureSocketPID
 	}
 	if cfg.SyncGuestClock == nil {
 		cfg.SyncGuestClock = syncGuestClockForVM
@@ -488,25 +492,7 @@ func (e *VMMEngine) Inspect(ctx context.Context, vm directvm.VMRef, expected dir
 		if err == nil {
 			switch vmState {
 			case vmRunning:
-				verified, unknown, msg := e.verifyRunningBoot(ctx, client, expected)
-				if unknown {
-					klog.FromContext(ctx).Info("firecracker VMM inspect degraded to unknown during boot verification",
-						"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID,
-						"pid", pid, "message", msg)
-					return directvm.VMObservation{
-						State:           directvm.VMProcessUnknown,
-						CaptureInFlight: captureInFlight,
-						PID:             pid,
-						Message:         msg,
-					}, nil
-				}
-				return directvm.VMObservation{
-					State:           directvm.VMProcessRunning,
-					BootVerified:    verified,
-					CaptureInFlight: captureInFlight,
-					PID:             pid,
-					Message:         msg,
-				}, nil
+				return e.inspectRunningVM(ctx, vm, expected, client, endpoint, pid, captureInFlight), nil
 			case vmPaused:
 				return directvm.VMObservation{
 					State:           directvm.VMProcessPaused,
@@ -567,6 +553,53 @@ func (e *VMMEngine) Inspect(ctx context.Context, vm directvm.VMRef, expected dir
 		PID:             pid,
 		Message:         msg,
 	}, nil
+}
+
+func (e *VMMEngine) inspectRunningVM(
+	ctx context.Context,
+	vm directvm.VMRef,
+	expected directvm.BootParameters,
+	client *Client,
+	endpoint string,
+	pid int,
+	captureInFlight bool,
+) directvm.VMObservation {
+	sandboxID := vm.Identity.SandboxUID
+	if pid <= 0 {
+		recoveredPID, attrMsg := e.recoverRunningPID(ctx, sandboxID, endpoint)
+		if recoveredPID <= 0 {
+			klog.FromContext(ctx).Info("firecracker VMM running without attributed PID; keeping unverified",
+				"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID,
+				"endpoint", endpoint, "message", attrMsg)
+			return directvm.VMObservation{
+				State:           directvm.VMProcessRunning,
+				BootVerified:    false,
+				CaptureInFlight: captureInFlight,
+				PID:             0,
+				Message:         attrMsg,
+			}
+		}
+		pid = recoveredPID
+	}
+	verified, unknown, msg := e.verifyRunningBoot(ctx, client, expected)
+	if unknown {
+		klog.FromContext(ctx).Info("firecracker VMM inspect degraded to unknown during boot verification",
+			"sandboxUID", sandboxID, "runtimeInstanceID", vm.Identity.RuntimeInstanceID,
+			"pid", pid, "message", msg)
+		return directvm.VMObservation{
+			State:           directvm.VMProcessUnknown,
+			CaptureInFlight: captureInFlight,
+			PID:             pid,
+			Message:         msg,
+		}
+	}
+	return directvm.VMObservation{
+		State:           directvm.VMProcessRunning,
+		BootVerified:    verified,
+		CaptureInFlight: captureInFlight,
+		PID:             pid,
+		Message:         msg,
+	}
 }
 
 // Stop terminates the microVM process and proves exit before returning nil.
@@ -2287,6 +2320,32 @@ func (e *VMMEngine) resolveControlEndpoint(vm directvm.VMRef, dir string, persis
 		return candidates[0]
 	}
 	return ""
+}
+
+func (e *VMMEngine) recoverRunningPID(ctx context.Context, sandboxID, endpoint string) (int, string) {
+	var (
+		cgPIDs   []int
+		cgExists bool
+	)
+	if e.cfg.RuntimeCgroups != nil {
+		var err error
+		cgPIDs, cgExists, err = e.cfg.RuntimeCgroups.SandboxProcesses(sandboxID)
+		if err != nil {
+			return 0, fmt.Sprintf("inspect sandbox cgroup for PID recovery: %v", err)
+		}
+	}
+	if endpoint != "" && e.cfg.SocketPeerPID != nil {
+		if peerPID, err := e.cfg.SocketPeerPID(ctx, endpoint); err == nil && peerPID > 0 {
+			if cgExists && !slices.Contains(cgPIDs, peerPID) {
+				return 0, fmt.Sprintf("API socket peer PID %d is not in sandbox leaf cgroup", peerPID)
+			}
+			return peerPID, ""
+		}
+	}
+	if cgExists && len(cgPIDs) == 1 && cgPIDs[0] > 0 {
+		return cgPIDs[0], ""
+	}
+	return 0, "firecracker VMM is running but process PID could not be attributed"
 }
 
 func (e *VMMEngine) resolvedPID(persisted *SandboxState, tracked *trackedVM, hasTracked bool) int {
