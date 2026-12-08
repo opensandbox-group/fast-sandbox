@@ -598,14 +598,24 @@ func emitOnPublishing(onPublishing func(runtimecontract.SnapshotPublishingInfo),
 }
 
 type ociPackResult struct {
-	raw            []byte
-	producedMode   fastletapi.SnapshotMode
-	resourceLimits *fastletapi.SandboxResourceVector
-	artifactsDir   string
-	spillDirect    bool
-	duration       time.Duration
-	timings        ociPackTiming
-	hasTimings     bool
+	raw                 []byte
+	producedMode        fastletapi.SnapshotMode
+	resourceLimits      *fastletapi.SandboxResourceVector
+	artifactsDir        string
+	spillDirect         bool
+	snapfilesUpperSpill bool
+	duration            time.Duration
+	timings             ociPackTiming
+	hasTimings          bool
+}
+
+func cleanupPackSpill(plan *dumpPlan) {
+	if _, err := os.Stat(filepath.Join(plan.staging, ".pack-resources-active")); err == nil || !os.IsNotExist(err) {
+		// Retain snapfiles.upper.{data,index} in spillDir until cleanup-pack detaches ublkd.
+		plan.cleanupSpillDumps()
+		return
+	}
+	plan.cleanupSpill()
 }
 
 func (d *Driver) packOCISnapshot(ctx context.Context, plan *dumpPlan, destPlainHTTP bool) (ociPackResult, error) {
@@ -622,20 +632,28 @@ func (d *Driver) packOCISnapshot(ctx context.Context, plan *dumpPlan, destPlainH
 	// Report the artifact class from the manifest that was actually packed
 	// and published: the produced mode, not the caller's request.
 	producedMode := fastletapi.SnapshotModeFull
+	snapfilesUpperSpill := false
 	if document.IsRootfsOnly() {
 		producedMode = fastletapi.SnapshotModeRootfsOnly
 		args = append(args, "--rootfs-only")
 	} else if plan.spillDirect() {
 		args = append(args, "--vmstate-file", plan.vmstateFilePath(), "--memory-file", plan.memoryFilePath())
+		if upperDir := d.snapfilesUpperSpillDir(plan, document); upperDir != "" {
+			args = append(args, "--snapfiles-upper-dir", upperDir)
+			snapfilesUpperSpill = true
+		}
 	}
 	resourceLimits := snapshotResourceLimits(document)
 	spillDirect := plan.spillDirect()
 	packStarted := time.Now()
 	packCtx, finishPack := startStage(ctx, "snapshot.oci_pack")
 	packSpan := oteltrace.SpanFromContext(packCtx)
-	packSpan.SetAttributes(attribute.Bool("fast_sandbox.spill_direct", spillDirect))
+	packSpan.SetAttributes(
+		attribute.Bool("fast_sandbox.spill_direct", spillDirect),
+		attribute.Bool("fast_sandbox.snapfiles_upper_spill", snapfilesUpperSpill),
+	)
 	output, packErr := exec.CommandContext(packCtx, "fsb-vm", args...).CombinedOutput()
-	plan.cleanupSpill()
+	cleanupPackSpill(plan)
 	packDuration := time.Since(packStarted)
 	packTimings, hasPackTimings := parseOCIPackTiming(output)
 	if hasPackTimings {
@@ -650,14 +668,15 @@ func (d *Driver) packOCISnapshot(ctx context.Context, plan *dumpPlan, destPlainH
 		return ociPackResult{}, fmt.Errorf("package OCI snapshot: %w: %s", packErr, output)
 	}
 	return ociPackResult{
-		raw:            raw,
-		producedMode:   producedMode,
-		resourceLimits: resourceLimits,
-		artifactsDir:   filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID),
-		spillDirect:    spillDirect,
-		duration:       packDuration,
-		timings:        packTimings,
-		hasTimings:     hasPackTimings,
+		raw:                 raw,
+		producedMode:        producedMode,
+		resourceLimits:      resourceLimits,
+		artifactsDir:        filepath.Join(plan.staging, "artifacts", "snapshot_"+plan.snapshotID),
+		spillDirect:         spillDirect,
+		snapfilesUpperSpill: snapfilesUpperSpill,
+		duration:            packDuration,
+		timings:             packTimings,
+		hasTimings:          hasPackTimings,
 	}, nil
 }
 
@@ -686,7 +705,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	var releasePinBudget func()
 	preserveStaging := false
 	defer func() {
-		plan.cleanupSpill()
+		cleanupPackSpill(&plan)
 		if preserveStaging {
 			return
 		}
@@ -775,7 +794,7 @@ func (d *Driver) publishPreparedOCISnapshot(ctx context.Context, plan dumpPlan, 
 	logFields := []any{
 		"snapshotId", plan.snapshotID, "backend", "oci", "mode", producedMode,
 		"manifestRef", ref, "sizeBytes", sizeBytes, "localConsumable", localConsumable,
-		"diffMemory", plan.diffMemory, "spillDirect", packed.spillDirect,
+		"diffMemory", plan.diffMemory, "spillDirect", packed.spillDirect, "snapfilesUpperSpill", packed.snapfilesUpperSpill,
 		"memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
 		"pauseWindow", plan.pauseWindow.String(),
 		"pack", packed.duration.String(),

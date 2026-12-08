@@ -35,8 +35,9 @@ const (
 )
 
 type packInputOverrides struct {
-	vmstateFile string
-	memoryFile  string
+	vmstateFile       string
+	memoryFile        string
+	snapfilesUpperDir string
 }
 
 type packTiming struct {
@@ -53,7 +54,7 @@ func (t packTiming) emit(started time.Time) {
 // pack exports an already captured checkpoint. It never boots a new VM.
 func newPackCommand() *cobra.Command {
 	var bundle, output string
-	var vmstateFile, memoryFile string
+	var vmstateFile, memoryFile, snapfilesUpperDir string
 	var maxLayers, squashLayers int
 	var rootfsOnly bool
 	cmd := &cobra.Command{Use: "pack", Short: "Package a captured snapshot as an OverlayBD artifact", RunE: func(cmd *cobra.Command, _ []string) error {
@@ -63,12 +64,13 @@ func newPackCommand() *cobra.Command {
 		if maxLayers <= squashLayers {
 			return fmt.Errorf("--max-rootfs-layers (%d) must exceed --squash-layers (%d)", maxLayers, squashLayers)
 		}
-		if rootfsOnly && (vmstateFile != "" || memoryFile != "") {
-			return errors.New("--vmstate-file and --memory-file are incompatible with --rootfs-only")
+		if rootfsOnly && (vmstateFile != "" || memoryFile != "" || snapfilesUpperDir != "") {
+			return errors.New("--vmstate-file, --memory-file, and --snapfiles-upper-dir are incompatible with --rootfs-only")
 		}
 		return packCapturedBundleWithInputs(cmd.Context(), bundle, output, maxLayers, squashLayers, rootfsOnly, packInputOverrides{
-			vmstateFile: vmstateFile,
-			memoryFile:  memoryFile,
+			vmstateFile:       vmstateFile,
+			memoryFile:        memoryFile,
+			snapfilesUpperDir: snapfilesUpperDir,
 		})
 	}}
 	cmd.Flags().BoolVar(&rootfsOnly, "rootfs-only", false, "package an explicit rootfsOnly template as a single rootfs image without RAM or VM state")
@@ -76,6 +78,7 @@ func newPackCommand() *cobra.Command {
 	cmd.Flags().StringVar(&output, "output", "", "local logical output name:tag")
 	cmd.Flags().StringVar(&vmstateFile, "vmstate-file", "", "optional vmstate snapshot file path overriding <bundle-dir>/vmstate.snap")
 	cmd.Flags().StringVar(&memoryFile, "memory-file", "", "optional memory snapshot file path overriding <bundle-dir>/memory.snap")
+	cmd.Flags().StringVar(&snapfilesUpperDir, "snapfiles-upper-dir", "", "optional directory for transient snapfiles upper files instead of the pack work directory")
 	cmd.Flags().IntVar(&maxLayers, "max-rootfs-layers", defaultMaxRootfsLayers, "squash the inherited rootfs layer chain once it reaches this many layers")
 	cmd.Flags().IntVar(&squashLayers, "squash-layers", defaultSquashLayers, "number of newest rootfs layers merged per squash")
 	_ = cmd.MarkFlagRequired("bundle-dir")
@@ -204,7 +207,7 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 			recordFailure(rootErr)
 		}
 	}()
-	snapLayers, snapBaseLayers, snapErr = captureAndSealSnapfiles(packCtx, work, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, undo, &timing)
+	snapLayers, snapBaseLayers, snapErr = captureAndSealSnapfiles(packCtx, work, inputs.snapfilesUpperDir, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, undo, &timing)
 	if snapErr != nil {
 		recordFailure(snapErr)
 	}
@@ -268,19 +271,41 @@ func resolvePackSnapshotPaths(bundle string, inputs packInputOverrides) (vmstate
 	return vmstatePath, memfilePath
 }
 
-func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
+func captureAndSealSnapfiles(ctx context.Context, work, snapfilesUpperDir string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
+	upperDir := work
+	externalUpperDir := ""
+	if snapfilesUpperDir != "" {
+		absUpper, err := filepath.Abs(snapfilesUpperDir)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := os.MkdirAll(absUpper, 0o750); err != nil {
+			return nil, 0, fmt.Errorf("create snapfiles upper dir: %w", err)
+		}
+		upperDir = absUpper
+		if filepath.Clean(upperDir) != filepath.Clean(work) {
+			externalUpperDir = upperDir
+			// Push before device attach so LIFO rollback detaches ublkd first
+			// and retains backing files if detach fails.
+			undo.push("snapfiles upper "+externalUpperDir, func() error {
+				return removeSnapfilesUpperFiles(externalUpperDir)
+			})
+		}
+	}
 	ublkd := newUblkdClient(global.ublkdSocket)
-	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
+	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error {
+		return writePackResources(activeMarker, work, externalUpperDir, phase)
+	}}
 	// Preserve backing files if this process is killed or resource rollback fails.
-	if err := writePackResources(activeMarker, work, packPhasePrepared); err != nil {
+	if err := writePackResources(activeMarker, work, externalUpperDir, packPhasePrepared); err != nil {
 		return nil, 0, err
 	}
 	captureStarted := time.Now()
 	var err error
 	if snapParent != nil {
-		err = captureIncrementalSnapfiles(ctx, ublkd, options, work, snapParent, vmstatePath, memfilePath, undo)
+		err = captureIncrementalSnapfiles(ctx, ublkd, options, work, upperDir, snapParent, vmstatePath, memfilePath, undo)
 	} else {
-		err = captureSnapfiles(ctx, ublkd, options, work, vmstatePath, memfilePath, undo)
+		err = captureSnapfiles(ctx, ublkd, options, work, upperDir, vmstatePath, memfilePath, undo)
 	}
 	if timing != nil {
 		timing.snapCaptureMs = time.Since(captureStarted).Milliseconds()
@@ -289,12 +314,15 @@ func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLa
 		return nil, 0, err
 	}
 	sealStarted := time.Now()
-	snap, err := sealUpper(ctx, layout, work, "snapfiles", true)
+	snap, err := sealUpper(ctx, layout, work, upperDir, "snapfiles", true)
 	if timing != nil {
 		timing.snapSealMs = time.Since(sealStarted).Milliseconds()
 	}
 	if err != nil {
 		return nil, 0, err
+	}
+	if externalUpperDir != "" {
+		_ = removeSnapfilesUpperFiles(externalUpperDir)
 	}
 	if snapParent == nil {
 		return []ocispec.Descriptor{snap}, 0, nil
@@ -457,8 +485,8 @@ func mergeRemoteSources(layoutRoot, repository string, lowers []ocispec.Descript
 // hybrid writable upper, patches only the SEEK_DATA extents of a Diff
 // memory.snap into the preallocated memfile, updates vmstate/manifest/state
 // files, and detaches the upper for sealing.
-func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir string, parent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath string, undo *rollback) error {
-	snapConfig, err := writeIncrementalSnapfilesConfig(ctx, workDir, parent)
+func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir, upperDir string, parent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath string, undo *rollback) error {
+	snapConfig, err := writeIncrementalSnapfilesConfig(ctx, workDir, upperDir, parent)
 	if err != nil {
 		return err
 	}

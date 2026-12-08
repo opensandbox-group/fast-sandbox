@@ -23,6 +23,7 @@ import (
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
+	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	"fast-sandbox/internal/ocitemplate"
@@ -1463,4 +1464,76 @@ func TestFSBArgsForwardsOverlaybdCommitEnvVars(t *testing.T) {
 	require.Contains(t, joined, "--overlaybd-snapfiles-commit-bs 64")
 	require.Contains(t, joined, "--overlaybd-rootfs-commit-bs 32")
 	require.Contains(t, joined, "--overlaybd-commit-threads 8")
+}
+
+func TestSnapfilesUpperSpillGatingAndCleanup(t *testing.T) {
+	spans := observabilitytest.Install(t)
+	stateRoot := t.TempDir()
+	staging := filepath.Join(stateRoot, snapshotStagingDir, "pod-a", "snap-upper")
+	require.NoError(t, os.MkdirAll(staging, 0o700))
+	stagePackedFullCheckpoint(t, staging, "snap-upper", nil, "")
+
+	spillDir := filepath.Join(t.TempDir(), "snap-upper")
+	require.NoError(t, os.MkdirAll(spillDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(spillDir, jailedDumpVMStateName), []byte("vmstate"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(spillDir, jailedDumpMemoryName), []byte("memory"), 0o600))
+
+	d := &Driver{}
+	d.config.StateRoot = stateRoot
+	plan := dumpPlan{
+		stateRoot:            stateRoot,
+		staging:              staging,
+		snapshotID:           "snap-upper",
+		spillDir:             spillDir,
+		ociSnapshot:          true,
+		spilled:              true,
+		memoryAllocatedBytes: 256 << 20,
+	}
+	doc := artifacts.VMManifest{Machine: artifacts.VMMachine{MemoryMiB: 512}}
+
+	// Same filesystem: disabled.
+	origDistinctFS := distinctFilesystems
+	t.Cleanup(func() { distinctFilesystems = origDistinctFS })
+	distinctFilesystems = func(string, string) bool { return false }
+	d.snapshotFree = func(string) int64 { return 4 << 30 }
+	require.Empty(t, d.snapfilesUpperSpillDir(&plan, doc))
+
+	// Distinct filesystem with tight free space: disabled.
+	distinctFilesystems = func(a, b string) bool { return a != "" && b != "" }
+	d.snapshotFree = func(string) int64 { return 256 << 20 }
+	require.Empty(t, d.snapfilesUpperSpillDir(&plan, doc))
+
+	// Distinct filesystem with sufficient free space: enabled and forwarded to fsb-vm pack.
+	d.snapshotFree = func(string) int64 { return 2 << 30 }
+	require.Equal(t, spillDir, d.snapfilesUpperSpillDir(&plan, doc))
+
+	packArgsFile := filepath.Join(t.TempDir(), "pack-args.txt")
+	installFakePublishCLI(t, fakePublishCLIConfig{stateRoot: stateRoot, packArgsFile: packArgsFile})
+	packed, err := d.packOCISnapshot(t.Context(), &plan, true)
+	require.NoError(t, err)
+	require.True(t, packed.snapfilesUpperSpill)
+	require.NoDirExists(t, spillDir)
+
+	rawArgs, err := os.ReadFile(packArgsFile)
+	require.NoError(t, err)
+	args := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	require.Contains(t, args, "--snapfiles-upper-dir")
+	require.Contains(t, args, spillDir)
+	packSpans := spans.Named("fastlet.firecracker.snapshot.oci_pack")
+	require.Len(t, packSpans, 1)
+	require.Contains(t, packSpans[0].Attributes(), attribute.Bool("fast_sandbox.snapfiles_upper_spill", true))
+
+	// When .pack-resources-active remains, cleanupPackSpill removes only dump files and preserves upper backing files.
+	retainedSpill := filepath.Join(t.TempDir(), "retained-spill")
+	require.NoError(t, os.MkdirAll(retainedSpill, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(retainedSpill, jailedDumpVMStateName), []byte("v"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(retainedSpill, jailedDumpMemoryName), []byte("m"), 0o600))
+	upperData := filepath.Join(retainedSpill, "snapfiles.upper.data")
+	require.NoError(t, os.WriteFile(upperData, []byte("u"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, ".pack-resources-active"), []byte(`{"work":"x","phase":"attached"}`), 0o600))
+	retainedPlan := dumpPlan{staging: staging, spillDir: retainedSpill}
+	cleanupPackSpill(&retainedPlan)
+	require.NoFileExists(t, filepath.Join(retainedSpill, jailedDumpVMStateName))
+	require.NoFileExists(t, filepath.Join(retainedSpill, jailedDumpMemoryName))
+	require.FileExists(t, upperData)
 }

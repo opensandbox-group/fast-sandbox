@@ -650,14 +650,14 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 
 	// Step 6: build the snapfiles device from a blank ublk disk.
 	progress.start("packaging snapshot files")
-	if err := captureSnapfiles(ctx, ublkd, options, workDir, vmstatePath, memfilePath, undo); err != nil {
+	if err := captureSnapfiles(ctx, ublkd, options, workDir, workDir, vmstatePath, memfilePath, undo); err != nil {
 		return err
 	}
 
 	// Step 7: seal both uppers into read-only layer blobs.
 	compress := !options.noCompress
 	progress.start("sealing snapshot layer")
-	snapDesc, err := sealUpper(ctx, layout, workDir, "snapfiles", compress)
+	snapDesc, err := sealUpper(ctx, layout, workDir, workDir, "snapfiles", compress)
 	if err != nil {
 		return err
 	}
@@ -665,7 +665,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 	if err := rootfs.detach(ctx); err != nil {
 		return err
 	}
-	rootfsDesc, err := sealUpper(ctx, layout, workDir, "rootfs", compress)
+	rootfsDesc, err := sealUpper(ctx, layout, workDir, workDir, "rootfs", compress)
 	if err != nil {
 		return err
 	}
@@ -737,12 +737,12 @@ func createBuildWorkDir(artifactName string, keep bool, undo *rollback) (string,
 // captureSnapfiles formats a blank ublk disk, copies the snapshot files and
 // manifest.json onto it, then unmounts and detaches it so its upper can be
 // sealed.
-func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir, vmstatePath, memfilePath string, undo *rollback) error {
+func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir, upperDir, vmstatePath, memfilePath string, undo *rollback) error {
 	sizeGiB, err := snapfilesSizeGiB(options, vmstatePath, memfilePath)
 	if err != nil {
 		return err
 	}
-	snapConfig, err := writeBuildSnapfilesConfig(ctx, workDir, sizeGiB)
+	snapConfig, err := writeBuildSnapfilesConfig(ctx, workDir, upperDir, sizeGiB)
 	if err != nil {
 		return err
 	}
@@ -809,8 +809,11 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 
 // sealUpper commits the detached upper of stage into a read-only layer blob
 // and installs it into the artifact layout.
-func sealUpper(ctx context.Context, layout artifactLayout, workDir, stage string, compress bool) (ocispec.Descriptor, error) {
-	data, index := buildUpperPaths(workDir, stage)
+func sealUpper(ctx context.Context, layout artifactLayout, workDir, upperDir, stage string, compress bool) (ocispec.Descriptor, error) {
+	if upperDir == "" {
+		upperDir = workDir
+	}
+	data, index := buildUpperPaths(upperDir, stage)
 	layerPath := filepath.Join(workDir, stage+".layer")
 	d, err := commitLayerWithStage(ctx, stage, data, index, layerPath, compress)
 	if err != nil {

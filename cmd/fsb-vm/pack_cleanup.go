@@ -22,16 +22,46 @@ const (
 )
 
 type packResources struct {
-	Work  string `json:"work"`
-	Phase string `json:"phase"`
+	Work     string `json:"work"`
+	UpperDir string `json:"upper_dir,omitempty"`
+	Phase    string `json:"phase"`
 }
 
-func writePackResources(marker, work, phase string) error {
-	raw, err := json.Marshal(packResources{Work: work, Phase: phase})
+func writePackResources(marker, work, upperDir, phase string) error {
+	raw, err := json.Marshal(packResources{Work: work, UpperDir: upperDir, Phase: phase})
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(marker, raw, 0600)
+}
+
+func removeSnapfilesUpperFiles(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("retained snapfiles upper dir %q must be absolute", dir)
+	}
+	data, index := buildUpperPaths(dir, "snapfiles")
+	var errs []error
+	for _, path := range []string{data, index} {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			errs = append(errs, fmt.Errorf("retained snapfiles upper %q is not a regular file", path))
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // The lock lives outside the bundle, so removing staging cannot unlink a live lock.
@@ -93,6 +123,9 @@ func recoverPack(ctx context.Context, bundle string, devices deviceReleaser, unm
 		if record.Phase == packPhaseReleased && errors.Is(err, os.ErrNotExist) {
 			// A dangling link is not proof that this work directory was removed.
 			if _, statErr := os.Lstat(record.Work); errors.Is(statErr, os.ErrNotExist) {
+				if err := removeSnapfilesUpperFiles(record.UpperDir); err != nil {
+					return err
+				}
 				return os.Remove(marker)
 			}
 		}
@@ -119,6 +152,9 @@ func recoverPack(ctx context.Context, bundle string, devices deviceReleaser, unm
 	}
 	_, err = releaseOwnedDevicesByConfig(ctx, devices, config)
 	if err != nil {
+		return err
+	}
+	if err := removeSnapfilesUpperFiles(record.UpperDir); err != nil {
 		return err
 	}
 

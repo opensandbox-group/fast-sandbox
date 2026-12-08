@@ -630,11 +630,7 @@ func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	d.mu.RUnlock()
-	freeBytes := d.snapshotFree
-	if freeBytes == nil {
-		freeBytes = stagingFree
-	}
-	if freeBytes(stateRoot) >= need {
+	if d.freeBytesFor(stateRoot) >= need {
 		return nil
 	}
 	d.TriggerImageGC()
@@ -651,12 +647,12 @@ func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if freeBytes(stateRoot) >= need {
+		if d.freeBytesFor(stateRoot) >= need {
 			return nil
 		}
 		select {
 		case <-recoveryCtx.Done():
-			free := freeBytes(stateRoot)
+			free := d.freeBytesFor(stateRoot)
 			klog.InfoS("firecracker snapshot staging space insufficient; parking the task",
 				"stateRoot", stateRoot, "needBytes", need, "freeBytes", free)
 			return fmt.Errorf("%w: staging needs %d bytes, %d free", runtimecontract.ErrInsufficientStorage, need, free)
@@ -774,6 +770,42 @@ func (p *dumpPlan) cleanupSpill() {
 		_ = os.RemoveAll(p.spillDir)
 		p.spillDir = ""
 	}
+}
+
+func (p *dumpPlan) cleanupSpillDumps() {
+	if p.spillDir == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(p.spillDir, jailedDumpVMStateName))
+	_ = os.Remove(filepath.Join(p.spillDir, jailedDumpMemoryName))
+}
+
+func (d *Driver) freeBytesFor(dir string) int64 {
+	if d.snapshotFree != nil {
+		return d.snapshotFree(dir)
+	}
+	return stagingFree(dir)
+}
+
+// snapfilesUpperSpillDir returns plan.spillDir when it sits on a separate
+// filesystem from StateRoot with enough remaining space for the transient
+// snapfiles upper.
+func (d *Driver) snapfilesUpperSpillDir(plan *dumpPlan, document artifacts.VMManifest) string {
+	if !plan.spillDirect() || !distinctFilesystems(plan.spillDir, d.stateRootPath(*plan)) {
+		return ""
+	}
+	upperMemBytes := plan.memoryAllocatedBytes
+	if upperMemBytes <= 0 && document.Machine.MemoryMiB > 0 {
+		upperMemBytes = int64(document.Machine.MemoryMiB) << 20
+	}
+	if upperMemBytes <= 0 {
+		return ""
+	}
+	need := upperMemBytes + upperMemBytes/8 + (64 << 20)
+	if d.freeBytesFor(plan.spillDir) < need {
+		return ""
+	}
+	return plan.spillDir
 }
 
 // jailRoot returns the jail root of the plan's Sandbox (jailer mode only).

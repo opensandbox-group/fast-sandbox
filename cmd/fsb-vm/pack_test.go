@@ -105,7 +105,7 @@ func TestRecoverPackReleasesOnlyOwnedDeviceBeforeRemovingFiles(t *testing.T) {
 				markerWork = filepath.Join(global.buildWorkDir, "snapshot_link")
 				require.NoError(t, os.Symlink(t.TempDir(), markerWork))
 			}
-			require.NoError(t, writePackResources(marker, markerWork, packPhaseAttached))
+			require.NoError(t, writePackResources(marker, markerWork, "", packPhaseAttached))
 			devices := &fakeReleaser{devices: []ublkdDevice{{DevID: 1, Config: config}, {DevID: 2, Config: filepath.Join(bundle, "another.config")}}, delErr: map[int]error{}}
 			if failure == "list" {
 				devices.listErr = errors.New("list failed")
@@ -166,7 +166,7 @@ func TestRecoverPackKeepsUncertainAddBackingFiles(t *testing.T) {
 			work := filepath.Join(global.buildWorkDir, "snapshot_test-work")
 			require.NoError(t, os.MkdirAll(work, 0750))
 			marker := filepath.Join(bundle, packActiveMarker)
-			require.NoError(t, writePackResources(marker, work, phase))
+			require.NoError(t, writePackResources(marker, work, "", phase))
 			err := recoverPack(context.Background(), bundle, &fakeReleaser{}, func(string) error { return nil })
 			if phase == "adding" {
 				require.ErrorContains(t, err, "may still be in flight")
@@ -281,7 +281,7 @@ func TestReleasedPackMissingWorkIsIdempotentButOtherPhasesAreRetained(t *testing
 				require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing"), work))
 			}
 			marker := filepath.Join(bundle, packActiveMarker)
-			require.NoError(t, writePackResources(marker, work, phase))
+			require.NoError(t, writePackResources(marker, work, "", phase))
 			err := recoverPack(context.Background(), bundle, &fakeReleaser{}, func(string) error { t.Fatal("must not unmount absent work"); return nil })
 			if mode == "released" {
 				require.NoError(t, err)
@@ -342,7 +342,7 @@ func TestPackRecoveryFencesLateAddBeforeReleasingFiles(t *testing.T) {
 			backing := filepath.Join(work, "backing")
 			require.NoError(t, os.WriteFile(backing, []byte("must retain until Del"), 0600))
 			marker := filepath.Join(bundle, packActiveMarker)
-			require.NoError(t, writePackResources(marker, work, packPhaseAdding))
+			require.NoError(t, writePackResources(marker, work, "", packPhaseAdding))
 			calls, deleted := 0, false
 			c := &ublkdClient{httpClient: &http.Client{Transport: fenceTransport(func(req *http.Request) (*http.Response, error) {
 				require.FileExists(t, backing)
@@ -830,15 +830,16 @@ func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
 }
 
 func TestPackCommandRejectsSpillOverridesWithRootfsOnly(t *testing.T) {
-	cmd := newPackCommand()
-	cmd.SetArgs([]string{
-		"--bundle-dir", t.TempDir(),
-		"--output", "snapshot:test",
-		"--rootfs-only",
-		"--memory-file", "/tmp/spill/memory.snap",
-	})
-	err := cmd.Execute()
-	require.ErrorContains(t, err, "incompatible with --rootfs-only")
+	for _, flag := range []string{"--memory-file", "--snapfiles-upper-dir"} {
+		cmd := newPackCommand()
+		cmd.SetArgs([]string{
+			"--bundle-dir", t.TempDir(),
+			"--output", "snapshot:test",
+			"--rootfs-only",
+			flag, "/tmp/spill/target",
+		})
+		require.ErrorContains(t, cmd.Execute(), "incompatible with --rootfs-only")
+	}
 }
 
 func setupPackTestEnv(t *testing.T, commitScript string, onAdd http.HandlerFunc) (root, bundle string, rootfsBase oci.Descriptor) {
@@ -1309,4 +1310,75 @@ printf 'layer-bytes' > "$out"
 	require.NoError(t, os.WriteFile(stub, []byte(badScript), 0o755))
 	_, err = commitLayer(context.Background(), "data", "index", outPath, true)
 	require.ErrorContains(t, err, "invalid digest file")
+}
+
+func TestPackSnapfilesUpperDirAndRecovery(t *testing.T) {
+	var seenUpperData, seenUpperIndex, seenLayerOut string
+	commitLog := filepath.Join(t.TempDir(), "commit-args.txt")
+	commitScript := fmt.Sprintf("#!/bin/sh\nset -eu\nprintf '%%s\\n' \"$@\" >> %q\neval \"out=\\${$#}\"\nprintf 'layer' > \"$out\"\n", commitLog)
+	root, bundle, _ := setupPackTestEnv(t, commitScript, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Config string `json:"config"`
+		}
+		if json.NewDecoder(r.Body).Decode(&req) == nil && req.Config != "" {
+			if raw, err := os.ReadFile(req.Config); err == nil {
+				var cfg OverlayBDBSConfig
+				if json.Unmarshal(raw, &cfg) == nil {
+					seenUpperData, seenUpperIndex = cfg.Upper.Data, cfg.Upper.Index
+				}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dev_id": 1, "dev": "/dev/ublkb1"})
+	})
+	snapBacking := filepath.Join(root, "snap-fs")
+	bin := filepath.Join(root, "bin")
+	require.NoError(t, os.MkdirAll(snapBacking, 0o750))
+	require.NoError(t, os.MkdirAll(bin, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte(fmt.Sprintf("#!/bin/sh\nset -eu\nrmdir \"$6\"\nln -s %q \"$6\"\n", snapBacking)), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "umount"), []byte("#!/bin/sh\nset -eu\nrm -f \"$1\"\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	upperDir := filepath.Join(root, "spill-upper")
+	writePackSnapshotFiles(t, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), "vmstate", "mem")
+	err := packCapturedBundleWithInputs(context.Background(), bundle, "upper:test", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{snapfilesUpperDir: upperDir})
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(upperDir, "snapfiles.upper.data"), seenUpperData)
+	require.Equal(t, filepath.Join(upperDir, "snapfiles.upper.index"), seenUpperIndex)
+	require.NoFileExists(t, seenUpperData)
+	require.NoFileExists(t, seenUpperIndex)
+	require.DirExists(t, upperDir)
+
+	rawArgs, err := os.ReadFile(commitLog)
+	require.NoError(t, err)
+	for _, line := range strings.Split(strings.TrimSpace(string(rawArgs)), "\n") {
+		if strings.HasSuffix(line, "snapfiles.layer") {
+			seenLayerOut = line
+		}
+	}
+	require.True(t, strings.HasPrefix(seenLayerOut, global.buildWorkDir), "sealed layer stays in workDir: %s", seenLayerOut)
+
+	// Crash recovery removes retained external upper files after device detach and refuses symlinks/relative paths.
+	workDir := filepath.Join(global.buildWorkDir, "snapshot_recover-1")
+	require.NoError(t, os.MkdirAll(workDir, 0o750))
+	config := filepath.Join(workDir, snapfilesConfigName)
+	require.NoError(t, os.WriteFile(config, []byte("cfg"), 0o600))
+	extUpper := t.TempDir()
+	keepFile := filepath.Join(extUpper, "keep.txt")
+	require.NoError(t, os.WriteFile(filepath.Join(extUpper, "snapfiles.upper.data"), []byte("d"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(extUpper, "snapfiles.upper.index"), []byte("i"), 0o600))
+	require.NoError(t, os.WriteFile(keepFile, []byte("k"), 0o600))
+	marker := filepath.Join(bundle, packActiveMarker)
+	require.NoError(t, writePackResources(marker, workDir, extUpper, packPhaseAttached))
+	devices := &fakeReleaser{devices: []ublkdDevice{{DevID: 7, Config: config}}, delErr: map[int]error{}}
+	require.NoError(t, recoverPack(context.Background(), bundle, devices, func(string) error { return nil }))
+	require.Equal(t, []int{7}, devices.deleted)
+	require.NoFileExists(t, filepath.Join(extUpper, "snapfiles.upper.data"))
+	require.NoFileExists(t, filepath.Join(extUpper, "snapfiles.upper.index"))
+	require.FileExists(t, keepFile)
+
+	require.ErrorContains(t, removeSnapfilesUpperFiles("relative/dir"), "must be absolute")
+	symDir := t.TempDir()
+	require.NoError(t, os.Symlink(keepFile, filepath.Join(symDir, "snapfiles.upper.data")))
+	require.ErrorContains(t, removeSnapfilesUpperFiles(symDir), "not a regular file")
 }

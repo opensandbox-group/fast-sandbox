@@ -255,8 +255,11 @@ func resizeOverlayBDUpper(ctx context.Context, configPath string, targetGiB int)
 // writeBuildSnapfilesConfig creates an empty hybrid writable upper (no
 // lowers): the device starts as a blank disk that the build formats with
 // ext4 and fills with vmstate.bin/memfile/manifest.json.
-func writeBuildSnapfilesConfig(ctx context.Context, workDir string, sizeGiB int) (configPath string, err error) {
-	dataFile, indexFile := buildUpperPaths(workDir, "snapfiles")
+func writeBuildSnapfilesConfig(ctx context.Context, workDir, upperDir string, sizeGiB int) (configPath string, err error) {
+	if upperDir == "" {
+		upperDir = workDir
+	}
+	dataFile, indexFile := buildUpperPaths(upperDir, "snapfiles")
 	if err := createHybridUpper(ctx, global.overlaybdCreate, dataFile, indexFile, sizeGiB); err != nil {
 		return "", err
 	}
@@ -271,9 +274,12 @@ func writeBuildSnapfilesConfig(ctx context.Context, workDir string, sizeGiB int)
 // writeIncrementalSnapfilesConfig stacks a writable hybrid upper on top of an
 // existing snapfiles lower chain so a Diff memory snapshot updates only the
 // modified blocks in the preallocated ext4 memfile.
-func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent *ocitemplate.SnapfilesParent) (string, error) {
+func writeIncrementalSnapfilesConfig(ctx context.Context, workDir, upperDir string, parent *ocitemplate.SnapfilesParent) (string, error) {
 	if parent == nil {
 		return "", fmt.Errorf("incremental snapfiles config requires a parent stack")
+	}
+	if upperDir == "" {
+		upperDir = workDir
 	}
 	if parent.VirtualSizeBytes <= 0 || parent.VirtualSizeBytes%(1<<30) != 0 {
 		return "", fmt.Errorf("snapfiles parent virtual size %d must be a positive whole GiB", parent.VirtualSizeBytes)
@@ -292,7 +298,7 @@ func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent
 		RepoBlobURL: repoBlobURL(ref, global.plainHTTP),
 		BaseLayers:  parent.BaseLayers,
 	}
-	dataFile, indexFile := buildUpperPaths(workDir, "snapfiles")
+	dataFile, indexFile := buildUpperPaths(upperDir, "snapfiles")
 	if err := createHybridUpper(ctx, global.overlaybdCreate, dataFile, indexFile, sizeGiB); err != nil {
 		return "", err
 	}
