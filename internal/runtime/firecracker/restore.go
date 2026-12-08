@@ -315,7 +315,7 @@ func configureRestoreVM(ctx context.Context, client *Client, slot *fastletnetwor
 		TrackDirtyPages: trackDirtyPages,
 		ResumeVM:        false,
 		NetworkOverrides: []SnapshotNetworkOverride{{
-			IfaceID: "eth0", HostDevName: tapDevice,
+			IfaceID: defaultGuestIfaceID, HostDevName: tapDevice,
 		}},
 	}); err != nil {
 		return fmt.Errorf("load Firecracker snapshot: %w", err)

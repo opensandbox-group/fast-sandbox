@@ -48,11 +48,13 @@ const (
 // artifact, joint-cutter, snapshot-eligibility, publishing-metadata, and
 // staging-cleanup contracts.
 var (
-	_ directvm.ArtifactStore              = (*ArtifactStore)(nil)
-	_ directvm.JointRootfsCutterResolver  = (*ArtifactStore)(nil)
-	_ directvm.SnapshotEligibilityChecker = (*ArtifactStore)(nil)
-	_ directvm.PublishingMetadataRecorder = (*ArtifactStore)(nil)
-	_ directvm.SnapshotStagingCleaner     = (*ArtifactStore)(nil)
+	_ directvm.ArtifactStore                   = (*ArtifactStore)(nil)
+	_ directvm.JointRootfsCutterResolver       = (*ArtifactStore)(nil)
+	_ directvm.SnapshotEligibilityChecker      = (*ArtifactStore)(nil)
+	_ directvm.PublishingMetadataRecorder      = (*ArtifactStore)(nil)
+	_ directvm.SnapshotStagingCleaner          = (*ArtifactStore)(nil)
+	_ runtimecontract.SnapshotPublishRecoverer = (*ArtifactStore)(nil)
+	_ runtimecontract.SnapshotPinObserver      = (*ArtifactStore)(nil)
 )
 
 // FSBVMCommandRunner executes one fsb-vm subcommand with optional stdin data.
@@ -462,6 +464,19 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 // snapshotID are still held on disk.
 func (s *ArtifactStore) HasRetainedPublishingPin(snapshotID string) bool {
 	return s.oci.hasRetainedPin(snapshotID)
+}
+
+// RecoverPublishingTasks scans this Pod's snapshot staging directory and
+// reconstructs locally pinned Publishing tasks from durable .publish-task.json
+// records so same-Pod restarts preserve cache pins and resume background uploads.
+func (s *ArtifactStore) RecoverPublishingTasks(ctx context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+	return s.oci.recoverPublishingTasks(ctx)
+}
+
+// ResumePublishingTask finishes pushing a Publishing task reconstructed by
+// RecoverPublishingTasks after an unexpected same-Pod Fastlet restart.
+func (s *ArtifactStore) ResumePublishingTask(ctx context.Context, snapshotID string) (*runtimecontract.SnapshotResult, error) {
+	return s.oci.resumePublishingTask(ctx, snapshotID)
 }
 
 func (s *ArtifactStore) agentClient() (AgentClient, error) {

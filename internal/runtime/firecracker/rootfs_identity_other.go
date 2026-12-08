@@ -32,3 +32,7 @@ func captureNativeIdentity(*os.File) (uint64, uint64, error) {
 func captureNativeRootfs(context.Context, rootfsCapture, *os.File, string) error {
 	return errors.New("native capture requires Linux")
 }
+
+func flushCapturedBlock(*os.File) error {
+	return errors.New("rootfs capture flush requires Linux")
+}

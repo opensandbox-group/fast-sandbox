@@ -776,22 +776,36 @@ func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	d.mu.RUnlock()
-	freeBytes := d.snapshotFree
+	return ensureStagingSpaceWith(ctx, stateRoot, need, d.snapshotFree, d.snapshotCapacityWait, d.TriggerImageGC, d.reclaimCheckpointBlobs)
+}
+
+func ensureStagingSpaceWith(
+	ctx context.Context,
+	stateRoot string,
+	need int64,
+	freeBytes func(string) int64,
+	wait time.Duration,
+	triggerGC func(),
+	reclaimBlobs func(context.Context, int64) error,
+) error {
 	if freeBytes == nil {
 		freeBytes = stagingFree
 	}
 	if freeBytes(stateRoot) >= need {
 		return nil
 	}
-	d.TriggerImageGC()
-	wait := d.snapshotCapacityWait
+	if triggerGC != nil {
+		triggerGC()
+	}
 	if wait <= 0 {
 		wait = defaultSnapshotCapacityWait
 	}
 	recoveryCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	if err := d.reclaimCheckpointBlobs(recoveryCtx, need); err != nil {
-		klog.FromContext(ctx).Info("checkpoint blob capacity recovery incomplete", "err", err)
+	if reclaimBlobs != nil {
+		if err := reclaimBlobs(recoveryCtx, need); err != nil {
+			klog.FromContext(ctx).Info("checkpoint blob capacity recovery incomplete", "err", err)
+		}
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -814,6 +828,13 @@ func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
 // dumpFootprintBytes computes the full artifact set size: the instance
 // rootfs logical size plus the guest memory with margin.
 func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
+	return dumpFootprintBytesWith(d.stateRootPath(plan), d.ociRoot(), plan, d.stat)
+}
+
+func dumpFootprintBytesWith(stateRoot, ociRoot string, plan dumpPlan, statFn func(string) (os.FileInfo, error)) (int64, error) {
+	if statFn == nil {
+		statFn = os.Stat
+	}
 	state, err := loadState(plan.sandboxDir)
 	if err != nil {
 		return 0, err
@@ -832,7 +853,7 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
 		rootfs = filepath.Join(filepath.Dir(rootfs), rootfsDeviceName)
 	}
-	info, err := d.stat(rootfs)
+	info, err := statFn(rootfs)
 	if err != nil {
 		return 0, err
 	}
@@ -840,17 +861,17 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
 		// Frozen upper extents, snapfiles and compressed output are staged;
 		// remote parent data is never materialized in local scratch space.
-		home := filepath.Join(d.ociRoot(), "sandboxes", plan.sandboxID, "upper")
+		home := filepath.Join(ociRoot, "sandboxes", plan.sandboxID, "upper")
 		upperBytes, err := allocatedUpperBytes(home)
 		if err != nil {
 			return 0, err
 		}
 		memBytes := int64(mib) << 20
-		if d.canUseDiffMemoryForFootprint(plan, state) {
+		if canUseDiffMemoryForFootprintWith(ociRoot, plan, state) {
 			return 3*upperBytes + memBytes + (512 << 20), nil
 		}
 		memFactor := int64(3)
-		if canSpillDirectForFootprint(plan, d.stateRootPath(plan), memBytes) {
+		if canSpillDirectForFootprint(plan, stateRoot, memBytes) {
 			memFactor = 2
 		}
 		return 3*upperBytes + memFactor*memBytes + (512 << 20), nil
@@ -990,7 +1011,10 @@ func canSpillDirectForFootprint(plan dumpPlan, stateRoot string, memBytes int64)
 // direct-to-staging dump). The guard needs the VM's memory size: unknown
 // sizes fall back rather than risk a mid-dump ENOSPC.
 func (d *Driver) spillDirFor(snapshotID, memoryQuantity string) string {
-	root := d.snapshotSpillRoot()
+	return spillDirForRoot(d.snapshotSpillRoot(), snapshotID, memoryQuantity)
+}
+
+func spillDirForRoot(root, snapshotID, memoryQuantity string) string {
 	if root == "" {
 		return ""
 	}
@@ -1965,11 +1989,11 @@ func (d *Driver) prepareDumpTargets(plan *dumpPlan, state *SandboxState, ociRoot
 	return d.resolveDiffSnapshotParent(plan, state, ociRoot, spillDir, jailDumpDir), nil
 }
 
-func (d *Driver) diffSnapshotParent(sandboxID string, state *SandboxState, logFallback bool, probeFn func(string) bool, dirs ...string) (ocitemplate.SnapfilesParent, bool) {
-	if !state.DirtyPagesTracked || !diffMemorySnapshotEnabled() {
+func diffSnapshotParentFor(ociRoot, sandboxID string, dirtyPagesTracked, logFallback bool, probeFn func(string) bool, dirs ...string) (ocitemplate.SnapfilesParent, bool) {
+	if !dirtyPagesTracked || !diffMemorySnapshotEnabled() {
 		return ocitemplate.SnapfilesParent{}, false
 	}
-	candidate, ok, err := readOCISnapfilesParent(d.ociRoot(), sandboxID)
+	candidate, ok, err := readOCISnapfilesParent(ociRoot, sandboxID)
 	if err != nil {
 		if logFallback {
 			klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unavailable", "sandboxID", sandboxID, "err", err)
@@ -1990,7 +2014,7 @@ func (d *Driver) diffSnapshotParent(sandboxID string, state *SandboxState, logFa
 	return candidate, true
 }
 
-func (d *Driver) canUseDiffMemoryForFootprint(plan dumpPlan, state *SandboxState) bool {
+func canUseDiffMemoryForFootprintWith(ociRoot string, plan dumpPlan, state *SandboxState) bool {
 	stagingCheck := plan.staging
 	if stagingCheck == "" {
 		stagingCheck = plan.stateRoot
@@ -1999,11 +2023,15 @@ func (d *Driver) canUseDiffMemoryForFootprint(plan dumpPlan, state *SandboxState
 	if plan.jailed && plan.spillRoot == "" {
 		jailCheck = plan.jailRoot()
 	}
-	_, ok := d.diffSnapshotParent(plan.sandboxID, state, false, probeExistingOrAncestorSparseDir, stagingCheck, plan.spillRoot, jailCheck)
+	_, ok := diffSnapshotParentFor(ociRoot, plan.sandboxID, state.DirtyPagesTracked, false, probeExistingOrAncestorSparseDir, stagingCheck, plan.spillRoot, jailCheck)
 	return ok
 }
 
 func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string) ocitemplate.SnapfilesParent {
+	return resolveDiffSnapshotParentFor(d.ociRoot(), plan, state, ociRoot, spillDir, jailDumpDir)
+}
+
+func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string) ocitemplate.SnapfilesParent {
 	if !ociRoot {
 		return ocitemplate.SnapfilesParent{}
 	}
@@ -2013,7 +2041,7 @@ func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, 
 	} else if plan.jailed {
 		jailCheck = jailDumpDir
 	}
-	candidate, ok := d.diffSnapshotParent(plan.sandboxID, state, true, probeSparseHoleDir, plan.staging, spillCheck, jailCheck)
+	candidate, ok := diffSnapshotParentFor(ociRootPath, plan.sandboxID, state.DirtyPagesTracked, true, probeSparseHoleDir, plan.staging, spillCheck, jailCheck)
 	if ok {
 		plan.diffMemory = true
 	}

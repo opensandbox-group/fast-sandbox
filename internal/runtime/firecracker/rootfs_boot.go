@@ -94,8 +94,11 @@ func checkRootfsBootCompatibility(m artifacts.VMManifest, version string) error 
 }
 
 const (
-	defaultSharedKernelDir = "/opt/fast-sandbox/firecracker/kernels"
-	legacyKernelDir        = "/usr/local/share/firecracker"
+	defaultSharedKernelDir   = "/opt/fast-sandbox/firecracker/kernels"
+	legacyKernelDir          = "/usr/local/share/firecracker"
+	jailerRootfsKernelName   = "rootfs-kernel"
+	jailerChrootRootfsKernel = "/" + jailerRootfsKernelName
+	defaultGuestIfaceID      = "eth0"
 )
 
 func rootfsKernelDirsForConfig(cfg runtimecatalog.FirecrackerConfig, extra ...string) []string {
@@ -174,7 +177,7 @@ func (d *Driver) prepareRootfsBootInstance(id, directory, rootfs, kernel, driveN
 			d.removeJailRoot(id)
 		}
 	}()
-	for _, entry := range []struct{ source, target string }{{rootfs, driveName}, {kernel, "rootfs-kernel"}} {
+	for _, entry := range []struct{ source, target string }{{rootfs, driveName}, {kernel, jailerRootfsKernelName}} {
 		target := filepath.Join(root, entry.target)
 		f, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, 0640)
 		if err != nil {
@@ -197,7 +200,7 @@ func configureRootfsVM(ctx context.Context, c *Client, slot *fastletnetwork.Slot
 		return err
 	}
 	if jailed {
-		kernel = "/rootfs-kernel"
+		kernel = jailerChrootRootfsKernel
 	}
 	ops, err := firecrackerconfig.RootfsBoot(m, kernel, driveName, slot.GuestTap, "guest-control.sock")
 	if err != nil {
