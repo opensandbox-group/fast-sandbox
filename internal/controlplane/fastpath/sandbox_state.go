@@ -774,7 +774,8 @@ func applyPauseFenceAnnotation(current *apiv1alpha2.Sandbox, state apiv1alpha2.S
 //
 // The check is the create path's registry-only candidate query
 // (FastPathCandidatesMatching + compatibleCandidates): the same Pool, the
-// Sandbox's own resources, the Fastlet revision and the Registry's
+// Sandbox's own resources, the Fastlet revision (any compatible revision
+// under ResourceAware placement, via UseCompatibleFastlets) and the Registry's
 // eligibility filtering, evaluated against the prospective Running intent
 // (as CheckResumeAffinity does) and made before the intent is persisted,
 // with no Kubernetes IO beyond the Pool read. It can't reserve the room: a
@@ -789,6 +790,12 @@ func (s *Server) resumeHasRoom(ctx context.Context, sandbox *apiv1alpha2.Sandbox
 		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
 		return nil
 	}
+	if orchestrator.Registry == nil {
+		// selectCandidates reports a missing Registry as ErrNoCandidate, which
+		// would read as "no room": skip the check instead.
+		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", "placement registry is not configured")
+		return nil
+	}
 	pool, err := s.getPool(ctx, sandbox.Namespace, sandbox.Spec.PoolRef)
 	if err != nil {
 		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
@@ -801,6 +808,10 @@ func (s *Server) resumeHasRoom(ctx context.Context, sandbox *apiv1alpha2.Sandbox
 		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
 		return nil
 	}
+	// As CreateSandbox and ResolveRuntime do: under ResourceAware placement any
+	// compatible Fastlet revision of the Pool counts, so a rollout that leaves
+	// room only on new-revision Fastlets doesn't refuse the resume.
+	orchestrator.UseCompatibleFastlets(&parameters, pool)
 	candidates, err := orchestrator.FastPathCandidatesMatching(resuming, string(resuming.UID), parameters, nil)
 	if err != nil && !errors.Is(err, orchestration.ErrNoCandidate) {
 		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
