@@ -1164,3 +1164,13 @@ func TestOverlaybdCommitStageOptionsAndValidation(t *testing.T) {
 		require.Error(t, validateOverlaybdCommitBlockSize("test", invalid))
 	}
 }
+
+func TestSyncFilesystemCheckedPropagatesWritebackError(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, syncFilesystemChecked(dir))
+
+	orig := syncfsFD
+	syncfsFD = func(int) error { return errors.New("injected EIO") }
+	t.Cleanup(func() { syncfsFD = orig })
+	require.ErrorContains(t, syncFilesystemChecked(dir), "injected EIO")
+}

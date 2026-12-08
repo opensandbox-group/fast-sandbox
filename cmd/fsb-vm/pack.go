@@ -504,7 +504,10 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 			return fmt.Errorf("remove stale %s: %w", name, err)
 		}
 	}
-	// Synchronous umount flushes the superblock and all dirty pages before returning.
+	// Single checked writeback boundary before unmount catches delayed ublk ENOSPC/EIO.
+	if err := syncFilesystemChecked(snapMount); err != nil {
+		return err
+	}
 	if err := unmount(snapMount); err != nil {
 		return err
 	}

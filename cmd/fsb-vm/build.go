@@ -794,7 +794,10 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		}
 	}
 
-	// Synchronous umount flushes the superblock and all dirty pages before returning.
+	// Single checked writeback boundary before unmount catches delayed ublk ENOSPC/EIO.
+	if err := syncFilesystemChecked(snapMount); err != nil {
+		return err
+	}
 	if err := unmount(snapMount); err != nil {
 		return err
 	}

@@ -136,15 +136,25 @@ func parseExt4Size(output string) (int64, error) {
 	return int64(blockCount * blockSize), nil
 }
 
-// syncFilesystem flushes mountPoint via syncfs(2) to avoid host-wide sync(2) stalls.
-func syncFilesystem(mountPoint string) {
+var syncfsFD = unix.Syncfs
+
+// syncFilesystemChecked flushes mountPoint via syncfs(2) and surfaces delayed
+// writeback errors (ENOSPC/EIO) so snapfiles capture fails closed before seal.
+func syncFilesystemChecked(mountPoint string) error {
 	dir, err := os.Open(mountPoint)
 	if err != nil {
-		syscall.Sync()
-		return
+		return fmt.Errorf("open %s for syncfs: %w", mountPoint, err)
 	}
 	defer dir.Close()
-	if err := unix.Syncfs(int(dir.Fd())); err != nil {
+	if err := syncfsFD(int(dir.Fd())); err != nil {
+		return fmt.Errorf("syncfs %s: %w", mountPoint, err)
+	}
+	return nil
+}
+
+// syncFilesystem flushes mountPoint via syncfs(2) to avoid host-wide sync(2) stalls.
+func syncFilesystem(mountPoint string) {
+	if syncFilesystemChecked(mountPoint) != nil {
 		syscall.Sync()
 	}
 }
