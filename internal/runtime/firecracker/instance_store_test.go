@@ -553,6 +553,118 @@ func TestFileInstanceStoreLegacyUpgrade(t *testing.T) {
 	require.Equal(t, 15*time.Millisecond, persisted.StageDurations["launch"])
 }
 
+func TestFileInstanceStoreLegacyWritableDiskReconstruction(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("native-unjailed-rootfs-img", func(t *testing.T) {
+		root := t.TempDir()
+		uid := "leg-native"
+		dir := filepath.Join(root, sandboxStateDir, uid)
+		writeLegacyMeta(t, root, uid, SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: testIdentity(uid),
+				Desired:  fastletapi.SandboxDesiredSpec{Image: "example.com/tpl:v1"},
+			},
+			Phase:      PhaseRunning,
+			PID:        101,
+			APIAddress: filepath.Join(dir, "api.sock"),
+		})
+		diskPath := filepath.Join(dir, instanceRootfsName)
+		require.NoError(t, os.WriteFile(diskPath, []byte("ext4-disk"), 0o600))
+
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1"})
+		require.NoError(t, err)
+		rec, err := store.Current(ctx, uid)
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		require.NotNil(t, rec.SeparateDisk)
+		require.Equal(t, diskPath, rec.SeparateDisk.Path)
+		require.Equal(t, diskPath, rec.SeparateDisk.Ref.Path)
+		require.Equal(t, testIdentity(uid), rec.SeparateDisk.Ref.Identity)
+		require.Equal(t, captureBackendNative, rec.SeparateDisk.Ref.Provider)
+		require.Nil(t, rec.Prepared)
+	})
+
+	t.Run("native-jailed-rootfs-img-alongside-api-socket", func(t *testing.T) {
+		root := t.TempDir()
+		uid := "leg-jailed"
+		jailRoot := filepath.Join(root, "jailer", "firecracker", uid, "root")
+		require.NoError(t, os.MkdirAll(jailRoot, 0o750))
+		jailDisk := filepath.Join(jailRoot, instanceRootfsName)
+		require.NoError(t, os.WriteFile(jailDisk, []byte("jailed-disk"), 0o600))
+
+		writeLegacyMeta(t, root, uid, SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: testIdentity(uid),
+				Desired:  fastletapi.SandboxDesiredSpec{Image: "example.com/tpl:v1"},
+			},
+			Phase:      PhaseRunning,
+			PID:        102,
+			APIAddress: filepath.Join(jailRoot, "api.sock"),
+		})
+
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1"})
+		require.NoError(t, err)
+		rec, err := store.Current(ctx, uid)
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		require.NotNil(t, rec.SeparateDisk)
+		require.Equal(t, jailDisk, rec.SeparateDisk.Path)
+		require.Equal(t, jailDisk, rec.SeparateDisk.Ref.Path)
+	})
+
+	t.Run("oci-joint-rootfs-dev-attaches-to-prepared-not-separate-disk", func(t *testing.T) {
+		root := t.TempDir()
+		uid := "leg-oci"
+		dir := filepath.Join(root, sandboxStateDir, uid)
+		writeLegacyMeta(t, root, uid, SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: testIdentity(uid),
+				Desired:  fastletapi.SandboxDesiredSpec{Image: "oci://registry.example.com/tpl:v1"},
+			},
+			Phase:      PhaseRunning,
+			PID:        103,
+			APIAddress: filepath.Join(dir, "api.sock"),
+		})
+		devLink := filepath.Join(dir, rootfsDeviceName)
+		require.NoError(t, os.Symlink("/dev/ublkb0", devLink))
+
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1"})
+		require.NoError(t, err)
+		rec, err := store.Current(ctx, uid)
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		require.Nil(t, rec.SeparateDisk)
+		require.NotNil(t, rec.Prepared)
+		require.NotNil(t, rec.Prepared.AttachedRootDisk)
+		require.Equal(t, devLink, rec.Prepared.AttachedRootDisk.Path)
+		require.Equal(t, "/dev/ublkb0", rec.Prepared.AttachedRootDisk.Ref.Device)
+		require.Equal(t, legacyOCIDiskProvider, rec.Prepared.AttachedRootDisk.Ref.Provider)
+	})
+
+	t.Run("released-terminal-failed-carries-no-active-disk", func(t *testing.T) {
+		root := t.TempDir()
+		uid := "leg-released"
+		dir := writeLegacyMeta(t, root, uid, SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: testIdentity(uid),
+				Desired:  fastletapi.SandboxDesiredSpec{Image: "example.com/tpl:v1"},
+			},
+			Phase:          PhaseFailed,
+			FailureMessage: "exited",
+		})
+		require.NoError(t, os.WriteFile(filepath.Join(dir, instanceRootfsName), []byte("stray"), 0o600))
+
+		store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root, PodUID: "pod-1"})
+		require.NoError(t, err)
+		rec, err := store.Current(ctx, uid)
+		require.NoError(t, err)
+		require.True(t, rec.ResourcesReleased)
+		require.Nil(t, rec.SeparateDisk)
+		require.Nil(t, rec.Prepared)
+	})
+}
+
 func TestFileInstanceStoreScopeAndFailClosed(t *testing.T) {
 	ctx := context.Background()
 
@@ -601,6 +713,15 @@ func TestFileInstanceStoreScopeAndFailClosed(t *testing.T) {
 		stillThere, err := unscoped.Current(ctx, "sb-other-pod")
 		require.NoError(t, err)
 		require.NotNil(t, stillThere)
+
+		// Commit refuses to overwrite an out-of-scope record sharing the same UID.
+		collide := testFullRecord(root, "sb-other-pod")
+		err = scoped.Commit(ctx, collide)
+		require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
+		preserved, err := unscoped.Current(ctx, "sb-other-pod")
+		require.NoError(t, err)
+		require.Equal(t, "pod-2", preserved.Config.Identity.FastletPodUID)
+		require.Equal(t, otherPod.PID, preserved.PID)
 	})
 
 	failCases := []struct {
@@ -736,12 +857,26 @@ func TestFileInstanceStoreIdentityFenceTerminalRecordAndConcurrency(t *testing.T
 	require.Equal(t, directvm.InstancePhaseTerminalFailed, listed[0].Phase)
 	require.True(t, listed[0].ResourcesReleased)
 
-	// Stale identity cannot FindExact or Forget, and original disk record stays intact.
+	// Stale identity cannot FindExact, Commit over, or Forget; original disk record stays intact.
 	stale := id
 	stale.AssignmentAttempt--
 	found, err := store.FindExact(ctx, stale)
 	require.NoError(t, err)
 	require.Nil(t, found)
+
+	staleRec := term
+	staleRec.Config.Identity = stale
+	staleRec.Attempt.Identity = stale
+	err = store.Commit(ctx, staleRec)
+	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
+
+	newer := id
+	newer.InstanceGeneration++
+	newerRec := term
+	newerRec.Config.Identity = newer
+	newerRec.Attempt.Identity = newer
+	err = store.Commit(ctx, newerRec)
+	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
 
 	err = store.Forget(ctx, stale)
 	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
@@ -749,9 +884,11 @@ func TestFileInstanceStoreIdentityFenceTerminalRecordAndConcurrency(t *testing.T
 	require.NoError(t, err)
 	require.NotNil(t, stillPresent)
 
-	// Exact identity forgets and removes directory; repeat Forget stays idempotent.
+	// Exact identity forgets and removes directory; new identity can now Commit.
 	require.NoError(t, store.Forget(ctx, id))
-	require.NoError(t, store.Forget(ctx, id))
+	require.NoError(t, store.Commit(ctx, newerRec))
+	require.NoError(t, store.Forget(ctx, newer))
+	require.NoError(t, store.Forget(ctx, newer))
 	_, statErr := os.Stat(filepath.Join(root, sandboxStateDir, id.SandboxUID))
 	require.True(t, errors.Is(statErr, os.ErrNotExist))
 
@@ -875,6 +1012,101 @@ func TestFileInstanceStoreWithDirectVMCoordinator(t *testing.T) {
 	require.Empty(t, listed)
 }
 
+func TestFileInstanceStoreLegacyAdoptedNativeSupportsSnapshots(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+
+	id := testIdentity("sb-legacy-snap")
+	dir := filepath.Join(root, sandboxStateDir, id.SandboxUID)
+	diskPath := filepath.Join(dir, instanceRootfsName)
+	writeLegacyMeta(t, root, id.SandboxUID, SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "example.com/app:v1"},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "1", Memory: "512Mi", PIDs: 128},
+		},
+		Allocation: fastletapi.RuntimeAllocation{
+			Network: fastletapi.NetworkAllocation{SlotID: "slot-" + id.SandboxUID, IP: "10.244.0.21"},
+		},
+		Phase:      PhaseRunning,
+		PID:        6060,
+		APIAddress: filepath.Join(dir, "api.sock"),
+		CreatedAt:  1720000100,
+	})
+	require.NoError(t, os.WriteFile(diskPath, []byte("legacy-rootfs"), 0o600))
+
+	artifactsFake := &miniArtifactStore{}
+	storageFake := &miniStorage{}
+	vmmFake := &miniVMM{running: map[string]int{id.SandboxUID: 6060}}
+	netFake := &miniNetwork{slots: map[string]*fastletnetwork.Slot{
+		id.SandboxUID: {
+			ID: "slot-" + id.SandboxUID,
+			IP: "10.244.0.21",
+			Owner: fastletnetwork.Owner{
+				SandboxUID:         id.SandboxUID,
+				SandboxName:        id.Name,
+				SandboxNamespace:   id.Namespace,
+				InstanceGeneration: id.InstanceGeneration,
+				RuntimeInstanceID:  id.RuntimeInstanceID,
+				AssignmentAttempt:  id.AssignmentAttempt,
+			},
+		},
+	}}
+
+	store, err := NewFileInstanceStore(FileInstanceStoreConfig{
+		StateRoot: root,
+		PodUID:    "pod-1",
+		Namespace: "tenant-a",
+	})
+	require.NoError(t, err)
+	coord, err := directvm.New(directvm.Config{
+		PodUID:    "pod-1",
+		Namespace: "tenant-a",
+		StateRoot: root,
+		Artifacts: artifactsFake,
+		Storage:   storageFake,
+		Store:     store,
+		VMM:       vmmFake,
+		VMMState:  vmmFake,
+		Network:   netFake,
+		NodeCapabilities: runtimecontract.NodeCapabilities{
+			RootfsOnlySnapshots: true,
+		},
+	})
+	require.NoError(t, err)
+
+	recovered, err := coord.Recover(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	require.Equal(t, 1, storageFake.recoverCalls)
+	require.Equal(t, diskPath, storageFake.lastRecoveredPath)
+
+	// Both Full and RootfsOnly snapshots succeed against the adopted legacy disk.
+	resFull, err := coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		Identity:     &id,
+		SnapshotID:   "snap-full",
+		Kind:         fastletapi.SnapshotKindTemplate,
+		Mode:         fastletapi.SnapshotModeFull,
+		TemplateName: "app-v2",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, resFull.ManifestRef)
+	require.Equal(t, diskPath, vmmFake.lastCapturedDisk)
+
+	resRootfs, err := coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		Identity:     &id,
+		SnapshotID:   "snap-rootfs",
+		Kind:         fastletapi.SnapshotKindTemplate,
+		Mode:         fastletapi.SnapshotModeRootfsOnly,
+		TemplateName: "app-v3",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, resRootfs.ManifestRef)
+	require.Equal(t, 1, storageFake.cutCalls)
+}
+
 type miniArtifactStore struct {
 	recoverCalls int
 	releaseCalls int
@@ -902,8 +1134,12 @@ func (m *miniArtifactStore) ReleaseBoot(_ context.Context, _ directvm.VMRef) err
 	return nil
 }
 
-func (m *miniArtifactStore) PublishTemplate(_ context.Context, _ string, _ directvm.BootArtifact) (directvm.ArtifactRef, error) {
-	return directvm.ArtifactRef{}, nil
+func (m *miniArtifactStore) PublishTemplate(_ context.Context, name string, art directvm.BootArtifact) (directvm.ArtifactRef, error) {
+	return directvm.ArtifactRef{
+		Ref:    "s3://templates/" + name + "/manifest.json",
+		Digest: "sha256:tpl-" + art.SnapshotID,
+		Mode:   art.Mode,
+	}, nil
 }
 
 func (m *miniArtifactStore) PublishCheckpoint(_ context.Context, _ artifacts.CheckpointOwner, _ directvm.BootArtifact) (directvm.ArtifactRef, error) {
@@ -911,8 +1147,10 @@ func (m *miniArtifactStore) PublishCheckpoint(_ context.Context, _ artifacts.Che
 }
 
 type miniStorage struct {
-	recoverCalls int
-	releaseCalls int
+	recoverCalls      int
+	releaseCalls      int
+	cutCalls          int
+	lastRecoveredPath string
 }
 
 func (m *miniStorage) Prepare(_ context.Context, disk directvm.DiskRef, _ directvm.ArtifactRef) (directvm.DiskAttachment, error) {
@@ -921,6 +1159,7 @@ func (m *miniStorage) Prepare(_ context.Context, disk directvm.DiskRef, _ direct
 
 func (m *miniStorage) Recover(_ context.Context, disk directvm.DiskRef) (directvm.DiskAttachment, error) {
 	m.recoverCalls++
+	m.lastRecoveredPath = disk.Path
 	return directvm.DiskAttachment{Ref: disk, Path: disk.Path}, nil
 }
 
@@ -929,8 +1168,18 @@ func (m *miniStorage) Release(_ context.Context, _ directvm.DiskRef) error {
 	return nil
 }
 
+func (m *miniStorage) CutRootFS(_ context.Context, _ directvm.DiskRef, stagingDir string) (directvm.ArtifactRef, error) {
+	m.cutCalls++
+	return directvm.ArtifactRef{
+		Ref:    filepath.Join(stagingDir, instanceRootfsName),
+		Digest: "sha256:cut-rootfs",
+		Mode:   fastletapi.SnapshotModeRootfsOnly,
+	}, nil
+}
+
 type miniVMM struct {
-	running map[string]int
+	running          map[string]int
+	lastCapturedDisk string
 }
 
 func (m *miniVMM) Start(_ context.Context, spec directvm.VMStartSpec) error {
@@ -951,6 +1200,32 @@ func (m *miniVMM) Stop(_ context.Context, vm directvm.VMRef) error {
 }
 
 func (m *miniVMM) Cleanup(_ context.Context, _ directvm.VMRef) error {
+	return nil
+}
+
+func (m *miniVMM) Capture(ctx context.Context, spec directvm.CaptureSpec) (directvm.BootArtifact, error) {
+	m.lastCapturedDisk = spec.Disk.Path
+	art := directvm.BootArtifact{
+		SnapshotID:   spec.SnapshotID,
+		Mode:         spec.Mode,
+		Kind:         spec.Kind,
+		TemplateName: spec.TemplateName,
+	}
+	if spec.CutRootFS != nil {
+		rootfs, err := spec.CutRootFS(ctx, spec.StagingDir)
+		if err != nil {
+			return directvm.BootArtifact{}, err
+		}
+		art.Rootfs = rootfs
+	}
+	return art, nil
+}
+
+func (m *miniVMM) RecoverCapture(_ context.Context, _ directvm.VMRef) error {
+	return nil
+}
+
+func (m *miniVMM) Restore(_ context.Context, _ directvm.VMStartSpec, _ directvm.VMStateFiles) error {
 	return nil
 }
 

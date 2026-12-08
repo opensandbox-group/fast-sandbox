@@ -14,6 +14,7 @@ import (
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
@@ -25,6 +26,7 @@ const (
 	engineMetaVMMJailerPath     = "firecracker.vmm.jailerPath"
 	engineMetaDirtyPagesTracked = "firecracker.dirtyPagesTracked"
 	engineMetaBootCompatibility = "firecracker.bootCompatibility"
+	legacyOCIDiskProvider       = "oci"
 )
 
 var _ directvm.InstanceStore = (*FileInstanceStore)(nil)
@@ -203,25 +205,46 @@ func (s *FileInstanceStore) Commit(ctx context.Context, record directvm.Instance
 	if err != nil {
 		return err
 	}
-	// Load any existing valid state for the same identity so in-place upgrades
-	// preserve Firecracker-private fields across DirectVM commits. A corrupt
-	// existing meta.json fails closed rather than silently overwriting it.
-	var existing *SandboxState
-	if loaded, loadErr := loadState(directory); loadErr == nil {
-		existing = loaded
-	} else if !errors.Is(loadErr, os.ErrNotExist) {
-		return fmt.Errorf("read existing sandbox %s state in %s before commit: %w", uid, directory, loadErr)
+	// Refuse to overwrite a corrupt, out-of-scope, or different-identity
+	// attempt on disk; callers must explicitly Forget the previous attempt
+	// before committing a new runtime identity for the same SandboxUID.
+	existing, err := readStateLocked(directory, uid)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		if _, err := sandboxStateToRecord(existing, directory); err != nil {
+			return err
+		}
+		if !s.inScope(existing.Config.Identity) {
+			return fmt.Errorf("%w: refusing to overwrite out-of-scope sandbox %s in %s (recorded pod=%q ns=%q, store pod=%q ns=%q)",
+				directvm.ErrIdentityMismatch, uid, directory,
+				existing.Config.Identity.FastletPodUID, existing.Config.Identity.Namespace,
+				s.podUID, s.namespace)
+		}
+		if !runtimecontract.SameRuntimeIdentity(existing.Config.Identity, record.Config.Identity) {
+			return fmt.Errorf("%w: refusing to overwrite sandbox %s in %s (recorded %s != requested %s)",
+				directvm.ErrIdentityMismatch, uid, directory,
+				formatIdentitySummary(existing.Config.Identity), formatIdentitySummary(record.Config.Identity))
+		}
 	}
 
+	createdDir := existing == nil
 	directory, err = ensureSandboxDir(s.stateRoot, uid)
 	if err != nil {
 		return fmt.Errorf("ensure sandbox %s directory: %w", uid, err)
 	}
 	state, err := recordToSandboxState(record, existing)
 	if err != nil {
+		if createdDir {
+			_ = os.Remove(directory)
+		}
 		return err
 	}
 	if err := writeSandboxState(directory, state, shouldSyncRecord(record)); err != nil {
+		if createdDir {
+			_ = os.Remove(directory)
+		}
 		return fmt.Errorf("write sandbox %s state in %s: %w", uid, directory, err)
 	}
 	return nil
@@ -502,6 +525,15 @@ func legacyStateToRecord(state *SandboxState, directory string) (directvm.Instan
 	}
 
 	source := deriveLegacySource(state.Config.Desired)
+	prepared := deriveLegacyPreparedBoot(state, source)
+	separateDisk, attachedDisk := deriveLegacyDiskAttachment(state, directory, source, resourcesReleased)
+	if attachedDisk != nil {
+		if prepared == nil {
+			prepared = &directvm.PreparedBoot{Source: source}
+		}
+		prepared.AttachedRootDisk = attachedDisk
+	}
+
 	record := directvm.InstanceRecord{
 		Attempt: directvm.VMRef{
 			Identity:        state.Config.Identity,
@@ -512,7 +544,8 @@ func legacyStateToRecord(state *SandboxState, directory string) (directvm.Instan
 		Config:              state.Config,
 		Phase:               phase,
 		Source:              source,
-		Prepared:            deriveLegacyPreparedBoot(state, source),
+		Prepared:            prepared,
+		SeparateDisk:        separateDisk,
 		Allocation:          state.Allocation,
 		PID:                 state.PID,
 		CreatedAt:           state.CreatedAt,
@@ -523,6 +556,75 @@ func legacyStateToRecord(state *SandboxState, directory string) (directvm.Instan
 		ResourcesReleased:   resourcesReleased,
 	}
 	return record, nil
+}
+
+// deriveLegacyDiskAttachment reconstructs the writable root disk from a legacy
+// Firecracker layout so adopted VMs keep snapshot and teardown disk ownership.
+// Native file-backed rootfs.img maps to SeparateDisk (owned by InstanceStorage);
+// OCI/OverlayBD rootfs.dev maps to AttachedRootDisk (owned by ArtifactStore).
+func deriveLegacyDiskAttachment(
+	state *SandboxState,
+	directory string,
+	source directvm.ArtifactRef,
+	resourcesReleased bool,
+) (separate, attached *directvm.DiskAttachment) {
+	if resourcesReleased {
+		return nil, nil
+	}
+	isOCI := strings.HasPrefix(source.Ref, ocitemplate.Prefix) ||
+		(state.BootMachine != nil && filepath.Base(state.BootMachine.RootfsDrivePath) == rootfsDeviceName)
+	if isOCI {
+		for _, candidate := range legacyDiskCandidates(state, directory, rootfsDeviceName) {
+			info, err := os.Lstat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			device := candidate
+			if info.Mode()&os.ModeSymlink != 0 {
+				if target, linkErr := os.Readlink(candidate); linkErr == nil && target != "" {
+					device = target
+				}
+			}
+			return nil, &directvm.DiskAttachment{
+				Ref: directvm.DiskRef{
+					Identity: state.Config.Identity,
+					Path:     candidate,
+					Device:   device,
+					Provider: legacyOCIDiskProvider,
+				},
+				Path: candidate,
+			}
+		}
+		return nil, nil
+	}
+	for _, candidate := range legacyDiskCandidates(state, directory, instanceRootfsName) {
+		info, err := os.Stat(candidate)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		return &directvm.DiskAttachment{
+			Ref: directvm.DiskRef{
+				Identity: state.Config.Identity,
+				Path:     candidate,
+				Provider: captureBackendNative,
+			},
+			Path: candidate,
+		}, nil
+	}
+	return nil, nil
+}
+
+func legacyDiskCandidates(state *SandboxState, directory, filename string) []string {
+	candidates := make([]string, 0, 2)
+	if state.APIAddress != "" {
+		// Covers both jailed (<jailRoot>/api.sock) and unjailed (<sandboxDir>/api.sock).
+		candidates = append(candidates, filepath.Join(filepath.Dir(state.APIAddress), filename))
+	}
+	fallback := filepath.Join(directory, filename)
+	if len(candidates) == 0 || candidates[0] != fallback {
+		candidates = append(candidates, fallback)
+	}
+	return candidates
 }
 
 func deriveLegacySource(desired fastletapi.SandboxDesiredSpec) directvm.ArtifactRef {
