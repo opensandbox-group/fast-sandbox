@@ -624,7 +624,9 @@ func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout,
 		if output, e := importer.CombinedOutput(); e != nil {
 			return nil, fmt.Errorf("import checkpoint rootfs: %w: %s", e, output)
 		}
-		if output, e := exec.CommandContext(ctx, global.overlaybdCommit, "-f", "-z", "--commit_sealed", rawLayer, compressed).CombinedOutput(); e != nil {
+		args := append([]string{"-f"}, overlaybdCommitCompressArgs("rootfs")...)
+		args = append(args, "--commit_sealed", rawLayer, compressed)
+		if output, e := exec.CommandContext(ctx, global.overlaybdCommit, args...).CombinedOutput(); e != nil {
 			return nil, fmt.Errorf("compress checkpoint rootfs: %w: %s", e, output)
 		}
 	}

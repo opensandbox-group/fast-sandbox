@@ -27,35 +27,41 @@ const (
 	defaultOverlaybdResize = "/opt/overlaybd/bin/overlaybd-resize"
 	// overlaybd-merge validates this service config path at argument parsing
 	// even when a custom one is passed, so it must exist on the pack host.
-	defaultOverlaybdServiceConfig = "/etc/overlaybd/overlaybd.json"
-	defaultConvertor              = "/opt/overlaybd/snapshotter/convertor"
-	defaultBuildWorkDir           = "/var/lib/fsb-vm/builds"
-	defaultBuildOutputDir         = "/var/lib/fsb-vm/artifacts"
+	defaultOverlaybdServiceConfig     = "/etc/overlaybd/overlaybd.json"
+	defaultConvertor                  = "/opt/overlaybd/snapshotter/convertor"
+	defaultBuildWorkDir               = "/var/lib/fsb-vm/builds"
+	defaultBuildOutputDir             = "/var/lib/fsb-vm/artifacts"
+	defaultOverlaybdSnapfilesCommitBS = 64
+	defaultOverlaybdRootfsCommitBS    = 16
+	defaultOverlaybdCommitThreads     = 4
 )
 
 // config holds the resolved global options shared by every subcommand. It is
 // populated from the root command's persistent flags before RunE fires.
 type config struct {
-	ublkdSocket               string
-	credFile                  string
-	kernelDir                 string
-	stateDir                  string
-	manifestCacheDir          string
-	blobCacheDir              string
-	blobCacheMaxBytes         int64
-	runtimeDir                string
-	firecrackerBin            string
-	vmmDir                    string
-	overlaybdCreate           string
-	overlaybdCommit           string
-	overlaybdMerge            string
-	overlaybdResize           string
-	overlaybdServiceConfig    string
-	convertor                 string
-	buildWorkDir              string
-	buildOutputDir            string
-	plainHTTP                 bool
-	rejectCredentialConflicts bool
+	ublkdSocket                string
+	credFile                   string
+	kernelDir                  string
+	stateDir                   string
+	manifestCacheDir           string
+	blobCacheDir               string
+	blobCacheMaxBytes          int64
+	runtimeDir                 string
+	firecrackerBin             string
+	vmmDir                     string
+	overlaybdCreate            string
+	overlaybdCommit            string
+	overlaybdMerge             string
+	overlaybdResize            string
+	overlaybdServiceConfig     string
+	overlaybdSnapfilesCommitBS int
+	overlaybdRootfsCommitBS    int
+	overlaybdCommitThreads     int
+	convertor                  string
+	buildWorkDir               string
+	buildOutputDir             string
+	plainHTTP                  bool
+	rejectCredentialConflicts  bool
 }
 
 // global is the process-wide configuration bound to the persistent flags.
@@ -110,6 +116,15 @@ func (c *config) absolutize() error {
 	if c.blobCacheMaxBytes < 0 {
 		return fmt.Errorf("blob-cache-max-bytes must be nonnegative")
 	}
+	if err := validateOverlaybdCommitBlockSize("overlaybd-snapfiles-commit-bs", c.overlaybdSnapfilesCommitBS); err != nil {
+		return err
+	}
+	if err := validateOverlaybdCommitBlockSize("overlaybd-rootfs-commit-bs", c.overlaybdRootfsCommitBS); err != nil {
+		return err
+	}
+	if c.overlaybdCommitThreads < 1 {
+		return fmt.Errorf("overlaybd-commit-threads must be at least 1, got %d", c.overlaybdCommitThreads)
+	}
 	for _, path := range []*string{&c.credFile, &c.kernelDir, &c.stateDir, &c.runtimeDir, &c.buildWorkDir, &c.buildOutputDir} {
 		absolute, err := filepath.Abs(*path)
 		if err != nil {
@@ -146,6 +161,9 @@ func init() {
 	flags.StringVar(&global.overlaybdMerge, "overlaybd-merge", defaultOverlaybdMerge, "overlaybd-merge binary path")
 	flags.StringVar(&global.overlaybdResize, "overlaybd-resize", defaultOverlaybdResize, "overlaybd-resize binary path")
 	flags.StringVar(&global.overlaybdServiceConfig, "overlaybd-service-config", defaultOverlaybdServiceConfig, "overlaybd service config path created for overlaybd-merge when missing")
+	flags.IntVar(&global.overlaybdSnapfilesCommitBS, "overlaybd-snapfiles-commit-bs", defaultOverlaybdSnapfilesCommitBS, "zfile compression block size in KiB for snapfiles layers [4|8|16|32|64]")
+	flags.IntVar(&global.overlaybdRootfsCommitBS, "overlaybd-rootfs-commit-bs", defaultOverlaybdRootfsCommitBS, "zfile compression block size in KiB for rootfs layers [4|8|16|32|64]")
+	flags.IntVar(&global.overlaybdCommitThreads, "overlaybd-commit-threads", defaultOverlaybdCommitThreads, "worker threads passed to overlaybd-commit --compress_threads")
 	flags.StringVar(&global.convertor, "overlaybd-convertor", defaultConvertor, "overlaybd userspace convertor binary path")
 	flags.StringVar(&global.buildWorkDir, "build-work-dir", defaultBuildWorkDir, "temporary build directory root (build command)")
 	flags.StringVar(&global.buildOutputDir, "build-output-dir", defaultBuildOutputDir, "artifact output directory root (build command)")

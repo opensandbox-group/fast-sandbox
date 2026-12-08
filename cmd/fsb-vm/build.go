@@ -809,7 +809,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 func sealUpper(ctx context.Context, layout artifactLayout, workDir, stage string, compress bool) (ocispec.Descriptor, error) {
 	data, index := buildUpperPaths(workDir, stage)
 	layerPath := filepath.Join(workDir, stage+".layer")
-	if err := commitLayer(ctx, data, index, layerPath, compress); err != nil {
+	if err := commitLayerWithStage(ctx, stage, data, index, layerPath, compress); err != nil {
 		return ocispec.Descriptor{}, err
 	}
 	desc, err := installCommittedLayer(layout, layerPath, compress)

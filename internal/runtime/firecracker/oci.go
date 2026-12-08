@@ -114,8 +114,18 @@ func (d *Driver) fsbArgsWithPlainHTTP(plainHTTP bool) []string {
 	if plainHTTP {
 		args = append(args, "--plain-http")
 	}
-	if budget := os.Getenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES"); budget != "" {
-		args = append(args, "--blob-cache-max-bytes", budget)
+	for _, entry := range []struct {
+		env  string
+		flag string
+	}{
+		{"FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES", "--blob-cache-max-bytes"},
+		{"FAST_SANDBOX_OVERLAYBD_SNAPFILES_COMMIT_BS", "--overlaybd-snapfiles-commit-bs"},
+		{"FAST_SANDBOX_OVERLAYBD_ROOTFS_COMMIT_BS", "--overlaybd-rootfs-commit-bs"},
+		{"FAST_SANDBOX_OVERLAYBD_COMMIT_THREADS", "--overlaybd-commit-threads"},
+	} {
+		if value := strings.TrimSpace(os.Getenv(entry.env)); value != "" {
+			args = append(args, entry.flag, value)
+		}
 	}
 	return args
 }

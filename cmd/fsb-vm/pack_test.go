@@ -415,7 +415,7 @@ func TestPackRecoveryFencesLateAddBeforeReleasingFiles(t *testing.T) {
 // layer files named by the merge config into the output.
 func squashTestStubs(t *testing.T, dir string) {
 	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "overlaybd-commit"), []byte("#!/bin/sh\nhead -c 128 /dev/urandom > \"$5\"\n"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "overlaybd-commit"), []byte("#!/bin/sh\neval \"out=\\${$#}\"\nhead -c 128 /dev/urandom > \"$out\"\n"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "overlaybd-merge"), []byte(`#!/bin/sh
 if [ "$#" -ne 2 ] || [ ! -f "$1" ]; then
   echo "usage: overlaybd-merge <config> <out>" >&2
@@ -930,7 +930,7 @@ func TestPackRunsRootfsAndSnapfilesConcurrentlyWithInputOverrides(t *testing.T) 
 
 	commitScript := fmt.Sprintf(`#!/bin/sh
 set -eu
-out="$5"
+eval "out=\${$#}"
 case "$out" in
   *rootfs.zfile)
     : > %q
@@ -1012,7 +1012,7 @@ func TestPackDefersSnapfilesCompactionUntilRootfsFinishes(t *testing.T) {
 
 	commitScript := fmt.Sprintf(`#!/bin/sh
 set -eu
-out="$5"
+eval "out=\${$#}"
 case "$out" in
   *rootfs.zfile)
     sleep 0.08
@@ -1115,4 +1115,52 @@ func TestSnapfilesMkfsAndMountOptions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"-t", "ext4", "-o", "rw,noatime,barrier=0,nodev,nosuid", "/dev/ublkb9", mnt},
 		strings.Split(strings.TrimSpace(string(rawMount)), "\n"))
+}
+
+func TestOverlaybdCommitStageOptionsAndValidation(t *testing.T) {
+	previous := global
+	t.Cleanup(func() { global = previous })
+
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "commit.args")
+	stub := filepath.Join(dir, "overlaybd-commit")
+	require.NoError(t, os.WriteFile(stub, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\n", argsFile)), 0o755))
+	global.overlaybdCommit = stub
+	global.overlaybdSnapfilesCommitBS = 0
+	global.overlaybdRootfsCommitBS = 0
+	global.overlaybdCommitThreads = 0
+
+	require.NoError(t, commitLayerWithStage(context.Background(), "snapfiles", "data", "index", "out.layer", true))
+	raw, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.Equal(t, []string{"-f", "-z", "--bs", "64", "--compress_threads", "4", "data", "index", "out.layer"},
+		strings.Split(strings.TrimSpace(string(raw)), "\n"))
+
+	require.NoError(t, commitLayerWithStage(context.Background(), "rootfs", "data", "index", "out.layer", true))
+	raw, err = os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.Equal(t, []string{"-f", "-z", "--bs", "16", "--compress_threads", "4", "data", "index", "out.layer"},
+		strings.Split(strings.TrimSpace(string(raw)), "\n"))
+
+	global.overlaybdSnapfilesCommitBS = 32
+	global.overlaybdRootfsCommitBS = 32
+	global.overlaybdCommitThreads = 8
+	require.NoError(t, commitLayerWithStage(context.Background(), "rootfs", "data", "index", "out.layer", true))
+	raw, err = os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.Equal(t, []string{"-f", "-z", "--bs", "32", "--compress_threads", "8", "data", "index", "out.layer"},
+		strings.Split(strings.TrimSpace(string(raw)), "\n"))
+
+	require.NoError(t, commitLayerWithStage(context.Background(), "snapfiles", "data", "index", "out.layer", false))
+	raw, err = os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.Equal(t, []string{"-f", "data", "index", "out.layer"},
+		strings.Split(strings.TrimSpace(string(raw)), "\n"))
+
+	for _, valid := range []int{4, 8, 16, 32, 64} {
+		require.NoError(t, validateOverlaybdCommitBlockSize("test", valid))
+	}
+	for _, invalid := range []int{0, 2, 12, 48, 128} {
+		require.Error(t, validateOverlaybdCommitBlockSize("test", invalid))
+	}
 }

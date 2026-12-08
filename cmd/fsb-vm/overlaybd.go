@@ -302,14 +302,54 @@ func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent
 	return writeConfig(filepath.Join(workDir, snapfilesConfigName), config)
 }
 
-// commitLayer seals a writable upper (data/index) into a read-only layer
-// file via overlaybd-commit. compress selects zfile compression (-z, lz4 by
-// default). A stale output path is removed first (overlaybd-commit opens the
-// output O_EXCL; -f unlinks it).
+func validateOverlaybdCommitBlockSize(flagName string, bs int) error {
+	if bs < 4 || bs > 64 || bs&(bs-1) != 0 {
+		return fmt.Errorf("%s must be a power of two between 4 and 64 KiB, got %d", flagName, bs)
+	}
+	return nil
+}
+
+func effectiveCommitBlockSizeKB(stage string) int {
+	if stage == "snapfiles" {
+		if global.overlaybdSnapfilesCommitBS > 0 {
+			return global.overlaybdSnapfilesCommitBS
+		}
+		return defaultOverlaybdSnapfilesCommitBS
+	}
+	if global.overlaybdRootfsCommitBS > 0 {
+		return global.overlaybdRootfsCommitBS
+	}
+	return defaultOverlaybdRootfsCommitBS
+}
+
+func effectiveCommitThreads() int {
+	if global.overlaybdCommitThreads > 0 {
+		return global.overlaybdCommitThreads
+	}
+	return defaultOverlaybdCommitThreads
+}
+
+func overlaybdCommitCompressArgs(stage string) []string {
+	return []string{
+		"-z",
+		"--bs", strconv.Itoa(effectiveCommitBlockSizeKB(stage)),
+		"--compress_threads", strconv.Itoa(effectiveCommitThreads()),
+	}
+}
+
+// commitLayer seals a rootfs writable upper (data/index) into a read-only layer
+// file via overlaybd-commit.
 func commitLayer(ctx context.Context, dataFile, indexFile, outputPath string, compress bool) error {
+	return commitLayerWithStage(ctx, "rootfs", dataFile, indexFile, outputPath, compress)
+}
+
+// commitLayerWithStage seals a writable upper (data/index) into a read-only
+// layer file via overlaybd-commit, selecting stage-specific zfile block size
+// and worker threads when compress is true.
+func commitLayerWithStage(ctx context.Context, stage, dataFile, indexFile, outputPath string, compress bool) error {
 	arguments := []string{"-f"}
 	if compress {
-		arguments = append(arguments, "-z")
+		arguments = append(arguments, overlaybdCommitCompressArgs(stage)...)
 	}
 	arguments = append(arguments, dataFile, indexFile, outputPath)
 	command := exec.CommandContext(ctx, global.overlaybdCommit, arguments...)
