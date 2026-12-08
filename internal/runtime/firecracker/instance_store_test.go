@@ -780,6 +780,24 @@ func TestFileInstanceStoreScopeAndFailClosed(t *testing.T) {
 			},
 		},
 		{
+			name: "diverged-top-level-and-direct-phase",
+			setup: func(t *testing.T, root, uid string) {
+				dir, err := ensureSandboxDir(root, uid)
+				require.NoError(t, err)
+				state := SandboxState{
+					Config: fastletapi.RuntimeSandboxConfig{Identity: testIdentity(uid)},
+					Phase:  PhaseFailed,
+					Direct: &directInstanceEnvelope{
+						Attempt: directvm.VMRef{Identity: testIdentity(uid)},
+						Phase:   directvm.InstancePhaseRunning,
+					},
+				}
+				raw, err := json.Marshal(&state)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(metaPath(dir), raw, 0o600))
+			},
+		},
+		{
 			name: "mismatched-directory-uid",
 			setup: func(t *testing.T, root, uid string) {
 				writeLegacyMeta(t, root, uid, SandboxState{

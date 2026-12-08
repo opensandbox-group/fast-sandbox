@@ -453,8 +453,13 @@ func sandboxStateToRecord(stateRoot string, state *SandboxState, directory strin
 
 func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.InstanceRecord, error) {
 	env := state.Direct
-	if _, err := instancePhaseToVMPhase(env.Phase); err != nil {
+	expectedVMPhase, err := instancePhaseToVMPhase(env.Phase)
+	if err != nil {
 		return directvm.InstanceRecord{}, fmt.Errorf("invalid direct record in %s: %w", directory, err)
+	}
+	if expectedVMPhase != state.Phase {
+		return directvm.InstanceRecord{}, fmt.Errorf("%w: direct phase %q (expected top-level %q) diverges from top-level phase %q in %s",
+			ErrInvalidConfig, env.Phase, expectedVMPhase, state.Phase, directory)
 	}
 	if env.Attempt.Identity.SandboxUID != "" &&
 		!runtimecontract.SameRuntimeIdentity(env.Attempt.Identity, state.Config.Identity) {
