@@ -71,3 +71,11 @@ func runtimeCreatedPhase(phase string) bool {
 		return false
 	}
 }
+
+// runtimeLiveRecoveryPhase covers every created phase plus
+// sandboxStateRuntimeUnavailable so live recovery, route suspension, and
+// terminal Action failures still apply while a live attempt is temporarily
+// unverified.
+func runtimeLiveRecoveryPhase(phase string) bool {
+	return runtimeCreatedPhase(phase) || phase == sandboxStateRuntimeUnavailable
+}

@@ -616,7 +616,7 @@ func (m *SandboxManager) preserveExitedRuntimeWithObservation(ctx context.Contex
 }
 
 func canPreserveConfirmedExit(phase string) bool {
-	return runtimeCreatedPhase(phase) || phase == sandboxStateRuntimeUnavailable || phase == sandboxStateRuntimeExited
+	return runtimeLiveRecoveryPhase(phase) || phase == sandboxStateRuntimeExited
 }
 
 // markRuntimeUnavailable transitions a live Sandbox into
@@ -629,7 +629,7 @@ func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID s
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxID]
 	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) ||
-		m.terminalFailureWorkers[sandboxID] == metadata {
+		metadata.RecoveryRequired || m.terminalFailureWorkers[sandboxID] == metadata {
 		m.mu.Unlock()
 		return
 	}
@@ -652,13 +652,13 @@ func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID s
 // markRuntimeExited records a confirmed exit for backends without
 // TerminalFailureHandler (such as containerd) so route reconciliation omits
 // the exited Sandbox without revoking healthy siblings, while admission
-// capacity remains charged until DeleteSandbox cleans it up.
-func (m *SandboxManager) markRuntimeExited(sandboxID string, identity fastletapi.SandboxIdentity, message string) {
+// capacity remains charged until DeleteSandbox cleans it up. When
+// withdrawRoute is true it also removes any live proxy route immediately.
+func (m *SandboxManager) markRuntimeExited(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, withdrawRoute bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	metadata := m.sandboxes[sandboxID]
-	if metadata == nil || metadata.Config.Identity != identity ||
-		(!runtimeCreatedPhase(metadata.Phase) && metadata.Phase != sandboxStateRuntimeUnavailable) {
+	if metadata == nil || metadata.Config.Identity != identity || !runtimeLiveRecoveryPhase(metadata.Phase) {
+		m.mu.Unlock()
 		return
 	}
 	m.cancelDataPlaneReconcileLocked(metadata)
@@ -667,6 +667,13 @@ func (m *SandboxManager) markRuntimeExited(sandboxID string, identity fastletapi
 	m.runtimeMessages[sandboxID] = message
 	m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateRuntimeExited, message)
 	m.signalReadinessChangedLocked()
+	m.mu.Unlock()
+	if withdrawRoute {
+		if err := m.removeRoute(ctx, metadata); err != nil {
+			m.MarkProxyRouteUnavailable()
+			klog.FromContext(ctx).Error(err, "cannot withdraw route for exited Sandbox", "sandboxUID", sandboxID)
+		}
+	}
 }
 
 func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected *SandboxMetadata) {
@@ -846,7 +853,7 @@ func (m *SandboxManager) applyInspectedObservation(
 		if m.caps.TerminalFailure != nil {
 			m.preserveExitedRuntimeWithObservation(ctx, sandboxID, identity, exitMsg, obs.State)
 		} else {
-			m.markRuntimeExited(sandboxID, identity, exitMsg)
+			m.markRuntimeExited(ctx, sandboxID, identity, exitMsg, true)
 		}
 		return runtimeObs, dataPlaneObs
 	}
@@ -862,11 +869,15 @@ func (m *SandboxManager) applyInspectedObservation(
 		}
 	}
 	if runtimeObs.State == fastletapi.RuntimeStateReady && !obs.VerifiedRunning() {
-		msg := obs.Message
-		if msg == "" {
-			msg = string(obs.State)
+		// When RecoveryRequired is active, LiveRecovery owns the readiness
+		// fence and route suspension; do not overwrite the phase.
+		if !inspected.RecoveryRequired {
+			msg := obs.Message
+			if msg == "" {
+				msg = string(obs.State)
+			}
+			m.markRuntimeUnavailable(ctx, sandboxID, identity, msg, true)
 		}
-		m.markRuntimeUnavailable(ctx, sandboxID, identity, msg, true)
 		runtimeObs.State = fastletapi.RuntimeStateUnavailable
 		dataPlaneObs.State = fastletapi.DataPlaneStateUnavailable
 		if dataPlaneObs.Message == "" {

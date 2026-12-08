@@ -231,7 +231,7 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachment fastletaction.Attachment, handlerName, message string) {
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxUID]
-	if metadata == nil || actionAttachmentID(metadata) != attachment.ID || !runtimeCreatedPhase(metadata.Phase) {
+	if metadata == nil || actionAttachmentID(metadata) != attachment.ID || !runtimeLiveRecoveryPhase(metadata.Phase) {
 		m.mu.Unlock()
 		return
 	}
