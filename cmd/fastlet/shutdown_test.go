@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -13,8 +14,6 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
-	"fast-sandbox/internal/dataplane/fastletproxy"
-	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
@@ -92,14 +91,17 @@ func (nopNetworkDriver) Validate(context.Context, *fastletnetwork.Slot) error { 
 func (nopNetworkDriver) Destroy(context.Context, *fastletnetwork.Slot) error  { return nil }
 
 type fastletTestHarness struct {
-	recorder        *shutdownRecorder
-	runtime         *baseShutdownDriver
-	driver          runtimecontract.Driver
-	networkManager  *fastletnetwork.Manager
-	deps            fastletDeps
-	tracingCloseErr error
-	networkStopErr  error
-	sandboxCloseErr error
+	recorder                 *shutdownRecorder
+	runtime                  *baseShutdownDriver
+	driver                   runtimecontract.Driver
+	networkManager           *fastletnetwork.Manager
+	backgroundCtx            context.Context
+	backgroundLoopsStarted   int
+	backgroundCanceledOnStop bool
+	deps                     fastletDeps
+	tracingCloseErr          error
+	networkStopErr           error
+	sandboxCloseErr          error
 }
 
 func newFastletTestHarness(t *testing.T) *fastletTestHarness {
@@ -190,15 +192,27 @@ func newFastletTestHarness(t *testing.T) *fastletTestHarness {
 			return fastletsandbox.NewSandboxManagerWithConfig(rt, cfg)
 		},
 		closeSandboxManager: func(manager *fastletsandbox.SandboxManager) error {
+			if h.backgroundCtx != nil {
+				h.backgroundCanceledOnStop = errors.Is(h.backgroundCtx.Err(), context.Canceled)
+			}
 			recorder.record("sandboxManager")
 			return errors.Join(manager.Close(), h.sandboxCloseErr)
 		},
-		startBackgroundLoops: func(context.Context, *fastletsandbox.SandboxManager, *fastletproxy.ControlClient, *fastletaction.Manager, *fastletsettings.ResourceAdmissionSettings, string, bool, *podcgroup.RuntimeManager) {
-		},
 		newAuthenticator: func() (*fastletauth.Authenticator, string, error) {
-			return nil, "https://issuer.test", nil
+			return &fastletauth.Authenticator{}, "https://issuer.test", nil
 		},
-		startServer: func(string, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
+		listen: func(string) (net.Listener, error) {
+			return nil, nil
+		},
+		startBackgroundLoops: func(ctx context.Context, _ backgroundLoopConfig) func() {
+			h.backgroundLoopsStarted++
+			h.backgroundCtx = ctx
+			return func() {
+				assert.ErrorIs(t, ctx.Err(), context.Canceled, "background loop context must be canceled before waiting")
+				recorder.record("backgroundLoops")
+			}
+		},
+		serveServer: func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
 			return nil
 		},
 	}
@@ -211,7 +225,8 @@ func TestRunNormalShutdownClosesResourcesInLIFOOrderOnce(t *testing.T) {
 	err := runWithDeps(context.Background(), h.deps)
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"sandboxManager", "networkManager", "runtime", "tracing"}, h.recorder.snapshot())
+	assert.Equal(t, []string{"backgroundLoops", "sandboxManager", "networkManager", "runtime", "tracing"}, h.recorder.snapshot())
+	assert.True(t, h.backgroundCanceledOnStop, "runCtx must be canceled before sandboxManager cleanup runs")
 	assert.Equal(t, 1, h.runtime.closeCount(), "runtime.Close must be called exactly once")
 	require.NotNil(t, h.networkManager)
 	assert.ErrorIs(t, h.networkManager.Initialize(context.Background()), context.Canceled, "networkManager must be stopped")
@@ -221,12 +236,14 @@ func TestRunStartupFailuresRollBackOpenedResources(t *testing.T) {
 	boom := errors.New("boom")
 
 	cases := []struct {
-		name               string
-		configure          func(*fastletTestHarness)
-		wantErr            error
-		wantClosed         []string
-		wantRuntimeCloses  int
-		wantNetworkStopped bool
+		name                   string
+		configure              func(*fastletTestHarness)
+		wantErr                error
+		wantErrContains        string
+		wantClosed             []string
+		wantRuntimeCloses      int
+		wantNetworkStopped     bool
+		wantBackgroundLoopsRun int
 	}{
 		{
 			name: "tracing configure fails",
@@ -269,6 +286,20 @@ func TestRunStartupFailuresRollBackOpenedResources(t *testing.T) {
 				}
 			},
 			wantErr:           boom,
+			wantClosed:        []string{"runtime", "tracing"},
+			wantRuntimeCloses: 1,
+		},
+		{
+			name: "node cleanup capability missing",
+			configure: func(h *fastletTestHarness) {
+				baseLoad := h.deps.loadStartupSettings
+				h.deps.loadStartupSettings = func() (fastletStartupSettings, error) {
+					settings, err := baseLoad()
+					settings.runtimePlan.Profile.ResidualProcess = runtimecatalog.ResidualProcessFirecracker
+					return settings, err
+				}
+			},
+			wantErr:           runtimecontract.ErrUnsupportedRuntime,
 			wantClosed:        []string{"runtime", "tracing"},
 			wantRuntimeCloses: 1,
 		},
@@ -351,16 +382,41 @@ func TestRunStartupFailuresRollBackOpenedResources(t *testing.T) {
 			wantNetworkStopped: true,
 		},
 		{
-			name: "server fails",
+			name: "nil authenticator fails closed",
 			configure: func(h *fastletTestHarness) {
-				h.deps.startServer = func(string, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
-					return boom
+				h.deps.newAuthenticator = func() (*fastletauth.Authenticator, string, error) {
+					return nil, "https://issuer.test", nil
+				}
+			},
+			wantErrContains:    "authenticator is nil",
+			wantClosed:         []string{"sandboxManager", "networkManager", "runtime", "tracing"},
+			wantRuntimeCloses:  1,
+			wantNetworkStopped: true,
+		},
+		{
+			name: "listener bind fails before starting background loops",
+			configure: func(h *fastletTestHarness) {
+				h.deps.listen = func(string) (net.Listener, error) {
+					return nil, boom
 				}
 			},
 			wantErr:            boom,
 			wantClosed:         []string{"sandboxManager", "networkManager", "runtime", "tracing"},
 			wantRuntimeCloses:  1,
 			wantNetworkStopped: true,
+		},
+		{
+			name: "server fails",
+			configure: func(h *fastletTestHarness) {
+				h.deps.serveServer = func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
+					return boom
+				}
+			},
+			wantErr:                boom,
+			wantClosed:             []string{"backgroundLoops", "sandboxManager", "networkManager", "runtime", "tracing"},
+			wantRuntimeCloses:      1,
+			wantNetworkStopped:     true,
+			wantBackgroundLoopsRun: 1,
 		},
 		{
 			name: "profile without fastlet netns skips network cleanup safely",
@@ -388,9 +444,14 @@ func TestRunStartupFailuresRollBackOpenedResources(t *testing.T) {
 
 			err := runWithDeps(context.Background(), h.deps)
 
-			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.ErrorContains(t, err, tc.wantErrContains)
+			}
 			assert.Equal(t, tc.wantClosed, h.recorder.snapshot())
 			assert.Equal(t, tc.wantRuntimeCloses, h.runtime.closeCount())
+			assert.Equal(t, tc.wantBackgroundLoopsRun, h.backgroundLoopsStarted)
 			if tc.wantNetworkStopped {
 				require.NotNil(t, h.networkManager)
 				assert.ErrorIs(t, h.networkManager.Initialize(context.Background()), context.Canceled)
@@ -412,7 +473,7 @@ func TestRunShutdownContinuesWhenEarlierCleanupFails(t *testing.T) {
 	h.networkStopErr = networkErr
 	h.runtime.closeErr = runtimeErr
 	h.tracingCloseErr = tracingErr
-	h.deps.startServer = func(string, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
+	h.deps.serveServer = func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
 		return serverErr
 	}
 
@@ -424,7 +485,7 @@ func TestRunShutdownContinuesWhenEarlierCleanupFails(t *testing.T) {
 	assert.ErrorIs(t, err, networkErr)
 	assert.ErrorIs(t, err, runtimeErr)
 	assert.ErrorIs(t, err, tracingErr)
-	assert.Equal(t, []string{"sandboxManager", "networkManager", "runtime", "tracing"}, h.recorder.snapshot())
+	assert.Equal(t, []string{"backgroundLoops", "sandboxManager", "networkManager", "runtime", "tracing"}, h.recorder.snapshot())
 	assert.Equal(t, 1, h.runtime.closeCount())
 }
 

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -85,6 +87,16 @@ func stopWithTimeout(timeout time.Duration, stop func(context.Context) error) fu
 	}
 }
 
+type backgroundLoopConfig struct {
+	sandboxManager     *fastletsandbox.SandboxManager
+	proxyControlClient *fastletproxy.ControlClient
+	actionManager      *fastletaction.Manager
+	resourceAdmission  *fastletsettings.ResourceAdmissionSettings
+	podUID             string
+	aggregatePodCgroup bool
+	runtimeCgroups     *podcgroup.RuntimeManager
+}
+
 type fastletDeps struct {
 	configureTracing     func(context.Context, string) (observability.Shutdown, error)
 	loadStartupSettings  func() (fastletStartupSettings, error)
@@ -98,9 +110,10 @@ type fastletDeps struct {
 	newInfraManager      func(string, runtimecatalog.RuntimeProfile, string, string, runtimeenv.ResolvedRuntimePlan, registryconfig.Provider) (*fastletinfra.Manager, error)
 	newSandboxManager    func(runtimecontract.Driver, fastletsandbox.SandboxManagerConfig) (*fastletsandbox.SandboxManager, error)
 	closeSandboxManager  func(*fastletsandbox.SandboxManager) error
-	startBackgroundLoops func(context.Context, *fastletsandbox.SandboxManager, *fastletproxy.ControlClient, *fastletaction.Manager, *fastletsettings.ResourceAdmissionSettings, string, bool, *podcgroup.RuntimeManager)
 	newAuthenticator     func() (*fastletauth.Authenticator, string, error)
-	startServer          func(string, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error
+	listen               func(string) (net.Listener, error)
+	startBackgroundLoops func(context.Context, backgroundLoopConfig) func()
+	serveServer          func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error
 }
 
 func defaultFastletDeps() fastletDeps {
@@ -132,9 +145,12 @@ func defaultFastletDeps() fastletDeps {
 		closeSandboxManager: func(manager *fastletsandbox.SandboxManager) error {
 			return manager.Close()
 		},
+		newAuthenticator: newFastletAuthenticator,
+		listen: func(addr string) (net.Listener, error) {
+			return net.Listen("tcp", addr)
+		},
 		startBackgroundLoops: startFastletBackgroundLoops,
-		newAuthenticator:     newFastletAuthenticator,
-		startServer:          startFastletServer,
+		serveServer:          serveFastletServer,
 	}
 }
 
@@ -166,14 +182,13 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	klog.InfoS("starting sandbox fastlet")
 
 	runCtx, cancelRun := context.WithCancel(ctx)
-	// Order matters: cancel background loops before closing manager/network/runtime/tracing.
+	defer cancelRun()
 	var cleanups cleanupStack
 	defer func() {
 		if cleanupErr := cleanups.run(); cleanupErr != nil {
 			retErr = errors.Join(retErr, cleanupErr)
 		}
 	}()
-	defer cancelRun()
 
 	traceShutdown, err := deps.configureTracing(runCtx, "fast-sandbox-fastlet")
 	if err != nil {
@@ -309,58 +324,78 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("configure Fastlet control authentication (always enabled and requires an issuer anchor): %w", err)
 	}
-	var allowedSubjects string
-	if authenticator != nil {
-		allowedSubjects = strings.Join(authenticator.AllowedSubjects(), ",")
+	if authenticator == nil {
+		return errors.New("configure Fastlet control authentication: authenticator is nil")
 	}
 	klog.InfoS("Fastlet control authentication enabled",
 		"audience", getEnv(fastletauth.AudienceEnv, fastletauth.Audience),
 		"issuer", authIssuer,
-		"subjects", allowedSubjects)
+		"subjects", strings.Join(authenticator.AllowedSubjects(), ","))
 
-	deps.startBackgroundLoops(
-		runCtx,
-		sandboxManager,
-		proxyControlClient,
-		actionManager,
-		resourceAdmission,
-		podUID,
-		runtimeProfile.Driver == runtimecatalog.DriverKindContainerd,
-		runtimeCgroups,
-	)
+	// Bind the control listener before launching recovery and background loops
+	// so port-bind failures never start loops that race with shutdown.
+	listener, err := deps.listen(fastletPort)
+	if err != nil {
+		return fmt.Errorf("listen on Fastlet control address %s: %w", fastletPort, err)
+	}
 
-	if err := deps.startServer(fastletPort, sandboxManager, authenticator); err != nil {
+	waitBackgroundLoops := deps.startBackgroundLoops(runCtx, backgroundLoopConfig{
+		sandboxManager:     sandboxManager,
+		proxyControlClient: proxyControlClient,
+		actionManager:      actionManager,
+		resourceAdmission:  resourceAdmission,
+		podUID:             podUID,
+		aggregatePodCgroup: runtimeProfile.Driver == runtimecatalog.DriverKindContainerd,
+		runtimeCgroups:     runtimeCgroups,
+	})
+	cleanups.add("background loops", func() error {
+		cancelRun()
+		if waitBackgroundLoops != nil {
+			waitBackgroundLoops()
+		}
+		return nil
+	})
+
+	if err := deps.serveServer(listener, sandboxManager, authenticator); err != nil {
 		return fmt.Errorf("fastlet server failed: %w", err)
 	}
 	return nil
 }
 
-func startFastletBackgroundLoops(
-	ctx context.Context,
-	sandboxManager *fastletsandbox.SandboxManager,
-	proxyControlClient *fastletproxy.ControlClient,
-	actionManager *fastletaction.Manager,
-	resourceAdmission *fastletsettings.ResourceAdmissionSettings,
-	podUID string,
-	aggregatePodCgroup bool,
-	runtimeCgroups *podcgroup.RuntimeManager,
-) {
-	if resourceAdmission != nil && resourceAdmission.MemoryAdmission {
-		if err := startResourceAdmissionObserver(ctx, sandboxManager, resourceAdmission, podUID, aggregatePodCgroup, runtimeCgroups); err != nil {
+func startFastletBackgroundLoops(ctx context.Context, cfg backgroundLoopConfig) func() {
+	var wg sync.WaitGroup
+	if cfg.resourceAdmission != nil && cfg.resourceAdmission.MemoryAdmission {
+		if err := startResourceAdmissionObserver(ctx, &wg, cfg.sandboxManager, cfg.resourceAdmission, cfg.podUID, cfg.aggregatePodCgroup, cfg.runtimeCgroups); err != nil {
 			klog.ErrorS(err, "Resource admission telemetry is unavailable; admission remains UNKNOWN")
 		}
 	}
-	if actionManager != nil {
-		actionManager.Start(ctx)
+	if cfg.actionManager != nil {
+		cfg.actionManager.Start(ctx)
 	}
-	go recoverUntilReady(ctx, sandboxManager, proxyControlClient)
+	spawnTracked(&wg, func() {
+		recoverUntilReady(ctx, &wg, cfg.sandboxManager, cfg.proxyControlClient)
+	})
+	return wg.Wait
 }
 
-func startFastletServer(addr string, sandboxManager *fastletsandbox.SandboxManager, authenticator *fastletauth.Authenticator) error {
+func spawnTracked(wg *sync.WaitGroup, fn func()) {
+	if wg == nil {
+		go fn()
+		return
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fn()
+	}()
+}
+
+func serveFastletServer(listener net.Listener, sandboxManager *fastletsandbox.SandboxManager, authenticator *fastletauth.Authenticator) error {
+	addr := listener.Addr().String()
 	fastletServer := server.NewFastletServer(addr, sandboxManager)
 	fastletServer.SetAuthenticator(authenticator)
 	klog.InfoS("starting fastlet HTTP server", "port", addr)
-	return fastletServer.Start()
+	return fastletServer.Serve(listener)
 }
 
 // setupFastletNetwork wires the Fastlet-owned network stack for profiles that
@@ -494,6 +529,7 @@ func loadFastletStartupSettings() (fastletStartupSettings, error) {
 
 func startResourceAdmissionObserver(
 	ctx context.Context,
+	wg *sync.WaitGroup,
 	manager *fastletsandbox.SandboxManager,
 	settings *fastletsettings.ResourceAdmissionSettings,
 	podUID string,
@@ -538,7 +574,9 @@ func startResourceAdmissionObserver(
 	if err != nil {
 		return err
 	}
-	go observer.Run(ctx)
+	spawnTracked(wg, func() {
+		observer.Run(ctx)
+	})
 	return nil
 }
 
@@ -715,13 +753,15 @@ type stateMoverConfigurable interface {
 	SetStateMover(mover runtimecontract.StateMover)
 }
 
-func recoverUntilReady(ctx context.Context, manager *fastletsandbox.SandboxManager, proxyClient *fastletproxy.ControlClient) {
+func recoverUntilReady(ctx context.Context, wg *sync.WaitGroup, manager *fastletsandbox.SandboxManager, proxyClient *fastletproxy.ControlClient) {
 	for attempt := 1; ; attempt++ {
 		if err := manager.Recover(ctx); err == nil {
 			klog.InfoS("fastlet runtime recovery completed")
-			go warmCacheUntilReady(ctx, manager)
-			go prepareInfraUntilReady(ctx, manager)
-			go watchProxyRoutes(ctx, manager, proxyClient)
+			spawnTracked(wg, func() { warmCacheUntilReady(ctx, manager) })
+			spawnTracked(wg, func() { prepareInfraUntilReady(ctx, manager) })
+			spawnTracked(wg, func() { watchProxyRoutes(ctx, manager, proxyClient) })
+			return
+		} else if ctx.Err() != nil {
 			return
 		} else if attempt <= 1 {
 			klog.ErrorS(err, "Fastlet runtime recovery failed; readiness remains false")
