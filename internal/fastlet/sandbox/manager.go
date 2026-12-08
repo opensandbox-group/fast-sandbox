@@ -619,6 +619,36 @@ func canPreserveConfirmedExit(phase string) bool {
 	return runtimeCreatedPhase(phase) || phase == sandboxStateRuntimeUnavailable || phase == sandboxStateRuntimeExited
 }
 
+// markRuntimeUnavailable transitions a live Sandbox into
+// sandboxStateRuntimeUnavailable when inspection reports a non-terminal,
+// unverified observation (ObservationUnknown/ObservationStarting) without
+// RecoveryRequired. When suspendRoute is true it also reversibly suspends the
+// proxy route so InspectSandbox, Create(READY), heartbeats, and proxy traffic
+// share one coherent fence without tombstoning RouteGeneration.
+func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, suspendRoute bool) {
+	m.mu.Lock()
+	metadata := m.sandboxes[sandboxID]
+	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) ||
+		m.terminalFailureWorkers[sandboxID] == metadata {
+		m.mu.Unlock()
+		return
+	}
+	m.cancelDataPlaneReconcileLocked(metadata)
+	metadata.Phase = sandboxStateRuntimeUnavailable
+	if message != "" {
+		m.runtimeMessages[sandboxID] = message
+	}
+	m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateRuntimeUnavailable, message)
+	m.signalReadinessChangedLocked()
+	m.mu.Unlock()
+	if suspendRoute {
+		if err := m.suspendRecoveryRoute(ctx, metadata); err != nil {
+			m.MarkProxyRouteUnavailable()
+			klog.FromContext(ctx).Error(err, "cannot suspend route for unverified Sandbox", "sandboxUID", sandboxID)
+		}
+	}
+}
+
 // markRuntimeExited records a confirmed exit for backends without
 // TerminalFailureHandler (such as containerd) so route reconciliation omits
 // the exited Sandbox without revoking healthy siblings, while admission
@@ -832,6 +862,11 @@ func (m *SandboxManager) applyInspectedObservation(
 		}
 	}
 	if runtimeObs.State == fastletapi.RuntimeStateReady && !obs.VerifiedRunning() {
+		msg := obs.Message
+		if msg == "" {
+			msg = string(obs.State)
+		}
+		m.markRuntimeUnavailable(ctx, sandboxID, identity, msg, true)
 		runtimeObs.State = fastletapi.RuntimeStateUnavailable
 		dataPlaneObs.State = fastletapi.DataPlaneStateUnavailable
 		if dataPlaneObs.Message == "" {

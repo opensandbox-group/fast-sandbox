@@ -36,6 +36,10 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 			} else if !sandbox.BootRecoveryPending {
 				pendingInfra = true
 			}
+		} else if sandbox.Phase == sandboxStateRuntimeUnavailable {
+			// Keep an unverified live attempt reversibly suspended so
+			// ReconcileRoutes never tombstones its RouteGeneration.
+			suspended = append(suspended, suspendedRoutePublication(sandbox.Config.Identity))
 		}
 		if !m.runtimeWorkAllowedLocked(sandbox) {
 			continue
@@ -141,9 +145,14 @@ func (m *SandboxManager) resolveReconcileRoute(ctx context.Context, snapshot *Sa
 		return RoutePublication{}, false, nil
 	}
 	if !inspected.Observation.VerifiedRunning() {
-		klog.FromContext(ctx).Info("skipping proxy route reconciliation for non-running Sandbox",
+		msg := inspected.Observation.Message
+		if msg == "" {
+			msg = string(inspected.Observation.State)
+		}
+		m.markRuntimeUnavailable(ctx, identity.SandboxUID, identity, msg, false)
+		klog.FromContext(ctx).Info("suspending proxy route during reconciliation for unverified Sandbox",
 			"sandboxUID", identity.SandboxUID, "observation", inspected.Observation.State)
-		return RoutePublication{}, false, nil
+		return suspendedRoutePublication(identity), true, nil
 	}
 	return RoutePublication{}, false, err
 }
@@ -392,7 +401,8 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
 	m.mu.RLock()
-	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata && runtimeCreatedPhase(metadata.Phase)
+	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata &&
+		(runtimeCreatedPhase(metadata.Phase) || metadata.Phase == sandboxStateRuntimeUnavailable)
 	identity := metadata.Config.Identity
 	m.mu.RUnlock()
 	// Accepted deletion owns irreversible withdrawal.

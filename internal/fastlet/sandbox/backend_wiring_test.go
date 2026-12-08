@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	"fast-sandbox/internal/dataplane/fastletproxy"
 	fastletaction "fast-sandbox/internal/fastlet/action"
 	infracontract "fast-sandbox/internal/infra/contract"
 	actionapi "fast-sandbox/internal/protocol/action"
@@ -736,8 +738,18 @@ func TestBackendRecoverHandlesNonRunningSandboxesWithoutDeadlock(t *testing.T) {
 
 	publisher.mu.Lock()
 	require.Len(t, publisher.reconciled, 1)
-	require.Len(t, publisher.reconciled[0], 1)
-	assert.Equal(t, "sb-ok", publisher.reconciled[0][0].SandboxUID)
+	reconciledByUID := make(map[string]RoutePublication, len(publisher.reconciled[0]))
+	for _, pub := range publisher.reconciled[0] {
+		reconciledByUID[pub.SandboxUID] = pub
+	}
+	assert.Len(t, reconciledByUID, 3, "exited sandbox is omitted; unverified sandboxes are reversibly suspended")
+	require.Contains(t, reconciledByUID, "sb-ok")
+	assert.False(t, reconciledByUID["sb-ok"].Suspended)
+	require.Contains(t, reconciledByUID, "sb-unknown")
+	assert.True(t, reconciledByUID["sb-unknown"].Suspended, "ObservationUnknown must be suspended rather than tombstoned")
+	require.Contains(t, reconciledByUID, "sb-starting")
+	assert.True(t, reconciledByUID["sb-starting"].Suspended, "ObservationStarting must be suspended rather than tombstoned")
+	assert.NotContains(t, reconciledByUID, "sb-exited")
 	publisher.mu.Unlock()
 
 	statuses := make(map[string]fastletapi.SandboxStatus, 4)
@@ -1167,4 +1179,98 @@ func TestBackendRecoverUnavailablePromotesToRunningAndPublishesRoute(t *testing.
 	require.Len(t, statuses, 1)
 	assert.Equal(t, fastletapi.RuntimeStateReady, statuses[0].Runtime.State)
 	assert.Equal(t, fastletapi.DataPlaneStateReady, statuses[0].DataPlane.State)
+}
+
+func TestBackendUnverifiedTransitionSuspendsAndRestoresRealProxyRoute(t *testing.T) {
+	store := fastletproxy.NewStore()
+	socket := filepath.Join(t.TempDir(), "p.sock")
+	srvCtx, cancelSrv := context.WithCancel(t.Context())
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- (&fastletproxy.ControlServer{Store: store, SocketPath: socket}).Serve(srvCtx) }()
+	t.Cleanup(func() { cancelSrv(); require.NoError(t, <-srvDone) })
+
+	client := fastletproxy.NewControlClient(socket)
+	require.Eventually(t, func() bool {
+		_, err := client.Snapshot(t.Context())
+		return err == nil
+	}, time.Second, time.Millisecond)
+
+	var mu sync.Mutex
+	currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+	rt := &fakeBackendRuntime{
+		inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+			mu.Lock()
+			obs := currentObs
+			mu.Unlock()
+			return &runtimecontract.Sandbox{
+				Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+				Observation: obs,
+			}, nil
+		},
+		accessFn: func(_ context.Context, id fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+			mu.Lock()
+			verified := currentObs.VerifiedRunning()
+			mu.Unlock()
+			if !verified {
+				return dataplane.AccessDescriptor{}, runtimecontract.ErrRuntimeCapabilityUnavailable
+			}
+			return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "172.30.0.33"}, nil
+		},
+	}
+
+	// Backend without LiveRecovery (mirrors containerd).
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{
+			Runtime:      rt,
+			Capabilities: runtimecontract.Capabilities{Access: rt},
+		},
+		readyProbe,
+		SandboxManagerConfig{
+			Capacity:       1,
+			FastletPodUID:  "pod-uid-a",
+			RoutePublisher: fastletproxy.NewRoutePublisher(client),
+		},
+	)
+	require.NoError(t, err)
+
+	req := ensureRequest("sb-real-proxy", 1, 1)
+	_, err = manager.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, lookupErr := store.Lookup("sb-real-proxy")
+		return lookupErr == nil
+	}, time.Second, 5*time.Millisecond)
+
+	// Transition directly to ObservationUnknown with RecoveryRequired=false.
+	mu.Lock()
+	currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "task paused"}
+	mu.Unlock()
+
+	statuses := manager.GetSandboxStatuses(t.Context())
+	require.Len(t, statuses, 1)
+	assert.Equal(t, fastletapi.RuntimeStateUnavailable, statuses[0].Runtime.State)
+	assert.Equal(t, fastletapi.DataPlaneStateUnavailable, statuses[0].DataPlane.State)
+
+	// InspectSandboxContext must observe the same Unavailable state and the
+	// real proxy route must be reversibly suspended (draining, not deleted).
+	inspected, err := manager.InspectSandboxContext(t.Context(), &fastletapi.InspectSandboxRequest{Identity: req.Identity})
+	require.NoError(t, err)
+	assert.Equal(t, fastletapi.RuntimeStateUnavailable, inspected.Sandbox.Runtime.State)
+	_, err = store.Lookup("sb-real-proxy")
+	require.ErrorIs(t, err, fastletproxy.ErrRouteDraining)
+
+	// Proxy reconnect reconciliation must suspend rather than delete/tombstone.
+	require.NoError(t, manager.ReconcileProxyRoutes(t.Context()))
+	require.Len(t, store.Snapshot().Routes, 1, "ReconcileProxyRoutes must not tombstone an unverified live route")
+
+	// Recover back to ObservationRunningVerified: same RouteGeneration must resume and serve traffic.
+	mu.Lock()
+	currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+	mu.Unlock()
+
+	_ = manager.GetSandboxStatuses(t.Context())
+	require.Eventually(t, func() bool {
+		_, lookupErr := store.Lookup("sb-real-proxy")
+		return lookupErr == nil
+	}, time.Second, 5*time.Millisecond, "RouteGeneration must remain resumable after unverified suspension")
 }

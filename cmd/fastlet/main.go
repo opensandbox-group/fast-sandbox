@@ -222,6 +222,11 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		"capacity", capacityFromEnvironment(), "runtime", runtimeName,
 		"profileHash", runtimeProfile.ProfileHash, "socket", runtimeSocket, "settingsDir", startup.settingsDir)
 
+	boundedRootfsBoot := resourceAdmission != nil && resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion
+	if boundedRootfsBoot && runtimeProfile.Driver != runtimecatalog.DriverKindFirecracker {
+		return fmt.Errorf("%w: runtime driver %q cannot enforce bounded Firecracker cgroup contract",
+			runtimecontract.ErrUnsupportedRuntime, runtimeProfile.Driver)
+	}
 	runtimeCgroups, err := deps.configureCgroups(resourceAdmission, podUID)
 	if err != nil {
 		return fmt.Errorf("configure bounded Sandbox runtime cgroups: %w", err)
@@ -260,6 +265,10 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	if actionManager != nil {
 		stateMover = actionManager
 	}
+	ownerAnchorRoot := ""
+	if networkStateRoot := os.Getenv("FAST_SANDBOX_NETWORK_STATE_ROOT"); networkStateRoot != "" {
+		ownerAnchorRoot = filepath.Join(networkStateRoot, "owner-anchors")
+	}
 	backendCfg := runtimefactory.BackendConfig{
 		Profile:           runtimeProfile,
 		SocketPath:        runtimeSocket,
@@ -273,7 +282,8 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		NodeCleanup:       nodeCleanupClient,
 		StateMover:        stateMover,
 		AgentSocket:       getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""),
-		BoundedRootfsBoot: resourceAdmission != nil && resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion,
+		BoundedRootfsBoot: boundedRootfsBoot,
+		OwnerAnchorRoot:   ownerAnchorRoot,
 	}
 	assembled, report, err := deps.openBackend(runCtx, backendCfg)
 	if err != nil {

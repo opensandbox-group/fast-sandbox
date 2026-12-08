@@ -1405,7 +1405,11 @@ func (m *SandboxManager) recoverProxyRoutes(ctx context.Context, recovered map[s
 	publications := make([]RoutePublication, 0, len(recovered))
 	pendingInfra := false
 	for _, metadata := range recovered {
-		if metadata.Phase == sandboxStateRuntimeFailed || metadata.Phase == sandboxStateRuntimeExited || metadata.Phase == sandboxStateRuntimeUnavailable {
+		if metadata.Phase == sandboxStateRuntimeFailed || metadata.Phase == sandboxStateRuntimeExited {
+			continue
+		}
+		if metadata.Phase == sandboxStateRuntimeUnavailable {
+			publications = append(publications, suspendedRoutePublication(metadata.Config.Identity))
 			continue
 		}
 		if metadata.RecoveryRequired {
