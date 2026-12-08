@@ -10,6 +10,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	"fast-sandbox/internal/fastlet/podcgroup"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -208,6 +209,34 @@ func TestOpenBackendUnsupportedDriverKindReturnsErrUnsupportedRuntime(t *testing
 	require.ErrorIs(t, err, ErrUnsupportedRuntime)
 	assert.Equal(t, runtimecatalog.CapabilityUnsupported, report.State)
 	assert.Equal(t, "RuntimeDriverUnsupported", report.Reason)
+}
+
+func TestOpenBackendRejectsBoundedFirecrackerConfigOnContainerd(t *testing.T) {
+	f := New(runtimecatalog.Builtin(), stubProber{report: CapabilityReport{State: runtimecatalog.CapabilityAvailable}})
+	profile := runtimecatalog.RuntimeProfile{
+		Name:   apiv1alpha2.RuntimeContainer,
+		Driver: runtimecatalog.DriverKindContainerd,
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  BackendConfig
+	}{
+		{
+			name: "runtime cgroups configured",
+			cfg:  BackendConfig{Profile: profile, RuntimeCgroups: &podcgroup.RuntimeManager{}},
+		},
+		{
+			name: "bounded rootfs boot configured",
+			cfg:  BackendConfig{Profile: profile, BoundedRootfsBoot: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, report, err := f.OpenBackend(context.Background(), tc.cfg)
+			require.ErrorIs(t, err, ErrUnsupportedRuntime)
+			assert.Equal(t, runtimecatalog.CapabilityUnsupported, report.State)
+		})
+	}
 }
 
 func TestOpenBackendReturnsReadyBackendWithoutClosing(t *testing.T) {

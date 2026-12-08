@@ -576,10 +576,11 @@ func (m *SandboxManager) preserveExitedRuntimeWithObservation(ctx context.Contex
 	}
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxID]
-	// A durably confirmed exit may follow a capture quarantine or startup
-	// recovery. Keep its readiness fence until terminal failure recording succeeds.
+	// A durably confirmed exit may follow a capture quarantine, startup
+	// recovery, or an unverified runtime-unavailable observation. Keep its
+	// readiness fence until terminal failure recording succeeds.
 	eligible := metadata != nil && metadata.Config.Identity == identity &&
-		(runtimeCreatedPhase(metadata.Phase) || metadata.Phase == sandboxStateRuntimeExited) &&
+		canPreserveConfirmedExit(metadata.Phase) &&
 		m.terminalFailureWorkers[sandboxID] != metadata
 	if !eligible {
 		m.mu.Unlock()
@@ -597,7 +598,7 @@ func (m *SandboxManager) preserveExitedRuntimeWithObservation(ctx context.Contex
 		return
 	}
 	m.mu.Lock()
-	if m.sandboxes[sandboxID] != metadata || (!runtimeCreatedPhase(metadata.Phase) && metadata.Phase != sandboxStateRuntimeExited) {
+	if m.sandboxes[sandboxID] != metadata || !canPreserveConfirmedExit(metadata.Phase) {
 		m.mu.Unlock()
 		m.finishTerminalFailureWorker(sandboxID, metadata)
 		return
@@ -613,6 +614,10 @@ func (m *SandboxManager) preserveExitedRuntimeWithObservation(ctx context.Contex
 	go m.cleanupTerminalFailure(sandboxID, metadata)
 }
 
+func canPreserveConfirmedExit(phase string) bool {
+	return runtimeCreatedPhase(phase) || phase == sandboxStateRuntimeUnavailable || phase == sandboxStateRuntimeExited
+}
+
 // markRuntimeExited records a confirmed exit for backends without
 // TerminalFailureHandler (such as containerd) so route reconciliation omits
 // the exited Sandbox without revoking healthy siblings, while admission
@@ -621,7 +626,8 @@ func (m *SandboxManager) markRuntimeExited(sandboxID string, identity fastletapi
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	metadata := m.sandboxes[sandboxID]
-	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) {
+	if metadata == nil || metadata.Config.Identity != identity ||
+		(!runtimeCreatedPhase(metadata.Phase) && metadata.Phase != sandboxStateRuntimeUnavailable) {
 		return
 	}
 	m.cancelDataPlaneReconcileLocked(metadata)
@@ -763,7 +769,7 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 		runtimeObservation, dataPlaneObservation = m.applyInspectedObservation(
 			ctx, sandboxID, identity, inspected, messages[sandboxID], runtimeObservation, dataPlaneObservation,
 		)
-		dataPlaneReady = dataPlaneReady && !meta.RecoveryRequired
+		dataPlaneReady = dataPlaneReady && !meta.RecoveryRequired && dataPlaneObservation.State == fastletapi.DataPlaneStateReady
 		runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)
 		result = append(result, fastletapi.SandboxStatus{
 			SandboxID:          sandboxID,

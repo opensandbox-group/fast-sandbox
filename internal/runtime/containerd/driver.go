@@ -350,7 +350,9 @@ func (r *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 	finishInspect(inspectErr)
 	if err == nil {
-		if runtimecontract.SameRuntimeIdentity(existing.Config.Identity, identity) {
+		existingIdentity := existing.Config.Identity
+		runtimecontract.NormalizeLegacyIdentity(&existingIdentity)
+		if runtimecontract.SameRuntimeIdentity(existingIdentity, identity) {
 			if err := validateExistingRuntimeProfile(existing, config); err != nil {
 				return nil, err
 			}

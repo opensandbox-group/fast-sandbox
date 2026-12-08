@@ -204,7 +204,7 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 	defer m.mu.Unlock()
 	metadata := m.sandboxes[sandboxUID]
 	if metadata == nil || m.terminalFailureWorkers[sandboxUID] == metadata || metadata.Phase == sandboxStateTerminating || metadata.Phase == sandboxStateDeleting || metadata.Phase == sandboxStateDeleteFailed ||
-		metadata.Phase == sandboxStateRuntimeFailureCleanup || metadata.Phase == sandboxStateRuntimeFailed {
+		metadata.Phase == sandboxStateRuntimeFailureCleanup || metadata.Phase == sandboxStateRuntimeFailed || metadata.Phase == sandboxStateRuntimeExited {
 		return
 	}
 	metadata.ActionBindingStatuses = append(metadata.ActionBindingStatuses[:0], statuses...)

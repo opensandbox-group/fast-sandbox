@@ -113,6 +113,9 @@ func joinCloseError(baseErr error, closeFn func() error) error {
 func openBackendByDriver(ctx context.Context, cfg BackendConfig) (AssembledBackend, error) {
 	switch cfg.Profile.Driver {
 	case runtimecatalog.DriverKindContainerd:
+		if cfg.RuntimeCgroups != nil || cfg.BoundedRootfsBoot {
+			return AssembledBackend{}, fmt.Errorf("%w: containerd backend cannot enforce bounded Firecracker cgroup or rootfs boot contract", ErrUnsupportedRuntime)
+		}
 		assembled, err := containerd.OpenBackend(ctx, containerd.BackendConfig{
 			Profile:          cfg.Profile,
 			SocketPath:       cfg.SocketPath,
