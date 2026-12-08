@@ -64,13 +64,18 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		if !allowed {
 			continue
 		}
-		publication, err := m.routePublication(ctx, &metadata[index])
+		publication, include, err := m.resolveReconcileRoute(ctx, &metadata[index])
 		if err != nil {
 			m.MarkProxyRouteUnavailable()
 			return err
 		}
+		if !include {
+			continue
+		}
 		publications = append(publications, publication)
-		publishedOwners = append(publishedOwners, owners[index])
+		if !publication.Suspended {
+			publishedOwners = append(publishedOwners, owners[index])
+		}
 	}
 	if err := m.routePublisher.ReconcileRoutes(ctx, publications); err != nil {
 		m.MarkProxyRouteUnavailable()
@@ -94,6 +99,53 @@ func (m *SandboxManager) MarkProxyRouteUnavailable() {
 	m.mu.Lock()
 	m.routeReady = false
 	m.mu.Unlock()
+}
+
+// resolveReconcileRoute builds the route publication for one Sandbox during
+// bulk proxy reconciliation. An instance-scoped runtime ineligibility (exited
+// or unverified attempt) omits only that Sandbox so healthy siblings keep
+// their routes, while systemic network/runtime failures still fail closed.
+func (m *SandboxManager) resolveReconcileRoute(ctx context.Context, snapshot *SandboxMetadata) (RoutePublication, bool, error) {
+	publication, err := m.routePublication(ctx, snapshot)
+	if err == nil {
+		return publication, true, nil
+	}
+	if !errors.Is(err, runtimecontract.ErrRuntimeCapabilityUnavailable) && !errors.Is(err, ErrSandboxNotFound) {
+		return RoutePublication{}, false, err
+	}
+	identity := snapshot.Config.Identity
+	inspected, inspectErr := m.runtime.InspectSandbox(ctx, identity)
+	if errors.Is(inspectErr, ErrSandboxNotFound) || (inspectErr != nil && errors.Is(err, ErrSandboxNotFound)) {
+		klog.FromContext(ctx).Info("skipping proxy route reconciliation for absent Sandbox",
+			"sandboxUID", identity.SandboxUID, "err", err)
+		return RoutePublication{}, false, nil
+	}
+	if inspectErr != nil || inspected == nil {
+		return RoutePublication{}, false, err
+	}
+	if inspected.RecoveryRequired {
+		if inspected.BootRecoveryPending {
+			return suspendedRoutePublication(identity), true, nil
+		}
+		return RoutePublication{}, false, fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
+	}
+	if inspected.Observation.Terminal() {
+		exitMsg := confirmedExitMessage(inspected.Observation.Message)
+		if m.caps.TerminalFailure != nil {
+			m.preserveExitedRuntimeWithObservation(ctx, identity.SandboxUID, identity, exitMsg, inspected.Observation.State)
+		} else {
+			m.markRuntimeExited(identity.SandboxUID, identity, exitMsg)
+		}
+		klog.FromContext(ctx).Info("skipping proxy route reconciliation for exited Sandbox",
+			"sandboxUID", identity.SandboxUID, "observation", inspected.Observation.State)
+		return RoutePublication{}, false, nil
+	}
+	if !inspected.Observation.VerifiedRunning() {
+		klog.FromContext(ctx).Info("skipping proxy route reconciliation for non-running Sandbox",
+			"sandboxUID", identity.SandboxUID, "observation", inspected.Observation.State)
+		return RoutePublication{}, false, nil
+	}
+	return RoutePublication{}, false, err
 }
 
 func (m *SandboxManager) routePublication(ctx context.Context, metadata *SandboxMetadata) (RoutePublication, error) {
@@ -229,11 +281,8 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 	if !observed.RecoveryRequired && observed.Observation.Terminal() {
 		// The runtime durably confirmed exit or terminal failure. Route into
 		// owner retirement and terminal reclamation, never republish access.
-		exitMsg := observed.Observation.Message
-		if exitMsg == "" {
-			exitMsg = "runtime confirmed sandbox exited"
-		}
-		m.preserveExitedRuntime(ctx, identity.SandboxUID, identity, exitMsg)
+		exitMsg := confirmedExitMessage(observed.Observation.Message)
+		m.preserveExitedRuntimeWithObservation(ctx, identity.SandboxUID, identity, exitMsg, observed.Observation.State)
 		return observed, nil
 	}
 	if required && !observed.RecoveryRequired && !observed.Observation.VerifiedRunning() {

@@ -222,12 +222,12 @@ func (b *legacyDriverBackend) observationFromMetadata(meta *SandboxMetadata) run
 			State:   runtimecontract.ObservationExitedConfirmed,
 			Message: message,
 		}
-	case strings.EqualFold(phase, "running"):
+	case strings.EqualFold(phase, "running") || strings.EqualFold(phase, "created"):
 		return runtimecontract.RuntimeObservation{
 			State:   runtimecontract.ObservationRunningVerified,
 			Message: message,
 		}
-	case strings.EqualFold(phase, "created") || phase == sandboxStateCreating:
+	case phase == sandboxStateCreating:
 		return runtimecontract.RuntimeObservation{
 			State:   runtimecontract.ObservationStarting,
 			Message: message,

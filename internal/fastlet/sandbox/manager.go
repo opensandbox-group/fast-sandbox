@@ -566,15 +566,22 @@ func (m *SandboxManager) runtimeWorkAllowedLocked(metadata *SandboxMetadata) boo
 }
 
 func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string) {
+	m.preserveExitedRuntimeWithObservation(ctx, sandboxID, identity, message, runtimecontract.ObservationExitedConfirmed)
+}
+
+func (m *SandboxManager) preserveExitedRuntimeWithObservation(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, observation runtimecontract.ObservationState) {
 	handler := m.caps.TerminalFailure
 	if handler == nil {
 		return
 	}
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxID]
-	// A durably confirmed exit may follow a capture quarantine. Keep its
-	// readiness fence until terminal failure recording succeeds.
-	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) || m.terminalFailureWorkers[sandboxID] == metadata {
+	// A durably confirmed exit may follow a capture quarantine or startup
+	// recovery. Keep its readiness fence until terminal failure recording succeeds.
+	eligible := metadata != nil && metadata.Config.Identity == identity &&
+		(runtimeCreatedPhase(metadata.Phase) || metadata.Phase == sandboxStateRuntimeExited) &&
+		m.terminalFailureWorkers[sandboxID] != metadata
+	if !eligible {
 		m.mu.Unlock()
 		return
 	}
@@ -585,12 +592,12 @@ func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID st
 	m.mu.Unlock()
 	if err := handler.RecordTerminalFailure(ctx, identity, message); err != nil {
 		klog.FromContext(ctx).Error(err, "persist exited Sandbox identity",
-			"sandboxUID", sandboxID, "observation", runtimecontract.ObservationExitedConfirmed)
+			"sandboxUID", sandboxID, "observation", observation)
 		m.finishTerminalFailureWorker(sandboxID, metadata)
 		return
 	}
 	m.mu.Lock()
-	if m.sandboxes[sandboxID] != metadata || !runtimeCreatedPhase(metadata.Phase) {
+	if m.sandboxes[sandboxID] != metadata || (!runtimeCreatedPhase(metadata.Phase) && metadata.Phase != sandboxStateRuntimeExited) {
 		m.mu.Unlock()
 		m.finishTerminalFailureWorker(sandboxID, metadata)
 		return
@@ -602,8 +609,27 @@ func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID st
 	m.signalReadinessChangedLocked()
 	m.mu.Unlock()
 	klog.FromContext(ctx).Info("recorded confirmed Sandbox exit for terminal reclamation",
-		"sandboxUID", sandboxID, "observation", runtimecontract.ObservationExitedConfirmed, "message", message)
+		"sandboxUID", sandboxID, "observation", observation, "message", message)
 	go m.cleanupTerminalFailure(sandboxID, metadata)
+}
+
+// markRuntimeExited records a confirmed exit for backends without
+// TerminalFailureHandler (such as containerd) so route reconciliation omits
+// the exited Sandbox without revoking healthy siblings, while admission
+// capacity remains charged until DeleteSandbox cleans it up.
+func (m *SandboxManager) markRuntimeExited(sandboxID string, identity fastletapi.SandboxIdentity, message string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	metadata := m.sandboxes[sandboxID]
+	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) {
+		return
+	}
+	m.cancelDataPlaneReconcileLocked(metadata)
+	metadata.RecoveryRequired = false
+	metadata.Phase = sandboxStateRuntimeExited
+	m.runtimeMessages[sandboxID] = message
+	m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateRuntimeExited, message)
+	m.signalReadinessChangedLocked()
 }
 
 func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected *SandboxMetadata) {
@@ -778,15 +804,24 @@ func (m *SandboxManager) applyInspectedObservation(
 			runtimeObs.Message = string(obs.State)
 		}
 	}
-	if runtimeObs.State == fastletapi.RuntimeStateReady && obs.Terminal() {
+	if obs.Terminal() && (runtimeObs.State == fastletapi.RuntimeStateReady || runtimeObs.State == fastletapi.RuntimeStateUnavailable) {
 		runtimeObs.State = fastletapi.RuntimeStateFailed
 		dataPlaneObs.State = fastletapi.DataPlaneStateFailed
 		dataPlaneObs.Message = "runtime reported stopped"
-		exitMsg := obs.Message
-		if exitMsg == "" {
-			exitMsg = "runtime confirmed sandbox exited"
+		exitMsg := confirmedExitMessage(obs.Message)
+		if m.caps.TerminalFailure != nil {
+			m.preserveExitedRuntimeWithObservation(ctx, sandboxID, identity, exitMsg, obs.State)
+		} else {
+			m.markRuntimeExited(sandboxID, identity, exitMsg)
 		}
-		m.preserveExitedRuntime(ctx, sandboxID, identity, exitMsg)
+		return runtimeObs, dataPlaneObs
+	}
+	if runtimeObs.State == fastletapi.RuntimeStateReady && !obs.VerifiedRunning() {
+		runtimeObs.State = fastletapi.RuntimeStateUnavailable
+		dataPlaneObs.State = fastletapi.DataPlaneStateUnavailable
+		if dataPlaneObs.Message == "" {
+			dataPlaneObs.Message = "runtime observation is not verified running"
+		}
 	}
 	return runtimeObs, dataPlaneObs
 }

@@ -664,3 +664,225 @@ func TestBackendCreateSnapshotRejectsIneligibleInstanceViaCheckSnapshotWithoutSi
 	assert.Empty(t, manager.snapshots, "rejected CheckSnapshot must not register any snapshot task")
 	manager.mu.RUnlock()
 }
+
+func TestBackendRecoverHandlesNonRunningSandboxesWithoutDeadlock(t *testing.T) {
+	newRecovered := func(uid string, state runtimecontract.ObservationState, msg string) *runtimecontract.Sandbox {
+		return &runtimecontract.Sandbox{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: fastletapi.SandboxIdentity{
+					Namespace: "default", Name: uid, SandboxUID: uid,
+					FastletPodUID: "pod-uid-a", InstanceGeneration: 1,
+					RuntimeInstanceID: "inst-" + uid, AssignmentAttempt: 1, RouteGeneration: 1,
+				},
+				Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+			},
+			Observation: runtimecontract.RuntimeObservation{State: state, Message: msg},
+			Recovered:   true,
+		}
+	}
+
+	observations := map[string]runtimecontract.RuntimeObservation{
+		"sb-ok":       {State: runtimecontract.ObservationRunningVerified},
+		"sb-exited":   {State: runtimecontract.ObservationExitedConfirmed, Message: "container stopped"},
+		"sb-unknown":  {State: runtimecontract.ObservationUnknown, Message: "kata task absent"},
+		"sb-starting": {State: runtimecontract.ObservationStarting, Message: "task created"},
+	}
+
+	rt := &fakeBackendRuntime{
+		recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+			return []*runtimecontract.Sandbox{
+				newRecovered("sb-ok", observations["sb-ok"].State, observations["sb-ok"].Message),
+				newRecovered("sb-exited", observations["sb-exited"].State, observations["sb-exited"].Message),
+				newRecovered("sb-unknown", observations["sb-unknown"].State, observations["sb-unknown"].Message),
+				newRecovered("sb-starting", observations["sb-starting"].State, observations["sb-starting"].Message),
+			}, nil
+		},
+		accessFn: func(_ context.Context, id fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+			if observations[id.SandboxUID].State != runtimecontract.ObservationRunningVerified {
+				return dataplane.AccessDescriptor{}, runtimecontract.ErrRuntimeCapabilityUnavailable
+			}
+			return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "172.30.0.10"}, nil
+		},
+		inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+			obs := observations[id.SandboxUID]
+			return &runtimecontract.Sandbox{
+				Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+				Observation: obs,
+			}, nil
+		},
+	}
+
+	publisher := &admissionRoutePublisher{}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{
+			Runtime:      rt,
+			Capabilities: runtimecontract.Capabilities{Access: rt},
+		},
+		readyProbe,
+		SandboxManagerConfig{
+			Capacity:       4,
+			FastletPodUID:  "pod-uid-a",
+			RecoverOnStart: true,
+			RoutePublisher: publisher,
+		},
+	)
+	require.NoError(t, err)
+
+	require.NoError(t, manager.Recover(t.Context()))
+	assert.True(t, manager.Ready(), "non-running recovered sandboxes must not deadlock Recover")
+	admission, _, _ := manager.State()
+	assert.Equal(t, 4, admission.Used)
+
+	publisher.mu.Lock()
+	require.Len(t, publisher.reconciled, 1)
+	require.Len(t, publisher.reconciled[0], 1)
+	assert.Equal(t, "sb-ok", publisher.reconciled[0][0].SandboxUID)
+	publisher.mu.Unlock()
+
+	statuses := make(map[string]fastletapi.SandboxStatus, 4)
+	for _, st := range manager.GetSandboxStatuses(t.Context()) {
+		statuses[st.SandboxID] = st
+	}
+	assert.Equal(t, fastletapi.RuntimeStateReady, statuses["sb-ok"].Runtime.State)
+	assert.Equal(t, fastletapi.RuntimeStateFailed, statuses["sb-exited"].Runtime.State)
+	assert.Equal(t, "container stopped", statuses["sb-exited"].Runtime.Message)
+	assert.Equal(t, fastletapi.RuntimeStateUnavailable, statuses["sb-unknown"].Runtime.State)
+	assert.Equal(t, fastletapi.RuntimeStateUnavailable, statuses["sb-starting"].Runtime.State)
+}
+
+func TestBackendReconcileProxyRoutesPreservesHealthyRoutesWhenOneSandboxExits(t *testing.T) {
+	var mu sync.Mutex
+	exitedUID := ""
+
+	rt := &fakeBackendRuntime{
+		accessFn: func(_ context.Context, id fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
+			mu.Lock()
+			isExited := id.SandboxUID == exitedUID
+			mu.Unlock()
+			if isExited {
+				return dataplane.AccessDescriptor{}, runtimecontract.ErrRuntimeCapabilityUnavailable
+			}
+			return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "172.30.0.10"}, nil
+		},
+		inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+			mu.Lock()
+			isExited := id.SandboxUID == exitedUID
+			mu.Unlock()
+			if isExited {
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationExitedConfirmed, Message: "container stopped"},
+				}, nil
+			}
+			return &runtimecontract.Sandbox{
+				Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+				Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified},
+			}, nil
+		},
+	}
+
+	publisher := &admissionRoutePublisher{}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{
+			Runtime:      rt,
+			Capabilities: runtimecontract.Capabilities{Access: rt},
+		},
+		readyProbe,
+		SandboxManagerConfig{
+			Capacity:       2,
+			FastletPodUID:  "pod-uid-a",
+			RoutePublisher: publisher,
+		},
+	)
+	require.NoError(t, err)
+
+	reqHealthy := ensureRequest("sb-healthy", 1, 1)
+	reqExited := ensureRequest("sb-exited", 1, 1)
+	_, err = manager.CreateSandbox(t.Context(), reqHealthy)
+	require.NoError(t, err)
+	_, err = manager.CreateSandbox(t.Context(), reqExited)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes["sb-healthy"].Phase == sandboxStateRunning &&
+			manager.sandboxes["sb-exited"].Phase == sandboxStateRunning
+	}, time.Second, 5*time.Millisecond)
+
+	// Simulate an unexpected exit before GetSandboxStatuses runs, followed by proxy reconnect.
+	mu.Lock()
+	exitedUID = "sb-exited"
+	mu.Unlock()
+
+	require.NoError(t, manager.ReconcileProxyRoutes(t.Context()))
+	assert.True(t, manager.Ready(), "one exited container must not revoke route readiness for healthy sandboxes")
+
+	publisher.mu.Lock()
+	require.NotEmpty(t, publisher.reconciled)
+	lastRoutes := publisher.reconciled[len(publisher.reconciled)-1]
+	require.Len(t, lastRoutes, 1)
+	assert.Equal(t, "sb-healthy", lastRoutes[0].SandboxUID)
+	publisher.mu.Unlock()
+
+	admission, _, _ := manager.State()
+	assert.Equal(t, 2, admission.Used, "exited container retains capacity until DeleteSandbox cleans it up")
+}
+
+func TestBackendDirectTransitionFromRunningToUnverifiedObservationReportsUnavailable(t *testing.T) {
+	for _, state := range []runtimecontract.ObservationState{
+		runtimecontract.ObservationUnknown,
+		runtimecontract.ObservationStarting,
+	} {
+		for _, withLiveRecovery := range []bool{false, true} {
+			name := string(state)
+			if withLiveRecovery {
+				name += "-with-live-recovery"
+			} else {
+				name += "-without-live-recovery"
+			}
+			t.Run(name, func(t *testing.T) {
+				rt := &fakeBackendRuntime{}
+				caps := runtimecontract.Capabilities{TerminalFailure: rt}
+				if withLiveRecovery {
+					caps.LiveRecovery = rt
+				}
+				manager, err := NewSandboxManagerWithBackend(
+					runtimecontract.Backend{Runtime: rt, Capabilities: caps},
+					readyProbe,
+					SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"},
+				)
+				require.NoError(t, err)
+
+				req := ensureRequest("sb-degrade", 1, 1)
+				_, err = manager.CreateSandbox(t.Context(), req)
+				require.NoError(t, err)
+
+				// Directly transition from RunningVerified to Unknown/Starting with RecoveryRequired=false.
+				rt.mu.Lock()
+				rt.inspectFn = func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+					return &runtimecontract.Sandbox{
+						Config:           fastletapi.RuntimeSandboxConfig{Identity: id},
+						RecoveryRequired: false,
+						Observation: runtimecontract.RuntimeObservation{
+							State:   state,
+							Message: "liveness unverified",
+						},
+					}, nil
+				}
+				rt.mu.Unlock()
+
+				statuses := manager.GetSandboxStatuses(t.Context())
+				require.Len(t, statuses, 1)
+				assert.Equal(t, fastletapi.RuntimeStateUnavailable, statuses[0].Runtime.State)
+				assert.Equal(t, fastletapi.DataPlaneStateUnavailable, statuses[0].DataPlane.State)
+				assert.Equal(t, "liveness unverified", statuses[0].Runtime.Message)
+
+				rt.mu.Lock()
+				assert.Zero(t, rt.recordCalls, "unverified observation must never trigger terminal failure recording")
+				assert.Empty(t, rt.deletedIDs, "unverified observation must never trigger deletion")
+				rt.mu.Unlock()
+			})
+		}
+	}
+}

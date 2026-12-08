@@ -239,6 +239,10 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		dvmCfg.Infra = cfg.InfraManager
 	}
 
+	if err := probeAtomicCgroupLaunch(ctx, cfg.RuntimeCgroups, cfg.ProcessRunner); err != nil {
+		return AssembledBackend{}, err
+	}
+
 	coordinator, err := directvm.New(dvmCfg)
 	if err != nil {
 		return AssembledBackend{}, err
@@ -271,6 +275,37 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		Probe:   services.probe,
 		Close:   closeFn,
 	}, nil
+}
+
+// probeAtomicCgroupLaunch verifies CLONE_INTO_CGROUP placement against the
+// container's active seccomp and cgroup v2 delegation before OpenBackend
+// starts background workers or allows Fastlet to advertise capacity.
+func probeAtomicCgroupLaunch(ctx context.Context, manager *podcgroup.RuntimeManager, runner ProcessRunner) error {
+	if manager == nil {
+		return nil
+	}
+	var cgroupRunner CgroupRunner
+	if runner == nil {
+		cgroupRunner = ExecProcessRunner{}
+	} else {
+		var ok bool
+		cgroupRunner, ok = runner.(CgroupRunner)
+		if !ok {
+			return fmt.Errorf("atomic runtime placement probe: process runner %T does not support cgroup placement", runner)
+		}
+	}
+	path, err := os.MkdirTemp(manager.AggregateFilesystemPath(), ".launch-probe-")
+	if err != nil {
+		return fmt.Errorf("atomic runtime placement probe: %w", err)
+	}
+	p, err := cgroupRunner.StartInCgroup(ctx, path, "", "/bin/true", nil, "")
+	if err == nil && p != nil {
+		err = p.Wait()
+	}
+	if err = errors.Join(err, os.Remove(path)); err != nil {
+		return fmt.Errorf("atomic runtime placement probe: %w", err)
+	}
+	return nil
 }
 
 // --- Thin adapters into DirectVM contracts ---

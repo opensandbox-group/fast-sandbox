@@ -10,8 +10,25 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+type stubRuntime struct{}
+
+func (stubRuntime) EnsureSandbox(context.Context, *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
+	return &runtimecontract.Sandbox{}, nil
+}
+func (stubRuntime) InspectSandbox(context.Context, fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	return &runtimecontract.Sandbox{}, nil
+}
+func (stubRuntime) DeleteSandbox(context.Context, fastletapi.SandboxIdentity) error { return nil }
+func (stubRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox, error) {
+	return nil, nil
+}
+func (stubRuntime) Recover(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	return nil, nil
+}
 
 type stubProber struct {
 	report CapabilityReport
@@ -81,6 +98,7 @@ func TestOpenBackendClosesAssembledResourcesWhenProbeNotReady(t *testing.T) {
 	f := New(runtimecatalog.Builtin(), stubProber{report: CapabilityReport{State: runtimecatalog.CapabilityAvailable}})
 	f.openBackend = func(context.Context, BackendConfig) (AssembledBackend, error) {
 		return AssembledBackend{
+			Backend: runtimecontract.Backend{Runtime: stubRuntime{}},
 			Probe: func(context.Context) CapabilityReport {
 				return CapabilityReport{
 					State:   runtimecatalog.CapabilityDegraded,
@@ -109,6 +127,7 @@ func TestOpenBackendClosesAssembledResourcesWhenProbeMissing(t *testing.T) {
 	f := New(runtimecatalog.Builtin(), stubProber{report: CapabilityReport{State: runtimecatalog.CapabilityAvailable}})
 	f.openBackend = func(context.Context, BackendConfig) (AssembledBackend, error) {
 		return AssembledBackend{
+			Backend: runtimecontract.Backend{Runtime: stubRuntime{}},
 			Close: func() error {
 				closeCalls++
 				return nil
@@ -122,6 +141,59 @@ func TestOpenBackendClosesAssembledResourcesWhenProbeMissing(t *testing.T) {
 	require.ErrorIs(t, err, ErrRuntimeCapabilityUnavailable)
 	assert.Equal(t, 1, closeCalls)
 	assert.Equal(t, "RuntimeProbeMissing", report.Reason)
+}
+
+func TestOpenBackendClosesAssembledResourcesWhenRuntimeMissing(t *testing.T) {
+	closeCalls := 0
+	f := New(runtimecatalog.Builtin(), stubProber{report: CapabilityReport{State: runtimecatalog.CapabilityAvailable}})
+	f.openBackend = func(context.Context, BackendConfig) (AssembledBackend, error) {
+		return AssembledBackend{
+			Probe: func(context.Context) CapabilityReport {
+				return CapabilityReport{State: runtimecatalog.CapabilityReady}
+			},
+			Close: func() error {
+				closeCalls++
+				return nil
+			},
+		}, nil
+	}
+
+	_, report, err := f.OpenBackend(context.Background(), BackendConfig{
+		Profile: runtimecatalog.RuntimeProfile{Name: apiv1alpha2.RuntimeContainer, Driver: runtimecatalog.DriverKindContainerd},
+	})
+	require.ErrorIs(t, err, ErrRuntimeCapabilityUnavailable)
+	assert.Equal(t, 1, closeCalls)
+	assert.Equal(t, "RuntimeBackendMissing", report.Reason)
+}
+
+func TestOpenBackendAllowsTransientAgentUnavailableForRecoveryGate(t *testing.T) {
+	closeCalls := 0
+	f := New(runtimecatalog.Builtin(), stubProber{report: CapabilityReport{State: runtimecatalog.CapabilityAvailable}})
+	f.openBackend = func(context.Context, BackendConfig) (AssembledBackend, error) {
+		return AssembledBackend{
+			Backend: runtimecontract.Backend{Runtime: stubRuntime{}},
+			Probe: func(context.Context) CapabilityReport {
+				return CapabilityReport{
+					State:   runtimecatalog.CapabilityDegraded,
+					Reason:  "AgentUnavailable",
+					Message: "dial unix /run/fast-sandbox/agent.sock: connection refused",
+				}
+			},
+			Close: func() error {
+				closeCalls++
+				return nil
+			},
+		}, nil
+	}
+
+	assembled, report, err := f.OpenBackend(context.Background(), BackendConfig{
+		Profile: runtimecatalog.RuntimeProfile{Name: apiv1alpha2.RuntimeFirecracker, Driver: runtimecatalog.DriverKindFirecracker},
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, assembled.Backend.Runtime)
+	assert.Equal(t, runtimecatalog.CapabilityDegraded, report.State)
+	assert.Equal(t, "AgentUnavailable", report.Reason)
+	assert.Zero(t, closeCalls, "transient AgentUnavailable must stay open for recoverUntilReady")
 }
 
 func TestOpenBackendUnsupportedDriverKindReturnsErrUnsupportedRuntime(t *testing.T) {
@@ -148,6 +220,7 @@ func TestOpenBackendReturnsReadyBackendWithoutClosing(t *testing.T) {
 	f.openBackend = func(context.Context, BackendConfig) (AssembledBackend, error) {
 		return AssembledBackend{
 			Backend: runtimecontract.Backend{
+				Runtime:      stubRuntime{},
 				Capabilities: runtimecontract.Capabilities{Node: wantCaps},
 			},
 			Probe: func(context.Context) CapabilityReport {

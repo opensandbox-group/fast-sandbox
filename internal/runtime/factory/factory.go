@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 
+	"k8s.io/klog/v2"
+
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/runtime/containerd"
 	firecrackerdriver "fast-sandbox/internal/runtime/firecracker"
 )
 
-const reasonRuntimeDriverUnsupported = "RuntimeDriverUnsupported"
+const (
+	reasonRuntimeDriverUnsupported = "RuntimeDriverUnsupported"
+	reasonAgentUnavailable         = "AgentUnavailable"
+)
 
 type backendOpener func(context.Context, BackendConfig) (AssembledBackend, error)
 
@@ -64,6 +69,13 @@ func (f *Factory) OpenBackend(ctx context.Context, cfg BackendConfig) (Assembled
 		return AssembledBackend{}, report, fmt.Errorf("%w: %w", ErrRuntimeCapabilityUnavailable, err)
 	}
 
+	if assembled.Backend.Runtime == nil {
+		runtimeErr := fmt.Errorf("%w: RuntimeBackendMissing: assembled runtime backend provides no SandboxRuntime", ErrRuntimeCapabilityUnavailable)
+		report.State = runtimecatalog.CapabilityDegraded
+		report.Reason = "RuntimeBackendMissing"
+		report.Message = "assembled runtime backend provides no SandboxRuntime"
+		return AssembledBackend{}, report, joinCloseError(runtimeErr, assembled.Close)
+	}
 	if assembled.Probe == nil {
 		probeErr := fmt.Errorf("%w: RuntimeProbeMissing: assembled runtime backend provides no readiness probe", ErrRuntimeCapabilityUnavailable)
 		report.State = runtimecatalog.CapabilityDegraded
@@ -73,6 +85,15 @@ func (f *Factory) OpenBackend(ctx context.Context, cfg BackendConfig) (Assembled
 	}
 	report = assembled.Probe(ctx)
 	if !report.Ready() {
+		// Transient node runtime-agent restarts are handled by Fastlet's
+		// recovery loop and surfaced through RuntimeDiagnostics; exiting here
+		// would crash-loop Fastlet whenever the agent DaemonSet rolls.
+		if report.State == runtimecatalog.CapabilityDegraded && report.Reason == reasonAgentUnavailable {
+			klog.FromContext(ctx).Info("runtime backend assembled while runtime-agent is unavailable; readiness remains gated by recovery",
+				"runtime", cfg.Profile.Name, "profileHash", cfg.Profile.ProfileHash,
+				"reason", report.Reason, "message", report.Message)
+			return assembled, report, nil
+		}
 		probeErr := fmt.Errorf("%w: %s: %s", ErrRuntimeCapabilityUnavailable, report.Reason, report.Message)
 		return AssembledBackend{}, report, joinCloseError(probeErr, assembled.Close)
 	}

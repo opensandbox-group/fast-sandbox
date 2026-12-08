@@ -84,13 +84,11 @@ func phaseFromRuntimeObservation(state runtimecontract.ObservationState) string 
 	switch state {
 	case runtimecontract.ObservationRunningVerified:
 		return sandboxStateRunning
-	case runtimecontract.ObservationStarting:
-		return sandboxStateCreating
 	case runtimecontract.ObservationTerminalFailed:
 		return sandboxStateRuntimeFailed
 	case runtimecontract.ObservationExitedConfirmed:
-		return "stopped"
+		return sandboxStateRuntimeExited
 	default:
-		return sandboxStateUnknown
+		return sandboxStateRuntimeUnavailable
 	}
 }

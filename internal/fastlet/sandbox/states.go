@@ -18,6 +18,13 @@ const (
 	// sandboxStateRuntimeFailed retains only the terminal identity; runtime
 	// resources no longer consume admission capacity.
 	sandboxStateRuntimeFailed = "runtime-failed"
+	// sandboxStateRuntimeExited marks a confirmed runtime exit whose resources
+	// are still occupied until DeleteSandbox reclaims them (e.g. backends
+	// without TerminalFailureHandler).
+	sandboxStateRuntimeExited = "runtime-exited"
+	// sandboxStateRuntimeUnavailable fences a recovered or observed attempt
+	// whose liveness is not verified running (ObservationUnknown/Starting).
+	sandboxStateRuntimeUnavailable = "runtime-unavailable"
 )
 
 const (
@@ -41,9 +48,16 @@ const (
 	sandboxStateRunning = "running"
 	// sandboxStateTerminating fences new work after a delete is accepted.
 	sandboxStateTerminating = "terminating"
-	// sandboxStateUnknown covers recovered Sandboxes recorded without a phase.
-	sandboxStateUnknown = "unknown"
 )
+
+const defaultConfirmedExitMessage = "runtime confirmed sandbox exited"
+
+func confirmedExitMessage(message string) string {
+	if message != "" {
+		return message
+	}
+	return defaultConfirmedExitMessage
+}
 
 // runtimeCreatedPhase is independent of Infra, route, and Action readiness.
 // A confirmed runtime exit can take ownership of any of these phases.

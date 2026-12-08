@@ -13,6 +13,7 @@ import (
 	fastletcache "fast-sandbox/internal/fastlet/cache"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // ReconcileBindings applies Controller-owned desired state after the
@@ -260,7 +261,7 @@ func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachme
 		return
 	}
 	m.mu.Unlock()
-	m.preserveExitedRuntime(context.Background(), sandboxUID, identity, message)
+	m.preserveExitedRuntimeWithObservation(context.Background(), sandboxUID, identity, message, runtimecontract.ObservationTerminalFailed)
 }
 
 func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected *SandboxMetadata) {
