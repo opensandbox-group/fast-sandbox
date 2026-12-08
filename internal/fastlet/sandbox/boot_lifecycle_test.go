@@ -175,8 +175,9 @@ func TestCreateDeliveryFailureProjectsTerminalStateAndReleasesCapacity(t *testin
 	require.NoError(t, err)
 	defer func() {
 		if full != nil {
-			_ = full.runtime.Close()
+			_ = full.Close()
 		}
+		_ = runtime2.Close()
 	}()
 	first, err := ensureSandboxForTest(context.Background(), full, runtimeSpecForTest("one", "one", "img-one"))
 	require.NoError(t, err)

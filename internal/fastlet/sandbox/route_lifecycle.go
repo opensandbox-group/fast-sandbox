@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -32,11 +31,15 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 	var suspended []RoutePublication
 	for _, sandbox := range m.sandboxes {
 		if sandbox.RecoveryRequired {
-			if sandbox.BootRecoveryPending && runtimeCreatedPhase(sandbox.Phase) {
+			if sandbox.BootRecoveryPending && runtimeLiveRecoveryPhase(sandbox.Phase) {
 				suspended = append(suspended, suspendedRoutePublication(sandbox.Config.Identity))
 			} else if !sandbox.BootRecoveryPending {
 				pendingInfra = true
 			}
+		} else if sandbox.Phase == sandboxStateRuntimeUnavailable {
+			// Keep an unverified live attempt reversibly suspended so
+			// ReconcileRoutes never tombstones its RouteGeneration.
+			suspended = append(suspended, suspendedRoutePublication(sandbox.Config.Identity))
 		}
 		if !m.runtimeWorkAllowedLocked(sandbox) {
 			continue
@@ -65,13 +68,18 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
 		if !allowed {
 			continue
 		}
-		publication, err := m.routePublication(&metadata[index])
+		publication, include, err := m.resolveReconcileRoute(ctx, &metadata[index])
 		if err != nil {
 			m.MarkProxyRouteUnavailable()
 			return err
 		}
+		if !include {
+			continue
+		}
 		publications = append(publications, publication)
-		publishedOwners = append(publishedOwners, owners[index])
+		if !publication.Suspended {
+			publishedOwners = append(publishedOwners, owners[index])
+		}
 	}
 	if err := m.routePublisher.ReconcileRoutes(ctx, publications); err != nil {
 		m.MarkProxyRouteUnavailable()
@@ -97,16 +105,67 @@ func (m *SandboxManager) MarkProxyRouteUnavailable() {
 	m.mu.Unlock()
 }
 
-func (m *SandboxManager) routePublication(metadata *SandboxMetadata) (RoutePublication, error) {
+// resolveReconcileRoute builds the route publication for one Sandbox during
+// bulk proxy reconciliation. An instance-scoped runtime ineligibility (exited
+// or unverified attempt) omits only that Sandbox so healthy siblings keep
+// their routes, while systemic network/runtime failures still fail closed.
+func (m *SandboxManager) resolveReconcileRoute(ctx context.Context, snapshot *SandboxMetadata) (RoutePublication, bool, error) {
+	publication, err := m.routePublication(ctx, snapshot)
+	if err == nil {
+		return publication, true, nil
+	}
+	if !errors.Is(err, runtimecontract.ErrRuntimeCapabilityUnavailable) && !errors.Is(err, ErrSandboxNotFound) {
+		return RoutePublication{}, false, err
+	}
+	identity := snapshot.Config.Identity
+	inspected, inspectErr := m.runtime.InspectSandbox(ctx, identity)
+	if errors.Is(inspectErr, ErrSandboxNotFound) || (inspectErr != nil && errors.Is(err, ErrSandboxNotFound)) {
+		klog.FromContext(ctx).Info("skipping proxy route reconciliation for absent Sandbox",
+			"sandboxUID", identity.SandboxUID, "err", err)
+		return RoutePublication{}, false, nil
+	}
+	if inspectErr != nil || inspected == nil {
+		return RoutePublication{}, false, err
+	}
+	if inspected.RecoveryRequired {
+		if inspected.BootRecoveryPending {
+			return suspendedRoutePublication(identity), true, nil
+		}
+		return RoutePublication{}, false, fmt.Errorf("reconcile proxy routes: %w", ErrInfraUnavailable)
+	}
+	if inspected.Observation.Terminal() {
+		exitMsg := confirmedExitMessage(inspected.Observation.Message)
+		if m.caps.TerminalFailure != nil {
+			m.preserveExitedRuntimeWithObservation(ctx, identity.SandboxUID, identity, exitMsg, inspected.Observation.State)
+		} else {
+			m.markRuntimeExited(ctx, identity.SandboxUID, identity, exitMsg, false)
+		}
+		klog.FromContext(ctx).Info("skipping proxy route reconciliation for exited Sandbox",
+			"sandboxUID", identity.SandboxUID, "observation", inspected.Observation.State)
+		return RoutePublication{}, false, nil
+	}
+	if !inspected.Observation.VerifiedRunning() {
+		msg := inspected.Observation.Message
+		if msg == "" {
+			msg = string(inspected.Observation.State)
+		}
+		m.markRuntimeUnavailable(ctx, identity.SandboxUID, identity, msg, false)
+		klog.FromContext(ctx).Info("suspending proxy route during reconciliation for unverified Sandbox",
+			"sandboxUID", identity.SandboxUID, "observation", inspected.Observation.State)
+		return suspendedRoutePublication(identity), true, nil
+	}
+	return RoutePublication{}, false, err
+}
+
+func (m *SandboxManager) routePublication(ctx context.Context, metadata *SandboxMetadata) (RoutePublication, error) {
 	if m.routePublisher == nil {
 		return RoutePublication{}, nil
 	}
-	provider, ok := m.runtime.(AccessDescriptorProvider)
-	if !ok {
+	if m.caps.Access == nil {
 		return RoutePublication{}, fmt.Errorf("runtime does not provide an AccessDescriptor")
 	}
 	identity := metadata.Config.Identity
-	access, err := provider.GetAccessDescriptor(identity.SandboxUID)
+	access, err := m.caps.Access.GetAccessDescriptor(ctx, identity)
 	if err != nil {
 		return RoutePublication{}, fmt.Errorf("resolve runtime AccessDescriptor: %w", err)
 	}
@@ -151,7 +210,7 @@ func (m *SandboxManager) publishRoute(ctx context.Context, metadata *SandboxMeta
 	snapshot := *metadata
 	snapshot.InfraServices = slices.Clone(metadata.InfraServices)
 	m.mu.RUnlock()
-	publication, err := m.routePublication(&snapshot)
+	publication, err := m.routePublication(ctx, &snapshot)
 	if err != nil {
 		m.MarkProxyRouteUnavailable()
 		return err
@@ -201,18 +260,18 @@ func (m *SandboxManager) refreshRuntimeRecovery(ctx context.Context, identity fa
 	}
 }
 
-func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fastletapi.SandboxIdentity, retry bool) (observed *SandboxMetadata, inspectErr error) {
-	reconciler, supported := m.runtime.(runtimecontract.RecoveryReconciler)
-	if !supported {
-		return observed, inspectErr
+func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fastletapi.SandboxIdentity, retry bool) (observed *runtimecontract.Sandbox, inspectErr error) {
+	reconciler := m.caps.LiveRecovery
+	if reconciler == nil {
+		return nil, nil //nolint:nilnil // nil observation signals caller to perform a plain InspectSandbox probe
 	}
 	m.recoveryMu.Lock()
 	defer m.recoveryMu.Unlock()
 	m.mu.RLock()
 	metadata := m.sandboxes[identity.SandboxUID]
-	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) {
+	if metadata == nil || metadata.Config.Identity != identity || !runtimeLiveRecoveryPhase(metadata.Phase) {
 		m.mu.RUnlock()
-		return observed, inspectErr
+		return nil, nil //nolint:nilnil // no live recovery fence applies to this phase or identity
 	}
 	required := metadata.RecoveryRequired
 	for _, task := range m.snapshots {
@@ -221,34 +280,36 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		}
 	}
 	m.mu.RUnlock()
-	observed, inspectErr = m.runtime.InspectSandbox(ctx, identity.SandboxUID)
+	observed, inspectErr = m.runtime.InspectSandbox(ctx, identity)
 	if inspectErr != nil {
 		return nil, inspectErr
 	}
 	if observed == nil || !runtimecontract.SameRuntimeIdentity(observed.Config.Identity, identity) {
 		return nil, errors.New("runtime inspection returned no matching owner")
 	}
-	if !observed.RecoveryRequired && observed.Phase == sandboxStateRuntimeFailed {
-		// The driver has durably confirmed process exit. Use the existing
-		// owner-retirement and terminal cleanup path, never republish access.
-		m.preserveExitedRuntime(ctx, identity.SandboxUID, identity, observed.RuntimeMessage)
-		return observed, inspectErr
+	if !observed.RecoveryRequired && observed.Observation.Terminal() {
+		// The runtime durably confirmed exit or terminal failure. Route into
+		// owner retirement and terminal reclamation, never republish access.
+		exitMsg := confirmedExitMessage(observed.Observation.Message)
+		m.preserveExitedRuntimeWithObservation(ctx, identity.SandboxUID, identity, exitMsg, observed.Observation.State)
+		return observed, nil
 	}
-	if required && !observed.RecoveryRequired && !strings.EqualFold(observed.Phase, "running") {
-		return observed, inspectErr
+	if required && !observed.RecoveryRequired && !observed.Observation.VerifiedRunning() {
+		return observed, nil
 	}
 	m.mu.Lock()
-	if m.sandboxes[identity.SandboxUID] != metadata || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) {
+	if m.sandboxes[identity.SandboxUID] != metadata || metadata.Config.Identity != identity || !runtimeLiveRecoveryPhase(metadata.Phase) {
 		m.mu.Unlock()
-		return observed, inspectErr
+		return observed, nil
 	}
 	wasRequired := metadata.RecoveryRequired
 	metadata.RecoveryRequired = observed.RecoveryRequired
 	metadata.BootRecoveryPending = observed.BootRecoveryPending
 	if observed.RecoveryRequired {
-		metadata.RuntimeMessage = observed.RuntimeMessage
+		metadata.RuntimeMessage = observed.Observation.Message
 	} else if wasRequired {
 		metadata.RuntimeMessage = ""
+		delete(m.runtimeMessages, identity.SandboxUID)
 		// Re-run Infra checks and route publication after thaw before readiness.
 		metadata.Phase = sandboxStateInfraPending
 	}
@@ -257,7 +318,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 	if observed.RecoveryRequired {
 		if err := m.suspendRecoveryRoute(ctx, metadata); err != nil {
 			m.MarkProxyRouteUnavailable()
-			klog.ErrorS(err, "cannot withdraw route during runtime recovery", "sandboxID", identity.SandboxUID)
+			klog.FromContext(ctx).Error(err, "cannot withdraw route during runtime recovery", "sandboxUID", identity.SandboxUID)
 		}
 		if retry {
 			m.startRuntimeRecovery(metadata, reconciler)
@@ -268,24 +329,29 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		}
 		m.startDataPlaneReconcile(ctx, metadata, m.clock.Now())
 	}
-	return observed, inspectErr
+	return observed, nil
 }
 
-func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata SandboxMetadata) (SandboxMetadata, *SandboxMetadata) {
+func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata SandboxMetadata) (SandboxMetadata, *runtimecontract.Sandbox, string) {
 	observed, err := m.observeRuntimeRecovery(ctx, metadata.Config.Identity, true)
 	if observed == nil && err == nil {
 		// Runtimes without recovery support and terminal phases still need one probe.
-		observed, err = m.runtime.InspectSandbox(ctx, metadata.Config.Identity.SandboxUID)
+		observed, err = m.runtime.InspectSandbox(ctx, metadata.Config.Identity)
 	}
 	if err != nil {
 		observed = nil
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if current := m.sandboxes[metadata.Config.Identity.SandboxUID]; current != nil && current.Config.Identity == metadata.Config.Identity {
-		return *current, observed
+	uid := metadata.Config.Identity.SandboxUID
+	if current := m.sandboxes[uid]; current != nil && current.Config.Identity == metadata.Config.Identity {
+		var message string
+		if current.Phase != sandboxStateRunning {
+			message = m.runtimeMessages[uid]
+		}
+		return *current, observed, message
 	}
-	return metadata, observed
+	return metadata, observed, ""
 }
 
 func applyRecoveryObservation(metadata *SandboxMetadata, runtime fastletapi.RuntimeObservation, dataPlane fastletapi.DataPlaneObservation) (fastletapi.RuntimeObservation, fastletapi.DataPlaneObservation) {
@@ -302,7 +368,7 @@ func (m *SandboxManager) startRuntimeRecovery(metadata *SandboxMetadata, reconci
 	m.mu.Lock()
 	identity := metadata.Config.Identity
 	id := identity.SandboxUID
-	if m.sandboxes[id] != metadata || !metadata.RecoveryRequired || !runtimeCreatedPhase(metadata.Phase) || m.recoveryWorkers[id] != nil {
+	if m.sandboxes[id] != metadata || !metadata.RecoveryRequired || !runtimeLiveRecoveryPhase(metadata.Phase) || m.recoveryWorkers[id] != nil {
 		m.mu.Unlock()
 		return
 	}
@@ -336,10 +402,13 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
 	m.mu.RLock()
-	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata && runtimeCreatedPhase(metadata.Phase)
+	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata &&
+		runtimeLiveRecoveryPhase(metadata.Phase) &&
+		(metadata.RecoveryRequired || metadata.Phase == sandboxStateRuntimeUnavailable)
 	identity := metadata.Config.Identity
 	m.mu.RUnlock()
-	// Accepted deletion owns irreversible withdrawal.
+	// Skip suspension if deletion owns irreversible withdrawal or if a newer
+	// observation already cleared the unavailable/recovery fence.
 	if !current {
 		return nil
 	}

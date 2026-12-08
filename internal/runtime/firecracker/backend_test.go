@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -787,4 +788,92 @@ func TestFirecrackerBackendRootfsOnlyProvenanceAndPostResumeDigest(t *testing.T)
 	assert.NotErrorIs(t, err, directvm.ErrExitUnconfirmed)
 	assert.NoFileExists(t, metaPath(filepath.Join(stateRoot, sandboxStateDir, failID.SandboxUID)))
 	assert.NoFileExists(t, filepath.Join(stateRoot, sandboxStateDir, failID.SandboxUID, instanceRootfsName))
+}
+
+type probeCgroupRunner struct {
+	startErr   error
+	waitErr    error
+	calls      int
+	lastCgroup string
+	lastName   string
+}
+
+func (r *probeCgroupRunner) Start(context.Context, string, []string, string) (Process, error) {
+	return nil, errors.New("unexpected Start without cgroup")
+}
+
+func (r *probeCgroupRunner) StartInCgroup(_ context.Context, cgroupPath, _, name string, _ []string, _ string) (Process, error) {
+	r.calls++
+	r.lastCgroup = cgroupPath
+	r.lastName = name
+	if r.startErr != nil {
+		return nil, r.startErr
+	}
+	return probeExitProcess{waitErr: r.waitErr}, nil
+}
+
+type probeExitProcess struct {
+	waitErr error
+}
+
+func (probeExitProcess) PID() int      { return 42 }
+func (probeExitProcess) Kill() error   { return nil }
+func (p probeExitProcess) Wait() error { return p.waitErr }
+
+func TestOpenBackendProbesAtomicCgroupLaunch(t *testing.T) {
+	t.Run("probe failure fails OpenBackend closed before starting GC", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		profile := testFirecrackerProfile(stateRoot, "")
+		identity := testIdentity("sb-cg-probe-fail")
+		cgMgr, _ := interruptedStartCgroup(t, identity)
+		require.NoError(t, os.MkdirAll(cgMgr.AggregateFilesystemPath(), 0o750))
+
+		probeErr := errors.New("clone3 blocked by seccomp")
+		runner := &probeCgroupRunner{startErr: probeErr}
+
+		_, err := OpenBackend(context.Background(), BackendConfig{
+			Profile:        profile,
+			FastletPodUID:  identity.FastletPodUID,
+			RuntimeCgroups: cgMgr,
+			ProcessRunner:  runner,
+			CheckStorage:   func(context.Context, string) error { return nil },
+		})
+		require.ErrorIs(t, err, probeErr)
+		require.ErrorContains(t, err, "atomic runtime placement probe")
+		assert.Equal(t, 1, runner.calls)
+		assert.Equal(t, "/bin/true", runner.lastName)
+		entries, readErr := os.ReadDir(cgMgr.AggregateFilesystemPath())
+		require.NoError(t, readErr)
+		for _, entry := range entries {
+			assert.False(t, strings.HasPrefix(entry.Name(), ".launch-probe-"), "failed probe must clean up temporary leaf cgroup")
+		}
+	})
+
+	t.Run("probe success verifies StartInCgroup /bin/true and cleans up temp cgroup", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		profile := testFirecrackerProfile(stateRoot, "")
+		identity := testIdentity("sb-cg-probe-ok")
+		cgMgr, _ := interruptedStartCgroup(t, identity)
+		require.NoError(t, os.MkdirAll(cgMgr.AggregateFilesystemPath(), 0o750))
+
+		runner := &probeCgroupRunner{}
+		assembled, err := OpenBackend(context.Background(), BackendConfig{
+			Profile:        profile,
+			FastletPodUID:  identity.FastletPodUID,
+			RuntimeCgroups: cgMgr,
+			ProcessRunner:  runner,
+			CheckStorage:   func(context.Context, string) error { return nil },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = assembled.Close() })
+
+		assert.Equal(t, 1, runner.calls)
+		assert.Equal(t, "/bin/true", runner.lastName)
+		assert.True(t, strings.HasPrefix(filepath.Base(runner.lastCgroup), ".launch-probe-"))
+		entries, readErr := os.ReadDir(cgMgr.AggregateFilesystemPath())
+		require.NoError(t, readErr)
+		for _, entry := range entries {
+			assert.False(t, strings.HasPrefix(entry.Name(), ".launch-probe-"), "probe must remove temporary leaf cgroup")
+		}
+	})
 }

@@ -47,16 +47,16 @@ func (m *SandboxManager) deliveryForCreate(input *fastletapi.EnsureSandboxInput)
 		return nil, false
 	}
 	if restore := input.Sandbox.Desired.Restore; restore != nil {
-		delivery, ok := m.runtime.(CheckpointDelivery)
-		if !ok {
+		delivery := m.caps.CheckpointDelivery
+		if delivery == nil {
 			return nil, false
 		}
 		return func(ctx context.Context) (ImageDeliveryStatus, error) {
 			return delivery.DeliverCheckpoint(ctx, restore)
 		}, true
 	}
-	delivery, ok := m.runtime.(ImageDelivery)
-	if !ok {
+	delivery := m.caps.ImageDelivery
+	if delivery == nil {
 		return nil, false
 	}
 	return func(ctx context.Context) (ImageDeliveryStatus, error) {
@@ -198,7 +198,7 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 		// the same regardless of the delivery path.
 		klog.InfoS("sandbox artifacts delivered; booting runtime", "sandboxID", uid, "image", input.Sandbox.Desired.Image)
 		bootCtx, cancel := context.WithTimeout(ctx, imageBootTimeout)
-		result, ensureErr := m.runtime.EnsureSandbox(bootCtx, input)
+		sandbox, ensureErr := m.runtime.EnsureSandbox(bootCtx, input)
 		cancel()
 		if ensureErr != nil {
 			if errors.Is(ensureErr, ErrImageNotReady) {
@@ -208,6 +208,11 @@ func (m *SandboxManager) runImageBootWorker(ctx context.Context, metadata *Sandb
 				continue
 			}
 			m.markCreateFailed(metadata, ensureErr)
+			return
+		}
+		result := recordFromRuntimeSandbox(sandbox)
+		if result == nil {
+			m.markCreateFailed(metadata, fmt.Errorf("%w: runtime returned nil sandbox", ErrRuntimeNotInitialized))
 			return
 		}
 		m.mu.Lock()

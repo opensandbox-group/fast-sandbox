@@ -86,7 +86,7 @@ func (m *SandboxManager) waitUntilSandboxReady(ctx context.Context, identity fas
 			m.mu.Unlock()
 			failure := fastletError(fastletapi.ErrorConflict, "Sandbox stopped before overall Ready", false)
 			return &status, failure
-		case sandboxStateCreateFailed, sandboxStateRuntimeFailureCleanup, sandboxStateRuntimeFailed:
+		case sandboxStateCreateFailed, sandboxStateRuntimeFailureCleanup, sandboxStateRuntimeFailed, sandboxStateRuntimeExited:
 			message := m.runtimeMessages[identity.SandboxUID]
 			if message == "" {
 				message = "Sandbox failed before overall Ready"

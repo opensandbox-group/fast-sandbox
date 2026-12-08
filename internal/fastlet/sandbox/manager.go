@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,12 +13,15 @@ import (
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletcache "fast-sandbox/internal/fastlet/cache"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	"fast-sandbox/internal/fastletsettings"
 	"fast-sandbox/internal/observability"
+	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/pkg/util/idgen"
 )
 
@@ -52,7 +54,9 @@ type SandboxManager struct {
 	// routeMu orders route writes and removal before runtime/network cleanup.
 	// Acquire it before mu; never wait for routeMu while holding mu.
 	routeMu                     sync.Mutex
-	runtime                     RuntimeDriver
+	runtime                     runtimecontract.SandboxRuntime
+	caps                        runtimecontract.Capabilities
+	probe                       runtimecontract.ProbeFunc
 	runtimeName                 string
 	capacity                    int
 	runtimeProfileHash          string
@@ -121,13 +125,10 @@ type SandboxManager struct {
 	snapshots map[string]*snapshotTask
 }
 
-func NewSandboxManager(runtime RuntimeDriver) *SandboxManager {
-	manager, _ := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: capacityFromEnvironment()})
-	return manager
-}
-
-func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerConfig) (*SandboxManager, error) {
-	if runtime == nil {
+// NewSandboxManagerWithBackend constructs a SandboxManager bound to an
+// FSEP-0006 Backend and its independently wired startup/diagnostics probe.
+func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtimecontract.ProbeFunc, config SandboxManagerConfig) (*SandboxManager, error) {
+	if backend.Runtime == nil {
 		return nil, ErrRuntimeNotInitialized
 	}
 	if config.Capacity <= 0 {
@@ -185,8 +186,8 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 		return nil, fmt.Errorf("%w: ResourceAware profile requires resource admission settings", ErrInvalidConfig)
 	}
 	var cacheSource fastletcache.ImageSource
-	if source, ok := runtime.(RuntimeArtifactCache); ok {
-		cacheSource = source
+	if backend.Capabilities.Cache != nil {
+		cacheSource = backend.Capabilities.Cache
 	}
 	protection := fastletcache.NewProtectionIndex(config.Clock.Now)
 	warmImageStates := make(map[string]fastletapi.WarmImageState, len(config.WarmImages))
@@ -200,7 +201,8 @@ func NewSandboxManagerWithConfig(runtime RuntimeDriver, config SandboxManagerCon
 		}
 	}
 	manager := &SandboxManager{
-		runtime: runtime, runtimeName: string(config.RuntimeName), capacity: config.Capacity,
+		runtime: backend.Runtime, caps: backend.Capabilities, probe: probe,
+		runtimeName: string(config.RuntimeName), capacity: config.Capacity,
 		runtimeProfileHash: config.RuntimeProfileHash,
 		resourceProfile:    profile, resourceProfileHash: resourceHash,
 		resourceAdmission: resourceAdmission, resourceEpoch: resourceEpoch, resourceLastUsed: -1,
@@ -241,8 +243,8 @@ func (m *SandboxManager) WarmCache(ctx context.Context) error {
 	if len(m.warmImages) == 0 {
 		return nil
 	}
-	cache, ok := m.runtime.(RuntimeArtifactCache)
-	if !ok {
+	cache := m.caps.Cache
+	if cache == nil {
 		return ErrUnsupportedRuntime
 	}
 	semaphore := make(chan struct{}, 2)
@@ -522,7 +524,7 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		klog.ErrorS(routeErr, "Fastlet Proxy route removal failed; runtime retained", "sandboxID", sandboxID)
 		return
 	}
-	err := m.runtime.DeleteSandbox(ctx, sandboxID)
+	err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -565,15 +567,23 @@ func (m *SandboxManager) runtimeWorkAllowedLocked(metadata *SandboxMetadata) boo
 }
 
 func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string) {
-	handler, ok := m.runtime.(RuntimeTerminalFailureHandler)
-	if !ok {
+	m.preserveExitedRuntimeWithObservation(ctx, sandboxID, identity, message, runtimecontract.ObservationExitedConfirmed)
+}
+
+func (m *SandboxManager) preserveExitedRuntimeWithObservation(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, observation runtimecontract.ObservationState) {
+	handler := m.caps.TerminalFailure
+	if handler == nil {
 		return
 	}
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxID]
-	// A durably confirmed exit may follow a capture quarantine. Keep its
+	// A durably confirmed exit may follow a capture quarantine, startup
+	// recovery, or an unverified runtime-unavailable observation. Keep its
 	// readiness fence until terminal failure recording succeeds.
-	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) || m.terminalFailureWorkers[sandboxID] == metadata {
+	eligible := metadata != nil && metadata.Config.Identity == identity &&
+		canPreserveConfirmedExit(metadata.Phase) &&
+		m.terminalFailureWorkers[sandboxID] != metadata
+	if !eligible {
 		m.mu.Unlock()
 		return
 	}
@@ -583,12 +593,13 @@ func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID st
 	m.cancelDataPlaneReconcileLocked(metadata)
 	m.mu.Unlock()
 	if err := handler.RecordTerminalFailure(ctx, identity, message); err != nil {
-		klog.FromContext(ctx).Error(err, "persist exited Sandbox identity", "sandbox", sandboxID)
+		klog.FromContext(ctx).Error(err, "persist exited Sandbox identity",
+			"sandboxUID", sandboxID, "observation", observation)
 		m.finishTerminalFailureWorker(sandboxID, metadata)
 		return
 	}
 	m.mu.Lock()
-	if m.sandboxes[sandboxID] != metadata || !runtimeCreatedPhase(metadata.Phase) {
+	if m.sandboxes[sandboxID] != metadata || !canPreserveConfirmedExit(metadata.Phase) {
 		m.mu.Unlock()
 		m.finishTerminalFailureWorker(sandboxID, metadata)
 		return
@@ -599,7 +610,70 @@ func (m *SandboxManager) preserveExitedRuntime(ctx context.Context, sandboxID st
 	m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateRuntimeFailureCleanup, message)
 	m.signalReadinessChangedLocked()
 	m.mu.Unlock()
+	klog.FromContext(ctx).Info("recorded confirmed Sandbox exit for terminal reclamation",
+		"sandboxUID", sandboxID, "observation", observation, "message", message)
 	go m.cleanupTerminalFailure(sandboxID, metadata)
+}
+
+func canPreserveConfirmedExit(phase string) bool {
+	return runtimeLiveRecoveryPhase(phase) || phase == sandboxStateRuntimeExited
+}
+
+// markRuntimeUnavailable transitions a live Sandbox into
+// sandboxStateRuntimeUnavailable when inspection reports a non-terminal,
+// unverified observation (ObservationUnknown/ObservationStarting) without
+// RecoveryRequired. When suspendRoute is true it also reversibly suspends the
+// proxy route so InspectSandbox, Create(READY), heartbeats, and proxy traffic
+// share one coherent fence without tombstoning RouteGeneration.
+func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, suspendRoute bool) {
+	m.mu.Lock()
+	metadata := m.sandboxes[sandboxID]
+	if metadata == nil || metadata.Config.Identity != identity || !runtimeCreatedPhase(metadata.Phase) ||
+		metadata.RecoveryRequired || m.terminalFailureWorkers[sandboxID] == metadata {
+		m.mu.Unlock()
+		return
+	}
+	m.cancelDataPlaneReconcileLocked(metadata)
+	metadata.Phase = sandboxStateRuntimeUnavailable
+	if message != "" {
+		m.runtimeMessages[sandboxID] = message
+	}
+	m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateRuntimeUnavailable, message)
+	m.signalReadinessChangedLocked()
+	m.mu.Unlock()
+	if suspendRoute {
+		if err := m.suspendRecoveryRoute(ctx, metadata); err != nil {
+			m.MarkProxyRouteUnavailable()
+			klog.FromContext(ctx).Error(err, "cannot suspend route for unverified Sandbox", "sandboxUID", sandboxID)
+		}
+	}
+}
+
+// markRuntimeExited records a confirmed exit for backends without
+// TerminalFailureHandler (such as containerd) so route reconciliation omits
+// the exited Sandbox without revoking healthy siblings, while admission
+// capacity remains charged until DeleteSandbox cleans it up. When
+// withdrawRoute is true it also removes any live proxy route immediately.
+func (m *SandboxManager) markRuntimeExited(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, withdrawRoute bool) {
+	m.mu.Lock()
+	metadata := m.sandboxes[sandboxID]
+	if metadata == nil || metadata.Config.Identity != identity || !runtimeLiveRecoveryPhase(metadata.Phase) {
+		m.mu.Unlock()
+		return
+	}
+	m.cancelDataPlaneReconcileLocked(metadata)
+	metadata.RecoveryRequired = false
+	metadata.Phase = sandboxStateRuntimeExited
+	m.runtimeMessages[sandboxID] = message
+	m.recordDiagnosticLocked(sandboxID, "error", "runtime", sandboxStateRuntimeExited, message)
+	m.signalReadinessChangedLocked()
+	m.mu.Unlock()
+	if withdrawRoute {
+		if err := m.removeRoute(ctx, metadata); err != nil {
+			m.MarkProxyRouteUnavailable()
+			klog.FromContext(ctx).Error(err, "cannot withdraw route for exited Sandbox", "sandboxUID", sandboxID)
+		}
+	}
 }
 
 func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected *SandboxMetadata) {
@@ -609,7 +683,7 @@ func (m *SandboxManager) startTerminalFailureCleanup(sandboxID string, expected 
 		return
 	}
 	m.terminalFailureWorkers[sandboxID] = expected
-	_, supportsDurableFailure := m.runtime.(RuntimeTerminalFailureHandler)
+	supportsDurableFailure := m.caps.TerminalFailure != nil
 	m.mu.Unlock()
 	if !supportsDurableFailure {
 		go m.reclaimFailedActionSandbox(sandboxID, expected)
@@ -657,8 +731,8 @@ func (m *SandboxManager) cleanupTerminalFailure(sandboxID string, expected *Sand
 		m.recordTerminalCleanupError(sandboxID, expected, err.Error())
 		return
 	}
-	handler, ok := m.runtime.(RuntimeTerminalFailureHandler)
-	if !ok {
+	handler := m.caps.TerminalFailure
+	if handler == nil {
 		m.recordTerminalCleanupError(sandboxID, expected, "runtime cannot retain terminal failure records")
 		return
 	}
@@ -689,11 +763,10 @@ func (m *SandboxManager) recordTerminalCleanupError(sandboxID string, expected *
 }
 
 func (m *SandboxManager) ListImages(ctx context.Context) ([]string, error) {
-	cache, ok := m.runtime.(RuntimeArtifactCache)
-	if !ok {
+	if m.caps.Cache == nil {
 		return nil, ErrUnsupportedRuntime
 	}
-	return cache.ListImages(ctx)
+	return m.caps.Cache.ListImages(ctx)
 }
 
 func (m *SandboxManager) GetCapacity() int {
@@ -703,19 +776,15 @@ func (m *SandboxManager) GetCapacity() int {
 func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.SandboxStatus {
 	m.mu.RLock()
 	snapshots := make(map[string]SandboxMetadata, len(m.sandboxes))
-	messages := make(map[string]string, len(m.sandboxes))
 	for sandboxID, metadata := range m.sandboxes {
 		snapshots[sandboxID] = *metadata
-		if message := m.runtimeMessages[sandboxID]; message != "" && metadata.Phase != sandboxStateRunning {
-			messages[sandboxID] = message
-		}
 	}
 	proxyReady := m.routePublisher == nil || m.routeReady
 	m.mu.RUnlock()
 
 	result := make([]fastletapi.SandboxStatus, 0, len(snapshots))
 	for sandboxID, meta := range snapshots {
-		meta, inspected := m.refreshRecoveryMetadata(ctx, meta)
+		meta, inspected, recordedMessage := m.refreshRecoveryMetadata(ctx, meta)
 		m.retryFailedDeletion(meta)
 		if meta.Phase == sandboxStateRuntimeFailureCleanup {
 			m.mu.RLock()
@@ -728,23 +797,13 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 		identity := meta.Config.Identity
 		dataPlaneReady := proxyReady && routeReadyForPhase(meta.Phase)
 		runtimeObservation, dataPlaneObservation := observationsForPhase(meta.Phase, dataPlaneReady)
-		if message := messages[sandboxID]; message != "" {
-			runtimeObservation.Message = message
+		if recordedMessage != "" {
+			runtimeObservation.Message = recordedMessage
 		}
-		if inspected != nil {
-			if runtimeObservation.State != fastletapi.RuntimeStateFailed || messages[sandboxID] == "" {
-				runtimeObservation.Message = inspected.Phase
-			}
-			if runtimeObservation.State == fastletapi.RuntimeStateReady && strings.EqualFold(strings.TrimSpace(inspected.Phase), "stopped") {
-				runtimeObservation.State = fastletapi.RuntimeStateFailed
-				dataPlaneObservation.State = fastletapi.DataPlaneStateFailed
-				dataPlaneObservation.Message = "runtime reported stopped"
-				if checker, ok := m.runtime.(interface{ SandboxRuntimeExited(string) bool }); ok && checker.SandboxRuntimeExited(sandboxID) {
-					m.preserveExitedRuntime(ctx, sandboxID, identity, "runtime reported stopped and its dedicated cgroup is empty")
-				}
-			}
-		}
-		dataPlaneReady = dataPlaneReady && !meta.RecoveryRequired
+		runtimeObservation, dataPlaneObservation = m.applyInspectedObservation(
+			ctx, sandboxID, identity, inspected, recordedMessage, proxyReady, runtimeObservation, dataPlaneObservation,
+		)
+		dataPlaneReady = proxyReady && !meta.RecoveryRequired && dataPlaneObservation.State == fastletapi.DataPlaneStateReady
 		runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)
 		result = append(result, fastletapi.SandboxStatus{
 			SandboxID:          sandboxID,
@@ -765,8 +824,128 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 	return result
 }
 
+func (m *SandboxManager) applyInspectedObservation(
+	ctx context.Context,
+	sandboxID string,
+	identity fastletapi.SandboxIdentity,
+	inspected *runtimecontract.Sandbox,
+	recordedMessage string,
+	proxyReady bool,
+	runtimeObs fastletapi.RuntimeObservation,
+	dataPlaneObs fastletapi.DataPlaneObservation,
+) (fastletapi.RuntimeObservation, fastletapi.DataPlaneObservation) {
+	if inspected == nil {
+		return runtimeObs, dataPlaneObs
+	}
+	obs := inspected.Observation
+	if runtimeObs.State != fastletapi.RuntimeStateFailed || recordedMessage == "" {
+		if obs.Message != "" {
+			runtimeObs.Message = obs.Message
+		} else if obs.State != "" {
+			runtimeObs.Message = string(obs.State)
+		}
+	}
+	if obs.Terminal() && (runtimeObs.State == fastletapi.RuntimeStateReady || runtimeObs.State == fastletapi.RuntimeStateUnavailable) {
+		runtimeObs.State = fastletapi.RuntimeStateFailed
+		dataPlaneObs.State = fastletapi.DataPlaneStateFailed
+		dataPlaneObs.Message = "runtime reported stopped"
+		exitMsg := confirmedExitMessage(obs.Message)
+		if m.caps.TerminalFailure != nil {
+			m.preserveExitedRuntimeWithObservation(ctx, sandboxID, identity, exitMsg, obs.State)
+		} else {
+			m.markRuntimeExited(ctx, sandboxID, identity, exitMsg, true)
+		}
+		return runtimeObs, dataPlaneObs
+	}
+	if runtimeObs.State == fastletapi.RuntimeStateUnavailable && !inspected.RecoveryRequired && obs.VerifiedRunning() {
+		if phase, promoted := m.promoteUnavailableToReady(ctx, sandboxID, identity); promoted {
+			runtimeObs, dataPlaneObs = observationsForPhase(phase, proxyReady && routeReadyForPhase(phase))
+			if obs.Message != "" {
+				runtimeObs.Message = obs.Message
+			} else {
+				runtimeObs.Message = string(obs.State)
+			}
+			return runtimeObs, dataPlaneObs
+		}
+	}
+	if runtimeObs.State == fastletapi.RuntimeStateReady && !obs.VerifiedRunning() {
+		// When RecoveryRequired is active, LiveRecovery owns the readiness
+		// fence and route suspension; do not overwrite the phase.
+		if !inspected.RecoveryRequired {
+			msg := obs.Message
+			if msg == "" {
+				msg = string(obs.State)
+			}
+			m.markRuntimeUnavailable(ctx, sandboxID, identity, msg, true)
+		}
+		runtimeObs.State = fastletapi.RuntimeStateUnavailable
+		dataPlaneObs.State = fastletapi.DataPlaneStateUnavailable
+		if dataPlaneObs.Message == "" {
+			dataPlaneObs.Message = "runtime observation is not verified running"
+		}
+	}
+	return runtimeObs, dataPlaneObs
+}
+
+// promoteUnavailableToReady transitions a recovered Sandbox out of
+// sandboxStateRuntimeUnavailable once live inspection proves
+// ObservationRunningVerified, resuming normal Infra, route, and Action
+// readiness reconciliation.
+func (m *SandboxManager) promoteUnavailableToReady(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity) (string, bool) {
+	m.mu.Lock()
+	metadata := m.sandboxes[sandboxID]
+	if metadata == nil || metadata.Config.Identity != identity || metadata.Phase != sandboxStateRuntimeUnavailable ||
+		metadata.RecoveryRequired || m.terminalFailureWorkers[sandboxID] == metadata {
+		m.mu.Unlock()
+		return "", false
+	}
+	delete(m.runtimeMessages, sandboxID)
+	startDataPlane := false
+	dataPlaneReady := false
+	switch {
+	case m.infraManager != nil:
+		metadata.Phase = sandboxStateInfraPending
+		startDataPlane = true
+	case m.routePublisher != nil:
+		metadata.Phase = sandboxStateRoutePending
+		startDataPlane = true
+	case m.actionManager != nil && m.actionManager.Required():
+		metadata.Phase = sandboxStateActionPending
+		dataPlaneReady = true
+	default:
+		metadata.Phase = sandboxStateRunning
+		dataPlaneReady = true
+	}
+	phase := metadata.Phase
+	m.recordDiagnosticLocked(sandboxID, "info", "runtime", phase, "recovered Sandbox became verified running; resuming readiness reconciliation")
+	m.signalReadinessChangedLocked()
+	m.mu.Unlock()
+
+	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
+	if dataPlaneReady {
+		m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+	}
+	if startDataPlane {
+		m.startDataPlaneReconcile(ctx, metadata, m.clock.Now())
+	}
+	return phase, true
+}
+
+func (m *SandboxManager) probeRuntime(ctx context.Context) CapabilityReport {
+	if m.probe == nil {
+		return CapabilityReport{
+			Runtime:     apiv1alpha2.RuntimeName(m.runtimeName),
+			ProfileHash: m.runtimeProfileHash,
+			State:       runtimecatalog.CapabilityDegraded,
+			Reason:      "RuntimeProbeMissing",
+			Message:     "runtime capability probe is not configured",
+		}
+	}
+	return m.probe(ctx)
+}
+
 func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.RuntimeDiagnostics {
-	report := m.runtime.ProbeCapabilities(ctx)
+	report := m.probeRuntime(ctx)
 	infraRevision, infraReady, _, infraMessage := m.InfraStatus()
 	infraState := "Preparing"
 	if infraReady {

@@ -312,6 +312,35 @@ func validateRuntimeConfig(existing, requested *fastletapi.RuntimeSandboxConfig)
 		ErrSandboxProfileMismatch, requested.Identity.SandboxUID, strings.Join(drifted, "; "))
 }
 
+// LegacyRuntimeInstanceID returns the canonical synthetic RuntimeInstanceID
+// assigned to durable containerd sandboxes persisted before the
+// runtime-instance-id label existed.
+func LegacyRuntimeInstanceID(sandboxUID string) string {
+	return "legacy-" + sandboxUID
+}
+
+// NormalizeLegacyIdentity fills zero-valued identity fence fields left on
+// durable sandboxes persisted before generation, attempt, route generation,
+// and runtimeInstanceId labels were introduced. Modern identities already
+// populate all fields and are left unchanged.
+func NormalizeLegacyIdentity(identity *fastletapi.SandboxIdentity) {
+	if identity == nil || identity.SandboxUID == "" {
+		return
+	}
+	if identity.InstanceGeneration <= 0 {
+		identity.InstanceGeneration = 1
+	}
+	if identity.RuntimeInstanceID == "" {
+		identity.RuntimeInstanceID = LegacyRuntimeInstanceID(identity.SandboxUID)
+	}
+	if identity.AssignmentAttempt <= 0 {
+		identity.AssignmentAttempt = 1
+	}
+	if identity.RouteGeneration <= 0 {
+		identity.RouteGeneration = 1
+	}
+}
+
 // SameRuntimeIdentity reports whether an observed runtime belongs to the exact
 // Sandbox incarnation and placement represented by requested. Desired runtime
 // configuration is intentionally excluded and validated separately.

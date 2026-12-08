@@ -11,7 +11,6 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 
-	"fast-sandbox/internal/fastletsettings"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -89,40 +88,21 @@ func (t *snapshotTask) status() fastletapi.SnapshotStatus {
 	return status
 }
 
-// SnapshotCapabilities reports the snapshot capabilities this Fastlet's
-// runtime driver advertises. The heartbeat surfaces them to the control
-// plane, which gates RootfsOnly and Publishing local-consumption dispatch on
-// them.
+// SnapshotCapabilities reports the node-scoped snapshot capabilities advertised
+// by this Fastlet's backend.
 func (m *SandboxManager) SnapshotCapabilities() []string {
-	snapshotter, ok := m.runtime.(RuntimeSnapshotter)
-	if !ok {
-		return nil
-	}
-	var capabilities []string
-	if capable, ok := snapshotter.(runtimecontract.RootfsOnlySnapshotCapability); ok && capable.SupportsRootfsOnlySnapshots() {
-		capabilities = append(capabilities, fastletapi.CapabilityRootfsOnlySnapshots)
-		if native, ok := snapshotter.(runtimecontract.NativeRootfsOnlySnapshotCapability); ok && native.SupportsNativeRootfsOnlySnapshots() {
-			capabilities = append(capabilities, fastletapi.CapabilityNativeRootfsOnlySnapshots)
-		}
-	}
-	if localConsume, ok := snapshotter.(runtimecontract.PublishingLocalConsumeCapability); ok && localConsume.SupportsPublishingLocalConsume() {
-		capabilities = append(capabilities, fastletapi.CapabilityPublishingLocalConsume)
-	}
-	return capabilities
+	snapshotNode := m.caps.Node
+	snapshotNode.RootfsBootCreate = false
+	return snapshotNode.HeartbeatTokens()
 }
 
 // Capabilities lists the optional operations this Fastlet can serve.
 func (m *SandboxManager) Capabilities() []string {
-	caps := m.SnapshotCapabilities()
-	if m.supportsRootfsBootCreate() {
-		caps = append(caps, fastletapi.CapabilityRootfsBootCreate)
-	}
-	return caps
+	return m.caps.Node.HeartbeatTokens()
 }
 
 func (m *SandboxManager) supportsRootfsBootCreate() bool {
-	capable, ok := m.runtime.(RootfsBootCreateCapability)
-	return ok && capable.SupportsRootfsBootCreate() && m.resourceAdmission != nil && m.resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion
+	return m.caps.Node.RootfsBootCreate
 }
 
 func snapshotFailure(disposition fastletapi.CreateDisposition, failure *fastletapi.FastletError) (*fastletapi.CreateSnapshotResponse, error) {
@@ -235,8 +215,8 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 	if failure := m.validateSnapshotRequest(req); failure != nil {
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, failure)
 	}
-	snapshotter, ok := m.runtime.(RuntimeSnapshotter)
-	if !ok {
+	snapshotter := m.caps.Snapshots
+	if snapshotter == nil {
 		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, fastletError(fastletapi.ErrorSnapshotUnsupported,
 			fmt.Sprintf("runtime %q does not implement sandbox snapshots", m.runtimeName), false))
 	}
@@ -254,64 +234,62 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 		return m.waitExistingSnapshot(ctx, existing, snapshotID)
 	}
 
-	if checker, ok := m.runtime.(SnapshotChecker); ok {
-		// Release m.mu before invoking the runtime checker: CheckSnapshot may
-		// read disk or acquire driver locks, so holding m.mu would stall other
-		// Fastlet operations and risk lock-order inversion.
-		identityCopy := req.Identity
-		sandboxIdentity := req.Identity.Sandbox
-		checkInput := &RuntimeSnapshotInput{
-			Mode:             fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode),
-			Identity:         &sandboxIdentity,
-			SnapshotIdentity: &identityCopy,
-			SandboxID:        sandboxUID,
-			Kind:             req.Snapshot.Kind,
-			TemplateName:     req.Snapshot.TemplateName,
-		}
-		m.mu.Unlock()
+	// Release m.mu before invoking CheckSnapshot: it may read disk or acquire
+	// backend locks, so holding m.mu would stall other Fastlet operations and
+	// risk lock-order inversion.
+	identityCopy := req.Identity
+	sandboxIdentity := req.Identity.Sandbox
+	checkInput := &RuntimeSnapshotInput{
+		Mode:             fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode),
+		Identity:         &sandboxIdentity,
+		SnapshotIdentity: &identityCopy,
+		SandboxID:        sandboxUID,
+		Kind:             req.Snapshot.Kind,
+		TemplateName:     req.Snapshot.TemplateName,
+	}
+	m.mu.Unlock()
 
-		checkErr := checker.CheckSnapshot(ctx, checkInput)
+	checkErr := snapshotter.CheckSnapshot(ctx, checkInput)
 
-		// Re-acquire m.mu before acting on checkErr or registering the task:
-		// an overlapping same-UID request may have already registered the task
-		// (and the source Sandbox may have been deleted after Publishing), so
-		// idempotent replay takes precedence over a stale check failure.
-		m.mu.Lock()
-		if checkErr != nil {
-			existing, conflict := m.lookupSnapshotLocked(req)
-			if conflict != nil {
-				m.mu.Unlock()
-				return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, conflict)
-			}
-			if existing != nil {
-				snapshotID := existing.snapshotID
-				m.mu.Unlock()
-				return m.waitExistingSnapshot(ctx, existing, snapshotID)
-			}
+	// Re-acquire m.mu before acting on checkErr or registering the task:
+	// an overlapping same-UID request may have already registered the task
+	// (and the source Sandbox may have been deleted after Publishing), so
+	// idempotent replay takes precedence over a stale check failure.
+	m.mu.Lock()
+	if checkErr != nil {
+		existing, conflict := m.lookupSnapshotLocked(req)
+		if conflict != nil {
 			m.mu.Unlock()
-			checkFailure := mapSnapshotCheckError(checkErr)
-			klog.FromContext(ctx).Info("sandbox snapshot admission rejected",
-				"snapshotUID", req.Identity.SnapshotUID,
-				"kind", normalizedSnapshotKind(req.Snapshot.Kind),
-				"mode", fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode),
-				"disposition", fastletapi.CreateDispositionRejectedBeforeSideEffects,
-				"code", checkFailure.Code,
-				"retryable", checkFailure.Retryable,
-				"err", checkErr,
-			)
-			return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, checkFailure)
-		}
-
-		existing, failure = m.admitSnapshotLocked(req)
-		if failure != nil {
-			m.mu.Unlock()
-			return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, failure)
+			return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, conflict)
 		}
 		if existing != nil {
 			snapshotID := existing.snapshotID
 			m.mu.Unlock()
 			return m.waitExistingSnapshot(ctx, existing, snapshotID)
 		}
+		m.mu.Unlock()
+		checkFailure := mapSnapshotCheckError(checkErr)
+		klog.FromContext(ctx).Info("sandbox snapshot admission rejected",
+			"snapshotUID", req.Identity.SnapshotUID,
+			"kind", normalizedSnapshotKind(req.Snapshot.Kind),
+			"mode", fastletapi.NormalizeSnapshotMode(req.Snapshot.Mode),
+			"disposition", fastletapi.CreateDispositionRejectedBeforeSideEffects,
+			"code", checkFailure.Code,
+			"retryable", checkFailure.Retryable,
+			"err", checkErr,
+		)
+		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, checkFailure)
+	}
+
+	existing, failure = m.admitSnapshotLocked(req)
+	if failure != nil {
+		m.mu.Unlock()
+		return snapshotFailure(fastletapi.CreateDispositionRejectedBeforeSideEffects, failure)
+	}
+	if existing != nil {
+		snapshotID := existing.snapshotID
+		m.mu.Unlock()
+		return m.waitExistingSnapshot(ctx, existing, snapshotID)
 	}
 
 	snapshotID, err := idgen.GenerateRequestID()
@@ -693,7 +671,7 @@ func (m *SandboxManager) DeleteSnapshot(ctx context.Context, req *fastletapi.Del
 	if !found {
 		return &fastletapi.DeleteSnapshotResponse{}, nil
 	}
-	if snapshotter, ok := m.runtime.(RuntimeSnapshotter); ok {
+	if snapshotter := m.caps.Snapshots; snapshotter != nil {
 		cleanupCtx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		cleanupCtx, span := observability.Start(cleanupCtx, "fastlet.snapshot.delete",
@@ -738,7 +716,8 @@ func (m *SandboxManager) snapshotTemplateConflictLocked(req *fastletapi.CreateSn
 // releases those pins.
 func (m *SandboxManager) activePublishingTasksLocked() int {
 	now := m.clock.Now()
-	observer, hasObserver := m.runtime.(SnapshotPinObserver)
+	observer := m.caps.SnapshotPins
+	hasObserver := observer != nil
 	count := 0
 	for _, task := range m.snapshots {
 		if !fastletapi.SnapshotPhaseTerminal(task.phase) {
