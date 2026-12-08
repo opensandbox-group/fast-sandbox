@@ -6,13 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
@@ -168,48 +165,26 @@ const instanceRootfsName = "rootfs.img"
 
 // prepareInstanceRootfs copies the cached rootfs image into the Sandbox state
 // directory so the VM root drive is writable without mutating the cache. A
-// reflink (CoW) copy is preferred: it shares extents with the cache and leaves
-// no dirty pages, so the first fsync on the instance image (from debugfs
-// delivery or the VM) is instant instead of forcing the full dirty writeback.
-func prepareInstanceRootfs(stateRoot, image, instanceDir string) (string, error) {
+// reflink (CoW) copy shares extents with the cache and leaves no dirty pages,
+// avoiding full dirty writeback on the first fsync from Infra delivery or the VM.
+func prepareInstanceRootfs(ctx context.Context, storage *LocalFileStorage, stateRoot, image, instanceDir string) (string, error) {
 	cached, err := resolveRootfsImage(stateRoot, image)
 	if err != nil {
 		return "", err
 	}
-	target := filepath.Join(instanceDir, instanceRootfsName)
-	if err := copyReflinkOrCopy(cached, target); err != nil {
-		return "", err
+	if storage == nil {
+		storage = defaultLocalFileStorage
 	}
-	return target, nil
+	return storage.Prepare(ctx, filepath.Join(instanceDir, instanceRootfsName), cached)
 }
 
-// copyReflinkOrCopy attempts a CoW reflink copy and falls back to a plain
-// copy when the host filesystem does not support reflinks (e.g. ext4): the
-// fallback pays a full rootfs copy (~1.7 GB/s) per create.
 func copyReflinkOrCopy(source, target string) error {
-	if reflinkOnly(source, target) == nil {
-		return nil
-	}
-	klog.V(4).InfoS("reflink copy unavailable, falling back to a full copy", "source", source)
-	_ = os.Remove(target)
-	return copyFile(source, target)
+	_, err := defaultLocalFileStorage.Prepare(context.Background(), target, source)
+	return err
 }
 
 func copyFile(source, target string) error {
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	output, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(output, input); err != nil {
-		_ = output.Close()
-		return err
-	}
-	return output.Close()
+	return copyFileContext(context.Background(), source, target, writableDiskFileMode)
 }
 
 // defaultImageCacheLimitBytes bounds the converted-image cache. When the
