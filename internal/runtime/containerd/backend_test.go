@@ -3,6 +3,7 @@ package containerd
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	tasktypes "github.com/containerd/containerd/api/types/task"
@@ -347,6 +348,31 @@ func TestBackendDeleteIsIdempotentForUnownedUID(t *testing.T) {
 	require.Nil(t, anchor, "an idempotent delete must not persist ownership")
 }
 
+func TestBackendDeleteRejectsSlotOwnedByAnotherAttempt(t *testing.T) {
+	// The container and anchor record attempt 1 while the bound slot records
+	// attempt 2: a delete of attempt 1 must be rejected before the teardown
+	// can copy the foreign slot owner into its release scope.
+	manager := newRecoverNetworkManager(t)
+	slot, err := manager.Acquire(context.Background(), fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 2,
+	})
+	require.NoError(t, err)
+	identity := anchoredIdentity(recoverTestSandboxUID, 1, 1)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocationFromSlot(slot)))
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
+	backend := newBackendRuntime(t, objects, tasks, manager, nil)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocationFromSlot(slot))
+
+	require.ErrorIs(t, backend.DeleteSandbox(context.Background(), identity), ErrIdentityMismatch)
+	require.True(t, objects.has(identity.SandboxUID), "a rejected delete must not delete the container")
+	require.Equal(t, 1, manager.Snapshot().Bound, "the foreign attempt's slot must not be released")
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor, "a rejected delete must not remove the owner anchor")
+}
+
 func TestBackendDeleteTeardownsMatchingIdentity(t *testing.T) {
 	manager := newRecoverNetworkManager(t)
 	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
@@ -533,6 +559,60 @@ func TestBackendRecoverBlocksOnCorruptOwnerAnchor(t *testing.T) {
 	_, err := backend.Recover(context.Background(), nil)
 	require.ErrorContains(t, err, "owner anchor evidence is incomplete")
 	require.Equal(t, 1, manager.Snapshot().Bound, "incomplete anchor evidence must not reach destructive reconciliation")
+}
+
+// flakyRuntimeProcessCleaner fails the first n residual-process checks so
+// recovery tests can hold the retire boundary while a VM cleanup is pending.
+type flakyRuntimeProcessCleaner struct {
+	mu        sync.Mutex
+	remaining int
+}
+
+func (c *flakyRuntimeProcessCleaner) EnsureRuntimeProcessesAbsent(context.Context, runtimecatalog.ResidualProcessKind, string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.remaining > 0 {
+		c.remaining--
+		return errors.New("firecracker process still running")
+	}
+	return nil
+}
+
+func TestBackendRecoverConfirmsResidualExitBeforeRetiringOwner(t *testing.T) {
+	// kata-fc VMs can outlive their containerd objects: recovery must confirm
+	// the residual runtime process is absent before retiring the Action owner,
+	// otherwise Actions are deleted for a Sandbox that can still serve.
+	manager := newRecoverNetworkManager(t)
+	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
+	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
+	backend.Driver.residualProcess = runtimecatalog.ResidualProcessFirecracker
+	cleaner := &flakyRuntimeProcessCleaner{remaining: 1}
+	backend.Driver.SetNodeCleanupClient(cleaner)
+	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
+
+	retired := 0
+	_, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
+		retired++
+		return nil
+	})
+	require.ErrorContains(t, err, "residual process cleanup")
+	require.Zero(t, retired, "the owner must not be retired while the residual runtime may still run")
+	require.Equal(t, 1, manager.Snapshot().Bound, "a pending residual cleanup must keep the slot")
+	anchor, err := backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor, "a pending residual cleanup must keep the anchor for retry")
+
+	sandboxes, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
+		retired++
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, retired, "the owner is retired once the residual exit is confirmed")
+	require.Empty(t, sandboxes)
+	require.Equal(t, 0, manager.Snapshot().Bound)
+	anchor, err = backend.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor)
 }
 
 func TestBackendRecoverRetiresOwnerBeforeReleasingResources(t *testing.T) {

@@ -1025,11 +1025,17 @@ func (r *Driver) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor
 	sandboxUID := anchor.Identity.SandboxUID
 	switch {
 	case live == nil:
-		// The containerd container is confirmed gone: retire the Action owner
-		// before anything is released, then finish the recorded teardown by
-		// owner so the bound slot and per-UID resources are released by their
-		// owner instead of orphan reconciliation. A retireOwner failure keeps
-		// the anchor and its resources intact for the next recovery.
+		// The containerd container is confirmed gone. A residual runtime
+		// process (kata-fc VMs) can still outlive its containerd objects, so
+		// confirm its exit before retiring the Action owner: retiring while
+		// the runtime can still serve would delete Actions for a live Sandbox.
+		// Then finish the recorded teardown by owner so the bound slot and
+		// per-UID resources are released by their owner instead of orphan
+		// reconciliation. A failure here or in retireOwner keeps the anchor
+		// and its resources intact for the next recovery.
+		if err := r.ensureResidualProcessAbsent(ctx, sandboxUID); err != nil {
+			return false, err
+		}
 		if retireOwner != nil {
 			if err := retireOwner(ctx, sandboxFromAnchor(anchor)); err != nil {
 				return false, fmt.Errorf("retire Action owner before recovering resources of sandbox %q: %w", sandboxUID, err)

@@ -237,6 +237,18 @@ func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.
 			identity, *current)
 		return err
 	}
+	// The fence must cover every durable owner record: a bound slot whose
+	// owner records a different attempt must never be released here, so the
+	// teardown scope cannot drift onto another attempt's slot. A Destroying
+	// slot is invisible to Lookup and converges by its recorded owner.
+	if slot, hasSlot := r.lookupNetworkSlot(identity.SandboxUID); hasSlot {
+		if !slot.Owner.Equal(r.ownerFromIdentity(identity)) {
+			err := fmt.Errorf("%w: delete target %s does not own bound network slot %s", ErrIdentityMismatch, identity.SandboxUID, slot.ID)
+			logIdentityRejection(ctx, err, "rejected Sandbox delete: bound network slot belongs to another attempt",
+				identity, identityFromOwner(slot.Owner, r.fastletPodUID), "slotID", slot.ID)
+			return err
+		}
+	}
 	return r.deleteSandboxLocked(ctx, identity.SandboxUID)
 }
 
