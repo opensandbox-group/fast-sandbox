@@ -481,7 +481,7 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 		return err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountReadWrite(snapfiles.devPath, snapMount); err != nil {
+	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
 		return err
 	}
 	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
@@ -491,7 +491,7 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(filepath.Join(snapMount, inDiskManifest), options.snapshotManifest, 0o600); err != nil {
+	if err := writeFileAtomicNoSync(filepath.Join(snapMount, inDiskManifest), options.snapshotManifest, 0o600); err != nil {
 		return fmt.Errorf("write manifest.json: %w", err)
 	}
 	for _, name := range []string{inDiskVault, inDiskPolicy} {
@@ -504,7 +504,7 @@ func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, option
 			return fmt.Errorf("remove stale %s: %w", name, err)
 		}
 	}
-	syncFilesystem(snapMount)
+	// Synchronous umount flushes the superblock and all dirty pages before returning.
 	if err := unmount(snapMount); err != nil {
 		return err
 	}
@@ -523,7 +523,7 @@ func copySparseMemfile(srcPath, dstPath string, mode os.FileMode) error {
 }
 
 func copySparseMemfileWithSeek(srcPath, dstPath string, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
-	return artifacts.CopyFileSparseZeroSkipping(srcPath, dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode, seek)
+	return artifacts.CopyFileSparseZeroSkippingNoSync(srcPath, dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode, seek)
 }
 
 func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, int64, int) (int64, error)) error {
@@ -552,7 +552,8 @@ func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, i
 		return err
 	}
 	length := srcInfo.Size()
-	buffer := make([]byte, 1<<20)
+	buffer := make([]byte, 4<<20)
+	writeback := artifacts.NewAsyncWritebackKicker(int(dst.Fd()))
 	for offset := int64(0); offset < length; {
 		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
 		if errors.Is(seekErr, unix.ENXIO) {
@@ -587,14 +588,12 @@ func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, i
 				_ = dst.Close()
 				return err
 			}
+			writeback.Record(pos, chunk)
 			pos += chunk
 		}
 		offset = hole
 	}
-	if err := dst.Sync(); err != nil {
-		_ = dst.Close()
-		return err
-	}
+	writeback.Flush()
 	return dst.Close()
 }
 

@@ -9,12 +9,69 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const sparsePageBytes = 4096
+const (
+	sparsePageBytes          = 4096
+	sparseCopyBufferBytes    = 4 << 20
+	asyncWritebackChunkBytes = 32 << 20
+)
+
+var kickAsyncWriteback = kickAsyncWritebackOS
+
+// AsyncWritebackKicker batches sequential dirty writes on a file and issues
+// non-blocking SYNC_FILE_RANGE_WRITE hints every 32 MiB so kernel writeback
+// overlaps with copying instead of stalling at close or unmount.
+type AsyncWritebackKicker struct {
+	fd         int
+	start      int64
+	end        int64
+	dirtyBytes int64
+}
+
+func NewAsyncWritebackKicker(fd int) AsyncWritebackKicker {
+	return AsyncWritebackKicker{fd: fd, start: -1}
+}
+
+func (k *AsyncWritebackKicker) Record(offset, length int64) {
+	if length <= 0 {
+		return
+	}
+	if k.start < 0 || offset < k.start {
+		k.start = offset
+	}
+	if end := offset + length; end > k.end {
+		k.end = end
+	}
+	k.dirtyBytes += length
+	if k.dirtyBytes >= asyncWritebackChunkBytes {
+		k.Flush()
+	}
+}
+
+func (k *AsyncWritebackKicker) Flush() {
+	if k.start >= 0 && k.end > k.start {
+		kickAsyncWriteback(k.fd, k.start, k.end-k.start)
+	}
+	k.start = -1
+	k.end = 0
+	k.dirtyBytes = 0
+}
 
 // CopyFileSparseZeroSkipping copies srcPath to dstPath while leaving both
 // SEEK_HOLE regions and allocated all-zero 4 KiB pages unwritten as sparse
-// holes. Use only for Full memory snapshots that have no parent memory layer.
-func CopyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.FileMode, seek func(int, int64, int) (int64, error)) (resultErr error) {
+// holes, then fsyncs dstPath. Use only for Full memory snapshots without a
+// parent memory layer.
+func CopyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
+	return copyFileSparseZeroSkipping(srcPath, dstPath, flags, mode, true, seek)
+}
+
+// CopyFileSparseZeroSkippingNoSync behaves like CopyFileSparseZeroSkipping
+// without calling fsync on dstPath; callers rely on a subsequent filesystem
+// unmount or sync to flush dirty pages.
+func CopyFileSparseZeroSkippingNoSync(srcPath, dstPath string, flags int, mode os.FileMode, seek func(int, int64, int) (int64, error)) error {
+	return copyFileSparseZeroSkipping(srcPath, dstPath, flags, mode, false, seek)
+}
+
+func copyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.FileMode, syncFile bool, seek func(int, int64, int) (int64, error)) (resultErr error) {
 	info, err := os.Stat(srcPath)
 	if err != nil {
 		return err
@@ -46,29 +103,33 @@ func CopyFileSparseZeroSkipping(srcPath, dstPath string, flags int, mode os.File
 	if err = copyExtentsZeroSkipping(src, dst, length, seek); err != nil {
 		return err
 	}
-	if err = dst.Sync(); err != nil {
-		return err
+	if syncFile {
+		if err = dst.Sync(); err != nil {
+			return err
+		}
 	}
 	return dst.Close()
 }
 
 func copyExtentsZeroSkipping(src, dst *os.File, length int64, seek func(int, int64, int) (int64, error)) error {
-	buffer := make([]byte, 1<<20)
+	buffer := make([]byte, sparseCopyBufferBytes)
 	zeros := make([]byte, sparsePageBytes)
+	writeback := NewAsyncWritebackKicker(int(dst.Fd()))
+	defer writeback.Flush()
 	for offset := int64(0); offset < length; {
 		data, seekErr := seek(int(src.Fd()), offset, unix.SEEK_DATA)
 		if errors.Is(seekErr, unix.ENXIO) {
 			return nil
 		}
 		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
-			return copyRangeNonZero(src, dst, 0, length, buffer, zeros)
+			return copyRangeNonZero(src, dst, 0, length, buffer, zeros, &writeback)
 		}
 		if seekErr != nil {
 			return fmt.Errorf("seek data extent: %w", seekErr)
 		}
 		hole, seekErr := seek(int(src.Fd()), data, unix.SEEK_HOLE)
 		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.ENOTSUP) {
-			return copyRangeNonZero(src, dst, data, length, buffer, zeros)
+			return copyRangeNonZero(src, dst, data, length, buffer, zeros, &writeback)
 		}
 		if seekErr != nil {
 			return fmt.Errorf("seek hole extent: %w", seekErr)
@@ -79,7 +140,7 @@ func copyExtentsZeroSkipping(src, dst *os.File, length int64, seek func(int, int
 		if hole <= data {
 			return fmt.Errorf("invalid extent [%d, %d)", data, hole)
 		}
-		if err := copyRangeNonZero(src, dst, data, hole, buffer, zeros); err != nil {
+		if err := copyRangeNonZero(src, dst, data, hole, buffer, zeros, &writeback); err != nil {
 			return err
 		}
 		offset = hole
@@ -87,7 +148,7 @@ func copyExtentsZeroSkipping(src, dst *os.File, length int64, seek func(int, int
 	return nil
 }
 
-func copyRangeNonZero(src, dst *os.File, startOffset, endOffset int64, buffer, zeros []byte) error {
+func copyRangeNonZero(src, dst *os.File, startOffset, endOffset int64, buffer, zeros []byte, writeback *AsyncWritebackKicker) error {
 	for pos := startOffset; pos < endOffset; {
 		size := int64(len(buffer))
 		if endOffset-pos < size {
@@ -97,7 +158,7 @@ func copyRangeNonZero(src, dst *os.File, startOffset, endOffset int64, buffer, z
 		if _, err := src.ReadAt(chunk, pos); err != nil {
 			return err
 		}
-		if err := writeNonZeroRuns(chunk, pos, zeros, dst); err != nil {
+		if err := writeNonZeroRuns(chunk, pos, zeros, dst, writeback); err != nil {
 			return err
 		}
 		pos += size
@@ -105,7 +166,7 @@ func copyRangeNonZero(src, dst *os.File, startOffset, endOffset int64, buffer, z
 	return nil
 }
 
-func writeNonZeroRuns(chunk []byte, baseOffset int64, zeros []byte, dst *os.File) error {
+func writeNonZeroRuns(chunk []byte, baseOffset int64, zeros []byte, dst *os.File, writeback *AsyncWritebackKicker) error {
 	pageSize := len(zeros)
 	runStart := -1
 	for start := 0; start < len(chunk); start += pageSize {
@@ -115,9 +176,12 @@ func writeNonZeroRuns(chunk []byte, baseOffset int64, zeros []byte, dst *os.File
 		}
 		if bytes.Equal(chunk[start:end], zeros[:end-start]) {
 			if runStart >= 0 {
-				if _, err := dst.WriteAt(chunk[runStart:start], baseOffset+int64(runStart)); err != nil {
+				off := baseOffset + int64(runStart)
+				n := start - runStart
+				if _, err := dst.WriteAt(chunk[runStart:start], off); err != nil {
 					return err
 				}
+				writeback.Record(off, int64(n))
 				runStart = -1
 			}
 			continue
@@ -127,8 +191,12 @@ func writeNonZeroRuns(chunk []byte, baseOffset int64, zeros []byte, dst *os.File
 		}
 	}
 	if runStart >= 0 {
-		_, err := dst.WriteAt(chunk[runStart:], baseOffset+int64(runStart))
-		return err
+		off := baseOffset + int64(runStart)
+		n := len(chunk) - runStart
+		if _, err := dst.WriteAt(chunk[runStart:], off); err != nil {
+			return err
+		}
+		writeback.Record(off, int64(n))
 	}
 	return nil
 }

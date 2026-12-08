@@ -21,9 +21,16 @@ func mountReadOnly(device, mountPoint string) error {
 }
 
 // mountReadWrite mounts an ext4 device writable (build flow: init-script
-// injection into the rootfs device and population of the snapfiles device).
+// injection into the rootfs device).
 func mountReadWrite(device, mountPoint string) error {
 	return mountExt4(device, mountPoint, "rw")
+}
+
+// mountSnapfilesReadWrite mounts an ephemeral snapfiles upper for packing.
+// Disabling atime and journal barriers avoids write amplification on throwaway
+// uppers that are discarded on failure and mounted read-only after sealing.
+func mountSnapfilesReadWrite(device, mountPoint string) error {
+	return mountExt4(device, mountPoint, "rw,noatime,barrier=0")
 }
 
 // mountExt4 mounts device at mountPoint with the given ext4 mount mode. The
@@ -40,10 +47,17 @@ func mountExt4(device, mountPoint, mode string) error {
 	return nil
 }
 
-// mkfsExt4 formats device as ext4 (build flow: the blank snapfiles device).
-// -F forces the format on a non-interactive block device.
+// mkfsExt4 formats a blank snapfiles device as ext4. Snapfiles layers hold a
+// handful of large files, are sealed immutable, and are mounted read-only
+// (ADR-006), so journaling, initial discard, root reservation, and dense inode
+// tables are disabled to avoid unnecessary ublk writes.
 func mkfsExt4(ctx context.Context, device string) error {
-	command := exec.CommandContext(ctx, "mkfs.ext4", "-F", "-q", device)
+	command := exec.CommandContext(ctx, "mkfs.ext4", "-F", "-q",
+		"-O", "^has_journal",
+		"-E", "nodiscard",
+		"-m", "0",
+		"-i", "4194304",
+		device)
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("mkfs.ext4 %s: %w: %s", device, err, output)
 	}

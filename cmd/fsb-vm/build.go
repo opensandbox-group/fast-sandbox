@@ -290,8 +290,8 @@ func fileSize(path string) (int64, error) {
 	return info.Size(), nil
 }
 
-// copyFile streams src to dst (the memfile can be GiB-scale, so no
-// ReadFile), fsyncs dst before closing.
+// copyFile streams src to dst without per-file fsync; snapfiles callers flush
+// the mounted filesystem on unmount.
 func copyFile(src, dst string, mode os.FileMode) error {
 	source, err := os.Open(src)
 	if err != nil {
@@ -305,10 +305,6 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	if _, err := io.Copy(target, source); err != nil {
 		_ = target.Close()
 		return fmt.Errorf("copy %s to %s: %w", src, dst, err)
-	}
-	if err := target.Sync(); err != nil {
-		_ = target.Close()
-		return fmt.Errorf("sync %s: %w", dst, err)
 	}
 	if err := target.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", dst, err)
@@ -772,7 +768,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		return err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountReadWrite(snapfiles.devPath, snapMount); err != nil {
+	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
 		return err
 	}
 	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
@@ -798,7 +794,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		}
 	}
 
-	syncFilesystem(snapMount)
+	// Synchronous umount flushes the superblock and all dirty pages before returning.
 	if err := unmount(snapMount); err != nil {
 		return err
 	}

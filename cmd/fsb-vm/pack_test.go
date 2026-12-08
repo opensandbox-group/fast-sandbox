@@ -1091,3 +1091,28 @@ printf 'merged-snapfiles-layer' > "$2"
 	require.NoError(t, err)
 	require.FileExists(t, mergeObserved, "snapfiles compaction must run after packRootfs finishes")
 }
+
+func TestSnapfilesMkfsAndMountOptions(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o750))
+	mkfsArgs := filepath.Join(dir, "mkfs.args")
+	mountArgs := filepath.Join(dir, "mount.args")
+
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mkfs.ext4"), []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\n", mkfsArgs)), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mount"), []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\n", mountArgs)), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	require.NoError(t, mkfsExt4(context.Background(), "/dev/ublkb9"))
+	rawMkfs, err := os.ReadFile(mkfsArgs)
+	require.NoError(t, err)
+	require.Equal(t, []string{"-F", "-q", "-O", "^has_journal", "-E", "nodiscard", "-m", "0", "-i", "4194304", "/dev/ublkb9"},
+		strings.Split(strings.TrimSpace(string(rawMkfs)), "\n"))
+
+	mnt := filepath.Join(dir, "mnt")
+	require.NoError(t, mountSnapfilesReadWrite("/dev/ublkb9", mnt))
+	rawMount, err := os.ReadFile(mountArgs)
+	require.NoError(t, err)
+	require.Equal(t, []string{"-t", "ext4", "-o", "rw,noatime,barrier=0,nodev,nosuid", "/dev/ublkb9", mnt},
+		strings.Split(strings.TrimSpace(string(rawMount)), "\n"))
+}
