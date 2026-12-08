@@ -9,9 +9,11 @@
 // the pod-side IP and the guest tap prepared by GuestVMNetNSDriver, so a
 // create performs no ip/iptables commands. Restored clones share the static
 // guest address baked into the golden snapshot, DNATed per slot at the
-// host. Rootfs comes from the content-addressed cache (reflink-copied per
-// instance), and durable state in StateRoot/sandboxes/<id>/meta.json anchors
-// idempotent create, delete, and Fastlet-restart recovery.
+// host. Local per-instance writable rootfs copies and quiesced rootfs cuts
+// are managed by LocalFileStorage (local_storage.go), offline guest Infra
+// delivery is handled by GuestInfraDeliverer (infra_delivery.go), and durable
+// state in StateRoot/sandboxes/<id>/meta.json anchors idempotent create,
+// delete, and Fastlet-restart recovery.
 //
 // The driver optionally delegates image pulls and device leases to the
 // node-level firecracker runtime-agent over a UDS socket (agent_wiring.go);

@@ -54,14 +54,16 @@ func isPathWithinDir(target, dir string) bool {
 // restored from the golden snapshot set (or an instance checkpoint on
 // resume). The VM runs in the Fastlet Pod; nothing is pre-warmed.
 type Driver struct {
-	mu          sync.RWMutex
-	profile     runtimecatalog.RuntimeProfile
-	config      runtimecatalog.FirecrackerConfig
-	namespace   string
-	podUID      string
-	initialized bool
-	runner      fastletnetwork.CommandRunner
-	launcher    ProcessRunner
+	mu             sync.RWMutex
+	profile        runtimecatalog.RuntimeProfile
+	config         runtimecatalog.FirecrackerConfig
+	namespace      string
+	podUID         string
+	initialized    bool
+	runner         fastletnetwork.CommandRunner
+	localStorage   *LocalFileStorage
+	infraDeliverer *GuestInfraDeliverer
+	launcher       ProcessRunner
 	// alignJailKVM rebinds the jailed /dev/kvm inode to the host device
 	// numbers before the first restore API call (jailer mode only; see
 	// kvm_device.go; tests stub it).
@@ -176,7 +178,7 @@ func New(profile runtimecatalog.RuntimeProfile) (*Driver, error) {
 	}
 	return &Driver{
 		profile: profile, config: *profile.Firecracker,
-		runner: fastletnetwork.ExecRunner{}, launcher: ExecProcessRunner{},
+		runner: fastletnetwork.ExecRunner{}, localStorage: NewLocalFileStorage(), launcher: ExecProcessRunner{},
 		newClient: NewClient, stat: os.Stat, killProcess: killPID, probeProcess: pidAlive,
 		alignJailKVM: defaultAlignJailKVM,
 		waitSocket:   waitForAPISocket, processes: make(map[string]Process),
@@ -811,8 +813,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			var source string
 			source, err = resolveRootfsImage(stateRoot, restoreRef)
 			if err == nil {
-				ociRootfs = filepath.Join(directory, instanceRootfsName)
-				err = copyReflinkOrCopy(source, ociRootfs)
+				ociRootfs, err = d.storage().Prepare(prepCtx, filepath.Join(directory, instanceRootfsName), source)
 			}
 		}
 		if err == nil {
@@ -823,7 +824,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 				case isOCI:
 					return d.prepareOCIInstance(identity.SandboxUID, directory, ociRootfs, vmstatePath, memoryPath)
 				default:
-					return d.prepareInstance(stateRoot, identity.SandboxUID, restoreRef, directory, vmstatePath, memoryPath)
+					return d.prepareInstance(prepCtx, stateRoot, identity.SandboxUID, restoreRef, directory, vmstatePath, memoryPath)
 				}
 			}
 			instanceRootfs, jailRoot, apiAddress, err = prepareInstance()
@@ -868,7 +869,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		infraStarted := time.Now()
 		instance, prepareErr := d.prepareInfra(prepCtx, config)
 		if prepareErr == nil {
-			prepareErr = deliverGuestInfra(prepCtx, d.runner, instanceRootfs, instance, isOCI)
+			prepareErr = d.guestInfraDeliverer().Deliver(prepCtx, instanceRootfs, instance, isOCI)
 		}
 		infraDur = time.Since(infraStarted)
 		prepSpan.SetAttributes(attribute.Int64("fast_sandbox.infra_prepare_ms", infraDur.Milliseconds()))
@@ -1867,11 +1868,25 @@ func bakedGuestIP(slot *fastletnetwork.Slot, guestNetwork manifestGuestNetwork, 
 	return guestIP, 0, nil
 }
 
+func (d *Driver) storage() *LocalFileStorage {
+	if d.localStorage != nil {
+		return d.localStorage
+	}
+	return defaultLocalFileStorage
+}
+
+func (d *Driver) guestInfraDeliverer() *GuestInfraDeliverer {
+	if d.infraDeliverer != nil {
+		return d.infraDeliverer
+	}
+	return NewGuestInfraDeliverer(d.runner)
+}
+
 // prepareInstance assembles the per-instance runtime assets: the writable
 // instance rootfs and, in jailer mode, the jail root with the restore
 // snapshot links. It returns the instance rootfs path, the jail root (empty
 // in direct mode), and the host path of the firecracker API socket.
-func (d *Driver) prepareInstance(stateRoot, sandboxID, image, stateDir, vmstatePath, memoryPath string) (instanceRootfs, jailRoot, apiAddress string, err error) {
+func (d *Driver) prepareInstance(ctx context.Context, stateRoot, sandboxID, image, stateDir, vmstatePath, memoryPath string) (instanceRootfs, jailRoot, apiAddress string, err error) {
 	if d.config.JailerPath != "" {
 		id := truncatedSandboxID(sandboxID)
 		jailRoot = jailerRoot(filepath.Join(d.config.StateRoot, jailerChrootBaseDir), filepath.Base(d.config.BinaryPath), id)
@@ -1887,7 +1902,7 @@ func (d *Driver) prepareInstance(stateRoot, sandboxID, image, stateDir, vmstateP
 		d.prepareSnapshotSpill(jailRoot)
 		return instanceRootfs, jailRoot, apiAddress, nil
 	}
-	instanceRootfs, err = prepareInstanceRootfs(stateRoot, image, stateDir)
+	instanceRootfs, err = prepareInstanceRootfs(ctx, d.storage(), stateRoot, image, stateDir)
 	if err != nil {
 		return "", "", "", err
 	}

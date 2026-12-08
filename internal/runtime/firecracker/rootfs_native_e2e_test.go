@@ -535,7 +535,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, driver *Driver, n
 			require.NoError(t, os.MkdirAll(directory, 0700))
 			defer os.RemoveAll(directory)
 			vmstate, memory := filepath.Join(cache, vmstateSnapshotName), filepath.Join(cache, memorySnapshotName)
-			disk, jail, socket, err := driver.prepareInstance(driver.config.StateRoot, cloneID, "full-layout", directory, vmstate, memory)
+			disk, jail, socket, err := driver.prepareInstance(ctx, driver.config.StateRoot, cloneID, "full-layout", directory, vmstate, memory)
 			require.NoError(t, err)
 			defer driver.removeJailRoot(cloneID)
 			require.Equal(t, rootfsImageName, filepath.Base(disk))
