@@ -181,8 +181,16 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 		snapLayers     []ocispec.Descriptor
 		snapBaseLayers int
 		snapErr        error
+		firstErr       error
+		firstErrOnce   sync.Once
 		wg             sync.WaitGroup
 	)
+	recordFailure := func(err error) {
+		firstErrOnce.Do(func() {
+			firstErr = err
+		})
+		cancelPack()
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -190,19 +198,16 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 		rootLayers, rootErr = packRootfs(packCtx, bundle, work, layout, upper)
 		timing.rootfsMs = time.Since(rootfsStarted).Milliseconds()
 		if rootErr != nil {
-			cancelPack()
+			recordFailure(rootErr)
 		}
 	}()
 	snapLayers, snapBaseLayers, snapErr = captureAndSealSnapfiles(packCtx, work, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, maxLayers, squashLayers, undo, &timing)
 	if snapErr != nil {
-		cancelPack()
+		recordFailure(snapErr)
 	}
 	wg.Wait()
-	if snapErr != nil {
-		return snapErr
-	}
-	if rootErr != nil {
-		return rootErr
+	if firstErr != nil {
+		return firstErr
 	}
 	if err := mergePackRemoteSources(layout.root, upper, snapParent); err != nil {
 		return err

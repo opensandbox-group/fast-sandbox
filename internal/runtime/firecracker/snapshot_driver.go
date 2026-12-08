@@ -602,9 +602,13 @@ func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) error {
 }
 
 // ensurePostDumpPackCapacity guards StateRoot before fsb-vm pack when a Diff
-// dump dirtied >1/3 of RAM (exceeding the optimistic 1x-RAM pre-pause gate).
+// dump dirtied >1/3 of RAM (exceeding the optimistic 1x-RAM pre-pause gate),
+// or when a Full dump expected direct spill but fell back to StateRoot.
 func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, ociSnapshot bool) error {
-	if !ociSnapshot || !plan.diffMemory {
+	if !ociSnapshot {
+		return nil
+	}
+	if !plan.diffMemory && (plan.spillDirect() || plan.spillRoot == "") {
 		return nil
 	}
 	var stagedUpperBytes int64
@@ -613,7 +617,14 @@ func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, 
 			stagedUpperBytes += allocated
 		}
 	}
-	need := 2*stagedUpperBytes + 3*plan.memoryAllocatedBytes + (512 << 20)
+	memFactor := int64(3)
+	if plan.spillDirect() || !plan.diffMemory {
+		// Direct spill keeps memory.snap off StateRoot (2x for snapfiles upper
+		// + zfile); a Full fallback already wrote memory.snap onto StateRoot
+		// before this check, so 2x remaining covers packing.
+		memFactor = 2
+	}
+	need := 2*stagedUpperBytes + memFactor*plan.memoryAllocatedBytes + (512 << 20)
 	return d.ensureStagingSpace(ctx, need)
 }
 
@@ -690,10 +701,15 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
+		memBytes := int64(mib) << 20
 		if d.canUseDiffMemoryForFootprint(plan, state) {
-			return 3*upperBytes + (int64(mib) << 20) + (512 << 20), nil
+			return 3*upperBytes + memBytes + (512 << 20), nil
 		}
-		return 3*(upperBytes+(int64(mib)<<20)) + (512 << 20), nil
+		memFactor := int64(3)
+		if canSpillDirectForFootprint(plan, memBytes) {
+			memFactor = 2
+		}
+		return 3*upperBytes + memFactor*memBytes + (512 << 20), nil
 	}
 	// vmstate is small; the margin covers filesystem overhead.
 	return rootBytes + int64(mib)<<20 + (64 << 20) + int64(mib)<<20/8, nil
@@ -775,6 +791,33 @@ func (d *Driver) snapshotSpillRoot() string {
 	return strings.TrimSpace(os.Getenv(snapshotSpillDirEnv))
 }
 
+func spillAreaHasCapacity(root string, memBytes int64) (free, need int64, ok bool) {
+	// vmstate is small; the margin covers filesystem overhead growth.
+	need = memBytes + memBytes/8 + (64 << 20)
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(root, &stat); err != nil {
+		return 0, need, false
+	}
+	free = int64(stat.Bavail) * int64(stat.Bsize)
+	return free, need, free >= need
+}
+
+func canSpillDirectForFootprint(plan dumpPlan, memBytes int64) bool {
+	if plan.spillRoot == "" || memBytes <= 0 {
+		return false
+	}
+	if _, _, ok := spillAreaHasCapacity(plan.spillRoot, memBytes); !ok {
+		return false
+	}
+	if plan.jailed {
+		info, err := os.Stat(filepath.Join(plan.jailRoot(), jailerSpillDirName))
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
 // spillDirFor resolves the per-snapshot spill directory and applies the
 // capacity guard. It returns "" when spilling is disabled or the area
 // cannot hold the dump (the caller falls back to the
@@ -796,14 +839,8 @@ func (d *Driver) spillDirFor(snapshotID, memoryQuantity string) string {
 			return ""
 		}
 	}
-	// vmstate is small; the margin covers filesystem overhead growth.
-	need := memBytes + memBytes/8 + (64 << 20)
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(root, &stat); err != nil {
-		return ""
-	}
-	free := int64(stat.Bavail) * int64(stat.Bsize)
-	if free < need {
+	free, need, ok := spillAreaHasCapacity(root, memBytes)
+	if !ok {
 		klog.InfoS("firecracker snapshot spill area too small, falling back to staging dump",
 			"spillRoot", root, "freeBytes", free, "needBytes", need)
 		return ""

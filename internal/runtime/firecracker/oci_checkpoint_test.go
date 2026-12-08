@@ -1353,3 +1353,94 @@ esac
 	require.Len(t, prepSpans, 1)
 	require.Contains(t, prepSpans[0].Attributes(), attribute.Bool("fast_sandbox.local_consumable", true))
 }
+
+func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
+	stateRoot := t.TempDir()
+	sandboxID := "sb-cap"
+	sandboxDir := filepath.Join(stateRoot, sandboxStateDir, sandboxID)
+	require.NoError(t, os.MkdirAll(sandboxDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(sandboxDir, rootfsDeviceName), []byte("dev"), 0o600))
+
+	state := &SandboxState{Phase: PhaseRunning}
+	state.Config.Identity = fastletapi.SandboxIdentity{SandboxUID: sandboxID, Namespace: "ns"}
+	state.Config.Desired.Image = "oci://r.example/templates/base:v1"
+	state.Config.Limits.Memory = "128Mi"
+	require.NoError(t, saveState(sandboxDir, state))
+
+	d := &Driver{snapshotCapacityWait: 1}
+	d.config.StateRoot = stateRoot
+	upperDir := filepath.Join(d.ociRoot(), "sandboxes", sandboxID, "upper")
+	require.NoError(t, os.MkdirAll(upperDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(upperDir, "writable_data"), make([]byte, 8192), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(upperDir, "writable_index"), make([]byte, 4096), 0o600))
+	upperBytes, err := allocatedUpperBytes(upperDir)
+	require.NoError(t, err)
+	memBytes := int64(128 << 20)
+
+	noSpillNeed, err := d.dumpFootprintBytes(dumpPlan{
+		stateRoot:  stateRoot,
+		sandboxID:  sandboxID,
+		sandboxDir: sandboxDir,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3*upperBytes+3*memBytes+(512<<20), noSpillNeed)
+
+	spillRoot := t.TempDir()
+	directSpillNeed, err := d.dumpFootprintBytes(dumpPlan{
+		stateRoot:  stateRoot,
+		sandboxID:  sandboxID,
+		sandboxDir: sandboxDir,
+		spillRoot:  spillRoot,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3*upperBytes+2*memBytes+(512<<20), directSpillNeed,
+		"direct OCI spill must not reserve an extra RAM copy on StateRoot")
+
+	// Jailed sandbox without a jail spill bind must retain the 3x fallback gate.
+	jailedNoBindNeed, err := d.dumpFootprintBytes(dumpPlan{
+		stateRoot:  stateRoot,
+		binaryName: "firecracker",
+		sandboxID:  sandboxID,
+		sandboxDir: sandboxDir,
+		jailed:     true,
+		spillRoot:  spillRoot,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3*upperBytes+3*memBytes+(512<<20), jailedNoBindNeed)
+
+	// Post-dump Diff gate: space for 2x allocated memory + margin satisfies direct spill
+	// but still rejects the non-spill fallback path that requires 3x.
+	staging := t.TempDir()
+	allocMem := int64(512 << 20)
+	d.snapshotFree = func(string) int64 { return 2*allocMem + (512 << 20) }
+
+	require.NoError(t, d.ensurePostDumpPackCapacity(t.Context(), dumpPlan{
+		staging:              staging,
+		spillDir:             spillRoot,
+		ociSnapshot:          true,
+		spilled:              true,
+		diffMemory:           true,
+		memoryAllocatedBytes: allocMem,
+	}, true))
+
+	err = d.ensurePostDumpPackCapacity(t.Context(), dumpPlan{
+		staging:              staging,
+		ociSnapshot:          true,
+		spilled:              false,
+		diffMemory:           true,
+		memoryAllocatedBytes: allocMem,
+	}, true)
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+
+	// Full snapshot whose spill fell back to StateRoot must still verify 2x remaining pack space.
+	d.snapshotFree = func(string) int64 { return allocMem }
+	err = d.ensurePostDumpPackCapacity(t.Context(), dumpPlan{
+		staging:              staging,
+		spillRoot:            spillRoot,
+		ociSnapshot:          true,
+		spilled:              false,
+		diffMemory:           false,
+		memoryAllocatedBytes: allocMem,
+	}, true)
+	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+}

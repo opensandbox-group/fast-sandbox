@@ -978,3 +978,80 @@ esac
 	require.NoError(t, json.Unmarshal(rawSources, &sources))
 	require.Equal(t, "r.example/templates/rootfs", sources[rootfsBase.Digest.String()])
 }
+
+func TestPackPreservesRootfsErrorWhenCancelingSnapfiles(t *testing.T) {
+	previous := global
+	t.Cleanup(func() { global = previous })
+
+	root := t.TempDir()
+	commitStub := filepath.Join(root, "overlaybd-commit")
+	require.NoError(t, os.WriteFile(commitStub, []byte("#!/bin/sh\necho 'rootfs commit exploded' >&2\nexit 1\n"), 0o755))
+	createStub := filepath.Join(root, "overlaybd-create")
+	require.NoError(t, os.WriteFile(createStub, []byte("#!/bin/sh\nset -eu\nprintf 'data' > \"$2\"\nprintf 'index' > \"$3\"\n"), 0o755))
+
+	global.overlaybdCreate = createStub
+	global.overlaybdCommit = commitStub
+	global.stateDir = filepath.Join(root, "state")
+	global.blobCacheDir = filepath.Join(root, "blobs")
+	global.buildWorkDir = filepath.Join(root, "work")
+	global.buildOutputDir = filepath.Join(root, "output")
+
+	shortDir, err := os.MkdirTemp("", "fsb-err-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	sockPath := filepath.Join(shortDir, "s.sock")
+	global.ublkdSocket = sockPath
+	// Block /v1/add until canceled by packRootfs's failure so captureAndSealSnapfiles
+	// returns a secondary context.Canceled error.
+	listener := startUnixHTTPServer(t, sockPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/add":
+			<-r.Context().Done()
+		case "/v1/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "devices": []ublkdDevice{}})
+		case "/v1/del", "/v1/release":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.Error(w, "unexpected path", http.StatusInternalServerError)
+		}
+	}))
+	defer listener.Close()
+
+	bundle := filepath.Join(root, "bundle")
+	require.NoError(t, os.MkdirAll(bundle, 0o750))
+	vmManifest := testVMManifest()
+	if vmManifest.Compatibility.CPUFamily < 1 {
+		vmManifest.Compatibility.CPUArch = "x86_64"
+		vmManifest.Compatibility.Vendor = "GenuineIntel"
+		vmManifest.Compatibility.CPUFamily = 6
+		vmManifest.Compatibility.CPUModel = 85
+		vmManifest.Compatibility.CPUStepping = 4
+	}
+	rawManifest, err := json.Marshal(vmManifest)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, inDiskManifest), rawManifest, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "vmstate.snap"), []byte("vmstate"), 0o600))
+	memF, err := os.Create(filepath.Join(bundle, packMemorySnapshotName))
+	require.NoError(t, err)
+	require.NoError(t, memF.Truncate(1<<20))
+	_, err = memF.WriteAt([]byte("mem"), 0)
+	require.NoError(t, err)
+	require.NoError(t, memF.Close())
+
+	rootfsBase := oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
+	upper := ocitemplate.RootfsUpper{
+		Repository:       "r.example/templates/rootfs",
+		VirtualSizeBytes: 1 << 20,
+		BaseLayers:       1,
+		Lowers:           []oci.Descriptor{rootfsBase},
+	}
+	rawUpper, err := json.Marshal(upper)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), rawUpper, 0o600))
+	for _, f := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+		require.NoError(t, os.WriteFile(filepath.Join(bundle, f), []byte("rootfs-upper"), 0o600))
+	}
+
+	err = packCapturedBundleWithInputs(context.Background(), bundle, "err:out", defaultMaxRootfsLayers, defaultSquashLayers, false, packInputOverrides{})
+	require.ErrorContains(t, err, "rootfs commit exploded", "must return rootfs failure instead of secondary context cancellation")
+}
