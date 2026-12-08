@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -786,36 +788,18 @@ func ensureCheckpointOwnerInManifest(stagingDir string, owner artifacts.Checkpoi
 		return raw, doc, false, nil
 	}
 
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return nil, artifacts.VMManifest{}, false, fmt.Errorf("%w: decode manifest envelope: %w", ErrInvalidConfig, err)
-	}
-	platform := map[string]json.RawMessage{}
-	if existing := envelope["platform"]; len(existing) > 0 && string(existing) != "null" {
-		if err := json.Unmarshal(existing, &platform); err != nil {
-			return nil, artifacts.VMManifest{}, false, fmt.Errorf("%w: decode manifest platform: %w", ErrInvalidConfig, err)
-		}
+	envelope, platform, err := decodeManifestPlatformEnvelope(raw)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, err
 	}
 	ownerRaw, err := json.Marshal(owner)
 	if err != nil {
 		return nil, artifacts.VMManifest{}, false, err
 	}
 	platform["checkpoint"] = ownerRaw
-	platformRaw, err := json.Marshal(platform)
+	updated, decoded, err := writeManifestPlatformEnvelope(stagingDir, envelope, platform)
 	if err != nil {
 		return nil, artifacts.VMManifest{}, false, err
-	}
-	envelope["platform"] = platformRaw
-	updated, err := json.MarshalIndent(envelope, "", "  ")
-	if err != nil {
-		return nil, artifacts.VMManifest{}, false, err
-	}
-	if err := writeFileAtomicInDir(stagingDir, snapshotManifestName, updated, 0o600); err != nil {
-		return nil, artifacts.VMManifest{}, false, err
-	}
-	decoded, err := artifacts.DecodeVMManifest(updated)
-	if err != nil {
-		return nil, artifacts.VMManifest{}, false, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	return updated, decoded, true, nil
 }
@@ -834,6 +818,137 @@ func ensureTemplateManifestNoCheckpointOwner(stagingDir string) ([]byte, artifac
 		return nil, artifacts.VMManifest{}, fmt.Errorf("%w: template manifest must not carry checkpoint ownership", ErrInvalidConfig)
 	}
 	return raw, doc, nil
+}
+
+// syncCarriedStateFilesInManifest reconciles platform.stateFiles in the staged
+// manifest.json against the actual vault.json/policy.json files present in
+// stagingDir (which DirectVM exports after VMMState.Capture returns). When
+// descriptors change, manifest.json (and SHA256SUMS for native manifests) is
+// rewritten atomically and modified reports true so OCI callers can invalidate
+// stale packed snapfiles.
+func syncCarriedStateFilesInManifest(stagingDir string) ([]byte, artifacts.VMManifest, bool, error) {
+	manifestPath := filepath.Join(stagingDir, snapshotManifestName)
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, fmt.Errorf("read staged manifest: %w", err)
+	}
+	doc, err := artifacts.DecodeVMManifest(raw)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+
+	actual := make(map[string]artifacts.ManifestFile, 2)
+	hashCache := make(map[string]string, len(doc.Files)+2)
+	for _, name := range []string{vaultBundleName, policyBundleName} {
+		path := filepath.Join(stagingDir, name)
+		info, statErr := os.Stat(path)
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return nil, artifacts.VMManifest{}, false, fmt.Errorf("stat staged state file %q: %w", path, statErr)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, artifacts.VMManifest{}, false, fmt.Errorf("%w: staged state file %q is not a regular file", ErrInvalidConfig, path)
+		}
+		sum, hashErr := captureFileHash(path)
+		if hashErr != nil {
+			return nil, artifacts.VMManifest{}, false, fmt.Errorf("hash staged state file %q: %w", path, hashErr)
+		}
+		actual[name] = artifacts.ManifestFile{SHA256: sum, SizeBytes: info.Size()}
+		hashCache[path] = sum
+	}
+
+	var existing map[string]artifacts.ManifestFile
+	if doc.Platform != nil {
+		existing = doc.Platform.StateFiles
+	}
+	if maps.Equal(actual, existing) {
+		return raw, doc, false, nil
+	}
+
+	updated, decoded, err := rewriteManifestStateFiles(stagingDir, raw, actual)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, false, err
+	}
+	if len(decoded.Files) > 0 {
+		if err := refreshStagedSHA256SUMS(stagingDir, decoded.Files, actual, hashCache); err != nil {
+			return nil, artifacts.VMManifest{}, false, err
+		}
+	}
+	return updated, decoded, true, nil
+}
+
+func decodeManifestPlatformEnvelope(raw []byte) (map[string]json.RawMessage, map[string]json.RawMessage, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, nil, fmt.Errorf("%w: decode manifest envelope: %w", ErrInvalidConfig, err)
+	}
+	platform := map[string]json.RawMessage{}
+	if existing := envelope["platform"]; len(existing) > 0 && string(existing) != "null" {
+		if err := json.Unmarshal(existing, &platform); err != nil {
+			return nil, nil, fmt.Errorf("%w: decode manifest platform: %w", ErrInvalidConfig, err)
+		}
+	}
+	return envelope, platform, nil
+}
+
+func writeManifestPlatformEnvelope(stagingDir string, envelope, platform map[string]json.RawMessage) ([]byte, artifacts.VMManifest, error) {
+	platformRaw, err := json.Marshal(platform)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, err
+	}
+	envelope["platform"] = platformRaw
+	updated, err := json.MarshalIndent(envelope, "", "  ")
+	if err != nil {
+		return nil, artifacts.VMManifest{}, err
+	}
+	if err := writeFileAtomicInDir(stagingDir, snapshotManifestName, updated, 0o600); err != nil {
+		return nil, artifacts.VMManifest{}, err
+	}
+	decoded, err := artifacts.DecodeVMManifest(updated)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	return updated, decoded, nil
+}
+
+func rewriteManifestStateFiles(stagingDir string, raw []byte, stateFiles map[string]artifacts.ManifestFile) ([]byte, artifacts.VMManifest, error) {
+	envelope, platform, err := decodeManifestPlatformEnvelope(raw)
+	if err != nil {
+		return nil, artifacts.VMManifest{}, err
+	}
+	if len(stateFiles) == 0 {
+		delete(platform, "stateFiles")
+	} else {
+		sfRaw, err := json.Marshal(stateFiles)
+		if err != nil {
+			return nil, artifacts.VMManifest{}, err
+		}
+		platform["stateFiles"] = sfRaw
+	}
+	return writeManifestPlatformEnvelope(stagingDir, envelope, platform)
+}
+
+func refreshStagedSHA256SUMS(
+	stagingDir string,
+	files, stateFiles map[string]artifacts.ManifestFile,
+	hashCache map[string]string,
+) error {
+	names := make([]string, 0, len(files)+len(stateFiles))
+	for name, entry := range files {
+		names = append(names, name)
+		if entry.SHA256 != "" {
+			hashCache[filepath.Join(stagingDir, name)] = entry.SHA256
+		}
+	}
+	sort.Strings(names)
+	for _, name := range []string{vaultBundleName, policyBundleName} {
+		if _, ok := stateFiles[name]; ok {
+			names = append(names, name)
+		}
+	}
+	return artifacts.WriteSHA256SUMS(stagingDir, names, hashCache)
 }
 
 func writeFileAtomicInDir(dir, name string, data []byte, perm os.FileMode) error {

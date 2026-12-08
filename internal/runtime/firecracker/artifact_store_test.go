@@ -553,6 +553,8 @@ func (f *fakeOCIPublisher) PushPrepared(
 type artifactStoreTestAgent struct {
 	mu           sync.Mutex
 	leases       map[string]Lease
+	leaseJournal map[string]Lease
+	leaseReqs    []string
 	leaseCalls   int
 	releaseCalls []string
 	unpinCalls   []string
@@ -569,7 +571,8 @@ type artifactStoreTestAgent struct {
 
 func newArtifactStoreTestAgent() *artifactStoreTestAgent {
 	return &artifactStoreTestAgent{
-		leases: make(map[string]Lease),
+		leases:       make(map[string]Lease),
+		leaseJournal: make(map[string]Lease),
 	}
 }
 
@@ -609,21 +612,28 @@ func (a *artifactStoreTestAgent) PublishImage(_ context.Context, _, kind, key, d
 	}
 	return out, nil
 }
-func (a *artifactStoreTestAgent) LeaseDevices(_ context.Context, _ string, cfg *fastletapi.RuntimeSandboxConfig) (Lease, error) {
+func (a *artifactStoreTestAgent) LeaseDevices(_ context.Context, requestID string, cfg *fastletapi.RuntimeSandboxConfig) (Lease, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.leaseCalls++
+	a.leaseReqs = append(a.leaseReqs, requestID)
 	if a.leaseErr != nil {
 		return Lease{}, a.leaseErr
 	}
+	// Mirror the real node agent journal: replaying a previously completed
+	// requestID returns the recorded lease without re-inserting it into active leases.
+	if completed, exists := a.leaseJournal[requestID]; exists {
+		return completed, nil
+	}
 	lease := Lease{
-		LeaseID:   "lease-" + cfg.Identity.SandboxUID,
+		LeaseID:   fmt.Sprintf("lease-%s-%d", cfg.Identity.SandboxUID, len(a.leaseJournal)+1),
 		SandboxID: cfg.Identity.SandboxUID,
 		Image:     cfg.Desired.Image,
 		PodUID:    cfg.Identity.FastletPodUID,
 		Namespace: cfg.Identity.Namespace,
 	}
 	a.leases[lease.LeaseID] = lease
+	a.leaseJournal[requestID] = lease
 	return lease, nil
 }
 func (a *artifactStoreTestAgent) ReleaseDevices(_ context.Context, _, leaseID string) error {
@@ -1097,7 +1107,7 @@ func TestArtifactStorePrepareAndReleaseNativeCacheProtection(t *testing.T) {
 
 	// Releasing the exact attempt releases the lease and unpins the image; a second call is idempotent.
 	require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(id1)))
-	assert.Equal(t, []string{"lease-sb-nat"}, h.agent.releaseCalls)
+	assert.Equal(t, []string{"lease-sb-nat-1"}, h.agent.releaseCalls)
 	assert.Equal(t, []string{testNativeImageRef}, h.agent.unpinCalls)
 
 	require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(id1)))
@@ -1166,6 +1176,205 @@ func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
 	err = store2.ReleaseBoot(context.Background(), testVMRef(unowned))
 	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
 	assert.DirExists(t, unownedHome)
+}
+
+func TestArtifactStoreNativeAttemptFenceAfterRestartAndFreshLeaseAfterRollback(t *testing.T) {
+	t.Run("durable-attempt-fence-blocks-stale-native-release-after-restart", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, false, nil), false, true)
+		store1 := h.newStore()
+
+		gen1 := testIdentity("sb-nat-fenced", 1, 1)
+		gen2 := testIdentity("sb-nat-fenced", 2, 1)
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: gen2,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
+		}
+		source, err := store1.ResolveBoot(context.Background(), cfg)
+		require.NoError(t, err)
+		_, err = store1.PrepareBoot(context.Background(), testVMRef(gen2), source, cfg)
+		require.NoError(t, err)
+
+		fencePath := filepath.Join(h.stateRoot, "native-attempts", h.podUID, gen2.SandboxUID+".json")
+		require.FileExists(t, fencePath)
+		require.Len(t, h.agent.leases, 1)
+
+		// Simulate same-Pod restart: fresh ArtifactStore has empty in-memory protections.
+		store2 := h.newStore()
+
+		// Stale gen1 ReleaseBoot must not release gen2's active lease or unpin its image.
+		require.NoError(t, store2.ReleaseBoot(context.Background(), testVMRef(gen1)))
+		assert.Empty(t, h.agent.releaseCalls)
+		assert.Empty(t, h.agent.unpinCalls)
+		assert.Len(t, h.agent.leases, 1)
+		assert.FileExists(t, fencePath)
+
+		// Stale gen1 RecoverBoot must fail closed.
+		err = store2.RecoverBoot(context.Background(), testVMRef(gen1), source, nil)
+		require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
+
+		// Exact gen2 ReleaseBoot releases the lease, unpins the image, and removes the fence.
+		require.NoError(t, store2.ReleaseBoot(context.Background(), testVMRef(gen2)))
+		assert.Len(t, h.agent.releaseCalls, 1)
+		assert.Equal(t, []string{testNativeImageRef}, h.agent.unpinCalls)
+		assert.Empty(t, h.agent.leases)
+		assert.NoFileExists(t, fencePath)
+
+		// Untracked active lease on agent with no durable fence fails closed on direct ReleaseBoot.
+		h.agent.leases["lease-stray"] = Lease{
+			LeaseID:   "lease-stray",
+			SandboxID: "sb-unowned-nat",
+			Image:     testNativeImageRef,
+			PodUID:    h.podUID,
+		}
+		err = store2.ReleaseBoot(context.Background(), testVMRef(testIdentity("sb-unowned-nat", 1, 1)))
+		require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
+		assert.Contains(t, h.agent.leases, "lease-stray")
+	})
+
+	t.Run("retry-after-rollback-uses-fresh-lease-request-id", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		seedNativeCacheEntry(t, h.stateRoot, testNativeImageRef, testBootManifestDoc(t, false, nil), false, true)
+		store := h.newStore()
+
+		id := testIdentity("sb-nat-retry", 1, 1)
+		cfg := fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
+		}
+		source, err := store.ResolveBoot(context.Background(), cfg)
+		require.NoError(t, err)
+
+		// First acquisition succeeds and registers an active lease.
+		_, err = store.PrepareBoot(context.Background(), testVMRef(id), source, cfg)
+		require.NoError(t, err)
+		require.Len(t, h.agent.leases, 1)
+		require.Len(t, h.agent.leaseReqs, 1)
+		firstReqID := h.agent.leaseReqs[0]
+
+		// Simulate Coordinator.rollbackPreLaunch releasing the lease and ending the lifetime.
+		require.NoError(t, store.ReleaseBoot(context.Background(), testVMRef(id)))
+		require.Empty(t, h.agent.leases)
+
+		// Retrying the exact same EnsureSandbox attempt must use a fresh LeaseDevices request ID
+		// so the agent creates a new active lease instead of replaying the released journal entry.
+		_, err = store.PrepareBoot(context.Background(), testVMRef(id), source, cfg)
+		require.NoError(t, err)
+		require.Len(t, h.agent.leaseReqs, 2)
+		secondReqID := h.agent.leaseReqs[1]
+		assert.NotEqual(t, firstReqID, secondReqID, "post-rollback retry must not reuse released lease request ID")
+		assert.Len(t, h.agent.leases, 1, "post-rollback retry must establish an active lease on the agent")
+
+		// A retry within the same active lifetime (before release) reuses the persisted request ID.
+		_, err = store.PrepareBoot(context.Background(), testVMRef(id), source, cfg)
+		require.NoError(t, err)
+		require.Len(t, h.agent.leaseReqs, 3)
+		assert.Equal(t, secondReqID, h.agent.leaseReqs[2])
+	})
+}
+
+func TestArtifactStoreRefreshesCarriedStateFilesBeforePacking(t *testing.T) {
+	t.Run("oci-rootfs-only-template-refreshes-state-files-and-repacks", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+
+		snapID := "snap-oci-statefiles"
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+
+		// Seed capture-time manifest with a stale vault digest and no policy entry,
+		// plus a stale pre-packed index.json to verify invalidation + repack.
+		doc := testBootManifestDoc(t, true, nil)
+		delete(doc, "files")
+		doc["platform"].(map[string]any)["stateFiles"] = map[string]any{
+			vaultBundleName: map[string]any{"sha256": strings.Repeat("0", 64), "sizeBytes": 1},
+		}
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
+		stalePackDir := filepath.Join(staging, "artifacts", "snapshot_"+snapID, "manifest")
+		require.NoError(t, os.MkdirAll(stalePackDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(stalePackDir, "index.json"), []byte(`{"stale":true}`), 0o600))
+
+		// Export updated vault.json and new policy.json (as DirectVM.exportSnapshotPlatformState does).
+		vaultBytes := []byte(`{"vault":"v2-exported"}`)
+		policyBytes := []byte(`{"policy":"p1-exported"}`)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, vaultBundleName), vaultBytes, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, policyBundleName), policyBytes, 0o600))
+
+		artifact := directvm.BootArtifact{
+			SnapshotID: snapID,
+			Kind:       fastletapi.SnapshotKindTemplate,
+			Mode:       fastletapi.SnapshotModeRootfsOnly,
+			StagingDir: staging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			PlatformState: map[runtimecontract.StateKind]string{
+				runtimecontract.StateKindVault:  filepath.Join(staging, vaultBundleName),
+				runtimecontract.StateKindPolicy: filepath.Join(staging, policyBundleName),
+			},
+			SizeBytes: 512,
+		}
+
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		_, err = store.PublishTemplate(context.Background(), "", recorded)
+		require.NoError(t, err)
+
+		// Stale packed layout must have been invalidated and repacked via fsb-vm pack.
+		assert.Contains(t, h.fsb.subcommands(), "pack")
+
+		decoded, err := artifacts.DecodeVMManifest(h.ociPub.lastManifest)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.Platform)
+		require.Len(t, decoded.Platform.StateFiles, 2)
+		assert.Equal(t, artifacts.SHA256Of(vaultBytes), decoded.Platform.StateFiles[vaultBundleName].SHA256)
+		assert.Equal(t, int64(len(vaultBytes)), decoded.Platform.StateFiles[vaultBundleName].SizeBytes)
+		assert.Equal(t, artifacts.SHA256Of(policyBytes), decoded.Platform.StateFiles[policyBundleName].SHA256)
+		assert.Equal(t, int64(len(policyBytes)), decoded.Platform.StateFiles[policyBundleName].SizeBytes)
+	})
+
+	t.Run("native-template-refreshes-state-files-and-sha256sums", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+
+		snapID := "snap-nat-statefiles"
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		rootfsBytes := []byte("native-rootfs-bytes")
+		require.NoError(t, os.WriteFile(filepath.Join(staging, publishedRootfsName), rootfsBytes, 0o640))
+		vaultBytes := []byte(`{"vault":"native-exported"}`)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, vaultBundleName), vaultBytes, 0o600))
+
+		doc := testBootManifestDoc(t, true, nil)
+		doc["files"] = map[string]any{
+			publishedRootfsName: map[string]any{"sha256": artifacts.SHA256Of(rootfsBytes), "sizeBytes": len(rootfsBytes)},
+		}
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+
+		_, err = store.PublishTemplate(context.Background(), "nat-tpl-state", directvm.BootArtifact{
+			SnapshotID: snapID,
+			Kind:       fastletapi.SnapshotKindTemplate,
+			Mode:       fastletapi.SnapshotModeRootfsOnly,
+			StagingDir: staging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:  int64(len(rootfsBytes)),
+		})
+		require.NoError(t, err)
+
+		cachedRaw, err := os.ReadFile(cachedManifestPath(h.stateRoot, "nat-tpl-state"))
+		require.NoError(t, err)
+		decoded, err := artifacts.DecodeVMManifest(cachedRaw)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.Platform)
+		require.Contains(t, decoded.Platform.StateFiles, vaultBundleName)
+		assert.Equal(t, artifacts.SHA256Of(vaultBytes), decoded.Platform.StateFiles[vaultBundleName].SHA256)
+	})
 }
 
 func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {

@@ -847,6 +847,15 @@ func (p *ociArtifactProvider) publishTemplate(
 		p.discardPending(artifact.SnapshotID)
 		return directvm.ArtifactRef{}, err
 	}
+	if _, _, stateModified, err := syncCarriedStateFilesInManifest(artifact.StagingDir); err != nil {
+		p.discardPending(artifact.SnapshotID)
+		return directvm.ArtifactRef{}, err
+	} else if stateModified {
+		p.discardPending(artifact.SnapshotID)
+		if err := invalidateStagedOCIPack(artifact.StagingDir, artifact.SnapshotID); err != nil {
+			return directvm.ArtifactRef{}, err
+		}
+	}
 	artifact.Kind = fastletapi.SnapshotKindTemplate
 	if templateName != "" {
 		artifact.TemplateName = templateName
@@ -862,15 +871,20 @@ func (p *ociArtifactProvider) publishCheckpoint(
 	if artifact.StagingDir == "" || artifact.SnapshotID == "" {
 		return directvm.ArtifactRef{}, fmt.Errorf("%w: stagingDir and snapshotID are required", ErrInvalidConfig)
 	}
-	_, _, modified, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner)
+	_, _, ownerModified, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner)
 	if err != nil {
 		p.discardPending(artifact.SnapshotID)
 		return directvm.ArtifactRef{}, err
 	}
-	if modified {
+	_, _, stateModified, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
+	if err != nil {
 		p.discardPending(artifact.SnapshotID)
-		// Stamping platform.checkpoint mutates manifest.json; drop any packed
-		// snapfiles/pins built from the ownerless manifest so preparePublish repacks.
+		return directvm.ArtifactRef{}, err
+	}
+	if ownerModified || stateModified {
+		p.discardPending(artifact.SnapshotID)
+		// Stamping platform.checkpoint or refreshing platform.stateFiles mutates
+		// manifest.json; drop any packed snapfiles/pins built from the earlier manifest.
 		if err := invalidateStagedOCIPack(artifact.StagingDir, artifact.SnapshotID); err != nil {
 			return directvm.ArtifactRef{}, err
 		}
@@ -902,9 +916,14 @@ func (p *ociArtifactProvider) preparePublish(
 	if kind == "" {
 		kind = fastletapi.SnapshotKindTemplate
 	}
-	raw, doc, err := loadOCIPublishManifest(artifact, kind, owner)
+	raw, doc, manifestModified, err := loadOCIPublishManifest(artifact, kind, owner)
 	if err != nil {
 		return nil, err
+	}
+	if manifestModified {
+		if err := invalidateStagedOCIPack(artifact.StagingDir, artifact.SnapshotID); err != nil {
+			return nil, err
+		}
 	}
 
 	publication, credentials, destPlainHTTP, err := p.resolveOCIPublication(artifact, doc)
@@ -979,28 +998,34 @@ func loadOCIPublishManifest(
 	artifact directvm.BootArtifact,
 	kind fastletapi.SnapshotKind,
 	owner *artifacts.CheckpointOwner,
-) ([]byte, artifacts.VMManifest, error) {
+) ([]byte, artifacts.VMManifest, bool, error) {
+	modified := false
 	if kind != fastletapi.SnapshotKindCheckpoint {
-		return ensureTemplateManifestNoCheckpointOwner(artifact.StagingDir)
-	}
-	resolvedOwner := owner
-	if resolvedOwner == nil && artifact.SnapshotIdentity != nil &&
-		artifact.SnapshotIdentity.Sandbox.SandboxUID != "" && artifact.SnapshotIdentity.Sandbox.Namespace != "" {
-		resolvedOwner = &artifacts.CheckpointOwner{
-			SandboxUID: artifact.SnapshotIdentity.Sandbox.SandboxUID,
-			Namespace:  artifact.SnapshotIdentity.Sandbox.Namespace,
+		if _, _, err := ensureTemplateManifestNoCheckpointOwner(artifact.StagingDir); err != nil {
+			return nil, artifacts.VMManifest{}, false, err
+		}
+	} else {
+		resolvedOwner := owner
+		if resolvedOwner == nil && artifact.SnapshotIdentity != nil &&
+			artifact.SnapshotIdentity.Sandbox.SandboxUID != "" && artifact.SnapshotIdentity.Sandbox.Namespace != "" {
+			resolvedOwner = &artifacts.CheckpointOwner{
+				SandboxUID: artifact.SnapshotIdentity.Sandbox.SandboxUID,
+				Namespace:  artifact.SnapshotIdentity.Sandbox.Namespace,
+			}
+		}
+		if resolvedOwner != nil {
+			var err error
+			_, _, modified, err = ensureCheckpointOwnerInManifest(artifact.StagingDir, *resolvedOwner)
+			if err != nil {
+				return nil, artifacts.VMManifest{}, false, err
+			}
 		}
 	}
-	if resolvedOwner != nil {
-		raw, doc, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, *resolvedOwner)
-		return raw, doc, err
-	}
-	raw, err := os.ReadFile(filepath.Join(artifact.StagingDir, snapshotManifestName))
+	raw, doc, stateModified, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
 	if err != nil {
-		return nil, artifacts.VMManifest{}, err
+		return nil, artifacts.VMManifest{}, false, err
 	}
-	doc, err := artifacts.DecodeVMManifest(raw)
-	return raw, doc, err
+	return raw, doc, modified || stateModified, nil
 }
 
 func (p *ociArtifactProvider) resolveOCIPublication(

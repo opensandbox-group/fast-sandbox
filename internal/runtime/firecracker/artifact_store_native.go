@@ -2,6 +2,9 @@ package firecracker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,9 +22,20 @@ import (
 )
 
 type nativeProtection struct {
-	identity fastletapi.SandboxIdentity
-	leaseID  string
-	image    string
+	identity       fastletapi.SandboxIdentity
+	leaseID        string
+	leaseRequestID string
+	image          string
+}
+
+// nativeAttemptFence is durably persisted under <StateRoot>/native-attempts/
+// so same-Pod restart recovery and ReleaseBoot verify exact SandboxIdentity
+// and each new acquisition lifetime uses a fresh LeaseDevices request ID.
+type nativeAttemptFence struct {
+	Identity       fastletapi.SandboxIdentity `json:"identity"`
+	Image          string                     `json:"image,omitempty"`
+	LeaseID        string                     `json:"leaseId,omitempty"`
+	LeaseRequestID string                     `json:"leaseRequestId,omitempty"`
 }
 
 type nativeArtifactProvider struct {
@@ -332,18 +346,97 @@ func (p *nativeArtifactProvider) resolveNativeBootAssets(
 	}, nil
 }
 
+func (p *nativeArtifactProvider) attemptFenceDir() string {
+	dir := filepath.Join(p.parent.cfg.Config.StateRoot, "native-attempts")
+	if p.parent.cfg.PodUID != "" {
+		dir = filepath.Join(dir, p.parent.cfg.PodUID)
+	}
+	return dir
+}
+
+func (p *nativeArtifactProvider) attemptFencePath(sandboxID string) string {
+	return filepath.Join(p.attemptFenceDir(), sandboxID+".json")
+}
+
+func (p *nativeArtifactProvider) writeAttemptFence(fence nativeAttemptFence) error {
+	if err := os.MkdirAll(p.attemptFenceDir(), 0o700); err != nil {
+		return fmt.Errorf("create native attempt fence directory: %w", err)
+	}
+	raw, err := json.Marshal(fence)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicInDir(p.attemptFenceDir(), fence.Identity.SandboxUID+".json", raw, 0o600)
+}
+
+func (p *nativeArtifactProvider) readAttemptFence(sandboxID string) (nativeAttemptFence, bool, error) {
+	path := p.attemptFencePath(sandboxID)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nativeAttemptFence{}, false, nil
+	}
+	if err != nil {
+		return nativeAttemptFence{}, false, fmt.Errorf("read native attempt fence %q: %w", path, err)
+	}
+	var fence nativeAttemptFence
+	if err := json.Unmarshal(raw, &fence); err != nil {
+		return nativeAttemptFence{}, false, fmt.Errorf("parse native attempt fence %q: %w", path, err)
+	}
+	if fence.Identity.SandboxUID == "" || fence.Identity.SandboxUID != sandboxID {
+		return nativeAttemptFence{}, false, fmt.Errorf("native attempt fence %q belongs to sandbox %q, want %q", path, fence.Identity.SandboxUID, sandboxID)
+	}
+	return fence, true, nil
+}
+
+func (p *nativeArtifactProvider) removeAttemptFence(identity fastletapi.SandboxIdentity) error {
+	recorded, exists, err := p.readAttemptFence(identity.SandboxUID)
+	if err != nil || !exists {
+		return err
+	}
+	if !runtimecontract.SameRuntimeIdentity(recorded.Identity, identity) {
+		return nil
+	}
+	if err := os.Remove(p.attemptFencePath(identity.SandboxUID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func (p *nativeArtifactProvider) protectCache(
 	ctx context.Context,
 	attempt directvm.VMRef,
 	imageRef string,
 	config *fastletapi.RuntimeSandboxConfig,
 ) error {
+	uid := attempt.Identity.SandboxUID
+	recorded, hasFence, err := p.readAttemptFence(uid)
+	if err != nil {
+		return err
+	}
+	if hasFence && !runtimecontract.SameRuntimeIdentity(recorded.Identity, attempt.Identity) {
+		return fmt.Errorf("%w: native cache protection for %s belongs to a different runtime attempt", directvm.ErrIdentityMismatch, uid)
+	}
+
 	p.parent.touchImage(imageRef)
 
-	entry := nativeProtection{
-		identity: attempt.Identity,
-		image:    imageRef,
+	// Reuse the persisted request ID only within the same un-released
+	// acquisition lifetime; after rollback/release removes the fence, a retry
+	// generates a fresh key so the agent creates a new active lease instead of
+	// replaying a completed-and-released journal entry.
+	leaseReqID := recorded.LeaseRequestID
+	if leaseReqID == "" {
+		leaseReqID = newNativeLeaseRequestID(attempt.Identity)
 	}
+	fence := nativeAttemptFence{
+		Identity:       attempt.Identity,
+		Image:          imageRef,
+		LeaseID:        recorded.LeaseID,
+		LeaseRequestID: leaseReqID,
+	}
+	if err := p.writeAttemptFence(fence); err != nil {
+		return err
+	}
+
 	client, err := p.parent.agentClient()
 	if err != nil {
 		return err
@@ -351,20 +444,29 @@ func (p *nativeArtifactProvider) protectCache(
 	if client != nil {
 		leaseCfg := *config
 		leaseCfg.Desired.Image = imageRef
-		lease, leaseErr := client.LeaseDevices(ctx, nativeLeaseRequestID(attempt.Identity), &leaseCfg)
+		lease, leaseErr := client.LeaseDevices(ctx, leaseReqID, &leaseCfg)
 		if leaseErr != nil {
 			if !errorsIsAgentUnreachable(leaseErr) {
-				return fmt.Errorf("lease native cache devices for %s: %w", attempt.Identity.SandboxUID, leaseErr)
+				_ = p.removeAttemptFence(attempt.Identity)
+				return fmt.Errorf("lease native cache devices for %s: %w", uid, leaseErr)
 			}
 			klog.FromContext(ctx).V(2).Info("runtime-agent unreachable during native prepare; continuing with local cache",
-				"sandboxUID", attempt.Identity.SandboxUID, "provider", ArtifactProviderNative, "sourceRef", imageRef, "err", leaseErr)
+				"sandboxUID", uid, "provider", ArtifactProviderNative, "sourceRef", imageRef, "err", leaseErr)
 		} else {
-			entry.leaseID = lease.LeaseID
+			fence.LeaseID = lease.LeaseID
+			if err := p.writeAttemptFence(fence); err != nil {
+				return err
+			}
 		}
 	}
 
 	p.mu.Lock()
-	p.protections[attempt.Identity.SandboxUID] = entry
+	p.protections[uid] = nativeProtection{
+		identity:       attempt.Identity,
+		leaseID:        fence.LeaseID,
+		leaseRequestID: fence.LeaseRequestID,
+		image:          imageRef,
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -391,47 +493,91 @@ func (p *nativeArtifactProvider) recover(
 	source directvm.ArtifactRef,
 	prepared *directvm.PreparedBoot,
 ) error {
+	uid := attempt.Identity.SandboxUID
+	recorded, hasFence, err := p.readAttemptFence(uid)
+	if err != nil {
+		return fmt.Errorf("recover native cache protection for %s: %w", uid, err)
+	}
+	if hasFence && !runtimecontract.SameRuntimeIdentity(recorded.Identity, attempt.Identity) {
+		return fmt.Errorf("%w: native cache protection for %s belongs to a different runtime attempt", directvm.ErrIdentityMismatch, uid)
+	}
+
 	ref := source.Ref
 	if ref == "" && prepared != nil {
 		ref = prepared.Source.Ref
+	}
+	if ref == "" {
+		ref = recorded.Image
 	}
 	if ref != "" {
 		p.parent.touchImage(ref)
 	}
 
-	entry := nativeProtection{identity: attempt.Identity, image: ref}
-	client, err := p.parent.agentClient()
-	if err != nil {
+	fence := nativeAttemptFence{
+		Identity:       attempt.Identity,
+		Image:          ref,
+		LeaseID:        recorded.LeaseID,
+		LeaseRequestID: recorded.LeaseRequestID,
+	}
+	if err := p.reconcileRecoveredAgentLease(ctx, attempt.Identity, &fence); err != nil {
 		return err
 	}
-	if client != nil {
-		lease, found, listErr := p.findAgentLease(ctx, client, attempt.Identity.SandboxUID)
-		if listErr != nil {
-			return fmt.Errorf("list runtime-agent leases for %s recovery: %w", attempt.Identity.SandboxUID, listErr)
-		}
-		if found {
-			entry.leaseID = lease.LeaseID
-			if entry.image == "" {
-				entry.image = lease.Image
-			}
-		} else if ref != "" {
-			cfg := fastletapi.RuntimeSandboxConfig{
-				Identity: attempt.Identity,
-				Desired:  fastletapi.SandboxDesiredSpec{Image: ref},
-			}
-			reacquired, leaseErr := client.LeaseDevices(ctx, nativeLeaseRequestID(attempt.Identity), &cfg)
-			if leaseErr != nil && !errorsIsAgentUnreachable(leaseErr) {
-				return fmt.Errorf("re-acquire runtime-agent lease for %s recovery: %w", attempt.Identity.SandboxUID, leaseErr)
-			}
-			if leaseErr == nil {
-				entry.leaseID = reacquired.LeaseID
-			}
-		}
+	if err := p.writeAttemptFence(fence); err != nil {
+		return err
 	}
 
 	p.mu.Lock()
-	p.protections[attempt.Identity.SandboxUID] = entry
+	p.protections[uid] = nativeProtection{
+		identity:       attempt.Identity,
+		leaseID:        fence.LeaseID,
+		leaseRequestID: fence.LeaseRequestID,
+		image:          fence.Image,
+	}
 	p.mu.Unlock()
+	return nil
+}
+
+func (p *nativeArtifactProvider) reconcileRecoveredAgentLease(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	fence *nativeAttemptFence,
+) error {
+	client, err := p.parent.agentClient()
+	if err != nil || client == nil {
+		return err
+	}
+	lease, found, listErr := p.findAgentLease(ctx, client, identity.SandboxUID)
+	if listErr != nil {
+		return fmt.Errorf("list runtime-agent leases for %s recovery: %w", identity.SandboxUID, listErr)
+	}
+	if found {
+		fence.LeaseID = lease.LeaseID
+		if fence.Image == "" {
+			fence.Image = lease.Image
+		}
+		return nil
+	}
+	if fence.Image == "" {
+		return nil
+	}
+	// The agent has no active lease for this sandbox; acquire a fresh one with
+	// a new request ID so a previously released journal entry is never replayed.
+	fence.LeaseID = ""
+	fence.LeaseRequestID = newNativeLeaseRequestID(identity)
+	if err := p.writeAttemptFence(*fence); err != nil {
+		return err
+	}
+	cfg := fastletapi.RuntimeSandboxConfig{
+		Identity: identity,
+		Desired:  fastletapi.SandboxDesiredSpec{Image: fence.Image},
+	}
+	reacquired, leaseErr := client.LeaseDevices(ctx, fence.LeaseRequestID, &cfg)
+	if leaseErr != nil && !errorsIsAgentUnreachable(leaseErr) {
+		return fmt.Errorf("re-acquire runtime-agent lease for %s recovery: %w", identity.SandboxUID, leaseErr)
+	}
+	if leaseErr == nil {
+		fence.LeaseID = reacquired.LeaseID
+	}
 	return nil
 }
 
@@ -439,26 +585,75 @@ func (p *nativeArtifactProvider) release(ctx context.Context, attempt directvm.V
 	uid := attempt.Identity.SandboxUID
 	p.mu.Lock()
 	entry, tracked := p.protections[uid]
+	p.mu.Unlock()
 	if tracked && !runtimecontract.SameRuntimeIdentity(entry.identity, attempt.Identity) {
-		p.mu.Unlock()
 		return nil
 	}
-	if tracked {
-		delete(p.protections, uid)
+
+	recorded, hasFence, fenceErr := p.readAttemptFence(uid)
+	if fenceErr != nil {
+		return fenceErr
 	}
-	p.mu.Unlock()
+	if hasFence && !runtimecontract.SameRuntimeIdentity(recorded.Identity, attempt.Identity) {
+		return nil
+	}
+	if hasFence {
+		if entry.leaseID == "" {
+			entry.leaseID = recorded.LeaseID
+		}
+		if entry.image == "" {
+			entry.image = recorded.Image
+		}
+	}
 
 	client, err := p.parent.agentClient()
 	if err != nil {
 		return err
 	}
 	if client == nil {
+		if hasFence {
+			if err := p.removeAttemptFence(attempt.Identity); err != nil {
+				return err
+			}
+		}
+		p.forgetProtection(uid, attempt.Identity)
 		return nil
 	}
 
-	if entry.leaseID == "" && !tracked {
-		// Post-restart release without prior RecoverBoot: inspect node leases
-		// for this sandbox owned by this Pod so no lease is stranded.
+	if err := p.releaseAgentProtection(ctx, client, uid, entry, tracked || hasFence); err != nil {
+		return err
+	}
+	if hasFence {
+		if err := p.removeAttemptFence(attempt.Identity); err != nil {
+			return err
+		}
+	}
+	p.forgetProtection(uid, attempt.Identity)
+	return nil
+}
+
+func (p *nativeArtifactProvider) releaseAgentProtection(
+	ctx context.Context,
+	client AgentClient,
+	uid string,
+	entry nativeProtection,
+	verifiedOwner bool,
+) error {
+	if !verifiedOwner {
+		// Never release an active agent lease after restart without a verified
+		// attempt fence proving it belongs to this exact SandboxIdentity.
+		lease, found, listErr := p.findAgentLease(ctx, client, uid)
+		if listErr != nil {
+			return listErr
+		}
+		if found {
+			return fmt.Errorf("%w: native lease %s for sandbox %s has no durable attempt owner",
+				directvm.ErrIdentityMismatch, lease.LeaseID, uid)
+		}
+		return nil
+	}
+
+	if entry.leaseID == "" {
 		if lease, found, listErr := p.findAgentLease(ctx, client, uid); listErr == nil && found {
 			entry.leaseID = lease.LeaseID
 			if entry.image == "" {
@@ -481,6 +676,14 @@ func (p *nativeArtifactProvider) release(ctx context.Context, attempt directvm.V
 	return errors.Join(releaseErrs...)
 }
 
+func (p *nativeArtifactProvider) forgetProtection(sandboxUID string, identity fastletapi.SandboxIdentity) {
+	p.mu.Lock()
+	if current, exists := p.protections[sandboxUID]; exists && runtimecontract.SameRuntimeIdentity(current.identity, identity) {
+		delete(p.protections, sandboxUID)
+	}
+	p.mu.Unlock()
+}
+
 func (p *nativeArtifactProvider) publishTemplate(
 	ctx context.Context,
 	templateName string,
@@ -492,7 +695,10 @@ func (p *nativeArtifactProvider) publishTemplate(
 	if artifact.StagingDir == "" || artifact.SnapshotID == "" {
 		return directvm.ArtifactRef{}, fmt.Errorf("%w: stagingDir and snapshotID are required", ErrInvalidConfig)
 	}
-	_, doc, err := ensureTemplateManifestNoCheckpointOwner(artifact.StagingDir)
+	if _, _, err := ensureTemplateManifestNoCheckpointOwner(artifact.StagingDir); err != nil {
+		return directvm.ArtifactRef{}, err
+	}
+	_, doc, _, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
 	if err != nil {
 		return directvm.ArtifactRef{}, err
 	}
@@ -507,7 +713,10 @@ func (p *nativeArtifactProvider) publishCheckpoint(
 	if artifact.StagingDir == "" || artifact.SnapshotID == "" {
 		return directvm.ArtifactRef{}, fmt.Errorf("%w: stagingDir and snapshotID are required", ErrInvalidConfig)
 	}
-	_, doc, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner)
+	if _, _, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner); err != nil {
+		return directvm.ArtifactRef{}, err
+	}
+	_, doc, _, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
 	if err != nil {
 		return directvm.ArtifactRef{}, err
 	}
@@ -591,6 +800,8 @@ func (p *nativeArtifactProvider) publish(
 	}, nil
 }
 
-func nativeLeaseRequestID(id fastletapi.SandboxIdentity) string {
-	return fmt.Sprintf("lease-%s-%d-%d", id.SandboxUID, id.InstanceGeneration, id.AssignmentAttempt)
+func newNativeLeaseRequestID(id fastletapi.SandboxIdentity) string {
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	return fmt.Sprintf("lease-%s-%d-%d-%s", id.SandboxUID, id.InstanceGeneration, id.AssignmentAttempt, hex.EncodeToString(nonce[:]))
 }
