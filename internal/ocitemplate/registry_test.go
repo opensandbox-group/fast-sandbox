@@ -911,3 +911,60 @@ func TestPushPreparedRetryIdempotency(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "sha256:"+prepared.ArtifactDigest, desc.Digest.String())
 }
+
+func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t *testing.T) {
+	ctx := t.Context()
+	server := httptest.NewTLSServer(registrytest.New())
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+	host := strings.TrimPrefix(server.URL, "https://")
+
+	t.Run("skips-staging-sha256-but-enforces-size-type-and-push-check", func(t *testing.T) {
+		dir := localPairFixture(t)
+		layerData := []byte("snapshot data")
+		layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+		layerPath := filepath.Join(dir, "blobs/sha256", layerDesc.Digest.Encoded())
+
+		require.NoError(t, os.WriteFile(layerPath, []byte("SNAPSHOT DATA"), 0o640))
+		_, err := PreparePublish(ctx, dir, host+"/ns/pair:full-check", []byte(`{}`), nil, "")
+		require.ErrorContains(t, err, "blob digest/size mismatch")
+
+		prepared, err := PreparePublishVerifiedStaging(ctx, dir, host+"/ns/pair:fast-check", []byte(`{}`), nil, "")
+		require.NoError(t, err)
+		require.True(t, prepared.LocalConsumable)
+		require.ErrorContains(t, PushPrepared(ctx, prepared, dir, nil), "blob digest/size mismatch",
+			"PushPrepared must still verify staging blob digests before uploading")
+
+		require.NoError(t, os.WriteFile(layerPath, []byte("short"), 0o640))
+		_, err = PreparePublishVerifiedStaging(ctx, dir, host+"/ns/pair:bad-size", []byte(`{}`), nil, "")
+		require.ErrorContains(t, err, "blob digest/size mismatch")
+
+		target := filepath.Join(t.TempDir(), "real")
+		require.NoError(t, os.WriteFile(target, layerData, 0o640))
+		require.NoError(t, os.Remove(layerPath))
+		require.NoError(t, os.Symlink(target, layerPath))
+		_, err = PreparePublishVerifiedStaging(ctx, dir, host+"/ns/pair:symlink", []byte(`{}`), nil, "")
+		require.ErrorContains(t, err, "blob digest/size mismatch")
+	})
+
+	t.Run("inherited-local-cache-still-verifies-sha256", func(t *testing.T) {
+		dir := localPairFixture(t)
+		layerData := []byte("snapshot data")
+		layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+		require.NoError(t, os.Remove(filepath.Join(dir, "blobs/sha256", layerDesc.Digest.Encoded())))
+		rawSources, err := json.Marshal(map[string]string{layerDesc.Digest.String(): host + "/ns/parent"})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, RemoteSourcesName), rawSources, 0o600))
+
+		localCache := t.TempDir()
+		cachedPath := filepath.Join(localCache, "sha256", layerDesc.Digest.Encoded())
+		require.NoError(t, os.MkdirAll(filepath.Dir(cachedPath), 0o700))
+		require.NoError(t, os.WriteFile(cachedPath, []byte("CORRUPTED!!!!"), 0o600))
+
+		prepared, err := PreparePublishVerifiedStaging(ctx, dir, host+"/ns/parent:child", []byte(`{}`), nil, localCache)
+		require.NoError(t, err)
+		require.False(t, prepared.LocalConsumable, "corrupted shared blob cache entry must still fail SHA-256 verification")
+	})
+}

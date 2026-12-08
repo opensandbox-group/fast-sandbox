@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // mountReadOnly mounts the snapfiles ext4 device read-only at mountPoint
@@ -120,11 +122,17 @@ func parseExt4Size(output string) (int64, error) {
 	return int64(blockCount * blockSize), nil
 }
 
-// syncFilesystems flushes all dirty pages to stable storage. It is called
-// before umount in the build flow so the committed upper layer cannot lose
-// freshly written snapshot files even if umount ordering changes later.
-func syncFilesystems() {
-	syscall.Sync()
+// syncFilesystem flushes mountPoint via syncfs(2) to avoid host-wide sync(2) stalls.
+func syncFilesystem(mountPoint string) {
+	dir, err := os.Open(mountPoint)
+	if err != nil {
+		syscall.Sync()
+		return
+	}
+	defer dir.Close()
+	if err := unix.Syncfs(int(dir.Fd())); err != nil {
+		syscall.Sync()
+	}
 }
 
 // unmount detaches the filesystem at mountPoint. A not-mounted path is not an
