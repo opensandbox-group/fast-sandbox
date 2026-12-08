@@ -30,7 +30,7 @@ import (
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 )
@@ -427,15 +427,15 @@ func TestSnapshotDeletionAfterSuccessWithTargetGone(t *testing.T) {
 	require.Error(t, harness.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "snap-a"}, &current))
 }
 
-func TestOCISnapshotDeletionRetriesAndWaitsForPublication(t *testing.T) {
+func TestOverlayBDSnapshotDeletionRetriesAndWaitsForPublication(t *testing.T) {
 	for _, sourceGone := range []bool{true, false} {
 		t.Run(strconv.FormatBool(sourceGone), func(t *testing.T) {
-			testOCISnapshotDeletion(t, sourceGone)
+			testOverlayBDSnapshotDeletion(t, sourceGone)
 		})
 	}
 }
 
-func testOCISnapshotDeletion(t *testing.T, sourceGone bool) {
+func testOverlayBDSnapshotDeletion(t *testing.T, sourceGone bool) {
 	harness, _ := newSnapshotReconcilerHarness(t)
 	root := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","annotations":{"io.fast-sandbox.template.id":"snapshot-id"}}`)
 	snap := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","annotations":{"io.fast-sandbox.template.id":"snapshot-id"},"layers":[]}`)
@@ -495,7 +495,7 @@ func testOCISnapshotDeletion(t *testing.T, sourceGone bool) {
 	snapshot.Finalizers = []string{SandboxSnapshotFinalizerName}
 	snapshot.Annotations = map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"}
 	require.NoError(t, harness.k8sClient.Update(t.Context(), snapshot))
-	snapshot.Status = apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhaseSucceeded, SnapshotID: "snapshot-id", ManifestRef: ocitemplate.Prefix + host + "/snapshots/test@" + snapSum, ArtifactDigest: strings.TrimPrefix(snapSum, "sha256:")}
+	snapshot.Status = apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhaseSucceeded, SnapshotID: "snapshot-id", ManifestRef: overlaybdtemplate.Prefix + host + "/snapshots/test@" + snapSum, ArtifactDigest: strings.TrimPrefix(snapSum, "sha256:")}
 	require.NoError(t, harness.k8sClient.Status().Update(t.Context(), snapshot))
 	if sourceGone {
 		require.NoError(t, harness.k8sClient.Delete(t.Context(), snapshotTargetSandbox(t)))
@@ -588,7 +588,7 @@ func TestModeDriftedSnapshotDeletionCleansPublishedArtifacts(t *testing.T) {
 	require.NoError(t, harness.k8sClient.Update(t.Context(), snapshot))
 	snapshot.Status = apiv1alpha2.SandboxSnapshotStatus{
 		Phase: apiv1alpha2.SandboxSnapshotPhaseFailed, Mode: apiv1alpha2.SandboxSnapshotModeFull,
-		SnapshotID: "snapshot-id", ManifestRef: ocitemplate.Prefix + host + "/snapshots/test@" + snapSum,
+		SnapshotID: "snapshot-id", ManifestRef: overlaybdtemplate.Prefix + host + "/snapshots/test@" + snapSum,
 		ArtifactDigest: strings.TrimPrefix(snapSum, "sha256:"),
 	}
 	snapshot.Status.Conditions = []metav1.Condition{{Type: apiv1alpha2.SandboxSnapshotConditionCompleted, Status: metav1.ConditionFalse, Reason: "SnapshotModeDrift", LastTransitionTime: metav1.Now()}}
@@ -606,7 +606,7 @@ func TestModeDriftedSnapshotDeletionCleansPublishedArtifacts(t *testing.T) {
 	mu.Unlock()
 }
 
-func TestDeletePublishedOCISnapshotUsesPlainHTTPFromRegistryConfig(t *testing.T) {
+func TestDeletePublishedOverlayBDSnapshotUsesPlainHTTPFromRegistryConfig(t *testing.T) {
 	harness, _ := newSnapshotReconcilerHarness(t)
 	rootBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id"}}`)
 	snapBody := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[],"annotations":{"io.fast-sandbox.template.id":"snapshot-id"}}`)
@@ -662,11 +662,11 @@ func TestDeletePublishedOCISnapshotUsesPlainHTTPFromRegistryConfig(t *testing.T)
 		},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
 			SnapshotID:     "snapshot-id",
-			ManifestRef:    ocitemplate.Prefix + host + "/snapshots/test@" + snapSum,
+			ManifestRef:    overlaybdtemplate.Prefix + host + "/snapshots/test@" + snapSum,
 			ArtifactDigest: strings.TrimPrefix(snapSum, "sha256:"),
 		},
 	}
-	require.NoError(t, harness.reconciler.deletePublishedOCISnapshot(t.Context(), snapshot))
+	require.NoError(t, harness.reconciler.deletePublishedOverlayBDSnapshot(t.Context(), snapshot))
 	mu.Lock()
 	require.Empty(t, objects)
 	mu.Unlock()
@@ -788,7 +788,7 @@ func TestSnapshotManifestRefIndexRegistrationAndQuery(t *testing.T) {
 	require.Equal(t, SnapshotManifestRefIndex, indexer.field)
 	require.Nil(t, indexer.extract(&apiv1alpha2.SandboxSnapshot{}))
 
-	digestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + strings.Repeat("a", 64)
+	digestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + strings.Repeat("a", 64)
 	snapMatch := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-match", Namespace: "default"},
 		Status:     apiv1alpha2.SandboxSnapshotStatus{ManifestRef: digestRef, Phase: apiv1alpha2.SandboxSnapshotPhasePublishing, LocalConsumable: true},
@@ -821,7 +821,7 @@ func TestSnapshotManifestRefIndexRegistrationAndQuery(t *testing.T) {
 
 func TestSnapshotReconcilePublishingProjectsLocalConsumableAndMetadata(t *testing.T) {
 	digest := strings.Repeat("b", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snapshot := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default", UID: types.UID("snapshot-uid-pub")},
 		Spec: apiv1alpha2.SandboxSnapshotSpec{
@@ -830,10 +830,10 @@ func TestSnapshotReconcilePublishingProjectsLocalConsumableAndMetadata(t *testin
 		},
 	}
 	harness, _ := newSnapshotReconcilerHarnessWith(t, snapshot)
-	// Seed OCI sandbox image and rootfs-only capability on fastlet-a.
+	// Seed OverlayBD sandbox image and rootfs-only capability on fastlet-a.
 	var sandbox apiv1alpha2.Sandbox
 	require.NoError(t, harness.k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-a"}, &sandbox))
-	sandbox.Spec.Image = ocitemplate.Prefix + "r.example/ns/repo:base"
+	sandbox.Spec.Image = overlaybdtemplate.Prefix + "r.example/ns/repo:base"
 	require.NoError(t, harness.k8sClient.Update(context.Background(), &sandbox))
 
 	registry := harness.reconciler.Orchestrator.Registry.(*controllerRegistry)
@@ -919,7 +919,7 @@ func TestSnapshotReconcilePublishingConvergesWhenSourceSandboxFailsOrIsDeleted(t
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			digest := strings.Repeat("c", 64)
-			manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+			manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 			snapshot := &apiv1alpha2.SandboxSnapshot{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "snap-detached", Namespace: "default", UID: "snapshot-uid-detached",
@@ -1000,7 +1000,7 @@ func TestSnapshotReconcilePublishingConvergesWhenSourceSandboxFailsOrIsDeleted(t
 
 func TestSnapshotReconcileRetriesTransientTerminalAck(t *testing.T) {
 	digest := strings.Repeat("e", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snapshot := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "snap-ack-retry", Namespace: "default", UID: "snapshot-uid-ack-retry",

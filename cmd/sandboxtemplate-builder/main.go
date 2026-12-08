@@ -23,7 +23,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/componentlog"
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 const (
@@ -103,11 +103,11 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	isOCI := strings.HasPrefix(spec.Output.Publish, ocitemplate.Prefix)
-	if !isOCI && spec.Output.Format != apiv1alpha2.ArtifactFormatNative {
+	isOverlayBD := strings.HasPrefix(spec.Output.Publish, overlaybdtemplate.Prefix)
+	if !isOverlayBD && spec.Output.Format != apiv1alpha2.ArtifactFormatNative {
 		return fmt.Errorf("object-store templates require output.format=native; overlaybd requires output.publish=oci://...")
 	}
-	if isOCI && spec.Output.Mode == apiv1alpha2.SandboxSnapshotModeRootfsOnly {
+	if isOverlayBD && spec.Output.Mode == apiv1alpha2.SandboxSnapshotModeRootfsOnly {
 		return errors.New("RootfsOnly template builds require native object storage")
 	}
 	kernel, err := resolveKernel(spec.Kernel)
@@ -115,7 +115,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	pipeline := "native"
-	if isOCI {
+	if isOverlayBD {
 		pipeline = "oci"
 	}
 	klog.InfoS("sandbox template build started",
@@ -131,8 +131,8 @@ func run(ctx context.Context) error {
 		"execd", spec.Execd != "",
 		"mitmCA", spec.EgressMITMCertificate != nil,
 		"publishConfigured", spec.Output.Publish != "")
-	if isOCI {
-		return buildOCITemplate(ctx, spec, workdir, kernel)
+	if isOverlayBD {
+		return buildOverlayBDTemplate(ctx, spec, workdir, kernel)
 	}
 	return buildNativeTemplate(ctx, spec, workdir, kernel)
 }

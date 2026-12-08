@@ -125,7 +125,7 @@ func TestRootfsSnapshotPreservesExtensionsAndDropsMemory(t *testing.T) {
 }
 
 func TestRootfsPublicationRetainsOwnerAfterSourceDeletion(t *testing.T) {
-	t.Setenv(ociSnapshotRepositoryEnv, "registry.example/snapshots")
+	t.Setenv(overlaybdSnapshotRepositoryEnv, "registry.example/snapshots")
 	root := t.TempDir()
 	plan := dumpPlan{sandboxDir: filepath.Join(root, "source"), staging: filepath.Join(root, "staging"), snapshotID: "snapshot"}
 	require.NoError(t, os.MkdirAll(plan.sandboxDir, 0700))
@@ -134,7 +134,7 @@ func TestRootfsPublicationRetainsOwnerAfterSourceDeletion(t *testing.T) {
 	state.Config.Identity = fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
 	state.Config.Desired.Image = "oci://registry.example/templates@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	require.NoError(t, saveState(plan.sandboxDir, state))
-	publication, err := prepareOCIPublication(plan)
+	publication, err := prepareOverlayBDPublication(plan)
 	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(plan.sandboxDir))
 	require.Equal(t, "registry.example/snapshots:snapshot", publication.destination)
@@ -255,7 +255,7 @@ func TestRootfsCaptureOwnerVisibleBeforePublicationAfterPodReplacement(t *testin
 	require.NoError(t, err)
 	require.NoError(t, replacement.RecoverRuntimeResources(t.Context(), nil, nil))
 	require.FileExists(t, filepath.Join(staging, "writable_data"), "replacement must leave old Pod ownership to Janitor")
-	resources, err := janitor.NewOCIBackend(replacement.config.StateRoot).Scan(t.Context())
+	resources, err := janitor.NewOverlayBDBackend(replacement.config.StateRoot).Scan(t.Context())
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 	require.Equal(t, "old-pod", resources[0].FastletPodUID)

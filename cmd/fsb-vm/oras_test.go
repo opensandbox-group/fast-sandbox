@@ -276,7 +276,7 @@ func TestResolveBuildSourceSelectsPlatformBeforeClassification(t *testing.T) {
 		t.Fatalf("selected manifest = %s, want %s", resolved.ManifestDesc.Digest, selectedDesc.Digest)
 	}
 	kind, err := classifyBuildSource(resolved.Manifest, ref.String())
-	if err != nil || kind != buildSourceOCI {
+	if err != nil || kind != buildSourceOverlayBD {
 		t.Fatalf("selected source kind = %d, %v", kind, err)
 	}
 }
@@ -290,7 +290,7 @@ func TestClassifyBuildSource(t *testing.T) {
 		t.Fatalf("native classification = %d, %v", kind, err)
 	}
 	kind, err = classifyBuildSource(ocispec.Manifest{Layers: []ocispec.Descriptor{standard}}, "img")
-	if err != nil || kind != buildSourceOCI {
+	if err != nil || kind != buildSourceOverlayBD {
 		t.Fatalf("OCI classification = %d, %v", kind, err)
 	}
 	if _, err := classifyBuildSource(ocispec.Manifest{Layers: []ocispec.Descriptor{native, standard}}, "img"); err == nil || !strings.Contains(err.Error(), "mixes") {

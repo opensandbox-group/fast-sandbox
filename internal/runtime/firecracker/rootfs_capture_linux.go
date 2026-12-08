@@ -18,18 +18,18 @@ const (
 	preFlushFileChunkBytes  int64 = 32 << 20
 )
 
-type ociUpperPaths struct {
+type overlaybdUpperPaths struct {
 	data  string
 	index string
 }
 
-// resolveOCIUpperPaths reads the sandbox's OverlayBD config and verifies that
-// both upper files stay strictly inside <ociRoot>/sandboxes/<sandboxID>/upper.
-func resolveOCIUpperPaths(ociRoot, sandboxID string) (ociUpperPaths, error) {
-	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
+// resolveOverlayBDUpperPaths reads the sandbox's OverlayBD config and verifies that
+// both upper files stay strictly inside <overlaybdRoot>/sandboxes/<sandboxID>/upper.
+func resolveOverlayBDUpperPaths(overlaybdRoot, sandboxID string) (overlaybdUpperPaths, error) {
+	home := filepath.Join(overlaybdRoot, "sandboxes", sandboxID)
 	raw, err := os.ReadFile(filepath.Join(home, "rootfs.config.v1.json"))
 	if err != nil {
-		return ociUpperPaths{}, err
+		return overlaybdUpperPaths{}, err
 	}
 	var config struct {
 		Upper struct {
@@ -38,27 +38,27 @@ func resolveOCIUpperPaths(ociRoot, sandboxID string) (ociUpperPaths, error) {
 		} `json:"upper"`
 	}
 	if err = json.Unmarshal(raw, &config); err != nil {
-		return ociUpperPaths{}, err
+		return overlaybdUpperPaths{}, err
 	}
 	upperDir := filepath.Join(home, "upper")
 	for _, p := range []string{config.Upper.Data, config.Upper.Index} {
-		if err = validateOCIUpperPath(upperDir, p); err != nil {
-			return ociUpperPaths{}, err
+		if err = validateOverlayBDUpperPath(upperDir, p); err != nil {
+			return overlaybdUpperPaths{}, err
 		}
 	}
-	return ociUpperPaths{data: config.Upper.Data, index: config.Upper.Index}, nil
+	return overlaybdUpperPaths{data: config.Upper.Data, index: config.Upper.Index}, nil
 }
 
 // captureRootfsUpper connects the transaction to the actual block-device flush and existing upper capture function.
 // The lease must resolve and verify the device and path, rather than accepting them directly from requests, and remain valid until return.
 // Staging must be private to this operation. Only a nil return permits subsequent packing and publication.
-func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
+func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, overlaybdRoot, sandboxID, staging string, policy upperCopyPolicy) error {
 	tx.Flush = func() error { return flushCapturedBlock(device) }
-	tx.Cut = func(ctx context.Context) error { return captureOCIUpper(ctx, ociRoot, sandboxID, staging, policy) }
+	tx.Cut = func(ctx context.Context) error { return captureOverlayBDUpper(ctx, overlaybdRoot, sandboxID, staging, policy) }
 	return tx.run(ctx)
 }
 
-func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, ociRoot, sandboxID string) error {
+func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, overlaybdRoot, sandboxID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -69,7 +69,7 @@ func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, oci
 			err = preFlushRegularFile(ctx, device)
 		}
 	} else {
-		err = preFlushOCIBlockAndUpper(ctx, device, ociRoot, sandboxID)
+		err = preFlushOverlayBDBlockAndUpper(ctx, device, overlaybdRoot, sandboxID)
 	}
 	if err == nil {
 		err = ctx.Err()
@@ -81,7 +81,7 @@ func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, oci
 	return nil
 }
 
-// preFlushOCIBlockAndUpper drains dirty pages in two online stages while the
+// preFlushOverlayBDBlockAndUpper drains dirty pages in two online stages while the
 // source VM stays running:
 //  1. Chunked sync_file_range on the /dev/ublkb* block device (16 MiB per step)
 //     pushes host block-device page-cache dirties through overlaybd-ublkd into
@@ -92,11 +92,11 @@ func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, oci
 //     (writable_data, writable_index) flushes those pages down to storage
 //     before VM.Pause, leaving the authoritative unix.Fsync(device) inside
 //     VM.Pause to commit only the small post-pre-flush delta and metadata.
-func preFlushOCIBlockAndUpper(ctx context.Context, device *os.File, ociRoot, sandboxID string) error {
+func preFlushOverlayBDBlockAndUpper(ctx context.Context, device *os.File, overlaybdRoot, sandboxID string) error {
 	if err := preFlushBlockDevice(ctx, device); err != nil {
 		return err
 	}
-	return preFlushOCIUpper(ctx, ociRoot, sandboxID)
+	return preFlushOverlayBDUpper(ctx, overlaybdRoot, sandboxID)
 }
 
 func preFlushBlockDevice(ctx context.Context, device *os.File) error {
@@ -121,8 +121,8 @@ func preFlushBlockDevice(ctx context.Context, device *os.File) error {
 	return syncFileRangeWindowed(ctx, int(device.Fd()), size, preFlushBlockChunkBytes, false)
 }
 
-func preFlushOCIUpper(ctx context.Context, ociRoot, sandboxID string) error {
-	paths, err := resolveOCIUpperPaths(ociRoot, sandboxID)
+func preFlushOverlayBDUpper(ctx context.Context, overlaybdRoot, sandboxID string) error {
+	paths, err := resolveOverlayBDUpperPaths(overlaybdRoot, sandboxID)
 	if err != nil {
 		return fmt.Errorf("resolve oci upper for pre-flush: %w", err)
 	}

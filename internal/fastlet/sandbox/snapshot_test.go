@@ -500,7 +500,7 @@ func TestCreateTemplateSnapshotStillRequiresTemplateName(t *testing.T) {
 	require.Zero(t, runtime.createCalls)
 }
 
-func TestCreateOCITemplateSnapshotUsesIndependentUUIDsWithoutNameFence(t *testing.T) {
+func TestCreateOverlayBDTemplateSnapshotUsesIndependentUUIDsWithoutNameFence(t *testing.T) {
 	runtime := newCheckingSnapshotRuntime(nil)
 	runtime.block = make(chan struct{})
 	runtime.blockBeforePublishing = true

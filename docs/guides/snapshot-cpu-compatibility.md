@@ -44,7 +44,7 @@ The runtime-agent verifies and installs paired executables under `/opt/fast-sand
 | Existing VM after Fastlet restart | Persisted per-instance selection; installing another release does not reselect a running VM |
 | Standalone CLI | `fsb-vm --vmm-dir <directory> build/create`; `--firecracker <binary>` is a separate fixed-binary mode |
 
-OCI `--prepare-only` resolves the version before compatibility validation and hands the selection to Fastlet. Builder's native snapshot subprocess inherits the selected executable, and both native and OCI output record the actual VMM version. Do not relabel an existing Full artifact to a newer VMM; rebuild the template. Managed mode does not allow `--force` to bypass version selection.
+OverlayBD `--prepare-only` resolves the version before compatibility validation and hands the selection to Fastlet. Builder's native snapshot subprocess inherits the selected executable, and both native and OverlayBD output record the actual VMM version. Do not relabel an existing Full artifact to a newer VMM; rebuild the template. Managed mode does not allow `--force` to bypass version selection.
 
 Managed **RootfsOnly capture requires 1.17.0**, which includes upstream [the bare Pause/Resume vsock fix](https://github.com/firecracker-microvm/firecracker/pull/6100). A managed source on 1.16.1 is rejected before freeze. RootfsOnly cold boot still requires an exact, supported recorded version (1.16.1 or 1.17.0); automatic cross-version cold boot is not introduced here.
 

@@ -539,7 +539,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, driver *Driver, n
 			require.NoError(t, err)
 			defer driver.removeJailRoot(cloneID)
 			require.Equal(t, rootfsImageName, filepath.Base(disk))
-			require.NoFileExists(t, filepath.Join(filepath.Dir(disk), rootfsDeviceName), "restore must not rely on an OCI path alias")
+			require.NoFileExists(t, filepath.Join(filepath.Dir(disk), rootfsDeviceName), "restore must not rely on an OverlayBD path alias")
 			log := filepath.Join(filepath.Dir(socket), processLogName)
 			process, err := driver.launchVM(ctx, launchConfig{BinaryPath: driver.config.BinaryPath, SandboxID: cloneID, APIAddress: socket, WorkingDir: directory, LogPath: log}, slot)
 			require.NoError(t, err)

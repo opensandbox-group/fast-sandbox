@@ -83,15 +83,15 @@ func TestResumeSourceManifestResolvesBothBackends(t *testing.T) {
 	}
 
 	// OCI: the instance manifest lives under the prepared instance mnt.
-	ociRoot := t.TempDir()
-	home := filepath.Join(ociRoot, "sandboxes", "oci-sandbox", "mnt")
+	overlaybdRoot := t.TempDir()
+	home := filepath.Join(overlaybdRoot, "sandboxes", "oci-sandbox", "mnt")
 	if err = os.MkdirAll(home, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(filepath.Join(home, "manifest.json"), payload, 0o640); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := resumeSourceManifest(filepath.Join(ociRoot, "state"), ociRoot, newState("oci-sandbox", "oci://registry/templates:golden"))
+	got, ok, err := resumeSourceManifest(filepath.Join(overlaybdRoot, "state"), overlaybdRoot, newState("oci-sandbox", "oci://registry/templates:golden"))
 	if err != nil || !ok || got.GuestControl == nil {
 		t.Fatalf("OCI prepared manifest not resolved: ok=%v guestControl=%v err=%v", ok, got.GuestControl, err)
 	}
@@ -105,13 +105,13 @@ func TestResumeSourceManifestResolvesBothBackends(t *testing.T) {
 	if err = os.WriteFile(cachedManifestPath(stateRoot, "native-image"), payload, 0o640); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err = resumeSourceManifest(stateRoot, ociRoot, newState("native-sandbox", "native-image"))
+	got, ok, err = resumeSourceManifest(stateRoot, overlaybdRoot, newState("native-sandbox", "native-image"))
 	if err != nil || !ok || got.GuestControl == nil {
 		t.Fatalf("native cached manifest not resolved: ok=%v guestControl=%v err=%v", ok, got.GuestControl, err)
 	}
 
 	// An absent manifest (hand-seeded cache) reports false without failing.
-	if _, ok, err = resumeSourceManifest(t.TempDir(), ociRoot, newState("absent-sandbox", "absent-image")); err != nil || ok {
+	if _, ok, err = resumeSourceManifest(t.TempDir(), overlaybdRoot, newState("absent-sandbox", "absent-image")); err != nil || ok {
 		t.Fatalf("absent manifest must report false: ok=%v err=%v", ok, err)
 	}
 }

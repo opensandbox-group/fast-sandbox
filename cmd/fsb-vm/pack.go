@@ -23,7 +23,7 @@ import (
 	"oras.land/oras-go/v2/registry/remote/auth"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // Checkpoint rootfs chain policy: at maxRootfsLayers, merge the newest
@@ -136,15 +136,15 @@ func packCapturedBundleWithInputs(ctx context.Context, bundle, outputName string
 	if rootfsOnly {
 		return packRootfsOnlyBundle(ctx, bundle, work, layout, final, output, metadata, extras, upper, maxLayers, squashLayers, packStarted)
 	}
-	var snapParentPtr *ocitemplate.SnapfilesParent
+	var snapParentPtr *overlaybdtemplate.SnapfilesParent
 	if hasSnapParent {
 		snapParentPtr = &snapParent
 	}
 	return packFullBundle(ctx, bundle, work, layout, final, output, metadata, extras, upper, snapParentPtr, inputs, activeMarker, maxLayers, squashLayers, undo, packStarted)
 }
 
-func packRootfsOnlyBundle(ctx context.Context, bundle, work string, layout, final artifactLayout, output outputNames, metadata []byte, extras map[string]string, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int, packStarted time.Time) error {
-	rootfsConfig, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), metadata, extras)
+func packRootfsOnlyBundle(ctx context.Context, bundle, work string, layout, final artifactLayout, output outputNames, metadata []byte, extras map[string]string, upper *overlaybdtemplate.RootfsUpper, maxLayers, squashLayers int, packStarted time.Time) error {
+	rootfsConfig, err := overlaybdtemplate.EncodeRootfsConfig(minimalImageConfig(), metadata, extras)
 	if err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func packRootfsOnlyBundle(ctx context.Context, bundle, work string, layout, fina
 	return nil
 }
 
-func packFullBundle(ctx context.Context, bundle, work string, layout, final artifactLayout, output outputNames, metadata []byte, extras map[string]string, upper *ocitemplate.RootfsUpper, snapParent *ocitemplate.SnapfilesParent, inputs packInputOverrides, activeMarker string, maxLayers, squashLayers int, undo *rollback, packStarted time.Time) error {
+func packFullBundle(ctx context.Context, bundle, work string, layout, final artifactLayout, output outputNames, metadata []byte, extras map[string]string, upper *overlaybdtemplate.RootfsUpper, snapParent *overlaybdtemplate.SnapfilesParent, inputs packInputOverrides, activeMarker string, maxLayers, squashLayers int, undo *rollback, packStarted time.Time) error {
 	vmstatePath, memfilePath := resolvePackSnapshotPaths(bundle, inputs)
 	// Rootfs and snapfiles touch disjoint files; pack concurrently and merge
 	// remote-sources.json once both finish.
@@ -242,7 +242,7 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 	return nil
 }
 
-func mergePackRemoteSources(layoutRoot string, upper *ocitemplate.RootfsUpper, snapParent *ocitemplate.SnapfilesParent) error {
+func mergePackRemoteSources(layoutRoot string, upper *overlaybdtemplate.RootfsUpper, snapParent *overlaybdtemplate.SnapfilesParent) error {
 	if upper != nil {
 		if err := mergeRemoteSources(layoutRoot, upper.Repository, upper.Lowers); err != nil {
 			return err
@@ -268,7 +268,7 @@ func resolvePackSnapshotPaths(bundle string, inputs packInputOverrides) (vmstate
 	return vmstatePath, memfilePath
 }
 
-func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
+func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *overlaybdtemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
 	ublkd := newUblkdClient(global.ublkdSocket)
 	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
 	// Preserve backing files if this process is killed or resource rollback fails.
@@ -308,9 +308,9 @@ func writeRootfsMetadataImage(layout artifactLayout, output outputNames, layers 
 	if err != nil {
 		return err
 	}
-	annotations := map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	annotations := map[string]string{overlaybdtemplate.AnnotationRootfsMetadata: overlaybdtemplate.RootfsMetadataVersion}
 	if baseLayers > 0 {
-		annotations[ocitemplate.AnnotationRootfsBaseLayers] = strconv.Itoa(baseLayers)
+		annotations[overlaybdtemplate.AnnotationRootfsBaseLayers] = strconv.Itoa(baseLayers)
 	}
 	payload, manifest, err := assembleManifest(desc, layers, annotations)
 	if err != nil {
@@ -341,7 +341,7 @@ func packSnapshotExtras(bundle string) (map[string]string, error) {
 	return extras, nil
 }
 
-func validatePackBundleModeWithInputs(bundle string, rootfsOnly bool, inputs packInputOverrides) ([]byte, *ocitemplate.RootfsUpper, error) {
+func validatePackBundleModeWithInputs(bundle string, rootfsOnly bool, inputs packInputOverrides) ([]byte, *overlaybdtemplate.RootfsUpper, error) {
 	metadata, err := os.ReadFile(filepath.Join(bundle, inDiskManifest))
 	if err != nil {
 		return nil, nil, err
@@ -355,7 +355,7 @@ func validatePackBundleModeWithInputs(bundle string, rootfsOnly bool, inputs pac
 	}
 	machine := manifest.Machine
 
-	upper, upperErr := ocitemplate.ReadRootfsUpper(bundle)
+	upper, upperErr := overlaybdtemplate.ReadRootfsUpper(bundle)
 	if upperErr != nil && !errors.Is(upperErr, os.ErrNotExist) {
 		return nil, nil, upperErr
 	}
@@ -388,8 +388,8 @@ func validatePackBundleModeWithInputs(bundle string, rootfsOnly bool, inputs pac
 			return nil, nil, fmt.Errorf("rootfs upper size does not match machine metadata")
 		}
 		required = append(required,
-			requiredFile{label: ocitemplate.UpperDataName, path: filepath.Join(bundle, ocitemplate.UpperDataName)},
-			requiredFile{label: ocitemplate.UpperIndexName, path: filepath.Join(bundle, ocitemplate.UpperIndexName)},
+			requiredFile{label: overlaybdtemplate.UpperDataName, path: filepath.Join(bundle, overlaybdtemplate.UpperDataName)},
+			requiredFile{label: overlaybdtemplate.UpperIndexName, path: filepath.Join(bundle, overlaybdtemplate.UpperIndexName)},
 		)
 	} else {
 		required = append(required, requiredFile{
@@ -411,31 +411,31 @@ func validatePackBundleModeWithInputs(bundle string, rootfsOnly bool, inputs pac
 	return metadata, upper, nil
 }
 
-func validatePackSnapfilesParent(bundle string, metadata []byte, rootfsOnly bool) (ocitemplate.SnapfilesParent, bool, error) {
-	parent, err := ocitemplate.ReadSnapfilesParent(bundle)
+func validatePackSnapfilesParent(bundle string, metadata []byte, rootfsOnly bool) (overlaybdtemplate.SnapfilesParent, bool, error) {
+	parent, err := overlaybdtemplate.ReadSnapfilesParent(bundle)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return ocitemplate.SnapfilesParent{}, false, nil
+			return overlaybdtemplate.SnapfilesParent{}, false, nil
 		}
-		return ocitemplate.SnapfilesParent{}, false, err
+		return overlaybdtemplate.SnapfilesParent{}, false, err
 	}
 	if rootfsOnly {
-		return ocitemplate.SnapfilesParent{}, false, errors.New("rootfsOnly forbids snapfiles parent")
+		return overlaybdtemplate.SnapfilesParent{}, false, errors.New("rootfsOnly forbids snapfiles parent")
 	}
 	manifest, err := artifacts.DecodeVMManifest(metadata)
 	if err != nil {
-		return ocitemplate.SnapfilesParent{}, false, err
+		return overlaybdtemplate.SnapfilesParent{}, false, err
 	}
 	memBytes := int64(manifest.Machine.MemoryMiB) << 20
 	if parent.VirtualSizeBytes < memBytes || parent.VirtualSizeBytes%(1<<30) != 0 {
-		return ocitemplate.SnapfilesParent{}, false, fmt.Errorf("snapfiles parent size %d cannot hold guest memory %d", parent.VirtualSizeBytes, memBytes)
+		return overlaybdtemplate.SnapfilesParent{}, false, fmt.Errorf("snapfiles parent size %d cannot hold guest memory %d", parent.VirtualSizeBytes, memBytes)
 	}
 	return *parent, true, nil
 }
 
 func mergeRemoteSources(layoutRoot, repository string, lowers []ocispec.Descriptor) error {
 	sources := map[string]string{}
-	path := filepath.Join(layoutRoot, ocitemplate.RemoteSourcesName)
+	path := filepath.Join(layoutRoot, overlaybdtemplate.RemoteSourcesName)
 	if raw, err := os.ReadFile(path); err == nil {
 		if err = json.Unmarshal(raw, &sources); err != nil {
 			return err
@@ -457,7 +457,7 @@ func mergeRemoteSources(layoutRoot, repository string, lowers []ocispec.Descript
 // hybrid writable upper, patches only the SEEK_DATA extents of a Diff
 // memory.snap into the preallocated memfile, updates vmstate/manifest/state
 // files, and detaches the upper for sealing.
-func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir string, parent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath string, undo *rollback) error {
+func captureIncrementalSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir string, parent *overlaybdtemplate.SnapfilesParent, vmstatePath, memfilePath string, undo *rollback) error {
 	snapConfig, err := writeIncrementalSnapfilesConfig(ctx, workDir, parent)
 	if err != nil {
 		return err
@@ -600,11 +600,11 @@ func patchSnapfilesMemfileWithSeek(diffPath, targetPath string, seek func(int, i
 	return dst.Close()
 }
 
-func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers []ocispec.Descriptor, parent *ocitemplate.SnapfilesParent, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
+func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers []ocispec.Descriptor, parent *overlaybdtemplate.SnapfilesParent, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
 	if parent == nil {
 		return snapLayers, nil
 	}
-	equivalent := &ocitemplate.RootfsUpper{
+	equivalent := &overlaybdtemplate.RootfsUpper{
 		Repository:       parent.Repository,
 		VirtualSizeBytes: parent.VirtualSizeBytes,
 		Lowers:           parent.Lowers,
@@ -613,7 +613,7 @@ func squashSnapfilesTail(ctx context.Context, layout artifactLayout, snapLayers 
 	return squashTail(ctx, layout, snapLayers, equivalent, maxLayers, squashLayers, "snapfiles")
 }
 
-func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout, upper *ocitemplate.RootfsUpper) ([]ocispec.Descriptor, error) {
+func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout, upper *overlaybdtemplate.RootfsUpper) ([]ocispec.Descriptor, error) {
 	compressed := filepath.Join(work, "rootfs.zfile")
 	var (
 		rootLayers   []ocispec.Descriptor
@@ -621,7 +621,7 @@ func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout,
 		err          error
 	)
 	if upper != nil {
-		commitDigest, err = commitLayer(ctx, filepath.Join(bundle, ocitemplate.UpperDataName), filepath.Join(bundle, ocitemplate.UpperIndexName), compressed, true)
+		commitDigest, err = commitLayer(ctx, filepath.Join(bundle, overlaybdtemplate.UpperDataName), filepath.Join(bundle, overlaybdtemplate.UpperIndexName), compressed, true)
 		if err != nil {
 			return nil, err
 		}
@@ -650,18 +650,18 @@ func packRootfs(ctx context.Context, bundle, work string, layout artifactLayout,
 // chain reaches maxLayers, keeping the template base layers at the bottom.
 // Squashing repeats until the published chain is below the bound. A failed
 // optimization keeps the un-squashed chain; failed cleanup aborts publication.
-func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
+func squashRootfsTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *overlaybdtemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
 	return squashTail(ctx, layout, rootLayers, upper, maxLayers, squashLayers, "rootfs")
 }
 
-func squashTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int, role string) ([]ocispec.Descriptor, error) {
+func squashTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *overlaybdtemplate.RootfsUpper, maxLayers, squashLayers int, role string) ([]ocispec.Descriptor, error) {
 	if upper == nil {
 		return rootLayers, nil
 	}
 	// Credentials are resolved lazily so all-local chains never touch the
 	// credential file, and at most once per squash.
-	var credentials ocitemplate.CredentialFunc
-	resolveCredentials := func() (ocitemplate.CredentialFunc, error) {
+	var credentials overlaybdtemplate.CredentialFunc
+	resolveCredentials := func() (overlaybdtemplate.CredentialFunc, error) {
 		if credentials == nil {
 			resolved, err := packCredentials()
 			if err != nil {
@@ -690,7 +690,7 @@ func squashTail(ctx context.Context, layout artifactLayout, rootLayers []ocispec
 
 // squashOnce merges the newest non-base layers into one. It returns the input
 // unchanged when no merge is possible.
-func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *ocitemplate.RootfsUpper, resolveCredentials func() (ocitemplate.CredentialFunc, error), squashLayers int, role string) (_ []ocispec.Descriptor, resultErr error) {
+func squashOnce(ctx context.Context, layout artifactLayout, rootLayers []ocispec.Descriptor, upper *overlaybdtemplate.RootfsUpper, resolveCredentials func() (overlaybdtemplate.CredentialFunc, error), squashLayers int, role string) (_ []ocispec.Descriptor, resultErr error) {
 	tailCount := squashLayers
 	if tailCount > len(rootLayers)-1 {
 		tailCount = len(rootLayers) - 1
@@ -855,7 +855,7 @@ func squashMiss(err error) error {
 // ensureLocalBlob fetches one inherited layer blob from the parent
 // repository when it is not already in the layout blob store. Credentials are
 // resolved through resolveCredentials only when a fetch is actually needed.
-func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository string, resolveCredentials func() (ocitemplate.CredentialFunc, error), desc ocispec.Descriptor) error {
+func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository string, resolveCredentials func() (overlaybdtemplate.CredentialFunc, error), desc ocispec.Descriptor) error {
 	path := layout.blobPath(desc.Digest)
 	if info, err := os.Stat(path); err == nil {
 		if !info.Mode().IsRegular() || info.Size() != desc.Size {
@@ -869,7 +869,7 @@ func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository stri
 	if err != nil {
 		return err
 	}
-	repo, _, err := ocitemplate.Repository(repository+"@"+desc.Digest.String(), credentials, ocitemplate.WithPlainHTTP(global.plainHTTP))
+	repo, _, err := overlaybdtemplate.Repository(repository+"@"+desc.Digest.String(), credentials, overlaybdtemplate.WithPlainHTTP(global.plainHTTP))
 	if err != nil {
 		return err
 	}
@@ -908,7 +908,7 @@ func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository stri
 
 // packCredentials resolves pull credentials from the node's overlaybd
 // credential file, like the runtime's own on-demand block reads.
-func packCredentials() (ocitemplate.CredentialFunc, error) {
+func packCredentials() (overlaybdtemplate.CredentialFunc, error) {
 	config, err := readCredentials(global.credFile)
 	if err != nil {
 		return nil, err

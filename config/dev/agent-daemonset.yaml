@@ -1,7 +1,7 @@
 # agent-daemonset.yaml — node-level firecracker runtime + readiness agent,
 # with the node janitor as a sidecar container.
 #
-# Pod layout: agent, optional node ublkd, and janitor; OCI tools install first.
+# Pod layout: agent, optional node ublkd, and janitor; OverlayBD tools install first.
 #   1. firecracker-agent — serves the UDS management API (artifact pull +
 #      lease state) the fastlet firecracker driver talks to, and runs the
 #      node readiness loop (the kata-deploy pattern): host checks,
@@ -150,16 +150,16 @@ spec:
       # for the stable HRW self-id (hostNetwork used to provide it via the
       # node UTS namespace; a regular pod's hostname is its pod name).
       initContainers:
-      - name: install-oci-tools
+      - name: install-overlaybd-tools
         image: fast-sandbox/firecracker-runtime:dev
         imagePullPolicy: IfNotPresent
-        command: ["/usr/local/bin/install-oci-tools"]
+        command: ["/usr/local/bin/install-overlaybd-tools"]
         resources:
           requests: {cpu: 50m, memory: 64Mi}
           limits: {cpu: 500m, memory: 256Mi}
         volumeMounts:
-        - name: oci-tools
-          mountPath: /opt/fast-sandbox/oci
+        - name: overlaybd-tools
+          mountPath: /opt/fast-sandbox/overlaybd
       containers:
       - name: firecracker-agent
         image: fast-sandbox/firecracker-runtime:dev
@@ -178,7 +178,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
-        - name: FAST_SANDBOX_OCI_ENABLED
+        - name: FAST_SANDBOX_OVERLAYBD_ENABLED
           value: "false"
         # Keep in sync with overlaybd-ublkd so readiness waits through the full
         # startup recovery window when OVERLAYBD_RECOVERY_TIMEOUT is customized.
@@ -230,15 +230,15 @@ spec:
         - name: node-hostname
           mountPath: /etc/hostname
           readOnly: true
-        - name: oci-tools
-          mountPath: /opt/fast-sandbox/oci
+        - name: overlaybd-tools
+          mountPath: /opt/fast-sandbox/overlaybd
           readOnly: true
-        - name: oci-socket
+        - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
         - name: fc-assets
           mountPath: /opt/fast-sandbox/firecracker
-      # Enable this container together with FAST_SANDBOX_OCI_ENABLED on the
-      # agent for OCI nodes. Both runtime and Fastlet use the same StateRoot.
+      # Enable this container together with FAST_SANDBOX_OVERLAYBD_ENABLED on the
+      # agent for OverlayBD nodes. Both runtime and Fastlet use the same StateRoot.
       - name: overlaybd-ublkd
         image: fast-sandbox/firecracker-runtime:dev
         imagePullPolicy: IfNotPresent
@@ -247,9 +247,9 @@ spec:
           limits: {memory: 1Gi}
         command: ["/bin/sh", "-ec"]
         args:
-        - 'if [ "$FAST_SANDBOX_OCI_ENABLED" != true ]; then exec sleep infinity; fi; exec /usr/local/bin/overlaybd-node'
+        - 'if [ "${FAST_SANDBOX_OVERLAYBD_ENABLED:-${FAST_SANDBOX_OCI_ENABLED:-false}}" != true ]; then exec sleep infinity; fi; exec /usr/local/bin/overlaybd-node'
         env:
-        - name: FAST_SANDBOX_OCI_ENABLED
+        - name: FAST_SANDBOX_OVERLAYBD_ENABLED
           value: "false"
         - name: NODE_NAME
           valueFrom:
@@ -281,13 +281,13 @@ spec:
           privileged: true
         readinessProbe:
           exec:
-            command: ["/bin/sh", "-ec", 'if [ "$FAST_SANDBOX_OCI_ENABLED" = true ]; then curl -fsS --max-time 2 --unix-socket /run/fast-sandbox/overlaybd/ublkd.sock http://localhost/v1/ping; fi']
+            command: ["/bin/sh", "-ec", 'if [ "${FAST_SANDBOX_OVERLAYBD_ENABLED:-${FAST_SANDBOX_OCI_ENABLED:-false}}" = true ]; then curl -fsS --max-time 2 --unix-socket /run/fast-sandbox/overlaybd/ublkd.sock http://localhost/v1/ping; fi']
           periodSeconds: 5
         volumeMounts:
-        - name: oci-tools
-          mountPath: /opt/fast-sandbox/oci
+        - name: overlaybd-tools
+          mountPath: /opt/fast-sandbox/overlaybd
           readOnly: true
-        - name: oci-socket
+        - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
         - name: agent-state
           mountPath: /var/lib/fast-sandbox/firecracker
@@ -328,10 +328,10 @@ spec:
           mountPropagation: Bidirectional
         - name: node-cleanup
           mountPath: /run/fast-sandbox/janitor
-        - name: oci-tools
-          mountPath: /opt/fast-sandbox/oci
+        - name: overlaybd-tools
+          mountPath: /opt/fast-sandbox/overlaybd
           readOnly: true
-        - name: oci-socket
+        - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
         - name: host-dev
           mountPath: /dev
@@ -349,11 +349,11 @@ spec:
           - {key: logging.yaml, path: logging.yaml}
       - name: component-logs
         emptyDir: {}
-      - name: oci-tools
+      - name: overlaybd-tools
         hostPath:
-          path: /opt/fast-sandbox/oci
+          path: /opt/fast-sandbox/overlaybd
           type: DirectoryOrCreate
-      - name: oci-socket
+      - name: overlaybd-socket
         hostPath:
           path: /run/fast-sandbox/overlaybd
           type: DirectoryOrCreate

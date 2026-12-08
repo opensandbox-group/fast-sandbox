@@ -57,7 +57,7 @@ func TestStateRootStorageRealFilesystem(t *testing.T) {
 	// Exercise the production New/Initialize wiring, not an injected check.
 	for _, enabled := range []string{"false", "true"} {
 		t.Run("oci="+enabled, func(t *testing.T) {
-			t.Setenv("FAST_SANDBOX_OCI_ENABLED", enabled)
+			t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", enabled)
 			fixture := newDriverFixture(t)
 			driver, err := New(fixture.driver.profile)
 			require.NoError(t, err)

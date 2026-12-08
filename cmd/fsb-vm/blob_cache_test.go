@@ -16,7 +16,7 @@ import (
 	"oras.land/oras-go/v2/content"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func setupBlobCache(t *testing.T) {
@@ -134,9 +134,9 @@ func TestLocalCheckpointMetadataAndBlobsSurviveStagingCleanup(t *testing.T) {
 	registry := newManifestCacheRegistry(t, root)
 	registry.byDigest[digest.FromBytes(snap).String()] = snap
 	rootRef, snapRef := registry.reference(digest.FromBytes(root).String()), registry.reference(digest.FromBytes(snap).String())
-	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
+	metadata, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
 	require.NoError(t, err)
-	result := &ocitemplate.PublishedCheckpoint{Reference: ocitemplate.Prefix + snapRef, Metadata: metadata, Manifests: map[string]json.RawMessage{rootRef: root, snapRef: snap}}
+	result := &overlaybdtemplate.PublishedCheckpoint{Reference: overlaybdtemplate.Prefix + snapRef, Metadata: metadata, Manifests: map[string]json.RawMessage{rootRef: root, snapRef: snap}}
 	artifacts := t.TempDir()
 	path := filepath.Join(artifacts, "blobs/sha256", digest.FromString("checkpoint").Encoded())
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
@@ -172,22 +172,22 @@ func TestSingleImageRootfsCacheAndPrepareWithoutSnapfiles(t *testing.T) {
 	}
 	vm, err := json.Marshal(doc)
 	require.NoError(t, err)
-	config, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), vm, map[string]string{"policy.json": policyFile})
+	config, err := overlaybdtemplate.EncodeRootfsConfig(minimalImageConfig(), vm, map[string]string{"policy.json": policyFile})
 	require.NoError(t, err)
 	configDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, config)
 	var image oci.Manifest
 	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "rootfs"), &image))
 	image.Config = configDesc
-	image.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	image.Annotations = map[string]string{overlaybdtemplate.AnnotationRootfsMetadata: overlaybdtemplate.RootfsMetadataVersion}
 	root, err := json.Marshal(image)
 	require.NoError(t, err)
 	registry := newManifestCacheRegistry(t, root)
 	ref := registry.reference(digest.FromBytes(root).String())
-	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{
-		Rootfs: ref, Metadata: &ocitemplate.RootfsMetadata{Manifest: vm, StateFiles: map[string][]byte{"policy.json": policy}},
+	metadata, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{
+		Rootfs: ref, Metadata: &overlaybdtemplate.RootfsMetadata{Manifest: vm, StateFiles: map[string][]byte{"policy.json": policy}},
 	}})
 	require.NoError(t, err)
-	result := &ocitemplate.PublishedCheckpoint{Reference: ocitemplate.Prefix + ref, Metadata: metadata, Manifests: map[string]json.RawMessage{ref: root}}
+	result := &overlaybdtemplate.PublishedCheckpoint{Reference: overlaybdtemplate.Prefix + ref, Metadata: metadata, Manifests: map[string]json.RawMessage{ref: root}}
 	staging := t.TempDir()
 	blob := filepath.Join(staging, "blobs", "sha256", configDesc.Digest.Encoded())
 	require.NoError(t, os.MkdirAll(filepath.Dir(blob), 0700))
@@ -235,9 +235,9 @@ func TestLocalBlobAdmissionFailureKeepsManifestSeed(t *testing.T) {
 	raw := cacheTestManifest(t, "large")
 	registry := newManifestCacheRegistry(t, raw)
 	ref := registry.reference(digest.FromBytes(raw).String())
-	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: ref, Snapfiles: ref}})
+	metadata, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{Rootfs: ref, Snapfiles: ref}})
 	require.NoError(t, err)
-	result := &ocitemplate.PublishedCheckpoint{Reference: ocitemplate.Prefix + ref, Metadata: metadata, Manifests: map[string]json.RawMessage{ref: raw}}
+	result := &overlaybdtemplate.PublishedCheckpoint{Reference: overlaybdtemplate.Prefix + ref, Metadata: metadata, Manifests: map[string]json.RawMessage{ref: raw}}
 	artifacts := t.TempDir()
 	path := filepath.Join(artifacts, "blobs/sha256", digest.FromString("large").Encoded())
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
@@ -313,10 +313,10 @@ func TestCacheCheckpointWithPinProtectsBlobsAndManifestsDuringUpload(t *testing.
 	registry.byDigest[digest.FromBytes(snap).String()] = snap
 	rootRef := registry.reference(digest.FromBytes(root).String())
 	snapRef := registry.reference(digest.FromBytes(snap).String())
-	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
+	metadata, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
 	require.NoError(t, err)
-	result := &ocitemplate.PublishedCheckpoint{
-		Reference: ocitemplate.Prefix + snapRef,
+	result := &overlaybdtemplate.PublishedCheckpoint{
+		Reference: overlaybdtemplate.Prefix + snapRef,
 		Metadata:  metadata,
 		Manifests: map[string]json.RawMessage{rootRef: root, snapRef: snap},
 	}
@@ -392,24 +392,24 @@ func TestCacheCheckpointWithPinRootfsOnlyAndPreexistingBlob(t *testing.T) {
 	}
 	vm, err := json.Marshal(doc)
 	require.NoError(t, err)
-	configBytes, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), vm, map[string]string{"policy.json": policyFile})
+	configBytes, err := overlaybdtemplate.EncodeRootfsConfig(minimalImageConfig(), vm, map[string]string{"policy.json": policyFile})
 	require.NoError(t, err)
 	configDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, configBytes)
 	var image oci.Manifest
 	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "rootfs-pinned"), &image))
 	image.Config = configDesc
-	image.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	image.Annotations = map[string]string{overlaybdtemplate.AnnotationRootfsMetadata: overlaybdtemplate.RootfsMetadataVersion}
 	rootBytes, err := json.Marshal(image)
 	require.NoError(t, err)
 	registry := newManifestCacheRegistry(t, rootBytes)
 	ref := registry.reference(digest.FromBytes(rootBytes).String())
-	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{
+	metadata, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{
 		Rootfs:   ref,
-		Metadata: &ocitemplate.RootfsMetadata{Manifest: vm, StateFiles: map[string][]byte{"policy.json": policy}},
+		Metadata: &overlaybdtemplate.RootfsMetadata{Manifest: vm, StateFiles: map[string][]byte{"policy.json": policy}},
 	}})
 	require.NoError(t, err)
-	result := &ocitemplate.PublishedCheckpoint{
-		Reference: ocitemplate.Prefix + ref,
+	result := &overlaybdtemplate.PublishedCheckpoint{
+		Reference: overlaybdtemplate.Prefix + ref,
 		Metadata:  metadata,
 		Manifests: map[string]json.RawMessage{ref: rootBytes},
 	}
@@ -497,10 +497,10 @@ func TestCacheCheckpointWithPinProtectsInheritedCachedBlobsAbsentFromStaging(t *
 	reg.byDigest[digest.FromBytes(snapRaw).String()] = snapRaw
 	rootRef := reg.reference(digest.FromBytes(rootRaw).String())
 	snapRef := reg.reference(digest.FromBytes(snapRaw).String())
-	meta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
+	meta, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
 	require.NoError(t, err)
-	result := &ocitemplate.PublishedCheckpoint{
-		Reference: ocitemplate.Prefix + snapRef,
+	result := &overlaybdtemplate.PublishedCheckpoint{
+		Reference: overlaybdtemplate.Prefix + snapRef,
 		Metadata:  meta,
 		Manifests: map[string]json.RawMessage{rootRef: rootRaw, snapRef: snapRaw},
 	}
@@ -555,10 +555,10 @@ func TestCacheCheckpointWithPinProtectsInheritedCachedBlobsAbsentFromStaging(t *
 	conflictSnapRaw, err := json.Marshal(conflictSnap)
 	require.NoError(t, err)
 	conflictSnapRef := reg.reference(digest.FromBytes(conflictSnapRaw).String())
-	conflictMeta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: conflictSnapRef}})
+	conflictMeta, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{Rootfs: rootRef, Snapfiles: conflictSnapRef}})
 	require.NoError(t, err)
-	conflictResult := &ocitemplate.PublishedCheckpoint{
-		Reference: ocitemplate.Prefix + conflictSnapRef,
+	conflictResult := &overlaybdtemplate.PublishedCheckpoint{
+		Reference: overlaybdtemplate.Prefix + conflictSnapRef,
 		Metadata:  conflictMeta,
 		Manifests: map[string]json.RawMessage{rootRef: rootRaw, conflictSnapRef: conflictSnapRaw},
 	}
@@ -587,10 +587,10 @@ func TestCacheCheckpointWithPinEXDEVFailsClosedAtBothStages(t *testing.T) {
 	reg.byDigest[digest.FromBytes(snap).String()] = snap
 	rootRef := reg.reference(digest.FromBytes(root).String())
 	snapRef := reg.reference(digest.FromBytes(snap).String())
-	metadata, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
+	metadata, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{Rootfs: rootRef, Snapfiles: snapRef}})
 	require.NoError(t, err)
-	result := &ocitemplate.PublishedCheckpoint{
-		Reference: ocitemplate.Prefix + snapRef,
+	result := &overlaybdtemplate.PublishedCheckpoint{
+		Reference: overlaybdtemplate.Prefix + snapRef,
 		Metadata:  metadata,
 		Manifests: map[string]json.RawMessage{rootRef: root, snapRef: snap},
 	}

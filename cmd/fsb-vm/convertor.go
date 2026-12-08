@@ -61,7 +61,7 @@ func buildConvertorArgs(source resolvedBuildSource, outputDir string, targetGiB 
 	return args
 }
 
-func runOCIConvertor(ctx context.Context, source resolvedBuildSource, outputDir string, targetGiB int, credential string, plainHTTP bool, runner convertorRunner) error {
+func runOverlayBDConvertor(ctx context.Context, source resolvedBuildSource, outputDir string, targetGiB int, credential string, plainHTTP bool, runner convertorRunner) error {
 	binary, err := exec.LookPath(global.convertor)
 	if err != nil {
 		return fmt.Errorf("find overlaybd convertor %q: %w", global.convertor, err)

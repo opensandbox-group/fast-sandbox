@@ -45,7 +45,7 @@ const (
 // nativeArtifactNames maps published artifact names to the local cache
 // names. rootfs.ext4 is renamed to rootfs.img so
 // the existing resolveRootfsImage consumer needs no change; the rest keep
-// their published names. OverlayBD images use the separate OCI path.
+// their published names. OverlayBD images use the separate OverlayBD path.
 var nativeArtifactNames = []struct{ publish, cache string }{
 	{"rootfs.ext4", nativeRootfsCacheName},
 	{manifestVMStateName, manifestVMStateName},

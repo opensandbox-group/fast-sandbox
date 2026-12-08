@@ -16,7 +16,7 @@ import (
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackerconfig"
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // createOptions holds the create-command flags (ADR-007/009/010). The machine
@@ -358,17 +358,17 @@ func resolveSnapfilesBaseLayers(image resolvedImage, metadata json.RawMessage) i
 	return 0
 }
 
-func prepareTemplateMetadata(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig) error {
+func prepareTemplateMetadata(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *overlaybdtemplate.RootfsMetadata, auth dockerConfig) error {
 	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, resolveImage)
 }
 
-func prepareTemplateMetadataLocalOnlyInNamespace(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig, namespace string) error {
+func prepareTemplateMetadataLocalOnlyInNamespace(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *overlaybdtemplate.RootfsMetadata, auth dockerConfig, namespace string) error {
 	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, func(ctx context.Context, imageRef string, auth dockerConfig) (resolvedImage, error) {
 		return resolveImageLocalOnlyInNamespace(ctx, imageRef, auth, namespace)
 	})
 }
 
-func prepareTemplateMetadataWithResolver(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig, resolve func(context.Context, string, dockerConfig) (resolvedImage, error)) error {
+func prepareTemplateMetadataWithResolver(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *overlaybdtemplate.RootfsMetadata, auth dockerConfig, resolve func(context.Context, string, dockerConfig) (resolvedImage, error)) error {
 	if metadata == nil {
 		image, err := resolve(ctx, state.SnapfilesRef, auth)
 		if err != nil {

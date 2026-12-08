@@ -16,7 +16,7 @@ import (
 	"fast-sandbox/internal/registryconfig"
 )
 
-func TestNodeAgentDoesNotResolveOCIWithNodeCredentials(t *testing.T) {
+func TestNodeAgentDoesNotResolveOverlayBDWithNodeCredentials(t *testing.T) {
 	provider := &fakeProvider{err: errors.New("node credentials must not be read")}
 	client := &livePullClient{registry: provider}
 	err := client.PullImage(context.Background(), t.TempDir(), "oci://registry.example/team/template:build")

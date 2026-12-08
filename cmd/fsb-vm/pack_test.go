@@ -23,14 +23,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func packCapturedBundle(ctx context.Context, bundle, outputName string, maxLayers, squashLayers int, rootfsOnly bool) error {
 	return packCapturedBundleWithInputs(ctx, bundle, outputName, maxLayers, squashLayers, rootfsOnly, packInputOverrides{})
 }
 
-func validatePackBundleMode(bundle string, rootfsOnly bool) ([]byte, *ocitemplate.RootfsUpper, error) {
+func validatePackBundleMode(bundle string, rootfsOnly bool) ([]byte, *overlaybdtemplate.RootfsUpper, error) {
 	return validatePackBundleModeWithInputs(bundle, rootfsOnly, packInputOverrides{})
 }
 
@@ -53,9 +53,9 @@ func TestPackedPairPreservesRootfsParentLayers(t *testing.T) {
 		t.Run(fmt.Sprintf("base=%d", baseLayers), func(t *testing.T) {
 			layout, _, err := createStagedArtifactLayout(t.TempDir(), "incremental")
 			require.NoError(t, err)
-			parent := ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("parent"), Size: 100}
-			delta := ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("delta"), Size: 20}
-			snap := ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("memory"), Size: 50}
+			parent := ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("parent"), Size: 100}
+			delta := ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("delta"), Size: 20}
+			snap := ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("memory"), Size: 50}
 			names, err := parseOutput("snapshot:test")
 			require.NoError(t, err)
 			_, err = writeTemplatePair(layout, names, []ocispec.Descriptor{parent, delta}, snap, "checkpoint", nil, baseLayers)
@@ -71,15 +71,15 @@ func TestPackedPairPreservesRootfsParentLayers(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &manifest))
 			require.Equal(t, []ocispec.Descriptor{parent, delta}, manifest.Layers)
 			if baseLayers > 0 {
-				require.Equal(t, strconv.Itoa(baseLayers), manifest.Annotations[ocitemplate.AnnotationRootfsBaseLayers])
+				require.Equal(t, strconv.Itoa(baseLayers), manifest.Annotations[overlaybdtemplate.AnnotationRootfsBaseLayers])
 			} else {
-				require.NotContains(t, manifest.Annotations, ocitemplate.AnnotationRootfsBaseLayers)
+				require.NotContains(t, manifest.Annotations, overlaybdtemplate.AnnotationRootfsBaseLayers)
 			}
 			raw, err = os.ReadFile(layout.manifestPath(index.Images[1].ManifestFile))
 			require.NoError(t, err)
 			var snapfilesManifest ocispec.Manifest
 			require.NoError(t, json.Unmarshal(raw, &snapfilesManifest))
-			require.NotContains(t, snapfilesManifest.Annotations, ocitemplate.AnnotationRootfsBaseLayers, "only the rootfs manifest carries the base boundary")
+			require.NotContains(t, snapfilesManifest.Annotations, overlaybdtemplate.AnnotationRootfsBaseLayers, "only the rootfs manifest carries the base boundary")
 		})
 	}
 }
@@ -428,8 +428,8 @@ done
 `), 0755))
 }
 
-func squashTestUpper(layers []ocispec.Descriptor) *ocitemplate.RootfsUpper {
-	return &ocitemplate.RootfsUpper{
+func squashTestUpper(layers []ocispec.Descriptor) *overlaybdtemplate.RootfsUpper {
+	return &overlaybdtemplate.RootfsUpper{
 		Repository:       "127.0.0.1:1/sandbox",
 		VirtualSizeBytes: 1 << 30,
 		Lowers:           layers,
@@ -479,7 +479,7 @@ func TestPackRootfsSquashBoundsChainGrowth(t *testing.T) {
 			require.NoError(t, os.WriteFile(layout.blobPath(layer.Digest), data, 0o640))
 		}
 		bundle := t.TempDir()
-		for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+		for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 			require.NoError(t, os.WriteFile(filepath.Join(bundle, name), []byte("cycle payload"), 0600))
 		}
 		layers, err := packRootfsAndSquash(ctx, bundle, t.TempDir(), layout, squashTestUpper(chain), maxLayers, squashCount)
@@ -516,8 +516,8 @@ func TestPackRootfsSquashFallsBackOnMergeFailure(t *testing.T) {
 	global.overlaybdServiceConfig = filepath.Join(t.TempDir(), "overlaybd.json")
 
 	chain := []ocispec.Descriptor{
-		{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("l1"), Size: 4},
-		{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("l2"), Size: 4},
+		{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("l1"), Size: 4},
+		{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("l2"), Size: 4},
 	}
 	layout, _, err := createStagedArtifactLayout(t.TempDir(), "fallback")
 	require.NoError(t, err)
@@ -526,7 +526,7 @@ func TestPackRootfsSquashFallsBackOnMergeFailure(t *testing.T) {
 		require.NoError(t, os.WriteFile(layout.blobPath(layer.Digest), []byte("data"), 0o640))
 	}
 	bundle := t.TempDir()
-	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+	for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 		require.NoError(t, os.WriteFile(filepath.Join(bundle, name), []byte("payload"), 0600))
 	}
 	layers, err := packRootfsAndSquash(context.Background(), bundle, t.TempDir(), layout, squashTestUpper(chain), 3, 2)
@@ -546,13 +546,13 @@ func TestPackRootfsSquashPreservesBaseLayers(t *testing.T) {
 	global.overlaybdServiceConfig = filepath.Join(t.TempDir(), "overlaybd.json")
 
 	base := []ocispec.Descriptor{
-		{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("base0"), Size: 4},
-		{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("base1"), Size: 4},
-		{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("base2"), Size: 4},
+		{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("base0"), Size: 4},
+		{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("base1"), Size: 4},
+		{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("base2"), Size: 4},
 	}
 	checkpointLayers := []ocispec.Descriptor{
-		{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("delta0"), Size: 4},
-		{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("delta1"), Size: 4},
+		{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("delta0"), Size: 4},
+		{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("delta1"), Size: 4},
 	}
 	chain := append(append([]ocispec.Descriptor{}, base...), checkpointLayers...)
 	layout, _, err := createStagedArtifactLayout(t.TempDir(), "bounded-base")
@@ -566,7 +566,7 @@ func TestPackRootfsSquashPreservesBaseLayers(t *testing.T) {
 	upper := squashTestUpper(chain)
 	upper.BaseLayers = len(base)
 	bundle := t.TempDir()
-	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+	for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 		require.NoError(t, os.WriteFile(filepath.Join(bundle, name), []byte("payload"), 0600))
 	}
 	// 5 inherited layers + the new root reach the bound of 6; the positional
@@ -604,7 +604,7 @@ func TestPackRootfsSquashRecoversOvershootChain(t *testing.T) {
 
 	chain := make([]ocispec.Descriptor, 0, 40)
 	for index := 0; index < 40; index++ {
-		chain = append(chain, ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString(fmt.Sprintf("overshoot-%d", index)), Size: 4})
+		chain = append(chain, ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString(fmt.Sprintf("overshoot-%d", index)), Size: 4})
 	}
 	layout, _, err := createStagedArtifactLayout(t.TempDir(), "overshoot")
 	require.NoError(t, err)
@@ -613,7 +613,7 @@ func TestPackRootfsSquashRecoversOvershootChain(t *testing.T) {
 		require.NoError(t, os.WriteFile(layout.blobPath(layer.Digest), []byte("data"), 0o640))
 	}
 	bundle := t.TempDir()
-	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+	for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 		require.NoError(t, os.WriteFile(filepath.Join(bundle, name), []byte("payload"), 0600))
 	}
 	layers, err := packRootfsAndSquash(context.Background(), bundle, t.TempDir(), layout, squashTestUpper(chain), maxLayers, squashCount)
@@ -639,7 +639,7 @@ func packCheckpoint(ctx context.Context, bundle, outputName string, maxLayers, s
 	return packCapturedBundle(ctx, bundle, outputName, maxLayers, squashLayers, false)
 }
 
-func validatePackBundle(bundle string) ([]byte, *ocitemplate.RootfsUpper, error) {
+func validatePackBundle(bundle string) ([]byte, *overlaybdtemplate.RootfsUpper, error) {
 	return validatePackBundleMode(bundle, false)
 }
 
@@ -662,13 +662,13 @@ func TestRootfsOnlyPackBoundary(t *testing.T) {
 			raw, err := json.Marshal(m)
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0600))
-			u := ocitemplate.RootfsUpper{Repository: "example.com/test/rootfs", VirtualSizeBytes: 1 << 20, Lowers: []oci.Descriptor{{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("parent"), Size: 100}}}
+			u := overlaybdtemplate.RootfsUpper{Repository: "example.com/test/rootfs", VirtualSizeBytes: 1 << 20, Lowers: []oci.Descriptor{{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("parent"), Size: 100}}}
 			raw, err = json.Marshal(u)
 			require.NoError(t, err)
 			if scenario != "missing-upper" {
-				require.NoError(t, os.WriteFile(filepath.Join(dir, ocitemplate.RootfsUpperName), raw, 0600))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, overlaybdtemplate.RootfsUpperName), raw, 0600))
 			}
-			for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+			for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("upper"), 0600))
 			}
 			if scenario == "memory.snap" || scenario == "vmstate.snap" || scenario == "vault.json" || scenario == "policy.json" {
@@ -709,16 +709,16 @@ func TestPackRootfsOnlyProducesSingleImageWithoutUblkd(t *testing.T) {
 	rawManifest, err := json.Marshal(m)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "manifest.json"), rawManifest, 0o600))
-	upper := ocitemplate.RootfsUpper{
+	upper := overlaybdtemplate.RootfsUpper{
 		Repository:       "example.com/test/rootfs",
 		VirtualSizeBytes: 1 << 20,
 		BaseLayers:       1,
-		Lowers:           []oci.Descriptor{{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("parent"), Size: 100}},
+		Lowers:           []oci.Descriptor{{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("parent"), Size: 100}},
 	}
 	rawUpper, err := json.Marshal(upper)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), rawUpper, 0o600))
-	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, overlaybdtemplate.RootfsUpperName), rawUpper, 0o600))
+	for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 		require.NoError(t, os.WriteFile(filepath.Join(bundle, name), []byte("upper"), 0o600))
 	}
 
@@ -738,8 +738,8 @@ func TestPackRootfsOnlyProducesSingleImageWithoutUblkd(t *testing.T) {
 	require.NoError(t, err)
 	var manifest ocispec.Manifest
 	require.NoError(t, json.Unmarshal(rawImageManifest, &manifest))
-	require.Equal(t, ocitemplate.RootfsMetadataVersion, manifest.Annotations[ocitemplate.AnnotationRootfsMetadata])
-	require.Equal(t, "1", manifest.Annotations[ocitemplate.AnnotationRootfsBaseLayers])
+	require.Equal(t, overlaybdtemplate.RootfsMetadataVersion, manifest.Annotations[overlaybdtemplate.AnnotationRootfsMetadata])
+	require.Equal(t, "1", manifest.Annotations[overlaybdtemplate.AnnotationRootfsBaseLayers])
 	require.Len(t, manifest.Layers, 2)
 	require.FileExists(t, filepath.Join(staged, "blobs", "sha256", manifest.Config.Digest.Encoded()))
 }
@@ -754,7 +754,7 @@ func TestCheckSquashCapacityIncludesRemoteInputsAndMergeOutput(t *testing.T) {
 	require.Error(t, checkSquashCapacity(layout, []ocispec.Descriptor{layer}, 1<<30))
 }
 
-func packRootfsAndSquash(ctx context.Context, bundle, work string, layout artifactLayout, upper *ocitemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
+func packRootfsAndSquash(ctx context.Context, bundle, work string, layout artifactLayout, upper *overlaybdtemplate.RootfsUpper, maxLayers, squashLayers int) ([]ocispec.Descriptor, error) {
 	layers, err := packRootfs(ctx, bundle, work, layout, upper)
 	if err != nil {
 		return nil, err
@@ -769,13 +769,13 @@ func TestSquashBudgetSkipsBeforeRemoteFetch(t *testing.T) {
 	require.NoError(t, err)
 	layers := []ocispec.Descriptor{{Digest: digest.FromString("base"), Size: 10}, {Digest: digest.FromString("remote"), Size: 10}, {Digest: digest.FromString("local"), Size: 10}}
 	require.NoError(t, os.WriteFile(layout.blobPath(layers[2].Digest), []byte("0123456789"), 0600))
-	upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 30, BaseLayers: 1}
+	upper := &overlaybdtemplate.RootfsUpper{VirtualSizeBytes: 1 << 30, BaseLayers: 1}
 	var free int64 = 3 << 30
 	squashAvailableBytes = func(string) (int64, error) { return free, nil }
 	require.NoError(t, checkSquashCapacity(layout, layers[1:], upper.VirtualSizeBytes))
 	free = 2 << 30 // tiny compressed inputs do not imply a tiny merge workspace
 	called := false
-	_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { called = true; return nil, errors.New("must not fetch") }, 2, "rootfs")
+	_, err = squashOnce(t.Context(), layout, layers, upper, func() (overlaybdtemplate.CredentialFunc, error) { called = true; return nil, errors.New("must not fetch") }, 2, "rootfs")
 	require.ErrorContains(t, err, "insufficient space")
 	require.False(t, called)
 	got, err := squashRootfsTail(t.Context(), layout, layers, upper, 3, 2)
@@ -796,7 +796,7 @@ func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
 			layout, _, err := createStagedArtifactLayout(t.TempDir(), "cleanup")
 			require.NoError(t, err)
 			payload := []byte("downloaded")
-			remote := ocispec.Descriptor{Digest: digest.FromBytes(payload), Size: int64(len(payload)), MediaType: ocitemplate.OverlayBDLayerMediaType}
+			remote := ocispec.Descriptor{Digest: digest.FromBytes(payload), Size: int64(len(payload)), MediaType: overlaybdtemplate.OverlayBDLayerMediaType}
 			local := ocispec.Descriptor{Digest: digest.FromString("existing"), Size: 4}
 			require.NoError(t, os.WriteFile(layout.blobPath(local.Digest), []byte("keep"), 0600))
 			var fetched atomic.Int32
@@ -814,8 +814,8 @@ func TestSquashFailureRemovesOnlyNewDownloads(t *testing.T) {
 			if failure == "fetch" {
 				layers = append(layers, ocispec.Descriptor{Digest: digest.FromString("missing"), Size: 4})
 			}
-			upper := &ocitemplate.RootfsUpper{VirtualSizeBytes: 1 << 20, BaseLayers: 1, Repository: strings.TrimPrefix(server.URL, "http://") + "/layers"}
-			_, err = squashOnce(t.Context(), layout, layers, upper, func() (ocitemplate.CredentialFunc, error) { return nil, nil }, len(layers)-1, "rootfs")
+			upper := &overlaybdtemplate.RootfsUpper{VirtualSizeBytes: 1 << 20, BaseLayers: 1, Repository: strings.TrimPrefix(server.URL, "http://") + "/layers"}
+			_, err = squashOnce(t.Context(), layout, layers, upper, func() (overlaybdtemplate.CredentialFunc, error) { return nil, nil }, len(layers)-1, "rootfs")
 			require.Error(t, err)
 			require.Positive(t, fetched.Load())
 			require.NoFileExists(t, layout.blobPath(remote.Digest))
@@ -894,16 +894,16 @@ func setupPackTestEnv(t *testing.T, commitScript string, onAdd http.HandlerFunc)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, inDiskManifest), rawManifest, 0o600))
 
-	rootfsBase = oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
-	rawUpper, err := json.Marshal(ocitemplate.RootfsUpper{
+	rootfsBase = oci.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
+	rawUpper, err := json.Marshal(overlaybdtemplate.RootfsUpper{
 		Repository:       "r.example/templates/rootfs",
 		VirtualSizeBytes: 1 << 20,
 		BaseLayers:       1,
 		Lowers:           []oci.Descriptor{rootfsBase},
 	})
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), rawUpper, 0o600))
-	for _, f := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, overlaybdtemplate.RootfsUpperName), rawUpper, 0o600))
+	for _, f := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 		require.NoError(t, os.WriteFile(filepath.Join(bundle, f), []byte("rootfs-upper"), 0o600))
 	}
 	return root, bundle, rootfsBase
@@ -982,7 +982,7 @@ esac
 	require.NoError(t, err)
 	require.Equal(t, "vmstate-from-spill", string(gotVMState))
 
-	rawSources, err := os.ReadFile(filepath.Join(global.buildOutputDir, "par_out", ocitemplate.RemoteSourcesName))
+	rawSources, err := os.ReadFile(filepath.Join(global.buildOutputDir, "par_out", overlaybdtemplate.RemoteSourcesName))
 	require.NoError(t, err)
 	var sources map[string]string
 	require.NoError(t, json.Unmarshal(rawSources, &sources))
@@ -1054,21 +1054,21 @@ printf 'merged-snapfiles-layer' > "$2"
 	writePackSnapshotFiles(t, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), "new-vmstate", "new-mem")
 	metadata, err := os.ReadFile(filepath.Join(bundle, inDiskManifest))
 	require.NoError(t, err)
-	upper := &ocitemplate.RootfsUpper{
+	upper := &overlaybdtemplate.RootfsUpper{
 		Repository:       "r.example/templates/rootfs",
 		VirtualSizeBytes: 1 << 20,
 		BaseLayers:       1,
 		Lowers:           []oci.Descriptor{rootfsBase},
 	}
 
-	snapBase := oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-base"), Size: 512}
+	snapBase := oci.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-base"), Size: 512}
 	snapLayer2Payload := []byte("snap-layer-2-payload")
 	snapLayer2 := oci.Descriptor{
-		MediaType: ocitemplate.OverlayBDLayerMediaType,
+		MediaType: overlaybdtemplate.OverlayBDLayerMediaType,
 		Digest:    digest.FromBytes(snapLayer2Payload),
 		Size:      int64(len(snapLayer2Payload)),
 	}
-	snapParent := &ocitemplate.SnapfilesParent{
+	snapParent := &overlaybdtemplate.SnapfilesParent{
 		Repository:       "r.example/templates/snapfiles",
 		VirtualSizeBytes: 1 << 30,
 		BaseLayers:       1,

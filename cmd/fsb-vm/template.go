@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // templateFile is the sole CLI input manifest (glossary: template.json).
@@ -14,7 +14,7 @@ type templateFile struct {
 	SandboxID      string                      `json:"sandbox_id"`
 	Template       templateRef                 `json:"template"`
 	Metadata       json.RawMessage             `json:"metadata,omitempty"`
-	RootfsMetadata *ocitemplate.RootfsMetadata `json:"-"`
+	RootfsMetadata *overlaybdtemplate.RootfsMetadata `json:"-"`
 }
 
 // templateRef accepts a platform reference or an explicit image pair.

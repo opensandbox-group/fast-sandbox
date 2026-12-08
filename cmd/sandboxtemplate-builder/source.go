@@ -18,7 +18,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	"fast-sandbox/internal/registryconfig"
 )
 
@@ -73,11 +73,11 @@ func (p builderRegistryPolicy) plainHTTP(reference string) bool {
 	if strings.TrimSpace(reference) == "" {
 		return false
 	}
-	rule, found := p.config.Match(strings.TrimPrefix(reference, ocitemplate.Prefix))
+	rule, found := p.config.Match(strings.TrimPrefix(reference, overlaybdtemplate.Prefix))
 	return found && rule.PlainHTTP
 }
 
-func parseOCIReference(reference string, plainHTTP bool) (name.Reference, error) {
+func parseOverlayBDReference(reference string, plainHTTP bool) (name.Reference, error) {
 	if plainHTTP {
 		return name.ParseReference(reference, name.Insecure)
 	}
@@ -85,7 +85,7 @@ func parseOCIReference(reference string, plainHTTP bool) (name.Reference, error)
 }
 
 func fetchRemoteImage(ctx context.Context, rawRef string, policy builderRegistryPolicy) (name.Reference, *remote.Descriptor, v1.Image, error) {
-	ref, err := parseOCIReference(rawRef, policy.plainHTTP(rawRef))
+	ref, err := parseOverlayBDReference(rawRef, policy.plainHTTP(rawRef))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("parse image %q: %w", rawRef, err)
 	}
@@ -165,9 +165,9 @@ func pullOCILayout(ctx context.Context, spec apiv1alpha2.SandboxTemplateSpec, wo
 	return digest, source, nil
 }
 
-// prepareOCISource reads only source metadata so fsb-vm pulls layers directly
+// prepareOverlayBDSource reads only source metadata so fsb-vm pulls layers directly
 // from the pinned platform digest without staging a local OCI layout.
-func prepareOCISource(ctx context.Context, spec apiv1alpha2.SandboxTemplateSpec, workdir string, policy builderRegistryPolicy) (string, string, error) {
+func prepareOverlayBDSource(ctx context.Context, spec apiv1alpha2.SandboxTemplateSpec, workdir string, policy builderRegistryPolicy) (string, string, error) {
 	ref, _, image, err := fetchRemoteImage(ctx, spec.Image, policy)
 	if err != nil {
 		return "", "", err

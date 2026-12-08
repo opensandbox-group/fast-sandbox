@@ -62,21 +62,21 @@ SandboxTemplate CR (format: overlaybd, publish: oci://registry/repo)
   -> patch-annotations
 ```
 
-See the [OverlayBD OCI guide](overlaybd-oci-sandboxes.md) for node-side daemon setup, credential scoping, and pool configuration.
+See the [OverlayBD guide](overlaybd-sandboxes.md) for node-side daemon setup, credential scoping, and pool configuration.
 
 ## Prerequisites and builder image
 
 | Item | Requirement |
 | --- | --- |
 | KVM build nodes | Nodes labeled `sandbox.fast.io/kvm=true` exposing `/dev/kvm` and `/dev/net/tun`; merged with the Firecracker `runtime-environments` nodeSelector when configured, then with the template's optional `sandbox.fast.io/build-node-selector` annotation |
-| Pod security | The template's namespace must allow privileged Pods so the builder can access `/dev/kvm`, `/dev/net/tun`, and loop devices (and `/dev` hostPath for OCI builds) |
+| Pod security | The template's namespace must allow privileged Pods so the builder can access `/dev/kvm`, `/dev/net/tun`, and loop devices (and `/dev` hostPath for OverlayBD builds) |
 | Runtime kernels | `firecracker-runtime` DaemonSet distributing guest kernels into `firecracker.kernelPath` (default `/opt/fast-sandbox/firecracker/kernels`) |
 | Builder RBAC | Auto-provisioned per template namespace by the controller: `sandbox-template-builder` ServiceAccount, Role (`pods/patch`), and RoleBinding |
 | Publish credentials | Secret in the template's namespace: `.dockerconfigjson` (basic auth) for OCI; `accessKeyId`, `secretAccessKey`, `endpoint`, `region` for S3 (or ambient IRSA/node credentials) |
 | Registry policy (optional) | `fast-sandbox-registry` ConfigMap in the template's namespace for per-registry `plainHTTP: true` rules |
 | Pod scheduling overlay (optional) | `fast-sandbox-builder-pod-template` ConfigMap mounted into the controller (`podSpec.yaml`) to merge `tolerations`, `affinity`, or `topologySpreadConstraints` into build Pods |
 
-Build the builder image (`build/Dockerfile.sandboxtemplate-builder`) with `make images COMPONENT=sandboxtemplate-builder`. It packages `sandboxtemplate-builder`, `fsb-guest-control`, `oci2rootfs`, the managed Firecracker bundle, `aws` CLI v2, and the shared `oci-tools` binaries (`fsb-vm`, `convertor`, OverlayBD libraries). When using a published `OCI_TOOLS_IMAGE`, pin the same digest for both `sandboxtemplate-builder` and `firecracker-runtime`.
+Build the builder image (`build/Dockerfile.sandboxtemplate-builder`) with `make images COMPONENT=sandboxtemplate-builder`. It packages `sandboxtemplate-builder`, `fsb-guest-control`, `oci2rootfs`, the managed Firecracker bundle, `aws` CLI v2, and the shared `overlaybd-tools` binaries (`fsb-vm`, `convertor`, OverlayBD libraries). When using a published `OVERLAYBD_TOOLS_IMAGE` (the legacy `OCI_TOOLS_IMAGE` spelling is still accepted), pin the same digest for both `sandboxtemplate-builder` and `firecracker-runtime`.
 
 ## Examples
 
@@ -175,7 +175,7 @@ kubectl -n fast-sandbox get sandboxtemplate ai-office-sandbox -o yaml
 - **Timeouts and retention**: Build Pods have `activeDeadlineSeconds: 7200` (2 h) and a 10-minute `Pending` timeout (failing fast if no KVM node matches). Finished Pods remain for `BuildTTL` (24 h) for log inspection before being reaped. Deleting the `SandboxTemplate` cascades to its build Pods via controller owner references.
 - **Build node selector**: The build Pod's `nodeSelector` is `sandbox.fast.io/kvm=true` merged with the selected Firecracker `runtime-environments` nodeSelector. The optional `sandbox.fast.io/build-node-selector` annotation on the `SandboxTemplate` narrows it further, for example onto the CPU family whose `SandboxPool` will restore the template (a Firecracker snapshot restores only on a CPU compatible with the host that built it). The value is a JSON object of label keys to label values, e.g. `sandbox.fast.io/build-node-selector: '{"feature.node.kubernetes.io/cpu-model.family":"25"}'`. Its entries are added on top of the runtime-environment selector and win on a key collision; `sandbox.fast.io/kvm=true` is always kept (an annotation entry for that key is ignored). A value that is not a flat JSON string map, or that holds an invalid label key or value, creates no build Pod and fails the template with condition `BuildSucceeded=False`, reason `InvalidBuildNodeSelector`; fixing the annotation retries the same generation. The annotation is read when the build Pod is created, so changing a valid annotation does not rebuild an already built generation (edit `spec` to rebuild). If no node matches, the 10-minute `Pending` timeout fails the build.
 - **Retryable store setup**: If a native template omits `output.publish` before the platform artifact store ConfigMap exists, the controller sets condition reason `ArtifactStoreUnconfigured` and retries every minute until the ConfigMap is created.
-- **Structured logs**: All key build lifecycle events print at default verbosity (`V(0)`) with per-stage aggregation to avoid noisy per-item output. Every run starts with `sandbox template build started` (pipeline, format, mode, image, kernel, machine, VMM, execd/MITM flags) and logs one `runtime injection completed` summary (guest control, injected/missing execd assets, busybox, env count/skipped count, MITM cert count, guest network). Native builds emit one `native build stage completed` (or `native build stage failed`) line per stage (`pull`, `convert`, `snapshot`, `manifest`, `publish`), `snapshot stage phases` (including `mode`, `cpuTemplate`, `freePageReporting`, `guestControlVersion`, and boot/snapshot/restore timings, plus `snapshot stage phase failed` on error), and the final `sandbox template build stages` summary; S3 upload retries are logged on occurrence and summarized under `retries`. OCI builds emit per-phase `OCI template build stage` transitions and a final `OCI template build summary`. See [Component file logging and rotation](component-logging.md) for log file placement and `alsoStderr` mirroring.
+- **Structured logs**: All key build lifecycle events print at default verbosity (`V(0)`) with per-stage aggregation to avoid noisy per-item output. Every run starts with `sandbox template build started` (pipeline, format, mode, image, kernel, machine, VMM, execd/MITM flags) and logs one `runtime injection completed` summary (guest control, injected/missing execd assets, busybox, env count/skipped count, MITM cert count, guest network). Native builds emit one `native build stage completed` (or `native build stage failed`) line per stage (`pull`, `convert`, `snapshot`, `manifest`, `publish`), `snapshot stage phases` (including `mode`, `cpuTemplate`, `freePageReporting`, `guestControlVersion`, and boot/snapshot/restore timings, plus `snapshot stage phase failed` on error), and the final `sandbox template build stages` summary; S3 upload retries are logged on occurrence and summarized under `retries`. OverlayBD builds emit per-phase `OverlayBD template build stage` transitions and a final `OverlayBD template build summary`. See [Component file logging and rotation](component-logging.md) for log file placement and `alsoStderr` mirroring.
 
 ## Published artifacts and consumption
 
@@ -201,7 +201,7 @@ Each build Pod receives a fixed UUID in `SANDBOX_TEMPLATE_BUILD_ID` (reused on P
 ### Consumer contract
 
 - **Guest network**: The builder bakes a static `eth0` (`02:00:00:00:00:01`, MTU `1500`) derived from `FAST_SANDBOX_NETWORK_CIDR` (default `172.30.0.0/24` -> guest `172.30.0.3`, gateway `172.30.0.1`). Restored sandboxes keep that guest address and swap only the host TAP. Snapshots carry no live TCP connections.
-- **Addressing**: Native consumers match `SandboxSpec.Image` byte-for-byte against `spec.image` (or `spec.indexKey`). OCI consumers pass the immutable `status.manifestRef`.
+- **Addressing**: Native consumers match `SandboxSpec.Image` byte-for-byte against `spec.image` (or `spec.indexKey`). OverlayBD consumers pass the immutable `status.manifestRef`.
 - **Resource fit**: Restored sandboxes must request at least `spec.machine.memory` (Firecracker requires exact memory size compatibility on restore).
 
 ## Local and standalone E2E testing
@@ -220,7 +220,7 @@ Standalone runs pass `SANDBOX_TEMPLATE_ALLOW_NO_PUBLISH=1` to skip S3 upload and
 
 ## See also
 
-- [OverlayBD OCI quick start](overlaybd-oci-sandboxes.md)
+- [OverlayBD quick start](overlaybd-sandboxes.md)
 - [Artifact manifest reference](artifact-manifest-reference.md)
 - [Snapshot CPU compatibility](snapshot-cpu-compatibility.md)
 - [Memory reclamation](memory-reclamation.md)

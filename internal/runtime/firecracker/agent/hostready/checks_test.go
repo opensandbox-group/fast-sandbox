@@ -38,7 +38,7 @@ func (f fakeProbes) probes(assetsDir string) Probes {
 		}
 	}
 	return Probes{
-		CheckOCI:      func(context.Context) error { return nil },
+		CheckOverlayBD:      func(context.Context) error { return nil },
 		OpenDevice:    f.openDevice,
 		StatFS:        f.statFS,
 		KernelRelease: f.kernelRelease,
@@ -210,7 +210,7 @@ func TestRunChecksRequiresXFSAndReflink(t *testing.T) {
 	}
 }
 
-func TestOCIReadinessSkipsXFSAndReflinkWithWarning(t *testing.T) {
+func TestOverlayBDReadinessSkipsXFSAndReflinkWithWarning(t *testing.T) {
 	for _, fsType := range []string{"ext4", "btrfs", "xfs"} {
 		t.Run(fsType, func(t *testing.T) {
 			probes, assets := healthyProbes(t)
@@ -221,7 +221,7 @@ func TestOCIReadinessSkipsXFSAndReflinkWithWarning(t *testing.T) {
 				t.Fatal("OCI readiness must skip the reflink probe")
 				return false, nil
 			}
-			report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: true}, probes.probes(assets))
+			report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OverlayBDEnabled: true}, probes.probes(assets))
 			require.True(t, report.Ready, report.String())
 			check := checkByName(report, "stateroot-filesystem")
 			require.Equal(t, StatusWarn, check.Status)
@@ -232,7 +232,7 @@ func TestOCIReadinessSkipsXFSAndReflinkWithWarning(t *testing.T) {
 	}
 }
 
-func TestOCIReadinessStillRequiresFilesystemAndFreeSpace(t *testing.T) {
+func TestOverlayBDReadinessStillRequiresFilesystemAndFreeSpace(t *testing.T) {
 	for _, brokenStat := range []bool{false, true} {
 		probes, assets := healthyProbes(t)
 		probes.statFS = func(string) (FsStat, error) {
@@ -241,7 +241,7 @@ func TestOCIReadinessStillRequiresFilesystemAndFreeSpace(t *testing.T) {
 			}
 			return FsStat{Type: "ext4", FreeBytes: 1 << 30, TotalBytes: 100 << 30}, nil
 		}
-		report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: true}, probes.probes(assets))
+		report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OverlayBDEnabled: true}, probes.probes(assets))
 		require.False(t, report.Ready)
 		require.Equal(t, StatusFail, checkByName(report, "stateroot-filesystem").Status)
 	}
@@ -318,12 +318,12 @@ func TestParseBytes(t *testing.T) {
 	}
 }
 
-func TestOCIDaemonFailureBlocksOnlyEnabledNodes(t *testing.T) {
+func TestOverlayBDDaemonFailureBlocksOnlyEnabledNodes(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		fake, assets := healthyProbes(t)
 		probes := fake.probes(assets)
-		probes.CheckOCI = func(context.Context) error { return errors.New("daemon unavailable") }
-		report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: enabled}, probes)
+		probes.CheckOverlayBD = func(context.Context) error { return errors.New("daemon unavailable") }
+		report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OverlayBDEnabled: enabled}, probes)
 		require.Equal(t, !enabled, report.Ready, report.String())
 		if enabled {
 			require.Equal(t, StatusFail, checkByName(report, "oci-runtime").Status)
@@ -331,7 +331,7 @@ func TestOCIDaemonFailureBlocksOnlyEnabledNodes(t *testing.T) {
 	}
 }
 
-func TestCheckOCISocketRetriesAcrossDaemonRestart(t *testing.T) {
+func TestCheckOverlayBDSocketRetriesAcrossDaemonRestart(t *testing.T) {
 	// Keep the Unix socket path short to stay within macOS's 104-byte sun_path limit.
 	dir, err := os.MkdirTemp("/tmp", "fsb-ublkd-*")
 	require.NoError(t, err)
@@ -362,20 +362,20 @@ func TestCheckOCISocketRetriesAcrossDaemonRestart(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	require.NoError(t, checkOCISocket(ctx, socket))
+	require.NoError(t, checkOverlayBDSocket(ctx, socket))
 }
 
-func TestRunChecksSizesOCIDeadlineToRecoveryWindow(t *testing.T) {
+func TestRunChecksSizesOverlayBDDeadlineToRecoveryWindow(t *testing.T) {
 	fake, assets := healthyProbes(t)
 	probes := fake.probes(assets)
 	var observed time.Duration
-	probes.CheckOCI = func(ctx context.Context) error {
+	probes.CheckOverlayBD = func(ctx context.Context) error {
 		deadline, ok := ctx.Deadline()
 		require.True(t, ok, "OCI probe context must carry a deadline")
 		observed = time.Until(deadline)
 		return nil
 	}
-	report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: true}, probes)
+	report := RunChecks(CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OverlayBDEnabled: true}, probes)
 	require.True(t, report.Ready, report.String())
-	require.Greater(t, observed, DefaultOCICheckTimeout-5*time.Second)
+	require.Greater(t, observed, DefaultOverlayBDCheckTimeout-5*time.Second)
 }

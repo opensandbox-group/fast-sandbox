@@ -34,7 +34,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/artifactstore"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	"fast-sandbox/internal/registryconfig"
 	"fast-sandbox/internal/runtimeenv"
 )
@@ -552,13 +552,13 @@ func (r *SandboxTemplateReconciler) effectiveOutput(output apiv1alpha2.OutputSpe
 	}
 	if strings.HasPrefix(output.Publish, "oci://") {
 		if output.Format != apiv1alpha2.ArtifactFormatOverlayBD {
-			return output, fmt.Errorf("OCI templates require overlaybd format")
+			return output, fmt.Errorf("OverlayBD templates require overlaybd format")
 		}
-		if err := ocitemplate.ValidatePublishRepository(output.Publish); err != nil {
+		if err := overlaybdtemplate.ValidatePublishRepository(output.Publish); err != nil {
 			return output, err
 		}
 		if output.PublishSecretRef == nil || strings.TrimSpace(output.PublishSecretRef.Name) == "" {
-			return output, fmt.Errorf("OCI templates require output.publishSecretRef with a Secret name containing .dockerconfigjson")
+			return output, fmt.Errorf("OverlayBD templates require output.publishSecretRef with a Secret name containing .dockerconfigjson")
 		}
 		return output, nil
 	}

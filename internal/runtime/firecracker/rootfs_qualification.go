@@ -40,7 +40,7 @@ func (d *Driver) rootfsQualificationSources(state *SandboxState, m artifacts.VMM
 	managed := state.VMM.IsManaged(d.config.VMMDir)
 	return rootfsQualificationSources{
 		KernelSHA256: m.Kernel.SHA256, ManagedVMM: managed,
-		OverlayBDBundle:  filepath.Join(runtimecatalog.OCIToolsDir, "current"),
+		OverlayBDBundle:  filepath.Join(runtimecatalog.OverlayBDToolsDir, "current"),
 		StandardTopology: managed && filepath.Clean(d.config.VMMDir) == firecrackervmm.DefaultDir && filepath.Clean(d.config.StateRoot) == runtimecatalog.FirecrackerStateRootDir,
 	}
 }

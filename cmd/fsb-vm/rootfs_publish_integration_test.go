@@ -20,7 +20,7 @@ import (
 	"oras.land/oras-go/v2/registry/remote/retry"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // Requires real OverlayBD tools and an upper copy captured by the external lab.
@@ -50,7 +50,7 @@ func TestRootfsPackPublishIntegration(t *testing.T) {
 	global.credFile = filepath.Join(root, "credentials.json")
 	bundle := filepath.Join(root, "bundle")
 	require.NoError(t, os.Mkdir(bundle, 0700))
-	for _, entry := range []struct{ source, target string }{{"data", ocitemplate.UpperDataName}, {"index", ocitemplate.UpperIndexName}} {
+	for _, entry := range []struct{ source, target string }{{"data", overlaybdtemplate.UpperDataName}, {"index", overlaybdtemplate.UpperIndexName}} {
 		require.NoError(t, copyFile(filepath.Join(source, entry.source), filepath.Join(bundle, entry.target), 0600))
 	}
 	kernel := os.Getenv("FSB_TEST_PACK_BOOT_KERNEL")
@@ -73,16 +73,16 @@ func TestRootfsPackPublishIntegration(t *testing.T) {
 		require.NoError(t, err, string(output))
 		payload, err = os.ReadFile(compressed)
 		require.NoError(t, err)
-		desc = oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromBytes(payload), Size: int64(len(payload))}
+		desc = oci.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromBytes(payload), Size: int64(len(payload))}
 	} else {
 		baseData, baseIndex, baseLayer := filepath.Join(root, "base.data"), filepath.Join(root, "base.index"), filepath.Join(root, "base.zfile")
-		// The source test disk has no remote parent; create an equivalent immutable zero-filled base to verify OCI transfer of the real upper.
+		// The source test disk has no remote parent; create an equivalent immutable zero-filled base to verify OverlayBD transfer of the real upper.
 		require.NoError(t, createHybridUpper(t.Context(), global.overlaybdCreate, baseData, baseIndex, 1))
 		_, err := commitLayer(t.Context(), baseData, baseIndex, baseLayer, true)
 		require.NoError(t, err)
 		payload, err = os.ReadFile(baseLayer)
 		require.NoError(t, err)
-		desc = oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromBytes(payload), Size: int64(len(payload))}
+		desc = oci.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromBytes(payload), Size: int64(len(payload))}
 	}
 	server := httptest.NewServer(registrytest.New())
 	global.plainHTTP = true
@@ -91,13 +91,13 @@ func TestRootfsPackPublishIntegration(t *testing.T) {
 	retry.DefaultClient = server.Client()
 	defer func() { retry.DefaultClient = oldClient }()
 	repository := strings.TrimPrefix(server.URL, "http://") + "/rootfs/base"
-	repo, _, err := ocitemplate.Repository(repository+":base", nil, ocitemplate.WithPlainHTTP(true))
+	repo, _, err := overlaybdtemplate.Repository(repository+":base", nil, overlaybdtemplate.WithPlainHTTP(true))
 	require.NoError(t, err)
 	require.NoError(t, repo.Blobs().Push(t.Context(), desc, bytes.NewReader(payload)))
-	upper := ocitemplate.RootfsUpper{Repository: repository, VirtualSizeBytes: 1 << 30, Lowers: []oci.Descriptor{desc}, BaseLayers: 1}
+	upper := overlaybdtemplate.RootfsUpper{Repository: repository, VirtualSizeBytes: 1 << 30, Lowers: []oci.Descriptor{desc}, BaseLayers: 1}
 	raw, err := json.Marshal(upper)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), raw, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, overlaybdtemplate.RootfsUpperName), raw, 0600))
 	m := rootfsBootManifest()
 	m.Machine.MemoryMiB = 256
 	m.Machine.RootfsSizeMiB = 1024
@@ -117,11 +117,11 @@ func TestRootfsPackPublishIntegration(t *testing.T) {
 	command := newPushCommand()
 	command.SetArgs([]string{"--artifact-dir", filepath.Join(global.buildOutputDir, "rootfs_test"), "--destination", destination, "--metadata-file", filepath.Join(bundle, "manifest.json"), "--auth-file", auth})
 	require.NoError(t, command.Execute())
-	target, ref, err := ocitemplate.Repository(destination, nil, ocitemplate.WithPlainHTTP(true))
+	target, ref, err := overlaybdtemplate.Repository(destination, nil, overlaybdtemplate.WithPlainHTTP(true))
 	require.NoError(t, err)
-	resolved, err := ocitemplate.ResolveFrom(t.Context(), ref, target)
+	resolved, err := overlaybdtemplate.ResolveFrom(t.Context(), ref, target)
 	require.NoError(t, err)
-	pair, err := ocitemplate.Decode(resolved)
+	pair, err := overlaybdtemplate.Decode(resolved)
 	require.NoError(t, err)
 	require.NotNil(t, pair.Metadata)
 	require.Empty(t, pair.Snapfiles)
@@ -131,7 +131,7 @@ func TestRootfsPackPublishIntegration(t *testing.T) {
 	require.Equal(t, pair.Rootfs, named.rootfsRef())
 	require.Empty(t, named.snapfilesRef())
 	// Read the rootfs layers back from the registry before downstream device validation.
-	remote, parsed, err := ocitemplate.Repository(pair.Rootfs, nil, ocitemplate.WithPlainHTTP(true))
+	remote, parsed, err := overlaybdtemplate.Repository(pair.Rootfs, nil, overlaybdtemplate.WithPlainHTTP(true))
 	require.NoError(t, err)
 	md, err := remote.Resolve(t.Context(), parsed.Reference)
 	require.NoError(t, err)

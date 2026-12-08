@@ -27,7 +27,7 @@ import (
 	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -122,7 +122,7 @@ func TestCreateSandboxSnapshotReplaysIdempotently(t *testing.T) {
 	require.Len(t, list.Items, 1, "replay must not persist a second object")
 }
 
-func TestCreateOCISnapshotWithoutTemplateName(t *testing.T) {
+func TestCreateOverlayBDSnapshotWithoutTemplateName(t *testing.T) {
 	server, k8sClient, _ := newSnapshotServer(t)
 	for _, name := range []string{"sandbox-a", "sandbox-b"} {
 		var sandbox apiv1alpha2.Sandbox
@@ -133,7 +133,7 @@ func TestCreateOCISnapshotWithoutTemplateName(t *testing.T) {
 		request.Sandbox.NamespacedName.Name = name
 		request.Sandbox.ExpectedUid = string(sandbox.UID)
 		response, err := server.CreateSandboxSnapshot(t.Context(), request)
-		require.NoError(t, err, "independent unnamed OCI snapshots must not share a template-name fence")
+		require.NoError(t, err, "independent unnamed OverlayBD snapshots must not share a template-name fence")
 		require.NotEmpty(t, response.Snapshot.SnapshotId)
 		require.Empty(t, response.Snapshot.TemplateName)
 	}
@@ -186,9 +186,9 @@ func TestCreateSandboxSnapshotRejectsUnknownMode(t *testing.T) {
 
 func TestCreateSandboxSnapshotRootfsOnlyForNativeRequiresCapability(t *testing.T) {
 	// Version skew, confirmed: the assigned fastlet observed a heartbeat and
-	// advertises only the OCI rootfs-only capability (an old build without
+	// advertises only the OverlayBD rootfs-only capability (an old build without
 	// native capture support). The gate is the same capability fence as the
-	// OCI path: deterministic Unimplemented, the one-shot object terminates
+	// OverlayBD path: deterministic Unimplemented, the one-shot object terminates
 	// Failed, and no dispatch ever reaches the fastlet.
 	server, k8sClient, fastlet := newSnapshotServer(t)
 	markFastletObserved(t, server, []string{fastletapi.CapabilityRootfsOnlySnapshots})
@@ -209,7 +209,7 @@ func TestCreateSandboxSnapshotRootfsOnlyForNativeRequiresCapability(t *testing.T
 
 func TestCreateSandboxSnapshotRootfsOnlyForNative(t *testing.T) {
 	// Native (S3 artifact) sandboxes follow the same capability-based gate
-	// as the OCI path: an assigned fastlet advertising the native rootfs-only
+	// as the OverlayBD path: an assigned fastlet advertising the native rootfs-only
 	// capability accepts the request, the intent is persisted, and the
 	// dispatch carries the RootfsOnly mode.
 	server, k8sClient, fastlet := newSnapshotServer(t)
@@ -237,9 +237,9 @@ func TestCreateSandboxSnapshotRootfsOnlyForNative(t *testing.T) {
 	require.Equal(t, fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY, response.Snapshot.Mode)
 }
 
-func TestCreateSandboxSnapshotRootfsOnlyForOCI(t *testing.T) {
+func TestCreateSandboxSnapshotRootfsOnlyForOverlayBD(t *testing.T) {
 	server, k8sClient, fastlet := newSnapshotServer(t)
-	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	setSandboxImage(t, server, "sandbox-a", overlaybdtemplate.Prefix+"r.example/ns/template:base")
 	grantRootfsOnlyCapability(t, server)
 
 	request := snapshotModeRequest("snap-rootfs", "", fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY)
@@ -286,7 +286,7 @@ func TestCreateSandboxSnapshotRootfsOnlyRequiresFastletCapability(t *testing.T) 
 	// Failed — the fastlet can never silently produce a Full artifact from a
 	// RootfsOnly request.
 	server, k8sClient, fastlet := newSnapshotServer(t)
-	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	setSandboxImage(t, server, "sandbox-a", overlaybdtemplate.Prefix+"r.example/ns/template:base")
 	markFastletObserved(t, server, nil)
 
 	_, err := server.CreateSandboxSnapshot(t.Context(), snapshotModeRequest("snap-rootfs", "", fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY))
@@ -309,7 +309,7 @@ func TestCreateSandboxSnapshotUnobservedCapabilityStaysPendingUntilHeartbeat(t *
 	// intent must stay Pending (retryable), and the same request_id must
 	// dispatch once the capable heartbeat lands.
 	server, k8sClient, fastlet := newSnapshotServer(t)
-	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	setSandboxImage(t, server, "sandbox-a", overlaybdtemplate.Prefix+"r.example/ns/template:base")
 
 	request := snapshotModeRequest("snap-rootfs", "", fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY)
 	response, err := server.CreateSandboxSnapshot(t.Context(), request)
@@ -351,7 +351,7 @@ func TestSnapshotSpecHashNormalizesFullMode(t *testing.T) {
 
 func TestCreateSandboxSnapshotModeChangingReplayRejected(t *testing.T) {
 	server, k8sClient, _ := newSnapshotServer(t)
-	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	setSandboxImage(t, server, "sandbox-a", overlaybdtemplate.Prefix+"r.example/ns/template:base")
 	grantRootfsOnlyCapability(t, server)
 
 	// A legacy (absent-mode) request accepted first.
@@ -366,7 +366,7 @@ func TestCreateSandboxSnapshotModeChangingReplayRejected(t *testing.T) {
 	require.ErrorContains(t, err, "belongs to another snapshot intent")
 
 	// The drift fence also holds in the other direction.
-	setSandboxImage(t, server, "sandbox-b", ocitemplate.Prefix+"r.example/ns/template:base")
+	setSandboxImage(t, server, "sandbox-b", overlaybdtemplate.Prefix+"r.example/ns/template:base")
 	request := snapshotModeRequest("snap-b", "", fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY)
 	request.Sandbox.NamespacedName.Name = "sandbox-b"
 	request.Sandbox.ExpectedUid = "sandbox-uid-b"
@@ -732,11 +732,11 @@ func TestCreateSandboxSnapshotPersistsRequestTraceForControllerTrigger(t *testin
 
 func TestCreateSandboxSnapshotReturnsSynchronouslyAtPublishingLocalConsumable(t *testing.T) {
 	server, k8sClient, fastlet := newSnapshotServer(t)
-	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	setSandboxImage(t, server, "sandbox-a", overlaybdtemplate.Prefix+"r.example/ns/template:base")
 	grantRootfsOnlyCapability(t, server)
 
 	digest := strings.Repeat("a", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/template@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/template@sha256:" + digest
 	fastlet.mu.Lock()
 	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{
 		SnapshotID:      "snap-local-pub",
@@ -866,9 +866,9 @@ func TestCreateSandboxSnapshotFailedReturnsErrorNotFakeSuccess(t *testing.T) {
 
 func TestCreateSandboxSnapshotContextTimeoutPreservesIntentAndReplayConverges(t *testing.T) {
 	server, k8sClient, fastlet := newSnapshotServer(t)
-	setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+	setSandboxImage(t, server, "sandbox-a", overlaybdtemplate.Prefix+"r.example/ns/template:base")
 	digest := strings.Repeat("d", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/template@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/template@sha256:" + digest
 
 	fastlet.mu.Lock()
 	fastlet.snapshotStatus = &fastletapi.SnapshotStatus{

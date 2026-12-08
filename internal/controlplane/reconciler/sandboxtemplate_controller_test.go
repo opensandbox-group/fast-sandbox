@@ -1085,8 +1085,8 @@ func TestSandboxTemplateReconcileDefaultsMitmCertificateKey(t *testing.T) {
 	t.Fatalf("expected a mitm-certificate secret volume, got %+v", pods[0].Spec.Volumes)
 }
 
-func TestSandboxTemplateOCIOutputAndDeviceMount(t *testing.T) {
-	template := newSandboxTemplate("default", "oci-template")
+func TestSandboxTemplateOverlayBDOutputAndDeviceMount(t *testing.T) {
+	template := newSandboxTemplate("default", "overlaybd-template")
 	template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
 	template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
 	template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "registry"}
@@ -1109,12 +1109,12 @@ func TestSandboxTemplateOCIOutputAndDeviceMount(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatal("OCI builder must see dynamically created host ublk devices")
+		t.Fatal("OverlayBD builder must see dynamically created host ublk devices")
 	}
 	requireComponentLogging(t, &pod.Spec, "build")
 	output.Format = apiv1alpha2.ArtifactFormatNative
 	if _, err = r.effectiveOutput(output, "s3://native/store"); err == nil {
-		t.Fatal("native OCI output must fail")
+		t.Fatal("native OverlayBD output must fail")
 	}
 }
 
@@ -1127,7 +1127,7 @@ func TestOutputFormatMismatchFailsBeforeCreatingPod(t *testing.T) {
 	}{
 		{"overlaybd-s3", apiv1alpha2.ArtifactFormatOverlayBD, "s3://bucket/sandbox-images/", "overlaybd requires output.publish=oci://"},
 		{"overlaybd-default-store", apiv1alpha2.ArtifactFormatOverlayBD, "", "overlaybd requires output.publish=oci://"},
-		{"native-oci", apiv1alpha2.ArtifactFormatNative, "oci://registry.example.com/templates/alpine", "OCI templates require overlaybd format"},
+		{"native-oci", apiv1alpha2.ArtifactFormatNative, "oci://registry.example.com/templates/alpine", "OverlayBD templates require overlaybd format"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			template := newSandboxTemplate("default", "overlaybd-s3")
@@ -1154,10 +1154,10 @@ func TestOutputFormatMismatchFailsBeforeCreatingPod(t *testing.T) {
 	}
 }
 
-func TestOCIMissingPublishSecretFailsBeforeCreatingPod(t *testing.T) {
+func TestOverlayBDMissingPublishSecretFailsBeforeCreatingPod(t *testing.T) {
 	for _, name := range []string{"nil", "", "  "} {
 		t.Run(name, func(t *testing.T) {
-			template := newSandboxTemplate("default", "oci-no-secret")
+			template := newSandboxTemplate("default", "overlaybd-no-secret")
 			template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
 			template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
 			if name != "nil" {
@@ -1177,15 +1177,15 @@ func TestOCIMissingPublishSecretFailsBeforeCreatingPod(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(pods.Items) != 0 {
-				t.Fatal("invalid OCI output launched a Pod")
+				t.Fatal("invalid OverlayBD output launched a Pod")
 			}
 		})
 	}
 }
 
-func TestOCITemplateBuildUUIDPersistsPerPodAndChangesOnRebuild(t *testing.T) {
+func TestOverlayBDTemplateBuildUUIDPersistsPerPodAndChangesOnRebuild(t *testing.T) {
 	ctx := context.Background()
-	template := newSandboxTemplate("default", "oci-rebuild")
+	template := newSandboxTemplate("default", "overlaybd-rebuild")
 	template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
 	template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
 	template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "registry"}
@@ -1228,10 +1228,10 @@ func TestOCITemplateBuildUUIDPersistsPerPodAndChangesOnRebuild(t *testing.T) {
 	require.Equal(t, second, readID(&updated))
 }
 
-func TestOCIInvalidPublishFailsBeforeCreatingPod(t *testing.T) {
+func TestOverlayBDInvalidPublishFailsBeforeCreatingPod(t *testing.T) {
 	for _, publish := range []string{"oci://registry.example.com/templates:tag", "oci://registry.example.com/templates@sha256:" + strings.Repeat("a", 64), "oci://registry.example.com/", "oci://registry.example.com/templates:"} {
 		t.Run(publish, func(t *testing.T) {
-			template := newSandboxTemplate("default", "oci-invalid-target")
+			template := newSandboxTemplate("default", "overlaybd-invalid-target")
 			template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
 			template.Spec.Output.Publish = publish
 			template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "registry"}
@@ -1251,7 +1251,7 @@ func TestOCIInvalidPublishFailsBeforeCreatingPod(t *testing.T) {
 }
 
 func TestBuildPodMountsOptionalRegistryConfigMap(t *testing.T) {
-	template := newSandboxTemplate("default", "oci-plain-http-mount")
+	template := newSandboxTemplate("default", "overlaybd-plain-http-mount")
 	template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
 	template.Spec.Output.Publish = "oci://opensandbox-bench-registry.default.svc:5000/templates"
 	template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "registry"}

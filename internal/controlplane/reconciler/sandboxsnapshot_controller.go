@@ -27,7 +27,7 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 )
@@ -36,7 +36,7 @@ const (
 	// SnapshotManifestRefIndex indexes SandboxSnapshot objects by
 	// status.manifestRef on the informer cache for O(1) affinity lookups.
 	SnapshotManifestRefIndex = "status.manifestRef"
-	// SandboxSnapshotFinalizerName gates object deletion on published OCI
+	// SandboxSnapshotFinalizerName gates object deletion on published OverlayBD
 	// artifact deletion and best-effort node-local cleanup.
 	SandboxSnapshotFinalizerName = assignment.SnapshotCleanupFinalizer
 	// SnapshotObservationPollInterval drives the observe loop of a running
@@ -426,7 +426,7 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 	}
 	// projectObservation updates this copy from the successful status write;
 	// a cached re-read here could still omit the just-published reference.
-	if err := r.deletePublishedOCISnapshot(ctx, snapshot); err != nil {
+	if err := r.deletePublishedOverlayBDSnapshot(ctx, snapshot); err != nil {
 		return ctrl.Result{RequeueAfter: SnapshotRetryInterval}, err
 	}
 	// Node-local leftovers remain best-effort; remote artifact deletion above
@@ -472,11 +472,11 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 
 // Remote cleanup belongs to the controller, not to the source VM's Fastlet:
 // the source and its node may already be gone when the snapshot is deleted.
-func (r *SandboxSnapshotReconciler) deletePublishedOCISnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) error {
-	if !strings.HasPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix) {
+func (r *SandboxSnapshotReconciler) deletePublishedOverlayBDSnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) error {
+	if !strings.HasPrefix(snapshot.Status.ManifestRef, overlaybdtemplate.Prefix) {
 		return nil
 	}
-	if err := ocitemplate.ValidateDigestReference(snapshot.Status.ManifestRef, snapshot.Status.ArtifactDigest); err != nil {
+	if err := overlaybdtemplate.ValidateDigestReference(snapshot.Status.ManifestRef, snapshot.Status.ArtifactDigest); err != nil {
 		return err
 	}
 	pool := snapshot.Annotations[assignment.AnnotationSnapshotPoolRef]
@@ -496,13 +496,13 @@ func (r *SandboxSnapshotReconciler) deletePublishedOCISnapshot(ctx context.Conte
 		if value.WriteUsername != "" {
 			value.Username, value.Password, value.IdentityToken = value.WriteUsername, value.WritePassword, ""
 		}
-		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
+		return overlaybdtemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
 	}
-	var deleteOptions []ocitemplate.RepositoryOption
-	if matched, ok := compiled.Match(strings.TrimPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix)); ok && matched.PlainHTTP {
-		deleteOptions = append(deleteOptions, ocitemplate.WithPlainHTTP(true))
+	var deleteOptions []overlaybdtemplate.RepositoryOption
+	if matched, ok := compiled.Match(strings.TrimPrefix(snapshot.Status.ManifestRef, overlaybdtemplate.Prefix)); ok && matched.PlainHTTP {
+		deleteOptions = append(deleteOptions, overlaybdtemplate.WithPlainHTTP(true))
 	}
-	return ocitemplate.DeletePair(ctx, snapshot.Status.ManifestRef, snapshot.Status.SnapshotID, credentials, deleteOptions...)
+	return overlaybdtemplate.DeletePair(ctx, snapshot.Status.ManifestRef, snapshot.Status.SnapshotID, credentials, deleteOptions...)
 }
 
 // waitSnapshotTerminal reports whether the in-flight task reached a terminal

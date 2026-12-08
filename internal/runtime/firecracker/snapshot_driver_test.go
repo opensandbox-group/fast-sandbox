@@ -321,7 +321,7 @@ func TestCreateSnapshotReclaimsCheckpointCacheBeforePause(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "fsb-vm"), []byte(script), 0700))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("BLOB_GC_TEST_ARGS", argsFile)
-			t.Setenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES", "0")
+			t.Setenv("FAST_SANDBOX_OVERLAYBD_BLOB_CACHE_SIZE_BYTES", "0")
 			fixture.driver.snapshotFree = func(root string) int64 {
 				require.Equal(t, fixture.stateRoot, root)
 				require.Empty(t, fixture.server.snapshotDumps, "capacity recovery must finish before capture")
@@ -427,7 +427,7 @@ func TestAssembleSnapshotManifestPrefersCheckpointLineage(t *testing.T) {
 	for _, name := range []string{"rootfs.ext4", "vmstate.snap", "memory.snap"} {
 		require.NoError(t, os.WriteFile(filepath.Join(staging, name), []byte("data-"+name), 0o640))
 	}
-	size, err := assembleSnapshotManifest(fixture.stateRoot, fixture.driver.ociRoot(), staging, dir, fastletapi.SnapshotKindCheckpoint)
+	size, err := assembleSnapshotManifest(fixture.stateRoot, fixture.driver.overlaybdRoot(), staging, dir, fastletapi.SnapshotKindCheckpoint)
 	require.NoError(t, err)
 	require.Positive(t, size)
 
@@ -472,7 +472,7 @@ func TestAssembleSnapshotManifestDropsInheritedEgressVaultMarker(t *testing.T) {
 	for _, name := range []string{"rootfs.ext4", "vmstate.snap", "memory.snap"} {
 		require.NoError(t, os.WriteFile(filepath.Join(staging, name), []byte("data-"+name), 0o640))
 	}
-	_, err = assembleSnapshotManifest(fixture.stateRoot, fixture.driver.ociRoot(), staging, dir, fastletapi.SnapshotKindCheckpoint)
+	_, err = assembleSnapshotManifest(fixture.stateRoot, fixture.driver.overlaybdRoot(), staging, dir, fastletapi.SnapshotKindCheckpoint)
 	require.NoError(t, err)
 
 	payload, err := os.ReadFile(filepath.Join(staging, "manifest.json"))
@@ -1260,7 +1260,7 @@ func TestDeleteSandboxRecordsResourceCleanupSpans(t *testing.T) {
 	for _, name := range []string{
 		"fastlet.firecracker.delete.kill_vm",
 		"fastlet.firecracker.delete.network_release",
-		"fastlet.firecracker.delete.oci_release",
+		"fastlet.firecracker.delete.overlaybd_release",
 	} {
 		recorded := spans.Named(name)
 		require.Len(t, recorded, 1, "expected one %s span", name)

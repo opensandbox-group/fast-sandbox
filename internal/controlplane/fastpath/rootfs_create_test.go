@@ -14,13 +14,13 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 func TestCreateRootfsSandboxPublishingLocalConsumableHardAffinity(t *testing.T) {
 	digest := strings.Repeat("a", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-rootfs-pub", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
@@ -82,7 +82,7 @@ func TestCreateRootfsSandboxPublishingLocalConsumableHardAffinity(t *testing.T) 
 
 func TestCreateRootfsSandboxSucceededUsesSoftAffinityAndFallsBack(t *testing.T) {
 	digest := strings.Repeat("b", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-rootfs-done", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
@@ -135,7 +135,7 @@ func TestCreateRootfsSandboxSucceededUsesSoftAffinityAndFallsBack(t *testing.T) 
 
 func TestCreateRootfsSandboxRejectsNonConsumableOrDeletingSnapshots(t *testing.T) {
 	digest := strings.Repeat("c", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	now := metav1.Now()
 	cases := []struct {
 		name     string

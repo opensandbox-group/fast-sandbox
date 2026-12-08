@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"oras.land/oras-go/v2/content"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func TestPrewarmEntryPoint(t *testing.T) {
@@ -63,10 +63,10 @@ func TestPrewarmCachesPairForOfflineCreate(t *testing.T) {
 			}
 			output, err := invokePrewarm(t, global.manifestCacheDir, input, config)
 			require.NoError(t, err, output)
-			ref := strings.TrimPrefix(reference, ocitemplate.Prefix)
+			ref := strings.TrimPrefix(reference, overlaybdtemplate.Prefix)
 			envelope, err := os.ReadFile(testManifestCachePath(t, ref, config) + ".template")
 			require.NoError(t, err)
-			pair, err := ocitemplate.Decode(envelope)
+			pair, err := overlaybdtemplate.Decode(envelope)
 			require.NoError(t, err)
 			require.Equal(t, ref, pair.Snapfiles)
 			for _, image := range pair.ImageRefs() {
@@ -83,14 +83,14 @@ func TestPrewarmRootfsConfigAndMovingTag(t *testing.T) {
 	global.manifestCacheDir = t.TempDir()
 	vm, err := json.Marshal(rootfsBootManifest())
 	require.NoError(t, err)
-	configPayload, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), vm, nil)
+	configPayload, err := overlaybdtemplate.EncodeRootfsConfig(minimalImageConfig(), vm, nil)
 	require.NoError(t, err)
 	configDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, configPayload)
 	newManifest := func(layer string) []byte {
 		var manifest oci.Manifest
 		require.NoError(t, json.Unmarshal(cacheTestManifest(t, layer), &manifest))
 		manifest.Config = configDesc
-		manifest.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+		manifest.Annotations = map[string]string{overlaybdtemplate.AnnotationRootfsMetadata: overlaybdtemplate.RootfsMetadataVersion}
 		raw, err := json.Marshal(manifest)
 		require.NoError(t, err)
 		return raw
@@ -129,7 +129,7 @@ func TestPrewarmRootfsConfigAndMovingTag(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	repository := strings.TrimPrefix(server.URL, "http://") + "/team/template"
-	tag := ocitemplate.Prefix + repository + ":latest"
+	tag := overlaybdtemplate.Prefix + repository + ":latest"
 	config := dockerConfig{}
 	configRef := repository + "@" + configDesc.Digest.String()
 	corruptConfig.Store(true)
@@ -156,7 +156,7 @@ func TestPrewarmRootfsConfigAndMovingTag(t *testing.T) {
 	require.Greater(t, tagRequests.Load(), beforeTag)
 	require.Equal(t, beforeConfig, configFetches.Load(), "unchanged config digest should be reused")
 	assertPrewarmedDigest(t, secondRef, config)
-	template := assertOfflinePrewarmAndCreate(t, ocitemplate.Prefix+secondRef, config, server.Close)
+	template := assertOfflinePrewarmAndCreate(t, overlaybdtemplate.Prefix+secondRef, config, server.Close)
 	require.Empty(t, template.snapfilesRef())
 	require.NotNil(t, template.RootfsMetadata)
 	require.JSONEq(t, string(vm), string(template.RootfsMetadata.Manifest))
@@ -168,7 +168,7 @@ func TestPrewarmOmitsRegistryRedirectCredentials(t *testing.T) {
 	var manifest oci.Manifest
 	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "rootfs"), &manifest))
 	manifest.Config = configDesc
-	manifest.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	manifest.Annotations = map[string]string{overlaybdtemplate.AnnotationRootfsMetadata: overlaybdtemplate.RootfsMetadataVersion}
 	raw, err := json.Marshal(manifest)
 	require.NoError(t, err)
 	desc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, raw)
@@ -195,11 +195,11 @@ func TestPrewarmOmitsRegistryRedirectCredentials(t *testing.T) {
 	}))
 	t.Cleanup(registry.Close)
 
-	reference := ocitemplate.Prefix + strings.TrimPrefix(registry.URL, "http://") + "/team/template@" + desc.Digest.String()
+	reference := overlaybdtemplate.Prefix + strings.TrimPrefix(registry.URL, "http://") + "/team/template@" + desc.Digest.String()
 	output, err := invokePrewarm(t, t.TempDir(), reference, dockerConfig{})
 	require.Error(t, err)
 	require.Positive(t, redirects.Load())
-	require.Contains(t, output, "prepare OCI template metadata: could not read or validate OCI metadata")
+	require.Contains(t, output, "prepare OverlayBD template metadata: could not read or validate OverlayBD metadata")
 	require.NotContains(t, output, blob.URL)
 	require.NotContains(t, output, signature)
 }
@@ -212,13 +212,13 @@ func TestPrewarmRejectsOversizedPairedRootfsWithoutEvicting(t *testing.T) {
 			goodRef, goodConfig, _, closeGoodRegistry := templateRegistry(t)
 			output, err := invokePrewarm(t, global.manifestCacheDir, goodRef, goodConfig)
 			require.NoError(t, err, output)
-			goodPath := testManifestCachePath(t, strings.TrimPrefix(goodRef, ocitemplate.Prefix), goodConfig)
+			goodPath := testManifestCachePath(t, strings.TrimPrefix(goodRef, overlaybdtemplate.Prefix), goodConfig)
 
-			rootRaw := append(cacheTestManifest(t, "rootfs"), bytes.Repeat([]byte(" "), ocitemplate.MaxMetadataBytes)...)
+			rootRaw := append(cacheTestManifest(t, "rootfs"), bytes.Repeat([]byte(" "), overlaybdtemplate.MaxMetadataBytes)...)
 			rootDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, rootRaw)
 			var snap oci.Manifest
 			require.NoError(t, json.Unmarshal(cacheTestManifest(t, "snapfiles"), &snap))
-			snap.Annotations = map[string]string{ocitemplate.AnnotationTemplateID: "build"}
+			snap.Annotations = map[string]string{overlaybdtemplate.AnnotationTemplateID: "build"}
 			snapRaw, err := json.Marshal(snap)
 			require.NoError(t, err)
 			snapDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, snapRaw)
@@ -242,7 +242,7 @@ func TestPrewarmRejectsOversizedPairedRootfsWithoutEvicting(t *testing.T) {
 			rootPath := testManifestCachePath(t, repository+"@"+rootDesc.Digest.String(), dockerConfig{})
 			if cached {
 				// Simulate metadata already populated by Create before prewarm.
-				template := templateFile{Template: templateRef{Reference: ocitemplate.Prefix + snapRef}}
+				template := templateFile{Template: templateRef{Reference: overlaybdtemplate.Prefix + snapRef}}
 				require.NoError(t, resolveTemplate(t.Context(), &template, dockerConfig{}))
 				require.NoError(t, os.WriteFile(rootPath, rootRaw, 0600))
 			}
@@ -267,7 +267,7 @@ func TestPrewarmRejectsOversizedPairedRootfsWithoutEvicting(t *testing.T) {
 			old := time.Unix(100, 0)
 			require.NoError(t, os.Chtimes(goodPath, old, old))
 
-			output, err = invokePrewarm(t, global.manifestCacheDir, ocitemplate.Prefix+snapRef, dockerConfig{})
+			output, err = invokePrewarm(t, global.manifestCacheDir, overlaybdtemplate.Prefix+snapRef, dockerConfig{})
 			require.Error(t, err)
 			require.Contains(t, output, "OCI manifest size is outside the 1 MiB limit")
 			require.Zero(t, rootDownloads.Load())
@@ -298,7 +298,7 @@ func TestPrewarmRequiresCacheWriteAndRetries(t *testing.T) {
 	reference, config, _, _ := templateRegistry(t)
 	output, err := invokePrewarm(t, global.manifestCacheDir, reference, config)
 	require.Error(t, err)
-	require.Contains(t, output, "write OCI metadata cache")
+	require.Contains(t, output, "write OverlayBD metadata cache")
 	template := templateFile{Template: templateRef{Reference: reference}}
 	require.NoError(t, resolveTemplate(t.Context(), &template, config))
 	for _, image := range []string{template.rootfsRef(), template.snapfilesRef()} {
@@ -335,7 +335,7 @@ func TestPrewarmNotFoundAndCredentialRotation(t *testing.T) {
 func TestPrewarmFailsForMissingOrForbiddenPairCompanion(t *testing.T) {
 	var manifest oci.Manifest
 	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "snapfiles"), &manifest))
-	manifest.Annotations = map[string]string{ocitemplate.AnnotationTemplateID: "build"}
+	manifest.Annotations = map[string]string{overlaybdtemplate.AnnotationTemplateID: "build"}
 	raw, err := json.Marshal(manifest)
 	require.NoError(t, err)
 	desc := content.NewDescriptorFromBytes(oci.MediaTypeImageManifest, raw)
@@ -352,7 +352,7 @@ func TestPrewarmFailsForMissingOrForbiddenPairCompanion(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	t.Cleanup(server.Close)
-	reference := ocitemplate.Prefix + strings.TrimPrefix(server.URL, "http://") + "/team/template@" + desc.Digest.String()
+	reference := overlaybdtemplate.Prefix + strings.TrimPrefix(server.URL, "http://") + "/team/template@" + desc.Digest.String()
 	cache := t.TempDir()
 	output, err := invokePrewarm(t, cache, reference, dockerConfig{})
 	require.Error(t, err)

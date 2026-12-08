@@ -77,7 +77,7 @@ func cleanTarPath(parentPath, raw string, allowParent bool) (string, bool) {
 }
 
 func extractExecdWithPlainHTTP(ctx context.Context, image, destination string, plainHTTP bool) error {
-	reference, err := parseOCIReference(image, plainHTTP)
+	reference, err := parseOverlayBDReference(image, plainHTTP)
 	if err != nil {
 		return err
 	}

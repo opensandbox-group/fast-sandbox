@@ -17,7 +17,7 @@ import (
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -58,55 +58,55 @@ var (
 // FSBVMCommandRunner executes one fsb-vm subcommand with optional stdin data.
 type FSBVMCommandRunner func(ctx context.Context, args []string, stdin []byte) ([]byte, error)
 
-// OCIPublishClient abstracts OCI manifest preparation and registry upload so
+// OverlayBDPublishClient abstracts OCI manifest preparation and registry upload so
 // unit tests can exercise RecordPublishing and Publish* without a live registry.
-type OCIPublishClient interface {
+type OverlayBDPublishClient interface {
 	PreparePublish(
 		ctx context.Context,
 		artifactsDir, destination string,
 		manifest []byte,
-		creds ocitemplate.CredentialFunc,
+		creds overlaybdtemplate.CredentialFunc,
 		blobCacheDir string,
-		opts ...ocitemplate.RepositoryOption,
-	) (*ocitemplate.PreparedPublish, error)
+		opts ...overlaybdtemplate.RepositoryOption,
+	) (*overlaybdtemplate.PreparedPublish, error)
 	PushPrepared(
 		ctx context.Context,
-		prepared *ocitemplate.PreparedPublish,
+		prepared *overlaybdtemplate.PreparedPublish,
 		artifactsDir string,
-		creds ocitemplate.CredentialFunc,
-		opts ...ocitemplate.RepositoryOption,
+		creds overlaybdtemplate.CredentialFunc,
+		opts ...overlaybdtemplate.RepositoryOption,
 	) error
 }
 
-type defaultOCIPublishClient struct{}
+type defaultOverlayBDPublishClient struct{}
 
-func (defaultOCIPublishClient) PreparePublish(
+func (defaultOverlayBDPublishClient) PreparePublish(
 	ctx context.Context,
 	artifactsDir, destination string,
 	manifest []byte,
-	creds ocitemplate.CredentialFunc,
+	creds overlaybdtemplate.CredentialFunc,
 	blobCacheDir string,
-	opts ...ocitemplate.RepositoryOption,
-) (*ocitemplate.PreparedPublish, error) {
-	return ocitemplate.PreparePublishVerifiedStaging(ctx, artifactsDir, destination, manifest, creds, blobCacheDir, opts...)
+	opts ...overlaybdtemplate.RepositoryOption,
+) (*overlaybdtemplate.PreparedPublish, error) {
+	return overlaybdtemplate.PreparePublishVerifiedStaging(ctx, artifactsDir, destination, manifest, creds, blobCacheDir, opts...)
 }
 
-func (defaultOCIPublishClient) PushPrepared(
+func (defaultOverlayBDPublishClient) PushPrepared(
 	ctx context.Context,
-	prepared *ocitemplate.PreparedPublish,
+	prepared *overlaybdtemplate.PreparedPublish,
 	artifactsDir string,
-	creds ocitemplate.CredentialFunc,
-	opts ...ocitemplate.RepositoryOption,
+	creds overlaybdtemplate.CredentialFunc,
+	opts ...overlaybdtemplate.RepositoryOption,
 ) error {
-	return ocitemplate.PushPrepared(ctx, prepared, artifactsDir, creds, opts...)
+	return overlaybdtemplate.PushPrepared(ctx, prepared, artifactsDir, creds, opts...)
 }
 
 // ArtifactStoreConfig injects configuration and testable hooks for ArtifactStore
 // without binding it to *Driver.
 type ArtifactStoreConfig struct {
-	Config  runtimecatalog.FirecrackerConfig
-	OCIRoot string
-	PodUID  string
+	Config        runtimecatalog.FirecrackerConfig
+	OverlayBDRoot string
+	PodUID        string
 	// StagingRoot optionally mirrors DirectVM's Config.StagingRoot so
 	// DeleteSnapshotStaging cleans custom staging roots even after restart.
 	StagingRoot string
@@ -125,14 +125,14 @@ type ArtifactStoreConfig struct {
 	AgentClient      AgentClient
 	AgentClientFunc  func() (AgentClient, error)
 
-	RunFSBVM     FSBVMCommandRunner
-	OCIPublisher OCIPublishClient
+	RunFSBVM           FSBVMCommandRunner
+	OverlayBDPublisher OverlayBDPublishClient
 
 	HostCPUIdentity         func() artifacts.CPUIdentity
 	SelectVMM               func(ctx context.Context, version string) (*firecrackervmm.Selection, error)
 	FixedFirecrackerVersion func() string
 	ResolveRootfsKernel     func(manifest artifacts.VMManifest) (string, error)
-	CutOCIUpper             func(ctx context.Context, ociRoot, sandboxID, stagingDir string, policy upperCopyPolicy) error
+	CutOverlayBDUpper             func(ctx context.Context, overlaybdRoot, sandboxID, stagingDir string, policy upperCopyPolicy) error
 
 	ReflinkQualified bool
 	UpperCopyPolicy  *upperCopyPolicy
@@ -140,23 +140,23 @@ type ArtifactStoreConfig struct {
 	OnTouchImage    func(image string)
 	OnImageNotReady func(ctx context.Context, reference string, restore *fastletapi.RestoreSpec)
 
-	MaxPublishingTasks    int
-	MaxPublishingPinBytes int64
-	OCIPushRetryInitial   time.Duration
-	OCIPushRetryMax       time.Duration
-	OCIPublishMaxDuration time.Duration
-	PostPublishPinTTL     time.Duration
+	MaxPublishingTasks        int
+	MaxPublishingPinBytes     int64
+	OverlayBDPushRetryInitial time.Duration
+	OverlayBDPushRetryMax     time.Duration
+	OverlayBDPublishMaxDuration     time.Duration
+	PostPublishPinTTL         time.Duration
 }
 
 // ArtifactStore unifies Firecracker's native host-cached artifacts and
 // OCI/OverlayBD joint attachments behind directvm.ArtifactStore and its
 // optional snapshot/recovery extensions.
 type ArtifactStore struct {
-	cfg     ArtifactStoreConfig
-	ociRoot string
+	cfg           ArtifactStoreConfig
+	overlaybdRoot string
 
-	native *nativeArtifactProvider
-	oci    *ociArtifactProvider
+	native    *nativeArtifactProvider
+	overlaybd *overlaybdArtifactProvider
 
 	fcMu      sync.RWMutex
 	fcVersion string
@@ -164,16 +164,16 @@ type ArtifactStore struct {
 
 // NewArtifactStore constructs an ArtifactStore from explicit configuration and hooks.
 func NewArtifactStore(cfg ArtifactStoreConfig) *ArtifactStore {
-	ociRoot := cfg.OCIRoot
-	if ociRoot == "" {
-		ociRoot = ociRootForPod(cfg.Config.StateRoot, cfg.PodUID)
+	overlaybdRoot := cfg.OverlayBDRoot
+	if overlaybdRoot == "" {
+		overlaybdRoot = overlaybdRootForPod(cfg.Config.StateRoot, cfg.PodUID)
 	}
 	store := &ArtifactStore{
-		cfg:     cfg,
-		ociRoot: ociRoot,
+		cfg:           cfg,
+		overlaybdRoot: overlaybdRoot,
 	}
 	store.native = newNativeArtifactProvider(store)
-	store.oci = newOCIArtifactProvider(store)
+	store.overlaybd = newOverlayBDArtifactProvider(store)
 	return store
 }
 
@@ -188,8 +188,8 @@ func (s *ArtifactStore) ResolveBoot(ctx context.Context, config fastletapi.Runti
 	if err != nil {
 		return directvm.ArtifactRef{}, err
 	}
-	if strings.HasPrefix(ref, ocitemplate.Prefix) {
-		return s.oci.resolve(ctx, ref, config)
+	if strings.HasPrefix(ref, overlaybdtemplate.Prefix) {
+		return s.overlaybd.resolve(ctx, ref, config)
 	}
 	return s.native.resolve(ctx, ref, config)
 }
@@ -220,7 +220,7 @@ func (s *ArtifactStore) PrepareBoot(
 	}
 	switch provider {
 	case ArtifactProviderOCI:
-		return s.oci.prepare(ctx, attempt, source, ref, config)
+		return s.overlaybd.prepare(ctx, attempt, source, ref, config)
 	case ArtifactProviderNative:
 		return s.native.prepare(ctx, attempt, source, ref, config)
 	default:
@@ -253,7 +253,7 @@ func (s *ArtifactStore) RecoverBoot(
 	}
 	switch provider {
 	case ArtifactProviderOCI:
-		return s.oci.recover(ctx, attempt, source, prepared)
+		return s.overlaybd.recover(ctx, attempt, source, prepared)
 	case ArtifactProviderNative:
 		return s.native.recover(ctx, attempt, source, prepared)
 	default:
@@ -271,7 +271,7 @@ func (s *ArtifactStore) ReleaseBoot(ctx context.Context, attempt directvm.VMRef)
 		return err
 	}
 	return errors.Join(
-		s.oci.release(ctx, attempt),
+		s.overlaybd.release(ctx, attempt),
 		s.native.release(ctx, attempt),
 	)
 }
@@ -293,10 +293,10 @@ func (s *ArtifactStore) RootfsCutterForBoot(
 	if err := validateSandboxID(attempt.Identity.SandboxUID); err != nil {
 		return nil, err
 	}
-	if !isOCIJointDisk(source, disk) {
+	if !isOverlayBDJointDisk(source, disk) {
 		return nil, nil //nolint:nilnil // Non-joint attachments use InstanceStorage's RootfsCutter.
 	}
-	return s.oci.cutterForBoot(ctx, attempt, source, disk)
+	return s.overlaybd.cutterForBoot(ctx, attempt, source, disk)
 }
 
 // RecordPublishing persists FSEP-0007 publishing task metadata and local OCI
@@ -316,7 +316,7 @@ func (s *ArtifactStore) RecordPublishing(ctx context.Context, artifact directvm.
 	if provider != ArtifactProviderOCI {
 		return artifact, nil
 	}
-	return s.oci.recordPublishing(ctx, artifact)
+	return s.overlaybd.recordPublishing(ctx, artifact)
 }
 
 // PublishTemplate publishes a reusable template artifact under templateName.
@@ -337,7 +337,7 @@ func (s *ArtifactStore) PublishTemplate(
 	}
 	switch provider {
 	case ArtifactProviderOCI:
-		return s.oci.publishTemplate(ctx, templateName, artifact)
+		return s.overlaybd.publishTemplate(ctx, templateName, artifact)
 	case ArtifactProviderNative:
 		return s.native.publishTemplate(ctx, templateName, artifact)
 	default:
@@ -370,7 +370,7 @@ func (s *ArtifactStore) PublishCheckpoint(
 	}
 	switch provider {
 	case ArtifactProviderOCI:
-		return s.oci.publishCheckpoint(ctx, owner, artifact)
+		return s.overlaybd.publishCheckpoint(ctx, owner, artifact)
 	case ArtifactProviderNative:
 		return s.native.publishCheckpoint(ctx, owner, artifact)
 	default:
@@ -393,7 +393,7 @@ func (s *ArtifactStore) CheckSnapshot(_ context.Context, record directvm.Instanc
 	vmmSelection := vmmSelectionFromPrepared(record.Prepared)
 
 	if provider == ArtifactProviderOCI {
-		if err := validateOCISupport(sourceRef); err != nil {
+		if err := validateOverlayBDSupport(sourceRef); err != nil {
 			return err
 		}
 		if _, err := checkpointDestinationForSource(sourceRef, "admission"); err != nil {
@@ -429,7 +429,7 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 	if err := validateSandboxID(snapshotID); err != nil {
 		return fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, snapshotID)
 	}
-	candidates := s.oci.releaseRetainedPin(snapshotID)
+	candidates := s.overlaybd.releaseRetainedPin(snapshotID)
 	if s.cfg.StagingRoot != "" {
 		candidates = append(candidates, filepath.Join(s.cfg.StagingRoot, snapshotID))
 	}
@@ -451,7 +451,7 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 			continue
 		}
 		seen[cleaned] = struct{}{}
-		if err := s.oci.cleanupSnapshotStaging(ctx, cleaned); err != nil {
+		if err := s.overlaybd.cleanupSnapshotStaging(ctx, cleaned); err != nil {
 			errs = append(errs, fmt.Errorf("remove snapshot staging %s: %w", cleaned, err))
 		}
 	}
@@ -461,7 +461,7 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 // HasRetainedPublishingPin reports whether post-publish local cache pins for
 // snapshotID are still held on disk.
 func (s *ArtifactStore) HasRetainedPublishingPin(snapshotID string) bool {
-	return s.oci.hasRetainedPin(snapshotID)
+	return s.overlaybd.hasRetainedPin(snapshotID)
 }
 
 func (s *ArtifactStore) agentClient() (AgentClient, error) {
@@ -564,7 +564,7 @@ func resolveSourceProvider(source directvm.ArtifactRef, desired fastletapi.Sandb
 	}
 	provider := source.Provider
 	if provider == "" {
-		if strings.HasPrefix(ref, ocitemplate.Prefix) {
+		if strings.HasPrefix(ref, overlaybdtemplate.Prefix) {
 			provider = ArtifactProviderOCI
 		} else {
 			provider = ArtifactProviderNative
@@ -582,14 +582,14 @@ func providerForRecovery(source directvm.ArtifactRef, prepared *directvm.Prepare
 	if source.Provider != "" {
 		return source.Provider, nil
 	}
-	if strings.HasPrefix(source.Ref, ocitemplate.Prefix) {
+	if strings.HasPrefix(source.Ref, overlaybdtemplate.Prefix) {
 		return ArtifactProviderOCI, nil
 	}
 	if prepared != nil {
 		if prepared.Source.Provider != "" {
 			return prepared.Source.Provider, nil
 		}
-		if strings.HasPrefix(prepared.Source.Ref, ocitemplate.Prefix) {
+		if strings.HasPrefix(prepared.Source.Ref, overlaybdtemplate.Prefix) {
 			return ArtifactProviderOCI, nil
 		}
 		if prepared.AttachedRootDisk != nil && prepared.AttachedRootDisk.Ref.Provider == ArtifactProviderOCI {
@@ -602,10 +602,10 @@ func providerForRecovery(source directvm.ArtifactRef, prepared *directvm.Prepare
 	return "", fmt.Errorf("%w: cannot determine artifact provider for recovery", ErrInvalidConfig)
 }
 
-func isOCIJointDisk(source directvm.ArtifactRef, disk directvm.DiskAttachment) bool {
+func isOverlayBDJointDisk(source directvm.ArtifactRef, disk directvm.DiskAttachment) bool {
 	return source.Provider == ArtifactProviderOCI ||
 		disk.Ref.Provider == ArtifactProviderOCI ||
-		strings.HasPrefix(source.Ref, ocitemplate.Prefix)
+		strings.HasPrefix(source.Ref, overlaybdtemplate.Prefix)
 }
 
 func resolveRecordSnapshotBacking(record directvm.InstanceRecord) (string, string, error) {
@@ -619,7 +619,7 @@ func resolveRecordSnapshotBacking(record directvm.InstanceRecord) (string, strin
 	}
 	provider := record.Source.Provider
 	if provider == "" {
-		if strings.HasPrefix(ref, ocitemplate.Prefix) {
+		if strings.HasPrefix(ref, overlaybdtemplate.Prefix) {
 			provider = ArtifactProviderOCI
 		} else {
 			provider = ArtifactProviderNative
@@ -637,11 +637,11 @@ func resolveBootArtifactProvider(artifact directvm.BootArtifact) (string, error)
 			return "", fmt.Errorf("%w: unsupported artifact provider %q", ErrInvalidConfig, artifact.Rootfs.Provider)
 		}
 	}
-	if strings.HasPrefix(artifact.Rootfs.Ref, ocitemplate.Prefix) || strings.HasPrefix(artifact.ManifestRef, ocitemplate.Prefix) {
+	if strings.HasPrefix(artifact.Rootfs.Ref, overlaybdtemplate.Prefix) || strings.HasPrefix(artifact.ManifestRef, overlaybdtemplate.Prefix) {
 		return ArtifactProviderOCI, nil
 	}
 	if artifact.StagingDir != "" {
-		if _, err := os.Stat(filepath.Join(artifact.StagingDir, ocitemplate.RootfsUpperName)); err == nil {
+		if _, err := os.Stat(filepath.Join(artifact.StagingDir, overlaybdtemplate.RootfsUpperName)); err == nil {
 			return ArtifactProviderOCI, nil
 		}
 		if _, err := os.Stat(filepath.Join(artifact.StagingDir, publishedRootfsName)); err == nil {
@@ -692,7 +692,7 @@ func buildBootParameters(
 	kernelPath, kernelSHA256 string,
 	selectedVMM *firecrackervmm.Selection,
 	fixedVersion string,
-	sourceRef, ociHome string,
+	sourceRef, overlaybdHome string,
 	dirtyPagesTracked bool,
 ) directvm.BootParameters {
 	boot := directvm.BootParameters{
@@ -716,8 +716,8 @@ func buildBootParameters(
 	if sourceRef != "" {
 		boot.EngineMetadata[EngineMetadataSourceRef] = sourceRef
 	}
-	if ociHome != "" {
-		boot.EngineMetadata[EngineMetadataOCIHome] = ociHome
+	if overlaybdHome != "" {
+		boot.EngineMetadata[EngineMetadataOCIHome] = overlaybdHome
 	}
 	if selectedVMM != nil {
 		boot.EngineMetadata[EngineMetadataVMMVersion] = selectedVMM.Version

@@ -9,7 +9,7 @@ import (
 	"github.com/spf13/cobra"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func newPushCommand() *cobra.Command {
@@ -33,14 +33,14 @@ func newPushCommand() *cobra.Command {
 				return err
 			}
 		}
-		manifestRef, digest, err := ocitemplate.Push(cmd.Context(), dir, destination, payload, func(_ context.Context, reference string) (auth.Credential, error) {
+		manifestRef, digest, err := overlaybdtemplate.Push(cmd.Context(), dir, destination, payload, func(_ context.Context, reference string) (auth.Credential, error) {
 			ref, err := parseRegistryReference(reference)
 			if err != nil {
 				return auth.EmptyCredential, err
 			}
 			credential, _, err := credentialFor(cfg, ref)
 			return credential, err
-		}, ocitemplate.WithPlainHTTP(global.plainHTTP))
+		}, overlaybdtemplate.WithPlainHTTP(global.plainHTTP))
 		if err != nil {
 			return err
 		}

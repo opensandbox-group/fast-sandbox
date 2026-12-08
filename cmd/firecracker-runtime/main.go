@@ -25,7 +25,8 @@ import (
 	"fast-sandbox/internal/artifactstore"
 	"fast-sandbox/internal/componentlog"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdenv"
+	"fast-sandbox/internal/overlaybdtemplate"
 	"fast-sandbox/internal/registryconfig"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentdart "fast-sandbox/internal/runtime/firecracker/agent/dart"
@@ -41,7 +42,7 @@ const (
 	// shared cache (images/) and the driver's resolveRootfsImage agree.
 	defaultStateRoot = "/var/lib/fast-sandbox/firecracker"
 
-	// Match build/oci/node-daemon.sh's recovery timeout bounds and headroom so
+	// Match build/overlaybd/node-daemon.sh's recovery timeout bounds and headroom so
 	// host readiness waits through the full configured startup recovery window.
 	defaultOverlayBDRecoveryMode       = "auto"
 	defaultOverlayBDRecoveryTimeoutSec = 60
@@ -267,8 +268,8 @@ func (l *livePullClient) current() (*agentpull.Client, error) {
 
 // PullImage pulls one image with a client built from the current config.
 func (l *livePullClient) PullImage(ctx context.Context, stateRoot, image string) error {
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
-		return fmt.Errorf("OCI storage must be prepared by fsb-vm with Fastlet registry credentials")
+	if strings.HasPrefix(image, overlaybdtemplate.Prefix) {
+		return fmt.Errorf("OverlayBD storage must be prepared by fsb-vm with Fastlet registry credentials")
 	}
 	client, err := l.current()
 	if err != nil {
@@ -419,21 +420,21 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 				return agenthostready.Settings{}, fmt.Errorf("nodeReadiness.interval %q: expected a positive duration like 5m", readiness.Interval)
 			}
 		}
-		ociEnabled := getEnv("FAST_SANDBOX_OCI_ENABLED", "false") == "true"
-		var ociCheckTimeout time.Duration
-		if ociEnabled {
-			if ociCheckTimeout, err = ociCheckTimeoutFromEnv(); err != nil {
+		overlaybdEnabled := getEnv("FAST_SANDBOX_OVERLAYBD_ENABLED", "false") == "true"
+		var overlaybdCheckTimeout time.Duration
+		if overlaybdEnabled {
+			if overlaybdCheckTimeout, err = overlaybdCheckTimeoutFromEnv(); err != nil {
 				return agenthostready.Settings{}, err
 			}
 		}
 		return agenthostready.Settings{
 			Check: agenthostready.CheckConfig{
-				StateRoot:       stateRoot,
-				OCIEnabled:      ociEnabled,
-				OCICheckTimeout: ociCheckTimeout,
-				AssetsDir:       readiness.AssetsDir,
-				MinFreeBytes:    minFree,
-				MinMemBytes:     minMemory,
+				StateRoot:             stateRoot,
+				OverlayBDEnabled:      overlaybdEnabled,
+				OverlayBDCheckTimeout: overlaybdCheckTimeout,
+				AssetsDir:             readiness.AssetsDir,
+				MinFreeBytes:          minFree,
+				MinMemBytes:           minMemory,
 			},
 			Assets: &agenthostready.AssetConfig{
 				Dir:       readiness.AssetsDir,
@@ -444,7 +445,7 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 	}
 }
 
-func ociCheckTimeoutFromEnv() (time.Duration, error) {
+func overlaybdCheckTimeoutFromEnv() (time.Duration, error) {
 	mode := getEnv("OVERLAYBD_RECOVERY_MODE", defaultOverlayBDRecoveryMode)
 	switch mode {
 	case "off", "auto", "manual":
@@ -531,7 +532,7 @@ func resolveCredential(provider registryconfig.Provider, storeRoot, endpointEnv 
 }
 
 func getEnv(name, fallback string) string {
-	if value := os.Getenv(name); value != "" {
+	if value, ok := overlaybdenv.Lookup(name); ok && value != "" {
 		return value
 	}
 	return fallback

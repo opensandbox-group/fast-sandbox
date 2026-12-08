@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 )
@@ -86,9 +86,9 @@ func resolveRootfsImage(stateRoot, image string) (string, error) {
 // network slot only to release-destroy it on the snapshot check — burning
 // the slot pool faster than replenishment and failing the cold create.
 func verifyRestorableImage(stateRoot, image string) error {
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
+	if strings.HasPrefix(image, overlaybdtemplate.Prefix) {
 		// OCI storage is prepared on demand by fsb-vm, not delivered by the agent.
-		return validateOCIReference(image)
+		return validateOverlayBDReference(image)
 	}
 	if _, err := resolveRootfsImage(stateRoot, image); err != nil {
 		return err
@@ -122,7 +122,7 @@ func verifyDeliveredImage(stateRoot, image string, requireCommit bool) error {
 	if err := verifyRestorableImage(stateRoot, image); err != nil {
 		return err
 	}
-	if !requireCommit || strings.HasPrefix(image, ocitemplate.Prefix) {
+	if !requireCommit || strings.HasPrefix(image, overlaybdtemplate.Prefix) {
 		return nil
 	}
 	if _, err := os.Stat(cachedManifestPath(stateRoot, image)); err != nil {
@@ -306,11 +306,11 @@ func (d *Driver) ListImages(_ context.Context) ([]string, error) {
 // unconverted reference is reported as ErrImageNotReady instead of blocking
 // the create path.
 func (d *Driver) PullImage(ctx context.Context, image string) error {
-	if err := validateOCISupport(image); err != nil {
+	if err := validateOverlayBDSupport(image); err != nil {
 		return err
 	}
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
-		return d.prewarmOCI(ctx, image)
+	if strings.HasPrefix(image, overlaybdtemplate.Prefix) {
+		return d.prewarmOverlayBD(ctx, image)
 	}
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot

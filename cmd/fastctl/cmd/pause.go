@@ -19,7 +19,7 @@ releases the Fastlet runtime and assignment, and keeps the Sandbox object
 (same name/UID) as the resume ticket.
 
 The call waits until the checkpoint reaches its consumable point (PUBLISHING
-with local cache pinning on the OCI path, or PAUSED once remote upload
+with local cache pinning on the OverlayBD path, or PAUSED once remote upload
 finishes on non-local paths) and returns the populated checkpoint info. While
 in PUBLISHING, background upload continues to PAUSED and the sandbox can be
 resumed immediately.`,

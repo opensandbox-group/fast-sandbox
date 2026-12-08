@@ -128,7 +128,7 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 	}
 	if l.record.Backend != captureBackendNative {
 		// A block-device rootfs.dev is insufficient to copy upper: verify that the daemon binds the device to the same config.
-		devices, err := ublkd.ListSocket(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
+		devices, err := ublkd.ListSocket(ctx, filepath.Join(runtimecatalog.OverlayBDSocketDir, "ublkd.sock"))
 		if err != nil {
 			return rootfsCaptureBoundary{}, err
 		}
@@ -136,7 +136,7 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 		if err != nil {
 			return rootfsCaptureBoundary{}, err
 		}
-		expectedConfig := filepath.Join(l.driver.ociRoot(), "sandboxes", l.state.Config.Identity.SandboxUID, "rootfs.config.v1.json")
+		expectedConfig := filepath.Join(l.driver.overlaybdRoot(), "sandboxes", l.state.Config.Identity.SandboxUID, "rootfs.config.v1.json")
 		matched := false
 		for _, dev := range devices {
 			actual, e := os.Stat(dev.Dev)
@@ -255,7 +255,7 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	// before creating the on-disk capture journal fence, so periodic Fastlet
 	// heartbeats never mistake an active online pre-flush for a stalled capture
 	// requiring route quarantine.
-	if captureErr = preFlushRootfsSource(captureCtx, device, native, d.ociRoot(), input.SandboxID); captureErr != nil {
+	if captureErr = preFlushRootfsSource(captureCtx, device, native, d.overlaybdRoot(), input.SandboxID); captureErr != nil {
 		return nil, captureErr
 	}
 	if captureErr = d.cleanupSnapshotStaging(ctx, plan.staging); captureErr != nil {
@@ -284,7 +284,7 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	if native {
 		captureErr = captureNativeRootfs(captureCtx, tx, device, plan.staging)
 	} else {
-		captureErr = captureRootfsUpper(captureCtx, tx, device, d.ociRoot(), input.SandboxID, plan.staging, d.upperCopyPolicy())
+		captureErr = captureRootfsUpper(captureCtx, tx, device, d.overlaybdRoot(), input.SandboxID, plan.staging, d.upperCopyPolicy())
 	}
 	finishCapture(captureErr)
 	finishCapture = nil
@@ -307,7 +307,7 @@ func (d *Driver) createRootfsSnapshot(ctx context.Context, input *runtimecontrac
 	if native {
 		result, err = d.publishNativeRootfs(ctx, plan, input, upperBytes)
 	} else {
-		result, err = d.publishPreparedOCISnapshot(ctx, plan, upperBytes, fastletapi.SnapshotKindTemplate, publication, input.OnPublishing)
+		result, err = d.publishPreparedOverlayBDSnapshot(ctx, plan, upperBytes, fastletapi.SnapshotKindTemplate, publication, input.OnPublishing)
 	}
 	if err == nil && result != nil && (state.Config.Limits.CPU != "" || state.Config.Limits.Memory != "") {
 		result.ResourceLimits = &fastletapi.SandboxResourceVector{CPU: state.Config.Limits.CPU, Memory: state.Config.Limits.Memory}
@@ -398,7 +398,7 @@ func (d *Driver) recoverRootfsCapture(ctx context.Context, state *SandboxState) 
 	if err != nil {
 		return err
 	}
-	raw, err := readSourceManifest(d.config.StateRoot, d.ociRoot(), source, state.Config.Identity.SandboxUID)
+	raw, err := readSourceManifest(d.config.StateRoot, d.overlaybdRoot(), source, state.Config.Identity.SandboxUID)
 	if err != nil {
 		return err
 	}
@@ -569,7 +569,7 @@ func (d *Driver) qualifyRootfsSource(ctx context.Context, state *SandboxState, m
 	if q.Backend == captureBackendNative {
 		return identity, nil
 	}
-	if err := backendidentity.Verify(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"), q.OverlayBDSHA256); err != nil {
+	if err := backendidentity.Verify(ctx, filepath.Join(runtimecatalog.OverlayBDSocketDir, "ublkd.sock"), q.OverlayBDSHA256); err != nil {
 		return "", err
 	}
 	return identity, nil
@@ -648,7 +648,7 @@ func (d *Driver) readRootfsCaptureManifest(state *SandboxState) ([]byte, artifac
 	if err != nil {
 		return nil, artifacts.VMManifest{}, "", err
 	}
-	raw, err := readSourceManifest(d.config.StateRoot, d.ociRoot(), source, state.Config.Identity.SandboxUID)
+	raw, err := readSourceManifest(d.config.StateRoot, d.overlaybdRoot(), source, state.Config.Identity.SandboxUID)
 	if err != nil {
 		return nil, artifacts.VMManifest{}, "", err
 	}
@@ -710,19 +710,19 @@ func (d *Driver) cleanupUnpublishedCapture(ctx context.Context, state *SandboxSt
 }
 
 // If template file or publication ownership preparation fails, the capture coordinator remains responsible for reclaiming the copy.
-func (d *Driver) prepareRootfsPublication(ctx context.Context, plan *dumpPlan, raw []byte, manifest artifacts.VMManifest, native bool, limits fastletapi.SandboxRuntimeLimits) (ociPublication, error) {
+func (d *Driver) prepareRootfsPublication(ctx context.Context, plan *dumpPlan, raw []byte, manifest artifacts.VMManifest, native bool, limits fastletapi.SandboxRuntimeLimits) (overlaybdPublication, error) {
 	if err := d.stageTemplateState(ctx, plan.sandboxID, plan.staging); err != nil {
-		return ociPublication{}, err
+		return overlaybdPublication{}, err
 	}
 	verified, err := writeRootfsCapturedManifest(plan.staging, raw, manifest, limits)
 	if err != nil {
-		return ociPublication{}, err
+		return overlaybdPublication{}, err
 	}
 	plan.verifiedFiles = verified
 	if native {
-		return ociPublication{}, nil
+		return overlaybdPublication{}, nil
 	}
-	return prepareOCIPublication(*plan)
+	return prepareOverlayBDPublication(*plan)
 }
 
 func qualifyBootKernel(actual, qualified string) error {
@@ -880,7 +880,7 @@ func (d *Driver) prepareRootfsCut(input *runtimecontract.SnapshotInput, source s
 		if _, err = checkpointDestinationForSource(source, input.SnapshotID); err != nil {
 			return nil, dumpPlan{}, 0, err
 		}
-		upperBytes, err = allocatedUpperBytes(filepath.Join(d.ociRoot(), "sandboxes", input.SandboxID, "upper"))
+		upperBytes, err = allocatedUpperBytes(filepath.Join(d.overlaybdRoot(), "sandboxes", input.SandboxID, "upper"))
 		if err != nil {
 			return nil, dumpPlan{}, 0, err
 		}

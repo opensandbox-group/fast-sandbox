@@ -16,12 +16,12 @@ import (
 // both storage backends: OCI instances keep it at the prepared instance mnt,
 // native restores in the image cache. Only an absent manifest reports false
 // (hand-seeded caches); a malformed one fails.
-func resumeSourceManifest(stateRoot, ociRoot string, state *SandboxState) (artifacts.VMManifest, bool, error) {
+func resumeSourceManifest(stateRoot, overlaybdRoot string, state *SandboxState) (artifacts.VMManifest, bool, error) {
 	reference, err := restoreReference(state.Config.Desired)
 	if err != nil {
 		return artifacts.VMManifest{}, false, err
 	}
-	payload, err := readSourceManifest(stateRoot, ociRoot, reference, state.Config.Identity.SandboxUID)
+	payload, err := readSourceManifest(stateRoot, overlaybdRoot, reference, state.Config.Identity.SandboxUID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return artifacts.VMManifest{}, false, nil

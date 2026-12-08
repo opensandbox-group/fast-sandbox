@@ -187,8 +187,8 @@ func TestRootfsLostPodFenceWaitsForResourceCleanup(t *testing.T) {
 			req := f.transaction().Request
 			staging := snapshotStagingPath(root, owner.FastletPodUID, req.OperationID, true)
 			device := filepath.Join(root, "old-device")
-			upper := filepath.Join(ociRootForPod(root, owner.FastletPodUID), "sandboxes", owner.SandboxUID)
-			currentUpper := filepath.Join(d.ociRoot(), "sandboxes", owner.SandboxUID)
+			upper := filepath.Join(overlaybdRootForPod(root, owner.FastletPodUID), "sandboxes", owner.SandboxUID)
+			currentUpper := filepath.Join(d.overlaybdRoot(), "sandboxes", owner.SandboxUID)
 			require.NoError(t, os.MkdirAll(currentUpper, 0700))
 			require.NoError(t, os.MkdirAll(staging, 0700))
 			require.NoError(t, os.MkdirAll(upper, 0700))

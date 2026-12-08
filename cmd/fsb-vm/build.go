@@ -17,7 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // buildOptions holds the build-command flags. The build turns one remote
@@ -502,7 +502,7 @@ func prepareBuildRootfs(ctx context.Context, workDir string, fetched fetchedImag
 	return attachment, nil
 }
 
-func prepareBuildSource(ctx context.Context, repository ocitemplate.MetadataRepository, resolved resolvedBuildSource, dockerCfg dockerConfig, sourceRef string, layout artifactLayout, workDir string, diskSizeGiB int, plainHTTP bool, runner convertorRunner) (fetchedImage, error) {
+func prepareBuildSource(ctx context.Context, repository overlaybdtemplate.MetadataRepository, resolved resolvedBuildSource, dockerCfg dockerConfig, sourceRef string, layout artifactLayout, workDir string, diskSizeGiB int, plainHTTP bool, runner convertorRunner) (fetchedImage, error) {
 	kind, err := classifyBuildSource(resolved.Manifest, sourceRef)
 	if err != nil {
 		return fetchedImage{}, err
@@ -513,13 +513,13 @@ func prepareBuildSource(ctx context.Context, repository ocitemplate.MetadataRepo
 			return fetchedImage{}, err
 		}
 		return fetchSourceImage(ctx, repository, resolved, layout)
-	case buildSourceOCI:
+	case buildSourceOverlayBD:
 		credential, err := convertorCredential(dockerCfg, resolved)
 		if err != nil {
 			return fetchedImage{}, err
 		}
 		convertorDir := filepath.Join(workDir, convertedSourceDirName)
-		if err := runOCIConvertor(ctx, resolved, convertorDir, diskSizeGiB, credential, plainHTTP, runner); err != nil {
+		if err := runOverlayBDConvertor(ctx, resolved, convertorDir, diskSizeGiB, credential, plainHTTP, runner); err != nil {
 			return fetchedImage{}, err
 		}
 		return importConvertedImage(resolved, convertorDir, layout)
@@ -852,9 +852,9 @@ func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, sn
 	}{{output.rootfsName(), root}, {output.snapfilesName(), snap}} {
 		var annotations map[string]string
 		if entry.name == output.rootfsName() && baseLayers > 0 {
-			annotations = map[string]string{ocitemplate.AnnotationRootfsBaseLayers: strconv.Itoa(baseLayers)}
+			annotations = map[string]string{overlaybdtemplate.AnnotationRootfsBaseLayers: strconv.Itoa(baseLayers)}
 		} else if entry.name == output.snapfilesName() && snapBaseLayers > 0 {
-			annotations = map[string]string{ocitemplate.AnnotationSnapfilesBaseLayers: strconv.Itoa(snapBaseLayers)}
+			annotations = map[string]string{overlaybdtemplate.AnnotationSnapfilesBaseLayers: strconv.Itoa(snapBaseLayers)}
 		}
 		payload, desc, err := assembleManifest(config, entry.layers, annotations)
 		if err != nil {

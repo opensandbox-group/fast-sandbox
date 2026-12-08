@@ -20,7 +20,7 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // This file is the ORAS-based registry access layer of fsb-vm
@@ -73,7 +73,7 @@ func (e authEntry) credential() (auth.Credential, error) {
 		return auth.Credential{Username: e.Username, Password: e.Password}, nil
 	}
 	if e.Auth == "" {
-		return ocitemplate.BasicCredential("", "", e.IdentityToken)
+		return overlaybdtemplate.BasicCredential("", "", e.IdentityToken)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(e.Auth)
 	if err != nil {
@@ -83,7 +83,7 @@ func (e authEntry) credential() (auth.Credential, error) {
 	if !found {
 		return auth.EmptyCredential, fmt.Errorf("malformed auth token: missing ':'")
 	}
-	return ocitemplate.BasicCredential(username, password, e.IdentityToken)
+	return overlaybdtemplate.BasicCredential(username, password, e.IdentityToken)
 }
 
 // credentialFor selects the credential for ref from the docker config,
@@ -133,9 +133,9 @@ func newRemoteRepository(ref registry.Reference, config dockerConfig, plainHTTP 
 	if err != nil {
 		return nil, err
 	}
-	repository, _, err := ocitemplate.Repository(ref.String(), func(context.Context, string) (auth.Credential, error) {
+	repository, _, err := overlaybdtemplate.Repository(ref.String(), func(context.Context, string) (auth.Credential, error) {
 		return credential, nil
-	}, ocitemplate.WithPlainHTTP(plainHTTP))
+	}, overlaybdtemplate.WithPlainHTTP(plainHTTP))
 	return repository, err
 }
 
@@ -169,7 +169,7 @@ func selectPlatformManifest(index ocispec.Index) (ocispec.Descriptor, error) {
 // fetchManifestJSON resolves reference on source and returns the platform
 // manifest, traversing one index level when the tag points at an index. The
 // returned bytes are digest-verified (content.FetchAll checks the descriptor).
-func fetchManifestJSON(ctx context.Context, source ocitemplate.MetadataRepository, reference string, maxBytes int64) (ocispec.Descriptor, []byte, error) {
+func fetchManifestJSON(ctx context.Context, source overlaybdtemplate.MetadataRepository, reference string, maxBytes int64) (ocispec.Descriptor, []byte, error) {
 	desc, err := source.Resolve(ctx, reference)
 	if err != nil {
 		return ocispec.Descriptor{}, nil, fmt.Errorf("resolve %q: %w", reference, err)
@@ -221,7 +221,7 @@ type buildSourceKind uint8
 
 const (
 	buildSourceNative buildSourceKind = iota
-	buildSourceOCI
+	buildSourceOverlayBD
 )
 
 type resolvedBuildSource struct {
@@ -243,7 +243,7 @@ func validateManifestDescriptors(manifest ocispec.Manifest, imageRef string) err
 	return nil
 }
 
-func resolveBuildSource(ctx context.Context, source ocitemplate.MetadataRepository, ref registry.Reference) (resolvedBuildSource, error) {
+func resolveBuildSource(ctx context.Context, source overlaybdtemplate.MetadataRepository, ref registry.Reference) (resolvedBuildSource, error) {
 	manifestDesc, raw, err := fetchManifestJSON(ctx, source, ref.Reference, 0)
 	if err != nil {
 		return resolvedBuildSource{}, fmt.Errorf("pull manifest %q: %w", ref.String(), err)
@@ -290,9 +290,9 @@ func (cache manifestCachePolicy) resolveImageWithOptions(ctx context.Context, im
 	if localOnly && cachePath == "" {
 		return resolvedImage{}, fmt.Errorf("%w: image reference %q is not an immutable digest", errLocalArtifactUnavailable, imageRef)
 	}
-	raw, cached := cache.read(cachePath, ref.Reference, ocitemplate.MaxMetadataBytes)
+	raw, cached := cache.read(cachePath, ref.Reference, overlaybdtemplate.MaxMetadataBytes)
 	if !cached && localOnly && namespace != "" {
-		raw, cached = readPinnedPublication(namespace, ref, "", ref.Reference, ocitemplate.MaxMetadataBytes)
+		raw, cached = readPinnedPublication(namespace, ref, "", ref.Reference, overlaybdtemplate.MaxMetadataBytes)
 	}
 	if !cached {
 		if localOnly {
@@ -304,7 +304,7 @@ func (cache manifestCachePolicy) resolveImageWithOptions(ctx context.Context, im
 		}
 		var maxBytes int64
 		if cache != nil {
-			maxBytes = ocitemplate.MaxMetadataBytes
+			maxBytes = overlaybdtemplate.MaxMetadataBytes
 		}
 		_, raw, err = fetchManifestJSON(ctx, repository, ref.Reference, maxBytes)
 		if err != nil {
@@ -336,7 +336,7 @@ func (cache manifestCachePolicy) resolveImageWithOptions(ctx context.Context, im
 // manifestBaseLayers reads the template base boundary published with a rootfs
 // or snapfiles manifest. Unknown or malformed values mean unknown (0).
 func manifestBaseLayers(annotations map[string]string) int {
-	for _, key := range []string{ocitemplate.AnnotationRootfsBaseLayers, ocitemplate.AnnotationSnapfilesBaseLayers} {
+	for _, key := range []string{overlaybdtemplate.AnnotationRootfsBaseLayers, overlaybdtemplate.AnnotationSnapfilesBaseLayers} {
 		if value, ok := annotations[key]; ok {
 			if count, err := strconv.Atoi(value); err == nil && count >= 0 {
 				return count
@@ -424,7 +424,7 @@ func classifyBuildSource(manifest ocispec.Manifest, imageRef string) (buildSourc
 		return 0, fmt.Errorf("image %q has no layers", imageRef)
 	}
 	nativeLayers := 0
-	ociLayers := 0
+	overlaybdLayers := 0
 	for index, layer := range manifest.Layers {
 		switch {
 		case isTurboLayer(layer):
@@ -440,19 +440,19 @@ func classifyBuildSource(manifest ocispec.Manifest, imageRef string) (buildSourc
 				return 0, fmt.Errorf("image %q layer %d (%s) is a tar-wrapped overlaybd blob (version=%s); not supported",
 					imageRef, index, layer.Digest, version)
 			}
-			ociLayers++
+			overlaybdLayers++
 		default:
 			return 0, fmt.Errorf("image %q layer %d (%s) has an unsupported mediaType %q",
 				imageRef, index, layer.Digest, layer.MediaType)
 		}
 	}
-	if nativeLayers != 0 && ociLayers != 0 {
+	if nativeLayers != 0 && overlaybdLayers != 0 {
 		return 0, fmt.Errorf("image %q mixes native overlaybd and standard OCI tar layers; not supported", imageRef)
 	}
 	if nativeLayers == len(manifest.Layers) {
 		return buildSourceNative, nil
 	}
-	return buildSourceOCI, nil
+	return buildSourceOverlayBD, nil
 }
 
 // validateOverlayBDSource requires every layer to be a sealed overlaybd lower.
@@ -461,7 +461,7 @@ func validateOverlayBDSource(manifest ocispec.Manifest, imageRef string) error {
 	if err != nil {
 		return err
 	}
-	if kind == buildSourceOCI {
+	if kind == buildSourceOverlayBD {
 		layer := manifest.Layers[0]
 		return fmt.Errorf("image %q layer 0 (%s) is a standard OCI tar layer (%s), not an overlaybd image",
 			imageRef, layer.Digest, layer.MediaType)
@@ -544,7 +544,7 @@ func downloadBlob(ctx context.Context, fetcher content.Fetcher, desc ocispec.Des
 
 // fetchSourceImage downloads an already-resolved native source manifest,
 // config, and layers into the artifact layout.
-func fetchSourceImage(ctx context.Context, source ocitemplate.MetadataRepository, resolved resolvedBuildSource, layout artifactLayout) (fetchedImage, error) {
+func fetchSourceImage(ctx context.Context, source overlaybdtemplate.MetadataRepository, resolved resolvedBuildSource, layout artifactLayout) (fetchedImage, error) {
 	if err := layout.ensure(); err != nil {
 		return fetchedImage{}, err
 	}

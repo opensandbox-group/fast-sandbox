@@ -5,11 +5,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func TestManifestBaseLayers(t *testing.T) {
-	key := ocitemplate.AnnotationRootfsBaseLayers
+	key := overlaybdtemplate.AnnotationRootfsBaseLayers
 	require.Equal(t, 0, manifestBaseLayers(nil))
 	require.Equal(t, 0, manifestBaseLayers(map[string]string{}))
 	require.Equal(t, 7, manifestBaseLayers(map[string]string{key: "7"}))

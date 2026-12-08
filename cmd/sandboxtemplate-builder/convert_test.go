@@ -291,7 +291,7 @@ func TestInjectRuntimeLogsAggregatedSummary(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workdir, imageEnvFileName), []byte("OK=1\nBAD NAME=x\nnoequals\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	readLogs := captureOCIBuildLogs(t)
+	readLogs := captureOverlayBDBuildLogs(t)
 	if _, err := injectRuntime(apiv1alpha2.SandboxTemplateSpec{Execd: "opensandbox/execd:v1"}, workdir, mountPoint); err != nil {
 		t.Fatalf("injectRuntime: %v", err)
 	}

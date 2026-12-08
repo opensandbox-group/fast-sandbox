@@ -97,7 +97,7 @@ spec:
                   snapshots with the same TemplateName overwrite each other's artifacts
                   (last writer wins), and FastPath's pre-check therefore rejects a
                   non-terminal holder of a name cluster-wide.
-                  OCI snapshots may omit it: their two images use a random snapshotID,
+                  OverlayBD snapshots may omit it: their two images use a random snapshotID,
                   and new Sandboxes boot from status.manifestRef without a name index.
                 maxLength: 255
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(/[a-zA-Z0-9._-]+)*(:[a-zA-Z0-9._-]{1,127})?$

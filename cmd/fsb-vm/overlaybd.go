@@ -15,7 +15,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/sys/unix"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // OverlayBDBSConfig is overlaybd's device config (config.v1.json). The schema
@@ -271,7 +271,7 @@ func writeBuildSnapfilesConfig(ctx context.Context, workDir string, sizeGiB int)
 // writeIncrementalSnapfilesConfig stacks a writable hybrid upper on top of an
 // existing snapfiles lower chain so a Diff memory snapshot updates only the
 // modified blocks in the preallocated ext4 memfile.
-func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent *ocitemplate.SnapfilesParent) (string, error) {
+func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent *overlaybdtemplate.SnapfilesParent) (string, error) {
 	if parent == nil {
 		return "", fmt.Errorf("incremental snapfiles config requires a parent stack")
 	}

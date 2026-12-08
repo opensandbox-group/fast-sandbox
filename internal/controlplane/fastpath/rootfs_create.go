@@ -17,7 +17,7 @@ import (
 	api "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/controlplane/placement"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // CreateRootfsSandbox pins the source before resolving capacity. The separate
@@ -140,9 +140,9 @@ func (s *Server) resolveRootfsSource(ctx context.Context, req *pb.CreateSandboxR
 	if err != nil || len(decoded) != 32 {
 		return "", nil, placement.FastletAffinity{}, status.Error(codes.FailedPrecondition, "source has no valid artifact digest")
 	}
-	if strings.HasPrefix(ref, ocitemplate.Prefix) {
-		if ref != req.Image || ocitemplate.ValidateDigestReference(ref, sum) != nil {
-			return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source OCI identity mismatch")
+	if strings.HasPrefix(ref, overlaybdtemplate.Prefix) {
+		if ref != req.Image || overlaybdtemplate.ValidateDigestReference(ref, sum) != nil {
+			return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source OverlayBD identity mismatch")
 		}
 	} else if !strings.HasPrefix(ref, "s3://") || native != req.Image {
 		return "", nil, placement.FastletAffinity{}, status.Error(codes.InvalidArgument, "source native identity mismatch")

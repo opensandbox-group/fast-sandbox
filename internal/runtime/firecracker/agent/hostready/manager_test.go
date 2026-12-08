@@ -132,14 +132,14 @@ func TestManagerRetriesPromptlyAfterFailedPass(t *testing.T) {
 	fake, assets := healthyProbes(t)
 	probes := fake.probes(assets)
 	var attempts atomic.Int32
-	probes.CheckOCI = func(context.Context) error {
+	probes.CheckOverlayBD = func(context.Context) error {
 		if attempts.Add(1) == 1 {
 			return errors.New("ublkd still recovering")
 		}
 		return nil
 	}
 	manager := NewManager(ManagerConfig{
-		Check:                CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OCIEnabled: true, OCICheckTimeout: time.Second},
+		Check:                CheckConfig{StateRoot: t.TempDir(), AssetsDir: assets, OverlayBDEnabled: true, OverlayBDCheckTimeout: time.Second},
 		Interval:             5 * time.Minute,
 		FailureRetryInterval: 20 * time.Millisecond,
 		Probes:               probes,

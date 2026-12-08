@@ -30,8 +30,8 @@ type FsStat struct {
 // selects the real platform probes; tests inject fakes so the suite runs on
 // any OS without /dev/kvm or /proc.
 type Probes struct {
-	// CheckOCI checks the node-installed tool bundle and daemon socket.
-	CheckOCI func(context.Context) error
+	// CheckOverlayBD checks the node-installed tool bundle and daemon socket.
+	CheckOverlayBD func(context.Context) error
 	// OpenDevice opens a device path for reading and writing (KVM, TUN).
 	OpenDevice func(path string) error
 	// StatFS summarizes the filesystem holding path.
@@ -76,11 +76,11 @@ func verifyBinary(path string) error {
 type CheckConfig struct {
 	// StateRoot is the agent state root (directories are created here).
 	StateRoot string
-	// OCIEnabled skips the XFS/reflink requirement with a performance warning.
-	OCIEnabled bool
-	// OCICheckTimeout bounds the node ublkd ping/dial-retry wait when OCIEnabled
-	// is true (0 = DefaultOCICheckTimeout).
-	OCICheckTimeout time.Duration
+	// OverlayBDEnabled skips the XFS/reflink requirement with a performance warning.
+	OverlayBDEnabled bool
+	// OverlayBDCheckTimeout bounds the node ublkd ping/dial-retry wait when OverlayBDEnabled
+	// is true (0 = DefaultOverlayBDCheckTimeout).
+	OverlayBDCheckTimeout time.Duration
 	// AssetsDir is the Firecracker asset directory (binary/jailer).
 	AssetsDir string
 	// MinFreeBytes is the minimum free space on the StateRoot filesystem.
@@ -93,10 +93,10 @@ type CheckConfig struct {
 const (
 	DefaultMinFreeBytes = int64(10) << 30 // 10GiB
 	DefaultMinMemBytes  = int64(2) << 30  // 2GiB
-	// DefaultOCICheckTimeout matches overlaybd-node's default startup recovery
+	// DefaultOverlayBDCheckTimeout matches overlaybd-node's default startup recovery
 	// + pool prewarm window (60s recovery timeout + 30s headroom) so a rolling
 	// restart does not strip node scheduling labels while ublkd is recovering.
-	DefaultOCICheckTimeout = 90 * time.Second
+	DefaultOverlayBDCheckTimeout = 90 * time.Second
 	// minKernelMajor/minor is the host kernel floor: Linux 5.10 (LTS,
 	// the baseline Firecracker CI validates).
 	minKernelMajor, minKernelMinor = 5, 10
@@ -124,8 +124,8 @@ func runChecks(parent context.Context, config CheckConfig, probes Probes) Report
 	if config.MinMemBytes <= 0 {
 		config.MinMemBytes = DefaultMinMemBytes
 	}
-	if config.OCICheckTimeout <= 0 {
-		config.OCICheckTimeout = DefaultOCICheckTimeout
+	if config.OverlayBDCheckTimeout <= 0 {
+		config.OverlayBDCheckTimeout = DefaultOverlayBDCheckTimeout
 	}
 	report := Report{}
 	checkArch(&report, probes)
@@ -137,12 +137,12 @@ func runChecks(parent context.Context, config CheckConfig, probes Probes) Report
 	checkStateRootDirs(&report, config)
 	checkStateRootFS(&report, probes, config)
 	checkAssets(&report, config, probes)
-	if config.OCIEnabled {
-		probe := probes.CheckOCI
+	if config.OverlayBDEnabled {
+		probe := probes.CheckOverlayBD
 		if probe == nil {
-			probe = CheckOCI
+			probe = CheckOverlayBD
 		}
-		ctx, cancel := context.WithTimeout(parent, config.OCICheckTimeout)
+		ctx, cancel := context.WithTimeout(parent, config.OverlayBDCheckTimeout)
 		err := probe(ctx)
 		cancel()
 		if err != nil {
@@ -325,8 +325,8 @@ func checkStateRootFS(report *Report, probes Probes, config CheckConfig) {
 		report.fail("stateroot-filesystem", fmt.Sprintf("type %s, %s (minimum %d GiB)", fs.Type, free, config.MinFreeBytes>>30))
 		return
 	}
-	if config.OCIEnabled {
-		report.warn("stateroot-filesystem", fmt.Sprintf("type %s, %s; FAST_SANDBOX_OCI_ENABLED=true: skipping XFS/reflink validation; native template rootfs copies may take longer and extend snapshot pause windows", fs.Type, free))
+	if config.OverlayBDEnabled {
+		report.warn("stateroot-filesystem", fmt.Sprintf("type %s, %s; FAST_SANDBOX_OVERLAYBD_ENABLED=true: skipping XFS/reflink validation; native template rootfs copies may take longer and extend snapshot pause windows", fs.Type, free))
 		return
 	}
 	if fs.Type != "xfs" {
@@ -391,9 +391,9 @@ func ParseBytes(value string) (int64, error) {
 	return number, nil
 }
 
-// CheckOCI verifies tools and the node daemon independently of the agent API.
-func CheckOCI(ctx context.Context) error {
-	root := filepath.Join(runtimecatalog.OCIToolsDir, "current")
+// CheckOverlayBD verifies tools and the node daemon independently of the agent API.
+func CheckOverlayBD(ctx context.Context) error {
+	root := filepath.Join(runtimecatalog.OverlayBDToolsDir, "current")
 	for _, name := range []string{"bin/fsb-vm", "bin/overlaybd-create", "bin/overlaybd-commit", "bin/overlaybd-resize", "bin/overlaybd-import-raw"} {
 		info, err := os.Stat(filepath.Join(root, name))
 		if err != nil {
@@ -403,10 +403,10 @@ func CheckOCI(ctx context.Context) error {
 			return fmt.Errorf("OCI tool %s is not executable", name)
 		}
 	}
-	return checkOCISocket(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"))
+	return checkOverlayBDSocket(ctx, filepath.Join(runtimecatalog.OverlayBDSocketDir, "ublkd.sock"))
 }
 
-func checkOCISocket(ctx context.Context, socket string) error {
+func checkOverlayBDSocket(ctx context.Context, socket string) error {
 	if _, err := ublkd.PingSocket(ctx, socket); err != nil {
 		return fmt.Errorf("node ublkd: %w", err)
 	}

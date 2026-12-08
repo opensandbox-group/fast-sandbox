@@ -6,7 +6,7 @@ package firecracker
 // pair, resume the VM on every path, assemble a restore-compatible manifest
 // (byte-format shared with the golden-image builder via internal/artifacts),
 // and publish the set. Native publication requires the node runtime-agent
-// and its store credentials; OCI publication uses the Fastlet registry credentials.
+// and its store credentials; OverlayBD publication uses the Fastlet registry credentials.
 
 import (
 	"context"
@@ -29,7 +29,8 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdenv"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
@@ -131,9 +132,9 @@ func supportsNativeRootfsOnlyTopology(vmmDir, stateRoot string) bool {
 func (d *Driver) SupportsRootfsBootCreate() bool { return true }
 
 // SupportsPublishingLocalConsume advertises pre-publish local cache pinning
-// and LocalOnly restores on the OCI path without requiring extra feature flags.
+// and LocalOnly restores on the OverlayBD path without requiring extra feature flags.
 func (d *Driver) SupportsPublishingLocalConsume() bool {
-	return os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled
+	return overlaybdenv.Get("FAST_SANDBOX_OVERLAYBD_ENABLED", "") == overlaybdEnabled
 }
 
 // validateSnapshotInput validates the mode, kind, and identifier constraints
@@ -186,7 +187,7 @@ func resolveSnapshotBacking(state *SandboxState) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	return source, strings.HasPrefix(source, ocitemplate.Prefix), nil
+	return source, strings.HasPrefix(source, overlaybdtemplate.Prefix), nil
 }
 
 func loadSnapshotState(stateRoot, sandboxID string) (*SandboxState, error) {
@@ -239,12 +240,12 @@ func (d *Driver) CheckSnapshot(_ context.Context, input *runtimecontract.Snapsho
 		return fmt.Errorf("sandbox runtime is %q, not running", state.Phase)
 	}
 
-	source, oci, err := resolveSnapshotBacking(state)
+	source, overlaybd, err := resolveSnapshotBacking(state)
 	if err != nil {
 		return err
 	}
-	if oci {
-		if err := validateOCISupport(source); err != nil {
+	if overlaybd {
+		if err := validateOverlayBDSupport(source); err != nil {
 			return err
 		}
 		if _, err := checkpointDestinationForSource(source, "admission"); err != nil {
@@ -278,7 +279,7 @@ func (d *Driver) CheckSnapshot(_ context.Context, input *runtimecontract.Snapsho
 var snapshotMu sync.Mutex
 
 // CreateSnapshot snapshots a running Sandbox in place and publishes the
-// artifact set. Native template snapshots publish a name index; OCI templates
+// artifact set. Native template snapshots publish a name index; OverlayBD templates
 // publish an immutable registry reference for later creates; checkpoint snapshots publish an instance-private
 // set (no index) that only the owning Sandbox resumes from. The VM is always
 // resumed; a failed dump leaves the Sandbox running and discards the staging
@@ -318,15 +319,15 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	}
 	d.mu.RUnlock()
 	plan.sandboxDir = filepath.Join(plan.stateRoot, sandboxStateDir, plan.sandboxID)
-	ociSnapshot, err := prepareOCISnapshot(plan)
+	overlaybdSnapshot, err := prepareOverlayBDSnapshot(plan)
 	if err != nil {
 		return nil, err
 	}
-	if !ociSnapshot && kind == fastletapi.SnapshotKindTemplate && input.TemplateName == "" {
+	if !overlaybdSnapshot && kind == fastletapi.SnapshotKindTemplate && input.TemplateName == "" {
 		return nil, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
-	plan.staging = snapshotStagingPath(plan.stateRoot, d.podUID, plan.snapshotID, ociSnapshot)
-	plan.ociSnapshot = ociSnapshot
+	plan.staging = snapshotStagingPath(plan.stateRoot, d.podUID, plan.snapshotID, overlaybdSnapshot)
+	plan.overlaybdSnapshot = overlaybdSnapshot
 	if err := d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
 		return nil, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
 	}
@@ -346,7 +347,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		return nil, dumpErr
 	}
 	defer plan.cleanupSpill()
-	if capErr := d.ensurePostDumpPackCapacity(ctx, plan, ociSnapshot); capErr != nil {
+	if capErr := d.ensurePostDumpPackCapacity(ctx, plan, overlaybdSnapshot); capErr != nil {
 		_ = os.RemoveAll(plan.staging)
 		return nil, capErr
 	}
@@ -383,15 +384,15 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	}
 
 	_, finishAssemble := startStage(ctx, "snapshot.manifest_assemble")
-	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, d.ociRoot(), plan.staging, plan.sandboxDir, kind, plan.vmstateFilePath(), plan.memoryFilePath())
+	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, d.overlaybdRoot(), plan.staging, plan.sandboxDir, kind, plan.vmstateFilePath(), plan.memoryFilePath())
 	finishAssemble(err)
 	if err != nil {
 		_ = os.RemoveAll(plan.staging)
 		return nil, err
 	}
 
-	if ociSnapshot {
-		return d.publishOCISnapshot(ctx, plan, sizeBytes, kind, input.OnPublishing)
+	if overlaybdSnapshot {
+		return d.publishOverlayBDSnapshot(ctx, plan, sizeBytes, kind, input.OnPublishing)
 	}
 	client, err := d.agentClientOrNil()
 	if err != nil {
@@ -715,10 +716,10 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 		return fmt.Errorf("remove snapshot staging %s: %w", staging, err)
 	}
 	if podUID != "" {
-		ociStaging := snapshotStagingPath(stateRoot, podUID, snapshotID, true)
-		d.unprotectStaging(ociStaging)
-		if err := d.cleanupSnapshotStaging(ctx, ociStaging); err != nil {
-			return fmt.Errorf("remove OCI snapshot staging %s: %w", ociStaging, err)
+		overlaybdStaging := snapshotStagingPath(stateRoot, podUID, snapshotID, true)
+		d.unprotectStaging(overlaybdStaging)
+		if err := d.cleanupSnapshotStaging(ctx, overlaybdStaging); err != nil {
+			return fmt.Errorf("remove OverlayBD snapshot staging %s: %w", overlaybdStaging, err)
 		}
 	}
 	if spillRoot := d.snapshotSpillRoot(); spillRoot != "" {
@@ -749,15 +750,15 @@ func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) error {
 
 // ensurePostDumpPackCapacity guards StateRoot before fsb-vm pack for high-dirty
 // Diff dumps and Full dumps that fell back from direct spill.
-func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, ociSnapshot bool) error {
-	if !ociSnapshot {
+func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, overlaybdSnapshot bool) error {
+	if !overlaybdSnapshot {
 		return nil
 	}
 	if !plan.diffMemory && (plan.spillDirect() || plan.spillRoot == "") {
 		return nil
 	}
 	var stagedUpperBytes int64
-	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+	for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 		if _, allocated, err := artifacts.AllocatedFileBytes(filepath.Join(plan.staging, name)); err == nil {
 			stagedUpperBytes += allocated
 		}
@@ -840,7 +841,7 @@ func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
 	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
 		// Frozen upper extents, snapfiles and compressed output are staged;
 		// remote parent data is never materialized in local scratch space.
-		home := filepath.Join(d.ociRoot(), "sandboxes", plan.sandboxID, "upper")
+		home := filepath.Join(d.overlaybdRoot(), "sandboxes", plan.sandboxID, "upper")
 		upperBytes, err := allocatedUpperBytes(home)
 		if err != nil {
 			return 0, err
@@ -886,7 +887,7 @@ type dumpPlan struct {
 	bootTimeout          int32
 	spillRoot            string
 	spillDir             string
-	ociSnapshot          bool
+	overlaybdSnapshot    bool
 	spilled              bool
 	diffMemory           bool
 	memoryLogicalBytes   int64
@@ -895,9 +896,9 @@ type dumpPlan struct {
 	verifiedFiles        map[string]agentpull.VerifiedFile
 }
 
-// spillDirect reports whether OCI packing reads vmstate/memory straight from spillDir.
+// spillDirect reports whether OverlayBD packing reads vmstate/memory straight from spillDir.
 func (p dumpPlan) spillDirect() bool {
-	return p.ociSnapshot && p.spilled && p.spillDir != ""
+	return p.overlaybdSnapshot && p.spilled && p.spillDir != ""
 }
 
 func (p dumpPlan) snapshotFilePath(spillName, stagedName string) string {
@@ -1116,8 +1117,8 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	if err != nil {
 		return err
 	}
-	ociRoot := strings.HasPrefix(sourceRef, "oci://")
-	if ociRoot {
+	overlaybdRoot := strings.HasPrefix(sourceRef, "oci://")
+	if overlaybdRoot {
 		rootfs = filepath.Join(filepath.Dir(rootfs), rootfsDeviceName)
 	}
 	cleanupSpill := func() {
@@ -1127,7 +1128,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		plan.cleanupSpill()
 	}
 
-	snapParent, prepErr := d.prepareDumpTargets(plan, state, ociRoot, vmstateTarget, memoryTarget, spillDir, jailDumpDir)
+	snapParent, prepErr := d.prepareDumpTargets(plan, state, overlaybdRoot, vmstateTarget, memoryTarget, spillDir, jailDumpDir)
 	if prepErr != nil {
 		cleanupSpill()
 		return prepErr
@@ -1142,7 +1143,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	// in-window full copy: it is not atomic and must happen while paused.
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
 	rootfsCloned := false
-	if !ociRoot && reflinkOnly(rootfs, stagedRootfs) == nil {
+	if !overlaybdRoot && reflinkOnly(rootfs, stagedRootfs) == nil {
 		rootfsCloned = true
 	}
 
@@ -1154,7 +1155,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		attribute.Bool("fast_sandbox.spilled", plan.spilled),
 		attribute.Bool("fast_sandbox.jailed", plan.jailed),
 		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
-		attribute.Bool("fast_sandbox.oci_root", ociRoot),
+		attribute.Bool("fast_sandbox.overlaybd_root", overlaybdRoot),
 		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
 	)
 	if err := client.Pause(ctx); err != nil {
@@ -1164,7 +1165,7 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		return fmt.Errorf("pause microVM: %w", err)
 	}
 	dumpErr := func() error {
-		if !rootfsCloned && !ociRoot {
+		if !rootfsCloned && !overlaybdRoot {
 			if copyErr := copyReflinkOrCopy(rootfs, stagedRootfs); copyErr != nil {
 				return fmt.Errorf("copy instance rootfs: %w", copyErr)
 			}
@@ -1181,8 +1182,8 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 		if err != nil {
 			return fmt.Errorf("create Firecracker snapshot: %w", err)
 		}
-		if ociRoot {
-			if upperErr := d.captureOCISnapshotMetadata(ctx, plan, snapParent); upperErr != nil {
+		if overlaybdRoot {
+			if upperErr := d.captureOverlayBDSnapshotMetadata(ctx, plan, snapParent); upperErr != nil {
 				return upperErr
 			}
 		}
@@ -1230,7 +1231,7 @@ func finalizeStagedDump(plan *dumpPlan, dumpSpan oteltrace.Span, spillDir, jailD
 	}
 
 	if plan.spillDirect() {
-		// OCI pack reads spillDir directly and removes it on completion.
+		// OverlayBD pack reads spillDir directly and removes it on completion.
 		dumpSpan.SetAttributes(
 			attribute.Bool("fast_sandbox.spill_direct", true),
 			attribute.Int64("fast_sandbox.spill_relocate_ms", 0),
@@ -1605,7 +1606,7 @@ func importRestoreBundle(ctx context.Context, plan importPlan) {
 // stateImportDir selects an ordinary shared directory for OCI state handoff.
 // Native bundles already live on the shared filesystem.
 func (d *Driver) stateImportDir(reference, sandboxUID string) string {
-	if !strings.HasPrefix(reference, ocitemplate.Prefix) {
+	if !strings.HasPrefix(reference, overlaybdtemplate.Prefix) {
 		return ""
 	}
 	return filepath.Join(d.config.StateRoot, sandboxStateDir, sandboxUID)
@@ -1717,7 +1718,7 @@ type snapshotManifestEntries struct {
 	Names                 []string
 }
 
-func inspectStagedMemorySnapshot(staging, memoryPath string, isOCI bool) *artifacts.VMMemorySnapshot {
+func inspectStagedMemorySnapshot(staging, memoryPath string, isOverlayBD bool) *artifacts.VMMemorySnapshot {
 	if memoryPath == "" {
 		memoryPath = filepath.Join(staging, memorySnapshotName)
 	}
@@ -1726,8 +1727,8 @@ func inspectStagedMemorySnapshot(staging, memoryPath string, isOCI bool) *artifa
 		return nil
 	}
 	snapType := artifacts.MemorySnapshotTypeFull
-	if isOCI {
-		if _, parentErr := os.Stat(filepath.Join(staging, ocitemplate.SnapfilesParentName)); parentErr == nil {
+	if isOverlayBD {
+		if _, parentErr := os.Stat(filepath.Join(staging, overlaybdtemplate.SnapfilesParentName)); parentErr == nil {
 			snapType = artifacts.MemorySnapshotTypeDiff
 		}
 	}
@@ -1738,7 +1739,7 @@ func inspectStagedMemorySnapshot(staging, memoryPath string, isOCI bool) *artifa
 	}
 }
 
-func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (int64, error) {
+func statStagedOverlayBDSnapshotFile(staging, name, vmstatePath, memoryPath string) (int64, error) {
 	fullPath := filepath.Join(staging, name)
 	switch name {
 	case vmstateSnapshotName:
@@ -1760,21 +1761,21 @@ func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (i
 	return info.Size(), nil
 }
 
-func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool) (snapshotManifestEntries, error) {
+func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOverlayBD bool) (snapshotManifestEntries, error) {
 	bundleFiles, err := stagedBundleFiles(staging)
 	if err != nil {
 		return snapshotManifestEntries{}, err
 	}
 
-	if isOCI {
+	if isOverlayBD {
 		bundleFiles = bundleFiles[1:]
 	}
 	files, stateFiles := map[string]artifacts.ManifestFile{}, map[string]artifacts.ManifestFile{}
 	var sizeBytes, rootfsSize int64
 	cache := map[string]string{}
 	for _, name := range bundleFiles {
-		if isOCI && (name == vmstateSnapshotName || name == memorySnapshotName) {
-			size, statErr := statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath)
+		if isOverlayBD && (name == vmstateSnapshotName || name == memorySnapshotName) {
+			size, statErr := statStagedOverlayBDSnapshotFile(staging, name, vmstatePath, memoryPath)
 			if statErr != nil {
 				return snapshotManifestEntries{}, statErr
 			}
@@ -1790,7 +1791,7 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 		case vaultBundleName, policyBundleName:
 			stateFiles[name] = file
 		default:
-			if !isOCI {
+			if !isOverlayBD {
 				files[name] = file
 			}
 		}
@@ -1798,8 +1799,8 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 			rootfsSize = file.SizeBytes
 		}
 	}
-	if isOCI {
-		upper, err := ocitemplate.ReadRootfsUpper(staging)
+	if isOverlayBD {
+		upper, err := overlaybdtemplate.ReadRootfsUpper(staging)
 		if err != nil {
 			return snapshotManifestEntries{}, err
 		}
@@ -1811,23 +1812,23 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
 		StateFiles:     stateFiles,
 		RootfsSize:     rootfsSize,
 		SizeBytes:      sizeBytes,
-		MemorySnapshot: inspectStagedMemorySnapshot(staging, memoryPath, isOCI),
+		MemorySnapshot: inspectStagedMemorySnapshot(staging, memoryPath, isOverlayBD),
 		Cache:          cache,
 		Names:          bundleFiles,
 	}, nil
 }
 
-func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind, vmstatePath, memoryPath string) (int64, error) {
+func assembleSnapshotManifestWithFiles(stateRoot, overlaybdRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind, vmstatePath, memoryPath string) (int64, error) {
 	state, err := loadState(sandboxDir)
 	if err != nil {
 		return 0, err
 	}
-	document, sourceRef, err := snapshotSourceDocument(stateRoot, ociRoot, state)
+	document, sourceRef, err := snapshotSourceDocument(stateRoot, overlaybdRoot, state)
 	if err != nil {
 		return 0, err
 	}
-	isOCI := strings.HasPrefix(sourceRef, ocitemplate.Prefix)
-	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, isOCI)
+	isOverlayBD := strings.HasPrefix(sourceRef, overlaybdtemplate.Prefix)
+	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, isOverlayBD)
 	if err != nil {
 		return 0, err
 	}
@@ -1888,7 +1889,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	if err != nil {
 		return 0, err
 	}
-	if err := applyManifestFileSections(document, staging, entries, isOCI); err != nil {
+	if err := applyManifestFileSections(document, staging, entries, isOverlayBD); err != nil {
 		return 0, err
 	}
 	payload, err := json.MarshalIndent(document, "", "  ")
@@ -1904,7 +1905,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	return entries.SizeBytes, nil
 }
 
-func applyManifestFileSections(document map[string]json.RawMessage, staging string, entries snapshotManifestEntries, isOCI bool) error {
+func applyManifestFileSections(document map[string]json.RawMessage, staging string, entries snapshotManifestEntries, isOverlayBD bool) error {
 	delete(document, "memorySnapshot")
 	if entries.MemorySnapshot != nil {
 		raw, err := json.Marshal(entries.MemorySnapshot)
@@ -1914,7 +1915,7 @@ func applyManifestFileSections(document map[string]json.RawMessage, staging stri
 		document["memorySnapshot"] = raw
 	}
 	delete(document, "files")
-	if isOCI {
+	if isOverlayBD {
 		return nil
 	}
 	rawFiles, err := json.Marshal(entries.Files)
@@ -1958,33 +1959,33 @@ func unlinkStaleDumpTargets(plan *dumpPlan, vmstateTarget, memoryTarget, spillDi
 	return nil
 }
 
-func (d *Driver) prepareDumpTargets(plan *dumpPlan, state *SandboxState, ociRoot bool, vmstateTarget, memoryTarget, spillDir, jailDumpDir string) (ocitemplate.SnapfilesParent, error) {
+func (d *Driver) prepareDumpTargets(plan *dumpPlan, state *SandboxState, overlaybdRoot bool, vmstateTarget, memoryTarget, spillDir, jailDumpDir string) (overlaybdtemplate.SnapfilesParent, error) {
 	if err := unlinkStaleDumpTargets(plan, vmstateTarget, memoryTarget, spillDir, jailDumpDir); err != nil {
-		return ocitemplate.SnapfilesParent{}, err
+		return overlaybdtemplate.SnapfilesParent{}, err
 	}
-	return d.resolveDiffSnapshotParent(plan, state, ociRoot, spillDir, jailDumpDir), nil
+	return d.resolveDiffSnapshotParent(plan, state, overlaybdRoot, spillDir, jailDumpDir), nil
 }
 
-func (d *Driver) diffSnapshotParent(sandboxID string, state *SandboxState, logFallback bool, probeFn func(string) bool, dirs ...string) (ocitemplate.SnapfilesParent, bool) {
+func (d *Driver) diffSnapshotParent(sandboxID string, state *SandboxState, logFallback bool, probeFn func(string) bool, dirs ...string) (overlaybdtemplate.SnapfilesParent, bool) {
 	if !state.DirtyPagesTracked || !diffMemorySnapshotEnabled() {
-		return ocitemplate.SnapfilesParent{}, false
+		return overlaybdtemplate.SnapfilesParent{}, false
 	}
-	candidate, ok, err := readOCISnapfilesParent(d.ociRoot(), sandboxID)
+	candidate, ok, err := readOverlayBDSnapfilesParent(d.overlaybdRoot(), sandboxID)
 	if err != nil {
 		if logFallback {
 			klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unavailable", "sandboxID", sandboxID, "err", err)
 		}
-		return ocitemplate.SnapfilesParent{}, false
+		return overlaybdtemplate.SnapfilesParent{}, false
 	}
 	if !ok {
-		return ocitemplate.SnapfilesParent{}, false
+		return overlaybdtemplate.SnapfilesParent{}, false
 	}
 	for _, dir := range dirs {
 		if dir != "" && !probeFn(dir) {
 			if logFallback {
 				klog.V(2).InfoS("falling back to full memory snapshot; filesystem lacks 4KiB SEEK_HOLE support", "sandboxID", sandboxID)
 			}
-			return ocitemplate.SnapfilesParent{}, false
+			return overlaybdtemplate.SnapfilesParent{}, false
 		}
 	}
 	return candidate, true
@@ -2003,9 +2004,9 @@ func (d *Driver) canUseDiffMemoryForFootprint(plan dumpPlan, state *SandboxState
 	return ok
 }
 
-func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string) ocitemplate.SnapfilesParent {
-	if !ociRoot {
-		return ocitemplate.SnapfilesParent{}
+func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, overlaybdRoot bool, spillDir, jailDumpDir string) overlaybdtemplate.SnapfilesParent {
+	if !overlaybdRoot {
+		return overlaybdtemplate.SnapfilesParent{}
 	}
 	spillCheck, jailCheck := "", ""
 	if plan.spilled {
@@ -2035,23 +2036,23 @@ func consumeDirtyTrackingForSnapshot(sandboxDir string, state *SandboxState, dif
 	return "Full", nil
 }
 
-func (d *Driver) captureOCISnapshotMetadata(ctx context.Context, plan *dumpPlan, snapParent ocitemplate.SnapfilesParent) error {
-	if err := captureOCIUpper(context.WithoutCancel(ctx), d.ociRoot(), plan.sandboxID, plan.staging, d.upperCopyPolicy()); err != nil {
+func (d *Driver) captureOverlayBDSnapshotMetadata(ctx context.Context, plan *dumpPlan, snapParent overlaybdtemplate.SnapfilesParent) error {
+	if err := captureOverlayBDUpper(context.WithoutCancel(ctx), d.overlaybdRoot(), plan.sandboxID, plan.staging, d.upperCopyPolicy()); err != nil {
 		return fmt.Errorf("freeze OverlayBD private upper: %w", err)
 	}
 	if plan.diffMemory {
-		if err := writeOCISnapfilesParent(plan.staging, snapParent); err != nil {
+		if err := writeOverlayBDSnapfilesParent(plan.staging, snapParent); err != nil {
 			return fmt.Errorf("record OverlayBD snapfiles parent: %w", err)
 		}
 	}
 	return nil
 }
 
-func readSourceManifest(stateRoot, ociRoot, image, sandboxID string) ([]byte, error) {
+func readSourceManifest(stateRoot, overlaybdRoot, image, sandboxID string) ([]byte, error) {
 	var payload []byte
 	var err error
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
-		payload, err = readPreparedOCIManifest(ociRoot, sandboxID)
+	if strings.HasPrefix(image, overlaybdtemplate.Prefix) {
+		payload, err = readPreparedOverlayBDManifest(overlaybdRoot, sandboxID)
 	} else {
 		payload, err = os.ReadFile(cachedManifestPath(stateRoot, image))
 	}
@@ -2068,9 +2069,9 @@ func readSourceManifest(stateRoot, ociRoot, image, sandboxID string) ([]byte, er
 	return payload, nil
 }
 
-// OCI pack paths are Pod-private so cleanup cannot affect a replacement Pod.
-func snapshotStagingPath(stateRoot, podUID, snapshotID string, oci bool) string {
-	if oci {
+// OverlayBD pack paths are Pod-private so cleanup cannot affect a replacement Pod.
+func snapshotStagingPath(stateRoot, podUID, snapshotID string, overlaybd bool) string {
+	if overlaybd {
 		return filepath.Join(stateRoot, snapshotStagingDir, podUID, snapshotID)
 	}
 	return filepath.Join(stateRoot, snapshotStagingDir, snapshotID)
@@ -2093,13 +2094,13 @@ func allocatedUpperBytes(home string) (int64, error) {
 	return total, nil
 }
 
-func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map[string]json.RawMessage, string, error) {
+func snapshotSourceDocument(stateRoot, overlaybdRoot string, state *SandboxState) (map[string]json.RawMessage, string, error) {
 	// Capture follows source lineage: new instances read the template, while checkpoint-restored instances read the cached checkpoint; the original image may no longer be on this node.
 	sourceRef, err := restoreReference(state.Config.Desired)
 	if err != nil {
 		return nil, "", err
 	}
-	raw, err := readSourceManifest(stateRoot, ociRoot, sourceRef, state.Config.Identity.SandboxUID)
+	raw, err := readSourceManifest(stateRoot, overlaybdRoot, sourceRef, state.Config.Identity.SandboxUID)
 	if err != nil {
 		return nil, "", err
 	}

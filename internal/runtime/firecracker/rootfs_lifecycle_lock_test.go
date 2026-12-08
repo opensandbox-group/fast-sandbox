@@ -87,7 +87,7 @@ func TestSandboxMutationFencedByCaptureIntent(t *testing.T) {
 
 func TestDriverLifecyclePreservesUnreconciledCapture(t *testing.T) {
 	fixture := newDriverFixture(t)
-	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", "true")
 	fixture.sandboxSpec.Desired.Image = "oci://example.com/rootfs:test"
 	require.NoError(t, fixture.driver.Initialize(t.Context(), ""))
 	directory, err := ensureSandboxDir(fixture.stateRoot, "sandbox-1")

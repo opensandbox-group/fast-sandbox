@@ -32,7 +32,7 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 )
@@ -170,14 +170,14 @@ const (
 	publishingProbeLost
 )
 
-func (r *SandboxReconciler) probeRemoteOCICheckpoint(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus) (bool, error) {
+func (r *SandboxReconciler) probeRemoteOverlayBDCheckpoint(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus) (bool, error) {
 	if r.ProbeRemoteCheckpoint != nil {
 		return r.ProbeRemoteCheckpoint(ctx, sandbox, checkpoint)
 	}
-	if sandbox == nil || checkpoint == nil || !strings.HasPrefix(checkpoint.ManifestRef, ocitemplate.Prefix) {
+	if sandbox == nil || checkpoint == nil || !strings.HasPrefix(checkpoint.ManifestRef, overlaybdtemplate.Prefix) {
 		return false, nil
 	}
-	if err := ocitemplate.ValidateDigestReference(checkpoint.ManifestRef, checkpoint.ArtifactDigest); err != nil {
+	if err := overlaybdtemplate.ValidateDigestReference(checkpoint.ManifestRef, checkpoint.ArtifactDigest); err != nil {
 		return false, nil
 	}
 	var secret corev1.Secret
@@ -190,19 +190,19 @@ func (r *SandboxReconciler) probeRemoteOCICheckpoint(ctx context.Context, sandbo
 	}
 	credentials := func(_ context.Context, reference string) (auth.Credential, error) {
 		value, _ := compiled.Match(reference)
-		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
+		return overlaybdtemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
 	}
-	var options []ocitemplate.RepositoryOption
-	if matched, ok := compiled.Match(strings.TrimPrefix(checkpoint.ManifestRef, ocitemplate.Prefix)); ok && matched.PlainHTTP {
-		options = append(options, ocitemplate.WithPlainHTTP(true))
+	var options []overlaybdtemplate.RepositoryOption
+	if matched, ok := compiled.Match(strings.TrimPrefix(checkpoint.ManifestRef, overlaybdtemplate.Prefix)); ok && matched.PlainHTTP {
+		options = append(options, overlaybdtemplate.WithPlainHTTP(true))
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, remoteCheckpointProbeTTL)
 	defer cancel()
-	repo, ref, err := ocitemplate.Repository(checkpoint.ManifestRef, credentials, options...)
+	repo, ref, err := overlaybdtemplate.Repository(checkpoint.ManifestRef, credentials, options...)
 	if err != nil {
 		return false, err
 	}
-	if _, err := ocitemplate.ResolveFrom(probeCtx, ref, repo); err != nil {
+	if _, err := overlaybdtemplate.ResolveFrom(probeCtx, ref, repo); err != nil {
 		if errors.Is(err, errdef.ErrNotFound) {
 			return false, nil
 		}
@@ -224,14 +224,14 @@ func (r *SandboxReconciler) handlePublishingCheckpointLoss(
 	forPause bool,
 ) (ctrl.Result, error) {
 	if checkpoint != nil {
-		published, probeErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+		published, probeErr := r.probeRemoteOverlayBDCheckpoint(ctx, sandbox, checkpoint)
 		if probeErr != nil {
-			klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently; deferring CheckpointPublishLost",
+			klog.FromContext(ctx).V(1).Info("remote OverlayBD checkpoint probe failed transiently; deferring CheckpointPublishLost",
 				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "reason", redactRemoteProbeError(probeErr))
 			return ctrl.Result{RequeueAfter: PauseRetryInterval}, nil
 		}
 		if published {
-			klog.FromContext(ctx).Info("remote OCI probe confirmed publishing checkpoint is durable; promoting to Published",
+			klog.FromContext(ctx).Info("remote OverlayBD probe confirmed publishing checkpoint is durable; promoting to Published",
 				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
 			if forPause {
 				return r.finalizePublishedPause(ctx, orchestrator, sandbox, checkpoint, nil)
@@ -282,9 +282,9 @@ func (r *SandboxReconciler) probePublishingCheckpoint(
 	observed, err := orchestrator.ObserveCheckpoint(ctx, sandbox, checkpoint.CheckpointID)
 	if err != nil {
 		if orchestration.IsNotFound(err) {
-			published, remoteErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+			published, remoteErr := r.probeRemoteOverlayBDCheckpoint(ctx, sandbox, checkpoint)
 			if remoteErr != nil {
-				klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently after Fastlet NotFound",
+				klog.FromContext(ctx).V(1).Info("remote OverlayBD checkpoint probe failed transiently after Fastlet NotFound",
 					"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", remoteErr.Error())
 				return sandbox, publishingProbeInProgress, "", nil
 			}
@@ -312,9 +312,9 @@ func (r *SandboxReconciler) probePublishingCheckpoint(
 			"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
 		return updated, publishingProbePromoted, "", nil
 	case fastletapi.SnapshotPhaseFailed:
-		published, remoteErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+		published, remoteErr := r.probeRemoteOverlayBDCheckpoint(ctx, sandbox, checkpoint)
 		if remoteErr != nil {
-			klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently after Fastlet Failed",
+			klog.FromContext(ctx).V(1).Info("remote OverlayBD checkpoint probe failed transiently after Fastlet Failed",
 				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", remoteErr.Error())
 			return sandbox, publishingProbeInProgress, "", nil
 		}

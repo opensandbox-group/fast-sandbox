@@ -16,23 +16,23 @@ import (
 	"github.com/spf13/cobra"
 	"oras.land/oras-go/v2/registry"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
-// Cache immutable OCI checkpoint metadata and layer blobs. Without --pin-dir,
+// Cache immutable OverlayBD checkpoint metadata and layer blobs. Without --pin-dir,
 // this runs after remote publication and moves staging blobs into the cache.
 // With --pin-dir, it runs before remote push on prepared metadata, hardlinking
 // blobs and manifests (Nlink >= 2) so staging stays intact for upload and LRU
 // eviction skips in-flight Publishing entries.
 func newCacheCheckpointCommand() *cobra.Command {
 	var published, authFile, artifacts, pinDir, namespace string
-	cmd := &cobra.Command{Use: "cache-checkpoint", Short: "Cache or pin prepared/published OCI checkpoint metadata and blobs", Hidden: true,
+	cmd := &cobra.Command{Use: "cache-checkpoint", Short: "Cache or pin prepared/published OverlayBD checkpoint metadata and blobs", Hidden: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			raw, err := os.ReadFile(published)
 			if err != nil {
 				return err
 			}
-			var result ocitemplate.PublishedCheckpoint
+			var result overlaybdtemplate.PublishedCheckpoint
 			if err := json.Unmarshal(raw, &result); err != nil {
 				return err
 			}
@@ -64,7 +64,7 @@ func newCacheCheckpointCommand() *cobra.Command {
 	return cmd
 }
 
-func cacheCheckpoint(ctx context.Context, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts string) error {
+func cacheCheckpoint(ctx context.Context, result *overlaybdtemplate.PublishedCheckpoint, config dockerConfig, artifacts string) error {
 	return cacheCheckpointWithPinNamespace(ctx, result, config, artifacts, "", "")
 }
 
@@ -75,7 +75,7 @@ func manifestPinPath(pinDir, cachePath string) string {
 	return filepath.Join(pinDir, "manifests", filepath.Base(filepath.Dir(cachePath))+"_"+filepath.Base(cachePath))
 }
 
-func pinPublishedImageManifests(pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint, config dockerConfig, pinDir, namespace string) ([]string, error) {
+func pinPublishedImageManifests(pair *overlaybdtemplate.Pair, result *overlaybdtemplate.PublishedCheckpoint, config dockerConfig, pinDir, namespace string) ([]string, error) {
 	var createdPins []string
 	for _, reference := range pair.ImageRefs() {
 		imageRef, _ := parseRegistryReference(reference)
@@ -97,8 +97,8 @@ func pinPublishedImageManifests(pair *ocitemplate.Pair, result *ocitemplate.Publ
 	return createdPins, nil
 }
 
-func cacheCheckpointWithPinNamespace(ctx context.Context, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir, namespace string) (retErr error) {
-	ref, err := parseRegistryReference(strings.TrimPrefix(result.Reference, ocitemplate.Prefix))
+func cacheCheckpointWithPinNamespace(ctx context.Context, result *overlaybdtemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir, namespace string) (retErr error) {
+	ref, err := parseRegistryReference(strings.TrimPrefix(result.Reference, overlaybdtemplate.Prefix))
 	if err != nil {
 		return err
 	}
@@ -110,7 +110,7 @@ func cacheCheckpointWithPinNamespace(ctx context.Context, result *ocitemplate.Pu
 	if pair.Metadata != nil {
 		publicationRef = pair.Rootfs
 	}
-	if publicationRef != strings.TrimPrefix(result.Reference, ocitemplate.Prefix) {
+	if publicationRef != strings.TrimPrefix(result.Reference, overlaybdtemplate.Prefix) {
 		return fmt.Errorf("published checkpoint pair mismatch")
 	}
 	// Validate all manifests before writing metadata or requesting blob imports.
@@ -185,7 +185,7 @@ func parseRequiredLocalBlobs(raw []string) (map[digest.Digest]bool, error) {
 	return required, nil
 }
 
-func collectPublishedCheckpointLayers(pair *ocitemplate.Pair, result *ocitemplate.PublishedCheckpoint) ([]oci.Descriptor, error) {
+func collectPublishedCheckpointLayers(pair *overlaybdtemplate.Pair, result *overlaybdtemplate.PublishedCheckpoint) ([]oci.Descriptor, error) {
 	var layers []oci.Descriptor
 	for _, reference := range pair.ImageRefs() {
 		imageRef, err := parseRegistryReference(reference)
@@ -214,7 +214,7 @@ func cacheRootfsConfigPinned(ref registry.Reference, config dockerConfig, artifa
 	if configDigest.Validate() != nil || configDigest.Algorithm() != digest.SHA256 {
 		return "", registry.Reference{}, fmt.Errorf("published RootfsOnly config requires a valid sha256 digest")
 	}
-	if manifest.Config.Size < 0 || manifest.Config.Size > ocitemplate.MaxRootfsConfigBytes {
+	if manifest.Config.Size < 0 || manifest.Config.Size > overlaybdtemplate.MaxRootfsConfigBytes {
 		return "", registry.Reference{}, fmt.Errorf("published RootfsOnly config size mismatch")
 	}
 	configRef := ref
@@ -237,7 +237,7 @@ func cacheRootfsConfigPinned(ref registry.Reference, config dockerConfig, artifa
 		return "", registry.Reference{}, err
 	}
 	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, ocitemplate.MaxRootfsConfigBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(file, overlaybdtemplate.MaxRootfsConfigBytes+1))
 	if err != nil {
 		return "", registry.Reference{}, err
 	}

@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"oras.land/oras-go/v2/content"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func templateRegistry(t *testing.T) (string, dockerConfig, *atomic.Int64, func()) {
@@ -27,10 +27,10 @@ func templateRegistry(t *testing.T) (string, dockerConfig, *atomic.Int64, func()
 	var snap oci.Manifest
 	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "snapfiles"), &snap))
 	snap.Annotations = map[string]string{
-		ocitemplate.AnnotationTemplateID:   "checkpoint-1",
-		ocitemplate.AnnotationSandboxUID:   "sandbox-1",
-		ocitemplate.AnnotationNamespace:    "tenant-a",
-		ocitemplate.AnnotationCheckpointID: "checkpoint-1",
+		overlaybdtemplate.AnnotationTemplateID:   "checkpoint-1",
+		overlaybdtemplate.AnnotationSandboxUID:   "sandbox-1",
+		overlaybdtemplate.AnnotationNamespace:    "tenant-a",
+		overlaybdtemplate.AnnotationCheckpointID: "checkpoint-1",
 	}
 	snapRaw, err := json.Marshal(snap)
 	require.NoError(t, err)
@@ -64,7 +64,7 @@ func templateRegistry(t *testing.T) (string, dockerConfig, *atomic.Int64, func()
 	host := strings.TrimPrefix(server.URL, "http://")
 	repository := host + "/team/template"
 	config := dockerConfig{Auths: map[string]authEntry{host + "/team": {Username: "reader", Password: "pool-secret"}}}
-	return ocitemplate.Prefix + repository + "@" + digest.FromBytes(snapRaw).String(), config, requests, server.Close
+	return overlaybdtemplate.Prefix + repository + "@" + digest.FromBytes(snapRaw).String(), config, requests, server.Close
 }
 
 func TestTemplateReferenceUsesPoolAuthAndCachesEntirePairOffline(t *testing.T) {
@@ -94,7 +94,7 @@ func TestTemplateReferenceUsesPoolAuthAndCachesEntirePairOffline(t *testing.T) {
 	}
 	require.Equal(t, coldRequests, requests.Load(), "warm preparation must not query registry metadata")
 
-	rotated := dockerConfig{Auths: map[string]authEntry{strings.SplitN(strings.TrimPrefix(reference, ocitemplate.Prefix), "/", 2)[0]: {Username: "other", Password: "other-secret"}}}
+	rotated := dockerConfig{Auths: map[string]authEntry{strings.SplitN(strings.TrimPrefix(reference, overlaybdtemplate.Prefix), "/", 2)[0]: {Username: "other", Password: "other-secret"}}}
 	third := templateFile{Template: templateRef{Reference: reference}}
 	require.Error(t, resolveTemplate(context.Background(), &third, rotated), "another access context cannot reuse cached metadata")
 }
@@ -104,7 +104,7 @@ func TestTemplateTagIsResolvedAgainAndCacheCorruptionIsRepaired(t *testing.T) {
 	reference, config, requests, _ := templateRegistry(t)
 	template := templateFile{Template: templateRef{Reference: reference}}
 	require.NoError(t, resolveTemplate(context.Background(), &template, config))
-	ref, err := parseRegistryReference(strings.TrimPrefix(reference, ocitemplate.Prefix))
+	ref, err := parseRegistryReference(strings.TrimPrefix(reference, overlaybdtemplate.Prefix))
 	require.NoError(t, err)
 	path, err := createManifestCachePath(ref, config)
 	require.NoError(t, err)
@@ -153,7 +153,7 @@ func TestLocalManifestOnlyHitsCacheWithoutNetworkAndFailsDeterministicallyOnMiss
 	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
 	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
 
-	_, err = resolveImageLocalOnly(t.Context(), strings.TrimPrefix(missingRef, ocitemplate.Prefix), config)
+	_, err = resolveImageLocalOnly(t.Context(), strings.TrimPrefix(missingRef, overlaybdtemplate.Prefix), config)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
 	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
@@ -166,7 +166,7 @@ func TestLocalManifestOnlyHitsCacheWithoutNetworkAndFailsDeterministicallyOnMiss
 	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
 	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
 
-	_, err = resolveImageLocalOnly(t.Context(), strings.TrimPrefix(tagRef, ocitemplate.Prefix), config)
+	_, err = resolveImageLocalOnly(t.Context(), strings.TrimPrefix(tagRef, overlaybdtemplate.Prefix), config)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errLocalArtifactUnavailable))
 	require.Equal(t, coldRequests, requests.Load(), "local-manifest-only misses must never contact the registry")
@@ -175,13 +175,13 @@ func TestLocalManifestOnlyHitsCacheWithoutNetworkAndFailsDeterministicallyOnMiss
 	doc := rootfsBootManifest()
 	vm, err := json.Marshal(doc)
 	require.NoError(t, err)
-	cfgBytes, err := ocitemplate.EncodeRootfsConfig(minimalImageConfig(), vm, nil)
+	cfgBytes, err := overlaybdtemplate.EncodeRootfsConfig(minimalImageConfig(), vm, nil)
 	require.NoError(t, err)
 	cfgDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, cfgBytes)
 	var rootManifest oci.Manifest
 	require.NoError(t, json.Unmarshal(cacheTestManifest(t, "rootfs-local-only"), &rootManifest))
 	rootManifest.Config = cfgDesc
-	rootManifest.Annotations = map[string]string{ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion}
+	rootManifest.Annotations = map[string]string{overlaybdtemplate.AnnotationRootfsMetadata: overlaybdtemplate.RootfsMetadataVersion}
 	rootRaw, err := json.Marshal(rootManifest)
 	require.NoError(t, err)
 	reg := newManifestCacheRegistry(t, rootRaw)
@@ -189,13 +189,13 @@ func TestLocalManifestOnlyHitsCacheWithoutNetworkAndFailsDeterministicallyOnMiss
 	reg.deny = true
 	reg.mu.Unlock()
 	rootRef := reg.reference(digest.FromBytes(rootRaw).String())
-	meta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{
+	meta, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{
 		Rootfs:   rootRef,
-		Metadata: &ocitemplate.RootfsMetadata{Manifest: vm},
+		Metadata: &overlaybdtemplate.RootfsMetadata{Manifest: vm},
 	}})
 	require.NoError(t, err)
-	published := &ocitemplate.PublishedCheckpoint{
-		Reference: ocitemplate.Prefix + rootRef,
+	published := &overlaybdtemplate.PublishedCheckpoint{
+		Reference: overlaybdtemplate.Prefix + rootRef,
 		Metadata:  meta,
 		Manifests: map[string]json.RawMessage{rootRef: rootRaw},
 	}
@@ -237,7 +237,7 @@ func TestLocalManifestOnlyHitsCacheWithoutNetworkAndFailsDeterministicallyOnMiss
 	require.Equal(t, "", nsFlag.DefValue)
 }
 
-func cacheCheckpointWithPin(ctx context.Context, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir string) error {
+func cacheCheckpointWithPin(ctx context.Context, result *overlaybdtemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir string) error {
 	return cacheCheckpointWithPinNamespace(ctx, result, config, artifacts, pinDir, "")
 }
 
@@ -271,13 +271,13 @@ func TestLocalManifestOnlySurvivesCredentialRotationWithNamespaceFence(t *testin
 	snapRef := reg.reference(digest.FromBytes(snapRaw).String())
 	parsedRef, err := parseRegistryReference(rootRef)
 	require.NoError(t, err)
-	meta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{
+	meta, err := json.Marshal(map[string]any{"oci": overlaybdtemplate.Pair{
 		Rootfs:    rootRef,
 		Snapfiles: snapRef,
 	}})
 	require.NoError(t, err)
-	published := &ocitemplate.PublishedCheckpoint{
-		Reference: ocitemplate.Prefix + snapRef,
+	published := &overlaybdtemplate.PublishedCheckpoint{
+		Reference: overlaybdtemplate.Prefix + snapRef,
 		Metadata:  meta,
 		Manifests: map[string]json.RawMessage{
 			rootRef: rootRaw,

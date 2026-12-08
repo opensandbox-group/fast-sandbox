@@ -14,7 +14,7 @@ import (
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
@@ -617,7 +617,7 @@ func resolveLegacyPendingPlatformState(
 	if ref == "" {
 		ref = source.Ref
 	}
-	if strings.HasPrefix(ref, ocitemplate.Prefix) {
+	if strings.HasPrefix(ref, overlaybdtemplate.Prefix) {
 		return nil, true, true
 	}
 	if ref == "" || stateRoot == "" {
@@ -701,9 +701,9 @@ func deriveLegacyDiskAttachment(
 	if resourcesReleased {
 		return nil, nil
 	}
-	isOCI := strings.HasPrefix(source.Ref, ocitemplate.Prefix) ||
+	isOverlayBD := strings.HasPrefix(source.Ref, overlaybdtemplate.Prefix) ||
 		(state.BootMachine != nil && filepath.Base(state.BootMachine.RootfsDrivePath) == rootfsDeviceName)
-	if isOCI {
+	if isOverlayBD {
 		for _, candidate := range legacyDiskCandidates(state, directory, rootfsDeviceName) {
 			info, err := os.Lstat(candidate)
 			if err != nil || info.IsDir() {

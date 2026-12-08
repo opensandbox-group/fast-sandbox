@@ -53,7 +53,7 @@ type Credential struct {
 	Password         string `json:"password,omitempty"`
 	IdentityToken    string `json:"identityToken,omitempty"`
 	// WriteUsername/WritePassword carry the optional publish (write) access
-	// key pair of an artifact store, or username/password for OCI checkpoint
+	// key pair of an artifact store, or username/password for OverlayBD checkpoint
 	// publication. Empty keeps the native object store read-only; OCI registries
 	// enforce push permission on the selected registry credential. The
 	// fields are compiled from a RegistryRule's writeSecretRef (plain

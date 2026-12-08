@@ -15,12 +15,12 @@ import (
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/observability/observabilitytest"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
-func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
+func TestOverlayBDRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
 	t.Run("oci-default-enabled", func(t *testing.T) {
 		t.Setenv(artifacts.DisableDiffMemorySnapshotEnv, "")
 		fixture := newDriverFixture(t)
@@ -29,7 +29,7 @@ func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
 		fixture.sandboxSpec.Desired.Image = image
 		raw, err := json.Marshal(preparedMetadata(t))
 		require.NoError(t, err)
-		installPreparedOCI(t, fixture, string(raw))
+		installPreparedOverlayBD(t, fixture, string(raw))
 
 		_, err = fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
 		require.NoError(t, err)
@@ -50,7 +50,7 @@ func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
 		fixture.sandboxSpec.Desired.Image = image
 		raw, err := json.Marshal(preparedMetadata(t))
 		require.NoError(t, err)
-		installPreparedOCI(t, fixture, string(raw))
+		installPreparedOverlayBD(t, fixture, string(raw))
 
 		_, err = fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
 		require.NoError(t, err)
@@ -81,7 +81,7 @@ func TestOCIRestoreTracksDirtyPagesByDefaultAndHonorsKillSwitch(t *testing.T) {
 	})
 }
 
-func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dirtyTracked bool) (string, ocitemplate.SnapfilesParent) {
+func seedOverlayBDSandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dirtyTracked bool) (string, overlaybdtemplate.SnapfilesParent) {
 	t.Helper()
 	sandboxID := fixture.sandboxSpec.Identity.SandboxUID
 	fixture.sandboxSpec.Desired.Image = "oci://r.example/templates/base:v1"
@@ -99,8 +99,8 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	}
 	require.NoError(t, saveState(sandboxDir, state))
 
-	ociRoot := fixture.driver.ociRoot()
-	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
+	overlaybdRoot := fixture.driver.overlaybdRoot()
+	home := filepath.Join(overlaybdRoot, "sandboxes", sandboxID)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, "upper"), 0o750))
 	require.NoError(t, os.MkdirAll(filepath.Join(home, "mnt"), 0o750))
 	upperData := filepath.Join(home, "upper", "writable_data")
@@ -125,7 +125,7 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	require.NoError(t, os.WriteFile(filepath.Join(home, "rootfs.config.v1.json"), raw, 0o600))
 
 	sharedKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	sharedHome := filepath.Join(ociRoot, "sandboxes", ".snapfiles", sharedKey)
+	sharedHome := filepath.Join(overlaybdRoot, "sandboxes", ".snapfiles", sharedKey)
 	require.NoError(t, os.MkdirAll(sharedHome, 0o750))
 	snapDigest := digest.FromString("snapfiles-base")
 	snapCfg := map[string]any{
@@ -151,12 +151,12 @@ func seedOCISandboxWithSnapfilesParent(t *testing.T, fixture *driverFixture, dir
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), raw, 0o600))
 
-	return sandboxID, ocitemplate.SnapfilesParent{
+	return sandboxID, overlaybdtemplate.SnapfilesParent{
 		Repository:       "r.example/templates/snapbase",
 		VirtualSizeBytes: 2 << 30,
 		BaseLayers:       1,
 		Lowers: []oci.Descriptor{{
-			MediaType: ocitemplate.OverlayBDLayerMediaType,
+			MediaType: overlaybdtemplate.OverlayBDLayerMediaType,
 			Digest:    snapDigest,
 			Size:      4096,
 		}},
@@ -171,7 +171,7 @@ func TestDumpRunningSandboxDiffOnceThenFullFallback(t *testing.T) {
 	t.Cleanup(func() { probeSparseHoleDir = origProbe })
 
 	fixture := newSnapshotDriverFixture(t)
-	sandboxID, expectedParent := seedOCISandboxWithSnapfilesParent(t, fixture, true)
+	sandboxID, expectedParent := seedOverlayBDSandboxWithSnapfilesParent(t, fixture, true)
 
 	staging1 := filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-diff-1")
 	require.NoError(t, os.MkdirAll(staging1, 0o750))
@@ -212,11 +212,11 @@ func TestDumpRunningSandboxDiffOnceThenFullFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "memory-dump-data", string(memContent), "stale target must be unlinked before dump")
 
-	gotParent, err := ocitemplate.ReadSnapfilesParent(staging1)
+	gotParent, err := overlaybdtemplate.ReadSnapfilesParent(staging1)
 	require.NoError(t, err)
 	require.Equal(t, expectedParent, *gotParent)
 
-	_, err = assembleSnapshotManifest(fixture.stateRoot, fixture.driver.ociRoot(), staging1, plan1.sandboxDir, fastletapi.SnapshotKindCheckpoint)
+	_, err = assembleSnapshotManifest(fixture.stateRoot, fixture.driver.overlaybdRoot(), staging1, plan1.sandboxDir, fastletapi.SnapshotKindCheckpoint)
 	require.NoError(t, err)
 	rawManifest1, err := os.ReadFile(filepath.Join(staging1, snapshotManifestName))
 	require.NoError(t, err)
@@ -252,10 +252,10 @@ func TestDumpRunningSandboxDiffOnceThenFullFallback(t *testing.T) {
 	require.False(t, plan2.diffMemory)
 	require.Len(t, fixture.server.snapshotDumps, 2)
 	require.Equal(t, "Full", fixture.server.snapshotDumps[1].SnapshotType)
-	_, err = os.Stat(filepath.Join(staging2, ocitemplate.SnapfilesParentName))
+	_, err = os.Stat(filepath.Join(staging2, overlaybdtemplate.SnapfilesParentName))
 	require.ErrorIs(t, err, os.ErrNotExist)
 
-	_, err = assembleSnapshotManifest(fixture.stateRoot, fixture.driver.ociRoot(), staging2, plan2.sandboxDir, fastletapi.SnapshotKindCheckpoint)
+	_, err = assembleSnapshotManifest(fixture.stateRoot, fixture.driver.overlaybdRoot(), staging2, plan2.sandboxDir, fastletapi.SnapshotKindCheckpoint)
 	require.NoError(t, err)
 	rawManifest2, err := os.ReadFile(filepath.Join(staging2, snapshotManifestName))
 	require.NoError(t, err)
@@ -272,7 +272,7 @@ func TestDumpRunningSandboxFallsBackToFullWithoutSparseHoleSupport(t *testing.T)
 	t.Cleanup(func() { probeSparseHoleDir = origProbe })
 
 	fixture := newSnapshotDriverFixture(t)
-	sandboxID, _ := seedOCISandboxWithSnapfilesParent(t, fixture, true)
+	sandboxID, _ := seedOverlayBDSandboxWithSnapfilesParent(t, fixture, true)
 
 	staging := filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-nosparse")
 	plan := dumpPlan{
@@ -288,7 +288,7 @@ func TestDumpRunningSandboxFallsBackToFullWithoutSparseHoleSupport(t *testing.T)
 	require.False(t, plan.diffMemory)
 	require.Len(t, fixture.server.snapshotDumps, 1)
 	require.Equal(t, "Full", fixture.server.snapshotDumps[0].SnapshotType)
-	_, err := os.Stat(filepath.Join(staging, ocitemplate.SnapfilesParentName))
+	_, err := os.Stat(filepath.Join(staging, overlaybdtemplate.SnapfilesParentName))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
@@ -369,13 +369,13 @@ func TestDumpFootprintBytesRelaxedForDiffMemory(t *testing.T) {
 	t.Cleanup(func() { probeSparseHoleDir = origProbe })
 
 	fixture := newSnapshotDriverFixture(t)
-	sandboxID, _ := seedOCISandboxWithSnapfilesParent(t, fixture, true)
+	sandboxID, _ := seedOverlayBDSandboxWithSnapfilesParent(t, fixture, true)
 	plan := dumpPlan{
 		stateRoot:  fixture.stateRoot,
 		sandboxID:  sandboxID,
 		sandboxDir: filepath.Join(fixture.stateRoot, sandboxStateDir, sandboxID),
 	}
-	upperBytes, err := allocatedUpperBytes(filepath.Join(fixture.driver.ociRoot(), "sandboxes", sandboxID, "upper"))
+	upperBytes, err := allocatedUpperBytes(filepath.Join(fixture.driver.overlaybdRoot(), "sandboxes", sandboxID, "upper"))
 	require.NoError(t, err)
 
 	diffNeed, err := fixture.driver.dumpFootprintBytes(plan)
@@ -443,7 +443,7 @@ func TestProbeSparseHoleDirAndDumpTargetGuards(t *testing.T) {
 
 	// Unremovable stale dump target must fail closed before pausing the VM.
 	fixture := newSnapshotDriverFixture(t)
-	sandboxID, _ := seedOCISandboxWithSnapfilesParent(t, fixture, true)
+	sandboxID, _ := seedOverlayBDSandboxWithSnapfilesParent(t, fixture, true)
 	staging := filepath.Join(fixture.stateRoot, snapshotStagingDir, "snap-blocked")
 	nonEmpty := filepath.Join(staging, memorySnapshotName)
 	require.NoError(t, os.MkdirAll(nonEmpty, 0o750))

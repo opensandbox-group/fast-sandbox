@@ -11,7 +11,7 @@ Use it to reproduce the suite on a fresh host or to triage failures.
 | Machine | Bare-metal with `/dev/kvm` and `/dev/net/tun` (VT-x); root runner |
 | Reference host | `agent-sandbox033067064046.sg52` — 96 logical CPUs, 504 GiB, Alibaba Cloud Linux 3 (kernel 5.10.134) |
 | Tools | `ip`, `iptables`, `sysctl`, `ping`, `tcpdump`, `tar`, `curl`; docker not required |
-| StateRoot | **XFS with `reflink=1` required when OCI is disabled** — provision with `scripts/firecracker-xfs-stateroot.sh --loop`. With `FAST_SANDBOX_OCI_ENABLED=true`, Fastlet skips XFS/reflink validation with a warning; native rootfs copies and snapshot pauses may take longer |
+| StateRoot | **XFS with `reflink=1` required when OverlayBD is disabled** — provision with `scripts/firecracker-xfs-stateroot.sh --loop`. With `FAST_SANDBOX_OVERLAYBD_ENABLED=true`, Fastlet skips XFS/reflink validation with a warning; native rootfs copies and snapshot pauses may take longer |
 | Disk headroom | Keep ≥ 20% free; high occupancy measurably inflates GuestCopy/rootfs timing (see Results) |
 
 ## Runtime assets
@@ -108,7 +108,7 @@ shared `memory.snap` is COW-read by concurrent clones.
 
 | Issue | Symptom | Mitigation |
 |-------|---------|------------|
-| Non-reflink StateRoot | Startup rejected when OCI is disabled; warning when enabled | XFS with `reflink=1` and GNU coreutils recommended for short native snapshot pauses |
+| Non-reflink StateRoot | Startup rejected when OverlayBD is disabled; warning when enabled | XFS with `reflink=1` and GNU coreutils recommended for short native snapshot pauses |
 | Stale netns from a failed teardown (`ip netns del` EBUSY racing a dying VMM) | Stale netns still owns the slot IP on the bridge: answers ARP/pings locally, refuses TCP — the live netns's iptables counters stay 0 | Teardown deletes the host veth **before** the netns; delete retry 5×500 ms; every E2E environment purges stale `fsb*` netns and bridge devices first |
 | `net.ipv4.conf.all.proxy_arp` | Every netns proxy-answers the whole CIDR; host neighbour cache points slot IPs at random netns | Proxy ARP on the tap interface only |
 | Guest address assigned to the tap | Netns shadows the guest (fake ICMP, TCP refused) | `/32` route + IPAM reserves the baked guest address |

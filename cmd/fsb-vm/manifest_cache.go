@@ -222,16 +222,16 @@ func (cache manifestCachePolicy) commit(ctx context.Context) error {
 		if entry.raw != nil {
 			if err := cacheManifestFile(path, entry.raw); err != nil {
 				if errors.Is(err, fs.ErrPermission) {
-					return errors.New("write OCI metadata cache: permission denied")
+					return errors.New("write OverlayBD metadata cache: permission denied")
 				}
-				return errors.New("write OCI metadata cache: failed to store entry")
+				return errors.New("write OverlayBD metadata cache: failed to store entry")
 			}
 		}
 	}
 	for path, entry := range cache {
 		raw, ok := readCachedManifest(path, entry.size)
 		if !ok || digest.FromBytes(raw).String() != entry.digest {
-			return errors.New("verify OCI metadata cache: missing or invalid entry")
+			return errors.New("verify OverlayBD metadata cache: missing or invalid entry")
 		}
 	}
 	return nil

@@ -30,7 +30,7 @@ import (
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -158,12 +158,12 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 	if err != nil {
 		return nil, err
 	}
-	if request.TemplateName == "" && !strings.HasPrefix(sandbox.Spec.Image, ocitemplate.Prefix) {
+	if request.TemplateName == "" && !strings.HasPrefix(sandbox.Spec.Image, overlaybdtemplate.Prefix) {
 		return nil, status.Error(codes.InvalidArgument, "template_name is required for a native snapshot")
 	}
 	// Rootfs-only admission is gated by fastlet capability, not by the
 	// artifact path: the orchestrator requires rootfsOnlySnapshots for an
-	// OCI source and nativeRootfsOnlySnapshots for a native one, and the
+	// OverlayBD source and nativeRootfsOnlySnapshots for a native one, and the
 	// Fastlet re-checks the effective source authoritatively (fail-closed).
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),

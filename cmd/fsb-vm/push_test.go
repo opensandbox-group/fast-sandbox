@@ -15,17 +15,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"oras.land/oras-go/v2/registry/remote/retry"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func TestPushPackedPairWithCheckpointAnnotations(t *testing.T) {
 	layout, _, err := createStagedArtifactLayout(t.TempDir(), "checkpoint")
 	require.NoError(t, err)
-	parent, err := layout.installBytes([]byte("parent layer"), ocitemplate.OverlayBDLayerMediaType)
+	parent, err := layout.installBytes([]byte("parent layer"), overlaybdtemplate.OverlayBDLayerMediaType)
 	require.NoError(t, err)
-	delta, err := layout.installBytes([]byte("new delta layer"), ocitemplate.OverlayBDLayerMediaType)
+	delta, err := layout.installBytes([]byte("new delta layer"), overlaybdtemplate.OverlayBDLayerMediaType)
 	require.NoError(t, err)
-	snap, err := layout.installBytes([]byte("snapshot layer"), ocitemplate.OverlayBDLayerMediaType)
+	snap, err := layout.installBytes([]byte("snapshot layer"), overlaybdtemplate.OverlayBDLayerMediaType)
 	require.NoError(t, err)
 	names, err := parseOutput("snapshot:checkpoint-1")
 	require.NoError(t, err)
@@ -50,13 +50,13 @@ func TestPushPackedPairWithCheckpointAnnotations(t *testing.T) {
 	// Resolve through the default paired-tag convention, then inspect exactly
 	// the snapfiles manifest returned as the checkpoint publication point.
 	ref := strings.TrimPrefix(server.URL, "https://") + "/checkpoint/test:checkpoint-1"
-	repository, reference, err := ocitemplate.Repository(ref, nil)
+	repository, reference, err := overlaybdtemplate.Repository(ref, nil)
 	require.NoError(t, err)
-	payload, err := ocitemplate.ResolveFrom(context.Background(), reference, repository)
+	payload, err := overlaybdtemplate.ResolveFrom(context.Background(), reference, repository)
 	require.NoError(t, err)
-	pair, err := ocitemplate.Decode(payload)
+	pair, err := overlaybdtemplate.Decode(payload)
 	require.NoError(t, err)
-	repo, parsed, err := ocitemplate.Repository(pair.Snapfiles, nil)
+	repo, parsed, err := overlaybdtemplate.Repository(pair.Snapfiles, nil)
 	require.NoError(t, err)
 	descriptor, err := repo.Resolve(context.Background(), parsed.Reference)
 	require.NoError(t, err)
@@ -65,9 +65,9 @@ func TestPushPackedPairWithCheckpointAnnotations(t *testing.T) {
 	defer stream.Close()
 	var manifest oci.Manifest
 	require.NoError(t, json.NewDecoder(stream).Decode(&manifest))
-	require.Equal(t, "sandbox-1", manifest.Annotations[ocitemplate.AnnotationSandboxUID])
-	require.Equal(t, "tenant", manifest.Annotations[ocitemplate.AnnotationNamespace])
-	require.Equal(t, "checkpoint-1", manifest.Annotations[ocitemplate.AnnotationCheckpointID])
+	require.Equal(t, "sandbox-1", manifest.Annotations[overlaybdtemplate.AnnotationSandboxUID])
+	require.Equal(t, "tenant", manifest.Annotations[overlaybdtemplate.AnnotationNamespace])
+	require.Equal(t, "checkpoint-1", manifest.Annotations[overlaybdtemplate.AnnotationCheckpointID])
 	require.Equal(t, []oci.Descriptor{snap}, manifest.Layers)
 }
 
@@ -80,7 +80,7 @@ func TestPushPlainHTTP(t *testing.T) {
 			t.Cleanup(func() { global = previous; flag.Changed = changed })
 			layout, _, err := createStagedArtifactLayout(t.TempDir(), "http")
 			require.NoError(t, err)
-			layer, err := layout.installBytes([]byte("snapshot data"), ocitemplate.OverlayBDLayerMediaType)
+			layer, err := layout.installBytes([]byte("snapshot data"), overlaybdtemplate.OverlayBDLayerMediaType)
 			require.NoError(t, err)
 			names, err := parseOutput("snapshot:http-test")
 			require.NoError(t, err)

@@ -27,7 +27,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	"fast-sandbox/internal/guestcontrol"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 )
@@ -44,9 +44,9 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	server := httptest.NewServer(registrytest.New())
 	defer server.Close()
 	host := strings.TrimPrefix(server.URL, "http://")
-	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
-	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "true")
-	t.Setenv("FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY", host+"/rootfs/chain")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_PLAIN_HTTP", "true")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_SNAPSHOT_REPOSITORY", host+"/rootfs/chain")
 	root, err := os.MkdirTemp(filepath.Dir(seed), "fc-")
 	require.NoError(t, err)
 	keepRoot := false
@@ -105,14 +105,14 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 
 	bundle := filepath.Join(root, "seed")
 	require.NoError(t, os.Mkdir(bundle, 0700))
-	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+	for _, name := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 		_, _, err := copyFrozenUpperWithReflink(filepath.Join(seed, "bundle", name), filepath.Join(bundle, name), upperCopyPolicy{}, nil)
 		require.NoError(t, err)
 	}
-	upper, err := ocitemplate.ReadRootfsUpper(filepath.Join(seed, "bundle"))
+	upper, err := overlaybdtemplate.ReadRootfsUpper(filepath.Join(seed, "bundle"))
 	require.NoError(t, err)
 	upper.Repository = host + "/rootfs/seed"
-	repository, _, err := ocitemplate.Repository(upper.Repository+":seed", nil, ocitemplate.WithPlainHTTP(true))
+	repository, _, err := overlaybdtemplate.Repository(upper.Repository+":seed", nil, overlaybdtemplate.WithPlainHTTP(true))
 	require.NoError(t, err)
 	for _, layer := range upper.Lowers {
 		payload, e := os.ReadFile(filepath.Join(seed, layer.Digest.Encoded()+".zfile"))
@@ -121,7 +121,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	}
 	raw, err = json.Marshal(upper)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), raw, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, overlaybdtemplate.RootfsUpperName), raw, 0600))
 	raw, err = os.ReadFile(filepath.Join(seed, "bundle", "manifest.json"))
 	require.NoError(t, err)
 	manifest, err := artifacts.DecodeVMManifest(raw)
@@ -134,7 +134,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	args := append(driver.fsbArgs(), "pack", "--bundle-dir", bundle, "--output", "seed:test", "--rootfs-only")
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	require.NoError(t, err, string(output))
-	ref, _, err := ocitemplate.Push(ctx, filepath.Join(driver.ociRoot(), "artifacts", "seed_test"), upper.Repository+":seed", raw, nil, ocitemplate.WithPlainHTTP(true))
+	ref, _, err := overlaybdtemplate.Push(ctx, filepath.Join(driver.overlaybdRoot(), "artifacts", "seed_test"), upper.Repository+":seed", raw, nil, overlaybdtemplate.WithPlainHTTP(true))
 	require.NoError(t, err)
 
 	initialBoot := 0
@@ -269,5 +269,5 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 		}
 		c.Close()
 	}
-	t.Log("Fastlet admission -> real Driver -> rootfs capture -> local OCI publication -> Fastlet cold boot passed")
+	t.Log("Fastlet admission -> real Driver -> rootfs capture -> local OverlayBD publication -> Fastlet cold boot passed")
 }

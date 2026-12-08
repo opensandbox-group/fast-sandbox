@@ -91,9 +91,9 @@ func TestPreFlushFilePathRejectsSymlinksAndHandlesEmptyFiles(t *testing.T) {
 	require.ErrorIs(t, preFlushFilePath(t.Context(), link), unix.ELOOP)
 }
 
-func TestPreFlushOCIUpperValidatesContainment(t *testing.T) {
-	ociRoot := t.TempDir()
-	home := filepath.Join(ociRoot, "sandboxes", "sb-1")
+func TestPreFlushOverlayBDUpperValidatesContainment(t *testing.T) {
+	overlaybdRoot := t.TempDir()
+	home := filepath.Join(overlaybdRoot, "sandboxes", "sb-1")
 	upperDir := filepath.Join(home, "upper")
 	require.NoError(t, os.MkdirAll(upperDir, 0o750))
 	data := filepath.Join(upperDir, "writable_data")
@@ -105,7 +105,7 @@ func TestPreFlushOCIUpperValidatesContainment(t *testing.T) {
 	raw, err := json.Marshal(map[string]any{"upper": map[string]string{"data": data, "index": index}})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(cfgPath, raw, 0o600))
-	require.NoError(t, preFlushOCIUpper(t.Context(), ociRoot, "sb-1"))
+	require.NoError(t, preFlushOverlayBDUpper(t.Context(), overlaybdRoot, "sb-1"))
 
 	// Escaping path outside upper/ is rejected.
 	escaped := filepath.Join(home, "outside_data")
@@ -113,7 +113,7 @@ func TestPreFlushOCIUpperValidatesContainment(t *testing.T) {
 	raw, err = json.Marshal(map[string]any{"upper": map[string]string{"data": escaped, "index": index}})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(cfgPath, raw, 0o600))
-	require.ErrorContains(t, preFlushOCIUpper(t.Context(), ociRoot, "sb-1"), "rootfs upper outside sandbox directory")
+	require.ErrorContains(t, preFlushOverlayBDUpper(t.Context(), overlaybdRoot, "sb-1"), "rootfs upper outside sandbox directory")
 }
 
 func TestPreFlushRootfsSourceRecordsSpanAndErrors(t *testing.T) {

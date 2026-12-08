@@ -245,7 +245,7 @@ func TestEnsureSandboxCachedImageNeverPins(t *testing.T) {
 	require.Empty(t, pins, "a cached image must not pin on create (warm pull pins once, delete unpins once)")
 }
 
-func TestDeleteOCIResumeDoesNotUnpinAgentImages(t *testing.T) {
+func TestDeleteOverlayBDResumeDoesNotUnpinAgentImages(t *testing.T) {
 	fixture := newDriverFixture(t)
 	fixture.prepareCachedImage(t, fixture.sandboxSpec.Desired.Image)
 	agent := &fakeAgentClient{}

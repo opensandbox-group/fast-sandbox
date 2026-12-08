@@ -175,7 +175,7 @@ Mixed admission assumes old and new Fastlets can both serve the Pool's Sandbox r
 Runtime names are `container`, `gvisor`, `kata-qemu`, `kata-clh`, `kata-fc`,
 `kata-dragonball`, and `firecracker`.
 
-For Firecracker OCI references, prewarming is optional for Create. `status.warmImages[].cachedFastlets` counts Fastlets whose latest preparation verified and cached the required template metadata. A digest can reuse metadata within the same repository, transport, and credential scope. Tags require remote resolution. OCI prewarming requires a matching Fastlet and node `fsb-vm` toolkit with `prewarm` support. See [OverlayBD OCI sandboxes](../guides/overlaybd-oci-sandboxes.md#usage-notes).
+For Firecracker OverlayBD references, prewarming is optional for Create. `status.warmImages[].cachedFastlets` counts Fastlets whose latest preparation verified and cached the required template metadata. A digest can reuse metadata within the same repository, transport, and credential scope. Tags require remote resolution. OverlayBD prewarming requires a matching Fastlet and node `fsb-vm` toolkit with `prewarm` support. See [OverlayBD sandboxes](../guides/overlaybd-sandboxes.md#usage-notes).
 
 LegacySlot is deprecated and remains available on a best-effort basis for basic placement and drain in existing Pools, including Pools that omit `mode`. Use explicit `mode: ResourceAware` for new Pools and for supported rolling upgrade behavior.
 
@@ -350,7 +350,7 @@ spec:
 
 | Field | Meaning |
 | --- | --- |
-| `phase` | `Pending` → `Creating` (pause window) → `Publishing` (upload only, VM resumed; locally consumable on the OCI path when `localConsumable=true`) → `Succeeded`/`Failed` |
+| `phase` | `Pending` → `Creating` (pause window) → `Publishing` (upload only, VM resumed; locally consumable on the OverlayBD path when `localConsumable=true`) → `Succeeded`/`Failed` |
 | `triggered` | Placement + identity fence pinned at trigger time; observations and snapshot-create affinity resolve it across later reassignments |
 | `fastletName`/`fastletPodUID`, `snapshotID`, `sandboxUID` | Placement projection and node-local task identity |
 | `manifestRef`, `artifactDigest`, `sizeBytes`, `resourceLimits` | Immutable artifact facts; populated as soon as `Publishing` reaches `localConsumable=true` (OCI) and preserved on `Succeeded` |

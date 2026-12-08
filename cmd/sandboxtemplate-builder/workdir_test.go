@@ -149,7 +149,7 @@ func TestImageWorkingDirSources(t *testing.T) {
 				t.Setenv("SANDBOX_TEMPLATE_IMAGE_TAR", archive)
 			}
 			if source == "oci-registry" {
-				_, _, err = prepareOCISource(context.Background(), spec, workdir, builderRegistryPolicy{})
+				_, _, err = prepareOverlayBDSource(context.Background(), spec, workdir, builderRegistryPolicy{})
 			} else {
 				_, _, err = pullOCILayout(context.Background(), spec, workdir)
 			}

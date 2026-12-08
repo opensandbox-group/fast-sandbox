@@ -10,11 +10,11 @@
 # entry is the same binary under a symlinked name. OCI tools are copied from
 # the shared artifact image, also consumed by firecracker-runtime.
 
-ARG OCI_TOOLS_IMAGE=fast-sandbox/oci-tools:dev
+ARG OVERLAYBD_TOOLS_IMAGE=fast-sandbox/overlaybd-tools:dev
 ARG OCI2ROOTFS_REV=76d3f4648a591066a4419f972e4118f2d1d68a35
 
 # --- shared OCI artifacts ------------------------------------------------
-FROM ${OCI_TOOLS_IMAGE} AS oci-tools
+FROM ${OVERLAYBD_TOOLS_IMAGE} AS overlaybd-tools
 
 # --- oci2rootfs (OCI layers → ext4) ---------------------------------------
 FROM rust:1.88-bookworm AS oci2rootfs-build
@@ -55,7 +55,7 @@ COPY internal/componentlog ./internal/componentlog
 COPY internal/guestnetwork ./internal/guestnetwork
 COPY internal/guestcontrol ./internal/guestcontrol
 COPY cmd/fsb-guest-control ./cmd/fsb-guest-control
-COPY internal/ocitemplate ./internal/ocitemplate
+COPY internal/overlaybdtemplate ./internal/overlaybdtemplate
 COPY internal/registryconfig ./internal/registryconfig
 COPY cmd/sandboxtemplate-builder ./cmd/sandboxtemplate-builder
 RUN CGO_ENABLED=0 go build -o /out/sandboxtemplate-builder ./cmd/sandboxtemplate-builder \
@@ -93,15 +93,15 @@ COPY --from=fc-assets /bundle /opt/fast-sandbox/firecracker
 RUN ln -s /opt/fast-sandbox/firecracker/firecracker /usr/local/bin/firecracker
 
 COPY --from=oci2rootfs-build /src/oci2rootfs/target/release/oci2rootfs /usr/local/bin/oci2rootfs
-COPY --from=oci-tools /opt/overlaybd/ /opt/overlaybd/
-COPY --from=oci-tools /usr/local/bin/convertor /usr/local/bin/convertor
-COPY --from=oci-tools /usr/local/bin/fsb-vm /usr/local/bin/fsb-vm
+COPY --from=overlaybd-tools /opt/overlaybd/ /opt/overlaybd/
+COPY --from=overlaybd-tools /usr/local/bin/convertor /usr/local/bin/convertor
+COPY --from=overlaybd-tools /usr/local/bin/fsb-vm /usr/local/bin/fsb-vm
 COPY --from=builder-build /out/fsb-guest-control /usr/local/lib/fsb-guest-control
 COPY --from=builder-build /out/sandboxtemplate-builder /usr/local/bin/sandboxtemplate-builder
-COPY build/oci/overlaybd.json /etc/overlaybd/ublkd.json
-COPY build/oci/entrypoint.sh /usr/local/bin/oci-entrypoint
+COPY build/overlaybd/overlaybd.json /etc/overlaybd/ublkd.json
+COPY build/overlaybd/entrypoint.sh /usr/local/bin/overlaybd-entrypoint
 RUN sed 's/"enable": true, "uriPrefix"/"enable": false, "uriPrefix"/' /etc/overlaybd/ublkd.json > /etc/overlaybd/overlaybd.json \
-    && chmod 0755 /usr/local/bin/oci-entrypoint \
+    && chmod 0755 /usr/local/bin/overlaybd-entrypoint \
     && ln -s /opt/overlaybd/bin/overlaybd-import-raw /usr/local/bin/overlaybd-import-raw
 ENV LD_LIBRARY_PATH=/opt/overlaybd/lib
 ENV PATH=/opt/overlaybd/bin:${PATH}
@@ -121,4 +121,4 @@ RUN mkdir -p /usr/local/share/firecracker \
     && ln -s /usr/local/bin/sandboxtemplate-builder /usr/local/bin/sandbox-snapshot-stage
 
 WORKDIR /build
-ENTRYPOINT ["/usr/local/bin/oci-entrypoint", "/usr/local/bin/sandboxtemplate-builder"]
+ENTRYPOINT ["/usr/local/bin/overlaybd-entrypoint", "/usr/local/bin/sandboxtemplate-builder"]

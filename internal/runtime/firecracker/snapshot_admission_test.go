@@ -41,12 +41,12 @@ func TestDriverCheckSnapshot(t *testing.T) {
 	staleIdentity := baseIdentity
 	staleIdentity.RuntimeInstanceID = "rt-stale"
 
-	ociImage := "oci://registry.example/ns/template:v1"
+	overlaybdImage := "oci://registry.example/ns/template:v1"
 	nativeImage := "golden-v1"
 
 	for _, tc := range []struct {
 		name              string
-		ociEnabled        string
+		overlaybdEnabled        string
 		vmmDir            string
 		standardTopology  bool
 		seedState         bool
@@ -61,10 +61,10 @@ func TestDriverCheckSnapshot(t *testing.T) {
 	}{
 		{
 			name:            "oci-full-template-without-template-name",
-			ociEnabled:      "true",
+			overlaybdEnabled:      "true",
 			vmmDir:          firecrackervmm.DefaultDir,
 			seedState:       true,
-			stateImage:      ociImage,
+			stateImage:      overlaybdImage,
 			statePhase:      PhaseRunning,
 			stateVMMVersion: managedRootfsCaptureVersion,
 			input: &runtimecontract.SnapshotInput{
@@ -74,10 +74,10 @@ func TestDriverCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:            "oci-rootfs-only-qualified-vmm",
-			ociEnabled:      "true",
+			overlaybdEnabled:      "true",
 			vmmDir:          firecrackervmm.DefaultDir,
 			seedState:       true,
-			stateImage:      ociImage,
+			stateImage:      overlaybdImage,
 			statePhase:      PhaseRunning,
 			stateVMMVersion: managedRootfsCaptureVersion,
 			input: &runtimecontract.SnapshotInput{
@@ -87,10 +87,10 @@ func TestDriverCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:            "oci-rootfs-only-rejects-unqualified-vmm-version",
-			ociEnabled:      "true",
+			overlaybdEnabled:      "true",
 			vmmDir:          firecrackervmm.DefaultDir,
 			seedState:       true,
-			stateImage:      ociImage,
+			stateImage:      overlaybdImage,
 			statePhase:      PhaseRunning,
 			stateVMMVersion: "1.16.1",
 			input: &runtimecontract.SnapshotInput{
@@ -102,10 +102,10 @@ func TestDriverCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:            "oci-full-rejects-when-oci-disabled",
-			ociEnabled:      "false",
+			overlaybdEnabled:      "false",
 			vmmDir:          firecrackervmm.DefaultDir,
 			seedState:       true,
-			stateImage:      ociImage,
+			stateImage:      overlaybdImage,
 			statePhase:      PhaseRunning,
 			stateVMMVersion: managedRootfsCaptureVersion,
 			input: &runtimecontract.SnapshotInput{
@@ -113,7 +113,7 @@ func TestDriverCheckSnapshot(t *testing.T) {
 				Kind: fastletapi.SnapshotKindTemplate, Mode: fastletapi.SnapshotModeFull,
 			},
 			wantErr:         ErrInvalidConfig,
-			wantErrContains: "FAST_SANDBOX_OCI_ENABLED=true",
+			wantErrContains: "FAST_SANDBOX_OVERLAYBD_ENABLED=true",
 		},
 		{
 			name:       "native-full-template-missing-template-name",
@@ -297,8 +297,8 @@ func TestDriverCheckSnapshot(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.ociEnabled != "" {
-				t.Setenv("FAST_SANDBOX_OCI_ENABLED", tc.ociEnabled)
+			if tc.overlaybdEnabled != "" {
+				t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", tc.overlaybdEnabled)
 			}
 			stateRoot := t.TempDir()
 			if tc.standardTopology {

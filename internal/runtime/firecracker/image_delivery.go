@@ -27,7 +27,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -85,8 +85,8 @@ func (d *Driver) DeliverCheckpoint(_ context.Context, restore *fastletapi.Restor
 	if restore == nil || strings.TrimSpace(restore.ManifestRef) == "" || strings.TrimSpace(restore.ArtifactDigest) == "" {
 		return "", fmt.Errorf("%w: checkpoint manifestRef and artifactDigest are required", ErrInvalidConfig)
 	}
-	if strings.HasPrefix(restore.ManifestRef, ocitemplate.Prefix) {
-		if err := ocitemplate.ValidateDigestReference(restore.ManifestRef, restore.ArtifactDigest); err != nil {
+	if strings.HasPrefix(restore.ManifestRef, overlaybdtemplate.Prefix) {
+		if err := overlaybdtemplate.ValidateDigestReference(restore.ManifestRef, restore.ArtifactDigest); err != nil {
 			return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
 		return d.DeliverImage(context.Background(), restore.ManifestRef)
@@ -101,11 +101,11 @@ func (d *Driver) DeliverCheckpoint(_ context.Context, restore *fastletapi.Restor
 // checkpoints. reference keys both the local cache and the single-flight
 // tracker; pin performs one background pull attempt.
 func (d *Driver) deliverReference(reference string, pin func(context.Context) error) (runtimecontract.ImageDeliveryStatus, error) {
-	if err := validateOCISupport(reference); err != nil {
+	if err := validateOverlayBDSupport(reference); err != nil {
 		return "", err
 	}
-	if strings.HasPrefix(reference, ocitemplate.Prefix) {
-		if err := validateOCIReference(reference); err != nil {
+	if strings.HasPrefix(reference, overlaybdtemplate.Prefix) {
+		if err := validateOverlayBDReference(reference); err != nil {
 			return "", err
 		}
 		// Delivered means no agent transfer is needed. fsb-vm prepares and

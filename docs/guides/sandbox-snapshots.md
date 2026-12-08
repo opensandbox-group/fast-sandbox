@@ -3,7 +3,7 @@
 A SandboxSnapshot takes a live checkpoint of a **running** Sandbox and
 publishes it as a bootable image. After the snapshot succeeds, starting a
 new Sandbox from it is an ordinary create whose `image` is the snapshot's
-template name for native + S3, or the returned immutable OCI `manifest_ref` for OverlayBD + OCI. See [OCI live snapshots](overlaybd-oci-sandboxes.md#live-snapshot-api) for the UUID-based two-artifact flow.
+template name for native + S3, or the returned immutable OCI `manifest_ref` for OverlayBD + OCI. See [OverlayBD live snapshots](overlaybd-sandboxes.md#live-snapshot-api) for the UUID-based two-artifact flow.
 
 ```text
 your Sandbox (running)
@@ -19,7 +19,7 @@ During the snapshot the source Sandbox keeps running: the only interruption
 is a sub-second pause while the memory is dumped (zero observable `/ping`
 failures with a spill area configured).
 
-The source remains running for both publication paths. OCI snapshots use a random UUID `snapshot_id`; `template_name` is optional and no image-name index is published. Native snapshots retain the named-index behavior described below.
+The source remains running for both publication paths. OverlayBD snapshots use a random UUID `snapshot_id`; `template_name` is optional and no image-name index is published. Native snapshots retain the named-index behavior described below.
 
 ## Prerequisites
 
@@ -57,14 +57,14 @@ CreateSandboxSnapshot(
   and processes running at snapshot time are gone). `ROOT_FS_ONLY` works on
   both publication paths: the assigned Fastlet must have advertised the
   matching rootfs-only capability in its heartbeat (`rootfsOnlySnapshots`
-  for the OCI path, `nativeRootfsOnlySnapshots` for native + S3; otherwise
+  for the OverlayBD path, `nativeRootfsOnlySnapshots` for native + S3; otherwise
   the request fails deterministically with `UNIMPLEMENTED` instead of
   silently producing a Full artifact), and it is not available for
   `PauseSandbox` checkpoints.
   An absent, `UNSPECIFIED`, and explicit `FULL` mode are the same intent:
   replays keep working across the field's introduction, while changing the
   effective mode under the same `request_id` is rejected as spec drift.
-- When the assigned Fastlet is reachable, the call blocks until the snapshot reaches a consumable point (`Publishing` with `local_consumable=true` on the OCI path, or `Succeeded` when local consumption is unavailable) or terminates `Failed` (returning a gRPC error). If the initial Fastlet trigger is transiently unreachable or the target Sandbox has no durable assignment yet, the call returns `Pending` (empty `manifest_ref`) so the Controller can trigger it asynchronously; callers should check `phase` / `manifest_ref` or wait via `GetSandboxSnapshot` before booting in that degraded case. `GetSandboxSnapshot` also reports the produced artifact class in `snapshot.mode` (`FULL` or `ROOT_FS_ONLY`), so clients can tell the two artifact classes apart.
+- When the assigned Fastlet is reachable, the call blocks until the snapshot reaches a consumable point (`Publishing` with `local_consumable=true` on the OverlayBD path, or `Succeeded` when local consumption is unavailable) or terminates `Failed` (returning a gRPC error). If the initial Fastlet trigger is transiently unreachable or the target Sandbox has no durable assignment yet, the call returns `Pending` (empty `manifest_ref`) so the Controller can trigger it asynchronously; callers should check `phase` / `manifest_ref` or wait via `GetSandboxSnapshot` before booting in that degraded case. `GetSandboxSnapshot` also reports the produced artifact class in `snapshot.mode` (`FULL` or `ROOT_FS_ONLY`), so clients can tell the two artifact classes apart.
 
 **Declarative (kubectl)** — the controller drives the same flow:
 
@@ -92,7 +92,7 @@ kubectl get sandboxsnapshot ckpt-2026-09-11-01 -w
 | --- | --- |
 | `Pending` | Intent persisted, not yet admitted by a fastlet (placement catch-up, retry window) |
 | `Creating` | The pause window: VM paused, memory + disk dumped, VM resumed. Business-visible interruption lives here (sub-second with a spill area) |
-| `Publishing` | Dump complete, VM already resumed; the artifact set is uploading asynchronously. On the OCI path with local cache pinning (`status.localConsumable=true`), `status.manifestRef`, `artifactDigest`, `sizeBytes`, and (for `RootfsOnly`) `resourceLimits` are already populated and immediately consumable on the producing Fastlet |
+| `Publishing` | Dump complete, VM already resumed; the artifact set is uploading asynchronously. On the OverlayBD path with local cache pinning (`status.localConsumable=true`), `status.manifestRef`, `artifactDigest`, `sizeBytes`, and (for `RootfsOnly`) `resourceLimits` are already populated and immediately consumable on the producing Fastlet |
 | `Succeeded` | Remote upload complete; `status.manifestRef` / `artifactDigest` / `sizeBytes` describe the durable remote set, consumable cluster-wide with soft affinity to the producing Fastlet |
 | `Failed` | Terminal. `status.conditions[Completed].reason` explains; retry with a **new** `request_id` |
 
@@ -156,7 +156,7 @@ ready. That path never involves the control plane or the manifest.
 - **After `Failed`**: issue a new snapshot with a new `request_id` (the
   object is one-shot). Nothing was made addressable by the failed attempt.
 - **Deleting the snapshot** (`DeleteSandboxSnapshot` / `kubectl delete`)
-  deletes the published rootfs and snapfiles manifests for OCI snapshots,
+  deletes the published rootfs and snapfiles manifests for OverlayBD snapshots,
   then removes the CR and node-local staging. Failures keep the CR terminating
   for retry. Shared blobs are reclaimed by registry GC. Native + S3 retains
   its existing out-of-band artifact lifecycle.
@@ -167,14 +167,14 @@ ready. That path never involves the control plane or the manifest.
 
 | Symptom | Cause / action |
 | --- | --- |
-| `Failed` with `Completed.reason=InsufficientStorage` | Node-local staging space cannot hold the artifact set; rejected **before pausing** when the pre-dump budget (`3*upper + 1*RAM + 512MiB` for eligible OCI `Diff`, `3*(upper + RAM) + 512MiB` for OCI `Full`) fails, or **before `oci_pack`** if a high-dirty `Diff` dump exceeds remaining staging headroom (`2*upper + 3*allocatedMem + 512MiB`). Nothing was published; free node space and re-issue with a new `request_id` |
+| `Failed` with `Completed.reason=InsufficientStorage` | Node-local staging space cannot hold the artifact set; rejected **before pausing** when the pre-dump budget (`3*upper + 1*RAM + 512MiB` for eligible OverlayBD `Diff`, `3*(upper + RAM) + 512MiB` for OverlayBD `Full`) fails, or **before `overlaybd_pack`** if a high-dirty `Diff` dump exceeds remaining staging headroom (`2*upper + 3*allocatedMem + 512MiB`). Nothing was published; free node space and re-issue with a new `request_id` |
 | `Failed: ... Forbidden`-family at publish | Agent has no write credential for the store; contact the platform operator |
 | `Failed: SandboxNotFound` / `SandboxUIDMismatch` | Target was deleted or recreated under the same name; re-issue against the current Sandbox |
 | `Failed: SnapshotLost` | The fastlet that owned the task restarted mid-flight; re-issue with a new `request_id` |
 | `Failed: SnapshotDeadlineExceeded` | Wedged unadmitted or unobservable task timed out; fences released, retry |
 | `FailedPrecondition ... retry once it reaches Publishing` | The Sandbox still has a snapshot in its pause window; retry after `Publishing` |
 | `ResourceExhausted` / `Unavailable` / `FailedPrecondition` creating from a `Publishing` snapshot | Hard affinity pins `Publishing` (`localConsumable=true`) creates to the producing Fastlet and never drifts across nodes; retry when capacity frees on that Fastlet or wait until `Succeeded` for cluster-wide scheduling |
-| Restore pulls are slow on another node or on native/S3 pools | On the OCI path, `Publishing` (`localConsumable=true`) and `Succeeded` snapshots use hard/soft affinity to hit the producing Fastlet's local cache; creates that fall back to another node or use native/S3 stores still pull from the remote store on first use |
+| Restore pulls are slow on another node or on native/S3 pools | On the OverlayBD path, `Publishing` (`localConsumable=true`) and `Succeeded` snapshots use hard/soft affinity to hit the producing Fastlet's local cache; creates that fall back to another node or use native/S3 stores still pull from the remote store on first use |
 
 ## Try it end to end
 
@@ -199,8 +199,8 @@ credentials) see the sections below.
   directly; the controller converges (trigger/observe to terminal), pins
   observations to the trigger-time placement, and enforces terminal-phase
   monotonicity plus deadlines (10 min unadmitted, 45 min unobservable).
-- **Pause window & incremental OCI memory**: pause → rootfs reflink / upper
-  freeze → vmstate/memory dump → resume. OCI non-`RootfsOnly` restores enable
+- **Pause window & incremental OverlayBD memory**: pause → rootfs reflink / upper
+  freeze → vmstate/memory dump → resume. OverlayBD non-`RootfsOnly` restores enable
   Firecracker dirty-page tracking (`track_dirty_pages: true`) by default so the
   first Full-mode snapshot on a restored VM dumps a `Diff` `memory.snap` and
   stacks an incremental `_snapfiles` OverlayBD layer over the parent chain
@@ -227,7 +227,7 @@ credentials) see the sections below.
   written — never a default `sha256(image)` key, which would pollute the golden
   image.
 - **Follow-ups**: [#56](https://github.com/opensandbox-group/fast-sandbox/issues/56)
-  diff snapshots on native S3 sets (OCI sets already use `Diff` + layered
+  diff snapshots on native S3 sets (OverlayBD sets already use `Diff` + layered
   `_snapfiles`),
   [#57](https://github.com/opensandbox-group/fast-sandbox/issues/57)
   same-node prewarm of a freshly published set,

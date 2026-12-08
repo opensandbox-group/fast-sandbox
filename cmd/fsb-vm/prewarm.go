@@ -17,7 +17,7 @@ import (
 func newPrewarmCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:    "prewarm",
-		Short:  "Verify and cache OCI template metadata from a reference on stdin",
+		Short:  "Verify and cache OverlayBD template metadata from a reference on stdin",
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE:   runPrewarm,
@@ -39,14 +39,14 @@ func runPrewarm(cmd *cobra.Command, _ []string) error {
 	ctx := cmd.Context()
 	cache := make(manifestCachePolicy)
 	if err := cache.resolveTemplate(ctx, &template, config); err != nil {
-		return prewarmError("prepare OCI template metadata", err)
+		return prewarmError("prepare OverlayBD template metadata", err)
 	}
 	if _, err := cache.resolveImage(ctx, template.rootfsRef(), config); err != nil {
-		return prewarmError("prepare OCI rootfs manifest", err)
+		return prewarmError("prepare OverlayBD rootfs manifest", err)
 	}
 	if snapfiles := template.snapfilesRef(); snapfiles != "" {
 		if _, err := cache.resolveImage(ctx, snapfiles, config); err != nil {
-			return prewarmError("prepare OCI snapfiles manifest", err)
+			return prewarmError("prepare OverlayBD snapfiles manifest", err)
 		}
 	}
 	if err := cache.commit(ctx); err != nil {
@@ -76,6 +76,6 @@ func prewarmError(stage string, err error) error {
 	case errors.Is(err, content.ErrMismatchedDigest):
 		return fmt.Errorf("%s: %w", stage, content.ErrMismatchedDigest)
 	default:
-		return fmt.Errorf("%s: could not read or validate OCI metadata", stage)
+		return fmt.Errorf("%s: could not read or validate OverlayBD metadata", stage)
 	}
 }

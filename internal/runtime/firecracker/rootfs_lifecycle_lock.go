@@ -143,7 +143,7 @@ func (d *Driver) reconcileOrphanedCapture(state *SandboxState, directory string)
 	}
 	paths := []string{
 		filepath.Join(filepath.Dir(network.DNSPath), network.SlotID+".json"), network.DNSPath,
-		filepath.Join(ociRootForPod(d.config.StateRoot, owner.FastletPodUID), "sandboxes", owner.SandboxUID), expected,
+		filepath.Join(overlaybdRootForPod(d.config.StateRoot, owner.FastletPodUID), "sandboxes", owner.SandboxUID), expected,
 	}
 	// fsb-vm removes the old Pod's OCI directory only after device teardown.
 	// Jailer nodes and dangling rootfs links may remain; ordinary stale

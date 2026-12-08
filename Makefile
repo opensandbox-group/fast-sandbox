@@ -8,7 +8,14 @@ CONTROLLER_IMAGE ?= $(REGISTRY)/controller:dev
 JANITOR_IMAGE ?= $(REGISTRY)/janitor:dev
 SANDBOX_ACTION_FIXTURE_IMAGE ?= $(REGISTRY)/sandbox-action-fixture:dev
 FIRECRACKER_RUNTIME_IMAGE ?= $(REGISTRY)/firecracker-runtime:dev
-OCI_TOOLS_IMAGE ?= $(REGISTRY)/oci-tools:dev
+OVERLAYBD_TOOLS_IMAGE ?= $(REGISTRY)/overlaybd-tools:dev
+# OCI_TOOLS_IMAGE is the deprecated spelling of OVERLAYBD_TOOLS_IMAGE and is
+# only honored when OVERLAYBD_TOOLS_IMAGE itself was not provided.
+ifneq ($(filter command line environment,$(origin OCI_TOOLS_IMAGE)),)
+ifeq ($(filter command line environment,$(origin OVERLAYBD_TOOLS_IMAGE)),)
+OVERLAYBD_TOOLS_IMAGE := $(OCI_TOOLS_IMAGE)
+endif
+endif
 SANDBOX_TEMPLATE_BUILDER_IMAGE ?= $(REGISTRY)/sandboxtemplate-builder:dev
 
 GO ?= go
@@ -31,8 +38,8 @@ LINUX_BIN_DIR := $(CURDIR)/.build/linux-amd64
 ALL_BINARIES := controller fastlet sandbox-init sandbox-action-fixture fastlet-proxy sandbox-proxy janitor fastctl firecracker-runtime fsb-vm
 CORE_IMAGES := controller fastlet fastlet-proxy sandbox-proxy janitor
 ALL_IMAGES := $(CORE_IMAGES) sandbox-action-fixture firecracker-runtime
-IMAGE_COMPONENTS := $(ALL_IMAGES) oci-tools sandboxtemplate-builder
-UNIT_PACKAGES := ./api/... ./cmd/... ./internal/... ./pkg/... ./build/oci ./test/e2e/env/... ./test/e2e/support/... ./test/performance/...
+IMAGE_COMPONENTS := $(ALL_IMAGES) overlaybd-tools sandboxtemplate-builder
+UNIT_PACKAGES := ./api/... ./cmd/... ./internal/... ./pkg/... ./build/overlaybd ./test/e2e/env/... ./test/e2e/support/... ./test/performance/...
 
 ifeq ($(DEBUG),1)
 GO_BUILD_FLAGS := -gcflags="all=-N -l"
@@ -127,23 +134,25 @@ fsb-vm-convertor:
 	@$(MAKE) -C "$(ACCELERATED_CONTAINER_IMAGE_DIR)" bin/convertor
 
 images:
-	@case " $(IMAGE_COMPONENTS) " in \
-		*" $(COMPONENT) "*) components="$(COMPONENT)" ;; \
-		*) case "$(COMPONENT)" in \
+	# Accept the deprecated COMPONENT=oci-tools spelling as overlaybd-tools.
+	@COMPONENT=$$(echo "$(COMPONENT)" | sed 's/oci-tools/overlaybd-tools/g'); \
+	case " $(IMAGE_COMPONENTS) " in \
+		*" $$COMPONENT "*) components="$$COMPONENT" ;; \
+		*) case "$$COMPONENT" in \
 			all) components="$(ALL_IMAGES)" ;; \
 			core) components="$(CORE_IMAGES)" ;; \
-			*) echo "unknown image COMPONENT=$(COMPONENT)" >&2; exit 2 ;; \
+			*) echo "unknown image COMPONENT=$$COMPONENT" >&2; exit 2 ;; \
 		   esac ;; \
 	esac; \
 	for component in $$components; do \
 		case "$$component" in \
 			firecracker-runtime|sandboxtemplate-builder) \
-				if [ "$(OCI_TOOLS_IMAGE)" = "$(REGISTRY)/oci-tools:dev" ]; then \
-					$(MAKE) --no-print-directory images COMPONENT=oci-tools || exit $$?; \
+				if [ "$(OVERLAYBD_TOOLS_IMAGE)" = "$(REGISTRY)/overlaybd-tools:dev" ]; then \
+					$(MAKE) --no-print-directory images COMPONENT=overlaybd-tools || exit $$?; \
 				fi ;; \
 		esac; \
 		case "$$component" in \
-			fastlet|oci-tools|sandboxtemplate-builder) binaries="" ;; \
+			fastlet|overlaybd-tools|sandboxtemplate-builder) binaries="" ;; \
 			sandbox-action-fixture) binaries="sandbox-action-fixture" ;; \
 			*) binaries="$$component" ;; \
 		esac; \
@@ -164,13 +173,13 @@ images:
 			janitor) docker build $(DOCKER_BUILD_FLAGS) -t "$(JANITOR_IMAGE)" -f build/Dockerfile.janitor . ;; \
 			sandbox-action-fixture) docker build $(DOCKER_BUILD_FLAGS) -t "$(SANDBOX_ACTION_FIXTURE_IMAGE)" -f build/Dockerfile.sandbox-action-fixture . ;; \
 			firecracker-runtime) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
-				--build-arg OCI_TOOLS_IMAGE="$(OCI_TOOLS_IMAGE)" \
+				--build-arg OVERLAYBD_TOOLS_IMAGE="$(OVERLAYBD_TOOLS_IMAGE)" \
 				-t "$(FIRECRACKER_RUNTIME_IMAGE)" -f build/Dockerfile.firecracker-runtime . ;; \
-			oci-tools) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
+			overlaybd-tools) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
 				--build-arg GOPROXY="$(GOPROXY)" \
-				-t "$(OCI_TOOLS_IMAGE)" -f build/Dockerfile.oci-tools . ;; \
+				-t "$(OVERLAYBD_TOOLS_IMAGE)" -f build/Dockerfile.overlaybd-tools . ;; \
 			sandboxtemplate-builder) docker build $(DOCKER_BUILD_FLAGS) --platform linux/amd64 \
-				--build-arg GOPROXY="$(GOPROXY)" --build-arg OCI_TOOLS_IMAGE="$(OCI_TOOLS_IMAGE)" \
+				--build-arg GOPROXY="$(GOPROXY)" --build-arg OVERLAYBD_TOOLS_IMAGE="$(OVERLAYBD_TOOLS_IMAGE)" \
 				-t "$(SANDBOX_TEMPLATE_BUILDER_IMAGE)" -f build/Dockerfile.sandboxtemplate-builder . ;; \
 		esac || exit $$?; \
 	done

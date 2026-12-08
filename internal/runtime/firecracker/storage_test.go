@@ -67,7 +67,7 @@ func TestStateRootStorageProbeCleansUp(t *testing.T) {
 }
 
 func TestInitializeStorageFailureDoesNotStartRuntime(t *testing.T) {
-	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", "false")
 	fixture := newDriverFixture(t)
 	want := errors.New("StateRoot must use XFS with reflink=1")
 	checks := 0
@@ -89,10 +89,10 @@ func TestInitializeStorageFailureDoesNotStartRuntime(t *testing.T) {
 	t.Cleanup(func() { _ = fixture.driver.Close() })
 }
 
-func TestInitializeSkipsXFSValidationOnlyWhenOCIEnabled(t *testing.T) {
+func TestInitializeSkipsXFSValidationOnlyWhenOverlayBDEnabled(t *testing.T) {
 	for _, enabled := range []string{"true", "false", "", "invalid"} {
 		t.Run("enabled="+enabled, func(t *testing.T) {
-			t.Setenv("FAST_SANDBOX_OCI_ENABLED", enabled)
+			t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", enabled)
 			fixture := newDriverFixture(t)
 			storageErr := errors.New("non-XFS storage")
 			called := false

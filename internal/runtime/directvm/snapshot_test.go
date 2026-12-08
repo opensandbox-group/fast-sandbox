@@ -61,7 +61,7 @@ func TestHeartbeatCapabilitiesIndependentOfCheckSnapshot(t *testing.T) {
 	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
 }
 
-func TestRootfsOnlyCaptureFromOCIFullRestoreUsesJointProviderCutter(t *testing.T) {
+func TestRootfsOnlyCaptureFromOverlayBDFullRestoreUsesJointProviderCutter(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHarness(t)

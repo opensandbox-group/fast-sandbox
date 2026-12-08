@@ -31,7 +31,7 @@ import (
 	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -1604,7 +1604,7 @@ func registerAffinityFastlet(t *testing.T, registry *placement.InMemoryRegistry,
 
 func TestCreateSandboxPublishingSnapshotUsesHardAffinityAndLocalOnly(t *testing.T) {
 	digest := strings.Repeat("1", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
@@ -1645,7 +1645,7 @@ func TestCreateSandboxPublishingSnapshotUsesHardAffinityAndLocalOnly(t *testing.
 
 func TestCreateSandboxSucceededSnapshotUsesSoftAffinityAndFallsBackWhenFull(t *testing.T) {
 	digest := strings.Repeat("2", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-done", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
@@ -1699,7 +1699,7 @@ func TestCreateSandboxSucceededSnapshotUsesSoftAffinityAndFallsBackWhenFull(t *t
 
 func TestCreateSandboxSucceededWinsOverPublishingAndIsolatesNamespaces(t *testing.T) {
 	digest := strings.Repeat("3", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	pubSnap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-a-pub", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
@@ -1724,7 +1724,7 @@ func TestCreateSandboxSucceededWinsOverPublishingAndIsolatesNamespaces(t *testin
 		Status: apiv1alpha2.SandboxSnapshotStatus{
 			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
 			LocalConsumable: true,
-			ManifestRef:     ocitemplate.Prefix + "r.example/ns/repo@sha256:" + strings.Repeat("4", 64),
+			ManifestRef:     overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + strings.Repeat("4", 64),
 			ArtifactDigest:  strings.Repeat("4", 64),
 			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-gone", FastletPodUID: "pod-gone"},
 		},
@@ -1758,7 +1758,7 @@ func TestCreateSandboxSucceededWinsOverPublishingAndIsolatesNamespaces(t *testin
 
 func TestCreateSandboxHardAffinityPreSelectionFailureCreatesNoCRD(t *testing.T) {
 	digest := strings.Repeat("5", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	tests := []struct {
 		name     string
 		setup    func(*testing.T, *placement.InMemoryRegistry, *apiv1alpha2.SandboxPool)
@@ -1833,7 +1833,7 @@ func TestCreateSandboxHardAffinityPreSelectionFailureCreatesNoCRD(t *testing.T) 
 
 func TestCreateSandboxHardAffinityProvisionRejectionNeverSwitchesCandidate(t *testing.T) {
 	digest := strings.Repeat("6", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	tests := []struct {
 		name     string
 		err      error
@@ -1892,7 +1892,7 @@ func TestCreateSandboxHardAffinityProvisionRejectionNeverSwitchesCandidate(t *te
 
 func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	digest := strings.Repeat("8", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	server, k8sClient, _, _ := newAffinityTestServer(t)
 	now := time.Now()
 	server.now = func() time.Time { return now }
@@ -1924,7 +1924,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 
 	// Re-record under a fresh digest and verify TTL expiration.
 	digest2 := strings.Repeat("9", 64)
-	manifestRef2 := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest2
+	manifestRef2 := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest2
 	snap2 := snap.DeepCopy()
 	snap2.Name = "snap-hot-2"
 	snap2.Status.ManifestRef = manifestRef2
@@ -1939,7 +1939,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 
 func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *testing.T) {
 	digest := strings.Repeat("e", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
@@ -2032,7 +2032,7 @@ func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *te
 
 func TestCreateSandboxManifest404RollsBackNewCRDWhenAffinityPatchFails(t *testing.T) {
 	digest := strings.Repeat("f", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
@@ -2072,7 +2072,7 @@ func TestCreateSandboxManifest404RollsBackNewCRDWhenAffinityPatchFails(t *testin
 
 func TestCreateSandboxCrossReplicaManifest404FallsBackToPublishingFastlet(t *testing.T) {
 	digest := strings.Repeat("7", 64)
-	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	manifestRef := overlaybdtemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{

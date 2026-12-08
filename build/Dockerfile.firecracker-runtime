@@ -7,14 +7,14 @@
 # external dependencies, Apache-2.0); the pin is recorded in the image
 # label com.fast-sandbox.dart-rev and the version file below.
 
-ARG OCI_TOOLS_IMAGE=fast-sandbox/oci-tools:dev
+ARG OVERLAYBD_TOOLS_IMAGE=fast-sandbox/overlaybd-tools:dev
 ARG DART_REV=a85f39f13d81241b3d57f7f7fe7b7c84d58b7aa2
 
 # Official VMM release pairs are selected by the shared releases.json.
 # The flat legacy pair remains available while consumers roll forward.
 
-# --- shared OCI artifacts ------------------------------------------------
-FROM ${OCI_TOOLS_IMAGE} AS oci-tools
+# --- shared OverlayBD artifacts ------------------------------------------------
+FROM ${OVERLAYBD_TOOLS_IMAGE} AS overlaybd-tools
 
 # --- dart (P2P daemon, pinned) ------------------------------------------------
 FROM golang:1.26.11 AS dart-build
@@ -62,9 +62,9 @@ FROM ubuntu:22.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl util-linux coreutils libaio1 libcurl4 libssl3 libzstd1 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=oci-tools /bundle /usr/local/share/fast-sandbox/oci-tools
-COPY build/oci/install-tools.sh /usr/local/bin/install-oci-tools
-COPY build/oci/node-daemon.sh /usr/local/bin/overlaybd-node
+COPY --from=overlaybd-tools /bundle /usr/local/share/fast-sandbox/overlaybd-tools
+COPY build/overlaybd/install-tools.sh /usr/local/bin/install-overlaybd-tools
+COPY build/overlaybd/node-daemon.sh /usr/local/bin/overlaybd-node
 
 ARG DART_REV
 COPY --from=dart-build /out/dart /usr/local/bin/dart

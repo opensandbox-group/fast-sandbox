@@ -281,7 +281,7 @@ const CapabilityNativeRootfsOnlySnapshots = "nativeRootfsOnlySnapshots"
 const CapabilityRootfsBootCreate = "rootfsBootCreate"
 
 // CapabilityPublishingLocalConsume marks a Fastlet whose runtime driver pins
-// OCI snapshot/checkpoint artifacts locally before remote upload completes so
+// OverlayBD snapshot/checkpoint artifacts locally before remote upload completes so
 // hard-affinity consumers can use Publishing artifacts on the same node.
 const CapabilityPublishingLocalConsume = "publishingLocalConsume"
 
@@ -697,7 +697,7 @@ type SnapshotSpec struct {
 	// so callers that predate checkpoints keep working.
 	Kind SnapshotKind `json:"kind,omitempty"`
 	// TemplateName is required for native template snapshots and selects their
-	// artifact-store index key. OCI templates use SnapshotID instead and need
+	// artifact-store index key. OverlayBD templates use SnapshotID instead and need
 	// no name index. Must be empty for Checkpoint.
 	TemplateName string `json:"templateName,omitempty"`
 }

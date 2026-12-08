@@ -24,40 +24,40 @@ func TestLoadAgentConfigMissingFileYieldsDefaults(t *testing.T) {
 	require.Empty(t, config.NodeReadiness.MinMemory)
 }
 
-func TestReadinessSettingsOCIEnabled(t *testing.T) {
+func TestReadinessSettingsOverlayBDEnabled(t *testing.T) {
 	for _, enabled := range []string{"true", "false", "", "invalid"} {
 		t.Run("enabled="+enabled, func(t *testing.T) {
-			t.Setenv("FAST_SANDBOX_OCI_ENABLED", enabled)
+			t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", enabled)
 			settings, err := readinessSettings(filepath.Join(t.TempDir(), "missing.yaml"), t.TempDir())()
 			require.NoError(t, err)
-			require.Equal(t, enabled == "true", settings.Check.OCIEnabled)
+			require.Equal(t, enabled == "true", settings.Check.OverlayBDEnabled)
 		})
 	}
 }
 
-func TestReadinessSettingsOCICheckTimeout(t *testing.T) {
+func TestReadinessSettingsOverlayBDCheckTimeout(t *testing.T) {
 	tests := []struct {
 		name        string
-		ociEnabled  string
+		overlaybdEnabled  string
 		mode        string
 		timeout     string
 		wantTimeout time.Duration
 		wantErr     string
 	}{
-		{name: "defaults", ociEnabled: "true", wantTimeout: 90 * time.Second},
-		{name: "raised timeout", ociEnabled: "true", mode: "auto", timeout: "300", wantTimeout: 330 * time.Second},
-		{name: "max timeout", ociEnabled: "true", mode: "manual", timeout: "600", wantTimeout: 630 * time.Second},
-		{name: "off mode", ociEnabled: "true", mode: "off", timeout: "300", wantTimeout: 10 * time.Second},
-		{name: "oci disabled ignores invalid recovery env", ociEnabled: "false", mode: "bogus", timeout: "08", wantTimeout: 0},
-		{name: "invalid mode", ociEnabled: "true", mode: "bogus", wantErr: "OVERLAYBD_RECOVERY_MODE"},
-		{name: "leading zero timeout", ociEnabled: "true", timeout: "08", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
-		{name: "signed timeout", ociEnabled: "true", timeout: "+60", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
-		{name: "zero timeout", ociEnabled: "true", timeout: "0", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
-		{name: "out of range timeout", ociEnabled: "true", timeout: "601", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
+		{name: "defaults", overlaybdEnabled: "true", wantTimeout: 90 * time.Second},
+		{name: "raised timeout", overlaybdEnabled: "true", mode: "auto", timeout: "300", wantTimeout: 330 * time.Second},
+		{name: "max timeout", overlaybdEnabled: "true", mode: "manual", timeout: "600", wantTimeout: 630 * time.Second},
+		{name: "off mode", overlaybdEnabled: "true", mode: "off", timeout: "300", wantTimeout: 10 * time.Second},
+		{name: "oci disabled ignores invalid recovery env", overlaybdEnabled: "false", mode: "bogus", timeout: "08", wantTimeout: 0},
+		{name: "invalid mode", overlaybdEnabled: "true", mode: "bogus", wantErr: "OVERLAYBD_RECOVERY_MODE"},
+		{name: "leading zero timeout", overlaybdEnabled: "true", timeout: "08", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
+		{name: "signed timeout", overlaybdEnabled: "true", timeout: "+60", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
+		{name: "zero timeout", overlaybdEnabled: "true", timeout: "0", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
+		{name: "out of range timeout", overlaybdEnabled: "true", timeout: "601", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("FAST_SANDBOX_OCI_ENABLED", tc.ociEnabled)
+			t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", tc.overlaybdEnabled)
 			t.Setenv("OVERLAYBD_RECOVERY_MODE", tc.mode)
 			t.Setenv("OVERLAYBD_RECOVERY_TIMEOUT", tc.timeout)
 			settings, err := readinessSettings(filepath.Join(t.TempDir(), "missing.yaml"), t.TempDir())()
@@ -66,7 +66,7 @@ func TestReadinessSettingsOCICheckTimeout(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.wantTimeout, settings.Check.OCICheckTimeout)
+			require.Equal(t, tc.wantTimeout, settings.Check.OverlayBDCheckTimeout)
 		})
 	}
 }

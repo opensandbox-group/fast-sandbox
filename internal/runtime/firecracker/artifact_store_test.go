@@ -18,7 +18,7 @@ import (
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -26,24 +26,24 @@ import (
 )
 
 const (
-	testOCIFullRef     = "oci://r.example/templates/base:v1"
-	testOCIDigestHex   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	testOCIDigestRef   = "oci://r.example/templates/base@sha256:" + testOCIDigestHex
+	testOverlayBDFullRef     = "oci://r.example/templates/base:v1"
+	testOverlayBDDigestHex   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testOverlayBDDigestRef   = "oci://r.example/templates/base@sha256:" + testOverlayBDDigestHex
 	testNativeImageRef = "golden-native:v1"
 )
 
-// artifactStoreTestHarness bundles temp roots, fake fsb-vm, fake OCI publisher,
+// artifactStoreTestHarness bundles temp roots, fake fsb-vm, fake OverlayBD publisher,
 // fake runtime-agent, and deterministic host/VMM hooks for fast table-driven tests.
 type artifactStoreTestHarness struct {
 	t         *testing.T
 	stateRoot string
-	ociRoot   string
+	overlaybdRoot   string
 	podUID    string
 	vmmDir    string
 	kernel    string
 
 	fsb     *fakeFSBVMBackend
-	ociPub  *fakeOCIPublisher
+	overlaybdPub  *fakeOverlayBDPublisher
 	agent   *artifactStoreTestAgent
 	touched []string
 	notRdy  []string
@@ -52,13 +52,13 @@ type artifactStoreTestHarness struct {
 
 func newArtifactStoreTestHarness(t *testing.T) *artifactStoreTestHarness {
 	t.Helper()
-	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
-	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "false")
-	t.Setenv(ociSnapshotRepositoryEnv, "")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_PLAIN_HTTP", "false")
+	t.Setenv(overlaybdSnapshotRepositoryEnv, "")
 
 	stateRoot := t.TempDir()
 	podUID := "pod-1"
-	ociRoot := ociRootForPod(stateRoot, podUID)
+	overlaybdRoot := overlaybdRootForPod(stateRoot, podUID)
 	vmmDir := filepath.Join(t.TempDir(), "vmm")
 	kernel := filepath.Join(t.TempDir(), "vmlinux-6.1")
 	require.NoError(t, os.WriteFile(kernel, []byte("fake-kernel-image"), 0o644))
@@ -66,12 +66,12 @@ func newArtifactStoreTestHarness(t *testing.T) *artifactStoreTestHarness {
 	h := &artifactStoreTestHarness{
 		t:         t,
 		stateRoot: stateRoot,
-		ociRoot:   ociRoot,
+		overlaybdRoot:   overlaybdRoot,
 		podUID:    podUID,
 		vmmDir:    vmmDir,
 		kernel:    kernel,
-		fsb:       newFakeFSBVMBackend(ociRoot),
-		ociPub:    &fakeOCIPublisher{localConsumable: true},
+		fsb:       newFakeFSBVMBackend(overlaybdRoot),
+		overlaybdPub:    &fakeOverlayBDPublisher{localConsumable: true},
 		agent:     newArtifactStoreTestAgent(),
 	}
 	return h
@@ -98,12 +98,12 @@ func (h *artifactStoreTestHarness) newStore(mutate ...func(*ArtifactStoreConfig)
 			DefaultVCPUs:  2,
 			DefaultMemory: "1Gi",
 		},
-		OCIRoot:          h.ociRoot,
+		OverlayBDRoot:          h.overlaybdRoot,
 		PodUID:           h.podUID,
 		RegistryProvider: staticRegistryProvider{compiled: creds},
 		AgentClient:      h.agent,
 		RunFSBVM:         h.fsb.run,
-		OCIPublisher:     h.ociPub,
+		OverlayBDPublisher:     h.overlaybdPub,
 		HostCPUIdentity: func() artifacts.CPUIdentity {
 			return testArtifactCPUIdentity
 		},
@@ -125,8 +125,8 @@ func (h *artifactStoreTestHarness) newStore(mutate ...func(*ArtifactStoreConfig)
 			h.notRdy = append(h.notRdy, ref)
 			h.mu.Unlock()
 		},
-		OCIPushRetryInitial: 5 * time.Millisecond,
-		OCIPushRetryMax:     20 * time.Millisecond,
+		OverlayBDPushRetryInitial: 5 * time.Millisecond,
+		OverlayBDPushRetryMax:     20 * time.Millisecond,
 		PostPublishPinTTL:   time.Hour,
 	}
 	for _, fn := range mutate {
@@ -249,15 +249,15 @@ func seedNativeCacheEntry(
 	return rootfsPath, manifestDigest
 }
 
-func seedOCISandboxHome(
+func seedOverlayBDSandboxHome(
 	t *testing.T,
-	ociRoot, vmmDir, sandboxID, devPath string,
+	overlaybdRoot, vmmDir, sandboxID, devPath string,
 	doc map[string]any,
 	rootfsOnly bool,
 	extraPlatformFiles map[string][]byte,
 ) string {
 	t.Helper()
-	home := filepath.Join(ociRoot, "sandboxes", sandboxID)
+	home := filepath.Join(overlaybdRoot, "sandboxes", sandboxID)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, "mnt"), 0o750))
 	require.NoError(t, os.MkdirAll(filepath.Join(home, "upper"), 0o750))
 
@@ -285,7 +285,7 @@ func seedOCISandboxHome(
 			require.NoError(t, os.WriteFile(filepath.Join(home, "mnt", name), content, 0o600))
 		}
 
-		// Seed OverlayBD upper files + rootfs.config.v1.json so captureOCIUpper works directly.
+		// Seed OverlayBD upper files + rootfs.config.v1.json so captureOverlayBDUpper works directly.
 		upperData := filepath.Join(home, "upper", "writable_data")
 		upperIndex := filepath.Join(home, "upper", "writable_index")
 		require.NoError(t, os.WriteFile(upperData, []byte("upper-data-bytes"), 0o600))
@@ -345,7 +345,7 @@ func seedOCISandboxHome(
 
 type fakeFSBVMBackend struct {
 	mu          sync.Mutex
-	ociRoot     string
+	overlaybdRoot     string
 	calls       [][]string
 	onCreate    func(ctx context.Context, sandboxID string, args []string) ([]byte, error)
 	onPack      func(bundleDir string, args []string) error
@@ -354,8 +354,8 @@ type fakeFSBVMBackend struct {
 	cachePinErr error
 }
 
-func newFakeFSBVMBackend(ociRoot string) *fakeFSBVMBackend {
-	return &fakeFSBVMBackend{ociRoot: ociRoot}
+func newFakeFSBVMBackend(overlaybdRoot string) *fakeFSBVMBackend {
+	return &fakeFSBVMBackend{overlaybdRoot: overlaybdRoot}
 }
 
 func (f *fakeFSBVMBackend) callCount() int {
@@ -425,7 +425,7 @@ func (f *fakeFSBVMBackend) run(ctx context.Context, args []string, _ []byte) ([]
 			return []byte("delete failed"), deleteErr
 		}
 		if subIdx+1 < len(args) {
-			_ = os.RemoveAll(filepath.Join(f.ociRoot, "sandboxes", args[subIdx+1]))
+			_ = os.RemoveAll(filepath.Join(f.overlaybdRoot, "sandboxes", args[subIdx+1]))
 		}
 		return nil, nil
 
@@ -490,7 +490,7 @@ func flagValue(args []string, flag string) string {
 	return ""
 }
 
-type fakeOCIPublisher struct {
+type fakeOverlayBDPublisher struct {
 	mu              sync.Mutex
 	localConsumable bool
 	prepareErr      error
@@ -502,14 +502,14 @@ type fakeOCIPublisher struct {
 	lastDestination string
 }
 
-func (f *fakeOCIPublisher) PreparePublish(
+func (f *fakeOverlayBDPublisher) PreparePublish(
 	_ context.Context,
 	_, destination string,
 	manifest []byte,
-	_ ocitemplate.CredentialFunc,
+	_ overlaybdtemplate.CredentialFunc,
 	_ string,
-	_ ...ocitemplate.RepositoryOption,
-) (*ocitemplate.PreparedPublish, error) {
+	_ ...overlaybdtemplate.RepositoryOption,
+) (*overlaybdtemplate.PreparedPublish, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.prepareCalls++
@@ -523,9 +523,9 @@ func (f *fakeOCIPublisher) PreparePublish(
 	if idx := strings.LastIndex(destination, ":"); idx > strings.LastIndex(destination, "/") {
 		repo = destination[:idx]
 	}
-	ref := ocitemplate.Prefix + repo + "@sha256:" + sum
-	return &ocitemplate.PreparedPublish{
-		Published: &ocitemplate.PublishedCheckpoint{
+	ref := overlaybdtemplate.Prefix + repo + "@sha256:" + sum
+	return &overlaybdtemplate.PreparedPublish{
+		Published: &overlaybdtemplate.PublishedCheckpoint{
 			Reference:          ref,
 			Metadata:           json.RawMessage(`{"oci":{}}`),
 			RequiredLocalBlobs: []string{"sha256:" + strings.Repeat("f", 64)},
@@ -535,12 +535,12 @@ func (f *fakeOCIPublisher) PreparePublish(
 	}, nil
 }
 
-func (f *fakeOCIPublisher) PushPrepared(
+func (f *fakeOverlayBDPublisher) PushPrepared(
 	ctx context.Context,
-	_ *ocitemplate.PreparedPublish,
+	_ *overlaybdtemplate.PreparedPublish,
 	_ string,
-	_ ocitemplate.CredentialFunc,
-	_ ...ocitemplate.RepositoryOption,
+	_ overlaybdtemplate.CredentialFunc,
+	_ ...overlaybdtemplate.RepositoryOption,
 ) error {
 	f.mu.Lock()
 	f.pushCalls++
@@ -695,7 +695,7 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 
 	tests := []struct {
 		name           string
-		ociEnabled     string
+		overlaybdEnabled     string
 		desired        fastletapi.SandboxDesiredSpec
 		wantProvider   string
 		wantMode       fastletapi.SnapshotMode
@@ -706,7 +706,7 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 	}{
 		{
 			name:         "native-full-valid",
-			ociEnabled:   "true",
+			overlaybdEnabled:   "true",
 			desired:      fastletapi.SandboxDesiredSpec{Image: testNativeImageRef},
 			wantProvider: ArtifactProviderNative,
 			wantMode:     fastletapi.SnapshotModeFull,
@@ -714,7 +714,7 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 		},
 		{
 			name:         "native-rootfs-only-valid",
-			ociEnabled:   "true",
+			overlaybdEnabled:   "true",
 			desired:      fastletapi.SandboxDesiredSpec{Image: nativeRootfsRef, RootfsBootDigest: nativeRootfsDigest},
 			wantProvider: ArtifactProviderNative,
 			wantMode:     fastletapi.SnapshotModeRootfsOnly,
@@ -722,7 +722,7 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 		},
 		{
 			name:       "native-checkpoint-valid",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			desired: fastletapi.SandboxDesiredSpec{
 				Image: testNativeImageRef,
 				Restore: &fastletapi.RestoreSpec{
@@ -736,21 +736,21 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 		},
 		{
 			name:           "native-missing-returns-err-image-not-ready",
-			ociEnabled:     "true",
+			overlaybdEnabled:     "true",
 			desired:        fastletapi.SandboxDesiredSpec{Image: "missing-image:v1"},
 			wantErr:        ErrImageNotReady,
 			wantNotReadyCb: true,
 		},
 		{
 			name:          "native-rootfs-digest-drift-rejected",
-			ociEnabled:    "true",
+			overlaybdEnabled:    "true",
 			desired:       fastletapi.SandboxDesiredSpec{Image: nativeRootfsRef, RootfsBootDigest: strings.Repeat("0", 64)},
 			wantErr:       ErrInvalidConfig,
 			wantErrSubstr: "digest mismatch",
 		},
 		{
 			name:       "native-checkpoint-digest-drift-rejected",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			desired: fastletapi.SandboxDesiredSpec{
 				Image: testNativeImageRef,
 				Restore: &fastletapi.RestoreSpec{
@@ -763,7 +763,7 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 		},
 		{
 			name:       "native-rootfs-only-cannot-resume-checkpoint",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			desired: fastletapi.SandboxDesiredSpec{
 				Image:            nativeRootfsRef,
 				RootfsBootDigest: nativeRootfsDigest,
@@ -777,62 +777,62 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 		},
 		{
 			name:         "oci-full-tag-valid",
-			ociEnabled:   "true",
-			desired:      fastletapi.SandboxDesiredSpec{Image: testOCIFullRef},
+			overlaybdEnabled:   "true",
+			desired:      fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef},
 			wantProvider: ArtifactProviderOCI,
 		},
 		{
 			name:         "oci-rootfs-only-digest-valid",
-			ociEnabled:   "true",
-			desired:      fastletapi.SandboxDesiredSpec{Image: testOCIDigestRef, RootfsBootDigest: testOCIDigestHex},
+			overlaybdEnabled:   "true",
+			desired:      fastletapi.SandboxDesiredSpec{Image: testOverlayBDDigestRef, RootfsBootDigest: testOverlayBDDigestHex},
 			wantProvider: ArtifactProviderOCI,
 			wantMode:     fastletapi.SnapshotModeRootfsOnly,
-			wantDigest:   testOCIDigestHex,
+			wantDigest:   testOverlayBDDigestHex,
 		},
 		{
 			name:       "oci-checkpoint-valid",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			desired: fastletapi.SandboxDesiredSpec{
-				Image: testOCIFullRef,
+				Image: testOverlayBDFullRef,
 				Restore: &fastletapi.RestoreSpec{
-					ManifestRef:    testOCIDigestRef,
-					ArtifactDigest: testOCIDigestHex,
+					ManifestRef:    testOverlayBDDigestRef,
+					ArtifactDigest: testOverlayBDDigestHex,
 				},
 			},
 			wantProvider: ArtifactProviderOCI,
 			wantMode:     fastletapi.SnapshotModeFull,
-			wantDigest:   testOCIDigestHex,
+			wantDigest:   testOverlayBDDigestHex,
 		},
 		{
 			name:          "oci-disabled-rejected",
-			ociEnabled:    "false",
-			desired:       fastletapi.SandboxDesiredSpec{Image: testOCIFullRef},
+			overlaybdEnabled:    "false",
+			desired:       fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef},
 			wantErr:       ErrInvalidConfig,
-			wantErrSubstr: "FAST_SANDBOX_OCI_ENABLED=true",
+			wantErrSubstr: "FAST_SANDBOX_OVERLAYBD_ENABLED=true",
 		},
 		{
 			name:          "oci-invalid-ref-no-tag-rejected",
-			ociEnabled:    "true",
+			overlaybdEnabled:    "true",
 			desired:       fastletapi.SandboxDesiredSpec{Image: "oci://r.example/templates/base"},
 			wantErr:       ErrInvalidConfig,
 			wantErrSubstr: "tag or digest",
 		},
 		{
 			name:          "oci-rootfs-digest-drift-rejected",
-			ociEnabled:    "true",
-			desired:       fastletapi.SandboxDesiredSpec{Image: testOCIDigestRef, RootfsBootDigest: strings.Repeat("1", 64)},
+			overlaybdEnabled:    "true",
+			desired:       fastletapi.SandboxDesiredSpec{Image: testOverlayBDDigestRef, RootfsBootDigest: strings.Repeat("1", 64)},
 			wantErr:       ErrInvalidConfig,
 			wantErrSubstr: "digest mismatch",
 		},
 		{
 			name:       "oci-rootfs-only-and-restore-rejected",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			desired: fastletapi.SandboxDesiredSpec{
-				Image:            testOCIDigestRef,
-				RootfsBootDigest: testOCIDigestHex,
+				Image:            testOverlayBDDigestRef,
+				RootfsBootDigest: testOverlayBDDigestHex,
 				Restore: &fastletapi.RestoreSpec{
-					ManifestRef:    testOCIDigestRef,
-					ArtifactDigest: testOCIDigestHex,
+					ManifestRef:    testOverlayBDDigestRef,
+					ArtifactDigest: testOverlayBDDigestHex,
 				},
 			},
 			wantErr:       ErrInvalidConfig,
@@ -842,7 +842,7 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("FAST_SANDBOX_OCI_ENABLED", tc.ociEnabled)
+			t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", tc.overlaybdEnabled)
 			h.mu.Lock()
 			h.notRdy = nil
 			h.mu.Unlock()
@@ -870,17 +870,17 @@ func TestArtifactStoreResolveBootSideEffectFree(t *testing.T) {
 
 			// Strictly side-effect-free: no fsb-vm calls, no oci/ or sandboxes/ directories created.
 			assert.Zero(t, h.fsb.callCount(), "ResolveBoot must never invoke fsb-vm")
-			assert.NoDirExists(t, h.ociRoot, "ResolveBoot must never create ociRoot")
+			assert.NoDirExists(t, h.overlaybdRoot, "ResolveBoot must never create overlaybdRoot")
 			assert.NoDirExists(t, filepath.Join(h.stateRoot, sandboxStateDir), "ResolveBoot must never create sandbox state dirs")
 		})
 	}
 }
 
 // ---------------------------------------------------------------------------
-// 2. PrepareBoot: OCI joint attachment + rollback, Native cache protection
+// 2. PrepareBoot: OverlayBD joint attachment + rollback, Native cache protection
 // ---------------------------------------------------------------------------
 
-func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
+func TestArtifactStorePrepareBootOverlayBDRollbackOnValidationFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		mutateDoc     func(doc map[string]any)
@@ -904,8 +904,8 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 				}
 			},
 			restore: &fastletapi.RestoreSpec{
-				ManifestRef:    testOCIDigestRef,
-				ArtifactDigest: testOCIDigestHex,
+				ManifestRef:    testOverlayBDDigestRef,
+				ArtifactDigest: testOverlayBDDigestHex,
 			},
 			wantErrSubstr: "belongs to a different sandbox",
 		},
@@ -957,7 +957,7 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 				if tc.mutateDoc != nil {
 					tc.mutateDoc(doc)
 				}
-				home := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb42", doc, false, nil)
+				home := seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, sandboxID, "/dev/ublkb42", doc, false, nil)
 				if tc.mutateState != nil {
 					tc.mutateState(home)
 				}
@@ -966,7 +966,7 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 
 			cfg := fastletapi.RuntimeSandboxConfig{
 				Identity: id,
-				Desired:  fastletapi.SandboxDesiredSpec{Image: testOCIFullRef, Restore: tc.restore},
+				Desired:  fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef, Restore: tc.restore},
 				Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
 			}
 			source, err := store.ResolveBoot(context.Background(), cfg)
@@ -976,12 +976,12 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 			require.Error(t, err)
 			require.ErrorContains(t, err, tc.wantErrSubstr)
 			assert.Equal(t, []string{"create", "delete"}, h.fsb.subcommands(), "failed PrepareBoot must roll back via fsb-vm delete")
-			assert.NoDirExists(t, filepath.Join(h.ociRoot, "sandboxes", id.SandboxUID))
+			assert.NoDirExists(t, filepath.Join(h.overlaybdRoot, "sandboxes", id.SandboxUID))
 		})
 	}
 }
 
-func TestArtifactStorePrepareBootOCICredentialRedactionAndLocalOnly(t *testing.T) {
+func TestArtifactStorePrepareBootOverlayBDCredentialRedactionAndLocalOnly(t *testing.T) {
 	h := newArtifactStoreTestHarness(t)
 	store := h.newStore()
 	id := artifactTestIdentity("sb-localonly", 1, 1)
@@ -993,7 +993,7 @@ func TestArtifactStorePrepareBootOCICredentialRedactionAndLocalOnly(t *testing.T
 
 	cfg := fastletapi.RuntimeSandboxConfig{
 		Identity: id,
-		Desired:  fastletapi.SandboxDesiredSpec{Image: testOCIFullRef, LocalOnly: true},
+		Desired:  fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef, LocalOnly: true},
 	}
 	source, err := store.ResolveBoot(context.Background(), cfg)
 	require.NoError(t, err)
@@ -1003,7 +1003,7 @@ func TestArtifactStorePrepareBootOCICredentialRedactionAndLocalOnly(t *testing.T
 	assert.NotContains(t, err.Error(), "pool-secret-val", "credentials must be redacted from error output")
 }
 
-func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
+func TestArtifactStorePrepareBootOverlayBDSuccessAndRootfsOverrides(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		rootfsOnly bool
@@ -1027,20 +1027,20 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 			}
 			h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
 				doc := testBootManifestDoc(t, tc.rootfsOnly, owner)
-				seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb99", doc, tc.rootfsOnly, map[string][]byte{
+				seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, sandboxID, "/dev/ublkb99", doc, tc.rootfsOnly, map[string][]byte{
 					vaultBundleName: []byte(`{"vault":"ok"}`),
 				})
 				return nil, nil
 			}
 
-			desired := fastletapi.SandboxDesiredSpec{Image: testOCIFullRef}
+			desired := fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef}
 			limits := fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"}
 			if tc.checkpoint {
-				desired.Restore = &fastletapi.RestoreSpec{ManifestRef: testOCIDigestRef, ArtifactDigest: testOCIDigestHex}
+				desired.Restore = &fastletapi.RestoreSpec{ManifestRef: testOverlayBDDigestRef, ArtifactDigest: testOverlayBDDigestHex}
 			}
 			if tc.rootfsOnly {
-				desired.Image = testOCIDigestRef
-				desired.RootfsBootDigest = testOCIDigestHex
+				desired.Image = testOverlayBDDigestRef
+				desired.RootfsBootDigest = testOverlayBDDigestHex
 				limits = fastletapi.SandboxRuntimeLimits{CPU: "4", Memory: "2Gi"}
 			}
 			cfg := fastletapi.RuntimeSandboxConfig{Identity: id, Desired: desired, Limits: limits}
@@ -1055,7 +1055,7 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 			assert.Equal(t, "/dev/ublkb99", prepared.AttachedRootDisk.Path)
 			assert.NotNil(t, prepared.AttachedRootDisk.Cutter)
 			assert.NotNil(t, prepared.RootfsCutter)
-			assert.Empty(t, prepared.RootfsSource.Ref, "OCI joint attachment must not populate separate RootfsSource")
+			assert.Empty(t, prepared.RootfsSource.Ref, "OverlayBD joint attachment must not populate separate RootfsSource")
 
 			assert.Equal(t, tc.wantKind, prepared.Boot.Kind)
 			assert.Equal(t, tc.wantVCPUs, prepared.Boot.VCPUCount)
@@ -1135,20 +1135,20 @@ func TestArtifactStorePrepareAndReleaseNativeCacheProtection(t *testing.T) {
 	assert.Equal(t, 1, h.agent.leaseCalls)
 }
 
-func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
+func TestArtifactStoreOverlayBDAttemptFenceAfterRestart(t *testing.T) {
 	h := newArtifactStoreTestHarness(t)
 	store1 := h.newStore()
 
 	gen1 := artifactTestIdentity("sb-fenced", 1, 1)
 	gen2 := artifactTestIdentity("sb-fenced", 2, 1)
 	h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
-		seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb71", testBootManifestDoc(t, false, nil), false, nil)
+		seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, sandboxID, "/dev/ublkb71", testBootManifestDoc(t, false, nil), false, nil)
 		return nil, nil
 	}
 
 	cfg := fastletapi.RuntimeSandboxConfig{
 		Identity: gen2,
-		Desired:  fastletapi.SandboxDesiredSpec{Image: testOCIFullRef},
+		Desired:  fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef},
 		Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
 	}
 	source, err := store1.ResolveBoot(context.Background(), cfg)
@@ -1156,8 +1156,8 @@ func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
 	_, err = store1.PrepareBoot(context.Background(), testVMRef(gen2), source, cfg)
 	require.NoError(t, err)
 
-	home := filepath.Join(h.ociRoot, "sandboxes", gen2.SandboxUID)
-	fencePath := filepath.Join(h.ociRoot, "attempts", gen2.SandboxUID+".json")
+	home := filepath.Join(h.overlaybdRoot, "sandboxes", gen2.SandboxUID)
+	fencePath := filepath.Join(h.overlaybdRoot, "attempts", gen2.SandboxUID+".json")
 	require.DirExists(t, home)
 	require.FileExists(t, fencePath)
 
@@ -1182,7 +1182,7 @@ func TestArtifactStoreOCIAttemptFenceAfterRestart(t *testing.T) {
 
 	// Untracked sandbox home without a durable attempt fence fails closed on direct ReleaseBoot.
 	unowned := artifactTestIdentity("sb-unowned", 1, 1)
-	unownedHome := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, unowned.SandboxUID, "/dev/ublkb72", testBootManifestDoc(t, false, nil), false, nil)
+	unownedHome := seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, unowned.SandboxUID, "/dev/ublkb72", testBootManifestDoc(t, false, nil), false, nil)
 	err = store2.ReleaseBoot(context.Background(), testVMRef(unowned))
 	require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
 	assert.DirExists(t, unownedHome)
@@ -1305,7 +1305,7 @@ func TestArtifactStoreRefreshesCarriedStateFilesBeforePacking(t *testing.T) {
 		raw, err := json.Marshal(doc)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+		require.NoError(t, os.WriteFile(filepath.Join(staging, overlaybdtemplate.RootfsUpperName),
 			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
 		stalePackDir := filepath.Join(staging, "artifacts", "snapshot_"+snapID, "manifest")
 		require.NoError(t, os.MkdirAll(stalePackDir, 0o750))
@@ -1322,7 +1322,7 @@ func TestArtifactStoreRefreshesCarriedStateFilesBeforePacking(t *testing.T) {
 			Kind:       fastletapi.SnapshotKindTemplate,
 			Mode:       fastletapi.SnapshotModeRootfsOnly,
 			StagingDir: staging,
-			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOverlayBDFullRef},
 			PlatformState: map[runtimecontract.StateKind]string{
 				runtimecontract.StateKindVault:  filepath.Join(staging, vaultBundleName),
 				runtimecontract.StateKindPolicy: filepath.Join(staging, policyBundleName),
@@ -1338,7 +1338,7 @@ func TestArtifactStoreRefreshesCarriedStateFilesBeforePacking(t *testing.T) {
 		// Stale packed layout must have been invalidated and repacked via fsb-vm pack.
 		assert.Contains(t, h.fsb.subcommands(), "pack")
 
-		decoded, err := artifacts.DecodeVMManifest(h.ociPub.lastManifest)
+		decoded, err := artifacts.DecodeVMManifest(h.overlaybdPub.lastManifest)
 		require.NoError(t, err)
 		require.NotNil(t, decoded.Platform)
 		require.Len(t, decoded.Platform.StateFiles, 2)
@@ -1388,7 +1388,7 @@ func TestArtifactStoreRefreshesCarriedStateFilesBeforePacking(t *testing.T) {
 	})
 }
 
-func TestArtifactStoreOCIPackOwnerAndCustomStagingCleanup(t *testing.T) {
+func TestArtifactStoreOverlayBDPackOwnerAndCustomStagingCleanup(t *testing.T) {
 	t.Run("persists-pack-owner-before-pack-and-cleans-custom-staging-dir", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
@@ -1415,7 +1415,7 @@ func TestArtifactStoreOCIPackOwnerAndCustomStagingCleanup(t *testing.T) {
 		raw, err := json.Marshal(testBootManifestDoc(t, false, nil))
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+		require.NoError(t, os.WriteFile(filepath.Join(staging, overlaybdtemplate.RootfsUpperName),
 			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
 
 		artifact := directvm.BootArtifact{
@@ -1423,7 +1423,7 @@ func TestArtifactStoreOCIPackOwnerAndCustomStagingCleanup(t *testing.T) {
 			Kind:       fastletapi.SnapshotKindTemplate,
 			Mode:       fastletapi.SnapshotModeFull,
 			StagingDir: staging,
-			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOverlayBDFullRef},
 			SizeBytes:  1024,
 		}
 		recorded, err := store.RecordPublishing(context.Background(), artifact)
@@ -1462,14 +1462,14 @@ func TestArtifactStoreOCIPackOwnerAndCustomStagingCleanup(t *testing.T) {
 			Kind:       fastletapi.SnapshotKindTemplate,
 			Mode:       fastletapi.SnapshotModeFull,
 			StagingDir: staging,
-			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOverlayBDFullRef},
 		})
 		require.ErrorIs(t, err, directvm.ErrIdentityMismatch)
 		assert.Zero(t, h.fsb.callCount(), "fsb-vm pack must not run when .pack-owner.json belongs to another Pod")
 	})
 }
 
-func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
+func TestArtifactStoreOverlayBDRecordPublishingRetryAndOwnerRepack(t *testing.T) {
 	t.Run("repeated-record-publishing-releases-previous-budget-without-deadlock", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore(func(cfg *ArtifactStoreConfig) {
@@ -1482,7 +1482,7 @@ func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
 		raw, err := json.Marshal(testBootManifestDoc(t, false, nil))
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+		require.NoError(t, os.WriteFile(filepath.Join(staging, overlaybdtemplate.RootfsUpperName),
 			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
 
 		artifact := directvm.BootArtifact{
@@ -1490,7 +1490,7 @@ func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
 			Kind:       fastletapi.SnapshotKindTemplate,
 			Mode:       fastletapi.SnapshotModeFull,
 			StagingDir: staging,
-			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOverlayBDFullRef},
 			SizeBytes:  1024,
 		}
 		first, err := store.RecordPublishing(context.Background(), artifact)
@@ -1503,9 +1503,9 @@ func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, second.LocalConsumable)
 
-		store.oci.publishingMu.Lock()
-		tasks := store.oci.publishingTasks
-		store.oci.publishingMu.Unlock()
+		store.overlaybd.publishingMu.Lock()
+		tasks := store.overlaybd.publishingTasks
+		store.overlaybd.publishingMu.Unlock()
 		assert.Equal(t, 1, tasks, "replaced pin budget must be released after unlocking publishingMu")
 	})
 
@@ -1519,7 +1519,7 @@ func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
 		raw, err := json.Marshal(testBootManifestDoc(t, false, nil))
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+		require.NoError(t, os.WriteFile(filepath.Join(staging, overlaybdtemplate.RootfsUpperName),
 			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
 
 		// RecordPublishing without SnapshotIdentity packs the ownerless manifest first.
@@ -1528,7 +1528,7 @@ func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
 			Kind:       fastletapi.SnapshotKindCheckpoint,
 			Mode:       fastletapi.SnapshotModeFull,
 			StagingDir: staging,
-			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOverlayBDFullRef},
 			SizeBytes:  2048,
 		}
 		recorded, err := store.RecordPublishing(context.Background(), artifact)
@@ -1549,7 +1549,7 @@ func TestArtifactStoreOCIRecordPublishingRetryAndOwnerRepack(t *testing.T) {
 		}
 		assert.Equal(t, 2, packCount, "PublishCheckpoint must re-pack snapfiles after stamping checkpoint owner")
 
-		decoded, err := artifacts.DecodeVMManifest(h.ociPub.lastManifest)
+		decoded, err := artifacts.DecodeVMManifest(h.overlaybdPub.lastManifest)
 		require.NoError(t, err)
 		require.NotNil(t, decoded.Platform.Checkpoint)
 		assert.Equal(t, owner, *decoded.Platform.Checkpoint)
@@ -1565,9 +1565,9 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
 		id := artifactTestIdentity("sb-lost-prep", 1, 1)
-		source := directvm.ArtifactRef{Ref: testOCIFullRef, Digest: testOCIDigestHex, Provider: ArtifactProviderOCI}
+		source := directvm.ArtifactRef{Ref: testOverlayBDFullRef, Digest: testOverlayBDDigestHex, Provider: ArtifactProviderOCI}
 
-		home := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb77", testBootManifestDoc(t, false, nil), false, nil)
+		home := seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb77", testBootManifestDoc(t, false, nil), false, nil)
 		require.DirExists(t, home)
 
 		require.NoError(t, store.RecoverBoot(context.Background(), testVMRef(id), source, nil))
@@ -1585,10 +1585,10 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
 		id := artifactTestIdentity("sb-unknown-add", 1, 1)
-		source := directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI}
+		source := directvm.ArtifactRef{Ref: testOverlayBDFullRef, Provider: ArtifactProviderOCI}
 
 		// Mirror fsb-vm persisting rootfs_device.config before Add returned (empty dev_path).
-		home := filepath.Join(h.ociRoot, "sandboxes", id.SandboxUID)
+		home := filepath.Join(h.overlaybdRoot, "sandboxes", id.SandboxUID)
 		require.NoError(t, os.MkdirAll(home, 0o750))
 		raw, err := json.Marshal(map[string]any{
 			"format_version": 2,
@@ -1609,7 +1609,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
 		id := artifactTestIdentity("sb-never-attached", 1, 1)
-		source := directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI}
+		source := directvm.ArtifactRef{Ref: testOverlayBDFullRef, Provider: ArtifactProviderOCI}
 		require.NoError(t, store.RecoverBoot(context.Background(), testVMRef(id), source, nil))
 	})
 
@@ -1629,12 +1629,12 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 				h := newArtifactStoreTestHarness(t)
 				store := h.newStore()
 				id := artifactTestIdentity("sb-corrupt", 1, 1)
-				home := filepath.Join(h.ociRoot, "sandboxes", id.SandboxUID)
+				home := filepath.Join(h.overlaybdRoot, "sandboxes", id.SandboxUID)
 				require.NoError(t, os.MkdirAll(home, 0o750))
 				if !tc.omitState {
 					require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), []byte(tc.stateBody), 0o600))
 				}
-				source := directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI}
+				source := directvm.ArtifactRef{Ref: testOverlayBDFullRef, Provider: ArtifactProviderOCI}
 				err := store.RecoverBoot(context.Background(), testVMRef(id), source, nil)
 				require.Error(t, err, "corrupt durable fsb-vm state must fail closed")
 			})
@@ -1645,8 +1645,8 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
 		id := artifactTestIdentity("sb-verify-prep", 1, 1)
-		source := directvm.ArtifactRef{Ref: testOCIFullRef, Provider: ArtifactProviderOCI}
-		seedOCISandboxHome(t, h.ociRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb55", testBootManifestDoc(t, false, nil), false, nil)
+		source := directvm.ArtifactRef{Ref: testOverlayBDFullRef, Provider: ArtifactProviderOCI}
+		seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb55", testBootManifestDoc(t, false, nil), false, nil)
 
 		validPrep := &directvm.PreparedBoot{
 			Source:           source,
@@ -1676,7 +1676,7 @@ func TestArtifactStoreRecoverBootNilPreparedAndFailClosed(t *testing.T) {
 // ---------------------------------------------------------------------------
 // 4. End-to-end with real directvm.Coordinator:
 //    (a) RecoverBoot(nil) teardown of orphaned OverlayBD attachment
-//    (b) OCI Full restore -> same-Pod restart (JSON drops RootfsCutter) ->
+//    (b) OverlayBD Full restore -> same-Pod restart (JSON drops RootfsCutter) ->
 //        RootfsOnly capture via RootfsCutterForBoot + RecordPublishing
 // ---------------------------------------------------------------------------
 
@@ -1701,12 +1701,12 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 		require.NoError(t, err)
 
 		id := artifactTestIdentity("sb-coord-lost", 1, 1)
-		source := directvm.ArtifactRef{Ref: testOCIFullRef, Digest: testOCIDigestHex, Provider: ArtifactProviderOCI}
-		home := seedOCISandboxHome(t, h.ociRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb61", testBootManifestDoc(t, false, nil), false, nil)
+		source := directvm.ArtifactRef{Ref: testOverlayBDFullRef, Digest: testOverlayBDDigestHex, Provider: ArtifactProviderOCI}
+		home := seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, id.SandboxUID, "/dev/ublkb61", testBootManifestDoc(t, false, nil), false, nil)
 
 		require.NoError(t, instStore.Commit(context.Background(), directvm.InstanceRecord{
 			Attempt:   testVMRef(id),
-			Config:    fastletapi.RuntimeSandboxConfig{Identity: id, Desired: fastletapi.SandboxDesiredSpec{Image: testOCIFullRef}},
+			Config:    fastletapi.RuntimeSandboxConfig{Identity: id, Desired: fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef}},
 			Phase:     directvm.InstancePhasePreparing,
 			Source:    source,
 			Prepared:  nil, // Lost before persistence!
@@ -1748,7 +1748,7 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 
 		id := artifactTestIdentity("sb-oci-full", 1, 1)
 		h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
-			seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb88", testBootManifestDoc(t, false, nil), false, nil)
+			seedOverlayBDSandboxHome(t, h.overlaybdRoot, h.vmmDir, sandboxID, "/dev/ublkb88", testBootManifestDoc(t, false, nil), false, nil)
 			return nil, nil
 		}
 
@@ -1756,12 +1756,12 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 		_, err = coord.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
 			Sandbox: fastletapi.RuntimeSandboxConfig{
 				Identity: id,
-				Desired:  fastletapi.SandboxDesiredSpec{Image: testOCIFullRef},
+				Desired:  fastletapi.SandboxDesiredSpec{Image: testOverlayBDFullRef},
 				Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
 			},
 		})
 		require.NoError(t, err)
-		assert.Zero(t, storage.prepareCalls, "OCI joint attachment must not use InstanceStorage.Prepare")
+		assert.Zero(t, storage.prepareCalls, "OverlayBD joint attachment must not use InstanceStorage.Prepare")
 
 		// Confirm JSON persistence cleared non-serializable RootfsCutter fields (simulating same-Pod restart).
 		persisted, err := instStore.Current(ctx, id.SandboxUID)
@@ -1777,15 +1777,15 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, nativeCutter)
 
-		// Capture RootfsOnly from this OCI Full-restored instance; VMMState.Capture invokes spec.CutRootFS.
+		// Capture RootfsOnly from this OverlayBD Full-restored instance; VMMState.Capture invokes spec.CutRootFS.
 		vmm.onCapture = func(capCtx context.Context, spec directvm.CaptureSpec) (directvm.BootArtifact, error) {
 			require.NotNil(t, spec.CutRootFS)
 			cutRef, cutErr := spec.CutRootFS(capCtx, spec.StagingDir)
 			require.NoError(t, cutErr)
 			require.Equal(t, ArtifactProviderOCI, cutRef.Provider)
-			require.FileExists(t, filepath.Join(spec.StagingDir, ocitemplate.RootfsUpperName))
-			require.FileExists(t, filepath.Join(spec.StagingDir, ocitemplate.UpperDataName))
-			require.FileExists(t, filepath.Join(spec.StagingDir, ocitemplate.UpperIndexName))
+			require.FileExists(t, filepath.Join(spec.StagingDir, overlaybdtemplate.RootfsUpperName))
+			require.FileExists(t, filepath.Join(spec.StagingDir, overlaybdtemplate.UpperDataName))
+			require.FileExists(t, filepath.Join(spec.StagingDir, overlaybdtemplate.UpperIndexName))
 
 			doc := testBootManifestDoc(t, true, nil)
 			delete(doc, "files")
@@ -1830,13 +1830,13 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 		res, err := coord.CreateSnapshot(ctx, input)
 		require.NoError(t, err)
 		assert.Equal(t, fastletapi.SnapshotModeRootfsOnly, res.Mode)
-		assert.True(t, strings.HasPrefix(res.ManifestRef, ocitemplate.Prefix))
+		assert.True(t, strings.HasPrefix(res.ManifestRef, overlaybdtemplate.Prefix))
 		assert.NotEmpty(t, res.ArtifactDigest)
 		assert.True(t, onPubSawTaskFile, ".publish-task.json must be durable before OnPublishing fires")
 		assert.True(t, onPubInfo.LocalConsumable)
 		assert.Equal(t, res.ManifestRef, onPubInfo.ManifestRef)
 		assert.Equal(t, res.ArtifactDigest, onPubInfo.ArtifactDigest)
-		assert.Zero(t, storage.cutCalls, "InstanceStorage cutter must not be invoked for OCI joint disk")
+		assert.Zero(t, storage.cutCalls, "InstanceStorage cutter must not be invoked for OverlayBD joint disk")
 		assert.True(t, artStore.HasRetainedPublishingPin(snapID))
 
 		require.NoError(t, coord.DeleteSnapshot(ctx, snapID))
@@ -1852,7 +1852,7 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 	t.Run("oci-checkpoint-record-publishing-retries-and-preserves-owner", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
-		h.ociPub.pushFailTimes = 2
+		h.overlaybdPub.pushFailTimes = 2
 		store := h.newStore()
 
 		snapID := "snap-oci-ckpt"
@@ -1864,7 +1864,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		raw, err := json.Marshal(doc)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+		require.NoError(t, os.WriteFile(filepath.Join(staging, overlaybdtemplate.RootfsUpperName),
 			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
 
 		snapIdentity := &fastletapi.SnapshotIdentity{
@@ -1879,7 +1879,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			Kind:             fastletapi.SnapshotKindCheckpoint,
 			Mode:             fastletapi.SnapshotModeFull,
 			StagingDir:       staging,
-			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOverlayBDFullRef},
 			SizeBytes:        4096,
 		}
 
@@ -1905,7 +1905,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		assert.Equal(t, recorded.ManifestRef, published.Ref)
 		assert.Equal(t, recorded.ArtifactDigest, published.Digest)
 		assert.True(t, published.LocalConsumable)
-		assert.Equal(t, 3, h.ociPub.pushCalls, "transient push errors on locally pinned checkpoint must retry")
+		assert.Equal(t, 3, h.overlaybdPub.pushCalls, "transient push errors on locally pinned checkpoint must retry")
 		assert.True(t, store.HasRetainedPublishingPin(snapID))
 
 		// Verify PublishedRemotely=true persisted in .publish-task.json.
@@ -1930,7 +1930,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		shutStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, shutSnapID)
 		require.NoError(t, os.MkdirAll(shutStaging, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(shutStaging, snapshotManifestName), manifestBytes, 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(shutStaging, ocitemplate.RootfsUpperName),
+		require.NoError(t, os.WriteFile(filepath.Join(shutStaging, overlaybdtemplate.RootfsUpperName),
 			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
 		shutArt := directvm.BootArtifact{
 			SnapshotID:       shutSnapID,
@@ -1938,7 +1938,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			Kind:             fastletapi.SnapshotKindCheckpoint,
 			Mode:             fastletapi.SnapshotModeFull,
 			StagingDir:       shutStaging,
-			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOverlayBDFullRef},
 			SizeBytes:        4096,
 		}
 		shutRecorded, err := store.RecordPublishing(context.Background(), shutArt)
@@ -2052,7 +2052,7 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 
 	tests := []struct {
 		name             string
-		ociEnabled       string
+		overlaybdEnabled       string
 		standardTopology bool
 		vmmDir           string
 		provider         string
@@ -2064,10 +2064,10 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 	}{
 		{
 			name:       "oci-full-template-no-template-name-passes",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			vmmDir:     firecrackervmm.DefaultDir,
 			provider:   ArtifactProviderOCI,
-			sourceRef:  testOCIFullRef,
+			sourceRef:  testOverlayBDFullRef,
 			vmmVersion: managedRootfsCaptureVersion,
 			input: &runtimecontract.SnapshotInput{
 				SandboxID: baseID.SandboxUID, Kind: fastletapi.SnapshotKindTemplate, Mode: fastletapi.SnapshotModeFull,
@@ -2075,10 +2075,10 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:       "oci-rootfs-only-qualified-vmm-passes",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			vmmDir:     firecrackervmm.DefaultDir,
 			provider:   ArtifactProviderOCI,
-			sourceRef:  testOCIFullRef,
+			sourceRef:  testOverlayBDFullRef,
 			vmmVersion: managedRootfsCaptureVersion,
 			input: &runtimecontract.SnapshotInput{
 				SandboxID: baseID.SandboxUID, Kind: fastletapi.SnapshotKindTemplate, Mode: fastletapi.SnapshotModeRootfsOnly,
@@ -2086,10 +2086,10 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:       "oci-rootfs-only-wrong-vmm-version-rejected",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			vmmDir:     firecrackervmm.DefaultDir,
 			provider:   ArtifactProviderOCI,
-			sourceRef:  testOCIFullRef,
+			sourceRef:  testOverlayBDFullRef,
 			vmmVersion: "1.16.1",
 			input: &runtimecontract.SnapshotInput{
 				SandboxID: baseID.SandboxUID, Kind: fastletapi.SnapshotKindTemplate, Mode: fastletapi.SnapshotModeRootfsOnly,
@@ -2099,20 +2099,20 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:       "oci-disabled-rejected",
-			ociEnabled: "false",
+			overlaybdEnabled: "false",
 			vmmDir:     firecrackervmm.DefaultDir,
 			provider:   ArtifactProviderOCI,
-			sourceRef:  testOCIFullRef,
+			sourceRef:  testOverlayBDFullRef,
 			vmmVersion: managedRootfsCaptureVersion,
 			input: &runtimecontract.SnapshotInput{
 				SandboxID: baseID.SandboxUID, Kind: fastletapi.SnapshotKindTemplate, Mode: fastletapi.SnapshotModeFull,
 			},
 			wantErr:       ErrInvalidConfig,
-			wantErrSubstr: "FAST_SANDBOX_OCI_ENABLED=true",
+			wantErrSubstr: "FAST_SANDBOX_OVERLAYBD_ENABLED=true",
 		},
 		{
 			name:       "native-full-missing-template-name-rejected",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			vmmDir:     firecrackervmm.DefaultDir,
 			provider:   ArtifactProviderNative,
 			sourceRef:  testNativeImageRef,
@@ -2125,7 +2125,7 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:             "native-rootfs-only-qualified-topology-passes",
-			ociEnabled:       "true",
+			overlaybdEnabled:       "true",
 			standardTopology: true,
 			vmmDir:           firecrackervmm.DefaultDir,
 			provider:         ArtifactProviderNative,
@@ -2137,7 +2137,7 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:             "native-rootfs-only-unqualified-node-rejected",
-			ociEnabled:       "true",
+			overlaybdEnabled:       "true",
 			standardTopology: false,
 			vmmDir:           firecrackervmm.DefaultDir,
 			provider:         ArtifactProviderNative,
@@ -2151,7 +2151,7 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:             "native-rootfs-only-unmanaged-vmm-rejected",
-			ociEnabled:       "true",
+			overlaybdEnabled:       "true",
 			standardTopology: true,
 			vmmDir:           firecrackervmm.DefaultDir,
 			provider:         ArtifactProviderNative,
@@ -2165,7 +2165,7 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:       "checkpoint-native-passes-without-template-name",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			provider:   ArtifactProviderNative,
 			sourceRef:  testNativeImageRef,
 			input: &runtimecontract.SnapshotInput{
@@ -2174,7 +2174,7 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:       "checkpoint-rejects-rootfs-only",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			provider:   ArtifactProviderNative,
 			sourceRef:  testNativeImageRef,
 			input: &runtimecontract.SnapshotInput{
@@ -2185,7 +2185,7 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 		},
 		{
 			name:       "checkpoint-rejects-template-name",
-			ociEnabled: "true",
+			overlaybdEnabled: "true",
 			provider:   ArtifactProviderNative,
 			sourceRef:  testNativeImageRef,
 			input: &runtimecontract.SnapshotInput{
@@ -2198,8 +2198,8 @@ func TestArtifactStoreCheckSnapshot(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("FAST_SANDBOX_OCI_ENABLED", tc.ociEnabled)
-			t.Setenv(ociSnapshotRepositoryEnv, "")
+			t.Setenv("FAST_SANDBOX_OVERLAYBD_ENABLED", tc.overlaybdEnabled)
+			t.Setenv(overlaybdSnapshotRepositoryEnv, "")
 
 			stateRoot := t.TempDir()
 			if tc.standardTopology {

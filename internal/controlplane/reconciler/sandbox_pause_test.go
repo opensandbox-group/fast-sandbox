@@ -25,7 +25,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/controlplane/placement"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 )
@@ -790,7 +790,7 @@ func TestLifecycleTerminationCancelsPublishingCheckpointUpload(t *testing.T) {
 	})
 }
 
-func TestPublishingCheckpointRemoteOCIProbePromotesBeforeDeclaringLost(t *testing.T) {
+func TestPublishingCheckpointRemoteOverlayBDProbePromotesBeforeDeclaringLost(t *testing.T) {
 	seedPublishing := func(t *testing.T, state apiv1alpha2.SandboxState, runtimeState apiv1alpha2.RuntimeState) (*SandboxReconciler, *controllerRegistry, *controllerFastlet, *apiv1alpha2.Sandbox) {
 		t.Helper()
 		reconciler, registry, fastlet, sandbox := newControllerHarness(t)
@@ -936,7 +936,7 @@ func TestDrainResponseEmptyAndPublishingCheckpointsByPod(t *testing.T) {
 	require.Zero(t, counts["fastlet-b/pod-b"])
 }
 
-func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
+func TestProbeRemoteOverlayBDCheckpointRealRegistry(t *testing.T) {
 	vmManifest := []byte(`{
 		"schemaVersion":1,"runtime":"firecracker",
 		"machine":{"vcpuCount":1,"memoryMiB":256,"rootfsSizeMiB":1024,"rootfsDrivePath":"rootfs.img"},
@@ -944,7 +944,7 @@ func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
 		"compatibility":{"cpuArch":"x86_64","firecrackerVersion":"1.17.0"},
 		"platform":{"snapshotMode":"rootfsOnly"}
 	}`)
-	configBytes, err := ocitemplate.EncodeRootfsConfig([]byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`), vmManifest, nil)
+	configBytes, err := overlaybdtemplate.EncodeRootfsConfig([]byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}`), vmManifest, nil)
 	require.NoError(t, err)
 	configDigest := digest.FromBytes(configBytes)
 	layerDigest := digest.FromBytes([]byte("layer"))
@@ -961,7 +961,7 @@ func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
 			Size:      5,
 		}},
 		Annotations: map[string]string{
-			ocitemplate.AnnotationRootfsMetadata: ocitemplate.RootfsMetadataVersion,
+			overlaybdtemplate.AnnotationRootfsMetadata: overlaybdtemplate.RootfsMetadataVersion,
 		},
 	})
 	require.NoError(t, err)
@@ -1008,7 +1008,7 @@ func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
 	parsedURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
 	host := parsedURL.Host
-	manifestRef := ocitemplate.Prefix + host + "/checkpoints/sbx@" + manifestDigest.String()
+	manifestRef := overlaybdtemplate.Prefix + host + "/checkpoints/sbx@" + manifestDigest.String()
 
 	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{Host: host, PlainHTTP: true}})
 	require.NoError(t, err)
@@ -1083,7 +1083,7 @@ func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			statusCode = tc.code
 			reconciler, sandbox := seed(t, tc.withSecret)
-			published, probeErr := reconciler.probeRemoteOCICheckpoint(context.Background(), sandbox, sandbox.Status.Runtime.Checkpoint)
+			published, probeErr := reconciler.probeRemoteOverlayBDCheckpoint(context.Background(), sandbox, sandbox.Status.Runtime.Checkpoint)
 			require.False(t, published)
 			require.Error(t, probeErr)
 			redacted := redactRemoteProbeError(probeErr)
@@ -1121,7 +1121,7 @@ func TestCheckPublishingAffinityPodLossOnEnsureRejection(t *testing.T) {
 				State: apiv1alpha2.RuntimeResuming,
 				Checkpoint: &apiv1alpha2.CheckpointStatus{
 					CheckpointID:   "ckpt-ensure-loss",
-					ManifestRef:    ocitemplate.Prefix + "r.example/ns/ckpt@sha256:" + strings.Repeat("d", 64),
+					ManifestRef:    overlaybdtemplate.Prefix + "r.example/ns/ckpt@sha256:" + strings.Repeat("d", 64),
 					ArtifactDigest: strings.Repeat("d", 64),
 					PausedAt:       &now,
 					FastletName:    "fastlet-a",

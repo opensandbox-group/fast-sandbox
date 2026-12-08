@@ -19,7 +19,7 @@ type ResourceBackend string
 const (
 	BackendContainerd   ResourceBackend = "containerd"
 	BackendLinuxNetwork ResourceBackend = "linux-network"
-	BackendOCI          ResourceBackend = "oci"
+	BackendOverlayBD    ResourceBackend = "overlaybd"
 )
 
 // ResourceIdentity is the common fencing identity for every node-local

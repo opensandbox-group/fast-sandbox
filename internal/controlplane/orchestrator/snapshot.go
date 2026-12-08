@@ -14,7 +14,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/controlplane/placement"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -158,7 +158,7 @@ func (o *Orchestrator) CreateSnapshot(ctx context.Context, snapshot *apiv1alpha2
 	}
 	mode := fastletapi.SnapshotMode(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))
 	requiredCapability := fastletapi.CapabilityRootfsOnlySnapshots
-	if !strings.HasPrefix(sandbox.Spec.Image, ocitemplate.Prefix) {
+	if !strings.HasPrefix(sandbox.Spec.Image, overlaybdtemplate.Prefix) {
 		requiredCapability = fastletapi.CapabilityNativeRootfsOnlySnapshots
 	}
 	if mode == fastletapi.SnapshotModeRootfsOnly && !fastlet.SupportsCapability(requiredCapability) {

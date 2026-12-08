@@ -29,7 +29,7 @@ Fast Sandbox documentation is organized by reader intent:
 - [OpenSandbox integration](guides/opensandbox-integration.md)
 - [OpenSandbox Execd](guides/opensandbox-execd.md)
 - [SandboxTemplate builder](guides/sandboxtemplate-builder.md)
-- [OverlayBD OCI quick start](guides/overlaybd-oci-sandboxes.md)
+- [OverlayBD quick start](guides/overlaybd-sandboxes.md)
 - [Sandbox Snapshots](guides/sandbox-snapshots.md)
 - [Pause, resume, and snapshot integration](guides/pause-resume-snapshot-integration.md)
 - [Artifact manifest reference](guides/artifact-manifest-reference.md)

@@ -14,7 +14,7 @@ import (
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/registry"
 
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 // errLocalArtifactUnavailable signals that a manifest or metadata blob required
@@ -55,7 +55,7 @@ func (cache manifestCachePolicy) resolveTemplateWithOptions(ctx context.Context,
 		}
 		reference = template.Template.Repo + ":" + template.Template.TemplateID
 	}
-	ref, err := parseRegistryReference(strings.TrimPrefix(reference, ocitemplate.Prefix))
+	ref, err := parseRegistryReference(strings.TrimPrefix(reference, overlaybdtemplate.Prefix))
 	if err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func (cache manifestCachePolicy) resolveTemplateWithOptions(ctx context.Context,
 	}
 	payload, pair := cache.readCachedTemplatePair(cachePath, ref)
 	if pair == nil && localOnly && namespace != "" {
-		if pinnedPayload, ok := readPinnedPublication(namespace, ref, ".template", "", ocitemplate.MaxMetadataBytes); ok {
+		if pinnedPayload, ok := readPinnedPublication(namespace, ref, ".template", "", overlaybdtemplate.MaxMetadataBytes); ok {
 			if pinnedPair, pairErr := templatePair(pinnedPayload, ref); pairErr == nil && pinnedPair.Metadata == nil {
 				payload, pair = pinnedPayload, pinnedPair
 			}
@@ -86,11 +86,11 @@ func (cache manifestCachePolicy) resolveTemplateWithOptions(ctx context.Context,
 	return nil
 }
 
-func (cache manifestCachePolicy) readCachedTemplatePair(cachePath string, ref registry.Reference) ([]byte, *ocitemplate.Pair) {
+func (cache manifestCachePolicy) readCachedTemplatePair(cachePath string, ref registry.Reference) ([]byte, *overlaybdtemplate.Pair) {
 	if cachePath == "" {
 		return nil, nil
 	}
-	cachedPayload, ok := cache.read(cachePath+".template", "", ocitemplate.MaxMetadataBytes)
+	cachedPayload, ok := cache.read(cachePath+".template", "", overlaybdtemplate.MaxMetadataBytes)
 	if !ok {
 		return nil, nil
 	}
@@ -102,8 +102,8 @@ func (cache manifestCachePolicy) readCachedTemplatePair(cachePath string, ref re
 	return cachedPayload, cachedPair
 }
 
-func (cache manifestCachePolicy) resolveTemplateFromRepository(ctx context.Context, ref registry.Reference, cachePath string, config dockerConfig, named, localOnly bool, namespace string) ([]byte, *ocitemplate.Pair, error) {
-	var upstream ocitemplate.MetadataRepository
+func (cache manifestCachePolicy) resolveTemplateFromRepository(ctx context.Context, ref registry.Reference, cachePath string, config dockerConfig, named, localOnly bool, namespace string) ([]byte, *overlaybdtemplate.Pair, error) {
+	var upstream overlaybdtemplate.MetadataRepository
 	if localOnly {
 		upstream = localOnlyMetadataRepository{}
 	} else {
@@ -114,16 +114,16 @@ func (cache manifestCachePolicy) resolveTemplateFromRepository(ctx context.Conte
 		upstream = repository
 	}
 	cached := &templateRepository{MetadataRepository: upstream, ref: ref, config: config, cache: cache, localOnly: localOnly, namespace: namespace}
-	resolve := ocitemplate.ResolveFrom
+	resolve := overlaybdtemplate.ResolveFrom
 	if named {
-		resolve = ocitemplate.ResolveNamed
+		resolve = overlaybdtemplate.ResolveNamed
 	}
 	payload, err := resolve(ctx, ref, cached)
 	if err != nil {
 		if errors.Is(err, errLocalArtifactUnavailable) {
 			return nil, nil, err
 		}
-		return nil, nil, fmt.Errorf("resolve OCI template: %w", err)
+		return nil, nil, fmt.Errorf("resolve OverlayBD template: %w", err)
 	}
 	pair, err := templatePair(payload, ref)
 	if err != nil {
@@ -156,7 +156,7 @@ func (cache manifestCachePolicy) storeTemplatePair(path, snapfiles string, paylo
 	var expected string
 	if cache != nil {
 		expected = digest.FromBytes(payload).String()
-		if raw, ok := cache.read(path, expected, ocitemplate.MaxMetadataBytes); ok {
+		if raw, ok := cache.read(path, expected, overlaybdtemplate.MaxMetadataBytes); ok {
 			cache.record(path, expected, len(raw))
 			return nil
 		}
@@ -165,13 +165,13 @@ func (cache manifestCachePolicy) storeTemplatePair(path, snapfiles string, paylo
 	return nil
 }
 
-func templatePair(payload []byte, ref registry.Reference) (*ocitemplate.Pair, error) {
-	pair, err := ocitemplate.Decode(payload)
+func templatePair(payload []byte, ref registry.Reference) (*overlaybdtemplate.Pair, error) {
+	pair, err := overlaybdtemplate.Decode(payload)
 	if err != nil {
 		return nil, err
 	}
 	if pair == nil {
-		return nil, fmt.Errorf("OCI template has no pair")
+		return nil, fmt.Errorf("OverlayBD template has no pair")
 	}
 	for _, reference := range pair.ImageRefs() {
 		value, err := parseRegistryReference(reference)
@@ -181,12 +181,12 @@ func templatePair(payload []byte, ref registry.Reference) (*ocitemplate.Pair, er
 	}
 	if pair.Metadata != nil && strings.HasPrefix(ref.Reference, "sha256:") &&
 		pair.Rootfs != ref.Registry+"/"+ref.Repository+"@"+ref.Reference {
-		return nil, fmt.Errorf("RootfsOnly OCI metadata references a different rootfs digest")
+		return nil, fmt.Errorf("RootfsOnly OverlayBD metadata references a different rootfs digest")
 	}
 	if pair.Metadata == nil && strings.HasPrefix(ref.Reference, "sha256:") {
 		_, snapDigest, _ := strings.Cut(pair.Snapfiles, "@")
 		if snapDigest != ref.Reference {
-			return nil, fmt.Errorf("OCI template pair references a different snapfiles digest")
+			return nil, fmt.Errorf("OverlayBD template pair references a different snapfiles digest")
 		}
 	}
 	return pair, nil
@@ -195,7 +195,7 @@ func templatePair(payload []byte, ref registry.Reference) (*ocitemplate.Pair, er
 // templateRepository shares the existing digest-verified raw-manifest cache with
 // resolveImage. Cold envelope reads therefore also warm the snapfiles manifest.
 type templateRepository struct {
-	ocitemplate.MetadataRepository
+	overlaybdtemplate.MetadataRepository
 	ref       registry.Reference
 	config    dockerConfig
 	cache     manifestCachePolicy
@@ -218,7 +218,7 @@ func (r *templateRepository) cached(reference string, maxBytes int64) ([]byte, s
 }
 
 func (r *templateRepository) Resolve(ctx context.Context, reference string) (oci.Descriptor, error) {
-	raw, _, err := r.cached(reference, ocitemplate.MaxMetadataBytes)
+	raw, _, err := r.cached(reference, overlaybdtemplate.MaxMetadataBytes)
 	if err != nil {
 		return oci.Descriptor{}, err
 	}
@@ -232,15 +232,15 @@ func (r *templateRepository) Resolve(ctx context.Context, reference string) (oci
 	}
 	desc, err := r.MetadataRepository.Resolve(ctx, reference)
 	if err == nil && r.cache != nil {
-		err = validateManifestSize(desc.Size, ocitemplate.MaxMetadataBytes)
+		err = validateManifestSize(desc.Size, overlaybdtemplate.MaxMetadataBytes)
 	}
 	return desc, err
 }
 
 func (r *templateRepository) Fetch(ctx context.Context, desc oci.Descriptor) (io.ReadCloser, error) {
-	limit := int64(ocitemplate.MaxMetadataBytes)
+	limit := int64(overlaybdtemplate.MaxMetadataBytes)
 	if desc.MediaType == oci.MediaTypeImageConfig {
-		limit = ocitemplate.MaxRootfsConfigBytes
+		limit = overlaybdtemplate.MaxRootfsConfigBytes
 	}
 	if desc.Size < 0 || desc.Size > limit {
 		return nil, fmt.Errorf("template metadata exceeds %d bytes", limit)

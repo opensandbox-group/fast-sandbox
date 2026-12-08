@@ -25,7 +25,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 COPY --from=fastlet-build /out/fastlet /workspace/fastlet
 COPY --from=fastlet-build /out/sandbox-init /opt/fast-sandbox/bin/sandbox-init
-ENV PATH=/opt/fast-sandbox/oci/current/bin:${PATH}
+ENV PATH=/opt/fast-sandbox/overlaybd/current/bin:${PATH}
 ENV FASTLET_CONTROL_PORT=":5758"
 ENV FAST_SANDBOX_RUNTIME="container"
 ENV RUNTIME_SOCKET="/run/containerd/containerd.sock"

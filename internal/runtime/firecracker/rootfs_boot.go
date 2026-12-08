@@ -14,7 +14,7 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/firecrackerconfig"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 var errIncompleteRootfsStart = errors.New("cannot adopt interrupted rootfs boot")
@@ -46,8 +46,8 @@ func (d *Driver) finishVerifiedRootfsAdoption(ctx context.Context, directory str
 	}
 	spec, id := state.Config.Desired, state.Config.Identity
 	bundle := filepath.Dir(cachedManifestPath(d.config.StateRoot, spec.Image))
-	if strings.HasPrefix(spec.Image, ocitemplate.Prefix) {
-		bundle = filepath.Join(d.ociRoot(), "sandboxes", id.SandboxUID, "mnt")
+	if strings.HasPrefix(spec.Image, overlaybdtemplate.Prefix) {
+		bundle = filepath.Join(d.overlaybdRoot(), "sandboxes", id.SandboxUID, "mnt")
 	}
 	d.importTemplateCarry(ctx, spec, spec.Image, bundle, id.SandboxUID)
 	state.Phase = PhaseRunning
@@ -162,7 +162,7 @@ func (d *Driver) prepareRootfsBootInstance(id, directory, rootfs, kernel, driveN
 			// relative drive name that native Full snapshots restore later.
 			return rootfs, "", filepath.Join(directory, "api.sock"), nil
 		}
-		return d.prepareOCIInstance(id, directory, rootfs, "", "")
+		return d.prepareOverlayBDInstance(id, directory, rootfs, "", "")
 	}
 	root := jailerRoot(filepath.Join(d.config.StateRoot, jailerChrootBaseDir), filepath.Base(d.config.BinaryPath), truncatedSandboxID(id))
 	if err := os.MkdirAll(root, 0750); err != nil {

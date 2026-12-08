@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"fast-sandbox/internal/artifacts"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 )
 
 func TestPatchSnapfilesMemfilePreservesParentHolesAndAppliesZeroDirtyPages(t *testing.T) {
@@ -269,8 +269,8 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, diffSnap.Close())
 
-			rootfsBase := oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
-			upper := ocitemplate.RootfsUpper{
+			rootfsBase := oci.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("rootfs-base"), Size: 512}
+			upper := overlaybdtemplate.RootfsUpper{
 				Repository:       "r.example/templates/rootfs",
 				VirtualSizeBytes: 1 << 20,
 				BaseLayers:       1,
@@ -278,13 +278,13 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 			}
 			rawUpper, err := json.Marshal(upper)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), rawUpper, 0o600))
-			for _, f := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
+			require.NoError(t, os.WriteFile(filepath.Join(bundle, overlaybdtemplate.RootfsUpperName), rawUpper, 0o600))
+			for _, f := range []string{overlaybdtemplate.UpperDataName, overlaybdtemplate.UpperIndexName} {
 				require.NoError(t, os.WriteFile(filepath.Join(bundle, f), []byte("rootfs-upper"), 0o600))
 			}
 
-			snapBase := oci.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snapfiles-base"), Size: 1024}
-			snapParent := ocitemplate.SnapfilesParent{
+			snapBase := oci.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snapfiles-base"), Size: 1024}
+			snapParent := overlaybdtemplate.SnapfilesParent{
 				Repository:       "r.example/templates/snapfiles",
 				VirtualSizeBytes: 2 << 30,
 				BaseLayers:       1,
@@ -292,7 +292,7 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 			}
 			rawSnapParent, err := json.Marshal(snapParent)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.SnapfilesParentName), rawSnapParent, 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(bundle, overlaybdtemplate.SnapfilesParentName), rawSnapParent, 0o600))
 
 			require.NoError(t, packCapturedBundle(context.Background(), bundle, "inc:out", defaultMaxRootfsLayers, defaultSquashLayers, false))
 			require.Empty(t, activeDevices, "ublkd snapfiles device must be detached")
@@ -329,9 +329,9 @@ func TestPackCapturedBundleIncrementalSnapfilesEndToEnd(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rawSnapManifest, &snapManifest))
 			require.Len(t, snapManifest.Layers, 2)
 			require.Equal(t, snapBase, snapManifest.Layers[0])
-			require.Equal(t, "1", snapManifest.Annotations[ocitemplate.AnnotationSnapfilesBaseLayers])
+			require.Equal(t, "1", snapManifest.Annotations[overlaybdtemplate.AnnotationSnapfilesBaseLayers])
 
-			rawSources, err := os.ReadFile(filepath.Join(published, ocitemplate.RemoteSourcesName))
+			rawSources, err := os.ReadFile(filepath.Join(published, overlaybdtemplate.RemoteSourcesName))
 			require.NoError(t, err)
 			var sources map[string]string
 			require.NoError(t, json.Unmarshal(rawSources, &sources))
@@ -351,10 +351,10 @@ func TestSquashSnapfilesTailPreservesBaseLayers(t *testing.T) {
 	global.overlaybdMerge = filepath.Join(dir, "overlaybd-merge")
 	global.overlaybdServiceConfig = filepath.Join(t.TempDir(), "overlaybd.json")
 
-	base := ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-base"), Size: 4}
-	d1 := ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-d1"), Size: 4}
-	d2 := ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-d2"), Size: 4}
-	d3 := ocispec.Descriptor{MediaType: ocitemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-d3"), Size: 4}
+	base := ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-base"), Size: 4}
+	d1 := ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-d1"), Size: 4}
+	d2 := ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-d2"), Size: 4}
+	d3 := ocispec.Descriptor{MediaType: overlaybdtemplate.OverlayBDLayerMediaType, Digest: digest.FromString("snap-d3"), Size: 4}
 	layers := []ocispec.Descriptor{base, d1, d2, d3}
 
 	layout, _, err := createStagedArtifactLayout(t.TempDir(), "snap-squash")
@@ -363,7 +363,7 @@ func TestSquashSnapfilesTailPreservesBaseLayers(t *testing.T) {
 	for _, l := range layers {
 		require.NoError(t, os.WriteFile(layout.blobPath(l.Digest), []byte("data"), 0o600))
 	}
-	parent := &ocitemplate.SnapfilesParent{
+	parent := &overlaybdtemplate.SnapfilesParent{
 		Repository:       "127.0.0.1:1/snapfiles",
 		VirtualSizeBytes: 2 << 30,
 		Lowers:           []ocispec.Descriptor{base, d1, d2},

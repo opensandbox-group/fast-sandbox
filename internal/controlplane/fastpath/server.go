@@ -33,7 +33,7 @@ import (
 	routeauth "fast-sandbox/internal/dataplane/auth"
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/pkg/util/idgen"
 )
@@ -405,8 +405,8 @@ func (s *Server) lookupRecentPublishingSnapshot(namespace, manifestRef string, s
 	}, entry.snapshotName, true
 }
 
-func isDigestOCITemplate(image string) bool {
-	return strings.HasPrefix(image, ocitemplate.Prefix) && strings.Contains(image, "@sha256:")
+func isDigestOverlayBDTemplate(image string) bool {
+	return strings.HasPrefix(image, overlaybdtemplate.Prefix) && strings.Contains(image, "@sha256:")
 }
 
 func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest string, affinity placement.FastletAffinity, sourceSnapshotName string) (placement.FastletAffinity, string) {
@@ -417,7 +417,7 @@ func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.
 }
 
 func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespace, image string) (placement.FastletAffinity, string) {
-	if !isDigestOCITemplate(image) {
+	if !isDigestOverlayBDTemplate(image) {
 		return placement.FastletAffinity{}, ""
 	}
 	var staleNames map[string]struct{}
@@ -741,7 +741,7 @@ func hasRequiredAffinity(accepted *acceptedCreate) bool {
 func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alreadyTried bool) bool {
 	return !alreadyTried &&
 		accepted.affinity.Mode == placement.AffinityNone &&
-		isDigestOCITemplate(accepted.sandbox.Spec.Image) &&
+		isDigestOverlayBDTemplate(accepted.sandbox.Spec.Image) &&
 		fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects &&
 		isRegistryManifestNotFoundError(callErr)
 }
@@ -819,7 +819,7 @@ func isRegistryManifestNotFoundError(err error) bool {
 }
 
 func (s *Server) findPublishingSnapshotFromAPIServer(ctx context.Context, namespace, image string) (*apiv1alpha2.SandboxSnapshot, placement.FastletAffinity, bool) {
-	if s.K8sClient == nil || !isDigestOCITemplate(image) {
+	if s.K8sClient == nil || !isDigestOverlayBDTemplate(image) {
 		return nil, placement.FastletAffinity{}, false
 	}
 	var list apiv1alpha2.SandboxSnapshotList

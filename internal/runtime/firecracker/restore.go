@@ -26,7 +26,7 @@ import (
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdtemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -48,8 +48,8 @@ func restoreReference(spec fastletapi.SandboxDesiredSpec) (string, error) {
 	if spec.Restore.ManifestRef == "" || spec.Restore.ArtifactDigest == "" {
 		return "", fmt.Errorf("%w: restore requires manifestRef and artifactDigest", ErrInvalidConfig)
 	}
-	if strings.HasPrefix(spec.Restore.ManifestRef, ocitemplate.Prefix) {
-		if err := ocitemplate.ValidateDigestReference(spec.Restore.ManifestRef, spec.Restore.ArtifactDigest); err != nil {
+	if strings.HasPrefix(spec.Restore.ManifestRef, overlaybdtemplate.Prefix) {
+		if err := overlaybdtemplate.ValidateDigestReference(spec.Restore.ManifestRef, spec.Restore.ArtifactDigest); err != nil {
 			return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
 		return spec.Restore.ManifestRef, nil

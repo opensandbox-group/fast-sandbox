@@ -62,17 +62,17 @@ func (d *Driver) preparedVMM(ctx context.Context, id string, manifest artifacts.
 	if err != nil || selected == nil {
 		return selected, err
 	}
-	if err := verifyPreparedOCIVMM(d.ociRoot(), id, selected); err != nil {
+	if err := verifyPreparedOverlayBDVMM(d.overlaybdRoot(), id, selected); err != nil {
 		return nil, err
 	}
 	return selected, nil
 }
 
-func verifyPreparedOCIVMM(ociRoot, id string, selected *firecrackervmm.Selection) error {
+func verifyPreparedOverlayBDVMM(overlaybdRoot, id string, selected *firecrackervmm.Selection) error {
 	if selected == nil {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(ociRoot, "sandboxes", id, "state.json"))
+	raw, err := os.ReadFile(filepath.Join(overlaybdRoot, "sandboxes", id, "state.json"))
 	if err != nil {
 		return err
 	}
@@ -83,7 +83,7 @@ func verifyPreparedOCIVMM(ociRoot, id string, selected *firecrackervmm.Selection
 		return err
 	}
 	if state.VMM == nil || state.VMM.BinaryPath != selected.BinaryPath || state.VMM.Version != selected.Version {
-		return fmt.Errorf("prepared OCI VMM selection disagrees with manifest")
+		return fmt.Errorf("prepared OverlayBD VMM selection disagrees with manifest")
 	}
 	return nil
 }

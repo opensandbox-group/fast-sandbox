@@ -115,7 +115,7 @@ func TestFirecrackerVersionField(t *testing.T) {
 	}
 }
 
-// Exercise real VMM socket binding and Full restore without the OCI publisher.
+// Exercise real VMM socket binding and Full restore without the OverlayBD publisher.
 func TestRootfsSocketFullRestoreIntegration(t *testing.T) {
 	if os.Getenv("FSB_TEST_SOCKET_RESTORE") != "1" {
 		t.Skip("requires Linux KVM and FC_BINARY/FC_KERNEL")

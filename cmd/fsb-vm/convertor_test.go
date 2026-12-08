@@ -30,7 +30,7 @@ func (r *recordingConvertorRunner) Run(_ context.Context, binary string, args []
 	return r.output, r.err
 }
 
-func testResolvedOCISource() resolvedBuildSource {
+func testResolvedOverlayBDSource() resolvedBuildSource {
 	layer := testLayer(ocispec.MediaTypeImageLayerGzip, nil)
 	return resolvedBuildSource{
 		Ref: registry.Reference{
@@ -48,7 +48,7 @@ func testResolvedOCISource() resolvedBuildSource {
 }
 
 func TestBuildConvertorArgs(t *testing.T) {
-	source := testResolvedOCISource()
+	source := testResolvedOverlayBDSource()
 	got := buildConvertorArgs(source, "/work/converted", 30, "alice:secret:part", true)
 	want := []string{
 		"--repository", "registry.example.com/team/app",
@@ -74,7 +74,7 @@ func TestBuildConvertorArgs(t *testing.T) {
 }
 
 func TestConvertorCredential(t *testing.T) {
-	source := testResolvedOCISource()
+	source := testResolvedOverlayBDSource()
 	config := dockerConfig{Auths: map[string]authEntry{
 		"registry.example.com":      {Username: "registry", Password: "fallback"},
 		"registry.example.com/team": {Username: "alice", Password: "secret:part"},
@@ -89,7 +89,7 @@ func TestConvertorCredential(t *testing.T) {
 	}
 }
 
-func TestRunOCIConvertorRedactsCredential(t *testing.T) {
+func TestRunOverlayBDConvertorRedactsCredential(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "convertor")
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -103,7 +103,7 @@ func TestRunOCIConvertorRedactsCredential(t *testing.T) {
 		output: []byte("authentication failed for alice:secret and secret"),
 		err:    errors.New("exit status 1"),
 	}
-	err := runOCIConvertor(context.Background(), testResolvedOCISource(), dir, 20, "alice:secret", false, runner)
+	err := runOverlayBDConvertor(context.Background(), testResolvedOverlayBDSource(), dir, 20, "alice:secret", false, runner)
 	if err == nil {
 		t.Fatal("converter failure must propagate")
 	}
@@ -191,7 +191,7 @@ func rewriteConvertedConfig(t *testing.T, root string, payload []byte) {
 }
 
 func TestImportConvertedImage(t *testing.T) {
-	source := testResolvedOCISource()
+	source := testResolvedOverlayBDSource()
 	convertorRoot := t.TempDir()
 	layerPayload := []byte("native overlaybd layer")
 	manifest := writeConvertedFixture(t, convertorRoot, source, layerPayload)
@@ -257,8 +257,8 @@ func TestPrepareBuildSourceBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("OCI imports converted layers", func(t *testing.T) {
-		source := testResolvedOCISource()
+	t.Run("OverlayBD imports converted layers", func(t *testing.T) {
+		source := testResolvedOverlayBDSource()
 		workDir := t.TempDir()
 		convertorRoot := filepath.Join(workDir, convertedSourceDirName)
 		converted := writeConvertedFixture(t, convertorRoot, source, []byte("converted native layer"))
@@ -288,7 +288,7 @@ func TestPrepareBuildSourceBranches(t *testing.T) {
 	})
 
 	t.Run("convertor failure stops preparation", func(t *testing.T) {
-		source := testResolvedOCISource()
+		source := testResolvedOverlayBDSource()
 		binary := filepath.Join(t.TempDir(), "convertor")
 		if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 			t.Fatal(err)
@@ -308,7 +308,7 @@ func TestPrepareBuildSourceBranches(t *testing.T) {
 }
 
 func TestImportConvertedImageRejectsInvalidOutput(t *testing.T) {
-	source := testResolvedOCISource()
+	source := testResolvedOverlayBDSource()
 
 	t.Run("multiple manifests", func(t *testing.T) {
 		root := t.TempDir()

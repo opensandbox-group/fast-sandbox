@@ -29,7 +29,8 @@ import (
 	infracontract "fast-sandbox/internal/infra/contract"
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/observability"
-	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/overlaybdenv"
+	"fast-sandbox/internal/overlaybdtemplate"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -159,12 +160,12 @@ type Driver struct {
 	postPublishPinTTL         time.Duration
 	protectedStaging          map[string]struct{}
 	deferStagingOrphanCleanup bool
-	recoveredPublishes        map[string]*recoveredOCIPublish
-	// ociPushRetryInitial, ociPushRetryMax, and ociPublishMaxDuration tune
+	recoveredPublishes        map[string]*recoveredOverlayBDPublish
+	// overlaybdPushRetryInitial, overlaybdPushRetryMax, and overlaybdPublishMaxDuration tune
 	// checkpoint upload retries while locally pinned; zero values select defaults.
-	ociPushRetryInitial   time.Duration
-	ociPushRetryMax       time.Duration
-	ociPublishMaxDuration time.Duration
+	overlaybdPushRetryInitial   time.Duration
+	overlaybdPushRetryMax       time.Duration
+	overlaybdPublishMaxDuration time.Duration
 }
 
 // defaultImageGCInterval bounds the image cache by usage without coupling GC
@@ -205,8 +206,8 @@ func (d *Driver) Initialize(ctx context.Context, _ string) error {
 		d.mu.Unlock()
 		return fmt.Errorf("prepare Firecracker StateRoot: %w", err)
 	}
-	if os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled {
-		klog.Warningf("FAST_SANDBOX_OCI_ENABLED=true: skipping XFS/reflink validation for StateRoot %q; native template rootfs copies may take longer and extend snapshot pause windows", d.config.StateRoot)
+	if overlaybdenv.Get("FAST_SANDBOX_OVERLAYBD_ENABLED", "") == overlaybdEnabled {
+		klog.Warningf("FAST_SANDBOX_OVERLAYBD_ENABLED=true: skipping XFS/reflink validation for StateRoot %q; native template rootfs copies may take longer and extend snapshot pause windows", d.config.StateRoot)
 	} else {
 		checkStorage := d.checkStorage
 		if checkStorage == nil {
@@ -510,12 +511,12 @@ func (d *Driver) ProbeCapabilities(ctx context.Context) CapabilityReport {
 			return report
 		}
 	}
-	if os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled {
+	if overlaybdenv.Get("FAST_SANDBOX_OVERLAYBD_ENABLED", "") == overlaybdEnabled {
 		healthCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		if err := hostready.CheckOCI(healthCtx); err != nil {
+		if err := hostready.CheckOverlayBD(healthCtx); err != nil {
 			report.State = runtimecatalog.CapabilityDegraded
-			report.Reason = "OCIRuntimeUnavailable"
+			report.Reason = "OverlayBDRuntimeUnavailable"
 			report.Message = err.Error()
 			return report
 		}
@@ -567,7 +568,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	if err != nil {
 		return nil, err
 	}
-	if err := validateOCISupport(restoreRef); err != nil {
+	if err := validateOverlayBDSupport(restoreRef); err != nil {
 		return nil, err
 	}
 
@@ -655,35 +656,35 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 
 	createStarted := time.Now()
-	isOCI := strings.HasPrefix(restoreRef, ocitemplate.Prefix)
+	isOverlayBD := strings.HasPrefix(restoreRef, overlaybdtemplate.Prefix)
 	rootfsDriveName := rootfsDeviceName
-	if !isOCI {
+	if !isOverlayBD {
 		rootfsDriveName = rootfsImageName
 	}
-	var ociRootfs, vmstatePath, memoryPath string
-	var restoreMetadata ociRestoreMetadata
+	var overlaybdRootfs, vmstatePath, memoryPath string
+	var restoreMetadata overlaybdRestoreMetadata
 	var selectedVMM *firecrackervmm.Selection
-	var ociPrepareDur time.Duration
+	var overlaybdPrepareDur time.Duration
 	var rootfsKernel, bootKernelSHA256 string
-	ociAttached := false
+	overlaybdAttached := false
 	createdComplete := false
 	defer func() {
-		if ociAttached && !createdComplete {
+		if overlaybdAttached && !createdComplete {
 			d.removeJailRoot(identity.SandboxUID)
-			if releaseErr := d.releaseOCI(context.Background(), identity.SandboxUID); releaseErr != nil {
+			if releaseErr := d.releaseOverlayBD(context.Background(), identity.SandboxUID); releaseErr != nil {
 				resultErr = errors.Join(resultErr, releaseErr)
 			}
 		}
 	}()
-	if isOCI {
+	if isOverlayBD {
 		// Let fsb-vm resolve/cache the OCI envelope before allocating networking.
-		attachment, prepareErr := d.prepareOCIRestore(ctx, directory, restoreRef, config)
-		ociAttached = prepareErr == nil
+		attachment, prepareErr := d.prepareOverlayBDRestore(ctx, directory, restoreRef, config)
+		overlaybdAttached = prepareErr == nil
 		if prepareErr != nil {
 			return nil, prepareErr
 		}
-		ociRootfs, vmstatePath, memoryPath = attachment.rootfs, attachment.vmstate, attachment.memory
-		restoreMetadata, ociPrepareDur = attachment.metadata, attachment.duration
+		overlaybdRootfs, vmstatePath, memoryPath = attachment.rootfs, attachment.vmstate, attachment.memory
+		restoreMetadata, overlaybdPrepareDur = attachment.metadata, attachment.duration
 		selectedVMM = attachment.vmm
 	} else {
 		payload, readErr := os.ReadFile(cachedManifestPath(stateRoot, restoreRef))
@@ -707,8 +708,8 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		if !restoreMetadata.IsRootfsOnly() || config.Desired.Restore != nil {
 			return nil, fmt.Errorf("%w: expected a RootfsOnly template", ErrInvalidConfig)
 		}
-		if isOCI && ocitemplate.ValidateDigestReference(restoreRef, sum) != nil {
-			return nil, fmt.Errorf("%w: OCI rootfs digest mismatch", ErrInvalidConfig)
+		if isOverlayBD && overlaybdtemplate.ValidateDigestReference(restoreRef, sum) != nil {
+			return nil, fmt.Errorf("%w: OverlayBD rootfs digest mismatch", ErrInvalidConfig)
 		}
 		machine, e := resolveMachineConfig(config.Limits, d.config)
 		if e != nil {
@@ -716,7 +717,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		}
 		restoreMetadata.Machine.VCPUCount, restoreMetadata.Machine.MemoryMiB = machine.VCPUs, int64(machine.MemSizeMiB)
 	}
-	if !isOCI {
+	if !isOverlayBD {
 		selectedVMM, err = d.selectCachedVMM(ctx, restoreRef)
 		if err != nil {
 			return nil, err
@@ -782,20 +783,20 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 
 	rootfsStarted := time.Now()
-	if !isOCI && !restoreMetadata.IsRootfsOnly() {
+	if !isOverlayBD && !restoreMetadata.IsRootfsOnly() {
 		vmstatePath, memoryPath, err = resolveRestoreSnapshotFiles(stateRoot, restoreRef)
 	}
 	// The machine tuple of the golden snapshot is baked in the vmstate
 	// (v1.16 restores it from the snapshot); the manifest values are only
 	// validated here, not applied via the API (any machine-config call
 	// before snapshot/load is rejected).
-	if err == nil && !isOCI && config.Desired.RootfsBootDigest == "" {
+	if err == nil && !isOverlayBD && config.Desired.RootfsBootDigest == "" {
 		err = validateRestoreMachineConfig(config.Limits, d.config, stateRoot, restoreRef)
 	}
 	// Compatibility admission before any staging: a snapshot whose CPU
 	// provenance or Firecracker version mismatches this node must fail with
 	// a structured error, not at snapshot/load with an MSR/XSTATE fault.
-	if err == nil && !isOCI {
+	if err == nil && !isOverlayBD {
 		err = d.validateRestoreCompatibility(stateRoot, restoreRef)
 	}
 	var instanceRootfs, jailRoot, apiAddress string
@@ -809,20 +810,20 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 				defer os.Remove(pinned)
 			}
 		}
-		if err == nil && restoreMetadata.IsRootfsOnly() && !isOCI {
+		if err == nil && restoreMetadata.IsRootfsOnly() && !isOverlayBD {
 			var source string
 			source, err = resolveRootfsImage(stateRoot, restoreRef)
 			if err == nil {
-				ociRootfs, err = d.storage().Prepare(prepCtx, filepath.Join(directory, instanceRootfsName), source)
+				overlaybdRootfs, err = d.storage().Prepare(prepCtx, filepath.Join(directory, instanceRootfsName), source)
 			}
 		}
 		if err == nil {
 			prepareInstance := func() (string, string, string, error) {
 				switch {
 				case restoreMetadata.IsRootfsOnly():
-					return d.prepareRootfsBootInstance(identity.SandboxUID, directory, ociRootfs, rootfsKernel, rootfsDriveName)
-				case isOCI:
-					return d.prepareOCIInstance(identity.SandboxUID, directory, ociRootfs, vmstatePath, memoryPath)
+					return d.prepareRootfsBootInstance(identity.SandboxUID, directory, overlaybdRootfs, rootfsKernel, rootfsDriveName)
+				case isOverlayBD:
+					return d.prepareOverlayBDInstance(identity.SandboxUID, directory, overlaybdRootfs, vmstatePath, memoryPath)
 				default:
 					return d.prepareInstance(prepCtx, stateRoot, identity.SandboxUID, restoreRef, directory, vmstatePath, memoryPath)
 				}
@@ -832,7 +833,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	}
 	if err != nil {
 		releaseSlot()
-		if !isOCI && restoreMetadata.IsRootfsOnly() {
+		if !isOverlayBD && restoreMetadata.IsRootfsOnly() {
 			d.removeJailRoot(identity.SandboxUID)
 			_ = removeSandboxDir(directory)
 		}
@@ -854,7 +855,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 			"sandboxID", identity.SandboxUID, "jailRoot", jailRoot)
 	}()
 	d.touchImage(restoreRef)
-	rootfsDur := time.Since(rootfsStarted) + ociPrepareDur
+	rootfsDur := time.Since(rootfsStarted) + overlaybdPrepareDur
 	rootfsMiB := float64(0)
 	if info, statErr := os.Stat(instanceRootfs); statErr == nil {
 		rootfsMiB = float64(info.Size()) / (1024 * 1024)
@@ -869,7 +870,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 		infraStarted := time.Now()
 		instance, prepareErr := d.prepareInfra(prepCtx, config)
 		if prepareErr == nil {
-			prepareErr = d.guestInfraDeliverer().Deliver(prepCtx, instanceRootfs, instance, isOCI)
+			prepareErr = d.guestInfraDeliverer().Deliver(prepCtx, instanceRootfs, instance, isOverlayBD)
 		}
 		infraDur = time.Since(infraStarted)
 		prepSpan.SetAttributes(attribute.Int64("fast_sandbox.infra_prepare_ms", infraDur.Milliseconds()))
@@ -894,7 +895,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	// configuration (the preparation VM's static IP is baked into the guest
 	// state), and the NIC host tap is replaced per instance via the load
 	// request's network_overrides. Nothing else is injected into the rootfs.
-	trackDirtyPages := isOCI && !restoreMetadata.IsRootfsOnly() && diffMemorySnapshotEnabled()
+	trackDirtyPages := isOverlayBD && !restoreMetadata.IsRootfsOnly() && diffMemorySnapshotEnabled()
 	state := &SandboxState{
 		VMM:    selectedVMM,
 		Config: *config,
@@ -1071,7 +1072,7 @@ func (d *Driver) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSand
 	d.importRestoreVault(ctx, spec, restoreRef, vmstatePath, identity.SandboxUID)
 	d.importRestorePolicy(ctx, spec, restoreRef, vmstatePath, identity.SandboxUID)
 	bundleDir := filepath.Dir(vmstatePath)
-	if !isOCI {
+	if !isOverlayBD {
 		bundleDir = filepath.Dir(cachedManifestPath(stateRoot, restoreRef))
 	}
 	d.importTemplateCarry(ctx, spec, restoreRef, bundleDir, identity.SandboxUID)
@@ -1202,7 +1203,7 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 				return ErrSandboxNotFound
 			}
 			d.removeJailRoot(sandboxID)
-			return errors.Join(d.releaseOCI(ctx, sandboxID), removeRuntimeCgroup(runtimeCgroups, sandboxID))
+			return errors.Join(d.releaseOverlayBD(ctx, sandboxID), removeRuntimeCgroup(runtimeCgroups, sandboxID))
 		}
 		return err
 	}
@@ -1261,11 +1262,11 @@ func (d *Driver) deleteSandbox(ctx context.Context, sandboxID string, retainTerm
 	if cgroupErr := removeRuntimeCgroup(runtimeCgroups, sandboxID); cgroupErr != nil {
 		return cgroupErr
 	}
-	ociCtx, finishOCI := startStage(ctx, "delete.oci_release")
-	ociErr := d.releaseOCI(ociCtx, sandboxID)
-	finishOCI(ociErr)
-	if ociErr != nil {
-		return ociErr
+	overlaybdCtx, finishOverlayBD := startStage(ctx, "delete.overlaybd_release")
+	overlaybdErr := d.releaseOverlayBD(overlaybdCtx, sandboxID)
+	finishOverlayBD(overlaybdErr)
+	if overlaybdErr != nil {
+		return overlaybdErr
 	}
 	if retainTerminalRecord {
 		state.PID = 0
@@ -1608,7 +1609,7 @@ func (d *Driver) recoverDeadSandbox(ctx context.Context, state *SandboxState, di
 	}
 	d.killAndForget(sandboxUID, pid)
 	d.removeJailRoot(sandboxUID)
-	if err := d.releaseOCI(ctx, sandboxUID); err != nil {
+	if err := d.releaseOverlayBD(ctx, sandboxUID); err != nil {
 		return err
 	}
 	// Recovery discovers work from these state directories. Keep the record until the leaf is gone.
@@ -1644,7 +1645,7 @@ func (d *Driver) resumePausedVM(ctx context.Context, state *SandboxState) {
 	klog.InfoS("resumed paused microVM after crash recovery", "sandboxID", state.Config.Identity.SandboxUID)
 	// The paused VM froze its clock at the pause instant; the backend-aware
 	// manifest lookup keeps OCI paused instances calibratable too.
-	if manifest, ok, manifestErr := resumeSourceManifest(d.config.StateRoot, d.ociRoot(), state); manifestErr != nil {
+	if manifest, ok, manifestErr := resumeSourceManifest(d.config.StateRoot, d.overlaybdRoot(), state); manifestErr != nil {
 		klog.V(2).InfoS("guest clock sync skipped; source manifest unreadable",
 			"sandboxID", state.Config.Identity.SandboxUID, "err", manifestErr)
 	} else if ok {
@@ -1844,8 +1845,8 @@ func resolveBakedGuestIP(stateRoot, image string, slot *fastletnetwork.Slot) (st
 	return bakedGuestIP(slot, guestNetwork, ok)
 }
 
-func resolveRestoreGuestIP(stateRoot, image string, slot *fastletnetwork.Slot, metadata ociRestoreMetadata) (string, int, error) {
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
+func resolveRestoreGuestIP(stateRoot, image string, slot *fastletnetwork.Slot, metadata overlaybdRestoreMetadata) (string, int, error) {
+	if strings.HasPrefix(image, overlaybdtemplate.Prefix) {
 		if metadata.GuestNetwork == nil {
 			return "", 0, fmt.Errorf("%w: missing guestNetwork", ErrInvalidConfig)
 		}
@@ -2172,7 +2173,7 @@ func (d *Driver) cleanupStale(ctx context.Context, directory string, state *Sand
 	if err := removeRuntimeCgroup(runtimeCgroups, sandboxUID); err != nil {
 		return err
 	}
-	if err := d.releaseOCI(ctx, sandboxUID); err != nil {
+	if err := d.releaseOverlayBD(ctx, sandboxUID); err != nil {
 		return err
 	}
 	return removeSandboxDir(directory)
