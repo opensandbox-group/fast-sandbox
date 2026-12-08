@@ -157,53 +157,58 @@ type VMStateFiles struct {
 // AttachedRootDisk is populated and RootfsCutter (or AttachedRootDisk.Cutter)
 // supplies the cut for that disk; InstanceStorage is not used for joint disks.
 type PreparedBoot struct {
-	Source           ArtifactRef     `json:"source"`
-	Boot             BootParameters  `json:"boot"`
-	RootfsSource     ArtifactRef     `json:"rootfsSource,omitempty"`
-	AttachedRootDisk *DiskAttachment `json:"attachedRootDisk,omitempty"`
-	RootfsCutter     RootfsCutter    `json:"-"`
-	StateFiles       *VMStateFiles   `json:"stateFiles,omitempty"`
+	Source           ArtifactRef                          `json:"source"`
+	Boot             BootParameters                       `json:"boot"`
+	RootfsSource     ArtifactRef                          `json:"rootfsSource,omitempty"`
+	AttachedRootDisk *DiskAttachment                      `json:"attachedRootDisk,omitempty"`
+	RootfsCutter     RootfsCutter                         `json:"-"`
+	StateFiles       *VMStateFiles                        `json:"stateFiles,omitempty"`
+	PlatformState    map[runtimecontract.StateKind]string `json:"platformState,omitempty"`
 }
 
 // BootArtifact describes staged capture outputs handed to ArtifactStore for
 // template or checkpoint publication.
 type BootArtifact struct {
-	SnapshotID      string                               `json:"snapshotId"`
-	Mode            fastletapi.SnapshotMode              `json:"mode,omitempty"`
-	StagingDir      string                               `json:"stagingDir,omitempty"`
-	Rootfs          ArtifactRef                          `json:"rootfs,omitempty"`
-	StateFiles      *VMStateFiles                        `json:"stateFiles,omitempty"`
-	PlatformState   map[runtimecontract.StateKind]string `json:"platformState,omitempty"`
-	SizeBytes       int64                                `json:"sizeBytes,omitempty"`
-	ResourceLimits  *fastletapi.SandboxResourceVector    `json:"resourceLimits,omitempty"`
-	LocalConsumable bool                                 `json:"localConsumable,omitempty"`
-	ManifestRef     string                               `json:"manifestRef,omitempty"`
-	ArtifactDigest  string                               `json:"artifactDigest,omitempty"`
+	SnapshotID       string                               `json:"snapshotId"`
+	SnapshotIdentity *fastletapi.SnapshotIdentity         `json:"snapshotIdentity,omitempty"`
+	Kind             fastletapi.SnapshotKind              `json:"kind,omitempty"`
+	TemplateName     string                               `json:"templateName,omitempty"`
+	Mode             fastletapi.SnapshotMode              `json:"mode,omitempty"`
+	StagingDir       string                               `json:"stagingDir,omitempty"`
+	Rootfs           ArtifactRef                          `json:"rootfs,omitempty"`
+	StateFiles       *VMStateFiles                        `json:"stateFiles,omitempty"`
+	PlatformState    map[runtimecontract.StateKind]string `json:"platformState,omitempty"`
+	SizeBytes        int64                                `json:"sizeBytes,omitempty"`
+	ResourceLimits   *fastletapi.SandboxResourceVector    `json:"resourceLimits,omitempty"`
+	LocalConsumable  bool                                 `json:"localConsumable,omitempty"`
+	ManifestRef      string                               `json:"manifestRef,omitempty"`
+	ArtifactDigest   string                               `json:"artifactDigest,omitempty"`
 }
 
 // InstanceRecord is the durable per-attempt state maintained in InstanceStore
 // from pre-preparation ownership through verified cleanup or acknowledged
 // terminal failure.
 type InstanceRecord struct {
-	Attempt                VMRef                               `json:"attempt"`
-	Config                 fastletapi.RuntimeSandboxConfig     `json:"config"`
-	Phase                  InstancePhase                       `json:"phase"`
-	Source                 ArtifactRef                         `json:"source"`
-	Prepared               *PreparedBoot                       `json:"prepared,omitempty"`
-	SeparateDisk           *DiskAttachment                     `json:"separateDisk,omitempty"`
-	Allocation             fastletapi.RuntimeAllocation        `json:"allocation"`
-	CgroupPath             string                              `json:"cgroupPath,omitempty"`
-	PID                    int                                 `json:"pid,omitempty"`
-	CreatedAt              int64                               `json:"createdAt"`
-	UserProcessStartedAt   time.Time                           `json:"userProcessStartedAt,omitempty"`
-	UserProcessStartSource fastletapi.UserProcessStartSource   `json:"userProcessStartSource,omitempty"`
-	InfraServices          []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
-	InfraDiagnostics       []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
-	RecoveryRequired       bool                                `json:"recoveryRequired,omitempty"`
-	BootRecoveryPending    bool                                `json:"bootRecoveryPending,omitempty"`
-	CaptureFenced          bool                                `json:"captureFenced,omitempty"`
-	FailureMessage         string                              `json:"failureMessage,omitempty"`
-	ResourcesReleased      bool                                `json:"resourcesReleased,omitempty"`
+	Attempt                    VMRef                               `json:"attempt"`
+	Config                     fastletapi.RuntimeSandboxConfig     `json:"config"`
+	Phase                      InstancePhase                       `json:"phase"`
+	Source                     ArtifactRef                         `json:"source"`
+	Prepared                   *PreparedBoot                       `json:"prepared,omitempty"`
+	SeparateDisk               *DiskAttachment                     `json:"separateDisk,omitempty"`
+	Allocation                 fastletapi.RuntimeAllocation        `json:"allocation"`
+	CgroupPath                 string                              `json:"cgroupPath,omitempty"`
+	PID                        int                                 `json:"pid,omitempty"`
+	CreatedAt                  int64                               `json:"createdAt"`
+	UserProcessStartedAt       time.Time                           `json:"userProcessStartedAt,omitempty"`
+	UserProcessStartSource     fastletapi.UserProcessStartSource   `json:"userProcessStartSource,omitempty"`
+	InfraServices              []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
+	InfraDiagnostics           []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
+	PendingPlatformStateImport bool                                `json:"pendingPlatformStateImport,omitempty"`
+	RecoveryRequired           bool                                `json:"recoveryRequired,omitempty"`
+	BootRecoveryPending        bool                                `json:"bootRecoveryPending,omitempty"`
+	CaptureFenced              bool                                `json:"captureFenced,omitempty"`
+	FailureMessage             string                              `json:"failureMessage,omitempty"`
+	ResourcesReleased          bool                                `json:"resourcesReleased,omitempty"`
 }
 
 // VMStartSpec is the engine-neutral launch input passed to VMM.Start and
@@ -233,13 +238,15 @@ type VMObservation struct {
 // AttachedRootDisk provider or InstanceStorage), and the engine invokes it
 // while the guest and VMM are quiesced.
 type CaptureSpec struct {
-	VM         VMRef
-	SnapshotID string
-	Mode       fastletapi.SnapshotMode
-	Kind       fastletapi.SnapshotKind
-	Disk       DiskAttachment
-	StagingDir string
-	CutRootFS  func(ctx context.Context, stagingDir string) (ArtifactRef, error)
+	VM               VMRef
+	SnapshotID       string
+	SnapshotIdentity *fastletapi.SnapshotIdentity
+	Mode             fastletapi.SnapshotMode
+	Kind             fastletapi.SnapshotKind
+	TemplateName     string
+	Disk             DiskAttachment
+	StagingDir       string
+	CutRootFS        func(ctx context.Context, stagingDir string) (ArtifactRef, error)
 }
 
 // ArtifactStore resolves boot sources, manages durable boot preparation and
@@ -356,4 +363,29 @@ type SnapshotEligibilityChecker interface {
 // unpublishing stored artifacts.
 type SnapshotStagingCleaner interface {
 	DeleteSnapshotStaging(ctx context.Context, snapshotID string) error
+}
+
+// JointRootfsCutterResolver is an optional ArtifactStore extension that
+// resolves the RootfsCutter for a jointly attached root disk from durable
+// metadata (attempt, source, and disk ref) after JSON deserialization or
+// same-Pod Fastlet restart.
+type JointRootfsCutterResolver interface {
+	RootfsCutterForBoot(ctx context.Context, attempt VMRef, source ArtifactRef, disk DiskAttachment) (RootfsCutter, error)
+}
+
+// PublishingMetadataRecorder is an optional ArtifactStore (or Config)
+// extension invoked after local capture finishes and strictly before
+// OnPublishing fires, so full SnapshotIdentity and local-pin metadata are
+// durably persisted for same-Pod Publishing recovery.
+type PublishingMetadataRecorder interface {
+	RecordPublishing(ctx context.Context, artifact BootArtifact) (BootArtifact, error)
+}
+
+// TemplateStateMover is the optional runtimecontract.StateMover extension for
+// seal-free template state carry (satisfied by Fastlet's *action.Manager).
+// Template captures use ExportTemplateState so the running source keeps full
+// relay CRUD, and fresh template clones use ImportTemplateState.
+type TemplateStateMover interface {
+	ExportTemplateState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error
+	ImportTemplateState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error
 }

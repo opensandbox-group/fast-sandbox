@@ -56,8 +56,9 @@ type Config struct {
 	RestoreInfra RestoreInfraQualifier
 	StateMover   runtimecontract.StateMover
 
-	SnapshotChecker SnapshotEligibilityChecker
-	SnapshotCleaner SnapshotStagingCleaner
+	SnapshotChecker    SnapshotEligibilityChecker
+	SnapshotCleaner    SnapshotStagingCleaner
+	PublishingRecorder PublishingMetadataRecorder
 
 	NodeCapabilities runtimecontract.NodeCapabilities
 
@@ -102,8 +103,9 @@ type Coordinator struct {
 	restoreInfra RestoreInfraQualifier
 	stateMover   runtimecontract.StateMover
 
-	snapshotChecker SnapshotEligibilityChecker
-	snapshotCleaner SnapshotStagingCleaner
+	snapshotChecker    SnapshotEligibilityChecker
+	snapshotCleaner    SnapshotStagingCleaner
+	publishingRecorder PublishingMetadataRecorder
 
 	nodeCaps runtimecontract.NodeCapabilities
 
@@ -180,6 +182,7 @@ func New(cfg Config) (*Coordinator, error) {
 		stateMover:              cfg.StateMover,
 		snapshotChecker:         cfg.SnapshotChecker,
 		snapshotCleaner:         cfg.SnapshotCleaner,
+		publishingRecorder:      cfg.PublishingRecorder,
 		nodeCaps:                nodeCaps,
 		cache:                   cfg.Cache,
 		imageDelivery:           cfg.ImageDelivery,
@@ -483,8 +486,62 @@ func projectSandbox(record InstanceRecord, obs runtimecontract.RuntimeObservatio
 	return sb
 }
 
-func (c *Coordinator) importPlatformState(ctx context.Context, sandboxUID string, files map[runtimecontract.StateKind]string) {
-	if c.stateMover == nil || len(files) == 0 {
+func carriedPlatformState(prepared *PreparedBoot) map[runtimecontract.StateKind]string {
+	if prepared == nil {
+		return nil
+	}
+	var count int
+	count += len(prepared.PlatformState)
+	if prepared.StateFiles != nil {
+		count += len(prepared.StateFiles.PlatformState)
+	}
+	if count == 0 {
+		return nil
+	}
+	merged := make(map[runtimecontract.StateKind]string, count)
+	for kind, path := range prepared.PlatformState {
+		if path != "" {
+			merged[kind] = path
+		}
+	}
+	if prepared.StateFiles != nil {
+		for kind, path := range prepared.StateFiles.PlatformState {
+			if path != "" {
+				merged[kind] = path
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	return merged
+}
+
+func (c *Coordinator) completePendingPlatformStateImport(ctx context.Context, record *InstanceRecord) {
+	if !record.PendingPlatformStateImport {
+		return
+	}
+	files := carriedPlatformState(record.Prepared)
+	if len(files) > 0 && c.stateMover != nil {
+		uid := record.Config.Identity.SandboxUID
+		isRestore := record.Config.Desired.Restore != nil ||
+			(record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint)
+		if isRestore {
+			c.importPlatformStateWith(ctx, uid, files, c.stateMover.ImportState)
+		} else if carrier, ok := c.stateMover.(TemplateStateMover); ok {
+			c.importPlatformStateWith(ctx, uid, files, carrier.ImportTemplateState)
+		}
+	}
+	record.PendingPlatformStateImport = false
+}
+
+func (c *Coordinator) importPlatformStateWith(
+	ctx context.Context,
+	sandboxUID string,
+	files map[runtimecontract.StateKind]string,
+	importFn func(context.Context, string, runtimecontract.StateKind, string) error,
+) {
+	if importFn == nil || len(files) == 0 {
 		return
 	}
 	// Deterministic ordering: vault first, policy second, then any remaining kinds.
@@ -508,9 +565,9 @@ func (c *Coordinator) importPlatformState(ctx context.Context, sandboxUID string
 		ordered = append(ordered, runtimecontract.StateKind(k))
 	}
 	for _, kind := range ordered {
-		if err := c.stateMover.ImportState(ctx, sandboxUID, kind, files[kind]); err != nil {
-			// Restore import failure degrades the restored subject's state
-			// without failing the restore (FSEP-0006 & runtimecontract.StateMover).
+		if err := importFn(ctx, sandboxUID, kind, files[kind]); err != nil {
+			// Import failure degrades the subject's state without failing the
+			// restore or fresh template create (FSEP-0006 & StateMover).
 			c.onImportStateError(sandboxUID, kind, err)
 		}
 	}

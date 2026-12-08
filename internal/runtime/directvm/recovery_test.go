@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
+	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
@@ -340,6 +342,130 @@ func TestReconcileSandboxTransitionsExitedVMToTerminalFailed(t *testing.T) {
 	require.Equal(t, directvm.InstancePhaseTerminalFailed, updated.Phase)
 	require.False(t, updated.RecoveryRequired)
 	require.Equal(t, "exited while fenced", updated.FailureMessage)
+}
+
+func TestRecoverPreparingReclaimsOrphanedSeparateDisk(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-orphan-disk", 1, 1)
+	cfg := makeEnsureInput(id, "ubuntu:22.04").Sandbox
+
+	// Simulate a crash after separate-disk ownership was persisted and
+	// InstanceStorage.Prepare created the disk, before Starting was committed.
+	diskRef := directvm.DiskRef{Identity: id, Path: "/var/lib/directvm/disks/sb-orphan-disk.ext4", Provider: "native"}
+	h.storage.disks[attemptKey(id)] = directvm.DiskAttachment{Ref: diskRef, Path: diskRef.Path}
+	h.store.seed(directvm.InstanceRecord{
+		Attempt:      directvm.VMRef{Identity: id, ContainerID: id.RuntimeInstanceID},
+		Config:       cfg,
+		Phase:        directvm.InstancePhasePreparing,
+		Source:       directvm.ArtifactRef{Ref: cfg.Desired.Image, Digest: "sha256:disk-1", Provider: "native"},
+		SeparateDisk: &directvm.DiskAttachment{Ref: diskRef},
+		CreatedAt:    h.now.Unix(),
+	})
+
+	recovered, err := h.coord.Recover(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, recovered)
+	require.Contains(t, h.storage.recovered, attemptKey(id))
+	require.Contains(t, h.storage.released, attemptKey(id))
+	require.Empty(t, h.storage.disks, "orphaned separate disk must be reclaimed during Preparing recovery")
+	_, exists := h.store.get(id.SandboxUID)
+	require.False(t, exists)
+}
+
+func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing.T) {
+	t.Parallel()
+
+	seedStartingCheckpoint := func(t *testing.T, uid string, fenced bool) (*testHarness, fastletapi.SandboxIdentity, *fastletapi.EnsureSandboxInput) {
+		t.Helper()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity(uid, 2, 1)
+		input := makeEnsureInput(id, "tpl-full:v1")
+		input.Sandbox.Desired.Restore = &fastletapi.RestoreSpec{
+			ManifestRef:    "s3://checkpoints/tenant-a/" + uid + "/manifest.json",
+			ArtifactDigest: "sha256:ckpt-1",
+		}
+		slot, err := h.network.Acquire(ctx, fastletnetwork.Owner{
+			SandboxUID:         id.SandboxUID,
+			SandboxName:        id.Name,
+			SandboxNamespace:   id.Namespace,
+			InstanceGeneration: id.InstanceGeneration,
+			RuntimeInstanceID:  id.RuntimeInstanceID,
+			AssignmentAttempt:  id.AssignmentAttempt,
+			ResidualProcess:    runtimecatalog.ResidualProcessFirecracker,
+		})
+		require.NoError(t, err)
+		h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessRunning, bootVerified: true, pid: 4242})
+		h.store.seed(directvm.InstanceRecord{
+			Attempt: directvm.VMRef{Identity: id, ContainerID: id.RuntimeInstanceID},
+			Config:  input.Sandbox,
+			Phase:   directvm.InstancePhaseStarting,
+			Source:  directvm.ArtifactRef{Ref: input.Sandbox.Desired.Restore.ManifestRef, Digest: input.Sandbox.Desired.Restore.ArtifactDigest},
+			Prepared: &directvm.PreparedBoot{
+				Boot: directvm.BootParameters{Kind: directvm.BootKindCheckpoint},
+				StateFiles: &directvm.VMStateFiles{
+					StatePath:  "/cache/vmstate",
+					MemoryPath: "/cache/memory",
+					PlatformState: map[runtimecontract.StateKind]string{
+						runtimecontract.StateKindVault:  "/cache/vault.json",
+						runtimecontract.StateKindPolicy: "/cache/policy.json",
+					},
+				},
+			},
+			Allocation:                 fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{SlotID: slot.ID, IP: slot.IP}},
+			PendingPlatformStateImport: true,
+			RecoveryRequired:           fenced,
+			CreatedAt:                  h.now.Unix(),
+		})
+		h.events.reset()
+		return h, id, input
+	}
+
+	t.Run("Recover replays pending checkpoint import before committing Running", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-rec-import", false)
+
+		recovered, err := h.coord.Recover(context.Background(), nil)
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+		require.True(t, recovered[0].Observation.VerifiedRunning())
+		require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, h.stateMover.imported)
+
+		events := h.events.snapshot()
+		require.Less(t, indexOf(events, "stateMover.Import:policy"), indexOf(events, "store.Commit:Running"))
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.False(t, rec.PendingPlatformStateImport)
+	})
+
+	t.Run("EnsureSandbox replay completes pending checkpoint import before Running", func(t *testing.T) {
+		t.Parallel()
+		h, id, input := seedStartingCheckpoint(t, "sb-ensure-import", false)
+
+		sb, err := h.coord.EnsureSandbox(context.Background(), input)
+		require.NoError(t, err)
+		require.True(t, sb.Observation.VerifiedRunning())
+		require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, h.stateMover.imported)
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.False(t, rec.PendingPlatformStateImport)
+	})
+
+	t.Run("ReconcileSandbox completes pending checkpoint import before clearing fence", func(t *testing.T) {
+		t.Parallel()
+		h, id, _ := seedStartingCheckpoint(t, "sb-live-import", true)
+
+		require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id))
+		require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, h.stateMover.imported)
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Equal(t, directvm.InstancePhaseRunning, rec.Phase)
+		require.False(t, rec.PendingPlatformStateImport)
+		require.False(t, rec.RecoveryRequired)
+	})
 }
 
 func indexOf(items []string, target string) int {

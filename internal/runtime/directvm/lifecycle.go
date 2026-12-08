@@ -104,8 +104,10 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		return nil, err
 	}
 
-	// Step 5: Persist Starting before offline guest Infra delivery and VMM launch.
+	// Step 5: Persist Starting (and any pending platform-state import) before
+	// offline guest Infra delivery and VMM launch.
 	record.Phase = InstancePhaseStarting
+	record.PendingPlatformStateImport = len(carriedPlatformState(&prepared)) > 0
 	if err := c.store.Commit(ctx, record); err != nil {
 		c.rollbackPreLaunch(ctx, record, res)
 		return nil, err
@@ -117,14 +119,12 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 		return nil, err
 	}
 
-	// Step 8: Import carried platform state on restore before returning for
-	// data-plane readiness reconciliation. Import failure degrades state without
-	// failing the restore.
-	if prepared.Boot.Kind.IsRestore() && prepared.StateFiles != nil {
-		c.importPlatformState(ctx, id.SandboxUID, prepared.StateFiles.PlatformState)
-	}
+	// Step 8: Complete carried platform-state import before committing Running
+	// and before data-plane readiness reconciliation. Import failure degrades
+	// state without failing restore/create.
+	c.completePendingPlatformStateImport(ctx, &record)
 
-	// Step 9: Commit Running after verification.
+	// Step 9: Commit Running after verification and platform-state import.
 	record.Phase = InstancePhaseRunning
 	record.PID = obs.PID
 	record.UserProcessStartedAt = c.now()
@@ -151,7 +151,15 @@ func (c *Coordinator) prepareResourcesLocked(
 		if rootfsSrc.Ref == "" && rootfsSrc.Digest == "" {
 			rootfsSrc = prepared.Source
 		}
-		attached, err := c.storage.Prepare(ctx, c.newDiskRef(id, rootfsSrc.Provider), rootfsSrc)
+		diskRef := c.newDiskRef(id, rootfsSrc.Provider)
+		// Persist separate-disk ownership before calling Prepare so a crash
+		// or lost Prepare response still recovers and releases the disk by owner.
+		record.SeparateDisk = &DiskAttachment{Ref: diskRef}
+		if err := c.store.Commit(ctx, *record); err != nil {
+			record.SeparateDisk = nil
+			return res, err
+		}
+		attached, err := c.storage.Prepare(ctx, diskRef, rootfsSrc)
 		if err != nil {
 			return res, err
 		}
@@ -276,6 +284,7 @@ func (c *Coordinator) ensureExistingLocked(ctx context.Context, existing Instanc
 
 	obs, inspectErr := c.vmm.Inspect(ctx, existing.Attempt, bootParamsForRecord(existing))
 	if existing.Phase == InstancePhaseStarting && inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified && !existing.RecoveryRequired && !existing.BootRecoveryPending && !existing.CaptureFenced {
+		c.completePendingPlatformStateImport(ctx, &existing)
 		existing.Phase = InstancePhaseRunning
 		existing.PID = obs.PID
 		if existing.UserProcessStartedAt.IsZero() {

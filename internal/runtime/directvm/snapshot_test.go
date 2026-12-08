@@ -354,3 +354,176 @@ func TestDeleteSnapshotCleansLocalStagingOnly(t *testing.T) {
 	// Published artifact in ArtifactStore is untouched.
 	require.Len(t, h.artifacts.templates, 1)
 }
+
+func TestTemplateCapturePreservesSealFreeTemplateStateCarry(t *testing.T) {
+	t.Parallel()
+
+	var tmplMover *fakeTemplateStateMover
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		tmplMover = &fakeTemplateStateMover{fakeStateMover: cfg.StateMover.(*fakeStateMover)}
+		cfg.StateMover = tmplMover
+	})
+	ctx := context.Background()
+	id := makeIdentity("sb-tpl-carry", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	// Template snapshot uses seal-free ExportTemplateState, never sealed ExportState.
+	_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		Identity:     &id,
+		SnapshotID:   "tpl-carry-1",
+		Mode:         fastletapi.SnapshotModeRootfsOnly,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tpl-with-state",
+	})
+	require.NoError(t, err)
+	require.Empty(t, tmplMover.exported, "template snapshot must never invoke sealed ExportState")
+	require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, tmplMover.templateExported)
+	require.Len(t, h.artifacts.templates, 1)
+	require.Contains(t, h.artifacts.templates[0].artifact.PlatformState, runtimecontract.StateKindVault)
+	require.Contains(t, h.artifacts.templates[0].artifact.PlatformState, runtimecontract.StateKindPolicy)
+
+	// Template state export error fails loudly without publishing.
+	tmplMover.templateExportErr = errors.New("egress lacks templateStateExport")
+	_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		Identity:     &id,
+		SnapshotID:   "tpl-carry-fail",
+		Mode:         fastletapi.SnapshotModeFull,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tpl-should-fail",
+	})
+	require.Error(t, err)
+	require.Len(t, h.artifacts.templates, 1, "failed template state carry must abort publication")
+
+	// Fresh clone from a template carrying PlatformState invokes ImportTemplateState (not ImportState).
+	tmplMover.templateExportErr = nil
+	h.artifacts.bootKind = directvm.BootKindRootfsOnly
+	h.artifacts.platformState = map[runtimecontract.StateKind]string{
+		runtimecontract.StateKindVault:  "/cache/tpl/vault.json",
+		runtimecontract.StateKindPolicy: "/cache/tpl/policy.json",
+	}
+	cloneID := makeIdentity("sb-clone-carry", 1, 1)
+	clone, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(cloneID, "tpl-with-state"))
+	require.NoError(t, err)
+	require.True(t, clone.Observation.VerifiedRunning())
+	require.Empty(t, tmplMover.imported, "fresh template clone must not use restore ImportState")
+	require.Equal(t, []runtimecontract.StateKind{runtimecontract.StateKindVault, runtimecontract.StateKindPolicy}, tmplMover.templateImported)
+}
+
+func TestRootfsOnlyCaptureRebindsJointCutterAfterJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	h.store.jsonRoundTrip = true
+	jointCutter := &fakeRootfsCutter{name: "overlaybd-rebound", events: h.events}
+	h.artifacts.bootKind = directvm.BootKindFull
+	h.artifacts.jointAttachment = true
+	h.artifacts.jointCutter = jointCutter
+	h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/dev/snap/vmstate", MemoryPath: "/dev/snap/mem"}
+
+	ctx := context.Background()
+	id := makeIdentity("sb-json-joint", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "oci://registry/tpl-full:v1"))
+	require.NoError(t, err)
+
+	// Confirm the JSON-persisted record dropped transient json:"-" cutter interfaces.
+	persisted, ok := h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	require.Nil(t, persisted.Prepared.RootfsCutter)
+	require.Nil(t, persisted.Prepared.AttachedRootDisk.Cutter)
+
+	input := &runtimecontract.SnapshotInput{
+		SandboxID:    id.SandboxUID,
+		Identity:     &id,
+		SnapshotID:   "snap-json-rebind",
+		Mode:         fastletapi.SnapshotModeRootfsOnly,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tpl-after-restart",
+	}
+	require.NoError(t, h.coord.CheckSnapshot(ctx, input))
+
+	res, err := h.coord.CreateSnapshot(ctx, input)
+	require.NoError(t, err)
+	require.Equal(t, fastletapi.SnapshotModeRootfsOnly, res.Mode)
+	require.Equal(t, 1, jointCutter.callCount(), "joint provider cutter must be rebound via JointRootfsCutterResolver")
+	require.Equal(t, 0, h.storage.cutter.callCount(), "InstanceStorage cutter must not be used for joint disk")
+}
+
+func TestSnapshotCarriesSnapshotIdentityAndRecordsPublishingBeforeCallback(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-snap-id", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	snapIdentity := &fastletapi.SnapshotIdentity{
+		SnapshotUID: "snap-crd-uid-123",
+		Namespace:   "tenant-a",
+		Name:        "my-snapshot",
+		Sandbox:     id,
+	}
+
+	var capturedSpec directvm.CaptureSpec
+	h.vmm.onCapture = func(_ context.Context, spec directvm.CaptureSpec) {
+		capturedSpec = spec
+	}
+	h.events.reset()
+
+	_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:        id.SandboxUID,
+		Identity:         &id,
+		SnapshotIdentity: snapIdentity,
+		SnapshotID:       "local-snap-1",
+		Mode:             fastletapi.SnapshotModeFull,
+		Kind:             fastletapi.SnapshotKindTemplate,
+		TemplateName:     "tpl-pub-meta",
+		OnPublishing: func(_ runtimecontract.SnapshotPublishingInfo) {
+			h.events.add("callback.OnPublishing")
+		},
+	})
+	require.NoError(t, err)
+
+	// CaptureSpec, PublishingMetadataRecorder, and PublishTemplate all receive full SnapshotIdentity.
+	require.NotNil(t, capturedSpec.SnapshotIdentity)
+	require.Equal(t, *snapIdentity, *capturedSpec.SnapshotIdentity)
+	require.Len(t, h.artifacts.recordedPublishes, 1)
+	require.NotNil(t, h.artifacts.recordedPublishes[0].SnapshotIdentity)
+	require.Equal(t, *snapIdentity, *h.artifacts.recordedPublishes[0].SnapshotIdentity)
+	require.Equal(t, fastletapi.SnapshotKindTemplate, h.artifacts.recordedPublishes[0].Kind)
+	require.Equal(t, "tpl-pub-meta", h.artifacts.recordedPublishes[0].TemplateName)
+	require.Len(t, h.artifacts.templates, 1)
+	require.NotNil(t, h.artifacts.templates[0].artifact.SnapshotIdentity)
+	require.Equal(t, *snapIdentity, *h.artifacts.templates[0].artifact.SnapshotIdentity)
+
+	// RecordPublishing must run strictly before OnPublishing and PublishTemplate.
+	events := h.events.snapshot()
+	recPubIdx := indexOf(events, "artifacts.RecordPublishing")
+	onPubIdx := indexOf(events, "callback.OnPublishing")
+	pubIdx := indexOf(events, "artifacts.PublishTemplate")
+	require.Positive(t, recPubIdx)
+	require.Less(t, recPubIdx, onPubIdx)
+	require.Less(t, onPubIdx, pubIdx)
+
+	// RecordPublishing failure aborts before OnPublishing and PublishTemplate.
+	h.artifacts.recordPublishingErr = errors.New("staging disk full")
+	onPubCalled := false
+	_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:        id.SandboxUID,
+		Identity:         &id,
+		SnapshotIdentity: snapIdentity,
+		SnapshotID:       "local-snap-2",
+		Mode:             fastletapi.SnapshotModeFull,
+		Kind:             fastletapi.SnapshotKindTemplate,
+		TemplateName:     "tpl-pub-fail",
+		OnPublishing: func(_ runtimecontract.SnapshotPublishingInfo) {
+			onPubCalled = true
+		},
+	})
+	require.Error(t, err)
+	require.False(t, onPubCalled)
+	require.Len(t, h.artifacts.templates, 1)
+}

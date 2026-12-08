@@ -130,7 +130,7 @@ func (c *Coordinator) checkSnapshotEligibility(
 
 	var cutter RootfsCutter
 	if mode == fastletapi.SnapshotModeRootfsOnly {
-		resolved, cutErr := c.resolveRootfsCutter(record)
+		resolved, cutErr := c.resolveRootfsCutter(ctx, record)
 		if cutErr != nil {
 			return InstanceRecord{}, nil, cutErr
 		}
@@ -145,16 +145,27 @@ func (c *Coordinator) checkSnapshotEligibility(
 
 // resolveRootfsCutter binds the RootfsCutter strictly from the owner of the
 // instance's writable disk: a jointly attached disk (e.g. OverlayBD) uses its
-// own PreparedBoot/DiskAttachment cutter and never falls back to InstanceStorage;
-// a separately managed disk uses its DiskAttachment cutter, InstanceStorage if
-// it implements RootfsCutter, or the configured fallback RootfsCutter.
-func (c *Coordinator) resolveRootfsCutter(record InstanceRecord) (RootfsCutter, error) {
+// PreparedBoot/DiskAttachment cutter or rebinds through ArtifactStore's
+// JointRootfsCutterResolver (needed after JSON deserialization/restart) and
+// never falls back to InstanceStorage; a separately managed disk uses its
+// DiskAttachment cutter, InstanceStorage if it implements RootfsCutter, or the
+// configured fallback RootfsCutter.
+func (c *Coordinator) resolveRootfsCutter(ctx context.Context, record InstanceRecord) (RootfsCutter, error) {
 	if record.Prepared != nil && record.Prepared.AttachedRootDisk != nil {
 		if record.Prepared.RootfsCutter != nil {
 			return record.Prepared.RootfsCutter, nil
 		}
 		if record.Prepared.AttachedRootDisk.Cutter != nil {
 			return record.Prepared.AttachedRootDisk.Cutter, nil
+		}
+		if resolver, ok := c.artifacts.(JointRootfsCutterResolver); ok {
+			cutter, err := resolver.RootfsCutterForBoot(ctx, record.Attempt, record.Source, *record.Prepared.AttachedRootDisk)
+			if err != nil {
+				return nil, err
+			}
+			if cutter != nil {
+				return cutter, nil
+			}
 		}
 		return nil, fmt.Errorf("%w: jointly attached root disk has no RootfsCutter", runtimecontract.ErrSnapshotUnsupported)
 	}
@@ -212,6 +223,16 @@ func (c *Coordinator) CreateSnapshot(ctx context.Context, input *runtimecontract
 		return nil, err
 	}
 
+	// Durably record full SnapshotIdentity and local-pin metadata before
+	// signaling OnPublishing so same-Pod restart recovery can resume Publishing.
+	if recorder := c.resolvePublishingRecorder(); recorder != nil {
+		recorded, recErr := recorder.RecordPublishing(ctx, artifact)
+		if recErr != nil {
+			return nil, recErr
+		}
+		artifact = recorded
+	}
+
 	producedMode := artifact.Mode
 	if producedMode == "" {
 		producedMode = mode
@@ -221,9 +242,8 @@ func (c *Coordinator) CreateSnapshot(ctx context.Context, input *runtimecontract
 		limits = record.Prepared.Boot.ResourceLimits
 	}
 
-	// Signal OnPublishing strictly after the source fence is cleared and before
-	// remote upload begins, so callers can open the next capture window or
-	// serve local-consumable reads.
+	// Signal OnPublishing strictly after the source fence is cleared and
+	// publishing metadata is durable, before remote upload begins.
 	if input.OnPublishing != nil {
 		input.OnPublishing(runtimecontract.SnapshotPublishingInfo{
 			ManifestRef:     artifact.ManifestRef,
@@ -301,12 +321,14 @@ func (c *Coordinator) captureAndStage(
 
 	stagingDir := c.snapshotStagingDir(input.SnapshotID)
 	spec := CaptureSpec{
-		VM:         record.Attempt,
-		SnapshotID: input.SnapshotID,
-		Mode:       mode,
-		Kind:       kind,
-		Disk:       disk,
-		StagingDir: stagingDir,
+		VM:               record.Attempt,
+		SnapshotID:       input.SnapshotID,
+		SnapshotIdentity: cloneSnapshotIdentity(input.SnapshotIdentity),
+		Mode:             mode,
+		Kind:             kind,
+		TemplateName:     input.TemplateName,
+		Disk:             disk,
+		StagingDir:       stagingDir,
 	}
 	if mode == fastletapi.SnapshotModeRootfsOnly {
 		diskRef := disk.Ref
@@ -324,34 +346,12 @@ func (c *Coordinator) captureAndStage(
 	if captureErr != nil {
 		return InstanceRecord{}, BootArtifact{}, c.handleCaptureFailureLocked(ctx, record, captureErr)
 	}
-	if artifact.SnapshotID == "" {
-		artifact.SnapshotID = input.SnapshotID
-	}
-	if artifact.StagingDir == "" {
-		artifact.StagingDir = stagingDir
-	}
-	if artifact.Mode == "" {
-		artifact.Mode = mode
-	}
+	enrichBootArtifact(&artifact, input, mode, kind, stagingDir)
 
-	// Only private Checkpoints carry egress vault and policy state; Template
-	// snapshots must never export them so credentials and subject-local policy
-	// never leak into shared templates.
-	if kind == fastletapi.SnapshotKindCheckpoint && c.stateMover != nil {
-		exported, exportErr := c.exportCheckpointState(ctx, sandboxUID, artifact.StagingDir)
-		if exportErr != nil {
-			record.CaptureFenced = false
-			_ = c.store.Commit(ctx, record)
-			return InstanceRecord{}, BootArtifact{}, exportErr
-		}
-		if len(exported) > 0 {
-			if artifact.PlatformState == nil {
-				artifact.PlatformState = make(map[runtimecontract.StateKind]string, len(exported))
-			}
-			for stateKind, bundlePath := range exported {
-				artifact.PlatformState[stateKind] = bundlePath
-			}
-		}
+	if err := c.exportSnapshotPlatformState(ctx, sandboxUID, kind, &artifact); err != nil {
+		record.CaptureFenced = false
+		_ = c.store.Commit(ctx, record)
+		return InstanceRecord{}, BootArtifact{}, err
 	}
 
 	record.CaptureFenced = false
@@ -359,6 +359,88 @@ func (c *Coordinator) captureAndStage(
 		return InstanceRecord{}, BootArtifact{}, err
 	}
 	return record, artifact, nil
+}
+
+func cloneSnapshotIdentity(id *fastletapi.SnapshotIdentity) *fastletapi.SnapshotIdentity {
+	if id == nil {
+		return nil
+	}
+	copied := *id
+	return &copied
+}
+
+func enrichBootArtifact(
+	artifact *BootArtifact,
+	input *runtimecontract.SnapshotInput,
+	mode fastletapi.SnapshotMode,
+	kind fastletapi.SnapshotKind,
+	stagingDir string,
+) {
+	if artifact.SnapshotID == "" {
+		artifact.SnapshotID = input.SnapshotID
+	}
+	if artifact.SnapshotIdentity == nil && input.SnapshotIdentity != nil {
+		artifact.SnapshotIdentity = cloneSnapshotIdentity(input.SnapshotIdentity)
+	}
+	if artifact.Kind == "" {
+		artifact.Kind = kind
+	}
+	if artifact.TemplateName == "" {
+		artifact.TemplateName = input.TemplateName
+	}
+	if artifact.StagingDir == "" {
+		artifact.StagingDir = stagingDir
+	}
+	if artifact.Mode == "" {
+		artifact.Mode = mode
+	}
+}
+
+func (c *Coordinator) resolvePublishingRecorder() PublishingMetadataRecorder {
+	if c.publishingRecorder != nil {
+		return c.publishingRecorder
+	}
+	if recorder, ok := c.artifacts.(PublishingMetadataRecorder); ok {
+		return recorder
+	}
+	return nil
+}
+
+// exportSnapshotPlatformState exports carried egress state for both Checkpoints
+// (sealed ExportState) and Templates when the wired StateMover supports
+// seal-free TemplateStateMover (ExportTemplateState).
+func (c *Coordinator) exportSnapshotPlatformState(
+	ctx context.Context,
+	sandboxUID string,
+	kind fastletapi.SnapshotKind,
+	artifact *BootArtifact,
+) error {
+	if c.stateMover == nil {
+		return nil
+	}
+	var exportFn func(context.Context, string, runtimecontract.StateKind, string) error
+	if kind == fastletapi.SnapshotKindCheckpoint {
+		exportFn = c.stateMover.ExportState
+	} else if carrier, ok := c.stateMover.(TemplateStateMover); ok {
+		exportFn = carrier.ExportTemplateState
+	} else {
+		return nil
+	}
+
+	exported, err := exportStateFiles(ctx, sandboxUID, artifact.StagingDir, exportFn)
+	if err != nil {
+		return err
+	}
+	if len(exported) == 0 {
+		return nil
+	}
+	if artifact.PlatformState == nil {
+		artifact.PlatformState = make(map[runtimecontract.StateKind]string, len(exported))
+	}
+	for stateKind, bundlePath := range exported {
+		artifact.PlatformState[stateKind] = bundlePath
+	}
+	return nil
 }
 
 func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record InstanceRecord, captureErr error) error {
@@ -381,7 +463,11 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 	return captureErr
 }
 
-func (c *Coordinator) exportCheckpointState(ctx context.Context, sandboxUID, stagingDir string) (map[runtimecontract.StateKind]string, error) {
+func exportStateFiles(
+	ctx context.Context,
+	sandboxUID, stagingDir string,
+	exportFn func(context.Context, string, runtimecontract.StateKind, string) error,
+) (map[runtimecontract.StateKind]string, error) {
 	exported := make(map[runtimecontract.StateKind]string, 2)
 	kinds := []struct {
 		kind     runtimecontract.StateKind
@@ -392,15 +478,15 @@ func (c *Coordinator) exportCheckpointState(ctx context.Context, sandboxUID, sta
 	}
 	for _, entry := range kinds {
 		bundlePath := filepath.Join(stagingDir, entry.filename)
-		if err := c.stateMover.ExportState(ctx, sandboxUID, entry.kind, bundlePath); err != nil {
-			return nil, fmt.Errorf("export checkpoint %s state for sandbox %s: %w", entry.kind, sandboxUID, err)
+		if err := exportFn(ctx, sandboxUID, entry.kind, bundlePath); err != nil {
+			return nil, fmt.Errorf("export %s state for sandbox %s: %w", entry.kind, sandboxUID, err)
 		}
 		// Per runtimecontract.StateMover, absence of the file after a successful
 		// export signals "no state of this kind" rather than an error.
 		if _, statErr := os.Stat(bundlePath); statErr == nil {
 			exported[entry.kind] = bundlePath
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, fmt.Errorf("stat exported checkpoint %s state %q: %w", entry.kind, bundlePath, statErr)
+			return nil, fmt.Errorf("stat exported %s state %q: %w", entry.kind, bundlePath, statErr)
 		}
 	}
 	return exported, nil

@@ -2,6 +2,7 @@ package directvm_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -104,6 +105,7 @@ type fakeArtifactStore struct {
 	jointCutter          directvm.RootfsCutter
 	guestNetwork         *directvm.GuestNetworkSpec
 	stateFiles           *directvm.VMStateFiles
+	platformState        map[runtimecontract.StateKind]string
 	resourceLimits       *fastletapi.SandboxResourceVector
 	resolveErr           error
 	prepareErr           error
@@ -111,6 +113,7 @@ type fakeArtifactStore struct {
 	releaseErr           error
 	publishTemplateErr   error
 	publishCheckpointErr error
+	recordPublishingErr  error
 	checkSnapshotFn      func(context.Context, directvm.InstanceRecord, *runtimecontract.SnapshotInput) error
 
 	// Durable attachment state simulates provider-owned devices (e.g. OverlayBD)
@@ -119,6 +122,7 @@ type fakeArtifactStore struct {
 	protectedAttempts map[string]bool
 	recoveredNilPrep  []string
 	releasedAttempts  []string
+	recordedPublishes []directvm.BootArtifact
 	templates         []publishedTemplateCall
 	checkpoints       []publishedCheckpointCall
 }
@@ -178,7 +182,8 @@ func (f *fakeArtifactStore) PrepareBoot(_ context.Context, attempt directvm.VMRe
 			GuestNetwork:   f.guestNetwork,
 			ResourceLimits: f.resourceLimits,
 		},
-		StateFiles: f.stateFiles,
+		StateFiles:    f.stateFiles,
+		PlatformState: f.platformState,
 	}
 	if f.jointAttachment {
 		dev := "/dev/overlaybd/" + attempt.Identity.SandboxUID
@@ -282,6 +287,27 @@ func (f *fakeArtifactStore) CheckSnapshot(ctx context.Context, record directvm.I
 	return nil
 }
 
+func (f *fakeArtifactStore) RootfsCutterForBoot(_ context.Context, attempt directvm.VMRef, _ directvm.ArtifactRef, _ directvm.DiskAttachment) (directvm.RootfsCutter, error) {
+	f.events.add("artifacts.RootfsCutterForBoot")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.jointDevices[attemptKey(attempt.Identity)]; !ok {
+		return nil, runtimecontract.ErrSnapshotUnsupported
+	}
+	return f.jointCutter, nil
+}
+
+func (f *fakeArtifactStore) RecordPublishing(_ context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
+	f.events.add("artifacts.RecordPublishing")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.recordPublishingErr != nil {
+		return directvm.BootArtifact{}, f.recordPublishingErr
+	}
+	f.recordedPublishes = append(f.recordedPublishes, artifact)
+	return artifact, nil
+}
+
 type fakeInstanceStorage struct {
 	events *eventLog
 	cutter *fakeRootfsCutter
@@ -356,12 +382,13 @@ func (s *fakeInstanceStorage) CutRootFS(ctx context.Context, disk directvm.DiskR
 type fakeInstanceStore struct {
 	events *eventLog
 
-	mu         sync.Mutex
-	records    map[string]directvm.InstanceRecord
-	listErr    error
-	currentErr error
-	commitErr  error
-	forgetErr  error
+	mu            sync.Mutex
+	records       map[string]directvm.InstanceRecord
+	jsonRoundTrip bool
+	listErr       error
+	currentErr    error
+	commitErr     error
+	forgetErr     error
 }
 
 func newFakeInstanceStore(events *eventLog) *fakeInstanceStore {
@@ -369,6 +396,21 @@ func newFakeInstanceStore(events *eventLog) *fakeInstanceStore {
 		events:  events,
 		records: make(map[string]directvm.InstanceRecord),
 	}
+}
+
+func (s *fakeInstanceStore) cloneRecordLocked(rec directvm.InstanceRecord) (directvm.InstanceRecord, error) {
+	if !s.jsonRoundTrip {
+		return rec, nil
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return directvm.InstanceRecord{}, err
+	}
+	var decoded directvm.InstanceRecord
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return directvm.InstanceRecord{}, err
+	}
+	return decoded, nil
 }
 
 func (s *fakeInstanceStore) List(_ context.Context) ([]directvm.InstanceRecord, error) {
@@ -380,7 +422,11 @@ func (s *fakeInstanceStore) List(_ context.Context) ([]directvm.InstanceRecord, 
 	}
 	out := make([]directvm.InstanceRecord, 0, len(s.records))
 	for _, rec := range s.records {
-		out = append(out, rec)
+		cloned, err := s.cloneRecordLocked(rec)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cloned)
 	}
 	return out, nil
 }
@@ -395,7 +441,10 @@ func (s *fakeInstanceStore) Current(_ context.Context, sandboxUID string) (*dire
 	if !ok {
 		return nil, runtimecontract.ErrSandboxNotFound
 	}
-	copied := rec
+	copied, err := s.cloneRecordLocked(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &copied, nil
 }
 
@@ -409,7 +458,10 @@ func (s *fakeInstanceStore) FindExact(_ context.Context, identity fastletapi.San
 	if !ok || !runtimecontract.SameRuntimeIdentity(rec.Config.Identity, identity) {
 		return nil, runtimecontract.ErrSandboxNotFound
 	}
-	copied := rec
+	copied, err := s.cloneRecordLocked(rec)
+	if err != nil {
+		return nil, err
+	}
 	return &copied, nil
 }
 
@@ -420,7 +472,11 @@ func (s *fakeInstanceStore) Commit(_ context.Context, record directvm.InstanceRe
 	if s.commitErr != nil {
 		return s.commitErr
 	}
-	s.records[record.Config.Identity.SandboxUID] = record
+	stored, err := s.cloneRecordLocked(record)
+	if err != nil {
+		return err
+	}
+	s.records[record.Config.Identity.SandboxUID] = stored
 	return nil
 }
 
@@ -944,6 +1000,40 @@ func (m *fakeStateMover) ImportState(_ context.Context, _ string, kind runtimeco
 	defer m.mu.Unlock()
 	m.imported = append(m.imported, kind)
 	return m.importErr
+}
+
+type fakeTemplateStateMover struct {
+	*fakeStateMover
+	templateExportErr error
+	templateImportErr error
+	templateExported  []runtimecontract.StateKind
+	templateImported  []runtimecontract.StateKind
+}
+
+func (m *fakeTemplateStateMover) ExportTemplateState(_ context.Context, _ string, kind runtimecontract.StateKind, bundlePath string) error {
+	m.events.add("stateMover.ExportTemplate:" + string(kind))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.templateExported = append(m.templateExported, kind)
+	if m.templateExportErr != nil {
+		return m.templateExportErr
+	}
+	data, ok := m.exportData[kind]
+	if !ok {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(bundlePath), 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(bundlePath, data, 0o600)
+}
+
+func (m *fakeTemplateStateMover) ImportTemplateState(_ context.Context, _ string, kind runtimecontract.StateKind, _ string) error {
+	m.events.add("stateMover.ImportTemplate:" + string(kind))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.templateImported = append(m.templateImported, kind)
+	return m.templateImportErr
 }
 
 type testHarness struct {

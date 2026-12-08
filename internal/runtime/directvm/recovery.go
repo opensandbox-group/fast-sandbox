@@ -117,8 +117,9 @@ func (c *Coordinator) recoverTerminalFailedLocked(
 
 // recoverPreparingLocked reconciles an attempt that crashed before Starting
 // was persisted (including a lost PrepareBoot result where record.Prepared is
-// nil). RecoverBoot rediscovers any attached joint devices by attempt+source
-// before ReleaseBoot cleans them up.
+// nil, or a crash after SeparateDisk ownership was persisted). RecoverBoot and
+// InstanceStorage.Recover rediscover any attached/prepared disks before
+// teardownRecord releases them by owner.
 func (c *Coordinator) recoverPreparingLocked(
 	ctx context.Context,
 	record InstanceRecord,
@@ -126,6 +127,13 @@ func (c *Coordinator) recoverPreparingLocked(
 ) (recoveredEntry, error) {
 	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
 		return recoveredEntry{}, err
+	}
+	if record.SeparateDisk != nil && c.storage != nil {
+		recoveredDisk, err := c.storage.Recover(ctx, record.SeparateDisk.Ref)
+		if err != nil {
+			return recoveredEntry{}, err
+		}
+		record.SeparateDisk = &recoveredDisk
 	}
 	if err := c.teardownRecord(ctx, record, false, retireOwner, false, ""); err != nil {
 		return recoveredEntry{}, err
@@ -235,7 +243,8 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 	if err != nil {
 		return recoveredEntry{}, err
 	}
-	if record.Phase != InstancePhaseRunning || (obs.PID > 0 && record.PID != obs.PID) {
+	if record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || (obs.PID > 0 && record.PID != obs.PID) {
+		c.completePendingPlatformStateImport(ctx, &record)
 		record.Phase = InstancePhaseRunning
 		if obs.PID > 0 {
 			record.PID = obs.PID
@@ -382,6 +391,7 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 		if err := c.restoreProtectionLocked(ctx, &record); err != nil {
 			return err
 		}
+		c.completePendingPlatformStateImport(ctx, &record)
 		record.Phase = InstancePhaseRunning
 		if obs.PID > 0 {
 			record.PID = obs.PID

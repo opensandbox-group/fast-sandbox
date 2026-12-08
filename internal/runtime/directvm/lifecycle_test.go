@@ -74,6 +74,7 @@ func TestColdBootCreateInspectAccessAndDeleteOrdering(t *testing.T) {
 		"artifacts.ResolveBoot",
 		"store.Commit:Preparing",
 		"artifacts.PrepareBoot",
+		"store.Commit:Preparing",
 		"storage.Prepare",
 		"network.Acquire",
 		"cgroup.EnsureSandbox",
@@ -280,6 +281,23 @@ func TestResolveAndPrepareFailureRollbacks(t *testing.T) {
 		rec, exists := h.store.get(id.SandboxUID)
 		require.True(t, exists, "failed rollback release must preserve Preparing record")
 		require.Equal(t, directvm.InstancePhasePreparing, rec.Phase)
+	})
+
+	t.Run("InstanceStorage.Prepare failure rolls back separate disk by persisted owner", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		h.storage.prepareErr = errors.New("lost storage prepare response")
+		h.storage.releaseErr = errors.New("storage backend busy")
+		id := makeIdentity("sb-disk-fail", 1, 1)
+
+		_, err := h.coord.EnsureSandbox(context.Background(), makeEnsureInput(id, "ubuntu:22.04"))
+		require.Error(t, err)
+		require.Contains(t, h.events.snapshot(), "storage.Release")
+
+		rec, exists := h.store.get(id.SandboxUID)
+		require.True(t, exists, "failed separate-disk release must preserve Preparing record with DiskRef")
+		require.NotNil(t, rec.SeparateDisk)
+		require.Equal(t, id, rec.SeparateDisk.Ref.Identity)
 	})
 }
 
