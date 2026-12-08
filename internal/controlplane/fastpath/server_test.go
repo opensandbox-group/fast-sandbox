@@ -1561,6 +1561,36 @@ func TestResumeSandboxRoomCheckWithoutRegistryLetsResumeThrough(t *testing.T) {
 	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
 }
 
+// TestResumeSandboxReplayWithStaleCacheIsIdempotent: a replay of an accepted
+// resume can still read Paused from the informer-backed RouteCache. When the
+// Pool has meanwhile filled up, the room check would refuse it; the
+// authoritative re-read sees the Sandbox already Running and the replay
+// succeeds, as it did before the room check existed. A Sandbox that is still
+// Paused on the API server keeps the refusal.
+func TestResumeSandboxReplayWithStaleCacheIsIdempotent(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	key := pausedWithCheckpoint(t, k8sClient, "paused-replay", "pool-a")
+	var stale apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &stale))
+	stale.ResourceVersion = ""
+	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(&stale).Build()
+	registry.candidates = nil
+
+	// Still Paused on the API server too: refused.
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-replay", "default")})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	// The first resume was accepted: the API server says Running, the cache still says Paused.
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	current.Spec.State = apiv1alpha2.SandboxStateRunning
+	require.NoError(t, k8sClient.Update(context.Background(), &current))
+
+	response, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-replay", "default")})
+	require.NoError(t, err, "a replay of an accepted resume is idempotent even when the Pool is full")
+	require.Equal(t, current.Generation, response.Generation)
+}
+
 func TestFastPathPersistsCleanupFinalizerBeforeRuntimeCreate(t *testing.T) {
 	server, k8sClient, _, fastlet := newV2Server(t)
 	fastlet.beforeCreate = func(request *fastletapi.CreateSandboxRequest) {

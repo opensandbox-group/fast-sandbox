@@ -690,6 +690,14 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 		}
 	case !publishing && sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused:
 		if err := s.resumeHasRoom(ctx, sandbox); err != nil {
+			// The Sandbox may have come from the RouteCache. A replay of a
+			// resume that was already accepted can still read Paused there;
+			// refusing it would break the idempotent success that
+			// patchSandboxState's authoritative read gives. Re-read before
+			// refusing.
+			if durable := s.resumeAlreadyAccepted(ctx, sandbox, request); durable != nil {
+				return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(durable), Generation: durable.Generation}, nil
+			}
 			return nil, err
 		}
 	}
@@ -699,6 +707,29 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	}
 	klog.FromContext(ctx).Info("fastpath sandbox resume requested")
 	return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
+}
+
+// resumeAlreadyAccepted re-reads the Sandbox from the API server (not the
+// RouteCache) and returns it when its desired state is no longer Paused, i.e.
+// this resume was already accepted. It applies the same fences as
+// patchSandboxState: the same UID, the reference's expected UID and the
+// request's expected generation. Any read error or failed fence returns nil,
+// and the caller keeps its refusal.
+func (s *Server) resumeAlreadyAccepted(ctx context.Context, sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) *apiv1alpha2.Sandbox {
+	var current apiv1alpha2.Sandbox
+	if err := s.K8sClient.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
+		return nil
+	}
+	if current.UID != sandbox.UID || current.DeletionTimestamp != nil {
+		return nil
+	}
+	if checkReferenceUID(&current, request.Sandbox.ExpectedUid) != nil || checkExpectedGeneration(&current, request.ExpectedGeneration) != nil {
+		return nil
+	}
+	if current.Spec.State == apiv1alpha2.SandboxStatePaused {
+		return nil
+	}
+	return &current
 }
 
 func grpcResumeAffinityError(err error) error {
