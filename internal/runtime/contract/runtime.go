@@ -1,11 +1,13 @@
 // Package contract defines the runtime-neutral lifecycle boundary consumed by
-// Fastlet. Runtime implementations deliberately exclude exec, file, and proxy
-// protocols from this interface.
+// Fastlet. It keeps lifecycle, recovery, and routing contracts independent of
+// concrete implementations and of user protocols such as exec, file, and
+// proxy.
 package contract
 
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -256,17 +258,44 @@ type CapabilityProber interface {
 	Probe(ctx context.Context, profile runtimecatalog.RuntimeProfile, socketPath string) CapabilityReport
 }
 
+// ValidateProfile rejects an Ensure request that targets an existing runtime
+// with a drifted runtime profile, resource profile, Infra revision, or
+// resolved limits; a Sandbox attempt stays pinned to the profile it was
+// created with. Use ValidateSandboxProfile for SandboxRuntime-based
+// implementations.
 func ValidateProfile(existing *Metadata, requested *fastletapi.RuntimeSandboxConfig) error {
+	if existing == nil {
+		return validateRuntimeConfig(nil, requested)
+	}
+	return validateRuntimeConfig(&existing.Config, requested)
+}
+
+// validateRuntimeConfig is the single profile-drift comparison behind
+// ValidateProfile and ValidateSandboxProfile. It reports every drifted field
+// with both observed values so a mismatch names the exact divergence instead
+// of only the Sandbox.
+func validateRuntimeConfig(existing, requested *fastletapi.RuntimeSandboxConfig) error {
 	if existing == nil || requested == nil {
 		return fmt.Errorf("%w: existing and requested runtime specs are required", ErrSandboxProfileMismatch)
 	}
-	if existing.Config.Desired.RuntimeProfileHash != requested.Desired.RuntimeProfileHash ||
-		existing.Config.Desired.ResourceProfileHash != requested.Desired.ResourceProfileHash ||
-		existing.Config.Desired.InfraRevision != requested.Desired.InfraRevision ||
-		existing.Config.Limits != requested.Limits {
-		return fmt.Errorf("%w: existing runtime identity %q has different runtime/resource profile", ErrSandboxProfileMismatch, requested.Identity.SandboxUID)
+	var drifted []string
+	if existing.Desired.RuntimeProfileHash != requested.Desired.RuntimeProfileHash {
+		drifted = append(drifted, fmt.Sprintf("runtimeProfileHash %q != %q", existing.Desired.RuntimeProfileHash, requested.Desired.RuntimeProfileHash))
 	}
-	return nil
+	if existing.Desired.ResourceProfileHash != requested.Desired.ResourceProfileHash {
+		drifted = append(drifted, fmt.Sprintf("resourceProfileHash %q != %q", existing.Desired.ResourceProfileHash, requested.Desired.ResourceProfileHash))
+	}
+	if existing.Desired.InfraRevision != requested.Desired.InfraRevision {
+		drifted = append(drifted, fmt.Sprintf("infraRevision %q != %q", existing.Desired.InfraRevision, requested.Desired.InfraRevision))
+	}
+	if existing.Limits != requested.Limits {
+		drifted = append(drifted, fmt.Sprintf("limits %+v != %+v", existing.Limits, requested.Limits))
+	}
+	if len(drifted) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: sandbox %q existing runtime profile differs: %s",
+		ErrSandboxProfileMismatch, requested.Identity.SandboxUID, strings.Join(drifted, "; "))
 }
 
 // SameRuntimeIdentity reports whether an observed runtime belongs to the exact
