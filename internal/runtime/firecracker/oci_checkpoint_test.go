@@ -1450,3 +1450,17 @@ func TestOCICapacityGatesExcludeDirectSpillMemory(t *testing.T) {
 	}, true)
 	require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 }
+
+func TestFSBArgsForwardsOverlaybdCommitEnvVars(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_SNAPFILES_COMMIT_BS", "64")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_ROOTFS_COMMIT_BS", "32")
+	t.Setenv("FAST_SANDBOX_OVERLAYBD_COMMIT_THREADS", "8")
+
+	d := &Driver{}
+	d.config.StateRoot = t.TempDir()
+	args := d.fsbArgs()
+	joined := strings.Join(args, " ")
+	require.Contains(t, joined, "--overlaybd-snapfiles-commit-bs 64")
+	require.Contains(t, joined, "--overlaybd-rootfs-commit-bs 32")
+	require.Contains(t, joined, "--overlaybd-commit-threads 8")
+}

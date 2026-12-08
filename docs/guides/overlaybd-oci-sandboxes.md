@@ -203,6 +203,14 @@ The local blob cache defaults to 16 GiB and 4096 files, independently of `OVERLA
 
 Admission evicts the least recently selected unpinned files and preserves a 1 GiB free-disk reserve. Device configurations keep hard links beside their state, protecting backing files until existing device teardown removes them. This also covers shared snapfiles, whose idle devices remain pinned until shared-cache cleanup. Pinned bytes count against the cache budget; if they prevent admission, the checkpoint remains usable from the registry. Lowering a budget does not forcibly detach devices or immediately reclaim their files. Eviction runs on subsequent admissions and during the pre-capture capacity recovery when snapshot staging needs more free space. That recovery can reclaim old unpinned blobs even when new blob caching is disabled, and rechecks available space before pausing the VM; pinned files remain protected. Cache contents are best effort and may be lost on node failure; missing entries retain the normal digest/size remote configuration.
 
+### Layer commit compression tuning
+
+`fsb-vm` passes stage-specific zfile block sizes and compression worker counts to `overlaybd-commit -z`:
+
+- `--overlaybd-snapfiles-commit-bs` (`FAST_SANDBOX_OVERLAYBD_SNAPFILES_COMMIT_BS` on Fastlet): zfile block size in KiB for snapfiles layers (`4|8|16|32|64`, default `64` for large sequential memory reads).
+- `--overlaybd-rootfs-commit-bs` (`FAST_SANDBOX_OVERLAYBD_ROOTFS_COMMIT_BS` on Fastlet): zfile block size in KiB for rootfs layers (`4|8|16|32|64`, default `16` to balance commit throughput against remote on-demand small-file read amplification).
+- `--overlaybd-commit-threads` (`FAST_SANDBOX_OVERLAYBD_COMMIT_THREADS` on Fastlet): worker threads passed to `overlaybd-commit --compress_threads` (`1..64`, default `1`). Values `> 1` enable `ZFileBuilderMP` for higher multi-core compression throughput; keep `1` as the safe default until pinned `overlaybd`'s `ZFileBuilderMP` signals sibling workers on write/compress errors instead of deadlocking join.
+
 ## 4. Create, pause, and resume through FastPath
 
 Run the examples in Bash from the repository root, with `grpcurl` and `jq` installed. First, forward FastPath in one terminal:

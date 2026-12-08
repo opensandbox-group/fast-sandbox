@@ -144,6 +144,9 @@ Common global options:
 | `--runtime-dir` | `/run/fsb-vm/sandboxes` | API socket and serial-log root |
 | `--firecracker` | `firecracker` | Firecracker executable |
 | `--overlaybd-convertor` | `/opt/overlaybd/snapshotter/convertor` | OCI userspace convertor |
+| `--overlaybd-snapfiles-commit-bs` | `64` | zfile compression block size in KiB for snapfiles layers (`4|8|16|32|64`) |
+| `--overlaybd-rootfs-commit-bs` | `16` | zfile compression block size in KiB for rootfs layers (`4|8|16|32|64`) |
+| `--overlaybd-commit-threads` | `1` | worker threads passed to `overlaybd-commit --compress_threads` (`1..64`) |
 | `--build-work-dir` | `/var/lib/fsb-vm/builds` | Build scratch root |
 | `--build-output-dir` | `/var/lib/fsb-vm/artifacts` | Local artifact root |
 | `--plain-http` | `false` | Use plain HTTP for registry requests |
