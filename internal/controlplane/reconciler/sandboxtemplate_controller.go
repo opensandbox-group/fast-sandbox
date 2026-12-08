@@ -1065,6 +1065,9 @@ func layerTemplateBuildNodeSelector(base map[string]string, template *apiv1alpha
 
 // templateBuildNodeSelector parses the template's BuildNodeSelectorAnnotation.
 // The value must be a JSON object of valid label keys to valid label values.
+// JSON null, for the whole value or for one label value, is rejected:
+// encoding/json would decode it without error as a nil map or an empty
+// string, so a build could run unpinned or pinned to an empty label value.
 // An entry for the platform KVM label is dropped: the builder cannot run
 // without KVM. No annotation returns an empty selector.
 func templateBuildNodeSelector(template *apiv1alpha2.SandboxTemplate) (map[string]string, error) {
@@ -1072,9 +1075,19 @@ func templateBuildNodeSelector(template *apiv1alpha2.SandboxTemplate) (map[strin
 	if !ok {
 		return map[string]string{}, nil
 	}
-	var requested map[string]string
-	if err := json.Unmarshal([]byte(raw), &requested); err != nil {
+	var entries map[string]*string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
 		return nil, fmt.Errorf("annotation %s must be a JSON object of string label keys to string values: %w", BuildNodeSelectorAnnotation, err)
+	}
+	if entries == nil {
+		return nil, fmt.Errorf("annotation %s must be a JSON object of string label keys to string values, not null", BuildNodeSelectorAnnotation)
+	}
+	requested := make(map[string]string, len(entries))
+	for key, value := range entries {
+		if value == nil {
+			return nil, fmt.Errorf("annotation %s must be a JSON object of string label keys to string values: the value for %q is null", BuildNodeSelectorAnnotation, key)
+		}
+		requested[key] = *value
 	}
 	if errs := metav1validation.ValidateLabels(requested, field.NewPath("metadata", "annotations").Key(BuildNodeSelectorAnnotation)); len(errs) > 0 {
 		return nil, fmt.Errorf("annotation %s is not a valid node selector: %w", BuildNodeSelectorAnnotation, errs.ToAggregate())

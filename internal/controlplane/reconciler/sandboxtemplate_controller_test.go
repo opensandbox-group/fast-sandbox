@@ -1406,6 +1406,8 @@ func TestSandboxTemplateInvalidBuildNodeSelectorFailsBeforeCreatingPod(t *testin
 		{"nested", `{"cpu":{"family":"amd"}}`, "must be a JSON object"},
 		{"non-string", `{"cpu":1}`, "must be a JSON object"},
 		{"array", `["cpu"]`, "must be a JSON object"},
+		{"null", `null`, "must be a JSON object"},
+		{"null-value", `{"cpu":null}`, "must be a JSON object"},
 		{"bad-key", `{"bad key!":"amd"}`, "not a valid node selector"},
 		{"bad-value", `{"cpu":"family a"}`, "not a valid node selector"},
 	} {
