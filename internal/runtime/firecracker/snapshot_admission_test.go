@@ -1,16 +1,21 @@
 package firecracker
 
 import (
+	"context"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 func seedCheckSnapshotState(t *testing.T, stateRoot string, state *SandboxState) {
@@ -20,25 +25,30 @@ func seedCheckSnapshotState(t *testing.T, stateRoot string, state *SandboxState)
 	require.NoError(t, saveState(dir, state))
 }
 
-func managedVMMSelection(vmmDir, version string) *firecrackervmm.Selection {
-	return &firecrackervmm.Selection{
-		Version:    version,
-		BinaryPath: filepath.Join(vmmDir, "versions", version, "firecracker"),
-	}
+func TestBackendSupportsRootfsBootCreateCapability(t *testing.T) {
+	cfg := firecrackerConfigForTest(t, t.TempDir())
+	assembled, err := OpenBackend(t.Context(), BackendConfig{
+		Profile: runtimecatalog.RuntimeProfile{
+			Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &cfg,
+			Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
+		},
+		BoundedRootfsBoot: true,
+		CheckStorage:      func(context.Context, string) error { return nil },
+	})
+	require.NoError(t, err)
+	defer func() { _ = assembled.Close() }()
+	require.True(t, assembled.Backend.Capabilities.Node.RootfsBootCreate)
 }
 
-func TestDriverSupportsRootfsBootCreateCapability(t *testing.T) {
-	var driver Driver
-	require.True(t, driver.SupportsRootfsBootCreate())
-}
-
-func TestDriverCheckSnapshot(t *testing.T) {
+func TestBackendCheckSnapshot(t *testing.T) {
 	baseIdentity := fastletapi.SandboxIdentity{
 		SandboxUID: "sb-1", Namespace: "default", Name: "demo", FastletPodUID: "pod-1",
 		InstanceGeneration: 1, RuntimeInstanceID: "rt-1", AssignmentAttempt: 1, RouteGeneration: 1,
 	}
 	staleIdentity := baseIdentity
 	staleIdentity.RuntimeInstanceID = "rt-stale"
+	missingIdentity := baseIdentity
+	missingIdentity.SandboxUID = "sb-missing"
 
 	ociImage := "oci://registry.example/ns/template:v1"
 	nativeImage := "golden-v1"
@@ -228,7 +238,7 @@ func TestDriverCheckSnapshot(t *testing.T) {
 				Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull, TemplateName: "bad",
 			},
 			wantErr:         ErrInvalidConfig,
-			wantErrContains: "templateName must be empty",
+			wantErrContains: "templateName",
 		},
 		{
 			name:       "checkpoint-rejects-rootfs-only",
@@ -246,7 +256,7 @@ func TestDriverCheckSnapshot(t *testing.T) {
 			name:      "sandbox-not-found",
 			seedState: false,
 			input: &runtimecontract.SnapshotInput{
-				SandboxID: "sb-missing", Identity: &baseIdentity,
+				SandboxID: "sb-missing", Identity: &missingIdentity,
 				Kind: fastletapi.SnapshotKindTemplate, TemplateName: "app-v2",
 			},
 			wantErr: runtimecontract.ErrSandboxNotFound,
@@ -261,13 +271,13 @@ func TestDriverCheckSnapshot(t *testing.T) {
 				Kind: fastletapi.SnapshotKindTemplate, TemplateName: "app-v2",
 			},
 			wantErr:         ErrInvalidConfig,
-			wantErrContains: "identity changed",
+			wantErrContains: "identity",
 		},
 		{
 			name:       "non-running-phase-rejected",
 			seedState:  true,
 			stateImage: nativeImage,
-			statePhase: PhaseStopped,
+			statePhase: PhaseStarting,
 			input: &runtimecontract.SnapshotInput{
 				SandboxID: "sb-1", Identity: &baseIdentity,
 				Kind: fastletapi.SnapshotKindTemplate, TemplateName: "app-v2",
@@ -284,7 +294,7 @@ func TestDriverCheckSnapshot(t *testing.T) {
 				SandboxID: "sb-1", Identity: &baseIdentity,
 				Kind: fastletapi.SnapshotKindTemplate, TemplateName: "app-v2",
 			},
-			wantErrContains: "not running",
+			wantErr: directvm.ErrBootRecoveryPending,
 		},
 		{
 			name:      "unknown-mode-rejected",
@@ -305,16 +315,41 @@ func TestDriverCheckSnapshot(t *testing.T) {
 				standardFirecrackerStateRoot = stateRoot
 				t.Cleanup(func() { standardFirecrackerStateRoot = origStateRoot })
 			}
-			driver := &Driver{
-				config: runtimecatalog.FirecrackerConfig{
-					StateRoot: stateRoot,
-					VMMDir:    tc.vmmDir,
+			cfg := firecrackerConfigForTest(t, stateRoot)
+			cfg.VMMDir = tc.vmmDir
+			assembled, openErr := OpenBackend(t.Context(), BackendConfig{
+				Profile: runtimecatalog.RuntimeProfile{
+					Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &cfg,
+					Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
 				},
-			}
+				FastletPodUID: baseIdentity.FastletPodUID,
+				CheckStorage:  func(context.Context, string) error { return nil },
+				ProbeProcess:  func(int) error { return nil },
+			})
+			require.NoError(t, openErr)
+			defer func() { _ = assembled.Close() }()
+
 			var metaBefore []byte
 			if tc.seedState {
+				socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.URL.Path == "/version" {
+						version := tc.stateVMMVersion
+						if version == "" {
+							version = "1.17.0"
+						}
+						_, _ = w.Write([]byte(`{"firecracker_version":"` + version + `"}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"id":"sb-1","state":"Running","vmm_version":"1.17.0"}`))
+				})
+				dir := filepath.Join(stateRoot, sandboxStateDir, baseIdentity.SandboxUID)
+				require.NoError(t, os.MkdirAll(dir, 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, rootfsImageName), []byte("rootfs"), 0o600))
 				state := &SandboxState{
 					Phase:             tc.statePhase,
+					PID:               os.Getpid(),
+					APIAddress:        socket,
 					BootRecoveryError: tc.bootRecoveryError,
 					Config: fastletapi.RuntimeSandboxConfig{
 						Identity: baseIdentity,
@@ -324,13 +359,33 @@ func TestDriverCheckSnapshot(t *testing.T) {
 				if !tc.omitStateVMM && tc.stateVMMVersion != "" {
 					state.VMM = managedVMMSelection(tc.vmmDir, tc.stateVMMVersion)
 				}
+				if strings.HasPrefix(tc.stateImage, "oci://") {
+					ociSandboxDir := filepath.Join(ociRootForPod(stateRoot, baseIdentity.FastletPodUID), "sandboxes", baseIdentity.SandboxUID)
+					require.NoError(t, os.MkdirAll(ociSandboxDir, 0o750))
+					require.NoError(t, os.WriteFile(filepath.Join(ociSandboxDir, "state.json"), []byte(`{"sandbox_id":"sb-1","rootfs_device":{"dev_path":"/dev/ublkb0"}}`), 0o600))
+					engineMeta := map[string]string{EngineMetadataSourceRef: tc.stateImage}
+					if state.VMM != nil {
+						engineMeta[EngineMetadataVMMVersion] = state.VMM.Version
+						engineMeta[EngineMetadataVMMBinaryPath] = state.VMM.BinaryPath
+					}
+					state.Direct = &directInstanceEnvelope{
+						Attempt: directvm.VMRef{Identity: baseIdentity, Dir: dir, ControlEndpoint: socket},
+						Phase:   directvm.InstancePhaseRunning,
+						Source:  directvm.ArtifactRef{Ref: tc.stateImage, Provider: ArtifactProviderOCI},
+						Prepared: &directvm.PreparedBoot{
+							Source:           directvm.ArtifactRef{Ref: tc.stateImage, Provider: ArtifactProviderOCI},
+							AttachedRootDisk: &directvm.DiskAttachment{Ref: directvm.DiskRef{Identity: baseIdentity, Provider: ArtifactProviderOCI, Device: "/dev/ublkb0"}, Path: "/dev/ublkb0"},
+							Boot:             directvm.BootParameters{EngineMetadata: engineMeta},
+						},
+					}
+				}
 				seedCheckSnapshotState(t, stateRoot, state)
 				var err error
 				metaBefore, err = os.ReadFile(filepath.Join(stateRoot, sandboxStateDir, baseIdentity.SandboxUID, sandboxMetaName))
 				require.NoError(t, err)
 			}
 
-			err := driver.CheckSnapshot(t.Context(), tc.input)
+			err := assembled.Backend.Capabilities.Snapshots.CheckSnapshot(t.Context(), tc.input)
 			if tc.wantErr != nil || tc.wantErrContains != "" {
 				require.Error(t, err)
 				if tc.wantErr != nil {

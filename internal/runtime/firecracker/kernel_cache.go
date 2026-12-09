@@ -55,12 +55,6 @@ func statRegularFileKey(path string) (fileStatKey, error) {
 	return fileKeyFromInfo(path, info)
 }
 
-// pinBootKernel binds source into target as an immutable private inode, caching
-// verified node kernels under stateRoot by file identity and hard-linking on hits.
-func (d *Driver) pinBootKernel(stateRoot, source, target string) (string, error) {
-	return pinBootKernelCached(&d.mu, &d.kernelCache, stateRoot, source, target)
-}
-
 func pinBootKernelCached(mu *sync.RWMutex, cache *map[string]cachedKernel, stateRoot, source, target string) (string, error) {
 	if stateRoot == "" {
 		return firecrackerconfig.PinKernel(source, target)

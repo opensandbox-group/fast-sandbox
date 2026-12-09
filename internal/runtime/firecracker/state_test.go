@@ -59,16 +59,25 @@ func TestListAndRemoveSandboxDirs(t *testing.T) {
 	second, err := ensureSandboxDir(root, "sandbox-2")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, sandboxStateDir, "not a valid id!"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, sandboxStateDir, ".removing-sandbox-3-deadbeef"), 0o750))
 
 	directories, err := listSandboxDirs(root)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{first, second}, directories)
 
+	require.NoError(t, os.WriteFile(filepath.Join(first, instanceRootfsName), []byte("rootfs"), 0o600))
 	require.NoError(t, removeSandboxDir(first))
 	_, err = os.Stat(first)
 	require.True(t, os.IsNotExist(err))
 	_, err = loadState(first)
 	require.True(t, os.IsNotExist(err))
+	// Repeating removal of an absent directory is idempotent and leaves no .removing-* residue.
+	require.NoError(t, removeSandboxDir(first))
+	entries, err := os.ReadDir(filepath.Join(root, sandboxStateDir))
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.NotContains(t, entry.Name(), ".removing-sandbox-1-")
+	}
 }
 
 func TestRemoveSandboxDirRefusesRoot(t *testing.T) {

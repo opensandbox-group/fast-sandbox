@@ -140,16 +140,16 @@ func TestPullImageFullChainE2E(t *testing.T) {
 	stateRoot := t.TempDir()
 	socketPath := startE2EAgent(t, stateRoot, store)
 
-	driver := newDriverFixture(t)
-	driver.driver.newAgentClient = func(string) (AgentClient, error) {
-		return NewAgentClient(socketPath, "tenant-a", "pod-1")
-	}
-	driver.driver.agentSocket = socketPath
+	agentClient, err := NewAgentClient(socketPath, "tenant-a", "pod-1")
+	require.NoError(t, err)
+	services := newFirecrackerBackendServices(BackendConfig{
+		AgentSocket: socketPath,
+		AgentClient: agentClient,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 
-	require.NoError(t, driver.driver.PullImage(context.Background(), e2eImage))
+	require.NoError(t, services.PullImage(context.Background(), e2eImage))
 
-	// The driver's existing resolveRootfsImage path consumes the pulled
-	// cache without any change.
+	// The existing resolveRootfsImage path consumes the pulled cache unchanged.
 	rootfs, err := resolveRootfsImage(stateRoot, e2eImage)
 	require.NoError(t, err)
 	payload, err := os.ReadFile(rootfs)
@@ -160,7 +160,7 @@ func TestPullImageFullChainE2E(t *testing.T) {
 	store.mu.Lock()
 	requestsBefore := len(store.requests)
 	store.mu.Unlock()
-	require.NoError(t, driver.driver.PullImage(context.Background(), e2eImage))
+	require.NoError(t, services.PullImage(context.Background(), e2eImage))
 	store.mu.Lock()
 	require.Equal(t, requestsBefore, len(store.requests))
 	store.mu.Unlock()
@@ -171,13 +171,14 @@ func TestPullImageE2ENotPublished(t *testing.T) {
 	stateRoot := t.TempDir()
 	socketPath := startE2EAgent(t, stateRoot, store)
 
-	driver := newDriverFixture(t)
-	driver.driver.newAgentClient = func(string) (AgentClient, error) {
-		return NewAgentClient(socketPath, "tenant-a", "pod-1")
-	}
-	driver.driver.agentSocket = socketPath
+	agentClient, err := NewAgentClient(socketPath, "tenant-a", "pod-1")
+	require.NoError(t, err)
+	services := newFirecrackerBackendServices(BackendConfig{
+		AgentSocket: socketPath,
+		AgentClient: agentClient,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 
-	err := driver.driver.PullImage(context.Background(), "registry.example.com/not-published:v1")
+	err = services.PullImage(context.Background(), "registry.example.com/not-published:v1")
 	require.ErrorIs(t, err, ErrImageNotReady)
 }
 

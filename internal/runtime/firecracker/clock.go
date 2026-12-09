@@ -49,13 +49,6 @@ func resumeSourceManifest(stateRoot, ociRoot string, state *SandboxState) (artif
 // budget.
 var clockSyncTimeout = 10 * time.Second
 
-func (d *Driver) syncGuestClock(ctx context.Context, state *SandboxState, manifest artifacts.VMManifest, client *Client) {
-	if state == nil {
-		return
-	}
-	_ = syncGuestClockForVM(ctx, state.Config.Identity.SandboxUID, state.PID, manifest.GuestControl, client)
-}
-
 func syncGuestClockForVM(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error {
 	if pid <= 0 || guestControl == nil || client == nil {
 		return nil

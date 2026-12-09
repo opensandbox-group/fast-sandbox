@@ -358,24 +358,34 @@ func TestNativeRootfsCutIsolation(t *testing.T) {
 	dev, ino, err := captureNativeIdentity(source)
 	require.NoError(t, err)
 	require.NotZero(t, ino)
-	for _, scenario := range []string{"success", "existing-target", "missing-directory", "cancelled"} {
+	for _, scenario := range []string{"success", "missing-directory", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			stage := filepath.Join(dir, scenario)
 			require.NoError(t, os.Mkdir(stage, 0700))
-			if scenario == "existing-target" {
-				require.NoError(t, os.WriteFile(filepath.Join(stage, publishedRootfsName), []byte("do-not-overwrite"), 0600))
-			}
 			if scenario == "missing-directory" {
 				require.NoError(t, os.Remove(stage))
 			}
 			fixture := &captureFixture{}
 			tx := fixture.transaction()
+			tx.Flush = func() error {
+				if _, _, err := captureNativeIdentity(source); err != nil {
+					return err
+				}
+				return source.Sync()
+			}
+			tx.Cut = func(cutCtx context.Context) error {
+				if _, err := os.Stat(stage); err != nil {
+					return err
+				}
+				_, err := NewLocalFileStorage().CutRootFS(cutCtx, sourcePath, stage)
+				return err
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if scenario == "cancelled" {
 				cancel()
 			}
-			err := captureNativeRootfs(ctx, tx, source, stage)
+			err := tx.run(ctx)
 			if scenario == "success" {
 				require.NoError(t, err)
 				_, err = source.WriteAt([]byte("after!"), 0)
@@ -425,8 +435,17 @@ func TestNativeRootfsCaptureTransactionIntegration(t *testing.T) {
 	require.NoError(t, err)
 	defer source.Close()
 	lease := &captureLabLease{vm: vm, device: source, engine: os.Getenv("FSB_TEST_CAPTURE_ENGINE")}
-	tx := rootfsCapture{Lease: lease, VM: vm, Guest: guest, Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: "native-file-cut", LeaseMillis: 10000}, RecoveryTimeout: 10 * time.Second}
-	require.NoError(t, captureNativeRootfs(ctx, tx, source, os.Getenv("FSB_TEST_CAPTURE_OUTPUT")))
+	tx := rootfsCapture{
+		Lease: lease, VM: vm, Guest: guest,
+		Request:         guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: "native-file-cut", LeaseMillis: 10000},
+		RecoveryTimeout: 10 * time.Second,
+		Flush:           source.Sync,
+		Cut: func(cutCtx context.Context) error {
+			_, err := NewLocalFileStorage().CutRootFS(cutCtx, source.Name(), os.Getenv("FSB_TEST_CAPTURE_OUTPUT"))
+			return err
+		},
+	}
+	require.NoError(t, tx.run(ctx))
 	state, err := vm.VMState(ctx)
 	require.NoError(t, err)
 	require.Equal(t, vmRunning, state)

@@ -595,6 +595,24 @@ func stateBundleImportPolicy(kind runtimecontract.StateKind) (maxBytes int64, mi
 
 // --- Backend support services (Cache, Image/Checkpoint Delivery, Admission, Probe, GC) ---
 
+const (
+	// defaultImageDeliveryAttemptTimeout bounds one background delivery
+	// attempt (image index + manifest + artifact set transfer).
+	defaultImageDeliveryAttemptTimeout = 30 * time.Minute
+
+	// defaultImageDeliveryFailureWindow keeps a failed delivery sticky so a
+	// polling worker observes the failure before triggering a fresh attempt.
+	defaultImageDeliveryFailureWindow = 30 * time.Second
+)
+
+// imageDelivery tracks the background delivery state of one artifact reference.
+type imageDelivery struct {
+	mu        sync.Mutex
+	inFlight  bool
+	failedErr error
+	failedAt  time.Time
+}
+
 var (
 	_ runtimecontract.ArtifactCache      = (*firecrackerBackendServices)(nil)
 	_ runtimecontract.ImageDelivery      = (*firecrackerBackendServices)(nil)

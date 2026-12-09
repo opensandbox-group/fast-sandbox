@@ -10,7 +10,7 @@ Fast Sandbox owns:
 
 - Sandbox lifecycle state, identity, and placement;
 - Pool capacity and fixed per-Sandbox resources;
-- runtime creation through RuntimeDriver implementations;
+- runtime creation through runtime Backend implementations;
 - per-Sandbox private networking and access handles;
 - Infra Component injection and readiness;
 - endpoint resolution, route credentials, and transparent proxying;
@@ -28,7 +28,7 @@ flowchart LR
   RC["Reconcilers<br/>leader-elected"]
   SP["Sandbox Proxy<br/>multi-active"]
   FPOD["Fastlet Pod<br/>Fastlet + Fastlet Proxy"]
-  Driver["RuntimeDriver"]
+  Backend["Runtime Backend"]
   Runtime["runc / gVisor / Kata / Firecracker"]
   Infra["Private network<br/>Infra Components"]
   Janitor["NodeJanitor<br/>per node"]
@@ -41,7 +41,7 @@ flowchart LR
   RC -->|"authenticated inspect / delete / drain"| FPOD
   Client -->|"component protocol"| SP
   SP -->|"authenticated route"| FPOD
-  FPOD --> Driver --> Runtime --> Infra
+  FPOD --> Backend --> Runtime --> Infra
   Janitor -->|"orphan cleanup"| Runtime
 ```
 
@@ -98,10 +98,10 @@ flowchart TB
   subgraph Pod["Fastlet Pod"]
     Control["Fastlet<br/>lifecycle control"]
     Proxy["Fastlet Proxy<br/>data traffic"]
-    Driver["RuntimeDriver<br/>runc / gVisor / Kata / Firecracker"]
+    Backend["Runtime Backend<br/>containerd / DirectVM (Firecracker)"]
     Sandboxes["Sandbox 1 ... N"]
 
-    Control --> Driver --> Sandboxes
+    Control --> Backend --> Sandboxes
     Proxy --> Sandboxes
   end
 ```
@@ -125,7 +125,7 @@ internal/
   controlplane/          Fast-Path, reconcilers, assignment, placement
   dataplane/             shared contract, route auth, both proxies
   fastlet/               admission, lifecycle, network, Infra, cache, server
-  runtime/               neutral contract, factory, containerd, Firecracker
+  runtime/               neutral contract, factory, containerd, DirectVM, Firecracker
   sandbox/               in-Sandbox supervisor
   catalog/               platform-owned Runtime profiles and Infra helpers
   protocol/fastlet/      Controller-to-Fastlet control protocol

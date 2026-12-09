@@ -15,13 +15,10 @@ import (
 // Covers the skip paths that must not touch the VMM client (a nil client
 // proves no dial was attempted).
 func TestSyncGuestClockSkipsUncalibratableInstants(t *testing.T) {
-	d := &Driver{}
-	state := &SandboxState{PID: 1}
-	state.Config.Identity.SandboxUID = "sandbox-uid"
 	manifest := artifacts.VMManifest{GuestControl: &artifacts.VMGuestControl{Port: 1234}}
-	d.syncGuestClock(t.Context(), state, artifacts.VMManifest{}, nil)
-	d.syncGuestClock(t.Context(), nil, manifest, nil)
-	d.syncGuestClock(t.Context(), &SandboxState{}, manifest, nil)
+	_ = syncGuestClockForVM(t.Context(), "sandbox-uid", 1, nil, nil)
+	_ = syncGuestClockForVM(t.Context(), "sandbox-uid", 0, manifest.GuestControl, nil)
+	_ = syncGuestClockForVM(t.Context(), "sandbox-uid", 1, manifest.GuestControl, nil)
 }
 
 // TestSyncGuestClockBoundsStalledVMM proves the whole calibration is
@@ -57,7 +54,7 @@ func TestSyncGuestClockBoundsStalledVMM(t *testing.T) {
 	t.Cleanup(func() { clockSyncTimeout = previous })
 
 	started := time.Now()
-	(&Driver{}).syncGuestClock(t.Context(), state, manifest, NewClient(listener.Addr().String()))
+	_ = syncGuestClockForVM(t.Context(), state.Config.Identity.SandboxUID, state.PID, manifest.GuestControl, NewClient(listener.Addr().String()))
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("stalled VMM held the sync for %v (budget %v)", elapsed, budget)
 	}

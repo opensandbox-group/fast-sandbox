@@ -1,11 +1,14 @@
 package firecracker
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"fast-sandbox/internal/artifacts"
@@ -140,12 +143,6 @@ func metaPath(directory string) string {
 	return filepath.Join(directory, sandboxMetaName)
 }
 
-// saveState replaces meta.json atomically and syncs both file and parent
-// directory for committed or terminal runtime state transitions.
-func saveState(directory string, state *SandboxState) error {
-	return writeSandboxState(directory, state, true)
-}
-
 // saveStateAtomic replaces meta.json atomically (temp + rename) without fsync
 // for intermediate PhaseStarting progress records on the create hot path.
 func saveStateAtomic(directory string, state *SandboxState) error {
@@ -204,16 +201,34 @@ func loadState(directory string) (*SandboxState, error) {
 	return &state, nil
 }
 
-// removeSandboxDir removes the Sandbox state directory and everything under it.
+// removeSandboxDir atomically hides the Sandbox state directory under a
+// dot-prefixed sibling name before removing its contents so a crash midway
+// through os.RemoveAll never leaves a half-deleted <uid> directory without
+// meta.json alongside surviving rootfs files.
 func removeSandboxDir(directory string) error {
-	if directory == "" || filepath.Base(directory) == sandboxStateDir {
+	cleaned := filepath.Clean(directory)
+	if directory == "" || cleaned == "." || cleaned == string(filepath.Separator) || filepath.Base(cleaned) == sandboxStateDir {
 		return fmt.Errorf("%w: refusing to remove %q", ErrInvalidConfig, directory)
 	}
-	return os.RemoveAll(directory)
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("generate sandbox removal suffix: %w", err)
+	}
+	trashPath := filepath.Join(
+		filepath.Dir(cleaned),
+		fmt.Sprintf(".removing-%s-%s", filepath.Base(cleaned), hex.EncodeToString(nonce[:])),
+	)
+	if err := os.Rename(cleaned, trashPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return os.RemoveAll(cleaned)
+	}
+	return os.RemoveAll(trashPath)
 }
 
 // listSandboxDirs returns the managed Sandbox state directories, skipping
-// entries that fail to parse as Sandbox IDs.
+// hidden staging/removal directories and entries that fail to parse as Sandbox IDs.
 func listSandboxDirs(stateRoot string) ([]string, error) {
 	base := filepath.Join(stateRoot, sandboxStateDir)
 	entries, err := os.ReadDir(base)
@@ -225,7 +240,7 @@ func listSandboxDirs(stateRoot string) ([]string, error) {
 	}
 	directories := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
 		if err := validateSandboxID(entry.Name()); err != nil {

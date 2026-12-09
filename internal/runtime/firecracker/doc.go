@@ -24,9 +24,7 @@
 //
 // Networking comes from the pre-provisioned Fastlet slot (GuestVMNetNSDriver),
 // image pulls and device leases optionally delegate to the node-level
-// firecracker runtime-agent over UDS (agent_wiring.go), and OpenBackend
+// firecracker runtime-agent over UDS (agent_client.go), and OpenBackend
 // returns an independently wired ProbeFunc alongside a single idempotent Close
-// that terminates tracked microVMs and stops the image cache GC worker. The
-// legacy Driver remains in place during the staged FSEP-0006 migration until
-// factory and cmd/fastlet switch to OpenBackend.
+// that terminates tracked microVMs and stops the image cache GC worker.
 package firecracker

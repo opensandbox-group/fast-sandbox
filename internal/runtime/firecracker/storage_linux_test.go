@@ -18,15 +18,10 @@ func TestStateRootStorageXFS(t *testing.T) {
 	dir, err := os.MkdirTemp(root, ".startup-storage-test-")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	fixture := newDriverFixture(t)
-	profile := fixture.driver.profile
-	config := *profile.Firecracker
-	config.StateRoot = dir
-	profile.Firecracker = &config
-	driver, err := New(profile)
+	profile := testFirecrackerProfile(dir, "")
+	assembled, err := OpenBackend(context.Background(), BackendConfig{Profile: profile})
 	require.NoError(t, err)
-	require.NoError(t, driver.Initialize(context.Background(), ""))
-	t.Cleanup(func() { _ = driver.Close() })
+	t.Cleanup(func() { _ = assembled.Close() })
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries, "real clone check must clean up its probe")
@@ -54,21 +49,17 @@ func TestStateRootStorageRealFilesystem(t *testing.T) {
 	if fsType == "xfs" {
 		t.Skip("non-XFS rejection test requires a non-XFS temporary directory")
 	}
-	// Exercise the production New/Initialize wiring, not an injected check.
+	// Exercise the production OpenBackend wiring, not an injected check.
 	for _, enabled := range []string{"false", "true"} {
 		t.Run("oci="+enabled, func(t *testing.T) {
 			t.Setenv("FAST_SANDBOX_OCI_ENABLED", enabled)
-			fixture := newDriverFixture(t)
-			driver, err := New(fixture.driver.profile)
-			require.NoError(t, err)
-			err = driver.Initialize(context.Background(), "")
+			profile := testFirecrackerProfile(t.TempDir(), "")
+			assembled, err := OpenBackend(context.Background(), BackendConfig{Profile: profile})
 			if enabled == "true" {
 				require.NoError(t, err)
-				require.True(t, driver.initialized)
-				t.Cleanup(func() { _ = driver.Close() })
+				t.Cleanup(func() { _ = assembled.Close() })
 			} else {
 				require.ErrorContains(t, err, "must use XFS with reflink=1")
-				require.False(t, driver.initialized)
 			}
 		})
 	}

@@ -94,14 +94,14 @@ func TestAgentPullFeedsDriverCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, artifacts["rootfs.ext4"], content)
 
-	// A second pull is a no-op for the store, and the driver's idempotent
+	// A second pull is a no-op for the store, and the backend's idempotent
 	// PullImage also sees the image as ready.
 	require.NoError(t, client.PullImage(context.Background(), stateRoot, image))
-	driver := &Driver{config: firecrackerConfigForTest(t, stateRoot)}
-	require.NoError(t, driver.PullImage(context.Background(), image))
+	services := newFirecrackerBackendServices(BackendConfig{}, firecrackerConfigForTest(t, stateRoot), "")
+	require.NoError(t, services.PullImage(context.Background(), image))
 
 	t.Run("placement prefers the pulled image cache", func(t *testing.T) {
-		tracker := fastletcache.NewTracker(driver, "boot-cached", fastletcache.DefaultMaxInventory)
+		tracker := fastletcache.NewTracker(services, "boot-cached", fastletcache.DefaultMaxInventory)
 		snapshot, err := tracker.Snapshot(context.Background(), fastletapi.CacheCursor{ForceFull: true})
 		require.NoError(t, err)
 		require.True(t, snapshot.Complete)

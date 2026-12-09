@@ -163,26 +163,6 @@ func listCachedImages(stateRoot string) ([]string, error) {
 // is the VM root drive.
 const instanceRootfsName = "rootfs.img"
 
-// prepareInstanceRootfs copies the cached rootfs image into the Sandbox state
-// directory so the VM root drive is writable without mutating the cache. A
-// reflink (CoW) copy shares extents with the cache and leaves no dirty pages,
-// avoiding full dirty writeback on the first fsync from Infra delivery or the VM.
-func prepareInstanceRootfs(ctx context.Context, storage *LocalFileStorage, stateRoot, image, instanceDir string) (string, error) {
-	cached, err := resolveRootfsImage(stateRoot, image)
-	if err != nil {
-		return "", err
-	}
-	if storage == nil {
-		storage = defaultLocalFileStorage
-	}
-	return storage.Prepare(ctx, filepath.Join(instanceDir, instanceRootfsName), cached)
-}
-
-func copyReflinkOrCopy(source, target string) error {
-	_, err := defaultLocalFileStorage.Prepare(context.Background(), target, source)
-	return err
-}
-
 func copyFile(source, target string) error {
 	return copyFileContext(context.Background(), source, target, writableDiskFileMode)
 }
@@ -288,49 +268,4 @@ func validImageDigest(name string) bool {
 		}
 	}
 	return true
-}
-
-// ListImages implements RuntimeArtifactCache over the converted-image cache.
-func (d *Driver) ListImages(_ context.Context) ([]string, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return listCachedImages(d.config.StateRoot)
-}
-
-// PullImage defers OCI preparation to fsb-vm and ensures native images are
-// present in the local cache. With a
-// runtime-agent configured, the pull proxies to the agent's PinImage (the
-// node-level pull chain image -> index -> manifest -> digest-verified
-// cache); an unreachable agent degrades to the local cache check so warm
-// images never depend on agent availability. Conversion is out of band; an
-// unconverted reference is reported as ErrImageNotReady instead of blocking
-// the create path.
-func (d *Driver) PullImage(ctx context.Context, image string) error {
-	if err := validateOCISupport(image); err != nil {
-		return err
-	}
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
-		return d.prewarmOCI(ctx, image)
-	}
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	d.mu.RUnlock()
-	client, err := d.agentClientOrNil()
-	if err == nil && client != nil {
-		if _, err := client.PinImage(ctx, d.warmPullRequestID(image), image); err != nil {
-			if errors.Is(err, errAgentUnreachable) {
-				// The agent is absent: fall through to the local cache.
-			} else {
-				return err
-			}
-		} else {
-			d.touchImage(image)
-			return nil
-		}
-	}
-	if _, err := resolveRootfsImage(stateRoot, image); err != nil {
-		return err
-	}
-	d.touchImage(image)
-	return nil
 }
