@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,17 @@ import (
 	"fast-sandbox/internal/runtime/directvm"
 )
 
+func testBudgetEffectiveFree(b *spillBudget, root string) (effectiveFree, inflightBytes int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	inflightBytes = b.inflightRemainingLocked()
+	effectiveFree = b.freeBytesFn(root) - inflightBytes
+	if effectiveFree < 0 {
+		effectiveFree = 0
+	}
+	return effectiveFree, inflightBytes
+}
+
 func TestSpillBudgetUnit(t *testing.T) {
 	const GiB = int64(1 << 30)
 
@@ -30,14 +42,14 @@ func TestSpillBudgetUnit(t *testing.T) {
 		free.Store(10 * GiB)
 		budget := newSpillBudget(4, 30*time.Millisecond, func(string) int64 { return free.Load() }, func(string) int64 { return 10 * GiB })
 
-		resA, err := budget.acquire(t.Context(), true, spillRoot, filepath.Join(spillRoot, "snap-a"), 6*GiB)
+		resA, err := budget.acquire(t.Context(), true, spillRoot, 6*GiB)
 		require.NoError(t, err)
 		require.True(t, resA.spilled)
 		require.Equal(t, 1, resA.inflightCount)
 		require.Equal(t, 6*GiB, resA.inflightBytes)
 
 		// Second request needs 6 GiB while only 4 GiB remains; waits briefly then falls back.
-		resB, err := budget.acquire(t.Context(), true, spillRoot, filepath.Join(spillRoot, "snap-b"), 6*GiB)
+		resB, err := budget.acquire(t.Context(), true, spillRoot, 6*GiB)
 		require.NoError(t, err)
 		assert.False(t, resB.spilled)
 		assert.Equal(t, "insufficient_capacity", resB.fallbackReason)
@@ -46,7 +58,7 @@ func TestSpillBudgetUnit(t *testing.T) {
 
 		// Releasing A frees its in-flight reservation so C can spill immediately.
 		resA.reservation.Release()
-		resC, err := budget.acquire(t.Context(), true, spillRoot, filepath.Join(spillRoot, "snap-c"), 6*GiB)
+		resC, err := budget.acquire(t.Context(), true, spillRoot, 6*GiB)
 		require.NoError(t, err)
 		assert.True(t, resC.spilled)
 		assert.Empty(t, resC.fallbackReason)
@@ -58,7 +70,7 @@ func TestSpillBudgetUnit(t *testing.T) {
 		budget := newSpillBudget(4, 10*time.Second, func(string) int64 { return 4 * GiB }, func(string) int64 { return 4 * GiB })
 
 		started := time.Now()
-		res, err := budget.acquire(t.Context(), true, spillRoot, filepath.Join(spillRoot, "snap-big"), 6*GiB)
+		res, err := budget.acquire(t.Context(), true, spillRoot, 6*GiB)
 		require.NoError(t, err)
 		defer res.reservation.Release()
 
@@ -71,13 +83,13 @@ func TestSpillBudgetUnit(t *testing.T) {
 		spillRoot := t.TempDir()
 		budget := newSpillBudget(4, 5*time.Second, func(string) int64 { return 10 * GiB }, func(string) int64 { return 10 * GiB })
 
-		resA, err := budget.acquire(t.Context(), true, spillRoot, filepath.Join(spillRoot, "snap-a"), 6*GiB)
+		resA, err := budget.acquire(t.Context(), true, spillRoot, 6*GiB)
 		require.NoError(t, err)
 		require.True(t, resA.spilled)
 
 		done := make(chan spillAcquireResult, 1)
 		go func() {
-			r, acqErr := budget.acquire(t.Context(), true, spillRoot, filepath.Join(spillRoot, "snap-b"), 6*GiB)
+			r, acqErr := budget.acquire(t.Context(), true, spillRoot, 6*GiB)
 			require.NoError(t, acqErr)
 			done <- r
 		}()
@@ -104,7 +116,7 @@ func TestSpillBudgetUnit(t *testing.T) {
 
 		done := make(chan spillAcquireResult, 1)
 		go func() {
-			r, acqErr := budget.acquire(t.Context(), true, spillRoot, filepath.Join(spillRoot, "snap-b"), 6*GiB)
+			r, acqErr := budget.acquire(t.Context(), true, spillRoot, 6*GiB)
 			require.NoError(t, acqErr)
 			done <- r
 		}()
@@ -124,34 +136,51 @@ func TestSpillBudgetUnit(t *testing.T) {
 		}
 	})
 
-	t.Run("subtracts_on_disk_bytes_to_avoid_double_counting", func(t *testing.T) {
+	t.Run("ignores_stale_files_until_tracking_enabled_then_avoids_double_counting", func(t *testing.T) {
 		spillRoot := t.TempDir()
 		spillDir := filepath.Join(spillRoot, "snap-active")
 		require.NoError(t, os.MkdirAll(spillDir, 0o750))
 
+		// Seed a stale dump file left by a prior failed attempt before acquiring.
+		memPath := filepath.Join(spillDir, jailedDumpMemoryName)
+		require.NoError(t, os.WriteFile(memPath, make([]byte, 4<<20), 0o600))
+		_, staleAllocated, err := artifacts.AllocatedFileBytes(memPath)
+		require.NoError(t, err)
+		require.Greater(t, staleAllocated, int64(0))
+
 		const total = int64(20 << 20) // 20 MiB
 		const need = int64(10 << 20)  // 10 MiB
 		var free atomic.Int64
-		free.Store(total)
+		free.Store(total - staleAllocated)
 
 		budget := newSpillBudget(4, time.Second, func(string) int64 { return free.Load() }, func(string) int64 { return total })
-		res, err := budget.acquire(t.Context(), true, spillRoot, spillDir, need)
+		res, err := budget.acquire(t.Context(), true, spillRoot, need)
 		require.NoError(t, err)
 		defer res.reservation.Release()
 
-		effBefore, inflightBefore, _ := budget.effectiveFree(spillRoot)
-		assert.Equal(t, total-need, effBefore)
-		assert.Equal(t, need, inflightBefore)
+		// Before stale targets are unlinked and EnableOnDiskTracking is called,
+		// stale blocks must NOT be subtracted from the reservation (prevents double credit).
+		effBeforeUnlink, inflightBeforeUnlink := testBudgetEffectiveFree(budget, spillRoot)
+		assert.Equal(t, need, inflightBeforeUnlink, "stale blocks must not reduce in-flight reservation before unlink")
+		assert.Equal(t, total-staleAllocated-need, effBeforeUnlink)
 
-		// Write 4 MiB into dump-memory.snap and reflect the exact allocated bytes in statfs free.
-		memPath := filepath.Join(spillDir, jailedDumpMemoryName)
+		// Unlink stale dump, reflect freed space in statfs, then enable on-disk tracking.
+		require.NoError(t, os.Remove(memPath))
+		free.Store(total)
+		res.reservation.EnableOnDiskTracking(spillDir)
+
+		effClean, inflightClean := testBudgetEffectiveFree(budget, spillRoot)
+		assert.Equal(t, total-need, effClean)
+		assert.Equal(t, need, inflightClean)
+
+		// Write 4 MiB of fresh dump output and reflect the exact allocated bytes in statfs free.
 		require.NoError(t, os.WriteFile(memPath, make([]byte, 4<<20), 0o600))
 		_, allocated, err := artifacts.AllocatedFileBytes(memPath)
 		require.NoError(t, err)
 		require.Greater(t, allocated, int64(0))
 		free.Store(total - allocated)
 
-		effDuring, inflightDuring, _ := budget.effectiveFree(spillRoot)
+		effDuring, inflightDuring := testBudgetEffectiveFree(budget, spillRoot)
 		assert.Equal(t, total-need, effDuring, "effective free must stay constant as bytes transition from reserved to on-disk")
 		assert.Equal(t, need-allocated, inflightDuring)
 	})
@@ -159,13 +188,13 @@ func TestSpillBudgetUnit(t *testing.T) {
 	t.Run("honors_context_cancellation_while_waiting", func(t *testing.T) {
 		budget := newSpillBudget(1, 5*time.Second, func(string) int64 { return 10 * GiB }, func(string) int64 { return 10 * GiB })
 
-		resA, err := budget.acquire(t.Context(), false, "", "", 0)
+		resA, err := budget.acquire(t.Context(), false, "", 0)
 		require.NoError(t, err)
 		defer resA.reservation.Release()
 
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 		defer cancel()
-		_, err = budget.acquire(ctx, false, "", "", 0)
+		_, err = budget.acquire(ctx, false, "", 0)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 }
@@ -545,23 +574,19 @@ func TestVMMEngineFallbackRechecksStateRootBeforePause(t *testing.T) {
 		APIAddress: sock,
 	}))
 
-	// First SpillFree call (precheck) sees ample space (so StateRoot only needs 2*RAM + 512Mi = 1536 MiB).
-	// Subsequent SpillFree calls (during acquire) see 0 free space, forcing fallback to StateRoot (needs 3*RAM + 512Mi = 2048 MiB).
-	var spillChecks atomic.Int32
+	// Total /spill capacity can fit the dump (so precheck optimistically sizes
+	// StateRoot for spillDirect: 2*RAM + 512Mi = 1536 MiB), while live free
+	// /spill stays 0 through SpillBudgetWait, forcing fallback to StateRoot
+	// (needs 3*RAM + 512Mi = 2048 MiB) which must be rejected before Pause.
 	engine := NewVMMEngine(VMMEngineConfig{
 		Config:               testVMMConfig(stateRoot),
 		PodUID:               "pod-fallback",
 		OCIRoot:              ociRoot,
 		SnapshotFree:         func(string) int64 { return 2*memBytes + (512 << 20) + (16 << 20) },
 		SnapshotCapacityWait: 10 * time.Millisecond,
-		SpillFree: func(string) int64 {
-			if spillChecks.Add(1) == 1 {
-				return 10 << 30
-			}
-			return 0
-		},
-		SpillTotal:      func(string) int64 { return 10 << 30 },
-		SpillBudgetWait: 15 * time.Millisecond,
+		SpillFree:            func(string) int64 { return 0 },
+		SpillTotal:           func(string) int64 { return 10 << 30 },
+		SpillBudgetWait:      15 * time.Millisecond,
 	})
 
 	spec := directvm.CaptureSpec{
@@ -578,6 +603,114 @@ func TestVMMEngineFallbackRechecksStateRootBeforePause(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 	assert.Equal(t, int32(0), pauseCalls.Load(), "fallback StateRoot shortage must reject before pausing the VM")
+}
+
+func TestVMMEngineTransientSpillSaturationWaitsInsteadOfEarlyStateRootReject(t *testing.T) {
+	origDistinct := distinctFilesystems
+	distinctFilesystems = func(a, b string) bool { return a != "" && b != "" && a != b }
+	defer func() { distinctFilesystems = origDistinct }()
+
+	stateRoot := t.TempDir()
+	spillRoot := t.TempDir()
+	t.Setenv(snapshotSpillDirEnv, spillRoot)
+	ociRoot := ociRootForPod(stateRoot, "pod-wait-spill")
+
+	uid := "sb-oci-wait-spill"
+	dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	device := filepath.Join(dir, rootfsDeviceName)
+	require.NoError(t, os.WriteFile(device, []byte("dev"), 0o640))
+
+	// Seed full OCI sandbox files so Capture succeeds end-to-end once /spill clears.
+	home := filepath.Join(ociRoot, "sandboxes", uid)
+	upperDir := filepath.Join(home, "upper")
+	mntDir := filepath.Join(home, "mnt")
+	require.NoError(t, os.MkdirAll(upperDir, 0o750))
+	require.NoError(t, os.MkdirAll(mntDir, 0o750))
+	upperData := filepath.Join(upperDir, "writable_data")
+	upperIndex := filepath.Join(upperDir, "writable_index")
+	require.NoError(t, os.WriteFile(upperData, []byte("upper-data"), 0o600))
+	require.NoError(t, os.WriteFile(upperIndex, []byte("upper-index"), 0o600))
+	obdRaw, err := json.Marshal(map[string]any{
+		"repoBlobUrl": "https://r.example/v2/templates/base/blobs",
+		"lowers":      []map[string]any{{"digest": "sha256:" + strings.Repeat("1", 64), "size": 4096}},
+		"upper":       map[string]string{"data": upperData, "index": upperIndex},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "rootfs.config.v1.json"), obdRaw, 0o600))
+	ociStateRaw, err := json.Marshal(map[string]any{
+		"format_version":     2,
+		"sandbox_id":         uid,
+		"phase":              "running",
+		"rootfs_ref":         "r.example/templates/base:v1",
+		"rootfs_base_layers": 1,
+		"rootfs_device": map[string]any{
+			"config":   filepath.Join(home, "rootfs.config.v1.json"),
+			"dev_id":   42,
+			"dev_path": device,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "state.json"), ociStateRaw, 0o600))
+	manifestRaw, err := json.Marshal(testBootManifestDoc(t, false, nil))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(mntDir, snapshotManifestName), manifestRaw, 0o600))
+
+	sock, _, resumedCalls := startSnapshotHookFakeVMM(t, nil)
+	id := testIdentity(uid)
+	const memBytes = int64(512 << 20)
+	require.NoError(t, saveState(dir, &SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "oci://registry.example/ns/app:v1"},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "512Mi", PIDs: 256},
+		},
+		Phase:            PhaseRunning,
+		PID:              6002,
+		APIAddress:       sock,
+		BootKernelSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}))
+
+	// StateRoot fits spillDirect (2*RAM + 512Mi) but NOT StateRoot-only fallback (3*RAM + 512Mi).
+	// /spill total is 1 GiB (fits one 512Mi dump needing 640 MiB), initially saturated by
+	// another in-flight reservation that releases after 40ms.
+	const spillTotal = int64(1 << 30)
+	engine := NewVMMEngine(VMMEngineConfig{
+		Config:               testVMMConfig(stateRoot),
+		PodUID:               "pod-wait-spill",
+		OCIRoot:              ociRoot,
+		UpperCopyPolicy:      &upperCopyPolicy{},
+		SnapshotFree:         func(string) int64 { return 2*memBytes + (512 << 20) + (32 << 20) },
+		SnapshotCapacityWait: 15 * time.Millisecond,
+		SpillFree:            func(string) int64 { return spillTotal },
+		SpillTotal:           func(string) int64 { return spillTotal },
+		MaxConcurrentDumps:   4,
+		SpillBudgetWait:      2 * time.Second,
+	})
+
+	holder, err := engine.spillBudget.acquire(t.Context(), true, spillRoot, spillNeedBytes(memBytes))
+	require.NoError(t, err)
+	require.True(t, holder.spilled)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		holder.reservation.Release()
+	}()
+
+	spec := directvm.CaptureSpec{
+		VM:           directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: sock},
+		SnapshotID:   "snap-oci-wait-spill",
+		Mode:         fastletapi.SnapshotModeFull,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tmpl-oci",
+		Disk:         directvm.DiskAttachment{Ref: directvm.DiskRef{Identity: id, Path: device, Provider: ArtifactProviderOCI}, Path: device},
+		StagingDir:   filepath.Join(stateRoot, snapshotStagingDir, "snap-oci-wait-spill"),
+	}
+
+	artifact, err := engine.Capture(t.Context(), spec)
+	require.NoError(t, err, "transient /spill saturation must wait for spill budget instead of failing early on StateRoot-only footprint")
+	assert.Equal(t, int32(1), resumedCalls.Load())
+	require.NotNil(t, artifact.StateFiles)
+	assert.True(t, isPathWithinDir(artifact.StateFiles.MemoryPath, spillRoot), "capture should spillDirect after waiting, got %s", artifact.StateFiles.MemoryPath)
 }
 
 func TestArtifactStoreNotifiesSpillFreed(t *testing.T) {

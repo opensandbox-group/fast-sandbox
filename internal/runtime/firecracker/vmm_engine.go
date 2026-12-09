@@ -201,12 +201,11 @@ func (e *VMMEngine) NotifySpillFreed() {
 	}
 }
 
-func (e *VMMEngine) spillEffectiveFree(root string) int64 {
+func (e *VMMEngine) spillPrecheckCapacity(root string) int64 {
 	if e == nil || e.spillBudget == nil {
 		return stagingFree(root)
 	}
-	free, _, _ := e.spillBudget.effectiveFree(root)
-	return free
+	return e.spillBudget.potentialCapacity(root)
 }
 
 // Start launches a cold-boot or RootfsOnly Firecracker microVM, verifies the
@@ -1029,7 +1028,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		assumedSpillDirect bool
 		precheckMemBytes   int64
 	)
-	if need, spillDirectAssumed, memBytes, fpErr := dumpFootprintForCapture(e.cfg.Config.StateRoot, e.ociRoot, plan, e.cfg.Stat, e.spillEffectiveFree); fpErr == nil {
+	if need, spillDirectAssumed, memBytes, fpErr := dumpFootprintForCapture(e.cfg.Config.StateRoot, e.ociRoot, plan, e.cfg.Stat, e.spillPrecheckCapacity); fpErr == nil {
 		precheckNeed = need
 		assumedSpillDirect = spillDirectAssumed
 		precheckMemBytes = memBytes
@@ -1178,7 +1177,7 @@ func (e *VMMEngine) acquireFullDumpSlot(ctx context.Context, plan *dumpPlan, sta
 		}
 	}
 
-	acquired, err := e.spillBudget.acquire(ctx, wantSpill, plan.spillRoot, candidateSpillDir, need)
+	acquired, err := e.spillBudget.acquire(ctx, wantSpill, plan.spillRoot, need)
 	if err != nil {
 		return spillAcquireResult{}, "", err
 	}
@@ -1192,7 +1191,7 @@ func (e *VMMEngine) acquireFullDumpSlot(ctx context.Context, plan *dumpPlan, sta
 			// Release the spill-byte reservation and re-acquire a plain dump
 			// slot so fallback to StateRoot never holds phantom spill bytes.
 			acquired.reservation.Release()
-			acquired, err = e.spillBudget.acquire(ctx, false, "", "", 0)
+			acquired, err = e.spillBudget.acquire(ctx, false, "", 0)
 			if err != nil {
 				return spillAcquireResult{}, "", err
 			}
@@ -1205,6 +1204,36 @@ func (e *VMMEngine) acquireFullDumpSlot(ctx context.Context, plan *dumpPlan, sta
 			"spillRoot", plan.spillRoot, "needBytes", need, "waitMs", acquired.waitDuration.Milliseconds(), "reason", acquired.fallbackReason)
 	}
 	return acquired, spillDir, nil
+}
+
+func (e *VMMEngine) recheckFallbackStateRootCapacity(
+	ctx context.Context,
+	acquired *spillAcquireResult,
+	precheckNeed, precheckMemBytes int64,
+	assumedSpillDirect *bool,
+) error {
+	if !*assumedSpillDirect || precheckMemBytes <= 0 {
+		return nil
+	}
+	// Release the dump slot before waiting on StateRoot GC/reclaim so
+	// fallback checks never pin a concurrent dump slot or pause the VM.
+	acquired.reservation.Release()
+	if capErr := ensureStagingSpaceWith(ctx, e.cfg.Config.StateRoot, precheckNeed+precheckMemBytes, e.cfg.SnapshotFree, e.cfg.SnapshotCapacityWait, e.cfg.TriggerImageGC, e.cfg.ReclaimCheckpointBlobs); capErr != nil {
+		return capErr
+	}
+	fallbackReason := acquired.fallbackReason
+	waitBefore := acquired.waitDuration
+	next, acqErr := e.spillBudget.acquire(ctx, false, "", 0)
+	if acqErr != nil {
+		return acqErr
+	}
+	next.waitDuration += waitBefore
+	if next.fallbackReason == "" {
+		next.fallbackReason = fallbackReason
+	}
+	*acquired = next
+	*assumedSpillDirect = false
+	return nil
 }
 
 func (e *VMMEngine) dumpFullSnapshotWindow(
@@ -1225,24 +1254,9 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	}
 	defer releaseDumpSlot()
 
-	// If admission discounted StateRoot by 1×RAM assuming spillDirect, but a
-	// concurrent dump forced fallback to StateRoot, re-verify full StateRoot
-	// headroom BEFORE pausing the VM (and without holding a dump slot across
-	// GC/reclaim waits).
-	if assumedSpillDirect && spillDir == "" && precheckMemBytes > 0 {
-		releaseDumpSlot()
-		if capErr := ensureStagingSpaceWith(ctx, e.cfg.Config.StateRoot, precheckNeed+precheckMemBytes, e.cfg.SnapshotFree, e.cfg.SnapshotCapacityWait, e.cfg.TriggerImageGC, e.cfg.ReclaimCheckpointBlobs); capErr != nil {
+	if spillDir == "" {
+		if capErr := e.recheckFallbackStateRootCapacity(ctx, &acquired, precheckNeed, precheckMemBytes, &assumedSpillDirect); capErr != nil {
 			return capErr
-		}
-		fallbackReason := acquired.fallbackReason
-		waitBefore := acquired.waitDuration
-		acquired, err = e.spillBudget.acquire(ctx, false, "", "", 0)
-		if err != nil {
-			return err
-		}
-		acquired.waitDuration += waitBefore
-		if acquired.fallbackReason == "" {
-			acquired.fallbackReason = fallbackReason
 		}
 	}
 
@@ -1259,9 +1273,15 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		if acquired.fallbackReason == "" {
 			acquired.fallbackReason = "jail_spill_invisible"
 		}
+		if capErr := e.recheckFallbackStateRootCapacity(ctx, &acquired, precheckNeed, precheckMemBytes, &assumedSpillDirect); capErr != nil {
+			return capErr
+		}
 	}
 	if err := unlinkStaleDumpTargets(plan, targets.vmstateTarget, targets.memoryTarget, targets.spillDir, targets.jailDumpDir); err != nil {
 		return err
+	}
+	if plan.spilled && targets.spillDir != "" {
+		acquired.reservation.EnableOnDiskTracking(targets.spillDir)
 	}
 	snapParent := resolveDiffSnapshotParentFor(e.ociRoot, plan, state, isOCI, targets.spillDir, targets.jailDumpDir)
 

@@ -133,21 +133,18 @@ func spillNeedBytes(memBytes int64) int64 {
 	return memBytes + memBytes/8 + (64 << 20)
 }
 
-// effectiveFree returns the live free bytes on root minus the unwritten tail of
-// all currently in-flight spill dumps, together with current in-flight metrics.
-func (b *spillBudget) effectiveFree(root string) (effectiveFree, inflightBytes int64, inflightCount int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	inflightBytes = b.inflightRemainingLocked()
-	inflightCount = len(b.inflight)
+// potentialCapacity reports the maximum spill headroom root can provide once
+// transient in-flight dumps or pack cleanups clear. Callers use it for
+// pre-admission footprint sizing so temporary /spill saturation still enters
+// the spill wait window instead of failing early on a StateRoot-only gate.
+func (b *spillBudget) potentialCapacity(root string) int64 {
 	if root == "" {
-		return 0, inflightBytes, inflightCount
+		return 0
 	}
-	free := b.freeBytesFn(root) - inflightBytes
-	if free < 0 {
-		free = 0
+	if total := b.totalBytesFn(root); total > 0 {
+		return total
 	}
-	return free, inflightBytes, inflightCount
+	return b.freeBytesFn(root)
 }
 
 func (b *spillBudget) inflightRemainingLocked() int64 {
@@ -187,6 +184,25 @@ func (r *spillReservation) ClearSpill() {
 	r.budget.clearSpillBytes(r.id)
 }
 
+// EnableOnDiskTracking activates on-disk block subtraction for this active
+// reservation. Callers must invoke it only AFTER stale dump targets in spillDir
+// have been unlinked so concurrent acquisitions cannot credit stale blocks
+// before unlink and then observe them freed in statfs (double credit).
+func (r *spillReservation) EnableOnDiskTracking(spillDir string) {
+	if r == nil || r.budget == nil || spillDir == "" {
+		return
+	}
+	r.budget.enableOnDiskTracking(r.id, spillDir)
+}
+
+func (b *spillBudget) enableOnDiskTracking(id uint64, spillDir string) {
+	b.mu.Lock()
+	if entry, ok := b.inflight[id]; ok && entry.need > 0 {
+		entry.spillDir = spillDir
+	}
+	b.mu.Unlock()
+}
+
 func (b *spillBudget) clearSpillBytes(id uint64) {
 	b.mu.Lock()
 	if entry, ok := b.inflight[id]; ok && entry.need > 0 {
@@ -224,7 +240,7 @@ func (b *spillBudget) NotifyFreed() {
 func (b *spillBudget) acquire(
 	ctx context.Context,
 	wantSpill bool,
-	spillRoot, spillDir string,
+	spillRoot string,
 	need int64,
 ) (spillAcquireResult, error) {
 	if ctx == nil {
@@ -261,7 +277,7 @@ func (b *spillBudget) acquire(
 
 		inflightBytes := b.inflightRemainingLocked()
 		if !wantSpill || spillRoot == "" || need <= 0 {
-			res := b.admitLocked("", 0, false)
+			res := b.admitLocked(0, false)
 			b.mu.Unlock()
 			return spillAcquireResult{
 				reservation:   res,
@@ -272,9 +288,13 @@ func (b *spillBudget) acquire(
 			}, nil
 		}
 
+		// Sample inflightRemainingLocked BEFORE freeBytesFn: once on-disk
+		// tracking is enabled (strictly after stale unlinks), active files only
+		// grow monotonically until Release(), so any concurrent write between
+		// stat and statfs errs strictly on the conservative side.
 		free := b.freeBytesFn(spillRoot) - inflightBytes
 		if free >= need {
-			res := b.admitLocked(spillDir, need, true)
+			res := b.admitLocked(need, true)
 			b.mu.Unlock()
 			return spillAcquireResult{
 				reservation:   res,
@@ -289,7 +309,7 @@ func (b *spillBudget) acquire(
 		// waiting and fall back to StateRoot immediately.
 		total := b.totalBytesFn(spillRoot)
 		if total > 0 && total < need {
-			res := b.admitLocked("", 0, false)
+			res := b.admitLocked(0, false)
 			b.mu.Unlock()
 			return spillAcquireResult{
 				reservation:    res,
@@ -307,7 +327,7 @@ func (b *spillBudget) acquire(
 		}
 		remainingWait := spillDeadline.Sub(now)
 		if remainingWait <= 0 {
-			res := b.admitLocked("", 0, false)
+			res := b.admitLocked(0, false)
 			b.mu.Unlock()
 			return spillAcquireResult{
 				reservation:    res,
@@ -333,12 +353,13 @@ func (b *spillBudget) acquire(
 	}
 }
 
-func (b *spillBudget) admitLocked(spillDir string, need int64, spilled bool) *spillReservation {
+func (b *spillBudget) admitLocked(need int64, spilled bool) *spillReservation {
 	b.nextID++
 	id := b.nextID
+	// Leave spillDir empty until stale targets have been unlinked so
+	// inflightRemainingLocked deducts the full reservation in the meantime.
 	b.inflight[id] = &spillReservationEntry{
-		spillDir: spillDir,
-		need:     need,
+		need: need,
 	}
 	return &spillReservation{
 		budget:  b,
