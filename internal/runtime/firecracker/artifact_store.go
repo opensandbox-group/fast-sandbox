@@ -134,7 +134,8 @@ type ArtifactStoreConfig struct {
 	PodUID  string
 	// StagingRoot optionally mirrors DirectVM's Config.StagingRoot so
 	// DeleteSnapshotStaging cleans custom staging roots even after restart.
-	StagingRoot string
+	StagingRoot   string
+	InstanceStore *FileInstanceStore
 
 	// RequireCommittedNativeManifest enforces manifest.json presence in the
 	// local native cache (true in runtime-agent mode; false for hand-seeded

@@ -122,6 +122,19 @@ func cacheCheckpointWithPinNamespace(ctx context.Context, result *ocitemplate.Pu
 	if err != nil {
 		return err
 	}
+	// Sync checkpoint repository read credentials into overlaybd's global
+	// cred.json so subsequent incremental packs on a live VM whose snapfiles
+	// parent advanced into a separate checkpoint repository can pull remote
+	// layers without 401.
+	if global.credFile != "" && len(config.Auths) > 0 {
+		handoff, err := overlaybdCredentials(config, pair.ImageRefs()...)
+		if err != nil {
+			return err
+		}
+		if err := mergeCredentials(global.credFile, handoff); err != nil {
+			return err
+		}
+	}
 	var createdPins []string
 	defer func() {
 		if retErr == nil {

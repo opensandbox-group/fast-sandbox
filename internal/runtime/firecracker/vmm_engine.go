@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
@@ -29,6 +30,7 @@ import (
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 )
@@ -64,6 +66,8 @@ type VMMEngineConfig struct {
 	PodUID           string
 	OCIRoot          string
 	StagingRoot      string
+	InstanceStore    *FileInstanceStore
+	RegistryProvider registryconfig.Provider
 	RuntimeCgroups   *podcgroup.RuntimeManager
 	NodeCleanup      nodecleanup.RuntimeProcessCleaner
 	LocalStorage     *LocalFileStorage
@@ -89,6 +93,7 @@ type VMMEngineConfig struct {
 	ReclaimCheckpointBlobs func(ctx context.Context, minFree int64) error
 	SyncGuestClock         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error
 	RunFSBVM               FSBVMCommandRunner
+	ProbeRemoteBlobs       func(ctx context.Context, repository string, blobs []oci.Descriptor) (bool, error)
 	WriteVMMetadataPayload func(file *os.File, payload []byte) error
 	RootfsCaptureHooks     *rootfsCaptureHooks
 }
@@ -1022,27 +1027,46 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		ociSnapshot:      isOCI,
 	}
 
-	// Capacity gate strictly before pausing the VM.
-	var (
-		precheckNeed       int64
-		assumedSpillDirect bool
-		precheckMemBytes   int64
-	)
-	if need, spillDirectAssumed, memBytes, fpErr := dumpFootprintForCapture(e.cfg.Config.StateRoot, e.ociRoot, plan, e.cfg.Stat, e.spillPrecheckCapacity); fpErr == nil {
-		precheckNeed = need
-		assumedSpillDirect = spillDirectAssumed
-		precheckMemBytes = memBytes
-		if capErr := ensureStagingSpaceWith(ctx, e.cfg.Config.StateRoot, need, e.cfg.SnapshotFree, e.cfg.SnapshotCapacityWait, e.cfg.TriggerImageGC, e.cfg.ReclaimCheckpointBlobs); capErr != nil {
-			return directvm.BootArtifact{}, capErr
-		}
-	}
-
 	endpoint := e.resolveControlEndpoint(spec.VM, dir, state, tracked)
 	if endpoint == "" {
 		return directvm.BootArtifact{}, fmt.Errorf("%w: sandbox state carries no API socket", ErrInvalidConfig)
 	}
 
-	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect); err != nil {
+	// Resolve and validate any Diff snapfiles parent BEFORE the pre-dump
+	// capacity gate so a fallback to Full (for example after a failed remote
+	// parent HEAD probe) reserves the Full StateRoot footprint before pausing.
+	var (
+		prevalidatedDiff *resolvedDiffCandidate
+		diffEligiblePtr  *bool
+	)
+	if isOCI {
+		if err := os.MkdirAll(plan.staging, 0o750); err != nil {
+			return directvm.BootArtifact{}, err
+		}
+		prevalidatedDiff = e.prepareDiffSnapshotParent(ctx, &plan, state)
+		eligible := prevalidatedDiff != nil
+		diffEligiblePtr = &eligible
+	}
+
+	// Capacity gate strictly before pausing the VM.
+	var (
+		precheckNeed       int64
+		assumedSpillDirect bool
+		assumedDiff        bool
+		precheckMemBytes   int64
+	)
+	if need, spillDirectAssumed, diffAssumed, memBytes, fpErr := dumpFootprintForCaptureWithDiff(e.cfg.Config.StateRoot, e.ociRoot, plan, e.cfg.Stat, e.spillPrecheckCapacity, diffEligiblePtr); fpErr == nil {
+		precheckNeed = need
+		assumedSpillDirect = spillDirectAssumed
+		assumedDiff = diffAssumed
+		precheckMemBytes = memBytes
+		if capErr := ensureStagingSpaceWith(ctx, e.cfg.Config.StateRoot, need, e.cfg.SnapshotFree, e.cfg.SnapshotCapacityWait, e.cfg.TriggerImageGC, e.cfg.ReclaimCheckpointBlobs); capErr != nil {
+			_ = os.RemoveAll(plan.staging)
+			return directvm.BootArtifact{}, capErr
+		}
+	}
+
+	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
 		_ = os.RemoveAll(plan.staging)
@@ -1236,6 +1260,49 @@ func (e *VMMEngine) recheckFallbackStateRootCapacity(
 	return nil
 }
 
+func (e *VMMEngine) recheckDiffToFullStateRootCapacity(
+	ctx context.Context,
+	plan dumpPlan,
+	targets dumpTargets,
+	precheckNeed, precheckMemBytes int64,
+) error {
+	if precheckMemBytes <= 0 {
+		return nil
+	}
+	extraMem := 2 * precheckMemBytes
+	if plan.spillDirect() && distinctFilesystems(targets.spillDir, e.cfg.Config.StateRoot) {
+		extraMem = precheckMemBytes
+	}
+	return ensureStagingSpaceWith(
+		ctx, e.cfg.Config.StateRoot, precheckNeed+extraMem,
+		e.cfg.SnapshotFree, e.cfg.SnapshotCapacityWait, e.cfg.TriggerImageGC, e.cfg.ReclaimCheckpointBlobs,
+	)
+}
+
+func (e *VMMEngine) prepareDiffSnapshotParent(ctx context.Context, plan *dumpPlan, state *SandboxState) *resolvedDiffCandidate {
+	candidate, ok := selectDiffCandidateFromState(e.ociRoot, plan.sandboxID, state)
+	if !ok {
+		plan.diffFallbackReason = candidate.fallbackReason
+		if candidate.fallbackReason != "" && candidate.fallbackReason != diffFallbackDisabled && candidate.fallbackReason != diffFallbackNoSnapfilesParent {
+			klog.V(2).InfoS("falling back to full memory snapshot", "sandboxID", plan.sandboxID, "reason", candidate.fallbackReason)
+		}
+		return nil
+	}
+	probeFn := e.cfg.ProbeRemoteBlobs
+	if probeFn == nil {
+		probeFn = func(probeCtx context.Context, repository string, blobs []oci.Descriptor) (bool, error) {
+			return probeRemoteSnapfilesBlobs(probeCtx, repository, blobs, e.cfg.RegistryProvider)
+		}
+	}
+	ok, reason := pinAndVerifyDiffParent(ctx, e.cfg.Config.StateRoot, plan.staging, candidate, probeFn)
+	if !ok {
+		plan.diffFallbackReason = reason
+		klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unreachable", "sandboxID", plan.sandboxID, "reason", reason)
+		return nil
+	}
+	return &candidate
+}
+
 func (e *VMMEngine) dumpFullSnapshotWindow(
 	ctx context.Context,
 	plan *dumpPlan,
@@ -1243,7 +1310,8 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	diskPath, endpoint string,
 	isOCI bool,
 	precheckNeed, precheckMemBytes int64,
-	assumedSpillDirect bool,
+	assumedSpillDirect, assumedDiff bool,
+	prevalidatedDiff *resolvedDiffCandidate,
 ) error {
 	acquired, spillDir, err := e.acquireFullDumpSlot(ctx, plan, state)
 	if err != nil {
@@ -1283,7 +1351,12 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	if plan.spilled && targets.spillDir != "" {
 		acquired.reservation.EnableOnDiskTracking(targets.spillDir)
 	}
-	snapParent := resolveDiffSnapshotParentFor(e.ociRoot, plan, state, isOCI, targets.spillDir, targets.jailDumpDir)
+	snapParent := resolveDiffSnapshotParentFor(e.ociRoot, plan, state, isOCI, targets.spillDir, targets.jailDumpDir, prevalidatedDiff)
+	if assumedDiff && !plan.diffMemory {
+		if capErr := e.recheckDiffToFullStateRootCapacity(ctx, *plan, targets, precheckNeed, precheckMemBytes); capErr != nil {
+			return capErr
+		}
+	}
 
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
 	rootfsCloned := !isOCI && reflinkOnly(targets.rootfs, stagedRootfs) == nil
@@ -1304,6 +1377,9 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	)
 	if acquired.fallbackReason != "" {
 		dumpSpan.SetAttributes(attribute.String("fast_sandbox.spill_fallback_reason", acquired.fallbackReason))
+	}
+	if !plan.diffMemory && plan.diffFallbackReason != "" {
+		dumpSpan.SetAttributes(attribute.String("fast_sandbox.diff_fallback_reason", plan.diffFallbackReason))
 	}
 
 	if err := client.Pause(ctx); err != nil {
@@ -1360,9 +1436,32 @@ func (e *VMMEngine) executePausedDump(
 			return fmt.Errorf("copy instance rootfs: %w", copyErr)
 		}
 	}
-	snapshotType, saveErr := consumeDirtyTrackingForSnapshot(plan.sandboxDir, state, plan.diffMemory)
+	var (
+		snapshotType    string
+		dirtyEpoch      uint64
+		trackingEnabled bool
+		saveErr         error
+	)
+	if e.cfg.InstanceStore != nil && plan.identity != nil && plan.identity.SandboxUID != "" {
+		snapshotType, dirtyEpoch, trackingEnabled, saveErr = e.cfg.InstanceStore.ConsumeDirtyEpoch(
+			context.WithoutCancel(ctx), *plan.identity, plan.snapshotID, plan.diffMemory,
+		)
+	} else {
+		snapshotType, dirtyEpoch, trackingEnabled, saveErr = consumeDirtyTrackingForSnapshotWithEpoch(
+			plan.sandboxDir, state, plan.snapshotID, plan.diffMemory,
+		)
+	}
 	if saveErr != nil {
 		return saveErr
+	}
+	if isOCI && trackingEnabled && dirtyEpoch > 0 {
+		identity := state.Config.Identity
+		if plan.identity != nil && plan.identity.SandboxUID != "" {
+			identity = *plan.identity
+		}
+		if err := writeDirtyCaptureMeta(plan.staging, identity, dirtyEpoch); err != nil {
+			return fmt.Errorf("record dirty-page capture epoch: %w", err)
+		}
 	}
 	if err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
 		SnapshotType: snapshotType,

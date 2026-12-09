@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"k8s.io/klog/v2"
 	"oras.land/oras-go/v2/registry"
 
@@ -72,6 +73,8 @@ type pendingOCIPublish struct {
 	releaseBudget   func()
 	producedMode    fastletapi.SnapshotMode
 	resourceLimits  *fastletapi.SandboxResourceVector
+	dirtyCapture    *dirtyCaptureMeta
+	snapVsizeBytes  int64
 }
 
 type ociArtifactProvider struct {
@@ -1001,12 +1004,26 @@ func (p *ociArtifactProvider) preparePublish(
 		return nil, fmt.Errorf("prepare OCI snapshot publish: %w", err)
 	}
 
+	var dirtyCapture *dirtyCaptureMeta
+	if meta, ok, metaErr := readDirtyCaptureMeta(artifact.StagingDir); metaErr != nil {
+		klog.FromContext(ctx).Error(metaErr, "failed to read dirty capture metadata; skipping live baseline advance",
+			"provider", ArtifactProviderOCI, "snapshotID", artifact.SnapshotID, "staging", artifact.StagingDir)
+	} else if ok {
+		dirtyCapture = &meta
+	}
+	snapVsizeBytes := readPackedSnapfilesVirtualSize(artifact.StagingDir, artifactsDir)
+
 	localConsumable, taskRecord := p.pinAndPersistPublishTask(
-		ctx, artifact, kind, owner, producedMode, publication, destPlainHTTP, pinBytes, resourceLimits, prepared, budgetOK,
+		ctx, artifact, kind, owner, producedMode, publication, destPlainHTTP, pinBytes, resourceLimits, prepared, budgetOK, dirtyCapture, snapVsizeBytes,
 	)
 	if !localConsumable && releaseBudget != nil {
 		releaseBudget()
 		releaseBudget = nil
+	}
+	if localConsumable {
+		p.advanceDirtyBaselineForSnapshot(
+			ctx, artifact.StagingDir, artifactsDir, artifact.SnapshotID, producedMode, prepared.Published, snapVsizeBytes, dirtyCapture, false,
+		)
 	}
 
 	return &pendingOCIPublish{
@@ -1023,6 +1040,8 @@ func (p *ociArtifactProvider) preparePublish(
 		releaseBudget:   releaseBudget,
 		producedMode:    producedMode,
 		resourceLimits:  resourceLimits,
+		dirtyCapture:    dirtyCapture,
+		snapVsizeBytes:  snapVsizeBytes,
 	}, nil
 }
 
@@ -1164,6 +1183,8 @@ func (p *ociArtifactProvider) pinAndPersistPublishTask(
 	resourceLimits *fastletapi.SandboxResourceVector,
 	prepared *ocitemplate.PreparedPublish,
 	budgetOK bool,
+	dirtyCapture *dirtyCaptureMeta,
+	snapVsizeBytes int64,
 ) (bool, persistedPublishTask) {
 	if !budgetOK || !prepared.LocalConsumable {
 		return false, persistedPublishTask{}
@@ -1187,20 +1208,22 @@ func (p *ociArtifactProvider) pinAndPersistPublishTask(
 		snapIdentity = *artifact.SnapshotIdentity
 	}
 	taskRecord := persistedPublishTask{
-		Identity:       snapIdentity,
-		SnapshotID:     artifact.SnapshotID,
-		Kind:           kind,
-		Mode:           producedMode,
-		TemplateName:   artifact.TemplateName,
-		ProducerPodUID: p.parent.cfg.PodUID,
-		Destination:    publication.destination,
-		Source:         publication.source,
-		PlainHTTP:      destPlainHTTP,
-		SizeBytes:      artifact.SizeBytes,
-		PinBytes:       pinBytes,
-		ArtifactDigest: prepared.ArtifactDigest,
-		ResourceLimits: resourceLimits,
-		Published:      prepared.Published,
+		Identity:                  snapIdentity,
+		SnapshotID:                artifact.SnapshotID,
+		Kind:                      kind,
+		Mode:                      producedMode,
+		TemplateName:              artifact.TemplateName,
+		ProducerPodUID:            p.parent.cfg.PodUID,
+		Destination:               publication.destination,
+		Source:                    publication.source,
+		PlainHTTP:                 destPlainHTTP,
+		SizeBytes:                 artifact.SizeBytes,
+		PinBytes:                  pinBytes,
+		ArtifactDigest:            prepared.ArtifactDigest,
+		ResourceLimits:            resourceLimits,
+		Published:                 prepared.Published,
+		DirtyCapture:              dirtyCapture,
+		SnapfilesVirtualSizeBytes: snapVsizeBytes,
 	}
 	if writeErr := writePublishTaskAtomic(artifact.StagingDir, taskRecord); writeErr != nil {
 		klog.FromContext(ctx).Error(writeErr, "persist .publish-task.json failed; degrading to LocalConsumable=false",
@@ -1269,7 +1292,11 @@ func (p *ociArtifactProvider) finishPublish(
 			klog.FromContext(ctx).Error(cacheErr, "OCI checkpoint cache population skipped",
 				"provider", ArtifactProviderOCI, "snapshotID", artifact.SnapshotID, "sourceRef", pending.prepared.Published.Reference)
 		}
-	} else {
+	}
+	p.advanceDirtyBaselineForSnapshot(
+		ctx, pending.staging, pending.artifactsDir, artifact.SnapshotID, pending.producedMode, pending.prepared.Published, pending.snapVsizeBytes, pending.dirtyCapture, true,
+	)
+	if pending.localConsumable {
 		p.finalizePostPublishPin(ctx, artifact.SnapshotID, pending.staging, pending.taskRecord, releasePinBudget)
 		releasePinBudget = nil
 		preserveStaging = true
@@ -2012,6 +2039,9 @@ func (p *ociArtifactProvider) resumePublishingTask(ctx context.Context, snapshot
 		}
 		return nil, fmt.Errorf("resume OCI snapshot publish: %w", pushErr)
 	}
+	p.advanceDirtyBaselineForSnapshot(
+		ctx, rec.staging, artifactsDir, rec.record.SnapshotID, rec.record.Mode, prepared.Published, rec.record.SnapfilesVirtualSizeBytes, rec.record.DirtyCapture, true,
+	)
 	p.finalizePostPublishPin(ctx, rec.record.SnapshotID, rec.staging, rec.record, releasePinBudget)
 	releasePinBudget = nil
 	preserveStaging = true
@@ -2055,4 +2085,188 @@ func validateFSBVMStateForSandbox(state fsbVMSandboxState, sandboxID string) err
 		return fmt.Errorf("fsb-vm state belongs to sandbox %q, want %q", state.SandboxID, sandboxID)
 	}
 	return nil
+}
+
+func readPackedSnapfilesVirtualSize(staging, artifactsDir string) int64 {
+	if artifactsDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(artifactsDir, "manifest", "index.json")); err == nil {
+			var index struct {
+				SnapfilesVirtualSizeBytes int64 `json:"snapfiles_vsize_bytes,omitempty"`
+			}
+			if json.Unmarshal(raw, &index) == nil && index.SnapfilesVirtualSizeBytes > 0 {
+				return index.SnapfilesVirtualSizeBytes
+			}
+		}
+	}
+	if staging != "" {
+		if parent, err := ocitemplate.ReadSnapfilesParent(staging); err == nil && parent.VirtualSizeBytes > 0 {
+			return parent.VirtualSizeBytes
+		}
+	}
+	return 0
+}
+
+func buildPublishedSnapfilesParent(
+	staging, artifactsDir string,
+	published *ocitemplate.PublishedCheckpoint,
+	snapVsizeOverride int64,
+) (ocitemplate.SnapfilesParent, []string, bool, error) {
+	if published == nil || published.Reference == "" {
+		return ocitemplate.SnapfilesParent{}, nil, false, nil
+	}
+	vsizeBytes := snapVsizeOverride
+	if vsizeBytes <= 0 {
+		vsizeBytes = readPackedSnapfilesVirtualSize(staging, artifactsDir)
+	}
+	if vsizeBytes <= 0 || vsizeBytes%(1<<30) != 0 {
+		return ocitemplate.SnapfilesParent{}, nil, false, nil
+	}
+	trimmed := strings.TrimPrefix(published.Reference, ocitemplate.Prefix)
+	ref, err := registry.ParseReference(trimmed)
+	if err != nil {
+		return ocitemplate.SnapfilesParent{}, nil, false, err
+	}
+	rawManifest, ok := published.Manifests[trimmed]
+	if !ok || len(rawManifest) == 0 {
+		return ocitemplate.SnapfilesParent{}, nil, false, nil
+	}
+	var manifest oci.Manifest
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		return ocitemplate.SnapfilesParent{}, nil, false, err
+	}
+	baseLayers := 0
+	if rawBase := strings.TrimSpace(manifest.Annotations[ocitemplate.AnnotationSnapfilesBaseLayers]); rawBase != "" {
+		parsedBase, parseErr := strconv.Atoi(rawBase)
+		if parseErr != nil || parsedBase < 0 {
+			return ocitemplate.SnapfilesParent{}, nil, false, fmt.Errorf("invalid %s annotation %q", ocitemplate.AnnotationSnapfilesBaseLayers, rawBase)
+		}
+		baseLayers = parsedBase
+	}
+	parent := ocitemplate.SnapfilesParent{
+		Repository:       ref.Registry + "/" + ref.Repository,
+		VirtualSizeBytes: vsizeBytes,
+		Lowers:           append([]oci.Descriptor(nil), manifest.Layers...),
+		BaseLayers:       baseLayers,
+	}
+	if err := parent.Validate(); err != nil {
+		return ocitemplate.SnapfilesParent{}, nil, false, err
+	}
+	requiredSet := make(map[string]struct{}, len(published.RequiredLocalBlobs))
+	for _, sum := range published.RequiredLocalBlobs {
+		requiredSet[sum] = struct{}{}
+	}
+	seenLocal := make(map[string]struct{})
+	var localOnly []string
+	for _, layer := range parent.Lowers {
+		sum := layer.Digest.String()
+		if _, dup := seenLocal[sum]; dup {
+			continue
+		}
+		_, isRequiredLocal := requiredSet[sum]
+		isFreshStagingBlob := false
+		if !isRequiredLocal && artifactsDir != "" {
+			if _, statErr := os.Lstat(filepath.Join(artifactsDir, "blobs", "sha256", layer.Digest.Encoded())); statErr == nil {
+				isFreshStagingBlob = true
+			}
+		}
+		if isRequiredLocal || isFreshStagingBlob {
+			seenLocal[sum] = struct{}{}
+			localOnly = append(localOnly, sum)
+		}
+	}
+	return parent, localOnly, true, nil
+}
+
+func (p *ociArtifactProvider) advanceDirtyBaselineForSnapshot(
+	ctx context.Context,
+	staging, artifactsDir, snapshotID string,
+	producedMode fastletapi.SnapshotMode,
+	published *ocitemplate.PublishedCheckpoint,
+	snapVsizeOverride int64,
+	dirtyCaptureOverride *dirtyCaptureMeta,
+	remoteConfirmed bool,
+) {
+	if producedMode != fastletapi.SnapshotModeFull {
+		return
+	}
+	var meta dirtyCaptureMeta
+	if dirtyCaptureOverride != nil && dirtyCaptureOverride.Epoch > 0 && dirtyCaptureOverride.Identity.SandboxUID != "" {
+		meta = *dirtyCaptureOverride
+	} else {
+		readMeta, ok, err := readDirtyCaptureMeta(staging)
+		if err != nil || !ok {
+			return
+		}
+		meta = readMeta
+	}
+	parent, localOnlyDigests, ok, err := buildPublishedSnapfilesParent(staging, artifactsDir, published, snapVsizeOverride)
+	if err != nil {
+		klog.FromContext(ctx).V(2).Info("skipping live dirty-page baseline advance after invalid snapfiles parent",
+			"sandboxUID", meta.Identity.SandboxUID, "snapshotID", snapshotID, "epoch", meta.Epoch, "err", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	if remoteConfirmed {
+		localOnlyDigests = nil
+	}
+	var (
+		advanced   bool
+		advanceErr error
+	)
+	if p.parent.cfg.InstanceStore != nil {
+		advanced, advanceErr = p.parent.cfg.InstanceStore.AdvanceDirtyBaseline(
+			context.WithoutCancel(ctx), meta.Identity, meta.Epoch, snapshotID, parent, localOnlyDigests, remoteConfirmed,
+		)
+	} else {
+		advanced, advanceErr = advanceDirtyBaselineOnDisk(
+			p.parent.cfg.Config.StateRoot, meta.Identity, meta.Epoch, snapshotID, parent, localOnlyDigests, remoteConfirmed,
+		)
+	}
+	if advanceErr != nil {
+		klog.FromContext(ctx).Error(advanceErr, "failed to advance live dirty-page baseline; next snapshot will fall back to Full",
+			"sandboxUID", meta.Identity.SandboxUID, "snapshotID", snapshotID, "epoch", meta.Epoch)
+		return
+	}
+	if advanced {
+		klog.FromContext(ctx).V(2).Info("advanced live dirty-page snapfiles baseline",
+			"sandboxUID", meta.Identity.SandboxUID, "snapshotID", snapshotID, "epoch", meta.Epoch,
+			"layers", len(parent.Lowers), "baseLayers", parent.BaseLayers, "remoteConfirmed", remoteConfirmed)
+	}
+}
+
+func advanceDirtyBaselineOnDisk(
+	stateRoot string,
+	identity fastletapi.SandboxIdentity,
+	epoch uint64,
+	snapshotID string,
+	parent ocitemplate.SnapfilesParent,
+	localOnlyDigests []string,
+	remoteConfirmed bool,
+) (bool, error) {
+	if stateRoot == "" || epoch == 0 || identity.SandboxUID == "" {
+		return false, nil
+	}
+	dir, err := sandboxDir(stateRoot, identity.SandboxUID)
+	if err != nil {
+		return false, err
+	}
+	state, err := loadState(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !runtimecontract.SameRuntimeIdentity(state.Config.Identity, identity) {
+		return false, nil
+	}
+	if !applyDirtyBaselineAdvance(state, epoch, snapshotID, parent, localOnlyDigests, remoteConfirmed) {
+		return false, nil
+	}
+	if err := saveStateAtomic(dir, state); err != nil {
+		return false, err
+	}
+	return true, nil
 }

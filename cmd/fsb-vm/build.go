@@ -650,7 +650,8 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 
 	// Step 6: build the snapfiles device from a blank ublk disk.
 	progress.start("packaging snapshot files")
-	if err := captureSnapfiles(ctx, ublkd, options, workDir, vmstatePath, memfilePath, undo); err != nil {
+	snapVsizeBytes, err := captureSnapfiles(ctx, ublkd, options, workDir, vmstatePath, memfilePath, undo)
+	if err != nil {
 		return err
 	}
 
@@ -674,7 +675,7 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 	// template rootfs layer is immutable base for later checkpoint lineages.
 	progress.start("writing local artifact manifests")
 	rootfsLayers := append(append([]ocispec.Descriptor{}, fetched.Layers...), rootfsDesc)
-	pair, err := writeTemplatePair(layout, output, rootfsLayers, snapDesc, options.source, &fetched, len(rootfsLayers))
+	pair, err := writeTemplatePairLayers(layout, output, rootfsLayers, []ocispec.Descriptor{snapDesc}, options.source, &fetched, len(rootfsLayers), 0, snapVsizeBytes)
 	if err != nil {
 		return err
 	}
@@ -737,14 +738,14 @@ func createBuildWorkDir(artifactName string, keep bool, undo *rollback) (string,
 // captureSnapfiles formats a blank ublk disk, copies the snapshot files and
 // manifest.json onto it, then unmounts and detaches it so its upper can be
 // sealed.
-func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir, vmstatePath, memfilePath string, undo *rollback) error {
+func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOptions, workDir, vmstatePath, memfilePath string, undo *rollback) (int64, error) {
 	sizeGiB, err := snapfilesSizeGiB(options, vmstatePath, memfilePath)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	snapConfig, err := writeBuildSnapfilesConfig(ctx, workDir, sizeGiB)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	snapfiles := trackDevice(snapConfig, ublkd.Del, func(ctx context.Context, config string) (int, error) {
 		return releaseOwnedDevicesByConfig(ctx, ublkd, config)
@@ -756,55 +757,58 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		return nil
 	}
 	if err := progress(packPhaseAdding); err != nil {
-		return err
+		return 0, err
 	}
 	if err := snapfiles.add(ctx, ublkd.Add); err != nil {
-		return err
+		return 0, err
 	}
 	if err := progress(packPhaseAttached); err != nil {
-		return err
+		return 0, err
 	}
 	if err := mkfsExt4(ctx, snapfiles.devPath); err != nil {
-		return err
+		return 0, err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
 	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
-		return err
+		return 0, err
 	}
 	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
 	if err := copyFile(vmstatePath, filepath.Join(snapMount, inDiskVMState), 0o640); err != nil {
-		return err
+		return 0, err
 	}
 	if err := copySparseMemfile(memfilePath, filepath.Join(snapMount, inDiskMemfile), 0o640); err != nil {
-		return err
+		return 0, err
 	}
 	metadataPayload := options.snapshotManifest
 	if len(metadataPayload) == 0 {
 		metadataPayload, err = buildSnapfilesManifest(options, time.Now())
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := os.WriteFile(filepath.Join(snapMount, inDiskManifest), metadataPayload, 0o600); err != nil {
-		return fmt.Errorf("write manifest.json: %w", err)
+		return 0, fmt.Errorf("write manifest.json: %w", err)
 	}
 	for name, source := range options.snapshotExtras {
 		if err := copyFile(source, filepath.Join(snapMount, name), 0600); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
 	// Single checked writeback boundary before unmount catches delayed ublk ENOSPC/EIO.
 	if err := syncFilesystemChecked(snapMount); err != nil {
-		return err
+		return 0, err
 	}
 	if err := unmount(snapMount); err != nil {
-		return err
+		return 0, err
 	}
 	if err := snapfiles.detach(ctx); err != nil {
-		return err
+		return 0, err
 	}
-	return progress(packPhaseReleased)
+	if err := progress(packPhaseReleased); err != nil {
+		return 0, err
+	}
+	return int64(sizeGiB) << 30, nil
 }
 
 // sealUpper commits the detached upper of stage into a read-only layer blob
@@ -829,21 +833,17 @@ type manifestDigests struct {
 	snapfiles digest.Digest
 }
 
-// writeTemplatePair writes the shared config, rootfs/snapfiles manifests and index.
+// writeTemplatePairLayers writes the shared config, rootfs/snapfiles manifests and index.
 // Builds validate all local blobs before indexing. Checkpoints may inherit remote
 // layers, so their index has no local source manifest to validate. baseLayers is
 // the count of bottom rootfs layers belonging to the immutable template base; it
 // is stamped on the rootfs manifest so checkpoint lineages keep the boundary.
-func writeTemplatePair(layout artifactLayout, output outputNames, root []ocispec.Descriptor, snap ocispec.Descriptor, source string, fetched *fetchedImage, baseLayers int) (manifestDigests, error) {
-	return writeTemplatePairLayers(layout, output, root, []ocispec.Descriptor{snap}, source, fetched, baseLayers, 0)
-}
-
-func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, snap []ocispec.Descriptor, source string, fetched *fetchedImage, baseLayers, snapBaseLayers int) (manifestDigests, error) {
+func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, snap []ocispec.Descriptor, source string, fetched *fetchedImage, baseLayers, snapBaseLayers int, snapVsizeBytes int64) (manifestDigests, error) {
 	config, err := layout.installBytes(minimalImageConfig(), ocispec.MediaTypeImageConfig)
 	if err != nil {
 		return manifestDigests{}, err
 	}
-	index := layoutIndex{SourceRef: source}
+	index := layoutIndex{SourceRef: source, SnapfilesVirtualSizeBytes: snapVsizeBytes}
 	var manifests [][]byte
 	var sums []digest.Digest
 	for _, entry := range []struct {

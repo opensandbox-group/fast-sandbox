@@ -11,9 +11,12 @@ import (
 	"strings"
 	"time"
 
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
+
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
 	infracontract "fast-sandbox/internal/infra/contract"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/runtime/directvm"
 )
@@ -62,6 +65,7 @@ type SandboxState struct {
 	Allocation        fastletapi.RuntimeAllocation        `json:"allocation"`
 	Phase             VMPhase                             `json:"phase"`
 	DirtyPagesTracked bool                                `json:"dirtyPagesTracked,omitempty"`
+	DirtyBaseline     *DirtySnapshotBaseline              `json:"dirtyBaseline,omitempty"`
 	PID               int                                 `json:"pid,omitempty"`
 	APIAddress        string                              `json:"apiAddress,omitempty"`
 	CreatedAt         int64                               `json:"createdAt"`
@@ -93,6 +97,44 @@ type directInstanceEnvelope struct {
 	BootRecoveryPending        bool                              `json:"bootRecoveryPending,omitempty"`
 	CaptureFenced              bool                              `json:"captureFenced,omitempty"`
 	ResourcesReleased          bool                              `json:"resourcesReleased,omitempty"`
+}
+
+// DirtySnapshotBaseline tracks the live VM's KVM dirty-page epoch and the OCI
+// snapfiles parent stack corresponding to the current KVM dirty bitmap.
+// Every CreateSnapshot call bumps Epoch and clears Ready before invoking
+// Firecracker; only a snapshot matching Epoch may re-arm Ready with its packed
+// snapfiles layer stack.
+type DirtySnapshotBaseline struct {
+	TrackingEnabled  bool                         `json:"trackingEnabled,omitempty"`
+	Epoch            uint64                       `json:"epoch,omitempty"`
+	Ready            bool                         `json:"ready,omitempty"`
+	Parent           *ocitemplate.SnapfilesParent `json:"parent,omitempty"`
+	RemoteConfirmed  bool                         `json:"remoteConfirmed,omitempty"`
+	LocalOnlyDigests []string                     `json:"localOnlyDigests,omitempty"`
+	SnapshotID       string                       `json:"snapshotId,omitempty"`
+}
+
+func cloneSnapfilesParent(src *ocitemplate.SnapfilesParent) *ocitemplate.SnapfilesParent {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	if src.Lowers != nil {
+		copied.Lowers = append([]oci.Descriptor(nil), src.Lowers...)
+	}
+	return &copied
+}
+
+func cloneDirtySnapshotBaseline(src *DirtySnapshotBaseline) *DirtySnapshotBaseline {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	copied.Parent = cloneSnapfilesParent(src.Parent)
+	if src.LocalOnlyDigests != nil {
+		copied.LocalOnlyDigests = append([]string(nil), src.LocalOnlyDigests...)
+	}
+	return &copied
 }
 
 // validateSandboxID rejects identities that could escape the StateRoot or
