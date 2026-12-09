@@ -1159,3 +1159,142 @@ func TestPushPreparedFreshWindowSkipsRevalidationAndRevalidatesOnRetry(t *testin
 	require.NoError(t, err)
 	require.EqualValues(t, 4, inheritedHeads.Load(), "400 manifest rejection after fresh skip must invalidate skipped cache entries")
 }
+
+func TestPushPreparedManifestRejectionEvictsLiveConfirmedBlobs(t *testing.T) {
+	resetDefaultRemoteCacheForTest(t)
+	ctx := t.Context()
+
+	var (
+		mu             sync.Mutex
+		dstBlobs       = map[digest.Digest][]byte{}
+		inheritedSet   = map[digest.Digest]struct{}{}
+		inheritedHeads atomic.Int32
+	)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/"):
+			sum := digest.Digest(strings.TrimPrefix(r.URL.Path, "/v2/dst/snap/blobs/"))
+			if _, ok := inheritedSet[sum]; ok {
+				inheritedHeads.Add(1)
+			}
+			mu.Lock()
+			data, ok := dstBlobs[sum]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.Header().Set("Docker-Content-Digest", sum.String())
+			w.WriteHeader(http.StatusOK)
+			return
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/uploads/"):
+			w.Header().Set("Location", "/v2/dst/snap/blobs/uploads/session-1")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/uploads/"):
+			sum := digest.Digest(r.URL.Query().Get("digest"))
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			mu.Lock()
+			dstBlobs[sum] = buf.Bytes()
+			mu.Unlock()
+			w.Header().Set("Docker-Content-Digest", sum.String())
+			w.WriteHeader(http.StatusCreated)
+			return
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/manifests/"):
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/manifests/"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"errors":[{"code":"MANIFEST_BLOB_UNKNOWN","message":"blob missing"}]}`))
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	fixture := makeMultiLayerPairFixture(t, host+"/dst/snap", 2)
+	for sum, data := range fixture.inheritedData {
+		dstBlobs[sum] = data
+		inheritedSet[sum] = struct{}{}
+	}
+
+	// Cold prepare live-confirms both inherited layers (populating liveConfirmedBlobs + cache).
+	prepared, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.True(t, prepared.LocalConsumable)
+
+	// Simulate layer disappearing before manifest PUT returns 400 MANIFEST_BLOB_UNKNOWN.
+	mu.Lock()
+	delete(dstBlobs, fixture.inheritedLayers[0].Digest)
+	mu.Unlock()
+	require.Error(t, PushPrepared(ctx, prepared, fixture.dir, nil))
+
+	// Reused liveConfirmedBlobs must have been evicted so the next PreparePublish probes remotely and fails closed.
+	inheritedHeads.Store(0)
+	preparedNext, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s2", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.False(t, preparedNext.LocalConsumable, "400 manifest rejection must evict reused liveConfirmedBlobs")
+	require.GreaterOrEqual(t, inheritedHeads.Load(), int32(1))
+}
+
+func TestPushLocalBlobNegativeHEADEvictsStagingBlobCache(t *testing.T) {
+	resetDefaultRemoteCacheForTest(t)
+	ctx := t.Context()
+
+	layerData := []byte("snapshot data")
+	layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+	cfgData := []byte(`{"architecture":"amd64","os":"linux"}`)
+	cfgDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, cfgData)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/"):
+			sum := digest.Digest(strings.TrimPrefix(r.URL.Path, "/v2/dst/snap/blobs/"))
+			if sum == cfgDesc.Digest {
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(cfgData)))
+				w.Header().Set("Docker-Content-Digest", sum.String())
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/uploads/"):
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	dir := localPairFixture(t)
+
+	repo, ref, err := Repository(host+"/dst/snap:s1", nil)
+	require.NoError(t, err)
+	credFP, ok := destinationCredFingerprint(ctx, ref, nil)
+	require.True(t, ok)
+
+	// Pre-populate the 6h cache with the staging layer digest (simulating an earlier publish
+	// followed by remote deletion).
+	cacheKey := makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFP, layerDesc.Digest)
+	defaultConfirmedRemoteBlobCache.Put(cacheKey)
+	require.True(t, defaultConfirmedRemoteBlobCache.Has(cacheKey))
+
+	prepared, err := PreparePublishVerifiedStaging(ctx, dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.Error(t, PushPrepared(ctx, prepared, dir, nil), "upload fails with 503 after negative HEAD")
+	require.False(t, defaultConfirmedRemoteBlobCache.Has(cacheKey), "negative HEAD on staging blob must evict stale positive cache entry even when upload fails")
+}

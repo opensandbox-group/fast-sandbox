@@ -442,14 +442,15 @@ func PushPrepared(ctx context.Context, prepared *PreparedPublish, dir string, cr
 		confirmedExists:    make(map[digest.Digest]struct{}),
 		confirmedMissing:   make(map[digest.Digest]struct{}),
 	}
+	var skippedExists []digest.Digest
 	if shouldReuseLiveConfirmedBlobs(prepared, repo, credFP, hasCredFP, attempt) {
 		for sum := range prepared.liveConfirmedBlobs {
 			state.confirmedExists[sum] = struct{}{}
+			skippedExists = append(skippedExists, sum)
 		}
 	}
-	var freshSkipped []digest.Digest
 	if attempt == 1 && hasCredFP {
-		freshSkipped = seedFreshConfirmedInheritedBlobs(repo, prepared.images, prepared.sources, state)
+		skippedExists = append(skippedExists, seedFreshConfirmedInheritedBlobs(repo, prepared.images, prepared.sources, state)...)
 	}
 	if err := revalidateInheritedBlobs(ctx, repo, dir, prepared.images, prepared.sources, state); err != nil {
 		return err
@@ -457,8 +458,8 @@ func PushPrepared(ctx context.Context, prepared *PreparedPublish, dir string, cr
 	var stats ociPushStats
 	for _, image := range prepared.images {
 		if err := pushPreparedImage(ctx, repo, dir, image, prepared.sources, credentials, prepared.localBlobCacheDir, state, &stats); err != nil {
-			if len(freshSkipped) > 0 && isBlobOrManifestRejected(err) {
-				for _, sum := range freshSkipped {
+			if len(skippedExists) > 0 && isBlobOrManifestRejected(err) {
+				for _, sum := range skippedExists {
 					defaultConfirmedRemoteBlobCache.Delete(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFP, sum))
 				}
 			}
@@ -1259,6 +1260,7 @@ func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, des
 		state.recordRemoteConfirmed(repo, desc.Digest)
 		return blobPushReused, nil
 	}
+	state.recordRemoteMissing(repo, desc.Digest)
 	started := time.Now()
 	if e = repo.Blobs().Push(ctx, desc, file); e != nil {
 		return 0, e
