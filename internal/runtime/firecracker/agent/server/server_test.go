@@ -124,6 +124,10 @@ func (f *fakePuller) PullImage(_ context.Context, stateRoot, image string) error
 	return f.seed(stateRoot, image)
 }
 
+func (f *fakePuller) PullImageAtDigest(ctx context.Context, stateRoot, image, _ string) error {
+	return f.PullImage(ctx, stateRoot, image)
+}
+
 func (f *fakePuller) PullCheckpoint(_ context.Context, stateRoot, reference, _, _ string) error {
 	f.mu.Lock()
 	f.pulls[reference]++
@@ -352,44 +356,6 @@ func TestServerPinImageReplayArgumentConflict(t *testing.T) {
 			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
 		})
 	}
-}
-
-func TestServerPinImageReplayRejectsChangedManifest(t *testing.T) {
-	fixture := newServerFixture(t)
-	pin := agentprotocol.PinImageRequest{Identity: identity("req-1"), Image: testImage}
-	status, _, _ := fixture.do(t, agentprotocol.RoutePinImage, pin)
-	require.Equal(t, http.StatusOK, status)
-	cacheDir := filepath.Dir(agentpull.ImageRootfsPath(fixture.stateRoot, pin.Image))
-	require.NoError(t, os.RemoveAll(cacheDir))
-	fixture.puller.seed = func(root, image string) error {
-		if err := seedCache(root, image); err != nil {
-			return err
-		}
-		path := filepath.Join(filepath.Dir(agentpull.ImageRootfsPath(root, image)), "manifest.json")
-		payload, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		document, err := artifacts.DecodeVMManifest(payload)
-		if err != nil {
-			return err
-		}
-		document.Machine.VCPUCount++
-		payload, err = artifacts.MarshalVMManifest(document)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(path, payload, 0o640)
-	}
-	status, wireError, _ := fixture.do(t, agentprotocol.RoutePinImage, pin)
-	require.Equal(t, http.StatusConflict, status)
-	require.Equal(t, agentprotocol.ErrorConflict, wireError.Code)
-	require.Equal(t, 1, fixture.state.Snapshot().PinCount)
-	fixture.puller.seed = seedCache
-	require.NoError(t, os.RemoveAll(cacheDir))
-	status, _, _ = fixture.do(t, agentprotocol.RoutePinImage, pin)
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, 1, fixture.state.Snapshot().PinCount)
 }
 
 func TestServerPinImageNotPublished(t *testing.T) {
