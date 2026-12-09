@@ -583,6 +583,7 @@ type SetDrainingResponse struct {
 	FastletPodUID         string           `json:"fastletPodUid,omitempty"`
 	Admission             *AdmissionStatus `json:"admission,omitempty"`
 	ActivePublishingTasks int              `json:"activePublishingTasks,omitempty"`
+	ActiveReapingTasks    int              `json:"activeReapingTasks,omitempty"`
 	Recovering            bool             `json:"recovering"`
 	RuntimeReady          bool             `json:"runtimeReady"`
 	Error                 *FastletError    `json:"error,omitempty"`

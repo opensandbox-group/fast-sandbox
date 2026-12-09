@@ -2,6 +2,7 @@ package directvm_test
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -88,6 +89,38 @@ func TestRecoverReapingAttemptCleansUpWithoutReadmitting(t *testing.T) {
 	require.Contains(t, events, "vmm.Cleanup")
 	require.Contains(t, events, "network.Release")
 	require.Contains(t, events, "cgroup.RemoveSandbox")
+	require.Contains(t, events, "artifacts.ReleaseBoot")
+	require.Contains(t, events, "store.Forget")
+
+	_, ok := h.store.get(id.SandboxUID)
+	require.False(t, ok)
+}
+
+func TestRecoverReapingToleratesAlreadyDeletedDiskAndBootResources(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	id := makeIdentity("sb-recover-partial-reap", 1, 1)
+
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "alpine:latest"))
+	require.NoError(t, err)
+	require.NoError(t, h.coord.StopAndMarkReaping(ctx, id))
+
+	// Simulate a crash after ReapSandbox already removed the writable disk and
+	// OCI/native boot artifacts but before store.Forget completed.
+	h.storage.recoverErr = os.ErrNotExist
+	h.artifacts.recoverErr = os.ErrNotExist
+
+	h.events.reset()
+	recovered, err := h.coord.Recover(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, recovered)
+
+	events := h.events.snapshot()
+	require.NotContains(t, events, "storage.Recover")
+	require.NotContains(t, events, "artifacts.RecoverBoot")
+	require.Contains(t, events, "vmm.Stop")
+	require.Contains(t, events, "vmm.Cleanup")
+	require.Contains(t, events, "storage.Release")
 	require.Contains(t, events, "artifacts.ReleaseBoot")
 	require.Contains(t, events, "store.Forget")
 

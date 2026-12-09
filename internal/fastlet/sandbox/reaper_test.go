@@ -367,3 +367,150 @@ func TestCreateSandboxRetriesFailedBackgroundReaperBeforeAdmitting(t *testing.T)
 	require.Equal(t, 6, rt.reapCalls)
 	rt.reapMu.Unlock()
 }
+
+func TestSetDrainingReportsActiveReapingTasksAndRetriesFailedReaper(t *testing.T) {
+	t.Run("active_reaper_blocks_drain_without_charging_admission", func(t *testing.T) {
+		rt := newReapingMockRuntime()
+		rt.reapEntered = make(chan fastletapi.SandboxIdentity, 2)
+		rt.reapBlock = make(chan struct{})
+
+		manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+			Capacity:      1,
+			FastletPodUID: "pod-uid-a",
+		})
+		require.NoError(t, err)
+
+		req := ensureRequest("sb-drain-reap", 1, 1)
+		_, err = manager.CreateSandbox(context.Background(), req)
+		require.NoError(t, err)
+
+		delResp, err := manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+			Identity:      req.Identity,
+			ReleasePaused: true,
+		})
+		require.NoError(t, err)
+		require.True(t, delResp.RuntimeReleased)
+		<-rt.reapEntered
+
+		drainResp, err := manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining:      true,
+			DrainID:       "drain-1",
+			FastletPodUID: "pod-uid-a",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 0, drainResp.Admission.Used)
+		require.Equal(t, 1, drainResp.ActiveReapingTasks)
+
+		close(rt.reapBlock)
+		require.Eventually(t, func() bool {
+			resp, drainErr := manager.SetDraining(&fastletapi.SetDrainingRequest{
+				Draining:      true,
+				DrainID:       "drain-1",
+				FastletPodUID: "pod-uid-a",
+			})
+			return drainErr == nil && resp.ActiveReapingTasks == 0
+		}, 2*time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("failed_reaper_retries_on_drain", func(t *testing.T) {
+		origBackoff := reapRetryBackoff
+		reapRetryBackoff = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+		defer func() { reapRetryBackoff = origBackoff }()
+
+		rt := newReapingMockRuntime()
+		reapFail := errors.New("transient ublk busy")
+		rt.reapErrs = []error{reapFail, reapFail, reapFail, reapFail}
+
+		manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+			Capacity:      1,
+			FastletPodUID: "pod-uid-a",
+		})
+		require.NoError(t, err)
+
+		req := ensureRequest("sb-drain-retry", 1, 1)
+		_, err = manager.CreateSandbox(context.Background(), req)
+		require.NoError(t, err)
+
+		_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+			Identity:      req.Identity,
+			ReleasePaused: true,
+		})
+		require.NoError(t, err)
+
+		// Wait for initial 4 attempts to fail and retain the error entry.
+		require.Eventually(t, func() bool {
+			manager.mu.RLock()
+			entry := manager.reaping[req.Identity.SandboxUID]
+			manager.mu.RUnlock()
+			if entry == nil {
+				return false
+			}
+			select {
+			case <-entry.done:
+				return true
+			default:
+				return false
+			}
+		}, 2*time.Second, 5*time.Millisecond)
+
+		// Polling SetDraining reports the outstanding reaper and relaunches it.
+		drainResp, err := manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining:      true,
+			DrainID:       "drain-2",
+			FastletPodUID: "pod-uid-a",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, drainResp.ActiveReapingTasks)
+
+		require.Eventually(t, func() bool {
+			resp, drainErr := manager.SetDraining(&fastletapi.SetDrainingRequest{
+				Draining:      true,
+				DrainID:       "drain-2",
+				FastletPodUID: "pod-uid-a",
+			})
+			return drainErr == nil && resp.ActiveReapingTasks == 0
+		}, 2*time.Second, 5*time.Millisecond)
+	})
+}
+
+func TestSandboxManagerCloseWaitsForActiveReapers(t *testing.T) {
+	rt := newReapingMockRuntime()
+	rt.reapEntered = make(chan fastletapi.SandboxIdentity, 2)
+	rt.reapBlock = make(chan struct{})
+
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity:      1,
+		FastletPodUID: "pod-uid-a",
+	})
+	require.NoError(t, err)
+
+	req := ensureRequest("sb-close-wait", 1, 1)
+	_, err = manager.CreateSandbox(context.Background(), req)
+	require.NoError(t, err)
+
+	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+		Identity:      req.Identity,
+		ReleasePaused: true,
+	})
+	require.NoError(t, err)
+	<-rt.reapEntered
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- manager.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before active background reaper finished: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(rt.reapBlock)
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close after reaper completed")
+	}
+}

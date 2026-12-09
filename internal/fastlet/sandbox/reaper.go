@@ -20,11 +20,14 @@ const (
 	reapingResourcePollTick    = 10 * time.Millisecond
 )
 
-var reapRetryBackoff = []time.Duration{
-	100 * time.Millisecond,
-	250 * time.Millisecond,
-	500 * time.Millisecond,
-}
+var (
+	reapRetryBackoff = []time.Duration{
+		100 * time.Millisecond,
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+	}
+	reapShutdownGraceTimeout = 5 * time.Second
+)
 
 type reapingEntry struct {
 	identity fastletapi.SandboxIdentity
@@ -224,6 +227,72 @@ func (m *SandboxManager) notifyReapingChangedLocked() {
 		close(m.reapingChanged)
 	}
 	m.reapingChanged = make(chan struct{})
+}
+
+type pendingReaperLaunch struct {
+	sandboxUID string
+	entry      *reapingEntry
+}
+
+// retryFailedReapersLocked replaces any finished-with-error reaping entries so
+// a pool drain retries transient cleanup failures instead of blocking forever.
+func (m *SandboxManager) retryFailedReapersLocked() []pendingReaperLaunch {
+	if m.caps.AsyncReaper == nil || len(m.reaping) == 0 {
+		return nil
+	}
+	var launches []pendingReaperLaunch
+	for uid, entry := range m.reaping {
+		select {
+		case <-entry.done:
+		default:
+			continue
+		}
+		if entry.err == nil {
+			delete(m.reaping, uid)
+			continue
+		}
+		replacement := &reapingEntry{
+			identity: entry.identity,
+			done:     make(chan struct{}),
+		}
+		m.reaping[uid] = replacement
+		launches = append(launches, pendingReaperLaunch{sandboxUID: uid, entry: replacement})
+	}
+	return launches
+}
+
+func (m *SandboxManager) launchBackgroundReapers(launches []pendingReaperLaunch) {
+	for _, item := range launches {
+		go m.runBackgroundReaper(context.Background(), item.sandboxUID, item.entry)
+	}
+}
+
+// waitActiveReapersForShutdown lets in-flight background reapers finish cleanly
+// during graceful shutdown without blocking indefinitely if a host cleanup step
+// is wedged.
+func (m *SandboxManager) waitActiveReapersForShutdown(timeout time.Duration) {
+	m.mu.RLock()
+	active := make([]chan struct{}, 0, len(m.reaping))
+	for _, entry := range m.reaping {
+		select {
+		case <-entry.done:
+		default:
+			active = append(active, entry.done)
+		}
+	}
+	m.mu.RUnlock()
+	if len(active) == 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, done := range active {
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 // awaitReapingForCreate serializes an immediate same-UID Create/Resume behind

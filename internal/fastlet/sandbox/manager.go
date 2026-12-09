@@ -966,5 +966,6 @@ func (m *SandboxManager) FastletPodUID() string {
 // driver lifecycle is owned by the process assembly layer, not SandboxManager.
 func (m *SandboxManager) Close() error {
 	m.cancelPublishingTasksForShutdown()
+	m.waitActiveReapersForShutdown(reapShutdownGraceTimeout)
 	return nil
 }

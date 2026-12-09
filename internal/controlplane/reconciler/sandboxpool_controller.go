@@ -1142,7 +1142,7 @@ func legacyDrainResponse(response *fastletapi.SetDrainingResponse) bool {
 
 func drainResponseEmpty(response *fastletapi.SetDrainingResponse, requireResources bool) bool {
 	return response != nil && response.Draining && response.RuntimeReady && !response.Recovering &&
-		response.ActivePublishingTasks == 0 &&
+		response.ActivePublishingTasks == 0 && response.ActiveReapingTasks == 0 &&
 		admissionSnapshotEmpty(response.Admission, requireResources)
 }
 

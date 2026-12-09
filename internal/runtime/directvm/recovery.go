@@ -141,24 +141,15 @@ func (c *Coordinator) recoverPreparingLocked(
 }
 
 // recoverReapingLocked finishes tearing down an attempt that was detached for
-// background reaping before a Fastlet restart. It rediscovers attached disks
-// and re-confirms VMM exit defensively before releasing resources, and never
-// re-admits the attempt as a live Sandbox.
+// background reaping before a Fastlet restart. Teardown runs directly without
+// RecoverBoot/InstanceStorage.Recover so already-deleted writable disks or OCI
+// homes remain idempotent across partial-reap crashes, while still confirming
+// VMM exit defensively and never re-admitting the attempt as a live Sandbox.
 func (c *Coordinator) recoverReapingLocked(
 	ctx context.Context,
 	record InstanceRecord,
 	retireOwner runtimecontract.RetireOwner,
 ) (recoveredEntry, error) {
-	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
-		return recoveredEntry{}, err
-	}
-	if record.SeparateDisk != nil && c.storage != nil {
-		recoveredDisk, err := c.storage.Recover(ctx, record.SeparateDisk.Ref)
-		if err != nil {
-			return recoveredEntry{}, err
-		}
-		record.SeparateDisk = &recoveredDisk
-	}
 	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
 		return recoveredEntry{}, err
 	}
