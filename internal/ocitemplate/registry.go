@@ -1011,11 +1011,12 @@ func probeRemainingRemoteBlobs(
 	defer cancel()
 	workers := min(preparePublishProbeConcurrency, len(rest))
 	var (
-		next     atomic.Int64
-		missing  atomic.Bool
-		firstErr error
-		errOnce  sync.Once
-		wg       sync.WaitGroup
+		next      atomic.Int64
+		completed atomic.Int64
+		missing   atomic.Bool
+		firstErr  error
+		errOnce   sync.Once
+		wg        sync.WaitGroup
 	)
 	wg.Add(workers)
 	for range workers {
@@ -1038,6 +1039,7 @@ func probeRemainingRemoteBlobs(
 					cancel()
 					return
 				}
+				completed.Add(1)
 			}
 		}()
 	}
@@ -1045,7 +1047,16 @@ func probeRemainingRemoteBlobs(
 	if firstErr != nil {
 		return false, firstErr
 	}
-	return !missing.Load(), nil
+	if missing.Load() {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if completed.Load() != int64(len(rest)) {
+		return false, context.Canceled
+	}
+	return true, nil
 }
 
 // ensureInheritedBlobLocallyConsumable verifies whether an inherited blob is

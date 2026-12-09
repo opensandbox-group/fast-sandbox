@@ -88,4 +88,20 @@ func TestProbeRemoteBlobsExist(t *testing.T) {
 	ok, err = ProbeRemoteBlobsExist(context.Background(), repoPath, []oci.Descriptor{desc1}, creds, WithPlainHTTP(true))
 	require.Error(t, err)
 	require.False(t, ok)
+	fail500 = false
+
+	// Context cancellation between descriptor #0 succeeding and remaining workers
+	// running must fail closed with ctx.Err(), never reporting (true, nil).
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	cancelOnFirst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && strings.Contains(r.URL.Path, desc1.Digest.String()) {
+			cancelProbe()
+		}
+		backing.ServeHTTP(w, r)
+	}))
+	defer cancelOnFirst.Close()
+	cancelRepo := strings.TrimPrefix(cancelOnFirst.URL, "http://") + "/checkpoints/live"
+	ok, err = ProbeRemoteBlobsExist(probeCtx, cancelRepo, []oci.Descriptor{desc1, missingDesc}, creds, WithPlainHTTP(true))
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, ok)
 }
