@@ -2312,6 +2312,112 @@ func TestReconcilePreservesStatusBeforePlannedDrain(t *testing.T) {
 	}
 }
 
+func TestReconcileUsesIndexedResourceAwareDemand(t *testing.T) {
+	ctx := t.Context()
+	h := newPlannedUpgradeHarness(t, 0, 2, false)
+	h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMax: 2}
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	h.pool.Status.FastletRevision = "previous-template"
+	require.NoError(t, h.client.Status().Update(ctx, h.pool))
+
+	for _, sample := range []struct {
+		namespace, pool, name string
+	}{
+		{h.pool.Namespace, h.pool.Name, "paused"},
+		{h.pool.Namespace, "other-pool", "other-pool-paused"},
+		{"other-namespace", h.pool.Name, "other-namespace-paused"},
+	} {
+		sandbox := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: sample.namespace, Name: sample.name},
+			Spec:       apiv1alpha2.SandboxSpec{PoolRef: sample.pool},
+		}
+		require.NoError(t, h.client.Create(ctx, sandbox))
+		sandbox.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		require.NoError(t, h.client.Status().Update(ctx, sandbox))
+	}
+
+	live := &poolSandboxReader{Reader: h.client, sandboxes: h.client}
+	h.reconciler.DurableReader = live
+	var cachedLists int
+	var cacheListErr error
+	h.reconciler.Client = interceptor.NewClient(h.reconciler.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if sandboxes, ok := list.(*apiv1alpha2.SandboxList); ok {
+				cachedLists++
+				if cacheListErr != nil {
+					return cacheListErr
+				}
+				if err := c.List(ctx, list, opts...); err != nil {
+					return err
+				}
+				require.Len(t, sandboxes.Items, 1)
+				require.Equal(t, "paused", sandboxes.Items[0].Name)
+				return nil
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	require.Equal(t, 1, cachedLists)
+	require.Zero(t, live.lists)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	require.Equal(t, &apiv1alpha2.SandboxPoolSandboxSummary{Total: 1, Paused: 1}, h.pool.Status.Sandboxes)
+	require.Empty(t, h.pods(t))
+
+	cacheListErr = errors.New("cached Sandbox LIST unavailable")
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.ErrorIs(t, err, cacheListErr)
+	require.Equal(t, 2, cachedLists)
+	require.Zero(t, live.lists)
+	require.Empty(t, h.pods(t))
+
+	cacheListErr = nil
+	var sandbox apiv1alpha2.Sandbox
+	require.NoError(t, h.client.Get(ctx, client.ObjectKey{Namespace: h.pool.Namespace, Name: "paused"}, &sandbox))
+	sandbox.Status.Runtime.State = apiv1alpha2.RuntimeResuming
+	require.NoError(t, h.client.Status().Update(ctx, &sandbox))
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	require.Equal(t, 3, cachedLists)
+	require.Zero(t, live.lists)
+	pods := h.pods(t)
+	require.Len(t, pods, 1, "cached resume demand adds capacity to an empty Pool")
+
+	pod := &pods[0]
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = "10.0.2.1"
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, h.client.Status().Update(ctx, pod))
+	observeRolloutFastlet(t, h, pod, 0)
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	require.Equal(t, 4, cachedLists)
+	require.Equal(t, 1, live.lists, "switching the serving revision requires live demand")
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	require.Equal(t, pod.Annotations[placement.AnnotationPodTemplateHash], h.pool.Status.FastletRevision)
+}
+
+type poolSandboxReader struct {
+	client.Reader
+	sandboxes client.Reader
+	lists     int
+	failAt    int
+	listErr   error
+}
+
+func (r *poolSandboxReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*apiv1alpha2.SandboxList); ok {
+		r.lists++
+		if r.lists == r.failAt {
+			return r.listErr
+		}
+		return r.sandboxes.List(ctx, list, opts...)
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
 func TestReconcileUsesCrossPoolPressureForScalingAndStatus(t *testing.T) {
 	ctx := t.Context()
 	h := newPlannedUpgradeHarness(t, 1, 2, false)
@@ -2661,6 +2767,7 @@ func newDrainHarness(t *testing.T, sandboxes []apiv1alpha2.Sandbox) (*SandboxPoo
 	}
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&apiv1alpha2.SandboxPool{}, &apiv1alpha2.Sandbox{}).
+		WithIndex(&apiv1alpha2.Sandbox{}, sandboxPoolRefIndex, sandboxPoolRefIndexValues).
 		WithObjects(objects...).Build()
 	drainer := &recordingDrainer{}
 	reconciler := &SandboxPoolReconciler{

@@ -1288,6 +1288,15 @@ func (r *SandboxPoolReconciler) reconcileResourceAwarePool(ctx context.Context, 
 		early = &parsedEarly
 	}
 	capacityPlan := s.planCapacity(r, early)
+	// Before persisting retirement intent, account for demand the informer has yet to observe.
+	if s.requiresLiveDemand(capacityPlan, early) {
+		demand, err = r.observePoolDemand(ctx, pool, pods)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		s = makeResourcePoolSnapshot(pool, pods, desired, prerequisites.resources.CommitmentCapacity, demand)
+		capacityPlan = s.planCapacity(r, early)
+	}
 	plan, err := r.planResourcePoolUpgrade(s, capacityPlan)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -1364,6 +1373,23 @@ func (r *SandboxPoolReconciler) reconcileResourceAwarePool(ctx context.Context, 
 		return ctrl.Result{RequeueAfter: drainRequeue}, nil
 	}
 	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+}
+
+func (s resourcePoolSnapshot) requiresLiveDemand(capacity resourcePoolCapacity, early *placement.PoolEarlyRemoval) bool {
+	if capacity.target < capacity.steady ||
+		apiMeta.IsStatusConditionTrue(s.pool.Status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate) ||
+		s.rolloutInProgress(early) {
+		return true
+	}
+	if serving := s.pool.Status.FastletRevision; serving != "" && serving != s.revision && s.readyTargets() > 0 {
+		return true
+	}
+	if upgrade := s.pool.Status.Upgrade; upgrade != nil && upgrade.Phase != apiv1alpha2.PoolUpgradePhaseCompleted {
+		return true
+	}
+	return slices.ContainsFunc(s.pods, func(pod corev1.Pod) bool {
+		return placement.PodDrainRequested(&pod) || poolIsSurge(&pod) || poolRecoveryPending(&pod, s.demand.observedAt)
+	})
 }
 
 func (r *SandboxPoolReconciler) observeInvalidEarlyRemoval(ctx context.Context, s resourcePoolSnapshot,

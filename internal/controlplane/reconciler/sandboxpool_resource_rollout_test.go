@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -51,6 +52,18 @@ func TestResourcePoolEarlyRemovalSurvivesReconcileRestart(t *testing.T) {
 	require.NoError(t, h.client.Status().Update(ctx, &surge))
 	require.Nil(t, reconcile())
 	*h.now = h.now.Add(poolUnschedulableWindow + time.Second)
+	live, _ := useIndependentPoolSandboxReader(h)
+	live.failAt, live.listErr = 1, errors.New("Sandbox LIST unavailable before reserving early removal")
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.ErrorIs(t, err, live.listErr)
+	require.Equal(t, 1, live.lists)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	require.Empty(t, h.pool.Annotations[placement.AnnotationPoolEarlyRemoval])
+	require.Empty(t, h.drainer.requests)
+	require.Len(t, h.pods(t), 3)
+	require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, old.Name)))
+	h.reconciler.DurableReader = nil
+
 	beforeStatus := errors.New("interrupted after persisting early removal")
 	baseClient := h.reconciler.Client.(client.WithWatch)
 	h.reconciler.Client = interceptor.NewClient(baseClient, interceptor.Funcs{
@@ -61,7 +74,7 @@ func TestResourcePoolEarlyRemovalSurvivesReconcileRestart(t *testing.T) {
 			return c.SubResource(name).Update(ctx, obj, opts...)
 		},
 	})
-	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
 	require.ErrorIs(t, err, beforeStatus)
 	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
 	persisted, held, err := placement.PoolEarlyRemovalFromAnnotation(h.pool)
@@ -466,34 +479,164 @@ func TestResourcePoolObsoletePendingCleanupRechecksBeforeDelete(t *testing.T) {
 	require.NotNil(t, current.Status.ContainerStatuses[0].State.Running)
 }
 
-func TestResourcePoolLateAssignmentPreventsDeleteAfterEmptyACK(t *testing.T) {
-	h := newPlannedUpgradeHarness(t, 2, 2, false)
+func newResourcePoolScaleDownHarness(t *testing.T) (*plannedUpgradeHarness, *corev1.Pod) {
+	t.Helper()
+	h := newPlannedUpgradeHarness(t, 0, 1, false)
 	ctx := t.Context()
-	pod := getFastletPod(t, h.client, "old-0")
+	h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1}
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	pods := h.pods(t)
+	require.Len(t, pods, 1)
+	pod := &pods[0]
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = "10.0.2.1"
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, h.client.Status().Update(ctx, pod))
+	observeRolloutFastlet(t, h, pod, 0)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	h.pool.Status.FastletRevision = pod.Annotations[placement.AnnotationPodTemplateHash]
+	require.NoError(t, h.client.Status().Update(ctx, h.pool))
+	h.pool.Spec.Capacity.PoolMin = 0
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	h.drainer.respond = resourcePoolEmptyDrainACK
+	return h, pod
+}
+
+func useIndependentPoolSandboxReader(h *plannedUpgradeHarness) (*poolSandboxReader, client.Client) {
+	sandboxes := fake.NewClientBuilder().WithScheme(h.reconciler.Scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).Build()
+	live := &poolSandboxReader{Reader: h.client, sandboxes: sandboxes}
+	h.reconciler.DurableReader = live
+	return live, sandboxes
+}
+
+func createResumingPoolSandbox(t *testing.T, c client.Client, pool *apiv1alpha2.SandboxPool) {
+	t.Helper()
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Namespace: pool.Namespace, Name: "late-resume"},
+		Spec:       apiv1alpha2.SandboxSpec{PoolRef: pool.Name},
+	}
+	require.NoError(t, c.Create(t.Context(), sandbox))
+	sandbox.Status.Runtime.State = apiv1alpha2.RuntimeResuming
+	require.NoError(t, c.Status().Update(t.Context(), sandbox))
+}
+
+func TestResourcePoolRechecksDemandBeforeScaleDown(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stabilizing   bool
+		cacheHasWork  bool
+		liveHasWork   bool
+		wantDrain     bool
+		wantCandidate bool
+	}{
+		{name: "empty pool starts stabilization", wantCandidate: true},
+		{name: "unseen resume prevents stabilization", liveHasWork: true},
+		{name: "unseen resume resets an elapsed window", stabilizing: true, liveHasWork: true},
+		{name: "elapsed window ignores a stale cached resume", stabilizing: true, cacheHasWork: true, wantDrain: true, wantCandidate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, pod := newResourcePoolScaleDownHarness(t)
+			ctx := t.Context()
+			live, sandboxes := useIndependentPoolSandboxReader(h)
+			if tc.stabilizing {
+				apiMeta.SetStatusCondition(&h.pool.Status.Conditions, metav1.Condition{
+					Type: apiv1alpha2.PoolConditionScaleDownCandidate, Status: metav1.ConditionTrue,
+					Reason: apiv1alpha2.ReasonExcessCapacity, LastTransitionTime: metav1.NewTime(h.now.Add(-2 * time.Minute)),
+				})
+				require.NoError(t, h.client.Status().Update(ctx, h.pool))
+			}
+			if tc.cacheHasWork {
+				createResumingPoolSandbox(t, h.client, h.pool)
+			}
+			if tc.liveHasWork {
+				createResumingPoolSandbox(t, sandboxes, h.pool)
+			}
+
+			_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			require.NoError(t, err)
+			require.Equal(t, 1, live.lists)
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+			require.Equal(t, tc.wantCandidate, apiMeta.IsStatusConditionTrue(h.pool.Status.Conditions, apiv1alpha2.PoolConditionScaleDownCandidate))
+			require.Empty(t, h.pool.Annotations[placement.AnnotationPoolEarlyRemoval])
+			require.Equal(t, tc.wantDrain, placement.PodDrainRequested(getFastletPod(t, h.client, pod.Name)))
+			if tc.wantDrain {
+				require.Len(t, h.drainer.requests, 1)
+			} else {
+				require.Empty(t, h.drainer.requests)
+				require.EqualValues(t, 1, h.pool.Status.Fastlets.Desired)
+			}
+		})
+	}
+}
+
+func TestResourcePoolLateAssignmentPreventsDeleteAfterEmptyACK(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lateWork  string
+		failAt    int
+		wantLists int
+	}{
+		{name: "annotation only assignment", lateWork: "assignment", wantLists: 2},
+		{name: "unassigned resume", lateWork: "resume", wantLists: 3},
+		{name: "assignment LIST fails", failAt: 2, wantLists: 2},
+		{name: "capacity LIST fails", failAt: 3, wantLists: 3},
+		{name: "empty Fastlet can be removed", wantLists: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testResourcePoolAdvanceDrain(t, tc.lateWork, tc.failAt, tc.wantLists)
+		})
+	}
+}
+
+func testResourcePoolAdvanceDrain(t *testing.T, lateWork string, failAt, wantLists int) {
+	t.Helper()
+	h, pod := newResourcePoolScaleDownHarness(t)
+	ctx := t.Context()
+	live, sandboxes := useIndependentPoolSandboxReader(h)
+	live.failAt, live.listErr = failAt, errors.New("Sandbox LIST unavailable after ACK")
 	pod.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
 	pod.Annotations[placement.AnnotationDrainID] = "attempt-1"
 	pod.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonScaleDown
 	require.NoError(t, h.client.Update(ctx, pod))
 	h.drainer.respond = func(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
-		sandbox := assignedSandbox("late-create", pod.Name, string(pod.UID))
-		sandbox.Status = apiv1alpha2.SandboxStatus{}
-		require.NoError(t, assignment.SetAssignmentAnnotation(&sandbox, assignment.AssignmentEnvelope{
-			Version: assignment.AssignmentEnvelopeVersion, FastletName: pod.Name, FastletPodUID: string(pod.UID),
-			Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "instance-1",
-			RuntimeProfileHash: "runtime", ResourceProfileHash: "resources", InfraRevision: "infra",
-		}))
-		require.NoError(t, h.client.Create(ctx, &sandbox))
+		require.Equal(t, 1, live.lists, "planning checks live demand before requesting an ACK")
+		switch lateWork {
+		case "assignment":
+			sandbox := assignedSandbox("late-create", pod.Name, string(pod.UID))
+			sandbox.Status = apiv1alpha2.SandboxStatus{}
+			require.NoError(t, assignment.SetAssignmentAnnotation(&sandbox, assignment.AssignmentEnvelope{
+				Version: assignment.AssignmentEnvelopeVersion, FastletName: pod.Name, FastletPodUID: string(pod.UID),
+				Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "instance-1",
+				RuntimeProfileHash: "runtime", ResourceProfileHash: "resources", InfraRevision: "infra",
+			}))
+			require.NoError(t, sandboxes.Create(ctx, &sandbox))
+		case "resume":
+			createResumingPoolSandbox(t, sandboxes, h.pool)
+		}
 		return resourcePoolEmptyDrainACK(request)
 	}
 
-	err := h.reconciler.advanceResourcePoolDrain(ctx, resourcePoolSnapshot{pool: h.pool}, pod, h.pool.Generation)
-	require.NoError(t, err)
-	unassigned, err := h.reconciler.resourcePoolPodUnassigned(ctx, h.pool, pod)
-	require.NoError(t, err)
-	require.False(t, unassigned, "the fresh assignment check sees intent before status projection")
-	current := getFastletPod(t, h.client, pod.Name)
-	require.Equal(t, "attempt-1", current.Annotations[placement.AnnotationDrainAckedID])
-	require.Nil(t, current.DeletionTimestamp, "an assignment written before status projection must fence Delete")
+	_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	if failAt != 0 {
+		require.ErrorIs(t, err, live.listErr)
+	} else {
+		require.NoError(t, err)
+	}
+	require.Len(t, h.drainer.requests, 1)
+	require.Equal(t, wantLists, live.lists)
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	require.Empty(t, h.pool.Annotations[placement.AnnotationPoolEarlyRemoval])
+	var current corev1.Pod
+	err = h.client.Get(ctx, client.ObjectKeyFromObject(pod), &current)
+	if lateWork == "" && failAt == 0 {
+		require.True(t, apierrors.IsNotFound(err))
+	} else {
+		require.NoError(t, err)
+		require.Equal(t, "attempt-1", current.Annotations[placement.AnnotationDrainAckedID])
+		require.Nil(t, current.DeletionTimestamp)
+	}
 }
 
 func resourcePoolEmptyDrainACK(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
