@@ -156,7 +156,9 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 					}
 				}()
 			}
-			scaleDownRequestedAt := time.Now()
+			// Kubernetes truncates Condition.LastTransitionTime to whole seconds, so
+			// align the lower bound to second precision before observing the window.
+			scaleDownRequestedAt := time.Now().Truncate(time.Second)
 			requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				var current apiv1alpha2.SandboxPool
 				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), &current); err != nil {

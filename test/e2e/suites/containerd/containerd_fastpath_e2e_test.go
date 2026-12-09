@@ -849,10 +849,16 @@ func assertUnsupportedContainerdOpsRejected(ctx context.Context, t *testing.T, f
 	}); err == nil {
 		t.Fatal("expected PauseSandbox to fail on containerd runtime")
 	}
-	if _, err := fastPath.ResumeSandbox(ctx, &fastpathv2.ResumeSandboxRequest{
+	// ResumeSandbox is an idempotent desired-state API: calling it on a running,
+	// never-paused Sandbox must return OK with the live Ready state untouched.
+	resumeResp, err := fastPath.ResumeSandbox(ctx, &fastpathv2.ResumeSandboxRequest{
 		RequestId: namespace + "-resume", Sandbox: ref,
-	}); err == nil {
-		t.Fatal("expected ResumeSandbox to fail on containerd runtime")
+	})
+	if err != nil {
+		t.Fatalf("idempotent ResumeSandbox on running containerd sandbox: %v", err)
+	}
+	if resumeResp.GetSandbox().GetRuntime().GetState() != fastpathv2.RuntimeState_RUNTIME_STATE_READY {
+		t.Fatalf("ResumeSandbox state=%v, want READY", resumeResp.GetSandbox().GetRuntime().GetState())
 	}
 }
 
