@@ -105,9 +105,8 @@ func (r *snapshotRuntime) CheckSnapshot(context.Context, *RuntimeSnapshotInput) 
 	return nil
 }
 
-// checkingSnapshotRuntime wraps snapshotRuntime with an optional CheckSnapshot
-// hook while leaving snapshotRuntime itself without SnapshotChecker to keep
-// legacy-driver compatibility covered.
+// checkingSnapshotRuntime wraps snapshotRuntime to override CheckSnapshot with
+// an injectable admission hook and record call counts and inputs.
 type checkingSnapshotRuntime struct {
 	*snapshotRuntime
 	checkMu    sync.Mutex

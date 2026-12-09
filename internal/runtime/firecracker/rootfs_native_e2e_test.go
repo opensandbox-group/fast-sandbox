@@ -274,9 +274,10 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		response, err := manager.CreateSandbox(ctx, request)
 		require.NoError(t, err)
 		require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
-		defer func(id fastletapi.SandboxIdentity) {
-			_ = assembled.Backend.Runtime.DeleteSandbox(context.Background(), id)
-		}(identity)
+		activeIdentity := identity
+		defer func() {
+			require.NoError(t, assembled.Backend.Runtime.DeleteSandbox(context.Background(), activeIdentity))
+		}()
 		live, err := loadState(filepath.Join(driver.config.StateRoot, sandboxStateDir, id))
 		require.NoError(t, err)
 		require.NotNil(t, live.VMM)
@@ -410,7 +411,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		}
 		t.Logf("cycle=%d boot_counter=%d native RootfsOnly published and pulled; source recovered", cycle, boot)
 		if checkpointPod != "" && cycle == 0 {
-			verifyManagedCheckpointQuota(t, ctx, manager, driver, pull, request, live)
+			verifyManagedCheckpointQuota(t, ctx, manager, driver, pull, request, live, &activeIdentity)
 		}
 		if cycle == 0 && os.Getenv("FSB_TEST_NATIVE_FULL_LAYOUT") == "1" {
 			verifyNativeFullLayout(t, ctx, driver, network, live)
@@ -419,7 +420,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 }
 
 // Run against a disposable delegated cgroup and a source qualified for Full restore.
-func verifyManagedCheckpointQuota(t *testing.T, ctx context.Context, manager *fastletsandbox.SandboxManager, driver *Driver, pull *agentpull.Client, source *fastletapi.CreateSandboxRequest, live *SandboxState) {
+func verifyManagedCheckpointQuota(t *testing.T, ctx context.Context, manager *fastletsandbox.SandboxManager, driver *Driver, pull *agentpull.Client, source *fastletapi.CreateSandboxRequest, live *SandboxState, activeIdentity *fastletapi.SandboxIdentity) {
 	t.Helper()
 	verify := func(state *SandboxState) {
 		t.Helper()
@@ -476,6 +477,7 @@ func verifyManagedCheckpointQuota(t *testing.T, ctx context.Context, manager *fa
 	require.NoError(t, pull.PullCheckpoint(ctx, driver.config.StateRoot, artifacts.CheckpointReference(full.ArtifactDigest), full.ManifestRef, full.ArtifactDigest))
 	_, err = manager.CreateSandbox(ctx, &restore)
 	require.NoError(t, err)
+	*activeIdentity = restore.Identity
 	state, err := loadState(filepath.Join(driver.config.StateRoot, sandboxStateDir, restore.Identity.SandboxUID))
 	require.NoError(t, err)
 	verify(state)

@@ -226,8 +226,7 @@ The direct `firecracker` runtime is the snapshot-restore path described above.
 Fast Sandbox also supports `container`, `gvisor`, `kata-qemu`, `kata-clh`,
 `kata-fc`, and `kata-dragonball` through containerd. `kata-fc` uses Kata's
 Firecracker integration and has a different startup path from `firecracker`.
-See [Runtime model](docs/concepts/runtimes.md) and
-[Runtime support](docs/reference/runtime-support.md) for profile details.
+See [Runtime support](docs/reference/runtime-support.md) for profile details.
 
 OverlayBD on-demand loading currently uses the host-side
 [`fsb-vm` path](docs/guides/fsb-vm-user-guide.en.md). The OpenSandbox/Kubernetes

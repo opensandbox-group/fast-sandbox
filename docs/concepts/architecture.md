@@ -149,7 +149,6 @@ NodeJanitor runs on trusted nodes and cleans orphan containerd resources, networ
 ## Further reading
 
 - [Control plane](control-plane.md)
-- [Runtime model](runtimes.md)
 - [Private networking](networking.md)
 - [Data plane](data-plane.md)
 - [Infra Components](infra-components.md)
