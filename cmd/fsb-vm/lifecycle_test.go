@@ -235,6 +235,36 @@ func TestTryLockIsExclusive(t *testing.T) {
 	again()
 }
 
+func TestLockExclusiveAndSharedWaitForRelease(t *testing.T) {
+	dir := t.TempDir()
+	release, err := tryLock(dir, "cache")
+	require.NoError(t, err)
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	_, err = lockExclusive(shortCtx, dir, "cache")
+	require.ErrorIs(t, err, errBusy)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		release()
+	}()
+	unlockEx, err := lockExclusive(t.Context(), dir, "cache")
+	require.NoError(t, err)
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		unlockEx()
+	}()
+	unlockSh1, err := lockShared(t.Context(), dir, "cache")
+	require.NoError(t, err)
+	unlockSh2, err := lockShared(t.Context(), dir, "cache")
+	require.NoError(t, err)
+	unlockSh2()
+	unlockSh1()
+}
+
 // withSandboxRoots points the global state/runtime roots at temp dirs.
 func withSandboxRoots(t *testing.T) {
 	t.Helper()

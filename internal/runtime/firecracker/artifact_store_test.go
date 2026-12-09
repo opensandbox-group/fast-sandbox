@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -345,14 +346,15 @@ func seedOCISandboxHome(
 }
 
 type fakeFSBVMBackend struct {
-	mu          sync.Mutex
-	ociRoot     string
-	calls       [][]string
-	onCreate    func(ctx context.Context, sandboxID string, args []string) ([]byte, error)
-	onPack      func(bundleDir string, args []string) error
-	deleteErr   error
-	packErr     error
-	cachePinErr error
+	mu                sync.Mutex
+	ociRoot           string
+	calls             [][]string
+	onCreate          func(ctx context.Context, sandboxID string, args []string) ([]byte, error)
+	onPack            func(bundleDir string, args []string) error
+	onCacheCheckpoint func(ctx context.Context, args []string) ([]byte, error)
+	deleteErr         error
+	packErr           error
+	cachePinErr       error
 }
 
 func newFakeFSBVMBackend(ociRoot string) *fakeFSBVMBackend {
@@ -385,6 +387,7 @@ func (f *fakeFSBVMBackend) run(ctx context.Context, args []string, _ []byte) ([]
 	f.calls = append(f.calls, append([]string(nil), args...))
 	onCreate := f.onCreate
 	onPack := f.onPack
+	onCacheCheckpoint := f.onCacheCheckpoint
 	deleteErr := f.deleteErr
 	packErr := f.packErr
 	cachePinErr := f.cachePinErr
@@ -458,6 +461,12 @@ func (f *fakeFSBVMBackend) run(ctx context.Context, args []string, _ []byte) ([]
 		return nil, nil
 
 	case "cache-checkpoint":
+		if onCacheCheckpoint != nil {
+			out, err := onCacheCheckpoint(ctx, args)
+			if err != nil {
+				return out, err
+			}
+		}
 		if cachePinErr != nil {
 			return []byte("cache pin failed"), cachePinErr
 		}
@@ -2702,5 +2711,126 @@ func TestArtifactStoreReviewRegressions(t *testing.T) {
 		_, err = store.RecoverPublishingTasks(context.Background())
 		require.NoError(t, err)
 		assert.DirExists(t, unsweptOrphan, "orphan sweep must skip deletion when capture journal scan fails")
+	})
+}
+
+func TestArtifactStoreOCISerializesConcurrentCacheCheckpoint(t *testing.T) {
+	t.Run("concurrent_record_publishing_preserves_local_consumable", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var totalCalls atomic.Int32
+
+		// Simulate a strict non-blocking cache-checkpoint lock: any overlap
+		// immediately fails with "operation already in progress".
+		h.fsb.onCacheCheckpoint = func(_ context.Context, _ []string) ([]byte, error) {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			totalCalls.Add(1)
+			if cur > 1 {
+				return []byte("Error: operation already in progress"), errors.New("exit status 1")
+			}
+			time.Sleep(20 * time.Millisecond)
+			return nil, nil
+		}
+
+		store := h.newStore()
+		const concurrency = 3
+		artifactsList := make([]directvm.BootArtifact, concurrency)
+		for i := range concurrency {
+			snapID := fmt.Sprintf("snap-concurrent-%d", i)
+			sbID := fmt.Sprintf("sb-concurrent-%d", i)
+			staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+			require.NoError(t, os.MkdirAll(staging, 0o700))
+
+			owner := artifacts.CheckpointOwner{SandboxUID: sbID, Namespace: "tenant-a"}
+			doc := testBootManifestDoc(t, false, &owner)
+			raw, err := json.Marshal(doc)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+				[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
+
+			artifactsList[i] = directvm.BootArtifact{
+				SnapshotID: snapID,
+				SnapshotIdentity: &fastletapi.SnapshotIdentity{
+					SnapshotUID: fmt.Sprintf("ckpt-uid-%d", i),
+					Namespace:   owner.Namespace,
+					Name:        fmt.Sprintf("ckpt-%d", i),
+					Sandbox:     artifactTestIdentity(sbID, 1, 1),
+				},
+				Kind:       fastletapi.SnapshotKindCheckpoint,
+				Mode:       fastletapi.SnapshotModeFull,
+				StagingDir: staging,
+				Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+				SizeBytes:  4096,
+			}
+		}
+
+		start := make(chan struct{})
+		results := make([]directvm.BootArtifact, concurrency)
+		errs := make([]error, concurrency)
+		var wg sync.WaitGroup
+		for i := range concurrency {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				results[idx], errs[idx] = store.RecordPublishing(context.Background(), artifactsList[idx])
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		for i := range concurrency {
+			require.NoError(t, errs[i], "sandbox %d RecordPublishing failed", i)
+			assert.True(t, results[i].LocalConsumable, "sandbox %d must preserve LocalConsumable=true", i)
+			assert.FileExists(t, filepath.Join(artifactsList[i].StagingDir, publishTaskFileName))
+			assert.DirExists(t, filepath.Join(artifactsList[i].StagingDir, ".cache-pins"))
+		}
+		assert.Equal(t, int32(concurrency), totalCalls.Load())
+		assert.Equal(t, int32(1), maxInFlight.Load(), "cache-checkpoint invocations must not overlap")
+	})
+
+	t.Run("waiting_caller_honors_context_cancellation", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h.fsb.onCacheCheckpoint = func(_ context.Context, _ []string) ([]byte, error) {
+			close(entered)
+			<-release
+			return nil, nil
+		}
+		store := h.newStore()
+
+		makeStaging := func(snapID string) string {
+			dir := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+			require.NoError(t, os.MkdirAll(dir, 0o700))
+			return dir
+		}
+		published := &ocitemplate.PublishedCheckpoint{
+			Reference: testOCIDigestRef,
+			Metadata:  json.RawMessage(`{"oci":{}}`),
+		}
+
+		firstDone := make(chan error, 1)
+		go func() {
+			firstDone <- store.oci.cacheCheckpointWithPin(context.Background(), makeStaging("snap-hold"), "snap-hold", published, "", "")
+		}()
+		<-entered
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := store.oci.cacheCheckpointWithPin(waitCtx, makeStaging("snap-cancel"), "snap-cancel", published, "", "")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		close(release)
+		require.NoError(t, <-firstDone)
 	})
 }

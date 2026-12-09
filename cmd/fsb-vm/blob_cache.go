@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,7 +30,7 @@ func newTrimBlobCacheCommand() *cobra.Command {
 			} else if err != nil {
 				return err
 			}
-			unlock, err := tryLock(blobCacheRoot(), "cache")
+			unlock, err := lockExclusive(cmd.Context(), blobCacheRoot(), "cache")
 			if err != nil {
 				return err
 			}
@@ -166,15 +167,15 @@ func trimBlobCache(maxBytes int64, maxFiles int, minFree uint64) error {
 // Pins live beside the device config. Existing teardown removes that directory
 // only after unmount and device release, including crash recovery and shared
 // snapfiles. No process-local reference count or daemon extension is needed.
-func cachedLowers(home string, image resolvedImage) []OverlayBDBSConfigLower {
+func cachedLowers(ctx context.Context, home string, image resolvedImage) []OverlayBDBSConfigLower {
 	lowers := lowersFor(image)
 	if global.blobCacheMaxBytes <= 0 {
 		return lowers
 	}
-	// Use a shared lock so concurrent creates can pin locally cached lower
-	// blobs in parallel without colliding with each other, while still
-	// excluding concurrent cache admission/eviction (LOCK_EX).
-	unlock, err := trySharedLock(blobCacheRoot(), "cache")
+	// Wait for a shared lock so concurrent creates/packs can pin locally cached
+	// lower blobs in parallel without silently missing the cache during a brief
+	// cache-checkpoint or trim-blob-cache LOCK_EX window.
+	unlock, err := lockShared(ctx, blobCacheRoot(), "cache")
 	if err != nil {
 		return lowers
 	}
