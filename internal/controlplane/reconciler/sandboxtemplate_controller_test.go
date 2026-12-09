@@ -1395,6 +1395,86 @@ func TestSandboxTemplateBuildNodeSelectorAnnotation(t *testing.T) {
 	}
 }
 
+func TestSandboxTemplateBuildPodMetadata(t *testing.T) {
+	for _, name := range []string{"empty", "populated"} {
+		t.Run(name, func(t *testing.T) {
+			withMetadata := name == "populated"
+			template := newSandboxTemplate("tenant-a", "metadata")
+			wantLabels := map[string]string{
+				sandboxTemplateBuildLabel:      template.Name,
+				sandboxTemplateNamespaceLabel:  template.Namespace,
+				sandboxTemplateGenerationLabel: "1",
+			}
+			if withMetadata {
+				template.Labels = map[string]string{
+					"example.com/team":             "training",
+					sandboxTemplateBuildLabel:      "other",
+					sandboxTemplateNamespaceLabel:  "other",
+					sandboxTemplateGenerationLabel: "99",
+				}
+				template.Annotations = map[string]string{
+					"example.com/cost-center":                         "research",
+					BuildNodeSelectorAnnotation:                       `{"zone":"a"}`,
+					sandboxTemplateManifestRefAnnot:                   "s3://stale/manifest.json",
+					sandboxTemplateArtifactDigestAnn:                  "stale-digest",
+					apiv1alpha2.SandboxTemplateArtifactModeAnnotation: "RootfsOnly",
+					corev1.LastAppliedConfigAnnotation:                "{}",
+				}
+				wantLabels["example.com/team"] = "training"
+			}
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+			pods := listBuilderPods(t, r, template.Namespace)
+			require.Len(t, pods, 1)
+			require.Equal(t, wantLabels, pods[0].Labels)
+			if withMetadata {
+				require.Equal(t, map[string]string{"example.com/cost-center": "research"}, pods[0].Annotations)
+				require.Equal(t, "a", pods[0].Spec.NodeSelector["zone"])
+			} else {
+				require.Empty(t, pods[0].Annotations)
+			}
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, template.Labels, updated.Labels)
+			require.Equal(t, template.Annotations, updated.Annotations)
+		})
+	}
+}
+
+func TestSandboxTemplateMetadataEditPreservesBuild(t *testing.T) {
+	template := newSandboxTemplate("tenant-a", "metadata-edit")
+	template.Labels = map[string]string{"example.com/team": "original"}
+	template.Annotations = map[string]string{"example.com/cost-center": "original"}
+	r := newSandboxTemplateReconciler(t, template)
+	key := client.ObjectKeyFromObject(template)
+	reconcileOnce(t, r, key)
+	pods := listBuilderPods(t, r, template.Namespace)
+	require.Len(t, pods, 1)
+	original := pods[0]
+
+	for _, phase := range []corev1.PodPhase{corev1.PodRunning, corev1.PodSucceeded} {
+		pod := original.DeepCopy()
+		require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(pod), pod))
+		pod.Status.Phase = phase
+		pod.Status.StartTime = ptr(metav1.Now())
+		require.NoError(t, r.Status().Update(context.Background(), pod))
+		reconcileOnce(t, r, key)
+
+		updated := getSandboxTemplate(t, r, key)
+		status := updated.Status.DeepCopy()
+		updated.Labels["example.com/team"] = string(phase)
+		updated.Annotations["example.com/cost-center"] = string(phase)
+		require.NoError(t, r.Update(context.Background(), &updated))
+		reconcileOnce(t, r, key)
+		pods = listBuilderPods(t, r, template.Namespace)
+		require.Len(t, pods, 1)
+		require.Equal(t, original.UID, pods[0].UID)
+		require.Equal(t, original.Labels, pods[0].Labels)
+		require.Equal(t, original.Annotations, pods[0].Annotations)
+		require.Equal(t, *status, getSandboxTemplate(t, r, key).Status)
+	}
+}
+
 // TestSandboxTemplateInvalidBuildNodeSelectorFailsBeforeCreatingPod: an
 // invalid annotation fails the build terminally with no Pod; fixing the
 // annotation (no generation bump) retries the build.
