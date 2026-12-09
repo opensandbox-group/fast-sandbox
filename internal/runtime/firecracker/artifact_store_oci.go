@@ -88,6 +88,11 @@ type ociArtifactProvider struct {
 	// processes against the node blob-cache lock.
 	cachePinSem chan struct{}
 
+	// uploadSem bounds active background OCI PushPrepared uploads within this
+	// Fastlet so bursty pauses do not starve foreground fsb-vm pack disk I/O or
+	// saturate the registry while MaxPublishingTasks still admits queued pins.
+	uploadSem chan struct{}
+
 	publishingMu          sync.Mutex
 	publishingTasks       int
 	publishingPinnedBytes int64
@@ -96,11 +101,31 @@ type ociArtifactProvider struct {
 	retainedPins          map[string]retainedPublishingPin
 }
 
+func resolveMaxConcurrentOCIUploads(configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	raw := strings.TrimSpace(os.Getenv(ociMaxConcurrentUploadsEnv))
+	if raw == "" {
+		return defaultMaxConcurrentOCIUploads
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return defaultMaxConcurrentOCIUploads
+	}
+	return n
+}
+
 func newOCIArtifactProvider(parent *ArtifactStore) *ociArtifactProvider {
+	var configuredUploads int
+	if parent != nil {
+		configuredUploads = parent.cfg.MaxConcurrentOCIUploads
+	}
 	return &ociArtifactProvider{
 		parent:             parent,
 		attachments:        make(map[string]ociTrackedAttachment),
 		cachePinSem:        make(chan struct{}, 1),
+		uploadSem:          make(chan struct{}, resolveMaxConcurrentOCIUploads(configuredUploads)),
 		pendingPublishes:   make(map[string]*pendingOCIPublish),
 		recoveredPublishes: make(map[string]*recoveredOCIPublish),
 		retainedPins:       make(map[string]retainedPublishingPin),
@@ -1406,7 +1431,8 @@ func (p *ociArtifactProvider) pushPreparedWithRetry(ctx context.Context, pending
 		if !deadline.IsZero() {
 			attemptCtx, cancelAttempt = context.WithDeadline(ctx, deadline)
 		}
-		err := p.publisher().PushPrepared(attemptCtx, pending.prepared, pending.artifactsDir, pending.credentials, pending.pushOptions...)
+		err := p.pushPreparedAttempt(attemptCtx, pending)
+		deadlineExceeded := !deadline.IsZero() && (time.Now().After(deadline) || errors.Is(attemptCtx.Err(), context.DeadlineExceeded))
 		if cancelAttempt != nil {
 			cancelAttempt()
 		}
@@ -1416,7 +1442,7 @@ func (p *ociArtifactProvider) pushPreparedWithRetry(ctx context.Context, pending
 		if !shouldRetry || ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return err
 		}
-		if !deadline.IsZero() && (time.Now().After(deadline) || errors.Is(attemptCtx.Err(), context.DeadlineExceeded)) {
+		if deadlineExceeded {
 			return fmt.Errorf("checkpoint background publish exceeded %s ceiling: %w", ceiling, err)
 		}
 		sleep := retryBackoff
@@ -1435,6 +1461,33 @@ func (p *ociArtifactProvider) pushPreparedWithRetry(ctx context.Context, pending
 		case <-timer.C:
 		}
 		retryBackoff = min(retryBackoff*2, maxBackoff)
+	}
+}
+
+func (p *ociArtifactProvider) pushPreparedAttempt(ctx context.Context, pending *pendingOCIPublish) error {
+	releaseUploadSlot, err := p.acquireUploadSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseUploadSlot()
+	return p.publisher().PushPrepared(ctx, pending.prepared, pending.artifactsDir, pending.credentials, pending.pushOptions...)
+}
+
+func (p *ociArtifactProvider) acquireUploadSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.uploadSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case p.uploadSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-p.uploadSem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 

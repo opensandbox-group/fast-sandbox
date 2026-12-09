@@ -57,6 +57,7 @@ func newArtifactStoreTestHarness(t *testing.T) *artifactStoreTestHarness {
 	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
 	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "false")
 	t.Setenv(ociSnapshotRepositoryEnv, "")
+	t.Setenv(ociMaxConcurrentUploadsEnv, "")
 
 	stateRoot := t.TempDir()
 	podUID := "pod-1"
@@ -507,6 +508,7 @@ type fakeOCIPublisher struct {
 	verifyErr       error
 	pushErr         error
 	pushFailTimes   int
+	onPush          func(ctx context.Context, prepared *ocitemplate.PreparedPublish) error
 	prepareCalls    int
 	verifyCalls     int
 	pushCalls       int
@@ -567,7 +569,7 @@ func (f *fakeOCIPublisher) PreparePublishVerifyDigest(
 
 func (f *fakeOCIPublisher) PushPrepared(
 	ctx context.Context,
-	_ *ocitemplate.PreparedPublish,
+	prepared *ocitemplate.PreparedPublish,
 	_ string,
 	_ ocitemplate.CredentialFunc,
 	_ ...ocitemplate.RepositoryOption,
@@ -577,9 +579,13 @@ func (f *fakeOCIPublisher) PushPrepared(
 	call := f.pushCalls
 	failTimes := f.pushFailTimes
 	pushErr := f.pushErr
+	onPush := f.onPush
 	f.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if onPush != nil {
+		return onPush(ctx, prepared)
 	}
 	if call <= failTimes {
 		return errors.New("transient registry 503")
@@ -2832,5 +2838,411 @@ func TestArtifactStoreOCISerializesConcurrentCacheCheckpoint(t *testing.T) {
 
 		close(release)
 		require.NoError(t, <-firstDone)
+	})
+}
+
+func TestArtifactStoreOCIBoundsConcurrentUploads(t *testing.T) {
+	stageCheckpoint := func(t *testing.T, h *artifactStoreTestHarness, store *ArtifactStore, snapID, sbID string) (artifacts.CheckpointOwner, directvm.BootArtifact) {
+		t.Helper()
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+
+		owner := artifacts.CheckpointOwner{SandboxUID: sbID, Namespace: "tenant-a"}
+		doc := testBootManifestDoc(t, false, &owner)
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, ocitemplate.RootfsUpperName),
+			[]byte(`{"repository":"r.example/templates/base","virtualSizeBytes":1048576}`), 0o600))
+
+		artifact := directvm.BootArtifact{
+			SnapshotID: snapID,
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: "ckpt-uid-" + snapID,
+				Namespace:   owner.Namespace,
+				Name:        "ckpt-" + snapID,
+				Sandbox:     artifactTestIdentity(sbID, 1, 1),
+			},
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			Mode:       fastletapi.SnapshotModeFull,
+			StagingDir: staging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+			SizeBytes:  4096,
+		}
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		require.True(t, recorded.LocalConsumable)
+		return owner, recorded
+	}
+
+	seedRecoveredTask := func(t *testing.T, h *artifactStoreTestHarness, stagingRoot, snapID, sbID string) {
+		t.Helper()
+		blobDigest := strings.Repeat("f", 64)
+		blobPath := filepath.Join(h.stateRoot, "oci/blobs/sha256", blobDigest)
+		require.NoError(t, os.MkdirAll(filepath.Dir(blobPath), 0o750))
+		require.NoError(t, os.WriteFile(blobPath, []byte("blob-bytes"), 0o640))
+
+		staging := filepath.Join(stagingRoot, snapID)
+		artifactsDir := filepath.Join(staging, "artifacts", "snapshot_"+snapID)
+		require.NoError(t, os.MkdirAll(filepath.Join(artifactsDir, "manifest"), 0o750))
+		require.NoError(t, os.MkdirAll(filepath.Join(staging, ".cache-pins"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, ".cache-pins", blobDigest), []byte("pin"), 0o640))
+
+		owner := artifacts.CheckpointOwner{SandboxUID: sbID, Namespace: "tenant-a"}
+		manifestBytes, err := json.Marshal(testBootManifestDoc(t, false, &owner))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), manifestBytes, 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "manifest", "index.json"), []byte(`{}`), 0o640))
+
+		sum := artifacts.SHA256Of(manifestBytes)
+		rec := persistedPublishTask{
+			Identity:       fastletapi.SnapshotIdentity{Sandbox: artifactTestIdentity(sbID, 1, 1), Namespace: "tenant-a"},
+			SnapshotID:     snapID,
+			Kind:           fastletapi.SnapshotKindCheckpoint,
+			Mode:           fastletapi.SnapshotModeFull,
+			ProducerPodUID: h.podUID,
+			Destination:    "r.example/templates/base:" + snapID,
+			Source:         testOCIFullRef,
+			SizeBytes:      1024,
+			PinBytes:       4096,
+			ArtifactDigest: sum,
+			Published: &ocitemplate.PublishedCheckpoint{
+				Reference:          ocitemplate.Prefix + "r.example/templates/base@sha256:" + sum,
+				Metadata:           json.RawMessage(`{"oci":{}}`),
+				RequiredLocalBlobs: []string{"sha256:" + blobDigest},
+			},
+		}
+		require.NoError(t, writePublishTaskAtomic(staging, rec))
+	}
+
+	recordMax := func(maxInFlight *atomic.Int32, cur int32) {
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				return
+			}
+		}
+	}
+
+	t.Run("config_and_env_resolution", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		assert.Equal(t, defaultMaxConcurrentOCIUploads, cap(h.newStore().oci.uploadSem))
+
+		t.Setenv(ociMaxConcurrentUploadsEnv, "3")
+		assert.Equal(t, 3, cap(h.newStore().oci.uploadSem))
+
+		for _, invalid := range []string{"0", "-1", "abc"} {
+			t.Setenv(ociMaxConcurrentUploadsEnv, invalid)
+			assert.Equal(t, defaultMaxConcurrentOCIUploads, cap(h.newStore().oci.uploadSem), "invalid env %q must fall back to default", invalid)
+		}
+
+		t.Setenv(ociMaxConcurrentUploadsEnv, "1")
+		overrideStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentOCIUploads = 4
+		})
+		assert.Equal(t, 4, cap(overrideStore.oci.uploadSem), "explicit ArtifactStoreConfig must override env")
+	})
+
+	t.Run("finish_publish_bounds_active_uploads_while_preserving_publishing_queue", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var totalCalls atomic.Int32
+		entered := make(chan struct{}, 8)
+		release := make(chan struct{})
+
+		h.ociPub.onPush = func(_ context.Context, _ *ocitemplate.PreparedPublish) error {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			recordMax(&maxInFlight, cur)
+			totalCalls.Add(1)
+			entered <- struct{}{}
+			<-release
+			return nil
+		}
+
+		store := h.newStore()
+		require.Equal(t, defaultMaxConcurrentOCIUploads, cap(store.oci.uploadSem))
+
+		const totalTasks = 6
+		owners := make([]artifacts.CheckpointOwner, totalTasks)
+		recorded := make([]directvm.BootArtifact, totalTasks)
+		for i := range totalTasks {
+			owners[i], recorded[i] = stageCheckpoint(t, h, store, fmt.Sprintf("snap-bound-%d", i), fmt.Sprintf("sb-bound-%d", i))
+		}
+
+		errs := make([]error, totalTasks)
+		var wg sync.WaitGroup
+		for i := range totalTasks {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, errs[idx] = store.PublishCheckpoint(context.Background(), owners[idx], recorded[idx])
+			}(i)
+		}
+
+		// Wait until the semaphore is full (2 active uploads), then verify no 3rd
+		// upload enters while the first 2 are blocked.
+		for range defaultMaxConcurrentOCIUploads {
+			<-entered
+		}
+		select {
+		case <-entered:
+			t.Fatal("more than defaultMaxConcurrentOCIUploads entered PushPrepared concurrently")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		wg.Wait()
+
+		for i := range totalTasks {
+			require.NoError(t, errs[i], "publish %d failed", i)
+		}
+		assert.Equal(t, int32(totalTasks), totalCalls.Load())
+		assert.Equal(t, int32(defaultMaxConcurrentOCIUploads), maxInFlight.Load())
+		assert.Zero(t, len(store.oci.uploadSem), "all upload slots must be released")
+	})
+
+	t.Run("shared_semaphore_across_finish_publish_and_resume_publishing_task", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		stagingRoot := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID)
+		seedRecoveredTask(t, h, stagingRoot, "snap-shared-rec-0", "sb-shared-rec-0")
+		seedRecoveredTask(t, h, stagingRoot, "snap-shared-rec-1", "sb-shared-rec-1")
+
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var totalCalls atomic.Int32
+		entered := make(chan struct{}, 8)
+		release := make(chan struct{})
+
+		h.ociPub.onPush = func(_ context.Context, _ *ocitemplate.PreparedPublish) error {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			recordMax(&maxInFlight, cur)
+			totalCalls.Add(1)
+			entered <- struct{}{}
+			<-release
+			return nil
+		}
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.StagingRoot = stagingRoot
+			cfg.MaxConcurrentOCIUploads = 2
+		})
+		recovered, err := store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, recovered, 2)
+
+		liveOwner0, liveArt0 := stageCheckpoint(t, h, store, "snap-shared-live-0", "sb-shared-live-0")
+		liveOwner1, liveArt1 := stageCheckpoint(t, h, store, "snap-shared-live-1", "sb-shared-live-1")
+
+		errs := make([]error, 4)
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_, errs[0] = store.ResumePublishingTask(context.Background(), "snap-shared-rec-0")
+		}()
+		go func() {
+			defer wg.Done()
+			_, errs[1] = store.ResumePublishingTask(context.Background(), "snap-shared-rec-1")
+		}()
+		go func() {
+			defer wg.Done()
+			_, errs[2] = store.PublishCheckpoint(context.Background(), liveOwner0, liveArt0)
+		}()
+		go func() {
+			defer wg.Done()
+			_, errs[3] = store.PublishCheckpoint(context.Background(), liveOwner1, liveArt1)
+		}()
+
+		for range 2 {
+			<-entered
+		}
+		select {
+		case <-entered:
+			t.Fatal("combined finishPublish and resumePublishingTask exceeded upload concurrency cap")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		wg.Wait()
+
+		for i, err := range errs {
+			require.NoError(t, err, "task %d failed", i)
+		}
+		assert.Equal(t, int32(4), totalCalls.Load())
+		assert.Equal(t, int32(2), maxInFlight.Load())
+		assert.Zero(t, len(store.oci.uploadSem))
+	})
+
+	t.Run("waiting_upload_honors_context_cancellation_and_shutdown_without_leaking_slot", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		enteredFirst := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var pushCalls atomic.Int32
+
+		h.ociPub.onPush = func(_ context.Context, _ *ocitemplate.PreparedPublish) error {
+			call := pushCalls.Add(1)
+			if call == 1 {
+				close(enteredFirst)
+				<-releaseFirst
+			}
+			return nil
+		}
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentOCIUploads = 1
+		})
+
+		owner1, art1 := stageCheckpoint(t, h, store, "snap-cancel-hold", "sb-cancel-hold")
+		owner2, art2 := stageCheckpoint(t, h, store, "snap-cancel-wait", "sb-cancel-wait")
+		owner3, art3 := stageCheckpoint(t, h, store, "snap-shutdown-wait", "sb-shutdown-wait")
+		owner4, art4 := stageCheckpoint(t, h, store, "snap-after-release", "sb-after-release")
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := store.PublishCheckpoint(context.Background(), owner1, art1)
+			firstDone <- err
+		}()
+		<-enteredFirst
+
+		// Regular cancellation while queued aborts promptly without calling PushPrepared
+		// and cleans staging.
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := store.PublishCheckpoint(ctx2, owner2, art2)
+			secondDone <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+		cancel2()
+		require.ErrorIs(t, <-secondDone, context.Canceled)
+		assert.NoDirExists(t, art2.StagingDir, "regular cancellation must remove staging")
+
+		// Graceful Fastlet shutdown while queued aborts promptly and preserves staging
+		// for post-restart recovery.
+		ctx3, cancel3 := context.WithCancelCause(context.Background())
+		thirdDone := make(chan error, 1)
+		go func() {
+			_, err := store.PublishCheckpoint(ctx3, owner3, art3)
+			thirdDone <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+		cancel3(runtimecontract.ErrFastletShutdown)
+		require.ErrorIs(t, <-thirdDone, context.Canceled)
+		assert.DirExists(t, art3.StagingDir, "ErrFastletShutdown while waiting for upload slot must preserve staging")
+
+		assert.Equal(t, int32(1), pushCalls.Load(), "canceled waiters must not invoke PushPrepared")
+
+		close(releaseFirst)
+		require.NoError(t, <-firstDone)
+
+		// Subsequent upload acquires the single slot cleanly, proving no slot leak.
+		_, err := store.PublishCheckpoint(context.Background(), owner4, art4)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), pushCalls.Load())
+		assert.Zero(t, len(store.oci.uploadSem))
+	})
+
+	t.Run("retry_backoff_releases_upload_slot_for_sibling_upload", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var firstFailed atomic.Bool
+		firstAttemptFailed := make(chan struct{})
+		siblingFinished := make(chan struct{})
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentOCIUploads = 1
+			cfg.OCIPushRetryInitial = 100 * time.Millisecond
+			cfg.OCIPushRetryMax = 100 * time.Millisecond
+		})
+
+		ownerA, artA := stageCheckpoint(t, h, store, "snap-retry-a", "sb-retry-a")
+		ownerB, artB := stageCheckpoint(t, h, store, "snap-retry-b", "sb-retry-b")
+
+		var orderMu sync.Mutex
+		var order []string
+		h.ociPub.onPush = func(_ context.Context, prepared *ocitemplate.PreparedPublish) error {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			recordMax(&maxInFlight, cur)
+
+			orderMu.Lock()
+			if prepared.ArtifactDigest == artA.ArtifactDigest {
+				if firstFailed.CompareAndSwap(false, true) {
+					order = append(order, "A-fail")
+					orderMu.Unlock()
+					close(firstAttemptFailed)
+					return errors.New("transient registry 503")
+				}
+				order = append(order, "A-ok")
+				orderMu.Unlock()
+				return nil
+			}
+			order = append(order, "B-ok")
+			orderMu.Unlock()
+			close(siblingFinished)
+			return nil
+		}
+
+		doneA := make(chan error, 1)
+		go func() {
+			_, err := store.PublishCheckpoint(context.Background(), ownerA, artA)
+			doneA <- err
+		}()
+
+		<-firstAttemptFailed
+		_, errB := store.PublishCheckpoint(context.Background(), ownerB, artB)
+		require.NoError(t, errB)
+		<-siblingFinished
+		require.NoError(t, <-doneA)
+
+		orderMu.Lock()
+		gotOrder := append([]string(nil), order...)
+		orderMu.Unlock()
+		assert.Equal(t, []string{"A-fail", "B-ok", "A-ok"}, gotOrder, "sibling upload must proceed while failed upload sleeps in retry backoff")
+		assert.Equal(t, int32(1), maxInFlight.Load())
+		assert.Zero(t, len(store.oci.uploadSem))
+	})
+
+	t.Run("waiting_upload_respects_detached_publish_ceiling", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		enteredFirst := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var pushCalls atomic.Int32
+
+		h.ociPub.onPush = func(_ context.Context, _ *ocitemplate.PreparedPublish) error {
+			if pushCalls.Add(1) == 1 {
+				close(enteredFirst)
+				<-releaseFirst
+			}
+			return nil
+		}
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentOCIUploads = 1
+			cfg.OCIPublishMaxDuration = 40 * time.Millisecond
+		})
+
+		owner1, art1 := stageCheckpoint(t, h, store, "snap-ceil-hold", "sb-ceil-hold")
+		owner2, art2 := stageCheckpoint(t, h, store, "snap-ceil-wait", "sb-ceil-wait")
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := store.PublishCheckpoint(context.Background(), owner1, art1)
+			firstDone <- err
+		}()
+		<-enteredFirst
+
+		_, err := store.PublishCheckpoint(context.Background(), owner2, art2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ceiling")
+		assert.Equal(t, int32(1), pushCalls.Load(), "ceiling-expired waiter must not invoke PushPrepared")
+
+		close(releaseFirst)
+		<-firstDone
+		assert.Zero(t, len(store.oci.uploadSem))
 	})
 }
