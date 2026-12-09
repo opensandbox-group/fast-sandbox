@@ -784,6 +784,14 @@ func (s *Server) durableSandboxFromReference(ctx context.Context, reference *fas
 	return &sandbox, nil
 }
 
+func sandboxResetPending(sandbox *apiv1alpha2.Sandbox) bool {
+	if sandbox == nil || sandbox.Spec.ResetRevision == nil {
+		return false
+	}
+	return sandbox.Status.Runtime.AcceptedResetRevision == nil ||
+		sandbox.Spec.ResetRevision.After(sandbox.Status.Runtime.AcceptedResetRevision.Time)
+}
+
 func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) (alreadyRunning bool, err error) {
 	if sandbox.DeletionTimestamp != nil {
 		return false, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
@@ -803,6 +811,9 @@ func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpath
 	// resume is still converging.
 	if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused {
 		return true, nil
+	}
+	if sandboxResetPending(sandbox) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox reset is pending; cannot resume from the previous checkpoint")
 	}
 	// Once released (Paused or Publishing), resuming requires the recorded
 	// checkpoint. Before release a checkpoint may not exist yet and Resume
@@ -895,6 +906,9 @@ func (s *Server) executeFastPathResume(
 		return nil, grpcResumeAffinityError(err)
 	}
 	orchestrator.UseCompatibleFastlets(&parameters, pool)
+	if err := assignment.ValidateResolvedResourceAnnotations(resuming, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
 	affinity := fastPathResumeAffinity(resuming.Status.Runtime.Checkpoint)
 	candidates, err := s.selectFastletsForResume(orchestrator, resuming, parameters, affinity)
 	if err != nil {
@@ -1084,6 +1098,9 @@ func prepareResumeCommit(
 		(candidate.PodName != checkpoint.FastletName || candidate.PodUID != string(checkpoint.FastletPodUID)) {
 		return assignment.AssignmentEnvelope{}, false, false, status.Error(codes.Aborted, "Sandbox checkpoint changed concurrently during resume")
 	}
+	if err := validateResumeResourceIntent(current, pool, parameters); err != nil {
+		return assignment.AssignmentEnvelope{}, false, false, err
+	}
 	attempt := max(current.Status.Placement.Attempt, checkpoint.AssignmentAttempt) + 1
 	generation := max(current.Status.Runtime.Generation, checkpoint.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
 	routeGeneration := max(current.Status.DataPlane.RouteGeneration, int64(1))
@@ -1099,6 +1116,20 @@ func prepareResumeCommit(
 	}
 	assignment.ProjectResolvedResourceAnnotations(current, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
 	return desired, true, true, nil
+}
+
+func validateResumeResourceIntent(current *apiv1alpha2.Sandbox, pool *apiv1alpha2.SandboxPool, selected orchestration.RuntimeParameters) error {
+	resolvedParams, err := fastPathRuntimeParameters(pool, current)
+	if err != nil {
+		return grpcResumeAffinityError(err)
+	}
+	if err := assignment.ValidateResolvedResourceAnnotations(current, pool.Spec.SandboxResources.Hash(), resolvedParams.ResolvedResources); err != nil {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if !reflect.DeepEqual(resolvedParams.ResolvedResources, selected.ResolvedResources) {
+		return status.Error(codes.Aborted, "Sandbox resources changed concurrently during resume")
+	}
+	return nil
 }
 
 func (s *Server) provisionResumedRuntime(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume) (*fastletapi.SandboxStatus, error) {
@@ -1354,6 +1385,9 @@ func (s *Server) projectFastPathResumeStatus(
 		}
 		if current.Spec.State == apiv1alpha2.SandboxStatePaused {
 			return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent pause")
+		}
+		if sandboxResetPending(current) || resetRevisionAdvanced(resumed, current) {
+			return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
 		}
 		curEnvelope, envErr := assignment.AssignmentFromAnnotation(current)
 		if envErr != nil || curEnvelope == nil || *curEnvelope != expectedAssignment {

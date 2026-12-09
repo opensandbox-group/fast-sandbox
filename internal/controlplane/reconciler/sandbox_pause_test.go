@@ -2137,3 +2137,85 @@ func TestInFlightPublishingFinalizeAndLossFencedAgainstConcurrentResume(t *testi
 		require.Equal(t, "inst-new", env.RuntimeInstanceID)
 	})
 }
+
+func TestReconcileResetDeletesAndClearsUnprojectedResumeAssignment(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	// Simulate an in-flight FastPath ResumeSandbox that wrote spec.state=Running
+	// and AnnotationAssignment while status.placement is still empty.
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, reconciler.Get(ctx, types.NamespacedName{Namespace: current.Namespace, Name: current.Spec.PoolRef}, &pool))
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.State = apiv1alpha2.SandboxStateRunning
+	resetAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	current.Spec.ResetRevision = &resetAt
+	require.NoError(t, assignment.SetAssignmentAnnotation(current, assignment.AssignmentEnvelope{
+		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-a",
+		Attempt: 2, InstanceGeneration: 1, RouteGeneration: 2, RuntimeInstanceID: "inst-resume",
+		RuntimeProfileHash: "container-runtime-profile-v1", ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1",
+	}))
+	require.NoError(t, reconciler.Update(ctx, current))
+
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+	current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimePublishing,
+		Generation: 1,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:       "ckpt-reset-race",
+			ManifestRef:        "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("d", 64),
+			ArtifactDigest:     strings.Repeat("d", 64),
+			PublishState:       apiv1alpha2.CheckpointPublishStatePublishing,
+			FastletName:        "fastlet-a",
+			FastletPodUID:      "pod-a",
+			RuntimeInstanceID:  "inst-old",
+			InstanceGeneration: 1,
+			AssignmentAttempt:  1,
+		},
+	}
+	require.NoError(t, reconciler.Status().Update(ctx, current))
+	fastlet.runtimes[string(current.UID)] = "running"
+
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.True(t, res.Requeue)
+
+	persisted := getControllerSandbox(t, reconciler, sandbox.Name)
+	env, envErr := assignment.AssignmentFromAnnotation(persisted)
+	require.NoError(t, envErr)
+	require.Nil(t, env, "reconcileReset must clear unprojected resume assignment before accepting reset")
+	require.Empty(t, persisted.Status.Placement.FastletName)
+	require.Equal(t, int64(2), persisted.Status.Runtime.Generation, "reset must advance InstanceGeneration to fence the in-flight restore")
+	require.Nil(t, persisted.Status.Runtime.Checkpoint)
+	require.NotNil(t, persisted.Status.Runtime.AcceptedResetRevision)
+	require.True(t, persisted.Status.Runtime.AcceptedResetRevision.Equal(&resetAt))
+	fastlet.mu.Lock()
+	require.GreaterOrEqual(t, fastlet.deleteCall, 1, "reconcileReset must send DeleteSandbox to fence/clean the unprojected assignment")
+	fastlet.mu.Unlock()
+}
+
+func TestCommitResetStatusDefersWhenDurableAssignmentPresent(t *testing.T) {
+	reconciler, _, _, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	resetAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	current.Spec.ResetRevision = &resetAt
+	require.NoError(t, assignment.SetAssignmentAnnotation(current, assignment.AssignmentEnvelope{
+		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a",
+		Attempt: 2, InstanceGeneration: 1, RouteGeneration: 2, RuntimeInstanceID: "inst-concurrent",
+		RuntimeProfileHash: "runtime-hash", ResourceProfileHash: "resource-hash", InfraRevision: "infra-hash",
+	}))
+	require.NoError(t, reconciler.Update(ctx, current))
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+
+	committed, err := reconciler.commitResetStatus(ctx, reconciler.Client, current, &resetAt)
+	require.NoError(t, err)
+	require.False(t, committed, "commitResetStatus must defer when a durable assignment annotation exists")
+
+	persisted := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Nil(t, persisted.Status.Runtime.AcceptedResetRevision)
+}

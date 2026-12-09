@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1654,5 +1655,147 @@ func TestResumeSandboxIdempotentReplayAndStaleRouteCache(t *testing.T) {
 	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, replayed.Sandbox.Runtime.State)
 	fastlet.mu.Lock()
 	require.Equal(t, createCountAfterResume, len(fastlet.createRequests), "idempotent replay must not re-invoke Fastlet CreateSandbox")
+	fastlet.mu.Unlock()
+}
+
+func TestResumeSandboxResetFencing(t *testing.T) {
+	t.Run("rejects_resume_when_reset_is_pending", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-pending-reset"}
+		resetAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sbx-pending-reset", Namespace: "default", UID: types.UID("uid-pending-reset"), Generation: 2},
+			Spec: apiv1alpha2.SandboxSpec{
+				Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused,
+				ResetRevision: &resetAt,
+			},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePaused,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-pending-reset",
+				ManifestRef:    "oci://registry.example/checkpoints/reset@sha256:r1",
+				ArtifactDigest: "sha256:r1",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+		_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+			Sandbox: expectedReference("sbx-pending-reset", "default"),
+		})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.Contains(t, err.Error(), "reset is pending")
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+		fastlet.mu.Lock()
+		require.Empty(t, fastlet.createRequests)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("aborts_status_projection_when_reset_advances_during_restore", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-inflight-reset"}
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sbx-inflight-reset", Namespace: "default", UID: types.UID("uid-inflight-reset"), Generation: 2},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePaused,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-inflight-reset",
+				ManifestRef:    "oci://registry.example/checkpoints/reset@sha256:r2",
+				ArtifactDigest: "sha256:r2",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+		fastlet.beforeCreate = func(*fastletapi.CreateSandboxRequest) {
+			var cur apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+			resetAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+			cur.Spec.ResetRevision = &resetAt
+			cur.Generation++
+			require.NoError(t, k8sClient.Update(context.Background(), &cur))
+		}
+
+		_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+			Sandbox: expectedReference("sbx-inflight-reset", "default"),
+		})
+		require.Equal(t, codes.Aborted, status.Code(err))
+		require.Contains(t, err.Error(), "concurrent reset")
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.NotEqual(t, apiv1alpha2.RuntimeReady, persisted.Status.Runtime.State, "concurrent reset must abort Ready projection")
+		require.NotNil(t, persisted.Status.Runtime.Checkpoint)
+	})
+}
+
+func TestResumeSandboxRejectsMutatedResourceIntentOnResourceAwarePool(t *testing.T) {
+	server, k8sClient, registry, fastlet := newV2Server(t)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+	pool.UID = types.UID("pool-ra-uid")
+	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
+		resource.MustParse("2"), resource.MustParse("4Gi"), resource.MustParse("8"), resource.MustParse("2"), 128,
+	)
+	require.NoError(t, k8sClient.Update(context.Background(), &pool))
+
+	cand := testCandidate("fastlet-a", "pod-a", "10.0.0.1")
+	cand.PoolUID = string(pool.UID)
+	cand.ResourceProfileHash = pool.Spec.SandboxResources.Hash()
+	registry.candidates = []placement.FastletInfo{cand}
+	registry.fastlets = map[placement.FastletID]placement.FastletInfo{cand.ID: cand}
+
+	req := createRequest("sbx-ra-mutated")
+	req.Resources = &fastpathv2.SandboxResourceRequirements{
+		Limits: &fastpathv2.ComputeResourceProfile{Cpu: "2", Memory: "4Gi"},
+	}
+	_, err := server.CreateSandbox(context.Background(), req)
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-ra-mutated"}
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sbx-ra-mutated", "default"),
+	})
+	require.NoError(t, err)
+
+	// Mutate spec.resources directly via Kubernetes while the Sandbox is paused.
+	var paused apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &paused))
+	origLimitCPU := paused.Annotations[assignment.AnnotationResolvedLimitCPU]
+	require.Equal(t, "2", origLimitCPU)
+	paused.Spec.Resources = &apiv1alpha2.SandboxResourceRequirements{
+		Limits: apiv1alpha2.SandboxComputeResources{CPU: resource.MustParse("1"), Memory: resource.MustParse("4Gi")},
+	}
+	require.NoError(t, k8sClient.Update(context.Background(), &paused))
+
+	fastlet.mu.Lock()
+	createsBefore := len(fastlet.createRequests)
+	fastlet.mu.Unlock()
+
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("sbx-ra-mutated", "default"),
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, err.Error(), "Sandbox resource intent changed after assignment")
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State, "rejected resource drift must leave spec.state Paused")
+	require.Equal(t, origLimitCPU, persisted.Annotations[assignment.AnnotationResolvedLimitCPU], "recorded resource annotations must not be overwritten")
+	env, envErr := assignment.AssignmentFromAnnotation(&persisted)
+	require.NoError(t, envErr)
+	require.Nil(t, env)
+	fastlet.mu.Lock()
+	require.Equal(t, createsBefore, len(fastlet.createRequests), "rejected resource drift must not invoke Fastlet CreateSandbox")
 	fastlet.mu.Unlock()
 }

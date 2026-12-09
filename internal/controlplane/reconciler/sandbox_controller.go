@@ -1139,11 +1139,32 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 	} else {
 		sandbox = released
 	}
+	// Read the durable object before deciding whether a runtime/assignment
+	// exists: a concurrent FastPath Create or Resume may have written
+	// AnnotationAssignment before status.placement was projected.
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	var fresh apiv1alpha2.Sandbox
+	if err := durable.Get(ctx, key, &fresh); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if fresh.UID != sandbox.UID || fresh.DeletionTimestamp != nil {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	resetTarget := sandbox.Spec.ResetRevision.DeepCopy()
+	if fresh.Spec.ResetRevision != nil {
+		resetTarget = fresh.Spec.ResetRevision.DeepCopy()
+	}
+	sandbox = &fresh
 	var prevPublishing *apiv1alpha2.CheckpointStatus
 	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
 		prevPublishing = sandbox.Status.Runtime.Checkpoint.DeepCopy()
 	}
-	if sandbox.Status.Placement.FastletName != "" {
+	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
+	if envErr != nil {
+		return ctrl.Result{}, envErr
+	}
+	if envelope != nil || sandbox.Status.Placement.FastletName != "" {
 		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
@@ -1154,25 +1175,78 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 		}
 		sandbox = cleared
 	}
-	if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		if status.Runtime.Generation < apiv1alpha2.InitialInstanceGeneration {
-			status.Runtime.Generation = apiv1alpha2.InitialInstanceGeneration
-		}
-		// Reset starts a fresh instance: the previous pause lineage and its
-		// checkpoint are dropped.
-		status.Runtime.Checkpoint = nil
-		status.Runtime.PauseAttempt = 0
-		status.Runtime.AcceptedResetRevision = sandbox.Spec.ResetRevision.DeepCopy()
-		setControllerStates(status, apiv1alpha2.RuntimePending, apiv1alpha2.DataPlanePending, "Sandbox reset is pending")
-		setSandboxReadyCondition(status, sandbox.Generation, "ResetRequested", "Sandbox reset is pending")
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, "ResetRequested", "Sandbox reset is pending")
-	}); err != nil {
+	committed, err := r.commitResetStatus(ctx, durable, sandbox, resetTarget)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if !committed {
+		return ctrl.Result{Requeue: true}, nil
 	}
 	if prevPublishing != nil {
 		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)
 	}
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// commitResetStatus accepts spec.resetRevision only when no durable assignment
+// exists on the live Sandbox. If a concurrent FastPath Create or Resume wrote a
+// new assignment after cleanup, this returns committed=false so the next
+// reconcile deletes and clears that assignment before accepting the reset.
+func (r *SandboxReconciler) commitResetStatus(ctx context.Context, durable client.Client, sandbox *apiv1alpha2.Sandbox, resetRevision *metav1.Time) (bool, error) {
+	key := client.ObjectKeyFromObject(sandbox)
+	committed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				committed = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != sandbox.UID || current.DeletionTimestamp != nil {
+			committed = false
+			return nil
+		}
+		effectiveReset := resetRevision
+		if current.Spec.ResetRevision != nil {
+			if !resetPending(&current) {
+				committed = false
+				return nil
+			}
+			effectiveReset = current.Spec.ResetRevision
+		}
+		if effectiveReset == nil {
+			committed = false
+			return nil
+		}
+		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if envelope != nil || current.Status.Placement.FastletName != "" {
+			committed = false
+			return nil
+		}
+		if current.Status.Runtime.Generation < apiv1alpha2.InitialInstanceGeneration {
+			current.Status.Runtime.Generation = apiv1alpha2.InitialInstanceGeneration
+		}
+		// Reset starts a fresh instance: the previous pause lineage and its
+		// checkpoint are dropped.
+		current.Status.Runtime.Checkpoint = nil
+		current.Status.Runtime.PauseAttempt = 0
+		current.Status.Runtime.AcceptedResetRevision = effectiveReset.DeepCopy()
+		setControllerStates(&current.Status, apiv1alpha2.RuntimePending, apiv1alpha2.DataPlanePending, "Sandbox reset is pending")
+		setSandboxReadyCondition(&current.Status, current.Generation, "ResetRequested", "Sandbox reset is pending")
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, "ResetRequested", "Sandbox reset is pending")
+		current.Status.ObservedGeneration = current.Generation
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
 }
 
 func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
