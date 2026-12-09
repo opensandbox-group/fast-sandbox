@@ -763,6 +763,7 @@ func (s *firecrackerBackendServices) touchImage(image string) {
 }
 
 func (s *firecrackerBackendServices) gcImageCache() {
+	reapStaleRemovingSandboxDirs(s.config.StateRoot, staleRemovingSandboxDirGrace)
 	s.mu.RLock()
 	useCount := make(map[string]int64, len(s.imageUseCount))
 	for digest, uses := range s.imageUseCount {

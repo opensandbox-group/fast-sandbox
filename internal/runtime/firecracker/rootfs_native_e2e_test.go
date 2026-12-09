@@ -529,15 +529,32 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
 		PodUID:       podUID,
 		LocalStorage: NewLocalFileStorage(),
 	})
-	artifact, err := engine.Capture(ctx, directvm.CaptureSpec{
-		VM:         directvm.VMRef{Identity: source.Config.Identity, Dir: sandboxDir, ControlEndpoint: source.APIAddress},
-		SnapshotID: "native-full-layout",
-		Mode:       fastletapi.SnapshotModeFull,
-		Kind:       fastletapi.SnapshotKindCheckpoint,
-		StagingDir: staging,
-	})
-	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capture gate")
-	require.Positive(t, artifact.SizeBytes)
+	binaryName := filepath.Base(fcCfg.BinaryPath)
+	jailed := fcCfg.JailerPath != ""
+	if source.VMM != nil {
+		if source.VMM.BinaryPath != "" {
+			binaryName = filepath.Base(source.VMM.BinaryPath)
+		}
+		if source.VMM.JailerPath != "" {
+			jailed = true
+		}
+	}
+	plan := dumpPlan{
+		identity:    &source.Config.Identity,
+		stateRoot:   fcCfg.StateRoot,
+		sandboxDir:  sandboxDir,
+		sandboxID:   id,
+		snapshotID:  "native-full-layout",
+		binaryName:  binaryName,
+		jailed:      jailed,
+		bootTimeout: 30,
+		staging:     staging,
+	}
+	defer plan.cleanupSpill()
+	size, err := dumpFootprintBytesWith(fcCfg.StateRoot, "", plan, os.Stat)
+	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capacity gate")
+	require.Positive(t, size)
+	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false))
 
 	cache := filepath.Dir(cachedManifestPath(fcCfg.StateRoot, "full-layout"))
 	require.NoError(t, os.MkdirAll(cache, 0700))
@@ -571,7 +588,15 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
 			require.NoError(t, err)
 			vmstate, memory := filepath.Join(cache, vmstateSnapshotName), filepath.Join(cache, memorySnapshotName)
 			vmRef := directvm.VMRef{Identity: cloneIdentity, Dir: directory}
-			defer func() { _ = engine.Stop(context.Background(), vmRef) }()
+			defer func() {
+				if stopErr := engine.Stop(context.Background(), vmRef); stopErr != nil {
+					t.Errorf("stop full-layout clone %s: %v", cloneID, stopErr)
+					return
+				}
+				if cleanErr := engine.Cleanup(context.Background(), vmRef); cleanErr != nil {
+					t.Errorf("cleanup full-layout clone %s: %v", cloneID, cleanErr)
+				}
+			}()
 			err = engine.Restore(ctx, directvm.VMStartSpec{
 				VM:   vmRef,
 				Slot: *slot,
