@@ -463,3 +463,33 @@ func TestPostLaunchUnconfirmedStopFencesAttemptInsteadOfReleasing(t *testing.T) 
 	_, hasSlot := h.network.Lookup(id.SandboxUID)
 	require.True(t, hasSlot, "network slot must not be released while VM exit is unconfirmed")
 }
+
+func TestDeleteSandboxReconcilesCaptureFenceBeforeStop(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-del-capture-fence", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	rec, ok := h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	rec.CaptureFenced = true
+	h.store.seed(rec)
+	h.vmm.recoverCaptureErr = errors.New("quarantined capture cannot resume")
+
+	h.events.reset()
+	err = h.coord.DeleteSandbox(ctx, id)
+	require.ErrorIs(t, err, directvm.ErrCaptureFenced)
+	require.NotContains(t, h.events.snapshot(), "vmm.Stop", "delete must not kill a live VM behind an unreconciled capture fence")
+	require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+	h.vmm.recoverCaptureErr = nil
+	h.events.reset()
+	require.NoError(t, h.coord.DeleteSandbox(ctx, id))
+	events := h.events.snapshot()
+	require.Contains(t, events, "vmm.RecoverCapture")
+	require.Contains(t, events, "vmm.Stop")
+	require.Less(t, indexOf(events, "vmm.RecoverCapture"), indexOf(events, "vmm.Stop"))
+}

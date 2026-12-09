@@ -444,6 +444,21 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 	if record.Phase == InstancePhaseTerminalFailed && record.ResourcesReleased {
 		return c.store.Forget(ctx, identity)
 	}
+	// Reconcile an active capture fence before stopping the VMM or releasing
+	// resources so a quarantined capture is either cleanly recovered/aborted
+	// (including removing unpublished staging) or blocks destructive teardown.
+	if record.CaptureFenced {
+		if c.vmmState == nil {
+			return ErrCaptureFenced
+		}
+		if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+			return fmt.Errorf("%w: %w", ErrCaptureFenced, recErr)
+		}
+		record.CaptureFenced = false
+		if err := c.store.Commit(ctx, record); err != nil {
+			return err
+		}
+	}
 	return c.teardownRecord(ctx, &record, false, nil, false, "")
 }
 
