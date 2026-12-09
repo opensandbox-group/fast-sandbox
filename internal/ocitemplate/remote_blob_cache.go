@@ -21,13 +21,21 @@ const (
 	// blob in the destination repository may be assumed present during
 	// synchronous PreparePublish without issuing a network HEAD/Mount probe.
 	//
-	// Background PushPrepared revalidates cache-only hits asynchronously,
-	// refreshing TTL on Exists==true (sliding expiration) and self-healing via
-	// Mount/upload + cache invalidation if a blob was garbage-collected
-	// remotely. Tune higher to reduce cold probes for infrequently used base
-	// templates; tune lower if the destination repository runs aggressive
-	// short-window GC.
+	// Background PushPrepared revalidates cache-only hits asynchronously once
+	// confirmedRemoteBlobRevalidateInterval has elapsed, refreshing TTL on
+	// Exists==true (sliding expiration) and self-healing via Mount/upload +
+	// cache invalidation if a blob was garbage-collected remotely. Tune higher
+	// to reduce cold probes for infrequently used base templates; tune lower if
+	// the destination repository runs aggressive short-window GC.
 	confirmedRemoteBlobCacheTTL = 6 * time.Hour
+
+	// confirmedRemoteBlobRevalidateInterval suppresses redundant background
+	// Exists HEAD probes during first-attempt PushPrepared when a blob was
+	// already confirmed remotely within this short window, cutting registry QPS
+	// under high-frequency snapshots of the same base template. Retries
+	// (attempt > 1) and entries older than this interval always revalidate via
+	// Exists. Set to 0 to revalidate every cache-only hit on every PushPrepared.
+	confirmedRemoteBlobRevalidateInterval = 5 * time.Minute
 
 	// confirmedRemoteBlobCacheMaxEntries caps memory growth of the in-process
 	// confirmed-remote blob LRU cache. At ~150 bytes/entry, 4096 entries covers
@@ -56,8 +64,9 @@ type confirmedRemoteBlobKey struct {
 }
 
 type confirmedRemoteBlobEntry struct {
-	key       confirmedRemoteBlobKey
-	expiresAt time.Time
+	key         confirmedRemoteBlobKey
+	confirmedAt time.Time
+	expiresAt   time.Time
 }
 
 type confirmedRemoteBlobCache struct {
@@ -99,6 +108,32 @@ func (c *confirmedRemoteBlobCache) Has(key confirmedRemoteBlobKey) bool {
 	return true
 }
 
+// HasFresh reports whether key is cached, unexpired, and was confirmed remotely
+// within maxAge.
+func (c *confirmedRemoteBlobCache) HasFresh(key confirmedRemoteBlobKey, maxAge time.Duration) bool {
+	if c == nil || maxAge <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	now := c.now()
+	entry := elem.Value.(*confirmedRemoteBlobEntry)
+	if !now.Before(entry.expiresAt) {
+		c.order.Remove(elem)
+		delete(c.entries, key)
+		return false
+	}
+	if !now.Before(entry.confirmedAt.Add(maxAge)) {
+		return false
+	}
+	c.order.MoveToFront(elem)
+	return true
+}
+
 func (c *confirmedRemoteBlobCache) Put(key confirmedRemoteBlobKey) {
 	if c == nil {
 		return
@@ -108,15 +143,19 @@ func (c *confirmedRemoteBlobCache) Put(key confirmedRemoteBlobKey) {
 	if c.maxEntries <= 0 || c.ttl <= 0 {
 		return
 	}
-	expiresAt := c.now().Add(c.ttl)
+	now := c.now()
+	expiresAt := now.Add(c.ttl)
 	if elem, ok := c.entries[key]; ok {
-		elem.Value.(*confirmedRemoteBlobEntry).expiresAt = expiresAt
+		entry := elem.Value.(*confirmedRemoteBlobEntry)
+		entry.confirmedAt = now
+		entry.expiresAt = expiresAt
 		c.order.MoveToFront(elem)
 		return
 	}
 	elem := c.order.PushFront(&confirmedRemoteBlobEntry{
-		key:       key,
-		expiresAt: expiresAt,
+		key:         key,
+		confirmedAt: now,
+		expiresAt:   expiresAt,
 	})
 	c.entries[key] = elem
 	for len(c.entries) > c.maxEntries {

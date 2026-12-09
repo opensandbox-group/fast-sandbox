@@ -548,7 +548,9 @@ func TestConfirmedRemoteBlobCacheWarmHitTTLCredIsolationAndAsyncRevalidation(t *
 	mu.Unlock()
 	require.True(t, restored, "self-healed blob must exist in destination repository again")
 
-	// If vanished blob is also absent from source repo, PushPrepared invalidates the cache entry and errors.
+	// If vanished blob is also absent from source repo, PushPrepared (once past
+	// the short revalidation-skip window) invalidates the cache entry and errors.
+	nowNano.Add(int64(confirmedRemoteBlobRevalidateInterval + time.Second))
 	mu.Lock()
 	delete(dstBlobs, vanished)
 	delete(srcBlobs, vanished)
@@ -798,7 +800,7 @@ func TestVerifiedLocalBlobProvenanceCache(t *testing.T) {
 }
 
 func TestRevalidateInheritedBlobsContextCanceledPreservesCache(t *testing.T) {
-	resetDefaultRemoteCacheForTest(t)
+	nowNano := resetDefaultRemoteCacheForTest(t)
 	ctx := t.Context()
 
 	var (
@@ -846,8 +848,10 @@ func TestRevalidateInheritedBlobsContextCanceledPreservesCache(t *testing.T) {
 	_, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
 	require.NoError(t, err)
 
-	// Second PreparePublish hits the confirmed-remote cache (liveConfirmedBlobs is empty),
-	// so PushPrepared runs revalidateInheritedBlobs across all 4 layers.
+	// Second PreparePublish hits the confirmed-remote cache (liveConfirmedBlobs is empty).
+	// Advance past the short fresh skip-revalidate window so PushPrepared runs
+	// revalidateInheritedBlobs across all 4 layers.
+	nowNano.Add(int64(confirmedRemoteBlobRevalidateInterval + time.Minute))
 	preparedWarm, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s2", []byte(`{}`), nil, "")
 	require.NoError(t, err)
 	require.True(t, preparedWarm.LocalConsumable)
@@ -938,4 +942,220 @@ func TestInheritBlobContextCanceledDuringMountSkipsLocalCachePush(t *testing.T) 
 	require.ErrorIs(t, err, context.Canceled)
 	require.EqualValues(t, 1, mountCalls.Load())
 	require.Zero(t, putCalls.Load(), "canceled Mount must return immediately without falling back to local cache upload")
+}
+
+func TestRevalidateInheritedBlobsEvictsConfirmedMissOnPartialFailure(t *testing.T) {
+	nowNano := resetDefaultRemoteCacheForTest(t)
+	ctx := t.Context()
+
+	var (
+		mu             sync.Mutex
+		dstBlobs       = map[digest.Digest][]byte{}
+		missingLayer   digest.Digest
+		failLayer      digest.Digest
+		probedAfterRun atomic.Int32
+	)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/") {
+			sum := digest.Digest(strings.TrimPrefix(r.URL.Path, "/v2/dst/snap/blobs/"))
+			mu.Lock()
+			shouldFail := sum == failLayer
+			data, ok := dstBlobs[sum]
+			mu.Unlock()
+			if shouldFail {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if !ok {
+				probedAfterRun.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.Header().Set("Docker-Content-Digest", sum.String())
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	fixture := makeMultiLayerPairFixture(t, host+"/dst/snap", 4)
+	for sum, data := range fixture.inheritedData {
+		dstBlobs[sum] = data
+	}
+	missingLayer = fixture.inheritedLayers[0].Digest
+
+	// Warm all 4 layers into defaultConfirmedRemoteBlobCache.
+	preparedCold, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.True(t, preparedCold.LocalConsumable)
+
+	// Advance past the 5m skip-revalidate window, delete layer 0 remotely, and
+	// inject a 500 on layer 1 so probeExistsConcurrent fails after priming layer 0.
+	nowNano.Add(int64(confirmedRemoteBlobRevalidateInterval + time.Minute))
+	mu.Lock()
+	delete(dstBlobs, missingLayer)
+	failLayer = fixture.inheritedLayers[1].Digest
+	mu.Unlock()
+
+	preparedWarm, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s2", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.True(t, preparedWarm.LocalConsumable)
+
+	err = PushPrepared(ctx, preparedWarm, fixture.dir, nil)
+	require.Error(t, err)
+
+	// Layer 0 was definitively observed missing and MUST be evicted from cache,
+	// so the next PreparePublishVerifiedStaging fails closed instead of hitting cache.
+	mu.Lock()
+	failLayer = ""
+	mu.Unlock()
+	probedAfterRun.Store(0)
+	preparedNext, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s3", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.False(t, preparedNext.LocalConsumable, "confirmed missing layer must be evicted even when a sibling probe fails")
+	require.GreaterOrEqual(t, probedAfterRun.Load(), int32(1))
+}
+
+func TestPushPreparedFreshWindowSkipsRevalidationAndRevalidatesOnRetry(t *testing.T) {
+	nowNano := resetDefaultRemoteCacheForTest(t)
+	ctx := t.Context()
+
+	var (
+		mu             sync.Mutex
+		dstBlobs       = map[digest.Digest][]byte{}
+		dstManifests   = map[string][]byte{}
+		inheritedSet   = map[digest.Digest]struct{}{}
+		inheritedHeads atomic.Int32
+		manifestStatus atomic.Int32
+	)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/"):
+			sum := digest.Digest(strings.TrimPrefix(r.URL.Path, "/v2/dst/snap/blobs/"))
+			if _, ok := inheritedSet[sum]; ok {
+				inheritedHeads.Add(1)
+			}
+			mu.Lock()
+			data, ok := dstBlobs[sum]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.Header().Set("Docker-Content-Digest", sum.String())
+			w.WriteHeader(http.StatusOK)
+			return
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/uploads/"):
+			w.Header().Set("Location", "/v2/dst/snap/blobs/uploads/session-1")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/uploads/"):
+			sum := digest.Digest(r.URL.Query().Get("digest"))
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			mu.Lock()
+			dstBlobs[sum] = buf.Bytes()
+			mu.Unlock()
+			w.Header().Set("Docker-Content-Digest", sum.String())
+			w.WriteHeader(http.StatusCreated)
+			return
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/manifests/"):
+			ref := strings.TrimPrefix(r.URL.Path, "/v2/dst/snap/manifests/")
+			mu.Lock()
+			raw, ok := dstManifests[ref]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", oci.MediaTypeImageManifest)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+			w.Header().Set("Docker-Content-Digest", digest.FromBytes(raw).String())
+			w.WriteHeader(http.StatusOK)
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/manifests/"):
+			if code := manifestStatus.Swap(0); code != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(int(code))
+				_, _ = fmt.Fprintf(w, `{"errors":[{"code":"MANIFEST_BLOB_UNKNOWN","message":"injected %d"}]}`, code)
+				return
+			}
+			ref := strings.TrimPrefix(r.URL.Path, "/v2/dst/snap/manifests/")
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			raw := buf.Bytes()
+			sum := digest.FromBytes(raw)
+			mu.Lock()
+			dstManifests[ref] = raw
+			dstManifests[sum.String()] = raw
+			mu.Unlock()
+			w.Header().Set("Docker-Content-Digest", sum.String())
+			w.WriteHeader(http.StatusCreated)
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	fixture := makeMultiLayerPairFixture(t, host+"/src/base", 4)
+	for sum, data := range fixture.inheritedData {
+		dstBlobs[sum] = data
+		inheritedSet[sum] = struct{}{}
+	}
+
+	// Warm the cache at t = 0.
+	_, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s0", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+
+	// 1. Within the 5m fresh window (t = 2m): PushPrepared (attempt 1) skips inherited HEADs.
+	nowNano.Add(int64(2 * time.Minute))
+	preparedFresh, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	inheritedHeads.Store(0)
+	require.NoError(t, PushPrepared(ctx, preparedFresh, fixture.dir, nil))
+	require.Zero(t, inheritedHeads.Load(), "PushPrepared within fresh window must skip redundant inherited HEAD probes")
+
+	// 2. On retry (attempt 2) even within the 5m window: PushPrepared must revalidate all inherited layers.
+	preparedRetry, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s2", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	manifestStatus.Store(http.StatusServiceUnavailable)
+	inheritedHeads.Store(0)
+	require.Error(t, PushPrepared(ctx, preparedRetry, fixture.dir, nil))
+	require.Zero(t, inheritedHeads.Load(), "attempt 1 skips HEAD within fresh window")
+
+	require.NoError(t, PushPrepared(ctx, preparedRetry, fixture.dir, nil))
+	require.EqualValues(t, 4, inheritedHeads.Load(), "attempt 2 retry must revalidate inherited layers even within fresh window")
+
+	// 3. Past the 5m fresh window: attempt 1 revalidates all 4 inherited layers.
+	nowNano.Add(int64(confirmedRemoteBlobRevalidateInterval + time.Second))
+	preparedStale, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s3", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	inheritedHeads.Store(0)
+	require.NoError(t, PushPrepared(ctx, preparedStale, fixture.dir, nil))
+	require.EqualValues(t, 4, inheritedHeads.Load(), "PushPrepared past fresh window must revalidate cached layers")
+
+	// 4. If a registry rejects manifest PUT with 400 after fresh-skipping, invalidate skipped entries.
+	preparedReject, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s4", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	manifestStatus.Store(http.StatusBadRequest)
+	require.Error(t, PushPrepared(ctx, preparedReject, fixture.dir, nil))
+
+	inheritedHeads.Store(0)
+	_, err = PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s5", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.EqualValues(t, 4, inheritedHeads.Load(), "400 manifest rejection after fresh skip must invalidate skipped cache entries")
 }

@@ -447,17 +447,58 @@ func PushPrepared(ctx context.Context, prepared *PreparedPublish, dir string, cr
 			state.confirmedExists[sum] = struct{}{}
 		}
 	}
+	var freshSkipped []digest.Digest
+	if attempt == 1 && hasCredFP {
+		freshSkipped = seedFreshConfirmedInheritedBlobs(repo, prepared.images, prepared.sources, state)
+	}
 	if err := revalidateInheritedBlobs(ctx, repo, dir, prepared.images, prepared.sources, state); err != nil {
 		return err
 	}
 	var stats ociPushStats
 	for _, image := range prepared.images {
 		if err := pushPreparedImage(ctx, repo, dir, image, prepared.sources, credentials, prepared.localBlobCacheDir, state, &stats); err != nil {
+			if len(freshSkipped) > 0 && isBlobOrManifestRejected(err) {
+				for _, sum := range freshSkipped {
+					defaultConfirmedRemoteBlobCache.Delete(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFP, sum))
+				}
+			}
 			return err
 		}
 	}
 	stats.recordOn(parentSpan)
 	return nil
+}
+
+func seedFreshConfirmedInheritedBlobs(repo *remote.Repository, images []preparedImage, sources map[string]string, state *pushBlobState) []digest.Digest {
+	if state == nil || !state.hasCredFingerprint || len(sources) == 0 || confirmedRemoteBlobRevalidateInterval <= 0 {
+		return nil
+	}
+	var skipped []digest.Digest
+	consider := func(desc oci.Descriptor) {
+		if desc.Digest.Algorithm() != digest.SHA256 || desc.Digest.Validate() != nil {
+			return
+		}
+		if _, ok := state.confirmedExists[desc.Digest]; ok || sources[desc.Digest.String()] == "" {
+			return
+		}
+		key := makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, state.credFingerprint, desc.Digest)
+		if defaultConfirmedRemoteBlobCache.HasFresh(key, confirmedRemoteBlobRevalidateInterval) {
+			state.confirmedExists[desc.Digest] = struct{}{}
+			skipped = append(skipped, desc.Digest)
+		}
+	}
+	for _, image := range images {
+		consider(image.manifest.Config)
+		for _, layer := range image.manifest.Layers {
+			consider(layer)
+		}
+	}
+	return skipped
+}
+
+func isBlobOrManifestRejected(err error) bool {
+	var response *errcode.ErrorResponse
+	return errors.As(err, &response) && (response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusNotFound)
 }
 
 // ValidateDigestReference binds a checkpoint's immutable address to its durable
@@ -1046,6 +1087,14 @@ func (s *pushBlobState) recordRemoteMissing(repo *remote.Repository, sum digest.
 	}
 }
 
+type existsProbeState uint8
+
+const (
+	existsProbeUnprobed existsProbeState = iota
+	existsProbePresent
+	existsProbeMissing
+)
+
 func revalidateInheritedBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, state *pushBlobState) error {
 	if state == nil || len(sources) == 0 {
 		return nil
@@ -1054,18 +1103,19 @@ func revalidateInheritedBlobs(ctx context.Context, repo *remote.Repository, dir 
 	if len(toCheck) < 2 {
 		return nil
 	}
-	existsResults, err := probeExistsConcurrent(ctx, repo, toCheck)
-	if err != nil {
-		return err
-	}
+	results, err := probeExistsConcurrent(ctx, repo, toCheck)
+	// Apply all definitively completed probes even if another sibling probe
+	// failed or ctx was canceled, so confirmed misses are evicted immediately
+	// while unprobed entries stay untouched.
 	for i, desc := range toCheck {
-		if existsResults[i] {
+		switch results[i] {
+		case existsProbePresent:
 			state.recordRemoteConfirmed(repo, desc.Digest)
-		} else {
+		case existsProbeMissing:
 			state.recordRemoteMissing(repo, desc.Digest)
 		}
 	}
-	return nil
+	return err
 }
 
 func collectInheritedBlobsToRevalidate(dir string, images []preparedImage, sources map[string]string, state *pushBlobState) []oci.Descriptor {
@@ -1095,14 +1145,14 @@ func collectInheritedBlobsToRevalidate(dir string, images []preparedImage, sourc
 	return toCheck
 }
 
-func probeExistsConcurrent(ctx context.Context, repo *remote.Repository, toCheck []oci.Descriptor) ([]bool, error) {
-	existsResults := make([]bool, len(toCheck))
+func probeExistsConcurrent(ctx context.Context, repo *remote.Repository, toCheck []oci.Descriptor) ([]existsProbeState, error) {
+	results := make([]existsProbeState, len(toCheck))
 	// Prime auth on the first descriptor before concurrent Exists revalidation.
 	firstExists, err := repo.Blobs().Exists(ctx, toCheck[0])
 	if err != nil {
-		return nil, err
+		return results, err
 	}
-	existsResults[0] = firstExists
+	results[0] = existsProbeOutcome(firstExists)
 	rest := toCheck[1:]
 	probeCtx, cancelProbe := context.WithCancel(ctx)
 	defer cancelProbe()
@@ -1128,18 +1178,25 @@ func probeExistsConcurrent(ctx context.Context, repo *remote.Repository, toCheck
 					})
 					return
 				}
-				existsResults[idx+1] = ok
+				results[idx+1] = existsProbeOutcome(ok)
 			}
 		}()
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return nil, firstErr
+		return results, firstErr
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return results, err
 	}
-	return existsResults, nil
+	return results, nil
+}
+
+func existsProbeOutcome(exists bool) existsProbeState {
+	if exists {
+		return existsProbePresent
+	}
+	return existsProbeMissing
 }
 
 func pushPreparedImage(ctx context.Context, repo *remote.Repository, dir string, image preparedImage, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string, state *pushBlobState, stats *ociPushStats) error {
