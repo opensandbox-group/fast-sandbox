@@ -935,29 +935,16 @@ func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *Sandb
 	return metadata
 }
 
-// RecoverRuntimeResources reconciles the network slot pool against the
+// recoverRuntimeResources reconciles the network slot pool against the
 // complete runtime inventory and the persisted owner anchors. Anchor evidence
 // is read fail-closed: one unreadable or corrupt record aborts recovery
 // before destructive slot reconciliation. Anchors recording an unfinished
 // teardown converge through the shared teardown chain before Reconcile, so
 // their bound slots are released by owner instead of being destroyed as
 // orphans; live attempts are only re-anchored, never cleaned up, during
-// recovery.
-func (r *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, _ runtimecontract.ResourceRecoveryOwnerRetirer) error {
-	// The legacy Driver contract predates the Action retirement boundary: the
-	// caller's callback is dropped until the factory switches to the Backend
-	// assembly, whose Recover retires owners before resource release.
-	return r.recoverRuntimeResources(ctx, managed, nil)
-}
-
-// recoverRuntimeResources implements the reconciliation documented on
-// RecoverRuntimeResources and hands retireOwner every anchor whose container
-// is confirmed gone, so Action retirement completes before the teardown
-// releases any resource. A retireOwner failure must leave the anchor and its
-// resources intact for retry. Anchor convergence and backfill are independent
-// of networking — anchors are committed before slot acquisition and can own
-// containerd, cgroup, and residual-process state without one — while the slot
-// verification and Reconcile steps require the manager.
+// recovery. It hands retireOwner every anchor whose container is confirmed
+// gone, so Action retirement completes before teardown releases any resource.
+// A retireOwner failure leaves the anchor and its resources intact for retry.
 func (r *Driver) recoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.RetireOwner) error {
 	store := r.anchorStore()
 	anchors, err := store.list()

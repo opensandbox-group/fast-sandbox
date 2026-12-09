@@ -49,18 +49,18 @@ type terminalReconnectAccessRuntime struct {
 	once    sync.Once
 }
 
-func (r *terminalReconnectAccessRuntime) GetAccessDescriptor(id string) (dataplane.AccessDescriptor, error) {
+func (r *terminalReconnectAccessRuntime) GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
 	r.once.Do(func() {
-		r.entered <- id
+		r.entered <- identity.SandboxUID
 		<-r.release
 	})
-	return r.admissionRuntime.GetAccessDescriptor(id)
+	return r.admissionRuntime.GetAccessDescriptor(ctx, identity)
 }
 
-func (r *terminalInfraCallbackRuntime) GetAccessDescriptor(id string) (dataplane.AccessDescriptor, error) {
+func (r *terminalInfraCallbackRuntime) GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
 	close(r.entered)
 	<-r.release
-	return r.admissionRuntime.GetAccessDescriptor(id)
+	return r.admissionRuntime.GetAccessDescriptor(ctx, identity)
 }
 
 type terminalActionCallbackCaller struct {
@@ -74,7 +74,7 @@ type terminalCleanupCallbackRuntime struct {
 	*terminalFailureBarrierRuntime
 }
 
-func (*terminalCleanupCallbackRuntime) GetAccessDescriptor(string) (dataplane.AccessDescriptor, error) {
+func (*terminalCleanupCallbackRuntime) GetAccessDescriptor(context.Context, fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
 	return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "172.30.0.2"}, nil
 }
 
@@ -154,7 +154,7 @@ func waitTerminalCallback(t *testing.T, entered <-chan struct{}) {
 func TestTerminalFailureReconnectOmitsDeadIdentities(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	publisher := &admissionRoutePublisher{}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 4, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -180,7 +180,7 @@ func TestTerminalFailureReconnectOnlyPromotesItsLiveSnapshot(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	publisher := &terminalReconnectPublisher{admissionRoutePublisher: &admissionRoutePublisher{}, entered: make(chan struct{}), release: make(chan struct{})}
 	release := terminalCallbackRelease(t, publisher.release)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 4, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -219,7 +219,7 @@ func TestTerminalFailureReconnectDoesNotPromoteSkippedOwnerAfterRecordRetry(t *t
 	releaseAccess := terminalCallbackRelease(t, runtime.release)
 	publisher := &terminalReconnectPublisher{admissionRoutePublisher: &admissionRoutePublisher{}, entered: make(chan struct{}), release: make(chan struct{})}
 	releasePublish := terminalCallbackRelease(t, publisher.release)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher})
 	require.NoError(t, err)
 	for _, id := range []string{"first", "second"} {
 		metadata := terminalCallbackMetadata(id, sandboxStateRouteUnavailable)
@@ -268,7 +268,7 @@ func TestTerminalFailureFencesLateRoutePublication(t *testing.T) {
 			runtime := newAdmissionRuntime()
 			publisher := &admissionRoutePublisher{applyEntered: make(chan struct{}, 1), applyBlock: make(chan struct{})}
 			release := terminalCallbackRelease(t, publisher.applyBlock)
-			manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+			manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 				Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 			})
 			require.NoError(t, err)
@@ -314,7 +314,7 @@ func TestTerminalFailureCleanupWaitsForRouteWrites(t *testing.T) {
 			}
 			releaseWrite := terminalCallbackRelease(t, publisher.writeRelease)
 			releaseRemove := terminalCallbackRelease(t, publisher.removeRelease)
-			manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+			manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 				Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 			})
 			require.NoError(t, err)
@@ -386,7 +386,7 @@ func TestTerminalFailureFencesLateInfraCompletion(t *testing.T) {
 			require.NoError(t, infra.Prepare(t.Context()))
 			runtime := &terminalInfraCallbackRuntime{admissionRuntime: newAdmissionRuntime(), entered: make(chan struct{}), release: make(chan struct{})}
 			release := terminalCallbackRelease(t, runtime.release)
-			manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", InfraManager: infra})
+			manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", InfraManager: infra})
 			require.NoError(t, err)
 			metadata := terminalCallbackMetadata("late-infra", sandboxStateInitializingInfra)
 			metadata.InfraServices = []fastletinfra.ServiceEndpoint{{Component: "execd", Protocol: "HTTP", Port: 44772}}
@@ -414,7 +414,7 @@ func TestTerminalFailureFencesLateInfraCompletion(t *testing.T) {
 
 func TestTerminalFailureRecordingFencesHealthRegression(t *testing.T) {
 	publisher := &admissionRoutePublisher{}
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -457,7 +457,7 @@ func TestTerminalFailureFencesLateActionReconcileAndNotifier(t *testing.T) {
 			defer cancel()
 			actions.Start(ctx)
 			require.Eventually(t, actions.Ready, time.Second, time.Millisecond)
-			manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions})
+			manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions})
 			require.NoError(t, err)
 			metadata := terminalCallbackMetadata("late-action", sandboxStateActionPending)
 			metadata.Allocation.Network.IP = "172.30.0.2"

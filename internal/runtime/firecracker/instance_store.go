@@ -80,9 +80,13 @@ func NewFileInstanceStore(cfg FileInstanceStoreConfig) (*FileInstanceStore, erro
 // List scans <StateRoot>/sandboxes/ and returns all in-scope InstanceRecords
 // sorted deterministically by SandboxUID.
 //
-// Fail-closed invariant: any readable-directory entry with missing meta.json,
-// corrupt JSON, invalid phase, or missing identity fails the entire call so
-// recovery never runs destructive cleanup against an incomplete inventory.
+// Fail-closed invariant: any readable-directory entry with corrupt JSON,
+// invalid phase, missing identity, or an orphaned rootfs-capture journal
+// without meta.json fails the entire call so recovery never runs destructive
+// cleanup against an incomplete inventory. Directories without meta.json (and
+// without a capture journal) carry no committed ownership — they arise during
+// concurrent Commit/Forget on the node-shared sandboxes directory or from
+// interrupted pre-commit legacy creates — and are ignored.
 func (s *FileInstanceStore) List(ctx context.Context) ([]directvm.InstanceRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -253,8 +257,9 @@ func (s *FileInstanceStore) Commit(ctx context.Context, record directvm.Instance
 }
 
 // Forget removes the sandbox directory only when the persisted identity matches
-// identity exactly. Absent directories return nil; corrupt or missing-meta
-// directories fail closed; mismatched or out-of-scope identities return
+// identity exactly. Absent or uncommitted (missing meta.json without capture
+// journal) directories return nil without deleting unowned paths; corrupt
+// records fail closed; mismatched or out-of-scope identities return
 // directvm.ErrIdentityMismatch without deleting the directory.
 func (s *FileInstanceStore) Forget(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	if err := ctx.Err(); err != nil {
@@ -342,9 +347,14 @@ func (s *FileInstanceStore) releaseLockRef(sandboxUID string, entry *instanceLoc
 	s.locksMu.Unlock()
 }
 
-// readStateLocked loads meta.json while holding the per-UID lock. It returns
-// (nil, nil) only when the sandbox directory itself does not exist; an existing
-// directory without meta.json fails closed because ownership cannot be verified.
+// readStateLocked loads meta.json while holding the per-UID lock.
+//
+// <StateRoot>/sandboxes/ is shared across all Fastlet Pods on the node, so a
+// directory without meta.json (sibling Pod between ensureSandboxDir and rename
+// or mid-RemoveAll, or a legacy pre-boot residue) represents no committed
+// sandbox and returns (nil, nil), matching loadState and image GC. An orphaned
+// rootfs-capture journal without meta.json still fails closed because an active
+// capture fence cannot be attributed.
 func readStateLocked(directory, sandboxUID string) (*SandboxState, error) {
 	state, err := loadState(directory)
 	if err != nil {
@@ -354,7 +364,13 @@ func readStateLocked(directory, sandboxUID string) (*SandboxState, error) {
 			} else if statErr != nil {
 				return nil, fmt.Errorf("stat sandbox %s directory %s: %w", sandboxUID, directory, statErr)
 			}
-			return nil, fmt.Errorf("incomplete sandbox %s directory %s missing %s: %w", sandboxUID, directory, sandboxMetaName, err)
+			captureDir := filepath.Join(directory, "rootfs-capture")
+			if _, captureErr := os.Lstat(captureDir); captureErr == nil {
+				return nil, fmt.Errorf("incomplete sandbox %s directory %s has %s without %s: %w", sandboxUID, directory, "rootfs-capture", sandboxMetaName, err)
+			} else if !errors.Is(captureErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("stat sandbox %s capture journal %s: %w", sandboxUID, captureDir, captureErr)
+			}
+			return nil, nil //nolint:nilnil // directory without meta.json has no committed sandbox state
 		}
 		return nil, fmt.Errorf("read sandbox %s state in %s: %w", sandboxUID, directory, err)
 	}

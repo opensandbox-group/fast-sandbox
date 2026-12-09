@@ -215,7 +215,7 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		VMMState:                vmmEngine,
 		GuestInfra:              infraAdapter,
 		RestoreInfra:            infraAdapter,
-		StateMover:              cfg.StateMover,
+		StateMover:              wrapFirecrackerStateMover(cfg.StateMover, fcCfg.StateRoot, ociRoot),
 		SnapshotChecker:         artifactStore,
 		SnapshotCleaner:         artifactStore,
 		PublishingRecorder:      artifactStore,
@@ -443,6 +443,154 @@ func isBlockDeviceAttachment(disk directvm.DiskAttachment) bool {
 		}
 	}
 	return false
+}
+
+// wrapFirecrackerStateMover enforces manifest provenance (sha256 + bounded
+// size) on carried vault/policy imports and stages files from container-private
+// OCI mounts onto the shared hostPath sandbox directory so sidecar Action
+// Handlers (such as egress) can read them. Preserves optional
+// directvm.TemplateStateMover support iff inner implements it.
+func wrapFirecrackerStateMover(inner runtimecontract.StateMover, stateRoot, ociRoot string) runtimecontract.StateMover {
+	if inner == nil {
+		return nil
+	}
+	base := &firecrackerStateMover{
+		inner:     inner,
+		stateRoot: cleanNonEmptyPath(stateRoot),
+		ociRoot:   cleanNonEmptyPath(ociRoot),
+	}
+	if tmpl, ok := inner.(directvm.TemplateStateMover); ok {
+		return &firecrackerTemplateStateMover{
+			firecrackerStateMover: base,
+			template:              tmpl,
+		}
+	}
+	return base
+}
+
+func cleanNonEmptyPath(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+type firecrackerStateMover struct {
+	inner     runtimecontract.StateMover
+	stateRoot string
+	ociRoot   string
+}
+
+type firecrackerTemplateStateMover struct {
+	*firecrackerStateMover
+	template directvm.TemplateStateMover
+}
+
+var (
+	_ runtimecontract.StateMover  = (*firecrackerStateMover)(nil)
+	_ directvm.TemplateStateMover = (*firecrackerTemplateStateMover)(nil)
+)
+
+func (m *firecrackerStateMover) ExportState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error {
+	return m.inner.ExportState(ctx, sandboxUID, kind, bundlePath)
+}
+
+func (m *firecrackerStateMover) ImportState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error {
+	return m.importVerified(ctx, sandboxUID, kind, bundlePath, m.inner.ImportState)
+}
+
+func (m *firecrackerTemplateStateMover) ExportTemplateState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error {
+	return m.template.ExportTemplateState(ctx, sandboxUID, kind, bundlePath)
+}
+
+func (m *firecrackerTemplateStateMover) ImportTemplateState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error {
+	return m.importVerified(ctx, sandboxUID, kind, bundlePath, m.template.ImportTemplateState)
+}
+
+func (m *firecrackerStateMover) importVerified(
+	ctx context.Context,
+	sandboxUID string,
+	kind runtimecontract.StateKind,
+	bundlePath string,
+	importFn func(context.Context, string, runtimecontract.StateKind, string) error,
+) error {
+	maxBytes, sentinelMissing, sentinelUnlisted, sentinelMismatch, managed := stateBundleImportPolicy(kind)
+	if !managed {
+		return importFn(ctx, sandboxUID, kind, bundlePath)
+	}
+	bundleDir := filepath.Dir(bundlePath)
+	bundleName := filepath.Base(bundlePath)
+	marker, markerPresent, markerErr := stateFileMarker(bundleDir, bundleName)
+	if markerErr != nil {
+		return fmt.Errorf("read manifest provenance for %s (%s): %w", kind, bundlePath, markerErr)
+	}
+	info, statErr := os.Stat(bundlePath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			if markerPresent {
+				return fmt.Errorf("%w: %s", sentinelMissing, bundlePath)
+			}
+			return nil
+		}
+		return fmt.Errorf("stat %s bundle %s: %w", kind, bundlePath, statErr)
+	}
+	if !markerPresent {
+		return fmt.Errorf("%w: %s", sentinelUnlisted, bundlePath)
+	}
+	// Stat-first bounds prevent reading an arbitrary tampered file into memory.
+	if info.Size() != marker.SizeBytes || info.Size() > maxBytes {
+		return fmt.Errorf("%w: %s size %d != manifest %d (max %d)", sentinelMismatch, bundlePath, info.Size(), marker.SizeBytes, maxBytes)
+	}
+	verified, readErr := os.ReadFile(bundlePath)
+	if readErr != nil {
+		return fmt.Errorf("read %s bundle %s: %w", kind, bundlePath, readErr)
+	}
+	if marker.SHA256 != artifacts.SHA256Of(verified) {
+		return fmt.Errorf("%w: %s sha256 mismatch", sentinelMismatch, bundlePath)
+	}
+	return deliverStateBundle(importPlan{
+		sharedDir: m.sharedImportDir(sandboxUID, bundlePath),
+		path:      bundlePath,
+		importIt: func(stagedPath string) error {
+			return importFn(ctx, sandboxUID, kind, stagedPath)
+		},
+	}, verified)
+}
+
+func (m *firecrackerStateMover) sharedImportDir(sandboxUID, bundlePath string) string {
+	if m.stateRoot == "" || sandboxUID == "" {
+		return ""
+	}
+	if !isPathUnderDir(bundlePath, m.ociRoot) && !isPathUnderDir(bundlePath, filepath.Join(m.stateRoot, "oci")) {
+		return ""
+	}
+	dir, err := sandboxDir(m.stateRoot, sandboxUID)
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+func isPathUnderDir(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func stateBundleImportPolicy(kind runtimecontract.StateKind) (maxBytes int64, missing, unlisted, mismatch error, managed bool) {
+	switch kind {
+	case runtimecontract.StateKindVault:
+		return maxVaultBundleBytes, errVaultBundleMissing, errVaultBundleUnlisted, errVaultBundleMismatch, true
+	case runtimecontract.StateKindPolicy:
+		return maxPolicyBundleBytes, errPolicyBundleMissing, errPolicyBundleUnlisted, errPolicyBundleMismatch, true
+	default:
+		return 0, nil, nil, nil, false
+	}
 }
 
 // --- Backend support services (Cache, Image/Checkpoint Delivery, Admission, Probe, GC) ---

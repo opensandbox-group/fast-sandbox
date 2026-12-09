@@ -15,7 +15,7 @@ import (
 // its own histogram; a RUNTIME_READY create must not sample it.
 func TestReadyWaitHasItsOwnHistogram(t *testing.T) {
 	runtime := newAdmissionRuntime()
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", RuntimeName: "test-runtime"})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", RuntimeName: "test-runtime"})
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		sandbox    string

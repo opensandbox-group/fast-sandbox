@@ -12,7 +12,6 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
-	dataplane "fast-sandbox/internal/dataplane/contract"
 	infracontract "fast-sandbox/internal/infra/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -45,17 +44,6 @@ type Metadata struct {
 	AcceptedGeneration     int64
 	AppliedGeneration      int64
 	ActionBindingStatuses  []fastletapi.ActionBindingStatus
-}
-
-type Driver interface {
-	Initialize(ctx context.Context, socketPath string) error
-	SetNamespace(ns string)
-	ProbeCapabilities(ctx context.Context) CapabilityReport
-	EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*Metadata, error)
-	InspectSandbox(ctx context.Context, sandboxID string) (*Metadata, error)
-	DeleteSandbox(ctx context.Context, sandboxID string) error
-	ListManagedSandboxes(ctx context.Context) ([]*Metadata, error)
-	Close() error
 }
 
 type ArtifactCache interface {
@@ -174,57 +162,21 @@ type SnapshotInput struct {
 // CreateSnapshot is one-shot per (SandboxID, SnapshotID) pair and blocking;
 // it must resume the Sandbox on every in-process failure path (the VM is
 // never left paused behind a failed dump). A host or Fastlet crash mid-dump
-// can still leave the runtime paused — implementers that also implement
-// ResourceRecoverer must resume such runtimes during RecoverRuntimeResources
-// so recovery never strands a paused guest. On success the VM is resumed as
-// well: a Checkpoint publication does not stop the runtime by itself; the
-// control plane releases it after the checkpoint is durable (that release is
-// what makes `Paused` true). DeleteSnapshot discards node-local artifacts of
-// a previous snapshot; it never unpublishes stored objects.
+// can still leave the runtime paused — SandboxRuntime.Recover must resume or
+// fence such runtimes so recovery never strands a paused guest. On success the
+// VM is resumed as well: a Checkpoint publication does not stop the runtime by
+// itself; the control plane releases it after the checkpoint is durable (that
+// release is what makes `Paused` true). DeleteSnapshot discards node-local
+// artifacts of a previous snapshot; it never unpublishes stored objects.
 type Snapshotter interface {
 	CreateSnapshot(ctx context.Context, input *SnapshotInput) (*SnapshotResult, error)
 	DeleteSnapshot(ctx context.Context, snapshotID string) error
 }
 
-// SnapshotChecker is the optional Snapshotter extension for validating one
-// snapshot request against the target instance state, artifact backing, and
-// current node eligibility without pausing the VM or causing side effects.
-type SnapshotChecker interface {
-	CheckSnapshot(ctx context.Context, input *SnapshotInput) error
-}
-
-// RootfsOnlySnapshotCapability is the optional Snapshotter extension through
-// which a driver advertises that it implements rootfs-only capture
-// (SnapshotInput.Mode == RootfsOnly). A Fastlet whose runtime does not
-// implement it (or answers false) never reports the rootfs-only heartbeat
-// capability, and the control plane refuses to dispatch a RootfsOnly
-// snapshot to it: an older runtime ignores the mode and would silently
-// produce a Full artifact.
-type RootfsOnlySnapshotCapability interface {
-	SupportsRootfsOnlySnapshots() bool
-}
-
-// RootfsBootCreateCapability is the optional runtime extension through which a
-// driver advertises support for digest-pinned cold boots from RootfsOnly
-// artifacts with admitted resource limits.
-type RootfsBootCreateCapability interface {
-	SupportsRootfsBootCreate() bool
-}
-
-// ResourceRecoveryOwnerRetirer gates destructive recovery of one dead runtime.
-// Implementations call it after confirming the runtime is dead and before
-// releasing any sandbox-owned resources. A failure must leave those resources
-// intact so recovery can be retried.
-type ResourceRecoveryOwnerRetirer func(ctx context.Context, metadata *Metadata) error
-
 // RecoveryReconciler retries a fenced live runtime using its complete identity.
 // It must serialize with capture/replacement and never publish interrupted cuts.
 type RecoveryReconciler interface {
 	ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
-}
-
-type ResourceRecoverer interface {
-	RecoverRuntimeResources(ctx context.Context, managed []*Metadata, retireOwner ResourceRecoveryOwnerRetirer) error
 }
 
 // TerminalFailureHandler durably fences an unexpectedly exited runtime before
@@ -239,10 +191,6 @@ type TerminalFailureHandler interface {
 
 type ResourceAdmission interface {
 	RuntimeResourceAvailable() bool
-}
-
-type AccessDescriptorProvider interface {
-	GetAccessDescriptor(sandboxID string) (dataplane.AccessDescriptor, error)
 }
 
 type Config struct {
@@ -353,19 +301,6 @@ func SameRuntimeIdentity(existing, requested fastletapi.SandboxIdentity) bool {
 		existing.RuntimeInstanceID == requested.RuntimeInstanceID &&
 		existing.AssignmentAttempt == requested.AssignmentAttempt &&
 		existing.RouteGeneration == requested.RouteGeneration
-}
-
-// NativeRootfsOnlySnapshotCapability distinguishes file-backed capture from
-// older OCI-only implementations during rolling upgrades.
-type NativeRootfsOnlySnapshotCapability interface {
-	SupportsNativeRootfsOnlySnapshots() bool
-}
-
-// PublishingLocalConsumeCapability is the optional Snapshotter extension
-// through which a driver advertises that it pins OCI artifacts locally before
-// remote upload finishes and supports LocalOnly local-cache creates.
-type PublishingLocalConsumeCapability interface {
-	SupportsPublishingLocalConsume() bool
 }
 
 // RecoveredPublishingTask describes a locally pinned Publishing task

@@ -1320,10 +1320,12 @@ func (d *Driver) ListManagedSandboxes(_ context.Context) ([]*SandboxMetadata, er
 	return managed, nil
 }
 
+type recoveryOwnerRetirer func(ctx context.Context, metadata *SandboxMetadata) error
+
 // RecoverRuntimeResources cleans up VMs that died with a Fastlet restart:
 // Firecracker processes are pod-local, so stale records are removed and
 // their slots released; surviving VMs are returned.
-func (d *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error { //nolint:gocognit // ordered recovery classifies each durable runtime before cleanup or adoption
+func (d *Driver) RecoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner recoveryOwnerRetirer) error { //nolint:gocognit // ordered recovery classifies each durable runtime before cleanup or adoption
 	d.mu.RLock()
 	stateRoot := d.config.StateRoot
 	manager := d.networkManager
@@ -1452,7 +1454,7 @@ const interruptedStartExitTimeout = 2 * time.Second
 
 // A failed verification fences this instance while the inventory scan continues.
 // Only an attributed, uncommitted launch can be discarded after a read error.
-func (d *Driver) recoverPinnedBoot(ctx context.Context, directory string, state *SandboxState, manager *fastletnetwork.Manager, cgroups *podcgroup.RuntimeManager, retire runtimecontract.ResourceRecoveryOwnerRetirer) error {
+func (d *Driver) recoverPinnedBoot(ctx context.Context, directory string, state *SandboxState, manager *fastletnetwork.Manager, cgroups *podcgroup.RuntimeManager, retire recoveryOwnerRetirer) error {
 	err := d.adoptPinnedBoot(ctx, directory, state, cgroups)
 	if err == nil {
 		return nil
@@ -1516,14 +1518,14 @@ func (d *Driver) adoptPinnedBoot(ctx context.Context, directory string, state *S
 // The state and deterministic cgroup together identify a VMM started by this
 // Fastlet Pod; recovery must resolve that leaf before an API socket can make a
 // PID-less Starting record look adoptable.
-func (d *Driver) recoverInterruptedStart(ctx context.Context, state *SandboxState, directory string, manager *fastletnetwork.Manager, runtimeCgroups *podcgroup.RuntimeManager, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) (bool, error) {
+func (d *Driver) recoverInterruptedStart(ctx context.Context, state *SandboxState, directory string, manager *fastletnetwork.Manager, runtimeCgroups *podcgroup.RuntimeManager, retireOwner recoveryOwnerRetirer) (bool, error) {
 	if state == nil || state.Phase != PhaseStarting || state.PID != 0 || runtimeCgroups == nil {
 		return false, nil
 	}
 	return true, d.discardInterruptedStart(ctx, state, directory, manager, runtimeCgroups, retireOwner)
 }
 
-func (d *Driver) discardInterruptedStart(ctx context.Context, state *SandboxState, directory string, manager *fastletnetwork.Manager, runtimeCgroups *podcgroup.RuntimeManager, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
+func (d *Driver) discardInterruptedStart(ctx context.Context, state *SandboxState, directory string, manager *fastletnetwork.Manager, runtimeCgroups *podcgroup.RuntimeManager, retireOwner recoveryOwnerRetirer) error {
 	if err := d.stopInterruptedStart(ctx, state, runtimeCgroups); err != nil {
 		return err
 	}
@@ -1578,7 +1580,7 @@ func (d *Driver) stopInterruptedStart(ctx context.Context, state *SandboxState, 
 // recoverDeadSandbox preserves retirement-before-release ordering for a dead
 // runtime. Retirement failure prevents slot release; strict slot-release
 // failure preserves the remaining cleanup state for a later retry.
-func (d *Driver) recoverDeadSandbox(ctx context.Context, state *SandboxState, directory string, manager *fastletnetwork.Manager, runtimeCgroups *podcgroup.RuntimeManager, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer, retainTerminalRecord bool) error {
+func (d *Driver) recoverDeadSandbox(ctx context.Context, state *SandboxState, directory string, manager *fastletnetwork.Manager, runtimeCgroups *podcgroup.RuntimeManager, retireOwner recoveryOwnerRetirer, retainTerminalRecord bool) error {
 	sandboxUID := state.Config.Identity.SandboxUID
 	pid := state.PID
 	if runtimeCgroups != nil {
@@ -2270,8 +2272,6 @@ func pidAlive(pid int) error {
 	}
 	return process.Signal(syscall.Signal(0))
 }
-
-var _ runtimecontract.Driver = (*Driver)(nil)
 
 // prepareSnapshotSpill binds the spill area before the jailer clones its mount namespace.
 func (d *Driver) prepareSnapshotSpill(jailRoot string) {

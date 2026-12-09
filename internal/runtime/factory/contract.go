@@ -12,7 +12,6 @@ import (
 
 type CapabilityReport = runtimecontract.CapabilityReport
 type CapabilityProber = runtimecontract.CapabilityProber
-type RuntimeDriver = runtimecontract.Driver
 
 // BackendConfig carries every runtime-backend dependency at construction time
 // so OpenBackend can assemble containerd or Firecracker DirectVM without

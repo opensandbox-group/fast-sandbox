@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // asyncBootRuntime is a MockRuntime with an ImageDelivery switch: the test
@@ -61,11 +62,11 @@ func (r *asyncBootRuntime) deliveryPollCount() int {
 // InspectSandbox mirrors the Firecracker driver: a runtime that never booted
 // reports not-found so the manager message (not a fake "unknown" phase) is
 // projected.
-func (r *asyncBootRuntime) InspectSandbox(_ context.Context, sandboxID string) (*SandboxMetadata, error) {
-	if !r.MockRuntime.HasSandbox(sandboxID) {
+func (r *asyncBootRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	if !r.MockRuntime.HasSandbox(identity.SandboxUID) {
 		return nil, ErrSandboxNotFound
 	}
-	return r.MockRuntime.InspectSandbox(context.Background(), sandboxID)
+	return r.MockRuntime.InspectSandbox(ctx, identity)
 }
 
 func waitForSandboxState(t *testing.T, manager *SandboxManager, sandboxID string, check func(fastletapi.SandboxStatus) bool) fastletapi.SandboxStatus {
@@ -107,7 +108,7 @@ func waitForSandboxGone(t *testing.T, manager *SandboxManager, sandboxID string)
 
 func TestCreateDeliveredImageBootsSynchronously(t *testing.T) {
 	runtime := newAsyncBootRuntime(ImageDelivered)
-	manager := NewSandboxManager(runtime)
+	manager := newTestSandboxManager(runtime)
 
 	response, err := ensureSandboxForTest(context.Background(), manager, runtimeSpecForTest("sb-hot", "sb-hot", "img-hot"))
 	require.NoError(t, err)
@@ -118,7 +119,7 @@ func TestCreateDeliveredImageBootsSynchronously(t *testing.T) {
 
 func TestCreateParksColdImageThenBootsAsync(t *testing.T) {
 	runtime := newAsyncBootRuntime(ImageDelivering)
-	manager := NewSandboxManager(runtime)
+	manager := newTestSandboxManager(runtime)
 
 	response, err := ensureSandboxForTest(context.Background(), manager, runtimeSpecForTest("sb-cold", "sb-cold", "img-cold"))
 	require.NoError(t, err)
@@ -140,7 +141,7 @@ func TestCreateParksColdImageThenBootsAsync(t *testing.T) {
 
 func TestCreateParksThenDeleteWhileDeliveringRemovesSandbox(t *testing.T) {
 	runtime := newAsyncBootRuntime(ImageDelivering)
-	manager := NewSandboxManager(runtime)
+	manager := newTestSandboxManager(runtime)
 
 	response, err := ensureSandboxForTest(context.Background(), manager, runtimeSpecForTest("sb-del", "sb-del", "img-del"))
 	require.NoError(t, err)
@@ -155,7 +156,7 @@ func TestCreateParksThenDeleteWhileDeliveringRemovesSandbox(t *testing.T) {
 func TestCreateDeliveryFailureProjectsTerminalStateAndReleasesCapacity(t *testing.T) {
 	runtime := newAsyncBootRuntime(ImageDelivering)
 	runtime.setDeliverErr(errors.New("sandbox image not published"))
-	manager := NewSandboxManager(runtime)
+	manager := newTestSandboxManager(runtime)
 
 	response, err := ensureSandboxForTest(context.Background(), manager, runtimeSpecForTest("sb-fail", "sb-fail", "img-missing"))
 	require.NoError(t, err)
@@ -171,7 +172,7 @@ func TestCreateDeliveryFailureProjectsTerminalStateAndReleasesCapacity(t *testin
 	// second Sandbox once the failing image's delivery state is cleared.
 	runtime2 := newAsyncBootRuntime(ImageDelivering)
 	runtime2.setDeliverErr(errors.New("sandbox image not published"))
-	full, err := NewSandboxManagerWithConfig(runtime2, SandboxManagerConfig{Capacity: 1})
+	full, err := newTestSandboxManagerWithConfig(runtime2, SandboxManagerConfig{Capacity: 1})
 	require.NoError(t, err)
 	defer func() {
 		if full != nil {

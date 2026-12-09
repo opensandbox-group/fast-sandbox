@@ -15,6 +15,7 @@ import (
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func startCallerTrace(ctx context.Context) (context.Context, oteltrace.Span) {
@@ -89,25 +90,25 @@ type tracedBootRuntime struct {
 	ensured chan struct{}
 }
 
-func (*tracedBootRuntime) GetAccessDescriptor(string) (dataplane.AccessDescriptor, error) {
+func (*tracedBootRuntime) GetAccessDescriptor(context.Context, fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
 	return dataplane.AccessDescriptor{Kind: dataplane.AccessKindDirectIP, Address: "10.42.0.2"}, nil
 }
 
-func (r *tracedBootRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*SandboxMetadata, error) {
+func (r *tracedBootRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
 	_, span := observability.Start(ctx, "test.runtime.ensure")
-	metadata, err := r.asyncBootRuntime.MockRuntime.EnsureSandbox(ctx, input)
+	sandbox, err := r.asyncBootRuntime.MockRuntime.EnsureSandbox(ctx, input)
 	span.End()
 	select {
 	case r.ensured <- struct{}{}:
 	default:
 	}
-	return metadata, err
+	return sandbox, err
 }
 
 func TestImageBootWorkerJoinsCreateRequestTrace(t *testing.T) {
 	spans := observabilitytest.Install(t)
 	runtime := &tracedBootRuntime{asyncBootRuntime: newAsyncBootRuntime(ImageDelivering), ensured: make(chan struct{}, 1)}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", InfraManager: newTestInfraManager(t)})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", InfraManager: newTestInfraManager(t)})
 	require.NoError(t, err)
 	require.NoError(t, manager.PrepareInfra(t.Context()))
 	ctx, caller := startCallerTrace(t.Context())
@@ -143,17 +144,17 @@ func (*tracedInspectRuntime) ReconcileSandbox(context.Context, fastletapi.Sandbo
 	return nil
 }
 
-func (r *tracedInspectRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*SandboxMetadata, error) {
+func (r *tracedInspectRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
 	select {
 	case r.probed <- oteltrace.SpanContextFromContext(ctx):
 	default:
 	}
-	return r.admissionRuntime.InspectSandbox(ctx, sandboxID)
+	return r.admissionRuntime.InspectSandbox(ctx, identity)
 }
 
 func TestInspectSandboxContextRunsRuntimeProbeOnCallerTrace(t *testing.T) {
 	runtime := &tracedInspectRuntime{admissionRuntime: newAdmissionRuntime(), probed: make(chan oteltrace.SpanContext, 1)}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
 	require.NoError(t, err)
 	_, err = ensureSandboxForTest(t.Context(), manager, runtimeSpecForTest("sb-inspect-trace", "sb-inspect-trace", "img-inspect"))
 	require.NoError(t, err)
@@ -181,9 +182,9 @@ type tracedDeleteRuntime struct {
 	deleted chan struct{}
 }
 
-func (r *tracedDeleteRuntime) DeleteSandbox(ctx context.Context, sandboxID string) error {
+func (r *tracedDeleteRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	_, span := observability.Start(ctx, "test.runtime.delete")
-	err := r.admissionRuntime.DeleteSandbox(ctx, sandboxID)
+	err := r.admissionRuntime.DeleteSandbox(ctx, identity)
 	span.End()
 	select {
 	case r.deleted <- struct{}{}:
@@ -195,7 +196,7 @@ func (r *tracedDeleteRuntime) DeleteSandbox(ctx context.Context, sandboxID strin
 func TestDeleteWorkerJoinsDeleteRequestTrace(t *testing.T) {
 	spans := observabilitytest.Install(t)
 	runtime := &tracedDeleteRuntime{admissionRuntime: newAdmissionRuntime(), deleted: make(chan struct{}, 1)}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
 	require.NoError(t, err)
 	_, err = ensureSandboxForTest(t.Context(), manager, runtimeSpecForTest("sb-delete-trace", "sb-delete-trace", "img-delete"))
 	require.NoError(t, err)
@@ -238,7 +239,7 @@ func TestDeleteWorkerJoinsDeleteRequestTrace(t *testing.T) {
 
 func TestCreateSandboxHealthyStageSpansAreNotError(t *testing.T) {
 	spans := observabilitytest.Install(t)
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"})
 	require.NoError(t, err)
 
 	ctx, caller := startCallerTrace(t.Context())

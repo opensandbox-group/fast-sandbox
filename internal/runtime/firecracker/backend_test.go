@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -875,5 +876,133 @@ func TestOpenBackendProbesAtomicCgroupLaunch(t *testing.T) {
 		for _, entry := range entries {
 			assert.False(t, strings.HasPrefix(entry.Name(), ".launch-probe-"), "probe must remove temporary leaf cgroup")
 		}
+	})
+}
+
+func TestWrapFirecrackerStateMoverProvenanceAndOCISharedHandoff(t *testing.T) {
+	ctx := context.Background()
+	stateRoot := t.TempDir()
+	ociRoot := ociRootForPod(stateRoot, "pod-1")
+	sandboxUID := "sb-vault-oci"
+	sharedSandboxDir, err := ensureSandboxDir(stateRoot, sandboxUID)
+	require.NoError(t, err)
+
+	// Nil inner stays untyped nil; plain StateMover does not gain TemplateStateMover.
+	assert.Nil(t, wrapFirecrackerStateMover(nil, stateRoot, ociRoot))
+	plainWrapped := wrapFirecrackerStateMover(&fakeStateMover{}, stateRoot, ociRoot)
+	_, hasTmpl := plainWrapped.(directvm.TemplateStateMover)
+	assert.False(t, hasTmpl)
+	emptyWrapped := wrapFirecrackerStateMover(&fakeStateMover{}, "", "").(*firecrackerStateMover)
+	assert.Empty(t, emptyWrapped.stateRoot)
+	assert.Empty(t, emptyWrapped.ociRoot)
+	assert.Empty(t, emptyWrapped.sharedImportDir(sandboxUID, "relative/vault.json"))
+
+	vaultBytes := []byte(`{"encrypted":"opaque-vault-record"}`)
+	policyBytes := []byte(`{"v":1,"policy":{"defaultAction":"deny"}}`)
+
+	writeBundle := func(t *testing.T, dir string, stateFiles map[string]artifacts.ManifestFile, files map[string][]byte) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		manifest := testBootManifestDoc(t, false, nil)
+		manifest["platform"] = map[string]any{
+			"stateFiles": stateFiles,
+		}
+		raw, mErr := json.Marshal(manifest)
+		require.NoError(t, mErr)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotManifestName), raw, 0o600))
+		for name, content := range files {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0o600))
+		}
+	}
+
+	validMarkers := map[string]artifacts.ManifestFile{
+		vaultBundleName:  {SHA256: artifacts.SHA256Of(vaultBytes), SizeBytes: int64(len(vaultBytes))},
+		policyBundleName: {SHA256: artifacts.SHA256Of(policyBytes), SizeBytes: int64(len(policyBytes))},
+	}
+
+	t.Run("oci-mount-staged-into-shared-sandbox-dir-and-cleaned", func(t *testing.T) {
+		ociMnt := filepath.Join(ociRoot, "sandboxes", sandboxUID, "mnt")
+		writeBundle(t, ociMnt, validMarkers, map[string][]byte{
+			vaultBundleName:  vaultBytes,
+			policyBundleName: policyBytes,
+		})
+
+		var observedPaths []string
+		inner := &ociStateReader{
+			fakeTemplateCapableMover: &fakeTemplateCapableMover{fakeStateMover: &fakeStateMover{}},
+			read: func(kind runtimecontract.StateKind, path string) {
+				observedPaths = append(observedPaths, path)
+				assert.True(t, strings.HasPrefix(path, sharedSandboxDir+string(os.PathSeparator)+"state-import-"),
+					"OCI state import must hand off via shared sandbox dir, got %s", path)
+				data, rErr := os.ReadFile(path)
+				require.NoError(t, rErr)
+				info, sErr := os.Stat(path)
+				require.NoError(t, sErr)
+				assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+				if kind == runtimecontract.StateKindVault {
+					assert.Equal(t, vaultBytes, data)
+				} else {
+					assert.Equal(t, policyBytes, data)
+				}
+			},
+		}
+
+		wrapped := wrapFirecrackerStateMover(inner, stateRoot, ociRoot)
+		tmplWrapped, ok := wrapped.(directvm.TemplateStateMover)
+		require.True(t, ok)
+
+		require.NoError(t, wrapped.ImportState(ctx, sandboxUID, runtimecontract.StateKindVault, filepath.Join(ociMnt, vaultBundleName)))
+		require.NoError(t, tmplWrapped.ImportTemplateState(ctx, sandboxUID, runtimecontract.StateKindPolicy, filepath.Join(ociMnt, policyBundleName)))
+		require.Len(t, observedPaths, 2)
+		for _, p := range observedPaths {
+			assert.NoDirExists(t, filepath.Dir(p), "temporary state-import staging dir must be removed after handoff")
+		}
+	})
+
+	t.Run("native-cache-delivered-in-place-without-staging-copy", func(t *testing.T) {
+		nativeDir := filepath.Join(stateRoot, imageCacheDir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+		writeBundle(t, nativeDir, validMarkers, map[string][]byte{vaultBundleName: vaultBytes})
+
+		var gotPath string
+		inner := &ociStateReader{
+			fakeTemplateCapableMover: &fakeTemplateCapableMover{fakeStateMover: &fakeStateMover{}},
+			read: func(_ runtimecontract.StateKind, path string) {
+				gotPath = path
+			},
+		}
+		wrapped := wrapFirecrackerStateMover(inner, stateRoot, ociRoot)
+		wantPath := filepath.Join(nativeDir, vaultBundleName)
+		require.NoError(t, wrapped.ImportState(ctx, sandboxUID, runtimecontract.StateKindVault, wantPath))
+		assert.Equal(t, wantPath, gotPath)
+	})
+
+	t.Run("rejects-corrupt-unlisted-and-missing-bundles", func(t *testing.T) {
+		inner := &fakeTemplateCapableMover{fakeStateMover: &fakeStateMover{}}
+		wrapped := wrapFirecrackerStateMover(inner, stateRoot, ociRoot)
+
+		corruptDir := filepath.Join(ociRoot, "sandboxes", "sb-corrupt", "mnt")
+		writeBundle(t, corruptDir, validMarkers, map[string][]byte{
+			vaultBundleName: []byte(`{"tampered":true}`),
+		})
+		err := wrapped.ImportState(ctx, sandboxUID, runtimecontract.StateKindVault, filepath.Join(corruptDir, vaultBundleName))
+		require.ErrorIs(t, err, errVaultBundleMismatch)
+
+		unlistedDir := filepath.Join(ociRoot, "sandboxes", "sb-unlisted", "mnt")
+		writeBundle(t, unlistedDir, map[string]artifacts.ManifestFile{}, map[string][]byte{
+			policyBundleName: policyBytes,
+		})
+		err = wrapped.ImportState(ctx, sandboxUID, runtimecontract.StateKindPolicy, filepath.Join(unlistedDir, policyBundleName))
+		require.ErrorIs(t, err, errPolicyBundleUnlisted)
+
+		missingDir := filepath.Join(ociRoot, "sandboxes", "sb-missing", "mnt")
+		writeBundle(t, missingDir, validMarkers, nil)
+		discovered, err := discoverPlatformStateFiles(missingDir)
+		require.NoError(t, err)
+		require.Contains(t, discovered, runtimecontract.StateKindVault)
+		err = wrapped.ImportState(ctx, sandboxUID, runtimecontract.StateKindVault, discovered[runtimecontract.StateKindVault])
+		require.ErrorIs(t, err, errVaultBundleMissing)
+
+		_, imports := inner.snapshot()
+		assert.Empty(t, imports, "unverified state bundles must never reach the underlying StateMover")
 	})
 }

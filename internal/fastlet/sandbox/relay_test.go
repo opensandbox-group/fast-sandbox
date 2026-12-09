@@ -31,7 +31,7 @@ func newRelayManager(t *testing.T, handlerPort int32) *SandboxManager {
 	handlers := []apiv1alpha2.ActionHandler{{Name: "egress", TargetHTTPPort: handlerPort}}
 	actionManager, err := fastletaction.NewManager(handlers, nil)
 	require.NoError(t, err)
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -101,7 +101,7 @@ func TestInvokeHandlerCarriesValidatedFullOwnerToActionsV2Relay(t *testing.T) {
 	strictHandler := apiv1alpha2.ActionHandler{Name: "egress", TargetHTTPPort: port}
 	actionManager, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler}, actionapi.APIVersionV2, nil)
 	require.NoError(t, err)
-	manager, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -173,7 +173,7 @@ func TestInvokeHandlerFencesAndValidation(t *testing.T) {
 	})
 	require.ErrorContains(t, relayErr, "is not declared")
 
-	bare, err := NewSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a"})
+	bare, err := newTestSandboxManagerWithConfig(newAdmissionRuntime(), SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a"})
 	require.NoError(t, err)
 	bare.sandboxes["uid-a"] = &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: relayIdentity("uid-a")}, Phase: sandboxStateRunning, AppliedGeneration: 1}
 	_, relayErr = bare.InvokeHandler(context.Background(), &fastletapi.InvokeHandlerRequest{

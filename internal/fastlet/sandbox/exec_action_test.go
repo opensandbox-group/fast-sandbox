@@ -44,7 +44,7 @@ func TestCreateSandboxExecActionFailSandboxWakesWaiterWithActionFailed(t *testin
 		},
 	})
 
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -102,7 +102,7 @@ func TestCreateSandboxExecActionReadySucceeds(t *testing.T) {
 		},
 	})
 
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -130,7 +130,7 @@ func TestCreateSandboxExecActionReadySucceeds(t *testing.T) {
 
 func TestWaitUntilSandboxReadyPreservesRuntimeFailureCode(t *testing.T) {
 	runtime := newAdmissionRuntime()
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a",
 	})
 	require.NoError(t, err)
@@ -175,7 +175,7 @@ func TestReclaimFailedActionSandboxRetainsSlotWhenRemoveRouteFails(t *testing.T)
 	publisher := &failingRemoveRoutePublisher{}
 	publisher.failRemove.Store(true)
 
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)

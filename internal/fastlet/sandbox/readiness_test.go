@@ -127,7 +127,7 @@ func TestHealthRegressionRevokesRouteAndReadiness(t *testing.T) {
 	}
 	runtime.sandboxes["sandbox-a"] = metadata
 	publisher := &admissionRoutePublisher{}
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)

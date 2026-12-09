@@ -83,15 +83,9 @@ const snapshotManifestName = "manifest.json"
 // direct-to-staging dump.
 const snapshotSpillDirEnv = "FAST_SANDBOX_SNAPSHOT_SPILL_DIR"
 
-// Driver implements the optional snapshot and rootfs-boot capability extensions.
 var (
-	_ runtimecontract.Snapshotter                        = (*Driver)(nil)
-	_ runtimecontract.SnapshotChecker                    = (*Driver)(nil)
-	_ runtimecontract.RootfsOnlySnapshotCapability       = (*Driver)(nil)
-	_ runtimecontract.NativeRootfsOnlySnapshotCapability = (*Driver)(nil)
-	_ runtimecontract.RootfsBootCreateCapability         = (*Driver)(nil)
-	_ runtimecontract.PublishingLocalConsumeCapability   = (*Driver)(nil)
-	_ runtimecontract.SnapshotPublishRecoverer           = (*Driver)(nil)
+	_ runtimecontract.SnapshotCapability       = (*Driver)(nil)
+	_ runtimecontract.SnapshotPublishRecoverer = (*Driver)(nil)
 )
 
 // standardVMMDir and standardFirecrackerStateRoot define the managed node
@@ -103,9 +97,8 @@ var (
 	standardFirecrackerStateRoot = runtimecatalog.FirecrackerStateRootDir
 )
 
-// SupportsRootfsOnlySnapshots advertises the rootfs-only capture branch
-// (runtimecontract.RootfsOnlySnapshotCapability): SnapshotInput.Mode ==
-// RootfsOnly dispatches to the rootfs snapshot coordinator.
+// SupportsRootfsOnlySnapshots reports that the Firecracker driver supports
+// rootfs-only capture when SnapshotInput.Mode == RootfsOnly.
 func (d *Driver) SupportsRootfsOnlySnapshots() bool { return true }
 
 // SupportsNativeRootfsOnlySnapshots advertises the node-level eligibility

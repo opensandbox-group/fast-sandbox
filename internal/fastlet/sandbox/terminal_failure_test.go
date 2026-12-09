@@ -158,7 +158,7 @@ func TestTerminalFailureCleanupHandsOffConcurrentDelete(t *testing.T) {
 				require.NoError(t, err)
 				config.ActionManager = actions
 			}
-			manager, err := NewSandboxManagerWithConfig(runtime, config)
+			manager, err := newTestSandboxManagerWithConfig(runtime, config)
 			require.NoError(t, err)
 			request := ensureRequest("terminal-cleanup", 7, 1)
 			metadata := &SandboxMetadata{
@@ -199,7 +199,7 @@ func (r *exitedCaptureRuntime) ReconcileSandbox(context.Context, fastletapi.Sand
 
 func TestRootfsConfirmedExitLeavesQuarantineThroughTerminalCleanup(t *testing.T) {
 	r := &exitedCaptureRuntime{terminalFailureMockRuntime: &terminalFailureMockRuntime{MockRuntime: NewMockRuntime()}}
-	m, err := NewSandboxManagerWithConfig(r, SandboxManagerConfig{Capacity: 2})
+	m, err := newTestSandboxManagerWithConfig(r, SandboxManagerConfig{Capacity: 2})
 	require.NoError(t, err)
 	identity := fastletapi.SandboxIdentity{SandboxUID: "dead-capture", FastletPodUID: "pod", RuntimeInstanceID: "runtime"}
 	metadata := &SandboxMetadata{Config: fastletapi.RuntimeSandboxConfig{Identity: identity}, Phase: sandboxStateRunning, RecoveryRequired: true}
