@@ -221,6 +221,7 @@ func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, re
 		sources:                    sources,
 		images:                     images,
 		liveConfirmedBlobs:         liveConfirmed,
+		preparedPlainHTTP:          repo.PlainHTTP,
 		preparedCredFingerprint:    credFP,
 		preparedHasCredFingerprint: hasCredFP,
 	}, nil

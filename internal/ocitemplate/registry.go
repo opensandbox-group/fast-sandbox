@@ -250,6 +250,7 @@ type PreparedPublish struct {
 	sources                    map[string]string
 	images                     []preparedImage
 	liveConfirmedBlobs         map[digest.Digest]struct{}
+	preparedPlainHTTP          bool
 	preparedCredFingerprint    [32]byte
 	preparedHasCredFingerprint bool
 	pushAttempts               atomic.Int32
@@ -399,9 +400,19 @@ func preparePublish(ctx context.Context, dir, destination string, metadata []byt
 		sources:                    sources,
 		images:                     images,
 		liveConfirmedBlobs:         liveConfirmed,
+		preparedPlainHTTP:          repo.PlainHTTP,
 		preparedCredFingerprint:    credFP,
 		preparedHasCredFingerprint: hasCredFP,
 	}, nil
+}
+
+func shouldReuseLiveConfirmedBlobs(prepared *PreparedPublish, repo *remote.Repository, credFP [32]byte, hasCredFP bool, attempt int32) bool {
+	return attempt == 1 &&
+		len(prepared.liveConfirmedBlobs) > 0 &&
+		prepared.preparedPlainHTTP == repo.PlainHTTP &&
+		prepared.preparedHasCredFingerprint &&
+		hasCredFP &&
+		prepared.preparedCredFingerprint == credFP
 }
 
 // PushPrepared uploads the blobs and exact pre-encoded manifests produced by PreparePublish.
@@ -431,7 +442,7 @@ func PushPrepared(ctx context.Context, prepared *PreparedPublish, dir string, cr
 		confirmedExists:    make(map[digest.Digest]struct{}),
 		confirmedMissing:   make(map[digest.Digest]struct{}),
 	}
-	if attempt == 1 && len(prepared.liveConfirmedBlobs) > 0 && prepared.preparedHasCredFingerprint && hasCredFP && prepared.preparedCredFingerprint == credFP {
+	if shouldReuseLiveConfirmedBlobs(prepared, repo, credFP, hasCredFP, attempt) {
 		for sum := range prepared.liveConfirmedBlobs {
 			state.confirmedExists[sum] = struct{}{}
 		}
@@ -544,6 +555,9 @@ func inheritBlob(
 		if mountErr == nil {
 			state.recordRemoteConfirmed(destination, desc.Digest)
 			return blobPushInherited, nil
+		}
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
 		}
 	}
 	if localBlobCacheDir != "" {
@@ -1121,6 +1135,9 @@ func probeExistsConcurrent(ctx context.Context, repo *remote.Repository, toCheck
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return existsResults, nil
 }

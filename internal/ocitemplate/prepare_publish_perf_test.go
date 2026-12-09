@@ -796,3 +796,146 @@ func TestVerifiedLocalBlobProvenanceCache(t *testing.T) {
 		require.True(t, defaultVerifiedLocalBlobCache.Has(cachedInfo, layerDesc), "first-time SHA-256 verified cache entry must be recorded for subsequent O(1) reuse")
 	})
 }
+
+func TestRevalidateInheritedBlobsContextCanceledPreservesCache(t *testing.T) {
+	resetDefaultRemoteCacheForTest(t)
+	ctx := t.Context()
+
+	var (
+		mu       sync.Mutex
+		dstBlobs = map[digest.Digest][]byte{}
+	)
+	var cancelPush context.CancelFunc
+	var headCalls atomic.Int32
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/dst/snap/blobs/") {
+			n := headCalls.Add(1)
+			sum := digest.Digest(strings.TrimPrefix(r.URL.Path, "/v2/dst/snap/blobs/"))
+			mu.Lock()
+			data, ok := dstBlobs[sum]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.Header().Set("Docker-Content-Digest", sum.String())
+			w.WriteHeader(http.StatusOK)
+			if n == 1 && cancelPush != nil {
+				// Cancel the parent context immediately after the priming HEAD succeeds
+				// so remaining concurrent workers exit before probing rest[...].
+				cancelPush()
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	fixture := makeMultiLayerPairFixture(t, host+"/src/base", 4)
+	for sum, data := range fixture.inheritedData {
+		dstBlobs[sum] = data
+	}
+
+	// Warm the confirmed-remote cache via an initial PreparePublishVerifiedStaging.
+	_, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+
+	// Second PreparePublish hits the confirmed-remote cache (liveConfirmedBlobs is empty),
+	// so PushPrepared runs revalidateInheritedBlobs across all 4 layers.
+	preparedWarm, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s2", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.True(t, preparedWarm.LocalConsumable)
+
+	headCalls.Store(0)
+	pushCtx, cancel := context.WithCancel(ctx)
+	cancelPush = cancel
+	defer cancel()
+
+	err = PushPrepared(pushCtx, preparedWarm, fixture.dir, nil)
+	require.ErrorIs(t, err, context.Canceled, "canceled revalidation must return context.Canceled instead of nil")
+
+	// All 4 layers must still be present in defaultConfirmedRemoteBlobCache (no false invalidation).
+	headCalls.Store(0)
+	preparedAfter, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s3", []byte(`{}`), nil, "")
+	require.NoError(t, err)
+	require.True(t, preparedAfter.LocalConsumable)
+	require.Zero(t, headCalls.Load(), "canceled PushPrepared revalidation must not evict unprobed layers from confirmed-remote cache")
+}
+
+func TestShouldReuseLiveConfirmedBlobsChecksPlainHTTP(t *testing.T) {
+	credFP := [32]byte{1}
+	prepared := &PreparedPublish{
+		liveConfirmedBlobs:         map[digest.Digest]struct{}{digest.FromString("layer"): {}},
+		preparedPlainHTTP:          false,
+		preparedCredFingerprint:    credFP,
+		preparedHasCredFingerprint: true,
+	}
+	httpsRepo, _, err := Repository("registry.example/dst/snap:s1", nil, WithPlainHTTP(false))
+	require.NoError(t, err)
+	httpRepo, _, err := Repository("registry.example/dst/snap:s1", nil, WithPlainHTTP(true))
+	require.NoError(t, err)
+
+	require.True(t, shouldReuseLiveConfirmedBlobs(prepared, httpsRepo, credFP, true, 1))
+	require.False(t, shouldReuseLiveConfirmedBlobs(prepared, httpRepo, credFP, true, 1), "PlainHTTP mismatch must prevent reusing liveConfirmedBlobs")
+	require.False(t, shouldReuseLiveConfirmedBlobs(prepared, httpsRepo, credFP, true, 2), "retries must not skip Exists revalidation")
+	require.False(t, shouldReuseLiveConfirmedBlobs(prepared, httpsRepo, [32]byte{2}, true, 1), "credential mismatch must prevent reusing liveConfirmedBlobs")
+}
+
+func TestInheritBlobContextCanceledDuringMountSkipsLocalCachePush(t *testing.T) {
+	resetDefaultRemoteCacheForTest(t)
+
+	var (
+		mountCalls atomic.Int32
+		putCalls   atomic.Int32
+		cancelFn   context.CancelFunc
+	)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && strings.Contains(r.URL.Path, "/blobs/"):
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case r.Method == http.MethodPost && r.URL.Query().Get("from") == "src/base":
+			mountCalls.Add(1)
+			cancelFn()
+			<-r.Context().Done()
+			return
+		case r.Method == http.MethodPut:
+			putCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	old := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = old }()
+
+	host := strings.TrimPrefix(server.URL, "https://")
+	layerData := []byte("cached-layer-bytes")
+	layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+
+	localCache := t.TempDir()
+	cachedPath := filepath.Join(localCache, "sha256", layerDesc.Digest.Encoded())
+	require.NoError(t, os.MkdirAll(filepath.Dir(cachedPath), 0o700))
+	require.NoError(t, os.WriteFile(cachedPath, layerData, 0o600))
+
+	repo, _, err := Repository(host+"/dst/snap:s1", nil)
+	require.NoError(t, err)
+
+	reqCtx, cancel := context.WithCancel(t.Context())
+	cancelFn = cancel
+	defer cancel()
+
+	_, err = inheritBlob(reqCtx, repo, layerDesc, host+"/src/base", "rootfs", nil, localCache, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, mountCalls.Load())
+	require.Zero(t, putCalls.Load(), "canceled Mount must return immediately without falling back to local cache upload")
+}
