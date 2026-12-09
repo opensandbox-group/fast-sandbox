@@ -174,7 +174,6 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		cg, err = podcgroup.NewRuntimeManager("/sys/fs/cgroup", checkpointPod, podcgroup.RuntimeBudget{CPU: resource.MustParse("2"), Memory: resource.MustParse("1Gi")})
 		require.NoError(t, err)
 		require.NoError(t, cg.Prepare())
-		require.NoError(t, driver.SetRuntimeCgroupManager(cg))
 	}
 	assembled, err := OpenBackend(ctx, BackendConfig{
 		Profile:           profile,
@@ -394,16 +393,21 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			require.NoError(t, journal.Record(capturePausing))
 			require.NoError(t, vm.Pause(ctx))
 			release()
-			restarted := &Driver{config: driver.config, podUID: pod, newClient: NewClient}
+			restarted, err := OpenBackend(ctx, BackendConfig{
+				Profile:       profile,
+				FastletPodUID: pod,
+			})
+			require.NoError(t, err)
+			defer func() { _ = restarted.Close() }()
 			require.NoError(t, os.Rename(diskPath, diskPath+".held"))
 			require.NoError(t, os.WriteFile(diskPath, []byte("replacement-inode"), 0600))
-			require.Error(t, restarted.ReconcileSandbox(ctx, identity), "a replaced disk must never authorize Resume")
+			require.Error(t, restarted.Backend.Capabilities.LiveRecovery.ReconcileSandbox(ctx, identity), "a replaced disk must never authorize Resume")
 			paused, err := vm.VMState(ctx)
 			require.NoError(t, err)
 			require.Equal(t, vmPaused, paused)
 			require.NoError(t, os.Remove(diskPath))
 			require.NoError(t, os.Rename(diskPath+".held", diskPath))
-			require.NoError(t, restarted.ReconcileSandbox(ctx, identity))
+			require.NoError(t, restarted.Backend.Capabilities.LiveRecovery.ReconcileSandbox(ctx, identity))
 			journal, err = loadCaptureJournal(filepath.Join(directory, "rootfs-capture"))
 			require.NoError(t, err)
 			require.Equal(t, captureRecovered, journal.record.Phase)
@@ -414,7 +418,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			verifyManagedCheckpointQuota(t, ctx, manager, driver, pull, request, live, &activeIdentity)
 		}
 		if cycle == 0 && os.Getenv("FSB_TEST_NATIVE_FULL_LAYOUT") == "1" {
-			verifyNativeFullLayout(t, ctx, driver, network, live)
+			verifyNativeFullLayout(t, ctx, driver, assembled.Backend.Runtime, network, live)
 		}
 	}
 }
@@ -518,7 +522,7 @@ func (f nativeS3FaultTransport) RoundTrip(request *http.Request) (*http.Response
 // Exercise the actual Full dump/restore storage contract independently of CPU
 // manifest admission. ARM64 cannot currently publish an unmasked Full manifest;
 // this test must not invent CPU identity or weaken that production check.
-func verifyNativeFullLayout(t *testing.T, ctx context.Context, driver *Driver, network *fastletnetwork.Manager, source *SandboxState) {
+func verifyNativeFullLayout(t *testing.T, ctx context.Context, driver *Driver, runtime runtimecontract.SandboxRuntime, network *fastletnetwork.Manager, source *SandboxState) {
 	t.Helper()
 	id := source.Config.Identity.SandboxUID
 	plan := dumpPlan{identity: &source.Config.Identity, stateRoot: driver.config.StateRoot, sandboxDir: filepath.Join(driver.config.StateRoot, sandboxStateDir, id), sandboxID: id,
@@ -537,7 +541,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, driver *Driver, n
 	}
 	for _, sourcePresent := range []bool{true, false} {
 		if !sourcePresent {
-			require.NoError(t, driver.DeleteSandbox(ctx, id))
+			require.NoError(t, runtime.DeleteSandbox(ctx, source.Config.Identity))
 			require.NoDirExists(t, plan.sandboxDir)
 		}
 		t.Run(fmt.Sprintf("full-restore/source-present=%t", sourcePresent), func(t *testing.T) {

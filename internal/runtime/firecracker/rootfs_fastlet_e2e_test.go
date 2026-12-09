@@ -255,11 +255,15 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 			defer func() { _ = driver.recoverRootfsCapture(context.Background(), state) }()
 			require.NoError(t, journal.Record(capturePausing))
 			require.NoError(t, c.Pause(ctx))
-			restarted, e := New(profile)
+			restarted, e := OpenBackend(ctx, BackendConfig{
+				Profile:        profile,
+				FastletPodUID:  pod,
+				NetworkManager: network,
+			})
 			require.NoError(t, e)
-			restarted.SetFastletPodUID(pod)
-			restarted.SetNetworkManager(network)
-			require.NoError(t, restarted.RecoverRuntimeResources(ctx, nil, nil))
+			defer func() { _ = restarted.Close() }()
+			_, e = restarted.Backend.Runtime.Recover(ctx, nil)
+			require.NoError(t, e)
 			journal, e = loadCaptureJournal(filepath.Join(directory, "rootfs-capture"))
 			require.NoError(t, e)
 			require.Equal(t, captureRecovered, journal.record.Phase)

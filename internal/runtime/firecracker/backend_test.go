@@ -892,6 +892,10 @@ func TestWrapFirecrackerStateMoverProvenanceAndOCISharedHandoff(t *testing.T) {
 	plainWrapped := wrapFirecrackerStateMover(&fakeStateMover{}, stateRoot, ociRoot)
 	_, hasTmpl := plainWrapped.(directvm.TemplateStateMover)
 	assert.False(t, hasTmpl)
+	emptyWrapped := wrapFirecrackerStateMover(&fakeStateMover{}, "", "").(*firecrackerStateMover)
+	assert.Empty(t, emptyWrapped.stateRoot)
+	assert.Empty(t, emptyWrapped.ociRoot)
+	assert.Empty(t, emptyWrapped.sharedImportDir(sandboxUID, "relative/vault.json"))
 
 	vaultBytes := []byte(`{"encrypted":"opaque-vault-record"}`)
 	policyBytes := []byte(`{"v":1,"policy":{"defaultAction":"deny"}}`)

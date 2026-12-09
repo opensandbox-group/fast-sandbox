@@ -37,15 +37,6 @@ func newServerRuntime() *serverRuntime {
 	return &serverRuntime{sandboxes: make(map[string]*runtimecontract.Sandbox), images: []string{"docker.io/library/alpine:latest"}}
 }
 
-func (r *serverRuntime) backend() (runtimecontract.Backend, runtimecontract.ProbeFunc) {
-	return runtimecontract.Backend{
-			Runtime:      r,
-			Capabilities: runtimecontract.Capabilities{Cache: r},
-		}, func(context.Context) runtimecontract.CapabilityReport {
-			return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}
-		}
-}
-
 func (r *serverRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

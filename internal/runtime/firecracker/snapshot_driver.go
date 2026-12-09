@@ -97,9 +97,8 @@ var (
 	standardFirecrackerStateRoot = runtimecatalog.FirecrackerStateRootDir
 )
 
-// SupportsRootfsOnlySnapshots advertises the rootfs-only capture branch
-// (runtimecontract.RootfsOnlySnapshotCapability): SnapshotInput.Mode ==
-// RootfsOnly dispatches to the rootfs snapshot coordinator.
+// SupportsRootfsOnlySnapshots reports that the Firecracker driver supports
+// rootfs-only capture when SnapshotInput.Mode == RootfsOnly.
 func (d *Driver) SupportsRootfsOnlySnapshots() bool { return true }
 
 // SupportsNativeRootfsOnlySnapshots advertises the node-level eligibility

@@ -456,8 +456,8 @@ func wrapFirecrackerStateMover(inner runtimecontract.StateMover, stateRoot, ociR
 	}
 	base := &firecrackerStateMover{
 		inner:     inner,
-		stateRoot: filepath.Clean(stateRoot),
-		ociRoot:   filepath.Clean(ociRoot),
+		stateRoot: cleanNonEmptyPath(stateRoot),
+		ociRoot:   cleanNonEmptyPath(ociRoot),
 	}
 	if tmpl, ok := inner.(directvm.TemplateStateMover); ok {
 		return &firecrackerTemplateStateMover{
@@ -466,6 +466,13 @@ func wrapFirecrackerStateMover(inner runtimecontract.StateMover, stateRoot, ociR
 		}
 	}
 	return base
+}
+
+func cleanNonEmptyPath(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	return filepath.Clean(p)
 }
 
 type firecrackerStateMover struct {
