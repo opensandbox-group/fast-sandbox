@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
+	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/observability/observabilitytest"
 )
@@ -196,4 +198,100 @@ func TestContinueTraceKeepsSuppressionWithoutSampledParent(t *testing.T) {
 	span.End()
 	require.Len(t, spans.Named("plain"), 1, "a context that was never suppressed is returned unchanged")
 	require.False(t, oteltrace.SpanContextFromContext(plain).IsRemote())
+}
+
+type recordedLogEntry struct {
+	msg string
+	kvs []any
+}
+
+type capturingLogSink struct {
+	kvs     []any
+	entries *[]recordedLogEntry
+}
+
+func (s *capturingLogSink) Init(logr.RuntimeInfo) {}
+func (s *capturingLogSink) Enabled(int) bool      { return true }
+func (s *capturingLogSink) Info(_ int, msg string, keysAndValues ...any) {
+	all := append(append([]any(nil), s.kvs...), keysAndValues...)
+	*s.entries = append(*s.entries, recordedLogEntry{msg: msg, kvs: all})
+}
+func (s *capturingLogSink) Error(_ error, msg string, keysAndValues ...any) {
+	all := append(append([]any(nil), s.kvs...), keysAndValues...)
+	*s.entries = append(*s.entries, recordedLogEntry{msg: msg, kvs: all})
+}
+func (s *capturingLogSink) WithValues(keysAndValues ...any) logr.LogSink {
+	return &capturingLogSink{
+		kvs:     append(append([]any(nil), s.kvs...), keysAndValues...),
+		entries: s.entries,
+	}
+}
+func (s *capturingLogSink) WithName(string) logr.LogSink { return s }
+
+func TestWithIdentityDeduplicatesRepeatedKlogFields(t *testing.T) {
+	var entries []recordedLogEntry
+	baseLogger := logr.New(&capturingLogSink{entries: &entries}).WithValues("custom", "keep")
+	ctx := klog.NewContext(context.Background(), baseLogger)
+
+	shared := Identity{
+		RequestID:          "req-1",
+		Namespace:          "tenant-a",
+		SandboxName:        "sb-1",
+		SandboxUID:         "uid-1",
+		FastletPodUID:      "pod-1",
+		InstanceGeneration: 2,
+		AssignmentAttempt:  3,
+		RouteGeneration:    4,
+	}
+	// Simulate nested rpc_server -> SandboxManager -> Driver WithIdentity calls.
+	ctx = WithIdentity(ctx, shared)
+	ctx = WithIdentity(ctx, shared)
+	ctx = WithIdentity(ctx, Identity{
+		Namespace:          shared.Namespace,
+		SandboxName:        shared.SandboxName,
+		SandboxUID:         shared.SandboxUID,
+		FastletPodUID:      shared.FastletPodUID,
+		InstanceGeneration: shared.InstanceGeneration,
+		AssignmentAttempt:  shared.AssignmentAttempt,
+		RouteGeneration:    shared.RouteGeneration,
+	})
+	klog.FromContext(ctx).Info("published")
+
+	require.Len(t, entries, 1)
+	counts := map[string]int{}
+	values := map[string]any{}
+	for i := 0; i+1 < len(entries[0].kvs); i += 2 {
+		key := entries[0].kvs[i].(string)
+		counts[key]++
+		values[key] = entries[0].kvs[i+1]
+	}
+	require.Equal(t, map[string]int{
+		"custom":              1,
+		"request_id":          1,
+		"namespace":           1,
+		"sandbox_name":        1,
+		"sandbox_uid":         1,
+		"fastlet_pod_uid":     1,
+		"instance_generation": 1,
+		"assignment_attempt":  1,
+		"route_generation":    1,
+	}, counts, "repeated nested WithIdentity calls must emit each key once")
+	require.Equal(t, "keep", values["custom"])
+
+	// Newly added and updated identity fields must still be appended.
+	ctx = WithIdentity(ctx, Identity{RouteGeneration: 5, TargetPort: 8080})
+	klog.FromContext(ctx).Info("updated")
+	require.Len(t, entries, 2)
+	updatedCounts := map[string]int{}
+	latest := map[string]any{}
+	for i := 0; i+1 < len(entries[1].kvs); i += 2 {
+		key := entries[1].kvs[i].(string)
+		updatedCounts[key]++
+		latest[key] = entries[1].kvs[i+1]
+	}
+	require.Equal(t, 1, updatedCounts["namespace"])
+	require.Equal(t, 1, updatedCounts["target_port"])
+	require.Equal(t, uint32(8080), latest["target_port"])
+	require.Equal(t, int64(5), latest["route_generation"])
+	require.Equal(t, "keep", latest["custom"])
 }
