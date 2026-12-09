@@ -303,6 +303,153 @@ func (s *FileInstanceStore) Forget(ctx context.Context, identity fastletapi.Sand
 	return nil
 }
 
+// ConsumeDirtyEpoch atomically advances the sandbox's KVM dirty-tracking epoch
+// and invalidates the active baseline before Firecracker CreateSnapshot resets
+// the kernel dirty bitmap.
+func (s *FileInstanceStore) ConsumeDirtyEpoch(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	snapshotID string,
+	diffMemory bool,
+) (string, uint64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, false, err
+	}
+	uid := identity.SandboxUID
+	directory, err := sandboxDir(s.stateRoot, uid)
+	if err != nil {
+		return "", 0, false, err
+	}
+	unlock, err := s.lockSandbox(ctx, uid)
+	if err != nil {
+		return "", 0, false, err
+	}
+	defer unlock()
+
+	existing, err := readStateLocked(directory, uid)
+	if err != nil {
+		return "", 0, false, err
+	}
+	if existing == nil {
+		return "", 0, false, fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, uid)
+	}
+	if !s.inScope(existing.Config.Identity) || !runtimecontract.SameRuntimeIdentity(existing.Config.Identity, identity) {
+		return "", 0, false, fmt.Errorf("%w: sandbox %s identity changed before snapshot capture", directvm.ErrIdentityMismatch, uid)
+	}
+	snapshotType, epoch, trackingEnabled, changed := applyDirtyEpochConsumption(existing, snapshotID, diffMemory)
+	if changed {
+		if err := writeSandboxState(directory, existing, false); err != nil {
+			return "", 0, false, fmt.Errorf("persist dirty-page tracking consumption: %w", err)
+		}
+	}
+	return snapshotType, epoch, trackingEnabled, nil
+}
+
+// AdvanceDirtyBaseline atomically binds a live sandbox's dirty-page baseline to
+// parent if and only if the sandbox still has the same runtime identity and
+// matches epoch. Returns advanced=false when the sandbox was deleted, replaced,
+// or already advanced to a newer snapshot epoch.
+func (s *FileInstanceStore) AdvanceDirtyBaseline(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	epoch uint64,
+	snapshotID string,
+	parent ocitemplate.SnapfilesParent,
+	localOnlyDigests []string,
+	remoteConfirmed bool,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if epoch == 0 {
+		return false, nil
+	}
+	if err := parent.Validate(); err != nil {
+		return false, err
+	}
+	uid := identity.SandboxUID
+	directory, err := sandboxDir(s.stateRoot, uid)
+	if err != nil {
+		return false, err
+	}
+	unlock, err := s.lockSandbox(ctx, uid)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
+	existing, err := readStateLocked(directory, uid)
+	if err != nil {
+		return false, err
+	}
+	if existing == nil || !s.inScope(existing.Config.Identity) || !runtimecontract.SameRuntimeIdentity(existing.Config.Identity, identity) {
+		return false, nil
+	}
+	if !applyDirtyBaselineAdvance(existing, epoch, snapshotID, parent, localOnlyDigests, remoteConfirmed) {
+		return false, nil
+	}
+	if err := writeSandboxState(directory, existing, false); err != nil {
+		return false, fmt.Errorf("persist dirty-page baseline advance: %w", err)
+	}
+	return true, nil
+}
+
+func applyDirtyEpochConsumption(state *SandboxState, snapshotID string, diffMemory bool) (snapshotType string, epoch uint64, trackingEnabled bool, changed bool) {
+	wasTracked := state.DirtyPagesTracked || (state.DirtyBaseline != nil && state.DirtyBaseline.TrackingEnabled)
+	if wasTracked {
+		var nextEpoch uint64 = 1
+		if state.DirtyBaseline != nil {
+			nextEpoch = state.DirtyBaseline.Epoch + 1
+		}
+		state.DirtyPagesTracked = false
+		if state.Direct != nil && state.Direct.Prepared != nil &&
+			state.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolTrue {
+			state.Direct.Prepared = clonePreparedWithDirtyTracking(state.Direct.Prepared, engineMetaBoolFalse)
+		}
+		state.DirtyBaseline = &DirtySnapshotBaseline{
+			TrackingEnabled: true,
+			Epoch:           nextEpoch,
+			Ready:           false,
+			SnapshotID:      snapshotID,
+		}
+		epoch = nextEpoch
+		trackingEnabled = true
+		changed = true
+	}
+	if diffMemory {
+		return "Diff", epoch, trackingEnabled, changed
+	}
+	return "Full", epoch, trackingEnabled, changed
+}
+
+func applyDirtyBaselineAdvance(state *SandboxState, epoch uint64, snapshotID string, parent ocitemplate.SnapfilesParent, localOnlyDigests []string, remoteConfirmed bool) bool {
+	if state == nil || state.DirtyBaseline == nil || !state.DirtyBaseline.TrackingEnabled || state.DirtyBaseline.Epoch != epoch {
+		return false
+	}
+	state.DirtyBaseline.Ready = true
+	state.DirtyBaseline.Parent = cloneSnapfilesParent(&parent)
+	if remoteConfirmed || state.DirtyBaseline.RemoteConfirmed {
+		state.DirtyBaseline.RemoteConfirmed = true
+		state.DirtyBaseline.LocalOnlyDigests = nil
+	} else {
+		state.DirtyBaseline.RemoteConfirmed = false
+		if len(localOnlyDigests) > 0 {
+			state.DirtyBaseline.LocalOnlyDigests = append([]string(nil), localOnlyDigests...)
+		} else {
+			state.DirtyBaseline.LocalOnlyDigests = nil
+		}
+	}
+	if snapshotID != "" {
+		state.DirtyBaseline.SnapshotID = snapshotID
+	}
+	state.DirtyPagesTracked = true
+	if state.Direct != nil && state.Direct.Prepared != nil &&
+		state.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] != engineMetaBoolTrue {
+		state.Direct.Prepared = clonePreparedWithDirtyTracking(state.Direct.Prepared, engineMetaBoolTrue)
+	}
+	return true
+}
+
 func (s *FileInstanceStore) inScope(identity fastletapi.SandboxIdentity) bool {
 	if s.podUID != "" && identity.FastletPodUID != "" && identity.FastletPodUID != s.podUID {
 		return false
@@ -885,13 +1032,28 @@ func mergePreservedLegacyFields(dst, existing *SandboxState) {
 	if dst.BootCompatibility == nil {
 		dst.BootCompatibility = existing.BootCompatibility
 	}
-	// DirtyPagesTracked is a one-shot latch cleared before KVM snapshot capture
-	// (consumeDirtyTrackingForSnapshot). An initial Preparing commit has
-	// Prepared == nil, so it has not initialized boot tracking yet; once boot
-	// metadata has been persisted (legacy record or Direct.Prepared != nil), a
-	// false top-level bit is latched and later commits must never re-enable it
-	// from unchanged boot-time EngineMetadata.
-	if dirtyTrackingInitialized(existing) {
+	if existing.DirtyBaseline != nil {
+		dst.DirtyBaseline = cloneDirtySnapshotBaseline(existing.DirtyBaseline)
+	}
+	// DirtyPagesTracked reflects whether the current dirty-page baseline is
+	// ready for a Diff capture. Once boot metadata has been persisted, a
+	// consumed (unready) state stays false across stale boot-time Commits, while
+	// an epoch-advanced ready baseline stays true across stale consumed Commits.
+	if existing.DirtyBaseline != nil {
+		if existing.DirtyBaseline.Ready {
+			dst.DirtyPagesTracked = true
+			if dst.Direct != nil && dst.Direct.Prepared != nil &&
+				dst.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] != engineMetaBoolTrue {
+				dst.Direct.Prepared = clonePreparedWithDirtyTracking(dst.Direct.Prepared, engineMetaBoolTrue)
+			}
+		} else {
+			dst.DirtyPagesTracked = false
+			if dst.Direct != nil && dst.Direct.Prepared != nil &&
+				dst.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked] == engineMetaBoolTrue {
+				dst.Direct.Prepared = clonePreparedWithDirtyTracking(dst.Direct.Prepared, engineMetaBoolFalse)
+			}
+		}
+	} else if dirtyTrackingInitialized(existing) {
 		if !existing.DirtyPagesTracked {
 			dst.DirtyPagesTracked = false
 			if dst.Direct != nil && dst.Direct.Prepared != nil &&

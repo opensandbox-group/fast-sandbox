@@ -957,6 +957,97 @@ func assembleProbeOutcomes(descriptors []publishBlobDescriptor, outcomes []blobP
 	return true, requiredLocalBlobs, liveConfirmed
 }
 
+// ProbeRemoteBlobsExist performs live HEAD (Exists) checks against repository
+// for each descriptor. It returns (true, nil) only when every descriptor exists
+// remotely; a confirmed missing blob evicts any stale positive entry from the
+// in-process confirmed-remote blob cache.
+func ProbeRemoteBlobsExist(
+	ctx context.Context,
+	repository string,
+	descriptors []oci.Descriptor,
+	credentials CredentialFunc,
+	options ...RepositoryOption,
+) (bool, error) {
+	if len(descriptors) == 0 {
+		return true, nil
+	}
+	repoRef := strings.TrimPrefix(strings.TrimSpace(repository), Prefix)
+	repo, ref, err := Repository(repoRef+":probe", credentials, options...)
+	if err != nil {
+		return false, err
+	}
+	credFP, hasCredFP := destinationCredFingerprint(ctx, ref, credentials)
+	probeOne := func(probeCtx context.Context, desc oci.Descriptor) (bool, error) {
+		exists, err := repo.Blobs().Exists(probeCtx, desc)
+		if err != nil {
+			return false, err
+		}
+		if hasCredFP {
+			key := makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFP, desc.Digest)
+			if exists {
+				defaultConfirmedRemoteBlobCache.Put(key)
+			} else {
+				defaultConfirmedRemoteBlobCache.Delete(key)
+			}
+		}
+		return exists, nil
+	}
+	ok, err := probeOne(ctx, descriptors[0])
+	if err != nil || !ok {
+		return ok, err
+	}
+	return probeRemainingRemoteBlobs(ctx, descriptors[1:], probeOne)
+}
+
+func probeRemainingRemoteBlobs(
+	ctx context.Context,
+	rest []oci.Descriptor,
+	probeOne func(context.Context, oci.Descriptor) (bool, error),
+) (bool, error) {
+	if len(rest) == 0 {
+		return true, nil
+	}
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := min(preparePublishProbeConcurrency, len(rest))
+	var (
+		next     atomic.Int64
+		missing  atomic.Bool
+		firstErr error
+		errOnce  sync.Once
+		wg       sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for !missing.Load() && probeCtx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(rest) {
+					return
+				}
+				exists, probeErr := probeOne(probeCtx, rest[idx])
+				if probeErr != nil {
+					errOnce.Do(func() { firstErr = probeErr })
+					missing.Store(true)
+					cancel()
+					return
+				}
+				if !exists {
+					missing.Store(true)
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return false, firstErr
+	}
+	return !missing.Load(), nil
+}
+
 // ensureInheritedBlobLocallyConsumable verifies whether an inherited blob is
 // reachable in the destination repository (via Exists or same-registry
 // metadata-only Mount) or present in localBlobCacheDir. It never assumes a

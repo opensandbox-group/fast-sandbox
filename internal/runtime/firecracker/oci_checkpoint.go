@@ -40,22 +40,24 @@ type retainedPublishingPin struct {
 }
 
 type persistedPublishTask struct {
-	Version           int                               `json:"version"`
-	Identity          fastletapi.SnapshotIdentity       `json:"identity"`
-	SnapshotID        string                            `json:"snapshotId"`
-	Kind              fastletapi.SnapshotKind           `json:"kind"`
-	Mode              fastletapi.SnapshotMode           `json:"mode"`
-	TemplateName      string                            `json:"templateName,omitempty"`
-	ProducerPodUID    string                            `json:"producerPodUid,omitempty"`
-	Destination       string                            `json:"destination"`
-	Source            string                            `json:"source,omitempty"`
-	PlainHTTP         bool                              `json:"plainHttp,omitempty"`
-	SizeBytes         int64                             `json:"sizeBytes"`
-	PinBytes          int64                             `json:"pinBytes"`
-	ArtifactDigest    string                            `json:"artifactDigest"`
-	ResourceLimits    *fastletapi.SandboxResourceVector `json:"resourceLimits,omitempty"`
-	Published         *ocitemplate.PublishedCheckpoint  `json:"published"`
-	PublishedRemotely bool                              `json:"publishedRemotely,omitempty"`
+	Version                   int                               `json:"version"`
+	Identity                  fastletapi.SnapshotIdentity       `json:"identity"`
+	SnapshotID                string                            `json:"snapshotId"`
+	Kind                      fastletapi.SnapshotKind           `json:"kind"`
+	Mode                      fastletapi.SnapshotMode           `json:"mode"`
+	TemplateName              string                            `json:"templateName,omitempty"`
+	ProducerPodUID            string                            `json:"producerPodUid,omitempty"`
+	Destination               string                            `json:"destination"`
+	Source                    string                            `json:"source,omitempty"`
+	PlainHTTP                 bool                              `json:"plainHttp,omitempty"`
+	SizeBytes                 int64                             `json:"sizeBytes"`
+	PinBytes                  int64                             `json:"pinBytes"`
+	ArtifactDigest            string                            `json:"artifactDigest"`
+	ResourceLimits            *fastletapi.SandboxResourceVector `json:"resourceLimits,omitempty"`
+	Published                 *ocitemplate.PublishedCheckpoint  `json:"published"`
+	PublishedRemotely         bool                              `json:"publishedRemotely,omitempty"`
+	DirtyCapture              *dirtyCaptureMeta                 `json:"dirtyCapture,omitempty"`
+	SnapfilesVirtualSizeBytes int64                             `json:"snapfilesVsizeBytes,omitempty"`
 }
 
 type recoveredOCIPublish struct {

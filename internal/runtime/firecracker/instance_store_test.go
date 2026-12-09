@@ -1197,9 +1197,9 @@ func TestFileInstanceStoreDirtyPagesTrackingLatch(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, onDisk.DirtyPagesTracked)
 
-	// Simulate consumeDirtyTrackingForSnapshot clearing top-level DirtyPagesTracked
+	// Simulate consumeDirtyTrackingForSnapshotWithEpoch clearing top-level DirtyPagesTracked
 	// before invoking Firecracker CreateSnapshot.
-	_, err = consumeDirtyTrackingForSnapshot(dir, onDisk, true)
+	_, _, _, err = consumeDirtyTrackingForSnapshotWithEpoch(dir, onDisk, "snap-1", true)
 	require.NoError(t, err)
 	onDisk, err = loadState(dir)
 	require.NoError(t, err)
@@ -1260,7 +1260,7 @@ func TestFileInstanceStoreDirtyPagesTrackingLatch(t *testing.T) {
 	require.Equal(t, engineMetaBoolTrue, onDisk.Direct.Prepared.Boot.EngineMetadata[engineMetaDirtyPagesTracked])
 
 	// Once consumed after Starting/Running, a subsequent Commit stays false.
-	_, err = consumeDirtyTrackingForSnapshot(freshDir, onDisk, true)
+	_, _, _, err = consumeDirtyTrackingForSnapshotWithEpoch(freshDir, onDisk, "snap-fresh", true)
 	require.NoError(t, err)
 	fresh.Phase = directvm.InstancePhaseRunning
 	fresh.PID = 7071

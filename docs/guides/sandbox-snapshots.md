@@ -199,24 +199,7 @@ credentials) see the sections below.
   directly; the controller converges (trigger/observe to terminal), pins
   observations to the trigger-time placement, and enforces terminal-phase
   monotonicity plus deadlines (10 min unadmitted, 45 min unobservable).
-- **Pause window & incremental OCI memory**: pause → rootfs reflink / upper
-  freeze → vmstate/memory dump → resume. OCI non-`RootfsOnly` restores enable
-  Firecracker dirty-page tracking (`track_dirty_pages: true`) by default so the
-  first Full-mode snapshot on a restored VM dumps a `Diff` `memory.snap` and
-  stacks an incremental `_snapfiles` OverlayBD layer over the parent chain
-  (`io.fast-sandbox.snapfiles.base-layers` protects Golden Template base layers
-  across tail squashes; unreferenced private checkpoint `.snapfiles` devices
-  are evicted immediately). Because Firecracker resets KVM's dirty bitmap on
-  every snapshot, `dirtyPagesTracked` is consumed atomically before dumping:
-  any second snapshot on the same un-restarted VMM (or on a staging/spill/jail
-  filesystem without 4 KiB `SEEK_HOLE` support) automatically falls back to a
-  sparse zero-skipping `Full` dump. Set
-  `FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT=true` (`1`/`yes`/`on`) on Fastlet
-  to force `Full` memory snapshots. With `FAST_SANDBOX_SNAPSHOT_SPILL_DIR`
-  pointing at a tmpfs/emptyDir (Memory)/local NVMe, the dump lands there and
-  moves to staging after the resume — measured 7.2 s → 258 ms for a 512 Mi
-  Sandbox on a network-backed StateRoot. Jailed VMs get the spill bind-mounted
-  into the jail root at instance creation.
+- **Pause window & incremental OCI memory**: pause → rootfs reflink / upper freeze → vmstate/memory dump → resume. OCI non-`RootfsOnly` restores enable Firecracker dirty-page tracking (`track_dirty_pages: true`) by default so Full-mode snapshots dump a `Diff` `memory.snap` and stack an incremental `_snapfiles` OverlayBD layer over the current parent chain (`io.fast-sandbox.snapfiles.base-layers` protects Golden Template base layers across tail squashes; unreferenced private checkpoint `.snapfiles` devices are evicted immediately). Because Firecracker resets KVM's dirty bitmap on every `CreateSnapshot` call while keeping dirty-page tracking active, the driver persists a monotonic dirty epoch and invalidates the active baseline before dumping: any failure before packing/pinning fails closed to a sparse zero-skipping `Full` dump on the next attempt, while a successful `Diff` or `Full` snapshot advances the live VM's `snapfiles` parent baseline (using epoch CAS) so subsequent snapshots stay on `Diff` (and automatically self-heal back to `Diff` after a `Full` fallback or layer-cap rebase). Before pausing, locally cached parent layers are pinned for the staging window (zero network cost) and any evicted non-base remote-confirmed layers are verified with a live `HEAD` probe, falling back to `Full` if unreachable or if the filesystem lacks 4 KiB `SEEK_HOLE` support. Set `FAST_SANDBOX_DISABLE_DIFF_MEMORY_SNAPSHOT=true` (`1`/`yes`/`on`) on Fastlet to force `Full` memory snapshots. With `FAST_SANDBOX_SNAPSHOT_SPILL_DIR` pointing at a tmpfs/emptyDir (Memory)/local NVMe, the dump lands there and moves to staging after the resume — measured 7.2 s → 258 ms for a 512 Mi Sandbox on a network-backed StateRoot. Jailed VMs get the spill bind-mounted into the jail root at instance creation.
 - **Artifacts**: native S3 sets remain byte-identical to SandboxTemplate builds
   (`<store>/<sha256(manifest)[:16]>/{rootfs.ext4,vmstate.snap,memory.snap,
   SHA256SUMS,manifest.json}` + `index/<sha256(templateName)>.json` written

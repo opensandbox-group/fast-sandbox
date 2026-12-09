@@ -462,10 +462,11 @@ type layoutIndexEntry struct {
 // layoutIndex is manifest/index.json: the contract consumed by the future
 // ORAS push step to locate manifests and their blobs.
 type layoutIndex struct {
-	SchemaVersion  int                `json:"schema_version"`
-	SourceRef      string             `json:"source_ref"`
-	SourceManifest layoutIndexEntry   `json:"source_manifest"`
-	Images         []layoutIndexEntry `json:"images"`
+	SchemaVersion             int                `json:"schema_version"`
+	SourceRef                 string             `json:"source_ref"`
+	SourceManifest            layoutIndexEntry   `json:"source_manifest"`
+	Images                    []layoutIndexEntry `json:"images"`
+	SnapfilesVirtualSizeBytes int64              `json:"snapfiles_vsize_bytes,omitempty"`
 }
 
 const layoutIndexSchemaVersion = 1

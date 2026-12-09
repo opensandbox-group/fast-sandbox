@@ -183,6 +183,7 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 		rootErr        error
 		snapLayers     []ocispec.Descriptor
 		snapBaseLayers int
+		snapVsizeBytes int64
 		snapErr        error
 		firstErr       error
 		firstErrOnce   sync.Once
@@ -204,7 +205,7 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 			recordFailure(rootErr)
 		}
 	}()
-	snapLayers, snapBaseLayers, snapErr = captureAndSealSnapfiles(packCtx, work, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, undo, &timing)
+	snapLayers, snapBaseLayers, snapVsizeBytes, snapErr = captureAndSealSnapfiles(packCtx, work, layout, metadata, extras, snapParent, vmstatePath, memfilePath, activeMarker, undo, &timing)
 	if snapErr != nil {
 		recordFailure(snapErr)
 	}
@@ -230,7 +231,7 @@ func packFullBundle(ctx context.Context, bundle, work string, layout, final arti
 	if upper != nil {
 		baseLayers = upper.BaseLayers
 	}
-	if _, err = writeTemplatePairLayers(layout, output, rootLayers, snapLayers, "checkpoint", nil, baseLayers, snapBaseLayers); err != nil {
+	if _, err = writeTemplatePairLayers(layout, output, rootLayers, snapLayers, "checkpoint", nil, baseLayers, snapBaseLayers, snapVsizeBytes); err != nil {
 		return err
 	}
 	if err = publishArtifactLayout(layout, final); err != nil {
@@ -268,25 +269,29 @@ func resolvePackSnapshotPaths(bundle string, inputs packInputOverrides) (vmstate
 	return vmstatePath, memfilePath
 }
 
-func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, error) {
+func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLayout, metadata []byte, extras map[string]string, snapParent *ocitemplate.SnapfilesParent, vmstatePath, memfilePath, activeMarker string, undo *rollback, timing *packTiming) ([]ocispec.Descriptor, int, int64, error) {
 	ublkd := newUblkdClient(global.ublkdSocket)
 	options := &buildOptions{snapshotManifest: metadata, snapshotExtras: extras, snapfilesProgress: func(phase string) error { return writePackResources(activeMarker, work, phase) }}
 	// Preserve backing files if this process is killed or resource rollback fails.
 	if err := writePackResources(activeMarker, work, packPhasePrepared); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	captureStarted := time.Now()
-	var err error
+	var (
+		snapVsizeBytes int64
+		err            error
+	)
 	if snapParent != nil {
+		snapVsizeBytes = snapParent.VirtualSizeBytes
 		err = captureIncrementalSnapfiles(ctx, ublkd, options, work, snapParent, vmstatePath, memfilePath, undo)
 	} else {
-		err = captureSnapfiles(ctx, ublkd, options, work, vmstatePath, memfilePath, undo)
+		snapVsizeBytes, err = captureSnapfiles(ctx, ublkd, options, work, vmstatePath, memfilePath, undo)
 	}
 	if timing != nil {
 		timing.snapCaptureMs = time.Since(captureStarted).Milliseconds()
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	sealStarted := time.Now()
 	snap, err := sealUpper(ctx, layout, work, "snapfiles", true)
@@ -294,13 +299,13 @@ func captureAndSealSnapfiles(ctx context.Context, work string, layout artifactLa
 		timing.snapSealMs = time.Since(sealStarted).Milliseconds()
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if snapParent == nil {
-		return []ocispec.Descriptor{snap}, 0, nil
+		return []ocispec.Descriptor{snap}, 0, snapVsizeBytes, nil
 	}
 	snapLayers := append(append([]ocispec.Descriptor{}, snapParent.Lowers...), snap)
-	return snapLayers, snapParent.BaseLayers, nil
+	return snapLayers, snapParent.BaseLayers, snapVsizeBytes, nil
 }
 
 func writeRootfsMetadataImage(layout artifactLayout, output outputNames, layers []ocispec.Descriptor, config []byte, baseLayers int) error {
@@ -865,6 +870,11 @@ func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository stri
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	if reused, err := tryReuseCachedSquashBlob(ctx, layout, desc, path); err != nil {
+		return err
+	} else if reused {
+		return nil
+	}
 	credentials, err := resolveCredentials()
 	if err != nil {
 		return err
@@ -904,6 +914,50 @@ func ensureLocalBlob(ctx context.Context, layout artifactLayout, repository stri
 		return fmt.Errorf("blob %s: digest or size mismatch", desc.Digest)
 	}
 	return os.Rename(tempName, path)
+}
+
+// tryReuseCachedSquashBlob hardlinks a verified local blob cache entry into
+// layout so squashing inherited layers from a recent or still-Publishing
+// snapshot does not require a registry download.
+func tryReuseCachedSquashBlob(ctx context.Context, layout artifactLayout, desc ocispec.Descriptor, target string) (bool, error) {
+	if global.blobCacheMaxBytes <= 0 || desc.Digest.Validate() != nil || desc.Digest.Algorithm() != digest.SHA256 || desc.Size <= 0 {
+		return false, nil
+	}
+	unlock, err := lockShared(ctx, blobCacheRoot(), "cache")
+	if err != nil {
+		return false, nil
+	}
+	defer unlock()
+
+	cached := blobCachePath(desc.Digest)
+	linfo, err := os.Lstat(cached)
+	if err != nil || !linfo.Mode().IsRegular() || linfo.Size() != desc.Size {
+		return false, nil
+	}
+	file, err := os.Open(cached)
+	if err != nil {
+		return false, nil
+	}
+	info, statErr := file.Stat()
+	if statErr != nil || !os.SameFile(linfo, info) {
+		_ = file.Close()
+		return false, nil
+	}
+	verifier := desc.Digest.Verifier()
+	n, copyErr := io.Copy(verifier, io.LimitReader(file, desc.Size+1))
+	_ = file.Close()
+	if copyErr != nil || n != desc.Size || !verifier.Verified() {
+		return false, nil
+	}
+	if err := os.MkdirAll(layout.blobDir(), 0o750); err != nil {
+		return false, err
+	}
+	if err := os.Link(cached, target); err != nil {
+		return false, nil
+	}
+	now := time.Now()
+	_ = os.Chtimes(cached, now, now)
+	return true, nil
 }
 
 // packCredentials resolves pull credentials from the node's overlaybd

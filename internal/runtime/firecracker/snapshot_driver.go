@@ -19,16 +19,19 @@ import (
 	"syscall"
 	"time"
 
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
+	"oras.land/oras-go/v2/registry/remote/auth"
 
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
@@ -435,25 +438,26 @@ func ensureStagingSpaceWith(
 	}
 }
 
-func dumpFootprintForCapture(
+func dumpFootprintForCaptureWithDiff(
 	stateRoot, ociRoot string,
 	plan dumpPlan,
 	statFn func(string) (os.FileInfo, error),
 	spillFreeFn func(string) int64,
-) (need int64, assumedSpillDirect bool, memBytes int64, err error) {
+	diffEligible *bool,
+) (need int64, assumedSpillDirect, assumedDiff bool, memBytes int64, err error) {
 	if statFn == nil {
 		statFn = os.Stat
 	}
 	state, err := loadState(plan.sandboxDir)
 	if err != nil {
-		return 0, false, 0, err
+		return 0, false, false, 0, err
 	}
 	if state.Config.Limits.Memory == "" {
-		return 0, false, 0, fmt.Errorf("sandbox spec carries no memory size")
+		return 0, false, false, 0, fmt.Errorf("sandbox spec carries no memory size")
 	}
 	mib, err := parseMemMiB(state.Config.Limits.Memory)
 	if err != nil {
-		return 0, false, 0, err
+		return 0, false, false, 0, err
 	}
 	rootfs := filepath.Join(plan.sandboxDir, instanceRootfsName)
 	if plan.jailed {
@@ -464,7 +468,7 @@ func dumpFootprintForCapture(
 	}
 	info, err := statFn(rootfs)
 	if err != nil {
-		return 0, false, 0, err
+		return 0, false, false, 0, err
 	}
 	rootBytes := info.Size()
 	memBytes = int64(mib) << 20
@@ -474,20 +478,26 @@ func dumpFootprintForCapture(
 		home := filepath.Join(ociRoot, "sandboxes", plan.sandboxID, "upper")
 		upperBytes, err := allocatedUpperBytes(home)
 		if err != nil {
-			return 0, false, 0, err
+			return 0, false, false, 0, err
 		}
-		if canUseDiffMemoryForFootprintWith(ociRoot, plan, state) {
-			return 3*upperBytes + memBytes + (512 << 20), false, memBytes, nil
+		useDiff := false
+		if diffEligible != nil {
+			useDiff = *diffEligible && canUseDiffMemoryForFootprintWith(ociRoot, plan, state)
+		} else {
+			useDiff = canUseDiffMemoryForFootprintWith(ociRoot, plan, state)
+		}
+		if useDiff {
+			return 3*upperBytes + memBytes + (512 << 20), false, true, memBytes, nil
 		}
 		memFactor := int64(3)
 		if canSpillDirectForFootprintWith(plan, stateRoot, memBytes, spillFreeFn) {
 			memFactor = 2
 			assumedSpillDirect = true
 		}
-		return 3*upperBytes + memFactor*memBytes + (512 << 20), assumedSpillDirect, memBytes, nil
+		return 3*upperBytes + memFactor*memBytes + (512 << 20), assumedSpillDirect, false, memBytes, nil
 	}
 	// vmstate is small; the margin covers filesystem overhead.
-	return rootBytes + memBytes + (64 << 20) + memBytes/8, false, memBytes, nil
+	return rootBytes + memBytes + (64 << 20) + memBytes/8, false, false, memBytes, nil
 }
 
 // stagingFree reports the free bytes of the filesystem holding the
@@ -520,6 +530,7 @@ type dumpPlan struct {
 	ociSnapshot          bool
 	spilled              bool
 	diffMemory           bool
+	diffFallbackReason   string
 	memoryLogicalBytes   int64
 	memoryAllocatedBytes int64
 	pauseWindow          time.Duration
@@ -1044,26 +1055,137 @@ func unlinkStaleDumpTargets(plan *dumpPlan, vmstateTarget, memoryTarget, spillDi
 	return nil
 }
 
-func diffSnapshotParentFor(ociRoot, sandboxID string, dirtyPagesTracked, logFallback bool, probeFn func(string) bool, dirs ...string) (ocitemplate.SnapfilesParent, bool) {
-	if !dirtyPagesTracked || !diffMemorySnapshotEnabled() {
-		return ocitemplate.SnapfilesParent{}, false
+const (
+	// defaultMaxLiveSnapfilesLayers caps repeated live-VM Diff snapfiles chains
+	// when optional squash cannot compact them (matching fsb-vm's
+	// defaultMaxRootfsLayers). Exceeding this cap triggers one Full rebase back
+	// to a single layer, after which subsequent snapshots resume Diff.
+	defaultMaxLiveSnapfilesLayers = 24
+	dirtyCaptureMetaFileName      = ".dirty-capture.json"
+	parentBlobPinsDirName         = ".parent-blob-pins"
+	remoteParentProbeTimeout      = 10 * time.Second
+	diffFallbackDisabled          = "disabled"
+	diffFallbackNoSnapfilesParent = "no_snapfiles_parent"
+)
+
+// maxLiveSnapfilesLayers is a package var so unit tests can exercise the
+// layer-cap Full rebase path without constructing 24 layers.
+var maxLiveSnapfilesLayers = defaultMaxLiveSnapfilesLayers
+
+type dirtyCaptureMeta struct {
+	Identity fastletapi.SandboxIdentity `json:"identity"`
+	Epoch    uint64                     `json:"epoch"`
+}
+
+func writeDirtyCaptureMeta(staging string, identity fastletapi.SandboxIdentity, epoch uint64) error {
+	if staging == "" || epoch == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(dirtyCaptureMeta{
+		Identity: identity,
+		Epoch:    epoch,
+	})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicInDir(staging, dirtyCaptureMetaFileName, raw, 0o600)
+}
+
+func readDirtyCaptureMeta(staging string) (dirtyCaptureMeta, bool, error) {
+	if staging == "" {
+		return dirtyCaptureMeta{}, false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(staging, dirtyCaptureMetaFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return dirtyCaptureMeta{}, false, nil
+	}
+	if err != nil {
+		return dirtyCaptureMeta{}, false, err
+	}
+	var meta dirtyCaptureMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return dirtyCaptureMeta{}, false, err
+	}
+	if meta.Epoch == 0 || meta.Identity.SandboxUID == "" {
+		return dirtyCaptureMeta{}, false, nil
+	}
+	return meta, true, nil
+}
+
+type resolvedDiffCandidate struct {
+	parent           ocitemplate.SnapfilesParent
+	fromBaseline     bool
+	sameRepoAsBoot   bool
+	remoteConfirmed  bool
+	localOnlyDigests map[string]struct{}
+	fallbackReason   string
+}
+
+func selectDiffCandidateFromState(ociRoot, sandboxID string, state *SandboxState) (resolvedDiffCandidate, bool) {
+	if state == nil || !diffMemorySnapshotEnabled() {
+		return resolvedDiffCandidate{fallbackReason: diffFallbackDisabled}, false
+	}
+	if state.DirtyBaseline != nil {
+		b := state.DirtyBaseline
+		if !b.TrackingEnabled {
+			return resolvedDiffCandidate{fallbackReason: "dirty_tracking_disabled"}, false
+		}
+		if !b.Ready || b.Parent == nil {
+			return resolvedDiffCandidate{fallbackReason: "baseline_unready"}, false
+		}
+		if err := b.Parent.Validate(); err != nil {
+			return resolvedDiffCandidate{fallbackReason: "invalid_baseline_parent"}, false
+		}
+		if maxLiveSnapfilesLayers > 0 && len(b.Parent.Lowers) >= maxLiveSnapfilesLayers {
+			return resolvedDiffCandidate{fallbackReason: "layer_cap_rebase"}, false
+		}
+		localOnly := make(map[string]struct{}, len(b.LocalOnlyDigests))
+		for _, d := range b.LocalOnlyDigests {
+			localOnly[d] = struct{}{}
+		}
+		bootParent, hasBoot, _ := readOCISnapfilesParent(ociRoot, sandboxID)
+		return resolvedDiffCandidate{
+			parent:           *cloneSnapfilesParent(b.Parent),
+			fromBaseline:     true,
+			sameRepoAsBoot:   hasBoot && bootParent.Repository == b.Parent.Repository,
+			remoteConfirmed:  b.RemoteConfirmed,
+			localOnlyDigests: localOnly,
+		}, true
+	}
+	if !state.DirtyPagesTracked {
+		return resolvedDiffCandidate{fallbackReason: "dirty_tracking_disabled"}, false
 	}
 	candidate, ok, err := readOCISnapfilesParent(ociRoot, sandboxID)
 	if err != nil {
-		if logFallback {
-			klog.V(2).InfoS("falling back to full memory snapshot; parent snapfiles unavailable", "sandboxID", sandboxID, "err", err)
-		}
-		return ocitemplate.SnapfilesParent{}, false
+		return resolvedDiffCandidate{fallbackReason: "parent_unavailable"}, false
 	}
 	if !ok {
-		return ocitemplate.SnapfilesParent{}, false
+		return resolvedDiffCandidate{fallbackReason: diffFallbackNoSnapfilesParent}, false
+	}
+	if maxLiveSnapfilesLayers > 0 && len(candidate.Lowers) >= maxLiveSnapfilesLayers {
+		return resolvedDiffCandidate{fallbackReason: "layer_cap_rebase"}, false
+	}
+	return resolvedDiffCandidate{
+		parent:          candidate,
+		fromBaseline:    false,
+		remoteConfirmed: true,
+	}, true
+}
+
+func diffSnapshotParentFor(ociRoot, sandboxID string, state *SandboxState, logFallback bool, probeFn func(string) bool, dirs ...string) (resolvedDiffCandidate, bool) {
+	candidate, ok := selectDiffCandidateFromState(ociRoot, sandboxID, state)
+	if !ok {
+		if logFallback && candidate.fallbackReason != "" && candidate.fallbackReason != diffFallbackDisabled && candidate.fallbackReason != diffFallbackNoSnapfilesParent {
+			klog.V(2).InfoS("falling back to full memory snapshot", "sandboxID", sandboxID, "reason", candidate.fallbackReason)
+		}
+		return candidate, false
 	}
 	for _, dir := range dirs {
 		if dir != "" && !probeFn(dir) {
 			if logFallback {
 				klog.V(2).InfoS("falling back to full memory snapshot; filesystem lacks 4KiB SEEK_HOLE support", "sandboxID", sandboxID)
 			}
-			return ocitemplate.SnapfilesParent{}, false
+			return resolvedDiffCandidate{fallbackReason: "no_seek_hole"}, false
 		}
 	}
 	return candidate, true
@@ -1078,12 +1200,245 @@ func canUseDiffMemoryForFootprintWith(ociRoot string, plan dumpPlan, state *Sand
 	if plan.jailed && plan.spillRoot == "" {
 		jailCheck = plan.jailRoot()
 	}
-	_, ok := diffSnapshotParentFor(ociRoot, plan.sandboxID, state.DirtyPagesTracked, false, probeExistingOrAncestorSparseDir, stagingCheck, plan.spillRoot, jailCheck)
-	return ok
+	candidate, ok := diffSnapshotParentFor(ociRoot, plan.sandboxID, state, false, probeExistingOrAncestorSparseDir, stagingCheck, plan.spillRoot, jailCheck)
+	if !ok {
+		return false
+	}
+	if candidate.fromBaseline && len(candidate.localOnlyDigests) > 0 && plan.stateRoot != "" {
+		blobCacheDir := filepath.Join(plan.stateRoot, "oci/blobs/sha256")
+		for _, layer := range candidate.parent.Lowers {
+			if _, mustLocal := candidate.localOnlyDigests[layer.Digest.String()]; !mustLocal {
+				continue
+			}
+			info, err := os.Lstat(filepath.Join(blobCacheDir, layer.Digest.Encoded()))
+			if err != nil || !info.Mode().IsRegular() || info.Size() != layer.Size {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string) ocitemplate.SnapfilesParent {
+// pinAndVerifyDiffParent prepares a resolved live-VM Diff parent before pausing
+// the VM: locally cached layers are hardlink-pinned into staging/.parent-blob-pins
+// under the blob cache's shared flock (matching fsb-vm's cachedLowers/trimBlobCache
+// protocol) so concurrent LRU eviction cannot unlink the cache pathname before
+// fsb-vm pack runs; missing local-only layers fail closed to Full; unpinned
+// remote-confirmed layers (including base layers when the parent repository
+// moved away from the boot template repository) are verified with a live HEAD
+// probe after releasing the local cache lock.
+func pinAndVerifyDiffParent(
+	ctx context.Context,
+	stateRoot, staging string,
+	candidate resolvedDiffCandidate,
+	probeRemote func(context.Context, string, []oci.Descriptor) (bool, error),
+) (bool, string) {
+	if !candidate.fromBaseline {
+		return true, ""
+	}
+	blobCacheRoot := filepath.Join(stateRoot, "oci/blobs")
+	blobCacheDir := filepath.Join(blobCacheRoot, "sha256")
+	pinDir := filepath.Join(staging, parentBlobPinsDirName)
+	var missingRemoteCheck []oci.Descriptor
+	cleanupPins := func() {
+		_ = os.RemoveAll(pinDir)
+	}
+	var unlockCache func()
+	if stateRoot != "" {
+		if info, statErr := os.Stat(blobCacheRoot); statErr == nil && info.IsDir() {
+			var lockErr error
+			unlockCache, lockErr = lockBlobCacheShared(ctx, blobCacheRoot)
+			if lockErr != nil {
+				return false, "parent_pin_lock_failed"
+			}
+		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return false, "parent_pin_failed"
+		}
+	}
+	releaseCacheLock := func() {
+		if unlockCache != nil {
+			unlockCache()
+			unlockCache = nil
+		}
+	}
+	defer releaseCacheLock()
+
+	for i, layer := range candidate.parent.Lowers {
+		_, mustLocal := candidate.localOnlyDigests[layer.Digest.String()]
+		pinned, err := pinLocalParentBlob(blobCacheDir, pinDir, layer)
+		if err != nil {
+			cleanupPins()
+			return false, "parent_pin_failed"
+		}
+		if pinned {
+			continue
+		}
+		isProtectedBootBase := i < candidate.parent.BaseLayers && candidate.sameRepoAsBoot
+		if mustLocal || (!candidate.remoteConfirmed && len(candidate.localOnlyDigests) == 0 && !isProtectedBootBase) {
+			cleanupPins()
+			return false, "local_parent_blob_missing"
+		}
+		// Unpinned layers that live in a different repository from the boot
+		// template (or any non-base layer) must be verified live in
+		// candidate.parent.Repository before pausing.
+		if !isProtectedBootBase {
+			missingRemoteCheck = append(missingRemoteCheck, layer)
+		}
+	}
+	releaseCacheLock()
+
+	if len(missingRemoteCheck) == 0 {
+		return true, ""
+	}
+	if probeRemote == nil {
+		cleanupPins()
+		return false, "remote_parent_probe_unavailable"
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, remoteParentProbeTimeout)
+	defer cancel()
+	exists, err := probeRemote(probeCtx, candidate.parent.Repository, missingRemoteCheck)
+	if err != nil {
+		cleanupPins()
+		return false, "remote_parent_probe_failed"
+	}
+	if !exists {
+		cleanupPins()
+		return false, "remote_parent_blob_missing"
+	}
+	return true, ""
+}
+
+const (
+	blobCacheLocksDirName    = ".locks"
+	blobCacheLockName        = "cache"
+	blobCacheLockWaitTimeout = 30 * time.Second
+	blobCacheLockPollInitial = 5 * time.Millisecond
+	blobCacheLockPollMax     = 50 * time.Millisecond
+)
+
+// lockBlobCacheShared acquires the same shared flock on
+// <blobCacheRoot>/.locks/cache.lock used by fsb-vm's cachedLowers/trimBlobCache
+// so parent blob pins cannot race with concurrent LRU eviction.
+func lockBlobCacheShared(ctx context.Context, blobCacheRoot string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lockDir := filepath.Join(blobCacheRoot, blobCacheLocksDirName)
+	if err := os.MkdirAll(lockDir, 0o750); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(lockDir, blobCacheLockName+".lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		waitCtx, cancel = context.WithTimeout(ctx, blobCacheLockWaitTimeout)
+		defer cancel()
+	}
+	delay := blobCacheLockPollInitial
+	for {
+		err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+				_ = lockFile.Close()
+			}, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = lockFile.Close()
+			return nil, err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			_ = lockFile.Close()
+			return nil, waitCtx.Err()
+		case <-timer.C:
+		}
+		if delay < blobCacheLockPollMax {
+			delay = min(delay*2, blobCacheLockPollMax)
+		}
+	}
+}
+
+func pinLocalParentBlob(blobCacheDir, pinDir string, layer oci.Descriptor) (bool, error) {
+	if blobCacheDir == "" || layer.Size <= 0 {
+		return false, nil
+	}
+	if err := layer.Digest.Validate(); err != nil {
+		return false, err
+	}
+	src := filepath.Join(blobCacheDir, layer.Digest.Encoded())
+	info, err := os.Lstat(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != layer.Size {
+		return false, nil
+	}
+	if err := os.MkdirAll(pinDir, 0o700); err != nil {
+		return false, err
+	}
+	dst := filepath.Join(pinDir, layer.Digest.Encoded())
+	if err := os.Link(src, dst); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if existing, statErr := os.Lstat(dst); statErr == nil && os.SameFile(info, existing) {
+				return true, nil
+			}
+			_ = os.Remove(dst)
+			if err = os.Link(src, dst); err == nil {
+				return true, nil
+			}
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func probeRemoteSnapfilesBlobs(ctx context.Context, repository string, blobs []oci.Descriptor, provider registryconfig.Provider) (bool, error) {
+	if len(blobs) == 0 {
+		return true, nil
+	}
+	if provider == nil {
+		provider = defaultRegistryProvider()
+	}
+	probeRef := strings.TrimPrefix(strings.TrimSpace(repository), ocitemplate.Prefix) + ":probe"
+	plainHTTP, err := ociPlainHTTPForReferenceWithProvider(probeRef, provider)
+	if err != nil {
+		return false, err
+	}
+	credFn := func(_ context.Context, reference string) (auth.Credential, error) {
+		value, _, credErr := provider.Credentials(reference)
+		if credErr != nil {
+			return auth.EmptyCredential, credErr
+		}
+		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
+	}
+	var opts []ocitemplate.RepositoryOption
+	if plainHTTP {
+		opts = append(opts, ocitemplate.WithPlainHTTP(true))
+	}
+	return ocitemplate.ProbeRemoteBlobsExist(ctx, repository, blobs, credFn, opts...)
+}
+
+func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string, prevalidated *resolvedDiffCandidate) ocitemplate.SnapfilesParent {
 	if !ociRoot {
+		return ocitemplate.SnapfilesParent{}
+	}
+	if prevalidated == nil {
 		return ocitemplate.SnapfilesParent{}
 	}
 	spillCheck, jailCheck := "", ""
@@ -1092,26 +1447,28 @@ func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *San
 	} else if plan.jailed {
 		jailCheck = jailDumpDir
 	}
-	candidate, ok := diffSnapshotParentFor(ociRootPath, plan.sandboxID, state.DirtyPagesTracked, true, probeSparseHoleDir, plan.staging, spillCheck, jailCheck)
-	if ok {
-		plan.diffMemory = true
+	for _, dir := range []string{plan.staging, spillCheck, jailCheck} {
+		if dir != "" && !probeSparseHoleDir(dir) {
+			plan.diffFallbackReason = "no_seek_hole"
+			_ = os.RemoveAll(filepath.Join(plan.staging, parentBlobPinsDirName))
+			klog.V(2).InfoS("falling back to full memory snapshot; filesystem lacks 4KiB SEEK_HOLE support", "sandboxID", plan.sandboxID)
+			return ocitemplate.SnapfilesParent{}
+		}
 	}
-	return candidate
+	plan.diffMemory = true
+	return prevalidated.parent
 }
 
 // Both Diff and Full CreateSnapshot reset KVM's dirty bitmap; persist
-// consumption before invoking Firecracker.
-func consumeDirtyTrackingForSnapshot(sandboxDir string, state *SandboxState, diffMemory bool) (string, error) {
-	if state.DirtyPagesTracked {
-		state.DirtyPagesTracked = false
+// consumption and advance the dirty epoch before invoking Firecracker.
+func consumeDirtyTrackingForSnapshotWithEpoch(sandboxDir string, state *SandboxState, snapshotID string, diffMemory bool) (string, uint64, bool, error) {
+	snapshotType, epoch, trackingEnabled, changed := applyDirtyEpochConsumption(state, snapshotID, diffMemory)
+	if changed {
 		if err := saveStateAtomic(sandboxDir, state); err != nil {
-			return "", fmt.Errorf("persist dirty-page tracking consumption: %w", err)
+			return "", 0, false, fmt.Errorf("persist dirty-page tracking consumption: %w", err)
 		}
 	}
-	if diffMemory {
-		return "Diff", nil
-	}
-	return "Full", nil
+	return snapshotType, epoch, trackingEnabled, nil
 }
 
 func readSourceManifest(stateRoot, ociRoot, image, sandboxID string) ([]byte, error) {
