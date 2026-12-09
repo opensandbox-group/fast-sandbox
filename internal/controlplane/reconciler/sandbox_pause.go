@@ -349,14 +349,30 @@ func bumpPauseAttempt(status *apiv1alpha2.RuntimeStatus) {
 func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	switch sandbox.Status.Runtime.State {
 	case apiv1alpha2.RuntimePaused:
-		// Converged. Repair the release projection if a crash landed between
-		// the status write and the annotation removal.
-		if sandbox.Status.Placement.FastletName != "" {
+		placement := sandbox.Status.Placement
+		if placement.FastletName != "" {
 			if _, err := orchestrator.ClearAssignment(ctx, sandbox, false); err != nil {
 				return ctrl.Result{}, err
 			}
+			return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
 		}
-		return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+		checkpoint := sandbox.Status.Runtime.Checkpoint
+		_, hasAssignment := sandbox.Annotations[assignment.AnnotationAssignment]
+		_, hasAffinity := sandbox.Annotations[assignment.AnnotationPlacementAffinity]
+		if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused ||
+			checkpoint == nil || apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublished ||
+			placement.FastletPodUID != "" || placement.Recovery != nil || hasAssignment || hasAffinity {
+			return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+		}
+		if expiration := effectiveExpiration(sandbox); expiration != nil {
+			delay := expiration.Sub(r.now())
+			if delay <= 0 {
+				// The deadline may have passed since the expiry check at Reconcile entry.
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{RequeueAfter: delay}, nil
+		}
+		return ctrl.Result{}, nil
 	case apiv1alpha2.RuntimePublishing:
 		return r.reconcilePublishingPause(ctx, orchestrator, sandbox)
 	case apiv1alpha2.RuntimePausing:
@@ -470,7 +486,7 @@ func (r *SandboxReconciler) finalizePublishedPause(ctx context.Context, orchestr
 	cleanupCheckpointTaskBestEffort(ctx, orchestrator, sandbox, checkpoint.CheckpointID, "Checkpoint task cleanup deferred")
 	klog.FromContext(ctx).Info("publishing checkpoint upload succeeded; sandbox paused",
 		"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
-	return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+	return ctrl.Result{Requeue: true}, nil
 }
 
 func (r *SandboxReconciler) handlePublishingObserveError(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus, err error) (ctrl.Result, error) {
@@ -676,7 +692,7 @@ func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrat
 		return ctrl.Result{}, err
 	}
 	klog.FromContext(ctx).Info("sandbox paused; runtime released and assignment cleared", "sandbox", sandbox.Name, "checkpointID", checkpointID)
-	return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+	return ctrl.Result{Requeue: true}, nil
 }
 
 // retryPause abandons a transiently failed attempt and schedules a new one:
