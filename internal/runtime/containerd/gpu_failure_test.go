@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/fastlet/gpu"
+	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -354,4 +357,77 @@ func TestGPUReclaimsEarlierLocalLeaseOnlyAfterRuntimeIsAbsent(t *testing.T) {
 			require.False(t, driver.gpuManager.Available())
 		})
 	}
+}
+
+type failingDestroyNetDriver struct {
+	noopNetDriver
+	failDestroy atomic.Bool
+}
+
+func (d *failingDestroyNetDriver) Destroy(ctx context.Context, slot *fastletnetwork.Slot) error {
+	if d.failDestroy.Load() {
+		return errors.New("transient netns teardown error")
+	}
+	return d.noopNetDriver.Destroy(ctx, slot)
+}
+
+func TestGPUTerminalCleanupRetriesDestroyingNetworkSlot(t *testing.T) {
+	driver, store, identity, _ := newGPUFailureFixture(t)
+	ctx := t.Context()
+
+	netDriver := &failingDestroyNetDriver{}
+	netDriver.failDestroy.Store(true)
+	cfg := fastletnetwork.DefaultConfig(1, "pod-a")
+	cfg.PrivateCIDR = "172.30.2.0/24"
+	cfg.StateRoot = t.TempDir()
+	cfg.NetNSRoot = filepath.Join(cfg.StateRoot, "netns")
+	cfg.HostNetNSRoot = filepath.Join(cfg.StateRoot, "host-netns")
+	netMgr, err := fastletnetwork.NewManager(cfg, netDriver, fastletnetwork.NewFileStateStore(cfg.StateRoot))
+	require.NoError(t, err)
+	require.NoError(t, netMgr.Initialize(ctx))
+	t.Cleanup(func() { require.NoError(t, netMgr.Stop(context.Background())) })
+	driver.networkManager = netMgr
+
+	slot, err := netMgr.Acquire(ctx, driver.ownerFromIdentity(identity))
+	require.NoError(t, err)
+	require.NoError(t, driver.anchorStore().save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: identity, Allocation: allocationFromSlot(slot),
+	}))
+
+	store.state = tasktypes.Status_STOPPED
+	require.NoError(t, driver.RecordTerminalFailure(ctx, identity, "exited"))
+
+	// First cleanup transitions the slot to Destroying and fails on Destroy.
+	require.ErrorContains(t, driver.CleanupTerminalFailure(ctx, identity), "transient netns teardown error")
+	destroying, exists := netMgr.LookupForCleanup(identity.SandboxUID)
+	require.True(t, exists)
+	require.Equal(t, fastletnetwork.SlotPhaseDestroying, destroying.Phase)
+	anchor, err := driver.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor, "anchor must remain while the Destroying slot is still unreleased")
+
+	// Retry while Destroy still fails must continue attempting release rather than skipping the Destroying slot.
+	require.ErrorContains(t, driver.CleanupTerminalFailure(ctx, identity), "transient netns teardown error")
+	anchor, err = driver.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor)
+
+	// Once Destroy recovers, retry destroys the slot, removes the anchor, and replenishes capacity.
+	netDriver.failDestroy.Store(false)
+	require.NoError(t, driver.CleanupTerminalFailure(ctx, identity))
+	_, exists = netMgr.LookupForCleanup(identity.SandboxUID)
+	require.False(t, exists)
+	anchor, err = driver.anchorStore().load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+
+	netMgr.Quiesce()
+	nextOwner := driver.ownerFromIdentity(fastletapi.SandboxIdentity{
+		SandboxUID: "next-sandbox", Name: "next", Namespace: "ns", FastletPodUID: "pod-a",
+		RuntimeInstanceID: "next-instance", InstanceGeneration: 1, AssignmentAttempt: 1, RouteGeneration: 1,
+	})
+	replenished, err := netMgr.Acquire(ctx, nextOwner)
+	require.NoError(t, err)
+	require.NotEqual(t, slot.ID, replenished.ID)
 }

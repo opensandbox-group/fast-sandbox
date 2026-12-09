@@ -125,11 +125,15 @@ func (r *BackendRuntime) CleanupTerminalFailure(ctx context.Context, identity fa
 		}
 	}
 	var networkErr error
-	if slot, hasSlot := r.lookupNetworkSlot(identity.SandboxUID); hasSlot {
-		if !r.slotOwnerMatchesIdentity(slot.Owner, identity) {
-			networkErr = fmt.Errorf("network slot %q is owned by another runtime instance", slot.ID)
-		} else if err := r.networkManager.Release(ctx, slot.Owner); err != nil {
-			networkErr = fmt.Errorf("release network slot: %w", err)
+	if r.networkManager != nil {
+		// Include Destroying slots so retries after a transient Destroy error
+		// finish releasing the slot before removing the owner anchor.
+		if slot, hasSlot := r.networkManager.LookupForCleanup(identity.SandboxUID); hasSlot {
+			if !r.slotOwnerMatchesIdentity(slot.Owner, identity) {
+				networkErr = fmt.Errorf("network slot %q is owned by another runtime instance", slot.ID)
+			} else if err := r.networkManager.Release(ctx, slot.Owner); err != nil {
+				networkErr = fmt.Errorf("release network slot: %w", err)
+			}
 		}
 	}
 	if err := errors.Join(infraErr, networkErr); err != nil {
