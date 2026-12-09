@@ -1062,3 +1062,108 @@ func TestProvisionalCheckpointPinExpiryAndHandleGCCleanProvisionalPacks(t *testi
 		return !hasHandle && !hasProv
 	}, 2*time.Second, 10*time.Millisecond, "gcRetainedHandle must clean provisionalPacks when reaping handle")
 }
+
+func TestProvisionalCheckpointFailurePreservesActivePackAndSpillOnHandleWriteError(t *testing.T) {
+	t.Run("cleanup-pack-failure-preserves-unpruned-staging-and-pack-owner", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-active-pack-keep", Namespace: "tenant-a"}
+		artifact, spillDir := seedProvisionalCheckpointStaging(t, h, "snap-active-pack-keep", owner, spillRoot, nil)
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.RunFSBVM = func(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
+				for _, arg := range args {
+					if arg == "pack" {
+						workDir := filepath.Join(artifact.StagingDir, "pack-work")
+						if err := os.MkdirAll(workDir, 0o700); err != nil {
+							return nil, err
+						}
+						if err := os.WriteFile(filepath.Join(workDir, "work.img"), []byte("active"), 0o600); err != nil {
+							return nil, err
+						}
+						if err := os.WriteFile(filepath.Join(artifact.StagingDir, ".pack-resources-active"), []byte(`{}`), 0o600); err != nil {
+							return nil, err
+						}
+						return []byte("pack failed mid-flight"), errors.New("pack failed mid-flight")
+					}
+					if arg == "cleanup-pack" {
+						return []byte("ublkd unavailable"), errors.New("ublkd unavailable")
+					}
+				}
+				return h.fsb.run(ctx, args, stdin)
+			}
+		})
+
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+
+		_, err = store.PublishCheckpoint(context.Background(), owner, recorded)
+		require.ErrorContains(t, err, "pack failed mid-flight")
+
+		// Failed handle was persisted, so spillDir can be freed, while pack-work,
+		// .pack-owner.json, and .pack-resources-active must stay intact because
+		// cleanup-pack failed.
+		assert.NoDirExists(t, spillDir)
+		assert.FileExists(t, filepath.Join(artifact.StagingDir, publishTaskFileName))
+		assert.FileExists(t, filepath.Join(artifact.StagingDir, ".pack-resources-active"))
+		assert.FileExists(t, filepath.Join(artifact.StagingDir, ".pack-owner.json"))
+		assert.FileExists(t, filepath.Join(artifact.StagingDir, "pack-work", "work.img"))
+	})
+
+	t.Run("failed-handle-write-error-preserves-provisional-spill-for-restart", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0o500 does not block root writes")
+		}
+		h := newArtifactStoreTestHarness(t)
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-handle-enospc", Namespace: "tenant-a"}
+		artifact, spillDir := seedProvisionalCheckpointStaging(t, h, "snap-handle-enospc", owner, spillRoot, nil)
+
+		t.Cleanup(func() {
+			_ = os.Chmod(artifact.StagingDir, 0o700)
+		})
+		h.fsb.onPack = func(bundleDir string, _ []string) error {
+			// Make staging unwritable so writePublishTaskAtomic fails in
+			// retainFailedCheckpointHandle (simulating ENOSPC).
+			if err := os.Chmod(bundleDir, 0o500); err != nil {
+				return err
+			}
+			return errors.New("no space left on device")
+		}
+
+		store := h.newStore()
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+
+		_, err = store.PublishCheckpoint(context.Background(), owner, recorded)
+		require.ErrorContains(t, err, "no space left on device")
+
+		// Restore permissions for inspection and restart recovery.
+		require.NoError(t, os.Chmod(artifact.StagingDir, 0o700))
+
+		// Both the existing provisional_staged record and its spill files must
+		// survive so same-Pod restart still sees a valid checkpoint handle and
+		// does not thaw the paused source VM.
+		assert.FileExists(t, filepath.Join(spillDir, vmstateSnapshotName))
+		assert.FileExists(t, filepath.Join(spillDir, memorySnapshotName))
+
+		rawTask, err := os.ReadFile(filepath.Join(artifact.StagingDir, publishTaskFileName))
+		require.NoError(t, err)
+		var persisted persistedPublishTask
+		require.NoError(t, json.Unmarshal(rawTask, &persisted))
+		assert.Equal(t, publishTaskStageProvisionalStaged, persisted.Stage)
+
+		restarted := h.newStore()
+		hasHandle, err := restarted.HasCheckpointRecoveryHandle(
+			context.Background(),
+			artifact.SnapshotIdentity.Sandbox,
+			artifact.SnapshotIdentity.SnapshotUID,
+		)
+		require.NoError(t, err)
+		assert.True(t, hasHandle, "preserved provisional_staged handle + spillDir must remain valid across restart")
+	})
+}

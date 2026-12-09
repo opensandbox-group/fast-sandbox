@@ -1177,8 +1177,12 @@ func (p *ociArtifactProvider) publishCheckpoint(
 	owner artifacts.CheckpointOwner,
 	artifact directvm.BootArtifact,
 ) (_ directvm.ArtifactRef, resultErr error) {
+	enteredFinish := false
 	defer func() {
-		if resultErr != nil && !errors.Is(context.Cause(ctx), runtimecontract.ErrFastletShutdown) {
+		// Once finishPublish starts, it owns spillDir lifetime (keeping spillDir
+		// intact on ErrFastletShutdown or if retaining a failed handle falls back
+		// to preserving the existing provisional_staged record on ENOSPC).
+		if !enteredFinish && resultErr != nil && !errors.Is(context.Cause(ctx), runtimecontract.ErrFastletShutdown) {
 			p.cleanupDirectSpillDir(artifact.StateFiles)
 		}
 	}()
@@ -1204,6 +1208,7 @@ func (p *ociArtifactProvider) publishCheckpoint(
 		}
 	}
 	artifact.Kind = fastletapi.SnapshotKindCheckpoint
+	enteredFinish = true
 	return p.finishPublish(ctx, fastletapi.SnapshotKindCheckpoint, &owner, artifact)
 }
 
@@ -1534,6 +1539,9 @@ func (p *ociArtifactProvider) finishPublish(
 ) (directvm.ArtifactRef, error) {
 	pending, err := p.takeOrPreparePendingPublish(ctx, kind, owner, artifact)
 	if err != nil {
+		if !errors.Is(context.Cause(ctx), runtimecontract.ErrFastletShutdown) {
+			p.cleanupDirectSpillDir(artifact.StateFiles)
+		}
 		return directvm.ArtifactRef{}, err
 	}
 
@@ -1568,7 +1576,7 @@ func (p *ociArtifactProvider) finishPublish(
 			preserveStaging = true
 			budget = releaseBudgetOnce(budget)
 		} else if pending.localConsumable && kind == fastletapi.SnapshotKindCheckpoint && !errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
-			if p.retainFailedCheckpointHandle(ctx, artifact.SnapshotID, pending.staging, pending.taskRecord, pushErr) {
+			if retained, _ := p.retainFailedCheckpointHandle(ctx, artifact.SnapshotID, pending.staging, pending.taskRecord, pushErr); retained {
 				preserveStaging = true
 				budget = releaseBudgetOnce(budget)
 			}
@@ -1652,12 +1660,19 @@ func (p *ociArtifactProvider) handleProvisionalMaterializeFailure(
 		return true, releaseBudgetOnce(budget)
 	}
 	p.failProvisionalPack(pending.snapshotID, pending.provisionalEntry, err)
-	p.cleanupDirectSpillDir(pending.artifact.StateFiles)
 	if pending.taskRecord.Kind == fastletapi.SnapshotKindCheckpoint && !errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
-		if p.retainFailedCheckpointHandle(ctx, pending.snapshotID, pending.staging, pending.taskRecord, err) {
+		retained, persistedFailed := p.retainFailedCheckpointHandle(ctx, pending.snapshotID, pending.staging, pending.taskRecord, err)
+		// Only delete spill files once the failed ownership handle is durable;
+		// if writing the failed handle fails (e.g. ENOSPC), the previous
+		// provisional_staged record remains on disk and still references spillDir.
+		if persistedFailed {
+			p.cleanupDirectSpillDir(pending.artifact.StateFiles)
+		}
+		if retained {
 			return true, releaseBudgetOnce(budget)
 		}
 	}
+	p.cleanupDirectSpillDir(pending.artifact.StateFiles)
 	return false, budget
 }
 
@@ -2519,9 +2534,9 @@ func (p *ociArtifactProvider) retainFailedCheckpointHandle(
 	snapshotID, staging string,
 	record persistedPublishTask,
 	pushErr error,
-) bool {
+) (retained bool, persistedFailed bool) {
 	if staging == "" || snapshotID == "" || pushErr == nil {
-		return false
+		return false, false
 	}
 	record.Stage = ""
 	record.NonLocal = true
@@ -2544,24 +2559,35 @@ func (p *ociArtifactProvider) retainFailedCheckpointHandle(
 		// Keep the existing .publish-task.json handle intact rather than letting
 		// defer os.RemoveAll delete it and expose the paused VM to restart thaw.
 		p.retainPublishedHandle(snapshotID, staging)
-		return true
+		return true, false
 	}
+	packActive := false
 	if _, statErr := os.Stat(filepath.Join(staging, ".pack-resources-active")); statErr == nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		args := append(p.fsbArgs(ociPlainHTTP()), "--build-work-dir", filepath.Join(staging, "pack-work"), "cleanup-pack", "--bundle-dir", staging)
 		if output, cleanErr := p.runFSBVM(cleanupCtx, args, nil); cleanErr != nil {
-			klog.FromContext(ctx).Error(cleanErr, "failed checkpoint pack-resource cleanup deferred",
+			packActive = true
+			klog.FromContext(ctx).Error(cleanErr, "failed checkpoint pack-resource cleanup deferred; preserving unpruned staging",
 				"provider", ArtifactProviderOCI, "snapshotID", snapshotID, "staging", staging, "output", strings.TrimSpace(string(output)))
 		}
 		cancel()
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		packActive = true
+		klog.FromContext(ctx).Error(statErr, "failed to stat .pack-resources-active; preserving unpruned staging",
+			"provider", ArtifactProviderOCI, "snapshotID", snapshotID, "staging", staging)
 	}
-	prunePostPublishStaging(staging)
-	_ = os.RemoveAll(filepath.Join(staging, ".cache-pins"))
-	_ = os.RemoveAll(filepath.Join(staging, parentRootfsPinsDirName))
-	_ = os.RemoveAll(filepath.Join(staging, parentBlobPinsDirName))
+	// Only prune staging once active pack resources are confirmed released;
+	// otherwise pack-work and .pack-owner.json must stay intact for retryable
+	// cleanup and NodeJanitor reclamation.
+	if !packActive {
+		prunePostPublishStaging(staging)
+		_ = os.RemoveAll(filepath.Join(staging, ".cache-pins"))
+		_ = os.RemoveAll(filepath.Join(staging, parentRootfsPinsDirName))
+		_ = os.RemoveAll(filepath.Join(staging, parentBlobPinsDirName))
+	}
 	p.invalidateReadyProvisionalPack(snapshotID)
 	p.retainPublishedHandle(snapshotID, staging)
-	return true
+	return true, true
 }
 
 func (p *ociArtifactProvider) gcRetainedHandle(snapshotID, staging string) {
@@ -3328,7 +3354,7 @@ func (p *ociArtifactProvider) resumePublishingTask(ctx context.Context, snapshot
 			preserveStaging = true
 			budget = releaseBudgetOnce(budget)
 		} else if rec.record.Kind == fastletapi.SnapshotKindCheckpoint && !errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
-			if p.retainFailedCheckpointHandle(ctx, rec.record.SnapshotID, rec.staging, rec.record, pushErr) {
+			if retained, _ := p.retainFailedCheckpointHandle(ctx, rec.record.SnapshotID, rec.staging, rec.record, pushErr); retained {
 				preserveStaging = true
 				budget = releaseBudgetOnce(budget)
 			}
@@ -3371,17 +3397,23 @@ func (p *ociArtifactProvider) handleRecoveredPrepareFailure(ctx context.Context,
 		return true
 	}
 	p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, err)
+	var spillFiles *directvm.VMStateFiles
 	if rec.record.isProvisionalStaged() && (rec.record.VMStatePath != "" || rec.record.MemoryPath != "") {
-		p.cleanupDirectSpillDir(&directvm.VMStateFiles{
+		spillFiles = &directvm.VMStateFiles{
 			StatePath:  rec.record.VMStatePath,
 			MemoryPath: rec.record.MemoryPath,
-		})
+		}
 	}
 	if rec.record.Kind == fastletapi.SnapshotKindCheckpoint && !errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
-		if p.retainFailedCheckpointHandle(ctx, rec.record.SnapshotID, rec.staging, rec.record, err) {
+		retained, persistedFailed := p.retainFailedCheckpointHandle(ctx, rec.record.SnapshotID, rec.staging, rec.record, err)
+		if persistedFailed {
+			p.cleanupDirectSpillDir(spillFiles)
+		}
+		if retained {
 			return true
 		}
 	}
+	p.cleanupDirectSpillDir(spillFiles)
 	return false
 }
 
