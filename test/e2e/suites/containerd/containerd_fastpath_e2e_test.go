@@ -110,12 +110,7 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 					Limits: &fastpathv2.ComputeResourceProfile{Cpu: "200m", Memory: "128Mi"},
 				},
 			}
-			createCtx, cancelCreate := context.WithTimeout(ctx, 2*time.Minute)
-			createdResp, err := fastPath.CreateSandbox(createCtx, createReq)
-			cancelCreate()
-			if err != nil {
-				t.Fatalf("CreateSandbox: %v", err)
-			}
+			createdResp := createSandboxWhenFastletEligible(ctx, t, fastPath, createReq)
 			sbInfo := createdResp.GetSandbox()
 			sbName := sbInfo.GetIdentity().GetName()
 			sbUID := sbInfo.GetIdentity().GetUid()
@@ -202,15 +197,15 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 					diagResp.GetFastletReachable(), diagResp.GetRuntimeInstanceId(), diagResp.GetFastletError())
 			}
 
-			// 6. Verify SandboxProxy data plane (port route + negative auth) AND OpenSandbox Execd protocol.
+			// 6. Verify SandboxProxy data plane (port route + env/workingDir + negative auth) AND OpenSandbox Execd protocol.
 			portAccess := resolvePortEndpoint(ctx, t, fastPath, namespace, sbName, sbUID, httpTestPort)
-			assertProxyGET(ctx, t, proxyBase, portAccess, "/", "containerd-v1")
+			assertProxyGET(ctx, t, proxyBase, portAccess, "/", "containerd-v1|fastpath-containerd|/tmp")
 			assertProxyMissingHeadersRejected(ctx, t, proxyBase, portAccess)
-			assertExecdWorkloadAndFiles(ctx, t, fastPath, proxyBase, namespace, sbName, "fastpath-containerd|/tmp|dns-ok")
+			assertExecdWorkloadAndFiles(ctx, t, fastPath, proxyBase, namespace, sbName, "execd-ok|dns-ok")
 
 			// 7. Verify unsupported containerd snapshot/pause/resume RPCs fail deterministically without harming the sandbox.
 			assertUnsupportedContainerdOpsRejected(ctx, t, fastPath, namespace, sbName, sbUID)
-			assertProxyGET(ctx, t, proxyBase, portAccess, "/", "containerd-v1")
+			assertProxyGET(ctx, t, proxyBase, portAccess, "/", "containerd-v1|fastpath-containerd|/tmp")
 
 			// 8. Verify UpdateSandbox CAS fencing, metadata mutation, and ResetRevision runtime replacement.
 			if _, err := fastPath.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
@@ -236,8 +231,17 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("UpdateSandbox metadata: %v", err)
 			}
-			if metaUpdateResp.GetCommittedGeneration() <= getResp.GetGeneration() {
-				t.Fatalf("expected committed generation > %d, got %d", getResp.GetGeneration(), metaUpdateResp.GetCommittedGeneration())
+			if metaUpdateResp.GetCommittedGeneration() != getResp.GetGeneration() {
+				t.Fatalf("metadata-only UpdateSandbox committed generation = %d, want %d", metaUpdateResp.GetCommittedGeneration(), getResp.GetGeneration())
+			}
+			updatedList, err := fastPath.ListSandboxes(ctx, &fastpathv2.ListSandboxesRequest{
+				Namespace: namespace, Metadata: map[string]string{"suite": "containerd", "updated": "yes"},
+			})
+			if err != nil {
+				t.Fatalf("ListSandboxes after metadata update: %v", err)
+			}
+			if len(updatedList.GetItems()) != 1 || updatedList.GetItems()[0].GetIdentity().GetUid() != sbUID {
+				t.Fatalf("ListSandboxes did not reflect updated metadata: %+v", updatedList.GetItems())
 			}
 
 			oldRouteGen := portAccess.GetRouteGeneration()
@@ -276,8 +280,8 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 				t.Fatalf("expected ResetRevision to replace containerd task PID, still %s", resetPID)
 			}
 			assertProxyRejected(ctx, t, proxyBase, portAccess)
-			assertProxyGET(ctx, t, proxyBase, newAccess, "/", "containerd-v1")
-			assertExecdWorkloadAndFiles(ctx, t, fastPath, proxyBase, namespace, sbName, "fastpath-containerd|/tmp|dns-ok")
+			assertProxyGET(ctx, t, proxyBase, newAccess, "/", "containerd-v1|fastpath-containerd|/tmp")
+			assertExecdWorkloadAndFiles(ctx, t, fastPath, proxyBase, namespace, sbName, "execd-ok|dns-ok")
 
 			// 9. Verify DeleteSandbox expected_uid fencing and complete removal down to containerd.
 			if _, err := fastPath.DeleteSandbox(ctx, &fastpathv2.DeleteRequest{
@@ -343,8 +347,7 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 			defer closeProxy()
 
 			// Part 1: Fastlet process restart survival.
-			createCtx, cancelCreate := context.WithTimeout(ctx, 2*time.Minute)
-			createdResp, err := fastPath.CreateSandbox(createCtx, &fastpathv2.CreateSandboxRequest{
+			createdResp := createSandboxWhenFastletEligible(ctx, t, fastPath, &fastpathv2.CreateSandboxRequest{
 				RequestId:  namespace + "-survive",
 				Namespace:  namespace,
 				PoolRef:    pool.Name,
@@ -352,10 +355,6 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 				Command:    []string{"/bin/sh", "-c", httpServerCommand("survive-restart", httpTestPort)},
 				Completion: fastpathv2.CreateCompletion_CREATE_COMPLETION_READY,
 			})
-			cancelCreate()
-			if err != nil {
-				t.Fatalf("CreateSandbox survive: %v", err)
-			}
 			surviveName := createdResp.GetSandbox().GetIdentity().GetName()
 			surviveUID := createdResp.GetSandbox().GetIdentity().GetUid()
 			assigned := waitForSandboxReadyCR(ctx, t, fixture, namespace, surviveName)
@@ -392,8 +391,7 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 			assertContainerdAbsent(ctx, t, nodeName, surviveUID)
 
 			// Part 2: SIGTERM-ignoring workload force-kill through FastPath DeleteSandbox.
-			trapCtx, cancelTrap := context.WithTimeout(ctx, 2*time.Minute)
-			trapResp, err := fastPath.CreateSandbox(trapCtx, &fastpathv2.CreateSandboxRequest{
+			trapResp := createSandboxWhenFastletEligible(ctx, t, fastPath, &fastpathv2.CreateSandboxRequest{
 				RequestId:  namespace + "-sigkill",
 				Namespace:  namespace,
 				PoolRef:    pool.Name,
@@ -401,10 +399,6 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 				Command:    []string{"/bin/sh", "-c", "trap '' TERM; while true; do sleep 1; done"},
 				Completion: fastpathv2.CreateCompletion_CREATE_COMPLETION_RUNTIME_READY,
 			})
-			cancelTrap()
-			if err != nil {
-				t.Fatalf("CreateSandbox sigkill: %v", err)
-			}
 			trapName := trapResp.GetSandbox().GetIdentity().GetName()
 			trapUID := trapResp.GetSandbox().GetIdentity().GetUid()
 			assertContainerdTaskRunning(ctx, t, nodeName, trapUID)
@@ -497,9 +491,35 @@ func startSandboxProxy(ctx context.Context, t *testing.T) (string, func()) {
 	}
 }
 
+func createSandboxWhenFastletEligible(
+	ctx context.Context,
+	t *testing.T,
+	fastPath fastpathv2.FastPathServiceClient,
+	req *fastpathv2.CreateSandboxRequest,
+) *fastpathv2.CreateSandboxResponse {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		resp, err := fastPath.CreateSandbox(callCtx, req)
+		cancel()
+		if err == nil {
+			return resp
+		}
+		if status.Code(err) != codes.ResourceExhausted && status.Code(err) != codes.Unavailable {
+			t.Fatalf("CreateSandbox %s: %v", req.GetRequestId(), err)
+		}
+		lastErr = err
+		time.Sleep(500 * time.Millisecond)
+	}
+	t.Fatalf("CreateSandbox %s never observed an eligible Fastlet: %v", req.GetRequestId(), lastErr)
+	return nil
+}
+
 func httpServerCommand(body string, port int) string {
 	return fmt.Sprintf(
-		`printf '%%s\n' '#!/bin/sh' 'printf "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n%s\n"' > /serve.sh; chmod +x /serve.sh; exec nc -lk -p %d -e /serve.sh`,
+		`PAYLOAD="%s|${FSB_E2E_ENV:-}|$(pwd)"; printf '%%s\n' '#!/bin/sh' "printf 'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n%%s\n' \"$PAYLOAD\"" > /serve.sh; chmod +x /serve.sh; exec nc -lk -p %d -e /serve.sh`,
 		body, port,
 	)
 }
@@ -727,7 +747,7 @@ func assertProxyRejected(ctx context.Context, t *testing.T, proxyBase string, ac
 func assertExecdWorkloadAndFiles(ctx context.Context, t *testing.T, fastPath fastpathv2.FastPathServiceClient, proxyBase, namespace, sbName, wantOut string) {
 	t.Helper()
 	assertExecdCommandOutput(ctx, t, fastPath, proxyBase, namespace, sbName,
-		`printf "%s|%s|%s" "$FSB_E2E_ENV" "$(pwd)" "$(test -s /etc/resolv.conf && echo dns-ok || echo dns-missing)"`,
+		`printf "execd-ok|%s" "$(test -s /etc/resolv.conf && echo dns-ok || echo dns-missing)"`,
 		wantOut,
 	)
 
