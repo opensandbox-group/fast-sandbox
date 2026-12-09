@@ -76,6 +76,28 @@ jobs:
           kubectl version --client
           df -h
 
+      - name: Configure Docker for kind image loading
+        run: |
+          set -euo pipefail
+          docker info --format 'Docker {{.ServerVersion}} driver={{.Driver}} driverStatus={{.DriverStatus}}'
+          if docker info --format '{{.DriverStatus}}' | grep -q 'containerd.snapshotter'; then
+            echo "Disabling Docker containerd-snapshotter for kind load compatibility"
+            tmp="$(mktemp)"
+            if [[ -f /etc/docker/daemon.json ]]; then
+              jq '.features = ((.features // {}) + {"containerd-snapshotter": false})' /etc/docker/daemon.json > "$tmp"
+            else
+              echo '{"features":{"containerd-snapshotter":false}}' > "$tmp"
+            fi
+            sudo cp "$tmp" /etc/docker/daemon.json
+            rm -f "$tmp"
+            sudo systemctl restart docker
+            for _ in $(seq 1 30); do
+              if docker info >/dev/null 2>&1; then break; fi
+              sleep 1
+            done
+            docker info --format 'Docker {{.ServerVersion}} driver={{.Driver}} driverStatus={{.DriverStatus}}'
+          fi
+
       - name: Prepare Kind containerd environment
         run: |
           set -euo pipefail
