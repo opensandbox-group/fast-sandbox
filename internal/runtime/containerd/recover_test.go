@@ -9,30 +9,28 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 )
 
-// newRecoveryDriver returns a driver wired to the manager with a temporary
-// owner anchor root so tests never touch the default host path.
-func newRecoveryDriver(t *testing.T, manager *fastletnetwork.Manager) *Driver {
+// newRecoveryRuntime returns a BackendRuntime wired to the manager with a
+// temporary owner anchor root so tests never touch the default host path.
+func newRecoveryRuntime(t *testing.T, manager *fastletnetwork.Manager) *BackendRuntime {
 	t.Helper()
-	driver := newTestContainerdRuntime()
-	driver.fastletPodUID = inventoryTestPodUID
-	if manager != nil {
-		driver.SetNetworkManager(manager)
-	}
-	driver.SetOwnerAnchorRoot(t.TempDir())
-	return driver
+	runtime := newTestContainerdRuntime()
+	runtime.fastletPodUID = inventoryTestPodUID
+	runtime.networkManager = manager
+	runtime.ownerAnchorRoot = t.TempDir()
+	return runtime
 }
 
 func TestRecoverRuntimeResourcesWithoutManagerIsNoOp(t *testing.T) {
-	driver := newTestContainerdRuntime()
+	runtime := newTestContainerdRuntime()
 	// Anchor convergence and backfill run without a network manager; keep the
 	// run hermetic instead of touching the default host anchor root.
-	driver.SetOwnerAnchorRoot(t.TempDir())
+	runtime.ownerAnchorRoot = t.TempDir()
 	metadata := recoverMetadataFor(&fastletnetwork.Slot{Owner: fastletnetwork.Owner{SandboxUID: recoverTestSandboxUID}})
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
 }
 
 func TestRecoverRuntimeResourcesRetainsMatchingSandbox(t *testing.T) {
-	driver := newRecoveryDriver(t, newRecoverNetworkManager(t))
+	driver := newRecoveryRuntime(t, newRecoverNetworkManager(t))
 
 	slot := acquireRecoverSlot(t, driver.networkManager)
 	metadata := recoverMetadataFor(slot)
@@ -67,7 +65,7 @@ func TestRecoverRuntimeResourcesRejectsDescriptorDrift(t *testing.T) {
 	}
 	for _, drift := range drifts {
 		t.Run(drift.name, func(t *testing.T) {
-			driver := newRecoveryDriver(t, newRecoverNetworkManager(t))
+			driver := newRecoveryRuntime(t, newRecoverNetworkManager(t))
 
 			slot := acquireRecoverSlot(t, driver.networkManager)
 			metadata := recoverMetadataFor(slot)
@@ -81,7 +79,7 @@ func TestRecoverRuntimeResourcesRejectsDescriptorDrift(t *testing.T) {
 }
 
 func TestRecoverRuntimeResourcesSkipsNilInventoryEntries(t *testing.T) {
-	driver := newRecoveryDriver(t, newRecoverNetworkManager(t))
+	driver := newRecoveryRuntime(t, newRecoverNetworkManager(t))
 
 	slot := acquireRecoverSlot(t, driver.networkManager)
 	metadata := recoverMetadataFor(slot)
@@ -96,7 +94,7 @@ func TestRecoverRuntimeResourcesFencesStaleOwnerGeneration(t *testing.T) {
 	// newer instance generation than the slot owner: recovery must forward
 	// the full owner identity so Reconcile rejects a stale generation from
 	// adopting a live slot.
-	driver := newRecoveryDriver(t, newRecoverNetworkManager(t))
+	driver := newRecoveryRuntime(t, newRecoverNetworkManager(t))
 
 	slot := acquireRecoverSlot(t, driver.networkManager)
 	metadata := recoverMetadataFor(slot)
@@ -110,7 +108,7 @@ func TestRecoverRuntimeResourcesFencesStaleOwnerGeneration(t *testing.T) {
 func TestRecoverRuntimeResourcesDefaultsMissingIdentityCounters(t *testing.T) {
 	// Durable rows persisted before generation/attempt fencing exist carry
 	// zero counters; recovery must reconcile them as generation 1 / attempt 1.
-	driver := newRecoveryDriver(t, newRecoverNetworkManager(t))
+	driver := newRecoveryRuntime(t, newRecoverNetworkManager(t))
 
 	slot := acquireRecoverSlot(t, driver.networkManager)
 	metadata := recoverMetadataFor(slot)
@@ -126,7 +124,7 @@ func TestRecoverRuntimeResourcesConvergesResidualOwnerAnchor(t *testing.T) {
 	// bound attempt survived a crash: recovery must release the slot by
 	// owner and remove the anchor before any destructive reconciliation.
 	manager := newRecoverNetworkManager(t)
-	driver := newAnchoredDriver(t, newFakeContainerStore(), newFakeTaskClient(), manager)
+	driver := newAnchoredRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager)
 	store := driver.anchorStore()
 
 	slot := acquireRecoverSlot(t, driver.networkManager)
@@ -148,7 +146,7 @@ func TestRecoverRuntimeResourcesConvergesAbandonedCreatingAnchor(t *testing.T) {
 	// bound slot owned by an attempt that never committed: recovery releases
 	// the slot through the anchor and removes the record.
 	manager := newRecoverNetworkManager(t)
-	driver := newAnchoredDriver(t, newFakeContainerStore(), newFakeTaskClient(), manager)
+	driver := newAnchoredRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager)
 	store := driver.anchorStore()
 
 	slot := acquireRecoverSlot(t, driver.networkManager)
@@ -169,7 +167,7 @@ func TestRecoverRuntimeResourcesFailsClosedOnCorruptOwnerAnchor(t *testing.T) {
 	// reconciliation: both the bound live slot and the not-yet-reconciled
 	// orphan slot survive the failed recovery.
 	manager := newNetworkManagerOfCapacity(t, 2, nil)
-	driver := newRecoveryDriver(t, manager)
+	driver := newRecoveryRuntime(t, manager)
 	store := driver.anchorStore()
 
 	liveSlot := acquireRecoverSlot(t, manager)
@@ -219,7 +217,7 @@ func TestRecoverRuntimeResourcesHoldsLiveSandboxWithPendingDeleteAnchor(t *testi
 	tasks := newFakeTaskClient()
 	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
 	liveStore := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
-	driver := newAnchoredDriver(t, liveStore, tasks, manager)
+	driver := newAnchoredRuntime(t, liveStore, tasks, manager)
 	store := driver.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
@@ -255,7 +253,7 @@ func TestRecoverRuntimeResourcesReAnchorsNewerAttemptOverStaleAnchor(t *testing.
 	allocation := allocationFromSlot(slot)
 
 	tasks := newFakeTaskClient()
-	driver := newAnchoredDriver(t, newFakeContainerStore(anchoredContainerFixture(liveIdentity, allocation)), tasks, manager)
+	driver := newAnchoredRuntime(t, newFakeContainerStore(anchoredContainerFixture(liveIdentity, allocation)), tasks, manager)
 	store := driver.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
@@ -280,7 +278,7 @@ func TestRecoverRuntimeResourcesRejectsAnchorNewerThanLiveRuntime(t *testing.T) 
 	// ambiguous mixed-version state: recovery must fail closed instead of
 	// guessing which attempt owns the slot.
 	manager := newRecoverNetworkManager(t)
-	driver := newRecoveryDriver(t, manager)
+	driver := newRecoveryRuntime(t, manager)
 	store := driver.anchorStore()
 
 	slot := acquireRecoverSlot(t, manager)
@@ -308,7 +306,7 @@ func TestRecoverRuntimeResourcesBackfillsAnchorsForLegacyContainers(t *testing.T
 	identity := identityFromOwner(slot.Owner, inventoryTestPodUID)
 	identity.RouteGeneration = 1
 	container := anchoredContainerFixture(identity, allocation)
-	driver := newAnchoredDriver(t, newFakeContainerStore(container), newFakeTaskClient(), manager)
+	driver := newAnchoredRuntime(t, newFakeContainerStore(container), newFakeTaskClient(), manager)
 	store := driver.anchorStore()
 
 	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{recoverMetadataFor(slot)}, nil))
@@ -334,7 +332,7 @@ func TestRecoverRuntimeResourcesConvergesContainerGoneResidualViaInventory(t *te
 	tasks := newFakeTaskClient()
 	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
 	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
-	driver := newAnchoredDriver(t, objects, tasks, manager)
+	driver := newAnchoredRuntime(t, objects, tasks, manager)
 	store := driver.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,

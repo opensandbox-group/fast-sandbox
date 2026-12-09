@@ -205,7 +205,7 @@ func (failingRegistryProvider) Credentials(string) (registryconfig.Credential, b
 	return registryconfig.Credential{}, false, errors.New("registry unavailable")
 }
 
-func newAnchoredDeleteFixture(t *testing.T) (*Driver, *fakeContainerStore, *fakeSnapshotter) {
+func newAnchoredDeleteFixture(t *testing.T) (*BackendRuntime, *fakeContainerStore, *fakeSnapshotter) {
 	t.Helper()
 	manager := newRecoverNetworkManager(t)
 	slot := acquireRecoverSlot(t, manager)
@@ -216,10 +216,10 @@ func newAnchoredDeleteFixture(t *testing.T) (*Driver, *fakeContainerStore, *fake
 	tasks := newFakeTaskClient()
 	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
 	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
-	driver := newAnchoredDriver(t, objects, tasks, manager)
-	snapshotter, ok := driver.client.SnapshotService(driver.snapshotter()).(*fakeSnapshotter)
-	require.True(t, ok, "the anchored driver must be backed by the fake snapshotter")
-	return driver, objects, snapshotter
+	runtime := newAnchoredRuntime(t, objects, tasks, manager)
+	snapshotter, ok := runtime.client.SnapshotService(runtime.snapshotter()).(*fakeSnapshotter)
+	require.True(t, ok, "the anchored runtime must be backed by the fake snapshotter")
+	return runtime, objects, snapshotter
 }
 
 func anchorFixtureIdentity() fastletapi.SandboxIdentity {
@@ -227,21 +227,22 @@ func anchorFixtureIdentity() fastletapi.SandboxIdentity {
 }
 
 func TestDeleteSandboxRemovesOwnerAnchorAfterVerifiedTeardown(t *testing.T) {
-	driver, objects, snapshotter := newAnchoredDeleteFixture(t)
-	identity := anchorFixtureIdentity()
-	slot, ok := driver.networkManager.Lookup(identity.SandboxUID)
+	runtime, objects, snapshotter := newAnchoredDeleteFixture(t)
+	slot, ok := runtime.networkManager.Lookup(recoverTestSandboxUID)
 	require.True(t, ok)
+	identity := identityFromOwner(slot.Owner, inventoryTestPodUID)
+	identity.RouteGeneration = 1
 	allocation := allocationFromSlot(slot)
-	store := driver.anchorStore()
+	store := runtime.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
 		Identity: identity, Allocation: allocation,
 	}))
 
-	require.NoError(t, driver.DeleteSandbox(context.Background(), identity.SandboxUID))
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), identity))
 	require.False(t, objects.has(identity.SandboxUID), "the container must be deleted")
 	require.False(t, snapshotter.hasSnapshot(snapShotName(identity.SandboxUID)), "the snapshot must be removed")
-	require.Equal(t, 0, driver.networkManager.Snapshot().Bound, "the slot must be released by owner")
+	require.Equal(t, 0, runtime.networkManager.Snapshot().Bound, "the slot must be released by owner")
 	anchor, err := store.load(identity.SandboxUID)
 	require.NoError(t, err)
 	require.Nil(t, anchor, "a verified teardown must remove its owner anchor")
@@ -253,38 +254,38 @@ func TestDeleteSandboxRetainsOwnerAnchorWhenSlotReleaseFails(t *testing.T) {
 	// evidence of the unfinished teardown, and the retry must converge.
 	identity := anchorFixtureIdentity()
 
-	runDeleteWithFlakyRelease := func(t *testing.T) (*Driver, *ownerAnchorStore) {
+	runDeleteWithFlakyRelease := func(t *testing.T) (*BackendRuntime, *ownerAnchorStore) {
 		t.Helper()
 		manager := newNetworkManagerOfCapacity(t, 1, newFlakyDestroyNetDriver(1))
 		slot := acquireRecoverSlot(t, manager)
 		allocation := allocationFromSlot(slot)
 		tasks := newFakeTaskClient()
 		tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
-		driver := newAnchoredDriver(t, newFakeContainerStore(anchoredContainerFixture(identity, allocation)), tasks, manager)
-		store := driver.anchorStore()
+		runtime := newAnchoredRuntime(t, newFakeContainerStore(anchoredContainerFixture(identity, allocation)), tasks, manager)
+		store := runtime.anchorStore()
 		require.NoError(t, store.save(&ownerAnchor{
 			Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
 			Identity: identity, Allocation: allocation,
 		}))
-		return driver, store
+		return runtime, store
 	}
 
-	driver, store := runDeleteWithFlakyRelease(t)
-	err := driver.DeleteSandbox(context.Background(), identity.SandboxUID)
+	runtime, store := runDeleteWithFlakyRelease(t)
+	err := runtime.DeleteSandbox(context.Background(), identity)
 	require.ErrorContains(t, err, "release network slot")
 	anchor, anchorErr := store.load(identity.SandboxUID)
 	require.NoError(t, anchorErr)
 	require.NotNil(t, anchor)
 	require.Equal(t, ownerAnchorPhaseDeleting, anchor.Phase,
 		"a failed teardown must keep its owner anchor for retry or restart recovery")
-	require.Equal(t, 1, driver.networkManager.Snapshot().Destroying)
+	require.Equal(t, 1, runtime.networkManager.Snapshot().Destroying)
 
 	// The retry releases the stuck slot by owner and removes the anchor.
-	require.NoError(t, driver.DeleteSandbox(context.Background(), identity.SandboxUID))
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), identity))
 	anchor, anchorErr = store.load(identity.SandboxUID)
 	require.NoError(t, anchorErr)
 	require.Nil(t, anchor)
-	require.Equal(t, 0, driver.networkManager.Snapshot().Destroying)
+	require.Equal(t, 0, runtime.networkManager.Snapshot().Destroying)
 }
 
 func TestDeleteSandboxFailureConvergesThroughRestartRecovery(t *testing.T) {
@@ -296,16 +297,16 @@ func TestDeleteSandboxFailureConvergesThroughRestartRecovery(t *testing.T) {
 	allocation := allocationFromSlot(slot)
 	tasks := newFakeTaskClient()
 	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
-	driver := newAnchoredDriver(t, newFakeContainerStore(anchoredContainerFixture(identity, allocation)), tasks, manager)
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(anchoredContainerFixture(identity, allocation)), tasks, manager)
+	store := runtime.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
 		Identity: identity, Allocation: allocation,
 	}))
 
-	require.ErrorContains(t, driver.DeleteSandbox(context.Background(), identity.SandboxUID), "release network slot")
+	require.ErrorContains(t, runtime.DeleteSandbox(context.Background(), identity), "release network slot")
 
-	require.NoError(t, driver.recoverRuntimeResources(context.Background(), nil, nil))
+	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), nil, nil))
 	require.Equal(t, 0, manager.Snapshot().Destroying, "recovery must converge the recorded teardown")
 	anchor, err := store.load(identity.SandboxUID)
 	require.NoError(t, err)
@@ -329,14 +330,14 @@ func TestDeleteSandboxAlignsStaleAnchorToLiveAttempt(t *testing.T) {
 	tasks := newFakeTaskClient()
 	tasks.tasks[liveIdentity.SandboxUID] = stoppedTaskFixture(liveIdentity.SandboxUID)
 	objects := newFakeContainerStore(anchoredContainerFixture(liveIdentity, allocation))
-	driver := newAnchoredDriver(t, objects, tasks, manager)
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, objects, tasks, manager)
+	store := runtime.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
 		Identity: anchoredIdentity(recoverTestSandboxUID, 1, 1), Allocation: allocation,
 	}))
 
-	require.NoError(t, driver.DeleteSandbox(context.Background(), liveIdentity.SandboxUID))
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), liveIdentity))
 	require.False(t, objects.has(liveIdentity.SandboxUID))
 	require.Equal(t, 0, manager.Snapshot().Bound, "the live attempt's slot must be released")
 	anchor, err := store.load(liveIdentity.SandboxUID)
@@ -346,10 +347,10 @@ func TestDeleteSandboxAlignsStaleAnchorToLiveAttempt(t *testing.T) {
 
 func TestDeleteSandboxIsIdempotentWithoutOwnedResources(t *testing.T) {
 	manager := newRecoverNetworkManager(t)
-	driver := newAnchoredDriver(t, newFakeContainerStore(), newFakeTaskClient(), manager)
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager)
+	store := runtime.anchorStore()
 
-	require.NoError(t, driver.DeleteSandbox(context.Background(), "sandbox-missing"))
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), anchoredIdentity("sandbox-missing", 1, 1)))
 	anchor, err := store.load("sandbox-missing")
 	require.NoError(t, err)
 	require.Nil(t, anchor, "a delete of unowned state must not persist an anchor")
@@ -366,14 +367,14 @@ func TestEnsureSandboxFailsClosedOnPendingTeardownAnchor(t *testing.T) {
 	identity.RouteGeneration = 1
 
 	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
-	driver := newAnchoredDriver(t, objects, newFakeTaskClient(), manager)
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, objects, newFakeTaskClient(), manager)
+	store := runtime.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
 		Identity: identity, Allocation: allocation,
 	}))
 
-	_, err := driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+	_, err := runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
 		Sandbox: fastletapi.RuntimeSandboxConfig{Identity: identity},
 	})
 	require.ErrorContains(t, err, "pending teardown owner anchor")
@@ -395,15 +396,15 @@ func TestEnsureSandboxReplaceRunsTeardownBeforeRecreating(t *testing.T) {
 	tasks := newFakeTaskClient()
 	tasks.tasks[staleIdentity.SandboxUID] = stoppedTaskFixture(staleIdentity.SandboxUID)
 	objects := newFakeContainerStore(anchoredContainerFixture(staleIdentity, allocation))
-	driver := newAnchoredDriver(t, objects, tasks, manager)
-	driver.SetRegistryProvider(failingRegistryProvider{})
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, objects, tasks, manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
 
 	replacement := anchoredIdentity(recoverTestSandboxUID, 1, 2)
-	metadata, err := driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+	sandbox, err := runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
 		Sandbox: fastletapi.RuntimeSandboxConfig{Identity: replacement, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"}},
 	})
-	require.Nil(t, metadata)
+	require.Nil(t, sandbox)
 	require.ErrorContains(t, err, "registry unavailable", "the new attempt must be created after the replace teardown")
 	require.False(t, objects.has(staleIdentity.SandboxUID), "the stale attempt's container must be gone before the new create")
 	require.Equal(t, 0, manager.Snapshot().Bound, "both the stale and the failed new slot must be released")
@@ -425,16 +426,16 @@ func TestEnsureSandboxConvergesPendingTeardownBeforeCreate(t *testing.T) {
 	pendingSlot, err := manager.Acquire(context.Background(), pendingOwner)
 	require.NoError(t, err)
 	tasks := newFakeTaskClient()
-	driver := newAnchoredDriver(t, newFakeContainerStore(), tasks, manager)
-	driver.SetRegistryProvider(failingRegistryProvider{})
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(), tasks, manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
 		Identity: identityFromOwner(pendingOwner, inventoryTestPodUID), Allocation: allocationFromSlot(pendingSlot),
 	}))
 
 	requested := anchoredIdentity(recoverTestSandboxUID, 1, 2)
-	_, err = driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+	_, err = runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
 		Sandbox: fastletapi.RuntimeSandboxConfig{
 			Identity: requested, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
 		},
@@ -459,16 +460,16 @@ func TestEnsureSandboxFailsClosedWhenPendingTeardownCannotConverge(t *testing.T)
 	pendingSlot, err := manager.Acquire(context.Background(), pendingOwner)
 	require.NoError(t, err)
 	tasks := newFakeTaskClient()
-	driver := newAnchoredDriver(t, newFakeContainerStore(), tasks, manager)
-	driver.SetRegistryProvider(failingRegistryProvider{})
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(), tasks, manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
 	identity := identityFromOwner(pendingOwner, inventoryTestPodUID)
 	require.NoError(t, store.save(&ownerAnchor{
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
 		Identity: identity, Allocation: allocationFromSlot(pendingSlot),
 	}))
 
-	_, err = driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+	_, err = runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
 		Sandbox: fastletapi.RuntimeSandboxConfig{
 			Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
 		},
@@ -483,7 +484,7 @@ func TestEnsureSandboxFailsClosedWhenPendingTeardownCannotConverge(t *testing.T)
 
 	// The retry converges the recorded teardown and proceeds into the create
 	// path, which fails deterministically at image preparation.
-	_, err = driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+	_, err = runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
 		Sandbox: fastletapi.RuntimeSandboxConfig{
 			Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
 		},
@@ -501,15 +502,15 @@ func TestEnsureSandboxAndDeleteSandboxSerializePerUID(t *testing.T) {
 	// interleaving.
 	manager := newNetworkManagerOfCapacity(t, 1, nil)
 	objects := newFakeContainerStore()
-	driver := newAnchoredDriver(t, objects, newFakeTaskClient(), manager)
-	driver.SetRegistryProvider(failingRegistryProvider{})
-	store := driver.anchorStore()
+	runtime := newAnchoredRuntime(t, objects, newFakeTaskClient(), manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
 
 	identity := anchoredIdentity(recoverTestSandboxUID, 1, 1)
 	ensureDone := make(chan error, 1)
 	deleteDone := make(chan error, 1)
 	go func() {
-		_, err := driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		_, err := runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
 			Sandbox: fastletapi.RuntimeSandboxConfig{
 				Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
 			},
@@ -517,7 +518,7 @@ func TestEnsureSandboxAndDeleteSandboxSerializePerUID(t *testing.T) {
 		ensureDone <- err
 	}()
 	go func() {
-		deleteDone <- driver.DeleteSandbox(context.Background(), identity.SandboxUID)
+		deleteDone <- runtime.DeleteSandbox(context.Background(), identity)
 	}()
 	ensureErr := <-ensureDone
 	deleteErr := <-deleteDone

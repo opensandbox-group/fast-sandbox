@@ -12,12 +12,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const inventoryTestPodUID = "pod-1"
 
-// newInventoryDriver wires an in-memory containerd client into a bare driver.
-func newInventoryDriver(t *testing.T, store *fakeContainerStore, tasks *fakeTaskClient) *Driver {
+// newInventoryRuntime wires an in-memory containerd client into a bare BackendRuntime.
+func newInventoryRuntime(t *testing.T, store *fakeContainerStore, tasks *fakeTaskClient) *BackendRuntime {
 	t.Helper()
 	client, err := containerd.New("", containerd.WithServices(
 		containerd.WithContainerStore(store),
@@ -25,10 +26,10 @@ func newInventoryDriver(t *testing.T, store *fakeContainerStore, tasks *fakeTask
 	))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	driver := newTestContainerdRuntime()
-	driver.client = client
-	driver.fastletPodUID = inventoryTestPodUID
-	return driver
+	runtime := newTestContainerdRuntime()
+	runtime.client = client
+	runtime.fastletPodUID = inventoryTestPodUID
+	return runtime
 }
 
 func managedContainerFixture(id, podUID string, network fastletapi.NetworkAllocation) containers.Container {
@@ -146,9 +147,9 @@ func TestInspectSandboxClassifiesObservationErrors(t *testing.T) {
 			store := newFakeContainerStore(managedContainerFixture(sandboxID, inventoryTestPodUID, network))
 			tasks := newFakeTaskClient()
 			testCase.fixture(store, tasks)
-			driver := newInventoryDriver(t, store, tasks)
+			runtime := newInventoryRuntime(t, store, tasks)
 
-			metadata, err := driver.InspectSandbox(context.Background(), sandboxID)
+			metadata, _, err := runtime.inspectSandboxByID(context.Background(), sandboxID)
 
 			if !testCase.wantErr {
 				require.NoError(t, err)
@@ -174,9 +175,9 @@ func TestInspectSandboxMapsContainerMetadata(t *testing.T) {
 	}
 	store := newFakeContainerStore(managedContainerFixture(sandboxID, inventoryTestPodUID, network))
 	tasks := newFakeTaskClient(runningTaskFixture(sandboxID, 42))
-	driver := newInventoryDriver(t, store, tasks)
+	runtime := newInventoryRuntime(t, store, tasks)
 
-	metadata, err := driver.InspectSandbox(context.Background(), sandboxID)
+	metadata, _, err := runtime.inspectSandboxByID(context.Background(), sandboxID)
 
 	require.NoError(t, err)
 	require.Equal(t, sandboxID, metadata.Config.Identity.SandboxUID)
@@ -198,7 +199,7 @@ func TestInspectSandboxMapsContainerMetadata(t *testing.T) {
 	require.Equal(t, "running", metadata.Phase)
 }
 
-func TestListManagedSandboxesFiltersAndSkipsDeletedContainers(t *testing.T) {
+func TestListSandboxesFiltersAndSkipsDeletedContainers(t *testing.T) {
 	network := fastletapi.NetworkAllocation{SlotID: "slot-1", NamespacePath: "/host/netns/slot-1", IP: "172.30.0.2"}
 
 	testCases := []struct {
@@ -206,7 +207,7 @@ func TestListManagedSandboxesFiltersAndSkipsDeletedContainers(t *testing.T) {
 		podUID     string
 		fixture    func(store *fakeContainerStore, tasks *fakeTaskClient)
 		wantIDs    []string
-		wantPhases map[string]string
+		wantStates map[string]runtimecontract.ObservationState
 	}{
 		{
 			name:   "lists matching managed sandboxes only",
@@ -219,7 +220,7 @@ func TestListManagedSandboxesFiltersAndSkipsDeletedContainers(t *testing.T) {
 				tasks.tasks[recoverTestSandboxUID] = runningTaskFixture(recoverTestSandboxUID, 42)
 			},
 			wantIDs:    []string{recoverTestSandboxUID},
-			wantPhases: map[string]string{recoverTestSandboxUID: "running"},
+			wantStates: map[string]runtimecontract.ObservationState{recoverTestSandboxUID: runtimecontract.ObservationRunningVerified},
 		},
 		{
 			name:   "without pod filter lists every managed sandbox",
@@ -229,8 +230,11 @@ func TestListManagedSandboxesFiltersAndSkipsDeletedContainers(t *testing.T) {
 				tasks.tasks[recoverTestSandboxUID] = runningTaskFixture(recoverTestSandboxUID, 42)
 				tasks.tasks["sandbox-other-pod"] = runningTaskFixture("sandbox-other-pod", 43)
 			},
-			wantIDs:    []string{recoverTestSandboxUID, "sandbox-other-pod"},
-			wantPhases: map[string]string{recoverTestSandboxUID: "running", "sandbox-other-pod": "running"},
+			wantIDs: []string{recoverTestSandboxUID, "sandbox-other-pod"},
+			wantStates: map[string]runtimecontract.ObservationState{
+				recoverTestSandboxUID: runtimecontract.ObservationRunningVerified,
+				"sandbox-other-pod":   runtimecontract.ObservationRunningVerified,
+			},
 		},
 		{
 			name:   "container deleted between list and info is skipped",
@@ -241,14 +245,14 @@ func TestListManagedSandboxesFiltersAndSkipsDeletedContainers(t *testing.T) {
 				tasks.tasks[recoverTestSandboxUID] = runningTaskFixture(recoverTestSandboxUID, 42)
 			},
 			wantIDs:    []string{recoverTestSandboxUID},
-			wantPhases: map[string]string{recoverTestSandboxUID: "running"},
+			wantStates: map[string]runtimecontract.ObservationState{recoverTestSandboxUID: runtimecontract.ObservationRunningVerified},
 		},
 		{
-			name:       "stopped task without pid reports stopped",
+			name:       "stopped task without pid reports exited confirmed",
 			podUID:     inventoryTestPodUID,
 			fixture:    func(_ *fakeContainerStore, _ *fakeTaskClient) {},
 			wantIDs:    []string{recoverTestSandboxUID},
-			wantPhases: map[string]string{recoverTestSandboxUID: "stopped"},
+			wantStates: map[string]runtimecontract.ObservationState{recoverTestSandboxUID: runtimecontract.ObservationExitedConfirmed},
 		},
 	}
 
@@ -257,25 +261,25 @@ func TestListManagedSandboxesFiltersAndSkipsDeletedContainers(t *testing.T) {
 			store := newFakeContainerStore(managedContainerFixture(recoverTestSandboxUID, inventoryTestPodUID, network))
 			tasks := newFakeTaskClient()
 			testCase.fixture(store, tasks)
-			driver := newInventoryDriver(t, store, tasks)
-			driver.fastletPodUID = testCase.podUID
+			runtime := newInventoryRuntime(t, store, tasks)
+			runtime.fastletPodUID = testCase.podUID
 
-			managed, err := driver.ListManagedSandboxes(context.Background())
+			managed, err := runtime.ListSandboxes(context.Background())
 
 			require.NoError(t, err)
 			ids := make([]string, 0, len(managed))
-			phases := make(map[string]string, len(managed))
-			for _, metadata := range managed {
-				ids = append(ids, metadata.Config.Identity.SandboxUID)
-				phases[metadata.Config.Identity.SandboxUID] = metadata.Phase
+			states := make(map[string]runtimecontract.ObservationState, len(managed))
+			for _, sandbox := range managed {
+				ids = append(ids, sandbox.Config.Identity.SandboxUID)
+				states[sandbox.Config.Identity.SandboxUID] = sandbox.Observation.State
 			}
 			require.Equal(t, testCase.wantIDs, ids)
-			require.Equal(t, testCase.wantPhases, phases)
+			require.Equal(t, testCase.wantStates, states)
 		})
 	}
 }
 
-func TestListManagedSandboxesFailsClosedOnUnreadableContainer(t *testing.T) {
+func TestListSandboxesFailsClosedOnUnreadableContainer(t *testing.T) {
 	// Recovery treats a missing inventory entry as an orphaned slot, so a
 	// transient observation failure must abort the inventory. A live sandbox
 	// holding a bound slot must never be dropped from the list on such a
@@ -315,10 +319,10 @@ func TestListManagedSandboxesFailsClosedOnUnreadableContainer(t *testing.T) {
 			}))
 			tasks := newFakeTaskClient(runningTaskFixture(sandboxID, 42))
 			testCase.fixture(store, tasks)
-			driver := newInventoryDriver(t, store, tasks)
-			driver.SetNetworkManager(manager)
+			runtime := newInventoryRuntime(t, store, tasks)
+			runtime.networkManager = manager
 
-			managed, err := driver.ListManagedSandboxes(context.Background())
+			managed, err := runtime.ListSandboxes(context.Background())
 
 			require.Error(t, err)
 			require.NotErrorIs(t, err, ErrSandboxNotFound)
@@ -335,10 +339,10 @@ func TestEnsureSandboxFailsWithoutNetworkAcquireOnInspectFailure(t *testing.T) {
 	store := newFakeContainerStore(managedContainerFixture(sandboxID, inventoryTestPodUID, fastletapi.NetworkAllocation{}))
 	store.failGet(sandboxID, 0, errdefs.ErrUnavailable)
 	tasks := newFakeTaskClient(runningTaskFixture(sandboxID, 42))
-	driver := newInventoryDriver(t, store, tasks)
-	driver.SetNetworkManager(manager)
+	runtime := newInventoryRuntime(t, store, tasks)
+	runtime.networkManager = manager
 
-	metadata, err := driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+	sandbox, err := runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
 		Sandbox: fastletapi.RuntimeSandboxConfig{
 			Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID},
 		},
@@ -347,7 +351,7 @@ func TestEnsureSandboxFailsWithoutNetworkAcquireOnInspectFailure(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, errdefs.ErrUnavailable)
 	require.NotErrorIs(t, err, ErrSandboxNotFound)
-	require.Nil(t, metadata)
+	require.Nil(t, sandbox)
 	require.Equal(t, 1, manager.Snapshot().Clean, "a failed observation must not consume a network slot")
 	require.Equal(t, 0, manager.Snapshot().Bound)
 }

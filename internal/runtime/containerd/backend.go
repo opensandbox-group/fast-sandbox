@@ -7,6 +7,7 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"k8s.io/klog/v2"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
@@ -40,12 +41,11 @@ type BackendConfig struct {
 	FastletNamespace string
 	// PodCgroup is an optional pre-discovered Pod cgroup layout used as-is
 	// (the caller owns its preparation). When nil and FastletPodUID is set,
-	// assembly discovers the layout like Driver.Initialize, including the
-	// runc shim group.
+	// assembly discovers the layout and prepares the runc shim group.
 	PodCgroup *podcgroup.Layout
-	// NetworkManager, InfraManager, RegistryProvider, and NodeCleanup mirror
-	// the legacy Driver setters; managers may be nil where the corresponding
-	// feature is not configured.
+	// NetworkManager, InfraManager, RegistryProvider, and NodeCleanup inject
+	// the Fastlet collaborators used by this backend; any field may be nil
+	// where the corresponding feature is not configured.
 	NetworkManager   *fastletnetwork.Manager
 	InfraManager     *fastletinfra.Manager
 	RegistryProvider registryconfig.Provider
@@ -70,46 +70,46 @@ type AssembledBackend struct {
 // preparation) runs before the daemon client is opened, so a failed assembly
 // cannot leak an opened client.
 func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, error) {
-	driver, err := New(cfg.Profile)
+	runtime, err := newRuntime(cfg.Profile)
 	if err != nil {
 		return AssembledBackend{}, err
 	}
-	driver.socketPath = cfg.SocketPath
-	if driver.socketPath == "" {
-		driver.socketPath = defaultContainerdSocket
+	runtime.socketPath = cfg.SocketPath
+	if runtime.socketPath == "" {
+		runtime.socketPath = defaultContainerdSocket
 	}
-	driver.fastletPodName = cfg.FastletPodName
-	driver.fastletPodUID = cfg.FastletPodUID
-	driver.fastletNamespace = cfg.FastletNamespace
-	driver.networkManager = cfg.NetworkManager
-	driver.infraMgr = cfg.InfraManager
-	driver.registryProvider = cfg.RegistryProvider
-	driver.nodeCleanup = cfg.NodeCleanup
-	driver.ownerAnchorRoot = cfg.OwnerAnchorRoot
+	runtime.fastletPodName = cfg.FastletPodName
+	runtime.fastletPodUID = cfg.FastletPodUID
+	runtime.fastletNamespace = cfg.FastletNamespace
+	runtime.networkManager = cfg.NetworkManager
+	runtime.infraMgr = cfg.InfraManager
+	runtime.registryProvider = cfg.RegistryProvider
+	runtime.nodeCleanup = cfg.NodeCleanup
+	runtime.ownerAnchorRoot = cfg.OwnerAnchorRoot
 	if cfg.PodCgroup != nil {
-		driver.podCgroup = cfg.PodCgroup
-	} else if err := driver.preparePodCgroup(); err != nil {
+		runtime.podCgroup = cfg.PodCgroup
+	} else if err := runtime.preparePodCgroup(); err != nil {
 		return AssembledBackend{}, err
 	}
 
 	klog.FromContext(ctx).Info("assembling containerd runtime backend",
-		"runtime", driver.runtimeName, "profileHash", driver.runtimeProfileHash,
-		"handler", driver.config.Handler, "containerdNamespace", driver.containerdNamespace(),
-		"fastletNamespace", driver.fastletNamespace, "fastletPodUID", driver.fastletPodUID)
+		"runtime", runtime.runtimeName, "profileHash", runtime.runtimeProfileHash,
+		"handler", runtime.config.Handler, "containerdNamespace", runtime.containerdNamespace(),
+		"fastletNamespace", runtime.fastletNamespace, "fastletPodUID", runtime.fastletPodUID)
 
 	ownsClient := false
 	if cfg.Client != nil {
-		driver.client = cfg.Client
+		runtime.client = cfg.Client
 	} else {
-		client, err := openContainerdClient(driver.socketPath, driver.containerdNamespace())
+		client, err := openContainerdClient(runtime.socketPath, runtime.containerdNamespace())
 		if err != nil {
 			return AssembledBackend{}, fmt.Errorf("failed to create containerd client: %w", err)
 		}
-		driver.client = client
+		runtime.client = client
 		ownsClient = true
 	}
 
-	runtime := &BackendRuntime{Driver: driver, probe: driver.ProbeCapabilities}
+	runtime.probe = runtime.probeCapabilities
 	return AssembledBackend{
 		Backend: runtimecontract.Backend{
 			Runtime: runtime,
@@ -126,25 +126,40 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		},
 		Probe: runtime.probe,
 		Close: func() error {
-			if !ownsClient {
+			if !ownsClient || runtime.client == nil {
 				return nil
 			}
-			return driver.Close()
+			return runtime.client.Close()
 		},
 	}, nil
 }
 
-// BackendRuntime adapts the containerd Driver to the FSEP-0006 lifecycle
-// contract. It shares the Driver's lifecycle core — per-UID locks, owner
-// anchors, and the verified teardown chain — so the legacy and Backend paths
-// stay behaviorally identical until the factory switches and the legacy
-// Driver is deleted.
+// BackendRuntime implements the containerd runtime contract over per-UID
+// locks, durable owner anchors, and the verified teardown chain.
 //
 // probe is the health check Recover gates on; OpenBackend binds it to the
-// same driver probe it exposes on AssembledBackend.
+// same probe it exposes on AssembledBackend.
 type BackendRuntime struct {
-	*Driver
-	probe runtimecontract.ProbeFunc
+	socketPath         string
+	client             *containerd.Client
+	fastletPodName     string
+	fastletPodUID      string
+	fastletNamespace   string
+	podCgroup          *podcgroup.Layout
+	infraMgr           *fastletinfra.Manager
+	runtimeName        apiv1alpha2.RuntimeName
+	runtimeProfileHash string
+	config             RuntimeConfig
+	networkManager     *fastletnetwork.Manager
+	registryProvider   registryconfig.Provider
+	residualProcess    runtimecatalog.ResidualProcessKind
+	nodeCleanup        nodecleanup.RuntimeProcessCleaner
+	// ownerAnchorRoot overrides defaultOwnerAnchorRoot when set.
+	ownerAnchorRoot string
+	// lifecycleLocks serializes Ensure/Delete/recovery per Sandbox UID; the
+	// zero value is ready to use.
+	lifecycleLocks sandboxUIDLocks
+	probe          runtimecontract.ProbeFunc
 }
 
 var (
@@ -161,11 +176,11 @@ var (
 // the replacement is created, and the owner anchor is committed before any
 // external side effect.
 func (r *BackendRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
-	metadata, err := r.Driver.EnsureSandbox(ctx, input)
+	metadata, taskAbsent, err := r.ensureSandboxMetadata(ctx, input)
 	if err != nil {
 		return nil, err
 	}
-	return r.projectSandbox(metadata, false), nil
+	return r.projectSandbox(metadata, taskAbsent), nil
 }
 
 // InspectSandbox observes one exact Sandbox attempt. A container that does
@@ -280,11 +295,15 @@ func (r *BackendRuntime) Recover(ctx context.Context, retireOwner runtimecontrac
 			"state", report.State, "reason", report.Reason, "profileHash", report.ProfileHash)
 		return nil, err
 	}
-	managed, err := r.ListManagedSandboxes(ctx)
+	observations, err := r.observeManagedSandboxes(ctx)
 	if err != nil {
 		err = fmt.Errorf("%w: runtime inventory is incomplete: %w", runtimecontract.ErrRuntimeCapabilityUnavailable, err)
 		logger.Error(err, "blocked Sandbox recovery on an incomplete runtime inventory")
 		return nil, err
+	}
+	managed := make([]*SandboxMetadata, 0, len(observations))
+	for _, observation := range observations {
+		managed = append(managed, observation.metadata)
 	}
 	if _, err := r.anchorStore().list(); err != nil {
 		err = fmt.Errorf("%w: owner anchor evidence is incomplete: %w", runtimecontract.ErrRuntimeCapabilityUnavailable, err)

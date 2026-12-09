@@ -27,21 +27,8 @@ type sandboxTeardown struct {
 	owner     fastletnetwork.Owner
 }
 
-// DeleteSandbox removes every UID-keyed resource of the Sandbox: the
-// containerd container and snapshot, residual runtime processes, the Sandbox
-// cgroup, Infra instances, and the bound network slot. The per-UID lifecycle
-// lock serializes it against EnsureSandbox replacement.
-func (r *Driver) DeleteSandbox(ctx context.Context, sandboxID string) error {
-	releaseLifecycle, err := r.lifecycleLocks.acquire(ctx, sandboxID)
-	if err != nil {
-		return err
-	}
-	defer releaseLifecycle()
-	return r.deleteSandboxLocked(ctx, sandboxID)
-}
-
 // deleteSandboxLocked performs the teardown with the UID lifecycle lock held.
-func (r *Driver) deleteSandboxLocked(ctx context.Context, sandboxID string) error {
+func (r *BackendRuntime) deleteSandboxLocked(ctx context.Context, sandboxID string) error {
 	scope, err := r.prepareSandboxTeardown(ctx, sandboxID)
 	if err != nil {
 		return err
@@ -54,7 +41,7 @@ func (r *Driver) deleteSandboxLocked(ctx context.Context, sandboxID string) erro
 // aligned to the observable live attempt first, so a stale anchor can never
 // point the release or the per-UID cleanup at the wrong incarnation. The
 // caller holds the UID lifecycle lock.
-func (r *Driver) prepareSandboxTeardown(ctx context.Context, sandboxID string) (*sandboxTeardown, error) {
+func (r *BackendRuntime) prepareSandboxTeardown(ctx context.Context, sandboxID string) (*sandboxTeardown, error) {
 	store := r.anchorStore()
 	anchor, err := store.load(sandboxID)
 	if err != nil {
@@ -112,7 +99,7 @@ func (r *Driver) prepareSandboxTeardown(ctx context.Context, sandboxID string) (
 // UID lifecycle lock. Failures after containerd cleanup are collected so one
 // failing step does not hide another; the anchor, when present, is removed
 // only when every step is confirmed, keeping the teardown retryable.
-func (r *Driver) teardownSandboxLocked(ctx context.Context, scope *sandboxTeardown) error {
+func (r *BackendRuntime) teardownSandboxLocked(ctx context.Context, scope *sandboxTeardown) error {
 	if err := r.deleteContainerdSandbox(ctx, scope.sandboxID); err != nil {
 		return err
 	}
@@ -143,7 +130,7 @@ func (r *Driver) teardownSandboxLocked(ctx context.Context, scope *sandboxTeardo
 	return nil
 }
 
-func (r *Driver) deleteContainerdSandbox(ctx context.Context, sandboxID string) error {
+func (r *BackendRuntime) deleteContainerdSandbox(ctx context.Context, sandboxID string) error {
 	ctx = r.withNamespace(ctx)
 	if err := ensureContainerdSandboxAbsent(
 		ctx,

@@ -372,14 +372,15 @@ func (notFoundImagesClient) Get(context.Context, *imagesapi.GetImageRequest, ...
 	return nil, status.Error(codes.NotFound, "image not found")
 }
 
-// newAnchoredDriver builds a driver backed by in-memory containerd services,
-// a fake snapshotter, a network manager, and a temporary owner anchor root.
-func newAnchoredDriver(
+// newAnchoredRuntime builds a BackendRuntime backed by in-memory containerd
+// services, a fake snapshotter, a network manager, and a temporary owner
+// anchor root.
+func newAnchoredRuntime(
 	t *testing.T,
 	store *fakeContainerStore,
 	tasks *fakeTaskClient,
 	manager *fastletnetwork.Manager,
-) *Driver {
+) *BackendRuntime {
 	t.Helper()
 	snapshotter := newFakeSnapshotter()
 	client, err := containerd.New("", containerd.WithDefaultRuntime("io.containerd.runc.v2"), containerd.WithServices(
@@ -390,14 +391,12 @@ func newAnchoredDriver(
 	))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	driver := newTestContainerdRuntime()
-	driver.client = client
-	driver.fastletPodUID = inventoryTestPodUID
-	if manager != nil {
-		driver.SetNetworkManager(manager)
-	}
-	driver.SetOwnerAnchorRoot(t.TempDir())
-	return driver
+	runtime := newTestContainerdRuntime()
+	runtime.client = client
+	runtime.fastletPodUID = inventoryTestPodUID
+	runtime.networkManager = manager
+	runtime.ownerAnchorRoot = t.TempDir()
+	return runtime
 }
 
 // anchoredIdentity returns the identity used across anchored lifecycle tests.
