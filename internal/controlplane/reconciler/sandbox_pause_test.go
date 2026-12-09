@@ -35,6 +35,7 @@ import (
 func TestStablePausedSandboxScheduling(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	deadline := metav1.NewTime(now.Add(2 * time.Minute))
+	nearDeadline := metav1.NewTime(now.Add(time.Second))
 	newerReset := metav1.NewTime(deadline.Add(time.Second))
 	for _, tc := range []struct {
 		name          string
@@ -47,15 +48,17 @@ func TestStablePausedSandboxScheduling(t *testing.T) {
 	}{
 		{name: "no TTL", publishState: apiv1alpha2.CheckpointPublishStatePublished, clock: now},
 		{name: "legacy checkpoint", clock: now},
-		{name: "future TTL", expireTime: &deadline, clock: now, want: ctrl.Result{RequeueAfter: 2 * time.Minute}},
+		{name: "future TTL", expireTime: &deadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
+		{name: "imminent TTL", expireTime: &nearDeadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
 		{name: "accepted reset overrides TTL", expireTime: &deadline, acceptedReset: &newerReset, clock: newerReset.Time},
-		{name: "equal reset keeps future TTL", expireTime: &deadline, acceptedReset: &deadline, clock: now, want: ctrl.Result{RequeueAfter: 2 * time.Minute}},
+		{name: "equal reset keeps future TTL", expireTime: &deadline, acceptedReset: &deadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
 		{name: "equal reset keeps due TTL", expireTime: &deadline, acceptedReset: &deadline, clock: deadline.Time, expired: true},
 		{name: "TTL already expired", expireTime: &deadline, clock: deadline.Add(time.Second), expired: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
 				sandbox.Spec.ExpireTime = tc.expireTime
+				sandbox.Spec.ResetRevision = tc.acceptedReset
 				sandbox.Status.Runtime.AcceptedResetRevision = tc.acceptedReset
 				sandbox.Status.Runtime.Checkpoint.PublishState = tc.publishState
 			})
@@ -73,19 +76,18 @@ func TestStablePausedSandboxScheduling(t *testing.T) {
 	}
 }
 
-func TestPausedSandboxTTLChangesBeforeDelayedReconcile(t *testing.T) {
+func TestPausedSandboxUsesUpdatedTTLOnRecheck(t *testing.T) {
 	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	original := metav1.NewTime(start.Add(4 * time.Minute))
-	extended := metav1.NewTime(start.Add(7 * time.Minute))
-	shortened := metav1.NewTime(start.Add(2 * time.Minute))
+	original := metav1.NewTime(start.Add(ReadyRequeueInterval))
+	extended := metav1.NewTime(original.Add(time.Minute))
+	shortened := metav1.NewTime(original.Add(-time.Second))
 	for _, tc := range []struct {
-		name      string
-		expire    *metav1.Time
-		watchWait time.Duration
-		staleWait time.Duration
+		name             string
+		expire           *metav1.Time
+		expiresOnRecheck bool
 	}{
-		{name: "extended", expire: &extended, watchWait: 6 * time.Minute, staleWait: 3 * time.Minute},
-		{name: "shortened", expire: &shortened, watchWait: time.Minute},
+		{name: "extended", expire: &extended},
+		{name: "shortened", expire: &shortened, expiresOnRecheck: true},
 		{name: "cleared"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,50 +99,50 @@ func TestPausedSandboxTTLChangesBeforeDelayedReconcile(t *testing.T) {
 			request := requestFor(current.Name)
 			result, err := reconciler.Reconcile(t.Context(), request)
 			require.NoError(t, err)
-			require.Equal(t, ctrl.Result{RequeueAfter: 4 * time.Minute}, result)
+			require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
 
-			now = start.Add(time.Minute)
+			now = original.Add(-2 * time.Second)
 			current.Spec.ExpireTime = tc.expire
 			require.NoError(t, reconciler.Update(t.Context(), current))
 			result, err = reconciler.Reconcile(t.Context(), request)
 			require.NoError(t, err)
-			require.Equal(t, ctrl.Result{RequeueAfter: tc.watchWait}, result)
+			var want ctrl.Result
+			if tc.expire != nil {
+				want.RequeueAfter = ReadyRequeueInterval
+			}
+			require.Equal(t, want, result)
 			require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
 
-			if tc.expire != nil && tc.expire.Before(&original) {
-				now = tc.expire.Time
-				result, err = reconciler.Reconcile(t.Context(), request)
-				require.NoError(t, err)
-				require.Equal(t, ctrl.Result{}, result)
-				requirePausedSandboxExpired(t, reconciler, current.Name)
-				current = getControllerSandbox(t, reconciler, current.Name)
-			}
 			now = original.Time
 			result, err = reconciler.Reconcile(t.Context(), request)
 			require.NoError(t, err)
-			require.Equal(t, ctrl.Result{RequeueAfter: tc.staleWait}, result)
+			if tc.expiresOnRecheck {
+				require.Equal(t, ctrl.Result{}, result)
+				requirePausedSandboxExpired(t, reconciler, current.Name)
+				return
+			}
+			require.Equal(t, want, result)
 			require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
 		})
 	}
 }
 
-func TestPausedSandboxDeadlineCrossesDuringReconcile(t *testing.T) {
-	deadline := metav1.NewTime(time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC))
+func TestPausedSandboxRechecksTTLAfterWallClockJump(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	deadline := metav1.NewTime(now.Add(4 * time.Hour))
 	reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
 		sandbox.Spec.ExpireTime = &deadline
 	})
-	now := deadline.Add(-time.Second)
-	reconciler.Now = func() time.Time {
-		previous := now
-		now = deadline.Time
-		return previous
-	}
+	reconciler.Now = func() time.Time { return now }
 
 	request := requestFor(current.Name)
 	result, err := reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{Requeue: true}, result)
+	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
 	require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
+
+	// Run the scheduled recheck with the wall clock now past the deadline.
+	now = deadline.Add(time.Second)
 	result, err = reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, ctrl.Result{}, result)
@@ -318,7 +320,7 @@ func TestPauseEntersRuntimePublishingOnLocalConsumableAndKeepsUploadTask(t *test
 
 	res, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{Requeue: true}, res)
+	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, res)
 
 	current = getControllerSandbox(t, reconciler, sandbox.Name)
 	require.Equal(t, apiv1alpha2.RuntimePaused, current.Status.Runtime.State)
@@ -383,7 +385,7 @@ func TestPauseLocalConsumableFalseWaitsForSucceededBeforeRelease(t *testing.T) {
 
 	res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{Requeue: true}, res)
+	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, res)
 	current = getControllerSandbox(t, reconciler, sandbox.Name)
 	require.Equal(t, apiv1alpha2.RuntimePaused, current.Status.Runtime.State)
 	require.NotNil(t, current.Status.Runtime.Checkpoint)
@@ -397,7 +399,7 @@ func TestPauseLocalConsumableFalseWaitsForSucceededBeforeRelease(t *testing.T) {
 
 	res, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{RequeueAfter: time.Minute}, res)
+	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, res)
 }
 
 func TestReconcilePublishingPauseFailureAndPodLossModes(t *testing.T) {
