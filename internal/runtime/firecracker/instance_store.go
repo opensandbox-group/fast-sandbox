@@ -782,7 +782,7 @@ func resolveLegacyPendingPlatformState(
 	if ref == "" {
 		ref = source.Ref
 	}
-	if strings.HasPrefix(ref, ocitemplate.Prefix) {
+	if isOCICheckpointOrTemplateRef(ref) {
 		return nil, true, true
 	}
 	if ref == "" || stateRoot == "" {
@@ -866,7 +866,7 @@ func deriveLegacyDiskAttachment(
 	if resourcesReleased {
 		return nil, nil
 	}
-	isOCI := strings.HasPrefix(source.Ref, ocitemplate.Prefix) ||
+	isOCI := isOCICheckpointOrTemplateRef(source.Ref) ||
 		(state.BootMachine != nil && filepath.Base(state.BootMachine.RootfsDrivePath) == rootfsDeviceName)
 	if isOCI {
 		for _, candidate := range legacyDiskCandidates(state, directory, rootfsDeviceName) {

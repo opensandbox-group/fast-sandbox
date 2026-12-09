@@ -463,7 +463,7 @@ func dumpFootprintForCaptureWithDiff(
 	if plan.jailed {
 		rootfs = filepath.Join(plan.jailRoot(), rootfsImageName)
 	}
-	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
+	if source, e := restoreReference(state.Config.Desired); e == nil && isOCICheckpointOrTemplateRef(source) {
 		rootfs = filepath.Join(filepath.Dir(rootfs), rootfsDeviceName)
 	}
 	info, err := statFn(rootfs)
@@ -472,7 +472,7 @@ func dumpFootprintForCaptureWithDiff(
 	}
 	rootBytes := info.Size()
 	memBytes = int64(mib) << 20
-	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
+	if source, e := restoreReference(state.Config.Desired); e == nil && isOCICheckpointOrTemplateRef(source) {
 		// Frozen upper extents, snapfiles and compressed output are staged;
 		// remote parent data is never materialized in local scratch space.
 		home := filepath.Join(ociRoot, "sandboxes", plan.sandboxID, "upper")
@@ -924,7 +924,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	if err != nil {
 		return 0, err
 	}
-	isOCI := strings.HasPrefix(sourceRef, ocitemplate.Prefix)
+	isOCI := isOCICheckpointOrTemplateRef(sourceRef)
 	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, isOCI)
 	if err != nil {
 		return 0, err
@@ -1475,7 +1475,7 @@ func consumeDirtyTrackingForSnapshotWithEpoch(sandboxDir string, state *SandboxS
 func readSourceManifest(stateRoot, ociRoot, image, sandboxID string) ([]byte, error) {
 	var payload []byte
 	var err error
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
+	if isOCICheckpointOrTemplateRef(image) {
 		payload, err = readPreparedOCIManifest(ociRoot, sandboxID)
 	} else {
 		payload, err = os.ReadFile(cachedManifestPath(stateRoot, image))

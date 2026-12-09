@@ -29,7 +29,49 @@ import (
 	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
-const Prefix = "oci://"
+const (
+	Prefix                      = "oci://"
+	ProvisionalCheckpointPrefix = "oci-provisional://"
+)
+
+// ProvisionalCheckpointRef builds the local-only provisional checkpoint URI
+// returned while background fsb-vm pack and PreparePublish are still running.
+// Embedding destination (<registry>/<repository>:<snapshotID>) lets the
+// reconciler probe the remote OCI registry if the producing Pod is lost after
+// PushPrepared commits but before Succeeded is observed.
+func ProvisionalCheckpointRef(podUID, destination string) string {
+	scope := strings.TrimSpace(podUID)
+	if scope == "" {
+		scope = "local"
+	}
+	return ProvisionalCheckpointPrefix + scope + "/" + strings.TrimPrefix(strings.TrimSpace(destination), Prefix)
+}
+
+func IsProvisionalCheckpointRef(ref string) bool {
+	return strings.HasPrefix(ref, ProvisionalCheckpointPrefix)
+}
+
+// ParseProvisionalCheckpointRef parses a provisional checkpoint URI of the form
+// oci-provisional://<podUID>/<registry>/<repository>:<snapshotID>.
+func ParseProvisionalCheckpointRef(ref string) (podUID, destination, snapshotID string, ok bool) {
+	if !IsProvisionalCheckpointRef(ref) {
+		return "", "", "", false
+	}
+	rest := strings.TrimPrefix(ref, ProvisionalCheckpointPrefix)
+	podUID, rawDest, found := strings.Cut(rest, "/")
+	if !found || podUID == "" || rawDest == "" || strings.ContainsAny(podUID, " \t\r\n") {
+		return "", "", "", false
+	}
+	parsed, err := registry.ParseReference(rawDest)
+	if err != nil || parsed.Reference == "" || strings.HasPrefix(parsed.Reference, "sha256:") {
+		return "", "", "", false
+	}
+	canonical := parsed.Registry + "/" + parsed.Repository + ":" + parsed.Reference
+	if rawDest != canonical || validatePairID(parsed.Reference) != nil {
+		return "", "", "", false
+	}
+	return podUID, canonical, parsed.Reference, true
+}
 
 type Pair struct {
 	Rootfs    string          `json:"rootfs"`
@@ -146,6 +188,83 @@ func ResolveNamed(ctx context.Context, ref registry.Reference, repo MetadataRepo
 		return nil, err
 	}
 	return resolveArtifact(ctx, ref, repo, true)
+}
+
+// ProbeProvisionalCheckpoint checks whether a provisional checkpoint's
+// destination (<registry>/<repository>:<snapshotID>) has already been committed
+// to the remote registry for the expected owner, verifying both the snapfiles
+// owner annotations and the paired rootfs manifest. Returns the immutable
+// oci://...@sha256:... reference and encoded digest when found, or
+// (found=false, err=nil) when absent or owned by another sandbox.
+func ProbeProvisionalCheckpoint(
+	ctx context.Context,
+	destination, expectedSandboxUID, expectedNamespace, expectedSnapshotID string,
+	credentials CredentialFunc,
+	options ...RepositoryOption,
+) (immutableRef, artifactDigest string, found bool, err error) {
+	repo, ref, err := Repository(destination, credentials, options...)
+	if err != nil {
+		return "", "", false, err
+	}
+	return ProbeProvisionalCheckpointFrom(ctx, ref, repo, expectedSandboxUID, expectedNamespace, expectedSnapshotID)
+}
+
+// ProbeProvisionalCheckpointFrom probes a MetadataRepository for a published
+// checkpoint pair matching expectedSandboxUID, expectedNamespace, and
+// expectedSnapshotID.
+func ProbeProvisionalCheckpointFrom(
+	ctx context.Context,
+	ref registry.Reference,
+	repo MetadataRepository,
+	expectedSandboxUID, expectedNamespace, expectedSnapshotID string,
+) (immutableRef, artifactDigest string, found bool, err error) {
+	if strings.TrimSpace(expectedSandboxUID) == "" || strings.TrimSpace(expectedNamespace) == "" {
+		return "", "", false, nil
+	}
+	snapshotID := ref.Reference
+	if snapshotID == "" || strings.HasPrefix(snapshotID, "sha256:") || validatePairID(snapshotID) != nil {
+		return "", "", false, nil //nolint:nilerr // fail closed as absent on invalid snapshot tag
+	}
+	if expectedSnapshotID != "" && snapshotID != expectedSnapshotID {
+		return "", "", false, nil
+	}
+	desc, err := repo.Resolve(ctx, snapshotID+"_snapfiles")
+	if err != nil {
+		if errors.Is(err, errdef.ErrNotFound) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	if desc.MediaType != oci.MediaTypeImageManifest || desc.Digest.Validate() != nil || desc.Digest.Algorithm() != digest.SHA256 {
+		return "", "", false, nil //nolint:nilerr // fail closed as absent on unexpected remote descriptor
+	}
+	raw, err := fetchSmall(ctx, repo, desc)
+	if err != nil {
+		if errors.Is(err, errdef.ErrNotFound) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	var manifest oci.Manifest
+	if unmarshalErr := json.Unmarshal(raw, &manifest); unmarshalErr != nil {
+		return "", "", false, nil //nolint:nilerr // fail closed as absent on malformed remote manifest
+	}
+	if manifest.Config.MediaType != oci.MediaTypeImageConfig {
+		return "", "", false, nil
+	}
+	if manifest.Annotations[AnnotationSandboxUID] != expectedSandboxUID ||
+		manifest.Annotations[AnnotationNamespace] != expectedNamespace ||
+		manifest.Annotations[AnnotationCheckpointID] != snapshotID ||
+		manifest.Annotations[AnnotationTemplateID] != snapshotID {
+		return "", "", false, nil
+	}
+	if _, err := resolvePair(ctx, repo, ref, desc, manifest); err != nil {
+		if errors.Is(err, errdef.ErrNotFound) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	return Prefix + ref.Registry + "/" + ref.Repository + "@" + desc.Digest.String(), desc.Digest.Encoded(), true, nil
 }
 
 func resolvePublication(ctx context.Context, ref registry.Reference, repo MetadataRepository, named bool) (oci.Descriptor, string, error) {
