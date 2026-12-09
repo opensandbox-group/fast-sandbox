@@ -35,7 +35,7 @@ const (
 	// under high-frequency snapshots of the same base template. Retries
 	// (attempt > 1) and entries older than this interval always revalidate via
 	// Exists. Set to 0 to revalidate every cache-only hit on every PushPrepared.
-	confirmedRemoteBlobRevalidateInterval = 5 * time.Minute
+	confirmedRemoteBlobRevalidateInterval = 10 * time.Minute
 
 	// confirmedRemoteBlobCacheMaxEntries caps memory growth of the in-process
 	// confirmed-remote blob LRU cache. At ~150 bytes/entry, 4096 entries covers

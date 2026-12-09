@@ -996,7 +996,7 @@ func TestRevalidateInheritedBlobsEvictsConfirmedMissOnPartialFailure(t *testing.
 	require.NoError(t, err)
 	require.True(t, preparedCold.LocalConsumable)
 
-	// Advance past the 5m skip-revalidate window, delete layer 0 remotely, and
+	// Advance past the fresh skip-revalidate window, delete layer 0 remotely, and
 	// inject a 500 on layer 1 so probeExistsConcurrent fails after priming layer 0.
 	nowNano.Add(int64(confirmedRemoteBlobRevalidateInterval + time.Minute))
 	mu.Lock()
@@ -1121,7 +1121,7 @@ func TestPushPreparedFreshWindowSkipsRevalidationAndRevalidatesOnRetry(t *testin
 	_, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s0", []byte(`{}`), nil, "")
 	require.NoError(t, err)
 
-	// 1. Within the 5m fresh window (t = 2m): PushPrepared (attempt 1) skips inherited HEADs.
+	// 1. Within the fresh window (t = 2m): PushPrepared (attempt 1) skips inherited HEADs.
 	nowNano.Add(int64(2 * time.Minute))
 	preparedFresh, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
 	require.NoError(t, err)
@@ -1129,7 +1129,7 @@ func TestPushPreparedFreshWindowSkipsRevalidationAndRevalidatesOnRetry(t *testin
 	require.NoError(t, PushPrepared(ctx, preparedFresh, fixture.dir, nil))
 	require.Zero(t, inheritedHeads.Load(), "PushPrepared within fresh window must skip redundant inherited HEAD probes")
 
-	// 2. On retry (attempt 2) even within the 5m window: PushPrepared must revalidate all inherited layers.
+	// 2. On retry (attempt 2) even within the fresh window: PushPrepared must revalidate all inherited layers.
 	preparedRetry, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s2", []byte(`{}`), nil, "")
 	require.NoError(t, err)
 	manifestStatus.Store(http.StatusServiceUnavailable)
@@ -1140,7 +1140,7 @@ func TestPushPreparedFreshWindowSkipsRevalidationAndRevalidatesOnRetry(t *testin
 	require.NoError(t, PushPrepared(ctx, preparedRetry, fixture.dir, nil))
 	require.EqualValues(t, 4, inheritedHeads.Load(), "attempt 2 retry must revalidate inherited layers even within fresh window")
 
-	// 3. Past the 5m fresh window: attempt 1 revalidates all 4 inherited layers.
+	// 3. Past the fresh window: attempt 1 revalidates all 4 inherited layers.
 	nowNano.Add(int64(confirmedRemoteBlobRevalidateInterval + time.Second))
 	preparedStale, err := PreparePublishVerifiedStaging(ctx, fixture.dir, host+"/dst/snap:s3", []byte(`{}`), nil, "")
 	require.NoError(t, err)
