@@ -111,22 +111,60 @@ func (r *SandboxReconciler) checkpointPodLost(ctx context.Context, sandbox *apiv
 	return pod.UID != checkpoint.FastletPodUID || pod.DeletionTimestamp != nil, nil
 }
 
+func checkpointPublishLossSuperseded(sandbox, current *apiv1alpha2.Sandbox) bool {
+	if current.UID != sandbox.UID || current.DeletionTimestamp != nil || current.Status.Runtime.State == apiv1alpha2.RuntimeReady {
+		return true
+	}
+	// A Publishing pause reconcile pass that started under spec.state=Paused
+	// must not fail or clear a concurrent ResumeSandbox that already flipped
+	// spec.state=Running.
+	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused && current.Spec.State != apiv1alpha2.SandboxStatePaused {
+		return true
+	}
+	if sandbox.Status.Runtime.Checkpoint == nil {
+		return current.Status.Runtime.State != apiv1alpha2.RuntimePublishing || current.Status.Runtime.Checkpoint != nil
+	}
+	return !isPublishingCheckpoint(current.Status.Runtime.Checkpoint) ||
+		current.Status.Runtime.Checkpoint.CheckpointID != sandbox.Status.Runtime.Checkpoint.CheckpointID
+}
+
 func (r *SandboxReconciler) markCheckpointPublishLost(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, message string) error {
 	if message == "" {
 		message = "Producing Fastlet lost the publishing checkpoint before upload completed"
 	}
-	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
-	if envErr == nil && (envelope != nil || sandbox.Status.Placement.FastletName != "") {
-		cleared, clearErr := orchestrator.ClearAssignment(ctx, sandbox, false)
+	key := client.ObjectKeyFromObject(sandbox)
+	if orchestrator != nil && orchestrator.FastPathResumeActive(key) {
+		return nil
+	}
+	durable := r.durableClient(orchestrator)
+	var fresh apiv1alpha2.Sandbox
+	if err := durable.Get(ctx, key, &fresh); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if checkpointPublishLossSuperseded(sandbox, &fresh) {
+		return nil
+	}
+	envelope, envErr := assignment.AssignmentFromAnnotation(&fresh)
+	if envErr == nil && (envelope != nil || fresh.Status.Placement.FastletName != "") {
+		cleared, clearErr := orchestrator.ClearAssignment(ctx, &fresh, false)
 		if clearErr != nil {
 			return clearErr
 		}
-		sandbox = cleared
+		fresh = *cleared
 	}
-	return r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		setControllerStates(status, apiv1alpha2.RuntimeFailed, apiv1alpha2.DataPlaneUnavailable, message)
-		setSandboxReadyCondition(status, sandbox.Generation, ReasonCheckpointPublishLost, message)
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, ReasonCheckpointPublishLost, message)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if checkpointPublishLossSuperseded(sandbox, &current) {
+			return nil
+		}
+		setControllerStates(&current.Status, apiv1alpha2.RuntimeFailed, apiv1alpha2.DataPlaneUnavailable, message)
+		setSandboxReadyCondition(&current.Status, current.Generation, ReasonCheckpointPublishLost, message)
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, ReasonCheckpointPublishLost, message)
+		current.Status.ObservedGeneration = current.Generation
+		return durable.Status().Update(ctx, &current)
 	})
 }
 
@@ -579,27 +617,63 @@ func cleanupCheckpointTaskBestEffort(ctx context.Context, orchestrator *orchestr
 	}
 }
 
+func canFinalizePublishedPause(sandbox, current *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus) bool {
+	envelope, err := assignment.AssignmentFromAnnotation(current)
+	if err != nil || envelope != nil {
+		return false
+	}
+	return current.UID == sandbox.UID && current.DeletionTimestamp == nil &&
+		current.Spec.State == apiv1alpha2.SandboxStatePaused &&
+		current.Status.Runtime.Checkpoint != nil &&
+		current.Status.Runtime.Checkpoint.CheckpointID == checkpoint.CheckpointID &&
+		(current.Status.Runtime.State == apiv1alpha2.RuntimePublishing || current.Status.Runtime.State == apiv1alpha2.RuntimePaused)
+}
+
 func (r *SandboxReconciler) finalizePublishedPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus, observed *fastletapi.SnapshotStatus) (ctrl.Result, error) {
-	if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		if status.Runtime.Checkpoint != nil && status.Runtime.Checkpoint.CheckpointID == checkpoint.CheckpointID {
-			status.Runtime.Checkpoint.PublishState = apiv1alpha2.CheckpointPublishStatePublished
-			if observed != nil {
-				if observed.ManifestRef != "" {
-					status.Runtime.Checkpoint.ManifestRef = observed.ManifestRef
-				}
-				if observed.ArtifactDigest != "" {
-					status.Runtime.Checkpoint.ArtifactDigest = observed.ArtifactDigest
-				}
-				if observed.SizeBytes > 0 {
-					status.Runtime.Checkpoint.SizeBytes = observed.SizeBytes
-				}
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	committed := false
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				committed = false
+				return nil
+			}
+			return err
+		}
+		// Never overwrite a concurrent ResumeSandbox (or reset) that already
+		// flipped spec.state=Running, assigned a Fastlet, or cleared the checkpoint.
+		if !canFinalizePublishedPause(sandbox, &current, checkpoint) {
+			committed = false
+			return nil
+		}
+		current.Status.Runtime.Checkpoint.PublishState = apiv1alpha2.CheckpointPublishStatePublished
+		if observed != nil {
+			if observed.ManifestRef != "" {
+				current.Status.Runtime.Checkpoint.ManifestRef = observed.ManifestRef
+			}
+			if observed.ArtifactDigest != "" {
+				current.Status.Runtime.Checkpoint.ArtifactDigest = observed.ArtifactDigest
+			}
+			if observed.SizeBytes > 0 {
+				current.Status.Runtime.Checkpoint.SizeBytes = observed.SizeBytes
 			}
 		}
-		setControllerStates(status, apiv1alpha2.RuntimePaused, apiv1alpha2.DataPlaneUnavailable, pausedResumeMessage)
-		setSandboxReadyCondition(status, sandbox.Generation, "Suspended", pausedResumeMessage)
-		setSandboxSuspendedCondition(status, sandbox.Generation, true, "CheckpointPublished", pausedResumeMessage)
+		setControllerStates(&current.Status, apiv1alpha2.RuntimePaused, apiv1alpha2.DataPlaneUnavailable, pausedResumeMessage)
+		setSandboxReadyCondition(&current.Status, current.Generation, "Suspended", pausedResumeMessage)
+		setSandboxSuspendedCondition(&current.Status, current.Generation, true, "CheckpointPublished", pausedResumeMessage)
+		current.Status.ObservedGeneration = current.Generation
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		committed = true
+		return nil
 	}); err != nil {
 		return ctrl.Result{}, err
+	}
+	if !committed {
+		return ctrl.Result{Requeue: true}, nil
 	}
 	cleanupCheckpointTaskBestEffort(ctx, orchestrator, sandbox, checkpoint.CheckpointID, "Checkpoint task cleanup deferred")
 	klog.FromContext(ctx).Info("publishing checkpoint upload succeeded; sandbox paused",

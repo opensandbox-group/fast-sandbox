@@ -103,6 +103,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing && sandbox.Status.Runtime.Checkpoint != nil {
 		return r.releasePausedRuntime(ctx, orchestrator, &sandbox, sandbox.Status.Runtime.Checkpoint.CheckpointID)
 	}
+	if orchestrator.FastPathResumeActive(request.NamespacedName) {
+		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+	}
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused {
 		if released, relErr := r.releaseSatisfiedPlacementAffinity(ctx, &sandbox); relErr != nil {
 			return ctrl.Result{}, relErr
@@ -664,7 +667,8 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 			return ctrl.Result{Requeue: true}, nil
 		}
 	} else {
-		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) {
+		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) ||
+			orchestrator.FastPathResumeActive(client.ObjectKeyFromObject(assigned)) {
 			return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 		}
 		if isSupersededDetachedCheckpoint(assigned, observed.ActiveCheckpointUID) {

@@ -64,9 +64,13 @@ type FastPathServiceClient interface {
 	// observed via GetSandbox. Pause is a desired state, not a one-shot
 	// object: replaying the call with the same effect is idempotent.
 	PauseSandbox(ctx context.Context, in *PauseSandboxRequest, opts ...grpc.CallOption) (*PauseSandboxResponse, error)
-	// ResumeSandbox flips the desired state back to Running and schedules the
-	// checkpointed Sandbox again, possibly on another Fastlet. Completion
-	// (runtime_state READY) is observed via GetSandbox.
+	// ResumeSandbox validates placement, atomically persists spec.state=Running
+	// with the new durable assignment, and drives Fastlet restore synchronously
+	// with READY completion. Warm or local-cache hits return runtime_state READY
+	// directly (with checkpoint cleared); cold cross-host restores that require
+	// remote artifact delivery return runtime_state RESUMING so callers can poll
+	// GetSandbox without blocking on multi-GiB transfers. Before runtime release
+	// it cancels the pause, and replaying an effective resume is idempotent.
 	ResumeSandbox(ctx context.Context, in *ResumeSandboxRequest, opts ...grpc.CallOption) (*ResumeSandboxResponse, error)
 	// InvokeHandlerAction relays an opaque payload to a Pool-declared Action
 	// Handler of the Sandbox's Pool through the hosting Fastlet, and returns
@@ -272,9 +276,13 @@ type FastPathServiceServer interface {
 	// observed via GetSandbox. Pause is a desired state, not a one-shot
 	// object: replaying the call with the same effect is idempotent.
 	PauseSandbox(context.Context, *PauseSandboxRequest) (*PauseSandboxResponse, error)
-	// ResumeSandbox flips the desired state back to Running and schedules the
-	// checkpointed Sandbox again, possibly on another Fastlet. Completion
-	// (runtime_state READY) is observed via GetSandbox.
+	// ResumeSandbox validates placement, atomically persists spec.state=Running
+	// with the new durable assignment, and drives Fastlet restore synchronously
+	// with READY completion. Warm or local-cache hits return runtime_state READY
+	// directly (with checkpoint cleared); cold cross-host restores that require
+	// remote artifact delivery return runtime_state RESUMING so callers can poll
+	// GetSandbox without blocking on multi-GiB transfers. Before runtime release
+	// it cancels the pause, and replaying an effective resume is idempotent.
 	ResumeSandbox(context.Context, *ResumeSandboxRequest) (*ResumeSandboxResponse, error)
 	// InvokeHandlerAction relays an opaque payload to a Pool-declared Action
 	// Handler of the Sandbox's Pool through the hosting Fastlet, and returns

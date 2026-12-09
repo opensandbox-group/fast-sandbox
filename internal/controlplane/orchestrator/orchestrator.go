@@ -100,6 +100,8 @@ type Orchestrator struct {
 	activeCreates                 map[types.NamespacedName]int
 	activePausesMu                sync.Mutex
 	activePauses                  map[types.NamespacedName]int
+	activeResumesMu               sync.Mutex
+	activeResumes                 map[types.NamespacedName]int
 }
 
 // RuntimeParameters are used only by the declarative Controller to validate a
