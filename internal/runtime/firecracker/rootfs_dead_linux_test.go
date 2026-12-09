@@ -47,8 +47,12 @@ func TestPIDLessOverrideLauncherCrash(t *testing.T) {
 			cfg := firecrackerConfigForTest(t, stateRoot)
 			netCfg := fastletnetwork.DefaultConfig(4, pod)
 			netCfg.StateRoot = filepath.Join(stateRoot, "network")
+			netCfg.NetNSRoot = filepath.Join(stateRoot, "netns")
+			netCfg.HostNetNSRoot = filepath.Join(stateRoot, "host-netns")
 			manager, err := fastletnetwork.NewManager(netCfg, &fakeNetworkDriver{}, newMemoryStateStore())
 			require.NoError(t, err)
+			require.NoError(t, manager.Initialize(t.Context()))
+			t.Cleanup(func() { require.NoError(t, manager.Close(context.Background())) })
 			assembled, err := OpenBackend(t.Context(), BackendConfig{
 				Profile: runtimecatalog.RuntimeProfile{
 					Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &cfg,
