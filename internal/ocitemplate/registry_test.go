@@ -276,7 +276,7 @@ func TestPublishResolveMetadataOnly(t *testing.T) {
 	require.True(t, present)
 	// A parent blob missing in both repositories cannot be inherited.
 	missing := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, []byte("missing parent"))
-	_, err = inheritBlob(context.Background(), copied, missing, strings.TrimPrefix(server.URL, "https://")+"/absent/base", "rootfs", nil)
+	_, err = inheritBlob(context.Background(), copied, missing, strings.TrimPrefix(server.URL, "https://")+"/absent/base", "rootfs", nil, "", nil)
 	require.Error(t, err)
 	// A corrupted local blob must not publish a new template commit point.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "blobs/sha256", layer.Digest.Encoded()), []byte("broken"), 0640))
@@ -949,7 +949,9 @@ func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t 
 		require.ErrorContains(t, err, "blob digest/size mismatch")
 	})
 
-	t.Run("inherited-local-cache-still-verifies-sha256", func(t *testing.T) {
+	t.Run("inherited-local-cache-verifies-unattested-sha256-and-excludes-config", func(t *testing.T) {
+		defaultConfirmedRemoteBlobCache.Reset()
+		defaultVerifiedLocalBlobCache.Reset()
 		dir := localPairFixture(t)
 		layerData := []byte("snapshot data")
 		layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
@@ -963,8 +965,44 @@ func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t 
 		require.NoError(t, os.MkdirAll(filepath.Dir(cachedPath), 0o700))
 		require.NoError(t, os.WriteFile(cachedPath, []byte("CORRUPTED!!!!"), 0o600))
 
-		prepared, err := PreparePublishVerifiedStaging(ctx, dir, host+"/ns/parent:child", []byte(`{}`), nil, localCache)
+		// Both PreparePublish and PreparePublishVerifiedStaging must reject an
+		// unattested same-sized corrupted file in localBlobCacheDir via SHA-256.
+		preparedFull, err := PreparePublish(ctx, dir, host+"/ns/parent:child-full", []byte(`{}`), nil, localCache)
 		require.NoError(t, err)
-		require.False(t, prepared.LocalConsumable, "corrupted shared blob cache entry must still fail SHA-256 verification")
+		require.False(t, preparedFull.LocalConsumable, "PreparePublish must fail SHA-256 verification on corrupted local cache entry")
+
+		preparedFast, err := PreparePublishVerifiedStaging(ctx, dir, host+"/ns/parent:child-fast", []byte(`{}`), nil, localCache)
+		require.NoError(t, err)
+		require.False(t, preparedFast.LocalConsumable, "PreparePublishVerifiedStaging must fail SHA-256 verification on unattested corrupted local cache entry")
+		require.Error(t, PushPrepared(ctx, preparedFast, dir, nil), "PushPrepared must refuse to upload corrupted local cache entry")
+
+		// Wrong size in localBlobCacheDir is rejected.
+		require.NoError(t, os.WriteFile(cachedPath, []byte("short"), 0o600))
+		preparedBadSize, err := PreparePublishVerifiedStaging(ctx, dir, host+"/ns/parent:child-size", []byte(`{}`), nil, localCache)
+		require.NoError(t, err)
+		require.False(t, preparedBadSize.LocalConsumable)
+
+		// Non-layer config blobs must never be satisfied from localBlobCacheDir.
+		// Use a fresh empty registry so earlier subtests' config blob uploads are absent.
+		cfgServer := httptest.NewTLSServer(registrytest.New())
+		defer cfgServer.Close()
+		prevClient := retry.DefaultClient
+		retry.DefaultClient = cfgServer.Client()
+		defer func() { retry.DefaultClient = prevClient }()
+		cfgHost := strings.TrimPrefix(cfgServer.URL, "https://")
+
+		cfgData := []byte(`{"architecture":"amd64","os":"linux"}`)
+		cfgDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageConfig, cfgData)
+		cfgDir := localPairFixture(t)
+		require.NoError(t, os.Remove(filepath.Join(cfgDir, "blobs/sha256", cfgDesc.Digest.Encoded())))
+		rawCfgSources, err := json.Marshal(map[string]string{cfgDesc.Digest.String(): cfgHost + "/ns/parent-cfg"})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(cfgDir, RemoteSourcesName), rawCfgSources, 0o600))
+		cachedCfgPath := filepath.Join(localCache, "sha256", cfgDesc.Digest.Encoded())
+		require.NoError(t, os.WriteFile(cachedCfgPath, cfgData, 0o600))
+
+		preparedCfg, err := PreparePublishVerifiedStaging(ctx, cfgDir, cfgHost+"/ns/parent-cfg:child-cfg", []byte(`{}`), nil, localCache)
+		require.NoError(t, err)
+		require.False(t, preparedCfg.LocalConsumable, "non-layer config blobs must remain excluded from localBlobCacheDir")
 	})
 }

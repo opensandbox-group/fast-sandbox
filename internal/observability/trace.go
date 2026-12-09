@@ -135,8 +135,8 @@ func IdentityFromContext(ctx context.Context) Identity {
 
 // WithIdentity enriches both the active span and the logger stored in context.
 func WithIdentity(ctx context.Context, identity Identity) context.Context {
-	update := identity
-	if existing, ok := ctx.Value(identityContextKey{}).(Identity); ok {
+	existing, hasExisting := ctx.Value(identityContextKey{}).(Identity)
+	if hasExisting {
 		identity = mergeIdentity(existing, identity)
 	}
 	attributes, _ := identityFields(identity)
@@ -144,7 +144,9 @@ func WithIdentity(ctx context.Context, identity Identity) context.Context {
 		trace.SpanFromContext(ctx).SetAttributes(attributes...)
 	}
 	ctx = context.WithValue(ctx, identityContextKey{}, identity)
-	_, values := identityFields(update)
+	// Append only newly added or changed fields to klog so nested WithIdentity
+	// calls across RPC, manager, and runtime layers do not emit duplicate keys.
+	_, values := identityFields(diffIdentity(existing, identity))
 	if len(values) > 0 {
 		ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues(values...))
 	}
@@ -275,4 +277,36 @@ func mergeIdentity(existing, update Identity) Identity {
 		update.TargetPort = existing.TargetPort
 	}
 	return update
+}
+
+func diffIdentity(existing, merged Identity) Identity {
+	var diff Identity
+	if merged.RequestID != existing.RequestID {
+		diff.RequestID = merged.RequestID
+	}
+	if merged.Namespace != existing.Namespace {
+		diff.Namespace = merged.Namespace
+	}
+	if merged.SandboxName != existing.SandboxName {
+		diff.SandboxName = merged.SandboxName
+	}
+	if merged.SandboxUID != existing.SandboxUID {
+		diff.SandboxUID = merged.SandboxUID
+	}
+	if merged.FastletPodUID != existing.FastletPodUID {
+		diff.FastletPodUID = merged.FastletPodUID
+	}
+	if merged.InstanceGeneration != existing.InstanceGeneration {
+		diff.InstanceGeneration = merged.InstanceGeneration
+	}
+	if merged.AssignmentAttempt != existing.AssignmentAttempt {
+		diff.AssignmentAttempt = merged.AssignmentAttempt
+	}
+	if merged.RouteGeneration != existing.RouteGeneration {
+		diff.RouteGeneration = merged.RouteGeneration
+	}
+	if merged.TargetPort != existing.TargetPort {
+		diff.TargetPort = merged.TargetPort
+	}
+	return diff
 }

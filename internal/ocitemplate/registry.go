@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -241,12 +243,17 @@ type PreparedPublish struct {
 	ArtifactDigest  string
 	LocalConsumable bool
 
-	destination       string
-	ref               registry.Reference
-	options           []RepositoryOption
-	localBlobCacheDir string
-	sources           map[string]string
-	images            []preparedImage
+	destination                string
+	ref                        registry.Reference
+	options                    []RepositoryOption
+	localBlobCacheDir          string
+	sources                    map[string]string
+	images                     []preparedImage
+	liveConfirmedBlobs         map[digest.Digest]struct{}
+	preparedPlainHTTP          bool
+	preparedCredFingerprint    [32]byte
+	preparedHasCredFingerprint bool
+	pushAttempts               atomic.Int32
 }
 
 type preparedImage struct {
@@ -297,8 +304,10 @@ func PreparePublish(ctx context.Context, dir, destination string, metadata []byt
 }
 
 // PreparePublishVerifiedStaging matches PreparePublish for private staging dirs
-// freshly hashed by fsb-vm pack, checking regular-file type and size only;
-// localBlobCacheDir entries and PushPrepared uploads remain digest-verified.
+// freshly hashed by fsb-vm pack, checking regular-file type and size only for
+// staging blobs and process-verified localBlobCacheDir inodes; unattested
+// localBlobCacheDir files, PreparePublish, and PushPrepared uploads remain
+// SHA-256 digest-verified.
 func PreparePublishVerifiedStaging(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, localBlobCacheDir string, options ...RepositoryOption) (*PreparedPublish, error) {
 	return preparePublish(ctx, dir, destination, metadata, credentials, localBlobCacheDir, true, false, options...)
 }
@@ -310,6 +319,11 @@ func preparePublish(ctx context.Context, dir, destination string, metadata []byt
 	}
 	if strings.HasPrefix(ref.Reference, "sha256:") {
 		return nil, fmt.Errorf("publish destination must have a tag")
+	}
+	var credFP [32]byte
+	hasCredFP := false
+	if evaluateLocal {
+		credFP, hasCredFP = destinationCredFingerprint(ctx, ref, credentials)
 	}
 	var index struct {
 		Images []localImage `json:"images"`
@@ -344,28 +358,11 @@ func preparePublish(ctx context.Context, dir, destination string, metadata []byt
 		if !strings.HasSuffix(root.Name, "_rootfs") || annotations[AnnotationSandboxUID] != "" {
 			return nil, errors.New("single-image OCI artifacts require an unowned RootfsOnly rootfs")
 		}
-		return prepareRootfsMetadataImage(ctx, repo, ref, destination, dir, root, sources, localBlobCacheDir, evaluateLocal, verifyStagingDigest, options)
+		return prepareRootfsMetadataImage(ctx, repo, ref, destination, dir, root, sources, localBlobCacheDir, evaluateLocal, verifyStagingDigest, credFP, hasCredFP, options)
 	}
-	var root, snap *localImage
-	for i := range index.Images {
-		image := &index.Images[i]
-		switch {
-		case strings.HasSuffix(image.Name, "_rootfs"):
-			if root != nil {
-				return nil, fmt.Errorf("duplicate rootfs image")
-			}
-			root = image
-		case strings.HasSuffix(image.Name, "_snapfiles"):
-			if snap != nil {
-				return nil, fmt.Errorf("duplicate snapfiles image")
-			}
-			snap = image
-		default:
-			return nil, fmt.Errorf("unknown pair image %q", image.Name)
-		}
-	}
-	if root == nil || snap == nil {
-		return nil, fmt.Errorf("template requires rootfs and snapfiles")
+	root, snap, err := selectPairImages(index.Images)
+	if err != nil {
+		return nil, err
 	}
 	rootPrepared, err := prepareLocalImage(repo, dir, ref.Reference, *root, map[string]string{AnnotationTemplateID: ref.Reference})
 	if err != nil {
@@ -376,7 +373,7 @@ func preparePublish(ctx context.Context, dir, destination string, metadata []byt
 		return nil, err
 	}
 	images := []preparedImage{rootPrepared, snapPrepared}
-	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir, evaluateLocal, verifyStagingDigest)
+	localConsumable, requiredLocalBlobs, liveConfirmed, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir, evaluateLocal, verifyStagingDigest, credFP, hasCredFP)
 	if err != nil {
 		return nil, err
 	}
@@ -394,15 +391,28 @@ func preparePublish(ctx context.Context, dir, destination string, metadata []byt
 			},
 			RequiredLocalBlobs: requiredLocalBlobs,
 		},
-		ArtifactDigest:    snapPrepared.desc.Digest.Encoded(),
-		LocalConsumable:   localConsumable,
-		destination:       destination,
-		ref:               ref,
-		options:           append([]RepositoryOption(nil), options...),
-		localBlobCacheDir: localBlobCacheDir,
-		sources:           sources,
-		images:            images,
+		ArtifactDigest:             snapPrepared.desc.Digest.Encoded(),
+		LocalConsumable:            localConsumable,
+		destination:                destination,
+		ref:                        ref,
+		options:                    append([]RepositoryOption(nil), options...),
+		localBlobCacheDir:          localBlobCacheDir,
+		sources:                    sources,
+		images:                     images,
+		liveConfirmedBlobs:         liveConfirmed,
+		preparedPlainHTTP:          repo.PlainHTTP,
+		preparedCredFingerprint:    credFP,
+		preparedHasCredFingerprint: hasCredFP,
 	}, nil
+}
+
+func shouldReuseLiveConfirmedBlobs(prepared *PreparedPublish, repo *remote.Repository, credFP [32]byte, hasCredFP bool, attempt int32) bool {
+	return attempt == 1 &&
+		len(prepared.liveConfirmedBlobs) > 0 &&
+		prepared.preparedPlainHTTP == repo.PlainHTTP &&
+		prepared.preparedHasCredFingerprint &&
+		hasCredFP &&
+		prepared.preparedCredFingerprint == credFP
 }
 
 // PushPrepared uploads the blobs and exact pre-encoded manifests produced by PreparePublish.
@@ -424,14 +434,72 @@ func PushPrepared(ctx context.Context, prepared *PreparedPublish, dir string, cr
 		attribute.String("fast_sandbox.oci_repository", ref.Repository),
 		attribute.Int("fast_sandbox.oci_image_count", len(prepared.images)),
 	)
+	attempt := prepared.pushAttempts.Add(1)
+	credFP, hasCredFP := destinationCredFingerprint(ctx, ref, credentials)
+	state := &pushBlobState{
+		credFingerprint:    credFP,
+		hasCredFingerprint: hasCredFP,
+		confirmedExists:    make(map[digest.Digest]struct{}),
+		confirmedMissing:   make(map[digest.Digest]struct{}),
+	}
+	var skippedExists []digest.Digest
+	if shouldReuseLiveConfirmedBlobs(prepared, repo, credFP, hasCredFP, attempt) {
+		for sum := range prepared.liveConfirmedBlobs {
+			state.confirmedExists[sum] = struct{}{}
+			skippedExists = append(skippedExists, sum)
+		}
+	}
+	if attempt == 1 && hasCredFP {
+		skippedExists = append(skippedExists, seedFreshConfirmedInheritedBlobs(repo, prepared.images, prepared.sources, state)...)
+	}
+	if err := revalidateInheritedBlobs(ctx, repo, dir, prepared.images, prepared.sources, state); err != nil {
+		return err
+	}
 	var stats ociPushStats
 	for _, image := range prepared.images {
-		if err := pushPreparedImage(ctx, repo, dir, image, prepared.sources, credentials, prepared.localBlobCacheDir, &stats); err != nil {
+		if err := pushPreparedImage(ctx, repo, dir, image, prepared.sources, credentials, prepared.localBlobCacheDir, state, &stats); err != nil {
+			if len(skippedExists) > 0 && isBlobOrManifestRejected(err) {
+				for _, sum := range skippedExists {
+					defaultConfirmedRemoteBlobCache.Delete(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFP, sum))
+				}
+			}
 			return err
 		}
 	}
 	stats.recordOn(parentSpan)
 	return nil
+}
+
+func seedFreshConfirmedInheritedBlobs(repo *remote.Repository, images []preparedImage, sources map[string]string, state *pushBlobState) []digest.Digest {
+	if state == nil || !state.hasCredFingerprint || len(sources) == 0 || confirmedRemoteBlobRevalidateInterval <= 0 {
+		return nil
+	}
+	var skipped []digest.Digest
+	consider := func(desc oci.Descriptor) {
+		if desc.Digest.Algorithm() != digest.SHA256 || desc.Digest.Validate() != nil {
+			return
+		}
+		if _, ok := state.confirmedExists[desc.Digest]; ok || sources[desc.Digest.String()] == "" {
+			return
+		}
+		key := makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, state.credFingerprint, desc.Digest)
+		if defaultConfirmedRemoteBlobCache.HasFresh(key, confirmedRemoteBlobRevalidateInterval) {
+			state.confirmedExists[desc.Digest] = struct{}{}
+			skipped = append(skipped, desc.Digest)
+		}
+	}
+	for _, image := range images {
+		consider(image.manifest.Config)
+		for _, layer := range image.manifest.Layers {
+			consider(layer)
+		}
+	}
+	return skipped
+}
+
+func isBlobOrManifestRejected(err error) bool {
+	var response *errcode.ErrorResponse
+	return errors.As(err, &response) && (response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusNotFound)
 }
 
 // ValidateDigestReference binds a checkpoint's immutable address to its durable
@@ -487,43 +555,125 @@ func recordBlobTransferEvent(ctx context.Context, role, action string, desc oci.
 	))
 }
 
-// inheritBlob avoids downloading the parent's rootfs to local checkpoint
-// staging. Already present blobs need no transfer; registry mounts avoid the
-// first cross-repository transfer when supported. ORAS streams on mount fallback.
-func inheritBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source, role string, credentials CredentialFunc) (bool, error) {
-	exists, err := destination.Blobs().Exists(ctx, desc)
-	if err != nil || exists {
-		return false, err
+// inheritBlob ensures an inherited layer exists in destination without
+// downloading it into local staging. Already-confirmed blobs skip network I/O;
+// otherwise it checks Exists, attempts metadata-only cross-repo Mount before
+// uploading from localBlobCacheDir, and falls back to streaming from source.
+func inheritBlob(
+	ctx context.Context,
+	destination *remote.Repository,
+	desc oci.Descriptor,
+	source, role string,
+	credentials CredentialFunc,
+	localBlobCacheDir string,
+	state *pushBlobState,
+) (blobPushOutcome, error) {
+	if state != nil {
+		if _, ok := state.confirmedExists[desc.Digest]; ok {
+			return blobPushInherited, nil
+		}
 	}
-	from, parsed, err := Repository(source+"@"+desc.Digest.String(), credentials, WithPlainHTTP(destination.PlainHTTP))
+	if state == nil || !state.isConfirmedMissing(desc.Digest) {
+		exists, err := destination.Blobs().Exists(ctx, desc)
+		if err != nil {
+			return 0, err
+		}
+		if exists {
+			state.recordRemoteConfirmed(destination, desc.Digest)
+			return blobPushInherited, nil
+		}
+		state.recordRemoteMissing(destination, desc.Digest)
+	}
+	parsed, err := registry.ParseReference(strings.TrimPrefix(source, Prefix) + "@" + desc.Digest.String())
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	getContent := func() (io.ReadCloser, error) { return from.Blobs().Fetch(ctx, desc) }
-	if parsed.Registry == destination.Reference.Registry {
-		err = destination.Mount(ctx, desc, parsed.Repository, getContent)
-		if err == nil {
-			return false, nil
+	var mountErr error
+	if parsed.Registry == destination.Reference.Registry && parsed.Repository != destination.Reference.Repository {
+		// Attempt metadata-only cross-repo Mount before uploading from
+		// localBlobCacheDir so locally cached base/parent layers do not
+		// trigger unnecessary network uploads when the source repo has them.
+		mountErr = destination.Mount(ctx, desc, parsed.Repository, refuseMountStream)
+		if mountErr == nil {
+			state.recordRemoteConfirmed(destination, desc.Digest)
+			return blobPushInherited, nil
 		}
-		// A destination writer may lack source-read permission. Some registries
-		// reject the mount instead of offering an upload; stream with the two
-		// separate accounts in that case.
-		var response *errcode.ErrorResponse
-		if !errors.As(err, &response) || (response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden) {
-			return false, err
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
 		}
+	}
+	if localBlobCacheDir != "" {
+		pushed, localErr := pushBlobFromLocalCache(ctx, destination, localBlobCacheDir, desc, role)
+		if localErr != nil {
+			return 0, localErr
+		}
+		if pushed {
+			state.recordRemoteConfirmed(destination, desc.Digest)
+			return blobPushUploaded, nil
+		}
+	}
+	if mountErr != nil && !canFallbackFromMountError(mountErr) {
+		return 0, mountErr
+	}
+	if err := streamInheritedBlob(ctx, destination, desc, source, role, credentials); err != nil {
+		return 0, err
+	}
+	state.recordRemoteConfirmed(destination, desc.Digest)
+	return blobPushUploaded, nil
+}
+
+func streamInheritedBlob(ctx context.Context, destination *remote.Repository, desc oci.Descriptor, source, role string, credentials CredentialFunc) error {
+	from, _, err := Repository(source+"@"+desc.Digest.String(), credentials, WithPlainHTTP(destination.PlainHTTP))
+	if err != nil {
+		return err
 	}
 	started := time.Now()
-	stream, err := getContent()
+	stream, err := from.Blobs().Fetch(ctx, desc)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer stream.Close()
 	if err := destination.Blobs().Push(ctx, desc, stream); err != nil {
-		return false, err
+		return err
 	}
 	recordBlobTransferEvent(ctx, role, "streamed", desc, time.Since(started))
-	return true, nil
+	return nil
+}
+
+func canFallbackFromMountError(err error) bool {
+	if errors.Is(err, errMountRequiresStream) {
+		return true
+	}
+	// A destination writer may lack source-read permission. Some registries
+	// reject the mount instead of offering an upload; stream with the two
+	// separate accounts in that case.
+	var response *errcode.ErrorResponse
+	return errors.As(err, &response) && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden)
+}
+
+func selectPairImages(images []localImage) (*localImage, *localImage, error) {
+	var root, snap *localImage
+	for i := range images {
+		image := &images[i]
+		switch {
+		case strings.HasSuffix(image.Name, "_rootfs"):
+			if root != nil {
+				return nil, nil, fmt.Errorf("duplicate rootfs image")
+			}
+			root = image
+		case strings.HasSuffix(image.Name, "_snapfiles"):
+			if snap != nil {
+				return nil, nil, fmt.Errorf("duplicate snapfiles image")
+			}
+			snap = image
+		default:
+			return nil, nil, fmt.Errorf("unknown pair image %q", image.Name)
+		}
+	}
+	if root == nil || snap == nil {
+		return nil, nil, fmt.Errorf("template requires rootfs and snapfiles")
+	}
+	return root, snap, nil
 }
 
 type localImage struct {
@@ -631,50 +781,180 @@ func collectUniquePublishDescriptors(images []preparedImage) ([]publishBlobDescr
 	return descriptors, nil
 }
 
-func preparePublishBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, localBlobCacheDir string, evaluateLocal, verifyStagingDigest bool) (bool, []string, error) {
+type blobProbeOutcome struct {
+	consumable    bool
+	requiresLocal bool
+	liveConfirmed bool
+}
+
+type pendingBlobProbe struct {
+	index  int
+	item   publishBlobDescriptor
+	source string
+}
+
+func preparePublishBlobs(
+	ctx context.Context,
+	repo *remote.Repository,
+	dir string,
+	images []preparedImage,
+	sources map[string]string,
+	localBlobCacheDir string,
+	evaluateLocal, verifyStagingDigest bool,
+	credFingerprint [32]byte,
+	useRemoteCache bool,
+) (bool, []string, map[digest.Digest]struct{}, error) {
 	descriptors, err := collectUniquePublishDescriptors(images)
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	if !evaluateLocal {
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
-	localConsumable := true
-	var requiredLocalBlobs []string
-	for _, item := range descriptors {
-		blobPath := filepath.Join(dir, "blobs/sha256", item.desc.Digest.Encoded())
-		var err error
-		if verifyStagingDigest {
-			err = verifyLocalBlobFile(blobPath, item.desc)
-		} else {
-			err = verifyLocalBlobMeta(blobPath, item.desc)
+	outcomes, pending, err := classifyPublishBlobs(repo, dir, descriptors, sources, localBlobCacheDir, verifyStagingDigest, credFingerprint, useRemoteCache)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	if !probePendingBlobs(ctx, pending, outcomes, func(probeCtx context.Context, p pendingBlobProbe) blobProbeOutcome {
+		consumable, requiresLocal, liveConfirmed := ensureInheritedBlobLocallyConsumable(
+			probeCtx, repo, p.item.desc, p.source, localBlobCacheDir, p.item.isLayer && verifyStagingDigest,
+		)
+		if liveConfirmed && useRemoteCache {
+			defaultConfirmedRemoteBlobCache.Put(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFingerprint, p.item.desc.Digest))
 		}
-		if err == nil {
+		return blobProbeOutcome{
+			consumable:    consumable,
+			requiresLocal: requiresLocal,
+			liveConfirmed: liveConfirmed,
+		}
+	}) {
+		return false, nil, nil, nil
+	}
+	consumable, requiredLocalBlobs, liveConfirmed := assembleProbeOutcomes(descriptors, outcomes)
+	return consumable, requiredLocalBlobs, liveConfirmed, nil
+}
+
+func classifyPublishBlobs(
+	repo *remote.Repository,
+	dir string,
+	descriptors []publishBlobDescriptor,
+	sources map[string]string,
+	localBlobCacheDir string,
+	verifyStagingDigest bool,
+	credFingerprint [32]byte,
+	useRemoteCache bool,
+) ([]blobProbeOutcome, []pendingBlobProbe, error) {
+	outcomes := make([]blobProbeOutcome, len(descriptors))
+	var pending []pendingBlobProbe
+	for i, item := range descriptors {
+		blobPath := filepath.Join(dir, "blobs/sha256", item.desc.Digest.Encoded())
+		info, verifyErr := verifyStagingBlob(blobPath, item.desc, verifyStagingDigest)
+		if verifyErr == nil {
+			// Record staging blob inode provenance so chained snapshots that
+			// later inherit this hard-linked layer from localBlobCacheDir avoid
+			// re-hashing the same immutable file.
+			defaultVerifiedLocalBlobCache.Record(info, item.desc)
+			outcomes[i] = blobProbeOutcome{consumable: true}
 			continue
 		}
-		if !os.IsNotExist(err) {
-			return false, nil, err
+		if !os.IsNotExist(verifyErr) {
+			return nil, nil, verifyErr
 		}
 		source := sources[item.desc.Digest.String()]
 		if source == "" {
-			return false, nil, err
+			return nil, nil, verifyErr
 		}
-		if !localConsumable {
+		if useRemoteCache && defaultConfirmedRemoteBlobCache.Has(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, credFingerprint, item.desc.Digest)) {
+			outcomes[i] = blobProbeOutcome{consumable: true}
 			continue
 		}
 		// Only layer descriptors are tracked and pinned in cache-checkpoint;
 		// a non-layer (config) missing from staging cannot rely on localBlobCacheDir.
-		consumable, requiresLocal := ensureInheritedBlobLocallyConsumable(ctx, repo, item.desc, source, localBlobCacheDir, item.isLayer)
-		if !consumable {
-			localConsumable = false
-			requiredLocalBlobs = nil
+		if !verifyStagingDigest && item.isLayer && hasVerifiedLocalBlob(localBlobCacheDir, item.desc) {
+			outcomes[i] = blobProbeOutcome{consumable: true, requiresLocal: true}
 			continue
 		}
-		if requiresLocal {
+		pending = append(pending, pendingBlobProbe{index: i, item: item, source: source})
+	}
+	return outcomes, pending, nil
+}
+
+func verifyStagingBlob(path string, desc oci.Descriptor, verifyDigest bool) (os.FileInfo, error) {
+	if verifyDigest {
+		return verifyLocalBlobFileInfo(path, desc)
+	}
+	return statLocalBlob(path, desc)
+}
+
+func probePendingBlobs(
+	ctx context.Context,
+	pending []pendingBlobProbe,
+	outcomes []blobProbeOutcome,
+	probeOne func(context.Context, pendingBlobProbe) blobProbeOutcome,
+) bool {
+	if len(pending) == 0 {
+		return true
+	}
+	// Prime registry auth (pull and, on cold cross-repo targets, mount
+	// pull,push+from scopes) on the first uncached descriptor before fanning
+	// out so concurrent workers reuse repo's auth cache instead of
+	// triggering an N-way Bearer token storm.
+	first := probeOne(ctx, pending[0])
+	outcomes[pending[0].index] = first
+	if !first.consumable {
+		return false
+	}
+	rest := pending[1:]
+	if len(rest) == 0 {
+		return true
+	}
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	workers := min(preparePublishProbeConcurrency, len(rest))
+	var next atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for !failed.Load() && probeCtx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(rest) {
+					return
+				}
+				res := probeOne(probeCtx, rest[idx])
+				outcomes[rest[idx].index] = res
+				if !res.consumable {
+					failed.Store(true)
+					cancelProbe()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return !failed.Load()
+}
+
+func assembleProbeOutcomes(descriptors []publishBlobDescriptor, outcomes []blobProbeOutcome) (bool, []string, map[digest.Digest]struct{}) {
+	var requiredLocalBlobs []string
+	var liveConfirmed map[digest.Digest]struct{}
+	for i, item := range descriptors {
+		if !outcomes[i].consumable {
+			return false, nil, nil
+		}
+		if outcomes[i].requiresLocal {
 			requiredLocalBlobs = append(requiredLocalBlobs, item.desc.Digest.String())
 		}
+		if outcomes[i].liveConfirmed {
+			if liveConfirmed == nil {
+				liveConfirmed = make(map[digest.Digest]struct{})
+			}
+			liveConfirmed[item.desc.Digest] = struct{}{}
+		}
 	}
-	return localConsumable, requiredLocalBlobs, nil
+	return true, requiredLocalBlobs, liveConfirmed
 }
 
 // ensureInheritedBlobLocallyConsumable verifies whether an inherited blob is
@@ -684,24 +964,24 @@ func preparePublishBlobs(ctx context.Context, repo *remote.Repository, dir strin
 // descend from an earlier Publishing parent whose upload failed or is still in
 // flight; such cache-only parents return requiresLocal=true so cache-checkpoint
 // fails closed if they vanish before pinning.
-func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repository, desc oci.Descriptor, source, localBlobCacheDir string, allowLocalCache bool) (consumable bool, requiresLocal bool) {
+func ensureInheritedBlobLocallyConsumable(ctx context.Context, repo *remote.Repository, desc oci.Descriptor, source, localBlobCacheDir string, allowLocalCache bool) (consumable bool, requiresLocal bool, liveConfirmed bool) {
 	parsed, err := registry.ParseReference(strings.TrimPrefix(source, Prefix) + "@" + desc.Digest.String())
 	if err != nil {
-		return false, false
+		return false, false, false
 	}
 	exists, err := repo.Blobs().Exists(ctx, desc)
 	if err == nil && exists {
-		return true, false
+		return true, false, true
 	}
 	if err == nil && parsed.Registry == repo.Reference.Registry && parsed.Repository != repo.Reference.Repository {
 		if mountErr := repo.Mount(ctx, desc, parsed.Repository, refuseMountStream); mountErr == nil {
-			return true, false
+			return true, false, true
 		}
 	}
 	if allowLocalCache && hasValidLocalBlob(localBlobCacheDir, desc) {
-		return true, true
+		return true, true, false
 	}
-	return false, false
+	return false, false, false
 }
 
 func statLocalBlob(path string, desc oci.Descriptor) (os.FileInfo, error) {
@@ -715,46 +995,214 @@ func statLocalBlob(path string, desc oci.Descriptor) (os.FileInfo, error) {
 	return linfo, nil
 }
 
-func verifyLocalBlobMeta(path string, desc oci.Descriptor) error {
-	_, err := statLocalBlob(path, desc)
-	return err
-}
-
-func verifyLocalBlobFile(path string, desc oci.Descriptor) error {
+func verifyLocalBlobFileInfo(path string, desc oci.Descriptor) (os.FileInfo, error) {
 	linfo, err := statLocalBlob(path, desc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !os.SameFile(linfo, info) || !info.Mode().IsRegular() || info.Size() != desc.Size {
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return nil, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
 	verifier := desc.Digest.Verifier()
 	n, err := io.Copy(verifier, file)
 	if err != nil || n != desc.Size || !verifier.Verified() {
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return nil, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
-	return nil
+	return info, nil
+}
+
+func hasVerifiedLocalBlob(localBlobCacheDir string, desc oci.Descriptor) bool {
+	if localBlobCacheDir == "" {
+		return false
+	}
+	path := filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded())
+	linfo, err := statLocalBlob(path, desc)
+	if err != nil {
+		return false
+	}
+	if defaultVerifiedLocalBlobCache.Has(linfo, desc) {
+		return true
+	}
+	info, err := verifyLocalBlobFileInfo(path, desc)
+	if err != nil {
+		return false
+	}
+	defaultVerifiedLocalBlobCache.Record(info, desc)
+	return true
 }
 
 func hasValidLocalBlob(localBlobCacheDir string, desc oci.Descriptor) bool {
 	if localBlobCacheDir == "" {
 		return false
 	}
-	return verifyLocalBlobFile(filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded()), desc) == nil
+	info, err := verifyLocalBlobFileInfo(filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded()), desc)
+	if err != nil {
+		return false
+	}
+	defaultVerifiedLocalBlobCache.Record(info, desc)
+	return true
 }
 
-func pushPreparedImage(ctx context.Context, repo *remote.Repository, dir string, image preparedImage, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string, stats *ociPushStats) error {
+type pushBlobState struct {
+	credFingerprint    [32]byte
+	hasCredFingerprint bool
+	confirmedExists    map[digest.Digest]struct{}
+	confirmedMissing   map[digest.Digest]struct{}
+}
+
+func (s *pushBlobState) isConfirmedMissing(sum digest.Digest) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.confirmedMissing[sum]
+	return ok
+}
+
+func (s *pushBlobState) recordRemoteConfirmed(repo *remote.Repository, sum digest.Digest) {
+	if s == nil {
+		return
+	}
+	delete(s.confirmedMissing, sum)
+	s.confirmedExists[sum] = struct{}{}
+	if s.hasCredFingerprint {
+		defaultConfirmedRemoteBlobCache.Put(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, s.credFingerprint, sum))
+	}
+}
+
+func (s *pushBlobState) recordRemoteMissing(repo *remote.Repository, sum digest.Digest) {
+	if s == nil {
+		return
+	}
+	s.confirmedMissing[sum] = struct{}{}
+	if s.hasCredFingerprint {
+		defaultConfirmedRemoteBlobCache.Delete(makeConfirmedRemoteBlobKey(repo.Reference, repo.PlainHTTP, s.credFingerprint, sum))
+	}
+}
+
+type existsProbeState uint8
+
+const (
+	existsProbeUnprobed existsProbeState = iota
+	existsProbePresent
+	existsProbeMissing
+)
+
+func revalidateInheritedBlobs(ctx context.Context, repo *remote.Repository, dir string, images []preparedImage, sources map[string]string, state *pushBlobState) error {
+	if state == nil || len(sources) == 0 {
+		return nil
+	}
+	toCheck := collectInheritedBlobsToRevalidate(dir, images, sources, state)
+	if len(toCheck) < 2 {
+		return nil
+	}
+	results, err := probeExistsConcurrent(ctx, repo, toCheck)
+	// Apply all definitively completed probes even if another sibling probe
+	// failed or ctx was canceled, so confirmed misses are evicted immediately
+	// while unprobed entries stay untouched.
+	for i, desc := range toCheck {
+		switch results[i] {
+		case existsProbePresent:
+			state.recordRemoteConfirmed(repo, desc.Digest)
+		case existsProbeMissing:
+			state.recordRemoteMissing(repo, desc.Digest)
+		}
+	}
+	return err
+}
+
+func collectInheritedBlobsToRevalidate(dir string, images []preparedImage, sources map[string]string, state *pushBlobState) []oci.Descriptor {
+	seen := make(map[digest.Digest]struct{})
+	var toCheck []oci.Descriptor
+	consider := func(desc oci.Descriptor) {
+		if desc.Digest.Algorithm() != digest.SHA256 || desc.Digest.Validate() != nil {
+			return
+		}
+		if _, dup := seen[desc.Digest]; dup {
+			return
+		}
+		seen[desc.Digest] = struct{}{}
+		if _, ok := state.confirmedExists[desc.Digest]; ok || sources[desc.Digest.String()] == "" {
+			return
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded())); os.IsNotExist(err) {
+			toCheck = append(toCheck, desc)
+		}
+	}
+	for _, image := range images {
+		consider(image.manifest.Config)
+		for _, layer := range image.manifest.Layers {
+			consider(layer)
+		}
+	}
+	return toCheck
+}
+
+func probeExistsConcurrent(ctx context.Context, repo *remote.Repository, toCheck []oci.Descriptor) ([]existsProbeState, error) {
+	results := make([]existsProbeState, len(toCheck))
+	// Prime auth on the first descriptor before concurrent Exists revalidation.
+	firstExists, err := repo.Blobs().Exists(ctx, toCheck[0])
+	if err != nil {
+		return results, err
+	}
+	results[0] = existsProbeOutcome(firstExists)
+	rest := toCheck[1:]
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	workers := min(preparePublishProbeConcurrency, len(rest))
+	var next atomic.Int64
+	var errOnce sync.Once
+	var firstErr error
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for probeCtx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(rest) {
+					return
+				}
+				ok, existsErr := repo.Blobs().Exists(probeCtx, rest[idx])
+				if existsErr != nil {
+					errOnce.Do(func() {
+						firstErr = existsErr
+						cancelProbe()
+					})
+					return
+				}
+				results[idx+1] = existsProbeOutcome(ok)
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return results, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return results, err
+	}
+	return results, nil
+}
+
+func existsProbeOutcome(exists bool) existsProbeState {
+	if exists {
+		return existsProbePresent
+	}
+	return existsProbeMissing
+}
+
+func pushPreparedImage(ctx context.Context, repo *remote.Repository, dir string, image preparedImage, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string, state *pushBlobState, stats *ociPushStats) error {
 	for _, desc := range append([]oci.Descriptor{image.manifest.Config}, image.manifest.Layers...) {
-		outcome, pushErr := pushLocalBlob(ctx, repo, dir, desc, image.role, sources, credentials, localBlobCacheDir)
+		outcome, pushErr := pushLocalBlob(ctx, repo, dir, desc, image.role, sources, credentials, localBlobCacheDir, state)
 		if pushErr != nil {
 			return pushErr
 		}
@@ -781,7 +1229,7 @@ const (
 	blobPushUploaded
 )
 
-func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, role string, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string) (blobPushOutcome, error) {
+func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, desc oci.Descriptor, role string, sources map[string]string, credentials CredentialFunc, localBlobCacheDir string, state *pushBlobState) (blobPushOutcome, error) {
 	if desc.Digest.Algorithm() != digest.SHA256 {
 		return 0, fmt.Errorf("unsupported blob digest")
 	}
@@ -790,30 +1238,7 @@ func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, des
 	}
 	file, e := os.Open(filepath.Join(dir, "blobs/sha256", desc.Digest.Encoded()))
 	if os.IsNotExist(e) && sources[desc.Digest.String()] != "" {
-		if localBlobCacheDir != "" {
-			exists, existsErr := repo.Blobs().Exists(ctx, desc)
-			if existsErr != nil {
-				return 0, existsErr
-			}
-			if exists {
-				return blobPushInherited, nil
-			}
-			pushed, localErr := pushBlobFromLocalCache(ctx, repo, localBlobCacheDir, desc, role)
-			if localErr != nil {
-				return 0, localErr
-			}
-			if pushed {
-				return blobPushUploaded, nil
-			}
-		}
-		streamed, inheritErr := inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], role, credentials)
-		if inheritErr != nil {
-			return 0, inheritErr
-		}
-		if streamed {
-			return blobPushUploaded, nil
-		}
-		return blobPushInherited, nil
+		return inheritBlob(ctx, repo, desc, sources[desc.Digest.String()], role, credentials, localBlobCacheDir, state)
 	}
 	if e != nil {
 		return 0, e
@@ -832,12 +1257,15 @@ func pushLocalBlob(ctx context.Context, repo *remote.Repository, dir string, des
 		return 0, e
 	}
 	if exists {
+		state.recordRemoteConfirmed(repo, desc.Digest)
 		return blobPushReused, nil
 	}
+	state.recordRemoteMissing(repo, desc.Digest)
 	started := time.Now()
 	if e = repo.Blobs().Push(ctx, desc, file); e != nil {
 		return 0, e
 	}
+	state.recordRemoteConfirmed(repo, desc.Digest)
 	recordBlobTransferEvent(ctx, role, "pushed", desc, time.Since(started))
 	return blobPushUploaded, nil
 }
