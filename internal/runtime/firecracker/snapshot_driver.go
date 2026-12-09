@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -151,13 +150,6 @@ func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmD
 	}
 	return nil
 }
-
-// snapshotMu serializes the pause/dump/resume window across all Sandboxes of
-// this driver (one Fastlet process): only one of its VMs is paused at a time,
-// and the spill capacity check sees every dump still occupying the spill
-// area. The post-resume relocation, manifest assembly and publication run
-// outside the lock.
-var snapshotMu sync.Mutex
 
 func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) error {
 	touch := func(ref string) {
@@ -443,20 +435,25 @@ func ensureStagingSpaceWith(
 	}
 }
 
-func dumpFootprintBytesWith(stateRoot, ociRoot string, plan dumpPlan, statFn func(string) (os.FileInfo, error)) (int64, error) {
+func dumpFootprintForCapture(
+	stateRoot, ociRoot string,
+	plan dumpPlan,
+	statFn func(string) (os.FileInfo, error),
+	spillFreeFn func(string) int64,
+) (need int64, assumedSpillDirect bool, memBytes int64, err error) {
 	if statFn == nil {
 		statFn = os.Stat
 	}
 	state, err := loadState(plan.sandboxDir)
 	if err != nil {
-		return 0, err
+		return 0, false, 0, err
 	}
 	if state.Config.Limits.Memory == "" {
-		return 0, fmt.Errorf("sandbox spec carries no memory size")
+		return 0, false, 0, fmt.Errorf("sandbox spec carries no memory size")
 	}
 	mib, err := parseMemMiB(state.Config.Limits.Memory)
 	if err != nil {
-		return 0, err
+		return 0, false, 0, err
 	}
 	rootfs := filepath.Join(plan.sandboxDir, instanceRootfsName)
 	if plan.jailed {
@@ -467,29 +464,30 @@ func dumpFootprintBytesWith(stateRoot, ociRoot string, plan dumpPlan, statFn fun
 	}
 	info, err := statFn(rootfs)
 	if err != nil {
-		return 0, err
+		return 0, false, 0, err
 	}
 	rootBytes := info.Size()
+	memBytes = int64(mib) << 20
 	if source, e := restoreReference(state.Config.Desired); e == nil && strings.HasPrefix(source, "oci://") {
 		// Frozen upper extents, snapfiles and compressed output are staged;
 		// remote parent data is never materialized in local scratch space.
 		home := filepath.Join(ociRoot, "sandboxes", plan.sandboxID, "upper")
 		upperBytes, err := allocatedUpperBytes(home)
 		if err != nil {
-			return 0, err
+			return 0, false, 0, err
 		}
-		memBytes := int64(mib) << 20
 		if canUseDiffMemoryForFootprintWith(ociRoot, plan, state) {
-			return 3*upperBytes + memBytes + (512 << 20), nil
+			return 3*upperBytes + memBytes + (512 << 20), false, memBytes, nil
 		}
 		memFactor := int64(3)
-		if canSpillDirectForFootprint(plan, stateRoot, memBytes) {
+		if canSpillDirectForFootprintWith(plan, stateRoot, memBytes, spillFreeFn) {
 			memFactor = 2
+			assumedSpillDirect = true
 		}
-		return 3*upperBytes + memFactor*memBytes + (512 << 20), nil
+		return 3*upperBytes + memFactor*memBytes + (512 << 20), assumedSpillDirect, memBytes, nil
 	}
 	// vmstate is small; the margin covers filesystem overhead.
-	return rootBytes + int64(mib)<<20 + (64 << 20) + int64(mib)<<20/8, nil
+	return rootBytes + memBytes + (64 << 20) + memBytes/8, false, memBytes, nil
 }
 
 // stagingFree reports the free bytes of the filesystem holding the
@@ -575,20 +573,34 @@ func pathsOnDistinctFilesystems(a, b string) bool {
 	return statA.Dev != statB.Dev
 }
 
-func spillAreaHasCapacity(root string, memBytes int64) (free, need int64, ok bool) {
-	need = memBytes + memBytes/8 + (64 << 20)
-	free = stagingFree(root)
+func spillMemoryBytes(memoryQuantity string) (int64, bool) {
+	if memoryQuantity == "" {
+		return 512 << 20, true
+	}
+	mib, err := parseMemMiB(memoryQuantity)
+	if err != nil || mib <= 0 {
+		return 0, false
+	}
+	return int64(mib) << 20, true
+}
+
+func spillAreaHasCapacityWith(root string, memBytes int64, freeFn func(string) int64) (free, need int64, ok bool) {
+	if freeFn == nil {
+		freeFn = stagingFree
+	}
+	need = spillNeedBytes(memBytes)
+	free = freeFn(root)
 	return free, need, free >= need
 }
 
-func canSpillDirectForFootprint(plan dumpPlan, stateRoot string, memBytes int64) bool {
+func canSpillDirectForFootprintWith(plan dumpPlan, stateRoot string, memBytes int64, freeFn func(string) int64) bool {
 	if plan.spillRoot == "" || memBytes <= 0 {
 		return false
 	}
 	if !distinctFilesystems(plan.spillRoot, stateRoot) {
 		return false
 	}
-	if _, _, ok := spillAreaHasCapacity(plan.spillRoot, memBytes); !ok {
+	if _, _, ok := spillAreaHasCapacityWith(plan.spillRoot, memBytes, freeFn); !ok {
 		return false
 	}
 	if plan.jailed {
@@ -598,34 +610,6 @@ func canSpillDirectForFootprint(plan dumpPlan, stateRoot string, memBytes int64)
 		}
 	}
 	return true
-}
-
-func spillDirForRoot(root, snapshotID, memoryQuantity string) string {
-	if root == "" {
-		return ""
-	}
-	if err := validateSandboxID(snapshotID); err != nil {
-		return ""
-	}
-	memBytes := int64(512 << 20)
-	if memoryQuantity != "" {
-		if mib, err := parseMemMiB(memoryQuantity); err == nil && mib > 0 {
-			memBytes = int64(mib) << 20
-		} else {
-			return ""
-		}
-	}
-	free, need, ok := spillAreaHasCapacity(root, memBytes)
-	if !ok {
-		klog.InfoS("firecracker snapshot spill area too small, falling back to staging dump",
-			"spillRoot", root, "freeBytes", free, "needBytes", need)
-		return ""
-	}
-	dir := filepath.Join(root, snapshotID)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return ""
-	}
-	return dir
 }
 
 func finalizeStagedDump(plan *dumpPlan, dumpSpan oteltrace.Span, spillDir, jailDumpDir string) error {

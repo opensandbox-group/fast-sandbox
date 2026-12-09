@@ -551,10 +551,10 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
 		staging:     staging,
 	}
 	defer plan.cleanupSpill()
-	size, err := dumpFootprintBytesWith(fcCfg.StateRoot, "", plan, os.Stat)
+	size, assumedSpillDirect, memBytes, err := dumpFootprintForCapture(fcCfg.StateRoot, "", plan, os.Stat, engine.spillPrecheckCapacity)
 	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capacity gate")
 	require.Positive(t, size)
-	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false))
+	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false, size, memBytes, assumedSpillDirect))
 
 	cache := filepath.Dir(cachedManifestPath(fcCfg.StateRoot, "full-layout"))
 	require.NoError(t, os.MkdirAll(cache, 0700))
