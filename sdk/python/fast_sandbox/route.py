@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Mapping
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from .proto import fastpath_pb2
 from .telemetry import grpc_metadata
@@ -20,11 +20,14 @@ class ResolvedRoute:
     expires_at_unix_seconds: int
 
     def url(self, path: str, query: Mapping[str, str] | None = None) -> str:
+        """Build a component URL, preserving existing percent escapes in the path."""
         if not path.startswith("/"):
             raise ValueError("Infra Component path must be absolute")
         parsed = urlsplit(self.endpoint)
-        route_path = parsed.path.rstrip("/") + path
-        return urlunsplit((parsed.scheme, parsed.netloc, route_path, urlencode(query or {}), ""))
+        route_path = parsed.path.rstrip("/") + quote(path, safe="/%:@!$&'()*+,;=")
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc, route_path, urlencode(query or {}), "")
+        )
 
 
 class EndpointResolver:

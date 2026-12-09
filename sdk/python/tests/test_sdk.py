@@ -188,6 +188,14 @@ class SDKTest(unittest.TestCase):
         self.assertEqual("execd", request.target.component_name)
         self.assertEqual("tenant-a", request.sandbox.namespaced_name.namespace)
 
+    def test_route_url_encodes_component_path(self):
+        route = self.client.get("sandbox-a").resolve_component("execd")
+
+        self.assertEqual(
+            f"{route.endpoint}/reports/Week%20%232%20notes.txt?view=full+page",
+            route.url("/reports/Week #2%20notes.txt", {"view": "full page"}),
+        )
+
     def test_raw_port_does_not_claim_component_readiness(self):
         route = self.client.resolve_endpoint("sandbox-a", 8080)
         self.assertEqual(8080, route.resolved_port)
