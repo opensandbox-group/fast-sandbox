@@ -173,7 +173,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	parameters.SensitiveActionInputs = sensitiveInputs
 	orchestrator.UseCompatibleFastlets(&parameters, pool)
 	assignment.ProjectResolvedResourceAnnotations(sandbox, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
-	affinity, resolvedSource := s.resolveCreateAffinity(ctx, request, rootfsDigest, affinity, sourceSnapshotName)
+	affinity, resolvedSource := s.resolveCreateAffinity(ctx, request, rootfsDigest, affinity, sourceSnapshotName, pool.Spec.Runtime)
 	rankedFastlets, envelope, selectionErr := s.selectFastletsForPool(ctx, orchestrator, sandbox, request.RequestId, parameters, affinity, resolvedSource)
 	if selectionErr != nil && status.Code(selectionErr) != codes.ResourceExhausted {
 		return nil, selectionErr
@@ -425,26 +425,28 @@ func isNativeSnapshotManifestRef(manifestRef string) bool {
 	return strings.HasPrefix(manifestRef, "s3://")
 }
 
-func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest string, affinity placement.FastletAffinity, sourceSnapshotName string) (placement.FastletAffinity, string) {
+func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest string, affinity placement.FastletAffinity, sourceSnapshotName string, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string) {
 	if rootfsDigest != "" || affinity.Mode != placement.AffinityNone {
 		return affinity, sourceSnapshotName
 	}
-	return s.resolveSnapshotAffinityWithSource(ctx, request.Namespace, request.Image)
+	return s.resolveSnapshotAffinityWithSource(ctx, request.Namespace, request.Image, poolRuntime)
 }
 
-func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespace, image string) (placement.FastletAffinity, string) {
+func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespace, image string, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string) {
 	if image == "" {
 		return placement.FastletAffinity{}, ""
 	}
 	// oci:// digest references match snapshots by status.manifestRef; native
 	// snapshots are consumed by template name (the full grammar accepted by
 	// validateTemplateName, including path-qualified names) and match
-	// spec.templateName. Any unmatched reference simply finds no snapshot
-	// and schedules normally.
+	// spec.templateName. Native names are only meaningful on Firecracker
+	// pools: a container image in another pool sharing the string must not
+	// inherit the snapshot's affinity. Any unmatched reference simply finds
+	// no snapshot and schedules normally.
 	indexKey := reconciler.SnapshotManifestRefIndex
 	matchByTemplate := false
 	if !isDigestOCITemplate(image) {
-		if strings.HasPrefix(image, ocitemplate.Prefix) {
+		if strings.HasPrefix(image, ocitemplate.Prefix) || poolRuntime != apiv1alpha2.RuntimeFirecracker {
 			return placement.FastletAffinity{}, ""
 		}
 		indexKey = reconciler.SnapshotTemplateNameIndex

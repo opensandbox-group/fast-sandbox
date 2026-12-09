@@ -180,6 +180,14 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 		return false, fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
 	}
 	if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
+		// The identical set is already cached, but its files may carry no
+		// task-owned pin (nlink == 1 after the earlier task was
+		// acknowledged). Re-link the cached files from this task's staging
+		// so the entry is pinned for this Publishing window too; byte
+		// identity is guaranteed by the digest check above.
+		if !relinkCommittedCacheToStaging(stateRoot, reference, staging, full) {
+			return false, nil
+		}
 		touch(reference)
 		return true, nil
 	}
@@ -248,8 +256,13 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 	cacheDir := filepath.Join(imagesRoot, imageKey(reference))
 	if err := os.Rename(tmpDir, cacheDir); err != nil {
 		// A concurrent commit won the rename; if it committed the identical
-		// manifest digest, the set is already addressable.
+		// manifest digest, the set is already addressable — but this task
+		// still needs its own pin on the cached files (see
+		// relinkCommittedCacheToStaging).
 		if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
+			if !relinkCommittedCacheToStaging(stateRoot, reference, staging, full) {
+				return false, nil
+			}
 			touch(reference)
 			return true, nil
 		}
@@ -383,6 +396,46 @@ func linkOrCopyFile(src, dst string) (bool, error) {
 		return true, nil
 	}
 	return false, copyFile(src, dst)
+}
+
+// relinkCommittedCacheToStaging re-establishes the task-owned pin on an
+// already-committed cache entry: every cached file is replaced by a hardlink
+// of this task's staged copy (byte-identical — the manifest digest matched),
+// restoring st_nlink >= 2 for as long as the staging directory lives. It
+// reports false when any file cannot be linked, and the caller must then
+// treat the commit as unpinned instead of advertising local consumption.
+func relinkCommittedCacheToStaging(stateRoot, reference, staging string, full bool) bool {
+	cacheDir := filepath.Join(stateRoot, imageCacheDir, imageKey(reference))
+	mappings := map[string]string{
+		publishedRootfsName:  rootfsImageName,
+		snapshotManifestName: snapshotManifestName,
+	}
+	if full {
+		mappings[vmstateSnapshotName] = vmstateSnapshotName
+		mappings[memorySnapshotName] = memorySnapshotName
+	}
+	for from, to := range mappings {
+		staged := filepath.Join(staging, from)
+		if _, err := os.Stat(staged); err != nil {
+			return false
+		}
+		cached := filepath.Join(cacheDir, to)
+		if info, err := os.Stat(cached); err != nil {
+			return false
+		} else if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+			continue // already pinned by a live task
+		}
+		if err := os.Remove(cached); err != nil {
+			return false
+		}
+		if err := os.Link(staged, cached); err != nil {
+			return false
+		}
+		if to != snapshotManifestName {
+			agentpull.PrepareCommittedCacheFile(cached)
+		}
+	}
+	return true
 }
 
 func sameLockInode(file *os.File, path string) bool {

@@ -1030,6 +1030,17 @@ func (p *nativeArtifactProvider) resumePublishingTask(ctx context.Context, snaps
 	}
 	outcome, err := p.publishImageWithRetry(ctx, client, "snapshot-"+record.SnapshotID, publishKind(kind), key, recovered.staging, true)
 	if err != nil {
+		// A superseding resume cancels the superseded checkpoint upload
+		// (ErrPublishingCanceled): reclaim staging and the recovered entry,
+		// otherwise the canceled files stay hardlink-pinned forever and the
+		// next restart reconstructs and resumes an upload nobody wants.
+		// Shutdown and retry exhaustion keep everything for recovery.
+		if errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) || errors.Is(err, runtimecontract.ErrPublishingCanceled) {
+			_ = os.RemoveAll(recovered.staging)
+			p.recoveredMu.Lock()
+			delete(p.recovered, snapshotID)
+			p.recoveredMu.Unlock()
+		}
 		return nil, fmt.Errorf("publish snapshot artifacts: %w", err)
 	}
 	if outcome.ManifestRef != record.ManifestRef || outcome.ArtifactDigest != record.ArtifactDigest {

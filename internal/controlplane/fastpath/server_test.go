@@ -1772,6 +1772,12 @@ func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
 	require.True(t, fastlet.createRequests[0].Sandbox.LocalOnly)
 	fastlet.mu.Unlock()
 
+	// Native template-name affinity is Firecracker-only: the same string as
+	// a container image on a container pool must not inherit the snapshot's
+	// producer pin.
+	containerAffinity, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeContainer)
+	require.Equal(t, placement.AffinityNone, containerAffinity.Mode, "non-Firecracker pools must not resolve native template-name affinity")
+
 	// The authoritative APIServer fallback (used when another FastPath
 	// replica's informer has not synced the Publishing status yet) resolves
 	// the native publishing snapshot by template name.
@@ -2067,7 +2073,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 		},
 	}
 	server.recordPublishingSnapshot(snap)
-	got, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
+	got, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityRequired, got.Mode)
 	require.Equal(t, "fastlet-a", got.FastletName)
 
@@ -2077,7 +2083,7 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	failed.Status.LocalConsumable = false
 	require.NoError(t, k8sClient.Create(t.Context(), failed))
 	require.NoError(t, k8sClient.Status().Update(t.Context(), failed))
-	got, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
+	got, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityNone, got.Mode)
 
 	// Re-record under a fresh digest and verify TTL expiration.
@@ -2088,10 +2094,10 @@ func TestCreateSandboxHardAffinityHotMapExpiryAndStaleEviction(t *testing.T) {
 	snap2.Status.ManifestRef = manifestRef2
 	snap2.Status.ArtifactDigest = digest2
 	server.recordPublishingSnapshot(snap2)
-	got2, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2)
+	got2, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityRequired, got2.Mode)
 	now = now.Add(31 * time.Second)
-	got2, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2)
+	got2, _ = server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef2, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityNone, got2.Mode)
 }
 

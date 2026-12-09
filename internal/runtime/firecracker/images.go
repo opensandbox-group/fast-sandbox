@@ -232,12 +232,18 @@ func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[strin
 		}
 		// Publishing windows link the staged artifact set into the cache
 		// entry (st_nlink >= 2) so the upload can still read its staging
-		// copy. Such entries are pinned until staging is removed; skip them
-		// entirely so eviction pressure never breaks an in-flight publish.
+		// copy. Such entries are pinned until staging is removed and are
+		// never eviction candidates — but their bytes still count toward
+		// the limit, so reclaimable entries stay eligible for eviction
+		// while the pins hold.
+		pinned := false
 		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
-			continue
+			pinned = true
 		}
 		total += info.Size()
+		if pinned {
+			continue
+		}
 		if _, used := referenced[digest]; used {
 			continue
 		}
