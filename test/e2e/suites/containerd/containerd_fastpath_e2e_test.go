@@ -641,11 +641,15 @@ func resolvePortEndpoint(ctx context.Context, t *testing.T, fastPath fastpathv2.
 }
 
 func buildProxyURL(proxyBase, endpointPath, suffix string) (string, error) {
-	base, err := url.Parse(proxyBase)
+	parsed, err := url.Parse(endpointPath)
 	if err != nil {
 		return "", err
 	}
-	return base.ResolveReference(&url.URL{Path: strings.TrimRight(endpointPath, "/") + suffix}).String(), nil
+	routePath := strings.TrimRight(parsed.Path, "/")
+	if suffix != "" && suffix != "/" {
+		routePath += "/" + strings.TrimLeft(suffix, "/")
+	}
+	return strings.TrimRight(proxyBase, "/") + routePath, nil
 }
 
 func assertProxyGET(ctx context.Context, t *testing.T, proxyBase string, access *fastpathv2.ResolveEndpointResponse, path, want string) {

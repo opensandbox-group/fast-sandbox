@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       kind_leg:
-        description: 'Kind containerd E2E leg to run (all | fastpath-core | controlplane-cli-actions | scheduling-drain-recovery)'
+        description: 'Kind containerd E2E leg to run (all | fastpath-core | controlplane-cli-actions | scheduling-recovery | drain)'
         required: false
         default: all
         type: choice
@@ -16,7 +16,8 @@ on:
           - all
           - fastpath-core
           - controlplane-cli-actions
-          - scheduling-drain-recovery
+          - scheduling-recovery
+          - drain
 
 concurrency:
   group: containerd-e2e-${{ github.ref }}
@@ -42,7 +43,7 @@ jobs:
           if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$KIND_LEG" && "$KIND_LEG" != "all" ]]; then
             printf 'legs=["%s"]\n' "$KIND_LEG" >> "$GITHUB_OUTPUT"
           else
-            echo 'legs=["fastpath-core","controlplane-cli-actions","scheduling-drain-recovery"]' >> "$GITHUB_OUTPUT"
+            echo 'legs=["fastpath-core","controlplane-cli-actions","scheduling-recovery","drain"]' >> "$GITHUB_OUTPUT"
           fi
 
   kind-e2e:
@@ -125,10 +126,12 @@ jobs:
               make e2e SUITE=advancedfeatures E2E_TEST_TIMEOUT=15m
               make e2e SUITE=cleanupjanitor E2E_TEST_TIMEOUT=15m
               ;;
-            scheduling-drain-recovery)
+            scheduling-recovery)
               make e2e SUITE=scheduling E2E_TEST_TIMEOUT=25m
-              make e2e SUITE=drain E2E_TEST_TIMEOUT=30m
               make e2e SUITE=faultrecovery E2E_TEST_TIMEOUT=25m
+              ;;
+            drain)
+              make e2e SUITE=drain E2E_TEST_TIMEOUT=30m
               ;;
             *)
               echo "unknown leg: ${{ matrix.leg }}" >&2
