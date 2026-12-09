@@ -311,8 +311,10 @@ func boolToInt(value bool) int {
 }
 
 func capacityRejection() error {
-	return &fastletapi.CreateCallError{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
-		Failure: &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Message: "full", Retryable: true}}
+	return &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Message: "full", Retryable: true},
+	}
 }
 
 func TestCandidateRefreshIsBoundedAndRollsBackRejectedIntent(t *testing.T) {
@@ -1311,14 +1313,18 @@ func discoveryPool(name, namespace string) *apiv1alpha2.SandboxPool {
 }
 
 func testCandidate(name, uid, ip string) placement.FastletInfo {
-	return placement.FastletInfo{ID: placement.FastletID(name), PodName: name, PodUID: uid, PodIP: ip, NodeName: "node-a",
+	return placement.FastletInfo{
+		ID: placement.FastletID(name), PodName: name, PodUID: uid, PodIP: ip, NodeName: "node-a",
 		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "runtime-hash", ResourceProfileHash: "resource-hash",
-		InfraRevision: "infra-hash", InfraReady: true}
+		InfraRevision: "infra-hash", InfraReady: true,
+	}
 }
 
 func createRequest(requestID string) *fastpathv2.CreateSandboxRequest {
-	return &fastpathv2.CreateSandboxRequest{Image: "alpine:latest", PoolRef: "pool-a", Namespace: "default", RequestId: requestID,
-		Envs: map[string]string{"A": "B"}, WorkingDir: "/workspace", Completion: fastpathv2.CreateCompletion_CREATE_COMPLETION_READY}
+	return &fastpathv2.CreateSandboxRequest{
+		Image: "alpine:latest", PoolRef: "pool-a", Namespace: "default", RequestId: requestID,
+		Envs: map[string]string{"A": "B"}, WorkingDir: "/workspace", Completion: fastpathv2.CreateCompletion_CREATE_COMPLETION_READY,
+	}
 }
 
 func expectedReference(name, namespace string) *fastpathv2.SandboxReference {
@@ -1519,6 +1525,7 @@ func TestGetSandboxRunningInspectFailuresRemainUnavailable(t *testing.T) {
 func (*fastpathRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error {
 	return nil
 }
+
 func (*fastpathFastlet) Heartbeat(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
 	return &fastletapi.HeartbeatResponse{}, nil
 }
@@ -1720,6 +1727,65 @@ func TestCreateSandboxNativePublishingSnapshotUsesHardAffinityByTemplateName(t *
 	require.Len(t, fastlet2.createIPs, 2)
 	require.False(t, fastlet2.createRequests[1].Sandbox.LocalOnly)
 	fastlet2.mu.Unlock()
+}
+
+func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
+	// Native template names are mutable aliases: when a newer locally
+	// consumable Publishing snapshot reuses the template name of an older
+	// Succeeded snapshot, the create must pin to the NEW producer (Required)
+	// instead of soft-affiniting to the stale artifact's node.
+	oldSucceeded := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-alias-old", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Hour))},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "alias-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef:    "s3://bucket/publish/0000000000000000/manifest.json",
+			ArtifactDigest: strings.Repeat("6", 64),
+			Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+		},
+	}
+	newPublishing := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-alias-new", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Now())},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "team/alias-tpl:v1"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/publish/ffffffffffffffff/manifest.json",
+			ArtifactDigest:  strings.Repeat("7", 64),
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	server, k8sClient, registry, fastlet := newAffinityTestServer(t, oldSucceeded, newPublishing)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 2, true)
+
+	// Path-qualified template names are part of the native grammar and
+	// resolve through the same affinity lookup.
+	req := createRequest("sb-alias-new")
+	req.Image = "team/alias-tpl:v1"
+	_, err := server.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	fastlet.mu.Lock()
+	require.Equal(t, []string{"10.0.0.2"}, fastlet.createIPs, "the newer publishing alias must win over the older succeeded snapshot")
+	require.True(t, fastlet.createRequests[0].Sandbox.LocalOnly)
+	fastlet.mu.Unlock()
+
+	// The authoritative APIServer fallback (used when another FastPath
+	// replica's informer has not synced the Publishing status yet) resolves
+	// the native publishing snapshot by template name.
+	snapshot, affinity, ok := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1")
+	require.True(t, ok, "the authoritative fallback must find the publishing native snapshot")
+	require.Equal(t, "snap-alias-new", snapshot.Name)
+	require.Equal(t, placement.AffinityRequired, affinity.Mode)
+	require.Equal(t, "fastlet-b", affinity.FastletName)
+
+	// The fallback gate accepts native template names alongside oci:// refs.
+	accepted := &acceptedCreate{sandbox: &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{Image: "team/alias-tpl:v1"}}}
+	require.True(t, shouldTryManifest404Fallback(accepted, nil, false))
+	accepted.sandbox.Spec.Image = ocitemplate.Prefix + "r.example/ns@sha256:" + strings.Repeat("8", 64)
+	require.False(t, shouldTryManifest404Fallback(accepted, nil, false), "oci refs still require a registry manifest 404")
 }
 
 func TestCreateSandboxSucceededSnapshotUsesSoftAffinityAndFallsBackWhenFull(t *testing.T) {

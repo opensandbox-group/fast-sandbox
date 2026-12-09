@@ -29,8 +29,12 @@ const (
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
 	defaultDetachedPublishTimeout     = 6 * time.Hour
 	defaultPostPublishPinTTL          = 10 * time.Minute
-	publishTaskFileName               = ".publish-task.json"
-	publishTaskRecordVersion          = 1
+	// defaultNativePublishRetry*Backoff bound the upload retry of locally
+	// pinned native tasks; overridable per store for tests.
+	defaultNativePublishRetryInitialBackoff = 2 * time.Second
+	defaultNativePublishRetryMaxBackoff     = 30 * time.Second
+	publishTaskFileName                     = ".publish-task.json"
+	publishTaskRecordVersion                = 1
 )
 
 type retainedPublishingPin struct {
@@ -172,7 +176,7 @@ func ociPlainHTTPForReferenceWithProvider(reference string, provider registrycon
 }
 
 func prepareCaptureStaging(staging string, owner fastletapi.SandboxIdentity) error {
-	if err := os.MkdirAll(staging, 0700); err != nil {
+	if err := os.MkdirAll(staging, 0o700); err != nil {
 		return err
 	}
 	return persistSnapshotOwner(staging, owner)

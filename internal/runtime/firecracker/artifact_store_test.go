@@ -604,8 +604,11 @@ type artifactStoreTestAgent struct {
 	leaseErr     error
 	releaseErr   error
 	publishErr   error
-	publishOut   PublishOutcome
-	prepareErr   error
+	// publishFailTimes fails the first N publish attempts with a transient
+	// agent error, exercising the pinned-upload retry loop.
+	publishFailTimes int
+	publishOut       PublishOutcome
+	prepareErr       error
 }
 
 func newArtifactStoreTestAgent() *artifactStoreTestAgent {
@@ -628,6 +631,21 @@ func nativePublishIdentity(dir string) (PublishOutcome, error) {
 		ManifestRef:    "s3://bucket/" + base + "/manifest.json",
 		ArtifactDigest: digest,
 	}, nil
+}
+
+// shutdownAfterFirstPublish cancels the caller's context with
+// ErrFastletShutdown right after the first upload attempt, simulating a
+// graceful Fastlet shutdown landing mid-upload.
+type shutdownAfterFirstPublish struct {
+	AgentClient
+	cancel context.CancelCauseFunc
+	once   sync.Once
+}
+
+func (s *shutdownAfterFirstPublish) PublishImage(ctx context.Context, requestID, kind, key, dir string) (PublishOutcome, error) {
+	out, err := s.AgentClient.PublishImage(ctx, requestID, kind, key, dir)
+	s.once.Do(func() { s.cancel(runtimecontract.ErrFastletShutdown) })
+	return out, err
 }
 
 func (a *artifactStoreTestAgent) PinImage(context.Context, string, string) (string, error) {
@@ -653,6 +671,10 @@ func (a *artifactStoreTestAgent) PublishImage(_ context.Context, _, kind, key, d
 		key  string
 		dir  string
 	}{kind: kind, key: key, dir: dir})
+	attempt := len(a.publishCalls)
+	if attempt <= a.publishFailTimes {
+		return PublishOutcome{}, errors.New("transient runtime-agent connection reset")
+	}
 	if a.publishErr != nil {
 		return PublishOutcome{}, a.publishErr
 	}
@@ -2103,8 +2125,16 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		assert.Equal(t, fastletapi.SnapshotModeFull, pubTpl.Mode)
 		assert.Equal(t, int64(2048), pubTpl.SizeBytes)
 		assert.True(t, pubTpl.LocalConsumable)
-		assert.NoDirExists(t, tplStaging, "publish removes staging; the linked cache entry survives")
+		// A locally pinned upload retains staging with PublishedRemotely
+		// recorded so an ack-window restart recovers AlreadyPublished; the
+		// retained files are hardlinks into the cache (no extra disk).
+		assert.DirExists(t, tplStaging, "published local tasks retain staging until the control-plane ack")
 		assert.FileExists(t, cacheRootfs)
+		taskRaw, err := os.ReadFile(filepath.Join(tplStaging, publishTaskFileName))
+		require.NoError(t, err)
+		var doneTask persistedPublishTask
+		require.NoError(t, json.Unmarshal(taskRaw, &doneTask))
+		assert.True(t, doneTask.PublishedRemotely)
 		h.agent.prepareErr = nil
 
 		// Checkpoint path: the identity is stamped with the owner before the
@@ -2163,7 +2193,10 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 
 		// Pre-publish cache commit: the recovered task stays locally
 		// consumable across the restart.
-		require.NoError(t, commitSnapshotCacheFiles(h.stateRoot, "app-recover", prepared.ArtifactDigest, staging, true, nil, nil))
+		require.NoError(t, func() error {
+			_, err := commitSnapshotCacheFiles(h.stateRoot, "app-recover", prepared.ArtifactDigest, staging, true, nil, nil)
+			return err
+		}())
 
 		// A crash before the record leaves an orphan to sweep; with the
 		// record the task reconstructs as locally consumable.
@@ -2194,14 +2227,33 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		assert.Equal(t, prepared.ManifestRef, nativeTask.Result.ManifestRef)
 		assert.NoDirExists(t, orphan, "abandoned staging without a record must be swept")
 
-		// Resume finishes the idempotent upload and removes staging; the
-		// cache entry keeps serving local consumers.
+		// Resume finishes the idempotent upload and flips the record to
+		// PublishedRemotely, retaining staging until the control-plane ack;
+		// the cache entry keeps serving local consumers.
 		result, err := store.ResumePublishingTask(context.Background(), "snap-nat-recover")
 		require.NoError(t, err)
 		assert.Equal(t, prepared.ManifestRef, result.ManifestRef)
 		assert.Equal(t, prepared.ArtifactDigest, result.ArtifactDigest)
-		assert.NoDirExists(t, staging)
+		assert.DirExists(t, staging)
 		assert.FileExists(t, filepath.Join(h.stateRoot, imageCacheDir, imageKey("app-recover"), rootfsImageName))
+		resumedRaw, err := os.ReadFile(filepath.Join(staging, publishTaskFileName))
+		require.NoError(t, err)
+		var resumedTask persistedPublishTask
+		require.NoError(t, json.Unmarshal(resumedRaw, &resumedTask))
+		assert.True(t, resumedTask.PublishedRemotely)
+		// A restart inside the ack window reconstructs an AlreadyPublished
+		// task instead of resuming (or stranding) the upload.
+		recovered, err = store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		var ackedTask *runtimecontract.RecoveredPublishingTask
+		for i := range recovered {
+			if recovered[i].SnapshotID == "snap-nat-recover" {
+				ackedTask = &recovered[i]
+			}
+		}
+		require.NotNil(t, ackedTask)
+		assert.True(t, ackedTask.AlreadyPublished)
+		assert.True(t, ackedTask.LocalConsumable)
 
 		// A broken staging (manifest lost) invalidates LocalConsumable and
 		// reclaims the staging instead of resuming.
@@ -2223,6 +2275,132 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		assert.False(t, brokenTask.LocalConsumable)
 		assert.Equal(t, "PublishingArtifactCorrupted", brokenTask.FailedReason)
 		assert.NoDirExists(t, broken)
+	})
+
+	t.Run("native-pinned-upload-retries-and-preserves-staging-on-shutdown", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.NativePublishRetryInitial = time.Millisecond
+			cfg.NativePublishRetryMax = 2 * time.Millisecond
+		})
+
+		makeStaged := func(snapID string) string {
+			dir := filepath.Join(h.stateRoot, snapshotStagingDir, snapID)
+			require.NoError(t, os.MkdirAll(dir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, vmstateSnapshotName), []byte("staged-vmstate"), 0o640))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, memorySnapshotName), []byte("staged-memory"), 0o640))
+			doc := testBootManifestDoc(t, false, nil)
+			doc["files"] = map[string]any{
+				publishedRootfsName: map[string]any{"sha256": strings.Repeat("a", 64), "sizeBytes": 13},
+			}
+			raw, err := json.Marshal(doc)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotManifestName), raw, 0o600))
+			return dir
+		}
+
+		// A locally pinned checkpoint retries transient upload failures and
+		// succeeds: the source VM is already released, so a single attempt
+		// would turn a transient error into CheckpointPublishLost.
+		retryStaging := makeStaged("snap-nat-retry")
+		identity := &fastletapi.SnapshotIdentity{SnapshotUID: "ckpt-retry", Namespace: "tenant-a", Name: "ck", Sandbox: fastletapi.SandboxIdentity{SandboxUID: "sb-retry"}}
+		recorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       "snap-nat-retry",
+			SnapshotIdentity: identity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       retryStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        1024,
+		})
+		require.NoError(t, err)
+		require.True(t, recorded.LocalConsumable)
+		h.agent.publishFailTimes = 2
+		published, err := store.PublishCheckpoint(context.Background(), artifacts.CheckpointOwner{SandboxUID: "sb-retry", Namespace: "tenant-a"}, recorded)
+		require.NoError(t, err, "pinned checkpoint uploads must retry transient agent failures")
+		require.True(t, published.LocalConsumable)
+		require.Len(t, h.agent.publishCalls, 3, "two transient failures plus the successful attempt")
+		assert.DirExists(t, retryStaging, "published local tasks retain staging for ack-window recovery")
+
+		// A graceful Fastlet shutdown during the upload preserves staging
+		// and the durable record for startup recovery; the task stays
+		// Publishing and the controller observes the Pod loss separately.
+		shutdownStaging := makeStaged("snap-nat-shutdown")
+		shutdownRecorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       "snap-nat-shutdown",
+			SnapshotIdentity: identity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       shutdownStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        1024,
+		})
+		require.NoError(t, err)
+		require.True(t, shutdownRecorded.LocalConsumable)
+		h.agent.publishErr = errors.New("agent unreachable mid-upload")
+		shutdownCtx, cancelShutdown := context.WithCancelCause(context.Background())
+		// The shutdown lands mid-upload: the first attempt fails, then the
+		// worker context is canceled with ErrFastletShutdown.
+		shutdownStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.AgentClient = &shutdownAfterFirstPublish{AgentClient: h.agent, cancel: cancelShutdown}
+			cfg.NativePublishRetryInitial = time.Millisecond
+			cfg.NativePublishRetryMax = 2 * time.Millisecond
+		})
+		_, err = shutdownStore.PublishCheckpoint(shutdownCtx, artifacts.CheckpointOwner{SandboxUID: "sb-retry", Namespace: "tenant-a"}, shutdownRecorded)
+		require.Error(t, err)
+		assert.DirExists(t, shutdownStaging, "shutdown must preserve staging, the task record, and the pins")
+		assert.FileExists(t, filepath.Join(shutdownStaging, publishTaskFileName))
+		shutdownCalls := 0
+		for _, call := range h.agent.publishCalls {
+			if strings.HasSuffix(call.dir, "snap-nat-shutdown") {
+				shutdownCalls++
+			}
+		}
+		assert.Equal(t, 1, shutdownCalls, "a canceled upload stops at the in-flight attempt")
+
+		// A non-shutdown terminal failure removes staging (unpinning the
+		// cache entry) so a failed attempt cannot leak pinned bytes.
+		failStaging := makeStaged("snap-nat-fail")
+		failRecorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       "snap-nat-fail",
+			SnapshotIdentity: identity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       failStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        1024,
+		})
+		require.NoError(t, err)
+		require.True(t, failRecorded.LocalConsumable)
+		_, err = store.PublishCheckpoint(context.Background(), artifacts.CheckpointOwner{SandboxUID: "sb-retry", Namespace: "tenant-a"}, failRecorded)
+		require.Error(t, err)
+		assert.NoDirExists(t, failStaging, "terminal upload failures reclaim staging")
+		h.agent.publishErr = nil
+
+		// Degraded tasks keep the single-attempt legacy behavior.
+		degradeStaging := makeStaged("snap-nat-single")
+		h.agent.prepareErr = errors.New("prepare rejected")
+		degraded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       "snap-nat-single",
+			SnapshotIdentity: identity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       degradeStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        1024,
+		})
+		require.NoError(t, err)
+		require.False(t, degraded.LocalConsumable)
+		h.agent.prepareErr = nil
+		h.agent.publishErr = errors.New("store unavailable")
+		_, err = store.PublishCheckpoint(context.Background(), artifacts.CheckpointOwner{SandboxUID: "sb-retry", Namespace: "tenant-a"}, degraded)
+		require.Error(t, err)
+		degradeCalls := 0
+		for _, call := range h.agent.publishCalls {
+			if strings.HasSuffix(call.dir, "snap-nat-single") {
+				degradeCalls++
+			}
+		}
+		assert.Equal(t, 1, degradeCalls, "degraded tasks must not retry")
+		assert.NoDirExists(t, degradeStaging)
+		h.agent.publishErr = nil
 	})
 }
 

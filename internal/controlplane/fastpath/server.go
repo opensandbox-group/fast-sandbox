@@ -429,12 +429,14 @@ func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespac
 		return placement.FastletAffinity{}, ""
 	}
 	// oci:// digest references match snapshots by status.manifestRef; native
-	// snapshots are consumed by template name and match spec.templateName.
-	// Any other reference shape cannot identify a snapshot.
+	// snapshots are consumed by template name (the full grammar accepted by
+	// validateTemplateName, including path-qualified names) and match
+	// spec.templateName. Any unmatched reference simply finds no snapshot
+	// and schedules normally.
 	indexKey := reconciler.SnapshotManifestRefIndex
 	matchByTemplate := false
 	if !isDigestOCITemplate(image) {
-		if strings.ContainsAny(image, "/@") {
+		if strings.HasPrefix(image, ocitemplate.Prefix) {
 			return placement.FastletAffinity{}, ""
 		}
 		indexKey = reconciler.SnapshotTemplateNameIndex
@@ -472,13 +474,14 @@ func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespac
 	return placement.FastletAffinity{}, ""
 }
 
-func selectSnapshotAffinity(items []apiv1alpha2.SandboxSnapshot, manifestRef string) (affinity placement.FastletAffinity, hasSucceeded bool, staleNames map[string]struct{}) {
-	affinity, _, hasSucceeded, staleNames = selectSnapshotAffinityWithSource(items, manifestRef, false)
+func selectSnapshotAffinity(items []apiv1alpha2.SandboxSnapshot, image string, matchByTemplate bool) (affinity placement.FastletAffinity, hasSucceeded bool, staleNames map[string]struct{}) {
+	affinity, _, hasSucceeded, staleNames = selectSnapshotAffinityWithSource(items, image, matchByTemplate)
 	return affinity, hasSucceeded, staleNames
 }
 
 func selectSnapshotAffinityWithSource(items []apiv1alpha2.SandboxSnapshot, image string, matchByTemplate bool) (affinity placement.FastletAffinity, sourceSnapshotName string, hasSucceeded bool, staleNames map[string]struct{}) {
 	var publishing placement.FastletAffinity
+	var publishingSnapshot, succeededSnapshot *apiv1alpha2.SandboxSnapshot
 	for index := range items {
 		item := &items[index]
 		if matchByTemplate {
@@ -499,6 +502,7 @@ func selectSnapshotAffinityWithSource(items []apiv1alpha2.SandboxSnapshot, image
 		hasTrigger := triggered != nil && triggered.FastletName != "" && triggered.FastletPodUID != ""
 		if item.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseSucceeded {
 			hasSucceeded = true
+			succeededSnapshot = item
 			if hasTrigger && affinity.Mode == placement.AffinityNone {
 				affinity = placement.FastletAffinity{
 					Mode:        placement.AffinityPreferred,
@@ -515,7 +519,17 @@ func selectSnapshotAffinityWithSource(items []apiv1alpha2.SandboxSnapshot, image
 				PodUID:      triggered.FastletPodUID,
 			}
 			sourceSnapshotName = item.Name
+			publishingSnapshot = item
 		}
+	}
+	// Native template names are mutable aliases: republishing the same name
+	// overwrites the index, so an older Succeeded alias is a different (and
+	// superseded) artifact, not the one a create issued right after the new
+	// snapshot's consumable return. Prefer the newer Publishing alias in
+	// that case; immutable oci:// digest references keep succeeded-wins.
+	if matchByTemplate && publishingSnapshot != nil && succeededSnapshot != nil &&
+		publishingSnapshot.CreationTimestamp.After(succeededSnapshot.CreationTimestamp.Time) {
+		return publishing, sourceSnapshotName, false, staleNames
 	}
 	if hasSucceeded {
 		return affinity, "", true, staleNames
@@ -763,10 +777,17 @@ func hasRequiredAffinity(accepted *acceptedCreate) bool {
 }
 
 func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alreadyTried bool) bool {
-	return !alreadyTried &&
-		accepted.affinity.Mode == placement.AffinityNone &&
-		isDigestOCITemplate(accepted.sandbox.Spec.Image) &&
-		fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects &&
+	if alreadyTried || accepted.affinity.Mode != placement.AffinityNone {
+		return false
+	}
+	// oci:// digest references fall back on registry manifest 404s; native
+	// template names fall back on the equivalent not-found pulls while the
+	// S3 index of a Publishing snapshot has not been written yet.
+	if !isDigestOCITemplate(accepted.sandbox.Spec.Image) {
+		image := accepted.sandbox.Spec.Image
+		return image != "" && !strings.HasPrefix(image, ocitemplate.Prefix)
+	}
+	return fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects &&
 		isRegistryManifestNotFoundError(callErr)
 }
 
@@ -843,7 +864,11 @@ func isRegistryManifestNotFoundError(err error) bool {
 }
 
 func (s *Server) findPublishingSnapshotFromAPIServer(ctx context.Context, namespace, image string) (*apiv1alpha2.SandboxSnapshot, placement.FastletAffinity, bool) {
-	if s.K8sClient == nil || !isDigestOCITemplate(image) {
+	if s.K8sClient == nil || image == "" {
+		return nil, placement.FastletAffinity{}, false
+	}
+	matchByTemplate := !isDigestOCITemplate(image)
+	if matchByTemplate && strings.HasPrefix(image, ocitemplate.Prefix) {
 		return nil, placement.FastletAffinity{}, false
 	}
 	var list apiv1alpha2.SandboxSnapshotList
@@ -851,13 +876,17 @@ func (s *Server) findPublishingSnapshotFromAPIServer(ctx context.Context, namesp
 		klog.FromContext(ctx).V(2).Info("fallback SandboxSnapshot list after manifest 404 failed", "namespace", namespace, "err", err)
 		return nil, placement.FastletAffinity{}, false
 	}
-	affinity, hasSucceeded, _ := selectSnapshotAffinity(list.Items, image)
+	affinity, hasSucceeded, _ := selectSnapshotAffinity(list.Items, image, matchByTemplate)
 	if hasSucceeded || affinity.Mode != placement.AffinityRequired {
 		return nil, placement.FastletAffinity{}, false
 	}
 	for index := range list.Items {
 		item := &list.Items[index]
-		if item.Status.ManifestRef == image &&
+		matched := item.Status.ManifestRef == image
+		if matchByTemplate {
+			matched = item.Spec.TemplateName == image
+		}
+		if matched &&
 			item.DeletionTimestamp.IsZero() &&
 			item.Status.Phase == apiv1alpha2.SandboxSnapshotPhasePublishing &&
 			item.Status.LocalConsumable &&

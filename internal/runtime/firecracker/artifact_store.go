@@ -168,12 +168,14 @@ type ArtifactStoreConfig struct {
 	OnImageNotReady func(ctx context.Context, reference string, restore *fastletapi.RestoreSpec)
 	OnSpillFreed    func()
 
-	MaxPublishingTasks    int
-	MaxPublishingPinBytes int64
-	OCIPushRetryInitial   time.Duration
-	OCIPushRetryMax       time.Duration
-	OCIPublishMaxDuration time.Duration
-	PostPublishPinTTL     time.Duration
+	MaxPublishingTasks        int
+	MaxPublishingPinBytes     int64
+	OCIPushRetryInitial       time.Duration
+	OCIPushRetryMax           time.Duration
+	OCIPublishMaxDuration     time.Duration
+	PostPublishPinTTL         time.Duration
+	NativePublishRetryInitial time.Duration
+	NativePublishRetryMax     time.Duration
 }
 
 // ArtifactStore unifies Firecracker's native host-cached artifacts and

@@ -160,23 +160,33 @@ func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmD
 // staging directory stays intact for the subsequent remote upload while the
 // shared inodes pin the cache entry against image-cache GC eviction
 // (st_nlink >= 2) until the upload window closes and staging is removed.
-func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) error {
+// commitSnapshotCacheFiles commits the staged snapshot artifact set into the
+// node-local image cache (<StateRoot>/images/<imageKey>/). The staged files
+// are linked into a lock-owned commit directory rather than moved, so the
+// staging directory stays intact for the subsequent remote upload while the
+// shared inodes pin the cache entry against image-cache GC eviction
+// (st_nlink >= 2) until the upload window closes and staging is removed. The
+// boolean result reports whether every committed file is a real hardlink: a
+// cross-filesystem copy fallback produces nlink-1 entries the GC cannot pin,
+// so the caller must treat such a commit as unpinned and degrade local
+// consumption instead of advertising it.
+func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) (bool, error) {
 	touch := func(ref string) {
 		if onTouch != nil {
 			onTouch(ref)
 		}
 	}
 	if strings.TrimSpace(reference) == "" {
-		return fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
+		return false, fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
 	}
 	if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
 		touch(reference)
-		return nil
+		return true, nil
 	}
 	imagesRoot := filepath.Join(stateRoot, imageCacheDir)
 	tmpDir, releaseStaging, err := acquireSnapshotCacheStaging(imagesRoot, filepath.Base(staging))
 	if err != nil {
-		return err
+		return false, err
 	}
 	cleanupTmp := true
 	defer func() {
@@ -202,7 +212,7 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 		if _, err := os.Stat(filepath.Join(staging, bundleName)); err == nil {
 			mappings[bundleName] = bundleName
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat staged %s for the cache commit: %w", bundleName, err)
+			return false, fmt.Errorf("stat staged %s for the cache commit: %w", bundleName, err)
 		}
 	}
 	type trackedOpenFile struct {
@@ -215,6 +225,7 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 			_ = entry.file.Close()
 		}
 	}()
+	pinned := true
 	for from, to := range mappings {
 		src := filepath.Join(staging, from)
 		if to != snapshotManifestName {
@@ -223,8 +234,12 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 			}
 		}
 		dst := filepath.Join(tmpDir, to)
-		if err := linkOrCopyFile(src, dst); err != nil {
-			return fmt.Errorf("stage snapshot cache entry %s: %w", to, err)
+		linked, err := linkOrCopyFile(src, dst)
+		if err != nil {
+			return false, fmt.Errorf("stage snapshot cache entry %s: %w", to, err)
+		}
+		if !linked {
+			pinned = false
 		}
 		if to != snapshotManifestName {
 			agentpull.PrepareCommittedCacheFile(dst)
@@ -236,16 +251,16 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 		// manifest digest, the set is already addressable.
 		if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
 			touch(reference)
-			return nil
+			return true, nil
 		}
-		return fmt.Errorf("commit snapshot cache entry: %w", err)
+		return false, fmt.Errorf("commit snapshot cache entry: %w", err)
 	}
 	cleanupTmp = false
 	for to, entry := range trackedOpen {
 		agentpull.RecordVerifiedCacheFile(filepath.Join(cacheDir, to), entry.file, entry.proof.SHA256())
 	}
 	touch(reference)
-	return nil
+	return pinned, nil
 }
 
 // acquireSnapshotCacheStaging creates a lock-owned temporary directory under
@@ -358,15 +373,16 @@ func openVerifiedStagedFile(path string, proof agentpull.VerifiedFile) *os.File 
 	return f
 }
 
-// linkOrCopyFile links src into dst, falling back to a plain copy when the
-// two paths live on distinct filesystems (the staging and image-cache roots
-// share the StateRoot filesystem in the managed topology, so the fallback
-// only covers non-standard layouts).
-func linkOrCopyFile(src, dst string) error {
+// linkOrCopyFile links src into dst, reporting whether the result is a real
+// hardlink. A plain-copy fallback (distinct filesystems — only possible in
+// non-standard layouts, since staging and the image cache share StateRoot)
+// yields an nlink-1 file the image-cache GC cannot pin, and the caller must
+// treat the commit as unpinned.
+func linkOrCopyFile(src, dst string) (bool, error) {
 	if err := os.Link(src, dst); err == nil {
-		return nil
+		return true, nil
 	}
-	return copyFile(src, dst)
+	return false, copyFile(src, dst)
 }
 
 func sameLockInode(file *os.File, path string) bool {
@@ -750,7 +766,7 @@ func deliverStateBundle(plan importPlan, verified []byte) error {
 		}
 	}()
 	path := filepath.Join(staging, filepath.Base(plan.path))
-	if err := os.WriteFile(path, verified, 0600); err != nil {
+	if err := os.WriteFile(path, verified, 0o600); err != nil {
 		return fmt.Errorf("write verified state for handler: %w", err)
 	}
 	return plan.importIt(path)
@@ -1012,7 +1028,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	if _, err = artifacts.DecodeVMManifest(payload); err != nil {
 		return 0, err
 	}
-	if err = os.WriteFile(filepath.Join(staging, snapshotManifestName), append(payload, '\n'), 0644); err != nil { //nolint:gosec // published metadata, readable by the runtime-agent
+	if err = os.WriteFile(filepath.Join(staging, snapshotManifestName), append(payload, '\n'), 0o644); err != nil { //nolint:gosec // published metadata, readable by the runtime-agent
 		return 0, err
 	}
 	return entries.SizeBytes, nil

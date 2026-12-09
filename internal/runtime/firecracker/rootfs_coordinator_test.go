@@ -140,8 +140,8 @@ func TestRootfsPublicationRetainsOwnerAfterSourceDeletion(t *testing.T) {
 	root := t.TempDir()
 	sandboxDir := filepath.Join(root, "source")
 	staging := filepath.Join(root, "staging")
-	require.NoError(t, os.MkdirAll(sandboxDir, 0700))
-	require.NoError(t, os.MkdirAll(staging, 0700))
+	require.NoError(t, os.MkdirAll(sandboxDir, 0o700))
+	require.NoError(t, os.MkdirAll(staging, 0o700))
 	identity := fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
 	sourceRef := "oci://registry.example/templates@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	destination, err := checkpointDestinationForSource(sourceRef, "snapshot")
@@ -154,6 +154,7 @@ func TestRootfsPublicationRetainsOwnerAfterSourceDeletion(t *testing.T) {
 	require.Contains(t, string(owner), "source")
 	require.Contains(t, string(owner), "pod")
 }
+
 func TestRootfsUpperBudgetUsesAllocatedBlocks(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{"writable_data", "writable_index"} {
@@ -183,11 +184,11 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 			state := &SandboxState{Phase: PhaseRunning, PID: os.Getpid()}
 			state.Config.Identity = fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
 			directory := filepath.Join(root, sandboxStateDir, "source")
-			require.NoError(t, os.MkdirAll(directory, 0700))
+			require.NoError(t, os.MkdirAll(directory, 0o700))
 			require.NoError(t, saveState(directory, state))
 			staging := snapshotStagingPath(root, "pod", "failed", true)
-			require.NoError(t, os.MkdirAll(staging, 0700))
-			require.NoError(t, os.WriteFile(filepath.Join(staging, "writable_data"), []byte("partial"), 0600))
+			require.NoError(t, os.MkdirAll(staging, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(staging, "writable_data"), []byte("partial"), 0o600))
 			fixture := &captureFixture{}
 			tx := fixture.transaction()
 			tx.Request.OperationID = "failed"
@@ -212,7 +213,7 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 			case "cleanup-failed":
 				// Use ENOTDIR to simulate cleanup failure; retain the old journal so the next capture cannot overwrite it.
 				require.NoError(t, os.RemoveAll(staging))
-				require.NoError(t, os.WriteFile(staging, []byte("not a directory"), 0600))
+				require.NoError(t, os.WriteFile(staging, []byte("not a directory"), 0o600))
 			}
 			require.NoError(t, journal.persist())
 			vm := directvm.VMRef{Identity: state.Config.Identity, Dir: directory}
@@ -247,9 +248,9 @@ func TestRootfsCaptureOwnerVisibleBeforePublicationAfterPodReplacement(t *testin
 	root := t.TempDir()
 	old := fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "old-pod"}
 	staging := snapshotStagingPath(root, old.FastletPodUID, "capture", true)
-	require.NoError(t, os.MkdirAll(staging, 0700))
+	require.NoError(t, os.MkdirAll(staging, 0o700))
 	require.NoError(t, prepareCaptureStaging(staging, old))
-	require.NoError(t, os.WriteFile(filepath.Join(staging, "writable_data"), []byte("partial upper"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, "writable_data"), []byte("partial upper"), 0o600))
 	// Publication has not started; a replacement Pod backend must not adopt the old Pod.
 	cfg := firecrackerConfigForTest(t, root)
 	assembled, err := OpenBackend(t.Context(), BackendConfig{
@@ -263,7 +264,7 @@ func TestRootfsCaptureOwnerVisibleBeforePublicationAfterPodReplacement(t *testin
 	require.NoError(t, err)
 	defer func() { _ = assembled.Close() }()
 	directory := filepath.Join(root, sandboxStateDir, old.SandboxUID)
-	require.NoError(t, os.MkdirAll(directory, 0700))
+	require.NoError(t, os.MkdirAll(directory, 0o700))
 	state := &SandboxState{Phase: PhaseRunning}
 	state.Config.Identity = old
 	require.NoError(t, saveState(directory, state))
@@ -324,10 +325,10 @@ func qualificationSourcesFixture(t *testing.T) rootfsQualificationSources {
 	t.Helper()
 	dir := t.TempDir()
 	bundle := filepath.Join(dir, "oci")
-	require.NoError(t, os.Mkdir(bundle, 0700))
+	require.NoError(t, os.Mkdir(bundle, 0o700))
 	raw := []byte(strings.Repeat("b", 64) + "  libexec/overlaybd-ublkd\n" + strings.Repeat("d", 64) + "  bin/overlaybd-ublkd\n")
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, "SHA256SUMS"), raw, 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, "REVISION"), []byte(fmt.Sprintf("%x\n", sha256.Sum256(raw))), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "SHA256SUMS"), raw, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "REVISION"), []byte(fmt.Sprintf("%x\n", sha256.Sum256(raw))), 0o600))
 	return rootfsQualificationSources{KernelSHA256: strings.Repeat("c", 64), ManagedVMM: true, OverlayBDBundle: bundle, StandardTopology: true}
 }
 
@@ -355,10 +356,10 @@ func TestRootfsQualificationBrokenBundlesFailClosed(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(source.OverlayBDBundle, "SHA256SUMS")))
 			case "missing-entry":
 				raw := []byte(strings.Repeat("a", 64) + "  bin/overlaybd-ublkd\n")
-				require.NoError(t, os.WriteFile(filepath.Join(source.OverlayBDBundle, "SHA256SUMS"), raw, 0600))
-				require.NoError(t, os.WriteFile(filepath.Join(source.OverlayBDBundle, "REVISION"), []byte(fmt.Sprintf("%x", sha256.Sum256(raw))), 0600))
+				require.NoError(t, os.WriteFile(filepath.Join(source.OverlayBDBundle, "SHA256SUMS"), raw, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(source.OverlayBDBundle, "REVISION"), []byte(fmt.Sprintf("%x", sha256.Sum256(raw))), 0o600))
 			case "wrong-revision":
-				require.NoError(t, os.WriteFile(filepath.Join(source.OverlayBDBundle, "REVISION"), []byte("stale"), 0600))
+				require.NoError(t, os.WriteFile(filepath.Join(source.OverlayBDBundle, "REVISION"), []byte("stale"), 0o600))
 			}
 			_, err := readRootfsQualification(source)
 			require.Error(t, err)
@@ -419,7 +420,7 @@ func TestNativeRootfsCapturedManifestAndReadiness(t *testing.T) {
 	root := t.TempDir()
 	image := "native-captured"
 	staging := filepath.Join(root, "staging")
-	require.NoError(t, os.MkdirAll(staging, 0700))
+	require.NoError(t, os.MkdirAll(staging, 0o700))
 	m := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 256, RootfsSizeMiB: 1, RootfsDriveID: "rootfs", RootfsDrivePath: "rootfs.img"}, "vmlinux.bin", "", artifacts.CPUTemplateNone)
 	m.Compatibility.FirecrackerVersion = "1.16.1"
 	m.Platform = &artifacts.VMPlatform{SnapshotMode: "rootfsOnly"}
@@ -427,8 +428,8 @@ func TestNativeRootfsCapturedManifestAndReadiness(t *testing.T) {
 	m.Kernel.SHA256 = strings.Repeat("a", 64)
 	raw, err := artifacts.MarshalVMManifest(m)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(staging, publishedRootfsName), []byte("disk"), 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(staging, policyBundleName), []byte(`{"version":1}`), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, publishedRootfsName), []byte("disk"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, policyBundleName), []byte(`{"version":1}`), 0o600))
 	_, err = writeRootfsCapturedManifest(staging, raw, m, fastletapi.SandboxRuntimeLimits{})
 	require.NoError(t, err)
 	payload, err := os.ReadFile(filepath.Join(staging, snapshotManifestName))
@@ -444,12 +445,12 @@ func TestNativeRootfsCapturedManifestAndReadiness(t *testing.T) {
 	require.Contains(t, string(sumsRaw), got.Files[publishedRootfsName].SHA256+"  "+publishedRootfsName)
 	require.Contains(t, string(sumsRaw), got.Platform.StateFiles[policyBundleName].SHA256+"  "+policyBundleName)
 	cache := filepath.Dir(cachedManifestPath(root, image))
-	require.NoError(t, os.MkdirAll(cache, 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(cache, rootfsImageName), []byte("disk"), 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(cache, policyBundleName), []byte(`{"version":1}`), 0600))
-	require.NoError(t, os.WriteFile(cachedManifestPath(root, image), payload, 0600))
+	require.NoError(t, os.MkdirAll(cache, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, rootfsImageName), []byte("disk"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, policyBundleName), []byte(`{"version":1}`), 0o600))
+	require.NoError(t, os.WriteFile(cachedManifestPath(root, image), payload, 0o600))
 	require.NoError(t, verifyRestorableImage(root, image))
-	require.NoError(t, os.WriteFile(filepath.Join(cache, rootfsImageName), []byte("oops"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, rootfsImageName), []byte("oops"), 0o600))
 	require.ErrorIs(t, verifyRestorableImage(root, image), ErrImageNotReady)
 }
 
@@ -599,7 +600,9 @@ func TestPublishNativeRootfsCommitsLocalCache(t *testing.T) {
 	require.NoError(t, os.Rename(filepath.Join(staging3, publishedRootfsName+".tmp"), filepath.Join(staging3, publishedRootfsName)))
 	manifestBytes3, err := os.ReadFile(filepath.Join(staging3, snapshotManifestName))
 	require.NoError(t, err)
-	require.NoError(t, commitSnapshotCacheFiles(root, templateBroken, artifacts.SHA256Of(manifestBytes3), staging3, false, verified3, nil))
+	pinned3, err := commitSnapshotCacheFiles(root, templateBroken, artifacts.SHA256Of(manifestBytes3), staging3, false, verified3, nil)
+	require.NoError(t, err)
+	require.True(t, pinned3)
 	require.ErrorIs(t, verifyDeliveredImage(root, templateBroken, true), ErrImageNotReady)
 }
 
