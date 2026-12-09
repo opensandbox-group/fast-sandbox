@@ -165,6 +165,7 @@ type ArtifactStoreConfig struct {
 
 	OnTouchImage    func(image string)
 	OnImageNotReady func(ctx context.Context, reference string, restore *fastletapi.RestoreSpec)
+	OnSpillFreed    func()
 
 	MaxPublishingTasks    int
 	MaxPublishingPinBytes int64
@@ -457,7 +458,9 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 	if err := validateSandboxID(snapshotID); err != nil {
 		return fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, snapshotID)
 	}
-	cleanupSnapshotSpillForID(snapshotID)
+	if cleanupSnapshotSpillForID(snapshotID) && s.cfg.OnSpillFreed != nil {
+		s.cfg.OnSpillFreed()
+	}
 	candidates := s.oci.releaseRetainedPin(snapshotID)
 	if s.cfg.StagingRoot != "" {
 		candidates = append(candidates, filepath.Join(s.cfg.StagingRoot, snapshotID))

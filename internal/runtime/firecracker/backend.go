@@ -130,25 +130,6 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 
 	services := newFirecrackerBackendServices(cfg, fcCfg, ociRoot)
 
-	artifactStore := NewArtifactStore(ArtifactStoreConfig{
-		Config:                         fcCfg,
-		OCIRoot:                        ociRoot,
-		PodUID:                         cfg.FastletPodUID,
-		StagingRoot:                    stagingRoot,
-		RequireCommittedNativeManifest: cfg.AgentSocket != "" || cfg.AgentClient != nil,
-		RegistryProvider:               cfg.RegistryProvider,
-		AgentClientFunc:                services.agentClientOrNil,
-		RunFSBVM:                       cfg.RunFSBVM,
-		OCIPublisher:                   cfg.OCIPublisher,
-		HostCPUIdentity:                cfg.HostCPUIdentity,
-		SelectVMM:                      cfg.SelectVMM,
-		FixedFirecrackerVersion:        cfg.FixedFirecrackerVersion,
-		ResolveRootfsKernel:            cfg.ResolveRootfsKernel,
-		CutOCIUpper:                    cfg.CutOCIUpper,
-		ReflinkQualified:               reflinkQualified,
-		OnTouchImage:                   services.touchImage,
-	})
-
 	localStorage := cfg.LocalStorage
 	if localStorage == nil {
 		localStorage = NewLocalFileStorage()
@@ -192,6 +173,26 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		SyncGuestClock:         cfg.SyncGuestClock,
 		RunFSBVM:               cfg.RunFSBVM,
 		RootfsCaptureHooks:     cfg.RootfsCaptureHooks,
+	})
+
+	artifactStore := NewArtifactStore(ArtifactStoreConfig{
+		Config:                         fcCfg,
+		OCIRoot:                        ociRoot,
+		PodUID:                         cfg.FastletPodUID,
+		StagingRoot:                    stagingRoot,
+		RequireCommittedNativeManifest: cfg.AgentSocket != "" || cfg.AgentClient != nil,
+		RegistryProvider:               cfg.RegistryProvider,
+		AgentClientFunc:                services.agentClientOrNil,
+		RunFSBVM:                       cfg.RunFSBVM,
+		OCIPublisher:                   cfg.OCIPublisher,
+		HostCPUIdentity:                cfg.HostCPUIdentity,
+		SelectVMM:                      cfg.SelectVMM,
+		FixedFirecrackerVersion:        cfg.FixedFirecrackerVersion,
+		ResolveRootfsKernel:            cfg.ResolveRootfsKernel,
+		CutOCIUpper:                    cfg.CutOCIUpper,
+		ReflinkQualified:               reflinkQualified,
+		OnTouchImage:                   services.touchImage,
+		OnSpillFreed:                   vmmEngine.NotifySpillFreed,
 	})
 
 	nodeCaps := runtimecontract.NodeCapabilities{
