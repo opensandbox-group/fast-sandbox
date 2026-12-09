@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // mountReadOnly mounts the snapfiles ext4 device read-only at mountPoint
@@ -19,9 +21,16 @@ func mountReadOnly(device, mountPoint string) error {
 }
 
 // mountReadWrite mounts an ext4 device writable (build flow: init-script
-// injection into the rootfs device and population of the snapfiles device).
+// injection into the rootfs device).
 func mountReadWrite(device, mountPoint string) error {
 	return mountExt4(device, mountPoint, "rw")
+}
+
+// mountSnapfilesReadWrite mounts an ephemeral snapfiles upper for packing.
+// Disabling atime and journal barriers avoids write amplification on throwaway
+// uppers that are discarded on failure and mounted read-only after sealing.
+func mountSnapfilesReadWrite(device, mountPoint string) error {
+	return mountExt4(device, mountPoint, "rw,noatime,barrier=0")
 }
 
 // mountExt4 mounts device at mountPoint with the given ext4 mount mode. The
@@ -38,10 +47,17 @@ func mountExt4(device, mountPoint, mode string) error {
 	return nil
 }
 
-// mkfsExt4 formats device as ext4 (build flow: the blank snapfiles device).
-// -F forces the format on a non-interactive block device.
+// mkfsExt4 formats a blank snapfiles device as ext4. Snapfiles layers hold a
+// handful of large files, are sealed immutable, and are mounted read-only
+// (ADR-006), so journaling, initial discard, root reservation, and dense inode
+// tables are disabled to avoid unnecessary ublk writes.
 func mkfsExt4(ctx context.Context, device string) error {
-	command := exec.CommandContext(ctx, "mkfs.ext4", "-F", "-q", device)
+	command := exec.CommandContext(ctx, "mkfs.ext4", "-F", "-q",
+		"-O", "^has_journal",
+		"-E", "nodiscard",
+		"-m", "0",
+		"-i", "4194304",
+		device)
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("mkfs.ext4 %s: %w: %s", device, err, output)
 	}
@@ -120,11 +136,27 @@ func parseExt4Size(output string) (int64, error) {
 	return int64(blockCount * blockSize), nil
 }
 
-// syncFilesystems flushes all dirty pages to stable storage. It is called
-// before umount in the build flow so the committed upper layer cannot lose
-// freshly written snapshot files even if umount ordering changes later.
-func syncFilesystems() {
-	syscall.Sync()
+var syncfsFD = unix.Syncfs
+
+// syncFilesystemChecked flushes mountPoint via syncfs(2) and surfaces delayed
+// writeback errors (ENOSPC/EIO) so snapfiles capture fails closed before seal.
+func syncFilesystemChecked(mountPoint string) error {
+	dir, err := os.Open(mountPoint)
+	if err != nil {
+		return fmt.Errorf("open %s for syncfs: %w", mountPoint, err)
+	}
+	defer dir.Close()
+	if err := syncfsFD(int(dir.Fd())); err != nil {
+		return fmt.Errorf("syncfs %s: %w", mountPoint, err)
+	}
+	return nil
+}
+
+// syncFilesystem flushes mountPoint via syncfs(2) to avoid host-wide sync(2) stalls.
+func syncFilesystem(mountPoint string) {
+	if syncFilesystemChecked(mountPoint) != nil {
+		syscall.Sync()
+	}
 }
 
 // unmount detaches the filesystem at mountPoint. A not-mounted path is not an

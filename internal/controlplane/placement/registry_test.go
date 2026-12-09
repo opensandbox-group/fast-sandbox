@@ -894,7 +894,8 @@ func TestStaleRegistryHintsCannotExceedFastletCapacity(t *testing.T) {
 	// Deliberately stale/optimistic local view: it never observes any of the
 	// successful admissions below and continues returning the same candidate.
 	seedFastlet(t, registry, readyFastlet("fastlet-a", 0, 100))
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(&testutil.FakeRuntime{}, fastletsandbox.SandboxManagerConfig{
+	fakeRuntime := &testutil.FakeRuntime{}
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(fakeRuntime.Backend(), fakeRuntime.Probe(), fastletsandbox.SandboxManagerConfig{
 		Capacity: 5, FastletPodUID: "uid-fastlet-a",
 	})
 	require.NoError(t, err)

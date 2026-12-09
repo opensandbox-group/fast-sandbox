@@ -119,14 +119,15 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 		},
 		Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
 	}
-	driver, err := New(profile)
+	assembled, err := OpenBackend(ctx, BackendConfig{
+		Profile:        profile,
+		FastletPodUID:  podUID,
+		NetworkManager: manager,
+	})
 	require.NoError(t, err)
-	driver.SetNetworkManager(manager)
-	driver.SetFastletPodUID(podUID)
-	require.NoError(t, driver.Initialize(ctx, ""))
 	t.Cleanup(func() {
-		_ = driver.DeleteSandbox(context.Background(), ociChainSandboxID)
-		_ = driver.Close()
+		_ = assembled.Backend.Runtime.DeleteSandbox(context.Background(), ociChainSpec(podUID).Identity)
+		_ = assembled.Close()
 	})
 
 	manifestRef, artifactDigest := templateRef, ""
@@ -142,17 +143,16 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 		}
 		cycleCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		restoreStart := time.Now()
-		metadata, err := driver.EnsureSandbox(cycleCtx, ensureInput(spec))
+		metadata, err := assembled.Backend.Runtime.EnsureSandbox(cycleCtx, e2eEnsureInput(spec))
 		restoreDur := time.Since(restoreStart)
 		require.NoErrorf(t, err, "cycle %d: restore", cycle)
 		require.Positive(t, metadata.PID, "cycle %d: VM must be running", cycle)
 
 		snapshotID := fmt.Sprintf("chain-%06d", cycle)
-		// CreateSnapshot covers the pause window plus offline pack + push;
-		// the driver's klog line breaks the pause window down further.
 		checkpointStart := time.Now()
-		result, err := driver.CreateSnapshot(cycleCtx, &runtimecontract.SnapshotInput{
+		result, err := assembled.Backend.Capabilities.Snapshots.CreateSnapshot(cycleCtx, &runtimecontract.SnapshotInput{
 			SandboxID:  spec.Identity.SandboxUID,
+			Identity:   &spec.Identity,
 			SnapshotID: snapshotID,
 			Kind:       fastletapi.SnapshotKindCheckpoint,
 		})
@@ -161,7 +161,7 @@ func TestFirecrackerOCICheckpointChainE2E(t *testing.T) {
 
 		layers := fetchPublishedRootfsLayers(t, templateRef, snapshotID)
 		deleteStart := time.Now()
-		require.NoError(t, driver.DeleteSandbox(context.Background(), spec.Identity.SandboxUID))
+		require.NoError(t, assembled.Backend.Runtime.DeleteSandbox(context.Background(), spec.Identity))
 		waitForCleanSlot(t, manager, 1)
 		deleteDur := time.Since(deleteStart)
 		totalRestore, totalCheckpoint, totalDelete = totalRestore+restoreDur, totalCheckpoint+checkpointDur, totalDelete+deleteDur

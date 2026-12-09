@@ -1,0 +1,891 @@
+package fastpath
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	fastpathv2 "fast-sandbox/api/proto/v2"
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
+	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/controlplane/placement"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+)
+
+func TestPauseSandboxSyncWaitsForRuntimePublishingAndReleasesVM(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-pub"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-pub"}
+
+	var pauseActiveDuringCapture atomic.Bool
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		pauseActiveDuringCapture.Store(server.Orchestrator.FastPathPauseActive(key))
+		require.Equal(t, fastletapi.SnapshotKindCheckpoint, req.Snapshot.Kind)
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/checkpoints/pub@sha256:aaa",
+				ArtifactDigest:  "sha256:aaa",
+				SizeBytes:       4096,
+			},
+		}, nil
+	}
+
+	resp, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId: "pause-pub-1",
+		Sandbox:   &fastpathv2.SandboxReference{NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-pub"}, ExpectedUid: created.Sandbox.Identity.Uid},
+	})
+	require.NoError(t, err)
+	require.True(t, pauseActiveDuringCapture.Load(), "BeginFastPathPause must be active while PauseSandbox runs")
+	require.False(t, server.Orchestrator.FastPathPauseActive(key), "BeginFastPathPause must be released on return")
+
+	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_PAUSED, resp.Sandbox.State)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, resp.Sandbox.Runtime.State)
+	require.NotNil(t, resp.Sandbox.Checkpoint)
+	require.Equal(t, fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHING, resp.Sandbox.Checkpoint.PublishState)
+	require.Equal(t, "oci://registry.example/checkpoints/pub@sha256:aaa", resp.Sandbox.Checkpoint.ManifestRef)
+	require.Equal(t, "sha256:aaa", resp.Sandbox.Checkpoint.ArtifactDigest)
+	require.Equal(t, int64(4096), resp.Sandbox.Checkpoint.SizeBytes)
+	require.Equal(t, "fastlet-a", resp.Sandbox.Checkpoint.FastletName)
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+	require.Equal(t, apiv1alpha2.RuntimePublishing, persisted.Status.Runtime.State)
+	require.Empty(t, persisted.Status.Placement.FastletName)
+	require.Equal(t, int64(2), persisted.Status.DataPlane.RouteGeneration, "route generation must advance even when pausing right after CreateSandbox")
+	envelope, envErr := assignment.AssignmentFromAnnotation(&persisted)
+	require.NoError(t, envErr)
+	require.Nil(t, envelope, "assignment annotation must be cleared before returning Publishing")
+	require.NotNil(t, persisted.Status.Runtime.Checkpoint)
+	require.Equal(t, apiv1alpha2.CheckpointPublishStatePublishing, persisted.Status.Runtime.Checkpoint.PublishState)
+	require.NotEmpty(t, persisted.Status.Runtime.Checkpoint.RuntimeInstanceID)
+	require.Equal(t, int64(1), persisted.Status.Runtime.Checkpoint.InstanceGeneration)
+	require.Equal(t, int64(1), persisted.Status.Runtime.Checkpoint.AssignmentAttempt)
+	require.True(t, persisted.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "Publishing"))
+	require.True(t, persisted.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, "CheckpointLocalPublishing"))
+
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.deleteCalls, "source VM must be released synchronously")
+	require.Empty(t, fastlet.deleteSnapReqs, "background Publishing checkpoint task must not be deleted")
+	fastlet.mu.Unlock()
+
+	// GetSandbox serves CRD projection for RuntimePublishing without hitting Fastlet.
+	inspectBefore := fastlet.inspectCalls
+	got, err := server.GetSandbox(context.Background(), &fastpathv2.GetSandboxRequest{
+		Sandbox: expectedReference("sandbox-pub", "default"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, got.Sandbox.Runtime.State)
+	require.Equal(t, fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHING, got.Sandbox.Checkpoint.PublishState)
+	require.Equal(t, inspectBefore, fastlet.inspectCalls)
+
+	// Replaying PauseSandbox while already RuntimePublishing is an idempotent fast-return.
+	createCallsBefore := len(fastlet.snapshotSpecs)
+	replayed, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId: "pause-pub-2",
+		Sandbox:   expectedReference("sandbox-pub", "default"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, replayed.Sandbox.Runtime.State)
+	require.Equal(t, createCallsBefore, len(fastlet.snapshotSpecs), "idempotent replay must not re-invoke CreateSnapshot")
+}
+
+func TestPauseSandboxPollsNonLocalCheckpointToPausedAndCleansTask(t *testing.T) {
+	origBackoff := pausePollBackoff
+	pausePollBackoff = []time.Duration{time.Millisecond}
+	defer func() { pausePollBackoff = origBackoff }()
+
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sandbox-s3"))
+	require.NoError(t, err)
+
+	var observeCount atomic.Int32
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: false,
+			},
+		}, nil
+	}
+	fastlet.inspectSnapFn = func(req *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error) {
+		if observeCount.Add(1) < 2 {
+			return &fastletapi.InspectSnapshotResponse{
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+					Phase:           fastletapi.SnapshotPhasePublishing,
+					LocalConsumable: false,
+				},
+			}, nil
+		}
+		return &fastletapi.InspectSnapshotResponse{
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:     "snap-" + req.Identity.SnapshotUID,
+				Phase:          fastletapi.SnapshotPhaseSucceeded,
+				ManifestRef:    "s3://bucket/publish/s3/manifest.json",
+				ArtifactDigest: "sha256:s3digest",
+				SizeBytes:      8192,
+			},
+		}, nil
+	}
+
+	resp, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sandbox-s3", "default"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED, resp.Sandbox.Runtime.State)
+	require.NotNil(t, resp.Sandbox.Checkpoint)
+	require.Equal(t, fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHED, resp.Sandbox.Checkpoint.PublishState)
+	require.Equal(t, "s3://bucket/publish/s3/manifest.json", resp.Sandbox.Checkpoint.ManifestRef)
+	require.GreaterOrEqual(t, observeCount.Load(), int32(2))
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-s3"}, &persisted))
+	require.Equal(t, apiv1alpha2.RuntimePaused, persisted.Status.Runtime.State)
+	require.True(t, persisted.Status.HasCondition(apiv1alpha2.SandboxConditionSuspended, metav1.ConditionTrue, "CheckpointPublished"))
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.deleteCalls)
+	require.Len(t, fastlet.deleteSnapReqs, 1)
+	require.False(t, fastlet.deleteSnapReqs[0].CancelPublishing)
+	fastlet.mu.Unlock()
+}
+
+func TestPauseSandboxRollsBackSpecStateOnDeterministicPreReleaseRejections(t *testing.T) {
+	cases := []struct {
+		name         string
+		createSnapFn func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error)
+		wantCode     codes.Code
+		wantDeleted  int
+	}{
+		{
+			name: "unsupported",
+			createSnapFn: func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+				return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects},
+					&fastletapi.FastletError{Code: fastletapi.ErrorSnapshotUnsupported, Message: "container runtime does not support snapshots"}
+			},
+			wantCode: codes.Unimplemented,
+		},
+		{
+			name: "conflict",
+			createSnapFn: func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+				return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects},
+					&fastletapi.FastletError{Code: fastletapi.ErrorConflict, Message: "checkpoint conflict"}
+			},
+			wantCode: codes.Aborted,
+		},
+		{
+			name: "insufficient-storage-local-failure",
+			createSnapFn: func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+				return &fastletapi.CreateSnapshotResponse{
+					Disposition: fastletapi.CreateDispositionCreated,
+					Snapshot: &fastletapi.SnapshotStatus{
+						SnapshotID: "snap-" + req.Identity.SnapshotUID,
+						Phase:      fastletapi.SnapshotPhaseFailed,
+						Reason:     "InsufficientStorage",
+						Message:    "pinned cache budget exceeded",
+					},
+				}, nil
+			},
+			wantCode:    codes.ResourceExhausted,
+			wantDeleted: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, k8sClient, _, fastlet := newV2Server(t)
+			name := "sandbox-" + tc.name
+			_, err := server.CreateSandbox(context.Background(), createRequest(name))
+			require.NoError(t, err)
+			fastlet.createSnapFn = tc.createSnapFn
+
+			_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+				Sandbox: expectedReference(name, "default"),
+			})
+			require.Equal(t, tc.wantCode, status.Code(err))
+
+			var persisted apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: name}, &persisted))
+			require.Equal(t, apiv1alpha2.SandboxStateRunning, persisted.Spec.State, "pre-release deterministic rejection must roll spec.state back to Running")
+			require.Nil(t, persisted.Status.Runtime.Checkpoint)
+			fastlet.mu.Lock()
+			require.Zero(t, fastlet.deleteCalls, "source VM must remain alive on pre-release failure")
+			require.Len(t, fastlet.deleteSnapReqs, tc.wantDeleted)
+			fastlet.mu.Unlock()
+		})
+	}
+}
+
+func TestPauseSandboxRollbackRespectsGenerationFence(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sandbox-fenced"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-fenced"}
+
+	fastlet.createSnapFn = func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		// Simulate a concurrent spec update bumping Generation while CreateCheckpoint runs.
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+		current.Generation++
+		require.NoError(t, k8sClient.Update(context.Background(), &current))
+		return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects},
+			&fastletapi.FastletError{Code: fastletapi.ErrorSnapshotUnsupported, Message: "unsupported"}
+	}
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sandbox-fenced", "default"),
+	})
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State, "generation-fenced rollback must skip when a newer generation exists")
+}
+
+func TestPauseSandboxContextCancellationHandsOffToReconciler(t *testing.T) {
+	origBackoff := pausePollBackoff
+	pausePollBackoff = []time.Duration{5 * time.Millisecond}
+	defer func() { pausePollBackoff = origBackoff }()
+
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sandbox-timeout"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-timeout"}
+
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot:    &fastletapi.SnapshotStatus{SnapshotID: "snap-" + req.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating},
+		}, nil
+	}
+	fastlet.inspectSnapFn = func(req *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error) {
+		return &fastletapi.InspectSnapshotResponse{
+			Snapshot: &fastletapi.SnapshotStatus{SnapshotID: "snap-" + req.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err = server.PauseSandbox(ctx, &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sandbox-timeout", "default"),
+	})
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.False(t, server.Orchestrator.FastPathPauseActive(key), "FastPathPauseActive must be released so reconciler takes over")
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State, "context timeout must preserve Paused intent for reconciler convergence")
+}
+
+func TestPauseSandboxRejectsNonReadyLiveRuntime(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sandbox-creating"))
+	require.NoError(t, err)
+	fastlet.inspectStatus = testObservedStatus("uid-sandbox-creating", "creating", 1, nil)
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sandbox-creating", "default"),
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-creating"}, &persisted))
+	require.NotEqual(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+}
+
+func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+	pool.Spec.InfraComponents = nil
+	require.NoError(t, k8sClient.Update(context.Background(), &pool))
+
+	registry := placement.NewInMemoryRegistry()
+	server.Orchestrator.Registry = registry
+
+	seedFastlet := func(name, podUID, poolName string, used, capacity int, runtimeReady, draining bool) {
+		now := time.Now()
+		params, err := server.Orchestrator.ResolveRuntime(context.Background(), &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "probe"},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a"},
+		})
+		require.NoError(t, err)
+		info := placement.FastletInfo{
+			ID:                  placement.NewFastletID("default", name),
+			Namespace:           "default",
+			PoolName:            poolName,
+			PodName:             name,
+			PodUID:              podUID,
+			PodIP:               "10.0.0.10",
+			NodeName:            "node-" + name,
+			RuntimeName:         params.RuntimeName,
+			RuntimeProfileHash:  params.RuntimeProfileHash,
+			ResourceProfileHash: params.ResourceProfileHash,
+			InfraRevision:       params.InfraRevision,
+			PodReady:            true,
+			DrainRequested:      draining,
+			PodObservedAt:       now,
+		}
+		registry.UpsertPod(info)
+		seq := uint64(1)
+		if existing, ok := registry.GetFastletByID(info.ID); ok && existing.PodUID == podUID {
+			seq = existing.HeartbeatSequence + 1
+		}
+		require.NoError(t, registry.ApplyHeartbeat(info.ID, podUID, &fastletapi.HeartbeatResponse{
+			FastletStatus: fastletapi.FastletStatus{
+				FastletPodUID:       podUID,
+				RuntimeReady:        runtimeReady,
+				InfraReady:          true,
+				Draining:            draining,
+				RuntimeProfileHash:  params.RuntimeProfileHash,
+				ResourceProfileHash: params.ResourceProfileHash,
+				InfraRevision:       params.InfraRevision,
+				Admission:           fastletapi.AdmissionStatus{Capacity: capacity, Used: used, Running: used},
+			},
+			Sequence: seq,
+			Cache:    fastletapi.CacheSnapshot{Epoch: "boot-1", Revision: 1, Full: true, Complete: true},
+		}, now))
+	}
+
+	// Publishing without checkpoint is rejected with FailedPrecondition.
+	noCkpt := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pub-no-ckpt", Namespace: "default", UID: types.UID("uid-no-ckpt")},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), noCkpt))
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pub-no-ckpt"}, noCkpt))
+	noCkpt.Status.Runtime = apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePublishing}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), noCkpt))
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("pub-no-ckpt", "default"),
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	// Create a Publishing Sandbox pinned to fastlet-src/pod-src.
+	pub := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pub-sbx", Namespace: "default", UID: types.UID("uid-pub-sbx")},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), pub))
+	key := types.NamespacedName{Namespace: "default", Name: "pub-sbx"}
+	require.NoError(t, k8sClient.Get(context.Background(), key, pub))
+	pub.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State: apiv1alpha2.RuntimePublishing,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-pub-1",
+			ManifestRef:    "oci://registry.example/ckpt@sha256:pub1",
+			ArtifactDigest: "sha256:pub1",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+			FastletName:    "fastlet-src",
+			FastletPodUID:  "pod-src",
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), pub))
+
+	assertSpecStillPaused := func(t *testing.T) {
+		t.Helper()
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, current.Spec.State, "failed precheck must not mutate spec.state")
+	}
+
+	// 1. Gone -> FailedPrecondition.
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("pub-sbx", "default"),
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assertSpecStillPaused(t)
+
+	// 2. Incompatible (different pool) -> FailedPrecondition.
+	seedFastlet("fastlet-src", "pod-src", "other-pool", 0, 10, true, false)
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("pub-sbx", "default"),
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assertSpecStillPaused(t)
+
+	// 3. NotReady (runtime not ready) -> Unavailable.
+	seedFastlet("fastlet-src", "pod-src", "pool-a", 0, 10, false, false)
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("pub-sbx", "default"),
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	assertSpecStillPaused(t)
+
+	// 4. Full -> ResourceExhausted.
+	seedFastlet("fastlet-src", "pod-src", "pool-a", 10, 10, true, false)
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("pub-sbx", "default"),
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	assertSpecStillPaused(t)
+
+	// 5. Eligible (including a draining producing Fastlet with free capacity) -> succeeds and patches spec.state=Running.
+	seedFastlet("fastlet-src", "pod-src", "pool-a", 2, 10, true, true)
+	resp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox:              expectedReference("pub-sbx", "default"),
+		ExpectedCheckpointId: "ckpt-pub-1",
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_RUNNING, resp.Sandbox.State)
+	require.NotNil(t, resp.Sandbox.Checkpoint)
+	require.Equal(t, fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHING, resp.Sandbox.Checkpoint.PublishState)
+
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+
+	// 6. Published checkpoint skips hard-affinity precheck even when original Fastlet is gone.
+	published := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "paused-published", Namespace: "default", UID: types.UID("uid-paused-published")},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), published))
+	pubKey := types.NamespacedName{Namespace: "default", Name: "paused-published"}
+	require.NoError(t, k8sClient.Get(context.Background(), pubKey, published))
+	published.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State: apiv1alpha2.RuntimePaused,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-published",
+			ManifestRef:    "oci://registry.example/ckpt@sha256:done",
+			ArtifactDigest: "sha256:done",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			FastletName:    "fastlet-deleted",
+			FastletPodUID:  "pod-deleted",
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), published))
+	pubResp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("paused-published", "default"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_RUNNING, pubResp.Sandbox.State)
+	require.Equal(t, fastpathv2.CheckpointPublishState_CHECKPOINT_PUBLISH_STATE_PUBLISHED, pubResp.Sandbox.Checkpoint.PublishState)
+}
+
+func TestPauseSandboxAbortsWithoutReleasingVMOnConcurrentResume(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-cancel-pause"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-cancel-pause"}
+
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		// Simulate a concurrent ResumeSandbox canceling the pause before the
+		// checkpoint is persisted.
+		_, resumeErr := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-cancel-pause"},
+				ExpectedUid:    created.Sandbox.Identity.Uid,
+			},
+		})
+		require.NoError(t, resumeErr)
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/checkpoints/canceled@sha256:ccc",
+				ArtifactDigest:  "sha256:ccc",
+				SizeBytes:       1024,
+			},
+		}, nil
+	}
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-cancel-pause"},
+			ExpectedUid:    created.Sandbox.Identity.Uid,
+		},
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, persisted.Spec.State)
+	require.Nil(t, persisted.Status.Runtime.Checkpoint, "canceled pause must not persist checkpoint")
+	require.NotEqual(t, apiv1alpha2.RuntimePublishing, persisted.Status.Runtime.State)
+	require.NotEqual(t, apiv1alpha2.RuntimePaused, persisted.Status.Runtime.State)
+
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.deleteCalls, "canceled pause must not release the live VM")
+	require.Len(t, fastlet.deleteSnapReqs, 1)
+	require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing, "unused checkpoint task should be canceled best-effort")
+	fastlet.mu.Unlock()
+}
+
+func TestPauseSandboxStatusWritesFenceOriginalUID(t *testing.T) {
+	t.Run("recreated-during-checkpoint-capture", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-recreated-capture"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sandbox-recreated-capture"}
+
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			// Delete and recreate the Sandbox under the same name with a new UID.
+			var old apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &old))
+			old.Finalizers = nil
+			require.NoError(t, k8sClient.Update(context.Background(), &old))
+			require.NoError(t, k8sClient.Delete(context.Background(), &old))
+			replacement := &apiv1alpha2.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sandbox-recreated-capture", Namespace: "default", UID: types.UID("uid-replacement-1"), Generation: 1},
+				Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+			}
+			require.NoError(t, k8sClient.Create(context.Background(), replacement))
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+					Phase:           fastletapi.SnapshotPhasePublishing,
+					LocalConsumable: true,
+					ManifestRef:     "oci://registry.example/checkpoints/recreated@sha256:ddd",
+					ArtifactDigest:  "sha256:ddd",
+					SizeBytes:       1024,
+				},
+			}, nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-recreated-capture"},
+				ExpectedUid:    created.Sandbox.Identity.Uid,
+			},
+		})
+		require.Equal(t, codes.Aborted, status.Code(err))
+
+		var replacement apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &replacement))
+		require.Equal(t, types.UID("uid-replacement-1"), replacement.UID)
+		require.Empty(t, replacement.Status.Runtime.State, "replacement Sandbox status must remain untouched")
+		require.Nil(t, replacement.Status.Runtime.Checkpoint)
+		fastlet.mu.Lock()
+		require.Zero(t, fastlet.deleteCalls)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("recreated-before-final-status-write", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		original := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-recreated-final", Namespace: "default", UID: types.UID("uid-original-2"), Generation: 1},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+		}
+		replacement := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-recreated-final", Namespace: "default", UID: types.UID("uid-replacement-2"), Generation: 1},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStateRunning},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), replacement))
+
+		_, err := server.finalizeFastPathPausedStatus(context.Background(), server.Orchestrator, original, original.UID, &apiv1alpha2.CheckpointStatus{CheckpointID: "ckpt-1"}, apiv1alpha2.CheckpointPublishStatePublishing)
+		require.Equal(t, codes.Aborted, status.Code(err))
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-recreated-final"}, &persisted))
+		require.Equal(t, types.UID("uid-replacement-2"), persisted.UID)
+		require.Empty(t, persisted.Status.Runtime.State, "UID-fenced status patch must not overwrite replacement Sandbox")
+	})
+
+	t.Run("concurrent-reset-before-final-status-write-aborts-and-cancels-upload", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox-reset-final", Namespace: "default", UID: types.UID("uid-reset-final"), Generation: 2},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		key := types.NamespacedName{Namespace: "default", Name: "sandbox-reset-final"}
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		// Simulate reconcileReset having cleared the checkpoint and transitioned to RuntimePending.
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePending, Generation: 2}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+		checkpoint := &apiv1alpha2.CheckpointStatus{
+			CheckpointID:       "ckpt-reset",
+			FastletName:        "fastlet-a",
+			FastletPodUID:      "pod-a",
+			PublishState:       apiv1alpha2.CheckpointPublishStatePublishing,
+			RuntimeInstanceID:  "runtime-reset",
+			InstanceGeneration: 1,
+			AssignmentAttempt:  1,
+		}
+		_, err := server.finalizeFastPathPausedStatus(context.Background(), server.Orchestrator, sbx, sbx.UID, checkpoint, apiv1alpha2.CheckpointPublishStatePublishing)
+		require.Equal(t, codes.Aborted, status.Code(err))
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Equal(t, apiv1alpha2.RuntimePending, persisted.Status.Runtime.State, "concurrent reset state must not be overwritten to Publishing/Paused")
+		require.Nil(t, persisted.Status.Runtime.Checkpoint)
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.deleteSnapReqs, 1)
+		require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing)
+		require.Equal(t, "ckpt-reset", fastlet.deleteSnapReqs[0].Identity.SnapshotUID)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("deleted-during-checkpoint-capture-returns-notfound-and-cancels-upload", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-deleted-capture"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sandbox-deleted-capture"}
+
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			var old apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &old))
+			old.Finalizers = nil
+			require.NoError(t, k8sClient.Update(context.Background(), &old))
+			require.NoError(t, k8sClient.Delete(context.Background(), &old))
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+					Phase:           fastletapi.SnapshotPhasePublishing,
+					LocalConsumable: true,
+					ManifestRef:     "oci://registry.example/checkpoints/del@sha256:del",
+					ArtifactDigest:  "sha256:del",
+					SizeBytes:       1024,
+				},
+			}, nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: &fastpathv2.SandboxReference{
+				NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sandbox-deleted-capture"},
+				ExpectedUid:    created.Sandbox.Identity.Uid,
+			},
+		})
+		require.Equal(t, codes.NotFound, status.Code(err))
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.deleteSnapReqs, 1)
+		require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing, "API NotFound during checkpoint persist must cancel the orphaned upload")
+		fastlet.mu.Unlock()
+	})
+}
+
+func TestPauseSandboxServerSideTimeoutHandsOffToReconciler(t *testing.T) {
+	origTimeout := defaultFastPathPauseTimeout
+	origBackoff := pausePollBackoff
+	defaultFastPathPauseTimeout = 20 * time.Millisecond
+	pausePollBackoff = []time.Duration{5 * time.Millisecond}
+	defer func() {
+		defaultFastPathPauseTimeout = origTimeout
+		pausePollBackoff = origBackoff
+	}()
+
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sandbox-server-cap"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-server-cap"}
+
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot:    &fastletapi.SnapshotStatus{SnapshotID: "snap-" + req.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhasePublishing, LocalConsumable: false},
+		}, nil
+	}
+	fastlet.inspectSnapFn = func(req *fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error) {
+		return &fastletapi.InspectSnapshotResponse{
+			Snapshot: &fastletapi.SnapshotStatus{SnapshotID: "snap-" + req.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhasePublishing, LocalConsumable: false},
+		}, nil
+	}
+
+	// Deadline-less caller must still be bounded by defaultFastPathPauseTimeout.
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sandbox-server-cap", "default"),
+	})
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.False(t, server.Orchestrator.FastPathPauseActive(key))
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+}
+
+func TestPauseSandboxAllowsBenignConcurrentSpecUpdateWhileStillPaused(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sandbox-benign-update"))
+	require.NoError(t, err)
+	key := types.NamespacedName{Namespace: "default", Name: "sandbox-benign-update"}
+
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		// Simulate a concurrent UpdateSandbox extending expireTime while spec.state remains Paused.
+		var current apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+		later := metav1.NewTime(time.Now().Add(time.Hour))
+		current.Spec.ExpireTime = &later
+		current.Generation++
+		require.NoError(t, k8sClient.Update(context.Background(), &current))
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/checkpoints/benign@sha256:eee",
+				ArtifactDigest:  "sha256:eee",
+				SizeBytes:       1024,
+			},
+		}, nil
+	}
+
+	resp, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sandbox-benign-update", "default"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, resp.Sandbox.Runtime.State)
+	require.NotNil(t, resp.Sandbox.Checkpoint)
+}
+
+func TestResumeSandboxRejectsTerminalStates(t *testing.T) {
+	for _, state := range []apiv1alpha2.RuntimeState{apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping} {
+		t.Run(string(state), func(t *testing.T) {
+			server, k8sClient, _, _ := newV2Server(t)
+			name := "terminal-" + string(state)
+			sbx := &apiv1alpha2.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID("uid-" + name)},
+				Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+			}
+			require.NoError(t, k8sClient.Create(context.Background(), sbx))
+			key := types.NamespacedName{Namespace: "default", Name: name}
+			require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+			sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{State: state}
+			require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+			_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+				Sandbox: expectedReference(name, "default"),
+			})
+			require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			require.Contains(t, err.Error(), "resetRevision")
+
+			var persisted apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+			require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+		})
+	}
+}
+
+func TestWaitFastPathRuntimeDeletedAndGrpcResumeAffinityErrorMappings(t *testing.T) {
+	t.Run("grpc-resume-affinity-error-mappings", func(t *testing.T) {
+		require.Equal(t, codes.ResourceExhausted, status.Code(grpcResumeAffinityError(orchestration.ErrNoCandidate)))
+		require.Equal(t, codes.InvalidArgument, status.Code(grpcResumeAffinityError(&orchestration.SandboxResourceResolutionError{
+			Reason: orchestration.ReasonInvalidSandboxResources, Err: errors.New("bad limits"),
+		})))
+		require.Equal(t, codes.FailedPrecondition, status.Code(grpcResumeAffinityError(errors.New("generic"))))
+	})
+
+	t.Run("wait-runtime-deleted-unavailable-fastlet", func(t *testing.T) {
+		server, _, registry, _ := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sandbox-unavail-del"))
+		require.NoError(t, err)
+		var sbx apiv1alpha2.Sandbox
+		require.NoError(t, server.K8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sandbox-unavail-del"}, &sbx))
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+
+		err = waitFastPathRuntimeDeleted(context.Background(), server.Orchestrator, &sbx)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+	})
+}
+
+func TestPauseSandboxGenerationFencedIdempotentReplay(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(context.Background(), createRequest("sbx-pause-fence"))
+	require.NoError(t, err)
+
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-pause-fence"}
+	var sbx apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Generation = 5
+	require.NoError(t, k8sClient.Update(context.Background(), &sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Status.Runtime.State = apiv1alpha2.RuntimeReady
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &sbx))
+
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		return &fastletapi.CreateSnapshotResponse{
+			Disposition: fastletapi.CreateDispositionCreated,
+			Snapshot: &fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-fence",
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/ckpt@sha256:fence1",
+				ArtifactDigest:  "fence1",
+				SizeBytes:       1024,
+			},
+		}, nil
+	}
+
+	resp, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, resp.Sandbox.Runtime.State)
+
+	// Simulate Kubernetes API server bumping metadata.generation from 5 -> 6 on spec.state=Paused.
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	require.NotEmpty(t, sbx.Annotations[assignment.AnnotationPauseFence])
+	sbx.Generation = 6
+	require.NoError(t, k8sClient.Update(context.Background(), &sbx))
+
+	// Replay with same request_id and original expected_generation=5 succeeds idempotently.
+	replay, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(6), replay.Generation)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, replay.Sandbox.Runtime.State)
+
+	// Different request_id or omitted request_id with expected_generation=5 must fail closed with Aborted.
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-2",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	// A subsequent spec edit bumping generation to 7 invalidates replay of generation 5.
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Generation = 7
+	require.NoError(t, k8sClient.Update(context.Background(), &sbx))
+	_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+		RequestId:          "req-pause-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 5,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	// ResumeSandbox clears AnnotationPauseFence.
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	sbx.Status.Runtime.Checkpoint.PublishState = apiv1alpha2.CheckpointPublishStatePublished
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &sbx))
+	_, err = server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		RequestId:          "req-resume-1",
+		Sandbox:            expectedReference("sbx-pause-fence", "default"),
+		ExpectedGeneration: 7,
+	})
+	require.NoError(t, err)
+	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
+	require.Empty(t, sbx.Annotations[assignment.AnnotationPauseFence])
+}

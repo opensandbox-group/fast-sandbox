@@ -30,6 +30,7 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // Consume a verified real rootfs upper; publish only to this test's in-memory Registry.
@@ -73,14 +74,12 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	require.Equal(t, "/opt/fast-sandbox/firecracker", os.Getenv("FC_VMM_DIR"))
 	pod := "rootfs-e2e-pod"
 	profile := runtimecatalog.RuntimeProfile{Name: apiv1alpha2.RuntimeFirecracker, ProfileHash: "rootfs-e2e", Firecracker: &runtimecatalog.FirecrackerConfig{BinaryPath: binary, VMMDir: os.Getenv("FC_VMM_DIR"), KernelPath: kernel, JailerPath: os.Getenv("FC_JAILER"), RootfsPath: "/unused-oci-rootfs", StateRoot: "/var/lib/fast-sandbox/firecracker", DefaultVCPUs: 1, DefaultMemory: "256Mi", BootTimeoutSeconds: 30}, Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady}}
-	// The external harness must mount disposable assets and an empty state
-	// directory at the production paths; never use a populated node here.
-	entries, err := os.ReadDir(profile.Firecracker.StateRoot)
+	stateRoot := profile.Firecracker.StateRoot
+	ociRoot := ociRootForPod(stateRoot, pod)
+	fsbArgs := buildFSBArgs(stateRoot, ociRoot, profile.Firecracker.VMMDir, profile.Firecracker.BinaryPath, ociPlainHTTP())
+	entries, err := os.ReadDir(stateRoot)
 	require.NoError(t, err)
 	require.Empty(t, entries, "auto-qualification E2E requires isolated empty production paths")
-	driver, err := New(profile)
-	require.NoError(t, err)
-	driver.SetFastletPodUID(pod)
 	var counter atomic.Int64
 	network, err := fastletnetwork.NewManager(fastletnetwork.Config{Capacity: 2, PodUID: pod, StateRoot: filepath.Join(root, "network"), NetNSRoot: "/run/netns", HostNetNSRoot: "/run/netns", IDGenerator: func() (string, error) { return fmt.Sprintf("rootfs-%d-%d", os.Getpid(), counter.Add(1)), nil }, Now: time.Now, ReplenishTimeout: time.Minute}, fastletnetwork.NewGuestVMNetNSDriver(fastletnetwork.LinuxDriverConfig{}), newMemoryStateStore())
 	require.NoError(t, err)
@@ -88,19 +87,23 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, os.MkdirAll("/run/fast-sandbox/netns", 0755))
 	require.NoError(t, network.Initialize(ctx))
 	defer network.Close(context.Background())
-	driver.SetNetworkManager(network)
-	require.NoError(t, driver.Initialize(ctx, ""))
-	defer driver.Close()
+	assembled, err := OpenBackend(ctx, BackendConfig{
+		Profile:        profile,
+		FastletPodUID:  pod,
+		NetworkManager: network,
+	})
+	require.NoError(t, err)
+	defer func() { _ = assembled.Close() }()
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		output, e := exec.CommandContext(cleanup, "fsb-vm", append(driver.fsbArgs(), "cleanup-snapfiles")...).CombinedOutput()
+		output, e := exec.CommandContext(cleanup, "fsb-vm", append(fsbArgs, "cleanup-snapfiles")...).CombinedOutput()
 		if e != nil {
 			keepRoot = true
 			t.Errorf("keep backing files %s: cleanup failed: %v: %s", root, e, output)
 		}
 	}()
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(driver, fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: pod, RuntimeName: apiv1alpha2.RuntimeFirecracker})
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(assembled.Backend, assembled.Probe, fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: pod, RuntimeName: apiv1alpha2.RuntimeFirecracker})
 	require.NoError(t, err)
 
 	bundle := filepath.Join(root, "seed")
@@ -131,12 +134,13 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	raw, err = artifacts.MarshalVMManifest(manifest)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "manifest.json"), raw, 0600))
-	args := append(driver.fsbArgs(), "pack", "--bundle-dir", bundle, "--output", "seed:test", "--rootfs-only")
+	args := append(fsbArgs, "pack", "--bundle-dir", bundle, "--output", "seed:test", "--rootfs-only")
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	require.NoError(t, err, string(output))
-	ref, _, err := ocitemplate.Push(ctx, filepath.Join(driver.ociRoot(), "artifacts", "seed_test"), upper.Repository+":seed", raw, nil, ocitemplate.WithPlainHTTP(true))
+	ref, _, err := ocitemplate.Push(ctx, filepath.Join(ociRoot, "artifacts", "seed_test"), upper.Repository+":seed", raw, nil, ocitemplate.WithPlainHTTP(true))
 	require.NoError(t, err)
 
+	vmmHelper := NewVMMEngine(VMMEngineConfig{Config: *profile.Firecracker, PodUID: pod, OCIRoot: ociRoot})
 	initialBoot := 0
 	for cycle := 0; cycle < 2; cycle++ {
 		id := fmt.Sprintf("rootfs-chain-%d", cycle)
@@ -145,8 +149,10 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 		response, e := manager.CreateSandbox(ctx, req)
 		require.NoError(t, e)
 		require.Equal(t, fastletapi.CreateDispositionCreated, response.Disposition)
-		defer driver.DeleteSandbox(context.Background(), id)
-		state, e := loadState(filepath.Join(driver.config.StateRoot, sandboxStateDir, id))
+		defer func(id fastletapi.SandboxIdentity) {
+			_ = assembled.Backend.Runtime.DeleteSandbox(context.Background(), id)
+		}(identity)
+		state, e := loadState(filepath.Join(stateRoot, sandboxStateDir, id))
 		require.NoError(t, e)
 		if profile.Firecracker.VMMDir != "" {
 			require.NotNil(t, state.VMM)
@@ -159,9 +165,13 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 		expectedNS, e := os.Stat(state.Allocation.Network.NamespacePath)
 		require.NoError(t, e)
 		require.True(t, os.SameFile(actualNS, expectedNS), "VMM must run in its allocated netns")
-		c := driver.newClient(state.APIAddress)
+		c := NewClient(state.APIAddress)
 		var guest guestcontrol.Client
-		require.Eventually(t, func() bool { var e error; guest, _, e = driver.captureGuest(ctx, state, manifest, c); return e == nil }, 30*time.Second, 100*time.Millisecond)
+		require.Eventually(t, func() bool {
+			var e error
+			guest, _, e = captureGuestForVM(ctx, state.PID, manifest, c)
+			return e == nil
+		}, 30*time.Second, 100*time.Millisecond)
 		var marker [][]byte
 		require.Eventually(t, func() bool {
 			log, err := os.ReadFile(filepath.Join(filepath.Dir(state.APIAddress), processLogName))
@@ -183,7 +193,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 		require.NoError(t, e, string(ping))
 		if cycle == 0 {
 			if autoQualification {
-				_, err := driver.qualifyRootfsSource(ctx, state, manifest)
+				_, err := vmmHelper.qualifyRootfsCaptureSource(ctx, state, state.APIAddress, manifest, c)
 				require.NoError(t, err, "no profile: boot provenance, deployed bundles and the managed VMM selection must qualify the live VM")
 				t.Log("automatic qualification passed; no authored profile involved")
 			}
@@ -224,35 +234,38 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 			status, e := c.VMState(ctx)
 			require.NoError(t, e)
 			require.Equal(t, "Running", status)
-			journal, e := loadCaptureJournal(filepath.Join(driver.config.StateRoot, sandboxStateDir, id, "rootfs-capture"))
+			journal, e := loadCaptureJournal(filepath.Join(stateRoot, sandboxStateDir, id, "rootfs-capture"))
 			require.NoError(t, e)
 			require.Equal(t, captureRecovered, journal.record.Phase)
 			t.Logf("Fastlet snapshot published %s; source resumed and transaction recovered", ref)
 		}
 		if cycle == 1 {
-			// Simulate loss of coordinator memory after Pause, then recover from the journal with a new Driver; this is not a SIGKILL test.
+			// Simulate loss of coordinator memory after Pause, then recover from the journal with a new Backend; this is not a SIGKILL test.
 			caps, e := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: "capabilities"})
 			require.NoError(t, e)
 			incarnation, e := captureProcessIdentity(ctx, state.APIAddress, state.PID)
 			require.NoError(t, e)
 			request := guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: "restart-recovery", LeaseMillis: 10000}
-			directory := filepath.Join(driver.config.StateRoot, sandboxStateDir, id)
-			release, e := lockSandboxLifecycle(ctx, driver.config.StateRoot, id)
-			require.NoError(t, e)
-			journal, e := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &identity, Incarnation: incarnation, Device: filepath.Join(filepath.Dir(state.APIAddress), "rootfs.dev"), Staging: snapshotStagingPath(driver.config.StateRoot, pod, request.OperationID, true), Request: request})
-			release()
+			directory := filepath.Join(stateRoot, sandboxStateDir, id)
+			journal, e := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &identity, Incarnation: incarnation, Device: filepath.Join(filepath.Dir(state.APIAddress), "rootfs.dev"), Staging: snapshotStagingPath(stateRoot, pod, request.OperationID, true), Request: request})
 			require.NoError(t, e)
 			require.NoError(t, journal.Record(captureFreezing))
 			_, e = guest.FreezeAndWait(ctx, request)
 			require.NoError(t, e)
-			defer func() { _ = driver.recoverRootfsCapture(context.Background(), state) }()
+			defer func() {
+				_ = vmmHelper.RecoverCapture(context.Background(), directvm.VMRef{Identity: identity, Dir: directory, ControlEndpoint: state.APIAddress})
+			}()
 			require.NoError(t, journal.Record(capturePausing))
 			require.NoError(t, c.Pause(ctx))
-			restarted, e := New(profile)
+			restarted, e := OpenBackend(ctx, BackendConfig{
+				Profile:        profile,
+				FastletPodUID:  pod,
+				NetworkManager: network,
+			})
 			require.NoError(t, e)
-			restarted.SetFastletPodUID(pod)
-			restarted.SetNetworkManager(network)
-			require.NoError(t, restarted.RecoverRuntimeResources(ctx, nil, nil))
+			defer func() { _ = restarted.Close() }()
+			_, e = restarted.Backend.Runtime.Recover(ctx, nil)
+			require.NoError(t, e)
 			journal, e = loadCaptureJournal(filepath.Join(directory, "rootfs-capture"))
 			require.NoError(t, e)
 			require.Equal(t, captureRecovered, journal.record.Phase)

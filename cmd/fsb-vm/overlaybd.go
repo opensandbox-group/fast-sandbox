@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unsafe"
 
+	"github.com/opencontainers/go-digest"
 	"golang.org/x/sys/unix"
 
 	"fast-sandbox/internal/ocitemplate"
@@ -74,7 +77,7 @@ func lowersFor(image resolvedImage) []OverlayBDBSConfigLower {
 // rwType="hybrid"), returning the config path. The upper's virtual size (GiB,
 // rounded up from the template disk size) is the device size overlaybd reports
 // to the guest.
-func writeRootfsConfig(_ context.Context, home string, image resolvedImage, diskSizeMB int) (string, error) {
+func writeRootfsConfig(ctx context.Context, home string, image resolvedImage, diskSizeMB int) (string, error) {
 	upperDir := filepath.Join(home, upperDirName)
 	if err := os.MkdirAll(upperDir, 0o750); err != nil {
 		return "", fmt.Errorf("create upper directory: %w", err)
@@ -86,7 +89,7 @@ func writeRootfsConfig(_ context.Context, home string, image resolvedImage, disk
 	vsizeGiB := gibCeil(diskSizeMB)
 	config := OverlayBDBSConfig{
 		RepoBlobURL: image.RepoBlobURL,
-		Lowers:      cachedLowers(home, image),
+		Lowers:      cachedLowers(ctx, home, image),
 		Upper: OverlayBDBSConfigUpper{
 			Index:           indexFile,
 			Data:            dataFile,
@@ -101,10 +104,10 @@ func writeRootfsConfig(_ context.Context, home string, image resolvedImage, disk
 
 // writeSnapfilesConfig emits the read-only snapfiles config.v1.json (no
 // upper).
-func writeSnapfilesConfig(home string, image resolvedImage) (string, error) {
+func writeSnapfilesConfig(ctx context.Context, home string, image resolvedImage) (string, error) {
 	config := OverlayBDBSConfig{
 		RepoBlobURL: image.RepoBlobURL,
-		Lowers:      cachedLowers(home, image),
+		Lowers:      cachedLowers(ctx, home, image),
 		ResultFile:  filepath.Join(home, "snapfiles."+overlaybdResultName),
 	}
 	return writeConfig(filepath.Join(home, snapfilesConfigName), config)
@@ -295,26 +298,93 @@ func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent
 	}
 	config := OverlayBDBSConfig{
 		RepoBlobURL: resolved.RepoBlobURL,
-		Lowers:      cachedLowers(workDir, resolved),
+		Lowers:      cachedLowers(ctx, workDir, resolved),
 		Upper:       OverlayBDBSConfigUpper{Index: indexFile, Data: dataFile, Vsize: sizeGiB},
 		ResultFile:  filepath.Join(workDir, "snapfiles."+overlaybdResultName),
 	}
 	return writeConfig(filepath.Join(workDir, snapfilesConfigName), config)
 }
 
-// commitLayer seals a writable upper (data/index) into a read-only layer
-// file via overlaybd-commit. compress selects zfile compression (-z, lz4 by
-// default). A stale output path is removed first (overlaybd-commit opens the
-// output O_EXCL; -f unlinks it).
-func commitLayer(ctx context.Context, dataFile, indexFile, outputPath string, compress bool) error {
-	arguments := []string{"-f"}
-	if compress {
-		arguments = append(arguments, "-z")
-	}
-	arguments = append(arguments, dataFile, indexFile, outputPath)
-	command := exec.CommandContext(ctx, global.overlaybdCommit, arguments...)
-	if output, err := command.CombinedOutput(); err != nil {
-		return fmt.Errorf("overlaybd-commit %s: %w: %s", outputPath, err, output)
+func validateOverlaybdCommitBlockSize(flagName string, bs int) error {
+	if bs < 4 || bs > 64 || bs&(bs-1) != 0 {
+		return fmt.Errorf("%s must be a power of two between 4 and 64 KiB, got %d", flagName, bs)
 	}
 	return nil
+}
+
+func effectiveCommitBlockSizeKB(stage string) int {
+	if stage == "snapfiles" {
+		if global.overlaybdSnapfilesCommitBS > 0 {
+			return global.overlaybdSnapfilesCommitBS
+		}
+		return defaultOverlaybdSnapfilesCommitBS
+	}
+	if global.overlaybdRootfsCommitBS > 0 {
+		return global.overlaybdRootfsCommitBS
+	}
+	return defaultOverlaybdRootfsCommitBS
+}
+
+func effectiveCommitThreads() int {
+	if global.overlaybdCommitThreads > 0 {
+		return global.overlaybdCommitThreads
+	}
+	return defaultOverlaybdCommitThreads
+}
+
+func overlaybdCommitCompressArgs(stage string) []string {
+	return []string{
+		"-z",
+		"--bs", strconv.Itoa(effectiveCommitBlockSizeKB(stage)),
+		"--compress_threads", strconv.Itoa(effectiveCommitThreads()),
+	}
+}
+
+// commitLayer seals a rootfs writable upper (data/index) into a read-only layer
+// file via overlaybd-commit and returns the precomputed sha256 digest when
+// emitted via --digest-file.
+func commitLayer(ctx context.Context, dataFile, indexFile, outputPath string, compress bool) (digest.Digest, error) {
+	return commitLayerWithStage(ctx, "rootfs", dataFile, indexFile, outputPath, compress)
+}
+
+// commitLayerWithStage seals a writable upper (data/index) into a read-only
+// layer file via overlaybd-commit, selecting stage-specific zfile block size
+// and worker threads when compress is true, and returns the streamed sha256
+// digest emitted via --digest-file when available.
+func commitLayerWithStage(ctx context.Context, stage, dataFile, indexFile, outputPath string, compress bool) (digest.Digest, error) {
+	var args []string
+	if compress {
+		args = append(args, overlaybdCommitCompressArgs(stage)...)
+	}
+	args = append(args, dataFile, indexFile, outputPath)
+	return runOverlaybdCommit(ctx, outputPath, args...)
+}
+
+func runOverlaybdCommit(ctx context.Context, outputPath string, args ...string) (digest.Digest, error) {
+	digestPath := outputPath + ".digest"
+	_ = os.Remove(digestPath)
+	defer os.Remove(digestPath)
+
+	fullArgs := append([]string{"-f", "--digest-file", digestPath}, args...)
+	command := exec.CommandContext(ctx, global.overlaybdCommit, fullArgs...)
+	if output, err := command.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("overlaybd-commit %s: %w: %s", outputPath, err, output)
+	}
+	return readCommitDigestFile(digestPath)
+}
+
+func readCommitDigestFile(path string) (digest.Digest, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read digest file %s: %w", path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	d, err := digest.Parse(trimmed)
+	if err != nil || d.Algorithm() != digest.SHA256 {
+		return "", fmt.Errorf("invalid digest file %s: %q", path, trimmed)
+	}
+	return d, nil
 }

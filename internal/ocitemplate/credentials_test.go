@@ -131,7 +131,7 @@ func TestInheritBlobUsesRepositoryScopedSourceCredentials(t *testing.T) {
 			require.NoError(t, source.Blobs().Push(ctx, desc, bytes.NewReader(payload)))
 			destination, _, err := Repository(destinationHost+"/checkpoints/sandbox:pause", credentials)
 			require.NoError(t, err)
-			_, err = inheritBlob(ctx, destination, desc, sourceHost+"/templates/base", "rootfs", credentials)
+			_, err = inheritBlob(ctx, destination, desc, sourceHost+"/templates/base", "rootfs", credentials, "", nil)
 			require.NoError(t, err)
 			stream, err := destination.Blobs().Fetch(ctx, desc)
 			require.NoError(t, err)

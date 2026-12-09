@@ -5,10 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-
-	"k8s.io/klog/v2"
-
-	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // vmMetadataName is the write-once discovery record next to the process log
@@ -56,46 +52,4 @@ func writeVMMetadataPayload(file *os.File, payload []byte) error {
 		return err
 	}
 	return file.Close()
-}
-
-// publishVMMetadata creates the record on the create path and hands the
-// payload write to a goroutine: EnsureSandbox waits only for the O_EXCL
-// create, never for the file system to accept the payload. The goroutine
-// writes exclusively through the file handle captured here, so its payload
-// can never land in a directory that was removed and recreated for a
-// replacement VM — the stale handle keeps pointing at the unlinked inode —
-// and teardown never observes a new file appearing in a directory it already
-// removed. It never fails provisioning: a create or write error (e.g. disk
-// full) is logged — that VM's console cannot be collected, but the VM itself
-// is unaffected.
-func (d *Driver) publishVMMetadata(directory string, identity fastletapi.SandboxIdentity) {
-	payload, err := composeVMMetadata(VMMetadata{
-		Version:          vmMetadataVersion,
-		UID:              identity.SandboxUID,
-		Namespace:        identity.Namespace,
-		Name:             identity.Name,
-		PlacementAttempt: identity.AssignmentAttempt,
-	})
-	if err != nil {
-		klog.ErrorS(err, "failed to compose the VM discovery metadata; node-local agents cannot collect this VM's console output",
-			"sandboxID", identity.SandboxUID)
-		return
-	}
-	file, err := createVMMetadataRecord(directory)
-	if err != nil {
-		if !os.IsExist(err) {
-			klog.ErrorS(err, "failed to create the VM discovery metadata; node-local agents cannot collect this VM's console output",
-				"sandboxID", identity.SandboxUID, "path", filepath.Join(directory, vmMetadataName))
-		}
-		return
-	}
-	write := d.writeVMMetadataPayload
-	d.metadataPublication.Add(1)
-	go func() {
-		defer d.metadataPublication.Done()
-		if err := write(file, payload); err != nil {
-			klog.ErrorS(err, "failed to write the VM discovery metadata; node-local agents cannot collect this VM's console output",
-				"sandboxID", identity.SandboxUID, "path", filepath.Join(directory, vmMetadataName))
-		}
-	}()
 }

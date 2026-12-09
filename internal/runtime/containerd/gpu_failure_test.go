@@ -25,6 +25,7 @@ import (
 	"fast-sandbox/internal/fastlet/gpu"
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 type gpuFailureStore struct {
@@ -130,15 +131,7 @@ func (s *gpuFailureTasks) Kill(context.Context, *tasksapi.KillRequest, ...grpc.C
 	return &emptypb.Empty{}, nil
 }
 
-// The facade supplies daemon capability checks without changing the real GPU
-// lifecycle methods exercised by the Fastlet manager.
-type gpuFailureRuntime struct{ *Driver }
-
-func (r gpuFailureRuntime) ProbeCapabilities(context.Context) CapabilityReport {
-	return CapabilityReport{Runtime: apiv1alpha2.RuntimeContainer, State: runtimecatalog.CapabilityReady}
-}
-
-func newGPUFailureFixture(t *testing.T) (*Driver, *gpuFailureStore, fastletapi.SandboxIdentity, string) {
+func newGPUFailureFixture(t *testing.T) (*BackendRuntime, *gpuFailureStore, fastletapi.SandboxIdentity, string) {
 	t.Helper()
 	root := t.TempDir()
 	manager, err := gpu.New(root, []string{testGPUUUID}, 1, "pod-a", "k8s.io", gpu.DefaultContainerdSocket)
@@ -148,8 +141,12 @@ func newGPUFailureFixture(t *testing.T) (*Driver, *gpuFailureStore, fastletapi.S
 	require.NoError(t, err)
 	driver := newTestContainerdRuntime()
 	driver.gpuManager, driver.fastletPodUID = manager, "pod-a"
+	driver.ownerAnchorRoot = t.TempDir()
 	driver.gpuCgroupRoot = emptyGPUCgroup(t)
 	driver.config.Namespace, driver.config.Snapshotter = "k8s.io", "overlayfs"
+	driver.probe = func(context.Context) CapabilityReport {
+		return CapabilityReport{Runtime: apiv1alpha2.RuntimeContainer, State: runtimecatalog.CapabilityReady}
+	}
 	config := fastletapi.RuntimeSandboxConfig{Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "test/cuda"}}
 	store := &gpuFailureStore{present: true, task: true, state: tasktypes.Status_RUNNING, container: containers.Container{
 		ID: "sandbox", Image: "test/cuda", Labels: driver.prepareLabels(&config, fastletapi.RuntimeAllocation{GPU: allocation}),
@@ -159,18 +156,27 @@ func newGPUFailureFixture(t *testing.T) (*Driver, *gpuFailureStore, fastletapi.S
 		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
 	))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	t.Cleanup(func() { closeTestGPURuntime(t, driver) })
 	return driver, store, identity, root
 }
 
 func TestGPUUnexpectedExitReclaimsWithoutDeleteAndRetainsFailure(t *testing.T) {
 	driver, store, identity, _ := newGPUFailureFixture(t)
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(gpuFailureRuntime{driver}, fastletsandbox.SandboxManagerConfig{
+	backend := runtimecontract.Backend{
+		Runtime: driver,
+		Capabilities: runtimecontract.Capabilities{
+			ResourceAdmission: driver,
+			TerminalFailure:   driver,
+		},
+	}
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(backend, driver.probe, fastletsandbox.SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-a", RuntimeName: apiv1alpha2.RuntimeContainer, RecoverOnStart: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, manager.Recover(context.Background()))
-	require.False(t, driver.SandboxRuntimeExited(identity.SandboxUID), "a live Sandbox retains its GPU when a child process exits")
+	live, err := driver.InspectSandbox(context.Background(), identity)
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.ObservationRunningVerified, live.Observation.State, "a live Sandbox retains its GPU while running")
 	store.mu.Lock()
 	store.state = tasktypes.Status_STOPPED
 	store.mu.Unlock()
@@ -181,17 +187,20 @@ func TestGPUUnexpectedExitReclaimsWithoutDeleteAndRetainsFailure(t *testing.T) {
 		admission, _, _ := manager.State()
 		return admission.Used == 0 && driver.gpuManager.Available()
 	}, 2*time.Second, time.Millisecond)
-	metadata, err := driver.InspectSandbox(context.Background(), identity.SandboxUID)
+	inspected, err := driver.InspectSandbox(context.Background(), identity)
 	require.NoError(t, err)
-	require.Equal(t, gpuFailedPhase, metadata.Phase)
-	require.Equal(t, identity, metadata.Config.Identity)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, inspected.Observation.State)
+	require.Equal(t, identity, inspected.Config.Identity)
 	_, err = driver.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{Identity: identity}})
 	require.ErrorContains(t, err, "failed GPU runtime")
+	metadata, _, err := driver.inspectSandboxByID(context.Background(), identity.SandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, gpuFailedPhase, metadata.Phase)
 	_, err = driver.recoverGPUInventory([]*SandboxMetadata{metadata})
 	require.NoError(t, err)
 	require.True(t, driver.gpuManager.Available(), "terminal metadata must not re-reserve the released device")
-	require.NoError(t, driver.DeleteSandbox(context.Background(), identity.SandboxUID))
-	_, err = driver.InspectSandbox(context.Background(), identity.SandboxUID)
+	require.NoError(t, driver.DeleteSandbox(context.Background(), identity))
+	_, err = driver.InspectSandbox(context.Background(), identity)
 	require.ErrorIs(t, err, ErrSandboxNotFound)
 }
 
@@ -212,32 +221,30 @@ func TestGPUTerminalFailureIsFencedAndResumesAfterRestart(t *testing.T) {
 	var err error
 	driver.gpuManager, err = gpu.New(root, []string{testGPUUUID}, 1, "pod-a", "k8s.io", gpu.DefaultContainerdSocket)
 	require.NoError(t, err)
-	metadata, err := driver.ListManagedSandboxes(context.Background())
-	require.NoError(t, err)
 	var retired bool
-	require.NoError(t, driver.RecoverRuntimeResources(t.Context(), metadata, func(_ context.Context, item *SandboxMetadata) error {
+	_, err = driver.Recover(t.Context(), func(_ context.Context, item *runtimecontract.Sandbox) error {
 		require.Equal(t, identity, item.Config.Identity)
 		require.False(t, driver.gpuManager.Available())
 		retired = true
 		return nil
-	}))
+	})
+	require.NoError(t, err)
 	require.True(t, retired)
 	require.True(t, driver.gpuManager.Available())
-	failed, err := driver.InspectSandbox(context.Background(), identity.SandboxUID)
+	failed, err := driver.InspectSandbox(context.Background(), identity)
 	require.NoError(t, err)
-	require.Equal(t, gpuFailedPhase, failed.Phase)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, failed.Observation.State)
 	require.Equal(t, identity, failed.Config.Identity)
-	require.Equal(t, "exited", failed.RuntimeMessage)
+	require.Equal(t, "exited", failed.Observation.Message)
 }
 
 func TestGPUUnknownTaskStateDoesNotAuthorizeFailureCleanup(t *testing.T) {
 	driver, store, identity, _ := newGPUFailureFixture(t)
 	store.taskErr = status.Error(codes.Unavailable, "task service offline")
-	_, err := driver.InspectSandbox(context.Background(), identity.SandboxUID)
+	_, err := driver.InspectSandbox(context.Background(), identity)
 	require.Error(t, err)
-	require.False(t, driver.SandboxRuntimeExited(identity.SandboxUID))
 	require.False(t, driver.SupportsLiveTerminalFailure())
-	require.False(t, (&Driver{}).SupportsLiveTerminalFailure())
+	require.False(t, (&BackendRuntime{}).SupportsLiveTerminalFailure())
 	require.Error(t, driver.RecordTerminalFailure(context.Background(), identity, "exited"))
 	require.False(t, driver.gpuManager.Available())
 }
@@ -246,18 +253,18 @@ func TestGPUStartupRecoveryRetiresOwnerBeforeReturningDevice(t *testing.T) {
 	driver, store, identity, _ := newGPUFailureFixture(t)
 	store.state = tasktypes.Status_STOPPED
 	ctx := t.Context()
-	managed, err := driver.ListManagedSandboxes(ctx)
-	require.NoError(t, err)
 	retireErr := errors.New("owner retirement unavailable")
-	require.ErrorIs(t, driver.RecoverRuntimeResources(ctx, managed, func(context.Context, *SandboxMetadata) error {
+	_, err := driver.Recover(ctx, func(context.Context, *runtimecontract.Sandbox) error {
 		return retireErr
-	}), retireErr)
+	})
+	require.ErrorIs(t, err, retireErr)
 	require.False(t, driver.gpuManager.Available())
-	failed, err := driver.InspectSandbox(ctx, identity.SandboxUID)
+	failed, err := driver.InspectSandbox(ctx, identity)
 	require.NoError(t, err)
-	require.Equal(t, gpuFailedPhase, failed.Phase)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, failed.Observation.State)
 
-	require.NoError(t, driver.RecoverRuntimeResources(ctx, managed, func(context.Context, *SandboxMetadata) error { return nil }))
+	_, err = driver.Recover(ctx, func(context.Context, *runtimecontract.Sandbox) error { return nil })
+	require.NoError(t, err)
 	replacement := identity
 	replacement.RuntimeInstanceID, replacement.InstanceGeneration = "replacement", 2
 	_, err = driver.gpuManager.Acquire(replacement)
@@ -274,15 +281,16 @@ func TestGPURecoveryReclaimsCreatedTask(t *testing.T) {
 	_, err := driver.EnsureSandbox(ctx, input)
 	require.ErrorContains(t, err, "never started")
 
-	managed, err := driver.ListManagedSandboxes(ctx)
+	managed, err := driver.ListSandboxes(ctx)
 	require.NoError(t, err)
 	require.Len(t, managed, 1)
-	require.Equal(t, string(containerd.Created), managed[0].Phase)
-	require.NoError(t, driver.RecoverRuntimeResources(ctx, managed, nil))
-	failed, err := driver.InspectSandbox(ctx, identity.SandboxUID)
+	require.Equal(t, runtimecontract.ObservationStarting, managed[0].Observation.State)
+	_, err = driver.Recover(ctx, nil)
 	require.NoError(t, err)
-	require.Equal(t, gpuFailedPhase, failed.Phase)
-	require.Contains(t, failed.RuntimeMessage, "before the GPU task started")
+	failed, err := driver.InspectSandbox(ctx, identity)
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, failed.Observation.State)
+	require.Contains(t, failed.Observation.Message, "before the GPU task started")
 	require.False(t, store.task)
 	require.True(t, driver.gpuManager.Available())
 	_, err = driver.EnsureSandbox(ctx, input)
@@ -299,18 +307,19 @@ func TestGPUDeletePreservesTerminalRecordAfterLeaseRelease(t *testing.T) {
 
 	other := identity
 	other.RuntimeInstanceID = "replacement"
-	require.ErrorContains(t, driver.DeleteSandboxForIdentity(ctx, other), "another Fastlet or runtime instance")
+	require.ErrorIs(t, driver.DeleteSandbox(ctx, other), ErrIdentityMismatch)
 	otherDriver := newTestContainerdRuntime()
 	otherDriver.client, otherDriver.config, otherDriver.fastletPodUID = driver.client, driver.config, "pod-b"
+	otherDriver.ownerAnchorRoot = t.TempDir()
 	other.FastletPodUID = otherDriver.fastletPodUID
 	_, err := otherDriver.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{Identity: other}})
 	require.ErrorContains(t, err, "cannot replace another Fastlet")
-	require.ErrorContains(t, otherDriver.DeleteSandboxForIdentity(ctx, other), "another Fastlet or runtime instance")
-	failed, err := driver.InspectSandbox(ctx, identity.SandboxUID)
+	require.ErrorIs(t, otherDriver.DeleteSandbox(ctx, other), ErrIdentityMismatch)
+	failed, err := driver.InspectSandbox(ctx, identity)
 	require.NoError(t, err)
-	require.Equal(t, gpuFailedPhase, failed.Phase)
-	require.NoError(t, driver.DeleteSandboxForIdentity(ctx, identity))
-	_, err = driver.InspectSandbox(ctx, identity.SandboxUID)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, failed.Observation.State)
+	require.NoError(t, driver.DeleteSandbox(ctx, identity))
+	_, err = driver.InspectSandbox(ctx, identity)
 	require.ErrorIs(t, err, ErrSandboxNotFound)
 }
 
@@ -324,7 +333,7 @@ func TestGPUReclaimsEarlierLocalLeaseOnlyAfterRuntimeIsAbsent(t *testing.T) {
 			owner.RuntimeInstanceID = "replacement"
 			reclaim := driver.reclaimStaleGPULease
 			if path == "retry cleanup" {
-				reclaim = driver.DeleteSandboxForIdentity
+				reclaim = driver.DeleteSandbox
 			}
 
 			require.ErrorContains(t, reclaim(ctx, owner), "still owned by container")

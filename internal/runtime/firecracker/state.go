@@ -1,17 +1,21 @@
 package firecracker
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
 	infracontract "fast-sandbox/internal/infra/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 // sandboxStateDir holds one directory per managed Sandbox under the runtime
@@ -41,9 +45,13 @@ const (
 	PhaseFailed VMPhase = "runtime-failed"
 )
 
-// SandboxState is the durable per-Sandbox driver record. It keeps stable
-// runtime configuration separate from Driver-produced allocation state so
-// restart recovery preserves both authority boundaries.
+// SandboxState is the durable per-Sandbox record stored in meta.json. It keeps
+// stable runtime configuration separate from allocation state so restart
+// recovery preserves both authority boundaries.
+//
+// When persisted through FileInstanceStore, Direct carries the complete
+// directvm.InstanceRecord extension while top-level fields stay populated for
+// backward-compatible readers (such as image GC and in-place Pod upgrades).
 type SandboxState struct {
 	BootRecoveryError string                              `json:"bootRecoveryError,omitempty"`
 	BootMachine       *artifacts.VMMachine                `json:"bootMachine,omitempty"`
@@ -60,10 +68,31 @@ type SandboxState struct {
 	FailureMessage    string                              `json:"failureMessage,omitempty"`
 	InfraServices     []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
 	InfraDiagnostics  []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
-	// StageDurations records the per-stage create timing of the Sandbox
-	// (acquire/rootfs/infra/launch/configure/boot) for load bottleneck
-	// analysis (serial vs parallel clone batches).
+	// StageDurations records per-stage create timing (acquire/rootfs/infra/
+	// launch/configure/boot) for load bottleneck analysis.
 	StageDurations map[string]time.Duration `json:"stageDurations,omitempty"`
+	// Direct stores directvm.InstanceRecord fields that do not have a 1:1
+	// legacy SandboxState top-level field. Nil indicates a legacy record.
+	Direct *directInstanceEnvelope `json:"direct,omitempty"`
+}
+
+// directInstanceEnvelope carries directvm-specific per-attempt state alongside
+// the legacy top-level SandboxState fields so Commit/Read round-trips remain
+// lossless without breaking older readers of meta.json.
+type directInstanceEnvelope struct {
+	Attempt                    directvm.VMRef                    `json:"attempt"`
+	Phase                      directvm.InstancePhase            `json:"phase"`
+	Source                     directvm.ArtifactRef              `json:"source"`
+	Prepared                   *directvm.PreparedBoot            `json:"prepared,omitempty"`
+	SeparateDisk               *directvm.DiskAttachment          `json:"separateDisk,omitempty"`
+	CgroupPath                 string                            `json:"cgroupPath,omitempty"`
+	UserProcessStartedAt       time.Time                         `json:"userProcessStartedAt,omitempty"`
+	UserProcessStartSource     fastletapi.UserProcessStartSource `json:"userProcessStartSource,omitempty"`
+	PendingPlatformStateImport bool                              `json:"pendingPlatformStateImport,omitempty"`
+	RecoveryRequired           bool                              `json:"recoveryRequired,omitempty"`
+	BootRecoveryPending        bool                              `json:"bootRecoveryPending,omitempty"`
+	CaptureFenced              bool                              `json:"captureFenced,omitempty"`
+	ResourcesReleased          bool                              `json:"resourcesReleased,omitempty"`
 }
 
 // validateSandboxID rejects identities that could escape the StateRoot or
@@ -112,12 +141,6 @@ func ensureSandboxDir(stateRoot, sandboxID string) (string, error) {
 // metaPath returns the meta file path for a Sandbox state directory.
 func metaPath(directory string) string {
 	return filepath.Join(directory, sandboxMetaName)
-}
-
-// saveState replaces meta.json atomically and syncs both file and parent
-// directory for committed or terminal runtime state transitions.
-func saveState(directory string, state *SandboxState) error {
-	return writeSandboxState(directory, state, true)
 }
 
 // saveStateAtomic replaces meta.json atomically (temp + rename) without fsync
@@ -178,16 +201,90 @@ func loadState(directory string) (*SandboxState, error) {
 	return &state, nil
 }
 
-// removeSandboxDir removes the Sandbox state directory and everything under it.
+const (
+	removingSandboxDirPrefix     = ".removing@"
+	staleRemovingSandboxDirGrace = 5 * time.Minute
+)
+
+// removeSandboxDir atomically hides the Sandbox state directory under a
+// dot-prefixed sibling tombstone before removing its contents so a crash midway
+// through os.RemoveAll never leaves a half-deleted <uid> directory without
+// meta.json alongside surviving rootfs files. Retries reap any leftover
+// tombstones for the same sandbox ID so transient removal failures recover once
+// the underlying error clears.
 func removeSandboxDir(directory string) error {
-	if directory == "" || filepath.Base(directory) == sandboxStateDir {
+	cleaned := filepath.Clean(directory)
+	if directory == "" || cleaned == "." || cleaned == string(filepath.Separator) || filepath.Base(cleaned) == sandboxStateDir {
 		return fmt.Errorf("%w: refusing to remove %q", ErrInvalidConfig, directory)
 	}
-	return os.RemoveAll(directory)
+	parent := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("generate sandbox removal suffix: %w", err)
+	}
+	trashPath := filepath.Join(
+		parent,
+		fmt.Sprintf("%s%s@%s", removingSandboxDirPrefix, base, hex.EncodeToString(nonce[:])),
+	)
+	if err := os.Rename(cleaned, trashPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return reapRemovingSandboxDirs(parent, base)
+		}
+		return errors.Join(os.RemoveAll(cleaned), reapRemovingSandboxDirs(parent, base))
+	}
+	return reapRemovingSandboxDirs(parent, base)
+}
+
+func reapRemovingSandboxDirs(parent, sandboxID string) error {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	prefix := removingSandboxDirPrefix + sandboxID + "@"
+	var errs []error
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		if rmErr := os.RemoveAll(filepath.Join(parent, entry.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, rmErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reapStaleRemovingSandboxDirs sweeps abandoned .removing@* tombstones left
+// behind by a Fastlet crash between rename and os.RemoveAll after minAge has
+// elapsed, avoiding races with active deletions from peer Fastlet Pods on the
+// shared StateRoot.
+func reapStaleRemovingSandboxDirs(stateRoot string, minAge time.Duration) {
+	base := filepath.Join(stateRoot, sandboxStateDir)
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-minAge)
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), removingSandboxDirPrefix) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if minAge > 0 && info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+	}
 }
 
 // listSandboxDirs returns the managed Sandbox state directories, skipping
-// entries that fail to parse as Sandbox IDs.
+// hidden staging/removal directories and entries that fail to parse as Sandbox IDs.
 func listSandboxDirs(stateRoot string) ([]string, error) {
 	base := filepath.Join(stateRoot, sandboxStateDir)
 	entries, err := os.ReadDir(base)
@@ -199,7 +296,7 @@ func listSandboxDirs(stateRoot string) ([]string, error) {
 	}
 	directories := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
 		if err := validateSandboxID(entry.Name()); err != nil {

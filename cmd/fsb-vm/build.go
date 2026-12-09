@@ -290,8 +290,8 @@ func fileSize(path string) (int64, error) {
 	return info.Size(), nil
 }
 
-// copyFile streams src to dst (the memfile can be GiB-scale, so no
-// ReadFile), fsyncs dst before closing.
+// copyFile streams src to dst without per-file fsync; snapfiles callers flush
+// and validate writeback errors via syncFilesystemChecked before unmount.
 func copyFile(src, dst string, mode os.FileMode) error {
 	source, err := os.Open(src)
 	if err != nil {
@@ -305,10 +305,6 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	if _, err := io.Copy(target, source); err != nil {
 		_ = target.Close()
 		return fmt.Errorf("copy %s to %s: %w", src, dst, err)
-	}
-	if err := target.Sync(); err != nil {
-		_ = target.Close()
-		return fmt.Errorf("sync %s: %w", dst, err)
 	}
 	if err := target.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", dst, err)
@@ -772,7 +768,7 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		return err
 	}
 	snapMount := filepath.Join(workDir, "mnt-snapfiles")
-	if err := mountReadWrite(snapfiles.devPath, snapMount); err != nil {
+	if err := mountSnapfilesReadWrite(snapfiles.devPath, snapMount); err != nil {
 		return err
 	}
 	undo.push("mount "+snapMount, func() error { return unmount(snapMount) })
@@ -798,7 +794,10 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 		}
 	}
 
-	syncFilesystems()
+	// Single checked writeback boundary before unmount catches delayed ublk ENOSPC/EIO.
+	if err := syncFilesystemChecked(snapMount); err != nil {
+		return err
+	}
 	if err := unmount(snapMount); err != nil {
 		return err
 	}
@@ -813,10 +812,11 @@ func captureSnapfiles(ctx context.Context, ublkd *ublkdClient, options *buildOpt
 func sealUpper(ctx context.Context, layout artifactLayout, workDir, stage string, compress bool) (ocispec.Descriptor, error) {
 	data, index := buildUpperPaths(workDir, stage)
 	layerPath := filepath.Join(workDir, stage+".layer")
-	if err := commitLayer(ctx, data, index, layerPath, compress); err != nil {
+	d, err := commitLayerWithStage(ctx, stage, data, index, layerPath, compress)
+	if err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	desc, err := installCommittedLayer(layout, layerPath, compress)
+	desc, err := installCommittedLayerWithDigest(layout, layerPath, compress, d)
 	if err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("install %s layer: %w", stage, err)
 	}
@@ -892,11 +892,15 @@ func writeTemplatePairLayers(layout artifactLayout, output outputNames, root, sn
 // blob-digest annotation equal to the content digest marks the blob as a
 // sealed overlaybd lower for strict consumers (AgentENV convention).
 func installCommittedLayer(layout artifactLayout, layerPath string, compress bool) (ocispec.Descriptor, error) {
+	return installCommittedLayerWithDigest(layout, layerPath, compress, "")
+}
+
+func installCommittedLayerWithDigest(layout artifactLayout, layerPath string, compress bool, knownDigest digest.Digest) (ocispec.Descriptor, error) {
 	mediaType := overlaybdPlainLayerMediaType
 	if compress {
 		mediaType = overlaybdZfileLayerMediaType
 	}
-	desc, err := layout.installFile(layerPath, mediaType, nil)
+	desc, err := layout.installFile(layerPath, mediaType, nil, knownDigest)
 	if err != nil {
 		return ocispec.Descriptor{}, err
 	}

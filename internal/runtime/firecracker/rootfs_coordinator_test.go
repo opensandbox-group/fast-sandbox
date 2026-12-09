@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
@@ -20,6 +21,7 @@ import (
 	"fast-sandbox/internal/janitor"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 func TestNativeRootfsQualificationSelfDerives(t *testing.T) {
@@ -52,7 +54,16 @@ func TestNativeRootfsQualificationSelfDerives(t *testing.T) {
 }
 
 func TestRootfsCoordinatorRejectsBeforeSideEffects(t *testing.T) {
-	d := &Driver{}
+	cfg := firecrackerConfigForTest(t, t.TempDir())
+	assembled, err := OpenBackend(t.Context(), BackendConfig{
+		Profile: runtimecatalog.RuntimeProfile{
+			Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &cfg,
+			Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
+		},
+		CheckStorage: func(context.Context, string) error { return nil },
+	})
+	require.NoError(t, err)
+	defer func() { _ = assembled.Close() }()
 	for _, input := range []*runtimecontract.SnapshotInput{
 		{Mode: fastletapi.SnapshotModeRootfsOnly, Kind: fastletapi.SnapshotKindCheckpoint},
 		{Mode: fastletapi.SnapshotModeRootfsOnly, Kind: fastletapi.SnapshotKindTemplate},
@@ -60,7 +71,7 @@ func TestRootfsCoordinatorRejectsBeforeSideEffects(t *testing.T) {
 	} {
 		input.SandboxID = "source"
 		input.SnapshotID = "snapshot"
-		_, err := d.CreateSnapshot(t.Context(), input)
+		_, err := assembled.Backend.Capabilities.Snapshots.CreateSnapshot(t.Context(), input)
 		require.Error(t, err)
 	}
 }
@@ -79,7 +90,7 @@ func TestRootfsBootCompatibilityAndKernelTraversal(t *testing.T) {
 	m.Compatibility.CPUArch = "unsupported"
 	require.Error(t, checkRootfsBootCompatibility(m, "1.16.1"))
 	m.Kernel.Version = "../../kernel"
-	_, err := (&Driver{}).rootfsKernel(m)
+	_, _, err := NewArtifactStore(ArtifactStoreConfig{}).resolveRootfsKernel(m)
 	require.Error(t, err)
 }
 
@@ -127,18 +138,18 @@ func TestRootfsSnapshotPreservesExtensionsAndDropsMemory(t *testing.T) {
 func TestRootfsPublicationRetainsOwnerAfterSourceDeletion(t *testing.T) {
 	t.Setenv(ociSnapshotRepositoryEnv, "registry.example/snapshots")
 	root := t.TempDir()
-	plan := dumpPlan{sandboxDir: filepath.Join(root, "source"), staging: filepath.Join(root, "staging"), snapshotID: "snapshot"}
-	require.NoError(t, os.MkdirAll(plan.sandboxDir, 0700))
-	require.NoError(t, os.MkdirAll(plan.staging, 0700))
-	state := &SandboxState{Phase: PhaseRunning}
-	state.Config.Identity = fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
-	state.Config.Desired.Image = "oci://registry.example/templates@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	require.NoError(t, saveState(plan.sandboxDir, state))
-	publication, err := prepareOCIPublication(plan)
+	sandboxDir := filepath.Join(root, "source")
+	staging := filepath.Join(root, "staging")
+	require.NoError(t, os.MkdirAll(sandboxDir, 0700))
+	require.NoError(t, os.MkdirAll(staging, 0700))
+	identity := fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
+	sourceRef := "oci://registry.example/templates@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	destination, err := checkpointDestinationForSource(sourceRef, "snapshot")
 	require.NoError(t, err)
-	require.NoError(t, os.RemoveAll(plan.sandboxDir))
-	require.Equal(t, "registry.example/snapshots:snapshot", publication.destination)
-	owner, err := os.ReadFile(filepath.Join(plan.staging, ".pack-owner.json"))
+	require.NoError(t, persistSnapshotOwner(staging, identity))
+	require.NoError(t, os.RemoveAll(sandboxDir))
+	require.Equal(t, "registry.example/snapshots:snapshot", destination)
+	owner, err := os.ReadFile(filepath.Join(staging, ".pack-owner.json"))
 	require.NoError(t, err)
 	require.Contains(t, string(owner), "source")
 	require.Contains(t, string(owner), "pod")
@@ -160,14 +171,20 @@ func TestRootfsUpperBudgetUsesAllocatedBlocks(t *testing.T) {
 }
 
 func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
-	for _, scenario := range []string{"partial-upper", "partial-upper-live", "prepare-failed", "published", "quarantined", "wrong-path", "cleanup-failed"} {
+	for _, scenario := range []string{"partial-upper", "published", "quarantined", "wrong-path", "cleanup-failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
-			d := &Driver{config: firecrackerConfigForTest(t, root), newClient: NewClient}
-			state := &SandboxState{Phase: PhaseRunning}
+			engine := NewVMMEngine(VMMEngineConfig{
+				Config:       firecrackerConfigForTest(t, root),
+				PodUID:       "pod",
+				NewClient:    NewClient,
+				ProbeProcess: func(int) error { return nil },
+			})
+			state := &SandboxState{Phase: PhaseRunning, PID: os.Getpid()}
 			state.Config.Identity = fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
 			directory := filepath.Join(root, sandboxStateDir, "source")
 			require.NoError(t, os.MkdirAll(directory, 0700))
+			require.NoError(t, saveState(directory, state))
 			staging := snapshotStagingPath(root, "pod", "failed", true)
 			require.NoError(t, os.MkdirAll(staging, 0700))
 			require.NoError(t, os.WriteFile(filepath.Join(staging, "writable_data"), []byte("partial"), 0600))
@@ -179,20 +196,13 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 			})
 			require.NoError(t, err)
 			tx.Progress = journal
-			if strings.HasPrefix(scenario, "partial-upper") {
+			if scenario == "partial-upper" {
 				tx.Cut = func(context.Context) error { return errors.New("index copy failed") }
 				require.ErrorContains(t, tx.run(t.Context()), "index copy failed")
 			} else {
 				require.NoError(t, tx.run(t.Context()))
 			}
 			switch scenario {
-			case "prepare-failed":
-				plan := dumpPlan{sandboxID: "source", sandboxDir: directory, staging: staging}
-				_, err = d.prepareRootfsPublication(t.Context(), &plan, nil, artifacts.VMManifest{}, false, fastletapi.SandboxRuntimeLimits{})
-				require.Error(t, err)
-			case "partial-upper-live":
-				require.NoError(t, d.cleanupUnpublishedCapture(t.Context(), state, journal))
-				require.NoDirExists(t, staging)
 			case "published":
 				journal.record.PublicationOwned = true
 			case "quarantined":
@@ -205,8 +215,8 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 				require.NoError(t, os.WriteFile(staging, []byte("not a directory"), 0600))
 			}
 			require.NoError(t, journal.persist())
-			// Reload the disk record to simulate process exit after source recovery but before publication takes ownership.
-			err = d.recoverRootfsCapture(t.Context(), state)
+			vm := directvm.VMRef{Identity: state.Config.Identity, Dir: directory}
+			err = engine.RecoverCapture(t.Context(), vm)
 			switch scenario {
 			case "quarantined", "wrong-path", "cleanup-failed":
 				require.Error(t, err)
@@ -222,7 +232,7 @@ func TestRootfsFailedCaptureStagingRecovery(t *testing.T) {
 				require.NoError(t, err)
 				require.NoDirExists(t, staging)
 				// Cleanup is idempotent; a subsequent capture with a new ID leaves no old data behind.
-				require.NoError(t, d.recoverRootfsCapture(t.Context(), state))
+				require.NoError(t, engine.RecoverCapture(t.Context(), vm))
 				record := journal.record
 				record.Request.OperationID = "next"
 				record.Staging = snapshotStagingPath(root, "pod", "next", true)
@@ -240,9 +250,18 @@ func TestRootfsCaptureOwnerVisibleBeforePublicationAfterPodReplacement(t *testin
 	require.NoError(t, os.MkdirAll(staging, 0700))
 	require.NoError(t, prepareCaptureStaging(staging, old))
 	require.NoError(t, os.WriteFile(filepath.Join(staging, "writable_data"), []byte("partial upper"), 0600))
-	// Publication has not started; a different Driver must not adopt the old Pod.
-	replacement := &Driver{config: firecrackerConfigForTest(t, root)}
-	replacement.SetFastletPodUID("replacement-pod")
+	// Publication has not started; a replacement Pod backend must not adopt the old Pod.
+	cfg := firecrackerConfigForTest(t, root)
+	assembled, err := OpenBackend(t.Context(), BackendConfig{
+		Profile: runtimecatalog.RuntimeProfile{
+			Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &cfg,
+			Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
+		},
+		FastletPodUID: "replacement-pod",
+		CheckStorage:  func(context.Context, string) error { return nil },
+	})
+	require.NoError(t, err)
+	defer func() { _ = assembled.Close() }()
 	directory := filepath.Join(root, sandboxStateDir, old.SandboxUID)
 	require.NoError(t, os.MkdirAll(directory, 0700))
 	state := &SandboxState{Phase: PhaseRunning}
@@ -251,11 +270,13 @@ func TestRootfsCaptureOwnerVisibleBeforePublicationAfterPodReplacement(t *testin
 	fixture := &captureFixture{}
 	request := fixture.transaction().Request
 	request.OperationID = "capture"
-	_, err := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &old, Incarnation: "old-vmm", Device: "/dev/ublkb0", Staging: staging, Request: request})
+	_, err = newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &old, Incarnation: "old-vmm", Device: "/dev/ublkb0", Staging: staging, Request: request})
 	require.NoError(t, err)
-	require.NoError(t, replacement.RecoverRuntimeResources(t.Context(), nil, nil))
+	recovered, err := assembled.Backend.Runtime.Recover(t.Context(), nil)
+	require.NoError(t, err)
+	require.Empty(t, recovered)
 	require.FileExists(t, filepath.Join(staging, "writable_data"), "replacement must leave old Pod ownership to Janitor")
-	resources, err := janitor.NewOCIBackend(replacement.config.StateRoot).Scan(t.Context())
+	resources, err := janitor.NewOCIBackend(root).Scan(t.Context())
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 	require.Equal(t, "old-pod", resources[0].FastletPodUID)
@@ -358,14 +379,14 @@ func TestRootfsQualificationTopologyDefaults(t *testing.T) {
 		{"/custom/vmm", "/var/lib/fast-sandbox/firecracker", true, false},
 		{"", "/var/lib/fast-sandbox/firecracker", false, false},
 	} {
-		d := &Driver{config: runtimecatalog.FirecrackerConfig{VMMDir: test.dir, StateRoot: test.state}}
 		state := &SandboxState{}
 		if test.managed {
 			state.VMM = &firecrackervmm.Selection{Version: "1.17.0", BinaryPath: filepath.Join(test.dir, "versions", "1.17.0", "firecracker")}
 		}
-		source := d.rootfsQualificationSources(state, artifacts.VMManifest{})
-		require.Equal(t, test.managed, source.ManagedVMM)
-		require.Equal(t, test.standard, source.StandardTopology)
+		managed := state.VMM.IsManaged(test.dir)
+		standard := managed && supportsNativeRootfsOnlyTopology(test.dir, test.state)
+		require.Equal(t, test.managed, managed)
+		require.Equal(t, test.standard, standard)
 	}
 }
 
@@ -373,18 +394,9 @@ func TestNativeCapabilityImpliedByStandardTopology(t *testing.T) {
 	// The heartbeat carries the node-level eligibility predicate: a
 	// fixed-binary or relocated-path fastlet omits the capability and
 	// rejects at admission instead of failing later at capture.
-	standard := &Driver{config: runtimecatalog.FirecrackerConfig{
-		VMMDir: firecrackervmm.DefaultDir, StateRoot: runtimecatalog.FirecrackerStateRootDir,
-	}}
-	require.True(t, standard.SupportsNativeRootfsOnlySnapshots())
-	customState := &Driver{config: runtimecatalog.FirecrackerConfig{
-		VMMDir: firecrackervmm.DefaultDir, StateRoot: "/custom/state",
-	}}
-	require.False(t, customState.SupportsNativeRootfsOnlySnapshots())
-	fixedBinary := &Driver{config: runtimecatalog.FirecrackerConfig{
-		VMMDir: "", StateRoot: runtimecatalog.FirecrackerStateRootDir,
-	}}
-	require.False(t, fixedBinary.SupportsNativeRootfsOnlySnapshots())
+	require.True(t, supportsNativeRootfsOnlyTopology(firecrackervmm.DefaultDir, runtimecatalog.FirecrackerStateRootDir))
+	require.False(t, supportsNativeRootfsOnlyTopology(firecrackervmm.DefaultDir, "/custom/state"))
+	require.False(t, supportsNativeRootfsOnlyTopology("", runtimecatalog.FirecrackerStateRootDir))
 }
 
 func TestRootfsQualificationRejectsUnmanagedVMM(t *testing.T) {
@@ -396,10 +408,10 @@ func TestRootfsQualificationRejectsUnmanagedVMM(t *testing.T) {
 }
 
 func TestRootfsQualificationKernelDiagnostics(t *testing.T) {
-	d := &Driver{}
+	engine := NewVMMEngine(VMMEngineConfig{})
 	state := &SandboxState{BootKernelSHA256: strings.Repeat("a", 64)}
 	state.Config.Desired.Image = "oci://example.com/template:latest"
-	_, err := d.qualifyRootfsSource(t.Context(), state, artifacts.VMManifest{})
+	_, err := engine.qualifyRootfsCaptureSource(t.Context(), state, "", artifacts.VMManifest{}, nil)
 	require.ErrorContains(t, err, "rebuild the template and recreate the sandbox")
 }
 
@@ -441,6 +453,43 @@ func TestNativeRootfsCapturedManifestAndReadiness(t *testing.T) {
 	require.ErrorIs(t, verifyRestorableImage(root, image), ErrImageNotReady)
 }
 
+func TestWriteRootfsCapturedManifestClearsParentMemorySnapshot(t *testing.T) {
+	staging := t.TempDir()
+	m := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 2, MemoryMiB: 512, RootfsSizeMiB: 1, RootfsDriveID: "rootfs", RootfsDrivePath: "rootfs.img"}, "vmlinux.bin", "", artifacts.CPUTemplateNone)
+	m.Compatibility.FirecrackerVersion = "1.17.0"
+	m.Compatibility.Vendor = "GenuineIntel"
+	m.Compatibility.CPUFamily = 6
+	m.Compatibility.CPUModel = 85
+	m.Compatibility.CPUStepping = 4
+	m.Kernel.Cmdline = "root=/dev/vda rw"
+	m.Kernel.SHA256 = strings.Repeat("b", 64)
+	m.Platform = &artifacts.VMPlatform{
+		Checkpoint: &artifacts.CheckpointOwner{SandboxUID: "sb-1", Namespace: "tenant-a"},
+	}
+	m.MemorySnapshot = &artifacts.VMMemorySnapshot{
+		Type:           artifacts.MemorySnapshotTypeFull,
+		LogicalBytes:   512 << 20,
+		AllocatedBytes: 128 << 20,
+	}
+	raw, err := artifacts.MarshalVMManifest(m)
+	require.NoError(t, err)
+
+	_, err = writeRootfsCapturedManifest(staging, raw, m, fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"})
+	require.NoError(t, err)
+
+	payload, err := os.ReadFile(filepath.Join(staging, snapshotManifestName))
+	require.NoError(t, err)
+	require.NotContains(t, string(payload), `"memorySnapshot"`)
+	got, err := artifacts.DecodeVMManifest(payload)
+	require.NoError(t, err)
+	require.True(t, got.IsRootfsOnly())
+	require.Nil(t, got.MemorySnapshot)
+	require.Nil(t, got.Platform.Checkpoint)
+	require.Equal(t, &artifacts.VMResourceLimits{CPU: "2", Memory: "1Gi"}, got.Platform.ResourceLimits)
+	// Caller's parent manifest platform struct must not be mutated in place.
+	require.NotNil(t, m.Platform.Checkpoint)
+}
+
 func TestPublishNativeRootfsCommitsLocalCache(t *testing.T) {
 	root := t.TempDir()
 	templateName := "native-rootfs-template-v1"
@@ -470,28 +519,31 @@ func TestPublishNativeRootfsCommitsLocalCache(t *testing.T) {
 			ArtifactDigest: artifactDigest,
 		},
 	}
-	driver := &Driver{
-		config:         firecrackerConfigForTest(t, root),
-		agentSocket:    filepath.Join(root, "agent.sock"),
-		newAgentClient: func(string) (AgentClient, error) { return agent, nil },
-		imageUseCount:  make(map[string]int64),
-	}
-	plan := dumpPlan{sandboxID: "sb-1", snapshotID: "snap-1", staging: staging, verifiedFiles: verified}
-	input := &runtimecontract.SnapshotInput{
-		SandboxID:    "sb-1",
-		SnapshotID:   "snap-1",
-		TemplateName: templateName,
-	}
+	touched := make(map[string]int64)
+	store := NewArtifactStore(ArtifactStoreConfig{
+		Config:          firecrackerConfigForTest(t, root),
+		AgentClientFunc: func() (AgentClient, error) { return agent, nil },
+		OnTouchImage:    func(image string) { touched[imageKey(image)]++ },
+	})
+	_ = verified
 
-	result, err := driver.publishNativeRootfs(t.Context(), plan, input, int64(len(disk)))
+	result, err := store.PublishTemplate(t.Context(), templateName, directvm.BootArtifact{
+		SnapshotID:   "snap-1",
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: templateName,
+		Mode:         fastletapi.SnapshotModeRootfsOnly,
+		StagingDir:   staging,
+		Rootfs:       directvm.ArtifactRef{Provider: ArtifactProviderNative, Mode: fastletapi.SnapshotModeRootfsOnly},
+		SizeBytes:    int64(len(disk)),
+	})
 	require.NoError(t, err)
-	require.Equal(t, artifactDigest, result.ArtifactDigest)
+	require.Equal(t, artifactDigest, result.Digest)
 	require.Equal(t, fastletapi.SnapshotModeRootfsOnly, result.Mode)
 	require.NoDirExists(t, staging)
 
 	// The published set is immediately usable on the same node without S3 pull.
 	require.NoError(t, verifyDeliveredImage(root, templateName, true))
-	require.Equal(t, int64(1), driver.imageUseCount[imageKey(templateName)])
+	require.Equal(t, int64(1), touched[imageKey(templateName)])
 
 	// Same-size in-place corruption on the locally committed cache is still caught.
 	cachedDisk := filepath.Join(filepath.Dir(cachedManifestPath(root, templateName)), rootfsImageName)
@@ -511,22 +563,30 @@ func TestPublishNativeRootfsCommitsLocalCache(t *testing.T) {
 	staging2 := filepath.Join(root, "staging-snap-2")
 	require.NoError(t, os.MkdirAll(staging2, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(staging2, publishedRootfsName), []byte("updated-disk-bytes"), 0o600))
-	verified2, err := writeRootfsCapturedManifest(staging2, raw, m, fastletapi.SandboxRuntimeLimits{})
+	_, err = writeRootfsCapturedManifest(staging2, raw, m, fastletapi.SandboxRuntimeLimits{})
 	require.NoError(t, err)
 	manifestBytes2, err := os.ReadFile(filepath.Join(staging2, snapshotManifestName))
 	require.NoError(t, err)
 	agent.publishOut.ArtifactDigest = artifacts.SHA256Of(manifestBytes2)
 
-	res2, err := driver.publishNativeRootfs(t.Context(), dumpPlan{sandboxID: "sb-1", snapshotID: "snap-2", staging: staging2, verifiedFiles: verified2}, input, 18)
+	res2, err := store.PublishTemplate(t.Context(), templateName, directvm.BootArtifact{
+		SnapshotID:   "snap-2",
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: templateName,
+		Mode:         fastletapi.SnapshotModeRootfsOnly,
+		StagingDir:   staging2,
+		Rootfs:       directvm.ArtifactRef{Provider: ArtifactProviderNative, Mode: fastletapi.SnapshotModeRootfsOnly},
+		SizeBytes:    18,
+	})
 	require.NoError(t, err)
-	require.Equal(t, artifacts.SHA256Of(manifestBytes2), res2.ArtifactDigest)
+	require.Equal(t, artifacts.SHA256Of(manifestBytes2), res2.Digest)
 	require.NoDirExists(t, staging2)
 	existingBytes, err := os.ReadFile(cachedDisk)
 	require.NoError(t, err)
 	require.Equal(t, disk, existingBytes)
 
-	// If staged bytes are replaced between hashing and local cache commit,
-	// inode continuity fails, prewarming is skipped, and readiness rejects it.
+	// If staged bytes are replaced between manifest hashing and local cache commit,
+	// commitSnapshotCacheFiles rejects the tampered file and readiness rejects it.
 	templateBroken := "native-rootfs-broken-continuity"
 	staging3 := filepath.Join(root, "staging-snap-3")
 	require.NoError(t, os.MkdirAll(staging3, 0o700))
@@ -539,14 +599,7 @@ func TestPublishNativeRootfsCommitsLocalCache(t *testing.T) {
 	require.NoError(t, os.Rename(filepath.Join(staging3, publishedRootfsName+".tmp"), filepath.Join(staging3, publishedRootfsName)))
 	manifestBytes3, err := os.ReadFile(filepath.Join(staging3, snapshotManifestName))
 	require.NoError(t, err)
-	agent.publishOut.ArtifactDigest = artifacts.SHA256Of(manifestBytes3)
-
-	_, err = driver.publishNativeRootfs(t.Context(), dumpPlan{sandboxID: "sb-1", snapshotID: "snap-3", staging: staging3, verifiedFiles: verified3}, &runtimecontract.SnapshotInput{
-		SandboxID:    "sb-1",
-		SnapshotID:   "snap-3",
-		TemplateName: templateBroken,
-	}, int64(len(disk)))
-	require.NoError(t, err)
+	require.NoError(t, commitSnapshotCacheFiles(root, templateBroken, artifacts.SHA256Of(manifestBytes3), staging3, false, verified3, nil))
 	require.ErrorIs(t, verifyDeliveredImage(root, templateBroken, true), ErrImageNotReady)
 }
 

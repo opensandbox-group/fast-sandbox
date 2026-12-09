@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 
 	"fast-sandbox/internal/firecrackerconfig"
@@ -54,9 +55,7 @@ func statRegularFileKey(path string) (fileStatKey, error) {
 	return fileKeyFromInfo(path, info)
 }
 
-// pinBootKernel binds source into target as an immutable private inode, caching
-// verified node kernels under stateRoot by file identity and hard-linking on hits.
-func (d *Driver) pinBootKernel(stateRoot, source, target string) (string, error) {
+func pinBootKernelCached(mu *sync.RWMutex, cache *map[string]cachedKernel, stateRoot, source, target string) (string, error) {
 	if stateRoot == "" {
 		return firecrackerconfig.PinKernel(source, target)
 	}
@@ -65,9 +64,9 @@ func (d *Driver) pinBootKernel(stateRoot, source, target string) (string, error)
 		return firecrackerconfig.PinKernel(source, target)
 	}
 
-	d.mu.RLock()
-	entry, ok := d.kernelCache[source]
-	d.mu.RUnlock()
+	mu.RLock()
+	entry, ok := (*cache)[source]
+	mu.RUnlock()
 	if ok && entry.key == key {
 		if err := os.Link(entry.path, target); err == nil {
 			return entry.sha256, nil
@@ -81,12 +80,12 @@ func (d *Driver) pinBootKernel(stateRoot, source, target string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	d.mu.Lock()
-	if d.kernelCache == nil {
-		d.kernelCache = make(map[string]cachedKernel)
+	mu.Lock()
+	if *cache == nil {
+		*cache = make(map[string]cachedKernel)
 	}
-	d.kernelCache[source] = cachedKernel{key: pinnedKey, path: cachedPath, sha256: sum}
-	d.mu.Unlock()
+	(*cache)[source] = cachedKernel{key: pinnedKey, path: cachedPath, sha256: sum}
+	mu.Unlock()
 
 	if err := os.Link(cachedPath, target); err == nil {
 		return sum, nil

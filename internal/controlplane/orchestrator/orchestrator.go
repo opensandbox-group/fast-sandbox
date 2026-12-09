@@ -98,6 +98,8 @@ type Orchestrator struct {
 	DisableResourceAwarePlacement bool
 	activeCreatesMu               sync.Mutex
 	activeCreates                 map[types.NamespacedName]int
+	activePausesMu                sync.Mutex
+	activePauses                  map[types.NamespacedName]int
 }
 
 // RuntimeParameters are used only by the declarative Controller to validate a
@@ -341,6 +343,11 @@ func (o *Orchestrator) selectCandidates(request placement.CandidateRequest) ([]p
 	}
 	if request.Now.IsZero() {
 		request.Now = o.now()
+	}
+	if request.Affinity.Mode == placement.AffinityRequired {
+		// Promised LocalOnly creates/resumes for in-flight Publishing artifacts
+		// may still land on a draining producing Fastlet while capacity remains.
+		request.AllowDraining = true
 	}
 	k := o.TopK
 	if k <= 0 {

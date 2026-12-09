@@ -9,52 +9,60 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
-var _ runtimecontract.Driver = (*FakeRuntime)(nil)
+var (
+	_ runtimecontract.SandboxRuntime = (*FakeRuntime)(nil)
+	_ runtimecontract.ArtifactCache  = (*FakeRuntime)(nil)
+)
 
-// FakeRuntime provides deterministic hooks for Fastlet lifecycle tests. It is
-// intentionally kept behind the current Runtime interface and will evolve with
-// RuntimeDriver rather than leaking runtime-specific behavior into tests.
+// FakeRuntime provides deterministic hooks for Fastlet lifecycle tests on the
+// FSEP-0006 SandboxRuntime contract.
 type FakeRuntime struct {
 	mu sync.Mutex
 
-	EnsureFunc func(context.Context, *fastletapi.EnsureSandboxInput) (*runtimecontract.Metadata, error)
-	DeleteFunc func(context.Context, string) error
-	StatusFunc func(context.Context, string) (string, error)
+	EnsureFunc func(context.Context, *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error)
+	DeleteFunc func(context.Context, fastletapi.SandboxIdentity) error
+	StatusFunc func(context.Context, fastletapi.SandboxIdentity) (runtimecontract.ObservationState, error)
 	ImagesFunc func(context.Context) ([]string, error)
 
-	Namespace   string
 	EnsureCalls []fastletapi.EnsureSandboxInput
-	DeleteCalls []string
+	DeleteCalls []fastletapi.SandboxIdentity
 }
 
-func (f *FakeRuntime) Initialize(context.Context, string) error { return nil }
-
-func (f *FakeRuntime) ProbeCapabilities(context.Context) runtimecontract.CapabilityReport {
-	return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady}
+func (f *FakeRuntime) Backend() runtimecontract.Backend {
+	return runtimecontract.Backend{
+		Runtime: f,
+		Capabilities: runtimecontract.Capabilities{
+			Cache: f,
+		},
+	}
 }
 
-func (f *FakeRuntime) SetNamespace(namespace string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.Namespace = namespace
+func (f *FakeRuntime) Probe() runtimecontract.ProbeFunc {
+	return func(context.Context) runtimecontract.CapabilityReport {
+		return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady}
+	}
 }
 
-func (f *FakeRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Metadata, error) {
+func (f *FakeRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
 	f.mu.Lock()
 	f.EnsureCalls = append(f.EnsureCalls, *input)
 	f.mu.Unlock()
 	if f.EnsureFunc != nil {
 		return f.EnsureFunc(ctx, input)
 	}
-	return &runtimecontract.Metadata{Config: input.Sandbox, ContainerID: input.Sandbox.Identity.SandboxUID, Phase: "running"}, nil
+	return &runtimecontract.Sandbox{
+		Config:      input.Sandbox,
+		ContainerID: input.Sandbox.Identity.SandboxUID,
+		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified},
+	}, nil
 }
 
-func (f *FakeRuntime) DeleteSandbox(ctx context.Context, sandboxID string) error {
+func (f *FakeRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	f.mu.Lock()
-	f.DeleteCalls = append(f.DeleteCalls, sandboxID)
+	f.DeleteCalls = append(f.DeleteCalls, identity)
 	f.mu.Unlock()
 	if f.DeleteFunc != nil {
-		return f.DeleteFunc(ctx, sandboxID)
+		return f.DeleteFunc(ctx, identity)
 	}
 	return nil
 }
@@ -68,23 +76,25 @@ func (f *FakeRuntime) ListImages(ctx context.Context) ([]string, error) {
 
 func (f *FakeRuntime) PullImage(context.Context, string) error { return nil }
 
-func (f *FakeRuntime) GetSandboxStatus(ctx context.Context, sandboxID string) (string, error) {
+func (f *FakeRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+	state := runtimecontract.ObservationRunningVerified
 	if f.StatusFunc != nil {
-		return f.StatusFunc(ctx, sandboxID)
+		var err error
+		state, err = f.StatusFunc(ctx, identity)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return "running", nil
+	return &runtimecontract.Sandbox{
+		Config:      fastletapi.RuntimeSandboxConfig{Identity: identity},
+		Observation: runtimecontract.RuntimeObservation{State: state},
+	}, nil
 }
 
-func (f *FakeRuntime) InspectSandbox(ctx context.Context, sandboxID string) (*runtimecontract.Metadata, error) {
-	status, err := f.GetSandboxStatus(ctx, sandboxID)
-	if err != nil {
-		return nil, err
-	}
-	return &runtimecontract.Metadata{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: sandboxID}}, Phase: status}, nil
-}
-
-func (f *FakeRuntime) ListManagedSandboxes(context.Context) ([]*runtimecontract.Metadata, error) {
+func (f *FakeRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox, error) {
 	return nil, nil
 }
 
-func (f *FakeRuntime) Close() error { return nil }
+func (f *FakeRuntime) Recover(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	return nil, nil
+}

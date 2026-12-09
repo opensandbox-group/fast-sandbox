@@ -1,16 +1,17 @@
 // Package contract defines the runtime-neutral lifecycle boundary consumed by
-// Fastlet. Runtime implementations deliberately exclude exec, file, and proxy
-// protocols from this interface.
+// Fastlet. It keeps lifecycle, recovery, and routing contracts independent of
+// concrete implementations and of user protocols such as exec, file, and
+// proxy.
 package contract
 
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
-	dataplane "fast-sandbox/internal/dataplane/contract"
 	infracontract "fast-sandbox/internal/infra/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -43,24 +44,6 @@ type Metadata struct {
 	AcceptedGeneration     int64
 	AppliedGeneration      int64
 	ActionBindingStatuses  []fastletapi.ActionBindingStatus
-}
-
-type Driver interface {
-	Initialize(ctx context.Context, socketPath string) error
-	SetNamespace(ns string)
-	ProbeCapabilities(ctx context.Context) CapabilityReport
-	EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*Metadata, error)
-	InspectSandbox(ctx context.Context, sandboxID string) (*Metadata, error)
-	DeleteSandbox(ctx context.Context, sandboxID string) error
-	ListManagedSandboxes(ctx context.Context) ([]*Metadata, error)
-	Close() error
-}
-
-// IdentityFencedDeleter fences deletion by full runtime identity because SandboxUID
-// persists across resets, retries, resumes, and recreations; keeping it optional
-// preserves the base Driver contract for runtimes that only delete by UID.
-type IdentityFencedDeleter interface {
-	DeleteSandboxForIdentity(context.Context, fastletapi.SandboxIdentity) error
 }
 
 type ArtifactCache interface {
@@ -144,6 +127,9 @@ type SnapshotInput struct {
 	Mode fastletapi.SnapshotMode
 	// Identity binds the asynchronous task to the runtime incarnation verified at admission.
 	Identity *fastletapi.SandboxIdentity
+	// SnapshotIdentity carries the full control-plane snapshot identity
+	// persisted in staging so same-Pod restart recovery can reconstruct the task.
+	SnapshotIdentity *fastletapi.SnapshotIdentity
 	// SandboxID identifies the running Sandbox to snapshot.
 	SandboxID string
 	// SnapshotID is the node-local identity of the snapshot; it scopes the
@@ -176,43 +162,21 @@ type SnapshotInput struct {
 // CreateSnapshot is one-shot per (SandboxID, SnapshotID) pair and blocking;
 // it must resume the Sandbox on every in-process failure path (the VM is
 // never left paused behind a failed dump). A host or Fastlet crash mid-dump
-// can still leave the runtime paused — implementers that also implement
-// ResourceRecoverer must resume such runtimes during RecoverRuntimeResources
-// so recovery never strands a paused guest. On success the VM is resumed as
-// well: a Checkpoint publication does not stop the runtime by itself; the
-// control plane releases it after the checkpoint is durable (that release is
-// what makes `Paused` true). DeleteSnapshot discards node-local artifacts of
-// a previous snapshot; it never unpublishes stored objects.
+// can still leave the runtime paused — SandboxRuntime.Recover must resume or
+// fence such runtimes so recovery never strands a paused guest. On success the
+// VM is resumed as well: a Checkpoint publication does not stop the runtime by
+// itself; the control plane releases it after the checkpoint is durable (that
+// release is what makes `Paused` true). DeleteSnapshot discards node-local
+// artifacts of a previous snapshot; it never unpublishes stored objects.
 type Snapshotter interface {
 	CreateSnapshot(ctx context.Context, input *SnapshotInput) (*SnapshotResult, error)
 	DeleteSnapshot(ctx context.Context, snapshotID string) error
 }
 
-// RootfsOnlySnapshotCapability is the optional Snapshotter extension through
-// which a driver advertises that it implements rootfs-only capture
-// (SnapshotInput.Mode == RootfsOnly). A Fastlet whose runtime does not
-// implement it (or answers false) never reports the rootfs-only heartbeat
-// capability, and the control plane refuses to dispatch a RootfsOnly
-// snapshot to it: an older runtime ignores the mode and would silently
-// produce a Full artifact.
-type RootfsOnlySnapshotCapability interface {
-	SupportsRootfsOnlySnapshots() bool
-}
-
-// ResourceRecoveryOwnerRetirer gates destructive recovery of one dead runtime.
-// Implementations call it after confirming the runtime is dead and before
-// releasing any sandbox-owned resources. A failure must leave those resources
-// intact so recovery can be retried.
-type ResourceRecoveryOwnerRetirer func(ctx context.Context, metadata *Metadata) error
-
 // RecoveryReconciler retries a fenced live runtime using its complete identity.
 // It must serialize with capture/replacement and never publish interrupted cuts.
 type RecoveryReconciler interface {
 	ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
-}
-
-type ResourceRecoverer interface {
-	RecoverRuntimeResources(ctx context.Context, managed []*Metadata, retireOwner ResourceRecoveryOwnerRetirer) error
 }
 
 // TerminalFailureHandler durably fences an unexpectedly exited runtime before
@@ -227,10 +191,6 @@ type TerminalFailureHandler interface {
 
 type ResourceAdmission interface {
 	RuntimeResourceAvailable() bool
-}
-
-type AccessDescriptorProvider interface {
-	GetAccessDescriptor(sandboxID string) (dataplane.AccessDescriptor, error)
 }
 
 type Config struct {
@@ -260,17 +220,73 @@ type CapabilityProber interface {
 	Probe(ctx context.Context, profile runtimecatalog.RuntimeProfile, socketPath string) CapabilityReport
 }
 
+// ValidateProfile rejects an Ensure request that targets an existing runtime
+// with a drifted runtime profile, resource profile, Infra revision, or
+// resolved limits; a Sandbox attempt stays pinned to the profile it was
+// created with. Use ValidateSandboxProfile for SandboxRuntime-based
+// implementations.
 func ValidateProfile(existing *Metadata, requested *fastletapi.RuntimeSandboxConfig) error {
+	if existing == nil {
+		return validateRuntimeConfig(nil, requested)
+	}
+	return validateRuntimeConfig(&existing.Config, requested)
+}
+
+// validateRuntimeConfig is the single profile-drift comparison behind
+// ValidateProfile and ValidateSandboxProfile. It reports every drifted field
+// with both observed values so a mismatch names the exact divergence instead
+// of only the Sandbox.
+func validateRuntimeConfig(existing, requested *fastletapi.RuntimeSandboxConfig) error {
 	if existing == nil || requested == nil {
 		return fmt.Errorf("%w: existing and requested runtime specs are required", ErrSandboxProfileMismatch)
 	}
-	if existing.Config.Desired.RuntimeProfileHash != requested.Desired.RuntimeProfileHash ||
-		existing.Config.Desired.ResourceProfileHash != requested.Desired.ResourceProfileHash ||
-		existing.Config.Desired.InfraRevision != requested.Desired.InfraRevision ||
-		existing.Config.Limits != requested.Limits {
-		return fmt.Errorf("%w: existing runtime identity %q has different runtime/resource profile", ErrSandboxProfileMismatch, requested.Identity.SandboxUID)
+	var drifted []string
+	if existing.Desired.RuntimeProfileHash != requested.Desired.RuntimeProfileHash {
+		drifted = append(drifted, fmt.Sprintf("runtimeProfileHash %q != %q", existing.Desired.RuntimeProfileHash, requested.Desired.RuntimeProfileHash))
 	}
-	return nil
+	if existing.Desired.ResourceProfileHash != requested.Desired.ResourceProfileHash {
+		drifted = append(drifted, fmt.Sprintf("resourceProfileHash %q != %q", existing.Desired.ResourceProfileHash, requested.Desired.ResourceProfileHash))
+	}
+	if existing.Desired.InfraRevision != requested.Desired.InfraRevision {
+		drifted = append(drifted, fmt.Sprintf("infraRevision %q != %q", existing.Desired.InfraRevision, requested.Desired.InfraRevision))
+	}
+	if existing.Limits != requested.Limits {
+		drifted = append(drifted, fmt.Sprintf("limits %+v != %+v", existing.Limits, requested.Limits))
+	}
+	if len(drifted) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: sandbox %q existing runtime profile differs: %s",
+		ErrSandboxProfileMismatch, requested.Identity.SandboxUID, strings.Join(drifted, "; "))
+}
+
+// LegacyRuntimeInstanceID returns the canonical synthetic RuntimeInstanceID
+// assigned to durable containerd sandboxes persisted before the
+// runtime-instance-id label existed.
+func LegacyRuntimeInstanceID(sandboxUID string) string {
+	return "legacy-" + sandboxUID
+}
+
+// NormalizeLegacyIdentity fills zero-valued identity fence fields left on
+// durable sandboxes persisted before generation, attempt, route generation,
+// and runtimeInstanceId labels were introduced. Modern identities already
+// populate all fields and are left unchanged.
+func NormalizeLegacyIdentity(identity *fastletapi.SandboxIdentity) {
+	if identity == nil || identity.SandboxUID == "" {
+		return
+	}
+	if identity.InstanceGeneration <= 0 {
+		identity.InstanceGeneration = 1
+	}
+	if identity.RuntimeInstanceID == "" {
+		identity.RuntimeInstanceID = LegacyRuntimeInstanceID(identity.SandboxUID)
+	}
+	if identity.AssignmentAttempt <= 0 {
+		identity.AssignmentAttempt = 1
+	}
+	if identity.RouteGeneration <= 0 {
+		identity.RouteGeneration = 1
+	}
 }
 
 // NormalizeRecoveredIdentity fills compatibility defaults for legacy containers
@@ -305,15 +321,32 @@ func SameRuntimeIdentity(existing, requested fastletapi.SandboxIdentity) bool {
 		existing.RouteGeneration == requested.RouteGeneration
 }
 
-// NativeRootfsOnlySnapshotCapability distinguishes file-backed capture from
-// older OCI-only implementations during rolling upgrades.
-type NativeRootfsOnlySnapshotCapability interface {
-	SupportsNativeRootfsOnlySnapshots() bool
+// RecoveredPublishingTask describes a locally pinned Publishing task
+// reconstructed from durable staging metadata during same-Pod Fastlet startup
+// recovery.
+type RecoveredPublishingTask struct {
+	Identity         fastletapi.SnapshotIdentity
+	SnapshotID       string
+	Kind             fastletapi.SnapshotKind
+	Mode             fastletapi.SnapshotMode
+	TemplateName     string
+	Result           SnapshotResult
+	LocalConsumable  bool
+	AlreadyPublished bool
+	FailedReason     string
+	FailedMessage    string
 }
 
-// PublishingLocalConsumeCapability is the optional Snapshotter extension
-// through which a driver advertises that it pins OCI artifacts locally before
-// remote upload finishes and supports LocalOnly local-cache creates.
-type PublishingLocalConsumeCapability interface {
-	SupportsPublishingLocalConsume() bool
+// SnapshotPublishRecoverer is an optional Snapshotter extension for
+// reconstructing locally pinned Publishing tasks from durable staging files
+// before orphan staging cleanup runs, and for resuming their remote upload.
+type SnapshotPublishRecoverer interface {
+	RecoverPublishingTasks(ctx context.Context) ([]RecoveredPublishingTask, error)
+	ResumePublishingTask(ctx context.Context, snapshotID string) (*SnapshotResult, error)
+}
+
+// SnapshotPinObserver is an optional Snapshotter extension reporting whether a
+// terminal snapshot still holds post-publish local cache pins on disk.
+type SnapshotPinObserver interface {
+	HasRetainedPublishingPin(snapshotID string) bool
 }

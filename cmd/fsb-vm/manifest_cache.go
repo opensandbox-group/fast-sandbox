@@ -32,6 +32,82 @@ func manifestCacheRoot() string {
 	return filepath.Join(global.stateDir, ".manifest-cache")
 }
 
+// pinnedPublicationsRoot stores Pod-private, namespace-fenced symlinks into
+// active <staging>/.cache-pins/manifests files so --local-manifest-only
+// lookups survive projected registry Secret rotation without relaxing normal
+// credential-scoped manifest-cache isolation.
+func pinnedPublicationsRoot() string {
+	if global.stateDir != "" {
+		return filepath.Join(global.stateDir, ".pinned-publications")
+	}
+	return filepath.Join(manifestCacheRoot(), ".pinned-publications")
+}
+
+func pinnedPublicationPath(namespace string, ref registry.Reference, suffix string) (string, error) {
+	if namespace == "" || !strings.HasPrefix(ref.Reference, "sha256:") {
+		return "", nil
+	}
+	expected := digest.Digest(ref.Reference)
+	if err := expected.Validate(); err != nil {
+		return "", err
+	}
+	scopeHash := digest.FromString(namespace + "\x00" + ref.Registry + "/" + ref.Repository).Encoded()
+	return filepath.Join(pinnedPublicationsRoot(), scopeHash, expected.Encoded()+".json"+suffix), nil
+}
+
+func registerPinnedPublication(namespace string, ref registry.Reference, suffix, pinPath string) error {
+	if namespace == "" || pinPath == "" {
+		return nil
+	}
+	linkPath, err := pinnedPublicationPath(namespace, ref, suffix)
+	if err != nil || linkPath == "" {
+		return err
+	}
+	dir := filepath.Dir(linkPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	pruneDanglingPinnedPublications(dir)
+	if err := os.Remove(linkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Symlink(pinPath, linkPath)
+}
+
+func pruneDanglingPinnedPublications(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+func readPinnedPublication(namespace string, ref registry.Reference, suffix, expectedDigest string, maxBytes int64) ([]byte, bool) {
+	if namespace == "" {
+		return nil, false
+	}
+	linkPath, err := pinnedPublicationPath(namespace, ref, suffix)
+	if err != nil || linkPath == "" {
+		return nil, false
+	}
+	raw, ok := readCachedManifest(linkPath, maxBytes)
+	if !ok {
+		return nil, false
+	}
+	if expectedDigest != "" && digest.FromBytes(raw).String() != expectedDigest {
+		return nil, false
+	}
+	return raw, true
+}
+
 // createManifestCachePath scopes immutable manifests to the registry access
 // context. Credential rotation cannot reuse another credential's cached metadata;
 // only a hash of the scope is persisted, never the credential itself.

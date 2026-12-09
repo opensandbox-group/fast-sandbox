@@ -44,7 +44,7 @@ func TestCreateSandboxExecActionFailSandboxWakesWaiterWithActionFailed(t *testin
 		},
 	})
 
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -102,7 +102,7 @@ func TestCreateSandboxExecActionReadySucceeds(t *testing.T) {
 		},
 	})
 
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
 	})
 	require.NoError(t, err)
@@ -130,7 +130,7 @@ func TestCreateSandboxExecActionReadySucceeds(t *testing.T) {
 
 func TestWaitUntilSandboxReadyPreservesRuntimeFailureCode(t *testing.T) {
 	runtime := newAdmissionRuntime()
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a",
 	})
 	require.NoError(t, err)
@@ -175,7 +175,7 @@ func TestReclaimFailedActionSandboxRetainsSlotWhenRemoveRouteFails(t *testing.T)
 	publisher := &failingRemoveRoutePublisher{}
 	publisher.failRemove.Store(true)
 
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -227,23 +227,31 @@ type exitOnlyTerminalFailureRuntime struct {
 	recordCalls  atomic.Int32
 	cleanupCalls atomic.Int32
 	deleteCalls  atomic.Int32
+	onRecord     func(context.Context, fastletapi.SandboxIdentity, string) error
+	onCleanup    func(context.Context, fastletapi.SandboxIdentity) error
 }
 
 func (*exitOnlyTerminalFailureRuntime) SupportsLiveTerminalFailure() bool { return false }
 
-func (r *exitOnlyTerminalFailureRuntime) RecordTerminalFailure(context.Context, fastletapi.SandboxIdentity, string) error {
+func (r *exitOnlyTerminalFailureRuntime) RecordTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string) error {
 	r.recordCalls.Add(1)
+	if r.onRecord != nil {
+		return r.onRecord(ctx, identity, message)
+	}
 	return errors.New("exit-only terminal failure handler does not accept live sandboxes")
 }
 
-func (r *exitOnlyTerminalFailureRuntime) CleanupTerminalFailure(context.Context, fastletapi.SandboxIdentity) error {
+func (r *exitOnlyTerminalFailureRuntime) CleanupTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	r.cleanupCalls.Add(1)
+	if r.onCleanup != nil {
+		return r.onCleanup(ctx, identity)
+	}
 	return errors.New("exit-only terminal failure handler requires persisted failed phase")
 }
 
-func (r *exitOnlyTerminalFailureRuntime) DeleteSandboxForIdentity(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+func (r *exitOnlyTerminalFailureRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	r.deleteCalls.Add(1)
-	return r.admissionRuntime.DeleteSandbox(ctx, identity.SandboxUID)
+	return r.admissionRuntime.DeleteSandbox(ctx, identity)
 }
 
 func TestCreateSandboxExecActionReclaimsLiveExitOnlyTerminalFailureRuntime(t *testing.T) {
@@ -270,7 +278,7 @@ func TestCreateSandboxExecActionReclaimsLiveExitOnlyTerminalFailureRuntime(t *te
 		},
 	})
 
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
 		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RoutePublisher: publisher,
 	})
 	require.NoError(t, err)
@@ -317,4 +325,77 @@ func TestCreateSandboxExecActionReclaimsLiveExitOnlyTerminalFailureRuntime(t *te
 	require.Equal(t, int32(1), runtime.deleteCalls.Load())
 	require.Zero(t, runtime.recordCalls.Load())
 	require.Zero(t, runtime.cleanupCalls.Load())
+}
+
+func TestActionFailureDuringRecordedExitPreservesTerminalCleanupPath(t *testing.T) {
+	recordEntered := make(chan struct{})
+	releaseRecord := make(chan struct{})
+	runtime := &exitOnlyTerminalFailureRuntime{
+		admissionRuntime: newAdmissionRuntime(),
+		onRecord: func(context.Context, fastletapi.SandboxIdentity, string) error {
+			close(recordEntered)
+			<-releaseRecord
+			return nil
+		},
+		onCleanup: func(context.Context, fastletapi.SandboxIdentity) error {
+			return nil
+		},
+	}
+	publisher := &failingRemoveRoutePublisher{}
+	publisher.failRemove.Store(true)
+
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
+	})
+	require.NoError(t, err)
+
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID: "sb-concurrent-exit", Namespace: "default", Name: "sb-concurrent-exit",
+		FastletPodUID: "pod-uid-a", InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: "rt-concurrent", RouteGeneration: 1,
+	}
+	meta := &SandboxMetadata{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: identity,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		},
+		Phase: sandboxStateRunning,
+	}
+	runtime.sandboxes[identity.SandboxUID] = meta
+	manager.mu.Lock()
+	manager.sandboxes[identity.SandboxUID] = meta
+	manager.mu.Unlock()
+
+	preserveDone := make(chan struct{})
+	go func() {
+		defer close(preserveDone)
+		manager.preserveExitedRuntime(t.Context(), identity.SandboxUID, identity, "runtime exited")
+	}()
+	<-recordEntered
+
+	// While RecordTerminalFailure is in flight, an Action FailSandbox callback must not
+	// poison ActionTerminalFailed or switch subsequent retries to DeleteSandbox.
+	manager.handleActionTerminalFailure(identity.SandboxUID, actionAttachment(meta), "runtime-init", "exec failed")
+	close(releaseRecord)
+	<-preserveDone
+
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.terminalFailureWorkers[identity.SandboxUID] == nil && meta.Phase == sandboxStateRuntimeFailureCleanup
+	}, 2*time.Second, 10*time.Millisecond)
+	manager.mu.RLock()
+	require.False(t, meta.ActionTerminalFailed)
+	require.Equal(t, "runtime exited", manager.runtimeMessages[identity.SandboxUID])
+	manager.mu.RUnlock()
+
+	publisher.failRemove.Store(false)
+	manager.startTerminalFailureCleanup(identity.SandboxUID, meta)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return meta.Phase == sandboxStateRuntimeFailed
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, int32(1), runtime.recordCalls.Load())
+	require.Equal(t, int32(1), runtime.cleanupCalls.Load())
+	require.Zero(t, runtime.deleteCalls.Load())
 }

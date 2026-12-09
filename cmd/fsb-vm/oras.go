@@ -267,18 +267,18 @@ func resolveBuildSource(ctx context.Context, source ocitemplate.MetadataReposito
 // only the manifest and returns the ordered (bottom-up) lower layers plus the
 // repoBlobUrl overlaybd range-reads from. No blob is downloaded.
 func resolveImage(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
-	return manifestCachePolicy(nil).resolveImageWithOptions(ctx, imageRef, config, false)
+	return manifestCachePolicy(nil).resolveImageWithOptions(ctx, imageRef, config, false, "")
 }
 
-func resolveImageLocalOnly(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
-	return manifestCachePolicy(nil).resolveImageWithOptions(ctx, imageRef, config, true)
+func resolveImageLocalOnlyInNamespace(ctx context.Context, imageRef string, config dockerConfig, namespace string) (resolvedImage, error) {
+	return manifestCachePolicy(nil).resolveImageWithOptions(ctx, imageRef, config, true, namespace)
 }
 
 func (cache manifestCachePolicy) resolveImage(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
-	return cache.resolveImageWithOptions(ctx, imageRef, config, false)
+	return cache.resolveImageWithOptions(ctx, imageRef, config, false, "")
 }
 
-func (cache manifestCachePolicy) resolveImageWithOptions(ctx context.Context, imageRef string, config dockerConfig, localOnly bool) (resolvedImage, error) {
+func (cache manifestCachePolicy) resolveImageWithOptions(ctx context.Context, imageRef string, config dockerConfig, localOnly bool, namespace string) (resolvedImage, error) {
 	ref, err := parseRegistryReference(imageRef)
 	if err != nil {
 		return resolvedImage{}, err
@@ -291,6 +291,9 @@ func (cache manifestCachePolicy) resolveImageWithOptions(ctx context.Context, im
 		return resolvedImage{}, fmt.Errorf("%w: image reference %q is not an immutable digest", errLocalArtifactUnavailable, imageRef)
 	}
 	raw, cached := cache.read(cachePath, ref.Reference, ocitemplate.MaxMetadataBytes)
+	if !cached && localOnly && namespace != "" {
+		raw, cached = readPinnedPublication(namespace, ref, "", ref.Reference, ocitemplate.MaxMetadataBytes)
+	}
 	if !cached {
 		if localOnly {
 			return resolvedImage{}, fmt.Errorf("%w: image manifest %q not found in local cache", errLocalArtifactUnavailable, imageRef)

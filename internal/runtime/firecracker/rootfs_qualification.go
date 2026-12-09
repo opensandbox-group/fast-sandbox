@@ -10,8 +10,6 @@ import (
 	"strings"
 
 	"fast-sandbox/internal/artifacts"
-	runtimecatalog "fast-sandbox/internal/catalog/runtime"
-	"fast-sandbox/internal/firecrackervmm"
 )
 
 // The derived qualification records everything a native or OverlayBD
@@ -34,15 +32,6 @@ type rootfsQualificationSources struct {
 	ManagedVMM       bool
 	OverlayBDBundle  string
 	StandardTopology bool
-}
-
-func (d *Driver) rootfsQualificationSources(state *SandboxState, m artifacts.VMManifest) rootfsQualificationSources {
-	managed := state.VMM.IsManaged(d.config.VMMDir)
-	return rootfsQualificationSources{
-		KernelSHA256: m.Kernel.SHA256, ManagedVMM: managed,
-		OverlayBDBundle:  filepath.Join(runtimecatalog.OCIToolsDir, "current"),
-		StandardTopology: managed && filepath.Clean(d.config.VMMDir) == firecrackervmm.DefaultDir && filepath.Clean(d.config.StateRoot) == runtimecatalog.FirecrackerStateRootDir,
-	}
 }
 
 func readRootfsQualification(source rootfsQualificationSources) (rootfsQualification, error) {

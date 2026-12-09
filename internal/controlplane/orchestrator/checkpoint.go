@@ -10,6 +10,8 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -17,6 +19,23 @@ import (
 	"fast-sandbox/internal/controlplane/placement"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+// PauseCheckpointID derives the deterministic Fastlet task id of one pause
+// attempt: (Sandbox UID, spec generation, pause attempt epoch). The epoch is
+// persisted in status.runtime.pauseAttempt, so an unknown-outcome retry
+// replays the same task while a new attempt after a terminal failure never
+// reuses a retired id.
+func PauseCheckpointID(sandbox *apiv1alpha2.Sandbox) string {
+	if sandbox == nil {
+		return ""
+	}
+	attempt := sandbox.Status.Runtime.PauseAttempt
+	if attempt < 1 {
+		attempt = 1
+	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", sandbox.UID, sandbox.Generation, attempt)))
+	return hex.EncodeToString(digest[:])
+}
 
 // CreateCheckpoint registers (or replays) the checkpoint task of a pause on
 // the Sandbox's assigned Fastlet. The Sandbox runtime must be running there;
@@ -142,4 +161,30 @@ func ResumeCheckpoint(sandbox *apiv1alpha2.Sandbox) *apiv1alpha2.CheckpointStatu
 		}
 	}
 	return sandbox.Status.Runtime.Checkpoint
+}
+
+// CheckResumeAffinity validates that a Publishing checkpoint's producing
+// Fastlet can satisfy hard-affinity placement before ResumeSandbox commits
+// spec.state=Running. It performs no assignment write and leaves no side
+// effects. Published checkpoints (and Sandboxes without a checkpoint) are not
+// hard-pinned and pass immediately.
+func (o *Orchestrator) CheckResumeAffinity(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
+	if sandbox == nil {
+		return nil
+	}
+	// Evaluate against the prospective Running intent so ResumeCheckpoint and
+	// requiredCreateCapability match post-patch scheduling semantics even while
+	// spec.state is still Paused.
+	resuming := sandbox.DeepCopy()
+	resuming.Spec.State = apiv1alpha2.SandboxStateRunning
+	checkpoint := ResumeCheckpoint(resuming)
+	if checkpoint == nil || apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublishing {
+		return nil
+	}
+	_, _, err := o.CandidatesWithAffinity(ctx, resuming, string(resuming.UID), placement.FastletAffinity{
+		Mode:        placement.AffinityRequired,
+		FastletName: checkpoint.FastletName,
+		PodUID:      string(checkpoint.FastletPodUID),
+	})
+	return err
 }

@@ -1,7 +1,6 @@
 package firecracker
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,28 +9,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // longSandboxUID is a full 36-character Sandbox CR UID; the jail directory
 // name only carries its first 32 characters.
 const longSandboxUID = "6f9c1e8a-3b2d-4c5e-8f70-a1b2c3d4e5f6"
-
-// prepareBareCachedImage seeds an image cache without a manifest, which is
-// admitted without CPU provenance checks and keeps the test host-independent.
-func (f *driverFixture) prepareBareCachedImage(t *testing.T, image string) {
-	t.Helper()
-	dir := filepath.Join(f.stateRoot, imageCacheDir, imageKey(image))
-	require.NoError(t, os.MkdirAll(dir, 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, rootfsImageName), []byte("rootfs-image-data"), 0o640))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, vmstateSnapshotName), []byte("vmstate-snapshot-data"), 0o640))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, memorySnapshotName), []byte("memory-snapshot-data"), 0o640))
-}
-
-// waitForMetadataPublication blocks until every payload write started by the
-// driver has settled, so tests observe the record after provisioning returns.
-func (d *Driver) waitForMetadataPublication() {
-	d.metadataPublication.Wait()
-}
 
 // writeVMMetadataRecordForTest publishes a record through the production
 // primitives (compose, create, write) in one synchronous step.
@@ -127,62 +111,23 @@ func TestVMMetadataRejectsInvalid(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidConfig)
 }
 
-func TestEnsureSandboxWritesVMMetadataInJail(t *testing.T) {
-	fixture := newDriverFixture(t)
-	fixture.enableJailer()
-	fixture.sandboxSpec.Identity.SandboxUID = longSandboxUID
-	fixture.sandboxSpec.Identity.Namespace = "team-a"
-	fixture.sandboxSpec.Identity.Name = "sbx-7d9f2c"
-	fixture.prepareBareCachedImage(t, fixture.sandboxSpec.Desired.Image)
-	require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
-
-	_, err := fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
-	require.NoError(t, err)
-	fixture.driver.waitForMetadataPublication()
-
-	truncatedID := truncatedSandboxID(longSandboxUID)
-	require.Len(t, truncatedID, 32)
-	path := filepath.Join(jailerRoot(filepath.Join(fixture.stateRoot, jailerChrootBaseDir), "firecracker", truncatedID), vmMetadataName)
-	require.Equal(t, VMMetadata{
-		Version: vmMetadataVersion, UID: longSandboxUID,
-		Namespace: "team-a", Name: "sbx-7d9f2c", PlacementAttempt: 1,
-	}, readVMMetadataForTest(t, path))
-
-	require.NoError(t, fixture.driver.DeleteSandbox(context.Background(), longSandboxUID))
-	_, statErr := os.Stat(path)
-	require.True(t, os.IsNotExist(statErr))
-}
-
-func TestEnsureSandboxWritesVMMetadataInStateDir(t *testing.T) {
-	fixture := newDriverFixture(t)
-	fixture.prepareBareCachedImage(t, fixture.sandboxSpec.Desired.Image)
-	require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
-
-	_, err := fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
-	require.NoError(t, err)
-	fixture.driver.waitForMetadataPublication()
-
-	directory, err := sandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
-	require.NoError(t, err)
-	path := filepath.Join(directory, vmMetadataName)
-	require.Equal(t, VMMetadata{
-		Version: vmMetadataVersion, UID: "sandbox-1", Namespace: "tenant-a",
-		Name: "sandbox-1", PlacementAttempt: 1,
-	}, readVMMetadataForTest(t, path))
-}
-
-func TestEnsureSandboxDoesNotWaitForMetadataPayload(t *testing.T) {
-	fixture := newDriverFixture(t)
-	fixture.prepareBareCachedImage(t, fixture.sandboxSpec.Desired.Image)
-	require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
-
+func TestVMMEnginePublishVMMetadataDoesNotWaitForPayload(t *testing.T) {
+	directory := t.TempDir()
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	fixture.driver.writeVMMetadataPayload = holdMetadataPayload(entered, release)
+	engine := NewVMMEngine(VMMEngineConfig{
+		Config:                 firecrackerConfigForTest(t, t.TempDir()),
+		WriteVMMetadataPayload: holdMetadataPayload(entered, release),
+	})
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID:        "sandbox-1",
+		Namespace:         "tenant-a",
+		Name:              "sandbox-1",
+		AssignmentAttempt: 1,
+	}
 
-	_, err := fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
-	require.NoError(t, err)
-	// The publisher is provably blocked mid-write while EnsureSandbox has
+	engine.publishVMMetadata(directory, identity)
+	// The publisher is provably blocked mid-write while publishVMMetadata has
 	// already returned: provisioning never waits for the payload.
 	select {
 	case <-entered:
@@ -190,14 +135,12 @@ func TestEnsureSandboxDoesNotWaitForMetadataPayload(t *testing.T) {
 		t.Fatal("the payload write never started")
 	}
 
-	directory, err := sandboxDir(fixture.stateRoot, fixture.sandboxSpec.Identity.SandboxUID)
-	require.NoError(t, err)
 	payload, err := os.ReadFile(filepath.Join(directory, vmMetadataName))
 	require.NoError(t, err)
 	require.Empty(t, payload, "the record is created before the payload lands")
 
 	close(release)
-	fixture.driver.waitForMetadataPublication()
+	engine.metadataWG.Wait()
 	require.Equal(t, VMMetadata{
 		Version: vmMetadataVersion, UID: "sandbox-1", Namespace: "tenant-a",
 		Name: "sandbox-1", PlacementAttempt: 1,
@@ -205,37 +148,42 @@ func TestEnsureSandboxDoesNotWaitForMetadataPayload(t *testing.T) {
 }
 
 func TestStaleMetadataPublisherCannotWriteReplacementRecord(t *testing.T) {
-	fixture := newDriverFixture(t)
-	fixture.enableJailer()
-	fixture.sandboxSpec.Identity.SandboxUID = longSandboxUID
-	fixture.sandboxSpec.Identity.Namespace = "team-a"
-	fixture.sandboxSpec.Identity.Name = "sbx-7d9f2c"
-	fixture.prepareBareCachedImage(t, fixture.sandboxSpec.Desired.Image)
-	require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
-
+	stateRoot := t.TempDir()
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	fixture.driver.writeVMMetadataPayload = holdMetadataPayload(entered, release)
+	engine := NewVMMEngine(VMMEngineConfig{
+		Config:                 firecrackerConfigForTest(t, stateRoot),
+		WriteVMMetadataPayload: holdMetadataPayload(entered, release),
+	})
 
-	_, err := fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
-	require.NoError(t, err)
+	truncatedID := truncatedSandboxID(longSandboxUID)
+	require.Len(t, truncatedID, 32)
+	jailDir := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), "firecracker", truncatedID)
+	require.NoError(t, os.MkdirAll(jailDir, 0o750))
+
+	first := fastletapi.SandboxIdentity{
+		SandboxUID:        longSandboxUID,
+		Namespace:         "team-a",
+		Name:              "sbx-7d9f2c",
+		AssignmentAttempt: 1,
+	}
+	engine.publishVMMetadata(jailDir, first)
 	<-entered // the first publisher is blocked mid-write
 
 	// The replacement reuses the same truncated jail directory name: the
 	// stale publisher's handle must keep pointing at the removed jail, never
 	// at the recreated one.
-	replacement := fixture.sandboxSpec
-	replacement.Identity.RuntimeInstanceID = "runtime-2"
-	replacement.Identity.AssignmentAttempt = 2
-	_, err = fixture.driver.EnsureSandbox(context.Background(), ensureInput(&replacement))
-	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(jailDir))
+	require.NoError(t, os.MkdirAll(jailDir, 0o750))
+	replacement := first
+	replacement.AssignmentAttempt = 2
+	engine.publishVMMetadata(jailDir, replacement)
 
 	// Only now unblock the stale publisher and let every write settle.
 	close(release)
-	fixture.driver.waitForMetadataPublication()
+	engine.metadataWG.Wait()
 
-	truncatedID := truncatedSandboxID(longSandboxUID)
-	path := filepath.Join(jailerRoot(filepath.Join(fixture.stateRoot, jailerChrootBaseDir), "firecracker", truncatedID), vmMetadataName)
+	path := filepath.Join(jailDir, vmMetadataName)
 	require.Equal(t, VMMetadata{
 		Version: vmMetadataVersion, UID: longSandboxUID, Namespace: "team-a",
 		Name: "sbx-7d9f2c", PlacementAttempt: 2,

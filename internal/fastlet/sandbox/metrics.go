@@ -64,7 +64,7 @@ var (
 	}, []string{metricLabelResult})
 	fastletCreateStageLatency = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "fast_sandbox_fastlet_create_stage_latency_seconds",
-		Help:    "Latency of bounded synchronous Fastlet Create stages: validation, admission, Binding registration, and RuntimeDriver Ensure.",
+		Help:    "Latency of bounded synchronous Fastlet Create stages: validation, admission, Binding registration, and runtime backend EnsureSandbox.",
 		Buckets: prometheus.ExponentialBuckets(.00025, 2, 15),
 	}, []string{metricLabelRuntime, "stage", metricLabelResult})
 	fastletReadyWaitLatency = promauto.NewHistogramVec(prometheus.HistogramOpts{
@@ -120,7 +120,7 @@ func observeRuntimeCreate(runtimeName string, started time.Time, err error) {
 	if runtimeName == "" {
 		runtimeName = metricValueUnknown
 	}
-	// RuntimeDriver does not yet expose a trustworthy per-create cache-hit bit.
+	// SandboxRuntime does not yet expose a trustworthy per-create cache-hit bit.
 	// Keep the bounded label explicit instead of inferring from a stale inventory.
 	runtimeCreateLatency.WithLabelValues(runtimeName, metricValueUnknown, metricResult(err)).Observe(time.Since(started).Seconds())
 }

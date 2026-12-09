@@ -827,3 +827,63 @@ func TestResourceAwareGPURolloutMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestGPUResourcePoolUpgradeDeleteIgnoresUnownedPendingPod(t *testing.T) {
+	ctx := t.Context()
+	r, c, _, pool := newDrainHarness(t, nil)
+	pool.Spec.SandboxResources.GPUs = 1
+	now := time.Now()
+	r.Now = func() time.Time { return now }
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: corev1.NodeStatus{
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")},
+		},
+	}
+	require.NoError(t, c.Create(ctx, node))
+
+	oldPod := getFastletPod(t, c, "fastlet-a")
+	oldPod.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "old"}
+	oldPod.Spec.NodeName = "node-a"
+	oldPod.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
+	require.NoError(t, ctrl.SetControllerReference(pool, oldPod, r.Scheme))
+	require.NoError(t, c.Update(ctx, oldPod))
+
+	// Remove the second fixture Pod and create an unowned Pod carrying the same Pool labels and revision.
+	require.NoError(t, c.Delete(ctx, getFastletPod(t, c, "fastlet-b")))
+	unowned := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "foreign-pending",
+			Namespace:   pool.Namespace,
+			Labels:      poolLabels(pool.Name),
+			Annotations: map[string]string{placement.AnnotationPodTemplateHash: "new"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable, Message: "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.",
+			}},
+		},
+	}
+	require.NoError(t, c.Create(ctx, unowned))
+
+	snap := resourcePoolSnapshot{pool: pool, revision: "new"}
+	allowDelete, shouldCancel, err := r.gpuResourcePoolUpgradeDeleteAllowed(ctx, snap, oldPod)
+	require.NoError(t, err)
+	require.False(t, allowDelete, "unowned Pending Pod must not authorize deleting the old Fastlet")
+	require.True(t, shouldCancel)
+
+	// Once the Pending replacement is controlled by this Pool, deletion is allowed.
+	require.NoError(t, ctrl.SetControllerReference(pool, unowned, r.Scheme))
+	require.NoError(t, c.Update(ctx, unowned))
+	allowDelete, shouldCancel, err = r.gpuResourcePoolUpgradeDeleteAllowed(ctx, snap, oldPod)
+	require.NoError(t, err)
+	require.True(t, allowDelete)
+	require.False(t, shouldCancel)
+}

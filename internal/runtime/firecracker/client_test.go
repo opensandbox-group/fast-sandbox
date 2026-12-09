@@ -15,21 +15,34 @@ import (
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/observability/observabilitytest"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 func TestVerifyRootfsBootMachine(t *testing.T) {
-	state := &SandboxState{BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}
-	require.NoError(t, verifyBootMachine(t.Context(), nil, state), "ordinary create performs no read-back")
-	state.Config.Desired.RootfsBootDigest = "pinned"
+	engine := NewVMMEngine(VMMEngineConfig{})
+	// Full restore skips machine-config read-back.
+	verified, unknown, msg := engine.verifyRunningBoot(t.Context(), nil, directvm.BootParameters{
+		Kind: directvm.BootKindFull, VCPUCount: 1, MemoryMiB: 384,
+	})
+	require.True(t, verified)
+	require.False(t, unknown)
+	require.Empty(t, msg)
+
+	expected := directvm.BootParameters{
+		Kind: directvm.BootKindRootfsOnly, VCPUCount: 1, MemoryMiB: 384,
+	}
 	for _, tc := range []struct {
-		name, body string
-		code       int
-		wantErr    string
+		name, body   string
+		code         int
+		wantVerified bool
+		wantUnknown  bool
+		wantMsg      string
 	}{
-		{"match", `{"vcpu_count":1,"mem_size_mib":384}`, 200, ""},
-		{"wrong_ram", `{"vcpu_count":1,"mem_size_mib":256}`, 200, "expected 1 vCPUs and 384 MiB"},
-		{"wrong_cpu", `{"vcpu_count":2,"mem_size_mib":384}`, 200, "VMM reports 2 vCPUs"},
-		{"unavailable", "", 503, "read back rootfs boot shape"},
+		{"match", `{"vcpu_count":1,"mem_size_mib":384}`, 200, true, false, ""},
+		{"wrong_ram", `{"vcpu_count":1,"mem_size_mib":256}`, 200, false, false, "expected 1 vCPUs and 384 MiB"},
+		{"wrong_cpu", `{"vcpu_count":2,"mem_size_mib":384}`, 200, false, false, "VMM reports 2 vCPUs"},
+		{"unavailable", "", 503, false, true, "describe firecracker machine"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
@@ -40,16 +53,16 @@ func TestVerifyRootfsBootMachine(t *testing.T) {
 			})
 			client := NewClient(socket)
 			defer client.Close()
-			err := verifyBootMachine(t.Context(), client, state)
-			if tc.wantErr == "" {
-				require.NoError(t, err)
+			gotVerified, gotUnknown, gotMsg := engine.verifyRunningBoot(t.Context(), client, expected)
+			require.Equal(t, tc.wantVerified, gotVerified)
+			require.Equal(t, tc.wantUnknown, gotUnknown)
+			if tc.wantMsg == "" {
+				require.Empty(t, gotMsg)
 			} else {
-				require.ErrorContains(t, err, tc.wantErr)
+				require.Contains(t, gotMsg, tc.wantMsg)
 			}
 		})
 	}
-	state.BootMachine = nil
-	require.ErrorIs(t, verifyBootMachine(t.Context(), nil, state), ErrInvalidConfig)
 }
 
 // startFakeFirecracker serves a scripted API on a Unix socket and returns the
@@ -112,10 +125,13 @@ func TestClientRecordsAPISpanPerCall(t *testing.T) {
 }
 
 func TestInterruptedRootfsBootRequiresRunningMatchingMachine(t *testing.T) {
-	d := &Driver{newClient: NewClient}
+	engine := NewVMMEngine(VMMEngineConfig{
+		NewClient:    NewClient,
+		ProbeProcess: func(int) error { return nil },
+	})
 	for _, tc := range []struct{ phase, machine, wantErr string }{
 		{"Not started", "{}", "cannot adopt interrupted rootfs boot"},
-		{"Running", `{"vcpu_count":2,"mem_size_mib":384}`, "VMM reports 2 vCPUs"},
+		{"Running", `{"vcpu_count":2,"mem_size_mib":384}`, "vCPUs"},
 		{"Running", `{"vcpu_count":1,"mem_size_mib":384}`, ""},
 	} {
 		t.Run(tc.phase+"_"+tc.wantErr, func(t *testing.T) {
@@ -129,13 +145,27 @@ func TestInterruptedRootfsBootRequiresRunningMatchingMachine(t *testing.T) {
 					http.NotFound(w, r)
 				}
 			})
-			state := &SandboxState{Phase: PhaseStarting, APIAddress: socket, BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384}}
-			state.Config.Desired.RootfsBootDigest = "pinned"
-			err := d.verifyExistingBoot(t.Context(), state)
+			dir := t.TempDir()
+			id := testIdentity("sb-int-boot")
+			require.NoError(t, saveState(dir, &SandboxState{
+				Config:      fastletapi.RuntimeSandboxConfig{Identity: id, Desired: fastletapi.SandboxDesiredSpec{RootfsBootDigest: "pinned"}},
+				Phase:       PhaseStarting,
+				PID:         4242,
+				APIAddress:  socket,
+				BootMachine: &artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 384},
+			}))
+			obs, err := engine.Inspect(t.Context(), directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: socket}, directvm.BootParameters{
+				Kind:      directvm.BootKindRootfsOnly,
+				VCPUCount: 1,
+				MemoryMiB: 384,
+			})
 			if tc.wantErr == "" {
 				require.NoError(t, err)
-			} else {
+				require.True(t, obs.BootVerified)
+			} else if err != nil {
 				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.False(t, obs.BootVerified)
 			}
 		})
 	}

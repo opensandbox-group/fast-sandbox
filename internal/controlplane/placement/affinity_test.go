@@ -382,3 +382,36 @@ func TestSelectCandidatesRequiredClassifiesAllRejectionReasons(t *testing.T) {
 		})
 	}
 }
+
+func TestRequiredAffinityAllowDrainingPermitsPromisedTrafficWithCapacity(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	target := readyFastlet("target", 1, 5, "alpine:latest")
+	target.Draining = true
+	target.DrainRequested = true
+	seedFastlet(t, registry, target)
+
+	req := candidate("alpine:latest", "k")
+	req.Affinity = FastletAffinity{Mode: AffinityRequired, FastletName: "target", PodUID: "uid-target"}
+
+	// Without AllowDraining, draining Fastlet is rejected.
+	_, err := registry.SelectCandidates(req, 3)
+	var rejErr *AffinityRejectionError
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, AffinityFastletNotReady, rejErr.Reason)
+
+	// With AllowDraining, promised LocalOnly traffic lands while capacity remains.
+	req.AllowDraining = true
+	selected, err := registry.SelectCandidates(req, 3)
+	require.NoError(t, err)
+	require.Len(t, selected, 1)
+	require.Equal(t, "target", selected[0].PodName)
+
+	// Draining still enforces capacity limits (full -> AffinityFastletFull).
+	full := readyFastlet("target", 5, 5, "alpine:latest")
+	full.Draining = true
+	full.DrainRequested = true
+	seedFastlet(t, registry, full)
+	_, err = registry.SelectCandidates(req, 3)
+	require.ErrorAs(t, err, &rejErr)
+	require.Equal(t, AffinityFastletFull, rejErr.Reason)
+}

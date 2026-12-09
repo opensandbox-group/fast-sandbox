@@ -192,6 +192,10 @@ type CandidateRequest struct {
 	// ExcludedFastlets is request-local; selection never reserves capacity.
 	ExcludedFastlets map[FastletID]struct{}
 	Affinity         FastletAffinity
+	// AllowDraining permits AffinityRequired selection on a draining Fastlet
+	// while capacity remains (promised LocalOnly creates/resumes for in-flight
+	// Publishing artifacts). Unpinned and AffinityPreferred traffic never sets this.
+	AllowDraining bool
 }
 
 type LocalFeedback struct {
@@ -600,7 +604,8 @@ func requiredAffinityRejection(info FastletInfo, request CandidateRequest, stale
 	// Check readiness and heartbeat freshness before heartbeat-derived
 	// capabilities so a restarted control plane stays retryable until the first
 	// heartbeat arrives.
-	if info.AwaitingSurgeAdmission || !info.PodReady || !info.RuntimeReady || !info.InfraReady || info.Draining || info.DrainRequested {
+	if info.AwaitingSurgeAdmission || !info.PodReady || !info.RuntimeReady || !info.InfraReady ||
+		(!request.AllowDraining && (info.Draining || info.DrainRequested)) {
 		return AffinityFastletNotReady, fmt.Sprintf("required Fastlet %s is not ready or is draining", info.PodName)
 	}
 	if info.LastHeartbeat.IsZero() || request.Now.Sub(info.LastHeartbeat) > staleAfter {

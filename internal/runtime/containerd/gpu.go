@@ -24,7 +24,7 @@ import (
 
 // ConfigureGPU initializes the device inventory and durable leases for a GPU Fastlet.
 // Call it after Initialize and SetNamespace, before recovering Sandboxes.
-func (r *Driver) ConfigureGPU(ctx context.Context, profile apiv1alpha2.SandboxResourceProfile, containerName string, expectedDevices int) error {
+func (r *BackendRuntime) ConfigureGPU(ctx context.Context, profile apiv1alpha2.SandboxResourceProfile, containerName string, expectedDevices int) error {
 	if r.runtimeName != apiv1alpha2.RuntimeContainer {
 		return fmt.Errorf("%w: GPU allocation requires the container runtime", runtimecontract.ErrUnsupportedRuntime)
 	}
@@ -52,7 +52,7 @@ func (r *Driver) ConfigureGPU(ctx context.Context, profile apiv1alpha2.SandboxRe
 	return nil
 }
 
-func (r *Driver) setGPUManager(manager *gpu.Manager) error {
+func (r *BackendRuntime) setGPUManager(manager *gpu.Manager) error {
 	if manager == nil || r.gpuManager != nil {
 		return errors.New("GPU manager must be set exactly once")
 	}
@@ -70,7 +70,7 @@ func (r *Driver) setGPUManager(manager *gpu.Manager) error {
 }
 
 // validateGPUAllocation ensures the sandbox's GPU allocation matches its durable device lease and ownership.
-func (r *Driver) validateGPUAllocation(input *fastletapi.EnsureSandboxInput, allocation fastletapi.RuntimeAllocation) error {
+func (r *BackendRuntime) validateGPUAllocation(input *fastletapi.EnsureSandboxInput, allocation fastletapi.RuntimeAllocation) error {
 	if r.gpuManager == nil {
 		if allocation.GPU != nil {
 			return errors.New("GPU allocation requires a configured GPU manager")
@@ -94,7 +94,14 @@ func (r *Driver) validateGPUAllocation(input *fastletapi.EnsureSandboxInput, all
 	return nil
 }
 
-func (r *Driver) recoverGPUs(ctx context.Context, managed []*SandboxMetadata) error {
+func (r *BackendRuntime) recoverGPUResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.RetireOwner) error {
+	if err := r.recoverGPUTerminalFailures(ctx, managed, retireOwner); err != nil {
+		return err
+	}
+	return r.recoverGPUs(ctx, managed)
+}
+
+func (r *BackendRuntime) recoverGPUs(ctx context.Context, managed []*SandboxMetadata) error {
 	if r.gpuManager == nil {
 		for _, metadata := range managed {
 			if metadata != nil && metadata.Allocation.GPU != nil {
@@ -124,12 +131,12 @@ func (r *Driver) recoverGPUs(ctx context.Context, managed []*SandboxMetadata) er
 		if present[sandboxID] {
 			continue
 		}
-		if _, err := r.InspectSandbox(ctx, sandboxID); err == nil {
+		if _, _, err := r.inspectSandboxByID(ctx, sandboxID); err == nil {
 			return fmt.Errorf("container %q is missing from the GPU runtime inventory", sandboxID)
 		} else if !errors.Is(err, ErrSandboxNotFound) {
 			return fmt.Errorf("check GPU runtime %q before recovery cleanup: %w", sandboxID, err)
 		}
-		if err := r.DeleteSandbox(ctx, sandboxID); err != nil {
+		if err := r.DeleteSandbox(ctx, lease.Owner); err != nil {
 			return err
 		}
 	}
@@ -140,14 +147,14 @@ func gpuSpecOpt(allocation *fastletapi.GPUAllocation) oci.SpecOpts {
 	return containerdcdi.WithCDIDevices(allocation.Devices...)
 }
 
-func (r *Driver) lookupGPULease(sandboxID string) (gpu.Lease, bool, error) {
+func (r *BackendRuntime) lookupGPULease(sandboxID string) (gpu.Lease, bool, error) {
 	if r.gpuManager == nil {
 		return gpu.Lease{}, false, nil
 	}
 	return r.gpuManager.Lookup(sandboxID)
 }
 
-func (r *Driver) reclaimStaleGPULease(ctx context.Context, owner fastletapi.SandboxIdentity) error {
+func (r *BackendRuntime) reclaimStaleGPULease(ctx context.Context, owner fastletapi.SandboxIdentity) error {
 	lease, found, err := r.lookupGPULease(owner.SandboxUID)
 	if err != nil || !found || lease.MatchesOwner(owner) {
 		return err
@@ -159,7 +166,7 @@ func (r *Driver) reclaimStaleGPULease(ctx context.Context, owner fastletapi.Sand
 }
 
 // Only fence-reclaim strictly earlier generations or attempts for the same Sandbox.
-func (r *Driver) reclaimEarlierLocalGPULease(ctx context.Context, lease gpu.Lease, owner fastletapi.SandboxIdentity) error {
+func (r *BackendRuntime) reclaimEarlierLocalGPULease(ctx context.Context, lease gpu.Lease, owner fastletapi.SandboxIdentity) error {
 	previous := lease.Owner
 	if !earlierRuntimeAttempt(previous, owner) || previous.FastletPodUID != owner.FastletPodUID || previous.Namespace != owner.Namespace || previous.Name != owner.Name {
 		return errors.New("GPU lease belongs to a different runtime instance")
@@ -168,7 +175,7 @@ func (r *Driver) reclaimEarlierLocalGPULease(ctx context.Context, lease gpu.Leas
 	return r.releaseGPULease(ctx, lease)
 }
 
-func (r *Driver) releaseFailedCreateGPU(ctx context.Context, owner fastletapi.SandboxIdentity, allocation *fastletapi.GPUAllocation) error {
+func (r *BackendRuntime) releaseFailedCreateGPU(ctx context.Context, owner fastletapi.SandboxIdentity, allocation *fastletapi.GPUAllocation) error {
 	// A failed or canceled Create can still leave a container or task behind.
 	// Leave that lease for the normal runtime deletion path if absence is uncertain.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
@@ -179,7 +186,7 @@ func (r *Driver) releaseFailedCreateGPU(ctx context.Context, owner fastletapi.Sa
 	})
 }
 
-func (r *Driver) releaseGPULease(ctx context.Context, lease gpu.Lease) error {
+func (r *BackendRuntime) releaseGPULease(ctx context.Context, lease gpu.Lease) error {
 	if lease.Owner.FastletPodUID != r.fastletPodUID {
 		unlock, err := r.gpuManager.FenceForeignOwner(lease)
 		if err != nil {
@@ -195,7 +202,7 @@ func (r *Driver) releaseGPULease(ctx context.Context, lease gpu.Lease) error {
 
 // An orphan task can outlive its container metadata. This check also applies
 // to foreign leases, where Fastlet must leave runtime cleanup to NodeJanitor.
-func (r *Driver) verifyGPUOwnerAbsent(ctx context.Context, lease gpu.Lease) error {
+func (r *BackendRuntime) verifyGPUOwnerAbsent(ctx context.Context, lease gpu.Lease) error {
 	if lease.Endpoint != r.gpuRuntimeEndpoint() {
 		return errors.New("cannot verify prior GPU owner from a different containerd endpoint; operator reconciliation is required")
 	}
@@ -210,7 +217,7 @@ func (r *Driver) verifyGPUOwnerAbsent(ctx context.Context, lease gpu.Lease) erro
 	return r.verifyGPUTaskAndProcessesAbsent(ctx, lease.Owner, lease.Namespace)
 }
 
-func (r *Driver) verifyGPUTaskAndProcessesAbsent(ctx context.Context, owner fastletapi.SandboxIdentity, namespace string) error {
+func (r *BackendRuntime) verifyGPUTaskAndProcessesAbsent(ctx context.Context, owner fastletapi.SandboxIdentity, namespace string) error {
 	sandboxID := owner.SandboxUID
 	// TaskService.Get also loads container metadata before looking up the task.
 	// List walks the runtime's task inventory independently of that metadata.
@@ -243,7 +250,7 @@ func (r *Driver) verifyGPUTaskAndProcessesAbsent(ctx context.Context, owner fast
 	return nil
 }
 
-func (r *Driver) recoverGPUInventory(managed []*SandboxMetadata) (map[string]bool, error) {
+func (r *BackendRuntime) recoverGPUInventory(managed []*SandboxMetadata) (map[string]bool, error) {
 	present := map[string]bool{}
 	for _, metadata := range managed {
 		if metadata == nil || metadata.Phase == gpuFailedPhase {
@@ -269,7 +276,7 @@ func (r *Driver) recoverGPUInventory(managed []*SandboxMetadata) (map[string]boo
 	return present, nil
 }
 
-func (r *Driver) gpuRuntimeEndpoint() string {
+func (r *BackendRuntime) gpuRuntimeEndpoint() string {
 	if r.socketPath != "" {
 		return r.socketPath
 	}

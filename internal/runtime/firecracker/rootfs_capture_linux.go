@@ -49,15 +49,6 @@ func resolveOCIUpperPaths(ociRoot, sandboxID string) (ociUpperPaths, error) {
 	return ociUpperPaths{data: config.Upper.Data, index: config.Upper.Index}, nil
 }
 
-// captureRootfsUpper connects the transaction to the actual block-device flush and existing upper capture function.
-// The lease must resolve and verify the device and path, rather than accepting them directly from requests, and remain valid until return.
-// Staging must be private to this operation. Only a nil return permits subsequent packing and publication.
-func captureRootfsUpper(ctx context.Context, tx rootfsCapture, device *os.File, ociRoot, sandboxID, staging string, policy upperCopyPolicy) error {
-	tx.Flush = func() error { return flushCapturedBlock(device) }
-	tx.Cut = func(ctx context.Context) error { return captureOCIUpper(ctx, ociRoot, sandboxID, staging, policy) }
-	return tx.run(ctx)
-}
-
 func preFlushRootfsSource(ctx context.Context, device *os.File, native bool, ociRoot, sandboxID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -263,36 +254,4 @@ func captureNativeIdentity(file *os.File) (uint64, uint64, error) {
 		return 0, 0, fmt.Errorf("native capture currently requires qualified XFS reflink storage")
 	}
 	return uint64(stat.Dev), stat.Ino, nil
-}
-
-// Clone the held inode, never a reopened pathname. There is no full-copy fallback
-// inside the protected window; the source lease remains held until ioctl returns.
-func cutNativeRootfs(source *os.File, staging string) (resultErr error) {
-	if _, _, err := captureNativeIdentity(source); err != nil {
-		return err
-	}
-	target := filepath.Join(staging, publishedRootfsName)
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, out.Close()) }()
-	if err := unix.IoctlFileClone(int(out.Fd()), int(source.Fd())); err != nil {
-		return fmt.Errorf("native reflink cut: %w", err)
-	}
-	if err := out.Sync(); err != nil {
-		return err
-	}
-	return syncCaptureDirectory(staging)
-}
-
-func captureNativeRootfs(ctx context.Context, tx rootfsCapture, source *os.File, staging string) error {
-	tx.Flush = func() error {
-		if _, _, err := captureNativeIdentity(source); err != nil {
-			return err
-		}
-		return source.Sync()
-	}
-	tx.Cut = func(context.Context) error { return cutNativeRootfs(source, staging) }
-	return tx.run(ctx)
 }

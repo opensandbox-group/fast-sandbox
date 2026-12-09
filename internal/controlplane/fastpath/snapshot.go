@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -26,6 +28,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -275,29 +278,37 @@ func (s *Server) acceptSnapshotIntent(ctx context.Context, snapshot *apiv1alpha2
 	return existing.DeepCopy(), nil
 }
 
+// defaultSnapshotPollBackoff paces ObserveSnapshot retries when an older
+// Fastlet or a non-local-consumable task returns before reaching the
+// consumable point.
+var defaultSnapshotPollBackoff = []time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	time.Second,
+}
+
 // triggerSnapshot performs the direct Fastlet call after the intent is
-// persisted. Deterministic rejections mark the object Failed; unknown or
-// unavailable outcomes keep the intent Pending for the Controller.
+// persisted and blocks until the snapshot reaches a consumable point
+// (Publishing with LocalConsumable=true, or Succeeded) or fails. Deterministic
+// rejections mark the object Failed; ambient unavailability on initial trigger
+// keeps the intent Pending for the Controller.
 func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) (*fastpathv2.CreateSandboxSnapshotResponse, error) {
 	orchestrator, err := s.orchestrator()
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	response := &fastpathv2.CreateSandboxSnapshotResponse{Snapshot: snapshotInfo(snapshot)}
 	if snapshot.DeletionTimestamp != nil {
 		return nil, status.Error(codes.FailedPrecondition, "SandboxSnapshot is being deleted")
 	}
-	if snapshot.Status.Phase.Terminal() {
-		// One-shot semantics: a replayed request never re-triggers a
-		// terminated snapshot.
-		return response, nil
+	if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(snapshot, nil); done {
+		return resp, doneErr
 	}
 	oteltrace.SpanFromContext(ctx).SetAttributes(
 		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
 		attribute.String("fast_sandbox.snapshot_uid", string(snapshot.UID)),
 		attribute.String("fast_sandbox.snapshot_mode", string(apiv1alpha2.NormalizeSandboxSnapshotMode(snapshot.Spec.Mode))),
 	)
-	observed, callErr := orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
 	// A missing envelope only means the Sandbox has no durable placement
 	// right now: the trigger failed transitively, and the response still
 	// reports a meaningful Pending instead of an unspecified phase.
@@ -305,6 +316,243 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 	if envelopeErr != nil {
 		klog.FromContext(ctx).Error(envelopeErr, "Failed to read effective assignment while projecting snapshot trigger status", "sandbox", sandbox.Name)
 	}
+	immediateObserve := snapshot.Status.SnapshotID != ""
+	if !immediateObserve {
+		observed, callErr := orchestrator.CreateSnapshot(ctx, snapshot, sandbox)
+		patchCtx := ctx
+		var cancelPatch context.CancelFunc
+		if ctx.Err() != nil {
+			patchCtx, cancelPatch = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		}
+		updated, patchErr := s.patchSnapshotObservation(patchCtx, snapshot, envelope, observed)
+		if cancelPatch != nil {
+			cancelPatch()
+		}
+		if patchErr != nil {
+			klog.FromContext(ctx).Error(patchErr, "Patch initial SandboxSnapshot status", "snapshot", snapshot.Name)
+		} else {
+			snapshot = updated
+		}
+		if callErr != nil {
+			if code, reason, message, deterministic := snapshotRejection(callErr); deterministic {
+				if _, markErr := s.markSnapshotFailed(ctx, client.ObjectKeyFromObject(snapshot), reason, message); markErr != nil {
+					klog.FromContext(ctx).Error(markErr, "Mark SandboxSnapshot Failed", "snapshot", snapshot.Name)
+				}
+				return nil, status.Error(code, message)
+			}
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			klog.FromContext(ctx).Error(callErr, "SandboxSnapshot intent persisted; Controller will trigger", "snapshot", snapshot.Name)
+			return &fastpathv2.CreateSandboxSnapshotResponse{Snapshot: snapshotInfo(snapshot)}, nil
+		}
+		if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(snapshot, observed); done {
+			if snapshot.Status.Phase.Terminal() {
+				ackTerminalSnapshotBestEffort(ctx, orchestrator, snapshot, sandbox)
+			}
+			return resp, doneErr
+		}
+	}
+	return s.waitSnapshotConsumable(ctx, orchestrator, snapshot, sandbox, envelope, immediateObserve)
+}
+
+func ackTerminalSnapshotBestEffort(ctx context.Context, orchestrator *orchestration.Orchestrator, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) {
+	if orchestrator == nil || snapshot == nil || sandbox == nil || snapshot.Status.SnapshotID == "" {
+		return
+	}
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if delErr := orchestrator.DeleteSnapshot(ackCtx, snapshot, sandbox); delErr != nil {
+		var failure *fastletapi.FastletError
+		if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+			klog.FromContext(ctx).Error(delErr, "Terminal snapshot task cleanup deferred", "snapshot", snapshot.Name)
+		}
+	}
+}
+
+func (s *Server) consumableOrFailedSnapshotResponse(snapshot *apiv1alpha2.SandboxSnapshot, observed *fastletapi.SnapshotStatus) (*fastpathv2.CreateSandboxSnapshotResponse, bool, error) {
+	if snapshot.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseFailed || (observed != nil && observed.Phase == fastletapi.SnapshotPhaseFailed) {
+		return nil, true, failedSnapshotError(snapshot, observed)
+	}
+	if snapshot.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseSucceeded {
+		return &fastpathv2.CreateSandboxSnapshotResponse{Snapshot: snapshotInfo(snapshot)}, true, nil
+	}
+	if snapshot.Status.Phase == apiv1alpha2.SandboxSnapshotPhasePublishing && snapshot.Status.LocalConsumable {
+		s.recordPublishingSnapshot(snapshot)
+		return &fastpathv2.CreateSandboxSnapshotResponse{Snapshot: snapshotInfo(snapshot)}, true, nil
+	}
+	return nil, false, nil
+}
+
+func (s *Server) waitSnapshotConsumable(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	snapshot *apiv1alpha2.SandboxSnapshot,
+	sandbox *apiv1alpha2.Sandbox,
+	envelope *assignment.AssignmentEnvelope,
+	immediate bool,
+) (*fastpathv2.CreateSandboxSnapshotResponse, error) {
+	for attempt := 0; ; attempt++ {
+		if err := s.waitSnapshotPollTick(ctx, attempt, immediate); err != nil {
+			return nil, err
+		}
+		observed, obsErr := orchestrator.ObserveSnapshot(ctx, snapshot, sandbox)
+		if obsErr != nil {
+			if resp, updated, terminalErr, stop := s.handleObserveSnapshotError(ctx, snapshot, obsErr); stop {
+				return resp, terminalErr
+			} else if updated != nil {
+				snapshot = updated
+			}
+			continue
+		}
+		if observed != nil && snapshotObservationChanged(snapshot, observed) {
+			if updated, patchErr := s.patchSnapshotObservation(ctx, snapshot, envelope, observed); patchErr != nil {
+				klog.FromContext(ctx).Error(patchErr, "Patch observed SandboxSnapshot status", "snapshot", snapshot.Name)
+			} else {
+				snapshot = updated
+			}
+		}
+		if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(snapshot, observed); done {
+			if snapshot.Status.Phase.Terminal() {
+				ackTerminalSnapshotBestEffort(ctx, orchestrator, snapshot, sandbox)
+			}
+			return resp, doneErr
+		}
+		// Even when InspectSnapshot keeps returning the same non-terminal phase
+		// (e.g. a wedged Creating task), re-read durable status and enforce the
+		// active deadline so a deadline-less caller cannot poll forever.
+		if resp, updated, terminalErr, stop := s.recheckDurableSnapshotAndDeadline(ctx, snapshot); stop {
+			return resp, terminalErr
+		} else if updated != nil {
+			snapshot = updated
+		}
+	}
+}
+
+func (s *Server) waitSnapshotPollTick(ctx context.Context, attempt int, immediate bool) error {
+	if immediate && attempt == 0 {
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		return nil
+	}
+	backoffAttempt := attempt
+	if immediate {
+		backoffAttempt = attempt - 1
+	}
+	timer := time.NewTimer(s.pollBackoffForAttempt(backoffAttempt))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Server) handleObserveSnapshotError(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, obsErr error) (*fastpathv2.CreateSandboxSnapshotResponse, *apiv1alpha2.SandboxSnapshot, error, bool) {
+	if ctx.Err() != nil {
+		return nil, nil, status.FromContextError(ctx.Err()).Err(), true
+	}
+	if code, reason, message, deterministic := snapshotRejection(obsErr); deterministic {
+		if _, markErr := s.markSnapshotFailed(ctx, client.ObjectKeyFromObject(snapshot), reason, message); markErr != nil {
+			klog.FromContext(ctx).Error(markErr, "Mark SandboxSnapshot Failed", "snapshot", snapshot.Name)
+		}
+		return nil, nil, status.Error(code, message), true
+	}
+	resp, refreshed, err, stop := s.recheckDurableSnapshotAndDeadline(ctx, snapshot)
+	if stop {
+		return resp, refreshed, err, true
+	}
+	if refreshed != nil {
+		snapshot = refreshed
+	}
+	klog.FromContext(ctx).V(2).Info("transient ObserveSnapshot failure while waiting for consumable point; retrying",
+		"snapshot", snapshot.Name, "err", obsErr)
+	return nil, snapshot, nil, false
+}
+
+func (s *Server) recheckDurableSnapshotAndDeadline(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (*fastpathv2.CreateSandboxSnapshotResponse, *apiv1alpha2.SandboxSnapshot, error, bool) {
+	resp, refreshed, err, stop := s.checkDurableSnapshotStatus(ctx, snapshot)
+	if stop {
+		return resp, refreshed, err, true
+	}
+	if refreshed != nil {
+		snapshot = refreshed
+	}
+	if deadlineErr, exceeded := s.checkSnapshotActiveDeadline(ctx, snapshot); exceeded {
+		return nil, snapshot, deadlineErr, true
+	}
+	return nil, snapshot, nil, false
+}
+
+func (s *Server) checkDurableSnapshotStatus(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (*fastpathv2.CreateSandboxSnapshotResponse, *apiv1alpha2.SandboxSnapshot, error, bool) {
+	if s.K8sClient == nil {
+		return nil, nil, nil, false
+	}
+	var current apiv1alpha2.SandboxSnapshot
+	if err := s.K8sClient.Get(ctx, client.ObjectKeyFromObject(snapshot), &current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, status.Error(codes.NotFound, "SandboxSnapshot was deleted while waiting for completion"), true
+		}
+		return nil, nil, nil, false
+	}
+	if current.DeletionTimestamp != nil {
+		return nil, &current, status.Error(codes.FailedPrecondition, "SandboxSnapshot is being deleted"), true
+	}
+	if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(&current, nil); done {
+		return resp, &current, doneErr, true
+	}
+	return nil, &current, nil, false
+}
+
+func (s *Server) checkSnapshotActiveDeadline(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (error, bool) {
+	if snapshot == nil || snapshot.CreationTimestamp.IsZero() || snapshot.Status.Phase.Terminal() {
+		return nil, false
+	}
+	deadline := reconciler.SnapshotActiveDeadline
+	if snapshot.Status.SnapshotID == "" {
+		deadline = reconciler.SnapshotPendingDeadline
+	}
+	elapsed := s.clockNow().Sub(snapshot.CreationTimestamp.Time)
+	if elapsed <= deadline {
+		return nil, false
+	}
+	message := fmt.Sprintf("snapshot did not reach a terminal phase within %s; reentrancy fence released, retry with a new request", elapsed.Round(time.Second))
+	if _, markErr := s.markSnapshotFailed(ctx, client.ObjectKeyFromObject(snapshot), "SnapshotDeadlineExceeded", message); markErr != nil {
+		klog.FromContext(ctx).Error(markErr, "Mark SandboxSnapshot Failed after active deadline", "snapshot", snapshot.Name)
+	}
+	return status.Error(codes.DeadlineExceeded, message), true
+}
+
+func snapshotObservationChanged(snapshot *apiv1alpha2.SandboxSnapshot, observed *fastletapi.SnapshotStatus) bool {
+	return observed.Phase == fastletapi.SnapshotPhaseSucceeded ||
+		observed.Phase == fastletapi.SnapshotPhaseFailed ||
+		(observed.Phase == fastletapi.SnapshotPhasePublishing && observed.LocalConsumable) ||
+		apiv1alpha2.SandboxSnapshotPhase(observed.Phase) != snapshot.Status.Phase ||
+		observed.LocalConsumable != snapshot.Status.LocalConsumable
+}
+
+func (s *Server) pollBackoffForAttempt(attempt int) time.Duration {
+	schedule := s.snapshotPollBackoff
+	if len(schedule) == 0 {
+		schedule = defaultSnapshotPollBackoff
+	}
+	if attempt < 0 {
+		return schedule[0]
+	}
+	if attempt >= len(schedule) {
+		return schedule[len(schedule)-1]
+	}
+	return schedule[attempt]
+}
+
+func (s *Server) patchSnapshotObservation(
+	ctx context.Context,
+	snapshot *apiv1alpha2.SandboxSnapshot,
+	envelope *assignment.AssignmentEnvelope,
+	observed *fastletapi.SnapshotStatus,
+) (*apiv1alpha2.SandboxSnapshot, error) {
 	patchCtx, patchSpan := observability.Start(ctx, "fastpath.snapshot.status_patch")
 	updated, patchErr := s.patchSnapshotStatus(patchCtx, client.ObjectKeyFromObject(snapshot), func(status *apiv1alpha2.SandboxSnapshotStatus) {
 		if envelope != nil {
@@ -328,54 +576,91 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 		}
 	})
 	observability.End(patchSpan, patchErr)
-	if patchErr != nil {
-		klog.FromContext(ctx).Error(patchErr, "Patch initial SandboxSnapshot status", "snapshot", snapshot.Name)
-	} else {
-		snapshot = updated
-		response.Snapshot = snapshotInfo(snapshot)
-	}
-	if callErr != nil {
-		if code, message, deterministic := snapshotRejection(callErr); deterministic {
-			if _, patchErr := s.patchSnapshotStatus(ctx, client.ObjectKeyFromObject(snapshot), func(status *apiv1alpha2.SandboxSnapshotStatus) {
-				now := metav1.Now()
-				status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
-				status.Message = message
-				if status.CompletedAt == nil {
-					status.CompletedAt = &now
-				}
-			}); patchErr != nil {
-				klog.FromContext(ctx).Error(patchErr, "Mark SandboxSnapshot Failed", "snapshot", snapshot.Name)
-			}
-			return nil, status.Error(code, message)
-		}
-		klog.FromContext(ctx).Error(callErr, "SandboxSnapshot intent persisted; Controller will trigger", "snapshot", snapshot.Name)
-	}
-	return response, nil
+	return updated, patchErr
 }
 
-// snapshotRejection classifies a Fastlet snapshot trigger failure. A
+func (s *Server) markSnapshotFailed(ctx context.Context, key client.ObjectKey, reason, message string) (*apiv1alpha2.SandboxSnapshot, error) {
+	if reason == "" {
+		reason = "SnapshotFailed"
+	}
+	return s.patchSnapshotStatus(ctx, key, func(status *apiv1alpha2.SandboxSnapshotStatus) {
+		now := metav1.Now()
+		status.LocalConsumable = false
+		status.Phase = apiv1alpha2.SandboxSnapshotPhaseFailed
+		status.Message = message
+		if status.CompletedAt == nil {
+			status.CompletedAt = &now
+		}
+		apiMeta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type: apiv1alpha2.SandboxSnapshotConditionCompleted, Status: metav1.ConditionFalse,
+			Reason: reason, Message: message, LastTransitionTime: now,
+		})
+	})
+}
+
+func failedSnapshotError(snapshot *apiv1alpha2.SandboxSnapshot, observed *fastletapi.SnapshotStatus) error {
+	reason := ""
+	if observed != nil && observed.Reason != "" {
+		reason = observed.Reason
+	} else if snapshot != nil {
+		if cond := apiMeta.FindStatusCondition(snapshot.Status.Conditions, apiv1alpha2.SandboxSnapshotConditionCompleted); cond != nil && cond.Status == metav1.ConditionFalse {
+			reason = cond.Reason
+		}
+	}
+	message := ""
+	if snapshot != nil && snapshot.Status.Message != "" {
+		message = snapshot.Status.Message
+	} else if observed != nil && observed.Message != "" {
+		message = observed.Message
+	}
+	if message == "" {
+		message = "snapshot failed"
+	}
+	return status.Error(snapshotFailureCode(reason), message)
+}
+
+func snapshotFailureCode(reason string) codes.Code {
+	switch reason {
+	case "InsufficientStorage":
+		return codes.ResourceExhausted
+	case string(fastletapi.ErrorSnapshotUnsupported):
+		return codes.Unimplemented
+	case string(fastletapi.ErrorSnapshotInProgress), "SnapshotModeDrift", "SandboxDeleting", "SandboxUIDMismatch":
+		return codes.FailedPrecondition
+	case string(fastletapi.ErrorNotFound), "SandboxNotFound", "SnapshotLost":
+		return codes.NotFound
+	case string(fastletapi.ErrorConflict), string(fastletapi.ErrorStaleAssignment), string(fastletapi.ErrorStaleGeneration), string(fastletapi.ErrorGenerationFenced):
+		return codes.Aborted
+	case "SnapshotDeadlineExceeded":
+		return codes.DeadlineExceeded
+	default:
+		return codes.Internal
+	}
+}
+
+// snapshotRejection classifies a Fastlet snapshot trigger/observe failure. A
 // deterministic rejection terminates the snapshot (Failed) — including
 // ErrorSnapshotInProgress, the Fastlet's non-reentrancy guard, which the
 // client is expected to surface rather than re-trigger blindly. Everything
 // else — the transient ErrorDraining state a rolling or restarting Fastlet
 // reports, transport failures, and unclassified errors — is retried by the
 // Controller.
-func snapshotRejection(err error) (codes.Code, string, bool) {
+func snapshotRejection(err error) (codes.Code, string, string, bool) {
 	var failure *fastletapi.FastletError
 	if !errors.As(err, &failure) {
-		return codes.Unavailable, err.Error(), false
+		return codes.Unavailable, "", err.Error(), false
 	}
 	switch failure.Code {
 	case fastletapi.ErrorSnapshotInProgress:
-		return codes.FailedPrecondition, failure.Error(), true
+		return codes.FailedPrecondition, string(failure.Code), failure.Error(), true
 	case fastletapi.ErrorSnapshotUnsupported:
-		return codes.Unimplemented, failure.Error(), true
+		return codes.Unimplemented, string(failure.Code), failure.Error(), true
 	case fastletapi.ErrorNotFound:
-		return codes.NotFound, failure.Error(), true
+		return codes.NotFound, string(failure.Code), failure.Error(), true
 	case fastletapi.ErrorConflict, fastletapi.ErrorStaleAssignment, fastletapi.ErrorStaleGeneration, fastletapi.ErrorGenerationFenced:
-		return codes.Aborted, failure.Error(), true
+		return codes.Aborted, string(failure.Code), failure.Error(), true
 	default:
-		return codes.Unavailable, failure.Error(), false
+		return codes.Unavailable, string(failure.Code), failure.Error(), false
 	}
 }
 
@@ -478,17 +763,18 @@ func snapshotInfo(snapshot *apiv1alpha2.SandboxSnapshot) *fastpathv2.SandboxSnap
 		Identity: &fastpathv2.SandboxIdentity{
 			Uid: string(snapshot.UID), Name: snapshot.Name, Namespace: snapshot.Namespace,
 		},
-		SandboxName:    snapshot.Spec.SandboxRef.Name,
-		SandboxUid:     string(snapshot.Spec.SandboxRef.UID),
-		TemplateName:   snapshot.Spec.TemplateName,
-		Mode:           protoSnapshotMode(snapshot.Status.Mode),
-		Phase:          protoSnapshotPhase(snapshot.Status.Phase),
-		Message:        snapshot.Status.Message,
-		FastletName:    snapshot.Status.FastletName,
-		ManifestRef:    snapshot.Status.ManifestRef,
-		ArtifactDigest: snapshot.Status.ArtifactDigest,
-		SizeBytes:      snapshot.Status.SizeBytes,
-		SnapshotId:     snapshot.Status.SnapshotID,
+		SandboxName:     snapshot.Spec.SandboxRef.Name,
+		SandboxUid:      string(snapshot.Spec.SandboxRef.UID),
+		TemplateName:    snapshot.Spec.TemplateName,
+		Mode:            protoSnapshotMode(snapshot.Status.Mode),
+		Phase:           protoSnapshotPhase(snapshot.Status.Phase),
+		Message:         snapshot.Status.Message,
+		FastletName:     snapshot.Status.FastletName,
+		ManifestRef:     snapshot.Status.ManifestRef,
+		ArtifactDigest:  snapshot.Status.ArtifactDigest,
+		SizeBytes:       snapshot.Status.SizeBytes,
+		SnapshotId:      snapshot.Status.SnapshotID,
+		LocalConsumable: snapshot.Status.LocalConsumable,
 	}
 	if !snapshot.CreationTimestamp.IsZero() {
 		info.CreatedUnixSeconds = snapshot.CreationTimestamp.Unix()

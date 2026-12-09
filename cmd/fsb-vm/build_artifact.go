@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"syscall"
 
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go"
@@ -169,18 +170,96 @@ func (l artifactLayout) installBytes(payload []byte, mediaType string) (ocispec.
 	return desc, nil
 }
 
-// installFile moves a produced file (an overlaybd-commit output) into the
-// blob store addressed by its content digest. Annotations are attached to
-// the returned descriptor.
-func (l artifactLayout) installFile(srcPath, mediaType string, annotations map[string]string) (ocispec.Descriptor, error) {
+// installFile moves srcPath into the blob store under its sha256 digest,
+// skipping the local SHA-256 read pass on the same filesystem when knownDigest
+// was streamed during production.
+func (l artifactLayout) installFile(srcPath, mediaType string, annotations map[string]string, knownDigest digest.Digest) (ocispec.Descriptor, error) {
+	if err := l.ensure(); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	if knownDigest != "" && (knownDigest.Validate() != nil || knownDigest.Algorithm() != digest.SHA256) {
+		return ocispec.Descriptor{}, fmt.Errorf("invalid precomputed digest %q", knownDigest)
+	}
+	var buf []byte
+	if sameFilesystem(srcPath, l.blobDir()) {
+		d, size, err := resolveBlobDigestAndSize(srcPath, knownDigest, &buf)
+		if err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		_ = os.Chmod(srcPath, 0o600)
+		final := l.blobPath(d)
+		err = os.Rename(srcPath, final)
+		if err == nil {
+			return ocispec.Descriptor{
+				MediaType:   mediaType,
+				Digest:      d,
+				Size:        size,
+				Annotations: annotations,
+			}, nil
+		}
+		if !errors.Is(err, syscall.EXDEV) {
+			return ocispec.Descriptor{}, fmt.Errorf("commit blob %s: %w", final, err)
+		}
+	}
+	if buf == nil {
+		buf = make([]byte, 1<<20)
+	}
+	desc, err := l.copyInstallFile(srcPath, mediaType, annotations, buf)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	if knownDigest != "" && desc.Digest != knownDigest {
+		return ocispec.Descriptor{}, fmt.Errorf("copied blob digest %s does not match precomputed %s", desc.Digest, knownDigest)
+	}
+	return desc, nil
+}
+
+func resolveBlobDigestAndSize(srcPath string, knownDigest digest.Digest, buf *[]byte) (digest.Digest, int64, error) {
+	if knownDigest != "" {
+		info, err := os.Lstat(srcPath)
+		if err != nil {
+			return "", 0, fmt.Errorf("stat %s: %w", srcPath, err)
+		}
+		return knownDigest, info.Size(), nil
+	}
+	*buf = make([]byte, 1<<20)
+	return hashFileWithBuffer(srcPath, *buf)
+}
+
+func sameFilesystem(srcPath, dstDir string) bool {
+	srcInfo, err := os.Lstat(srcPath)
+	if err != nil || !srcInfo.Mode().IsRegular() {
+		return false
+	}
+	dstInfo, err := os.Stat(dstDir)
+	if err != nil {
+		return false
+	}
+	srcStat, ok1 := srcInfo.Sys().(*syscall.Stat_t)
+	dstStat, ok2 := dstInfo.Sys().(*syscall.Stat_t)
+	return ok1 && ok2 && srcStat.Dev == dstStat.Dev
+}
+
+func hashFileWithBuffer(path string, buf []byte) (digest.Digest, int64, error) {
+	source, err := os.Open(path)
+	if err != nil {
+		return "", 0, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer source.Close()
+	hasher := sha256.New()
+	size, err := io.CopyBuffer(hasher, source, buf)
+	if err != nil {
+		return "", 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	return digest.NewDigestFromEncoded(digest.SHA256, hex.EncodeToString(hasher.Sum(nil))), size, nil
+}
+
+func (l artifactLayout) copyInstallFile(srcPath, mediaType string, annotations map[string]string, buf []byte) (ocispec.Descriptor, error) {
 	source, err := os.Open(srcPath)
 	if err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("open %s: %w", srcPath, err)
 	}
 	defer source.Close()
-	if err := l.ensure(); err != nil {
-		return ocispec.Descriptor{}, err
-	}
 	temp, err := os.CreateTemp(l.blobDir(), ".blob-*.tmp")
 	if err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("create temp blob: %w", err)
@@ -188,7 +267,7 @@ func (l artifactLayout) installFile(srcPath, mediaType string, annotations map[s
 	tempName := temp.Name()
 	defer os.Remove(tempName)
 	hasher := sha256.New()
-	size, err := io.Copy(temp, io.TeeReader(source, hasher))
+	size, err := io.CopyBuffer(temp, io.TeeReader(source, hasher), buf)
 	if err != nil {
 		_ = temp.Close()
 		return ocispec.Descriptor{}, fmt.Errorf("read %s: %w", srcPath, err)

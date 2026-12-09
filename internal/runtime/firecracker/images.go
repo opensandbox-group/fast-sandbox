@@ -6,13 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
@@ -166,50 +163,8 @@ func listCachedImages(stateRoot string) ([]string, error) {
 // is the VM root drive.
 const instanceRootfsName = "rootfs.img"
 
-// prepareInstanceRootfs copies the cached rootfs image into the Sandbox state
-// directory so the VM root drive is writable without mutating the cache. A
-// reflink (CoW) copy is preferred: it shares extents with the cache and leaves
-// no dirty pages, so the first fsync on the instance image (from debugfs
-// delivery or the VM) is instant instead of forcing the full dirty writeback.
-func prepareInstanceRootfs(stateRoot, image, instanceDir string) (string, error) {
-	cached, err := resolveRootfsImage(stateRoot, image)
-	if err != nil {
-		return "", err
-	}
-	target := filepath.Join(instanceDir, instanceRootfsName)
-	if err := copyReflinkOrCopy(cached, target); err != nil {
-		return "", err
-	}
-	return target, nil
-}
-
-// copyReflinkOrCopy attempts a CoW reflink copy and falls back to a plain
-// copy when the host filesystem does not support reflinks (e.g. ext4): the
-// fallback pays a full rootfs copy (~1.7 GB/s) per create.
-func copyReflinkOrCopy(source, target string) error {
-	if reflinkOnly(source, target) == nil {
-		return nil
-	}
-	klog.V(4).InfoS("reflink copy unavailable, falling back to a full copy", "source", source)
-	_ = os.Remove(target)
-	return copyFile(source, target)
-}
-
 func copyFile(source, target string) error {
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	output, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(output, input); err != nil {
-		_ = output.Close()
-		return err
-	}
-	return output.Close()
+	return copyFileContext(context.Background(), source, target, writableDiskFileMode)
 }
 
 // defaultImageCacheLimitBytes bounds the converted-image cache. When the
@@ -313,49 +268,4 @@ func validImageDigest(name string) bool {
 		}
 	}
 	return true
-}
-
-// ListImages implements RuntimeArtifactCache over the converted-image cache.
-func (d *Driver) ListImages(_ context.Context) ([]string, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return listCachedImages(d.config.StateRoot)
-}
-
-// PullImage defers OCI preparation to fsb-vm and ensures native images are
-// present in the local cache. With a
-// runtime-agent configured, the pull proxies to the agent's PinImage (the
-// node-level pull chain image -> index -> manifest -> digest-verified
-// cache); an unreachable agent degrades to the local cache check so warm
-// images never depend on agent availability. Conversion is out of band; an
-// unconverted reference is reported as ErrImageNotReady instead of blocking
-// the create path.
-func (d *Driver) PullImage(ctx context.Context, image string) error {
-	if err := validateOCISupport(image); err != nil {
-		return err
-	}
-	if strings.HasPrefix(image, ocitemplate.Prefix) {
-		return d.prewarmOCI(ctx, image)
-	}
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	d.mu.RUnlock()
-	client, err := d.agentClientOrNil()
-	if err == nil && client != nil {
-		if _, err := client.PinImage(ctx, d.warmPullRequestID(image), image); err != nil {
-			if errors.Is(err, errAgentUnreachable) {
-				// The agent is absent: fall through to the local cache.
-			} else {
-				return err
-			}
-		} else {
-			d.touchImage(image)
-			return nil
-		}
-	}
-	if _, err := resolveRootfsImage(stateRoot, image); err != nil {
-		return err
-	}
-	d.touchImage(image)
-	return nil
 }

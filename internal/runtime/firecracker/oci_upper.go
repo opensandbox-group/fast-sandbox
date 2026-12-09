@@ -381,13 +381,24 @@ func writeOCISnapfilesParent(staging string, parent ocitemplate.SnapfilesParent)
 	return os.WriteFile(filepath.Join(staging, ocitemplate.SnapfilesParentName), raw, 0600)
 }
 
-const firecrackerPageBytes int64 = 4096
+const (
+	firecrackerPageBytes int64 = 4096
+	// sparseProbeFileBytes exceeds a 2 MiB PMD huge-page boundary so tmpfs
+	// mounted with huge=within_size allocates a 2 MiB folio on the probe write
+	// instead of silently falling back to 4 KiB pages for a tiny file.
+	sparseProbeFileBytes int64 = 4 << 20
+)
 
 // probeSparseHoleDir verifies that dir preserves 4 KiB unallocated holes across
 // SEEK_HOLE/SEEK_DATA. Diff memory snapshots encode untouched pages as holes
 // rather than zeros, so filesystems that coalesce or materialize 4 KiB holes
-// must fall back to Full snapshots before pausing the VM.
+// (including tmpfs with huge=always or huge=within_size) must fall back to Full
+// snapshots before pausing the VM.
 var probeSparseHoleDir = func(dir string) bool {
+	return probeSparseHoleDirWithSeek(dir, unix.Seek)
+}
+
+func probeSparseHoleDirWithSeek(dir string, seek func(int, int64, int) (int64, error)) bool {
 	if dir == "" {
 		return false
 	}
@@ -400,19 +411,24 @@ var probeSparseHoleDir = func(dir string) bool {
 		_ = file.Close()
 		_ = os.Remove(name)
 	}()
-	if err := file.Truncate(2 * firecrackerPageBytes); err != nil {
+	if err := file.Truncate(sparseProbeFileBytes); err != nil {
 		return false
 	}
 	block := bytes.Repeat([]byte{0x5a}, int(firecrackerPageBytes))
 	if _, err := file.WriteAt(block, firecrackerPageBytes); err != nil {
 		return false
 	}
-	hole, err := unix.Seek(int(file.Fd()), 0, unix.SEEK_HOLE)
+	fd := int(file.Fd())
+	hole, err := seek(fd, 0, unix.SEEK_HOLE)
 	if err != nil || hole != 0 {
 		return false
 	}
-	data, err := unix.Seek(int(file.Fd()), 0, unix.SEEK_DATA)
-	return err == nil && data == firecrackerPageBytes
+	data, err := seek(fd, 0, unix.SEEK_DATA)
+	if err != nil || data != firecrackerPageBytes {
+		return false
+	}
+	nextHole, err := seek(fd, firecrackerPageBytes, unix.SEEK_HOLE)
+	return err == nil && nextHole == 2*firecrackerPageBytes
 }
 
 func probeExistingOrAncestorSparseDir(path string) bool {

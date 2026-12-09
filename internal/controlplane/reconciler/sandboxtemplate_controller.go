@@ -19,7 +19,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -87,6 +89,23 @@ const (
 	// /dev/net/tun; the build Pod is pinned to them via nodeSelector.
 	sandboxTemplateKVMNodeLabel = "sandbox.fast.io/kvm"
 )
+
+// BuildNodeSelectorAnnotation lets a SandboxTemplate narrow where its build
+// Pod runs (for example onto the CPU family its SandboxPool serves). The
+// value is a JSON object of string label keys to string label values. It is
+// layered over the builder's base selector (sandbox.fast.io/kvm=true merged
+// with the selected Firecracker runtime environment's nodeSelector): on a key
+// collision the annotation wins, except that sandbox.fast.io/kvm=true is
+// always kept. An invalid value fails the build with
+// reasonInvalidBuildNodeSelector instead of creating a Pod. The annotation is
+// read when the build Pod is created; changing it does not rebuild an already
+// built generation.
+const BuildNodeSelectorAnnotation = "sandbox.fast.io/build-node-selector"
+
+// reasonInvalidBuildNodeSelector marks a build failed by an unparsable or
+// invalid BuildNodeSelectorAnnotation. Annotation edits do not bump the
+// generation, so the failure is re-evaluated once the annotation is fixed.
+const reasonInvalidBuildNodeSelector = "InvalidBuildNodeSelector"
 
 // sandboxTemplatePublishSecretDir is where the build Pod mounts the
 // template's publishSecretRef; the builder reads the credential keys as files
@@ -162,13 +181,15 @@ func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.
 	// deletes its own workspace with the Pod) and cleaned up
 	// opportunistically afterwards; requeue at
 	// the earliest retention expiry so a quiet cluster still reaps them. The
-	// one exception is a failure caused by the platform artifact store not
-	// being configured yet: the store is read live, so that state is retried
-	// and can heal without a template change.
+	// exceptions are a failure caused by the platform artifact store not
+	// being configured yet (the store is read live, so that state is retried
+	// and can heal without a template change) and an invalid build node
+	// selector annotation that has since been fixed (annotation edits do not
+	// bump the generation).
 	if template.Status.ObservedGeneration == template.Generation &&
 		(template.Status.Phase == apiv1alpha2.SandboxTemplatePhaseSucceeded ||
 			template.Status.Phase == apiv1alpha2.SandboxTemplatePhaseFailed) &&
-		!failedArtifactStoreUnconfigured(&template) {
+		!failedBuildRetryable(&template) {
 		if err := r.cleanupFinishedPods(ctx, &template); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -250,11 +271,7 @@ func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.
 		// (apiserver flake, quota) requeue with backoff instead of failing
 		// the generation permanently — only the Pod's own outcome decides
 		// Succeeded/Failed.
-		if err := r.createBuildPod(ctx, &template, output, store.Endpoint); err != nil {
-			return ctrl.Result{}, err
-		}
-		template.Status.Phase = apiv1alpha2.SandboxTemplatePhaseBuilding
-		return ctrl.Result{}, r.updatePhase(ctx, &template)
+		return ctrl.Result{}, r.startBuild(ctx, &template, output, store.Endpoint)
 	case pod.Status.Phase == corev1.PodSucceeded:
 		// Build Pod finished: consume the reported annotations, mark the
 		// build succeeded, and clear the finished Pod.
@@ -699,21 +716,15 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		}
 	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      buildPodName(template),
-			Namespace: template.Namespace,
-			Labels: map[string]string{
-				sandboxTemplateBuildLabel:      templateLabelValue(template.Name),
-				sandboxTemplateNamespaceLabel:  template.Namespace,
-				sandboxTemplateGenerationLabel: strconv.FormatInt(template.Generation, 10),
-			},
-		},
+		ObjectMeta: buildPodMetadata(template),
 		Spec: corev1.PodSpec{
 			RestartPolicy:      corev1.RestartPolicyNever,
 			ServiceAccountName: sandboxTemplateBuilderServiceAccount,
-			// The builder needs /dev/kvm and /dev/net/tun; merge the selected
-			// Firecracker runtime environment's nodeSelector when configured.
-			NodeSelector:          builderNodeSelector,
+			// The builder needs /dev/kvm and /dev/net/tun. The selector is the
+			// KVM label plus the selected Firecracker runtime environment's
+			// nodeSelector, narrowed by the template's
+			// BuildNodeSelectorAnnotation (see templateBuildNodeSelector).
+			NodeSelector:          layerTemplateBuildNodeSelector(builderNodeSelector, template),
 			ActiveDeadlineSeconds: ptr(buildDeadlineSeconds),
 			Containers: []corev1.Container{{
 				Name:            "build",
@@ -760,6 +771,31 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		return err
 	}
 	return nil
+}
+
+func buildPodMetadata(template *apiv1alpha2.SandboxTemplate) metav1.ObjectMeta {
+	labels := make(map[string]string, len(template.Labels)+3)
+	for key, value := range template.Labels {
+		labels[key] = value
+	}
+	labels[sandboxTemplateBuildLabel] = templateLabelValue(template.Name)
+	labels[sandboxTemplateNamespaceLabel] = template.Namespace
+	labels[sandboxTemplateGenerationLabel] = strconv.FormatInt(template.Generation, 10)
+	annotations := make(map[string]string, len(template.Annotations))
+	for key, value := range template.Annotations {
+		// Build results must come from the builder, and CR bookkeeping is
+		// not Pod configuration.
+		if strings.HasPrefix(key, "sandbox.fast.io/") || key == corev1.LastAppliedConfigAnnotation {
+			continue
+		}
+		annotations[key] = value
+	}
+	return metav1.ObjectMeta{
+		Name:        buildPodName(template),
+		Namespace:   template.Namespace,
+		Labels:      labels,
+		Annotations: annotations,
+	}
 }
 
 func (r *SandboxTemplateReconciler) resolveBuilderKernelConfig(ctx context.Context) (string, map[string]string, error) {
@@ -966,6 +1002,27 @@ func (r *SandboxTemplateReconciler) updatePhase(ctx context.Context, template *a
 	return r.Status().Update(ctx, template)
 }
 
+// startBuild creates the build Pod for the current generation and marks the
+// template Building. An invalid build node selector annotation is a user
+// error, so it fails the build terminally before any Pod exists.
+func (r *SandboxTemplateReconciler) startBuild(ctx context.Context, template *apiv1alpha2.SandboxTemplate, output apiv1alpha2.OutputSpec, endpoint string) error {
+	if _, err := templateBuildNodeSelector(template); err != nil {
+		return r.failBuild(ctx, template, reasonInvalidBuildNodeSelector, err)
+	}
+	if err := r.createBuildPod(ctx, template, output, endpoint); err != nil {
+		return err
+	}
+	template.Status.Phase = apiv1alpha2.SandboxTemplatePhaseBuilding
+	return r.updatePhase(ctx, template)
+}
+
+// failedBuildRetryable reports whether a terminal Failed phase can heal
+// without a generation bump: the platform artifact store was not configured
+// yet, or an invalid build node selector annotation has since been fixed.
+func failedBuildRetryable(template *apiv1alpha2.SandboxTemplate) bool {
+	return failedArtifactStoreUnconfigured(template) || failedBuildNodeSelectorFixed(template)
+}
+
 // failedArtifactStoreUnconfigured reports whether a terminal Failed phase is
 // the retryable "platform artifact store not configured" state rather than a
 // spec error.
@@ -979,6 +1036,81 @@ func failedArtifactStoreUnconfigured(template *apiv1alpha2.SandboxTemplate) bool
 		}
 	}
 	return false
+}
+
+// failedBuildNodeSelectorFixed reports whether a terminal Failed phase was
+// caused by an invalid build node selector annotation that is now valid, so
+// the build can be retried without a generation bump.
+func failedBuildNodeSelectorFixed(template *apiv1alpha2.SandboxTemplate) bool {
+	if template.Status.Phase != apiv1alpha2.SandboxTemplatePhaseFailed {
+		return false
+	}
+	for _, condition := range template.Status.Conditions {
+		if condition.Type == apiv1alpha2.SandboxTemplateConditionBuildSucceeded {
+			if condition.Reason != reasonInvalidBuildNodeSelector {
+				return false
+			}
+			_, err := templateBuildNodeSelector(template)
+			return err == nil
+		}
+	}
+	return false
+}
+
+// layerTemplateBuildNodeSelector layers the template's
+// BuildNodeSelectorAnnotation over the builder's base selector (the KVM label
+// merged with the runtime environment's nodeSelector, from
+// resolveBuilderKernelConfig). On a key collision the annotation wins, except
+// for the KVM label, which always stays sandbox.fast.io/kvm=true. startBuild
+// rejects an invalid annotation before any Pod is created, so an error here
+// only falls back to the base selector.
+func layerTemplateBuildNodeSelector(base map[string]string, template *apiv1alpha2.SandboxTemplate) map[string]string {
+	requested, err := templateBuildNodeSelector(template)
+	if err != nil {
+		requested = nil
+	}
+	selector := make(map[string]string, len(base)+len(requested)+1)
+	for key, value := range base {
+		selector[key] = value
+	}
+	for key, value := range requested {
+		selector[key] = value
+	}
+	selector[sandboxTemplateKVMNodeLabel] = strconv.FormatBool(true)
+	return selector
+}
+
+// templateBuildNodeSelector parses the template's BuildNodeSelectorAnnotation.
+// The value must be a JSON object of valid label keys to valid label values.
+// JSON null, for the whole value or for one label value, is rejected:
+// encoding/json would decode it without error as a nil map or an empty
+// string, so a build could run unpinned or pinned to an empty label value.
+// An entry for the platform KVM label is dropped: the builder cannot run
+// without KVM. No annotation returns an empty selector.
+func templateBuildNodeSelector(template *apiv1alpha2.SandboxTemplate) (map[string]string, error) {
+	raw, ok := template.Annotations[BuildNodeSelectorAnnotation]
+	if !ok {
+		return map[string]string{}, nil
+	}
+	var entries map[string]*string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil, fmt.Errorf("annotation %s must be a JSON object of string label keys to string values: %w", BuildNodeSelectorAnnotation, err)
+	}
+	if entries == nil {
+		return nil, fmt.Errorf("annotation %s must be a JSON object of string label keys to string values, not null", BuildNodeSelectorAnnotation)
+	}
+	requested := make(map[string]string, len(entries))
+	for key, value := range entries {
+		if value == nil {
+			return nil, fmt.Errorf("annotation %s must be a JSON object of string label keys to string values: the value for %q is null", BuildNodeSelectorAnnotation, key)
+		}
+		requested[key] = *value
+	}
+	if errs := metav1validation.ValidateLabels(requested, field.NewPath("metadata", "annotations").Key(BuildNodeSelectorAnnotation)); len(errs) > 0 {
+		return nil, fmt.Errorf("annotation %s is not a valid node selector: %w", BuildNodeSelectorAnnotation, errs.ToAggregate())
+	}
+	delete(requested, sandboxTemplateKVMNodeLabel)
+	return requested, nil
 }
 
 // failBuild marks the template as Failed with a condition. The condition is

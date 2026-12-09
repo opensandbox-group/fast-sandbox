@@ -56,7 +56,7 @@ honor at least one default Sandbox limit; the runtime envelope adds one
 runtime-profile-specific Fastlet overhead reserve. Sidecar resources remain
 independent.
 
-Each RuntimeDriver receives only Fastlet-resolved Sandbox limits. Requests are
+Each runtime backend receives only Fastlet-resolved Sandbox limits. Requests are
 ledger values; they are not currently translated to CPU weight, `memory.low`,
 or another per-Sandbox QoS setting.
 
@@ -157,7 +157,7 @@ Only a proven side-effect-free rejection permits reassignment.
 
 Fastlet heartbeats report an image inventory and cache revision. Normalized image references let the Registry prefer a candidate that already has the requested content.
 
-Inventory is a placement hint. It does not prove that a specific Create avoided pull or unpack work, so per-request cache metrics remain `unknown` unless the RuntimeDriver reports a trustworthy result.
+Inventory is a placement hint. It does not prove that a specific Create avoided pull or unpack work, so per-request cache metrics remain `unknown` unless the runtime backend reports a trustworthy result.
 
 `warmImages` are prepared asynchronously. Firecracker OCI template metadata can be evicted by the node's metadata LRU. Fastlets can become Ready before prewarming finishes, and the scheduler uses cache state as it arrives.
 

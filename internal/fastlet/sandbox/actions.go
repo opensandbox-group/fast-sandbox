@@ -13,6 +13,7 @@ import (
 	fastletcache "fast-sandbox/internal/fastlet/cache"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // ReconcileBindings applies Controller-owned desired state after the
@@ -204,7 +205,7 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 	defer m.mu.Unlock()
 	metadata := m.sandboxes[sandboxUID]
 	if metadata == nil || m.terminalFailureWorkers[sandboxUID] == metadata || metadata.Phase == sandboxStateTerminating || metadata.Phase == sandboxStateDeleting || metadata.Phase == sandboxStateDeleteFailed ||
-		metadata.Phase == sandboxStateRuntimeFailureCleanup || metadata.Phase == sandboxStateRuntimeFailed {
+		metadata.Phase == sandboxStateRuntimeFailureCleanup || metadata.Phase == sandboxStateRuntimeFailed || metadata.Phase == sandboxStateRuntimeExited {
 		return
 	}
 	metadata.ActionBindingStatuses = append(metadata.ActionBindingStatuses[:0], statuses...)
@@ -226,10 +227,10 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 }
 
 func (m *SandboxManager) supportsLiveTerminalFailure() bool {
-	if _, ok := m.runtime.(RuntimeTerminalFailureHandler); !ok {
+	if m.caps.TerminalFailure == nil {
 		return false
 	}
-	if capability, ok := m.runtime.(interface{ SupportsLiveTerminalFailure() bool }); ok {
+	if capability, ok := m.caps.TerminalFailure.(interface{ SupportsLiveTerminalFailure() bool }); ok {
 		return capability.SupportsLiveTerminalFailure()
 	}
 	return true
@@ -241,7 +242,8 @@ func (m *SandboxManager) supportsLiveTerminalFailure() bool {
 func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachment fastletaction.Attachment, handlerName, message string) {
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxUID]
-	if metadata == nil || actionAttachmentID(metadata) != attachment.ID || !runtimeCreatedPhase(metadata.Phase) {
+	if metadata == nil || actionAttachmentID(metadata) != attachment.ID || !runtimeLiveRecoveryPhase(metadata.Phase) ||
+		m.terminalFailureWorkers[sandboxUID] == metadata {
 		m.mu.Unlock()
 		return
 	}
@@ -255,10 +257,6 @@ func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachme
 	metadata.ActionTerminalFailed = true
 	m.recordDiagnosticLocked(sandboxUID, "error", "action", "fail-sandbox", fmt.Sprintf("handler %s triggered FailSandbox: %s", handlerName, message))
 	if !m.supportsLiveTerminalFailure() {
-		if m.terminalFailureWorkers[sandboxUID] == metadata {
-			m.mu.Unlock()
-			return
-		}
 		m.terminalFailureWorkers[sandboxUID] = metadata
 		m.cancelDataPlaneReconcileLocked(metadata)
 		// Retain slot and resource commitment until action retirement,
@@ -270,7 +268,7 @@ func (m *SandboxManager) handleActionTerminalFailure(sandboxUID string, attachme
 		return
 	}
 	m.mu.Unlock()
-	m.preserveExitedRuntime(context.Background(), sandboxUID, identity, message)
+	m.preserveExitedRuntimeWithObservation(context.Background(), sandboxUID, identity, message, runtimecontract.ObservationTerminalFailed)
 }
 
 func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected *SandboxMetadata) {
@@ -301,7 +299,7 @@ func (m *SandboxManager) reclaimFailedActionSandbox(sandboxUID string, expected 
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("remove route after FailSandbox: %v", err))
 		return
 	}
-	if err := m.deleteRuntimeForIdentity(ctx, expected.Config.Identity); err != nil {
+	if err := m.runtime.DeleteSandbox(ctx, expected.Config.Identity); err != nil {
 		m.recordTerminalCleanupError(sandboxUID, expected, fmt.Sprintf("delete runtime after FailSandbox: %v", err))
 		return
 	}

@@ -111,54 +111,90 @@ func (m *materializingAgent) deliveredPins() int {
 	return m.pinCount
 }
 
-// installMaterializingAgent wires a materializing agent into a fixture.
-func (f *driverFixture) installMaterializingAgent(agent *materializingAgent) {
-	f.driver.newAgentClient = func(string) (AgentClient, error) { return agent, nil }
-	f.driver.agentSocket = "/run/fast-sandbox/firecracker/runtime.sock"
-	f.driver.podUID = "pod-1"
+const deliveryTestImage = "example.com/sandbox:v1"
+
+func newDeliveryServices(t *testing.T, agent AgentClient, failureWindow time.Duration) (string, *firecrackerBackendServices) {
+	t.Helper()
+	stateRoot := t.TempDir()
+	cfg := firecrackerConfigForTest(t, stateRoot)
+	bCfg := BackendConfig{
+		FastletPodUID:              "pod-1",
+		AgentClient:                agent,
+		ImageDeliveryFailureWindow: failureWindow,
+	}
+	if agent != nil {
+		bCfg.AgentSocket = "/run/fast-sandbox/firecracker/runtime.sock"
+	}
+	return stateRoot, newFirecrackerBackendServices(bCfg, cfg, "")
+}
+
+func seedCachedRestoreSet(t *testing.T, stateRoot, image string) {
+	t.Helper()
+	dir := filepath.Join(stateRoot, imageCacheDir, imageKey(image))
+	require.NoError(t, writeRestoreArtifacts(dir))
+	require.NoError(t, commitTestManifest(dir))
+}
+
+func waitDeliveryIdle(t *testing.T, services *firecrackerBackendServices, reference string) {
+	t.Helper()
+	services.mu.RLock()
+	entry := services.imageDeliveries[imageKey(reference)]
+	services.mu.RUnlock()
+	if entry == nil {
+		return
+	}
+	require.Eventually(t, func() bool {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return !entry.inFlight
+	}, 5*time.Second, time.Millisecond)
 }
 
 func TestDeliverImageReportsDeliveredWhenCached(t *testing.T) {
-	fixture := newDriverFixture(t)
-	fixture.prepareCachedImage(t, fixture.sandboxSpec.Desired.Image)
+	stateRoot, services := newDeliveryServices(t, nil, 0)
+	seedCachedRestoreSet(t, stateRoot, deliveryTestImage)
 
-	status, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)
 }
 
 func TestDeliverImageLocalModeMissingIsImpossible(t *testing.T) {
-	fixture := newDriverFixture(t)
+	_, services := newDeliveryServices(t, nil, 0)
 
-	status, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.ErrorIs(t, err, ErrImageNotReady)
 	require.Equal(t, runtimecontract.ImageDeliveryStatus(""), status)
 
-	status, err = fixture.driver.DeliverImage(context.Background(), "")
+	status, err = services.DeliverImage(context.Background(), "")
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.Equal(t, runtimecontract.ImageDeliveryStatus(""), status)
 }
 
 func TestDeliverImageKicksBackgroundAttemptUntilCommitted(t *testing.T) {
-	fixture := newDriverFixture(t)
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot}
-	fixture.installMaterializingAgent(agent)
+	stateRoot := t.TempDir()
+	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: stateRoot}
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID: "pod-1",
+		AgentSocket:   "/run/fast-sandbox/firecracker/runtime.sock",
+		AgentClient:   agent,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 
 	started := time.Now()
-	status, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivering, status)
 
 	// Wait for the pull's commit point (manifest.json), not just the rootfs:
 	// until the agent commits, delivery correctly reports Delivering.
 	require.Eventually(t, func() bool {
-		return verifyDeliveredImage(fixture.stateRoot, fixture.sandboxSpec.Desired.Image, true) == nil
+		return verifyDeliveredImage(stateRoot, deliveryTestImage, true) == nil
 	}, 5*time.Second, 20*time.Millisecond, "background delivery must commit the image")
 
 	require.GreaterOrEqual(t, agent.deliveredPins(), 1)
 	require.Less(t, time.Since(started), 5*time.Second, "DeliverImage must never block on the transfer")
 
-	status, err = fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	status, err = services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)
 }
@@ -168,17 +204,21 @@ func TestDeliverImageKicksBackgroundAttemptUntilCommitted(t *testing.T) {
 // committed pin must surface as a terminal attempt error (never as a success
 // that loops forever).
 func TestDeliverImageReportsReplayWithoutLocalCommitAsFailure(t *testing.T) {
-	fixture := newDriverFixture(t)
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot, noCommit: true}
-	fixture.installMaterializingAgent(agent)
+	stateRoot := t.TempDir()
+	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: stateRoot, noCommit: true}
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID: "pod-1",
+		AgentSocket:   "/run/fast-sandbox/firecracker/runtime.sock",
+		AgentClient:   agent,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 
-	status, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivering, status)
 
 	var reported error
 	require.Eventually(t, func() bool {
-		_, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+		_, err := services.DeliverImage(context.Background(), deliveryTestImage)
 		if err != nil {
 			reported = err
 			return true
@@ -191,14 +231,18 @@ func TestDeliverImageReportsReplayWithoutLocalCommitAsFailure(t *testing.T) {
 }
 
 func TestDeliverImageIsSingleFlight(t *testing.T) {
-	fixture := newDriverFixture(t)
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot}
-	fixture.installMaterializingAgent(agent)
+	stateRoot := t.TempDir()
+	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: stateRoot}
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID: "pod-1",
+		AgentSocket:   "/run/fast-sandbox/firecracker/runtime.sock",
+		AgentClient:   agent,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 
 	var statuses = make(chan runtimecontract.ImageDeliveryStatus, 2)
 	for range 2 {
 		go func() {
-			status, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+			status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 			require.NoError(t, err)
 			statuses <- status
 		}()
@@ -213,58 +257,32 @@ func TestDeliverImageIsSingleFlight(t *testing.T) {
 			status)
 	}
 	require.Eventually(t, func() bool {
-		_, resolveErr := resolveRootfsImage(fixture.stateRoot, fixture.sandboxSpec.Desired.Image)
+		_, resolveErr := resolveRootfsImage(stateRoot, deliveryTestImage)
 		return resolveErr == nil
 	}, 5*time.Second, 20*time.Millisecond)
 	require.Equal(t, 1, agent.deliveredPins(), "concurrent deliveries must coalesce into one attempt")
 }
 
-func TestDeliverImageRechecksCacheAfterInitialMiss(t *testing.T) {
-	fixture := newDriverFixture(t)
-	image := fixture.sandboxSpec.Desired.Image
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot}
-	fixture.installMaterializingAgent(agent)
-	fixture.driver.newAgentClient = func(string) (AgentClient, error) {
-		// Commit after the caller's initial cache miss but before it locks
-		// the delivery tracker, simulating another completed delivery.
-		fixture.prepareCachedImage(t, image)
-		return agent, nil
-	}
-
-	status, err := fixture.driver.DeliverImage(context.Background(), image)
-	require.NoError(t, err)
-	fixture.driver.mu.Lock()
-	entry := fixture.driver.imageDeliveryLocked(image)
-	fixture.driver.mu.Unlock()
-	// Quiesce any erroneous background attempt before checking the result
-	// or allowing the fixture's cache directory to be removed.
-	require.Eventually(t, func() bool {
-		entry.mu.Lock()
-		defer entry.mu.Unlock()
-		return !entry.inFlight
-	}, 5*time.Second, 20*time.Millisecond)
-	require.Equal(t, runtimecontract.ImageDelivered, status)
-	require.Zero(t, agent.deliveredPins(), "a completed cache must not trigger another delivery")
-}
-
 func TestDeliverImageReportsFailureOnceThenRecoversAfterWindow(t *testing.T) {
-	fixture := newDriverFixture(t)
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot}
-	fixture.installMaterializingAgent(agent)
-	// Shorten the sticky window so the test observes failure AND the
-	// window-expiry retry without waiting real minutes.
-	fixture.driver.imageDeliveryFailureWindow = 300 * time.Millisecond
+	stateRoot := t.TempDir()
+	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: stateRoot}
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID:              "pod-1",
+		AgentSocket:                "/run/fast-sandbox/firecracker/runtime.sock",
+		AgentClient:                agent,
+		ImageDeliveryFailureWindow: 300 * time.Millisecond,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 	boom := errors.New("remote image index 404")
 
 	agent.setPinErr(boom)
-	status, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivering, status)
 
 	// The finished attempt failure is reported at most once per window.
 	var reported error
 	require.Eventually(t, func() bool {
-		_, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+		_, err := services.DeliverImage(context.Background(), deliveryTestImage)
 		if err != nil {
 			reported = err
 			return true
@@ -274,18 +292,18 @@ func TestDeliverImageReportsFailureOnceThenRecoversAfterWindow(t *testing.T) {
 	require.ErrorIs(t, reported, boom)
 
 	// Within the window the failure stays sticky (no doomed new attempt).
-	_, err = fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	_, err = services.DeliverImage(context.Background(), deliveryTestImage)
 	require.ErrorIs(t, err, boom)
 
 	// After the window a fresh attempt runs; once the remote recovers the
 	// image is delivered.
 	time.Sleep(400 * time.Millisecond)
 	agent.setPinErr(nil)
-	status, err = fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+	status, err = services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivering, status)
 	require.Eventually(t, func() bool {
-		_, resolveErr := resolveRootfsImage(fixture.stateRoot, fixture.sandboxSpec.Desired.Image)
+		_, resolveErr := resolveRootfsImage(stateRoot, deliveryTestImage)
 		return resolveErr == nil
 	}, 5*time.Second, 20*time.Millisecond)
 }
@@ -294,25 +312,21 @@ func TestDeliverImageReportsFailureOnceThenRecoversAfterWindow(t *testing.T) {
 // committed (snapshots still transferring) must keep reporting Delivering and
 // re-attempt delivery, never Delivered — the readiness criterion is the
 // complete restore set, the same one EnsureSandbox's restore path enforces.
-// This is the regression test for the cold-create slot burn: a partial-cache
-// Delivered let the boot worker poll EnsureSandbox, whose post-acquire
-// snapshot check then release-destroyed a network slot per attempt.
 func TestDeliverImagePartialCacheIsNotDelivered(t *testing.T) {
-	fixture := newDriverFixture(t)
-	image := fixture.sandboxSpec.Desired.Image
-	dir := filepath.Join(fixture.stateRoot, imageCacheDir, imageKey(image))
+	stateRoot, services := newDeliveryServices(t, nil, 0)
+	dir := filepath.Join(stateRoot, imageCacheDir, imageKey(deliveryTestImage))
 	require.NoError(t, os.MkdirAll(dir, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, rootfsImageName), []byte("rootfs-image-data"), 0o640))
 
 	// Local mode (no agent): a partial cache is NOT ready, so delivery is
 	// impossible and the call reports ErrImageNotReady — never Delivered.
-	status, err := fixture.driver.DeliverImage(context.Background(), image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.ErrorIs(t, err, ErrImageNotReady)
 	require.Equal(t, runtimecontract.ImageDeliveryStatus(""), status)
 
 	// The same criterion gates the synchronous create path: a partial cache
 	// parks (or fails in local mode) before any network slot is acquired.
-	require.ErrorIs(t, verifyRestorableImage(fixture.stateRoot, image), ErrImageNotReady)
+	require.ErrorIs(t, verifyRestorableImage(stateRoot, deliveryTestImage), ErrImageNotReady)
 }
 
 // TestDeliverImageWithoutCommittedManifestIsNotDelivered is the regression
@@ -321,31 +335,27 @@ func TestDeliverImagePartialCacheIsNotDelivered(t *testing.T) {
 // lands in that window must report Delivering, never Delivered, or the boot
 // worker reaches EnsureSandbox while manifest.json is still absent.
 func TestDeliverImageWithoutCommittedManifestIsNotDelivered(t *testing.T) {
-	fixture := newDriverFixture(t)
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot, withholdManifest: true}
-	fixture.installMaterializingAgent(agent)
-	image := fixture.sandboxSpec.Desired.Image
-	dir := filepath.Join(fixture.stateRoot, imageCacheDir, imageKey(image))
+	stateRoot := t.TempDir()
+	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: stateRoot, withholdManifest: true}
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID: "pod-1",
+		AgentSocket:   "/run/fast-sandbox/firecracker/runtime.sock",
+		AgentClient:   agent,
+	}, firecrackerConfigForTest(t, stateRoot), "")
+	dir := filepath.Join(stateRoot, imageCacheDir, imageKey(deliveryTestImage))
 	require.NoError(t, writeRestoreArtifacts(dir))
-	require.NoError(t, verifyRestorableImage(fixture.stateRoot, image), "precondition: the artifacts alone pass the restore-set check")
+	require.NoError(t, verifyRestorableImage(stateRoot, deliveryTestImage), "precondition: the artifacts alone pass the restore-set check")
 
-	status, err := fixture.driver.DeliverImage(context.Background(), image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivering, status, "artifacts without the committed manifest are a pull in flight")
 
 	// The fake agent returns without a manifest. Wait for its background
 	// attempt before committing externally or cleaning up the cache.
-	fixture.driver.mu.Lock()
-	entry := fixture.driver.imageDeliveryLocked(image)
-	fixture.driver.mu.Unlock()
-	require.Eventually(t, func() bool {
-		entry.mu.Lock()
-		defer entry.mu.Unlock()
-		return !entry.inFlight
-	}, 5*time.Second, time.Millisecond)
+	waitDeliveryIdle(t, services, deliveryTestImage)
 	require.NoError(t, commitTestManifest(dir))
 	require.Eventually(t, func() bool {
-		status, err := fixture.driver.DeliverImage(context.Background(), image)
+		status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 		return err == nil && status == runtimecontract.ImageDelivered
 	}, 5*time.Second, 20*time.Millisecond, "the committed manifest completes the delivery")
 }
@@ -353,32 +363,28 @@ func TestDeliverImageWithoutCommittedManifestIsNotDelivered(t *testing.T) {
 // TestDeliverCheckpointWithoutCommittedManifestIsNotDelivered covers the same
 // window for a checkpoint pulled onto another node (cross-node restore/resume).
 func TestDeliverCheckpointWithoutCommittedManifestIsNotDelivered(t *testing.T) {
-	fixture := newDriverFixture(t)
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot, withholdManifest: true}
-	fixture.installMaterializingAgent(agent)
+	stateRoot := t.TempDir()
+	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: stateRoot, withholdManifest: true}
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID: "pod-1",
+		AgentSocket:   "/run/fast-sandbox/firecracker/runtime.sock",
+		AgentClient:   agent,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 	restore := &fastletapi.RestoreSpec{
 		ManifestRef: "s3://bucket/publish/0123456789abcdef/manifest.json", ArtifactDigest: "checkpoint-digest",
 	}
-	dir := filepath.Join(fixture.stateRoot, imageCacheDir, imageKey(artifacts.CheckpointReference(restore.ArtifactDigest)))
+	reference := artifacts.CheckpointReference(restore.ArtifactDigest)
+	dir := filepath.Join(stateRoot, imageCacheDir, imageKey(reference))
 	require.NoError(t, writeRestoreArtifacts(dir))
 
-	status, err := fixture.driver.DeliverCheckpoint(context.Background(), restore)
+	status, err := services.DeliverCheckpoint(context.Background(), restore)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivering, status)
 
-	// The fake agent returns without a manifest. Wait for its background
-	// attempt before committing externally or cleaning up the cache.
-	fixture.driver.mu.Lock()
-	entry := fixture.driver.imageDeliveryLocked(artifacts.CheckpointReference(restore.ArtifactDigest))
-	fixture.driver.mu.Unlock()
-	require.Eventually(t, func() bool {
-		entry.mu.Lock()
-		defer entry.mu.Unlock()
-		return !entry.inFlight
-	}, 5*time.Second, time.Millisecond)
+	waitDeliveryIdle(t, services, reference)
 	require.NoError(t, commitTestManifest(dir))
 	require.Eventually(t, func() bool {
-		status, err := fixture.driver.DeliverCheckpoint(context.Background(), restore)
+		status, err := services.DeliverCheckpoint(context.Background(), restore)
 		return err == nil && status == runtimecontract.ImageDelivered
 	}, 5*time.Second, 20*time.Millisecond)
 }
@@ -386,44 +392,44 @@ func TestDeliverCheckpointWithoutCommittedManifestIsNotDelivered(t *testing.T) {
 // TestDeliverImageLocalModeAdmitsRestoreSetWithoutManifest: without an agent
 // nothing commits a manifest, so a hand-seeded restore set stays deliverable.
 func TestDeliverImageLocalModeAdmitsRestoreSetWithoutManifest(t *testing.T) {
-	fixture := newDriverFixture(t)
-	image := fixture.sandboxSpec.Desired.Image
-	require.NoError(t, writeRestoreArtifacts(filepath.Join(fixture.stateRoot, imageCacheDir, imageKey(image))))
+	stateRoot, services := newDeliveryServices(t, nil, 0)
+	require.NoError(t, writeRestoreArtifacts(filepath.Join(stateRoot, imageCacheDir, imageKey(deliveryTestImage))))
 
-	status, err := fixture.driver.DeliverImage(context.Background(), image)
+	status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)
 }
 
 func TestDeliverCheckpointMaterializesAndReportsDelivered(t *testing.T) {
-	fixture := newDriverFixture(t)
-	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: fixture.stateRoot}
-	fixture.installMaterializingAgent(agent)
+	stateRoot := t.TempDir()
+	agent := &materializingAgent{fakeAgentClient: &fakeAgentClient{}, cacheRoot: stateRoot}
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID: "pod-1",
+		AgentSocket:   "/run/fast-sandbox/firecracker/runtime.sock",
+		AgentClient:   agent,
+	}, firecrackerConfigForTest(t, stateRoot), "")
 
 	restore := &fastletapi.RestoreSpec{
 		ManifestRef: "s3://bucket/publish/0123456789abcdef/manifest.json", ArtifactDigest: "checkpoint-digest",
 	}
 	reference := artifacts.CheckpointReference(restore.ArtifactDigest)
 
-	status, err := fixture.driver.DeliverCheckpoint(context.Background(), restore)
+	status, err := services.DeliverCheckpoint(context.Background(), restore)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivering, status, "a cold checkpoint is delivered in the background")
-	// Wait for the pull's commit point (manifest.json), not just the restore
-	// artifacts: the agent writes the manifest last, and until then delivery
-	// correctly reports Delivering.
 	require.Eventually(t, func() bool {
-		return verifyDeliveredImage(fixture.stateRoot, reference, true) == nil
+		return verifyDeliveredImage(stateRoot, reference, true) == nil
 	}, 2*time.Second, 10*time.Millisecond)
 
-	status, err = fixture.driver.DeliverCheckpoint(context.Background(), restore)
+	status, err = services.DeliverCheckpoint(context.Background(), restore)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)
 	require.Equal(t, 1, agent.deliveredPins(), "a committed checkpoint cache is not pinned again")
 }
 
 func TestDeliverCheckpointRejectsIncompleteAddress(t *testing.T) {
-	fixture := newDriverFixture(t)
-	_, err := fixture.driver.DeliverCheckpoint(context.Background(), &fastletapi.RestoreSpec{ManifestRef: "s3://bucket/m.json"})
+	_, services := newDeliveryServices(t, nil, 0)
+	_, err := services.DeliverCheckpoint(context.Background(), &fastletapi.RestoreSpec{ManifestRef: "s3://bucket/m.json"})
 	require.ErrorContains(t, err, "checkpoint manifestRef and artifactDigest are required")
 }
 

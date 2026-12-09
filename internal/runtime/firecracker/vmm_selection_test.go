@@ -31,49 +31,57 @@ func vmmTestBundle(t *testing.T) string {
 
 func TestManagedVMMSelectionsRemainPerInstance(t *testing.T) {
 	root := vmmTestBundle(t)
-	d := &Driver{config: runtimecatalog.FirecrackerConfig{VMMDir: root, BinaryPath: "/legacy/firecracker", JailerPath: "/legacy/jailer"}, fcVersion: "1.16.1"}
+	store := NewArtifactStore(ArtifactStoreConfig{
+		Config:                  runtimecatalog.FirecrackerConfig{VMMDir: root, BinaryPath: "/legacy/firecracker", JailerPath: "/legacy/jailer"},
+		FixedFirecrackerVersion: func() string { return "1.16.1" },
+	})
 	for _, version := range []string{"1.16.1", "1.17.0"} {
 		t.Run(version, func(t *testing.T) {
 			t.Parallel()
-			selected, err := d.selectVMM(t.Context(), version)
+			selected, err := store.selectVMM(t.Context(), version)
 			require.NoError(t, err)
-			require.Equal(t, version, d.selectionVersion(selected))
+			require.Equal(t, version, store.selectionVersion(selected))
 			require.Equal(t, filepath.Join(root, "versions", version, "jailer"), selected.JailerPath)
 			directory := t.TempDir()
 			require.NoError(t, saveState(directory, &SandboxState{VMM: selected, Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: version}}}))
 			state, err := loadState(directory)
 			require.NoError(t, err)
 			require.Equal(t, selected, state.VMM, "restart must retain the original selection")
-			require.Equal(t, "/legacy/firecracker", d.config.BinaryPath)
+			require.Equal(t, "/legacy/firecracker", store.cfg.Config.BinaryPath)
 		})
 	}
 }
 
 func TestPreparedVMMRequiresMatchingCLISelection(t *testing.T) {
 	root := vmmTestBundle(t)
-	d := &Driver{config: runtimecatalog.FirecrackerConfig{VMMDir: root, StateRoot: t.TempDir()}}
-	manifest := artifacts.VMManifest{Compatibility: artifacts.SnapshotCompatibility{FirecrackerVersion: "1.17.0"}}
-	selected, err := d.selectVMM(t.Context(), "1.17.0")
+	stateRoot := t.TempDir()
+	ociRoot := ociRootForPod(stateRoot, "")
+	store := NewArtifactStore(ArtifactStoreConfig{
+		Config:  runtimecatalog.FirecrackerConfig{VMMDir: root, StateRoot: stateRoot},
+		OCIRoot: ociRoot,
+	})
+	selected, err := store.selectVMM(t.Context(), "1.17.0")
 	require.NoError(t, err)
-	dir := filepath.Join(d.ociRoot(), "sandboxes", "vm")
+	dir := filepath.Join(ociRoot, "sandboxes", "vm")
 	require.NoError(t, os.MkdirAll(dir, 0755))
 	for _, version := range []string{"1.16.1", "1.17.0"} {
-		selected.Version = version
-		raw, err := json.Marshal(map[string]any{"vmm": selected})
+		candidate := *selected
+		candidate.Version = version
+		raw, err := json.Marshal(map[string]any{"vmm": &candidate})
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "state.json"), raw, 0600))
-		_, err = d.preparedVMM(t.Context(), "vm", manifest)
+		err = verifyPreparedOCIVMM(ociRoot, "vm", selected)
 		if version == "1.17.0" {
 			require.NoError(t, err)
 		} else {
 			require.ErrorContains(t, err, "disagrees")
 		}
 	}
-	_, err = d.selectVMM(t.Context(), "")
+	_, err = store.selectVMM(t.Context(), "")
 	require.ErrorContains(t, err, "no Firecracker version")
-	_, err = d.selectVMM(t.Context(), "1.16.2")
+	_, err = store.selectVMM(t.Context(), "1.16.2")
 	require.ErrorContains(t, err, "unavailable")
-	args := d.fsbArgs()
+	args := buildFSBArgs(stateRoot, ociRoot, root, "", false)
 	require.Contains(t, args, "--vmm-dir")
 	require.NotContains(t, args, "--firecracker")
 }
@@ -95,13 +103,15 @@ func TestManagedRootfsCaptureVersionGate(t *testing.T) {
 
 func TestManagedVMMUnavailableIsArtifactMismatch(t *testing.T) {
 	root := vmmTestBundle(t)
-	d := &Driver{config: runtimecatalog.FirecrackerConfig{VMMDir: root, StateRoot: t.TempDir()}}
-	_, err := d.selectVMM(t.Context(), "1.15.0")
+	store := NewArtifactStore(ArtifactStoreConfig{
+		Config: runtimecatalog.FirecrackerConfig{VMMDir: root, StateRoot: t.TempDir()},
+	})
+	_, err := store.selectVMM(t.Context(), "1.15.0")
 	require.ErrorIs(t, err, ErrIncompatibleArtifact)
 	require.ErrorIs(t, err, firecrackervmm.ErrVersionUnavailable)
 	// A broken installation is a runtime fault, not an artifact mismatch.
 	require.NoError(t, os.Remove(filepath.Join(root, "versions", "1.17.0", "firecracker")))
-	_, err = d.selectVMM(t.Context(), "1.17.0")
+	_, err = store.selectVMM(t.Context(), "1.17.0")
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIncompatibleArtifact)
 }
@@ -112,24 +122,45 @@ func TestManagedVMMUnavailableIsArtifactMismatch(t *testing.T) {
 // last) is a pull in flight: it must report ErrImageNotReady so the boot
 // worker retries, never a raw ENOENT that fails the Sandbox for good.
 func TestSelectCachedVMMUncommittedManifestIsNotReady(t *testing.T) {
-	d := &Driver{config: runtimecatalog.FirecrackerConfig{VMMDir: vmmTestBundle(t), StateRoot: t.TempDir()}}
+	stateRoot := t.TempDir()
+	doc := newTestVMManifest()
+	store := NewArtifactStore(ArtifactStoreConfig{
+		Config: runtimecatalog.FirecrackerConfig{VMMDir: vmmTestBundle(t), StateRoot: stateRoot},
+		HostCPUIdentity: func() artifacts.CPUIdentity {
+			return artifacts.CPUIdentity{
+				Vendor:   doc.Compatibility.Vendor,
+				Family:   doc.Compatibility.CPUFamily,
+				Model:    doc.Compatibility.CPUModel,
+				Stepping: doc.Compatibility.CPUStepping,
+			}
+		},
+	})
 	image := "example.com/app:v1"
-	dir := filepath.Join(d.config.StateRoot, imageCacheDir, imageKey(image))
+	dir := filepath.Join(stateRoot, imageCacheDir, imageKey(image))
 	require.NoError(t, writeRestoreArtifacts(dir))
 
-	_, err := d.selectCachedVMM(t.Context(), image)
+	loaded, err := loadAndValidateNativeManifest(stateRoot, image, fastletapi.RuntimeSandboxConfig{}, false)
+	require.NoError(t, err)
+	_, err = store.native.validateNativeVMMAndCompat(t.Context(), image, loaded.manifest, loaded.present)
 	require.ErrorIs(t, err, ErrImageNotReady)
 
-	require.NoError(t, commitTestManifest(dir))
-	selected, err := d.selectCachedVMM(t.Context(), image)
+	payload, err := json.Marshal(doc)
 	require.NoError(t, err)
-	require.Equal(t, "1.16.1", d.selectionVersion(selected))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, artifacts.VMManifestName), payload, 0o640))
+	loaded, err = loadAndValidateNativeManifest(stateRoot, image, fastletapi.RuntimeSandboxConfig{}, false)
+	require.NoError(t, err)
+	selected, err := store.native.validateNativeVMMAndCompat(t.Context(), image, loaded.manifest, loaded.present)
+	require.NoError(t, err)
+	require.Equal(t, "1.16.1", store.selectionVersion(selected))
 }
 
 func TestManagedNativeRootfsUsesManifestVMM(t *testing.T) {
 	root := vmmTestBundle(t)
 	stateRoot := t.TempDir()
-	d := &Driver{config: runtimecatalog.FirecrackerConfig{VMMDir: root, BinaryPath: "/legacy/firecracker", StateRoot: stateRoot}, fcVersion: "1.16.1"}
+	store := NewArtifactStore(ArtifactStoreConfig{
+		Config:                  runtimecatalog.FirecrackerConfig{VMMDir: root, BinaryPath: "/legacy/firecracker", StateRoot: stateRoot},
+		FixedFirecrackerVersion: func() string { return "1.16.1" },
+	})
 	m := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 256, RootfsSizeMiB: 1, RootfsDriveID: "rootfs", RootfsDrivePath: "rootfs.img"}, "vmlinux.bin", "", artifacts.CPUTemplateNone)
 	m.Platform = &artifacts.VMPlatform{SnapshotMode: "rootfsOnly"}
 	m.Kernel.Cmdline = "root=/dev/vda rw"
@@ -140,7 +171,11 @@ func TestManagedNativeRootfsUsesManifestVMM(t *testing.T) {
 	path := cachedManifestPath(stateRoot, "native")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
 	require.NoError(t, os.WriteFile(path, raw, 0600))
-	require.NoError(t, d.validateRestoreCompatibility(stateRoot, "native"))
+	loaded, err := loadAndValidateNativeManifest(stateRoot, "native", fastletapi.RuntimeSandboxConfig{}, false)
+	require.NoError(t, err)
+	_, err = store.native.validateNativeVMMAndCompat(t.Context(), "native", loaded.manifest, loaded.present)
+	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(filepath.Join(root, "versions", "1.17.0")))
-	require.Error(t, d.validateRestoreCompatibility(stateRoot, "native"))
+	_, err = store.native.validateNativeVMMAndCompat(t.Context(), "native", loaded.manifest, loaded.present)
+	require.Error(t, err)
 }

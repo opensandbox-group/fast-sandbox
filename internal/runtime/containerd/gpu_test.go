@@ -103,14 +103,25 @@ func TestGPURecoveryDoesNotCheckAnOldOwnerAgainstADifferentDaemon(t *testing.T) 
 	require.ErrorContains(t, driver.verifyGPUOwnerAbsent(context.Background(), gpu.Lease{Endpoint: "/other/containerd.sock"}), "different containerd endpoint")
 }
 
+func closeTestGPURuntime(t *testing.T, driver *BackendRuntime) {
+	t.Helper()
+	if driver.client != nil {
+		require.NoError(t, driver.client.Close())
+	}
+	if driver.gpuManager != nil {
+		require.NoError(t, driver.gpuManager.Close())
+	}
+}
+
 func TestGPUFailedCreateReleasesLeaseForNextAttempt(t *testing.T) {
 	driver := newTestContainerdRuntime()
 	driver.fastletPodUID = "pod-a"
+	driver.ownerAnchorRoot = t.TempDir()
 	driver.gpuCgroupRoot = emptyGPUCgroup(t)
 	var err error
 	driver.gpuManager, err = gpu.New(t.TempDir(), []string{testGPUUUID}, 1, driver.fastletPodUID, driver.containerdNamespace(), driver.gpuRuntimeEndpoint())
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	t.Cleanup(func() { closeTestGPURuntime(t, driver) })
 	tasks := &orphanGPUTaskClient{}
 	driver.client, err = containerd.New("", containerd.WithServices(
 		containerd.WithContainerStore(&missingGPUContainerStore{}), containerd.WithTaskClient(tasks),
@@ -125,7 +136,7 @@ func TestGPUFailedCreateReleasesLeaseForNextAttempt(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err = driver.EnsureSandbox(ctx, input)
-	require.ErrorIs(t, err, fastletnetwork.ErrNoCleanSlot)
+	require.ErrorIs(t, err, context.Canceled)
 
 	input.Sandbox.Identity.AssignmentAttempt++
 	input.Sandbox.Identity.RuntimeInstanceID = "runtime-b"
@@ -146,6 +157,7 @@ func TestGPUCleanupRetainsLeaseUntilOrphanTaskIsAbsent(t *testing.T) {
 			ctx := context.Background()
 			driver := newTestContainerdRuntime()
 			driver.fastletPodUID = "pod-a"
+			driver.ownerAnchorRoot = t.TempDir()
 			driver.gpuCgroupRoot = emptyGPUCgroup(t)
 			driver.podCgroup = &podcgroup.Layout{Version: podcgroup.VersionV2, PodPath: "/kubepods/podb"}
 			leaseNamespace := driver.containerdNamespace()
@@ -174,11 +186,11 @@ func TestGPUCleanupRetainsLeaseUntilOrphanTaskIsAbsent(t *testing.T) {
 				containerd.WithSnapshotters(map[string]snapshots.Snapshotter{driver.snapshotter(): &missingGPUSnapshotter{}}),
 			))
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, driver.Close()) })
+			t.Cleanup(func() { closeTestGPURuntime(t, driver) })
 
 			cleanup := func() error { return driver.recoverGPUs(ctx, nil) }
 			if path == "delete" {
-				cleanup = func() error { return driver.DeleteSandbox(ctx, sandboxID) }
+				cleanup = func() error { return driver.DeleteSandbox(ctx, identity) }
 			}
 
 			require.ErrorContains(t, cleanup(), "orphan task")
@@ -213,6 +225,7 @@ func TestGPUCleanupRetainsLeaseUntilOrphanTaskIsAbsent(t *testing.T) {
 func TestGPUReclaimsDisjointForeignLeaseAfterOwnerExits(t *testing.T) {
 	driver := newTestContainerdRuntime()
 	driver.fastletPodUID = "pod-b"
+	driver.ownerAnchorRoot = t.TempDir()
 	driver.gpuCgroupRoot = emptyGPUCgroup(t)
 	journal := t.TempDir()
 	old, err := gpu.New(journal, []string{testGPUUUID}, 1, "pod-a", driver.containerdNamespace(), driver.gpuRuntimeEndpoint())
@@ -227,16 +240,15 @@ func TestGPUReclaimsDisjointForeignLeaseAfterOwnerExits(t *testing.T) {
 		containerd.WithContainerStore(&missingGPUContainerStore{}), containerd.WithTaskClient(&orphanGPUTaskClient{}),
 	))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	t.Cleanup(func() { closeTestGPURuntime(t, driver) })
 
-	require.ErrorContains(t, driver.DeleteSandbox(t.Context(), identity.SandboxUID), "active Fastlet owner")
 	replacement := identity
 	replacement.FastletPodUID, replacement.RuntimeInstanceID, replacement.InstanceGeneration = "pod-b", "runtime-b", 2
+	require.ErrorContains(t, driver.DeleteSandbox(t.Context(), replacement), "active Fastlet owner")
 	require.ErrorContains(t, driver.reclaimStaleGPULease(t.Context(), replacement), "active Fastlet owner")
 	require.NoError(t, old.Close())
-	require.NoError(t, driver.DeleteSandbox(t.Context(), identity.SandboxUID))
-	identity.FastletPodUID, identity.RuntimeInstanceID, identity.InstanceGeneration = "pod-b", "runtime-b", 2
-	allocation, err := driver.gpuManager.Acquire(identity)
+	require.NoError(t, driver.DeleteSandbox(t.Context(), replacement))
+	allocation, err := driver.gpuManager.Acquire(replacement)
 	require.NoError(t, err)
 	require.Equal(t, []string{gpu.ResourceName + "=" + otherGPUUUID}, allocation.Devices)
 }
@@ -252,11 +264,12 @@ func TestGPURecoveryReclaimsLeaseSplitAcrossReplacementFastlets(t *testing.T) {
 	require.NoError(t, old.Close())
 
 	tasks := &orphanGPUTaskClient{tasks: []*tasktypes.Process{{ID: identity.SandboxUID}}}
-	var replacements []*Driver
+	var replacements []*BackendRuntime
 	for i, id := range ids {
 		driver := newTestContainerdRuntime()
 		driver.config.Namespace = "k8s.io"
 		driver.fastletPodUID = fmt.Sprintf("replacement-%d", i)
+		driver.ownerAnchorRoot = t.TempDir()
 		driver.gpuCgroupRoot = emptyGPUCgroup(t)
 		driver.gpuManager, err = gpu.New(journal, []string{id}, 1, driver.fastletPodUID, driver.containerdNamespace(), driver.gpuRuntimeEndpoint())
 		require.NoError(t, err)
@@ -264,7 +277,7 @@ func TestGPURecoveryReclaimsLeaseSplitAcrossReplacementFastlets(t *testing.T) {
 			containerd.WithContainerStore(&missingGPUContainerStore{}), containerd.WithTaskClient(tasks),
 		))
 		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, driver.Close()) })
+		t.Cleanup(func() { closeTestGPURuntime(t, driver) })
 		replacements = append(replacements, driver)
 	}
 	for _, driver := range replacements {
@@ -452,6 +465,7 @@ func TestGPUNewTaskTimeoutRetainsLeaseUntilCgroupDrains(t *testing.T) {
 	driver := newTestContainerdRuntime()
 	driver.config.Namespace = "k8s.io"
 	driver.fastletPodUID = "pod-a"
+	driver.ownerAnchorRoot = t.TempDir()
 	driver.gpuCgroupRoot = cgroupRoot
 	driver.gpuManager = manager
 	driver.client, err = containerd.New("", containerd.WithDefaultRuntime("io.containerd.runc.v2"), containerd.WithServices(
@@ -460,7 +474,7 @@ func TestGPUNewTaskTimeoutRetainsLeaseUntilCgroupDrains(t *testing.T) {
 		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
 	))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
 
 	identity := fastletapi.SandboxIdentity{
 		SandboxUID: "gpu-timeout-sb", FastletPodUID: "pod-a", RuntimeInstanceID: "runtime-1",
@@ -485,13 +499,13 @@ func TestGPUNewTaskTimeoutRetainsLeaseUntilCgroupDrains(t *testing.T) {
 	require.True(t, logCloser.closed)
 
 	// Cleanup must fail closed and retain the GPU lease while cgroup reports populated 1.
-	err = driver.DeleteSandboxForIdentity(t.Context(), identity)
+	err = driver.DeleteSandbox(t.Context(), identity)
 	require.ErrorContains(t, err, "is populated or its population is unknown")
 	require.False(t, manager.Available(), "GPU lease must remain held while residual processes exist")
 
 	// Once the residual process exits (populated 0), retry converges and frees the GPU for reuse.
 	require.NoError(t, os.WriteFile(eventsPath, []byte("populated 0\nfrozen 0\n"), 0o600))
-	require.NoError(t, driver.DeleteSandboxForIdentity(t.Context(), identity))
+	require.NoError(t, driver.DeleteSandbox(t.Context(), identity))
 	require.True(t, manager.Available())
 
 	nextIdentity := fastletapi.SandboxIdentity{

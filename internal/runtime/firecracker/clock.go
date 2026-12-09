@@ -49,33 +49,33 @@ func resumeSourceManifest(stateRoot, ociRoot string, state *SandboxState) (artif
 // budget.
 var clockSyncTimeout = 10 * time.Second
 
-func (d *Driver) syncGuestClock(ctx context.Context, state *SandboxState, manifest artifacts.VMManifest, client *Client) {
-	if state == nil || state.PID == 0 || manifest.GuestControl == nil {
-		return
+func syncGuestClockForVM(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error {
+	if pid <= 0 || guestControl == nil || client == nil {
+		return nil
 	}
 	// Derive before any I/O: the budget must cover the config lookup too.
 	ctx, cancel := context.WithTimeout(ctx, clockSyncTimeout)
 	defer cancel()
-	sandboxID := state.Config.Identity.SandboxUID
-	guest, err := resolveCaptureGuest(ctx, state, manifest, client)
+	guest, err := resolveCaptureGuestByPID(ctx, pid, guestControl, client)
 	if err != nil {
 		klog.InfoS("guest clock sync unavailable; guest keeps the snapshot clock",
 			"sandboxID", sandboxID, "err", err)
-		return
+		return err
 	}
 	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: "capabilities"})
 	if err != nil {
 		klog.InfoS("guest clock sync skipped; guest control did not answer",
 			"sandboxID", sandboxID, "err", err)
-		return
+		return err
 	}
 	response, err := guest.SetTime(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch}, time.Now())
 	if err != nil {
 		// Helpers predating settime land here; rebuild the template.
 		klog.InfoS("guest clock sync failed; guest keeps the snapshot clock",
 			"sandboxID", sandboxID, "helperVersion", caps.HelperVersion, "err", err)
-		return
+		return err
 	}
 	klog.V(2).InfoS("guest clock synced to host", "sandboxID", sandboxID,
 		"guestTimeUnixNano", response.TimeUnixNano, "hostTimeUnixNano", time.Now().UnixNano())
+	return nil
 }

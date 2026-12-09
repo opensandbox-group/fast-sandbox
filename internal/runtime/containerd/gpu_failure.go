@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"fast-sandbox/internal/fastlet/podcgroup"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -21,18 +22,7 @@ const (
 	gpuFailedPhase  = "runtime-failed"
 )
 
-// SandboxRuntimeExited is used by Fastlet's heartbeat failure handler. A
-// transient containerd error or a live sandbox with an exited child is not an exit.
-func (r *Driver) SandboxRuntimeExited(sandboxID string) bool {
-	if r.gpuManager == nil || r.client == nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), waitStopTimeout)
-	defer cancel()
-	return r.gpuTaskExited(r.withNamespace(ctx), sandboxID)
-}
-
-func (r *Driver) gpuTaskExited(ctx context.Context, sandboxID string) bool {
+func (r *BackendRuntime) gpuTaskExited(ctx context.Context, sandboxID string) bool {
 	response, err := r.client.TaskService().Get(ctx, &tasksapi.GetRequest{ContainerID: sandboxID})
 	return errdefs.IsNotFound(err) || status.Code(err) == codes.NotFound ||
 		(err == nil && response.GetProcess().GetStatus() == tasktypes.Status_STOPPED)
@@ -40,21 +30,21 @@ func (r *Driver) gpuTaskExited(ctx context.Context, sandboxID string) bool {
 
 // SupportsLiveTerminalFailure reports false because containerd only persists
 // terminal failure records after confirming a GPU task has already exited.
-func (r *Driver) SupportsLiveTerminalFailure() bool {
+func (r *BackendRuntime) SupportsLiveTerminalFailure() bool {
 	return false
 }
 
 // RecordTerminalFailure retains the failed identity for Controller acknowledgement
 // before returning any resource that a new Sandbox can use.
-func (r *Driver) RecordTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string) error {
+func (r *BackendRuntime) RecordTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string) error {
 	return r.recordGPUFailure(ctx, identity, message, false)
 }
 
-func (r *Driver) recordGPUFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string, recovering bool) error {
+func (r *BackendRuntime) recordGPUFailure(ctx context.Context, identity fastletapi.SandboxIdentity, message string, recovering bool) error {
 	if r.gpuManager == nil {
 		return runtimecontract.ErrUnsupportedRuntime
 	}
-	metadata, err := r.InspectSandbox(ctx, identity.SandboxUID)
+	metadata, _, err := r.inspectSandboxByID(ctx, identity.SandboxUID)
 	if err != nil {
 		return err
 	}
@@ -91,10 +81,10 @@ func (r *Driver) recordGPUFailure(ctx context.Context, identity fastletapi.Sandb
 	return err
 }
 
-func (r *Driver) CleanupTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+func (r *BackendRuntime) CleanupTerminalFailure(ctx context.Context, identity fastletapi.SandboxIdentity) error {
 	ctx, cancel := context.WithTimeout(ctx, defaultOperationTimeout)
 	defer cancel()
-	metadata, err := r.InspectSandbox(ctx, identity.SandboxUID)
+	metadata, _, err := r.inspectSandboxByID(ctx, identity.SandboxUID)
 	if err != nil {
 		return err
 	}
@@ -108,14 +98,14 @@ func (r *Driver) CleanupTerminalFailure(ctx context.Context, identity fastletapi
 	if hasLease && !lease.MatchesOwner(identity) {
 		return errors.New("GPU terminal cleanup lease belongs to another runtime instance")
 	}
-	ctx = r.withNamespace(ctx)
-	container, err := r.client.LoadContainer(ctx, identity.SandboxUID)
+	nsCtx := r.withNamespace(ctx)
+	container, err := r.client.LoadContainer(nsCtx, identity.SandboxUID)
 	if err != nil {
 		return err
 	}
 	// Keep the failed container record; only its task may still hold a GPU.
-	cleanupErrs := deleteContainerdTask(ctx, containerdDeleteContainerAdapter{container: container}, identity.SandboxUID, waitStopTimeout)
-	if err := r.verifyGPUTaskAndProcessesAbsent(ctx, identity, r.containerdNamespace()); err != nil {
+	cleanupErrs := deleteContainerdTask(nsCtx, containerdDeleteContainerAdapter{container: container}, identity.SandboxUID, waitStopTimeout)
+	if err := r.verifyGPUTaskAndProcessesAbsent(nsCtx, identity, r.containerdNamespace()); err != nil {
 		return errors.Join(append(cleanupErrs, err)...)
 	}
 	if hasLease {
@@ -123,10 +113,35 @@ func (r *Driver) CleanupTerminalFailure(ctx context.Context, identity fastletapi
 			return err
 		}
 	}
-	return r.removeSandboxResources(ctx, identity.SandboxUID, &identity, false)
+	if r.podCgroup != nil {
+		if err := r.podCgroup.RemoveSandboxGroups(podcgroup.HostRoot, identity.SandboxUID); err != nil {
+			return fmt.Errorf("remove Sandbox cgroup: %w", err)
+		}
+	}
+	var infraErr error
+	if r.infraMgr != nil {
+		if err := r.infraMgr.RemoveInstance(&fastletapi.RuntimeSandboxConfig{Identity: identity}); err != nil {
+			infraErr = fmt.Errorf("remove Infra instance state: %w", err)
+		}
+	}
+	var networkErr error
+	if slot, hasSlot := r.lookupNetworkSlot(identity.SandboxUID); hasSlot {
+		if !r.slotOwnerMatchesIdentity(slot.Owner, identity) {
+			networkErr = fmt.Errorf("network slot %q is owned by another runtime instance", slot.ID)
+		} else if err := r.networkManager.Release(ctx, slot.Owner); err != nil {
+			networkErr = fmt.Errorf("release network slot: %w", err)
+		}
+	}
+	if err := errors.Join(infraErr, networkErr); err != nil {
+		return err
+	}
+	// Remove the owner anchor once physical resources are released so restart
+	// recovery does not mistake the preserved gpuFailedPhase container for an
+	// unfinished teardown.
+	return r.anchorStore().remove(identity.SandboxUID)
 }
 
-func (r *Driver) recoverGPUTerminalFailures(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.ResourceRecoveryOwnerRetirer) error {
+func (r *BackendRuntime) recoverGPUTerminalFailures(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.RetireOwner) error {
 	if r.gpuManager == nil {
 		return nil
 	}
@@ -148,8 +163,9 @@ func (r *Driver) recoverGPUTerminalFailures(ctx context.Context, managed []*Sand
 			return fmt.Errorf("record failed GPU runtime %q: %w", identity.SandboxUID, err)
 		}
 		metadata.Phase = gpuFailedPhase
+		metadata.RuntimeMessage = message
 		if retireOwner != nil {
-			if err := retireOwner(ctx, metadata); err != nil {
+			if err := retireOwner(ctx, r.projectSandbox(metadata, false)); err != nil {
 				return err
 			}
 		}

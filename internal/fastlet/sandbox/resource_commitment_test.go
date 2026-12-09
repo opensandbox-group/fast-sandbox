@@ -111,12 +111,12 @@ func TestResourceCommitmentReservationAndCommit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			runtime := newAdmissionRuntime()
 			config, profile := resourceAwareAdmissionConfig(5, "4", "12Gi")
-			var driver RuntimeDriver = runtime
+			var driver runtimecontract.SandboxRuntime = runtime
 			deliveryRelease, releaseDelivery := commitmentBarrier(t)
 			if cold {
 				driver = &commitmentImageRuntime{admissionRuntime: runtime, deliveryRelease: deliveryRelease}
 			}
-			m, err := NewSandboxManagerWithConfig(driver, config)
+			m, err := newTestSandboxManagerWithConfig(driver, config)
 			require.NoError(t, err)
 			if !cold {
 				_, err = m.CreateSandbox(t.Context(), resourceAwareRequestWithLimits("existing", profile, "1", "2Gi"))
@@ -309,7 +309,7 @@ func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	publisher := &admissionRoutePublisher{removeError: errors.New("injected route withdrawal failure")}
 	config, profile := resourceAwareAdmissionConfig(5, "4", "12Gi")
 	config.ActionManager, config.RoutePublisher = actions, publisher
-	m, err := NewSandboxManagerWithConfig(runtime, config)
+	m, err := newTestSandboxManagerWithConfig(runtime, config)
 	require.NoError(t, err)
 	req := resourceAwareRequest("strict-owner", profile)
 	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: "{}"}}
@@ -377,7 +377,7 @@ func TestResourceCommitmentRuntimeFailure(t *testing.T) {
 			entered := make(chan struct{}, 1)
 			release, finish := commitmentBarrier(t)
 			runtime := newAdmissionRuntime()
-			var driver RuntimeDriver = runtime
+			var driver runtimecontract.SandboxRuntime = runtime
 			durableRuntime := &terminalFailureBarrierRuntime{
 				terminalFailureMockRuntime: &terminalFailureMockRuntime{MockRuntime: NewMockRuntime()},
 				cleanupEntered:             entered, cleanupRelease: release,
@@ -449,7 +449,7 @@ func TestResourceCommitmentStartupRecoveryCannotOverwritePendingDelete(t *testin
 
 	waitForCommitmentPhase(t, m, old.Identity.SandboxUID, "")
 	checkResourceCommitments(t, m, "0", "0", true)
-	_, err = runtime.InspectSandbox(t.Context(), old.Identity.SandboxUID)
+	_, err = runtime.InspectSandbox(t.Context(), old.Identity)
 	require.ErrorIs(t, err, ErrSandboxNotFound)
 
 	next := resourceAwareRequestWithLimits(old.Identity.SandboxUID, profile, "3", "8Gi")
@@ -485,7 +485,7 @@ func TestResourceCommitmentStartupRecoveryCannotOverwritePendingCreate(t *testin
 	}
 	require.ErrorContains(t, recoveryErr, "startup recovery")
 	checkResourceCommitments(t, m, "1", "5Gi", true)
-	persisted, err := runtime.InspectSandbox(t.Context(), old.Identity.SandboxUID)
+	persisted, err := runtime.InspectSandbox(t.Context(), old.Identity)
 	require.NoError(t, err)
 	require.Equal(t, old.Identity.RuntimeInstanceID, persisted.Config.Identity.RuntimeInstanceID)
 	existing, err := m.CreateSandbox(t.Context(), old)
@@ -499,7 +499,7 @@ func TestResourceCommitmentRecoverAndRemoveInvalidLimits(t *testing.T) {
 	runtime := &recoveryAdmissionRuntime{admissionRuntime: base}
 	config, profile := resourceAwareAdmissionConfig(8, "4", "12Gi")
 	config.RecoverOnStart = true
-	m, err := NewSandboxManagerWithConfig(runtime, config)
+	m, err := newTestSandboxManagerWithConfig(runtime, config)
 	require.NoError(t, err)
 	live := commitmentMetadata(resourceAwareRequestWithLimits("live", profile, "3", "3Gi"), sandboxStateRunning)
 	badCPU := commitmentMetadata(resourceAwareRequest("bad-cpu", profile), sandboxStateRunning)
@@ -518,8 +518,8 @@ func TestResourceCommitmentRecoverAndRemoveInvalidLimits(t *testing.T) {
 		base.sandboxes[record.Config.Identity.SandboxUID] = record
 	}
 	base.mu.Unlock()
-	runtime.recoverFn = func(ctx context.Context, _ []*SandboxMetadata, _ runtimecontract.ResourceRecoveryOwnerRetirer) error {
-		return base.DeleteSandbox(ctx, cleaned.Config.Identity.SandboxUID)
+	runtime.recoverFn = func(ctx context.Context, _ []*runtimecontract.Sandbox, _ runtimecontract.RetireOwner) error {
+		return base.DeleteSandbox(ctx, cleaned.Config.Identity)
 	}
 	// Only the final inventory contributes new commitments.
 	require.NoError(t, m.Recover(t.Context()))

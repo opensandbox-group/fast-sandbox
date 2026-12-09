@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,14 +21,15 @@ func TestPinBootKernelCachesByFileIdentityAndIsolatesMutation(t *testing.T) {
 	source := filepath.Join(t.TempDir(), "vmlinux-6.1")
 	require.NoError(t, os.WriteFile(source, []byte("kernel-v1"), 0o600))
 
-	d := &Driver{}
+	var mu sync.RWMutex
+	var cache map[string]cachedKernel
 	target1 := filepath.Join(stateRoot, "boot-1")
-	sum1, err := d.pinBootKernel(stateRoot, source, target1)
+	sum1, err := pinBootKernelCached(&mu, &cache, stateRoot, source, target1)
 	require.NoError(t, err)
 	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte("kernel-v1"))), sum1)
 
 	target2 := filepath.Join(stateRoot, "boot-2")
-	sum2, err := d.pinBootKernel(stateRoot, source, target2)
+	sum2, err := pinBootKernelCached(&mu, &cache, stateRoot, source, target2)
 	require.NoError(t, err)
 	require.Equal(t, sum1, sum2)
 
@@ -38,7 +40,7 @@ func TestPinBootKernelCachesByFileIdentityAndIsolatesMutation(t *testing.T) {
 	require.True(t, os.SameFile(info1, info2), "warm hits must hard-link the cached immutable inode")
 
 	// Existing target must not be overwritten.
-	_, err = d.pinBootKernel(stateRoot, source, target1)
+	_, err = pinBootKernelCached(&mu, &cache, stateRoot, source, target1)
 	require.ErrorIs(t, err, os.ErrExist)
 
 	// In-place source mutation must not alter previously pinned targets, and the
@@ -49,7 +51,7 @@ func TestPinBootKernelCachesByFileIdentityAndIsolatesMutation(t *testing.T) {
 	require.Equal(t, "kernel-v1", string(raw1))
 
 	target3 := filepath.Join(stateRoot, "boot-3")
-	sum3, err := d.pinBootKernel(stateRoot, source, target3)
+	sum3, err := pinBootKernelCached(&mu, &cache, stateRoot, source, target3)
 	require.NoError(t, err)
 	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte("kernel-v2-updated"))), sum3)
 	raw3, err := os.ReadFile(target3)
@@ -71,9 +73,10 @@ func TestPinBootKernelReplacesCorruptExistingDigestCacheEntry(t *testing.T) {
 	cachedPath := filepath.Join(cacheDir, wantSum)
 	require.NoError(t, os.WriteFile(cachedPath, []byte("corrupt-kernel-bytes"), 0o444))
 
-	d := &Driver{}
+	var mu sync.RWMutex
+	var cache map[string]cachedKernel
 	target := filepath.Join(stateRoot, "boot-after-restart")
-	gotSum, err := d.pinBootKernel(stateRoot, source, target)
+	gotSum, err := pinBootKernelCached(&mu, &cache, stateRoot, source, target)
 	require.NoError(t, err)
 	require.Equal(t, wantSum, gotSum)
 
@@ -88,9 +91,10 @@ func TestPinBootKernelReplacesCorruptExistingDigestCacheEntry(t *testing.T) {
 	// A subsequent restart finding a valid cached file reuses its existing inode.
 	healedInfo, err := os.Stat(cachedPath)
 	require.NoError(t, err)
-	d2 := &Driver{}
+	var mu2 sync.RWMutex
+	var cache2 map[string]cachedKernel
 	target2 := filepath.Join(stateRoot, "boot-second-restart")
-	gotSum2, err := d2.pinBootKernel(stateRoot, source, target2)
+	gotSum2, err := pinBootKernelCached(&mu2, &cache2, stateRoot, source, target2)
 	require.NoError(t, err)
 	require.Equal(t, wantSum, gotSum2)
 	target2Info, err := os.Stat(target2)
@@ -99,12 +103,12 @@ func TestPinBootKernelReplacesCorruptExistingDigestCacheEntry(t *testing.T) {
 }
 
 func TestBootCompatibilityReusesSelectedVMMVersionWithoutExec(t *testing.T) {
-	d := &Driver{}
+	store := NewArtifactStore(ArtifactStoreConfig{})
 	selected := &firecrackervmm.Selection{
 		Version:    "1.17.0",
 		BinaryPath: "/nonexistent/must-not-exec/firecracker",
 	}
-	compat := d.bootCompatibility(selected)
+	compat := store.bootCompatibility(selected)
 	require.Equal(t, artifacts.HostCPUArch(), compat.CPUArch)
 	require.Equal(t, artifacts.CPUTemplateNone, compat.CPUTemplate)
 	require.Equal(t, "1.17.0", compat.FirecrackerVersion)

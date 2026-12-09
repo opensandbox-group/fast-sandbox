@@ -59,34 +59,35 @@ func TestLocalCacheRejectsIncompleteManifest(t *testing.T) {
 	manifest := cachedManifestPath(root, image)
 	require.NoError(t, os.WriteFile(manifest, []byte(`{"format":"overlaybd"}`), 0640))
 	require.ErrorIs(t, verifyRestorableImage(root, image), ErrInvalidConfig)
-	driver := &Driver{config: firecrackerConfigForTest(t, root)}
-	require.ErrorIs(t, driver.PullImage(context.Background(), image), ErrInvalidConfig)
+	cfg := firecrackerConfigForTest(t, root)
+	services := newFirecrackerBackendServices(BackendConfig{}, cfg, "")
+	require.ErrorIs(t, services.PullImage(context.Background(), image), ErrInvalidConfig)
 
 	// The supported native cache remains usable without a runtime-agent.
 	raw, err := json.Marshal(testManifestDocument(t))
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(manifest, raw, 0640))
 	require.NoError(t, verifyRestorableImage(root, image))
-	require.NoError(t, driver.PullImage(context.Background(), image))
+	require.NoError(t, services.PullImage(context.Background(), image))
 }
 
 func TestListCachedImagesAndDriverSurfaces(t *testing.T) {
 	root := t.TempDir()
-	driver := &Driver{config: firecrackerConfigForTest(t, root)}
+	services := newFirecrackerBackendServices(BackendConfig{}, firecrackerConfigForTest(t, root), "")
 
-	images, err := driver.ListImages(context.Background())
+	images, err := services.ListImages(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, images)
 
-	require.True(t, errors.Is(driver.PullImage(context.Background(), "example.com/missing:v1"), ErrImageNotReady))
+	require.True(t, errors.Is(services.PullImage(context.Background(), "example.com/missing:v1"), ErrImageNotReady))
 
 	path, err := imageCachePath(root, "example.com/app:v1")
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 	require.NoError(t, os.WriteFile(path, []byte("rootfs"), 0o640))
-	require.NoError(t, driver.PullImage(context.Background(), "example.com/app:v1"))
+	require.NoError(t, services.PullImage(context.Background(), "example.com/app:v1"))
 
-	images, err = driver.ListImages(context.Background())
+	images, err = services.ListImages(context.Background())
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{imageKey("example.com/app:v1")}, images)
 }
@@ -212,27 +213,18 @@ func TestGarbageCollectImagesPinsRestoreCheckpoint(t *testing.T) {
 func TestImageGCLoopRunsIndependently(t *testing.T) {
 	root := t.TempDir()
 	config := firecrackerConfigForTest(t, root)
-	driver, err := New(runtimecatalog.RuntimeProfile{
+	profile := runtimecatalog.RuntimeProfile{
 		Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &config,
 		Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
-	})
-	require.NoError(t, err)
-	driver.imageGCInterval = 30 * time.Millisecond
-	driver.checkStorage = func(context.Context, string) error { return nil }
-	require.NoError(t, driver.Initialize(context.Background(), ""))
-	t.Cleanup(func() { _ = driver.Close() })
+	}
+	const gcInterval = 30 * time.Millisecond
 
 	seedImage := func(image string) string {
 		path, err := imageCachePath(root, image)
 		require.NoError(t, err)
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 		require.NoError(t, os.WriteFile(path, []byte("rootfs"), 0o640))
-		digest := imageKey(image)
-		// The GC loop reads the map concurrently; mutate under the lock.
-		driver.mu.Lock()
-		driver.imageUseCount[digest] = 1
-		driver.mu.Unlock()
-		return digest
+		return imageKey(image)
 	}
 	waitFor := func(image string, gone bool) {
 		t.Helper()
@@ -248,34 +240,39 @@ func TestImageGCLoopRunsIndependently(t *testing.T) {
 		require.Failf(t, "timeout waiting for image %s (gone=%v)", image, gone)
 	}
 
-	// The cache is over its limit, so the loop evicts the unreferenced
-	// low-frequency image without any Sandbox event.
-	driver.mu.Lock()
-	driver.imageCacheLimitBytes = 1
-	driver.mu.Unlock()
+	// Over its limit, the loop evicts the unreferenced image without any Sandbox event.
+	assembled, err := OpenBackend(context.Background(), BackendConfig{
+		Profile:              profile,
+		ImageGCInterval:      gcInterval,
+		ImageCacheLimitBytes: 1,
+		CheckStorage:         func(context.Context, string) error { return nil },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = assembled.Close() })
+
 	unused := seedImage("example.com/unused:v1")
 	waitFor(unused, true)
 
-	// Under its limit again, the loop leaves images alone even when
-	// unreferenced.
-	driver.mu.Lock()
-	driver.imageCacheLimitBytes = 6
-	driver.mu.Unlock()
+	// Close stops the loop: an image added afterwards is left alone.
+	require.NoError(t, assembled.Close())
+	after := seedImage("example.com/after:v1")
+	time.Sleep(3 * gcInterval)
+	_, err = os.Stat(filepath.Join(root, imageCacheDir, after))
+	require.NoError(t, err, "loop must stop when the backend is closed")
+
+	// Under its limit, a freshly opened loop leaves images alone even when unreferenced.
+	underLimit, err := OpenBackend(context.Background(), BackendConfig{
+		Profile:              profile,
+		ImageGCInterval:      gcInterval,
+		ImageCacheLimitBytes: 1024,
+		CheckStorage:         func(context.Context, string) error { return nil },
+	})
+	require.NoError(t, err)
+	defer func() { _ = underLimit.Close() }()
 	hot := seedImage("example.com/hot:v1")
-	driver.mu.Lock()
-	driver.imageUseCount[hot] = 100
-	driver.mu.Unlock()
-	time.Sleep(3 * driver.imageGCInterval)
+	time.Sleep(3 * gcInterval)
 	_, err = os.Stat(filepath.Join(root, imageCacheDir, hot))
 	require.NoError(t, err, "image under the cache limit must survive the loop")
-
-	// Close stops the loop: an image added afterwards is left alone.
-	require.NoError(t, driver.Close())
-	t.Cleanup(func() {}) // Close already ran
-	after := seedImage("example.com/after:v1")
-	time.Sleep(3 * driver.imageGCInterval)
-	_, err = os.Stat(filepath.Join(root, imageCacheDir, after))
-	require.NoError(t, err, "loop must stop when the driver is closed")
 }
 
 // Native cold boots need only rootfs and declared platform files, but the
@@ -319,14 +316,15 @@ func TestNativeRootfsDeliveryRequiresCommittedCompleteCache(t *testing.T) {
 	}
 }
 
-func TestCopyReflinkOrCopyClonesAndIsolates(t *testing.T) {
+func TestLocalFileStoragePrepareClonesAndIsolates(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.img")
 	dst := filepath.Join(dir, "dst.img")
 	original := []byte("firecracker-rootfs-clone-test-payload")
 	require.NoError(t, os.WriteFile(src, original, 0o600))
 
-	require.NoError(t, copyReflinkOrCopy(src, dst))
+	_, err := NewLocalFileStorage().Prepare(t.Context(), dst, src)
+	require.NoError(t, err)
 	got, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, original, got)

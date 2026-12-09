@@ -192,8 +192,7 @@ Fast Sandbox API 的 Create 默认等待聚合 `Ready`；显式选择 `RuntimeRe
 直接运行的 `firecracker` 是本文介绍的快照恢复路径。Fast Sandbox 同时支持通过
 containerd 运行 `container`、`gvisor`、`kata-qemu`、`kata-clh`、`kata-fc` 和
 `kata-dragonball`。其中 `kata-fc` 使用 Kata 的 Firecracker 集成，启动路径与
-`firecracker` 不同。具体配置见 [运行时模型](docs/concepts/runtimes.md) 和
-[运行时支持](docs/reference/runtime-support.md)。
+`firecracker` 不同。具体配置见 [运行时支持](docs/reference/runtime-support.md)。
 
 OverlayBD 按需加载当前通过主机侧的 [`fsb-vm` 路径](docs/guides/fsb-vm-user-guide.en.md)
 提供；OpenSandbox/Kubernetes 集成使用完整缓存的 native 快照产物。

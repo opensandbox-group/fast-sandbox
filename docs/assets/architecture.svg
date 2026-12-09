@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1100" viewBox="0 0 1440 1100" role="img" aria-labelledby="title description">
   <title id="title">Fast Sandbox architecture</title>
-  <desc id="description">Fast Sandbox control plane and data plane: imperative Fast-Path Create, leader-elected Reconcilers, declarative CRD state, the Fastlet Pod runtime boundary (Fastlet, RuntimeDriver, Fastlet Proxy, and the optional host-process Egress policy engine), and the Kubernetes foundation.</desc>
+  <desc id="description">Fast Sandbox control plane and data plane: imperative Fast-Path Create, leader-elected Reconcilers, declarative CRD state, the Fastlet Pod runtime boundary (Fastlet, Runtime Backend, Fastlet Proxy, and the optional host-process Egress policy engine), and the Kubernetes foundation.</desc>
 
   <defs>
     <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
@@ -180,7 +180,7 @@
   <line x1="1168" y1="280" x2="1168" y2="298" stroke="#2563eb" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
 
   <rect x="984" y="300" width="368" height="110" rx="5" fill="#fbfbfa" stroke="#a1a1aa"/>
-  <text x="1006" y="336" class="mono sandbox-title">RuntimeDriver</text>
+  <text x="1006" y="336" class="mono sandbox-title">Runtime Backend</text>
   <text x="1006" y="358" class="mono sandbox-note">containerd · gVisor · Kata</text>
   <text x="1006" y="376" class="mono sandbox-note">Kata: QEMU · CLH · FC · Dragonball</text>
   <text x="1006" y="394" class="mono sandbox-note">direct Firecracker runtime</text>

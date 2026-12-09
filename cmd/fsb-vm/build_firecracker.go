@@ -60,7 +60,7 @@ func injectInitScript(rootfsDevPath, mountPoint, initPath string, script []byte,
 	if err := writeGuestFile(mountPoint, initPath, script, 0o755); err != nil {
 		return err
 	}
-	syncFilesystems()
+	syncFilesystem(mountPoint)
 	if err := unmount(mountPoint); err != nil {
 		return err
 	}

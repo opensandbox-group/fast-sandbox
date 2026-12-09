@@ -31,6 +31,7 @@ import (
 	"fast-sandbox/internal/guestnetwork"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 // TestFirecrackerDriverE2E boots a real Firecracker microVM through the
@@ -86,7 +87,7 @@ func runCloneBatch(t *testing.T, env *e2eEnvironment, vmCount int, sequential bo
 	require.Zero(t, snapshot.Bound)
 
 	type bootResult struct {
-		metadata *SandboxMetadata
+		metadata *runtimecontract.Sandbox
 		err      error
 		traceID  trace.TraceID
 	}
@@ -97,7 +98,7 @@ func runCloneBatch(t *testing.T, env *e2eEnvironment, vmCount int, sequential bo
 			spec := env.spec(index + 1)
 			ctx, end := env.traceContext(spec.Identity.SandboxUID)
 			results[index].traceID = trace.SpanContextFromContext(ctx).TraceID()
-			results[index].metadata, results[index].err = env.driver.EnsureSandbox(ctx, ensureInput(spec))
+			results[index].metadata, results[index].err = env.backend.Backend.Runtime.EnsureSandbox(ctx, e2eEnsureInput(spec))
 			end()
 		}
 	} else {
@@ -111,7 +112,7 @@ func runCloneBatch(t *testing.T, env *e2eEnvironment, vmCount int, sequential bo
 				defer end()
 				result := &results[index]
 				result.traceID = trace.SpanContextFromContext(ctx).TraceID()
-				result.metadata, result.err = env.driver.EnsureSandbox(ctx, ensureInput(spec))
+				result.metadata, result.err = env.backend.Backend.Runtime.EnsureSandbox(ctx, e2eEnsureInput(spec))
 			}()
 		}
 		wg.Wait()
@@ -241,7 +242,7 @@ func TestFirecrackerDriverE2ELeak(t *testing.T) {
 		spec := env.spec(1)
 		sandboxUID := spec.Identity.SandboxUID
 		ctx, end := env.traceContext(sandboxUID)
-		metadata, err := env.driver.EnsureSandbox(ctx, ensureInput(spec))
+		metadata, err := env.backend.Backend.Runtime.EnsureSandbox(ctx, e2eEnsureInput(spec))
 		end()
 		require.NoErrorf(t, err, "round %d: create", round)
 		env.assertBooted(metadata, spec, trace.SpanContextFromContext(ctx).TraceID())
@@ -249,7 +250,7 @@ func TestFirecrackerDriverE2ELeak(t *testing.T) {
 		if os.Getenv("FC_EXECD_PROBE") == "1" {
 			env.assertGuestExecd(sandboxUID)
 		}
-		env.delete(sandboxUID)
+		env.delete(spec.Identity)
 
 		now := hostLeakSnapshot(t, env.stateRoot)
 		// Per-sandbox resources must be gone immediately after delete.
@@ -361,9 +362,14 @@ func TestFirecrackerDriverE2EImageGC(t *testing.T) {
 	require.NoError(t, err)
 	info, err := os.Stat(usedPath)
 	require.NoError(t, err)
-	env.driver.imageCacheLimitBytes = info.Size() + 1
+	gcFit := newFirecrackerBackendServices(BackendConfig{
+		ImageGCInterval:      50 * time.Millisecond,
+		ImageCacheLimitBytes: info.Size() + 1,
+	}, env.fcConfig, "")
+	gcFit.startGC()
+	defer gcFit.stopGC()
 	unusedPath := seedImage(t, "e2e:unused")
-	env.driver.TriggerImageGC()
+	gcFit.TriggerImageGC()
 	waitGone(t, unusedPath)
 
 	// A live Sandbox pins its cached image even when the cache is over the
@@ -373,16 +379,22 @@ func TestFirecrackerDriverE2EImageGC(t *testing.T) {
 	defer end()
 	metadata := env.boot(ctx, spec)
 	env.assertGuestReachable(spec.Identity.SandboxUID)
-	env.driver.TriggerImageGC()
+	gcFit.TriggerImageGC()
 	waitPresent(t, usedPath)
+	gcFit.stopGC()
 
 	// Deleting the Sandbox releases the reference; with the cache over its
 	// limit the now-unreferenced image is evicted on the next collection.
-	env.delete(spec.Identity.SandboxUID)
-	env.driver.imageCacheLimitBytes = 1
-	env.driver.TriggerImageGC()
+	env.delete(spec.Identity)
+	gcEvict := newFirecrackerBackendServices(BackendConfig{
+		ImageGCInterval:      50 * time.Millisecond,
+		ImageCacheLimitBytes: 1,
+	}, env.fcConfig, "")
+	gcEvict.startGC()
+	defer gcEvict.stopGC()
+	gcEvict.TriggerImageGC()
 	waitGone(t, usedPath)
-	require.Equal(t, string(PhaseRunning), metadata.Phase)
+	require.True(t, metadata.Observation.VerifiedRunning())
 }
 
 // runE2EOnce drives one full create/inspect/delete lifecycle.
@@ -416,12 +428,12 @@ func runE2EOnce(t *testing.T, useInfra bool) {
 	}
 
 	// Inspect reports the running VM.
-	inspected, err := env.driver.InspectSandbox(ctx, spec.Identity.SandboxUID)
+	inspected, err := env.backend.Backend.Runtime.InspectSandbox(ctx, spec.Identity)
 	require.NoError(t, err)
-	require.Equal(t, string(PhaseRunning), inspected.Phase)
+	require.True(t, inspected.Observation.VerifiedRunning())
 
 	// Delete stops the VM, releases the slot, and removes the state.
-	env.delete(spec.Identity.SandboxUID)
+	env.delete(spec.Identity)
 }
 
 // e2ePrepVersion marks the golden snapshot set format. It must be bumped
@@ -478,9 +490,12 @@ func prepareE2EGoldenSnapshot(t *testing.T, binary, kernel, rootfs, stateRoot, i
 		}
 		require.FileExists(t, kernel, "FC_KERNEL")
 		require.FileExists(t, rootfs, "FC_ROOTFS")
-		_, ok, err := readCachedManifestMachine(stateRoot, imageRef)
+		rawManifest, err := os.ReadFile(manifestPath)
 		require.NoError(t, err)
-		require.True(t, ok, "external manifest carries no machine tuple (machine=1/512Mi required for the E2E spec)")
+		doc, err := artifacts.DecodeVMManifest(rawManifest)
+		require.NoError(t, err)
+		require.Positive(t, doc.Machine.VCPUCount, "external manifest carries no machine tuple (machine=1/512Mi required for the E2E spec)")
+		require.Positive(t, doc.Machine.MemoryMiB, "external manifest carries no machine tuple (machine=1/512Mi required for the E2E spec)")
 		t.Logf("reusing externally pulled golden snapshot set %s (FC_SKIP_PREP)", dir)
 		return
 	}
@@ -675,19 +690,27 @@ func waitVMState(ctx context.Context, client *Client, want string, timeout time.
 	}
 }
 
-// e2eEnvironment bundles the host checks, StateRoot, slot manager, driver,
+// e2eEnvironment bundles the host checks, StateRoot, slot manager, backend,
 // and per-sandbox helpers shared by the E2E tests.
 type e2eEnvironment struct {
 	t            *testing.T
 	manager      *fastletnetwork.Manager
-	driver       *Driver
+	backend      AssembledBackend
+	fcConfig     runtimecatalog.FirecrackerConfig
 	infraMgr     *fastletinfra.Manager // nil when Infra delivery is disabled
 	imageRef     string
 	stateRoot    string
 	podUID       string
 	infraEnabled bool
 	jailer       bool
-	created      []string
+	created      []fastletapi.SandboxIdentity
+}
+
+func e2eEnsureInput(spec *fastletapi.RuntimeSandboxConfig) *fastletapi.EnsureSandboxInput {
+	return &fastletapi.EnsureSandboxInput{
+		RequestID: "e2e-req-" + spec.Identity.SandboxUID,
+		Sandbox:   *spec,
+	}
 }
 
 // purgeStaleFSBResources removes leftover per-run netns and bridge devices
@@ -821,19 +844,14 @@ func newE2EEnvironment(t *testing.T, capacity int, infraEnabled bool) *e2eEnviro
 		},
 		Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
 	}
-	driver, err := New(profile)
-	require.NoError(t, err)
-	driver.SetNetworkManager(manager)
-	// When the chain E2E runs a real runtime-agent (FC_AGENT_SOCKET), wire
-	// the driver to it: DeleteSandbox then releases/unpins through the UDS
-	// API instead of staying in local mode.
-	if agentSocket := os.Getenv("FC_AGENT_SOCKET"); agentSocket != "" {
-		driver.SetFastletPodUID(podUID)
-		driver.SetAgentSocket(agentSocket)
+	bCfg := BackendConfig{
+		Profile:        profile,
+		FastletPodUID:  podUID,
+		NetworkManager: manager,
+		AgentSocket:    os.Getenv("FC_AGENT_SOCKET"),
 	}
-
 	env := &e2eEnvironment{
-		t: t, manager: manager, driver: driver, imageRef: imageRef,
+		t: t, manager: manager, fcConfig: *profile.Firecracker, imageRef: imageRef,
 		stateRoot: stateRoot, podUID: podUID, infraEnabled: infraEnabled,
 		jailer: jailer != "",
 	}
@@ -844,10 +862,11 @@ func newE2EEnvironment(t *testing.T, capacity int, infraEnabled bool) *e2eEnviro
 		sandboxInit := filepath.Join(t.TempDir(), "sandbox-init")
 		require.NoError(t, os.WriteFile(sandboxInit, []byte("#!/bin/sh\n"), 0o755))
 		env.infraMgr = newE2EInfraManager(t, profile, sandboxInit)
-		driver.SetInfraManager(env.infraMgr)
-		require.NoError(t, driver.Initialize(ctx, ""))
+		bCfg.InfraManager = env.infraMgr
 	}
-	require.NoError(t, driver.Initialize(ctx, ""))
+	assembled, err := OpenBackend(ctx, bCfg)
+	require.NoError(t, err)
+	env.backend = assembled
 
 	// Local sampled provider so spans carry real trace IDs without an OTLP
 	// endpoint; the root trace ID is derived from the sandbox id.
@@ -857,7 +876,7 @@ func newE2EEnvironment(t *testing.T, capacity int, infraEnabled bool) *e2eEnviro
 
 	t.Logf("restoring Firecracker microVMs from golden snapshot set (kernel=%s)", kernel)
 	for index := 1; index <= capacity; index++ {
-		env.created = append(env.created, fmt.Sprintf("e2e-sandbox-%d", index))
+		env.created = append(env.created, env.spec(index).Identity)
 	}
 	return env
 }
@@ -899,26 +918,26 @@ func (env *e2eEnvironment) traceContext(sandboxID string) (context.Context, func
 	return ctx, func() { observability.End(span, nil) }
 }
 
-// boot creates one sandbox through the driver and validates the result.
+// boot creates one sandbox through the backend and validates the result.
 // It must be called from the test goroutine (it uses require).
-func (env *e2eEnvironment) boot(ctx context.Context, spec *fastletapi.RuntimeSandboxConfig) *SandboxMetadata {
+func (env *e2eEnvironment) boot(ctx context.Context, spec *fastletapi.RuntimeSandboxConfig) *runtimecontract.Sandbox {
 	env.t.Helper()
-	metadata, err := env.driver.EnsureSandbox(ctx, ensureInput(spec))
+	metadata, err := env.backend.Backend.Runtime.EnsureSandbox(ctx, e2eEnsureInput(spec))
 	require.NoError(env.t, err)
 	env.assertBooted(metadata, spec, trace.SpanContextFromContext(ctx).TraceID())
 	return metadata
 }
 
-// assertBooted validates the metadata, trace correlation, and process
+// assertBooted validates the sandbox state, trace correlation, and process
 // identity of one successful boot.
-func (env *e2eEnvironment) assertBooted(metadata *SandboxMetadata, spec *fastletapi.RuntimeSandboxConfig, traceID trace.TraceID) {
+func (env *e2eEnvironment) assertBooted(metadata *runtimecontract.Sandbox, spec *fastletapi.RuntimeSandboxConfig, traceID trace.TraceID) {
 	t := env.t
 	t.Helper()
 	digest := sha256.Sum256([]byte(spec.Identity.SandboxUID))
 	require.True(t, traceID.IsValid(), "trace context must carry a valid trace ID")
 	require.Equal(t, trace.TraceID(digest[:16]), traceID, "trace ID must be derived from the sandbox id")
 	t.Logf("traceId=%s sandboxId=%s", traceID.String(), spec.Identity.SandboxUID)
-	require.Equal(t, string(PhaseRunning), metadata.Phase)
+	require.True(t, metadata.Observation.VerifiedRunning())
 	require.Positive(t, metadata.PID)
 	// The launched process must match the NodeJanitor residual-process
 	// matcher: binary "firecracker" and --id equal to the truncated sandbox id.
@@ -930,7 +949,7 @@ func (env *e2eEnvironment) assertBooted(metadata *SandboxMetadata, spec *fastlet
 // assertInfra verifies the delivered Infra plan: services for route
 // publication and the artifacts inside the instance rootfs image (checked
 // with debugfs against the image file).
-func (env *e2eEnvironment) assertInfra(metadata *SandboxMetadata, sandboxID string) {
+func (env *e2eEnvironment) assertInfra(metadata *runtimecontract.Sandbox, sandboxID string) {
 	t := env.t
 	t.Helper()
 	require.True(t, env.infraEnabled, "infra assertions require an infra environment")
@@ -947,7 +966,7 @@ func (env *e2eEnvironment) assertInfra(metadata *SandboxMetadata, sandboxID stri
 // jail root copy in jailer mode, the state directory copy in direct mode).
 func (env *e2eEnvironment) instanceRootfs(sandboxID string) string {
 	if env.jailer {
-		return filepath.Join(env.stateRoot, jailerChrootBaseDir, filepath.Base(env.driver.config.BinaryPath),
+		return filepath.Join(env.stateRoot, jailerChrootBaseDir, filepath.Base(env.fcConfig.BinaryPath),
 			truncatedSandboxID(sandboxID), jailerChrootRootDir, instanceRootfsName)
 	}
 	return filepath.Join(env.stateRoot, sandboxStateDir, sandboxID, instanceRootfsName)
@@ -1052,16 +1071,16 @@ func (env *e2eEnvironment) assertGuestExecdWithRecreate(spec *fastletapi.Runtime
 		return
 	}
 	t.Logf("execd not ready on %s; recreating the sandbox once (restore retry, mirrors production scheduling)", sandboxUID)
-	env.delete(sandboxUID)
+	env.delete(spec.Identity)
 	ctx, end := env.traceContext(sandboxUID)
 	defer end()
 	// Release replenishes the slot pool asynchronously; the recreate retries
 	// until a clean slot is available (transient acquire error) or the wait
 	// budget is exhausted.
-	var metadata *SandboxMetadata
+	var metadata *runtimecontract.Sandbox
 	var recreateErr error
 	for attempt := 0; attempt < 5; attempt++ {
-		metadata, recreateErr = env.driver.EnsureSandbox(ctx, ensureInput(spec))
+		metadata, recreateErr = env.backend.Backend.Runtime.EnsureSandbox(ctx, e2eEnsureInput(spec))
 		if recreateErr == nil {
 			break
 		}
@@ -1102,25 +1121,25 @@ func (env *e2eEnvironment) assertSlotDataPlane(sandboxID string) {
 }
 
 // delete stops the VM, releases the slot, and removes the state.
-func (env *e2eEnvironment) delete(sandboxID string) {
+func (env *e2eEnvironment) delete(identity fastletapi.SandboxIdentity) {
 	t := env.t
 	t.Helper()
-	require.NoError(t, env.driver.DeleteSandbox(context.Background(), sandboxID))
-	directory, err := sandboxDir(env.stateRoot, sandboxID)
+	require.NoError(t, env.backend.Backend.Runtime.DeleteSandbox(context.Background(), identity))
+	directory, err := sandboxDir(env.stateRoot, identity.SandboxUID)
 	require.NoError(t, err)
 	_, err = os.Stat(directory)
 	require.True(t, os.IsNotExist(err))
-	_, exists := env.manager.Lookup(sandboxID)
+	_, exists := env.manager.Lookup(identity.SandboxUID)
 	require.False(t, exists)
 }
 
-// teardown removes any sandbox that is still around and closes the driver.
+// teardown removes any sandbox that is still around and closes the backend.
 // Individual tests call delete() first; teardown is the idempotent safety net.
 func (env *e2eEnvironment) teardown() {
-	for _, sandboxID := range env.created {
-		_ = env.driver.DeleteSandbox(context.Background(), sandboxID)
+	for _, identity := range env.created {
+		_ = env.backend.Backend.Runtime.DeleteSandbox(context.Background(), identity)
 	}
-	_ = env.driver.Close()
+	_ = env.backend.Close()
 	// The manager replenishes released slots asynchronously; Close stops
 	// that and destroys every remaining slot so the next environment starts
 	// on a clean bridge (a leftover Clean netns would otherwise shadow the

@@ -29,53 +29,53 @@ import (
 
 type serverRuntime struct {
 	mu        sync.Mutex
-	sandboxes map[string]*runtimecontract.Metadata
+	sandboxes map[string]*runtimecontract.Sandbox
 	images    []string
 }
 
 func newServerRuntime() *serverRuntime {
-	return &serverRuntime{sandboxes: make(map[string]*runtimecontract.Metadata), images: []string{"docker.io/library/alpine:latest"}}
+	return &serverRuntime{sandboxes: make(map[string]*runtimecontract.Sandbox), images: []string{"docker.io/library/alpine:latest"}}
 }
 
-func (*serverRuntime) Initialize(context.Context, string) error { return nil }
-func (*serverRuntime) SetNamespace(string)                      {}
-func (*serverRuntime) Close() error                             { return nil }
-func (*serverRuntime) ProbeCapabilities(context.Context) runtimecontract.CapabilityReport {
-	return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}
-}
-func (r *serverRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Metadata, error) {
+func (r *serverRuntime) EnsureSandbox(_ context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	metadata := &runtimecontract.Metadata{Config: input.Sandbox, Phase: "running"}
-	r.sandboxes[input.Sandbox.Identity.SandboxUID] = metadata
-	copy := *metadata
+	sb := &runtimecontract.Sandbox{
+		Config:      input.Sandbox,
+		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified},
+	}
+	r.sandboxes[input.Sandbox.Identity.SandboxUID] = sb
+	copy := *sb
 	return &copy, nil
 }
-func (r *serverRuntime) InspectSandbox(_ context.Context, id string) (*runtimecontract.Metadata, error) {
+func (r *serverRuntime) InspectSandbox(_ context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	metadata := r.sandboxes[id]
-	if metadata == nil {
+	sb := r.sandboxes[identity.SandboxUID]
+	if sb == nil {
 		return nil, runtimecontract.ErrSandboxNotFound
 	}
-	copy := *metadata
+	copy := *sb
 	return &copy, nil
 }
-func (r *serverRuntime) DeleteSandbox(_ context.Context, id string) error {
+func (r *serverRuntime) DeleteSandbox(_ context.Context, identity fastletapi.SandboxIdentity) error {
 	r.mu.Lock()
-	delete(r.sandboxes, id)
+	delete(r.sandboxes, identity.SandboxUID)
 	r.mu.Unlock()
 	return nil
 }
-func (r *serverRuntime) ListManagedSandboxes(context.Context) ([]*runtimecontract.Metadata, error) {
+func (r *serverRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	result := make([]*runtimecontract.Metadata, 0, len(r.sandboxes))
-	for _, metadata := range r.sandboxes {
-		copy := *metadata
+	result := make([]*runtimecontract.Sandbox, 0, len(r.sandboxes))
+	for _, sb := range r.sandboxes {
+		copy := *sb
 		result = append(result, &copy)
 	}
 	return result, nil
+}
+func (r *serverRuntime) Recover(ctx context.Context, _ runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	return r.ListSandboxes(ctx)
 }
 func (r *serverRuntime) ListImages(context.Context) ([]string, error) {
 	r.mu.Lock()
@@ -89,9 +89,20 @@ func (r *serverRuntime) PullImage(_ context.Context, image string) error {
 	return nil
 }
 
-func newServerManager(t *testing.T, driver runtimecontract.Driver, recoverOnStart bool) *fastletsandbox.SandboxManager {
+func newServerManager(t *testing.T, rt runtimecontract.SandboxRuntime, recoverOnStart bool) *fastletsandbox.SandboxManager {
 	t.Helper()
-	manager, err := fastletsandbox.NewSandboxManagerWithConfig(driver, fastletsandbox.SandboxManagerConfig{
+	var caps runtimecontract.Capabilities
+	if cache, ok := rt.(runtimecontract.ArtifactCache); ok {
+		caps.Cache = cache
+	}
+	if live, ok := rt.(runtimecontract.RecoveryReconciler); ok {
+		caps.LiveRecovery = live
+	}
+	backend := runtimecontract.Backend{Runtime: rt, Capabilities: caps}
+	probe := func(context.Context) runtimecontract.CapabilityReport {
+		return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}
+	}
+	manager, err := fastletsandbox.NewSandboxManagerWithBackend(backend, probe, fastletsandbox.SandboxManagerConfig{
 		Capacity: 1, FastletPodUID: "pod-uid-a", RecoverOnStart: recoverOnStart,
 	})
 	require.NoError(t, err)
@@ -441,9 +452,9 @@ func (*probingRuntime) ReconcileSandbox(context.Context, fastletapi.SandboxIdent
 	return nil
 }
 
-func (r *probingRuntime) InspectSandbox(ctx context.Context, id string) (*runtimecontract.Metadata, error) {
+func (r *probingRuntime) InspectSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
 	r.probes.Add(1)
 	_, span := observability.Start(ctx, "test.runtime.inspect")
 	defer span.End()
-	return r.serverRuntime.InspectSandbox(ctx, id)
+	return r.serverRuntime.InspectSandbox(ctx, identity)
 }

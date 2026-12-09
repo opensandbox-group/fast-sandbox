@@ -28,8 +28,9 @@ import (
 )
 
 type controllerRegistry struct {
-	candidates []placement.FastletInfo
-	fastlets   map[placement.FastletID]placement.FastletInfo
+	candidates  []placement.FastletInfo
+	fastlets    map[placement.FastletID]placement.FastletInfo
+	requiredErr error
 }
 
 func (r *controllerRegistry) TopK(request placement.CandidateRequest, k int) []placement.FastletInfo {
@@ -42,6 +43,9 @@ func (r *controllerRegistry) TopK(request placement.CandidateRequest, k int) []p
 
 func (r *controllerRegistry) SelectCandidates(request placement.CandidateRequest, _ int) ([]placement.FastletInfo, error) {
 	if request.Affinity.Mode == placement.AffinityRequired {
+		if r.requiredErr != nil {
+			return nil, r.requiredErr
+		}
 		for _, candidate := range r.candidates {
 			if candidate.PodName == request.Affinity.FastletName && candidate.PodUID == request.Affinity.PodUID {
 				return []placement.FastletInfo{candidate}, nil
@@ -87,10 +91,13 @@ type controllerFastlet struct {
 	deleteCall            int
 	lastCreateRequest     *fastletapi.CreateSandboxRequest
 	snapshotCreateErr     error
+	snapshotCreateStatus  *fastletapi.SnapshotStatus
 	snapshotInspectErr    error
 	snapshotInspectPhase  fastletapi.SnapshotPhase
 	snapshotInspectStatus *fastletapi.SnapshotStatus
 	snapshotDeleteCall    int
+	snapshotDeleteErr     error
+	lastSnapshotDelete    *fastletapi.DeleteSnapshotRequest
 	lastSnapshotInspect   *fastletapi.SnapshotIdentity
 	snapshotCreateTrace   oteltrace.SpanContext
 }
@@ -165,11 +172,19 @@ func (f *controllerFastlet) CreateSnapshot(ctx context.Context, _ string, reques
 		return &fastletapi.CreateSnapshotResponse{}, f.snapshotCreateErr
 	}
 	f.runtimes[request.Identity.Sandbox.SandboxUID] = "running"
+	status := &fastletapi.SnapshotStatus{
+		SnapshotID: "snap-" + request.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating,
+	}
+	if f.snapshotCreateStatus != nil {
+		copied := *f.snapshotCreateStatus
+		if copied.SnapshotID == "" {
+			copied.SnapshotID = status.SnapshotID
+		}
+		status = &copied
+	}
 	return &fastletapi.CreateSnapshotResponse{
 		Disposition: fastletapi.CreateDispositionCreated,
-		Snapshot: &fastletapi.SnapshotStatus{
-			SnapshotID: "snap-" + request.Identity.SnapshotUID, Phase: fastletapi.SnapshotPhaseCreating,
-		},
+		Snapshot:    status,
 	}, nil
 }
 
@@ -194,10 +209,17 @@ func (f *controllerFastlet) InspectSnapshot(_ context.Context, _ string, request
 	}}, nil
 }
 
-func (f *controllerFastlet) DeleteSnapshot(_ context.Context, _ string, _ *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
+func (f *controllerFastlet) DeleteSnapshot(_ context.Context, _ string, request *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.snapshotDeleteCall++
+	if request != nil {
+		copied := *request
+		f.lastSnapshotDelete = &copied
+	}
+	if f.snapshotDeleteErr != nil {
+		return nil, f.snapshotDeleteErr
+	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
 }
 
@@ -886,22 +908,23 @@ func TestResumePublishingCheckpointRequiredAffinitySurfacesRejectionAndSucceeds(
 	require.True(t, isResume)
 	require.Equal(t, placement.AffinityRequired, affinity.Mode)
 
-	// Missing pinned fastlet surfaces AffinityFastletGone in status with steady requeue (nil error).
+	// Alive Pod missing from placement registry (e.g. awaiting first heartbeat)
+	// surfaces retryable AffinityFastletGone without marking CheckpointPublishLost.
+	require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
+	}))
 	current.Status.Runtime.Checkpoint.FastletName = "fastlet-b"
 	current.Status.Runtime.Checkpoint.FastletPodUID = "pod-b"
 	require.NoError(t, reconciler.Status().Update(context.Background(), current))
 	res, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Equal(t, DefaultRequeueInterval, res.RequeueAfter)
+	require.Equal(t, PauseRetryInterval, res.RequeueAfter)
 	current = getControllerSandbox(t, reconciler, sandbox.Name)
 	require.Equal(t, apiv1alpha2.RuntimeResuming, current.Status.Runtime.State)
 	require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, string(placement.AffinityFastletGone)))
 	require.Empty(t, current.Status.Placement.FastletName, "must never drift to fastlet-a")
 
 	// Once fastlet-b appears, resume binds strictly to fastlet-b with LocalOnly=true.
-	require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
-	}))
 	second := placement.FastletInfo{
 		ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
 		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
@@ -1145,4 +1168,145 @@ func (*controllerRegistry) ApplyHeartbeat(placement.FastletID, string, *fastleta
 }
 func (*controllerFastlet) Heartbeat(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
 	return &fastletapi.HeartbeatResponse{}, nil
+}
+
+func TestSandboxReconcilerReleasesPlacementAffinityAfterSnapshotSucceeded(t *testing.T) {
+	reconciler, registry, _, sandbox := newControllerHarness(t)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+
+	manifestRef := "oci://registry.example/ns/templates@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-pub", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{Mode: apiv1alpha2.SandboxSnapshotModeFull},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     manifestRef,
+		},
+	}
+	require.NoError(t, reconciler.Create(context.Background(), snap))
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.Image = manifestRef
+	current.Spec.FailurePolicy = apiv1alpha2.FailurePolicyAutoRecreate
+	current.Spec.RecoveryTimeoutSeconds = 1
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(current, assignment.PlacementAffinity{
+		Mode:               assignment.PlacementAffinityModeRequired,
+		FastletName:        "fastlet-a",
+		FastletPodUID:      "pod-a",
+		SourceSnapshotName: "snap-pub",
+		SourceManifestRef:  manifestRef,
+	}))
+	require.NoError(t, reconciler.Update(context.Background(), current))
+
+	// While snapshot is still Publishing, affinity annotation stays pinned.
+	reconcileTwice(t, reconciler, sandbox.Name)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+	require.NotEmpty(t, current.Annotations[assignment.AnnotationPlacementAffinity])
+
+	// Once source snapshot transitions to Succeeded, reconcile clears AnnotationPlacementAffinity.
+	snap.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseSucceeded
+	require.NoError(t, reconciler.Update(context.Background(), snap))
+
+	_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Empty(t, current.Annotations[assignment.AnnotationPlacementAffinity], "bootstrap affinity must be released after source snapshot succeeds")
+
+	// After producing Pod fastlet-a is lost under AutoRecreate, Sandbox freely schedules onto fastlet-b.
+	second := placement.FastletInfo{
+		ID: "fastlet-b", PodName: "fastlet-b", PodUID: "pod-b", PodIP: "10.0.0.2", NodeName: "node-b",
+		RuntimeName: apiv1alpha2.RuntimeContainer, RuntimeProfileHash: "container-runtime-profile-v1",
+		ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1", InfraReady: true,
+	}
+	registry.candidates = []placement.FastletInfo{second}
+	registry.fastlets = map[placement.FastletID]placement.FastletInfo{second.ID: second}
+	require.NoError(t, reconciler.Create(context.Background(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "default", UID: "pod-b"},
+	}))
+	var oldPod corev1.Pod
+	require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &oldPod))
+	require.NoError(t, reconciler.Delete(context.Background(), &oldPod))
+
+	now := time.Now()
+	reconciler.Now = func() time.Time { return now }
+	_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	now = now.Add(2 * time.Second)
+	_, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	reconcileTwice(t, reconciler, sandbox.Name)
+
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, "fastlet-b", current.Status.Placement.FastletName)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+}
+
+func TestMapSnapshotToSandboxesEnqueuesPinnedSandboxesOnSucceeded(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	manifestRef := "oci://registry.example/ns/templates@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	pinnedA := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-pinned-a", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(pinnedA, assignment.PlacementAffinity{
+		Mode:               assignment.PlacementAffinityModeRequired,
+		FastletName:        "fastlet-a",
+		FastletPodUID:      "pod-a",
+		SourceSnapshotName: "snap-1",
+		SourceManifestRef:  manifestRef,
+	}))
+	// Legacy annotation without explicit sourceManifestRef falls back to spec.image.
+	pinnedLegacy := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-pinned-legacy", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(pinnedLegacy, assignment.PlacementAffinity{
+		Mode:          assignment.PlacementAffinityModeRequired,
+		FastletName:   "fastlet-a",
+		FastletPodUID: "pod-a",
+	}))
+	unpinned := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-unpinned", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	otherNS := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-other-ns", Namespace: "other"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	require.NoError(t, assignment.SetPlacementAffinityAnnotation(otherNS, assignment.PlacementAffinity{
+		Mode:              assignment.PlacementAffinityModeRequired,
+		FastletName:       "fastlet-a",
+		FastletPodUID:     "pod-a",
+		SourceManifestRef: manifestRef,
+	}))
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&apiv1alpha2.Sandbox{}, SandboxPlacementAffinityManifestRefIndex, SandboxPlacementAffinityManifestRefIndexValues).
+		WithObjects(pinnedA, pinnedLegacy, unpinned, otherNS).
+		Build()
+	reconciler := &SandboxReconciler{Client: k8sClient, Scheme: scheme}
+
+	// Publishing snapshots do not trigger enqueue.
+	publishingSnap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default"},
+		Status:     apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhasePublishing, ManifestRef: manifestRef},
+	}
+	require.Empty(t, reconciler.mapSnapshotToSandboxes(context.Background(), publishingSnap))
+
+	// Succeeded snapshot immediately enqueues only same-namespace Sandboxes carrying AnnotationPlacementAffinity for that manifestRef.
+	succeededSnap := publishingSnap.DeepCopy()
+	succeededSnap.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseSucceeded
+	reqs := reconciler.mapSnapshotToSandboxes(context.Background(), succeededSnap)
+	names := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		names = append(names, req.Namespace+"/"+req.Name)
+	}
+	require.ElementsMatch(t, []string{"default/sbx-pinned-a", "default/sbx-pinned-legacy"}, names)
 }

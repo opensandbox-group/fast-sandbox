@@ -167,7 +167,7 @@ func TestSharedSnapfilesRecoversSuccessorAfterInterruptedPrune(t *testing.T) {
 			reinitialized := &sandboxState{SandboxID: "reinitialized", SnapfilesRef: "r.example/team/t:v1"}
 			require.NoError(t, claimSandbox(newSandboxLayout(reinitialized.SandboxID), reinitialized.SandboxID))
 			require.NoError(t, installSharedSnapfilesLease(global.sandboxHome(reinitialized.SandboxID), legacyKey, legacyHome, reinitialized))
-			legacyConfig, err := writeSnapfilesConfig(legacyHome, resolvedImage{})
+			legacyConfig, err := writeSnapfilesConfig(ctx, legacyHome, resolvedImage{})
 			require.NoError(t, err)
 			legacyDevID, legacyDevPath, err := client.Add(ctx, legacyConfig)
 			require.NoError(t, err)
@@ -251,7 +251,7 @@ func TestSharedSnapfilesResumesInterruptedGenerationRotation(t *testing.T) {
 				require.NoError(t, claimSandbox(newSandboxLayout(candidate.SandboxID), candidate.SandboxID))
 				require.NoError(t, installSharedSnapfilesLease(global.sandboxHome(candidate.SandboxID), interruptedKey, home, candidate))
 				if interruption == "after-add" {
-					config, err := writeSnapfilesConfig(home, resolvedImage{})
+					config, err := writeSnapfilesConfig(ctx, home, resolvedImage{})
 					require.NoError(t, err)
 					raw, err := json.Marshal(sharedSnapfilesState{Device: &deviceRecord{Config: config, DevID: -1}})
 					require.NoError(t, err)

@@ -16,7 +16,7 @@ func injectDirectory(device, mountPoint, source string, undo *rollback) error {
 	if err := copyInjection(mountPoint, source); err != nil {
 		return err
 	}
-	syncFilesystems()
+	syncFilesystem(mountPoint)
 	return unmount(mountPoint)
 }
 

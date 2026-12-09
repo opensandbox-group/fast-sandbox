@@ -134,6 +134,25 @@ func (r *SandboxPoolReconciler) gpuPlannedUpgradeDeleteAllowed(
 	return false, !starting, nil
 }
 
+func (r *SandboxPoolReconciler) verifyGPUPlannedUpgradeBeforeDelete(
+	ctx context.Context, pods []corev1.Pod, pod *corev1.Pod, desiredHash string,
+	surge *corev1.Pod, demand poolDemand,
+) (bool, error) {
+	allowDelete, shouldCancel, err := r.gpuPlannedUpgradeDeleteAllowed(
+		ctx, pods, pod, desiredHash, surge, demand.observedFastlets, demand.observedAt,
+	)
+	if err != nil {
+		return false, err
+	}
+	if shouldCancel {
+		if err := r.cancelDrain(ctx, pod); err != nil {
+			return false, err
+		}
+		klog.FromContext(ctx).Info("cancelled GPU planned-upgrade drain because replacement is no longer schedulable", "pod", pod.Name)
+	}
+	return allowDelete, nil
+}
+
 func applyGPUCapacityIncreaseCondition(condition *metav1.Condition) {
 	condition.Status = metav1.ConditionFalse
 	condition.Reason = "GPUCapacityIncreaseUnsupported"
@@ -261,12 +280,18 @@ func (r *SandboxPoolReconciler) gpuResourcePoolUpgradeDeleteAllowed(
 	if err := r.durableReader().List(ctx, &children, client.InNamespace(s.pool.Namespace), client.MatchingLabels(poolLabels(s.pool.Name))); err != nil {
 		return false, false, err
 	}
-	demand, err := r.observePoolDemand(ctx, s.pool, children.Items)
+	owned := make([]corev1.Pod, 0, len(children.Items))
+	for i := range children.Items {
+		if metav1.IsControlledBy(&children.Items[i], s.pool) {
+			owned = append(owned, children.Items[i])
+		}
+	}
+	demand, err := r.observePoolDemand(ctx, s.pool, owned)
 	if err != nil {
 		return false, false, err
 	}
-	surge := gpuBlockedSurge(children.Items, s.revision)
-	return r.gpuPlannedUpgradeDeleteAllowed(ctx, children.Items, pod, s.revision, surge, demand.observedFastlets, demand.observedAt)
+	surge := gpuBlockedSurge(owned, s.revision)
+	return r.gpuPlannedUpgradeDeleteAllowed(ctx, owned, pod, s.revision, surge, demand.observedFastlets, demand.observedAt)
 }
 
 // The scheduler's shortage message aggregates all nodes. Check the old Pod's node

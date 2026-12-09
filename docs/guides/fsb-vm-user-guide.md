@@ -144,6 +144,9 @@ go build -o "$FSB_VM" ./cmd/fsb-vm/
 | `--runtime-dir` | `/run/fsb-vm/sandboxes` | API socket 和串口日志目录 |
 | `--firecracker` | `firecracker` | Firecracker 可执行文件 |
 | `--overlaybd-convertor` | `/opt/overlaybd/snapshotter/convertor` | OCI userspace convertor |
+| `--overlaybd-snapfiles-commit-bs` | `64` | snapfiles 层 zfile 压缩块大小（KiB，可选 `4|8|16|32|64`） |
+| `--overlaybd-rootfs-commit-bs` | `16` | rootfs 层 zfile 压缩块大小（KiB，可选 `4|8|16|32|64`） |
+| `--overlaybd-commit-threads` | `1` | `overlaybd-commit --compress_threads` 压缩线程数（`1..64`） |
 | `--build-work-dir` | `/var/lib/fsb-vm/builds` | 构建临时目录根路径 |
 | `--build-output-dir` | `/var/lib/fsb-vm/artifacts` | 本地 artifact 根路径 |
 | `--plain-http` | `false` | 对 registry 使用明文 HTTP |

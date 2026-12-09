@@ -24,6 +24,7 @@ import (
 type createOptions struct {
 	prepareOnly       bool
 	localManifestOnly bool
+	namespace         string
 	templateFile      string
 	kernel            string
 	network           string
@@ -42,6 +43,7 @@ func newCreateCommand() *cobra.Command {
 	flags := command.Flags()
 	flags.BoolVar(&options.prepareOnly, "prepare-only", false, "attach template disks for an external Firecracker lifecycle owner")
 	flags.BoolVar(&options.localManifestOnly, "local-manifest-only", false, "resolve OCI manifests from local cache only without querying the registry")
+	flags.StringVar(&options.namespace, "namespace", "", "optional Sandbox namespace for Pod-private local publication lookup under --local-manifest-only")
 	flags.StringVarP(&options.templateFile, "file", "f", "", "path to template.json (required)")
 	flags.StringVar(&options.kernel, "kernel", "", "override the resolved vmlinux path")
 	flags.StringVar(&options.network, "network", networkNone, "network provider (only 'none' is supported)")
@@ -119,7 +121,9 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	t0 := time.Now()
 	resolveTpl := resolveTemplate
 	if options.localManifestOnly {
-		resolveTpl = resolveTemplateLocalOnly
+		resolveTpl = func(ctx context.Context, tpl *templateFile, auth dockerConfig) error {
+			return resolveTemplateLocalOnlyInNamespace(ctx, tpl, auth, options.namespace)
+		}
 	}
 	if err := resolveTpl(ctx, &template, dockerAuth); err != nil {
 		return err
@@ -198,7 +202,9 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	t0 = time.Now()
 	resolveImg := resolveImage
 	if options.localManifestOnly {
-		resolveImg = resolveImageLocalOnly
+		resolveImg = func(ctx context.Context, imageRef string, auth dockerConfig) (resolvedImage, error) {
+			return resolveImageLocalOnlyInNamespace(ctx, imageRef, auth, options.namespace)
+		}
 	}
 	rootfsImage, err := resolveImg(ctx, state.RootfsRef, dockerAuth)
 	if err != nil {
@@ -211,7 +217,7 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 
 	t0 = time.Now()
 	if options.localManifestOnly {
-		if err := prepareTemplateMetadataLocalOnly(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth); err != nil {
+		if err := prepareTemplateMetadataLocalOnlyInNamespace(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth, options.namespace); err != nil {
 			return err
 		}
 	} else if err := prepareTemplateMetadata(ctx, ublkd, layout.home, state, template.RootfsMetadata, dockerAuth); err != nil {
@@ -356,8 +362,10 @@ func prepareTemplateMetadata(ctx context.Context, ublkd *ublkdClient, home strin
 	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, resolveImage)
 }
 
-func prepareTemplateMetadataLocalOnly(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig) error {
-	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, resolveImageLocalOnly)
+func prepareTemplateMetadataLocalOnlyInNamespace(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig, namespace string) error {
+	return prepareTemplateMetadataWithResolver(ctx, ublkd, home, state, metadata, auth, func(ctx context.Context, imageRef string, auth dockerConfig) (resolvedImage, error) {
+		return resolveImageLocalOnlyInNamespace(ctx, imageRef, auth, namespace)
+	})
 }
 
 func prepareTemplateMetadataWithResolver(ctx context.Context, ublkd *ublkdClient, home string, state *sandboxState, metadata *ocitemplate.RootfsMetadata, auth dockerConfig, resolve func(context.Context, string, dockerConfig) (resolvedImage, error)) error {

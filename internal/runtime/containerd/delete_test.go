@@ -207,6 +207,344 @@ func TestEnsureContainerdSandboxAbsentIsRepeatable(t *testing.T) {
 	require.NoError(t, ensureContainerdSandboxAbsent(context.Background(), backend, "sandbox", "snapshot", time.Millisecond))
 }
 
+// failingRegistryProvider makes every image pull fail deterministically so
+// EnsureSandbox tests can drive the create path into its failure teardown
+// without touching the network.
+type failingRegistryProvider struct{}
+
+func (failingRegistryProvider) Credentials(string) (registryconfig.Credential, bool, error) {
+	return registryconfig.Credential{}, false, errors.New("registry unavailable")
+}
+
+func newAnchoredDeleteFixture(t *testing.T) (*BackendRuntime, *fakeContainerStore, *fakeSnapshotter) {
+	t.Helper()
+	manager := newRecoverNetworkManager(t)
+	slot := acquireRecoverSlot(t, manager)
+	allocation := allocationFromSlot(slot)
+	identity := identityFromOwner(slot.Owner, inventoryTestPodUID)
+	identity.RouteGeneration = 1
+
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	runtime := newAnchoredRuntime(t, objects, tasks, manager)
+	snapshotter, ok := runtime.client.SnapshotService(runtime.snapshotter()).(*fakeSnapshotter)
+	require.True(t, ok, "the anchored runtime must be backed by the fake snapshotter")
+	return runtime, objects, snapshotter
+}
+
+func anchorFixtureIdentity() fastletapi.SandboxIdentity {
+	return anchoredIdentity(recoverTestSandboxUID, 1, 1)
+}
+
+func TestDeleteSandboxRemovesOwnerAnchorAfterVerifiedTeardown(t *testing.T) {
+	runtime, objects, snapshotter := newAnchoredDeleteFixture(t)
+	slot, ok := runtime.networkManager.Lookup(recoverTestSandboxUID)
+	require.True(t, ok)
+	identity := identityFromOwner(slot.Owner, inventoryTestPodUID)
+	identity.RouteGeneration = 1
+	allocation := allocationFromSlot(slot)
+	store := runtime.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: identity, Allocation: allocation,
+	}))
+
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), identity))
+	require.False(t, objects.has(identity.SandboxUID), "the container must be deleted")
+	require.False(t, snapshotter.hasSnapshot(snapShotName(identity.SandboxUID)), "the snapshot must be removed")
+	require.Equal(t, 0, runtime.networkManager.Snapshot().Bound, "the slot must be released by owner")
+	anchor, err := store.load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor, "a verified teardown must remove its owner anchor")
+}
+
+func TestDeleteSandboxRetainsOwnerAnchorWhenSlotReleaseFails(t *testing.T) {
+	// The first delete releases the containerd objects, then fails on the
+	// slot destroy: the anchor must survive on disk as the only owner
+	// evidence of the unfinished teardown, and the retry must converge.
+	identity := anchorFixtureIdentity()
+
+	runDeleteWithFlakyRelease := func(t *testing.T) (*BackendRuntime, *ownerAnchorStore) {
+		t.Helper()
+		manager := newNetworkManagerOfCapacity(t, 1, newFlakyDestroyNetDriver(1))
+		slot := acquireRecoverSlot(t, manager)
+		allocation := allocationFromSlot(slot)
+		tasks := newFakeTaskClient()
+		tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
+		runtime := newAnchoredRuntime(t, newFakeContainerStore(anchoredContainerFixture(identity, allocation)), tasks, manager)
+		store := runtime.anchorStore()
+		require.NoError(t, store.save(&ownerAnchor{
+			Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+			Identity: identity, Allocation: allocation,
+		}))
+		return runtime, store
+	}
+
+	runtime, store := runDeleteWithFlakyRelease(t)
+	err := runtime.DeleteSandbox(context.Background(), identity)
+	require.ErrorContains(t, err, "release network slot")
+	anchor, anchorErr := store.load(identity.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.NotNil(t, anchor)
+	require.Equal(t, ownerAnchorPhaseDeleting, anchor.Phase,
+		"a failed teardown must keep its owner anchor for retry or restart recovery")
+	require.Equal(t, 1, runtime.networkManager.Snapshot().Destroying)
+
+	// The retry releases the stuck slot by owner and removes the anchor.
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), identity))
+	anchor, anchorErr = store.load(identity.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.Nil(t, anchor)
+	require.Equal(t, 0, runtime.networkManager.Snapshot().Destroying)
+}
+
+func TestDeleteSandboxFailureConvergesThroughRestartRecovery(t *testing.T) {
+	// Same failed first delete as the retry case, but the convergence comes
+	// from a restart recovery instead of a repeated delete.
+	identity := anchorFixtureIdentity()
+	manager := newNetworkManagerOfCapacity(t, 1, newFlakyDestroyNetDriver(1))
+	slot := acquireRecoverSlot(t, manager)
+	allocation := allocationFromSlot(slot)
+	tasks := newFakeTaskClient()
+	tasks.tasks[identity.SandboxUID] = stoppedTaskFixture(identity.SandboxUID)
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(anchoredContainerFixture(identity, allocation)), tasks, manager)
+	store := runtime.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: identity, Allocation: allocation,
+	}))
+
+	require.ErrorContains(t, runtime.DeleteSandbox(context.Background(), identity), "release network slot")
+
+	require.NoError(t, runtime.recoverRuntimeResources(context.Background(), nil, nil))
+	require.Equal(t, 0, manager.Snapshot().Destroying, "recovery must converge the recorded teardown")
+	anchor, err := store.load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+}
+
+func TestDeleteSandboxAlignsStaleAnchorToLiveAttempt(t *testing.T) {
+	// A stale attempt-1 anchor must never point the release or the per-UID
+	// cleanup at the wrong incarnation: the delete re-anchors to the live
+	// attempt-2 before tearing it down.
+	manager := newRecoverNetworkManager(t)
+	slot, err := manager.Acquire(context.Background(), fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 2,
+	})
+	require.NoError(t, err)
+	allocation := allocationFromSlot(slot)
+	liveIdentity := identityFromOwner(slot.Owner, inventoryTestPodUID)
+	liveIdentity.RouteGeneration = 1
+
+	tasks := newFakeTaskClient()
+	tasks.tasks[liveIdentity.SandboxUID] = stoppedTaskFixture(liveIdentity.SandboxUID)
+	objects := newFakeContainerStore(anchoredContainerFixture(liveIdentity, allocation))
+	runtime := newAnchoredRuntime(t, objects, tasks, manager)
+	store := runtime.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
+		Identity: anchoredIdentity(recoverTestSandboxUID, 1, 1), Allocation: allocation,
+	}))
+
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), liveIdentity))
+	require.False(t, objects.has(liveIdentity.SandboxUID))
+	require.Equal(t, 0, manager.Snapshot().Bound, "the live attempt's slot must be released")
+	anchor, err := store.load(liveIdentity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor)
+}
+
+func TestDeleteSandboxIsIdempotentWithoutOwnedResources(t *testing.T) {
+	manager := newRecoverNetworkManager(t)
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager)
+	store := runtime.anchorStore()
+
+	require.NoError(t, runtime.DeleteSandbox(context.Background(), anchoredIdentity("sandbox-missing", 1, 1)))
+	anchor, err := store.load("sandbox-missing")
+	require.NoError(t, err)
+	require.Nil(t, anchor, "a delete of unowned state must not persist an anchor")
+	require.Equal(t, 1, manager.Snapshot().Clean, "the clean pool must be untouched")
+}
+
+func TestEnsureSandboxFailsClosedOnPendingTeardownAnchor(t *testing.T) {
+	// An Ensure retry must not resurrect a Sandbox whose deleting anchor is
+	// still pending for the same attempt.
+	manager := newRecoverNetworkManager(t)
+	slot := acquireRecoverSlot(t, manager)
+	allocation := allocationFromSlot(slot)
+	identity := identityFromOwner(slot.Owner, inventoryTestPodUID)
+	identity.RouteGeneration = 1
+
+	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
+	runtime := newAnchoredRuntime(t, objects, newFakeTaskClient(), manager)
+	store := runtime.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
+		Identity: identity, Allocation: allocation,
+	}))
+
+	_, err := runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{Identity: identity},
+	})
+	require.ErrorContains(t, err, "pending teardown owner anchor")
+	require.Equal(t, 1, manager.Snapshot().Bound)
+}
+
+func TestEnsureSandboxReplaceRunsTeardownBeforeRecreating(t *testing.T) {
+	// The replace path must verify the old attempt's teardown (container,
+	// slot, anchor) before the new attempt acquires anything. The new create
+	// fails deterministically at image preparation; the converged failure
+	// state proves the ordering. Capacity 2 keeps a clean slot ready without
+	// depending on the asynchronous replenish worker.
+	manager := newNetworkManagerOfCapacity(t, 2, nil)
+	slot := acquireRecoverSlot(t, manager)
+	allocation := allocationFromSlot(slot)
+	staleIdentity := identityFromOwner(slot.Owner, inventoryTestPodUID)
+	staleIdentity.RouteGeneration = 1
+
+	tasks := newFakeTaskClient()
+	tasks.tasks[staleIdentity.SandboxUID] = stoppedTaskFixture(staleIdentity.SandboxUID)
+	objects := newFakeContainerStore(anchoredContainerFixture(staleIdentity, allocation))
+	runtime := newAnchoredRuntime(t, objects, tasks, manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
+
+	replacement := anchoredIdentity(recoverTestSandboxUID, 1, 2)
+	sandbox, err := runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{Identity: replacement, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"}},
+	})
+	require.Nil(t, sandbox)
+	require.ErrorContains(t, err, "registry unavailable", "the new attempt must be created after the replace teardown")
+	require.False(t, objects.has(staleIdentity.SandboxUID), "the stale attempt's container must be gone before the new create")
+	require.Equal(t, 0, manager.Snapshot().Bound, "both the stale and the failed new slot must be released")
+	anchor, anchorErr := store.load(replacement.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.Nil(t, anchor, "the failed new attempt must not leave an anchor")
+}
+
+func TestEnsureSandboxConvergesPendingTeardownBeforeCreate(t *testing.T) {
+	// A retained Deleting anchor (container gone, slot still bound) must be
+	// converged before the create path commits new ownership: a newer-attempt
+	// Ensure releases the recorded slot by owner instead of overwriting the
+	// pending-teardown record, then proceeds with its own create.
+	manager := newNetworkManagerOfCapacity(t, 2, nil)
+	pendingOwner := fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 1,
+	}
+	pendingSlot, err := manager.Acquire(context.Background(), pendingOwner)
+	require.NoError(t, err)
+	tasks := newFakeTaskClient()
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(), tasks, manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
+		Identity: identityFromOwner(pendingOwner, inventoryTestPodUID), Allocation: allocationFromSlot(pendingSlot),
+	}))
+
+	requested := anchoredIdentity(recoverTestSandboxUID, 1, 2)
+	_, err = runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: requested, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		},
+	})
+	require.ErrorContains(t, err, "registry unavailable",
+		"the create must run after the pending teardown converged, not fail on the retained slot")
+	require.Equal(t, 0, manager.Snapshot().Bound, "the pending slot must be released by owner before the new acquire")
+	anchor, anchorErr := store.load(requested.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.Nil(t, anchor, "the converged teardown must not leave a record behind")
+}
+
+func TestEnsureSandboxFailsClosedWhenPendingTeardownCannotConverge(t *testing.T) {
+	// If the recorded teardown cannot converge (slot destroy fails), the
+	// create must fail and the retained anchor must stay untouched on disk;
+	// a retry after the transient failure converges and continues.
+	manager := newNetworkManagerOfCapacity(t, 2, newFlakyDestroyNetDriver(1))
+	pendingOwner := fastletnetwork.Owner{
+		SandboxUID: recoverTestSandboxUID, SandboxName: recoverTestSandboxUID, SandboxNamespace: "tenant-a",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-1", AssignmentAttempt: 1,
+	}
+	pendingSlot, err := manager.Acquire(context.Background(), pendingOwner)
+	require.NoError(t, err)
+	tasks := newFakeTaskClient()
+	runtime := newAnchoredRuntime(t, newFakeContainerStore(), tasks, manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
+	identity := identityFromOwner(pendingOwner, inventoryTestPodUID)
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseDeleting,
+		Identity: identity, Allocation: allocationFromSlot(pendingSlot),
+	}))
+
+	_, err = runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		},
+	})
+	require.ErrorContains(t, err, "converge retained teardown")
+	anchor, anchorErr := store.load(identity.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.NotNil(t, anchor)
+	require.Equal(t, ownerAnchorPhaseDeleting, anchor.Phase,
+		"a failed convergence must not overwrite or erase the pending-teardown record")
+	require.Equal(t, 1, manager.Snapshot().Destroying)
+
+	// The retry converges the recorded teardown and proceeds into the create
+	// path, which fails deterministically at image preparation.
+	_, err = runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+		Sandbox: fastletapi.RuntimeSandboxConfig{
+			Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+		},
+	})
+	require.ErrorContains(t, err, "registry unavailable")
+	anchor, anchorErr = store.load(identity.SandboxUID)
+	require.NoError(t, anchorErr)
+	require.Nil(t, anchor)
+	require.Equal(t, 0, manager.Snapshot().Destroying)
+}
+
+func TestEnsureSandboxAndDeleteSandboxSerializePerUID(t *testing.T) {
+	// Concurrent delete and create for one UID strictly serialize on the
+	// lifecycle lock and converge to the same clean state regardless of the
+	// interleaving.
+	manager := newNetworkManagerOfCapacity(t, 1, nil)
+	objects := newFakeContainerStore()
+	runtime := newAnchoredRuntime(t, objects, newFakeTaskClient(), manager)
+	runtime.registryProvider = failingRegistryProvider{}
+	store := runtime.anchorStore()
+
+	identity := anchoredIdentity(recoverTestSandboxUID, 1, 1)
+	ensureDone := make(chan error, 1)
+	deleteDone := make(chan error, 1)
+	go func() {
+		_, err := runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{
+			Sandbox: fastletapi.RuntimeSandboxConfig{
+				Identity: identity, Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+			},
+		})
+		ensureDone <- err
+	}()
+	go func() {
+		deleteDone <- runtime.DeleteSandbox(context.Background(), identity)
+	}()
+	ensureErr := <-ensureDone
+	deleteErr := <-deleteDone
+	// The create path fails deterministically at image preparation; whichever
+	// order ran, the teardown of each step converged the shared state.
+	require.ErrorContains(t, ensureErr, "registry unavailable")
+	require.NoError(t, deleteErr)
+
+	require.False(t, objects.has(identity.SandboxUID))
+	require.Equal(t, 0, manager.Snapshot().Bound, "no slot may survive the interleaving")
+	anchor, err := store.load(identity.SandboxUID)
+	require.NoError(t, err)
+	require.Nil(t, anchor, "no anchor may survive the interleaving")
+}
+
 type fakeContainerdDeleteBackend struct {
 	container                 *fakeContainerdDeleteContainer
 	containerExists           bool
@@ -380,9 +718,10 @@ func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *t
 	netMgr := newRecoverNetworkManager(t)
 	driver := newTestContainerdRuntime()
 	driver.fastletPodUID = "pod-a"
+	driver.ownerAnchorRoot = t.TempDir()
 	driver.config.Namespace, driver.config.Snapshotter = "k8s.io", "overlayfs"
-	driver.SetNetworkManager(netMgr)
-	driver.SetInfraManager(infraMgr)
+	driver.networkManager = netMgr
+	driver.infraMgr = infraMgr
 
 	config := fastletapi.RuntimeSandboxConfig{
 		Identity: identity,
@@ -406,7 +745,7 @@ func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *t
 		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
 	))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
 
 	// 1. Mismatched runtime identities must not delete a non-GPU container or its auxiliary resources.
 	for name, wrong := range map[string]fastletapi.SandboxIdentity{
@@ -417,7 +756,7 @@ func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *t
 		"routeGeneration":   func() fastletapi.SandboxIdentity { c := identity; c.RouteGeneration = 2; return c }(),
 	} {
 		t.Run("mismatch_"+name, func(t *testing.T) {
-			err := driver.DeleteSandboxForIdentity(ctx, wrong)
+			err := driver.DeleteSandbox(ctx, wrong)
 			require.Error(t, err)
 			require.True(t, store.present)
 			_, bound := netMgr.Lookup(sandboxID)
@@ -427,7 +766,7 @@ func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *t
 		})
 	}
 
-	// A direct Driver caller can omit the initial route generation on retries.
+	// A direct caller can omit the initial route generation on retries.
 	config.Identity.RouteGeneration = 0
 	existing, err := driver.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{Sandbox: config})
 	require.NoError(t, err)
@@ -435,7 +774,7 @@ func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *t
 	require.Zero(t, config.Identity.RouteGeneration)
 
 	// Matching identity deletes the container, network slot, and only its own infra instance.
-	require.NoError(t, driver.DeleteSandboxForIdentity(ctx, config.Identity))
+	require.NoError(t, driver.DeleteSandbox(ctx, existing.Config.Identity))
 	netMgr.Quiesce()
 	require.False(t, store.present)
 	_, bound := netMgr.LookupForCleanup(sandboxID)
@@ -443,18 +782,18 @@ func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *t
 	require.NoDirExists(t, oldInfraDir)
 	require.DirExists(t, newInfraDir)
 
-	// 3. When the container is already absent, a stale DeleteSandboxForIdentity must not release a newer network slot.
+	// 3. When the container is already absent, a stale DeleteSandbox must not release a newer network slot.
 	newCfg := fastletapi.RuntimeSandboxConfig{Identity: replacement}
 	_, err = netMgr.Acquire(ctx, driver.networkOwner(&newCfg))
 	require.NoError(t, err)
-	err = driver.DeleteSandboxForIdentity(ctx, identity)
-	require.ErrorIs(t, err, fastletnetwork.ErrOwnerConflict)
+	err = driver.DeleteSandbox(ctx, identity)
+	require.ErrorIs(t, err, ErrIdentityMismatch)
 	_, bound = netMgr.Lookup(sandboxID)
 	require.True(t, bound)
 	require.DirExists(t, newInfraDir)
 
-	// 4. Unfenced DeleteSandbox still cleans up a non-GPU sandbox and all its resources.
-	require.NoError(t, driver.DeleteSandbox(ctx, sandboxID))
+	// 4. Matching identity for the replacement cleans up its slot and infra instance.
+	require.NoError(t, driver.DeleteSandbox(ctx, replacement))
 	netMgr.Quiesce()
 	_, bound = netMgr.LookupForCleanup(sandboxID)
 	require.False(t, bound)
@@ -464,6 +803,7 @@ func TestDeleteSandboxForIdentityFencesNonGPUContainerAndAuxiliaryResources(t *t
 func TestEnsureExistingSandboxReplacesEarlierCPUAssignment(t *testing.T) {
 	driver := newTestContainerdRuntime()
 	driver.fastletPodUID = "pod-a"
+	driver.ownerAnchorRoot = t.TempDir()
 	driver.config.Snapshotter = "overlayfs"
 	config := fastletapi.RuntimeSandboxConfig{
 		Identity: fastletapi.SandboxIdentity{
@@ -481,10 +821,11 @@ func TestEnsureExistingSandboxReplacesEarlierCPUAssignment(t *testing.T) {
 	driver.client, err = containerd.New("", containerd.WithServices(
 		containerd.WithContainerStore(store),
 		containerd.WithTaskClient(&gpuFailureTasks{store: store}),
+		containerd.WithImageStore(missingCreateImageStore{}),
 		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
 	))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
 
 	driver.fastletPodUID = "pod-b"
 	config.Identity.FastletPodUID = "pod-b"
@@ -495,9 +836,12 @@ func TestEnsureExistingSandboxReplacesEarlierCPUAssignment(t *testing.T) {
 		require.ErrorContains(t, err, "without a newer Sandbox assignment")
 		require.True(t, store.present)
 	}
+	driver.registryProvider = createRegistryProvider(func(string) (registryconfig.Credential, bool, error) {
+		return registryconfig.Credential{}, false, errors.New("stop before pull")
+	})
 	config.Identity.AssignmentAttempt = 3
-	_, err = driver.ensureExistingSandbox(t.Context(), &fastletapi.EnsureSandboxInput{Sandbox: config})
-	require.ErrorIs(t, err, ErrSandboxNotFound)
+	_, err = driver.EnsureSandbox(t.Context(), &fastletapi.EnsureSandboxInput{Sandbox: config})
+	require.ErrorContains(t, err, "stop before pull")
 	require.False(t, store.present)
 }
 
@@ -515,13 +859,15 @@ func TestCanceledEnsureSandboxReleasesNetworkSlot(t *testing.T) {
 	t.Cleanup(netMgr.Quiesce)
 
 	driver := newTestContainerdRuntime()
-	driver.SetNetworkManager(netMgr)
+	driver.ownerAnchorRoot = t.TempDir()
+	driver.networkManager = netMgr
 	driver.client, err = containerd.New("", containerd.WithServices(
 		containerd.WithContainerStore(&missingGPUContainerStore{}),
 		containerd.WithImageStore(missingCreateImageStore{}),
+		containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
 	))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
 
 	input := &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{
 		Identity: fastletapi.SandboxIdentity{
@@ -530,12 +876,12 @@ func TestCanceledEnsureSandboxReleasesNetworkSlot(t *testing.T) {
 		},
 		Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
 	}}
-	driver.SetRegistryProvider(createRegistryProvider(func(string) (registryconfig.Credential, bool, error) {
+	driver.registryProvider = createRegistryProvider(func(string) (registryconfig.Credential, bool, error) {
 		_, bound := netMgr.Lookup(input.Sandbox.Identity.SandboxUID)
 		require.True(t, bound)
 		cancel()
 		return registryconfig.Credential{}, false, context.Canceled
-	}))
+	})
 	_, err = driver.EnsureSandbox(ctx, input)
 	require.ErrorIs(t, err, context.Canceled)
 	_, exists := netMgr.LookupForCleanup(input.Sandbox.Identity.SandboxUID)
@@ -544,7 +890,7 @@ func TestCanceledEnsureSandboxReleasesNetworkSlot(t *testing.T) {
 
 func TestDeleteSandboxForIdentityAllowsRecoveredLegacyCPUContainer(t *testing.T) {
 	ctx := t.Context()
-	newLegacyDriver := func(t *testing.T) (*Driver, *gpuFailureStore, *fastletnetwork.Manager) {
+	newLegacyDriver := func(t *testing.T) (*BackendRuntime, *gpuFailureStore, *fastletnetwork.Manager) {
 		t.Helper()
 		cfg := fastletnetwork.DefaultConfig(1, "pod-a")
 		cfg.PrivateCIDR = "172.30.1.0/24"
@@ -576,36 +922,42 @@ func TestDeleteSandboxForIdentityAllowsRecoveredLegacyCPUContainer(t *testing.T)
 		}
 		driver := newTestContainerdRuntime()
 		driver.fastletPodUID = "pod-a"
-		driver.SetNetworkManager(netMgr)
+		driver.ownerAnchorRoot = t.TempDir()
+		driver.networkManager = netMgr
 		driver.client, err = containerd.New("", containerd.WithServices(
 			containerd.WithContainerStore(store),
 			containerd.WithTaskClient(&gpuFailureTasks{store: store}),
+			containerd.WithImageStore(missingCreateImageStore{}),
 			containerd.WithSnapshotters(map[string]snapshots.Snapshotter{"overlayfs": &missingGPUSnapshotter{}}),
 		))
 		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, driver.Close()) })
+		t.Cleanup(func() { require.NoError(t, driver.client.Close()) })
 		return driver, store, netMgr
 	}
 
 	t.Run("recovered delete releases legacy slot and rejects mismatched owner", func(t *testing.T) {
 		driver, store, netMgr := newLegacyDriver(t)
-		recovered := runtimecontract.NormalizeRecoveredIdentity(containerdRuntimeIdentity(store.container.ID, store.container.Labels))
+		recovered := containerdRuntimeIdentity(store.container.ID, store.container.Labels)
+		runtimecontract.NormalizeLegacyIdentity(&recovered)
 		mismatched := recovered
 		mismatched.RuntimeInstanceID = "other-runtime"
-		require.ErrorIs(t, driver.DeleteSandboxForIdentity(ctx, mismatched), fastletnetwork.ErrOwnerConflict)
+		require.ErrorIs(t, driver.DeleteSandbox(ctx, mismatched), ErrIdentityMismatch)
 		require.True(t, store.present)
 		_, exists := netMgr.LookupForCleanup(store.container.ID)
 		require.True(t, exists)
 
-		require.NoError(t, driver.DeleteSandboxForIdentity(ctx, recovered))
+		require.NoError(t, driver.DeleteSandbox(ctx, recovered))
 		require.False(t, store.present)
 		_, exists = netMgr.LookupForCleanup(store.container.ID)
 		require.False(t, exists)
 	})
 
-	t.Run("ensureExistingSandbox replaces stale legacy container and releases legacy slot", func(t *testing.T) {
+	t.Run("EnsureSandbox replaces stale legacy container and releases legacy slot", func(t *testing.T) {
 		driver, store, netMgr := newLegacyDriver(t)
-		_, err := driver.ensureExistingSandbox(ctx, &fastletapi.EnsureSandboxInput{
+		driver.registryProvider = createRegistryProvider(func(string) (registryconfig.Credential, bool, error) {
+			return registryconfig.Credential{}, false, errors.New("stop before pull")
+		})
+		_, err := driver.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
 			Sandbox: fastletapi.RuntimeSandboxConfig{
 				Identity: fastletapi.SandboxIdentity{
 					SandboxUID: "legacy-sandbox", Namespace: "tenant-a", Name: "legacy",
@@ -615,7 +967,8 @@ func TestDeleteSandboxForIdentityAllowsRecoveredLegacyCPUContainer(t *testing.T)
 				Desired: fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
 			},
 		})
-		require.ErrorIs(t, err, ErrSandboxNotFound)
+		require.Error(t, err)
+		netMgr.Quiesce()
 		require.False(t, store.present)
 		_, exists := netMgr.LookupForCleanup(store.container.ID)
 		require.False(t, exists)

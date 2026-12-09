@@ -413,14 +413,14 @@ func TestProbeReflinkDirCleansUpAndHandlesInvalidPaths(t *testing.T) {
 	require.Empty(t, entries, "probe must clean up its temporary directory")
 }
 
-func TestDriverUpperCopyPolicy(t *testing.T) {
+func TestVMMEngineUpperCopyPolicy(t *testing.T) {
 	t.Setenv(snapshotAllowCopyFallbackEnv, "")
 	t.Setenv(snapshotCopyFallbackMaxBytesEnv, "")
 
-	qualified := &Driver{reflinkQualified: true}
+	qualified := &VMMEngine{cfg: VMMEngineConfig{ReflinkQualified: true}}
 	require.Equal(t, upperCopyPolicy{RequireReflink: true}, qualified.upperCopyPolicy())
 
-	unqualified := &Driver{reflinkQualified: false}
+	unqualified := &VMMEngine{cfg: VMMEngineConfig{ReflinkQualified: false}}
 	require.Equal(t, upperCopyPolicy{RequireReflink: false}, unqualified.upperCopyPolicy())
 
 	t.Setenv(snapshotAllowCopyFallbackEnv, "true")
@@ -488,4 +488,76 @@ func TestCopyUpperExtentsRejectsSparseScanExceedingLogicalCap(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, upperCopySparseScan, method)
+}
+
+func TestProbeSparseHoleDirGranularityAndTHPDetection(t *testing.T) {
+	t.Run("rejects_empty_and_missing_dirs_and_cleans_up_probe_file", func(t *testing.T) {
+		require.False(t, probeSparseHoleDir(""))
+		require.False(t, probeSparseHoleDir(filepath.Join(t.TempDir(), "does-not-exist")))
+
+		dir := t.TempDir()
+		_ = probeSparseHoleDir(dir)
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries, "probe must remove its temporary file")
+	})
+
+	t.Run("uses_4MiB_logical_file_and_checks_exact_4KiB_extent_boundaries", func(t *testing.T) {
+		dir := t.TempDir()
+		var observedSize int64
+		ok := probeSparseHoleDirWithSeek(dir, func(fd int, offset int64, whence int) (int64, error) {
+			var st unix.Stat_t
+			require.NoError(t, unix.Fstat(fd, &st))
+			observedSize = st.Size
+			switch {
+			case whence == unix.SEEK_HOLE && offset == 0:
+				return 0, nil
+			case whence == unix.SEEK_DATA && offset == 0:
+				return firecrackerPageBytes, nil
+			case whence == unix.SEEK_HOLE && offset == firecrackerPageBytes:
+				return 2 * firecrackerPageBytes, nil
+			default:
+				t.Fatalf("unexpected seek(%d, %d)", offset, whence)
+				return 0, unix.EINVAL
+			}
+		})
+		require.True(t, ok)
+		require.Equal(t, int64(4<<20), observedSize, "probe file must exceed 2 MiB so tmpfs huge=within_size cannot bypass detection")
+	})
+
+	t.Run("rejects_2MiB_thp_folio_materialization", func(t *testing.T) {
+		dir := t.TempDir()
+		// Simulates tmpfs with huge=always or huge=within_size materializing
+		// [0, 2 MiB) on the 4 KiB write at offset 4096.
+		ok := probeSparseHoleDirWithSeek(dir, func(_ int, offset int64, whence int) (int64, error) {
+			switch {
+			case whence == unix.SEEK_HOLE && offset == 0:
+				return 2 << 20, nil
+			case whence == unix.SEEK_DATA && offset == 0:
+				return 0, nil
+			default:
+				return 2 << 20, nil
+			}
+		})
+		require.False(t, ok)
+	})
+
+	t.Run("rejects_trailing_extent_expansion_beyond_4KiB", func(t *testing.T) {
+		dir := t.TempDir()
+		// Leading hole [0, 4096) survives, but the allocated data extent runs
+		// past 8192 (e.g., larger block/allocation granularity or tail prealloc).
+		ok := probeSparseHoleDirWithSeek(dir, func(_ int, offset int64, whence int) (int64, error) {
+			switch {
+			case whence == unix.SEEK_HOLE && offset == 0:
+				return 0, nil
+			case whence == unix.SEEK_DATA && offset == 0:
+				return firecrackerPageBytes, nil
+			case whence == unix.SEEK_HOLE && offset == firecrackerPageBytes:
+				return 2 << 20, nil
+			default:
+				return 0, unix.EINVAL
+			}
+		})
+		require.False(t, ok)
+	})
 }

@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -63,7 +65,7 @@ func TestLocalBlobPinsSurviveEvictionUntilDeviceCleanup(t *testing.T) {
 	desc, source := retainTestBlob(t, "checkpoint")
 	image := blobTestImage(t, desc)
 	home := t.TempDir()
-	lowers := cachedLowers(home, image)
+	lowers := cachedLowers(t.Context(), home, image)
 	require.Len(t, lowers, 1)
 	require.NotEmpty(t, lowers[0].File)
 	pin, err := os.Stat(lowers[0].File)
@@ -72,11 +74,11 @@ func TestLocalBlobPinsSurviveEvictionUntilDeviceCleanup(t *testing.T) {
 	require.Equal(t, desc.Digest.String(), lowers[0].Digest)
 	require.ErrorContains(t, trimBlobCache(0, 0, 0), "live device files retained")
 	require.FileExists(t, blobCachePath(desc.Digest))
-	require.Equal(t, lowers, cachedLowers(home, image), "pin creation is idempotent")
+	require.Equal(t, lowers, cachedLowers(t.Context(), home, image), "pin creation is idempotent")
 	// Existing teardown removes the owning directory after device release.
 	require.NoError(t, os.RemoveAll(home))
 	require.NoError(t, trimBlobCache(0, 0, 0))
-	require.Empty(t, cachedLowers(t.TempDir(), image)[0].File, "evicted blobs use remote digest/size")
+	require.Empty(t, cachedLowers(t.Context(), t.TempDir(), image)[0].File, "evicted blobs use remote digest/size")
 }
 
 func TestLocalBlobCacheEvictsOldestAndProtectsPinnedBudget(t *testing.T) {
@@ -89,7 +91,7 @@ func TestLocalBlobCacheEvictsOldestAndProtectsPinnedBudget(t *testing.T) {
 	require.NoFileExists(t, blobCachePath(first.Digest))
 	require.FileExists(t, blobCachePath(second.Digest))
 	image := blobTestImage(t, second)
-	require.NotEmpty(t, cachedLowers(t.TempDir(), image)[0].File)
+	require.NotEmpty(t, cachedLowers(t.Context(), t.TempDir(), image)[0].File)
 	global.blobCacheMaxBytes = 3
 	path := filepath.Join(t.TempDir(), "incoming")
 	require.NoError(t, os.WriteFile(path, []byte("add"), 0600))
@@ -105,17 +107,34 @@ func TestLocalBlobCacheBusyDisabledAndInvalidSource(t *testing.T) {
 	image := blobTestImage(t, desc)
 	unlock, err := tryLock(blobCacheRoot(), "cache")
 	require.NoError(t, err)
-	require.Empty(t, cachedLowers(t.TempDir(), image)[0].File)
-	require.ErrorIs(t, retainCheckpointLayers(context.Background(), nil, t.TempDir()), errBusy)
-	unlock()
+
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancelShort()
+	require.Empty(t, cachedLowers(shortCtx, t.TempDir(), image)[0].File)
+	shortWriteCtx, cancelShortWrite := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancelShortWrite()
+	err = retainCheckpointLayers(shortWriteCtx, nil, t.TempDir())
+	require.ErrorIs(t, err, errBusy)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		unlock()
+	}()
+	require.NoError(t, retainCheckpointLayers(t.Context(), nil, t.TempDir()))
 
 	// Concurrent readers holding a shared lock must still hit the local blob cache.
 	unlockShared, err := trySharedLock(blobCacheRoot(), "cache")
 	require.NoError(t, err)
-	require.NotEmpty(t, cachedLowers(t.TempDir(), image)[0].File)
-	unlockShared()
+	require.NotEmpty(t, cachedLowers(t.Context(), t.TempDir(), image)[0].File)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		unlockShared()
+	}()
+	require.NoError(t, retainCheckpointLayers(t.Context(), nil, t.TempDir()))
+
 	global.blobCacheMaxBytes = 0
-	require.Empty(t, cachedLowers(t.TempDir(), image)[0].File)
+	require.Empty(t, cachedLowers(t.Context(), t.TempDir(), image)[0].File)
 	require.NoError(t, retainCheckpointLayers(context.Background(), nil, t.TempDir()))
 	global.blobCacheMaxBytes = 1024
 	artifacts := t.TempDir()
@@ -126,6 +145,64 @@ func TestLocalBlobCacheBusyDisabledAndInvalidSource(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, retainCheckpointLayers(ctx, []oci.Descriptor{desc}, artifacts), context.Canceled)
+}
+
+func TestLocalBlobCacheConcurrentPinAndReadWaitCleanly(t *testing.T) {
+	setupBlobCache(t)
+	seedDesc, _ := retainTestBlob(t, "shared-base-layer")
+	image := blobTestImage(t, seedDesc)
+
+	const workers = 4
+	start := make(chan struct{})
+	errs := make(chan error, workers*2)
+	var wg sync.WaitGroup
+
+	for i := range workers {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			payload := fmt.Sprintf("concurrent-checkpoint-%d", idx)
+			desc := oci.Descriptor{Digest: digest.FromString(payload), Size: int64(len(payload))}
+			staging := t.TempDir()
+			artifactsDir := filepath.Join(staging, "artifacts")
+			blobPath := filepath.Join(artifactsDir, "blobs/sha256", desc.Digest.Encoded())
+			if err := os.MkdirAll(filepath.Dir(blobPath), 0o700); err != nil {
+				errs <- err
+				return
+			}
+			if err := os.WriteFile(blobPath, []byte(payload), 0o600); err != nil {
+				errs <- err
+				return
+			}
+			<-start
+			errs <- retainCheckpointLayersWithPin(
+				t.Context(),
+				[]oci.Descriptor{seedDesc, desc},
+				artifactsDir,
+				filepath.Join(staging, ".cache-pins"),
+				map[digest.Digest]bool{seedDesc.Digest: true, desc.Digest: true},
+			)
+		}(i)
+
+		go func() {
+			defer wg.Done()
+			home := t.TempDir()
+			<-start
+			lowers := cachedLowers(t.Context(), home, image)
+			if len(lowers) != 1 || lowers[0].File == "" {
+				errs <- fmt.Errorf("cachedLowers missed local blob under contention: %+v", lowers)
+				return
+			}
+			errs <- nil
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
 }
 
 func TestLocalCheckpointMetadataAndBlobsSurviveStagingCleanup(t *testing.T) {
@@ -151,7 +228,7 @@ func TestLocalCheckpointMetadataAndBlobsSurviveStagingCleanup(t *testing.T) {
 	require.NoError(t, resolveTemplate(context.Background(), &template, dockerConfig{}))
 	image, err := resolveImage(context.Background(), template.Template.Snapfiles, dockerConfig{})
 	require.NoError(t, err)
-	lowers := cachedLowers(t.TempDir(), image)
+	lowers := cachedLowers(t.Context(), t.TempDir(), image)
 	content, err := os.ReadFile(lowers[0].File)
 	require.NoError(t, err)
 	require.Equal(t, "checkpoint", string(content))
@@ -263,7 +340,7 @@ func TestLocalBlobCrossFilesystemFallsBackWithoutCopy(t *testing.T) {
 	if cached.Sys().(*syscall.Stat_t).Dev == remoteDir.Sys().(*syscall.Stat_t).Dev {
 		t.Skip("test requires separate filesystems")
 	}
-	require.Empty(t, cachedLowers(other, blobTestImage(t, desc))[0].File)
+	require.Empty(t, cachedLowers(t.Context(), other, blobTestImage(t, desc))[0].File)
 	path := filepath.Join(other, "source")
 	require.NoError(t, os.WriteFile(path, []byte("new"), 0600))
 	err = retainBlob(path, digest.FromString("new"), 3)
@@ -277,16 +354,17 @@ func TestTrimBlobCacheForSnapshotCapacity(t *testing.T) {
 	unpinned, _ := retainTestBlob(t, "reclaimable")
 	pinned, _ := retainTestBlob(t, "live")
 	home := t.TempDir()
-	lower := cachedLowers(home, blobTestImage(t, pinned))[0]
+	lower := cachedLowers(t.Context(), home, blobTestImage(t, pinned))[0]
 	require.NotEmpty(t, lower.File)
-	run := func(minFree uint64) error {
+	run := func(ctx context.Context, minFree uint64) error {
 		command := newTrimBlobCacheCommand()
+		command.SetContext(ctx)
 		command.SetArgs([]string{"--min-free-bytes", strconv.FormatUint(minFree, 10)})
 		return command.Execute()
 	}
 	// Even with entries below the byte/file budget, a staging-space request
 	// reclaims unpinned data. An impossible target must not unlink live files.
-	require.ErrorContains(t, run(^uint64(0)), "live device files retained")
+	require.ErrorContains(t, run(t.Context(), ^uint64(0)), "live device files retained")
 	require.NoFileExists(t, blobCachePath(unpinned.Digest))
 	require.FileExists(t, blobCachePath(pinned.Digest))
 	data, err := os.ReadFile(lower.File)
@@ -299,10 +377,15 @@ func TestTrimBlobCacheForSnapshotCapacity(t *testing.T) {
 	global.blobCacheMaxBytes = 0
 	unlock, err := tryLock(blobCacheRoot(), "cache")
 	require.NoError(t, err)
-	require.ErrorIs(t, run(0), errBusy)
+	busyCtx, cancelBusy := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancelBusy()
+	require.ErrorIs(t, run(busyCtx, 0), errBusy)
 	require.FileExists(t, blobCachePath(pinned.Digest))
-	unlock()
-	require.NoError(t, run(0))
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		unlock()
+	}()
+	require.NoError(t, run(t.Context(), 0))
 	require.NoFileExists(t, blobCachePath(pinned.Digest))
 }
 

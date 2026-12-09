@@ -8,20 +8,19 @@ import (
 	"os"
 	"path/filepath"
 
-	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
 )
 
 const managedRootfsCaptureVersion = "1.17.0"
 
-func (d *Driver) selectVMM(ctx context.Context, version string) (*firecrackervmm.Selection, error) {
-	if d.config.VMMDir == "" {
+func resolveVMMSelection(ctx context.Context, vmmDir string, jailed bool, version string) (*firecrackervmm.Selection, error) {
+	if vmmDir == "" {
 		return nil, nil //nolint:nilnil // Fixed-binary mode has no managed selection.
 	}
 	if version == "" {
 		return nil, fmt.Errorf("existing artifact has no Firecracker version")
 	}
-	selected, err := firecrackervmm.Resolve(ctx, d.config.VMMDir, version, d.config.JailerPath != "")
+	selected, err := firecrackervmm.Resolve(ctx, vmmDir, version, jailed)
 	if errors.Is(err, firecrackervmm.ErrVersionUnavailable) {
 		return nil, fmt.Errorf("%w: %w", ErrIncompatibleArtifact, err)
 	}
@@ -31,54 +30,24 @@ func (d *Driver) selectVMM(ctx context.Context, version string) (*firecrackervmm
 	return &selected, nil
 }
 
-func (d *Driver) selectCachedVMM(ctx context.Context, image string) (*firecrackervmm.Selection, error) {
-	if d.config.VMMDir == "" {
-		return nil, nil //nolint:nilnil // Fixed-binary mode has no managed selection.
+func verifyPreparedOCIVMM(ociRoot, id string, selected *firecrackervmm.Selection) error {
+	if selected == nil {
+		return nil
 	}
-	raw, err := os.ReadFile(cachedManifestPath(d.config.StateRoot, image))
+	raw, err := os.ReadFile(filepath.Join(ociRoot, "sandboxes", id, "state.json"))
 	if err != nil {
-		// The runtime-agent commits manifest.json last: without it the pull
-		// is still in flight (or was interrupted). Report it as not ready so
-		// the boot worker retries, like validateRestoreCompatibility does,
-		// instead of failing the Sandbox on a transient ENOENT.
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %q has no committed manifest yet", ErrImageNotReady, image)
-		}
-		return nil, err
-	}
-	manifest, err := artifacts.DecodeVMManifest(raw)
-	if err != nil {
-		return nil, err
-	}
-	return d.selectVMM(ctx, manifest.Compatibility.FirecrackerVersion)
-}
-
-func (d *Driver) preparedVMM(ctx context.Context, id string, manifest artifacts.VMManifest) (*firecrackervmm.Selection, error) {
-	selected, err := d.selectVMM(ctx, manifest.Compatibility.FirecrackerVersion)
-	if err != nil || selected == nil {
-		return selected, err
-	}
-	raw, err := os.ReadFile(filepath.Join(d.ociRoot(), "sandboxes", id, "state.json"))
-	if err != nil {
-		return nil, err
+		return err
 	}
 	var state struct {
 		VMM *firecrackervmm.Selection `json:"vmm"`
 	}
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return nil, err
+		return err
 	}
 	if state.VMM == nil || state.VMM.BinaryPath != selected.BinaryPath || state.VMM.Version != selected.Version {
-		return nil, fmt.Errorf("prepared OCI VMM selection disagrees with manifest")
+		return fmt.Errorf("prepared OCI VMM selection disagrees with manifest")
 	}
-	return selected, nil
-}
-
-func (d *Driver) selectionVersion(selected *firecrackervmm.Selection) string {
-	if selected != nil {
-		return selected.Version
-	}
-	return d.firecrackerVersion()
+	return nil
 }
 
 // Managed releases are verified at delivery. Compare executable contents:

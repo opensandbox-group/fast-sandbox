@@ -44,9 +44,9 @@ func (m *SandboxManager) initializeInfraInstance(ctx context.Context, metadata *
 	network := metadata.Allocation.Network
 	if network.IP != "" {
 		instance, err = m.infraManager.InitializeInstance(ctx, &metadata.Config, network.IP)
-	} else if provider, ok := m.runtime.(AccessDescriptorProvider); ok {
+	} else if m.caps.Access != nil {
 		var access dataplane.AccessDescriptor
-		access, err = provider.GetAccessDescriptor(identity.SandboxUID)
+		access, err = m.caps.Access.GetAccessDescriptor(ctx, identity)
 		if err == nil {
 			switch access.Kind {
 			case dataplane.AccessKindDirectIP:

@@ -18,6 +18,7 @@ import (
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/fastlet/gpu"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const cudaProbe = `
@@ -65,11 +66,16 @@ func TestGPUContainerdCUDA(t *testing.T) {
 	t.Setenv("POD_NAME", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
-	driver := newWithConfig(apiv1alpha2.RuntimeContainer, "gpu-e2e-profile", RuntimeConfig{Handler: "io.containerd.runc.v2", Namespace: namespace, Snapshotter: snapshotter})
-	require.NoError(t, driver.Initialize(ctx, socket))
-	t.Cleanup(func() { require.NoError(t, driver.Close()) })
+	driver := newRuntimeWithConfig(apiv1alpha2.RuntimeContainer, "gpu-e2e-profile", RuntimeConfig{Handler: "io.containerd.runc.v2", Namespace: namespace, Snapshotter: snapshotter})
+	driver.socketPath = socket
+	driver.ownerAnchorRoot = t.TempDir()
+	client, err := openContainerdClient(socket, namespace)
+	require.NoError(t, err)
+	driver.client = client
+	driver.probe = driver.probeCapabilities
+	t.Cleanup(func() { closeTestGPURuntime(t, driver) })
 	driver.fastletPodUID = runID
-	driver.SetNamespace("gpu-e2e")
+	driver.fastletNamespace = "gpu-e2e"
 	root := t.TempDir()
 	newManager := func() *gpu.Manager {
 		manager, err := gpu.New(root, ids, 1, runID, namespace, socket)
@@ -90,15 +96,15 @@ func TestGPUContainerdCUDA(t *testing.T) {
 	unpacked, err := source.IsUnpacked(imageCtx, snapshotter)
 	require.NoError(t, err)
 	require.True(t, unpacked, "wait until containerd finishes unpacking the test image")
-	var cleanupIDs []string
+	var cleanupIdentities []fastletapi.SandboxIdentity
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cleanupCancel()
-		for _, uid := range cleanupIDs {
-			if err := driver.DeleteSandbox(cleanupCtx, uid); err != nil {
-				t.Errorf("cleanup %s: %v", uid, err)
+		for _, identity := range cleanupIdentities {
+			if err := driver.DeleteSandbox(cleanupCtx, identity); err != nil {
+				t.Errorf("cleanup %s: %v", identity.SandboxUID, err)
 			}
-			_ = os.Remove(filepath.Join("/var/log/fast-sandbox", uid+".log"))
+			_ = os.Remove(filepath.Join("/var/log/fast-sandbox", identity.SandboxUID+".log"))
 		}
 	})
 	probeMode := "cuda-only"
@@ -107,18 +113,19 @@ func TestGPUContainerdCUDA(t *testing.T) {
 	}
 	inputFor := func(suffix string) *fastletapi.EnsureSandboxInput {
 		uid := runID + "-" + suffix
-		cleanupIDs = append(cleanupIDs, uid)
+		identity := fastletapi.SandboxIdentity{SandboxUID: uid, Name: uid, Namespace: "gpu-e2e", FastletPodUID: runID, RuntimeInstanceID: uid + "-instance", InstanceGeneration: 1, AssignmentAttempt: 1, RouteGeneration: 1}
+		cleanupIdentities = append(cleanupIdentities, identity)
 		return &fastletapi.EnsureSandboxInput{Sandbox: fastletapi.RuntimeSandboxConfig{
-			Identity: fastletapi.SandboxIdentity{SandboxUID: uid, Name: uid, Namespace: "gpu-e2e", FastletPodUID: runID, RuntimeInstanceID: uid + "-instance", InstanceGeneration: 1, AssignmentAttempt: 1, RouteGeneration: 1},
+			Identity: identity,
 			Desired:  fastletapi.SandboxDesiredSpec{Image: image, RuntimeProfileHash: "gpu-e2e-profile", ResourceProfileHash: "gpu-e2e-resource", Command: []string{"python", "-c", cudaProbe, probeMode}},
 			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "1", Memory: "4Gi", PIDs: 512},
 		}}
 	}
-	awaitCUDA := func(input *fastletapi.EnsureSandboxInput, metadata *SandboxMetadata) string {
+	awaitCUDA := func(input *fastletapi.EnsureSandboxInput, sandbox *runtimecontract.Sandbox) string {
 		t.Helper()
-		require.NotNil(t, metadata.Allocation.GPU)
-		require.Len(t, metadata.Allocation.GPU.Devices, 1)
-		device := strings.TrimPrefix(metadata.Allocation.GPU.Devices[0], "nvidia.com/gpu=")
+		require.NotNil(t, sandbox.Allocation.GPU)
+		require.Len(t, sandbox.Allocation.GPU.Devices, 1)
+		device := strings.TrimPrefix(sandbox.Allocation.GPU.Devices[0], "nvidia.com/gpu=")
 		require.Contains(t, ids, device)
 		logPath := filepath.Join("/var/log/fast-sandbox", input.Sandbox.Identity.SandboxUID+".log")
 		var log string
@@ -139,11 +146,11 @@ func TestGPUContainerdCUDA(t *testing.T) {
 	if len(ids) == 2 {
 		inputs = append(inputs, inputFor("b"))
 	}
-	var running []*SandboxMetadata
+	var running []*runtimecontract.Sandbox
 	for _, input := range inputs {
-		metadata, err := driver.EnsureSandbox(ctx, input)
+		sandbox, err := driver.EnsureSandbox(ctx, input)
 		require.NoError(t, err)
-		running = append(running, metadata)
+		running = append(running, sandbox)
 	}
 	var assigned []string
 	for i, input := range inputs {
@@ -158,10 +165,9 @@ func TestGPUContainerdCUDA(t *testing.T) {
 	require.NoError(t, manager.Close())
 	driver.gpuManager = nil
 	manager = newManager()
-	managed, err := driver.ListManagedSandboxes(ctx)
+	managed, err := driver.Recover(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, managed, len(inputs))
-	require.NoError(t, driver.RecoverRuntimeResources(ctx, managed, nil))
 	for i, input := range inputs {
 		recovered, err := driver.EnsureSandbox(ctx, input)
 		require.NoError(t, err)
@@ -181,11 +187,11 @@ func TestGPUContainerdCUDA(t *testing.T) {
 		_, err = driver.EnsureSandbox(ctx, replacement)
 		require.ErrorIs(t, err, gpu.ErrExhausted, "a failed task must keep its GPU until cleanup is authorized")
 		require.NoError(t, driver.CleanupTerminalFailure(ctx, owner))
-		failed, err := driver.InspectSandbox(ctx, owner.SandboxUID)
+		failed, err := driver.InspectSandbox(ctx, owner)
 		require.NoError(t, err)
-		require.Equal(t, gpuFailedPhase, failed.Phase)
+		require.Equal(t, runtimecontract.ObservationTerminalFailed, failed.Observation.State)
 	} else {
-		require.NoError(t, driver.DeleteSandbox(ctx, owner.SandboxUID))
+		require.NoError(t, driver.DeleteSandbox(ctx, owner))
 	}
 	_, found, err := manager.Lookup(owner.SandboxUID)
 	require.NoError(t, err)
@@ -199,13 +205,13 @@ func TestGPUContainerdCUDA(t *testing.T) {
 		require.Equal(t, running[1].PID, peer.PID)
 		require.Equal(t, running[1].Allocation.GPU, peer.Allocation.GPU)
 	}
-	for _, uid := range cleanupIDs {
-		require.NoError(t, driver.DeleteSandbox(ctx, uid))
+	for _, identity := range cleanupIdentities {
+		require.NoError(t, driver.DeleteSandbox(ctx, identity))
 	}
-	for _, uid := range cleanupIDs {
-		_, err := driver.client.LoadContainer(imageCtx, uid)
-		require.True(t, errdefs.IsNotFound(err), "container %s still exists or cannot be verified: %v", uid, err)
-		_, found, err := manager.Lookup(uid)
+	for _, identity := range cleanupIdentities {
+		_, err := driver.client.LoadContainer(imageCtx, identity.SandboxUID)
+		require.True(t, errdefs.IsNotFound(err), "container %s still exists or cannot be verified: %v", identity.SandboxUID, err)
+		_, found, err := manager.Lookup(identity.SandboxUID)
 		require.NoError(t, err)
 		require.False(t, found)
 	}

@@ -958,6 +958,7 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 	}
 
 	active := activeAssignmentsByPod(demand.sandboxes, pool.Name)
+	publishingCheckpoints := publishingCheckpointsByPod(demand.sandboxes, pool.Name)
 	count := len(available) - int(plan.desiredPods)
 	scaleDown := count > 0 && !plan.waitingForUpgrade && len(plan.cancel) == 0
 	if scaleDown {
@@ -1028,7 +1029,7 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 			}
 			empty = empty && awaitingAdmission[identity] == 0
 		}
-		if active[identity] != 0 {
+		if active[identity] != 0 || publishingCheckpoints[identity] != 0 {
 			empty = false
 		}
 		timedOut := !drainStartedAt(pod).IsZero() && now.Sub(drainStartedAt(pod)) >= timeout
@@ -1049,17 +1050,9 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 		// deletion requires a fresh empty snapshot fetched after this ACK.
 		if err == nil && (empty || timedOut && !legacy) {
 			if isGPUPool && plannedUpgrade {
-				allowDelete, shouldCancel, checkErr := r.gpuPlannedUpgradeDeleteAllowed(
-					ctx, pods, pod, plan.desiredPodHash, surge, demand.observedFastlets, demand.observedAt,
-				)
+				allowDelete, checkErr := r.verifyGPUPlannedUpgradeBeforeDelete(ctx, pods, pod, plan.desiredPodHash, surge, demand)
 				if checkErr != nil {
 					return ctrl.Result{RequeueAfter: drainRequeue}, true, checkErr
-				}
-				if shouldCancel {
-					if err := r.cancelDrain(ctx, pod); err != nil {
-						return ctrl.Result{RequeueAfter: drainRequeue}, true, err
-					}
-					klog.FromContext(ctx).Info("cancelled GPU planned-upgrade drain because replacement is no longer schedulable", "pod", pod.Name)
 				}
 				if !allowDelete {
 					continue
@@ -1165,6 +1158,7 @@ func legacyDrainResponse(response *fastletapi.SetDrainingResponse) bool {
 
 func drainResponseEmpty(response *fastletapi.SetDrainingResponse, requireResources bool) bool {
 	return response != nil && response.Draining && response.RuntimeReady && !response.Recovering &&
+		response.ActivePublishingTasks == 0 &&
 		admissionSnapshotEmpty(response.Admission, requireResources)
 }
 
@@ -1221,6 +1215,22 @@ func activeAssignmentsByPod(sandboxes []apiv1alpha2.Sandbox, poolName string) ma
 	return result
 }
 
+func publishingCheckpointsByPod(sandboxes []apiv1alpha2.Sandbox, poolName string) map[string]int {
+	result := make(map[string]int)
+	for index := range sandboxes {
+		sandbox := &sandboxes[index]
+		if sandbox.Spec.PoolRef != poolName || sandbox.DeletionTimestamp != nil {
+			continue
+		}
+		cp := sandbox.Status.Runtime.Checkpoint
+		if !isPublishingCheckpoint(cp) || cp.FastletName == "" || cp.FastletPodUID == "" {
+			continue
+		}
+		result[cp.FastletName+"/"+string(cp.FastletPodUID)]++
+	}
+	return result
+}
+
 func awaitingAdmissionByFastlet(
 	sandboxes []apiv1alpha2.Sandbox,
 	observedFastlets map[string]placement.FastletInfo,
@@ -1247,6 +1257,7 @@ func sandboxNeedsPlacement(sandbox *apiv1alpha2.Sandbox) bool {
 	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimeStopping ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimeStopped ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimeResuming {
 		return false
@@ -1269,6 +1280,7 @@ func sandboxNeedsResourceCapacity(
 		apiv1alpha2.RuntimeStopping,
 		apiv1alpha2.RuntimeStopped,
 		apiv1alpha2.RuntimePausing,
+		apiv1alpha2.RuntimePublishing,
 		apiv1alpha2.RuntimePaused:
 		return false
 	case apiv1alpha2.RuntimeResuming:
@@ -2911,7 +2923,7 @@ func summarizePoolSandboxes(sandboxes []apiv1alpha2.Sandbox, poolName string) *a
 		switch sandbox.Status.Runtime.State {
 		case apiv1alpha2.RuntimeReady:
 			summary.Running++
-		case apiv1alpha2.RuntimePaused, apiv1alpha2.RuntimePausing:
+		case apiv1alpha2.RuntimePaused, apiv1alpha2.RuntimePausing, apiv1alpha2.RuntimePublishing:
 			summary.Paused++
 		case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeUnavailable:
 			summary.Failed++

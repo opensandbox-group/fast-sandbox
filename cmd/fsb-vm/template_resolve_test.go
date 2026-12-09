@@ -227,9 +227,104 @@ func TestLocalManifestOnlyHitsCacheWithoutNetworkAndFailsDeterministicallyOnMiss
 	require.True(t, strings.HasPrefix(err.Error(), "local artifact unavailable:"))
 	require.Zero(t, reg.requestCount())
 
-	// 5. Verify create CLI command registers --local-manifest-only.
+	// 5. Verify create CLI command registers --local-manifest-only and --namespace.
 	createCmd := newCreateCommand()
 	flag := createCmd.Flags().Lookup("local-manifest-only")
 	require.NotNil(t, flag)
 	require.Equal(t, "false", flag.DefValue)
+	nsFlag := createCmd.Flags().Lookup("namespace")
+	require.NotNil(t, nsFlag)
+	require.Equal(t, "", nsFlag.DefValue)
+}
+
+func cacheCheckpointWithPin(ctx context.Context, result *ocitemplate.PublishedCheckpoint, config dockerConfig, artifacts, pinDir string) error {
+	return cacheCheckpointWithPinNamespace(ctx, result, config, artifacts, pinDir, "")
+}
+
+func resolveTemplateLocalOnly(ctx context.Context, template *templateFile, config dockerConfig) error {
+	return resolveTemplateLocalOnlyInNamespace(ctx, template, config, "")
+}
+
+func resolveImageLocalOnly(ctx context.Context, imageRef string, config dockerConfig) (resolvedImage, error) {
+	return resolveImageLocalOnlyInNamespace(ctx, imageRef, config, "")
+}
+
+func TestLocalManifestOnlySurvivesCredentialRotationWithNamespaceFence(t *testing.T) {
+	setupManifestCache(t)
+	prevBlobMax := global.blobCacheMaxBytes
+	global.blobCacheMaxBytes = 1 << 20
+	t.Cleanup(func() { global.blobCacheMaxBytes = prevBlobMax })
+
+	// 1. Prepare a Full template pair and pin it under credential A in namespace "tenant-a".
+	rootRaw := cacheTestManifest(t, "cred-rot-root")
+	var rootManifest oci.Manifest
+	require.NoError(t, json.Unmarshal(rootRaw, &rootManifest))
+	snapRaw := cacheTestManifest(t, "cred-rot-snap")
+	var snapManifest oci.Manifest
+	require.NoError(t, json.Unmarshal(snapRaw, &snapManifest))
+	reg := newManifestCacheRegistry(t, rootRaw)
+	reg.mu.Lock()
+	reg.deny = true
+	reg.mu.Unlock()
+
+	rootRef := reg.reference(digest.FromBytes(rootRaw).String())
+	snapRef := reg.reference(digest.FromBytes(snapRaw).String())
+	parsedRef, err := parseRegistryReference(rootRef)
+	require.NoError(t, err)
+	meta, err := json.Marshal(map[string]any{"oci": ocitemplate.Pair{
+		Rootfs:    rootRef,
+		Snapfiles: snapRef,
+	}})
+	require.NoError(t, err)
+	published := &ocitemplate.PublishedCheckpoint{
+		Reference: ocitemplate.Prefix + snapRef,
+		Metadata:  meta,
+		Manifests: map[string]json.RawMessage{
+			rootRef: rootRaw,
+			snapRef: snapRaw,
+		},
+	}
+
+	staging := t.TempDir()
+	artifactsDir := filepath.Join(staging, "artifacts")
+	require.NoError(t, os.MkdirAll(filepath.Join(artifactsDir, "blobs/sha256"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", rootManifest.Layers[0].Digest.Encoded()), []byte("cred-rot-root"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "blobs/sha256", snapManifest.Layers[0].Digest.Encoded()), []byte("cred-rot-snap"), 0o600))
+
+	credA, err := parseDockerConfig(`{"auths":{"` + parsedRef.Registry + `":{"username":"user-v1","password":"pass-v1"}}}`)
+	require.NoError(t, err)
+	credB, err := parseDockerConfig(`{"auths":{"` + parsedRef.Registry + `":{"username":"user-v2","password":"pass-v2"}}}`)
+	require.NoError(t, err)
+
+	pinDir := filepath.Join(staging, ".cache-pins")
+	require.NoError(t, cacheCheckpointWithPinNamespace(t.Context(), published, credA, artifactsDir, pinDir, "tenant-a"))
+
+	// 2. Credential rotation (credA -> credB): normal local-only without namespace misses because credential hash changed.
+	noNS := templateFile{Template: templateRef{Reference: published.Reference}}
+	err = resolveTemplateLocalOnly(t.Context(), &noNS, credB)
+	require.ErrorIs(t, err, errLocalArtifactUnavailable)
+
+	// 3. Different namespace ("tenant-b") is fenced out even with rotated credentials.
+	wrongNS := templateFile{Template: templateRef{Reference: published.Reference}}
+	err = resolveTemplateLocalOnlyInNamespace(t.Context(), &wrongNS, credB, "tenant-b")
+	require.ErrorIs(t, err, errLocalArtifactUnavailable)
+
+	// 4. Same namespace ("tenant-a") with --local-manifest-only succeeds across credential rotation with zero registry requests.
+	sameNS := templateFile{Template: templateRef{Reference: published.Reference}}
+	require.NoError(t, resolveTemplateLocalOnlyInNamespace(t.Context(), &sameNS, credB, "tenant-a"))
+	require.Equal(t, rootRef, sameNS.rootfsRef())
+	require.Equal(t, snapRef, sameNS.snapfilesRef())
+
+	_, err = resolveImageLocalOnlyInNamespace(t.Context(), rootRef, credB, "tenant-a")
+	require.NoError(t, err)
+	_, err = resolveImageLocalOnlyInNamespace(t.Context(), snapRef, credB, "tenant-a")
+	require.NoError(t, err)
+	require.Zero(t, reg.requestCount())
+
+	// 5. Removing pinDir (DeleteSnapshot ack) immediately revokes the pinned publication lookup and allows LRU eviction.
+	require.NoError(t, os.RemoveAll(pinDir))
+	afterAck := templateFile{Template: templateRef{Reference: published.Reference}}
+	err = resolveTemplateLocalOnlyInNamespace(t.Context(), &afterAck, credB, "tenant-a")
+	require.ErrorIs(t, err, errLocalArtifactUnavailable)
+	require.NoError(t, trimManifestCache(manifestCacheRoot(), 0, 0))
 }

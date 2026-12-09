@@ -162,7 +162,7 @@ func rootfsMetadataEnvelope(reference string, metadata *RootfsMetadata) ([]byte,
 	}{Pair{Rootfs: reference, Metadata: metadata}})
 }
 
-func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref registry.Reference, destination, dir string, image localImage, sources map[string]string, localBlobCacheDir string, evaluateLocal bool, options []RepositoryOption) (*PreparedPublish, error) {
+func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, ref registry.Reference, destination, dir string, image localImage, sources map[string]string, localBlobCacheDir string, evaluateLocal, verifyStagingDigest bool, credFP [32]byte, hasCredFP bool, options []RepositoryOption) (*PreparedPublish, error) {
 	if filepath.Base(image.File) != image.File {
 		return nil, errors.New("invalid rootfs manifest file")
 	}
@@ -197,7 +197,7 @@ func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, re
 		return nil, err
 	}
 	images := []preparedImage{preparedImg}
-	localConsumable, requiredLocalBlobs, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir, evaluateLocal)
+	localConsumable, requiredLocalBlobs, liveConfirmed, err := preparePublishBlobs(ctx, repo, dir, images, sources, localBlobCacheDir, evaluateLocal, verifyStagingDigest, credFP, hasCredFP)
 	if err != nil {
 		return nil, err
 	}
@@ -212,14 +212,18 @@ func prepareRootfsMetadataImage(ctx context.Context, repo *remote.Repository, re
 			Manifests:          map[string]json.RawMessage{preparedImg.immutable: preparedImg.raw},
 			RequiredLocalBlobs: requiredLocalBlobs,
 		},
-		ArtifactDigest:    preparedImg.desc.Digest.Encoded(),
-		LocalConsumable:   localConsumable,
-		destination:       destination,
-		ref:               ref,
-		options:           append([]RepositoryOption(nil), options...),
-		localBlobCacheDir: localBlobCacheDir,
-		sources:           sources,
-		images:            images,
+		ArtifactDigest:             preparedImg.desc.Digest.Encoded(),
+		LocalConsumable:            localConsumable,
+		destination:                destination,
+		ref:                        ref,
+		options:                    append([]RepositoryOption(nil), options...),
+		localBlobCacheDir:          localBlobCacheDir,
+		sources:                    sources,
+		images:                     images,
+		liveConfirmedBlobs:         liveConfirmed,
+		preparedPlainHTTP:          repo.PlainHTTP,
+		preparedCredFingerprint:    credFP,
+		preparedHasCredFingerprint: hasCredFP,
 	}, nil
 }
 

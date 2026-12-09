@@ -22,7 +22,7 @@ func newReviewStrictManager(t *testing.T, runtime *admissionRuntime, caller fast
 	t.Cleanup(cancel)
 	actions.Start(ctx)
 	require.Eventually(t, actions.Ready, time.Second, time.Millisecond)
-	manager, err := NewSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions})
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actions})
 	require.NoError(t, err)
 	return manager
 }
