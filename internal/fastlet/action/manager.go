@@ -1041,28 +1041,42 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 		binding = &bindingState{status: fastletapi.ActionBindingStatus{Handler: handlerName}, appliedHooks: make(map[actionapi.LifecycleHook]int64)}
 		state.bindings[handlerName] = binding
 	}
-	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
-	binding.status.ObservedSpecGeneration = generation
-	binding.status.DesiredInputDigest = digest
-	state.mu.Unlock()
 	if err != nil {
-		state.mu.Lock()
+		binding.status.ObservedSpecGeneration = generation
+		binding.status.DesiredInputDigest = digest
 		setBindingStatus(binding, apiv1alpha2.ActionFailed, err.Error())
 		state.mu.Unlock()
 		return err
 	}
+	// Skip redundant SET_BINDING when only Sandbox.metadata.generation advanced
+	// (e.g. spec.expireTime renew) while digest, attachment, and handler
+	// incarnation are unchanged.
+	if input != nil && binding.appliedGeneration > 0 &&
+		binding.digest == digest &&
+		binding.attachmentID == attachment.ID &&
+		binding.handlerInstanceID == instanceID &&
+		!state.terminating && state.desiredGeneration == generation && state.attachment.ID == attachment.ID {
+		binding.status.ObservedSpecGeneration = generation
+		binding.appliedGeneration = generation
+		m.refreshBindingStatusLocked(state, handlerName, binding)
+		state.mu.Unlock()
+		return nil
+	}
+	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
+	binding.status.ObservedSpecGeneration = generation
+	binding.status.DesiredInputDigest = digest
+	state.mu.Unlock()
 	request := buildRequest(actionapi.OperationSetBinding, stableInvocationID(actionapi.OperationSetBinding, handlerName, instanceID, generation, attachment, digest, ""), generation, attachment)
 	request.Binding = &actionapi.BindingPayload{Input: input}
 	invokeStarted := time.Now()
 	invokeErr := m.caller.Invoke(ctx, handler.TargetHTTPPort, request)
-	klog.Infof("fastlet action invoke: sandbox=%s op=set_binding handler=%s gen=%d took=%dms result=%s",
-		attachment.SandboxUID, handlerName, generation, time.Since(invokeStarted).Milliseconds(),
-		func() string {
-			if invokeErr != nil {
-				return "err:" + invokeErr.Error()
-			}
-			return "ok"
-		}())
+	if invokeErr != nil {
+		klog.Infof("fastlet action invoke: sandbox=%s op=set_binding handler=%s gen=%d took=%dms result=err:%v",
+			attachment.SandboxUID, handlerName, generation, time.Since(invokeStarted).Milliseconds(), invokeErr)
+	} else {
+		klog.V(2).Infof("fastlet action invoke: sandbox=%s op=set_binding handler=%s gen=%d took=%dms result=ok",
+			attachment.SandboxUID, handlerName, generation, time.Since(invokeStarted).Milliseconds())
+	}
 	if invokeErr != nil {
 		state.mu.Lock()
 		setBindingStatus(binding, apiv1alpha2.ActionFailed, invokeErr.Error())
@@ -1126,14 +1140,13 @@ func (m *Manager) invokeHook(ctx context.Context, state *sandboxState, handlerNa
 	request.Hook = &actionapi.LifecycleHookPayload{Name: checkpoint.Name, Sequence: checkpoint.Sequence}
 	invokeStarted := time.Now()
 	invokeErr := m.caller.Invoke(ctx, handler.TargetHTTPPort, request)
-	klog.Infof("fastlet action invoke: sandbox=%s op=hook handler=%s hook=%s/%d gen=%d took=%dms result=%s",
-		attachment.SandboxUID, handlerName, checkpoint.Name, checkpoint.Sequence, generation, time.Since(invokeStarted).Milliseconds(),
-		func() string {
-			if invokeErr != nil {
-				return "err:" + invokeErr.Error()
-			}
-			return "ok"
-		}())
+	if invokeErr != nil {
+		klog.Infof("fastlet action invoke: sandbox=%s op=hook handler=%s hook=%s/%d gen=%d took=%dms result=err:%v",
+			attachment.SandboxUID, handlerName, checkpoint.Name, checkpoint.Sequence, generation, time.Since(invokeStarted).Milliseconds(), invokeErr)
+	} else {
+		klog.V(2).Infof("fastlet action invoke: sandbox=%s op=hook handler=%s hook=%s/%d gen=%d took=%dms result=ok",
+			attachment.SandboxUID, handlerName, checkpoint.Name, checkpoint.Sequence, generation, time.Since(invokeStarted).Milliseconds())
+	}
 	if invokeErr != nil {
 		state.mu.Lock()
 		setBindingStatus(binding, apiv1alpha2.ActionFailed, invokeErr.Error())

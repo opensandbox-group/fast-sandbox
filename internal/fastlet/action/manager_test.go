@@ -1112,3 +1112,52 @@ func TestRetryDirtyReschedulesNextAttemptAfterReleasingOperationLock(t *testing.
 		})
 	}
 }
+
+func TestUnchangedHTTPBindingSkipsSetBindingOnSpecGenerationBump(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{
+		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
+	}, caller)
+	att := attachment("a")
+	require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{input("egress", "v1")}))
+	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
+	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookDataPlaneReady, 2))
+	before := len(caller.snapshot())
+
+	// Unrelated spec update (e.g. expireTime renew) advances generation with the same digest.
+	statuses, applied, err := manager.Reconcile(context.Background(), att, 2, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), applied)
+	require.Len(t, statuses, 1)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	require.Equal(t, int64(2), statuses[0].ObservedSpecGeneration)
+	require.Len(t, caller.snapshot(), before, "unchanged HTTP binding must not re-invoke SET_BINDING")
+
+	// Digest change must still invoke SET_BINDING.
+	statuses, applied, err = manager.Reconcile(context.Background(), att, 3, []DesiredInput{input("egress", "v2")})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), applied)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	require.Equal(t, int64(3), statuses[0].ObservedSpecGeneration)
+	afterDigestChange := caller.snapshot()[before:]
+	require.Len(t, afterDigestChange, 1)
+	require.Equal(t, actionapi.OperationSetBinding, afterDigestChange[0].request.Operation)
+	require.Equal(t, "v2", *afterDigestChange[0].request.Binding.Input)
+
+	// Handler restart (new instanceID) must still replay SET_BINDING and reached hooks.
+	beforeRestart := len(caller.snapshot())
+	caller.mu.Lock()
+	caller.instanceID = "handler-2"
+	caller.mu.Unlock()
+	manager.probe(context.Background())
+	require.Eventually(t, func() bool {
+		curStatuses, curApplied := manager.Statuses("a")
+		return len(curStatuses) == 1 && curStatuses[0].State == string(apiv1alpha2.ActionReady) && curApplied == 3
+	}, time.Second, 10*time.Millisecond)
+	afterRestart := caller.snapshot()[beforeRestart:]
+	require.Equal(t, []actionapi.Operation{
+		actionapi.OperationSetBinding,
+		actionapi.OperationLifecycleHook,
+		actionapi.OperationLifecycleHook,
+	}, requestOperations(afterRestart))
+}
