@@ -821,3 +821,244 @@ func TestProvisionalCheckpointNonLocalWaitsForPush(t *testing.T) {
 		assert.Equal(t, runtimecontract.ImageDelivered, status)
 	})
 }
+
+func TestProvisionalCheckpointRecoveryHandleProtectsPausedSource(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+	spillRoot := t.TempDir()
+	t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+	store := h.newStore()
+	owner := artifacts.CheckpointOwner{SandboxUID: "sb-prov-handle", Namespace: "tenant-a"}
+	artifact, spillDir := seedProvisionalCheckpointStaging(t, h, "snap-prov-handle", owner, spillRoot, nil)
+
+	_, err := store.RecordPublishing(context.Background(), artifact)
+	require.NoError(t, err)
+
+	targetID := artifact.SnapshotIdentity.Sandbox
+	checkpointUID := artifact.SnapshotIdentity.SnapshotUID
+
+	// 1. Before pack runs (no artifacts/index.json or .cache-pins yet), a valid
+	// provisional_staged task must count as a checkpoint recovery handle so
+	// same-Pod restart never thaws the paused source VM.
+	restarted := h.newStore()
+	hasHandle, err := restarted.HasCheckpointRecoveryHandle(context.Background(), targetID, checkpointUID)
+	require.NoError(t, err)
+	assert.True(t, hasHandle, "provisional_staged task before pack must protect paused source VM on restart")
+
+	// 2. Crash window after pack + cache-checkpoint created index.json and
+	// .cache-pins, but before writePublishTaskAtomic(packed_pinned) ran
+	// (record.Published is still nil): must return true without nil-pointer panic.
+	artDir := filepath.Join(artifact.StagingDir, "artifacts", "snapshot_"+artifact.SnapshotID)
+	require.NoError(t, os.MkdirAll(filepath.Join(artDir, "manifest"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(artDir, "manifest", "index.json"), []byte(`{"schemaVersion":2}`), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(artifact.StagingDir, ".cache-pins"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(artifact.StagingDir, ".cache-pins", "pin.blob"), []byte("pin"), 0o600))
+
+	hasHandle, err = restarted.HasCheckpointRecoveryHandle(context.Background(), targetID, checkpointUID)
+	require.NoError(t, err)
+	assert.True(t, hasHandle, "provisional_staged task with pre-commit index.json/.cache-pins must not panic and must protect paused source VM")
+
+	// Direct guard on verifyRecoveredPublishStaging when Published is nil.
+	reason, verifyErr := verifyRecoveredPublishStaging(h.stateRoot, artifact.StagingDir, &persistedPublishTask{
+		SnapshotID: artifact.SnapshotID,
+	})
+	require.NoError(t, verifyErr)
+	assert.NotEmpty(t, reason)
+
+	// 3. Once spill files are lost, provisional_staged is no longer recoverable.
+	require.NoError(t, os.Remove(filepath.Join(spillDir, vmstateSnapshotName)))
+	hasHandle, err = restarted.HasCheckpointRecoveryHandle(context.Background(), targetID, checkpointUID)
+	require.NoError(t, err)
+	assert.False(t, hasHandle, "provisional_staged with missing spill file must not claim a valid recovery handle")
+}
+
+func TestProvisionalCheckpointRecognizedAsOCIRootfsCaptureSource(t *testing.T) {
+	provRef := ocitemplate.ProvisionalCheckpointRef("pod-1", "r.example/ns/ckpt:550e8400-e29b-41d4-a716-446655440000")
+	assert.True(t, isOCIBootSpec(directvm.BootParameters{
+		EngineMetadata: map[string]string{
+			EngineMetadataSourceRef: provRef,
+		},
+	}, directvm.DiskAttachment{}))
+
+	// qualifyRootfsCaptureSource must classify provisional restore refs as OCI
+	// (Native=false), not Native.
+	assert.True(t, isOCICheckpointOrTemplateRef(provRef))
+	desired := fastletapi.SandboxDesiredSpec{
+		Image: testOCIFullRef,
+		Restore: &fastletapi.RestoreSpec{
+			ManifestRef:    provRef,
+			ArtifactDigest: strings.Repeat("a", 64),
+		},
+	}
+	source, err := restoreReference(desired)
+	require.NoError(t, err)
+	assert.Equal(t, provRef, source)
+	assert.False(t, !isOCICheckpointOrTemplateRef(source), "provisional restore ref must not be classified as Native")
+}
+
+func TestProvisionalCheckpointRecoveredPrepareFailureHandling(t *testing.T) {
+	t.Run("shutdown-during-recovered-cleanup-pack-preserves-staging-and-spill", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+		store1 := h.newStore()
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-rec-shut-cp", Namespace: "tenant-a"}
+		artifact, spillDir := seedProvisionalCheckpointStaging(t, h, "snap-rec-shut-cp", owner, spillRoot, nil)
+
+		_, err := store1.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(artifact.StagingDir, ".pack-resources-active"), []byte(`{}`), 0o600))
+
+		shutCtx, cancelShut := context.WithCancelCause(context.Background())
+		store2 := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.RunFSBVM = func(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
+				for _, arg := range args {
+					if arg == "cleanup-pack" {
+						cancelShut(runtimecontract.ErrFastletShutdown)
+						return nil, ctx.Err()
+					}
+				}
+				return h.fsb.run(ctx, args, stdin)
+			}
+		})
+		tasks, err := store2.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+
+		_, err = store2.ResumePublishingTask(shutCtx, artifact.SnapshotID)
+		require.Error(t, err)
+		assert.DirExists(t, artifact.StagingDir, "ErrFastletShutdown during recovered cleanup-pack must preserve staging")
+		assert.DirExists(t, spillDir, "ErrFastletShutdown during recovered cleanup-pack must preserve spillDir")
+	})
+
+	t.Run("shutdown-during-recovered-reprepare-preserves-staging", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		reqBlob := filepath.Join(h.stateRoot, "oci/blobs/sha256", strings.Repeat("f", 64))
+		require.NoError(t, os.MkdirAll(filepath.Dir(reqBlob), 0o750))
+		require.NoError(t, os.WriteFile(reqBlob, []byte("cached-blob"), 0o640))
+
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-rec-shut-rep", Namespace: "tenant-a"}
+		artifact, _ := seedProvisionalCheckpointStaging(t, h, "snap-rec-shut-rep", owner, "", nil)
+		h.fsb.onPack = func(bundleDir string, _ []string) error {
+			artDir := filepath.Join(bundleDir, "artifacts", "snapshot_snap-rec-shut-rep")
+			if err := os.MkdirAll(filepath.Join(artDir, "manifest"), 0o750); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(artDir, "manifest", "index.json"), []byte(`{"schemaVersion":2}`), 0o600)
+		}
+		shutCtx1, cancelShut1 := context.WithCancelCause(context.Background())
+		h.ociPub.onPush = func(ctx context.Context, _ *ocitemplate.PreparedPublish) error {
+			cancelShut1(runtimecontract.ErrFastletShutdown)
+			return ctx.Err()
+		}
+
+		store1 := h.newStore()
+		recorded, err := store1.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		_, err = store1.PublishCheckpoint(shutCtx1, owner, recorded)
+		require.Error(t, err)
+
+		shutCtx2, cancelShut2 := context.WithCancelCause(context.Background())
+		h.ociPub.mu.Lock()
+		h.ociPub.onPush = nil
+		h.ociPub.onPrepare = func(ctx context.Context, _, _ string) error {
+			cancelShut2(runtimecontract.ErrFastletShutdown)
+			return ctx.Err()
+		}
+		h.ociPub.mu.Unlock()
+
+		store2 := h.newStore()
+		tasks, err := store2.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+
+		_, err = store2.ResumePublishingTask(shutCtx2, artifact.SnapshotID)
+		require.Error(t, err)
+		assert.DirExists(t, artifact.StagingDir, "ErrFastletShutdown during recovered re-prepare must preserve staging")
+	})
+
+	t.Run("non-shutdown-pre-materialize-failure-cleans-spill-and-retains-handle", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		spillRoot := t.TempDir()
+		t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+		var spillFreed atomic.Int32
+		store1 := h.newStore()
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-rec-fail-cp", Namespace: "tenant-a"}
+		artifact, spillDir := seedProvisionalCheckpointStaging(t, h, "snap-rec-fail-cp", owner, spillRoot, nil)
+
+		_, err := store1.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(artifact.StagingDir, ".pack-resources-active"), []byte(`{}`), 0o600))
+
+		store2 := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.OnSpillFreed = func() { spillFreed.Add(1) }
+			cfg.RunFSBVM = func(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
+				for _, arg := range args {
+					if arg == "cleanup-pack" {
+						return []byte("cleanup-pack boom"), errors.New("cleanup-pack boom")
+					}
+				}
+				return h.fsb.run(ctx, args, stdin)
+			}
+		})
+		tasks, err := store2.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+
+		_, err = store2.ResumePublishingTask(context.Background(), artifact.SnapshotID)
+		require.ErrorContains(t, err, "cleanup-pack boom")
+		assert.NoDirExists(t, spillDir, "non-shutdown pre-materialize recovery failure must clean spillDir")
+		assert.GreaterOrEqual(t, spillFreed.Load(), int32(1))
+		assert.FileExists(t, filepath.Join(artifact.StagingDir, publishTaskFileName), "failed checkpoint must retain ownership handle")
+	})
+}
+
+func TestProvisionalCheckpointPinExpiryAndHandleGCCleanProvisionalPacks(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+	store := h.newStore(func(cfg *ArtifactStoreConfig) {
+		cfg.PostPublishPinTTL = 25 * time.Millisecond
+	})
+
+	owner := artifacts.CheckpointOwner{SandboxUID: "sb-prov-gc", Namespace: "tenant-a"}
+	artifact, _ := seedProvisionalCheckpointStaging(t, h, "snap-prov-gc", owner, "", nil)
+
+	// Seed paused source sandbox BEFORE publishing so expireCheckpointPinOnly keeps the handle.
+	sbDir := filepath.Join(h.stateRoot, sandboxStateDir, owner.SandboxUID)
+	require.NoError(t, os.MkdirAll(sbDir, 0o750))
+	require.NoError(t, saveState(sbDir, &SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{Identity: artifact.SnapshotIdentity.Sandbox},
+		Phase:  "running",
+		Direct: &directInstanceEnvelope{PausedForCheckpoint: artifact.SnapshotIdentity.SnapshotUID},
+	}))
+
+	recorded, err := store.RecordPublishing(context.Background(), artifact)
+	require.NoError(t, err)
+	_, err = store.PublishCheckpoint(context.Background(), owner, recorded)
+	require.NoError(t, err)
+
+	// Once PostPublishPinTTL fires while source stays paused, expireCheckpointPinOnly
+	// removes .cache-pins and must invalidate the stale provisionalPackReady entry.
+	require.Eventually(t, func() bool {
+		if store.HasRetainedPublishingPin(artifact.SnapshotID) {
+			return false
+		}
+		store.oci.publishingMu.Lock()
+		_, hasProv := store.oci.provisionalPacks[artifact.SnapshotID]
+		store.oci.publishingMu.Unlock()
+		return !hasProv
+	}, 2*time.Second, 10*time.Millisecond, "expireCheckpointPinOnly must clear provisionalPacks when .cache-pins expires")
+
+	// Re-insert a provisional entry and remove paused source sandbox so gcRetainedHandle runs.
+	store.oci.registerProvisionalReady(artifact.SnapshotID, recorded.ManifestRef, recorded.ArtifactDigest, ocitemplate.Prefix+"r.example/ns/ckpt@sha256:"+strings.Repeat("b", 64), strings.Repeat("b", 64))
+	require.NoError(t, os.RemoveAll(sbDir))
+
+	require.Eventually(t, func() bool {
+		store.oci.publishingMu.Lock()
+		_, hasHandle := store.oci.retainedHandles[artifact.SnapshotID]
+		_, hasProv := store.oci.provisionalPacks[artifact.SnapshotID]
+		store.oci.publishingMu.Unlock()
+		return !hasHandle && !hasProv
+	}, 2*time.Second, 10*time.Millisecond, "gcRetainedHandle must clean provisionalPacks when reaping handle")
+}

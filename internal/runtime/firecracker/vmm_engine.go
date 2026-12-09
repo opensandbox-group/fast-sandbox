@@ -2801,7 +2801,7 @@ func (e *VMMEngine) qualifyRootfsCaptureSource(ctx context.Context, state *Sandb
 	}
 	managed := state.VMM.IsManaged(e.cfg.Config.VMMDir)
 	sources := rootfsQualificationSources{
-		Native:           !strings.HasPrefix(source, ocitemplate.Prefix),
+		Native:           !isOCICheckpointOrTemplateRef(source),
 		KernelSHA256:     manifest.Kernel.SHA256,
 		ManagedVMM:       managed,
 		OverlayBDBundle:  filepath.Join(runtimecatalog.OCIToolsDir, "current"),
@@ -2915,7 +2915,7 @@ func isOCIBootSpec(boot directvm.BootParameters, disk directvm.DiskAttachment) b
 	if boot.EngineMetadata[EngineMetadataOCIHome] != "" {
 		return true
 	}
-	return strings.HasPrefix(boot.EngineMetadata[EngineMetadataSourceRef], ocitemplate.Prefix)
+	return isOCICheckpointOrTemplateRef(boot.EngineMetadata[EngineMetadataSourceRef])
 }
 
 func cloneSnapshotIdentityPtr(id *fastletapi.SnapshotIdentity) *fastletapi.SnapshotIdentity {

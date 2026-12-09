@@ -2595,6 +2595,7 @@ func (p *ociArtifactProvider) gcRetainedHandle(snapshotID, staging string) {
 		delete(p.retainedHandles, snapshotID)
 	}
 	p.publishingMu.Unlock()
+	p.forgetProvisionalPack(snapshotID)
 
 	if staging != "" {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -2643,6 +2644,7 @@ func (p *ociArtifactProvider) expireCheckpointPinOnly(snapshotID, staging string
 		return true
 	}
 	_ = os.RemoveAll(filepath.Join(staging, ".cache-pins"))
+	p.invalidateReadyProvisionalPack(snapshotID)
 	p.publishingMu.Lock()
 	cur, stillTracked := p.retainedHandles[snapshotID]
 	if stillTracked && cur.staging == staging {
@@ -2933,6 +2935,16 @@ func (p *ociArtifactProvider) matchesCheckpointRecoveryHandle(
 	}
 	if record.PublishedRemotely || record.FailedMessage != "" {
 		return true, nil
+	}
+	if record.isProvisionalStaged() {
+		if record.ProvisionalRef == "" || record.ProvisionalDigest == "" || record.Destination == "" {
+			return false, nil
+		}
+		missingReason, transientErr := verifyRecoveredProvisionalStaging(staging, &record)
+		if transientErr != nil {
+			return false, transientErr
+		}
+		return missingReason == "", nil
 	}
 	missingReason, transientErr := verifyRecoveredPublishStaging(stateRoot, staging, &record)
 	if transientErr != nil {
@@ -3353,6 +3365,26 @@ func (p *ociArtifactProvider) popRecoveredPublish(snapshotID string) (*recovered
 	return rec, ok && rec != nil
 }
 
+func (p *ociArtifactProvider) handleRecoveredPrepareFailure(ctx context.Context, rec *recoveredOCIPublish, err error) bool {
+	if errors.Is(context.Cause(ctx), runtimecontract.ErrFastletShutdown) {
+		p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, runtimecontract.ErrFastletShutdown)
+		return true
+	}
+	p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, err)
+	if rec.record.isProvisionalStaged() && (rec.record.VMStatePath != "" || rec.record.MemoryPath != "") {
+		p.cleanupDirectSpillDir(&directvm.VMStateFiles{
+			StatePath:  rec.record.VMStatePath,
+			MemoryPath: rec.record.MemoryPath,
+		})
+	}
+	if rec.record.Kind == fastletapi.SnapshotKindCheckpoint && !errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
+		if p.retainFailedCheckpointHandle(ctx, rec.record.SnapshotID, rec.staging, rec.record, err) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *ociArtifactProvider) prepareRecoveredPublish(
 	ctx context.Context,
 	rec *recoveredOCIPublish,
@@ -3360,8 +3392,7 @@ func (p *ociArtifactProvider) prepareRecoveredPublish(
 ) (*pendingOCIPublish, bool, error) {
 	credentials, err := checkpointCredentialsWithProvider(rec.record.Destination, p.parent.cfg.RegistryProvider)
 	if err != nil {
-		p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, err)
-		return nil, false, err
+		return nil, p.handleRecoveredPrepareFailure(ctx, rec, err), err
 	}
 	var pushOptions []ocitemplate.RepositoryOption
 	if rec.record.PlainHTTP {
@@ -3369,8 +3400,7 @@ func (p *ociArtifactProvider) prepareRecoveredPublish(
 	}
 	raw, err := os.ReadFile(filepath.Join(rec.staging, snapshotManifestName))
 	if err != nil {
-		p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, err)
-		return nil, false, err
+		return nil, p.handleRecoveredPrepareFailure(ctx, rec, err), err
 	}
 	artifactsDir := filepath.Join(rec.staging, "artifacts", "snapshot_"+rec.record.SnapshotID)
 	if rec.record.isProvisionalStaged() {
@@ -3378,8 +3408,7 @@ func (p *ociArtifactProvider) prepareRecoveredPublish(
 	}
 	prepared, err := p.reprepareRecoveredPackedPublish(ctx, rec, raw, artifactsDir, credentials, pushOptions)
 	if err != nil {
-		p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, err)
-		return nil, false, err
+		return nil, p.handleRecoveredPrepareFailure(ctx, rec, err), err
 	}
 	return &pendingOCIPublish{
 		staging:             rec.staging,
@@ -3405,14 +3434,13 @@ func (p *ociArtifactProvider) prepareRecoveredProvisionalPublish(
 ) (*pendingOCIPublish, bool, error) {
 	doc, decErr := artifacts.DecodeVMManifest(raw)
 	if decErr != nil {
-		p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, decErr)
-		return nil, false, decErr
+		return nil, p.handleRecoveredPrepareFailure(ctx, rec, decErr), decErr
 	}
 	if _, statErr := os.Stat(filepath.Join(rec.staging, ".pack-resources-active")); statErr == nil {
 		args := append(p.fsbArgs(ociPlainHTTP()), "--build-work-dir", filepath.Join(rec.staging, "pack-work"), "cleanup-pack", "--bundle-dir", rec.staging)
 		if output, cleanErr := p.runFSBVM(ctx, args, nil); cleanErr != nil {
-			p.failProvisionalPack(rec.record.SnapshotID, rec.provisionalEntry, cleanErr)
-			return nil, false, fmt.Errorf("recover interrupted provisional pack resources: %w: %s", cleanErr, strings.TrimSpace(string(output)))
+			wrappedErr := fmt.Errorf("recover interrupted provisional pack resources: %w: %s", cleanErr, strings.TrimSpace(string(output)))
+			return nil, p.handleRecoveredPrepareFailure(ctx, rec, wrappedErr), wrappedErr
 		}
 	}
 	_ = os.RemoveAll(filepath.Join(rec.staging, "pack-work"))

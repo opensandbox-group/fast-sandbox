@@ -209,7 +209,7 @@ func (r *SandboxReconciler) probeRemoteOCICheckpointResolved(
 	}
 	if ocitemplate.IsProvisionalCheckpointRef(checkpoint.ManifestRef) {
 		_, destination, snapshotID, ok := ocitemplate.ParseProvisionalCheckpointRef(checkpoint.ManifestRef)
-		if !ok || (checkpoint.CheckpointID != "" && snapshotID != checkpoint.CheckpointID) {
+		if !ok {
 			return false, nil, nil
 		}
 		credentials, options, err := r.loadRemoteProbeRegistryConfig(ctx, sandbox, destination)
@@ -218,12 +218,16 @@ func (r *SandboxReconciler) probeRemoteOCICheckpointResolved(
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, remoteCheckpointProbeTTL)
 		defer cancel()
+		// checkpoint.CheckpointID is the control-plane PauseCheckpointID (SHA-256
+		// of sandboxUID:gen:attempt), while the OCI tag and manifest checkpoint
+		// annotation use Fastlet's generated artifact.SnapshotID (UUIDv4) embedded
+		// in checkpoint.ManifestRef.
 		immutableRef, artifactDigest, found, err := ocitemplate.ProbeProvisionalCheckpoint(
 			probeCtx,
 			destination,
 			string(sandbox.UID),
 			sandbox.Namespace,
-			checkpoint.CheckpointID,
+			snapshotID,
 			credentials,
 			options...,
 		)

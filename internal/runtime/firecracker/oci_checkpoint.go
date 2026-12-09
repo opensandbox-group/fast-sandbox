@@ -493,6 +493,9 @@ func reclaimCheckpointBlobsWith(
 }
 
 func verifyRecoveredPublishStaging(stateRoot, staging string, record *persistedPublishTask) (missingReason string, transientErr error) {
+	if record == nil || record.Published == nil {
+		return "missing published metadata in persisted publish task", nil
+	}
 	artifactsDir := filepath.Join(staging, "artifacts", "snapshot_"+record.SnapshotID)
 	requiredFiles := []string{
 		filepath.Join(staging, snapshotManifestName),

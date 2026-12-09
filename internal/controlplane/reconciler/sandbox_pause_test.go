@@ -1328,7 +1328,13 @@ func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
 }
 
 func TestPublishingProvisionalCheckpointRemoteProbeUpgradesManifest(t *testing.T) {
-	const checkpointID = "ckpt-prov-remote"
+	// Production control plane stores PauseCheckpointID (64-hex SHA-256) in
+	// CheckpointStatus.CheckpointID, whereas Fastlet generates a distinct UUIDv4
+	// artifact.SnapshotID for the OCI tag and manifest annotations.
+	const (
+		checkpointID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		snapshotID   = "550e8400-e29b-41d4-a716-446655440000"
+	)
 
 	configBytes := []byte(`{"architecture":"amd64","os":"linux"}`)
 	configDigest := digest.FromBytes(configBytes)
@@ -1347,7 +1353,7 @@ func TestPublishingProvisionalCheckpointRemoteProbeUpgradesManifest(t *testing.T
 			Size:      5,
 		}},
 		Annotations: map[string]string{
-			ocitemplate.AnnotationTemplateID: checkpointID,
+			ocitemplate.AnnotationTemplateID: snapshotID,
 		},
 	})
 	require.NoError(t, err)
@@ -1367,10 +1373,10 @@ func TestPublishingProvisionalCheckpointRemoteProbeUpgradesManifest(t *testing.T
 				Size:      5,
 			}},
 			Annotations: map[string]string{
-				ocitemplate.AnnotationTemplateID:   checkpointID,
+				ocitemplate.AnnotationTemplateID:   snapshotID,
 				ocitemplate.AnnotationSandboxUID:   ownerUID,
 				ocitemplate.AnnotationNamespace:    namespace,
-				ocitemplate.AnnotationCheckpointID: checkpointID,
+				ocitemplate.AnnotationCheckpointID: snapshotID,
 			},
 		})
 		require.NoError(t, marshalErr)
@@ -1396,10 +1402,10 @@ func TestPublishingProvisionalCheckpointRemoteProbeUpgradesManifest(t *testing.T
 			sum  digest.Digest
 		)
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/manifests/"+checkpointID+"_snapfiles"),
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+snapshotID+"_snapfiles"),
 			strings.HasSuffix(r.URL.Path, "/manifests/"+snapDigest.String()):
 			body, sum = snapManifestBytes, snapDigest
-		case strings.HasSuffix(r.URL.Path, "/manifests/"+checkpointID+"_rootfs"),
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+snapshotID+"_rootfs"),
 			strings.HasSuffix(r.URL.Path, "/manifests/"+rootDigest.String()):
 			body, sum = rootManifestBytes, rootDigest
 		default:
@@ -1422,7 +1428,7 @@ func TestPublishingProvisionalCheckpointRemoteProbeUpgradesManifest(t *testing.T
 	parsedURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
 	host := parsedURL.Host
-	destination := host + "/checkpoints/sbx:" + checkpointID
+	destination := host + "/checkpoints/sbx:" + snapshotID
 	provisionalRef := ocitemplate.ProvisionalCheckpointRef("pod-a", destination)
 
 	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{Host: host, PlainHTTP: true}})
