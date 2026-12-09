@@ -86,11 +86,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if resetPending(&sandbox) {
 		return r.reconcileReset(ctx, orchestrator, &sandbox)
 	}
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
-	}
-	if expirationPending(&sandbox, now) {
+	if expirationPending(&sandbox, r.now()) {
 		return r.reconcileExpiration(ctx, orchestrator, &sandbox)
 	}
 	if terminalRuntimeFailureRecorded(&sandbox) {
@@ -1130,15 +1126,22 @@ func resetPending(sandbox *apiv1alpha2.Sandbox) bool {
 	return sandbox.Status.Runtime.AcceptedResetRevision == nil || sandbox.Spec.ResetRevision.After(sandbox.Status.Runtime.AcceptedResetRevision.Time)
 }
 
-// expirationPending treats a reset revision newer than the absolute expiry as
+func expirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
+	expiration := effectiveExpiration(sandbox)
+	return expiration != nil && !now.Before(expiration.Time)
+}
+
+// effectiveExpiration treats a reset revision newer than the absolute expiry as
 // an explicit recovery override. A later ExpireTime still takes effect because
 // it is newer than the accepted reset revision.
-func expirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
-	if sandbox == nil || sandbox.Spec.ExpireTime == nil || now.Before(sandbox.Spec.ExpireTime.Time) {
-		return false
+func effectiveExpiration(sandbox *apiv1alpha2.Sandbox) *metav1.Time {
+	if sandbox == nil || sandbox.Spec.ExpireTime == nil {
+		return nil
 	}
-	acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision
-	return acceptedReset == nil || !acceptedReset.After(sandbox.Spec.ExpireTime.Time)
+	if acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision; acceptedReset != nil && acceptedReset.After(sandbox.Spec.ExpireTime.Time) {
+		return nil
+	}
+	return sandbox.Spec.ExpireTime
 }
 
 func explicitReschedule(err error) bool {

@@ -349,14 +349,28 @@ func bumpPauseAttempt(status *apiv1alpha2.RuntimeStatus) {
 func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	switch sandbox.Status.Runtime.State {
 	case apiv1alpha2.RuntimePaused:
-		// Converged. Repair the release projection if a crash landed between
-		// the status write and the annotation removal.
-		if sandbox.Status.Placement.FastletName != "" {
+		placement := sandbox.Status.Placement
+		// Repair the release projection if a crash landed between the status write
+		// and annotation cleanup.
+		if placement.FastletName != "" {
 			if _, err := orchestrator.ClearAssignment(ctx, sandbox, false); err != nil {
 				return ctrl.Result{}, err
 			}
+			return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
 		}
-		return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+		checkpoint := sandbox.Status.Runtime.Checkpoint
+		_, hasAssignment := sandbox.Annotations[assignment.AnnotationAssignment]
+		_, hasAffinity := sandbox.Annotations[assignment.AnnotationPlacementAffinity]
+		if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused ||
+			checkpoint == nil || apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) != apiv1alpha2.CheckpointPublishStatePublished ||
+			placement.FastletPodUID != "" || placement.Recovery != nil || hasAssignment || hasAffinity {
+			return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+		}
+		// Recheck absolute expiry against the wall clock after clock adjustments.
+		if effectiveExpiration(sandbox) != nil {
+			return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+		}
+		return ctrl.Result{}, nil
 	case apiv1alpha2.RuntimePublishing:
 		return r.reconcilePublishingPause(ctx, orchestrator, sandbox)
 	case apiv1alpha2.RuntimePausing:
