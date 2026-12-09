@@ -424,7 +424,7 @@ func acquireSharedSnapfiles(ctx context.Context, client *ublkdClient, sandboxHom
 		if err := persist(); err != nil {
 			return err
 		}
-		config, err := writeSnapfilesConfig(home, image)
+		config, err := writeSnapfilesConfig(ctx, home, image)
 		if err != nil {
 			return err
 		}

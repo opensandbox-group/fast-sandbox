@@ -77,7 +77,7 @@ func lowersFor(image resolvedImage) []OverlayBDBSConfigLower {
 // rwType="hybrid"), returning the config path. The upper's virtual size (GiB,
 // rounded up from the template disk size) is the device size overlaybd reports
 // to the guest.
-func writeRootfsConfig(_ context.Context, home string, image resolvedImage, diskSizeMB int) (string, error) {
+func writeRootfsConfig(ctx context.Context, home string, image resolvedImage, diskSizeMB int) (string, error) {
 	upperDir := filepath.Join(home, upperDirName)
 	if err := os.MkdirAll(upperDir, 0o750); err != nil {
 		return "", fmt.Errorf("create upper directory: %w", err)
@@ -89,7 +89,7 @@ func writeRootfsConfig(_ context.Context, home string, image resolvedImage, disk
 	vsizeGiB := gibCeil(diskSizeMB)
 	config := OverlayBDBSConfig{
 		RepoBlobURL: image.RepoBlobURL,
-		Lowers:      cachedLowers(home, image),
+		Lowers:      cachedLowers(ctx, home, image),
 		Upper: OverlayBDBSConfigUpper{
 			Index:           indexFile,
 			Data:            dataFile,
@@ -104,10 +104,10 @@ func writeRootfsConfig(_ context.Context, home string, image resolvedImage, disk
 
 // writeSnapfilesConfig emits the read-only snapfiles config.v1.json (no
 // upper).
-func writeSnapfilesConfig(home string, image resolvedImage) (string, error) {
+func writeSnapfilesConfig(ctx context.Context, home string, image resolvedImage) (string, error) {
 	config := OverlayBDBSConfig{
 		RepoBlobURL: image.RepoBlobURL,
-		Lowers:      cachedLowers(home, image),
+		Lowers:      cachedLowers(ctx, home, image),
 		ResultFile:  filepath.Join(home, "snapfiles."+overlaybdResultName),
 	}
 	return writeConfig(filepath.Join(home, snapfilesConfigName), config)
@@ -298,7 +298,7 @@ func writeIncrementalSnapfilesConfig(ctx context.Context, workDir string, parent
 	}
 	config := OverlayBDBSConfig{
 		RepoBlobURL: resolved.RepoBlobURL,
-		Lowers:      cachedLowers(workDir, resolved),
+		Lowers:      cachedLowers(ctx, workDir, resolved),
 		Upper:       OverlayBDBSConfigUpper{Index: indexFile, Data: dataFile, Vsize: sizeGiB},
 		ResultFile:  filepath.Join(workDir, "snapfiles."+overlaybdResultName),
 	}

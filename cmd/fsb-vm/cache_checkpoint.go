@@ -265,7 +265,7 @@ func retainCheckpointLayersWithPin(ctx context.Context, layers []oci.Descriptor,
 		}
 		return nil
 	}
-	unlock, err := tryLock(blobCacheRoot(), "cache")
+	unlock, err := lockExclusive(ctx, blobCacheRoot(), "cache")
 	if err != nil {
 		return err
 	}

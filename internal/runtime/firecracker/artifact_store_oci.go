@@ -80,6 +80,11 @@ type ociArtifactProvider struct {
 	mu          sync.Mutex
 	attachments map[string]ociTrackedAttachment
 
+	// cachePinSem serializes local fsb-vm cache-checkpoint calls within this
+	// Fastlet so concurrent pauses do not spawn overlapping cache-checkpoint
+	// processes against the node blob-cache lock.
+	cachePinSem chan struct{}
+
 	publishingMu          sync.Mutex
 	publishingTasks       int
 	publishingPinnedBytes int64
@@ -92,6 +97,7 @@ func newOCIArtifactProvider(parent *ArtifactStore) *ociArtifactProvider {
 	return &ociArtifactProvider{
 		parent:             parent,
 		attachments:        make(map[string]ociTrackedAttachment),
+		cachePinSem:        make(chan struct{}, 1),
 		pendingPublishes:   make(map[string]*pendingOCIPublish),
 		recoveredPublishes: make(map[string]*recoveredOCIPublish),
 		retainedPins:       make(map[string]retainedPublishingPin),
@@ -1383,6 +1389,18 @@ func (p *ociArtifactProvider) pushPreparedWithRetry(ctx context.Context, pending
 	}
 }
 
+func (p *ociArtifactProvider) acquireCachePinSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case p.cachePinSem <- struct{}{}:
+		return func() { <-p.cachePinSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (p *ociArtifactProvider) cacheCheckpointWithPin(
 	ctx context.Context,
 	staging, snapshotID string,
@@ -1420,6 +1438,11 @@ func (p *ociArtifactProvider) cacheCheckpointWithPin(
 
 	pinCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	releasePinSlot, err := p.acquireCachePinSlot(pinCtx)
+	if err != nil {
+		return fmt.Errorf("populate OCI checkpoint cache: %w", err)
+	}
+	defer releasePinSlot()
 	args := append(
 		p.fsbArgs(ociPlainHTTP() || credential.PlainHTTP),
 		"cache-checkpoint",
