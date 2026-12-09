@@ -117,15 +117,13 @@ func TestLocalBlobCacheBusyDisabledAndInvalidSource(t *testing.T) {
 	require.ErrorIs(t, err, errBusy)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
-	// Releasing the exclusive lock unblocks waiting readers and writers.
 	go func() {
 		time.Sleep(25 * time.Millisecond)
 		unlock()
 	}()
 	require.NoError(t, retainCheckpointLayers(t.Context(), nil, t.TempDir()))
 
-	// Concurrent readers holding a shared lock must still hit the local blob cache,
-	// and a writer waiting behind a shared lock must succeed once the reader unlocks.
+	// Concurrent readers holding a shared lock must still hit the local blob cache.
 	unlockShared, err := trySharedLock(blobCacheRoot(), "cache")
 	require.NoError(t, err)
 	require.NotEmpty(t, cachedLowers(t.Context(), t.TempDir(), image)[0].File)
