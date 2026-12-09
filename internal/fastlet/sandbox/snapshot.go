@@ -47,11 +47,12 @@ type snapshotTask struct {
 	startedAt       time.Time
 	completedAt     time.Time
 
-	cancelUpload   context.CancelCauseFunc
-	timeoutTimer   *time.Timer
-	timedOut       bool
-	consumableCh   chan struct{}
-	consumableOnce sync.Once
+	cancelUpload         context.CancelCauseFunc
+	timeoutTimer         *time.Timer
+	timedOut             bool
+	recoveringLiveSource bool
+	consumableCh         chan struct{}
+	consumableOnce       sync.Once
 }
 
 func (t *snapshotTask) markConsumable() {
@@ -136,6 +137,14 @@ func normalizedSnapshotKind(kind fastletapi.SnapshotKind) string {
 	return string(kind)
 }
 
+// keepPausedForSnapshotKind derives KeepPaused from the snapshot kind.
+// SnapshotKindCheckpoint is currently exclusive to PauseSandbox; if a live
+// non-pausing checkpoint use case is ever introduced, thread an explicit
+// KeepPaused field through fastletapi.SnapshotSpec instead.
+func keepPausedForSnapshotKind(kind fastletapi.SnapshotKind) bool {
+	return kind == fastletapi.SnapshotKindCheckpoint
+}
+
 func (m *SandboxManager) lookupSnapshotLocked(req *fastletapi.CreateSnapshotRequest) (*snapshotTask, *fastletapi.FastletError) {
 	existing, found := m.snapshots[req.Identity.SnapshotUID]
 	if !found {
@@ -181,12 +190,13 @@ func (m *SandboxManager) admitSnapshotLocked(req *fastletapi.CreateSnapshotReque
 		return nil, fastletError(fastletapi.ErrorRuntimeUnavailable,
 			fmt.Sprintf("target Sandbox runtime is %q, not running", metadata.Phase), true)
 	}
-	// Only the pause window (Pending/Creating) is exclusive per Sandbox: a task
-	// in Publishing no longer touches the VM and may overlap the next capture.
+	// Only the pause window (Pending/Creating) and live-source rollback recovery
+	// are exclusive per Sandbox: a task in Publishing no longer touches the VM
+	// and may overlap the next capture.
 	for _, task := range m.snapshots {
-		if task.identity.Sandbox.SandboxUID == sandboxUID && holdsPauseWindow(task.phase) {
+		if task.identity.Sandbox.SandboxUID == sandboxUID && (holdsPauseWindow(task.phase) || task.recoveringLiveSource) {
 			return nil, fastletError(fastletapi.ErrorSnapshotInProgress,
-				"another snapshot is still dumping this Sandbox; retry once it reaches Publishing", false)
+				"another snapshot is still dumping or recovering this Sandbox; retry once it completes", false)
 		}
 	}
 	if failure := m.snapshotTemplateConflictLocked(req); failure != nil {
@@ -246,6 +256,7 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 		SandboxID:        sandboxUID,
 		Kind:             req.Snapshot.Kind,
 		TemplateName:     req.Snapshot.TemplateName,
+		KeepPaused:       keepPausedForSnapshotKind(req.Snapshot.Kind),
 	}
 	m.mu.Unlock()
 
@@ -432,6 +443,7 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 		SnapshotID:       task.snapshotID,
 		Kind:             task.kind,
 		TemplateName:     task.templateName,
+		KeepPaused:       keepPausedForSnapshotKind(task.kind),
 		// The driver reports Publishing once the pause window closed and the
 		// staged set is complete: from that moment the task no longer
 		// touches the VM and the sandbox fence releases.
@@ -469,6 +481,7 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 	if err != nil && errors.Is(context.Cause(workerCtx), context.DeadlineExceeded) {
 		err = context.DeadlineExceeded
 	}
+	err = m.checkCanceledCheckpointPublish(ctx, workerCtx, task, err)
 	if err != nil || result == nil {
 		message := "snapshot dump failed"
 		reason := ""
@@ -664,12 +677,31 @@ func (m *SandboxManager) DeleteSnapshot(ctx context.Context, req *fastletapi.Del
 		failure := fastletError(fastletapi.ErrorInProgress, "snapshot task is still running; deletion waits for a terminal phase", true)
 		return &fastletapi.DeleteSnapshotResponse{Error: failure}, failure
 	}
-	if found {
+	if found && task.recoveringLiveSource {
+		m.mu.Unlock()
+		failure := fastletError(fastletapi.ErrorInProgress, "snapshot source recovery is already in progress; retry deletion", true)
+		return &fastletapi.DeleteSnapshotResponse{Error: failure}, failure
+	}
+	recoverLiveSource := found && m.shouldRecoverLiveSourceLocked(task, req.CancelPublishing)
+	if recoverLiveSource {
+		// Claim source recovery exclusively under m.mu so concurrent deletes
+		// and new snapshot admissions cannot interleave with ReconcileSandbox.
+		task.recoveringLiveSource = true
+	} else if found {
 		delete(m.snapshots, req.Identity.SnapshotUID)
 	}
 	m.mu.Unlock()
 	if !found {
 		return &fastletapi.DeleteSnapshotResponse{}, nil
+	}
+	if recoverLiveSource {
+		stillOwned, failure := m.recoverLiveSourceOnCheckpointDelete(ctx, req.Identity.SnapshotUID, task)
+		if failure != nil {
+			return &fastletapi.DeleteSnapshotResponse{Error: failure}, failure
+		}
+		if !stillOwned {
+			return &fastletapi.DeleteSnapshotResponse{}, nil
+		}
 	}
 	if snapshotter := m.caps.Snapshots; snapshotter != nil {
 		cleanupCtx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -690,6 +722,89 @@ func (m *SandboxManager) DeleteSnapshot(ctx context.Context, req *fastletapi.Del
 		observability.End(span, nil)
 	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
+}
+
+func (m *SandboxManager) checkCanceledCheckpointPublish(ctx, workerCtx context.Context, task *snapshotTask, err error) error {
+	if err != nil || task.kind != fastletapi.SnapshotKindCheckpoint || !errors.Is(context.Cause(workerCtx), runtimecontract.ErrPublishingCanceled) {
+		return err
+	}
+	m.recoverLiveSandboxAfterCanceledCheckpoint(ctx, task)
+	return runtimecontract.ErrPublishingCanceled
+}
+
+func (m *SandboxManager) reconcileCheckpointLiveSource(ctx context.Context, identity fastletapi.SandboxIdentity, snapshotUID string) error {
+	if scoped, ok := m.caps.LiveRecovery.(runtimecontract.CheckpointPauseReconciler); ok {
+		return scoped.ReconcileCheckpointPause(ctx, identity, snapshotUID)
+	}
+	return m.caps.LiveRecovery.ReconcileSandbox(ctx, identity)
+}
+
+func (m *SandboxManager) recoverLiveSandboxAfterCanceledCheckpoint(ctx context.Context, task *snapshotTask) {
+	if m.caps.LiveRecovery == nil {
+		return
+	}
+	m.mu.Lock()
+	if task.recoveringLiveSource {
+		m.mu.Unlock()
+		return
+	}
+	meta := m.sandboxes[task.identity.Sandbox.SandboxUID]
+	stillLive := meta != nil && meta.Config.Identity == task.identity.Sandbox && runtimeLiveRecoveryPhase(meta.Phase)
+	if !stillLive {
+		m.mu.Unlock()
+		return
+	}
+	task.recoveringLiveSource = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		task.recoveringLiveSource = false
+		m.mu.Unlock()
+	}()
+	reconcileCtx, cancelReconcile := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelReconcile()
+	if recErr := m.reconcileCheckpointLiveSource(reconcileCtx, task.identity.Sandbox, task.identity.SnapshotUID); recErr != nil && !errors.Is(recErr, ErrSandboxNotFound) {
+		klog.FromContext(ctx).Error(recErr, "failed to recover live sandbox after canceled checkpoint publish",
+			"sandboxUID", task.identity.Sandbox.SandboxUID, "snapshotUID", task.identity.SnapshotUID)
+	}
+}
+
+func (m *SandboxManager) shouldRecoverLiveSourceLocked(task *snapshotTask, cancelPublishing bool) bool {
+	if m.caps.LiveRecovery == nil || task.kind != fastletapi.SnapshotKindCheckpoint || !cancelPublishing {
+		return false
+	}
+	metadata := m.sandboxes[task.identity.Sandbox.SandboxUID]
+	return metadata != nil &&
+		metadata.Config.Identity == task.identity.Sandbox &&
+		runtimeLiveRecoveryPhase(metadata.Phase)
+}
+
+func (m *SandboxManager) recoverLiveSourceOnCheckpointDelete(ctx context.Context, snapshotUID string, task *snapshotTask) (bool, *fastletapi.FastletError) {
+	// Retain the task while recovering a still-live paused source VM so a
+	// transient recovery failure stays retryable instead of dropping the
+	// task and stranding the paused VM.
+	reconcileCtx, cancelReconcile := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	recErr := m.reconcileCheckpointLiveSource(reconcileCtx, task.identity.Sandbox, snapshotUID)
+	cancelReconcile()
+	if recErr != nil && !errors.Is(recErr, ErrSandboxNotFound) {
+		m.mu.Lock()
+		task.recoveringLiveSource = false
+		m.mu.Unlock()
+		klog.FromContext(ctx).Error(recErr, "failed to recover paused source sandbox while acknowledging checkpoint",
+			"sandboxUID", task.identity.Sandbox.SandboxUID, "snapshotUID", snapshotUID, "phase", task.phase)
+		return false, fastletErrorWithCause(fastletapi.ErrorRuntimeUnavailable, "recover paused source sandbox: "+recErr.Error(), true, recErr)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	m.refreshRuntimeRecovery(probeCtx, task.identity.Sandbox, false)
+	cancelProbe()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task.recoveringLiveSource = false
+	if m.snapshots[snapshotUID] != task {
+		return false, nil
+	}
+	delete(m.snapshots, snapshotUID)
+	return true, nil
 }
 
 func sameSnapshotRequest(existing *snapshotTask, req *fastletapi.CreateSnapshotRequest) bool {
@@ -758,21 +873,11 @@ func (m *SandboxManager) cancelPublishingTasksForShutdown() {
 
 // runRecoveredPublishWorker resumes a reconstructed Publishing task's remote
 // upload after an unexpected same-Pod Fastlet restart.
-func (m *SandboxManager) runRecoveredPublishWorker(recoverer SnapshotPublishRecoverer, task *snapshotTask) {
-	workerCtx, cancel := context.WithCancelCause(context.Background())
-	var timer *time.Timer
-	if task.kind != fastletapi.SnapshotKindCheckpoint && snapshotWorkerTimeout > 0 {
-		timer = time.AfterFunc(snapshotWorkerTimeout, func() {
-			m.mu.Lock()
-			task.timedOut = true
-			m.mu.Unlock()
-			cancel(context.DeadlineExceeded)
-		})
-	}
-	m.mu.Lock()
-	task.cancelUpload = cancel
-	task.timeoutTimer = timer
-	m.mu.Unlock()
+func (m *SandboxManager) runRecoveredPublishWorker(recoverer SnapshotPublishRecoverer, resume recoveredPublishResume) {
+	task := resume.task
+	workerCtx := resume.workerCtx
+	cancel := resume.cancel
+	timer := resume.timer
 	defer func() {
 		if timer != nil {
 			timer.Stop()
@@ -788,6 +893,16 @@ func (m *SandboxManager) runRecoveredPublishWorker(recoverer SnapshotPublishReco
 	if err != nil && errors.Is(context.Cause(workerCtx), runtimecontract.ErrFastletShutdown) {
 		return
 	}
+	if task.kind == fastletapi.SnapshotKindCheckpoint && errors.Is(context.Cause(workerCtx), runtimecontract.ErrPublishingCanceled) {
+		// ResumePublishingTask runs on the artifact store without DirectVM's
+		// rollbackPausedCapture, so any ErrPublishingCanceled outcome (whether
+		// ResumePublishingTask returned an error or raced with completion) must
+		// explicitly recover the checkpoint-owned paused source VM.
+		m.recoverLiveSandboxAfterCanceledCheckpoint(ctx, task)
+		if err == nil {
+			err = runtimecontract.ErrPublishingCanceled
+		}
+	}
 	if err != nil || result == nil {
 		message := "resumed snapshot publication failed"
 		logErr := err
@@ -802,6 +917,9 @@ func (m *SandboxManager) runRecoveredPublishWorker(recoverer SnapshotPublishReco
 			"kind", normalizedSnapshotKind(task.kind),
 			"mode", fastletapi.NormalizeSnapshotMode(task.mode),
 		)
+		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		m.refreshRuntimeRecovery(probeCtx, task.identity.Sandbox, false)
+		probeCancel()
 		m.finishSnapshotTask(task, fastletapi.SnapshotPhaseFailed, message)
 		return
 	}

@@ -207,8 +207,13 @@ type InstanceRecord struct {
 	RecoveryRequired           bool                                `json:"recoveryRequired,omitempty"`
 	BootRecoveryPending        bool                                `json:"bootRecoveryPending,omitempty"`
 	CaptureFenced              bool                                `json:"captureFenced,omitempty"`
-	FailureMessage             string                              `json:"failureMessage,omitempty"`
-	ResourcesReleased          bool                                `json:"resourcesReleased,omitempty"`
+	// PausedForCheckpoint records the checkpoint identity for which this VM
+	// was intentionally left paused after becoming consumable/published, so
+	// same-Pod startup recovery preserves the pause instead of resuming it as
+	// an interrupted capture.
+	PausedForCheckpoint string `json:"pausedForCheckpoint,omitempty"`
+	FailureMessage      string `json:"failureMessage,omitempty"`
+	ResourcesReleased   bool   `json:"resourcesReleased,omitempty"`
 }
 
 // VMStartSpec is the engine-neutral launch input passed to VMM.Start and
@@ -247,6 +252,10 @@ type CaptureSpec struct {
 	Disk             DiskAttachment
 	StagingDir       string
 	CutRootFS        func(ctx context.Context, stagingDir string) (ArtifactRef, error)
+	// KeepPaused requests that Capture leave the source VM paused after a
+	// successful Full dump instead of resuming it immediately. Capture must
+	// still resume the source VM on any error it returns.
+	KeepPaused bool
 }
 
 // ArtifactStore resolves boot sources, manages durable boot preparation and
@@ -379,6 +388,14 @@ type JointRootfsCutterResolver interface {
 // durably persisted for same-Pod Publishing recovery.
 type PublishingMetadataRecorder interface {
 	RecordPublishing(ctx context.Context, artifact BootArtifact) (BootArtifact, error)
+}
+
+// CheckpointRecoveryHandleChecker is an optional ArtifactStore extension
+// queried during startup recovery to verify that a durable, generation-fenced
+// recovery handle exists for an intentional checkpoint pause before preserving
+// the paused VM across a same-Pod Fastlet restart.
+type CheckpointRecoveryHandleChecker interface {
+	HasCheckpointRecoveryHandle(ctx context.Context, identity fastletapi.SandboxIdentity, checkpointID string) (bool, error)
 }
 
 // TemplateStateMover is the optional runtimecontract.StateMover extension for

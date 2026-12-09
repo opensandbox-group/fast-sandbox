@@ -100,6 +100,7 @@ type controllerFastlet struct {
 	lastSnapshotDelete    *fastletapi.DeleteSnapshotRequest
 	lastSnapshotInspect   *fastletapi.SnapshotIdentity
 	snapshotCreateTrace   oteltrace.SpanContext
+	activeCheckpointUID   string
 }
 
 func (f *controllerFastlet) CreateSandbox(_ context.Context, _ string, request *fastletapi.CreateSandboxRequest) (*fastletapi.CreateSandboxResponse, error) {
@@ -135,6 +136,7 @@ func (f *controllerFastlet) InspectSandbox(_ context.Context, _ string, request 
 	}
 	status := controllerObservation(request.Identity.SandboxUID, phase)
 	setControllerObservationIdentity(status, request.Identity)
+	status.ActiveCheckpointUID = f.activeCheckpointUID
 	return &fastletapi.InspectSandboxResponse{Sandbox: status}, nil
 }
 

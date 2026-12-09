@@ -500,6 +500,40 @@ func TestBackendRecoverEnforcesStrictOrderAndGateBlocking(t *testing.T) {
 		assert.False(t, manager.Ready())
 	})
 
+	t.Run("RecoverPublishingTasks failure blocks Runtime.Recover and readiness", func(t *testing.T) {
+		var steps []string
+		rt := &fakeBackendRuntime{
+			recoverPublishFn: func(context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
+				steps = append(steps, "publish")
+				return nil, errors.New("transient staging read error")
+			},
+			recoverFn: func(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+				steps = append(steps, "runtime")
+				return nil, nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					SnapshotPublishRecovery: rt,
+				},
+			},
+			func(context.Context) runtimecontract.CapabilityReport {
+				steps = append(steps, "probe")
+				return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady}
+			},
+			SandboxManagerConfig{Capacity: 1, RecoverOnStart: true},
+		)
+		require.NoError(t, err)
+
+		err = manager.Recover(t.Context())
+		require.ErrorContains(t, err, "transient staging read error")
+		assert.Equal(t, []string{"probe", "publish"}, steps, "failed RecoverPublishingTasks must block Runtime.Recover so paused VMs are never adopted without owner tasks")
+		assert.False(t, manager.RuntimeReady())
+		assert.False(t, manager.Ready())
+	})
+
 	t.Run("Runtime.Recover failure blocks readiness after Probe and PublishRecovery", func(t *testing.T) {
 		var steps []string
 		rt := &fakeBackendRuntime{

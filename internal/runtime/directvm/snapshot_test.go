@@ -603,3 +603,293 @@ func TestSnapshotForwardsFallbackResourceLimitsToPublishingMetadata(t *testing.T
 	require.Len(t, h.artifacts.templates, 1)
 	require.Equal(t, expectedLimits, h.artifacts.templates[0].artifact.ResourceLimits)
 }
+
+func TestKeepPausedCheckpointStaysPausedAndRollsBackOnSyncFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success_keeps_vm_paused_until_delete", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-keep-paused-ok", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		var (
+			capturedKeepPaused bool
+			markerDuringRecord string
+			stateDuringRecord  runtimecontract.ObservationState
+			stateDuringPublish runtimecontract.ObservationState
+		)
+		h.vmm.onCapture = func(_ context.Context, spec directvm.CaptureSpec) {
+			capturedKeepPaused = spec.KeepPaused
+		}
+		h.artifacts.recordPublishingFn = func(recCtx context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
+			rec, ok := h.store.get(id.SandboxUID)
+			require.True(t, ok)
+			markerDuringRecord = rec.PausedForCheckpoint
+			sb, inspectErr := h.coord.InspectSandbox(recCtx, id)
+			require.NoError(t, inspectErr)
+			stateDuringRecord = sb.Observation.State
+			return artifact, nil
+		}
+		h.artifacts.publishCheckpointFn = func(pubCtx context.Context, owner artifacts.CheckpointOwner, artifact directvm.BootArtifact) (directvm.ArtifactRef, error) {
+			sb, inspectErr := h.coord.InspectSandbox(pubCtx, id)
+			require.NoError(t, inspectErr)
+			stateDuringPublish = sb.Observation.State
+			return directvm.ArtifactRef{
+				Ref:            "oci://checkpoints/" + owner.SandboxUID + "/" + artifact.SnapshotID,
+				Digest:         "sha256:paused-ok",
+				Mode:           artifact.Mode,
+				SizeBytes:      artifact.SizeBytes,
+				ResourceLimits: artifact.ResourceLimits,
+			}, nil
+		}
+
+		res, err := h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-paused-ok",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.True(t, capturedKeepPaused)
+		require.Equal(t, "ckpt-paused-ok", markerDuringRecord, "PausedForCheckpoint must be durable before RecordPublishing makes the task recoverable")
+		require.Equal(t, runtimecontract.ObservationUnknown, stateDuringRecord, "VM must stay paused during RecordPublishing")
+		require.Equal(t, runtimecontract.ObservationUnknown, stateDuringPublish, "VM must stay paused during PublishCheckpoint")
+		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		require.NoError(t, h.coord.DeleteSandbox(ctx, id))
+		_, err = h.coord.InspectSandbox(ctx, id)
+		require.ErrorIs(t, err, runtimecontract.ErrSandboxNotFound)
+	})
+
+	t.Run("export_failure_resumes_paused_vm", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-keep-paused-export-fail", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		h.stateMover.exportErrKind = runtimecontract.StateKindVault
+		h.stateMover.exportErr = errors.New("vault export failed")
+
+		_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-export-fail",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorContains(t, err, "vault export failed")
+		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		sb, inspectErr := h.coord.InspectSandbox(ctx, id)
+		require.NoError(t, inspectErr)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, sb.Observation.State)
+		desc, accessErr := h.coord.GetAccessDescriptor(ctx, id)
+		require.NoError(t, accessErr)
+		require.NoError(t, desc.Validate())
+	})
+
+	t.Run("record_publishing_failure_resumes_paused_vm", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-keep-paused-pack-fail", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		h.artifacts.recordPublishingErr = errors.New("fsb-vm pack failed")
+
+		_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-pack-fail",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorContains(t, err, "fsb-vm pack failed")
+		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		sb, inspectErr := h.coord.InspectSandbox(ctx, id)
+		require.NoError(t, inspectErr)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, sb.Observation.State)
+		desc, accessErr := h.coord.GetAccessDescriptor(ctx, id)
+		require.NoError(t, accessErr)
+		require.NoError(t, desc.Validate())
+	})
+
+	t.Run("sync_publish_failure_resumes_paused_vm_when_not_local_consumable", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-keep-paused-sync-pub-fail", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		h.artifacts.recordPublishingFn = func(_ context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
+			artifact.LocalConsumable = false
+			return artifact, nil
+		}
+		h.artifacts.publishCheckpointErr = errors.New("s3 upload failed")
+
+		_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-sync-fail",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorContains(t, err, "s3 upload failed")
+		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		sb, inspectErr := h.coord.InspectSandbox(ctx, id)
+		require.NoError(t, inspectErr)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, sb.Observation.State)
+	})
+
+	t.Run("background_upload_failure_after_local_consumable_does_not_resume_vm", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-keep-paused-bg-fail", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		h.artifacts.publishCheckpointErr = errors.New("registry 503")
+
+		_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-bg-fail",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorContains(t, err, "registry 503")
+		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		sb, inspectErr := h.coord.InspectSandbox(ctx, id)
+		require.NoError(t, inspectErr)
+		require.Equal(t, runtimecontract.ObservationUnknown, sb.Observation.State, "paused VM must not resume after LocalConsumable=true upload failure")
+	})
+
+	t.Run("publishing_canceled_resumes_live_paused_vm_and_skips_deleted_vm", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		bg := context.Background()
+		id := makeIdentity("sb-keep-paused-cancel-live", 1, 1)
+		_, err := h.coord.EnsureSandbox(bg, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		pubCtx, cancelPub := context.WithCancelCause(bg)
+		h.artifacts.publishCheckpointFn = func(ctx context.Context, _ artifacts.CheckpointOwner, _ directvm.BootArtifact) (directvm.ArtifactRef, error) {
+			cancelPub(runtimecontract.ErrPublishingCanceled)
+			return directvm.ArtifactRef{}, ctx.Err()
+		}
+
+		_, err = h.coord.CreateSnapshot(pubCtx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-cancel-live",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		sb, inspectErr := h.coord.InspectSandbox(bg, id)
+		require.NoError(t, inspectErr)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, sb.Observation.State)
+
+		// When the source attempt was already deleted before CancelPublishing fires,
+		// rollbackPausedCapture is a clean no-op without calling RecoverCapture.
+		id2 := makeIdentity("sb-keep-paused-cancel-deleted", 1, 1)
+		_, err = h.coord.EnsureSandbox(bg, makeEnsureInput(id2, "ubuntu:22.04"))
+		require.NoError(t, err)
+		h.events.reset()
+
+		pubCtx2, cancelPub2 := context.WithCancelCause(bg)
+		h.artifacts.publishCheckpointFn = func(ctx context.Context, _ artifacts.CheckpointOwner, _ directvm.BootArtifact) (directvm.ArtifactRef, error) {
+			require.NoError(t, h.coord.DeleteSandbox(bg, id2))
+			cancelPub2(runtimecontract.ErrPublishingCanceled)
+			return directvm.ArtifactRef{}, ctx.Err()
+		}
+		_, err = h.coord.CreateSnapshot(pubCtx2, &runtimecontract.SnapshotInput{
+			SandboxID:  id2.SandboxUID,
+			Identity:   &id2,
+			SnapshotID: "ckpt-cancel-deleted",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+	})
+
+	t.Run("publishing_canceled_during_successful_publish_still_rolls_back_paused_vm", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		bg := context.Background()
+		id := makeIdentity("sb-keep-paused-cancel-on-ok", 1, 1)
+		_, err := h.coord.EnsureSandbox(bg, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		pubCtx, cancelPub := context.WithCancelCause(bg)
+		h.artifacts.publishCheckpointFn = func(_ context.Context, owner artifacts.CheckpointOwner, artifact directvm.BootArtifact) (directvm.ArtifactRef, error) {
+			// CancelPublishing arrives while finalizePostPublishPin finishes and returns nil.
+			cancelPub(runtimecontract.ErrPublishingCanceled)
+			return directvm.ArtifactRef{
+				Ref:            "oci://checkpoints/" + owner.SandboxUID + "/" + artifact.SnapshotID,
+				Digest:         "sha256:raced-cancel",
+				Mode:           artifact.Mode,
+				SizeBytes:      artifact.SizeBytes,
+				ResourceLimits: artifact.ResourceLimits,
+			}, nil
+		}
+
+		_, err = h.coord.CreateSnapshot(pubCtx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-cancel-on-ok",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorIs(t, err, runtimecontract.ErrPublishingCanceled)
+		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		sb, inspectErr := h.coord.InspectSandbox(bg, id)
+		require.NoError(t, inspectErr)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, sb.Observation.State)
+	})
+
+	t.Run("rootfs_only_rejects_keep_paused", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-rootfs-keep-paused", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:    id.SandboxUID,
+			Identity:     &id,
+			SnapshotID:   "snap-rootfs-bad",
+			Mode:         fastletapi.SnapshotModeRootfsOnly,
+			Kind:         fastletapi.SnapshotKindTemplate,
+			TemplateName: "tpl-bad",
+			KeepPaused:   true,
+		})
+		require.ErrorIs(t, err, runtimecontract.ErrInvalidConfig)
+	})
+}

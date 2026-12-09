@@ -113,8 +113,11 @@ type fakeArtifactStore struct {
 	releaseErr           error
 	publishTemplateErr   error
 	publishCheckpointErr error
+	publishCheckpointFn  func(context.Context, artifacts.CheckpointOwner, directvm.BootArtifact) (directvm.ArtifactRef, error)
 	recordPublishingErr  error
+	recordPublishingFn   func(context.Context, directvm.BootArtifact) (directvm.BootArtifact, error)
 	checkSnapshotFn      func(context.Context, directvm.InstanceRecord, *runtimecontract.SnapshotInput) error
+	hasRecoveryHandleFn  func(context.Context, fastletapi.SandboxIdentity, string) (bool, error)
 
 	// Durable attachment state simulates provider-owned devices (e.g. OverlayBD)
 	// that survive a lost PrepareBoot return value.
@@ -260,8 +263,14 @@ func (f *fakeArtifactStore) PublishTemplate(_ context.Context, templateName stri
 	}, nil
 }
 
-func (f *fakeArtifactStore) PublishCheckpoint(_ context.Context, owner artifacts.CheckpointOwner, artifact directvm.BootArtifact) (directvm.ArtifactRef, error) {
+func (f *fakeArtifactStore) PublishCheckpoint(ctx context.Context, owner artifacts.CheckpointOwner, artifact directvm.BootArtifact) (directvm.ArtifactRef, error) {
 	f.events.add("artifacts.PublishCheckpoint")
+	f.mu.Lock()
+	fn := f.publishCheckpointFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, owner, artifact)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.publishCheckpointErr != nil {
@@ -297,8 +306,14 @@ func (f *fakeArtifactStore) RootfsCutterForBoot(_ context.Context, attempt direc
 	return f.jointCutter, nil
 }
 
-func (f *fakeArtifactStore) RecordPublishing(_ context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
+func (f *fakeArtifactStore) RecordPublishing(ctx context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
 	f.events.add("artifacts.RecordPublishing")
+	f.mu.Lock()
+	fn := f.recordPublishingFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, artifact)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.recordPublishingErr != nil {
@@ -306,6 +321,16 @@ func (f *fakeArtifactStore) RecordPublishing(_ context.Context, artifact directv
 	}
 	f.recordedPublishes = append(f.recordedPublishes, artifact)
 	return artifact, nil
+}
+
+func (f *fakeArtifactStore) HasCheckpointRecoveryHandle(ctx context.Context, identity fastletapi.SandboxIdentity, checkpointID string) (bool, error) {
+	f.mu.Lock()
+	fn := f.hasRecoveryHandleFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, identity, checkpointID)
+	}
+	return true, nil
 }
 
 type fakeInstanceStorage struct {
@@ -668,6 +693,13 @@ func (v *fakeVMM) Capture(ctx context.Context, spec directvm.CaptureSpec) (direc
 		artifact.StateFiles = &directvm.VMStateFiles{
 			StatePath:  filepath.Join(spec.StagingDir, "vmstate"),
 			MemoryPath: filepath.Join(spec.StagingDir, "memory"),
+		}
+		if spec.KeepPaused {
+			v.mu.Lock()
+			if rt, ok := v.vms[attemptKey(spec.VM.Identity)]; ok {
+				rt.state = directvm.VMProcessPaused
+			}
+			v.mu.Unlock()
 		}
 	}
 	return artifact, nil

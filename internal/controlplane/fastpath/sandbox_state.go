@@ -141,6 +141,20 @@ func (s *Server) captureAndPersistPauseCheckpoint(ctx context.Context, orchestra
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
+		// If a benign spec update (such as extending expireTime) incremented
+		// metadata.generation while the pause was already in flight, adopt the
+		// active checkpoint from the same PauseAttempt epoch instead of
+		// rejecting and rolling back the in-flight pause.
+		if activeID, activeObs, adopted := s.adoptActivePauseCheckpointOnCreateError(ctx, orchestrator, sandbox, checkpointID, callErr); adopted {
+			checkpointID = activeID
+			observed = activeObs
+			callErr = nil
+		}
+	}
+	if callErr != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
 		code, message, deterministic := pauseCheckpointRejection(callErr)
 		if deterministic {
 			s.rollbackPauseState(ctx, sandbox)
@@ -156,13 +170,17 @@ func (s *Server) captureAndPersistPauseCheckpoint(ctx context.Context, orchestra
 		}
 	}
 	if observed.Phase == fastletapi.SnapshotPhaseFailed {
-		if delErr := orchestrator.DeleteCheckpoint(ctx, sandbox, checkpointID); delErr != nil {
-			var failure *fastletapi.FastletError
-			if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
-				klog.FromContext(ctx).Error(delErr, "Failed checkpoint task cleanup deferred", "sandbox", sandbox.Name, "checkpointID", checkpointID)
+		// Commit the generation-fenced rollback to Running BEFORE asking
+		// Fastlet to thaw/delete the failed checkpoint so a concurrent waiter
+		// cannot commit Checkpoint handoff behind a resumed source VM.
+		if s.rollbackPauseState(ctx, sandbox) {
+			if delErr := orchestrator.DeleteCheckpointWithCancel(ctx, sandbox, checkpointID, true); delErr != nil {
+				var failure *fastletapi.FastletError
+				if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+					klog.FromContext(ctx).Error(delErr, "Failed checkpoint task cleanup deferred", "sandbox", sandbox.Name, "checkpointID", checkpointID)
+				}
 			}
 		}
-		s.rollbackPauseState(ctx, sandbox)
 		return nil, failedPauseCheckpointError(observed)
 	}
 
@@ -207,7 +225,9 @@ func (s *Server) persistFastPathPauseCheckpoint(
 		if current.DeletionTimestamp != nil {
 			return status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 		}
-		if current.Spec.State != apiv1alpha2.SandboxStatePaused || resetRevisionAdvanced(sandbox, current) {
+		if current.Spec.State != apiv1alpha2.SandboxStatePaused ||
+			resetRevisionAdvanced(sandbox, current) ||
+			current.Status.Runtime.PauseAttempt != sandbox.Status.Runtime.PauseAttempt {
 			return errPauseSuperseded
 		}
 		return nil
@@ -252,17 +272,51 @@ func resetRevisionAdvanced(before, current *apiv1alpha2.Sandbox) bool {
 	return before.Spec.ResetRevision == nil || current.Spec.ResetRevision.After(before.Spec.ResetRevision.Time)
 }
 
+func (s *Server) adoptActivePauseCheckpointOnCreateError(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	requestedCheckpointID string,
+	createErr error,
+) (string, *fastletapi.SnapshotStatus, bool) {
+	var failure *fastletapi.FastletError
+	if !errors.As(createErr, &failure) ||
+		(failure.Code != fastletapi.ErrorSnapshotInProgress && failure.Code != fastletapi.ErrorRuntimeUnavailable) {
+		return "", nil, false
+	}
+	runtimeObs, obsErr := orchestrator.ObserveRuntime(ctx, sandbox)
+	if obsErr != nil || runtimeObs == nil || runtimeObs.ActiveCheckpointUID == "" || runtimeObs.ActiveCheckpointUID == requestedCheckpointID {
+		return "", nil, false
+	}
+	if !orchestration.MatchesActivePauseAttempt(sandbox, runtimeObs.ActiveCheckpointUID) {
+		return "", nil, false
+	}
+	observed, inspectErr := orchestrator.ObserveCheckpoint(ctx, sandbox, runtimeObs.ActiveCheckpointUID)
+	if inspectErr != nil || observed == nil {
+		return "", nil, false
+	}
+	return runtimeObs.ActiveCheckpointUID, observed, true
+}
+
 func (s *Server) handlePersistPauseCheckpointError(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string, err error) error {
 	if errors.Is(err, errPauseSuperseded) || apierrors.IsNotFound(err) || status.Code(err) == codes.Aborted || status.Code(err) == codes.FailedPrecondition {
 		// Pause was canceled, deleted, or superseded by a recreated object
-		// before committing checkpoint persistence; leave the live runtime
-		// untouched and cancel the unused checkpoint task best-effort.
+		// before committing checkpoint persistence. When superseded on a live
+		// Sandbox, advance status.runtime.pauseAttempt via CAS BEFORE thawing
+		// so no stalled waiter can commit this checkpoint across a
+		// Paused -> Running -> Paused ABA cycle.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if delErr := orchestrator.DeleteCheckpointWithCancel(cleanupCtx, sandbox, checkpointID, true); delErr != nil {
-			var failure *fastletapi.FastletError
-			if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
-				klog.FromContext(ctx).Error(delErr, "Superseded pause checkpoint cleanup deferred", "sandbox", sandbox.Name, "checkpointID", checkpointID)
+		allowThaw := true
+		if errors.Is(err, errPauseSuperseded) {
+			allowThaw = s.advancePauseAttemptFence(cleanupCtx, sandbox)
+		}
+		if allowThaw {
+			if delErr := orchestrator.DeleteCheckpointWithCancel(cleanupCtx, sandbox, checkpointID, true); delErr != nil {
+				var failure *fastletapi.FastletError
+				if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+					klog.FromContext(ctx).Error(delErr, "Superseded pause checkpoint cleanup deferred", "sandbox", sandbox.Name, "checkpointID", checkpointID)
+				}
 			}
 		}
 		if errors.Is(err, errPauseSuperseded) {
@@ -461,20 +515,32 @@ func (s *Server) finalizeFastPathPausedStatus(
 
 // rollbackPauseState reverts spec.state back to Running via generation-fenced
 // CAS when checkpoint capture fails deterministically before the source VM is
-// released. A concurrent spec mutation (generation mismatch) skips rollback.
-func (s *Server) rollbackPauseState(ctx context.Context, paused *apiv1alpha2.Sandbox) {
+// released, and advances status.runtime.pauseAttempt before returning true.
+// Returns true only when durable Kubernetes state confirms this pause
+// checkpoint was abandoned without committing Status.Runtime.Checkpoint and
+// PauseAttempt has moved past paused.Status.Runtime.PauseAttempt (fencing
+// concurrent or ABA-stalled waiters from committing handoff after thaw).
+func (s *Server) rollbackPauseState(ctx context.Context, paused *apiv1alpha2.Sandbox) bool {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	key := client.ObjectKeyFromObject(paused)
+	abandoned := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := s.K8sClient.Get(rollbackCtx, key, &current); err != nil {
+			abandoned = false
 			return client.IgnoreNotFound(err)
 		}
-		if current.UID != paused.UID || current.Generation != paused.Generation || current.DeletionTimestamp != nil {
+		if current.UID != paused.UID || current.DeletionTimestamp != nil || current.Status.Runtime.Checkpoint != nil {
+			abandoned = false
 			return nil
 		}
-		if current.Spec.State != apiv1alpha2.SandboxStatePaused || current.Status.Runtime.Checkpoint != nil {
+		if current.Spec.State != apiv1alpha2.SandboxStatePaused {
+			abandoned = true
+			return nil
+		}
+		if current.Generation != paused.Generation {
+			abandoned = false
 			return nil
 		}
 		current.Spec.State = apiv1alpha2.SandboxStateRunning
@@ -484,11 +550,58 @@ func (s *Server) rollbackPauseState(ctx context.Context, paused *apiv1alpha2.San
 			delete(current.Annotations, assignment.AnnotationTraceTarget)
 			delete(current.Annotations, assignment.AnnotationPauseFence)
 		}
-		return s.K8sClient.Update(rollbackCtx, &current)
+		if err := s.K8sClient.Update(rollbackCtx, &current); err != nil {
+			return err
+		}
+		abandoned = true
+		return nil
 	})
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "Failed to roll back Sandbox spec.state after deterministic pause rejection", "sandbox", paused.Name)
+		return false
 	}
+	if !abandoned {
+		return false
+	}
+	return s.advancePauseAttemptFence(rollbackCtx, paused)
+}
+
+// advancePauseAttemptFence durably advances status.runtime.pauseAttempt past
+// paused.Status.Runtime.PauseAttempt via Status CAS (without committing a
+// checkpoint) so no concurrent or ABA-stalled FastPath waiter can commit the
+// abandoned checkpoint after Fastlet thaws the source VM.
+func (s *Server) advancePauseAttemptFence(ctx context.Context, paused *apiv1alpha2.Sandbox) bool {
+	key := client.ObjectKeyFromObject(paused)
+	fenced := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			fenced = false
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != paused.UID || current.DeletionTimestamp != nil || current.Status.Runtime.Checkpoint != nil {
+			fenced = false
+			return nil
+		}
+		if current.Status.Runtime.PauseAttempt != paused.Status.Runtime.PauseAttempt {
+			fenced = true
+			return nil
+		}
+		if current.Status.Runtime.PauseAttempt < 1 {
+			current.Status.Runtime.PauseAttempt = 1
+		}
+		current.Status.Runtime.PauseAttempt++
+		if err := s.K8sClient.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		fenced = true
+		return nil
+	})
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "Failed to advance PauseAttempt abandonment fence before checkpoint thaw", "sandbox", paused.Name)
+		return false
+	}
+	return fenced
 }
 
 func isPauseCheckpointTerminalOrConsumable(observed *fastletapi.SnapshotStatus) bool {

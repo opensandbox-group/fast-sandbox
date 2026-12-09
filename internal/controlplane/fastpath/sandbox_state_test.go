@@ -889,3 +889,236 @@ func TestPauseSandboxGenerationFencedIdempotentReplay(t *testing.T) {
 	require.NoError(t, k8sClient.Get(context.Background(), key, &sbx))
 	require.Empty(t, sbx.Annotations[assignment.AnnotationPauseFence])
 }
+
+func TestPauseSandboxFailedWaiterFencesCleanupAgainstCommittedCheckpoint(t *testing.T) {
+	t.Run("abandoned_failure_rolls_back_then_cancels_checkpoint_with_recovery", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sbx-fail-abandon"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-fail-abandon"}
+
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID: "snap-" + req.Identity.SnapshotUID,
+					Phase:      fastletapi.SnapshotPhaseFailed,
+					Message:    "pack failed",
+				},
+			}, nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sbx-fail-abandon", "default"),
+		})
+		require.Equal(t, codes.Internal, status.Code(err))
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Equal(t, apiv1alpha2.SandboxStateRunning, persisted.Spec.State)
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.deleteSnapReqs, 1)
+		require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing, "abandoned failed pause must pass CancelPublishing=true to recover paused source VM")
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("committed_checkpoint_skips_delete_and_thaw_on_concurrent_failed_waiter", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sbx-fail-committed"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-fail-committed"}
+
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			// Simulate concurrent waiter W1 committing Status.Runtime.Checkpoint
+			// before W2 observes the background upload failing.
+			var current apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+			now := metav1.Now()
+			current.Status.Runtime.State = apiv1alpha2.RuntimePausing
+			current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   req.Identity.SnapshotUID,
+				ManifestRef:    "oci://registry.example/checkpoints/committed@sha256:aaa",
+				ArtifactDigest: "sha256:aaa",
+				PausedAt:       &now,
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+			}
+			require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionExisting,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID: "snap-" + req.Identity.SnapshotUID,
+					Phase:      fastletapi.SnapshotPhaseFailed,
+					Message:    "background upload failed after W1 committed handoff",
+				},
+			}, nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sbx-fail-committed", "default"),
+		})
+		require.Equal(t, codes.Internal, status.Code(err))
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State, "committed checkpoint must not roll back spec.state")
+		require.NotNil(t, persisted.Status.Runtime.Checkpoint)
+
+		fastlet.mu.Lock()
+		require.Empty(t, fastlet.deleteSnapReqs, "failed waiter must not delete or thaw an already-committed checkpoint")
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("fenced_out_when_controller_retry_pause_advances_pause_attempt", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sbx-pause-attempt-fence"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-pause-attempt-fence"}
+
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			// Simulate Controller retryPause committing PauseAttempt abandonment
+			// before FastPath persists Status.Runtime.Checkpoint.
+			var current apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+			current.Status.Runtime.PauseAttempt = 2
+			require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+					Phase:           fastletapi.SnapshotPhasePublishing,
+					LocalConsumable: true,
+					ManifestRef:     "oci://registry.example/checkpoints/abandoned@sha256:eee",
+					ArtifactDigest:  "sha256:eee",
+					SizeBytes:       1024,
+				},
+			}, nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sbx-pause-attempt-fence", "default"),
+		})
+		require.Equal(t, codes.Aborted, status.Code(err))
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Nil(t, persisted.Status.Runtime.Checkpoint, "abandoned PauseAttempt must prevent committing old checkpoint")
+		fastlet.mu.Lock()
+		require.Zero(t, fastlet.deleteCalls)
+		require.Len(t, fastlet.deleteSnapReqs, 1)
+		require.True(t, fastlet.deleteSnapReqs[0].CancelPublishing)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("rollback_advances_pause_attempt_before_thaw_preventing_aba_commit", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sbx-fp-aba"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-fp-aba"}
+
+		var (
+			waiterAStale       *apiv1alpha2.Sandbox
+			waiterACheckpoint  string
+			pauseAttemptAtThaw int64
+		)
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			var cur apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+			waiterAStale = cur.DeepCopy()
+			waiterACheckpoint = req.Identity.SnapshotUID
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID: "snap-aba-fail",
+					Phase:      fastletapi.SnapshotPhaseFailed,
+					Message:    "upload failed",
+				},
+			}, nil
+		}
+		fastlet.deleteSnapFn = func(_ *fastletapi.DeleteSnapshotRequest) error {
+			var cur apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+			pauseAttemptAtThaw = cur.Status.Runtime.PauseAttempt
+			return nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sbx-fp-aba", "default"),
+		})
+		require.Equal(t, codes.Internal, status.Code(err))
+		require.GreaterOrEqual(t, pauseAttemptAtThaw, int64(2), "rollbackPauseState must advance PauseAttempt BEFORE authorizing Fastlet thaw")
+
+		// Simulate ABA: client immediately re-pauses (spec.state = Paused), then
+		// stalled Waiter A from PauseAttempt=0 tries to persist its old checkpoint.
+		var repaused apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &repaused))
+		repaused.Spec.State = apiv1alpha2.SandboxStatePaused
+		repaused.Generation++
+		require.NoError(t, k8sClient.Update(context.Background(), &repaused))
+
+		orch, orchErr := server.orchestrator()
+		require.NoError(t, orchErr)
+		_, err = server.persistFastPathPauseCheckpoint(
+			context.Background(),
+			orch,
+			waiterAStale,
+			waiterACheckpoint,
+			&fastletapi.SnapshotStatus{
+				SnapshotID:      "snap-aba-stale",
+				Phase:           fastletapi.SnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "oci://registry.example/checkpoints/stale@sha256:fff",
+				ArtifactDigest:  "sha256:fff",
+				SizeBytes:       1024,
+			},
+			apiv1alpha2.CheckpointPublishStatePublishing,
+		)
+		require.Equal(t, codes.Aborted, status.Code(err), "stalled waiter from pre-rollback PauseAttempt must be rejected across ABA re-pause")
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Nil(t, persisted.Status.Runtime.Checkpoint)
+	})
+
+	t.Run("superseded_error_advances_pause_attempt_before_thaw", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sbx-fp-superseded-fence"))
+		require.NoError(t, err)
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-fp-superseded-fence"}
+
+		var pauseAttemptAtThaw int64
+		fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+			// Simulate concurrent Resume flipping spec.state=Running without bumping PauseAttempt.
+			var cur apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+			cur.Spec.State = apiv1alpha2.SandboxStateRunning
+			cur.Generation++
+			require.NoError(t, k8sClient.Update(context.Background(), &cur))
+			return &fastletapi.CreateSnapshotResponse{
+				Disposition: fastletapi.CreateDispositionCreated,
+				Snapshot: &fastletapi.SnapshotStatus{
+					SnapshotID:      "snap-" + req.Identity.SnapshotUID,
+					Phase:           fastletapi.SnapshotPhasePublishing,
+					LocalConsumable: true,
+					ManifestRef:     "oci://registry.example/checkpoints/sup@sha256:111",
+					ArtifactDigest:  "sha256:111",
+					SizeBytes:       1024,
+				},
+			}, nil
+		}
+		fastlet.deleteSnapFn = func(_ *fastletapi.DeleteSnapshotRequest) error {
+			var cur apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+			pauseAttemptAtThaw = cur.Status.Runtime.PauseAttempt
+			return nil
+		}
+
+		_, err = server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sbx-fp-superseded-fence", "default"),
+		})
+		require.Equal(t, codes.Aborted, status.Code(err))
+		require.GreaterOrEqual(t, pauseAttemptAtThaw, int64(2), "errPauseSuperseded cleanup must advance PauseAttempt BEFORE thawing source VM")
+	})
+}

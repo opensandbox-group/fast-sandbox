@@ -39,6 +39,11 @@ type retainedPublishingPin struct {
 	timer   *time.Timer
 }
 
+type retainedPublishedHandle struct {
+	staging string
+	timer   *time.Timer
+}
+
 type persistedPublishTask struct {
 	Version                   int                               `json:"version"`
 	Identity                  fastletapi.SnapshotIdentity       `json:"identity"`
@@ -54,10 +59,70 @@ type persistedPublishTask struct {
 	PinBytes                  int64                             `json:"pinBytes"`
 	ArtifactDigest            string                            `json:"artifactDigest"`
 	ResourceLimits            *fastletapi.SandboxResourceVector `json:"resourceLimits,omitempty"`
-	Published                 *ocitemplate.PublishedCheckpoint  `json:"published"`
+	ManifestRef               string                            `json:"manifestRef,omitempty"`
+	NonLocal                  bool                              `json:"nonLocal,omitempty"`
+	Published                 *ocitemplate.PublishedCheckpoint  `json:"published,omitempty"`
 	PublishedRemotely         bool                              `json:"publishedRemotely,omitempty"`
 	DirtyCapture              *dirtyCaptureMeta                 `json:"dirtyCapture,omitempty"`
 	SnapfilesVirtualSizeBytes int64                             `json:"snapfilesVsizeBytes,omitempty"`
+}
+
+func isValidPersistedPublishTask(record *persistedPublishTask) bool {
+	if record == nil || record.SnapshotID == "" {
+		return false
+	}
+	if record.Published != nil {
+		return true
+	}
+	return record.PublishedRemotely && record.ManifestRef != ""
+}
+
+func persistedPublishManifestRef(record *persistedPublishTask) string {
+	if record == nil {
+		return ""
+	}
+	if record.ManifestRef != "" {
+		return record.ManifestRef
+	}
+	if record.Published != nil {
+		return record.Published.Reference
+	}
+	return ""
+}
+
+func checkpointHandleMatchesID(record *persistedPublishTask, checkpointID string) bool {
+	if record == nil || checkpointID == "" {
+		return false
+	}
+	if record.Identity.SnapshotUID != "" {
+		return record.Identity.SnapshotUID == checkpointID
+	}
+	return record.SnapshotID == checkpointID
+}
+
+func checkpointHandleMatchesSandbox(recordIdentity, target fastletapi.SandboxIdentity) bool {
+	if recordIdentity.SandboxUID == "" || recordIdentity.SandboxUID != target.SandboxUID {
+		return false
+	}
+	if recordIdentity.Namespace != "" && target.Namespace != "" && recordIdentity.Namespace != target.Namespace {
+		return false
+	}
+	if recordIdentity.Name != "" && target.Name != "" && recordIdentity.Name != target.Name {
+		return false
+	}
+	if recordIdentity.InstanceGeneration != 0 && target.InstanceGeneration != 0 && recordIdentity.InstanceGeneration != target.InstanceGeneration {
+		return false
+	}
+	if recordIdentity.RuntimeInstanceID != "" && target.RuntimeInstanceID != "" && recordIdentity.RuntimeInstanceID != target.RuntimeInstanceID {
+		return false
+	}
+	if recordIdentity.AssignmentAttempt != 0 && target.AssignmentAttempt != 0 && recordIdentity.AssignmentAttempt != target.AssignmentAttempt {
+		return false
+	}
+	if recordIdentity.FastletPodUID != "" && target.FastletPodUID != "" && recordIdentity.FastletPodUID != target.FastletPodUID {
+		return false
+	}
+	return true
 }
 
 type recoveredOCIPublish struct {

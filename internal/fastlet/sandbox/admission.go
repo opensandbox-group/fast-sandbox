@@ -782,14 +782,15 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	if publishRecoverer != nil {
 		// Reconcile durable .publish-task.json records before runtime.Recover
 		// runs orphan staging cleanup or cache trimming so live Publishing pins
-		// survive same-Pod restarts (FSEP-0007).
+		// survive same-Pod restarts (FSEP-0007) and every intentionally paused
+		// checkpoint VM has its owner task reconstructed before admission opens.
 		tasks, recErr := publishRecoverer.RecoverPublishingTasks(ctx)
 		if recErr != nil {
-			logger.Error(recErr, "publishing task recovery deferred; preserving staging for retry",
+			logger.Error(recErr, "sandbox recovery blocked: publishing task recovery failed",
 				"runtime", m.runtimeName, "profileHash", m.runtimeProfileHash)
-		} else {
-			recoveredPublishes = tasks
+			return recErr
 		}
+		recoveredPublishes = tasks
 	}
 
 	retireOwner := func(retireCtx context.Context, sb *runtimecontract.Sandbox) error {
@@ -847,8 +848,8 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	m.routeReady = m.routePublisher == nil || !pendingInfra
 	m.mu.Unlock()
 	if publishRecoverer != nil {
-		for _, task := range resumeTasks {
-			go m.runRecoveredPublishWorker(publishRecoverer, task)
+		for _, resume := range resumeTasks {
+			go m.runRecoveredPublishWorker(publishRecoverer, resume)
 		}
 	}
 	for _, metadata := range recovered {
@@ -927,8 +928,15 @@ func (m *SandboxManager) recoveredPhase(sb *runtimecontract.Sandbox, recoveryReq
 	}
 }
 
-func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask) []*snapshotTask {
-	var resumeTasks []*snapshotTask
+type recoveredPublishResume struct {
+	task      *snapshotTask
+	workerCtx context.Context
+	cancel    context.CancelCauseFunc
+	timer     *time.Timer
+}
+
+func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask) []recoveredPublishResume {
+	var resumeTasks []recoveredPublishResume
 	for _, rec := range recovered {
 		if rec.Identity.SnapshotUID == "" || rec.SnapshotID == "" {
 			continue
@@ -960,9 +968,29 @@ func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []Recov
 			task.message = "artifact published before Fastlet restart; retaining local pins until acknowledged"
 			task.completedAt = m.clock.Now()
 		default:
+			// Wire cancelUpload under m.mu before runtimeReady=true so a
+			// DeleteSnapshot(CancelPublishing=true) arriving right after startup
+			// can never observe a nil cancel hook.
+			workerCtx, cancel := context.WithCancelCause(context.Background())
+			var timer *time.Timer
+			if task.kind != fastletapi.SnapshotKindCheckpoint && snapshotWorkerTimeout > 0 {
+				timer = time.AfterFunc(snapshotWorkerTimeout, func() {
+					m.mu.Lock()
+					task.timedOut = true
+					m.mu.Unlock()
+					cancel(context.DeadlineExceeded)
+				})
+			}
 			task.phase = fastletapi.SnapshotPhasePublishing
 			task.message = "reconstructed after Fastlet restart; resuming upload to artifact store"
-			resumeTasks = append(resumeTasks, task)
+			task.cancelUpload = cancel
+			task.timeoutTimer = timer
+			resumeTasks = append(resumeTasks, recoveredPublishResume{
+				task:      task,
+				workerCtx: workerCtx,
+				cancel:    cancel,
+				timer:     timer,
+			})
 		}
 		task.markConsumable()
 		m.snapshots[rec.Identity.SnapshotUID] = task
@@ -1294,9 +1322,54 @@ func (m *SandboxManager) sandboxStatusLocked(metadata *SandboxMetadata) fastleta
 		InstanceGeneration: metadata.Config.Identity.InstanceGeneration, RuntimeInstanceID: metadata.Config.Identity.RuntimeInstanceID, AssignmentAttempt: metadata.Config.Identity.AssignmentAttempt,
 		RouteGeneration: metadata.Config.Identity.RouteGeneration, AcceptedGeneration: metadata.AcceptedGeneration, AppliedGeneration: metadata.AppliedGeneration,
 		Runtime: runtime, DataPlane: dataPlane, CreatedAt: metadata.CreatedAt,
-		InfraComponents: apiInfraDiagnostics(metadata.InfraDiagnostics, metadata.InfraServices, metadata.Config.Identity.RouteGeneration, dataPlaneReady),
-		ActionBindings:  append([]fastletapi.ActionBindingStatus(nil), metadata.ActionBindingStatuses...),
+		InfraComponents:     apiInfraDiagnostics(metadata.InfraDiagnostics, metadata.InfraServices, metadata.Config.Identity.RouteGeneration, dataPlaneReady),
+		ActionBindings:      append([]fastletapi.ActionBindingStatus(nil), metadata.ActionBindingStatuses...),
+		ActiveCheckpointUID: m.activeCheckpointUIDLocked(metadata.Config.Identity),
 	}
+}
+
+func checkpointTaskPriority(phase fastletapi.SnapshotPhase) int {
+	switch {
+	case !fastletapi.SnapshotPhaseTerminal(phase):
+		return 3
+	case phase == fastletapi.SnapshotPhaseSucceeded:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func (m *SandboxManager) activeCheckpointUIDLocked(identity fastletapi.SandboxIdentity) string {
+	var (
+		bestUID  string
+		bestTask *snapshotTask
+	)
+	for uid, task := range m.snapshots {
+		if task.kind != fastletapi.SnapshotKindCheckpoint || !sameSnapshotSandboxClaim(task.identity.Sandbox, identity) {
+			continue
+		}
+		if bestTask == nil {
+			bestUID, bestTask = uid, task
+			continue
+		}
+		candPrio, bestPrio := checkpointTaskPriority(task.phase), checkpointTaskPriority(bestTask.phase)
+		if candPrio != bestPrio {
+			if candPrio > bestPrio {
+				bestUID, bestTask = uid, task
+			}
+			continue
+		}
+		if !task.startedAt.Equal(bestTask.startedAt) {
+			if task.startedAt.After(bestTask.startedAt) {
+				bestUID, bestTask = uid, task
+			}
+			continue
+		}
+		if uid < bestUID {
+			bestUID, bestTask = uid, task
+		}
+	}
+	return bestUID
 }
 
 func observationsForPhase(phase string, routeReady bool) (fastletapi.RuntimeObservation, fastletapi.DataPlaneObservation) {

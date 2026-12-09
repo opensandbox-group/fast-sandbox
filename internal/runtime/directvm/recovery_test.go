@@ -525,6 +525,191 @@ func TestReconcileSandboxRunsRecoverCaptureBeforeExitedTerminalization(t *testin
 	require.Equal(t, runtimecontract.ObservationTerminalFailed, inspected.Observation.State)
 }
 
+func TestRecoverPreservesIntentionalCheckpointPauseUntilDeleteOrReconcile(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-recover-intentional-pause", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+		SandboxID:  id.SandboxUID,
+		Identity:   &id,
+		SnapshotID: "ckpt-restart-1",
+		SnapshotIdentity: &fastletapi.SnapshotIdentity{
+			SnapshotUID: "ckpt-uid-restart-1",
+			Namespace:   id.Namespace,
+			Name:        "ckpt-restart-1",
+			Sandbox:     id,
+		},
+		Mode:       fastletapi.SnapshotModeFull,
+		Kind:       fastletapi.SnapshotKindCheckpoint,
+		KeepPaused: true,
+	})
+	require.NoError(t, err)
+
+	rec, ok := h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	require.Equal(t, "ckpt-uid-restart-1", rec.PausedForCheckpoint)
+
+	// Same-Pod restart recovery must preserve the deliberate checkpoint pause
+	// without calling RecoverCapture or setting RecoveryRequired.
+	h.events.reset()
+	recovered, err := h.coord.Recover(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+	require.Contains(t, h.events.snapshot(), "artifacts.RecoverBoot")
+	require.False(t, recovered[0].RecoveryRequired)
+	require.Equal(t, runtimecontract.ObservationUnknown, recovered[0].Observation.State)
+
+	// Automatic ReconcileSandbox must NOT thaw an intentionally paused VM while
+	// its checkpoint recovery handle is present.
+	h.events.reset()
+	require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+	require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+	rec, ok = h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	require.Equal(t, "ckpt-uid-restart-1", rec.PausedForCheckpoint)
+
+	// Checkpoint-scoped reconciliation for an unrelated/stale checkpoint is a
+	// safe no-op and never thaws the active checkpoint's paused VM.
+	require.NoError(t, h.coord.ReconcileCheckpointPause(ctx, id, "stale-other-ckpt"))
+	require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+	rec, ok = h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	require.Equal(t, "ckpt-uid-restart-1", rec.PausedForCheckpoint)
+
+	// Explicit checkpoint-scoped ReconcileCheckpointPause for the owning
+	// checkpoint resumes the paused VM and clears the marker.
+	require.NoError(t, h.coord.ReconcileCheckpointPause(ctx, id, "ckpt-uid-restart-1"))
+	rec, ok = h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	require.Empty(t, rec.PausedForCheckpoint)
+	inspected, err := h.coord.InspectSandbox(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.ObservationRunningVerified, inspected.Observation.State)
+}
+
+func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing_handle_resumes_vm_and_clears_marker", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-recover-no-handle", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-no-handle",
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: "ckpt-uid-no-handle",
+				Namespace:   id.Namespace,
+				Name:        "ckpt-no-handle",
+				Sandbox:     id,
+			},
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.NoError(t, err)
+
+		// Simulate a crash after PausedForCheckpoint was committed but before
+		// .publish-task.json became durable on disk.
+		h.artifacts.hasRecoveryHandleFn = func(_ context.Context, gotID fastletapi.SandboxIdentity, gotCkpt string) (bool, error) {
+			require.Equal(t, id, gotID)
+			require.Equal(t, "ckpt-uid-no-handle", gotCkpt)
+			return false, nil
+		}
+
+		h.events.reset()
+		recovered, err := h.coord.Recover(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+		require.False(t, recovered[0].RecoveryRequired)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, recovered[0].Observation.State)
+
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Empty(t, rec.PausedForCheckpoint)
+	})
+
+	t.Run("handle_lookup_error_fails_closed_without_resuming", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		ctx := context.Background()
+		id := makeIdentity("sb-recover-handle-err", 1, 1)
+		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+		require.NoError(t, err)
+
+		_, err = h.coord.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "ckpt-handle-err",
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: "ckpt-uid-handle-err",
+				Namespace:   id.Namespace,
+				Name:        "ckpt-handle-err",
+				Sandbox:     id,
+			},
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.NoError(t, err)
+
+		h.artifacts.hasRecoveryHandleFn = func(_ context.Context, _ fastletapi.SandboxIdentity, _ string) (bool, error) {
+			return false, errors.New("transient staging read error")
+		}
+
+		h.events.reset()
+		recovered, err := h.coord.Recover(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+		require.True(t, recovered[0].RecoveryRequired)
+		require.Equal(t, runtimecontract.ObservationUnknown, recovered[0].Observation.State)
+
+		// Subsequent heartbeat ReconcileSandbox while the handle lookup error
+		// persists must remain fail-closed without thawing the VM.
+		h.events.reset()
+		require.ErrorContains(t, h.coord.ReconcileSandbox(ctx, id), "transient staging read error")
+		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+		// Once the transient error clears and the handle is confirmed present,
+		// heartbeat ReconcileSandbox clears RecoveryRequired while keeping the
+		// VM paused behind its committed checkpoint.
+		h.artifacts.hasRecoveryHandleFn = func(_ context.Context, _ fastletapi.SandboxIdentity, _ string) (bool, error) {
+			return true, nil
+		}
+		h.events.reset()
+		require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.False(t, rec.RecoveryRequired)
+		require.Equal(t, "ckpt-uid-handle-err", rec.PausedForCheckpoint)
+
+		// Only if the handle is confirmed absent does ReconcileSandbox thaw.
+		h.artifacts.hasRecoveryHandleFn = func(_ context.Context, _ fastletapi.SandboxIdentity, _ string) (bool, error) {
+			return false, nil
+		}
+		h.events.reset()
+		require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+		rec, ok = h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.Empty(t, rec.PausedForCheckpoint)
+	})
+}
+
 func indexOf(items []string, target string) int {
 	for i, item := range items {
 		if item == target {

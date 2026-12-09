@@ -17,9 +17,11 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"oras.land/oras-go/v2/registry/remote/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -1150,4 +1152,409 @@ func TestCheckPublishingAffinityPodLossOnEnsureRejection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileEnsureCancelsDetachedPauseCheckpointWhenIntentIsRunning(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	// Seed a live assigned Sandbox that returned to spec.state=Running after a
+	// timed-out PauseSandbox left a detached checkpoint paused on the Fastlet.
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	fastlet.mu.Lock()
+	fastlet.runtimes[string(sandbox.UID)] = "unavailable"
+	fastlet.activeCheckpointUID = "ckpt-detached-gen2"
+	fastlet.snapshotDeleteErr = &fastletapi.FastletError{
+		Code:      fastletapi.ErrorInProgress,
+		Message:   "still creating",
+		Retryable: true,
+	}
+	fastlet.mu.Unlock()
+
+	// 1. While the detached checkpoint is still Creating, DeleteCheckpointWithCancel
+	// gets ErrorInProgress and reconcileEnsure requeues at ObservationPollInterval.
+	res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ObservationPollInterval, res.RequeueAfter)
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.snapshotDeleteCall)
+	require.NotNil(t, fastlet.lastSnapshotDelete)
+	require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
+	require.Equal(t, "ckpt-detached-gen2", fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+	fastlet.snapshotDeleteErr = nil
+	fastlet.mu.Unlock()
+
+	// 2. Once cancel/recovery succeeds, reconcileEnsure requeues to re-observe the resumed VM.
+	res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ObservationPollInterval, res.RequeueAfter)
+	fastlet.mu.Lock()
+	require.Equal(t, 2, fastlet.snapshotDeleteCall)
+	fastlet.runtimes[string(sandbox.UID)] = "running"
+	fastlet.activeCheckpointUID = ""
+	fastlet.mu.Unlock()
+
+	// 3. Sandbox converges back to Ready with no detached checkpoint.
+	res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+}
+
+func TestRetryPauseCommitsAbandonmentBeforeCancelAndRecoversDeferredCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "typed-retryable-fastlet-error",
+			err: &fastletapi.FastletError{
+				Code:      fastletapi.ErrorRuntimeUnavailable,
+				Message:   "recover paused source sandbox: transient timeout",
+				Retryable: true,
+			},
+		},
+		{
+			name: "untyped-transport-error",
+			err:  errors.New("dial tcp 10.0.0.1:8080: connection refused"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reconciler, _, fastlet, sandbox := newControllerHarness(t)
+			ctx := context.Background()
+
+			_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+			require.NoError(t, err)
+			res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+			require.NoError(t, err)
+			require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+			current := getControllerSandbox(t, reconciler, sandbox.Name)
+			current.Spec.State = apiv1alpha2.SandboxStatePaused
+			require.NoError(t, reconciler.Update(ctx, current))
+			oldCheckpointID := pauseCheckpointID(getControllerSandbox(t, reconciler, sandbox.Name))
+
+			fastlet.mu.Lock()
+			fastlet.snapshotCreateStatus = &fastletapi.SnapshotStatus{
+				SnapshotID: "snap-failed",
+				Phase:      fastletapi.SnapshotPhaseFailed,
+				Message:    "background upload failed before handoff",
+			}
+			fastlet.snapshotDeleteErr = tc.err
+			fastlet.mu.Unlock()
+
+			// 1. retryPause commits PauseAttempt abandonment via CAS BEFORE calling
+			// DeleteCheckpointWithCancel, fencing any concurrent FastPath handoff.
+			res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+			require.NoError(t, err)
+			require.Equal(t, PauseRetryInterval, res.RequeueAfter)
+
+			after := getControllerSandbox(t, reconciler, sandbox.Name)
+			require.Equal(t, int64(2), after.Status.Runtime.PauseAttempt, "abandonment CAS must advance PauseAttempt before authorizing source recovery")
+			fastlet.mu.Lock()
+			require.Equal(t, 1, fastlet.snapshotDeleteCall)
+			require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
+			require.Equal(t, oldCheckpointID, fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+			// 2. When cleanup failed transiently, the next reconcile's triggerPause
+			// sees RuntimeUnavailable + ActiveCheckpointUID == oldCheckpointID and
+			// retries cleanup for the superseded epoch.
+			fastlet.snapshotDeleteErr = nil
+			fastlet.snapshotCreateStatus = nil
+			fastlet.snapshotCreateErr = &fastletapi.FastletError{
+				Code:      fastletapi.ErrorRuntimeUnavailable,
+				Message:   `target Sandbox runtime is "runtime-unavailable", not running`,
+				Retryable: true,
+			}
+			fastlet.runtimes[string(sandbox.UID)] = "unavailable"
+			fastlet.activeCheckpointUID = oldCheckpointID
+			fastlet.mu.Unlock()
+
+			res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+			require.NoError(t, err)
+			require.Equal(t, ObservationPollInterval, res.RequeueAfter)
+			fastlet.mu.Lock()
+			require.Equal(t, 2, fastlet.snapshotDeleteCall)
+			require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
+			require.Equal(t, oldCheckpointID, fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+			fastlet.mu.Unlock()
+		})
+	}
+}
+
+func TestTriggerPauseRecoversSupersededDetachedCheckpoint(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	// New pause request on a higher generation while an older generation's
+	// detached checkpoint still holds the source VM paused.
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(ctx, current))
+
+	fastlet.mu.Lock()
+	fastlet.snapshotCreateErr = &fastletapi.FastletError{
+		Code:      fastletapi.ErrorRuntimeUnavailable,
+		Message:   `target Sandbox runtime is "runtime-unavailable", not running`,
+		Retryable: true,
+	}
+	fastlet.runtimes[string(sandbox.UID)] = "unavailable"
+	fastlet.activeCheckpointUID = "ckpt-older-gen"
+	fastlet.mu.Unlock()
+
+	res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ObservationPollInterval, res.RequeueAfter)
+
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.snapshotDeleteCall)
+	require.NotNil(t, fastlet.lastSnapshotDelete)
+	require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
+	require.Equal(t, "ckpt-older-gen", fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+	// Must never cancel the current pause's own checkpoint task.
+	currentUID := pauseCheckpointID(getControllerSandbox(t, reconciler, sandbox.Name))
+	fastlet.activeCheckpointUID = currentUID
+	fastlet.mu.Unlock()
+
+	res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, PauseRetryInterval, res.RequeueAfter)
+
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.snapshotDeleteCall, "current pause checkpoint UID must not be canceled as superseded")
+	fastlet.mu.Unlock()
+}
+
+func TestReconcileDetachedPauseCheckpointUsesUncachedOrchestratorClient(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	// Simulate separate FastPath and Controller processes: r.Client holds a
+	// stale informer cache (spec.state=Running), while orchestrator.Client
+	// has the fresh durable spec.state=Paused committed by FastPath.
+	staleObj := getControllerSandbox(t, reconciler, sandbox.Name).DeepCopy()
+	freshObj := staleObj.DeepCopy()
+	freshObj.Spec.State = apiv1alpha2.SandboxStatePaused
+	freshObj.Generation++
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	durable := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(freshObj).Build()
+	reconciler.Orchestrator.Client = durable
+
+	activePauseUID := pauseCheckpointID(freshObj)
+	handled, err := reconciler.reconcileDetachedPauseCheckpoint(ctx, reconciler.Orchestrator, staleObj, activePauseUID)
+	require.NoError(t, err)
+	require.False(t, handled, "uncached orchestrator.Client shows active pause owning this UID; must not cancel it")
+
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.snapshotDeleteCall)
+	fastlet.mu.Unlock()
+}
+
+func TestRetryPauseSkipsCleanupAndEpochBumpWhenCheckpointAlreadyCommitted(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(ctx, current))
+
+	// Snapshot stale view before a concurrent FastPath waiter commits Checkpoint.
+	stale := getControllerSandbox(t, reconciler, sandbox.Name).DeepCopy()
+	now := metav1.Now()
+	committed := stale.DeepCopy()
+	committed.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+		CheckpointID:   pauseCheckpointID(stale),
+		ManifestRef:    "oci://registry.example/checkpoints/committed@sha256:bbb",
+		ArtifactDigest: "sha256:bbb",
+		PausedAt:       &now,
+		PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+	}
+	require.NoError(t, reconciler.Status().Update(ctx, committed))
+
+	res, err = reconciler.retryPause(ctx, reconciler.Orchestrator, stale, pauseCheckpointID(stale), "PauseFailed", "late failed observation")
+	require.NoError(t, err)
+	require.True(t, res.Requeue)
+
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.snapshotDeleteCall, "retryPause must not cancel or thaw an already-committed checkpoint")
+	fastlet.mu.Unlock()
+	after := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Zero(t, after.Status.Runtime.PauseAttempt)
+	require.NotNil(t, after.Status.Runtime.Checkpoint)
+}
+
+func TestReconcilePauseEnsureFallbackObservesCurrentActiveCheckpoint(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	// Seed an assigned Sandbox whose CR status is still Creating (e.g., FastPath
+	// CreateSandbox + PauseSandbox ran back-to-back before status projection and
+	// PauseSandbox timed out after the VM was deliberately paused).
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(ctx, current))
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Status.Runtime.State = apiv1alpha2.RuntimeCreating
+	require.NoError(t, reconciler.Status().Update(ctx, current))
+
+	checkpointID := pauseCheckpointID(getControllerSandbox(t, reconciler, sandbox.Name))
+	fastlet.mu.Lock()
+	fastlet.runtimes[string(sandbox.UID)] = "unavailable"
+	fastlet.activeCheckpointUID = checkpointID
+	fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-fallback-ok",
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		LocalConsumable: true,
+		ManifestRef:     "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("c", 64),
+		ArtifactDigest:  strings.Repeat("c", 64),
+		SizeBytes:       2048,
+	}
+	fastlet.mu.Unlock()
+
+	_, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+
+	after := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.NotNil(t, after.Status.Runtime.Checkpoint, "ensure fallback must observe and commit the matching active pause checkpoint")
+	require.Equal(t, checkpointID, after.Status.Runtime.Checkpoint.CheckpointID)
+	require.Equal(t, apiv1alpha2.RuntimePublishing, after.Status.Runtime.State)
+}
+
+func TestReconcilePreservesActivePauseAcrossBenignSpecUpdate(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	// Start pause at generation G.
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(ctx, current))
+	pausedGen := getControllerSandbox(t, reconciler, sandbox.Name)
+	originalCheckpointID := pauseCheckpointID(pausedGen)
+
+	// Benign spec update (extend expireTime) increments Generation to G+1 while
+	// Spec.State stays Paused and PauseAttempt stays unchanged.
+	later := metav1.NewTime(time.Now().Add(time.Hour))
+	pausedGen.Spec.ExpireTime = &later
+	pausedGen.Generation++
+	require.NoError(t, reconciler.Update(ctx, pausedGen))
+
+	// Fastlet reports the active checkpoint created at generation G while the VM
+	// is intentionally paused. Controller must observe and commit it instead of
+	// misclassifying it as superseded and canceling/thawing the source VM.
+	fastlet.mu.Lock()
+	fastlet.runtimes[string(sandbox.UID)] = "unavailable"
+	fastlet.activeCheckpointUID = originalCheckpointID
+	fastlet.snapshotCreateErr = &fastletapi.FastletError{
+		Code:      fastletapi.ErrorRuntimeUnavailable,
+		Message:   `target Sandbox runtime is "runtime-unavailable", not running`,
+		Retryable: true,
+	}
+	fastlet.snapshotInspectStatus = &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-benign-gen",
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		LocalConsumable: true,
+		ManifestRef:     "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("d", 64),
+		ArtifactDigest:  strings.Repeat("d", 64),
+		SizeBytes:       2048,
+	}
+	fastlet.mu.Unlock()
+
+	_, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.snapshotDeleteCall, "benign generation increment must not cancel or thaw the active pause checkpoint")
+	fastlet.mu.Unlock()
+
+	after := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.NotNil(t, after.Status.Runtime.Checkpoint)
+	require.Equal(t, originalCheckpointID, after.Status.Runtime.Checkpoint.CheckpointID)
+	require.Equal(t, apiv1alpha2.RuntimePublishing, after.Status.Runtime.State)
+}
+
+func TestReconcileDetachedCheckpointAdvancesPauseAttemptBeforeCancel(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	// Sandbox is back in Running with a detached checkpoint from an abandoned pause
+	// at PauseAttempt=0. Before authorizing DeleteCheckpointWithCancel, Controller
+	// must advance PauseAttempt via CAS so a stalled FastPath RPC cannot commit
+	// the canceled checkpoint across a Paused -> Running -> Paused ABA cycle.
+	fastlet.mu.Lock()
+	fastlet.runtimes[string(sandbox.UID)] = "unavailable"
+	fastlet.activeCheckpointUID = "ckpt-aba-old"
+	fastlet.mu.Unlock()
+
+	res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ObservationPollInterval, res.RequeueAfter)
+
+	after := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.GreaterOrEqual(t, after.Status.Runtime.PauseAttempt, int64(2), "detached cancellation must advance PauseAttempt before thawing the source VM")
+	firstAttempt := after.Status.Runtime.PauseAttempt
+	firstRV := after.ResourceVersion
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.snapshotDeleteCall)
+	require.True(t, fastlet.lastSnapshotDelete.CancelPublishing)
+	require.Equal(t, "ckpt-aba-old", fastlet.lastSnapshotDelete.Identity.SnapshotUID)
+	// Simulate detached checkpoint still Creating (ErrorInProgress) on retry:
+	// PauseAttempt must NOT be bumped again (avoiding Status().Update hot loops).
+	fastlet.snapshotDeleteErr = &fastletapi.FastletError{
+		Code:      fastletapi.ErrorInProgress,
+		Message:   "still creating",
+		Retryable: true,
+	}
+	fastlet.mu.Unlock()
+
+	res, err = reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ObservationPollInterval, res.RequeueAfter)
+
+	afterRetry := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, firstAttempt, afterRetry.Status.Runtime.PauseAttempt, "already-fenced detached retry must not bump PauseAttempt again")
+	require.Equal(t, firstRV, afterRetry.ResourceVersion, "already-fenced detached retry must not perform redundant Status().Update")
 }

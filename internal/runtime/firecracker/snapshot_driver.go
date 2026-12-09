@@ -528,6 +528,7 @@ type dumpPlan struct {
 	spillRoot            string
 	spillDir             string
 	ociSnapshot          bool
+	keepPaused           bool
 	spilled              bool
 	diffMemory           bool
 	diffFallbackReason   string

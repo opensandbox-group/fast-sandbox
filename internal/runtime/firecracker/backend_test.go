@@ -26,16 +26,19 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/firecrackervmm"
 	"fast-sandbox/internal/guestcontrol"
+	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 )
 
 type backendPublishAgent struct {
 	fakeAgentClient
-	mu        sync.Mutex
-	onPublish func(dir string)
-	published []struct {
+	mu         sync.Mutex
+	onPublish  func(dir string)
+	publishErr error
+	published  []struct {
 		kind string
 		key  string
 	}
@@ -44,8 +47,15 @@ type backendPublishAgent struct {
 func (a *backendPublishAgent) Health(context.Context) error { return nil }
 
 func (a *backendPublishAgent) PublishImage(_ context.Context, _, kind, key, dir string) (PublishOutcome, error) {
-	if a.onPublish != nil {
-		a.onPublish(dir)
+	a.mu.Lock()
+	onPub := a.onPublish
+	pubErr := a.publishErr
+	a.mu.Unlock()
+	if onPub != nil {
+		onPub(dir)
+	}
+	if pubErr != nil {
+		return PublishOutcome{}, pubErr
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, snapshotManifestName))
 	if err != nil {
@@ -1068,4 +1078,502 @@ func TestRootfsRecoveryRequiredOverridesLiveAPI(t *testing.T) {
 			require.Empty(t, killed)
 		})
 	}
+}
+
+func TestBackendKeepPausedCheckpointLifecycleAndRollback(t *testing.T) {
+	stateRoot := t.TempDir()
+	vmmDir := filepath.Join(stateRoot, "vmm")
+	require.NoError(t, os.MkdirAll(vmmDir, 0o750))
+
+	prevVMMDir, prevStateRoot := standardVMMDir, standardFirecrackerStateRoot
+	t.Cleanup(func() {
+		standardVMMDir = prevVMMDir
+		standardFirecrackerStateRoot = prevStateRoot
+	})
+	standardVMMDir = vmmDir
+	standardFirecrackerStateRoot = stateRoot
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
+
+	kernel := filepath.Join(stateRoot, "vmlinux")
+	require.NoError(t, os.WriteFile(kernel, []byte("vmlinux-kp"), 0o644))
+	baseImage := "kp-app:rootfs"
+	rootfsManifest := testBootManifestDoc(t, true, nil)
+	seedNativeCacheEntry(t, stateRoot, baseImage, rootfsManifest, true, true)
+
+	var serversMu sync.Mutex
+	servers := make(map[string]*vmmFakeServer)
+	serverForEndpoint := func(endpoint string) *vmmFakeServer {
+		serversMu.Lock()
+		defer serversMu.Unlock()
+		if srv, ok := servers[endpoint]; ok {
+			return srv
+		}
+		srv := newVMMFakeServer(t)
+		servers[endpoint] = srv
+		return srv
+	}
+	serverForSandbox := func(uid string) *vmmFakeServer {
+		t.Helper()
+		st, stErr := loadState(filepath.Join(stateRoot, sandboxStateDir, uid))
+		require.NoError(t, stErr)
+		require.NotEmpty(t, st.APIAddress)
+		return serverForEndpoint(st.APIAddress)
+	}
+
+	agent := &backendPublishAgent{}
+	netMgr := newTestMultiSlotNetworkManager(t, 4)
+	launcher := &vmmFakeLauncher{}
+
+	assembled, err := OpenBackend(context.Background(), BackendConfig{
+		Profile:           testFirecrackerProfile(stateRoot, vmmDir),
+		FastletPodUID:     "pod-kp",
+		FastletNamespace:  "tenant-a",
+		NetworkManager:    netMgr,
+		AgentClient:       agent,
+		BoundedRootfsBoot: true,
+		CheckStorage:      func(context.Context, string) error { return nil },
+		ProcessRunner:     launcher,
+		NewClient: func(socketPath string) *Client {
+			return NewClient(serverForEndpoint(socketPath).socket)
+		},
+		WaitSocket: func(context.Context, string, time.Duration) error { return nil },
+		VerifyBinaryVersion: func(context.Context, string) (string, error) {
+			return managedRootfsCaptureVersion, nil
+		},
+		SelectVMM: func(context.Context, string) (*firecrackervmm.Selection, error) {
+			return &firecrackervmm.Selection{
+				Version:    managedRootfsCaptureVersion,
+				BinaryPath: filepath.Join(vmmDir, "versions", managedRootfsCaptureVersion, "firecracker"),
+			}, nil
+		},
+		FixedFirecrackerVersion: func() string { return managedRootfsCaptureVersion },
+		ResolveRootfsKernel:     func(artifacts.VMManifest) (string, error) { return kernel, nil },
+		HostCPUIdentity: func() artifacts.CPUIdentity {
+			return artifacts.CPUIdentity{Vendor: "GenuineIntel", Family: 6, Model: 85, Stepping: 7}
+		},
+		ProbeProcess: func(int) error { return nil },
+		KillProcess:  func(int) error { return nil },
+		SnapshotFree: func(string) int64 { return 20 << 30 },
+		SyncGuestClock: func(context.Context, string, int, *artifacts.VMGuestControl, *Client) error {
+			return nil
+		},
+		ImageGCInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = assembled.Close() })
+
+	ctx := context.Background()
+	rt := assembled.Backend.Runtime
+	caps := assembled.Backend.Capabilities
+
+	bootSandbox := func(uid string) fastletapi.SandboxIdentity {
+		t.Helper()
+		id := testIdentity(uid)
+		id.FastletPodUID = "pod-kp"
+		sb, bootErr := rt.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
+			Sandbox: fastletapi.RuntimeSandboxConfig{
+				Identity: id,
+				Desired:  fastletapi.SandboxDesiredSpec{Image: baseImage},
+				Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi", PIDs: 256},
+			},
+		})
+		require.NoError(t, bootErr)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, sb.Observation.State)
+		return id
+	}
+
+	t.Run("keep_paused_stays_paused_through_publish_and_does_not_block_sibling", func(t *testing.T) {
+		idA := bootSandbox("sb-kp-a")
+		idB := bootSandbox("sb-kp-b")
+		srvA := serverForSandbox(idA.SandboxUID)
+		srvB := serverForSandbox(idB.SandboxUID)
+
+		inPublish := make(chan struct{})
+		releasePublish := make(chan struct{})
+		var stateAInPublish string
+		agent.mu.Lock()
+		agent.publishErr = nil
+		agent.onPublish = func(dir string) {
+			if strings.Contains(dir, "snap-kp-a") {
+				stateAInPublish = srvA.currentState()
+				close(inPublish)
+				<-releasePublish
+			}
+		}
+		agent.mu.Unlock()
+
+		doneA := make(chan error, 1)
+		go func() {
+			_, snapErr := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+				SandboxID:  idA.SandboxUID,
+				Identity:   &idA,
+				SnapshotID: "snap-kp-a",
+				Mode:       fastletapi.SnapshotModeFull,
+				Kind:       fastletapi.SnapshotKindCheckpoint,
+				KeepPaused: true,
+			})
+			doneA <- snapErr
+		}()
+
+		<-inPublish
+		assert.Equal(t, vmPaused, stateAInPublish, "source VM A must stay paused during publish")
+
+		// Concurrent template snapshot on sandbox B must complete without blocking on A's publish window.
+		_, errB := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:    idB.SandboxUID,
+			Identity:     &idB,
+			SnapshotID:   "snap-live-b",
+			Mode:         fastletapi.SnapshotModeFull,
+			Kind:         fastletapi.SnapshotKindTemplate,
+			TemplateName: "tmpl-live-b",
+			KeepPaused:   false,
+		})
+		require.NoError(t, errB)
+		assert.Equal(t, vmRunning, srvB.currentState(), "live template snapshot must resume VM B immediately")
+
+		close(releasePublish)
+		require.NoError(t, <-doneA)
+		assert.Equal(t, vmPaused, srvA.currentState(), "source VM A must remain paused after checkpoint succeeds")
+
+		// Teardown cleanly deletes the paused VM.
+		require.NoError(t, rt.DeleteSandbox(ctx, idA))
+		require.NoError(t, rt.DeleteSandbox(ctx, idB))
+	})
+
+	t.Run("sync_publish_failure_resumes_keep_paused_vm", func(t *testing.T) {
+		id := bootSandbox("sb-kp-rollback")
+		srv := serverForSandbox(id.SandboxUID)
+
+		var stateDuringPublish string
+		agent.mu.Lock()
+		agent.onPublish = func(string) {
+			stateDuringPublish = srv.currentState()
+		}
+		agent.publishErr = errors.New("injected publish failure")
+		agent.mu.Unlock()
+
+		_, snapErr := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "snap-kp-fail",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorContains(t, snapErr, "injected publish failure")
+		assert.Equal(t, vmPaused, stateDuringPublish, "VM must be paused while publish runs")
+		assert.Equal(t, vmRunning, srv.currentState(), "rollback must resume paused VM on publish failure")
+
+		inspected, inspectErr := rt.InspectSandbox(ctx, id)
+		require.NoError(t, inspectErr)
+		assert.Equal(t, runtimecontract.ObservationRunningVerified, inspected.Observation.State)
+		assert.False(t, inspected.RecoveryRequired)
+
+		desc, accessErr := caps.Access.GetAccessDescriptor(ctx, id)
+		require.NoError(t, accessErr)
+		assert.NoError(t, desc.Validate())
+
+		require.NoError(t, rt.DeleteSandbox(ctx, id))
+	})
+}
+
+func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "true")
+	t.Setenv("FAST_SANDBOX_OCI_PLAIN_HTTP", "false")
+	t.Setenv(ociSnapshotRepositoryEnv, "")
+
+	stateRoot := t.TempDir()
+	podUID := "pod-oci-kp"
+	ociRoot := ociRootForPod(stateRoot, podUID)
+	vmmDir := filepath.Join(stateRoot, "vmm")
+	require.NoError(t, os.MkdirAll(vmmDir, 0o750))
+	kernel := filepath.Join(stateRoot, "vmlinux")
+	require.NoError(t, os.WriteFile(kernel, []byte("vmlinux-oci-kp"), 0o644))
+
+	creds, err := registryconfig.NewCompiled([]registryconfig.Credential{
+		{
+			Host:          "r.example",
+			Username:      "reader",
+			Password:      "secret",
+			WriteUsername: "writer",
+			WritePassword: "write-secret",
+		},
+	})
+	require.NoError(t, err)
+
+	fsb := newFakeFSBVMBackend(ociRoot)
+	fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
+		home := filepath.Join(ociRoot, "sandboxes", sandboxID)
+		devPath := filepath.Join(home, "ublk0")
+		if mkErr := os.MkdirAll(home, 0o750); mkErr != nil {
+			return nil, mkErr
+		}
+		if wrErr := os.WriteFile(devPath, []byte("oci-rootfs"), 0o640); wrErr != nil {
+			return nil, wrErr
+		}
+		seedOCISandboxHome(t, ociRoot, vmmDir, sandboxID, devPath, testBootManifestDoc(t, false, nil), false, nil)
+		return nil, nil
+	}
+	ociPub := &fakeOCIPublisher{localConsumable: true}
+
+	var serversMu sync.Mutex
+	servers := make(map[string]*vmmFakeServer)
+	serverForEndpoint := func(endpoint string) *vmmFakeServer {
+		serversMu.Lock()
+		defer serversMu.Unlock()
+		if srv, ok := servers[endpoint]; ok {
+			return srv
+		}
+		srv := newVMMFakeServer(t)
+		servers[endpoint] = srv
+		return srv
+	}
+	serverForSandbox := func(uid string) *vmmFakeServer {
+		t.Helper()
+		st, stErr := loadState(filepath.Join(stateRoot, sandboxStateDir, uid))
+		require.NoError(t, stErr)
+		require.NotEmpty(t, st.APIAddress)
+		return serverForEndpoint(st.APIAddress)
+	}
+
+	netMgr := newTestMultiSlotNetworkManager(t, 4)
+	launcher := &vmmFakeLauncher{}
+	assembled, err := OpenBackend(context.Background(), BackendConfig{
+		Profile:          testFirecrackerProfile(stateRoot, vmmDir),
+		FastletPodUID:    podUID,
+		FastletNamespace: "tenant-a",
+		NetworkManager:   netMgr,
+		RegistryProvider: staticRegistryProvider{compiled: creds},
+		RunFSBVM:         fsb.run,
+		OCIPublisher:     ociPub,
+		CheckStorage:     func(context.Context, string) error { return nil },
+		ProcessRunner:    launcher,
+		NewClient: func(socketPath string) *Client {
+			return NewClient(serverForEndpoint(socketPath).socket)
+		},
+		WaitSocket: func(context.Context, string, time.Duration) error { return nil },
+		VerifyBinaryVersion: func(context.Context, string) (string, error) {
+			return managedRootfsCaptureVersion, nil
+		},
+		SelectVMM: func(context.Context, string) (*firecrackervmm.Selection, error) {
+			return managedVMMSelection(vmmDir, managedRootfsCaptureVersion), nil
+		},
+		FixedFirecrackerVersion: func() string { return managedRootfsCaptureVersion },
+		ResolveRootfsKernel:     func(artifacts.VMManifest) (string, error) { return kernel, nil },
+		HostCPUIdentity: func() artifacts.CPUIdentity {
+			return testArtifactCPUIdentity
+		},
+		ProbeProcess: func(int) error { return nil },
+		KillProcess:  func(int) error { return nil },
+		SnapshotFree: func(string) int64 { return 20 << 30 },
+		SyncGuestClock: func(context.Context, string, int, *artifacts.VMGuestControl, *Client) error {
+			return nil
+		},
+		ImageGCInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = assembled.Close() })
+
+	ctx := context.Background()
+	rt := assembled.Backend.Runtime
+	caps := assembled.Backend.Capabilities
+
+	bootOCI := func(uid string) fastletapi.SandboxIdentity {
+		t.Helper()
+		id := testIdentity(uid)
+		id.FastletPodUID = podUID
+		sb, bootErr := rt.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
+			Sandbox: fastletapi.RuntimeSandboxConfig{
+				Identity: id,
+				Desired:  fastletapi.SandboxDesiredSpec{Image: testOCIFullRef},
+				Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi", PIDs: 256},
+			},
+		})
+		require.NoError(t, bootErr)
+		require.Equal(t, runtimecontract.ObservationRunningVerified, sb.Observation.State)
+		return id
+	}
+
+	t.Run("oci_pack_and_prepare_keep_vm_paused_while_sibling_captures_concurrently", func(t *testing.T) {
+		idA := bootOCI("sb-oci-kp-a")
+		idB := bootOCI("sb-oci-kp-b")
+		srvA := serverForSandbox(idA.SandboxUID)
+		srvB := serverForSandbox(idB.SandboxUID)
+
+		inPack := make(chan struct{})
+		releasePack := make(chan struct{})
+		var stateAInPack string
+		fsb.mu.Lock()
+		fsb.packErr = nil
+		fsb.onPack = func(bundleDir string, _ []string) error {
+			if strings.Contains(bundleDir, "snap-oci-kp-a") {
+				stateAInPack = srvA.currentState()
+				close(inPack)
+				<-releasePack
+			}
+			return nil
+		}
+		fsb.mu.Unlock()
+		ociPub.mu.Lock()
+		ociPub.prepareErr = nil
+		ociPub.pushErr = nil
+		ociPub.mu.Unlock()
+
+		var (
+			stateAOnPub      string
+			localConsumableA bool
+		)
+		doneA := make(chan error, 1)
+		go func() {
+			_, snapErr := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+				SandboxID:  idA.SandboxUID,
+				Identity:   &idA,
+				SnapshotID: "snap-oci-kp-a",
+				SnapshotIdentity: &fastletapi.SnapshotIdentity{
+					SnapshotUID: "ckpt-oci-kp-a",
+					Namespace:   idA.Namespace,
+					Name:        "ckpt-oci-kp-a",
+					Sandbox:     idA,
+				},
+				Mode:       fastletapi.SnapshotModeFull,
+				Kind:       fastletapi.SnapshotKindCheckpoint,
+				KeepPaused: true,
+				OnPublishing: func(info runtimecontract.SnapshotPublishingInfo) {
+					stateAOnPub = srvA.currentState()
+					localConsumableA = info.LocalConsumable
+				},
+			})
+			doneA <- snapErr
+		}()
+
+		<-inPack
+		assert.Equal(t, vmPaused, stateAInPack, "source VM A must stay paused during fsb-vm pack")
+		stInPack, stInPackErr := loadState(filepath.Join(stateRoot, sandboxStateDir, idA.SandboxUID))
+		require.NoError(t, stInPackErr)
+		require.NotNil(t, stInPack.Direct)
+		assert.Equal(t, "ckpt-oci-kp-a", stInPack.Direct.PausedForCheckpoint, "PausedForCheckpoint must be durable before RecordPublishing writes .publish-task.json")
+
+		// Concurrent live template snapshot on sandbox B must not block behind A's pack window.
+		_, errB := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:    idB.SandboxUID,
+			Identity:     &idB,
+			SnapshotID:   "snap-oci-live-b",
+			Mode:         fastletapi.SnapshotModeFull,
+			Kind:         fastletapi.SnapshotKindTemplate,
+			TemplateName: ocitemplate.Prefix + "r.example/templates/out:v1",
+			KeepPaused:   false,
+		})
+		require.NoError(t, errB)
+		assert.Equal(t, vmRunning, srvB.currentState(), "live template snapshot must resume VM B immediately")
+
+		close(releasePack)
+		require.NoError(t, <-doneA)
+		assert.True(t, localConsumableA)
+		assert.Equal(t, vmPaused, stateAOnPub, "source VM A must stay paused through OnPublishing")
+		assert.Equal(t, vmPaused, srvA.currentState(), "source VM A must remain paused until teardown")
+
+		// Verify PausedForCheckpoint persists through FileInstanceStore and
+		// same-Pod restart recovery keeps source VM A paused while its recovery
+		// handle (.publish-task.json) is present.
+		stA, stErr := loadState(filepath.Join(stateRoot, sandboxStateDir, idA.SandboxUID))
+		require.NoError(t, stErr)
+		require.NotNil(t, stA.Direct)
+		assert.Equal(t, "ckpt-oci-kp-a", stA.Direct.PausedForCheckpoint)
+		_, recErr := rt.Recover(ctx, nil)
+		require.NoError(t, recErr)
+		assert.Equal(t, vmPaused, srvA.currentState(), "same-Pod startup recovery must preserve intentional checkpoint pause")
+
+		// If the recovery handle was never written before restart (e.g. crash
+		// between captureAndStage commit and RecordPublishing persistence),
+		// Recover must resume the source VM and clear the stale marker.
+		require.NoError(t, caps.Snapshots.DeleteSnapshot(ctx, "snap-oci-kp-a"))
+		_, recErr = rt.Recover(ctx, nil)
+		require.NoError(t, recErr)
+		assert.Equal(t, vmRunning, srvA.currentState(), "restart without a checkpoint recovery handle must resume the paused source VM")
+		stA, stErr = loadState(filepath.Join(stateRoot, sandboxStateDir, idA.SandboxUID))
+		require.NoError(t, stErr)
+		require.NotNil(t, stA.Direct)
+		assert.Empty(t, stA.Direct.PausedForCheckpoint)
+
+		require.NoError(t, rt.DeleteSandbox(ctx, idA))
+		require.NoError(t, rt.DeleteSandbox(ctx, idB))
+	})
+
+	t.Run("oci_pack_failure_resumes_paused_vm", func(t *testing.T) {
+		id := bootOCI("sb-oci-pack-fail")
+		srv := serverForSandbox(id.SandboxUID)
+
+		fsb.mu.Lock()
+		fsb.onPack = nil
+		fsb.packErr = errors.New("overlaybd-commit failed")
+		fsb.mu.Unlock()
+		ociPub.mu.Lock()
+		ociPub.prepareErr = nil
+		ociPub.mu.Unlock()
+
+		_, snapErr := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "snap-oci-pack-fail",
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: "ckpt-oci-pack-fail",
+				Namespace:   id.Namespace,
+				Name:        "ckpt-oci-pack-fail",
+				Sandbox:     id,
+			},
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorContains(t, snapErr, "overlaybd-commit failed")
+		assert.Equal(t, vmRunning, srv.currentState(), "pack failure must resume KeepPaused VM")
+
+		inspected, inspectErr := rt.InspectSandbox(ctx, id)
+		require.NoError(t, inspectErr)
+		assert.Equal(t, runtimecontract.ObservationRunningVerified, inspected.Observation.State)
+		desc, accessErr := caps.Access.GetAccessDescriptor(ctx, id)
+		require.NoError(t, accessErr)
+		assert.NoError(t, desc.Validate())
+
+		require.NoError(t, rt.DeleteSandbox(ctx, id))
+	})
+
+	t.Run("oci_prepare_publish_failure_resumes_paused_vm", func(t *testing.T) {
+		id := bootOCI("sb-oci-prep-fail")
+		srv := serverForSandbox(id.SandboxUID)
+
+		fsb.mu.Lock()
+		fsb.onPack = nil
+		fsb.packErr = nil
+		fsb.mu.Unlock()
+		ociPub.mu.Lock()
+		ociPub.prepareErr = errors.New("prepare publish failed")
+		ociPub.mu.Unlock()
+
+		_, snapErr := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "snap-oci-prep-fail",
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: "ckpt-oci-prep-fail",
+				Namespace:   id.Namespace,
+				Name:        "ckpt-oci-prep-fail",
+				Sandbox:     id,
+			},
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.ErrorContains(t, snapErr, "prepare publish failed")
+		assert.Equal(t, vmRunning, srv.currentState(), "preparePublish failure must resume KeepPaused VM")
+
+		inspected, inspectErr := rt.InspectSandbox(ctx, id)
+		require.NoError(t, inspectErr)
+		assert.Equal(t, runtimecontract.ObservationRunningVerified, inspected.Observation.State)
+		desc, accessErr := caps.Access.GetAccessDescriptor(ctx, id)
+		require.NoError(t, accessErr)
+		assert.NoError(t, desc.Validate())
+
+		require.NoError(t, rt.DeleteSandbox(ctx, id))
+	})
 }

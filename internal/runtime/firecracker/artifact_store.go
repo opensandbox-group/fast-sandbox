@@ -498,10 +498,22 @@ func (s *ArtifactStore) HasRetainedPublishingPin(snapshotID string) bool {
 }
 
 // RecoverPublishingTasks scans this Pod's snapshot staging directory and
-// reconstructs locally pinned Publishing tasks from durable .publish-task.json
-// records so same-Pod restarts preserve cache pins and resume background uploads.
+// reconstructs locally pinned Publishing tasks and published checkpoint
+// recovery handles from durable .publish-task.json records so same-Pod restarts
+// preserve cache pins, resume background uploads, and keep checkpoint handoffs
+// observable or cancelable.
 func (s *ArtifactStore) RecoverPublishingTasks(ctx context.Context) ([]runtimecontract.RecoveredPublishingTask, error) {
 	return s.oci.recoverPublishingTasks(ctx)
+}
+
+// HasCheckpointRecoveryHandle reports whether a durable, generation-fenced
+// .publish-task.json recovery handle exists for checkpointID on this Pod.
+func (s *ArtifactStore) HasCheckpointRecoveryHandle(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	checkpointID string,
+) (bool, error) {
+	return s.oci.hasCheckpointRecoveryHandle(ctx, identity, checkpointID)
 }
 
 // ResumePublishingTask finishes pushing a Publishing task reconstructed by

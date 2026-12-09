@@ -145,6 +145,21 @@ func (c *Coordinator) recoverActiveLocked(
 ) (recoveredEntry, error) {
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 
+	// Preserve an intentional checkpoint pause across same-Pod Fastlet
+	// restarts only when a durable, generation-fenced recovery handle exists
+	// for that checkpoint. Fail closed on handle lookup errors; if the crash
+	// occurred before any handle was persisted, fall through to RecoverCapture
+	// so the source VM resumes instead of stranding paused without a task.
+	if isIntentionalCheckpointPause(record, obs, inspectErr) {
+		hasHandle, handleErr := c.hasCheckpointRecoveryHandle(ctx, record.Config.Identity, record.PausedForCheckpoint)
+		if handleErr != nil {
+			return c.holdFencedAttemptLocked(ctx, record, obs, handleErr)
+		}
+		if hasHandle {
+			return c.adoptIntentionalCheckpointPauseLocked(ctx, record, obs)
+		}
+	}
+
 	// Resolve interrupted capture fences before classifying the attempt.
 	if c.hasCaptureEvidence(record, obs, inspectErr) {
 		resolvedObs, resolvedErr, hold, err := c.recoverInterruptedCaptureLocked(ctx, &record, obs, inspectErr)
@@ -186,8 +201,9 @@ func (c *Coordinator) recoverInterruptedCaptureLocked(
 		record.CaptureFenced = true
 		return obs, recErr, true, nil
 	}
-	if record.CaptureFenced {
+	if record.CaptureFenced || record.PausedForCheckpoint != "" {
 		record.CaptureFenced = false
+		record.PausedForCheckpoint = ""
 		if err := c.store.Commit(ctx, *record); err != nil {
 			return VMObservation{}, nil, false, err
 		}
@@ -218,6 +234,53 @@ func (c *Coordinator) recoverConfirmedExitLocked(
 	}, nil
 }
 
+func (c *Coordinator) hasCheckpointRecoveryHandle(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	checkpointID string,
+) (bool, error) {
+	checker, ok := c.artifacts.(CheckpointRecoveryHandleChecker)
+	if !ok {
+		return true, nil
+	}
+	return checker.HasCheckpointRecoveryHandle(ctx, identity, checkpointID)
+}
+
+func isIntentionalCheckpointPause(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	return record.PausedForCheckpoint != "" &&
+		!record.CaptureFenced &&
+		!record.RecoveryRequired &&
+		!record.BootRecoveryPending &&
+		inspectErr == nil &&
+		obs.State == VMProcessPaused &&
+		!obs.CaptureInFlight
+}
+
+func (c *Coordinator) adoptIntentionalCheckpointPauseLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+) (recoveredEntry, error) {
+	if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+		return recoveredEntry{}, err
+	}
+	slotOwner, hasSlot, err := c.verifiedSlotOwner(record)
+	if err != nil {
+		return recoveredEntry{}, err
+	}
+	if obs.PID > 0 && record.PID != obs.PID {
+		record.PID = obs.PID
+		if err := c.store.Commit(ctx, record); err != nil {
+			return recoveredEntry{}, err
+		}
+	}
+	return recoveredEntry{
+		sandbox:   projectSandbox(record, runtimeObservationFromVM(record, obs, nil), true),
+		slotOwner: slotOwner,
+		hasSlot:   hasSlot,
+	}, nil
+}
+
 func isAdoptableRunning(record InstanceRecord, obs VMObservation, inspectErr error) bool {
 	return inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified &&
 		!obs.CaptureInFlight && !record.RecoveryRequired && !record.BootRecoveryPending && !record.CaptureFenced
@@ -235,9 +298,10 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 	if err != nil {
 		return recoveredEntry{}, err
 	}
-	if record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || (obs.PID > 0 && record.PID != obs.PID) {
+	if record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || (obs.PID > 0 && record.PID != obs.PID) {
 		c.completePendingPlatformStateImport(ctx, &record)
 		record.Phase = InstancePhaseRunning
+		record.PausedForCheckpoint = ""
 		if obs.PID > 0 {
 			record.PID = obs.PID
 		}
@@ -353,6 +417,30 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	// Automatic heartbeat recovery must not blindly thaw a VM paused for an
+	// accepted checkpoint after a transient Inspect or handle-read failure:
+	// re-verify handle ownership first and only fall through to RecoverCapture
+	// when no durable recovery handle exists on disk.
+	if record.PausedForCheckpoint != "" && !record.CaptureFenced && inspectErr == nil && obs.State == VMProcessPaused && !obs.CaptureInFlight {
+		hasHandle, handleErr := c.hasCheckpointRecoveryHandle(ctx, record.Config.Identity, record.PausedForCheckpoint)
+		if handleErr != nil {
+			return handleErr
+		}
+		if hasHandle {
+			if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+				return err
+			}
+			if record.RecoveryRequired || record.BootRecoveryPending || (obs.PID > 0 && record.PID != obs.PID) {
+				record.RecoveryRequired = false
+				record.BootRecoveryPending = false
+				if obs.PID > 0 {
+					record.PID = obs.PID
+				}
+				return c.store.Commit(ctx, record)
+			}
+			return nil
+		}
+	}
 	if c.hasCaptureEvidence(record, obs, inspectErr) {
 		var exitedWithoutState bool
 		obs, inspectErr, exitedWithoutState, err = c.reconcileCaptureFenceLocked(ctx, &record, obs, inspectErr)
@@ -363,7 +451,62 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 			return c.commitExitedTerminalFailureLocked(ctx, record, obs.Message)
 		}
 	}
+	return c.finalizeReconciledSandboxLocked(ctx, record, identity, obs, inspectErr)
+}
 
+// ReconcileCheckpointPause explicitly resumes a paused source VM only if its
+// durable PausedForCheckpoint owner still matches checkpointID. Mismatched or
+// already-cleared markers are safe no-ops so delayed cleanup for an older
+// checkpoint can never thaw a VM paused for a newer checkpoint attempt.
+func (c *Coordinator) ReconcileCheckpointPause(ctx context.Context, identity fastletapi.SandboxIdentity, checkpointID string) error {
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	if checkpointID == "" {
+		return nil
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return runtimecontract.ErrSandboxNotFound
+	}
+	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return fmt.Errorf("%w: reconcile target %s does not match durable attempt",
+			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	if record.Phase == InstancePhaseTerminalFailed || record.PausedForCheckpoint != checkpointID {
+		return nil
+	}
+
+	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	if c.hasCaptureEvidence(record, obs, inspectErr) {
+		var exitedWithoutState bool
+		obs, inspectErr, exitedWithoutState, err = c.reconcileCaptureFenceLocked(ctx, &record, obs, inspectErr)
+		if err != nil {
+			return err
+		}
+		if exitedWithoutState {
+			return c.commitExitedTerminalFailureLocked(ctx, record, obs.Message)
+		}
+	}
+	return c.finalizeReconciledSandboxLocked(ctx, record, identity, obs, inspectErr)
+}
+
+func (c *Coordinator) finalizeReconciledSandboxLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	identity fastletapi.SandboxIdentity,
+	obs VMObservation,
+	inspectErr error,
+) error {
 	if inspectErr != nil {
 		return inspectErr
 	}
@@ -385,6 +528,7 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 		record.RecoveryRequired = false
 		record.BootRecoveryPending = false
 		record.CaptureFenced = false
+		record.PausedForCheckpoint = ""
 		return c.store.Commit(ctx, record)
 	default:
 		return fmt.Errorf("%w: sandbox %s observation is %s", ErrRecoveryRequired, identity.SandboxUID, obs.State)
@@ -406,8 +550,9 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
 		return obs, inspectErr, false, recErr
 	}
-	if record.CaptureFenced {
+	if record.CaptureFenced || record.PausedForCheckpoint != "" {
 		record.CaptureFenced = false
+		record.PausedForCheckpoint = ""
 		if err := c.store.Commit(ctx, *record); err != nil {
 			return obs, inspectErr, false, err
 		}
@@ -426,6 +571,7 @@ func (c *Coordinator) commitExitedTerminalFailureLocked(ctx context.Context, rec
 	record.RecoveryRequired = false
 	record.BootRecoveryPending = false
 	record.CaptureFenced = false
+	record.PausedForCheckpoint = ""
 	return c.store.Commit(ctx, record)
 }
 
@@ -460,6 +606,7 @@ func (c *Coordinator) RecordTerminalFailure(ctx context.Context, identity fastle
 	record.RecoveryRequired = false
 	record.BootRecoveryPending = false
 	record.CaptureFenced = false
+	record.PausedForCheckpoint = ""
 	return c.store.Commit(ctx, record)
 }
 
