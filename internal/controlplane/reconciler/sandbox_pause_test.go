@@ -1558,3 +1558,43 @@ func TestReconcileDetachedCheckpointAdvancesPauseAttemptBeforeCancel(t *testing.
 	require.Equal(t, firstAttempt, afterRetry.Status.Runtime.PauseAttempt, "already-fenced detached retry must not bump PauseAttempt again")
 	require.Equal(t, firstRV, afterRetry.ResourceVersion, "already-fenced detached retry must not perform redundant Status().Update")
 }
+
+func TestPersistPauseCheckpointFencedAgainstAbandonedPauseAttempt(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	ctx := context.Background()
+
+	_, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+	require.NoError(t, err)
+	require.Equal(t, ReadyRequeueInterval, res.RequeueAfter)
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	require.NoError(t, reconciler.Update(ctx, current))
+	stale := getControllerSandbox(t, reconciler, sandbox.Name)
+	ckptID := pauseCheckpointID(stale)
+
+	// Simulate FastPath advancing PauseAttempt via rollbackPauseState before
+	// Controller's persistPauseCheckpoint writes Status.Runtime.Checkpoint.
+	live := getControllerSandbox(t, reconciler, sandbox.Name)
+	live.Status.Runtime.PauseAttempt = 2
+	require.NoError(t, reconciler.Status().Update(ctx, live))
+
+	res, err = reconciler.persistPauseCheckpoint(ctx, reconciler.Orchestrator, stale, ckptID, &fastletapi.SnapshotStatus{
+		SnapshotID:      "snap-abandoned-ctrl",
+		Phase:           fastletapi.SnapshotPhasePublishing,
+		LocalConsumable: true,
+		ManifestRef:     "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("e", 64),
+		ArtifactDigest:  strings.Repeat("e", 64),
+		SizeBytes:       1024,
+	}, apiv1alpha2.CheckpointPublishStatePublishing)
+	require.NoError(t, err)
+	require.True(t, res.Requeue)
+
+	after := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Nil(t, after.Status.Runtime.Checkpoint, "controller handoff must not persist checkpoint after PauseAttempt advanced")
+	fastlet.mu.Lock()
+	require.Zero(t, fastlet.deleteCall, "fenced controller handoff must not delete the live runtime")
+	fastlet.mu.Unlock()
+}

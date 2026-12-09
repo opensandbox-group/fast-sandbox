@@ -683,16 +683,32 @@ func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
 		require.ErrorContains(t, h.coord.ReconcileSandbox(ctx, id), "transient staging read error")
 		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
 
-		// Once the transient error clears and the handle is confirmed present,
-		// heartbeat ReconcileSandbox clears RecoveryRequired while keeping the
-		// VM paused behind its committed checkpoint.
+		// A repeated startup Recover while RecoveryRequired=true must still
+		// revalidate the checkpoint handle (never fall through to RecoverCapture)
+		// and clear RecoveryRequired once the handle lookup succeeds.
 		h.artifacts.hasRecoveryHandleFn = func(_ context.Context, _ fastletapi.SandboxIdentity, _ string) (bool, error) {
 			return true, nil
 		}
 		h.events.reset()
+		repeated, err := h.coord.Recover(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, repeated, 1)
+		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
+		require.False(t, repeated[0].RecoveryRequired)
+		require.Equal(t, runtimecontract.ObservationUnknown, repeated[0].Observation.State)
+		rec, ok := h.store.get(id.SandboxUID)
+		require.True(t, ok)
+		require.False(t, rec.RecoveryRequired)
+		require.Equal(t, "ckpt-uid-handle-err", rec.PausedForCheckpoint)
+
+		// Also verify heartbeat ReconcileSandbox clears RecoveryRequired without
+		// thawing when the handle is confirmed present.
+		rec.RecoveryRequired = true
+		h.store.seed(rec)
+		h.events.reset()
 		require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
 		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
-		rec, ok := h.store.get(id.SandboxUID)
+		rec, ok = h.store.get(id.SandboxUID)
 		require.True(t, ok)
 		require.False(t, rec.RecoveryRequired)
 		require.Equal(t, "ckpt-uid-handle-err", rec.PausedForCheckpoint)

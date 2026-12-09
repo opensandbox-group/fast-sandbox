@@ -1282,6 +1282,10 @@ func (p *ociArtifactProvider) finishPublish(
 				releasePinBudget()
 				releasePinBudget = nil
 			}
+		} else if pending.localConsumable && kind == fastletapi.SnapshotKindCheckpoint && !errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
+			if p.retainFailedCheckpointHandle(ctx, artifact.SnapshotID, pending.staging, pending.taskRecord, pushErr) {
+				preserveStaging = true
+			}
 		}
 		klog.FromContext(ctx).Error(pushErr, "firecracker OCI artifact publish failed",
 			"provider", ArtifactProviderOCI, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", pending.producedMode,
@@ -1719,6 +1723,44 @@ func (p *ociArtifactProvider) sourceStillPausedForCheckpoint(record *persistedPu
 		checkpointHandleMatchesSandbox(record.Identity.Sandbox, st.Config.Identity)
 }
 
+func (p *ociArtifactProvider) rescheduleRetainedHandle(snapshotID, staging string) {
+	p.publishingMu.Lock()
+	if cur, stillTracked := p.retainedHandles[snapshotID]; stillTracked && cur.staging == staging {
+		p.retainPublishedHandleLocked(snapshotID, staging, true)
+	}
+	p.publishingMu.Unlock()
+}
+
+func (p *ociArtifactProvider) retainFailedCheckpointHandle(
+	ctx context.Context,
+	snapshotID, staging string,
+	record persistedPublishTask,
+	pushErr error,
+) bool {
+	if staging == "" || snapshotID == "" || pushErr == nil {
+		return false
+	}
+	record.NonLocal = true
+	record.PinBytes = 0
+	record.FailedReason = "PublishingUploadFailed"
+	record.FailedMessage = pushErr.Error()
+	if record.ManifestRef == "" && record.Published != nil {
+		record.ManifestRef = record.Published.Reference
+	}
+	if writeErr := writePublishTaskAtomic(staging, record); writeErr != nil {
+		klog.FromContext(ctx).Error(writeErr, "failed to persist failed checkpoint ownership handle; keeping existing handle",
+			"provider", ArtifactProviderOCI, "snapshotID", snapshotID, "staging", staging)
+		// Keep the existing .publish-task.json handle intact rather than letting
+		// defer os.RemoveAll delete it and expose the paused VM to restart thaw.
+		p.retainPublishedHandle(snapshotID, staging)
+		return true
+	}
+	prunePostPublishStaging(staging)
+	_ = os.RemoveAll(filepath.Join(staging, ".cache-pins"))
+	p.retainPublishedHandle(snapshotID, staging)
+	return true
+}
+
 func (p *ociArtifactProvider) gcRetainedHandle(snapshotID, staging string) {
 	p.publishingMu.Lock()
 	entry, ok := p.retainedHandles[snapshotID]
@@ -1729,14 +1771,15 @@ func (p *ociArtifactProvider) gcRetainedHandle(snapshotID, staging string) {
 	p.publishingMu.Unlock()
 
 	raw, err := os.ReadFile(filepath.Join(staging, publishTaskFileName))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		klog.ErrorS(err, "deferring retained checkpoint handle GC after transient read error", "snapshotID", snapshotID, "staging", staging)
+		p.rescheduleRetainedHandle(snapshotID, staging)
+		return
+	}
 	if err == nil {
 		var record persistedPublishTask
 		if json.Unmarshal(raw, &record) == nil && isValidPersistedPublishTask(&record) && p.sourceStillPausedForCheckpoint(&record) {
-			p.publishingMu.Lock()
-			if cur, stillTracked := p.retainedHandles[snapshotID]; stillTracked && cur.staging == staging {
-				p.retainPublishedHandleLocked(snapshotID, staging, true)
-			}
-			p.publishingMu.Unlock()
+			p.rescheduleRetainedHandle(snapshotID, staging)
 			return
 		}
 	}
@@ -1765,6 +1808,11 @@ func (p *ociArtifactProvider) expireCheckpointPinOnly(snapshotID, staging string
 	}
 	raw, err := os.ReadFile(filepath.Join(staging, publishTaskFileName))
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			klog.ErrorS(err, "deferring checkpoint pin expiry after transient .publish-task.json read error", "snapshotID", snapshotID, "staging", staging)
+			p.rescheduleRetainedHandle(snapshotID, staging)
+			return true
+		}
 		return false
 	}
 	var record persistedPublishTask
@@ -1779,14 +1827,17 @@ func (p *ociArtifactProvider) expireCheckpointPinOnly(snapshotID, staging string
 	}
 	// Update .publish-task.json to NonLocal=true BEFORE removing .cache-pins so
 	// a crash mid-expiry never leaves a record claiming local pins that were
-	// already deleted.
+	// already deleted. On non-ENOENT write errors (e.g. ENOSPC), keep the
+	// existing handle intact and retry on the next GC tick rather than deleting it.
 	record.NonLocal = true
 	record.PinBytes = 0
 	if writeErr := writePublishTaskAtomic(staging, record); writeErr != nil {
-		if !errors.Is(writeErr, os.ErrNotExist) {
-			klog.ErrorS(writeErr, "failed to preserve checkpoint recovery handle after pin expiry", "snapshotID", snapshotID, "staging", staging)
+		if errors.Is(writeErr, os.ErrNotExist) {
+			return false
 		}
-		return false
+		klog.ErrorS(writeErr, "failed to rewrite checkpoint recovery handle on pin expiry; preserving existing handle", "snapshotID", snapshotID, "staging", staging)
+		p.rescheduleRetainedHandle(snapshotID, staging)
+		return true
 	}
 	_ = os.RemoveAll(filepath.Join(staging, ".cache-pins"))
 	p.publishingMu.Lock()
@@ -2075,7 +2126,7 @@ func (p *ociArtifactProvider) matchesCheckpointRecoveryHandle(
 	if !checkpointHandleMatchesID(&record, checkpointID) || !checkpointHandleMatchesSandbox(record.Identity.Sandbox, identity) {
 		return false, nil
 	}
-	if record.PublishedRemotely {
+	if record.PublishedRemotely || record.FailedMessage != "" {
 		return true, nil
 	}
 	missingReason, transientErr := verifyRecoveredPublishStaging(stateRoot, staging, &record)
@@ -2170,6 +2221,24 @@ func (p *ociArtifactProvider) recoverOnePublishingEntry(
 		SizeBytes:      record.SizeBytes,
 		Mode:           record.Mode,
 		ResourceLimits: record.ResourceLimits,
+	}
+	if record.FailedMessage != "" {
+		if record.Kind == fastletapi.SnapshotKindCheckpoint && !p.sourceStillPausedForCheckpoint(&record) {
+			_ = p.cleanupSnapshotStaging(ctx, staging)
+			return nil, false, nil
+		}
+		p.retainPublishedHandle(record.SnapshotID, staging)
+		return &runtimecontract.RecoveredPublishingTask{
+			Identity:        record.Identity,
+			SnapshotID:      record.SnapshotID,
+			Kind:            record.Kind,
+			Mode:            record.Mode,
+			TemplateName:    record.TemplateName,
+			Result:          baseResult,
+			LocalConsumable: false,
+			FailedReason:    record.FailedReason,
+			FailedMessage:   record.FailedMessage,
+		}, false, nil
 	}
 	if record.PublishedRemotely {
 		if record.NonLocal {
@@ -2387,6 +2456,10 @@ func (p *ociArtifactProvider) resumePublishingTask(ctx context.Context, snapshot
 			if releasePinBudget != nil {
 				releasePinBudget()
 				releasePinBudget = nil
+			}
+		} else if rec.record.Kind == fastletapi.SnapshotKindCheckpoint && !errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
+			if p.retainFailedCheckpointHandle(ctx, rec.record.SnapshotID, rec.staging, rec.record, pushErr) {
+				preserveStaging = true
 			}
 		}
 		return nil, fmt.Errorf("resume OCI snapshot publish: %w", pushErr)

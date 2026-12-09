@@ -2294,6 +2294,85 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		_, err := store.RecoverPublishingTasks(context.Background())
 		require.Error(t, err, "transient .publish-task.json read error must fail RecoverPublishingTasks closed")
 	})
+
+	t.Run("failed-oci-checkpoint-upload-retains-ownership-handle-for-restart", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		h.ociPub.pushErr = errors.New("registry 503 unavailable")
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.OCIPushRetryInitial = time.Millisecond
+			cfg.OCIPushRetryMax = 2 * time.Millisecond
+			cfg.OCIPublishMaxDuration = 10 * time.Millisecond
+		})
+
+		sbID := artifactTestIdentity("sb-oci-push-fail", 1, 1)
+		snapID := "snap-oci-push-fail"
+		snapUID := "ckpt-oci-push-fail-uid"
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		rawDoc, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), rawDoc, 0o600))
+
+		owner := artifacts.CheckpointOwner{SandboxUID: sbID.SandboxUID, Namespace: sbID.Namespace}
+		snapIdentity := &fastletapi.SnapshotIdentity{
+			SnapshotUID: snapUID,
+			Namespace:   sbID.Namespace,
+			Name:        snapID,
+			Sandbox:     sbID,
+		}
+		recorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       snapID,
+			SnapshotIdentity: snapIdentity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			Mode:             fastletapi.SnapshotModeFull,
+			StagingDir:       staging,
+			Rootfs: directvm.ArtifactRef{
+				Provider: ArtifactProviderOCI,
+				Ref:      testOCIFullRef,
+			},
+			SizeBytes: 2048,
+		})
+		require.NoError(t, err)
+		require.True(t, recorded.LocalConsumable)
+
+		// Seed live paused source sandbox state.
+		sbDir := filepath.Join(h.stateRoot, sandboxStateDir, sbID.SandboxUID)
+		require.NoError(t, os.MkdirAll(sbDir, 0o750))
+		require.NoError(t, saveState(sbDir, &SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{Identity: sbID},
+			Phase:  "running",
+			Direct: &directInstanceEnvelope{PausedForCheckpoint: snapUID},
+		}))
+
+		_, pubErr := store.PublishCheckpoint(context.Background(), owner, recorded)
+		require.Error(t, pubErr)
+
+		// Failed checkpoint upload must preserve a lightweight ownership handle
+		// while removing bulky .cache-pins so restart keeps the VM paused.
+		assert.FileExists(t, filepath.Join(staging, publishTaskFileName))
+		assert.NoDirExists(t, filepath.Join(staging, ".cache-pins"))
+
+		restarted := h.newStore()
+		hasHandle, err := restarted.HasCheckpointRecoveryHandle(context.Background(), sbID, snapUID)
+		require.NoError(t, err)
+		assert.True(t, hasHandle, "failed checkpoint upload must keep a recovery handle while source remains paused")
+
+		tasks, err := restarted.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		assert.Equal(t, snapUID, tasks[0].Identity.SnapshotUID)
+		assert.Equal(t, "PublishingUploadFailed", tasks[0].FailedReason)
+		assert.NotEmpty(t, tasks[0].FailedMessage)
+		assert.False(t, tasks[0].LocalConsumable)
+
+		// Once source sandbox is deleted, startup recovery sweeps the failed handle.
+		require.NoError(t, os.RemoveAll(sbDir))
+		afterDelete := h.newStore()
+		tasks, err = afterDelete.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, tasks)
+		assert.NoDirExists(t, staging)
+	})
 }
 
 func TestArtifactStoreCheckSnapshot(t *testing.T) {

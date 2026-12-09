@@ -63,6 +63,8 @@ type persistedPublishTask struct {
 	NonLocal                  bool                              `json:"nonLocal,omitempty"`
 	Published                 *ocitemplate.PublishedCheckpoint  `json:"published,omitempty"`
 	PublishedRemotely         bool                              `json:"publishedRemotely,omitempty"`
+	FailedReason              string                            `json:"failedReason,omitempty"`
+	FailedMessage             string                            `json:"failedMessage,omitempty"`
 	DirtyCapture              *dirtyCaptureMeta                 `json:"dirtyCapture,omitempty"`
 	SnapfilesVirtualSizeBytes int64                             `json:"snapfilesVsizeBytes,omitempty"`
 }
@@ -72,6 +74,9 @@ func isValidPersistedPublishTask(record *persistedPublishTask) bool {
 		return false
 	}
 	if record.Published != nil {
+		return true
+	}
+	if record.FailedMessage != "" {
 		return true
 	}
 	return record.PublishedRemotely && record.ManifestRef != ""

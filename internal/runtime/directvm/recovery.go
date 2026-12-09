@@ -247,9 +247,12 @@ func (c *Coordinator) hasCheckpointRecoveryHandle(
 }
 
 func isIntentionalCheckpointPause(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	// Do not require !record.RecoveryRequired: a prior startup attempt may have
+	// set RecoveryRequired=true on a transient Inspect/handle error while
+	// retaining PausedForCheckpoint, and repeated startup recovery must still
+	// revalidate the handle instead of falling through to RecoverCapture.
 	return record.PausedForCheckpoint != "" &&
 		!record.CaptureFenced &&
-		!record.RecoveryRequired &&
 		!record.BootRecoveryPending &&
 		inspectErr == nil &&
 		obs.State == VMProcessPaused &&
@@ -268,8 +271,11 @@ func (c *Coordinator) adoptIntentionalCheckpointPauseLocked(
 	if err != nil {
 		return recoveredEntry{}, err
 	}
-	if obs.PID > 0 && record.PID != obs.PID {
-		record.PID = obs.PID
+	if record.RecoveryRequired || (obs.PID > 0 && record.PID != obs.PID) {
+		record.RecoveryRequired = false
+		if obs.PID > 0 {
+			record.PID = obs.PID
+		}
 		if err := c.store.Commit(ctx, record); err != nil {
 			return recoveredEntry{}, err
 		}
