@@ -64,6 +64,11 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	finishValidation(nil)
 
 	finishAdmission := observeFastletCreateStage(m.runtimeName, "admission")
+	if reapFailure := m.awaitReapingForCreate(ctx, input.Sandbox.Identity.SandboxUID); reapFailure != nil {
+		finishAdmission(reapFailure)
+		admission, _, _ := m.State()
+		return createFailureWithDisposition(reapFailure, admission, fastletapi.CreateDispositionRejectedBeforeSideEffects)
+	}
 	reservation, admissionErr := m.reserveSandboxForCreate(req, input, requests)
 	finishAdmission(admissionErr)
 	if admissionErr != nil {
@@ -680,6 +685,11 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 	if failure := m.retireActionsForDelete(ctx, req.Identity.SandboxUID, metadata, ownerMetadata, strictActions); failure != nil {
 		admission, _, _ := m.State()
 		return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
+	}
+	if req.ReleasePaused {
+		if resp, handled, err := m.tryReleasePausedSync(ctx, req.Identity.SandboxUID, metadata, strictActions, wasCreating); handled {
+			return resp, err
+		}
 	}
 	m.dispatchDeleteAfterRetirement(ctx, req.Identity.SandboxUID, metadata, strictActions, wasCreating)
 	admission, _, _ := m.State()

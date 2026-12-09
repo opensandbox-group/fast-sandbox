@@ -203,6 +203,7 @@ func TestFileInstanceStoreValidationAndSyncPolicy(t *testing.T) {
 	require.False(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhasePreparing}))
 	require.False(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting}))
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseRunning}))
+	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseReaping}))
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseTerminalFailed}))
 	require.True(t, shouldSyncRecord(directvm.InstanceRecord{Phase: directvm.InstancePhaseStarting, ResourcesReleased: true}))
 }
@@ -292,6 +293,36 @@ func TestFileInstanceStoreCRUDAndLosslessRoundTrip(t *testing.T) {
 	require.Equal(t, partial.Config.Identity, gotPartial.Attempt.Identity)
 	require.Equal(t, filepath.Join(root, sandboxStateDir, "sb-partial"), gotPartial.Attempt.Dir)
 	require.Equal(t, partial.Config.Identity.RuntimeInstanceID, gotPartial.Attempt.ContainerID)
+}
+
+func TestFileInstanceStoreReapingPhaseRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewFileInstanceStore(FileInstanceStoreConfig{
+		StateRoot: root,
+		PodUID:    "pod-1",
+		Namespace: "tenant-a",
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	rec := testFullRecord(root, "sb-reaping")
+	rec.Phase = directvm.InstancePhaseReaping
+	rec.PID = 0
+	rec.CaptureFenced = false
+	require.NoError(t, store.Commit(ctx, rec))
+
+	got, err := store.Current(ctx, "sb-reaping")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, directvm.InstancePhaseReaping, got.Phase)
+	require.Equal(t, rec, *got)
+
+	dir := filepath.Join(root, sandboxStateDir, "sb-reaping")
+	legacyLoaded, err := loadState(dir)
+	require.NoError(t, err)
+	require.Equal(t, PhaseStopped, legacyLoaded.Phase)
+	require.NotNil(t, legacyLoaded.Direct)
+	require.Equal(t, directvm.InstancePhaseReaping, legacyLoaded.Direct.Phase)
 }
 
 func TestFileInstanceStoreLegacyUpgrade(t *testing.T) {

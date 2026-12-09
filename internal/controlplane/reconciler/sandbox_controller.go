@@ -1172,6 +1172,14 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 }
 
 func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return r.ensureRuntimeDeletedWithMode(ctx, orchestrator, sandbox, false)
+}
+
+func (r *SandboxReconciler) ensurePausedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return r.ensureRuntimeDeletedWithMode(ctx, orchestrator, sandbox, true)
+}
+
+func (r *SandboxReconciler) ensureRuntimeDeletedWithMode(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
 	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
 		return false, err
@@ -1191,16 +1199,31 @@ func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrat
 		return false, assignment.ErrAssignmentAnnotationChanged
 	}
 	*sandbox = *projected
-	return r.ensureAssignedRuntimeDeleted(ctx, orchestrator, sandbox)
+	return r.ensureAssignedRuntimeDeletedWithMode(ctx, orchestrator, sandbox, releasePaused)
 }
 
 // ensureAssignedRuntimeDeleted cleans up one already-resolved assignment. A
 // missing or replaced owning Pod completes acknowledgement without changing
 // the durable Sandbox decision; temporary registry loss does not.
 func (r *SandboxReconciler) ensureAssignedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return r.ensureAssignedRuntimeDeletedWithMode(ctx, orchestrator, sandbox, false)
+}
+
+func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithMode(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
-	if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {
+	if releasePaused {
+		released, err := orchestrator.DeletePausedRuntime(ctx, sandbox)
+		if err != nil {
+			if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
+				return r.assignedPodLost(ctx, sandbox)
+			}
+			return false, err
+		}
+		if released {
+			return true, nil
+		}
+	} else if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {
 		if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
 			return r.assignedPodLost(ctx, sandbox)
 		}

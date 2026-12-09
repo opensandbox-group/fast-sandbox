@@ -37,6 +37,7 @@ var (
 	_ runtimecontract.SnapshotCapability     = (*Coordinator)(nil)
 	_ runtimecontract.RecoveryReconciler     = (*Coordinator)(nil)
 	_ runtimecontract.TerminalFailureHandler = (*Coordinator)(nil)
+	_ runtimecontract.AsyncRuntimeReaper     = (*Coordinator)(nil)
 )
 
 // Config wires the pluggable artifact, storage, persistence, shared-resource,
@@ -219,6 +220,7 @@ func (c *Coordinator) Backend() runtimecontract.Backend {
 		ResourceAdmission:       c.resourceAdmission,
 		LiveRecovery:            c,
 		TerminalFailure:         c,
+		AsyncReaper:             c,
 	}
 	if c.vmmState != nil {
 		caps.Snapshots = c

@@ -533,7 +533,7 @@ func shouldSyncRecord(record directvm.InstanceRecord) bool {
 		return true
 	}
 	switch record.Phase {
-	case directvm.InstancePhaseRunning, directvm.InstancePhaseTerminalFailed:
+	case directvm.InstancePhaseRunning, directvm.InstancePhaseReaping, directvm.InstancePhaseTerminalFailed:
 		return true
 	default:
 		return false
@@ -546,6 +546,8 @@ func instancePhaseToVMPhase(phase directvm.InstancePhase) (VMPhase, error) {
 		return PhaseStarting, nil
 	case directvm.InstancePhaseRunning:
 		return PhaseRunning, nil
+	case directvm.InstancePhaseReaping:
+		return PhaseStopped, nil
 	case directvm.InstancePhaseTerminalFailed:
 		return PhaseFailed, nil
 	default:

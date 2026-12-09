@@ -86,6 +86,8 @@ func (c *Coordinator) recoverRecord(
 		return c.recoverTerminalFailedLocked(ctx, record, retireOwner)
 	case InstancePhasePreparing:
 		return c.recoverPreparingLocked(ctx, record, retireOwner)
+	case InstancePhaseReaping:
+		return c.recoverReapingLocked(ctx, record, retireOwner)
 	default:
 		return c.recoverActiveLocked(ctx, record, retireOwner)
 	}
@@ -118,6 +120,31 @@ func (c *Coordinator) recoverTerminalFailedLocked(
 // InstanceStorage.Recover rediscover any attached/prepared disks before
 // teardownRecord releases them by owner.
 func (c *Coordinator) recoverPreparingLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	retireOwner runtimecontract.RetireOwner,
+) (recoveredEntry, error) {
+	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
+		return recoveredEntry{}, err
+	}
+	if record.SeparateDisk != nil && c.storage != nil {
+		recoveredDisk, err := c.storage.Recover(ctx, record.SeparateDisk.Ref)
+		if err != nil {
+			return recoveredEntry{}, err
+		}
+		record.SeparateDisk = &recoveredDisk
+	}
+	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
+		return recoveredEntry{}, err
+	}
+	return recoveredEntry{}, nil
+}
+
+// recoverReapingLocked finishes tearing down an attempt that was detached for
+// background reaping before a Fastlet restart. It rediscovers attached disks
+// and re-confirms VMM exit defensively before releasing resources, and never
+// re-admits the attempt as a live Sandbox.
+func (c *Coordinator) recoverReapingLocked(
 	ctx context.Context,
 	record InstanceRecord,
 	retireOwner runtimecontract.RetireOwner,

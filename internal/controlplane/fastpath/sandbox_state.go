@@ -424,7 +424,8 @@ func waitFastPathRuntimeDeleted(ctx context.Context, orchestrator *orchestration
 				return status.FromContextError(err).Err()
 			}
 		}
-		if delErr := orchestrator.DeleteRuntime(ctx, sandbox); delErr != nil {
+		released, delErr := orchestrator.DeletePausedRuntime(ctx, sandbox)
+		if delErr != nil {
 			if ctx.Err() != nil {
 				return status.FromContextError(ctx.Err()).Err()
 			}
@@ -432,6 +433,9 @@ func waitFastPathRuntimeDeleted(ctx context.Context, orchestrator *orchestration
 				return status.Error(codes.Unavailable, delErr.Error())
 			}
 			continue
+		}
+		if released {
+			return nil
 		}
 		gone, inspectErr := orchestrator.RuntimeGone(ctx, sandbox)
 		if gone {

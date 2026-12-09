@@ -98,6 +98,10 @@ type SandboxManager struct {
 	// one Sandbox concurrently after its Action owner has retired.
 	deleteWorkers        map[string]*SandboxMetadata
 	deleteRetryRequested map[string]*SandboxMetadata
+	// reaping tracks paused Sandboxes whose VMMs have already been stopped and
+	// detached from m.sandboxes while background resource reclamation finishes.
+	reaping        map[string]*reapingEntry
+	reapingChanged chan struct{}
 	// terminalFailureWorkers reclaim an unexpectedly exited runtime without
 	// deleting the durable identity that the Controller still has to observe.
 	terminalFailureWorkers map[string]*SandboxMetadata
@@ -223,6 +227,8 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		dataPlaneWorkers:       make(map[string]dataPlaneWorker),
 		deleteWorkers:          make(map[string]*SandboxMetadata),
 		deleteRetryRequested:   make(map[string]*SandboxMetadata),
+		reaping:                make(map[string]*reapingEntry),
+		reapingChanged:         make(chan struct{}),
 		terminalFailureWorkers: make(map[string]*SandboxMetadata),
 		imageBootWorkers:       make(map[string]imageBootWorker),
 		runtimeMessages:        make(map[string]string),

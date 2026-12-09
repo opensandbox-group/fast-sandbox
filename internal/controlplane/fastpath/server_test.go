@@ -415,6 +415,9 @@ type fastpathFastlet struct {
 	snapshotInspectCalls    int
 	deletedRuntimes         map[string]bool
 	deleteCalls             int
+	deleteReqs              []*fastletapi.DeleteSandboxRequest
+	deleteFn                func(*fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error)
+	heartbeatCalls          int
 	deleteSnapReqs          []*fastletapi.DeleteSnapshotRequest
 	deleteSnapFn            func(*fastletapi.DeleteSnapshotRequest) error
 	createSnapFn            func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error)
@@ -476,13 +479,19 @@ func (f *fastpathFastlet) InspectSandbox(_ context.Context, _ string, request *f
 
 func (f *fastpathFastlet) DeleteSandbox(_ context.Context, _ string, request *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.deleteCalls++
 	if f.deletedRuntimes == nil {
 		f.deletedRuntimes = map[string]bool{}
 	}
 	if request != nil {
+		copied := *request
+		f.deleteReqs = append(f.deleteReqs, &copied)
 		f.deletedRuntimes[request.Identity.SandboxUID] = true
+	}
+	fn := f.deleteFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(request)
 	}
 	return &fastletapi.DeleteSandboxResponse{}, nil
 }
@@ -1526,7 +1535,10 @@ func TestGetSandboxRunningInspectFailuresRemainUnavailable(t *testing.T) {
 func (*fastpathRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error {
 	return nil
 }
-func (*fastpathFastlet) Heartbeat(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+func (f *fastpathFastlet) Heartbeat(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+	f.mu.Lock()
+	f.heartbeatCalls++
+	f.mu.Unlock()
 	return &fastletapi.HeartbeatResponse{}, nil
 }
 

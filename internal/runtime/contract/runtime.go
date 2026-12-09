@@ -212,6 +212,18 @@ type ResourceAdmission interface {
 	RuntimeResourceAvailable() bool
 }
 
+// AsyncRuntimeReaper splits paused runtime teardown into a fast synchronous
+// barrier and asynchronous resource reclamation:
+//   - StopAndMarkReaping proves the VMM process has exited (releasing guest
+//     RSS) and durably marks the attempt as Reaping so Fastlet restarts finish
+//     cleanup without re-admitting the instance.
+//   - ReapSandbox performs VMM cleanup, releases owned resources (infra,
+//     cgroups, network slot, disks, OCI attachments), and forgets the record.
+type AsyncRuntimeReaper interface {
+	StopAndMarkReaping(ctx context.Context, identity fastletapi.SandboxIdentity) error
+	ReapSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
+}
+
 type Config struct {
 	Namespace   string
 	Snapshotter string
