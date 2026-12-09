@@ -87,16 +87,17 @@ func WithHostReadyProbe(hostReady func() (bool, string)) ServiceOption {
 }
 
 // PinImage pulls the image (if not already cached) and records one pin.
-// The side effect runs inside the state's journaled two-phase execution,
-// so replays return the recorded digest without re-pulling. A request that
-// carries manifestRef + artifactDigest pins a checkpoint artifact set
+// Replays preserve the recorded pin and ensure its artifact set is cached.
+// A request that carries manifestRef + artifactDigest pins a checkpoint artifact set
 // addressed directly instead of resolving the image index.
 func (s *Service) PinImage(ctx context.Context, request agentprotocol.PinImageRequest) (agentprotocol.PinImageResponse, error) {
 	direct := request.ManifestRef != "" || request.ArtifactDigest != ""
 	if direct && (request.ManifestRef == "" || request.ArtifactDigest == "") {
 		return agentprotocol.PinImageResponse{}, invalidRequest("manifestRef and artifactDigest must be set together")
 	}
+	ensured := false
 	digest, err := s.state.PinImage(request.Identity, request.Image, func() (string, error) {
+		ensured = true
 		if direct {
 			if err := s.ensureCheckpoint(ctx, request.Image, request.ManifestRef, request.ArtifactDigest); err != nil {
 				return "", err
@@ -117,6 +118,31 @@ func (s *Service) PinImage(ctx context.Context, request agentprotocol.PinImageRe
 	})
 	if err != nil {
 		return agentprotocol.PinImageResponse{}, err
+	}
+	if direct && request.ArtifactDigest != digest {
+		return agentprotocol.PinImageResponse{}, fmt.Errorf("%w: request id %q was committed with a different artifact digest", agentstate.ErrConflict, request.RequestID)
+	}
+	// Journal replay skips the pull, but the cache may have been evicted.
+	// Restore the artifacts without recording another pin reference.
+	if !ensured {
+		if direct {
+			err = s.ensureCheckpoint(ctx, request.Image, request.ManifestRef, request.ArtifactDigest)
+		} else {
+			err = s.ensureImage(ctx, request.Image)
+		}
+		if err != nil {
+			return agentprotocol.PinImageResponse{}, err
+		}
+		cachedDigest, ok, err := agentpull.CachedManifestDigest(s.stateRoot, request.Image)
+		if err != nil {
+			return agentprotocol.PinImageResponse{}, err
+		}
+		if !ok {
+			return agentprotocol.PinImageResponse{}, fmt.Errorf("%w: pin replay has no committed manifest for %q", runtimecontract.ErrImageNotReady, request.Image)
+		}
+		if cachedDigest != digest {
+			return agentprotocol.PinImageResponse{}, fmt.Errorf("%w: pin replay for %q resolved to a different manifest", agentstate.ErrConflict, request.Image)
+		}
 	}
 	return agentprotocol.PinImageResponse{ManifestDigest: digest, Ready: true}, nil
 }

@@ -79,6 +79,7 @@ type imageRefs struct {
 type completed struct {
 	op        Op
 	podUID    string
+	pinImage  string
 	pinDigest string
 	lease     *agentprotocol.Lease
 }
@@ -86,9 +87,10 @@ type completed struct {
 // inflight deduplicates concurrent calls with the same request id: the
 // first caller runs the side effect, the rest wait for its outcome.
 type inflight struct {
-	done   chan struct{}
-	result any
-	err    error
+	done     chan struct{}
+	pinImage string
+	result   any
+	err      error
 }
 
 // State owns the lease table, the image reference counts, and the journal.
@@ -326,6 +328,10 @@ func (s *State) GetLease(leaseID string) (agentprotocol.Lease, bool) {
 // under a fresh lease id, and the in-memory counts die with the process.
 // The failed caller still sees an error and can retry.
 func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, error), apply func(result any)) (any, error) {
+	var pinImage string
+	if pin, ok := args.(pinImageArgs); ok {
+		pinImage = pin.Image
+	}
 	s.mu.Lock()
 	if entry, ok := s.completed[id.RequestID]; ok {
 		s.mu.Unlock()
@@ -335,10 +341,16 @@ func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, 
 		if entry.podUID != id.PodUID {
 			return nil, conflictf("request id %q was committed by pod %s", id.RequestID, entry.podUID)
 		}
+		if op == OpPinImage && entry.pinImage != pinImage {
+			return nil, conflictf("request id %q was committed for image %q", id.RequestID, entry.pinImage)
+		}
 		return entry.result(), nil
 	}
 	if pending, ok := s.inflight[id.RequestID]; ok {
 		s.mu.Unlock()
+		if op == OpPinImage && pending.pinImage != pinImage {
+			return nil, conflictf("request id %q is pinning image %q", id.RequestID, pending.pinImage)
+		}
 		<-pending.done
 		return pending.result, pending.err
 	}
@@ -349,7 +361,7 @@ func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, 
 		s.mu.Unlock()
 		return nil, fmt.Errorf("journal %s intent: %w", op, err)
 	}
-	pending := &inflight{done: make(chan struct{})}
+	pending := &inflight{done: make(chan struct{}), pinImage: pinImage}
 	s.inflight[id.RequestID] = pending
 	s.mu.Unlock()
 
@@ -368,7 +380,7 @@ func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, 
 		}
 	}()
 	apply(result)
-	entry := completed{op: op, podUID: id.PodUID}
+	entry := completed{op: op, podUID: id.PodUID, pinImage: pinImage}
 	entry.setResult(result)
 	s.completed[id.RequestID] = entry
 	resultPayload := mustJSON(result)
@@ -468,6 +480,7 @@ func (s *State) replayApply(intent, result journalEntry) error {
 			return fmt.Errorf("journal: decode %s result: %w", op, err)
 		}
 		completed.pinDigest = response.ManifestDigest
+		completed.pinImage = args.Image
 	case OpUnpinImage:
 		var args unpinImageArgs
 		if err := json.Unmarshal(intent.Args, &args); err != nil {
