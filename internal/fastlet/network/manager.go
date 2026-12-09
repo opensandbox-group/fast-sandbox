@@ -70,6 +70,7 @@ type Manager struct {
 	store                 StateStore
 	ipam                  *IPv4IPAM
 	slots                 map[string]*Slot
+	boundSlots            sync.Map
 	failedPreparation     *Slot
 	lifecycleCtx          context.Context
 	lifecycleCancel       context.CancelFunc
@@ -186,6 +187,7 @@ func (m *Manager) initialize(ctx context.Context) error {
 		return err
 	}
 	m.mu.Lock()
+	m.boundSlots.Clear()
 	for _, slot := range loaded {
 		if err := m.validateStoredSlot(slot); err != nil {
 			m.mu.Unlock()
@@ -196,6 +198,9 @@ func (m *Manager) initialize(ctx context.Context) error {
 			return fmt.Errorf("%w: duplicate slot %s", ErrStateInconsistent, slot.ID)
 		}
 		m.slots[slot.ID] = slot
+		if slot.Phase == SlotPhaseBound && slot.Owner.SandboxUID != "" {
+			m.boundSlots.Store(slot.Owner.SandboxUID, cloneSlot(slot))
+		}
 	}
 	m.mu.Unlock()
 	if len(loaded) > m.config.Capacity {
@@ -312,6 +317,7 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner) (*Slot, error) {
 			return nil, err
 		}
 		*slot = candidate
+		m.boundSlots.Store(slot.Owner.SandboxUID, cloneSlot(slot))
 		m.hit.Add(1)
 		recordSlotAcquire("hit")
 		m.recordPhasesLocked()
@@ -339,12 +345,8 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner) (*Slot, error) {
 }
 
 func (m *Manager) Lookup(sandboxUID string) (*Slot, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, slot := range m.slots {
-		if slot.Phase == SlotPhaseBound && slot.Owner.SandboxUID == sandboxUID {
-			return cloneSlot(slot), true
-		}
+	if raw, ok := m.boundSlots.Load(sandboxUID); ok {
+		return cloneSlot(raw.(*Slot)), true
 	}
 	return nil, false
 }
@@ -398,11 +400,15 @@ func (m *Manager) ApplyGuest(ctx context.Context, owner Owner, guestIP string) e
 	if current == nil || current.Phase != SlotPhaseBound || !current.Owner.Equal(owner) {
 		return ErrSlotNotFound
 	}
-	*current = *applied
 	finishPersist := observeGuestApplyStage("persist")
-	err := m.store.Save(ctx, current)
+	err := m.store.Save(ctx, applied)
 	finishPersist(err)
-	return err
+	if err != nil {
+		return err
+	}
+	*current = *applied
+	m.boundSlots.Store(current.Owner.SandboxUID, cloneSlot(current))
+	return nil
 }
 
 // Release destroys a used slot. It never returns that slot directly to the
@@ -778,7 +784,11 @@ func (m *Manager) markAndDestroy(ctx context.Context, slotID string) error {
 			m.mu.Unlock()
 			return err
 		}
+		prevBound, prevOwner := slot.Phase == SlotPhaseBound, slot.Owner.SandboxUID
 		*slot = candidate
+		if prevBound && prevOwner != "" {
+			m.boundSlots.Delete(prevOwner)
+		}
 		m.recordPhasesLocked()
 	}
 	m.mu.Unlock()
@@ -802,6 +812,9 @@ func (m *Manager) destroySlot(ctx context.Context, slotID string) error {
 		return err
 	}
 	m.mu.Lock()
+	if slot := m.slots[slotID]; slot != nil && slot.Phase == SlotPhaseBound && slot.Owner.SandboxUID != "" {
+		m.boundSlots.Delete(slot.Owner.SandboxUID)
+	}
 	delete(m.slots, slotID)
 	m.recordPhasesLocked()
 	m.mu.Unlock()

@@ -86,6 +86,7 @@ type directInstanceEnvelope struct {
 	Prepared                   *directvm.PreparedBoot            `json:"prepared,omitempty"`
 	SeparateDisk               *directvm.DiskAttachment          `json:"separateDisk,omitempty"`
 	CgroupPath                 string                            `json:"cgroupPath,omitempty"`
+	VMMProcessID               string                            `json:"vmmProcessId,omitempty"`
 	UserProcessStartedAt       time.Time                         `json:"userProcessStartedAt,omitempty"`
 	UserProcessStartSource     fastletapi.UserProcessStartSource `json:"userProcessStartSource,omitempty"`
 	PendingPlatformStateImport bool                              `json:"pendingPlatformStateImport,omitempty"`

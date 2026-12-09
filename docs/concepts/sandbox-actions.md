@@ -211,6 +211,8 @@ The experimental transport is selected by the platform administrator through the
 
 This is an experimental management transport for legacy Vault and Policy CRUD. It does not enable credential-bound TLS interception or Vault v2 writes. Explicit snapshot, pause/resume, and restore operations are rejected before their runtime effects. Only verified clean-base images are supported: ordinary images with template carry are not universally rejected before VM startup; carry admission hardening is deferred. Management owner fields are fencing data, not caller authentication. The listener is Pod-netns loopback and may be reachable by other containers in that Pod; do not enable v2 until deployment-specific management-port isolation has been verified. This release adds no authentication or network policy for that endpoint.
 
+When a v2 HTTP Handler subscribes to `sandbox.runtime-ready` and advertises `"nativeAttachment": true` in its status response, Fastlet attaches verified Firecracker `attachment.native` metadata (`netnsPath`, `netnsInode`, `guestIp`, `vsockUdsPath`, `vsockUdsDev`, `vsockUdsInode`, `vsockCid`) on `SET_BINDING` (best-effort when `binding.input` is non-null) and `LIFECYCLE_HOOK(sandbox.runtime-ready)` (required, fail-closed), and never on `REMOVE_BINDING` or other hooks. `attachment.native.netnsPath` is the Fastlet container path (default `/run/netns/...`, backed by host `/run/fast-sandbox/netns`), so native Action Handler sidecars consuming `netnsPath` directly must mount the same host netns directory at the matching container path with `HostToContainer` mount propagation so newly created sandbox netns mounts are visible. `attachment.native.vsockUdsPath` is likewise a Fastlet container path under the Firecracker state root (default `/var/lib/fast-sandbox/firecracker`), so sidecars opening `vsockUdsPath` directly must also mount the same Firecracker state directory at the matching container path. Because `/run/fast-sandbox/netns` and `/var/lib/fast-sandbox/firecracker` are node-level shared `hostPath` directories, sidecars mounting them are trusted for those shared node paths. Under jailer layouts, `attachment.native.vsockUdsPath` can reach or exceed Linux's 108-byte `sockaddr_un` `sun_path` limit, so Handlers should open the socket file itself with `O_PATH|O_NOFOLLOW`, verify `fstat` matches `vsockUdsDev` and `vsockUdsInode`, and dial that pinned descriptor via `/proc/self/fd/<fd>` rather than passing the raw path or re-resolving the final filename at `connect(2)`. Native attachment verification uses `openat2(2)` and requires Linux 5.6+ with `openat2` permitted by seccomp.
+
 ## 4. Ordering and concurrency
 
 For one Sandbox and Handler, Fastlet serializes `SetBinding`, Hook, and
@@ -272,7 +274,8 @@ Controller rehydrates desired Bindings, Fastlet sends `SetBinding` and then the
 subscribed reached Hooks.
 
 On Handler restart, Fastlet's single probe owner detects the new `instanceId`,
-invalidates affected readiness, and runs the same replay locally.
+invalidates affected readiness, and runs the same replay locally. Handlers must
+rotate `instanceId` whenever `nativeAttachment` changes.
 
 ## 7. Deletion and failure handling
 

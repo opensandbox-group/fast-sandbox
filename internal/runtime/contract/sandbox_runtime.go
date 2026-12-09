@@ -6,6 +6,7 @@ import (
 
 	dataplane "fast-sandbox/internal/dataplane/contract"
 	infracontract "fast-sandbox/internal/infra/contract"
+	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
@@ -138,6 +139,13 @@ type AccessProvider interface {
 	GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error)
 }
 
+// NativeAttachmentProvider is an optional runtime extension (Firecracker) that
+// resolves verified, owner-scoped host netns and virtio-vsock descriptors for
+// Actions v2 Handlers.
+type NativeAttachmentProvider interface {
+	ResolveNativeAttachment(ctx context.Context, identity fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error)
+}
+
 // SnapshotCapability is the admission-checked snapshot extension a backend
 // binds when it can serve the default snapshot contract. CheckSnapshot runs
 // inside a CreateSnapshot request, before any task is registered: it checks
@@ -207,6 +215,7 @@ type Capabilities struct {
 	ImageDelivery           ImageDelivery
 	CheckpointDelivery      CheckpointDelivery
 	Access                  AccessProvider
+	NativeAttachment        NativeAttachmentProvider
 	ResourceAdmission       ResourceAdmission
 	LiveRecovery            RecoveryReconciler
 	TerminalFailure         TerminalFailureHandler

@@ -40,6 +40,7 @@ type fakeCaller struct {
 	vaultTransfer       bool
 	policyTransfer      bool
 	templateStateExport bool
+	nativeAttachment    bool
 	statusErr           error
 	requests            []recordedRequest
 	fail                map[actionapi.Operation]int
@@ -62,6 +63,7 @@ func (f *fakeCaller) Status(_ context.Context, _ int32, apiVersion string) (acti
 		VaultTransfer:       f.vaultTransfer,
 		PolicyTransfer:      f.policyTransfer,
 		TemplateStateExport: f.templateStateExport,
+		NativeAttachment:    f.nativeAttachment,
 	}, nil
 }
 
@@ -1111,4 +1113,314 @@ func TestRetryDirtyReschedulesNextAttemptAfterReleasingOperationLock(t *testing.
 			}, time.Second, 10*time.Millisecond)
 		})
 	}
+}
+
+func sampleNativeAttachment() *actionapi.NativeAttachment {
+	return &actionapi.NativeAttachment{
+		NetNSPath: "/run/netns/slot-1", NetNSInode: 9007199254740993, GuestIP: "172.30.0.3",
+		VsockUDSPath: "/var/lib/fast-sandbox/firecracker/sandboxes/a/vsock.sock",
+		VsockUDSDev:  9007199254740995, VsockUDSInode: 9007199254740997, VsockCID: 3,
+	}
+}
+
+func TestNativeAttachmentStatusValidationAndCapabilityFlip(t *testing.T) {
+	ctx, wantNat := t.Context(), sampleNativeAttachment()
+	staticResolver := func(context.Context, fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+		return wantNat, nil
+	}
+	for _, tc := range []struct {
+		name, apiVer, wantErr string
+		hooks                 []apiv1alpha2.LifecycleHook
+		resolver              bool
+	}{
+		{"requires_v2", actionapi.APIVersion, "nativeAttachment requires Actions v2", []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady}, true},
+		{"requires_runtime_ready_hook", actionapi.APIVersionV2, "sandbox.runtime-ready", []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookDataPlaneReady}, true},
+		{"requires_resolver", actionapi.APIVersionV2, "runtime does not provide native attachments", []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady}, false},
+	} {
+		mgr, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{handler("workspace", 18090, tc.hooks...)}, tc.apiVer, &fakeCaller{instanceID: "h-1", nativeAttachment: true})
+		require.NoError(t, err)
+		if tc.resolver {
+			mgr.SetNativeAttachmentResolver(staticResolver)
+		}
+		mgr.probe(ctx)
+		require.False(t, mgr.Ready(), tc.name)
+		mgr.mu.RLock()
+		require.Contains(t, mgr.message, tc.wantErr, tc.name)
+		mgr.mu.RUnlock()
+	}
+
+	caller := &fakeCaller{instanceID: "h-1", nativeAttachment: false}
+	mgr, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("workspace", 18090, apiv1alpha2.LifecycleHookRuntimeReady)}, actionapi.APIVersionV2, caller)
+	require.NoError(t, err)
+	mgr.SetNativeAttachmentResolver(staticResolver)
+	mgr.probe(ctx)
+	require.True(t, mgr.Ready())
+	owner := attachment("a")
+	owner.APIVersion, owner.FastletPodUID = actionapi.APIVersionV2, "pod-a"
+	_, gen, err := mgr.Reconcile(ctx, owner, 1, []DesiredInput{input("workspace", `{"mounts":[]}`)})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), gen)
+	require.NoError(t, mgr.ReachHook(ctx, "a", owner, actionapi.LifecycleHookRuntimeReady, 1))
+	h1Reqs := caller.snapshot()
+	require.Len(t, h1Reqs, 2)
+	for _, rec := range h1Reqs {
+		require.Nil(t, rec.request.Attachment.Native)
+	}
+
+	// (a) Live nativeAttachment flip without rotating instanceId is rejected fail-closed.
+	caller.mu.Lock()
+	caller.nativeAttachment, caller.requests = true, nil
+	caller.mu.Unlock()
+	mgr.probe(ctx)
+	require.False(t, mgr.Ready())
+	mgr.mu.RLock()
+	require.Contains(t, mgr.message, "without rotating instanceId")
+	mgr.mu.RUnlock()
+	statuses, _ := mgr.Statuses("a")
+	require.Equal(t, string(apiv1alpha2.ActionFailed), statuses[0].State)
+
+	// (b) Rotating instanceId replays SET_BINDING + runtime-ready with fresh InvocationIDs and Native attached.
+	caller.mu.Lock()
+	caller.instanceID, caller.nativeAttachment, caller.requests = "h-2", true, nil
+	caller.mu.Unlock()
+	mgr.probe(ctx)
+	require.True(t, mgr.Ready())
+	require.Eventually(t, func() bool {
+		reqs := caller.snapshot()
+		return len(reqs) == 2 && reqs[0].request.Operation == actionapi.OperationSetBinding && reqs[1].request.Operation == actionapi.OperationLifecycleHook
+	}, time.Second, 10*time.Millisecond)
+	h2Reqs := caller.snapshot()
+	for i, rec := range h2Reqs {
+		require.Equal(t, wantNat, rec.request.Attachment.Native)
+		require.NotEqual(t, h1Reqs[i].request.InvocationID, rec.request.InvocationID)
+	}
+
+	// (c) Action Manager restart keeps stable InvocationID for same (instanceId, nativeAttachment)
+	// and stays collision-free across offline capability toggle or rotated instanceId.
+	restartCaller := &fakeCaller{instanceID: "h-2", nativeAttachment: true}
+	restarted, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("workspace", 18090, apiv1alpha2.LifecycleHookRuntimeReady)}, actionapi.APIVersionV2, restartCaller)
+	require.NoError(t, err)
+	restarted.SetNativeAttachmentResolver(staticResolver)
+	restarted.probe(ctx)
+	_, _, err = restarted.Reconcile(ctx, owner, 1, []DesiredInput{input("workspace", `{"mounts":[]}`)})
+	require.NoError(t, err)
+	require.NoError(t, restarted.ReachHook(ctx, "a", owner, actionapi.LifecycleHookRuntimeReady, 1))
+	for i, rec := range restartCaller.snapshot() {
+		require.Equal(t, h2Reqs[i].request.InvocationID, rec.request.InvocationID)
+	}
+	require.Equal(t, "", capabilityExtra("", false))
+	require.Equal(t, "sandbox.runtime-ready/1", capabilityExtra("sandbox.runtime-ready/1", false))
+	require.NotEqual(t, capabilityExtra("", false), capabilityExtra("", true))
+	require.NotEqual(t, capabilityExtra("sandbox.runtime-ready/1", false), capabilityExtra("sandbox.runtime-ready/1", true))
+
+	// Flipping capability during resolveNativeAttachment aborts before Invoke.
+	flipCaller := &fakeCaller{instanceID: "h-1", nativeAttachment: true}
+	flipMgr, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("workspace", 18090, apiv1alpha2.LifecycleHookRuntimeReady)}, actionapi.APIVersionV2, flipCaller)
+	require.NoError(t, err)
+	flipMgr.SetNativeAttachmentResolver(func(context.Context, fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+		flipCaller.mu.Lock()
+		flipCaller.instanceID, flipCaller.nativeAttachment = "h-2", false
+		flipCaller.mu.Unlock()
+		flipMgr.probe(ctx)
+		return wantNat, nil
+	})
+	flipMgr.probe(ctx)
+	_, _, err = flipMgr.Reconcile(ctx, owner, 1, []DesiredInput{input("workspace", `{"mounts":["x"]}`)})
+	require.ErrorContains(t, err, "obsolete Sandbox or Handler revision")
+	require.Empty(t, flipCaller.snapshot())
+
+	badCID := *wantNat
+	badCID.VsockCID = ^uint32(0)
+	mgr.SetNativeAttachmentResolver(func(resolveCtx context.Context, _ fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+		_, hasDeadline := resolveCtx.Deadline()
+		require.True(t, hasDeadline)
+		return &badCID, nil
+	})
+	_, err = mgr.resolveNativeAttachment(context.Background(), owner, 2*time.Second, 2)
+	require.ErrorContains(t, err, "incomplete native attachment")
+}
+
+func TestNativeAttachmentBindingUpdateAndTimeoutBudgets(t *testing.T) {
+	ctx, wantNat := t.Context(), sampleNativeAttachment()
+	owner := attachment("a")
+	owner.APIVersion, owner.FastletPodUID = actionapi.APIVersionV2, "pod-a"
+
+	// P1 regression: gen-2 binding update must NOT mark previously failed runtime-ready hook applied/Ready.
+	caller := &fakeCaller{instanceID: "h-1", nativeAttachment: true}
+	mgr, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("workspace", 18090, apiv1alpha2.LifecycleHookRuntimeReady)}, actionapi.APIVersionV2, caller)
+	require.NoError(t, err)
+	var failResolve atomic.Bool
+	failResolve.Store(true)
+	mgr.SetNativeAttachmentResolver(func(context.Context, fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+		if failResolve.Load() {
+			return nil, errors.New("vmm still booting")
+		}
+		return wantNat, nil
+	})
+	mgr.probe(ctx)
+	_, gen, err := mgr.Reconcile(ctx, owner, 1, []DesiredInput{input("workspace", `{"v":1}`)})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), gen)
+	require.ErrorContains(t, mgr.ReachHook(ctx, "a", owner, actionapi.LifecycleHookRuntimeReady, 1), "vmm still booting")
+	statuses, gen, err := mgr.Reconcile(ctx, owner, 2, []DesiredInput{input("workspace", `{"v":2}`)})
+	require.ErrorContains(t, err, "vmm still booting")
+	require.Equal(t, int64(1), gen)
+	require.Equal(t, string(apiv1alpha2.ActionFailed), statuses[0].State)
+
+	failResolve.Store(false)
+	statuses, gen, err = mgr.Reconcile(ctx, owner, 2, []DesiredInput{input("workspace", `{"v":2}`)})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), gen)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	reqs := caller.snapshot()
+	require.Equal(t, actionapi.OperationLifecycleHook, reqs[len(reqs)-1].request.Operation)
+	require.Equal(t, wantNat, reqs[len(reqs)-1].request.Attachment.Native)
+
+	// P2 regression: blocking resolver on RegisterDesiredContext single-handler SET_BINDING degrades within sub-budget so Invoke succeeds.
+	slowCaller := &fakeCaller{instanceID: "h-1", nativeAttachment: true}
+	slowMgr, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("workspace", 18090, apiv1alpha2.LifecycleHookRuntimeReady)}, actionapi.APIVersionV2, slowCaller)
+	require.NoError(t, err)
+	slowMgr.SetNativeAttachmentResolver(func(resolveCtx context.Context, _ fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+		<-resolveCtx.Done()
+		return nil, resolveCtx.Err()
+	})
+	slowMgr.probe(ctx)
+	started := time.Now()
+	require.NoError(t, slowMgr.RegisterDesiredContext(ctx, owner, 1, []DesiredInput{input("workspace", `{"v":1}`)}))
+	require.Eventually(t, func() bool {
+		st, applied := slowMgr.Statuses("a")
+		return len(st) == 1 && st[0].State == string(apiv1alpha2.ActionReady) && applied == 1
+	}, 2*time.Second, 20*time.Millisecond)
+	require.Less(t, time.Since(started), 2*time.Second)
+	require.Nil(t, slowCaller.snapshot()[0].request.Attachment.Native)
+}
+
+func TestNativeAttachmentDeliveryContractAndWireJSON(t *testing.T) {
+	ctx, wantNat := t.Context(), sampleNativeAttachment()
+	encoded, err := json.Marshal(wantNat)
+	require.NoError(t, err)
+	var wire map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &wire))
+	require.Equal(t, map[string]any{
+		"netnsPath": wantNat.NetNSPath, "netnsInode": "9007199254740993", "guestIp": wantNat.GuestIP,
+		"vsockUdsPath": wantNat.VsockUDSPath, "vsockUdsDev": "9007199254740995", "vsockUdsInode": "9007199254740997", "vsockCid": float64(3),
+	}, wire)
+	var decoded actionapi.NativeAttachment
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, *wantNat, decoded)
+
+	caller := &fakeCaller{instanceID: "h-1", nativeAttachment: true}
+	mgr, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("workspace", 18090, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady)}, actionapi.APIVersionV2, caller)
+	require.NoError(t, err)
+	var resolverCalls atomic.Int32
+	var resolverErr atomic.Pointer[error]
+	notUp := errors.New("runtime not active yet")
+	resolverErr.Store(&notUp)
+	mgr.SetNativeAttachmentResolver(func(_ context.Context, id fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+		resolverCalls.Add(1)
+		require.Equal(t, "a", id.SandboxUID)
+		if errPtr := resolverErr.Load(); errPtr != nil {
+			return nil, *errPtr
+		}
+		return wantNat, nil
+	})
+	mgr.probe(ctx)
+	require.True(t, mgr.Ready())
+
+	owner := attachment("a")
+	owner.APIVersion, owner.FastletPodUID = actionapi.APIVersionV2, "pod-a"
+	_, _, err = mgr.Reconcile(ctx, owner, 1, []DesiredInput{input("workspace", `{"v":1}`)})
+	require.NoError(t, err)
+	require.Nil(t, caller.snapshot()[0].request.Attachment.Native)
+	require.ErrorContains(t, mgr.ReachHook(ctx, "a", owner, actionapi.LifecycleHookRuntimeReady, 1), "runtime not active yet")
+	require.Len(t, caller.snapshot(), 1)
+	statuses, _ := mgr.Statuses("a")
+	require.Equal(t, string(apiv1alpha2.ActionFailed), statuses[0].State)
+
+	resolverErr.Store(nil)
+	require.NoError(t, mgr.ReachHook(ctx, "a", owner, actionapi.LifecycleHookRuntimeReady, 1))
+	require.Equal(t, wantNat, caller.snapshot()[1].request.Attachment.Native)
+	callsBefore := resolverCalls.Load()
+	require.NoError(t, mgr.ReachHook(ctx, "a", owner, actionapi.LifecycleHookDataPlaneReady, 2))
+	require.Equal(t, callsBefore, resolverCalls.Load())
+	require.Nil(t, caller.snapshot()[2].request.Attachment.Native)
+
+	_, _, err = mgr.Reconcile(ctx, owner, 2, []DesiredInput{input("workspace", `{"v":2}`)})
+	require.NoError(t, err)
+	require.Equal(t, wantNat, caller.snapshot()[3].request.Attachment.Native)
+	callsBefore = resolverCalls.Load()
+	_, _, err = mgr.Reconcile(ctx, owner, 3, nil)
+	require.NoError(t, err)
+	require.Equal(t, callsBefore, resolverCalls.Load())
+	require.Nil(t, caller.snapshot()[4].request.Binding.Input)
+	require.Nil(t, caller.snapshot()[4].request.Attachment.Native)
+
+	_, _, err = mgr.Reconcile(ctx, owner, 4, []DesiredInput{input("workspace", `{"v":4}`)})
+	require.NoError(t, err)
+	obsBody, err := json.Marshal(actionapi.OwnerObservation{State: actionapi.OwnerStateCurrent, Owner: ownerFromAttachment(owner)})
+	require.NoError(t, err)
+	caller.mu.Lock()
+	caller.relayBody = obsBody
+	caller.mu.Unlock()
+	callsBefore = resolverCalls.Load()
+	require.NoError(t, mgr.DeleteOwned(ctx, owner))
+	require.Equal(t, callsBefore, resolverCalls.Load())
+	reqs := caller.snapshot()
+	require.Equal(t, actionapi.OperationRemoveBinding, reqs[len(reqs)-1].request.Operation)
+	require.Nil(t, reqs[len(reqs)-1].request.Attachment.Native)
+}
+
+func TestNativeAttachmentStaleReplayHooksOnInstanceRotation(t *testing.T) {
+	ctx, wantNat := t.Context(), sampleNativeAttachment()
+	owner := attachment("a")
+	owner.APIVersion, owner.FastletPodUID = actionapi.APIVersionV2, "pod-a"
+	caller := &fakeCaller{instanceID: "inst-1"}
+	mgr, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("workspace", 18090, apiv1alpha2.LifecycleHookRuntimeReady)}, actionapi.APIVersionV2, caller)
+	require.NoError(t, err)
+	var failResolve atomic.Bool
+	failResolve.Store(true)
+	mgr.SetNativeAttachmentResolver(func(context.Context, fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+		if failResolve.Load() {
+			return nil, errors.New("vmm still booting")
+		}
+		return wantNat, nil
+	})
+	mgr.probe(ctx)
+	_, gen, err := mgr.Reconcile(ctx, owner, 1, []DesiredInput{input("workspace", `{"v":1}`)})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), gen)
+	require.NoError(t, mgr.ReachHook(ctx, "a", owner, actionapi.LifecycleHookRuntimeReady, 1))
+
+	// Simulate convergeLocked computing replayHooks=false from inst-1 before probe publishes inst-2 (native=true) and before applyProbeResultsToState runs.
+	v2 := `{"v":2}`
+	d2 := input("workspace", v2)
+	canonical, sig, err := mgr.validateDesired([]DesiredInput{d2})
+	require.NoError(t, err)
+	mgr.mu.Lock()
+	state := mgr.states["a"]
+	mgr.observed["workspace"] = handlerObservation{instanceID: "inst-2", native: true}
+	mgr.mu.Unlock()
+	require.NoError(t, mgr.registerDesired(state, owner, 2, canonical, sig))
+
+	require.NoError(t, mgr.setBinding(ctx, state, "workspace", 2, owner, &v2, "", canonical[0].Digest, false))
+	statuses, applied := mgr.Statuses("a")
+	require.Equal(t, int64(1), applied)
+	require.NotEqual(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	reqs := caller.snapshot()
+	require.Equal(t, actionapi.OperationSetBinding, reqs[len(reqs)-1].request.Operation)
+	require.Nil(t, reqs[len(reqs)-1].request.Attachment.Native)
+
+	statuses, applied, err = mgr.Reconcile(ctx, owner, 2, []DesiredInput{d2})
+	require.ErrorContains(t, err, "vmm still booting")
+	require.Equal(t, int64(1), applied)
+	require.Equal(t, string(apiv1alpha2.ActionFailed), statuses[0].State)
+
+	failResolve.Store(false)
+	statuses, applied, err = mgr.Reconcile(ctx, owner, 2, []DesiredInput{d2})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), applied)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	reqs = caller.snapshot()
+	require.Equal(t, actionapi.OperationLifecycleHook, reqs[len(reqs)-1].request.Operation)
+	require.Equal(t, wantNat, reqs[len(reqs)-1].request.Attachment.Native)
 }

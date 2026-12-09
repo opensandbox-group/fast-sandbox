@@ -703,3 +703,149 @@ func TestManagerCanceledContextSkipsSlotAllocation(t *testing.T) {
 	require.Empty(t, driver.prepared)
 	require.Empty(t, driver.destroyed)
 }
+
+type blockingSaveStore struct {
+	StateStore
+	blockUID    string
+	saveEntered chan struct{}
+	releaseSave chan struct{}
+}
+
+func (s *blockingSaveStore) Save(ctx context.Context, slot *Slot) error {
+	if slot.Phase == SlotPhaseBound && slot.Owner.SandboxUID == s.blockUID {
+		close(s.saveEntered)
+		<-s.releaseSave
+	}
+	return s.StateStore.Save(ctx, slot)
+}
+
+func TestManagerLookupDoesNotBlockOnAcquireSave(t *testing.T) {
+	root := t.TempDir()
+	cfg := DefaultConfig(2, "pod-uid-1")
+	cfg.StateRoot, cfg.NetNSRoot, cfg.HostNetNSRoot = root, filepath.Join(root, "netns"), filepath.Join(root, "host-netns")
+	store := &blockingSaveStore{
+		StateStore:  NewFileStateStore(filepath.Join(root, cfg.PodUID)),
+		blockUID:    "sandbox-2",
+		saveEntered: make(chan struct{}),
+		releaseSave: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(store.releaseSave) }) }
+	t.Cleanup(release)
+	manager, err := NewManager(cfg, &guestDataPlaneDriver{}, store)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+	require.NoError(t, manager.Initialize(t.Context()))
+
+	o1, o2 := owner("sandbox-1", 1), owner("sandbox-2", 1)
+	_, err = manager.Acquire(t.Context(), o1)
+	require.NoError(t, err)
+	require.NoError(t, manager.ApplyGuest(t.Context(), o1, "10.17.0.9"))
+
+	acqDone := make(chan error, 1)
+	go func() { _, acqErr := manager.Acquire(t.Context(), o2); acqDone <- acqErr }()
+	<-store.saveEntered
+	lookupDone := make(chan *Slot, 1)
+	go func() { slot, _ := manager.Lookup("sandbox-1"); lookupDone <- slot }()
+	select {
+	case slot := <-lookupDone:
+		require.NotNil(t, slot)
+		require.Equal(t, "10.17.0.9", slot.GuestIP)
+	case <-time.After(time.Second):
+		release()
+		t.Fatal("Lookup blocked while Acquire held manager lock in Save")
+	}
+	_, pending := manager.Lookup("sandbox-2")
+	require.False(t, pending)
+	release()
+	require.NoError(t, <-acqDone)
+	_, ok := manager.Lookup("sandbox-2")
+	require.True(t, ok)
+	beforePtr, loaded := manager.boundSlots.Load("sandbox-2")
+	require.True(t, loaded)
+	require.NoError(t, manager.Release(t.Context(), o1))
+	_, ok = manager.Lookup("sandbox-1")
+	require.False(t, ok)
+	require.NoError(t, manager.Replenish(t.Context()))
+	afterPtr, loaded := manager.boundSlots.Load("sandbox-2")
+	require.True(t, loaded)
+	require.Same(t, beforePtr, afterPtr, "recordPhasesLocked/prepareSlot must not clone unrelated bound slots")
+	require.NoError(t, manager.Close(t.Context()))
+	_, ok = manager.Lookup("sandbox-2")
+	require.False(t, ok)
+}
+
+type blockingGuestSaveStore struct {
+	StateStore
+	mu          sync.Mutex
+	blockIP     string
+	saveErr     error
+	saveEntered chan struct{}
+	releaseSave chan struct{}
+}
+
+func (s *blockingGuestSaveStore) Save(ctx context.Context, slot *Slot) error {
+	s.mu.Lock()
+	match := slot.Phase == SlotPhaseBound && s.blockIP != "" && slot.GuestIP == s.blockIP
+	entered, release, retErr := s.saveEntered, s.releaseSave, s.saveErr
+	s.mu.Unlock()
+	if match {
+		close(entered)
+		<-release
+		if retErr != nil {
+			return retErr
+		}
+	}
+	return s.StateStore.Save(ctx, slot)
+}
+
+func TestManagerApplyGuestPublishesOnlyAfterSave(t *testing.T) {
+	root := t.TempDir()
+	cfg := DefaultConfig(1, "pod-uid-1")
+	cfg.StateRoot, cfg.NetNSRoot, cfg.HostNetNSRoot = root, filepath.Join(root, "netns"), filepath.Join(root, "host-netns")
+	store := &blockingGuestSaveStore{StateStore: NewFileStateStore(filepath.Join(root, cfg.PodUID))}
+	manager, err := NewManager(cfg, &guestDataPlaneDriver{}, store)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.Stop(context.Background())) })
+	require.NoError(t, manager.Initialize(t.Context()))
+
+	o1 := owner("sandbox-1", 1)
+	_, err = manager.Acquire(t.Context(), o1)
+	require.NoError(t, err)
+	require.NoError(t, manager.ApplyGuest(t.Context(), o1, "10.17.0.9"))
+
+	runBlocked := func(newIP string, retErr error) error {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		unblock := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+		store.mu.Lock()
+		store.blockIP, store.saveErr, store.saveEntered, store.releaseSave = newIP, retErr, entered, release
+		store.mu.Unlock()
+		done := make(chan error, 1)
+		go func() { done <- manager.ApplyGuest(t.Context(), o1, newIP) }()
+		<-entered
+		lookupDone := make(chan *Slot, 1)
+		go func() { slot, _ := manager.Lookup("sandbox-1"); lookupDone <- slot }()
+		select {
+		case slot := <-lookupDone:
+			require.NotNil(t, slot)
+			require.Equal(t, "10.17.0.9", slot.GuestIP)
+		case <-time.After(time.Second):
+			unblock()
+			t.Fatal("Lookup blocked while ApplyGuest held manager lock in Save")
+		}
+		unblock()
+		return <-done
+	}
+
+	require.ErrorContains(t, runBlocked("10.17.0.10", errors.New("disk full")), "disk full")
+	slot, ok := manager.Lookup("sandbox-1")
+	require.True(t, ok)
+	require.Equal(t, "10.17.0.9", slot.GuestIP)
+
+	require.NoError(t, runBlocked("10.17.0.11", nil))
+	slot, ok = manager.Lookup("sandbox-1")
+	require.True(t, ok)
+	require.Equal(t, "10.17.0.11", slot.GuestIP)
+}
