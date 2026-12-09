@@ -21,6 +21,7 @@ import (
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -417,6 +418,13 @@ func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orch
 	triggerCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
 	observed, err := orchestrator.CreateCheckpoint(triggerCtx, sandbox, checkpointID)
 	if err != nil {
+		if activeCheckpoint, handled, recErr := r.recoverSupersededCheckpointForPause(ctx, orchestrator, sandbox, checkpointID, err); recErr != nil {
+			return ctrl.Result{}, recErr
+		} else if activeCheckpoint != "" {
+			return r.observePauseForCheckpoint(ctx, orchestrator, sandbox, activeCheckpoint)
+		} else if handled {
+			return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+		}
 		return r.handlePauseCallError(ctx, sandbox, checkpointID, err)
 	}
 	if observed == nil {
@@ -427,13 +435,56 @@ func (r *SandboxReconciler) triggerPause(ctx context.Context, orchestrator *orch
 	return r.projectPauseObservation(ctx, orchestrator, sandbox, checkpointID, observed)
 }
 
+func (r *SandboxReconciler) recoverSupersededCheckpointForPause(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	currentCheckpointID string,
+	createErr error,
+) (string, bool, error) {
+	var failure *fastletapi.FastletError
+	if !errors.As(createErr, &failure) ||
+		(failure.Code != fastletapi.ErrorRuntimeUnavailable && failure.Code != fastletapi.ErrorSnapshotInProgress) {
+		return "", false, nil
+	}
+	runtimeObs, obsErr := orchestrator.ObserveRuntime(ctx, sandbox)
+	if obsErr != nil {
+		return "", false, nil //nolint:nilerr // fall back to handling the original CreateCheckpoint error
+	}
+	if runtimeObs == nil || runtimeObs.ActiveCheckpointUID == "" || runtimeObs.ActiveCheckpointUID == currentCheckpointID {
+		return "", false, nil
+	}
+	if orchestration.MatchesActivePauseAttempt(sandbox, runtimeObs.ActiveCheckpointUID) {
+		return runtimeObs.ActiveCheckpointUID, false, nil
+	}
+	handled, err := r.reconcileDetachedPauseCheckpoint(ctx, orchestrator, sandbox, runtimeObs.ActiveCheckpointUID)
+	return "", handled, err
+}
+
 // observePause polls the admitted checkpoint task.
 func (r *SandboxReconciler) observePause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
-	checkpointID := pauseCheckpointID(sandbox)
+	return r.observePauseForCheckpoint(ctx, orchestrator, sandbox, pauseCheckpointID(sandbox))
+}
+
+func (r *SandboxReconciler) observePauseForCheckpoint(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	checkpointID string,
+) (ctrl.Result, error) {
 	observed, err := orchestrator.ObserveCheckpoint(ctx, sandbox, checkpointID)
 	if err != nil {
 		var failure *fastletapi.FastletError
 		if errors.As(err, &failure) && failure.Code == fastletapi.ErrorNotFound {
+			if checkpointID == pauseCheckpointID(sandbox) {
+				if runtimeObs, obsErr := orchestrator.ObserveRuntime(ctx, sandbox); obsErr == nil &&
+					runtimeObs != nil &&
+					runtimeObs.ActiveCheckpointUID != "" &&
+					runtimeObs.ActiveCheckpointUID != checkpointID &&
+					orchestration.MatchesActivePauseAttempt(sandbox, runtimeObs.ActiveCheckpointUID) {
+					return r.observePauseForCheckpoint(ctx, orchestrator, sandbox, runtimeObs.ActiveCheckpointUID)
+				}
+			}
 			// The Fastlet restarted and lost its in-memory task; the dump
 			// resumes the VM on every failure path, so the Sandbox is still
 			// running and the pause is retried as a new attempt.
@@ -577,6 +628,13 @@ func (r *SandboxReconciler) projectPauseObservation(ctx context.Context, orchest
 // persistPauseCheckpoint records the checkpoint address and pinned producing
 // Fastlet identity fence BEFORE the runtime is touched. The state stays Pausing
 // until the runtime and assignment are released.
+func sandboxResetRevisionAdvanced(before, current *apiv1alpha2.Sandbox) bool {
+	if current.Spec.ResetRevision == nil {
+		return false
+	}
+	return before.Spec.ResetRevision == nil || current.Spec.ResetRevision.After(before.Spec.ResetRevision.Time)
+}
+
 func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID string, observed *fastletapi.SnapshotStatus, publishState apiv1alpha2.CheckpointPublishState) (ctrl.Result, error) {
 	envelope, err := assignment.EffectiveAssignment(sandbox)
 	if err != nil {
@@ -599,33 +657,66 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 		InstanceGeneration: envelope.InstanceGeneration,
 		AssignmentAttempt:  envelope.Attempt,
 	}
-	var supersededPublishing *apiv1alpha2.CheckpointStatus
-	if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		if isPublishingCheckpoint(status.Runtime.Checkpoint) && status.Runtime.Checkpoint.CheckpointID != checkpointID {
-			supersededPublishing = status.Runtime.Checkpoint.DeepCopy()
+	var (
+		supersededPublishing *apiv1alpha2.CheckpointStatus
+		updated              *apiv1alpha2.Sandbox
+		committed            bool
+	)
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				committed = false
+				return nil
+			}
+			return err
 		}
-		status.Runtime.Checkpoint = checkpoint.DeepCopy()
+		// Mirror FastPath's persistFastPathPauseCheckpoint CAS fence so the
+		// controller never commits a checkpoint after a concurrent FastPath
+		// rollback or cancellation advanced status.runtime.pauseAttempt or
+		// flipped spec.state away from Paused.
+		if current.UID != sandbox.UID || current.DeletionTimestamp != nil ||
+			current.Spec.State != apiv1alpha2.SandboxStatePaused ||
+			sandboxResetRevisionAdvanced(sandbox, &current) ||
+			current.Status.Runtime.PauseAttempt != sandbox.Status.Runtime.PauseAttempt {
+			committed = false
+			return nil
+		}
+		supersededPublishing = nil
+		if isPublishingCheckpoint(current.Status.Runtime.Checkpoint) && current.Status.Runtime.Checkpoint.CheckpointID != checkpointID {
+			supersededPublishing = current.Status.Runtime.Checkpoint.DeepCopy()
+		}
+		current.Status.Runtime.Checkpoint = checkpoint.DeepCopy()
 		message := "Checkpoint is durable in the artifact store; releasing the runtime"
 		suspendedReason := "CheckpointPublished"
 		if publishState == apiv1alpha2.CheckpointPublishStatePublishing {
 			message = "Checkpoint is locally consumable on the producing Fastlet; releasing the runtime"
 			suspendedReason = "CheckpointLocalPublishing"
 		}
-		setControllerStates(status, apiv1alpha2.RuntimePausing, apiv1alpha2.DataPlaneUnavailable, message)
-		setSandboxReadyCondition(status, sandbox.Generation, "Pausing", message)
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, suspendedReason, message)
+		setControllerStates(&current.Status, apiv1alpha2.RuntimePausing, apiv1alpha2.DataPlaneUnavailable, message)
+		setSandboxReadyCondition(&current.Status, current.Generation, "Pausing", message)
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, suspendedReason, message)
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		updated = current.DeepCopy()
+		committed = true
+		return nil
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
+	if !committed {
+		return ctrl.Result{Requeue: true}, nil
+	}
 	if supersededPublishing != nil {
-		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, supersededPublishing)
+		cancelSupersededPublishingUpload(ctx, orchestrator, updated, supersededPublishing)
 	}
 	// The most safety-critical write of the FSM: the checkpoint is persisted
 	// before the runtime is touched, so this transition must be visible.
 	klog.FromContext(ctx).Info("pause checkpoint persisted; releasing runtime",
 		"sandbox", sandbox.Name, "checkpointID", checkpointID, "publishState", publishState, "manifestRef", observed.ManifestRef)
-	updated := sandbox.DeepCopy()
-	updated.Status.Runtime.Checkpoint = checkpoint.DeepCopy()
 	return r.releasePausedRuntime(ctx, orchestrator, updated, checkpointID)
 }
 
@@ -699,24 +790,66 @@ func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrat
 func (r *SandboxReconciler) retryPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, checkpointID, reason, message string) (ctrl.Result, error) {
 	klog.FromContext(ctx).Info("sandbox pause attempt failed; retrying with a new attempt epoch",
 		"sandbox", sandbox.Name, "checkpointID", checkpointID, "reason", reason, "message", message)
-	if err := orchestrator.DeleteCheckpoint(ctx, sandbox, checkpointID); err != nil {
-		var failure *fastletapi.FastletError
-		if !errors.As(err, &failure) || failure.Code != fastletapi.ErrorNotFound {
-			klog.FromContext(ctx).Error(err, "Failed checkpoint task cleanup deferred", "sandbox", sandbox.Name)
-		}
-	}
 	if message == "" {
 		message = "Sandbox pause attempt failed; retrying"
 	}
-	if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		bumpPauseAttempt(&status.Runtime)
-		setControllerStates(status, apiv1alpha2.RuntimeReady, apiv1alpha2.DataPlaneReady, message)
-		setSandboxReadyCondition(status, sandbox.Generation, "PauseFailed", message)
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, reason, message)
-	}); err != nil {
+	// Commit failed-pause abandonment via a generation- and attempt-fenced
+	// Status CAS BEFORE authorizing Fastlet to thaw the source VM so no
+	// concurrent FastPath waiter can commit Status.Runtime.Checkpoint behind
+	// the resumed source.
+	abandoned, err := r.commitPauseAbandonment(ctx, orchestrator, sandbox, reason, message)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if !abandoned {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if delErr := orchestrator.DeleteCheckpointWithCancel(ctx, sandbox, checkpointID, true); delErr != nil {
+		var failure *fastletapi.FastletError
+		if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+			klog.FromContext(ctx).Error(delErr, "Failed checkpoint task cleanup deferred; next pause attempt will recover superseded task", "sandbox", sandbox.Name)
+		}
+	}
 	return ctrl.Result{RequeueAfter: PauseRetryInterval}, nil
+}
+
+func (r *SandboxReconciler) commitPauseAbandonment(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	reason, message string,
+) (bool, error) {
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	abandoned := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				abandoned = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != sandbox.UID || current.DeletionTimestamp != nil ||
+			current.Status.Runtime.Checkpoint != nil ||
+			current.Spec.State != apiv1alpha2.SandboxStatePaused ||
+			current.Generation != sandbox.Generation ||
+			current.Status.Runtime.PauseAttempt != sandbox.Status.Runtime.PauseAttempt {
+			abandoned = false
+			return nil
+		}
+		bumpPauseAttempt(&current.Status.Runtime)
+		setControllerStates(&current.Status, apiv1alpha2.RuntimeReady, apiv1alpha2.DataPlaneReady, message)
+		setSandboxReadyCondition(&current.Status, current.Generation, "PauseFailed", message)
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, reason, message)
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		abandoned = true
+		return nil
+	})
+	return abandoned, err
 }
 
 // handlePauseCallError classifies trigger/observe transport and Fastlet

@@ -793,19 +793,23 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 		)
 		dataPlaneReady = proxyReady && !meta.RecoveryRequired && dataPlaneObservation.State == fastletapi.DataPlaneStateReady
 		runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)
+		m.mu.RLock()
+		activeCheckpointUID := m.activeCheckpointUIDLocked(identity)
+		m.mu.RUnlock()
 		result = append(result, fastletapi.SandboxStatus{
-			SandboxID:          sandboxID,
-			InstanceGeneration: identity.InstanceGeneration,
-			RuntimeInstanceID:  identity.RuntimeInstanceID,
-			AssignmentAttempt:  identity.AssignmentAttempt,
-			RouteGeneration:    identity.RouteGeneration,
-			AcceptedGeneration: meta.AcceptedGeneration,
-			AppliedGeneration:  meta.AppliedGeneration,
-			Runtime:            runtimeObservation,
-			DataPlane:          dataPlaneObservation,
-			InfraComponents:    apiInfraDiagnostics(meta.InfraDiagnostics, meta.InfraServices, identity.RouteGeneration, dataPlaneReady),
-			ActionBindings:     append([]fastletapi.ActionBindingStatus(nil), meta.ActionBindingStatuses...),
-			CreatedAt:          meta.CreatedAt,
+			SandboxID:           sandboxID,
+			InstanceGeneration:  identity.InstanceGeneration,
+			RuntimeInstanceID:   identity.RuntimeInstanceID,
+			AssignmentAttempt:   identity.AssignmentAttempt,
+			RouteGeneration:     identity.RouteGeneration,
+			AcceptedGeneration:  meta.AcceptedGeneration,
+			AppliedGeneration:   meta.AppliedGeneration,
+			Runtime:             runtimeObservation,
+			DataPlane:           dataPlaneObservation,
+			InfraComponents:     apiInfraDiagnostics(meta.InfraDiagnostics, meta.InfraServices, identity.RouteGeneration, dataPlaneReady),
+			ActionBindings:      append([]fastletapi.ActionBindingStatus(nil), meta.ActionBindingStatuses...),
+			ActiveCheckpointUID: activeCheckpointUID,
+			CreatedAt:           meta.CreatedAt,
 		})
 	}
 

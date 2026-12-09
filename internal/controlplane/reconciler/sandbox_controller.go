@@ -667,6 +667,21 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) {
 			return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 		}
+		if isSupersededDetachedCheckpoint(assigned, observed.ActiveCheckpointUID) {
+			if handled, recErr := r.reconcileDetachedPauseCheckpoint(ctx, orchestrator, assigned, observed.ActiveCheckpointUID); recErr != nil {
+				return ctrl.Result{}, recErr
+			} else if handled {
+				return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+			}
+		}
+		if orchestration.MatchesActivePauseAttempt(assigned, observed.ActiveCheckpointUID) {
+			// A timed-out FastPath PauseSandbox (including one whose generation
+			// advanced via a benign spec update such as extending expireTime) can
+			// leave CR status Pending/Creating while the live source is paused
+			// under the active pause attempt. Observe that task directly instead
+			// of looping in reconcileEnsure or canceling it.
+			return r.observePauseForCheckpoint(ctx, orchestrator, assigned, observed.ActiveCheckpointUID)
+		}
 		var prevPublishingCheckpoint *apiv1alpha2.CheckpointStatus
 		if observed.Runtime.State == fastletapi.RuntimeStateReady {
 			if checkpoint := orchestration.ResumeCheckpoint(assigned); isPublishingCheckpoint(checkpoint) {
@@ -689,6 +704,98 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+}
+
+func (r *SandboxReconciler) durableClient(orchestrator *orchestration.Orchestrator) client.Client {
+	if orchestrator != nil && orchestrator.Client != nil {
+		return orchestrator.Client
+	}
+	return r.Client
+}
+
+// isSupersededDetachedCheckpoint reports whether checkpointUID on the live
+// runtime belongs to a canceled or superseded pause attempt rather than the
+// current durable pause intent.
+func isSupersededDetachedCheckpoint(current *apiv1alpha2.Sandbox, checkpointUID string) bool {
+	if current == nil || checkpointUID == "" || current.DeletionTimestamp != nil || current.Status.Runtime.Checkpoint != nil {
+		return false
+	}
+	if current.Spec.State != apiv1alpha2.SandboxStatePaused {
+		return true
+	}
+	return !orchestration.MatchesActivePauseAttempt(current, checkpointUID)
+}
+
+// reconcileDetachedPauseCheckpoint cancels and recovers a detached
+// SnapshotKindCheckpoint task from a canceled or superseded pause epoch
+// without touching the current pause's own checkpoint task. Before authorizing
+// Fastlet to thaw the source VM, it ensures status.runtime.pauseAttempt has
+// moved past checkpointUID via an uncached Status CAS so no concurrent or
+// ABA-stalled FastPath PauseSandbox RPC can commit the canceled checkpoint
+// after the source resumes.
+func (r *SandboxReconciler) reconcileDetachedPauseCheckpoint(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	assigned *apiv1alpha2.Sandbox,
+	checkpointUID string,
+) (bool, error) {
+	fenced, err := r.commitDetachedCheckpointAbandonment(ctx, orchestrator, assigned, checkpointUID)
+	if err != nil {
+		return false, err
+	}
+	if !fenced {
+		return false, nil
+	}
+	if err := orchestrator.DeleteCheckpointWithCancel(ctx, assigned, checkpointUID, true); err != nil {
+		var failure *fastletapi.FastletError
+		if errors.As(err, &failure) && failure.Code == fastletapi.ErrorNotFound {
+			return false, nil
+		}
+		klog.FromContext(ctx).V(2).Info("detached pause checkpoint cleanup pending; retrying",
+			"sandbox", assigned.Name, "checkpointID", checkpointUID, "err", err.Error())
+		return true, nil
+	}
+	klog.FromContext(ctx).Info("canceled or recovered detached pause checkpoint for running sandbox",
+		"sandbox", assigned.Name, "checkpointID", checkpointUID)
+	return true, nil
+}
+
+func (r *SandboxReconciler) commitDetachedCheckpointAbandonment(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	assigned *apiv1alpha2.Sandbox,
+	checkpointUID string,
+) (bool, error) {
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(assigned)
+	fenced := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				fenced = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != assigned.UID || !isSupersededDetachedCheckpoint(&current, checkpointUID) {
+			fenced = false
+			return nil
+		}
+		// Only advance PauseAttempt (and write status) if checkpointUID could
+		// still match current's PauseAttempt epoch. Skipping redundant writes
+		// once already fenced prevents Status().Update watch hot loops while a
+		// detached checkpoint is still Creating.
+		if current.Status.Runtime.PauseAttempt == 0 || orchestration.MatchesPauseAttemptEpoch(&current, checkpointUID) {
+			bumpPauseAttempt(&current.Status.Runtime)
+			if err := durable.Status().Update(ctx, &current); err != nil {
+				return err
+			}
+		}
+		fenced = true
+		return nil
+	})
+	return fenced, err
 }
 
 // patchEnsureObservedStatus projects a live Fastlet observation only while the

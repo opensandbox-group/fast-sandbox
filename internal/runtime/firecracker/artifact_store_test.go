@@ -2060,6 +2060,325 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		require.NotNil(t, decoded.Platform.Checkpoint)
 		assert.Equal(t, owner, *decoded.Platform.Checkpoint)
 	})
+
+	t.Run("native-checkpoint-recovery-handle-and-generation-fence", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+
+		sbID := artifactTestIdentity("sb-nat-recover", 2, 3)
+		snapID := "snap-nat-recover"
+		snapUID := "ckpt-nat-recover-uid"
+		ckptStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(ckptStaging, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(ckptStaging, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(ckptStaging, vmstateSnapshotName), []byte("staged-vmstate"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(ckptStaging, memorySnapshotName), []byte("staged-memory"), 0o640))
+		doc := testBootManifestDoc(t, false, nil)
+		doc["files"] = map[string]any{
+			publishedRootfsName: map[string]any{"sha256": strings.Repeat("b", 64), "sizeBytes": 13},
+		}
+		rawDoc, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(ckptStaging, snapshotManifestName), rawDoc, 0o600))
+
+		owner := artifacts.CheckpointOwner{SandboxUID: sbID.SandboxUID, Namespace: sbID.Namespace}
+		snapIdentity := &fastletapi.SnapshotIdentity{
+			SnapshotUID: snapUID,
+			Namespace:   sbID.Namespace,
+			Name:        snapID,
+			Sandbox:     sbID,
+		}
+		pubCkpt, err := store.PublishCheckpoint(context.Background(), owner, directvm.BootArtifact{
+			SnapshotID:       snapID,
+			SnapshotIdentity: snapIdentity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       ckptStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        2048,
+		})
+		require.NoError(t, err)
+		assert.False(t, pubCkpt.LocalConsumable)
+
+		// Bulky staging files must be pruned while .publish-task.json survives for restart recovery.
+		assert.FileExists(t, filepath.Join(ckptStaging, publishTaskFileName))
+		assert.NoFileExists(t, filepath.Join(ckptStaging, publishedRootfsName))
+		assert.NoFileExists(t, filepath.Join(ckptStaging, memorySnapshotName))
+
+		// Simulate same-Pod restart with a fresh ArtifactStore instance.
+		restarted := h.newStore()
+		tasks, err := restarted.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		assert.Equal(t, *snapIdentity, tasks[0].Identity)
+		assert.Equal(t, snapID, tasks[0].SnapshotID)
+		assert.Equal(t, fastletapi.SnapshotKindCheckpoint, tasks[0].Kind)
+		assert.True(t, tasks[0].AlreadyPublished)
+		assert.False(t, tasks[0].LocalConsumable)
+		assert.Equal(t, pubCkpt.Ref, tasks[0].Result.ManifestRef)
+		assert.Equal(t, pubCkpt.Digest, tasks[0].Result.ArtifactDigest)
+
+		// Generation-fenced handle lookup matches only the owning claim and checkpoint.
+		hasHandle, err := restarted.HasCheckpointRecoveryHandle(context.Background(), sbID, snapUID)
+		require.NoError(t, err)
+		assert.True(t, hasHandle)
+
+		staleGen := sbID
+		staleGen.InstanceGeneration++
+		hasHandle, err = restarted.HasCheckpointRecoveryHandle(context.Background(), staleGen, snapUID)
+		require.NoError(t, err)
+		assert.False(t, hasHandle)
+
+		staleAttempt := sbID
+		staleAttempt.AssignmentAttempt++
+		hasHandle, err = restarted.HasCheckpointRecoveryHandle(context.Background(), staleAttempt, snapUID)
+		require.NoError(t, err)
+		assert.False(t, hasHandle)
+
+		hasHandle, err = restarted.HasCheckpointRecoveryHandle(context.Background(), sbID, "other-ckpt-uid")
+		require.NoError(t, err)
+		assert.False(t, hasHandle)
+
+		// DeleteSnapshotStaging acknowledges and removes the recovery handle.
+		require.NoError(t, restarted.DeleteSnapshotStaging(context.Background(), snapID))
+		assert.NoDirExists(t, ckptStaging)
+		hasHandle, err = restarted.HasCheckpointRecoveryHandle(context.Background(), sbID, snapUID)
+		require.NoError(t, err)
+		assert.False(t, hasHandle)
+	})
+
+	t.Run("checkpoint-recovery-handle-survives-cache-pin-ttl-expiry", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.PostPublishPinTTL = 25 * time.Millisecond
+		})
+
+		// 1. OCI PublishedRemotely checkpoint: pin TTL expires .cache-pins and
+		// pin budget, while keeping .publish-task.json (NonLocal=true) intact
+		// until explicit DeleteSnapshotStaging.
+		ociID := artifactTestIdentity("sb-oci-ttl", 1, 1)
+		ociSnapID := "snap-oci-ttl"
+		ociSnapUID := "ckpt-oci-ttl-uid"
+		ociStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, ociSnapID)
+		require.NoError(t, os.MkdirAll(filepath.Join(ociStaging, ".cache-pins"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(ociStaging, ".cache-pins", "blob.pin"), []byte("pin"), 0o600))
+		ociDigest := strings.Repeat("d", 64)
+		ociRef := "oci://r.example/ns/ckpt@sha256:" + ociDigest
+		ociRecord := persistedPublishTask{
+			Identity: fastletapi.SnapshotIdentity{
+				SnapshotUID: ociSnapUID,
+				Namespace:   ociID.Namespace,
+				Name:        ociSnapID,
+				Sandbox:     ociID,
+			},
+			SnapshotID:        ociSnapID,
+			Kind:              fastletapi.SnapshotKindCheckpoint,
+			Mode:              fastletapi.SnapshotModeFull,
+			ProducerPodUID:    h.podUID,
+			SizeBytes:         4096,
+			PinBytes:          4096,
+			ArtifactDigest:    ociDigest,
+			Published:         &ocitemplate.PublishedCheckpoint{Reference: ociRef},
+			PublishedRemotely: true,
+		}
+		require.NoError(t, writePublishTaskAtomic(ociStaging, ociRecord))
+
+		// 2. Native non-local checkpoint: no pin TTL timer at all.
+		natID := artifactTestIdentity("sb-nat-ttl", 1, 1)
+		natSnapID := "snap-nat-ttl"
+		natSnapUID := "ckpt-nat-ttl-uid"
+		natStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, natSnapID)
+		require.NoError(t, os.MkdirAll(natStaging, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(natStaging, publishedRootfsName), []byte("rootfs"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(natStaging, vmstateSnapshotName), []byte("vmstate"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(natStaging, memorySnapshotName), []byte("memory"), 0o640))
+		doc := testBootManifestDoc(t, false, nil)
+		doc["files"] = map[string]any{
+			publishedRootfsName: map[string]any{"sha256": strings.Repeat("e", 64), "sizeBytes": 6},
+		}
+		rawDoc, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(natStaging, snapshotManifestName), rawDoc, 0o600))
+		_, err = store.PublishCheckpoint(context.Background(), artifacts.CheckpointOwner{
+			SandboxUID: natID.SandboxUID,
+			Namespace:  natID.Namespace,
+		}, directvm.BootArtifact{
+			SnapshotID: natSnapID,
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: natSnapUID,
+				Namespace:   natID.Namespace,
+				Name:        natSnapID,
+				Sandbox:     natID,
+			},
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			StagingDir: natStaging,
+			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:  1024,
+		})
+		require.NoError(t, err)
+
+		// Seed live paused source sandbox state for both ociID and natID so
+		// PostPublishPinTTL expiry keeps both recovery handles alive.
+		for _, pair := range []struct {
+			id      fastletapi.SandboxIdentity
+			snapUID string
+		}{
+			{id: ociID, snapUID: ociSnapUID},
+			{id: natID, snapUID: natSnapUID},
+		} {
+			sbDir := filepath.Join(h.stateRoot, sandboxStateDir, pair.id.SandboxUID)
+			require.NoError(t, os.MkdirAll(sbDir, 0o750))
+			require.NoError(t, saveState(sbDir, &SandboxState{
+				Config: fastletapi.RuntimeSandboxConfig{Identity: pair.id},
+				Phase:  "running",
+				Direct: &directInstanceEnvelope{PausedForCheckpoint: pair.snapUID},
+			}))
+		}
+
+		// Recover OCI published task to arm its 25ms PostPublishPinTTL timer.
+		_, err = store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		assert.True(t, store.HasRetainedPublishingPin(ociSnapID))
+
+		require.Eventually(t, func() bool {
+			if store.HasRetainedPublishingPin(ociSnapID) {
+				return false
+			}
+			_, statErr := os.Stat(filepath.Join(ociStaging, ".cache-pins"))
+			return errors.Is(statErr, os.ErrNotExist)
+		}, 2*time.Second, 10*time.Millisecond, "OCI cache pin and .cache-pins directory must expire after PostPublishPinTTL")
+
+		// Cache pins are gone, but both checkpoint recovery handles survive on disk
+		// because both source sandboxes remain paused for their checkpoints.
+		assert.NoDirExists(t, filepath.Join(ociStaging, ".cache-pins"))
+		assert.FileExists(t, filepath.Join(ociStaging, publishTaskFileName))
+		assert.FileExists(t, filepath.Join(natStaging, publishTaskFileName))
+
+		restarted := h.newStore()
+		hasOCI, err := restarted.HasCheckpointRecoveryHandle(context.Background(), ociID, ociSnapUID)
+		require.NoError(t, err)
+		assert.True(t, hasOCI, "OCI checkpoint recovery handle must survive cache-pin TTL expiry")
+		hasNat, err := restarted.HasCheckpointRecoveryHandle(context.Background(), natID, natSnapUID)
+		require.NoError(t, err)
+		assert.True(t, hasNat, "native checkpoint recovery handle must survive past PostPublishPinTTL")
+
+		tasks, err := restarted.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 2)
+		for _, task := range tasks {
+			assert.True(t, task.AlreadyPublished)
+			assert.False(t, task.LocalConsumable, "expired OCI and native handles must recover as non-local")
+		}
+
+		// Once natID's source sandbox is deleted, startup recovery sweeps its
+		// orphaned non-local handle while preserving ociID's live paused handle.
+		require.NoError(t, os.RemoveAll(filepath.Join(h.stateRoot, sandboxStateDir, natID.SandboxUID)))
+		gcStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.PostPublishPinTTL = 25 * time.Millisecond
+		})
+		recoveredAfterDelete, err := gcStore.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, recoveredAfterDelete, 1, "orphaned non-local handle for deleted source must be swept on startup")
+		assert.Equal(t, ociSnapID, recoveredAfterDelete[0].SnapshotID)
+		assert.NoDirExists(t, natStaging)
+		assert.FileExists(t, filepath.Join(ociStaging, publishTaskFileName))
+
+		// Once ociID's source sandbox is also deleted, the periodic GC timer reclaims ociStaging.
+		require.NoError(t, os.RemoveAll(filepath.Join(h.stateRoot, sandboxStateDir, ociID.SandboxUID)))
+		require.Eventually(t, func() bool {
+			_, statErr := os.Stat(ociStaging)
+			return errors.Is(statErr, os.ErrNotExist)
+		}, 2*time.Second, 10*time.Millisecond, "non-local handle must be GC'd once source sandbox is deleted")
+	})
+
+	t.Run("recover-publishing-tasks-fails-closed-on-transient-read-error", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+		badStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-read-err")
+		// Creating .publish-task.json as a directory forces a non-ENOENT read error.
+		require.NoError(t, os.MkdirAll(filepath.Join(badStaging, publishTaskFileName), 0o700))
+
+		_, err := store.RecoverPublishingTasks(context.Background())
+		require.Error(t, err, "transient .publish-task.json read error must fail RecoverPublishingTasks closed")
+	})
+
+	t.Run("failed-oci-checkpoint-upload-retains-ownership-handle-for-restart", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		h.ociPub.pushErr = errors.New("registry 503 unavailable")
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.OCIPushRetryInitial = time.Millisecond
+			cfg.OCIPushRetryMax = 2 * time.Millisecond
+			cfg.OCIPublishMaxDuration = 10 * time.Millisecond
+		})
+
+		sbID := artifactTestIdentity("sb-oci-push-fail", 1, 1)
+		snapID := "snap-oci-push-fail"
+		snapUID := "ckpt-oci-push-fail-uid"
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, snapID)
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		rawDoc, err := json.Marshal(testBootManifestDoc(t, false, nil))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), rawDoc, 0o600))
+
+		owner := artifacts.CheckpointOwner{SandboxUID: sbID.SandboxUID, Namespace: sbID.Namespace}
+		snapIdentity := &fastletapi.SnapshotIdentity{
+			SnapshotUID: snapUID,
+			Namespace:   sbID.Namespace,
+			Name:        snapID,
+			Sandbox:     sbID,
+		}
+		recorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       snapID,
+			SnapshotIdentity: snapIdentity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			Mode:             fastletapi.SnapshotModeFull,
+			StagingDir:       staging,
+			Rootfs: directvm.ArtifactRef{
+				Provider: ArtifactProviderOCI,
+				Ref:      testOCIFullRef,
+			},
+			SizeBytes: 2048,
+		})
+		require.NoError(t, err)
+		require.True(t, recorded.LocalConsumable)
+
+		// Seed live paused source sandbox state.
+		sbDir := filepath.Join(h.stateRoot, sandboxStateDir, sbID.SandboxUID)
+		require.NoError(t, os.MkdirAll(sbDir, 0o750))
+		require.NoError(t, saveState(sbDir, &SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{Identity: sbID},
+			Phase:  "running",
+			Direct: &directInstanceEnvelope{PausedForCheckpoint: snapUID},
+		}))
+
+		_, pubErr := store.PublishCheckpoint(context.Background(), owner, recorded)
+		require.Error(t, pubErr)
+
+		// Failed checkpoint upload must preserve a lightweight ownership handle
+		// while removing bulky .cache-pins so restart keeps the VM paused.
+		assert.FileExists(t, filepath.Join(staging, publishTaskFileName))
+		assert.NoDirExists(t, filepath.Join(staging, ".cache-pins"))
+
+		restarted := h.newStore()
+		hasHandle, err := restarted.HasCheckpointRecoveryHandle(context.Background(), sbID, snapUID)
+		require.NoError(t, err)
+		assert.True(t, hasHandle, "failed checkpoint upload must keep a recovery handle while source remains paused")
+
+		tasks, err := restarted.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		assert.Equal(t, snapUID, tasks[0].Identity.SnapshotUID)
+		assert.Equal(t, "PublishingUploadFailed", tasks[0].FailedReason)
+		assert.NotEmpty(t, tasks[0].FailedMessage)
+		assert.False(t, tasks[0].LocalConsumable)
+
+		// Once source sandbox is deleted, startup recovery sweeps the failed handle.
+		require.NoError(t, os.RemoveAll(sbDir))
+		afterDelete := h.newStore()
+		tasks, err = afterDelete.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, tasks)
+		assert.NoDirExists(t, staging)
+	})
 }
 
 func TestArtifactStoreCheckSnapshot(t *testing.T) {

@@ -56,6 +56,9 @@ func validateSnapshotInput(input *runtimecontract.SnapshotInput, requireSnapshot
 	default:
 		return "", "", "", fmt.Errorf("%w: unsupported snapshot kind %q", runtimecontract.ErrInvalidConfig, input.Kind)
 	}
+	if input.KeepPaused && mode == fastletapi.SnapshotModeRootfsOnly {
+		return "", "", "", fmt.Errorf("%w: keepPaused is only supported for full snapshots", runtimecontract.ErrInvalidConfig)
+	}
 
 	return mode, kind, sandboxUID, nil
 }
@@ -225,9 +228,16 @@ func (c *Coordinator) CreateSnapshot(ctx context.Context, input *runtimecontract
 
 	// Durably record full SnapshotIdentity and local-pin metadata before
 	// signaling OnPublishing so same-Pod restart recovery can resume Publishing.
+	// captureAndStage already persisted PausedForCheckpoint (when KeepPaused)
+	// strictly before this point so a crash right after RecordPublishing can
+	// never thaw the source while leaving a recoverable publishing task behind.
+	checkpointMarker := snapshotCheckpointMarker(input)
 	if recorder := c.resolvePublishingRecorder(); recorder != nil {
 		recorded, recErr := recorder.RecordPublishing(ctx, artifact)
 		if recErr != nil {
+			if input.KeepPaused {
+				return nil, c.rollbackPausedCapture(ctx, record.Config.Identity, checkpointMarker, recErr)
+			}
 			return nil, recErr
 		}
 		artifact = recorded
@@ -251,16 +261,7 @@ func (c *Coordinator) CreateSnapshot(ctx context.Context, input *runtimecontract
 		})
 	}
 
-	var published ArtifactRef
-	if kind == fastletapi.SnapshotKindCheckpoint {
-		owner := artifacts.CheckpointOwner{
-			SandboxUID: record.Config.Identity.SandboxUID,
-			Namespace:  record.Config.Identity.Namespace,
-		}
-		published, err = c.artifacts.PublishCheckpoint(ctx, owner, artifact)
-	} else {
-		published, err = c.artifacts.PublishTemplate(ctx, input.TemplateName, artifact)
-	}
+	published, err := c.publishStagedArtifact(ctx, input, kind, record, artifact)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +326,7 @@ func (c *Coordinator) captureAndStage(
 		TemplateName:     input.TemplateName,
 		Disk:             disk,
 		StagingDir:       stagingDir,
+		KeepPaused:       input.KeepPaused,
 	}
 	if mode == fastletapi.SnapshotModeRootfsOnly {
 		diskRef := disk.Ref
@@ -345,6 +347,9 @@ func (c *Coordinator) captureAndStage(
 	enrichBootArtifact(&artifact, record, input, mode, kind, stagingDir)
 
 	if err := c.exportSnapshotPlatformState(ctx, sandboxUID, kind, &artifact); err != nil {
+		if input.KeepPaused {
+			return InstanceRecord{}, BootArtifact{}, c.handleCaptureFailureLocked(ctx, record, err)
+		}
 		cleanupCtx, cancel := detachCleanupContext(ctx)
 		defer cancel()
 		record.CaptureFenced = false
@@ -355,7 +360,13 @@ func (c *Coordinator) captureAndStage(
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 	record.CaptureFenced = false
+	if input.KeepPaused {
+		record.PausedForCheckpoint = snapshotCheckpointMarker(input)
+	}
 	if err := c.store.Commit(cleanupCtx, record); err != nil {
+		if input.KeepPaused {
+			return InstanceRecord{}, BootArtifact{}, c.handleCaptureFailureLocked(ctx, record, err)
+		}
 		return InstanceRecord{}, BootArtifact{}, err
 	}
 	return record, artifact, nil
@@ -448,6 +459,71 @@ func (c *Coordinator) exportSnapshotPlatformState(
 	return nil
 }
 
+func snapshotCheckpointMarker(input *runtimecontract.SnapshotInput) string {
+	if input.SnapshotIdentity != nil && input.SnapshotIdentity.SnapshotUID != "" {
+		return input.SnapshotIdentity.SnapshotUID
+	}
+	return input.SnapshotID
+}
+
+func (c *Coordinator) publishStagedArtifact(
+	ctx context.Context,
+	input *runtimecontract.SnapshotInput,
+	kind fastletapi.SnapshotKind,
+	record InstanceRecord,
+	artifact BootArtifact,
+) (ArtifactRef, error) {
+	var (
+		published ArtifactRef
+		err       error
+	)
+	if kind == fastletapi.SnapshotKindCheckpoint {
+		owner := artifacts.CheckpointOwner{
+			SandboxUID: record.Config.Identity.SandboxUID,
+			Namespace:  record.Config.Identity.Namespace,
+		}
+		published, err = c.artifacts.PublishCheckpoint(ctx, owner, artifact)
+	} else {
+		published, err = c.artifacts.PublishTemplate(ctx, input.TemplateName, artifact)
+	}
+	if err != nil {
+		// Resume a paused source VM if the checkpoint never became locally
+		// consumable (sync publish rollback) or if the control plane canceled
+		// an unused publishing checkpoint before releasing the live attempt.
+		if input.KeepPaused && (!artifact.LocalConsumable || errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled)) {
+			return ArtifactRef{}, c.rollbackPausedCapture(ctx, record.Config.Identity, snapshotCheckpointMarker(input), err)
+		}
+		return ArtifactRef{}, err
+	}
+	if input.KeepPaused && errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
+		return ArtifactRef{}, c.rollbackPausedCapture(ctx, record.Config.Identity, snapshotCheckpointMarker(input), context.Cause(ctx))
+	}
+	return published, nil
+}
+
+func (c *Coordinator) rollbackPausedCapture(ctx context.Context, identity fastletapi.SandboxIdentity, checkpointID string, causeErr error) error {
+	cleanupCtx, cancel := detachCleanupContext(ctx)
+	defer cancel()
+
+	unlock, lockErr := c.lockSandbox(cleanupCtx, identity.SandboxUID)
+	if lockErr != nil {
+		return errors.Join(causeErr, fmt.Errorf("lock sandbox for paused capture rollback: %w", lockErr))
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(cleanupCtx, identity.SandboxUID)
+	if err != nil {
+		return errors.Join(causeErr, err)
+	}
+	if !found || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) || record.Phase == InstancePhaseTerminalFailed {
+		return causeErr
+	}
+	if checkpointID != "" && record.PausedForCheckpoint != checkpointID {
+		return causeErr
+	}
+	return c.handleCaptureFailureLocked(cleanupCtx, record, causeErr)
+}
+
 func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record InstanceRecord, captureErr error) error {
 	// Detach recovery and durable fence updates from the caller's potentially
 	// canceled/expired context so a timed-out Capture never strands a paused VM
@@ -459,17 +535,20 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 	if recErr != nil {
 		record.RecoveryRequired = true
 		record.CaptureFenced = true
+		record.PausedForCheckpoint = ""
 		_ = c.store.Commit(cleanupCtx, record)
 		return errors.Join(captureErr, recErr)
 	}
 	obs, inspectErr := c.vmm.Inspect(cleanupCtx, record.Attempt, bootParamsForRecord(record))
 	if inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified && !obs.CaptureInFlight {
 		record.CaptureFenced = false
+		record.PausedForCheckpoint = ""
 		_ = c.store.Commit(cleanupCtx, record)
 		return captureErr
 	}
 	record.RecoveryRequired = true
 	record.CaptureFenced = false
+	record.PausedForCheckpoint = ""
 	_ = c.store.Commit(cleanupCtx, record)
 	return captureErr
 }

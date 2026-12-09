@@ -96,6 +96,7 @@ type directInstanceEnvelope struct {
 	RecoveryRequired           bool                              `json:"recoveryRequired,omitempty"`
 	BootRecoveryPending        bool                              `json:"bootRecoveryPending,omitempty"`
 	CaptureFenced              bool                              `json:"captureFenced,omitempty"`
+	PausedForCheckpoint        string                            `json:"pausedForCheckpoint,omitempty"`
 	ResourcesReleased          bool                              `json:"resourcesReleased,omitempty"`
 }
 

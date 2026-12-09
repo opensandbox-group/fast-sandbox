@@ -716,7 +716,7 @@ func (p *nativeArtifactProvider) publishTemplate(
 	if err != nil {
 		return directvm.ArtifactRef{}, err
 	}
-	return p.publish(ctx, fastletapi.SnapshotKindTemplate, templateName, artifact, doc)
+	return p.publish(ctx, fastletapi.SnapshotKindTemplate, templateName, nil, artifact, doc)
 }
 
 func (p *nativeArtifactProvider) publishCheckpoint(
@@ -734,17 +734,22 @@ func (p *nativeArtifactProvider) publishCheckpoint(
 	if err != nil {
 		return directvm.ArtifactRef{}, err
 	}
-	return p.publish(ctx, fastletapi.SnapshotKindCheckpoint, "", artifact, doc)
+	return p.publish(ctx, fastletapi.SnapshotKindCheckpoint, "", &owner, artifact, doc)
 }
 
 func (p *nativeArtifactProvider) publish(
 	ctx context.Context,
 	kind fastletapi.SnapshotKind,
 	templateName string,
+	owner *artifacts.CheckpointOwner,
 	artifact directvm.BootArtifact,
 	doc artifacts.VMManifest,
 ) (directvm.ArtifactRef, error) {
+	preserveRecoveryHandle := false
 	defer func() {
+		if preserveRecoveryHandle {
+			return
+		}
 		_ = os.RemoveAll(artifact.StagingDir)
 	}()
 
@@ -797,6 +802,21 @@ func (p *nativeArtifactProvider) publish(
 			klog.FromContext(ctx).Error(cacheErr, "firecracker native local cache commit skipped",
 				"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", producedMode, "sourceRef", cacheRef)
 		}
+	}
+
+	if kind == fastletapi.SnapshotKindCheckpoint && outcome.ManifestRef != "" {
+		if err := p.parent.oci.persistPublishedNonLocalCheckpoint(
+			artifact,
+			owner,
+			artifact.StagingDir,
+			producedMode,
+			outcome.ManifestRef,
+			outcome.ArtifactDigest,
+			limits,
+		); err != nil {
+			return directvm.ArtifactRef{}, err
+		}
+		preserveRecoveryHandle = true
 	}
 
 	klog.FromContext(ctx).Info("firecracker artifact published",

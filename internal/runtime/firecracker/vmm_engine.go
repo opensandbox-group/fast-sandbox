@@ -1025,6 +1025,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		bootTimeout:      e.bootTimeoutOrDefault(),
 		spillRoot:        e.snapshotSpillRoot(),
 		ociSnapshot:      isOCI,
+		keepPaused:       spec.KeepPaused,
 	}
 
 	endpoint := e.resolveControlEndpoint(spec.VM, dir, state, tracked)
@@ -1077,6 +1078,9 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
 		_ = os.RemoveAll(plan.staging)
+		if plan.keepPaused {
+			capErr = e.rollbackPausedCaptureEndpoint(ctx, endpoint, &plan, state, capErr)
+		}
 		return directvm.BootArtifact{}, capErr
 	}
 
@@ -1087,6 +1091,9 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
 		_ = os.RemoveAll(plan.staging)
+		if plan.keepPaused {
+			err = e.rollbackPausedCaptureEndpoint(ctx, endpoint, &plan, state, err)
+		}
 		return directvm.BootArtifact{}, err
 	}
 
@@ -1374,6 +1381,7 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		attribute.Int64("fast_sandbox.spill_wait_ms", acquired.waitDuration.Milliseconds()),
 		attribute.Int("fast_sandbox.spill_inflight_count", acquired.inflightCount),
 		attribute.Int64("fast_sandbox.spill_inflight_bytes", acquired.inflightBytes),
+		attribute.Bool("fast_sandbox.keep_paused", plan.keepPaused),
 	)
 	if acquired.fallbackReason != "" {
 		dumpSpan.SetAttributes(attribute.String("fast_sandbox.spill_fallback_reason", acquired.fallbackReason))
@@ -1388,37 +1396,101 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	}
 
 	dumpErr := e.executePausedDump(ctx, client, plan, state, targets, stagedRootfs, rootfsCloned, isOCI, snapParent)
+	return e.finishFullSnapshotWindow(ctx, client, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)
+}
 
-	// Resume unconditionally with an uncanceled context so a caller timeout
-	// never leaves the source VM paused.
-	resumeCtx, cancelResume := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(plan.bootTimeout)*time.Second)
-	_, resumeErr := resumeVM(resumeCtx, client, plan.bootTimeout)
-	cancelResume()
-	plan.pauseWindow = time.Since(pauseStarted)
-	// Release the in-flight reservation immediately once the dump finishes:
-	// written bytes are now reflected in live statfs (or about to be unlinked
-	// on error), freeing excess diffMemory headroom and the concurrency slot.
-	releaseDumpSlot()
+func (e *VMMEngine) finishFullSnapshotWindow(
+	ctx context.Context,
+	client *Client,
+	plan *dumpPlan,
+	state *SandboxState,
+	targets dumpTargets,
+	dumpSpan oteltrace.Span,
+	pauseStarted time.Time,
+	releaseDumpSlot func(),
+	dumpErr error,
+) error {
+	if dumpErr != nil || !plan.keepPaused {
+		// Resume unconditionally with an uncanceled context so a caller timeout
+		// never leaves the source VM paused.
+		resumeCtx, cancelResume := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(plan.bootTimeout)*time.Second)
+		_, resumeErr := resumeVM(resumeCtx, client, plan.bootTimeout)
+		cancelResume()
+		plan.pauseWindow = time.Since(pauseStarted)
+		// Release the in-flight reservation immediately once the dump finishes:
+		// written bytes are now reflected in live statfs (or about to be unlinked
+		// on error), freeing excess diffMemory headroom and the concurrency slot.
+		releaseDumpSlot()
 
-	if resumeErr != nil {
-		klog.FromContext(ctx).Error(resumeErr, "firecracker failed to resume source VM after snapshot dump",
-			"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "mode", fastletapi.SnapshotModeFull, "dumpErr", dumpErr)
-		if dumpErr != nil {
-			return errors.Join(dumpErr, fmt.Errorf("resume microVM after failed dump: %w", resumeErr))
+		if resumeErr != nil {
+			klog.FromContext(ctx).Error(resumeErr, "firecracker failed to resume source VM after snapshot dump",
+				"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "mode", fastletapi.SnapshotModeFull, "dumpErr", dumpErr)
+			if dumpErr != nil {
+				return errors.Join(dumpErr, fmt.Errorf("resume microVM after failed dump: %w", resumeErr))
+			}
+			return fmt.Errorf("resume microVM after snapshot: %w", resumeErr)
 		}
-		return fmt.Errorf("resume microVM after snapshot: %w", resumeErr)
+		if dumpErr != nil {
+			klog.FromContext(ctx).Error(dumpErr, "firecracker snapshot dump failed; source VM resumed",
+				"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "mode", fastletapi.SnapshotModeFull)
+			return dumpErr
+		}
+		return e.finalizeAndNotifySpill(plan, dumpSpan, targets)
 	}
-	if dumpErr != nil {
-		klog.FromContext(ctx).Error(dumpErr, "firecracker snapshot dump failed; source VM resumed",
-			"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "mode", fastletapi.SnapshotModeFull)
-		return dumpErr
+
+	// KeepPaused: the dump succeeded; release the spill-budget slot immediately
+	// so other Sandboxes on this Fastlet are not serialized behind finalize/pack/publish.
+	plan.pauseWindow = time.Since(pauseStarted)
+	releaseDumpSlot()
+	if err := e.finalizeAndNotifySpill(plan, dumpSpan, targets); err != nil {
+		return e.rollbackPausedCaptureClient(ctx, client, plan, state, err)
 	}
+	return nil
+}
+
+func (e *VMMEngine) finalizeAndNotifySpill(plan *dumpPlan, dumpSpan oteltrace.Span, targets dumpTargets) error {
 	wasRelocatedSpill := plan.spilled && !plan.spillDirect()
-	err = finalizeStagedDump(plan, dumpSpan, targets.spillDir, targets.jailDumpDir)
+	err := finalizeStagedDump(plan, dumpSpan, targets.spillDir, targets.jailDumpDir)
 	if wasRelocatedSpill {
 		e.NotifySpillFreed()
 	}
 	return err
+}
+
+func (e *VMMEngine) rollbackPausedCaptureEndpoint(ctx context.Context, endpoint string, plan *dumpPlan, state *SandboxState, causeErr error) error {
+	client := e.cfg.NewClient(endpoint)
+	defer client.Close()
+	return e.rollbackPausedCaptureClient(ctx, client, plan, state, causeErr)
+}
+
+func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Client, plan *dumpPlan, state *SandboxState, causeErr error) error {
+	timeout := plan.bootTimeout
+	if timeout <= 0 {
+		timeout = e.bootTimeoutOrDefault()
+	}
+	resumeCtx, cancelResume := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeout)*time.Second)
+	defer cancelResume()
+
+	vmState, stateErr := client.VMState(resumeCtx)
+	if stateErr != nil {
+		return errors.Join(causeErr, fmt.Errorf("inspect paused microVM for snapshot rollback: %w", stateErr))
+	}
+	if vmState != vmPaused {
+		return causeErr
+	}
+	_, resumeErr := resumeVM(resumeCtx, client, timeout)
+	if resumeErr != nil {
+		klog.FromContext(ctx).Error(resumeErr, "firecracker failed to resume paused source VM during snapshot rollback",
+			"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "causeErr", causeErr)
+		return errors.Join(causeErr, fmt.Errorf("resume microVM after failed snapshot rollback: %w", resumeErr))
+	}
+	if state != nil {
+		tracked, hasTracked := e.getTracked(plan.sandboxID)
+		if manifest, ok, mErr := resumeSourceManifest(e.cfg.Config.StateRoot, e.ociRoot, state); mErr == nil && ok {
+			_ = e.cfg.SyncGuestClock(resumeCtx, plan.sandboxID, e.resolvedPID(state, tracked, hasTracked), manifest.GuestControl, client)
+		}
+	}
+	return causeErr
 }
 
 func (e *VMMEngine) executePausedDump(

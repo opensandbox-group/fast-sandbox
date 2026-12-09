@@ -489,6 +489,7 @@ func (c *Coordinator) teardownRecord(
 		record.RecoveryRequired = false
 		record.BootRecoveryPending = false
 		record.CaptureFenced = false
+		record.PausedForCheckpoint = ""
 		if err := c.store.Commit(ctx, *record); err != nil {
 			return err
 		}

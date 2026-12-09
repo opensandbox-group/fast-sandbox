@@ -216,7 +216,12 @@ type SandboxStatus struct {
 	DataPlane          DataPlaneObservation       `json:"dataPlane"`
 	InfraComponents    []InfraComponentDiagnostic `json:"infraComponents,omitempty"`
 	ActionBindings     []ActionBindingStatus      `json:"actionBindings,omitempty"`
-	CreatedAt          int64                      `json:"createdAt"` // Unix timestamp for orphan cleanup
+	// ActiveCheckpointUID reports the SnapshotUID of an unacknowledged
+	// SnapshotKindCheckpoint task attached to this live Sandbox identity.
+	// Used by reconcileEnsure when spec.state=Running to cancel and recover a
+	// detached pause checkpoint that outlived a timed-out or superseded pause.
+	ActiveCheckpointUID string `json:"activeCheckpointUid,omitempty"`
+	CreatedAt           int64  `json:"createdAt"` // Unix timestamp for orphan cleanup
 }
 
 // ActionBindingStatus is Fastlet-local observed state. The digest and fence

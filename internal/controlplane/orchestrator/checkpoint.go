@@ -20,6 +20,20 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
+// PauseCheckpointIDForGeneration derives the deterministic Fastlet task id for
+// a specific spec generation under sandbox's current pause attempt epoch.
+func PauseCheckpointIDForGeneration(sandbox *apiv1alpha2.Sandbox, generation int64) string {
+	if sandbox == nil {
+		return ""
+	}
+	attempt := sandbox.Status.Runtime.PauseAttempt
+	if attempt < 1 {
+		attempt = 1
+	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", sandbox.UID, generation, attempt)))
+	return hex.EncodeToString(digest[:])
+}
+
 // PauseCheckpointID derives the deterministic Fastlet task id of one pause
 // attempt: (Sandbox UID, spec generation, pause attempt epoch). The epoch is
 // persisted in status.runtime.pauseAttempt, so an unknown-outcome retry
@@ -29,12 +43,41 @@ func PauseCheckpointID(sandbox *apiv1alpha2.Sandbox) string {
 	if sandbox == nil {
 		return ""
 	}
-	attempt := sandbox.Status.Runtime.PauseAttempt
-	if attempt < 1 {
-		attempt = 1
+	return PauseCheckpointIDForGeneration(sandbox, sandbox.Generation)
+}
+
+// MatchesPauseAttemptEpoch reports whether checkpointUID was derived under
+// sandbox's current status.runtime.pauseAttempt epoch at sandbox.Generation or
+// a recent earlier generation (e.g. before a benign spec update such as
+// extending expireTime incremented metadata.generation).
+func MatchesPauseAttemptEpoch(sandbox *apiv1alpha2.Sandbox, checkpointUID string) bool {
+	if sandbox == nil || checkpointUID == "" {
+		return false
 	}
-	digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", sandbox.UID, sandbox.Generation, attempt)))
-	return hex.EncodeToString(digest[:])
+	if checkpointUID == PauseCheckpointID(sandbox) {
+		return true
+	}
+	minGen := int64(0)
+	if sandbox.Generation > 256 {
+		minGen = sandbox.Generation - 256
+	}
+	for gen := sandbox.Generation - 1; gen >= minGen; gen-- {
+		if checkpointUID == PauseCheckpointIDForGeneration(sandbox, gen) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesActivePauseAttempt reports whether checkpointUID belongs to sandbox's
+// current active pause intent (Spec.State == Paused, not deleting, no committed
+// Checkpoint yet, and matching the current PauseAttempt epoch).
+func MatchesActivePauseAttempt(sandbox *apiv1alpha2.Sandbox, checkpointUID string) bool {
+	if sandbox == nil || checkpointUID == "" || sandbox.DeletionTimestamp != nil ||
+		sandbox.Status.Runtime.Checkpoint != nil || sandbox.Spec.State != apiv1alpha2.SandboxStatePaused {
+		return false
+	}
+	return MatchesPauseAttemptEpoch(sandbox, checkpointUID)
 }
 
 // CreateCheckpoint registers (or replays) the checkpoint task of a pause on

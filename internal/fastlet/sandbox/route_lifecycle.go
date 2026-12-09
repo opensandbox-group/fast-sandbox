@@ -275,7 +275,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 	}
 	required := metadata.RecoveryRequired
 	for _, task := range m.snapshots {
-		if task.identity.Sandbox.SandboxUID == identity.SandboxUID && holdsPauseWindow(task.phase) {
+		if task.identity.Sandbox.SandboxUID == identity.SandboxUID && (holdsPauseWindow(task.phase) || task.recoveringLiveSource) {
 			retry = false
 		}
 	}
@@ -295,6 +295,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		return observed, nil
 	}
 	if required && !observed.RecoveryRequired && !observed.Observation.VerifiedRunning() {
+		m.clearPausedRecoveryFence(identity, metadata)
 		return observed, nil
 	}
 	m.mu.Lock()
@@ -303,6 +304,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		return observed, nil
 	}
 	wasRequired := metadata.RecoveryRequired
+	wasUnavailable := metadata.Phase == sandboxStateRuntimeUnavailable
 	metadata.RecoveryRequired = observed.RecoveryRequired
 	metadata.BootRecoveryPending = observed.BootRecoveryPending
 	if observed.RecoveryRequired {
@@ -323,6 +325,8 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		if retry {
 			m.startRuntimeRecovery(metadata, reconciler)
 		}
+	} else if !wasRequired && wasUnavailable && observed.Observation.VerifiedRunning() {
+		_, _ = m.promoteUnavailableToReady(ctx, identity.SandboxUID, identity)
 	} else if restartDataPlane {
 		if wasRequired {
 			m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
@@ -330,6 +334,27 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 		m.startDataPlaneReconcile(ctx, metadata, m.clock.Now())
 	}
 	return observed, nil
+}
+
+func (m *SandboxManager) clearPausedRecoveryFence(identity fastletapi.SandboxIdentity, metadata *SandboxMetadata) {
+	// When heartbeat ReconcileSandbox clears RecoveryRequired for an
+	// intentionally checkpoint-paused VM (leaving the VM paused instead of
+	// thawing it), mirror that cleared fence in SandboxManager metadata so
+	// heartbeats stop retrying startRuntimeRecovery and do not kick off
+	// data-plane reconciliation for a paused guest.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sandboxes[identity.SandboxUID] != metadata ||
+		metadata.Config.Identity != identity ||
+		!runtimeLiveRecoveryPhase(metadata.Phase) ||
+		m.activeCheckpointUIDLocked(identity) == "" {
+		return
+	}
+	metadata.RecoveryRequired = false
+	metadata.BootRecoveryPending = false
+	metadata.RuntimeMessage = ""
+	delete(m.runtimeMessages, identity.SandboxUID)
+	metadata.Phase = sandboxStateRuntimeUnavailable
 }
 
 func (m *SandboxManager) refreshRecoveryMetadata(ctx context.Context, metadata SandboxMetadata) (SandboxMetadata, *runtimecontract.Sandbox, string) {

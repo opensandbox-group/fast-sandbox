@@ -416,6 +416,7 @@ type fastpathFastlet struct {
 	deletedRuntimes         map[string]bool
 	deleteCalls             int
 	deleteSnapReqs          []*fastletapi.DeleteSnapshotRequest
+	deleteSnapFn            func(*fastletapi.DeleteSnapshotRequest) error
 	createSnapFn            func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error)
 	inspectSnapFn           func(*fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error)
 	invokeResponse          *fastletapi.InvokeHandlerResponse
@@ -567,10 +568,16 @@ func (f *fastpathFastlet) InspectSnapshot(_ context.Context, _ string, request *
 
 func (f *fastpathFastlet) DeleteSnapshot(_ context.Context, _ string, request *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if request != nil {
 		copyReq := *request
 		f.deleteSnapReqs = append(f.deleteSnapReqs, &copyReq)
+	}
+	fn := f.deleteSnapFn
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(request); err != nil {
+			return nil, err
+		}
 	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
 }
