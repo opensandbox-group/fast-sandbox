@@ -153,7 +153,6 @@ func listCachedImages(stateRoot string) ([]string, error) {
 		}
 		if _, err := os.Stat(filepath.Join(base, entry.Name(), rootfsImageName)); err == nil {
 			images = append(images, entry.Name())
-
 		}
 	}
 	return images, nil

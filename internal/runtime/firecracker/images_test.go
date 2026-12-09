@@ -52,12 +52,12 @@ func TestLocalCacheRejectsIncompleteManifest(t *testing.T) {
 	root, image := t.TempDir(), "example.com/legacy-overlaybd:v1"
 	path, err := imageCachePath(root, image)
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0750))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 	for _, name := range []string{rootfsImageName, vmstateSnapshotName, memorySnapshotName} {
-		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), name), []byte(name), 0640))
+		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), name), []byte(name), 0o640))
 	}
 	manifest := cachedManifestPath(root, image)
-	require.NoError(t, os.WriteFile(manifest, []byte(`{"format":"overlaybd"}`), 0640))
+	require.NoError(t, os.WriteFile(manifest, []byte(`{"format":"overlaybd"}`), 0o640))
 	require.ErrorIs(t, verifyRestorableImage(root, image), ErrInvalidConfig)
 	cfg := firecrackerConfigForTest(t, root)
 	services := newFirecrackerBackendServices(BackendConfig{}, cfg, "")
@@ -66,7 +66,7 @@ func TestLocalCacheRejectsIncompleteManifest(t *testing.T) {
 	// The supported native cache remains usable without a runtime-agent.
 	raw, err := json.Marshal(testManifestDocument(t))
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(manifest, raw, 0640))
+	require.NoError(t, os.WriteFile(manifest, raw, 0o640))
 	require.NoError(t, verifyRestorableImage(root, image))
 	require.NoError(t, services.PullImage(context.Background(), image))
 }
@@ -318,7 +318,7 @@ func TestImageGCLoopRunsIndependently(t *testing.T) {
 func TestNativeRootfsDeliveryRequiresCommittedCompleteCache(t *testing.T) {
 	root, image := t.TempDir(), "native-rootfs"
 	dir := filepath.Dir(cachedManifestPath(root, image))
-	require.NoError(t, os.MkdirAll(dir, 0700))
+	require.NoError(t, os.MkdirAll(dir, 0o700))
 	disk, policy := []byte("native-disk"), []byte(`{"version":1}`)
 	manifest := newMetadataTestVMManifest()
 	manifest.Platform = &artifacts.VMPlatform{SnapshotMode: "rootfsOnly", StateFiles: map[string]artifacts.ManifestFile{
@@ -330,13 +330,13 @@ func TestNativeRootfsDeliveryRequiresCommittedCompleteCache(t *testing.T) {
 	}
 	raw, err := artifacts.MarshalVMManifest(manifest)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, rootfsImageName), disk, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, rootfsImageName), disk, 0o600))
 	require.ErrorIs(t, verifyDeliveredImage(root, image, true), ErrImageNotReady)
 
 	// A committed manifest must not hide a missing declared platform file.
-	require.NoError(t, os.WriteFile(cachedManifestPath(root, image), raw, 0600))
+	require.NoError(t, os.WriteFile(cachedManifestPath(root, image), raw, 0o600))
 	require.ErrorIs(t, verifyDeliveredImage(root, image, true), ErrImageNotReady)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.json"), policy, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.json"), policy, 0o600))
 	require.NoError(t, verifyDeliveredImage(root, image, true))
 	require.NoFileExists(t, filepath.Join(dir, vmstateSnapshotName))
 	require.NoFileExists(t, filepath.Join(dir, memorySnapshotName))
@@ -346,9 +346,9 @@ func TestNativeRootfsDeliveryRequiresCommittedCompleteCache(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			corrupt := append([]byte(nil), content...)
 			corrupt[0] ^= 1
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name), corrupt, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), corrupt, 0o600))
 			require.ErrorIs(t, verifyDeliveredImage(root, image, true), ErrImageNotReady)
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0o600))
 			require.NoError(t, verifyDeliveredImage(root, image, true))
 		})
 	}

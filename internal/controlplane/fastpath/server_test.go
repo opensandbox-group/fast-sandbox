@@ -1781,11 +1781,24 @@ func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
 	require.Equal(t, placement.AffinityRequired, affinity.Mode)
 	require.Equal(t, "fastlet-b", affinity.FastletName)
 
-	// The fallback gate accepts native template names alongside oci:// refs.
+	// The fallback gate accepts native template names alongside oci:// refs,
+	// but only for pre-side-effects not-found pulls: an unknown outcome
+	// (e.g. a reset after the first Fastlet booted the VM) must never
+	// trigger a reroute that could double-execute the Sandbox.
+	nativeNotFound := &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorNotFound, Message: "native artifact set not found in the store"},
+	}
 	accepted := &acceptedCreate{sandbox: &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{Image: "team/alias-tpl:v1"}}}
-	require.True(t, shouldTryManifest404Fallback(accepted, nil, false))
+	require.True(t, shouldTryManifest404Fallback(accepted, nativeNotFound, false))
+	require.False(t, shouldTryManifest404Fallback(accepted, nil, false), "unknown outcomes must not trigger the native fallback")
+	unknownOutcome := &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionUnknown,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "connection reset after boot"},
+	}
+	require.False(t, shouldTryManifest404Fallback(accepted, unknownOutcome, false))
 	accepted.sandbox.Spec.Image = ocitemplate.Prefix + "r.example/ns@sha256:" + strings.Repeat("8", 64)
-	require.False(t, shouldTryManifest404Fallback(accepted, nil, false), "oci refs still require a registry manifest 404")
+	require.True(t, shouldTryManifest404Fallback(accepted, nativeNotFound, false), "the fence is provider-agnostic: an oci ref with a pre-side-effects not-found pull also falls back")
 }
 
 func TestCreateSandboxSucceededSnapshotUsesSoftAffinityAndFallsBackWhenFull(t *testing.T) {

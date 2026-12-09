@@ -370,9 +370,15 @@ func ParseBytes(value string) (int64, error) {
 		suffix string
 		shift  uint
 	}{
-		{"gib", 30}, {"mib", 20}, {"kib", 10},
-		{"gb", 30}, {"mb", 20}, {"kb", 10},
-		{"g", 30}, {"m", 20}, {"k", 10},
+		{"gib", 30},
+		{"mib", 20},
+		{"kib", 10},
+		{"gb", 30},
+		{"mb", 20},
+		{"kb", 10},
+		{"g", 30},
+		{"m", 20},
+		{"k", 10},
 	}
 	lower := strings.ToLower(value)
 	for _, multiplier := range multipliers {
@@ -399,7 +405,7 @@ func CheckOCI(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("OCI tool %s: %w", name, err)
 		}
-		if info.Mode()&0111 == 0 {
+		if info.Mode()&0o111 == 0 {
 			return fmt.Errorf("OCI tool %s is not executable", name)
 		}
 	}

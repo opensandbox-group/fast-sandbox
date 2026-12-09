@@ -2,9 +2,11 @@ package firecracker
 
 import runtimecontract "fast-sandbox/internal/runtime/contract"
 
-type SandboxMetadata = runtimecontract.Metadata
-type CapabilityReport = runtimecontract.CapabilityReport
-type RuntimeArtifactCache = runtimecontract.ArtifactCache
+type (
+	SandboxMetadata      = runtimecontract.Metadata
+	CapabilityReport     = runtimecontract.CapabilityReport
+	RuntimeArtifactCache = runtimecontract.ArtifactCache
+)
 
 var (
 	ErrInvalidConfig         = runtimecontract.ErrInvalidConfig

@@ -68,7 +68,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		}
 	})
 	objects := filepath.Join(root, "objects")
-	require.NoError(t, os.MkdirAll(objects, 0700))
+	require.NoError(t, os.MkdirAll(objects, 0o700))
 	var rejectUpload atomic.Bool
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := filepath.Join(objects, filepath.Clean("/"+r.URL.Path))
@@ -78,7 +78,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 				http.Error(w, "injected upload rejection", http.StatusForbidden)
 				return
 			}
-			if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
 				http.Error(w, err.Error(), 500)
 				return
 			}
@@ -141,8 +141,8 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	var counter atomic.Int64
 	network, err := fastletnetwork.NewManager(fastletnetwork.Config{Capacity: 2, PodUID: pod, StateRoot: filepath.Join(root, "network"), NetNSRoot: "/run/netns", HostNetNSRoot: "/run/netns", IDGenerator: func() (string, error) { return fmt.Sprintf("ns3-%d-%d", os.Getpid(), counter.Add(1)), nil }, Now: time.Now, ReplenishTimeout: time.Minute}, fastletnetwork.NewGuestVMNetNSDriver(fastletnetwork.LinuxDriverConfig{}), newMemoryStateStore())
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll("/run/netns", 0755))
-	require.NoError(t, os.MkdirAll("/run/fast-sandbox/netns", 0755))
+	require.NoError(t, os.MkdirAll("/run/netns", 0o755))
+	require.NoError(t, os.MkdirAll("/run/fast-sandbox/netns", 0o755))
 	require.NoError(t, network.Initialize(ctx))
 	defer network.Close(context.Background())
 	state, err := agentstate.New(filepath.Join(root, "agent-state"))
@@ -190,7 +190,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, manager.SnapshotCapabilities(), fastletapi.CapabilityNativeRootfsOnlySnapshots)
 	bundle := filepath.Join(root, "seed")
-	require.NoError(t, os.Mkdir(bundle, 0700))
+	require.NoError(t, os.Mkdir(bundle, 0o700))
 	_, err = NewLocalFileStorage().Prepare(ctx, filepath.Join(bundle, publishedRootfsName), seed)
 	require.NoError(t, err)
 	disk, err := artifacts.FileEntry(filepath.Join(bundle, publishedRootfsName), sums)
@@ -205,7 +205,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	m.Files = map[string]artifacts.ManifestFile{publishedRootfsName: disk}
 	raw, err := artifacts.MarshalVMManifest(m)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, snapshotManifestName), raw, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, snapshotManifestName), raw, 0o600))
 	require.NoError(t, artifacts.WriteSHA256SUMS(bundle, []string{publishedRootfsName}, sums))
 	ref := "native-seed"
 	_, err = pull.PublishImage(ctx, "", ref, bundle)
@@ -378,8 +378,10 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			dev, ino, err := captureNativeIdentity(f)
 			require.NoError(t, err)
 			require.NoError(t, f.Close())
-			record := captureRecord{Backend: "native", FileDevice: dev, FileInode: ino, Owner: &identity, Incarnation: incarnation, Device: diskPath,
-				Staging: snapshotStagingPath(stateRoot, pod, "restart", true), Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: "restart", LeaseMillis: 10000}}
+			record := captureRecord{
+				Backend: "native", FileDevice: dev, FileInode: ino, Owner: &identity, Incarnation: incarnation, Device: diskPath,
+				Staging: snapshotStagingPath(stateRoot, pod, "restart", true), Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: "restart", LeaseMillis: 10000},
+			}
 			journal, err := prepareRootfsJournal(directory, record)
 			require.NoError(t, err)
 			require.NoError(t, prepareCaptureStaging(record.Staging, identity))
@@ -395,7 +397,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { _ = restarted.Close() }()
 			require.NoError(t, os.Rename(diskPath, diskPath+".held"))
-			require.NoError(t, os.WriteFile(diskPath, []byte("replacement-inode"), 0600))
+			require.NoError(t, os.WriteFile(diskPath, []byte("replacement-inode"), 0o600))
 			require.Error(t, restarted.Backend.Capabilities.LiveRecovery.ReconcileSandbox(ctx, identity), "a replaced disk must never authorize Resume")
 			paused, err := vm.VMState(ctx)
 			require.NoError(t, err)
@@ -557,7 +559,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
 	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false, size, memBytes, assumedSpillDirect, assumedDiff, nil))
 
 	cache := filepath.Dir(cachedManifestPath(fcCfg.StateRoot, "full-layout"))
-	require.NoError(t, os.MkdirAll(cache, 0700))
+	require.NoError(t, os.MkdirAll(cache, 0o700))
 	defer os.RemoveAll(cache)
 	storage := NewLocalFileStorage()
 	for _, entry := range []struct{ published, cached string }{{publishedRootfsName, rootfsImageName}, {vmstateSnapshotName, vmstateSnapshotName}, {memorySnapshotName, memorySnapshotName}} {
@@ -581,7 +583,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
 			require.NoError(t, err)
 			defer func() { require.NoError(t, network.Release(context.Background(), owner)) }()
 			directory := filepath.Join(fcCfg.StateRoot, sandboxStateDir, cloneID)
-			require.NoError(t, os.MkdirAll(directory, 0700))
+			require.NoError(t, os.MkdirAll(directory, 0o700))
 			defer os.RemoveAll(directory)
 			diskPath := filepath.Join(directory, instanceRootfsName)
 			_, err = storage.Prepare(ctx, diskPath, filepath.Join(cache, rootfsImageName))

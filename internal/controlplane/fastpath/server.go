@@ -380,8 +380,9 @@ func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot)
 	}
 	s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, reference: snapshot.Status.ManifestRef}] = entry
 	// Native snapshots are consumed by template name, so the zero-lag hot
-	// map carries both references for the same task.
-	if templateName := snapshot.Spec.TemplateName; templateName != "" {
+	// map carries the name as a second reference for the same task. OCI
+	// snapshots publish no image-name index and must not claim names.
+	if templateName := snapshot.Spec.TemplateName; templateName != "" && isNativeSnapshotManifestRef(snapshot.Status.ManifestRef) {
 		s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, reference: templateName}] = entry
 	}
 }
@@ -415,6 +416,13 @@ func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, sta
 
 func isDigestOCITemplate(image string) bool {
 	return strings.HasPrefix(image, ocitemplate.Prefix) && strings.Contains(image, "@sha256:")
+}
+
+// isNativeSnapshotManifestRef reports whether a snapshot's published
+// reference is a native (s3://) manifest URI, the only kind a native
+// template-name alias can address.
+func isNativeSnapshotManifestRef(manifestRef string) bool {
+	return strings.HasPrefix(manifestRef, "s3://")
 }
 
 func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest string, affinity placement.FastletAffinity, sourceSnapshotName string) (placement.FastletAffinity, string) {
@@ -485,7 +493,11 @@ func selectSnapshotAffinityWithSource(items []apiv1alpha2.SandboxSnapshot, image
 	for index := range items {
 		item := &items[index]
 		if matchByTemplate {
-			if item.Spec.TemplateName != image {
+			// Template names address native snapshots only: an OCI snapshot
+			// may carry an optional spec.templateName but publishes no
+			// image-name index, so treating it as a native alias would pin
+			// unrelated creates to its producer.
+			if item.Spec.TemplateName != image || !isNativeSnapshotManifestRef(item.Status.ManifestRef) {
 				continue
 			}
 		} else if item.Status.ManifestRef != image {
@@ -780,15 +792,19 @@ func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alrea
 	if alreadyTried || accepted.affinity.Mode != placement.AffinityNone {
 		return false
 	}
+	// Only a pre-side-effects rejection proves the first Fastlet never
+	// booted the Sandbox; falling back on an unknown outcome could execute
+	// the same Sandbox on a second Fastlet.
+	if fastletapi.CreateDispositionFromError(callErr) != fastletapi.CreateDispositionRejectedBeforeSideEffects ||
+		!isRegistryManifestNotFoundError(callErr) {
+		return false
+	}
 	// oci:// digest references fall back on registry manifest 404s; native
 	// template names fall back on the equivalent not-found pulls while the
-	// S3 index of a Publishing snapshot has not been written yet.
-	if !isDigestOCITemplate(accepted.sandbox.Spec.Image) {
-		image := accepted.sandbox.Spec.Image
-		return image != "" && !strings.HasPrefix(image, ocitemplate.Prefix)
-	}
-	return fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects &&
-		isRegistryManifestNotFoundError(callErr)
+	// S3 index of a Publishing snapshot has not been written yet. (The
+	// disposition and not-found fence above applies to both.)
+	image := accepted.sandbox.Spec.Image
+	return (image != "" && !strings.HasPrefix(image, ocitemplate.Prefix)) || isDigestOCITemplate(image)
 }
 
 func (s *Server) handleRequiredAffinityProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) error {

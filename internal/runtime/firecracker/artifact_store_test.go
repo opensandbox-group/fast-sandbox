@@ -2401,6 +2401,33 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		assert.Equal(t, 1, degradeCalls, "degraded tasks must not retry")
 		assert.NoDirExists(t, degradeStaging)
 		h.agent.publishErr = nil
+
+		// A lost control-plane acknowledgment cannot pin multi-GiB staging
+		// forever: the shared post-publish TTL eventually releases the
+		// retained staging (the image-cache entry stays, unpinned).
+		ttlStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.PostPublishPinTTL = 20 * time.Millisecond
+			cfg.NativePublishRetryInitial = time.Millisecond
+			cfg.NativePublishRetryMax = 2 * time.Millisecond
+		})
+		ttlStaging := makeStaged("snap-nat-ttl")
+		ttlRecorded, err := ttlStore.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       "snap-nat-ttl",
+			SnapshotIdentity: identity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       ttlStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        1024,
+		})
+		require.NoError(t, err)
+		require.True(t, ttlRecorded.LocalConsumable)
+		_, err = ttlStore.PublishCheckpoint(context.Background(), artifacts.CheckpointOwner{SandboxUID: "sb-retry", Namespace: "tenant-a"}, ttlRecorded)
+		require.NoError(t, err)
+		assert.DirExists(t, ttlStaging, "completed staging is retained for the acknowledgment window")
+		assert.Eventually(t, func() bool {
+			_, err := os.Stat(ttlStaging)
+			return errors.Is(err, os.ErrNotExist)
+		}, time.Second, 10*time.Millisecond, "the post-publish TTL must release retained native staging when no ack arrives")
 	})
 }
 

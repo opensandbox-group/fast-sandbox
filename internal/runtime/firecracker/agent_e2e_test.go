@@ -198,5 +198,7 @@ func TestDirectPullReachesStore(t *testing.T) {
 	require.True(t, ready)
 }
 
-var _ = io.Discard
-var _ = net.Listen
+var (
+	_ = io.Discard
+	_ = net.Listen
+)

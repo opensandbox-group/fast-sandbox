@@ -939,7 +939,10 @@ func (p *nativeArtifactProvider) recoverOnePublishingEntry(
 	}
 	if record.PublishedRemotely {
 		// The upload finished before the restart; the record and its pins
-		// survive until the control plane acknowledges via DeleteSnapshot.
+		// survive until the control plane acknowledges via DeleteSnapshot
+		// or the shared post-publish TTL expires.
+		release, _ := p.parent.oci.reservePublishingPinBudget(0)
+		p.parent.oci.retainPublishingPin(record.SnapshotID, staging, release)
 		return &runtimecontract.RecoveredPublishingTask{
 			Identity:         record.Identity,
 			SnapshotID:       record.SnapshotID,
@@ -1141,8 +1144,13 @@ func (p *nativeArtifactProvider) publish(
 		// are hardlinks into the image cache) with PublishedRemotely
 		// recorded, so a Fastlet restart inside the control-plane
 		// acknowledgment window reconstructs an AlreadyPublished task
-		// instead of stranding a Publishing checkpoint.
+		// instead of stranding a Publishing checkpoint. The shared
+		// retained-pin lifecycle releases staging on the DeleteSnapshot
+		// ack or the post-publish TTL, whichever comes first, so a lost
+		// acknowledgment cannot pin multi-GiB artifacts forever.
 		p.markNativePublishPublished(artifact.StagingDir)
+		release, _ := p.parent.oci.reservePublishingPinBudget(0)
+		p.parent.oci.retainPublishingPin(artifact.SnapshotID, artifact.StagingDir, release)
 	}
 
 	klog.FromContext(ctx).Info("firecracker artifact published",

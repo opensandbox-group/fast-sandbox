@@ -297,6 +297,18 @@ func (l *livePullClient) PublishImage(ctx context.Context, kind, key, dir string
 	return client.PublishImage(ctx, kind, key, dir)
 }
 
+// PreparePublishImage validates a staged artifact set and returns its final
+// identity without uploading; the service wires this path because the type
+// implements publishPreparer. Without it the native Publishing path would
+// degrade to the wait-for-Succeeded semantics even on a fully upgraded node.
+func (l *livePullClient) PreparePublishImage(ctx context.Context, kind, key, dir string) (agentpull.PublishResult, error) {
+	client, err := l.current()
+	if err != nil {
+		return agentpull.PublishResult{}, err
+	}
+	return client.PreparePublishImage(ctx, kind, key, dir)
+}
+
 // dartListenAddress derives the dart client-plane listen address from the
 // configured p2p.dart.addr base (http://127.0.0.1:8145 -> 127.0.0.1:8145).
 func dartListenAddress(dartAddr string) (string, error) {

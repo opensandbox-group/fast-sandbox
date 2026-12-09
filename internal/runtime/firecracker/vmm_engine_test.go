@@ -156,11 +156,13 @@ func (p *vmmFakeProcess) Kill() error {
 	}
 	return nil
 }
+
 func (p *vmmFakeProcess) SimulateExit() {
 	if p.exitCh != nil {
 		p.exitOnce.Do(func() { close(p.exitCh) })
 	}
 }
+
 func (p *vmmFakeProcess) Wait() error {
 	if p.block != nil {
 		<-p.block
