@@ -715,15 +715,28 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 			storageLimit = total
 		}
 	}
+	labels := make(map[string]string, len(template.Labels)+3)
+	for key, value := range template.Labels {
+		labels[key] = value
+	}
+	labels[sandboxTemplateBuildLabel] = templateLabelValue(template.Name)
+	labels[sandboxTemplateNamespaceLabel] = template.Namespace
+	labels[sandboxTemplateGenerationLabel] = strconv.FormatInt(template.Generation, 10)
+	annotations := make(map[string]string, len(template.Annotations))
+	for key, value := range template.Annotations {
+		// Build results must come from the builder, and CR bookkeeping is
+		// not Pod configuration.
+		if strings.HasPrefix(key, "sandbox.fast.io/") || key == corev1.LastAppliedConfigAnnotation {
+			continue
+		}
+		annotations[key] = value
+	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      buildPodName(template),
-			Namespace: template.Namespace,
-			Labels: map[string]string{
-				sandboxTemplateBuildLabel:      templateLabelValue(template.Name),
-				sandboxTemplateNamespaceLabel:  template.Namespace,
-				sandboxTemplateGenerationLabel: strconv.FormatInt(template.Generation, 10),
-			},
+			Name:        buildPodName(template),
+			Namespace:   template.Namespace,
+			Labels:      labels,
+			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
 			RestartPolicy:      corev1.RestartPolicyNever,
