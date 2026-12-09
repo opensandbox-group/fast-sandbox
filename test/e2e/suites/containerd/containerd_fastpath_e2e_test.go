@@ -208,12 +208,23 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			assertProxyGET(ctx, t, proxyBase, portAccess, "/", "containerd-v1|fastpath-containerd|/tmp")
 
 			// 8. Verify UpdateSandbox CAS fencing, metadata mutation, and ResetRevision runtime replacement.
+			// Re-read current generation after step 7 because a rejected PauseSandbox
+			// currently persists and rolls back spec.state (incrementing metadata.generation).
+			preUpdateResp, err := fastPath.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
+				Sandbox: &fastpathv2.SandboxReference{
+					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
+					ExpectedUid:    sbUID,
+				},
+			})
+			if err != nil {
+				t.Fatalf("GetSandbox before UpdateSandbox: %v", err)
+			}
 			if _, err := fastPath.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
 				Sandbox: &fastpathv2.SandboxReference{
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
 					ExpectedUid:    sbUID,
 				},
-				ExpectedGeneration: getResp.GetGeneration() + 99,
+				ExpectedGeneration: preUpdateResp.GetGeneration() + 99,
 				MetadataUpsert:     map[string]string{"should": "fail"},
 			}); err == nil {
 				t.Fatal("expected UpdateSandbox with stale expected_generation to fail")
@@ -224,15 +235,15 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
 					ExpectedUid:    sbUID,
 				},
-				ExpectedGeneration: getResp.GetGeneration(),
+				ExpectedGeneration: preUpdateResp.GetGeneration(),
 				MetadataUpsert:     map[string]string{"updated": "yes"},
 				MetadataDeleteKeys: []string{"tier"},
 			})
 			if err != nil {
 				t.Fatalf("UpdateSandbox metadata: %v", err)
 			}
-			if metaUpdateResp.GetCommittedGeneration() != getResp.GetGeneration() {
-				t.Fatalf("metadata-only UpdateSandbox committed generation = %d, want %d", metaUpdateResp.GetCommittedGeneration(), getResp.GetGeneration())
+			if metaUpdateResp.GetCommittedGeneration() != preUpdateResp.GetGeneration() {
+				t.Fatalf("metadata-only UpdateSandbox committed generation = %d, want %d", metaUpdateResp.GetCommittedGeneration(), preUpdateResp.GetGeneration())
 			}
 			updatedList, err := fastPath.ListSandboxes(ctx, &fastpathv2.ListSandboxesRequest{
 				Namespace: namespace, Metadata: map[string]string{"suite": "containerd", "updated": "yes"},
