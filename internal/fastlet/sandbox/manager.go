@@ -230,10 +230,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		createDeletePending:    make(map[string]bool),
 		snapshots:              make(map[string]*snapshotTask),
 	}
-	if manager.actionManager != nil {
-		manager.actionManager.SetChangeNotifier(manager.actionStateChanged)
-		manager.actionManager.SetTerminalFailureCallback(manager.handleActionTerminalFailure)
-	}
+	manager.wireActionManager()
 	return manager, nil
 }
 

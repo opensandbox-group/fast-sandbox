@@ -346,6 +346,7 @@ func (s *sandboxState) unlockOperations() { s.op <- struct{}{} }
 type handlerObservation struct {
 	instanceID string
 	err        error
+	native     bool
 }
 
 type Manager struct {
@@ -377,6 +378,8 @@ type Manager struct {
 	notify            func(string)
 	terminalFailureMu sync.RWMutex
 	onTerminalFailure func(sandboxUID string, attachment Attachment, handlerName, message string)
+	nativeMu          sync.RWMutex
+	nativeResolver    func(ctx context.Context, identity fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error)
 }
 
 func NewManager(handlers []apiv1alpha2.ActionHandler, caller Caller) (*Manager, error) {
@@ -458,6 +461,47 @@ func (m *Manager) SetTerminalFailureCallback(fn func(sandboxUID string, attachme
 	m.terminalFailureMu.Lock()
 	m.onTerminalFailure = fn
 	m.terminalFailureMu.Unlock()
+}
+
+// SetNativeAttachmentResolver configures the owner-scoped runtime resolver for v2 Handlers advertising nativeAttachment.
+func (m *Manager) SetNativeAttachmentResolver(fn func(ctx context.Context, identity fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error)) {
+	m.nativeMu.Lock()
+	m.nativeResolver = fn
+	m.nativeMu.Unlock()
+}
+
+func (m *Manager) nativeAttachmentResolver() func(context.Context, fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+	m.nativeMu.RLock()
+	defer m.nativeMu.RUnlock()
+	return m.nativeResolver
+}
+
+func (m *Manager) resolveNativeAttachment(ctx context.Context, attachment Attachment, maxWait, denom time.Duration) (*actionapi.NativeAttachment, error) {
+	resolver := m.nativeAttachmentResolver()
+	if m.APIVersion() != actionapi.APIVersionV2 || !ownerFromAttachment(attachment).Valid() {
+		return nil, errors.New("native attachment requires a valid Actions v2 owner")
+	} else if resolver == nil {
+		return nil, errors.New("runtime does not support native attachments")
+	}
+	budget := maxWait
+	if d, ok := ctx.Deadline(); ok && time.Until(d) > 0 {
+		budget = min(budget, max(time.Until(d)/denom, time.Millisecond))
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	nat, err := resolver(resolveCtx, fastletapi.SandboxIdentity{
+		SandboxUID: attachment.SandboxUID, Name: attachment.SandboxName, Namespace: attachment.Namespace,
+		FastletPodUID: attachment.FastletPodUID, RuntimeInstanceID: attachment.RuntimeInstanceID,
+		InstanceGeneration: attachment.InstanceGeneration, AssignmentAttempt: attachment.AssignmentAttempt, RouteGeneration: attachment.RouteGeneration,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if nat == nil || nat.NetNSPath == "" || nat.NetNSInode == 0 || nat.GuestIP == "" ||
+		nat.VsockUDSPath == "" || nat.VsockUDSDev == 0 || nat.VsockUDSInode == 0 || nat.VsockCID < 3 || nat.VsockCID == ^uint32(0) {
+		return nil, errors.New("runtime returned incomplete native attachment")
+	}
+	return nat, nil
 }
 
 func (m *Manager) notifyTerminalFailure(sandboxUID string, attachment Attachment, handlerName, message string) {
@@ -587,14 +631,14 @@ func (m *Manager) probeHandlers(ctx context.Context) []handlerProbeResult {
 		status, err := m.caller.Status(probeCtx, handler.TargetHTTPPort, m.apiVersion)
 		cancel()
 		if err == nil {
-			err = m.validateHandlerStatus(status)
+			err = m.validateHandlerStatus(handler, status)
 		}
 		results = append(results, handlerProbeResult{handler: handler, status: status, err: err})
 	}
 	return results
 }
 
-func (m *Manager) validateHandlerStatus(status actionapi.HandlerStatus) error {
+func (m *Manager) validateHandlerStatus(handler apiv1alpha2.ActionHandler, status actionapi.HandlerStatus) error {
 	switch {
 	case status.APIVersion != m.apiVersion:
 		return fmt.Errorf("Action Handler apiVersion %q does not match configured %q", status.APIVersion, m.apiVersion)
@@ -602,6 +646,12 @@ func (m *Manager) validateHandlerStatus(status actionapi.HandlerStatus) error {
 		return errors.New("Action Handler is not ready")
 	case m.apiVersion == actionapi.APIVersionV2 && !status.OwnerStatus:
 		return errors.New("Action Handler does not support owner-aware Actions v2")
+	case status.NativeAttachment && m.apiVersion != actionapi.APIVersionV2:
+		return errors.New("nativeAttachment requires Actions v2")
+	case status.NativeAttachment && !m.subscribes(handler.Name, actionapi.LifecycleHookRuntimeReady):
+		return errors.New("nativeAttachment requires sandbox.runtime-ready hook subscription")
+	case status.NativeAttachment && m.nativeAttachmentResolver() == nil:
+		return errors.New("runtime does not provide native attachments")
 	default:
 		return nil
 	}
@@ -658,12 +708,20 @@ func (m *Manager) probe(ctx context.Context) {
 		states = append(states, state)
 	}
 	handlerRecovered := make(map[string]bool, len(results))
-	for _, result := range results {
+	for i := range results {
+		result := &results[i]
 		prev, hadPrev := m.observed[result.handler.Name]
+		if result.err == nil && hadPrev && prev.instanceID != "" && prev.instanceID == result.status.InstanceID && prev.native != result.status.NativeAttachment {
+			result.err = errors.New("Action Handler changed nativeAttachment without rotating instanceId")
+		}
 		if result.err == nil && (!hadPrev || prev.err != nil || prev.instanceID != result.status.InstanceID) {
 			handlerRecovered[result.handler.Name] = true
 		}
-		m.observed[result.handler.Name] = handlerObservation{instanceID: result.status.InstanceID, err: result.err}
+		obs := handlerObservation{instanceID: prev.instanceID, native: prev.native, err: result.err}
+		if result.err == nil {
+			obs = handlerObservation{instanceID: result.status.InstanceID, native: result.status.NativeAttachment}
+		}
+		m.observed[result.handler.Name] = obs
 		if result.err != nil {
 			ready = false
 			if message == "" {
@@ -1034,7 +1092,7 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	if handler.Exec != nil {
 		return m.setExecBinding(ctx, state, handler, generation, attachment, input, sensitiveInput, digest, replayHooks)
 	}
-	instanceID, err := m.handlerInstance(handlerName)
+	instanceID, wantNative, err := m.handlerCapabilities(handlerName)
 	state.mu.Lock()
 	binding := state.bindings[handlerName]
 	if binding == nil {
@@ -1051,8 +1109,17 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 		state.mu.Unlock()
 		return err
 	}
-	request := buildRequest(actionapi.OperationSetBinding, stableInvocationID(actionapi.OperationSetBinding, handlerName, instanceID, generation, attachment, digest, ""), generation, attachment)
+	request := buildRequest(actionapi.OperationSetBinding, stableInvocationID(actionapi.OperationSetBinding, handlerName, instanceID, generation, attachment, digest, capabilityExtra("", wantNative)), generation, attachment)
 	request.Binding = &actionapi.BindingPayload{Input: input}
+	if wantNative && input != nil {
+		nat, natErr := m.resolveNativeAttachment(ctx, attachment, 500*time.Millisecond, 4)
+		if m.stateObsolete(state, generation, attachment.ID) || m.handlerChanged(handlerName, instanceID, wantNative) {
+			return errors.New("SetBinding belongs to an obsolete Sandbox or Handler revision")
+		}
+		if natErr == nil {
+			request.Attachment.Native = nat
+		}
+	}
 	invokeStarted := time.Now()
 	invokeErr := m.caller.Invoke(ctx, handler.TargetHTTPPort, request)
 	klog.Infof("fastlet action invoke: sandbox=%s op=set_binding handler=%s gen=%d took=%dms result=%s",
@@ -1069,7 +1136,7 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 		state.mu.Unlock()
 		return invokeErr
 	}
-	if current, currentErr := m.handlerInstance(handlerName); currentErr != nil || current != instanceID {
+	if m.handlerChanged(handlerName, instanceID, wantNative) {
 		state.mu.Lock()
 		setBindingStatus(binding, apiv1alpha2.ActionPending, "Handler instance changed while SetBinding was in flight")
 		state.mu.Unlock()
@@ -1085,6 +1152,7 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	if input != nil {
 		binding.input = *input
 	}
+	replayHooks = replayHooks || binding.handlerInstanceID == "" || binding.handlerInstanceID != instanceID || binding.attachmentID != attachment.ID
 	binding.digest = digest
 	binding.appliedGeneration = generation
 	binding.attachmentID = attachment.ID
@@ -1092,12 +1160,6 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	binding.status.AppliedInputDigest = digest
 	if replayHooks {
 		binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
-	} else {
-		for _, checkpoint := range state.reachedHooks {
-			if m.subscribes(handlerName, checkpoint.Name) {
-				binding.appliedHooks[checkpoint.Name] = checkpoint.Sequence
-			}
-		}
 	}
 	m.refreshBindingStatusLocked(state, handlerName, binding)
 	state.mu.Unlock()
@@ -1109,7 +1171,7 @@ func (m *Manager) invokeHook(ctx context.Context, state *sandboxState, handlerNa
 	if handler.Exec != nil {
 		return m.invokeExecHook(ctx, state, handler, generation, attachment, checkpoint)
 	}
-	instanceID, err := m.handlerInstance(handlerName)
+	instanceID, wantNative, err := m.handlerCapabilities(handlerName)
 	if err != nil {
 		return err
 	}
@@ -1121,9 +1183,22 @@ func (m *Manager) invokeHook(ctx context.Context, state *sandboxState, handlerNa
 	}
 	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
 	state.mu.Unlock()
-	extra := fmt.Sprintf("%s/%d", checkpoint.Name, checkpoint.Sequence)
+	extra := capabilityExtra(fmt.Sprintf("%s/%d", checkpoint.Name, checkpoint.Sequence), wantNative)
 	request := buildRequest(actionapi.OperationLifecycleHook, stableInvocationID(actionapi.OperationLifecycleHook, handlerName, instanceID, generation, attachment, binding.digest, extra), generation, attachment)
 	request.Hook = &actionapi.LifecycleHookPayload{Name: checkpoint.Name, Sequence: checkpoint.Sequence}
+	if wantNative && checkpoint.Name == actionapi.LifecycleHookRuntimeReady {
+		nat, natErr := m.resolveNativeAttachment(ctx, attachment, 2*time.Second, 2)
+		if m.stateObsolete(state, generation, attachment.ID) || m.handlerChanged(handlerName, instanceID, wantNative) {
+			return errors.New("Lifecycle Hook belongs to an obsolete Sandbox or Handler revision")
+		}
+		if natErr != nil {
+			state.mu.Lock()
+			setBindingStatus(binding, apiv1alpha2.ActionFailed, natErr.Error())
+			state.mu.Unlock()
+			return natErr
+		}
+		request.Attachment.Native = nat
+	}
 	invokeStarted := time.Now()
 	invokeErr := m.caller.Invoke(ctx, handler.TargetHTTPPort, request)
 	klog.Infof("fastlet action invoke: sandbox=%s op=hook handler=%s hook=%s/%d gen=%d took=%dms result=%s",
@@ -1140,7 +1215,7 @@ func (m *Manager) invokeHook(ctx context.Context, state *sandboxState, handlerNa
 		state.mu.Unlock()
 		return invokeErr
 	}
-	if current, currentErr := m.handlerInstance(handlerName); currentErr != nil || current != instanceID {
+	if m.handlerChanged(handlerName, instanceID, wantNative) {
 		state.mu.Lock()
 		setBindingStatus(binding, apiv1alpha2.ActionPending, "Handler instance changed while lifecycle Hook was in flight")
 		state.mu.Unlock()
@@ -1725,17 +1800,40 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 	state.mu.Unlock()
 }
 
+func capabilityExtra(base string, wantNative bool) string {
+	if !wantNative {
+		return base
+	}
+	return strings.TrimPrefix(base+"/native", "/")
+}
+
+func (m *Manager) handlerChanged(name, instanceID string, wantNative bool) bool {
+	current, currentNative, err := m.handlerCapabilities(name)
+	return err != nil || current != instanceID || currentNative != wantNative
+}
+
+func (m *Manager) stateObsolete(state *sandboxState, generation int64, attachmentID string) bool {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	return state.terminating || state.desiredGeneration != generation || state.attachment.ID != attachmentID
+}
+
 func (m *Manager) handlerInstance(name string) (string, error) {
+	id, _, err := m.handlerCapabilities(name)
+	return id, err
+}
+
+func (m *Manager) handlerCapabilities(name string) (string, bool, error) {
 	m.mu.RLock()
 	observation, found := m.observed[name]
 	m.mu.RUnlock()
 	if !found || observation.err != nil || observation.instanceID == "" {
 		if found && observation.err != nil {
-			return "", fmt.Errorf("action Handler %s is unavailable: %w", name, observation.err)
+			return "", false, fmt.Errorf("action Handler %s is unavailable: %w", name, observation.err)
 		}
-		return "", fmt.Errorf("action Handler %s has not reported Ready", name)
+		return "", false, fmt.Errorf("action Handler %s has not reported Ready", name)
 	}
-	return observation.instanceID, nil
+	return observation.instanceID, observation.native, nil
 }
 
 func (m *Manager) subscribes(handlerName string, hook actionapi.LifecycleHook) bool {

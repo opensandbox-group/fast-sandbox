@@ -52,6 +52,7 @@ type BackendConfig struct {
 	Stat                        func(string) (os.FileInfo, error)
 	KillProcess                 func(pid int) error
 	ProbeProcess                func(pid int) error
+	CaptureProcessIdentity      func(ctx context.Context, socketPath string, pid int) (string, error)
 	CheckStorage                func(context.Context, string) error
 	AgentClient                 AgentClient
 	RunFSBVM                    FSBVMCommandRunner
@@ -185,6 +186,7 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		Stat:                   cfg.Stat,
 		KillProcess:            cfg.KillProcess,
 		ProbeProcess:           cfg.ProbeProcess,
+		CaptureProcessIdentity: cfg.CaptureProcessIdentity,
 		SnapshotFree:           cfg.SnapshotFree,
 		SnapshotCapacityWait:   cfg.SnapshotCapacityWait,
 		TriggerImageGC:         services.TriggerImageGC,
@@ -213,6 +215,7 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		Store:                   instanceStore,
 		VMM:                     vmmEngine,
 		VMMState:                vmmEngine,
+		VMMNative:               vmmEngine,
 		GuestInfra:              infraAdapter,
 		RestoreInfra:            infraAdapter,
 		StateMover:              wrapFirecrackerStateMover(cfg.StateMover, fcCfg.StateRoot, ociRoot),

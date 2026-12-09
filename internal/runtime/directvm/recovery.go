@@ -235,6 +235,17 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 	if err != nil {
 		return recoveredEntry{}, err
 	}
+	if record.Phase == InstancePhaseStarting && record.VMMProcessID == "" {
+		pid := obs.PID
+		if pid <= 0 {
+			pid = record.PID
+		}
+		procID, capErr := c.captureV2ProcessIdentity(ctx, record, pid)
+		if capErr != nil {
+			return c.holdFencedAttemptLocked(ctx, record, obs, fmt.Errorf("capture VMM process identity: %w", capErr))
+		}
+		record.VMMProcessID = procID
+	}
 	if record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || (obs.PID > 0 && record.PID != obs.PID) {
 		c.completePendingPlatformStateImport(ctx, &record)
 		record.Phase = InstancePhaseRunning
@@ -374,6 +385,17 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 		if !obs.BootVerified || obs.CaptureInFlight {
 			return fmt.Errorf("%w: sandbox %s boot not yet verified", ErrRecoveryRequired, identity.SandboxUID)
 		}
+		if record.Phase == InstancePhaseStarting && record.VMMProcessID == "" {
+			pid := obs.PID
+			if pid <= 0 {
+				pid = record.PID
+			}
+			procID, capErr := c.captureV2ProcessIdentity(ctx, record, pid)
+			if capErr != nil {
+				return fmt.Errorf("capture sandbox %s VMM process identity: %w", identity.SandboxUID, capErr)
+			}
+			record.VMMProcessID = procID
+		}
 		if err := c.restoreProtectionLocked(ctx, &record); err != nil {
 			return err
 		}
@@ -423,6 +445,7 @@ func (c *Coordinator) commitExitedTerminalFailureLocked(ctx context.Context, rec
 	record.Phase = InstancePhaseTerminalFailed
 	record.FailureMessage = message
 	record.PID = 0
+	record.VMMProcessID = ""
 	record.RecoveryRequired = false
 	record.BootRecoveryPending = false
 	record.CaptureFenced = false

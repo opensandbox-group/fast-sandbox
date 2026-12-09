@@ -10,6 +10,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
 	infracontract "fast-sandbox/internal/infra/contract"
+	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -198,6 +199,7 @@ type InstanceRecord struct {
 	Allocation                 fastletapi.RuntimeAllocation        `json:"allocation"`
 	CgroupPath                 string                              `json:"cgroupPath,omitempty"`
 	PID                        int                                 `json:"pid,omitempty"`
+	VMMProcessID               string                              `json:"vmmProcessId,omitempty"`
 	CreatedAt                  int64                               `json:"createdAt"`
 	UserProcessStartedAt       time.Time                           `json:"userProcessStartedAt,omitempty"`
 	UserProcessStartSource     fastletapi.UserProcessStartSource   `json:"userProcessStartSource,omitempty"`
@@ -312,6 +314,14 @@ type VMMState interface {
 	Capture(ctx context.Context, spec CaptureSpec) (BootArtifact, error)
 	RecoverCapture(ctx context.Context, vm VMRef) error
 	Restore(ctx context.Context, spec VMStartSpec, state VMStateFiles) error
+}
+
+// VMMNativeAttachment is the optional engine extension for capturing VMM
+// process identity at Actions v2 launch/adoption and resolving verified host
+// netns and virtio-vsock descriptors.
+type VMMNativeAttachment interface {
+	CaptureProcessIdentity(ctx context.Context, vm VMRef, pid int) (string, error)
+	ResolveNativeAttachment(ctx context.Context, vm VMRef, pid int, expectedProcessID string, slot *fastletnetwork.Slot) (*actionapi.NativeAttachment, error)
 }
 
 // NetworkManager is the narrow network slot contract satisfied by

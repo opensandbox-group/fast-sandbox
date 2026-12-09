@@ -32,11 +32,12 @@ func detachCleanupContext(ctx context.Context) (context.Context, context.CancelF
 // Compile-time assertions that Coordinator satisfies the FSEP-0006 outer
 // contracts defined in internal/runtime/contract.
 var (
-	_ runtimecontract.SandboxRuntime         = (*Coordinator)(nil)
-	_ runtimecontract.AccessProvider         = (*Coordinator)(nil)
-	_ runtimecontract.SnapshotCapability     = (*Coordinator)(nil)
-	_ runtimecontract.RecoveryReconciler     = (*Coordinator)(nil)
-	_ runtimecontract.TerminalFailureHandler = (*Coordinator)(nil)
+	_ runtimecontract.SandboxRuntime           = (*Coordinator)(nil)
+	_ runtimecontract.AccessProvider           = (*Coordinator)(nil)
+	_ runtimecontract.NativeAttachmentProvider = (*Coordinator)(nil)
+	_ runtimecontract.SnapshotCapability       = (*Coordinator)(nil)
+	_ runtimecontract.RecoveryReconciler       = (*Coordinator)(nil)
+	_ runtimecontract.TerminalFailureHandler   = (*Coordinator)(nil)
 )
 
 // Config wires the pluggable artifact, storage, persistence, shared-resource,
@@ -57,6 +58,7 @@ type Config struct {
 	Store        InstanceStore
 	VMM          VMM
 	VMMState     VMMState
+	VMMNative    VMMNativeAttachment
 
 	Network      NetworkManager
 	Cgroups      CgroupManager
@@ -104,6 +106,7 @@ type Coordinator struct {
 	store        InstanceStore
 	vmm          VMM
 	vmmState     VMMState
+	vmmNative    VMMNativeAttachment
 
 	network      NetworkManager
 	cgroups      CgroupManager
@@ -183,6 +186,7 @@ func New(cfg Config) (*Coordinator, error) {
 		store:                   cfg.Store,
 		vmm:                     cfg.VMM,
 		vmmState:                cfg.VMMState,
+		vmmNative:               cfg.VMMNative,
 		network:                 cfg.Network,
 		cgroups:                 cfg.Cgroups,
 		infra:                   cfg.Infra,
@@ -222,6 +226,9 @@ func (c *Coordinator) Backend() runtimecontract.Backend {
 	}
 	if c.vmmState != nil {
 		caps.Snapshots = c
+	}
+	if c.vmmNative != nil {
+		caps.NativeAttachment = c
 	}
 	return runtimecontract.Backend{
 		Runtime:      c,

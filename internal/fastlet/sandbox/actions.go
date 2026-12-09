@@ -112,6 +112,36 @@ func desiredActionInputs(bindings []fastletapi.ActionBindingInput) []fastletacti
 	return desired
 }
 
+func (m *SandboxManager) wireActionManager() {
+	if m.actionManager == nil {
+		return
+	}
+	m.actionManager.SetChangeNotifier(m.actionStateChanged)
+	m.actionManager.SetTerminalFailureCallback(m.handleActionTerminalFailure)
+	if m.caps.NativeAttachment != nil {
+		m.actionManager.SetNativeAttachmentResolver(m.resolveNativeAttachment)
+	}
+}
+
+func (m *SandboxManager) nativeAttachmentAllowed(identity fastletapi.SandboxIdentity) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	metadata := m.sandboxes[identity.SandboxUID]
+	return metadata != nil && validateIdentityFence(m.fastletPodUID, metadata, identity) == nil &&
+		runtimecontract.SameRuntimeIdentity(metadata.Config.Identity, identity) && m.runtimeWorkAllowedLocked(metadata)
+}
+
+func (m *SandboxManager) resolveNativeAttachment(ctx context.Context, identity fastletapi.SandboxIdentity) (*actionapi.NativeAttachment, error) {
+	if m.caps.NativeAttachment == nil || !m.nativeAttachmentAllowed(identity) {
+		return nil, errors.New("Sandbox runtime is not active for this owner identity")
+	}
+	nat, err := m.caps.NativeAttachment.ResolveNativeAttachment(ctx, identity)
+	if err == nil && !m.nativeAttachmentAllowed(identity) {
+		return nil, errors.New("Sandbox runtime ceased to be active during native attachment resolution")
+	}
+	return nat, err
+}
+
 func actionAttachment(metadata *SandboxMetadata) fastletaction.Attachment {
 	identity := metadata.Config.Identity
 	network := metadata.Allocation.Network

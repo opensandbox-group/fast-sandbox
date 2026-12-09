@@ -79,6 +79,7 @@ type VMMEngineConfig struct {
 	KillProcess            func(pid int) error
 	ProbeProcess           func(pid int) error
 	SocketPeerPID          func(ctx context.Context, socketPath string) (int, error)
+	CaptureProcessIdentity func(ctx context.Context, socketPath string, pid int) (string, error)
 	SnapshotFree           func(string) int64
 	SnapshotCapacityWait   time.Duration
 	TriggerImageGC         func()

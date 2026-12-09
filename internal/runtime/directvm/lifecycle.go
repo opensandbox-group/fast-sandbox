@@ -114,7 +114,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	}
 
 	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.
-	obs, err := c.launchAndVerifyLocked(ctx, record, prepared, res)
+	obs, procID, err := c.launchAndVerifyLocked(ctx, record, prepared, res)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +127,7 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	// Step 9: Commit Running after verification and platform-state import.
 	record.Phase = InstancePhaseRunning
 	record.PID = obs.PID
+	record.VMMProcessID = procID
 	record.UserProcessStartedAt = c.now()
 	record.UserProcessStartSource = fastletapi.UserProcessStartRuntimeDirect
 	if err := c.store.Commit(ctx, record); err != nil {
@@ -226,11 +227,11 @@ func (c *Coordinator) launchAndVerifyLocked(
 	record InstanceRecord,
 	prepared PreparedBoot,
 	res preparedResources,
-) (VMObservation, error) {
+) (VMObservation, string, error) {
 	if !prepared.Boot.Kind.IsRestore() && c.guestInfra != nil && res.preparedInfra != nil && len(res.preparedInfra.Mounts) > 0 {
 		if err := c.guestInfra.DeliverOffline(ctx, record.Attempt, res.disk, *res.preparedInfra); err != nil {
 			c.rollbackPreLaunch(ctx, record, res)
-			return VMObservation{}, err
+			return VMObservation{}, "", err
 		}
 	}
 
@@ -250,19 +251,24 @@ func (c *Coordinator) launchAndVerifyLocked(
 	}
 	if launchErr != nil {
 		c.rollbackPostLaunch(ctx, record)
-		return VMObservation{}, launchErr
+		return VMObservation{}, "", launchErr
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, prepared.Boot)
 	if inspectErr != nil || obs.State != VMProcessRunning || !obs.BootVerified {
 		c.rollbackPostLaunch(ctx, record)
 		if inspectErr != nil {
-			return VMObservation{}, fmt.Errorf("verify sandbox %s boot: %w", record.Config.Identity.SandboxUID, inspectErr)
+			return VMObservation{}, "", fmt.Errorf("verify sandbox %s boot: %w", record.Config.Identity.SandboxUID, inspectErr)
 		}
-		return VMObservation{}, fmt.Errorf("sandbox %s boot not verified (state=%s, verified=%t): %s",
+		return VMObservation{}, "", fmt.Errorf("sandbox %s boot not verified (state=%s, verified=%t): %s",
 			record.Config.Identity.SandboxUID, obs.State, obs.BootVerified, obs.Message)
 	}
-	return obs, nil
+	procID, capErr := c.captureV2ProcessIdentity(ctx, record, obs.PID)
+	if capErr != nil {
+		c.rollbackPostLaunch(ctx, record)
+		return VMObservation{}, "", fmt.Errorf("capture sandbox %s VMM process identity: %w", record.Config.Identity.SandboxUID, capErr)
+	}
+	return obs, procID, nil
 }
 
 func (c *Coordinator) ensureExistingLocked(ctx context.Context, existing InstanceRecord, requested fastletapi.RuntimeSandboxConfig) (*runtimecontract.Sandbox, error) {
@@ -284,9 +290,20 @@ func (c *Coordinator) ensureExistingLocked(ctx context.Context, existing Instanc
 
 	obs, inspectErr := c.vmm.Inspect(ctx, existing.Attempt, bootParamsForRecord(existing))
 	if existing.Phase == InstancePhaseStarting && inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified && !existing.RecoveryRequired && !existing.BootRecoveryPending && !existing.CaptureFenced {
+		pid := obs.PID
+		if pid <= 0 {
+			pid = existing.PID
+		}
+		if existing.VMMProcessID == "" {
+			procID, capErr := c.captureV2ProcessIdentity(ctx, existing, pid)
+			if capErr != nil {
+				return nil, fmt.Errorf("capture sandbox %s VMM process identity: %w", existing.Config.Identity.SandboxUID, capErr)
+			}
+			existing.VMMProcessID = procID
+		}
 		c.completePendingPlatformStateImport(ctx, &existing)
 		existing.Phase = InstancePhaseRunning
-		existing.PID = obs.PID
+		existing.PID = pid
 		if existing.UserProcessStartedAt.IsZero() {
 			existing.UserProcessStartedAt = c.now()
 			existing.UserProcessStartSource = fastletapi.UserProcessStartRuntimeDirect
@@ -517,6 +534,7 @@ func (c *Coordinator) teardownRecord(
 	if retainTerminal {
 		record.ResourcesReleased = true
 		record.PID = 0
+		record.VMMProcessID = ""
 		record.Allocation = fastletapi.RuntimeAllocation{}
 		return c.store.Commit(ctx, *record)
 	}

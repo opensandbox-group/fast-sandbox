@@ -95,8 +95,20 @@ type NetworkAttachment struct {
 	HostVeth    string `json:"hostVeth,omitempty"`
 }
 
+// NativeAttachment carries verified, owner-scoped Linux runtime descriptors for v2 Handlers advertising nativeAttachment.
+type NativeAttachment struct {
+	NetNSPath     string `json:"netnsPath"`
+	NetNSInode    uint64 `json:"netnsInode,string"`
+	GuestIP       string `json:"guestIp"`
+	VsockUDSPath  string `json:"vsockUdsPath"`
+	VsockUDSDev   uint64 `json:"vsockUdsDev,string"`
+	VsockUDSInode uint64 `json:"vsockUdsInode,string"`
+	VsockCID      uint32 `json:"vsockCid"`
+}
+
 type Attachment struct {
 	Network NetworkAttachment `json:"network"`
+	Native  *NativeAttachment `json:"native,omitempty"`
 }
 
 // BindingPayload uses pointer presence deliberately. A non-nil Input sets the
@@ -173,4 +185,6 @@ type HandlerStatus struct {
 	// false: template snapshots export nothing and clones carry no
 	// template-borne state.
 	TemplateStateExport bool `json:"templateStateExport,omitempty"`
+	// NativeAttachment requests verified host netns and vsock descriptors on SET_BINDING (best-effort) and sandbox.runtime-ready (required); Handlers must rotate instanceId whenever this capability changes.
+	NativeAttachment bool `json:"nativeAttachment,omitempty"`
 }
