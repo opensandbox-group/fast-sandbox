@@ -949,8 +949,9 @@ func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t 
 		require.ErrorContains(t, err, "blob digest/size mismatch")
 	})
 
-	t.Run("inherited-local-cache-uses-metadata-on-verified-staging-and-sha256-on-prepare-and-push", func(t *testing.T) {
+	t.Run("inherited-local-cache-verifies-unattested-sha256-and-excludes-config", func(t *testing.T) {
 		defaultConfirmedRemoteBlobCache.Reset()
+		defaultVerifiedLocalBlobCache.Reset()
 		dir := localPairFixture(t)
 		layerData := []byte("snapshot data")
 		layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
@@ -964,20 +965,18 @@ func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t 
 		require.NoError(t, os.MkdirAll(filepath.Dir(cachedPath), 0o700))
 		require.NoError(t, os.WriteFile(cachedPath, []byte("CORRUPTED!!!!"), 0o600))
 
-		// PreparePublish (full verification / crash recovery) still hashes localBlobCacheDir.
+		// Both PreparePublish and PreparePublishVerifiedStaging must reject an
+		// unattested same-sized corrupted file in localBlobCacheDir via SHA-256.
 		preparedFull, err := PreparePublish(ctx, dir, host+"/ns/parent:child-full", []byte(`{}`), nil, localCache)
 		require.NoError(t, err)
-		require.False(t, preparedFull.LocalConsumable, "PreparePublish must still fail SHA-256 verification on corrupted local cache entry")
+		require.False(t, preparedFull.LocalConsumable, "PreparePublish must fail SHA-256 verification on corrupted local cache entry")
 
-		// PreparePublishVerifiedStaging uses metadata-only check on localBlobCacheDir,
-		// deferring full SHA-256 verification to PushPrepared.
 		preparedFast, err := PreparePublishVerifiedStaging(ctx, dir, host+"/ns/parent:child-fast", []byte(`{}`), nil, localCache)
 		require.NoError(t, err)
-		require.True(t, preparedFast.LocalConsumable)
-		require.Equal(t, []string{layerDesc.Digest.String()}, preparedFast.Published.RequiredLocalBlobs)
+		require.False(t, preparedFast.LocalConsumable, "PreparePublishVerifiedStaging must fail SHA-256 verification on unattested corrupted local cache entry")
 		require.Error(t, PushPrepared(ctx, preparedFast, dir, nil), "PushPrepared must refuse to upload corrupted local cache entry")
 
-		// Wrong size or symlink in localBlobCacheDir is rejected even on PreparePublishVerifiedStaging.
+		// Wrong size in localBlobCacheDir is rejected.
 		require.NoError(t, os.WriteFile(cachedPath, []byte("short"), 0o600))
 		preparedBadSize, err := PreparePublishVerifiedStaging(ctx, dir, host+"/ns/parent:child-size", []byte(`{}`), nil, localCache)
 		require.NoError(t, err)

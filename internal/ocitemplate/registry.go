@@ -304,8 +304,9 @@ func PreparePublish(ctx context.Context, dir, destination string, metadata []byt
 
 // PreparePublishVerifiedStaging matches PreparePublish for private staging dirs
 // freshly hashed by fsb-vm pack, checking regular-file type and size only for
-// staging blobs and localBlobCacheDir layers; PreparePublish and PushPrepared
-// uploads remain SHA-256 digest-verified.
+// staging blobs and process-verified localBlobCacheDir inodes; unattested
+// localBlobCacheDir files, PreparePublish, and PushPrepared uploads remain
+// SHA-256 digest-verified.
 func PreparePublishVerifiedStaging(ctx context.Context, dir, destination string, metadata []byte, credentials CredentialFunc, localBlobCacheDir string, options ...RepositoryOption) (*PreparedPublish, error) {
 	return preparePublish(ctx, dir, destination, metadata, credentials, localBlobCacheDir, true, false, options...)
 }
@@ -791,8 +792,12 @@ func classifyPublishBlobs(
 	var pending []pendingBlobProbe
 	for i, item := range descriptors {
 		blobPath := filepath.Join(dir, "blobs/sha256", item.desc.Digest.Encoded())
-		verifyErr := verifyStagingBlob(blobPath, item.desc, verifyStagingDigest)
+		info, verifyErr := verifyStagingBlob(blobPath, item.desc, verifyStagingDigest)
 		if verifyErr == nil {
+			// Record staging blob inode provenance so chained snapshots that
+			// later inherit this hard-linked layer from localBlobCacheDir avoid
+			// re-hashing the same immutable file.
+			defaultVerifiedLocalBlobCache.Record(info, item.desc)
 			outcomes[i] = blobProbeOutcome{consumable: true}
 			continue
 		}
@@ -809,7 +814,7 @@ func classifyPublishBlobs(
 		}
 		// Only layer descriptors are tracked and pinned in cache-checkpoint;
 		// a non-layer (config) missing from staging cannot rely on localBlobCacheDir.
-		if !verifyStagingDigest && item.isLayer && hasValidLocalBlobMeta(localBlobCacheDir, item.desc) {
+		if !verifyStagingDigest && item.isLayer && hasVerifiedLocalBlob(localBlobCacheDir, item.desc) {
 			outcomes[i] = blobProbeOutcome{consumable: true, requiresLocal: true}
 			continue
 		}
@@ -818,11 +823,11 @@ func classifyPublishBlobs(
 	return outcomes, pending, nil
 }
 
-func verifyStagingBlob(path string, desc oci.Descriptor, verifyDigest bool) error {
+func verifyStagingBlob(path string, desc oci.Descriptor, verifyDigest bool) (os.FileInfo, error) {
 	if verifyDigest {
-		return verifyLocalBlobFile(path, desc)
+		return verifyLocalBlobFileInfo(path, desc)
 	}
-	return verifyLocalBlobMeta(path, desc)
+	return statLocalBlob(path, desc)
 }
 
 func probePendingBlobs(
@@ -934,48 +939,61 @@ func statLocalBlob(path string, desc oci.Descriptor) (os.FileInfo, error) {
 	return linfo, nil
 }
 
-func verifyLocalBlobMeta(path string, desc oci.Descriptor) error {
-	_, err := statLocalBlob(path, desc)
-	return err
-}
-
-func verifyLocalBlobFile(path string, desc oci.Descriptor) error {
+func verifyLocalBlobFileInfo(path string, desc oci.Descriptor) (os.FileInfo, error) {
 	linfo, err := statLocalBlob(path, desc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !os.SameFile(linfo, info) || !info.Mode().IsRegular() || info.Size() != desc.Size {
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return nil, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
 	verifier := desc.Digest.Verifier()
 	n, err := io.Copy(verifier, file)
 	if err != nil || n != desc.Size || !verifier.Verified() {
-		return fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
+		return nil, fmt.Errorf("blob digest/size mismatch: %s", desc.Digest)
 	}
-	return nil
+	return info, nil
 }
 
-func hasValidLocalBlobMeta(localBlobCacheDir string, desc oci.Descriptor) bool {
+func hasVerifiedLocalBlob(localBlobCacheDir string, desc oci.Descriptor) bool {
 	if localBlobCacheDir == "" {
 		return false
 	}
-	return verifyLocalBlobMeta(filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded()), desc) == nil
+	path := filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded())
+	linfo, err := statLocalBlob(path, desc)
+	if err != nil {
+		return false
+	}
+	if defaultVerifiedLocalBlobCache.Has(linfo, desc) {
+		return true
+	}
+	info, err := verifyLocalBlobFileInfo(path, desc)
+	if err != nil {
+		return false
+	}
+	defaultVerifiedLocalBlobCache.Record(info, desc)
+	return true
 }
 
 func hasValidLocalBlob(localBlobCacheDir string, desc oci.Descriptor) bool {
 	if localBlobCacheDir == "" {
 		return false
 	}
-	return verifyLocalBlobFile(filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded()), desc) == nil
+	info, err := verifyLocalBlobFileInfo(filepath.Join(localBlobCacheDir, "sha256", desc.Digest.Encoded()), desc)
+	if err != nil {
+		return false
+	}
+	defaultVerifiedLocalBlobCache.Record(info, desc)
+	return true
 }
 
 type pushBlobState struct {

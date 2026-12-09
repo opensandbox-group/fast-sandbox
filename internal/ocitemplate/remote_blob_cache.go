@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/opencontainers/go-digest"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/auth"
 )
@@ -37,6 +40,11 @@ const (
 	// registry QPS and connection bursts modest while cutting cold 10–20 layer
 	// probe latency from N RTTs to roughly ceil((N-1)/4)+1 RTTs.
 	preparePublishProbeConcurrency = 4
+
+	// verifiedLocalBlobCacheMaxEntries bounds the in-process LRU of immutable
+	// local blob inodes ((dev, ino, size, digest)) already produced by this
+	// process's verified staging or SHA-256 verified from localBlobCacheDir.
+	verifiedLocalBlobCacheMaxEntries = 4096
 )
 
 type confirmedRemoteBlobKey struct {
@@ -178,3 +186,100 @@ func makeConfirmedRemoteBlobKey(ref registry.Reference, plainHTTP bool, credFing
 		digest:          sum,
 	}
 }
+
+type verifiedLocalBlobKey struct {
+	dev    uint64
+	ino    uint64
+	size   int64
+	digest digest.Digest
+}
+
+type verifiedLocalBlobCache struct {
+	mu         sync.Mutex
+	maxEntries int
+	order      *list.List
+	entries    map[verifiedLocalBlobKey]*list.Element
+}
+
+func newVerifiedLocalBlobCache(maxEntries int) *verifiedLocalBlobCache {
+	return &verifiedLocalBlobCache{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		entries:    make(map[verifiedLocalBlobKey]*list.Element),
+	}
+}
+
+func makeVerifiedLocalBlobKey(info os.FileInfo, desc oci.Descriptor) (verifiedLocalBlobKey, bool) {
+	if info == nil || !info.Mode().IsRegular() || info.Size() != desc.Size {
+		return verifiedLocalBlobKey{}, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return verifiedLocalBlobKey{}, false
+	}
+	return verifiedLocalBlobKey{
+		dev:    uint64(st.Dev),
+		ino:    uint64(st.Ino),
+		size:   info.Size(),
+		digest: desc.Digest,
+	}, true
+}
+
+func (c *verifiedLocalBlobCache) Has(info os.FileInfo, desc oci.Descriptor) bool {
+	if c == nil {
+		return false
+	}
+	key, ok := makeVerifiedLocalBlobKey(info, desc)
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, exists := c.entries[key]
+	if !exists {
+		return false
+	}
+	c.order.MoveToFront(elem)
+	return true
+}
+
+func (c *verifiedLocalBlobCache) Record(info os.FileInfo, desc oci.Descriptor) {
+	if c == nil {
+		return
+	}
+	key, ok := makeVerifiedLocalBlobKey(info, desc)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.maxEntries <= 0 {
+		return
+	}
+	if elem, exists := c.entries[key]; exists {
+		c.order.MoveToFront(elem)
+		return
+	}
+	elem := c.order.PushFront(key)
+	c.entries[key] = elem
+	for len(c.entries) > c.maxEntries {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		c.order.Remove(oldest)
+		delete(c.entries, oldest.Value.(verifiedLocalBlobKey))
+	}
+}
+
+func (c *verifiedLocalBlobCache) Reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.order.Init()
+	clear(c.entries)
+}
+
+var defaultVerifiedLocalBlobCache = newVerifiedLocalBlobCache(verifiedLocalBlobCacheMaxEntries)

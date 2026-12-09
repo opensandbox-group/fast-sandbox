@@ -28,6 +28,7 @@ import (
 func resetDefaultRemoteCacheForTest(t *testing.T) *atomic.Int64 {
 	t.Helper()
 	defaultConfirmedRemoteBlobCache.Reset()
+	defaultVerifiedLocalBlobCache.Reset()
 	nowNano := &atomic.Int64{}
 	nowNano.Store(time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC).UnixNano())
 	prevNow := defaultConfirmedRemoteBlobCache.now
@@ -37,6 +38,7 @@ func resetDefaultRemoteCacheForTest(t *testing.T) *atomic.Int64 {
 	t.Cleanup(func() {
 		defaultConfirmedRemoteBlobCache.now = prevNow
 		defaultConfirmedRemoteBlobCache.Reset()
+		defaultVerifiedLocalBlobCache.Reset()
 	})
 	return nowNano
 }
@@ -257,7 +259,9 @@ func TestPreparePublishConcurrentProbesCancellationAndOrdering(t *testing.T) {
 		require.False(t, prepared.LocalConsumable)
 		require.Empty(t, prepared.Published.RequiredLocalBlobs)
 		require.Less(t, time.Since(started), 2*time.Second, "missing descriptor must cancel remaining slow probes promptly")
-		require.GreaterOrEqual(t, canceledCount.Load(), int32(1), "in-flight probes must observe context cancellation")
+		require.Eventually(t, func() bool {
+			return canceledCount.Load() >= 1
+		}, time.Second, 5*time.Millisecond, "in-flight probes must observe context cancellation")
 	})
 }
 
@@ -702,4 +706,93 @@ func TestPushLocalBlobMountsBeforeLocalCacheUpload(t *testing.T) {
 	require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
 	require.EqualValues(t, 1, mountCalls.Load(), "PushPrepared must mount same-registry cross-repo layer before falling back to local cache upload")
 	require.Zero(t, layerPutCalls.Load(), "PushPrepared must not upload the layer from localBlobCacheDir when Mount succeeds")
+}
+
+func TestVerifiedLocalBlobProvenanceCache(t *testing.T) {
+	resetDefaultRemoteCacheForTest(t)
+	ctx := t.Context()
+
+	t.Run("lru-eviction", func(t *testing.T) {
+		tmp := t.TempDir()
+		cache := newVerifiedLocalBlobCache(2)
+		makeFile := func(name, contentStr string) (os.FileInfo, oci.Descriptor) {
+			p := filepath.Join(tmp, name)
+			data := []byte(contentStr)
+			require.NoError(t, os.WriteFile(p, data, 0o600))
+			info, err := os.Lstat(p)
+			require.NoError(t, err)
+			return info, content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, data)
+		}
+		i1, d1 := makeFile("b1", "one")
+		i2, d2 := makeFile("b2", "two")
+		i3, d3 := makeFile("b3", "three")
+
+		cache.Record(i1, d1)
+		cache.Record(i2, d2)
+		require.True(t, cache.Has(i1, d1))
+		cache.Record(i3, d3)
+
+		require.True(t, cache.Has(i1, d1))
+		require.False(t, cache.Has(i2, d2), "least recently used inode must be evicted")
+		require.True(t, cache.Has(i3, d3))
+	})
+
+	t.Run("chained-snapshot-hardlink-provenance-and-restart-reverify", func(t *testing.T) {
+		resetDefaultRemoteCacheForTest(t)
+		var remoteReqs atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			remoteReqs.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+
+		host := strings.TrimPrefix(server.URL, "https://")
+		layerData := []byte("snapshot data")
+		layerDesc := content.NewDescriptorFromBytes(oci.MediaTypeImageLayer, layerData)
+
+		// Snapshot 1 stages the layer freshly packed by fsb-vm pack.
+		snap1Dir := localPairFixture(t)
+		snap1Prepared, err := PreparePublishVerifiedStaging(ctx, snap1Dir, host+"/dst/snap:s1", []byte(`{}`), nil, "")
+		require.NoError(t, err)
+		require.True(t, snap1Prepared.LocalConsumable)
+
+		// Simulate fsb-vm cache-checkpoint hardlinking Snapshot 1's staging blob
+		// into localBlobCacheDir and updating LRU mtime via Chtimes.
+		localCache := t.TempDir()
+		cachedPath := filepath.Join(localCache, "sha256", layerDesc.Digest.Encoded())
+		require.NoError(t, os.MkdirAll(filepath.Dir(cachedPath), 0o700))
+		require.NoError(t, os.Link(filepath.Join(snap1Dir, "blobs/sha256", layerDesc.Digest.Encoded()), cachedPath))
+		later := time.Now().Add(time.Minute)
+		require.NoError(t, os.Chtimes(cachedPath, later, later))
+
+		cachedInfo, err := os.Lstat(cachedPath)
+		require.NoError(t, err)
+		require.True(t, defaultVerifiedLocalBlobCache.Has(cachedInfo, layerDesc), "hard-linked staging blob must inherit verified inode provenance even after Chtimes")
+
+		// Snapshot 2 inherits Snapshot 1's layer while Snapshot 1 is still Publishing.
+		snap2Dir := localPairFixture(t)
+		require.NoError(t, os.Remove(filepath.Join(snap2Dir, "blobs/sha256", layerDesc.Digest.Encoded())))
+		rawSources, err := json.Marshal(map[string]string{layerDesc.Digest.String(): host + "/dst/snap"})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(snap2Dir, RemoteSourcesName), rawSources, 0o600))
+
+		remoteReqs.Store(0)
+		snap2Prepared, err := PreparePublishVerifiedStaging(ctx, snap2Dir, host+"/dst/snap:s2", []byte(`{}`), nil, localCache)
+		require.NoError(t, err)
+		require.True(t, snap2Prepared.LocalConsumable)
+		require.Equal(t, []string{layerDesc.Digest.String()}, snap2Prepared.Published.RequiredLocalBlobs)
+		require.Zero(t, remoteReqs.Load(), "chained snapshot must resolve attested local blob with zero remote requests")
+
+		// Simulate process restart (cold provenance cache): valid file is SHA-256 verified
+		// once on first encounter and then admitted into defaultVerifiedLocalBlobCache.
+		defaultVerifiedLocalBlobCache.Reset()
+		require.False(t, defaultVerifiedLocalBlobCache.Has(cachedInfo, layerDesc))
+		snap3Prepared, err := PreparePublishVerifiedStaging(ctx, snap2Dir, host+"/dst/snap:s3", []byte(`{}`), nil, localCache)
+		require.NoError(t, err)
+		require.True(t, snap3Prepared.LocalConsumable)
+		require.True(t, defaultVerifiedLocalBlobCache.Has(cachedInfo, layerDesc), "first-time SHA-256 verified cache entry must be recorded for subsequent O(1) reuse")
+	})
 }
