@@ -1,11 +1,14 @@
 package firecracker
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"fast-sandbox/internal/artifacts"
@@ -140,12 +143,6 @@ func metaPath(directory string) string {
 	return filepath.Join(directory, sandboxMetaName)
 }
 
-// saveState replaces meta.json atomically and syncs both file and parent
-// directory for committed or terminal runtime state transitions.
-func saveState(directory string, state *SandboxState) error {
-	return writeSandboxState(directory, state, true)
-}
-
 // saveStateAtomic replaces meta.json atomically (temp + rename) without fsync
 // for intermediate PhaseStarting progress records on the create hot path.
 func saveStateAtomic(directory string, state *SandboxState) error {
@@ -204,16 +201,90 @@ func loadState(directory string) (*SandboxState, error) {
 	return &state, nil
 }
 
-// removeSandboxDir removes the Sandbox state directory and everything under it.
+const (
+	removingSandboxDirPrefix     = ".removing@"
+	staleRemovingSandboxDirGrace = 5 * time.Minute
+)
+
+// removeSandboxDir atomically hides the Sandbox state directory under a
+// dot-prefixed sibling tombstone before removing its contents so a crash midway
+// through os.RemoveAll never leaves a half-deleted <uid> directory without
+// meta.json alongside surviving rootfs files. Retries reap any leftover
+// tombstones for the same sandbox ID so transient removal failures recover once
+// the underlying error clears.
 func removeSandboxDir(directory string) error {
-	if directory == "" || filepath.Base(directory) == sandboxStateDir {
+	cleaned := filepath.Clean(directory)
+	if directory == "" || cleaned == "." || cleaned == string(filepath.Separator) || filepath.Base(cleaned) == sandboxStateDir {
 		return fmt.Errorf("%w: refusing to remove %q", ErrInvalidConfig, directory)
 	}
-	return os.RemoveAll(directory)
+	parent := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("generate sandbox removal suffix: %w", err)
+	}
+	trashPath := filepath.Join(
+		parent,
+		fmt.Sprintf("%s%s@%s", removingSandboxDirPrefix, base, hex.EncodeToString(nonce[:])),
+	)
+	if err := os.Rename(cleaned, trashPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return reapRemovingSandboxDirs(parent, base)
+		}
+		return errors.Join(os.RemoveAll(cleaned), reapRemovingSandboxDirs(parent, base))
+	}
+	return reapRemovingSandboxDirs(parent, base)
+}
+
+func reapRemovingSandboxDirs(parent, sandboxID string) error {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	prefix := removingSandboxDirPrefix + sandboxID + "@"
+	var errs []error
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		if rmErr := os.RemoveAll(filepath.Join(parent, entry.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, rmErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reapStaleRemovingSandboxDirs sweeps abandoned .removing@* tombstones left
+// behind by a Fastlet crash between rename and os.RemoveAll after minAge has
+// elapsed, avoiding races with active deletions from peer Fastlet Pods on the
+// shared StateRoot.
+func reapStaleRemovingSandboxDirs(stateRoot string, minAge time.Duration) {
+	base := filepath.Join(stateRoot, sandboxStateDir)
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-minAge)
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), removingSandboxDirPrefix) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if minAge > 0 && info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+	}
 }
 
 // listSandboxDirs returns the managed Sandbox state directories, skipping
-// entries that fail to parse as Sandbox IDs.
+// hidden staging/removal directories and entries that fail to parse as Sandbox IDs.
 func listSandboxDirs(stateRoot string) ([]string, error) {
 	base := filepath.Join(stateRoot, sandboxStateDir)
 	entries, err := os.ReadDir(base)
@@ -225,7 +296,7 @@ func listSandboxDirs(stateRoot string) ([]string, error) {
 	}
 	directories := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
 		if err := validateSandboxID(entry.Name()); err != nil {

@@ -1006,3 +1006,66 @@ func TestWrapFirecrackerStateMoverProvenanceAndOCISharedHandoff(t *testing.T) {
 		assert.Empty(t, imports, "unverified state bundles must never reach the underlying StateMover")
 	})
 }
+
+func TestRootfsRecoveryRequiredOverridesLiveAPI(t *testing.T) {
+	for _, failure := range []string{"resume-not-delivered", "thaw-failed"} {
+		t.Run(failure, func(t *testing.T) {
+			stateRoot := t.TempDir()
+			cfg := firecrackerConfigForTest(t, stateRoot)
+			var killed []int
+			assembled, err := OpenBackend(t.Context(), BackendConfig{
+				Profile: runtimecatalog.RuntimeProfile{
+					Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &cfg,
+					Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
+				},
+				CheckStorage: func(context.Context, string) error { return nil },
+				KillProcess:  func(pid int) error { killed = append(killed, pid); return nil },
+				ProbeProcess: func(int) error { return nil },
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = assembled.Close() })
+
+			identity := fastletapi.SandboxIdentity{
+				SandboxUID:         "sandbox-1",
+				Namespace:          "default",
+				Name:               "sandbox-1",
+				InstanceGeneration: 1,
+				RuntimeInstanceID:  "rt-1",
+			}
+			directory, err := ensureSandboxDir(stateRoot, identity.SandboxUID)
+			require.NoError(t, err)
+			state := &SandboxState{
+				Config: fastletapi.RuntimeSandboxConfig{
+					Identity: identity,
+					Desired:  fastletapi.SandboxDesiredSpec{Image: "example.com/rootfs:test"},
+				},
+				Phase:      PhaseRunning,
+				PID:        777,
+				APIAddress: "/unused/api.sock",
+				Direct: &directInstanceEnvelope{
+					Attempt:          directvm.VMRef{Identity: identity, ControlEndpoint: "/unused/api.sock"},
+					Phase:            directvm.InstancePhaseRunning,
+					RecoveryRequired: true,
+				},
+			}
+			require.NoError(t, saveState(directory, state))
+			f := &captureFixture{}
+			j, err := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{
+				Owner: &state.Config.Identity, Incarnation: "boot", Device: "/dev/test", Staging: "/tmp/cut", Request: f.transaction().Request,
+			})
+			require.NoError(t, err)
+			require.NoError(t, j.Quarantine(errors.New(failure)))
+
+			sandbox, err := assembled.Backend.Runtime.InspectSandbox(t.Context(), identity)
+			require.NoError(t, err)
+			require.True(t, sandbox.RecoveryRequired)
+			require.Equal(t, runtimecontract.ObservationUnknown, sandbox.Observation.State)
+			_, err = assembled.Backend.Capabilities.Access.GetAccessDescriptor(t.Context(), identity)
+			require.ErrorIs(t, err, directvm.ErrRecoveryRequired)
+			saved, err := loadState(directory)
+			require.NoError(t, err)
+			require.Equal(t, PhaseRunning, saved.Phase, "readiness must not declare the fenced runtime dead")
+			require.Empty(t, killed)
+		})
+	}
+}

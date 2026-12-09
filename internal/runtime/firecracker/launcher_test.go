@@ -2,7 +2,6 @@ package firecracker
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -146,41 +145,6 @@ func TestLaunchJailerValidation(t *testing.T) {
 		ChrootBase: "/jails", SandboxID: "sandbox-1", APIAddress: "/run/api.sock"})
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.Len(t, runner.started, 1)
-}
-
-func TestPrepareJailRoot(t *testing.T) {
-	root := t.TempDir()
-	jailRoot := filepath.Join(root, "firecracker", "sandbox-1", "root")
-	cached := filepath.Join(root, "cache", "rootfs.img")
-	vmstate := filepath.Join(root, "cache", "vmstate.snap")
-	memory := filepath.Join(root, "cache", "memory.snap")
-	for path, content := range map[string]string{cached: "rootfs-data", vmstate: "vmstate-data", memory: "memory-data"} {
-		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
-		require.NoError(t, os.WriteFile(path, []byte(content), 0o640))
-	}
-
-	require.NoError(t, prepareJailRoot(jailRoot, cached, vmstate, memory))
-
-	rootfs, err := os.ReadFile(filepath.Join(jailRoot, rootfsImageName))
-	require.NoError(t, err)
-	require.Equal(t, "rootfs-data", string(rootfs))
-	// The snapshot files are hard-linked to the cache (same inode).
-	vmstateInJail, err := os.Stat(filepath.Join(jailRoot, jailerChrootSnapshotsDir, vmstateSnapshotName))
-	require.NoError(t, err)
-	vmstateInCache, err := os.Stat(vmstate)
-	require.NoError(t, err)
-	require.True(t, os.SameFile(vmstateInJail, vmstateInCache), "vmstate must be hard-linked")
-	memoryInJail, err := os.Stat(filepath.Join(jailRoot, jailerChrootSnapshotsDir, memorySnapshotName))
-	require.NoError(t, err)
-	memoryInCache, err := os.Stat(memory)
-	require.NoError(t, err)
-	require.True(t, os.SameFile(memoryInJail, memoryInCache), "memory must be hard-linked")
-
-	// A stale jail root is replaced.
-	require.NoError(t, os.WriteFile(filepath.Join(jailRoot, "stale"), []byte("stale"), 0o640))
-	require.NoError(t, prepareJailRoot(jailRoot, cached, vmstate, memory))
-	_, err = os.Stat(filepath.Join(jailRoot, "stale"))
-	require.True(t, os.IsNotExist(err))
 }
 
 func TestJailerRootPath(t *testing.T) {

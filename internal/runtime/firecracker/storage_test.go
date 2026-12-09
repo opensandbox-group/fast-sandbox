@@ -66,50 +66,52 @@ func TestStateRootStorageProbeCleansUp(t *testing.T) {
 	}
 }
 
-func TestInitializeStorageFailureDoesNotStartRuntime(t *testing.T) {
+func TestOpenBackendStorageFailureDoesNotStartRuntime(t *testing.T) {
 	t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
-	fixture := newDriverFixture(t)
+	stateRoot := t.TempDir()
+	profile := testFirecrackerProfile(stateRoot, "")
 	want := errors.New("StateRoot must use XFS with reflink=1")
 	checks := 0
-	fixture.driver.checkStorage = func(_ context.Context, root string) error {
+	checkFn := func(_ context.Context, root string) error {
 		checks++
-		require.Equal(t, fixture.stateRoot, root)
+		require.Equal(t, stateRoot, root)
 		return want
 	}
-	require.ErrorIs(t, fixture.driver.Initialize(context.Background(), ""), want)
-	require.False(t, fixture.driver.initialized)
-	require.Nil(t, fixture.driver.gcStop)
-	require.Nil(t, fixture.driver.gcTrigger)
-	// A failed check must not poison initialization or be cached as success.
-	require.ErrorIs(t, fixture.driver.Initialize(context.Background(), ""), want)
+	_, err := OpenBackend(context.Background(), BackendConfig{Profile: profile, CheckStorage: checkFn})
+	require.ErrorIs(t, err, want)
+	_, err = OpenBackend(context.Background(), BackendConfig{Profile: profile, CheckStorage: checkFn})
+	require.ErrorIs(t, err, want)
 	require.Equal(t, 2, checks)
-	fixture.driver.checkStorage = func(context.Context, string) error { return nil }
-	require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
-	require.True(t, fixture.driver.initialized)
-	t.Cleanup(func() { _ = fixture.driver.Close() })
+
+	assembled, err := OpenBackend(context.Background(), BackendConfig{
+		Profile:      profile,
+		CheckStorage: func(context.Context, string) error { return nil },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = assembled.Close() })
 }
 
-func TestInitializeSkipsXFSValidationOnlyWhenOCIEnabled(t *testing.T) {
+func TestOpenBackendSkipsXFSValidationOnlyWhenOCIEnabled(t *testing.T) {
 	for _, enabled := range []string{"true", "false", "", "invalid"} {
 		t.Run("enabled="+enabled, func(t *testing.T) {
 			t.Setenv("FAST_SANDBOX_OCI_ENABLED", enabled)
-			fixture := newDriverFixture(t)
+			profile := testFirecrackerProfile(t.TempDir(), "")
 			storageErr := errors.New("non-XFS storage")
 			called := false
-			fixture.driver.checkStorage = func(context.Context, string) error {
-				called = true
-				return storageErr
-			}
-			err := fixture.driver.Initialize(context.Background(), "")
+			assembled, err := OpenBackend(context.Background(), BackendConfig{
+				Profile: profile,
+				CheckStorage: func(context.Context, string) error {
+					called = true
+					return storageErr
+				},
+			})
 			if enabled == "true" {
 				require.NoError(t, err)
 				require.False(t, called)
-				require.True(t, fixture.driver.initialized)
-				t.Cleanup(func() { _ = fixture.driver.Close() })
+				t.Cleanup(func() { _ = assembled.Close() })
 			} else {
 				require.ErrorIs(t, err, storageErr)
 				require.True(t, called)
-				require.False(t, fixture.driver.initialized)
 			}
 		})
 	}

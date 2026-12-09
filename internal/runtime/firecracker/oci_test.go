@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -20,21 +22,32 @@ import (
 
 const warmOCIReference = "oci://r.example/team/template@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
+func installOCIRegistryConfig(t *testing.T, credentials ...registryconfig.Credential) {
+	t.Helper()
+	compiled, err := registryconfig.NewCompiled(credentials)
+	require.NoError(t, err)
+	raw, err := json.Marshal(compiled)
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "registries.json")
+	require.NoError(t, os.WriteFile(file, raw, 0o600))
+	t.Setenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH", file)
+}
+
 func TestPullOCIImagePrewarmsWithPoolCredentialsOnStdin(t *testing.T) {
-	fixture := newDriverFixture(t)
-	fixture.driver.newAgentClient = func(string) (AgentClient, error) {
-		t.Fatal("OCI prewarm contacted the node agent")
-		return nil, nil
-	}
-	fixture.driver.agentSocket = "/absent-agent.sock"
+	stateRoot := t.TempDir()
+	ociRoot := ociRootForPod(stateRoot, "pod-1")
+	services := newFirecrackerBackendServices(BackendConfig{
+		FastletPodUID: "pod-1",
+		AgentSocket:   "/absent-agent.sock",
+	}, firecrackerConfigForTest(t, stateRoot), ociRoot)
 	capture := installPrewarmCLI(t, "exit 0")
-	require.NoError(t, fixture.driver.PullImage(t.Context(), warmOCIReference))
+	require.NoError(t, services.PullImage(t.Context(), warmOCIReference))
 	argsRaw, err := os.ReadFile(filepath.Join(capture, "args"))
 	require.NoError(t, err)
 	args := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
 	require.Equal(t, "prewarm", args[len(args)-1])
 	require.Contains(t, args, "--plain-http")
-	require.Contains(t, args, filepath.Join(fixture.stateRoot, "oci", "manifest-cache"))
+	require.Contains(t, args, filepath.Join(stateRoot, "oci", "manifest-cache"))
 	for _, value := range []string{warmOCIReference, "pool-reader", "pool-secret", "unused-secret"} {
 		require.NotContains(t, string(argsRaw), value)
 	}
@@ -53,31 +66,34 @@ func TestPullOCIImagePrewarmsWithPoolCredentialsOnStdin(t *testing.T) {
 	require.Empty(t, doc.SandboxID)
 	require.Equal(t, warmOCIReference, doc.Template.Reference)
 	require.JSONEq(t, `{"auths":{"r.example/team":{"username":"pool-reader","password":"pool-secret"}}}`, doc.Template.Auth.DockerAuth)
-	require.NoDirExists(t, fixture.driver.ociRoot())
-	require.Empty(t, fixture.launcher.started)
-	require.Zero(t, fixture.manager.Snapshot().Bound)
+	require.NoDirExists(t, ociRoot)
 }
 
 func TestPullOCIImagePropagatesPreparationFailures(t *testing.T) {
+	newServices := func(t *testing.T) *firecrackerBackendServices {
+		t.Helper()
+		stateRoot := t.TempDir()
+		return newFirecrackerBackendServices(BackendConfig{}, firecrackerConfigForTest(t, stateRoot), ociRootForPod(stateRoot, ""))
+	}
 	t.Run("invalid reference or disabled support", func(t *testing.T) {
-		fixture := newDriverFixture(t)
+		services := newServices(t)
 		capture := installPrewarmCLI(t, "exit 0")
-		require.ErrorIs(t, fixture.driver.PullImage(t.Context(), "oci://r.example/team/template"), ErrInvalidConfig)
+		require.ErrorIs(t, services.PullImage(t.Context(), "oci://r.example/team/template"), ErrInvalidConfig)
 		require.NoFileExists(t, filepath.Join(capture, "args"))
 		t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
-		require.ErrorIs(t, fixture.driver.PullImage(t.Context(), warmOCIReference), ErrInvalidConfig)
+		require.ErrorIs(t, services.PullImage(t.Context(), warmOCIReference), ErrInvalidConfig)
 		require.NoFileExists(t, filepath.Join(capture, "args"))
 	})
 	t.Run("missing CLI", func(t *testing.T) {
-		fixture := newDriverFixture(t)
+		services := newServices(t)
 		installPrewarmCLI(t, "exit 0")
 		t.Setenv("PATH", t.TempDir())
-		err := fixture.driver.PullImage(t.Context(), warmOCIReference)
+		err := services.PullImage(t.Context(), warmOCIReference)
 		require.ErrorContains(t, err, "prewarm OCI template")
 		require.ErrorContains(t, err, "fsb-vm")
 	})
 	t.Run("nonzero exit", func(t *testing.T) {
-		fixture := newDriverFixture(t)
+		services := newServices(t)
 		installPrewarmCLI(t, `printf '%s\n' 'Error: resolve OCI template: HTTP 401' "$TEST_PREWARM_DIAGNOSTIC" >&2
 cat "$TEST_PREWARM_CAPTURE/stdin" >&2
 exit 7`)
@@ -86,7 +102,7 @@ exit 7`)
 		basic := base64.StdEncoding.EncodeToString([]byte("pool-reader:" + password))
 		quoted := fmt.Sprintf("%q", password)
 		t.Setenv("TEST_PREWARM_DIAGNOSTIC", "Basic "+basic+"\n"+quoted)
-		err := fixture.driver.PullImage(t.Context(), warmOCIReference)
+		err := services.PullImage(t.Context(), warmOCIReference)
 		require.ErrorContains(t, err, "resolve OCI template")
 		require.ErrorContains(t, err, "401")
 		for _, secret := range []string{"pool-reader", "pool-secret", basic, quoted} {
@@ -94,12 +110,12 @@ exit 7`)
 		}
 	})
 	t.Run("parent cancellation", func(t *testing.T) {
-		fixture := newDriverFixture(t)
+		services := newServices(t)
 		capture := installPrewarmCLI(t, "exec sleep 60")
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		result := make(chan error, 1)
-		go func() { result <- fixture.driver.PullImage(ctx, warmOCIReference) }()
+		go func() { result <- services.PullImage(ctx, warmOCIReference) }()
 		require.Eventually(t, func() bool {
 			_, err := os.Stat(filepath.Join(capture, "stdin"))
 			return err == nil
@@ -152,35 +168,49 @@ func TestDisabledOCIRejectsCreateResumeAndWarmPull(t *testing.T) {
 	const image = "oci://r.example/ns/template@sha256:" + digest
 	for _, cached := range []bool{false, true} {
 		for _, resume := range []bool{false, true} {
-			fixture := newDriverFixture(t)
-			fixture.sandboxSpec.Desired.Image = image
+			stateRoot := t.TempDir()
+			cfg := firecrackerConfigForTest(t, stateRoot)
+			assembled, err := OpenBackend(context.Background(), BackendConfig{
+				Profile: runtimecatalog.RuntimeProfile{
+					Name: apiv1alpha2.RuntimeFirecracker, Firecracker: &cfg,
+					Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady},
+				},
+				CheckStorage: func(context.Context, string) error { return nil },
+			})
+			require.NoError(t, err)
+			defer func() { _ = assembled.Close() }()
+
+			spec := fastletapi.RuntimeSandboxConfig{
+				Identity: fastletapi.SandboxIdentity{
+					SandboxUID: "sandbox-1", Namespace: "tenant-a", Name: "sandbox-1",
+					InstanceGeneration: 1, RuntimeInstanceID: "rt-1", AssignmentAttempt: 1,
+				},
+				Desired: fastletapi.SandboxDesiredSpec{Image: image},
+			}
 			restore := &fastletapi.RestoreSpec{ManifestRef: image, ArtifactDigest: digest}
 			if resume {
-				fixture.sandboxSpec.Desired.Image = "native:template"
-				fixture.sandboxSpec.Desired.Restore = restore
+				spec.Desired.Image = "native:template"
+				spec.Desired.Restore = restore
 			}
 			if cached {
-				file := cachedManifestPath(fixture.stateRoot, image)
+				file := cachedManifestPath(stateRoot, image)
 				require.NoError(t, os.MkdirAll(filepath.Dir(file), 0750))
 				require.NoError(t, os.WriteFile(file, []byte(`{"oci":{"rootfs":"r.example/ns/t@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","snapfiles":"r.example/ns/t@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`), 0600))
-				require.NoError(t, verifyRestorableImage(fixture.stateRoot, image))
+				require.NoError(t, verifyRestorableImage(stateRoot, image))
 			}
-			_, err := fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
+			_, err = assembled.Backend.Runtime.EnsureSandbox(context.Background(), &fastletapi.EnsureSandboxInput{Sandbox: spec})
 			require.ErrorIs(t, err, ErrInvalidConfig)
 			require.ErrorContains(t, err, "FAST_SANDBOX_OCI_ENABLED=true")
 			if resume {
-				_, err = fixture.driver.DeliverCheckpoint(context.Background(), restore)
+				_, err = assembled.Backend.Capabilities.CheckpointDelivery.DeliverCheckpoint(context.Background(), restore)
 			} else {
-				_, err = fixture.driver.DeliverImage(context.Background(), image)
+				_, err = assembled.Backend.Capabilities.ImageDelivery.DeliverImage(context.Background(), image)
 			}
 			require.ErrorIs(t, err, ErrInvalidConfig)
 			require.ErrorContains(t, err, "FAST_SANDBOX_OCI_ENABLED=true")
-			err = fixture.driver.PullImage(context.Background(), image)
+			err = assembled.Backend.Capabilities.Cache.PullImage(context.Background(), image)
 			require.ErrorIs(t, err, ErrInvalidConfig)
 			require.ErrorContains(t, err, "FAST_SANDBOX_OCI_ENABLED=true")
-			require.Empty(t, fixture.driver.imageDeliveries)
-			require.Empty(t, fixture.launcher.started)
-			require.Zero(t, fixture.manager.Snapshot().Bound)
 		}
 	}
 }
@@ -195,16 +225,13 @@ func TestOCISupportDefaultsAndNativeIndependence(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			fixture := newDriverFixture(t)
-			fixture.prepareCachedImage(t, fixture.sandboxSpec.Desired.Image)
-			status, err := fixture.driver.DeliverImage(context.Background(), fixture.sandboxSpec.Desired.Image)
+			stateRoot := t.TempDir()
+			seedCachedRestoreSet(t, stateRoot, deliveryTestImage)
+			services := newFirecrackerBackendServices(BackendConfig{}, firecrackerConfigForTest(t, stateRoot), "")
+			status, err := services.DeliverImage(context.Background(), deliveryTestImage)
 			require.NoError(t, err)
 			require.Equal(t, runtimecontract.ImageDelivered, status)
-			require.NoError(t, fixture.driver.PullImage(context.Background(), fixture.sandboxSpec.Desired.Image))
-			require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
-			_, err = fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
-			require.NoError(t, err)
-			require.Len(t, fixture.launcher.started, 1)
+			require.NoError(t, services.PullImage(context.Background(), deliveryTestImage))
 		})
 	}
 }
@@ -235,50 +262,43 @@ func TestOCIDeliveryNeedsNeitherAgentNorOuterCache(t *testing.T) {
 	root := t.TempDir()
 	image := "oci://r.example/ns/template@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	require.NoError(t, verifyRestorableImage(root, image))
-	fixture := newDriverFixture(t)
-	agent := &fakeAgentClient{}
-	fixture.driver.newAgentClient = func(string) (AgentClient, error) {
-		t.Fatal("OCI delivery must not contact the node agent")
-		return agent, nil
-	}
-	fixture.driver.agentSocket = "/absent-agent.sock"
-	status, err := fixture.driver.DeliverImage(context.Background(), image)
+	services := newFirecrackerBackendServices(BackendConfig{
+		AgentSocket: "/absent-agent.sock",
+	}, firecrackerConfigForTest(t, root), ociRootForPod(root, ""))
+	status, err := services.DeliverImage(context.Background(), image)
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)
-	status, err = fixture.driver.DeliverCheckpoint(context.Background(), &fastletapi.RestoreSpec{ManifestRef: image, ArtifactDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+	status, err = services.DeliverCheckpoint(context.Background(), &fastletapi.RestoreSpec{ManifestRef: image, ArtifactDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
 	require.NoError(t, err)
 	require.Equal(t, runtimecontract.ImageDelivered, status)
-	fixture.driver.releaseAgentSandbox(context.Background(), "sandbox-1", image)
-	require.NoDirExists(t, filepath.Join(fixture.stateRoot, imageCacheDir))
+	require.NoDirExists(t, filepath.Join(root, imageCacheDir))
 }
 
-func TestEnsureSandboxRejectsInvalidCLIMetadataBeforeAcquiringSlot(t *testing.T) {
-	for _, payload := range []string{`{broken`, `{}`, `{"oci":{"rootfs":"r.example/ns/t:mutable"}}`} {
-		t.Run(payload, func(t *testing.T) {
-			fixture := newDriverFixture(t)
-			require.NoError(t, fixture.driver.Initialize(context.Background(), ""))
-			fixture.sandboxSpec.Desired.Image = "oci://r.example/ns/t@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-			installPreparedOCI(t, fixture, payload)
-			_, err := fixture.driver.EnsureSandbox(context.Background(), ensureInput(&fixture.sandboxSpec))
-			require.Error(t, err)
-			require.Empty(t, fixture.launcher.started)
-			require.Equal(t, 0, fixture.manager.Snapshot().Bound)
-			require.NoDirExists(t, filepath.Join(fixture.stateRoot, "oci/sandboxes/sandbox-1"))
-		})
-	}
+func TestOCIMetadataComesOnlyFromMountedManifest(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "sandboxes", "sb")
+	mount := filepath.Join(home, "mnt")
+	require.NoError(t, os.MkdirAll(mount, 0750))
+	require.NoError(t, os.WriteFile(filepath.Join(mount, "manifest.json"), mustPreparedManifest(t), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, "manifest.json"), []byte(`{"compatibility":{"firecrackerVersion":"wrong"}}`), 0600))
+	raw, err := readPreparedOCIManifest(root, "sb")
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "1.16.1")
+	require.NoError(t, os.Remove(filepath.Join(mount, "manifest.json")))
+	_, err = readPreparedOCIManifest(root, "sb")
+	require.Error(t, err)
 }
 
 func TestOCIBackingPathsArePrivateToFastletPod(t *testing.T) {
-	fixture := newDriverFixture(t)
-	fixture.driver.SetFastletPodUID("pod-a")
-	first := fixture.driver.fsbArgs()
-	fixture.driver.SetFastletPodUID("pod-b")
-	second := fixture.driver.fsbArgs()
-	require.Contains(t, first, filepath.Join(fixture.stateRoot, "oci/pods/pod-a/sandboxes"))
-	require.Contains(t, second, filepath.Join(fixture.stateRoot, "oci/pods/pod-b/sandboxes"))
-	require.NotContains(t, second, filepath.Join(fixture.stateRoot, "oci/pods/pod-a/sandboxes"))
+	stateRoot := t.TempDir()
+	cfg := firecrackerConfigForTest(t, stateRoot)
+	first := buildFSBArgs(stateRoot, ociRootForPod(stateRoot, "pod-a"), cfg.VMMDir, cfg.BinaryPath, false)
+	second := buildFSBArgs(stateRoot, ociRootForPod(stateRoot, "pod-b"), cfg.VMMDir, cfg.BinaryPath, false)
+	require.Contains(t, first, filepath.Join(stateRoot, "oci/pods/pod-a/sandboxes"))
+	require.Contains(t, second, filepath.Join(stateRoot, "oci/pods/pod-b/sandboxes"))
+	require.NotContains(t, second, filepath.Join(stateRoot, "oci/pods/pod-a/sandboxes"))
 	require.Contains(t, first, "--reject-credential-conflicts")
-	cache := filepath.Join(fixture.stateRoot, "oci/manifest-cache")
+	cache := filepath.Join(stateRoot, "oci/manifest-cache")
 	require.Contains(t, first, cache)
 	require.Contains(t, second, cache)
 }

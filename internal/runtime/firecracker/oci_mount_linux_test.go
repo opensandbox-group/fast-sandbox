@@ -15,19 +15,17 @@ func TestOCIInstanceBindsSnapshotSpillBeforeLaunch(t *testing.T) {
 		t.Skip("requires a privileged Linux mount namespace")
 	}
 	stateRoot := t.TempDir()
-	driver := &Driver{config: firecrackerConfigForTest(t, stateRoot)}
-	driver.config.JailerPath = "/usr/bin/jailer"
+	profile := testFirecrackerProfile(stateRoot, "")
+	profile.Firecracker.JailerPath = "/usr/bin/jailer"
 	spill := t.TempDir()
 	t.Setenv("FAST_SANDBOX_SNAPSHOT_SPILL_DIR", spill)
 	require.NoError(t, os.WriteFile(filepath.Join(spill, "visible-before-launch"), []byte("spill"), 0600))
-	files := make([]string, 3)
-	for i, name := range []string{"rootfs", "vmstate", "memory"} {
-		files[i] = filepath.Join(t.TempDir(), name)
-		require.NoError(t, os.WriteFile(files[i], []byte(name), 0600))
-	}
-	_, jail, _, err := driver.prepareOCIInstance("test-oci-spill", t.TempDir(), files[0], files[1], files[2])
-	require.NoError(t, err)
-	defer driver.removeJailRoot("test-oci-spill")
+	jail := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), filepath.Base(profile.Firecracker.BinaryPath), truncatedSandboxID("test-oci-spill"))
+	require.NoError(t, os.MkdirAll(jail, 0750))
+	defer func() {
+		_ = removeJailRootDir(stateRoot, profile.Firecracker.BinaryPath, profile.Firecracker.JailerPath, "test-oci-spill")
+	}()
+	prepareSnapshotSpillAt(jail, spill)
 	raw, err := os.ReadFile(filepath.Join(jail, jailerSpillDirName, "visible-before-launch"))
 	require.NoError(t, err)
 	require.Equal(t, "spill", string(raw))

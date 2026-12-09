@@ -28,7 +28,6 @@ import (
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
@@ -83,11 +82,6 @@ const snapshotManifestName = "manifest.json"
 // direct-to-staging dump.
 const snapshotSpillDirEnv = "FAST_SANDBOX_SNAPSHOT_SPILL_DIR"
 
-var (
-	_ runtimecontract.SnapshotCapability       = (*Driver)(nil)
-	_ runtimecontract.SnapshotPublishRecoverer = (*Driver)(nil)
-)
-
 // standardVMMDir and standardFirecrackerStateRoot define the managed node
 // topology that implies the exclusive-writer storage contract for native
 // RootfsOnly capture. Vars so unit tests can exercise qualified paths in a temp
@@ -97,36 +91,9 @@ var (
 	standardFirecrackerStateRoot = runtimecatalog.FirecrackerStateRootDir
 )
 
-// SupportsRootfsOnlySnapshots reports that the Firecracker driver supports
-// rootfs-only capture when SnapshotInput.Mode == RootfsOnly.
-func (d *Driver) SupportsRootfsOnlySnapshots() bool { return true }
-
-// SupportsNativeRootfsOnlySnapshots advertises the node-level eligibility
-// predicate: the fastlet runs the managed release chain at the standard
-// paths, which implies the exclusive-writer storage contract (#224).
-// Fixed-binary or relocated-path fastlets omit the capability and reject at
-// admission via CheckSnapshot; live kernel, helper, and storage checks stay at
-// capture time.
-func (d *Driver) SupportsNativeRootfsOnlySnapshots() bool {
-	d.mu.RLock()
-	vmmDir, stateRoot := d.config.VMMDir, d.config.StateRoot
-	d.mu.RUnlock()
-	return supportsNativeRootfsOnlyTopology(vmmDir, stateRoot)
-}
-
 func supportsNativeRootfsOnlyTopology(vmmDir, stateRoot string) bool {
 	return filepath.Clean(vmmDir) == standardVMMDir &&
 		filepath.Clean(stateRoot) == standardFirecrackerStateRoot
-}
-
-// SupportsRootfsBootCreate advertises support for digest-pinned cold boots from
-// RootfsOnly artifacts with admitted resource limits.
-func (d *Driver) SupportsRootfsBootCreate() bool { return true }
-
-// SupportsPublishingLocalConsume advertises pre-publish local cache pinning
-// and LocalOnly restores on the OCI path without requiring extra feature flags.
-func (d *Driver) SupportsPublishingLocalConsume() bool {
-	return os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled
 }
 
 // validateSnapshotInput validates the mode, kind, and identifier constraints
@@ -174,29 +141,6 @@ func validateSnapshotInput(input *runtimecontract.SnapshotInput, requireSnapshot
 	return mode, kind, nil
 }
 
-func resolveSnapshotBacking(state *SandboxState) (string, bool, error) {
-	source, err := restoreReference(state.Config.Desired)
-	if err != nil {
-		return "", false, err
-	}
-	return source, strings.HasPrefix(source, ocitemplate.Prefix), nil
-}
-
-func loadSnapshotState(stateRoot, sandboxID string) (*SandboxState, error) {
-	state, err := loadState(filepath.Join(stateRoot, sandboxStateDir, sandboxID))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, sandboxID)
-		}
-		return nil, err
-	}
-	return state, nil
-}
-
-func checkRootfsSnapshotInstanceEligibility(state *SandboxState, vmmDir string) error {
-	return checkRootfsVMMSelectionEligibility(state.VMM, vmmDir)
-}
-
 func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmDir string) error {
 	if !selected.IsManaged(vmmDir) {
 		return fmt.Errorf("%w: RootfsOnly capture requires a managed VMM release layout", runtimecontract.ErrSnapshotUnsupported)
@@ -208,255 +152,12 @@ func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmD
 	return nil
 }
 
-// CheckSnapshot validates a snapshot request against the target instance state,
-// its artifact backing (OCI vs Native), and node eligibility without pausing
-// the VM, creating staging directories, or mutating any runtime state.
-func (d *Driver) CheckSnapshot(_ context.Context, input *runtimecontract.SnapshotInput) error {
-	mode, kind, err := validateSnapshotInput(input, false)
-	if err != nil {
-		return err
-	}
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	vmmDir := d.config.VMMDir
-	d.mu.RUnlock()
-
-	state, err := loadSnapshotState(stateRoot, input.SandboxID)
-	if err != nil {
-		return err
-	}
-	if input.Identity != nil && !runtimecontract.SameRuntimeIdentity(state.Config.Identity, *input.Identity) {
-		return fmt.Errorf("%w: snapshot source runtime identity changed", ErrInvalidConfig)
-	}
-	if state.Phase != PhaseRunning || state.BootRecoveryError != "" {
-		return fmt.Errorf("sandbox runtime is %q, not running", state.Phase)
-	}
-
-	source, oci, err := resolveSnapshotBacking(state)
-	if err != nil {
-		return err
-	}
-	if oci {
-		if err := validateOCISupport(source); err != nil {
-			return err
-		}
-		if _, err := checkpointDestinationForSource(source, "admission"); err != nil {
-			return err
-		}
-		if mode == fastletapi.SnapshotModeRootfsOnly {
-			return checkRootfsSnapshotInstanceEligibility(state, vmmDir)
-		}
-		return nil
-	}
-
-	if mode == fastletapi.SnapshotModeRootfsOnly {
-		if !d.SupportsNativeRootfsOnlySnapshots() {
-			return fmt.Errorf("%w: native RootfsOnly capture is not qualified on this node", runtimecontract.ErrSnapshotUnsupported)
-		}
-		if err := checkRootfsSnapshotInstanceEligibility(state, vmmDir); err != nil {
-			return err
-		}
-	}
-	if kind == fastletapi.SnapshotKindTemplate && input.TemplateName == "" {
-		return fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
-	}
-	return nil
-}
-
 // snapshotMu serializes the pause/dump/resume window across all Sandboxes of
 // this driver (one Fastlet process): only one of its VMs is paused at a time,
 // and the spill capacity check sees every dump still occupying the spill
 // area. The post-resume relocation, manifest assembly and publication run
 // outside the lock.
 var snapshotMu sync.Mutex
-
-// CreateSnapshot snapshots a running Sandbox in place and publishes the
-// artifact set. Native template snapshots publish a name index; OCI templates
-// publish an immutable registry reference for later creates; checkpoint snapshots publish an instance-private
-// set (no index) that only the owning Sandbox resumes from. The VM is always
-// resumed; a failed dump leaves the Sandbox running and discards the staging
-// directory without publishing anything.
-func (d *Driver) CreateSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput) (_ *runtimecontract.SnapshotResult, resultErr error) {
-	mode, kind, err := validateSnapshotInput(input, true)
-	if err != nil {
-		return nil, err
-	}
-	if input.Identity != nil {
-		ctx = observability.WithIdentity(ctx, observability.Identity{
-			Namespace: input.Identity.Namespace, SandboxName: input.Identity.Name,
-			SandboxUID: input.Identity.SandboxUID, FastletPodUID: input.Identity.FastletPodUID,
-			InstanceGeneration: input.Identity.InstanceGeneration, AssignmentAttempt: input.Identity.AssignmentAttempt,
-			RouteGeneration: input.Identity.RouteGeneration,
-		})
-	}
-	if mode == fastletapi.SnapshotModeRootfsOnly {
-		return d.createRootfsSnapshot(ctx, input)
-	}
-	return d.createFullSnapshot(ctx, input, kind)
-}
-
-func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.SnapshotInput, kind fastletapi.SnapshotKind) (*runtimecontract.SnapshotResult, error) {
-	d.mu.RLock()
-	plan := dumpPlan{
-		identity:         input.Identity,
-		snapshotIdentity: input.SnapshotIdentity,
-		templateName:     input.TemplateName,
-		stateRoot:        d.config.StateRoot,
-		binaryName:       filepath.Base(d.config.BinaryPath),
-		sandboxID:        input.SandboxID,
-		snapshotID:       input.SnapshotID,
-		jailed:           d.config.JailerPath != "",
-		bootTimeout:      d.config.BootTimeoutSeconds,
-		spillRoot:        d.snapshotSpillRoot(),
-	}
-	d.mu.RUnlock()
-	plan.sandboxDir = filepath.Join(plan.stateRoot, sandboxStateDir, plan.sandboxID)
-	ociSnapshot, err := prepareOCISnapshot(plan)
-	if err != nil {
-		return nil, err
-	}
-	if !ociSnapshot && kind == fastletapi.SnapshotKindTemplate && input.TemplateName == "" {
-		return nil, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
-	}
-	plan.staging = snapshotStagingPath(plan.stateRoot, d.podUID, plan.snapshotID, ociSnapshot)
-	plan.ociSnapshot = ociSnapshot
-	if err := d.cleanupSnapshotStaging(ctx, plan.staging); err != nil {
-		return nil, fmt.Errorf("clear stale snapshot staging %s: %w", plan.staging, err)
-	}
-
-	// Capacity gate BEFORE any pause: a dump that cannot land wastes the
-	// business interruption. Reclaim unused image and checkpoint caches first.
-	if err := d.ensureDumpCapacity(ctx, plan); err != nil {
-		return nil, err
-	}
-
-	dumpCtx, finishDump := startStage(ctx, "snapshot.dump")
-	dumpErr := d.dumpRunningSandbox(dumpCtx, &plan)
-	finishDump(dumpErr)
-	if dumpErr != nil {
-		plan.cleanupSpill()
-		_ = os.RemoveAll(plan.staging)
-		return nil, dumpErr
-	}
-	defer plan.cleanupSpill()
-	if capErr := d.ensurePostDumpPackCapacity(ctx, plan, ociSnapshot); capErr != nil {
-		_ = os.RemoveAll(plan.staging)
-		return nil, capErr
-	}
-
-	// Both snapshot kinds carry the egress-owned state files (vault,
-	// recorded policy) — the snapshot must be a COMPLETE capture:
-	//   - Checkpoints export with the subject SEALED: the exports run
-	//     inside the pause flow, strictly before the control plane releases
-	//     the runtime, and the import re-owns the record at restore. An
-	//     export failure fails the checkpoint, so the egress-local files
-	//     survive for the retry.
-	//   - Templates export SEAL-FREE (HandlerStatus.TemplateStateExport):
-	//     a template's completion path never imports, so a sealed export
-	//     would lock the still-running source out of its state CRUD — the
-	//     record is copied verbatim and the source keeps mutating. A clone
-	//     boots with the template's state (landed for its first
-	//     registration, re-stamped to the clone's fence). The vault record
-	//     rides encrypted at rest; key scoping is the clone-isolation
-	//     boundary.
-	stateCtx, finishStateExport := startStage(ctx, "snapshot.state_export")
-	var stateExportErr error
-	if kind == fastletapi.SnapshotKindCheckpoint {
-		stateExportErr = d.stageCheckpointVault(stateCtx, input.SandboxID, plan.staging)
-		if stateExportErr == nil {
-			stateExportErr = d.stageCheckpointPolicy(stateCtx, input.SandboxID, plan.staging)
-		}
-	} else {
-		stateExportErr = d.stageTemplateState(stateCtx, input.SandboxID, plan.staging)
-	}
-	finishStateExport(stateExportErr)
-	if stateExportErr != nil {
-		_ = os.RemoveAll(plan.staging)
-		return nil, stateExportErr
-	}
-
-	_, finishAssemble := startStage(ctx, "snapshot.manifest_assemble")
-	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, d.ociRoot(), plan.staging, plan.sandboxDir, kind, plan.vmstateFilePath(), plan.memoryFilePath())
-	finishAssemble(err)
-	if err != nil {
-		_ = os.RemoveAll(plan.staging)
-		return nil, err
-	}
-
-	if ociSnapshot {
-		return d.publishOCISnapshot(ctx, plan, sizeBytes, kind, input.OnPublishing)
-	}
-	client, err := d.agentClientOrNil()
-	if err != nil {
-		_ = os.RemoveAll(plan.staging)
-		return nil, err
-	}
-	if client == nil {
-		_ = os.RemoveAll(plan.staging)
-		return nil, fmt.Errorf("%w: live snapshots require the firecracker runtime-agent for artifact publication", ErrInvalidConfig)
-	}
-	// The pause window is closed and the staged set is complete: report
-	// Publishing before the (potentially long) upload — the caller may
-	// admit the next snapshot of this Sandbox from here on.
-	if input.OnPublishing != nil {
-		input.OnPublishing(runtimecontract.SnapshotPublishingInfo{})
-	}
-	publishStarted := time.Now()
-	outcome, publishErr := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(kind), input.TemplateName, plan.staging)
-	if publishErr != nil {
-		_ = os.RemoveAll(plan.staging)
-		return nil, fmt.Errorf("publish snapshot artifacts: %w", publishErr)
-	}
-	result := &runtimecontract.SnapshotResult{
-		SnapshotID:     input.SnapshotID,
-		ManifestRef:    outcome.ManifestRef,
-		ArtifactDigest: outcome.ArtifactDigest,
-		SizeBytes:      sizeBytes,
-		Mode:           fastletapi.SnapshotModeFull,
-	}
-	// Keep the published set in the node-local image cache so a resume or
-	// template create that lands on this node boots locally (~ms) instead of
-	// pulling the full set back from the store (~16s per 3.5GiB). The commit
-	// is best-effort — the store copy is authoritative, and any miss (cache
-	// evicted by the image GC, a conflicting same-name template cache, or a
-	// restore on another node) falls back to the normal pull path.
-	cacheRef := input.TemplateName
-	if kind == fastletapi.SnapshotKindCheckpoint {
-		if result.ArtifactDigest != "" {
-			cacheRef = artifacts.CheckpointReference(result.ArtifactDigest)
-		} else {
-			cacheRef = ""
-		}
-	}
-	if cacheErr := d.commitSnapshotCache(cacheRef, result.ArtifactDigest, plan.staging, true, nil); cacheErr != nil {
-		klog.FromContext(ctx).Error(cacheErr, "snapshot local cache commit failed; subsequent restores will pull from the store",
-			"sandboxID", plan.sandboxID, "snapshotID", plan.snapshotID, "kind", kind, "reference", cacheRef, "manifestRef", outcome.ManifestRef)
-	}
-	_ = os.RemoveAll(plan.staging)
-	klog.FromContext(ctx).Info("firecracker snapshot published",
-		"snapshotID", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
-		"manifestRef", outcome.ManifestRef, "sizeBytes", sizeBytes,
-		"diffMemory", plan.diffMemory, "memoryLogicalBytes", plan.memoryLogicalBytes, "memoryAllocatedBytes", plan.memoryAllocatedBytes,
-		"pauseWindow", plan.pauseWindow.String(), "publish", time.Since(publishStarted).String())
-	return result, nil
-}
-
-// commitSnapshotCache moves a published artifact set (Full checkpoint, Full
-// template, or native RootfsOnly template) from its staging directory into the
-// node-local image cache under reference (<stateRoot>/images/<imageKey>/),
-// using the standard cache layout (rootfs.img, manifest.json, optional
-// vmstate.snap/memory.snap for Full snapshots, and optional
-// vault.json/policy.json). The set is assembled in a flock-owned non-digest
-// staging subdirectory and renamed into place atomically, so readers and the
-// image GC observe either a complete entry or nothing at all, and interrupted
-// commits are reclaimed by recovery/GC once the writer exits. Callers remain
-// responsible for removing staging.
-func (d *Driver) commitSnapshotCache(reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile) error {
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	d.mu.RUnlock()
-	return commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging, full, verified, d.touchImage)
-}
 
 func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) error {
 	touch := func(ref string) {
@@ -691,86 +392,10 @@ func publishKind(kind fastletapi.SnapshotKind) string {
 	return agentprotocol.PublishKindTemplate
 }
 
-// DeleteSnapshot discards the staging directory of a snapshot. It never
-// unpublishes stored objects. A missing directory is a successful no-op.
-func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotID string) error {
-	if err := validateSandboxID(snapshotID); err != nil {
-		return fmt.Errorf("%w: invalid snapshot id %q", ErrInvalidConfig, snapshotID)
-	}
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	podUID := d.podUID
-	d.mu.RUnlock()
-	d.releaseRetainedPin(snapshotID)
-	staging := filepath.Join(stateRoot, snapshotStagingDir, snapshotID)
-	d.unprotectStaging(staging)
-	if err := d.cleanupSnapshotStaging(ctx, staging); err != nil {
-		return fmt.Errorf("remove snapshot staging %s: %w", staging, err)
-	}
-	if podUID != "" {
-		ociStaging := snapshotStagingPath(stateRoot, podUID, snapshotID, true)
-		d.unprotectStaging(ociStaging)
-		if err := d.cleanupSnapshotStaging(ctx, ociStaging); err != nil {
-			return fmt.Errorf("remove OCI snapshot staging %s: %w", ociStaging, err)
-		}
-	}
-	if spillRoot := d.snapshotSpillRoot(); spillRoot != "" {
-		_ = os.RemoveAll(filepath.Join(spillRoot, snapshotID))
-	}
-	return nil
-}
-
 // defaultSnapshotCapacityWait bounds the best-effort GC + recheck window
 // when the staging filesystem cannot hold the artifact set (a field so
 // tests can shorten it).
 const defaultSnapshotCapacityWait = 15 * time.Second
-
-// ensureDumpCapacity verifies the staging filesystem can hold the full
-// artifact set (instance rootfs + memory + margin), once after triggering
-// the image-cache GC and reclaiming unpinned OCI blobs. It must run before
-// the VM is paused: an ENOSPC mid-dump would burn the pause window for nothing.
-// Returns the retryable ErrInsufficientStorage sentinel when space stays short.
-func (d *Driver) ensureDumpCapacity(ctx context.Context, plan dumpPlan) error {
-	need, err := d.dumpFootprintBytes(plan)
-	if err != nil {
-		// The dump itself will report a precise error; do not block on
-		// unmeasurable inputs (e.g. a vanished state directory).
-		return nil //nolint:nilerr // unmeasurable footprint must not block the dump; the dump itself reports the precise error
-	}
-	return d.ensureStagingSpace(ctx, need)
-}
-
-// ensurePostDumpPackCapacity guards StateRoot before fsb-vm pack for high-dirty
-// Diff dumps and Full dumps that fell back from direct spill.
-func (d *Driver) ensurePostDumpPackCapacity(ctx context.Context, plan dumpPlan, ociSnapshot bool) error {
-	if !ociSnapshot {
-		return nil
-	}
-	if !plan.diffMemory && (plan.spillDirect() || plan.spillRoot == "") {
-		return nil
-	}
-	var stagedUpperBytes int64
-	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
-		if _, allocated, err := artifacts.AllocatedFileBytes(filepath.Join(plan.staging, name)); err == nil {
-			stagedUpperBytes += allocated
-		}
-	}
-	memFactor := int64(3)
-	if !plan.diffMemory || (plan.spillDirect() && distinctFilesystems(plan.spillDir, d.stateRootPath(plan))) {
-		// Full fallback already wrote memory.snap onto StateRoot; off-StateRoot
-		// direct spill keeps it on a separate filesystem.
-		memFactor = 2
-	}
-	need := 2*stagedUpperBytes + memFactor*plan.memoryAllocatedBytes + (512 << 20)
-	return d.ensureStagingSpace(ctx, need)
-}
-
-func (d *Driver) ensureStagingSpace(ctx context.Context, need int64) error {
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	d.mu.RUnlock()
-	return ensureStagingSpaceWith(ctx, stateRoot, need, d.snapshotFree, d.snapshotCapacityWait, d.TriggerImageGC, d.reclaimCheckpointBlobs)
-}
 
 func ensureStagingSpaceWith(
 	ctx context.Context,
@@ -816,12 +441,6 @@ func ensureStagingSpaceWith(
 		case <-time.After(3 * time.Second):
 		}
 	}
-}
-
-// dumpFootprintBytes computes the full artifact set size: the instance
-// rootfs logical size plus the guest memory with margin.
-func (d *Driver) dumpFootprintBytes(plan dumpPlan) (int64, error) {
-	return dumpFootprintBytesWith(d.stateRootPath(plan), d.ociRoot(), plan, d.stat)
 }
 
 func dumpFootprintBytesWith(stateRoot, ociRoot string, plan dumpPlan, statFn func(string) (os.FileInfo, error)) (int64, error) {
@@ -906,7 +525,6 @@ type dumpPlan struct {
 	memoryLogicalBytes   int64
 	memoryAllocatedBytes int64
 	pauseWindow          time.Duration
-	verifiedFiles        map[string]agentpull.VerifiedFile
 }
 
 // spillDirect reports whether OCI packing reads vmstate/memory straight from spillDir.
@@ -939,22 +557,6 @@ func (p *dumpPlan) cleanupSpill() {
 // jailRoot returns the jail root of the plan's Sandbox (jailer mode only).
 func (p dumpPlan) jailRoot() string {
 	return jailerRoot(filepath.Join(p.stateRoot, jailerChrootBaseDir), p.binaryName, truncatedSandboxID(p.sandboxID))
-}
-
-// snapshotSpillRoot returns the configured spill root ("" disables
-// spilling). It is read per call so tests can inject without racing the
-// driver lock.
-func (d *Driver) snapshotSpillRoot() string {
-	return strings.TrimSpace(os.Getenv(snapshotSpillDirEnv))
-}
-
-func (d *Driver) stateRootPath(plan dumpPlan) string {
-	if plan.stateRoot != "" {
-		return plan.stateRoot
-	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.config.StateRoot
 }
 
 var distinctFilesystems = pathsOnDistinctFilesystems
@@ -998,15 +600,6 @@ func canSpillDirectForFootprint(plan dumpPlan, stateRoot string, memBytes int64)
 	return true
 }
 
-// spillDirFor resolves the per-snapshot spill directory and applies the
-// capacity guard. It returns "" when spilling is disabled or the area
-// cannot hold the dump (the caller falls back to the
-// direct-to-staging dump). The guard needs the VM's memory size: unknown
-// sizes fall back rather than risk a mid-dump ENOSPC.
-func (d *Driver) spillDirFor(snapshotID, memoryQuantity string) string {
-	return spillDirForRoot(d.snapshotSpillRoot(), snapshotID, memoryQuantity)
-}
-
 func spillDirForRoot(root, snapshotID, memoryQuantity string) string {
 	if root == "" {
 		return ""
@@ -1033,198 +626,6 @@ func spillDirForRoot(root, snapshotID, memoryQuantity string) string {
 		return ""
 	}
 	return dir
-}
-
-// dumpRunningSandbox performs the pause/dump/resume window. The rootfs copy
-// and the vmstate/memory dump both happen inside the pause window for
-// consistency; when a spill area is available the dump lands THERE and the
-// relocation into the publish staging runs after the resume, so the pause
-// window pays the spill area's bandwidth (tmpfs/local NVMe) instead of the
-// StateRoot filesystem. The Sandbox keeps running on every failure path,
-// with a failed resume joined after (and never masking) the dump error.
-func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error { //nolint:gocognit,maintidx // pre-existing pause/dump/resume window; refactor tracked separately
-	releaseLifecycle, err := lockSandboxMutation(ctx, plan.stateRoot, plan.sandboxID)
-	if err != nil {
-		return err
-	}
-	defer releaseLifecycle()
-	snapshotMu.Lock()
-	locked := true
-	releasePauseWindow := func() {
-		if locked {
-			locked = false
-			snapshotMu.Unlock()
-		}
-	}
-	defer releasePauseWindow()
-
-	state, err := loadState(plan.sandboxDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, plan.sandboxID)
-		}
-		return err
-	}
-	if plan.identity != nil && !runtimecontract.SameRuntimeIdentity(*plan.identity, state.Config.Identity) {
-		return errors.New("snapshot source runtime identity changed")
-	}
-	if state.Phase != PhaseRunning || state.BootRecoveryError != "" {
-		return fmt.Errorf("%w: sandbox runtime is %q, must be Running", ErrInvalidConfig, state.Phase)
-	}
-	if state.APIAddress == "" {
-		return fmt.Errorf("%w: sandbox state carries no API socket", ErrInvalidConfig)
-	}
-	if err := os.MkdirAll(plan.staging, 0o750); err != nil {
-		return err
-	}
-
-	// Resolve the spill area BEFORE pausing: an unspillable dump falls back
-	// up front, never mid-window.
-	spillDir := d.spillDirFor(plan.snapshotID, state.Config.Limits.Memory)
-	plan.spilled = spillDir != ""
-
-	// The instance root drive: the state-directory copy in direct mode, the
-	// jail-root copy in jailer mode.
-	rootfs := filepath.Join(plan.sandboxDir, instanceRootfsName)
-	// Snapshot paths as the (possibly jailed) VMM sees them:
-	//   - direct + no spill: absolute staging paths;
-	//   - direct + spill: absolute paths inside the spill area;
-	//   - jailed (either way): chroot-relative under snapshots/, with the
-	//     spill area bind-mounted over the jail's snapshots/ when spilled —
-	//     the restore hard links in that directory are never touched
-	//     (dedicated dump file names, and hidden behind the bind anyway).
-	vmstateTarget := filepath.Join(plan.staging, vmstateSnapshotName)
-	memoryTarget := filepath.Join(plan.staging, memorySnapshotName)
-	if plan.spilled && !plan.jailed {
-		vmstateTarget = filepath.Join(spillDir, jailedDumpVMStateName)
-		memoryTarget = filepath.Join(spillDir, jailedDumpMemoryName)
-	}
-	jailDumpDir := ""
-	if plan.jailed {
-		rootfs = filepath.Join(plan.jailRoot(), rootfsImageName)
-		jailDumpDir = filepath.Join(plan.jailRoot(), jailerSnapshotDumpDir)
-		if err := os.MkdirAll(jailDumpDir, 0o750); err != nil {
-			return err
-		}
-		if plan.spilled {
-			// The spill root was bind-mounted into the jail at instance
-			// creation; the per-snapshot directory is reachable behind it.
-			// A sandbox created before the spill was configured (or whose
-			// bind failed) falls back to the in-jail dump.
-			if _, err := os.Stat(filepath.Join(plan.jailRoot(), jailerSpillDirName, plan.snapshotID)); err != nil {
-				plan.spilled = false
-				_ = os.RemoveAll(spillDir)
-				spillDir = ""
-			}
-		}
-		if plan.spilled {
-			vmstateTarget = filepath.ToSlash(filepath.Join("/", jailerSpillDirName, plan.snapshotID, jailedDumpVMStateName))
-			memoryTarget = filepath.ToSlash(filepath.Join("/", jailerSpillDirName, plan.snapshotID, jailedDumpMemoryName))
-		} else {
-			vmstateTarget = filepath.ToSlash(filepath.Join("/", jailerSnapshotDumpDir, jailedDumpVMStateName))
-			memoryTarget = filepath.ToSlash(filepath.Join("/", jailerSnapshotDumpDir, jailedDumpMemoryName))
-		}
-	}
-	if plan.spilled {
-		plan.spillDir = spillDir
-	}
-
-	sourceRef, err := restoreReference(state.Config.Desired)
-	if err != nil {
-		return err
-	}
-	ociRoot := strings.HasPrefix(sourceRef, "oci://")
-	if ociRoot {
-		rootfs = filepath.Join(filepath.Dir(rootfs), rootfsDeviceName)
-	}
-	cleanupSpill := func() {
-		if !plan.spilled {
-			return
-		}
-		plan.cleanupSpill()
-	}
-
-	snapParent, prepErr := d.prepareDumpTargets(plan, state, ociRoot, vmstateTarget, memoryTarget, spillDir, jailDumpDir)
-	if prepErr != nil {
-		cleanupSpill()
-		return prepErr
-	}
-
-	// Clone the instance rootfs BEFORE pausing when the filesystem supports
-	// reflinks: the clone is atomic at the extent level (concurrent guest
-	// writes COW into new extents and never touch the copy), and
-	// disk-behind-memory is the crash-consistent direction — so a slow
-	// reflink (seconds on a loaded host) no longer sits in the
-	// business-visible pause window. Filesystems without reflinks keep the
-	// in-window full copy: it is not atomic and must happen while paused.
-	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
-	rootfsCloned := false
-	if !ociRoot && reflinkOnly(rootfs, stagedRootfs) == nil {
-		rootfsCloned = true
-	}
-
-	client := d.newClient(state.APIAddress)
-	defer client.Close()
-	pauseStarted := time.Now()
-	dumpSpan := oteltrace.SpanFromContext(ctx)
-	dumpSpan.SetAttributes(
-		attribute.Bool("fast_sandbox.spilled", plan.spilled),
-		attribute.Bool("fast_sandbox.jailed", plan.jailed),
-		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
-		attribute.Bool("fast_sandbox.oci_root", ociRoot),
-		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
-	)
-	if err := client.Pause(ctx); err != nil {
-		plan.pauseWindow = time.Since(pauseStarted)
-		dumpSpan.SetAttributes(attribute.Int64("fast_sandbox.pause_window_ms", plan.pauseWindow.Milliseconds()))
-		cleanupSpill()
-		return fmt.Errorf("pause microVM: %w", err)
-	}
-	dumpErr := func() error {
-		if !rootfsCloned && !ociRoot {
-			if copyErr := copyReflinkOrCopy(rootfs, stagedRootfs); copyErr != nil {
-				return fmt.Errorf("copy instance rootfs: %w", copyErr)
-			}
-		}
-		snapshotType, saveErr := consumeDirtyTrackingForSnapshot(plan.sandboxDir, state, plan.diffMemory)
-		if saveErr != nil {
-			return saveErr
-		}
-		err := client.CreateSnapshot(ctx, SnapshotCreateRequest{
-			SnapshotType: snapshotType,
-			SnapshotPath: vmstateTarget,
-			MemFilePath:  memoryTarget,
-		})
-		if err != nil {
-			return fmt.Errorf("create Firecracker snapshot: %w", err)
-		}
-		if ociRoot {
-			if upperErr := d.captureOCISnapshotMetadata(ctx, plan, snapParent); upperErr != nil {
-				return upperErr
-			}
-		}
-		return nil
-	}()
-	// The VM resumes regardless of the dump outcome: the business-visible
-	// pause window closes here.
-	_, resumeErr := resumeVM(ctx, client, plan.bootTimeout)
-	plan.pauseWindow = time.Since(pauseStarted)
-	dumpSpan.SetAttributes(attribute.Int64("fast_sandbox.pause_window_ms", plan.pauseWindow.Milliseconds()))
-	// The pause window is closed: the next VM of this Fastlet may pause while
-	// this dump is moved out of the jail / spill area (its own directory).
-	releasePauseWindow()
-	if resumeErr != nil {
-		cleanupSpill()
-		if dumpErr != nil {
-			return errors.Join(dumpErr, fmt.Errorf("resume microVM after failed dump: %w", resumeErr))
-		}
-		return fmt.Errorf("resume microVM after snapshot: %w", resumeErr)
-	}
-	if dumpErr != nil {
-		cleanupSpill()
-		return dumpErr
-	}
-	return finalizeStagedDump(plan, dumpSpan, spillDir, jailDumpDir)
 }
 
 func finalizeStagedDump(plan *dumpPlan, dumpSpan oteltrace.Span, spillDir, jailDumpDir string) error {
@@ -1305,146 +706,6 @@ const (
 	policyBundleName = agentprotocol.PolicyBundleName
 )
 
-// stageCheckpointVault exports the subject's egress vault into the checkpoint
-// staging directory (no-op without a mover). The Handler copies the file
-// itself: a successful export with no file at the target simply means the
-// subject held no vault; any transfer failure fails the checkpoint so the
-// egress-local file survives for the retry.
-func (d *Driver) stageCheckpointVault(ctx context.Context, sandboxUID, staging string) error {
-	d.mu.RLock()
-	mover := d.stateMover
-	d.mu.RUnlock()
-	if mover == nil {
-		return nil //nolint:nilerr // no mover wired: state transfers disabled
-	}
-	if err := mover.ExportState(ctx, sandboxUID, runtimecontract.StateKindVault, filepath.Join(staging, vaultBundleName)); err != nil {
-		return fmt.Errorf("export egress vault for the checkpoint bundle: %w", err)
-	}
-	return nil
-}
-
-// stageCheckpointPolicy exports the subject's egress-recorded network policy
-// into the checkpoint staging directory (no-op without a mover). Checkpoint
-// snapshots only — the export seals the subject on the egress side, and a
-// template's completion path never imports, so a template export would
-// leave the still-running source without policy CRUD. Same failure posture
-// as the vault: a transfer failure fails the checkpoint so the egress-local
-// file survives for the retry.
-func (d *Driver) stageCheckpointPolicy(ctx context.Context, sandboxUID, staging string) error {
-	d.mu.RLock()
-	mover := d.stateMover
-	d.mu.RUnlock()
-	if mover == nil {
-		return nil //nolint:nilerr // no mover wired: state transfers disabled
-	}
-	if err := mover.ExportState(ctx, sandboxUID, runtimecontract.StateKindPolicy, filepath.Join(staging, policyBundleName)); err != nil {
-		return fmt.Errorf("export egress policy for the snapshot bundle: %w", err)
-	}
-	return nil
-}
-
-// stageTemplateState exports the subject's egress state files (vault,
-// recorded policy) into the template staging directory WITHOUT sealing the
-// subject — the HandlerStatus.TemplateStateExport semantics, so the
-// still-running source keeps full relay CRUD (a template's completion path
-// never imports). A silent no-op without a mover or when the mover carries
-// no template-carry capability. A Handler WITHOUT the capability is a LOUD
-// failure (the mover surfaces it): a snapshot must be a complete capture,
-// and publishing a state-less template as if it were the source's state is
-// exactly the regression to avoid. Any transfer failure fails the template
-// with the handler's reason.
-func (d *Driver) stageTemplateState(ctx context.Context, sandboxUID, staging string) error {
-	d.mu.RLock()
-	mover := d.stateMover
-	d.mu.RUnlock()
-	if mover == nil {
-		return nil //nolint:nilerr // no mover wired: state transfers disabled
-	}
-	carrier, ok := mover.(interface {
-		ExportTemplateState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error
-	})
-	if !ok {
-		return nil //nolint:nilerr // mover without the template-carry capability
-	}
-	for _, state := range []struct {
-		kind  runtimecontract.StateKind
-		name  string
-		stage func() error
-	}{
-		{runtimecontract.StateKindVault, "vault", func() error {
-			return carrier.ExportTemplateState(ctx, sandboxUID, runtimecontract.StateKindVault, filepath.Join(staging, vaultBundleName))
-		}},
-		{runtimecontract.StateKindPolicy, "policy", func() error {
-			return carrier.ExportTemplateState(ctx, sandboxUID, runtimecontract.StateKindPolicy, filepath.Join(staging, policyBundleName))
-		}},
-	} {
-		if err := state.stage(); err != nil {
-			return fmt.Errorf("export egress %s for the template bundle: %w", state.name, err)
-		}
-	}
-	return nil
-}
-
-// importTemplateCarry lands a template-borne state record as the fresh
-// subject's seed, for a fresh boot whose template bundle carries state files
-// (the clone boots with the template's state, re-stamped to the clone's
-// fence at its first registration). Resume restores take the restore-import
-// path instead; the landing is a silent no-op without a mover, without the
-// mover's template-carry capability, or when the template bundle carries no
-// state. Provenance is manifest-enforced exactly like the restore import
-// (sha256 + size, stat-first bounded); every rejected posture degrades the
-// clone to the CRD seed and never fails the create.
-func (d *Driver) importTemplateCarry(ctx context.Context, spec fastletapi.SandboxDesiredSpec, restoreRef, bundleDir, sandboxUID string) {
-	if spec.Restore != nil {
-		return //nolint:nilerr // restores take the restore-import path
-	}
-	d.mu.RLock()
-	mover := d.stateMover
-	d.mu.RUnlock()
-	if mover == nil {
-		return
-	}
-	carrier, ok := mover.(interface {
-		ImportTemplateState(ctx context.Context, sandboxUID string, kind runtimecontract.StateKind, bundlePath string) error
-	})
-	if !ok {
-		return //nolint:nilerr // mover without the template-carry capability
-	}
-	for _, state := range []struct {
-		kind      runtimecontract.StateKind
-		bundle    string
-		maxBytes  int64
-		marker    func(string) (*fileMarker, bool, error)
-		sentinelM error
-		sentinelU error
-	}{
-		{runtimecontract.StateKindVault, vaultBundleName, maxVaultBundleBytes, vaultManifestMarker, errVaultBundleMissing, errVaultBundleUnlisted},
-		{runtimecontract.StateKindPolicy, policyBundleName, maxPolicyBundleBytes, policyManifestMarker, errPolicyBundleMissing, errPolicyBundleUnlisted},
-	} {
-		bundlePath := filepath.Join(bundleDir, state.bundle)
-		marker, markerPresent, markerErr := state.marker(bundleDir)
-		if markerErr != nil {
-			klog.ErrorS(markerErr, "read the template manifest for the "+string(state.kind)+" provenance failed; the clone degrades to the CRD seed",
-				"sandboxID", sandboxUID, "template", restoreRef)
-			continue
-		}
-		importRestoreBundle(ctx, importPlan{
-			sandboxUID: sandboxUID,
-			sharedDir:  d.stateImportDir(restoreRef, sandboxUID),
-			restoreRef: restoreRef, path: bundlePath, marker: marker, markerPresent: markerPresent,
-			maxBytes: state.maxBytes,
-			subject:  "template " + string(state.kind),
-			degrade:  "the clone degrades to the CRD seed",
-			importIt: func(path string) error {
-				return carrier.ImportTemplateState(ctx, sandboxUID, state.kind, path)
-			},
-			sentinelMissing:  state.sentinelM,
-			sentinelUnlisted: state.sentinelU,
-			sentinelMismatch: errPolicyBundleMismatch,
-		})
-	}
-}
-
 // maxVaultBundleBytes bounds the vault bundle file buffered for provenance
 // verification. The vault is decoupled from the binding-input cap, so the
 // bound is its own (generous) limit; nothing larger is ever legitimate.
@@ -1455,177 +716,12 @@ const maxVaultBundleBytes = 4 << 20
 // MaxEncodedPolicyFileBytes (≈68 KiB), so nothing larger is ever legitimate.
 const maxPolicyBundleBytes = 1 << 20
 
-// importRestoreVault delivers a restored checkpoint's vault bundle file to
-// egress — before the data plane becomes ready. Only a resumed checkpoint
-// carries the file (golden-image caches never do); a nil mover is a no-op.
-// The committed manifest's platform.stateFiles entry is the provenance:
-// an authorized-but-missing file, a read failure, a marker/size/digest
-// mismatch, or an import failure all degrade the subject's vault
-// fail-closed and observably — mirroring the corrupt vault file posture at
-// registration. The Handler reads the bundle file itself; the driver only
-// verifies it and hands over the path.
-func (d *Driver) importRestoreVault(ctx context.Context, spec fastletapi.SandboxDesiredSpec, restoreRef, vmstatePath, sandboxUID string) {
-	if spec.Restore == nil {
-		return
-	}
-	d.mu.RLock()
-	mover := d.stateMover
-	d.mu.RUnlock()
-	if mover == nil {
-		return
-	}
-	bundleDir := filepath.Dir(vmstatePath)
-	vaultPath := filepath.Join(bundleDir, vaultBundleName)
-
-	marker, markerPresent, markerErr := vaultManifestMarker(bundleDir)
-	if markerErr != nil {
-		klog.ErrorS(markerErr, "read the checkpoint manifest for the vault provenance failed; the restored Sandbox vault degrades",
-			"sandboxID", sandboxUID, "checkpoint", restoreRef, "file", vaultPath)
-		return
-	}
-
-	importRestoreBundle(ctx, importPlan{
-		sandboxUID: sandboxUID,
-		sharedDir:  d.stateImportDir(restoreRef, sandboxUID),
-		restoreRef: restoreRef, path: vaultPath, marker: marker, markerPresent: markerPresent,
-		maxBytes: maxVaultBundleBytes,
-		subject:  "vault",
-		degrade:  "the restored Sandbox vault degrades",
-		importIt: func(path string) error {
-			return mover.ImportState(ctx, sandboxUID, runtimecontract.StateKindVault, path)
-		},
-		sentinelMissing:  errVaultBundleMissing,
-		sentinelUnlisted: errVaultBundleUnlisted,
-		sentinelMismatch: errVaultBundleMismatch,
-	})
-}
-
-// importRestorePolicy delivers a restored checkpoint's recorded-policy bundle
-// file to egress — before the data plane becomes ready, so the imported
-// record is authoritative over the SET_BINDING replay that seeds the
-// bootstrap binding input. Only a resumed checkpoint carries the file; a nil
-// mover is a no-op. The committed manifest's policy.json files entry is the
-// enforced provenance (sha256 + size, stat-first bounded): anything
-// unverified is never delivered, and the restored subject keeps the
-// bootstrap binding policy — the pre-transfer semantics, observably.
-func (d *Driver) importRestorePolicy(ctx context.Context, spec fastletapi.SandboxDesiredSpec, restoreRef, vmstatePath, sandboxUID string) {
-	if spec.Restore == nil {
-		return
-	}
-	d.mu.RLock()
-	mover := d.stateMover
-	d.mu.RUnlock()
-	if mover == nil {
-		return
-	}
-	bundleDir := filepath.Dir(vmstatePath)
-	policyPath := filepath.Join(bundleDir, policyBundleName)
-
-	marker, markerPresent, markerErr := policyManifestMarker(bundleDir)
-	if markerErr != nil {
-		klog.ErrorS(markerErr, "read the snapshot manifest for the policy provenance failed; the restored Sandbox keeps the bootstrap binding policy",
-			"sandboxID", sandboxUID, "checkpoint", restoreRef, "file", policyPath)
-		return
-	}
-
-	importRestoreBundle(ctx, importPlan{
-		sandboxUID: sandboxUID,
-		sharedDir:  d.stateImportDir(restoreRef, sandboxUID),
-		restoreRef: restoreRef, path: policyPath, marker: marker, markerPresent: markerPresent,
-		maxBytes: maxPolicyBundleBytes,
-		subject:  "policy",
-		degrade:  "the restored Sandbox keeps the bootstrap binding policy",
-		importIt: func(path string) error {
-			return mover.ImportState(ctx, sandboxUID, runtimecontract.StateKindPolicy, path)
-		},
-		sentinelMissing:  errPolicyBundleMissing,
-		sentinelUnlisted: errPolicyBundleUnlisted,
-		sentinelMismatch: errPolicyBundleMismatch,
-	})
-}
-
 // importPlan carries one restore-side state bundle delivery: the verified
 // hand-over of a manifest-provenanced bundle file to the mover.
 type importPlan struct {
-	sharedDir     string // OCI mounts are container-private; handlers need a shared file.
-	sandboxUID    string
-	restoreRef    string
-	path          string
-	marker        *fileMarker
-	markerPresent bool
-	maxBytes      int64
-	// subject names the state slice in log lines ("vault", "policy");
-	// degrade names the observable consequence of a failed delivery.
-	subject string
-	degrade string
-	// importIt performs the handler hand-over once provenance holds (the
-	// caller's closure captures the mover and the state kind).
-	importIt func(string) error
-	// sentinels mark the degradation cause in the log line.
-	sentinelMissing, sentinelUnlisted, sentinelMismatch error
-}
-
-// importRestoreBundle verifies one staged bundle file against its manifest
-// provenance and hands it to the mover. Every rejected posture (missing
-// file, unlisted file, size/digest mismatch, read or import failure) is a
-// logged degradation that never fails the restore: the control plane has
-// already resumed the Sandbox, and the subject's state on the handler
-// degrades fail-closed (vault) or to the binding-input fallback (policy) —
-// both observable.
-func importRestoreBundle(ctx context.Context, plan importPlan) {
-	info, statErr := os.Stat(plan.path)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			if plan.markerPresent {
-				// The manifest authorizes state but the bundle file is
-				// gone (partial cache damage): never a silent skip.
-				klog.ErrorS(plan.sentinelMissing, "snapshot manifest authorizes "+plan.subject+" but the bundle file is missing; "+plan.degrade,
-					"sandboxID", plan.sandboxUID, "checkpoint", plan.restoreRef, "file", plan.path)
-			}
-			return //nolint:nilerr // no manifest-listed state: nothing to import
-		}
-		klog.ErrorS(statErr, "read bundled egress "+plan.subject+" failed; "+plan.degrade,
-			"sandboxID", plan.sandboxUID, "checkpoint", plan.restoreRef, "file", plan.path)
-		return //nolint:nilerr // already logged
-	}
-	if !plan.markerPresent {
-		klog.ErrorS(plan.sentinelUnlisted, "bundled "+plan.subject+" file is not listed by the snapshot manifest; "+plan.degrade,
-			"sandboxID", plan.sandboxUID, "checkpoint", plan.restoreRef, "file", plan.path)
-		return //nolint:nilerr // unverified state bytes are never delivered
-	}
-	// Stat-first bounds: the whole file is never buffered before the size
-	// contract holds, so a corrupted/replaced file cannot grow the driver's
-	// memory arbitrarily.
-	if info.Size() != plan.marker.SizeBytes || info.Size() > plan.maxBytes {
-		klog.ErrorS(plan.sentinelMismatch, "bundled "+plan.subject+" size mismatches the manifest entry; "+plan.degrade,
-			"sandboxID", plan.sandboxUID, "checkpoint", plan.restoreRef, "file", plan.path,
-			"stagedBytes", info.Size(), "manifestBytes", plan.marker.SizeBytes)
-		return //nolint:nilerr // already logged
-	}
-	bundleData, readErr := os.ReadFile(plan.path)
-	if readErr != nil {
-		klog.ErrorS(readErr, "read bundled egress "+plan.subject+" failed; "+plan.degrade,
-			"sandboxID", plan.sandboxUID, "checkpoint", plan.restoreRef, "file", plan.path)
-		return //nolint:nilerr // already logged
-	}
-	if plan.marker.SHA256 != artifacts.SHA256Of(bundleData) {
-		klog.ErrorS(plan.sentinelMismatch, "bundled "+plan.subject+" digest mismatches the manifest entry; "+plan.degrade,
-			"sandboxID", plan.sandboxUID, "checkpoint", plan.restoreRef, "file", plan.path)
-		return //nolint:nilerr // unverified state bytes are never delivered
-	}
-	if importErr := deliverStateBundle(plan, bundleData); importErr != nil {
-		klog.ErrorS(importErr, "egress "+plan.subject+" import failed; "+plan.degrade,
-			"sandboxID", plan.sandboxUID, "checkpoint", plan.restoreRef)
-	}
-}
-
-// stateImportDir selects an ordinary shared directory for OCI state handoff.
-// Native bundles already live on the shared filesystem.
-func (d *Driver) stateImportDir(reference, sandboxUID string) string {
-	if !strings.HasPrefix(reference, ocitemplate.Prefix) {
-		return ""
-	}
-	return filepath.Join(d.config.StateRoot, sandboxStateDir, sandboxUID)
+	sharedDir string // OCI mounts are container-private; handlers need a shared file.
+	path      string
+	importIt  func(string) error
 }
 
 func deliverStateBundle(plan importPlan, verified []byte) error {
@@ -1648,8 +744,6 @@ func deliverStateBundle(plan importPlan, verified []byte) error {
 	return plan.importIt(path)
 }
 
-// fileMarker is a manifest provenance entry: a sha256 + size pair that
-// authorizes exactly one bundle file content.
 type fileMarker = artifacts.ManifestFile
 
 // sentinel degradation causes of the restore import; the log line carries
@@ -1663,15 +757,6 @@ var (
 	errPolicyBundleUnlisted = errors.New("policy bundle file not listed by the manifest")
 	errPolicyBundleMismatch = errors.New("policy bundle does not match the manifest entry")
 )
-
-// vaultManifestMarker resolves vault provenance from platform.stateFiles.
-func vaultManifestMarker(bundleDir string) (*fileMarker, bool, error) {
-	return stateFileMarker(bundleDir, vaultBundleName)
-}
-
-func policyManifestMarker(bundleDir string) (*fileMarker, bool, error) {
-	return stateFileMarker(bundleDir, policyBundleName)
-}
 
 func stateFileMarker(bundleDir, name string) (*fileMarker, bool, error) {
 	raw, err := os.ReadFile(filepath.Join(bundleDir, snapshotManifestName))
@@ -1975,13 +1060,6 @@ func unlinkStaleDumpTargets(plan *dumpPlan, vmstateTarget, memoryTarget, spillDi
 	return nil
 }
 
-func (d *Driver) prepareDumpTargets(plan *dumpPlan, state *SandboxState, ociRoot bool, vmstateTarget, memoryTarget, spillDir, jailDumpDir string) (ocitemplate.SnapfilesParent, error) {
-	if err := unlinkStaleDumpTargets(plan, vmstateTarget, memoryTarget, spillDir, jailDumpDir); err != nil {
-		return ocitemplate.SnapfilesParent{}, err
-	}
-	return d.resolveDiffSnapshotParent(plan, state, ociRoot, spillDir, jailDumpDir), nil
-}
-
 func diffSnapshotParentFor(ociRoot, sandboxID string, dirtyPagesTracked, logFallback bool, probeFn func(string) bool, dirs ...string) (ocitemplate.SnapfilesParent, bool) {
 	if !dirtyPagesTracked || !diffMemorySnapshotEnabled() {
 		return ocitemplate.SnapfilesParent{}, false
@@ -2020,10 +1098,6 @@ func canUseDiffMemoryForFootprintWith(ociRoot string, plan dumpPlan, state *Sand
 	return ok
 }
 
-func (d *Driver) resolveDiffSnapshotParent(plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string) ocitemplate.SnapfilesParent {
-	return resolveDiffSnapshotParentFor(d.ociRoot(), plan, state, ociRoot, spillDir, jailDumpDir)
-}
-
 func resolveDiffSnapshotParentFor(ociRootPath string, plan *dumpPlan, state *SandboxState, ociRoot bool, spillDir, jailDumpDir string) ocitemplate.SnapfilesParent {
 	if !ociRoot {
 		return ocitemplate.SnapfilesParent{}
@@ -2054,18 +1128,6 @@ func consumeDirtyTrackingForSnapshot(sandboxDir string, state *SandboxState, dif
 		return "Diff", nil
 	}
 	return "Full", nil
-}
-
-func (d *Driver) captureOCISnapshotMetadata(ctx context.Context, plan *dumpPlan, snapParent ocitemplate.SnapfilesParent) error {
-	if err := captureOCIUpper(context.WithoutCancel(ctx), d.ociRoot(), plan.sandboxID, plan.staging, d.upperCopyPolicy()); err != nil {
-		return fmt.Errorf("freeze OverlayBD private upper: %w", err)
-	}
-	if plan.diffMemory {
-		if err := writeOCISnapfilesParent(plan.staging, snapParent); err != nil {
-			return fmt.Errorf("record OverlayBD snapfiles parent: %w", err)
-		}
-	}
-	return nil
 }
 
 func readSourceManifest(stateRoot, ociRoot, image, sandboxID string) ([]byte, error) {

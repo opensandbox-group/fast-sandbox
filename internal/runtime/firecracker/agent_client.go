@@ -247,3 +247,9 @@ func (c *agentHTTPClient) doJSON(ctx context.Context, path string, input, output
 	}
 	return nil
 }
+
+const agentHealthTimeout = 10 * time.Second
+
+func errorsIsAgentUnreachable(err error) bool {
+	return err != nil && errors.Is(err, errAgentUnreachable)
+}

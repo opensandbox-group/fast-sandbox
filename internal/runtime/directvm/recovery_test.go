@@ -499,6 +499,32 @@ func TestRecoverFencedExitedAttemptReturnsClearedFencesMatchingInspect(t *testin
 	require.Equal(t, inspected.BootRecoveryPending, recovered[0].BootRecoveryPending)
 }
 
+func TestReconcileSandboxRunsRecoverCaptureBeforeExitedTerminalization(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-reconcile-exited-fence", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
+
+	rec, ok := h.store.get(id.SandboxUID)
+	require.True(t, ok)
+	rec.RecoveryRequired = true
+	rec.CaptureFenced = true
+	h.store.seed(rec)
+	h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, captureInFlight: true, message: "exited during capture"})
+
+	h.events.reset()
+	require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+	require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
+
+	inspected, err := h.coord.InspectSandbox(ctx, id)
+	require.NoError(t, err)
+	require.False(t, inspected.RecoveryRequired)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, inspected.Observation.State)
+}
+
 func indexOf(items []string, target string) int {
 	for i, item := range items {
 		if item == target {

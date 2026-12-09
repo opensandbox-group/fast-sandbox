@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -16,17 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"k8s.io/klog/v2"
 	"oras.land/oras-go/v2/registry"
 
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
-	"fast-sandbox/internal/firecrackervmm"
-	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
-	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
-	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 const (
@@ -62,11 +56,6 @@ func validateOCIReference(image string) error {
 	return nil
 }
 
-// ociRoot separates Pod-private backing files while the daemon/cache are shared.
-func (d *Driver) ociRoot() string {
-	return ociRootForPod(d.config.StateRoot, d.podUID)
-}
-
 func ociRootForPod(stateRoot, podUID string) string {
 	root := filepath.Join(stateRoot, "oci")
 	if podUID != "" {
@@ -80,14 +69,6 @@ func ociRootForPod(stateRoot, podUID string) string {
 func ociPlainHTTP() bool {
 	value := strings.TrimSpace(os.Getenv("FAST_SANDBOX_OCI_PLAIN_HTTP"))
 	return value == "1" || strings.EqualFold(value, "true")
-}
-
-func (d *Driver) fsbArgs() []string {
-	return d.fsbArgsWithPlainHTTP(ociPlainHTTP())
-}
-
-func (d *Driver) fsbArgsWithPlainHTTP(plainHTTP bool) []string {
-	return buildFSBArgs(d.config.StateRoot, d.ociRoot(), d.config.VMMDir, d.config.BinaryPath, plainHTTP)
 }
 
 func buildFSBArgs(stateRoot, ociRoot, vmmDir, binaryPath string, plainHTTP bool) []string {
@@ -148,10 +129,6 @@ type ociTemplateInvocation struct {
 	credential registryconfig.Credential
 }
 
-func (d *Driver) ociTemplateInput(image, id string) (ociTemplateInvocation, error) {
-	return buildOCITemplateInput(d.config.StateRoot, d.ociRoot(), d.config.VMMDir, d.config.BinaryPath, image, id, nil)
-}
-
 func marshalOCIDockerAuth(key, username, password string) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"auths": map[string]any{
@@ -198,10 +175,6 @@ func buildOCITemplateInput(stateRoot, ociRoot, vmmDir, binaryPath, image, id str
 		input:      raw,
 		credential: credential,
 	}, nil
-}
-
-func (d *Driver) prewarmOCI(ctx context.Context, image string) error {
-	return prewarmOCIWith(ctx, d.config.StateRoot, d.ociRoot(), d.config.VMMDir, d.config.BinaryPath, image, nil, nil)
 }
 
 func prewarmOCIWith(
@@ -267,131 +240,9 @@ func redactOCIRegistryCredential(message string, credential registryconfig.Crede
 	return strings.NewReplacer(replacements...).Replace(message)
 }
 
-func (d *Driver) attachOCIInNamespace(ctx context.Context, id, image string, localOnly bool, namespace string) (rootfs, vmstate, memory string, resultErr error) {
-	invocation, err := d.ociTemplateInput(image, id)
-	if err != nil {
-		return "", "", "", err
-	}
-	dir := filepath.Join(d.ociRoot(), "inputs")
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return "", "", "", err
-	}
-	file := filepath.Join(dir, id+".json")
-	if err = os.WriteFile(file, invocation.input, 0600); err != nil {
-		return "", "", "", err
-	}
-	defer os.Remove(file)
-	home := filepath.Join(d.ociRoot(), "sandboxes", id)
-	if _, err = os.Stat(home); !errors.Is(err, os.ErrNotExist) {
-		return "", "", "", fmt.Errorf("OCI sandbox home already exists or is inaccessible: %s", home)
-	}
-	// fsb-vm rolls back normal failures. Retry teardown if it retained resources,
-	// or if attachment succeeded but reading the resulting state fails.
-	defer func() {
-		if resultErr != nil {
-			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
-		}
-	}()
-	args := append(invocation.args, "create", "--prepare-only")
-	if localOnly {
-		args = append(args, "--local-manifest-only")
-		if namespace != "" {
-			args = append(args, "--namespace", namespace)
-		}
-	}
-	args = append(args, "-f", file)
-	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
-	if err != nil {
-		if localOnly && strings.Contains(string(output), fsbLocalArtifactUnavailableMarker) {
-			detail := redactOCIRegistryCredential(strings.TrimSpace(string(output)), invocation.credential)
-			return "", "", "", fmt.Errorf("%w: %w: %s", runtimecontract.ErrLocalArtifactUnavailable, err, detail)
-		}
-		return "", "", "", fmt.Errorf("attach OCI template: %w: %s", err, output)
-	}
-	if trimmed := strings.TrimSpace(string(output)); trimmed != "" {
-		klog.V(2).InfoS("firecracker oci cli timing", "sandboxID", id, "output", trimmed)
-	}
-	var state struct {
-		Rootfs struct {
-			Path string `json:"dev_path"`
-		} `json:"rootfs_device"`
-	}
-	raw, err := os.ReadFile(filepath.Join(home, "state.json"))
-	if err != nil {
-		return "", "", "", err
-	}
-	if err = json.Unmarshal(raw, &state); err != nil {
-		return "", "", "", err
-	}
-	if state.Rootfs.Path == "" {
-		return "", "", "", fmt.Errorf("OCI attachment state has no rootfs device")
-	}
-	return state.Rootfs.Path, filepath.Join(home, "mnt/vmstate.bin"), filepath.Join(home, "mnt/memfile"), nil
-}
-
 // Platform metadata comes from the prepared files, backed by the OCI config
 // for single-image RootfsOnly artifacts or snapfiles for legacy pairs.
 type ociRestoreMetadata = artifacts.VMManifest
-
-type ociAttachment struct {
-	vmm                     *firecrackervmm.Selection
-	rootfs, vmstate, memory string
-	metadata                ociRestoreMetadata
-	duration                time.Duration
-}
-
-func (d *Driver) prepareOCIRestore(ctx context.Context, directory, reference string, config *fastletapi.RuntimeSandboxConfig) (attachment ociAttachment, resultErr error) {
-	started := time.Now()
-	ctx, span := observability.Start(ctx, "fastlet.firecracker.oci.prepare")
-	defer func() {
-		attachment.duration = time.Since(started)
-		observability.End(span, resultErr)
-	}()
-	id := config.Identity.SandboxUID
-	// Record ownership before CLI side effects for crash recovery.
-	if err := saveStateAtomic(directory, &SandboxState{Config: *config, Phase: PhaseStarting}); err != nil {
-		return attachment, err
-	}
-	var err error
-	attachment.rootfs, attachment.vmstate, attachment.memory, err = d.attachOCIInNamespace(ctx, id, reference, config.Desired.LocalOnly, config.Identity.Namespace)
-	if err != nil {
-		return attachment, err
-	}
-	defer func() {
-		if resultErr != nil {
-			resultErr = errors.Join(resultErr, d.releaseOCI(context.Background(), id))
-		}
-	}()
-	attachment.metadata, err = readPreparedOCIMetadata(d.ociRoot(), id)
-	if err != nil {
-		return attachment, err
-	}
-	metadata := attachment.metadata
-	attachment.vmm, err = d.preparedVMM(ctx, id, metadata)
-	if err != nil {
-		return attachment, err
-	}
-
-	if err := validateOCIResumeOwner(metadata, config); err != nil {
-		return attachment, err
-	}
-	hasMachine := metadata.Machine.VCPUCount > 0 && metadata.Machine.MemoryMiB > 0
-	if config.Desired.RootfsBootDigest == "" {
-		if err := validateRestoreMachine(config.Limits, d.config, metadata.Machine, hasMachine); err != nil {
-			return attachment, err
-		}
-	}
-	if metadata.IsRootfsOnly() {
-		if err := checkRootfsBootCompatibility(metadata, d.selectionVersion(attachment.vmm)); err != nil {
-			return attachment, err
-		}
-	} else {
-		if err := checkRestoreCompatibility(metadata.Compatibility, artifacts.HostCPUIdentity(), d.selectionVersion(attachment.vmm), reference); err != nil {
-			return attachment, err
-		}
-	}
-	return attachment, nil
-}
 
 func readPreparedOCIMetadata(ociRoot, id string) (ociRestoreMetadata, error) {
 	var metadata ociRestoreMetadata
@@ -448,41 +299,4 @@ func readPreparedOCIMetadata(ociRoot, id string) (ociRestoreMetadata, error) {
 
 func readPreparedOCIManifest(ociRoot, id string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(ociRoot, "sandboxes", id, "mnt", snapshotManifestName))
-}
-func (d *Driver) releaseOCI(ctx context.Context, id string) error {
-	home := filepath.Join(d.ociRoot(), "sandboxes", id)
-	if _, err := os.Stat(home); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	args := append(d.fsbArgs(), "delete", id)
-	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("release OCI template devices: %w: %s", err, output)
-	}
-	return nil
-}
-func (d *Driver) prepareOCIInstance(id, directory, rootfs, vmstate, memory string) (string, string, string, error) {
-	if d.config.JailerPath == "" {
-		if err := os.Symlink(rootfs, filepath.Join(directory, rootfsDeviceName)); err != nil {
-			return "", "", "", err
-		}
-		return rootfs, "", filepath.Join(directory, "api.sock"), nil
-	}
-	root := jailerRoot(filepath.Join(d.config.StateRoot, jailerChrootBaseDir), filepath.Base(d.config.BinaryPath), truncatedSandboxID(id))
-	if err := os.MkdirAll(filepath.Join(root, jailerChrootSnapshotsDir), 0750); err != nil {
-		return "", "", "", err
-	}
-	for _, entry := range []struct{ source, target string }{{rootfs, rootfsDeviceName}, {vmstate, filepath.Join(jailerChrootSnapshotsDir, vmstateSnapshotName)}, {memory, filepath.Join(jailerChrootSnapshotsDir, memorySnapshotName)}} {
-		target := filepath.Join(root, entry.target)
-		file, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, 0640)
-		if err != nil {
-			return "", "", "", err
-		}
-		file.Close()
-		if err = bindMount(entry.source, target); err != nil {
-			return "", "", "", err
-		}
-	}
-	d.prepareSnapshotSpill(root)
-	return filepath.Join(root, rootfsDeviceName), root, filepath.Join(root, "api.sock"), nil
 }

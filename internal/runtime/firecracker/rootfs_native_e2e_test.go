@@ -31,6 +31,8 @@ import (
 	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentserver "fast-sandbox/internal/runtime/firecracker/agent/server"
 	agentstate "fast-sandbox/internal/runtime/firecracker/agent/state"
@@ -132,12 +134,10 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, err)
 	pod := "native-rootfs-e2e"
 	profile := runtimecatalog.RuntimeProfile{Name: apiv1alpha2.RuntimeFirecracker, ProfileHash: "native-rootfs", Firecracker: &runtimecatalog.FirecrackerConfig{BinaryPath: binary, VMMDir: vmmDir, KernelPath: kernel, JailerPath: os.Getenv("FC_JAILER"), RootfsPath: "/unused", StateRoot: runtimecatalog.FirecrackerStateRootDir, DefaultVCPUs: 1, DefaultMemory: "256Mi", BootTimeoutSeconds: 30}, Capabilities: runtimecatalog.Capabilities{DefaultState: runtimecatalog.CapabilityReady}}
-	entries, err := os.ReadDir(profile.Firecracker.StateRoot)
+	stateRoot := profile.Firecracker.StateRoot
+	entries, err := os.ReadDir(stateRoot)
 	require.NoError(t, err)
 	require.Empty(t, entries, "auto-qualification E2E requires isolated empty production paths")
-	driver, err := New(profile)
-	require.NoError(t, err)
-	driver.SetFastletPodUID(pod)
 	var counter atomic.Int64
 	network, err := fastletnetwork.NewManager(fastletnetwork.Config{Capacity: 2, PodUID: pod, StateRoot: filepath.Join(root, "network"), NetNSRoot: "/run/netns", HostNetNSRoot: "/run/netns", IDGenerator: func() (string, error) { return fmt.Sprintf("ns3-%d-%d", os.Getpid(), counter.Add(1)), nil }, Now: time.Now, ReplenishTimeout: time.Minute}, fastletnetwork.NewGuestVMNetNSDriver(fastletnetwork.LinuxDriverConfig{}), newMemoryStateStore())
 	require.NoError(t, err)
@@ -145,10 +145,9 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, os.MkdirAll("/run/fast-sandbox/netns", 0755))
 	require.NoError(t, network.Initialize(ctx))
 	defer network.Close(context.Background())
-	driver.SetNetworkManager(network)
 	state, err := agentstate.New(filepath.Join(root, "agent-state"))
 	require.NoError(t, err)
-	server := agentserver.New(agentserver.NewService(pull, state, driver.config.StateRoot), filepath.Join(root, "agent.sock"))
+	server := agentserver.New(agentserver.NewService(pull, state, stateRoot), filepath.Join(root, "agent.sock"))
 	serverCtx, stopServer := context.WithCancel(ctx)
 	defer stopServer()
 	serverDone := make(chan error, 1)
@@ -157,8 +156,6 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	require.Eventually(t, func() bool { _, err := os.Stat(server.SocketPath()); return err == nil }, 5*time.Second, 10*time.Millisecond)
 	agentClient, err := NewAgentClient(server.SocketPath(), "e2e", pod)
 	require.NoError(t, err)
-	driver.agentSocket = server.SocketPath()
-	driver.newAgentClient = func(path string) (AgentClient, error) { return NewAgentClient(path, "e2e", pod) }
 	resourceProfile := apiv1alpha2.NewLegacySandboxResourceProfile(resource.MustParse("1"), resource.MustParse("256Mi"), 128)
 	cfg := fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: pod, RuntimeName: apiv1alpha2.RuntimeFirecracker, ResourceProfile: &resourceProfile}
 	override := os.Getenv("FSB_TEST_NATIVE_OVERRIDE") == "1"
@@ -194,7 +191,8 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	require.Contains(t, manager.SnapshotCapabilities(), fastletapi.CapabilityNativeRootfsOnlySnapshots)
 	bundle := filepath.Join(root, "seed")
 	require.NoError(t, os.Mkdir(bundle, 0700))
-	require.NoError(t, copyReflinkOrCopy(seed, filepath.Join(bundle, publishedRootfsName)))
+	_, err = NewLocalFileStorage().Prepare(ctx, filepath.Join(bundle, publishedRootfsName), seed)
+	require.NoError(t, err)
 	disk, err := artifacts.FileEntry(filepath.Join(bundle, publishedRootfsName), sums)
 	require.NoError(t, err)
 	m := artifacts.NewVMManifest(artifacts.VMMachine{VCPUCount: 1, MemoryMiB: 256, RootfsSizeMiB: (disk.SizeBytes + (1 << 20) - 1) >> 20, RootfsDriveID: "rootfs", RootfsDrivePath: "rootfs.img"}, "6.1.177", binary, artifacts.CPUTemplateNone)
@@ -238,12 +236,12 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 	for cycle := 0; cycle < 2; cycle++ {
 		// Force every boot to consume freshly downloaded artifacts, including
 		// the snapshot whose prior pull already checked publication metadata.
-		require.NoError(t, os.RemoveAll(filepath.Dir(cachedManifestPath(driver.config.StateRoot, ref))))
-		require.NoError(t, pull.PullImage(ctx, driver.config.StateRoot, ref))
+		require.NoError(t, os.RemoveAll(filepath.Dir(cachedManifestPath(stateRoot, ref))))
+		require.NoError(t, pull.PullImage(ctx, stateRoot, ref))
 		if cycle == 0 {
 			// A same-size mutation must fail digest validation and be repaired
-			// from storage before the driver sees this image as bootable.
-			file, err := os.OpenFile(agentpull.ImageRootfsPath(driver.config.StateRoot, ref), os.O_RDWR, 0)
+			// from storage before the backend sees this image as bootable.
+			file, err := os.OpenFile(agentpull.ImageRootfsPath(stateRoot, ref), os.O_RDWR, 0)
 			require.NoError(t, err)
 			var original [1]byte
 			_, err = file.ReadAt(original[:], 0)
@@ -251,11 +249,11 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			_, err = file.WriteAt([]byte{original[0] ^ 0xff}, 0)
 			require.NoError(t, err)
 			require.NoError(t, file.Close())
-			ready, err := agentpull.ImageReady(driver.config.StateRoot, ref)
+			ready, err := agentpull.ImageReady(stateRoot, ref)
 			require.NoError(t, err)
 			require.False(t, ready)
-			require.NoError(t, pull.PullImage(ctx, driver.config.StateRoot, ref))
-			ready, err = agentpull.ImageReady(driver.config.StateRoot, ref)
+			require.NoError(t, pull.PullImage(ctx, stateRoot, ref))
+			ready, err = agentpull.ImageReady(stateRoot, ref)
 			require.NoError(t, err)
 			require.True(t, ready)
 			t.Log("same-size cache corruption detected and repaired by storage re-download")
@@ -265,7 +263,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		request := &fastletapi.CreateSandboxRequest{RequestID: id, SpecGeneration: 1, Identity: identity, Sandbox: fastletapi.SandboxDesiredSpec{Image: ref, ResourceProfileHash: resourceProfile.Hash()}}
 		mem := []string{"384Mi", "192Mi"}[cycle]
 		if override {
-			payload, err := os.ReadFile(cachedManifestPath(driver.config.StateRoot, ref))
+			payload, err := os.ReadFile(cachedManifestPath(stateRoot, ref))
 			require.NoError(t, err)
 			request.Sandbox.RootfsBootDigest = artifacts.SHA256Of(payload)
 			request.Resources = &fastletapi.ResolvedSandboxResources{Requests: fastletapi.SandboxResourceVector{CPU: "500m", Memory: mem}, Limits: fastletapi.SandboxRuntimeLimits{CPU: "500m", Memory: mem, PIDs: 128}}
@@ -277,15 +275,15 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		defer func() {
 			require.NoError(t, assembled.Backend.Runtime.DeleteSandbox(context.Background(), activeIdentity))
 		}()
-		live, err := loadState(filepath.Join(driver.config.StateRoot, sandboxStateDir, id))
+		live, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id))
 		require.NoError(t, err)
 		require.NotNil(t, live.VMM)
 		require.Equal(t, m.Compatibility.FirecrackerVersion, live.VMM.Version)
 		require.Equal(t, filepath.Join(profile.Firecracker.VMMDir, "versions", live.VMM.Version, "firecracker"), live.VMM.BinaryPath)
 		require.NoError(t, qualifyVMMExecutable(live))
-		vm := driver.newClient(live.APIAddress)
+		vm := NewClient(live.APIAddress)
 		defer vm.Close()
-		require.Eventually(t, func() bool { _, _, err := driver.captureGuest(ctx, live, m, vm); return err == nil }, 30*time.Second, 100*time.Millisecond)
+		require.Eventually(t, func() bool { _, _, err := captureGuestForVM(ctx, live.PID, m, vm); return err == nil }, 30*time.Second, 100*time.Millisecond)
 		var marker [][]byte
 		require.Eventually(t, func() bool {
 			log, err := os.ReadFile(filepath.Join(filepath.Dir(live.APIAddress), processLogName))
@@ -327,7 +325,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			current, err := vm.VMState(ctx)
 			require.NoError(t, err)
 			require.Equal(t, vmRunning, current)
-			j, err := loadCaptureJournal(filepath.Join(driver.config.StateRoot, sandboxStateDir, id, "rootfs-capture"))
+			j, err := loadCaptureJournal(filepath.Join(stateRoot, sandboxStateDir, id, "rootfs-capture"))
 			require.NoError(t, err)
 			require.Equal(t, captureRecovered, j.record.Phase)
 			require.NoDirExists(t, j.record.Staging)
@@ -350,13 +348,13 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		current, err := vm.VMState(ctx)
 		require.NoError(t, err)
 		require.Equal(t, vmRunning, current)
-		journal, err := loadCaptureJournal(filepath.Join(driver.config.StateRoot, sandboxStateDir, id, "rootfs-capture"))
+		journal, err := loadCaptureJournal(filepath.Join(stateRoot, sandboxStateDir, id, "rootfs-capture"))
 		require.NoError(t, err)
 		require.Equal(t, 2, journal.record.Version)
 		require.Equal(t, captureRecovered, journal.record.Phase)
 		require.NoDirExists(t, journal.record.Staging)
-		require.NoError(t, pull.PullImage(ctx, driver.config.StateRoot, ref))
-		payload, err := os.ReadFile(cachedManifestPath(driver.config.StateRoot, ref))
+		require.NoError(t, pull.PullImage(ctx, stateRoot, ref))
+		payload, err := os.ReadFile(cachedManifestPath(stateRoot, ref))
 		require.NoError(t, err)
 		published, err := artifacts.DecodeVMManifest(payload)
 		require.NoError(t, err)
@@ -369,9 +367,9 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		if cycle == 1 {
 			// Reconstruct a new coordinator after a persisted Pause. No captured
 			// bytes may be published by recovery, and the next capture may proceed.
-			guest, caps, err := driver.captureGuest(ctx, live, m, vm)
+			guest, caps, err := captureGuestForVM(ctx, live.PID, m, vm)
 			require.NoError(t, err)
-			directory := filepath.Join(driver.config.StateRoot, sandboxStateDir, id)
+			directory := filepath.Join(stateRoot, sandboxStateDir, id)
 			incarnation, err := captureProcessIdentity(ctx, live.APIAddress, live.PID)
 			require.NoError(t, err)
 			diskPath := filepath.Join(directory, instanceRootfsName)
@@ -381,9 +379,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, f.Close())
 			record := captureRecord{Backend: "native", FileDevice: dev, FileInode: ino, Owner: &identity, Incarnation: incarnation, Device: diskPath,
-				Staging: snapshotStagingPath(driver.config.StateRoot, pod, "restart", true), Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: "restart", LeaseMillis: 10000}}
-			release, err := lockSandboxLifecycle(ctx, driver.config.StateRoot, id)
-			require.NoError(t, err)
+				Staging: snapshotStagingPath(stateRoot, pod, "restart", true), Request: guestcontrol.Request{Protocol: guestcontrol.Protocol, Epoch: caps.Epoch, Generation: caps.Generation + 1, OperationID: "restart", LeaseMillis: 10000}}
 			journal, err := prepareRootfsJournal(directory, record)
 			require.NoError(t, err)
 			require.NoError(t, prepareCaptureStaging(record.Staging, identity))
@@ -392,7 +388,6 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, journal.Record(capturePausing))
 			require.NoError(t, vm.Pause(ctx))
-			release()
 			restarted, err := OpenBackend(ctx, BackendConfig{
 				Profile:       profile,
 				FastletPodUID: pod,
@@ -415,20 +410,20 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
 		}
 		t.Logf("cycle=%d boot_counter=%d native RootfsOnly published and pulled; source recovered", cycle, boot)
 		if checkpointPod != "" && cycle == 0 {
-			verifyManagedCheckpointQuota(t, ctx, manager, driver, pull, request, live, &activeIdentity)
+			verifyManagedCheckpointQuota(t, ctx, manager, stateRoot, pull, request, live, &activeIdentity)
 		}
 		if cycle == 0 && os.Getenv("FSB_TEST_NATIVE_FULL_LAYOUT") == "1" {
-			verifyNativeFullLayout(t, ctx, driver, assembled.Backend.Runtime, network, live)
+			verifyNativeFullLayout(t, ctx, *profile.Firecracker, pod, assembled.Backend.Runtime, network, live)
 		}
 	}
 }
 
 // Run against a disposable delegated cgroup and a source qualified for Full restore.
-func verifyManagedCheckpointQuota(t *testing.T, ctx context.Context, manager *fastletsandbox.SandboxManager, driver *Driver, pull *agentpull.Client, source *fastletapi.CreateSandboxRequest, live *SandboxState, activeIdentity *fastletapi.SandboxIdentity) {
+func verifyManagedCheckpointQuota(t *testing.T, ctx context.Context, manager *fastletsandbox.SandboxManager, stateRoot string, pull *agentpull.Client, source *fastletapi.CreateSandboxRequest, live *SandboxState, activeIdentity *fastletapi.SandboxIdentity) {
 	t.Helper()
 	verify := func(state *SandboxState) {
 		t.Helper()
-		client := driver.newClient(state.APIAddress)
+		client := NewClient(state.APIAddress)
 		defer client.Close()
 		machine, err := client.DescribeMachine(ctx)
 		require.NoError(t, err)
@@ -478,17 +473,17 @@ func verifyManagedCheckpointQuota(t *testing.T, ctx context.Context, manager *fa
 	restore.SpecGeneration++
 	restore.Sandbox.RootfsBootDigest = ""
 	restore.Sandbox.Restore = &fastletapi.RestoreSpec{ManifestRef: full.ManifestRef, ArtifactDigest: full.ArtifactDigest}
-	require.NoError(t, pull.PullCheckpoint(ctx, driver.config.StateRoot, artifacts.CheckpointReference(full.ArtifactDigest), full.ManifestRef, full.ArtifactDigest))
+	require.NoError(t, pull.PullCheckpoint(ctx, stateRoot, artifacts.CheckpointReference(full.ArtifactDigest), full.ManifestRef, full.ArtifactDigest))
 	_, err = manager.CreateSandbox(ctx, &restore)
 	require.NoError(t, err)
 	*activeIdentity = restore.Identity
-	state, err := loadState(filepath.Join(driver.config.StateRoot, sandboxStateDir, restore.Identity.SandboxUID))
+	state, err := loadState(filepath.Join(stateRoot, sandboxStateDir, restore.Identity.SandboxUID))
 	require.NoError(t, err)
 	verify(state)
 	const image = "recaptured-after-full"
 	capture(restore.Identity, image, fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindTemplate, Mode: fastletapi.SnapshotModeRootfsOnly, TemplateName: image})
-	require.NoError(t, pull.PullImage(ctx, driver.config.StateRoot, image))
-	raw, err := os.ReadFile(cachedManifestPath(driver.config.StateRoot, image))
+	require.NoError(t, pull.PullImage(ctx, stateRoot, image))
+	raw, err := os.ReadFile(cachedManifestPath(stateRoot, image))
 	require.NoError(t, err)
 	manifest, err := artifacts.DecodeVMManifest(raw)
 	require.NoError(t, err)
@@ -522,57 +517,102 @@ func (f nativeS3FaultTransport) RoundTrip(request *http.Request) (*http.Response
 // Exercise the actual Full dump/restore storage contract independently of CPU
 // manifest admission. ARM64 cannot currently publish an unmasked Full manifest;
 // this test must not invent CPU identity or weaken that production check.
-func verifyNativeFullLayout(t *testing.T, ctx context.Context, driver *Driver, runtime runtimecontract.SandboxRuntime, network *fastletnetwork.Manager, source *SandboxState) {
+func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecatalog.FirecrackerConfig, podUID string, runtime runtimecontract.SandboxRuntime, network *fastletnetwork.Manager, source *SandboxState) {
 	t.Helper()
 	id := source.Config.Identity.SandboxUID
-	plan := dumpPlan{identity: &source.Config.Identity, stateRoot: driver.config.StateRoot, sandboxDir: filepath.Join(driver.config.StateRoot, sandboxStateDir, id), sandboxID: id,
-		snapshotID: "native-full-layout", binaryName: filepath.Base(driver.config.BinaryPath), jailed: driver.config.JailerPath != "", bootTimeout: 30,
-		staging: filepath.Join(driver.config.StateRoot, "full-layout-dump")}
-	defer os.RemoveAll(plan.staging)
-	size, err := driver.dumpFootprintBytes(plan)
+	sandboxDir := filepath.Join(fcCfg.StateRoot, sandboxStateDir, id)
+	staging := filepath.Join(fcCfg.StateRoot, "full-layout-dump")
+	defer os.RemoveAll(staging)
+
+	engine := NewVMMEngine(VMMEngineConfig{
+		Config:       fcCfg,
+		PodUID:       podUID,
+		LocalStorage: NewLocalFileStorage(),
+	})
+	binaryName := filepath.Base(fcCfg.BinaryPath)
+	jailed := fcCfg.JailerPath != ""
+	if source.VMM != nil {
+		if source.VMM.BinaryPath != "" {
+			binaryName = filepath.Base(source.VMM.BinaryPath)
+		}
+		if source.VMM.JailerPath != "" {
+			jailed = true
+		}
+	}
+	plan := dumpPlan{
+		identity:    &source.Config.Identity,
+		stateRoot:   fcCfg.StateRoot,
+		sandboxDir:  sandboxDir,
+		sandboxID:   id,
+		snapshotID:  "native-full-layout",
+		binaryName:  binaryName,
+		jailed:      jailed,
+		bootTimeout: 30,
+		staging:     staging,
+	}
+	defer plan.cleanupSpill()
+	size, err := dumpFootprintBytesWith(fcCfg.StateRoot, "", plan, os.Stat)
 	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capacity gate")
 	require.Positive(t, size)
-	require.NoError(t, driver.dumpRunningSandbox(ctx, &plan))
-	cache := filepath.Dir(cachedManifestPath(driver.config.StateRoot, "full-layout"))
+	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false))
+
+	cache := filepath.Dir(cachedManifestPath(fcCfg.StateRoot, "full-layout"))
 	require.NoError(t, os.MkdirAll(cache, 0700))
 	defer os.RemoveAll(cache)
+	storage := NewLocalFileStorage()
 	for _, entry := range []struct{ published, cached string }{{publishedRootfsName, rootfsImageName}, {vmstateSnapshotName, vmstateSnapshotName}, {memorySnapshotName, memorySnapshotName}} {
-		require.NoError(t, copyReflinkOrCopy(filepath.Join(plan.staging, entry.published), filepath.Join(cache, entry.cached)))
+		_, err := storage.Prepare(ctx, filepath.Join(cache, entry.cached), filepath.Join(staging, entry.published))
+		require.NoError(t, err)
 	}
 	for _, sourcePresent := range []bool{true, false} {
 		if !sourcePresent {
 			require.NoError(t, runtime.DeleteSandbox(ctx, source.Config.Identity))
-			require.NoDirExists(t, plan.sandboxDir)
+			require.NoDirExists(t, sandboxDir)
 		}
 		t.Run(fmt.Sprintf("full-restore/source-present=%t", sourcePresent), func(t *testing.T) {
 			cloneID := fmt.Sprintf("full-clone-%t", sourcePresent)
+			cloneIdentity := fastletapi.SandboxIdentity{
+				SandboxUID: cloneID, Namespace: "e2e", Name: cloneID, FastletPodUID: podUID,
+				InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: cloneID,
+			}
 			owner := fastletnetwork.Owner{SandboxUID: cloneID, InstanceGeneration: 1, AssignmentAttempt: 1, RuntimeInstanceID: cloneID}
 			require.NoError(t, network.Replenish(ctx))
 			slot, err := network.Acquire(ctx, owner)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, network.Release(context.Background(), owner)) }()
-			directory := filepath.Join(driver.config.StateRoot, sandboxStateDir, cloneID)
+			directory := filepath.Join(fcCfg.StateRoot, sandboxStateDir, cloneID)
 			require.NoError(t, os.MkdirAll(directory, 0700))
 			defer os.RemoveAll(directory)
+			diskPath := filepath.Join(directory, instanceRootfsName)
+			_, err = storage.Prepare(ctx, diskPath, filepath.Join(cache, rootfsImageName))
+			require.NoError(t, err)
 			vmstate, memory := filepath.Join(cache, vmstateSnapshotName), filepath.Join(cache, memorySnapshotName)
-			disk, jail, socket, err := driver.prepareInstance(ctx, driver.config.StateRoot, cloneID, "full-layout", directory, vmstate, memory)
+			vmRef := directvm.VMRef{Identity: cloneIdentity, Dir: directory}
+			defer func() {
+				if stopErr := engine.Stop(context.Background(), vmRef); stopErr != nil {
+					t.Errorf("stop full-layout clone %s: %v", cloneID, stopErr)
+					return
+				}
+				if cleanErr := engine.Cleanup(context.Background(), vmRef); cleanErr != nil {
+					t.Errorf("cleanup full-layout clone %s: %v", cloneID, cleanErr)
+				}
+			}()
+			err = engine.Restore(ctx, directvm.VMStartSpec{
+				VM:   vmRef,
+				Slot: *slot,
+				Disk: directvm.DiskAttachment{Path: diskPath},
+			}, directvm.VMStateFiles{
+				StatePath:  vmstate,
+				MemoryPath: memory,
+			})
 			require.NoError(t, err)
-			defer driver.removeJailRoot(cloneID)
-			require.Equal(t, rootfsImageName, filepath.Base(disk))
-			require.NoFileExists(t, filepath.Join(filepath.Dir(disk), rootfsDeviceName), "restore must not rely on an OCI path alias")
-			log := filepath.Join(filepath.Dir(socket), processLogName)
-			process, err := driver.launchVM(ctx, launchConfig{BinaryPath: driver.config.BinaryPath, SandboxID: cloneID, APIAddress: socket, WorkingDir: directory, LogPath: log}, slot)
-			require.NoError(t, err)
-			defer func() { _ = process.Kill(); _ = process.Wait() }()
-			require.NoError(t, driver.waitSocket(ctx, socket, firecrackerSocketWaitTimeout))
-			if jail != "" {
-				require.NoError(t, driver.alignJailKVM(hostKVMDevicePath, jailedKVMDevicePath(jail)))
+			socket := filepath.Join(directory, "api.sock")
+			if fcCfg.JailerPath != "" {
+				jail := jailerRoot(filepath.Join(fcCfg.StateRoot, jailerChrootBaseDir), filepath.Base(fcCfg.BinaryPath), truncatedSandboxID(cloneID))
+				socket = filepath.Join(jail, "api.sock")
 			}
-			client := NewClient(socket)
-			defer client.Close()
-			require.NoError(t, configureRestoreVM(ctx, client, slot, vmstate, memory, jail != "", false))
-			_, err = resumeVM(ctx, client, 30)
-			require.NoError(t, err)
+			require.NoFileExists(t, filepath.Join(filepath.Dir(diskPath), rootfsDeviceName), "restore must not rely on an OCI path alias")
+			log := filepath.Join(filepath.Dir(socket), processLogName)
 			require.Eventually(t, func() bool {
 				data, err := os.ReadFile(log)
 				return err == nil && strings.Contains(string(data), "P0_WRITE_DONE")

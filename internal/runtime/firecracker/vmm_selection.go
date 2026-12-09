@@ -8,15 +8,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/firecrackervmm"
 )
 
 const managedRootfsCaptureVersion = "1.17.0"
-
-func (d *Driver) selectVMM(ctx context.Context, version string) (*firecrackervmm.Selection, error) {
-	return resolveVMMSelection(ctx, d.config.VMMDir, d.config.JailerPath != "", version)
-}
 
 func resolveVMMSelection(ctx context.Context, vmmDir string, jailed bool, version string) (*firecrackervmm.Selection, error) {
 	if vmmDir == "" {
@@ -33,39 +28,6 @@ func resolveVMMSelection(ctx context.Context, vmmDir string, jailed bool, versio
 		return nil, err
 	}
 	return &selected, nil
-}
-
-func (d *Driver) selectCachedVMM(ctx context.Context, image string) (*firecrackervmm.Selection, error) {
-	if d.config.VMMDir == "" {
-		return nil, nil //nolint:nilnil // Fixed-binary mode has no managed selection.
-	}
-	raw, err := os.ReadFile(cachedManifestPath(d.config.StateRoot, image))
-	if err != nil {
-		// The runtime-agent commits manifest.json last: without it the pull
-		// is still in flight (or was interrupted). Report it as not ready so
-		// the boot worker retries, like validateRestoreCompatibility does,
-		// instead of failing the Sandbox on a transient ENOENT.
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %q has no committed manifest yet", ErrImageNotReady, image)
-		}
-		return nil, err
-	}
-	manifest, err := artifacts.DecodeVMManifest(raw)
-	if err != nil {
-		return nil, err
-	}
-	return d.selectVMM(ctx, manifest.Compatibility.FirecrackerVersion)
-}
-
-func (d *Driver) preparedVMM(ctx context.Context, id string, manifest artifacts.VMManifest) (*firecrackervmm.Selection, error) {
-	selected, err := d.selectVMM(ctx, manifest.Compatibility.FirecrackerVersion)
-	if err != nil || selected == nil {
-		return selected, err
-	}
-	if err := verifyPreparedOCIVMM(d.ociRoot(), id, selected); err != nil {
-		return nil, err
-	}
-	return selected, nil
 }
 
 func verifyPreparedOCIVMM(ociRoot, id string, selected *firecrackervmm.Selection) error {
@@ -86,13 +48,6 @@ func verifyPreparedOCIVMM(ociRoot, id string, selected *firecrackervmm.Selection
 		return fmt.Errorf("prepared OCI VMM selection disagrees with manifest")
 	}
 	return nil
-}
-
-func (d *Driver) selectionVersion(selected *firecrackervmm.Selection) string {
-	if selected != nil {
-		return selected.Version
-	}
-	return d.firecrackerVersion()
 }
 
 // Managed releases are verified at delivery. Compare executable contents:

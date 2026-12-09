@@ -17,8 +17,6 @@ const (
 	writableDiskDirMode  os.FileMode = 0o750
 )
 
-var defaultLocalFileStorage = NewLocalFileStorage()
-
 // CutRootFSResult holds the staged copy produced from a quiesced local rootfs disk.
 type CutRootFSResult struct {
 	Path      string

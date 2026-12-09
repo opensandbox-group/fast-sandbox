@@ -14,5 +14,3 @@ var (
 	ErrInfraUnavailable      = runtimecontract.ErrInfraUnavailable
 	ErrIncompatibleArtifact  = runtimecontract.ErrIncompatibleArtifact
 )
-
-var validateExistingRuntimeProfile = runtimecontract.ValidateProfile

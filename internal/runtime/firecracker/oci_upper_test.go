@@ -413,14 +413,14 @@ func TestProbeReflinkDirCleansUpAndHandlesInvalidPaths(t *testing.T) {
 	require.Empty(t, entries, "probe must clean up its temporary directory")
 }
 
-func TestDriverUpperCopyPolicy(t *testing.T) {
+func TestVMMEngineUpperCopyPolicy(t *testing.T) {
 	t.Setenv(snapshotAllowCopyFallbackEnv, "")
 	t.Setenv(snapshotCopyFallbackMaxBytesEnv, "")
 
-	qualified := &Driver{reflinkQualified: true}
+	qualified := &VMMEngine{cfg: VMMEngineConfig{ReflinkQualified: true}}
 	require.Equal(t, upperCopyPolicy{RequireReflink: true}, qualified.upperCopyPolicy())
 
-	unqualified := &Driver{reflinkQualified: false}
+	unqualified := &VMMEngine{cfg: VMMEngineConfig{ReflinkQualified: false}}
 	require.Equal(t, upperCopyPolicy{RequireReflink: false}, unqualified.upperCopyPolicy())
 
 	t.Setenv(snapshotAllowCopyFallbackEnv, "true")

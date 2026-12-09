@@ -33,7 +33,7 @@ const (
 
 // Engine metadata keys recorded on directvm.BootParameters.EngineMetadata so
 // the Firecracker VMM adapter and CheckSnapshot share verified VMM and backing
-// state across same-Pod restarts without holding *Driver.
+// state across same-Pod restarts independently of the Fastlet lifecycle layer.
 const (
 	EngineMetadataVMMVersion        = "firecracker.vmm.version"
 	EngineMetadataVMMBinaryPath     = "firecracker.vmm.binaryPath"
@@ -127,8 +127,7 @@ func (defaultOCIPublishClient) PushPrepared(
 	return ocitemplate.PushPrepared(ctx, prepared, artifactsDir, creds, opts...)
 }
 
-// ArtifactStoreConfig injects configuration and testable hooks for ArtifactStore
-// without binding it to *Driver.
+// ArtifactStoreConfig injects configuration and testable hooks for ArtifactStore.
 type ArtifactStoreConfig struct {
 	Config  runtimecatalog.FirecrackerConfig
 	OCIRoot string
@@ -144,7 +143,7 @@ type ArtifactStoreConfig struct {
 
 	// EnableAgentDeviceLeases opts into node-agent LeaseDevices tracking on the
 	// native path. Keep false until a Pod-fenced NodeJanitor backend reclaims
-	// native agent leases after Fastlet Pod loss (matching Driver's current path).
+	// native agent leases after Fastlet Pod loss.
 	EnableAgentDeviceLeases bool
 
 	RegistryProvider registryconfig.Provider

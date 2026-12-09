@@ -56,7 +56,7 @@ func TestFirecrackerDriverE2ECachedGatewayMAC(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, errors[index] = env.driver.EnsureSandbox(context.Background(), ensureInput(env.spec(index+1)))
+			_, errors[index] = env.backend.Backend.Runtime.EnsureSandbox(context.Background(), e2eEnsureInput(env.spec(index+1)))
 		}()
 	}
 	wg.Wait()
@@ -83,7 +83,7 @@ func TestFirecrackerDriverE2ECachedGatewayMAC(t *testing.T) {
 	// This proves that the positive case cannot pass by re-learning ARP.
 	t.Run("changed-tap-mac-loses-first-reply", func(t *testing.T) {
 		spec := env.spec(cloneCount + 1)
-		_, err := env.driver.EnsureSandbox(context.Background(), ensureInput(spec))
+		_, err := env.backend.Backend.Runtime.EnsureSandbox(context.Background(), e2eEnsureInput(spec))
 		require.NoError(t, err)
 		slot, ok := env.manager.Lookup(spec.Identity.SandboxUID)
 		require.True(t, ok)

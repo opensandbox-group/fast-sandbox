@@ -167,9 +167,6 @@ func (c *Coordinator) recoverActiveLocked(
 }
 
 func (c *Coordinator) hasCaptureEvidence(record InstanceRecord, obs VMObservation, inspectErr error) bool {
-	if inspectErr == nil && obs.State == VMProcessExited {
-		return false
-	}
 	return record.CaptureFenced || (inspectErr == nil && (obs.CaptureInFlight || obs.State == VMProcessPaused))
 }
 
@@ -180,6 +177,9 @@ func (c *Coordinator) recoverInterruptedCaptureLocked(
 	inspectErr error,
 ) (VMObservation, error, bool, error) {
 	if c.vmmState == nil {
+		if inspectErr == nil && obs.State == VMProcessExited {
+			return obs, inspectErr, false, nil
+		}
 		return obs, inspectErr, true, nil
 	}
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
@@ -353,21 +353,15 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
-	if record.CaptureFenced || (inspectErr == nil && (obs.CaptureInFlight || obs.State == VMProcessPaused)) {
-		if inspectErr == nil && obs.State == VMProcessExited {
-			return c.commitExitedTerminalFailureLocked(ctx, record, obs.Message)
-		}
-		if c.vmmState == nil {
-			return ErrCaptureFenced
-		}
-		if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
-			return recErr
-		}
-		record.CaptureFenced = false
-		if err := c.store.Commit(ctx, record); err != nil {
+	if c.hasCaptureEvidence(record, obs, inspectErr) {
+		var exitedWithoutState bool
+		obs, inspectErr, exitedWithoutState, err = c.reconcileCaptureFenceLocked(ctx, &record, obs, inspectErr)
+		if err != nil {
 			return err
 		}
-		obs, inspectErr = c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+		if exitedWithoutState {
+			return c.commitExitedTerminalFailureLocked(ctx, record, obs.Message)
+		}
 	}
 
 	if inspectErr != nil {
@@ -395,6 +389,31 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 	default:
 		return fmt.Errorf("%w: sandbox %s observation is %s", ErrRecoveryRequired, identity.SandboxUID, obs.State)
 	}
+}
+
+func (c *Coordinator) reconcileCaptureFenceLocked(
+	ctx context.Context,
+	record *InstanceRecord,
+	obs VMObservation,
+	inspectErr error,
+) (VMObservation, error, bool, error) {
+	if c.vmmState == nil {
+		if inspectErr == nil && obs.State == VMProcessExited {
+			return obs, inspectErr, true, nil
+		}
+		return obs, inspectErr, false, ErrCaptureFenced
+	}
+	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+		return obs, inspectErr, false, recErr
+	}
+	if record.CaptureFenced {
+		record.CaptureFenced = false
+		if err := c.store.Commit(ctx, *record); err != nil {
+			return obs, inspectErr, false, err
+		}
+	}
+	nextObs, nextErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(*record))
+	return nextObs, nextErr, false, nil
 }
 
 func (c *Coordinator) commitExitedTerminalFailureLocked(ctx context.Context, record InstanceRecord, message string) error {

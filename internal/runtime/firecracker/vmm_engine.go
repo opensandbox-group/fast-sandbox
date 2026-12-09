@@ -58,7 +58,7 @@ type rootfsCaptureHooks struct {
 	pidAbsent     func(pid int) (bool, error)
 }
 
-// VMMEngineConfig configures a Firecracker VMMEngine without coupling it to *Driver.
+// VMMEngineConfig configures a Firecracker VMMEngine.
 type VMMEngineConfig struct {
 	Config           runtimecatalog.FirecrackerConfig
 	PodUID           string
