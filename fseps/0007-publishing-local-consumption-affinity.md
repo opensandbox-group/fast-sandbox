@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
 creation-date: 2026-12-07
 last-updated: 2026-12-09
-status: draft
+status: implemented
 ---
 
 # FSEP-0007: Local Consumption and Affinity Scheduling for Publishing Snapshots and Checkpoints
@@ -318,6 +318,11 @@ Implementation and rollout proceed in three phases with **no extra feature flags
   - Before downgrading Phase 2 binaries, drain in-flight `RuntimePublishing` Sandboxes to `Paused` (or resume them), because an older controller does not reconcile `RuntimePublishing` and an older Fastlet does not retry detached checkpoint pushes. Any `RuntimePublishing` Sandbox whose source Fastlet already completed upload can be recovered by setting `status.runtime.state=Paused` once the manifest is verified in the registry, or via `resetRevision` if the upload was lost.
 - **Phase 3 rollback**:
   - Phase 3 introduces no persisted format breaks: the `.publish-task.json` provider field is additive, committed native image-cache entries are ordinary content-addressed cache directories, and the `nlink` skip rule is inert to files an older binary never pins. Rolling back the Fastlet reverts `publishingLocalConsume` to the OCI-only advertisement, so new native tasks behave exactly as today. As with Phase 2, drain in-flight native `Publishing` tasks to a terminal state before downgrading; a record-backed native staging directory left behind by the newer binary is inert to the older recovery and is reclaimed by the orphan sweep once its drain window expires.
+
+## Implementation status
+
+- **OCI path (Phases 1 and 2): implemented** via #350 (`ocitemplate.PreparePublish`/`PushPrepared` split and `fsb-vm` hardlink pinning), #351 (protocol and runtime-contract additions), #352 (`placement` two-tier affinity and detached checkpoint support), #357 (FastPath snapshot local consumption and affinity scheduling), #355 (Fastlet local consumption, synchronous wait, and upload cancellation), #358 (synchronous `PauseSandbox`, `RuntimePublishing` lifecycle, and Publishing resume affinity), and #360 (local consumption, drain, and restart-recovery hardening).
+- **Native/S3 path (Phase 3, section 5): scoped, not yet implemented.** This extension was added after the OCI phases shipped; implementation is tracked under #392 and will land as follow-up PRs linked to this proposal.
 
 ## Related links
 
