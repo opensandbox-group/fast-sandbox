@@ -23,7 +23,9 @@ import (
 
 const (
 	ociSnapshotRepositoryEnv          = "FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY"
+	ociMaxConcurrentUploadsEnv        = "FAST_SANDBOX_OCI_MAX_CONCURRENT_UPLOADS"
 	defaultMaxPublishingTasks         = 8
+	defaultMaxConcurrentOCIUploads    = 2
 	defaultMaxPublishingPinnedBytes   = 16 << 30
 	defaultOCIPushRetryInitialBackoff = 2 * time.Second
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
