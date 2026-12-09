@@ -522,6 +522,29 @@ func createResumingPoolSandbox(t *testing.T, c client.Client, pool *apiv1alpha2.
 	require.NoError(t, c.Status().Update(t.Context(), sandbox))
 }
 
+func TestResourcePoolRechecksDemandBeforeScaleUp(t *testing.T) {
+	for _, name := range []string{"stale cached resume", "live LIST fails"} {
+		t.Run(name, func(t *testing.T) {
+			h := newPlannedUpgradeHarness(t, 0, 1, false)
+			ctx := t.Context()
+			h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMax: 1}
+			require.NoError(t, h.client.Update(ctx, h.pool))
+			live, _ := useIndependentPoolSandboxReader(h)
+			createResumingPoolSandbox(t, h.client, h.pool)
+			var listErr error
+			if name == "live LIST fails" {
+				listErr = errors.New("Sandbox LIST unavailable before expanding the Pool")
+				live.failAt, live.listErr = 1, listErr
+			}
+
+			_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			require.ErrorIs(t, err, listErr)
+			require.Empty(t, h.pods(t))
+			require.Equal(t, 1, live.lists)
+		})
+	}
+}
+
 func TestResourcePoolRechecksDemandBeforeScaleDown(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

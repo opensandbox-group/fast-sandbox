@@ -2381,9 +2381,15 @@ func TestReconcileUsesIndexedResourceAwareDemand(t *testing.T) {
 	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
 	require.NoError(t, err)
 	require.Equal(t, 3, cachedLists)
-	require.Zero(t, live.lists)
+	require.Equal(t, 1, live.lists, "scale-up above poolMin requires live demand")
 	pods := h.pods(t)
-	require.Len(t, pods, 1, "cached resume demand adds capacity to an empty Pool")
+	require.Len(t, pods, 1, "confirmed resume demand adds capacity to an empty Pool")
+
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.NoError(t, err)
+	require.Equal(t, 4, cachedLists)
+	require.Equal(t, 1, live.lists, "the pending Fastlet already covers resume demand")
+	require.Len(t, h.pods(t), 1)
 
 	pod := &pods[0]
 	pod.Status.Phase = corev1.PodRunning
@@ -2393,8 +2399,8 @@ func TestReconcileUsesIndexedResourceAwareDemand(t *testing.T) {
 	observeRolloutFastlet(t, h, pod, 0)
 	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
 	require.NoError(t, err)
-	require.Equal(t, 4, cachedLists)
-	require.Equal(t, 1, live.lists, "switching the serving revision requires live demand")
+	require.Equal(t, 5, cachedLists)
+	require.Equal(t, 2, live.lists, "switching the serving revision requires live demand")
 	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
 	require.Equal(t, pod.Annotations[placement.AnnotationPodTemplateHash], h.pool.Status.FastletRevision)
 }
