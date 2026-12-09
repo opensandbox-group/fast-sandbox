@@ -1693,6 +1693,9 @@ func TestDrainSnapshotValidationFailsClosed(t *testing.T) {
 	recovering := *valid
 	recovering.Recovering = true
 	require.False(t, drainResponseEmpty(&recovering, true))
+	reaping := *valid
+	reaping.ActiveReapingTasks = 1
+	require.False(t, drainResponseEmpty(&reaping, true))
 	loaded := *valid
 	loadedAdmission := *emptyAdmission
 	loadedAdmission.Used, loadedAdmission.Creating = 1, 1

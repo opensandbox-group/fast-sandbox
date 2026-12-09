@@ -64,6 +64,7 @@ const (
 	InstancePhasePreparing      InstancePhase = "Preparing"
 	InstancePhaseStarting       InstancePhase = "Starting"
 	InstancePhaseRunning        InstancePhase = "Running"
+	InstancePhaseReaping        InstancePhase = "Reaping"
 	InstancePhaseTerminalFailed InstancePhase = "TerminalFailed"
 )
 

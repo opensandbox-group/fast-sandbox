@@ -1122,3 +1122,86 @@ func TestPauseSandboxFailedWaiterFencesCleanupAgainstCommittedCheckpoint(t *test
 		require.GreaterOrEqual(t, pauseAttemptAtThaw, int64(2), "errPauseSuperseded cleanup must advance PauseAttempt BEFORE thawing source VM")
 	})
 }
+
+func TestPauseSandboxFastReleaseSkipsRuntimeGonePolling(t *testing.T) {
+	t.Run("skips_inspect_and_heartbeat_in_resource_aware_mode", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sbx-fp-fast-release"))
+		require.NoError(t, err)
+
+		var inspectsAtDelete int
+		fastlet.deleteFn = func(req *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+			fastlet.mu.Lock()
+			inspectsAtDelete = fastlet.inspectCalls
+			fastlet.mu.Unlock()
+			return &fastletapi.DeleteSandboxResponse{
+				RuntimeReleased: true,
+				Admission: fastletapi.AdmissionStatus{
+					Capacity: 4,
+					Used:     0,
+					Resources: &fastletapi.ResourceAdmissionStatus{
+						Epoch:     "epoch-1",
+						Revision:  7,
+						State:     fastletapi.AdmissionStateOpen,
+						Committed: fastletapi.SandboxResourceVector{CPU: "0", Memory: "0"},
+					},
+				},
+			}, nil
+		}
+
+		paused, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sbx-fp-fast-release", "default"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_PAUSED, paused.Sandbox.State)
+		require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, paused.Sandbox.Runtime.State)
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.deleteReqs, 1)
+		require.True(t, fastlet.deleteReqs[0].ReleasePaused)
+		require.Equal(t, inspectsAtDelete, fastlet.inspectCalls, "RuntimeReleased=true must skip RuntimeGone InspectSandbox polling")
+		require.Equal(t, 0, fastlet.heartbeatCalls, "ResourceAware admission feedback must skip extra Heartbeat RPC")
+		fastlet.mu.Unlock()
+
+		registry.mu.Lock()
+		var sawAdmissionFeedback bool
+		for _, fb := range registry.feedback {
+			if fb.feedback.Admission != nil && fb.feedback.Admission.Resources != nil && fb.feedback.Admission.Resources.Revision == 7 {
+				sawAdmissionFeedback = true
+			}
+		}
+		registry.mu.Unlock()
+		require.True(t, sawAdmissionFeedback, "scheduler registry must receive admission feedback from DeleteSandboxResponse")
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-fp-fast-release"}, &persisted))
+		require.Equal(t, apiv1alpha2.RuntimePublishing, persisted.Status.Runtime.State)
+	})
+
+	t.Run("falls_back_to_runtime_gone_polling_when_not_released", func(t *testing.T) {
+		server, _, _, fastlet := newV2Server(t)
+		_, err := server.CreateSandbox(context.Background(), createRequest("sbx-fp-legacy-release"))
+		require.NoError(t, err)
+
+		var inspectsAtDelete int
+		fastlet.deleteFn = func(*fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+			fastlet.mu.Lock()
+			inspectsAtDelete = fastlet.inspectCalls
+			fastlet.mu.Unlock()
+			return &fastletapi.DeleteSandboxResponse{RuntimeReleased: false}, nil
+		}
+
+		paused, err := server.PauseSandbox(context.Background(), &fastpathv2.PauseSandboxRequest{
+			Sandbox: expectedReference("sbx-fp-legacy-release", "default"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_PAUSED, paused.Sandbox.State)
+		require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, paused.Sandbox.Runtime.State)
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.deleteReqs, 1)
+		require.True(t, fastlet.deleteReqs[0].ReleasePaused)
+		require.Greater(t, fastlet.inspectCalls, inspectsAtDelete, "RuntimeReleased=false must fall back to RuntimeGone polling")
+		fastlet.mu.Unlock()
+	})
+}

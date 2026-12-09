@@ -802,11 +802,26 @@ func (o *Orchestrator) ObserveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 }
 
 func (o *Orchestrator) DeleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
+	_, err := o.deleteRuntime(ctx, sandbox, false)
+	return err
+}
+
+// DeletePausedRuntime asks Fastlet to synchronously fence routes/actions, stop
+// the checkpointed VMM, and release admission capacity while reaping resources
+// asynchronously. When released is true, callers do not need RuntimeGone polling.
+func (o *Orchestrator) DeletePausedRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return o.deleteRuntime(ctx, sandbox, true)
+}
+
+func (o *Orchestrator) deleteRuntime(ctx context.Context, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
 	fastlet, _, identity, err := o.assignedTarget(sandbox)
 	if err != nil {
-		return err
+		return false, err
 	}
-	response, err := o.FastletClient.DeleteSandbox(ctx, fastlet.PodIP, &fastletapi.DeleteSandboxRequest{Identity: identity})
+	response, err := o.FastletClient.DeleteSandbox(ctx, fastlet.PodIP, &fastletapi.DeleteSandboxRequest{
+		Identity:      identity,
+		ReleasePaused: releasePaused,
+	})
 	if response != nil {
 		admission := response.Admission
 		feedback := localFeedbackForFastlet(fastlet)
@@ -817,7 +832,36 @@ func (o *Orchestrator) DeleteRuntime(ctx context.Context, sandbox *apiv1alpha2.S
 		}
 		o.Registry.RecordFeedback(fastlet.ID, feedback)
 	}
-	return err
+	if err != nil {
+		return false, err
+	}
+	if releasePaused && response != nil && response.RuntimeReleased {
+		// ResourceAware mode already applied the monotonic Admission update via
+		// RecordFeedback above. LegacySlot mode lacks a revision fence, so
+		// refresh via Heartbeat before ClearAssignment allows immediate resume.
+		if response.Admission.Resources == nil {
+			o.refreshFastletCapacityAfterDelete(ctx, fastlet)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (o *Orchestrator) refreshFastletCapacityAfterDelete(ctx context.Context, fastlet placement.FastletInfo) {
+	refreshCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	heartbeat, refreshErr := o.FastletClient.Heartbeat(refreshCtx, fastlet.PodIP, &fastletapi.HeartbeatRequest{
+		Cache: fastletapi.CacheCursor{Epoch: fastlet.CacheEpoch, Revision: fastlet.CacheRevision},
+	})
+	if refreshErr == nil {
+		refreshErr = o.Registry.ApplyHeartbeat(fastlet.ID, fastlet.PodUID, heartbeat, time.Now())
+	}
+	// A newer periodic heartbeat may have won the race. On other failures,
+	// retain the existing observation and let periodic probing recover;
+	// a failed refresh must not undo confirmed runtime deletion.
+	if refreshErr != nil && !errors.Is(refreshErr, placement.ErrStaleHeartbeat) {
+		klog.ErrorS(refreshErr, "Refresh Fastlet capacity after runtime deletion", "fastlet", fastlet.ID, "podUID", fastlet.PodUID)
+	}
 }
 
 func (o *Orchestrator) RuntimeGone(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (bool, error) {
@@ -832,20 +876,7 @@ func (o *Orchestrator) RuntimeGone(ctx context.Context, sandbox *apiv1alpha2.San
 			// Release the scheduler's stale full-capacity observation before a
 			// paused Sandbox can resume. Delete is asynchronous, so refresh only
 			// after Inspect confirms absence, using the normal heartbeat fences.
-			refreshCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			heartbeat, refreshErr := o.FastletClient.Heartbeat(refreshCtx, fastlet.PodIP, &fastletapi.HeartbeatRequest{
-				Cache: fastletapi.CacheCursor{Epoch: fastlet.CacheEpoch, Revision: fastlet.CacheRevision},
-			})
-			if refreshErr == nil {
-				refreshErr = o.Registry.ApplyHeartbeat(fastlet.ID, fastlet.PodUID, heartbeat, time.Now())
-			}
-			// A newer periodic heartbeat may have won the race. On other failures,
-			// retain the existing observation and let periodic probing recover;
-			// a failed refresh must not undo confirmed runtime deletion.
-			if refreshErr != nil && !errors.Is(refreshErr, placement.ErrStaleHeartbeat) {
-				klog.ErrorS(refreshErr, "Refresh Fastlet capacity after runtime deletion", "fastlet", fastlet.ID, "podUID", fastlet.PodUID)
-			}
+			o.refreshFastletCapacityAfterDelete(ctx, fastlet)
 			return true, nil
 		}
 		return false, err

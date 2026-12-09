@@ -799,7 +799,7 @@ func (r *SandboxReconciler) releasePausedRuntime(ctx context.Context, orchestrat
 	}
 	if envelope != nil {
 		releaseCtx := continueStateTrace(ctx, sandbox, apiv1alpha2.SandboxStatePaused)
-		done, err := r.ensureRuntimeDeleted(releaseCtx, orchestrator, sandbox)
+		done, err := r.ensurePausedRuntimeDeleted(releaseCtx, orchestrator, sandbox)
 		if err != nil || !done {
 			var since *metav1.Time
 			if sandbox.Status.Runtime.Checkpoint != nil {

@@ -56,6 +56,15 @@ func (c *Coordinator) EnsureSandbox(ctx context.Context, input *fastletapi.Ensur
 		return nil, err
 	}
 	if found {
+		if existing.Phase == InstancePhaseReaping {
+			if runtimecontract.SameRuntimeIdentity(existing.Config.Identity, cfg.Identity) {
+				return nil, fmt.Errorf("%w: sandbox attempt %s is already reaping", ErrIdentityMismatch, id.SandboxUID)
+			}
+			if err := c.teardownRecord(ctx, &existing, true, nil, false, ""); err != nil {
+				return nil, err
+			}
+			return c.createFreshLocked(ctx, cfg)
+		}
 		return c.ensureExistingLocked(ctx, existing, cfg)
 	}
 
@@ -377,7 +386,7 @@ func (c *Coordinator) InspectSandbox(ctx context.Context, identity fastletapi.Sa
 	if err != nil {
 		return nil, err
 	}
-	if !found || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+	if !found || record.Phase == InstancePhaseReaping || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
 		return nil, runtimecontract.ErrSandboxNotFound
 	}
 	return c.observeRecord(ctx, record, false), nil
@@ -396,6 +405,9 @@ func (c *Coordinator) ListSandboxes(ctx context.Context) ([]*runtimecontract.San
 	})
 	sandboxes := make([]*runtimecontract.Sandbox, 0, len(records))
 	for _, record := range records {
+		if record.Phase == InstancePhaseReaping {
+			continue
+		}
 		sandboxes = append(sandboxes, c.observeRecord(ctx, record, false))
 	}
 	return sandboxes, nil
@@ -459,7 +471,95 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 			return err
 		}
 	}
+	if record.Phase == InstancePhaseReaping {
+		return c.teardownRecord(ctx, &record, true, nil, false, "")
+	}
 	return c.teardownRecord(ctx, &record, false, nil, false, "")
+}
+
+// StopAndMarkReaping executes the fast synchronous barrier of paused runtime
+// release: it verifies the exact attempt identity, reconciles any capture
+// fence, proves the VMM process has exited (immediately releasing guest RSS),
+// and durably commits InstancePhaseReaping so a Fastlet restart reaps leftover
+// resources without re-admitting the attempt as live.
+func (c *Coordinator) StopAndMarkReaping(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return fmt.Errorf("%w: reaping target %s does not match durable attempt",
+			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	if record.Phase == InstancePhaseTerminalFailed && record.ResourcesReleased {
+		return c.store.Forget(ctx, identity)
+	}
+	if record.Phase == InstancePhaseReaping {
+		return nil
+	}
+	if record.CaptureFenced {
+		if c.vmmState == nil {
+			return ErrCaptureFenced
+		}
+		if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+			return fmt.Errorf("%w: %w", ErrCaptureFenced, recErr)
+		}
+		record.CaptureFenced = false
+		if err := c.store.Commit(ctx, record); err != nil {
+			return err
+		}
+	}
+	if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
+		return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
+	}
+	record.Phase = InstancePhaseReaping
+	record.PID = 0
+	record.CaptureFenced = false
+	record.PausedForCheckpoint = ""
+	record.RecoveryRequired = false
+	record.BootRecoveryPending = false
+	return c.store.Commit(ctx, record)
+}
+
+// ReapSandbox executes the asynchronous resource reclamation half of paused
+// runtime release (VMM.Cleanup, infra/cgroup/network/disk/OCI release, and
+// InstanceStore.Forget) for an attempt previously marked InstancePhaseReaping.
+func (c *Coordinator) ReapSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return nil
+	}
+	return c.teardownRecord(ctx, &record, record.Phase == InstancePhaseReaping, nil, false, "")
 }
 
 // teardownRecord executes the shared FSEP-0006 cleanup pipeline:

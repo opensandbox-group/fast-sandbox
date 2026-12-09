@@ -77,6 +77,9 @@ func testBackendFor(rt runtimecontract.SandboxRuntime, cfg SandboxManagerConfig)
 	if handler, ok := rt.(RuntimeTerminalFailureHandler); ok {
 		caps.TerminalFailure = handler
 	}
+	if reaper, ok := rt.(runtimecontract.AsyncRuntimeReaper); ok {
+		caps.AsyncReaper = reaper
+	}
 
 	probe := func(context.Context) CapabilityReport {
 		return CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}

@@ -86,6 +86,8 @@ func (c *Coordinator) recoverRecord(
 		return c.recoverTerminalFailedLocked(ctx, record, retireOwner)
 	case InstancePhasePreparing:
 		return c.recoverPreparingLocked(ctx, record, retireOwner)
+	case InstancePhaseReaping:
+		return c.recoverReapingLocked(ctx, record, retireOwner)
 	default:
 		return c.recoverActiveLocked(ctx, record, retireOwner)
 	}
@@ -132,6 +134,22 @@ func (c *Coordinator) recoverPreparingLocked(
 		}
 		record.SeparateDisk = &recoveredDisk
 	}
+	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
+		return recoveredEntry{}, err
+	}
+	return recoveredEntry{}, nil
+}
+
+// recoverReapingLocked finishes tearing down an attempt that was detached for
+// background reaping before a Fastlet restart. Teardown runs directly without
+// RecoverBoot/InstanceStorage.Recover so already-deleted writable disks or OCI
+// homes remain idempotent across partial-reap crashes, while still confirming
+// VMM exit defensively and never re-admitting the attempt as a live Sandbox.
+func (c *Coordinator) recoverReapingLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	retireOwner runtimecontract.RetireOwner,
+) (recoveredEntry, error) {
 	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
 		return recoveredEntry{}, err
 	}

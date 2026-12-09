@@ -210,6 +210,7 @@ type Capabilities struct {
 	ResourceAdmission       ResourceAdmission
 	LiveRecovery            RecoveryReconciler
 	TerminalFailure         TerminalFailureHandler
+	AsyncReaper             AsyncRuntimeReaper
 }
 
 // Backend is the configured runtime a Fastlet process assembles: the

@@ -502,11 +502,20 @@ type InspectSandboxResponse struct {
 
 type DeleteSandboxRequest struct {
 	Identity SandboxIdentity `json:"identity"`
+	// ReleasePaused requests immediate owner fencing, route removal, VMM stop,
+	// and admission release for a checkpointed runtime while resource cleanup
+	// completes asynchronously in the background. Older Fastlets ignore this
+	// field and return RuntimeReleased=false, falling back to RuntimeGone polling.
+	ReleasePaused bool `json:"releasePaused,omitempty"`
 }
 
 type DeleteSandboxResponse struct {
 	Admission AdmissionStatus `json:"admission"`
-	Error     *FastletError   `json:"error,omitempty"`
+	// RuntimeReleased reports that Fastlet has synchronously completed owner
+	// fencing, route removal, VMM stop, and admission capacity release (or
+	// confirmed absence), eliminating synchronous RuntimeGone polling.
+	RuntimeReleased bool          `json:"runtimeReleased,omitempty"`
+	Error           *FastletError `json:"error,omitempty"`
 }
 
 type ActionBindingInput struct {
@@ -574,6 +583,7 @@ type SetDrainingResponse struct {
 	FastletPodUID         string           `json:"fastletPodUid,omitempty"`
 	Admission             *AdmissionStatus `json:"admission,omitempty"`
 	ActivePublishingTasks int              `json:"activePublishingTasks,omitempty"`
+	ActiveReapingTasks    int              `json:"activeReapingTasks,omitempty"`
 	Recovering            bool             `json:"recovering"`
 	RuntimeReady          bool             `json:"runtimeReady"`
 	Error                 *FastletError    `json:"error,omitempty"`
