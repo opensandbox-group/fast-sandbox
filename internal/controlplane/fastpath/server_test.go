@@ -1780,12 +1780,41 @@ func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
 
 	// The authoritative APIServer fallback (used when another FastPath
 	// replica's informer has not synced the Publishing status yet) resolves
-	// the native publishing snapshot by template name.
-	snapshot, affinity, ok := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1")
-	require.True(t, ok, "the authoritative fallback must find the publishing native snapshot")
-	require.Equal(t, "snap-alias-new", snapshot.Name)
-	require.Equal(t, placement.AffinityRequired, affinity.Mode)
-	require.Equal(t, "fastlet-b", affinity.FastletName)
+	// the native publishing snapshot by template name while it is the
+	// current alias (newer than any succeeded sibling).
+	fallbackSnapshot, fallbackAffinity, fallbackOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1")
+	require.True(t, fallbackOK, "the authoritative fallback must find the publishing native snapshot")
+	require.Equal(t, "snap-alias-new", fallbackSnapshot.Name)
+	require.Equal(t, placement.AffinityRequired, fallbackAffinity.Mode)
+	require.Equal(t, "fastlet-b", fallbackAffinity.FastletName)
+
+	// Once the newer alias also reaches Succeeded, soft affinity must target
+	// the NEWEST artifact's producer (not the first matching object), so a
+	// create issued after a republication boots the republished rootfs.
+	newerSucceeded := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-alias-new-done", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Now())},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "team/alias-tpl:v1"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef:    "s3://bucket/publish/ffffffffffffffff/manifest.json",
+			ArtifactDigest: strings.Repeat("7", 64),
+			Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), newerSucceeded))
+	require.NoError(t, k8sClient.Status().Update(t.Context(), newerSucceeded))
+	softAffinity, hasSucceeded, staleNames := selectSnapshotAffinity(
+		[]apiv1alpha2.SandboxSnapshot{*oldSucceeded, *newerSucceeded}, "team/alias-tpl:v1", true)
+	require.True(t, hasSucceeded)
+	require.Equal(t, placement.AffinityPreferred, softAffinity.Mode)
+	require.Equal(t, "fastlet-b", softAffinity.FastletName, "the newest succeeded alias must provide the soft affinity")
+	require.Empty(t, staleNames)
+
+	// With the newer alias Succeeded, the publishing snapshot is superseded:
+	// the fallback correctly stands down (the S3 index is already written).
+	rescued, _, stillOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1")
+	require.False(t, stillOK, "a superseded publishing snapshot must not be rescued")
+	require.Nil(t, rescued)
 
 	// The fallback gate accepts native template names alongside oci:// refs,
 	// but only for pre-side-effects not-found pulls: an unknown outcome

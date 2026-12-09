@@ -516,12 +516,25 @@ func selectSnapshotAffinityWithSource(items []apiv1alpha2.SandboxSnapshot, image
 		hasTrigger := triggered != nil && triggered.FastletName != "" && triggered.FastletPodUID != ""
 		if item.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseSucceeded {
 			hasSucceeded = true
-			succeededSnapshot = item
-			if hasTrigger && affinity.Mode == placement.AffinityNone {
-				affinity = placement.FastletAffinity{
-					Mode:        placement.AffinityPreferred,
-					FastletName: triggered.FastletName,
-					PodUID:      triggered.FastletPodUID,
+			// Native template names are mutable aliases: when several
+			// matching snapshots have all reached Succeeded, soft affinity
+			// must target the newest artifact's producer, not whichever
+			// object the loop encounters first (otherwise a create issued
+			// after a republication can boot the superseded cached rootfs).
+			// Immutable oci:// digest references keep first-match order.
+			isNewestSucceeded := succeededSnapshot == nil ||
+				item.CreationTimestamp.After(succeededSnapshot.CreationTimestamp.Time)
+			if matchByTemplate && !isNewestSucceeded {
+				continue
+			}
+			if matchByTemplate || affinity.Mode == placement.AffinityNone {
+				succeededSnapshot = item
+				if hasTrigger {
+					affinity = placement.FastletAffinity{
+						Mode:        placement.AffinityPreferred,
+						FastletName: triggered.FastletName,
+						PodUID:      triggered.FastletPodUID,
+					}
 				}
 			}
 			continue
@@ -894,8 +907,12 @@ func (s *Server) findPublishingSnapshotFromAPIServer(ctx context.Context, namesp
 		klog.FromContext(ctx).V(2).Info("fallback SandboxSnapshot list after manifest 404 failed", "namespace", namespace, "err", err)
 		return nil, placement.FastletAffinity{}, false
 	}
-	affinity, hasSucceeded, _ := selectSnapshotAffinity(list.Items, image, matchByTemplate)
-	if hasSucceeded || affinity.Mode != placement.AffinityRequired {
+	affinity, _, _ := selectSnapshotAffinity(list.Items, image, matchByTemplate)
+	// The recency-aware selection already resolves which artifact is
+	// current: a Required result means a live Publishing task (newer than
+	// any succeeded alias for native names, or with no succeeded sibling
+	// for oci:// refs), which is exactly the case this fallback rescues.
+	if affinity.Mode != placement.AffinityRequired {
 		return nil, placement.FastletAffinity{}, false
 	}
 	for index := range list.Items {

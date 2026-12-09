@@ -261,6 +261,15 @@ func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[strin
 		if total <= limitBytes {
 			break
 		}
+		// The pin state was sampled when the inventory was built; a
+		// concurrent publication may have linked this entry into its
+		// staging since then. Re-check before removing so eviction never
+		// races away an entry a publishing task just pinned.
+		if info, err := os.Stat(filepath.Join(stateRoot, imageCacheDir, candidate.digest, rootfsImageName)); err == nil {
+			if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+				continue
+			}
+		}
 		if err := os.RemoveAll(filepath.Join(stateRoot, imageCacheDir, candidate.digest)); err != nil {
 			return removed, err
 		}

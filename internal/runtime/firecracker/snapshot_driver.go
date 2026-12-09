@@ -399,11 +399,15 @@ func linkOrCopyFile(src, dst string) (bool, error) {
 }
 
 // relinkCommittedCacheToStaging re-establishes the task-owned pin on an
-// already-committed cache entry: every cached file is replaced by a hardlink
-// of this task's staged copy (byte-identical — the manifest digest matched),
-// restoring st_nlink >= 2 for as long as the staging directory lives. It
-// reports false when any file cannot be linked, and the caller must then
-// treat the commit as unpinned instead of advertising local consumption.
+// already-committed cache entry: every cached file is atomically replaced by
+// a hardlink of this task's staged copy (byte-identical — the manifest
+// digest matched), restoring st_nlink >= 2 for as long as the staging
+// directory lives. The replacement links into a temporary name inside the
+// cache directory first and renames over the cached file, so a failure never
+// truncates the previously committed set and concurrent readers only ever
+// observe the old or the new inode. It reports false when any file cannot be
+// linked, and the caller must then treat the commit as unpinned instead of
+// advertising local consumption.
 func relinkCommittedCacheToStaging(stateRoot, reference, staging string, full bool) bool {
 	cacheDir := filepath.Join(stateRoot, imageCacheDir, imageKey(reference))
 	mappings := map[string]string{
@@ -414,24 +418,44 @@ func relinkCommittedCacheToStaging(stateRoot, reference, staging string, full bo
 		mappings[vmstateSnapshotName] = vmstateSnapshotName
 		mappings[memorySnapshotName] = memorySnapshotName
 	}
+	// Phase 1: link every staged file next to its cached target. Same-
+	// directory links cannot fail with EXDEV; any failure here leaves the
+	// committed set untouched.
+	temporaries := make([]string, 0, len(mappings))
 	for from, to := range mappings {
 		staged := filepath.Join(staging, from)
 		if _, err := os.Stat(staged); err != nil {
+			for _, tmp := range temporaries {
+				_ = os.Remove(tmp)
+			}
 			return false
 		}
 		cached := filepath.Join(cacheDir, to)
 		if info, err := os.Stat(cached); err != nil {
+			for _, tmp := range temporaries {
+				_ = os.Remove(tmp)
+			}
 			return false
 		} else if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
 			continue // already pinned by a live task
 		}
-		if err := os.Remove(cached); err != nil {
+		tmp := cached + ".relink"
+		if err := os.Link(staged, tmp); err != nil {
+			for _, pending := range temporaries {
+				_ = os.Remove(pending)
+			}
 			return false
 		}
-		if err := os.Link(staged, cached); err != nil {
+		temporaries = append(temporaries, tmp)
+	}
+	// Phase 2: atomically rename the prepared links over the cached files.
+	for _, tmp := range temporaries {
+		cached := strings.TrimSuffix(tmp, ".relink")
+		if err := os.Rename(tmp, cached); err != nil {
+			_ = os.Remove(tmp)
 			return false
 		}
-		if to != snapshotManifestName {
+		if filepath.Base(cached) != snapshotManifestName {
 			agentpull.PrepareCommittedCacheFile(cached)
 		}
 	}
