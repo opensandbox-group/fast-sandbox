@@ -102,7 +102,16 @@ jobs:
       - name: Prepare Kind containerd environment
         run: |
           set -euo pipefail
-          make env PROFILE=basic E2E_TEST_TIMEOUT=20m
+          for attempt in 1 2; do
+            if make env PROFILE=basic E2E_TEST_TIMEOUT=20m; then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 2 ]]; then
+              exit 1
+            fi
+            echo "::warning::make env failed on attempt ${attempt} (likely transient apt/registry mirror error); retrying once..."
+            sleep 5
+          done
 
       - name: Run containerd E2E suites (${{ matrix.leg }})
         env:
