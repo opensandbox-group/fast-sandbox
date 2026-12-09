@@ -34,6 +34,14 @@ type artifactPublisher interface {
 	PublishImage(ctx context.Context, kind, key, dir string) (agentpull.PublishResult, error)
 }
 
+// publishPreparer validates a staged artifact set and returns its final
+// identity without uploading. Optional: agents built from pullers without
+// the method reject the prepare RPC and the driver keeps native Publishing
+// on the wait-for-Succeeded path.
+type publishPreparer interface {
+	PreparePublishImage(ctx context.Context, kind, key, dir string) (agentpull.PublishResult, error)
+}
+
 // compatibilityPlaceholder is the stage-1 compatibility class.
 const compatibilityPlaceholder = "native-stage-1"
 
@@ -41,6 +49,7 @@ const compatibilityPlaceholder = "native-stage-1"
 type Service struct {
 	pull      imagePuller
 	publisher artifactPublisher
+	preparer  publishPreparer
 	state     *agentstate.State
 	stateRoot string
 	now       func() time.Time
@@ -57,6 +66,9 @@ func NewService(pull imagePuller, state *agentstate.State, stateRoot string, opt
 	service := &Service{pull: pull, state: state, stateRoot: stateRoot, now: time.Now}
 	if publisher, ok := pull.(artifactPublisher); ok {
 		service.publisher = publisher
+	}
+	if preparer, ok := pull.(publishPreparer); ok {
+		service.preparer = preparer
 	}
 	for _, option := range options {
 		option(service)
@@ -210,6 +222,24 @@ func (s *Service) PublishImage(ctx context.Context, request agentprotocol.Publis
 		if errors.Is(err, agentpull.ErrNotWritable) {
 			return agentprotocol.PublishImageResponse{}, forbidden("%v", err)
 		}
+		if os.IsNotExist(err) {
+			return agentprotocol.PublishImageResponse{}, invalidRequest("staged artifact set is incomplete: %v", err)
+		}
+		return agentprotocol.PublishImageResponse{}, err
+	}
+	return agentprotocol.PublishImageResponse{ManifestRef: result.ManifestRef, ArtifactDigest: result.ArtifactDigest}, nil
+}
+
+// PreparePublishImage validates a staged artifact set and returns the
+// manifest reference and digest the subsequent publish will produce,
+// without uploading. It performs no store I/O, so the driver can commit the
+// node-local cache and advertise local consumption before the upload runs.
+func (s *Service) PreparePublishImage(ctx context.Context, request agentprotocol.PublishImageRequest) (agentprotocol.PublishImageResponse, error) {
+	if s.preparer == nil {
+		return agentprotocol.PublishImageResponse{}, forbidden("artifact publish preparation is not configured on this agent")
+	}
+	result, err := s.preparer.PreparePublishImage(ctx, request.Kind, request.Key, request.Dir)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return agentprotocol.PublishImageResponse{}, invalidRequest("staged artifact set is incomplete: %v", err)
 		}

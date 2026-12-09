@@ -326,8 +326,10 @@ func TestRootfsOnlyPublishPullRoundTrip(t *testing.T) {
 	result, err := client.PublishImage(t.Context(), "", "rootfs-template", dir)
 	require.NoError(t, err)
 	base := "bucket/publish/" + artifacts.Digest16(mustManifestBytes(t, dir))
-	require.Equal(t, []string{base + "/rootfs.ext4", base + "/policy.json", base + "/SHA256SUMS", base + "/manifest.json",
-		"bucket/publish/index/" + artifacts.ImageIndexKey("rootfs-template") + ".json"}, store.ordered())
+	require.Equal(t, []string{
+		base + "/rootfs.ext4", base + "/policy.json", base + "/SHA256SUMS", base + "/manifest.json",
+		"bucket/publish/index/" + artifacts.ImageIndexKey("rootfs-template") + ".json",
+	}, store.ordered())
 
 	root := t.TempDir()
 	require.NoError(t, client.PullImage(t.Context(), root, "rootfs-template"))
@@ -397,6 +399,37 @@ func TestRootfsOnlyPublishRejectsInvalidStagingBeforeUpload(t *testing.T) {
 			require.Empty(t, store.ordered(), "invalid metadata must not publish any object")
 		})
 	}
+}
+
+// TestPreparePublishImageMatchesPublish verifies the no-upload prepare RPC
+// derives the exact identity the subsequent publish lands at, without
+// writing any object to the store.
+func TestPreparePublishImageMatchesPublish(t *testing.T) {
+	store := newFakePublishStore()
+	server := httptest.NewServer(http.HandlerFunc(store.handle))
+	defer server.Close()
+	client, err := NewClient("s3://bucket/publish", writeCredential(), WithEndpoint(server.URL))
+	require.NoError(t, err)
+	dir := stageArtifactSet(t)
+
+	prepared, err := client.PreparePublishImage(t.Context(), agentprotocol.PublishKindTemplate, "app-prepare", dir)
+	require.NoError(t, err)
+	require.NotEmpty(t, prepared.ManifestRef)
+	require.NotEmpty(t, prepared.ArtifactDigest)
+	require.Empty(t, store.ordered(), "prepare must not upload anything")
+
+	// Checkpoint prepare requires an empty key and no index either way.
+	preparedCheckpoint, err := client.PreparePublishImage(t.Context(), agentprotocol.PublishKindCheckpoint, "", dir)
+	require.NoError(t, err)
+	require.Equal(t, prepared.ManifestRef, preparedCheckpoint.ManifestRef)
+	require.Equal(t, prepared.ArtifactDigest, preparedCheckpoint.ArtifactDigest)
+	require.Empty(t, store.ordered())
+
+	// The upload then produces the identical identity.
+	published, err := client.PublishImage(t.Context(), agentprotocol.PublishKindTemplate, "app-prepare", dir)
+	require.NoError(t, err)
+	require.Equal(t, prepared.ManifestRef, published.ManifestRef)
+	require.Equal(t, prepared.ArtifactDigest, published.ArtifactDigest)
 }
 
 func TestRootfsOnlyPullRejectsCorruptDisk(t *testing.T) {

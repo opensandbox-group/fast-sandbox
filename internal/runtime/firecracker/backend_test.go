@@ -190,6 +190,23 @@ func TestOpenBackendCapabilitiesAndWiring(t *testing.T) {
 	assert.False(t, relocated.Backend.Capabilities.Node.RootfsBootCreate)
 	assert.False(t, relocated.Backend.Capabilities.Node.PublishingLocalConsume)
 	assert.True(t, relocated.Probe(context.Background()).Ready())
+
+	// A native (OCI-disabled) node advertises PublishingLocalConsume when a
+	// runtime-agent is configured: the prepare protocol plus the pre-publish
+	// image-cache commit pin artifacts locally before the upload.
+	native, err := OpenBackend(context.Background(), BackendConfig{
+		Profile:           testFirecrackerProfile(relocatedRoot, ""),
+		FastletPodUID:     "pod-1",
+		FastletNamespace:  "default",
+		AgentSocket:       filepath.Join(relocatedRoot, "agent.sock"),
+		BoundedRootfsBoot: false,
+		CheckStorage:      func(context.Context, string) error { return nil },
+		Stat:              func(string) (os.FileInfo, error) { return nil, nil },
+		ImageGCInterval:   time.Hour,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, native.Close()) })
+	assert.True(t, native.Backend.Capabilities.Node.PublishingLocalConsume)
 }
 
 func TestOpenBackendCloseAndFailureNoLeak(t *testing.T) {

@@ -329,9 +329,12 @@ func (s *ArtifactStore) RootfsCutterForBoot(
 	return s.oci.cutterForBoot(ctx, attempt, source, disk)
 }
 
-// RecordPublishing persists FSEP-0007 publishing task metadata and local OCI
-// cache pins before DirectVM signals OnPublishing. Native artifacts pass through
-// unchanged.
+// RecordPublishing persists FSEP-0007 publishing task metadata and local
+// cache pins before DirectVM signals OnPublishing. The OCI provider packs and
+// pins the OCI layout; the native provider derives the artifact identity via
+// the runtime-agent prepare protocol and hardlinks the staged set into the
+// image cache. Both degrade to LocalConsumable=false when local pinning
+// cannot be established.
 func (s *ArtifactStore) RecordPublishing(ctx context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -343,10 +346,10 @@ func (s *ArtifactStore) RecordPublishing(ctx context.Context, artifact directvm.
 	if err != nil {
 		return directvm.BootArtifact{}, err
 	}
-	if provider != ArtifactProviderOCI {
-		return artifact, nil
+	if provider == ArtifactProviderOCI {
+		return s.oci.recordPublishing(ctx, artifact)
 	}
-	return s.oci.recordPublishing(ctx, artifact)
+	return s.native.recordPublishing(ctx, artifact)
 }
 
 // PublishTemplate publishes a reusable template artifact under templateName.
@@ -507,6 +510,9 @@ func (s *ArtifactStore) RecoverPublishingTasks(ctx context.Context) ([]runtimeco
 // ResumePublishingTask finishes pushing a Publishing task reconstructed by
 // RecoverPublishingTasks after an unexpected same-Pod Fastlet restart.
 func (s *ArtifactStore) ResumePublishingTask(ctx context.Context, snapshotID string) (*runtimecontract.SnapshotResult, error) {
+	if s.native.hasRecoveredPublishingTask(snapshotID) {
+		return s.native.resumePublishingTask(ctx, snapshotID)
+	}
 	return s.oci.resumePublishingTask(ctx, snapshotID)
 }
 

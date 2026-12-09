@@ -600,10 +600,12 @@ type artifactStoreTestAgent struct {
 		key  string
 		dir  string
 	}
-	leaseErr   error
-	releaseErr error
-	publishErr error
-	publishOut PublishOutcome
+	prepareCalls int
+	leaseErr     error
+	releaseErr   error
+	publishErr   error
+	publishOut   PublishOutcome
+	prepareErr   error
 }
 
 func newArtifactStoreTestAgent() *artifactStoreTestAgent {
@@ -613,18 +615,36 @@ func newArtifactStoreTestAgent() *artifactStoreTestAgent {
 	}
 }
 
+// nativePublishIdentity derives the deterministic artifact identity from the
+// staged manifest, mirroring the runtime-agent's prepare/publish protocol.
+func nativePublishIdentity(dir string) (PublishOutcome, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, snapshotManifestName))
+	if err != nil {
+		return PublishOutcome{}, err
+	}
+	digest := artifacts.SHA256Of(raw)
+	base := artifacts.Digest16(raw)
+	return PublishOutcome{
+		ManifestRef:    "s3://bucket/" + base + "/manifest.json",
+		ArtifactDigest: digest,
+	}, nil
+}
+
 func (a *artifactStoreTestAgent) PinImage(context.Context, string, string) (string, error) {
 	return "", nil
 }
+
 func (a *artifactStoreTestAgent) PinCheckpoint(context.Context, string, string, string, string) (string, error) {
 	return "", nil
 }
+
 func (a *artifactStoreTestAgent) UnpinImage(_ context.Context, _, image string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.unpinCalls = append(a.unpinCalls, image)
 	return nil
 }
+
 func (a *artifactStoreTestAgent) PublishImage(_ context.Context, _, kind, key, dir string) (PublishOutcome, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -636,19 +656,34 @@ func (a *artifactStoreTestAgent) PublishImage(_ context.Context, _, kind, key, d
 	if a.publishErr != nil {
 		return PublishOutcome{}, a.publishErr
 	}
-	out := a.publishOut
-	if out.ArtifactDigest == "" {
-		if raw, err := os.ReadFile(filepath.Join(dir, snapshotManifestName)); err == nil {
-			out.ArtifactDigest = artifacts.SHA256Of(raw)
-		} else {
-			out.ArtifactDigest = strings.Repeat("d", 64)
-		}
+	// Mirror the real agent: prepare and publish derive the same identity
+	// from the staged manifest, so a pre-publish local pin stays consistent
+	// with the uploaded artifact.
+	out, err := nativePublishIdentity(dir)
+	if err != nil {
+		return PublishOutcome{}, err
 	}
-	if out.ManifestRef == "" {
-		out.ManifestRef = "s3://bucket/manifests/" + out.ArtifactDigest
+	if a.publishOut.ArtifactDigest != "" {
+		out.ArtifactDigest = a.publishOut.ArtifactDigest
+	}
+	if a.publishOut.ManifestRef != "" {
+		out.ManifestRef = a.publishOut.ManifestRef
 	}
 	return out, nil
 }
+
+// PreparePublishImage mirrors the runtime-agent prepare protocol: it returns
+// the staged set's final identity without uploading.
+func (a *artifactStoreTestAgent) PreparePublishImage(_ context.Context, _, kind, key, dir string) (PublishOutcome, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.prepareCalls++
+	if a.prepareErr != nil {
+		return PublishOutcome{}, a.prepareErr
+	}
+	return nativePublishIdentity(dir)
+}
+
 func (a *artifactStoreTestAgent) LeaseDevices(_ context.Context, requestID string, cfg *fastletapi.RuntimeSandboxConfig) (Lease, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -673,6 +708,7 @@ func (a *artifactStoreTestAgent) LeaseDevices(_ context.Context, requestID strin
 	a.leaseJournal[requestID] = lease
 	return lease, nil
 }
+
 func (a *artifactStoreTestAgent) ReleaseDevices(_ context.Context, _, leaseID string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -683,6 +719,7 @@ func (a *artifactStoreTestAgent) ReleaseDevices(_ context.Context, _, leaseID st
 	delete(a.leases, leaseID)
 	return nil
 }
+
 func (a *artifactStoreTestAgent) ListLeases(context.Context) ([]Lease, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1981,7 +2018,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		assert.DirExists(t, filepath.Join(shutStaging, ".cache-pins"), "shutdown must preserve .cache-pins for restart recovery")
 	})
 
-	t.Run("native-record-publishing-passthrough-and-template-checkpoint-publish", func(t *testing.T) {
+	t.Run("native-record-publishing-pins-locally-and-template-checkpoint-publish", func(t *testing.T) {
 		h := newArtifactStoreTestHarness(t)
 		store := h.newStore()
 
@@ -2003,7 +2040,34 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			return dir
 		}
 
-		// RecordPublishing passes native artifacts through unchanged without writing .publish-task.json.
+		// Degraded path: a prepare failure keeps the legacy passthrough
+		// semantics (LocalConsumable=false, no task record, no local pin).
+		degradeStaging := makeStagedNative("snap-nat-degrade", false)
+		h.agent.prepareErr = errors.New("prepare rejected")
+		degradeArtifact := directvm.BootArtifact{
+			SnapshotID:   "snap-nat-degrade",
+			Kind:         fastletapi.SnapshotKindTemplate,
+			TemplateName: "app-degrade",
+			StagingDir:   degradeStaging,
+			Rootfs:       directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:    2048,
+		}
+		degradeRecorded, err := store.RecordPublishing(context.Background(), degradeArtifact)
+		require.NoError(t, err)
+		assert.False(t, degradeRecorded.LocalConsumable)
+		assert.Empty(t, degradeRecorded.ManifestRef)
+		assert.NoFileExists(t, filepath.Join(degradeStaging, publishTaskFileName))
+		pubDegrade, err := store.PublishTemplate(context.Background(), "app-degrade", degradeRecorded)
+		require.NoError(t, err)
+		assert.False(t, pubDegrade.LocalConsumable)
+		assert.NoDirExists(t, degradeStaging, "degraded publish still removes staging")
+		assert.FileExists(t, filepath.Join(h.stateRoot, imageCacheDir, imageKey("app-degrade"), rootfsImageName),
+			"degraded publish keeps the post-upload cache commit")
+		h.agent.prepareErr = nil
+
+		// Local path: RecordPublishing derives the deterministic identity,
+		// links the staged set into the image cache, and persists the
+		// durable task record — all before any upload.
 		tplStaging := makeStagedNative("snap-nat-tpl", false)
 		tplArtifact := directvm.BootArtifact{
 			SnapshotID:   "snap-nat-tpl",
@@ -2015,35 +2079,58 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		}
 		recorded, err := store.RecordPublishing(context.Background(), tplArtifact)
 		require.NoError(t, err)
-		assert.Equal(t, tplArtifact, recorded)
-		assert.NoFileExists(t, filepath.Join(tplStaging, publishTaskFileName))
+		require.True(t, recorded.LocalConsumable)
+		prepared, err := nativePublishIdentity(tplStaging)
+		require.NoError(t, err)
+		assert.Equal(t, prepared.ManifestRef, recorded.ManifestRef)
+		assert.Equal(t, prepared.ArtifactDigest, recorded.ArtifactDigest)
+		assert.DirExists(t, tplStaging, "staging must stay intact for the upload after the local pin")
+		assert.FileExists(t, filepath.Join(tplStaging, publishTaskFileName))
+		cacheRootfs := filepath.Join(h.stateRoot, imageCacheDir, imageKey("app-v2"), rootfsImageName)
+		assert.FileExists(t, cacheRootfs)
+		stagingInfo, err := os.Stat(filepath.Join(tplStaging, publishedRootfsName))
+		require.NoError(t, err)
+		cacheInfo, err := os.Stat(cacheRootfs)
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(stagingInfo, cacheInfo), "pre-publish commit must hardlink staging into the cache")
 
+		h.agent.prepareErr = errors.New("prepare must not run again during publish")
 		pubTpl, err := store.PublishTemplate(context.Background(), "app-v2", recorded)
 		require.NoError(t, err)
 		assert.Equal(t, ArtifactProviderNative, pubTpl.Provider)
+		assert.Equal(t, prepared.ManifestRef, pubTpl.Ref, "publish must land at the advertised reference")
+		assert.Equal(t, prepared.ArtifactDigest, pubTpl.Digest)
 		assert.Equal(t, fastletapi.SnapshotModeFull, pubTpl.Mode)
 		assert.Equal(t, int64(2048), pubTpl.SizeBytes)
-		assert.False(t, pubTpl.LocalConsumable)
-		assert.NoDirExists(t, tplStaging)
-		assert.FileExists(t, filepath.Join(h.stateRoot, imageCacheDir, imageKey("app-v2"), rootfsImageName))
+		assert.True(t, pubTpl.LocalConsumable)
+		assert.NoDirExists(t, tplStaging, "publish removes staging; the linked cache entry survives")
+		assert.FileExists(t, cacheRootfs)
+		h.agent.prepareErr = nil
 
-		// Checkpoint stamps owner and passes empty key (never writes a template index).
+		// Checkpoint path: the identity is stamped with the owner before the
+		// prepare, and the pinned cache carries the same stamped manifest.
 		ckptStaging := makeStagedNative("snap-nat-ckpt", false)
 		owner := artifacts.CheckpointOwner{SandboxUID: "sb-nat-1", Namespace: "tenant-a"}
-		pubCkpt, err := store.PublishCheckpoint(context.Background(), owner, directvm.BootArtifact{
-			SnapshotID: "snap-nat-ckpt",
-			Kind:       fastletapi.SnapshotKindCheckpoint,
-			StagingDir: ckptStaging,
-			Rootfs:     directvm.ArtifactRef{Provider: ArtifactProviderNative},
-			SizeBytes:  1024,
+		ckptRecorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       "snap-nat-ckpt",
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{SnapshotUID: "ckpt-uid", Namespace: "tenant-a", Name: "ck", Sandbox: fastletapi.SandboxIdentity{SandboxUID: "sb-nat-1"}},
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       ckptStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        1024,
 		})
 		require.NoError(t, err)
+		require.True(t, ckptRecorded.LocalConsumable)
+		pubCkpt, err := store.PublishCheckpoint(context.Background(), owner, ckptRecorded)
+		require.NoError(t, err)
 		assert.Equal(t, ArtifactProviderNative, pubCkpt.Provider)
-		require.Len(t, h.agent.publishCalls, 2)
-		assert.Equal(t, "template", h.agent.publishCalls[0].kind)
-		assert.Equal(t, "app-v2", h.agent.publishCalls[0].key)
-		assert.Equal(t, "checkpoint", h.agent.publishCalls[1].kind)
-		assert.Empty(t, h.agent.publishCalls[1].key, "checkpoint publication must never write a template index")
+		assert.Equal(t, ckptRecorded.ManifestRef, pubCkpt.Ref)
+		assert.True(t, pubCkpt.LocalConsumable)
+		require.Len(t, h.agent.publishCalls, 3)
+		assert.Equal(t, "template", h.agent.publishCalls[1].kind)
+		assert.Equal(t, "app-v2", h.agent.publishCalls[1].key)
+		assert.Equal(t, "checkpoint", h.agent.publishCalls[2].kind)
+		assert.Empty(t, h.agent.publishCalls[2].key, "checkpoint publication must never write a template index")
 
 		// Committed local checkpoint cache must carry the stamped owner.
 		ckptCacheManifest := cachedManifestPath(h.stateRoot, artifacts.CheckpointReference(pubCkpt.Digest))
@@ -2053,6 +2140,89 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, decoded.Platform.Checkpoint)
 		assert.Equal(t, owner, *decoded.Platform.Checkpoint)
+	})
+
+	t.Run("native-recovered-publishing-task-resumes-upload", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		store := h.newStore()
+
+		staging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-nat-recover")
+		require.NoError(t, os.MkdirAll(staging, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, vmstateSnapshotName), []byte("staged-vmstate"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, memorySnapshotName), []byte("staged-memory"), 0o640))
+		doc := testBootManifestDoc(t, false, nil)
+		doc["files"] = map[string]any{
+			publishedRootfsName: map[string]any{"sha256": strings.Repeat("a", 64), "sizeBytes": 13},
+		}
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staging, snapshotManifestName), raw, 0o600))
+		prepared, err := nativePublishIdentity(staging)
+		require.NoError(t, err)
+
+		// Pre-publish cache commit: the recovered task stays locally
+		// consumable across the restart.
+		require.NoError(t, commitSnapshotCacheFiles(h.stateRoot, "app-recover", prepared.ArtifactDigest, staging, true, nil, nil))
+
+		// A crash before the record leaves an orphan to sweep; with the
+		// record the task reconstructs as locally consumable.
+		orphan := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-nat-orphan")
+		require.NoError(t, os.MkdirAll(orphan, 0o700))
+		record := persistedPublishTask{
+			Provider:       ArtifactProviderNative,
+			SnapshotID:     "snap-nat-recover",
+			Kind:           fastletapi.SnapshotKindTemplate,
+			Mode:           fastletapi.SnapshotModeFull,
+			TemplateName:   "app-recover",
+			ProducerPodUID: h.podUID,
+			ManifestRef:    prepared.ManifestRef,
+			ArtifactDigest: prepared.ArtifactDigest,
+		}
+		require.NoError(t, writePublishTaskAtomic(staging, record))
+
+		recovered, err := store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		var nativeTask *runtimecontract.RecoveredPublishingTask
+		for i := range recovered {
+			if recovered[i].SnapshotID == "snap-nat-recover" {
+				nativeTask = &recovered[i]
+			}
+		}
+		require.NotNil(t, nativeTask, "native publishing task must be reconstructed")
+		assert.True(t, nativeTask.LocalConsumable)
+		assert.Equal(t, prepared.ManifestRef, nativeTask.Result.ManifestRef)
+		assert.NoDirExists(t, orphan, "abandoned staging without a record must be swept")
+
+		// Resume finishes the idempotent upload and removes staging; the
+		// cache entry keeps serving local consumers.
+		result, err := store.ResumePublishingTask(context.Background(), "snap-nat-recover")
+		require.NoError(t, err)
+		assert.Equal(t, prepared.ManifestRef, result.ManifestRef)
+		assert.Equal(t, prepared.ArtifactDigest, result.ArtifactDigest)
+		assert.NoDirExists(t, staging)
+		assert.FileExists(t, filepath.Join(h.stateRoot, imageCacheDir, imageKey("app-recover"), rootfsImageName))
+
+		// A broken staging (manifest lost) invalidates LocalConsumable and
+		// reclaims the staging instead of resuming.
+		broken := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-nat-broken")
+		require.NoError(t, os.MkdirAll(broken, 0o700))
+		brokenRecord := record
+		brokenRecord.SnapshotID = "snap-nat-broken"
+		brokenRecord.TemplateName = "app-broken"
+		require.NoError(t, writePublishTaskAtomic(broken, brokenRecord))
+		recovered, err = store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		var brokenTask *runtimecontract.RecoveredPublishingTask
+		for i := range recovered {
+			if recovered[i].SnapshotID == "snap-nat-broken" {
+				brokenTask = &recovered[i]
+			}
+		}
+		require.NotNil(t, brokenTask)
+		assert.False(t, brokenTask.LocalConsumable)
+		assert.Equal(t, "PublishingArtifactCorrupted", brokenTask.FailedReason)
+		assert.NoDirExists(t, broken)
 	})
 }
 
@@ -2345,14 +2515,17 @@ func (s *spyInstanceStorage) Prepare(_ context.Context, disk directvm.DiskRef, _
 	s.prepareCalls++
 	return directvm.DiskAttachment{Ref: disk, Path: disk.Path}, nil
 }
+
 func (s *spyInstanceStorage) Recover(_ context.Context, disk directvm.DiskRef) (directvm.DiskAttachment, error) {
 	s.recoverCalls++
 	return directvm.DiskAttachment{Ref: disk, Path: disk.Path}, nil
 }
+
 func (s *spyInstanceStorage) Release(_ context.Context, _ directvm.DiskRef) error {
 	s.releaseCalls++
 	return nil
 }
+
 func (s *spyInstanceStorage) CutRootFS(_ context.Context, _ directvm.DiskRef, _ string) (directvm.ArtifactRef, error) {
 	s.cutCalls++
 	return directvm.ArtifactRef{}, errors.New("spyInstanceStorage.CutRootFS must not be called for joint disks")

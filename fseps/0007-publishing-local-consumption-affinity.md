@@ -322,7 +322,7 @@ Implementation and rollout proceed in three phases with **no extra feature flags
 ## Implementation status
 
 - **OCI path (Phases 1 and 2): implemented** via #350 (`ocitemplate.PreparePublish`/`PushPrepared` split and `fsb-vm` hardlink pinning), #351 (protocol and runtime-contract additions), #352 (`placement` two-tier affinity and detached checkpoint support), #357 (FastPath snapshot local consumption and affinity scheduling), #355 (Fastlet local consumption, synchronous wait, and upload cancellation), #358 (synchronous `PauseSandbox`, `RuntimePublishing` lifecycle, and Publishing resume affinity), and #360 (local consumption, drain, and restart-recovery hardening).
-- **Native/S3 path (Phase 3, section 5): scoped, not yet implemented.** This extension was added after the OCI phases shipped; implementation is tracked under #392 and will land as follow-up PRs linked to this proposal.
+- **Native/S3 path (Phase 3, section 5): implemented in this proposal PR** against #392 — the runtime-agent `PreparePublishImage` split, the native `RecordPublishing` pre-publish image-cache commit with `st_nlink` pinning and the `garbageCollectImages` skip rule, native `.publish-task.json` restart recovery, native `LocalOnly` fail-fast resolution, the `publishingLocalConsume` advertisement for native pools, and the `spec.templateName` affinity index in FastPath. Per the section 5 durability tradeoff, native checkpoint Pod-loss semantics are unchanged.
 
 ## Related links
 

@@ -154,6 +154,12 @@ func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmD
 	return nil
 }
 
+// commitSnapshotCacheFiles commits the staged snapshot artifact set into the
+// node-local image cache (<StateRoot>/images/<imageKey>/). The staged files
+// are linked into a lock-owned commit directory rather than moved, so the
+// staging directory stays intact for the subsequent remote upload while the
+// shared inodes pin the cache entry against image-cache GC eviction
+// (st_nlink >= 2) until the upload window closes and staging is removed.
 func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging string, full bool, verified map[string]agentpull.VerifiedFile, onTouch func(string)) error {
 	touch := func(ref string) {
 		if onTouch != nil {
@@ -217,7 +223,7 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 			}
 		}
 		dst := filepath.Join(tmpDir, to)
-		if err := os.Rename(src, dst); err != nil {
+		if err := linkOrCopyFile(src, dst); err != nil {
 			return fmt.Errorf("stage snapshot cache entry %s: %w", to, err)
 		}
 		if to != snapshotManifestName {
@@ -350,6 +356,17 @@ func openVerifiedStagedFile(path string, proof agentpull.VerifiedFile) *os.File 
 		return nil
 	}
 	return f
+}
+
+// linkOrCopyFile links src into dst, falling back to a plain copy when the
+// two paths live on distinct filesystems (the staging and image-cache roots
+// share the StateRoot filesystem in the managed topology, so the fallback
+// only covers non-standard layouts).
+func linkOrCopyFile(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		return nil
+	}
+	return copyFile(src, dst)
 }
 
 func sameLockInode(file *os.File, path string) bool {

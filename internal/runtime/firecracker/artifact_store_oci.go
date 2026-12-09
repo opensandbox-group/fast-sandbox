@@ -1810,8 +1810,17 @@ func (p *ociArtifactProvider) recoverOnePublishingEntry(
 		return nil, false, true
 	}
 	var record persistedPublishTask
-	if unmarshalErr := json.Unmarshal(raw, &record); unmarshalErr != nil || record.SnapshotID == "" || record.Published == nil {
+	if unmarshalErr := json.Unmarshal(raw, &record); unmarshalErr != nil || record.SnapshotID == "" {
 		klog.FromContext(ctx).Error(unmarshalErr, "invalid .publish-task.json record; cleaning broken staging", "staging", staging)
+		_ = p.cleanupSnapshotStaging(ctx, staging)
+		p.cleanupSnapshotSpillForID(entryName)
+		return nil, false, false
+	}
+	if record.Provider == ArtifactProviderNative {
+		return p.parent.native.recoverOnePublishingEntry(ctx, stateRoot, podUID, staging, entryName, record)
+	}
+	if record.Published == nil {
+		klog.FromContext(ctx).Error(errors.New("record carries no published OCI layout"), "invalid .publish-task.json record; cleaning broken staging", "staging", staging)
 		_ = p.cleanupSnapshotStaging(ctx, staging)
 		p.cleanupSnapshotSpillForID(entryName)
 		return nil, false, false

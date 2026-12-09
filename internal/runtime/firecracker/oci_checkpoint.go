@@ -41,6 +41,7 @@ type retainedPublishingPin struct {
 
 type persistedPublishTask struct {
 	Version                   int                               `json:"version"`
+	Provider                  string                            `json:"provider,omitempty"`
 	Identity                  fastletapi.SnapshotIdentity       `json:"identity"`
 	SnapshotID                string                            `json:"snapshotId"`
 	Kind                      fastletapi.SnapshotKind           `json:"kind"`
@@ -53,6 +54,7 @@ type persistedPublishTask struct {
 	SizeBytes                 int64                             `json:"sizeBytes"`
 	PinBytes                  int64                             `json:"pinBytes"`
 	ArtifactDigest            string                            `json:"artifactDigest"`
+	ManifestRef               string                            `json:"manifestRef,omitempty"`
 	ResourceLimits            *fastletapi.SandboxResourceVector `json:"resourceLimits,omitempty"`
 	Published                 *ocitemplate.PublishedCheckpoint  `json:"published"`
 	PublishedRemotely         bool                              `json:"publishedRemotely,omitempty"`

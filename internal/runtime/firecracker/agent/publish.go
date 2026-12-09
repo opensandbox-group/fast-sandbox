@@ -47,52 +47,54 @@ type PublishResult struct {
 	ArtifactDigest string
 }
 
-// PublishImage uploads the artifact set staged in dir to the configured
-// store and returns the manifest reference and digest. It is synchronous:
-// multi-GiB memory files legitimately take minutes. kind selects the
-// publication mode: a template set (default) requires key and writes the
-// image index last; a checkpoint set carries no key and writes no index —
-// the instance-private set is addressed by its returned ref + digest.
-func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (_ PublishResult, resultErr error) {
+// preparedPublish carries the validated staging set and its deterministic
+// identity, computed without any network I/O. The upload later lands at
+// exactly the advertised reference.
+type preparedPublish struct {
+	result  PublishResult
+	base    string
+	entries []string
+}
+
+// preparePublish validates the staged artifact set and derives its immutable
+// identity: the manifest digest and the store address the manifest will be
+// published under. It performs no S3 I/O, so the driver may advertise the
+// result (with a pre-publish local cache commit) before the upload runs.
+func (c *Client) preparePublish(ctx context.Context, kind, key, dir string) (preparedPublish, error) {
 	if kind == "" {
 		kind = agentprotocol.PublishKindTemplate
 	}
-	ctx, span := observability.Start(ctx, "runtime-agent.publish",
-		attribute.String("fast_sandbox.publish_kind", kind),
-	)
-	defer func() { observability.End(span, resultErr) }()
 	switch kind {
 	case agentprotocol.PublishKindTemplate:
 		if strings.TrimSpace(key) == "" {
-			return PublishResult{}, fmt.Errorf("publish key is required for a template artifact set")
+			return preparedPublish{}, fmt.Errorf("publish key is required for a template artifact set")
 		}
 	case agentprotocol.PublishKindCheckpoint:
 		if strings.TrimSpace(key) != "" {
-			return PublishResult{}, fmt.Errorf("checkpoint artifact sets publish no image index; key must be empty")
+			return preparedPublish{}, fmt.Errorf("checkpoint artifact sets publish no image index; key must be empty")
 		}
 	default:
-		return PublishResult{}, fmt.Errorf("unknown publish kind %q", kind)
+		return preparedPublish{}, fmt.Errorf("unknown publish kind %q", kind)
 	}
 	manifestBytes, err := os.ReadFile(filepath.Join(dir, publishManifestName))
 	if err != nil {
-		return PublishResult{}, fmt.Errorf("read staged manifest: %w", err)
+		return preparedPublish{}, fmt.Errorf("read staged manifest: %w", err)
 	}
 	document, err := parseManifest(manifestBytes)
 	if err != nil {
-		return PublishResult{}, err
+		return preparedPublish{}, err
 	}
 	files, err := document.nativeFiles()
 	if err != nil {
-		return PublishResult{}, err
+		return preparedPublish{}, err
 	}
 	if artifacts.VMManifest(document).IsRootfsOnly() {
 		if err := validateRootfsStaging(document, kind, dir); err != nil {
-			return PublishResult{}, err
+			return preparedPublish{}, err
 		}
 	}
 	artifactDigest := artifacts.SHA256Of(manifestBytes)
 	base := artifacts.Digest16(manifestBytes)
-	started := time.Now()
 
 	// Artifacts and SHA256SUMS first: the namespace stays incomplete (and
 	// unaddressable) until the manifest lands. The optional state bundle
@@ -109,10 +111,55 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (_ Pub
 			entries = append(entries, bundleName)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", bundleName)
-			return PublishResult{}, fmt.Errorf("stat staged %s: %w", bundleName, err)
+			return preparedPublish{}, fmt.Errorf("stat staged %s: %w", bundleName, err)
 		}
 	}
 	entries = append(entries, artifacts.SHA256SUMSName)
+	return preparedPublish{
+		result: PublishResult{
+			ManifestRef:    c.s3.storeRootURI() + "/" + base + "/" + publishManifestName,
+			ArtifactDigest: artifactDigest,
+		},
+		base:    base,
+		entries: entries,
+	}, nil
+}
+
+// PreparePublishImage validates a staged artifact set and returns the
+// manifest reference and digest the subsequent PublishImage will produce,
+// without uploading anything.
+func (c *Client) PreparePublishImage(ctx context.Context, kind, key, dir string) (_ PublishResult, resultErr error) {
+	ctx, span := observability.Start(ctx, "runtime-agent.prepare-publish",
+		attribute.String("fast_sandbox.publish_kind", kind),
+	)
+	defer func() { observability.End(span, resultErr) }()
+	prepared, err := c.preparePublish(ctx, kind, key, dir)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	return prepared.result, nil
+}
+
+// PublishImage uploads the artifact set staged in dir to the configured
+// store and returns the manifest reference and digest. It is synchronous:
+// multi-GiB memory files legitimately take minutes. kind selects the
+// publication mode: a template set (default) requires key and writes the
+// image index last; a checkpoint set carries no key and writes no index —
+// the instance-private set is addressed by its returned ref + digest.
+func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (_ PublishResult, resultErr error) {
+	ctx, span := observability.Start(ctx, "runtime-agent.publish",
+		attribute.String("fast_sandbox.publish_kind", kind),
+	)
+	defer func() { observability.End(span, resultErr) }()
+	prepared, err := c.preparePublish(ctx, kind, key, dir)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	base := prepared.base
+	manifestURI := prepared.result.ManifestRef
+	artifactDigest := prepared.result.ArtifactDigest
+	entries := prepared.entries
+	started := time.Now()
 	span.SetAttributes(
 		attribute.String("fast_sandbox.artifact_digest", artifactDigest),
 		attribute.Int("fast_sandbox.file_count", len(entries)+1),
@@ -123,7 +170,6 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (_ Pub
 			return PublishResult{}, fmt.Errorf("publish %s: %w", name, err)
 		}
 	}
-	manifestURI := c.s3.storeRootURI() + "/" + base + "/" + publishManifestName
 	if err := c.putFile(ctx, dir, publishManifestName, base+"/"+publishManifestName); err != nil {
 		klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", publishManifestName, "elapsed", time.Since(started).String())
 		return PublishResult{}, fmt.Errorf("publish manifest: %w", err)

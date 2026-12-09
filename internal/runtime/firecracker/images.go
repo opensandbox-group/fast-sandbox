@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
@@ -228,6 +229,13 @@ func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[strin
 		}
 		info, err := os.Stat(filepath.Join(stateRoot, imageCacheDir, digest, rootfsImageName))
 		if err != nil {
+			continue
+		}
+		// Publishing windows link the staged artifact set into the cache
+		// entry (st_nlink >= 2) so the upload can still read its staging
+		// copy. Such entries are pinned until staging is removed; skip them
+		// entirely so eviction pressure never breaks an in-flight publish.
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
 			continue
 		}
 		total += info.Size()

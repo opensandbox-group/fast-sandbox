@@ -58,8 +58,10 @@ type Server struct {
 }
 
 type snapshotHotKey struct {
-	namespace   string
-	manifestRef string
+	namespace string
+	// reference is the consumer-facing lookup key: status.manifestRef for
+	// oci:// snapshots or spec.templateName for native ones.
+	reference string
 }
 
 type recentPublishingSnapshot struct {
@@ -370,24 +372,30 @@ func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot)
 			delete(s.recentSnapshots, k)
 		}
 	}
-	s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, manifestRef: snapshot.Status.ManifestRef}] = recentPublishingSnapshot{
+	entry := recentPublishingSnapshot{
 		snapshotName:  snapshot.Name,
 		fastletName:   snapshot.Status.Triggered.FastletName,
 		fastletPodUID: snapshot.Status.Triggered.FastletPodUID,
 		recordedAt:    now,
 	}
+	s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, reference: snapshot.Status.ManifestRef}] = entry
+	// Native snapshots are consumed by template name, so the zero-lag hot
+	// map carries both references for the same task.
+	if templateName := snapshot.Spec.TemplateName; templateName != "" {
+		s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, reference: templateName}] = entry
+	}
 }
 
-func (s *Server) deleteRecentPublishingSnapshot(namespace, manifestRef string) {
+func (s *Server) deleteRecentPublishingSnapshot(namespace, reference string) {
 	s.recentSnapshotsMu.Lock()
 	defer s.recentSnapshotsMu.Unlock()
-	delete(s.recentSnapshots, snapshotHotKey{namespace: namespace, manifestRef: manifestRef})
+	delete(s.recentSnapshots, snapshotHotKey{namespace: namespace, reference: reference})
 }
 
-func (s *Server) lookupRecentPublishingSnapshot(namespace, manifestRef string, staleNames map[string]struct{}) (placement.FastletAffinity, string, bool) {
+func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, staleNames map[string]struct{}) (placement.FastletAffinity, string, bool) {
 	now := s.clockNow()
 	ttl := s.recentPublishingTTL()
-	key := snapshotHotKey{namespace: namespace, manifestRef: manifestRef}
+	key := snapshotHotKey{namespace: namespace, reference: reference}
 	s.recentSnapshotsMu.Lock()
 	defer s.recentSnapshotsMu.Unlock()
 	entry, ok := s.recentSnapshots[key]
@@ -417,25 +425,37 @@ func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.
 }
 
 func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespace, image string) (placement.FastletAffinity, string) {
-	if !isDigestOCITemplate(image) {
+	if image == "" {
 		return placement.FastletAffinity{}, ""
+	}
+	// oci:// digest references match snapshots by status.manifestRef; native
+	// snapshots are consumed by template name and match spec.templateName.
+	// Any other reference shape cannot identify a snapshot.
+	indexKey := reconciler.SnapshotManifestRefIndex
+	matchByTemplate := false
+	if !isDigestOCITemplate(image) {
+		if strings.ContainsAny(image, "/@") {
+			return placement.FastletAffinity{}, ""
+		}
+		indexKey = reconciler.SnapshotTemplateNameIndex
+		matchByTemplate = true
 	}
 	var staleNames map[string]struct{}
 	if s.RouteCache != nil {
 		var list apiv1alpha2.SandboxSnapshotList
 		err := s.RouteCache.List(ctx, &list,
 			client.InNamespace(namespace),
-			client.MatchingFields{reconciler.SnapshotManifestRefIndex: image},
+			client.MatchingFields{indexKey: image},
 		)
 		if err != nil {
 			// Fake clients in tests (or an unindexed cache) may not register the
 			// field index; fall back to an in-memory namespace scan.
-			klog.FromContext(ctx).V(4).Info("manifestRef index lookup failed; scanning RouteCache namespace", "namespace", namespace, "err", err)
+			klog.FromContext(ctx).V(4).Info("snapshot affinity index lookup failed; scanning RouteCache namespace", "index", indexKey, "namespace", namespace, "err", err)
 			list = apiv1alpha2.SandboxSnapshotList{}
 			err = s.RouteCache.List(ctx, &list, client.InNamespace(namespace))
 		}
 		if err == nil && len(list.Items) > 0 {
-			affinity, sourceName, hasSucceeded, stale := selectSnapshotAffinityWithSource(list.Items, image)
+			affinity, sourceName, hasSucceeded, stale := selectSnapshotAffinityWithSource(list.Items, image, matchByTemplate)
 			staleNames = stale
 			if hasSucceeded {
 				s.deleteRecentPublishingSnapshot(namespace, image)
@@ -453,15 +473,19 @@ func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespac
 }
 
 func selectSnapshotAffinity(items []apiv1alpha2.SandboxSnapshot, manifestRef string) (affinity placement.FastletAffinity, hasSucceeded bool, staleNames map[string]struct{}) {
-	affinity, _, hasSucceeded, staleNames = selectSnapshotAffinityWithSource(items, manifestRef)
+	affinity, _, hasSucceeded, staleNames = selectSnapshotAffinityWithSource(items, manifestRef, false)
 	return affinity, hasSucceeded, staleNames
 }
 
-func selectSnapshotAffinityWithSource(items []apiv1alpha2.SandboxSnapshot, manifestRef string) (affinity placement.FastletAffinity, sourceSnapshotName string, hasSucceeded bool, staleNames map[string]struct{}) {
+func selectSnapshotAffinityWithSource(items []apiv1alpha2.SandboxSnapshot, image string, matchByTemplate bool) (affinity placement.FastletAffinity, sourceSnapshotName string, hasSucceeded bool, staleNames map[string]struct{}) {
 	var publishing placement.FastletAffinity
 	for index := range items {
 		item := &items[index]
-		if item.Status.ManifestRef != manifestRef {
+		if matchByTemplate {
+			if item.Spec.TemplateName != image {
+				continue
+			}
+		} else if item.Status.ManifestRef != image {
 			continue
 		}
 		if !item.DeletionTimestamp.IsZero() || item.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseFailed {

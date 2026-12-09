@@ -167,6 +167,44 @@ func TestGarbageCollectImages(t *testing.T) {
 	require.NoError(t, err, "high-frequency image must survive eviction")
 }
 
+// TestGarbageCollectImagesSkipsLinkedPublishingEntries covers the
+// publishing-window pin: a cache entry whose files are hardlinked from a
+// snapshot staging directory (st_nlink >= 2) must never be evicted, even
+// when the cache is over its limit and the entry has no recorded use. Once
+// the staging link is gone (upload finished), the entry becomes evictable.
+func TestGarbageCollectImagesSkipsLinkedPublishingEntries(t *testing.T) {
+	root := t.TempDir()
+	publishingPath, err := imageCachePath(root, "publishing-tpl")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(publishingPath), 0o750))
+	require.NoError(t, os.WriteFile(publishingPath, []byte("rootfs"), 0o640))
+	// The staging link: hardlink the cache rootfs into a staging directory,
+	// exactly as commitSnapshotCacheFiles does before the upload.
+	staging := filepath.Join(root, snapshotStagingDir, "snap-linked")
+	require.NoError(t, os.MkdirAll(staging, 0o750))
+	require.NoError(t, os.Link(publishingPath, filepath.Join(staging, publishedRootfsName)))
+
+	plainPath, err := imageCachePath(root, "example.com/plain:v1")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(plainPath), 0o750))
+	require.NoError(t, os.WriteFile(plainPath, []byte("rootfs"), 0o640))
+
+	// The limit (5 bytes) fits nothing: every evictable entry goes, but the
+	// linked entry is pinned even though it is unreferenced and has no
+	// recorded use.
+	removed, err := garbageCollectImages(root, 5, map[string]int64{})
+	require.NoError(t, err)
+	require.Equal(t, []string{imageKey("example.com/plain:v1")}, removed)
+	_, err = os.Stat(publishingPath)
+	require.NoError(t, err, "a publishing-window cache entry must survive GC")
+
+	// Releasing staging (the post-publish cleanup) unpins the entry.
+	require.NoError(t, os.RemoveAll(staging))
+	removed, err = garbageCollectImages(root, 5, map[string]int64{})
+	require.NoError(t, err)
+	require.Equal(t, []string{imageKey("publishing-tpl")}, removed)
+}
+
 // TestGarbageCollectImagesPinsRestoreCheckpoint covers a Sandbox resumed from
 // a pause checkpoint: its later snapshots read the checkpoint's cached
 // manifest as the source image, so the GC must keep that entry as well as the

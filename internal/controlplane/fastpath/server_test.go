@@ -1536,6 +1536,7 @@ func newAffinityTestServer(t *testing.T, objects ...client.Object) (*Server, *co
 	allObjects := append([]client.Object{pool}, objects...)
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotManifestRefIndex, reconciler.SnapshotManifestRefIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotTemplateNameIndex, reconciler.SnapshotTemplateNameIndexValues).
 		WithStatusSubresource(&apiv1alpha2.Sandbox{}, &apiv1alpha2.SandboxSnapshot{}).
 		WithObjects(allObjects...).
 		Build()
@@ -1641,6 +1642,84 @@ func TestCreateSandboxPublishingSnapshotUsesHardAffinityAndLocalOnly(t *testing.
 	require.Equal(t, assignment.PlacementAffinityModeRequired, pinned.Mode)
 	require.Equal(t, "fastlet-b", pinned.FastletName)
 	require.Equal(t, "pod-b", pinned.FastletPodUID)
+}
+
+func TestCreateSandboxNativePublishingSnapshotUsesHardAffinityByTemplateName(t *testing.T) {
+	// Native snapshots are consumed by template name (CreateSandbox with
+	// image=<TemplateName>), not by a manifestRef digest identity.
+	nativeSnap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-nat-pub", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "nat-tpl"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+			LocalConsumable: true,
+			ManifestRef:     "s3://bucket/publish/abcd1234abcd1234/manifest.json",
+			ArtifactDigest:  strings.Repeat("4", 64),
+			Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-b", FastletPodUID: "pod-b"},
+		},
+	}
+	server, k8sClient, registry, fastlet := newAffinityTestServer(t, nativeSnap)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 2, true)
+
+	req := createRequest("sb-native-pub")
+	req.Image = "nat-tpl"
+	resp, err := server.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	fastlet.mu.Lock()
+	require.Equal(t, []string{"10.0.0.2"}, fastlet.createIPs, "native Publishing snapshot must pin the create to its producing fastlet")
+	require.Len(t, fastlet.createRequests, 1)
+	require.True(t, fastlet.createRequests[0].Sandbox.LocalOnly, "hard-affinity native create must set LocalOnly=true")
+	fastlet.mu.Unlock()
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "sb-native-pub"}, &persisted))
+	pinned, err := assignment.PlacementAffinityFromAnnotation(&persisted)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	require.Equal(t, assignment.PlacementAffinityModeRequired, pinned.Mode)
+	require.Equal(t, "fastlet-b", pinned.FastletName)
+
+	// Once the snapshot Succeeds, the template name soft-affinities to the
+	// producing fastlet without LocalOnly and falls back when it is full.
+	succeeded := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-nat-done", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "nat-done"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef:    "s3://bucket/publish/beef5678beef5678/manifest.json",
+			ArtifactDigest: strings.Repeat("5", 64),
+			Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), succeeded))
+	server2, k8sClient2, registry2, fastlet2 := newAffinityTestServer(t, nativeSnap, succeeded)
+	require.NoError(t, k8sClient2.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry2, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true)
+	registerAffinityFastlet(t, registry2, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 2, true)
+
+	req2 := createRequest("sb-native-done")
+	req2.Image = "nat-done"
+	_, err = server2.CreateSandbox(t.Context(), req2)
+	require.NoError(t, err)
+	fastlet2.mu.Lock()
+	require.Equal(t, []string{"10.0.0.1"}, fastlet2.createIPs, "Succeeded native snapshot must soft-affinity to its producing fastlet")
+	require.False(t, fastlet2.createRequests[0].Sandbox.LocalOnly)
+	fastlet2.mu.Unlock()
+
+	// An unknown template name carries no snapshot affinity and schedules freely.
+	req3 := createRequest("sb-native-unknown")
+	req3.Image = "unrelated-template"
+	_, err = server2.CreateSandbox(t.Context(), req3)
+	require.NoError(t, err)
+	fastlet2.mu.Lock()
+	require.Len(t, fastlet2.createIPs, 2)
+	require.False(t, fastlet2.createRequests[1].Sandbox.LocalOnly)
+	fastlet2.mu.Unlock()
 }
 
 func TestCreateSandboxSucceededSnapshotUsesSoftAffinityAndFallsBackWhenFull(t *testing.T) {
