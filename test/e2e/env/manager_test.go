@@ -773,6 +773,29 @@ func TestManagerEnsureWrapsCommandFailure(t *testing.T) {
 	}
 }
 
+func TestManagerEnsureSkipsProvisioningWhenConfigured(t *testing.T) {
+	t.Setenv(skipEnsureEnvVar, "1")
+	runner := &fakeRunner{
+		outputs: map[string]string{},
+		errs:    map[string]error{},
+	}
+	manager, err := NewManager(ProfileBasic,
+		WithRunner(runner),
+		WithRootDir("/repo"),
+		WithHostOS("linux"),
+	)
+	if err != nil {
+		t.Fatalf("NewManager returned error: %v", err)
+	}
+	if err := manager.Ensure(context.Background()); err != nil {
+		t.Fatalf("Ensure returned error: %v", err)
+	}
+	if len(runner.commands) != 1 {
+		t.Fatalf("expected only kubectl use-context command, got %#v", runner.commands)
+	}
+	assertCommand(t, runner.commands, "kubectl", "config", "use-context", "kind-fsb-e2e-basic")
+}
+
 func commandKey(name string, args ...string) string {
 	return strings.Join(append([]string{name}, args...), " ")
 }

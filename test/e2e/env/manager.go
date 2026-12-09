@@ -12,6 +12,7 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -116,8 +117,24 @@ func WithProgressWriter(writer io.Writer) Option {
 	}
 }
 
+var (
+	requiredEnvMu     sync.Mutex
+	requiredEnvByProf = map[Profile]*Manager{}
+)
+
+// skipEnsureEnvVar tells Require/Ensure to reuse an environment already
+// prepared in the current CI job (for example by `make env PROFILE=basic`)
+// instead of rebuilding images and restarting deployments before every suite.
+const skipEnsureEnvVar = "FAST_SANDBOX_E2E_SKIP_ENSURE"
+
 func Require(t testing.TB, profile Profile) *Manager {
 	t.Helper()
+
+	requiredEnvMu.Lock()
+	defer requiredEnvMu.Unlock()
+	if manager, ok := requiredEnvByProf[profile]; ok {
+		return manager
+	}
 
 	manager, err := NewManager(profile)
 	if err != nil {
@@ -126,12 +143,18 @@ func Require(t testing.TB, profile Profile) *Manager {
 	if err := manager.Ensure(context.Background()); err != nil {
 		t.Fatalf("ensure e2e environment for profile %q: %v", profile, err)
 	}
+	requiredEnvByProf[profile] = manager
 	return manager
 }
 
 func (m *Manager) Ensure(ctx context.Context) error {
 	if m.hostOS != "linux" {
 		return fmt.Errorf("e2e profile %q requires a Linux host; run it on the remote development VM or through remote-dev-run", m.profile)
+	}
+	if strings.TrimSpace(os.Getenv(skipEnsureEnvVar)) == "1" {
+		m.progressf("Reusing pre-provisioned kind environment (%s=1): context=kind-%s\n", skipEnsureEnvVar, m.settings.ClusterName)
+		_, err := m.run(ctx, kubectlCommand, "config", "use-context", kindCommand+"-"+m.settings.ClusterName)
+		return err
 	}
 
 	steps := []struct {

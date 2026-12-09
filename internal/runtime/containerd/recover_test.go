@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 // newRecoveryRuntime returns a BackendRuntime wired to the manager with a
@@ -271,6 +272,30 @@ func TestRecoverRuntimeResourcesReAnchorsNewerAttemptOverStaleAnchor(t *testing.
 	require.NotNil(t, anchor)
 	require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
 	require.Equal(t, int64(2), anchor.Identity.AssignmentAttempt, "the anchor must record the live attempt")
+}
+
+func TestRecoverRuntimeResourcesReAnchorsNewerAttemptOverStaleAnchorWithoutNetworkManager(t *testing.T) {
+	liveIdentity := anchoredIdentity(recoverTestSandboxUID, 1, 2)
+	liveIdentity.RouteGeneration = 1
+	driver := newAnchoredRuntime(t, newFakeContainerStore(anchoredContainerFixture(liveIdentity, fastletapi.RuntimeAllocation{})), newFakeTaskClient(), nil)
+	store := driver.anchorStore()
+	require.NoError(t, store.save(&ownerAnchor{
+		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
+		Identity: anchoredIdentity(recoverTestSandboxUID, 1, 1),
+	}))
+
+	metadata := &SandboxMetadata{
+		Config:      fastletapi.RuntimeSandboxConfig{Identity: liveIdentity},
+		ContainerID: recoverTestSandboxUID,
+		Phase:       "running",
+	}
+	require.NoError(t, driver.recoverRuntimeResources(context.Background(), []*SandboxMetadata{metadata}, nil))
+
+	anchor, err := store.load(recoverTestSandboxUID)
+	require.NoError(t, err)
+	require.NotNil(t, anchor)
+	require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
+	require.Equal(t, int64(2), anchor.Identity.AssignmentAttempt)
 }
 
 func TestRecoverRuntimeResourcesRejectsAnchorNewerThanLiveRuntime(t *testing.T) {
