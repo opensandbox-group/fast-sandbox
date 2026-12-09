@@ -197,6 +197,7 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		OnTouchImage:                   services.touchImage,
 		OnSpillFreed:                   vmmEngine.NotifySpillFreed,
 	})
+	services.artifacts = artifactStore
 
 	nodeCaps := runtimecontract.NodeCapabilities{
 		RootfsOnlySnapshots:       true,
@@ -635,6 +636,7 @@ type firecrackerBackendServices struct {
 	registryProvider registryconfig.Provider
 	runFSBVM         FSBVMCommandRunner
 	stat             func(string) (os.FileInfo, error)
+	artifacts        *ArtifactStore
 
 	imageGCInterval             time.Duration
 	imageCacheLimitBytes        int64
@@ -881,6 +883,12 @@ func (s *firecrackerBackendServices) DeliverCheckpoint(_ context.Context, restor
 			return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
 		return s.DeliverImage(context.Background(), restore.ManifestRef)
+	}
+	if isProvisionalOCICheckpointRef(restore.ManifestRef) {
+		if s.artifacts == nil {
+			return "", fmt.Errorf("%w: provisional OCI checkpoint store is unavailable", runtimecontract.ErrLocalArtifactUnavailable)
+		}
+		return s.artifacts.CheckProvisionalCheckpoint(restore.ManifestRef, restore.ArtifactDigest)
 	}
 	reference := artifacts.CheckpointReference(restore.ArtifactDigest)
 	return s.deliverReference(reference, func(ctx context.Context) error {

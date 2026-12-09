@@ -1922,10 +1922,10 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		recorded, err := store.RecordPublishing(context.Background(), artifact)
 		require.NoError(t, err)
 		assert.True(t, recorded.LocalConsumable)
-		assert.NotEmpty(t, recorded.ManifestRef)
+		assert.True(t, isProvisionalOCICheckpointRef(recorded.ManifestRef))
 		assert.NotEmpty(t, recorded.ArtifactDigest)
 		assert.FileExists(t, filepath.Join(staging, publishTaskFileName))
-		assert.DirExists(t, filepath.Join(staging, ".cache-pins"))
+		assert.Empty(t, h.fsb.subcommands(), "provisional checkpoint RecordPublishing must not run fsb-vm pack or cache-checkpoint synchronously")
 
 		// Verify owner was stamped onto manifest.json before publish.
 		manifestBytes, err := os.ReadFile(filepath.Join(staging, snapshotManifestName))
@@ -1938,18 +1938,22 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		published, err := store.PublishCheckpoint(context.Background(), owner, recorded)
 		require.NoError(t, err)
 		assert.Equal(t, ArtifactProviderOCI, published.Provider)
-		assert.Equal(t, recorded.ManifestRef, published.Ref)
-		assert.Equal(t, recorded.ArtifactDigest, published.Digest)
+		assert.True(t, strings.HasPrefix(published.Ref, ocitemplate.Prefix))
+		assert.NotEqual(t, recorded.ManifestRef, published.Ref)
+		assert.NotEmpty(t, published.Digest)
 		assert.True(t, published.LocalConsumable)
+		assert.DirExists(t, filepath.Join(staging, ".cache-pins"))
 		assert.Equal(t, 3, h.ociPub.pushCalls, "transient push errors on locally pinned checkpoint must retry")
 		assert.True(t, store.HasRetainedPublishingPin(snapID))
 
-		// Verify PublishedRemotely=true persisted in .publish-task.json.
+		// Verify PublishedRemotely=true and packed_pinned persisted in .publish-task.json.
 		taskRaw, err := os.ReadFile(filepath.Join(staging, publishTaskFileName))
 		require.NoError(t, err)
 		var task persistedPublishTask
 		require.NoError(t, json.Unmarshal(taskRaw, &task))
+		assert.Equal(t, publishTaskStagePackedPinned, task.Stage)
 		assert.True(t, task.PublishedRemotely)
+		assert.Equal(t, recorded.ManifestRef, task.ProvisionalRef)
 
 		// Reject wrong checkpoint owner and non-empty templateName.
 		_, err = store.PublishCheckpoint(context.Background(), artifacts.CheckpointOwner{SandboxUID: "other", Namespace: "tenant-a"}, directvm.BootArtifact{
@@ -1961,7 +1965,7 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		})
 		require.ErrorIs(t, err, ErrInvalidConfig)
 
-		// Verify graceful shutdown preserves staging, .cache-pins, and .publish-task.json.
+		// Verify graceful shutdown during provisional checkpoint preserves staging and .publish-task.json.
 		shutSnapID := "snap-oci-shutdown"
 		shutStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, shutSnapID)
 		require.NoError(t, os.MkdirAll(shutStaging, 0o700))
@@ -1984,7 +1988,6 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		_, err = store.PublishCheckpoint(shutCtx, owner, shutRecorded)
 		require.Error(t, err)
 		assert.FileExists(t, filepath.Join(shutStaging, publishTaskFileName), "shutdown must preserve .publish-task.json for restart recovery")
-		assert.DirExists(t, filepath.Join(shutStaging, ".cache-pins"), "shutdown must preserve .cache-pins for restart recovery")
 	})
 
 	t.Run("native-record-publishing-passthrough-and-template-checkpoint-publish", func(t *testing.T) {
@@ -3065,9 +3068,12 @@ func TestArtifactStoreOCISerializesConcurrentCacheCheckpoint(t *testing.T) {
 			return nil, nil
 		}
 
-		store := h.newStore()
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentPacks = 3
+		})
 		const concurrency = 3
 		artifactsList := make([]directvm.BootArtifact, concurrency)
+		owners := make([]artifacts.CheckpointOwner, concurrency)
 		for i := range concurrency {
 			snapID := fmt.Sprintf("snap-concurrent-%d", i)
 			sbID := fmt.Sprintf("sb-concurrent-%d", i)
@@ -3075,6 +3081,7 @@ func TestArtifactStoreOCISerializesConcurrentCacheCheckpoint(t *testing.T) {
 			require.NoError(t, os.MkdirAll(staging, 0o700))
 
 			owner := artifacts.CheckpointOwner{SandboxUID: sbID, Namespace: "tenant-a"}
+			owners[i] = owner
 			doc := testBootManifestDoc(t, false, &owner)
 			raw, err := json.Marshal(doc)
 			require.NoError(t, err)
@@ -3098,8 +3105,16 @@ func TestArtifactStoreOCISerializesConcurrentCacheCheckpoint(t *testing.T) {
 			}
 		}
 
+		recorded := make([]directvm.BootArtifact, concurrency)
+		for i := range concurrency {
+			var err error
+			recorded[i], err = store.RecordPublishing(context.Background(), artifactsList[i])
+			require.NoError(t, err, "sandbox %d RecordPublishing failed", i)
+			assert.True(t, recorded[i].LocalConsumable, "sandbox %d must preserve LocalConsumable=true", i)
+		}
+
 		start := make(chan struct{})
-		results := make([]directvm.BootArtifact, concurrency)
+		published := make([]directvm.ArtifactRef, concurrency)
 		errs := make([]error, concurrency)
 		var wg sync.WaitGroup
 		for i := range concurrency {
@@ -3107,15 +3122,15 @@ func TestArtifactStoreOCISerializesConcurrentCacheCheckpoint(t *testing.T) {
 			go func(idx int) {
 				defer wg.Done()
 				<-start
-				results[idx], errs[idx] = store.RecordPublishing(context.Background(), artifactsList[idx])
+				published[idx], errs[idx] = store.PublishCheckpoint(context.Background(), owners[idx], recorded[idx])
 			}(i)
 		}
 		close(start)
 		wg.Wait()
 
 		for i := range concurrency {
-			require.NoError(t, errs[i], "sandbox %d RecordPublishing failed", i)
-			assert.True(t, results[i].LocalConsumable, "sandbox %d must preserve LocalConsumable=true", i)
+			require.NoError(t, errs[i], "sandbox %d PublishCheckpoint failed", i)
+			assert.True(t, published[i].LocalConsumable, "sandbox %d must preserve LocalConsumable=true", i)
 			assert.FileExists(t, filepath.Join(artifactsList[i].StagingDir, publishTaskFileName))
 			assert.DirExists(t, filepath.Join(artifactsList[i].StagingDir, ".cache-pins"))
 		}

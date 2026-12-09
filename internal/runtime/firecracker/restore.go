@@ -52,6 +52,12 @@ func restoreReference(spec fastletapi.SandboxDesiredSpec) (string, error) {
 		}
 		return spec.Restore.ManifestRef, nil
 	}
+	if isProvisionalOCICheckpointRef(spec.Restore.ManifestRef) {
+		if err := validateProvisionalOCICheckpointRef(spec.Restore.ManifestRef, spec.Restore.ArtifactDigest); err != nil {
+			return "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
+		return spec.Restore.ManifestRef, nil
+	}
 	return artifacts.CheckpointReference(spec.Restore.ArtifactDigest), nil
 }
 

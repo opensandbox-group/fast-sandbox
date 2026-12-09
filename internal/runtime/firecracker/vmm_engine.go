@@ -996,7 +996,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	if err != nil {
 		return directvm.BootArtifact{}, err
 	}
-	isOCI := strings.HasPrefix(sourceRef, ocitemplate.Prefix) || spec.Disk.Ref.Provider == ArtifactProviderOCI
+	isOCI := isOCICheckpointOrTemplateRef(sourceRef) || spec.Disk.Ref.Provider == ArtifactProviderOCI
 
 	kind := spec.Kind
 	if kind == "" {
@@ -1628,7 +1628,7 @@ func (e *VMMEngine) loadRootfsCaptureInputs(ctx context.Context, spec directvm.C
 		return rootfsCaptureInputs{}, errors.New("source template has no cold-boot cmdline; rebuild it")
 	}
 
-	isNative := !strings.HasPrefix(sourceRef, ocitemplate.Prefix) && spec.Disk.Ref.Provider != ArtifactProviderOCI
+	isNative := !isOCICheckpointOrTemplateRef(sourceRef) && spec.Disk.Ref.Provider != ArtifactProviderOCI
 	if isNative && spec.TemplateName == "" {
 		return rootfsCaptureInputs{}, fmt.Errorf("%w: native RootfsOnly requires templateName", ErrInvalidConfig)
 	}

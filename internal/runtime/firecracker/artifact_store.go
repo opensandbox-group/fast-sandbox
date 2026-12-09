@@ -170,6 +170,7 @@ type ArtifactStoreConfig struct {
 
 	MaxPublishingTasks      int
 	MaxConcurrentOCIUploads int
+	MaxConcurrentPacks      int
 	MaxPublishingPinBytes   int64
 	OCIPushRetryInitial     time.Duration
 	OCIPushRetryMax         time.Duration
@@ -219,7 +220,7 @@ func (s *ArtifactStore) ResolveBoot(ctx context.Context, config fastletapi.Runti
 	if err != nil {
 		return directvm.ArtifactRef{}, err
 	}
-	if strings.HasPrefix(ref, ocitemplate.Prefix) {
+	if isOCICheckpointOrTemplateRef(ref) {
 		return s.oci.resolve(ctx, ref, config)
 	}
 	return s.native.resolve(ctx, ref, config)
@@ -386,9 +387,6 @@ func (s *ArtifactStore) PublishCheckpoint(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return directvm.ArtifactRef{}, err
-	}
 	if strings.TrimSpace(owner.SandboxUID) == "" || strings.TrimSpace(owner.Namespace) == "" {
 		return directvm.ArtifactRef{}, fmt.Errorf("%w: checkpoint owner sandboxUID and namespace are required", ErrInvalidConfig)
 	}
@@ -401,8 +399,14 @@ func (s *ArtifactStore) PublishCheckpoint(
 	}
 	switch provider {
 	case ArtifactProviderOCI:
+		// Let ociArtifactProvider handle pre-canceled contexts so pending
+		// provisional tasks wake waiters, clean spill/staging (or preserve on
+		// shutdown), and release pin budgets cleanly.
 		return s.oci.publishCheckpoint(ctx, owner, artifact)
 	case ArtifactProviderNative:
+		if err := ctx.Err(); err != nil {
+			return directvm.ArtifactRef{}, err
+		}
 		return s.native.publishCheckpoint(ctx, owner, artifact)
 	default:
 		return directvm.ArtifactRef{}, fmt.Errorf("%w: unsupported artifact provider %q", ErrInvalidConfig, provider)
@@ -521,6 +525,13 @@ func (s *ArtifactStore) HasCheckpointRecoveryHandle(
 // RecoverPublishingTasks after an unexpected same-Pod Fastlet restart.
 func (s *ArtifactStore) ResumePublishingTask(ctx context.Context, snapshotID string) (*runtimecontract.SnapshotResult, error) {
 	return s.oci.resumePublishingTask(ctx, snapshotID)
+}
+
+// CheckProvisionalCheckpoint reports whether a provisional OCI checkpoint is
+// still packing in the background (ImageDelivering), packed and ready for
+// local attach (ImageDelivered), or unavailable (ErrLocalArtifactUnavailable).
+func (s *ArtifactStore) CheckProvisionalCheckpoint(manifestRef, artifactDigest string) (runtimecontract.ImageDeliveryStatus, error) {
+	return s.oci.checkProvisionalCheckpoint(manifestRef, artifactDigest)
 }
 
 func (s *ArtifactStore) agentClient() (AgentClient, error) {
@@ -651,7 +662,7 @@ func resolveSourceProvider(source directvm.ArtifactRef, desired fastletapi.Sandb
 	}
 	provider := source.Provider
 	if provider == "" {
-		if strings.HasPrefix(ref, ocitemplate.Prefix) {
+		if isOCICheckpointOrTemplateRef(ref) {
 			provider = ArtifactProviderOCI
 		} else {
 			provider = ArtifactProviderNative
@@ -669,14 +680,14 @@ func providerForRecovery(source directvm.ArtifactRef, prepared *directvm.Prepare
 	if source.Provider != "" {
 		return source.Provider, nil
 	}
-	if strings.HasPrefix(source.Ref, ocitemplate.Prefix) {
+	if isOCICheckpointOrTemplateRef(source.Ref) {
 		return ArtifactProviderOCI, nil
 	}
 	if prepared != nil {
 		if prepared.Source.Provider != "" {
 			return prepared.Source.Provider, nil
 		}
-		if strings.HasPrefix(prepared.Source.Ref, ocitemplate.Prefix) {
+		if isOCICheckpointOrTemplateRef(prepared.Source.Ref) {
 			return ArtifactProviderOCI, nil
 		}
 		if prepared.AttachedRootDisk != nil && prepared.AttachedRootDisk.Ref.Provider == ArtifactProviderOCI {
@@ -692,11 +703,14 @@ func providerForRecovery(source directvm.ArtifactRef, prepared *directvm.Prepare
 func isOCIJointDisk(source directvm.ArtifactRef, disk directvm.DiskAttachment) bool {
 	return source.Provider == ArtifactProviderOCI ||
 		disk.Ref.Provider == ArtifactProviderOCI ||
-		strings.HasPrefix(source.Ref, ocitemplate.Prefix)
+		isOCICheckpointOrTemplateRef(source.Ref)
 }
 
 func resolveRecordSnapshotBacking(record directvm.InstanceRecord) (string, string, error) {
 	ref := record.Source.Ref
+	if (ref == "" || isProvisionalOCICheckpointRef(ref)) && record.Prepared != nil && strings.HasPrefix(record.Prepared.Source.Ref, ocitemplate.Prefix) {
+		ref = record.Prepared.Source.Ref
+	}
 	if ref == "" {
 		resolved, err := restoreReference(record.Config.Desired)
 		if err != nil {
@@ -706,7 +720,7 @@ func resolveRecordSnapshotBacking(record directvm.InstanceRecord) (string, strin
 	}
 	provider := record.Source.Provider
 	if provider == "" {
-		if strings.HasPrefix(ref, ocitemplate.Prefix) {
+		if isOCICheckpointOrTemplateRef(ref) {
 			provider = ArtifactProviderOCI
 		} else {
 			provider = ArtifactProviderNative
@@ -724,7 +738,7 @@ func resolveBootArtifactProvider(artifact directvm.BootArtifact) (string, error)
 			return "", fmt.Errorf("%w: unsupported artifact provider %q", ErrInvalidConfig, artifact.Rootfs.Provider)
 		}
 	}
-	if strings.HasPrefix(artifact.Rootfs.Ref, ocitemplate.Prefix) || strings.HasPrefix(artifact.ManifestRef, ocitemplate.Prefix) {
+	if isOCICheckpointOrTemplateRef(artifact.Rootfs.Ref) || isOCICheckpointOrTemplateRef(artifact.ManifestRef) {
 		return ArtifactProviderOCI, nil
 	}
 	if artifact.StagingDir != "" {
