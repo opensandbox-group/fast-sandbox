@@ -39,7 +39,6 @@ const (
 	publishTaskRecordVersion          = 1
 	publishTaskStageProvisionalStaged = "provisional_staged"
 	publishTaskStagePackedPinned      = "packed_pinned"
-	provisionalOCICheckpointPrefix    = "oci-provisional://"
 	parentRootfsPinsDirName           = ".parent-rootfs-pins"
 )
 
@@ -71,6 +70,7 @@ type persistedPublishTask struct {
 	ArtifactDigest            string                            `json:"artifactDigest"`
 	ProvisionalRef            string                            `json:"provisionalRef,omitempty"`
 	ProvisionalDigest         string                            `json:"provisionalDigest,omitempty"`
+	ProvisionalWaitPush       bool                              `json:"provisionalWaitPush,omitempty"`
 	VMStatePath               string                            `json:"vmstatePath,omitempty"`
 	MemoryPath                string                            `json:"memoryPath,omitempty"`
 	ResourceLimits            *fastletapi.SandboxResourceVector `json:"resourceLimits,omitempty"`
@@ -160,16 +160,12 @@ func provisionalCheckpointEnabled() bool {
 	return !strings.EqualFold(raw, "false") && raw != "0"
 }
 
-func provisionalCheckpointRef(podUID, snapshotID string) string {
-	scope := strings.TrimSpace(podUID)
-	if scope == "" {
-		scope = "local"
-	}
-	return provisionalOCICheckpointPrefix + scope + "/" + snapshotID
+func provisionalCheckpointRef(podUID, destination string) string {
+	return ocitemplate.ProvisionalCheckpointRef(podUID, destination)
 }
 
 func isProvisionalOCICheckpointRef(ref string) bool {
-	return strings.HasPrefix(ref, provisionalOCICheckpointPrefix)
+	return ocitemplate.IsProvisionalCheckpointRef(ref)
 }
 
 func isOCICheckpointOrTemplateRef(ref string) bool {
@@ -177,15 +173,8 @@ func isOCICheckpointOrTemplateRef(ref string) bool {
 }
 
 func parseProvisionalOCICheckpointRef(ref string) (podUID, snapshotID string, ok bool) {
-	if !isProvisionalOCICheckpointRef(ref) {
-		return "", "", false
-	}
-	rest := strings.TrimPrefix(ref, provisionalOCICheckpointPrefix)
-	podUID, snapshotID, found := strings.Cut(rest, "/")
-	if !found || podUID == "" || snapshotID == "" || strings.Contains(snapshotID, "/") {
-		return "", "", false
-	}
-	if validateSandboxID(snapshotID) != nil {
+	podUID, _, snapshotID, ok = ocitemplate.ParseProvisionalCheckpointRef(ref)
+	if !ok || validateSandboxID(snapshotID) != nil {
 		return "", "", false
 	}
 	return podUID, snapshotID, true

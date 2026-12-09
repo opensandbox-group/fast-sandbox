@@ -508,6 +508,7 @@ type fakeOCIPublisher struct {
 	verifyErr       error
 	pushErr         error
 	pushFailTimes   int
+	onPrepare       func(ctx context.Context, artifactsDir, destination string) error
 	onPush          func(ctx context.Context, prepared *ocitemplate.PreparedPublish) error
 	prepareCalls    int
 	verifyCalls     int
@@ -517,20 +518,28 @@ type fakeOCIPublisher struct {
 }
 
 func (f *fakeOCIPublisher) PreparePublish(
-	_ context.Context,
-	_, destination string,
+	ctx context.Context,
+	artifactsDir, destination string,
 	manifest []byte,
 	_ ocitemplate.CredentialFunc,
 	_ string,
 	_ ...ocitemplate.RepositoryOption,
 ) (*ocitemplate.PreparedPublish, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.prepareCalls++
 	f.lastDestination = destination
 	f.lastManifest = append([]byte(nil), manifest...)
-	if f.prepareErr != nil {
-		return nil, f.prepareErr
+	onPrepare := f.onPrepare
+	prepareErr := f.prepareErr
+	localConsumable := f.localConsumable
+	f.mu.Unlock()
+	if onPrepare != nil {
+		if err := onPrepare(ctx, artifactsDir, destination); err != nil {
+			return nil, err
+		}
+	}
+	if prepareErr != nil {
+		return nil, prepareErr
 	}
 	sum := artifacts.SHA256Of(manifest)
 	repo := destination
@@ -545,7 +554,7 @@ func (f *fakeOCIPublisher) PreparePublish(
 			RequiredLocalBlobs: []string{"sha256:" + strings.Repeat("f", 64)},
 		},
 		ArtifactDigest:  sum,
-		LocalConsumable: f.localConsumable,
+		LocalConsumable: localConsumable,
 	}, nil
 }
 
@@ -3441,18 +3450,18 @@ func TestArtifactStoreOCIBoundsConcurrentUploads(t *testing.T) {
 		}()
 		<-enteredFirst
 
-		// Regular cancellation while queued aborts promptly without calling PushPrepared
-		// and cleans staging.
-		ctx2, cancel2 := context.WithCancel(context.Background())
+		// Explicit publishing cancellation while queued aborts promptly without
+		// calling PushPrepared and cleans staging.
+		ctx2, cancel2 := context.WithCancelCause(context.Background())
 		secondDone := make(chan error, 1)
 		go func() {
 			_, err := store.PublishCheckpoint(ctx2, owner2, art2)
 			secondDone <- err
 		}()
 		time.Sleep(20 * time.Millisecond)
-		cancel2()
+		cancel2(runtimecontract.ErrPublishingCanceled)
 		require.ErrorIs(t, <-secondDone, context.Canceled)
-		assert.NoDirExists(t, art2.StagingDir, "regular cancellation must remove staging")
+		assert.NoDirExists(t, art2.StagingDir, "publishing cancellation must remove staging")
 
 		// Graceful Fastlet shutdown while queued aborts promptly and preserves staging
 		// for post-restart recovery.

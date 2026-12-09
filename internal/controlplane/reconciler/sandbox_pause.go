@@ -171,45 +171,110 @@ const (
 	publishingProbeLost
 )
 
-func (r *SandboxReconciler) probeRemoteOCICheckpoint(ctx context.Context, sandbox *apiv1alpha2.Sandbox, checkpoint *apiv1alpha2.CheckpointStatus) (bool, error) {
-	if r.ProbeRemoteCheckpoint != nil {
-		return r.ProbeRemoteCheckpoint(ctx, sandbox, checkpoint)
-	}
-	if sandbox == nil || checkpoint == nil || !strings.HasPrefix(checkpoint.ManifestRef, ocitemplate.Prefix) {
-		return false, nil
-	}
-	if err := ocitemplate.ValidateDigestReference(checkpoint.ManifestRef, checkpoint.ArtifactDigest); err != nil {
-		return false, nil
-	}
+func (r *SandboxReconciler) loadRemoteProbeRegistryConfig(
+	ctx context.Context,
+	sandbox *apiv1alpha2.Sandbox,
+	reference string,
+) (ocitemplate.CredentialFunc, []ocitemplate.RepositoryOption, error) {
 	var secret corev1.Secret
 	if err := r.Get(ctx, client.ObjectKey{Namespace: sandbox.Namespace, Name: registrySecretName(sandbox.Spec.PoolRef)}, &secret); err != nil {
-		return false, err
+		return nil, nil, err
 	}
 	compiled, err := registryconfig.ParseCompiled(secret.Data[registryconfig.SecretKey])
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
-	credentials := func(_ context.Context, reference string) (auth.Credential, error) {
-		value, _ := compiled.Match(reference)
+	credentials := func(_ context.Context, target string) (auth.Credential, error) {
+		value, _ := compiled.Match(target)
 		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
 	}
 	var options []ocitemplate.RepositoryOption
-	if matched, ok := compiled.Match(strings.TrimPrefix(checkpoint.ManifestRef, ocitemplate.Prefix)); ok && matched.PlainHTTP {
+	if matched, ok := compiled.Match(reference); ok && matched.PlainHTTP {
 		options = append(options, ocitemplate.WithPlainHTTP(true))
+	}
+	return credentials, options, nil
+}
+
+func (r *SandboxReconciler) probeRemoteOCICheckpointResolved(
+	ctx context.Context,
+	sandbox *apiv1alpha2.Sandbox,
+	checkpoint *apiv1alpha2.CheckpointStatus,
+) (bool, *fastletapi.SnapshotStatus, error) {
+	if r.ProbeRemoteCheckpoint != nil {
+		published, err := r.ProbeRemoteCheckpoint(ctx, sandbox, checkpoint)
+		return published, nil, err
+	}
+	if sandbox == nil || checkpoint == nil {
+		return false, nil, nil
+	}
+	if ocitemplate.IsProvisionalCheckpointRef(checkpoint.ManifestRef) {
+		_, destination, snapshotID, ok := ocitemplate.ParseProvisionalCheckpointRef(checkpoint.ManifestRef)
+		if !ok || (checkpoint.CheckpointID != "" && snapshotID != checkpoint.CheckpointID) {
+			return false, nil, nil
+		}
+		credentials, options, err := r.loadRemoteProbeRegistryConfig(ctx, sandbox, destination)
+		if err != nil {
+			return false, nil, err
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, remoteCheckpointProbeTTL)
+		defer cancel()
+		immutableRef, artifactDigest, found, err := ocitemplate.ProbeProvisionalCheckpoint(
+			probeCtx,
+			destination,
+			string(sandbox.UID),
+			sandbox.Namespace,
+			checkpoint.CheckpointID,
+			credentials,
+			options...,
+		)
+		if err != nil || !found {
+			return false, nil, err
+		}
+		return true, &fastletapi.SnapshotStatus{
+			ManifestRef:    immutableRef,
+			ArtifactDigest: artifactDigest,
+		}, nil
+	}
+	if !strings.HasPrefix(checkpoint.ManifestRef, ocitemplate.Prefix) {
+		return false, nil, nil
+	}
+	if err := ocitemplate.ValidateDigestReference(checkpoint.ManifestRef, checkpoint.ArtifactDigest); err != nil {
+		return false, nil, nil
+	}
+	credentials, options, err := r.loadRemoteProbeRegistryConfig(ctx, sandbox, strings.TrimPrefix(checkpoint.ManifestRef, ocitemplate.Prefix))
+	if err != nil {
+		return false, nil, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, remoteCheckpointProbeTTL)
 	defer cancel()
 	repo, ref, err := ocitemplate.Repository(checkpoint.ManifestRef, credentials, options...)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if _, err := ocitemplate.ResolveFrom(probeCtx, ref, repo); err != nil {
 		if errors.Is(err, errdef.ErrNotFound) {
-			return false, nil
+			return false, nil, nil
 		}
-		return false, err
+		return false, nil, err
 	}
-	return true, nil
+	return true, nil, nil
+}
+
+func mergeRemoteProbeObservation(observed, remoteObserved *fastletapi.SnapshotStatus) *fastletapi.SnapshotStatus {
+	if remoteObserved == nil {
+		return observed
+	}
+	if observed == nil {
+		return remoteObserved
+	}
+	merged := *observed
+	if remoteObserved.ManifestRef != "" {
+		merged.ManifestRef = remoteObserved.ManifestRef
+	}
+	if remoteObserved.ArtifactDigest != "" {
+		merged.ArtifactDigest = remoteObserved.ArtifactDigest
+	}
+	return &merged
 }
 
 // handlePublishingCheckpointLoss probes the remote OCI registry before
@@ -225,7 +290,7 @@ func (r *SandboxReconciler) handlePublishingCheckpointLoss(
 	forPause bool,
 ) (ctrl.Result, error) {
 	if checkpoint != nil {
-		published, probeErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+		published, remoteObserved, probeErr := r.probeRemoteOCICheckpointResolved(ctx, sandbox, checkpoint)
 		if probeErr != nil {
 			klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently; deferring CheckpointPublishLost",
 				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "reason", redactRemoteProbeError(probeErr))
@@ -235,9 +300,9 @@ func (r *SandboxReconciler) handlePublishingCheckpointLoss(
 			klog.FromContext(ctx).Info("remote OCI probe confirmed publishing checkpoint is durable; promoting to Published",
 				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
 			if forPause {
-				return r.finalizePublishedPause(ctx, orchestrator, sandbox, checkpoint, nil)
+				return r.finalizePublishedPause(ctx, orchestrator, sandbox, checkpoint, remoteObserved)
 			}
-			if _, err := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, nil); err != nil {
+			if _, err := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, remoteObserved); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{Requeue: true}, nil
@@ -283,14 +348,14 @@ func (r *SandboxReconciler) probePublishingCheckpoint(
 	observed, err := orchestrator.ObserveCheckpoint(ctx, sandbox, checkpoint.CheckpointID)
 	if err != nil {
 		if orchestration.IsNotFound(err) {
-			published, remoteErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+			published, remoteObserved, remoteErr := r.probeRemoteOCICheckpointResolved(ctx, sandbox, checkpoint)
 			if remoteErr != nil {
 				klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently after Fastlet NotFound",
 					"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", remoteErr.Error())
 				return sandbox, publishingProbeInProgress, "", nil
 			}
 			if published {
-				updated, promoteErr := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, nil)
+				updated, promoteErr := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, remoteObserved)
 				if promoteErr != nil {
 					return nil, publishingProbeInProgress, "", promoteErr
 				}
@@ -313,14 +378,14 @@ func (r *SandboxReconciler) probePublishingCheckpoint(
 			"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID)
 		return updated, publishingProbePromoted, "", nil
 	case fastletapi.SnapshotPhaseFailed:
-		published, remoteErr := r.probeRemoteOCICheckpoint(ctx, sandbox, checkpoint)
+		published, remoteObserved, remoteErr := r.probeRemoteOCICheckpointResolved(ctx, sandbox, checkpoint)
 		if remoteErr != nil {
 			klog.FromContext(ctx).V(1).Info("remote OCI checkpoint probe failed transiently after Fastlet Failed",
 				"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", remoteErr.Error())
 			return sandbox, publishingProbeInProgress, "", nil
 		}
 		if published {
-			updated, promoteErr := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, observed)
+			updated, promoteErr := r.promoteCheckpointToPublished(ctx, orchestrator, sandbox, checkpoint, mergeRemoteProbeObservation(observed, remoteObserved))
 			if promoteErr != nil {
 				return nil, publishingProbeInProgress, "", promoteErr
 			}

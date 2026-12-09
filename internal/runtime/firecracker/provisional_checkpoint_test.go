@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -119,6 +120,11 @@ func TestProvisionalCheckpointDecouplesPackFromRecordPublishing(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, recorded.LocalConsumable)
 	assert.True(t, isProvisionalOCICheckpointRef(recorded.ManifestRef))
+	podUID, dest, snapID, ok := ocitemplate.ParseProvisionalCheckpointRef(recorded.ManifestRef)
+	require.True(t, ok)
+	assert.Equal(t, h.podUID, podUID)
+	assert.Equal(t, "r.example/templates/base:snap-prov-1", dest)
+	assert.Equal(t, "snap-prov-1", snapID)
 	assert.Empty(t, h.fsb.subcommands(), "RecordPublishing must not invoke fsb-vm pack or cache-checkpoint")
 	assert.Zero(t, h.ociPub.prepareCalls, "RecordPublishing must not invoke PreparePublish")
 	assert.FileExists(t, filepath.Join(artifact.StagingDir, parentRootfsPinsDirName, parentHex))
@@ -543,5 +549,275 @@ func TestProvisionalCheckpointBudgetFallbackAndPackConcurrency(t *testing.T) {
 			require.NoError(t, errs[i])
 		}
 		assert.LessOrEqual(t, maxInFlight.Load(), int32(2), "background fsb-vm pack concurrency must be bounded by MaxConcurrentPacks")
+	})
+}
+
+func TestProvisionalCheckpointSpillRetainedUntilPackedPinned(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+	spillRoot := t.TempDir()
+	t.Setenv(snapshotSpillDirEnv, spillRoot)
+
+	owner := artifacts.CheckpointOwner{SandboxUID: "sb-spill-keep", Namespace: "tenant-a"}
+	artifact, spillDir := seedProvisionalCheckpointStaging(t, h, "snap-spill-keep", owner, spillRoot, nil)
+
+	shutCtx, cancelShut := context.WithCancelCause(context.Background())
+	var spillExistedInPrepare atomic.Bool
+	h.ociPub.onPrepare = func(ctx context.Context, _, _ string) error {
+		if _, err := os.Stat(filepath.Join(spillDir, vmstateSnapshotName)); err == nil {
+			if _, err2 := os.Stat(filepath.Join(spillDir, memorySnapshotName)); err2 == nil {
+				spillExistedInPrepare.Store(true)
+			}
+		}
+		cancelShut(runtimecontract.ErrFastletShutdown)
+		return ctx.Err()
+	}
+
+	store1 := h.newStore()
+	recorded, err := store1.RecordPublishing(context.Background(), artifact)
+	require.NoError(t, err)
+
+	_, err = store1.PublishCheckpoint(shutCtx, owner, recorded)
+	require.Error(t, err)
+	assert.True(t, spillExistedInPrepare.Load(), "spillDir must still exist after fsb-vm pack completes while PreparePublish runs")
+	assert.FileExists(t, filepath.Join(spillDir, vmstateSnapshotName), "shutdown before packed_pinned write must keep vmstate.snap intact")
+	assert.FileExists(t, filepath.Join(spillDir, memorySnapshotName), "shutdown before packed_pinned write must keep memory.snap intact")
+
+	// Restart recovery must recover provisional_staged cleanly without PublishingArtifactCorrupted.
+	h.ociPub.mu.Lock()
+	h.ociPub.onPrepare = nil
+	h.ociPub.mu.Unlock()
+
+	store2 := h.newStore()
+	tasks, err := store2.RecoverPublishingTasks(context.Background())
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.True(t, tasks[0].LocalConsumable)
+	assert.Empty(t, tasks[0].FailedReason)
+
+	resumed, err := store2.ResumePublishingTask(context.Background(), artifact.SnapshotID)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(resumed.ManifestRef, ocitemplate.Prefix))
+	assert.NoDirExists(t, spillDir, "spillDir must be cleaned once packed_pinned is persisted")
+}
+
+func TestProvisionalCheckpointNonLocalWaitsForPush(t *testing.T) {
+	t.Run("waits-for-push-before-marking-ready", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		h.ociPub.localConsumable = false
+
+		pushStarted := make(chan struct{})
+		releasePush := make(chan struct{})
+		h.ociPub.onPush = func(_ context.Context, _ *ocitemplate.PreparedPublish) error {
+			close(pushStarted)
+			<-releasePush
+			return nil
+		}
+
+		store := h.newStore()
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-nonlocal-wait", Namespace: "tenant-a"}
+		h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
+			seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb61", testBootManifestDoc(t, false, &owner), false, nil)
+			return nil, nil
+		}
+		artifact, _ := seedProvisionalCheckpointStaging(t, h, "snap-nonlocal-wait", owner, "", nil)
+
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+
+		pubDone := make(chan directvm.ArtifactRef, 1)
+		pubErrCh := make(chan error, 1)
+		go func() {
+			ref, pubErr := store.PublishCheckpoint(context.Background(), owner, recorded)
+			if pubErr != nil {
+				pubErrCh <- pubErr
+				return
+			}
+			pubDone <- ref
+		}()
+
+		<-pushStarted
+
+		// Pack and PreparePublish finished, but prepared.LocalConsumable was false,
+		// so provisional checkpoint must stay ImageDelivering until PushPrepared finishes.
+		status, err := store.CheckProvisionalCheckpoint(recorded.ManifestRef, recorded.ArtifactDigest)
+		require.NoError(t, err)
+		assert.Equal(t, runtimecontract.ImageDelivering, status)
+
+		resumeID := artifactTestIdentity(owner.SandboxUID, 2, 1)
+		resumeCfg := fastletapi.RuntimeSandboxConfig{
+			Identity: resumeID,
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: testOCIFullRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    recorded.ManifestRef,
+					ArtifactDigest: recorded.ArtifactDigest,
+				},
+			},
+			Limits: fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
+		}
+		resolved, err := store.ResolveBoot(context.Background(), resumeCfg)
+		require.NoError(t, err)
+
+		prepDone := make(chan error, 1)
+		go func() {
+			_, prepErr := store.PrepareBoot(context.Background(), testVMRef(resumeID), resolved, resumeCfg)
+			prepDone <- prepErr
+		}()
+
+		select {
+		case prepErr := <-prepDone:
+			t.Fatalf("PrepareBoot returned before PushPrepared completed (err=%v)", prepErr)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(releasePush)
+		select {
+		case pubErr := <-pubErrCh:
+			require.NoError(t, pubErr)
+		case published := <-pubDone:
+			assert.True(t, strings.HasPrefix(published.Ref, ocitemplate.Prefix))
+		case <-time.After(5 * time.Second):
+			t.Fatal("PublishCheckpoint did not finish")
+		}
+
+		select {
+		case prepErr := <-prepDone:
+			require.NoError(t, prepErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("PrepareBoot did not unblock after PushPrepared completed")
+		}
+
+		status, err = store.CheckProvisionalCheckpoint(recorded.ManifestRef, recorded.ArtifactDigest)
+		require.NoError(t, err)
+		assert.Equal(t, runtimecontract.ImageDelivered, status)
+	})
+
+	t.Run("push-failure-wakes-waiting-resume", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		h.ociPub.localConsumable = false
+		pushStarted := make(chan struct{})
+		releasePush := make(chan struct{})
+		h.ociPub.onPush = func(_ context.Context, _ *ocitemplate.PreparedPublish) error {
+			select {
+			case <-pushStarted:
+			default:
+				close(pushStarted)
+			}
+			<-releasePush
+			return errors.New("registry 500 push failed")
+		}
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.OCIPushRetryInitial = time.Millisecond
+			cfg.OCIPushRetryMax = 2 * time.Millisecond
+			cfg.OCIPublishMaxDuration = 10 * time.Millisecond
+		})
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-nonlocal-fail", Namespace: "tenant-a"}
+		artifact, _ := seedProvisionalCheckpointStaging(t, h, "snap-nonlocal-fail", owner, "", nil)
+
+		recorded, err := store.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+
+		pubErrCh := make(chan error, 1)
+		go func() {
+			_, pubErr := store.PublishCheckpoint(context.Background(), owner, recorded)
+			pubErrCh <- pubErr
+		}()
+		<-pushStarted
+
+		resumeID := artifactTestIdentity("sb-nonlocal-fail-res", 1, 1)
+		resumeCfg := fastletapi.RuntimeSandboxConfig{
+			Identity: resumeID,
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image: testOCIFullRef,
+				Restore: &fastletapi.RestoreSpec{
+					ManifestRef:    recorded.ManifestRef,
+					ArtifactDigest: recorded.ArtifactDigest,
+				},
+			},
+			Limits: fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "1Gi"},
+		}
+		resolved, err := store.ResolveBoot(context.Background(), resumeCfg)
+		require.NoError(t, err)
+
+		prepErrCh := make(chan error, 1)
+		go func() {
+			_, prepErr := store.PrepareBoot(context.Background(), testVMRef(resumeID), resolved, resumeCfg)
+			prepErrCh <- prepErr
+		}()
+
+		close(releasePush)
+		require.Error(t, <-pubErrCh)
+
+		select {
+		case prepErr := <-prepErrCh:
+			require.ErrorIs(t, prepErr, runtimecontract.ErrLocalArtifactUnavailable)
+		case <-time.After(5 * time.Second):
+			t.Fatal("waiting PrepareBoot hung after non-local provisional push failure")
+		}
+	})
+
+	t.Run("restart-recovery-preserves-wait-push-gate", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		h.ociPub.localConsumable = false
+
+		// Seed required local blob in cache and staged manifest index so verifyRecoveredPublishStaging passes.
+		reqBlob := filepath.Join(h.stateRoot, "oci/blobs/sha256", strings.Repeat("f", 64))
+		require.NoError(t, os.MkdirAll(filepath.Dir(reqBlob), 0o750))
+		require.NoError(t, os.WriteFile(reqBlob, []byte("cached-blob"), 0o640))
+		h.fsb.onPack = func(bundleDir string, _ []string) error {
+			artDir := filepath.Join(bundleDir, "artifacts", "snapshot_snap-nonlocal-rec")
+			if err := os.MkdirAll(filepath.Join(artDir, "manifest"), 0o750); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(artDir, "manifest", "index.json"), []byte(`{"schemaVersion":2}`), 0o600)
+		}
+
+		shutCtx, cancelShut := context.WithCancelCause(context.Background())
+		h.ociPub.onPush = func(ctx context.Context, _ *ocitemplate.PreparedPublish) error {
+			cancelShut(runtimecontract.ErrFastletShutdown)
+			return ctx.Err()
+		}
+
+		store1 := h.newStore()
+		owner := artifacts.CheckpointOwner{SandboxUID: "sb-nonlocal-rec", Namespace: "tenant-a"}
+		artifact, _ := seedProvisionalCheckpointStaging(t, h, "snap-nonlocal-rec", owner, "", nil)
+
+		recorded, err := store1.RecordPublishing(context.Background(), artifact)
+		require.NoError(t, err)
+
+		_, err = store1.PublishCheckpoint(shutCtx, owner, recorded)
+		require.Error(t, err)
+
+		// Verify packed_pinned persisted with ProvisionalWaitPush=true.
+		rawTask, err := os.ReadFile(filepath.Join(artifact.StagingDir, publishTaskFileName))
+		require.NoError(t, err)
+		var persisted persistedPublishTask
+		require.NoError(t, json.Unmarshal(rawTask, &persisted))
+		assert.Equal(t, publishTaskStagePackedPinned, persisted.Stage)
+		assert.True(t, persisted.ProvisionalWaitPush)
+
+		// After restart, provisional checkpoint must remain ImageDelivering until resumed push succeeds.
+		h.ociPub.mu.Lock()
+		h.ociPub.onPush = nil
+		h.ociPub.mu.Unlock()
+
+		store2 := h.newStore()
+		tasks, err := store2.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		assert.Equal(t, recorded.ManifestRef, tasks[0].Result.ManifestRef)
+
+		status, err := store2.CheckProvisionalCheckpoint(recorded.ManifestRef, recorded.ArtifactDigest)
+		require.NoError(t, err)
+		assert.Equal(t, runtimecontract.ImageDelivering, status)
+
+		resumed, err := store2.ResumePublishingTask(context.Background(), artifact.SnapshotID)
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(resumed.ManifestRef, ocitemplate.Prefix))
+
+		status, err = store2.CheckProvisionalCheckpoint(recorded.ManifestRef, recorded.ArtifactDigest)
+		require.NoError(t, err)
+		assert.Equal(t, runtimecontract.ImageDelivered, status)
 	})
 }

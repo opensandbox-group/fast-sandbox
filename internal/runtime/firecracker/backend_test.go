@@ -1500,6 +1500,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 	})
 
 	t.Run("oci_pack_failure_resumes_paused_vm", func(t *testing.T) {
+		t.Setenv(ociProvisionalCheckpointEnv, "false")
 		id := bootOCI("sb-oci-pack-fail")
 		srv := serverForSandbox(id.SandboxUID)
 
@@ -1539,6 +1540,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 	})
 
 	t.Run("oci_prepare_publish_failure_resumes_paused_vm", func(t *testing.T) {
+		t.Setenv(ociProvisionalCheckpointEnv, "false")
 		id := bootOCI("sb-oci-prep-fail")
 		srv := serverForSandbox(id.SandboxUID)
 
@@ -1574,6 +1576,49 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 		require.NoError(t, accessErr)
 		assert.NoError(t, desc.Validate())
 
+		require.NoError(t, rt.DeleteSandbox(ctx, id))
+	})
+
+	t.Run("oci_provisional_pack_failure_keeps_paused_vm_fenced_and_retains_handle", func(t *testing.T) {
+		id := bootOCI("sb-oci-prov-pack-fail")
+		srv := serverForSandbox(id.SandboxUID)
+
+		fsb.mu.Lock()
+		fsb.onPack = nil
+		fsb.packErr = errors.New("overlaybd-commit failed in background")
+		fsb.mu.Unlock()
+		ociPub.mu.Lock()
+		ociPub.prepareErr = nil
+		ociPub.mu.Unlock()
+
+		var sawProvisionalOnPub bool
+		_, snapErr := caps.Snapshots.CreateSnapshot(ctx, &runtimecontract.SnapshotInput{
+			SandboxID:  id.SandboxUID,
+			Identity:   &id,
+			SnapshotID: "snap-oci-prov-pack-fail",
+			SnapshotIdentity: &fastletapi.SnapshotIdentity{
+				SnapshotUID: "ckpt-oci-prov-pack-fail",
+				Namespace:   id.Namespace,
+				Name:        "ckpt-oci-prov-pack-fail",
+				Sandbox:     id,
+			},
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+			OnPublishing: func(info runtimecontract.SnapshotPublishingInfo) {
+				sawProvisionalOnPub = info.LocalConsumable && isProvisionalOCICheckpointRef(info.ManifestRef)
+			},
+		})
+		require.ErrorContains(t, snapErr, "overlaybd-commit failed in background")
+		assert.True(t, sawProvisionalOnPub, "provisional checkpoint must fire OnPublishing before background pack")
+		assert.Equal(t, vmPaused, srv.currentState(), "source VM must stay paused after OnPublishing to prevent split-brain")
+
+		// Same-Pod recovery must keep the source VM paused while the failed handle exists.
+		_, recErr := rt.Recover(ctx, nil)
+		require.NoError(t, recErr)
+		assert.Equal(t, vmPaused, srv.currentState(), "same-Pod restart must keep paused source VM fenced while failed handle exists")
+
+		require.NoError(t, caps.Snapshots.DeleteSnapshot(ctx, "snap-oci-prov-pack-fail"))
 		require.NoError(t, rt.DeleteSandbox(ctx, id))
 	})
 }

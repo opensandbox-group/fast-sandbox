@@ -1006,3 +1006,101 @@ func TestPreparePublishVerifiedStagingSkipsStagingRehashButVerifiesLocalCache(t 
 		require.False(t, preparedCfg.LocalConsumable, "non-layer config blobs must remain excluded from localBlobCacheDir")
 	})
 }
+
+func TestProvisionalCheckpointRefAndRemoteProbe(t *testing.T) {
+	t.Run("parse-provisional-ref", func(t *testing.T) {
+		ref := ProvisionalCheckpointRef("pod-1", "r.example:5000/ns/ckpt:snap-1")
+		require.Equal(t, "oci-provisional://pod-1/r.example:5000/ns/ckpt:snap-1", ref)
+		require.True(t, IsProvisionalCheckpointRef(ref))
+
+		podUID, destination, snapID, ok := ParseProvisionalCheckpointRef(ref)
+		require.True(t, ok)
+		require.Equal(t, "pod-1", podUID)
+		require.Equal(t, "r.example:5000/ns/ckpt:snap-1", destination)
+		require.Equal(t, "snap-1", snapID)
+
+		localRef := ProvisionalCheckpointRef("", Prefix+"r.example/ns/ckpt:snap-2")
+		podUID, destination, snapID, ok = ParseProvisionalCheckpointRef(localRef)
+		require.True(t, ok)
+		require.Equal(t, "local", podUID)
+		require.Equal(t, "r.example/ns/ckpt:snap-2", destination)
+		require.Equal(t, "snap-2", snapID)
+
+		for _, bad := range []string{
+			"",
+			"oci://r.example/ns/ckpt:snap-1",
+			"oci-provisional://pod-1/snap-only",
+			"oci-provisional://pod-1/r.example/ns/ckpt",
+			"oci-provisional://pod-1/r.example/ns/ckpt@sha256:" + strings.Repeat("a", 64),
+			"oci-provisional:///r.example/ns/ckpt:snap-1",
+		} {
+			_, _, _, ok = ParseProvisionalCheckpointRef(bad)
+			require.False(t, ok, "expected %q to fail ParseProvisionalCheckpointRef", bad)
+		}
+	})
+
+	t.Run("probe-remote-provisional-checkpoint-verifies-owner-and-pair", func(t *testing.T) {
+		ctx := t.Context()
+		server := httptest.NewTLSServer(registrytest.New())
+		defer server.Close()
+		old := retry.DefaultClient
+		retry.DefaultClient = server.Client()
+		defer func() { retry.DefaultClient = old }()
+		host := strings.TrimPrefix(server.URL, "https://")
+
+		dir := localPairFixture(t)
+		destination := host + "/ns/ckpt:ckpt-probe-1"
+		metadata := []byte(`{"platform":{"checkpoint":{"sandboxUID":"sb-owner","namespace":"tenant-a"}}}`)
+
+		// Absent before upload.
+		_, _, found, err := ProbeProvisionalCheckpoint(ctx, destination, "sb-owner", "tenant-a", "ckpt-probe-1", nil)
+		require.NoError(t, err)
+		require.False(t, found)
+
+		prepared, err := PreparePublish(ctx, dir, destination, metadata, nil, "")
+		require.NoError(t, err)
+		require.NoError(t, PushPrepared(ctx, prepared, dir, nil))
+
+		// Found with exact immutable ref and digest when owner matches.
+		immutableRef, artifactDigest, found, err := ProbeProvisionalCheckpoint(ctx, destination, "sb-owner", "tenant-a", "ckpt-probe-1", nil)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, prepared.Published.Reference, immutableRef)
+		require.Equal(t, prepared.ArtifactDigest, artifactDigest)
+
+		// Fail closed on owner or snapshot mismatch.
+		_, _, found, err = ProbeProvisionalCheckpoint(ctx, destination, "sb-other", "tenant-a", "ckpt-probe-1", nil)
+		require.NoError(t, err)
+		require.False(t, found)
+
+		_, _, found, err = ProbeProvisionalCheckpoint(ctx, destination, "sb-owner", "tenant-b", "ckpt-probe-1", nil)
+		require.NoError(t, err)
+		require.False(t, found)
+
+		_, _, found, err = ProbeProvisionalCheckpoint(ctx, destination, "sb-owner", "tenant-a", "ckpt-other", nil)
+		require.NoError(t, err)
+		require.False(t, found)
+
+		// Missing paired _rootfs manifest must also fail closed.
+		repo, ref, err := Repository(destination, nil)
+		require.NoError(t, err)
+		_, _, found, err = ProbeProvisionalCheckpointFrom(ctx, ref, missingTagMetadataRepo{
+			MetadataRepository: repo,
+			missingRef:         "ckpt-probe-1_rootfs",
+		}, "sb-owner", "tenant-a", "ckpt-probe-1")
+		require.NoError(t, err)
+		require.False(t, found)
+	})
+}
+
+type missingTagMetadataRepo struct {
+	MetadataRepository
+	missingRef string
+}
+
+func (m missingTagMetadataRepo) Resolve(ctx context.Context, reference string) (oci.Descriptor, error) {
+	if reference == m.missingRef {
+		return oci.Descriptor{}, errdef.ErrNotFound
+	}
+	return m.MetadataRepository.Resolve(ctx, reference)
+}

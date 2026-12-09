@@ -1311,7 +1311,7 @@ func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			statusCode = tc.code
 			reconciler, sandbox := seed(t, tc.withSecret)
-			published, probeErr := reconciler.probeRemoteOCICheckpoint(context.Background(), sandbox, sandbox.Status.Runtime.Checkpoint)
+			published, _, probeErr := reconciler.probeRemoteOCICheckpointResolved(context.Background(), sandbox, sandbox.Status.Runtime.Checkpoint)
 			require.False(t, published)
 			require.Error(t, probeErr)
 			redacted := redactRemoteProbeError(probeErr)
@@ -1325,6 +1325,171 @@ func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
 			require.Equal(t, apiv1alpha2.RuntimePublishing, current.Status.Runtime.State)
 		})
 	}
+}
+
+func TestPublishingProvisionalCheckpointRemoteProbeUpgradesManifest(t *testing.T) {
+	const checkpointID = "ckpt-prov-remote"
+
+	configBytes := []byte(`{"architecture":"amd64","os":"linux"}`)
+	configDigest := digest.FromBytes(configBytes)
+	layerDigest := digest.FromBytes([]byte("layer"))
+
+	rootManifestBytes, err := json.Marshal(oci.Manifest{
+		MediaType: oci.MediaTypeImageManifest,
+		Config: oci.Descriptor{
+			MediaType: oci.MediaTypeImageConfig,
+			Digest:    configDigest,
+			Size:      int64(len(configBytes)),
+		},
+		Layers: []oci.Descriptor{{
+			MediaType: oci.MediaTypeImageLayer,
+			Digest:    layerDigest,
+			Size:      5,
+		}},
+		Annotations: map[string]string{
+			ocitemplate.AnnotationTemplateID: checkpointID,
+		},
+	})
+	require.NoError(t, err)
+	rootDigest := digest.FromBytes(rootManifestBytes)
+
+	makeSnapManifest := func(ownerUID, namespace string) ([]byte, digest.Digest) {
+		raw, marshalErr := json.Marshal(oci.Manifest{
+			MediaType: oci.MediaTypeImageManifest,
+			Config: oci.Descriptor{
+				MediaType: oci.MediaTypeImageConfig,
+				Digest:    configDigest,
+				Size:      int64(len(configBytes)),
+			},
+			Layers: []oci.Descriptor{{
+				MediaType: oci.MediaTypeImageLayer,
+				Digest:    layerDigest,
+				Size:      5,
+			}},
+			Annotations: map[string]string{
+				ocitemplate.AnnotationTemplateID:   checkpointID,
+				ocitemplate.AnnotationSandboxUID:   ownerUID,
+				ocitemplate.AnnotationNamespace:    namespace,
+				ocitemplate.AnnotationCheckpointID: checkpointID,
+			},
+		})
+		require.NoError(t, marshalErr)
+		return raw, digest.FromBytes(raw)
+	}
+
+	var (
+		snapManifestBytes []byte
+		snapDigest        digest.Digest
+		statusCode        = http.StatusOK
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if statusCode != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(statusCode)
+			if statusCode == http.StatusNotFound {
+				_, _ = w.Write([]byte(`{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}`))
+			}
+			return
+		}
+		var (
+			body []byte
+			sum  digest.Digest
+		)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+checkpointID+"_snapfiles"),
+			strings.HasSuffix(r.URL.Path, "/manifests/"+snapDigest.String()):
+			body, sum = snapManifestBytes, snapDigest
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+checkpointID+"_rootfs"),
+			strings.HasSuffix(r.URL.Path, "/manifests/"+rootDigest.String()):
+			body, sum = rootManifestBytes, rootDigest
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", oci.MediaTypeImageManifest)
+		w.Header().Set("Docker-Content-Digest", sum.String())
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(body)
+		}
+	}))
+	defer server.Close()
+	previousClient := retry.DefaultClient
+	retry.DefaultClient = server.Client()
+	defer func() { retry.DefaultClient = previousClient }()
+
+	parsedURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	host := parsedURL.Host
+	destination := host + "/checkpoints/sbx:" + checkpointID
+	provisionalRef := ocitemplate.ProvisionalCheckpointRef("pod-a", destination)
+
+	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{Host: host, PlainHTTP: true}})
+	require.NoError(t, err)
+	payload, err := compiled.Marshal()
+	require.NoError(t, err)
+
+	seed := func(t *testing.T, state apiv1alpha2.SandboxState) (*SandboxReconciler, *apiv1alpha2.Sandbox) {
+		t.Helper()
+		reconciler, registry, _, sandbox := newControllerHarness(t)
+		delete(registry.fastlets, placement.NewFastletID("default", "fastlet-a"))
+		var pod corev1.Pod
+		require.NoError(t, reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "fastlet-a"}, &pod))
+		require.NoError(t, reconciler.Delete(context.Background(), &pod))
+		require.NoError(t, reconciler.Create(context.Background(), &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: registrySecretName("pool-a"), Namespace: "default"},
+			Data:       map[string][]byte{registryconfig.SecretKey: payload},
+		}))
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = state
+		require.NoError(t, reconciler.Update(context.Background(), current))
+		now := metav1.Now()
+		current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePublishing,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   checkpointID,
+				ManifestRef:    provisionalRef,
+				ArtifactDigest: strings.Repeat("a", 64),
+				SizeBytes:      2048,
+				PausedAt:       &now,
+				FastletName:    "fastlet-a",
+				FastletPodUID:  "pod-a",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublishing,
+			},
+		}
+		require.NoError(t, reconciler.Status().Update(context.Background(), current))
+		return reconciler, current
+	}
+
+	t.Run("pod-lost-promotes-and-upgrades-provisional-manifest-ref", func(t *testing.T) {
+		statusCode = http.StatusOK
+		reconciler, sandbox := seed(t, apiv1alpha2.SandboxStatePaused)
+		snapManifestBytes, snapDigest = makeSnapManifest(string(sandbox.UID), sandbox.Namespace)
+
+		_, recErr := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, recErr)
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimePaused, current.Status.Runtime.State)
+		require.Equal(t, apiv1alpha2.CheckpointPublishStatePublished, current.Status.Runtime.Checkpoint.PublishState)
+		require.Equal(t, ocitemplate.Prefix+host+"/checkpoints/sbx@"+snapDigest.String(), current.Status.Runtime.Checkpoint.ManifestRef)
+		require.Equal(t, snapDigest.Encoded(), current.Status.Runtime.Checkpoint.ArtifactDigest)
+	})
+
+	t.Run("pod-lost-wrong-owner-marks-checkpoint-publish-lost", func(t *testing.T) {
+		statusCode = http.StatusOK
+		reconciler, sandbox := seed(t, apiv1alpha2.SandboxStatePaused)
+		snapManifestBytes, snapDigest = makeSnapManifest("other-sandbox-uid", sandbox.Namespace)
+
+		_, recErr := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
+		require.NoError(t, recErr)
+
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeFailed, current.Status.Runtime.State)
+		require.True(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, ReasonCheckpointPublishLost))
+	})
 }
 
 func TestCheckPublishingAffinityPodLossOnEnsureRejection(t *testing.T) {
