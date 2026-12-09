@@ -21,24 +21,24 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
-func newTestContainerdRuntime() *Driver {
-	return newWithConfig(
+func newTestContainerdRuntime() *BackendRuntime {
+	return newRuntimeWithConfig(
 		apiv1alpha2.RuntimeContainer,
 		"test-profile-hash",
 		RuntimeConfig{Handler: "io.containerd.runc.v2"},
 	)
 }
 
-func TestNewUsesCanonicalProfile(t *testing.T) {
+func TestNewRuntimeUsesCanonicalProfile(t *testing.T) {
 	profile, err := runtimecatalog.Builtin().Resolve(apiv1alpha2.RuntimeGVisor)
 	require.NoError(t, err)
-	driver, err := New(profile)
+	runtime, err := newRuntime(profile)
 	require.NoError(t, err)
-	require.Equal(t, apiv1alpha2.RuntimeGVisor, driver.runtimeName)
-	require.Equal(t, profile.ProfileHash, driver.runtimeProfileHash)
-	require.Equal(t, "io.containerd.runsc.v1", driver.config.Handler)
-	require.Equal(t, "overlayfs", driver.snapshotter())
-	require.Equal(t, runtimecatalog.DefaultContainerdNamespace, driver.containerdNamespace())
+	require.Equal(t, apiv1alpha2.RuntimeGVisor, runtime.runtimeName)
+	require.Equal(t, profile.ProfileHash, runtime.runtimeProfileHash)
+	require.Equal(t, "io.containerd.runsc.v1", runtime.config.Handler)
+	require.Equal(t, "overlayfs", runtime.snapshotter())
+	require.Equal(t, runtimecatalog.DefaultContainerdNamespace, runtime.containerdNamespace())
 }
 
 func TestSandboxCgroupSpecOptPlacesRuntimeBelowFastletPod(t *testing.T) {
@@ -86,9 +86,9 @@ func TestSandboxCgroupSpecOptUsesShimCompatibleSystemdEncoding(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			driver := newWithConfig(testCase.runtime, "test-profile-hash", RuntimeConfig{})
-			driver.podCgroup = layout
-			opt, err := driver.sandboxCgroupSpecOpt("sandbox-a")
+			runtime := newRuntimeWithConfig(testCase.runtime, "test-profile-hash", RuntimeConfig{})
+			runtime.podCgroup = layout
+			opt, err := runtime.sandboxCgroupSpecOpt("sandbox-a")
 			require.NoError(t, err)
 			spec := &oci.Spec{}
 			require.NoError(t, opt(context.Background(), nil, nil, spec))
@@ -97,23 +97,23 @@ func TestSandboxCgroupSpecOptUsesShimCompatibleSystemdEncoding(t *testing.T) {
 	}
 }
 
-func TestNewUsesResolvedSnapshotter(t *testing.T) {
+func TestNewRuntimeUsesResolvedSnapshotter(t *testing.T) {
 	profile, err := runtimecatalog.Builtin().Resolve(apiv1alpha2.RuntimeKataFc)
 	require.NoError(t, err)
 	profile.Containerd.Snapshotter = "blockfile"
-	driver, err := New(profile)
+	runtime, err := newRuntime(profile)
 	require.NoError(t, err)
-	require.Equal(t, "blockfile", driver.snapshotter())
-	require.Equal(t, runtimecatalog.ResidualProcessFirecracker, driver.residualProcess)
+	require.Equal(t, "blockfile", runtime.snapshotter())
+	require.Equal(t, runtimecatalog.ResidualProcessFirecracker, runtime.residualProcess)
 }
 
 func TestKataFCDeletionRequiresVerifiedNodeCleanup(t *testing.T) {
 	profile, err := runtimecatalog.Builtin().Resolve(apiv1alpha2.RuntimeKataFc)
 	require.NoError(t, err)
-	driver, err := New(profile)
+	runtime, err := newRuntime(profile)
 	require.NoError(t, err)
 
-	err = driver.ensureResidualProcessAbsent(context.Background(), "sandbox-a")
+	err = runtime.ensureResidualProcessAbsent(context.Background(), "sandbox-a")
 
 	require.ErrorContains(t, err, "node cleanup client is not configured")
 }
@@ -121,12 +121,12 @@ func TestKataFCDeletionRequiresVerifiedNodeCleanup(t *testing.T) {
 func TestKataFCDeletionDelegatesResidualProcessCleanup(t *testing.T) {
 	profile, err := runtimecatalog.Builtin().Resolve(apiv1alpha2.RuntimeKataFc)
 	require.NoError(t, err)
-	driver, err := New(profile)
+	runtime, err := newRuntime(profile)
 	require.NoError(t, err)
 	cleaner := &fakeRuntimeProcessCleaner{}
-	driver.SetNodeCleanupClient(cleaner)
+	runtime.nodeCleanup = cleaner
 
-	require.NoError(t, driver.ensureResidualProcessAbsent(context.Background(), "sandbox-a"))
+	require.NoError(t, runtime.ensureResidualProcessAbsent(context.Background(), "sandbox-a"))
 	require.Equal(t, runtimecatalog.ResidualProcessFirecracker, cleaner.kind)
 	require.Equal(t, "sandbox-a", cleaner.sandboxID)
 }
@@ -383,71 +383,8 @@ func TestContainerdRuntime_DiscoverCgroupPath_InvalidContent(t *testing.T) {
 	}
 }
 
-func TestContainerdRuntime_Initialize_ShortMode(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping containerd initialization test in short mode")
-	}
-
-	// This test would require an actual containerd socket
-	cr := newTestContainerdRuntime()
-
-	ctx := context.Background()
-	err := cr.Initialize(ctx, "/run/containerd/containerd.sock")
-
-	// This will likely fail in test environment unless containerd is running
-	if err != nil {
-		assert.Contains(t, err.Error(), "failed to create containerd client")
-	} else {
-		assert.NotNil(t, cr.client, "Client should be initialized if socket exists")
-	}
-}
-
-func TestContainerdRuntime_Initialize_DefaultSocketPath(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping containerd initialization test in short mode")
-	}
-
-	cr := newTestContainerdRuntime()
-
-	ctx := context.Background()
-
-	err := cr.Initialize(ctx, "")
-
-	// Verify the default path was set (even if connection fails)
-	assert.Equal(t, "/run/containerd/containerd.sock", cr.socketPath)
-
-	if err != nil {
-		// Expected in test environment without containerd
-		assert.Contains(t, err.Error(), "failed to create containerd client")
-	}
-}
-
-func TestContainerdRuntime_Initialize_EnvVars(t *testing.T) {
-	testPodName := "test-fastlet-pod"
-	testPodUID := "test-uid-12345"
-	os.Setenv("POD_NAME", testPodName)
-	os.Setenv("POD_UID", testPodUID)
-	defer func() {
-		os.Unsetenv("POD_NAME")
-		os.Unsetenv("POD_UID")
-	}()
-
-	if testing.Short() {
-		t.Skip("Skipping containerd initialization test in short mode")
-	}
-
-	cr := newTestContainerdRuntime()
-
-	ctx := context.Background()
-	_ = cr.Initialize(ctx, "") // Connection may fail, but env vars should be read
-
-	assert.Equal(t, testPodName, cr.fastletPodName)
-	assert.Equal(t, testPodUID, cr.fastletPodUID)
-	assert.Nil(t, cr.infraMgr, "Infra manager is injected by Fastlet composition after runtime initialization")
-}
-
 func TestContainerdRuntime_CreateSandbox_Validation(t *testing.T) {
-	cr := &Driver{
+	cr := &BackendRuntime{
 		client: nil, // Not initialized, should fail before using client
 	}
 
@@ -490,34 +427,15 @@ func TestContainerdRuntime_CreateSandbox_Validation(t *testing.T) {
 				}
 			}()
 
-			_, err := cr.CreateSandbox(ctx, tt.input, fastletapi.RuntimeAllocation{})
+			_, err := cr.createSandbox(ctx, tt.input, fastletapi.RuntimeAllocation{})
 
-			assert.True(t, panicked || err != nil, "CreateSandbox should panic or error without initialized client")
+			assert.True(t, panicked || err != nil, "createSandbox should panic or error without initialized client")
 		})
 	}
 }
 
-func TestContainerdRuntime_DeleteSandbox_NotFound(t *testing.T) {
-	// Note: With nil client, this will panic. Test documents this behavior.
-	cr := &Driver{
-		client: nil,
-	}
-
-	panicked := false
-	defer func() {
-		if r := recover(); r != nil {
-			panicked = true
-		}
-	}()
-
-	ctx := context.Background()
-	err := cr.DeleteSandbox(ctx, "non-existent-sandbox")
-
-	assert.True(t, panicked || err != nil, "DeleteSandbox should panic or error without initialized client")
-}
-
 func TestContainerdRuntime_prepareLabels(t *testing.T) {
-	cr := &Driver{
+	cr := &BackendRuntime{
 		fastletPodName:   "test-fastlet",
 		fastletPodUID:    "fastlet-uid-123",
 		fastletNamespace: "default-ns",
@@ -571,7 +489,7 @@ func TestContainerdRuntime_prepareLabels(t *testing.T) {
 }
 
 func TestContainerdRuntime_prepareLabels_EmptyFastletFields(t *testing.T) {
-	cr := &Driver{
+	cr := &BackendRuntime{
 		fastletPodName:   "",
 		fastletPodUID:    "",
 		fastletNamespace: "",
@@ -670,32 +588,4 @@ func TestSnapShotName(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
-}
-
-func TestContainerdRuntime_SetNamespace(t *testing.T) {
-	cr := &Driver{}
-
-	assert.Equal(t, "", cr.fastletNamespace, "Initial namespace should be empty")
-
-	cr.SetNamespace("test-namespace")
-	assert.Equal(t, "test-namespace", cr.fastletNamespace)
-
-	cr.SetNamespace("another-namespace")
-	assert.Equal(t, "another-namespace", cr.fastletNamespace)
-}
-
-func TestContainerdRuntime_Close(t *testing.T) {
-	cr := &Driver{
-		client: nil,
-	}
-
-	err := cr.Close()
-	assert.NoError(t, err, "Close should not error with nil client")
-}
-
-func TestContainerdRuntime_Close_NotInitialized(t *testing.T) {
-	cr := newTestContainerdRuntime()
-
-	err := cr.Close()
-	assert.NoError(t, err, "Close should not error on uninitialized runtime")
 }

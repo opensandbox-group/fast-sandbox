@@ -46,7 +46,7 @@ changing lifecycle ordering.
   unpack latency are excluded.
 - The measurement explicitly sets `CreateCompletion=RUNTIME_READY`, starts
   before the FastPath Create RPC, and ends when that early-return call returns.
-- `RuntimeReady` means the RuntimeDriver created the runtime and started the
+- `RuntimeReady` means the runtime backend created the runtime and started the
   user process. It does not wait for Infra readiness, proxy route publication,
   `DataPlaneReady`, or CRD status projection.
 - The container sample used the minimal Infra profile. The gVisor and Kata
@@ -58,7 +58,7 @@ changing lifecycle ordering.
 
 ### RuntimeReady observations
 
-| Runtime | Samples | Mean client-observed Create | Mean RuntimeDriver work | Dominant runtime stage |
+| Runtime | Samples | Mean client-observed Create | Mean runtime backend work | Dominant runtime stage |
 |---|---:|---:|---:|---|
 | container (`runc`) | 20 | 76.02 ms | 67.76 ms | containerd `Tasks/Create` |
 | gVisor (`runsc`) | 10 | 644.29 ms | 634.78 ms | task create and start |
@@ -98,7 +98,7 @@ separately warmed batches.
 
 The host exposed 104 vCPUs and 187 GiB of memory. The Pool capacity was 24 and
 the 20 measured Sandboxes remained live until the batch cleanup. Firecracker
-used the resolved `blockfile` snapshotter. Its mean RuntimeDriver stages were
+used the resolved `blockfile` snapshotter. Its mean runtime backend stages were
 approximately 1.1 ms for image preparation, 21.7 ms for `NewContainer`, 528.3
 ms for `NewTask`, and 1.5 ms for `Start`.
 
@@ -132,7 +132,7 @@ template, snapshot restore, or prepared-VM mechanism was enabled.
 
 ### Warm container stage breakdown
 
-The mean 67.76 ms RuntimeDriver duration breaks down as follows:
+The mean 67.76 ms runtime backend duration breaks down as follows:
 
 | Stage | Mean |
 |---|---:|
@@ -140,7 +140,7 @@ The mean 67.76 ms RuntimeDriver duration breaks down as follows:
 | containerd `NewTask` | 36.87 ms |
 | task `Start` | 7.89 ms |
 
-The client-observed mean exceeds RuntimeDriver work by approximately 8.26 ms.
+The client-observed mean exceeds runtime backend work by approximately 8.26 ms.
 That remainder includes FastPath orchestration, Fastlet RPC and admission,
 network-slot acquisition, serialization, and client/server transport.
 
@@ -195,7 +195,7 @@ remain useful as regression baselines while that path is developed.
 | Request accepted | The request passed client and API validation |
 | Intent persisted | Kubernetes stored the Sandbox and durable assignment |
 | Fastlet admitted | Fastlet accepted capacity and runtime identity |
-| RuntimeReady | RuntimeDriver completed Ensure; Create may return only in explicit early-return mode |
+| RuntimeReady | Runtime backend completed EnsureSandbox; Create may return only in explicit early-return mode |
 | DataPlaneReady | Required Infra services are ready and routes are published |
 | Declarative status ready | The Controller projected observed state to the CRD |
 
@@ -302,7 +302,7 @@ Relevant series include:
 - `fast_sandbox_sandbox_proxy_route_latency_seconds`;
 - `fast_sandbox_fastlet_proxy_upstream_latency_seconds`.
 
-An inventory snapshot is a scheduling hint, not proof that one Create avoided pull or unpack work. Per-request `cache_hit` remains `unknown` unless the RuntimeDriver provides a trustworthy observation.
+An inventory snapshot is a scheduling hint, not proof that one Create avoided pull or unpack work. Per-request `cache_hit` remains `unknown` unless the runtime backend provides a trustworthy observation.
 
 ## Release acceptance
 

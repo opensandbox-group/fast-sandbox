@@ -35,7 +35,7 @@ const ownerAnchorVersion = 1
 // network FileStateStore reads only top-level *.json files of its own
 // <StateRoot>/<podUID> directory, so this sibling subtree cannot collide.
 // Deployments that override FAST_SANDBOX_NETWORK_STATE_ROOT must override
-// SetOwnerAnchorRoot to stay on the mounted path.
+// BackendConfig.OwnerAnchorRoot to stay on the mounted path.
 const defaultOwnerAnchorRoot = "/run/fast-sandbox/network/owner-anchors"
 
 // ownerAnchor is the durable ownership record of one Sandbox attempt's

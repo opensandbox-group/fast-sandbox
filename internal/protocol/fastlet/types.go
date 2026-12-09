@@ -58,7 +58,7 @@ func (s SandboxDesiredSpec) DeepCopy() SandboxDesiredSpec {
 }
 
 // SandboxRuntimeLimits is the Fastlet-resolved resource boundary consumed by
-// RuntimeDriver implementations. It is never accepted from an HTTP caller.
+// runtime backend implementations. It is never accepted from an HTTP caller.
 type SandboxRuntimeLimits struct {
 	CPU    string `json:"cpu,omitempty"`
 	Memory string `json:"memory,omitempty"`

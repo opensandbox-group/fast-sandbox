@@ -36,8 +36,8 @@ func unavailableProbe(context.Context) runtimecontract.CapabilityReport {
 }
 
 // newBackendRuntime wires a BackendRuntime over the in-memory containerd
-// harness, mirroring what OpenBackend assembles: the shared Driver core plus
-// an independently wired probe. A nil probe keeps the gate unset.
+// harness, mirroring what OpenBackend assembles with an independently wired
+// probe. A nil probe defaults to readyProbe.
 func newBackendRuntime(
 	t *testing.T,
 	objects *fakeContainerStore,
@@ -46,11 +46,12 @@ func newBackendRuntime(
 	probe runtimecontract.ProbeFunc,
 ) *BackendRuntime {
 	t.Helper()
-	driver := newAnchoredDriver(t, objects, tasks, manager)
+	runtime := newAnchoredRuntime(t, objects, tasks, manager)
 	if probe == nil {
 		probe = readyProbe
 	}
-	return &BackendRuntime{Driver: driver, probe: probe}
+	runtime.probe = probe
+	return runtime
 }
 
 // newInMemoryContainerdClient builds a pre-opened client for OpenBackend tests
@@ -112,8 +113,6 @@ func TestOpenBackendAssemblesBuiltinProfiles(t *testing.T) {
 			profile, err := runtimecatalog.Builtin().Resolve(name)
 			require.NoError(t, err)
 			require.NotNil(t, profile.Containerd)
-			reference, err := New(profile)
-			require.NoError(t, err)
 
 			client := newInMemoryContainerdClient(t)
 			assembled, err := OpenBackend(context.Background(), BackendConfig{
@@ -128,11 +127,19 @@ func TestOpenBackendAssemblesBuiltinProfiles(t *testing.T) {
 
 			runtime, ok := assembled.Backend.Runtime.(*BackendRuntime)
 			require.True(t, ok)
-			require.Equal(t, reference.runtimeName, runtime.runtimeName)
-			require.Equal(t, reference.runtimeProfileHash, runtime.runtimeProfileHash, "the runtime plan hash must match the legacy Driver")
-			require.Equal(t, reference.config, runtime.config)
-			require.Equal(t, reference.snapshotter(), runtime.snapshotter())
-			require.Equal(t, reference.residualProcess, runtime.residualProcess)
+			require.Equal(t, profile.Name, runtime.runtimeName)
+			require.Equal(t, profile.ProfileHash, runtime.runtimeProfileHash)
+			require.Equal(t, profile.Containerd.Handler, runtime.config.Handler)
+			require.Equal(t, profile.Containerd.RuntimePath, runtime.config.RuntimePath)
+			require.Equal(t, profile.Containerd.ConfigPath, runtime.config.ConfigPath)
+			require.Equal(t, profile.Containerd.NeedsTTY, runtime.config.NeedsTTY)
+			require.Equal(t, profile.Containerd.OptionsType, runtime.config.OptionsType)
+			wantSnapshotter := profile.Containerd.Snapshotter
+			if wantSnapshotter == "" {
+				wantSnapshotter = "overlayfs"
+			}
+			require.Equal(t, wantSnapshotter, runtime.snapshotter())
+			require.Equal(t, profile.ResidualProcess, runtime.residualProcess)
 			require.Equal(t, profile.Containerd.Namespace, runtime.containerdNamespace())
 			require.Equal(t, defaultContainerdSocket, runtime.socketPath)
 			require.Equal(t, "fast-sandbox-system", runtime.fastletNamespace,
@@ -620,9 +627,9 @@ func TestBackendRecoverConfirmsResidualExitBeforeRetiringOwner(t *testing.T) {
 	manager := newRecoverNetworkManager(t)
 	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
 	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
-	backend.Driver.residualProcess = runtimecatalog.ResidualProcessFirecracker
+	backend.residualProcess = runtimecatalog.ResidualProcessFirecracker
 	cleaner := &flakyRuntimeProcessCleaner{remaining: 1}
-	backend.Driver.SetNodeCleanupClient(cleaner)
+	backend.nodeCleanup = cleaner
 	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
 
 	retired := 0
@@ -658,7 +665,7 @@ func TestBackendInspectFencesAbsentTaskForResidualRuntimes(t *testing.T) {
 	objects := newFakeContainerStore(anchoredContainerFixture(identity, allocation))
 	tasks := newFakeTaskClient()
 	backend := newBackendRuntime(t, objects, tasks, nil, nil)
-	backend.Driver.residualProcess = runtimecatalog.ResidualProcessFirecracker
+	backend.residualProcess = runtimecatalog.ResidualProcessFirecracker
 	ctx := context.Background()
 
 	sandbox, err := backend.InspectSandbox(ctx, identity)

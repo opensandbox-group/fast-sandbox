@@ -359,7 +359,7 @@ Fastlet verifies the resource profile hash, limit validity, request derivation,
 PIDs, Sandbox runtime budget, static capacity, and dynamic admission state before
 creating runtime side effects.
 
-After admission, RuntimeDriver receives only `RuntimeSandboxConfig` with
+After admission, the runtime backend receives only `RuntimeSandboxConfig` with
 resolved limits. Requests are not runtime QoS settings in this phase; they do
 not configure CPU weight, `memory.low`, priority, or per-Sandbox QoS.
 
