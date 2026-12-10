@@ -332,16 +332,18 @@ func (m *SandboxManager) publishDataPlaneRoute(ctx context.Context, metadata *Sa
 		m.mu.Unlock()
 		return false, publishErr
 	}
-	if len(metadata.ActionBindingStatuses) > 0 {
-		metadata.Phase = sandboxStateActionPending
-		m.recordDiagnosticLocked(sandboxUID, "info", "action", sandboxStateActionPending, "runtime data plane is ready; subscribed lifecycle Hooks are pending")
-	} else {
+	hasActions := len(metadata.ActionBindingStatuses) > 0
+	if !hasActions {
 		metadata.Phase = sandboxStateRunning
 		m.recordDiagnosticLocked(sandboxUID, "info", "fastlet", sandboxStateRunning, "runtime, private network, Infra Components, proxy route, and Sandbox Actions are ready")
 		klog.InfoS("sandbox data plane ready; route published", "sandboxID", sandboxUID)
+		m.signalReadinessChangedLocked()
 	}
 	m.mu.Unlock()
 	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+	if hasActions {
+		m.promoteDataPlaneReadyActions(metadata)
+	}
 	return true, nil
 }
 

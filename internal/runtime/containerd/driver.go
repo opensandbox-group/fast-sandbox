@@ -383,9 +383,23 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{sandboxID: identity.SandboxUID, owner: owner})
 		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), teardownErr)
 	}
+	hooks := runtimecontract.CreateHooksFromContext(ctx)
+	networkNotified := false
+	if allocation.Network.IP != "" && hooks.OnNetworkAllocated != nil {
+		networkNotified = true
+		hooks.OnNetworkAllocated(allocation.Network)
+	}
 
 	metadata, createErr := r.createSandbox(ctx, input, allocation)
 	if createErr != nil {
+		if networkNotified && hooks.BeforeNetworkRelease != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			retireErr := hooks.BeforeNetworkRelease(cleanupCtx)
+			cancel()
+			if retireErr != nil {
+				return nil, errors.Join(createErr, retireErr)
+			}
+		}
 		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{
 			sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
 		})
