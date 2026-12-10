@@ -23,12 +23,13 @@ import (
 //  5. Failed rollbacks keep the durable record when any resource release fails
 //     or VMM exit cannot be confirmed.
 type preparedResources struct {
-	disk          DiskAttachment
-	slot          fastletnetwork.Slot
-	slotAcquired  bool
-	cgroupCreated bool
-	infraPrepared bool
-	preparedInfra *fastletinfra.PreparedInstance
+	disk            DiskAttachment
+	slot            fastletnetwork.Slot
+	slotAcquired    bool
+	networkNotified bool
+	cgroupCreated   bool
+	infraPrepared   bool
+	preparedInfra   *fastletinfra.PreparedInstance
 }
 
 func (c *Coordinator) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
@@ -56,6 +57,15 @@ func (c *Coordinator) EnsureSandbox(ctx context.Context, input *fastletapi.Ensur
 		return nil, err
 	}
 	if found {
+		if existing.Phase == InstancePhaseReaping {
+			if runtimecontract.SameRuntimeIdentity(existing.Config.Identity, cfg.Identity) {
+				return nil, fmt.Errorf("%w: sandbox attempt %s is already reaping", ErrIdentityMismatch, id.SandboxUID)
+			}
+			if err := c.teardownRecord(ctx, &existing, true, nil, false, ""); err != nil {
+				return nil, err
+			}
+			return c.createFreshLocked(ctx, cfg)
+		}
 		return c.ensureExistingLocked(ctx, existing, cfg)
 	}
 
@@ -167,20 +177,8 @@ func (c *Coordinator) prepareResourcesLocked(
 		record.SeparateDisk = &attached
 	}
 
-	if c.network != nil {
-		owner := c.networkOwner(id)
-		acquiredSlot, err := c.network.Acquire(ctx, owner)
-		if err != nil {
-			return res, err
-		}
-		res.slot = *acquiredSlot
-		res.slotAcquired = true
-		record.Allocation.Network = networkAllocationFromSlot(acquiredSlot)
-		if prepared.Boot.GuestNetwork != nil && prepared.Boot.GuestNetwork.IP != "" {
-			if err := c.network.ApplyGuest(ctx, owner, prepared.Boot.GuestNetwork.IP); err != nil {
-				return res, err
-			}
-		}
+	if err := c.prepareNetworkLocked(ctx, record, prepared, &res); err != nil {
+		return res, err
 	}
 
 	if c.cgroups != nil {
@@ -221,6 +219,42 @@ func (c *Coordinator) prepareResourcesLocked(
 	return res, nil
 }
 
+func (c *Coordinator) prepareNetworkLocked(
+	ctx context.Context,
+	record *InstanceRecord,
+	prepared PreparedBoot,
+	res *preparedResources,
+) error {
+	if c.network == nil {
+		return nil
+	}
+	owner := c.networkOwner(record.Config.Identity)
+	acquiredSlot, err := c.network.Acquire(ctx, owner)
+	if err != nil {
+		return err
+	}
+	res.slot = *acquiredSlot
+	res.slotAcquired = true
+	record.Allocation.Network = networkAllocationFromSlot(acquiredSlot)
+	if prepared.Boot.GuestNetwork != nil && prepared.Boot.GuestNetwork.IP != "" {
+		if err := c.network.ApplyGuest(ctx, owner, prepared.Boot.GuestNetwork.IP); err != nil {
+			return err
+		}
+	}
+	// Skip early SET_BINDING when the boot artifact carries platform state
+	// (template/checkpoint vault or policy): Step 8 imports carried state
+	// before the first registration so TemplateStateExport's
+	// land-for-next-registration contract and policy-before-vault validation
+	// stay intact.
+	if len(carriedPlatformState(&prepared)) == 0 {
+		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.OnNetworkAllocated != nil {
+			res.networkNotified = true
+			hooks.OnNetworkAllocated(record.Allocation.Network)
+		}
+	}
+	return nil
+}
+
 func (c *Coordinator) launchAndVerifyLocked(
 	ctx context.Context,
 	record InstanceRecord,
@@ -249,13 +283,13 @@ func (c *Coordinator) launchAndVerifyLocked(
 		launchErr = c.vmm.Start(ctx, startSpec)
 	}
 	if launchErr != nil {
-		c.rollbackPostLaunch(ctx, record)
+		c.rollbackPostLaunch(ctx, record, res.networkNotified)
 		return VMObservation{}, launchErr
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, prepared.Boot)
 	if inspectErr != nil || obs.State != VMProcessRunning || !obs.BootVerified {
-		c.rollbackPostLaunch(ctx, record)
+		c.rollbackPostLaunch(ctx, record, res.networkNotified)
 		if inspectErr != nil {
 			return VMObservation{}, fmt.Errorf("verify sandbox %s boot: %w", record.Config.Identity.SandboxUID, inspectErr)
 		}
@@ -333,7 +367,15 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 			releaseErrs = append(releaseErrs, err)
 		}
 	}
-	if res.slotAcquired && c.network != nil {
+	var actionCleanupErr error
+	if res.networkNotified {
+		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.BeforeNetworkRelease != nil {
+			actionCleanupErr = hooks.BeforeNetworkRelease(cleanupCtx)
+		}
+	}
+	if actionCleanupErr != nil {
+		releaseErrs = append(releaseErrs, actionCleanupErr)
+	} else if res.slotAcquired && c.network != nil {
 		if err := c.network.Release(cleanupCtx, c.networkOwner(record.Config.Identity)); err != nil {
 			releaseErrs = append(releaseErrs, err)
 		}
@@ -353,11 +395,19 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 
 // rollbackPostLaunch stops and cleans up a failed or unverified launch. If
 // exit cannot be confirmed, it fences the record instead of releasing resources.
-func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord) {
+func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord, networkNotified bool) {
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
-	err := c.teardownRecord(cleanupCtx, &record, false, nil, false, "")
+	var retireOwner runtimecontract.RetireOwner
+	if networkNotified {
+		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.BeforeNetworkRelease != nil {
+			retireOwner = func(retireCtx context.Context, _ *runtimecontract.Sandbox) error {
+				return hooks.BeforeNetworkRelease(retireCtx)
+			}
+		}
+	}
+	err := c.teardownRecord(cleanupCtx, &record, false, retireOwner, false, "")
 	if err != nil && errors.Is(err, ErrExitUnconfirmed) {
 		record.RecoveryRequired = true
 		record.BootRecoveryPending = true
@@ -377,7 +427,7 @@ func (c *Coordinator) InspectSandbox(ctx context.Context, identity fastletapi.Sa
 	if err != nil {
 		return nil, err
 	}
-	if !found || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+	if !found || record.Phase == InstancePhaseReaping || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
 		return nil, runtimecontract.ErrSandboxNotFound
 	}
 	return c.observeRecord(ctx, record, false), nil
@@ -396,6 +446,9 @@ func (c *Coordinator) ListSandboxes(ctx context.Context) ([]*runtimecontract.San
 	})
 	sandboxes := make([]*runtimecontract.Sandbox, 0, len(records))
 	for _, record := range records {
+		if record.Phase == InstancePhaseReaping {
+			continue
+		}
 		sandboxes = append(sandboxes, c.observeRecord(ctx, record, false))
 	}
 	return sandboxes, nil
@@ -459,7 +512,95 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 			return err
 		}
 	}
+	if record.Phase == InstancePhaseReaping {
+		return c.teardownRecord(ctx, &record, true, nil, false, "")
+	}
 	return c.teardownRecord(ctx, &record, false, nil, false, "")
+}
+
+// StopAndMarkReaping executes the fast synchronous barrier of paused runtime
+// release: it verifies the exact attempt identity, reconciles any capture
+// fence, proves the VMM process has exited (immediately releasing guest RSS),
+// and durably commits InstancePhaseReaping so a Fastlet restart reaps leftover
+// resources without re-admitting the attempt as live.
+func (c *Coordinator) StopAndMarkReaping(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return fmt.Errorf("%w: reaping target %s does not match durable attempt",
+			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	if record.Phase == InstancePhaseTerminalFailed && record.ResourcesReleased {
+		return c.store.Forget(ctx, identity)
+	}
+	if record.Phase == InstancePhaseReaping {
+		return nil
+	}
+	if record.CaptureFenced {
+		if c.vmmState == nil {
+			return ErrCaptureFenced
+		}
+		if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+			return fmt.Errorf("%w: %w", ErrCaptureFenced, recErr)
+		}
+		record.CaptureFenced = false
+		if err := c.store.Commit(ctx, record); err != nil {
+			return err
+		}
+	}
+	if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
+		return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
+	}
+	record.Phase = InstancePhaseReaping
+	record.PID = 0
+	record.CaptureFenced = false
+	record.PausedForCheckpoint = ""
+	record.RecoveryRequired = false
+	record.BootRecoveryPending = false
+	return c.store.Commit(ctx, record)
+}
+
+// ReapSandbox executes the asynchronous resource reclamation half of paused
+// runtime release (VMM.Cleanup, infra/cgroup/network/disk/OCI release, and
+// InstanceStore.Forget) for an attempt previously marked InstancePhaseReaping.
+func (c *Coordinator) ReapSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error {
+	if identity.SandboxUID == "" {
+		return fmt.Errorf("%w: sandbox UID is required", runtimecontract.ErrInvalidConfig)
+	}
+	if err := c.validatePodScope(identity); err != nil {
+		return err
+	}
+	unlock, err := c.lockSandbox(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	record, found, err := c.lookupCurrent(ctx, identity.SandboxUID)
+	if err != nil {
+		return err
+	}
+	if !found || !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
+		return nil
+	}
+	return c.teardownRecord(ctx, &record, record.Phase == InstancePhaseReaping, nil, false, "")
 }
 
 // teardownRecord executes the shared FSEP-0006 cleanup pipeline:
@@ -489,6 +630,7 @@ func (c *Coordinator) teardownRecord(
 		record.RecoveryRequired = false
 		record.BootRecoveryPending = false
 		record.CaptureFenced = false
+		record.PausedForCheckpoint = ""
 		if err := c.store.Commit(ctx, *record); err != nil {
 			return err
 		}

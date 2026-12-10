@@ -64,6 +64,11 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	finishValidation(nil)
 
 	finishAdmission := observeFastletCreateStage(m.runtimeName, "admission")
+	if reapFailure := m.awaitReapingForCreate(ctx, input.Sandbox.Identity.SandboxUID); reapFailure != nil {
+		finishAdmission(reapFailure)
+		admission, _, _ := m.State()
+		return createFailureWithDisposition(reapFailure, admission, fastletapi.CreateDispositionRejectedBeforeSideEffects)
+	}
 	reservation, admissionErr := m.reserveSandboxForCreate(req, input, requests)
 	finishAdmission(admissionErr)
 	if admissionErr != nil {
@@ -109,7 +114,8 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 			return m.parkForImageDelivery(ctx, req, &input, placeholder, started)
 		}
 	}
-	metadata, err := m.ensureRuntimeForCreate(ctx, started, &input)
+	ensureCtx := m.withEarlyActionHooks(ctx, placeholder, req)
+	metadata, err := m.ensureRuntimeForCreate(ensureCtx, started, &input)
 	if err != nil {
 		return m.handleRuntimeCreateFailure(ctx, &input, placeholder, err)
 	}
@@ -119,6 +125,13 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 		return createFailure(commitFailure, admission)
 	}
 	m.recordRuntimeReadyAndDispatchHooks(ctx, metadata, req, dataPlaneReady)
+	if dataPlaneReady && len(req.ActionBindings) > 0 {
+		m.mu.RLock()
+		if m.sandboxes[sandboxUID] == metadata {
+			status = m.sandboxStatusLocked(metadata)
+		}
+		m.mu.RUnlock()
+	}
 	m.continueDataPlaneCreation(ctx, metadata, started, dataPlaneReady)
 	waitingReady = time.Now()
 	return m.finishCreate(ctx, req, &fastletapi.CreateSandboxResponse{Disposition: fastletapi.CreateDispositionCreated, Sandbox: &status, Admission: admission})
@@ -311,11 +324,13 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		}
 	} else {
-		cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		if m.actionManager != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr = errors.Join(cleanupErr, m.actionManager.Delete(cleanupCtx, sandboxUID))
+			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
 			cancel()
+		}
+		if cleanupErr == nil {
+			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		}
 	}
 	m.mu.Lock()
@@ -383,16 +398,13 @@ func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxReques
 		return fastletapi.SandboxStatus{}, admission, false, fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while creation was in progress", false)
 	}
 	m.sandboxes[sandboxUID] = metadata
-	if m.infraManager == nil && m.routePublisher == nil {
-		if len(req.ActionBindings) > 0 {
-			metadata.Phase = sandboxStateActionPending
-		} else {
-			metadata.Phase = sandboxStateRunning
-		}
+	noAsyncDataPlane := m.infraManager == nil && m.routePublisher == nil
+	if noAsyncDataPlane && len(req.ActionBindings) == 0 {
+		metadata.Phase = sandboxStateRunning
 		m.recordDiagnosticLocked(sandboxUID, "info", "fastlet", sandboxStateRunning, "runtime is ready; no asynchronous data-plane initialization is required")
 	}
 	status := m.sandboxStatusLocked(metadata)
-	return status, m.admissionStatusLocked(), metadata.Phase == sandboxStateRunning || metadata.Phase == sandboxStateActionPending, nil
+	return status, m.admissionStatusLocked(), noAsyncDataPlane, nil
 }
 
 func (m *SandboxManager) finishStrictCreateDelete(metadata *SandboxMetadata) {
@@ -434,6 +446,9 @@ func (m *SandboxManager) recordRuntimeReadyAndDispatchHooks(ctx context.Context,
 	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
 	if dataPlaneReady {
 		m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+		if len(req.ActionBindings) > 0 {
+			m.promoteDataPlaneReadyActions(metadata)
+		}
 	}
 }
 
@@ -531,11 +546,13 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		}
 	} else {
-		cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		if m.actionManager != nil {
 			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			cleanupErr = errors.Join(cleanupErr, m.actionManager.Delete(cleanupCtx, sandboxUID))
+			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
 			cancel()
+		}
+		if cleanupErr == nil {
+			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		}
 	}
 	m.mu.Lock()
@@ -681,6 +698,11 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 		admission, _, _ := m.State()
 		return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
 	}
+	if req.ReleasePaused {
+		if resp, handled, err := m.tryReleasePausedSync(ctx, req.Identity.SandboxUID, metadata, strictActions, wasCreating); handled {
+			return resp, err
+		}
+	}
 	m.dispatchDeleteAfterRetirement(ctx, req.Identity.SandboxUID, metadata, strictActions, wasCreating)
 	admission, _, _ := m.State()
 	return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
@@ -782,14 +804,15 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	if publishRecoverer != nil {
 		// Reconcile durable .publish-task.json records before runtime.Recover
 		// runs orphan staging cleanup or cache trimming so live Publishing pins
-		// survive same-Pod restarts (FSEP-0007).
+		// survive same-Pod restarts (FSEP-0007) and every intentionally paused
+		// checkpoint VM has its owner task reconstructed before admission opens.
 		tasks, recErr := publishRecoverer.RecoverPublishingTasks(ctx)
 		if recErr != nil {
-			logger.Error(recErr, "publishing task recovery deferred; preserving staging for retry",
+			logger.Error(recErr, "sandbox recovery blocked: publishing task recovery failed",
 				"runtime", m.runtimeName, "profileHash", m.runtimeProfileHash)
-		} else {
-			recoveredPublishes = tasks
+			return recErr
 		}
+		recoveredPublishes = tasks
 	}
 
 	retireOwner := func(retireCtx context.Context, sb *runtimecontract.Sandbox) error {
@@ -847,8 +870,8 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	m.routeReady = m.routePublisher == nil || !pendingInfra
 	m.mu.Unlock()
 	if publishRecoverer != nil {
-		for _, task := range resumeTasks {
-			go m.runRecoveredPublishWorker(publishRecoverer, task)
+		for _, resume := range resumeTasks {
+			go m.runRecoveredPublishWorker(publishRecoverer, resume)
 		}
 	}
 	for _, metadata := range recovered {
@@ -927,8 +950,15 @@ func (m *SandboxManager) recoveredPhase(sb *runtimecontract.Sandbox, recoveryReq
 	}
 }
 
-func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask) []*snapshotTask {
-	var resumeTasks []*snapshotTask
+type recoveredPublishResume struct {
+	task      *snapshotTask
+	workerCtx context.Context
+	cancel    context.CancelCauseFunc
+	timer     *time.Timer
+}
+
+func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask) []recoveredPublishResume {
+	var resumeTasks []recoveredPublishResume
 	for _, rec := range recovered {
 		if rec.Identity.SnapshotUID == "" || rec.SnapshotID == "" {
 			continue
@@ -960,9 +990,29 @@ func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []Recov
 			task.message = "artifact published before Fastlet restart; retaining local pins until acknowledged"
 			task.completedAt = m.clock.Now()
 		default:
+			// Wire cancelUpload under m.mu before runtimeReady=true so a
+			// DeleteSnapshot(CancelPublishing=true) arriving right after startup
+			// can never observe a nil cancel hook.
+			workerCtx, cancel := context.WithCancelCause(context.Background())
+			var timer *time.Timer
+			if task.kind != fastletapi.SnapshotKindCheckpoint && snapshotWorkerTimeout > 0 {
+				timer = time.AfterFunc(snapshotWorkerTimeout, func() {
+					m.mu.Lock()
+					task.timedOut = true
+					m.mu.Unlock()
+					cancel(context.DeadlineExceeded)
+				})
+			}
 			task.phase = fastletapi.SnapshotPhasePublishing
 			task.message = "reconstructed after Fastlet restart; resuming upload to artifact store"
-			resumeTasks = append(resumeTasks, task)
+			task.cancelUpload = cancel
+			task.timeoutTimer = timer
+			resumeTasks = append(resumeTasks, recoveredPublishResume{
+				task:      task,
+				workerCtx: workerCtx,
+				cancel:    cancel,
+				timer:     timer,
+			})
 		}
 		task.markConsumable()
 		m.snapshots[rec.Identity.SnapshotUID] = task
@@ -975,39 +1025,48 @@ func (m *SandboxManager) runtimeResourceAvailable() bool {
 }
 
 func (m *SandboxManager) SetDraining(req *fastletapi.SetDrainingRequest) (*fastletapi.SetDrainingResponse, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if req == nil {
-		failure := fastletError(fastletapi.ErrorConflict, "drain request is required", false)
-		return &fastletapi.SetDrainingResponse{Error: failure}, failure
-	}
-	if req.FastletPodUID != "" && m.fastletPodUID != "" && req.FastletPodUID != m.fastletPodUID {
-		failure := fastletError(fastletapi.ErrorStaleAssignment, "drain request targets a different Fastlet Pod UID", false)
-		return &fastletapi.SetDrainingResponse{Error: failure}, failure
-	}
-	if m.draining && m.drainID != "" && req.DrainID != "" && m.drainID != req.DrainID {
-		failure := fastletError(fastletapi.ErrorConflict, "another drain attempt is already active", true)
-		return &fastletapi.SetDrainingResponse{Error: failure}, failure
-	}
-	if !req.Draining && m.draining && m.drainID != "" && req.DrainID != m.drainID {
-		failure := fastletError(fastletapi.ErrorConflict, "drain cancellation does not match the active attempt", true)
-		return &fastletapi.SetDrainingResponse{Error: failure}, failure
-	}
-	m.draining = req.Draining
-	m.drainReason = req.Reason
-	if req.Draining {
-		if req.DrainID != "" {
-			m.drainID = req.DrainID
+	var retryLaunches []pendingReaperLaunch
+	resp, err := func() (*fastletapi.SetDrainingResponse, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if req == nil {
+			failure := fastletError(fastletapi.ErrorConflict, "drain request is required", false)
+			return &fastletapi.SetDrainingResponse{Error: failure}, failure
 		}
-	} else {
-		m.drainID = ""
+		if req.FastletPodUID != "" && m.fastletPodUID != "" && req.FastletPodUID != m.fastletPodUID {
+			failure := fastletError(fastletapi.ErrorStaleAssignment, "drain request targets a different Fastlet Pod UID", false)
+			return &fastletapi.SetDrainingResponse{Error: failure}, failure
+		}
+		if m.draining && m.drainID != "" && req.DrainID != "" && m.drainID != req.DrainID {
+			failure := fastletError(fastletapi.ErrorConflict, "another drain attempt is already active", true)
+			return &fastletapi.SetDrainingResponse{Error: failure}, failure
+		}
+		if !req.Draining && m.draining && m.drainID != "" && req.DrainID != m.drainID {
+			failure := fastletError(fastletapi.ErrorConflict, "drain cancellation does not match the active attempt", true)
+			return &fastletapi.SetDrainingResponse{Error: failure}, failure
+		}
+		m.draining = req.Draining
+		m.drainReason = req.Reason
+		if req.Draining {
+			if req.DrainID != "" {
+				m.drainID = req.DrainID
+			}
+			retryLaunches = m.retryFailedReapersLocked()
+		} else {
+			m.drainID = ""
+		}
+		admission := m.admissionStatusLocked()
+		return &fastletapi.SetDrainingResponse{
+			Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: m.fastletPodUID,
+			Admission: &admission, ActivePublishingTasks: m.activePublishingTasksLocked(),
+			ActiveReapingTasks: len(m.reaping),
+			Recovering:         m.recovering, RuntimeReady: m.runtimeReady,
+		}, nil
+	}()
+	if len(retryLaunches) > 0 {
+		m.launchBackgroundReapers(retryLaunches)
 	}
-	admission := m.admissionStatusLocked()
-	return &fastletapi.SetDrainingResponse{
-		Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: m.fastletPodUID,
-		Admission: &admission, ActivePublishingTasks: m.activePublishingTasksLocked(),
-		Recovering: m.recovering, RuntimeReady: m.runtimeReady,
-	}, nil
+	return resp, err
 }
 
 func (m *SandboxManager) Ready() bool {
@@ -1294,9 +1353,54 @@ func (m *SandboxManager) sandboxStatusLocked(metadata *SandboxMetadata) fastleta
 		InstanceGeneration: metadata.Config.Identity.InstanceGeneration, RuntimeInstanceID: metadata.Config.Identity.RuntimeInstanceID, AssignmentAttempt: metadata.Config.Identity.AssignmentAttempt,
 		RouteGeneration: metadata.Config.Identity.RouteGeneration, AcceptedGeneration: metadata.AcceptedGeneration, AppliedGeneration: metadata.AppliedGeneration,
 		Runtime: runtime, DataPlane: dataPlane, CreatedAt: metadata.CreatedAt,
-		InfraComponents: apiInfraDiagnostics(metadata.InfraDiagnostics, metadata.InfraServices, metadata.Config.Identity.RouteGeneration, dataPlaneReady),
-		ActionBindings:  append([]fastletapi.ActionBindingStatus(nil), metadata.ActionBindingStatuses...),
+		InfraComponents:     apiInfraDiagnostics(metadata.InfraDiagnostics, metadata.InfraServices, metadata.Config.Identity.RouteGeneration, dataPlaneReady),
+		ActionBindings:      append([]fastletapi.ActionBindingStatus(nil), metadata.ActionBindingStatuses...),
+		ActiveCheckpointUID: m.activeCheckpointUIDLocked(metadata.Config.Identity),
 	}
+}
+
+func checkpointTaskPriority(phase fastletapi.SnapshotPhase) int {
+	switch {
+	case !fastletapi.SnapshotPhaseTerminal(phase):
+		return 3
+	case phase == fastletapi.SnapshotPhaseSucceeded:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func (m *SandboxManager) activeCheckpointUIDLocked(identity fastletapi.SandboxIdentity) string {
+	var (
+		bestUID  string
+		bestTask *snapshotTask
+	)
+	for uid, task := range m.snapshots {
+		if task.kind != fastletapi.SnapshotKindCheckpoint || !sameSnapshotSandboxClaim(task.identity.Sandbox, identity) {
+			continue
+		}
+		if bestTask == nil {
+			bestUID, bestTask = uid, task
+			continue
+		}
+		candPrio, bestPrio := checkpointTaskPriority(task.phase), checkpointTaskPriority(bestTask.phase)
+		if candPrio != bestPrio {
+			if candPrio > bestPrio {
+				bestUID, bestTask = uid, task
+			}
+			continue
+		}
+		if !task.startedAt.Equal(bestTask.startedAt) {
+			if task.startedAt.After(bestTask.startedAt) {
+				bestUID, bestTask = uid, task
+			}
+			continue
+		}
+		if uid < bestUID {
+			bestUID, bestTask = uid, task
+		}
+	}
+	return bestUID
 }
 
 func observationsForPhase(phase string, routeReady bool) (fastletapi.RuntimeObservation, fastletapi.DataPlaneObservation) {

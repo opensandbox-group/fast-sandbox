@@ -152,6 +152,13 @@ type SnapshotInput struct {
 	// the VM and therefore does not block the next snapshot of the same
 	// Sandbox. Optional; drivers must tolerate nil.
 	OnPublishing func(SnapshotPublishingInfo)
+	// KeepPaused keeps the source microVM paused after a successful Full dump
+	// instead of resuming it immediately. Used by PauseSandbox checkpoints so
+	// guest execution stops at dump time while offline pack/publish runs
+	// before teardown. Any synchronous failure before the checkpoint becomes
+	// locally consumable or durably published must still resume the source VM
+	// as part of rollback. Only valid with Full snapshots.
+	KeepPaused bool
 }
 
 // Snapshotter is the optional runtime extension for snapshotting a running
@@ -160,14 +167,17 @@ type SnapshotInput struct {
 // ErrSnapshotUnsupported instead of attempting a partial fallback.
 //
 // CreateSnapshot is one-shot per (SandboxID, SnapshotID) pair and blocking;
-// it must resume the Sandbox on every in-process failure path (the VM is
-// never left paused behind a failed dump). A host or Fastlet crash mid-dump
-// can still leave the runtime paused — SandboxRuntime.Recover must resume or
-// fence such runtimes so recovery never strands a paused guest. On success the
-// VM is resumed as well: a Checkpoint publication does not stop the runtime by
-// itself; the control plane releases it after the checkpoint is durable (that
-// release is what makes `Paused` true). DeleteSnapshot discards node-local
-// artifacts of a previous snapshot; it never unpublishes stored objects.
+// it must resume the Sandbox on every synchronous in-process failure path
+// before the snapshot becomes locally consumable or durably published (the VM
+// is never left paused behind a failed dump, pack, or synchronous publish). A
+// host or Fastlet crash mid-dump can still leave the runtime paused —
+// SandboxRuntime.Recover must resume or fence such runtimes so recovery never
+// strands a paused guest. On success with KeepPaused=false, the VM is resumed
+// immediately after the dump window; with KeepPaused=true (PauseSandbox
+// checkpoints), the VM stays paused until teardown/deletion releases it (or
+// until a canceled/superseded publish rolls it back). DeleteSnapshot discards
+// node-local artifacts of a previous snapshot; it never unpublishes stored
+// objects.
 type Snapshotter interface {
 	CreateSnapshot(ctx context.Context, input *SnapshotInput) (*SnapshotResult, error)
 	DeleteSnapshot(ctx context.Context, snapshotID string) error
@@ -177,6 +187,15 @@ type Snapshotter interface {
 // It must serialize with capture/replacement and never publish interrupted cuts.
 type RecoveryReconciler interface {
 	ReconcileSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
+}
+
+// CheckpointPauseReconciler is an optional extension of RecoveryReconciler
+// that resumes an intentionally paused source VM only when its durable
+// PausedForCheckpoint owner still matches checkpointID. This prevents a stale
+// or delayed cleanup for an earlier checkpoint from thawing a VM paused for a
+// newer checkpoint on the same live SandboxIdentity.
+type CheckpointPauseReconciler interface {
+	ReconcileCheckpointPause(ctx context.Context, identity fastletapi.SandboxIdentity, checkpointID string) error
 }
 
 // TerminalFailureHandler durably fences an unexpectedly exited runtime before
@@ -191,6 +210,18 @@ type TerminalFailureHandler interface {
 
 type ResourceAdmission interface {
 	RuntimeResourceAvailable() bool
+}
+
+// AsyncRuntimeReaper splits paused runtime teardown into a fast synchronous
+// barrier and asynchronous resource reclamation:
+//   - StopAndMarkReaping proves the VMM process has exited (releasing guest
+//     RSS) and durably marks the attempt as Reaping so Fastlet restarts finish
+//     cleanup without re-admitting the instance.
+//   - ReapSandbox performs VMM cleanup, releases owned resources (infra,
+//     cgroups, network slot, disks, OCI attachments), and forgets the record.
+type AsyncRuntimeReaper interface {
+	StopAndMarkReaping(ctx context.Context, identity fastletapi.SandboxIdentity) error
+	ReapSandbox(ctx context.Context, identity fastletapi.SandboxIdentity) error
 }
 
 type Config struct {

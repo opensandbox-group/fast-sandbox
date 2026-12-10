@@ -29,17 +29,19 @@ import (
 
 // vmmFakeServer is a lean fake Firecracker REST API over a Unix socket.
 type vmmFakeServer struct {
-	mu              sync.Mutex
-	socket          string
-	version         string
-	state           string
-	vcpus           int
-	memMiB          int
-	calls           []string
-	snapshotLoads   []SnapshotLoadRequest
-	snapshotCreates []SnapshotCreateRequest
-	failPath        map[string]int
-	failResume      bool
+	mu               sync.Mutex
+	socket           string
+	version          string
+	state            string
+	vcpus            int
+	memMiB           int
+	calls            []string
+	snapshotLoads    []SnapshotLoadRequest
+	snapshotCreates  []SnapshotCreateRequest
+	failPath         map[string]int
+	failResume       bool
+	onSnapshotCreate func()
+	patchStates      []string
 }
 
 func newVMMFakeServer(t *testing.T) *vmmFakeServer {
@@ -102,10 +104,14 @@ func (s *vmmFakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		if req.MemFilePath != "" {
 			_ = os.WriteFile(req.MemFilePath, []byte("memory-bytes"), 0o600)
 		}
+		if s.onSnapshotCreate != nil {
+			s.onSnapshotCreate()
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case "PATCH /vm":
 		var req map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.patchStates = append(s.patchStates, req["state"])
 		switch req["state"] {
 		case vmPaused:
 			s.state = vmPaused
@@ -859,6 +865,113 @@ func TestVMMEngineCaptureFull(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
 		assert.Empty(t, server.recordedCalls(), "capacity shortage must reject before touching/pausing the VM")
+	})
+
+	t.Run("keep_paused_leaves_vm_paused_releases_snapshotMu_and_recover_resumes", func(t *testing.T) {
+		stateRoot, serverA, specA := seedFullCaptureFixture(t, "sb-cap-keep-paused")
+		specA.Kind = fastletapi.SnapshotKindCheckpoint
+		specA.TemplateName = ""
+		specA.KeepPaused = true
+
+		// Seed a second sandbox on the same stateRoot to prove snapshotMu is released post-dump.
+		uidB := "sb-cap-sibling"
+		dirB := filepath.Join(stateRoot, sandboxStateDir, uidB)
+		require.NoError(t, os.MkdirAll(dirB, 0o750))
+		diskB := filepath.Join(dirB, instanceRootfsName)
+		require.NoError(t, os.WriteFile(diskB, []byte("sibling-rootfs"), 0o640))
+		serverB := newVMMFakeServer(t)
+		serverB.state = vmRunning
+		idB := testIdentity(uidB)
+		require.NoError(t, saveState(dirB, &SandboxState{
+			Config: fastletapi.RuntimeSandboxConfig{
+				Identity: idB,
+				Desired:  fastletapi.SandboxDesiredSpec{Image: "app:v1"},
+				Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "512Mi", PIDs: 256},
+			},
+			Phase:      PhaseRunning,
+			PID:        4209,
+			APIAddress: serverB.socket,
+		}))
+		specB := directvm.CaptureSpec{
+			VM:           directvm.VMRef{Identity: idB, Dir: dirB, ControlEndpoint: serverB.socket},
+			SnapshotID:   "snap-sibling-1",
+			Mode:         fastletapi.SnapshotModeFull,
+			Kind:         fastletapi.SnapshotKindTemplate,
+			TemplateName: "tmpl-sibling",
+			Disk:         directvm.DiskAttachment{Ref: directvm.DiskRef{Identity: idB, Path: diskB, Provider: ArtifactProviderNative}, Path: diskB},
+			StagingDir:   filepath.Join(stateRoot, snapshotStagingDir, "snap-sibling-1"),
+		}
+
+		clockSynced := false
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			SyncGuestClock: func(context.Context, string, int, *artifacts.VMGuestControl, *Client) error {
+				clockSynced = true
+				return nil
+			},
+		})
+
+		artifactA, err := engine.Capture(context.Background(), specA)
+		require.NoError(t, err)
+		assert.Equal(t, vmPaused, serverA.currentState(), "KeepPaused capture must leave source VM paused")
+		serverA.mu.Lock()
+		assert.Equal(t, []string{vmPaused}, serverA.patchStates, "KeepPaused capture must never send Resumed after dump")
+		serverA.mu.Unlock()
+		assert.FileExists(t, filepath.Join(artifactA.StagingDir, snapshotManifestName))
+
+		// Sibling live capture must proceed immediately (snapshotMu was released) and resume normally.
+		_, err = engine.Capture(context.Background(), specB)
+		require.NoError(t, err)
+		assert.Equal(t, vmRunning, serverB.currentState())
+		assert.Equal(t, vmPaused, serverA.currentState())
+
+		// RecoverCapture resumes the paused VM and calibrates its guest clock.
+		require.NoError(t, engine.RecoverCapture(context.Background(), specA.VM))
+		assert.Equal(t, vmRunning, serverA.currentState())
+		assert.True(t, clockSynced)
+	})
+
+	t.Run("keep_paused_resumes_vm_on_dump_failure", func(t *testing.T) {
+		stateRoot, server, spec := seedFullCaptureFixture(t, "sb-cap-kp-dump-fail")
+		spec.Kind = fastletapi.SnapshotKindCheckpoint
+		spec.TemplateName = ""
+		spec.KeepPaused = true
+		server.failPath["PUT /snapshot/create"] = http.StatusInternalServerError
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+		})
+
+		_, err := engine.Capture(context.Background(), spec)
+		require.Error(t, err)
+		assert.Equal(t, vmRunning, server.currentState(), "failed dump must resume VM even with KeepPaused=true")
+		assert.NoDirExists(t, spec.StagingDir)
+	})
+
+	t.Run("keep_paused_resumes_vm_on_post_dump_manifest_assembly_failure", func(t *testing.T) {
+		stateRoot, server, spec := seedFullCaptureFixture(t, "sb-cap-kp-assemble-fail")
+		spec.Kind = fastletapi.SnapshotKindCheckpoint
+		spec.TemplateName = ""
+		spec.KeepPaused = true
+		// Remove the cached source manifest during dump so assembleSnapshotManifestWithFiles fails post-dump.
+		server.onSnapshotCreate = func() {
+			_ = os.Remove(cachedManifestPath(stateRoot, "app:v1"))
+		}
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			SyncGuestClock: func(context.Context, string, int, *artifacts.VMGuestControl, *Client) error {
+				return nil
+			},
+		})
+
+		_, err := engine.Capture(context.Background(), spec)
+		require.Error(t, err)
+		assert.Equal(t, vmRunning, server.currentState(), "post-dump assembly failure must resume KeepPaused VM")
+		assert.NoDirExists(t, spec.StagingDir)
 	})
 }
 

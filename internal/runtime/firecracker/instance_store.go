@@ -533,7 +533,7 @@ func shouldSyncRecord(record directvm.InstanceRecord) bool {
 		return true
 	}
 	switch record.Phase {
-	case directvm.InstancePhaseRunning, directvm.InstancePhaseTerminalFailed:
+	case directvm.InstancePhaseRunning, directvm.InstancePhaseReaping, directvm.InstancePhaseTerminalFailed:
 		return true
 	default:
 		return false
@@ -546,6 +546,8 @@ func instancePhaseToVMPhase(phase directvm.InstancePhase) (VMPhase, error) {
 		return PhaseStarting, nil
 	case directvm.InstancePhaseRunning:
 		return PhaseRunning, nil
+	case directvm.InstancePhaseReaping:
+		return PhaseStopped, nil
 	case directvm.InstancePhaseTerminalFailed:
 		return PhaseFailed, nil
 	default:
@@ -582,6 +584,7 @@ func recordToSandboxState(record directvm.InstanceRecord, existing *SandboxState
 			RecoveryRequired:           record.RecoveryRequired,
 			BootRecoveryPending:        record.BootRecoveryPending,
 			CaptureFenced:              record.CaptureFenced,
+			PausedForCheckpoint:        record.PausedForCheckpoint,
 			ResourcesReleased:          record.ResourcesReleased,
 		},
 	}
@@ -669,6 +672,7 @@ func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.Ins
 		RecoveryRequired:           env.RecoveryRequired,
 		BootRecoveryPending:        env.BootRecoveryPending,
 		CaptureFenced:              env.CaptureFenced,
+		PausedForCheckpoint:        env.PausedForCheckpoint,
 		FailureMessage:             state.FailureMessage,
 		ResourcesReleased:          env.ResourcesReleased,
 	}, nil
@@ -780,7 +784,7 @@ func resolveLegacyPendingPlatformState(
 	if ref == "" {
 		ref = source.Ref
 	}
-	if strings.HasPrefix(ref, ocitemplate.Prefix) {
+	if isOCICheckpointOrTemplateRef(ref) {
 		return nil, true, true
 	}
 	if ref == "" || stateRoot == "" {
@@ -864,7 +868,7 @@ func deriveLegacyDiskAttachment(
 	if resourcesReleased {
 		return nil, nil
 	}
-	isOCI := strings.HasPrefix(source.Ref, ocitemplate.Prefix) ||
+	isOCI := isOCICheckpointOrTemplateRef(source.Ref) ||
 		(state.BootMachine != nil && filepath.Base(state.BootMachine.RootfsDrivePath) == rootfsDeviceName)
 	if isOCI {
 		for _, candidate := range legacyDiskCandidates(state, directory, rootfsDeviceName) {

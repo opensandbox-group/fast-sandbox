@@ -417,7 +417,11 @@ type fastpathFastlet struct {
 	snapshotInspectCalls    int
 	deletedRuntimes         map[string]bool
 	deleteCalls             int
+	deleteReqs              []*fastletapi.DeleteSandboxRequest
+	deleteFn                func(*fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error)
+	heartbeatCalls          int
 	deleteSnapReqs          []*fastletapi.DeleteSnapshotRequest
+	deleteSnapFn            func(*fastletapi.DeleteSnapshotRequest) error
 	createSnapFn            func(*fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error)
 	inspectSnapFn           func(*fastletapi.InspectSnapshotRequest) (*fastletapi.InspectSnapshotResponse, error)
 	invokeResponse          *fastletapi.InvokeHandlerResponse
@@ -477,13 +481,19 @@ func (f *fastpathFastlet) InspectSandbox(_ context.Context, _ string, request *f
 
 func (f *fastpathFastlet) DeleteSandbox(_ context.Context, _ string, request *fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.deleteCalls++
 	if f.deletedRuntimes == nil {
 		f.deletedRuntimes = map[string]bool{}
 	}
 	if request != nil {
+		copied := *request
+		f.deleteReqs = append(f.deleteReqs, &copied)
 		f.deletedRuntimes[request.Identity.SandboxUID] = true
+	}
+	fn := f.deleteFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(request)
 	}
 	return &fastletapi.DeleteSandboxResponse{}, nil
 }
@@ -569,10 +579,16 @@ func (f *fastpathFastlet) InspectSnapshot(_ context.Context, _ string, request *
 
 func (f *fastpathFastlet) DeleteSnapshot(_ context.Context, _ string, request *fastletapi.DeleteSnapshotRequest) (*fastletapi.DeleteSnapshotResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if request != nil {
 		copyReq := *request
 		f.deleteSnapReqs = append(f.deleteSnapReqs, &copyReq)
+	}
+	fn := f.deleteSnapFn
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(request); err != nil {
+			return nil, err
+		}
 	}
 	return &fastletapi.DeleteSnapshotResponse{}, nil
 }
@@ -1381,7 +1397,7 @@ func TestPauseSandboxPersistsDesiredStateIdempotently(t *testing.T) {
 }
 
 func TestResumeSandboxRequiresCheckpointAndFences(t *testing.T) {
-	server, k8sClient, _, _ := newV2Server(t)
+	server, k8sClient, _, fastlet := newV2Server(t)
 	sandbox := &apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: "paused-a", Namespace: "default", UID: types.UID("uid-paused-a")},
 		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
@@ -1413,10 +1429,21 @@ func TestResumeSandboxRequiresCheckpointAndFences(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_RUNNING, response.Sandbox.State)
-	require.NotNil(t, response.Sandbox.Checkpoint, "the checkpoint is reported while the resume is pending")
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, response.Sandbox.Runtime.State)
+	require.True(t, response.Sandbox.Ready)
+	require.Nil(t, response.Sandbox.Checkpoint, "synchronous Ready resume must clear the one-shot checkpoint")
 
 	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "paused-a"}, &current))
 	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+	require.Nil(t, current.Status.Runtime.Checkpoint)
+	require.Equal(t, "fastlet-a", current.Status.Placement.FastletName)
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.createRequests, 1)
+	require.Equal(t, fastletapi.CreateCompletionReady, fastlet.createRequests[0].Completion)
+	require.NotNil(t, fastlet.createRequests[0].Sandbox.Restore)
+	require.Equal(t, "deadbeef", fastlet.createRequests[0].Sandbox.Restore.ArtifactDigest)
+	fastlet.mu.Unlock()
 }
 
 func TestFastPathPersistsCleanupFinalizerBeforeRuntimeCreate(t *testing.T) {
@@ -1525,8 +1552,10 @@ func TestGetSandboxRunningInspectFailuresRemainUnavailable(t *testing.T) {
 func (*fastpathRegistry) ApplyHeartbeat(placement.FastletID, string, *fastletapi.HeartbeatResponse, time.Time) error {
 	return nil
 }
-
-func (*fastpathFastlet) Heartbeat(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+func (f *fastpathFastlet) Heartbeat(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+	f.mu.Lock()
+	f.heartbeatCalls++
+	f.mu.Unlock()
 	return &fastletapi.HeartbeatResponse{}, nil
 }
 

@@ -108,12 +108,14 @@ func TestLocalBlobCacheBusyDisabledAndInvalidSource(t *testing.T) {
 	unlock, err := tryLock(blobCacheRoot(), "cache")
 	require.NoError(t, err)
 
-	shortCtx, cancelShort := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	readDir := t.TempDir()
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 150*time.Millisecond)
 	defer cancelShort()
-	require.Empty(t, cachedLowers(shortCtx, t.TempDir(), image)[0].File)
-	shortWriteCtx, cancelShortWrite := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	require.Empty(t, cachedLowers(shortCtx, readDir, image)[0].File)
+	writeDir := t.TempDir()
+	shortWriteCtx, cancelShortWrite := context.WithTimeout(t.Context(), 150*time.Millisecond)
 	defer cancelShortWrite()
-	err = retainCheckpointLayers(shortWriteCtx, nil, t.TempDir())
+	err = retainCheckpointLayers(shortWriteCtx, nil, writeDir)
 	require.ErrorIs(t, err, errBusy)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
@@ -377,7 +379,7 @@ func TestTrimBlobCacheForSnapshotCapacity(t *testing.T) {
 	global.blobCacheMaxBytes = 0
 	unlock, err := tryLock(blobCacheRoot(), "cache")
 	require.NoError(t, err)
-	busyCtx, cancelBusy := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	busyCtx, cancelBusy := context.WithTimeout(t.Context(), 150*time.Millisecond)
 	defer cancelBusy()
 	require.ErrorIs(t, run(busyCtx, 0), errBusy)
 	require.FileExists(t, blobCachePath(pinned.Digest))

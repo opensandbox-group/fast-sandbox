@@ -98,6 +98,10 @@ type SandboxManager struct {
 	// one Sandbox concurrently after its Action owner has retired.
 	deleteWorkers        map[string]*SandboxMetadata
 	deleteRetryRequested map[string]*SandboxMetadata
+	// reaping tracks paused Sandboxes whose VMMs have already been stopped and
+	// detached from m.sandboxes while background resource reclamation finishes.
+	reaping        map[string]*reapingEntry
+	reapingChanged chan struct{}
 	// terminalFailureWorkers reclaim an unexpectedly exited runtime without
 	// deleting the durable identity that the Controller still has to observe.
 	terminalFailureWorkers map[string]*SandboxMetadata
@@ -223,6 +227,8 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		dataPlaneWorkers:       make(map[string]dataPlaneWorker),
 		deleteWorkers:          make(map[string]*SandboxMetadata),
 		deleteRetryRequested:   make(map[string]*SandboxMetadata),
+		reaping:                make(map[string]*reapingEntry),
+		reapingChanged:         make(chan struct{}),
 		terminalFailureWorkers: make(map[string]*SandboxMetadata),
 		imageBootWorkers:       make(map[string]imageBootWorker),
 		runtimeMessages:        make(map[string]string),
@@ -793,19 +799,23 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 		)
 		dataPlaneReady = proxyReady && !meta.RecoveryRequired && dataPlaneObservation.State == fastletapi.DataPlaneStateReady
 		runtimeObservation, dataPlaneObservation = applyRecoveryObservation(&meta, runtimeObservation, dataPlaneObservation)
+		m.mu.RLock()
+		activeCheckpointUID := m.activeCheckpointUIDLocked(identity)
+		m.mu.RUnlock()
 		result = append(result, fastletapi.SandboxStatus{
-			SandboxID:          sandboxID,
-			InstanceGeneration: identity.InstanceGeneration,
-			RuntimeInstanceID:  identity.RuntimeInstanceID,
-			AssignmentAttempt:  identity.AssignmentAttempt,
-			RouteGeneration:    identity.RouteGeneration,
-			AcceptedGeneration: meta.AcceptedGeneration,
-			AppliedGeneration:  meta.AppliedGeneration,
-			Runtime:            runtimeObservation,
-			DataPlane:          dataPlaneObservation,
-			InfraComponents:    apiInfraDiagnostics(meta.InfraDiagnostics, meta.InfraServices, identity.RouteGeneration, dataPlaneReady),
-			ActionBindings:     append([]fastletapi.ActionBindingStatus(nil), meta.ActionBindingStatuses...),
-			CreatedAt:          meta.CreatedAt,
+			SandboxID:           sandboxID,
+			InstanceGeneration:  identity.InstanceGeneration,
+			RuntimeInstanceID:   identity.RuntimeInstanceID,
+			AssignmentAttempt:   identity.AssignmentAttempt,
+			RouteGeneration:     identity.RouteGeneration,
+			AcceptedGeneration:  meta.AcceptedGeneration,
+			AppliedGeneration:   meta.AppliedGeneration,
+			Runtime:             runtimeObservation,
+			DataPlane:           dataPlaneObservation,
+			InfraComponents:     apiInfraDiagnostics(meta.InfraDiagnostics, meta.InfraServices, identity.RouteGeneration, dataPlaneReady),
+			ActionBindings:      append([]fastletapi.ActionBindingStatus(nil), meta.ActionBindingStatuses...),
+			ActiveCheckpointUID: activeCheckpointUID,
+			CreatedAt:           meta.CreatedAt,
 		})
 	}
 
@@ -956,5 +966,6 @@ func (m *SandboxManager) FastletPodUID() string {
 // driver lifecycle is owned by the process assembly layer, not SandboxManager.
 func (m *SandboxManager) Close() error {
 	m.cancelPublishingTasksForShutdown()
+	m.waitActiveReapersForShutdown(reapShutdownGraceTimeout)
 	return nil
 }

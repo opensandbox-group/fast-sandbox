@@ -98,6 +98,12 @@ func verifyRestorableImage(stateRoot, image string) error {
 		// OCI storage is prepared on demand by fsb-vm, not delivered by the agent.
 		return validateOCIReference(image)
 	}
+	if isProvisionalOCICheckpointRef(image) {
+		if _, _, ok := parseProvisionalOCICheckpointRef(image); !ok {
+			return fmt.Errorf("%w: invalid provisional OCI checkpoint reference %q", ErrInvalidConfig, image)
+		}
+		return nil
+	}
 	if _, err := resolveRootfsImage(stateRoot, image); err != nil {
 		return err
 	}
@@ -130,7 +136,7 @@ func verifyDeliveredImage(stateRoot, image string, requireCommit bool) error {
 	if err := verifyRestorableImage(stateRoot, image); err != nil {
 		return err
 	}
-	if !requireCommit || strings.HasPrefix(image, ocitemplate.Prefix) {
+	if !requireCommit || isOCICheckpointOrTemplateRef(image) {
 		return nil
 	}
 	if _, err := os.Stat(cachedManifestPath(stateRoot, image)); err != nil {

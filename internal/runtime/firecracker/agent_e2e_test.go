@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/registryconfig"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentserver "fast-sandbox/internal/runtime/firecracker/agent/server"
 	agentstate "fast-sandbox/internal/runtime/firecracker/agent/state"
@@ -164,6 +167,57 @@ func TestPullImageFullChainE2E(t *testing.T) {
 	store.mu.Lock()
 	require.Equal(t, requestsBefore, len(store.requests))
 	store.mu.Unlock()
+}
+
+func TestPinReplayRejectsRepublishedImageBeforeDelivery(t *testing.T) {
+	store := &fakeS3Store{objects: make(map[string][]byte)}
+	publishE2EFixture(t, store, e2eImage)
+	root := t.TempDir()
+	socket := startE2EAgent(t, root, store)
+	services := newFirecrackerBackendServices(BackendConfig{
+		AgentSocket: socket, FastletNamespace: "tenant-a", FastletPodUID: "pod-1",
+	}, firecrackerConfigForTest(t, root), "")
+	require.NoError(t, services.PullImage(t.Context(), e2eImage))
+	rootfs, err := imageCachePath(root, e2eImage)
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(filepath.Dir(rootfs)))
+
+	indexKey := "index/" + imageKey(e2eImage) + ".json"
+	store.mu.Lock()
+	indexPayload := store.objects[indexKey]
+	store.mu.Unlock()
+	var index map[string]string
+	require.NoError(t, json.Unmarshal(indexPayload, &index))
+	manifestKey := strings.TrimPrefix(index["manifestRef"], "s3://"+e2eBucket+"/"+e2ePrefix+"/")
+	store.mu.Lock()
+	manifestPayload := store.objects[manifestKey]
+	store.mu.Unlock()
+	document, err := artifacts.DecodeVMManifest(manifestPayload)
+	require.NoError(t, err)
+	document.Machine.VCPUCount++
+	republished, err := artifacts.MarshalVMManifest(document)
+	require.NoError(t, err)
+	digest := hexSHA256Bytes(republished)
+	index["artifactDigest"] = digest
+	index["manifestRef"] = "s3://" + e2eBucket + "/" + e2ePrefix + "/" + digest[:16] + "/manifest.json"
+	indexPayload, err = json.Marshal(index)
+	require.NoError(t, err)
+	store.mu.Lock()
+	for _, name := range []string{"rootfs.ext4", "vmstate.snap", "memory.snap"} {
+		store.objects[path.Join(digest[:16], name)] = store.objects[path.Join(path.Dir(manifestKey), name)]
+	}
+	store.objects[path.Join(digest[:16], "manifest.json")] = republished
+	store.objects[indexKey] = indexPayload
+	store.mu.Unlock()
+
+	require.Error(t, services.PullImage(t.Context(), e2eImage))
+	status, err := services.DeliverImage(t.Context(), e2eImage)
+	require.NoError(t, err)
+	if status == runtimecontract.ImageDelivering {
+		waitDeliveryIdle(t, services, e2eImage)
+	}
+	require.NotEqual(t, runtimecontract.ImageDelivered, status)
+	require.NoFileExists(t, cachedManifestPath(root, e2eImage))
 }
 
 func TestPullImageE2ENotPublished(t *testing.T) {

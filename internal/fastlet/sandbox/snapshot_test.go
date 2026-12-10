@@ -1560,3 +1560,962 @@ func TestCreateSnapshotReleasesLockDuringCheckSnapshotAndRevalidates(t *testing.
 		runtime.mu.Unlock()
 	})
 }
+
+func TestCreateSnapshotSetsKeepPausedOnlyForCheckpoints(t *testing.T) {
+	t.Run("checkpoint_sets_keep_paused_true", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-keep-paused"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+
+		runtime.checkMu.Lock()
+		require.NotNil(t, runtime.lastCheck)
+		require.True(t, runtime.lastCheck.KeepPaused)
+		runtime.checkMu.Unlock()
+
+		runtime.mu.Lock()
+		require.NotNil(t, runtime.lastInput)
+		require.True(t, runtime.lastInput.KeepPaused)
+		runtime.mu.Unlock()
+	})
+
+	t.Run("template_keeps_keep_paused_false", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		resp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("tpl-live"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+
+		runtime.checkMu.Lock()
+		require.NotNil(t, runtime.lastCheck)
+		require.False(t, runtime.lastCheck.KeepPaused)
+		runtime.checkMu.Unlock()
+
+		runtime.mu.Lock()
+		require.NotNil(t, runtime.lastInput)
+		require.False(t, runtime.lastInput.KeepPaused)
+		runtime.mu.Unlock()
+	})
+}
+
+func TestCheckpointRollbackPromotesUnavailableSandboxAndCancelPublishingReconcilesLiveVM(t *testing.T) {
+	t.Run("rollback_promotes_paused_unavailable_sandbox_immediately", func(t *testing.T) {
+		var obsMu sync.Mutex
+		currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+		createStarted := make(chan struct{}, 1)
+		releaseCreate := make(chan struct{})
+
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				obs := currentObs
+				obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: obs,
+				}, nil
+			},
+			createSnapshotFn: func(_ context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+				require.True(t, input.KeepPaused)
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "firecracker VMM is paused"}
+				obsMu.Unlock()
+				createStarted <- struct{}{}
+				<-releaseCreate
+				// Simulate rollback resuming the VM before returning pack error.
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+				obsMu.Unlock()
+				return nil, errors.New("fsb-vm pack failed")
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		createReq := &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-rollback",
+			Identity:       snapshotIdentityFor("ckpt-rollback").Sandbox,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		}
+		_, err = manager.CreateSandbox(t.Context(), createReq)
+		require.NoError(t, err)
+
+		done := make(chan *fastletapi.CreateSnapshotResponse, 1)
+		go func() {
+			resp, snapErr := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-rollback"))
+			require.NoError(t, snapErr)
+			done <- resp
+		}()
+
+		<-createStarted
+		// Heartbeat ticks while VM is paused during pack, marking Sandbox unavailable.
+		statuses := manager.GetSandboxStatuses(t.Context())
+		require.Len(t, statuses, 1)
+		require.Equal(t, fastletapi.RuntimeStateUnavailable, statuses[0].Runtime.State)
+		manager.mu.RLock()
+		require.Equal(t, sandboxStateRuntimeUnavailable, manager.sandboxes["uid-a"].Phase)
+		manager.mu.RUnlock()
+
+		// Release pack failure; worker's post-failure refreshRuntimeRecovery must
+		// immediately promote the Sandbox back to running without another heartbeat.
+		close(releaseCreate)
+		resp := <-done
+		require.Equal(t, fastletapi.SnapshotPhaseFailed, resp.Snapshot.Phase)
+
+		manager.mu.RLock()
+		require.Equal(t, sandboxStateRunning, manager.sandboxes["uid-a"].Phase)
+		manager.mu.RUnlock()
+	})
+
+	t.Run("cancel_publishing_after_succeeded_checkpoint_reconciles_live_paused_vm", func(t *testing.T) {
+		var obsMu sync.Mutex
+		currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+		reconcileCalls := 0
+
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				obs := currentObs
+				obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: obs,
+				}, nil
+			},
+			createSnapshotFn: func(_ context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "firecracker VMM is paused"}
+				obsMu.Unlock()
+				return &runtimecontract.SnapshotResult{
+					SnapshotID:     input.SnapshotID,
+					ManifestRef:    "oci://registry/ckpt@sha256:aaa",
+					ArtifactDigest: "sha256:aaa",
+					SizeBytes:      1024,
+					Mode:           fastletapi.SnapshotModeFull,
+				}, nil
+			},
+			reconcileFn: func(context.Context, fastletapi.SandboxIdentity) error {
+				obsMu.Lock()
+				reconcileCalls++
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+				obsMu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-superseded",
+			Identity:       snapshotIdentityFor("ckpt-rollback").Sandbox,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-superseded"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+
+		// Heartbeat observed paused VM before superseded PauseSandbox canceled it.
+		_ = manager.GetSandboxStatuses(t.Context())
+		manager.mu.RLock()
+		require.Equal(t, sandboxStateRuntimeUnavailable, manager.sandboxes["uid-a"].Phase)
+		manager.mu.RUnlock()
+
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-superseded"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
+
+		obsMu.Lock()
+		require.Equal(t, 1, reconcileCalls)
+		obsMu.Unlock()
+		manager.mu.RLock()
+		require.Equal(t, sandboxStateRunning, manager.sandboxes["uid-a"].Phase)
+		manager.mu.RUnlock()
+	})
+
+	t.Run("failed_local_consumable_checkpoint_delete_recovers_live_paused_vm", func(t *testing.T) {
+		var obsMu sync.Mutex
+		currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+		reconcileCalls := 0
+		uploadDone := make(chan struct{})
+
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				obs := currentObs
+				obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: obs,
+				}, nil
+			},
+			createSnapshotFn: func(_ context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "firecracker VMM is paused"}
+				obsMu.Unlock()
+				if input.OnPublishing != nil {
+					input.OnPublishing(SnapshotPublishingInfo{
+						ManifestRef:     "oci://registry/ckpt@sha256:bbb",
+						ArtifactDigest:  "sha256:bbb",
+						SizeBytes:       1024,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+					})
+				}
+				<-uploadDone
+				// Simulate LocalConsumable=true upload failure before control-plane handoff:
+				// VM stays paused because Coordinator skipped rollback for LocalConsumable=true.
+				return nil, errors.New("background registry push failed")
+			},
+			reconcileFn: func(context.Context, fastletapi.SandboxIdentity) error {
+				obsMu.Lock()
+				reconcileCalls++
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+				obsMu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-prehandoff",
+			Identity:       snapshotIdentityFor("ckpt-prehandoff-fail").Sandbox,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-prehandoff-fail"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+		require.True(t, resp.Snapshot.LocalConsumable)
+
+		close(uploadDone)
+		require.Eventually(t, func() bool {
+			obs, inspErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-prehandoff-fail")})
+			return inspErr == nil && obs.Snapshot.Phase == fastletapi.SnapshotPhaseFailed
+		}, time.Second, 5*time.Millisecond)
+
+		_ = manager.GetSandboxStatuses(t.Context())
+		inspected, err := manager.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: snapshotIdentityFor("ckpt-prehandoff-fail").Sandbox})
+		require.NoError(t, err)
+		require.Equal(t, "ckpt-prehandoff-fail", inspected.Sandbox.ActiveCheckpointUID)
+
+		// DeleteSnapshot with CancelPublishing=true (sent by control plane only after
+		// verifying no checkpoint handoff was committed) recovers the paused VM.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-prehandoff-fail"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
+
+		obsMu.Lock()
+		require.Equal(t, 1, reconcileCalls)
+		obsMu.Unlock()
+		manager.mu.RLock()
+		require.Equal(t, sandboxStateRunning, manager.sandboxes["uid-a"].Phase)
+		manager.mu.RUnlock()
+		inspected, err = manager.InspectSandbox(&fastletapi.InspectSandboxRequest{Identity: snapshotIdentityFor("ckpt-prehandoff-fail").Sandbox})
+		require.NoError(t, err)
+		require.Empty(t, inspected.Sandbox.ActiveCheckpointUID)
+	})
+
+	t.Run("failed_checkpoint_delete_without_cancel_publishing_does_not_thaw_live_vm", func(t *testing.T) {
+		var obsMu sync.Mutex
+		currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+		reconcileCalls := 0
+
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				obs := currentObs
+				obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: obs,
+				}, nil
+			},
+			createSnapshotFn: func(_ context.Context, _ *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "firecracker VMM is paused"}
+				obsMu.Unlock()
+				return nil, errors.New("background upload failed after handoff")
+			},
+			reconcileFn: func(context.Context, fastletapi.SandboxIdentity) error {
+				obsMu.Lock()
+				reconcileCalls++
+				obsMu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-no-thaw",
+			Identity:       snapshotIdentityFor("ckpt-no-thaw").Sandbox,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-no-thaw"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseFailed, resp.Snapshot.Phase)
+
+		// CancelPublishing=false must never thaw a paused VM.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-no-thaw"),
+			CancelPublishing: false,
+		})
+		require.NoError(t, err)
+		obsMu.Lock()
+		require.Zero(t, reconcileCalls)
+		obsMu.Unlock()
+	})
+
+	t.Run("delete_snapshot_retains_task_and_returns_retryable_error_when_recovery_fails", func(t *testing.T) {
+		var obsMu sync.Mutex
+		currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+		reconcileErr := errors.New("transient firecracker api timeout")
+		deleteSnapCalls := 0
+
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				obs := currentObs
+				obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: obs,
+				}, nil
+			},
+			createSnapshotFn: func(_ context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "firecracker VMM is paused"}
+				obsMu.Unlock()
+				return &runtimecontract.SnapshotResult{
+					SnapshotID:     input.SnapshotID,
+					ManifestRef:    "oci://registry/ckpt@sha256:ccc",
+					ArtifactDigest: "sha256:ccc",
+					SizeBytes:      1024,
+					Mode:           fastletapi.SnapshotModeFull,
+				}, nil
+			},
+			deleteSnapshotFn: func(context.Context, string) error {
+				obsMu.Lock()
+				deleteSnapCalls++
+				obsMu.Unlock()
+				return nil
+			},
+			reconcileFn: func(context.Context, fastletapi.SandboxIdentity) error {
+				obsMu.Lock()
+				defer obsMu.Unlock()
+				if reconcileErr != nil {
+					return reconcileErr
+				}
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-retain",
+			Identity:       snapshotIdentityFor("ckpt-retain").Sandbox,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-retain"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+		_ = manager.GetSandboxStatuses(t.Context())
+
+		// First DeleteSnapshot fails ReconcileSandbox -> must return retryable error,
+		// retain task in m.snapshots, and skip artifact deletion.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-retain"),
+			CancelPublishing: true,
+		})
+		requireFastletCode(t, err, fastletapi.ErrorRuntimeUnavailable)
+		var fe *fastletapi.FastletError
+		require.ErrorAs(t, err, &fe)
+		require.True(t, fe.Retryable)
+		obsMu.Lock()
+		require.Zero(t, deleteSnapCalls)
+		reconcileErr = nil
+		obsMu.Unlock()
+
+		// Task is still inspectable and still reported as ActiveCheckpointUID.
+		obs, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-retain")})
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, obs.Snapshot.Phase)
+
+		// Retry succeeds once ReconcileSandbox recovers the VM.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-retain"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
+		obsMu.Lock()
+		require.Equal(t, 1, deleteSnapCalls)
+		obsMu.Unlock()
+		manager.mu.RLock()
+		require.Equal(t, sandboxStateRunning, manager.sandboxes["uid-a"].Phase)
+		manager.mu.RUnlock()
+	})
+
+	t.Run("worker_recovers_live_vm_when_cancel_publishing_races_with_nil_return", func(t *testing.T) {
+		var obsMu sync.Mutex
+		currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+		reconcileCalls := 0
+		inPush := make(chan struct{})
+		releasePush := make(chan struct{})
+
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				obs := currentObs
+				obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: obs,
+				}, nil
+			},
+			createSnapshotFn: func(ctx context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "firecracker VMM is paused"}
+				obsMu.Unlock()
+				if input.OnPublishing != nil {
+					input.OnPublishing(SnapshotPublishingInfo{
+						ManifestRef:     "oci://registry/ckpt@sha256:ddd",
+						ArtifactDigest:  "sha256:ddd",
+						SizeBytes:       1024,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+					})
+				}
+				close(inPush)
+				<-releasePush
+				<-ctx.Done()
+				// Simulate finishPublish returning nil right as CancelPublishing canceled ctx.
+				return &runtimecontract.SnapshotResult{
+					SnapshotID:     input.SnapshotID,
+					ManifestRef:    "oci://registry/ckpt@sha256:ddd",
+					ArtifactDigest: "sha256:ddd",
+					SizeBytes:      1024,
+					Mode:           fastletapi.SnapshotModeFull,
+				}, nil
+			},
+			reconcileFn: func(context.Context, fastletapi.SandboxIdentity) error {
+				obsMu.Lock()
+				reconcileCalls++
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+				obsMu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-race-ok",
+			Identity:       snapshotIdentityFor("ckpt-race-ok").Sandbox,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-race-ok"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+		<-inPush
+		_ = manager.GetSandboxStatuses(t.Context())
+
+		// CancelPublishing fires while upload is finalizing and returning nil.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-race-ok"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
+		close(releasePush)
+
+		require.Eventually(t, func() bool {
+			obs, inspErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-race-ok")})
+			return inspErr == nil && obs.Snapshot.Phase == fastletapi.SnapshotPhaseFailed
+		}, time.Second, 5*time.Millisecond)
+
+		obsMu.Lock()
+		require.Equal(t, 1, reconcileCalls)
+		obsMu.Unlock()
+		manager.mu.RLock()
+		require.Equal(t, sandboxStateRunning, manager.sandboxes["uid-a"].Phase)
+		manager.mu.RUnlock()
+	})
+
+	t.Run("concurrent_delete_and_new_capture_are_fenced_during_live_source_recovery", func(t *testing.T) {
+		var obsMu sync.Mutex
+		currentObs := runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+		reconcileCalls := 0
+		inReconcile := make(chan struct{})
+		releaseReconcile := make(chan struct{})
+
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				obs := currentObs
+				obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
+					Observation: obs,
+				}, nil
+			},
+			createSnapshotFn: func(_ context.Context, input *runtimecontract.SnapshotInput) (*runtimecontract.SnapshotResult, error) {
+				if input.SnapshotIdentity != nil && input.SnapshotIdentity.SnapshotUID == "ckpt-fence-old" {
+					obsMu.Lock()
+					currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown, Message: "firecracker VMM is paused"}
+					obsMu.Unlock()
+					return nil, errors.New("pre-handoff failure")
+				}
+				return &runtimecontract.SnapshotResult{
+					SnapshotID:     input.SnapshotID,
+					ManifestRef:    "oci://registry/ckpt@sha256:new",
+					ArtifactDigest: "sha256:new",
+					SizeBytes:      1024,
+					Mode:           fastletapi.SnapshotModeFull,
+				}, nil
+			},
+			reconcileFn: func(context.Context, fastletapi.SandboxIdentity) error {
+				obsMu.Lock()
+				reconcileCalls++
+				obsMu.Unlock()
+				close(inReconcile)
+				<-releaseReconcile
+				obsMu.Lock()
+				currentObs = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationRunningVerified}
+				obsMu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-fence",
+			Identity:       snapshotIdentityFor("ckpt-fence-old").Sandbox,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-fence-old"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseFailed, resp.Snapshot.Phase)
+
+		firstDeleteDone := make(chan error, 1)
+		go func() {
+			_, delErr := manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+				Identity:         snapshotIdentityFor("ckpt-fence-old"),
+				CancelPublishing: true,
+			})
+			firstDeleteDone <- delErr
+		}()
+
+		<-inReconcile
+
+		// Concurrent second DeleteSnapshot must be fenced with retryable ErrorInProgress.
+		_, secondErr := manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-fence-old"),
+			CancelPublishing: true,
+		})
+		requireFastletCode(t, secondErr, fastletapi.ErrorInProgress)
+
+		// New snapshot admission on the same sandbox must be fenced while old recovery runs.
+		_, newSnapErr := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-fence-new"))
+		requireFastletCode(t, newSnapErr, fastletapi.ErrorSnapshotInProgress)
+
+		close(releaseReconcile)
+		require.NoError(t, <-firstDeleteDone)
+
+		obsMu.Lock()
+		require.Equal(t, 1, reconcileCalls, "concurrent delete must never invoke a second ReconcileSandbox")
+		obsMu.Unlock()
+
+		// Once recovery completes and old task is removed, a fresh checkpoint is admitted cleanly.
+		nextResp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-fence-new"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, nextResp.Snapshot.Phase)
+	})
+
+	t.Run("active_checkpoint_uid_prioritizes_active_over_stale_failed_and_uses_scoped_reconcile", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			scopedTargets []string
+			unscopedCalls int
+		)
+		base := newSnapshotRuntime()
+		scopedRT := &scopedPauseRecoveryRuntime{
+			snapshotRuntime: base,
+			reconcileUnscoped: func(context.Context, fastletapi.SandboxIdentity) error {
+				mu.Lock()
+				unscopedCalls++
+				mu.Unlock()
+				return nil
+			},
+			reconcileScoped: func(_ context.Context, _ fastletapi.SandboxIdentity, checkpointID string) error {
+				mu.Lock()
+				scopedTargets = append(scopedTargets, checkpointID)
+				mu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: scopedRT,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    scopedRT,
+					LiveRecovery: scopedRT,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		sbID := snapshotIdentityFor("aaa-stale-failed").Sandbox
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-prio",
+			Identity:       sbID,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		// Seed a stale Failed checkpoint with lexicographically smaller UID and
+		// a newer active Publishing checkpoint on the same sandbox.
+		manager.mu.Lock()
+		manager.sandboxes[sbID.SandboxUID].Phase = sandboxStateRuntimeUnavailable
+		manager.snapshots["aaa-stale-failed"] = &snapshotTask{
+			identity:   snapshotIdentityFor("aaa-stale-failed"),
+			kind:       fastletapi.SnapshotKindCheckpoint,
+			snapshotID: "snap-aaa",
+			phase:      fastletapi.SnapshotPhaseFailed,
+			startedAt:  time.Now().Add(-time.Minute),
+		}
+		manager.snapshots["zzz-active-pub"] = &snapshotTask{
+			identity:   snapshotIdentityFor("zzz-active-pub"),
+			kind:       fastletapi.SnapshotKindCheckpoint,
+			snapshotID: "snap-zzz",
+			phase:      fastletapi.SnapshotPhasePublishing,
+			startedAt:  time.Now(),
+		}
+		active := manager.activeCheckpointUIDLocked(sbID)
+		manager.mu.Unlock()
+		require.Equal(t, "zzz-active-pub", active, "active Publishing task must take precedence over stale Failed task")
+
+		// Deleting the stale Failed task with CancelPublishing=true must invoke
+		// checkpoint-scoped ReconcileCheckpointPause("aaa-stale-failed"), never unscoped ReconcileSandbox.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("aaa-stale-failed"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
+		mu.Lock()
+		require.Zero(t, unscopedCalls)
+		require.Equal(t, []string{"aaa-stale-failed"}, scopedTargets)
+		mu.Unlock()
+	})
+
+	t.Run("recovered_publish_worker_recovers_source_when_canceled_mid_resume", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			scopedTargets []string
+		)
+		base := newSnapshotRuntime()
+		sbID := snapshotIdentityFor("ckpt-rec-cancel").Sandbox
+		resumeStarted := make(chan struct{})
+		releaseResume := make(chan struct{})
+		recRT := &scopedRecoveredPublishRuntime{
+			stubPublishRecovererRuntime: &stubPublishRecovererRuntime{
+				snapshotRuntime: base,
+				recovered: []RecoveredPublishingTask{{
+					Identity:        snapshotIdentityFor("ckpt-rec-cancel"),
+					SnapshotID:      "snap-rec-cancel",
+					Kind:            fastletapi.SnapshotKindCheckpoint,
+					Mode:            fastletapi.SnapshotModeFull,
+					LocalConsumable: true,
+					Result: SnapshotResult{
+						SnapshotID:     "snap-rec-cancel",
+						ManifestRef:    "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("f", 64),
+						ArtifactDigest: strings.Repeat("f", 64),
+						SizeBytes:      1024,
+						Mode:           fastletapi.SnapshotModeFull,
+					},
+				}},
+			},
+			recoveredSandboxes: []*runtimecontract.Sandbox{{
+				Config: fastletapi.RuntimeSandboxConfig{
+					Identity: sbID,
+					Desired:  fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+				},
+				Observation: runtimecontract.RuntimeObservation{
+					State: runtimecontract.ObservationUnknown,
+				},
+			}},
+			resumeFn: func(_ context.Context, _ string) (*SnapshotResult, error) {
+				close(resumeStarted)
+				<-releaseResume
+				// Race: ResumePublishingTask finishes with nil right after cancel fired.
+				return &SnapshotResult{
+					SnapshotID:     "snap-rec-cancel",
+					ManifestRef:    "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("f", 64),
+					ArtifactDigest: strings.Repeat("f", 64),
+					SizeBytes:      1024,
+					Mode:           fastletapi.SnapshotModeFull,
+				}, nil
+			},
+			reconcileScoped: func(_ context.Context, _ fastletapi.SandboxIdentity, checkpointID string) error {
+				mu.Lock()
+				scopedTargets = append(scopedTargets, checkpointID)
+				mu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: recRT,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:               recRT,
+					SnapshotPublishRecovery: recRT,
+					LiveRecovery:            recRT,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a", RecoverOnStart: true},
+		)
+		require.NoError(t, err)
+		require.NoError(t, manager.Recover(t.Context()))
+
+		<-resumeStarted
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("ckpt-rec-cancel"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
+		close(releaseResume)
+
+		require.Eventually(t, func() bool {
+			resp, inspectErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{
+				Identity: snapshotIdentityFor("ckpt-rec-cancel"),
+			})
+			return inspectErr == nil && resp.Snapshot != nil && resp.Snapshot.Phase == fastletapi.SnapshotPhaseFailed
+		}, 2*time.Second, 10*time.Millisecond, "canceled recovered publish worker must terminate as Failed even if upload raced with completion")
+
+		mu.Lock()
+		require.Equal(t, []string{"ckpt-rec-cancel"}, scopedTargets, "canceled recovered publish worker must recover the checkpoint-owned paused source")
+		mu.Unlock()
+	})
+
+	t.Run("observe_runtime_recovery_clears_fence_for_intentionally_paused_checkpoint", func(t *testing.T) {
+		var (
+			obsMu          sync.Mutex
+			reconcileCalls int
+			observed       = runtimecontract.RuntimeObservation{State: runtimecontract.ObservationUnknown}
+			recRequired    = false
+		)
+		sbID := snapshotIdentityFor("ckpt-paused-fence").Sandbox
+		rt := &fakeBackendRuntime{
+			inspectFn: func(_ context.Context, _ fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
+				obsMu.Lock()
+				defer obsMu.Unlock()
+				return &runtimecontract.Sandbox{
+					Config: fastletapi.RuntimeSandboxConfig{
+						Identity: sbID,
+						Desired:  fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+					},
+					Observation:      observed,
+					RecoveryRequired: recRequired,
+				}, nil
+			},
+			reconcileFn: func(context.Context, fastletapi.SandboxIdentity) error {
+				obsMu.Lock()
+				reconcileCalls++
+				obsMu.Unlock()
+				return nil
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rt,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:    rt,
+					LiveRecovery: rt,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-a"},
+		)
+		require.NoError(t, err)
+		_, err = manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID:      "req-create-paused-fence",
+			Identity:       sbID,
+			SpecGeneration: 1,
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "img:v1"},
+		})
+		require.NoError(t, err)
+
+		// Simulate startup recovery holding the intentionally paused VM fenced
+		// (RecoveryRequired=true, Phase=InfraPending) with its owner checkpoint
+		// task installed, followed by ReconcileSandbox clearing RecoveryRequired
+		// on the runtime while keeping the VM paused (ObservationUnknown).
+		manager.mu.Lock()
+		meta := manager.sandboxes[sbID.SandboxUID]
+		meta.Phase = sandboxStateInfraPending
+		meta.RecoveryRequired = true
+		meta.RuntimeMessage = "transient handle error"
+		manager.snapshots["ckpt-paused-fence"] = &snapshotTask{
+			identity:   snapshotIdentityFor("ckpt-paused-fence"),
+			kind:       fastletapi.SnapshotKindCheckpoint,
+			snapshotID: "snap-paused-fence",
+			phase:      fastletapi.SnapshotPhaseSucceeded,
+			startedAt:  time.Now(),
+		}
+		manager.mu.Unlock()
+
+		_, err = manager.observeRuntimeRecovery(t.Context(), sbID, true)
+		require.NoError(t, err)
+
+		manager.mu.Lock()
+		require.False(t, meta.RecoveryRequired, "observeRuntimeRecovery must clear RecoveryRequired once runtime clears it for an intentionally paused checkpoint")
+		require.Equal(t, sandboxStateRuntimeUnavailable, meta.Phase, "intentionally paused checkpoint VM must transition to RuntimeUnavailable, not InfraPending")
+		require.Empty(t, meta.RuntimeMessage)
+		manager.mu.Unlock()
+
+		obsMu.Lock()
+		require.Zero(t, reconcileCalls, "must not re-trigger startRuntimeRecovery once fence is cleared")
+		obsMu.Unlock()
+	})
+}
+
+type scopedPauseRecoveryRuntime struct {
+	*snapshotRuntime
+	reconcileUnscoped func(context.Context, fastletapi.SandboxIdentity) error
+	reconcileScoped   func(context.Context, fastletapi.SandboxIdentity, string) error
+}
+
+func (r *scopedPauseRecoveryRuntime) ReconcileSandbox(ctx context.Context, id fastletapi.SandboxIdentity) error {
+	if r.reconcileUnscoped != nil {
+		return r.reconcileUnscoped(ctx, id)
+	}
+	return nil
+}
+
+func (r *scopedPauseRecoveryRuntime) ReconcileCheckpointPause(ctx context.Context, id fastletapi.SandboxIdentity, checkpointID string) error {
+	if r.reconcileScoped != nil {
+		return r.reconcileScoped(ctx, id, checkpointID)
+	}
+	return nil
+}
+
+type scopedRecoveredPublishRuntime struct {
+	*stubPublishRecovererRuntime
+	recoveredSandboxes []*runtimecontract.Sandbox
+	resumeFn           func(context.Context, string) (*SnapshotResult, error)
+	reconcileScoped    func(context.Context, fastletapi.SandboxIdentity, string) error
+}
+
+func (r *scopedRecoveredPublishRuntime) Recover(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+	return r.recoveredSandboxes, nil
+}
+
+func (r *scopedRecoveredPublishRuntime) ResumePublishingTask(ctx context.Context, snapshotID string) (*SnapshotResult, error) {
+	if r.resumeFn != nil {
+		return r.resumeFn(ctx, snapshotID)
+	}
+	return r.stubPublishRecovererRuntime.ResumePublishingTask(ctx, snapshotID)
+}
+
+func (r *scopedRecoveredPublishRuntime) ReconcileSandbox(context.Context, fastletapi.SandboxIdentity) error {
+	return nil
+}
+
+func (r *scopedRecoveredPublishRuntime) ReconcileCheckpointPause(ctx context.Context, id fastletapi.SandboxIdentity, checkpointID string) error {
+	if r.reconcileScoped != nil {
+		return r.reconcileScoped(ctx, id, checkpointID)
+	}
+	return nil
+}

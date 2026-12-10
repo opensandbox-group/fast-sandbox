@@ -231,6 +231,22 @@ func ResolvedResourceAnnotations(policyHash string, resources *fastletapi.Resolv
 	}
 }
 
+// ValidateResolvedResourceAnnotations verifies that any previously recorded
+// resolved-resource annotations still match the newly resolved policy and
+// resources, rejecting post-assignment resource intent mutations (for example
+// patching spec.resources while a ResourceAware Sandbox is paused).
+func ValidateResolvedResourceAnnotations(sandbox *apiv1alpha2.Sandbox, policyHash string, resources *fastletapi.ResolvedSandboxResources) error {
+	if sandbox == nil || resources == nil || len(sandbox.Annotations) == 0 {
+		return nil
+	}
+	for name, want := range ResolvedResourceAnnotations(policyHash, resources) {
+		if got, recorded := sandbox.Annotations[name]; recorded && got != want {
+			return fmt.Errorf("Sandbox resource intent changed after assignment: annotation %s=%q, resolved value=%q", name, got, want)
+		}
+	}
+	return nil
+}
+
 // ProjectResolvedResourceAnnotations applies the canonical diagnostic
 // projection before a new Sandbox is persisted.
 func ProjectResolvedResourceAnnotations(sandbox *apiv1alpha2.Sandbox, policyHash string, resources *fastletapi.ResolvedSandboxResources) {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/auth"
 
@@ -23,8 +24,13 @@ import (
 
 const (
 	ociSnapshotRepositoryEnv          = "FAST_SANDBOX_OCI_SNAPSHOT_REPOSITORY"
+	ociMaxConcurrentUploadsEnv        = "FAST_SANDBOX_OCI_MAX_CONCURRENT_UPLOADS"
+	ociProvisionalCheckpointEnv       = "FAST_SANDBOX_OCI_PROVISIONAL_CHECKPOINT"
+	ociMaxConcurrentPacksEnv          = "FAST_SANDBOX_OCI_MAX_CONCURRENT_PACKS"
 	defaultMaxPublishingTasks         = 8
+	defaultMaxConcurrentOCIUploads    = 2
 	defaultMaxPublishingPinnedBytes   = 16 << 30
+	defaultMaxConcurrentPacks         = 2
 	defaultOCIPushRetryInitialBackoff = 2 * time.Second
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
 	defaultDetachedPublishTimeout     = 6 * time.Hour
@@ -35,6 +41,10 @@ const (
 	defaultNativePublishRetryMaxBackoff     = 30 * time.Second
 	publishTaskFileName                     = ".publish-task.json"
 	publishTaskRecordVersion                = 1
+	publishTaskStageProvisionalStaged       = "provisional_staged"
+	publishTaskStagePackedPinned            = "packed_pinned"
+	parentRootfsPinsDirName                 = ".parent-rootfs-pins"
+	publishingArtifactCorruptedReason       = "PublishingArtifactCorrupted"
 )
 
 type retainedPublishingPin struct {
@@ -43,9 +53,15 @@ type retainedPublishingPin struct {
 	timer   *time.Timer
 }
 
+type retainedPublishedHandle struct {
+	staging string
+	timer   *time.Timer
+}
+
 type persistedPublishTask struct {
 	Version                   int                               `json:"version"`
 	Provider                  string                            `json:"provider,omitempty"`
+	Stage                     string                            `json:"stage,omitempty"`
 	Identity                  fastletapi.SnapshotIdentity       `json:"identity"`
 	SnapshotID                string                            `json:"snapshotId"`
 	Kind                      fastletapi.SnapshotKind           `json:"kind"`
@@ -58,18 +74,137 @@ type persistedPublishTask struct {
 	SizeBytes                 int64                             `json:"sizeBytes"`
 	PinBytes                  int64                             `json:"pinBytes"`
 	ArtifactDigest            string                            `json:"artifactDigest"`
-	ManifestRef               string                            `json:"manifestRef,omitempty"`
+	ProvisionalRef            string                            `json:"provisionalRef,omitempty"`
+	ProvisionalDigest         string                            `json:"provisionalDigest,omitempty"`
+	ProvisionalWaitPush       bool                              `json:"provisionalWaitPush,omitempty"`
+	VMStatePath               string                            `json:"vmstatePath,omitempty"`
+	MemoryPath                string                            `json:"memoryPath,omitempty"`
 	ResourceLimits            *fastletapi.SandboxResourceVector `json:"resourceLimits,omitempty"`
-	Published                 *ocitemplate.PublishedCheckpoint  `json:"published"`
+	ManifestRef               string                            `json:"manifestRef,omitempty"`
+	NonLocal                  bool                              `json:"nonLocal,omitempty"`
+	Published                 *ocitemplate.PublishedCheckpoint  `json:"published,omitempty"`
 	PublishedRemotely         bool                              `json:"publishedRemotely,omitempty"`
+	FailedReason              string                            `json:"failedReason,omitempty"`
+	FailedMessage             string                            `json:"failedMessage,omitempty"`
 	DirtyCapture              *dirtyCaptureMeta                 `json:"dirtyCapture,omitempty"`
 	SnapfilesVirtualSizeBytes int64                             `json:"snapfilesVsizeBytes,omitempty"`
 }
 
+func isValidPersistedPublishTask(record *persistedPublishTask) bool {
+	if record == nil || record.SnapshotID == "" {
+		return false
+	}
+	if record.Provider == ArtifactProviderNative {
+		return true
+	}
+	if record.isProvisionalStaged() {
+		return true
+	}
+	if record.Published != nil {
+		return true
+	}
+	if record.FailedMessage != "" {
+		return true
+	}
+	return record.PublishedRemotely && record.ManifestRef != ""
+}
+
+func persistedPublishManifestRef(record *persistedPublishTask) string {
+	if record == nil {
+		return ""
+	}
+	if record.ManifestRef != "" {
+		return record.ManifestRef
+	}
+	if record.Published != nil {
+		return record.Published.Reference
+	}
+	return ""
+}
+
+func checkpointHandleMatchesID(record *persistedPublishTask, checkpointID string) bool {
+	if record == nil || checkpointID == "" {
+		return false
+	}
+	if record.Identity.SnapshotUID != "" {
+		return record.Identity.SnapshotUID == checkpointID
+	}
+	return record.SnapshotID == checkpointID
+}
+
+func checkpointHandleMatchesSandbox(recordIdentity, target fastletapi.SandboxIdentity) bool {
+	if recordIdentity.SandboxUID == "" || recordIdentity.SandboxUID != target.SandboxUID {
+		return false
+	}
+	if recordIdentity.Namespace != "" && target.Namespace != "" && recordIdentity.Namespace != target.Namespace {
+		return false
+	}
+	if recordIdentity.Name != "" && target.Name != "" && recordIdentity.Name != target.Name {
+		return false
+	}
+	if recordIdentity.InstanceGeneration != 0 && target.InstanceGeneration != 0 && recordIdentity.InstanceGeneration != target.InstanceGeneration {
+		return false
+	}
+	if recordIdentity.RuntimeInstanceID != "" && target.RuntimeInstanceID != "" && recordIdentity.RuntimeInstanceID != target.RuntimeInstanceID {
+		return false
+	}
+	if recordIdentity.AssignmentAttempt != 0 && target.AssignmentAttempt != 0 && recordIdentity.AssignmentAttempt != target.AssignmentAttempt {
+		return false
+	}
+	if recordIdentity.FastletPodUID != "" && target.FastletPodUID != "" && recordIdentity.FastletPodUID != target.FastletPodUID {
+		return false
+	}
+	return true
+}
+
+func (r persistedPublishTask) isProvisionalStaged() bool {
+	return r.Stage == publishTaskStageProvisionalStaged
+}
+
+func provisionalCheckpointEnabled() bool {
+	raw := strings.TrimSpace(os.Getenv(ociProvisionalCheckpointEnv))
+	if raw == "" {
+		return true
+	}
+	return !strings.EqualFold(raw, "false") && raw != "0"
+}
+
+func provisionalCheckpointRef(podUID, destination string) string {
+	return ocitemplate.ProvisionalCheckpointRef(podUID, destination)
+}
+
+func isProvisionalOCICheckpointRef(ref string) bool {
+	return ocitemplate.IsProvisionalCheckpointRef(ref)
+}
+
+func isOCICheckpointOrTemplateRef(ref string) bool {
+	return strings.HasPrefix(ref, ocitemplate.Prefix) || isProvisionalOCICheckpointRef(ref)
+}
+
+func parseProvisionalOCICheckpointRef(ref string) (podUID, snapshotID string, ok bool) {
+	podUID, _, snapshotID, ok = ocitemplate.ParseProvisionalCheckpointRef(ref)
+	if !ok || validateSandboxID(snapshotID) != nil {
+		return "", "", false
+	}
+	return podUID, snapshotID, true
+}
+
+func validateProvisionalOCICheckpointRef(ref, sum string) error {
+	if _, _, ok := parseProvisionalOCICheckpointRef(ref); !ok {
+		return fmt.Errorf("invalid provisional OCI checkpoint reference %q", ref)
+	}
+	expected := digest.Digest("sha256:" + normalizeSHA256Hex(sum))
+	if err := expected.Validate(); err != nil {
+		return fmt.Errorf("invalid provisional OCI checkpoint digest: %w", err)
+	}
+	return nil
+}
+
 type recoveredOCIPublish struct {
-	staging string
-	record  persistedPublishTask
-	release func()
+	staging          string
+	record           persistedPublishTask
+	budget           *pinBudgetReservation
+	provisionalEntry *provisionalPackEntry
 }
 
 func checkpointDestination(repository, id string) (string, error) {
@@ -367,6 +502,9 @@ func reclaimCheckpointBlobsWith(
 }
 
 func verifyRecoveredPublishStaging(stateRoot, staging string, record *persistedPublishTask) (missingReason string, transientErr error) {
+	if record == nil || record.Published == nil {
+		return "missing published metadata in persisted publish task", nil
+	}
 	artifactsDir := filepath.Join(staging, "artifacts", "snapshot_"+record.SnapshotID)
 	requiredFiles := []string{
 		filepath.Join(staging, snapshotManifestName),
@@ -409,6 +547,41 @@ func verifyRecoveredPublishStaging(stateRoot, staging string, record *persistedP
 			return "", err
 		}
 		return fmt.Sprintf("required local blob %s is missing from local cache and staging", rawDigest), nil
+	}
+	return "", nil
+}
+
+func verifyRecoveredProvisionalStaging(staging string, record *persistedPublishTask) (missingReason string, transientErr error) {
+	vmstatePath := record.VMStatePath
+	if vmstatePath == "" {
+		vmstatePath = filepath.Join(staging, vmstateSnapshotName)
+	}
+	memoryPath := record.MemoryPath
+	if memoryPath == "" {
+		memoryPath = filepath.Join(staging, memorySnapshotName)
+	}
+	requiredFiles := []struct {
+		label string
+		path  string
+	}{
+		{label: snapshotManifestName, path: filepath.Join(staging, snapshotManifestName)},
+		{label: ocitemplate.RootfsUpperName, path: filepath.Join(staging, ocitemplate.RootfsUpperName)},
+		{label: ocitemplate.UpperDataName, path: filepath.Join(staging, ocitemplate.UpperDataName)},
+		{label: ocitemplate.UpperIndexName, path: filepath.Join(staging, ocitemplate.UpperIndexName)},
+		{label: vmstateSnapshotName, path: vmstatePath},
+		{label: memorySnapshotName, path: memoryPath},
+	}
+	for _, entry := range requiredFiles {
+		info, err := os.Stat(entry.path)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Sprintf("missing staged provisional file %s", entry.label), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Sprintf("staged provisional file %s is not a regular file", entry.label), nil
+		}
 	}
 	return "", nil
 }

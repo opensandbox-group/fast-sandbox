@@ -109,6 +109,8 @@ const (
 	maxPlannedUpgradeSurge = 1
 )
 
+const sandboxPoolRefIndex = "spec.poolRef"
+
 const (
 	// poolLabelKey labels platform-owned Fastlet Pods and derived objects with their owning SandboxPool.
 	poolLabelKey = "fast-sandbox.io/pool"
@@ -204,7 +206,11 @@ func (r *SandboxPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.updatePoolCondition(ctx, &pool, runtimeCondition); err != nil {
 		return ctrl.Result{}, err
 	}
-	demand, err := r.observePoolDemand(ctx, &pool, fastlets.active)
+	observeDemand := r.observePoolDemand
+	if r.resourceAwarePoolScaling(&pool) {
+		observeDemand = r.observeCachedPoolDemand
+	}
+	demand, err := observeDemand(ctx, &pool, fastlets.active)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -448,19 +454,34 @@ type poolDemand struct {
 	pendingCount         int32
 }
 
+func (r *SandboxPoolReconciler) resourceAwarePoolScaling(pool *apiv1alpha2.SandboxPool) bool {
+	return pool.Spec.SandboxResources.ResourceMode() == apiv1alpha2.SandboxResourceModeResourceAware && !r.DisableResourceAwarePoolScaling
+}
+
 func (r *SandboxPoolReconciler) observePoolDemand(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) (poolDemand, error) {
-	var allSandboxes apiv1alpha2.SandboxList
-	if err := r.durableReader().List(ctx, &allSandboxes, client.InNamespace(pool.Namespace)); err != nil {
+	var sandboxes apiv1alpha2.SandboxList
+	if err := r.durableReader().List(ctx, &sandboxes, client.InNamespace(pool.Namespace)); err != nil {
 		return poolDemand{}, err
 	}
-	resourceAware := pool.Spec.SandboxResources.ResourceMode() == apiv1alpha2.SandboxResourceModeResourceAware
+	return r.calculatePoolDemand(ctx, pool, pods, sandboxes.Items)
+}
+
+func (r *SandboxPoolReconciler) observeCachedPoolDemand(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod) (poolDemand, error) {
+	var sandboxes apiv1alpha2.SandboxList
+	if err := r.List(ctx, &sandboxes, client.InNamespace(pool.Namespace), client.MatchingFields{sandboxPoolRefIndex: pool.Name}); err != nil {
+		return poolDemand{}, err
+	}
+	return r.calculatePoolDemand(ctx, pool, pods, sandboxes.Items)
+}
+
+func (r *SandboxPoolReconciler) calculatePoolDemand(ctx context.Context, pool *apiv1alpha2.SandboxPool, pods []corev1.Pod, sandboxes []apiv1alpha2.Sandbox) (poolDemand, error) {
 	now := r.now()
 	demand := poolDemand{
-		sandboxes:            allSandboxes.Items,
+		sandboxes:            sandboxes,
 		observedFastlets:     resourceFastletsForPoolChildren(r.Registry, pool, pods),
 		blockedNodes:         make(map[string]struct{}),
 		observedAt:           now,
-		resourceAwareScaling: resourceAware && !r.DisableResourceAwarePoolScaling,
+		resourceAwareScaling: r.resourceAwarePoolScaling(pool),
 	}
 	if r.Registry != nil {
 		demand.blockedNodes = placement.FreshHostMemoryPressureNodes(
@@ -1142,7 +1163,7 @@ func legacyDrainResponse(response *fastletapi.SetDrainingResponse) bool {
 
 func drainResponseEmpty(response *fastletapi.SetDrainingResponse, requireResources bool) bool {
 	return response != nil && response.Draining && response.RuntimeReady && !response.Recovering &&
-		response.ActivePublishingTasks == 0 &&
+		response.ActivePublishingTasks == 0 && response.ActiveReapingTasks == 0 &&
 		admissionSnapshotEmpty(response.Admission, requireResources)
 }
 
@@ -3042,7 +3063,17 @@ func (r *SandboxPoolReconciler) preserveImagePullSecrets(ctx context.Context, po
 	return nil
 }
 
+func sandboxPoolRefIndexValues(obj client.Object) []string {
+	if sandbox, ok := obj.(*apiv1alpha2.Sandbox); ok && sandbox.Spec.PoolRef != "" {
+		return []string{sandbox.Spec.PoolRef}
+	}
+	return nil
+}
+
 func (r *SandboxPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &apiv1alpha2.Sandbox{}, sandboxPoolRefIndex, sandboxPoolRefIndexValues); err != nil {
+		return fmt.Errorf("index Sandboxes by Pool reference: %w", err)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&apiv1alpha2.SandboxPool{}).
 		Owns(&corev1.Pod{}).

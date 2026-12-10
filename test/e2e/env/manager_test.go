@@ -773,6 +773,91 @@ func TestManagerEnsureWrapsCommandFailure(t *testing.T) {
 	}
 }
 
+func TestManagerEnsureIgnoresSkipEnsureEnvVar(t *testing.T) {
+	t.Setenv(skipEnsureEnvVar, "1")
+	runner := &fakeRunner{
+		outputs: map[string]string{
+			commandKey("kind", "get", "clusters"): "fsb-e2e-basic\n",
+		},
+		errs: map[string]error{},
+	}
+	manager, err := NewManager(ProfileBasic,
+		WithRunner(runner),
+		WithRootDir("/repo"),
+		WithHostOS("linux"),
+	)
+	if err != nil {
+		t.Fatalf("NewManager returned error: %v", err)
+	}
+	if err := manager.Ensure(context.Background()); err != nil {
+		t.Fatalf("Ensure returned error: %v", err)
+	}
+	assertCommand(t, runner.commands, "make", "images", "COMPONENT=core")
+	assertCommand(t, runner.commands, "kubectl", "apply", "-k", "config/crd")
+}
+
+func TestRequireSkipsProvisioningWhenConfigured(t *testing.T) {
+	t.Setenv(skipEnsureEnvVar, "1")
+	requiredEnvMu.Lock()
+	saved := requiredEnvByProf
+	requiredEnvByProf = map[Profile]*Manager{}
+	requiredEnvMu.Unlock()
+	t.Cleanup(func() {
+		requiredEnvMu.Lock()
+		requiredEnvByProf = saved
+		requiredEnvMu.Unlock()
+	})
+
+	runner := &fakeRunner{
+		outputs: map[string]string{},
+		errs:    map[string]error{},
+	}
+	requireWithOptions(t, ProfileBasic,
+		WithRunner(runner),
+		WithRootDir("/repo"),
+		WithHostOS("linux"),
+	)
+	if len(runner.commands) != 1 {
+		t.Fatalf("expected only kubectl use-context command, got %#v", runner.commands)
+	}
+	assertCommand(t, runner.commands, "kubectl", "config", "use-context", "kind-fsb-e2e-basic")
+}
+
+func TestRequireCachedProfileReselectsKubeContext(t *testing.T) {
+	t.Setenv(skipEnsureEnvVar, "1")
+	requiredEnvMu.Lock()
+	saved := requiredEnvByProf
+	requiredEnvByProf = map[Profile]*Manager{}
+	requiredEnvMu.Unlock()
+	t.Cleanup(func() {
+		requiredEnvMu.Lock()
+		requiredEnvByProf = saved
+		requiredEnvMu.Unlock()
+	})
+
+	runner := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
+	opts := []Option{WithRunner(runner), WithRootDir("/repo"), WithHostOS("linux")}
+
+	requireWithOptions(t, ProfileGVisor, opts...)
+	requireWithOptions(t, ProfileBasic, opts...)
+	requireWithOptions(t, ProfileGVisor, opts...)
+
+	if len(runner.commands) != 3 {
+		t.Fatalf("expected 3 context selections across interleaved Require calls, got %#v", runner.commands)
+	}
+	want := []string{
+		commandKey("kubectl", "config", "use-context", "kind-fsb-e2e-gvisor"),
+		commandKey("kubectl", "config", "use-context", "kind-fsb-e2e-basic"),
+		commandKey("kubectl", "config", "use-context", "kind-fsb-e2e-gvisor"),
+	}
+	for i, wantCmd := range want {
+		gotCmd := commandKey(runner.commands[i].name, runner.commands[i].args...)
+		if gotCmd != wantCmd {
+			t.Fatalf("command[%d] = %q, want %q", i, gotCmd, wantCmd)
+		}
+	}
+}
+
 func commandKey(name string, args ...string) string {
 	return strings.Join(append([]string{name}, args...), " ")
 }

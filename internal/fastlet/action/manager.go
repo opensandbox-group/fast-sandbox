@@ -293,16 +293,17 @@ type HookCheckpoint struct {
 }
 
 type bindingState struct {
-	status            fastletapi.ActionBindingStatus
-	input             string
-	sensitiveInput    string
-	digest            string
-	appliedGeneration int64
-	attachmentID      string
-	handlerInstanceID string
-	appliedHooks      map[actionapi.LifecycleHook]int64
-	terminalFailed    bool
-	readyMessage      string
+	status              fastletapi.ActionBindingStatus
+	input               string
+	sensitiveInput      string
+	digest              string
+	appliedGeneration   int64
+	deliveredGeneration int64
+	attachmentID        string
+	handlerInstanceID   string
+	appliedHooks        map[actionapi.LifecycleHook]int64
+	terminalFailed      bool
+	readyMessage        string
 }
 
 type sandboxState struct {
@@ -425,6 +426,22 @@ func (m *Manager) APIVersion() string {
 		return actionapi.APIVersion
 	}
 	return m.apiVersion
+}
+
+// HasHooklessExecHandler reports whether any of the named Handlers is an exec
+// Handler with no subscribed lifecycle Hooks. Such Handlers run their command
+// immediately during SetBinding and therefore must wait until the runtime is
+// ready rather than overlapping with VMM or container startup.
+func (m *Manager) HasHooklessExecHandler(handlerNames []string) bool {
+	if m == nil {
+		return false
+	}
+	for _, name := range handlerNames {
+		if handler, found := m.byName[name]; found && handler.Exec != nil && len(handler.Hooks) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) SetChangeNotifier(notify func(string)) {
@@ -1041,28 +1058,47 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 		binding = &bindingState{status: fastletapi.ActionBindingStatus{Handler: handlerName}, appliedHooks: make(map[actionapi.LifecycleHook]int64)}
 		state.bindings[handlerName] = binding
 	}
-	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
-	binding.status.ObservedSpecGeneration = generation
-	binding.status.DesiredInputDigest = digest
-	state.mu.Unlock()
 	if err != nil {
-		state.mu.Lock()
+		binding.status.ObservedSpecGeneration = generation
+		binding.status.DesiredInputDigest = digest
 		setBindingStatus(binding, apiv1alpha2.ActionFailed, err.Error())
 		state.mu.Unlock()
 		return err
 	}
+	// Skip redundant SET_BINDING when only Sandbox.metadata.generation advanced
+	// (e.g. spec.expireTime renew) while digest, attachment, and handler
+	// incarnation are unchanged and all subscribed hooks are already applied.
+	if input != nil && binding.appliedGeneration > 0 &&
+		binding.digest == digest &&
+		binding.attachmentID == attachment.ID &&
+		binding.handlerInstanceID == instanceID &&
+		allSubscribedHooksAppliedLocked(state, handler, binding) &&
+		!state.terminating && state.desiredGeneration == generation && state.attachment.ID == attachment.ID {
+		binding.status.ObservedSpecGeneration = generation
+		binding.appliedGeneration = generation
+		m.refreshBindingStatusLocked(state, handlerName, binding)
+		state.mu.Unlock()
+		return nil
+	}
+	// Invalidate the cached digest before dispatching Invoke so an unconfirmed
+	// or obsolete-revision SET_BINDING cannot leave a stale digest that would
+	// cause a subsequent rollback to skip its corrective SET_BINDING.
+	binding.digest = ""
+	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
+	binding.status.ObservedSpecGeneration = generation
+	binding.status.DesiredInputDigest = digest
+	state.mu.Unlock()
 	request := buildRequest(actionapi.OperationSetBinding, stableInvocationID(actionapi.OperationSetBinding, handlerName, instanceID, generation, attachment, digest, ""), generation, attachment)
 	request.Binding = &actionapi.BindingPayload{Input: input}
 	invokeStarted := time.Now()
 	invokeErr := m.caller.Invoke(ctx, handler.TargetHTTPPort, request)
-	klog.Infof("fastlet action invoke: sandbox=%s op=set_binding handler=%s gen=%d took=%dms result=%s",
-		attachment.SandboxUID, handlerName, generation, time.Since(invokeStarted).Milliseconds(),
-		func() string {
-			if invokeErr != nil {
-				return "err:" + invokeErr.Error()
-			}
-			return "ok"
-		}())
+	if invokeErr != nil {
+		klog.Infof("fastlet action invoke: sandbox=%s op=set_binding handler=%s gen=%d took=%dms result=err:%v",
+			attachment.SandboxUID, handlerName, generation, time.Since(invokeStarted).Milliseconds(), invokeErr)
+	} else {
+		klog.V(2).Infof("fastlet action invoke: sandbox=%s op=set_binding handler=%s gen=%d took=%dms result=ok",
+			attachment.SandboxUID, handlerName, generation, time.Since(invokeStarted).Milliseconds())
+	}
 	if invokeErr != nil {
 		state.mu.Lock()
 		setBindingStatus(binding, apiv1alpha2.ActionFailed, invokeErr.Error())
@@ -1087,6 +1123,7 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	}
 	binding.digest = digest
 	binding.appliedGeneration = generation
+	binding.deliveredGeneration = generation
 	binding.attachmentID = attachment.ID
 	binding.handlerInstanceID = instanceID
 	binding.status.AppliedInputDigest = digest
@@ -1119,21 +1156,24 @@ func (m *Manager) invokeHook(ctx context.Context, state *sandboxState, handlerNa
 		state.mu.Unlock()
 		return errors.New("SetBinding is not current for lifecycle Hook")
 	}
+	hookGen := binding.deliveredGeneration
+	if hookGen <= 0 {
+		hookGen = generation
+	}
 	setBindingStatus(binding, apiv1alpha2.ActionApplying, "")
 	state.mu.Unlock()
 	extra := fmt.Sprintf("%s/%d", checkpoint.Name, checkpoint.Sequence)
-	request := buildRequest(actionapi.OperationLifecycleHook, stableInvocationID(actionapi.OperationLifecycleHook, handlerName, instanceID, generation, attachment, binding.digest, extra), generation, attachment)
+	request := buildRequest(actionapi.OperationLifecycleHook, stableInvocationID(actionapi.OperationLifecycleHook, handlerName, instanceID, hookGen, attachment, binding.digest, extra), hookGen, attachment)
 	request.Hook = &actionapi.LifecycleHookPayload{Name: checkpoint.Name, Sequence: checkpoint.Sequence}
 	invokeStarted := time.Now()
 	invokeErr := m.caller.Invoke(ctx, handler.TargetHTTPPort, request)
-	klog.Infof("fastlet action invoke: sandbox=%s op=hook handler=%s hook=%s/%d gen=%d took=%dms result=%s",
-		attachment.SandboxUID, handlerName, checkpoint.Name, checkpoint.Sequence, generation, time.Since(invokeStarted).Milliseconds(),
-		func() string {
-			if invokeErr != nil {
-				return "err:" + invokeErr.Error()
-			}
-			return "ok"
-		}())
+	if invokeErr != nil {
+		klog.Infof("fastlet action invoke: sandbox=%s op=hook handler=%s hook=%s/%d gen=%d took=%dms result=err:%v",
+			attachment.SandboxUID, handlerName, checkpoint.Name, checkpoint.Sequence, generation, time.Since(invokeStarted).Milliseconds(), invokeErr)
+	} else {
+		klog.V(2).Infof("fastlet action invoke: sandbox=%s op=hook handler=%s hook=%s/%d gen=%d took=%dms result=ok",
+			attachment.SandboxUID, handlerName, checkpoint.Name, checkpoint.Sequence, generation, time.Since(invokeStarted).Milliseconds())
+	}
 	if invokeErr != nil {
 		state.mu.Lock()
 		setBindingStatus(binding, apiv1alpha2.ActionFailed, invokeErr.Error())
@@ -1745,6 +1785,22 @@ func (m *Manager) subscribes(handlerName string, hook actionapi.LifecycleHook) b
 		}
 	}
 	return false
+}
+
+func allSubscribedHooksAppliedLocked(state *sandboxState, handler apiv1alpha2.ActionHandler, binding *bindingState) bool {
+	for _, hook := range handler.Hooks {
+		if binding.appliedHooks[actionapi.LifecycleHook(hook)] <= 0 {
+			return false
+		}
+	}
+	for _, checkpoint := range state.reachedHooks {
+		for _, hook := range handler.Hooks {
+			if string(hook) == string(checkpoint.Name) && binding.appliedHooks[checkpoint.Name] < checkpoint.Sequence {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (m *Manager) refreshBindingStatusLocked(state *sandboxState, handlerName string, binding *bindingState) {

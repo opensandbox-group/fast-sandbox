@@ -86,11 +86,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if resetPending(&sandbox) {
 		return r.reconcileReset(ctx, orchestrator, &sandbox)
 	}
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
-	}
-	if expirationPending(&sandbox, now) {
+	if expirationPending(&sandbox, r.now()) {
 		return r.reconcileExpiration(ctx, orchestrator, &sandbox)
 	}
 	if terminalRuntimeFailureRecorded(&sandbox) {
@@ -107,11 +103,17 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing && sandbox.Status.Runtime.Checkpoint != nil {
 		return r.releasePausedRuntime(ctx, orchestrator, &sandbox, sandbox.Status.Runtime.Checkpoint.CheckpointID)
 	}
+	if orchestrator.FastPathResumeActive(request.NamespacedName) {
+		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+	}
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused {
 		if released, relErr := r.releaseSatisfiedPlacementAffinity(ctx, &sandbox); relErr != nil {
 			return ctrl.Result{}, relErr
 		} else {
 			sandbox = *released
+		}
+		if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused || sandbox.DeletionTimestamp != nil || resetPending(&sandbox) {
+			return ctrl.Result{Requeue: true}, nil
 		}
 		return r.reconcilePause(ctx, orchestrator, &sandbox)
 	}
@@ -353,7 +355,7 @@ func (r *SandboxReconciler) handleEnsureAffinityRejection(ctx context.Context, o
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			assigned = probed
 			publishingResume = false
@@ -403,7 +405,7 @@ func (r *SandboxReconciler) handlePublishingLocalArtifactUnavailable(ctx context
 	case publishingProbePromoted:
 		return ctrl.Result{Requeue: true}, nil
 	case publishingProbeLost:
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+		return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 	}
 	lost, podErr := r.checkpointPodLost(ctx, assigned)
 	if podErr != nil {
@@ -440,7 +442,7 @@ func (r *SandboxReconciler) handleEnsurePodLost(ctx context.Context, orchestrato
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
 		case publishingProbePromoted:
 			sandbox = probed
 		default:
@@ -463,7 +465,7 @@ func (r *SandboxReconciler) handleEnsureAssignedUnavailable(ctx context.Context,
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -500,7 +502,7 @@ func (r *SandboxReconciler) handleEnsureExplicitReschedule(ctx context.Context, 
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			assigned = probed
 			publishingResume = false
@@ -547,6 +549,19 @@ func (r *SandboxReconciler) handleEnsureRuntimeError(ctx context.Context, orches
 	}
 	if explicitReschedule(err) {
 		return r.handleEnsureExplicitReschedule(ctx, orchestrator, assigned, err)
+	}
+	// If a FastPath resume tombstoned its rejected assignment on Fastlet and
+	// exited before clearing AnnotationAssignment, ClearAssignment advances the
+	// consumed fences so the next reconcile restores the checkpoint on a fresh
+	// tuple instead of retrying the tombstoned identity forever.
+	var fenced *fastletapi.FastletError
+	if errors.As(err, &fenced) && fenced.Code == fastletapi.ErrorGenerationFenced &&
+		assigned.Status.Runtime.State != apiv1alpha2.RuntimeReady &&
+		orchestration.ResumeCheckpoint(assigned) != nil {
+		if _, clearErr := orchestrator.ClearAssignment(ctx, assigned, false); clearErr != nil {
+			return ctrl.Result{}, clearErr
+		}
+		return ctrl.Result{Requeue: true}, nil
 	}
 	var failure *fastletapi.FastletError
 	if errors.As(err, &failure) && failure.Code == fastletapi.ErrorInProgress {
@@ -605,7 +620,7 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
 		case publishingProbePromoted:
 			sandbox = probed
 		}
@@ -668,8 +683,24 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 			return ctrl.Result{Requeue: true}, nil
 		}
 	} else {
-		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) {
+		if orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(assigned)) ||
+			orchestrator.FastPathResumeActive(client.ObjectKeyFromObject(assigned)) {
 			return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+		}
+		if isSupersededDetachedCheckpoint(assigned, observed.ActiveCheckpointUID) {
+			if handled, recErr := r.reconcileDetachedPauseCheckpoint(ctx, orchestrator, assigned, observed.ActiveCheckpointUID); recErr != nil {
+				return ctrl.Result{}, recErr
+			} else if handled {
+				return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+			}
+		}
+		if orchestration.MatchesActivePauseAttempt(assigned, observed.ActiveCheckpointUID) {
+			// A timed-out FastPath PauseSandbox (including one whose generation
+			// advanced via a benign spec update such as extending expireTime) can
+			// leave CR status Pending/Creating while the live source is paused
+			// under the active pause attempt. Observe that task directly instead
+			// of looping in reconcileEnsure or canceling it.
+			return r.observePauseForCheckpoint(ctx, orchestrator, assigned, observed.ActiveCheckpointUID)
 		}
 		var prevPublishingCheckpoint *apiv1alpha2.CheckpointStatus
 		if observed.Runtime.State == fastletapi.RuntimeStateReady {
@@ -693,6 +724,98 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+}
+
+func (r *SandboxReconciler) durableClient(orchestrator *orchestration.Orchestrator) client.Client {
+	if orchestrator != nil && orchestrator.Client != nil {
+		return orchestrator.Client
+	}
+	return r.Client
+}
+
+// isSupersededDetachedCheckpoint reports whether checkpointUID on the live
+// runtime belongs to a canceled or superseded pause attempt rather than the
+// current durable pause intent.
+func isSupersededDetachedCheckpoint(current *apiv1alpha2.Sandbox, checkpointUID string) bool {
+	if current == nil || checkpointUID == "" || current.DeletionTimestamp != nil || current.Status.Runtime.Checkpoint != nil {
+		return false
+	}
+	if current.Spec.State != apiv1alpha2.SandboxStatePaused {
+		return true
+	}
+	return !orchestration.MatchesActivePauseAttempt(current, checkpointUID)
+}
+
+// reconcileDetachedPauseCheckpoint cancels and recovers a detached
+// SnapshotKindCheckpoint task from a canceled or superseded pause epoch
+// without touching the current pause's own checkpoint task. Before authorizing
+// Fastlet to thaw the source VM, it ensures status.runtime.pauseAttempt has
+// moved past checkpointUID via an uncached Status CAS so no concurrent or
+// ABA-stalled FastPath PauseSandbox RPC can commit the canceled checkpoint
+// after the source resumes.
+func (r *SandboxReconciler) reconcileDetachedPauseCheckpoint(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	assigned *apiv1alpha2.Sandbox,
+	checkpointUID string,
+) (bool, error) {
+	fenced, err := r.commitDetachedCheckpointAbandonment(ctx, orchestrator, assigned, checkpointUID)
+	if err != nil {
+		return false, err
+	}
+	if !fenced {
+		return false, nil
+	}
+	if err := orchestrator.DeleteCheckpointWithCancel(ctx, assigned, checkpointUID, true); err != nil {
+		var failure *fastletapi.FastletError
+		if errors.As(err, &failure) && failure.Code == fastletapi.ErrorNotFound {
+			return false, nil
+		}
+		klog.FromContext(ctx).V(2).Info("detached pause checkpoint cleanup pending; retrying",
+			"sandbox", assigned.Name, "checkpointID", checkpointUID, "err", err.Error())
+		return true, nil
+	}
+	klog.FromContext(ctx).Info("canceled or recovered detached pause checkpoint for running sandbox",
+		"sandbox", assigned.Name, "checkpointID", checkpointUID)
+	return true, nil
+}
+
+func (r *SandboxReconciler) commitDetachedCheckpointAbandonment(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	assigned *apiv1alpha2.Sandbox,
+	checkpointUID string,
+) (bool, error) {
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(assigned)
+	fenced := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				fenced = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != assigned.UID || !isSupersededDetachedCheckpoint(&current, checkpointUID) {
+			fenced = false
+			return nil
+		}
+		// Only advance PauseAttempt (and write status) if checkpointUID could
+		// still match current's PauseAttempt epoch. Skipping redundant writes
+		// once already fenced prevents Status().Update watch hot loops while a
+		// detached checkpoint is still Creating.
+		if current.Status.Runtime.PauseAttempt == 0 || orchestration.MatchesPauseAttemptEpoch(&current, checkpointUID) {
+			bumpPauseAttempt(&current.Status.Runtime)
+			if err := durable.Status().Update(ctx, &current); err != nil {
+				return err
+			}
+		}
+		fenced = true
+		return nil
+	})
+	return fenced, err
 }
 
 // patchEnsureObservedStatus projects a live Fastlet observation only while the
@@ -996,47 +1119,25 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 }
 
 func (r *SandboxReconciler) reconcileExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	var fresh apiv1alpha2.Sandbox
+	if err := durable.Get(ctx, key, &fresh); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if fresh.UID != sandbox.UID || fresh.DeletionTimestamp != nil || !expirationPending(&fresh, r.now()) {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	sandbox = &fresh
 	var prevPublishing *apiv1alpha2.CheckpointStatus
 	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
 		prevPublishing = sandbox.Status.Runtime.Checkpoint.DeepCopy()
 	}
-	done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
-	if err != nil || !done {
-		return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
+	if envErr != nil {
+		return ctrl.Result{}, envErr
 	}
-	if sandbox.Status.Placement.FastletName != "" {
-		cleared, err := orchestrator.ClearAssignment(ctx, sandbox, true)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		sandbox = cleared
-	}
-	err = r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		// An expired Sandbox is terminal: a recorded checkpoint cannot be
-		// resumed any more. Store objects stay for store-lifecycle GC.
-		status.Runtime.Checkpoint = nil
-		status.Runtime.PauseAttempt = 0
-		setControllerStates(status, apiv1alpha2.RuntimeStopped, apiv1alpha2.DataPlaneUnavailable, "Sandbox desired lifetime expired")
-		setSandboxReadyCondition(status, sandbox.Generation, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
-	})
-	if err == nil && prevPublishing != nil {
-		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)
-	}
-	return ctrl.Result{}, err
-}
-
-func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
-	if released, relErr := r.releaseSatisfiedPlacementAffinity(ctx, sandbox); relErr != nil {
-		return ctrl.Result{}, relErr
-	} else {
-		sandbox = released
-	}
-	var prevPublishing *apiv1alpha2.CheckpointStatus
-	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
-		prevPublishing = sandbox.Status.Runtime.Checkpoint.DeepCopy()
-	}
-	if sandbox.Status.Placement.FastletName != "" {
+	if envelope != nil || sandbox.Status.Placement.FastletName != "" {
 		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
@@ -1047,20 +1148,111 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 		}
 		sandbox = cleared
 	}
-	if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		if status.Runtime.Generation < apiv1alpha2.InitialInstanceGeneration {
-			status.Runtime.Generation = apiv1alpha2.InitialInstanceGeneration
-		}
-		// Reset starts a fresh instance: the previous pause lineage and its
-		// checkpoint are dropped.
-		status.Runtime.Checkpoint = nil
-		status.Runtime.PauseAttempt = 0
-		status.Runtime.AcceptedResetRevision = sandbox.Spec.ResetRevision.DeepCopy()
-		setControllerStates(status, apiv1alpha2.RuntimePending, apiv1alpha2.DataPlanePending, "Sandbox reset is pending")
-		setSandboxReadyCondition(status, sandbox.Generation, "ResetRequested", "Sandbox reset is pending")
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, "ResetRequested", "Sandbox reset is pending")
-	}); err != nil {
+	committed, err := r.commitExpirationStatus(ctx, durable, sandbox)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if !committed {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if prevPublishing != nil {
+		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)
+	}
+	return ctrl.Result{}, nil
+}
+
+// commitExpirationStatus marks a Sandbox terminally Stopped only while no
+// durable assignment exists on the live object, preventing an expiration pass
+// from stranding an unprojected FastPath Create or Resume assignment.
+func (r *SandboxReconciler) commitExpirationStatus(ctx context.Context, durable client.Client, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	key := client.ObjectKeyFromObject(sandbox)
+	committed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				committed = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != sandbox.UID || current.DeletionTimestamp != nil || !expirationPending(&current, r.now()) {
+			committed = false
+			return nil
+		}
+		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if envelope != nil || current.Status.Placement.FastletName != "" {
+			committed = false
+			return nil
+		}
+		// An expired Sandbox is terminal: a recorded checkpoint cannot be
+		// resumed any more. Store objects stay for store-lifecycle GC.
+		current.Status.Runtime.Checkpoint = nil
+		current.Status.Runtime.PauseAttempt = 0
+		setControllerStates(&current.Status, apiv1alpha2.RuntimeStopped, apiv1alpha2.DataPlaneUnavailable, "Sandbox desired lifetime expired")
+		setSandboxReadyCondition(&current.Status, current.Generation, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
+		current.Status.ObservedGeneration = current.Generation
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
+}
+
+func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+	if released, relErr := r.releaseSatisfiedPlacementAffinity(ctx, sandbox); relErr != nil {
+		return ctrl.Result{}, relErr
+	} else {
+		sandbox = released
+	}
+	// Read the durable object before deciding whether a runtime/assignment
+	// exists: a concurrent FastPath Create or Resume may have written
+	// AnnotationAssignment before status.placement was projected.
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	var fresh apiv1alpha2.Sandbox
+	if err := durable.Get(ctx, key, &fresh); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if fresh.UID != sandbox.UID || fresh.DeletionTimestamp != nil {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	resetTarget := sandbox.Spec.ResetRevision.DeepCopy()
+	if fresh.Spec.ResetRevision != nil {
+		resetTarget = fresh.Spec.ResetRevision.DeepCopy()
+	}
+	sandbox = &fresh
+	var prevPublishing *apiv1alpha2.CheckpointStatus
+	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
+		prevPublishing = sandbox.Status.Runtime.Checkpoint.DeepCopy()
+	}
+	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
+	if envErr != nil {
+		return ctrl.Result{}, envErr
+	}
+	if envelope != nil || sandbox.Status.Placement.FastletName != "" {
+		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+		if err != nil || !done {
+			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+		}
+		cleared, err := orchestrator.ClearAssignment(ctx, sandbox, true)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		sandbox = cleared
+	}
+	committed, err := r.commitResetStatus(ctx, durable, sandbox, resetTarget)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !committed {
+		return ctrl.Result{Requeue: true}, nil
 	}
 	if prevPublishing != nil {
 		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)
@@ -1068,7 +1260,76 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 	return ctrl.Result{Requeue: true}, nil
 }
 
+// commitResetStatus accepts spec.resetRevision only when no durable assignment
+// exists on the live Sandbox. If a concurrent FastPath Create or Resume wrote a
+// new assignment after cleanup, this returns committed=false so the next
+// reconcile deletes and clears that assignment before accepting the reset.
+func (r *SandboxReconciler) commitResetStatus(ctx context.Context, durable client.Client, sandbox *apiv1alpha2.Sandbox, resetRevision *metav1.Time) (bool, error) {
+	key := client.ObjectKeyFromObject(sandbox)
+	committed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				committed = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != sandbox.UID || current.DeletionTimestamp != nil {
+			committed = false
+			return nil
+		}
+		effectiveReset := resetRevision
+		if current.Spec.ResetRevision != nil {
+			if !resetPending(&current) {
+				committed = false
+				return nil
+			}
+			effectiveReset = current.Spec.ResetRevision
+		}
+		if effectiveReset == nil {
+			committed = false
+			return nil
+		}
+		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if envelope != nil || current.Status.Placement.FastletName != "" {
+			committed = false
+			return nil
+		}
+		if current.Status.Runtime.Generation < apiv1alpha2.InitialInstanceGeneration {
+			current.Status.Runtime.Generation = apiv1alpha2.InitialInstanceGeneration
+		}
+		// Reset starts a fresh instance: the previous pause lineage and its
+		// checkpoint are dropped.
+		current.Status.Runtime.Checkpoint = nil
+		current.Status.Runtime.PauseAttempt = 0
+		current.Status.Runtime.AcceptedResetRevision = effectiveReset.DeepCopy()
+		setControllerStates(&current.Status, apiv1alpha2.RuntimePending, apiv1alpha2.DataPlanePending, "Sandbox reset is pending")
+		setSandboxReadyCondition(&current.Status, current.Generation, "ResetRequested", "Sandbox reset is pending")
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, "ResetRequested", "Sandbox reset is pending")
+		current.Status.ObservedGeneration = current.Generation
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
+}
+
 func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return r.ensureRuntimeDeletedWithMode(ctx, orchestrator, sandbox, false)
+}
+
+func (r *SandboxReconciler) ensurePausedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return r.ensureRuntimeDeletedWithMode(ctx, orchestrator, sandbox, true)
+}
+
+func (r *SandboxReconciler) ensureRuntimeDeletedWithMode(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
 	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
 		return false, err
@@ -1079,25 +1340,51 @@ func (r *SandboxReconciler) ensureRuntimeDeleted(ctx context.Context, orchestrat
 		return err == nil, err
 	}
 	// Deletion must also work before status is populated or when its projection
-	// lags a candidate switch. Repair only the projection, not the assignment.
-	projected, err := assignment.ProjectAssignmentToStatus(ctx, r.Client, client.ObjectKeyFromObject(sandbox))
+	// lags a candidate switch. Repair only the projection, never adopt a newer
+	// assignment that replaced the one being deleted.
+	projected, err := assignment.ProjectAssignmentToStatus(ctx, r.durableClient(orchestrator), client.ObjectKeyFromObject(sandbox))
 	if err != nil {
 		return false, err
 	}
 	if projected.UID != sandbox.UID {
 		return false, assignment.ErrAssignmentAnnotationChanged
 	}
+	projectedEnv, err := assignment.AssignmentFromAnnotation(projected)
+	if err != nil {
+		return false, err
+	}
+	if projectedEnv == nil || *projectedEnv != *envelope {
+		return false, assignment.ErrAssignmentAnnotationChanged
+	}
+	if releasePaused && projected.Status.Runtime.State != apiv1alpha2.RuntimePausing {
+		return false, assignment.ErrAssignmentAnnotationChanged
+	}
 	*sandbox = *projected
-	return r.ensureAssignedRuntimeDeleted(ctx, orchestrator, sandbox)
+	return r.ensureAssignedRuntimeDeletedWithMode(ctx, orchestrator, sandbox, releasePaused)
 }
 
 // ensureAssignedRuntimeDeleted cleans up one already-resolved assignment. A
 // missing or replaced owning Pod completes acknowledgement without changing
 // the durable Sandbox decision; temporary registry loss does not.
 func (r *SandboxReconciler) ensureAssignedRuntimeDeleted(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	return r.ensureAssignedRuntimeDeletedWithMode(ctx, orchestrator, sandbox, false)
+}
+
+func (r *SandboxReconciler) ensureAssignedRuntimeDeletedWithMode(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, releasePaused bool) (bool, error) {
 	// Always send Delete before Inspect, even if a Create has not arrived yet.
 	// Fastlet records a tombstone that fences a delayed Create for this identity.
-	if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {
+	if releasePaused {
+		released, err := orchestrator.DeletePausedRuntime(ctx, sandbox)
+		if err != nil {
+			if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
+				return r.assignedPodLost(ctx, sandbox)
+			}
+			return false, err
+		}
+		if released {
+			return true, nil
+		}
+	} else if err := orchestrator.DeleteRuntime(ctx, sandbox); err != nil {
 		if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
 			return r.assignedPodLost(ctx, sandbox)
 		}
@@ -1130,15 +1417,22 @@ func resetPending(sandbox *apiv1alpha2.Sandbox) bool {
 	return sandbox.Status.Runtime.AcceptedResetRevision == nil || sandbox.Spec.ResetRevision.After(sandbox.Status.Runtime.AcceptedResetRevision.Time)
 }
 
-// expirationPending treats a reset revision newer than the absolute expiry as
+func expirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
+	expiration := effectiveExpiration(sandbox)
+	return expiration != nil && !now.Before(expiration.Time)
+}
+
+// effectiveExpiration treats a reset revision newer than the absolute expiry as
 // an explicit recovery override. A later ExpireTime still takes effect because
 // it is newer than the accepted reset revision.
-func expirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
-	if sandbox == nil || sandbox.Spec.ExpireTime == nil || now.Before(sandbox.Spec.ExpireTime.Time) {
-		return false
+func effectiveExpiration(sandbox *apiv1alpha2.Sandbox) *metav1.Time {
+	if sandbox == nil || sandbox.Spec.ExpireTime == nil {
+		return nil
 	}
-	acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision
-	return acceptedReset == nil || !acceptedReset.After(sandbox.Spec.ExpireTime.Time)
+	if acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision; acceptedReset != nil && acceptedReset.After(sandbox.Spec.ExpireTime.Time) {
+		return nil
+	}
+	return sandbox.Spec.ExpireTime
 }
 
 func explicitReschedule(err error) bool {

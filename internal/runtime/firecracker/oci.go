@@ -30,7 +30,7 @@ const (
 )
 
 func validateOCISupport(image string) error {
-	if !strings.HasPrefix(image, ocitemplate.Prefix) {
+	if !isOCICheckpointOrTemplateRef(image) {
 		return nil
 	}
 	switch os.Getenv("FAST_SANDBOX_OCI_ENABLED") {

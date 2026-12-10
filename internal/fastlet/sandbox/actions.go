@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -152,6 +153,10 @@ func (m *SandboxManager) registerDesiredActions(ctx context.Context, metadata *S
 	creating := metadata.Phase == sandboxStateCreating || metadata.Phase == sandboxStateImagePending
 	allowed := m.sandboxes[uid] == metadata && m.terminalFailureWorkers[uid] != metadata &&
 		(creating || runtimeCreatedPhase(metadata.Phase))
+	var attachment fastletaction.Attachment
+	if allowed {
+		attachment = actionAttachment(metadata)
+	}
 	m.mu.RUnlock()
 	if !allowed {
 		return errors.New("Sandbox is no longer accepting Action work")
@@ -162,7 +167,7 @@ func (m *SandboxManager) registerDesiredActions(ctx context.Context, metadata *S
 		}
 		return nil
 	}
-	return m.actionManager.RegisterDesiredContext(ctx, actionAttachment(metadata), generation, desiredActionInputs(bindings))
+	return m.actionManager.RegisterDesiredContext(ctx, attachment, generation, desiredActionInputs(bindings))
 }
 
 func (m *SandboxManager) recordActionHook(ctx context.Context, metadata *SandboxMetadata, hook actionapi.LifecycleHook, sequence int64) {
@@ -171,14 +176,136 @@ func (m *SandboxManager) recordActionHook(ctx context.Context, metadata *Sandbox
 	}
 	m.mu.RLock()
 	allowed := m.runtimeWorkAllowedLocked(metadata)
+	var attachment fastletaction.Attachment
+	if allowed {
+		attachment = actionAttachment(metadata)
+	}
 	m.mu.RUnlock()
 	if !allowed {
 		return
 	}
-	sandboxUID := metadata.Config.Identity.SandboxUID
-	if err := m.actionManager.RecordHookContext(ctx, sandboxUID, actionAttachment(metadata), hook, sequence); err != nil {
+	sandboxUID := attachment.SandboxUID
+	if err := m.actionManager.RecordHookContext(ctx, sandboxUID, attachment, hook, sequence); err != nil {
 		m.recordDiagnostic(sandboxUID, "error", "action", "hook-pending", fmt.Sprintf("record lifecycle Hook %s: %v", hook, err))
 	}
+}
+
+func (m *SandboxManager) withEarlyActionHooks(ctx context.Context, placeholder *SandboxMetadata, req *fastletapi.CreateSandboxRequest) context.Context {
+	if !m.canOverlapActionBinding(placeholder, req) {
+		return ctx
+	}
+	var earlyDispatched atomic.Bool
+	return runtimecontract.WithCreateHooks(ctx, runtimecontract.CreateHooks{
+		OnNetworkAllocated: func(network fastletapi.NetworkAllocation) {
+			if m.dispatchEarlyActionBindings(ctx, placeholder, req, network) {
+				earlyDispatched.Store(true)
+			}
+		},
+		BeforeNetworkRelease: func(cleanupCtx context.Context) error {
+			if !earlyDispatched.Load() {
+				return nil
+			}
+			return m.retireEarlyActionBindings(cleanupCtx, placeholder)
+		},
+	})
+}
+
+func (m *SandboxManager) canOverlapActionBinding(placeholder *SandboxMetadata, req *fastletapi.CreateSandboxRequest) bool {
+	if m.actionManager == nil || placeholder == nil || req == nil || len(req.ActionBindings) == 0 {
+		return false
+	}
+	// Strict Actions v2 requires owner retirement before any network slot is
+	// released; runtime rollback on EnsureSandbox failure releases the slot
+	// internally before returning to handleRuntimeCreateFailure.
+	if m.requiresStrictActionHandling(placeholder.Config.ActionsAPIVersion) {
+		return false
+	}
+	names := make([]string, 0, len(req.ActionBindings))
+	for _, binding := range req.ActionBindings {
+		names = append(names, binding.Handler)
+	}
+	return !m.actionManager.HasHooklessExecHandler(names)
+}
+
+func (m *SandboxManager) dispatchEarlyActionBindings(
+	ctx context.Context,
+	placeholder *SandboxMetadata,
+	req *fastletapi.CreateSandboxRequest,
+	network fastletapi.NetworkAllocation,
+) bool {
+	if network.IP == "" {
+		return false
+	}
+	m.mu.Lock()
+	uid := placeholder.Config.Identity.SandboxUID
+	allowed := m.sandboxes[uid] == placeholder &&
+		m.terminalFailureWorkers[uid] != placeholder &&
+		placeholder.Phase == sandboxStateCreating
+	if allowed {
+		placeholder.Allocation.Network = network
+	}
+	m.mu.Unlock()
+	if !allowed {
+		return false
+	}
+	if err := m.registerDesiredActions(ctx, placeholder, req.SpecGeneration, req.ActionBindings); err != nil {
+		m.recordDiagnostic(uid, "error", "action", "binding-pending", err.Error())
+		return false
+	}
+	return true
+}
+
+func (m *SandboxManager) retireEarlyActionBindings(ctx context.Context, placeholder *SandboxMetadata) error {
+	if m.actionManager == nil || placeholder == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return m.actionManager.Delete(cleanupCtx, placeholder.Config.Identity.SandboxUID)
+}
+
+// promoteDataPlaneReadyActions transitions a data-plane-ready Sandbox with
+// Action Bindings out of its pre-route phase AFTER LifecycleHookDataPlaneReady
+// has been recorded. Reading the Action Manager snapshot under m.mu closes
+// both races: subscribed handlers cannot prematurely mark the Sandbox Running
+// before the hook is recorded, and hookless handlers that completed SetBinding
+// early during runtime startup promote straight to Running without waiting for
+// another change notification.
+func (m *SandboxManager) promoteDataPlaneReadyActions(metadata *SandboxMetadata) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	uid := metadata.Config.Identity.SandboxUID
+	if m.sandboxes[uid] != metadata || !m.runtimeWorkAllowedLocked(metadata) {
+		return
+	}
+	if metadata.Phase != sandboxStateInfraPending && metadata.Phase != sandboxStatePublishingRoute {
+		return
+	}
+	var statuses []fastletapi.ActionBindingStatus
+	var applied int64
+	if m.actionManager != nil {
+		statuses, applied = m.actionManager.Statuses(uid)
+		metadata.ActionBindingStatuses = append(metadata.ActionBindingStatuses[:0], statuses...)
+		metadata.AppliedGeneration = applied
+	}
+	ready := applied > 0 && applied >= metadata.AcceptedGeneration && actionStatusesReady(statuses)
+	if ready {
+		metadata.Phase = sandboxStateRunning
+		m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, and Sandbox Actions are ready")
+	} else {
+		metadata.Phase = sandboxStateActionPending
+		for _, status := range statuses {
+			if status.State == string(apiv1alpha2.ActionFailed) {
+				metadata.Phase = sandboxStateActionUnavailable
+				break
+			}
+		}
+		m.recordDiagnosticLocked(uid, "info", "action", metadata.Phase, "runtime data plane is ready; Sandbox Actions are pending")
+	}
+	m.signalReadinessChangedLocked()
 }
 
 // actionAttachmentID is deliberately opaque outside Fastlet. It changes when
@@ -199,7 +326,6 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 	if m.actionManager == nil {
 		return
 	}
-	statuses, generation := m.actionManager.Statuses(sandboxUID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	metadata := m.sandboxes[sandboxUID]
@@ -207,6 +333,7 @@ func (m *SandboxManager) actionStateChanged(sandboxUID string) {
 		metadata.Phase == sandboxStateRuntimeFailureCleanup || metadata.Phase == sandboxStateRuntimeFailed || metadata.Phase == sandboxStateRuntimeExited {
 		return
 	}
+	statuses, generation := m.actionManager.Statuses(sandboxUID)
 	metadata.ActionBindingStatuses = append(metadata.ActionBindingStatuses[:0], statuses...)
 	metadata.AppliedGeneration = generation
 	ready := generation > 0 && actionStatusesReady(statuses)

@@ -14,6 +14,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/registryconfig"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
 
 func TestEnsureContainerdSandboxAbsentAlreadyAbsent(t *testing.T) {
@@ -663,4 +664,60 @@ func (t *fakeContainerdDeleteTask) Delete(context.Context) error {
 		t.deleteBeforeExitWait = true
 	}
 	return t.deleteErr
+}
+
+func TestEnsureSandboxCreateHooksOnNetworkAllocatedAndBeforeNetworkRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		retireErr error
+	}{
+		{name: "retires before slot release"},
+		{name: "keeps slot and anchor pinned on retire error", retireErr: errors.New("early set_binding still in flight")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := newNetworkManagerOfCapacity(t, 1, nil)
+			runtime := newAnchoredRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager)
+			runtime.registryProvider = failingRegistryProvider{}
+			store := runtime.anchorStore()
+
+			var order []string
+			var gotAlloc fastletapi.NetworkAllocation
+			var boundAtRetire int
+			ctx := runtimecontract.WithCreateHooks(context.Background(), runtimecontract.CreateHooks{
+				OnNetworkAllocated: func(alloc fastletapi.NetworkAllocation) {
+					order = append(order, "OnNetworkAllocated")
+					gotAlloc = alloc
+				},
+				BeforeNetworkRelease: func(context.Context) error {
+					order = append(order, "BeforeNetworkRelease")
+					boundAtRetire = manager.Snapshot().Bound
+					return tc.retireErr
+				},
+			})
+
+			identity := anchoredIdentity("sb-containerd-hooks", 1, 1)
+			sb, err := runtime.EnsureSandbox(ctx, &fastletapi.EnsureSandboxInput{
+				Sandbox: fastletapi.RuntimeSandboxConfig{
+					Identity: identity,
+					Desired:  fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+				},
+			})
+			require.Nil(t, sb)
+			require.Error(t, err)
+			require.Equal(t, []string{"OnNetworkAllocated", "BeforeNetworkRelease"}, order)
+			require.NotEmpty(t, gotAlloc.IP)
+			require.Equal(t, 1, boundAtRetire, "network slot must still be bound when BeforeNetworkRelease runs")
+
+			anchor, anchorErr := store.load(identity.SandboxUID)
+			require.NoError(t, anchorErr)
+			if tc.retireErr == nil {
+				require.Equal(t, 0, manager.Snapshot().Bound, "slot must be released after BeforeNetworkRelease succeeds")
+				require.Nil(t, anchor, "owner anchor must be removed after clean rollback")
+			} else {
+				require.ErrorIs(t, err, tc.retireErr)
+				require.Equal(t, 1, manager.Snapshot().Bound, "slot must remain bound when BeforeNetworkRelease fails")
+				require.NotNil(t, anchor, "owner anchor must remain intact when BeforeNetworkRelease fails")
+			}
+		})
+	}
 }

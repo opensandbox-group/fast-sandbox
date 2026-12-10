@@ -991,9 +991,16 @@ esac
 
 func TestPackPreservesRootfsErrorWhenCancelingSnapfiles(t *testing.T) {
 	// Block /v1/add until canceled by packRootfs failure so captureAndSealSnapfiles
-	// returns a secondary context.Canceled error.
+	// returns a secondary context.Canceled error. Drain the POST body so net/http
+	// monitors client disconnects, and release on test return before server Close.
+	releaseAdd := make(chan struct{})
+	defer close(releaseAdd)
 	_, bundle, _ := setupPackTestEnv(t, "#!/bin/sh\necho 'rootfs commit exploded' >&2\nexit 1\n", func(_ http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-releaseAdd:
+		}
 	})
 	writePackSnapshotFiles(t, filepath.Join(bundle, "vmstate.snap"), filepath.Join(bundle, packMemorySnapshotName), "vmstate", "mem")
 

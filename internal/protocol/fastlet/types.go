@@ -216,7 +216,12 @@ type SandboxStatus struct {
 	DataPlane          DataPlaneObservation       `json:"dataPlane"`
 	InfraComponents    []InfraComponentDiagnostic `json:"infraComponents,omitempty"`
 	ActionBindings     []ActionBindingStatus      `json:"actionBindings,omitempty"`
-	CreatedAt          int64                      `json:"createdAt"` // Unix timestamp for orphan cleanup
+	// ActiveCheckpointUID reports the SnapshotUID of an unacknowledged
+	// SnapshotKindCheckpoint task attached to this live Sandbox identity.
+	// Used by reconcileEnsure when spec.state=Running to cancel and recover a
+	// detached pause checkpoint that outlived a timed-out or superseded pause.
+	ActiveCheckpointUID string `json:"activeCheckpointUid,omitempty"`
+	CreatedAt           int64  `json:"createdAt"` // Unix timestamp for orphan cleanup
 }
 
 // ActionBindingStatus is Fastlet-local observed state. The digest and fence
@@ -497,11 +502,20 @@ type InspectSandboxResponse struct {
 
 type DeleteSandboxRequest struct {
 	Identity SandboxIdentity `json:"identity"`
+	// ReleasePaused requests immediate owner fencing, route removal, VMM stop,
+	// and admission release for a checkpointed runtime while resource cleanup
+	// completes asynchronously in the background. Older Fastlets ignore this
+	// field and return RuntimeReleased=false, falling back to RuntimeGone polling.
+	ReleasePaused bool `json:"releasePaused,omitempty"`
 }
 
 type DeleteSandboxResponse struct {
 	Admission AdmissionStatus `json:"admission"`
-	Error     *FastletError   `json:"error,omitempty"`
+	// RuntimeReleased reports that Fastlet has synchronously completed owner
+	// fencing, route removal, VMM stop, and admission capacity release (or
+	// confirmed absence), eliminating synchronous RuntimeGone polling.
+	RuntimeReleased bool          `json:"runtimeReleased,omitempty"`
+	Error           *FastletError `json:"error,omitempty"`
 }
 
 type ActionBindingInput struct {
@@ -569,6 +583,7 @@ type SetDrainingResponse struct {
 	FastletPodUID         string           `json:"fastletPodUid,omitempty"`
 	Admission             *AdmissionStatus `json:"admission,omitempty"`
 	ActivePublishingTasks int              `json:"activePublishingTasks,omitempty"`
+	ActiveReapingTasks    int              `json:"activeReapingTasks,omitempty"`
 	Recovering            bool             `json:"recovering"`
 	RuntimeReady          bool             `json:"runtimeReady"`
 	Error                 *FastletError    `json:"error,omitempty"`
