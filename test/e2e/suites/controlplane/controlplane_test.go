@@ -549,7 +549,7 @@ func currentLeader(ctx context.Context, t *testing.T, k8sClient client.Client) s
 
 func waitForReadyFastlets(ctx context.Context, t *testing.T, k8sClient client.Client, namespace, pool string, want int) {
 	t.Helper()
-	waitUntil(ctx, t, "ready Fastlet Pod", func() (bool, error) {
+	waitUntil(ctx, t, "ready Fastlet Pod and pool heartbeat readiness", func() (bool, error) {
 		var pods corev1.PodList
 		if err := k8sClient.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"fast-sandbox.io/pool": pool}); err != nil {
 			return false, err
@@ -563,7 +563,16 @@ func waitForReadyFastlets(ctx context.Context, t *testing.T, k8sClient client.Cl
 				}
 			}
 		}
-		return ready >= want, nil
+		if ready < want {
+			return false, nil
+		}
+		// PodReady precedes the asynchronous Fastlet heartbeat probe that makes
+		// the pod eligible in control-plane placement registries.
+		var poolObj apiv1alpha2.SandboxPool
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: pool}, &poolObj); err != nil {
+			return false, err
+		}
+		return int(poolObj.Status.ReadyPods) >= want && int(poolObj.Status.IdleFastlets) >= want, nil
 	})
 }
 
