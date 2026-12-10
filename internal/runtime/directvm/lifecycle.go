@@ -176,20 +176,8 @@ func (c *Coordinator) prepareResourcesLocked(
 		record.SeparateDisk = &attached
 	}
 
-	if c.network != nil {
-		owner := c.networkOwner(id)
-		acquiredSlot, err := c.network.Acquire(ctx, owner)
-		if err != nil {
-			return res, err
-		}
-		res.slot = *acquiredSlot
-		res.slotAcquired = true
-		record.Allocation.Network = networkAllocationFromSlot(acquiredSlot)
-		if prepared.Boot.GuestNetwork != nil && prepared.Boot.GuestNetwork.IP != "" {
-			if err := c.network.ApplyGuest(ctx, owner, prepared.Boot.GuestNetwork.IP); err != nil {
-				return res, err
-			}
-		}
+	if err := c.prepareNetworkLocked(ctx, record, prepared, &res); err != nil {
+		return res, err
 	}
 
 	if c.cgroups != nil {
@@ -228,6 +216,34 @@ func (c *Coordinator) prepareResourcesLocked(
 	}
 
 	return res, nil
+}
+
+func (c *Coordinator) prepareNetworkLocked(
+	ctx context.Context,
+	record *InstanceRecord,
+	prepared PreparedBoot,
+	res *preparedResources,
+) error {
+	if c.network == nil {
+		return nil
+	}
+	owner := c.networkOwner(record.Config.Identity)
+	acquiredSlot, err := c.network.Acquire(ctx, owner)
+	if err != nil {
+		return err
+	}
+	res.slot = *acquiredSlot
+	res.slotAcquired = true
+	record.Allocation.Network = networkAllocationFromSlot(acquiredSlot)
+	if prepared.Boot.GuestNetwork != nil && prepared.Boot.GuestNetwork.IP != "" {
+		if err := c.network.ApplyGuest(ctx, owner, prepared.Boot.GuestNetwork.IP); err != nil {
+			return err
+		}
+	}
+	if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.OnNetworkAllocated != nil {
+		hooks.OnNetworkAllocated(record.Allocation.Network)
+	}
+	return nil
 }
 
 func (c *Coordinator) launchAndVerifyLocked(

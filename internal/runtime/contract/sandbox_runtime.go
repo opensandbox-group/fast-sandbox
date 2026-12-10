@@ -115,6 +115,36 @@ type Sandbox struct {
 // failure must leave those resources intact so recovery can be retried.
 type RetireOwner func(ctx context.Context, sandbox *Sandbox) error
 
+// CreateHooks carries optional lifecycle callbacks attached to EnsureSandbox's
+// context. Drivers must tolerate nil callbacks and fall back cleanly when no
+// hooks are attached.
+type CreateHooks struct {
+	// OnNetworkAllocated is invoked synchronously by the runtime driver once
+	// the Sandbox's private network slot is bound and its in-namespace data
+	// plane is ready, before VMM or container startup finishes. Fastlet uses it
+	// to overlap asynchronous Action Handler SetBinding with runtime startup.
+	OnNetworkAllocated func(fastletapi.NetworkAllocation)
+}
+
+type createHooksContextKey struct{}
+
+// WithCreateHooks attaches optional CreateHooks to ctx for EnsureSandbox.
+func WithCreateHooks(ctx context.Context, hooks CreateHooks) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, createHooksContextKey{}, hooks)
+}
+
+// CreateHooksFromContext returns any CreateHooks attached to ctx.
+func CreateHooksFromContext(ctx context.Context) CreateHooks {
+	if ctx == nil {
+		return CreateHooks{}
+	}
+	hooks, _ := ctx.Value(createHooksContextKey{}).(CreateHooks)
+	return hooks
+}
+
 // SandboxRuntime is the FSEP-0006 lifecycle boundary Fastlet drives for one
 // backend. Single-instance operations address the full SandboxIdentity so
 // retries and stale calls stay fenced; ListSandboxes is a scoped, read-only

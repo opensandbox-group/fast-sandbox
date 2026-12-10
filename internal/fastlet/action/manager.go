@@ -428,6 +428,22 @@ func (m *Manager) APIVersion() string {
 	return m.apiVersion
 }
 
+// HasHooklessExecHandler reports whether any of the named Handlers is an exec
+// Handler with no subscribed lifecycle Hooks. Such Handlers run their command
+// immediately during SetBinding and therefore must wait until the runtime is
+// ready rather than overlapping with VMM or container startup.
+func (m *Manager) HasHooklessExecHandler(handlerNames []string) bool {
+	if m == nil {
+		return false
+	}
+	for _, name := range handlerNames {
+		if handler, found := m.byName[name]; found && handler.Exec != nil && len(handler.Hooks) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) SetChangeNotifier(notify func(string)) {
 	m.notifyMu.Lock()
 	m.notify = notify

@@ -114,7 +114,15 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 			return m.parkForImageDelivery(ctx, req, &input, placeholder, started)
 		}
 	}
-	metadata, err := m.ensureRuntimeForCreate(ctx, started, &input)
+	ensureCtx := ctx
+	if m.canOverlapActionBinding(placeholder, req) {
+		ensureCtx = runtimecontract.WithCreateHooks(ensureCtx, runtimecontract.CreateHooks{
+			OnNetworkAllocated: func(network fastletapi.NetworkAllocation) {
+				m.dispatchEarlyActionBindings(ctx, placeholder, req, network)
+			},
+		})
+	}
+	metadata, err := m.ensureRuntimeForCreate(ensureCtx, started, &input)
 	if err != nil {
 		return m.handleRuntimeCreateFailure(ctx, &input, placeholder, err)
 	}
@@ -124,6 +132,13 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 		return createFailure(commitFailure, admission)
 	}
 	m.recordRuntimeReadyAndDispatchHooks(ctx, metadata, req, dataPlaneReady)
+	if dataPlaneReady && len(req.ActionBindings) > 0 {
+		m.mu.RLock()
+		if m.sandboxes[sandboxUID] == metadata {
+			status = m.sandboxStatusLocked(metadata)
+		}
+		m.mu.RUnlock()
+	}
 	m.continueDataPlaneCreation(ctx, metadata, started, dataPlaneReady)
 	waitingReady = time.Now()
 	return m.finishCreate(ctx, req, &fastletapi.CreateSandboxResponse{Disposition: fastletapi.CreateDispositionCreated, Sandbox: &status, Admission: admission})
@@ -388,16 +403,13 @@ func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxReques
 		return fastletapi.SandboxStatus{}, admission, false, fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while creation was in progress", false)
 	}
 	m.sandboxes[sandboxUID] = metadata
-	if m.infraManager == nil && m.routePublisher == nil {
-		if len(req.ActionBindings) > 0 {
-			metadata.Phase = sandboxStateActionPending
-		} else {
-			metadata.Phase = sandboxStateRunning
-		}
+	noAsyncDataPlane := m.infraManager == nil && m.routePublisher == nil
+	if noAsyncDataPlane && len(req.ActionBindings) == 0 {
+		metadata.Phase = sandboxStateRunning
 		m.recordDiagnosticLocked(sandboxUID, "info", "fastlet", sandboxStateRunning, "runtime is ready; no asynchronous data-plane initialization is required")
 	}
 	status := m.sandboxStatusLocked(metadata)
-	return status, m.admissionStatusLocked(), metadata.Phase == sandboxStateRunning || metadata.Phase == sandboxStateActionPending, nil
+	return status, m.admissionStatusLocked(), noAsyncDataPlane, nil
 }
 
 func (m *SandboxManager) finishStrictCreateDelete(metadata *SandboxMetadata) {
@@ -439,6 +451,9 @@ func (m *SandboxManager) recordRuntimeReadyAndDispatchHooks(ctx context.Context,
 	m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
 	if dataPlaneReady {
 		m.recordActionHook(ctx, metadata, actionapi.LifecycleHookDataPlaneReady, 2)
+		if len(req.ActionBindings) > 0 {
+			m.promoteDataPlaneReadyActions(metadata)
+		}
 	}
 }
 

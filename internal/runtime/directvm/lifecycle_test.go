@@ -493,3 +493,67 @@ func TestDeleteSandboxReconcilesCaptureFenceBeforeStop(t *testing.T) {
 	require.Contains(t, events, "vmm.Stop")
 	require.Less(t, indexOf(events, "vmm.RecoverCapture"), indexOf(events, "vmm.Stop"))
 }
+
+func TestEnsureSandboxNotifiesNetworkAllocatedBeforeVMMLaunch(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		bootKind  directvm.BootKind
+		guestNet  *directvm.GuestNetworkSpec
+		stateFile *directvm.VMStateFiles
+		launchEv  string
+		wantApply bool
+	}{
+		{
+			name:     "cold boot",
+			bootKind: directvm.BootKindCold,
+			launchEv: "vmm.Start",
+		},
+		{
+			name:     "full restore after apply guest",
+			bootKind: directvm.BootKindFull,
+			guestNet: &directvm.GuestNetworkSpec{Iface: "eth0", MAC: "02:00:00:00:00:01", IP: "10.0.0.2"},
+			stateFile: &directvm.VMStateFiles{
+				StatePath:  "/cache/vmstate",
+				MemoryPath: "/cache/memory",
+			},
+			launchEv:  "vmm.Restore",
+			wantApply: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newTestHarness(t)
+			h.artifacts.bootKind = tc.bootKind
+			h.artifacts.guestNetwork = tc.guestNet
+			h.artifacts.stateFiles = tc.stateFile
+
+			var gotAlloc fastletapi.NetworkAllocation
+			var calls int
+			ctx := runtimecontract.WithCreateHooks(context.Background(), runtimecontract.CreateHooks{
+				OnNetworkAllocated: func(alloc fastletapi.NetworkAllocation) {
+					calls++
+					gotAlloc = alloc
+					h.events.add("hook.OnNetworkAllocated")
+				},
+			})
+
+			id := makeIdentity("sb-net-hook", 1, 1)
+			sb, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "tpl:v1"))
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			require.Equal(t, sb.Allocation.Network, gotAlloc)
+			require.NotEmpty(t, gotAlloc.IP)
+
+			events := h.events.snapshot()
+			hookIdx := indexOf(events, "hook.OnNetworkAllocated")
+			require.Greater(t, hookIdx, indexOf(events, "network.Acquire"))
+			if tc.wantApply {
+				require.Greater(t, hookIdx, indexOf(events, "network.ApplyGuest"))
+			}
+			require.Less(t, hookIdx, indexOf(events, tc.launchEv))
+		})
+	}
+}
