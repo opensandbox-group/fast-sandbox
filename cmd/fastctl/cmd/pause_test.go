@@ -46,7 +46,11 @@ func TestResumeCommandCarriesCheckpointFence(t *testing.T) {
 	mockClient.ResumeFunc = func(_ context.Context, req *fastpathv2.ResumeSandboxRequest) (*fastpathv2.ResumeSandboxResponse, error) {
 		capturedReq = req
 		return &fastpathv2.ResumeSandboxResponse{
-			Sandbox: &fastpathv2.SandboxInfo{State: fastpathv2.SandboxState_SANDBOX_STATE_RUNNING}, Generation: 3,
+			Sandbox: &fastpathv2.SandboxInfo{
+				State:   fastpathv2.SandboxState_SANDBOX_STATE_RUNNING,
+				Runtime: &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_READY},
+			},
+			Generation: 3,
 		}, nil
 	}
 

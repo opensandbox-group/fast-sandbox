@@ -4060,9 +4060,10 @@ func (x *PauseSandboxResponse) GetGeneration() int64 {
 	return 0
 }
 
-// ResumeSandboxRequest resumes a Paused Sandbox from its recorded
-// checkpoint. Rejected when no checkpoint is recorded; replaying an
-// effective resume returns the current state.
+// ResumeSandboxRequest resumes a Paused or Publishing Sandbox from its recorded
+// checkpoint on FastPath. Rejected before mutating spec.state when no
+// checkpoint is recorded or no eligible Fastlet can admit the restore;
+// replaying an effective resume returns the current state.
 type ResumeSandboxRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	RequestId string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`

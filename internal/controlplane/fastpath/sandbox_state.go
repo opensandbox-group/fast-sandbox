@@ -5,13 +5,19 @@ package fastpath
 //     checkpoint to its consumable point (Publishing with LocalConsumable=true,
 //     or Succeeded on non-local paths), releases the source runtime and
 //     assignment, and returns the finalized Publishing/Paused projection.
-//   - ResumeSandbox validates hard-affinity placement synchronously for
-//     Publishing checkpoints before committing spec.state=Running.
+//   - ResumeSandbox validates placement synchronously, atomically commits
+//     spec.state=Running with the new durable assignment, invokes Fastlet
+//     CreateSandbox with CreateCompletionReady (supporting Top-K fallback for
+//     Published checkpoints and fail-closed single-target restore for Publishing
+//     checkpoints), projects observed status, and cancels superseded Publishing
+//     uploads best-effort.
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -21,6 +27,7 @@ import (
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,9 +39,13 @@ import (
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/pkg/util/idgen"
 )
 
-var errPauseSuperseded = errors.New("Sandbox pause was superseded by a concurrent update")
+var (
+	errPauseSuperseded         = errors.New("Sandbox pause was superseded by a concurrent update")
+	errResumeSupersededByPause = errors.New("Sandbox resume was superseded by a concurrent pause")
+)
 
 // defaultFastPathPauseTimeout caps synchronous PauseSandbox waiting when a
 // caller provides no RPC deadline (e.g. Native/S3 pools or older Fastlets),
@@ -744,7 +755,98 @@ func setFastPathSandboxCondition(status *apiv1alpha2.SandboxStatus, condType str
 	})
 }
 
+type acceptedResume struct {
+	sandbox    *apiv1alpha2.Sandbox
+	candidates []placement.FastletInfo
+	assignment assignment.AssignmentEnvelope
+	parameters orchestration.RuntimeParameters
+	affinity   placement.FastletAffinity
+}
+
+func (s *Server) durableSandboxFromReference(ctx context.Context, reference *fastpathv2.SandboxReference, expectedGeneration int64) (*apiv1alpha2.Sandbox, error) {
+	if reference == nil {
+		return nil, status.Error(codes.InvalidArgument, "sandbox reference is required")
+	}
+	if expectedGeneration < 0 {
+		return nil, status.Error(codes.InvalidArgument, "expected_generation cannot be negative")
+	}
+	if reference.NamespacedName == nil || reference.NamespacedName.Name == "" {
+		return nil, status.Error(codes.InvalidArgument, "namespaced_name.name is required")
+	}
+	namespace := reference.NamespacedName.Namespace
+	if namespace == "" {
+		namespace = s.defaultNamespace()
+	}
+	var sandbox apiv1alpha2.Sandbox
+	if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: reference.NamespacedName.Name}, &sandbox); err != nil {
+		return nil, grpcKubernetesError(err)
+	}
+	if err := checkReferenceUID(&sandbox, reference.ExpectedUid); err != nil {
+		return nil, err
+	}
+	return &sandbox, nil
+}
+
+func sandboxResetPending(sandbox *apiv1alpha2.Sandbox) bool {
+	if sandbox == nil || sandbox.Spec.ResetRevision == nil {
+		return false
+	}
+	return sandbox.Status.Runtime.AcceptedResetRevision == nil ||
+		sandbox.Spec.ResetRevision.After(sandbox.Status.Runtime.AcceptedResetRevision.Time)
+}
+
+func sandboxExpirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
+	if sandbox == nil || sandbox.Spec.ExpireTime == nil {
+		return false
+	}
+	if acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision; acceptedReset != nil && acceptedReset.After(sandbox.Spec.ExpireTime.Time) {
+		return false
+	}
+	return !now.Before(sandbox.Spec.ExpireTime.Time)
+}
+
+func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest, now time.Time) (alreadyRunning bool, err error) {
+	if sandbox.DeletionTimestamp != nil {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
+	}
+	if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
+		return false, err
+	}
+	// Terminal runtimes (including Failed/CheckpointPublishLost) cannot be
+	// resumed; surface an explicit error rather than flipping spec.state into
+	// a silent no-op.
+	switch sandbox.Status.Runtime.State {
+	case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+		return false, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q and cannot be resumed; use resetRevision to start a fresh instance", sandbox.Status.Runtime.State)
+	}
+	if sandboxResetPending(sandbox) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox reset is pending; cannot resume from the previous checkpoint")
+	}
+	if sandboxExpirationPending(sandbox, now) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox desired lifetime expired and cannot be resumed; use resetRevision to start a fresh instance")
+	}
+	// The desired state is already Running (a resumed or never-paused
+	// Sandbox): idempotent success. This also covers a replay while the
+	// resume is still converging.
+	if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused {
+		return true, nil
+	}
+	// Once released (Paused or Publishing), resuming requires the recorded
+	// checkpoint. Before release a checkpoint may not exist yet and Resume
+	// simply cancels the pause.
+	if (sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing) &&
+		sandbox.Status.Runtime.Checkpoint == nil {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox has no recorded checkpoint; resume is impossible, use resetRevision to start a fresh instance")
+	}
+	checkpoint := sandbox.Status.Runtime.Checkpoint
+	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
+		return false, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
+	}
+	return false, nil
+}
+
 func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSandboxRequest) (*fastpathv2.ResumeSandboxResponse, error) {
+	started := time.Now()
 	if request == nil || request.Sandbox == nil {
 		return nil, status.Error(codes.InvalidArgument, "sandbox reference is required")
 	}
@@ -753,58 +855,956 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 	}
-	sandbox, err := s.sandboxFromReferenceAtGeneration(ctx, request.Sandbox, request.ExpectedGeneration)
+	sandbox, err := s.durableSandboxFromReference(ctx, request.Sandbox, request.ExpectedGeneration)
 	if err != nil {
 		return nil, err
-	}
-	if sandbox.DeletionTimestamp != nil {
-		return nil, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 	}
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
-	if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
-		return nil, err
-	}
-	// Terminal runtimes (including Failed/CheckpointPublishLost) cannot be
-	// resumed; surface an explicit error rather than flipping spec.state into
-	// a silent no-op.
-	switch sandbox.Status.Runtime.State {
-	case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
-		return nil, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q and cannot be resumed; use resetRevision to start a fresh instance", sandbox.Status.Runtime.State)
-	}
-	// The desired state is already Running (a resumed or never-paused
-	// Sandbox): idempotent success. This also covers a replay while the
-	// resume is still converging.
-	if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused {
-		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
-	}
-	// Once released (Paused or Publishing), resuming requires the recorded
-	// checkpoint. Before release a checkpoint may not exist yet and Resume
-	// simply cancels the pause.
-	if (sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing) &&
-		sandbox.Status.Runtime.Checkpoint == nil {
-		return nil, status.Error(codes.FailedPrecondition, "Sandbox has no recorded checkpoint; resume is impossible, use resetRevision to start a fresh instance")
-	}
-	checkpoint := sandbox.Status.Runtime.Checkpoint
-	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
-		return nil, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
-	}
-	// Synchronous hard-affinity precheck for Publishing checkpoints: reject
-	// before mutating spec.state so the Sandbox stays cleanly in Publishing.
-	if checkpoint != nil &&
-		apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing &&
-		s.Orchestrator != nil {
-		if err := s.Orchestrator.CheckResumeAffinity(ctx, sandbox); err != nil {
-			return nil, grpcResumeAffinityError(err)
-		}
-	}
-	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+	alreadyRunning, err := validateResumePreconditions(sandbox, request, s.clockNow())
 	if err != nil {
 		return nil, err
 	}
-	klog.FromContext(ctx).Info("fastpath sandbox resume requested")
+	if alreadyRunning {
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
+	}
+	existingEnvelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
+	if envErr != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "read Sandbox assignment: %v", envErr)
+	}
+	// Pre-release pause-cancel (no checkpoint yet, runtime still releasing in
+	// Pausing, or live assignment still present) or unconfigured orchestrator:
+	// flip spec.state back to Running without issuing a new placement.
+	if sandbox.Status.Runtime.Checkpoint == nil || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing || existingEnvelope != nil || s.Orchestrator == nil {
+		updated, patchErr := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+		if patchErr != nil {
+			return nil, patchErr
+		}
+		klog.FromContext(ctx).Info("fastpath sandbox resume requested")
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
+	}
+	return s.executeFastPathResume(ctx, s.Orchestrator, sandbox, request, started)
+}
+
+func (s *Server) executeFastPathResume(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+	request *fastpathv2.ResumeSandboxRequest,
+	started time.Time,
+) (*fastpathv2.ResumeSandboxResponse, error) {
+	releaseResume := orchestrator.BeginFastPathResume(client.ObjectKeyFromObject(sandbox))
+	defer releaseResume()
+
+	// Repair a lingering status-only placement projection left by a crash
+	// between annotation removal and status clearing before writing a new
+	// assignment.
+	if sandbox.Status.Placement.FastletName != "" {
+		cleared, clearErr := orchestrator.ClearAssignment(ctx, sandbox, false)
+		if clearErr != nil {
+			return nil, grpcKubernetesError(clearErr)
+		}
+		if cleared.UID != sandbox.UID {
+			return nil, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", sandbox.UID, cleared.UID)
+		}
+		sandbox = cleared
+	}
+
+	pool, err := s.getPool(ctx, sandbox.Namespace, sandbox.Spec.PoolRef)
+	if err != nil {
+		return nil, err
+	}
+	resuming := sandbox.DeepCopy()
+	resuming.Spec.State = apiv1alpha2.SandboxStateRunning
+	parameters, err := fastPathRuntimeParameters(pool, resuming)
+	if err != nil {
+		return nil, grpcResumeAffinityError(err)
+	}
+	orchestrator.UseCompatibleFastlets(&parameters, pool)
+	if err := assignment.ValidateResolvedResourceAnnotations(resuming, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources); err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	affinity := fastPathResumeAffinity(resuming.Status.Runtime.Checkpoint)
+	candidates, err := s.selectFastletsForResume(orchestrator, resuming, parameters, affinity)
+	if err != nil {
+		return nil, err
+	}
+
+	committed, envelope, needsRestore, err := s.commitResumeIntentAndAssignment(ctx, sandbox, pool, parameters, candidates[0], request)
+	if err != nil {
+		return nil, err
+	}
+	if !needsRestore {
+		klog.FromContext(ctx).Info("fastpath sandbox resume requested")
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(committed), Generation: committed.Generation}, nil
+	}
+
+	accepted := &acceptedResume{
+		sandbox:    committed,
+		candidates: candidates,
+		assignment: envelope,
+		parameters: parameters,
+		affinity:   affinity,
+	}
+	runtimeStarted := time.Now()
+	observed, err := s.provisionResumedRuntime(ctx, orchestrator, accepted)
+	if err != nil {
+		return nil, err
+	}
+	updated, prevPublishing, err := s.projectFastPathResumeStatus(ctx, orchestrator, accepted.sandbox, accepted.assignment, observed)
+	if err != nil {
+		return nil, err
+	}
+	cancelSupersededResumeUpload(ctx, orchestrator, updated, prevPublishing)
+	klog.FromContext(ctx).Info("fastpath sandbox resumed",
+		"runtimeState", updated.Status.Runtime.State, "fastlet", accepted.assignment.FastletName,
+		"total", time.Since(started).String(), "runtime", time.Since(runtimeStarted).String())
+	if observed.Runtime.State == fastletapi.RuntimeStateReady {
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromFastlet(updated, observed), Generation: updated.Generation}, nil
+	}
 	return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
+}
+
+func cancelSupersededResumeUpload(ctx context.Context, orchestrator *orchestration.Orchestrator, updated *apiv1alpha2.Sandbox, prevPublishing *apiv1alpha2.CheckpointStatus) {
+	if prevPublishing == nil {
+		return
+	}
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	cancelTarget := updated.DeepCopy()
+	cancelTarget.Status.Runtime.Checkpoint = prevPublishing
+	if cancelErr := orchestrator.DeleteCheckpointWithCancel(cancelCtx, cancelTarget, prevPublishing.CheckpointID, true); cancelErr != nil {
+		var failure *fastletapi.FastletError
+		if !errors.As(cancelErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
+			klog.FromContext(ctx).Error(cancelErr, "Superseded publishing checkpoint upload cancellation deferred",
+				"sandbox", updated.Name, "checkpointID", prevPublishing.CheckpointID)
+		}
+	}
+}
+
+func fastPathResumeAffinity(checkpoint *apiv1alpha2.CheckpointStatus) placement.FastletAffinity {
+	if checkpoint == nil {
+		return placement.FastletAffinity{}
+	}
+	if apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
+		return placement.FastletAffinity{
+			Mode:        placement.AffinityRequired,
+			FastletName: checkpoint.FastletName,
+			PodUID:      string(checkpoint.FastletPodUID),
+		}
+	}
+	if checkpoint.FastletName == "" {
+		return placement.FastletAffinity{}
+	}
+	return placement.FastletAffinity{
+		Mode:        placement.AffinityPreferred,
+		FastletName: checkpoint.FastletName,
+		PodUID:      string(checkpoint.FastletPodUID),
+	}
+}
+
+func (s *Server) selectFastletsForResume(
+	orchestrator *orchestration.Orchestrator,
+	resuming *apiv1alpha2.Sandbox,
+	parameters orchestration.RuntimeParameters,
+	affinity placement.FastletAffinity,
+) ([]placement.FastletInfo, error) {
+	rankedFastlets, err := orchestrator.FastPathCandidatesWithAffinity(resuming, string(resuming.UID), parameters, nil, affinity)
+	if err != nil {
+		return nil, grpcResumeAffinityError(err)
+	}
+	rankedFastlets = compatibleCandidates(rankedFastlets, parameters.FastletRevision)
+	if len(rankedFastlets) == 0 {
+		if affinity.Mode == placement.AffinityRequired {
+			return nil, status.Error(codes.FailedPrecondition, "required Fastlet does not have the current Pool compatibility revision")
+		}
+		return nil, status.Error(codes.ResourceExhausted, "no Fastlet has the current Pool compatibility revision")
+	}
+	return rankedFastlets, nil
+}
+
+// commitResumeIntentAndAssignment atomically commits spec.state=Running, the
+// new durable assignment annotation, resolved resource annotations, and the
+// cleanup finalizer in one fenced Kubernetes Update.
+func (s *Server) commitResumeIntentAndAssignment(
+	ctx context.Context,
+	initial *apiv1alpha2.Sandbox,
+	pool *apiv1alpha2.SandboxPool,
+	parameters orchestration.RuntimeParameters,
+	candidate placement.FastletInfo,
+	request *fastpathv2.ResumeSandboxRequest,
+) (*apiv1alpha2.Sandbox, assignment.AssignmentEnvelope, bool, error) {
+	runtimeInstanceID, err := idgen.GenerateRequestID()
+	if err != nil {
+		return nil, assignment.AssignmentEnvelope{}, false, status.Errorf(codes.Internal, "generate runtime instance ID: %v", err)
+	}
+	key := client.ObjectKeyFromObject(initial)
+	var (
+		committed    apiv1alpha2.Sandbox
+		envelope     assignment.AssignmentEnvelope
+		needsRestore bool
+	)
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return err
+		}
+		nextEnvelope, restore, mutated, prepErr := prepareResumeCommit(ctx, &current, initial.UID, pool, parameters, candidate, runtimeInstanceID, request, s.clockNow())
+		if prepErr != nil {
+			return prepErr
+		}
+		if mutated {
+			if err := s.K8sClient.Update(ctx, &current); err != nil {
+				return err
+			}
+		}
+		committed, envelope, needsRestore = current, nextEnvelope, restore
+		return nil
+	})
+	if err != nil {
+		if status.Code(err) != codes.Unknown {
+			return nil, assignment.AssignmentEnvelope{}, false, err
+		}
+		if ctx.Err() != nil {
+			return nil, assignment.AssignmentEnvelope{}, false, status.FromContextError(ctx.Err()).Err()
+		}
+		return nil, assignment.AssignmentEnvelope{}, false, grpcKubernetesError(err)
+	}
+	return &committed, envelope, needsRestore, nil
+}
+
+func prepareResumeCommit(
+	ctx context.Context,
+	current *apiv1alpha2.Sandbox,
+	expectedUID types.UID,
+	pool *apiv1alpha2.SandboxPool,
+	parameters orchestration.RuntimeParameters,
+	candidate placement.FastletInfo,
+	runtimeInstanceID string,
+	request *fastpathv2.ResumeSandboxRequest,
+	now time.Time,
+) (envelope assignment.AssignmentEnvelope, needsRestore, mutated bool, err error) {
+	if current.UID != expectedUID {
+		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", expectedUID, current.UID)
+	}
+	if err := checkReferenceUID(current, request.Sandbox.ExpectedUid); err != nil {
+		return assignment.AssignmentEnvelope{}, false, false, err
+	}
+	alreadyRunning, err := validateResumePreconditions(current, request, now)
+	if err != nil {
+		return assignment.AssignmentEnvelope{}, false, false, err
+	}
+	if alreadyRunning {
+		return assignment.AssignmentEnvelope{}, false, false, nil
+	}
+	existingEnvelope, envErr := assignment.AssignmentFromAnnotation(current)
+	if envErr != nil {
+		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.FailedPrecondition, "read Sandbox assignment: %v", envErr)
+	}
+	checkpoint := current.Status.Runtime.Checkpoint
+	current.Spec.State = apiv1alpha2.SandboxStateRunning
+	if err := applyPauseFenceAnnotation(current, apiv1alpha2.SandboxStateRunning, request.RequestId); err != nil {
+		return assignment.AssignmentEnvelope{}, false, false, err
+	}
+	applyStateTraceAnnotations(ctx, current, apiv1alpha2.SandboxStateRunning)
+	if checkpoint == nil || current.Status.Runtime.State == apiv1alpha2.RuntimePausing || existingEnvelope != nil {
+		return assignment.AssignmentEnvelope{}, false, true, nil
+	}
+	if apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing &&
+		(candidate.PodName != checkpoint.FastletName || candidate.PodUID != string(checkpoint.FastletPodUID)) {
+		return assignment.AssignmentEnvelope{}, false, false, status.Error(codes.Aborted, "Sandbox checkpoint changed concurrently during resume")
+	}
+	if err := validateResumeResourceIntent(current, pool, parameters); err != nil {
+		return assignment.AssignmentEnvelope{}, false, false, err
+	}
+	attempt := max(current.Status.Placement.Attempt, checkpoint.AssignmentAttempt) + 1
+	generation := max(current.Status.Runtime.Generation, checkpoint.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
+	routeGeneration := max(current.Status.DataPlane.RouteGeneration, int64(1))
+	desired, envBuildErr := orchestration.AssignmentForCandidate(candidate, attempt, generation, routeGeneration, runtimeInstanceID)
+	if envBuildErr != nil {
+		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.FailedPrecondition, "invalid Fastlet candidate: %v", envBuildErr)
+	}
+	if !slices.Contains(current.Finalizers, assignment.CleanupFinalizer) {
+		current.Finalizers = append(current.Finalizers, assignment.CleanupFinalizer)
+	}
+	if err := assignment.SetAssignmentAnnotation(current, desired); err != nil {
+		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.Internal, "encode assignment: %v", err)
+	}
+	assignment.ProjectResolvedResourceAnnotations(current, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
+	return desired, true, true, nil
+}
+
+func validateResumeResourceIntent(current *apiv1alpha2.Sandbox, pool *apiv1alpha2.SandboxPool, selected orchestration.RuntimeParameters) error {
+	resolvedParams, err := fastPathRuntimeParameters(pool, current)
+	if err != nil {
+		return grpcResumeAffinityError(err)
+	}
+	if err := assignment.ValidateResolvedResourceAnnotations(current, pool.Spec.SandboxResources.Hash(), resolvedParams.ResolvedResources); err != nil {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if !reflect.DeepEqual(resolvedParams.ResolvedResources, selected.ResolvedResources) {
+		return status.Error(codes.Aborted, "Sandbox resources changed concurrently during resume")
+	}
+	return nil
+}
+
+func (s *Server) provisionResumedRuntime(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume) (*fastletapi.SandboxStatus, error) {
+	tried := make(map[placement.FastletID]struct{})
+	requiredAffinity := hasRequiredResumeAffinity(accepted)
+	for index := 0; index < len(accepted.candidates) && len(tried) < maxCreateCandidateAttempts; index++ {
+		candidate := accepted.candidates[index]
+		if _, duplicate := tried[candidate.ID]; duplicate {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		tried[candidate.ID] = struct{}{}
+		if index > 0 {
+			orchestration.RecordTopKRetry("attempt")
+			if err := s.advanceResumeAssignment(ctx, orchestrator, accepted, candidate); err != nil {
+				return nil, err
+			}
+		}
+		response, callErr := orchestrator.CreateRuntimeOnCandidateWithCompletion(
+			ctx, accepted.sandbox, candidate, accepted.assignment, fastletapi.CreateCompletionReady, accepted.parameters,
+		)
+		if callErr == nil && response != nil && response.Sandbox != nil {
+			return response.Sandbox, nil
+		}
+		if callErr == nil {
+			return nil, status.Error(codes.Unavailable, "Fastlet Create returned no Sandbox observation; Sandbox resume intent is persisted for Controller recovery")
+		}
+		retryNext, err := s.handleResumeCandidateFailure(ctx, orchestrator, accepted, candidate, index, tried, callErr, requiredAffinity)
+		if !retryNext {
+			return nil, err
+		}
+	}
+	return nil, status.Error(codes.ResourceExhausted, orchestration.ErrNoCandidate.Error())
+}
+
+func (s *Server) handleResumeCandidateFailure(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	accepted *acceptedResume,
+	candidate placement.FastletInfo,
+	index int,
+	tried map[placement.FastletID]struct{},
+	callErr error,
+	requiredAffinity bool,
+) (bool, error) {
+	if ctx.Err() != nil {
+		return false, status.FromContextError(ctx.Err()).Err()
+	}
+	if requiredAffinity {
+		return false, s.handleRequiredAffinityResumeFailure(ctx, orchestrator, accepted, callErr)
+	}
+	if orchestration.IsTerminalSandboxActionFailure(callErr) {
+		return false, status.Errorf(codes.FailedPrecondition, "Sandbox Action failed: %v", callErr)
+	}
+	if !orchestration.IsCandidateRejection(callErr) && !errors.Is(callErr, orchestration.ErrLocalReservationConflict) {
+		return false, status.Errorf(codes.Unavailable, "Sandbox resume intent is persisted and Controller will retry: %v", callErr)
+	}
+	hasBudget := len(tried) < maxCreateCandidateAttempts
+	if index+1 == len(accepted.candidates) && hasBudget {
+		if err := s.refreshResumeCandidates(orchestrator, accepted, candidate, tried); err != nil {
+			return false, err
+		}
+	}
+	if index+1 < len(accepted.candidates) && hasBudget {
+		orchestration.RecordTopKRetry("candidate_rejected")
+		klog.FromContext(ctx).Info("fastlet resume candidate rejected; advancing to the next candidate",
+			"fastlet", candidate.ID, "sandbox", accepted.sandbox.Name, "err", callErr)
+		return true, nil
+	}
+	if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
+		return false, err
+	}
+	return false, status.Errorf(codes.ResourceExhausted, "all Fastlet candidates rejected admission: %v", callErr)
+}
+
+func hasRequiredResumeAffinity(accepted *acceptedResume) bool {
+	if accepted == nil {
+		return false
+	}
+	if _, required, err := orchestration.RequiredAffinity(accepted.sandbox); err == nil {
+		return required
+	}
+	return accepted.affinity.Mode == placement.AffinityRequired
+}
+
+func (s *Server) handleRequiredAffinityResumeFailure(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume, callErr error) error {
+	if orchestration.IsTerminalSandboxActionFailure(callErr) {
+		if fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects {
+			if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
+				return err
+			}
+		}
+		return status.Errorf(codes.FailedPrecondition, "Sandbox Action failed: %v", callErr)
+	}
+	var affinityErr *placement.AffinityRejectionError
+	if errors.As(callErr, &affinityErr) {
+		if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
+			return err
+		}
+		return grpcAffinityRejectionError(affinityErr)
+	}
+	var failure *fastletapi.FastletError
+	if !errors.As(callErr, &failure) {
+		return status.Errorf(codes.Unavailable, "Sandbox resume intent is persisted and Controller will retry: %v", callErr)
+	}
+	rejectedBeforeSideEffects := fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects
+	code, msg, matched := classifyRequiredAffinityFastletError(failure, callErr, rejectedBeforeSideEffects)
+	if !matched {
+		return status.Errorf(codes.Unavailable, "Sandbox resume intent is persisted and Controller will retry: %v", callErr)
+	}
+	if rejectedBeforeSideEffects {
+		if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
+			return err
+		}
+	}
+	return status.Error(code, msg)
+}
+
+func (s *Server) refreshResumeCandidates(
+	orchestrator *orchestration.Orchestrator,
+	accepted *acceptedResume,
+	candidate placement.FastletInfo,
+	tried map[placement.FastletID]struct{},
+) error {
+	parameters := orchestration.RuntimeParameters{
+		RuntimeName: candidate.RuntimeName, RuntimeProfileHash: accepted.assignment.RuntimeProfileHash,
+		ResourceProfileHash: accepted.assignment.ResourceProfileHash, InfraRevision: accepted.assignment.InfraRevision,
+		FastletRevision: candidate.FastletRevision,
+		ResourceMode:    accepted.parameters.ResourceMode,
+		ResourceDemand:  accepted.parameters.ResourceDemand,
+	}
+	if accepted.parameters.PoolUID != "" {
+		parameters = accepted.parameters
+	}
+	more, selectionErr := orchestrator.FastPathCandidatesMatching(accepted.sandbox, string(accepted.sandbox.UID), parameters, tried)
+	if selectionErr != nil && !errors.Is(selectionErr, orchestration.ErrNoCandidate) {
+		return status.Errorf(codes.Unavailable, "candidate refresh failed; resume intent retained: %v", selectionErr)
+	}
+	more = compatibleCandidates(more, parameters.FastletRevision)
+	remaining := maxCreateCandidateAttempts - len(tried)
+	if len(more) > remaining {
+		more = more[:remaining]
+	}
+	accepted.candidates = append(accepted.candidates, more...)
+	return nil
+}
+
+func (s *Server) advanceResumeAssignment(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume, candidate placement.FastletInfo) error {
+	// Tombstone the rejected candidate identity on Fastlet before replacing or
+	// cleaning up AnnotationAssignment so a split-role controller retry cannot
+	// concurrently admit a duplicate runtime on the previous candidate.
+	if err := s.fenceRejectedResumeAssignmentOnFastlet(ctx, orchestrator, accepted); err != nil {
+		return status.Errorf(codes.Unavailable, "rejected resume candidate %s could not be fenced on Fastlet; Sandbox resume intent is persisted for Controller recovery: %v", accepted.assignment.FastletName, err)
+	}
+	runtimeInstanceID, err := idgen.GenerateRequestID()
+	if err != nil {
+		return status.Errorf(codes.Internal, "generate runtime instance ID: %v", err)
+	}
+	next, err := orchestration.AssignmentForCandidate(
+		candidate, accepted.assignment.Attempt+1, accepted.assignment.InstanceGeneration, accepted.assignment.RouteGeneration+1, runtimeInstanceID,
+	)
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition, "invalid Fastlet candidate: %v", err)
+	}
+	sandbox, err := s.casResumeAssignment(ctx, accepted, next)
+	if err != nil {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		if status.Code(err) != codes.Unknown {
+			return err
+		}
+		if errors.Is(err, assignment.ErrAssignmentProjectionConflict) {
+			return status.Errorf(codes.Aborted, "assignment status projection did not converge: %v", err)
+		}
+		return status.Errorf(codes.Aborted, "assignment changed concurrently: %v", err)
+	}
+	accepted.sandbox, accepted.assignment = sandbox, next
+	return nil
+}
+
+func (s *Server) casResumeAssignment(ctx context.Context, accepted *acceptedResume, next assignment.AssignmentEnvelope) (*apiv1alpha2.Sandbox, error) {
+	sandbox, err := s.casResumeAssignmentAttempt(ctx, accepted, next)
+	if !errors.Is(err, assignment.ErrAssignmentProjectionConflict) {
+		return sandbox, err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, assignmentProjectionWaitTimeout)
+	defer cancel()
+	err = (wait.Backoff{
+		Duration: 10 * time.Millisecond, Factor: 2, Jitter: .1, Cap: 200 * time.Millisecond, Steps: 32,
+	}).DelayFunc().Until(waitCtx, true, true, func(ctx context.Context) (bool, error) {
+		var attemptErr error
+		sandbox, attemptErr = s.casResumeAssignmentAttempt(ctx, accepted, next)
+		if errors.Is(attemptErr, assignment.ErrAssignmentProjectionConflict) {
+			return false, nil
+		}
+		return attemptErr == nil, attemptErr
+	})
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("projection did not converge within %s: %w", assignmentProjectionWaitTimeout, assignment.ErrAssignmentProjectionConflict)
+	}
+	return sandbox, err
+}
+
+// casResumeAssignmentAttempt advances AnnotationAssignment to the next fallback
+// candidate only while the Running resume intent, spec generation, and
+// checkpoint lineage remain intact. Without this fence, a concurrent spec
+// update back to Paused could clear ResumeCheckpoint and make the fallback
+// candidate boot a fresh image instead of restoring the checkpoint.
+func (s *Server) casResumeAssignmentAttempt(ctx context.Context, accepted *acceptedResume, next assignment.AssignmentEnvelope) (*apiv1alpha2.Sandbox, error) {
+	if err := accepted.assignment.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid expected assignment: %w", err)
+	}
+	nextValue, err := assignment.EncodeAssignment(next)
+	if err != nil {
+		return nil, err
+	}
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	expectedCheckpointID := ""
+	if accepted.sandbox.Status.Runtime.Checkpoint != nil {
+		expectedCheckpointID = accepted.sandbox.Status.Runtime.Checkpoint.CheckpointID
+	}
+	var result *apiv1alpha2.Sandbox
+	err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return err
+		}
+		if err := s.validateResumeCandidateSwitch(&current, accepted, expectedCheckpointID); err != nil {
+			return err
+		}
+		before := current.DeepCopy()
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+		current.Annotations[assignment.AnnotationAssignment] = nextValue
+		if err := s.K8sClient.Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		result = current.DeepCopy()
+		return nil
+	})
+	if err != nil {
+		s.cleanupSupersededRejectedResumeAssignment(ctx, accepted, err)
+	}
+	return result, err
+}
+
+func (s *Server) validateResumeCandidateSwitch(current *apiv1alpha2.Sandbox, accepted *acceptedResume, expectedCheckpointID string) error {
+	if current.UID != accepted.sandbox.UID {
+		return status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", accepted.sandbox.UID, current.UID)
+	}
+	if current.DeletionTimestamp != nil {
+		return assignment.ErrSandboxDeleting
+	}
+	if current.Spec.State != apiv1alpha2.SandboxStateRunning {
+		return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent pause")
+	}
+	if current.Generation != accepted.sandbox.Generation {
+		return status.Errorf(codes.Aborted, "Sandbox generation changed during resume: expected %d, current %d", accepted.sandbox.Generation, current.Generation)
+	}
+	if sandboxResetPending(current) || resetRevisionAdvanced(accepted.sandbox, current) {
+		return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
+	}
+	if sandboxExpirationPending(current, s.clockNow()) {
+		return status.Error(codes.FailedPrecondition, "Sandbox desired lifetime expired and cannot be resumed; use resetRevision to start a fresh instance")
+	}
+	if current.Status.Runtime.Checkpoint == nil ||
+		(expectedCheckpointID != "" && current.Status.Runtime.Checkpoint.CheckpointID != expectedCheckpointID) {
+		return status.Error(codes.Aborted, "Sandbox checkpoint changed concurrently during resume")
+	}
+	annotated, err := assignment.AssignmentFromAnnotation(current)
+	if err != nil {
+		return err
+	}
+	if annotated == nil || *annotated != accepted.assignment {
+		return assignment.ErrAssignmentAnnotationChanged
+	}
+	if _, err := assignment.EffectiveAssignment(current); err != nil {
+		return err
+	}
+	return nil
+}
+
+func placementMatchesEnvelope(p apiv1alpha2.PlacementStatus, expected assignment.AssignmentEnvelope) bool {
+	return p.FastletName == expected.FastletName &&
+		string(p.FastletPodUID) == expected.FastletPodUID &&
+		p.Attempt == expected.Attempt
+}
+
+// resumePlacementAllowsCleanup allows rolling back or cleaning up a rejected
+// resume assignment both when status.placement is still unprojected and when a
+// split-role controller already projected the exact same assignment before the
+// Fastlet rejected admission.
+func resumePlacementAllowsCleanup(current *apiv1alpha2.Sandbox, expected assignment.AssignmentEnvelope) bool {
+	if current == nil {
+		return false
+	}
+	switch current.Status.Runtime.State {
+	case apiv1alpha2.RuntimeReady, apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+		return false
+	}
+	if current.Status.Placement.FastletName == "" {
+		return true
+	}
+	return placementMatchesEnvelope(current.Status.Placement, expected)
+}
+
+// persistConsumedResumeFences durably records the consumed Attempt and next
+// RouteGeneration in status before removing a rejected or superseded
+// AnnotationAssignment. Fastlet's Action Manager retires (InstanceGeneration,
+// Attempt, RouteGeneration) on create cleanup even when returning
+// RejectedBeforeSideEffects, so omitting this write would cause the next
+// resume to reuse a retired tuple and fail permanently with
+// ErrorGenerationFenced.
+func (s *Server) persistConsumedResumeFences(
+	ctx context.Context,
+	accepted *acceptedResume,
+	validate func(*apiv1alpha2.Sandbox) bool,
+) (bool, error) {
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	proceed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				proceed = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != accepted.sandbox.UID || current.DeletionTimestamp != nil ||
+			!resumePlacementAllowsCleanup(&current, accepted.assignment) ||
+			!resumeAssignmentMatches(&current, accepted.assignment) ||
+			(validate != nil && !validate(&current)) {
+			proceed = false
+			return nil
+		}
+		wantAttempt := max(current.Status.Placement.Attempt, accepted.assignment.Attempt)
+		wantGeneration := max(current.Status.Runtime.Generation, accepted.assignment.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
+		wantRouteGen := max(current.Status.DataPlane.RouteGeneration, accepted.assignment.RouteGeneration+1)
+		if current.Status.Placement.FastletName == "" &&
+			current.Status.Placement.Attempt == wantAttempt &&
+			current.Status.Runtime.Generation == wantGeneration &&
+			current.Status.DataPlane.RouteGeneration == wantRouteGen {
+			proceed = true
+			return nil
+		}
+		before := current.DeepCopy()
+		current.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: wantAttempt}
+		current.Status.Runtime.Generation = wantGeneration
+		current.Status.DataPlane.RouteGeneration = wantRouteGen
+		if err := s.K8sClient.Status().Patch(ctx, &current, client.MergeFrom(before)); err != nil {
+			return err
+		}
+		proceed = true
+		return nil
+	})
+	return proceed, err
+}
+
+// cleanupSupersededRejectedResumeAssignment persists consumed fences and
+// removes the proven-rejected candidate's unprojected assignment annotation
+// when a concurrent pause supersedes a fallback switch, so the Paused Sandbox
+// is not left with an orphaned assignment annotation or retired fence tuple.
+func (s *Server) cleanupSupersededRejectedResumeAssignment(ctx context.Context, accepted *acceptedResume, switchErr error) {
+	if status.Code(switchErr) != codes.Aborted && status.Code(switchErr) != codes.FailedPrecondition {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	proceed, fenceErr := s.persistConsumedResumeFences(cleanupCtx, accepted, func(current *apiv1alpha2.Sandbox) bool {
+		return current.Spec.State == apiv1alpha2.SandboxStatePaused
+	})
+	if fenceErr != nil {
+		klog.FromContext(ctx).V(2).Info("fence persistence for rejected resume assignment deferred", "sandbox", accepted.sandbox.Name, "err", fenceErr)
+		return
+	}
+	if !proceed {
+		return
+	}
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	if _, _, err := assignment.RemoveAssignmentAnnotation(cleanupCtx, s.K8sClient, key, accepted.assignment); err != nil {
+		klog.FromContext(ctx).V(2).Info("cleanup of rejected resume assignment deferred", "sandbox", accepted.sandbox.Name, "err", err)
+	}
+}
+
+func resumeAssignmentMatches(current *apiv1alpha2.Sandbox, expected assignment.AssignmentEnvelope) bool {
+	envelope, err := assignment.AssignmentFromAnnotation(current)
+	return err == nil && envelope != nil && *envelope == expected
+}
+
+// fenceRejectedResumeAssignmentOnFastlet sends Delete + RuntimeGone to the
+// assigned Fastlet so the consumed assignment identity is tombstoned before
+// AnnotationAssignment is discarded or replaced. Even when this RPC observed
+// RejectedBeforeSideEffects, a split-role controller could have concurrently
+// retried Create for the same identity and succeeded; tombstoning on Fastlet
+// proves no runtime remains and permanently fences delayed Creates.
+func (s *Server) fenceRejectedResumeAssignmentOnFastlet(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	accepted *acceptedResume,
+) error {
+	if orchestrator == nil || accepted == nil || accepted.sandbox == nil {
+		return nil
+	}
+	target := accepted.sandbox.DeepCopy()
+	if err := assignment.SetAssignmentAnnotation(target, accepted.assignment); err != nil {
+		return err
+	}
+	if err := orchestrator.DeleteRuntime(ctx, target); err != nil {
+		return err
+	}
+	gone, err := orchestrator.RuntimeGone(ctx, target)
+	if err != nil {
+		return err
+	}
+	if !gone {
+		return errors.New("rejected resume runtime is not yet gone on Fastlet")
+	}
+	return nil
+}
+
+// rollbackRejectedResume tombstones the rejected identity on Fastlet, persists
+// consumed fences, reverts spec.state=Paused, and removes the uncommitted
+// assignment annotation when every attempted Fastlet rejected admission.
+// Fenced by Fastlet tombstone, UID, generation, exact assignment envelope, and
+// matching (or empty) status.placement so concurrent creates or updates are
+// never orphaned or clobbered.
+func (s *Server) rollbackRejectedResume(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume, rejection error) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if fenceErr := s.fenceRejectedResumeAssignmentOnFastlet(rollbackCtx, orchestrator, accepted); fenceErr != nil {
+		return status.Errorf(codes.Unavailable, "resume rejected and Fastlet fence failed; Sandbox resume intent is persisted for Controller recovery: rejection=%v fence=%v", rejection, fenceErr)
+	}
+	proceed, fenceErr := s.persistConsumedResumeFences(rollbackCtx, accepted, func(current *apiv1alpha2.Sandbox) bool {
+		return current.Generation == accepted.sandbox.Generation && current.Spec.State == apiv1alpha2.SandboxStateRunning
+	})
+	if fenceErr != nil {
+		return status.Errorf(codes.Unavailable, "resume rejected and fence persistence failed: rejection=%v rollback=%v", rejection, fenceErr)
+	}
+	if !proceed {
+		return nil
+	}
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	rolledBack := false
+	needsStatusCleanup := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(rollbackCtx, key, &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != accepted.sandbox.UID || current.DeletionTimestamp != nil ||
+			current.Generation != accepted.sandbox.Generation ||
+			current.Spec.State != apiv1alpha2.SandboxStateRunning ||
+			!resumePlacementAllowsCleanup(&current, accepted.assignment) ||
+			!resumeAssignmentMatches(&current, accepted.assignment) {
+			return nil
+		}
+		needsStatusCleanup = current.Status.Placement.FastletName != "" ||
+			(current.Status.Runtime.Checkpoint != nil &&
+				current.Status.Runtime.State != apiv1alpha2.RuntimePaused &&
+				current.Status.Runtime.State != apiv1alpha2.RuntimePublishing)
+		current.Spec.State = apiv1alpha2.SandboxStatePaused
+		delete(current.Annotations, assignment.AnnotationAssignment)
+		delete(current.Annotations, assignment.AnnotationTraceParent)
+		delete(current.Annotations, assignment.AnnotationTraceState)
+		delete(current.Annotations, assignment.AnnotationTraceTarget)
+		if err := s.K8sClient.Update(rollbackCtx, &current); err != nil {
+			return err
+		}
+		rolledBack = true
+		return nil
+	})
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "resume rejected and intent rollback failed: rejection=%v rollback=%v", rejection, err)
+	}
+	if rolledBack && needsStatusCleanup {
+		s.finalizeRejectedResumeStatus(rollbackCtx, accepted)
+	}
+	return nil
+}
+
+// finalizeRejectedResumeStatus clears any status.placement re-projected by a
+// split-role controller between fence persistence and intent rollback, and
+// restores Paused/Publishing runtime state when the rejected attempt had moved
+// status to Pending/Resuming.
+func (s *Server) finalizeRejectedResumeStatus(ctx context.Context, accepted *acceptedResume) {
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != accepted.sandbox.UID || current.DeletionTimestamp != nil ||
+			current.Spec.State != apiv1alpha2.SandboxStatePaused {
+			return nil
+		}
+		env, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if env != nil {
+			return nil
+		}
+		before := current.DeepCopy()
+		changed := false
+		if current.Status.Placement.FastletName != "" && placementMatchesEnvelope(current.Status.Placement, accepted.assignment) {
+			current.Status.Placement = apiv1alpha2.PlacementStatus{
+				Attempt: max(current.Status.Placement.Attempt, accepted.assignment.Attempt),
+			}
+			current.Status.Runtime.Generation = max(current.Status.Runtime.Generation, accepted.assignment.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
+			current.Status.DataPlane.RouteGeneration = max(current.Status.DataPlane.RouteGeneration, accepted.assignment.RouteGeneration+1)
+			changed = true
+		}
+		if ckpt := current.Status.Runtime.Checkpoint; ckpt != nil &&
+			(current.Status.Runtime.State == apiv1alpha2.RuntimePending || current.Status.Runtime.State == apiv1alpha2.RuntimeResuming) {
+			targetState := apiv1alpha2.RuntimePaused
+			if apiv1alpha2.NormalizeCheckpointPublishState(ckpt.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
+				targetState = apiv1alpha2.RuntimePublishing
+			}
+			setFastPathSandboxStates(&current.Status, targetState, apiv1alpha2.DataPlaneUnavailable, "Sandbox resume rejected before runtime side effects; remaining paused")
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return s.K8sClient.Status().Patch(ctx, &current, client.MergeFrom(before))
+	})
+}
+
+// projectFastPathResumeStatus projects the new placement, fences, and observed
+// Fastlet state into Sandbox status in one fenced Status().Update. When the
+// runtime is Ready it clears the one-shot checkpoint and returns any superseded
+// Publishing checkpoint for best-effort upload cancellation.
+func (s *Server) projectFastPathResumeStatus(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	resumed *apiv1alpha2.Sandbox,
+	expectedAssignment assignment.AssignmentEnvelope,
+	observed *fastletapi.SandboxStatus,
+) (*apiv1alpha2.Sandbox, *apiv1alpha2.CheckpointStatus, error) {
+	var prevPublishing *apiv1alpha2.CheckpointStatus
+	updated, err := s.patchSandboxStatus(ctx, client.ObjectKeyFromObject(resumed), resumed.UID, func(current *apiv1alpha2.Sandbox) error {
+		if current.DeletionTimestamp != nil {
+			return status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
+		}
+		switch current.Status.Runtime.State {
+		case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+			return status.Errorf(codes.Aborted, "Sandbox transitioned to terminal state %q during resume", current.Status.Runtime.State)
+		}
+		if current.Spec.State == apiv1alpha2.SandboxStatePaused {
+			return errResumeSupersededByPause
+		}
+		if sandboxResetPending(current) || resetRevisionAdvanced(resumed, current) {
+			return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
+		}
+		if sandboxExpirationPending(current, s.clockNow()) {
+			return status.Error(codes.Aborted, "Sandbox expired during resume")
+		}
+		curEnvelope, envErr := assignment.AssignmentFromAnnotation(current)
+		if envErr != nil || curEnvelope == nil || *curEnvelope != expectedAssignment {
+			return status.Error(codes.Aborted, "Sandbox assignment changed concurrently during resume")
+		}
+		return nil
+	}, func(status *apiv1alpha2.SandboxStatus, generation int64) {
+		prevPublishing = nil
+		status.Placement = expectedAssignment.StatusPlacement()
+		status.Runtime.Generation = expectedAssignment.InstanceGeneration
+		status.DataPlane.RouteGeneration = expectedAssignment.RouteGeneration
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionResourceResolved, metav1.ConditionTrue, generation,
+			"Resolved", "Sandbox resources are admissible under the Pool policy")
+
+		projectionTarget := resumed.DeepCopy()
+		projectionTarget.Generation = generation
+		orchestration.ProjectObservedStatus(status, projectionTarget, observed)
+		if observed.Runtime.State == fastletapi.RuntimeStateReady {
+			if status.Runtime.Checkpoint != nil &&
+				apiv1alpha2.NormalizeCheckpointPublishState(status.Runtime.Checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
+				prevPublishing = status.Runtime.Checkpoint.DeepCopy()
+			}
+			status.Runtime.Checkpoint = nil
+			status.Runtime.PauseAttempt = 0
+			setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+				"Resumed", "Sandbox resumed from its checkpoint")
+			return
+		}
+		setFastPathSandboxStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")
+		setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
+			"Resuming", "Sandbox is resuming from its checkpoint")
+	})
+	if err != nil {
+		if errors.Is(err, errResumeSupersededByPause) {
+			s.cleanupSupersededRestoredRuntime(ctx, orchestrator, resumed, expectedAssignment)
+			return nil, nil, status.Error(codes.Aborted, errResumeSupersededByPause.Error())
+		}
+		if status.Code(err) != codes.Unknown {
+			return nil, nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, nil, status.FromContextError(ctx.Err()).Err()
+		}
+		return nil, nil, grpcKubernetesError(err)
+	}
+	return updated, prevPublishing, nil
+}
+
+// cleanupSupersededRestoredRuntime best-effort deletes the newly restored VM
+// and clears its assignment (advancing fences) when a concurrent spec.state=Paused
+// supersedes a FastPath restore before status projection. If cleanup is
+// incomplete or this process crashes, reconcilePause finishes tearing down any
+// remaining assignment annotation on RuntimePaused/RuntimePublishing.
+func (s *Server) cleanupSupersededRestoredRuntime(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	resumed *apiv1alpha2.Sandbox,
+	expectedAssignment assignment.AssignmentEnvelope,
+) {
+	if orchestrator == nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	key := client.ObjectKeyFromObject(resumed)
+	var current apiv1alpha2.Sandbox
+	if err := s.K8sClient.Get(cleanupCtx, key, &current); err != nil {
+		return
+	}
+	if current.UID != resumed.UID || current.Spec.State != apiv1alpha2.SandboxStatePaused ||
+		(current.Status.Runtime.State != apiv1alpha2.RuntimePaused && current.Status.Runtime.State != apiv1alpha2.RuntimePublishing) ||
+		!resumeAssignmentMatches(&current, expectedAssignment) {
+		return
+	}
+	if err := orchestrator.DeleteRuntime(cleanupCtx, &current); err != nil {
+		klog.FromContext(ctx).V(2).Info("superseded resumed runtime deletion deferred to reconciler", "sandbox", current.Name, "err", err)
+		return
+	}
+	gone, err := orchestrator.RuntimeGone(cleanupCtx, &current)
+	if err != nil || !gone {
+		return
+	}
+	// Persist the consumed Attempt and next RouteGeneration before removing
+	// AnnotationAssignment because Status.Placement.FastletName is still empty
+	// (ClearAssignment's clearAssignmentProjection skips fence updates when
+	// Status.Placement.FastletName == "").
+	proceed, fenceErr := s.persistConsumedResumeFences(cleanupCtx, &acceptedResume{sandbox: resumed, assignment: expectedAssignment}, func(live *apiv1alpha2.Sandbox) bool {
+		return live.Spec.State == apiv1alpha2.SandboxStatePaused
+	})
+	if fenceErr != nil || !proceed {
+		return
+	}
+	if _, err := orchestrator.ClearAssignment(cleanupCtx, &current, false); err != nil {
+		klog.FromContext(ctx).V(2).Info("superseded resumed assignment cleanup deferred to reconciler", "sandbox", current.Name, "err", err)
+	}
 }
 
 func grpcResumeAffinityError(err error) error {
