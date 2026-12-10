@@ -1782,11 +1782,16 @@ func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
 	// replica's informer has not synced the Publishing status yet) resolves
 	// the native publishing snapshot by template name while it is the
 	// current alias (newer than any succeeded sibling).
-	fallbackSnapshot, fallbackAffinity, fallbackOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1")
+	fallbackSnapshot, fallbackAffinity, fallbackOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeFirecracker)
 	require.True(t, fallbackOK, "the authoritative fallback must find the publishing native snapshot")
 	require.Equal(t, "snap-alias-new", fallbackSnapshot.Name)
 	require.Equal(t, placement.AffinityRequired, fallbackAffinity.Mode)
 	require.Equal(t, "fastlet-b", fallbackAffinity.FastletName)
+
+	// Non-Firecracker pools must not match native snapshots via the 404 fallback.
+	nonFCFallback, _, nonFCOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeContainer)
+	require.False(t, nonFCOK, "non-Firecracker pools must not rescue native template snapshots")
+	require.Nil(t, nonFCFallback)
 
 	// Once the newer alias also reaches Succeeded, soft affinity must target
 	// the NEWEST artifact's producer (not the first matching object), so a
@@ -1803,28 +1808,31 @@ func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
 	}
 	require.NoError(t, k8sClient.Create(t.Context(), newerSucceeded))
 	require.NoError(t, k8sClient.Status().Update(t.Context(), newerSucceeded))
-	softAffinity, hasSucceeded, staleNames := selectSnapshotAffinity(
+	sel := selectSnapshotAffinityResult(
 		[]apiv1alpha2.SandboxSnapshot{*oldSucceeded, *newerSucceeded}, "team/alias-tpl:v1", true)
-	require.True(t, hasSucceeded)
-	require.Equal(t, placement.AffinityPreferred, softAffinity.Mode)
-	require.Equal(t, "fastlet-b", softAffinity.FastletName, "the newest succeeded alias must provide the soft affinity")
-	require.Empty(t, staleNames)
+	require.True(t, sel.hasSucceeded)
+	require.Equal(t, placement.AffinityPreferred, sel.affinity.Mode)
+	require.Equal(t, "fastlet-b", sel.affinity.FastletName, "the newest succeeded alias must provide the soft affinity")
+	require.Empty(t, sel.staleNames)
 
 	// With the newer alias Succeeded, the publishing snapshot is superseded:
 	// the fallback correctly stands down (the S3 index is already written).
-	rescued, _, stillOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1")
+	rescued, _, stillOK := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "team/alias-tpl:v1", apiv1alpha2.RuntimeFirecracker)
 	require.False(t, stillOK, "a superseded publishing snapshot must not be rescued")
 	require.Nil(t, rescued)
 
-	// The fallback gate accepts native template names alongside oci:// refs,
-	// but only for pre-side-effects not-found pulls: an unknown outcome
-	// (e.g. a reset after the first Fastlet booted the VM) must never
-	// trigger a reroute that could double-execute the Sandbox.
+	// The fallback gate accepts native template names on Firecracker pools
+	// alongside oci:// refs, but only for pre-side-effects not-found pulls:
+	// an unknown outcome (e.g. a reset after the first Fastlet booted the VM)
+	// must never trigger a reroute that could double-execute the Sandbox.
 	nativeNotFound := &fastletapi.CreateCallError{
 		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
 		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorNotFound, Message: "native artifact set not found in the store"},
 	}
-	accepted := &acceptedCreate{sandbox: &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{Image: "team/alias-tpl:v1"}}}
+	accepted := &acceptedCreate{
+		sandbox:     &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{Image: "team/alias-tpl:v1"}},
+		poolRuntime: apiv1alpha2.RuntimeFirecracker,
+	}
 	require.True(t, shouldTryManifest404Fallback(accepted, nativeNotFound, false))
 	require.False(t, shouldTryManifest404Fallback(accepted, nil, false), "unknown outcomes must not trigger the native fallback")
 	unknownOutcome := &fastletapi.CreateCallError{
@@ -1832,8 +1840,145 @@ func TestNativeSnapshotAffinityRecencyAndFallback(t *testing.T) {
 		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorRuntimeUnavailable, Message: "connection reset after boot"},
 	}
 	require.False(t, shouldTryManifest404Fallback(accepted, unknownOutcome, false))
+	containerAccepted := &acceptedCreate{
+		sandbox:     &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{Image: "team/alias-tpl:v1"}},
+		poolRuntime: apiv1alpha2.RuntimeContainer,
+	}
+	require.False(t, shouldTryManifest404Fallback(containerAccepted, nativeNotFound, false), "non-Firecracker pools must not fall back on native template names")
 	accepted.sandbox.Spec.Image = ocitemplate.Prefix + "r.example/ns@sha256:" + strings.Repeat("8", 64)
 	require.True(t, shouldTryManifest404Fallback(accepted, nativeNotFound, false), "the fence is provider-agnostic: an oci ref with a pre-side-effects not-found pull also falls back")
+	containerAccepted.sandbox.Spec.Image = accepted.sandbox.Spec.Image
+	require.True(t, shouldTryManifest404Fallback(containerAccepted, nativeNotFound, false), "oci digest fallback remains available across runtimes")
+}
+
+func TestNativeTemplateRepublicationHotMapAndRecencyTieBreakers(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	t.Run("unseen-republishing-hot-map-survives-older-succeeded-in-routecache", func(t *testing.T) {
+		oldSucceeded := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-s1", Namespace: "default", CreationTimestamp: metav1.NewTime(t0)},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "repub-tpl"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				ManifestRef:    "s3://bucket/publish/1111111111111111/manifest.json",
+				ArtifactDigest: strings.Repeat("1", 64),
+				Triggered:      &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-old", FastletPodUID: "pod-old"},
+			},
+		}
+		server, k8sClient, _, _ := newAffinityTestServer(t, oldSucceeded)
+
+		// S2 is recorded in recentSnapshots before RouteCache's informer syncs it.
+		newPublishing := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-s2", Namespace: "default", CreationTimestamp: metav1.NewTime(t0.Add(time.Minute))},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "repub-tpl"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "s3://bucket/publish/2222222222222222/manifest.json",
+				ArtifactDigest:  strings.Repeat("2", 64),
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-new", FastletPodUID: "pod-new"},
+			},
+		}
+		server.recordPublishingSnapshot(newPublishing)
+
+		// First lookup: RouteCache only has S1 (Succeeded); S2 must not be evicted and must win.
+		aff, src := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "repub-tpl", apiv1alpha2.RuntimeFirecracker)
+		require.Equal(t, placement.AffinityRequired, aff.Mode)
+		require.Equal(t, "fastlet-new", aff.FastletName)
+		require.Equal(t, "snap-s2", src)
+
+		// Second lookup confirms S2 was retained in recentSnapshots, not deleted on the first hit.
+		aff2, src2 := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "repub-tpl", apiv1alpha2.RuntimeFirecracker)
+		require.Equal(t, placement.AffinityRequired, aff2.Mode)
+		require.Equal(t, "snap-s2", src2)
+
+		// Once S2 reaches Succeeded in RouteCache, recentSnapshots is evicted and RouteCache's soft affinity wins.
+		s2Done := newPublishing.DeepCopy()
+		s2Done.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseSucceeded
+		require.NoError(t, k8sClient.Create(t.Context(), s2Done))
+		require.NoError(t, k8sClient.Status().Update(t.Context(), s2Done))
+
+		aff3, src3 := server.resolveSnapshotAffinityWithSource(t.Context(), "default", "repub-tpl", apiv1alpha2.RuntimeFirecracker)
+		require.Equal(t, placement.AffinityPreferred, aff3.Mode)
+		require.Equal(t, "fastlet-new", aff3.FastletName)
+		require.Empty(t, src3)
+		_, _, stillHot := server.lookupRecentPublishingSnapshot("default", "repub-tpl", nil, nil)
+		require.False(t, stillHot, "settled S2 must be evicted from recentSnapshots")
+	})
+
+	t.Run("same-second-republication-and-multiple-publishing-pick-newest", func(t *testing.T) {
+		sameSecSucceeded := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "10"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				ManifestRef: "s3://bucket/publish/1111/manifest.json",
+				Triggered:   &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-1", FastletPodUID: "pod-1"},
+			},
+		}
+		sameSecPubOlder := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-2", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "12"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "s3://bucket/publish/2222/manifest.json",
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-2", FastletPodUID: "pod-2"},
+			},
+		}
+		sameSecPubNewer := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-3", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "15"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     "s3://bucket/publish/3333/manifest.json",
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-3", FastletPodUID: "pod-3"},
+			},
+		}
+
+		// Regardless of slice order, the newest Publishing snapshot wins over older Publishing and same-second Succeeded.
+		sel := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{sameSecPubOlder, sameSecSucceeded, sameSecPubNewer}, "same-sec", true)
+		require.False(t, sel.hasSucceeded)
+		require.Equal(t, placement.AffinityRequired, sel.affinity.Mode)
+		require.Equal(t, "fastlet-3", sel.affinity.FastletName)
+		require.Equal(t, "snap-3", sel.sourceSnapshotName)
+
+		// Without ResourceVersion, same-second Publishing still wins over Succeeded.
+		noRVSucc := sameSecSucceeded
+		noRVSucc.ResourceVersion = ""
+		noRVPub := sameSecPubOlder
+		noRVPub.ResourceVersion = ""
+		selNoRV := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{noRVSucc, noRVPub}, "same-sec", true)
+		require.False(t, selNoRV.hasSucceeded)
+		require.Equal(t, placement.AffinityRequired, selNoRV.affinity.Mode)
+		require.Equal(t, "snap-2", selNoRV.sourceSnapshotName)
+
+		// When Succeeded has a strictly higher ResourceVersion at the same second, Succeeded supersedes Publishing.
+		newerRVSucc := sameSecSucceeded
+		newerRVSucc.ResourceVersion = "20"
+		selSuccNewer := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{newerRVSucc, sameSecPubNewer}, "same-sec", true)
+		require.True(t, selSuccNewer.hasSucceeded)
+		require.Equal(t, placement.AffinityPreferred, selSuccNewer.affinity.Mode)
+		require.Equal(t, "fastlet-1", selSuccNewer.affinity.FastletName)
+	})
+
+	t.Run("404-fallback-ignores-oci-snapshot-sharing-template-name", func(t *testing.T) {
+		ociSharingName := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-oci-same-name", Namespace: "default", CreationTimestamp: metav1.NewTime(t0)},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "shared-name"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     ocitemplate.Prefix + "r.example/ns@sha256:" + strings.Repeat("a", 64),
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+			},
+		}
+		server, _, _, _ := newAffinityTestServer(t, ociSharingName)
+		matched, _, ok := server.findPublishingSnapshotFromAPIServer(t.Context(), "default", "shared-name", apiv1alpha2.RuntimeFirecracker)
+		require.False(t, ok, "an OCI snapshot carrying spec.templateName must never match native 404 fallback")
+		require.Nil(t, matched)
+	})
 }
 
 func TestCreateSandboxSucceededSnapshotUsesSoftAffinityAndFallsBackWhenFull(t *testing.T) {

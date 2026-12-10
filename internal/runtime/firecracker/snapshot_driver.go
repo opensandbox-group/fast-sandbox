@@ -10,6 +10,8 @@ package firecracker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -154,12 +156,74 @@ func checkRootfsVMMSelectionEligibility(selected *firecrackervmm.Selection, vmmD
 	return nil
 }
 
-// commitSnapshotCacheFiles commits the staged snapshot artifact set into the
-// node-local image cache (<StateRoot>/images/<imageKey>/). The staged files
-// are linked into a lock-owned commit directory rather than moved, so the
-// staging directory stays intact for the subsequent remote upload while the
-// shared inodes pin the cache entry against image-cache GC eviction
-// (st_nlink >= 2) until the upload window closes and staging is removed.
+type snapshotCacheMapping struct {
+	from string
+	to   string
+}
+
+type trackedOpenCacheFile struct {
+	file  *os.File
+	proof agentpull.VerifiedFile
+}
+
+// snapshotCacheMappings returns the ordered staging-to-cache file mappings for
+// a snapshot set, with the rootfs entry first and optional vault/policy
+// bundles included when present in staging.
+func snapshotCacheMappings(staging string, full bool) ([]snapshotCacheMapping, error) {
+	mappings := make([]snapshotCacheMapping, 0, 6)
+	mappings = append(mappings,
+		snapshotCacheMapping{from: publishedRootfsName, to: rootfsImageName},
+		snapshotCacheMapping{from: snapshotManifestName, to: snapshotManifestName},
+	)
+	if full {
+		mappings = append(mappings,
+			snapshotCacheMapping{from: vmstateSnapshotName, to: vmstateSnapshotName},
+			snapshotCacheMapping{from: memorySnapshotName, to: memorySnapshotName},
+		)
+	}
+	// The vault and policy files are optional bundle members; they ride
+	// into the cache so the restore path finds them next to the snapshot
+	// files. Mirror the assembly/publish stat contract: only absence skips
+	// a file — dropping it on a transient error would corrupt the
+	// node-local cache asymmetrically against the published set.
+	for _, bundleName := range []string{vaultBundleName, policyBundleName} {
+		if _, err := os.Stat(filepath.Join(staging, bundleName)); err == nil {
+			mappings = append(mappings, snapshotCacheMapping{from: bundleName, to: bundleName})
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat staged %s for the cache commit: %w", bundleName, err)
+		}
+	}
+	return mappings, nil
+}
+
+func stageSnapshotCacheFiles(staging, tmpDir string, mappings []snapshotCacheMapping, verified map[string]agentpull.VerifiedFile) (bool, map[string]trackedOpenCacheFile, error) {
+	trackedOpen := make(map[string]trackedOpenCacheFile)
+	pinned := true
+	for _, mapping := range mappings {
+		src := filepath.Join(staging, mapping.from)
+		if mapping.to != snapshotManifestName {
+			if f := openVerifiedStagedFile(src, verified[mapping.from]); f != nil {
+				trackedOpen[mapping.to] = trackedOpenCacheFile{file: f, proof: verified[mapping.from]}
+			}
+		}
+		dst := filepath.Join(tmpDir, mapping.to)
+		linked, err := linkOrCopyFile(src, dst)
+		if err != nil {
+			for _, entry := range trackedOpen {
+				_ = entry.file.Close()
+			}
+			return false, nil, fmt.Errorf("stage snapshot cache entry %s: %w", mapping.to, err)
+		}
+		if !linked {
+			pinned = false
+		}
+		if mapping.to != snapshotManifestName {
+			agentpull.PrepareCommittedCacheFile(dst)
+		}
+	}
+	return pinned, trackedOpen, nil
+}
+
 // commitSnapshotCacheFiles commits the staged snapshot artifact set into the
 // node-local image cache (<StateRoot>/images/<imageKey>/). The staged files
 // are linked into a lock-owned commit directory rather than moved, so the
@@ -180,11 +244,6 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 		return false, fmt.Errorf("%w: snapshot cache reference is required", ErrInvalidConfig)
 	}
 	if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
-		// The identical set is already cached, but its files may carry no
-		// task-owned pin (nlink == 1 after the earlier task was
-		// acknowledged). Re-link the cached files from this task's staging
-		// so the entry is pinned for this Publishing window too; byte
-		// identity is guaranteed by the digest check above.
 		if !relinkCommittedCacheToStaging(stateRoot, reference, staging, full) {
 			return false, nil
 		}
@@ -203,62 +262,24 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
 		}
 		releaseStaging()
 	}()
-	mappings := map[string]string{
-		publishedRootfsName:  rootfsImageName,
-		snapshotManifestName: snapshotManifestName,
+	mappings, err := snapshotCacheMappings(staging, full)
+	if err != nil {
+		return false, err
 	}
-	if full {
-		mappings[vmstateSnapshotName] = vmstateSnapshotName
-		mappings[memorySnapshotName] = memorySnapshotName
+	pinned, trackedOpen, err := stageSnapshotCacheFiles(staging, tmpDir, mappings, verified)
+	if err != nil {
+		return false, err
 	}
-	// The vault and policy files are optional bundle members; they ride
-	// into the cache so the restore path finds them next to the snapshot
-	// files. Mirror the assembly/publish stat contract: only absence skips
-	// a file — dropping it on a transient error would corrupt the
-	// node-local cache asymmetrically against the published set.
-	for _, bundleName := range []string{vaultBundleName, policyBundleName} {
-		if _, err := os.Stat(filepath.Join(staging, bundleName)); err == nil {
-			mappings[bundleName] = bundleName
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("stat staged %s for the cache commit: %w", bundleName, err)
-		}
-	}
-	type trackedOpenFile struct {
-		file  *os.File
-		proof agentpull.VerifiedFile
-	}
-	trackedOpen := make(map[string]trackedOpenFile)
 	defer func() {
 		for _, entry := range trackedOpen {
 			_ = entry.file.Close()
 		}
 	}()
-	pinned := true
-	for from, to := range mappings {
-		src := filepath.Join(staging, from)
-		if to != snapshotManifestName {
-			if f := openVerifiedStagedFile(src, verified[from]); f != nil {
-				trackedOpen[to] = trackedOpenFile{file: f, proof: verified[from]}
-			}
-		}
-		dst := filepath.Join(tmpDir, to)
-		linked, err := linkOrCopyFile(src, dst)
-		if err != nil {
-			return false, fmt.Errorf("stage snapshot cache entry %s: %w", to, err)
-		}
-		if !linked {
-			pinned = false
-		}
-		if to != snapshotManifestName {
-			agentpull.PrepareCommittedCacheFile(dst)
-		}
-	}
 	cacheDir := filepath.Join(imagesRoot, imageKey(reference))
 	if err := os.Rename(tmpDir, cacheDir); err != nil {
 		// A concurrent commit won the rename; if it committed the identical
 		// manifest digest, the set is already addressable — but this task
-		// still needs its own pin on the cached files (see
-		// relinkCommittedCacheToStaging).
+		// still needs its own pin on the cached files.
 		if alreadyCommittedSnapshotCache(stateRoot, reference, artifactDigest) {
 			if !relinkCommittedCacheToStaging(stateRoot, reference, staging, full) {
 				return false, nil
@@ -398,65 +419,70 @@ func linkOrCopyFile(src, dst string) (bool, error) {
 	return false, copyFile(src, dst)
 }
 
-// relinkCommittedCacheToStaging re-establishes the task-owned pin on an
-// already-committed cache entry: every cached file is atomically replaced by
-// a hardlink of this task's staged copy (byte-identical — the manifest
-// digest matched), restoring st_nlink >= 2 for as long as the staging
-// directory lives. The replacement links into a temporary name inside the
-// cache directory first and renames over the cached file, so a failure never
-// truncates the previously committed set and concurrent readers only ever
-// observe the old or the new inode. It reports false when any file cannot be
-// linked, and the caller must then treat the commit as unpinned instead of
-// advertising local consumption.
+func relinkTempPath(staging, name string) string {
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	return filepath.Join(staging, ".relink-"+name+"-"+hex.EncodeToString(nonce[:]))
+}
+
+// relinkCommittedCacheToStaging establishes a task-owned pin on an
+// already-committed cache entry by linking each cached inode into this task's
+// staging directory (via a per-call unique temporary name and atomic rename).
+// Linking cache -> staging instead of replacing cache files leaves the
+// committed cache untouched for concurrent readers, lets multiple concurrent
+// publishing tasks stack independent hardlink pins on the same cached inodes
+// (releasing one task leaves the others pinned), and synchronizes with image
+// GC via imageCachePinMu so the cache entry cannot be evicted mid-relink.
 func relinkCommittedCacheToStaging(stateRoot, reference, staging string, full bool) bool {
+	mappings, err := snapshotCacheMappings(staging, full)
+	if err != nil {
+		return false
+	}
 	cacheDir := filepath.Join(stateRoot, imageCacheDir, imageKey(reference))
-	mappings := map[string]string{
-		publishedRootfsName:  rootfsImageName,
-		snapshotManifestName: snapshotManifestName,
+
+	imageCachePinMu.RLock()
+	defer imageCachePinMu.RUnlock()
+
+	type relinkOp struct {
+		tmp    string
+		staged string
 	}
-	if full {
-		mappings[vmstateSnapshotName] = vmstateSnapshotName
-		mappings[memorySnapshotName] = memorySnapshotName
+	ops := make([]relinkOp, 0, len(mappings))
+	cleanup := func(pending []relinkOp) {
+		for _, op := range pending {
+			_ = os.Remove(op.tmp)
+		}
 	}
-	// Phase 1: link every staged file next to its cached target. Same-
-	// directory links cannot fail with EXDEV; any failure here leaves the
-	// committed set untouched.
-	temporaries := make([]string, 0, len(mappings))
-	for from, to := range mappings {
-		staged := filepath.Join(staging, from)
-		if _, err := os.Stat(staged); err != nil {
-			for _, tmp := range temporaries {
-				_ = os.Remove(tmp)
-			}
+	// Phase 1: hardlink every cached file into a unique temp name inside
+	// staging. Any failure leaves both staging and the cache untouched.
+	for _, mapping := range mappings {
+		staged := filepath.Join(staging, mapping.from)
+		stagedInfo, err := os.Stat(staged)
+		if err != nil {
+			cleanup(ops)
 			return false
 		}
-		cached := filepath.Join(cacheDir, to)
-		if info, err := os.Stat(cached); err != nil {
-			for _, tmp := range temporaries {
-				_ = os.Remove(tmp)
-			}
-			return false
-		} else if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
-			continue // already pinned by a live task
-		}
-		tmp := cached + ".relink"
-		if err := os.Link(staged, tmp); err != nil {
-			for _, pending := range temporaries {
-				_ = os.Remove(pending)
-			}
+		cached := filepath.Join(cacheDir, mapping.to)
+		cachedInfo, err := os.Stat(cached)
+		if err != nil {
+			cleanup(ops)
 			return false
 		}
-		temporaries = append(temporaries, tmp)
+		if os.SameFile(stagedInfo, cachedInfo) {
+			continue
+		}
+		tmp := relinkTempPath(staging, mapping.from)
+		if err := os.Link(cached, tmp); err != nil {
+			cleanup(ops)
+			return false
+		}
+		ops = append(ops, relinkOp{tmp: tmp, staged: staged})
 	}
-	// Phase 2: atomically rename the prepared links over the cached files.
-	for _, tmp := range temporaries {
-		cached := strings.TrimSuffix(tmp, ".relink")
-		if err := os.Rename(tmp, cached); err != nil {
-			_ = os.Remove(tmp)
+	// Phase 2: atomically swap each staging entry onto the cached inode.
+	for i, op := range ops {
+		if err := os.Rename(op.tmp, op.staged); err != nil {
+			cleanup(ops[i:])
 			return false
-		}
-		if filepath.Base(cached) != snapshotManifestName {
-			agentpull.PrepareCommittedCacheFile(cached)
 		}
 	}
 	return true

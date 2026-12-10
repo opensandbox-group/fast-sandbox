@@ -2227,13 +2227,21 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		assert.Equal(t, prepared.ManifestRef, nativeTask.Result.ManifestRef)
 		assert.NoDirExists(t, orphan, "abandoned staging without a record must be swept")
 
-		// Resume finishes the idempotent upload and flips the record to
-		// PublishedRemotely, retaining staging until the control-plane ack;
-		// the cache entry keeps serving local consumers.
-		result, err := store.ResumePublishingTask(context.Background(), "snap-nat-recover")
+		// Resume finishes the idempotent upload, flips the record to
+		// PublishedRemotely, and enrolls staging in the shared PostPublishPinTTL
+		// retention lifecycle so a lost ack cannot pin bytes forever.
+		ttlStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.PostPublishPinTTL = 40 * time.Millisecond
+			cfg.NativePublishRetryInitial = time.Millisecond
+			cfg.NativePublishRetryMax = 2 * time.Millisecond
+		})
+		_, err = ttlStore.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		result, err := ttlStore.ResumePublishingTask(context.Background(), "snap-nat-recover")
 		require.NoError(t, err)
 		assert.Equal(t, prepared.ManifestRef, result.ManifestRef)
 		assert.Equal(t, prepared.ArtifactDigest, result.ArtifactDigest)
+		assert.True(t, ttlStore.HasRetainedPublishingPin("snap-nat-recover"), "resumed upload must enroll in retained-pin TTL lifecycle")
 		assert.DirExists(t, staging)
 		assert.FileExists(t, filepath.Join(h.stateRoot, imageCacheDir, imageKey("app-recover"), rootfsImageName))
 		resumedRaw, err := os.ReadFile(filepath.Join(staging, publishTaskFileName))
@@ -2254,6 +2262,71 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		require.NotNil(t, ackedTask)
 		assert.True(t, ackedTask.AlreadyPublished)
 		assert.True(t, ackedTask.LocalConsumable)
+		assert.Eventually(t, func() bool {
+			_, statErr := os.Stat(staging)
+			return errors.Is(statErr, os.ErrNotExist)
+		}, time.Second, 10*time.Millisecond, "resumed native staging must expire after PostPublishPinTTL if unacknowledged")
+
+		// A non-shutdown terminal failure (retry exhaustion) reclaims staging
+		// and drops the recovered map entry so pins cannot leak.
+		failStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-nat-resume-fail")
+		require.NoError(t, os.MkdirAll(failStaging, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(failStaging, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(failStaging, snapshotManifestName), raw, 0o600))
+		failRecord := record
+		failRecord.SnapshotID = "snap-nat-resume-fail"
+		failRecord.TemplateName = "app-resume-fail"
+		require.NoError(t, writePublishTaskAtomic(failStaging, failRecord))
+		retryStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.NativePublishRetryInitial = time.Millisecond
+			cfg.NativePublishRetryMax = 2 * time.Millisecond
+		})
+		_, err = retryStore.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		h.agent.publishErr = errors.New("permanent store error")
+		_, err = retryStore.ResumePublishingTask(context.Background(), "snap-nat-resume-fail")
+		require.Error(t, err)
+		assert.NoDirExists(t, failStaging, "non-shutdown terminal resume failure must reclaim staging")
+		assert.False(t, retryStore.native.hasRecoveredPublishingTask("snap-nat-resume-fail"))
+		h.agent.publishErr = nil
+
+		// Digest drift on resume also reclaims staging and drops the entry.
+		driftStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-nat-resume-drift")
+		require.NoError(t, os.MkdirAll(driftStaging, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(driftStaging, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(driftStaging, snapshotManifestName), raw, 0o600))
+		driftRecord := record
+		driftRecord.SnapshotID = "snap-nat-resume-drift"
+		driftRecord.ArtifactDigest = strings.Repeat("f", 64)
+		require.NoError(t, writePublishTaskAtomic(driftStaging, driftRecord))
+		_, err = retryStore.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		_, err = retryStore.ResumePublishingTask(context.Background(), "snap-nat-resume-drift")
+		require.Error(t, err)
+		assert.NoDirExists(t, driftStaging, "digest drift during resume must reclaim staging")
+		assert.False(t, retryStore.native.hasRecoveredPublishingTask("snap-nat-resume-drift"))
+
+		// Graceful shutdown during resume preserves staging for the next restart.
+		shutStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-nat-resume-shutdown")
+		require.NoError(t, os.MkdirAll(shutStaging, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(shutStaging, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(shutStaging, snapshotManifestName), raw, 0o600))
+		shutRecord := record
+		shutRecord.SnapshotID = "snap-nat-resume-shutdown"
+		require.NoError(t, writePublishTaskAtomic(shutStaging, shutRecord))
+		shutCtx, cancelShut := context.WithCancelCause(context.Background())
+		h.agent.publishErr = errors.New("interrupted by shutdown")
+		shutStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.AgentClient = &shutdownAfterFirstPublish{AgentClient: h.agent, cancel: cancelShut}
+			cfg.NativePublishRetryInitial = time.Millisecond
+			cfg.NativePublishRetryMax = 2 * time.Millisecond
+		})
+		_, err = shutStore.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		_, err = shutStore.ResumePublishingTask(shutCtx, "snap-nat-resume-shutdown")
+		require.Error(t, err)
+		assert.DirExists(t, shutStaging, "ErrFastletShutdown must preserve staging for restart recovery")
+		h.agent.publishErr = nil
 
 		// A broken staging (manifest lost) invalidates LocalConsumable and
 		// reclaims the staging instead of resuming.
@@ -2428,6 +2501,24 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			_, err := os.Stat(ttlStaging)
 			return errors.Is(err, os.ErrNotExist)
 		}, time.Second, 10*time.Millisecond, "the post-publish TTL must release retained native staging when no ack arrives")
+	})
+
+	t.Run("native-resolve-local-only-miss-fails-deterministically", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		onNotReadyCalled := false
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.OnImageNotReady = func(context.Context, string, *fastletapi.RestoreSpec) {
+				onNotReadyCalled = true
+			}
+		})
+		_, err := store.ResolveBoot(context.Background(), fastletapi.RuntimeSandboxConfig{
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image:     "missing-native-template",
+				LocalOnly: true,
+			},
+		})
+		require.ErrorIs(t, err, runtimecontract.ErrLocalArtifactUnavailable)
+		assert.False(t, onNotReadyCalled, "LocalOnly misses must fail immediately instead of triggering background pull")
 	})
 }
 

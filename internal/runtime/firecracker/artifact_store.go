@@ -468,6 +468,9 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 		s.cfg.OnSpillFreed()
 	}
 	candidates := s.oci.releaseRetainedPin(snapshotID)
+	if staging := s.native.dropRecoveredPublishingTask(snapshotID); staging != "" {
+		candidates = append(candidates, staging)
+	}
 	if s.cfg.StagingRoot != "" {
 		candidates = append(candidates, filepath.Join(s.cfg.StagingRoot, snapshotID))
 	}

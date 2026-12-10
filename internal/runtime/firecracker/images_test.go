@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -203,6 +204,92 @@ func TestGarbageCollectImagesSkipsLinkedPublishingEntries(t *testing.T) {
 	removed, err = garbageCollectImages(root, 5, map[string]int64{})
 	require.NoError(t, err)
 	require.Equal(t, []string{imageKey("publishing-tpl")}, removed)
+}
+
+func TestRelinkCommittedCacheToStagingConcurrentPinsAndOptionalBundles(t *testing.T) {
+	root := t.TempDir()
+	ref := "relink-concurrent-tpl"
+	cacheDir := filepath.Join(root, imageCacheDir, imageKey(ref))
+
+	seedStaging := func(name string) (string, string) {
+		dir := filepath.Join(root, snapshotStagingDir, name)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, publishedRootfsName), []byte("rootfs-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, vmstateSnapshotName), []byte("vmstate-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, memorySnapshotName), []byte("memory-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, vaultBundleName), []byte("vault-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, policyBundleName), []byte("policy-bytes"), 0o640))
+		doc := testBootManifestDoc(t, false, nil)
+		doc["files"] = map[string]any{
+			publishedRootfsName: map[string]any{"sha256": artifacts.SHA256Of([]byte("rootfs-bytes")), "sizeBytes": 12},
+			vmstateSnapshotName: map[string]any{"sha256": artifacts.SHA256Of([]byte("vmstate-bytes")), "sizeBytes": 13},
+			memorySnapshotName:  map[string]any{"sha256": artifacts.SHA256Of([]byte("memory-bytes")), "sizeBytes": 12},
+		}
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotManifestName), raw, 0o600))
+		return dir, artifacts.SHA256Of(raw)
+	}
+
+	nlink := func(path string) uint64 {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		require.True(t, ok)
+		return uint64(stat.Nlink)
+	}
+
+	// Initial commit by task 0, followed by task 0 acknowledgment dropping nlink back to 1.
+	staging0, digest := seedStaging("snap-relink-0")
+	pinned, err := commitSnapshotCacheFiles(root, ref, digest, staging0, true, nil, nil)
+	require.NoError(t, err)
+	require.True(t, pinned)
+	require.NoError(t, os.RemoveAll(staging0))
+	require.Equal(t, uint64(1), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	require.Equal(t, uint64(1), nlink(filepath.Join(cacheDir, vaultBundleName)))
+	require.Equal(t, uint64(1), nlink(filepath.Join(cacheDir, policyBundleName)))
+
+	// Task A and Task B concurrently commit the same already-cached set: both
+	// must relink cache -> staging, stacking independent hardlink pins (nlink=3)
+	// across core files and optional vault/policy bundles.
+	stagingA, _ := seedStaging("snap-relink-a")
+	pinnedA, err := commitSnapshotCacheFiles(root, ref, digest, stagingA, true, nil, nil)
+	require.NoError(t, err)
+	require.True(t, pinnedA)
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, vaultBundleName)))
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, policyBundleName)))
+
+	stagingB, _ := seedStaging("snap-relink-b")
+	pinnedB, err := commitSnapshotCacheFiles(root, ref, digest, stagingB, true, nil, nil)
+	require.NoError(t, err)
+	require.True(t, pinnedB)
+	require.Equal(t, uint64(3), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	require.Equal(t, uint64(3), nlink(filepath.Join(cacheDir, vaultBundleName)))
+	require.Equal(t, uint64(3), nlink(filepath.Join(cacheDir, policyBundleName)))
+
+	// Releasing Task A must leave Task B's pin intact (nlink=2), so GC cannot evict.
+	require.NoError(t, os.RemoveAll(stagingA))
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	removed, err := garbageCollectImages(root, 1, map[string]int64{})
+	require.NoError(t, err)
+	require.Empty(t, removed, "cache entry still pinned by Task B must survive GC")
+
+	// Missing cached optional bundle causes relink to fail cleanly without leaving temp files.
+	require.NoError(t, os.Remove(filepath.Join(cacheDir, policyBundleName)))
+	stagingC, _ := seedStaging("snap-relink-c")
+	require.False(t, relinkCommittedCacheToStaging(root, ref, stagingC, true))
+	entries, err := os.ReadDir(stagingC)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.False(t, strings.HasPrefix(entry.Name(), ".relink-"), "failed relink must not leave temp files: %s", entry.Name())
+	}
+
+	// Releasing Task B drops nlink to 1, allowing GC to reclaim the entry.
+	require.NoError(t, os.RemoveAll(stagingB))
+	removed, err = garbageCollectImages(root, 1, map[string]int64{})
+	require.NoError(t, err)
+	require.Equal(t, []string{imageKey(ref)}, removed)
 }
 
 // TestGarbageCollectImagesPinsRestoreCheckpoint covers a Sandbox resumed from

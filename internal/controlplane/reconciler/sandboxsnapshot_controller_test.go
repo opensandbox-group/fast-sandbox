@@ -819,6 +819,42 @@ func TestSnapshotManifestRefIndexRegistrationAndQuery(t *testing.T) {
 	require.Equal(t, "snap-match", list.Items[0].Name)
 }
 
+func TestSnapshotTemplateNameIndexRegistrationAndQuery(t *testing.T) {
+	indexer := &recordingFieldIndexer{}
+	require.NoError(t, IndexSnapshotTemplateName(context.Background(), indexer))
+	require.Equal(t, 1, indexer.calls)
+	require.Equal(t, SnapshotTemplateNameIndex, indexer.field)
+	require.Nil(t, indexer.extract(&apiv1alpha2.SandboxSnapshot{}))
+
+	snapMatch := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-tpl-match", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "team/app:v1"},
+	}
+	snapOtherNS := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-tpl-other-ns", Namespace: "other"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "team/app:v1"},
+	}
+	snapEmpty := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-tpl-empty", Namespace: "default"},
+	}
+	require.Equal(t, []string{"team/app:v1"}, indexer.extract(snapMatch))
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	indexedClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotTemplateNameIndex, SnapshotTemplateNameIndexValues).
+		WithObjects(snapMatch, snapOtherNS, snapEmpty).
+		Build()
+
+	var list apiv1alpha2.SandboxSnapshotList
+	require.NoError(t, indexedClient.List(context.Background(), &list,
+		client.InNamespace("default"),
+		client.MatchingFields{SnapshotTemplateNameIndex: "team/app:v1"},
+	))
+	require.Len(t, list.Items, 1)
+	require.Equal(t, "snap-tpl-match", list.Items[0].Name)
+}
+
 func TestSnapshotReconcilePublishingProjectsLocalConsumableAndMetadata(t *testing.T) {
 	digest := strings.Repeat("b", 64)
 	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
