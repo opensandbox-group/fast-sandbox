@@ -176,6 +176,7 @@ type ArtifactStoreConfig struct {
 	PostPublishPinTTL         time.Duration
 	NativePublishRetryInitial time.Duration
 	NativePublishRetryMax     time.Duration
+	NativePublishMaxDuration  time.Duration
 }
 
 // ArtifactStore unifies Firecracker's native host-cached artifacts and

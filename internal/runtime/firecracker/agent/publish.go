@@ -61,6 +61,9 @@ type preparedPublish struct {
 // published under. It performs no S3 I/O, so the driver may advertise the
 // result (with a pre-publish local cache commit) before the upload runs.
 func (c *Client) preparePublish(ctx context.Context, kind, key, dir string) (preparedPublish, error) {
+	if !c.s3.writable() {
+		return preparedPublish{}, ErrNotWritable
+	}
 	if kind == "" {
 		kind = agentprotocol.PublishKindTemplate
 	}

@@ -1906,13 +1906,18 @@ func TestNativeTemplateRepublicationHotMapAndRecencyTieBreakers(t *testing.T) {
 		require.False(t, stillHot, "settled S2 must be evicted from recentSnapshots")
 	})
 
-	t.Run("same-second-republication-and-multiple-publishing-pick-newest", func(t *testing.T) {
+	t.Run("same-second-republication-and-multiple-publishing-use-immutable-tie-breakers", func(t *testing.T) {
+		// Unrelated label/annotation updates bump ResourceVersion on an older
+		// Succeeded snapshot; recency must ignore mutable ResourceVersion and
+		// use immutable fields (CreationTimestamp, StartedAt/CompletedAt, Name).
 		sameSecSucceeded := apiv1alpha2.SandboxSnapshot{
-			ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "10"},
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "9999"},
 			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
 			Status: apiv1alpha2.SandboxSnapshotStatus{
 				Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
 				ManifestRef: "s3://bucket/publish/1111/manifest.json",
+				StartedAt:   &metav1.Time{Time: t0},
+				CompletedAt: &metav1.Time{Time: t0},
 				Triggered:   &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-1", FastletPodUID: "pod-1"},
 			},
 		}
@@ -1923,6 +1928,7 @@ func TestNativeTemplateRepublicationHotMapAndRecencyTieBreakers(t *testing.T) {
 				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
 				LocalConsumable: true,
 				ManifestRef:     "s3://bucket/publish/2222/manifest.json",
+				StartedAt:       &metav1.Time{Time: t0},
 				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-2", FastletPodUID: "pod-2"},
 			},
 		}
@@ -1933,31 +1939,43 @@ func TestNativeTemplateRepublicationHotMapAndRecencyTieBreakers(t *testing.T) {
 				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
 				LocalConsumable: true,
 				ManifestRef:     "s3://bucket/publish/3333/manifest.json",
+				StartedAt:       &metav1.Time{Time: t0.Add(time.Second)},
 				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-3", FastletPodUID: "pod-3"},
 			},
 		}
 
-		// Regardless of slice order, the newest Publishing snapshot wins over older Publishing and same-second Succeeded.
+		// Regardless of slice order or high ResourceVersion on the older Succeeded
+		// object, the newest Publishing snapshot wins.
 		sel := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{sameSecPubOlder, sameSecSucceeded, sameSecPubNewer}, "same-sec", true)
 		require.False(t, sel.hasSucceeded)
 		require.Equal(t, placement.AffinityRequired, sel.affinity.Mode)
 		require.Equal(t, "fastlet-3", sel.affinity.FastletName)
 		require.Equal(t, "snap-3", sel.sourceSnapshotName)
 
-		// Without ResourceVersion, same-second Publishing still wins over Succeeded.
-		noRVSucc := sameSecSucceeded
-		noRVSucc.ResourceVersion = ""
-		noRVPub := sameSecPubOlder
-		noRVPub.ResourceVersion = ""
-		selNoRV := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{noRVSucc, noRVPub}, "same-sec", true)
-		require.False(t, selNoRV.hasSucceeded)
-		require.Equal(t, placement.AffinityRequired, selNoRV.affinity.Mode)
-		require.Equal(t, "snap-2", selNoRV.sourceSnapshotName)
+		// Among multiple Succeeded snapshots in the same second, a high
+		// ResourceVersion from an unrelated metadata edit on snap-1 must NOT
+		// beat the newer snap-2.
+		sameSecSucceededNewer := apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-2", Namespace: "default", CreationTimestamp: metav1.NewTime(t0), ResourceVersion: "12"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "same-sec"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				ManifestRef: "s3://bucket/publish/2222/manifest.json",
+				StartedAt:   &metav1.Time{Time: t0},
+				CompletedAt: &metav1.Time{Time: t0.Add(time.Second)},
+				Triggered:   &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-2", FastletPodUID: "pod-2"},
+			},
+		}
+		selSucc := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{sameSecSucceeded, sameSecSucceededNewer}, "same-sec", true)
+		require.True(t, selSucc.hasSucceeded)
+		require.Equal(t, placement.AffinityPreferred, selSucc.affinity.Mode)
+		require.Equal(t, "fastlet-2", selSucc.affinity.FastletName)
 
-		// When Succeeded has a strictly higher ResourceVersion at the same second, Succeeded supersedes Publishing.
-		newerRVSucc := sameSecSucceeded
-		newerRVSucc.ResourceVersion = "20"
-		selSuccNewer := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{newerRVSucc, sameSecPubNewer}, "same-sec", true)
+		// When a Succeeded snapshot started strictly after a same-second
+		// Publishing snapshot, Succeeded supersedes Publishing.
+		laterStartedSucc := sameSecSucceeded
+		laterStartedSucc.Status.StartedAt = &metav1.Time{Time: t0.Add(2 * time.Second)}
+		selSuccNewer := selectSnapshotAffinityResult([]apiv1alpha2.SandboxSnapshot{laterStartedSucc, sameSecPubNewer}, "same-sec", true)
 		require.True(t, selSuccNewer.hasSucceeded)
 		require.Equal(t, placement.AffinityPreferred, selSuccNewer.affinity.Mode)
 		require.Equal(t, "fastlet-1", selSuccNewer.affinity.FastletName)

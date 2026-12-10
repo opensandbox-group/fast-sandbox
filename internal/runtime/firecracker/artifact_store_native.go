@@ -1194,21 +1194,45 @@ func (p *nativeArtifactProvider) publish(
 	}, nil
 }
 
-// publishImageWithRetry runs the upload with bounded exponential backoff for
-// locally pinned tasks: once the source VM has been released at the
-// consumable point, a transient agent or store error must not fail the
-// checkpoint (the reconciler has no native remote probe to rescue it). The
-// upload is idempotent — deterministic keys, identical bytes — so replays
-// are harmless. Degraded tasks keep the single-attempt legacy behavior.
+func (p *nativeArtifactProvider) detachedPublishCeiling() time.Duration {
+	if p.parent.cfg.NativePublishMaxDuration > 0 {
+		return p.parent.cfg.NativePublishMaxDuration
+	}
+	return defaultDetachedPublishTimeout
+}
+
+// publishImageWithRetry runs the upload with bounded exponential backoff and a
+// detached publication ceiling for locally pinned tasks: once the source VM
+// has been released at the consumable point, Fastlet stops snapshotWorkerTimeout
+// and the agent PUT client has no per-request HTTP timeout, so this ceiling
+// guarantees a stalled S3 upload cannot hold Publishing and multi-GiB staging
+// pins indefinitely. The upload is idempotent (deterministic keys, identical
+// bytes), so retries are safe. Degraded tasks keep the single-attempt behavior.
 func (p *nativeArtifactProvider) publishImageWithRetry(
 	ctx context.Context,
 	client AgentClient,
 	requestID, kind, key, dir string,
 	retry bool,
 ) (PublishOutcome, error) {
-	outcome, err := client.PublishImage(ctx, requestID, kind, key, dir)
-	if err == nil || !retry {
+	if !retry {
+		return client.PublishImage(ctx, requestID, kind, key, dir)
+	}
+	ceiling := p.detachedPublishCeiling()
+	uploadCtx := ctx
+	var cancelUpload context.CancelFunc
+	if ceiling > 0 {
+		uploadCtx, cancelUpload = context.WithTimeout(ctx, ceiling)
+		defer cancelUpload()
+	}
+	outcome, err := client.PublishImage(uploadCtx, requestID, kind, key, dir)
+	if err == nil {
+		return outcome, nil
+	}
+	if ctx.Err() != nil {
 		return outcome, err
+	}
+	if uploadCtx.Err() != nil {
+		return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
 	}
 	initial, maxDelay := p.parent.cfg.NativePublishRetryInitial, p.parent.cfg.NativePublishRetryMax
 	if initial <= 0 {
@@ -1219,19 +1243,33 @@ func (p *nativeArtifactProvider) publishImageWithRetry(
 	}
 	delay := initial
 	for attempt := 1; attempt < maxNativePublishUploadAttempts; attempt++ {
-		if ctxErr := context.Cause(ctx); ctxErr != nil {
+		if ctx.Err() != nil {
 			return outcome, err
+		}
+		if uploadCtx.Err() != nil {
+			return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
 		}
 		klog.FromContext(ctx).Info("retrying native artifact upload after transient failure",
 			"provider", ArtifactProviderNative, "requestID", requestID, "attempt", attempt, "delay", delay.String(), "err", err.Error())
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return outcome, err
-		case <-time.After(delay):
+		case <-uploadCtx.Done():
+			timer.Stop()
+			return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
+		case <-timer.C:
 		}
-		outcome, err = client.PublishImage(ctx, requestID, kind, key, dir)
+		outcome, err = client.PublishImage(uploadCtx, requestID, kind, key, dir)
 		if err == nil {
 			return outcome, nil
+		}
+		if ctx.Err() != nil {
+			return outcome, err
+		}
+		if uploadCtx.Err() != nil {
+			return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
 		}
 		if delay < maxDelay {
 			delay *= 2

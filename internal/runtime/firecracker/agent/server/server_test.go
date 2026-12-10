@@ -90,6 +90,7 @@ type fakePuller struct {
 	seed         func(stateRoot, image string) error
 	publishCalls []agentprotocol.PublishImageRequest
 	prepareCalls int
+	prepareErr   error
 }
 
 // PublishImage makes the fake puller publisher-capable so the service wires
@@ -107,6 +108,9 @@ func (f *fakePuller) PreparePublishImage(_ context.Context, _, _, _ string) (age
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.prepareCalls++
+	if f.prepareErr != nil {
+		return agentpull.PublishResult{}, f.prepareErr
+	}
 	return agentpull.PublishResult{ManifestRef: "s3://bucket/publish/test/manifest.json", ArtifactDigest: "digest-test"}, nil
 }
 
@@ -559,6 +563,16 @@ func TestPreparePublishRouteValidatesWithoutUploading(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Equal(t, agentprotocol.ErrorInvalidRequest, wireErr.Code)
 	require.Equal(t, 1, fixture.puller.prepareCalls)
+
+	// A read-only store maps ErrNotWritable to 403 Forbidden (matching PublishImage).
+	fixture.puller.prepareErr = agentpull.ErrNotWritable
+	status, wireErr, _ = fixture.do(t, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: identity("prepare-readonly"),
+		Kind:     agentprotocol.PublishKindCheckpoint,
+		Dir:      "/tmp/staging",
+	})
+	require.Equal(t, http.StatusForbidden, status)
+	require.Equal(t, agentprotocol.ErrorForbidden, wireErr.Code)
 }
 
 func TestServerPinImageFailsWhenPullLeavesNoCommittedManifest(t *testing.T) {

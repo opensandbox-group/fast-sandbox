@@ -648,6 +648,26 @@ func (s *shutdownAfterFirstPublish) PublishImage(ctx context.Context, requestID,
 	return out, err
 }
 
+// stallingPublishAgent simulates an S3 endpoint that accepts a PUT and stalls
+// indefinitely until the caller's context deadline fires.
+type stallingPublishAgent struct {
+	AgentClient
+	calls int
+}
+
+func (s *stallingPublishAgent) PublishImage(ctx context.Context, _, _, _, _ string) (PublishOutcome, error) {
+	s.calls++
+	<-ctx.Done()
+	return PublishOutcome{}, ctx.Err()
+}
+
+func (s *stallingPublishAgent) PreparePublishImage(ctx context.Context, requestID, kind, key, dir string) (PublishOutcome, error) {
+	if p, ok := s.AgentClient.(agentPublishPreparer); ok {
+		return p.PreparePublishImage(ctx, requestID, kind, key, dir)
+	}
+	return PublishOutcome{}, errors.New("prepare unsupported")
+}
+
 func (a *artifactStoreTestAgent) PinImage(context.Context, string, string) (string, error) {
 	return "", nil
 }
@@ -2519,6 +2539,75 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		})
 		require.ErrorIs(t, err, runtimecontract.ErrLocalArtifactUnavailable)
 		assert.False(t, onNotReadyCalled, "LocalOnly misses must fail immediately instead of triggering background pull")
+	})
+
+	t.Run("native-stalled-upload-bounded-by-detached-publish-ceiling", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		staller := &stallingPublishAgent{AgentClient: h.agent}
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.AgentClient = staller
+			cfg.NativePublishRetryInitial = time.Millisecond
+			cfg.NativePublishRetryMax = 2 * time.Millisecond
+			cfg.NativePublishMaxDuration = 40 * time.Millisecond
+		})
+
+		makeStaged := func(dir string) {
+			require.NoError(t, os.MkdirAll(dir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, vmstateSnapshotName), []byte("staged-vmstate"), 0o640))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, memorySnapshotName), []byte("staged-memory"), 0o640))
+			doc := testBootManifestDoc(t, false, nil)
+			doc["files"] = map[string]any{
+				publishedRootfsName: map[string]any{"sha256": strings.Repeat("a", 64), "sizeBytes": 13},
+			}
+			raw, err := json.Marshal(doc)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotManifestName), raw, 0o600))
+		}
+
+		// Live publish: stalled PUT is aborted at NativePublishMaxDuration and
+		// staging is reclaimed instead of pinning bytes indefinitely.
+		liveStaging := filepath.Join(h.stateRoot, snapshotStagingDir, "snap-nat-stall-live")
+		makeStaged(liveStaging)
+		identity := &fastletapi.SnapshotIdentity{SnapshotUID: "ckpt-stall", Namespace: "tenant-a", Name: "ck", Sandbox: fastletapi.SandboxIdentity{SandboxUID: "sb-stall"}}
+		recorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       "snap-nat-stall-live",
+			SnapshotIdentity: identity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       liveStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        1024,
+		})
+		require.NoError(t, err)
+		require.True(t, recorded.LocalConsumable)
+		_, err = store.PublishCheckpoint(context.Background(), artifacts.CheckpointOwner{SandboxUID: "sb-stall", Namespace: "tenant-a"}, recorded)
+		require.Error(t, err)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 1, staller.calls, "ceiling expiry must abort without retrying after deadline")
+		assert.NoDirExists(t, liveStaging, "ceiling-aborted live publish must reclaim staging")
+
+		// Recovered resume: stalled PUT is also bounded by NativePublishMaxDuration.
+		resumeStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, "snap-nat-stall-resume")
+		makeStaged(resumeStaging)
+		prepared, err := nativePublishIdentity(resumeStaging)
+		require.NoError(t, err)
+		require.NoError(t, writePublishTaskAtomic(resumeStaging, persistedPublishTask{
+			Provider:       ArtifactProviderNative,
+			SnapshotID:     "snap-nat-stall-resume",
+			Kind:           fastletapi.SnapshotKindCheckpoint,
+			Mode:           fastletapi.SnapshotModeFull,
+			ProducerPodUID: h.podUID,
+			ManifestRef:    prepared.ManifestRef,
+			ArtifactDigest: prepared.ArtifactDigest,
+		}))
+		_, err = store.RecoverPublishingTasks(context.Background())
+		require.NoError(t, err)
+		staller.calls = 0
+		_, err = store.ResumePublishingTask(context.Background(), "snap-nat-stall-resume")
+		require.Error(t, err)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 1, staller.calls)
+		assert.NoDirExists(t, resumeStaging, "ceiling-aborted resume must reclaim staging")
 	})
 }
 

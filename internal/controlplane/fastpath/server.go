@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -581,24 +580,22 @@ func snapshotTriggerAffinity(item *apiv1alpha2.SandboxSnapshot, mode placement.A
 	}, true
 }
 
-func compareResourceVersion(a, b string) (int, bool) {
-	va, errA := strconv.ParseUint(a, 10, 64)
-	vb, errB := strconv.ParseUint(b, 10, 64)
-	if errA != nil || errB != nil {
+func compareOptionalTimes(a, b *metav1.Time) (int, bool) {
+	if a == nil || b == nil {
 		return 0, false
 	}
-	if va > vb {
+	if a.After(b.Time) {
 		return 1, true
 	}
-	if va < vb {
+	if b.After(a.Time) {
 		return -1, true
 	}
 	return 0, true
 }
 
-// isNewerNativeSnapshot defines a total recency order across native snapshots
-// sharing a templateName, breaking Kubernetes 1-second CreationTimestamp ties
-// deterministically by numeric ResourceVersion and then Name.
+// isNewerNativeSnapshot defines an immutable total recency order across native
+// snapshots sharing a templateName, breaking Kubernetes 1-second
+// CreationTimestamp ties without relying on mutable ResourceVersion updates.
 func isNewerNativeSnapshot(candidate, current *apiv1alpha2.SandboxSnapshot) bool {
 	if current == nil {
 		return true
@@ -609,20 +606,26 @@ func isNewerNativeSnapshot(candidate, current *apiv1alpha2.SandboxSnapshot) bool
 	if current.CreationTimestamp.After(candidate.CreationTimestamp.Time) {
 		return false
 	}
-	if cmp, ok := compareResourceVersion(candidate.ResourceVersion, current.ResourceVersion); ok && cmp != 0 {
+	if cmp, ok := compareOptionalTimes(candidate.Status.CompletedAt, current.Status.CompletedAt); ok && cmp != 0 {
 		return cmp > 0
 	}
-	return candidate.Name > current.Name
+	if cmp, ok := compareOptionalTimes(candidate.Status.StartedAt, current.Status.StartedAt); ok && cmp != 0 {
+		return cmp > 0
+	}
+	if candidate.Name != current.Name {
+		return candidate.Name > current.Name
+	}
+	return candidate.UID > current.UID
 }
 
 // publishingSupersedesSucceeded decides whether an active native Publishing
 // alias should take precedence over a Succeeded alias for the same
-// templateName. If both refer to the identical content-addressed ManifestRef,
-// Succeeded wins (the artifact is already live in S3). Otherwise, within the
-// same 1-second Kubernetes CreationTimestamp bucket, numeric ResourceVersion
-// decides when available and differs; if equal or absent, the in-flight
-// Publishing alias wins so same-second republication pins to its producer
-// instead of a stale Succeeded copy.
+// templateName using only immutable fields. If both refer to the identical
+// content-addressed ManifestRef, Succeeded wins (the artifact is already live
+// in S3). Otherwise, within the same 1-second CreationTimestamp bucket, an
+// earlier-started Publishing snapshot yields to a strictly later-started
+// Succeeded snapshot, and any remaining same-second tie favors Publishing so
+// same-second republication pins to its live producer.
 func publishingSupersedesSucceeded(publishing, succeeded *apiv1alpha2.SandboxSnapshot) bool {
 	if publishing.Status.ManifestRef != "" && publishing.Status.ManifestRef == succeeded.Status.ManifestRef {
 		return false
@@ -633,7 +636,7 @@ func publishingSupersedesSucceeded(publishing, succeeded *apiv1alpha2.SandboxSna
 	if succeeded.CreationTimestamp.After(publishing.CreationTimestamp.Time) {
 		return false
 	}
-	if cmp, ok := compareResourceVersion(publishing.ResourceVersion, succeeded.ResourceVersion); ok && cmp != 0 {
+	if cmp, ok := compareOptionalTimes(publishing.Status.StartedAt, succeeded.Status.StartedAt); ok && cmp != 0 {
 		return cmp > 0
 	}
 	return true

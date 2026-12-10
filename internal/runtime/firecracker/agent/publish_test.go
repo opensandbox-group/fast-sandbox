@@ -430,6 +430,14 @@ func TestPreparePublishImageMatchesPublish(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, prepared.ManifestRef, published.ManifestRef)
 	require.Equal(t, prepared.ArtifactDigest, published.ArtifactDigest)
+
+	// A read-only store (missing write credential) must be rejected during
+	// prepare so native local consumption degrades before the VM is released.
+	readOnlyCred := registryconfig.Credential{Host: "store.example.com", Username: "reader", Password: "reader-secret"}
+	readOnlyClient, err := NewClient("s3://bucket/publish", readOnlyCred, WithEndpoint(server.URL))
+	require.NoError(t, err)
+	_, err = readOnlyClient.PreparePublishImage(t.Context(), agentprotocol.PublishKindCheckpoint, "", dir)
+	require.ErrorIs(t, err, ErrNotWritable)
 }
 
 func TestRootfsOnlyPullRejectsCorruptDisk(t *testing.T) {

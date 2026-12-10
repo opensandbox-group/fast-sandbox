@@ -240,6 +240,9 @@ func (s *Service) PreparePublishImage(ctx context.Context, request agentprotocol
 	}
 	result, err := s.preparer.PreparePublishImage(ctx, request.Kind, request.Key, request.Dir)
 	if err != nil {
+		if errors.Is(err, agentpull.ErrNotWritable) {
+			return agentprotocol.PublishImageResponse{}, forbidden("%v", err)
+		}
 		if os.IsNotExist(err) {
 			return agentprotocol.PublishImageResponse{}, invalidRequest("staged artifact set is incomplete: %v", err)
 		}
