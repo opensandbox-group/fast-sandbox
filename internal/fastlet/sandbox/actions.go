@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -189,6 +190,26 @@ func (m *SandboxManager) recordActionHook(ctx context.Context, metadata *Sandbox
 	}
 }
 
+func (m *SandboxManager) withEarlyActionHooks(ctx context.Context, placeholder *SandboxMetadata, req *fastletapi.CreateSandboxRequest) context.Context {
+	if !m.canOverlapActionBinding(placeholder, req) {
+		return ctx
+	}
+	var earlyDispatched atomic.Bool
+	return runtimecontract.WithCreateHooks(ctx, runtimecontract.CreateHooks{
+		OnNetworkAllocated: func(network fastletapi.NetworkAllocation) {
+			if m.dispatchEarlyActionBindings(ctx, placeholder, req, network) {
+				earlyDispatched.Store(true)
+			}
+		},
+		BeforeNetworkRelease: func(cleanupCtx context.Context) error {
+			if !earlyDispatched.Load() {
+				return nil
+			}
+			return m.retireEarlyActionBindings(cleanupCtx, placeholder)
+		},
+	})
+}
+
 func (m *SandboxManager) canOverlapActionBinding(placeholder *SandboxMetadata, req *fastletapi.CreateSandboxRequest) bool {
 	if m.actionManager == nil || placeholder == nil || req == nil || len(req.ActionBindings) == 0 {
 		return false
@@ -211,9 +232,9 @@ func (m *SandboxManager) dispatchEarlyActionBindings(
 	placeholder *SandboxMetadata,
 	req *fastletapi.CreateSandboxRequest,
 	network fastletapi.NetworkAllocation,
-) {
+) bool {
 	if network.IP == "" {
-		return
+		return false
 	}
 	m.mu.Lock()
 	uid := placeholder.Config.Identity.SandboxUID
@@ -225,11 +246,25 @@ func (m *SandboxManager) dispatchEarlyActionBindings(
 	}
 	m.mu.Unlock()
 	if !allowed {
-		return
+		return false
 	}
 	if err := m.registerDesiredActions(ctx, placeholder, req.SpecGeneration, req.ActionBindings); err != nil {
 		m.recordDiagnostic(uid, "error", "action", "binding-pending", err.Error())
+		return false
 	}
+	return true
+}
+
+func (m *SandboxManager) retireEarlyActionBindings(ctx context.Context, placeholder *SandboxMetadata) error {
+	if m.actionManager == nil || placeholder == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return m.actionManager.Delete(cleanupCtx, placeholder.Config.Identity.SandboxUID)
 }
 
 // promoteDataPlaneReadyActions transitions a data-plane-ready Sandbox with
@@ -256,7 +291,7 @@ func (m *SandboxManager) promoteDataPlaneReadyActions(metadata *SandboxMetadata)
 		metadata.ActionBindingStatuses = append(metadata.ActionBindingStatuses[:0], statuses...)
 		metadata.AppliedGeneration = applied
 	}
-	ready := applied > 0 && applied >= metadata.AcceptedGeneration && len(statuses) > 0 && actionStatusesReady(statuses)
+	ready := applied > 0 && applied >= metadata.AcceptedGeneration && actionStatusesReady(statuses)
 	if ready {
 		metadata.Phase = sandboxStateRunning
 		m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, and Sandbox Actions are ready")

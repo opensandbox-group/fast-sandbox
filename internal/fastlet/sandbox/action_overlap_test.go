@@ -675,3 +675,170 @@ func TestCreateSandboxEarlySetBindingPropagatesTraceContext(t *testing.T) {
 	require.Len(t, reqs, 3)
 	require.Equal(t, callerSpan.SpanContext().TraceID(), traceIDs[0], "early SET_BINDING must inherit CreateSandbox trace ID")
 }
+
+func TestCreateSandboxEarlySetBindingRollbackRetiresActionsBeforeNetworkRelease(t *testing.T) {
+	setEntered := make(chan struct{})
+	releaseSet := make(chan struct{})
+	caller := newOverlapActionCaller()
+	caller.onInvoke = func(_ context.Context, req actionapi.Request) error {
+		if req.Operation == actionapi.OperationSetBinding {
+			close(setEntered)
+			<-releaseSet
+		}
+		return nil
+	}
+	actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
+		Name:           "egress",
+		TargetHTTPPort: 18080,
+		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
+	}}, actionapi.APIVersion, caller)
+
+	netAlloc := testOverlapNetwork()
+	var slotReleased atomic.Bool
+	var removeSeenBeforeRelease atomic.Bool
+	base := newAdmissionRuntime()
+	rt := &overlapRuntime{
+		admissionRuntime: base,
+		onEnsure: func(ctx context.Context, _ *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
+			hooks := runtimecontract.CreateHooksFromContext(ctx)
+			require.NotNil(t, hooks.OnNetworkAllocated)
+			require.NotNil(t, hooks.BeforeNetworkRelease)
+			hooks.OnNetworkAllocated(netAlloc)
+
+			// Wait until SET_BINDING is actively in flight, then fail runtime startup
+			// and simulate the driver rollback releasing the slot after BeforeNetworkRelease.
+			select {
+			case <-setEntered:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("timed out waiting for SET_BINDING to start")
+			}
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				close(releaseSet)
+			}()
+
+			retireErr := hooks.BeforeNetworkRelease(ctx)
+			require.NoError(t, retireErr)
+			reqs, _ := caller.snapshot()
+			if len(reqs) == 2 &&
+				reqs[0].Operation == actionapi.OperationSetBinding &&
+				reqs[1].Operation == actionapi.OperationRemoveBinding {
+				removeSeenBeforeRelease.Store(true)
+			}
+			slotReleased.Store(true)
+			return nil, errors.New("vmm start failed")
+		},
+	}
+
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
+	})
+	require.NoError(t, err)
+
+	req := overlapCreateRequest("sb-overlap-rollback-order", []fastletapi.ActionBindingInput{
+		{Handler: "egress", Input: `{"default":"deny"}`},
+	})
+	_, createErr := manager.CreateSandbox(t.Context(), req)
+	require.Error(t, createErr)
+	require.True(t, slotReleased.Load())
+	require.True(t, removeSeenBeforeRelease.Load(), "in-flight SET_BINDING must drain and REMOVE_BINDING must complete before slot release")
+}
+
+func TestPromoteDataPlaneReadyActionsEmptyBindingListDoesNotStall(t *testing.T) {
+	caller := newOverlapActionCaller()
+	actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
+		Name:           "egress",
+		TargetHTTPPort: 18080,
+		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
+	}}, actionapi.APIVersion, caller)
+
+	netAlloc := testOverlapNetwork()
+	base := newAdmissionRuntime()
+	base.allocation = fastletapi.RuntimeAllocation{Network: netAlloc}
+
+	manager, err := newTestSandboxManagerWithConfig(base, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
+	})
+	require.NoError(t, err)
+
+	req := overlapCreateRequest("sb-empty-bindings-promote", []fastletapi.ActionBindingInput{
+		{Handler: "egress", Input: `{"default":"deny"}`},
+	})
+	req.Completion = ""
+	_, err = manager.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+
+	// Simulate an async data-plane Sandbox parked in publishing-route when a
+	// concurrent ReconcileBindings removes the last binding (statuses = [], applied = 2).
+	manager.mu.Lock()
+	metadata := manager.sandboxes[req.Identity.SandboxUID]
+	require.NotNil(t, metadata)
+	metadata.Phase = sandboxStatePublishingRoute
+	manager.mu.Unlock()
+
+	_, err = manager.ReconcileBindings(t.Context(), &fastletapi.ReconcileBindingsRequest{
+		Identity:       req.Identity,
+		SpecGeneration: 2,
+		ActionBindings: nil,
+	})
+	require.NoError(t, err)
+
+	manager.promoteDataPlaneReadyActions(metadata)
+
+	manager.mu.RLock()
+	phase := metadata.Phase
+	applied := metadata.AppliedGeneration
+	manager.mu.RUnlock()
+	require.Equal(t, sandboxStateRunning, phase, "empty converged binding list must promote to running instead of stalling in action-pending")
+	require.Equal(t, int64(2), applied)
+}
+
+func TestPromoteDataPlaneReadyActionsFailedBindingSetsActionUnavailable(t *testing.T) {
+	caller := newOverlapActionCaller()
+	caller.onInvoke = func(_ context.Context, req actionapi.Request) error {
+		if req.Operation == actionapi.OperationSetBinding {
+			return errors.New("egress nftables install failed")
+		}
+		return nil
+	}
+	actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
+		Name:           "egress",
+		TargetHTTPPort: 18080,
+	}}, actionapi.APIVersion, caller)
+
+	netAlloc := testOverlapNetwork()
+	base := newAdmissionRuntime()
+	base.allocation = fastletapi.RuntimeAllocation{Network: netAlloc}
+
+	manager, err := newTestSandboxManagerWithConfig(base, SandboxManagerConfig{
+		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
+	})
+	require.NoError(t, err)
+
+	req := overlapCreateRequest("sb-failed-early-promote", []fastletapi.ActionBindingInput{
+		{Handler: "egress", Input: `{"default":"deny"}`},
+	})
+	req.Completion = ""
+	_, err = manager.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+
+	// Wait until SET_BINDING fails and settles in ActionFailed (backoff prevents
+	// an immediate retry during the assertion window).
+	require.Eventually(t, func() bool {
+		statuses, _ := actionManager.Statuses(req.Identity.SandboxUID)
+		return len(statuses) == 1 && statuses[0].State == string(apiv1alpha2.ActionFailed)
+	}, 2*time.Second, 5*time.Millisecond)
+
+	manager.mu.Lock()
+	metadata := manager.sandboxes[req.Identity.SandboxUID]
+	require.NotNil(t, metadata)
+	metadata.Phase = sandboxStatePublishingRoute
+	manager.mu.Unlock()
+
+	manager.promoteDataPlaneReadyActions(metadata)
+
+	manager.mu.RLock()
+	phase := metadata.Phase
+	manager.mu.RUnlock()
+	require.Equal(t, sandboxStateActionUnavailable, phase)
+}

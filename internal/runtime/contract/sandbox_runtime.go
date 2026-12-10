@@ -124,6 +124,12 @@ type CreateHooks struct {
 	// plane is ready, before VMM or container startup finishes. Fastlet uses it
 	// to overlap asynchronous Action Handler SetBinding with runtime startup.
 	OnNetworkAllocated func(fastletapi.NetworkAllocation)
+	// BeforeNetworkRelease is invoked by the runtime driver during EnsureSandbox
+	// failure rollback before releasing the acquired network slot. Fastlet uses
+	// it to drain any in-flight early SetBinding and send RemoveBinding before
+	// the slot IP can be recycled to another Sandbox. Returning a non-nil error
+	// keeps the network slot and durable record intact for retry cleanup.
+	BeforeNetworkRelease func(ctx context.Context) error
 }
 
 type createHooksContextKey struct{}

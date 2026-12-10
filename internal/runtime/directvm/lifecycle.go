@@ -23,12 +23,13 @@ import (
 //  5. Failed rollbacks keep the durable record when any resource release fails
 //     or VMM exit cannot be confirmed.
 type preparedResources struct {
-	disk          DiskAttachment
-	slot          fastletnetwork.Slot
-	slotAcquired  bool
-	cgroupCreated bool
-	infraPrepared bool
-	preparedInfra *fastletinfra.PreparedInstance
+	disk            DiskAttachment
+	slot            fastletnetwork.Slot
+	slotAcquired    bool
+	networkNotified bool
+	cgroupCreated   bool
+	infraPrepared   bool
+	preparedInfra   *fastletinfra.PreparedInstance
 }
 
 func (c *Coordinator) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
@@ -240,8 +241,16 @@ func (c *Coordinator) prepareNetworkLocked(
 			return err
 		}
 	}
-	if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.OnNetworkAllocated != nil {
-		hooks.OnNetworkAllocated(record.Allocation.Network)
+	// Skip early SET_BINDING when the boot artifact carries platform state
+	// (template/checkpoint vault or policy): Step 8 imports carried state
+	// before the first registration so TemplateStateExport's
+	// land-for-next-registration contract and policy-before-vault validation
+	// stay intact.
+	if len(carriedPlatformState(&prepared)) == 0 {
+		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.OnNetworkAllocated != nil {
+			res.networkNotified = true
+			hooks.OnNetworkAllocated(record.Allocation.Network)
+		}
 	}
 	return nil
 }
@@ -274,13 +283,13 @@ func (c *Coordinator) launchAndVerifyLocked(
 		launchErr = c.vmm.Start(ctx, startSpec)
 	}
 	if launchErr != nil {
-		c.rollbackPostLaunch(ctx, record)
+		c.rollbackPostLaunch(ctx, record, res.networkNotified)
 		return VMObservation{}, launchErr
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, prepared.Boot)
 	if inspectErr != nil || obs.State != VMProcessRunning || !obs.BootVerified {
-		c.rollbackPostLaunch(ctx, record)
+		c.rollbackPostLaunch(ctx, record, res.networkNotified)
 		if inspectErr != nil {
 			return VMObservation{}, fmt.Errorf("verify sandbox %s boot: %w", record.Config.Identity.SandboxUID, inspectErr)
 		}
@@ -358,7 +367,15 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 			releaseErrs = append(releaseErrs, err)
 		}
 	}
-	if res.slotAcquired && c.network != nil {
+	var actionCleanupErr error
+	if res.networkNotified {
+		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.BeforeNetworkRelease != nil {
+			actionCleanupErr = hooks.BeforeNetworkRelease(cleanupCtx)
+		}
+	}
+	if actionCleanupErr != nil {
+		releaseErrs = append(releaseErrs, actionCleanupErr)
+	} else if res.slotAcquired && c.network != nil {
 		if err := c.network.Release(cleanupCtx, c.networkOwner(record.Config.Identity)); err != nil {
 			releaseErrs = append(releaseErrs, err)
 		}
@@ -378,11 +395,19 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 
 // rollbackPostLaunch stops and cleans up a failed or unverified launch. If
 // exit cannot be confirmed, it fences the record instead of releasing resources.
-func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord) {
+func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord, networkNotified bool) {
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
-	err := c.teardownRecord(cleanupCtx, &record, false, nil, false, "")
+	var retireOwner runtimecontract.RetireOwner
+	if networkNotified {
+		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.BeforeNetworkRelease != nil {
+			retireOwner = func(retireCtx context.Context, _ *runtimecontract.Sandbox) error {
+				return hooks.BeforeNetworkRelease(retireCtx)
+			}
+		}
+	}
+	err := c.teardownRecord(cleanupCtx, &record, false, retireOwner, false, "")
 	if err != nil && errors.Is(err, ErrExitUnconfirmed) {
 		record.RecoveryRequired = true
 		record.BootRecoveryPending = true

@@ -114,14 +114,7 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 			return m.parkForImageDelivery(ctx, req, &input, placeholder, started)
 		}
 	}
-	ensureCtx := ctx
-	if m.canOverlapActionBinding(placeholder, req) {
-		ensureCtx = runtimecontract.WithCreateHooks(ensureCtx, runtimecontract.CreateHooks{
-			OnNetworkAllocated: func(network fastletapi.NetworkAllocation) {
-				m.dispatchEarlyActionBindings(ctx, placeholder, req, network)
-			},
-		})
-	}
+	ensureCtx := m.withEarlyActionHooks(ctx, placeholder, req)
 	metadata, err := m.ensureRuntimeForCreate(ensureCtx, started, &input)
 	if err != nil {
 		return m.handleRuntimeCreateFailure(ctx, &input, placeholder, err)
@@ -331,11 +324,13 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		}
 	} else {
-		cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		if m.actionManager != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr = errors.Join(cleanupErr, m.actionManager.Delete(cleanupCtx, sandboxUID))
+			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
 			cancel()
+		}
+		if cleanupErr == nil {
+			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
 		}
 	}
 	m.mu.Lock()
@@ -551,11 +546,13 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		}
 	} else {
-		cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		if m.actionManager != nil {
 			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			cleanupErr = errors.Join(cleanupErr, m.actionManager.Delete(cleanupCtx, sandboxUID))
+			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
 			cancel()
+		}
+		if cleanupErr == nil {
+			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
 		}
 	}
 	m.mu.Lock()
