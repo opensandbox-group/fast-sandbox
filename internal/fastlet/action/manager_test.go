@@ -1119,7 +1119,8 @@ func TestUnchangedHTTPBindingSkipsSetBindingOnSpecGenerationBump(t *testing.T) {
 		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
 	}, caller)
 	att := attachment("a")
-	require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{input("egress", "v1")}))
+	_, _, err := manager.Reconcile(context.Background(), att, 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
 	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
 	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookDataPlaneReady, 2))
 	before := len(caller.snapshot())
@@ -1168,7 +1169,8 @@ func TestUnconfirmedSetBindingInvalidatesCachedDigestForRollback(t *testing.T) {
 		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
 	}, caller)
 	att := attachment("a")
-	require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{input("egress", "v1")}))
+	_, _, err := manager.Reconcile(context.Background(), att, 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
 	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
 	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookDataPlaneReady, 2))
 
@@ -1176,7 +1178,7 @@ func TestUnconfirmedSetBindingInvalidatesCachedDigestForRollback(t *testing.T) {
 	caller.mu.Lock()
 	caller.fail[actionapi.OperationSetBinding] = 1
 	caller.mu.Unlock()
-	_, _, err := manager.Reconcile(context.Background(), att, 2, []DesiredInput{input("egress", "v2")})
+	_, _, err = manager.Reconcile(context.Background(), att, 2, []DesiredInput{input("egress", "v2")})
 	require.Error(t, err)
 
 	// Rolling back to v1 at generation 3 must still deliver SET_BINDING("v1").
@@ -1197,7 +1199,8 @@ func TestPendingSubscribedHookDoesNotSkipSetBindingOnGenerationBump(t *testing.T
 		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
 	}, caller)
 	att := attachment("a")
-	require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{input("egress", "v1")}))
+	_, _, err := manager.Reconcile(context.Background(), att, 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
 	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
 	beforeBump := len(caller.snapshot())
 
