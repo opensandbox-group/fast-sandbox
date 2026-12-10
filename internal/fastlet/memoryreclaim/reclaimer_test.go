@@ -165,17 +165,29 @@ func TestReclaimerFallbacksAndGuestOOM(t *testing.T) {
 	h.addSandbox("sb-old", 2048, 0, 256)
 	h.balloon.configs["sb-old"] = runtimecontract.BalloonConfig{DeflateOnOOM: true, FreePageReporting: true}
 	h.addSandbox("sb-oom", 2048, 1500, 0)
+	h.addSandbox("sb-deflate-oom", 2048, 1500, 0)
 
 	h.inflateOnce()
 	require.Empty(t, h.balloon.updateCalls["sb-old"])
 	require.Equal(t, []uint64{64 * mibBytes, 64 * mibBytes}, h.leaves.reclaimCalls["sb-old"])
 	require.Equal(t, []int{512}, h.balloon.updateCalls["sb-oom"])
+	require.Equal(t, []int{512}, h.balloon.updateCalls["sb-deflate-oom"])
 
+	// Guest oom_kill aborts immediately; partial convergence (0 -> 256 < 512) defers once
+	// without false positive, then a subsequent drop/stall (< target_mib) triggers deflate_on_oom abort.
 	h.setGuestOOM("sb-oom", 2)
+	h.balloon.converge("sb-deflate-oom", 256)
 	h.stepN(2, 2*time.Second)
 	require.Equal(t, []int{512, 0}, h.balloon.updateCalls["sb-oom"])
-	require.Equal(t, []int{2, 65535}, h.balloon.intervalCalls["sb-oom"])
-	require.True(t, h.entryView("sb-oom").cooldownUntil.After(h.currentTime().Add(50*time.Second)))
+	require.Equal(t, []int{512}, h.balloon.updateCalls["sb-deflate-oom"])
+
+	h.balloon.converge("sb-deflate-oom", 128)
+	h.stepN(2, 2*time.Second)
+	for _, id := range []string{"sb-oom", "sb-deflate-oom"} {
+		require.Equal(t, []int{512, 0}, h.balloon.updateCalls[id])
+		require.Equal(t, []int{2, 65535}, h.balloon.intervalCalls[id])
+		require.True(t, h.entryView(id).cooldownUntil.After(h.currentTime().Add(45*time.Second)))
+	}
 }
 
 func TestRunActivityWatcher(t *testing.T) {

@@ -129,9 +129,9 @@ func (r *Reclaimer) reclaimViaBalloonLocked(ctx context.Context, entry *sandboxE
 		r.deferSandbox(ctx, entry, expectedEpoch, minWait)
 		return pathOutcomeWaitingIPC
 	}
-	r.recordBalloonActualProgress(entry, stats.ActualMiB)
+	prevActualMiB := r.recordBalloonActualProgress(entry, stats.ActualMiB)
 
-	if r.detectGuestOOMAndAbortLocked(ctx, entry, stats.OOMKill) {
+	if r.detectGuestOOMAndAbortLocked(ctx, entry, stats, inflated, prevActualMiB) {
 		return pathOutcomeWaitingIPC
 	}
 
@@ -249,10 +249,11 @@ func (r *Reclaimer) reconcileInflateErrorLocked(
 	return pathOutcomeWaitingIPC
 }
 
-func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB int) {
+func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB int) int {
 	r.mu.Lock()
-	if actualMiB > entry.lastObservedActualMiB {
-		deltaBytes := uint64(actualMiB-entry.lastObservedActualMiB) * mibBytes
+	prevActualMiB := entry.lastObservedActualMiB
+	if actualMiB > prevActualMiB {
+		deltaBytes := uint64(actualMiB-prevActualMiB) * mibBytes
 		reclaimedBytesTotal.WithLabelValues("balloon").Add(float64(deltaBytes))
 		entry.consecutiveDefers = 0
 	}
@@ -261,6 +262,7 @@ func (r *Reclaimer) recordBalloonActualProgress(entry *sandboxEntry, actualMiB i
 		entry.deflateUnconfirmed = false
 	}
 	r.mu.Unlock()
+	return prevActualMiB
 }
 
 // classifyBalloonError classifies a failed balloon IPC, records its metric,
@@ -362,11 +364,25 @@ func (r *Reclaimer) setStatsIntervalLocked(ctx context.Context, entry *sandboxEn
 	return nil
 }
 
-func (r *Reclaimer) detectGuestOOMAndAbortLocked(ctx context.Context, entry *sandboxEntry, guestOOM uint64) bool {
+func (r *Reclaimer) detectGuestOOMAndAbortLocked(
+	ctx context.Context,
+	entry *sandboxEntry,
+	stats runtimecontract.BalloonStats,
+	inflatedMiB, prevActualMiB int,
+) bool {
+	// Treat actual_mib dropping below target_mib without forward progress after
+	// the post-inflation wait window as a host-side deflate_on_oom signal (covers
+	// guest kernels that reclaim pages before oom_kill or omit oom_kill stats).
+	deflateOnOOM := inflatedMiB > 0 && stats.ActualMiB < inflatedMiB && stats.ActualMiB <= prevActualMiB
+
 	var delta uint64
 	r.mu.Lock()
-	if entry.hasGuestOOM && guestOOM > entry.lastGuestOOM {
-		delta = guestOOM - entry.lastGuestOOM
+	if entry.hasGuestOOM && stats.OOMKill > entry.lastGuestOOM {
+		delta = stats.OOMKill - entry.lastGuestOOM
+	}
+	entry.lastGuestOOM = stats.OOMKill
+	entry.hasGuestOOM = true
+	if delta > 0 || deflateOnOOM {
 		entry.cooldownUntil = r.now().Add(r.config.OOMCooldown)
 		entry.state = stateActive
 		entry.idleSince = time.Time{}
@@ -374,15 +390,18 @@ func (r *Reclaimer) detectGuestOOMAndAbortLocked(ctx context.Context, entry *san
 		resetBackoffLocked(entry)
 		r.updateGaugesLocked()
 	}
-	entry.lastGuestOOM = guestOOM
-	entry.hasGuestOOM = true
 	r.mu.Unlock()
 
-	if delta == 0 {
+	if delta == 0 && !deflateOnOOM {
 		return false
 	}
-	reclaimOOMEventsTotal.WithLabelValues("guest", "reclaimed_sandbox").Add(float64(delta))
-	klog.InfoS("guest OOM observed in balloon stats; deflating sandbox immediately", "sandboxUID", entry.uid, "guestOOMKills", guestOOM, "delta", delta)
+	if delta > 0 {
+		reclaimOOMEventsTotal.WithLabelValues("guest", "reclaimed_sandbox").Add(float64(delta))
+		klog.InfoS("guest OOM observed in balloon stats; deflating sandbox immediately", "sandboxUID", entry.uid, "guestOOMKills", stats.OOMKill, "delta", delta)
+	} else {
+		klog.InfoS("guest balloon actual_mib below target without forward progress (deflate_on_oom); deflating sandbox immediately",
+			"sandboxUID", entry.uid, "targetMiB", inflatedMiB, "actualMiB", stats.ActualMiB, "prevActualMiB", prevActualMiB)
+	}
 	r.deflateAndParkLocked(ctx, entry)
 	return true
 }

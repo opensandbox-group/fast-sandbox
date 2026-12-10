@@ -135,3 +135,74 @@ func TestDriverUpdateBalloonValidation400NotMappedToUnsupported(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 }
+
+func TestDriverBalloonAfterLoadSnapshot(t *testing.T) {
+	stateRoot := t.TempDir()
+	loaded := false
+	intervalS := 65535
+
+	socket := startFakeFirecracker(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/snapshot/load":
+			var req SnapshotLoadRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			loaded = true
+			w.WriteHeader(http.StatusNoContent)
+		case !loaded:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"fault_message":"snapshot not loaded"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/balloon":
+			w.Header().Set("Content-Type", "application/json")
+			require.NoError(t, json.NewEncoder(w).Encode(BalloonConfigResponse{
+				AmountMiB:             0,
+				DeflateOnOOM:          true,
+				StatsPollingIntervalS: intervalS,
+				FreePageReporting:     true,
+			}))
+		case r.Method == http.MethodPatch && r.URL.Path == "/balloon/statistics":
+			var req BalloonStatsUpdateRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			if req.StatsPollingIntervalS == 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"fault_message":"StatisticsStateChange"}`))
+				return
+			}
+			intervalS = req.StatsPollingIntervalS
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/balloon/statistics":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"target_pages":0,"actual_pages":0,"target_mib":0,"actual_mib":0,"available_memory":1610612736,"free_memory":1073741824,"total_memory":2147483648,"disk_caches":536870912,"oom_kill":0}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	client := NewClient(socket)
+	t.Cleanup(client.Close)
+	require.NoError(t, client.LoadSnapshot(context.Background(), SnapshotLoadRequest{
+		SnapshotPath: "/cache/template/vmstate.snap",
+		MemBackend:   SnapshotMemBackend{BackendType: "File", BackendPath: "/cache/template/memory.snap"},
+		ResumeVM:     true,
+	}))
+
+	seedRunningSandboxState(t, stateRoot, "sb-restored", socket)
+	driver := &Driver{
+		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
+		newClient: NewClient,
+	}
+
+	cfg, err := driver.GetBalloonConfig(context.Background(), "sb-restored")
+	require.NoError(t, err)
+	require.Equal(t, 65535, cfg.StatsPollingIntervalS)
+
+	require.NoError(t, driver.UpdateBalloonStatsInterval(context.Background(), "sb-restored", 2))
+	require.Equal(t, 2, intervalS)
+
+	stats, err := driver.GetBalloonStats(context.Background(), "sb-restored")
+	require.NoError(t, err)
+	require.Equal(t, uint64(2147483648), stats.TotalMemoryBytes)
+	require.Equal(t, uint64(1610612736), stats.AvailableMemoryBytes)
+
+	require.NoError(t, driver.UpdateBalloonStatsInterval(context.Background(), "sb-restored", 65535))
+	require.Equal(t, 65535, intervalS)
+}
