@@ -112,6 +112,9 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 		} else {
 			sandbox = *released
 		}
+		if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused || sandbox.DeletionTimestamp != nil || resetPending(&sandbox) {
+			return ctrl.Result{Requeue: true}, nil
+		}
 		return r.reconcilePause(ctx, orchestrator, &sandbox)
 	}
 	return r.reconcileEnsure(ctx, orchestrator, &sandbox)

@@ -468,14 +468,28 @@ func (r *SandboxReconciler) cleanupSupersededResumeAssignment(
 	orchestrator *orchestration.Orchestrator,
 	sandbox *apiv1alpha2.Sandbox,
 ) (bool, ctrl.Result, error) {
-	if !validAssignmentEnvelope(sandbox) {
+	if sandbox == nil || sandbox.Spec.State != apiv1alpha2.SandboxStatePaused || !validAssignmentEnvelope(sandbox) {
 		return false, ctrl.Result{}, nil
 	}
-	done, delErr := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+	durable := r.durableClient(orchestrator)
+	var live apiv1alpha2.Sandbox
+	if err := durable.Get(ctx, client.ObjectKeyFromObject(sandbox), &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, ctrl.Result{}, nil
+		}
+		return true, ctrl.Result{}, err
+	}
+	if live.UID != sandbox.UID || live.DeletionTimestamp != nil ||
+		live.Spec.State != apiv1alpha2.SandboxStatePaused || resetPending(&live) ||
+		(live.Status.Runtime.State != apiv1alpha2.RuntimePaused && live.Status.Runtime.State != apiv1alpha2.RuntimePublishing) ||
+		!validAssignmentEnvelope(&live) {
+		return true, ctrl.Result{Requeue: true}, nil
+	}
+	done, delErr := r.ensureRuntimeDeleted(ctx, orchestrator, &live)
 	if delErr != nil || !done {
 		return true, ctrl.Result{RequeueAfter: DeletionPollInterval}, delErr
 	}
-	if _, clearErr := orchestrator.ClearAssignment(ctx, sandbox, false); clearErr != nil {
+	if _, clearErr := orchestrator.ClearAssignment(ctx, &live, false); clearErr != nil {
 		return true, ctrl.Result{}, clearErr
 	}
 	return true, ctrl.Result{Requeue: true}, nil
