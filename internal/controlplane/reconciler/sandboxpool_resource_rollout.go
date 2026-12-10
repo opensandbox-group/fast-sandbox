@@ -1716,6 +1716,7 @@ func (r *SandboxPoolReconciler) deleteObsoleteFastlet(ctx context.Context, s res
 func (r *SandboxPoolReconciler) advanceResourcePoolDrain(ctx context.Context, s resourcePoolSnapshot, pod *corev1.Pod, generation int64) error {
 	reason := pod.Annotations[placement.AnnotationDrainReason]
 	id := pod.Annotations[placement.AnnotationDrainID]
+	gpuUpgrade := s.pool.Spec.SandboxResources.GPUs > 0 && reason == placement.DrainReasonPlannedUpgrade
 	response, err := r.requestDrain(ctx, pod, true, reason)
 	if err != nil {
 		klog.FromContext(ctx).V(1).Info("waiting for Fastlet drain acknowledgement", "pod", pod.Name, "error", err)
@@ -1728,7 +1729,7 @@ func (r *SandboxPoolReconciler) advanceResourcePoolDrain(ctx context.Context, s 
 			return err
 		}
 	}
-	if !empty || id == "" {
+	if id == "" || (!empty && !gpuUpgrade) {
 		return nil
 	}
 	if err := r.checkPoolPlan(ctx, s.pool, generation); err != nil {
@@ -1742,6 +1743,11 @@ func (r *SandboxPoolReconciler) advanceResourcePoolDrain(ctx context.Context, s 
 		current.Annotations[placement.AnnotationDrainID] != id || !placement.PodDrainRequested(&current) {
 		return nil
 	}
+	if gpuUpgrade {
+		if safe, err := r.recheckGPUResourcePoolDrain(ctx, s, &current); err != nil || !safe || !empty {
+			return err
+		}
+	}
 	if ok, err := r.resourcePoolPodUnassigned(ctx, s.pool, pod); !ok || err != nil {
 		return err
 	}
@@ -1751,23 +1757,14 @@ func (r *SandboxPoolReconciler) advanceResourcePoolDrain(ctx context.Context, s 
 			return nil
 		}
 	}
-	if s.pool.Spec.SandboxResources.GPUs > 0 && reason == placement.DrainReasonPlannedUpgrade {
-		allowDelete, shouldCancel, err := r.gpuResourcePoolUpgradeDeleteAllowed(ctx, s, &current)
+	if !gpuUpgrade {
+		fresh, err := r.resourcePoolRemovalSnapshot(ctx, s, false)
 		if err != nil {
 			return err
 		}
-		if shouldCancel {
-			if err := r.cancelResourcePoolDrain(ctx, &current, false); err != nil {
-				return err
-			}
-			klog.FromContext(ctx).Info("cancelled GPU planned-upgrade drain because replacement is no longer schedulable", "pod", pod.Name)
-			return nil
+		if safe, err := r.resourcePoolRemovalSafe(fresh, &current); !safe || err != nil {
+			return err
 		}
-		if !allowDelete {
-			return nil
-		}
-	} else if safe, err := r.resourcePoolRemovalSafe(ctx, s, &current); !safe || err != nil {
-		return err
 	}
 	if err := r.Delete(ctx, &current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 		return fmt.Errorf("delete drained Fastlet %s: %w", pod.Name, err)
@@ -1776,24 +1773,33 @@ func (r *SandboxPoolReconciler) advanceResourcePoolDrain(ctx context.Context, s 
 	return nil
 }
 
-func (r *SandboxPoolReconciler) resourcePoolRemovalSafe(ctx context.Context, s resourcePoolSnapshot, pod *corev1.Pod) (bool, error) {
+func (r *SandboxPoolReconciler) resourcePoolRemovalSnapshot(ctx context.Context, s resourcePoolSnapshot, gpuUpgrade bool) (resourcePoolSnapshot, error) {
 	var children corev1.PodList
 	if err := r.durableReader().List(ctx, &children, client.InNamespace(s.pool.Namespace), client.MatchingLabels(poolLabels(s.pool.Name))); err != nil {
-		return false, err
+		return resourcePoolSnapshot{}, err
+	}
+	if gpuUpgrade {
+		children.Items = slices.DeleteFunc(children.Items, func(pod corev1.Pod) bool {
+			return !metav1.IsControlledBy(&pod, s.pool) || pod.DeletionTimestamp != nil ||
+				pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
+		})
 	}
 	demand, err := r.observePoolDemand(ctx, s.pool, children.Items)
 	if err != nil {
-		return false, err
+		return resourcePoolSnapshot{}, err
 	}
 	desired := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{placement.AnnotationPodTemplateHash: s.revision}}}
 	commitment := apiv1alpha2.SandboxComputeResources{CPU: s.fresh.resources.CPU, Memory: s.fresh.resources.Memory}
-	fresh := makeResourcePoolSnapshot(s.pool, children.Items, desired, commitment, demand)
-	capacity := s.pool.Spec.Capacity
+	return makeResourcePoolSnapshot(s.pool, children.Items, desired, commitment, demand), nil
+}
+
+func (r *SandboxPoolReconciler) resourcePoolRemovalSafe(fresh resourcePoolSnapshot, pod *corev1.Pod) (bool, error) {
+	capacity := fresh.pool.Spec.Capacity
 	ordinary := pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonScaleDown
 	if fresh.isActiveRetirementReplacement(pod) {
 		return false, nil
 	}
-	parsedEarly, hasEarly, err := placement.PoolEarlyRemovalFromAnnotation(s.pool)
+	parsedEarly, hasEarly, err := placement.PoolEarlyRemovalFromAnnotation(fresh.pool)
 	if err != nil {
 		return false, err
 	}
@@ -1807,7 +1813,7 @@ func (r *SandboxPoolReconciler) resourcePoolRemovalSafe(ctx context.Context, s r
 		// it frees scheduling capacity without reducing serving capacity.
 		return true, nil
 	}
-	if !fresh.canServeWithout(pod) && !(ordinary && capacity.PoolMin == 0 && capacity.BufferMin == 0 && len(demand.pendingDemands) == 0) {
+	if !fresh.canServeWithout(pod) && !(ordinary && capacity.PoolMin == 0 && capacity.BufferMin == 0 && len(fresh.demand.pendingDemands) == 0) {
 		return false, nil
 	}
 	if reserved {

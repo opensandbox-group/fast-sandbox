@@ -235,63 +235,88 @@ func (r *SandboxPoolReconciler) planGPUStarvedResourceUpgrade(
 	capacityPlan resourcePoolCapacity, plan *resourcePoolPlan,
 ) error {
 	if s.blockUpgrade || s.pool.Spec.SandboxResources.GPUs == 0 || early != nil ||
-		plan.action.kind != poolHold || s.readyTargets() > 0 {
-		return nil
-	}
-	now := r.now()
-	desired := int32(capacityPlan.target)
-	for _, pod := range s.orderedCandidates() {
-		if !fastletPodTemplateCurrent(pod, s.revision) &&
-			pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade {
-			plan.action = resourcePoolAction{kind: poolAdvanceDrain, pod: pod}
-			plan.advance = nil
-			plan.status = s.buildUpgradeStatus(s.pool.Status.Upgrade, now, desired, apiv1alpha2.PoolUpgradePhaseDraining,
-				fmt.Sprintf("Draining GPU Fastlet %s to free capacity for replacement", pod.Name))
-			return nil
-		}
-	}
-	if len(s.pods) <= int(s.pool.Spec.Capacity.PoolMin) {
-		return nil
-	}
-	surge := gpuBlockedSurge(s.pods, s.revision)
-	if surge == nil {
+		plan.action.kind != poolHold || len(plan.advance) > 0 {
 		return nil
 	}
 	var oldAvailable []*corev1.Pod
 	for _, pod := range s.orderedCandidates() {
-		if !fastletPodTemplateCurrent(pod, s.revision) && !placement.PodDrainRequested(pod) {
-			oldAvailable = append(oldAvailable, pod)
+		if fastletPodTemplateCurrent(pod, s.revision) {
+			continue
 		}
+		if !placement.PodDrainRequested(pod) {
+			oldAvailable = append(oldAvailable, pod)
+			continue
+		}
+		if pod.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade {
+			continue
+		}
+		if !s.retirementCovered(pod) {
+			// Let replacement admission advance while the existing drain is rechecked.
+			plan.advance = append(plan.advance, pod)
+		}
+		return nil
+	}
+	surge := gpuBlockedSurge(s.pods, s.revision)
+	if surge == nil || len(s.pods) <= int(s.pool.Spec.Capacity.PoolMin) {
+		return nil
 	}
 	candidates, err := gpuDrainCandidates(ctx, r.durableReader(), surge, oldAvailable, s.revision)
 	if err != nil || len(candidates) == 0 {
 		return err
 	}
 	plan.action = resourcePoolAction{kind: poolStartDrain, pod: candidates[0], reason: placement.DrainReasonPlannedUpgrade}
-	plan.status = s.buildUpgradeStatus(s.pool.Status.Upgrade, now, desired, apiv1alpha2.PoolUpgradePhaseRollingOut,
+	plan.status = s.buildUpgradeStatus(s.pool.Status.Upgrade, r.now(), int32(capacityPlan.target), apiv1alpha2.PoolUpgradePhaseRollingOut,
 		fmt.Sprintf("Draining GPU Fastlet %s to free capacity for %s", candidates[0].Name, surge.Name))
 	return nil
+}
+
+func (s resourcePoolSnapshot) gpuReplacementStarting() bool {
+	return slices.ContainsFunc(s.pods, func(p corev1.Pod) bool {
+		if !fastletPodTemplateCurrent(&p, s.revision) || s.healthy[p.UID] || placement.PodDrainRequested(&p) ||
+			p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+			return false
+		}
+		return p.Spec.NodeName != "" || !slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse
+		})
+	})
 }
 
 func (r *SandboxPoolReconciler) gpuResourcePoolUpgradeDeleteAllowed(
 	ctx context.Context, s resourcePoolSnapshot, pod *corev1.Pod,
 ) (allowDelete, shouldCancel bool, err error) {
-	var children corev1.PodList
-	if err := r.durableReader().List(ctx, &children, client.InNamespace(s.pool.Namespace), client.MatchingLabels(poolLabels(s.pool.Name))); err != nil {
-		return false, false, err
+	if fastletPodTemplateCurrent(pod, s.revision) {
+		return false, true, nil
 	}
-	owned := make([]corev1.Pod, 0, len(children.Items))
-	for i := range children.Items {
-		if metav1.IsControlledBy(&children.Items[i], s.pool) {
-			owned = append(owned, children.Items[i])
-		}
-	}
-	demand, err := r.observePoolDemand(ctx, s.pool, owned)
+	fresh, err := r.resourcePoolRemovalSnapshot(ctx, s, true)
 	if err != nil {
 		return false, false, err
 	}
-	surge := gpuBlockedSurge(owned, s.revision)
-	return r.gpuPlannedUpgradeDeleteAllowed(ctx, owned, pod, s.revision, surge, demand.observedFastlets, demand.observedAt)
+	if fresh.isActiveRetirementReplacement(pod) {
+		return false, false, nil
+	}
+	if len(fresh.pods) > int(s.pool.Spec.Capacity.PoolMin) {
+		if safe, err := r.resourcePoolRemovalSafe(fresh, pod); safe || err != nil {
+			return safe, false, err
+		}
+		if surge := gpuBlockedSurge(fresh.pods, fresh.revision); surge != nil {
+			candidates, err := gpuDrainCandidates(ctx, r.durableReader(), surge, []*corev1.Pod{pod}, fresh.revision)
+			return len(candidates) > 0, err == nil && len(candidates) == 0, err
+		}
+	}
+	return false, !fresh.gpuReplacementStarting(), nil
+}
+
+func (r *SandboxPoolReconciler) recheckGPUResourcePoolDrain(ctx context.Context, s resourcePoolSnapshot, pod *corev1.Pod) (bool, error) {
+	allowDelete, shouldCancel, err := r.gpuResourcePoolUpgradeDeleteAllowed(ctx, s, pod)
+	if err != nil || !shouldCancel {
+		return allowDelete, err
+	}
+	if err := r.cancelResourcePoolDrain(ctx, pod, false); err != nil {
+		return false, err
+	}
+	klog.FromContext(ctx).Info("cancelled GPU planned-upgrade drain because replacement capacity is unavailable", "pod", pod.Name)
+	return false, nil
 }
 
 // The scheduler's shortage message aggregates all nodes. Check the old Pod's node

@@ -828,6 +828,102 @@ func TestResourceAwareGPURolloutMatrix(t *testing.T) {
 	})
 }
 
+func TestGPUResourcePoolDrainUsesCurrentReplacement(t *testing.T) {
+	const shortage = "0/2 nodes are available: Insufficient nvidia.com/gpu."
+	const unschedulable = "0/2 nodes are available: node is unschedulable."
+	for _, tc := range []struct {
+		name, pendingReason                            string
+		start, cordoned, busy, covered, starting       bool
+		wantStart, wantRecheck, wantDelete, wantCancel bool
+	}{
+		{name: "second replacement needs the old GPU", pendingReason: shortage, start: true, wantStart: true, wantDelete: true},
+		{name: "unusable node prevents starting", pendingReason: shortage, start: true, cordoned: true},
+		{name: "cordon cancels a busy GPU drain", pendingReason: shortage, cordoned: true, busy: true, wantRecheck: true, wantCancel: true},
+		{name: "lost shortage cancels the drain", pendingReason: unschedulable, wantRecheck: true, wantCancel: true},
+		{name: "covered busy Fastlet stays draining", covered: true, busy: true},
+		{name: "drain waits for replacement startup", starting: true, busy: true, wantRecheck: true},
+		{name: "fresh replica floor prevents deletion", wantRecheck: true, wantCancel: true},
+		{name: "unrelated Pending Pod cannot block a covered deletion", pendingReason: unschedulable, covered: true, wantRecheck: true, wantDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, c, _, pool := newDrainHarness(t, nil)
+			pool.Spec.SandboxResources = resourceAwareScalingPool().Spec.SandboxResources
+			pool.Spec.SandboxResources.GPUs = 1
+			pool.Spec.MaxSandboxesPerPod = 1
+			pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 2, PoolMax: 2, BufferMin: 2, BufferMax: 2}
+			old, first := getFastletPod(t, c, "fastlet-a"), getFastletPod(t, c, "fastlet-b")
+			old.Spec.NodeName, first.Spec.NodeName = "node-a", "node-b"
+			old.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
+			old.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "old"}
+			first.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "new"}
+			if !tc.start {
+				old.Annotations[placement.AnnotationDraining] = "true"
+				old.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonPlannedUpgrade
+				old.Annotations[placement.AnnotationDrainID], old.Annotations[placement.AnnotationDrainAckedID] = "upgrade", "upgrade"
+			}
+			if tc.covered {
+				first.Annotations[annotationPoolAdoption] = poolAdoptionKey(old.UID, "upgrade")
+			}
+			for _, pod := range []*corev1.Pod{old, first} {
+				require.NoError(t, ctrl.SetControllerReference(pool, pod, r.Scheme))
+				require.NoError(t, c.Update(ctx, pod))
+			}
+			if tc.start || tc.cordoned {
+				require.NoError(t, c.Create(ctx, &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: old.Spec.NodeName},
+					Spec:       corev1.NodeSpec{Unschedulable: tc.cordoned},
+					Status: corev1.NodeStatus{
+						Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+						Allocatable: corev1.ResourceList{nvidiaGPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")},
+					},
+				}))
+			}
+			if tc.pendingReason != "" || tc.starting {
+				second := fastletPod("replacement", "replacement-uid", "")
+				second.Annotations = map[string]string{placement.AnnotationPodTemplateHash: "new"}
+				second.Spec.Containers = []corev1.Container{{Name: "fastlet", Resources: gpuRequests("1")}}
+				second.Status.Phase = corev1.PodPending
+				if tc.starting {
+					second.Spec.NodeName = "node-c"
+				} else {
+					second.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+						Reason: corev1.PodReasonUnschedulable, Message: tc.pendingReason}}
+				}
+				require.NoError(t, ctrl.SetControllerReference(pool, second, r.Scheme))
+				require.NoError(t, c.Create(ctx, second))
+			}
+			if tc.busy {
+				sandbox := assignedSandbox("gpu-busy", old.Name, string(old.UID))
+				require.NoError(t, c.Create(ctx, &sandbox))
+			}
+			now := time.Now()
+			registry := placement.NewInMemoryRegistry()
+			r.Now, r.Registry = func() time.Time { return now }, registry
+			for _, pod := range []*corev1.Pod{old, first} {
+				info := resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, now)
+				info.Admission.Capacity = 1
+				seedControllerRegistry(t, registry, info)
+			}
+			snapshot, err := r.resourcePoolRemovalSnapshot(ctx, resourcePoolSnapshot{pool: pool, revision: "new"}, true)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, snapshot.readyTargets())
+			capacity := snapshot.planCapacity(r, nil)
+			plan, err := r.planResourcePoolUpgrade(snapshot, capacity)
+			require.NoError(t, err)
+			require.NoError(t, r.planGPUStarvedResourceUpgrade(ctx, snapshot, nil, capacity, &plan))
+			require.Equal(t, tc.wantStart, plan.action.kind == poolStartDrain)
+			require.Equal(t, tc.wantRecheck, len(plan.advance) > 0)
+			if tc.wantStart || tc.wantRecheck {
+				allow, cancel, err := r.gpuResourcePoolUpgradeDeleteAllowed(ctx, snapshot, old)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantDelete, allow)
+				require.Equal(t, tc.wantCancel, cancel)
+			}
+		})
+	}
+}
+
 func TestGPUResourcePoolUpgradeDeleteIgnoresUnownedPendingPod(t *testing.T) {
 	ctx := t.Context()
 	r, c, _, pool := newDrainHarness(t, nil)
