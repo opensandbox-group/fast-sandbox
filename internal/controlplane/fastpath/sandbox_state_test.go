@@ -2122,3 +2122,109 @@ func TestResumeSandboxRejectsExpiredSandbox(t *testing.T) {
 		require.NotEqual(t, apiv1alpha2.RuntimeReady, persisted.Status.Runtime.State)
 	})
 }
+
+func TestResumeSandboxConcurrentPauseAfterRestoreCleansUpRuntimeAndAdvancesFences(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-superseded-pause"}
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-superseded-pause", Namespace: "default", UID: types.UID("uid-superseded-pause"), Generation: 2},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+	sbx.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+	sbx.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+	sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimePaused,
+		Generation: 1,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-sup-pause",
+			ManifestRef:    "oci://registry.example/checkpoints/sup@sha256:sp1",
+			ArtifactDigest: "sha256:sp1",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+	// Flip spec.state back to Paused while candidate 0 restore is succeeding,
+	// before projectFastPathResumeStatus runs.
+	fastlet.beforeCreate = func(*fastletapi.CreateSandboxRequest) {
+		var cur apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+		cur.Spec.State = apiv1alpha2.SandboxStatePaused
+		cur.Generation++
+		require.NoError(t, k8sClient.Update(context.Background(), &cur))
+	}
+
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("sbx-superseded-pause", "default"),
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.Contains(t, err.Error(), "concurrent pause")
+
+	fastlet.mu.Lock()
+	require.Equal(t, 1, fastlet.deleteCalls, "superseded restored VM must be deleted")
+	fastlet.mu.Unlock()
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+	require.Equal(t, apiv1alpha2.RuntimePaused, persisted.Status.Runtime.State)
+	require.NotNil(t, persisted.Status.Runtime.Checkpoint, "original checkpoint must remain intact")
+	require.Empty(t, persisted.Status.Placement.FastletName)
+	require.Equal(t, int64(2), persisted.Status.Placement.Attempt, "cleanup must advance Attempt fence")
+	require.Equal(t, int64(3), persisted.Status.DataPlane.RouteGeneration, "cleanup must advance RouteGeneration fence")
+	env, envErr := assignment.AssignmentFromAnnotation(&persisted)
+	require.NoError(t, envErr)
+	require.Nil(t, env, "superseded assignment annotation must be removed")
+}
+
+func TestResumeSandboxRejectsStaleReadyProjectionAfterTerminalFailure(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-terminal-race"}
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-terminal-race", Namespace: "default", UID: types.UID("uid-terminal-race"), Generation: 2},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+	sbx.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+	sbx.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+	sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimePaused,
+		Generation: 1,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-term-race",
+			ManifestRef:    "oci://registry.example/checkpoints/term@sha256:tr1",
+			ArtifactDigest: "sha256:tr1",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+	// Simulate a split controller persisting RuntimeFailed for the new
+	// assignment before FastPath projects its stale Ready observation.
+	fastlet.beforeCreate = func(req *fastletapi.CreateSandboxRequest) {
+		var cur apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+		env, envErr := assignment.AssignmentFromAnnotation(&cur)
+		require.NoError(t, envErr)
+		require.NotNil(t, env)
+		cur.Status.Placement = env.StatusPlacement()
+		cur.Status.Runtime.State = apiv1alpha2.RuntimeFailed
+		cur.Status.Runtime.Generation = env.InstanceGeneration
+		cur.Status.Runtime.Checkpoint = nil
+		cur.Status.DataPlane.RouteGeneration = env.RouteGeneration
+		require.NoError(t, k8sClient.Status().Update(context.Background(), &cur))
+	}
+
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("sbx-terminal-race", "default"),
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.Contains(t, err.Error(), "terminal state")
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.RuntimeFailed, persisted.Status.Runtime.State, "stale Ready observation must never overwrite recorded RuntimeFailed")
+}

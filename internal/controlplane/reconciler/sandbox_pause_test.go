@@ -2299,3 +2299,69 @@ func TestReconcileExpirationDeletesAndClearsUnprojectedResumeAssignment(t *testi
 	require.GreaterOrEqual(t, fastlet.deleteCall, 1, "reconcileExpiration must delete the unprojected runtime")
 	fastlet.mu.Unlock()
 }
+
+func TestReconcilePauseTearsDownSupersededUnprojectedResumeAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		runtimeState apiv1alpha2.RuntimeState
+		publishState apiv1alpha2.CheckpointPublishState
+	}{
+		{name: "paused", runtimeState: apiv1alpha2.RuntimePaused, publishState: apiv1alpha2.CheckpointPublishStatePublished},
+		{name: "publishing", runtimeState: apiv1alpha2.RuntimePublishing, publishState: apiv1alpha2.CheckpointPublishStatePublishing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reconciler, _, fastlet, sandbox := newControllerHarness(t)
+			ctx := context.Background()
+
+			current := getControllerSandbox(t, reconciler, sandbox.Name)
+			var pool apiv1alpha2.SandboxPool
+			require.NoError(t, reconciler.Get(ctx, types.NamespacedName{Namespace: current.Namespace, Name: current.Spec.PoolRef}, &pool))
+			current.Finalizers = []string{FinalizerName}
+			current.Spec.State = apiv1alpha2.SandboxStatePaused
+			require.NoError(t, assignment.SetAssignmentAnnotation(current, assignment.AssignmentEnvelope{
+				Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-a",
+				Attempt: 2, InstanceGeneration: 1, RouteGeneration: 2, RuntimeInstanceID: "inst-superseded-resume",
+				RuntimeProfileHash: "container-runtime-profile-v1", ResourceProfileHash: pool.Spec.SandboxResources.Hash(), InfraRevision: "infra-minimal-v1",
+			}))
+			require.NoError(t, reconciler.Update(ctx, current))
+
+			current = getControllerSandbox(t, reconciler, sandbox.Name)
+			current.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+			current.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+			current.Status.Runtime = apiv1alpha2.RuntimeStatus{
+				State:      tc.runtimeState,
+				Generation: 1,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:       "ckpt-keep-" + tc.name,
+					ManifestRef:        "oci://r.example/ns/ckpt@sha256:" + strings.Repeat("a", 64),
+					ArtifactDigest:     strings.Repeat("a", 64),
+					PublishState:       tc.publishState,
+					FastletName:        "fastlet-a",
+					FastletPodUID:      "pod-a",
+					RuntimeInstanceID:  "inst-old",
+					InstanceGeneration: 1,
+					AssignmentAttempt:  1,
+				},
+			}
+			require.NoError(t, reconciler.Status().Update(ctx, current))
+			fastlet.runtimes[string(current.UID)] = "running"
+
+			res, err := reconciler.Reconcile(ctx, requestFor(sandbox.Name))
+			require.NoError(t, err)
+			require.True(t, res.Requeue)
+
+			persisted := getControllerSandbox(t, reconciler, sandbox.Name)
+			env, envErr := assignment.AssignmentFromAnnotation(persisted)
+			require.NoError(t, envErr)
+			require.Nil(t, env, "reconcilePause must clear superseded resume assignment annotation")
+			require.Empty(t, persisted.Status.Placement.FastletName)
+			require.Equal(t, int64(2), persisted.Status.Placement.Attempt, "reconcilePause must advance consumed Attempt fence")
+			require.Equal(t, int64(3), persisted.Status.DataPlane.RouteGeneration, "reconcilePause must advance RouteGeneration fence")
+			require.Equal(t, tc.runtimeState, persisted.Status.Runtime.State)
+			require.NotNil(t, persisted.Status.Runtime.Checkpoint, "original checkpoint must remain intact")
+			fastlet.mu.Lock()
+			require.GreaterOrEqual(t, fastlet.deleteCall, 1, "reconcilePause must delete the superseded restored VM")
+			fastlet.mu.Unlock()
+		})
+	}
+}

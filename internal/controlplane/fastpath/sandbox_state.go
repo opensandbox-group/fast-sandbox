@@ -42,7 +42,10 @@ import (
 	"fast-sandbox/pkg/util/idgen"
 )
 
-var errPauseSuperseded = errors.New("Sandbox pause was superseded by a concurrent update")
+var (
+	errPauseSuperseded         = errors.New("Sandbox pause was superseded by a concurrent update")
+	errResumeSupersededByPause = errors.New("Sandbox resume was superseded by a concurrent pause")
+)
 
 // defaultFastPathPauseTimeout caps synchronous PauseSandbox waiting when a
 // caller provides no RPC deadline (e.g. Native/S3 pools or older Fastlets),
@@ -949,7 +952,7 @@ func (s *Server) executeFastPathResume(
 	if err != nil {
 		return nil, err
 	}
-	updated, prevPublishing, err := s.projectFastPathResumeStatus(ctx, accepted.sandbox, accepted.assignment, observed)
+	updated, prevPublishing, err := s.projectFastPathResumeStatus(ctx, orchestrator, accepted.sandbox, accepted.assignment, observed)
 	if err != nil {
 		return nil, err
 	}
@@ -1558,6 +1561,7 @@ func (s *Server) rollbackRejectedResume(ctx context.Context, accepted *acceptedR
 // Publishing checkpoint for best-effort upload cancellation.
 func (s *Server) projectFastPathResumeStatus(
 	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
 	resumed *apiv1alpha2.Sandbox,
 	expectedAssignment assignment.AssignmentEnvelope,
 	observed *fastletapi.SandboxStatus,
@@ -1567,8 +1571,12 @@ func (s *Server) projectFastPathResumeStatus(
 		if current.DeletionTimestamp != nil {
 			return status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 		}
+		switch current.Status.Runtime.State {
+		case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+			return status.Errorf(codes.Aborted, "Sandbox transitioned to terminal state %q during resume", current.Status.Runtime.State)
+		}
 		if current.Spec.State == apiv1alpha2.SandboxStatePaused {
-			return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent pause")
+			return errResumeSupersededByPause
 		}
 		if sandboxResetPending(current) || resetRevisionAdvanced(resumed, current) {
 			return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
@@ -1608,6 +1616,10 @@ func (s *Server) projectFastPathResumeStatus(
 			"Resuming", "Sandbox is resuming from its checkpoint")
 	})
 	if err != nil {
+		if errors.Is(err, errResumeSupersededByPause) {
+			s.cleanupSupersededRestoredRuntime(ctx, orchestrator, resumed, expectedAssignment)
+			return nil, nil, status.Error(codes.Aborted, errResumeSupersededByPause.Error())
+		}
 		if status.Code(err) != codes.Unknown {
 			return nil, nil, err
 		}
@@ -1617,6 +1629,55 @@ func (s *Server) projectFastPathResumeStatus(
 		return nil, nil, grpcKubernetesError(err)
 	}
 	return updated, prevPublishing, nil
+}
+
+// cleanupSupersededRestoredRuntime best-effort deletes the newly restored VM
+// and clears its assignment (advancing fences) when a concurrent spec.state=Paused
+// supersedes a FastPath restore before status projection. If cleanup is
+// incomplete or this process crashes, reconcilePause finishes tearing down any
+// remaining assignment annotation on RuntimePaused/RuntimePublishing.
+func (s *Server) cleanupSupersededRestoredRuntime(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	resumed *apiv1alpha2.Sandbox,
+	expectedAssignment assignment.AssignmentEnvelope,
+) {
+	if orchestrator == nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	key := client.ObjectKeyFromObject(resumed)
+	var current apiv1alpha2.Sandbox
+	if err := s.K8sClient.Get(cleanupCtx, key, &current); err != nil {
+		return
+	}
+	if current.UID != resumed.UID || current.Spec.State != apiv1alpha2.SandboxStatePaused ||
+		(current.Status.Runtime.State != apiv1alpha2.RuntimePaused && current.Status.Runtime.State != apiv1alpha2.RuntimePublishing) ||
+		!resumeAssignmentMatches(&current, expectedAssignment) {
+		return
+	}
+	if err := orchestrator.DeleteRuntime(cleanupCtx, &current); err != nil {
+		klog.FromContext(ctx).V(2).Info("superseded resumed runtime deletion deferred to reconciler", "sandbox", current.Name, "err", err)
+		return
+	}
+	gone, err := orchestrator.RuntimeGone(cleanupCtx, &current)
+	if err != nil || !gone {
+		return
+	}
+	// Persist the consumed Attempt and next RouteGeneration before removing
+	// AnnotationAssignment because Status.Placement.FastletName is still empty
+	// (ClearAssignment's clearAssignmentProjection skips fence updates when
+	// Status.Placement.FastletName == "").
+	proceed, fenceErr := s.persistConsumedResumeFences(cleanupCtx, &acceptedResume{sandbox: resumed, assignment: expectedAssignment}, func(live *apiv1alpha2.Sandbox) bool {
+		return live.Spec.State == apiv1alpha2.SandboxStatePaused
+	})
+	if fenceErr != nil || !proceed {
+		return
+	}
+	if _, err := orchestrator.ClearAssignment(cleanupCtx, &current, false); err != nil {
+		klog.FromContext(ctx).V(2).Info("superseded resumed assignment cleanup deferred to reconciler", "sandbox", current.Name, "err", err)
+	}
 }
 
 func grpcResumeAffinityError(err error) error {

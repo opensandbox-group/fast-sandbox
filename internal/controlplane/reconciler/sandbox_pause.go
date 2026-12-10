@@ -453,10 +453,41 @@ func bumpPauseAttempt(status *apiv1alpha2.RuntimeStatus) {
 	status.PauseAttempt++
 }
 
+func validAssignmentEnvelope(sandbox *apiv1alpha2.Sandbox) bool {
+	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+	return err == nil && envelope != nil
+}
+
+// cleanupSupersededResumeAssignment tears down a newly restored runtime and
+// clears its durable assignment when a concurrent spec.state=Paused superseded
+// a FastPath ResumeSandbox before status left RuntimePaused/RuntimePublishing.
+// Keeping the original checkpoint intact leaves the Sandbox cleanly paused and
+// resumable without leaking the superseded VM.
+func (r *SandboxReconciler) cleanupSupersededResumeAssignment(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	sandbox *apiv1alpha2.Sandbox,
+) (bool, ctrl.Result, error) {
+	if !validAssignmentEnvelope(sandbox) {
+		return false, ctrl.Result{}, nil
+	}
+	done, delErr := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+	if delErr != nil || !done {
+		return true, ctrl.Result{RequeueAfter: DeletionPollInterval}, delErr
+	}
+	if _, clearErr := orchestrator.ClearAssignment(ctx, sandbox, false); clearErr != nil {
+		return true, ctrl.Result{}, clearErr
+	}
+	return true, ctrl.Result{Requeue: true}, nil
+}
+
 // reconcilePause converges a Sandbox whose desired state is Paused.
 func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	switch sandbox.Status.Runtime.State {
 	case apiv1alpha2.RuntimePaused:
+		if handled, res, err := r.cleanupSupersededResumeAssignment(ctx, orchestrator, sandbox); handled {
+			return res, err
+		}
 		placement := sandbox.Status.Placement
 		// Repair the release projection if a crash landed between the status write
 		// and annotation cleanup.
@@ -702,6 +733,9 @@ func (r *SandboxReconciler) handlePublishingObserveError(ctx context.Context, or
 // reconcilePublishingPause tracks the background checkpoint upload after the
 // source runtime and assignment have been released on entering RuntimePublishing.
 func (r *SandboxReconciler) reconcilePublishingPause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+	if handled, res, err := r.cleanupSupersededResumeAssignment(ctx, orchestrator, sandbox); handled {
+		return res, err
+	}
 	if sandbox.Status.Placement.FastletName != "" {
 		cleared, err := orchestrator.ClearAssignment(ctx, sandbox, false)
 		if err != nil {
