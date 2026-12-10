@@ -2716,6 +2716,50 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		hasHandle, err = restarted.HasCheckpointRecoveryHandle(context.Background(), sbID, snapUID)
 		require.NoError(t, err)
 		assert.False(t, hasHandle)
+
+		// An active (pre-upload, PublishedRemotely=false) native checkpoint
+		// persisted by RecordPublishing must also be recognized by
+		// HasCheckpointRecoveryHandle so same-Pod restart recovery does not
+		// thaw a paused source VM while the native Publishing task survives.
+		activeSnapID := "snap-nat-active"
+		activeSnapUID := "ckpt-nat-active-uid"
+		activeStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, activeSnapID)
+		require.NoError(t, os.MkdirAll(activeStaging, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(activeStaging, publishedRootfsName), []byte("staged-rootfs"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(activeStaging, vmstateSnapshotName), []byte("staged-vmstate"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(activeStaging, memorySnapshotName), []byte("staged-memory"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(activeStaging, snapshotManifestName), rawDoc, 0o600))
+		activeIdentity := &fastletapi.SnapshotIdentity{
+			SnapshotUID: activeSnapUID,
+			Namespace:   sbID.Namespace,
+			Name:        activeSnapID,
+			Sandbox:     sbID,
+		}
+		activeRecorded, err := store.RecordPublishing(context.Background(), directvm.BootArtifact{
+			SnapshotID:       activeSnapID,
+			SnapshotIdentity: activeIdentity,
+			Kind:             fastletapi.SnapshotKindCheckpoint,
+			StagingDir:       activeStaging,
+			Rootfs:           directvm.ArtifactRef{Provider: ArtifactProviderNative},
+			SizeBytes:        2048,
+		})
+		require.NoError(t, err)
+		require.True(t, activeRecorded.LocalConsumable)
+
+		restartedActive := h.newStore()
+		hasActive, err := restartedActive.HasCheckpointRecoveryHandle(context.Background(), sbID, activeSnapUID)
+		require.NoError(t, err)
+		assert.True(t, hasActive, "active native checkpoint publishing record must keep paused source fenced across restart")
+
+		hasStaleActive, err := restartedActive.HasCheckpointRecoveryHandle(context.Background(), staleGen, activeSnapUID)
+		require.NoError(t, err)
+		assert.False(t, hasStaleActive)
+
+		// Removing the staged manifest invalidates the active native handle.
+		require.NoError(t, os.Remove(filepath.Join(activeStaging, snapshotManifestName)))
+		hasCorruptActive, err := restartedActive.HasCheckpointRecoveryHandle(context.Background(), sbID, activeSnapUID)
+		require.NoError(t, err)
+		assert.False(t, hasCorruptActive, "native checkpoint handle without staged manifest is not recoverable")
 	})
 
 	t.Run("checkpoint-recovery-handle-survives-cache-pin-ttl-expiry", func(t *testing.T) {

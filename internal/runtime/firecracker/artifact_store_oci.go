@@ -2965,6 +2965,18 @@ func (p *ociArtifactProvider) matchesCheckpointRecoveryHandle(
 	if record.PublishedRemotely || record.FailedMessage != "" {
 		return true, nil
 	}
+	if record.Provider == ArtifactProviderNative {
+		// Mirror nativeArtifactProvider.recoverOnePublishingEntry: an active
+		// native checkpoint task is recoverable as long as its staged manifest
+		// is intact on disk.
+		if _, err := os.Stat(filepath.Join(staging, snapshotManifestName)); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	}
 	if record.isProvisionalStaged() {
 		if record.ProvisionalRef == "" || record.ProvisionalDigest == "" || record.Destination == "" {
 			return false, nil
