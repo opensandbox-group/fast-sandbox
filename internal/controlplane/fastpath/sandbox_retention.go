@@ -22,13 +22,6 @@ func (s *Server) retentionConfig() lifecycle.RetentionConfig {
 	return s.Retention.Normalized()
 }
 
-func (s *Server) currentTime() time.Time {
-	if s.now != nil {
-		return s.now()
-	}
-	return time.Now()
-}
-
 func apiPausedRetentionFromProto(policy *fastpathv2.PausedRetentionPolicy) (*apiv1alpha2.PausedRetentionPolicy, error) {
 	if policy == nil {
 		return nil, nil //nolint:nilnil // Omitted policy selects the cluster default.
@@ -140,6 +133,9 @@ func (s *Server) handleResumeAlreadyRunning(sandbox *apiv1alpha2.Sandbox, reques
 	if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
 		return nil, err
 	}
+	if sandboxExpirationPending(sandbox, s.clockNow(), s.retentionConfig()) {
+		return nil, status.Error(codes.FailedPrecondition, "Sandbox desired lifetime expired and cannot be resumed; use resetRevision to start a fresh instance")
+	}
 	if request.ExpectedCheckpointId != "" {
 		if resume == nil || resume.CheckpointID != request.ExpectedCheckpointId {
 			currentID := ""
@@ -208,6 +204,9 @@ func (s *Server) applyResumeMutation(ctx context.Context, current *apiv1alpha2.S
 	if err := checkResumableRuntimeState(current.Status.Runtime.State); err != nil {
 		return false, err
 	}
+	if sandboxResetPending(current) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox reset is pending; cannot resume from the previous checkpoint")
+	}
 	if current.Spec.State != apiv1alpha2.SandboxStatePaused {
 		_, err := s.handleResumeAlreadyRunning(current, request)
 		return false, err
@@ -215,9 +214,9 @@ func (s *Server) applyResumeMutation(ctx context.Context, current *apiv1alpha2.S
 	if err := checkExpectedGeneration(current, request.ExpectedGeneration); err != nil {
 		return false, err
 	}
-	now := s.currentTime()
+	now := s.clockNow()
 	cfg := s.retentionConfig()
-	if current.Annotations[lifecycle.AnnotationExpiration] != "" || lifecycle.Expired(current, now, cfg) {
+	if sandboxExpirationPending(current, now, cfg) {
 		return false, status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired")
 	}
 	if err := s.applyResumeCheckpointTransition(current, request, now, cfg); err != nil {

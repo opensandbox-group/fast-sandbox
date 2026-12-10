@@ -83,6 +83,33 @@ func TestPinImageIdempotentReplayAcrossRestart(t *testing.T) {
 	require.Equal(t, 1, recovered.Snapshot().PinCount)
 }
 
+func TestPinImageReplayImageConflict(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			root := t.TempDir()
+			state, err := New(root)
+			require.NoError(t, err)
+			defer func() { _ = state.Close() }()
+			_, err = state.PinImage(identity("req-1", "pod-1"), "img-a", func() (string, error) {
+				return pinDigest("img-a"), nil
+			})
+			require.NoError(t, err)
+			if restart {
+				require.NoError(t, state.Close())
+				state, err = New(root)
+				require.NoError(t, err)
+			}
+			_, err = state.PinImage(identity("req-1", "pod-1"), "img-b", func() (string, error) {
+				t.Fatal("a conflicting replay must not pull another image")
+				return "", nil
+			})
+			require.ErrorIs(t, err, ErrConflict)
+			require.Equal(t, 1, state.Snapshot().PinCount)
+			require.Equal(t, 1, state.Snapshot().ImageCount)
+		})
+	}
+}
+
 func TestPinImageReplayCrossPodConflict(t *testing.T) {
 	state := newTestState(t)
 	_, err := state.PinImage(identity("req-1", "pod-1"), "img-a", func() (string, error) {
@@ -110,6 +137,13 @@ func TestPinImageConcurrentDedup(t *testing.T) {
 
 	started := make(chan struct{})
 	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
 	var calls int
 	var callsMu sync.Mutex
 	var wg sync.WaitGroup
@@ -130,6 +164,21 @@ func TestPinImageConcurrentDedup(t *testing.T) {
 		}(index)
 	}
 	<-started
+	conflict := make(chan error, 1)
+	go func() {
+		_, err := state.PinImage(identity("req-1", "pod-1"), "img-b", func() (string, error) {
+			return "", errors.New("must not run")
+		})
+		conflict <- err
+	}()
+	select {
+	case err := <-conflict:
+		require.ErrorIs(t, err, ErrConflict)
+	case <-time.After(time.Second):
+		close(release)
+		wg.Wait()
+		t.Fatal("a conflicting image must not wait for the in-flight pull")
+	}
 	close(release)
 	wg.Wait()
 

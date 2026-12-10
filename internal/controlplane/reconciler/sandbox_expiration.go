@@ -23,6 +23,7 @@ type expirationClaim struct {
 	RuntimeGeneration int64                         `json:"runtimeGeneration"`
 	RouteGeneration   int64                         `json:"routeGeneration"`
 	Checkpoint        *apiv1alpha2.CheckpointStatus `json:"checkpoint,omitempty"`
+	PausedExpired     bool                          `json:"pausedExpired,omitempty"`
 }
 
 func (r *SandboxReconciler) claimExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (*expirationClaim, string, error) {
@@ -61,6 +62,7 @@ func (r *SandboxReconciler) claimExpiration(ctx context.Context, orchestrator *o
 			RuntimeGeneration: current.Status.Runtime.Generation,
 			RouteGeneration:   current.Status.DataPlane.RouteGeneration,
 			Checkpoint:        current.Status.Runtime.Checkpoint.DeepCopy(),
+			PausedExpired:     current.Annotations[lifecycle.AnnotationPause] != "" || current.Spec.State == apiv1alpha2.SandboxStatePaused,
 		}
 		value, err := json.Marshal(claim)
 		if err != nil {
@@ -153,7 +155,7 @@ func projectExpirationRelease(current, target *apiv1alpha2.Sandbox, stopped bool
 	current.Status.Runtime.PauseAttempt = 0
 	if stopped {
 		message := "Sandbox desired lifetime expired"
-		if current.Spec.State == apiv1alpha2.SandboxStatePaused {
+		if current.Spec.State == apiv1alpha2.SandboxStatePaused || current.Annotations[lifecycle.AnnotationPause] != "" {
 			message = "Sandbox paused checkpoint retention expired"
 		}
 		setControllerStates(&current.Status, apiv1alpha2.RuntimeStopped, apiv1alpha2.DataPlaneUnavailable, message)
@@ -190,6 +192,9 @@ func (r *SandboxReconciler) completeExpiration(ctx context.Context, orchestrator
 		if current.Status.Runtime.State == apiv1alpha2.RuntimeStopped {
 			lifecycle.ClearPause(&current)
 			lifecycle.ClearPauseGrace(&current)
+			if claim.PausedExpired {
+				lifecycle.MarkPausedExpired(&current)
+			}
 		}
 		return durable.Update(ctx, &current)
 	})

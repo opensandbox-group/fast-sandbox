@@ -1391,7 +1391,7 @@ func TestPauseSandboxPersistsDesiredStateIdempotently(t *testing.T) {
 }
 
 func TestResumeSandboxRequiresCheckpointAndFences(t *testing.T) {
-	server, k8sClient, _, _ := newV2Server(t)
+	server, k8sClient, _, fastlet := newV2Server(t)
 	sandbox := &apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: "paused-a", Namespace: "default", UID: types.UID("uid-paused-a")},
 		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
@@ -1423,10 +1423,21 @@ func TestResumeSandboxRequiresCheckpointAndFences(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_RUNNING, response.Sandbox.State)
-	require.NotNil(t, response.Sandbox.Checkpoint, "the checkpoint is reported while the resume is pending")
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, response.Sandbox.Runtime.State)
+	require.True(t, response.Sandbox.Ready)
+	require.Nil(t, response.Sandbox.Checkpoint, "synchronous Ready resume must clear the one-shot checkpoint")
 
 	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "paused-a"}, &current))
 	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+	require.Nil(t, current.Status.Runtime.Checkpoint)
+	require.Equal(t, "fastlet-a", current.Status.Placement.FastletName)
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.createRequests, 1)
+	require.Equal(t, fastletapi.CreateCompletionReady, fastlet.createRequests[0].Completion)
+	require.NotNil(t, fastlet.createRequests[0].Sandbox.Restore)
+	require.Equal(t, "deadbeef", fastlet.createRequests[0].Sandbox.Restore.ArtifactDigest)
+	fastlet.mu.Unlock()
 }
 
 func TestFastPathPersistsCleanupFinalizerBeforeRuntimeCreate(t *testing.T) {

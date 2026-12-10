@@ -100,6 +100,8 @@ type Orchestrator struct {
 	activeCreates                 map[types.NamespacedName]int
 	activePausesMu                sync.Mutex
 	activePauses                  map[types.NamespacedName]int
+	activeResumesMu               sync.Mutex
+	activeResumes                 map[types.NamespacedName]int
 }
 
 // RuntimeParameters are used only by the declarative Controller to validate a
@@ -452,15 +454,7 @@ func (o *Orchestrator) AssignDeclarativeWithAffinity(ctx context.Context, sandbo
 }
 
 func validateResolvedResourceAnnotations(sandbox *apiv1alpha2.Sandbox, parameters RuntimeParameters) error {
-	if sandbox == nil || parameters.ResolvedResources == nil || len(sandbox.Annotations) == 0 {
-		return nil
-	}
-	for name, want := range assignment.ResolvedResourceAnnotations(parameters.ResourceProfileHash, parameters.ResolvedResources) {
-		if got, recorded := sandbox.Annotations[name]; recorded && got != want {
-			return fmt.Errorf("Sandbox resource intent changed after assignment: annotation %s=%q, resolved value=%q", name, got, want)
-		}
-	}
-	return nil
+	return assignment.ValidateResolvedResourceAnnotations(sandbox, parameters.ResourceProfileHash, parameters.ResolvedResources)
 }
 
 // ReassignDeclarativeAfterRejection atomically moves a durable assignment to

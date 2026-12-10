@@ -12,6 +12,7 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -116,22 +117,70 @@ func WithProgressWriter(writer io.Writer) Option {
 	}
 }
 
+var (
+	requiredEnvMu     sync.Mutex
+	requiredEnvByProf = map[Profile]*Manager{}
+)
+
+// skipEnsureEnvVar tells Require to reuse an environment already prepared in
+// the current shell or CI job (for example by `make env PROFILE=basic`)
+// instead of rebuilding images and restarting deployments before every suite.
+// Manager.Ensure ignores it so explicit `make env` provisioning stays authoritative.
+const skipEnsureEnvVar = "FAST_SANDBOX_E2E_SKIP_ENSURE"
+
 func Require(t testing.TB, profile Profile) *Manager {
 	t.Helper()
+	return requireWithOptions(t, profile)
+}
 
-	manager, err := NewManager(profile)
+func requireWithOptions(t testing.TB, profile Profile, opts ...Option) *Manager {
+	t.Helper()
+
+	requiredEnvMu.Lock()
+	defer requiredEnvMu.Unlock()
+	if manager, ok := requiredEnvByProf[profile]; ok {
+		// Multiple profiles may run within one test binary (for example repeated
+		// secureruntime passes); reselect the kubeconfig context even on a cache hit.
+		if err := manager.selectContext(context.Background()); err != nil {
+			t.Fatalf("select kubeconfig context for cached profile %q: %v", profile, err)
+		}
+		return manager
+	}
+
+	manager, err := NewManager(profile, opts...)
 	if err != nil {
 		t.Fatalf("create e2e environment manager: %v", err)
 	}
-	if err := manager.Ensure(context.Background()); err != nil {
+	if strings.TrimSpace(os.Getenv(skipEnsureEnvVar)) == "1" {
+		if err := manager.requireLinux(); err != nil {
+			t.Fatalf("ensure e2e environment for profile %q: %v", profile, err)
+		}
+		manager.progressf("Reusing pre-provisioned kind environment (%s=1): context=kind-%s\n", skipEnsureEnvVar, manager.settings.ClusterName)
+		if err := manager.selectContext(context.Background()); err != nil {
+			t.Fatalf("select kubeconfig context for profile %q: %v", profile, err)
+		}
+	} else if err := manager.Ensure(context.Background()); err != nil {
 		t.Fatalf("ensure e2e environment for profile %q: %v", profile, err)
 	}
+	requiredEnvByProf[profile] = manager
 	return manager
 }
 
-func (m *Manager) Ensure(ctx context.Context) error {
+func (m *Manager) requireLinux() error {
 	if m.hostOS != "linux" {
 		return fmt.Errorf("e2e profile %q requires a Linux host; run it on the remote development VM or through remote-dev-run", m.profile)
+	}
+	return nil
+}
+
+func (m *Manager) selectContext(ctx context.Context) error {
+	_, err := m.run(ctx, kubectlCommand, "config", "use-context", kindCommand+"-"+m.settings.ClusterName)
+	return err
+}
+
+func (m *Manager) Ensure(ctx context.Context) error {
+	if err := m.requireLinux(); err != nil {
+		return err
 	}
 
 	steps := []struct {

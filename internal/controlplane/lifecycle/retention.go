@@ -16,6 +16,7 @@ const (
 	AnnotationResume            = "sandbox.fast.io/resume-decision"
 	AnnotationExpiration        = "sandbox.fast.io/expiration-claim"
 	AnnotationPauseGraceApplied = "sandbox.fast.io/pause-grace-applied"
+	AnnotationPausedExpired     = "sandbox.fast.io/paused-expired"
 
 	DefaultPausedRetention    = 90 * 24 * time.Hour
 	DefaultMaxPausedRetention = time.Duration(0)
@@ -496,6 +497,20 @@ func ClearPauseGrace(sandbox *apiv1alpha2.Sandbox) {
 	}
 }
 
+func PausedExpired(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox != nil && sandbox.Annotations != nil && sandbox.Annotations[AnnotationPausedExpired] != ""
+}
+
+func MarkPausedExpired(sandbox *apiv1alpha2.Sandbox) {
+	if sandbox == nil {
+		return
+	}
+	if sandbox.Annotations == nil {
+		sandbox.Annotations = make(map[string]string)
+	}
+	sandbox.Annotations[AnnotationPausedExpired] = "true"
+}
+
 func Clear(sandbox *apiv1alpha2.Sandbox) {
 	if sandbox == nil || sandbox.Annotations == nil {
 		return
@@ -503,6 +518,7 @@ func Clear(sandbox *apiv1alpha2.Sandbox) {
 	delete(sandbox.Annotations, AnnotationPause)
 	delete(sandbox.Annotations, AnnotationResume)
 	delete(sandbox.Annotations, AnnotationPauseGraceApplied)
+	delete(sandbox.Annotations, AnnotationPausedExpired)
 }
 
 func setRecord(sandbox *apiv1alpha2.Sandbox, name string, record any) error {

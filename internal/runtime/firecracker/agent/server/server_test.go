@@ -124,6 +124,10 @@ func (f *fakePuller) PullImage(_ context.Context, stateRoot, image string) error
 	return f.seed(stateRoot, image)
 }
 
+func (f *fakePuller) PullImageAtDigest(ctx context.Context, stateRoot, image, _ string) error {
+	return f.PullImage(ctx, stateRoot, image)
+}
+
 func (f *fakePuller) PullCheckpoint(_ context.Context, stateRoot, reference, _, _ string) error {
 	f.mu.Lock()
 	f.pulls[reference]++
@@ -261,6 +265,111 @@ func TestServerPinImagePullsAndIsIdempotent(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, 1, fixture.puller.pullCount(testImage))
 	require.Equal(t, 2, fixture.state.Snapshot().PinCount)
+}
+
+func TestServerPinImageReplayAfterEviction(t *testing.T) {
+	for _, kind := range []string{"template", "checkpoint"} {
+		t.Run(kind, func(t *testing.T) {
+			fixture := newServerFixture(t)
+			pin := agentprotocol.PinImageRequest{Identity: identity("req-1"), Image: testImage}
+			cacheDir := filepath.Dir(agentpull.ImageRootfsPath(fixture.stateRoot, pin.Image))
+			if kind == "checkpoint" {
+				require.NoError(t, seedCache(fixture.stateRoot, pin.Image))
+				digest, ok, err := agentpull.CachedManifestDigest(fixture.stateRoot, pin.Image)
+				require.NoError(t, err)
+				require.True(t, ok)
+				pin.ManifestRef = "s3://bucket/checkpoints/test/manifest.json"
+				pin.ArtifactDigest = digest
+				require.NoError(t, os.RemoveAll(cacheDir))
+			}
+
+			status, wireError, raw := fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			require.Empty(t, wireError.Code)
+			var original agentprotocol.PinImageResponse
+			require.NoError(t, json.Unmarshal(raw, &original))
+			require.True(t, original.Ready)
+			require.NotEmpty(t, original.ManifestDigest)
+			require.Equal(t, 1, fixture.puller.pullCount(pin.Image))
+			if kind == "checkpoint" {
+				pin.ManifestRef = "s3://bucket/checkpoints/relocated/manifest.json"
+			}
+
+			// Cache eviction leaves the completed request in the agent journal.
+			require.NoError(t, os.RemoveAll(cacheDir))
+			status, wireError, raw = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			require.Empty(t, wireError.Code)
+			var replayed agentprotocol.PinImageResponse
+			require.NoError(t, json.Unmarshal(raw, &replayed))
+			require.Equal(t, original, replayed)
+			ready, err := agentpull.ImageReady(fixture.stateRoot, pin.Image)
+			require.NoError(t, err)
+			require.True(t, ready)
+			require.Equal(t, 2, fixture.puller.pullCount(pin.Image))
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+
+			// A failed re-pull must report the error and allow the same pin to retry.
+			require.NoError(t, os.RemoveAll(cacheDir))
+			fixture.puller.fail[pin.Image] = fmt.Errorf("%w: %q", runtimecontract.ErrImageNotReady, pin.Image)
+			status, wireError, _ = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusNotFound, status)
+			require.Equal(t, agentprotocol.ErrorNotFound, wireError.Code)
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+
+			delete(fixture.puller.fail, pin.Image)
+			// A matching manifest alone is insufficient if an artifact
+			// disappears during restoration.
+			fixture.puller.seed = func(root, image string) error {
+				if err := seedCache(root, image); err != nil {
+					return err
+				}
+				return os.Remove(agentpull.ImageRootfsPath(root, image))
+			}
+			status, wireError, _ = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusNotFound, status)
+			require.Equal(t, agentprotocol.ErrorNotFound, wireError.Code)
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+
+			fixture.puller.seed = seedCache
+			status, wireError, raw = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			require.Empty(t, wireError.Code)
+			require.NoError(t, json.Unmarshal(raw, &replayed))
+			require.Equal(t, original, replayed)
+			ready, err = agentpull.ImageReady(fixture.stateRoot, pin.Image)
+			require.NoError(t, err)
+			require.True(t, ready)
+			require.Equal(t, 5, fixture.puller.pullCount(pin.Image))
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+		})
+	}
+}
+
+func TestServerPinImageReplayArgumentConflict(t *testing.T) {
+	for _, field := range []string{"image", "artifactDigest"} {
+		t.Run(field, func(t *testing.T) {
+			fixture := newServerFixture(t)
+			require.NoError(t, seedCache(fixture.stateRoot, testImage))
+			digest, ok, err := agentpull.CachedManifestDigest(fixture.stateRoot, testImage)
+			require.NoError(t, err)
+			require.True(t, ok)
+			pin := agentprotocol.PinImageRequest{Identity: identity("req-1"), Image: testImage,
+				ManifestRef: "s3://bucket/checkpoints/test/manifest.json", ArtifactDigest: digest}
+			status, _, _ := fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusOK, status)
+			if field == "image" {
+				pin.Image += "-other"
+			} else {
+				pin.ArtifactDigest = hexSHA256([]byte("different manifest"))
+			}
+			status, wireError, _ := fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusConflict, status)
+			require.Equal(t, agentprotocol.ErrorConflict, wireError.Code)
+			require.Zero(t, fixture.puller.pullCount(pin.Image))
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+		})
+	}
 }
 
 func TestServerPinImageNotPublished(t *testing.T) {

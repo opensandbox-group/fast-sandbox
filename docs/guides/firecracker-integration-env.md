@@ -276,6 +276,9 @@ Delivery timing with on-demand loading (two nodes, XFS StateRoot):
   the key is now `warm-pull-<podUID>-<image-sha>`. On-demand creates reuse
   the same pod-scoped key, so concurrent/replayed creates and warm pulls
   dedupe in the agent journal instead of double-pulling.
+  Publish new template content under a new image reference. If the old
+  cache entry is evicted, a replay of its pin requires the original
+  manifest digest and rejects a republished tag with different content.
 - **Control-plane taint strands the P2P topology**: multi-node kind keeps
   `node-role.kubernetes.io/control-plane:NoSchedule`, which silently
   concentrated every workload on the worker — `active-nodes=1` in the P2P

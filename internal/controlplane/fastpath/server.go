@@ -1251,7 +1251,10 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 		if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused || sandbox.Annotations[lifecycle.AnnotationPause] != "" {
 			return status.Error(codes.FailedPrecondition, "expireTime cannot change while Sandbox is Paused; pass expires_at_unix_seconds on ResumeSandbox instead")
 		}
-		if value.ExpiresAtUnixSeconds < 0 || value.ExpiresAtUnixSeconds > 0 && !time.Unix(value.ExpiresAtUnixSeconds, 0).After(s.currentTime()) {
+		if lifecycle.PausedExpired(sandbox) {
+			return status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired; use resetRevision to start a fresh instance")
+		}
+		if value.ExpiresAtUnixSeconds < 0 || value.ExpiresAtUnixSeconds > 0 && !time.Unix(value.ExpiresAtUnixSeconds, 0).After(s.clockNow()) {
 			return status.Error(codes.InvalidArgument, "expires_at_unix_seconds must be zero or in the future")
 		}
 		if value.ExpiresAtUnixSeconds == 0 {

@@ -28,9 +28,13 @@ service FastPathService {
   // observed via GetSandbox. Pause is a desired state, not a one-shot
   // object: replaying the call with the same effect is idempotent.
   rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse);
-  // ResumeSandbox flips the desired state back to Running and schedules the
-  // checkpointed Sandbox again, possibly on another Fastlet. Completion
-  // (runtime_state READY) is observed via GetSandbox.
+  // ResumeSandbox validates placement, atomically persists spec.state=Running
+  // with the new durable assignment, and drives Fastlet restore synchronously
+  // with READY completion. Warm or local-cache hits return runtime_state READY
+  // directly (with checkpoint cleared); cold cross-host restores that require
+  // remote artifact delivery return runtime_state RESUMING so callers can poll
+  // GetSandbox without blocking on multi-GiB transfers. Before runtime release
+  // it cancels the pause, and replaying an effective resume is idempotent.
   rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
   // InvokeHandlerAction relays an opaque payload to a Pool-declared Action
   // Handler of the Sandbox's Pool through the hosting Fastlet, and returns
@@ -578,9 +582,10 @@ message PauseSandboxResponse {
   int64 generation = 2;
 }
 
-// ResumeSandboxRequest resumes a Paused Sandbox from its recorded
-// checkpoint. Rejected when no checkpoint is recorded; replaying an
-// effective resume returns the current state.
+// ResumeSandboxRequest resumes a Paused or Publishing Sandbox from its recorded
+// checkpoint on FastPath. Rejected before mutating spec.state when no
+// checkpoint is recorded or no eligible Fastlet can admit the restore;
+// replaying an effective resume returns the current state.
 message ResumeSandboxRequest {
   string request_id = 1;
   SandboxReference sandbox = 2;

@@ -379,7 +379,7 @@ The protobuf contract is
 | `GetSandboxSnapshot` | CR-backed phase/artifact/placement observation |
 | `DeleteSandboxSnapshot` | Accepts deletion (`expected_uid` fenced); for OCI, deletes both published manifests before the object disappears. Native store lifecycle is managed separately |
 | `PauseSandbox` | Persist `spec.state=Paused` (`expected_uid`/`expected_generation` fenced); completion (`PAUSED`, checkpoint durable) is observed via `GetSandbox` |
-| `ResumeSandbox` | Atomically persist `spec.state=Running` and a fresh runtime `expires_at_unix_seconds` (or `now + --default-resume-timeout` when omitted) and schedule the recorded checkpoint, possibly cross-host; `expected_checkpoint_id` fences against a re-pause between read and resume; completion (`READY`) is observed via `GetSandbox` |
+| `ResumeSandbox` | Synchronously validate placement (`Required` for `Publishing`, `Preferred` for `Published`), atomically commit `spec.state=Running`, a fresh runtime `expires_at_unix_seconds` (or `now + --default-resume-timeout` when omitted), and the new durable assignment, then invoke Fastlet restore with `READY` completion; warm/local-cache hits return `READY` immediately (clearing the checkpoint and canceling superseded `Publishing` uploads), while cold cross-host restores return `RESUMING` for `GetSandbox` observation; `expected_checkpoint_id` fences against a re-pause between read and resume |
 | `GetPool`, `ListPools` | Runtime, fixed resources, components, capacity, and warm-image discovery |
 
 ### gRPC-Web over HTTP/1.1

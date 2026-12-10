@@ -278,6 +278,174 @@ exec /bin/sleep 60
 	}
 }
 
+func TestNodeDaemonPersistentStateAndMigration(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("node launcher requires Linux flock and process signals")
+	}
+	raw, err := os.ReadFile("node-daemon.sh")
+	require.NoError(t, err)
+
+	findFlagValue := func(t *testing.T, args []string, flag string) string {
+		t.Helper()
+		for i, arg := range args {
+			if arg == flag {
+				require.Less(t, i+1, len(args), "missing value for %s in %v", flag, args)
+				return args[i+1]
+			}
+		}
+		require.Failf(t, "missing flag", "flag %s not found in %v", flag, args)
+		return ""
+	}
+
+	runOnce := func(t *testing.T, stateRoot string, extraEnv ...string) []string {
+		t.Helper()
+		dir := t.TempDir()
+		socketDir, tools := filepath.Join(dir, "socket"), filepath.Join(dir, "tools")
+		require.NoError(t, os.MkdirAll(socketDir, 0700))
+		require.NoError(t, os.MkdirAll(tools, 0700))
+		script := strings.NewReplacer("/run/fast-sandbox/overlaybd", socketDir, "/opt/fast-sandbox/oci/current/bin", tools).Replace(string(raw))
+		launcher := filepath.Join(dir, "launcher.sh")
+		require.NoError(t, os.WriteFile(launcher, []byte(script), 0600))
+
+		daemonScript := `#!/bin/sh
+echo $$ > "$TEST_NODE_DIR/daemon.pid"
+printf '%s\n' "$@" > "$TEST_NODE_DIR/daemon.args"
+if [ -S "$TEST_NODE_DIR/socket/ready.sock" ]; then
+  mv "$TEST_NODE_DIR/socket/ready.sock" "$2"
+fi
+exec /bin/sleep 60
+`
+		for name, contents := range map[string]string{
+			"overlaybd-ublkd": daemonScript,
+			"fsb-vm":          "#!/bin/sh\necho record > \"$TEST_NODE_DIR/socket/ublkd.sock.qualification.json\"\n",
+			"sleep":           "#!/bin/sh\nexec /bin/sleep 0.01\n",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(tools, name), []byte(contents), 0755))
+		}
+		listener, err := net.Listen("unix", filepath.Join(socketDir, "ready.sock"))
+		require.NoError(t, err)
+		defer listener.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		command := exec.CommandContext(ctx, "sh", launcher)
+		command.Env = append(os.Environ(), "TEST_NODE_DIR="+dir, "FAST_SANDBOX_STATE_ROOT="+stateRoot, "PATH="+tools+":"+os.Getenv("PATH"))
+		command.Env = append(command.Env, extraEnv...)
+		logPath := filepath.Join(dir, "launcher.log")
+		log, err := os.Create(logPath)
+		require.NoError(t, err)
+		defer log.Close()
+		command.Stdout, command.Stderr = log, log
+		require.NoError(t, command.Start())
+		t.Cleanup(func() {
+			if command.ProcessState != nil {
+				return
+			}
+			_ = command.Process.Kill()
+			if pidRaw, err := os.ReadFile(filepath.Join(dir, "daemon.pid")); err == nil {
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw))); err == nil {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+			_ = command.Wait()
+		})
+
+		record := filepath.Join(socketDir, "ublkd.sock.qualification.json")
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(record)
+			return err == nil
+		}, 5*time.Second, 10*time.Millisecond)
+
+		argsRaw, err := os.ReadFile(filepath.Join(dir, "daemon.args"))
+		require.NoError(t, err)
+		args := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+
+		require.NoError(t, command.Process.Signal(syscall.SIGTERM))
+		var exit *exec.ExitError
+		require.ErrorAs(t, command.Wait(), &exit)
+		require.Equal(t, 143, exit.ExitCode())
+		return args
+	}
+
+	t.Run("survives cache wipe across restart", func(t *testing.T) {
+		stateRoot := filepath.Join(t.TempDir(), "state")
+		wantStateDir := filepath.Join(stateRoot, "overlaybd", "daemon", "state")
+		wantInstanceID := filepath.Join(stateRoot, "overlaybd", "daemon", "instance-id")
+		cacheDir := filepath.Join(stateRoot, "overlaybd", "cache")
+
+		args1 := runOnce(t, stateRoot, "NODE_NAME=node-a")
+		tag1 := findFlagValue(t, args1, "--instance-tag")
+		require.NotEmpty(t, tag1)
+		require.Equal(t, wantStateDir, findFlagValue(t, args1, "--state-dir"))
+		require.FileExists(t, wantInstanceID)
+		require.NoFileExists(t, filepath.Join(cacheDir, "daemon", "instance-id"))
+
+		stateRecord := filepath.Join(wantStateDir, "7.json")
+		require.NoError(t, os.WriteFile(stateRecord, []byte(`{"dev_id":7}`), 0600))
+
+		// Wiping the block cache between restarts must preserve both instance-id and state-dir.
+		require.NoError(t, os.RemoveAll(cacheDir))
+
+		args2 := runOnce(t, stateRoot, "NODE_NAME=node-a")
+		require.Equal(t, tag1, findFlagValue(t, args2, "--instance-tag"))
+		require.Equal(t, wantStateDir, findFlagValue(t, args2, "--state-dir"))
+		gotRecord, err := os.ReadFile(stateRecord)
+		require.NoError(t, err)
+		require.Equal(t, `{"dev_id":7}`, string(gotRecord))
+	})
+
+	t.Run("migrates legacy cache daemon state and instance-id once", func(t *testing.T) {
+		stateRoot := filepath.Join(t.TempDir(), "state")
+		legacyDaemon := filepath.Join(stateRoot, "overlaybd", "cache", "daemon")
+		legacyState := filepath.Join(legacyDaemon, "state")
+		legacyID := filepath.Join(legacyDaemon, "instance-id")
+		require.NoError(t, os.MkdirAll(legacyState, 0700))
+		require.NoError(t, os.WriteFile(legacyID, []byte("node-a:/old/cache:legacy-uuid\n"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(legacyState, "12.json"), []byte(`{"dev_id":12}`), 0600))
+
+		wantStateDir := filepath.Join(stateRoot, "overlaybd", "daemon", "state")
+		wantInstanceID := filepath.Join(stateRoot, "overlaybd", "daemon", "instance-id")
+
+		args1 := runOnce(t, stateRoot, "NODE_NAME=node-a")
+		require.Equal(t, "node-a:/old/cache:legacy-uuid", findFlagValue(t, args1, "--instance-tag"))
+		require.Equal(t, wantStateDir, findFlagValue(t, args1, "--state-dir"))
+		gotID, err := os.ReadFile(wantInstanceID)
+		require.NoError(t, err)
+		require.Equal(t, "node-a:/old/cache:legacy-uuid\n", string(gotID))
+		gotState, err := os.ReadFile(filepath.Join(wantStateDir, "12.json"))
+		require.NoError(t, err)
+		require.Equal(t, `{"dev_id":12}`, string(gotState))
+		require.NoFileExists(t, legacyID)
+		require.NoDirExists(t, legacyState)
+
+		// Once migrated, stale files under legacy cache/daemon must not overwrite active state.
+		require.NoError(t, os.MkdirAll(legacyState, 0700))
+		require.NoError(t, os.WriteFile(legacyID, []byte("stale-tag\n"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(legacyState, "99.json"), []byte(`{"dev_id":99}`), 0600))
+
+		args2 := runOnce(t, stateRoot, "NODE_NAME=node-a")
+		require.Equal(t, "node-a:/old/cache:legacy-uuid", findFlagValue(t, args2, "--instance-tag"))
+		require.FileExists(t, filepath.Join(wantStateDir, "12.json"))
+		require.NoFileExists(t, filepath.Join(wantStateDir, "99.json"))
+	})
+
+	t.Run("migrates legacy state even when OVERLAYBD_INSTANCE_TAG is set", func(t *testing.T) {
+		stateRoot := filepath.Join(t.TempDir(), "state")
+		legacyState := filepath.Join(stateRoot, "overlaybd", "cache", "daemon", "state")
+		require.NoError(t, os.MkdirAll(legacyState, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(legacyState, "3.json"), []byte(`{"dev_id":3}`), 0600))
+
+		wantStateDir := filepath.Join(stateRoot, "overlaybd", "daemon", "state")
+		args := runOnce(t, stateRoot, "OVERLAYBD_INSTANCE_TAG=explicit-node-tag")
+		require.Equal(t, "explicit-node-tag", findFlagValue(t, args, "--instance-tag"))
+		require.Equal(t, wantStateDir, findFlagValue(t, args, "--state-dir"))
+		gotState, err := os.ReadFile(filepath.Join(wantStateDir, "3.json"))
+		require.NoError(t, err)
+		require.Equal(t, `{"dev_id":3}`, string(gotState))
+		require.NoDirExists(t, legacyState)
+	})
+}
+
 func TestNodeToolInstallVerifiesBeforePublishing(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("installer uses GNU mv, as in the runtime image")

@@ -114,10 +114,10 @@ While paused or publishing, remember for your user-facing model:
 
 ### Resume
 
-`ResumeSandbox` accepts both `RUNTIME_STATE_PUBLISHING` and `RUNTIME_STATE_PAUSED`, flips the desired state back to `Running`, and schedules the recorded checkpoint. Affinity depends on `checkpoint.publish_state`:
+`ResumeSandbox` accepts both `RUNTIME_STATE_PUBLISHING` and `RUNTIME_STATE_PAUSED`, validates candidate placement synchronously before mutating `spec.state`, atomically commits `spec.state=Running` together with the new durable assignment, and invokes Fastlet restore directly with `READY` completion. On warm or local-cache hits (including same-node `Publishing` resumes), `ResumeSandbox` projects the `Ready` status (clearing `status.runtime.checkpoint` and best-effort canceling any superseded `Publishing` upload) and returns `RUNTIME_STATE_READY` immediately. On cold cross-host restores that must pull artifacts from the remote store, Fastlet parks the restore immediately and `ResumeSandbox` projects and returns `RUNTIME_STATE_RESUMING` without blocking on multi-GiB transfers, handing convergence off to the controller. If the RPC deadline expires or the caller disconnects after intent commit, `spec.state=Running` and the assignment remain persisted for idempotent controller convergence. Affinity depends on `checkpoint.publish_state`:
 
-- **`CHECKPOINT_PUBLISH_STATE_PUBLISHING` (hard affinity / `Required`)**: the artifact exists only in the producing Fastlet's pinned local cache. Before mutating `spec.state`, `ResumeSandbox` runs a synchronous placement precheck against the producing `(fastlet_name, fastlet_pod_uid)`. If the target Fastlet is full, not ready/draining, incompatible, or gone, `ResumeSandbox` returns the explicit gRPC error below without mutating `spec.state`, leaving the Sandbox cleanly in `PUBLISHING`.
-- **`CHECKPOINT_PUBLISH_STATE_PUBLISHED` (soft affinity / `Preferred`)**: the artifact is remote-durable. Placement prefers the producing Fastlet before Top-K truncation for warm local cache hits and falls back seamlessly to another eligible Fastlet (pulling from the registry) if needed.
+- **`CHECKPOINT_PUBLISH_STATE_PUBLISHING` (hard affinity / `Required`)**: the artifact exists only in the producing Fastlet's pinned local cache. `ResumeSandbox` selects only the producing `(fastlet_name, fastlet_pod_uid)` and stays fail-closed. If the target Fastlet is full, not ready, incompatible, or gone — or rejects admission before runtime side effects — `ResumeSandbox` rejects cleanly without leaving the Sandbox stuck in `RESUMING`.
+- **`CHECKPOINT_PUBLISH_STATE_PUBLISHED` (soft affinity / `Preferred`)**: the artifact is remote-durable. Placement prefers the producing Fastlet before Top-K truncation for warm local cache hits and falls back across Top-K eligible Fastlets if a candidate rejects admission. If no eligible Fastlet has capacity (or every attempted candidate rejects before runtime side effects), `ResumeSandbox` returns `ResourceExhausted` and leaves the Sandbox cleanly in `PAUSED`.
 
 ```proto
 ResumeSandbox(
@@ -140,13 +140,14 @@ Rejection codes:
 | Code | Condition |
 | --- | --- |
 | `InvalidArgument` | Missing reference, malformed `request_id`, or explicit `expires_at_unix_seconds <= now` |
-| `ResourceExhausted` | `Publishing` checkpoint precheck failed because the producing Fastlet is at capacity (`AffinityFastletFull`); `spec.state` and `pausedExpireTime` are not modified. Retry later or wait for `PAUSED` to enable cross-host resume |
-| `Unavailable` | `Publishing` checkpoint precheck failed because the producing Fastlet is draining, not ready, or has stale telemetry (`AffinityFastletNotReady`); `spec.state` and `pausedExpireTime` are not modified |
-| `FailedPrecondition` | Paused retention has expired, the Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), an explicit `expires_at_unix_seconds` was sent without a recorded checkpoint, the Sandbox is being deleted, or `Publishing` checkpoint precheck failed because the producing Fastlet is gone/replaced (`AffinityFastletGone`) or incompatible (`AffinityFastletIncompatible`); `spec.state` is not modified |
-| `Aborted` | Fence mismatches, including `expected_checkpoint_id` |
-| — | Resuming a Sandbox that is already `Running` (including an idempotent `request_id` replay of an accepted resume) returns the current state; before the runtime is released it simply cancels the pause |
+| `ResourceExhausted` | No eligible Fastlet has capacity (`AffinityFastletFull` for `Publishing`, or pool full / all Top-K candidates rejected before side effects for `Published`); the Sandbox stays in `PUBLISHING`/`PAUSED` with `pausedExpireTime` unchanged. Retry later or wait for `PAUSED` to enable cross-host resume |
+| `Unavailable` | `Publishing` producing Fastlet is not ready or has stale telemetry (`AffinityFastletNotReady`), or a transient/unknown-outcome Fastlet error occurred after intent commit (in which case the controller converges the persisted `Running` intent) |
+| `FailedPrecondition` | Paused retention has expired, the Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), an explicit `expires_at_unix_seconds` was sent without a recorded checkpoint, the Sandbox is being deleted, a `Publishing` checkpoint's producing Fastlet is gone/replaced (`AffinityFastletGone`), incompatible (`AffinityFastletIncompatible`), or reports `LocalArtifactUnavailable`, or a terminal Sandbox Action failed |
+| `Aborted` | Fence mismatches, including `expected_checkpoint_id`, `expected_generation`, or `expected_uid` |
+| `DeadlineExceeded` / `Canceled` | Caller context expired before restore completed; if `spec.state=Running` and the assignment were already committed, the controller finishes convergence asynchronously |
+| — | Resuming a Sandbox that is already `Running` (including an idempotent `request_id` replay of an accepted resume, or one whose pause is still converging before release) is an idempotent success; before the runtime is released it simply cancels the pause |
 
-Observe completion the same way:
+When `ResumeSandbox` returns `RUNTIME_STATE_READY`, the Sandbox is immediately ready to serve (skip polling). When it returns `RUNTIME_STATE_RESUMING` (for example, a cold cross-host restore pulling remote artifacts), observe completion via `GetSandbox`:
 
 ```text
 runtime_state: PUBLISHING / PAUSED ──► RESUMING ──► READY
@@ -357,7 +358,7 @@ An apiserver exposing these operations should:
 
 1. Gate the feature to Firecracker pools (check `GetPool().runtime`).
 2. Size `PauseSandbox` and `CreateSandboxSnapshot` RPC deadlines for synchronous consumable-point completion (for example, 2 minutes, matching `CreateSandbox`). Once `PauseSandbox` returns `PUBLISHING` or `PAUSED` (or `CreateSandboxSnapshot` returns `Publishing` with `local_consumable=true` or `Succeeded`), callers can resume or create immediately without polling.
-3. If your platform requires remote cold-storage durability before reporting a pause as complete, continue polling `GetSandbox` until `PAUSED` (`Suspended=True`, `CheckpointPublished`). For `ResumeSandbox`, handle `ResourceExhausted` / `Unavailable` precheck errors cleanly while in `PUBLISHING`, and poll `GetSandbox` until `READY` with timeouts sized for an artifact-store round trip when resuming cross-host.
+3. If your platform requires remote cold-storage durability before reporting a pause as complete, continue polling `GetSandbox` until `PAUSED` (`Suspended=True`, `CheckpointPublished`). For `ResumeSandbox`, handle `ResourceExhausted` / `Unavailable` rejection errors cleanly; when `ResumeSandbox` returns `READY`, proceed immediately without polling, and when it returns `RESUMING` (cold cross-host restore), poll `GetSandbox` until `READY` with timeouts sized for an artifact-store round trip.
 4. On resume success, invalidate every cached endpoint/route credential for
    the Sandbox (route generation advanced) and re-resolve lazily.
 5. Send `expected_uid` on every call, and `expected_generation` /

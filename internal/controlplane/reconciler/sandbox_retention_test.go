@@ -137,25 +137,103 @@ func TestReconcilerDeclarativePauseAndResumeAcrossRuntimeExpiry(t *testing.T) {
 }
 
 func TestReconcilerDeclarativeResumeBlockedAfterRetentionExpiry(t *testing.T) {
-	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
-	reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
-		sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+	cases := []struct {
+		name           string
+		setExpireAfter time.Duration
+	}{
+		{name: "without_runtime_expire_time"},
+		{name: "with_future_runtime_expire_time", setExpireAfter: 48 * time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
+				if tc.setExpireAfter > 0 {
+					future := metav1.NewTime(now.Add(tc.setExpireAfter))
+					sandbox.Spec.ExpireTime = &future
+				}
+				sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+					Mode:     apiv1alpha2.PausedRetentionModeDuration,
+					Duration: &metav1.Duration{Duration: time.Hour},
+				}
+				_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+				require.NoError(t, err)
+			})
+			reconciler.Now = func() time.Time { return now }
+
+			// Retention elapses before a declarative resume patch arrives.
+			now = now.Add(time.Hour + time.Second)
+			current.Spec.State = apiv1alpha2.SandboxStateRunning
+			require.NoError(t, reconciler.Update(context.Background(), current))
+
+			_, err := reconciler.Reconcile(context.Background(), requestFor(current.Name))
+			require.NoError(t, err)
+			requirePausedSandboxExpired(t, reconciler, current.Name)
+
+			// Subsequent reconciles must keep the Sandbox Stopped/Expired instead of
+			// falling through to reconcileEnsure and booting a fresh runtime.
+			res, err := reconciler.Reconcile(context.Background(), requestFor(current.Name))
+			require.NoError(t, err)
+			require.Equal(t, ctrl.Result{}, res)
+			requirePausedSandboxExpired(t, reconciler, current.Name)
+			after := getControllerSandbox(t, reconciler, current.Name)
+			require.True(t, lifecycle.PausedExpired(after))
+			require.Empty(t, after.Status.Placement.FastletName)
+		})
+	}
+
+	t.Run("explicit_reset_revision_recovers_after_paused_expiration", func(t *testing.T) {
+		now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+		reconciler, _, fastlet, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = apiv1alpha2.SandboxStatePaused
+		current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
 			Mode:     apiv1alpha2.PausedRetentionModeDuration,
 			Duration: &metav1.Duration{Duration: time.Hour},
 		}
-		_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+		_, err := lifecycle.AcceptPause(current, "", now, lifecycle.DefaultRetentionConfig())
 		require.NoError(t, err)
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Placement.Attempt = 1
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-reset", ManifestRef: "s3://bucket/reset/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		// Expire after a declarative flip to Running and confirm steady Stopped/Expired.
+		now = now.Add(time.Hour + time.Second)
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Spec.State = apiv1alpha2.SandboxStateRunning
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		requirePausedSandboxExpired(t, reconciler, sandbox.Name)
+		fastlet.mu.Lock()
+		require.Equal(t, 0, fastlet.ensureCall)
+		fastlet.mu.Unlock()
+
+		// Explicit resetRevision clears AnnotationPausedExpired and starts a fresh runtime.
+		resetAt := metav1.NewTime(now.Add(time.Second))
+		current = getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Spec.ResetRevision = &resetAt
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+
+		recovered := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.False(t, lifecycle.PausedExpired(recovered))
+		require.Equal(t, apiv1alpha2.RuntimeReady, recovered.Status.Runtime.State)
+		require.NotNil(t, recovered.Status.Runtime.AcceptedResetRevision)
+		require.True(t, recovered.Status.Runtime.AcceptedResetRevision.Equal(&resetAt))
 	})
-	reconciler.Now = func() time.Time { return now }
-
-	// Retention elapses before a declarative resume patch arrives.
-	now = now.Add(time.Hour + time.Second)
-	current.Spec.State = apiv1alpha2.SandboxStateRunning
-	require.NoError(t, reconciler.Update(context.Background(), current))
-
-	_, err := reconciler.Reconcile(context.Background(), requestFor(current.Name))
-	require.NoError(t, err)
-	requirePausedSandboxExpired(t, reconciler, current.Name)
 }
 
 func TestReconcilerPausedExpirationPreservesExpiredConditionAcrossReconciles(t *testing.T) {

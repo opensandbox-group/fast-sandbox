@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
@@ -339,6 +340,99 @@ func TestSandboxInfoAndUpdateDuringPendingDeclarativeResume(t *testing.T) {
 		Sandbox: expectedReference("sb-decl-resume", "default"),
 		Update: &fastpathv2.UpdateSandboxRequest_ExpiresAtUnixSeconds{
 			ExpiresAtUnixSeconds: now.Add(2 * time.Hour).Unix(),
+		},
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+func TestResumeSandboxRollbackRestoresPausedLifecycleAndDeadline(t *testing.T) {
+	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	server, k8sClient, _, fastlet := newV2Server(t)
+	server.now = func() time.Time { return now }
+	server.Retention = lifecycle.RetentionConfig{
+		DefaultPausedRetention:    24 * time.Hour,
+		DefaultPausedRetentionSet: true,
+		DefaultResumeTimeout:      30 * time.Minute,
+	}
+	fastlet.createSnapFn = succeededCheckpointFn("rollback-ret")
+
+	req := createRequest("sb-resume-rollback")
+	req.ExpiresAtUnixSeconds = now.Add(time.Hour).Unix()
+	_, err := server.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+
+	_, err = server.PauseSandbox(t.Context(), &fastpathv2.PauseSandboxRequest{
+		Sandbox: expectedReference("sb-resume-rollback", "default"),
+	})
+	require.NoError(t, err)
+
+	key := types.NamespacedName{Namespace: "default", Name: "sb-resume-rollback"}
+	var pausedBefore apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), key, &pausedBefore))
+	origExpire := pausedBefore.Spec.ExpireTime.DeepCopy()
+	origPauseAnn := pausedBefore.Annotations[lifecycle.AnnotationPause]
+	origPausedExpire := pausedBefore.Status.Runtime.PausedExpireTime.DeepCopy()
+	require.NotEmpty(t, origPauseAnn)
+	require.NotNil(t, origPausedExpire)
+
+	// Reject resume admission before runtime side effects; rollback must restore
+	// spec.state=Paused, original expireTime, AnnotationPause, and clear AnnotationResume.
+	fastlet.mu.Lock()
+	fastlet.createFailures = map[string]error{
+		"10.0.0.1": &fastletapi.CreateCallError{
+			Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+			Failure: &fastletapi.FastletError{
+				Code:      fastletapi.ErrorCapacityRejected,
+				Reason:    fastletapi.AdmissionReasonSlotFull,
+				Message:   "no capacity",
+				Retryable: true,
+			},
+		},
+	}
+	fastlet.mu.Unlock()
+
+	explicit := now.Add(2 * time.Hour).Unix()
+	_, err = server.ResumeSandbox(t.Context(), &fastpathv2.ResumeSandboxRequest{
+		RequestId:            "req-resume-reject",
+		Sandbox:              expectedReference("sb-resume-rollback", "default"),
+		ExpiresAtUnixSeconds: &explicit,
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	var after apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(t.Context(), key, &after))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, after.Spec.State)
+	require.Equal(t, origExpire, after.Spec.ExpireTime)
+	require.Equal(t, origPauseAnn, after.Annotations[lifecycle.AnnotationPause])
+	require.Empty(t, after.Annotations[lifecycle.AnnotationResume])
+	require.NotNil(t, after.Status.Runtime.PausedExpireTime)
+	require.Equal(t, origPausedExpire.UTC(), after.Status.Runtime.PausedExpireTime.UTC())
+}
+
+func TestUpdateSandboxRejectsPausedExpiredSandbox(t *testing.T) {
+	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	server, k8sClient, _, _ := newV2Server(t)
+	server.now = func() time.Time { return now }
+
+	sb := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sb-paused-expired",
+			Namespace: "default",
+			UID:       "uid-paused-expired",
+		},
+		Spec: apiv1alpha2.SandboxSpec{
+			Image:   "alpine:3.19",
+			PoolRef: "pool-a",
+			State:   apiv1alpha2.SandboxStateRunning,
+		},
+	}
+	lifecycle.MarkPausedExpired(sb)
+	require.NoError(t, k8sClient.Create(t.Context(), sb))
+
+	_, err := server.UpdateSandbox(t.Context(), &fastpathv2.UpdateSandboxRequest{
+		Sandbox: expectedReference("sb-paused-expired", "default"),
+		Update: &fastpathv2.UpdateSandboxRequest_ExpiresAtUnixSeconds{
+			ExpiresAtUnixSeconds: now.Add(time.Hour).Unix(),
 		},
 	})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))

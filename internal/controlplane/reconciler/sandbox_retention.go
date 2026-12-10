@@ -318,7 +318,8 @@ func (r *SandboxReconciler) reconcilePauseTimeout(ctx context.Context, orchestra
 func (r *SandboxReconciler) clearLifecycleRecords(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) error {
 	if sandbox.Annotations[lifecycle.AnnotationPause] == "" &&
 		sandbox.Annotations[lifecycle.AnnotationResume] == "" &&
-		sandbox.Annotations[lifecycle.AnnotationPauseGraceApplied] == "" {
+		sandbox.Annotations[lifecycle.AnnotationPauseGraceApplied] == "" &&
+		sandbox.Annotations[lifecycle.AnnotationPausedExpired] == "" {
 		return nil
 	}
 	durable := r.durableClient(orchestrator)
