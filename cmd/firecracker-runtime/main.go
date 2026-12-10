@@ -277,6 +277,18 @@ func (l *livePullClient) PullImage(ctx context.Context, stateRoot, image string)
 	return client.PullImage(ctx, stateRoot, image)
 }
 
+// PullImageAtDigest restores the pinned content using the current store config.
+func (l *livePullClient) PullImageAtDigest(ctx context.Context, stateRoot, image, digest string) error {
+	if strings.HasPrefix(image, ocitemplate.Prefix) {
+		return fmt.Errorf("OCI storage must be prepared by fsb-vm with Fastlet registry credentials")
+	}
+	client, err := l.current()
+	if err != nil {
+		return err
+	}
+	return client.PullImageAtDigest(ctx, stateRoot, image, digest)
+}
+
 // PullCheckpoint materializes one instance-private checkpoint set addressed
 // by manifest ref + digest with the current config.
 func (l *livePullClient) PullCheckpoint(ctx context.Context, stateRoot, reference, manifestRef, artifactDigest string) error {
