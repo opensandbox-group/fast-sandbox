@@ -1161,3 +1161,68 @@ func TestUnchangedHTTPBindingSkipsSetBindingOnSpecGenerationBump(t *testing.T) {
 		actionapi.OperationLifecycleHook,
 	}, requestOperations(afterRestart))
 }
+
+func TestUnconfirmedSetBindingInvalidatesCachedDigestForRollback(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{
+		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
+	}, caller)
+	att := attachment("a")
+	require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{input("egress", "v1")}))
+	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
+	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookDataPlaneReady, 2))
+
+	// Generation 2 attempts v2, but the response is lost after delivery.
+	caller.mu.Lock()
+	caller.fail[actionapi.OperationSetBinding] = 1
+	caller.mu.Unlock()
+	_, _, err := manager.Reconcile(context.Background(), att, 2, []DesiredInput{input("egress", "v2")})
+	require.Error(t, err)
+
+	// Rolling back to v1 at generation 3 must still deliver SET_BINDING("v1").
+	beforeRollback := len(caller.snapshot())
+	statuses, applied, err := manager.Reconcile(context.Background(), att, 3, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), applied)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	afterRollback := caller.snapshot()[beforeRollback:]
+	require.Len(t, afterRollback, 1)
+	require.Equal(t, actionapi.OperationSetBinding, afterRollback[0].request.Operation)
+	require.Equal(t, "v1", *afterRollback[0].request.Binding.Input)
+}
+
+func TestPendingSubscribedHookDoesNotSkipSetBindingOnGenerationBump(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{
+		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
+	}, caller)
+	att := attachment("a")
+	require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{input("egress", "v1")}))
+	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
+	beforeBump := len(caller.snapshot())
+
+	// Generation advances before data-plane-ready is reached: must deliver SET_BINDING
+	// for generation 2 so the subsequent data-plane-ready hook sees a delivered gen=2 SET.
+	_, applied, err := manager.Reconcile(context.Background(), att, 2, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), applied)
+	afterBump := caller.snapshot()[beforeBump:]
+	require.Len(t, afterBump, 1)
+	require.Equal(t, actionapi.OperationSetBinding, afterBump[0].request.Operation)
+	require.Equal(t, int64(2), afterBump[0].request.Revision.SpecGeneration)
+
+	beforeHook := len(caller.snapshot())
+	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookDataPlaneReady, 2))
+	afterHook := caller.snapshot()[beforeHook:]
+	require.Len(t, afterHook, 1)
+	require.Equal(t, actionapi.OperationLifecycleHook, afterHook[0].request.Operation)
+	require.Equal(t, int64(2), afterHook[0].request.Revision.SpecGeneration)
+
+	// Once all subscribed hooks have been applied, a generation-3 bump skips SET_BINDING.
+	beforeSteady := len(caller.snapshot())
+	statuses, applied, err := manager.Reconcile(context.Background(), att, 3, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), applied)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	require.Len(t, caller.snapshot(), beforeSteady)
+}
