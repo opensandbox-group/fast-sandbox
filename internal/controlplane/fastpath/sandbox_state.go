@@ -1163,7 +1163,7 @@ func (s *Server) provisionResumedRuntime(ctx context.Context, orchestrator *orch
 		tried[candidate.ID] = struct{}{}
 		if index > 0 {
 			orchestration.RecordTopKRetry("attempt")
-			if err := s.advanceResumeAssignment(ctx, accepted, candidate); err != nil {
+			if err := s.advanceResumeAssignment(ctx, orchestrator, accepted, candidate); err != nil {
 				return nil, err
 			}
 		}
@@ -1198,7 +1198,7 @@ func (s *Server) handleResumeCandidateFailure(
 		return false, status.FromContextError(ctx.Err()).Err()
 	}
 	if requiredAffinity {
-		return false, s.handleRequiredAffinityResumeFailure(ctx, accepted, callErr)
+		return false, s.handleRequiredAffinityResumeFailure(ctx, orchestrator, accepted, callErr)
 	}
 	if orchestration.IsTerminalSandboxActionFailure(callErr) {
 		return false, status.Errorf(codes.FailedPrecondition, "Sandbox Action failed: %v", callErr)
@@ -1218,7 +1218,7 @@ func (s *Server) handleResumeCandidateFailure(
 			"fastlet", candidate.ID, "sandbox", accepted.sandbox.Name, "err", callErr)
 		return true, nil
 	}
-	if err := s.rollbackRejectedResume(ctx, accepted, callErr); err != nil {
+	if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
 		return false, err
 	}
 	return false, status.Errorf(codes.ResourceExhausted, "all Fastlet candidates rejected admission: %v", callErr)
@@ -1234,10 +1234,10 @@ func hasRequiredResumeAffinity(accepted *acceptedResume) bool {
 	return accepted.affinity.Mode == placement.AffinityRequired
 }
 
-func (s *Server) handleRequiredAffinityResumeFailure(ctx context.Context, accepted *acceptedResume, callErr error) error {
+func (s *Server) handleRequiredAffinityResumeFailure(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume, callErr error) error {
 	if orchestration.IsTerminalSandboxActionFailure(callErr) {
 		if fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects {
-			if err := s.rollbackRejectedResume(ctx, accepted, callErr); err != nil {
+			if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
 				return err
 			}
 		}
@@ -1245,7 +1245,7 @@ func (s *Server) handleRequiredAffinityResumeFailure(ctx context.Context, accept
 	}
 	var affinityErr *placement.AffinityRejectionError
 	if errors.As(callErr, &affinityErr) {
-		if err := s.rollbackRejectedResume(ctx, accepted, callErr); err != nil {
+		if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
 			return err
 		}
 		return grpcAffinityRejectionError(affinityErr)
@@ -1260,7 +1260,7 @@ func (s *Server) handleRequiredAffinityResumeFailure(ctx context.Context, accept
 		return status.Errorf(codes.Unavailable, "Sandbox resume intent is persisted and Controller will retry: %v", callErr)
 	}
 	if rejectedBeforeSideEffects {
-		if err := s.rollbackRejectedResume(ctx, accepted, callErr); err != nil {
+		if err := s.rollbackRejectedResume(ctx, orchestrator, accepted, callErr); err != nil {
 			return err
 		}
 	}
@@ -1296,7 +1296,13 @@ func (s *Server) refreshResumeCandidates(
 	return nil
 }
 
-func (s *Server) advanceResumeAssignment(ctx context.Context, accepted *acceptedResume, candidate placement.FastletInfo) error {
+func (s *Server) advanceResumeAssignment(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume, candidate placement.FastletInfo) error {
+	// Tombstone the rejected candidate identity on Fastlet before replacing or
+	// cleaning up AnnotationAssignment so a split-role controller retry cannot
+	// concurrently admit a duplicate runtime on the previous candidate.
+	if err := s.fenceRejectedResumeAssignmentOnFastlet(ctx, orchestrator, accepted); err != nil {
+		return status.Errorf(codes.Unavailable, "rejected resume candidate %s could not be fenced on Fastlet; Sandbox resume intent is persisted for Controller recovery: %v", accepted.assignment.FastletName, err)
+	}
 	runtimeInstanceID, err := idgen.GenerateRequestID()
 	if err != nil {
 		return status.Errorf(codes.Internal, "generate runtime instance ID: %v", err)
@@ -1537,14 +1543,49 @@ func resumeAssignmentMatches(current *apiv1alpha2.Sandbox, expected assignment.A
 	return err == nil && envelope != nil && *envelope == expected
 }
 
-// rollbackRejectedResume persists consumed fences, reverts spec.state=Paused,
-// and removes the uncommitted assignment annotation when every attempted
-// Fastlet proved it performed no runtime side effects. Fenced by UID,
-// generation, exact assignment envelope, and matching (or empty)
-// status.placement so concurrent updates are never clobbered.
-func (s *Server) rollbackRejectedResume(ctx context.Context, accepted *acceptedResume, rejection error) error {
+// fenceRejectedResumeAssignmentOnFastlet sends Delete + RuntimeGone to the
+// assigned Fastlet so the consumed assignment identity is tombstoned before
+// AnnotationAssignment is discarded or replaced. Even when this RPC observed
+// RejectedBeforeSideEffects, a split-role controller could have concurrently
+// retried Create for the same identity and succeeded; tombstoning on Fastlet
+// proves no runtime remains and permanently fences delayed Creates.
+func (s *Server) fenceRejectedResumeAssignmentOnFastlet(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	accepted *acceptedResume,
+) error {
+	if orchestrator == nil || accepted == nil || accepted.sandbox == nil {
+		return nil
+	}
+	target := accepted.sandbox.DeepCopy()
+	if err := assignment.SetAssignmentAnnotation(target, accepted.assignment); err != nil {
+		return err
+	}
+	if err := orchestrator.DeleteRuntime(ctx, target); err != nil {
+		return err
+	}
+	gone, err := orchestrator.RuntimeGone(ctx, target)
+	if err != nil {
+		return err
+	}
+	if !gone {
+		return errors.New("rejected resume runtime is not yet gone on Fastlet")
+	}
+	return nil
+}
+
+// rollbackRejectedResume tombstones the rejected identity on Fastlet, persists
+// consumed fences, reverts spec.state=Paused, and removes the uncommitted
+// assignment annotation when every attempted Fastlet rejected admission.
+// Fenced by Fastlet tombstone, UID, generation, exact assignment envelope, and
+// matching (or empty) status.placement so concurrent creates or updates are
+// never orphaned or clobbered.
+func (s *Server) rollbackRejectedResume(ctx context.Context, orchestrator *orchestration.Orchestrator, accepted *acceptedResume, rejection error) error {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if fenceErr := s.fenceRejectedResumeAssignmentOnFastlet(rollbackCtx, orchestrator, accepted); fenceErr != nil {
+		return status.Errorf(codes.Unavailable, "resume rejected and Fastlet fence failed; Sandbox resume intent is persisted for Controller recovery: rejection=%v fence=%v", rejection, fenceErr)
+	}
 	proceed, fenceErr := s.persistConsumedResumeFences(rollbackCtx, accepted, func(current *apiv1alpha2.Sandbox) bool {
 		return current.Generation == accepted.sandbox.Generation && current.Spec.State == apiv1alpha2.SandboxStateRunning
 	})

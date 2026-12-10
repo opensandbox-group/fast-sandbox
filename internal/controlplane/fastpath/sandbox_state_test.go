@@ -2290,6 +2290,13 @@ func TestResumeSandboxRollbackRecoversWhenPlacementProjected(t *testing.T) {
 			})
 			require.Equal(t, codes.ResourceExhausted, status.Code(err))
 
+			fastlet.mu.Lock()
+			require.Equal(t, 1, fastlet.deleteCalls, "rollback must tombstone rejected identity on Fastlet before clearing assignment")
+			require.Len(t, fastlet.deleteReqs, 1)
+			require.Equal(t, rejectedAttempt, fastlet.deleteReqs[0].Identity.AssignmentAttempt)
+			require.Equal(t, rejectedRouteGen, fastlet.deleteReqs[0].Identity.RouteGeneration)
+			fastlet.mu.Unlock()
+
 			var persisted apiv1alpha2.Sandbox
 			require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
 			require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State, "rejected resume must roll back spec.state even after placement projection")
@@ -2318,4 +2325,53 @@ func TestResumeSandboxRollbackRecoversWhenPlacementProjected(t *testing.T) {
 			require.Greater(t, retryRouteGen, rejectedRouteGen)
 		})
 	}
+}
+
+func TestResumeSandboxRollbackDefersWhenFastletFenceFails(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-fence-fail-rollback"}
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: types.UID("uid-fence-fail-rb"), Generation: 2},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+	sbx.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+	sbx.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+	sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimePaused,
+		Generation: 1,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:      "ckpt-fence-fail",
+			ManifestRef:       "oci://registry.example/checkpoints/ff@sha256:ff1",
+			ArtifactDigest:    "sha256:ff1",
+			PublishState:      apiv1alpha2.CheckpointPublishStatePublished,
+			AssignmentAttempt: 1,
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+	// Fastlet rejects FastPath's Create, and when FastPath tries to tombstone
+	// the identity before rollback, Delete fails (e.g., unreachable or concurrent
+	// controller create still active). Rollback must leave the assignment intact.
+	fastlet.createFailure = &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Reason: fastletapi.AdmissionReasonSlotFull, Message: "slot full", Retryable: true},
+	}
+	fastlet.deleteFn = func(*fastletapi.DeleteSandboxRequest) (*fastletapi.DeleteSandboxResponse, error) {
+		return nil, errors.New("fastlet unreachable during tombstone")
+	}
+
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference(key.Name, key.Namespace),
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Contains(t, err.Error(), "Fastlet fence failed")
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, persisted.Spec.State, "spec.state must remain Running when Fastlet tombstone fails")
+	env, envErr := assignment.AssignmentFromAnnotation(&persisted)
+	require.NoError(t, envErr)
+	require.NotNil(t, env, "assignment annotation must remain intact for controller recovery when Fastlet fence fails")
 }
