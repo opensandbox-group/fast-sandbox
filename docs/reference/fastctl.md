@@ -71,9 +71,12 @@ fastctl update my-sandbox --failure-policy AutoRecreate
 fastctl update my-sandbox --recovery-timeout 120
 ```
 
-Reset and delete are declarative:
+Reset, pause, resume, and delete:
 
 ```bash
+fastctl run my-sandbox --image alpine --pool default-pool --paused-retention 24h
+fastctl pause my-sandbox
+fastctl resume my-sandbox --expires-at 1785380400
 fastctl reset my-sandbox
 fastctl delete my-sandbox
 ```

@@ -11,7 +11,11 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 )
 
-var resumeCheckpointID string
+var (
+	resumeCheckpointID string
+	resumeExpiresAt    int64
+	resumeRequestID    string
+)
 
 var resumeCmd = &cobra.Command{
 	Use:   "resume <sandbox-name>",
@@ -23,7 +27,8 @@ Sandbox identity.
 The call returns as soon as the desired state is persisted. Completion is
 asynchronous: poll with "fastctl get <sandbox-name>" until the runtime state is
 READY. Use --checkpoint-id to fence against a re-pause between the read and
-this call.`,
+this call, and --expires-at to commit a new runtime expiration timestamp
+atomically.`,
 	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		sandboxName := args[0]
@@ -35,20 +40,31 @@ this call.`,
 			defer conn.Close()
 		}
 
-		response, err := client.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		req := &fastpathv2.ResumeSandboxRequest{
+			RequestId:            resumeRequestID,
 			Sandbox:              fastPathSandboxReference(sandboxName, namespace),
 			ExpectedCheckpointId: resumeCheckpointID,
-		})
+		}
+		if cmd.Flags().Changed("expires-at") {
+			expires := resumeExpiresAt
+			req.ExpiresAtUnixSeconds = &expires
+		}
+		response, err := client.ResumeSandbox(context.Background(), req)
 		if err != nil {
 			klog.ErrorS(err, "ResumeSandbox request failed", "sandboxName", sandboxName, "namespace", namespace)
 			exitWithError(err)
 		}
 		fmt.Printf("Sandbox %s resume requested\n", sandboxName)
 		fmt.Printf("  state: %s (watch status.runtime.state until READY)\n", response.GetSandbox().GetState())
+		if exp := response.GetSandbox().GetExpiresAtUnixSeconds(); exp > 0 {
+			fmt.Printf("  expiresAt: %d\n", exp)
+		}
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(resumeCmd)
 	resumeCmd.Flags().StringVar(&resumeCheckpointID, "checkpoint-id", "", "Expected checkpoint id (fences against a re-pause)")
+	resumeCmd.Flags().Int64Var(&resumeExpiresAt, "expires-at", 0, "Future Unix timestamp to commit as the fresh runtime deadline")
+	resumeCmd.Flags().StringVar(&resumeRequestID, "request-id", "", "Optional idempotency/tracing key for resume retries")
 }

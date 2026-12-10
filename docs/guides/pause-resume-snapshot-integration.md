@@ -102,13 +102,14 @@ runtime_state: READY ──► PAUSING ──► PUBLISHING ──► PAUSED
 
 A `PUBLISHING` or `PAUSED` Sandbox has no placement, so `GetSandbox` serves the durable CRD projection instead of a live Fastlet inspection — the read never fails because the runtime is gone.
 
-Failure behavior: before the runtime is released (`PAUSING`), the runtime keeps serving through every pause failure (the dump resumes the VM on each failure path). Pre-release deterministic rejections roll `spec.state` back to `Running` via generation-fenced CAS; transient controller retries advance `status.runtime.pauseAttempt`. After the runtime is released into `PUBLISHING`, the producing Fastlet retries transient OCI upload errors in place with bounded backoff; if the producing Fastlet Pod is permanently deleted or replaced (or the upload task fails terminally) before reaching `PAUSED`, the controller transitions the Sandbox to `Failed` with reason `CheckpointPublishLost` instead of silently cold-booting a blank Sandbox.
+Failure behavior: before the runtime is released (`PAUSING`), the runtime keeps serving through every pause failure (the dump resumes the VM on each failure path). Pre-release deterministic rejections roll `spec.state` back to `Running` via generation-fenced CAS without extending `expireTime`; capture failures and asynchronous controller retries exceeding `--pause-timeout` (default `5m`) roll `spec.state` back to `Running`, advance `status.runtime.pauseAttempt`, thaw the VM, and apply a one-shot `--pause-rollback-grace` window (default `2m`) when the original `expireTime` has already passed or falls within the grace window. After a `PauseFailed` rollback, inspect the Sandbox's current `expires_at_unix_seconds` and call `UpdateSandbox` (`Renew`) to extend the runtime or retry `PauseSandbox`; consecutive pause failures do not re-extend grace until an explicit renewal or a successful resume. After the runtime is released into `PUBLISHING`, the producing Fastlet retries transient OCI upload errors in place with bounded backoff; if the producing Fastlet Pod is permanently deleted or replaced (or the upload task fails terminally) before reaching `PAUSED`, the controller transitions the Sandbox to `Failed` with reason `CheckpointPublishLost` instead of silently cold-booting a blank Sandbox.
 
 While paused or publishing, remember for your user-facing model:
 
-- `expireTime` still applies — a `PUBLISHING` or `PAUSED` Sandbox can expire;
+- runtime `expireTime` is suspended once Pause is accepted; paused retention (`spec.pausedRetention`, defaulted at creation from `--default-paused-retention`, default `2160h` / 90 days) starts at pause acceptance and resets on every new pause (`status.runtime.pausedExpireTime`, `SandboxInfo.paused_expires_at_unix_seconds`);
+- `UpdateSandbox` rejects changing `expireTime` while `spec.state=Paused` (`FailedPrecondition`); supply the next runtime deadline on `ResumeSandbox` instead;
 - `CreateSandboxSnapshot` on this Sandbox is rejected (it requires a running runtime);
-- reset (`resetRevision`) and expiry drop the checkpoint lineage;
+- reset (`resetRevision`) and paused-retention expiry drop the checkpoint lineage (configure `--max-paused-retention` strictly below artifact-store S3/OCI GC TTL);
 - deletion removes the checkpoint together with the object.
 
 ### Resume
@@ -132,16 +133,18 @@ ResumeSandbox(
 | --- | --- | --- |
 | `expected_checkpoint_id` | Recommended | Fences the resume against a re-pause that happened between your `PauseSandbox`/`GetSandbox` and this call; mismatch returns `Aborted`. |
 | `expected_generation`, `expected_uid` | Optional | Same CAS fences as pause. |
+| `expires_at_unix_seconds` | Optional | Exact future Unix timestamp (`> now`) committed atomically with `spec.state=Running`. Omission keeps unlimited Sandboxes unlimited and otherwise assigns `now + --default-resume-timeout` (default `30m`). Explicit `0` or past timestamps return `InvalidArgument`; replaying an accepted resume with the same `request_id` idempotently returns the original deadline. |
 
 Rejection codes:
 
 | Code | Condition |
 | --- | --- |
-| `ResourceExhausted` | `Publishing` checkpoint precheck failed because the producing Fastlet is at capacity (`AffinityFastletFull`); `spec.state` is not modified. Retry later or wait for `PAUSED` to enable cross-host resume |
-| `Unavailable` | `Publishing` checkpoint precheck failed because the producing Fastlet is draining, not ready, or has stale telemetry (`AffinityFastletNotReady`); `spec.state` is not modified |
-| `FailedPrecondition` | The Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), the Sandbox is being deleted, or `Publishing` checkpoint precheck failed because the producing Fastlet is gone/replaced (`AffinityFastletGone`) or incompatible (`AffinityFastletIncompatible`); `spec.state` is not modified |
+| `InvalidArgument` | Missing reference, malformed `request_id`, or explicit `expires_at_unix_seconds <= now` |
+| `ResourceExhausted` | `Publishing` checkpoint precheck failed because the producing Fastlet is at capacity (`AffinityFastletFull`); `spec.state` and `pausedExpireTime` are not modified. Retry later or wait for `PAUSED` to enable cross-host resume |
+| `Unavailable` | `Publishing` checkpoint precheck failed because the producing Fastlet is draining, not ready, or has stale telemetry (`AffinityFastletNotReady`); `spec.state` and `pausedExpireTime` are not modified |
+| `FailedPrecondition` | Paused retention has expired, the Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), an explicit `expires_at_unix_seconds` was sent without a recorded checkpoint, the Sandbox is being deleted, or `Publishing` checkpoint precheck failed because the producing Fastlet is gone/replaced (`AffinityFastletGone`) or incompatible (`AffinityFastletIncompatible`); `spec.state` is not modified |
 | `Aborted` | Fence mismatches, including `expected_checkpoint_id` |
-| — | Resuming a Sandbox that is already `Running` (or one whose pause is still converging before release) is an idempotent success; before the runtime is released it simply cancels the pause |
+| — | Resuming a Sandbox that is already `Running` (including an idempotent `request_id` replay of an accepted resume) returns the current state; before the runtime is released it simply cancels the pause |
 
 Observe completion the same way:
 
@@ -251,12 +254,11 @@ kubectl get sandbox my-sandbox -n default -w \
   -o jsonpath='{.status.runtime.state}{"\n"}'   # Ready → Pausing → Paused
 ```
 
-**Resume** — flip the desired state back (fences are not available on this
-surface; use gRPC when you need `expected_checkpoint_id`):
+**Resume** — flip the desired state back (fences are not available on this surface; use gRPC when you need `expected_checkpoint_id`). You may optionally supply a future `expireTime` in the same patch; omitting `expireTime` keeps unlimited Sandboxes unlimited and otherwise assigns `now + --default-resume-timeout`. Configure retention and pause flags identically across Controller and FastPath replicas:
 
 ```bash
 kubectl patch sandbox my-sandbox -n default --type=merge \
-  -p '{"spec":{"state":"Running"}}'
+  -p '{"spec":{"state":"Running","expireTime":"2026-12-30T00:00:00Z"}}'
 ```
 
 **Snapshot** — create the object (name = idempotency key, spec is

@@ -162,3 +162,24 @@ working_dir: /workspace
 		t.Errorf("expected working dir '/workspace', got '%s'", capturedReq.WorkingDir)
 	}
 }
+
+func TestParsePausedRetentionFlag(t *testing.T) {
+	policy, err := parsePausedRetentionFlag("")
+	if err != nil || policy != nil {
+		t.Fatalf("expected nil policy for empty string, got (%v, %v)", policy, err)
+	}
+	policy, err = parsePausedRetentionFlag("unlimited")
+	if err != nil || policy == nil || policy.Mode != fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNLIMITED {
+		t.Fatalf("expected Unlimited policy, got (%v, %v)", policy, err)
+	}
+	policy, err = parsePausedRetentionFlag("24h")
+	if err != nil || policy == nil || policy.Mode != fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_DURATION || policy.DurationSeconds != 86400 {
+		t.Fatalf("expected 86400s Duration policy, got (%v, %v)", policy, err)
+	}
+	if _, err := parsePausedRetentionFlag("0s"); err == nil {
+		t.Fatal("expected error for 0s paused retention")
+	}
+	if _, err := parsePausedRetentionFlag("500ms"); err == nil {
+		t.Fatal("expected error for sub-second paused retention")
+	}
+}

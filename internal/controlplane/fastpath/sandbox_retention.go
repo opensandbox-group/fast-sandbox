@@ -1,0 +1,273 @@
+package fastpath
+
+import (
+	"context"
+	"errors"
+	"math"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	fastpathv2 "fast-sandbox/api/proto/v2"
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
+)
+
+func (s *Server) retentionConfig() lifecycle.RetentionConfig {
+	return s.Retention.Normalized()
+}
+
+func (s *Server) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func apiPausedRetentionFromProto(policy *fastpathv2.PausedRetentionPolicy) (*apiv1alpha2.PausedRetentionPolicy, error) {
+	if policy == nil {
+		return nil, nil //nolint:nilnil // Omitted policy selects the cluster default.
+	}
+	switch policy.Mode {
+	case fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNSPECIFIED:
+		if policy.DurationSeconds != 0 {
+			return nil, errors.New("paused_retention.mode is required when duration_seconds is set")
+		}
+		return nil, nil //nolint:nilnil // Unspecified selects the cluster default.
+	case fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_DURATION:
+		const maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+		if policy.DurationSeconds <= 0 {
+			return nil, errors.New("paused_retention.duration_seconds must be positive when mode is DURATION")
+		}
+		if policy.DurationSeconds > maxDurationSeconds {
+			return nil, errors.New("paused_retention.duration_seconds exceeds maximum supported duration")
+		}
+		return &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: time.Duration(policy.DurationSeconds) * time.Second},
+		}, nil
+	case fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNLIMITED:
+		if policy.DurationSeconds != 0 {
+			return nil, errors.New("paused_retention.duration_seconds must be zero when mode is UNLIMITED")
+		}
+		return &apiv1alpha2.PausedRetentionPolicy{
+			Mode: apiv1alpha2.PausedRetentionModeUnlimited,
+		}, nil
+	default:
+		return nil, errors.New("paused_retention.mode is invalid")
+	}
+}
+
+func protoPausedRetention(policy *apiv1alpha2.PausedRetentionPolicy) *fastpathv2.PausedRetentionPolicy {
+	if policy == nil {
+		return nil
+	}
+	switch policy.Mode {
+	case apiv1alpha2.PausedRetentionModeDuration:
+		var seconds int64
+		if policy.Duration != nil {
+			seconds = int64(policy.Duration.Duration / time.Second)
+		}
+		return &fastpathv2.PausedRetentionPolicy{
+			Mode:            fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_DURATION,
+			DurationSeconds: seconds,
+		}
+	case apiv1alpha2.PausedRetentionModeUnlimited:
+		return &fastpathv2.PausedRetentionPolicy{
+			Mode: fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNLIMITED,
+		}
+	default:
+		return nil
+	}
+}
+
+func populateSandboxInfoLifecycle(info *fastpathv2.SandboxInfo, sandbox *apiv1alpha2.Sandbox, cfg lifecycle.RetentionConfig) {
+	if info == nil || sandbox == nil {
+		return
+	}
+	info.PausedRetention = protoPausedRetention(lifecycle.EffectivePausedRetention(sandbox, cfg))
+	// Desired state (and an unconsumed pause lifecycle record for pending
+	// declarative resumes) determines which clock is currently authoritative.
+	// Right after ResumeSandbox commits spec.state=Running, status.runtime.state
+	// may still read Paused/Publishing until the controller begins restoring,
+	// yet the fresh runtime deadline is already active.
+	pausedClockActive := sandbox.Spec.State == apiv1alpha2.SandboxStatePaused ||
+		sandbox.Annotations[lifecycle.AnnotationPause] != ""
+	if pausedClockActive {
+		info.ExpiresAtUnixSeconds = 0
+		if pausedExp := lifecycle.EffectiveExpiration(sandbox, cfg); pausedExp != nil {
+			info.PausedExpiresAtUnixSeconds = pausedExp.Unix()
+		}
+		return
+	}
+	info.PausedExpiresAtUnixSeconds = 0
+	if rtExp := lifecycle.RuntimeExpiration(sandbox); rtExp != nil {
+		info.ExpiresAtUnixSeconds = rtExp.Unix()
+	}
+}
+
+func equalInt64Ptr(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func (s *Server) handleResumeAlreadyRunning(sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) (*fastpathv2.ResumeSandboxResponse, error) {
+	resume, err := lifecycle.ReadResume(sandbox)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "read resume decision: %v", err)
+	}
+	if request.RequestId != "" && resume != nil && resume.RequestID == request.RequestId {
+		if request.ExpectedGeneration > 0 &&
+			sandbox.Generation != request.ExpectedGeneration &&
+			resume.PreGeneration != request.ExpectedGeneration {
+			return nil, status.Errorf(codes.Aborted, "Sandbox generation changed: expected %d, current %d", request.ExpectedGeneration, sandbox.Generation)
+		}
+		if request.ExpectedCheckpointId != "" && resume.CheckpointID != request.ExpectedCheckpointId {
+			return nil, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, resume.CheckpointID)
+		}
+		if !equalInt64Ptr(request.ExpiresAtUnixSeconds, resume.ExplicitDeadline) {
+			return nil, status.Error(codes.FailedPrecondition, "resume request_id replay does not match the original deadline")
+		}
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: s.sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
+	}
+	if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
+		return nil, err
+	}
+	if request.ExpectedCheckpointId != "" {
+		if resume == nil || resume.CheckpointID != request.ExpectedCheckpointId {
+			currentID := ""
+			if resume != nil {
+				currentID = resume.CheckpointID
+			}
+			return nil, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, currentID)
+		}
+	}
+	if request.ExpiresAtUnixSeconds != nil {
+		if resume == nil || !equalInt64Ptr(request.ExpiresAtUnixSeconds, resume.ExplicitDeadline) {
+			return nil, status.Error(codes.FailedPrecondition, "Sandbox is already Running; use UpdateSandbox to modify expiration")
+		}
+	}
+	return &fastpathv2.ResumeSandboxResponse{Sandbox: s.sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
+}
+
+func (s *Server) resolveCreatePausedRetention(request *fastpathv2.CreateSandboxRequest) (*apiv1alpha2.PausedRetentionPolicy, error) {
+	requested, err := apiPausedRetentionFromProto(request.PausedRetention)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	resolved, err := lifecycle.ResolvePausedRetention(requested, s.retentionConfig())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return resolved, nil
+}
+
+func (s *Server) commitResumeSandbox(ctx context.Context, sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) (*apiv1alpha2.Sandbox, error) {
+	key := client.ObjectKeyFromObject(sandbox)
+	var updated apiv1alpha2.Sandbox
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return err
+		}
+		mutated, err := s.applyResumeMutation(ctx, &current, request)
+		if err != nil {
+			return err
+		}
+		if mutated {
+			if err := s.K8sClient.Update(ctx, &current); err != nil {
+				return err
+			}
+		}
+		updated = current
+		return nil
+	})
+	if err != nil {
+		if status.Code(err) != codes.Unknown {
+			return nil, err
+		}
+		return nil, grpcKubernetesError(err)
+	}
+	return &updated, nil
+}
+
+func (s *Server) applyResumeMutation(ctx context.Context, current *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) (bool, error) {
+	if err := checkReferenceUID(current, request.Sandbox.ExpectedUid); err != nil {
+		return false, err
+	}
+	if current.DeletionTimestamp != nil {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
+	}
+	if err := checkResumableRuntimeState(current.Status.Runtime.State); err != nil {
+		return false, err
+	}
+	if current.Spec.State != apiv1alpha2.SandboxStatePaused {
+		_, err := s.handleResumeAlreadyRunning(current, request)
+		return false, err
+	}
+	if err := checkExpectedGeneration(current, request.ExpectedGeneration); err != nil {
+		return false, err
+	}
+	now := s.currentTime()
+	cfg := s.retentionConfig()
+	if current.Annotations[lifecycle.AnnotationExpiration] != "" || lifecycle.Expired(current, now, cfg) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired")
+	}
+	if err := s.applyResumeCheckpointTransition(current, request, now, cfg); err != nil {
+		return false, err
+	}
+	if current.Annotations != nil {
+		delete(current.Annotations, assignment.AnnotationPauseFence)
+	}
+	applyStateTraceAnnotations(ctx, current, apiv1alpha2.SandboxStateRunning)
+	return true, nil
+}
+
+func checkResumableRuntimeState(state apiv1alpha2.RuntimeState) error {
+	switch state {
+	case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+		return status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q and cannot be resumed; use resetRevision to start a fresh instance", state)
+	default:
+		return nil
+	}
+}
+
+func (s *Server) applyResumeCheckpointTransition(current *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest, now time.Time, cfg lifecycle.RetentionConfig) error {
+	if (current.Status.Runtime.State == apiv1alpha2.RuntimePaused || current.Status.Runtime.State == apiv1alpha2.RuntimePublishing) &&
+		current.Status.Runtime.Checkpoint == nil {
+		return status.Error(codes.FailedPrecondition, "Sandbox has no recorded checkpoint; resume is impossible, use resetRevision to start a fresh instance")
+	}
+	checkpoint := current.Status.Runtime.Checkpoint
+	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
+		return status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
+	}
+	if checkpoint == nil {
+		if request.ExpiresAtUnixSeconds != nil {
+			return status.Error(codes.FailedPrecondition, "explicit resume deadline requires a recorded checkpoint")
+		}
+		lifecycle.CancelPreReleasePause(current)
+		return nil
+	}
+	pause, err := lifecycle.ReadPause(current)
+	if err != nil {
+		return status.Errorf(codes.Internal, "read pause lifecycle record: %v", err)
+	}
+	deadline, err := lifecycle.ResumeDeadline(current, pause, request.ExpiresAtUnixSeconds, now, cfg)
+	if err != nil {
+		if errors.Is(err, lifecycle.ErrInvalidResumeDeadline) {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if err := lifecycle.AcceptResume(current, pause, request.RequestId, request.ExpiresAtUnixSeconds, deadline); err != nil {
+		return status.Errorf(codes.Internal, "record resume decision: %v", err)
+	}
+	return nil
+}

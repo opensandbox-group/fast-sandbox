@@ -915,7 +915,7 @@ func TestIdempotentRetryAssignsPreexistingUnassignedIntent(t *testing.T) {
 	request := createRequest("pending-retry")
 	createSpecHash, err := CreateSpecHash(request)
 	require.NoError(t, err)
-	persistedIntent := newSandboxCRD(request, nil, nil, createSpecHash)
+	persistedIntent := newSandboxCRD(request, nil, nil, nil, createSpecHash)
 	require.NoError(t, k8sClient.Create(context.Background(), persistedIntent))
 
 	candidate := testCandidate("fastlet-b", "pod-b", "10.0.0.2")
@@ -1345,7 +1345,7 @@ func TestSandboxFromCreateRequestUsesCanonicalFields(t *testing.T) {
 	request := createRequest("request-a")
 	bindings, err := apiActionBindings(request.ActionBindings)
 	require.NoError(t, err)
-	sandbox := sandboxFromCreateRequest(request, bindings, nil, "create-hash")
+	sandbox := sandboxFromCreateRequest(request, bindings, nil, nil, "create-hash")
 	require.Equal(t, request.RequestId, sandbox.Name)
 	require.Equal(t, request.Image, sandbox.Spec.Image)
 	require.Equal(t, request.PoolRef, sandbox.Spec.PoolRef)
@@ -1982,7 +1982,7 @@ func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *te
 	req.Image = manifestRef
 	specHash, err := CreateSpecHash(req)
 	require.NoError(t, err)
-	preExisting := sandboxFromCreateRequest(req, nil, nil, specHash)
+	preExisting := sandboxFromCreateRequest(req, nil, nil, nil, specHash)
 	require.NoError(t, assignment.SetAssignmentAnnotation(preExisting, assignment.AssignmentEnvelope{
 		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-fastlet-a",
 		Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-initial",
@@ -2030,7 +2030,7 @@ func TestCreateSandboxAdoptedIntentRecoversPublishingAffinityOnManifest404(t *te
 	reqFull.Image = manifestRef
 	specHashFull, err := CreateSpecHash(reqFull)
 	require.NoError(t, err)
-	preExistingFull := sandboxFromCreateRequest(reqFull, nil, nil, specHashFull)
+	preExistingFull := sandboxFromCreateRequest(reqFull, nil, nil, nil, specHashFull)
 	require.NoError(t, assignment.SetAssignmentAnnotation(preExistingFull, assignment.AssignmentEnvelope{
 		Version: assignment.AssignmentEnvelopeVersion, FastletName: "fastlet-a", FastletPodUID: "pod-a", NodeName: "node-fastlet-a",
 		Attempt: 1, InstanceGeneration: 1, RouteGeneration: 1, RuntimeInstanceID: "runtime-initial-full",

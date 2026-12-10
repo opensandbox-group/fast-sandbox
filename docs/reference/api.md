@@ -48,7 +48,8 @@ spec:
 | `command`, `args` | No | User process override |
 | `envs` | No | Kubernetes `EnvVar` array |
 | `workingDir` | No | User process working directory |
-| `expireTime` | No | Absolute declarative expiry |
+| `expireTime` | No | Active runtime deadline while `Running`/`Resuming`; suspended on pause and replaced atomically on resume |
+| `pausedRetention` | No | Immutable paused-checkpoint retention policy (`mode: Duration\|Unlimited`, `duration`); omission materializes `--default-paused-retention` (default 90 days) |
 | `failurePolicy` | No | `Manual` or `AutoRecreate`; default `Manual` |
 | `recoveryTimeoutSeconds` | No | Durable delay before recovery action; default 60 |
 | `resetRevision` | No | Opaque monotonic reset trigger |
@@ -66,7 +67,7 @@ User metadata is stored as ordinary Kubernetes labels. Labels under
 | --- | --- |
 | `observedGeneration` | Sandbox Spec generation represented by this Controller snapshot |
 | `placement` | Assignment attempt, Fastlet name/Pod UID, and nested recovery deadline |
-| `runtime` | Runtime state, concrete runtime generation, transition time/message, accepted reset revision, pause-attempt epoch, and the checkpoint address while `Pausing`/`Paused`/`Resuming` |
+| `runtime` | Runtime state, concrete runtime generation, transition time/message, accepted reset revision, pause-attempt epoch, checkpoint address while `Pausing`/`Publishing`/`Paused`/`Resuming`, and `pausedExpireTime` while paused under `Duration` retention |
 | `dataPlane` | Route state, route-generation fence, transition time, and message |
 | `infraComponents` | Per-component name, `Starting`/`Ready`/`Failed`, transition time, and message |
 | `actionBindings` | Per-Binding Handler, `Pending`/`Applying`/`Ready`/`Failed`, transition time, and message |
@@ -89,14 +90,7 @@ capacity; `status.runtime.state` moves `Ready -> Pausing -> Paused`. Pause is
 durable-first: `Paused` is reported only once the checkpoint set is complete
 in the store, and until then the Sandbox is neither usable nor resumable.
 
-Resume flips `state` back to `Running`; the Sandbox is scheduled again
-(possibly on a different Fastlet) and restored from the recorded checkpoint
-(`status.runtime.state: Paused -> Resuming -> Ready`). The checkpoint is
-one-shot: a successful resume clears it. While paused there is no placement,
-`expireTime` still applies, a template snapshot is rejected (it requires a
-running Sandbox), and deletion removes the checkpoint along with the object.
-`status.runtime.checkpoint` is authoritative only while the runtime state is
-`Pausing`, `Paused`, or `Resuming` (`CheckpointActive`).
+Resume flips `state` back to `Running`; the Sandbox is scheduled again (possibly on a different Fastlet) and restored from the recorded checkpoint (`status.runtime.state: Paused -> Resuming -> Ready`). The checkpoint is one-shot: a successful resume clears it and commits a fresh runtime `expireTime` (explicitly supplied, or `now + --default-resume-timeout` when omitted; unlimited stays unlimited). While paused there is no placement, `status.runtime.pausedExpireTime` governs retention expiry (instead of runtime `expireTime`), mutating `expireTime` while paused is rejected, a template snapshot is rejected (it requires a running Sandbox), and deletion removes the checkpoint along with the object. `status.runtime.checkpoint` is authoritative only while the runtime state is `Pausing`, `Publishing`, `Paused`, or `Resuming` (`CheckpointActive`).
 
 ## SandboxPool
 
@@ -385,7 +379,7 @@ The protobuf contract is
 | `GetSandboxSnapshot` | CR-backed phase/artifact/placement observation |
 | `DeleteSandboxSnapshot` | Accepts deletion (`expected_uid` fenced); for OCI, deletes both published manifests before the object disappears. Native store lifecycle is managed separately |
 | `PauseSandbox` | Persist `spec.state=Paused` (`expected_uid`/`expected_generation` fenced); completion (`PAUSED`, checkpoint durable) is observed via `GetSandbox` |
-| `ResumeSandbox` | Persist `spec.state=Running` and schedule the recorded checkpoint, possibly cross-host; `expected_checkpoint_id` fences against a re-pause between read and resume; completion (`READY`) is observed via `GetSandbox` |
+| `ResumeSandbox` | Atomically persist `spec.state=Running` and a fresh runtime `expires_at_unix_seconds` (or `now + --default-resume-timeout` when omitted) and schedule the recorded checkpoint, possibly cross-host; `expected_checkpoint_id` fences against a re-pause between read and resume; completion (`READY`) is observed via `GetSandbox` |
 | `GetPool`, `ListPools` | Runtime, fixed resources, components, capacity, and warm-image discovery |
 
 ### gRPC-Web over HTTP/1.1

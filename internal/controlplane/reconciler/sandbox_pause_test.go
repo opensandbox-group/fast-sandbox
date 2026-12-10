@@ -27,6 +27,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/ocitemplate"
@@ -36,33 +37,66 @@ import (
 
 func TestStablePausedSandboxScheduling(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	deadline := metav1.NewTime(now.Add(2 * time.Minute))
-	nearDeadline := metav1.NewTime(now.Add(time.Second))
-	newerReset := metav1.NewTime(deadline.Add(time.Second))
+	pastRuntime := metav1.NewTime(now.Add(-time.Hour))
+	pausedAt := metav1.NewTime(now)
 	for _, tc := range []struct {
-		name          string
-		publishState  apiv1alpha2.CheckpointPublishState
-		expireTime    *metav1.Time
-		acceptedReset *metav1.Time
-		clock         time.Time
-		want          ctrl.Result
-		expired       bool
+		name         string
+		publishState apiv1alpha2.CheckpointPublishState
+		retention    *apiv1alpha2.PausedRetentionPolicy
+		expireTime   *metav1.Time
+		clock        time.Time
+		want         ctrl.Result
+		expired      bool
 	}{
-		{name: "no TTL", publishState: apiv1alpha2.CheckpointPublishStatePublished, clock: now},
-		{name: "legacy checkpoint", clock: now},
-		{name: "future TTL", expireTime: &deadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
-		{name: "imminent TTL", expireTime: &nearDeadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
-		{name: "accepted reset overrides TTL", expireTime: &deadline, acceptedReset: &newerReset, clock: newerReset.Time},
-		{name: "equal reset keeps future TTL", expireTime: &deadline, acceptedReset: &deadline, clock: now, want: ctrl.Result{RequeueAfter: ReadyRequeueInterval}},
-		{name: "equal reset keeps due TTL", expireTime: &deadline, acceptedReset: &deadline, clock: deadline.Time, expired: true},
-		{name: "TTL already expired", expireTime: &deadline, clock: deadline.Add(time.Second), expired: true},
+		{
+			name:         "unlimited retention stays idle",
+			publishState: apiv1alpha2.CheckpointPublishStatePublished,
+			retention:    &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited},
+			clock:        now,
+		},
+		{
+			name:       "unlimited ignores past runtime expireTime",
+			retention:  &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited},
+			expireTime: &pastRuntime,
+			clock:      now,
+		},
+		{
+			name:       "duration retention future deadline caps requeue at ReadyRequeueInterval",
+			retention:  &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			expireTime: &pastRuntime,
+			clock:      now,
+			want:       ctrl.Result{RequeueAfter: ReadyRequeueInterval},
+		},
+		{
+			name:      "duration retention imminent deadline wakes on exact remaining duration",
+			retention: &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			clock:     now.Add(2*time.Minute - time.Second),
+			want:      ctrl.Result{RequeueAfter: time.Second},
+		},
+		{
+			name:      "duration retention due expires checkpoint",
+			retention: &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			clock:     now.Add(2 * time.Minute),
+			expired:   true,
+		},
+		{
+			name:      "duration retention past expires checkpoint",
+			retention: &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			clock:     now.Add(2*time.Minute + time.Second),
+			expired:   true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
 				sandbox.Spec.ExpireTime = tc.expireTime
-				sandbox.Spec.ResetRevision = tc.acceptedReset
-				sandbox.Status.Runtime.AcceptedResetRevision = tc.acceptedReset
+				sandbox.Spec.PausedRetention = tc.retention
 				sandbox.Status.Runtime.Checkpoint.PublishState = tc.publishState
+				sandbox.Status.Runtime.Checkpoint.PausedAt = &pausedAt
+				_, err := lifecycle.AcceptPause(sandbox, "", now, reconcilerRetentionConfig(nil))
+				require.NoError(t, err)
+				if pause, readErr := lifecycle.ReadPause(sandbox); readErr == nil && pause != nil {
+					sandbox.Status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
+				}
 			})
 			reconciler.Now = func() time.Time { return tc.clock }
 
@@ -78,62 +112,27 @@ func TestStablePausedSandboxScheduling(t *testing.T) {
 	}
 }
 
-func TestPausedSandboxUsesUpdatedTTLOnRecheck(t *testing.T) {
-	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	original := metav1.NewTime(start.Add(ReadyRequeueInterval))
-	extended := metav1.NewTime(original.Add(time.Minute))
-	shortened := metav1.NewTime(original.Add(-time.Second))
-	for _, tc := range []struct {
-		name             string
-		expire           *metav1.Time
-		expiresOnRecheck bool
-	}{
-		{name: "extended", expire: &extended},
-		{name: "shortened", expire: &shortened, expiresOnRecheck: true},
-		{name: "cleared"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
-				sandbox.Spec.ExpireTime = &original
-			})
-			now := start
-			reconciler.Now = func() time.Time { return now }
-			request := requestFor(current.Name)
-			result, err := reconciler.Reconcile(t.Context(), request)
-			require.NoError(t, err)
-			require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
-
-			now = original.Add(-2 * time.Second)
-			current.Spec.ExpireTime = tc.expire
-			require.NoError(t, reconciler.Update(t.Context(), current))
-			result, err = reconciler.Reconcile(t.Context(), request)
-			require.NoError(t, err)
-			var want ctrl.Result
-			if tc.expire != nil {
-				want.RequeueAfter = ReadyRequeueInterval
-			}
-			require.Equal(t, want, result)
-			require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
-
-			now = original.Time
-			result, err = reconciler.Reconcile(t.Context(), request)
-			require.NoError(t, err)
-			if tc.expiresOnRecheck {
-				require.Equal(t, ctrl.Result{}, result)
-				requirePausedSandboxExpired(t, reconciler, current.Name)
-				return
-			}
-			require.Equal(t, want, result)
-			require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
-		})
+func reconcilerRetentionConfig(r *SandboxReconciler) lifecycle.RetentionConfig {
+	if r == nil {
+		return lifecycle.DefaultRetentionConfig()
 	}
+	return r.retentionConfig()
 }
 
-func TestPausedSandboxRechecksTTLAfterWallClockJump(t *testing.T) {
+func TestPausedSandboxRechecksRetentionAfterWallClockJump(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	deadline := metav1.NewTime(now.Add(4 * time.Hour))
+	pausedAt := metav1.NewTime(now)
 	reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
-		sandbox.Spec.ExpireTime = &deadline
+		sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: 4 * time.Hour},
+		}
+		sandbox.Status.Runtime.Checkpoint.PausedAt = &pausedAt
+		_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+		require.NoError(t, err)
+		if pause, readErr := lifecycle.ReadPause(sandbox); readErr == nil && pause != nil {
+			sandbox.Status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
+		}
 	})
 	reconciler.Now = func() time.Time { return now }
 
@@ -143,8 +142,8 @@ func TestPausedSandboxRechecksTTLAfterWallClockJump(t *testing.T) {
 	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
 	require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
 
-	// Run the scheduled recheck with the wall clock now past the deadline.
-	now = deadline.Add(time.Second)
+	// Run the scheduled recheck with the wall clock now past paused retention.
+	now = now.Add(4*time.Hour + time.Second)
 	result, err = reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, ctrl.Result{}, result)
@@ -152,6 +151,7 @@ func TestPausedSandboxRechecksTTLAfterWallClockJump(t *testing.T) {
 }
 
 func TestPausedSandboxStillPollsUntilConverged(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name      string
 		configure func(*apiv1alpha2.Sandbox)
@@ -169,14 +169,20 @@ func TestPausedSandboxStillPollsUntilConverged(t *testing.T) {
 			sandbox.Status.Placement.Recovery = &apiv1alpha2.RecoveryStatus{}
 		}},
 		{name: "assignment annotation remains", configure: func(sandbox *apiv1alpha2.Sandbox) {
-			sandbox.Annotations = map[string]string{assignment.AnnotationAssignment: `{"fastletName":"fastlet-a"}`}
+			sandbox.Annotations[assignment.AnnotationAssignment] = `{"fastletName":"fastlet-a"}`
 		}},
 		{name: "bootstrap affinity remains", configure: func(sandbox *apiv1alpha2.Sandbox) {
-			sandbox.Annotations = map[string]string{assignment.AnnotationPlacementAffinity: `{"mode":"Required","fastletName":"fastlet-a","fastletPodUid":"pod-a","sourceSnapshotName":"publishing-source"}`}
+			sandbox.Annotations[assignment.AnnotationPlacementAffinity] = `{"mode":"Required","fastletName":"fastlet-a","fastletPodUid":"pod-a","sourceSnapshotName":"publishing-source"}`
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reconciler, current := seedPausedControllerSandbox(t, tc.configure)
+			reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
+				sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
+				_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+				require.NoError(t, err)
+				tc.configure(sandbox)
+			})
+			reconciler.Now = func() time.Time { return now }
 			result, err := reconciler.Reconcile(t.Context(), requestFor(current.Name))
 			require.NoError(t, err)
 			require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
@@ -186,10 +192,15 @@ func TestPausedSandboxStillPollsUntilConverged(t *testing.T) {
 }
 
 func TestPausedSandboxRetriesPlacementRepair(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	reconciler, current := seedPausedControllerSandbox(t, func(sandbox *apiv1alpha2.Sandbox) {
+		sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
+		_, err := lifecycle.AcceptPause(sandbox, "", now, lifecycle.DefaultRetentionConfig())
+		require.NoError(t, err)
 		sandbox.Status.Placement.FastletName = "fastlet-a"
 		sandbox.Status.Placement.FastletPodUID = "pod-a"
 	})
+	reconciler.Now = func() time.Time { return now }
 	base := reconciler.Orchestrator.Client
 	writeErr := errors.New("cannot persist placement repair")
 	reconciler.Orchestrator.Client = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
@@ -266,6 +277,7 @@ func TestPauseEntersRuntimePublishingOnLocalConsumableAndKeepsUploadTask(t *test
 	}
 	current.Finalizers = []string{FinalizerName}
 	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
 	require.NoError(t, reconciler.Update(context.Background(), current))
 
 	// First reconcile captures Publishing+LocalConsumable, persists checkpoint
@@ -735,6 +747,7 @@ func TestFastPathPauseActiveYieldsReconcileUntilRelease(t *testing.T) {
 	fastlet.runtimes[string(current.UID)] = "running"
 	current.Finalizers = []string{FinalizerName}
 	current.Spec.State = apiv1alpha2.SandboxStatePaused
+	current.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
 	require.NoError(t, reconciler.Update(context.Background(), current))
 
 	release := reconciler.Orchestrator.BeginFastPathPause(client.ObjectKeyFromObject(current))
@@ -993,9 +1006,15 @@ func TestLifecycleTerminationCancelsPublishingCheckpointUpload(t *testing.T) {
 
 	t.Run("expiration", func(t *testing.T) {
 		reconciler, fastlet, sandbox := seedPublishing(t)
-		past := metav1.NewTime(time.Now().Add(-time.Minute))
-		sandbox.Spec.ExpireTime = &past
+		past := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+		sandbox.Spec.PausedRetention = &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: time.Minute},
+		}
 		require.NoError(t, reconciler.Update(context.Background(), sandbox))
+		sandbox = getControllerSandbox(t, reconciler, sandbox.Name)
+		sandbox.Status.Runtime.Checkpoint.PausedAt = &past
+		require.NoError(t, reconciler.Status().Update(context.Background(), sandbox))
 		_, err := reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 		require.NoError(t, err)
 		fastlet.mu.Lock()

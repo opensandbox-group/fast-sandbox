@@ -12,6 +12,8 @@ class FakeFastPathStub:
     def __init__(self):
         self.create_request = None
         self.delete_requests = []
+        self.pause_requests = []
+        self.resume_requests = []
         self.resolve_requests = []
         self.update_requests = []
         self.metadata = []
@@ -48,6 +50,40 @@ class FakeFastPathStub:
         self.metadata.append(tuple(metadata))
         self.delete_requests.append(request)
         return fastpath_pb2.DeleteResponse()
+
+    def PauseSandbox(self, request, metadata=()):
+        self.metadata.append(tuple(metadata))
+        self.pause_requests.append(request)
+        return fastpath_pb2.PauseSandboxResponse(
+            sandbox=fastpath_pb2.SandboxInfo(
+                identity=fastpath_pb2.SandboxIdentity(
+                    uid="uid-a",
+                    name=request.sandbox.namespaced_name.name,
+                    namespace=request.sandbox.namespaced_name.namespace,
+                ),
+                state=fastpath_pb2.SANDBOX_STATE_PAUSED,
+                runtime=fastpath_pb2.RuntimeInfo(state=fastpath_pb2.RUNTIME_STATE_PAUSED),
+                paused_expires_at_unix_seconds=1800000000,
+            ),
+            generation=2,
+        )
+
+    def ResumeSandbox(self, request, metadata=()):
+        self.metadata.append(tuple(metadata))
+        self.resume_requests.append(request)
+        return fastpath_pb2.ResumeSandboxResponse(
+            sandbox=fastpath_pb2.SandboxInfo(
+                identity=fastpath_pb2.SandboxIdentity(
+                    uid="uid-a",
+                    name=request.sandbox.namespaced_name.name,
+                    namespace=request.sandbox.namespaced_name.namespace,
+                ),
+                state=fastpath_pb2.SANDBOX_STATE_RUNNING,
+                runtime=fastpath_pb2.RuntimeInfo(state=fastpath_pb2.RUNTIME_STATE_RESUMING),
+                expires_at_unix_seconds=request.expires_at_unix_seconds if request.HasField("expires_at_unix_seconds") else 1790001800,
+            ),
+            generation=3,
+        )
 
     def UpdateSandbox(self, request, metadata=()):
         self.metadata.append(tuple(metadata))
@@ -208,6 +244,36 @@ class SDKTest(unittest.TestCase):
         self.assertTrue(
             all(("traceparent", mock.ANY) in metadata for metadata in self.stub.metadata)
         )
+
+    def test_paused_retention_and_resume_deadline_forwarding(self):
+        sandbox = self.client.create("sandbox-ret", "alpine", paused_retention=86400)
+        self.assertEqual(
+            fastpath_pb2.PAUSED_RETENTION_MODE_DURATION,
+            self.stub.create_request.paused_retention.mode,
+        )
+        self.assertEqual(86400, self.stub.create_request.paused_retention.duration_seconds)
+
+        self.client.create("sandbox-unlim", "alpine", paused_retention="unlimited")
+        self.assertEqual(
+            fastpath_pb2.PAUSED_RETENTION_MODE_UNLIMITED,
+            self.stub.create_request.paused_retention.mode,
+        )
+        self.assertEqual(0, self.stub.create_request.paused_retention.duration_seconds)
+
+        with self.assertRaises(ValueError):
+            self.client.create("sandbox-bad", "alpine", paused_retention=0)
+
+        sandbox.pause(request_id="pause-1")
+        self.assertEqual("pause-1", self.stub.pause_requests[-1].request_id)
+
+        sandbox.resume(request_id="resume-1", expected_checkpoint_id="ckpt-1", expires_at_unix_seconds=1800003600)
+        resume_req = self.stub.resume_requests[-1]
+        self.assertTrue(resume_req.HasField("expires_at_unix_seconds"))
+        self.assertEqual(1800003600, resume_req.expires_at_unix_seconds)
+        self.assertEqual("ckpt-1", resume_req.expected_checkpoint_id)
+
+        sandbox.resume(request_id="resume-2")
+        self.assertFalse(self.stub.resume_requests[-1].HasField("expires_at_unix_seconds"))
 
 
 if __name__ == "__main__":

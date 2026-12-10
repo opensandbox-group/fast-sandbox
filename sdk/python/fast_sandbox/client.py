@@ -60,6 +60,7 @@ class Client:
         completion: str = "Ready",
         cpu_limit: str = "",
         memory_limit: str = "",
+        paused_retention: Optional[int | str] = None,
     ) -> Sandbox:
         selected_namespace = namespace or self.namespace
         selected_request_id = request_id or name
@@ -84,6 +85,8 @@ class Client:
         if cpu_limit:
             request.resources.limits.cpu = cpu_limit
             request.resources.limits.memory = memory_limit
+        if paused_retention is not None:
+            request.paused_retention.CopyFrom(_paused_retention(paused_retention))
         response = self._stub.CreateSandbox(
             request,
             metadata=grpc_metadata(),
@@ -118,6 +121,48 @@ class Client:
             metadata=grpc_metadata(),
         )
         return response is not None
+
+    def pause(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        request_id: str = "",
+        expected_uid: str = "",
+        expected_generation: int = 0,
+    ):
+        return self._stub.PauseSandbox(
+            fastpath_pb2.PauseSandboxRequest(
+                request_id=request_id,
+                sandbox=_sandbox_reference(name, namespace or self.namespace, expected_uid),
+                expected_generation=expected_generation,
+            ),
+            metadata=grpc_metadata(),
+        )
+
+    def resume(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        request_id: str = "",
+        expected_uid: str = "",
+        expected_generation: int = 0,
+        expected_checkpoint_id: str = "",
+        expires_at_unix_seconds: Optional[int] = None,
+    ):
+        kwargs = {
+            "request_id": request_id,
+            "sandbox": _sandbox_reference(name, namespace or self.namespace, expected_uid),
+            "expected_generation": expected_generation,
+            "expected_checkpoint_id": expected_checkpoint_id,
+        }
+        if expires_at_unix_seconds is not None:
+            kwargs["expires_at_unix_seconds"] = expires_at_unix_seconds
+        return self._stub.ResumeSandbox(
+            fastpath_pb2.ResumeSandboxRequest(**kwargs),
+            metadata=grpc_metadata(),
+        )
 
     def replace_action_bindings(
         self,
@@ -192,6 +237,23 @@ def _create_completion(value: str) -> int:
     if normalized == "runtimeready":
         return fastpath_pb2.CREATE_COMPLETION_RUNTIME_READY
     raise ValueError("completion must be Ready or RuntimeReady")
+
+
+def _paused_retention(value: int | str):
+    if isinstance(value, bool):
+        raise ValueError("paused_retention must be a positive integer (seconds) or 'unlimited'")
+    if isinstance(value, str):
+        if value.strip().lower() == "unlimited":
+            return fastpath_pb2.PausedRetentionPolicy(
+                mode=fastpath_pb2.PAUSED_RETENTION_MODE_UNLIMITED,
+            )
+        raise ValueError("paused_retention string must be 'unlimited'")
+    if isinstance(value, int) and value > 0:
+        return fastpath_pb2.PausedRetentionPolicy(
+            mode=fastpath_pb2.PAUSED_RETENTION_MODE_DURATION,
+            duration_seconds=value,
+        )
+    raise ValueError("paused_retention must be a positive integer (seconds) or 'unlimited'")
 
 
 def _sandbox_reference(name: str, namespace: str, expected_uid: str = ""):

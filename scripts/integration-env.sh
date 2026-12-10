@@ -5679,6 +5679,399 @@ pause_on_error() {
 	printf '\033[1;31m[pause-e2e] FAILED; evidence: %s\033[0m\n' "$PAUSE_E2E_DIR" >&2
 }
 
+# --- verify-pause-retention ----------------------------------------------------------------------
+# Verifies issue #381 dual-clock paused retention end to end on Firecracker:
+#   1. Default 90d materialization, CRD CEL duration equivalence/immutability,
+#      and Unlimited mode.
+#   2. Core normal path: create with short runtime TTL -> write guest marker ->
+#      Pause (runtime TTL suspended) -> wait past original runtime TTL +
+#      controller restart (old TTL does not fire) -> Resume with a fresh short
+#      runtime TTL (same UID, marker intact) -> wait past the new TTL (new TTL
+#      fires -> Stopped/Expired).
+#   3. Re-pause resets retention window + Resume omitting --expires-at applies
+#      --default-resume-timeout (30m).
+#   4. Paused retention expiry transitions to Stopped/Expired and blocks Resume.
+PAUSE_RETENTION_SANDBOXES=(
+	e2e-ret-default
+	e2e-ret-cel-24h
+	e2e-ret-unlimited
+	e2e-ret-cross
+	e2e-ret-repause
+	e2e-ret-expire
+)
+
+pause_retention_cleanup_sandbox() { # name
+	local name="$1"
+	kubectl -n "$NS" delete sandbox "$name" --ignore-not-found --wait=true --timeout=60s >/dev/null 2>&1 || true
+}
+
+pause_retention_cleanup_all() {
+	local name
+	for name in "${PAUSE_RETENTION_SANDBOXES[@]}"; do
+		kubectl -n "$NS" delete sandbox "$name" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	done
+}
+
+pause_retention_wait_state() { # name want-state [timeout-s]
+	local name="$1" want="$2" timeout_s="${3:-180}"
+	local deadline=$(( $(date +%s) + timeout_s ))
+	local cur=""
+	while [[ $(date +%s) -le $deadline ]]; do
+		cur="$(kubectl_get "sandbox/$name" '{.status.runtime.state}' 2>/dev/null || true)"
+		[[ "$cur" == "$want" ]] && return 0
+		sleep 1
+	done
+	kubectl -n "$NS" get sandbox "$name" -o yaml >&2 || true
+	fail "sandbox $name did not reach state=$want within ${timeout_s}s (last=${cur:-<empty>})"
+}
+
+pause_retention_execd_file() { # sandbox write|read [value]
+	local sbx="$1" mode="$2" val="${3:-}"
+	local out path cred uri host lport code tmpf resp rc=0 ping_ok=0
+	out="$(gen_endpoint_for "$sbx" 44772 2>/dev/null)" || fail "ResolveEndpoint failed for $sbx"
+	path="$(printf '%s' "$out" | cut -f1)"
+	cred="$(printf '%s' "$out" | cut -f2)"
+	[[ -n "$path" && -n "$cred" ]] || fail "ResolveEndpoint returned empty route for $sbx"
+	uri="$(printf '%s' "$path" | sed 's|^[a-z]*://[^/]*||')"
+	host="$(printf '%s' "$path" | sed 's|^[a-z]*://\([^/:]*\).*|\1|')"
+	ensure_fastlet_forward "$host" || fail "no fastlet forward for host=$host ($sbx)"
+	lport="$FASTLET_RESOLVED_PORT"
+	for _ in $(seq 1 40); do
+		code="$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 2 \
+			-H "X-Fast-Sandbox-Route-Credential: $cred" \
+			"http://127.0.0.1:${lport}${uri}/ping" || true)"
+		if [[ "$code" == "200" ]]; then
+			ping_ok=1
+			break
+		fi
+		sleep 0.5
+	done
+	[[ "$ping_ok" -eq 1 ]] || fail "execd /ping did not return 200 for $sbx (last=$code)"
+	if [[ "$mode" == "write" ]]; then
+		tmpf="$(mktemp)"
+		printf '%s\n' "$val" > "$tmpf"
+		resp="$(curl -fsS --noproxy '*' -m 10 \
+			-H "X-Fast-Sandbox-Route-Credential: $cred" \
+			-F 'metadata={"path":"/tmp/e2e-retention-marker"};filename=metadata' \
+			-F "file=@${tmpf};filename=e2e-retention-marker" \
+			"http://127.0.0.1:${lport}${uri}/files/upload")" || rc=$?
+		rm -f "$tmpf"
+	else
+		resp="$(curl -fsS --noproxy '*' -m 10 \
+			-H "X-Fast-Sandbox-Route-Credential: $cred" \
+			"http://127.0.0.1:${lport}${uri}/files/download?path=/tmp/e2e-retention-marker")" || rc=$?
+	fi
+	[[ "$rc" -eq 0 ]] || fail "execd file $mode failed for $sbx (rc=$rc)"
+	printf '%s\n' "$resp"
+}
+
+pause_retention_prune_store() {
+	local golden_ref golden_name dir pruned=0
+	golden_ref="$(kubectl_get "sandboxtemplate/$SBX_TEMPLATE" '{.status.manifestRef}' 2>/dev/null || true)"
+	golden_name=""
+	if [[ "$golden_ref" == s3://* ]]; then
+		golden_name="$(basename "$(dirname "${golden_ref#s3://$MINIO_BUCKET/}")")"
+	fi
+	while IFS= read -r dir; do
+		[[ -z "$dir" || "$dir" == "index" ]] && continue
+		[[ -n "$golden_name" && "$dir" == "$golden_name" ]] && continue
+		mc rm --recursive --force "chain/$MINIO_BUCKET/publish/$dir" >/dev/null 2>&1 || true
+		pruned=$((pruned + 1))
+	done < <(mc ls "chain/$MINIO_BUCKET/publish/" 2>/dev/null | awk '{print $NF}' | sed 's:/$::')
+	if [[ "$pruned" -gt 0 ]]; then
+		rm -rf "$MINIO_DATA/.minio.sys/tmp/.trash" "$MINIO_DATA/.minio.sys/tmp/"* 2>/dev/null || true
+		log "verify-pause-retention: pruned $pruned old checkpoint set(s) from MinIO"
+	fi
+	return 0
+}
+
+pause_retention_env_up() {
+	log "verify-pause-retention: ensuring fastctl + gen-endpoint"
+	mkdir -p "$WORK/bin"
+	(cd "$REPO_ROOT" && GOTOOLCHAIN=local go build -o "$WORK/bin/fastctl" ./cmd/fastctl)
+	if [[ ! -x "$GEN_ENDPOINT" ]]; then
+		write_gen_endpoint_source
+		(cd "$REPO_ROOT" && GOTOOLCHAIN=local go build -o "$WORK/bin/gen-endpoint" .integration-env-gen/gen-endpoint.go)
+	fi
+	if [[ "$PAUSE_SKIP_IMAGE_REBUILD" != 1 ]]; then
+		log "verify-pause-retention: rebuilding controller/fastlet/agent images"
+		(cd "$REPO_ROOT" && make images COMPONENT=controller >/dev/null)
+		(cd "$REPO_ROOT" && make images COMPONENT=fastlet >/dev/null)
+		(cd "$REPO_ROOT" && make images COMPONENT=firecracker-runtime >/dev/null)
+		for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_AGENT"; do
+			kind load docker-image "$image" --name "$KIND_CLUSTER" >/dev/null
+		done
+	else
+		log "verify-pause-retention: PAUSE_SKIP_IMAGE_REBUILD=1 (reusing deployed images)"
+	fi
+	kubectl apply -k "$REPO_ROOT/config/crd" >/dev/null
+	[[ -n "$MINIO_ENDPOINT" ]] || resolve_minio_endpoint
+	agent_write_credential_up
+	artifact_store_config
+	pause_retention_prune_store
+	kubectl -n "$NS" rollout restart deploy/fast-sandbox-controller >/dev/null
+	kubectl -n "$NS" rollout restart daemonset/firecracker-runtime >/dev/null
+	wait_for "controller rollout ready" 120 \
+		kubectl -n "$NS" rollout status deploy/fast-sandbox-controller --timeout=10s
+	wait_for "agent rollout ready (write credential)" 180 \
+		kubectl -n "$NS" rollout status daemonset/firecracker-runtime --timeout=10s
+	wait_for "fastlet pod ready" 180 fastlet_pod_ready
+	pass "pause-retention environment ready"
+}
+
+pause_retention_defaults_and_cel() {
+	pause_retention_cleanup_sandbox e2e-ret-default
+	pause_retention_cleanup_sandbox e2e-ret-cel-24h
+	pause_retention_cleanup_sandbox e2e-ret-unlimited
+
+	# 1. Default 90d materialization when --paused-retention is omitted.
+	fastctl run e2e-ret-default --image "$SBX_IMAGE" --pool "$SBX_POOL" --expires-at $(( $(date +%s) + 300 )) >/dev/null
+	pause_retention_wait_state e2e-ret-default Ready 180
+	[[ "$(kubectl_get sandbox/e2e-ret-default '{.spec.pausedRetention.mode}')" == "Duration" ]] \
+		|| fail "default pausedRetention.mode != Duration"
+	[[ "$(kubectl_get sandbox/e2e-ret-default '{.spec.pausedRetention.duration}')" == "2160h0m0s" ]] \
+		|| fail "default pausedRetention.duration != 2160h0m0s"
+	local info_json
+	info_json="$(fastctl get e2e-ret-default -o json)"
+	jq -e '.sandbox.paused_retention.mode == 1 and (.sandbox.paused_retention.duration_seconds | tonumber) == 7776000' <<<"$info_json" >/dev/null \
+		|| fail "GetSandbox paused_retention mismatch: $info_json"
+	pause_retention_cleanup_sandbox e2e-ret-default
+	pass "default pausedRetention materialized to 90d (2160h0m0s / 7776000s)"
+
+	# 2. Declarative 24h duration equivalence & immutability CEL checks.
+	kubectl apply -f - >/dev/null <<EOF
+apiVersion: sandbox.fast.io/v1alpha2
+kind: Sandbox
+metadata:
+  name: e2e-ret-cel-24h
+  namespace: $NS
+spec:
+  image: "$SBX_IMAGE"
+  poolRef: "$SBX_POOL"
+  pausedRetention:
+    mode: Duration
+    duration: 24h
+EOF
+	pause_retention_wait_state e2e-ret-cel-24h Ready 180
+	[[ "$(kubectl_get sandbox/e2e-ret-cel-24h '{.spec.pausedRetention.duration}')" == "24h0m0s" ]] \
+		|| fail "declarative 24h sandbox did not serialize to 24h0m0s"
+	kubectl -n "$NS" patch sandbox e2e-ret-cel-24h --type=merge \
+		-p '{"spec":{"pausedRetention":{"mode":"Duration","duration":"1440m"}}}' >/dev/null
+	local out rc=0
+	out="$(kubectl -n "$NS" patch sandbox e2e-ret-cel-24h --type=merge \
+		-p '{"spec":{"pausedRetention":{"mode":"Duration","duration":"25h"}}}' 2>&1)" || rc=$?
+	[[ "$rc" -ne 0 ]] && grep -qi "immutable" <<<"$out" \
+		|| fail "CEL did not reject mutated pausedRetention duration: $out"
+	pause_retention_cleanup_sandbox e2e-ret-cel-24h
+	pass "CRD CEL accepts equivalent 24h/24h0m0s/1440m and rejects 25h mutation"
+
+	# 3. Unlimited mode pause clears runtime deadline and sets no pausedExpireTime.
+	fastctl run e2e-ret-unlimited --image "$SBX_IMAGE" --pool "$SBX_POOL" \
+		--expires-at $(( $(date +%s) + 300 )) --paused-retention unlimited >/dev/null
+	pause_retention_wait_state e2e-ret-unlimited Ready 180
+	fastctl pause e2e-ret-unlimited >/dev/null
+	pause_retention_wait_state e2e-ret-unlimited Paused 180
+	[[ -z "$(kubectl_get sandbox/e2e-ret-unlimited '{.status.runtime.pausedExpireTime}')" ]] \
+		|| fail "Unlimited paused sandbox should have empty pausedExpireTime"
+	info_json="$(fastctl get e2e-ret-unlimited -o json)"
+	jq -e '(.sandbox.expires_at_unix_seconds // 0 | tonumber) == 0 and (.sandbox.paused_expires_at_unix_seconds // 0 | tonumber) == 0 and .sandbox.paused_retention.mode == 2' <<<"$info_json" >/dev/null \
+		|| fail "Unlimited paused SandboxInfo mismatch: $info_json"
+	pause_retention_cleanup_sandbox e2e-ret-unlimited
+	pass "Unlimited mode pauses with no pausedExpireTime and suspended runtime TTL"
+}
+
+pause_retention_cross_expiry_and_new_ttl() {
+	pause_retention_cleanup_sandbox e2e-ret-cross
+
+	local orig_expire marker uid_before ckpt_id pet1 paused_json out rc
+	orig_expire=$(( $(date +%s) + 95 ))
+	fastctl run e2e-ret-cross --image "$SBX_IMAGE" --pool "$SBX_POOL" \
+		--expires-at "$orig_expire" --paused-retention 10m >/dev/null
+	pause_retention_wait_state e2e-ret-cross Ready 180
+
+	uid_before="$(kubectl_get sandbox/e2e-ret-cross '{.metadata.uid}')"
+	marker="ret-marker-$(date +%s)-$RANDOM"
+	pause_retention_execd_file e2e-ret-cross write "$marker" >/dev/null
+	pause_retention_execd_file e2e-ret-cross read | grep -q "$marker" \
+		|| fail "failed to verify initial guest marker"
+
+	# Pause before original runtime TTL expires.
+	fastctl pause e2e-ret-cross >/dev/null
+	pause_retention_wait_state e2e-ret-cross Paused 180
+
+	ckpt_id="$(kubectl_get sandbox/e2e-ret-cross '{.status.runtime.checkpoint.checkpointID}')"
+	pet1="$(kubectl_get sandbox/e2e-ret-cross '{.status.runtime.pausedExpireTime}')"
+	[[ -n "$ckpt_id" && -n "$pet1" ]] || fail "paused sandbox missing checkpoint or pausedExpireTime"
+	[[ "$(kubectl_get sandbox/e2e-ret-cross '{.status.conditions[?(@.type=="Suspended")].status}')" == "True" ]] \
+		|| fail "Suspended condition != True"
+	[[ -z "$(kubectl_get sandbox/e2e-ret-cross '{.status.placement.fastletName}')" ]] \
+		|| fail "paused sandbox still holds placement"
+
+	paused_json="$(fastctl get e2e-ret-cross -o json)"
+	jq -e '(.sandbox.expires_at_unix_seconds // 0 | tonumber) == 0 and (.sandbox.paused_expires_at_unix_seconds // 0 | tonumber) > 0' <<<"$paused_json" >/dev/null \
+		|| fail "paused SandboxInfo deadlines invalid: $paused_json"
+
+	# Fences: neither FastPath UpdateSandbox nor direct kubectl patch may mutate expireTime while Paused.
+	rc=0; out="$(fastctl update e2e-ret-cross --expire-time $(( $(date +%s) + 600 )) 2>&1)" || rc=$?
+	[[ "$rc" -ne 0 ]] || fail "UpdateSandbox(expire-time) succeeded while Paused"
+	rc=0; out="$(kubectl -n "$NS" patch sandbox e2e-ret-cross --type=merge -p '{"spec":{"expireTime":"2030-01-01T00:00:00Z"}}' 2>&1)" || rc=$?
+	[[ "$rc" -ne 0 ]] && grep -qi "Paused" <<<"$out" \
+		|| fail "CEL did not reject spec.expireTime patch while Paused: $out"
+
+	# Wait past original runtime TTL AND restart controller to prove old TTL does not fire.
+	local wait_past=$(( orig_expire + 6 - $(date +%s) ))
+	if [[ "$wait_past" -gt 0 ]]; then
+		log "verify-pause-retention: waiting ${wait_past}s past original runtime TTL ($orig_expire)"
+		sleep "$wait_past"
+	fi
+	resolve_daemon_down
+	port_forward_down
+	kubectl -n "$NS" rollout restart deploy/fast-sandbox-controller >/dev/null
+	wait_for "controller rollout ready after restart" 120 \
+		kubectl -n "$NS" rollout status deploy/fast-sandbox-controller --timeout=10s
+	port_forward_up
+	resolve_daemon_up
+	sleep 5
+
+	[[ "$(kubectl_get sandbox/e2e-ret-cross '{.status.runtime.state}')" == "Paused" ]] \
+		|| fail "sandbox did not stay Paused past original runtime TTL"
+	[[ "$(kubectl_get sandbox/e2e-ret-cross '{.status.runtime.checkpoint.checkpointID}')" == "$ckpt_id" ]] \
+		|| fail "checkpoint lost after controller restart"
+	pass "original runtime TTL suspended while Paused (survived past $orig_expire + controller restart)"
+
+	# Resume with a fresh short runtime TTL (+35s) and verify idempotent replay + guest state.
+	local new_expire resuming_json marker_after
+	new_expire=$(( $(date +%s) + 35 ))
+	fastctl resume e2e-ret-cross --checkpoint-id "$ckpt_id" --expires-at "$new_expire" --request-id "req-ret-resume-1" >/dev/null
+	resuming_json="$(fastctl get e2e-ret-cross -o json)"
+	jq -e --argjson exp "$new_expire" '(.sandbox.expires_at_unix_seconds | tonumber) == $exp and (.sandbox.paused_expires_at_unix_seconds // 0 | tonumber) == 0' <<<"$resuming_json" >/dev/null \
+		|| fail "SandboxInfo right after Resume wrong: $resuming_json"
+	fastctl resume e2e-ret-cross --checkpoint-id "$ckpt_id" --expires-at "$new_expire" --request-id "req-ret-resume-1" >/dev/null
+
+	pause_retention_wait_state e2e-ret-cross Ready 180
+	[[ "$(kubectl_get sandbox/e2e-ret-cross '{.metadata.uid}')" == "$uid_before" ]] \
+		|| fail "sandbox UID changed across resume"
+	[[ -z "$(kubectl_get sandbox/e2e-ret-cross '{.status.runtime.pausedExpireTime}')" ]] \
+		|| fail "pausedExpireTime not cleared after resume"
+	[[ -z "$(kubectl_get sandbox/e2e-ret-cross '{.status.runtime.checkpoint.checkpointID}')" ]] \
+		|| fail "checkpoint not cleared after resume"
+	marker_after="$(pause_retention_execd_file e2e-ret-cross read)"
+	grep -q "$marker" <<<"$marker_after" || fail "guest marker lost after resume: got '$marker_after'"
+	pass "resumed with new runtime TTL ($new_expire), same UID, idempotent replay OK, guest marker intact"
+
+	# Wait past the NEW runtime TTL and verify it actually fires -> Stopped (Expired).
+	log "verify-pause-retention: waiting for new runtime TTL ($new_expire) to expire"
+	pause_retention_wait_state e2e-ret-cross Stopped 60
+	[[ "$(kubectl_get sandbox/e2e-ret-cross '{.status.conditions[?(@.type=="Ready")].status}')" == "False" ]] \
+		|| fail "Ready condition not False after new TTL expiry"
+	[[ "$(kubectl_get sandbox/e2e-ret-cross '{.status.conditions[?(@.type=="Ready")].reason}')" == "Expired" ]] \
+		|| fail "Ready condition reason != Expired after new TTL expiry"
+	[[ -z "$(kubectl_get sandbox/e2e-ret-cross '{.status.placement.fastletName}')" ]] \
+		|| fail "placement not released after new TTL expiry"
+	pause_retention_cleanup_sandbox e2e-ret-cross
+	pass "new runtime TTL fired cleanly -> Stopped (Ready=False, Reason=Expired) and runtime released"
+}
+
+pause_retention_repause_and_default_resume() {
+	pause_retention_cleanup_sandbox e2e-ret-repause
+
+	local marker pet1 pet2 t_before def_exp delta marker_after
+	fastctl run e2e-ret-repause --image "$SBX_IMAGE" --pool "$SBX_POOL" \
+		--expires-at $(( $(date +%s) + 300 )) --paused-retention 10m >/dev/null
+	pause_retention_wait_state e2e-ret-repause Ready 180
+
+	marker="ret-repause-$(date +%s)-$RANDOM"
+	pause_retention_execd_file e2e-ret-repause write "$marker" >/dev/null
+
+	fastctl pause e2e-ret-repause >/dev/null
+	pause_retention_wait_state e2e-ret-repause Paused 180
+	pet1="$(kubectl_get sandbox/e2e-ret-repause '{.status.runtime.pausedExpireTime}')"
+	[[ -n "$pet1" ]] || fail "first pause missing pausedExpireTime"
+
+	fastctl resume e2e-ret-repause --expires-at $(( $(date +%s) + 300 )) >/dev/null
+	pause_retention_wait_state e2e-ret-repause Ready 180
+	pause_retention_prune_store || true
+	sleep 2
+
+	fastctl pause e2e-ret-repause >/dev/null
+	pause_retention_wait_state e2e-ret-repause Paused 180
+	pet2="$(kubectl_get sandbox/e2e-ret-repause '{.status.runtime.pausedExpireTime}')"
+	[[ -n "$pet2" && "$pet2" != "$pet1" ]] || fail "re-pause did not advance pausedExpireTime ($pet1 -> $pet2)"
+	pass "re-pause issued a fresh pausedExpireTime ($pet1 -> $pet2)"
+
+	# Resume omitting --expires-at -> cluster default --default-resume-timeout (30m).
+	t_before=$(date +%s)
+	fastctl resume e2e-ret-repause >/dev/null
+	def_exp="$(fastctl get e2e-ret-repause -o json | jq -r '.sandbox.expires_at_unix_seconds | tonumber')"
+	delta=$(( def_exp - t_before ))
+	[[ "$delta" -ge 1770 && "$delta" -le 1830 ]] \
+		|| fail "expected ~1800s default resume timeout, got delta=${delta}s"
+	pause_retention_wait_state e2e-ret-repause Ready 180
+	marker_after="$(pause_retention_execd_file e2e-ret-repause read)"
+	grep -q "$marker" <<<"$marker_after" || fail "guest marker lost after default-timeout resume"
+	pause_retention_cleanup_sandbox e2e-ret-repause
+	pass "resume omitting --expires-at applied --default-resume-timeout (delta=${delta}s) and restored guest state"
+}
+
+pause_retention_expiry_blocks_resume() {
+	pause_retention_cleanup_sandbox e2e-ret-expire
+
+	fastctl run e2e-ret-expire --image "$SBX_IMAGE" --pool "$SBX_POOL" \
+		--expires-at $(( $(date +%s) + 600 )) --paused-retention 70s >/dev/null
+	pause_retention_wait_state e2e-ret-expire Ready 180
+
+	fastctl pause e2e-ret-expire >/dev/null
+	pause_retention_wait_state e2e-ret-expire Paused 180
+	log "verify-pause-retention: pausedExpireTime=$(kubectl_get sandbox/e2e-ret-expire '{.status.runtime.pausedExpireTime}'); waiting for paused retention expiration"
+
+	pause_retention_wait_state e2e-ret-expire Stopped 90
+	sleep 3
+	[[ "$(kubectl_get sandbox/e2e-ret-expire '{.status.conditions[?(@.type=="Ready")].status}')" == "False" ]] \
+		|| fail "Ready condition != False after paused retention expiry"
+	[[ "$(kubectl_get sandbox/e2e-ret-expire '{.status.conditions[?(@.type=="Ready")].reason}')" == "Expired" ]] \
+		|| fail "Ready condition reason != Expired after paused retention expiry"
+	[[ -z "$(kubectl_get sandbox/e2e-ret-expire '{.status.runtime.checkpoint.checkpointID}')" ]] \
+		|| fail "checkpoint not cleared on paused retention expiry"
+	[[ -z "$(kubectl_get sandbox/e2e-ret-expire '{.status.runtime.pausedExpireTime}')" ]] \
+		|| fail "pausedExpireTime not cleared on paused retention expiry"
+
+	local out rc=0
+	out="$(fastctl resume e2e-ret-expire 2>&1)" || rc=$?
+	[[ "$rc" -ne 0 ]] || fail "ResumeSandbox succeeded after paused retention expiry"
+	grep -qi "expired\|stopped\|FailedPrecondition" <<<"$out" \
+		|| fail "unexpected ResumeSandbox error after paused retention expiry: $out"
+	pause_retention_cleanup_sandbox e2e-ret-expire
+	pass "paused retention expiry -> Stopped (Ready=False, Reason=Expired), checkpoint cleared, Resume rejected"
+}
+
+pause_retention_on_error() {
+	pause_retention_cleanup_all || true
+	failure_dump "verify-pause-retention" || true
+	resolve_daemon_down || true
+	port_forward_down || true
+}
+
+verify_pause_retention() {
+	trap 'pause_retention_on_error' EXIT
+	run_stage "pause-retention 1: images + store credentials" pause_retention_env_up
+	port_forward_up
+	resolve_daemon_up
+	run_stage "pause-retention 2: default 90d, CRD CEL, Unlimited mode" pause_retention_defaults_and_cel
+	pause_retention_prune_store || true
+	run_stage "pause-retention 3: pause suspends TTL -> resume sets new TTL -> new TTL fires" pause_retention_cross_expiry_and_new_ttl
+	pause_retention_prune_store || true
+	run_stage "pause-retention 4: re-pause resets window + default 30m resume timeout" pause_retention_repause_and_default_resume
+	pause_retention_prune_store || true
+	run_stage "pause-retention 5: paused retention expiry -> Stopped + Resume blocked" pause_retention_expiry_blocks_resume
+	trap - EXIT
+	pause_retention_cleanup_all
+	pause_retention_prune_store || true
+	resolve_daemon_down
+	port_forward_down
+	stage_summary
+	highlight "== verify-pause-retention complete: dual-clock pause/resume TTL lifecycle green =="
+}
+
 # --- verify-all ----------------------------------------------------------------------------------
 # verify_all runs every verification flow in one session, ordered by
 # escalating invasiveness: each step owns its port-forward/daemon attach and
@@ -5857,6 +6250,15 @@ usage: integration-env.sh [--cleanup|--auto-clean] {up|down|status|verify|verify
            carries a deny egress policy recorded in the checkpoint manifest
            and re-applied on resume, so it requires
            opensandbox/egress:latest in local docker like verify-snapshot)
+  verify-pause-retention
+           dual-clock paused retention E2E (issue #381): default 90d
+           materialization, CRD CEL duration equivalence/immutability,
+           Unlimited mode, Pause suspending runtime TTL across original
+           expiry + controller restart, Resume committing a new short TTL
+           and verifying the new TTL fires to Stopped/Expired, re-pause
+           window reset + omitted --expires-at default 30m timeout, and
+           paused retention expiration blocking Resume (no egress image
+           required; env: PAUSE_SKIP_IMAGE_REBUILD=1)
   verify-p2p
            DART data-plane evidence (stage 2): presigned URL -> node-local
            DART -> origin (cold) -> block cache (warm, origin delta 0);
@@ -5901,7 +6303,7 @@ for arg in "$@"; do
 	case "$arg" in
 		--cleanup) ACTION="down" ;;
 		--auto-clean) AUTO_CLEAN=1 ;;
-		up|down|status|verify|verify-resource-aware|verify-cgroup-oom|verify-all|verify-snapshot|verify-pause|verify-p2p|verify-execd-api|verify-egress|verify-policy) ACTION="$arg" ;;
+		up|down|status|verify|verify-resource-aware|verify-cgroup-oom|verify-all|verify-snapshot|verify-pause|verify-pause-retention|verify-p2p|verify-execd-api|verify-egress|verify-policy) ACTION="$arg" ;;
 		*) usage ;;
 	esac
 done
@@ -5984,6 +6386,12 @@ case "$ACTION" in
 		set -o errtrace
 		trap 'pause_on_error' ERR
 		verify_pause
+		trap - ERR
+		;;
+	verify-pause-retention)
+		set -o errtrace
+		trap 'pause_retention_on_error' ERR
+		verify_pause_retention
 		trap - ERR
 		;;
 	verify-p2p)

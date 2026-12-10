@@ -57,7 +57,35 @@ const (
 	SandboxStatePaused SandboxState = "Paused"
 )
 
+// PausedRetentionMode defines how a paused Sandbox and its checkpoint are
+// retained before automatic expiration.
+// +kubebuilder:validation:Enum=Duration;Unlimited
+type PausedRetentionMode string
+
+const (
+	// PausedRetentionModeDuration retains a paused Sandbox checkpoint for a
+	// bounded duration starting at pause acceptance.
+	PausedRetentionModeDuration PausedRetentionMode = "Duration"
+	// PausedRetentionModeUnlimited retains a paused Sandbox checkpoint until an
+	// explicit delete, reset, or resume.
+	PausedRetentionModeUnlimited PausedRetentionMode = "Unlimited"
+)
+
+// PausedRetentionPolicy configures how long a paused Sandbox remains resumable.
+// +kubebuilder:validation:XValidation:rule="self.mode != 'Duration' || (has(self.duration) && duration(self.duration) > duration('0s'))",message="duration must be positive when mode is Duration"
+// +kubebuilder:validation:XValidation:rule="self.mode != 'Unlimited' || !has(self.duration)",message="duration must be omitted when mode is Unlimited"
+type PausedRetentionPolicy struct {
+	Mode PausedRetentionMode `json:"mode"`
+
+	// Duration is the retention window applied from pause acceptance when Mode
+	// is Duration. Must be positive for Duration and omitted for Unlimited.
+	// +optional
+	Duration *metav1.Duration `json:"duration,omitempty"`
+}
+
 // SandboxSpec defines the desired state of Sandbox.
+// +kubebuilder:validation:XValidation:rule="(has(self.pausedRetention) == has(oldSelf.pausedRetention)) && (!has(self.pausedRetention) || (self.pausedRetention.mode == oldSelf.pausedRetention.mode && has(self.pausedRetention.duration) == has(oldSelf.pausedRetention.duration) && (!has(self.pausedRetention.duration) || duration(self.pausedRetention.duration) == duration(oldSelf.pausedRetention.duration))))",message="pausedRetention is immutable after creation"
+// +kubebuilder:validation:XValidation:rule="!(has(oldSelf.state) && oldSelf.state == 'Paused' && has(self.state) && self.state == 'Paused') || (has(self.expireTime) == has(oldSelf.expireTime) && (!has(self.expireTime) || self.expireTime == oldSelf.expireTime))",message="expireTime cannot change while Sandbox remains Paused; set it when resuming"
 type SandboxSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	Image      string          `json:"image"`
@@ -71,9 +99,16 @@ type SandboxSpec struct {
 	// omitted, the Pool's sandboxResources CPU and memory limits are used.
 	Resources *SandboxResourceRequirements `json:"resources,omitempty"`
 
-	// ExpireTime specifies when this sandbox should expire and be garbage collected.
-	// If not set, the sandbox will not expire automatically.
+	// ExpireTime specifies the active runtime deadline while the Sandbox is
+	// Running or Resuming. Pause suspends this deadline, and Resume replaces it
+	// atomically. If not set, the runtime does not expire automatically.
 	ExpireTime *metav1.Time `json:"expireTime,omitempty"`
+
+	// PausedRetention controls how long a paused Sandbox and its checkpoint
+	// remain resumable after each Pause is accepted. Immutable after creation.
+	// When omitted on create, the control plane applies the cluster default.
+	// +optional
+	PausedRetention *PausedRetentionPolicy `json:"pausedRetention,omitempty"`
 
 	// FailurePolicy defines the recovery strategy when the fastlet is lost.
 	// Defaults to "Manual".
@@ -182,6 +217,13 @@ type RuntimeStatus struct {
 	// Sandbox without a checkpoint cannot be resumed and must be reset.
 	// +optional
 	Checkpoint *CheckpointStatus `json:"checkpoint,omitempty"`
+
+	// PausedExpireTime is the active paused-retention deadline for the current
+	// pause period (pauseAcceptedAt + pausedRetention.duration). It is set
+	// while Pausing, Publishing, or Paused under Duration retention and nil
+	// when Unlimited or not paused.
+	// +optional
+	PausedExpireTime *metav1.Time `json:"pausedExpireTime,omitempty"`
 }
 
 // CheckpointPublishState reports whether a recorded checkpoint is still

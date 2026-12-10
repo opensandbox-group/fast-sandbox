@@ -46,6 +46,9 @@ resumed immediately.`,
 		if ckpt := response.GetSandbox().GetCheckpoint(); ckpt != nil {
 			fmt.Printf("  checkpoint: %s  publishState: %s\n", ckpt.GetCheckpointId(), ckpt.GetPublishState())
 		}
+		if pausedExp := response.GetSandbox().GetPausedExpiresAtUnixSeconds(); pausedExp > 0 {
+			fmt.Printf("  pausedExpiresAt: %d\n", pausedExp)
+		}
 	},
 }
 
