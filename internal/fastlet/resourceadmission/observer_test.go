@@ -228,6 +228,76 @@ func TestObserverHoldsTheFenceWhileTheNodeIsUnobservable(t *testing.T) {
 	require.Len(t, setter.states, transitions, "holding the fence must not write a redundant state")
 }
 
+// TestObserverBoundsTheBlindFenceHold pins the bounded-hold contract: the
+// fence rides out a short Node-observation gap as BLOCKED, but once the gap
+// exceeds the grace window the observer publishes UNKNOWN with
+// NODE_CORDON_UNOBSERVED — admission stays rejected, and operators see the
+// degradation. A returning observation clears the degraded state.
+func TestObserverBoundsTheBlindFenceHold(t *testing.T) {
+	healthy := func() Sample {
+		return Sample{MemoryCurrentBytes: 50, MemoryLimitBytes: 100, HostAvailableRatio: 0.5, HostMemoryObserved: true}
+	}
+	cordoned := healthy()
+	cordoned.NodeCordoned = true
+	cordoned.NodeCordonedObserved = true
+	uncordoned := healthy()
+	uncordoned.NodeCordonedObserved = true
+	samples := []Sample{cordoned}
+	for range 2 {
+		samples = append(samples, healthy()) // blind: no cordon observation
+	}
+	samples = append(samples, uncordoned) // observation returns
+	reader := &sequenceReader{samples: samples}
+	setter := &recordingSetter{}
+	config := testConfig()
+	config.CordonBlindSamples = 2
+	observer, err := NewObserver(reader, setter, config)
+	require.NoError(t, err)
+
+	state, reason := observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateBlocked, state)
+	require.Equal(t, fastletapi.AdmissionReasonNodeUnschedulable, reason)
+
+	transitions := len(setter.states)
+	state, reason = observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateBlocked, state, "within the grace window the fence holds as BLOCKED")
+	require.Equal(t, fastletapi.AdmissionReasonNodeUnschedulable, reason)
+	require.Len(t, setter.states, transitions, "holding the fence must not write a redundant state")
+
+	state, reason = observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateUnknown, state, "past the grace window the hold surfaces as UNKNOWN")
+	require.Equal(t, fastletapi.AdmissionReasonNodeCordonUnobserved, reason)
+
+	state, reason = observer.ObserveOnce()
+	require.Equal(t, fastletapi.AdmissionStateOpen, state, "a returning observation must clear the degraded hold")
+	require.Empty(t, reason)
+}
+
+// TestObserverBlindFenceStaysHeldPastTheGraceWindow keeps the degraded
+// UNKNOWN from being lifted by memory verdicts while the Node remains
+// unobservable: a healthy memory sample must not open admission.
+func TestObserverBlindFenceStaysHeldPastTheGraceWindow(t *testing.T) {
+	cordoned := memorySample(50, 0.30)
+	cordoned.NodeCordoned = true
+	cordoned.NodeCordonedObserved = true
+	samples := []Sample{cordoned}
+	for range 3 {
+		samples = append(samples, memorySample(50, 0.30))
+	}
+	reader := &sequenceReader{samples: samples}
+	setter := &recordingSetter{}
+	config := testConfig()
+	config.CordonBlindSamples = 2
+	observer, err := NewObserver(reader, setter, config)
+	require.NoError(t, err)
+
+	requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonNodeUnschedulable)
+	requireObservation(t, observer, fastletapi.AdmissionStateBlocked, fastletapi.AdmissionReasonNodeUnschedulable)
+	for range 2 {
+		requireObservation(t, observer, fastletapi.AdmissionStateUnknown, fastletapi.AdmissionReasonNodeCordonUnobserved)
+	}
+}
+
 func TestObserverRestartsBothRecoveriesBelowHostRecoveryWatermark(t *testing.T) {
 	pressured := memorySample(80, 0.05)
 	pressured.OOMKills = 1

@@ -70,6 +70,39 @@ func TestServiceHealthNodeCordonProbe(t *testing.T) {
 	require.True(t, *health.HostUnschedulable)
 }
 
+// TestServiceNodeCordonIsTheLightRead pins the dedicated endpoint behind the
+// Fastlet's per-sample probe: it returns the cached pair directly (no cache
+// walk, no lease scan), and a service without a probe reports "not observed"
+// instead of guessing.
+func TestServiceNodeCordonIsTheLightRead(t *testing.T) {
+	stateRoot := t.TempDir()
+	state, err := agentstate.New(stateRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = state.Close() })
+
+	cordoned := false
+	observed := false
+	service := NewService(newFakePuller(), state, stateRoot, WithNodeCordonProbe(func() (bool, bool) {
+		return cordoned, observed
+	}))
+	response, err := service.NodeCordon(context.Background())
+	require.NoError(t, err)
+	require.False(t, response.Observed, "an unread node is reported as not observed")
+	require.False(t, response.Cordoned)
+
+	observed, cordoned = true, true
+	response, err = service.NodeCordon(context.Background())
+	require.NoError(t, err)
+	require.True(t, response.Observed)
+	require.True(t, response.Cordoned)
+
+	noProbe := NewService(newFakePuller(), state, stateRoot)
+	response, err = noProbe.NodeCordon(context.Background())
+	require.NoError(t, err)
+	require.False(t, response.Observed, "no reconciler configured = nothing observed")
+	require.False(t, response.Cordoned)
+}
+
 func TestServiceHealthWithoutHostReadyProbe(t *testing.T) {
 	stateRoot := t.TempDir()
 	state, err := agentstate.New(stateRoot)

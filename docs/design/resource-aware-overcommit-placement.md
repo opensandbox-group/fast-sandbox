@@ -591,6 +591,34 @@ cancels that drain after the timeout. It does not force-delete a loaded
 Fastlet. TTL may become a future candidate-ranking hint, but ordinary
 scale-down does not depend on predicted Sandbox expiry.
 
+### Node maintenance (cordon)
+
+A Fastlet derives its node-level admission fence from the Node object's
+`spec.unschedulable`. Only the runtime-agent may read the Node; it watches
+its own Node with a single-object watch (`metadata.name` field selector),
+caches the last observation, and serves it on a constant-time
+`/v1/node-cordon` endpoint that does not walk the image cache. The Fastlet
+refreshes that endpoint from a background goroutine, independent of the
+memory observer, and the admission observer turns the cached value into
+`BLOCKED` with reason `NODE_UNSCHEDULABLE`, which every ResourceAware Fastlet
+on the node reports through the ordinary heartbeat and Create-response path.
+A cordoned node's capacity leaves the steady view, so the Pool asks for
+replacement Fastlets elsewhere, and scale-down retires Fastlets on fenced
+nodes first.
+
+The fence distinguishes "not cordoned" from "cannot observe". If the agent
+or API server is unreachable, the last observation is kept and the fence
+holds rather than flapping open. The hold is bounded: after
+`FAST_SANDBOX_NODE_CORDON_BLIND_SAMPLES` consecutive blind samples (default
+30, about one minute at the 2-second interval), the Fastlet publishes
+`UNKNOWN` with reason `NODE_CORDON_UNOBSERVED`. `UNKNOWN` still rejects
+admission and still fences the whole node for capacity planning, so the node
+stays out of service; the state only reports that the cordon can no longer
+be observed. A returning observation clears the degraded state immediately.
+
+The fence rides the resource-admission ledger, so LegacySlot Pools keep
+their historical behavior; host maintenance requires ResourceAware Pools.
+
 ## Pool status
 
 Legacy top-level counters remain for compatibility. New summaries are grouped

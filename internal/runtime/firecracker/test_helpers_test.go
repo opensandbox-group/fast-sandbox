@@ -175,6 +175,8 @@ type fakeAgentClient struct {
 	releases     []string
 	healthErr    error
 	hostHealth   agentprotocol.HealthResponse
+	nodeCordon   agentprotocol.NodeCordonResponse
+	cordonErr    error
 	digest       string
 	publishes    []string
 	publishKinds []string
@@ -227,6 +229,12 @@ func (f *fakeAgentClient) HostHealth(context.Context) (agentprotocol.HealthRespo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.hostHealth, f.healthErr
+}
+
+func (f *fakeAgentClient) NodeCordon(context.Context) (agentprotocol.NodeCordonResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.nodeCordon, f.cordonErr
 }
 
 func (f *fakeAgentClient) LeaseDevices(context.Context, string, *fastletapi.RuntimeSandboxConfig) (Lease, error) {
