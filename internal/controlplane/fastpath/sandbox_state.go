@@ -1429,6 +1429,30 @@ func (s *Server) validateResumeCandidateSwitch(current *apiv1alpha2.Sandbox, acc
 	return nil
 }
 
+func placementMatchesEnvelope(p apiv1alpha2.PlacementStatus, expected assignment.AssignmentEnvelope) bool {
+	return p.FastletName == expected.FastletName &&
+		string(p.FastletPodUID) == expected.FastletPodUID &&
+		p.Attempt == expected.Attempt
+}
+
+// resumePlacementAllowsCleanup allows rolling back or cleaning up a rejected
+// resume assignment both when status.placement is still unprojected and when a
+// split-role controller already projected the exact same assignment before the
+// Fastlet rejected admission.
+func resumePlacementAllowsCleanup(current *apiv1alpha2.Sandbox, expected assignment.AssignmentEnvelope) bool {
+	if current == nil {
+		return false
+	}
+	switch current.Status.Runtime.State {
+	case apiv1alpha2.RuntimeReady, apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
+		return false
+	}
+	if current.Status.Placement.FastletName == "" {
+		return true
+	}
+	return placementMatchesEnvelope(current.Status.Placement, expected)
+}
+
 // persistConsumedResumeFences durably records the consumed Attempt and next
 // RouteGeneration in status before removing a rejected or superseded
 // AnnotationAssignment. Fastlet's Action Manager retires (InstanceGeneration,
@@ -1453,7 +1477,7 @@ func (s *Server) persistConsumedResumeFences(
 			return err
 		}
 		if current.UID != accepted.sandbox.UID || current.DeletionTimestamp != nil ||
-			current.Status.Placement.FastletName != "" ||
+			!resumePlacementAllowsCleanup(&current, accepted.assignment) ||
 			!resumeAssignmentMatches(&current, accepted.assignment) ||
 			(validate != nil && !validate(&current)) {
 			proceed = false
@@ -1462,14 +1486,15 @@ func (s *Server) persistConsumedResumeFences(
 		wantAttempt := max(current.Status.Placement.Attempt, accepted.assignment.Attempt)
 		wantGeneration := max(current.Status.Runtime.Generation, accepted.assignment.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
 		wantRouteGen := max(current.Status.DataPlane.RouteGeneration, accepted.assignment.RouteGeneration+1)
-		if current.Status.Placement.Attempt == wantAttempt &&
+		if current.Status.Placement.FastletName == "" &&
+			current.Status.Placement.Attempt == wantAttempt &&
 			current.Status.Runtime.Generation == wantGeneration &&
 			current.Status.DataPlane.RouteGeneration == wantRouteGen {
 			proceed = true
 			return nil
 		}
 		before := current.DeepCopy()
-		current.Status.Placement.Attempt = wantAttempt
+		current.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: wantAttempt}
 		current.Status.Runtime.Generation = wantGeneration
 		current.Status.DataPlane.RouteGeneration = wantRouteGen
 		if err := s.K8sClient.Status().Patch(ctx, &current, client.MergeFrom(before)); err != nil {
@@ -1515,8 +1540,8 @@ func resumeAssignmentMatches(current *apiv1alpha2.Sandbox, expected assignment.A
 // rollbackRejectedResume persists consumed fences, reverts spec.state=Paused,
 // and removes the uncommitted assignment annotation when every attempted
 // Fastlet proved it performed no runtime side effects. Fenced by UID,
-// generation, exact assignment envelope, and empty status.placement so
-// concurrent updates are never clobbered.
+// generation, exact assignment envelope, and matching (or empty)
+// status.placement so concurrent updates are never clobbered.
 func (s *Server) rollbackRejectedResume(ctx context.Context, accepted *acceptedResume, rejection error) error {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -1530,6 +1555,8 @@ func (s *Server) rollbackRejectedResume(ctx context.Context, accepted *acceptedR
 		return nil
 	}
 	key := client.ObjectKeyFromObject(accepted.sandbox)
+	rolledBack := false
+	needsStatusCleanup := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := s.K8sClient.Get(rollbackCtx, key, &current); err != nil {
@@ -1538,21 +1565,80 @@ func (s *Server) rollbackRejectedResume(ctx context.Context, accepted *acceptedR
 		if current.UID != accepted.sandbox.UID || current.DeletionTimestamp != nil ||
 			current.Generation != accepted.sandbox.Generation ||
 			current.Spec.State != apiv1alpha2.SandboxStateRunning ||
-			current.Status.Placement.FastletName != "" ||
+			!resumePlacementAllowsCleanup(&current, accepted.assignment) ||
 			!resumeAssignmentMatches(&current, accepted.assignment) {
 			return nil
 		}
+		needsStatusCleanup = current.Status.Placement.FastletName != "" ||
+			(current.Status.Runtime.Checkpoint != nil &&
+				current.Status.Runtime.State != apiv1alpha2.RuntimePaused &&
+				current.Status.Runtime.State != apiv1alpha2.RuntimePublishing)
 		current.Spec.State = apiv1alpha2.SandboxStatePaused
 		delete(current.Annotations, assignment.AnnotationAssignment)
 		delete(current.Annotations, assignment.AnnotationTraceParent)
 		delete(current.Annotations, assignment.AnnotationTraceState)
 		delete(current.Annotations, assignment.AnnotationTraceTarget)
-		return s.K8sClient.Update(rollbackCtx, &current)
+		if err := s.K8sClient.Update(rollbackCtx, &current); err != nil {
+			return err
+		}
+		rolledBack = true
+		return nil
 	})
 	if err != nil {
 		return status.Errorf(codes.Unavailable, "resume rejected and intent rollback failed: rejection=%v rollback=%v", rejection, err)
 	}
+	if rolledBack && needsStatusCleanup {
+		s.finalizeRejectedResumeStatus(rollbackCtx, accepted)
+	}
 	return nil
+}
+
+// finalizeRejectedResumeStatus clears any status.placement re-projected by a
+// split-role controller between fence persistence and intent rollback, and
+// restores Paused/Publishing runtime state when the rejected attempt had moved
+// status to Pending/Resuming.
+func (s *Server) finalizeRejectedResumeStatus(ctx context.Context, accepted *acceptedResume) {
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != accepted.sandbox.UID || current.DeletionTimestamp != nil ||
+			current.Spec.State != apiv1alpha2.SandboxStatePaused {
+			return nil
+		}
+		env, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if env != nil {
+			return nil
+		}
+		before := current.DeepCopy()
+		changed := false
+		if current.Status.Placement.FastletName != "" && placementMatchesEnvelope(current.Status.Placement, accepted.assignment) {
+			current.Status.Placement = apiv1alpha2.PlacementStatus{
+				Attempt: max(current.Status.Placement.Attempt, accepted.assignment.Attempt),
+			}
+			current.Status.Runtime.Generation = max(current.Status.Runtime.Generation, accepted.assignment.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
+			current.Status.DataPlane.RouteGeneration = max(current.Status.DataPlane.RouteGeneration, accepted.assignment.RouteGeneration+1)
+			changed = true
+		}
+		if ckpt := current.Status.Runtime.Checkpoint; ckpt != nil &&
+			(current.Status.Runtime.State == apiv1alpha2.RuntimePending || current.Status.Runtime.State == apiv1alpha2.RuntimeResuming) {
+			targetState := apiv1alpha2.RuntimePaused
+			if apiv1alpha2.NormalizeCheckpointPublishState(ckpt.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing {
+				targetState = apiv1alpha2.RuntimePublishing
+			}
+			setFastPathSandboxStates(&current.Status, targetState, apiv1alpha2.DataPlaneUnavailable, "Sandbox resume rejected before runtime side effects; remaining paused")
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return s.K8sClient.Status().Patch(ctx, &current, client.MergeFrom(before))
+	})
 }
 
 // projectFastPathResumeStatus projects the new placement, fences, and observed

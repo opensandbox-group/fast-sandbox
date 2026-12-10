@@ -2228,3 +2228,94 @@ func TestResumeSandboxRejectsStaleReadyProjectionAfterTerminalFailure(t *testing
 	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
 	require.Equal(t, apiv1alpha2.RuntimeFailed, persisted.Status.Runtime.State, "stale Ready observation must never overwrite recorded RuntimeFailed")
 }
+
+func TestResumeSandboxRollbackRecoversWhenPlacementProjected(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		projectedState     apiv1alpha2.RuntimeState
+		expectedAfterState apiv1alpha2.RuntimeState
+	}{
+		{name: "placement_projected_while_paused", projectedState: apiv1alpha2.RuntimePaused, expectedAfterState: apiv1alpha2.RuntimePaused},
+		{name: "placement_projected_and_resuming", projectedState: apiv1alpha2.RuntimeResuming, expectedAfterState: apiv1alpha2.RuntimePaused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, k8sClient, _, fastlet := newV2Server(t)
+			key := types.NamespacedName{Namespace: "default", Name: "sbx-projected-reject-" + tc.name}
+			sbx := &apiv1alpha2.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: types.UID("uid-" + tc.name), Generation: 2},
+				Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+			}
+			require.NoError(t, k8sClient.Create(context.Background(), sbx))
+			require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+			sbx.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+			sbx.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+			sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+				State:      apiv1alpha2.RuntimePaused,
+				Generation: 1,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID:      "ckpt-proj-rej",
+					ManifestRef:       "oci://registry.example/checkpoints/pr@sha256:pr1",
+					ArtifactDigest:    "sha256:pr1",
+					PublishState:      apiv1alpha2.CheckpointPublishStatePublished,
+					AssignmentAttempt: 1,
+				},
+			}
+			require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+			// Simulate a split-role controller projecting status.placement for the
+			// in-flight resume assignment right before Fastlet rejects admission
+			// with RejectedBeforeSideEffects (e.g., after retiring Action state).
+			fastlet.createFailure = &fastletapi.CreateCallError{
+				Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+				Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Reason: fastletapi.AdmissionReasonSlotFull, Message: "capacity exhausted after action cleanup", Retryable: true},
+			}
+			var rejectedAttempt, rejectedRouteGen int64
+			fastlet.beforeCreate = func(req *fastletapi.CreateSandboxRequest) {
+				rejectedAttempt = req.Identity.AssignmentAttempt
+				rejectedRouteGen = req.Identity.RouteGeneration
+				var cur apiv1alpha2.Sandbox
+				require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+				env, envErr := assignment.AssignmentFromAnnotation(&cur)
+				require.NoError(t, envErr)
+				require.NotNil(t, env)
+				cur.Status.Placement = env.StatusPlacement()
+				cur.Status.Runtime.State = tc.projectedState
+				cur.Status.Runtime.Generation = env.InstanceGeneration
+				cur.Status.DataPlane.RouteGeneration = env.RouteGeneration
+				require.NoError(t, k8sClient.Status().Update(context.Background(), &cur))
+			}
+
+			_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+				Sandbox: expectedReference(key.Name, key.Namespace),
+			})
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+			var persisted apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+			require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State, "rejected resume must roll back spec.state even after placement projection")
+			require.Equal(t, tc.expectedAfterState, persisted.Status.Runtime.State)
+			require.Empty(t, persisted.Status.Placement.FastletName, "projected placement must be cleared on rollback")
+			require.Equal(t, rejectedAttempt, persisted.Status.Placement.Attempt, "consumed Attempt fence must be persisted")
+			require.Equal(t, rejectedRouteGen+1, persisted.Status.DataPlane.RouteGeneration, "consumed RouteGeneration fence must advance")
+			env, envErr := assignment.AssignmentFromAnnotation(&persisted)
+			require.NoError(t, envErr)
+			require.Nil(t, env, "rejected assignment annotation must be cleared")
+			require.NotNil(t, persisted.Status.Runtime.Checkpoint)
+
+			// Subsequent resume must advance past the retired tuple and succeed.
+			fastlet.createFailure = nil
+			var retryAttempt, retryRouteGen int64
+			fastlet.beforeCreate = func(req *fastletapi.CreateSandboxRequest) {
+				retryAttempt = req.Identity.AssignmentAttempt
+				retryRouteGen = req.Identity.RouteGeneration
+			}
+			resp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+				Sandbox: expectedReference(key.Name, key.Namespace),
+			})
+			require.NoError(t, err)
+			require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, resp.Sandbox.Runtime.State)
+			require.Greater(t, retryAttempt, rejectedAttempt)
+			require.Greater(t, retryRouteGen, rejectedRouteGen)
+		})
+	}
+}
