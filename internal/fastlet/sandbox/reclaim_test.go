@@ -163,7 +163,7 @@ func TestSandboxManagerRecoverReconcilesMemoryReclaim(t *testing.T) {
 		{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "uid-fenced"}}, Phase: sandboxStateRunning, RecoveryRequired: true},
 		{Config: fastletapi.RuntimeSandboxConfig{Identity: fastletapi.SandboxIdentity{SandboxUID: "uid-failed"}}, Phase: sandboxStateRuntimeFailed},
 	}
-	manager, err := NewSandboxManagerWithConfig(rt, SandboxManagerConfig{Capacity: 4, RecoverOnStart: true})
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{Capacity: 4, RecoverOnStart: true})
 	require.NoError(t, err)
 	defer manager.Close()
 

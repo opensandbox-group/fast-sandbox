@@ -321,7 +321,7 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	cleanups.add("sandbox manager", func() error {
 		return deps.closeSandboxManager(sandboxManager)
 	})
-	startMemoryReclaimer, err := prepareExperimentalSoftMemoryReclaimer(rt, sandboxManager, resourceAdmission, runtimeCgroups, proxyControlClient)
+	startMemoryReclaimer, err := prepareExperimentalSoftMemoryReclaimer(assembled.Backend.Capabilities.MemoryBalloon, sandboxManager, resourceAdmission, runtimeCgroups, proxyControlClient)
 	if err != nil {
 		return fmt.Errorf("configure experimental soft memory reclaimer: %w", err)
 	}
@@ -593,7 +593,7 @@ func (l sandboxReclaimLister) ListRunningSandboxesForReclaim() []fastletmemoryre
 }
 
 func prepareExperimentalSoftMemoryReclaimer(
-	rt runtimecontract.Driver,
+	balloon runtimecontract.MemoryBalloonController,
 	manager *fastletsandbox.SandboxManager,
 	settings *fastletsettings.ResourceAdmissionSettings,
 	runtimeCgroups *podcgroup.RuntimeManager,
@@ -624,7 +624,7 @@ func prepareExperimentalSoftMemoryReclaimer(
 		klog.ErrorS(err, "experimental soft memory reclaimer cgroup reader is unavailable; soft reclamation disabled")
 		return nil, nil
 	}
-	balloon, hasBalloon := rt.(runtimecontract.MemoryBalloonController)
+	hasBalloon := balloon != nil
 	reclaimer, err := fastletmemoryreclaim.New(cfg, fastletmemoryreclaim.Dependencies{
 		AggregateReader: reader,
 		LeafCgroup:      runtimeCgroups,

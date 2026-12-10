@@ -76,7 +76,10 @@ func (m *SandboxManager) reconcileRecoveredMemoryReclaim(ctx context.Context, re
 	}
 	uids := make([]string, 0, len(recovered))
 	for uid, metadata := range recovered {
-		if metadata == nil || metadata.Phase == sandboxStateRuntimeFailed || metadata.RecoveryRequired {
+		if metadata == nil || metadata.RecoveryRequired ||
+			metadata.Phase == sandboxStateRuntimeFailed ||
+			metadata.Phase == sandboxStateRuntimeExited ||
+			metadata.Phase == sandboxStateRuntimeUnavailable {
 			continue
 		}
 		uids = append(uids, uid)

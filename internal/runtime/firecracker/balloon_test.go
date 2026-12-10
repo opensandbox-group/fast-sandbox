@@ -8,10 +8,16 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+func newTestBalloonController(t *testing.T, stateRoot string) *balloonController {
+	t.Helper()
+	store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: stateRoot})
+	require.NoError(t, err)
+	return newBalloonController(store, NewClient)
+}
 
 func seedRunningSandboxState(t *testing.T, stateRoot, sandboxID, apiSocket string) {
 	t.Helper()
@@ -57,10 +63,7 @@ func TestDriverBalloonOperations(t *testing.T) {
 	})
 
 	seedRunningSandboxState(t, stateRoot, "sb-balloon", socket)
-	driver := &Driver{
-		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
-		newClient: NewClient,
-	}
+	driver := newTestBalloonController(t, stateRoot)
 
 	cfg, err := driver.GetBalloonConfig(context.Background(), "sb-balloon")
 	require.NoError(t, err)
@@ -92,10 +95,7 @@ func TestDriverBalloonUnsupportedAndDisabledMapping(t *testing.T) {
 		_, _ = w.Write([]byte(`{"fault_message":"device not configured or stats disabled"}`))
 	})
 	seedRunningSandboxState(t, stateRoot, "sb-legacy", socket)
-	driver := &Driver{
-		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
-		newClient: NewClient,
-	}
+	driver := newTestBalloonController(t, stateRoot)
 
 	_, err := driver.GetBalloonConfig(context.Background(), "sb-legacy")
 	require.ErrorIs(t, err, runtimecontract.ErrBalloonUnsupported)
@@ -123,10 +123,7 @@ func TestDriverUpdateBalloonValidation400NotMappedToUnsupported(t *testing.T) {
 		_, _ = w.Write([]byte(`{"fault_message":"The requested balloon amount is greater than the VM memory"}`))
 	})
 	seedRunningSandboxState(t, stateRoot, "sb-range", socket)
-	driver := &Driver{
-		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
-		newClient: NewClient,
-	}
+	driver := newTestBalloonController(t, stateRoot)
 
 	err := driver.UpdateBalloon(context.Background(), "sb-range", 99999)
 	require.Error(t, err)
@@ -186,10 +183,7 @@ func TestDriverBalloonAfterLoadSnapshot(t *testing.T) {
 	}))
 
 	seedRunningSandboxState(t, stateRoot, "sb-restored", socket)
-	driver := &Driver{
-		config:    runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
-		newClient: NewClient,
-	}
+	driver := newTestBalloonController(t, stateRoot)
 
 	cfg, err := driver.GetBalloonConfig(context.Background(), "sb-restored")
 	require.NoError(t, err)

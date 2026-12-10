@@ -5,44 +5,48 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
-var _ runtimecontract.MemoryBalloonController = (*Driver)(nil)
+type balloonController struct {
+	instances *FileInstanceStore
+	newClient func(socketPath string) *Client
+}
 
-func (d *Driver) runningSandboxClient(sandboxID string) (*Client, error) {
-	d.mu.RLock()
-	stateRoot := d.config.StateRoot
-	newClient := d.newClient
-	d.mu.RUnlock()
+var _ runtimecontract.MemoryBalloonController = (*balloonController)(nil)
+
+func newBalloonController(instances *FileInstanceStore, newClient func(socketPath string) *Client) *balloonController {
 	if newClient == nil {
 		newClient = NewClient
 	}
-	directory, err := sandboxDir(stateRoot, sandboxID)
+	return &balloonController{instances: instances, newClient: newClient}
+}
+
+func (c *balloonController) runningSandboxClient(ctx context.Context, sandboxID string) (*Client, error) {
+	if c == nil || c.instances == nil {
+		return nil, fmt.Errorf("%w: firecracker instance store is unavailable", runtimecontract.ErrSandboxNotFound)
+	}
+	record, err := c.instances.Current(ctx, sandboxID)
 	if err != nil {
 		return nil, err
 	}
-	state, err := loadState(directory)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, sandboxID)
-		}
-		return nil, err
+	if record == nil {
+		return nil, fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, sandboxID)
 	}
-	if state.Phase != PhaseRunning || state.APIAddress == "" {
-		return nil, fmt.Errorf("%w: sandbox %s is %q without an active API socket", runtimecontract.ErrSandboxNotFound, sandboxID, state.Phase)
+	if record.Phase != directvm.InstancePhaseRunning || record.Attempt.ControlEndpoint == "" {
+		return nil, fmt.Errorf("%w: sandbox %s is %q without an active API socket", runtimecontract.ErrSandboxNotFound, sandboxID, record.Phase)
 	}
-	return newClient(state.APIAddress), nil
+	return c.newClient(record.Attempt.ControlEndpoint), nil
 }
 
 // GetBalloonConfig returns the active virtio-balloon configuration of a running
 // Sandbox microVM. VMs booted without a balloon device map 400/404 to
 // runtimecontract.ErrBalloonUnsupported.
-func (d *Driver) GetBalloonConfig(ctx context.Context, sandboxID string) (runtimecontract.BalloonConfig, error) {
-	client, err := d.runningSandboxClient(sandboxID)
+func (c *balloonController) GetBalloonConfig(ctx context.Context, sandboxID string) (runtimecontract.BalloonConfig, error) {
+	client, err := c.runningSandboxClient(ctx, sandboxID)
 	if err != nil {
 		return runtimecontract.BalloonConfig{}, err
 	}
@@ -63,11 +67,11 @@ func (d *Driver) GetBalloonConfig(ctx context.Context, sandboxID string) (runtim
 }
 
 // UpdateBalloon sets the target balloon size in MiB for a running Sandbox.
-func (d *Driver) UpdateBalloon(ctx context.Context, sandboxID string, amountMiB int) error {
+func (c *balloonController) UpdateBalloon(ctx context.Context, sandboxID string, amountMiB int) error {
 	if amountMiB < 0 {
 		return fmt.Errorf("%w: amountMiB must be non-negative", ErrInvalidConfig)
 	}
-	client, err := d.runningSandboxClient(sandboxID)
+	client, err := c.runningSandboxClient(ctx, sandboxID)
 	if err != nil {
 		return err
 	}
@@ -101,11 +105,11 @@ func isBalloonDeviceMissingErr(err error) bool {
 // UpdateBalloonStatsInterval updates the runtime statistics polling interval in
 // seconds. Firecracker rejects 0 <-> non-zero changes with HTTP 400, which maps
 // to runtimecontract.ErrBalloonStatsDisabled.
-func (d *Driver) UpdateBalloonStatsInterval(ctx context.Context, sandboxID string, intervalSeconds int) error {
+func (c *balloonController) UpdateBalloonStatsInterval(ctx context.Context, sandboxID string, intervalSeconds int) error {
 	if intervalSeconds < 0 || intervalSeconds > 65535 {
 		return fmt.Errorf("%w: intervalSeconds must be in [0, 65535]", ErrInvalidConfig)
 	}
-	client, err := d.runningSandboxClient(sandboxID)
+	client, err := c.runningSandboxClient(ctx, sandboxID)
 	if err != nil {
 		return err
 	}
@@ -121,8 +125,8 @@ func (d *Driver) UpdateBalloonStatsInterval(ctx context.Context, sandboxID strin
 
 // GetBalloonStats fetches the latest guest memory statistics reported by the
 // running microVM's virtio-balloon stats queue.
-func (d *Driver) GetBalloonStats(ctx context.Context, sandboxID string) (runtimecontract.BalloonStats, error) {
-	client, err := d.runningSandboxClient(sandboxID)
+func (c *balloonController) GetBalloonStats(ctx context.Context, sandboxID string) (runtimecontract.BalloonStats, error) {
+	client, err := c.runningSandboxClient(ctx, sandboxID)
 	if err != nil {
 		return runtimecontract.BalloonStats{}, err
 	}
