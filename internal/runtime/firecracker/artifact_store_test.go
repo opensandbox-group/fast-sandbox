@@ -25,6 +25,7 @@ import (
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
 
 const (
@@ -626,6 +627,14 @@ func newArtifactStoreTestAgent() *artifactStoreTestAgent {
 		leases:       make(map[string]Lease),
 		leaseJournal: make(map[string]Lease),
 	}
+}
+
+func (a *artifactStoreTestAgent) HostHealth(context.Context) (agentprotocol.HealthResponse, error) {
+	return agentprotocol.HealthResponse{}, nil
+}
+
+func (a *artifactStoreTestAgent) NodeCordon(context.Context) (agentprotocol.NodeCordonResponse, error) {
+	return agentprotocol.NodeCordonResponse{}, nil
 }
 
 func (a *artifactStoreTestAgent) PinImage(context.Context, string, string) (string, error) {

@@ -427,6 +427,93 @@ func TestTopKRecoversAcrossPoolsWhenHostMemoryPressureClears(t *testing.T) {
 	}
 }
 
+// TestTopKPropagatesNodeUnschedulableAcrossFastlets is the placement half of
+// #282 and the regression guard for the fence predicate: a cordoned node must
+// drop every Fastlet on it from Top-K, not only the one that reported the
+// reason. Without the NODE_UNSCHEDULABLE entry in nodeWideAdmissionFenceReason
+// the sibling stays eligible and this test fails.
+func TestTopKPropagatesNodeUnschedulableAcrossFastlets(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	cordoned := resourceAwareFastlet("cordoned", 0, fastletapi.AdmissionStateBlocked, 2)
+	cordoned.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeUnschedulable
+	cordoned.ResourceReceivedAt = registryNow
+	require.True(t, HasFreshHostMemoryPressure(cordoned, registryNow, DefaultObservationStaleAfter))
+	require.Equal(t, map[string]struct{}{"node-a": {}},
+		FreshHostMemoryPressureNodes([]FastletInfo{cordoned}, registryNow, DefaultObservationStaleAfter))
+
+	sameNodeOpen := resourceAwareFastlet("same-node-open", 0, fastletapi.AdmissionStateOpen, 2)
+	otherNodeOpen := resourceAwareFastlet("other-node-open", 0, fastletapi.AdmissionStateOpen, 2)
+	otherNodeOpen.NodeName = "node-b"
+	for _, info := range []FastletInfo{cordoned, sameNodeOpen, otherNodeOpen} {
+		seedFastlet(t, registry, info)
+	}
+
+	selected := registry.TopK(resourceAwareCandidate("alpine:latest"), 10)
+	require.Len(t, selected, 1)
+	require.Equal(t, FastletID("other-node-open"), selected[0].ID)
+}
+
+// TestNodeUnschedulableFenceRequiresFreshObservation keeps a replayed
+// heartbeat from fencing a node forever: the cordon follows the same freshness
+// rules as host memory pressure.
+func TestNodeUnschedulableFenceRequiresFreshObservation(t *testing.T) {
+	cordoned := resourceAwareFastlet("cordoned", 0, fastletapi.AdmissionStateBlocked, 2)
+	cordoned.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeUnschedulable
+
+	cordoned.ResourceReceivedAt = registryNow
+	require.True(t, HasFreshHostMemoryPressure(cordoned, registryNow, DefaultObservationStaleAfter))
+
+	cordoned.ResourceReceivedAt = registryNow.Add(-DefaultObservationStaleAfter - time.Second)
+	require.False(t, HasFreshHostMemoryPressure(cordoned, registryNow, DefaultObservationStaleAfter),
+		"a stale cordon observation must not fence the node")
+
+	cordoned.ResourceReceivedAt = registryNow
+	cordoned.LastHeartbeat = registryNow.Add(-DefaultObservationStaleAfter - time.Second)
+	require.False(t, HasFreshHostMemoryPressure(cordoned, registryNow, DefaultObservationStaleAfter))
+}
+
+// TestBlindCordonFenceStaysNodeWide pins the bounded-hold form of the #282
+// fence: a cordoned Fastlet that lost its Node observation past the grace
+// window publishes UNKNOWN/NODE_CORDON_UNOBSERVED, which still excludes the
+// node from pool capacity planning (the Fastlet keeps rejecting admission,
+// but the state no longer looks like a clean maintenance cordon). An
+// ordinary telemetry-gap UNKNOWN stays Fastlet-local.
+func TestBlindCordonFenceStaysNodeWide(t *testing.T) {
+	blind := resourceAwareFastlet("blind", 0, fastletapi.AdmissionStateUnknown, 2)
+	blind.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeCordonUnobserved
+	blind.ResourceReceivedAt = registryNow
+	require.True(t, HasFreshHostMemoryPressure(blind, registryNow, DefaultObservationStaleAfter),
+		"the bounded-hold cordon UNKNOWN must keep fencing the node")
+
+	telemetryGap := resourceAwareFastlet("gap", 0, fastletapi.AdmissionStateUnknown, 2)
+	telemetryGap.Admission.Resources.Reason = fastletapi.AdmissionReasonTelemetryMissing
+	telemetryGap.ResourceReceivedAt = registryNow
+	require.False(t, HasFreshHostMemoryPressure(telemetryGap, registryNow, DefaultObservationStaleAfter),
+		"an ordinary telemetry gap is not a node-wide fence")
+}
+
+// TestLegacySlotModeIgnoresTheNodeFence documents the deliberate scope of
+// #282: the fence rides the resource-admission path, so a LegacySlot Pool
+// (no resource-aware admission) is not fenced by a cordon. The trade-off is
+// called out in the PR body; resource-aware Pools are the supported mode for
+// host maintenance.
+func TestLegacySlotModeIgnoresTheNodeFence(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	cordoned := readyFastlet("cordoned-legacy", 0, 5)
+	cordoned.Admission.Resources = &fastletapi.ResourceAdmissionStatus{
+		Version: "v2", Epoch: "resource-epoch-a", Revision: 1,
+		State: fastletapi.AdmissionStateBlocked, Reason: fastletapi.AdmissionReasonNodeUnschedulable,
+	}
+	cordoned.ResourceReceivedAt = registryNow
+	sibling := readyFastlet("sibling-legacy", 0, 5)
+	for _, info := range []FastletInfo{cordoned, sibling} {
+		seedFastlet(t, registry, info)
+	}
+
+	selected := registry.TopK(candidate("alpine:latest", "legacy-request-a"), 10)
+	require.Len(t, selected, 2, "LegacySlot eligibility does not consult the node fence")
+}
+
 func TestStablePerturbationIsDeterministic(t *testing.T) {
 	registry := NewInMemoryRegistry()
 	for _, id := range []string{"fastlet-a", "fastlet-b", "fastlet-c"} {

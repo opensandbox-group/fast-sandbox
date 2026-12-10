@@ -155,9 +155,10 @@ func openBackendByDriver(ctx context.Context, cfg BackendConfig) (AssembledBacke
 			return AssembledBackend{}, err
 		}
 		return AssembledBackend{
-			Backend: assembled.Backend,
-			Probe:   assembled.Probe,
-			Close:   assembled.Close,
+			Backend:         assembled.Backend,
+			Probe:           assembled.Probe,
+			NodeCordonProbe: assembled.NodeCordonProbe,
+			Close:           assembled.Close,
 		}, nil
 	default:
 		return AssembledBackend{}, fmt.Errorf("%w: driver kind %q", ErrUnsupportedRuntime, cfg.Profile.Driver)

@@ -407,11 +407,21 @@ const (
 	AdmissionReasonHostMemoryPressure         AdmissionReason = "HOST_MEMORY_PRESSURE"
 	// AdmissionReasonNodeMemoryPressure is accepted from older Fastlets during
 	// rolling upgrades. New observations use AdmissionReasonHostMemoryPressure.
-	AdmissionReasonNodeMemoryPressure  AdmissionReason = "NODE_MEMORY_PRESSURE"
-	AdmissionReasonTelemetryStale      AdmissionReason = "TELEMETRY_STALE"
-	AdmissionReasonTelemetryMissing    AdmissionReason = "TELEMETRY_MISSING"
-	AdmissionReasonRecoveryIncomplete  AdmissionReason = "RECOVERY_INCOMPLETE"
-	AdmissionReasonUnsupportedProtocol AdmissionReason = "UNSUPPORTED_PROTOCOL"
+	AdmissionReasonNodeMemoryPressure AdmissionReason = "NODE_MEMORY_PRESSURE"
+	// AdmissionReasonNodeUnschedulable is a maintenance fence: the node is
+	// cordoned (spec.unschedulable) and every Fastlet on it stops admitting.
+	// An older control plane sees an ordinary BLOCKED admission.
+	AdmissionReasonNodeUnschedulable AdmissionReason = "NODE_UNSCHEDULABLE"
+	// AdmissionReasonNodeCordonUnobserved reports a cordon fence whose Node
+	// observation has been unavailable past the grace window (agent
+	// restarted, API server unreachable). The state is UNKNOWN, which still
+	// rejects admission: the fence stays, and operators see that the node
+	// is no longer observable instead of a clean maintenance cordon.
+	AdmissionReasonNodeCordonUnobserved AdmissionReason = "NODE_CORDON_UNOBSERVED"
+	AdmissionReasonTelemetryStale       AdmissionReason = "TELEMETRY_STALE"
+	AdmissionReasonTelemetryMissing     AdmissionReason = "TELEMETRY_MISSING"
+	AdmissionReasonRecoveryIncomplete   AdmissionReason = "RECOVERY_INCOMPLETE"
+	AdmissionReasonUnsupportedProtocol  AdmissionReason = "UNSUPPORTED_PROTOCOL"
 )
 
 type ResourceAdmissionStatus struct {

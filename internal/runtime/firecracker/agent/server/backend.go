@@ -18,6 +18,7 @@ type Backend interface {
 	ListLeases(context.Context, agentprotocol.Identity) ([]agentprotocol.Lease, error)
 	Compatibility(context.Context) (string, error)
 	Health(context.Context) (agentprotocol.HealthResponse, error)
+	NodeCordon(context.Context) (agentprotocol.NodeCordonResponse, error)
 	PublishImage(context.Context, agentprotocol.PublishImageRequest) (agentprotocol.PublishImageResponse, error)
 }
 

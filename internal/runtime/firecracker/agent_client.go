@@ -65,6 +65,13 @@ type AgentClient interface {
 	Compatibility(ctx context.Context) (string, error)
 	// Health verifies the agent is serving.
 	Health(ctx context.Context) error
+	// HostHealth returns the agent health response, which carries the node
+	// facts the agent observes about its own Node (readiness and cordon).
+	HostHealth(ctx context.Context) (agentprotocol.HealthResponse, error)
+	// NodeCordon returns the cached cordon observation in constant time.
+	// Unlike HostHealth it does not walk the image cache, so the Fastlet's
+	// background refresher can poll it on its short cadence.
+	NodeCordon(ctx context.Context) (agentprotocol.NodeCordonResponse, error)
 }
 
 // PublishOutcome reports one agent-side artifact publication.
@@ -180,9 +187,25 @@ func (c *agentHTTPClient) Compatibility(ctx context.Context) (string, error) {
 	return response.CompatibilityClass, nil
 }
 
-func (c *agentHTTPClient) Health(ctx context.Context) error {
+func (c *agentHTTPClient) HostHealth(ctx context.Context) (agentprotocol.HealthResponse, error) {
 	var response agentprotocol.HealthResponse
 	if err := c.doJSON(ctx, agentprotocol.RouteHealth, c.identity(""), &response); err != nil {
+		return agentprotocol.HealthResponse{}, err
+	}
+	return response, nil
+}
+
+func (c *agentHTTPClient) NodeCordon(ctx context.Context) (agentprotocol.NodeCordonResponse, error) {
+	var response agentprotocol.NodeCordonResponse
+	if err := c.doJSON(ctx, agentprotocol.RouteNodeCordon, c.identity(""), &response); err != nil {
+		return agentprotocol.NodeCordonResponse{}, err
+	}
+	return response, nil
+}
+
+func (c *agentHTTPClient) Health(ctx context.Context) error {
+	response, err := c.HostHealth(ctx)
+	if err != nil {
 		return err
 	}
 	if !response.OK {
@@ -199,7 +222,10 @@ func (c *agentHTTPClient) identity(requestID string) agentprotocol.Identity {
 // errors: NotFound -> ErrImageNotReady, Unauthorized/Conflict -> invalid
 // config, transport failures -> errAgentUnreachable.
 func (c *agentHTTPClient) doJSON(ctx context.Context, path string, input, output any) (err error) {
-	if path != agentprotocol.RouteHealth {
+	// Health and node-cordon are periodic probes: the former runs fleet-wide,
+	// the latter on the admission observer's sample cadence. Neither carries
+	// a lifecycle signal, so suppressing their spans keeps root traces clean.
+	if path != agentprotocol.RouteHealth && path != agentprotocol.RouteNodeCordon {
 		var span oteltrace.Span
 		ctx, span = observability.StartClient(ctx, "runtime-agent "+path)
 		defer func() { observability.End(span, err) }()

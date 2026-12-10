@@ -971,6 +971,42 @@ func TestResourceAwareScaleExcludesEveryFastletOnPressuredNode(t *testing.T) {
 		"node pressure must remove sibling Fastlets from the same scaler view used by placement")
 }
 
+// TestResourceAwareScaleBackfillsACordonedNode is the scale-side half of
+// #282: a cordoned node's Fastlets leave the usable capacity view, so the
+// Pool asks for extra Fastlets elsewhere instead of believing the node's
+// idle slots can serve demand. The uncordoned control keeps the same two
+// Fastlets and does not ask for replacements.
+func TestResourceAwareScaleBackfillsACordonedNode(t *testing.T) {
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pods := []corev1.Pod{
+		*fastletPod("fastlet-cordoned", "uid-cordoned", "10.0.0.1"),
+		*fastletPod("fastlet-sibling", "uid-sibling", "10.0.0.2"),
+	}
+	cordoned := resourceAwareControllerFastlet("fastlet-cordoned", "uid-cordoned", 0, fastletapi.AdmissionStateBlocked, now)
+	cordoned.NodeName = "node-a"
+	cordoned.ResourceReceivedAt = now
+	cordoned.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeUnschedulable
+	sibling := resourceAwareControllerFastlet("fastlet-sibling", "uid-sibling", 0, fastletapi.AdmissionStateOpen, now)
+	sibling.NodeName = "node-a"
+	sibling.ResourceReceivedAt = now
+	observed := map[string]placement.FastletInfo{
+		"fastlet-cordoned/uid-cordoned": cordoned,
+		"fastlet-sibling/uid-sibling":   sibling,
+	}
+
+	blocked := placement.FreshHostMemoryPressureNodes([]placement.FastletInfo{cordoned, sibling}, now, placement.DefaultObservationStaleAfter)
+	require.NotEmpty(t, blocked, "a fresh cordon must fence the node")
+	snapshot := resourcePoolSnapshotForTest(pool, pods, poolDemand{observedAt: now, observedFastlets: observed, blockedNodes: blocked})
+	backfilled := snapshot.planCapacity(&SandboxPoolReconciler{}, nil).target
+	require.Equal(t, 3, backfilled,
+		"the cordoned node's Fastlets must leave the steady view so the Pool backfills elsewhere")
+
+	healthy := resourcePoolSnapshotForTest(pool, pods, poolDemand{observedAt: now, observedFastlets: observed})
+	require.Less(t, healthy.planCapacity(&SandboxPoolReconciler{}, nil).target, backfilled,
+		"without the cordon the same two idle Fastlets cover the Pool floor and need no replacements")
+}
+
 func TestResourceAwareScaleExcludesStartingFastletOnPressuredNode(t *testing.T) {
 	now := time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)
 	pool := resourceAwareScalingPool()
@@ -1075,6 +1111,133 @@ func TestResourceAwareScaleDownPrefersEmptyFastletOverPendingAssignment(t *testi
 	require.Len(t, plan.drain, 1)
 	require.Equal(t, "fastlet-b/uid-b", podIdentity(plan.drain[0]),
 		"prefer the empty Fastlet over one that already has a Sandbox assignment")
+}
+
+// TestResourceAwareScaleDownRetiresFencedNodeFirst is the resource-aware
+// planner half of #282: the drain batch retires an idle Fastlet on a fenced
+// (cordoned or host-pressured) node before a healthy sibling whose name would
+// otherwise sort first.
+func TestResourceAwareScaleDownRetiresFencedNodeFirst(t *testing.T) {
+	now := time.Date(2026, 10, 27, 9, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pool.Spec.MaxSandboxesPerPod = 4
+	pool.Spec.Capacity.BufferMin = 0
+	pool.Spec.Capacity.BufferMax = 0
+	healthy := fastletPod("fastlet-a", "uid-a", "10.0.0.1")
+	healthy.Spec.NodeName = "node-healthy"
+	fenced := fastletPod("fastlet-z", "uid-z", "10.0.0.2")
+	fenced.Spec.NodeName = "node-fenced"
+	pods := []corev1.Pod{*healthy, *fenced}
+	observed := make(map[string]placement.FastletInfo, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		info := resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, now)
+		info.Admission.Capacity = 4
+		info.ResourceReceivedAt = now
+		observed[podIdentity(pod)] = info
+	}
+	snapshot := resourcePoolSnapshotForTest(pool, pods, poolDemand{
+		observedAt: now, observedFastlets: observed,
+		blockedNodes: map[string]struct{}{"node-fenced": {}},
+	})
+	plan := snapshot.planCapacity(&SandboxPoolReconciler{}, nil)
+	require.Len(t, plan.drain, 1)
+	require.Equal(t, "fastlet-z/uid-z", podIdentity(plan.drain[0]),
+		"a fenced node is retired before the healthy sibling even though its name sorts last")
+}
+
+func TestResourceAwareDrainDoesNotFallbackPastExactCandidates(t *testing.T) {
+	pods := []*corev1.Pod{
+		fastletPod("fastlet-a", "uid-a", "10.0.0.1"),
+		fastletPod("fastlet-b", "uid-b", "10.0.0.2"),
+		fastletPod("fastlet-c", "uid-c", "10.0.0.3"),
+	}
+	selections := selectDrainTargets(
+		pods, 2, []string{"fastlet-b/uid-b"}, "desired-template", false, true, nil, nil,
+	)
+	require.Len(t, selections, 1)
+	require.Equal(t, "fastlet-b", selections[0].pod.Name)
+	require.Equal(t, placement.DrainReasonScaleDown, selections[0].reason)
+}
+
+// TestSelectDrainTargetsPrefersIdleFastletsOnFencedNodes is the scale-down
+// half of #282: lowering poolMax retires the cordoned node first instead of
+// spreading the drain over healthy siblings. Only idle Fastlets are preferred
+// (placement never evicts a running Sandbox).
+func TestSelectDrainTargetsPrefersIdleFastletsOnFencedNodes(t *testing.T) {
+	// The healthy Pod sorts first by name, so only the explicit fenced
+	// preference can pick the cordoned one.
+	cordonedIdle := fastletPod("fastlet-z-cordoned", "uid-cordoned", "10.0.0.1")
+	cordonedIdle.Spec.NodeName = "node-cordoned"
+	cordonedBusy := fastletPod("fastlet-m-cordoned-busy", "uid-cordoned-busy", "10.0.0.2")
+	cordonedBusy.Spec.NodeName = "node-cordoned"
+	healthyIdle := fastletPod("fastlet-a-healthy", "uid-healthy", "10.0.0.3")
+	healthyIdle.Spec.NodeName = "node-healthy"
+	available := []*corev1.Pod{healthyIdle, cordonedBusy, cordonedIdle}
+	active := map[string]int{podIdentity(cordonedBusy): 2}
+
+	selections := selectDrainTargets(
+		available, 1, nil, "desired-template", false, false, active,
+		map[string]struct{}{"node-cordoned": {}},
+	)
+	require.Len(t, selections, 1)
+	require.Equal(t, "fastlet-z-cordoned", selections[0].pod.Name)
+	require.Equal(t, placement.DrainReasonScaleDown, selections[0].reason)
+}
+
+// TestSelectDrainTargetsKeepsBusyFencedFastletsServing pins the "never evict"
+// rule: a cordoned node with only busy Fastlets drains the idle healthy one
+// instead, because the fenced Pod would not become empty quickly.
+func TestSelectDrainTargetsKeepsBusyFencedFastletsServing(t *testing.T) {
+	cordonedBusy := fastletPod("fastlet-cordoned-busy", "uid-cordoned-busy", "10.0.0.1")
+	cordonedBusy.Spec.NodeName = "node-cordoned"
+	healthyIdle := fastletPod("fastlet-healthy", "uid-healthy", "10.0.0.2")
+	healthyIdle.Spec.NodeName = "node-healthy"
+
+	selections := selectDrainTargets(
+		[]*corev1.Pod{cordonedBusy, healthyIdle}, 1, nil, "desired-template", false, false,
+		map[string]int{podIdentity(cordonedBusy): 1},
+		map[string]struct{}{"node-cordoned": {}},
+	)
+	require.Len(t, selections, 1)
+	require.Equal(t, "fastlet-healthy", selections[0].pod.Name)
+}
+
+// TestSelectDrainTargetsFencedPreferenceIsBoundedByTheRequestedCount keeps the
+// preference from over-draining a cordoned node in one pass.
+func TestSelectDrainTargetsFencedPreferenceIsBoundedByTheRequestedCount(t *testing.T) {
+	first := fastletPod("fastlet-fenced-a", "uid-fenced-a", "10.0.0.1")
+	first.Spec.NodeName = "node-cordoned"
+	second := fastletPod("fastlet-fenced-b", "uid-fenced-b", "10.0.0.2")
+	second.Spec.NodeName = "node-cordoned"
+	decoy := fastletPod("fastlet-a-decoy", "uid-decoy", "10.0.0.3")
+	decoy.Spec.NodeName = "node-healthy"
+
+	selections := selectDrainTargets(
+		[]*corev1.Pod{decoy, second, first}, 1, nil, "desired-template", false, false, nil,
+		map[string]struct{}{"node-cordoned": {}},
+	)
+	require.Len(t, selections, 1)
+	require.Equal(t, "fastlet-fenced-a", selections[0].pod.Name, "ties break by name for a stable drain order")
+}
+
+// TestResourceAwareDrainRetiresFencedNodeBeforePlannerCandidates documents the
+// deliberate exception to "never fall back past planner candidates": the
+// planner excludes a fenced Fastlet from removable capacity (it can take no
+// work), so the cordon retirement is the only way that node is ever drained.
+func TestResourceAwareDrainRetiresFencedNodeBeforePlannerCandidates(t *testing.T) {
+	fenced := fastletPod("fastlet-fenced", "uid-fenced", "10.0.0.1")
+	fenced.Spec.NodeName = "node-cordoned"
+	planned := fastletPod("fastlet-planned", "uid-planned", "10.0.0.2")
+	planned.Spec.NodeName = "node-healthy"
+
+	selections := selectDrainTargets(
+		[]*corev1.Pod{planned, fenced}, 1, []string{podIdentity(planned)}, "desired-template", false, true, nil,
+		map[string]struct{}{"node-cordoned": {}},
+	)
+	require.Len(t, selections, 1)
+	require.Equal(t, "fastlet-fenced", selections[0].pod.Name)
+	require.Equal(t, placement.DrainReasonScaleDown, selections[0].reason)
 }
 
 func TestPoolCapacityConditionReportsPoolMaxLimit(t *testing.T) {

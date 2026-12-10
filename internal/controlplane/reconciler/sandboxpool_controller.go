@@ -960,15 +960,12 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 	count := len(available) - int(plan.desiredPods)
 	scaleDown := count > 0 && !plan.waitingForUpgrade && len(plan.cancel) == 0
 	if scaleDown {
-		sort.Slice(available, func(i, j int) bool {
-			left, right := active[podIdentity(available[i])], active[podIdentity(available[j])]
-			if left != right {
-				return left < right
-			}
-			return available[i].Name < available[j].Name
-		})
-		for _, pod := range available[:min(count, len(available))] {
-			if err := r.startDrain(ctx, pod, placement.DrainReasonScaleDown); err != nil {
+		// A cordoned (or memory-fenced) node is under maintenance: the
+		// selection retires its idle Fastlets before any healthy sibling,
+		// so lowering poolMax empties that node first.
+		fenced := r.fencedNodes()
+		for _, selection := range selectDrainTargets(available, count, nil, "", false, false, active, fenced) {
+			if err := r.startDrain(ctx, selection.pod, selection.reason); err != nil {
 				return ctrl.Result{RequeueAfter: drainRequeue}, true, err
 			}
 		}
@@ -1048,6 +1045,127 @@ func (r *SandboxPoolReconciler) reconcileSlotBasedDrains( //nolint:gocognit,gocy
 		}
 	}
 	return ctrl.Result{RequeueAfter: drainRequeue}, true, nil
+}
+
+type drainTarget struct {
+	pod    *corev1.Pod
+	reason string
+}
+
+// fencedNodes returns the nodes whose Fastlets report a node-wide admission
+// fence (host memory pressure or a cordon). A fenced node cannot take new
+// Sandboxes, so it is the first node to retire when the Pool shrinks.
+func (r *SandboxPoolReconciler) fencedNodes() map[string]struct{} {
+	if r.Registry == nil {
+		return nil
+	}
+	return placement.FreshHostMemoryPressureNodes(
+		r.Registry.GetAllFastlets(), r.now(), placement.DefaultObservationStaleAfter,
+	)
+}
+
+func selectDrainTargets(
+	available []*corev1.Pod,
+	count int,
+	preferredScaleDown []string,
+	desiredPodHash string,
+	currentTemplateReady bool,
+	resourceAware bool,
+	active map[string]int,
+	fencedNodes map[string]struct{},
+) []drainTarget {
+	if count <= 0 {
+		return nil
+	}
+	selected := make(map[string]struct{}, count)
+	result := make([]drainTarget, 0, count)
+	appendTarget := func(pod *corev1.Pod, reason string) {
+		identity := podIdentity(pod)
+		if len(result) >= count {
+			return
+		}
+		if _, exists := selected[identity]; exists {
+			return
+		}
+		selected[identity] = struct{}{}
+		result = append(result, drainTarget{pod: pod, reason: reason})
+	}
+
+	appendFencedIdleTargets(available, active, fencedNodes, appendTarget)
+
+	if currentTemplateReady {
+		upgrade := make([]*corev1.Pod, 0, len(available))
+		for _, pod := range available {
+			if !fastletPodTemplateCurrent(pod, desiredPodHash) {
+				upgrade = append(upgrade, pod)
+			}
+		}
+		sort.Slice(upgrade, func(i, j int) bool {
+			left, right := active[podIdentity(upgrade[i])], active[podIdentity(upgrade[j])]
+			if left != right {
+				return left < right
+			}
+			return upgrade[i].Name < upgrade[j].Name
+		})
+		for _, pod := range upgrade {
+			appendTarget(pod, placement.DrainReasonPlannedUpgrade)
+		}
+	}
+
+	availableByIdentity := make(map[string]*corev1.Pod, len(available))
+	for _, pod := range available {
+		availableByIdentity[podIdentity(pod)] = pod
+	}
+	if resourceAware {
+		for _, identity := range preferredScaleDown {
+			if pod := availableByIdentity[identity]; pod != nil {
+				appendTarget(pod, placement.DrainReasonScaleDown)
+			}
+		}
+		return result
+	}
+
+	remaining := append([]*corev1.Pod(nil), available...)
+	sort.Slice(remaining, func(i, j int) bool {
+		left, right := active[podIdentity(remaining[i])], active[podIdentity(remaining[j])]
+		if left != right {
+			return left < right
+		}
+		return remaining[i].Name < remaining[j].Name
+	})
+	for _, pod := range remaining {
+		appendTarget(pod, placement.DrainReasonScaleDown)
+	}
+	return result
+}
+
+// appendFencedIdleTargets retires the idle Fastlets of a cordoned (or
+// memory-fenced) node first, so lowering poolMax empties that node before any
+// healthy sibling. A Fastlet with running Sandboxes is skipped: placement
+// never evicts a running Sandbox, and its drain would not become empty anyway.
+func appendFencedIdleTargets(
+	available []*corev1.Pod,
+	active map[string]int,
+	fencedNodes map[string]struct{},
+	appendTarget func(*corev1.Pod, string),
+) {
+	fencedIdle := make([]*corev1.Pod, 0, len(available))
+	for _, pod := range available {
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		if _, fenced := fencedNodes[pod.Spec.NodeName]; !fenced {
+			continue
+		}
+		if active[podIdentity(pod)] != 0 {
+			continue
+		}
+		fencedIdle = append(fencedIdle, pod)
+	}
+	sort.Slice(fencedIdle, func(i, j int) bool { return fencedIdle[i].Name < fencedIdle[j].Name })
+	for _, pod := range fencedIdle {
+		appendTarget(pod, placement.DrainReasonScaleDown)
+	}
 }
 
 func (r *SandboxPoolReconciler) startDrain(ctx context.Context, pod *corev1.Pod, reason string) error {

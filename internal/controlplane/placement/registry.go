@@ -823,8 +823,10 @@ func resourceBlockedNodes(slots []*fastletSlot, now time.Time, staleAfter time.D
 	return FreshHostMemoryPressureNodes(infos, now, staleAfter)
 }
 
-// FreshHostMemoryPressureNodes returns the host-wide pressure fence reported by
-// any fresh Fastlet observation, independent of Pool ownership.
+// FreshHostMemoryPressureNodes returns the host-wide admission fence reported
+// by any fresh Fastlet observation, independent of Pool ownership. The fence
+// is a node memory pressure verdict or a cordoned node (NODE_UNSCHEDULABLE):
+// both stop admission for every Fastlet on the node, not only the reporter.
 func FreshHostMemoryPressureNodes(infos []FastletInfo, now time.Time, staleAfter time.Duration) map[string]struct{} {
 	blocked := make(map[string]struct{})
 	for _, info := range infos {
@@ -841,10 +843,41 @@ func FreshHostMemoryPressureNodes(infos []FastletInfo, now time.Time, staleAfter
 func HasFreshHostMemoryPressure(info FastletInfo, now time.Time, staleAfter time.Duration) bool {
 	status := info.Admission.Resources
 	return info.NodeName != "" && status != nil && status.Version == "v2" &&
-		status.State == fastletapi.AdmissionStateBlocked &&
-		(status.Reason == fastletapi.AdmissionReasonHostMemoryPressure || status.Reason == fastletapi.AdmissionReasonNodeMemoryPressure) &&
+		nodeWideAdmissionFence(status) &&
 		!info.ResourceReceivedAt.IsZero() && now.Sub(info.ResourceReceivedAt) <= staleAfter &&
 		!info.LastHeartbeat.IsZero() && now.Sub(info.LastHeartbeat) <= staleAfter
+}
+
+// nodeWideAdmissionFence reports whether the published resource admission
+// state fences the whole node. A blocked memory/cordon verdict does; so does
+// the bounded-hold form of the cordon fence (UNKNOWN with
+// NODE_CORDON_UNOBSERVED), where the Fastlet kept rejecting admission but
+// lost its Node observation past the grace window. The latter must stay a
+// node-wide fence so pool capacity planning does not silently count a node
+// whose admission state is no longer observable.
+func nodeWideAdmissionFence(status *fastletapi.ResourceAdmissionStatus) bool {
+	switch status.State {
+	case fastletapi.AdmissionStateBlocked:
+		return nodeWideAdmissionFenceReason(status.Reason)
+	case fastletapi.AdmissionStateUnknown:
+		return status.Reason == fastletapi.AdmissionReasonNodeCordonUnobserved
+	}
+	return false
+}
+
+// nodeWideAdmissionFenceReason reports whether a blocked reason fences the
+// whole node instead of only the Fastlet that observed it.
+// NODE_MEMORY_PRESSURE is the pre-rename wire reason still sent by older
+// Fastlets during a rolling upgrade; NODE_UNSCHEDULABLE is the cordon fence
+// of a node under maintenance (#282).
+func nodeWideAdmissionFenceReason(reason fastletapi.AdmissionReason) bool {
+	switch reason {
+	case fastletapi.AdmissionReasonHostMemoryPressure,
+		fastletapi.AdmissionReasonNodeMemoryPressure,
+		fastletapi.AdmissionReasonNodeUnschedulable:
+		return true
+	}
+	return false
 }
 
 func resourceEligible(info FastletInfo, request CandidateRequest, staleAfter time.Duration) bool {

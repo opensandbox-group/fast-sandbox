@@ -4,8 +4,8 @@
 //
 // The served surface covers image lifecycle (PinImage / UnpinImage),
 // device leases (LeaseDevices / ReleaseDevices / ListLeases), node
-// capability reporting (Compatibility / Health), and artifact publication
-// (PublishImage).
+// capability reporting (Compatibility / Health / NodeCordon), and artifact
+// publication (PublishImage).
 package protocol
 
 import "time"
@@ -21,8 +21,20 @@ const (
 	RouteListLeases     = "/v1/list-leases"
 	RouteCompatibility  = "/v1/compatibility"
 	RouteHealth         = "/v1/health"
+	RouteNodeCordon     = "/v1/node-cordon"
 	RoutePublishImage   = "/v1/publish-image"
 )
+
+// NodeCordonResponse is the light cordon read: two booleans and no cache or
+// lease scan, so the Fastlet's admission observer can call it on every sample
+// without paying Health's cacheBytes() walk.
+type NodeCordonResponse struct {
+	// Observed is false when no Node read has succeeded (no reconciler, no
+	// node name, or the watch has not delivered yet).
+	Observed bool `json:"observed"`
+	// Cordoned is the last observed spec.unschedulable.
+	Cordoned bool `json:"cordoned"`
+}
 
 // Identity is the caller identity carried by every request. The server
 // rejects empty PodUID (403) and binds idempotency keys and leases to the
@@ -198,4 +210,9 @@ type HealthResponse struct {
 	// HostState is the readiness summary line ("3 checks: 2 pass, 1
 	// warn, 0 fail"), or "check pending" before the first pass.
 	HostState string `json:"hostState,omitempty"`
+	// HostUnschedulable reports the node's spec.unschedulable (kubectl
+	// cordon) as last observed by the node reconciler. Nil when no pass has
+	// read the Node yet or the readiness manager is not running, so a
+	// Fastlet reads "unknown" instead of assuming an uncordoned node.
+	HostUnschedulable *bool `json:"hostUnschedulable,omitempty"`
 }

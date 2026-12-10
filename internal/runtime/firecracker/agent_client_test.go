@@ -149,6 +149,40 @@ func TestAgentClientHealthNotOK(t *testing.T) {
 	require.NotErrorIs(t, err, errAgentUnreachable)
 }
 
+// TestAgentClientHostHealthCarriesTheNodeCordon decodes the field the
+// Fastlet admission fence depends on (#282).
+func TestAgentClientHostHealthCarriesTheNodeCordon(t *testing.T) {
+	server := newFakeAgentServer(t)
+	cordoned := true
+	server.responses[agentprotocol.RouteHealth] = func(writer http.ResponseWriter, _ []byte) {
+		_ = json.NewEncoder(writer).Encode(agentprotocol.HealthResponse{OK: true, HostUnschedulable: &cordoned})
+	}
+	client, err := NewAgentClient(server.socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+
+	health, err := client.HostHealth(context.Background())
+	require.NoError(t, err)
+	require.True(t, health.OK)
+	require.NotNil(t, health.HostUnschedulable)
+	require.True(t, *health.HostUnschedulable)
+}
+
+// TestAgentClientHostHealthWithoutNodeObservation keeps "unknown" distinct
+// from "uncordoned": an agent that does not run the node reconciler omits the
+// field, and the Fastlet must not read that as a healthy, schedulable node.
+func TestAgentClientHostHealthWithoutNodeObservation(t *testing.T) {
+	server := newFakeAgentServer(t)
+	server.responses[agentprotocol.RouteHealth] = func(writer http.ResponseWriter, _ []byte) {
+		_ = json.NewEncoder(writer).Encode(agentprotocol.HealthResponse{OK: true})
+	}
+	client, err := NewAgentClient(server.socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+
+	health, err := client.HostHealth(context.Background())
+	require.NoError(t, err)
+	require.Nil(t, health.HostUnschedulable, "an agent without the node reconciler reports no observation")
+}
+
 func TestAgentClientLeaseDevicesBuildsRequestFromSpec(t *testing.T) {
 	server := newFakeAgentServer(t)
 	server.responses[agentprotocol.RouteLeaseDevices] = func(writer http.ResponseWriter, _ []byte) {
