@@ -1861,9 +1861,141 @@ func TestResumeSandboxCandidateSwitchAbortsOnConcurrentPause(t *testing.T) {
 	var persisted apiv1alpha2.Sandbox
 	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
 	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+	require.Empty(t, persisted.Status.Placement.FastletName)
+	require.Equal(t, int64(2), persisted.Status.Placement.Attempt, "cleanup must persist consumed Attempt fence")
+	require.Equal(t, int64(3), persisted.Status.DataPlane.RouteGeneration, "cleanup must advance RouteGeneration fence")
 	env, envErr := assignment.AssignmentFromAnnotation(&persisted)
 	require.NoError(t, envErr)
 	require.Nil(t, env, "rejected candidate assignment annotation must be cleaned up after concurrent pause abort")
+}
+
+func TestResumeSandboxRollbackAdvancesFencesPreventingActionRetirementTrap(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-fence-rollback"}
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-fence-rollback", Namespace: "default", UID: types.UID("uid-fence-rollback"), Generation: 2},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+	sbx.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+	sbx.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+	sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimePublishing,
+		Generation: 1,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:       "ckpt-fence-rb",
+			ManifestRef:        "oci://registry.example/checkpoints/rb@sha256:rb1",
+			ArtifactDigest:     "sha256:rb1",
+			PublishState:       apiv1alpha2.CheckpointPublishStatePublishing,
+			FastletName:        "fastlet-a",
+			FastletPodUID:      "pod-a",
+			InstanceGeneration: 1,
+			AssignmentAttempt:  1,
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+	// First resume fails after Fastlet cleanup (retiring tuple (1, 2, 2)) with
+	// RejectedBeforeSideEffects, triggering rollbackRejectedResume.
+	fastlet.createFailure = &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Reason: fastletapi.AdmissionReasonSlotFull, Message: "slot full", Retryable: true},
+	}
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("sbx-fence-rollback", "default"),
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	var rolledBack apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &rolledBack))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, rolledBack.Spec.State)
+	require.Empty(t, rolledBack.Status.Placement.FastletName)
+	require.Equal(t, int64(2), rolledBack.Status.Placement.Attempt, "rollback must persist consumed Attempt=2")
+	require.Equal(t, int64(3), rolledBack.Status.DataPlane.RouteGeneration, "rollback must advance RouteGeneration to 3")
+	env, envErr := assignment.AssignmentFromAnnotation(&rolledBack)
+	require.NoError(t, envErr)
+	require.Nil(t, env)
+
+	// Second resume must advance strictly beyond the retired (1, 2, 2) tuple.
+	fastlet.createFailure = nil
+	resp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("sbx-fence-rollback", "default"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, resp.Sandbox.Runtime.State)
+
+	fastlet.mu.Lock()
+	require.Len(t, fastlet.createRequests, 2)
+	require.Equal(t, int64(2), fastlet.createRequests[0].Identity.AssignmentAttempt)
+	require.Equal(t, int64(2), fastlet.createRequests[0].Identity.RouteGeneration)
+	require.Equal(t, int64(3), fastlet.createRequests[1].Identity.AssignmentAttempt, "next resume must not reuse retired Attempt=2")
+	require.Equal(t, int64(3), fastlet.createRequests[1].Identity.RouteGeneration, "next resume must not reuse retired RouteGeneration=2")
+	fastlet.mu.Unlock()
+}
+
+func TestResumeSandboxCandidateSwitchWaitsForProjectionConvergence(t *testing.T) {
+	setupLaggingAccepted := func(t *testing.T, name string) (*Server, *countingUIDClient, types.NamespacedName, *acceptedResume, assignment.AssignmentEnvelope) {
+		t.Helper()
+		server, k8sClient, _, _ := newV2Server(t)
+		key := types.NamespacedName{Namespace: "default", Name: name}
+		candA := testCandidate("fastlet-a", "pod-a", "10.0.0.1")
+		candB := testCandidate("fastlet-b", "pod-b", "10.0.0.2")
+		candC := testCandidate("fastlet-c", "pod-c", "10.0.0.3")
+		envA, err := orchestration.AssignmentForCandidate(candA, 2, 1, 2, "inst-a")
+		require.NoError(t, err)
+		envB, err := orchestration.AssignmentForCandidate(candB, 3, 1, 3, "inst-b")
+		require.NoError(t, err)
+		envC, err := orchestration.AssignmentForCandidate(candC, 4, 1, 4, "inst-c")
+		require.NoError(t, err)
+
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID("uid-" + name), Generation: 3},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStateRunning},
+		}
+		require.NoError(t, assignment.SetAssignmentAnnotation(sbx, envB))
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		// Status still projects candidate A while AnnotationAssignment is already B -> ErrAssignmentProjectionConflict.
+		sbx.Status.Placement = envA.StatusPlacement()
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State:      apiv1alpha2.RuntimePaused,
+			Generation: envA.InstanceGeneration,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-proj",
+				ManifestRef:    "oci://registry.example/checkpoints/proj@sha256:p1",
+				ArtifactDigest: "sha256:p1",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		sbx.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: envA.RouteGeneration}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+
+		accepted := &acceptedResume{sandbox: sbx.DeepCopy(), assignment: envB}
+		return server, k8sClient, key, accepted, envC
+	}
+
+	t.Run("retries_until_projection_converges", func(t *testing.T) {
+		server, k8sClient, key, accepted, next := setupLaggingAccepted(t, "sbx-cas-proj-ok")
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			_, _ = assignment.ProjectAssignmentToStatus(context.Background(), k8sClient, key)
+		}()
+		updated, err := server.casResumeAssignment(context.Background(), accepted, next)
+		require.NoError(t, err)
+		gotEnv, envErr := assignment.AssignmentFromAnnotation(updated)
+		require.NoError(t, envErr)
+		require.Equal(t, next, *gotEnv)
+	})
+
+	t.Run("aborts_when_projection_wait_context_expires", func(t *testing.T) {
+		server, _, _, accepted, next := setupLaggingAccepted(t, "sbx-cas-proj-timeout")
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
+		defer cancel()
+		_, err := server.casResumeAssignment(ctx, accepted, next)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }
 
 func TestResumeSandboxRejectsExpiredSandbox(t *testing.T) {

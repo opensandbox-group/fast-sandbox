@@ -128,31 +128,31 @@ func checkpointPublishLossSuperseded(sandbox, current *apiv1alpha2.Sandbox) bool
 		current.Status.Runtime.Checkpoint.CheckpointID != sandbox.Status.Runtime.Checkpoint.CheckpointID
 }
 
-func (r *SandboxReconciler) markCheckpointPublishLost(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, message string) error {
+func (r *SandboxReconciler) markCheckpointPublishLost(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, message string) (ctrl.Result, error) {
 	if message == "" {
 		message = "Producing Fastlet lost the publishing checkpoint before upload completed"
 	}
 	key := client.ObjectKeyFromObject(sandbox)
 	if orchestrator != nil && orchestrator.FastPathResumeActive(key) {
-		return nil
+		return ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
 	}
 	durable := r.durableClient(orchestrator)
 	var fresh apiv1alpha2.Sandbox
 	if err := durable.Get(ctx, key, &fresh); err != nil {
-		return client.IgnoreNotFound(err)
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if checkpointPublishLossSuperseded(sandbox, &fresh) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 	envelope, envErr := assignment.AssignmentFromAnnotation(&fresh)
 	if envErr == nil && (envelope != nil || fresh.Status.Placement.FastletName != "") {
 		cleared, clearErr := orchestrator.ClearAssignment(ctx, &fresh, false)
 		if clearErr != nil {
-			return clearErr
+			return ctrl.Result{}, clearErr
 		}
 		fresh = *cleared
 	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := durable.Get(ctx, key, &current); err != nil {
 			return client.IgnoreNotFound(err)
@@ -350,7 +350,7 @@ func (r *SandboxReconciler) handlePublishingCheckpointLoss(
 			return ctrl.Result{Requeue: true}, nil
 		}
 	}
-	return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMessage)
+	return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMessage)
 }
 
 func redactRemoteProbeError(err error) string {
@@ -711,7 +711,7 @@ func (r *SandboxReconciler) reconcilePublishingPause(ctx context.Context, orches
 	}
 	checkpoint := sandbox.Status.Runtime.Checkpoint
 	if checkpoint == nil {
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, "Sandbox is in Publishing without a recorded checkpoint")
+		return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, "Sandbox is in Publishing without a recorded checkpoint")
 	}
 	if !isPublishingCheckpoint(checkpoint) {
 		return r.finalizePublishedPause(ctx, orchestrator, sandbox, checkpoint, nil)

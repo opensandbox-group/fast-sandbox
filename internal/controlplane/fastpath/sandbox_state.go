@@ -1426,27 +1426,81 @@ func (s *Server) validateResumeCandidateSwitch(current *apiv1alpha2.Sandbox, acc
 	return nil
 }
 
-// cleanupSupersededRejectedResumeAssignment removes the proven-rejected
-// candidate's unprojected assignment annotation when a concurrent pause
-// supersedes a fallback switch, so the Paused Sandbox is not left with an
-// orphaned assignment annotation.
+// persistConsumedResumeFences durably records the consumed Attempt and next
+// RouteGeneration in status before removing a rejected or superseded
+// AnnotationAssignment. Fastlet's Action Manager retires (InstanceGeneration,
+// Attempt, RouteGeneration) on create cleanup even when returning
+// RejectedBeforeSideEffects, so omitting this write would cause the next
+// resume to reuse a retired tuple and fail permanently with
+// ErrorGenerationFenced.
+func (s *Server) persistConsumedResumeFences(
+	ctx context.Context,
+	accepted *acceptedResume,
+	validate func(*apiv1alpha2.Sandbox) bool,
+) (bool, error) {
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	proceed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				proceed = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != accepted.sandbox.UID || current.DeletionTimestamp != nil ||
+			current.Status.Placement.FastletName != "" ||
+			!resumeAssignmentMatches(&current, accepted.assignment) ||
+			(validate != nil && !validate(&current)) {
+			proceed = false
+			return nil
+		}
+		wantAttempt := max(current.Status.Placement.Attempt, accepted.assignment.Attempt)
+		wantGeneration := max(current.Status.Runtime.Generation, accepted.assignment.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
+		wantRouteGen := max(current.Status.DataPlane.RouteGeneration, accepted.assignment.RouteGeneration+1)
+		if current.Status.Placement.Attempt == wantAttempt &&
+			current.Status.Runtime.Generation == wantGeneration &&
+			current.Status.DataPlane.RouteGeneration == wantRouteGen {
+			proceed = true
+			return nil
+		}
+		before := current.DeepCopy()
+		current.Status.Placement.Attempt = wantAttempt
+		current.Status.Runtime.Generation = wantGeneration
+		current.Status.DataPlane.RouteGeneration = wantRouteGen
+		if err := s.K8sClient.Status().Patch(ctx, &current, client.MergeFrom(before)); err != nil {
+			return err
+		}
+		proceed = true
+		return nil
+	})
+	return proceed, err
+}
+
+// cleanupSupersededRejectedResumeAssignment persists consumed fences and
+// removes the proven-rejected candidate's unprojected assignment annotation
+// when a concurrent pause supersedes a fallback switch, so the Paused Sandbox
+// is not left with an orphaned assignment annotation or retired fence tuple.
 func (s *Server) cleanupSupersededRejectedResumeAssignment(ctx context.Context, accepted *acceptedResume, switchErr error) {
 	if status.Code(switchErr) != codes.Aborted && status.Code(switchErr) != codes.FailedPrecondition {
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	proceed, fenceErr := s.persistConsumedResumeFences(cleanupCtx, accepted, func(current *apiv1alpha2.Sandbox) bool {
+		return current.Spec.State == apiv1alpha2.SandboxStatePaused
+	})
+	if fenceErr != nil {
+		klog.FromContext(ctx).V(2).Info("fence persistence for rejected resume assignment deferred", "sandbox", accepted.sandbox.Name, "err", fenceErr)
+		return
+	}
+	if !proceed {
+		return
+	}
 	key := client.ObjectKeyFromObject(accepted.sandbox)
-	var current apiv1alpha2.Sandbox
-	if err := s.K8sClient.Get(cleanupCtx, key, &current); err != nil {
-		return
-	}
-	if current.UID != accepted.sandbox.UID || current.Status.Placement.FastletName != "" ||
-		current.Spec.State != apiv1alpha2.SandboxStatePaused || !resumeAssignmentMatches(&current, accepted.assignment) {
-		return
-	}
 	if _, _, err := assignment.RemoveAssignmentAnnotation(cleanupCtx, s.K8sClient, key, accepted.assignment); err != nil {
-		klog.FromContext(ctx).V(2).Info("cleanup of rejected resume assignment deferred", "sandbox", current.Name, "err", err)
+		klog.FromContext(ctx).V(2).Info("cleanup of rejected resume assignment deferred", "sandbox", accepted.sandbox.Name, "err", err)
 	}
 }
 
@@ -1455,13 +1509,23 @@ func resumeAssignmentMatches(current *apiv1alpha2.Sandbox, expected assignment.A
 	return err == nil && envelope != nil && *envelope == expected
 }
 
-// rollbackRejectedResume reverts spec.state=Paused and removes the uncommitted
-// assignment annotation when every attempted Fastlet proved it performed no
-// runtime side effects. Fenced by UID, generation, exact assignment envelope,
-// and empty status.placement so concurrent updates are never clobbered.
+// rollbackRejectedResume persists consumed fences, reverts spec.state=Paused,
+// and removes the uncommitted assignment annotation when every attempted
+// Fastlet proved it performed no runtime side effects. Fenced by UID,
+// generation, exact assignment envelope, and empty status.placement so
+// concurrent updates are never clobbered.
 func (s *Server) rollbackRejectedResume(ctx context.Context, accepted *acceptedResume, rejection error) error {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	proceed, fenceErr := s.persistConsumedResumeFences(rollbackCtx, accepted, func(current *apiv1alpha2.Sandbox) bool {
+		return current.Generation == accepted.sandbox.Generation && current.Spec.State == apiv1alpha2.SandboxStateRunning
+	})
+	if fenceErr != nil {
+		return status.Errorf(codes.Unavailable, "resume rejected and fence persistence failed: rejection=%v rollback=%v", rejection, fenceErr)
+	}
+	if !proceed {
+		return nil
+	}
 	key := client.ObjectKeyFromObject(accepted.sandbox)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox

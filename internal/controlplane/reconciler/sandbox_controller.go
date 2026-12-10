@@ -352,7 +352,7 @@ func (r *SandboxReconciler) handleEnsureAffinityRejection(ctx context.Context, o
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			assigned = probed
 			publishingResume = false
@@ -402,7 +402,7 @@ func (r *SandboxReconciler) handlePublishingLocalArtifactUnavailable(ctx context
 	case publishingProbePromoted:
 		return ctrl.Result{Requeue: true}, nil
 	case publishingProbeLost:
-		return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+		return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 	}
 	lost, podErr := r.checkpointPodLost(ctx, assigned)
 	if podErr != nil {
@@ -439,7 +439,7 @@ func (r *SandboxReconciler) handleEnsurePodLost(ctx context.Context, orchestrato
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
 		case publishingProbePromoted:
 			sandbox = probed
 		default:
@@ -462,7 +462,7 @@ func (r *SandboxReconciler) handleEnsureAssignedUnavailable(ctx context.Context,
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -499,7 +499,7 @@ func (r *SandboxReconciler) handleEnsureExplicitReschedule(ctx context.Context, 
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, assigned, lostMsg)
 		case publishingProbePromoted:
 			assigned = probed
 			publishingResume = false
@@ -604,7 +604,7 @@ func (r *SandboxReconciler) reconcileEnsure(ctx context.Context, orchestrator *o
 		}
 		switch outcome {
 		case publishingProbeLost:
-			return ctrl.Result{}, r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
+			return r.markCheckpointPublishLost(ctx, orchestrator, sandbox, lostMsg)
 		case publishingProbePromoted:
 			sandbox = probed
 		}
@@ -1103,34 +1103,90 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 }
 
 func (r *SandboxReconciler) reconcileExpiration(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+	durable := r.durableClient(orchestrator)
+	key := client.ObjectKeyFromObject(sandbox)
+	var fresh apiv1alpha2.Sandbox
+	if err := durable.Get(ctx, key, &fresh); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if fresh.UID != sandbox.UID || fresh.DeletionTimestamp != nil || !expirationPending(&fresh, r.now()) {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	sandbox = &fresh
 	var prevPublishing *apiv1alpha2.CheckpointStatus
 	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
 		prevPublishing = sandbox.Status.Runtime.Checkpoint.DeepCopy()
 	}
-	done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
-	if err != nil || !done {
-		return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+	envelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
+	if envErr != nil {
+		return ctrl.Result{}, envErr
 	}
-	if sandbox.Status.Placement.FastletName != "" {
+	if envelope != nil || sandbox.Status.Placement.FastletName != "" {
+		done, err := r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
+		if err != nil || !done {
+			return ctrl.Result{RequeueAfter: DeletionPollInterval}, err
+		}
 		cleared, err := orchestrator.ClearAssignment(ctx, sandbox, true)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		sandbox = cleared
 	}
-	err = r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-		// An expired Sandbox is terminal: a recorded checkpoint cannot be
-		// resumed any more. Store objects stay for store-lifecycle GC.
-		status.Runtime.Checkpoint = nil
-		status.Runtime.PauseAttempt = 0
-		setControllerStates(status, apiv1alpha2.RuntimeStopped, apiv1alpha2.DataPlaneUnavailable, "Sandbox desired lifetime expired")
-		setSandboxReadyCondition(status, sandbox.Generation, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
-		setSandboxSuspendedCondition(status, sandbox.Generation, false, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
-	})
-	if err == nil && prevPublishing != nil {
+	committed, err := r.commitExpirationStatus(ctx, durable, sandbox)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !committed {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if prevPublishing != nil {
 		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)
 	}
-	return ctrl.Result{}, err
+	return ctrl.Result{}, nil
+}
+
+// commitExpirationStatus marks a Sandbox terminally Stopped only while no
+// durable assignment exists on the live object, preventing an expiration pass
+// from stranding an unprojected FastPath Create or Resume assignment.
+func (r *SandboxReconciler) commitExpirationStatus(ctx context.Context, durable client.Client, sandbox *apiv1alpha2.Sandbox) (bool, error) {
+	key := client.ObjectKeyFromObject(sandbox)
+	committed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := durable.Get(ctx, key, &current); err != nil {
+			if apierrors.IsNotFound(err) {
+				committed = false
+				return nil
+			}
+			return err
+		}
+		if current.UID != sandbox.UID || current.DeletionTimestamp != nil || !expirationPending(&current, r.now()) {
+			committed = false
+			return nil
+		}
+		envelope, envErr := assignment.AssignmentFromAnnotation(&current)
+		if envErr != nil {
+			return envErr
+		}
+		if envelope != nil || current.Status.Placement.FastletName != "" {
+			committed = false
+			return nil
+		}
+		// An expired Sandbox is terminal: a recorded checkpoint cannot be
+		// resumed any more. Store objects stay for store-lifecycle GC.
+		current.Status.Runtime.Checkpoint = nil
+		current.Status.Runtime.PauseAttempt = 0
+		setControllerStates(&current.Status, apiv1alpha2.RuntimeStopped, apiv1alpha2.DataPlaneUnavailable, "Sandbox desired lifetime expired")
+		setSandboxReadyCondition(&current.Status, current.Generation, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
+		setSandboxSuspendedCondition(&current.Status, current.Generation, false, orchestration.ReasonExpired, "Sandbox desired lifetime expired")
+		current.Status.ObservedGeneration = current.Generation
+		if err := durable.Status().Update(ctx, &current); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
 }
 
 func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
