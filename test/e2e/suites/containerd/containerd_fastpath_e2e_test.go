@@ -29,6 +29,7 @@ import (
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	dataplane "fast-sandbox/internal/dataplane/contract"
 	"fast-sandbox/pkg/sandboxclient"
 	e2eenv "fast-sandbox/test/e2e/env"
 	"fast-sandbox/test/e2e/support/fixtures"
@@ -40,13 +41,6 @@ const (
 	httpTestPort        = 8080
 )
 
-// TestContainerdFastPathFullLifecycleAndFencing verifies the complete containerd
-// runtime end-to-end surface driven through FastPath: pool discovery & warm image
-// inventory, idempotent CreateSandbox with ResourceAware limits, real containerd
-// cgroup v2 enforcement on the Kind node, Get/List/Diagnostics fencing, central
-// SandboxProxy + OpenSandbox Execd data plane, UpdateSandbox metadata & reset
-// replacement, deterministic rejection of unsupported snapshot/pause/resume RPCs,
-// and verified DeleteSandbox cleanup down to containerd containers and tasks.
 func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 	suiteenv.RequireBasic(t)
 
@@ -75,7 +69,6 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			proxyBase, closeProxy := startSandboxProxy(ctx, t)
 			defer closeProxy()
 
-			// 1. FastPath GetPool / ListPools expose containerd runtime metadata, execd component, and cached warm image.
 			waitForPoolWarmImageViaFastPath(ctx, t, fastPath, namespace, pool.Name, containerdTestImage)
 			listPoolsResp, err := fastPath.ListPools(ctx, &fastpathv2.ListPoolsRequest{Namespace: namespace})
 			if err != nil {
@@ -94,7 +87,6 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 				t.Fatalf("ListPools did not include %s/%s", namespace, pool.Name)
 			}
 
-			// 2. CreateSandbox via FastPath with custom ResourceAware limits, env, workingDir, metadata, and HTTP server.
 			reqID := namespace + "-primary"
 			createReq := &fastpathv2.CreateSandboxRequest{
 				RequestId:  reqID,
@@ -121,7 +113,6 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 				t.Fatalf("CreateSandbox CREATE_COMPLETION_READY returned non-ready sandbox: %+v", sbInfo)
 			}
 
-			// 3. Idempotent replay returns identical UID & generation; conflicting request_id is rejected.
 			replayCtx, cancelReplay := context.WithTimeout(ctx, 30*time.Second)
 			replayResp, err := fastPath.CreateSandbox(replayCtx, createReq)
 			cancelReplay()
@@ -139,13 +130,11 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 				t.Fatal("expected conflicting request_id replay to fail")
 			}
 
-			// 4. Verify real containerd task and cgroup v2 limits directly on the Kind node.
 			assigned := waitForSandboxReadyCR(ctx, t, fixture, namespace, sbName)
 			nodeName := fastletNodeName(ctx, t, k8sClient, namespace, assigned.Status.Placement.FastletName)
 			initialPID := assertContainerdTaskAndCgroupLimits(ctx, t, nodeName, sbUID, "20000 100000", "134217728", "128")
 			t.Logf("verified real containerd task pid=%s and cgroup limits on node %s", initialPID, nodeName)
 
-			// 5. Verify GetSandbox, ListSandboxes (metadata filter), and GetSandboxDiagnostics via FastPath.
 			getResp, err := fastPath.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
 				Sandbox: &fastpathv2.SandboxReference{
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
@@ -197,18 +186,15 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 					diagResp.GetFastletReachable(), diagResp.GetRuntimeInstanceId(), diagResp.GetFastletError())
 			}
 
-			// 6. Verify SandboxProxy data plane (port route + env/workingDir + negative auth) AND OpenSandbox Execd protocol.
 			portAccess := resolvePortEndpoint(ctx, t, fastPath, namespace, sbName, sbUID, httpTestPort)
 			assertProxyGET(ctx, t, proxyBase, portAccess, "/", "containerd-v1|fastpath-containerd|/tmp")
 			assertProxyMissingHeadersRejected(ctx, t, proxyBase, portAccess)
 			assertExecdWorkloadAndFiles(ctx, t, fastPath, proxyBase, namespace, sbName, "execd-ok|dns-ok")
 
-			// 7. Verify unsupported containerd snapshot/pause/resume RPCs fail deterministically without harming the sandbox.
 			assertUnsupportedContainerdOpsRejected(ctx, t, fastPath, namespace, sbName, sbUID)
 			assertProxyGET(ctx, t, proxyBase, portAccess, "/", "containerd-v1|fastpath-containerd|/tmp")
 
-			// 8. Verify UpdateSandbox CAS fencing, metadata mutation, and ResetRevision runtime replacement.
-			// Re-read current generation after step 7 because a rejected PauseSandbox
+			// Re-read current generation after the rejected PauseSandbox, which
 			// currently persists and rolls back spec.state (incrementing metadata.generation).
 			preUpdateResp, err := fastPath.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
 				Sandbox: &fastpathv2.SandboxReference{
@@ -267,7 +253,6 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 				t.Fatalf("UpdateSandbox ResetRevision: %v", err)
 			}
 
-			// Wait for new route generation and confirm containerd replaced the underlying task PID.
 			var newAccess *fastpathv2.ResolveEndpointResponse
 			waitForCondition(t, 2*time.Minute, "new route generation after ResetRevision", func() (bool, error) {
 				resp, resolveErr := fastPath.ResolveEndpoint(ctx, &fastpathv2.ResolveEndpointRequest{
@@ -290,11 +275,12 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			if resetPID == initialPID {
 				t.Fatalf("expected ResetRevision to replace containerd task PID, still %s", resetPID)
 			}
-			assertProxyRejected(ctx, t, proxyBase, portAccess)
+			// Prove the replacement route serves traffic first so stale-credential
+			// rejection cannot be masked by a transient 502/503 during reset convergence.
 			assertProxyGET(ctx, t, proxyBase, newAccess, "/", "containerd-v1|fastpath-containerd|/tmp")
+			assertProxyCredentialRejected(ctx, t, proxyBase, portAccess)
 			assertExecdWorkloadAndFiles(ctx, t, fastPath, proxyBase, namespace, sbName, "execd-ok|dns-ok")
 
-			// 9. Verify DeleteSandbox expected_uid fencing and complete removal down to containerd.
 			if _, err := fastPath.DeleteSandbox(ctx, &fastpathv2.DeleteRequest{
 				Sandbox: &fastpathv2.SandboxReference{
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
@@ -314,7 +300,7 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 				t.Fatalf("DeleteSandbox: %v", err)
 			}
 			waitForSandboxDeletedViaFastPath(ctx, t, fastPath, namespace, sbName)
-			assertProxyRejected(ctx, t, proxyBase, newAccess)
+			assertProxyRouteDeleted(ctx, t, proxyBase, newAccess)
 			assertContainerdAbsent(ctx, t, nodeName, sbUID)
 
 			return ctx
@@ -324,11 +310,6 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 	testSuite.Env().Test(t, feature)
 }
 
-// TestContainerdFastPathRestartRecoveryAndForceKill verifies that:
-//  1. Killing the Fastlet process inside its Pod preserves the running containerd
-//     sandbox (same PID) and restores FastPath + SandboxProxy + Execd traffic;
-//  2. Deleting a SIGTERM-ignoring workload via FastPath escalates to SIGKILL and
-//     removes the containerd container and task completely.
 func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 	suiteenv.RequireBasic(t)
 
@@ -357,7 +338,6 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 			proxyBase, closeProxy := startSandboxProxy(ctx, t)
 			defer closeProxy()
 
-			// Part 1: Fastlet process restart survival.
 			createdResp := createSandboxWhenFastletEligible(ctx, t, fastPath, &fastpathv2.CreateSandboxRequest{
 				RequestId:  namespace + "-survive",
 				Namespace:  namespace,
@@ -381,7 +361,6 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 			_, _ = runKubectl(ctx, "exec", "-n", namespace, fastletPodName, "-c", "fastlet", "--", "kill", "1")
 			waitForFastletContainerRestart(ctx, t, k8sClient, namespace, fastletPodName, fastletPodUID, initialRestarts)
 
-			// Same containerd PID must survive restart, and FastPath + Proxy + Execd must stay operational.
 			afterPID := assertContainerdTaskRunning(ctx, t, nodeName, surviveUID)
 			if afterPID != beforePID {
 				t.Fatalf("containerd task PID changed across Fastlet restart: before=%s after=%s", beforePID, afterPID)
@@ -401,19 +380,36 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 			waitForSandboxDeletedViaFastPath(ctx, t, fastPath, namespace, surviveName)
 			assertContainerdAbsent(ctx, t, nodeName, surviveUID)
 
-			// Part 2: SIGTERM-ignoring workload force-kill through FastPath DeleteSandbox.
+			// Use a pool without InfraComponents so the TERM-ignoring shell runs
+			// directly as container PID 1 instead of under sandbox-init (which would
+			// kill children after 5s before containerd's 10s waitStopTimeout fires).
+			unwrappedPool := containerdUnwrappedPool(namespace, "containerd-sigkill-pool")
+			if _, err := fixture.CreateSandboxPool(ctx, namespace, unwrappedPool); err != nil {
+				t.Fatalf("create unwrapped Pool: %v", err)
+			}
+			unwrappedWaitCtx, cancelUnwrapped := context.WithTimeout(ctx, 3*time.Minute)
+			defer cancelUnwrapped()
+			if _, err := fixture.WaitForReadyFastletPods(unwrappedWaitCtx, types.NamespacedName{Namespace: namespace, Name: unwrappedPool.Name}, 1); err != nil {
+				t.Fatalf("wait for unwrapped Fastlet Pod: %v", err)
+			}
+
 			trapResp := createSandboxWhenFastletEligible(ctx, t, fastPath, &fastpathv2.CreateSandboxRequest{
 				RequestId:  namespace + "-sigkill",
 				Namespace:  namespace,
-				PoolRef:    pool.Name,
+				PoolRef:    unwrappedPool.Name,
 				Image:      containerdTestImage,
-				Command:    []string{"/bin/sh", "-c", "trap '' TERM; while true; do sleep 1; done"},
+				Command:    []string{"/bin/sh", "-c", "trap '' TERM; printf 'TRAP_READY\\n'; while true; do sleep 1; done"},
 				Completion: fastpathv2.CreateCompletion_CREATE_COMPLETION_RUNTIME_READY,
 			})
 			trapName := trapResp.GetSandbox().GetIdentity().GetName()
 			trapUID := trapResp.GetSandbox().GetIdentity().GetUid()
-			assertContainerdTaskRunning(ctx, t, nodeName, trapUID)
+			trapCR := waitForSandboxRuntimeReadyCR(ctx, t, fixture, namespace, trapName)
+			trapFastletPod := trapCR.Status.Placement.FastletName
+			trapNode := fastletNodeName(ctx, t, k8sClient, namespace, trapFastletPod)
+			waitForFastletSandboxLog(ctx, t, namespace, trapFastletPod, trapUID, "TRAP_READY")
+			assertContainerdTaskRunning(ctx, t, trapNode, trapUID)
 
+			deleteStarted := time.Now()
 			if _, err := fastPath.DeleteSandbox(ctx, &fastpathv2.DeleteRequest{
 				Sandbox: &fastpathv2.SandboxReference{
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: trapName},
@@ -423,13 +419,44 @@ func TestContainerdFastPathRestartRecoveryAndForceKill(t *testing.T) {
 				t.Fatalf("DeleteSandbox sigkill: %v", err)
 			}
 			waitForSandboxDeletedViaFastPath(ctx, t, fastPath, namespace, trapName)
-			assertContainerdAbsent(ctx, t, nodeName, trapUID)
+			if elapsed := time.Since(deleteStarted); elapsed < 9*time.Second {
+				t.Fatalf("DeleteSandbox completed in %v, expected containerd 10s waitStopTimeout before SIGKILL escalation", elapsed)
+			}
+			assertContainerdAbsent(ctx, t, trapNode, trapUID)
 
 			return ctx
 		}).
 		Feature()
 
 	testSuite.Env().Test(t, feature)
+}
+
+func containerdUnwrappedPool(namespace, name string) *apiv1alpha2.SandboxPool {
+	return &apiv1alpha2.SandboxPool{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: apiv1alpha2.GroupVersion.String(),
+			Kind:       "SandboxPool",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+		},
+		Spec: apiv1alpha2.SandboxPoolSpec{
+			Capacity:           apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1},
+			MaxSandboxesPerPod: 2,
+			Runtime:            apiv1alpha2.RuntimeContainer,
+			SandboxResources:   suiteenv.SmallSandboxResourceProfile(),
+			FastletTemplate: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:            "fastlet",
+						Image:           suiteenv.FastletImage(),
+						ImagePullPolicy: corev1.PullIfNotPresent,
+					}},
+				},
+			},
+		},
+	}
 }
 
 func containerdResourceAwarePool(namespace, name string) *apiv1alpha2.SandboxPool {
@@ -566,6 +593,32 @@ func waitForPoolWarmImageViaFastPath(ctx context.Context, t *testing.T, fastPath
 			}
 		}
 		return false, nil
+	})
+}
+
+func waitForSandboxRuntimeReadyCR(ctx context.Context, t *testing.T, fixture *fixtures.FixtureClient, namespace, name string) *apiv1alpha2.Sandbox {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	sb, err := fixture.WaitForSandbox(waitCtx, types.NamespacedName{Namespace: namespace, Name: name}, func(current *apiv1alpha2.Sandbox) bool {
+		return current.Status.Placement.FastletName != "" &&
+			current.Status.Runtime.State == apiv1alpha2.RuntimeReady
+	})
+	if err != nil {
+		t.Fatalf("wait for Sandbox %s/%s RuntimeReady: %v", namespace, name, err)
+	}
+	return sb
+}
+
+func waitForFastletSandboxLog(ctx context.Context, t *testing.T, namespace, fastletPod, sandboxUID, substr string) {
+	t.Helper()
+	logPath := "/var/log/fast-sandbox/" + sandboxUID + ".log"
+	waitForCondition(t, 30*time.Second, fmt.Sprintf("sandbox log %s containing %q", logPath, substr), func() (bool, error) {
+		output, err := runKubectl(ctx, "exec", "-n", namespace, fastletPod, "-c", "fastlet", "--", "cat", logPath)
+		if err != nil {
+			return false, err
+		}
+		return strings.Contains(output, substr), nil
 	})
 }
 
@@ -731,14 +784,24 @@ func assertProxyMissingHeadersRejected(ctx context.Context, t *testing.T, proxyB
 	}
 }
 
-func assertProxyRejected(ctx context.Context, t *testing.T, proxyBase string, access *fastpathv2.ResolveEndpointResponse) {
+func assertProxyCredentialRejected(ctx context.Context, t *testing.T, proxyBase string, access *fastpathv2.ResolveEndpointResponse) {
+	t.Helper()
+	assertProxyErrorStatus(ctx, t, proxyBase, access, http.StatusForbidden, dataplane.ProxyErrorCredentialRejected)
+}
+
+func assertProxyRouteDeleted(ctx context.Context, t *testing.T, proxyBase string, access *fastpathv2.ResolveEndpointResponse) {
+	t.Helper()
+	assertProxyErrorStatus(ctx, t, proxyBase, access, http.StatusNotFound, dataplane.ProxyErrorRouteUnavailable)
+}
+
+func assertProxyErrorStatus(ctx context.Context, t *testing.T, proxyBase string, access *fastpathv2.ResolveEndpointResponse, wantStatus int, wantProxyErr string) {
 	t.Helper()
 	targetURL, err := buildProxyURL(proxyBase, access.GetProxyEndpoint(), "/")
 	if err != nil {
 		t.Fatalf("build proxy URL: %v", err)
 	}
 	httpClient := &http.Client{Timeout: 5 * time.Second}
-	waitForCondition(t, 45*time.Second, fmt.Sprintf("stale proxy route %s rejected", targetURL), func() (bool, error) {
+	waitForCondition(t, 45*time.Second, fmt.Sprintf("proxy route %s -> %d (%s)", targetURL, wantStatus, wantProxyErr), func() (bool, error) {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if reqErr != nil {
 			return false, reqErr
@@ -750,8 +813,12 @@ func assertProxyRejected(ctx context.Context, t *testing.T, proxyBase string, ac
 		if doErr != nil {
 			return false, doErr
 		}
+		proxyErr := resp.Header.Get(dataplane.HeaderProxyError)
 		_ = resp.Body.Close()
-		return resp.StatusCode >= 400, nil
+		if resp.StatusCode == wantStatus && proxyErr == wantProxyErr {
+			return true, nil
+		}
+		return false, fmt.Errorf("status=%d %s=%q", resp.StatusCode, dataplane.HeaderProxyError, proxyErr)
 	})
 }
 

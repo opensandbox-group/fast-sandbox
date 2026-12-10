@@ -796,6 +796,41 @@ func TestManagerEnsureSkipsProvisioningWhenConfigured(t *testing.T) {
 	assertCommand(t, runner.commands, "kubectl", "config", "use-context", "kind-fsb-e2e-basic")
 }
 
+func TestRequireCachedProfileReselectsKubeContext(t *testing.T) {
+	t.Setenv(skipEnsureEnvVar, "1")
+	requiredEnvMu.Lock()
+	saved := requiredEnvByProf
+	requiredEnvByProf = map[Profile]*Manager{}
+	requiredEnvMu.Unlock()
+	t.Cleanup(func() {
+		requiredEnvMu.Lock()
+		requiredEnvByProf = saved
+		requiredEnvMu.Unlock()
+	})
+
+	runner := &fakeRunner{outputs: map[string]string{}, errs: map[string]error{}}
+	opts := []Option{WithRunner(runner), WithRootDir("/repo"), WithHostOS("linux")}
+
+	requireWithOptions(t, ProfileGVisor, opts...)
+	requireWithOptions(t, ProfileBasic, opts...)
+	requireWithOptions(t, ProfileGVisor, opts...)
+
+	if len(runner.commands) != 3 {
+		t.Fatalf("expected 3 context selections across interleaved Require calls, got %#v", runner.commands)
+	}
+	want := []string{
+		commandKey("kubectl", "config", "use-context", "kind-fsb-e2e-gvisor"),
+		commandKey("kubectl", "config", "use-context", "kind-fsb-e2e-basic"),
+		commandKey("kubectl", "config", "use-context", "kind-fsb-e2e-gvisor"),
+	}
+	for i, wantCmd := range want {
+		gotCmd := commandKey(runner.commands[i].name, runner.commands[i].args...)
+		if gotCmd != wantCmd {
+			t.Fatalf("command[%d] = %q, want %q", i, gotCmd, wantCmd)
+		}
+	}
+}
+
 func commandKey(name string, args ...string) string {
 	return strings.Join(append([]string{name}, args...), " ")
 }

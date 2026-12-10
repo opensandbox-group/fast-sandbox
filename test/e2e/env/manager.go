@@ -129,14 +129,24 @@ const skipEnsureEnvVar = "FAST_SANDBOX_E2E_SKIP_ENSURE"
 
 func Require(t testing.TB, profile Profile) *Manager {
 	t.Helper()
+	return requireWithOptions(t, profile)
+}
+
+func requireWithOptions(t testing.TB, profile Profile, opts ...Option) *Manager {
+	t.Helper()
 
 	requiredEnvMu.Lock()
 	defer requiredEnvMu.Unlock()
 	if manager, ok := requiredEnvByProf[profile]; ok {
+		// Multiple profiles may run within one test binary (for example repeated
+		// secureruntime passes); reselect the kubeconfig context even on a cache hit.
+		if err := manager.selectContext(context.Background()); err != nil {
+			t.Fatalf("select kubeconfig context for cached profile %q: %v", profile, err)
+		}
 		return manager
 	}
 
-	manager, err := NewManager(profile)
+	manager, err := NewManager(profile, opts...)
 	if err != nil {
 		t.Fatalf("create e2e environment manager: %v", err)
 	}
@@ -147,14 +157,18 @@ func Require(t testing.TB, profile Profile) *Manager {
 	return manager
 }
 
+func (m *Manager) selectContext(ctx context.Context) error {
+	_, err := m.run(ctx, kubectlCommand, "config", "use-context", kindCommand+"-"+m.settings.ClusterName)
+	return err
+}
+
 func (m *Manager) Ensure(ctx context.Context) error {
 	if m.hostOS != "linux" {
 		return fmt.Errorf("e2e profile %q requires a Linux host; run it on the remote development VM or through remote-dev-run", m.profile)
 	}
 	if strings.TrimSpace(os.Getenv(skipEnsureEnvVar)) == "1" {
 		m.progressf("Reusing pre-provisioned kind environment (%s=1): context=kind-%s\n", skipEnsureEnvVar, m.settings.ClusterName)
-		_, err := m.run(ctx, kubectlCommand, "config", "use-context", kindCommand+"-"+m.settings.ClusterName)
-		return err
+		return m.selectContext(ctx)
 	}
 
 	steps := []struct {
