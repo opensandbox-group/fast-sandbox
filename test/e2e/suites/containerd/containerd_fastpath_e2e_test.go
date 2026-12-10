@@ -126,9 +126,8 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 				RequestId: reqID, Namespace: namespace, PoolRef: pool.Name,
 				Image: "docker.io/library/busybox:latest", Command: []string{"/bin/sleep", "60"},
 			}
-			if _, err := fastPath.CreateSandbox(ctx, conflictReq); err == nil {
-				t.Fatal("expected conflicting request_id replay to fail")
-			}
+			_, err = fastPath.CreateSandbox(ctx, conflictReq)
+			assertGRPCCode(t, "CreateSandbox with conflicting request_id", err, codes.AlreadyExists)
 
 			assigned := waitForSandboxReadyCR(ctx, t, fixture, namespace, sbName)
 			nodeName := fastletNodeName(ctx, t, k8sClient, namespace, assigned.Status.Placement.FastletName)
@@ -147,14 +146,13 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			if getResp.GetSandbox().GetRuntime().GetState() != fastpathv2.RuntimeState_RUNTIME_STATE_READY {
 				t.Fatalf("GetSandbox state=%v, want READY", getResp.GetSandbox().GetRuntime().GetState())
 			}
-			if _, err := fastPath.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
+			_, err = fastPath.GetSandbox(ctx, &fastpathv2.GetSandboxRequest{
 				Sandbox: &fastpathv2.SandboxReference{
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
 					ExpectedUid:    "00000000-0000-0000-0000-000000000000",
 				},
-			}); err == nil {
-				t.Fatal("expected GetSandbox with mismatched expected_uid to fail")
-			}
+			})
+			assertGRPCCode(t, "GetSandbox with mismatched expected_uid", err, codes.Aborted)
 
 			listResp, err := fastPath.ListSandboxes(ctx, &fastpathv2.ListSandboxesRequest{
 				Namespace: namespace, Metadata: map[string]string{"suite": "containerd", "tier": "fastpath"},
@@ -205,16 +203,15 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetSandbox before UpdateSandbox: %v", err)
 			}
-			if _, err := fastPath.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
+			_, err = fastPath.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
 				Sandbox: &fastpathv2.SandboxReference{
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
 					ExpectedUid:    sbUID,
 				},
 				ExpectedGeneration: preUpdateResp.GetGeneration() + 99,
 				MetadataUpsert:     map[string]string{"should": "fail"},
-			}); err == nil {
-				t.Fatal("expected UpdateSandbox with stale expected_generation to fail")
-			}
+			})
+			assertGRPCCode(t, "UpdateSandbox with stale expected_generation", err, codes.Aborted)
 
 			metaUpdateResp, err := fastPath.UpdateSandbox(ctx, &fastpathv2.UpdateSandboxRequest{
 				Sandbox: &fastpathv2.SandboxReference{
@@ -231,15 +228,29 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			if metaUpdateResp.GetCommittedGeneration() != preUpdateResp.GetGeneration() {
 				t.Fatalf("metadata-only UpdateSandbox committed generation = %d, want %d", metaUpdateResp.GetCommittedGeneration(), preUpdateResp.GetGeneration())
 			}
-			updatedList, err := fastPath.ListSandboxes(ctx, &fastpathv2.ListSandboxesRequest{
-				Namespace: namespace, Metadata: map[string]string{"suite": "containerd", "updated": "yes"},
+			// Unpaginated ListSandboxes reads from RouteCache, which observes the
+			// direct Kubernetes UpdateSandbox write asynchronously.
+			waitForCondition(t, 30*time.Second, "RouteCache reflects updated and deleted metadata", func() (bool, error) {
+				updatedList, listErr := fastPath.ListSandboxes(ctx, &fastpathv2.ListSandboxesRequest{
+					Namespace: namespace, Metadata: map[string]string{"suite": "containerd", "updated": "yes"},
+				})
+				if listErr != nil {
+					return false, listErr
+				}
+				if len(updatedList.GetItems()) != 1 || updatedList.GetItems()[0].GetIdentity().GetUid() != sbUID {
+					return false, fmt.Errorf("updated metadata filter returned %d item(s)", len(updatedList.GetItems()))
+				}
+				deletedKeyList, listErr := fastPath.ListSandboxes(ctx, &fastpathv2.ListSandboxesRequest{
+					Namespace: namespace, Metadata: map[string]string{"tier": "fastpath"},
+				})
+				if listErr != nil {
+					return false, listErr
+				}
+				if len(deletedKeyList.GetItems()) != 0 {
+					return false, fmt.Errorf("deleted metadata key filter still returned %d item(s)", len(deletedKeyList.GetItems()))
+				}
+				return true, nil
 			})
-			if err != nil {
-				t.Fatalf("ListSandboxes after metadata update: %v", err)
-			}
-			if len(updatedList.GetItems()) != 1 || updatedList.GetItems()[0].GetIdentity().GetUid() != sbUID {
-				t.Fatalf("ListSandboxes did not reflect updated metadata: %+v", updatedList.GetItems())
-			}
 
 			oldRouteGen := portAccess.GetRouteGeneration()
 			resetTime := time.Now().UTC().Format(time.RFC3339Nano)
@@ -281,14 +292,13 @@ func TestContainerdFastPathFullLifecycleAndFencing(t *testing.T) {
 			assertProxyCredentialRejected(ctx, t, proxyBase, portAccess)
 			assertExecdWorkloadAndFiles(ctx, t, fastPath, proxyBase, namespace, sbName, "execd-ok|dns-ok")
 
-			if _, err := fastPath.DeleteSandbox(ctx, &fastpathv2.DeleteRequest{
+			_, err = fastPath.DeleteSandbox(ctx, &fastpathv2.DeleteRequest{
 				Sandbox: &fastpathv2.SandboxReference{
 					NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
 					ExpectedUid:    "00000000-0000-0000-0000-000000000000",
 				},
-			}); err == nil {
-				t.Fatal("expected DeleteSandbox with mismatched expected_uid to fail")
-			}
+			})
+			assertGRPCCode(t, "DeleteSandbox with mismatched expected_uid", err, codes.Aborted)
 			assertContainerdTaskRunning(ctx, t, nodeName, sbUID)
 
 			if _, err := fastPath.DeleteSandbox(ctx, &fastpathv2.DeleteRequest{
@@ -912,21 +922,18 @@ func assertUnsupportedContainerdOpsRejected(ctx context.Context, t *testing.T, f
 		NamespacedName: &fastpathv2.NamespacedName{Namespace: namespace, Name: sbName},
 		ExpectedUid:    sbUID,
 	}
-	if _, err := fastPath.CreateSandboxSnapshot(ctx, &fastpathv2.CreateSandboxSnapshotRequest{
+	_, err := fastPath.CreateSandboxSnapshot(ctx, &fastpathv2.CreateSandboxSnapshotRequest{
 		RequestId: namespace + "-snap-full", Sandbox: ref, TemplateName: "unsupported-tpl", Mode: fastpathv2.SnapshotMode_SNAPSHOT_MODE_FULL,
-	}); err == nil {
-		t.Fatal("expected CreateSandboxSnapshot(FULL) to fail on containerd runtime")
-	}
-	if _, err := fastPath.CreateSandboxSnapshot(ctx, &fastpathv2.CreateSandboxSnapshotRequest{
+	})
+	assertGRPCCode(t, "CreateSandboxSnapshot(FULL) on containerd", err, codes.Unimplemented)
+	_, err = fastPath.CreateSandboxSnapshot(ctx, &fastpathv2.CreateSandboxSnapshotRequest{
 		RequestId: namespace + "-snap-rootfs", Sandbox: ref, TemplateName: "unsupported-rootfs", Mode: fastpathv2.SnapshotMode_SNAPSHOT_MODE_ROOTFS_ONLY,
-	}); err == nil {
-		t.Fatal("expected CreateSandboxSnapshot(ROOTFS_ONLY) to fail on containerd runtime")
-	}
-	if _, err := fastPath.PauseSandbox(ctx, &fastpathv2.PauseSandboxRequest{
+	})
+	assertGRPCCode(t, "CreateSandboxSnapshot(ROOTFS_ONLY) on containerd", err, codes.Unimplemented)
+	_, err = fastPath.PauseSandbox(ctx, &fastpathv2.PauseSandboxRequest{
 		RequestId: namespace + "-pause", Sandbox: ref,
-	}); err == nil {
-		t.Fatal("expected PauseSandbox to fail on containerd runtime")
-	}
+	})
+	assertGRPCCode(t, "PauseSandbox on containerd", err, codes.Unimplemented)
 	// ResumeSandbox is an idempotent desired-state API: calling it on a running,
 	// never-paused Sandbox must return OK with the live Ready state untouched.
 	resumeResp, err := fastPath.ResumeSandbox(ctx, &fastpathv2.ResumeSandboxRequest{
@@ -937,6 +944,16 @@ func assertUnsupportedContainerdOpsRejected(ctx context.Context, t *testing.T, f
 	}
 	if resumeResp.GetSandbox().GetRuntime().GetState() != fastpathv2.RuntimeState_RUNTIME_STATE_READY {
 		t.Fatalf("ResumeSandbox state=%v, want READY", resumeResp.GetSandbox().GetRuntime().GetState())
+	}
+}
+
+func assertGRPCCode(t *testing.T, action string, err error, want codes.Code) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected %s to fail with %s, got nil error", action, want)
+	}
+	if got := status.Code(err); got != want {
+		t.Fatalf("%s gRPC status code = %s, want %s (err: %v)", action, got, want, err)
 	}
 }
 

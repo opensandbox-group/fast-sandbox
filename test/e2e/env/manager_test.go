@@ -773,11 +773,13 @@ func TestManagerEnsureWrapsCommandFailure(t *testing.T) {
 	}
 }
 
-func TestManagerEnsureSkipsProvisioningWhenConfigured(t *testing.T) {
+func TestManagerEnsureIgnoresSkipEnsureEnvVar(t *testing.T) {
 	t.Setenv(skipEnsureEnvVar, "1")
 	runner := &fakeRunner{
-		outputs: map[string]string{},
-		errs:    map[string]error{},
+		outputs: map[string]string{
+			commandKey("kind", "get", "clusters"): "fsb-e2e-basic\n",
+		},
+		errs: map[string]error{},
 	}
 	manager, err := NewManager(ProfileBasic,
 		WithRunner(runner),
@@ -790,6 +792,31 @@ func TestManagerEnsureSkipsProvisioningWhenConfigured(t *testing.T) {
 	if err := manager.Ensure(context.Background()); err != nil {
 		t.Fatalf("Ensure returned error: %v", err)
 	}
+	assertCommand(t, runner.commands, "make", "images", "COMPONENT=core")
+	assertCommand(t, runner.commands, "kubectl", "apply", "-k", "config/crd")
+}
+
+func TestRequireSkipsProvisioningWhenConfigured(t *testing.T) {
+	t.Setenv(skipEnsureEnvVar, "1")
+	requiredEnvMu.Lock()
+	saved := requiredEnvByProf
+	requiredEnvByProf = map[Profile]*Manager{}
+	requiredEnvMu.Unlock()
+	t.Cleanup(func() {
+		requiredEnvMu.Lock()
+		requiredEnvByProf = saved
+		requiredEnvMu.Unlock()
+	})
+
+	runner := &fakeRunner{
+		outputs: map[string]string{},
+		errs:    map[string]error{},
+	}
+	requireWithOptions(t, ProfileBasic,
+		WithRunner(runner),
+		WithRootDir("/repo"),
+		WithHostOS("linux"),
+	)
 	if len(runner.commands) != 1 {
 		t.Fatalf("expected only kubectl use-context command, got %#v", runner.commands)
 	}
