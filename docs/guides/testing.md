@@ -54,6 +54,47 @@ runtime-agent, and driver restore chain. These require root, `/dev/kvm`,
 [Firecracker runtime driver E2E](firecracker-runtime-e2e.md) and
 [Firecracker full-chain E2E](firecracker-chain-e2e.md) for setup and commands.
 
+## Direct Dragonball cold-boot gate
+
+Run this gate on a dedicated Linux x86_64 node as root, or inside a privileged local Docker container with the node's KVM, TUN, loop devices, and writable cgroup v2 delegation available. The cgroup parent must already delegate the `cpu`, `memory`, and `pids` controllers to children. Set `DB_KVM_CGROUP_ROOT` if the delegated parent differs from `/sys/fs/cgroup`. Install the Go toolchain in `go.mod`, Rust 1.93.0, a C/C++ toolchain, CMake, Bash, iproute2, iptables, util-linux, and coreutils. Running this gate explicitly with a missing prerequisite fails.
+
+1. Build the pinned launcher from the repository root on Linux. The Rust toolchain file applies when Cargo runs from the launcher directory.
+
+   ```bash
+   (cd cmd/dragonball-launcher && cargo build --locked --release)
+   DB_LAUNCHER="$PWD/cmd/dragonball-launcher/target/release/dragonball-launcher"
+   ```
+
+2. Stage a trusted uncompressed x86_64 ELF `vmlinux` as `DB_KERNEL`. Use a kernel configured for Dragonball at Kata 3.31.0 or build an equivalent kernel with built-in virtio-mmio, virtio-mmio command-line device support, virtio-blk, virtio-net, ext4, devtmpfs, and IPv4 kernel IP autoconfiguration (`CONFIG_IP_PNP`). Keep the source kernel and rootfs in a root-owned directory and leave both immutable throughout the gate.
+3. Prepare a raw, unpartitioned ext4 guest image as `DB_ROOTFS`. A minimal fixture can use an x86_64 static BusyBox installed at `/bin/busybox`. Place an executable `/init` in the rootfs tree, create `/dev`, `/proc`, `/sys`, `/run` and `/tmp`, then run `truncate -s 128M "$DB_ROOTFS"` and `mkfs.ext4 -F -d "$rootfs_tree" "$DB_ROOTFS"`. The kernel sets the guest IPv4 address from the boot command line. The gate copies the repository's `sandbox-init` and pinned Execd into each writable instance disk.
+
+   ```sh
+   #!/bin/busybox sh
+   /bin/busybox mount -t devtmpfs devtmpfs /dev
+   /bin/busybox mount -t proc proc /proc
+   /bin/busybox mount -t sysfs sysfs /sys
+   /bin/busybox ip link set lo up
+   exec /.fast/bin/sandbox-init -- /bin/busybox sleep 86400
+   ```
+
+4. Stage a real Linux x86_64 `/execd` binary from a trusted, digest-pinned [OpenSandbox Execd carrier](opensandbox-execd.md#declare-execd) as `DB_EXECD`. Use a static executable or include its dynamic loader and libraries in the guest image. Verify the upstream assets against their publisher's checksums or your build record, then save the four verified digests in a manifest. The second field is the asset role.
+
+   ```bash
+   DB_ASSETS_SHA256="$PWD/dragonball-assets.sha256"
+   printf '%s launcher\n%s kernel\n%s rootfs\n%s execd\n' \
+     "$(sha256sum < "$DB_LAUNCHER" | cut -d ' ' -f 1)" \
+     "$(sha256sum < "$DB_KERNEL" | cut -d ' ' -f 1)" \
+     "$(sha256sum < "$DB_ROOTFS" | cut -d ' ' -f 1)" \
+     "$(sha256sum < "$DB_EXECD" | cut -d ' ' -f 1)" > "$DB_ASSETS_SHA256"
+   sudo env DB_LAUNCHER="$DB_LAUNCHER" DB_KERNEL="$DB_KERNEL" \
+     DB_ROOTFS="$DB_ROOTFS" DB_EXECD="$DB_EXECD" \
+     DB_ASSETS_SHA256="$DB_ASSETS_SHA256" ./scripts/dragonball-kvm-e2e.sh
+   ```
+
+The `dragonball_kvm`-tagged `TestDragonballColdBootKVM` injects the backend into a Fastlet HTTP test process and sends credentialed requests through Fastlet Proxy to guest Execd. It checks cold boot, same-Pod process restart, interrupted startup, the fence while launcher status is unavailable, and removal of the VM, disk, cgroup, and route. The script prints the asset digests, host and toolchain versions, and the directory containing the test transcript and Fastlet logs. It uses private network, mount, and PID namespaces. The only accepted boot reference is `dragonball-local:ext4`. Public runtime enablement and qualification of Full templates, RootfsOnly templates, and private Checkpoints are separate gates.
+
+The Docker gate also passed on a Tencent Cloud `S6.LARGE8` running CubeSandbox PVM host kernel `6.6.117-opencloudos9.cubesandbox.pvm.host-g5dd52ed4f065`. To reproduce that run, set `DB_KERNEL` to the uncompressed `vmlinux-pvm-amd64` from [CubeSandbox kernel release 260812-1](https://github.com/TencentCloud/CubeSandbox/releases/tag/kernel-release-260812-1) and verify its SHA-256 is `f9ecd86a05ddefc56dc6ae4b5c3448bb6c96c46ccc82fe344c5199560d7adb71` before pinning it in the asset manifest.
+
 ## Suite coverage
 
 | Suite | Coverage |

@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"k8s.io/klog/v2"
+
+	"fast-sandbox/internal/fastlet/podcgroup"
 )
 
 // firecrackerIDLimit matches the NodeJanitor residual-process matcher
@@ -114,7 +116,7 @@ func (ExecProcessRunner) start(cgroupPath, workingDir, name string, args []strin
 		command.Stdout = logFile
 		command.Stderr = logFile
 	}
-	if err := startCommandInCgroup(command, cgroupPath); err != nil {
+	if err := podcgroup.StartCommandInCgroup(command, cgroupPath); err != nil {
 		if logFile != nil {
 			_ = logFile.Close()
 		}

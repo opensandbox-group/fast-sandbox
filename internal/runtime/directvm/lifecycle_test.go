@@ -120,6 +120,62 @@ func TestColdBootCreateInspectAccessAndDeleteOrdering(t *testing.T) {
 	require.ErrorIs(t, err, runtimecontract.ErrSandboxNotFound)
 }
 
+func TestPendingBootConfirmationRetainsAttemptForReconciliation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("startup response lost", func(t *testing.T) { testPendingBootConfirmation(t, false) })
+	t.Run("Running write ambiguous", func(t *testing.T) { testPendingBootConfirmation(t, true) })
+}
+
+func testPendingBootConfirmation(t *testing.T, failCommit bool) {
+	t.Helper()
+	h := newTestHarness(t)
+	ctx := t.Context()
+	id := makeIdentity("sb-pending-confirmation", 1, 1)
+	input := makeEnsureInput(id, "base:v1")
+	if failCommit {
+		h.store.runningCommitErr = directvm.ErrBootRecoveryPending
+	} else {
+		h.vmm.inspectErr = directvm.ErrBootRecoveryPending
+	}
+
+	sb, err := h.coord.EnsureSandbox(ctx, input)
+	require.NoError(t, err)
+	require.True(t, sb.RecoveryRequired)
+	require.True(t, sb.BootRecoveryPending)
+	require.Equal(t, runtimecontract.ObservationUnknown, sb.Observation.State)
+	record, err := h.store.Current(ctx, id.SandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, directvm.InstancePhaseStarting, record.Phase)
+	require.NotNil(t, record.SeparateDisk)
+	require.NotEmpty(t, record.Allocation.Network.SlotID)
+	require.NotContains(t, h.events.snapshot(), "vmm.Stop")
+	_, err = h.coord.GetAccessDescriptor(ctx, id)
+	require.ErrorIs(t, err, directvm.ErrBootRecoveryPending)
+
+	_, err = h.coord.EnsureSandbox(ctx, input)
+	require.NoError(t, err)
+	h.vmm.inspectErr = nil
+	h.store.runningCommitErr = nil
+	require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+	sb, err = h.coord.InspectSandbox(ctx, id)
+	require.NoError(t, err)
+	require.True(t, sb.Observation.VerifiedRunning())
+	require.Equal(t, 1001, sb.PID)
+	_, err = h.coord.GetAccessDescriptor(ctx, id)
+	require.NoError(t, err)
+
+	h.vmm.inspectErr = directvm.ErrBootRecoveryPending
+	sb, err = h.coord.InspectSandbox(ctx, id)
+	require.NoError(t, err)
+	require.True(t, sb.RecoveryRequired)
+	require.Equal(t, runtimecontract.ObservationUnknown, sb.Observation.State)
+	_, err = h.coord.GetAccessDescriptor(ctx, id)
+	require.Error(t, err)
+	h.vmm.inspectErr = nil
+	require.NoError(t, h.coord.DeleteSandbox(ctx, id))
+}
+
 func TestRootfsOnlyBootUsesStartAndOfflineInfra(t *testing.T) {
 	t.Parallel()
 

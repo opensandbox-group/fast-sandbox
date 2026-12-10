@@ -1,6 +1,6 @@
 //go:build linux
 
-package firecracker
+package podcgroup
 
 import (
 	"fmt"
@@ -9,9 +9,9 @@ import (
 	"syscall"
 )
 
-// startCommandInCgroup uses clone3(CLONE_INTO_CGROUP) through Go's
+// StartCommandInCgroup uses clone3(CLONE_INTO_CGROUP) through Go's
 // UseCgroupFD support. The child is never observable in the Fastlet cgroup.
-func startCommandInCgroup(command *exec.Cmd, cgroupPath string) error {
+func StartCommandInCgroup(command *exec.Cmd, cgroupPath string) error {
 	if cgroupPath == "" {
 		return command.Start()
 	}
@@ -20,10 +20,11 @@ func startCommandInCgroup(command *exec.Cmd, cgroupPath string) error {
 		return fmt.Errorf("open target cgroup %q: %w", cgroupPath, err)
 	}
 	defer cgroup.Close()
-	command.SysProcAttr = &syscall.SysProcAttr{
-		UseCgroupFD: true,
-		CgroupFD:    int(cgroup.Fd()),
+	if command.SysProcAttr == nil {
+		command.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	command.SysProcAttr.UseCgroupFD = true
+	command.SysProcAttr.CgroupFD = int(cgroup.Fd())
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("start process in cgroup %q: %w", cgroupPath, err)
 	}

@@ -407,13 +407,14 @@ func (s *fakeInstanceStorage) CutRootFS(ctx context.Context, disk directvm.DiskR
 type fakeInstanceStore struct {
 	events *eventLog
 
-	mu            sync.Mutex
-	records       map[string]directvm.InstanceRecord
-	jsonRoundTrip bool
-	listErr       error
-	currentErr    error
-	commitErr     error
-	forgetErr     error
+	mu               sync.Mutex
+	records          map[string]directvm.InstanceRecord
+	jsonRoundTrip    bool
+	listErr          error
+	currentErr       error
+	commitErr        error
+	runningCommitErr error
+	forgetErr        error
 }
 
 func newFakeInstanceStore(events *eventLog) *fakeInstanceStore {
@@ -499,6 +500,9 @@ func (s *fakeInstanceStore) Commit(ctx context.Context, record directvm.Instance
 	defer s.mu.Unlock()
 	if s.commitErr != nil {
 		return s.commitErr
+	}
+	if record.Phase == directvm.InstancePhaseRunning && s.runningCommitErr != nil {
+		return s.runningCommitErr
 	}
 	stored, err := s.cloneRecordLocked(record)
 	if err != nil {
