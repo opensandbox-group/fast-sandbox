@@ -550,6 +550,19 @@ func (r *SandboxReconciler) handleEnsureRuntimeError(ctx context.Context, orches
 	if explicitReschedule(err) {
 		return r.handleEnsureExplicitReschedule(ctx, orchestrator, assigned, err)
 	}
+	// If a FastPath resume tombstoned its rejected assignment on Fastlet and
+	// exited before clearing AnnotationAssignment, ClearAssignment advances the
+	// consumed fences so the next reconcile restores the checkpoint on a fresh
+	// tuple instead of retrying the tombstoned identity forever.
+	var fenced *fastletapi.FastletError
+	if errors.As(err, &fenced) && fenced.Code == fastletapi.ErrorGenerationFenced &&
+		assigned.Status.Runtime.State != apiv1alpha2.RuntimeReady &&
+		orchestration.ResumeCheckpoint(assigned) != nil {
+		if _, clearErr := orchestrator.ClearAssignment(ctx, assigned, false); clearErr != nil {
+			return ctrl.Result{}, clearErr
+		}
+		return ctrl.Result{Requeue: true}, nil
+	}
 	var failure *fastletapi.FastletError
 	if errors.As(err, &failure) && failure.Code == fastletapi.ErrorInProgress {
 		if statusErr := r.markCreating(ctx, assigned, failure.Message); statusErr != nil {

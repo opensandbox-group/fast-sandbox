@@ -128,6 +128,44 @@ func checkpointPublishLossSuperseded(sandbox, current *apiv1alpha2.Sandbox) bool
 		current.Status.Runtime.Checkpoint.CheckpointID != sandbox.Status.Runtime.Checkpoint.CheckpointID
 }
 
+// resolveAssignmentBeforePublishLoss ensures an active FastPath resume that
+// already consumed the local checkpoint is not torn down as publish-lost, and
+// otherwise tombstones/deletes any remaining assignment before clearing it.
+func (r *SandboxReconciler) resolveAssignmentBeforePublishLoss(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	fresh *apiv1alpha2.Sandbox,
+) (bool, ctrl.Result, error) {
+	envelope, envErr := assignment.AssignmentFromAnnotation(fresh)
+	if envErr != nil {
+		return true, ctrl.Result{}, envErr
+	}
+	if envelope != nil {
+		if fresh.Spec.State == apiv1alpha2.SandboxStateRunning {
+			observed, obsErr := orchestrator.ObserveRuntime(ctx, fresh)
+			if obsErr == nil && observed != nil {
+				return true, ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+			}
+			if obsErr != nil && !orchestration.IsNotFound(obsErr) && !errors.Is(obsErr, orchestration.ErrAssignedFastletUnavailable) {
+				return true, ctrl.Result{RequeueAfter: ObservationPollInterval}, nil
+			}
+		}
+		done, delErr := r.ensureRuntimeDeleted(ctx, orchestrator, fresh)
+		if errors.Is(delErr, assignment.ErrAssignmentAnnotationChanged) {
+			return true, ctrl.Result{Requeue: true}, nil
+		}
+		if delErr != nil || !done {
+			return true, ctrl.Result{RequeueAfter: DeletionPollInterval}, delErr
+		}
+	} else if fresh.Status.Placement.FastletName == "" {
+		return false, ctrl.Result{}, nil
+	}
+	if _, clearErr := orchestrator.ClearAssignment(ctx, fresh, false); clearErr != nil {
+		return true, ctrl.Result{}, clearErr
+	}
+	return false, ctrl.Result{}, nil
+}
+
 func (r *SandboxReconciler) markCheckpointPublishLost(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox, message string) (ctrl.Result, error) {
 	if message == "" {
 		message = "Producing Fastlet lost the publishing checkpoint before upload completed"
@@ -144,13 +182,8 @@ func (r *SandboxReconciler) markCheckpointPublishLost(ctx context.Context, orche
 	if checkpointPublishLossSuperseded(sandbox, &fresh) {
 		return ctrl.Result{}, nil
 	}
-	envelope, envErr := assignment.AssignmentFromAnnotation(&fresh)
-	if envErr == nil && (envelope != nil || fresh.Status.Placement.FastletName != "") {
-		cleared, clearErr := orchestrator.ClearAssignment(ctx, &fresh, false)
-		if clearErr != nil {
-			return ctrl.Result{}, clearErr
-		}
-		fresh = *cleared
+	if stop, res, err := r.resolveAssignmentBeforePublishLoss(ctx, orchestrator, &fresh); stop {
+		return res, err
 	}
 	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
@@ -158,6 +191,13 @@ func (r *SandboxReconciler) markCheckpointPublishLost(ctx context.Context, orche
 			return client.IgnoreNotFound(err)
 		}
 		if checkpointPublishLossSuperseded(sandbox, &current) {
+			return nil
+		}
+		curEnv, curEnvErr := assignment.AssignmentFromAnnotation(&current)
+		if curEnvErr != nil {
+			return curEnvErr
+		}
+		if curEnv != nil {
 			return nil
 		}
 		setControllerStates(&current.Status, apiv1alpha2.RuntimeFailed, apiv1alpha2.DataPlaneUnavailable, message)
