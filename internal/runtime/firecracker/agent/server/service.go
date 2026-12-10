@@ -22,6 +22,7 @@ import (
 // satisfies it; tests inject a fake.
 type imagePuller interface {
 	PullImage(ctx context.Context, stateRoot, image string) error
+	PullImageAtDigest(ctx context.Context, stateRoot, image, digest string) error
 	// PullCheckpoint materializes an instance-private checkpoint set
 	// addressed by manifest ref + digest (no image index).
 	PullCheckpoint(ctx context.Context, stateRoot, reference, manifestRef, artifactDigest string) error
@@ -87,23 +88,24 @@ func WithHostReadyProbe(hostReady func() (bool, string)) ServiceOption {
 }
 
 // PinImage pulls the image (if not already cached) and records one pin.
-// The side effect runs inside the state's journaled two-phase execution,
-// so replays return the recorded digest without re-pulling. A request that
-// carries manifestRef + artifactDigest pins a checkpoint artifact set
+// Replays preserve the recorded pin and ensure its artifact set is cached.
+// A request that carries manifestRef + artifactDigest pins a checkpoint artifact set
 // addressed directly instead of resolving the image index.
 func (s *Service) PinImage(ctx context.Context, request agentprotocol.PinImageRequest) (agentprotocol.PinImageResponse, error) {
 	direct := request.ManifestRef != "" || request.ArtifactDigest != ""
 	if direct && (request.ManifestRef == "" || request.ArtifactDigest == "") {
 		return agentprotocol.PinImageResponse{}, invalidRequest("manifestRef and artifactDigest must be set together")
 	}
+	ensured := false
 	digest, err := s.state.PinImage(request.Identity, request.Image, func() (string, error) {
+		ensured = true
 		if direct {
 			if err := s.ensureCheckpoint(ctx, request.Image, request.ManifestRef, request.ArtifactDigest); err != nil {
 				return "", err
 			}
 			return request.ArtifactDigest, nil
 		}
-		if err := s.ensureImage(ctx, request.Image); err != nil {
+		if err := s.ensureImage(ctx, request.Image, ""); err != nil {
 			return "", err
 		}
 		manifestDigest, ok, err := agentpull.CachedManifestDigest(s.stateRoot, request.Image)
@@ -118,7 +120,28 @@ func (s *Service) PinImage(ctx context.Context, request agentprotocol.PinImageRe
 	if err != nil {
 		return agentprotocol.PinImageResponse{}, err
 	}
+	if direct && request.ArtifactDigest != digest {
+		return agentprotocol.PinImageResponse{}, fmt.Errorf("%w: request id %q was committed with a different artifact digest", agentstate.ErrConflict, request.RequestID)
+	}
+	if !ensured {
+		if err := s.restorePinnedImage(ctx, request, digest); err != nil {
+			return agentprotocol.PinImageResponse{}, err
+		}
+	}
 	return agentprotocol.PinImageResponse{ManifestDigest: digest, Ready: true}, nil
+}
+
+// restorePinnedImage restores volatile cache data for an already journaled pin.
+// The pull checks the saved digest before publishing any replacement artifacts.
+func (s *Service) restorePinnedImage(ctx context.Context, request agentprotocol.PinImageRequest, digest string) error {
+	if request.ManifestRef != "" {
+		return s.ensureCheckpoint(ctx, request.Image, request.ManifestRef, digest)
+	}
+	err := s.ensureImage(ctx, request.Image, digest)
+	if errors.Is(err, agentpull.ErrImageDigestMismatch) {
+		return fmt.Errorf("%w: replay of %q: %w", agentstate.ErrConflict, request.Image, err)
+	}
+	return err
 }
 
 // UnpinImage drops one pin reference.
@@ -138,7 +161,7 @@ func (s *Service) LeaseDevices(ctx context.Context, request agentprotocol.LeaseD
 			// the manifest and every artifact digest), so the manifest is
 			// known to exist here; the response reads its digest once
 			// below.
-			if err := s.ensureImage(ctx, request.Image); err != nil {
+			if err := s.ensureImage(ctx, request.Image, ""); err != nil {
 				return agentprotocol.Lease{}, err
 			}
 			return agentprotocol.Lease{
@@ -231,18 +254,23 @@ func (s *Service) manifestDigestFor(image string) string {
 // pull. stageFile prewarms the process-local verified-digest cache from its
 // verified open file descriptor, so the post-pull ImageReady check verifies
 // full artifact-set presence without re-hashing unchanged multi-GiB files.
-func (s *Service) ensureImage(ctx context.Context, image string) error {
-	ready, err := agentpull.ImageReady(s.stateRoot, image)
+func (s *Service) ensureImage(ctx context.Context, image, digest string) error {
+	ready, err := agentpull.ImageReadyAtDigest(s.stateRoot, image, digest)
 	if err != nil {
 		return err
 	}
 	if ready {
 		return nil
 	}
-	if err := s.pull.PullImage(ctx, s.stateRoot, image); err != nil {
+	if digest == "" {
+		err = s.pull.PullImage(ctx, s.stateRoot, image)
+	} else {
+		err = s.pull.PullImageAtDigest(ctx, s.stateRoot, image, digest)
+	}
+	if err != nil {
 		return err
 	}
-	ready, err = agentpull.ImageReady(s.stateRoot, image)
+	ready, err = agentpull.ImageReadyAtDigest(s.stateRoot, image, digest)
 	if err != nil {
 		return err
 	}

@@ -33,6 +33,10 @@ type Client struct {
 	peer *peerGateway
 }
 
+// ErrImageDigestMismatch reports that a cache entry or image index differs
+// from the manifest digest required by a pinned request.
+var ErrImageDigestMismatch = errors.New("image manifest digest mismatch")
+
 // peerGateway routes artifact GETs through a P2P peer gateway (the
 // node-local DART daemon, or an external provider) speaking
 // GET <base><routePrefix><presigned-url>.
@@ -147,12 +151,25 @@ func WithPeerGateway(base, routePrefix string) Option {
 // rebuild of the same reference (last-writer-wins index) is therefore only
 // picked up after clearing the cache directory or switching to a new tag —
 // the intended trade-off for warm-image preheating.
-func (c *Client) PullImage(ctx context.Context, stateRoot, image string) (resultErr error) {
+func (c *Client) PullImage(ctx context.Context, stateRoot, image string) error {
+	return c.pullImage(ctx, stateRoot, image, "")
+}
+
+// PullImageAtDigest restores an image only when its manifest matches the
+// pinned digest, before any replacement artifacts become visible in the cache.
+func (c *Client) PullImageAtDigest(ctx context.Context, stateRoot, image, digest string) error {
+	if strings.TrimSpace(digest) == "" {
+		return fmt.Errorf("%w: pinned manifest digest is required", runtimecontract.ErrInvalidConfig)
+	}
+	return c.pullImage(ctx, stateRoot, image, digest)
+}
+
+func (c *Client) pullImage(ctx context.Context, stateRoot, image, expectedDigest string) (resultErr error) {
 	if strings.TrimSpace(image) == "" {
 		return fmt.Errorf("%w: image reference is required", runtimecontract.ErrInvalidConfig)
 	}
 	dir := imageDir(stateRoot, image)
-	if complete, err := cacheComplete(dir); err != nil {
+	if complete, err := cacheCompleteAtDigest(dir, expectedDigest); err != nil {
 		return err
 	} else if complete {
 		return nil
@@ -184,6 +201,9 @@ func (c *Client) PullImage(ctx context.Context, stateRoot, image string) (result
 	// byte: no normalization, no default tags.
 	if index.Image != image {
 		return fmt.Errorf("image index for %q belongs to %q: reference mismatch", image, index.Image)
+	}
+	if expectedDigest != "" && index.ArtifactDigest != expectedDigest {
+		return fmt.Errorf("%w: image index for %q", ErrImageDigestMismatch, image)
 	}
 
 	manifestKey, err := c.s3.resolveRef(index.ManifestRef)

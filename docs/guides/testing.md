@@ -99,6 +99,7 @@ The Docker gate also passed on a Tencent Cloud `S6.LARGE8` running CubeSandbox P
 
 | Suite | Coverage |
 |---|---|
+| `containerd` | Fast-Path-driven containerd lifecycle, ResourceAware cgroup v2 enforcement, Proxy + Execd, unsupported snapshot/pause capability bounds, Fastlet restart survival, and SIGKILL force teardown |
 | `basicvalidation` | CRDs, namespace isolation, private networking, Proxy, Infra |
 | `controlplane` | multi-active Fast-Path, leader election, idempotency, concurrent admission |
 | `lifecycle` | create, delete, and graceful shutdown |
@@ -137,6 +138,8 @@ make env PROFILE=kata-clh
 make env PROFILE=kata-fc
 make env PROFILE=kata-dragonball
 ```
+
+When running multiple suites against a cluster already prepared by `make env`, set `FAST_SANDBOX_E2E_SKIP_ENSURE=1` to reuse the existing cluster and images instead of rebuilding and redeploying before each suite.
 
 The Kata profiles use the pinned upstream `kata-deploy` image as their artifact
 source. gVisor defaults to the pinned `20260714` release and verifies upstream

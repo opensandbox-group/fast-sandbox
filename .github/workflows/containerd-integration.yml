@@ -1,0 +1,171 @@
+name: Containerd Runtime E2E
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      kind_leg:
+        description: 'Kind containerd E2E leg to run (all | fastpath-core | controlplane-cli-actions | scheduling-recovery | drain)'
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - fastpath-core
+          - controlplane-cli-actions
+          - scheduling-recovery
+          - drain
+
+concurrency:
+  group: containerd-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Select containerd E2E legs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      legs: ${{ steps.select.outputs.legs }}
+    steps:
+      - id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          KIND_LEG: ${{ inputs.kind_leg }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$KIND_LEG" && "$KIND_LEG" != "all" ]]; then
+            printf 'legs=["%s"]\n' "$KIND_LEG" >> "$GITHUB_OUTPUT"
+          else
+            echo 'legs=["fastpath-core","controlplane-cli-actions","scheduling-recovery","drain"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  kind-e2e:
+    name: Containerd E2E (${{ matrix.leg }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJson(needs.plan.outputs.legs) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install pinned kind and kubectl and tune sysctls
+        env:
+          KIND_VERSION: v0.33.0
+          KUBECTL_VERSION: v1.31.0
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+          curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          rm -f /tmp/kind /tmp/kubectl
+          sudo sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=524288
+          kind version
+          kubectl version --client
+          df -h
+
+      - name: Configure Docker for kind image loading
+        run: |
+          set -euo pipefail
+          docker info --format 'Docker {{.ServerVersion}} driver={{.Driver}} driverStatus={{.DriverStatus}}'
+          if docker info --format '{{.DriverStatus}}' | grep -q 'containerd.snapshotter'; then
+            echo "Disabling Docker containerd-snapshotter for kind load compatibility"
+            tmp="$(mktemp)"
+            if [[ -f /etc/docker/daemon.json ]]; then
+              jq '.features = ((.features // {}) + {"containerd-snapshotter": false})' /etc/docker/daemon.json > "$tmp"
+            else
+              echo '{"features":{"containerd-snapshotter":false}}' > "$tmp"
+            fi
+            sudo cp "$tmp" /etc/docker/daemon.json
+            rm -f "$tmp"
+            sudo systemctl restart docker
+            for _ in $(seq 1 30); do
+              if docker info >/dev/null 2>&1; then break; fi
+              sleep 1
+            done
+            docker info --format 'Docker {{.ServerVersion}} driver={{.Driver}} driverStatus={{.DriverStatus}}'
+          fi
+
+      - name: Prepare Kind containerd environment
+        run: |
+          set -euo pipefail
+          for attempt in 1 2; do
+            if make env PROFILE=basic E2E_TEST_TIMEOUT=20m; then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 2 ]]; then
+              exit 1
+            fi
+            echo "::warning::make env failed on attempt ${attempt} (likely transient apt/registry mirror error); retrying once..."
+            sleep 5
+          done
+
+      - name: Run containerd E2E suites (${{ matrix.leg }})
+        env:
+          FAST_SANDBOX_E2E_SKIP_ENSURE: "1"
+          FAST_SANDBOX_FASTLET_IMAGE: fast-sandbox/fastlet:dev
+        run: |
+          set -euo pipefail
+          case "${{ matrix.leg }}" in
+            fastpath-core)
+              make e2e SUITE=containerd E2E_TEST_TIMEOUT=20m
+              go test -v -count=1 -timeout 20m \
+                -run '^TestRuntimeValidationContainerDefault$|^TestFirecrackerPoolWaitsForRuntimeHeartbeat$' \
+                ./test/e2e/suites/secureruntime/...
+              make e2e SUITE=lifecycle E2E_TEST_TIMEOUT=20m
+              make e2e SUITE=basicvalidation E2E_TEST_TIMEOUT=25m
+              ;;
+            controlplane-cli-actions)
+              go test -v -count=1 -timeout 20m ./test/e2e/suites/controlplane/...
+              make e2e SUITE=cliintegration E2E_TEST_TIMEOUT=20m
+              make e2e SUITE=sandboxactions E2E_TEST_TIMEOUT=20m
+              make e2e SUITE=advancedfeatures E2E_TEST_TIMEOUT=15m
+              make e2e SUITE=cleanupjanitor E2E_TEST_TIMEOUT=15m
+              ;;
+            scheduling-recovery)
+              make e2e SUITE=scheduling E2E_TEST_TIMEOUT=25m
+              make e2e SUITE=faultrecovery E2E_TEST_TIMEOUT=25m
+              ;;
+            drain)
+              make e2e SUITE=drain E2E_TEST_TIMEOUT=30m
+              ;;
+            *)
+              echo "unknown leg: ${{ matrix.leg }}" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Dump Kind cluster diagnostics on failure
+        if: failure()
+        run: |
+          set +e
+          echo "=== Nodes ==="
+          kubectl get nodes -o wide
+          echo "=== Pods ==="
+          kubectl get pods -A -o wide
+          echo "=== SandboxPools & Sandboxes ==="
+          kubectl get sandboxpools,sandboxes -A
+          echo "=== Controller logs ==="
+          kubectl logs -n fast-sandbox-system deploy/fast-sandbox-controller --tail=120
+          echo "=== FastPath logs ==="
+          kubectl logs -n fast-sandbox-system deploy/fast-sandbox-fastpath --tail=120
+          echo "=== Sandbox Proxy logs ==="
+          kubectl logs -n fast-sandbox-system deploy/fast-sandbox-proxy --tail=120
+          echo "=== Janitor logs ==="
+          kubectl logs -n fast-sandbox-system ds/fast-sandbox-janitor --tail=120
+          echo "=== Kind node containerd inventory ==="
+          docker exec fsb-e2e-basic-control-plane ctr -n k8s.io containers list
+          docker exec fsb-e2e-basic-control-plane ctr -n k8s.io tasks list
