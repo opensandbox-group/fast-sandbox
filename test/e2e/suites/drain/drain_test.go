@@ -156,7 +156,9 @@ func TestResourceAwareScaleDownUsesDurableDrain(t *testing.T) {
 					}
 				}()
 			}
-			scaleDownRequestedAt := time.Now()
+			// Kubernetes truncates Condition.LastTransitionTime to whole seconds, so
+			// align the lower bound to second precision before observing the window.
+			scaleDownRequestedAt := time.Now().Truncate(time.Second)
 			requireNoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				var current apiv1alpha2.SandboxPool
 				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), &current); err != nil {
@@ -531,7 +533,7 @@ func resourceAwareDrainPool(namespace string) *apiv1alpha2.SandboxPool {
 	pool.Name = "resource-drain-pool"
 	pool.Spec.MaxSandboxesPerPod = 2
 	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
-		resource.MustParse("500m"), resource.MustParse("192Mi"), resource.MustParse("5"), resource.MustParse("1.5"), 64,
+		resource.MustParse("150m"), resource.MustParse("96Mi"), resource.MustParse("5"), resource.MustParse("1.5"), 64,
 	)
 	pool.Spec.FastletTemplate.Spec.Containers[0].Env = []corev1.EnvVar{
 		{Name: "FAST_SANDBOX_MEMORY_HIGH_WATERMARK", Value: "0.99"},

@@ -232,6 +232,7 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	finishTaskStart(err)
 	if err != nil {
 		logger.Error(err, "Failed to start containerd task")
+		logFile.Close()
 		if _, deleteErr := task.Delete(ctx, containerd.WithProcessKill); deleteErr != nil {
 			logger.V(2).Info("task cleanup on failed start leaked resources", "err", deleteErr)
 		}
@@ -1036,6 +1037,9 @@ func (r *BackendRuntime) recoverAnchoredSandbox(ctx context.Context, anchor *own
 // owner conflict means the slot is already owned by the live attempt; any
 // other failure must keep recovery pending instead of hiding the slot.
 func (r *BackendRuntime) releaseStaleAnchorSlot(ctx context.Context, anchor *ownerAnchor) error {
+	if r.networkManager == nil {
+		return nil
+	}
 	err := r.networkManager.Release(ctx, r.ownerFromIdentity(anchor.Identity))
 	if errors.Is(err, fastletnetwork.ErrOwnerConflict) {
 		return nil

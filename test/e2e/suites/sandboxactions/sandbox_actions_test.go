@@ -137,7 +137,7 @@ func TestSandboxActionsBindingHooksRecoveryAndDelete(t *testing.T) {
 				`targetPort=18080 operation=SET_BINDING input="{\"policy\":\"allow-api\"}"`,
 				`targetPort=18081 operation=SET_BINDING input="{\"sequence\":2}"`,
 				"targetPort=18081 operation=SET_BINDING input=<nil>",
-				`targetPort=18080 operation=SET_BINDING input="{\"policy\":\"allow-api\"}"`,
+				// Unchanged HTTP bindings skip redundant SET_BINDING on generation bumps.
 				"targetPort=18080 operation=REMOVE_BINDING input=<none>",
 			})
 			assertRemoveTimeoutDoesNotBlockDeletion(t, ctx, fixture, k8sClient, namespace, pool.Name)
