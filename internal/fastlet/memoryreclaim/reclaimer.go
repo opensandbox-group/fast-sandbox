@@ -153,6 +153,7 @@ func New(cfg Config, deps Dependencies) (*Reclaimer, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	registerMetrics()
 	asyncCtx, asyncCancel := context.WithCancel(context.Background())
 	return &Reclaimer{
 		config:               cfg,
@@ -295,6 +296,12 @@ func (r *Reclaimer) MarkActive(sandboxUID, source string) {
 // subsequent MarkActive events or Step ticks.
 func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string) {
 	if r == nil || r.balloon == nil || len(sandboxUIDs) == 0 {
+		return
+	}
+	r.mu.Lock()
+	stopped := r.stopped
+	r.mu.Unlock()
+	if stopped {
 		return
 	}
 	uids := make([]string, 0, len(sandboxUIDs))

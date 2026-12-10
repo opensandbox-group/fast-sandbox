@@ -177,3 +177,54 @@ func TestSandboxManagerRecoverReconcilesMemoryReclaim(t *testing.T) {
 	manager.mu.Unlock()
 	require.Equal(t, []string{"uid-live"}, hooks.forgotCalls)
 }
+
+func TestSandboxManagerCheckpointKeepsFenceAndExcludesReclaimList(t *testing.T) {
+	rt := newSnapshotRuntime()
+	rt.block = make(chan struct{})
+	rt.blockBeforePublishing = true
+
+	manager := newSnapshotManager(t, rt)
+	manager.sandboxes["uid-a"].Config.Limits.Memory = "2Gi"
+	hooks := &fakeMemoryReclaimHooks{}
+	manager.SetMemoryReclaimHooks(hooks)
+
+	req := snapshotRequest("snap-ckpt")
+	req.Snapshot.Kind = fastletapi.SnapshotKindCheckpoint
+	req.Snapshot.TemplateName = ""
+
+	createDone := make(chan error, 1)
+	go func() {
+		_, err := manager.CreateSnapshot(context.Background(), req)
+		createDone <- err
+	}()
+
+	// OnPublishing must keep the reclaim fence held for KeepPaused checkpoints
+	// and exclude the paused sandbox from ListRunningSandboxesForReclaim.
+	require.Eventually(t, func() bool {
+		status, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: req.Identity})
+		return err == nil && status.Snapshot != nil && status.Snapshot.Phase == fastletapi.SnapshotPhasePublishing
+	}, 2*time.Second, 10*time.Millisecond)
+	hooks.mu.Lock()
+	require.Equal(t, []string{"uid-a"}, hooks.snapBegun)
+	require.Zero(t, hooks.snapReleased, "KeepPaused checkpoint must not release reclaim fence in OnPublishing")
+	hooks.mu.Unlock()
+	require.Empty(t, manager.ListRunningSandboxesForReclaim())
+
+	// After checkpoint finishes (Succeeded), the VM remains paused until teardown
+	// or CancelPublishing cleanup, so it must stay excluded from reclaim listing.
+	close(rt.block)
+	require.NoError(t, <-createDone)
+	require.Eventually(t, func() bool {
+		hooks.mu.Lock()
+		released := hooks.snapReleased
+		hooks.mu.Unlock()
+		status, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: req.Identity})
+		return err == nil && status.Snapshot != nil && status.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded && released == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Empty(t, manager.ListRunningSandboxesForReclaim())
+
+	// Removing the checkpoint task makes the running sandbox eligible again.
+	_, err := manager.DeleteSnapshot(context.Background(), &fastletapi.DeleteSnapshotRequest{Identity: req.Identity})
+	require.NoError(t, err)
+	require.Equal(t, []RunningSandboxMemory{{SandboxUID: "uid-a", MemoryMiB: 2048}}, manager.ListRunningSandboxesForReclaim())
+}

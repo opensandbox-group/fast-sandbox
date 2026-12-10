@@ -332,6 +332,13 @@ func (r *Reclaimer) probeBalloonCapabilityLocked(ctx context.Context, entry *san
 		entry.statsActivatedAt = time.Time{}
 	}
 	entry.inflatedMiB = cfg.AmountMiB
+	if !wasChecked && cfg.AmountMiB == 0 {
+		// Target is 0 on first observation, but an earlier in-flight deflation
+		// (e.g. pre-restart wake or ReconcileRecovered) may still be converging
+		// in the guest; keep deflateUnconfirmed until GetBalloonStats confirms
+		// actual_mib == 0 so BeginSnapshot still waits before pausing the VM.
+		entry.deflateUnconfirmed = true
+	}
 	if !wasChecked || cfg.AmountMiB < entry.lastObservedActualMiB {
 		entry.lastObservedActualMiB = cfg.AmountMiB
 	}

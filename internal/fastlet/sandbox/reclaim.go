@@ -44,11 +44,12 @@ func (m *SandboxManager) memoryReclaimHooks() MemoryReclaimHooks {
 	return hooks
 }
 
-func (m *SandboxManager) beginSnapshotReclaimFence(ctx context.Context, task *snapshotTask) (func(), error) {
-	releaseReclaimFence := func() {}
+func (m *SandboxManager) beginSnapshotReclaimFence(ctx context.Context, task *snapshotTask) (func(), func(), error) {
+	noop := func() {}
+	releaseReclaimFence := noop
 	hooks := m.memoryReclaimHooks()
 	if hooks == nil {
-		return releaseReclaimFence, nil
+		return noop, noop, nil
 	}
 	sandboxUID := task.identity.Sandbox.SandboxUID
 	release, fenceErr := hooks.BeginSnapshot(ctx, sandboxUID)
@@ -61,12 +62,16 @@ func (m *SandboxManager) beginSnapshotReclaimFence(ctx context.Context, task *sn
 			err := fmt.Errorf("prepare sandbox balloon before snapshot: %w", fenceErr)
 			klog.ErrorS(fenceErr, "Sandbox snapshot aborted because memory reclaim fence failed before VM pause",
 				"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "kind", task.kind)
-			return func() {}, err
+			return noop, noop, err
 		}
 		klog.InfoS("sandbox RootfsOnly snapshot proceeding despite balloon cleanup warning; reclaim fence remains active",
 			"sandboxID", sandboxUID, "snapshotID", task.snapshotID, "err", fenceErr)
 	}
-	return releaseReclaimFence, nil
+	releaseOnPublishing := releaseReclaimFence
+	if keepPausedForSnapshotKind(task.kind) {
+		releaseOnPublishing = noop
+	}
+	return releaseOnPublishing, releaseReclaimFence, nil
 }
 
 func (m *SandboxManager) reconcileRecoveredMemoryReclaim(ctx context.Context, recovered map[string]*SandboxMetadata) {
@@ -89,6 +94,31 @@ func (m *SandboxManager) reconcileRecoveredMemoryReclaim(ctx context.Context, re
 	}
 }
 
+func (m *SandboxManager) reconcileRecoveredSandboxAsync(ctx context.Context, sandboxUID string) {
+	if sandboxUID == "" {
+		return
+	}
+	hooks := m.memoryReclaimHooks()
+	if hooks == nil {
+		return
+	}
+	go hooks.ReconcileRecovered(context.WithoutCancel(ctx), []string{sandboxUID})
+}
+
+func (m *SandboxManager) hasPausedCheckpointLocked(identity fastletapi.SandboxIdentity) bool {
+	for _, task := range m.snapshots {
+		if task == nil || task.kind != fastletapi.SnapshotKindCheckpoint || !sameSnapshotSandboxClaim(task.identity.Sandbox, identity) {
+			continue
+		}
+		if task.phase == fastletapi.SnapshotPhaseCreating ||
+			task.phase == fastletapi.SnapshotPhasePublishing ||
+			task.phase == fastletapi.SnapshotPhaseSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
 // ListRunningSandboxesForReclaim returns all currently running, non-fenced
 // Sandboxes managed by this Fastlet along with their configured memory limit.
 func (m *SandboxManager) ListRunningSandboxesForReclaim() []RunningSandboxMemory {
@@ -96,7 +126,7 @@ func (m *SandboxManager) ListRunningSandboxesForReclaim() []RunningSandboxMemory
 	defer m.mu.RUnlock()
 	result := make([]RunningSandboxMemory, 0, len(m.sandboxes))
 	for uid, metadata := range m.sandboxes {
-		if metadata == nil || metadata.Phase != sandboxStateRunning || metadata.RecoveryRequired {
+		if metadata == nil || metadata.Phase != sandboxStateRunning || metadata.RecoveryRequired || m.hasPausedCheckpointLocked(metadata.Config.Identity) {
 			continue
 		}
 		memMiB := 0

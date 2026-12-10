@@ -158,6 +158,39 @@ func TestReclaimerBeginSnapshot(t *testing.T) {
 		require.ErrorContains(t, err, "park balloon stats interval")
 		release()
 	})
+
+	t.Run("waits_after_recovered_target_zero_and_activate", func(t *testing.T) {
+		h := newTestHarness(t, 850, 1000, func(cfg *Config, h *reclaimHarness) {
+			cfg.SnapshotDeflateTimeout = 500 * time.Millisecond
+			h.balloon.asyncMode = true
+		})
+		// Simulate pre-restart wake that PATCHed target=0 while guest actual_mib is still 512.
+		h.addSandbox("sb-rec-deflate", 2048, 1500, 0)
+		h.balloon.converge("sb-rec-deflate", 512)
+		h.balloon.configs["sb-rec-deflate"] = runtimecontract.BalloonConfig{
+			AmountMiB: 0, DeflateOnOOM: true, StatsPollingIntervalS: 65535, FreePageReporting: true,
+		}
+
+		h.rec.ReconcileRecovered(context.Background(), []string{"sb-rec-deflate"})
+		h.activateStats() // marks balloonChecked=true via GET /balloon without reading GetBalloonStats
+
+		done := make(chan error, 1)
+		var release func()
+		go func() {
+			var err error
+			release, err = h.rec.BeginSnapshot(context.Background(), "sb-rec-deflate")
+			done <- err
+		}()
+		require.Eventually(t, func() bool {
+			h.balloon.mu.Lock()
+			defer h.balloon.mu.Unlock()
+			return h.balloon.statsCalls["sb-rec-deflate"] > 0
+		}, time.Second, 5*time.Millisecond)
+		h.balloon.converge("sb-rec-deflate", 0)
+		require.NoError(t, <-done)
+		release()
+		h.assertDeflatedParked("sb-rec-deflate")
+	})
 }
 
 func TestReclaimerFallbacksAndGuestOOM(t *testing.T) {
@@ -253,4 +286,53 @@ func TestReclaimerReconcileRecovered(t *testing.T) {
 	h.rec.mu.Lock()
 	require.Empty(t, h.rec.pendingRecoveryReset)
 	h.rec.mu.Unlock()
+}
+
+func TestReclaimerTerminalBalloonErrors(t *testing.T) {
+	cases := []struct {
+		name            string
+		setup           func(h *reclaimHarness)
+		wantCgroupCalls int
+	}{
+		{
+			name: "unsupported_on_get_config_falls_back_to_cgroup",
+			setup: func(h *reclaimHarness) {
+				h.addSandbox("sb-term", 2048, 1500, 128)
+				h.balloon.configErr["sb-term"] = runtimecontract.ErrBalloonUnsupported
+			},
+			wantCgroupCalls: 1,
+		},
+		{
+			name: "stats_disabled_on_interval_falls_back_to_cgroup",
+			setup: func(h *reclaimHarness) {
+				h.addSandbox("sb-term", 2048, 1500, 128)
+				h.balloon.intervalErr["sb-term"] = runtimecontract.ErrBalloonStatsDisabled
+			},
+			wantCgroupCalls: 1,
+		},
+		{
+			name: "sandbox_not_found_clears_inflated_state",
+			setup: func(h *reclaimHarness) {
+				h.addSandbox("sb-term", 2048, 1500, 0)
+				h.inflateOnce()
+				h.balloon.statsErr["sb-term"] = runtimecontract.ErrSandboxNotFound
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHarness(t, 850, 1000)
+			tc.setup(h)
+			if tc.wantCgroupCalls > 0 {
+				h.activateStats()
+				require.Len(t, h.leaves.reclaimCalls["sb-term"], tc.wantCgroupCalls)
+			} else {
+				h.stepN(2, 2*time.Second)
+			}
+			v := h.entryView("sb-term")
+			require.True(t, v.balloonUnsupported)
+			require.Zero(t, v.inflatedMiB)
+		})
+	}
 }
