@@ -5,8 +5,11 @@ state_root=${FAST_SANDBOX_STATE_ROOT:-/var/lib/fast-sandbox/firecracker}
 socket_dir=/run/fast-sandbox/overlaybd
 tools=/opt/fast-sandbox/oci/current/bin
 cache="$state_root/overlaybd/cache"
-mkdir -p "$socket_dir" "$cache"
-chmod 0700 "$socket_dir"
+daemon_dir="$state_root/overlaybd/daemon"
+recovery_state_dir="$daemon_dir/state"
+legacy_daemon_dir="$cache/daemon"
+mkdir -p "$socket_dir" "$cache" "$daemon_dir"
+chmod 0700 "$socket_dir" "$daemon_dir"
 exec 9>"$socket_dir/daemon.lock"
 flock -n 9 || { echo 'another node ublkd owns the socket/cache' >&2; exit 1; }
 rm -f "$socket_dir/ublkd.sock.qualification.json" "$socket_dir/ublkd.sock" "$socket_dir"/ublkd.*.sock
@@ -64,20 +67,39 @@ socket_wait_attempts=100
 if [ "$recovery_mode" != off ]; then
   socket_wait_attempts=$(( (recovery_timeout + 30) * 10 ))
 fi
-# Persist a per-node instance tag under $cache/daemon/instance-id so restarts
-# on the same node keep identical ublksrv_flags while sibling nodes sharing a
-# host kernel /dev/ublk-control (e.g. Kind) never collide.
+# Persist daemon recovery metadata outside $cache so wiping the block cache
+# across restarts preserves ublksrv_flags ownership and active device state
+# while sibling nodes sharing /dev/ublk-control (e.g. Kind) never collide.
+# Migrate legacy $cache/daemon/{state,instance-id} once for live upgrades.
+if [ ! -e "$recovery_state_dir" ] && [ -d "$legacy_daemon_dir/state" ]; then
+  mv "$legacy_daemon_dir/state" "$recovery_state_dir"
+fi
+mkdir -p "$recovery_state_dir"
+chmod 0700 "$recovery_state_dir"
+
+instance_id_file="$daemon_dir/instance-id"
+legacy_instance_id_file="$legacy_daemon_dir/instance-id"
+if [ ! -s "$instance_id_file" ] && [ -s "$legacy_instance_id_file" ]; then
+  legacy_tag=
+  IFS= read -r legacy_tag < "$legacy_instance_id_file" || true
+  if [ -n "$legacy_tag" ]; then
+    tmp_id="${instance_id_file}.tmp.$$"
+    printf '%s\n' "$legacy_tag" > "$tmp_id"
+    chmod 0600 "$tmp_id"
+    mv "$tmp_id" "$instance_id_file"
+  fi
+  rm -f "$legacy_instance_id_file"
+fi
+
 instance_tag=${OVERLAYBD_INSTANCE_TAG:-}
 if [ -z "$instance_tag" ]; then
-  mkdir -p "$cache/daemon"
-  instance_id_file="$cache/daemon/instance-id"
   if [ -s "$instance_id_file" ]; then
     IFS= read -r instance_tag < "$instance_id_file" || true
   fi
   if [ -z "$instance_tag" ]; then
     node_part=${NODE_NAME:-$(uname -n 2>/dev/null || echo node)}
     rand_part=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
-    instance_tag="${node_part}:${cache}:${rand_part}"
+    instance_tag="${node_part}:${daemon_dir}:${rand_part}"
     tmp_id="${instance_id_file}.tmp.$$"
     printf '%s\n' "$instance_tag" > "$tmp_id"
     chmod 0600 "$tmp_id"
@@ -86,6 +108,7 @@ if [ -z "$instance_tag" ]; then
 fi
 "$tools/overlaybd-ublkd" --socket-path "$boot_sock" \
      --service-config "$socket_dir/service.json" --cache-dir "$cache" \
+     --state-dir "$recovery_state_dir" \
      --pool-low "$pool_low" \
      --pool-high "$pool_high" \
      --pool-size-gb "$pool_size" \
