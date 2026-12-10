@@ -169,16 +169,7 @@ func (c *Client) pullImage(ctx context.Context, stateRoot, image, expectedDigest
 		return fmt.Errorf("%w: image reference is required", runtimecontract.ErrInvalidConfig)
 	}
 	dir := imageDir(stateRoot, image)
-	if expectedDigest != "" {
-		digest, ok, err := CachedManifestDigest(stateRoot, image)
-		if err != nil {
-			return err
-		}
-		if ok && digest != expectedDigest {
-			return fmt.Errorf("%w: cached image %q", ErrImageDigestMismatch, image)
-		}
-	}
-	if complete, err := cacheComplete(dir); err != nil {
+	if complete, err := cacheCompleteAtDigest(dir, expectedDigest); err != nil {
 		return err
 	} else if complete {
 		return nil

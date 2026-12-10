@@ -318,6 +318,20 @@ func TestServerPinImageReplayAfterEviction(t *testing.T) {
 			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
 
 			delete(fixture.puller.fail, pin.Image)
+			// A matching manifest alone is insufficient if an artifact
+			// disappears during restoration.
+			fixture.puller.seed = func(root, image string) error {
+				if err := seedCache(root, image); err != nil {
+					return err
+				}
+				return os.Remove(agentpull.ImageRootfsPath(root, image))
+			}
+			status, wireError, _ = fixture.do(t, agentprotocol.RoutePinImage, pin)
+			require.Equal(t, http.StatusNotFound, status)
+			require.Equal(t, agentprotocol.ErrorNotFound, wireError.Code)
+			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
+
+			fixture.puller.seed = seedCache
 			status, wireError, raw = fixture.do(t, agentprotocol.RoutePinImage, pin)
 			require.Equal(t, http.StatusOK, status)
 			require.Empty(t, wireError.Code)
@@ -326,7 +340,7 @@ func TestServerPinImageReplayAfterEviction(t *testing.T) {
 			ready, err = agentpull.ImageReady(fixture.stateRoot, pin.Image)
 			require.NoError(t, err)
 			require.True(t, ready)
-			require.Equal(t, 4, fixture.puller.pullCount(pin.Image))
+			require.Equal(t, 5, fixture.puller.pullCount(pin.Image))
 			require.Equal(t, 1, fixture.state.Snapshot().PinCount)
 		})
 	}

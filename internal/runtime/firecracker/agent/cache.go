@@ -234,6 +234,12 @@ func ImageReady(stateRoot, image string) (bool, error) {
 	return cacheComplete(imageDir(stateRoot, image))
 }
 
+// ImageReadyAtDigest checks the committed manifest and its files together.
+// An empty digest accepts any complete manifest.
+func ImageReadyAtDigest(stateRoot, image, digest string) (bool, error) {
+	return cacheCompleteAtDigest(imageDir(stateRoot, image), digest)
+}
+
 // CheckpointReady reports whether reference has a committed non-rootfsOnly
 // checkpoint pull whose manifest digest matches artifactDigest and whose full
 // native artifact set is present and verified.
@@ -283,6 +289,10 @@ func CachedManifestDigest(stateRoot, image string) (string, bool, error) {
 // idempotency check: a complete cache is never touched again (the trade-off
 // is documented on Client.PullImage).
 func cacheComplete(dir string) (bool, error) {
+	return cacheCompleteAtDigest(dir, "")
+}
+
+func cacheCompleteAtDigest(dir, digest string) (bool, error) {
 	payload, err := os.ReadFile(filepath.Join(dir, manifestName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -293,6 +303,9 @@ func cacheComplete(dir string) (bool, error) {
 	document, err := parseManifest(payload)
 	if err != nil {
 		return false, nil //nolint:nilerr // a corrupt cached manifest means the pull is not complete
+	}
+	if digest != "" && sha256Hex(payload) != digest {
+		return false, fmt.Errorf("%w: cached manifest", ErrImageDigestMismatch)
 	}
 	return manifestFilesComplete(dir, document)
 }

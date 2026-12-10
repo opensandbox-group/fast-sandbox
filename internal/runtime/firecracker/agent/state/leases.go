@@ -328,6 +328,7 @@ func (s *State) GetLease(leaseID string) (agentprotocol.Lease, bool) {
 // under a fresh lease id, and the in-memory counts die with the process.
 // The failed caller still sees an error and can retry.
 func (s *State) run(id agentprotocol.Identity, op Op, args any, do func() (any, error), apply func(result any)) (any, error) {
+	// Only pin replays can restore cache data based on the original image.
 	var pinImage string
 	if pin, ok := args.(pinImageArgs); ok {
 		pinImage = pin.Image
