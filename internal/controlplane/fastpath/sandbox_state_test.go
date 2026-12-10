@@ -1799,3 +1799,194 @@ func TestResumeSandboxRejectsMutatedResourceIntentOnResourceAwarePool(t *testing
 	require.Equal(t, createsBefore, len(fastlet.createRequests), "rejected resource drift must not invoke Fastlet CreateSandbox")
 	fastlet.mu.Unlock()
 }
+
+func TestResumeSandboxCandidateSwitchAbortsOnConcurrentPause(t *testing.T) {
+	server, k8sClient, registry, fastlet := newV2Server(t)
+	candA := testCandidate("fastlet-a", "pod-a", "10.0.0.1")
+	candB := testCandidate("fastlet-b", "pod-b", "10.0.0.2")
+	registry.candidates = []placement.FastletInfo{candA, candB}
+	registry.fastlets = map[placement.FastletID]placement.FastletInfo{candA.ID: candA, candB.ID: candB}
+	fastlet.createFailures = map[string]error{
+		"10.0.0.1": &fastletapi.CreateCallError{
+			Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+			Failure:     &fastletapi.FastletError{Code: fastletapi.ErrorCapacityRejected, Reason: fastletapi.AdmissionReasonSlotFull, Message: "full", Retryable: true},
+		},
+	}
+
+	key := types.NamespacedName{Namespace: "default", Name: "sbx-cas-pause-race"}
+	sbx := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-cas-pause-race", Namespace: "default", UID: types.UID("uid-cas-pause-race"), Generation: 2},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sbx))
+	require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+	sbx.Status.Placement = apiv1alpha2.PlacementStatus{Attempt: 1}
+	sbx.Status.DataPlane = apiv1alpha2.DataPlaneStatus{RouteGeneration: 2}
+	sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+		State:      apiv1alpha2.RuntimePaused,
+		Generation: 1,
+		Checkpoint: &apiv1alpha2.CheckpointStatus{
+			CheckpointID:   "ckpt-cas-pause",
+			ManifestRef:    "oci://registry.example/checkpoints/cas@sha256:cas1",
+			ArtifactDigest: "sha256:cas1",
+			PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			FastletName:    "fastlet-a",
+			FastletPodUID:  "pod-a",
+		},
+	}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+	// Flip spec.state back to Paused while candidate 0 is rejecting, before
+	// candidate 1's assignment CAS runs.
+	fastlet.beforeCreate = func(req *fastletapi.CreateSandboxRequest) {
+		if req.Identity.FastletPodUID == "pod-a" {
+			var cur apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(context.Background(), key, &cur))
+			cur.Spec.State = apiv1alpha2.SandboxStatePaused
+			cur.Generation++
+			require.NoError(t, k8sClient.Update(context.Background(), &cur))
+		}
+	}
+
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+		Sandbox: expectedReference("sbx-cas-pause-race", "default"),
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.Contains(t, err.Error(), "concurrent pause")
+
+	fastlet.mu.Lock()
+	require.Equal(t, []string{"10.0.0.1"}, fastlet.createIPs, "concurrent pause must abort before calling fallback Fastlet")
+	fastlet.mu.Unlock()
+
+	var persisted apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+	env, envErr := assignment.AssignmentFromAnnotation(&persisted)
+	require.NoError(t, envErr)
+	require.Nil(t, env, "rejected candidate assignment annotation must be cleaned up after concurrent pause abort")
+}
+
+func TestResumeSandboxRejectsExpiredSandbox(t *testing.T) {
+	t.Run("expired_without_reset_rejected_before_commit", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		server.now = func() time.Time { return now }
+
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-expired-paused"}
+		expiredAt := metav1.NewTime(now.Add(-time.Minute))
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sbx-expired-paused", Namespace: "default", UID: types.UID("uid-expired-paused"), Generation: 2},
+			Spec: apiv1alpha2.SandboxSpec{
+				Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused,
+				ExpireTime: &expiredAt,
+			},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePaused,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-expired",
+				ManifestRef:    "oci://registry.example/checkpoints/exp@sha256:e1",
+				ArtifactDigest: "sha256:e1",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+		_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+			Sandbox: expectedReference("sbx-expired-paused", "default"),
+		})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.Contains(t, err.Error(), "expired")
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.Equal(t, apiv1alpha2.SandboxStatePaused, persisted.Spec.State)
+		env, envErr := assignment.AssignmentFromAnnotation(&persisted)
+		require.NoError(t, envErr)
+		require.Nil(t, env)
+		fastlet.mu.Lock()
+		require.Empty(t, fastlet.createRequests)
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("expire_time_overridden_by_newer_accepted_reset_allowed", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		server.now = func() time.Time { return now }
+
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-reset-override-exp"}
+		oldExpire := metav1.NewTime(now.Add(-10 * time.Minute))
+		acceptedReset := metav1.NewTime(now.Add(-5 * time.Minute))
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sbx-reset-override-exp", Namespace: "default", UID: types.UID("uid-reset-override-exp"), Generation: 3},
+			Spec: apiv1alpha2.SandboxSpec{
+				Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused,
+				ExpireTime: &oldExpire, ResetRevision: &acceptedReset,
+			},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State:                 apiv1alpha2.RuntimePaused,
+			AcceptedResetRevision: &acceptedReset,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-reset-exp",
+				ManifestRef:    "oci://registry.example/checkpoints/exp@sha256:e2",
+				ArtifactDigest: "sha256:e2",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+		resp, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+			Sandbox: expectedReference("sbx-reset-override-exp", "default"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, fastpathv2.RuntimeState_RUNTIME_STATE_READY, resp.Sandbox.Runtime.State)
+	})
+
+	t.Run("expired_during_inflight_restore_aborts_projection", func(t *testing.T) {
+		server, k8sClient, _, fastlet := newV2Server(t)
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		currentNow := now
+		server.now = func() time.Time { return currentNow }
+
+		key := types.NamespacedName{Namespace: "default", Name: "sbx-expire-inflight"}
+		expireAt := metav1.NewTime(now.Add(10 * time.Second))
+		sbx := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sbx-expire-inflight", Namespace: "default", UID: types.UID("uid-expire-inflight"), Generation: 2},
+			Spec: apiv1alpha2.SandboxSpec{
+				Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused,
+				ExpireTime: &expireAt,
+			},
+		}
+		require.NoError(t, k8sClient.Create(context.Background(), sbx))
+		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
+		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
+			State: apiv1alpha2.RuntimePaused,
+			Checkpoint: &apiv1alpha2.CheckpointStatus{
+				CheckpointID:   "ckpt-exp-inflight",
+				ManifestRef:    "oci://registry.example/checkpoints/exp@sha256:e3",
+				ArtifactDigest: "sha256:e3",
+				PublishState:   apiv1alpha2.CheckpointPublishStatePublished,
+			},
+		}
+		require.NoError(t, k8sClient.Status().Update(context.Background(), sbx))
+
+		fastlet.beforeCreate = func(*fastletapi.CreateSandboxRequest) {
+			currentNow = now.Add(time.Minute)
+		}
+
+		_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
+			Sandbox: expectedReference("sbx-expire-inflight", "default"),
+		})
+		require.Equal(t, codes.Aborted, status.Code(err))
+		require.Contains(t, err.Error(), "expired")
+
+		var persisted apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(context.Background(), key, &persisted))
+		require.NotEqual(t, apiv1alpha2.RuntimeReady, persisted.Status.Runtime.State)
+	})
+}

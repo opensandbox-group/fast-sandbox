@@ -792,7 +792,17 @@ func sandboxResetPending(sandbox *apiv1alpha2.Sandbox) bool {
 		sandbox.Spec.ResetRevision.After(sandbox.Status.Runtime.AcceptedResetRevision.Time)
 }
 
-func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) (alreadyRunning bool, err error) {
+func sandboxExpirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
+	if sandbox == nil || sandbox.Spec.ExpireTime == nil {
+		return false
+	}
+	if acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision; acceptedReset != nil && acceptedReset.After(sandbox.Spec.ExpireTime.Time) {
+		return false
+	}
+	return !now.Before(sandbox.Spec.ExpireTime.Time)
+}
+
+func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest, now time.Time) (alreadyRunning bool, err error) {
 	if sandbox.DeletionTimestamp != nil {
 		return false, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 	}
@@ -806,14 +816,17 @@ func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpath
 	case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
 		return false, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q and cannot be resumed; use resetRevision to start a fresh instance", sandbox.Status.Runtime.State)
 	}
+	if sandboxResetPending(sandbox) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox reset is pending; cannot resume from the previous checkpoint")
+	}
+	if sandboxExpirationPending(sandbox, now) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox desired lifetime expired and cannot be resumed; use resetRevision to start a fresh instance")
+	}
 	// The desired state is already Running (a resumed or never-paused
 	// Sandbox): idempotent success. This also covers a replay while the
 	// resume is still converging.
 	if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused {
 		return true, nil
-	}
-	if sandboxResetPending(sandbox) {
-		return false, status.Error(codes.FailedPrecondition, "Sandbox reset is pending; cannot resume from the previous checkpoint")
 	}
 	// Once released (Paused or Publishing), resuming requires the recorded
 	// checkpoint. Before release a checkpoint may not exist yet and Resume
@@ -846,7 +859,7 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
-	alreadyRunning, err := validateResumePreconditions(sandbox, request)
+	alreadyRunning, err := validateResumePreconditions(sandbox, request, s.clockNow())
 	if err != nil {
 		return nil, err
 	}
@@ -1034,7 +1047,7 @@ func (s *Server) commitResumeIntentAndAssignment(
 		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
 			return err
 		}
-		nextEnvelope, restore, mutated, prepErr := prepareResumeCommit(ctx, &current, initial.UID, pool, parameters, candidate, runtimeInstanceID, request)
+		nextEnvelope, restore, mutated, prepErr := prepareResumeCommit(ctx, &current, initial.UID, pool, parameters, candidate, runtimeInstanceID, request, s.clockNow())
 		if prepErr != nil {
 			return prepErr
 		}
@@ -1067,6 +1080,7 @@ func prepareResumeCommit(
 	candidate placement.FastletInfo,
 	runtimeInstanceID string,
 	request *fastpathv2.ResumeSandboxRequest,
+	now time.Time,
 ) (envelope assignment.AssignmentEnvelope, needsRestore, mutated bool, err error) {
 	if current.UID != expectedUID {
 		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", expectedUID, current.UID)
@@ -1074,7 +1088,7 @@ func prepareResumeCommit(
 	if err := checkReferenceUID(current, request.Sandbox.ExpectedUid); err != nil {
 		return assignment.AssignmentEnvelope{}, false, false, err
 	}
-	alreadyRunning, err := validateResumePreconditions(current, request)
+	alreadyRunning, err := validateResumePreconditions(current, request, now)
 	if err != nil {
 		return assignment.AssignmentEnvelope{}, false, false, err
 	}
@@ -1295,6 +1309,9 @@ func (s *Server) advanceResumeAssignment(ctx context.Context, accepted *accepted
 		if ctx.Err() != nil {
 			return status.FromContextError(ctx.Err()).Err()
 		}
+		if status.Code(err) != codes.Unknown {
+			return err
+		}
 		if errors.Is(err, assignment.ErrAssignmentProjectionConflict) {
 			return status.Errorf(codes.Aborted, "assignment status projection did not converge: %v", err)
 		}
@@ -1305,8 +1322,7 @@ func (s *Server) advanceResumeAssignment(ctx context.Context, accepted *accepted
 }
 
 func (s *Server) casResumeAssignment(ctx context.Context, accepted *acceptedResume, next assignment.AssignmentEnvelope) (*apiv1alpha2.Sandbox, error) {
-	key := client.ObjectKeyFromObject(accepted.sandbox)
-	sandbox, err := assignment.CASAssignmentAnnotation(ctx, s.K8sClient, key, accepted.assignment, next)
+	sandbox, err := s.casResumeAssignmentAttempt(ctx, accepted, next)
 	if !errors.Is(err, assignment.ErrAssignmentProjectionConflict) {
 		return sandbox, err
 	}
@@ -1316,7 +1332,7 @@ func (s *Server) casResumeAssignment(ctx context.Context, accepted *acceptedResu
 		Duration: 10 * time.Millisecond, Factor: 2, Jitter: .1, Cap: 200 * time.Millisecond, Steps: 32,
 	}).DelayFunc().Until(waitCtx, true, true, func(ctx context.Context) (bool, error) {
 		var attemptErr error
-		sandbox, attemptErr = assignment.CASAssignmentAnnotation(ctx, s.K8sClient, key, accepted.assignment, next)
+		sandbox, attemptErr = s.casResumeAssignmentAttempt(ctx, accepted, next)
 		if errors.Is(attemptErr, assignment.ErrAssignmentProjectionConflict) {
 			return false, nil
 		}
@@ -1328,6 +1344,110 @@ func (s *Server) casResumeAssignment(ctx context.Context, accepted *acceptedResu
 		err = fmt.Errorf("projection did not converge within %s: %w", assignmentProjectionWaitTimeout, assignment.ErrAssignmentProjectionConflict)
 	}
 	return sandbox, err
+}
+
+// casResumeAssignmentAttempt advances AnnotationAssignment to the next fallback
+// candidate only while the Running resume intent, spec generation, and
+// checkpoint lineage remain intact. Without this fence, a concurrent spec
+// update back to Paused could clear ResumeCheckpoint and make the fallback
+// candidate boot a fresh image instead of restoring the checkpoint.
+func (s *Server) casResumeAssignmentAttempt(ctx context.Context, accepted *acceptedResume, next assignment.AssignmentEnvelope) (*apiv1alpha2.Sandbox, error) {
+	if err := accepted.assignment.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid expected assignment: %w", err)
+	}
+	nextValue, err := assignment.EncodeAssignment(next)
+	if err != nil {
+		return nil, err
+	}
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	expectedCheckpointID := ""
+	if accepted.sandbox.Status.Runtime.Checkpoint != nil {
+		expectedCheckpointID = accepted.sandbox.Status.Runtime.Checkpoint.CheckpointID
+	}
+	var result *apiv1alpha2.Sandbox
+	err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var current apiv1alpha2.Sandbox
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return err
+		}
+		if err := s.validateResumeCandidateSwitch(&current, accepted, expectedCheckpointID); err != nil {
+			return err
+		}
+		before := current.DeepCopy()
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+		current.Annotations[assignment.AnnotationAssignment] = nextValue
+		if err := s.K8sClient.Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		result = current.DeepCopy()
+		return nil
+	})
+	if err != nil {
+		s.cleanupSupersededRejectedResumeAssignment(ctx, accepted, err)
+	}
+	return result, err
+}
+
+func (s *Server) validateResumeCandidateSwitch(current *apiv1alpha2.Sandbox, accepted *acceptedResume, expectedCheckpointID string) error {
+	if current.UID != accepted.sandbox.UID {
+		return status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", accepted.sandbox.UID, current.UID)
+	}
+	if current.DeletionTimestamp != nil {
+		return assignment.ErrSandboxDeleting
+	}
+	if current.Spec.State != apiv1alpha2.SandboxStateRunning {
+		return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent pause")
+	}
+	if current.Generation != accepted.sandbox.Generation {
+		return status.Errorf(codes.Aborted, "Sandbox generation changed during resume: expected %d, current %d", accepted.sandbox.Generation, current.Generation)
+	}
+	if sandboxResetPending(current) || resetRevisionAdvanced(accepted.sandbox, current) {
+		return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
+	}
+	if sandboxExpirationPending(current, s.clockNow()) {
+		return status.Error(codes.FailedPrecondition, "Sandbox desired lifetime expired and cannot be resumed; use resetRevision to start a fresh instance")
+	}
+	if current.Status.Runtime.Checkpoint == nil ||
+		(expectedCheckpointID != "" && current.Status.Runtime.Checkpoint.CheckpointID != expectedCheckpointID) {
+		return status.Error(codes.Aborted, "Sandbox checkpoint changed concurrently during resume")
+	}
+	annotated, err := assignment.AssignmentFromAnnotation(current)
+	if err != nil {
+		return err
+	}
+	if annotated == nil || *annotated != accepted.assignment {
+		return assignment.ErrAssignmentAnnotationChanged
+	}
+	if _, err := assignment.EffectiveAssignment(current); err != nil {
+		return err
+	}
+	return nil
+}
+
+// cleanupSupersededRejectedResumeAssignment removes the proven-rejected
+// candidate's unprojected assignment annotation when a concurrent pause
+// supersedes a fallback switch, so the Paused Sandbox is not left with an
+// orphaned assignment annotation.
+func (s *Server) cleanupSupersededRejectedResumeAssignment(ctx context.Context, accepted *acceptedResume, switchErr error) {
+	if status.Code(switchErr) != codes.Aborted && status.Code(switchErr) != codes.FailedPrecondition {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	key := client.ObjectKeyFromObject(accepted.sandbox)
+	var current apiv1alpha2.Sandbox
+	if err := s.K8sClient.Get(cleanupCtx, key, &current); err != nil {
+		return
+	}
+	if current.UID != accepted.sandbox.UID || current.Status.Placement.FastletName != "" ||
+		current.Spec.State != apiv1alpha2.SandboxStatePaused || !resumeAssignmentMatches(&current, accepted.assignment) {
+		return
+	}
+	if _, _, err := assignment.RemoveAssignmentAnnotation(cleanupCtx, s.K8sClient, key, accepted.assignment); err != nil {
+		klog.FromContext(ctx).V(2).Info("cleanup of rejected resume assignment deferred", "sandbox", current.Name, "err", err)
+	}
 }
 
 func resumeAssignmentMatches(current *apiv1alpha2.Sandbox, expected assignment.AssignmentEnvelope) bool {
@@ -1388,6 +1508,9 @@ func (s *Server) projectFastPathResumeStatus(
 		}
 		if sandboxResetPending(current) || resetRevisionAdvanced(resumed, current) {
 			return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
+		}
+		if sandboxExpirationPending(current, s.clockNow()) {
+			return status.Error(codes.Aborted, "Sandbox expired during resume")
 		}
 		curEnvelope, envErr := assignment.AssignmentFromAnnotation(current)
 		if envErr != nil || curEnvelope == nil || *curEnvelope != expectedAssignment {
