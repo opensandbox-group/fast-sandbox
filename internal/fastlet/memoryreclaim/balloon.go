@@ -348,7 +348,17 @@ func (r *Reclaimer) setStatsIntervalLocked(ctx context.Context, entry *sandboxEn
 	err := r.balloon.UpdateBalloonStatsInterval(callCtx, entry.uid, intervalS)
 	cancel()
 	if err != nil {
-		r.classifyBalloonError("stats_interval", entry, err, started, true)
+		terminal := r.classifyBalloonError("stats_interval", entry, err, started, true)
+		if !terminal && intervalS != r.config.StatsIdleIntervalS {
+			// Ambiguous activation write (e.g. client timeout after Firecracker
+			// applied 2s): conservatively mark stats active so wakes, below-watermark
+			// sweeps, and snapshots park it, while forcing a re-probe on next reclaim.
+			r.mu.Lock()
+			entry.statsInterval = intervalS
+			entry.statsActivatedAt = r.now()
+			entry.balloonChecked = false
+			r.mu.Unlock()
+		}
 		return err
 	}
 	observeBalloonCall("stats_interval", metricResultSuccess, started)

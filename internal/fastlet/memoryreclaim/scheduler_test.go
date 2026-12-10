@@ -272,4 +272,13 @@ func TestReclaimerAmbiguousInflateErrorReconciliation(t *testing.T) {
 	h.rec.wakeWG.Wait()
 	h.assertDeflatedParked("sb-ambig")
 	h.assertDeflatedParked("sb-dbl")
+
+	// Ambiguous stats activation error (timeout after PATCH 2s) still parks on wake/low watermark.
+	h.addSandbox("sb-stats-ambig", 2048, 1500, 0)
+	h.balloon.intervalErr["sb-stats-ambig"] = context.DeadlineExceeded
+	h.activateStats()
+	delete(h.balloon.intervalErr, "sb-stats-ambig")
+	h.agg.setUsage(500, 1000)
+	h.stepAfter(2 * time.Second)
+	h.assertDeflatedParked("sb-stats-ambig")
 }
