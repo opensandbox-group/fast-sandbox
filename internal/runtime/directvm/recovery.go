@@ -365,7 +365,8 @@ func (c *Coordinator) holdFencedAttemptLocked(
 	}
 
 	record.RecoveryRequired = true
-	if record.Phase == InstancePhaseStarting && (inspectErr != nil || !obs.BootVerified) {
+	if errors.Is(inspectErr, ErrBootRecoveryPending) ||
+		(record.Phase == InstancePhaseStarting && (inspectErr != nil || !obs.BootVerified)) {
 		record.BootRecoveryPending = true
 	}
 	if err := c.store.Commit(ctx, record); err != nil {

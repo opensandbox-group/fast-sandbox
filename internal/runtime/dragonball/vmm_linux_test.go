@@ -98,6 +98,12 @@ func TestVMMRecoveryAndCleanupRequireProcessProof(t *testing.T) {
 	launch := launchRecord{Identity: record.Attempt.Identity, Token: strings.Repeat("ab", 32), Executable: exeIdentity,
 		CgroupPath: record.CgroupPath, Cgroup: cgroupIdentity}
 	launchPath := filepath.Join(record.Attempt.Dir, launchFile)
+	_, err = readLaunch(&record)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, os.WriteFile(launchPath, []byte("{"), 0600))
+	_, err = readLaunch(&record)
+	require.ErrorContains(t, err, "decode")
+	require.NotErrorIs(t, err, os.ErrNotExist)
 	require.NoError(t, writeJSON(launchPath, launch))
 
 	cmd := exec.Command(executable, launch.Token, record.Attempt.ControlEndpoint)

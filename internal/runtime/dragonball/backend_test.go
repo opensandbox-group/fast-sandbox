@@ -55,6 +55,25 @@ func TestColdBootResolver(t *testing.T) {
 	require.Equal(t, "198.18.77.3", prepared.Boot.GuestNetwork.IP)
 	require.Nil(t, prepared.StateFiles)
 
+	for _, memory := range []string{"1Mi", "257Mi", "256.5Mi", "1048578Mi", "100Ei"} {
+		t.Run(memory, func(t *testing.T) {
+			request := config
+			request.Limits.Memory = memory
+			_, err := backend.Runtime.EnsureSandbox(t.Context(), &fastletapi.EnsureSandboxInput{Sandbox: request})
+			require.ErrorIs(t, err, runtimecontract.ErrInvalidConfig)
+			records, err := store.List(t.Context())
+			require.NoError(t, err)
+			require.Empty(t, records, "invalid memory must fail before reserving runtime resources")
+		})
+	}
+	upper := config
+	upper.Limits.Memory = "1Ti"
+	sourceAtLimit, err := assets.ResolveBoot(t.Context(), upper)
+	require.NoError(t, err)
+	prepared, err = assets.PrepareBoot(t.Context(), directvm.VMRef{}, sourceAtLimit, upper)
+	require.NoError(t, err)
+	require.EqualValues(t, 1048576, prepared.Boot.MemoryMiB)
+
 	for _, tc := range []struct {
 		name    string
 		desired fastletapi.SandboxDesiredSpec

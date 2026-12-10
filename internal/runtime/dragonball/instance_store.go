@@ -72,7 +72,7 @@ func (s *instanceStore) read(uid string) (*directvm.InstanceRecord, error) {
 	}
 	var record directvm.InstanceRecord
 	if err := readJSON(path, &record); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, uid)
 	} else if err != nil {
 		return nil, err
 	}
@@ -100,10 +100,7 @@ func (s *instanceStore) List(ctx context.Context) ([]directvm.InstanceRecord, er
 		}
 		record, err := s.read(uid)
 		if err != nil {
-			return nil, err
-		}
-		if record == nil {
-			return nil, fmt.Errorf("Dragonball record %q disappeared during recovery", uid)
+			return nil, fmt.Errorf("list Dragonball record %q: %w", uid, err)
 		}
 		records = append(records, *record)
 	}
@@ -121,7 +118,7 @@ func (s *instanceStore) Current(ctx context.Context, uid string) (*directvm.Inst
 
 func (s *instanceStore) FindExact(ctx context.Context, id fastletapi.SandboxIdentity) (*directvm.InstanceRecord, error) {
 	record, err := s.Current(ctx, id.SandboxUID)
-	if err == nil && record != nil && !runtimecontract.SameRuntimeIdentity(record.Config.Identity, id) {
+	if err == nil && !runtimecontract.SameRuntimeIdentity(record.Config.Identity, id) {
 		return nil, directvm.ErrIdentityMismatch
 	}
 	return record, err
@@ -150,7 +147,7 @@ func (s *instanceStore) commit(ctx context.Context, record directvm.InstanceReco
 		return err
 	}
 	current, err := s.read(id.SandboxUID)
-	if err != nil {
+	if err != nil && !errors.Is(err, runtimecontract.ErrSandboxNotFound) {
 		return err
 	}
 	if current != nil && !runtimecontract.SameRuntimeIdentity(current.Config.Identity, id) {
@@ -166,7 +163,10 @@ func (s *instanceStore) Forget(ctx context.Context, id fastletapi.SandboxIdentit
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	record, err := s.read(id.SandboxUID)
-	if err != nil || record == nil {
+	if errors.Is(err, runtimecontract.ErrSandboxNotFound) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, id) {

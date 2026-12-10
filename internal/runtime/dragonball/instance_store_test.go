@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 )
 
@@ -53,6 +54,8 @@ func TestInstanceStorePersistsAndFencesAttempts(t *testing.T) {
 	require.ErrorIs(t, restarted.Forget(ctx, stale.Config.Identity), directvm.ErrIdentityMismatch)
 	require.NoError(t, restarted.Forget(ctx, record.Config.Identity))
 	require.NoError(t, restarted.Forget(ctx, record.Config.Identity))
+	_, err = restarted.FindExact(ctx, record.Config.Identity)
+	require.ErrorIs(t, err, runtimecontract.ErrSandboxNotFound)
 	require.NoError(t, restarted.Commit(ctx, stale))
 	require.ErrorIs(t, restarted.Forget(ctx, record.Config.Identity), directvm.ErrIdentityMismatch)
 }
@@ -65,6 +68,9 @@ func TestInstanceStoreFailsClosedOnUnreadableRecord(t *testing.T) {
 	path, err := store.recordPath(record.Config.Identity.SandboxUID)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, []byte("{"), 0600))
+	_, err = store.FindExact(ctx, record.Config.Identity)
+	require.ErrorContains(t, err, "decode")
+	require.NotErrorIs(t, err, runtimecontract.ErrSandboxNotFound)
 	_, err = store.List(ctx)
 	require.ErrorContains(t, err, "decode")
 	require.ErrorContains(t, store.Commit(ctx, record), "decode")

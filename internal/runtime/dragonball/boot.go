@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	LocalImage    = "dragonball-local:ext4"
-	localProvider = "dragonball-local"
-	mib           = 1 << 20
-	maxVCPUs      = 254
+	LocalImage      = "dragonball-local:ext4"
+	localProvider   = "dragonball-local"
+	mib             = 1 << 20
+	maxVCPUs        = 254
+	memoryAlignment = 2 * mib
+	maxMemory       = 1 << 40
 )
 
 type bootStore struct {
@@ -105,8 +107,9 @@ func (s *bootStore) bootParameters(limits fastletapi.SandboxRuntimeLimits) (dire
 		return directvm.BootParameters{}, fmt.Errorf("%w: invalid Dragonball CPU limit %q", runtimecontract.ErrInvalidConfig, limits.CPU)
 	}
 	memory, err := resource.ParseQuantity(limits.Memory)
-	if err != nil || memory.CmpInt64(mib) < 0 || memory.Value() < mib {
-		return directvm.BootParameters{}, fmt.Errorf("%w: invalid Dragonball memory limit %q", runtimecontract.ErrInvalidConfig, limits.Memory)
+	if err != nil || memory.CmpInt64(memoryAlignment) < 0 || memory.CmpInt64(maxMemory) > 0 ||
+		memory.Value()%memoryAlignment != 0 || memory.CmpInt64(memory.Value()) != 0 {
+		return directvm.BootParameters{}, fmt.Errorf("%w: Dragonball memory limit %q must be a multiple of 2 MiB between 2 MiB and 1 TiB", runtimecontract.ErrInvalidConfig, limits.Memory)
 	}
 	guest := s.guest
 	return directvm.BootParameters{

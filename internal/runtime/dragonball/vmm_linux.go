@@ -74,7 +74,7 @@ func (v *vmm) instance(ctx context.Context, vm directvm.VMRef) (*directvm.Instan
 	if err != nil {
 		return nil, err
 	}
-	if record == nil || record.Attempt != vm {
+	if record.Attempt != vm {
 		return nil, directvm.ErrIdentityMismatch
 	}
 	return record, nil
@@ -83,9 +83,7 @@ func (v *vmm) instance(ctx context.Context, vm directvm.VMRef) (*directvm.Instan
 func readLaunch(record *directvm.InstanceRecord) (*launchRecord, error) {
 	path := filepath.Join(record.Attempt.Dir, launchFile)
 	var launch launchRecord
-	if err := readJSON(path, &launch); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
+	if err := readJSON(path, &launch); err != nil {
 		return nil, err
 	}
 	decoded, err := hex.DecodeString(launch.Token)
@@ -105,12 +103,10 @@ func (v *vmm) Start(ctx context.Context, spec directvm.VMStartSpec) error {
 	if err != nil {
 		return err
 	}
-	prior, err := readLaunch(record)
-	if err != nil {
-		return err
-	}
-	if prior != nil {
+	if _, err := readLaunch(record); err == nil {
 		return v.awaitStart(ctx, spec)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 
 	guest := spec.Boot.GuestNetwork
@@ -207,7 +203,7 @@ func (v *vmm) process(ctx context.Context, vm directvm.VMRef) (*ownedProcess, er
 		return nil, err
 	}
 	launch, err := readLaunch(record)
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	if launch != nil {

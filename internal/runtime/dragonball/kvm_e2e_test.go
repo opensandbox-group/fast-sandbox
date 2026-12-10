@@ -37,6 +37,7 @@ import (
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	fastletserver "fast-sandbox/internal/fastlet/server"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	"fast-sandbox/internal/runtime/firecracker"
 )
@@ -95,11 +96,39 @@ func TestDragonballColdBootKVM(t *testing.T) {
 	require.Equal(t, first.PID, labRunning(t, store, original).PID)
 	require.Eventually(t, func() bool { return labPing(t, proxy.URL, issuer, original) == http.StatusOK }, 20*time.Second, 100*time.Millisecond)
 	t.Logf("same-Pod recovery retained PID %d and restored the Execd route", first.PID)
+	route, err := proxyStore.Lookup(original.SandboxUID)
+	require.NoError(t, err)
+
+	stop()
+	runningSocket := first.Attempt.ControlEndpoint
+	require.NoError(t, os.Rename(runningSocket, runningSocket+".held"))
+	address, _, stop = startLabFastlet(t, root, "normal", 3)
+	fencedRunning := labRunning(t, store, original)
+	require.True(t, fencedRunning.RecoveryRequired)
+	require.True(t, fencedRunning.BootRecoveryPending)
+	require.Equal(t, first.PID, fencedRunning.PID)
+	require.Equal(t, slot.ID, checkLabResources(t, root, fencedRunning).ID)
+	_, err = proxyStore.Lookup(original.SandboxUID)
+	require.ErrorIs(t, err, fastletproxy.ErrRouteDraining)
+	require.Equal(t, http.StatusServiceUnavailable, labPing(t, proxy.URL, issuer, original))
+	labCheckCapacityHeld(t, client, address, pod, revision)
+
+	require.NoError(t, os.Rename(runningSocket+".held", runningSocket))
+	labWaitForRoute(t, client, address, proxy.URL, issuer, original)
+	resumed, err := proxyStore.Lookup(original.SandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, route.RouteKey, resumed.RouteKey)
+	require.Equal(t, route.RouteSpec, resumed.RouteSpec)
+	verified := labRunning(t, store, original)
+	require.Equal(t, first.PID, verified.PID)
+	require.False(t, verified.RecoveryRequired)
+	require.False(t, verified.BootRecoveryPending)
+	t.Logf("Running recovery: Fastlet started with PID %d and capacity retained, suspended the existing route, and resumed the same route after verification", first.PID)
 	labDeleteAndCheck(t, client, address, store, proxyStore, first, slot)
 	stop()
 
 	replacement := labIdentity(pod, original.SandboxUID, 2)
-	address, _, stop = startLabFastlet(t, root, "interrupt", 3)
+	address, _, stop = startLabFastlet(t, root, "interrupt", 4)
 	replacementRequest := labCreateRequest(replacement, revision)
 	requestBody, err := json.Marshal(replacementRequest)
 	require.NoError(t, err)
@@ -129,18 +158,13 @@ func TestDragonballColdBootKVM(t *testing.T) {
 
 	socket := starting.Attempt.ControlEndpoint
 	require.NoError(t, os.Rename(socket, socket+".held"))
-	address, _, _ = startLabFastlet(t, root, "normal", 4)
+	address, _, _ = startLabFastlet(t, root, "normal", 5)
 	fenced, err := store.FindExact(ctx, replacement)
 	require.NoError(t, err)
 	require.NotNil(t, fenced)
 	require.True(t, fenced.RecoveryRequired)
 	require.True(t, fenced.BootRecoveryPending)
-	denied := labCreateRequest(labIdentity(pod, "vm-b", 1), revision)
-	denied.Completion = ""
-	var rejected fastletapi.CreateSandboxResponse
-	status := labPost(t, client, address+labCreate, denied, &rejected)
-	require.GreaterOrEqual(t, status, 400)
-	require.Equal(t, 1, rejected.Admission.Used, "uncertain attempt must retain its capacity")
+	labCheckCapacityHeld(t, client, address, pod, revision)
 	retry := replacementRequest
 	retry.Completion = ""
 	var replay fastletapi.CreateSandboxResponse
@@ -149,13 +173,7 @@ func TestDragonballColdBootKVM(t *testing.T) {
 	require.Contains(t, []int{http.StatusNotFound, http.StatusServiceUnavailable}, labPing(t, proxy.URL, issuer, replacement))
 
 	require.NoError(t, os.Rename(socket+".held", socket))
-	require.Eventually(t, func() bool {
-		heartbeat, err := client.Get(address + fastletapi.HeartbeatPath)
-		if err == nil {
-			_ = heartbeat.Body.Close()
-		}
-		return err == nil && labPing(t, proxy.URL, issuer, replacement) == http.StatusOK
-	}, 30*time.Second, 150*time.Millisecond, "route should return after the original launcher can be verified")
+	labWaitForRoute(t, client, address, proxy.URL, issuer, replacement)
 	adopted := labRunning(t, store, replacement)
 	require.Equal(t, pid, adopted.PID)
 	require.Equal(t, starting.SeparateDisk.Path, adopted.SeparateDisk.Path)
@@ -163,12 +181,33 @@ func TestDragonballColdBootKVM(t *testing.T) {
 	t.Logf("interrupted Create: held PID %d while the socket was absent, then adopted it and restored Execd HTTP 200", pid)
 
 	var stale fastletapi.DeleteSandboxResponse
-	status = labPost(t, client, address+labDelete, fastletapi.DeleteSandboxRequest{Identity: original}, &stale)
+	status := labPost(t, client, address+labDelete, fastletapi.DeleteSandboxRequest{Identity: original}, &stale)
 	require.Equal(t, http.StatusConflict, status)
 	checkLabResources(t, root, adopted)
 	require.Equal(t, http.StatusOK, labPing(t, proxy.URL, issuer, replacement))
 	require.Equal(t, http.StatusForbidden, labPing(t, proxy.URL, issuer, original))
 	labDeleteAndCheck(t, client, address, store, proxyStore, adopted, nextSlot)
+}
+
+func labCheckCapacityHeld(t *testing.T, client *http.Client, address, pod, revision string) {
+	t.Helper()
+	denied := labCreateRequest(labIdentity(pod, "vm-b", 1), revision)
+	denied.Completion = ""
+	var rejected fastletapi.CreateSandboxResponse
+	status := labPost(t, client, address+labCreate, denied, &rejected)
+	require.GreaterOrEqual(t, status, 400)
+	require.Equal(t, 1, rejected.Admission.Used, "uncertain attempt must retain its capacity")
+}
+
+func labWaitForRoute(t *testing.T, client *http.Client, address, proxyURL string, issuer *routeauth.Issuer, identity fastletapi.SandboxIdentity) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		heartbeat, err := client.Get(address + fastletapi.HeartbeatPath)
+		if err == nil {
+			_ = heartbeat.Body.Close()
+		}
+		return err == nil && labPing(t, proxyURL, issuer, identity) == http.StatusOK
+	}, 30*time.Second, 150*time.Millisecond, "route should return after the original launcher can be verified")
 }
 
 func labIdentity(pod, uid string, generation int64) fastletapi.SandboxIdentity {
@@ -281,8 +320,8 @@ func labDeleteAndCheck(t *testing.T, client *http.Client, address string, store 
 	var result fastletapi.DeleteSandboxResponse
 	require.Equal(t, http.StatusOK, labPost(t, client, address+labDelete, req, &result), "%+v", result.Error)
 	require.Eventually(t, func() bool {
-		current, err := store.Current(t.Context(), req.Identity.SandboxUID)
-		return err == nil && current == nil
+		_, err := store.Current(t.Context(), req.Identity.SandboxUID)
+		return errors.Is(err, runtimecontract.ErrSandboxNotFound)
 	}, 20*time.Second, 50*time.Millisecond)
 	for _, path := range []string{record.Attempt.ControlEndpoint, record.SeparateDisk.Path, record.CgroupPath, slot.NetNSPath} {
 		_, err := os.Lstat(path)
