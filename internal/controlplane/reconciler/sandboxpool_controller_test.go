@@ -971,6 +971,42 @@ func TestResourceAwareScaleExcludesEveryFastletOnPressuredNode(t *testing.T) {
 		"node pressure must remove sibling Fastlets from the same scaler view used by placement")
 }
 
+// TestResourceAwareScaleBackfillsACordonedNode is the scale-side half of
+// #282: a cordoned node's Fastlets leave the usable capacity view, so the
+// Pool asks for extra Fastlets elsewhere instead of believing the node's
+// idle slots can serve demand. The uncordoned control keeps the same two
+// Fastlets and does not ask for replacements.
+func TestResourceAwareScaleBackfillsACordonedNode(t *testing.T) {
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pods := []corev1.Pod{
+		*fastletPod("fastlet-cordoned", "uid-cordoned", "10.0.0.1"),
+		*fastletPod("fastlet-sibling", "uid-sibling", "10.0.0.2"),
+	}
+	cordoned := resourceAwareControllerFastlet("fastlet-cordoned", "uid-cordoned", 0, fastletapi.AdmissionStateBlocked, now)
+	cordoned.NodeName = "node-a"
+	cordoned.ResourceReceivedAt = now
+	cordoned.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeUnschedulable
+	sibling := resourceAwareControllerFastlet("fastlet-sibling", "uid-sibling", 0, fastletapi.AdmissionStateOpen, now)
+	sibling.NodeName = "node-a"
+	sibling.ResourceReceivedAt = now
+	observed := map[string]placement.FastletInfo{
+		"fastlet-cordoned/uid-cordoned": cordoned,
+		"fastlet-sibling/uid-sibling":   sibling,
+	}
+
+	blocked := placement.FreshHostMemoryPressureNodes([]placement.FastletInfo{cordoned, sibling}, now, placement.DefaultObservationStaleAfter)
+	require.NotEmpty(t, blocked, "a fresh cordon must fence the node")
+	snapshot := resourcePoolSnapshotForTest(pool, pods, poolDemand{observedAt: now, observedFastlets: observed, blockedNodes: blocked})
+	backfilled := snapshot.planCapacity(&SandboxPoolReconciler{}, nil).target
+	require.Equal(t, 3, backfilled,
+		"the cordoned node's Fastlets must leave the steady view so the Pool backfills elsewhere")
+
+	healthy := resourcePoolSnapshotForTest(pool, pods, poolDemand{observedAt: now, observedFastlets: observed})
+	require.Less(t, healthy.planCapacity(&SandboxPoolReconciler{}, nil).target, backfilled,
+		"without the cordon the same two idle Fastlets cover the Pool floor and need no replacements")
+}
+
 func TestResourceAwareScaleExcludesStartingFastletOnPressuredNode(t *testing.T) {
 	now := time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)
 	pool := resourceAwareScalingPool()

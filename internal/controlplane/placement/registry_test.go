@@ -472,6 +472,26 @@ func TestNodeUnschedulableFenceRequiresFreshObservation(t *testing.T) {
 	require.False(t, HasFreshHostMemoryPressure(cordoned, registryNow, DefaultObservationStaleAfter))
 }
 
+// TestBlindCordonFenceStaysNodeWide pins the bounded-hold form of the #282
+// fence: a cordoned Fastlet that lost its Node observation past the grace
+// window publishes UNKNOWN/NODE_CORDON_UNOBSERVED, which still excludes the
+// node from pool capacity planning (the Fastlet keeps rejecting admission,
+// but the state no longer looks like a clean maintenance cordon). An
+// ordinary telemetry-gap UNKNOWN stays Fastlet-local.
+func TestBlindCordonFenceStaysNodeWide(t *testing.T) {
+	blind := resourceAwareFastlet("blind", 0, fastletapi.AdmissionStateUnknown, 2)
+	blind.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeCordonUnobserved
+	blind.ResourceReceivedAt = registryNow
+	require.True(t, HasFreshHostMemoryPressure(blind, registryNow, DefaultObservationStaleAfter),
+		"the bounded-hold cordon UNKNOWN must keep fencing the node")
+
+	telemetryGap := resourceAwareFastlet("gap", 0, fastletapi.AdmissionStateUnknown, 2)
+	telemetryGap.Admission.Resources.Reason = fastletapi.AdmissionReasonTelemetryMissing
+	telemetryGap.ResourceReceivedAt = registryNow
+	require.False(t, HasFreshHostMemoryPressure(telemetryGap, registryNow, DefaultObservationStaleAfter),
+		"an ordinary telemetry gap is not a node-wide fence")
+}
+
 // TestLegacySlotModeIgnoresTheNodeFence documents the deliberate scope of
 // #282: the fence rides the resource-admission path, so a LegacySlot Pool
 // (no resource-aware admission) is not fenced by a cordon. The trade-off is

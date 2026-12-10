@@ -117,9 +117,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // ServeHTTP routes the versioned RPCs. Every request carries the caller
 // identity in its body; an empty PodUID is rejected (403).
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) { //nolint:gocognit // explicit versioned RPC routing table; refactor tracked separately
-	if request.URL.Path == agentprotocol.RouteHealth {
-		// Periodic UDS health probes run fleet-wide and carry no lifecycle
-		// signal; suppress tracing so they do not flood root traces.
+	if request.URL.Path == agentprotocol.RouteHealth || request.URL.Path == agentprotocol.RouteNodeCordon {
+		// Periodic UDS probes (health fleet-wide, node-cordon on the
+		// admission cadence) carry no lifecycle signal; suppress tracing so
+		// they do not flood root traces.
 		request = request.WithContext(observability.WithoutTracing(request.Context()))
 	} else {
 		var span oteltrace.Span
@@ -214,6 +215,10 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) { 
 	case agentprotocol.RouteHealth:
 		s.handleRead(writer, request, func(ctx context.Context, identity agentprotocol.Identity) (any, error) {
 			return s.Backend.Health(ctx)
+		})
+	case agentprotocol.RouteNodeCordon:
+		s.handleRead(writer, request, func(ctx context.Context, identity agentprotocol.Identity) (any, error) {
+			return s.Backend.NodeCordon(ctx)
 		})
 	case agentprotocol.RoutePublishImage:
 		s.handleMutating(writer, request, func(ctx context.Context, payload json.RawMessage) (any, error) {

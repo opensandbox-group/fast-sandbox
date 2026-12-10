@@ -633,6 +633,10 @@ func (a *artifactStoreTestAgent) HostHealth(context.Context) (agentprotocol.Heal
 	return agentprotocol.HealthResponse{}, nil
 }
 
+func (a *artifactStoreTestAgent) NodeCordon(context.Context) (agentprotocol.NodeCordonResponse, error) {
+	return agentprotocol.NodeCordonResponse{}, nil
+}
+
 func (a *artifactStoreTestAgent) PinImage(context.Context, string, string) (string, error) {
 	return "", nil
 }

@@ -213,6 +213,17 @@ func (s *Service) Health(_ context.Context) (agentprotocol.HealthResponse, error
 	return response, nil
 }
 
+// NodeCordon reports the cached cordon observation without the Health cache
+// walk. The Fastlet's admission observer polls this every sample, so it must
+// stay a constant-time read.
+func (s *Service) NodeCordon(_ context.Context) (agentprotocol.NodeCordonResponse, error) {
+	if s.nodeCordoned == nil {
+		return agentprotocol.NodeCordonResponse{}, nil
+	}
+	cordoned, observed := s.nodeCordoned()
+	return agentprotocol.NodeCordonResponse{Observed: observed, Cordoned: cordoned}, nil
+}
+
 // PublishImage publishes a node-local snapshot artifact set. A template set
 // is written under the requested index key; a checkpoint set writes no index
 // and is addressed by the returned manifestRef + artifactDigest. A store

@@ -843,10 +843,26 @@ func FreshHostMemoryPressureNodes(infos []FastletInfo, now time.Time, staleAfter
 func HasFreshHostMemoryPressure(info FastletInfo, now time.Time, staleAfter time.Duration) bool {
 	status := info.Admission.Resources
 	return info.NodeName != "" && status != nil && status.Version == "v2" &&
-		status.State == fastletapi.AdmissionStateBlocked &&
-		nodeWideAdmissionFenceReason(status.Reason) &&
+		nodeWideAdmissionFence(status) &&
 		!info.ResourceReceivedAt.IsZero() && now.Sub(info.ResourceReceivedAt) <= staleAfter &&
 		!info.LastHeartbeat.IsZero() && now.Sub(info.LastHeartbeat) <= staleAfter
+}
+
+// nodeWideAdmissionFence reports whether the published resource admission
+// state fences the whole node. A blocked memory/cordon verdict does; so does
+// the bounded-hold form of the cordon fence (UNKNOWN with
+// NODE_CORDON_UNOBSERVED), where the Fastlet kept rejecting admission but
+// lost its Node observation past the grace window. The latter must stay a
+// node-wide fence so pool capacity planning does not silently count a node
+// whose admission state is no longer observable.
+func nodeWideAdmissionFence(status *fastletapi.ResourceAdmissionStatus) bool {
+	switch status.State {
+	case fastletapi.AdmissionStateBlocked:
+		return nodeWideAdmissionFenceReason(status.Reason)
+	case fastletapi.AdmissionStateUnknown:
+		return status.Reason == fastletapi.AdmissionReasonNodeCordonUnobserved
+	}
+	return false
 }
 
 // nodeWideAdmissionFenceReason reports whether a blocked reason fences the

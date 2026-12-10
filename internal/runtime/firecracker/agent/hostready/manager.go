@@ -150,11 +150,12 @@ func (m *Manager) nextDelay(ready bool) time.Duration {
 	return retry
 }
 
-// RunCordonWatch observes spec.unschedulable on its own short cadence until
-// the context is canceled. The full readiness pass stays minutes-long; this
-// loop only reads the Node, so a cordon fences admission without waiting
-// for the next pass. A manager without a Node client (checks-only mode) has
-// nothing to observe and returns immediately.
+// RunCordonWatch observes spec.unschedulable until the context is canceled.
+// The full readiness pass stays minutes-long; this loop only reads the Node
+// (a single-object watch when the client supports it, a short-interval
+// GetNode loop otherwise), so a cordon fences admission in seconds without
+// waiting for the next pass. A manager without a Node client (checks-only
+// mode) has nothing to observe and returns immediately.
 func (m *Manager) RunCordonWatch(ctx context.Context) {
 	if m.reconciler == nil {
 		return
@@ -163,17 +164,7 @@ func (m *Manager) RunCordonWatch(ctx context.Context) {
 	if interval <= 0 {
 		interval = DefaultCordonWatchInterval
 	}
-	m.reconciler.ObserveCordon(ctx)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			m.reconciler.ObserveCordon(ctx)
-		}
-	}
+	m.reconciler.WatchCordon(ctx, interval)
 }
 
 // pass runs one full check/install/label cycle and reports whether the host is ready.

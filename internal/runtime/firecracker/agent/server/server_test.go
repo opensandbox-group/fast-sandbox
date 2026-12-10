@@ -647,5 +647,29 @@ func TestServerHealthProbeSkipsTracing(t *testing.T) {
 	status, wireErr, _ := fixture.do(t, agentprotocol.RouteHealth, identity(""))
 	require.Equal(t, http.StatusOK, status)
 	require.Empty(t, wireErr.Code)
-	require.Empty(t, spans.Ended(), "/v1/health probes must not emit root trace spans")
+
+	status, wireErr, _ = fixture.do(t, agentprotocol.RouteNodeCordon, identity(""))
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, wireErr.Code)
+	require.Empty(t, spans.Ended(), "periodic health and node-cordon probes must not emit root trace spans")
+}
+
+// TestServerNodeCordonRoute serves the dedicated cordon read: identity is
+// required like every read RPC, and the body is the two-boolean pair (no
+// cache or lease scan). The fixture has no reconciler, so the pair reports
+// "not observed".
+func TestServerNodeCordonRoute(t *testing.T) {
+	fixture := newServerFixture(t)
+
+	status, wireErr, _ := fixture.do(t, agentprotocol.RouteNodeCordon, agentprotocol.Identity{})
+	require.Equal(t, http.StatusForbidden, status, "reads require a caller identity")
+	require.Equal(t, agentprotocol.ErrorUnauthorized, wireErr.Code)
+
+	status, wireErr, raw := fixture.do(t, agentprotocol.RouteNodeCordon, identity(""))
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, wireErr.Code)
+	var response agentprotocol.NodeCordonResponse
+	require.NoError(t, json.Unmarshal(raw, &response))
+	require.False(t, response.Observed)
+	require.False(t, response.Cordoned)
 }

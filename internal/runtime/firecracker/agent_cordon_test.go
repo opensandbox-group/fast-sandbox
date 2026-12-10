@@ -16,15 +16,14 @@ func TestNodeCordonProbeLocalModeIsNil(t *testing.T) {
 	require.Nil(t, services.nodeCordonProbe())
 }
 
-// TestNodeCordonProbeReadsTheAgentHostHealth is the Fastlet side of the #282
-// signal chain: cordoned/observed come straight from the agent health
-// endpoint, and an unobserved node (agent without the reconciler) reports
-// observed=false rather than "uncordoned".
-func TestNodeCordonProbeReadsTheAgentHostHealth(t *testing.T) {
-	cordoned := true
+// TestNodeCordonProbeReadsTheAgentNodeCordonEndpoint is the Fastlet side of
+// the #282 signal chain: cordoned/observed come straight from the agent's
+// light node-cordon endpoint (no cache walk), and an unobserved node (agent
+// without the reconciler) reports observed=false rather than "uncordoned".
+func TestNodeCordonProbeReadsTheAgentNodeCordonEndpoint(t *testing.T) {
 	services := &firecrackerBackendServices{
 		agentSocket: "/run/agent.sock",
-		agentClient: &fakeAgentClient{hostHealth: agentprotocol.HealthResponse{OK: true, HostUnschedulable: &cordoned}},
+		agentClient: &fakeAgentClient{nodeCordon: agentprotocol.NodeCordonResponse{Observed: true, Cordoned: true}},
 	}
 	probe := services.nodeCordonProbe()
 	require.NotNil(t, probe)
@@ -34,7 +33,7 @@ func TestNodeCordonProbeReadsTheAgentHostHealth(t *testing.T) {
 
 	unobserved := &firecrackerBackendServices{
 		agentSocket: "/run/agent.sock",
-		agentClient: &fakeAgentClient{hostHealth: agentprotocol.HealthResponse{OK: true}},
+		agentClient: &fakeAgentClient{},
 	}
 	_, observed = unobserved.nodeCordonProbe()()
 	require.False(t, observed, "an agent without the node reconciler reports no observation")
@@ -45,7 +44,7 @@ func TestNodeCordonProbeReadsTheAgentHostHealth(t *testing.T) {
 func TestNodeCordonProbeSurvivesAnUnreachableAgent(t *testing.T) {
 	services := &firecrackerBackendServices{
 		agentSocket: "/run/agent.sock",
-		agentClient: &fakeAgentClient{healthErr: errors.New("agent down")},
+		agentClient: &fakeAgentClient{cordonErr: errors.New("agent down")},
 	}
 	probe := services.nodeCordonProbe()
 	require.NotNil(t, probe)
