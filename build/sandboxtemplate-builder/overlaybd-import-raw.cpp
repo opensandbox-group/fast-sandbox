@@ -2,7 +2,7 @@
  * overlaybd-import-raw — import a raw disk/memory image into an OverlayBD
  * LSMT commit layer.
  *
- * The source is scanned in fixed windows; fully zero windows are omitted
+ * The source data extents are scanned in fixed windows; zero windows are omitted
  * and leading/trailing zero blocks are trimmed, keeping at most one mapping
  * per window so ext4 metadata does not produce millions of index entries.
  * Data is written in ascending offset order, flushed periodically, sealed
@@ -75,10 +75,44 @@ void write_exact(IFile *layer, const void *buffer, size_t count, off_t offset) {
     }
 }
 
+// A filesystem may conservatively report holes as data. Falling back to a
+// linear scan preserves correctness on filesystems without SEEK_DATA support.
+uint64_t next_data_window(int fd, uint64_t offset, uint64_t size) {
+    off_t data;
+    do {
+        data = lseek(fd, static_cast<off_t>(offset), SEEK_DATA);
+    } while (data < 0 && errno == EINTR);
+    if (data < 0) {
+        if (errno == ENXIO) return size;
+        if (errno == EINVAL || errno == ENOTSUP) return offset;
+        fail("failed to seek source data");
+    }
+    if (static_cast<uint64_t>(data) < offset || static_cast<uint64_t>(data) >= size) {
+        errno = EIO;
+        fail("invalid source data extent");
+    }
+    return std::max(offset, static_cast<uint64_t>(data) / kBufferSize * kBufferSize);
+}
+
+void read_exact(int fd, void *buffer, size_t count, uint64_t offset) {
+    size_t done = 0;
+    while (done < count) {
+        ssize_t nread = pread(fd, static_cast<unsigned char *>(buffer) + done,
+                              count - done, static_cast<off_t>(offset + done));
+        if (nread < 0 && errno == EINTR) continue;
+        if (nread <= 0) {
+            if (nread == 0) errno = EIO;
+            fail("failed to read source raw image");
+        }
+        done += static_cast<size_t>(nread);
+    }
+}
+
 struct ImportStats {
     uint64_t logical_bytes = 0;
     uint64_t stored_bytes = 0;
     uint64_t mappings = 0;
+    uint64_t scanned_bytes = 0;
 };
 
 ImportStats import_raw(int source_fd, uint64_t source_size, LSMT::IFileRW *layer,
@@ -86,27 +120,15 @@ ImportStats import_raw(int source_fd, uint64_t source_size, LSMT::IFileRW *layer
     std::vector<unsigned char> buffer(kBufferSize);
     ImportStats stats;
     stats.logical_bytes = source_size;
-    uint64_t cache_drop_offset = 0;
+    uint64_t pending_bytes = 0;
 
     for (uint64_t offset = 0; offset < source_size;) {
+        offset = next_data_window(source_fd, offset, source_size);
+        if (offset == source_size) break;
         size_t count = static_cast<size_t>(
             std::min<uint64_t>(buffer.size(), source_size - offset));
-        size_t done = 0;
-        while (done < count) {
-            ssize_t nread = pread(source_fd, buffer.data() + done, count - done,
-                                  static_cast<off_t>(offset + done));
-            if (nread < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                fail("failed to read source raw image");
-            }
-            if (nread == 0) {
-                errno = EIO;
-                fail("unexpected end of source raw image");
-            }
-            done += static_cast<size_t>(nread);
-        }
+        read_exact(source_fd, buffer.data(), count, offset);
+        stats.scanned_bytes += count;
 
         // At most one mapping per 4 MiB window: skip fully zero windows,
         // omit leading/trailing zero blocks, store the rest verbatim.
@@ -126,30 +148,34 @@ ImportStats import_raw(int source_fd, uint64_t source_size, LSMT::IFileRW *layer
             stats.stored_bytes += stored_size;
             ++stats.mappings;
         }
-        offset += count;
-
-        // Periodic flush plus dropping scanned source pages from the cache
-        // keeps peak memory bounded for multi-GiB images. offset == 0 must
-        // not flush: fadvise with len 0 means "to EOF" and would drop the
-        // whole source file's page cache on the first iteration.
+        // Bound dirty output by bytes actually written, including when sparse
+        // source offsets jump across a flush boundary.
+        pending_bytes += count;
         constexpr uint64_t kFlushInterval = 256ULL * 1024 * 1024;
-        if ((offset > 0 && offset % kFlushInterval == 0) || offset == source_size) {
+        if (pending_bytes >= kFlushInterval) {
             if (data_file->fsync() != 0) {
                 fail("failed to sync writable OverlayBD layer");
             }
-            if (posix_fadvise(source_fd, static_cast<off_t>(cache_drop_offset),
-                              static_cast<off_t>(offset - cache_drop_offset),
-                              POSIX_FADV_DONTNEED) != 0) {
-                fprintf(stderr, "warning: failed to drop source page cache: %s\n",
-                        strerror(errno));
-            }
-            cache_drop_offset = offset;
+            pending_bytes = 0;
         }
+        int advice = posix_fadvise(source_fd, static_cast<off_t>(offset),
+                                  static_cast<off_t>(count), POSIX_FADV_DONTNEED);
+        if (advice != 0) {
+            fprintf(stderr, "warning: failed to drop source page cache: %s\n",
+                    strerror(advice));
+        }
+        offset += count;
     }
     return stats;
 }
 
 void verify_commit(int source_fd, uint64_t source_size, const char *commit_path) {
+    struct stat source_stat {};
+    if (fstat(source_fd, &source_stat) != 0 ||
+        static_cast<uint64_t>(source_stat.st_size) != source_size) {
+        errno = EIO;
+        fail("source size changed during import");
+    }
     std::unique_ptr<IFile> commit_file(open_photon_file(commit_path, O_RDONLY));
     std::unique_ptr<LSMT::IFileRO> layer(LSMT::open_file_ro(commit_file.release(), true));
     if (!layer) {
@@ -163,21 +189,38 @@ void verify_commit(int source_fd, uint64_t source_size, const char *commit_path)
     }
     std::vector<unsigned char> source(kBufferSize);
     std::vector<unsigned char> restored(kBufferSize);
+    // With no parent, an unmapped LSMT range reads as zeros. Compare the
+    // union of source data and committed mappings; only ranges proven holes
+    // on BOTH sides can be skipped. This still checks the whole logical disk,
+    // including unexpected mappings in a source hole and missing mappings.
+    const auto *index = layer->index();
+    const auto *mappings = index->buffer();
+    uint64_t previous_end = 0;
+    for (size_t i = 0; i < index->size(); ++i) {
+        uint64_t start = mappings[i].offset * kSectorSize;
+        uint64_t end = mappings[i].end() * kSectorSize;
+        if (start < previous_end || end <= start || end > source_size) {
+            errno = EIO;
+            fail("invalid committed mapping");
+        }
+        previous_end = end;
+    }
+    size_t next_mapping = 0;
     for (uint64_t offset = 0; offset < source_size;) {
+        while (next_mapping < index->size() &&
+               mappings[next_mapping].end() * kSectorSize <= offset) {
+            ++next_mapping;
+        }
+        uint64_t mapped_offset = source_size;
+        if (next_mapping < index->size()) {
+            mapped_offset = std::max(offset,
+                mappings[next_mapping].offset * kSectorSize / kBufferSize * kBufferSize);
+        }
+        offset = std::min(next_data_window(source_fd, offset, source_size), mapped_offset);
+        if (offset == source_size) break;
         size_t count = static_cast<size_t>(
             std::min<uint64_t>(source.size(), source_size - offset));
-        size_t done = 0;
-        while (done < count) {
-            ssize_t nread = pread(source_fd, source.data() + done, count - done,
-                                  static_cast<off_t>(offset + done));
-            if (nread < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                fail("failed to read source for verification");
-            }
-            done += static_cast<size_t>(nread);
-        }
+        read_exact(source_fd, source.data(), count, offset);
         ssize_t nread = layer->pread(restored.data(), count, static_cast<off_t>(offset));
         if (nread != static_cast<ssize_t>(count)) {
             if (nread >= 0) {
@@ -266,16 +309,17 @@ int main(int argc, char **argv) {
     if (errno != ENOENT) {
         fail("failed to check output", commit_path);
     }
+    verify_commit(source_fd, static_cast<uint64_t>(source_stat.st_size), data_path);
+
     if (rename(data_path, commit_path) != 0) {
         fail("failed to publish sealed OverlayBD layer", commit_path);
     }
 
-    verify_commit(source_fd, static_cast<uint64_t>(source_stat.st_size), commit_path);
     close(source_fd);
     photon::fini();
 
     printf("OVERLAYBD_IMPORT_SUCCEEDED logical_bytes=%" PRIu64
-           " stored_bytes=%" PRIu64 " mappings=%" PRIu64 "\n",
-           stats.logical_bytes, stats.stored_bytes, stats.mappings);
+           " stored_bytes=%" PRIu64 " mappings=%" PRIu64 " scanned_bytes=%" PRIu64 "\n",
+           stats.logical_bytes, stats.stored_bytes, stats.mappings, stats.scanned_bytes);
     return EXIT_SUCCESS;
 }
