@@ -9,7 +9,7 @@ Use it to reproduce the suite on a fresh host or to triage failures.
 | Item | Value |
 |------|-------|
 | Machine | Bare-metal with `/dev/kvm` and `/dev/net/tun` (VT-x); root runner |
-| Reference host | `agent-sandbox033067064046.sg52` — 96 logical CPUs, 504 GiB, Alibaba Cloud Linux 3 (kernel 5.10.134) |
+| Reference host | Bare-metal Linux host — 96 logical CPUs, 504 GiB RAM, Linux kernel 5.10 |
 | Tools | `ip`, `iptables`, `sysctl`, `ping`, `tcpdump`, `tar`, `curl`; docker not required |
 | StateRoot | **XFS with `reflink=1` required when OCI is disabled** — provision with `scripts/firecracker-xfs-stateroot.sh --loop`. With `FAST_SANDBOX_OCI_ENABLED=true`, Fastlet skips XFS/reflink validation with a warning; native rootfs copies and snapshot pauses may take longer |
 | Disk headroom | Keep ≥ 20% free; high occupancy measurably inflates GuestCopy/rootfs timing (see Results) |
