@@ -38,6 +38,7 @@ type vmmFakeServer struct {
 	calls            []string
 	snapshotLoads    []SnapshotLoadRequest
 	snapshotCreates  []SnapshotCreateRequest
+	writeMemory      func(SnapshotCreateRequest) error
 	failPath         map[string]int
 	failResume       bool
 	onSnapshotCreate func()
@@ -101,7 +102,12 @@ func (s *vmmFakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		if req.SnapshotPath != "" {
 			_ = os.WriteFile(req.SnapshotPath, []byte("vmstate-bytes"), 0o600)
 		}
-		if req.MemFilePath != "" {
+		if s.writeMemory != nil {
+			if err := s.writeMemory(req); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		} else if req.MemFilePath != "" {
 			_ = os.WriteFile(req.MemFilePath, []byte("memory-bytes"), 0o600)
 		}
 		if s.onSnapshotCreate != nil {
@@ -724,6 +730,12 @@ func TestVMMEngineStopAndCleanup(t *testing.T) {
 		// Seed private files and store-owned files to verify exact cleanup boundary.
 		require.NoError(t, os.WriteFile(spec.VM.ControlEndpoint, []byte("sock"), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(spec.VM.Dir, processLogName), []byte("log"), 0o640))
+		sharedMemory := filepath.Join(stateRoot, "shared-memory.snap")
+		require.NoError(t, os.WriteFile(sharedMemory, []byte("memory"), 0o600))
+		require.NoError(t, initializeMemoryDiffBase(spec.VM.Dir, sharedMemory))
+		baseline := filepath.Join(spec.VM.Dir, memoryDiffBaseName)
+		tracking := filepath.Join(spec.VM.Dir, nativeTrackingName)
+		require.NoError(t, os.WriteFile(tracking, []byte(spec.VM.Identity.RuntimeInstanceID), 0o600))
 		require.NoError(t, saveState(spec.VM.Dir, &SandboxState{
 			Config: fastletapi.RuntimeSandboxConfig{Identity: spec.VM.Identity},
 			Phase:  PhaseRunning,
@@ -736,11 +748,16 @@ func TestVMMEngineStopAndCleanup(t *testing.T) {
 		assert.Equal(t, []string{truncatedSandboxID("sb-stop-clean")}, cleanup.calls)
 		assert.FileExists(t, spec.VM.ControlEndpoint)
 		assert.FileExists(t, filepath.Join(spec.VM.Dir, processLogName))
+		assert.FileExists(t, baseline)
+		assert.FileExists(t, tracking)
 
 		// Cleanup removes engine-private files while keeping meta.json & rootfs.img.
 		require.NoError(t, engine.Cleanup(context.Background(), spec.VM))
 		assert.NoFileExists(t, spec.VM.ControlEndpoint)
 		assert.NoFileExists(t, filepath.Join(spec.VM.Dir, processLogName))
+		assert.NoFileExists(t, baseline)
+		assert.NoFileExists(t, tracking)
+		assert.FileExists(t, sharedMemory)
 		assert.FileExists(t, metaPath(spec.VM.Dir), "InstanceStore owns meta.json")
 		assert.FileExists(t, spec.Disk.Path, "InstanceStorage owns rootfs.img")
 
@@ -836,6 +853,147 @@ func TestVMMEngineCaptureFull(t *testing.T) {
 		assert.Greater(t, artifact.SizeBytes, int64(0))
 		require.NotNil(t, artifact.ResourceLimits)
 		assert.Equal(t, "512Mi", artifact.ResourceLimits.Memory)
+	})
+
+	for _, tc := range []struct {
+		name              string
+		keepPaused        bool
+		wantState         string
+		spill             bool
+		crossDevice       bool
+		wantCapacityError bool
+	}{
+		{name: "native_diff_resumes_for_template", wantState: vmRunning},
+		{name: "native_diff_cross_device_spill_with_tight_capacity", wantState: vmRunning, spill: true, crossDevice: true},
+		{name: "native_diff_same_device_spill_requires_extra_capacity", spill: true, wantCapacityError: true},
+		{name: "native_diff_direct_dump_requires_extra_capacity", wantCapacityError: true},
+		{name: "native_diff_keeps_checkpoint_paused", keepPaused: true, wantState: vmPaused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateRoot, server, spec := seedFullCaptureFixture(t, "sb-native-diff")
+			if !artifacts.SupportsMemoryDiffExtents(stateRoot) {
+				t.Skip("requires a disk filesystem with reliable sparse extents")
+			}
+			spec.KeepPaused = tc.keepPaused
+			if tc.keepPaused {
+				spec.Kind = fastletapi.SnapshotKindCheckpoint
+			}
+			free := int64(10 << 30)
+			spillRoot := ""
+			if tc.spill {
+				spillRoot = t.TempDir()
+				t.Setenv(snapshotSpillDirEnv, spillRoot)
+				if tc.crossDevice {
+					if root := os.Getenv("FSB_TEST_NATIVE_DIFF_SPILL_ROOT"); root != "" {
+						var err error
+						spillRoot, err = os.MkdirTemp(root, "fsb-native-diff-")
+						require.NoError(t, err)
+						t.Cleanup(func() { _ = os.RemoveAll(spillRoot) })
+						require.True(t, pathsOnDistinctFilesystems(spillRoot, stateRoot))
+						require.True(t, artifacts.SupportsMemoryDiffExtents(spillRoot))
+						t.Setenv(snapshotSpillDirEnv, spillRoot)
+					} else {
+						original := distinctFilesystems
+						t.Cleanup(func() { distinctFilesystems = original })
+						distinctFilesystems = func(a, b string) bool {
+							return filepath.Dir(a) == spillRoot && b == spec.StagingDir
+						}
+					}
+				}
+			}
+			if tc.spill || tc.wantCapacityError {
+				const ram = 512 << 20
+				info, err := os.Stat(spec.Disk.Path)
+				require.NoError(t, err)
+				free = info.Size() + ram + (64 << 20) + ram/8
+			}
+			dir := spec.VM.Dir
+			require.NoError(t, os.WriteFile(filepath.Join(dir, nativeTrackingName), []byte(spec.VM.Identity.RuntimeInstanceID), 0o600))
+			const pageSize = 4096
+			base := make([]byte, 3*pageSize)
+			base[0], base[pageSize], base[2*pageSize] = 1, 2, 3
+			require.NoError(t, os.WriteFile(filepath.Join(dir, memoryDiffBaseName), base, 0o600))
+			server.writeMemory = func(req SnapshotCreateRequest) error {
+				f, err := os.Create(req.MemFilePath)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				if err := f.Truncate(int64(len(base))); err != nil {
+					return err
+				}
+				_, err = f.WriteAt(make([]byte, pageSize), pageSize)
+				return err
+			}
+			engine := NewVMMEngine(VMMEngineConfig{
+				Config:               testVMMConfig(stateRoot),
+				SnapshotFree:         func(string) int64 { return free },
+				SnapshotCapacityWait: time.Millisecond,
+				SpillFree:            func(string) int64 { return 10 << 30 },
+				SpillTotal:           func(string) int64 { return 10 << 30 },
+			})
+			artifact, err := engine.Capture(t.Context(), spec)
+			if tc.wantCapacityError {
+				require.ErrorIs(t, err, runtimecontract.ErrInsufficientStorage)
+				require.Empty(t, server.patchStates, "storage rejection must happen before pausing the VM")
+				require.Empty(t, server.snapshotCreates)
+				return
+			}
+			require.NoError(t, err)
+			if tc.spill {
+				require.Len(t, server.snapshotCreates, 1)
+				require.Equal(t, spillRoot, filepath.Dir(filepath.Dir(server.snapshotCreates[0].MemFilePath)))
+			}
+			require.Equal(t, tc.wantState, server.currentState())
+			require.Len(t, server.snapshotCreates, 1)
+			require.Equal(t, artifacts.MemorySnapshotTypeDiff, server.snapshotCreates[0].SnapshotType)
+			got, err := os.ReadFile(artifact.StateFiles.MemoryPath)
+			require.NoError(t, err)
+			base[pageSize] = 0
+			require.Equal(t, base, got)
+			next, err := os.ReadFile(filepath.Join(dir, memoryDiffBaseName))
+			require.NoError(t, err)
+			require.Equal(t, base, next)
+			require.NoFileExists(t, filepath.Join(spec.StagingDir, ".memory-diff-parent"))
+		})
+	}
+
+	t.Run("tracked_native_tmpfs_falls_back_to_sparse_full", func(t *testing.T) {
+		spill, err := os.MkdirTemp("/dev/shm", "fsb-native-full-")
+		if err != nil {
+			t.Skipf("requires writable tmpfs: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(spill) })
+		t.Setenv(snapshotSpillDirEnv, spill)
+		stateRoot, server, spec := seedFullCaptureFixture(t, "sb-native-full")
+		dir := spec.VM.Dir
+		require.NoError(t, os.WriteFile(filepath.Join(dir, nativeTrackingName), []byte(spec.VM.Identity.RuntimeInstanceID), 0o600))
+		data := make([]byte, 4<<20)
+		data[0] = 5
+		require.NoError(t, os.WriteFile(filepath.Join(dir, memoryDiffBaseName), data, 0o600))
+		server.writeMemory = func(req SnapshotCreateRequest) error {
+			return os.WriteFile(req.MemFilePath, data, 0o600)
+		}
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			SpillFree:    func(string) int64 { return 10 << 30 },
+			SpillTotal:   func(string) int64 { return 10 << 30 },
+		})
+		artifact, err := engine.Capture(t.Context(), spec)
+		require.NoError(t, err)
+		require.Len(t, server.snapshotCreates, 1)
+		capture := server.snapshotCreates[0]
+		require.Equal(t, artifacts.MemorySnapshotTypeFull, capture.SnapshotType)
+		require.Equal(t, spill, filepath.Dir(filepath.Dir(capture.MemFilePath)))
+		path := artifact.StateFiles.MemoryPath
+		logical, allocated, err := artifacts.AllocatedFileBytes(path)
+		require.NoError(t, err)
+		require.EqualValues(t, len(data), logical)
+		require.Less(t, allocated, logical)
+		restored, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, data, restored)
 	})
 
 	t.Run("full_capture_resumes_source_vm_on_dump_failure", func(t *testing.T) {

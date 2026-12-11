@@ -21,6 +21,31 @@ failures with a spill area configured).
 
 The source remains running for both publication paths. OCI snapshots use a random UUID `snapshot_id`; `template_name` is optional and no image-name index is published. Native snapshots retain the named-index behavior described below.
 
+## Incremental native Firecracker snapshots
+
+Set `FAST_SANDBOX_NATIVE_MEMORY_DIFF=1` in the Fastlet container environment to enable Firecracker dirty-page tracking for native sandboxes restored after the setting takes effect. Tracking is disabled by default. Existing untracked VMs and native VMs started from root filesystem-only images continue to take Full snapshots.
+
+The driver captures a memory Diff during the pause window when it has a valid baseline and the dump filesystem can distinguish holes from written zero pages. It merges the Diff into a complete memory image after capture. Template capture resumes the VM before the merge. A PauseSandbox checkpoint keeps the VM paused through publication. The store receives a self-contained snapshot that consumers can restore through the existing index, and publication still uploads the complete memory image.
+
+On Linux, a tmpfs dump target (including a memory-backed Kubernetes `emptyDir`) always uses Full. With transparent huge pages, writing one guest page can make adjacent, untouched pages appear written. To capture a Diff, use a disk-backed spill directory that preserves sparse extents, or leave `FAST_SANDBOX_SNAPSHOT_SPILL_DIR` unset and use a suitable StateRoot.
+
+If Firecracker rejects the tracking field as unknown during restore, the driver retries without the field. A missing or invalidated baseline makes the next capture Full. Remove the environment variable and roll out the Fastlet configuration to disable tracking for subsequent restores. Replace or restore an already tracked VM under the disabled configuration to stop tracking on that VM. Published snapshots remain restorable.
+
+### Verification
+
+Use the [Firecracker integration environment](firecracker-integration-env.md) with a disposable Linux host or guest that provides KVM, cgroup v2, OverlayFS, and XFS reflink. The cold-restore option removes the test snapshot's node-local image cache. Use an isolated cluster and artifact bucket with space for the golden image, the retained snapshots, and a cold pull.
+
+In the disposable checkout, set `alsoStderr: true` in `config/logging/configmap.yaml` before bringing up the cluster, so the verifier can read the capture type from the Fastlet pod logs. Ensure the runtime stage of `build/Dockerfile.fastlet` includes `nslookup`, for example by adding the `dnsutils` package to its install step. Keep test environment adjustments local to the verification checkout. If Docker Hub is unreachable, preload MinIO and `minio/mc` in the test Docker daemon and follow the registry mirror setup in the integration guide. The `mc` container must use `/root/.mc` as its config directory so the integration script can persist its MinIO alias.
+
+```bash
+./scripts/integration-env.sh up
+docker pull opensandbox/egress:latest
+SNAPSHOT_NATIVE_MEMORY_DIFF=1 SNAPSHOT_COLD_RESTORE=1 ./scripts/integration-env.sh verify-snapshot
+SNAPSHOT_NATIVE_MEMORY_DIFF=0 SNAPSHOT_COLD_RESTORE=1 ./scripts/integration-env.sh verify-snapshot
+```
+
+Keep the evidence directory from each run. The enabled run uses StateRoot for the dump. Confirm that `vm_snapshot_type` is `Diff` and check `vm_pause_window_ms` and the cold-restore digest check. The enabled run captures 64 MiB of random data, clears its first 4 KiB, and captures again. Each restored sandbox must match the complete source file digest saved for its capture in the evidence directory. With cold restore enabled, the verifier also checks each template’s manifest digest after delivery. For the disabled run, confirm that `vm_snapshot_type` is `Full` and that the cold-restore digest check passes. For a Full/Diff timing comparison, configure both runs to dump to the same filesystem. The pause-window counter covers Pause → Dump → Resume. Merge, publication, and cold restore have separate timings.
+
 ## Prerequisites
 
 - The target Sandbox is `Ready` on a Firecracker pool.
@@ -210,8 +235,7 @@ credentials) see the sections below.
   written — never a default `sha256(image)` key, which would pollute the golden
   image.
 - **Follow-ups**: [#56](https://github.com/opensandbox-group/fast-sandbox/issues/56)
-  diff snapshots on native S3 sets (OCI sets already use `Diff` + layered
-  `_snapfiles`),
+  Phase 2 (publish and restore chains of memory diffs if upload bandwidth limits snapshot cadence),
   [#57](https://github.com/opensandbox-group/fast-sandbox/issues/57)
   same-node prewarm of a freshly published set,
   [#61](https://github.com/opensandbox-group/fast-sandbox/issues/61) overlap

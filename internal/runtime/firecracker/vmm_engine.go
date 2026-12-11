@@ -452,7 +452,14 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	defer client.Close()
 
 	trackDirtyPages := spec.Boot.EngineMetadata[EngineMetadataDirtyPagesTracked] == engineMetaBoolTrue
-	if err := configureRestoreVM(ctx, client, &spec.Slot, state.StatePath, state.MemoryPath, jailRoot != "", trackDirtyPages); err != nil {
+	if !isOCI && !trackDirtyPages {
+		err = configureNativeRestore(ctx, dir, jailRoot, state.MemoryPath, spec.VM.Identity.RuntimeInstanceID, func(memoryPath string, tracking bool) error {
+			return configureRestoreVM(ctx, client, &spec.Slot, state.StatePath, memoryPath, jailRoot != "", tracking)
+		})
+	} else {
+		err = configureRestoreVM(ctx, client, &spec.Slot, state.StatePath, state.MemoryPath, jailRoot != "", trackDirtyPages)
+	}
+	if err != nil {
 		return err
 	}
 	if _, err := resumeVM(ctx, client, e.bootTimeoutOrDefault()); err != nil {
@@ -846,6 +853,8 @@ func (e *VMMEngine) Cleanup(_ context.Context, vm directvm.VMRef) error {
 			filepath.Join(dir, "boot-kernel"),
 			filepath.Join(dir, processLogName),
 			filepath.Join(dir, vmMetadataName),
+			filepath.Join(dir, memoryDiffBaseName),
+			filepath.Join(dir, nativeTrackingName),
 		)
 		// Remove rootfs.dev only when it is an engine-created symlink.
 		devLink := filepath.Join(dir, rootfsDeviceName)
@@ -1028,6 +1037,9 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		keepPaused:       spec.KeepPaused,
 	}
 
+	if !isOCI {
+		plan.nativeTracking = nativeTrackingActive(dir, spec.VM.Identity.RuntimeInstanceID)
+	}
 	endpoint := e.resolveControlEndpoint(spec.VM, dir, state, tracked)
 	if endpoint == "" {
 		return directvm.BootArtifact{}, fmt.Errorf("%w: sandbox state carries no API socket", ErrInvalidConfig)
@@ -1359,6 +1371,9 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		acquired.reservation.EnableOnDiskTracking(targets.spillDir)
 	}
 	snapParent := resolveDiffSnapshotParentFor(e.ociRoot, plan, state, isOCI, targets.spillDir, targets.jailDumpDir, prevalidatedDiff)
+	if err := e.prepareNativeDiff(ctx, plan, targets, precheckNeed); err != nil {
+		return err
+	}
 	if assumedDiff && !plan.diffMemory {
 		if capErr := e.recheckDiffToFullStateRootCapacity(ctx, *plan, targets, precheckNeed, precheckMemBytes); capErr != nil {
 			return capErr
@@ -1435,22 +1450,74 @@ func (e *VMMEngine) finishFullSnapshotWindow(
 				"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "mode", fastletapi.SnapshotModeFull)
 			return dumpErr
 		}
-		return e.finalizeAndNotifySpill(plan, dumpSpan, targets)
+		return e.finalizeAndNotifySpill(ctx, plan, dumpSpan, targets)
 	}
 
 	// KeepPaused: the dump succeeded; release the spill-budget slot immediately
 	// so other Sandboxes on this Fastlet are not serialized behind finalize/pack/publish.
 	plan.pauseWindow = time.Since(pauseStarted)
 	releaseDumpSlot()
-	if err := e.finalizeAndNotifySpill(plan, dumpSpan, targets); err != nil {
+	if err := e.finalizeAndNotifySpill(ctx, plan, dumpSpan, targets); err != nil {
 		return e.rollbackPausedCaptureClient(ctx, client, plan, state, err)
 	}
 	return nil
 }
 
-func (e *VMMEngine) finalizeAndNotifySpill(plan *dumpPlan, dumpSpan oteltrace.Span, targets dumpTargets) error {
+func (e *VMMEngine) prepareNativeDiff(ctx context.Context, plan *dumpPlan, targets dumpTargets, precheckNeed int64) error {
+	diffBytes := nativeDiffBytes(plan, targets)
+	if diffBytes <= 0 {
+		return nil
+	}
+	if precheckNeed <= 0 {
+		return fmt.Errorf("cannot establish native snapshot capacity for a Diff capture")
+	}
+	// StateRoot already budgets the merged image. The raw Diff is charged to
+	// this filesystem only when its dump target shares it.
+	if !distinctFilesystems(filepath.Dir(targets.hostMemoryPath()), plan.staging) {
+		if err := ensureStagingSpaceWith(ctx, plan.stateRoot, precheckNeed+diffBytes, e.cfg.SnapshotFree, e.cfg.SnapshotCapacityWait, e.cfg.TriggerImageGC, e.cfg.ReclaimCheckpointBlobs); err != nil {
+			return err
+		}
+	}
+	plan.diffMemory = true
+	return nil
+}
+
+func (e *VMMEngine) finalizeAndNotifySpill(ctx context.Context, plan *dumpPlan, dumpSpan oteltrace.Span, targets dumpTargets) error {
+	var err error
 	wasRelocatedSpill := plan.spilled && !plan.spillDirect()
-	err := finalizeStagedDump(plan, dumpSpan, targets.spillDir, targets.jailDumpDir)
+	var nativeMerge, nativeSpillMove time.Duration
+	if plan.nativeTracking && plan.diffMemory {
+		mergeStarted := time.Now()
+		err = stageNativeDiff(plan, targets)
+		if err == nil {
+			plan.cleanupSpill()
+			recordMemoryDumpStats(dumpSpan, plan)
+			nativeMerge = time.Since(mergeStarted)
+		}
+	} else if !plan.ociSnapshot && wasRelocatedSpill {
+		relocateStarted := time.Now()
+		err = finalizeStagedDump(plan, dumpSpan, targets.spillDir, targets.jailDumpDir)
+		nativeSpillMove = time.Since(relocateStarted)
+	} else {
+		err = finalizeStagedDump(plan, dumpSpan, targets.spillDir, targets.jailDumpDir)
+	}
+	if err == nil && !plan.ociSnapshot {
+		if plan.nativeTracking {
+			if linkErr := initializeMemoryDiffBase(plan.sandboxDir, plan.memoryFilePath()); linkErr != nil {
+				klog.FromContext(ctx).Info("cannot retain native memory diff baseline", "sandboxUID", plan.sandboxID, "err", linkErr)
+			}
+			if plan.nativeBase != "" {
+				_ = os.Remove(plan.nativeBase)
+			}
+		}
+		snapshotType := artifacts.MemorySnapshotTypeFull
+		if plan.diffMemory {
+			snapshotType = artifacts.MemorySnapshotTypeDiff
+		}
+		klog.InfoS("firecracker sandbox dumped", "snapshotID", plan.snapshotID,
+			"snapshotType", snapshotType, "pauseWindow", plan.pauseWindow.String(), "memoryMerge", nativeMerge.String(),
+			"spilled", wasRelocatedSpill, "spillMove", nativeSpillMove.String())
+	}
 	if wasRelocatedSpill {
 		e.NotifySpillFreed()
 	}
@@ -1514,7 +1581,14 @@ func (e *VMMEngine) executePausedDump(
 		trackingEnabled bool
 		saveErr         error
 	)
-	if e.cfg.InstanceStore != nil && plan.identity != nil && plan.identity.SandboxUID != "" {
+	if plan.nativeTracking {
+		plan.nativeBase, saveErr = takeMemoryDiffBase(plan.sandboxDir, plan.staging)
+		snapshotType = artifacts.MemorySnapshotTypeFull
+		plan.diffMemory = plan.diffMemory && plan.nativeBase != ""
+		if plan.diffMemory {
+			snapshotType = artifacts.MemorySnapshotTypeDiff
+		}
+	} else if e.cfg.InstanceStore != nil && plan.identity != nil && plan.identity.SandboxUID != "" {
 		snapshotType, dirtyEpoch, trackingEnabled, saveErr = e.cfg.InstanceStore.ConsumeDirtyEpoch(
 			context.WithoutCancel(ctx), *plan.identity, plan.snapshotID, plan.diffMemory,
 		)
