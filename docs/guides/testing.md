@@ -1,6 +1,6 @@
 # Testing
 
-Pure Go and generated-file checks can run on any supported development host. Kubernetes, kind, containerd, Linux networking, gVisor, Kata, Firecracker, and E2E validation require Linux.
+Pure Go and generated-file checks can run on any supported development host. The `build/oci` node-launcher tests require Linux `flock` and `jq`, both included in the runtime-agent image. Kubernetes, kind, containerd, Linux networking, gVisor, Kata, Firecracker, and E2E validation require Linux.
 
 ## Public test interface
 
