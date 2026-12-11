@@ -29,8 +29,10 @@ import (
 	"fast-sandbox/internal/fastletauth/fastletauthtest"
 )
 
-const serverSubject = "system:serviceaccount:identities:server-caller"
-const gatewaySubject = "system:serviceaccount:identities:gateway-caller"
+const (
+	serverSubject  = "system:serviceaccount:identities:server-caller"
+	gatewaySubject = "system:serviceaccount:identities:gateway-caller"
+)
 
 type authenticatedPoolService struct {
 	pb.UnimplementedFastPathServiceServer

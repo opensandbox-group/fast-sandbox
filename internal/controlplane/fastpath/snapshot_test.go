@@ -772,13 +772,13 @@ func TestCreateSandboxSnapshotReturnsSynchronouslyAtPublishingLocalConsumable(t 
 	// Hot map is populated before return: even with an empty RouteCache (simulating
 	// Informer lag on the same replica), resolveSnapshotAffinity hits Required immediately.
 	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Client.Scheme()).Build()
-	affinity, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef)
+	affinity, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "default", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityRequired, affinity.Mode)
 	require.Equal(t, "fastlet-a", affinity.FastletName)
 	require.Equal(t, "pod-a", affinity.PodUID)
 
 	// Cross-namespace isolation on the hot map.
-	otherNS, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "other", manifestRef)
+	otherNS, _ := server.resolveSnapshotAffinityWithSource(t.Context(), "other", manifestRef, apiv1alpha2.RuntimeFirecracker)
 	require.Equal(t, placement.AffinityNone, otherNS.Mode)
 
 	// Idempotent replay of a Publishing && LocalConsumable snapshot returns immediately.

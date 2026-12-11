@@ -203,7 +203,13 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		RootfsOnlySnapshots:       true,
 		NativeRootfsOnlySnapshots: supportsNativeRootfsOnlyTopology(fcCfg.VMMDir, fcCfg.StateRoot),
 		RootfsBootCreate:          cfg.BoundedRootfsBoot,
-		PublishingLocalConsume:    ociEnabledNow,
+		// PublishingLocalConsume is advertised when either artifact-store
+		// path can pin locally before uploading: the OCI path when enabled,
+		// the native path when a runtime-agent is configured (its prepare
+		// protocol plus the pre-publish image-cache commit). Tasks still
+		// fail closed to LocalConsumable=false per attempt when local
+		// pinning cannot be established.
+		PublishingLocalConsume: ociEnabledNow || cfg.AgentSocket != "" || cfg.AgentClient != nil,
 	}
 
 	dvmCfg := directvm.Config{

@@ -42,6 +42,7 @@ func (c *projectionLagClient) Create(ctx context.Context, obj client.Object, opt
 	}
 	return nil
 }
+
 func (c *projectionLagClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
 		return err
@@ -88,6 +89,7 @@ func (c *projectionLagClient) Get(ctx context.Context, key client.ObjectKey, obj
 	*sandbox = *projected
 	return nil
 }
+
 func projectionLagServer(t *testing.T) (*Server, *projectionLagClient, *fastpathFastlet) {
 	t.Helper()
 	server, k8s, registry, fastlet := newV2Server(t)
@@ -105,6 +107,7 @@ func projectionLagServer(t *testing.T) (*Server, *projectionLagClient, *fastpath
 	server.K8sClient = lag
 	return server, lag, fastlet
 }
+
 func TestCreateWaitsForLaggingProjectionAcrossRepeatedCandidateSwitches(t *testing.T) {
 	server, lag, fastlet := projectionLagServer(t)
 	_, err := server.CreateSandbox(context.Background(), createRequest("projection-lag"))
@@ -117,6 +120,7 @@ func TestCreateWaitsForLaggingProjectionAcrossRepeatedCandidateSwitches(t *testi
 		require.Equal(t, int64(1), req.Identity.InstanceGeneration)
 	}
 }
+
 func TestProjectionWaitStopsOnChangedAssignment(t *testing.T) {
 	server, lag, fastlet := projectionLagServer(t)
 	lag.change = true
@@ -127,6 +131,7 @@ func TestProjectionWaitStopsOnChangedAssignment(t *testing.T) {
 	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, fastlet.createIPs)
 	require.Equal(t, 3, lag.reads[2], "a changed annotation must not be polled as a lagging projection")
 }
+
 func TestProjectionWaitHonorsCallerDeadline(t *testing.T) {
 	server, lag, fastlet := projectionLagServer(t)
 	lag.stalled = true
@@ -136,6 +141,7 @@ func TestProjectionWaitHonorsCallerDeadline(t *testing.T) {
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, fastlet.createIPs)
 }
+
 func TestProjectionWaitIsBoundedAndRetainsIntent(t *testing.T) {
 	server, lag, fastlet := projectionLagServer(t)
 	lag.stalled = true
@@ -163,6 +169,7 @@ func TestProjectionSwitchHonorsCancellation(t *testing.T) {
 	require.Equal(t, codes.Canceled, status.Code(err))
 	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, fastlet.createIPs)
 }
+
 func TestProjectionSwitchDoesNotRetryUnrelatedReadError(t *testing.T) {
 	server, lag, fastlet := projectionLagServer(t)
 	lag.getError = errors.New("unrelated API read error")

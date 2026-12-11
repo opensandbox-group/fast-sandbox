@@ -46,6 +46,14 @@ func (m *SandboxManager) deliveryForCreate(input *fastletapi.EnsureSandboxInput)
 	if input == nil {
 		return nil, false
 	}
+	if input.Sandbox.Desired.LocalOnly {
+		// Hard-affinity Publishing consumption must resolve strictly from
+		// the node-local cache: skip the async remote pull and take the
+		// synchronous boot path, whose local-only resolution fails
+		// deterministically with ErrorLocalArtifactUnavailable on a miss
+		// instead of parking the Sandbox on a doomed background transfer.
+		return nil, false
+	}
 	if restore := input.Sandbox.Desired.Restore; restore != nil {
 		delivery := m.caps.CheckpointDelivery
 		if delivery == nil {

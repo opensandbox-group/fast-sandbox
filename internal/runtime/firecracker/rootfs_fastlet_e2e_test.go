@@ -61,7 +61,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, err)
 	raw, err := json.Marshal(compiled)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(credentialPath, raw, 0600))
+	require.NoError(t, os.WriteFile(credentialPath, raw, 0o600))
 	t.Setenv("FAST_SANDBOX_REGISTRY_CONFIG_PATH", credentialPath)
 	binary, kernel := os.Getenv("FC_BINARY"), os.Getenv("FC_KERNEL")
 	require.NotEmpty(t, binary)
@@ -83,8 +83,8 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	var counter atomic.Int64
 	network, err := fastletnetwork.NewManager(fastletnetwork.Config{Capacity: 2, PodUID: pod, StateRoot: filepath.Join(root, "network"), NetNSRoot: "/run/netns", HostNetNSRoot: "/run/netns", IDGenerator: func() (string, error) { return fmt.Sprintf("rootfs-%d-%d", os.Getpid(), counter.Add(1)), nil }, Now: time.Now, ReplenishTimeout: time.Minute}, fastletnetwork.NewGuestVMNetNSDriver(fastletnetwork.LinuxDriverConfig{}), newMemoryStateStore())
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll("/run/netns", 0755))
-	require.NoError(t, os.MkdirAll("/run/fast-sandbox/netns", 0755))
+	require.NoError(t, os.MkdirAll("/run/netns", 0o755))
+	require.NoError(t, os.MkdirAll("/run/fast-sandbox/netns", 0o755))
 	require.NoError(t, network.Initialize(ctx))
 	defer network.Close(context.Background())
 	assembled, err := OpenBackend(ctx, BackendConfig{
@@ -107,7 +107,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	require.NoError(t, err)
 
 	bundle := filepath.Join(root, "seed")
-	require.NoError(t, os.Mkdir(bundle, 0700))
+	require.NoError(t, os.Mkdir(bundle, 0o700))
 	for _, name := range []string{ocitemplate.UpperDataName, ocitemplate.UpperIndexName} {
 		_, _, err := copyFrozenUpperWithReflink(filepath.Join(seed, "bundle", name), filepath.Join(bundle, name), upperCopyPolicy{}, nil)
 		require.NoError(t, err)
@@ -124,7 +124,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	}
 	raw, err = json.Marshal(upper)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), raw, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, ocitemplate.RootfsUpperName), raw, 0o600))
 	raw, err = os.ReadFile(filepath.Join(seed, "bundle", "manifest.json"))
 	require.NoError(t, err)
 	manifest, err := artifacts.DecodeVMManifest(raw)
@@ -133,7 +133,7 @@ func TestRootfsFastletChainE2E(t *testing.T) {
 	manifest.Kernel.Cmdline = "console=ttyS0 root=/dev/vda rw init=/init net.ifnames=0 ip=172.30.0.3::172.30.0.1:255.255.255.0::eth0:off"
 	raw, err = artifacts.MarshalVMManifest(manifest)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, "manifest.json"), raw, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "manifest.json"), raw, 0o600))
 	args := append(fsbArgs, "pack", "--bundle-dir", bundle, "--output", "seed:test", "--rootfs-only")
 	output, err := exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
 	require.NoError(t, err, string(output))

@@ -239,7 +239,7 @@ func TestDeliverImageIsSingleFlight(t *testing.T) {
 		AgentClient:   agent,
 	}, firecrackerConfigForTest(t, stateRoot), "")
 
-	var statuses = make(chan runtimecontract.ImageDeliveryStatus, 2)
+	statuses := make(chan runtimecontract.ImageDeliveryStatus, 2)
 	for range 2 {
 		go func() {
 			status, err := services.DeliverImage(context.Background(), deliveryTestImage)

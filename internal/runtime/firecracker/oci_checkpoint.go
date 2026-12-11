@@ -35,11 +35,16 @@ const (
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
 	defaultDetachedPublishTimeout     = 6 * time.Hour
 	defaultPostPublishPinTTL          = 10 * time.Minute
-	publishTaskFileName               = ".publish-task.json"
-	publishTaskRecordVersion          = 1
-	publishTaskStageProvisionalStaged = "provisional_staged"
-	publishTaskStagePackedPinned      = "packed_pinned"
-	parentRootfsPinsDirName           = ".parent-rootfs-pins"
+	// defaultNativePublishRetry*Backoff bound the upload retry of locally
+	// pinned native tasks; overridable per store for tests.
+	defaultNativePublishRetryInitialBackoff = 2 * time.Second
+	defaultNativePublishRetryMaxBackoff     = 30 * time.Second
+	publishTaskFileName                     = ".publish-task.json"
+	publishTaskRecordVersion                = 1
+	publishTaskStageProvisionalStaged       = "provisional_staged"
+	publishTaskStagePackedPinned            = "packed_pinned"
+	parentRootfsPinsDirName                 = ".parent-rootfs-pins"
+	publishingArtifactCorruptedReason       = "PublishingArtifactCorrupted"
 )
 
 type retainedPublishingPin struct {
@@ -55,6 +60,7 @@ type retainedPublishedHandle struct {
 
 type persistedPublishTask struct {
 	Version                   int                               `json:"version"`
+	Provider                  string                            `json:"provider,omitempty"`
 	Stage                     string                            `json:"stage,omitempty"`
 	Identity                  fastletapi.SnapshotIdentity       `json:"identity"`
 	SnapshotID                string                            `json:"snapshotId"`
@@ -87,6 +93,9 @@ type persistedPublishTask struct {
 func isValidPersistedPublishTask(record *persistedPublishTask) bool {
 	if record == nil || record.SnapshotID == "" {
 		return false
+	}
+	if record.Provider == ArtifactProviderNative {
+		return true
 	}
 	if record.isProvisionalStaged() {
 		return true
@@ -302,7 +311,7 @@ func ociPlainHTTPForReferenceWithProvider(reference string, provider registrycon
 }
 
 func prepareCaptureStaging(staging string, owner fastletapi.SandboxIdentity) error {
-	if err := os.MkdirAll(staging, 0700); err != nil {
+	if err := os.MkdirAll(staging, 0o700); err != nil {
 		return err
 	}
 	return persistSnapshotOwner(staging, owner)

@@ -137,6 +137,20 @@ func (c *agentHTTPClient) PublishImage(ctx context.Context, requestID, kind, key
 	return PublishOutcome{ManifestRef: response.ManifestRef, ArtifactDigest: response.ArtifactDigest}, nil
 }
 
+// PreparePublishImage validates a staged artifact set and returns its final
+// manifest reference and digest without uploading. Served by
+// RoutePreparePublishImage; agents without the route answer 404, which the
+// caller maps onto a degraded (non-locally-consumable) Publishing task.
+func (c *agentHTTPClient) PreparePublishImage(ctx context.Context, requestID, kind, key, dir string) (PublishOutcome, error) {
+	var response agentprotocol.PublishImageResponse
+	if err := c.doJSON(ctx, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: c.identity(requestID), Kind: kind, Key: key, Dir: dir,
+	}, &response); err != nil {
+		return PublishOutcome{}, err
+	}
+	return PublishOutcome{ManifestRef: response.ManifestRef, ArtifactDigest: response.ArtifactDigest}, nil
+}
+
 func (c *agentHTTPClient) LeaseDevices(ctx context.Context, requestID string, config *fastletapi.RuntimeSandboxConfig) (Lease, error) {
 	if config == nil {
 		return Lease{}, fmt.Errorf("%w: sandbox spec is required", runtimecontract.ErrInvalidConfig)

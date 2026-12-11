@@ -19,6 +19,7 @@ type Backend interface {
 	Compatibility(context.Context) (string, error)
 	Health(context.Context) (agentprotocol.HealthResponse, error)
 	PublishImage(context.Context, agentprotocol.PublishImageRequest) (agentprotocol.PublishImageResponse, error)
+	PreparePublishImage(context.Context, agentprotocol.PublishImageRequest) (agentprotocol.PublishImageResponse, error)
 }
 
 // Error is a wire-classified backend error; plain errors map to Internal.

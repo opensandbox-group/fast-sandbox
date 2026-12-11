@@ -89,6 +89,8 @@ type fakePuller struct {
 	fail         map[string]error
 	seed         func(stateRoot, image string) error
 	publishCalls []agentprotocol.PublishImageRequest
+	prepareCalls int
+	prepareErr   error
 }
 
 // PublishImage makes the fake puller publisher-capable so the service wires
@@ -97,6 +99,18 @@ func (f *fakePuller) PublishImage(_ context.Context, kind, key, dir string) (age
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.publishCalls = append(f.publishCalls, agentprotocol.PublishImageRequest{Kind: kind, Key: key, Dir: dir})
+	return agentpull.PublishResult{ManifestRef: "s3://bucket/publish/test/manifest.json", ArtifactDigest: "digest-test"}, nil
+}
+
+// PreparePublishImage makes the fake puller preparer-capable so the service
+// wires the prepare route (mirrors the real pull client satisfying both).
+func (f *fakePuller) PreparePublishImage(_ context.Context, _, _, _ string) (agentpull.PublishResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prepareCalls++
+	if f.prepareErr != nil {
+		return agentpull.PublishResult{}, f.prepareErr
+	}
 	return agentpull.PublishResult{ManifestRef: "s3://bucket/publish/test/manifest.json", ArtifactDigest: "digest-test"}, nil
 }
 
@@ -635,6 +649,39 @@ func TestPublishRouteRejectsTemplateWithoutKey(t *testing.T) {
 	require.Equal(t, agentprotocol.ErrorInvalidRequest, wireErr.Code)
 	require.Contains(t, wireErr.Message, "publish key is required")
 	require.Empty(t, fixture.puller.lastPublish(), "a rejected publish must not reach the publisher")
+}
+
+func TestPreparePublishRouteValidatesWithoutUploading(t *testing.T) {
+	fixture := newServerFixture(t)
+	status, wireErr, raw := fixture.do(t, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: identity("prepare-checkpoint"),
+		Kind:     agentprotocol.PublishKindCheckpoint,
+		Dir:      "/tmp/staging",
+	})
+	require.Equal(t, http.StatusOK, status, "%s", string(raw))
+	require.Empty(t, wireErr.Code)
+	require.Equal(t, 1, fixture.puller.prepareCalls)
+	require.Empty(t, fixture.puller.lastPublish(), "prepare must not reach the upload path")
+
+	// A template prepare without a key is rejected before the preparer.
+	status, wireErr, _ = fixture.do(t, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: identity("prepare-template"),
+		Kind:     agentprotocol.PublishKindTemplate,
+		Dir:      "/tmp/staging",
+	})
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Equal(t, agentprotocol.ErrorInvalidRequest, wireErr.Code)
+	require.Equal(t, 1, fixture.puller.prepareCalls)
+
+	// A read-only store maps ErrNotWritable to 403 Forbidden (matching PublishImage).
+	fixture.puller.prepareErr = agentpull.ErrNotWritable
+	status, wireErr, _ = fixture.do(t, agentprotocol.RoutePreparePublishImage, agentprotocol.PublishImageRequest{
+		Identity: identity("prepare-readonly"),
+		Kind:     agentprotocol.PublishKindCheckpoint,
+		Dir:      "/tmp/staging",
+	})
+	require.Equal(t, http.StatusForbidden, status)
+	require.Equal(t, agentprotocol.ErrorForbidden, wireErr.Code)
 }
 
 func TestServerPinImageFailsWhenPullLeavesNoCommittedManifest(t *testing.T) {

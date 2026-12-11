@@ -135,6 +135,7 @@ func (l *productionCaptureLease) VerifyIdentity(ctx context.Context, r captureRe
 	l.boundary = rootfsCaptureBoundary{IOEngine: engine, Filesystem: rootfsFilesystem, FilesystemExclusive: true}
 	return l.boundary.validate()
 }
+
 func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBoundary, error) {
 	if err := l.VerifyIdentity(ctx, l.record); err != nil {
 		return rootfsCaptureBoundary{}, err
@@ -170,6 +171,7 @@ func (l *productionCaptureLease) Verify(ctx context.Context) (rootfsCaptureBound
 	}
 	return l.boundary, nil
 }
+
 func (l *productionCaptureLease) VMState(ctx context.Context) (string, error) {
 	return l.client.VMState(ctx)
 }
@@ -349,7 +351,7 @@ func writeRootfsCapturedManifest(staging string, raw []byte, manifest artifacts.
 	if err != nil {
 		return nil, err
 	}
-	if err = os.WriteFile(filepath.Join(staging, snapshotManifestName), metadata, 0600); err != nil {
+	if err = os.WriteFile(filepath.Join(staging, snapshotManifestName), metadata, 0o600); err != nil {
 		return nil, err
 	}
 	return verified, nil

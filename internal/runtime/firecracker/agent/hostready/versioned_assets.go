@@ -33,10 +33,10 @@ func (c AssetConfig) installVersionedBundle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(c.dir(), 0755); err != nil {
+	if err := os.MkdirAll(c.dir(), 0o755); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(c.dir(), ".install.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(c.dir(), ".install.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
@@ -60,7 +60,7 @@ func (c AssetConfig) installVersionedBundle(ctx context.Context) error {
 	}
 	defer func() { _ = unix.Flock(int(lock.Fd()), unix.LOCK_UN) }()
 	versions := filepath.Join(c.dir(), "versions")
-	if err := os.MkdirAll(versions, 0755); err != nil {
+	if err := os.MkdirAll(versions, 0o755); err != nil {
 		return err
 	}
 	if err := requireAssetDirectory(versions); err != nil {
@@ -84,7 +84,7 @@ func (c AssetConfig) installVersionedBundle(ctx context.Context) error {
 	if _, err = tmp.Write(raw); err != nil {
 		return err
 	}
-	if err = tmp.Chmod(0644); err != nil {
+	if err = tmp.Chmod(0o644); err != nil {
 		return err
 	}
 	if err = tmp.Sync(); err != nil {
@@ -143,7 +143,7 @@ func (c AssetConfig) installVersion(ctx context.Context, version, versions strin
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(stage, "SHA256SUMS"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(filepath.Join(stage, "SHA256SUMS"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
@@ -154,7 +154,7 @@ func (c AssetConfig) installVersion(ctx context.Context, version, versions strin
 		return err
 	}
 	// The directory itself is the publication unit. There is no visible half-pair.
-	if err := os.Chmod(stage, 0755); err != nil {
+	if err := os.Chmod(stage, 0o755); err != nil {
 		return err
 	}
 	if err := syncAssetDirectory(stage); err != nil {
@@ -193,7 +193,7 @@ func verifyVersionPair(ctx context.Context, dir, version string, sums map[string
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 			return fmt.Errorf("invalid executable %s", path)
 		}
 		raw, err := os.ReadFile(path)

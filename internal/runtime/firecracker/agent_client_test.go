@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -246,4 +247,42 @@ func TestAgentClientRecordsSpanErrorsAndPropagatesTrace(t *testing.T) {
 	require.Equal(t, oteltrace.SpanKindClient, recorded[0].SpanKind())
 	require.Equal(t, caller.SpanContext().TraceID(), recorded[0].SpanContext().TraceID())
 	require.Equal(t, codes.Error, recorded[0].Status().Code, "failed runtime-agent RPC must mark CLIENT span as error")
+}
+
+func TestAgentClientPreparePublishImageRequestAndResponse(t *testing.T) {
+	server := newFakeAgentServer(t)
+	server.responses[agentprotocol.RoutePreparePublishImage] = func(writer http.ResponseWriter, _ []byte) {
+		_ = json.NewEncoder(writer).Encode(agentprotocol.PublishImageResponse{
+			ManifestRef:    "s3://bucket/publish/abcdef/manifest.json",
+			ArtifactDigest: strings.Repeat("a", 64),
+		})
+	}
+	client, err := NewAgentClient(server.socket, "tenant-a", "pod-1")
+	require.NoError(t, err)
+	preparer, ok := client.(agentPublishPreparer)
+	require.True(t, ok, "agentHTTPClient must implement agentPublishPreparer")
+
+	outcome, err := preparer.PreparePublishImage(context.Background(), "req-prep-1", agentprotocol.PublishKindTemplate, "app-v1", "/tmp/staging")
+	require.NoError(t, err)
+	require.Equal(t, "s3://bucket/publish/abcdef/manifest.json", outcome.ManifestRef)
+	require.Equal(t, strings.Repeat("a", 64), outcome.ArtifactDigest)
+
+	recorded := server.recorded()
+	require.Len(t, recorded, 1)
+	var request agentprotocol.PublishImageRequest
+	require.NoError(t, json.Unmarshal([]byte(recorded[0][len(agentprotocol.RoutePreparePublishImage)+1:]), &request))
+	require.Equal(t, "req-prep-1", request.RequestID)
+	require.Equal(t, "pod-1", request.PodUID)
+	require.Equal(t, "tenant-a", request.Namespace)
+	require.Equal(t, agentprotocol.PublishKindTemplate, request.Kind)
+	require.Equal(t, "app-v1", request.Key)
+	require.Equal(t, "/tmp/staging", request.Dir)
+
+	// Older runtime-agents returning 404 surface an error so recordPublishing degrades.
+	server.responses[agentprotocol.RoutePreparePublishImage] = func(writer http.ResponseWriter, _ []byte) {
+		writer.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(writer).Encode(agentprotocol.ErrorResponse{Code: agentprotocol.ErrorNotFound, Message: "unknown route"})
+	}
+	_, err = preparer.PreparePublishImage(context.Background(), "req-prep-2", agentprotocol.PublishKindTemplate, "app-v1", "/tmp/staging")
+	require.Error(t, err)
 }

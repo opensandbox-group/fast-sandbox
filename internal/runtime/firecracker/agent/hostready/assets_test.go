@@ -328,10 +328,10 @@ func TestBundlePinsMatchGoDefaults(t *testing.T) {
 func versionBundleFixture(t *testing.T) string {
 	t.Helper()
 	bundle := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, "catalog.json"), []byte(`{"schemaVersion":1,"legacyVersion":"1.16.1","versions":["1.16.1","1.17.0"]}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "catalog.json"), []byte(`{"schemaVersion":1,"legacyVersion":"1.16.1","versions":["1.16.1","1.17.0"]}`), 0o644))
 	for _, version := range []string{"1.16.1", "1.17.0"} {
 		dir := filepath.Join(bundle, "versions", version)
-		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.MkdirAll(dir, 0o755))
 		var sums strings.Builder
 		for _, name := range []string{"firecracker", "jailer"} {
 			program := "Firecracker"
@@ -339,17 +339,17 @@ func versionBundleFixture(t *testing.T) string {
 				program = "Jailer"
 			}
 			raw := []byte("#!/bin/sh\necho '" + program + " v" + version + "'\n")
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), raw, 0o755))
 			fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(raw), name)
 		}
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(sums.String()), 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(sums.String()), 0o644))
 	}
 	return bundle
 }
 
 func TestVersionedAssetsAtomicAndImmutable(t *testing.T) {
 	bundle, dir := versionBundleFixture(t), t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "firecracker"), []byte("legacy"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "firecracker"), []byte("legacy"), 0o755))
 	c := AssetConfig{Dir: dir, BundleDir: bundle}
 	var wg sync.WaitGroup
 	failures := make(chan error, 4)
@@ -372,7 +372,7 @@ func TestVersionedAssetsAtomicAndImmutable(t *testing.T) {
 	require.Equal(t, "legacy", string(old))
 	require.Empty(t, mustGlob(t, filepath.Join(dir, "versions", ".install-*")))
 	changed := filepath.Join(dir, "versions", "1.17.0", "firecracker")
-	require.NoError(t, os.WriteFile(changed, []byte("changed"), 0755))
+	require.NoError(t, os.WriteFile(changed, []byte("changed"), 0o755))
 	require.ErrorContains(t, c.installVersionedBundle(t.Context()), "checksum mismatch")
 	raw, err := os.ReadFile(changed)
 	require.NoError(t, err)
@@ -391,13 +391,13 @@ func TestVersionedAssetsRejectIncompleteAndWrongVersion(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(source, "jailer")))
 			case "wrong-version":
 				raw := []byte("#!/bin/sh\necho 'Jailer v1.16.1'\n")
-				require.NoError(t, os.WriteFile(filepath.Join(source, "jailer"), raw, 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(source, "jailer"), raw, 0o755))
 				fc, err := os.ReadFile(filepath.Join(source, "firecracker"))
 				require.NoError(t, err)
 				sums := fmt.Sprintf("%x  firecracker\n%x  jailer\n", sha256.Sum256(fc), sha256.Sum256(raw))
-				require.NoError(t, os.WriteFile(filepath.Join(source, "SHA256SUMS"), []byte(sums), 0644))
+				require.NoError(t, os.WriteFile(filepath.Join(source, "SHA256SUMS"), []byte(sums), 0o644))
 			case "symlink":
-				require.NoError(t, os.MkdirAll(filepath.Join(dir, "versions"), 0755))
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "versions"), 0o755))
 				require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(dir, "versions", "1.17.0")))
 			case "cancelled":
 				var cancel context.CancelFunc
