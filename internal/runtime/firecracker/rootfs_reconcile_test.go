@@ -24,10 +24,12 @@ func (f *recoveryFixture) VerifyIdentity(ctx context.Context, _ captureRecord) e
 	}
 	return errors.Join(ctx.Err(), f.probeError)
 }
+
 func (f *recoveryFixture) VMState(context.Context) (string, error) {
 	f.calls = append(f.calls, "state")
 	return f.state, nil
 }
+
 func TestCaptureRestartRecovery(t *testing.T) {
 	for _, phase := range []capturePhase{capturePrepared, captureFreezing, capturePausing, captureFlushing, captureCutting, captureRecovering} {
 		for _, scenario := range []string{"running", "paused", "identity-mismatch", "resume-error", "thaw-error"} {

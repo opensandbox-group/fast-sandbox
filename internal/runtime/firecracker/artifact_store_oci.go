@@ -2670,6 +2670,9 @@ func (p *ociArtifactProvider) expireCheckpointPinOnly(snapshotID, staging string
 		return true
 	}
 	_ = os.RemoveAll(filepath.Join(staging, ".cache-pins"))
+	if record.Provider == ArtifactProviderNative {
+		prunePostPublishStaging(staging)
+	}
 	p.invalidateReadyProvisionalPack(snapshotID)
 	p.publishingMu.Lock()
 	cur, stillTracked := p.retainedHandles[snapshotID]
@@ -2962,6 +2965,18 @@ func (p *ociArtifactProvider) matchesCheckpointRecoveryHandle(
 	if record.PublishedRemotely || record.FailedMessage != "" {
 		return true, nil
 	}
+	if record.Provider == ArtifactProviderNative {
+		// Mirror nativeArtifactProvider.recoverOnePublishingEntry: an active
+		// native checkpoint task is recoverable as long as its staged manifest
+		// is intact on disk.
+		if _, err := os.Stat(filepath.Join(staging, snapshotManifestName)); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	}
 	if record.isProvisionalStaged() {
 		if record.ProvisionalRef == "" || record.ProvisionalDigest == "" || record.Destination == "" {
 			return false, nil
@@ -3054,6 +3069,9 @@ func (p *ociArtifactProvider) recoverOnePublishingEntry(
 		p.cleanupSnapshotSpillForID(entryName)
 		return nil, false, nil
 	}
+	if record.Provider == ArtifactProviderNative {
+		return p.parent.native.recoverOnePublishingEntry(ctx, stateRoot, podUID, staging, entryName, record)
+	}
 	if podUID != "" && record.ProducerPodUID != "" && record.ProducerPodUID != podUID {
 		return nil, false, nil
 	}
@@ -3129,7 +3147,7 @@ func (p *ociArtifactProvider) recoverOnePublishingEntry(
 			TemplateName:    record.TemplateName,
 			Result:          baseResult,
 			LocalConsumable: false,
-			FailedReason:    "PublishingArtifactCorrupted",
+			FailedReason:    publishingArtifactCorruptedReason,
 			FailedMessage:   missingReason,
 		}, false, nil
 	}
@@ -3208,7 +3226,7 @@ func (p *ociArtifactProvider) recoverProvisionalPublishingEntry(
 			TemplateName:    record.TemplateName,
 			Result:          baseResult,
 			LocalConsumable: false,
-			FailedReason:    "PublishingArtifactCorrupted",
+			FailedReason:    publishingArtifactCorruptedReason,
 			FailedMessage:   missingReason,
 		}, false, nil
 	}

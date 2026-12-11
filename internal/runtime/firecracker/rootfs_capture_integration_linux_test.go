@@ -98,7 +98,7 @@ func TestRootfsCaptureTransactionIntegration(t *testing.T) {
 	for i, scenario := range []string{"success", "flush-error", "cut-error", "cancel-cut", "success-after-errors"} {
 		if !t.Run(scenario, func(t *testing.T) {
 			staging := filepath.Join(output, scenario)
-			require.NoError(t, os.Mkdir(staging, 0700))
+			require.NoError(t, os.Mkdir(staging, 0o700))
 			lease := &captureLabLease{vm: vm, device: device, engine: engine}
 			operation, cancelOp := context.WithCancel(ctx)
 			defer cancelOp()
@@ -106,7 +106,8 @@ func TestRootfsCaptureTransactionIntegration(t *testing.T) {
 			journal, err := newCaptureJournal(filepath.Join(staging, "journal"), captureRecord{Incarnation: "disposable-lab-vm", Device: device.Name(), Staging: staging, Request: request})
 			require.NoError(t, err)
 			copied := false
-			tx := rootfsCapture{Progress: journal, Lease: lease, VM: vm, Guest: guest, Request: request, RecoveryTimeout: 5 * time.Second,
+			tx := rootfsCapture{
+				Progress: journal, Lease: lease, VM: vm, Guest: guest, Request: request, RecoveryTimeout: 5 * time.Second,
 				Flush: func() error {
 					if err := flushCapturedBlock(device); err != nil {
 						return err
@@ -332,10 +333,10 @@ func TestManagedVMMQualificationAcceptsCopyAndRejectsReplacement(t *testing.T) {
 	copyPath := filepath.Join(t.TempDir(), "firecracker")
 	payload, err := os.ReadFile(executable)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(copyPath, payload, 0600))
+	require.NoError(t, os.WriteFile(copyPath, payload, 0o600))
 	state := &SandboxState{PID: os.Getpid(), VMM: &firecrackervmm.Selection{BinaryPath: copyPath}}
 	require.NoError(t, qualifyVMMExecutable(state))
-	require.NoError(t, os.WriteFile(copyPath, []byte("different executable"), 0600))
+	require.NoError(t, os.WriteFile(copyPath, []byte("different executable"), 0o600))
 	require.ErrorContains(t, qualifyVMMExecutable(state), "does not match")
 	require.ErrorContains(t, qualifyVMMExecutable(&SandboxState{PID: os.Getpid()}), "managed VMM release layout")
 }
@@ -351,7 +352,7 @@ func TestNativeRootfsCutIsolation(t *testing.T) {
 	require.NoError(t, err)
 	defer os.RemoveAll(dir)
 	sourcePath := filepath.Join(dir, "disk.img")
-	require.NoError(t, os.WriteFile(sourcePath, []byte("before"), 0600))
+	require.NoError(t, os.WriteFile(sourcePath, []byte("before"), 0o600))
 	source, err := os.OpenFile(sourcePath, os.O_RDWR, 0)
 	require.NoError(t, err)
 	defer source.Close()
@@ -361,7 +362,7 @@ func TestNativeRootfsCutIsolation(t *testing.T) {
 	for _, scenario := range []string{"success", "missing-directory", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			stage := filepath.Join(dir, scenario)
-			require.NoError(t, os.Mkdir(stage, 0700))
+			require.NoError(t, os.Mkdir(stage, 0o700))
 			if scenario == "missing-directory" {
 				require.NoError(t, os.Remove(stage))
 			}
@@ -405,7 +406,7 @@ func TestNativeRootfsCutIsolation(t *testing.T) {
 	}
 	// Holding the descriptor does not make a path replacement the same file.
 	require.NoError(t, os.Rename(sourcePath, sourcePath+".old"))
-	require.NoError(t, os.WriteFile(sourcePath, []byte("replacement"), 0600))
+	require.NoError(t, os.WriteFile(sourcePath, []byte("replacement"), 0o600))
 	replacement, err := os.Open(sourcePath)
 	require.NoError(t, err)
 	defer replacement.Close()

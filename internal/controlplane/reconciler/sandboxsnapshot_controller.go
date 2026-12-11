@@ -34,8 +34,13 @@ import (
 
 const (
 	// SnapshotManifestRefIndex indexes SandboxSnapshot objects by
-	// status.manifestRef on the informer cache for O(1) affinity lookups.
+	// status.manifestRef on the informer cache for O(1) affinity lookups of
+	// oci:// digest references.
 	SnapshotManifestRefIndex = "status.manifestRef"
+	// SnapshotTemplateNameIndex indexes SandboxSnapshot objects by
+	// spec.templateName so CreateSandbox affinity lookups for native
+	// template-name references (image=TemplateName) resolve in O(1).
+	SnapshotTemplateNameIndex = "spec.templateName"
 	// SandboxSnapshotFinalizerName gates object deletion on published OCI
 	// artifact deletion and best-effort node-local cleanup.
 	SandboxSnapshotFinalizerName = assignment.SnapshotCleanupFinalizer
@@ -622,9 +627,28 @@ func IndexSnapshotManifestRef(ctx context.Context, indexer client.FieldIndexer) 
 	return indexer.IndexField(ctx, &apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues)
 }
 
+// SnapshotTemplateNameIndexValues extracts the index key for
+// SnapshotTemplateNameIndex. Empty template names are omitted.
+func SnapshotTemplateNameIndexValues(object client.Object) []string {
+	snapshot, ok := object.(*apiv1alpha2.SandboxSnapshot)
+	if !ok || snapshot.Spec.TemplateName == "" {
+		return nil
+	}
+	return []string{snapshot.Spec.TemplateName}
+}
+
+// IndexSnapshotTemplateName registers SnapshotTemplateNameIndex on indexer so
+// cached SandboxSnapshot lookups by spec.templateName execute in O(1).
+func IndexSnapshotTemplateName(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &apiv1alpha2.SandboxSnapshot{}, SnapshotTemplateNameIndex, SnapshotTemplateNameIndexValues)
+}
+
 func (r *SandboxSnapshotReconciler) SetupWithManager(manager ctrl.Manager) error {
 	if err := IndexSnapshotManifestRef(context.Background(), manager.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("index SandboxSnapshot manifestRef: %w", err)
+	}
+	if err := IndexSnapshotTemplateName(context.Background(), manager.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index SandboxSnapshot templateName: %w", err)
 	}
 	return ctrl.NewControllerManagedBy(manager).
 		For(&apiv1alpha2.SandboxSnapshot{}).

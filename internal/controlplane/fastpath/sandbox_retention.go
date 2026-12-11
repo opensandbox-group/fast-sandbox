@@ -90,7 +90,8 @@ func populateSandboxInfoLifecycle(info *fastpathv2.SandboxInfo, sandbox *apiv1al
 	// may still read Paused/Publishing until the controller begins restoring,
 	// yet the fresh runtime deadline is already active.
 	pausedClockActive := sandbox.Spec.State == apiv1alpha2.SandboxStatePaused ||
-		sandbox.Annotations[lifecycle.AnnotationPause] != ""
+		sandbox.Annotations[lifecycle.AnnotationPause] != "" ||
+		lifecycle.LegacyPausedCheckpoint(sandbox)
 	if pausedClockActive {
 		info.ExpiresAtUnixSeconds = 0
 		if pausedExp := lifecycle.EffectiveExpiration(sandbox, cfg); pausedExp != nil {

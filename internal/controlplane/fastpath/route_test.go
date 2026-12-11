@@ -44,9 +44,11 @@ func TestResolveEndpointIssuesInstanceFencedCredential(t *testing.T) {
 	sandbox := &apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-a", Namespace: "tenant-a", UID: types.UID("uid-a")},
 		Spec:       apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
-		Status: apiv1alpha2.SandboxStatus{Placement: projected,
+		Status: apiv1alpha2.SandboxStatus{
+			Placement: projected,
 			Runtime:   apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimeReady, Generation: 1},
-			DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlaneReady, RouteGeneration: 5}},
+			DataPlane: apiv1alpha2.DataPlaneStatus{State: apiv1alpha2.DataPlaneReady, RouteGeneration: 5},
+		},
 	}
 	require.NoError(t, assignment.SetAssignmentAnnotation(sandbox, envelope))
 	pool := &apiv1alpha2.SandboxPool{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "tenant-a"}}
@@ -57,9 +59,11 @@ func TestResolveEndpointIssuesInstanceFencedCredential(t *testing.T) {
 		candidate.ID: candidate,
 	}}
 	fastlet := &fastpathFastlet{inspectStatus: testObservedStatus("uid-a", "running", sandbox.Generation, nil)}
-	server := &Server{K8sClient: k8sClient, RouteCache: k8sClient, CredentialIssuer: issuer,
+	server := &Server{
+		K8sClient: k8sClient, RouteCache: k8sClient, CredentialIssuer: issuer,
 		Orchestrator:        &orchestration.Orchestrator{Client: k8sClient, Registry: registry, FastletClient: fastlet},
-		SandboxProxyBaseURL: "https://proxy.example.test"}
+		SandboxProxyBaseURL: "https://proxy.example.test",
+	}
 	response, err := server.ResolveEndpoint(context.Background(), &fastpathv2.ResolveEndpointRequest{
 		Sandbox: sandboxNameReference("tenant-a", "sandbox-a"),
 		Target:  &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: 8080}},

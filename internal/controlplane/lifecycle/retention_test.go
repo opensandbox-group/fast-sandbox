@@ -281,3 +281,56 @@ func TestEffectivePausedRetentionClampsDirectCRDPoliciesToClusterMax(t *testing.
 	require.NotNil(t, pausedExp)
 	require.Equal(t, now.Add(7*24*time.Hour), pausedExp.Time)
 }
+
+func TestLoweredMaxPausedRetentionCapsPersistedPauseDeadlines(t *testing.T) {
+	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	uncapped := RetentionConfig{
+		DefaultPausedRetention:    0,
+		DefaultPausedRetentionSet: true,
+	}
+
+	// Previously Unlimited pause persisted with PausedExpireTime == nil.
+	unlimSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "persisted-unlim", UID: "uid-pu", Generation: 1, ResourceVersion: "1"},
+		Spec: apiv1alpha2.SandboxSpec{
+			State:           apiv1alpha2.SandboxStateRunning,
+			PausedRetention: &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited},
+		},
+	}
+	recU, err := AcceptPause(unlimSB, "", now, uncapped)
+	require.NoError(t, err)
+	require.Nil(t, recU.PausedExpireTime)
+
+	// Previously 90d pause persisted with PausedExpireTime == now + 90d.
+	longSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "persisted-90d", UID: "uid-p90", Generation: 1, ResourceVersion: "1"},
+		Spec: apiv1alpha2.SandboxSpec{
+			State: apiv1alpha2.SandboxStateRunning,
+			PausedRetention: &apiv1alpha2.PausedRetentionPolicy{
+				Mode:     apiv1alpha2.PausedRetentionModeDuration,
+				Duration: &metav1.Duration{Duration: 90 * 24 * time.Hour},
+			},
+		},
+	}
+	recL, err := AcceptPause(longSB, "", now, uncapped)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(90*24*time.Hour), recL.PausedExpireTime.Time)
+
+	// Operator lowers --max-paused-retention to 7d.
+	lowered := RetentionConfig{
+		DefaultPausedRetention:    7 * 24 * time.Hour,
+		DefaultPausedRetentionSet: true,
+		MaxPausedRetention:        7 * 24 * time.Hour,
+	}
+	wantCap := now.Add(7 * 24 * time.Hour)
+	for _, sb := range []*apiv1alpha2.Sandbox{unlimSB, longSB} {
+		pe := PausedExpiration(sb, lowered)
+		require.NotNil(t, pe)
+		require.Equal(t, wantCap, pe.Time)
+		ee := EffectiveExpiration(sb, lowered)
+		require.NotNil(t, ee)
+		require.Equal(t, wantCap, ee.Time)
+		require.False(t, Expired(sb, wantCap.Add(-time.Second), lowered))
+		require.True(t, Expired(sb, wantCap, lowered))
+	}
+}

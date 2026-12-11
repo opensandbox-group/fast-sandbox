@@ -886,3 +886,116 @@ func TestReconcilerDeclarativeResumeInvalidDeadlineSurfacesConditionAndRecovers(
 		})
 	}
 }
+
+func TestReconcilerDeclarativeResumeOfPreUpgradePausedCheckpoint(t *testing.T) {
+	baseNow := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+
+	t.Run("old_runtime_deadline_elapsed_but_within_paused_retention_resumes_with_default_timeout", func(t *testing.T) {
+		now := baseNow.Add(14 * time.Hour)
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		reconciler.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+			DefaultResumeTimeout:      30 * time.Minute,
+		}
+
+		pausedAt := metav1.NewTime(baseNow)
+		oldRuntimeExpire := metav1.NewTime(baseNow.Add(time.Hour)) // already elapsed 13h ago
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		// Pre-upgrade CR declaratively flipped to Running before AnnotationPause was backfilled.
+		current.Spec.State = apiv1alpha2.SandboxStateRunning
+		current.Spec.ExpireTime = &oldRuntimeExpire
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Placement.Attempt = 1
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-legacy-1", ManifestRef: "s3://bucket/legacy1/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+			PausedAt:     &pausedAt,
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		_, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+
+		resumed := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeReady, resumed.Status.Runtime.State)
+		require.NotNil(t, resumed.Spec.ExpireTime)
+		require.True(t, resumed.Spec.ExpireTime.Time.Equal(now.Add(30*time.Minute)))
+		require.NotEmpty(t, resumed.Annotations[lifecycle.AnnotationResume])
+	})
+
+	t.Run("old_runtime_deadline_still_future_gets_fresh_default_resume_timeout", func(t *testing.T) {
+		now := baseNow.Add(2 * time.Hour)
+		reconciler, _, _, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		reconciler.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+			DefaultResumeTimeout:      30 * time.Minute,
+		}
+
+		pausedAt := metav1.NewTime(baseNow)
+		futureOldExpire := metav1.NewTime(baseNow.Add(10 * time.Hour))
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = apiv1alpha2.SandboxStateRunning
+		current.Spec.ExpireTime = &futureOldExpire
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Placement.Attempt = 1
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-legacy-2", ManifestRef: "s3://bucket/legacy2/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+			PausedAt:     &pausedAt,
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		_, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+
+		resumed := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.Equal(t, apiv1alpha2.RuntimeReady, resumed.Status.Runtime.State)
+		require.NotNil(t, resumed.Spec.ExpireTime)
+		require.True(t, resumed.Spec.ExpireTime.Time.Equal(now.Add(30*time.Minute)))
+	})
+
+	t.Run("legacy_paused_retention_elapsed_expires_terminally", func(t *testing.T) {
+		now := baseNow.Add(25 * time.Hour)
+		reconciler, _, fastlet, sandbox := newControllerHarness(t)
+		reconciler.Now = func() time.Time { return now }
+		reconciler.Retention = lifecycle.RetentionConfig{
+			DefaultPausedRetention:    24 * time.Hour,
+			DefaultPausedRetentionSet: true,
+			DefaultResumeTimeout:      30 * time.Minute,
+		}
+
+		pausedAt := metav1.NewTime(baseNow)
+		current := getControllerSandbox(t, reconciler, sandbox.Name)
+		current.Finalizers = []string{FinalizerName}
+		current.Spec.State = apiv1alpha2.SandboxStateRunning
+		require.NoError(t, reconciler.Update(t.Context(), current))
+		current.Status.Placement.Attempt = 1
+		current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+		current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+			CheckpointID: "ckpt-legacy-exp", ManifestRef: "s3://bucket/legacyexp/manifest.json",
+			PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+			PausedAt:     &pausedAt,
+		}
+		require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+		_, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+		_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+		require.NoError(t, err)
+
+		requirePausedSandboxExpired(t, reconciler, sandbox.Name)
+		after := getControllerSandbox(t, reconciler, sandbox.Name)
+		require.True(t, lifecycle.PausedExpired(after))
+		fastlet.mu.Lock()
+		require.Equal(t, 0, fastlet.ensureCall)
+		fastlet.mu.Unlock()
+	})
+}

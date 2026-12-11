@@ -235,6 +235,23 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) { 
 			}
 			return s.Backend.PublishImage(ctx, req)
 		})
+	case agentprotocol.RoutePreparePublishImage:
+		s.handleMutating(writer, request, func(ctx context.Context, payload json.RawMessage) (any, error) {
+			var req agentprotocol.PublishImageRequest
+			if err := decodeRequest(payload, &req); err != nil {
+				return nil, err
+			}
+			if err := validateIdentity(req.Identity, true); err != nil {
+				return nil, err
+			}
+			if req.Kind != agentprotocol.PublishKindCheckpoint && strings.TrimSpace(req.Key) == "" {
+				return nil, invalidRequest("publish key is required")
+			}
+			if strings.TrimSpace(req.Dir) == "" {
+				return nil, invalidRequest("staging directory is required")
+			}
+			return s.Backend.PreparePublishImage(ctx, req)
+		})
 	default:
 		http.NotFound(writer, request)
 	}

@@ -18,12 +18,12 @@ import (
 func vmmTestBundle(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(root, "catalog.json"), firecrackervmm.Releases, 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "catalog.json"), firecrackervmm.Releases, 0o644))
 	for _, version := range []string{"1.16.1", "1.17.0"} {
 		dir := filepath.Join(root, "versions", version)
-		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.MkdirAll(dir, 0o755))
 		for name, label := range map[string]string{"firecracker": "Firecracker", "jailer": "Jailer"} {
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(fmt.Sprintf("#!/bin/sh\necho '%s v%s'\n", label, version)), 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(fmt.Sprintf("#!/bin/sh\necho '%s v%s'\n", label, version)), 0o755))
 		}
 	}
 	return root
@@ -63,13 +63,13 @@ func TestPreparedVMMRequiresMatchingCLISelection(t *testing.T) {
 	selected, err := store.selectVMM(t.Context(), "1.17.0")
 	require.NoError(t, err)
 	dir := filepath.Join(ociRoot, "sandboxes", "vm")
-	require.NoError(t, os.MkdirAll(dir, 0755))
+	require.NoError(t, os.MkdirAll(dir, 0o755))
 	for _, version := range []string{"1.16.1", "1.17.0"} {
 		candidate := *selected
 		candidate.Version = version
 		raw, err := json.Marshal(map[string]any{"vmm": &candidate})
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "state.json"), raw, 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "state.json"), raw, 0o600))
 		err = verifyPreparedOCIVMM(ociRoot, "vm", selected)
 		if version == "1.17.0" {
 			require.NoError(t, err)
@@ -169,8 +169,8 @@ func TestManagedNativeRootfsUsesManifestVMM(t *testing.T) {
 	raw, err := artifacts.MarshalVMManifest(m)
 	require.NoError(t, err)
 	path := cachedManifestPath(stateRoot, "native")
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
-	require.NoError(t, os.WriteFile(path, raw, 0600))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	loaded, err := loadAndValidateNativeManifest(stateRoot, "native", fastletapi.RuntimeSandboxConfig{}, false)
 	require.NoError(t, err)
 	_, err = store.native.validateNativeVMMAndCompat(t.Context(), "native", loaded.manifest, loaded.present)

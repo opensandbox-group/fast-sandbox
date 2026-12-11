@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -52,12 +53,12 @@ func TestLocalCacheRejectsIncompleteManifest(t *testing.T) {
 	root, image := t.TempDir(), "example.com/legacy-overlaybd:v1"
 	path, err := imageCachePath(root, image)
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0750))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 	for _, name := range []string{rootfsImageName, vmstateSnapshotName, memorySnapshotName} {
-		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), name), []byte(name), 0640))
+		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), name), []byte(name), 0o640))
 	}
 	manifest := cachedManifestPath(root, image)
-	require.NoError(t, os.WriteFile(manifest, []byte(`{"format":"overlaybd"}`), 0640))
+	require.NoError(t, os.WriteFile(manifest, []byte(`{"format":"overlaybd"}`), 0o640))
 	require.ErrorIs(t, verifyRestorableImage(root, image), ErrInvalidConfig)
 	cfg := firecrackerConfigForTest(t, root)
 	services := newFirecrackerBackendServices(BackendConfig{}, cfg, "")
@@ -66,7 +67,7 @@ func TestLocalCacheRejectsIncompleteManifest(t *testing.T) {
 	// The supported native cache remains usable without a runtime-agent.
 	raw, err := json.Marshal(testManifestDocument(t))
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(manifest, raw, 0640))
+	require.NoError(t, os.WriteFile(manifest, raw, 0o640))
 	require.NoError(t, verifyRestorableImage(root, image))
 	require.NoError(t, services.PullImage(context.Background(), image))
 }
@@ -165,6 +166,130 @@ func TestGarbageCollectImages(t *testing.T) {
 	require.ElementsMatch(t, []string{used}, removed)
 	_, err = os.Stat(filepath.Join(root, imageCacheDir, hot))
 	require.NoError(t, err, "high-frequency image must survive eviction")
+}
+
+// TestGarbageCollectImagesSkipsLinkedPublishingEntries covers the
+// publishing-window pin: a cache entry whose files are hardlinked from a
+// snapshot staging directory (st_nlink >= 2) must never be evicted, even
+// when the cache is over its limit and the entry has no recorded use. Once
+// the staging link is gone (upload finished), the entry becomes evictable.
+func TestGarbageCollectImagesSkipsLinkedPublishingEntries(t *testing.T) {
+	root := t.TempDir()
+	publishingPath, err := imageCachePath(root, "publishing-tpl")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(publishingPath), 0o750))
+	require.NoError(t, os.WriteFile(publishingPath, []byte("rootfs"), 0o640))
+	// The staging link: hardlink the cache rootfs into a staging directory,
+	// exactly as commitSnapshotCacheFiles does before the upload.
+	staging := filepath.Join(root, snapshotStagingDir, "snap-linked")
+	require.NoError(t, os.MkdirAll(staging, 0o750))
+	require.NoError(t, os.Link(publishingPath, filepath.Join(staging, publishedRootfsName)))
+
+	plainPath, err := imageCachePath(root, "example.com/plain:v1")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(plainPath), 0o750))
+	require.NoError(t, os.WriteFile(plainPath, []byte("rootfs"), 0o640))
+
+	// The limit (5 bytes) fits nothing: every evictable entry goes, but the
+	// linked entry is pinned even though it is unreferenced and has no
+	// recorded use.
+	removed, err := garbageCollectImages(root, 5, map[string]int64{})
+	require.NoError(t, err)
+	require.Equal(t, []string{imageKey("example.com/plain:v1")}, removed)
+	_, err = os.Stat(publishingPath)
+	require.NoError(t, err, "a publishing-window cache entry must survive GC")
+
+	// Releasing staging (the post-publish cleanup) unpins the entry.
+	require.NoError(t, os.RemoveAll(staging))
+	removed, err = garbageCollectImages(root, 5, map[string]int64{})
+	require.NoError(t, err)
+	require.Equal(t, []string{imageKey("publishing-tpl")}, removed)
+}
+
+func TestRelinkCommittedCacheToStagingConcurrentPinsAndOptionalBundles(t *testing.T) {
+	root := t.TempDir()
+	ref := "relink-concurrent-tpl"
+	cacheDir := filepath.Join(root, imageCacheDir, imageKey(ref))
+
+	seedStaging := func(name string) (string, string) {
+		dir := filepath.Join(root, snapshotStagingDir, name)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, publishedRootfsName), []byte("rootfs-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, vmstateSnapshotName), []byte("vmstate-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, memorySnapshotName), []byte("memory-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, vaultBundleName), []byte("vault-bytes"), 0o640))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, policyBundleName), []byte("policy-bytes"), 0o640))
+		doc := testBootManifestDoc(t, false, nil)
+		doc["files"] = map[string]any{
+			publishedRootfsName: map[string]any{"sha256": artifacts.SHA256Of([]byte("rootfs-bytes")), "sizeBytes": 12},
+			vmstateSnapshotName: map[string]any{"sha256": artifacts.SHA256Of([]byte("vmstate-bytes")), "sizeBytes": 13},
+			memorySnapshotName:  map[string]any{"sha256": artifacts.SHA256Of([]byte("memory-bytes")), "sizeBytes": 12},
+		}
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotManifestName), raw, 0o600))
+		return dir, artifacts.SHA256Of(raw)
+	}
+
+	nlink := func(path string) uint64 {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		require.True(t, ok)
+		return uint64(stat.Nlink)
+	}
+
+	// Initial commit by task 0, followed by task 0 acknowledgment dropping nlink back to 1.
+	staging0, digest := seedStaging("snap-relink-0")
+	pinned, err := commitSnapshotCacheFiles(root, ref, digest, staging0, true, nil, nil)
+	require.NoError(t, err)
+	require.True(t, pinned)
+	require.NoError(t, os.RemoveAll(staging0))
+	require.Equal(t, uint64(1), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	require.Equal(t, uint64(1), nlink(filepath.Join(cacheDir, vaultBundleName)))
+	require.Equal(t, uint64(1), nlink(filepath.Join(cacheDir, policyBundleName)))
+
+	// Task A and Task B concurrently commit the same already-cached set: both
+	// must relink cache -> staging, stacking independent hardlink pins (nlink=3)
+	// across core files and optional vault/policy bundles.
+	stagingA, _ := seedStaging("snap-relink-a")
+	pinnedA, err := commitSnapshotCacheFiles(root, ref, digest, stagingA, true, nil, nil)
+	require.NoError(t, err)
+	require.True(t, pinnedA)
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, vaultBundleName)))
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, policyBundleName)))
+
+	stagingB, _ := seedStaging("snap-relink-b")
+	pinnedB, err := commitSnapshotCacheFiles(root, ref, digest, stagingB, true, nil, nil)
+	require.NoError(t, err)
+	require.True(t, pinnedB)
+	require.Equal(t, uint64(3), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	require.Equal(t, uint64(3), nlink(filepath.Join(cacheDir, vaultBundleName)))
+	require.Equal(t, uint64(3), nlink(filepath.Join(cacheDir, policyBundleName)))
+
+	// Releasing Task A must leave Task B's pin intact (nlink=2), so GC cannot evict.
+	require.NoError(t, os.RemoveAll(stagingA))
+	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, rootfsImageName)))
+	removed, err := garbageCollectImages(root, 1, map[string]int64{})
+	require.NoError(t, err)
+	require.Empty(t, removed, "cache entry still pinned by Task B must survive GC")
+
+	// Missing cached optional bundle causes relink to fail cleanly without leaving temp files.
+	require.NoError(t, os.Remove(filepath.Join(cacheDir, policyBundleName)))
+	stagingC, _ := seedStaging("snap-relink-c")
+	require.False(t, relinkCommittedCacheToStaging(root, ref, stagingC, true))
+	entries, err := os.ReadDir(stagingC)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.False(t, strings.HasPrefix(entry.Name(), ".relink-"), "failed relink must not leave temp files: %s", entry.Name())
+	}
+
+	// Releasing Task B drops nlink to 1, allowing GC to reclaim the entry.
+	require.NoError(t, os.RemoveAll(stagingB))
+	removed, err = garbageCollectImages(root, 1, map[string]int64{})
+	require.NoError(t, err)
+	require.Equal(t, []string{imageKey(ref)}, removed)
 }
 
 // TestGarbageCollectImagesPinsRestoreCheckpoint covers a Sandbox resumed from
@@ -280,7 +405,7 @@ func TestImageGCLoopRunsIndependently(t *testing.T) {
 func TestNativeRootfsDeliveryRequiresCommittedCompleteCache(t *testing.T) {
 	root, image := t.TempDir(), "native-rootfs"
 	dir := filepath.Dir(cachedManifestPath(root, image))
-	require.NoError(t, os.MkdirAll(dir, 0700))
+	require.NoError(t, os.MkdirAll(dir, 0o700))
 	disk, policy := []byte("native-disk"), []byte(`{"version":1}`)
 	manifest := newMetadataTestVMManifest()
 	manifest.Platform = &artifacts.VMPlatform{SnapshotMode: "rootfsOnly", StateFiles: map[string]artifacts.ManifestFile{
@@ -292,13 +417,13 @@ func TestNativeRootfsDeliveryRequiresCommittedCompleteCache(t *testing.T) {
 	}
 	raw, err := artifacts.MarshalVMManifest(manifest)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, rootfsImageName), disk, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, rootfsImageName), disk, 0o600))
 	require.ErrorIs(t, verifyDeliveredImage(root, image, true), ErrImageNotReady)
 
 	// A committed manifest must not hide a missing declared platform file.
-	require.NoError(t, os.WriteFile(cachedManifestPath(root, image), raw, 0600))
+	require.NoError(t, os.WriteFile(cachedManifestPath(root, image), raw, 0o600))
 	require.ErrorIs(t, verifyDeliveredImage(root, image, true), ErrImageNotReady)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.json"), policy, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "policy.json"), policy, 0o600))
 	require.NoError(t, verifyDeliveredImage(root, image, true))
 	require.NoFileExists(t, filepath.Join(dir, vmstateSnapshotName))
 	require.NoFileExists(t, filepath.Join(dir, memorySnapshotName))
@@ -308,9 +433,9 @@ func TestNativeRootfsDeliveryRequiresCommittedCompleteCache(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			corrupt := append([]byte(nil), content...)
 			corrupt[0] ^= 1
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name), corrupt, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), corrupt, 0o600))
 			require.ErrorIs(t, verifyDeliveredImage(root, image, true), ErrImageNotReady)
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0o600))
 			require.NoError(t, verifyDeliveredImage(root, image, true))
 		})
 	}

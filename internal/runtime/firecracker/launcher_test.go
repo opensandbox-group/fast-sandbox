@@ -141,8 +141,10 @@ func TestLaunchJailerValidation(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.Len(t, runner.started, 1)
 
-	_, err = launch(ctx, runner, launchConfig{JailerPath: "/usr/local/bin/jailer", BinaryPath: "/usr/local/bin/firecracker",
-		ChrootBase: "/jails", SandboxID: "sandbox-1", APIAddress: "/run/api.sock"})
+	_, err = launch(ctx, runner, launchConfig{
+		JailerPath: "/usr/local/bin/jailer", BinaryPath: "/usr/local/bin/firecracker",
+		ChrootBase: "/jails", SandboxID: "sandbox-1", APIAddress: "/run/api.sock",
+	})
 	require.ErrorIs(t, err, ErrInvalidConfig)
 	require.Len(t, runner.started, 1)
 }

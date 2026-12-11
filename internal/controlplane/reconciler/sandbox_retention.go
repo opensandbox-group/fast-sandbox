@@ -66,7 +66,8 @@ func (r *SandboxReconciler) reconcilePauseLifecycle(ctx context.Context, orchest
 		pause == nil &&
 		pauseLifecycleEligible(sandbox) &&
 		!lifecycle.Expired(sandbox, r.now(), cfg)
-	needsResume := sandbox.Spec.State == apiv1alpha2.SandboxStateRunning && pause != nil
+	needsResume := sandbox.Spec.State == apiv1alpha2.SandboxStateRunning &&
+		(pause != nil || lifecycle.LegacyPausedCheckpoint(sandbox))
 	if !needsPause && !needsResume {
 		return r.syncPausedExpireStatus(ctx, orchestrator, sandbox, pause)
 	}
@@ -87,13 +88,9 @@ func (r *SandboxReconciler) reconcilePauseLifecycle(ctx context.Context, orchest
 	if updated == nil {
 		return nil
 	}
-	newPause, _ := lifecycle.ReadPause(updated)
+	wantPausedExp := lifecycle.PausedExpiration(updated, cfg)
 	if err := r.patchStatus(ctx, updated, func(status *apiv1alpha2.SandboxStatus) {
-		if newPause != nil {
-			status.Runtime.PausedExpireTime = newPause.PausedExpireTime.DeepCopy()
-		} else {
-			status.Runtime.PausedExpireTime = nil
-		}
+		status.Runtime.PausedExpireTime = wantPausedExp.DeepCopy()
 	}); err != nil {
 		return err
 	}
@@ -110,15 +107,17 @@ func (r *SandboxReconciler) syncPausedExpireStatus(ctx context.Context, orchestr
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused && orchestrator.FastPathPauseActive(client.ObjectKeyFromObject(sandbox)) {
 		return nil
 	}
-	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused && pause != nil &&
-		!equalMetav1Time(sandbox.Status.Runtime.PausedExpireTime, pause.PausedExpireTime) {
-		if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
-			status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
-		}); err != nil {
-			return err
+	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused && pause != nil {
+		wantPausedExp := lifecycle.PausedExpiration(sandbox, r.retentionConfig())
+		if !equalMetav1Time(sandbox.Status.Runtime.PausedExpireTime, wantPausedExp) {
+			if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
+				status.Runtime.PausedExpireTime = wantPausedExp.DeepCopy()
+			}); err != nil {
+				return err
+			}
+			sandbox.Status.Runtime.PausedExpireTime = wantPausedExp.DeepCopy()
+			return nil
 		}
-		sandbox.Status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
-		return nil
 	}
 	if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused && sandbox.Status.Runtime.PausedExpireTime != nil {
 		if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
@@ -174,11 +173,18 @@ func (r *SandboxReconciler) preparePauseLifecycle(current *apiv1alpha2.Sandbox, 
 		}
 		return err == nil, err
 	}
-	if current.Spec.State != apiv1alpha2.SandboxStateRunning || pause == nil || pause.ID != expectedPauseID {
+	if current.Spec.State != apiv1alpha2.SandboxStateRunning {
+		return false, nil
+	}
+	if pause != nil {
+		if pause.ID != expectedPauseID {
+			return false, nil
+		}
+	} else if expectedPauseID != "" || !lifecycle.LegacyPausedCheckpoint(current) {
 		return false, nil
 	}
 	// Do not revive a paused Sandbox whose retention deadline already elapsed.
-	if pause.PausedExpireTime != nil && !r.now().Before(pause.PausedExpireTime.Time) {
+	if pausedExp := lifecycle.EffectiveExpiration(current, cfg); pausedExp != nil && !r.now().Before(pausedExp.Time) {
 		return false, nil
 	}
 	return true, r.prepareDeclarativeResume(current, pause)
@@ -201,7 +207,7 @@ func (r *SandboxReconciler) surfaceInvalidDeclarativeResumeCondition(ctx context
 
 func (r *SandboxReconciler) prepareDeclarativeResume(current *apiv1alpha2.Sandbox, pause *lifecycle.PauseRecord) error {
 	var explicit *int64
-	if !equalMetav1Time(current.Spec.ExpireTime, pause.SpecExpireTime) {
+	if pause != nil && !equalMetav1Time(current.Spec.ExpireTime, pause.SpecExpireTime) {
 		if current.Spec.ExpireTime == nil {
 			return &invalidDeclarativeResumeError{err: errors.New("explicit resume deadline must be a future timestamp")}
 		}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"k8s.io/klog/v2"
 
@@ -43,12 +44,26 @@ type nativeArtifactProvider struct {
 
 	mu          sync.Mutex
 	protections map[string]nativeProtection
+
+	// recoveredMu guards the publishing tasks reconstructed from durable
+	// .publish-task.json records during same-Pod startup recovery; their
+	// staging directories survive until ResumePublishingTask completes the
+	// (idempotent) upload.
+	recoveredMu sync.Mutex
+	recovered   map[string]nativeRecoveredPublish
+}
+
+// nativeRecoveredPublish is one restart-recovered native Publishing task.
+type nativeRecoveredPublish struct {
+	staging string
+	record  persistedPublishTask
 }
 
 func newNativeArtifactProvider(parent *ArtifactStore) *nativeArtifactProvider {
 	return &nativeArtifactProvider{
 		parent:      parent,
 		protections: make(map[string]nativeProtection),
+		recovered:   make(map[string]nativeRecoveredPublish),
 	}
 }
 
@@ -61,6 +76,12 @@ func (p *nativeArtifactProvider) resolve(
 ) (directvm.ArtifactRef, error) {
 	stateRoot := p.parent.cfg.Config.StateRoot
 	if err := verifyDeliveredImage(stateRoot, ref, p.parent.cfg.RequireCommittedNativeManifest); err != nil {
+		// LocalOnly creates (hard-affinity Publishing consumption) must fail
+		// deterministically instead of falling through to a confusing remote
+		// 404 while the upload is still in flight.
+		if config.Desired.LocalOnly {
+			return directvm.ArtifactRef{}, fmt.Errorf("%w: %q is not in the node-local image cache", runtimecontract.ErrLocalArtifactUnavailable, ref)
+		}
 		if errors.Is(err, ErrImageNotReady) && p.parent.cfg.OnImageNotReady != nil {
 			p.parent.cfg.OnImageNotReady(ctx, ref, config.Desired.Restore)
 		}
@@ -737,6 +758,334 @@ func (p *nativeArtifactProvider) publishCheckpoint(
 	return p.publish(ctx, fastletapi.SnapshotKindCheckpoint, "", &owner, artifact, doc)
 }
 
+// agentPublishPreparer is the optional AgentClient extension backing the
+// pre-publish identity RPC. Clients without it (older agents, test fakes)
+// keep native Publishing on today's wait-for-Succeeded path.
+type agentPublishPreparer interface {
+	PreparePublishImage(ctx context.Context, requestID, kind, key, dir string) (PublishOutcome, error)
+}
+
+// recordPublishing finalizes the staged native artifact set and pins it
+// locally BEFORE the remote upload runs: it stamps the manifest (kind/owner/
+// carried state, idempotent with the subsequent publish), derives the
+// deterministic ManifestRef/ArtifactDigest via the runtime-agent's
+// no-upload prepare RPC, hardlinks the staged set into the node-local image
+// cache, and persists the durable publishing task for same-Pod restart
+// recovery. Any failure degrades the artifact to LocalConsumable=false so
+// Publishing falls back to today's wait-for-Succeeded semantics; only
+// invalid inputs fail the snapshot outright.
+func (p *nativeArtifactProvider) recordPublishing(ctx context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
+	if artifact.StagingDir == "" || artifact.SnapshotID == "" {
+		return directvm.BootArtifact{}, fmt.Errorf("%w: stagingDir and snapshotID are required", ErrInvalidConfig)
+	}
+	kind := normalizeNativeSnapshotKind(artifact.Kind)
+	if kind == fastletapi.SnapshotKindCheckpoint && artifact.SnapshotIdentity == nil {
+		// Without the checkpoint identity the owner stamp cannot be applied
+		// before the prepare RPC, so the prepared identity would drift from
+		// the published manifest; keep the legacy wait-for-Succeeded path.
+		p.logPublishingDegraded(ctx, artifact, "checkpoint snapshots require SnapshotIdentity")
+		return artifact, nil
+	}
+
+	// Stamp the manifest exactly as publish would, so the prepared identity
+	// covers the bytes that are finally uploaded.
+	if kind == fastletapi.SnapshotKindTemplate {
+		if _, _, err := ensureTemplateManifestNoCheckpointOwner(artifact.StagingDir); err != nil {
+			return directvm.BootArtifact{}, err
+		}
+	} else {
+		owner := artifacts.CheckpointOwner{
+			SandboxUID: artifact.SnapshotIdentity.Sandbox.SandboxUID,
+			Namespace:  artifact.SnapshotIdentity.Namespace,
+		}
+		if _, _, _, err := ensureCheckpointOwnerInManifest(artifact.StagingDir, owner); err != nil {
+			return directvm.BootArtifact{}, err
+		}
+	}
+	if _, _, _, err := syncCarriedStateFilesInManifest(artifact.StagingDir); err != nil {
+		return directvm.BootArtifact{}, err
+	}
+
+	client, err := p.parent.agentClient()
+	if err != nil || client == nil {
+		return p.degradePublishing(ctx, artifact, "runtime-agent unavailable")
+	}
+	preparer, ok := client.(agentPublishPreparer)
+	if !ok {
+		return p.degradePublishing(ctx, artifact, "runtime-agent does not serve the prepare protocol")
+	}
+	producedMode := fastletapi.NormalizeSnapshotMode(artifact.Mode)
+	templateName := artifact.TemplateName
+	key := templateName
+	if kind == fastletapi.SnapshotKindCheckpoint {
+		key = ""
+	}
+	prepared, err := preparer.PreparePublishImage(ctx, "snapshot-"+artifact.SnapshotID, publishKind(kind), key, artifact.StagingDir)
+	if err != nil {
+		return p.degradePublishing(ctx, artifact, "prepare failed: "+err.Error())
+	}
+
+	cacheRef := templateName
+	if kind == fastletapi.SnapshotKindCheckpoint {
+		cacheRef = artifacts.CheckpointReference(prepared.ArtifactDigest)
+	}
+	// The staged set is pinned into the image cache via hardlinks; staging
+	// stays intact for the upload and the shared inodes keep the entry
+	// pinned against image-cache GC until staging is removed post-publish.
+	// A copy fallback yields nlink-1 entries the GC cannot pin, so an
+	// unpinned commit degrades the task instead of advertising it.
+	pinned, err := commitSnapshotCacheFiles(
+		p.parent.cfg.Config.StateRoot,
+		cacheRef,
+		prepared.ArtifactDigest,
+		artifact.StagingDir,
+		producedMode != fastletapi.SnapshotModeRootfsOnly,
+		nil,
+		p.parent.touchImage,
+	)
+	if err != nil {
+		return p.degradePublishing(ctx, artifact, "local cache commit failed: "+err.Error())
+	}
+	if !pinned {
+		return p.degradePublishing(ctx, artifact, "local cache commit fell back to a copy and is not GC-pinned")
+	}
+
+	var snapIdentity fastletapi.SnapshotIdentity
+	if artifact.SnapshotIdentity != nil {
+		snapIdentity = *artifact.SnapshotIdentity
+	}
+	taskRecord := persistedPublishTask{
+		Provider:       ArtifactProviderNative,
+		Identity:       snapIdentity,
+		SnapshotID:     artifact.SnapshotID,
+		Kind:           kind,
+		Mode:           producedMode,
+		TemplateName:   templateName,
+		ProducerPodUID: p.parent.cfg.PodUID,
+		Destination:    prepared.ManifestRef,
+		SizeBytes:      artifact.SizeBytes,
+		ArtifactDigest: prepared.ArtifactDigest,
+		ManifestRef:    prepared.ManifestRef,
+		ResourceLimits: artifact.ResourceLimits,
+	}
+	if err := writePublishTaskAtomic(artifact.StagingDir, taskRecord); err != nil {
+		return p.degradePublishing(ctx, artifact, "persist .publish-task.json failed: "+err.Error())
+	}
+
+	artifact.Kind = kind
+	artifact.Mode = producedMode
+	artifact.TemplateName = templateName
+	artifact.ManifestRef = prepared.ManifestRef
+	artifact.ArtifactDigest = prepared.ArtifactDigest
+	artifact.LocalConsumable = true
+	klog.FromContext(ctx).Info("firecracker native artifact pinned for local consumption",
+		"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", producedMode,
+		"sourceRef", prepared.ManifestRef, "digest", prepared.ArtifactDigest)
+	return artifact, nil
+}
+
+// normalizeNativeSnapshotKind maps an empty snapshot kind onto the template
+// default (mirrors the directvm and fastlet layers).
+func normalizeNativeSnapshotKind(kind fastletapi.SnapshotKind) fastletapi.SnapshotKind {
+	if kind == "" {
+		return fastletapi.SnapshotKindTemplate
+	}
+	return kind
+}
+
+func (p *nativeArtifactProvider) degradePublishing(ctx context.Context, artifact directvm.BootArtifact, reason string) (directvm.BootArtifact, error) {
+	p.logPublishingDegraded(ctx, artifact, reason)
+	return artifact, nil
+}
+
+func (p *nativeArtifactProvider) logPublishingDegraded(ctx context.Context, artifact directvm.BootArtifact, reason string) {
+	klog.FromContext(ctx).Info("firecracker native Publishing local consumption degraded; waiting for Succeeded",
+		"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "reason", reason)
+}
+
+// nativeCacheRef maps a recovered publishing task onto its node-local image
+// cache reference: templates by name, checkpoints by content digest.
+func nativeCacheRef(kind fastletapi.SnapshotKind, templateName, artifactDigest string) string {
+	if normalizeNativeSnapshotKind(kind) == fastletapi.SnapshotKindCheckpoint {
+		if artifactDigest == "" {
+			return ""
+		}
+		return artifacts.CheckpointReference(artifactDigest)
+	}
+	return templateName
+}
+
+// recoverOnePublishingEntry reconstructs one native Publishing task from its
+// durable record. The staged set plus the pre-publish image-cache entry keep
+// the artifact locally consumable across the restart; the upload itself is
+// idempotent (deterministic S3 keys), so recovery simply re-runs it.
+func (p *nativeArtifactProvider) recoverOnePublishingEntry(
+	ctx context.Context,
+	stateRoot, podUID, staging, entryName string,
+	record persistedPublishTask,
+) (task *runtimecontract.RecoveredPublishingTask, isOrphan bool, transientErr error) {
+	if podUID != "" && record.ProducerPodUID != "" && record.ProducerPodUID != podUID {
+		return nil, false, nil
+	}
+	kind := normalizeNativeSnapshotKind(record.Kind)
+	baseResult := runtimecontract.SnapshotResult{
+		SnapshotID:     record.SnapshotID,
+		ManifestRef:    record.ManifestRef,
+		ArtifactDigest: record.ArtifactDigest,
+		SizeBytes:      record.SizeBytes,
+		Mode:           record.Mode,
+		ResourceLimits: record.ResourceLimits,
+	}
+	if record.PublishedRemotely {
+		// The upload finished before the restart; the record and its pins
+		// survive until the control plane acknowledges via DeleteSnapshot
+		// or the shared post-publish TTL expires.
+		if record.NonLocal {
+			if kind == fastletapi.SnapshotKindCheckpoint && !p.parent.oci.sourceStillPausedForCheckpoint(&record) {
+				_ = os.RemoveAll(staging)
+				return nil, false, nil
+			}
+			p.parent.oci.retainPublishedHandle(record.SnapshotID, staging)
+		} else {
+			budget, _ := p.parent.oci.reservePublishingPinBudget(0)
+			p.parent.oci.retainPublishingPin(record.SnapshotID, staging, budgetReleaseFunc(budget))
+		}
+		return &runtimecontract.RecoveredPublishingTask{
+			Identity:         record.Identity,
+			SnapshotID:       record.SnapshotID,
+			Kind:             kind,
+			Mode:             record.Mode,
+			TemplateName:     record.TemplateName,
+			Result:           baseResult,
+			LocalConsumable:  !record.NonLocal,
+			AlreadyPublished: true,
+		}, false, nil
+	}
+	// The upload re-reads every member listed by the manifest; without it
+	// the task is unrecoverable and its staging is reclaimed. The image
+	// cache entry (if committed pre-publish) survives independently, so the
+	// cached set stays consumable even while the record is torn down.
+	if _, err := os.Stat(filepath.Join(staging, snapshotManifestName)); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			klog.FromContext(ctx).Error(err, "deferring native snapshot staging cleanup after transient verification error", "staging", staging)
+			return nil, false, err
+		}
+		klog.FromContext(ctx).Error(os.ErrNotExist, "recovered native publishing task lost its staged manifest; invalidating LocalConsumable",
+			"snapshotID", record.SnapshotID, "staging", staging)
+		_ = os.RemoveAll(staging)
+		return &runtimecontract.RecoveredPublishingTask{
+			Identity:        record.Identity,
+			SnapshotID:      record.SnapshotID,
+			Kind:            kind,
+			Mode:            record.Mode,
+			TemplateName:    record.TemplateName,
+			Result:          baseResult,
+			LocalConsumable: false,
+			FailedReason:    publishingArtifactCorruptedReason,
+			FailedMessage:   "staged manifest missing from the publishing task staging",
+		}, false, nil
+	}
+	localConsumable := alreadyCommittedSnapshotCache(stateRoot, nativeCacheRef(kind, record.TemplateName, record.ArtifactDigest), record.ArtifactDigest)
+	p.recoveredMu.Lock()
+	p.recovered[record.SnapshotID] = nativeRecoveredPublish{staging: staging, record: record}
+	p.recoveredMu.Unlock()
+	return &runtimecontract.RecoveredPublishingTask{
+		Identity:        record.Identity,
+		SnapshotID:      record.SnapshotID,
+		Kind:            kind,
+		Mode:            record.Mode,
+		TemplateName:    record.TemplateName,
+		Result:          baseResult,
+		LocalConsumable: localConsumable,
+	}, false, nil
+}
+
+// hasRecoveredPublishingTask reports whether snapshotID is a restart-recovered
+// native Publishing task.
+func (p *nativeArtifactProvider) hasRecoveredPublishingTask(snapshotID string) bool {
+	p.recoveredMu.Lock()
+	defer p.recoveredMu.Unlock()
+	_, ok := p.recovered[snapshotID]
+	return ok
+}
+
+// dropRecoveredPublishingTask removes snapshotID from the recovered task table
+// and returns its staging path so DeleteSnapshotStaging can reclaim it.
+func (p *nativeArtifactProvider) dropRecoveredPublishingTask(snapshotID string) string {
+	p.recoveredMu.Lock()
+	defer p.recoveredMu.Unlock()
+	rec, ok := p.recovered[snapshotID]
+	if !ok {
+		return ""
+	}
+	delete(p.recovered, snapshotID)
+	return rec.staging
+}
+
+// resumePublishingTask finishes the upload of a restart-recovered native
+// task. The upload is idempotent (identical bytes under deterministic keys),
+// so replays after a mid-resume crash are safe; on success the durable
+// record flips to PublishedRemotely and staging enters the shared
+// PostPublishPinTTL retention lifecycle (mirroring live publish and OCI
+// resume). Non-shutdown terminal failures reclaim staging so pinned bytes
+// cannot leak.
+func (p *nativeArtifactProvider) resumePublishingTask(ctx context.Context, snapshotID string) (*runtimecontract.SnapshotResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.recoveredMu.Lock()
+	recovered, ok := p.recovered[snapshotID]
+	if ok {
+		delete(p.recovered, snapshotID)
+	}
+	p.recoveredMu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: no recovered native publishing task %q", runtimecontract.ErrInvalidConfig, snapshotID)
+	}
+	preserveStaging := false
+	defer func() {
+		if !preserveStaging {
+			_ = os.RemoveAll(recovered.staging)
+		}
+	}()
+	record := recovered.record
+	client, err := p.parent.agentClient()
+	if err != nil {
+		return nil, err
+	}
+	if client == nil {
+		return nil, fmt.Errorf("%w: resuming native publishing requires the firecracker runtime-agent", ErrInvalidConfig)
+	}
+	kind := normalizeNativeSnapshotKind(record.Kind)
+	key := record.TemplateName
+	if kind == fastletapi.SnapshotKindCheckpoint {
+		key = ""
+	}
+	outcome, err := p.publishImageWithRetry(ctx, client, "snapshot-"+record.SnapshotID, publishKind(kind), key, recovered.staging, true)
+	if err != nil {
+		if errors.Is(context.Cause(ctx), runtimecontract.ErrFastletShutdown) || errors.Is(err, runtimecontract.ErrFastletShutdown) {
+			preserveStaging = true
+		}
+		return nil, fmt.Errorf("publish snapshot artifacts: %w", err)
+	}
+	if outcome.ManifestRef != record.ManifestRef || outcome.ArtifactDigest != record.ArtifactDigest {
+		return nil, fmt.Errorf("recovered native upload %q produced ref %q digest %q, want %q/%q",
+			record.SnapshotID, outcome.ManifestRef, outcome.ArtifactDigest, record.ManifestRef, record.ArtifactDigest)
+	}
+	markNativePublishRecordPublished(recovered.staging, record)
+	budget, _ := p.parent.oci.reservePublishingPinBudget(0)
+	p.parent.oci.retainPublishingPin(record.SnapshotID, recovered.staging, budgetReleaseFunc(budget))
+	preserveStaging = true
+	return &runtimecontract.SnapshotResult{
+		SnapshotID:     record.SnapshotID,
+		ManifestRef:    record.ManifestRef,
+		ArtifactDigest: record.ArtifactDigest,
+		SizeBytes:      record.SizeBytes,
+		Mode:           record.Mode,
+		ResourceLimits: record.ResourceLimits,
+	}, nil
+}
+
 func (p *nativeArtifactProvider) publish(
 	ctx context.Context,
 	kind fastletapi.SnapshotKind,
@@ -770,52 +1119,56 @@ func (p *nativeArtifactProvider) publish(
 		limits = snapshotResourceLimits(doc)
 	}
 
+	localConsumable := artifact.LocalConsumable
 	key := templateName
 	if kind == fastletapi.SnapshotKindCheckpoint {
 		key = ""
 	}
-	outcome, err := client.PublishImage(ctx, "snapshot-"+artifact.SnapshotID, publishKind(kind), key, artifact.StagingDir)
-	if err != nil {
-		klog.FromContext(ctx).Error(err, "firecracker native artifact publish failed",
+	outcome, uploadErr := p.publishImageWithRetry(ctx, client, "snapshot-"+artifact.SnapshotID, publishKind(kind), key, artifact.StagingDir, localConsumable)
+	if uploadErr != nil {
+		if localConsumable && errors.Is(context.Cause(ctx), runtimecontract.ErrFastletShutdown) {
+			// A graceful Fastlet restart must not tear down the staged set:
+			// .publish-task.json and the hardlink pins are what startup
+			// recovery needs to resume the upload, and the source VM may
+			// already be released.
+			preserveRecoveryHandle = true
+			klog.FromContext(ctx).Error(uploadErr, "firecracker native artifact upload interrupted by Fastlet shutdown; preserving staging for restart recovery",
+				"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", producedMode)
+			return directvm.ArtifactRef{}, fmt.Errorf("publish snapshot artifacts: %w", uploadErr)
+		}
+		klog.FromContext(ctx).Error(uploadErr, "firecracker native artifact publish failed",
 			"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", producedMode)
-		return directvm.ArtifactRef{}, fmt.Errorf("publish snapshot artifacts: %w", err)
+		return directvm.ArtifactRef{}, fmt.Errorf("publish snapshot artifacts: %w", uploadErr)
 	}
 
-	cacheRef := templateName
-	if kind == fastletapi.SnapshotKindCheckpoint {
-		if outcome.ArtifactDigest != "" {
-			cacheRef = artifacts.CheckpointReference(outcome.ArtifactDigest)
-		} else {
-			cacheRef = ""
-		}
+	if localConsumable && (artifact.ManifestRef != outcome.ManifestRef || artifact.ArtifactDigest != outcome.ArtifactDigest) {
+		// The staged manifest must not change between prepare and upload;
+		// on drift fall back to the post-upload identity so the advertised
+		// reference never disagrees with the published artifact.
+		klog.FromContext(ctx).Error(errors.New("prepared artifact identity drifted from the uploaded manifest"),
+			"firecracker native local pin identity mismatch; degrading to LocalConsumable=false",
+			"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID,
+			"preparedRef", artifact.ManifestRef, "uploadedRef", outcome.ManifestRef)
+		localConsumable = false
 	}
-	if cacheRef != "" {
-		if cacheErr := commitSnapshotCacheFiles(
-			p.parent.cfg.Config.StateRoot,
-			cacheRef,
-			outcome.ArtifactDigest,
-			artifact.StagingDir,
-			producedMode == fastletapi.SnapshotModeFull,
-			nil,
-			p.parent.touchImage,
-		); cacheErr != nil {
-			klog.FromContext(ctx).Error(cacheErr, "firecracker native local cache commit skipped",
-				"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", producedMode, "sourceRef", cacheRef)
+	if !localConsumable {
+		preserved, finishErr := p.finishDegradedPublish(ctx, kind, templateName, owner, artifact, producedMode, outcome, limits)
+		if finishErr != nil {
+			return directvm.ArtifactRef{}, finishErr
 		}
-	}
-
-	if kind == fastletapi.SnapshotKindCheckpoint && outcome.ManifestRef != "" {
-		if err := p.parent.oci.persistPublishedNonLocalCheckpoint(
-			artifact,
-			owner,
-			artifact.StagingDir,
-			producedMode,
-			outcome.ManifestRef,
-			outcome.ArtifactDigest,
-			limits,
-		); err != nil {
-			return directvm.ArtifactRef{}, err
-		}
+		preserveRecoveryHandle = preserved
+	} else {
+		// Locally pinned tasks retain staging (zero extra disk: the files
+		// are hardlinks into the image cache) with PublishedRemotely
+		// recorded, so a Fastlet restart inside the control-plane
+		// acknowledgment window reconstructs an AlreadyPublished task
+		// instead of stranding a Publishing checkpoint. The shared
+		// retained-pin lifecycle releases staging on the DeleteSnapshot
+		// ack or the post-publish TTL, whichever comes first, so a lost
+		// acknowledgment cannot pin multi-GiB artifacts forever.
+		p.markNativePublishPublished(artifact.StagingDir)
+		budget, _ := p.parent.oci.reservePublishingPinBudget(0)
+		p.parent.oci.retainPublishingPin(artifact.SnapshotID, artifact.StagingDir, budgetReleaseFunc(budget))
 		preserveRecoveryHandle = true
 	}
 
@@ -830,8 +1183,178 @@ func (p *nativeArtifactProvider) publish(
 		Mode:            producedMode,
 		SizeBytes:       artifact.SizeBytes,
 		ResourceLimits:  limits,
-		LocalConsumable: false,
+		LocalConsumable: localConsumable,
 	}, nil
+}
+
+func (p *nativeArtifactProvider) finishDegradedPublish(
+	ctx context.Context,
+	kind fastletapi.SnapshotKind,
+	templateName string,
+	owner *artifacts.CheckpointOwner,
+	artifact directvm.BootArtifact,
+	producedMode fastletapi.SnapshotMode,
+	outcome PublishOutcome,
+	limits *fastletapi.SandboxResourceVector,
+) (bool, error) {
+	// Degraded tasks keep today's post-upload cache commit so the
+	// producing Fastlet still serves the set once publication succeeds.
+	cacheRef := templateName
+	if kind == fastletapi.SnapshotKindCheckpoint {
+		if outcome.ArtifactDigest != "" {
+			cacheRef = artifacts.CheckpointReference(outcome.ArtifactDigest)
+		} else {
+			cacheRef = ""
+		}
+	}
+	if cacheRef != "" {
+		if _, cacheErr := commitSnapshotCacheFiles(
+			p.parent.cfg.Config.StateRoot,
+			cacheRef,
+			outcome.ArtifactDigest,
+			artifact.StagingDir,
+			producedMode != fastletapi.SnapshotModeRootfsOnly,
+			nil,
+			p.parent.touchImage,
+		); cacheErr != nil {
+			klog.FromContext(ctx).Error(cacheErr, "firecracker native local cache commit skipped",
+				"provider", ArtifactProviderNative, "snapshotID", artifact.SnapshotID, "kind", kind, "mode", producedMode, "sourceRef", cacheRef)
+		}
+	}
+	if kind == fastletapi.SnapshotKindCheckpoint && outcome.ManifestRef != "" {
+		if err := p.parent.oci.persistPublishedNonLocalCheckpoint(
+			artifact,
+			owner,
+			artifact.StagingDir,
+			producedMode,
+			outcome.ManifestRef,
+			outcome.ArtifactDigest,
+			limits,
+		); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (p *nativeArtifactProvider) detachedPublishCeiling() time.Duration {
+	if p.parent.cfg.NativePublishMaxDuration > 0 {
+		return p.parent.cfg.NativePublishMaxDuration
+	}
+	return defaultDetachedPublishTimeout
+}
+
+// publishImageWithRetry runs the upload with bounded exponential backoff and a
+// detached publication ceiling for locally pinned tasks: once the source VM
+// has been released at the consumable point, Fastlet stops snapshotWorkerTimeout
+// and the agent PUT client has no per-request HTTP timeout, so this ceiling
+// guarantees a stalled S3 upload cannot hold Publishing and multi-GiB staging
+// pins indefinitely. The upload is idempotent (deterministic keys, identical
+// bytes), so retries are safe. Degraded tasks keep the single-attempt behavior.
+func (p *nativeArtifactProvider) publishImageWithRetry(
+	ctx context.Context,
+	client AgentClient,
+	requestID, kind, key, dir string,
+	retry bool,
+) (PublishOutcome, error) {
+	if !retry {
+		return client.PublishImage(ctx, requestID, kind, key, dir)
+	}
+	ceiling := p.detachedPublishCeiling()
+	uploadCtx := ctx
+	var cancelUpload context.CancelFunc
+	if ceiling > 0 {
+		uploadCtx, cancelUpload = context.WithTimeout(ctx, ceiling)
+		defer cancelUpload()
+	}
+	outcome, err := client.PublishImage(uploadCtx, requestID, kind, key, dir)
+	if err == nil {
+		return outcome, nil
+	}
+	if ctx.Err() != nil {
+		return outcome, err
+	}
+	if uploadCtx.Err() != nil {
+		return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
+	}
+	initial, maxDelay := p.parent.cfg.NativePublishRetryInitial, p.parent.cfg.NativePublishRetryMax
+	if initial <= 0 {
+		initial = defaultNativePublishRetryInitialBackoff
+	}
+	if maxDelay <= 0 {
+		maxDelay = defaultNativePublishRetryMaxBackoff
+	}
+	delay := initial
+	for attempt := 1; attempt < maxNativePublishUploadAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return outcome, err
+		}
+		if uploadCtx.Err() != nil {
+			return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
+		}
+		klog.FromContext(ctx).Info("retrying native artifact upload after transient failure",
+			"provider", ArtifactProviderNative, "requestID", requestID, "attempt", attempt, "delay", delay.String(), "err", err.Error())
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return outcome, err
+		case <-uploadCtx.Done():
+			timer.Stop()
+			return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
+		case <-timer.C:
+		}
+		outcome, err = client.PublishImage(uploadCtx, requestID, kind, key, dir)
+		if err == nil {
+			return outcome, nil
+		}
+		if ctx.Err() != nil {
+			return outcome, err
+		}
+		if uploadCtx.Err() != nil {
+			return outcome, fmt.Errorf("native background publish exceeded %s ceiling: %w", ceiling, err)
+		}
+		if delay < maxDelay {
+			delay *= 2
+			if delay > maxDelay {
+				delay = maxDelay
+			}
+		}
+	}
+	return outcome, err
+}
+
+// maxNativePublishUploadAttempts bounds the retry loop of a pinned upload.
+// Five attempts with the 2s-to-30s exponential backoff cover roughly two
+// minutes of transient agent or store unavailability before treating the
+// upload as a terminal failure.
+const maxNativePublishUploadAttempts = 5
+
+// markNativePublishPublished flips the durable task record to
+// PublishedRemotely so a restart inside the acknowledgment window recovers
+// an AlreadyPublished task. Best-effort: a failed write leaves the record
+// resumable (the upload is idempotent).
+func (p *nativeArtifactProvider) markNativePublishPublished(staging string) {
+	raw, err := os.ReadFile(filepath.Join(staging, publishTaskFileName))
+	if err != nil {
+		return
+	}
+	var record persistedPublishTask
+	if err := json.Unmarshal(raw, &record); err != nil || record.SnapshotID == "" {
+		return
+	}
+	markNativePublishRecordPublished(staging, record)
+}
+
+// markNativePublishRecordPublished persists the PublishedRemotely flag of an
+// already-read task record.
+func markNativePublishRecordPublished(staging string, record persistedPublishTask) {
+	if record.PublishedRemotely {
+		return
+	}
+	record.PublishedRemotely = true
+	_ = writePublishTaskAtomic(staging, record)
 }
 
 func newNativeLeaseRequestID(id fastletapi.SandboxIdentity) string {

@@ -131,7 +131,7 @@ func TestRootfsDeadCaptureAbortsWithoutGuestOrDevice(t *testing.T) {
 			})
 			owner := fastletapi.SandboxIdentity{SandboxUID: "source", FastletPodUID: "pod", Namespace: "test"}
 			directory := filepath.Join(root, sandboxStateDir, "source")
-			require.NoError(t, os.MkdirAll(directory, 0700))
+			require.NoError(t, os.MkdirAll(directory, 0o700))
 			command := exec.Command("true")
 			require.NoError(t, command.Run())
 			state := &SandboxState{PID: command.Process.Pid, Phase: PhaseRunning, Config: fastletapi.RuntimeSandboxConfig{Identity: owner}}
@@ -139,7 +139,7 @@ func TestRootfsDeadCaptureAbortsWithoutGuestOrDevice(t *testing.T) {
 			fixture := &captureFixture{}
 			request := fixture.transaction().Request
 			staging := snapshotStagingPath(root, "pod", request.OperationID, true)
-			require.NoError(t, os.MkdirAll(staging, 0700))
+			require.NoError(t, os.MkdirAll(staging, 0o700))
 			journal, err := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &owner, Incarnation: "dead", Device: "/nonexistent/device", Staging: staging, Request: request})
 			require.NoError(t, err)
 			journal.record.Phase = phase
@@ -155,6 +155,7 @@ func TestRootfsDeadCaptureAbortsWithoutGuestOrDevice(t *testing.T) {
 		})
 	}
 }
+
 func TestRootfsLiveCaptureIsNotDeclaredDead(t *testing.T) {
 	absent, err := capturePIDAbsent(os.Getpid())
 	require.NoError(t, err)
@@ -210,7 +211,7 @@ func TestRootfsRuntimeRecoveryAbortsExitedQuarantine(t *testing.T) {
 	fixture := &captureFixture{}
 	req := fixture.transaction().Request
 	staging := snapshotStagingPath(root, "pod", req.OperationID, true)
-	require.NoError(t, os.MkdirAll(staging, 0700))
+	require.NoError(t, os.MkdirAll(staging, 0o700))
 	j, err := newCaptureJournal(filepath.Join(dir, "rootfs-capture"), captureRecord{Owner: &owner, Incarnation: "dead", Device: "/absent/device", Staging: staging, Request: req})
 	require.NoError(t, err)
 	require.NoError(t, j.Quarantine(errors.New("resume lost")))
@@ -266,7 +267,7 @@ func TestRootfsDeleteReconcilesCaptureBeforeCleanup(t *testing.T) {
 	f := &captureFixture{}
 	req := f.transaction().Request
 	staging := snapshotStagingPath(root, owner.FastletPodUID, req.OperationID, true)
-	require.NoError(t, os.MkdirAll(staging, 0700))
+	require.NoError(t, os.MkdirAll(staging, 0o700))
 	j, err := newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &owner, Incarnation: "source", Device: "/absent/device", Staging: staging, Request: req})
 	require.NoError(t, err)
 	require.NoError(t, j.Quarantine(errors.New("resume response lost")))

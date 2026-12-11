@@ -271,6 +271,61 @@ func RuntimeExpiration(sandbox *apiv1alpha2.Sandbox) *metav1.Time {
 	return sandbox.Spec.ExpireTime
 }
 
+// LegacyPausedCheckpoint reports whether sandbox holds a pre-upgrade
+// Paused/Publishing checkpoint with neither AnnotationPause nor
+// AnnotationResume materialized yet.
+func LegacyPausedCheckpoint(sandbox *apiv1alpha2.Sandbox) bool {
+	if sandbox == nil || sandbox.Status.Runtime.Checkpoint == nil {
+		return false
+	}
+	if sandbox.Annotations[AnnotationPause] != "" || sandbox.Annotations[AnnotationResume] != "" {
+		return false
+	}
+	return sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing
+}
+
+func pausedAnchor(sandbox *apiv1alpha2.Sandbox) *metav1.Time {
+	if sandbox == nil {
+		return nil
+	}
+	if sandbox.Status.Runtime.Checkpoint != nil && sandbox.Status.Runtime.Checkpoint.PausedAt != nil {
+		return sandbox.Status.Runtime.Checkpoint.PausedAt
+	}
+	return sandbox.Status.Runtime.LastTransitionTime
+}
+
+func boundPausedDeadline(anchor time.Time, persisted *metav1.Time, cfg RetentionConfig) *metav1.Time {
+	norm := cfg.Normalized()
+	if norm.MaxPausedRetention <= 0 || anchor.IsZero() {
+		return persisted.DeepCopy()
+	}
+	capDeadline := ceilSecond(anchor.UTC().Add(norm.MaxPausedRetention))
+	if persisted == nil || persisted.Time.After(capDeadline.Time) {
+		return &capDeadline
+	}
+	return persisted.DeepCopy()
+}
+
+func legacyPausedDeadline(sandbox *apiv1alpha2.Sandbox, cfg RetentionConfig) *metav1.Time {
+	anchor := pausedAnchor(sandbox)
+	if sandbox.Status.Runtime.PausedExpireTime != nil {
+		if anchor != nil {
+			return boundPausedDeadline(anchor.Time, sandbox.Status.Runtime.PausedExpireTime, cfg)
+		}
+		return sandbox.Status.Runtime.PausedExpireTime.DeepCopy()
+	}
+	policy := EffectivePausedRetention(sandbox, cfg)
+	if policy.Mode != apiv1alpha2.PausedRetentionModeDuration || policy.Duration == nil {
+		return nil
+	}
+	if anchor == nil {
+		return nil
+	}
+	deadline := ceilSecond(anchor.Add(policy.Duration.Duration))
+	return &deadline
+}
+
 // PausedExpiration returns the active paused-retention deadline when the
 // Sandbox is in a paused lifecycle state.
 func PausedExpiration(sandbox *apiv1alpha2.Sandbox, cfg RetentionConfig) *metav1.Time {
@@ -283,27 +338,12 @@ func PausedExpiration(sandbox *apiv1alpha2.Sandbox, cfg RetentionConfig) *metav1
 		return nil
 	}
 	if pause != nil {
-		return pause.PausedExpireTime.DeepCopy()
+		return boundPausedDeadline(pause.AcceptedAt.Time, pause.PausedExpireTime, cfg)
 	}
-	if sandbox.Status.Runtime.PausedExpireTime != nil {
-		return sandbox.Status.Runtime.PausedExpireTime.DeepCopy()
-	}
-	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing {
-		policy := EffectivePausedRetention(sandbox, cfg)
-		if policy.Mode != apiv1alpha2.PausedRetentionModeDuration || policy.Duration == nil {
-			return nil
-		}
-		var anchor *metav1.Time
-		if sandbox.Status.Runtime.Checkpoint != nil && sandbox.Status.Runtime.Checkpoint.PausedAt != nil {
-			anchor = sandbox.Status.Runtime.Checkpoint.PausedAt
-		} else if sandbox.Status.Runtime.LastTransitionTime != nil {
-			anchor = sandbox.Status.Runtime.LastTransitionTime
-		}
-		if anchor == nil {
-			return nil
-		}
-		deadline := ceilSecond(anchor.Add(policy.Duration.Duration))
-		return &deadline
+	if sandbox.Status.Runtime.PausedExpireTime != nil ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing {
+		return legacyPausedDeadline(sandbox, cfg)
 	}
 	return nil
 }
@@ -321,11 +361,12 @@ func EffectiveExpiration(sandbox *apiv1alpha2.Sandbox, cfg RetentionConfig) *met
 		if err != nil {
 			return nil
 		}
-		return pause.PausedExpireTime.DeepCopy()
+		return boundPausedDeadline(pause.AcceptedAt.Time, pause.PausedExpireTime, cfg)
 	}
-	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
-		(sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing) {
-		return PausedExpiration(sandbox, cfg)
+	if (sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
+		(sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing)) ||
+		LegacyPausedCheckpoint(sandbox) {
+		return legacyPausedDeadline(sandbox, cfg)
 	}
 	return RuntimeExpiration(sandbox)
 }

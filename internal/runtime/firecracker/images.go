@@ -10,12 +10,20 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 
 	"fast-sandbox/internal/artifacts"
 	"fast-sandbox/internal/ocitemplate"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 )
+
+// imageCachePinMu synchronizes image-cache GC eviction against relinking an
+// existing cache entry into a new publishing task's staging directory so GC
+// cannot remove an entry between its nlink re-check and os.RemoveAll while a
+// concurrent relink is establishing a pin.
+var imageCachePinMu sync.RWMutex
 
 // imageCacheDir holds content-addressed rootfs images:
 //
@@ -158,7 +166,6 @@ func listCachedImages(stateRoot string) ([]string, error) {
 		}
 		if _, err := os.Stat(filepath.Join(base, entry.Name(), rootfsImageName)); err == nil {
 			images = append(images, entry.Name())
-
 		}
 	}
 	return images, nil
@@ -191,7 +198,22 @@ const defaultImageCacheLimitBytes = 20 << 30
 // whose state cannot be read aborts the whole collection: it might reference
 // an image, and the cost of keeping a few hundred MiB beats breaking a
 // recoverable Sandbox.
-func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[string]int64) ([]string, error) {
+type gcImageEntry struct {
+	digest string
+	bytes  int64
+	uses   int64
+}
+
+func isCachedImagePinned(stateRoot, digest string) bool {
+	info, err := os.Stat(filepath.Join(stateRoot, imageCacheDir, digest, rootfsImageName))
+	if err != nil {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink > 1
+}
+
+func collectReferencedImageKeys(stateRoot string) (map[string]struct{}, error) {
 	referenced := make(map[string]struct{})
 	directories, err := listSandboxDirs(stateRoot)
 	if err != nil {
@@ -214,17 +236,15 @@ func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[strin
 			referenced[imageKey(source)] = struct{}{}
 		}
 	}
-	reclaimOrphanedSnapshotCacheStaging(stateRoot)
+	return referenced, nil
+}
+
+func collectEvictableImages(stateRoot string, referenced map[string]struct{}, useCount map[string]int64) ([]gcImageEntry, int64, error) {
 	cached, err := listCachedImages(stateRoot)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	type entry struct {
-		digest string
-		bytes  int64
-		uses   int64
-	}
-	entries := make([]entry, 0, len(cached))
+	entries := make([]gcImageEntry, 0, len(cached))
 	total := int64(0)
 	for _, digest := range cached {
 		// Only content-addressed cache directories (64 lowercase hex chars)
@@ -236,11 +256,20 @@ func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[strin
 		if err != nil {
 			continue
 		}
+		// Publishing windows link the staged artifact set into the cache
+		// entry (st_nlink >= 2) so the upload can still read its staging
+		// copy. Such entries are pinned until staging is removed and are
+		// never eviction candidates — but their bytes still count toward
+		// the limit, so reclaimable entries stay eligible for eviction
+		// while the pins hold.
 		total += info.Size()
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+			continue
+		}
 		if _, used := referenced[digest]; used {
 			continue
 		}
-		entries = append(entries, entry{digest: digest, bytes: info.Size(), uses: useCount[digest]})
+		entries = append(entries, gcImageEntry{digest: digest, bytes: info.Size(), uses: useCount[digest]})
 	}
 	// Least-frequently-used first; ties resolve deterministically by digest.
 	sort.Slice(entries, func(i, j int) bool {
@@ -249,13 +278,44 @@ func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[strin
 		}
 		return entries[i].digest < entries[j].digest
 	})
+	return entries, total, nil
+}
+
+func evictCachedImageIfUnpinned(stateRoot, digest string) (bool, error) {
+	imageCachePinMu.Lock()
+	defer imageCachePinMu.Unlock()
+	if isCachedImagePinned(stateRoot, digest) {
+		return false, nil
+	}
+	if err := os.RemoveAll(filepath.Join(stateRoot, imageCacheDir, digest)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[string]int64) ([]string, error) {
+	referenced, err := collectReferencedImageKeys(stateRoot)
+	if err != nil {
+		return nil, err
+	}
+	reclaimOrphanedSnapshotCacheStaging(stateRoot)
+	entries, total, err := collectEvictableImages(stateRoot, referenced, useCount)
+	if err != nil {
+		return nil, err
+	}
 	removed := make([]string, 0, len(entries))
 	for _, candidate := range entries {
 		if total <= limitBytes {
 			break
 		}
-		if err := os.RemoveAll(filepath.Join(stateRoot, imageCacheDir, candidate.digest)); err != nil {
+		// Re-check under imageCachePinMu before removing so eviction never
+		// races away an entry a concurrent publishing task just pinned.
+		evicted, err := evictCachedImageIfUnpinned(stateRoot, candidate.digest)
+		if err != nil {
 			return removed, err
+		}
+		if !evicted {
+			continue
 		}
 		total -= candidate.bytes
 		removed = append(removed, candidate.digest)

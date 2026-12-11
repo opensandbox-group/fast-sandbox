@@ -62,7 +62,7 @@ func (r *SandboxReconciler) claimExpiration(ctx context.Context, orchestrator *o
 			RuntimeGeneration: current.Status.Runtime.Generation,
 			RouteGeneration:   current.Status.DataPlane.RouteGeneration,
 			Checkpoint:        current.Status.Runtime.Checkpoint.DeepCopy(),
-			PausedExpired:     current.Annotations[lifecycle.AnnotationPause] != "" || current.Spec.State == apiv1alpha2.SandboxStatePaused,
+			PausedExpired:     current.Annotations[lifecycle.AnnotationPause] != "" || current.Spec.State == apiv1alpha2.SandboxStatePaused || lifecycle.LegacyPausedCheckpoint(&current),
 		}
 		value, err := json.Marshal(claim)
 		if err != nil {
