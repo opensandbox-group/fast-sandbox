@@ -35,6 +35,7 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/observability"
@@ -80,13 +81,19 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
 	// Idempotent fast return when the Sandbox is already released into
-	// Publishing or Paused under spec.state=Paused.
+	// Publishing or Paused under spec.state=Paused and still within retention.
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused &&
 		(sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused) {
+		if sandboxExpirationPending(sandbox, s.clockNow(), s.retentionConfig()) {
+			return nil, status.Error(codes.FailedPrecondition, lifecycle.ErrExpired.Error())
+		}
 		if err := checkPauseExpectedGeneration(sandbox, request.RequestId, request.ExpectedGeneration); err != nil {
 			return nil, err
 		}
-		return &fastpathv2.PauseSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
+		return &fastpathv2.PauseSandboxResponse{Sandbox: s.sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
+	}
+	if sandboxExpirationPending(sandbox, s.clockNow(), s.retentionConfig()) {
+		return nil, status.Error(codes.FailedPrecondition, lifecycle.ErrExpired.Error())
 	}
 	if err := s.validatePauseRuntimeReady(ctx, sandbox); err != nil {
 		return nil, err
@@ -107,7 +114,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 		return nil, err
 	}
 	if updated.Status.Runtime.State == apiv1alpha2.RuntimePublishing || updated.Status.Runtime.State == apiv1alpha2.RuntimePaused {
-		return &fastpathv2.PauseSandboxResponse{Sandbox: sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
+		return &fastpathv2.PauseSandboxResponse{Sandbox: s.sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
 	}
 
 	if updated.Status.Runtime.State != apiv1alpha2.RuntimePausing || updated.Status.Runtime.Checkpoint == nil {
@@ -122,7 +129,7 @@ func (s *Server) PauseSandbox(ctx context.Context, request *fastpathv2.PauseSand
 		return nil, err
 	}
 	klog.FromContext(pauseCtx).Info("fastpath sandbox paused", "runtimeState", finalized.Status.Runtime.State)
-	return &fastpathv2.PauseSandboxResponse{Sandbox: sandboxInfoFromCRD(finalized), Generation: finalized.Generation}, nil
+	return &fastpathv2.PauseSandboxResponse{Sandbox: s.sandboxInfoFromCRD(finalized), Generation: finalized.Generation}, nil
 }
 
 func (s *Server) validatePauseRuntimeReady(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
@@ -168,7 +175,7 @@ func (s *Server) captureAndPersistPauseCheckpoint(ctx context.Context, orchestra
 		}
 		code, message, deterministic := pauseCheckpointRejection(callErr)
 		if deterministic {
-			s.rollbackPauseState(ctx, sandbox)
+			s.rollbackPauseState(ctx, sandbox, false)
 			return nil, status.Error(code, message)
 		}
 		return nil, status.Error(codes.Unavailable, message)
@@ -184,7 +191,7 @@ func (s *Server) captureAndPersistPauseCheckpoint(ctx context.Context, orchestra
 		// Commit the generation-fenced rollback to Running BEFORE asking
 		// Fastlet to thaw/delete the failed checkpoint so a concurrent waiter
 		// cannot commit Checkpoint handoff behind a resumed source VM.
-		if s.rollbackPauseState(ctx, sandbox) {
+		if s.rollbackPauseState(ctx, sandbox, true) {
 			if delErr := orchestrator.DeleteCheckpointWithCancel(ctx, sandbox, checkpointID, true); delErr != nil {
 				var failure *fastletapi.FastletError
 				if !errors.As(delErr, &failure) || failure.Code != fastletapi.ErrorNotFound {
@@ -231,6 +238,7 @@ func (s *Server) persistFastPathPauseCheckpoint(
 		InstanceGeneration: envelope.InstanceGeneration,
 		AssignmentAttempt:  envelope.Attempt,
 	}
+	expectedPauseID := lifecycle.PauseID(sandbox)
 	var supersededPublishing *apiv1alpha2.CheckpointStatus
 	updated, err := s.patchSandboxStatus(ctx, client.ObjectKeyFromObject(sandbox), sandbox.UID, func(current *apiv1alpha2.Sandbox) error {
 		if current.DeletionTimestamp != nil {
@@ -238,7 +246,8 @@ func (s *Server) persistFastPathPauseCheckpoint(
 		}
 		if current.Spec.State != apiv1alpha2.SandboxStatePaused ||
 			resetRevisionAdvanced(sandbox, current) ||
-			current.Status.Runtime.PauseAttempt != sandbox.Status.Runtime.PauseAttempt {
+			current.Status.Runtime.PauseAttempt != sandbox.Status.Runtime.PauseAttempt ||
+			lifecycle.PauseID(current) != expectedPauseID {
 			return errPauseSuperseded
 		}
 		return nil
@@ -249,6 +258,9 @@ func (s *Server) persistFastPathPauseCheckpoint(
 			supersededPublishing = status.Runtime.Checkpoint.DeepCopy()
 		}
 		status.Runtime.Checkpoint = checkpoint.DeepCopy()
+		if pausedExp := lifecycle.PausedExpiration(sandbox, s.retentionConfig()); pausedExp != nil {
+			status.Runtime.PausedExpireTime = pausedExp
+		}
 		message := "Checkpoint is durable in the artifact store; releasing the runtime"
 		suspendedReason := "CheckpointPublished"
 		if publishState == apiv1alpha2.CheckpointPublishStatePublishing {
@@ -356,7 +368,7 @@ func (s *Server) waitPauseCheckpointConsumable(ctx context.Context, orchestrator
 			}
 			code, message, deterministic := pauseCheckpointRejection(obsErr)
 			if deterministic {
-				s.rollbackPauseState(ctx, sandbox)
+				s.rollbackPauseState(ctx, sandbox, false)
 				return nil, status.Error(code, message)
 			}
 			continue
@@ -490,6 +502,9 @@ func (s *Server) finalizeFastPathPausedStatus(
 			return status.Errorf(codes.Aborted, "Sandbox transitioned to %q during pause release", current.Status.Runtime.State)
 		}
 	}, func(status *apiv1alpha2.SandboxStatus, generation int64) {
+		if pausedExp := lifecycle.PausedExpiration(cleared, s.retentionConfig()); pausedExp != nil {
+			status.Runtime.PausedExpireTime = pausedExp
+		}
 		if publishState == apiv1alpha2.CheckpointPublishStatePublishing {
 			message := "Checkpoint is locally consumable while uploading to the artifact store; runtime released"
 			setFastPathSandboxStates(status, apiv1alpha2.RuntimePublishing, apiv1alpha2.DataPlaneUnavailable, message)
@@ -535,7 +550,7 @@ func (s *Server) finalizeFastPathPausedStatus(
 // checkpoint was abandoned without committing Status.Runtime.Checkpoint and
 // PauseAttempt has moved past paused.Status.Runtime.PauseAttempt (fencing
 // concurrent or ABA-stalled waiters from committing handoff after thaw).
-func (s *Server) rollbackPauseState(ctx context.Context, paused *apiv1alpha2.Sandbox) bool {
+func (s *Server) rollbackPauseState(ctx context.Context, paused *apiv1alpha2.Sandbox, grantGrace bool) bool {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	key := client.ObjectKeyFromObject(paused)
@@ -558,7 +573,7 @@ func (s *Server) rollbackPauseState(ctx context.Context, paused *apiv1alpha2.San
 			abandoned = false
 			return nil
 		}
-		current.Spec.State = apiv1alpha2.SandboxStateRunning
+		lifecycle.ApplyPauseRollback(&current, s.clockNow(), s.retentionConfig(), grantGrace)
 		if current.Annotations != nil {
 			delete(current.Annotations, assignment.AnnotationTraceParent)
 			delete(current.Annotations, assignment.AnnotationTraceState)
@@ -606,6 +621,7 @@ func (s *Server) advancePauseAttemptFence(ctx context.Context, paused *apiv1alph
 			current.Status.Runtime.PauseAttempt = 1
 		}
 		current.Status.Runtime.PauseAttempt++
+		current.Status.Runtime.PausedExpireTime = nil
 		if err := s.K8sClient.Status().Update(ctx, &current); err != nil {
 			return err
 		}
@@ -755,12 +771,43 @@ func setFastPathSandboxCondition(status *apiv1alpha2.SandboxStatus, condType str
 	})
 }
 
+type resumeLifecycleSnapshot struct {
+	expireTime *metav1.Time
+	pause      string
+	hasPause   bool
+	resume     string
+	hasResume  bool
+	grace      string
+	hasGrace   bool
+}
+
+func snapshotResumeLifecycle(sandbox *apiv1alpha2.Sandbox) resumeLifecycleSnapshot {
+	snap := resumeLifecycleSnapshot{
+		expireTime: sandbox.Spec.ExpireTime.DeepCopy(),
+	}
+	if sandbox.Annotations != nil {
+		snap.pause, snap.hasPause = sandbox.Annotations[lifecycle.AnnotationPause]
+		snap.resume, snap.hasResume = sandbox.Annotations[lifecycle.AnnotationResume]
+		snap.grace, snap.hasGrace = sandbox.Annotations[lifecycle.AnnotationPauseGraceApplied]
+	}
+	return snap
+}
+
+func restoreAnnotation(annotations map[string]string, key, value string, present bool) {
+	if present {
+		annotations[key] = value
+		return
+	}
+	delete(annotations, key)
+}
+
 type acceptedResume struct {
-	sandbox    *apiv1alpha2.Sandbox
-	candidates []placement.FastletInfo
-	assignment assignment.AssignmentEnvelope
-	parameters orchestration.RuntimeParameters
-	affinity   placement.FastletAffinity
+	sandbox        *apiv1alpha2.Sandbox
+	candidates     []placement.FastletInfo
+	assignment     assignment.AssignmentEnvelope
+	parameters     orchestration.RuntimeParameters
+	affinity       placement.FastletAffinity
+	priorLifecycle resumeLifecycleSnapshot
 }
 
 func (s *Server) durableSandboxFromReference(ctx context.Context, reference *fastpathv2.SandboxReference, expectedGeneration int64) (*apiv1alpha2.Sandbox, error) {
@@ -795,41 +842,39 @@ func sandboxResetPending(sandbox *apiv1alpha2.Sandbox) bool {
 		sandbox.Spec.ResetRevision.After(sandbox.Status.Runtime.AcceptedResetRevision.Time)
 }
 
-func sandboxExpirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time) bool {
-	if sandbox == nil || sandbox.Spec.ExpireTime == nil {
+func sandboxExpirationPending(sandbox *apiv1alpha2.Sandbox, now time.Time, cfg lifecycle.RetentionConfig) bool {
+	if sandbox == nil {
 		return false
 	}
-	if acceptedReset := sandbox.Status.Runtime.AcceptedResetRevision; acceptedReset != nil && acceptedReset.After(sandbox.Spec.ExpireTime.Time) {
-		return false
-	}
-	return !now.Before(sandbox.Spec.ExpireTime.Time)
+	return sandbox.Annotations[lifecycle.AnnotationExpiration] != "" ||
+		lifecycle.PausedExpired(sandbox) ||
+		lifecycle.Expired(sandbox, now, cfg)
 }
 
-func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest, now time.Time) (alreadyRunning bool, err error) {
+func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest, now time.Time, cfg lifecycle.RetentionConfig) (alreadyRunning bool, err error) {
 	if sandbox.DeletionTimestamp != nil {
 		return false, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
 	}
-	if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
-		return false, err
-	}
-	// Terminal runtimes (including Failed/CheckpointPublishLost) cannot be
-	// resumed; surface an explicit error rather than flipping spec.state into
+	// Terminal runtimes (including Failed/CheckpointPublishLost/Stopped) cannot
+	// be resumed; surface an explicit error rather than flipping spec.state into
 	// a silent no-op.
-	switch sandbox.Status.Runtime.State {
-	case apiv1alpha2.RuntimeFailed, apiv1alpha2.RuntimeStopped, apiv1alpha2.RuntimeStopping:
-		return false, status.Errorf(codes.FailedPrecondition, "Sandbox runtime is %q and cannot be resumed; use resetRevision to start a fresh instance", sandbox.Status.Runtime.State)
+	if err := checkResumableRuntimeState(sandbox.Status.Runtime.State); err != nil {
+		return false, err
 	}
 	if sandboxResetPending(sandbox) {
 		return false, status.Error(codes.FailedPrecondition, "Sandbox reset is pending; cannot resume from the previous checkpoint")
 	}
-	if sandboxExpirationPending(sandbox, now) {
-		return false, status.Error(codes.FailedPrecondition, "Sandbox desired lifetime expired and cannot be resumed; use resetRevision to start a fresh instance")
-	}
-	// The desired state is already Running (a resumed or never-paused
-	// Sandbox): idempotent success. This also covers a replay while the
-	// resume is still converging.
+	// Recognize replays of an already-accepted Resume BEFORE rejecting on
+	// pre-update generation or revalidating the explicit deadline against the
+	// current clock.
 	if sandbox.Spec.State != apiv1alpha2.SandboxStatePaused {
 		return true, nil
+	}
+	if err := checkExpectedGeneration(sandbox, request.ExpectedGeneration); err != nil {
+		return false, err
+	}
+	if sandboxExpirationPending(sandbox, now, cfg) {
+		return false, status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired")
 	}
 	// Once released (Paused or Publishing), resuming requires the recorded
 	// checkpoint. Before release a checkpoint may not exist yet and Resume
@@ -841,6 +886,14 @@ func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpath
 	checkpoint := sandbox.Status.Runtime.Checkpoint
 	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
 		return false, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
+	}
+	if checkpoint == nil && request.ExpiresAtUnixSeconds != nil {
+		return false, status.Error(codes.FailedPrecondition, "explicit resume deadline requires a recorded checkpoint")
+	}
+	if request.ExpiresAtUnixSeconds != nil {
+		if *request.ExpiresAtUnixSeconds <= 0 || !time.Unix(*request.ExpiresAtUnixSeconds, 0).After(now) {
+			return false, status.Error(codes.InvalidArgument, lifecycle.ErrInvalidResumeDeadline.Error())
+		}
 	}
 	return false, nil
 }
@@ -862,12 +915,12 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	ctx = observability.WithIdentity(ctx, observability.Identity{
 		RequestID: request.RequestId, Namespace: sandbox.Namespace, SandboxName: sandbox.Name, SandboxUID: string(sandbox.UID),
 	})
-	alreadyRunning, err := validateResumePreconditions(sandbox, request, s.clockNow())
+	alreadyRunning, err := validateResumePreconditions(sandbox, request, s.clockNow(), s.retentionConfig())
 	if err != nil {
 		return nil, err
 	}
 	if alreadyRunning {
-		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
+		return s.handleResumeAlreadyRunning(sandbox, request)
 	}
 	existingEnvelope, envErr := assignment.AssignmentFromAnnotation(sandbox)
 	if envErr != nil {
@@ -875,14 +928,14 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	}
 	// Pre-release pause-cancel (no checkpoint yet, runtime still releasing in
 	// Pausing, or live assignment still present) or unconfigured orchestrator:
-	// flip spec.state back to Running without issuing a new placement.
+	// commit the desired-state and lifecycle transition without issuing a new placement.
 	if sandbox.Status.Runtime.Checkpoint == nil || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing || existingEnvelope != nil || s.Orchestrator == nil {
-		updated, patchErr := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
+		updated, patchErr := s.commitResumeSandbox(ctx, sandbox, request)
 		if patchErr != nil {
 			return nil, patchErr
 		}
 		klog.FromContext(ctx).Info("fastpath sandbox resume requested")
-		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: s.sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
 	}
 	return s.executeFastPathResume(ctx, s.Orchestrator, sandbox, request, started)
 }
@@ -931,21 +984,22 @@ func (s *Server) executeFastPathResume(
 		return nil, err
 	}
 
-	committed, envelope, needsRestore, err := s.commitResumeIntentAndAssignment(ctx, sandbox, pool, parameters, candidates[0], request)
+	committed, envelope, priorLifecycle, needsRestore, err := s.commitResumeIntentAndAssignment(ctx, sandbox, pool, parameters, candidates[0], request)
 	if err != nil {
 		return nil, err
 	}
 	if !needsRestore {
 		klog.FromContext(ctx).Info("fastpath sandbox resume requested")
-		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(committed), Generation: committed.Generation}, nil
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: s.sandboxInfoFromCRD(committed), Generation: committed.Generation}, nil
 	}
 
 	accepted := &acceptedResume{
-		sandbox:    committed,
-		candidates: candidates,
-		assignment: envelope,
-		parameters: parameters,
-		affinity:   affinity,
+		sandbox:        committed,
+		candidates:     candidates,
+		assignment:     envelope,
+		parameters:     parameters,
+		affinity:       affinity,
+		priorLifecycle: priorLifecycle,
 	}
 	runtimeStarted := time.Now()
 	observed, err := s.provisionResumedRuntime(ctx, orchestrator, accepted)
@@ -961,9 +1015,9 @@ func (s *Server) executeFastPathResume(
 		"runtimeState", updated.Status.Runtime.State, "fastlet", accepted.assignment.FastletName,
 		"total", time.Since(started).String(), "runtime", time.Since(runtimeStarted).String())
 	if observed.Runtime.State == fastletapi.RuntimeStateReady {
-		return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromFastlet(updated, observed), Generation: updated.Generation}, nil
+		return &fastpathv2.ResumeSandboxResponse{Sandbox: s.sandboxInfoFromFastlet(updated, observed), Generation: updated.Generation}, nil
 	}
-	return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
+	return &fastpathv2.ResumeSandboxResponse{Sandbox: s.sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
 }
 
 func cancelSupersededResumeUpload(ctx context.Context, orchestrator *orchestration.Orchestrator, updated *apiv1alpha2.Sandbox, prevPublishing *apiv1alpha2.CheckpointStatus) {
@@ -1034,23 +1088,24 @@ func (s *Server) commitResumeIntentAndAssignment(
 	parameters orchestration.RuntimeParameters,
 	candidate placement.FastletInfo,
 	request *fastpathv2.ResumeSandboxRequest,
-) (*apiv1alpha2.Sandbox, assignment.AssignmentEnvelope, bool, error) {
+) (*apiv1alpha2.Sandbox, assignment.AssignmentEnvelope, resumeLifecycleSnapshot, bool, error) {
 	runtimeInstanceID, err := idgen.GenerateRequestID()
 	if err != nil {
-		return nil, assignment.AssignmentEnvelope{}, false, status.Errorf(codes.Internal, "generate runtime instance ID: %v", err)
+		return nil, assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, status.Errorf(codes.Internal, "generate runtime instance ID: %v", err)
 	}
 	key := client.ObjectKeyFromObject(initial)
 	var (
-		committed    apiv1alpha2.Sandbox
-		envelope     assignment.AssignmentEnvelope
-		needsRestore bool
+		committed      apiv1alpha2.Sandbox
+		envelope       assignment.AssignmentEnvelope
+		priorLifecycle resumeLifecycleSnapshot
+		needsRestore   bool
 	)
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
 			return err
 		}
-		nextEnvelope, restore, mutated, prepErr := prepareResumeCommit(ctx, &current, initial.UID, pool, parameters, candidate, runtimeInstanceID, request, s.clockNow())
+		nextEnvelope, prior, restore, mutated, prepErr := s.prepareResumeCommit(ctx, &current, initial.UID, pool, parameters, candidate, runtimeInstanceID, request, s.clockNow())
 		if prepErr != nil {
 			return prepErr
 		}
@@ -1059,22 +1114,22 @@ func (s *Server) commitResumeIntentAndAssignment(
 				return err
 			}
 		}
-		committed, envelope, needsRestore = current, nextEnvelope, restore
+		committed, envelope, priorLifecycle, needsRestore = current, nextEnvelope, prior, restore
 		return nil
 	})
 	if err != nil {
 		if status.Code(err) != codes.Unknown {
-			return nil, assignment.AssignmentEnvelope{}, false, err
+			return nil, assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, err
 		}
 		if ctx.Err() != nil {
-			return nil, assignment.AssignmentEnvelope{}, false, status.FromContextError(ctx.Err()).Err()
+			return nil, assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, status.FromContextError(ctx.Err()).Err()
 		}
-		return nil, assignment.AssignmentEnvelope{}, false, grpcKubernetesError(err)
+		return nil, assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, grpcKubernetesError(err)
 	}
-	return &committed, envelope, needsRestore, nil
+	return &committed, envelope, priorLifecycle, needsRestore, nil
 }
 
-func prepareResumeCommit(
+func (s *Server) prepareResumeCommit(
 	ctx context.Context,
 	current *apiv1alpha2.Sandbox,
 	expectedUID types.UID,
@@ -1084,55 +1139,62 @@ func prepareResumeCommit(
 	runtimeInstanceID string,
 	request *fastpathv2.ResumeSandboxRequest,
 	now time.Time,
-) (envelope assignment.AssignmentEnvelope, needsRestore, mutated bool, err error) {
+) (envelope assignment.AssignmentEnvelope, prior resumeLifecycleSnapshot, needsRestore, mutated bool, err error) {
 	if current.UID != expectedUID {
-		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", expectedUID, current.UID)
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, status.Errorf(codes.Aborted, "Sandbox UID changed: expected %s, current %s", expectedUID, current.UID)
 	}
 	if err := checkReferenceUID(current, request.Sandbox.ExpectedUid); err != nil {
-		return assignment.AssignmentEnvelope{}, false, false, err
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, err
 	}
-	alreadyRunning, err := validateResumePreconditions(current, request, now)
+	cfg := s.retentionConfig()
+	alreadyRunning, err := validateResumePreconditions(current, request, now, cfg)
 	if err != nil {
-		return assignment.AssignmentEnvelope{}, false, false, err
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, err
 	}
 	if alreadyRunning {
-		return assignment.AssignmentEnvelope{}, false, false, nil
+		if _, err := s.handleResumeAlreadyRunning(current, request); err != nil {
+			return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, err
+		}
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, nil
 	}
 	existingEnvelope, envErr := assignment.AssignmentFromAnnotation(current)
 	if envErr != nil {
-		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.FailedPrecondition, "read Sandbox assignment: %v", envErr)
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, status.Errorf(codes.FailedPrecondition, "read Sandbox assignment: %v", envErr)
 	}
+	prior = snapshotResumeLifecycle(current)
 	checkpoint := current.Status.Runtime.Checkpoint
-	current.Spec.State = apiv1alpha2.SandboxStateRunning
+	if err := s.applyResumeCheckpointTransition(current, request, now, cfg); err != nil {
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, err
+	}
 	if err := applyPauseFenceAnnotation(current, apiv1alpha2.SandboxStateRunning, request.RequestId); err != nil {
-		return assignment.AssignmentEnvelope{}, false, false, err
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, err
 	}
 	applyStateTraceAnnotations(ctx, current, apiv1alpha2.SandboxStateRunning)
 	if checkpoint == nil || current.Status.Runtime.State == apiv1alpha2.RuntimePausing || existingEnvelope != nil {
-		return assignment.AssignmentEnvelope{}, false, true, nil
+		return assignment.AssignmentEnvelope{}, prior, false, true, nil
 	}
 	if apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing &&
 		(candidate.PodName != checkpoint.FastletName || candidate.PodUID != string(checkpoint.FastletPodUID)) {
-		return assignment.AssignmentEnvelope{}, false, false, status.Error(codes.Aborted, "Sandbox checkpoint changed concurrently during resume")
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, status.Error(codes.Aborted, "Sandbox checkpoint changed concurrently during resume")
 	}
 	if err := validateResumeResourceIntent(current, pool, parameters); err != nil {
-		return assignment.AssignmentEnvelope{}, false, false, err
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, err
 	}
 	attempt := max(current.Status.Placement.Attempt, checkpoint.AssignmentAttempt) + 1
 	generation := max(current.Status.Runtime.Generation, checkpoint.InstanceGeneration, apiv1alpha2.InitialInstanceGeneration)
 	routeGeneration := max(current.Status.DataPlane.RouteGeneration, int64(1))
 	desired, envBuildErr := orchestration.AssignmentForCandidate(candidate, attempt, generation, routeGeneration, runtimeInstanceID)
 	if envBuildErr != nil {
-		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.FailedPrecondition, "invalid Fastlet candidate: %v", envBuildErr)
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, status.Errorf(codes.FailedPrecondition, "invalid Fastlet candidate: %v", envBuildErr)
 	}
 	if !slices.Contains(current.Finalizers, assignment.CleanupFinalizer) {
 		current.Finalizers = append(current.Finalizers, assignment.CleanupFinalizer)
 	}
 	if err := assignment.SetAssignmentAnnotation(current, desired); err != nil {
-		return assignment.AssignmentEnvelope{}, false, false, status.Errorf(codes.Internal, "encode assignment: %v", err)
+		return assignment.AssignmentEnvelope{}, resumeLifecycleSnapshot{}, false, false, status.Errorf(codes.Internal, "encode assignment: %v", err)
 	}
 	assignment.ProjectResolvedResourceAnnotations(current, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
-	return desired, true, true, nil
+	return desired, prior, true, true, nil
 }
 
 func validateResumeResourceIntent(current *apiv1alpha2.Sandbox, pool *apiv1alpha2.SandboxPool, selected orchestration.RuntimeParameters) error {
@@ -1415,7 +1477,7 @@ func (s *Server) validateResumeCandidateSwitch(current *apiv1alpha2.Sandbox, acc
 	if sandboxResetPending(current) || resetRevisionAdvanced(accepted.sandbox, current) {
 		return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
 	}
-	if sandboxExpirationPending(current, s.clockNow()) {
+	if sandboxExpirationPending(current, s.clockNow(), s.retentionConfig()) {
 		return status.Error(codes.FailedPrecondition, "Sandbox desired lifetime expired and cannot be resumed; use resetRevision to start a fresh instance")
 	}
 	if current.Status.Runtime.Checkpoint == nil ||
@@ -1615,6 +1677,13 @@ func (s *Server) rollbackRejectedResume(ctx context.Context, orchestrator *orche
 				current.Status.Runtime.State != apiv1alpha2.RuntimePaused &&
 				current.Status.Runtime.State != apiv1alpha2.RuntimePublishing)
 		current.Spec.State = apiv1alpha2.SandboxStatePaused
+		current.Spec.ExpireTime = accepted.priorLifecycle.expireTime.DeepCopy()
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		restoreAnnotation(current.Annotations, lifecycle.AnnotationPause, accepted.priorLifecycle.pause, accepted.priorLifecycle.hasPause)
+		restoreAnnotation(current.Annotations, lifecycle.AnnotationResume, accepted.priorLifecycle.resume, accepted.priorLifecycle.hasResume)
+		restoreAnnotation(current.Annotations, lifecycle.AnnotationPauseGraceApplied, accepted.priorLifecycle.grace, accepted.priorLifecycle.hasGrace)
 		delete(current.Annotations, assignment.AnnotationAssignment)
 		delete(current.Annotations, assignment.AnnotationTraceParent)
 		delete(current.Annotations, assignment.AnnotationTraceState)
@@ -1673,6 +1742,9 @@ func (s *Server) finalizeRejectedResumeStatus(ctx context.Context, accepted *acc
 				targetState = apiv1alpha2.RuntimePublishing
 			}
 			setFastPathSandboxStates(&current.Status, targetState, apiv1alpha2.DataPlaneUnavailable, "Sandbox resume rejected before runtime side effects; remaining paused")
+			if current.Status.Runtime.PausedExpireTime == nil {
+				current.Status.Runtime.PausedExpireTime = lifecycle.PausedExpiration(&current, s.retentionConfig())
+			}
 			changed = true
 		}
 		if !changed {
@@ -1708,7 +1780,7 @@ func (s *Server) projectFastPathResumeStatus(
 		if sandboxResetPending(current) || resetRevisionAdvanced(resumed, current) {
 			return status.Error(codes.Aborted, "Sandbox resume was superseded by a concurrent reset")
 		}
-		if sandboxExpirationPending(current, s.clockNow()) {
+		if sandboxExpirationPending(current, s.clockNow(), s.retentionConfig()) {
 			return status.Error(codes.Aborted, "Sandbox expired during resume")
 		}
 		curEnvelope, envErr := assignment.AssignmentFromAnnotation(current)
@@ -1734,6 +1806,7 @@ func (s *Server) projectFastPathResumeStatus(
 			}
 			status.Runtime.Checkpoint = nil
 			status.Runtime.PauseAttempt = 0
+			status.Runtime.PausedExpireTime = nil
 			setFastPathSandboxCondition(status, apiv1alpha2.SandboxConditionSuspended, metav1.ConditionFalse, generation,
 				"Resumed", "Sandbox resumed from its checkpoint")
 			return
@@ -1902,21 +1975,17 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
 			return err
 		}
-		if state == apiv1alpha2.SandboxStatePaused {
-			if err := checkPauseExpectedGeneration(&current, requestID, expectedGeneration); err != nil {
-				return err
-			}
-		} else if err := checkExpectedGeneration(&current, expectedGeneration); err != nil {
-			return err
-		}
 		if err := checkReferenceUID(&current, expectedUID); err != nil {
 			return err
 		}
-		if current.Spec.State == state {
+		changed, err := s.applyDesiredStateTransition(&current, state, requestID, expectedGeneration)
+		if err != nil {
+			return err
+		}
+		if !changed {
 			updated = current
 			return nil
 		}
-		current.Spec.State = state
 		if err := applyPauseFenceAnnotation(&current, state, requestID); err != nil {
 			return err
 		}
@@ -1934,4 +2003,35 @@ func (s *Server) patchSandboxState(ctx context.Context, sandbox *apiv1alpha2.San
 		return nil, grpcKubernetesError(err)
 	}
 	return &updated, nil
+}
+
+func (s *Server) applyDesiredStateTransition(current *apiv1alpha2.Sandbox, state apiv1alpha2.SandboxState, requestID string, expectedGeneration int64) (bool, error) {
+	if state == apiv1alpha2.SandboxStatePaused {
+		if err := checkPauseExpectedGeneration(current, requestID, expectedGeneration); err != nil {
+			return false, err
+		}
+		now := s.clockNow()
+		cfg := s.retentionConfig()
+		if sandboxExpirationPending(current, now, cfg) {
+			return false, status.Error(codes.FailedPrecondition, lifecycle.ErrExpired.Error())
+		}
+		if current.Spec.State == apiv1alpha2.SandboxStatePaused && current.Annotations[lifecycle.AnnotationPause] != "" {
+			return false, nil
+		}
+		if _, err := lifecycle.AcceptPause(current, requestID, now, cfg); err != nil {
+			if errors.Is(err, lifecycle.ErrExpired) {
+				return false, status.Error(codes.FailedPrecondition, err.Error())
+			}
+			return false, err
+		}
+		return true, nil
+	}
+	if err := checkExpectedGeneration(current, expectedGeneration); err != nil {
+		return false, err
+	}
+	if current.Spec.State == state {
+		return false, nil
+	}
+	current.Spec.State = state
+	return true, nil
 }

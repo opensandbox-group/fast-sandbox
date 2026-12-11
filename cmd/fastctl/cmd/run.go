@@ -29,6 +29,7 @@ type SandboxConfig struct {
 	RecoveryTimeoutSeconds int32                   `yaml:"recovery_timeout_seconds,omitempty"`
 	ActionBindings         []ActionBindingConfig   `yaml:"action_bindings,omitempty"`
 	Resources              *SandboxResourcesConfig `yaml:"resources,omitempty"`
+	PausedRetention        string                  `yaml:"paused_retention,omitempty"`
 }
 
 type SandboxResourcesConfig struct {
@@ -57,6 +58,7 @@ var (
 	runActionBindings  []string
 	runCPULimit        string
 	runMemoryLimit     string
+	runPausedRetention string
 )
 
 var runCmd = &cobra.Command{
@@ -188,6 +190,14 @@ Priority: Flags > Config File > Interactive Input
 		if resources != nil && (resources.Limits.CPU == "" || resources.Limits.Memory == "") {
 			exitWithErrorf("resources.limits.cpu and resources.limits.memory must be set together")
 		}
+		pausedRetentionValue := config.PausedRetention
+		if cmd.Flags().Changed("paused-retention") {
+			pausedRetentionValue = runPausedRetention
+		}
+		pausedRetentionPolicy, err := parsePausedRetentionFlag(pausedRetentionValue)
+		if err != nil {
+			exitWithError(err)
+		}
 		req := &fastpathv2.CreateSandboxRequest{
 			Image:                config.Image,
 			PoolRef:              config.PoolRef,
@@ -199,8 +209,9 @@ Priority: Flags > Config File > Interactive Input
 			RequestId:            createRequestID,
 			ExpiresAtUnixSeconds: expiresAt, Metadata: metadata,
 			FailurePolicy: failurePolicy, RecoveryTimeoutSeconds: recoveryTimeout,
-			ActionBindings: apiBindings,
-			Completion:     fastpathv2.CreateCompletion_CREATE_COMPLETION_READY,
+			ActionBindings:  apiBindings,
+			Completion:      fastpathv2.CreateCompletion_CREATE_COMPLETION_READY,
+			PausedRetention: pausedRetentionPolicy,
 		}
 		if resources != nil {
 			req.Resources = &fastpathv2.SandboxResourceRequirements{Limits: &fastpathv2.ComputeResourceProfile{
@@ -287,6 +298,30 @@ func init() {
 	runCmd.Flags().StringArrayVar(&runActionBindings, "action", nil, "Ordered Action Binding as handler=opaque-input; repeat to add Bindings")
 	runCmd.Flags().StringVar(&runCPULimit, "cpu-limit", "", "Per-Sandbox CPU runtime limit for a ResourceAware Pool")
 	runCmd.Flags().StringVar(&runMemoryLimit, "memory-limit", "", "Per-Sandbox memory runtime limit for a ResourceAware Pool")
+	runCmd.Flags().StringVar(&runPausedRetention, "paused-retention", "", "Paused checkpoint retention: Go duration (e.g. 24h, 2160h) or 'unlimited' (empty uses cluster default)")
+}
+
+func parsePausedRetentionFlag(raw string) (*fastpathv2.PausedRetentionPolicy, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil //nolint:nilnil // Omitted flag selects cluster default.
+	}
+	if strings.EqualFold(trimmed, "unlimited") {
+		return &fastpathv2.PausedRetentionPolicy{
+			Mode: fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_UNLIMITED,
+		}, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --paused-retention %q: expected Go duration (e.g. 24h) or 'unlimited': %w", raw, err)
+	}
+	if d <= 0 || d%time.Second != 0 {
+		return nil, fmt.Errorf("invalid --paused-retention %q: must be a positive whole number of seconds", raw)
+	}
+	return &fastpathv2.PausedRetentionPolicy{
+		Mode:            fastpathv2.PausedRetentionMode_PAUSED_RETENTION_MODE_DURATION,
+		DurationSeconds: int64(d / time.Second),
+	}, nil
 }
 
 func parseActionBindings(values []string) ([]ActionBindingConfig, error) {

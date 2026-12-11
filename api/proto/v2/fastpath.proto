@@ -144,6 +144,20 @@ message ActionBindingInfo {
   string message = 4;
 }
 
+enum PausedRetentionMode {
+  // Unspecified selects the cluster default paused retention policy at create time.
+  PAUSED_RETENTION_MODE_UNSPECIFIED = 0;
+  // Duration retains each paused checkpoint for duration_seconds from pause acceptance.
+  PAUSED_RETENTION_MODE_DURATION = 1;
+  // Unlimited retains each paused checkpoint until explicit delete, reset, or resume.
+  PAUSED_RETENTION_MODE_UNLIMITED = 2;
+}
+
+message PausedRetentionPolicy {
+  PausedRetentionMode mode = 1;
+  int64 duration_seconds = 2;
+}
+
 message SandboxInfo {
   SandboxIdentity identity = 1;
   int64 applied_generation = 2;
@@ -157,6 +171,14 @@ message SandboxInfo {
   // runtime states PAUSING, PUBLISHING, PAUSED, and RESUMING.
   CheckpointInfo checkpoint = 9;
   SandboxResourceRequirements resources = 10;
+  // Active runtime deadline in Unix seconds while Running/Resuming; 0 when
+  // unlimited or while Pausing/Publishing/Paused.
+  int64 expires_at_unix_seconds = 11;
+  // Active paused-retention deadline in Unix seconds while Pausing/Publishing/Paused
+  // under Duration retention; 0 when Unlimited or not paused.
+  int64 paused_expires_at_unix_seconds = 12;
+  // Effective paused retention policy materialized on the Sandbox.
+  PausedRetentionPolicy paused_retention = 13;
 }
 
 // CheckpointPublishState distinguishes a checkpoint still uploading locally on
@@ -213,6 +235,9 @@ message CreateSandboxRequest {
   // resources carries caller-owned runtime limits. It is valid only for a
   // ResourceAware Pool; omission selects the Pool defaults.
   SandboxResourceRequirements resources = 15;
+  // paused_retention configures how long a paused checkpoint stays resumable
+  // after each Pause is accepted. Omission materializes the cluster default.
+  PausedRetentionPolicy paused_retention = 16;
 }
 
 // Source names are namespaced CR names. The controller pins their published digest.
@@ -571,6 +596,10 @@ message ResumeSandboxRequest {
   // status.runtime.checkpoint.checkpointID: it fences the resume against a
   // re-pause that happened between the caller's GetSandbox and this call.
   string expected_checkpoint_id = 4;
+  // Optional future Unix timestamp committed atomically as the new runtime
+  // deadline when resuming a checkpointed Sandbox. Omission keeps unlimited
+  // Sandboxes unlimited and otherwise assigns now + --default-resume-timeout.
+  optional int64 expires_at_unix_seconds = 5;
 }
 
 message ResumeSandboxResponse {

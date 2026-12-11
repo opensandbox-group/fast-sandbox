@@ -30,6 +30,38 @@ class Sandbox:
     def delete(self) -> bool:
         return self._client.delete(self.name, namespace=self.namespace, expected_uid=self.sandbox_uid)
 
+    def pause(self, *, request_id: str = ""):
+        response = self._client.pause(
+            self.name,
+            namespace=self.namespace,
+            request_id=request_id,
+            expected_uid=self.sandbox_uid,
+            expected_generation=self.generation,
+        )
+        self.generation = response.generation
+        self.info = response.sandbox
+        return response
+
+    def resume(
+        self,
+        *,
+        request_id: str = "",
+        expected_checkpoint_id: str = "",
+        expires_at_unix_seconds=None,
+    ):
+        response = self._client.resume(
+            self.name,
+            namespace=self.namespace,
+            request_id=request_id,
+            expected_uid=self.sandbox_uid,
+            expected_generation=self.generation,
+            expected_checkpoint_id=expected_checkpoint_id,
+            expires_at_unix_seconds=expires_at_unix_seconds,
+        )
+        self.generation = response.generation
+        self.info = response.sandbox
+        return response
+
     def replace_action_bindings(self, action_bindings):
         response = self._client.replace_action_bindings(
             self.name, action_bindings, self.namespace,

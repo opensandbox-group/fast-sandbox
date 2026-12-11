@@ -42,6 +42,7 @@ import (
 	"fast-sandbox/internal/controlplane"
 	"fast-sandbox/internal/controlplane/fastletcontrol"
 	"fast-sandbox/internal/controlplane/fastpath"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/controlplane/reconciler"
@@ -95,6 +96,11 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	var kubeClientQPS float64
 	var kubeClientBurst int
 	var fastletAuthSubjects string
+	var defaultPausedRetention time.Duration
+	var maxPausedRetention time.Duration
+	var defaultResumeTimeout time.Duration
+	var pauseTimeout time.Duration
+	var pauseRollbackGrace time.Duration
 	defaultFastletProxyResources := reconciler.DefaultFastletProxyResources()
 
 	flag.StringVar(&roleValue, "role", "all", "Control-plane role: fastpath, controller, or all.")
@@ -134,6 +140,11 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.StringVar(&fastletAuthSubjects, fastletauth.SubjectsFlag, envOrDefault(fastletauth.SubjectsEnv, ""), "Comma-separated ServiceAccount subjects allowed to call the Fastlet control API; empty allows the platform ServiceAccounts (fast-sandbox-fastpath, fast-sandbox-controller) in this control plane's own namespace. Set it when the deployment uses other identities. Custom namespaces must also replicate the namespaced Role/RoleBinding (serviceaccounts/token create, resourceNames-fenced) that config/rbac/base.yaml ships in fast-sandbox-system, or every Fastlet call fails closed with Forbidden.")
 	flag.Float64Var(&kubeClientQPS, "kube-client-qps", 0, "API-server client rate limit in queries per second; 0 keeps the client-go default.")
 	flag.IntVar(&kubeClientBurst, "kube-client-burst", 0, "API-server client burst budget for the rate limiter; 0 keeps the client-go default.")
+	flag.DurationVar(&defaultPausedRetention, "default-paused-retention", lifecycle.DefaultPausedRetention, "Default paused checkpoint retention duration materialized on CreateSandbox when paused_retention is omitted (0 selects Unlimited).")
+	flag.DurationVar(&maxPausedRetention, "max-paused-retention", lifecycle.DefaultMaxPausedRetention, "Cluster maximum paused checkpoint retention duration (0 disables the cap; >0 caps Duration requests and rejects Unlimited; keep strictly below artifact-store GC TTL).")
+	flag.DurationVar(&defaultResumeTimeout, "default-resume-timeout", lifecycle.DefaultResumeTimeout, "Default fresh runtime window granted when ResumeSandbox omits expires_at_unix_seconds for a Sandbox with a prior runtime deadline.")
+	flag.DurationVar(&pauseTimeout, "pause-timeout", lifecycle.DefaultPauseTimeout, "Maximum time a pre-release PAUSING Sandbox may retry before rolling back to Running.")
+	flag.DurationVar(&pauseRollbackGrace, "pause-rollback-grace", lifecycle.DefaultPauseRollbackGrace, "One-shot recovery grace window applied when a PAUSING failure or timeout rolls back past or near the original runtime expireTime (0 disables grace).")
 	componentlog.InitFlags(nil)
 	flag.Parse()
 
@@ -174,6 +185,19 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	}
 	if err := validateKubeClientTuning(kubeClientQPS, kubeClientBurst); err != nil {
 		klog.ErrorS(err, "Invalid kube client tuning")
+		os.Exit(1)
+	}
+	retentionConfig := lifecycle.RetentionConfig{
+		DefaultPausedRetention:    defaultPausedRetention,
+		DefaultPausedRetentionSet: true,
+		MaxPausedRetention:        maxPausedRetention,
+		DefaultResumeTimeout:      defaultResumeTimeout,
+		PauseTimeout:              pauseTimeout,
+		PauseRollbackGrace:        pauseRollbackGrace,
+		PauseRollbackGraceSet:     true,
+	}
+	if err := retentionConfig.Validate(); err != nil {
+		klog.ErrorS(err, "Invalid paused retention configuration")
 		os.Exit(1)
 	}
 	cacheNamespaceSet := parseCacheNamespaces(cacheNamespaces)
@@ -280,6 +304,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		if err := (&reconciler.SandboxReconciler{
 			Client: manager.GetClient(), Scheme: manager.GetScheme(), Orchestrator: orchestrator,
 			MaxConcurrentReconciles: sandboxReconcileWorkers,
+			Retention:               retentionConfig,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register Sandbox controller")
 			os.Exit(1)
@@ -393,6 +418,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			K8sClient: durableClient, RouteCache: manager.GetClient(), Orchestrator: orchestrator,
 			DiagnosticsClient: fastletClient,
 			CredentialIssuer:  credentialIssuer, SandboxProxyBaseURL: sandboxProxyBaseURL,
+			Retention: retentionConfig,
 		})
 		if httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer); httpServer != nil {
 			if tlsConfig != nil {

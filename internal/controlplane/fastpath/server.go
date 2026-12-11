@@ -27,6 +27,7 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/controlplane/reconciler"
@@ -49,6 +50,7 @@ type Server struct {
 	CredentialIssuer    *routeauth.Issuer
 	SandboxProxyBaseURL string
 	DefaultNamespace    string
+	Retention           lifecycle.RetentionConfig
 
 	recentSnapshotsMu   sync.Mutex
 	recentSnapshots     map[snapshotHotKey]recentPublishingSnapshot
@@ -147,6 +149,10 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	pausedRetention, err := s.resolveCreatePausedRetention(request)
+	if err != nil {
+		return nil, err
+	}
 	// Inject identity before any downstream logging: helper calls on this
 	// path log through the ctx logger and must carry request_id/namespace.
 	ctx = observability.WithIdentity(ctx, observability.Identity{RequestID: request.RequestId, Namespace: request.Namespace, SandboxName: request.RequestId})
@@ -161,7 +167,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if rootfsDigest != "" && (pool.Spec.Runtime != apiv1alpha2.RuntimeFirecracker || orchestrator.EffectivePlacementMode(pool.Spec.SandboxResources.ResourceMode()) != apiv1alpha2.SandboxResourceModeResourceAware) {
 		return nil, status.Error(codes.InvalidArgument, "rootfs resource overrides require active ResourceAware placement on a Firecracker pool")
 	}
-	sandbox := newSandboxCRD(request, bindings, resources, createSpecHash)
+	sandbox := newSandboxCRD(request, bindings, resources, pausedRetention, createSpecHash)
 	sandbox.UID = replayUID
 	if rootfsDigest != "" {
 		sandbox.Annotations[assignment.AnnotationRootfsBootDigest] = rootfsDigest
@@ -198,7 +204,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 			return nil, provisionErr
 		}
 		return &fastpathv2.CreateSandboxResponse{
-			Sandbox: sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
+			Sandbox: s.sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
 		}, nil
 	}
 	accepted, err := s.acceptCreateIntent(ctx, plannedCreate{
@@ -224,7 +230,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		return nil, err
 	}
 	return &fastpathv2.CreateSandboxResponse{
-		Sandbox: sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
+		Sandbox: s.sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
 	}, nil
 }
 
@@ -302,8 +308,8 @@ func extractSensitiveActionInputs(items []*fastpathv2.ActionBinding, handlers []
 	return result, nil
 }
 
-func newSandboxCRD(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, createSpecHash string) *apiv1alpha2.Sandbox {
-	return sandboxFromCreateRequest(request, bindings, resources, createSpecHash)
+func newSandboxCRD(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
+	return sandboxFromCreateRequest(request, bindings, resources, pausedRetention, createSpecHash)
 }
 
 func apiSandboxResourceRequirements(resources *fastpathv2.SandboxResourceRequirements) (*apiv1alpha2.SandboxResourceRequirements, error) {
@@ -1305,14 +1311,14 @@ func (s *Server) GetSandbox(ctx context.Context, request *fastpathv2.GetSandboxR
 	if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePausing ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing ||
 		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused {
-		return &fastpathv2.GetSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
+		return &fastpathv2.GetSandboxResponse{Sandbox: s.sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil
 	}
 	// Without a durable assignment there is no live runtime to inspect: a
 	// paused Sandbox (no placement) and a resume waiting for capacity both
 	// project the durable CRD state instead of failing the read.
 	envelope, assignmentErr := assignment.EffectiveAssignment(sandbox)
 	if assignmentErr != nil || envelope == nil {
-		return &fastpathv2.GetSandboxResponse{Sandbox: sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil //nolint:nilerr // intentional degraded read: project durable CRD state when assignment is absent or unreadable
+		return &fastpathv2.GetSandboxResponse{Sandbox: s.sandboxInfoFromCRD(sandbox), Generation: sandbox.Generation}, nil //nolint:nilerr // intentional degraded read: project durable CRD state when assignment is absent or unreadable
 	}
 	info, _, _, err := s.inspectAssignedSandbox(ctx, sandbox)
 	if err != nil {
@@ -1436,7 +1442,13 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 	case nil:
 		return nil
 	case *fastpathv2.UpdateSandboxRequest_ExpiresAtUnixSeconds:
-		if value.ExpiresAtUnixSeconds < 0 || value.ExpiresAtUnixSeconds > 0 && !time.Unix(value.ExpiresAtUnixSeconds, 0).After(time.Now()) {
+		if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused || sandbox.Annotations[lifecycle.AnnotationPause] != "" {
+			return status.Error(codes.FailedPrecondition, "expireTime cannot change while Sandbox is Paused; pass expires_at_unix_seconds on ResumeSandbox instead")
+		}
+		if lifecycle.PausedExpired(sandbox) {
+			return status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired; use resetRevision to start a fresh instance")
+		}
+		if value.ExpiresAtUnixSeconds < 0 || value.ExpiresAtUnixSeconds > 0 && !time.Unix(value.ExpiresAtUnixSeconds, 0).After(s.clockNow()) {
 			return status.Error(codes.InvalidArgument, "expires_at_unix_seconds must be zero or in the future")
 		}
 		if value.ExpiresAtUnixSeconds == 0 {
@@ -1445,6 +1457,7 @@ func (s *Server) applySandboxUpdate(ctx context.Context, sandbox *apiv1alpha2.Sa
 			expires := metav1.NewTime(time.Unix(value.ExpiresAtUnixSeconds, 0).UTC())
 			sandbox.Spec.ExpireTime = &expires
 		}
+		lifecycle.ClearPauseGrace(sandbox)
 	case *fastpathv2.UpdateSandboxRequest_ResetRevision:
 		parsed, err := time.Parse(time.RFC3339Nano, value.ResetRevision)
 		if err != nil {
@@ -1746,7 +1759,7 @@ func (s *Server) GetSandboxDiagnostics(ctx context.Context, request *fastpathv2.
 	}
 	response.FastletReachable = true
 	if fastletResponse.Sandbox != nil {
-		response.Sandbox = sandboxInfoFromFastlet(&sandbox, fastletResponse.Sandbox)
+		response.Sandbox = s.sandboxInfoFromFastlet(&sandbox, fastletResponse.Sandbox)
 	}
 	for _, event := range fastletResponse.Events {
 		response.Events = append(response.Events, &fastpathv2.SandboxDiagnosticEvent{
@@ -1775,7 +1788,13 @@ func (s *Server) inspectAssignedSandbox(ctx context.Context, sandbox *apiv1alpha
 	if response == nil || response.Sandbox == nil {
 		return nil, nil, placement.FastletInfo{}, status.Error(codes.Unavailable, "assigned Fastlet returned no Sandbox state")
 	}
-	return sandboxInfoFromFastlet(sandbox, response.Sandbox), envelope, fastlet, nil
+	return s.sandboxInfoFromFastlet(sandbox, response.Sandbox), envelope, fastlet, nil
+}
+
+func (s *Server) sandboxInfoFromFastlet(sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) *fastpathv2.SandboxInfo {
+	info := sandboxInfoFromFastlet(sandbox, observed)
+	populateSandboxInfoLifecycle(info, sandbox, s.retentionConfig())
+	return info
 }
 
 func sandboxInfoFromFastlet(sandbox *apiv1alpha2.Sandbox, observed *fastletapi.SandboxStatus) *fastpathv2.SandboxInfo {
@@ -1926,6 +1945,12 @@ func protoCheckpoint(checkpoint *apiv1alpha2.CheckpointStatus) *fastpathv2.Check
 	if checkpoint.PausedAt != nil {
 		info.PausedUnixSeconds = checkpoint.PausedAt.Unix()
 	}
+	return info
+}
+
+func (s *Server) sandboxInfoFromCRD(sandbox *apiv1alpha2.Sandbox) *fastpathv2.SandboxInfo {
+	info := sandboxInfoFromCRD(sandbox)
+	populateSandboxInfoLifecycle(info, sandbox, s.retentionConfig())
 	return info
 }
 
@@ -2123,7 +2148,7 @@ func (s *Server) issueRouteCredential(ctx context.Context, sandbox *apiv1alpha2.
 	return credential, claims, nil
 }
 
-func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, createSpecHash string) *apiv1alpha2.Sandbox {
+func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
 	environment := make([]corev1.EnvVar, 0, len(request.Envs))
 	for name, value := range request.Envs {
 		environment = append(environment, corev1.EnvVar{Name: name, Value: value})
@@ -2151,7 +2176,8 @@ func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings
 		Spec: apiv1alpha2.SandboxSpec{
 			Image: request.Image, PoolRef: request.PoolRef, Command: request.Command, Args: request.Args,
 			Envs: environment, WorkingDir: request.WorkingDir, ExpireTime: expiresAt,
-			FailurePolicy: toFailurePolicy(request.FailurePolicy), RecoveryTimeoutSeconds: recoveryTimeout,
+			PausedRetention: pausedRetention,
+			FailurePolicy:   toFailurePolicy(request.FailurePolicy), RecoveryTimeoutSeconds: recoveryTimeout,
 			ActionBindings: bindings,
 			Resources:      resources,
 		},

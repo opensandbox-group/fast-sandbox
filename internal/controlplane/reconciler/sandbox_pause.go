@@ -31,6 +31,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
@@ -200,6 +201,7 @@ func (r *SandboxReconciler) markCheckpointPublishLost(ctx context.Context, orche
 		if curEnv != nil {
 			return nil
 		}
+		current.Status.Runtime.PausedExpireTime = nil
 		setControllerStates(&current.Status, apiv1alpha2.RuntimeFailed, apiv1alpha2.DataPlaneUnavailable, message)
 		setSandboxReadyCondition(&current.Status, current.Generation, ReasonCheckpointPublishLost, message)
 		setSandboxSuspendedCondition(&current.Status, current.Generation, false, ReasonCheckpointPublishLost, message)
@@ -537,6 +539,9 @@ func (r *SandboxReconciler) cleanupSupersededResumeAssignment(
 
 // reconcilePause converges a Sandbox whose desired state is Paused.
 func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
+	if res, timedOut, err := r.reconcilePauseTimeout(ctx, orchestrator, sandbox); timedOut || err != nil {
+		return res, err
+	}
 	switch sandbox.Status.Runtime.State {
 	case apiv1alpha2.RuntimePaused:
 		if handled, res, err := r.cleanupSupersededResumeAssignment(ctx, orchestrator, sandbox); handled {
@@ -559,9 +564,10 @@ func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *or
 			placement.FastletPodUID != "" || placement.Recovery != nil || hasAssignment || hasAffinity {
 			return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
 		}
-		// Recheck absolute expiry against the wall clock after clock adjustments.
-		if effectiveExpiration(sandbox) != nil {
-			return ctrl.Result{RequeueAfter: ReadyRequeueInterval}, nil
+		// Recheck paused retention expiry against the wall clock, waking right
+		// on time for short retention windows.
+		if deadline := effectiveExpiration(sandbox, r.retentionConfig()); deadline != nil {
+			return ctrl.Result{RequeueAfter: lifecycle.RequeueAfterForExpiration(deadline, r.now(), PausedRequeueInterval)}, nil
 		}
 		return ctrl.Result{}, nil
 	case apiv1alpha2.RuntimePublishing:
@@ -583,8 +589,16 @@ func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *or
 			return ctrl.Result{Requeue: true}, nil
 		}
 		return result, err
+	case apiv1alpha2.RuntimeStopped:
+		// A Sandbox that already expired while Paused retains its terminal
+		// Stopped/Expired conditions across subsequent reconciles.
+		if sandbox.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, orchestration.ReasonExpired) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: DefaultRequeueInterval},
+			r.markPauseRejected(ctx, sandbox, "PauseUnsupported", "Sandbox runtime is "+string(sandbox.Status.Runtime.State)+"; only a Ready runtime can be paused")
 	default:
-		// Failed/Stopped/Stopping: there is no live runtime to checkpoint.
+		// Failed/Stopping: there is no live runtime to checkpoint.
 		return ctrl.Result{RequeueAfter: DefaultRequeueInterval},
 			r.markPauseRejected(ctx, sandbox, "PauseUnsupported", "Sandbox runtime is "+string(sandbox.Status.Runtime.State)+"; only a Ready runtime can be paused")
 	}
@@ -893,6 +907,7 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 		updated              *apiv1alpha2.Sandbox
 		committed            bool
 	)
+	expectedPauseID := lifecycle.PauseID(sandbox)
 	durable := r.durableClient(orchestrator)
 	key := client.ObjectKeyFromObject(sandbox)
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -905,13 +920,14 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 			return err
 		}
 		// Mirror FastPath's persistFastPathPauseCheckpoint CAS fence so the
-		// controller never commits a checkpoint after a concurrent FastPath
-		// rollback or cancellation advanced status.runtime.pauseAttempt or
-		// flipped spec.state away from Paused.
+		// controller never commits a checkpoint after a concurrent rollback,
+		// cancellation, or replacement pause changed the pause identity or
+		// advanced status.runtime.pauseAttempt.
 		if current.UID != sandbox.UID || current.DeletionTimestamp != nil ||
 			current.Spec.State != apiv1alpha2.SandboxStatePaused ||
 			sandboxResetRevisionAdvanced(sandbox, &current) ||
-			current.Status.Runtime.PauseAttempt != sandbox.Status.Runtime.PauseAttempt {
+			current.Status.Runtime.PauseAttempt != sandbox.Status.Runtime.PauseAttempt ||
+			lifecycle.PauseID(&current) != expectedPauseID {
 			committed = false
 			return nil
 		}
@@ -920,6 +936,9 @@ func (r *SandboxReconciler) persistPauseCheckpoint(ctx context.Context, orchestr
 			supersededPublishing = current.Status.Runtime.Checkpoint.DeepCopy()
 		}
 		current.Status.Runtime.Checkpoint = checkpoint.DeepCopy()
+		if pause, err := lifecycle.ReadPause(&current); err == nil && pause != nil {
+			current.Status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
+		}
 		message := "Checkpoint is durable in the artifact store; releasing the runtime"
 		suspendedReason := "CheckpointPublished"
 		if publishState == apiv1alpha2.CheckpointPublishStatePublishing {
@@ -1239,10 +1258,12 @@ func projectResumeFromCheckpoint(status *apiv1alpha2.SandboxStatus, sandbox *api
 	}
 	if observed.Runtime.State == fastletapi.RuntimeStateReady {
 		status.Runtime.Checkpoint = nil
+		status.Runtime.PausedExpireTime = nil
 		status.Runtime.PauseAttempt = 0
 		setSandboxSuspendedCondition(status, sandbox.Generation, false, "Resumed", "Sandbox resumed from its checkpoint")
 		return
 	}
+	status.Runtime.PausedExpireTime = nil
 	setControllerStates(status, apiv1alpha2.RuntimeResuming, apiv1alpha2.DataPlanePending, "Sandbox is resuming from its checkpoint")
 	setSandboxSuspendedCondition(status, sandbox.Generation, false, "Resuming", "Sandbox is resuming from its checkpoint")
 }

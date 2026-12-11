@@ -2010,13 +2010,13 @@ func TestResumeSandboxRejectsExpiredSandbox(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "sbx-expired-paused", Namespace: "default", UID: types.UID("uid-expired-paused"), Generation: 2},
 			Spec: apiv1alpha2.SandboxSpec{
 				Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused,
-				ExpireTime: &expiredAt,
 			},
 		}
 		require.NoError(t, k8sClient.Create(context.Background(), sbx))
 		require.NoError(t, k8sClient.Get(context.Background(), key, sbx))
 		sbx.Status.Runtime = apiv1alpha2.RuntimeStatus{
-			State: apiv1alpha2.RuntimePaused,
+			State:            apiv1alpha2.RuntimePaused,
+			PausedExpireTime: &expiredAt,
 			Checkpoint: &apiv1alpha2.CheckpointStatus{
 				CheckpointID:   "ckpt-expired",
 				ManifestRef:    "oci://registry.example/checkpoints/exp@sha256:e1",
@@ -2111,8 +2111,10 @@ func TestResumeSandboxRejectsExpiredSandbox(t *testing.T) {
 			currentNow = now.Add(time.Minute)
 		}
 
+		expireUnix := expireAt.Unix()
 		_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{
-			Sandbox: expectedReference("sbx-expire-inflight", "default"),
+			Sandbox:              expectedReference("sbx-expire-inflight", "default"),
+			ExpiresAtUnixSeconds: &expireUnix,
 		})
 		require.Equal(t, codes.Aborted, status.Code(err))
 		require.Contains(t, err.Error(), "expired")

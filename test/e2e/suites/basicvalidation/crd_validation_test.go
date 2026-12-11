@@ -4,12 +4,15 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
@@ -84,6 +87,32 @@ func TestSandboxCRDValidation(t *testing.T) {
 					},
 					wantErr: []string{"envs", "name", "Required"},
 				},
+				{
+					name:        "pausedRetention Duration with zero duration",
+					sandboxName: "test-paused-retention-zero",
+					spec: map[string]any{
+						"image":   "nginx:alpine",
+						"poolRef": "test-pool",
+						"pausedRetention": map[string]any{
+							"mode":     "Duration",
+							"duration": "0s",
+						},
+					},
+					wantErr: []string{"positive"},
+				},
+				{
+					name:        "pausedRetention Unlimited with duration",
+					sandboxName: "test-paused-retention-unlimited-duration",
+					spec: map[string]any{
+						"image":   "nginx:alpine",
+						"poolRef": "test-pool",
+						"pausedRetention": map[string]any{
+							"mode":     "Unlimited",
+							"duration": "10m",
+						},
+					},
+					wantErr: []string{"omitted"},
+				},
 			}
 
 			for _, tc := range cases {
@@ -122,6 +151,73 @@ func TestSandboxCRDValidation(t *testing.T) {
 			}
 			if err := k8sClient.Create(ctx, validSandbox); err != nil {
 				t.Fatalf("create valid sandbox: %v", err)
+			}
+
+			return ctx
+		}).
+		Assess("enforce pausedRetention immutability, duration equivalence, and paused expireTime guard", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+			k8sClient := testSuite.MustKubeClient(t)
+			namespace := testSuite.AllocateNamespace("retention-cel")
+
+			if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}); err != nil {
+				t.Fatalf("create namespace: %v", err)
+			}
+			defer suiteenv.DeleteNamespace(ctx, t, k8sClient, namespace)
+
+			sb := sandboxObject(namespace, "test-paused-retention-cel", map[string]any{
+				"image":   "nginx:alpine",
+				"poolRef": "test-pool",
+				"pausedRetention": map[string]any{
+					"mode":     "Duration",
+					"duration": "24h",
+				},
+			})
+			if err := k8sClient.Create(ctx, sb); err != nil {
+				t.Fatalf("create sandbox with 24h pausedRetention: %v", err)
+			}
+
+			updateSandbox := func(mutate func(*unstructured.Unstructured) error) error {
+				return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					current := sandboxObject(namespace, "test-paused-retention-cel", nil)
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "test-paused-retention-cel"}, current); err != nil {
+						return err
+					}
+					if err := mutate(current); err != nil {
+						return err
+					}
+					return k8sClient.Update(ctx, current)
+				})
+			}
+
+			// Equivalent duration forms ("24h0m0s", "1440m") must be accepted so Go
+			// serialization never breaks controller metadata updates.
+			for _, equivalent := range []string{"24h0m0s", "1440m"} {
+				if err := updateSandbox(func(current *unstructured.Unstructured) error {
+					return unstructured.SetNestedField(current.Object, equivalent, "spec", "pausedRetention", "duration")
+				}); err != nil {
+					t.Fatalf("update with equivalent duration %q failed: %v", equivalent, err)
+				}
+			}
+
+			// Changing the parsed duration value must be rejected as immutable.
+			err := updateSandbox(func(current *unstructured.Unstructured) error {
+				return unstructured.SetNestedField(current.Object, "25h", "spec", "pausedRetention", "duration")
+			})
+			if err == nil || !strings.Contains(err.Error(), "immutable") {
+				t.Fatalf("mutating pausedRetention.duration error = %v, want immutable rejection", err)
+			}
+
+			// Mutating spec.expireTime while spec.state remains Paused must be rejected.
+			if err := updateSandbox(func(current *unstructured.Unstructured) error {
+				return unstructured.SetNestedField(current.Object, "Paused", "spec", "state")
+			}); err != nil {
+				t.Fatalf("set state=Paused failed: %v", err)
+			}
+			err = updateSandbox(func(current *unstructured.Unstructured) error {
+				return unstructured.SetNestedField(current.Object, time.Now().UTC().Add(time.Hour).Format(time.RFC3339), "spec", "expireTime")
+			})
+			if err == nil || !strings.Contains(err.Error(), "Paused") {
+				t.Fatalf("updating expireTime while Paused error = %v, want Paused CEL rejection", err)
 			}
 
 			return ctx
