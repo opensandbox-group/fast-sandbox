@@ -224,6 +224,9 @@ func prepareFSBVMBuildArgs(
 		"--guest-control-port", strconv.Itoa(guestControlPort),
 		"--manifest-extra-file", extraFile,
 	}
+	if socketDir := os.Getenv(overlayBDSocketDirEnv); socketDir != "" {
+		args = append([]string{"--ublkd-socket", filepath.Join(socketDir, overlayBDControlSocket)}, args...)
+	}
 	if policy.plainHTTP(spec.Image) {
 		args = append([]string{"--plain-http"}, args...)
 	}

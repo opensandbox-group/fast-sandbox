@@ -42,6 +42,8 @@ import (
 const (
 	workdirEnvName                       = "SANDBOX_TEMPLATE_WORKDIR"
 	sandboxTemplateBuildDir              = "/build"
+	sandboxTemplateWorkspaceVolume       = "workspace"
+	sandboxTemplateOverlayBDSocketDir    = "/var/run/overlaybd-ublk"
 	sandboxTemplateBuilderServiceAccount = "sandbox-template-builder"
 	// sandboxTemplateFinalizer is a legacy cleanup finalizer from the era
 	// when build Pods ran in the platform namespace and could not carry an
@@ -300,7 +302,7 @@ func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.
 			// Terminated first; fall back to Waiting (e.g.
 			// CreateContainerConfigError for a missing secret) so the
 			// condition carries the actionable reason.
-			if status.State.Terminated != nil {
+			if status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
 				if status.State.Terminated.Reason != "" {
 					reason = status.State.Terminated.Reason
 				}
@@ -624,10 +626,9 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	volumeMounts, volumes := builderBaseVolumes(kernelPath)
 	volumeMounts = append(volumeMounts, componentLogVolumeMounts()...)
 	volumes = append(volumes, componentLogVolumes()...)
-	if strings.HasPrefix(output.Publish, "oci://") {
+	isOCI := strings.HasPrefix(output.Publish, ocitemplate.Prefix)
+	if isOCI {
 		env = append(env, corev1.EnvVar{Name: buildIDEnvName, Value: uuid.NewString()})
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: "host-dev", MountPath: "/dev"})
-		volumes = append(volumes, corev1.Volume{Name: "host-dev", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/dev", Type: ptr(corev1.HostPathDirectory)}}})
 	}
 	// Mount the namespace's optional fast-sandbox-registry ConfigMap so the
 	// builder honors per-registry settings such as plainHTTP: true without
@@ -751,6 +752,9 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 			Volumes: volumes,
 		},
 	}
+	if isOCI {
+		addBuilderOverlayBDSidecar(&pod.Spec)
+	}
 	// Merge the platform-provided builder Pod template overlay (mounted
 	// fast-sandbox-builder-pod-template ConfigMap) into the enforced spec
 	// before the owner reference: only scheduling fields are mergeable, the
@@ -771,6 +775,42 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 		return err
 	}
 	return nil
+}
+
+func addBuilderOverlayBDSidecar(spec *corev1.PodSpec) {
+	socket := corev1.VolumeMount{Name: "ublkd-socket", MountPath: sandboxTemplateOverlayBDSocketDir}
+	dev := corev1.VolumeMount{Name: "host-dev", MountPath: "/dev"}
+	spec.Volumes = append(spec.Volumes,
+		corev1.Volume{Name: socket.Name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		corev1.Volume{Name: dev.Name, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: dev.MountPath, Type: ptr(corev1.HostPathDirectory)}}},
+	)
+	builder := &spec.Containers[0]
+	socketEnv := corev1.EnvVar{Name: "SANDBOX_TEMPLATE_UBLKD_SOCKET_DIR", Value: socket.MountPath}
+	builder.Env = append(builder.Env, socketEnv, corev1.EnvVar{Name: "FAST_SANDBOX_OCI_ENABLED", Value: "false"})
+	builder.VolumeMounts = append(builder.VolumeMounts, dev, socket)
+
+	// ublkd opens the block-device configuration and backing files by path.
+	// Give it the builder's workspace and host devices in its own memory cgroup.
+	spec.Containers = append(spec.Containers, corev1.Container{
+		Name:                     "overlaybd",
+		Image:                    builder.Image,
+		ImagePullPolicy:          builder.ImagePullPolicy,
+		Command:                  []string{"/usr/local/bin/sandboxtemplate-builder", "overlaybd-sidecar"},
+		Env:                      []corev1.EnvVar{socketEnv},
+		SecurityContext:          &corev1.SecurityContext{Privileged: ptr(true)},
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+		VolumeMounts:             []corev1.VolumeMount{socket, dev, {Name: sandboxTemplateWorkspaceVolume, MountPath: sandboxTemplateBuildDir}},
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("100m"),
+				corev1.ResourceMemory: resource.MustParse("256Mi"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+		},
+	})
 }
 
 func buildPodMetadata(template *apiv1alpha2.SandboxTemplate) metav1.ObjectMeta {
@@ -878,14 +918,14 @@ func builderBaseVolumes(kernelPath string) ([]corev1.VolumeMount, []corev1.Volum
 		kernelHostPathType = corev1.HostPathDirectoryOrCreate
 	}
 	mounts := []corev1.VolumeMount{
-		{Name: "workspace", MountPath: sandboxTemplateBuildDir},
+		{Name: sandboxTemplateWorkspaceVolume, MountPath: sandboxTemplateBuildDir},
 		{Name: "kvm", MountPath: "/dev/kvm"},
 		{Name: "net-tun", MountPath: "/dev/net/tun"},
 		{Name: "firecracker-kernels", MountPath: kernelPath, ReadOnly: true},
 	}
 	vols := []corev1.Volume{
 		{
-			Name:         "workspace",
+			Name:         sandboxTemplateWorkspaceVolume,
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 		},
 		{

@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,6 +71,20 @@ func main() {
 		}
 		return
 	}
+	ctx := context.Background()
+	socketDir := os.Getenv(overlayBDSocketDirEnv)
+	if socketDir != "" {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
+	if len(os.Args) == 2 && os.Args[1] == "overlaybd-sidecar" {
+		if err := runOverlayBDSidecar(ctx, socketDir); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	componentlog.InitFlags(nil)
 	flag.Parse()
 	closeLogs, err := componentlog.Configure("sandboxtemplate-builder")
@@ -78,7 +94,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer closeLogs()
-	if err := run(context.Background()); err != nil {
+	if err := runTemplateBuilder(ctx, socketDir); err != nil {
 		klog.ErrorS(err, "sandbox template build failed")
 		klog.Flush()
 		os.Exit(1)
