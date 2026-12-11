@@ -91,6 +91,33 @@ its own fresh snapshot; other cases reuse the shared golden snapshot set:
 | `TestFirecrackerDriverE2ECachedGatewayMAC` | Fresh snapshot with a resolved gateway neighbor; 5 concurrent clones must return their first ICMP reply within 1 second with the cached gateway MAC. A changed-TAP-MAC negative control must lose that reply. No guest ARP flush, probe retry, or recreate; always performs local prep, including with `FC_SKIP_PREP=1` |
 | `TestFirecrackerDriverE2EImageGC` | LFU cache GC: unreferenced images evicted, live Sandbox pins its image |
 
+## Native publishing recovery
+
+`TestNativePublishingRecoveryE2E` uses a real Firecracker guest, runtime-agent Unix RPCs, and a local HTTP object-store fixture. It delays upload completion, reconstructs the Fastlet manager and backend with the same Pod UID, forces cache GC with an evictable canary, and restores the still-local checkpoint. A guest process holds a random marker in RAM and on disk; both markers and its boot ID must survive. After uploads resume, each manifest-listed artifact and the manifest digest are verified.
+
+The fixture covers manager shutdown and startup recovery in one process. It waits for the old publisher to exit before reopening the backend. Restore uses the Fastlet API directly, so the publication remains active; FastPath's public Resume additionally consumes and cancels the checkpoint upload.
+
+Run on a disposable Linux host with the KVM, TUN, networking tools, and XFS StateRoot described above. The shared E2E network setup removes stale `fsb*` network namespaces and configures bridge/NAT/forwarding state. An isolated container with private `/run/netns`, network, and mount namespaces keeps that setup local to the test. Build the small guest fixture and the test binary as the ordinary user, then run the binary as root with the existing Firecracker and kernel assets:
+
+```bash
+publishing_work="$(mktemp -d)"
+mkdir -p "$publishing_work/rootfs"/{proc,dev,run,sbin}
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+  -o "$publishing_work/rootfs/init" \
+  ./internal/runtime/firecracker/testdata/native-publishing-guest
+ln -s ../init "$publishing_work/rootfs/sbin/init"
+truncate -s 64M "$publishing_work/guest.ext4"
+mkfs.ext4 -q -F -d "$publishing_work/rootfs" "$publishing_work/guest.ext4"
+go test -c -tags firecracker -o "$publishing_work/firecracker.test" ./internal/runtime/firecracker
+sudo env FC_BINARY=/path/to/firecracker FC_KERNEL=/path/to/vmlinux \
+  FC_STATE_ROOT=/path/to/xfs/stateroot \
+  FC_PUBLISHING_GUEST_ROOTFS="$publishing_work/guest.ext4" \
+  "$publishing_work/firecracker.test" -test.run '^TestNativePublishingRecoveryE2E$' \
+  -test.v -test.timeout=4m
+```
+
+The test allocates its own StateRoot subdirectory. Successful runs remove it; failures retain it for diagnosis. The test uses a socket-readiness override that waits for a real Unix connection before the VMM version probe, keeping cold-host API startup timing separate from publication recovery.
+
 ## Results (reference host, 2026-08-29, xfs StateRoot)
 
 | Case | Wall | Notes |

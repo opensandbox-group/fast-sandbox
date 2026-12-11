@@ -755,7 +755,7 @@ func purgeStaleFSBResources(t *testing.T) {
 // newE2EEnvironment validates the host, prepares the golden snapshot set,
 // pre-provisions capacity network slots, and wires the driver (with a real
 // Infra plan when infraEnabled).
-func newE2EEnvironment(t *testing.T, capacity int, infraEnabled bool) *e2eEnvironment {
+func newE2EEnvironment(t *testing.T, capacity int, infraEnabled bool, configure ...func(*BackendConfig)) *e2eEnvironment {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("requires root: netns, tap, and iptables setup")
@@ -863,6 +863,9 @@ func newE2EEnvironment(t *testing.T, capacity int, infraEnabled bool) *e2eEnviro
 		require.NoError(t, os.WriteFile(sandboxInit, []byte("#!/bin/sh\n"), 0o755))
 		env.infraMgr = newE2EInfraManager(t, profile, sandboxInit)
 		bCfg.InfraManager = env.infraMgr
+	}
+	for _, apply := range configure {
+		apply(&bCfg)
 	}
 	assembled, err := OpenBackend(ctx, bCfg)
 	require.NoError(t, err)
