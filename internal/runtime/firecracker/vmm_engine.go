@@ -2594,6 +2594,24 @@ func validateBootGuestNetwork(ctx context.Context, spec directvm.VMStartSpec) er
 	return nil
 }
 
+// ResolveControlEndpoint locates the active Firecracker API socket for vm,
+// resolving jailed chroot api.sock paths before falling back to persisted or
+// direct endpoints.
+func (e *VMMEngine) ResolveControlEndpoint(vm directvm.VMRef) string {
+	if e == nil {
+		return vm.ControlEndpoint
+	}
+	dir := e.resolveVMDir(vm)
+	var persisted *SandboxState
+	if dir != "" {
+		if st, err := loadState(dir); err == nil {
+			persisted = st
+		}
+	}
+	tracked, _ := e.getTracked(vm.Identity.SandboxUID)
+	return e.resolveControlEndpoint(vm, dir, persisted, tracked)
+}
+
 // resolveControlEndpoint finds the active Firecracker API socket, preferring an
 // existing socket among tracked, jailed api.sock (using tracked -> persisted.VMM
 // -> config VMM paths), explicit ControlEndpoint, persisted meta.json

@@ -12,17 +12,26 @@ import (
 )
 
 type balloonController struct {
-	instances *FileInstanceStore
-	newClient func(socketPath string) *Client
+	instances       *FileInstanceStore
+	newClient       func(socketPath string) *Client
+	resolveEndpoint func(vm directvm.VMRef) string
 }
 
 var _ runtimecontract.MemoryBalloonController = (*balloonController)(nil)
 
-func newBalloonController(instances *FileInstanceStore, newClient func(socketPath string) *Client) *balloonController {
+func newBalloonController(
+	instances *FileInstanceStore,
+	newClient func(socketPath string) *Client,
+	resolveEndpoint func(vm directvm.VMRef) string,
+) *balloonController {
 	if newClient == nil {
 		newClient = NewClient
 	}
-	return &balloonController{instances: instances, newClient: newClient}
+	return &balloonController{
+		instances:       instances,
+		newClient:       newClient,
+		resolveEndpoint: resolveEndpoint,
+	}
 }
 
 func (c *balloonController) runningSandboxClient(ctx context.Context, sandboxID string) (*Client, error) {
@@ -36,10 +45,16 @@ func (c *balloonController) runningSandboxClient(ctx context.Context, sandboxID 
 	if record == nil {
 		return nil, fmt.Errorf("%w: %s", runtimecontract.ErrSandboxNotFound, sandboxID)
 	}
-	if record.Phase != directvm.InstancePhaseRunning || record.Attempt.ControlEndpoint == "" {
+	endpoint := record.Attempt.ControlEndpoint
+	if c.resolveEndpoint != nil {
+		if resolved := c.resolveEndpoint(record.Attempt); resolved != "" {
+			endpoint = resolved
+		}
+	}
+	if record.Phase != directvm.InstancePhaseRunning || endpoint == "" {
 		return nil, fmt.Errorf("%w: sandbox %s is %q without an active API socket", runtimecontract.ErrSandboxNotFound, sandboxID, record.Phase)
 	}
-	return c.newClient(record.Attempt.ControlEndpoint), nil
+	return c.newClient(endpoint), nil
 }
 
 // GetBalloonConfig returns the active virtio-balloon configuration of a running

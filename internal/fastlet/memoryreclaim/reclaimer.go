@@ -341,6 +341,30 @@ func (r *Reclaimer) ReconcileRecovered(ctx context.Context, sandboxUIDs []string
 	wg.Wait()
 }
 
+// ScheduleRecoveredReset synchronously records sandboxUID in pendingRecoveryReset
+// and triggers an asynchronous reset bounded by the shared global
+// recoveryResetConcurrency limit. Callers invoke it before publishing routes for
+// a sandbox leaving RecoveryRequired so MarkActive and BeginSnapshot observe the
+// pending reset marker immediately without blocking route publication.
+func (r *Reclaimer) ScheduleRecoveredReset(sandboxUID string) {
+	if r == nil || r.balloon == nil || sandboxUID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return
+	}
+	if entry, ok := r.sandboxes[sandboxUID]; ok && !entry.snapshotting {
+		entry.balloonChecked = false
+	}
+	if _, exists := r.pendingRecoveryReset[sandboxUID]; !exists {
+		r.pendingRecoveryReset[sandboxUID] = &recoveryResetState{}
+	}
+	r.mu.Unlock()
+	r.launchAsyncRecoveryReset(sandboxUID, true)
+}
+
 func (r *Reclaimer) queuePendingRecoveryReset(uid string, attempted bool) {
 	var lastAttempt time.Time
 	if attempted {

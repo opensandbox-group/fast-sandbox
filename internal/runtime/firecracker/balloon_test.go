@@ -3,11 +3,15 @@ package firecracker
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -16,7 +20,7 @@ func newTestBalloonController(t *testing.T, stateRoot string) *balloonController
 	t.Helper()
 	store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: stateRoot})
 	require.NoError(t, err)
-	return newBalloonController(store, NewClient)
+	return newBalloonController(store, NewClient, nil)
 }
 
 func seedRunningSandboxState(t *testing.T, stateRoot, sandboxID, apiSocket string) {
@@ -199,4 +203,59 @@ func TestDriverBalloonAfterLoadSnapshot(t *testing.T) {
 
 	require.NoError(t, driver.UpdateBalloonStatsInterval(context.Background(), "sb-restored", 65535))
 	require.Equal(t, 65535, intervalS)
+}
+
+func TestBalloonControllerResolvesJailedSocket(t *testing.T) {
+	// Keep StateRoot short so the nested jailer api.sock stays under the 104-byte Unix socket limit on macOS.
+	stateRoot, err := os.MkdirTemp("", "fcj-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(stateRoot) })
+
+	sandboxUID := "12345678-1234-1234-1234-1234567890ab"
+	jailDir := jailerRoot(filepath.Join(stateRoot, jailerChrootBaseDir), "firecracker", truncatedSandboxID(sandboxUID))
+	require.NoError(t, os.MkdirAll(jailDir, 0o750))
+	jailedSocket := filepath.Join(jailDir, "api.sock")
+
+	listener, err := net.Listen("unix", jailedSocket)
+	require.NoError(t, err)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/balloon":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"amount_mib":128,"deflate_on_oom":true,"stats_polling_interval_s":65535,"free_page_reporting":true}`))
+			case r.Method == http.MethodPatch && r.URL.Path == "/balloon":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = listener.Close()
+	})
+
+	// Persisted ControlEndpoint points to a non-existent sandboxes/<uid>/vmm.sock,
+	// while the live Firecracker API socket sits inside the jailer chroot.
+	staleSocket := filepath.Join(stateRoot, sandboxStateDir, sandboxUID, "vmm.sock")
+	seedRunningSandboxState(t, stateRoot, sandboxUID, staleSocket)
+
+	store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: stateRoot})
+	require.NoError(t, err)
+	engine := NewVMMEngine(VMMEngineConfig{
+		Config: runtimecatalog.FirecrackerConfig{
+			StateRoot:  stateRoot,
+			BinaryPath: "/usr/bin/firecracker",
+			JailerPath: "/usr/bin/jailer",
+		},
+	})
+	controller := newBalloonController(store, NewClient, engine.ResolveControlEndpoint)
+
+	cfg, err := controller.GetBalloonConfig(context.Background(), sandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, 128, cfg.AmountMiB)
+	require.Equal(t, 65535, cfg.StatsPollingIntervalS)
+	require.NoError(t, controller.UpdateBalloon(context.Background(), sandboxUID, 0))
 }

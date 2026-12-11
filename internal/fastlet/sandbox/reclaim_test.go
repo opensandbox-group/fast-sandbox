@@ -41,6 +41,12 @@ func (f *fakeMemoryReclaimHooks) ReconcileRecovered(_ context.Context, sandboxUI
 	f.mu.Unlock()
 }
 
+func (f *fakeMemoryReclaimHooks) ScheduleRecoveredReset(sandboxUID string) {
+	f.mu.Lock()
+	f.reconciled = append(f.reconciled, sandboxUID)
+	f.mu.Unlock()
+}
+
 func (f *fakeMemoryReclaimHooks) BeginSnapshot(_ context.Context, sandboxUID string) (func(), error) {
 	f.mu.Lock()
 	f.snapBegun = append(f.snapBegun, sandboxUID)

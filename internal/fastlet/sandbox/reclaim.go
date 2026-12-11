@@ -28,6 +28,7 @@ type MemoryReclaimHooks interface {
 	ForgetSandbox(sandboxUID string)
 	BeginSnapshot(ctx context.Context, sandboxUID string) (release func(), err error)
 	ReconcileRecovered(ctx context.Context, sandboxUIDs []string)
+	ScheduleRecoveredReset(sandboxUID string)
 }
 
 // SetMemoryReclaimHooks installs optional L1 soft memory reclamation hooks.
@@ -94,15 +95,13 @@ func (m *SandboxManager) reconcileRecoveredMemoryReclaim(ctx context.Context, re
 	}
 }
 
-func (m *SandboxManager) reconcileRecoveredSandboxAsync(ctx context.Context, sandboxUID string) {
+func (m *SandboxManager) scheduleRecoveredMemoryReclaim(sandboxUID string) {
 	if sandboxUID == "" {
 		return
 	}
-	hooks := m.memoryReclaimHooks()
-	if hooks == nil {
-		return
+	if hooks := m.memoryReclaimHooks(); hooks != nil {
+		hooks.ScheduleRecoveredReset(sandboxUID)
 	}
-	go hooks.ReconcileRecovered(context.WithoutCancel(ctx), []string{sandboxUID})
 }
 
 func (m *SandboxManager) hasPausedCheckpointLocked(identity fastletapi.SandboxIdentity) bool {

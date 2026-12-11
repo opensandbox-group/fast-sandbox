@@ -286,6 +286,20 @@ func TestReclaimerReconcileRecovered(t *testing.T) {
 	h.rec.mu.Lock()
 	require.Empty(t, h.rec.pendingRecoveryReset)
 	h.rec.mu.Unlock()
+
+	// ScheduleRecoveredReset synchronously queues the marker and resets under the shared cap.
+	h.seedBalloon("sb-live-rec", 256, 2, 1024)
+	h.balloon.configErr["sb-live-rec"] = context.DeadlineExceeded
+	h.rec.ScheduleRecoveredReset("sb-live-rec")
+	h.rec.wakeWG.Wait()
+	h.rec.mu.Lock()
+	_, queued := h.rec.pendingRecoveryReset["sb-live-rec"]
+	h.rec.mu.Unlock()
+	require.True(t, queued)
+	delete(h.balloon.configErr, "sb-live-rec")
+	h.rec.MarkActive("sb-live-rec", "fastlet_proxy")
+	h.rec.wakeWG.Wait()
+	h.assertDeflatedParked("sb-live-rec")
 }
 
 func TestReclaimerTerminalBalloonErrors(t *testing.T) {
