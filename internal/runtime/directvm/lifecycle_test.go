@@ -127,6 +127,51 @@ func TestPendingBootConfirmationRetainsAttemptForReconciliation(t *testing.T) {
 	t.Run("Running write ambiguous", func(t *testing.T) { testPendingBootConfirmation(t, true) })
 }
 
+func TestStartingRecordStaysFencedWhenRunningAndFallbackWritesFail(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	ctx := t.Context()
+	id := makeIdentity("sb-uncommitted-running", 1, 1)
+	writeErr := errors.New("state storage full")
+	h.store.runningCommitErr = errors.Join(directvm.ErrBootRecoveryPending, writeErr)
+	h.store.bootFenceErr = writeErr
+
+	created, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "base:v1"))
+	require.NoError(t, err)
+	require.True(t, created.BootRecoveryPending)
+	require.Positive(t, created.PID)
+	record, err := h.store.Current(ctx, id.SandboxUID)
+	require.NoError(t, err)
+	require.Equal(t, directvm.InstancePhaseStarting, record.Phase)
+	require.False(t, record.RecoveryRequired)
+	require.False(t, record.BootRecoveryPending)
+
+	require.ErrorIs(t, h.coord.ReconcileSandbox(ctx, id), writeErr)
+	inspected, err := h.coord.InspectSandbox(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.ObservationStarting, inspected.Observation.State)
+	require.True(t, inspected.RecoveryRequired)
+	require.True(t, inspected.BootRecoveryPending)
+	listed, err := h.coord.ListSandboxes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []*runtimecontract.Sandbox{inspected}, listed)
+	_, err = h.coord.GetAccessDescriptor(ctx, id)
+	require.ErrorIs(t, err, runtimecontract.ErrRuntimeCapabilityUnavailable)
+
+	h.store.runningCommitErr = nil
+	h.store.bootFenceErr = nil
+	require.NoError(t, h.coord.ReconcileSandbox(ctx, id))
+	inspected, err = h.coord.InspectSandbox(ctx, id)
+	require.NoError(t, err)
+	require.True(t, inspected.Observation.VerifiedRunning())
+	require.False(t, inspected.RecoveryRequired)
+	require.False(t, inspected.BootRecoveryPending)
+	require.Equal(t, created.PID, inspected.PID)
+	_, err = h.coord.GetAccessDescriptor(ctx, id)
+	require.NoError(t, err)
+}
+
 func testPendingBootConfirmation(t *testing.T, failCommit bool) {
 	t.Helper()
 	h := newTestHarness(t)

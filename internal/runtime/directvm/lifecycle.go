@@ -483,7 +483,9 @@ func (c *Coordinator) observeRecord(ctx context.Context, record InstanceRecord, 
 		return projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), recovered)
 	}
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
-	if errors.Is(inspectErr, ErrBootRecoveryPending) {
+	// A verified VM still needs a durable Running commit, even if writing the
+	// fallback recovery flags failed.
+	if record.Phase == InstancePhaseStarting || errors.Is(inspectErr, ErrBootRecoveryPending) {
 		record.RecoveryRequired = true
 		record.BootRecoveryPending = true
 	}

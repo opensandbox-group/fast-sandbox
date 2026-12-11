@@ -414,6 +414,7 @@ type fakeInstanceStore struct {
 	currentErr       error
 	commitErr        error
 	runningCommitErr error
+	bootFenceErr     error
 	forgetErr        error
 }
 
@@ -503,6 +504,9 @@ func (s *fakeInstanceStore) Commit(ctx context.Context, record directvm.Instance
 	}
 	if record.Phase == directvm.InstancePhaseRunning && s.runningCommitErr != nil {
 		return s.runningCommitErr
+	}
+	if record.Phase == directvm.InstancePhaseStarting && record.BootRecoveryPending && s.bootFenceErr != nil {
+		return s.bootFenceErr
 	}
 	stored, err := s.cloneRecordLocked(record)
 	if err != nil {
