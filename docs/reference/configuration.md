@@ -60,11 +60,13 @@ Klog verbosity flags `-v` and `-vmodule` keep their existing behavior across all
 | `--kube-client-qps` | *(client-go default)* | API-server client rate limit in queries per second |
 | `--kube-client-burst` | *(client-go default)* | API-server client burst budget for the rate limiter |
 | `--default-paused-retention` | `2160h` (90 days) | Default paused checkpoint retention materialized on `CreateSandbox` when `paused_retention` is omitted (`0` selects `Unlimited`) |
-| `--max-paused-retention` | `0` (uncapped) | Cluster maximum paused retention; when `> 0`, caps `Duration` requests and rejects `Unlimited` (keep strictly below artifact-store GC TTL) |
+| `--max-paused-retention` | `0` (uncapped) | Cluster maximum paused retention; when `> 0`, rejects `Unlimited` and oversized `Duration` on FastPath `CreateSandbox` and clamps direct-CRD policies to the cap (keep strictly below artifact-store GC TTL) |
 | `--default-resume-timeout` | `30m` | Fresh runtime window granted when `ResumeSandbox` omits `expires_at_unix_seconds` on a Sandbox with a prior runtime deadline |
 | `--pause-timeout` | `5m` | Maximum time a pre-release `PAUSING` Sandbox may retry before rolling back `spec.state` to `Running` |
 | `--pause-rollback-grace` | `2m` | One-shot recovery grace window applied when a `PAUSING` failure or timeout rolls back past or near the original runtime `expireTime` (`0` disables grace) |
 | `--fastlet-auth-subjects` | *(platform ServiceAccounts in the control plane's own namespace)* | Comma-separated ServiceAccount subjects allowed to call the Fastlet control API, injected into Fastlet Pods; set it only when the deployment uses identities that do not follow the platform naming convention (env fallback `FASTLET_AUTH_SUBJECTS`) |
+
+Configure `--default-paused-retention`, `--max-paused-retention`, `--default-resume-timeout`, `--pause-timeout`, and `--pause-rollback-grace` identically across all Controller and FastPath replicas. Existing Sandboxes created without `spec.pausedRetention` dynamically follow `--default-paused-retention`, direct-CRD policies exceeding `--max-paused-retention` (including `Unlimited`) are clamped to `--max-paused-retention` at enforcement time, and `--default-paused-retention` / `--max-paused-retention` must remain strictly below the backing OCI/S3 store's GC TTL; see [Pause, Resume, and Snapshot Integration](../guides/pause-resume-snapshot-integration.md#upgrade-and-compatibility) for upgrade, behavioral-change, and rollback details.
 
 Fastlet control authentication is always enabled: every call to the Fastlet
 control API carries an audience-bound ServiceAccount token minted through the

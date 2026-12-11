@@ -223,3 +223,61 @@ func TestAcceptPauseReplacesUnconsumedPauseRecordAfterDeclarativeCancel(t *testi
 	_, err = AcceptPause(sb, "req-3", now.Add(2*time.Hour), cfg)
 	require.ErrorIs(t, err, ErrExpired)
 }
+
+func TestEffectivePausedRetentionClampsDirectCRDPoliciesToClusterMax(t *testing.T) {
+	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	cfg := RetentionConfig{
+		DefaultPausedRetention:    24 * time.Hour,
+		DefaultPausedRetentionSet: true,
+		MaxPausedRetention:        7 * 24 * time.Hour,
+	}
+
+	// Direct CRD with Unlimited is clamped to MaxPausedRetention.
+	unlimitedSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "crd-unlimited", UID: "uid-crd-unlimited", Generation: 1, ResourceVersion: "1"},
+		Spec: apiv1alpha2.SandboxSpec{
+			State: apiv1alpha2.SandboxStateRunning,
+			PausedRetention: &apiv1alpha2.PausedRetentionPolicy{
+				Mode: apiv1alpha2.PausedRetentionModeUnlimited,
+			},
+		},
+	}
+	eff := EffectivePausedRetention(unlimitedSB, cfg)
+	require.Equal(t, apiv1alpha2.PausedRetentionModeDuration, eff.Mode)
+	require.NotNil(t, eff.Duration)
+	require.Equal(t, 7*24*time.Hour, eff.Duration.Duration)
+
+	pauseRec, err := AcceptPause(unlimitedSB, "", now, cfg)
+	require.NoError(t, err)
+	require.NotNil(t, pauseRec.PausedExpireTime)
+	require.Equal(t, now.Add(7*24*time.Hour), pauseRec.PausedExpireTime.Time)
+
+	// Direct CRD with oversized Duration is clamped to MaxPausedRetention.
+	oversizedSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "crd-oversized", UID: "uid-crd-oversized", Generation: 1, ResourceVersion: "1"},
+		Spec: apiv1alpha2.SandboxSpec{
+			State: apiv1alpha2.SandboxStatePaused,
+			PausedRetention: &apiv1alpha2.PausedRetentionPolicy{
+				Mode:     apiv1alpha2.PausedRetentionModeDuration,
+				Duration: &metav1.Duration{Duration: 365 * 24 * time.Hour},
+			},
+		},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State: apiv1alpha2.RuntimePaused,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					CheckpointID: "ckpt-1",
+					PausedAt:     &metav1.Time{Time: now},
+				},
+			},
+		},
+	}
+	effOver := EffectivePausedRetention(oversizedSB, cfg)
+	require.Equal(t, apiv1alpha2.PausedRetentionModeDuration, effOver.Mode)
+	require.NotNil(t, effOver.Duration)
+	require.Equal(t, 7*24*time.Hour, effOver.Duration.Duration)
+
+	pausedExp := PausedExpiration(oversizedSB, cfg)
+	require.NotNil(t, pausedExp)
+	require.Equal(t, now.Add(7*24*time.Hour), pausedExp.Time)
+}

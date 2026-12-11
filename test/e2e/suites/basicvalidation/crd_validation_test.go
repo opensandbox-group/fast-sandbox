@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
@@ -175,51 +176,46 @@ func TestSandboxCRDValidation(t *testing.T) {
 				t.Fatalf("create sandbox with 24h pausedRetention: %v", err)
 			}
 
+			updateSandbox := func(mutate func(*unstructured.Unstructured) error) error {
+				return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					current := sandboxObject(namespace, "test-paused-retention-cel", nil)
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "test-paused-retention-cel"}, current); err != nil {
+						return err
+					}
+					if err := mutate(current); err != nil {
+						return err
+					}
+					return k8sClient.Update(ctx, current)
+				})
+			}
+
 			// Equivalent duration forms ("24h0m0s", "1440m") must be accepted so Go
 			// serialization never breaks controller metadata updates.
 			for _, equivalent := range []string{"24h0m0s", "1440m"} {
-				current := sandboxObject(namespace, "test-paused-retention-cel", nil)
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "test-paused-retention-cel"}, current); err != nil {
-					t.Fatalf("get sandbox before equivalent update %q: %v", equivalent, err)
-				}
-				if err := unstructured.SetNestedField(current.Object, equivalent, "spec", "pausedRetention", "duration"); err != nil {
-					t.Fatalf("set equivalent duration %q: %v", equivalent, err)
-				}
-				if err := k8sClient.Update(ctx, current); err != nil {
+				if err := updateSandbox(func(current *unstructured.Unstructured) error {
+					return unstructured.SetNestedField(current.Object, equivalent, "spec", "pausedRetention", "duration")
+				}); err != nil {
 					t.Fatalf("update with equivalent duration %q failed: %v", equivalent, err)
 				}
 			}
 
 			// Changing the parsed duration value must be rejected as immutable.
-			current := sandboxObject(namespace, "test-paused-retention-cel", nil)
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "test-paused-retention-cel"}, current); err != nil {
-				t.Fatalf("get sandbox before mutating duration: %v", err)
-			}
-			if err := unstructured.SetNestedField(current.Object, "25h", "spec", "pausedRetention", "duration"); err != nil {
-				t.Fatalf("set mutated duration: %v", err)
-			}
-			err := k8sClient.Update(ctx, current)
+			err := updateSandbox(func(current *unstructured.Unstructured) error {
+				return unstructured.SetNestedField(current.Object, "25h", "spec", "pausedRetention", "duration")
+			})
 			if err == nil || !strings.Contains(err.Error(), "immutable") {
 				t.Fatalf("mutating pausedRetention.duration error = %v, want immutable rejection", err)
 			}
 
 			// Mutating spec.expireTime while spec.state remains Paused must be rejected.
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "test-paused-retention-cel"}, current); err != nil {
-				t.Fatalf("get sandbox before pausing: %v", err)
-			}
-			if err := unstructured.SetNestedField(current.Object, "Paused", "spec", "state"); err != nil {
-				t.Fatalf("set state=Paused: %v", err)
-			}
-			if err := k8sClient.Update(ctx, current); err != nil {
+			if err := updateSandbox(func(current *unstructured.Unstructured) error {
+				return unstructured.SetNestedField(current.Object, "Paused", "spec", "state")
+			}); err != nil {
 				t.Fatalf("set state=Paused failed: %v", err)
 			}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "test-paused-retention-cel"}, current); err != nil {
-				t.Fatalf("get paused sandbox: %v", err)
-			}
-			if err := unstructured.SetNestedField(current.Object, time.Now().UTC().Add(time.Hour).Format(time.RFC3339), "spec", "expireTime"); err != nil {
-				t.Fatalf("set expireTime while Paused: %v", err)
-			}
-			err = k8sClient.Update(ctx, current)
+			err = updateSandbox(func(current *unstructured.Unstructured) error {
+				return unstructured.SetNestedField(current.Object, time.Now().UTC().Add(time.Hour).Format(time.RFC3339), "spec", "expireTime")
+			})
 			if err == nil || !strings.Contains(err.Error(), "Paused") {
 				t.Fatalf("updating expireTime while Paused error = %v, want Paused CEL rejection", err)
 			}

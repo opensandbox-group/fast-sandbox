@@ -369,8 +369,28 @@ An apiserver exposing these operations should:
 7. Treat snapshot `Failed` as final for that `request_id`; retry with a new
    one. Treat snapshot `Publishing` as safe for the source Sandbox (next
    snapshot allowed).
-8. Keep user-visible expiry semantics honest: `expireTime` applies while
-   paused, and deletion of a paused Sandbox discards its checkpoint.
+8. Keep user-visible expiry semantics honest: runtime `expireTime` is suspended while paused, `pausedExpireTime` (`SandboxInfo.paused_expires_at_unix_seconds`) governs paused retention, paused Sandboxes reject `UpdateSandbox` expiry edits, and deletion or retention expiry discards the checkpoint.
+
+## Upgrade and compatibility
+
+Deploy the updated `Sandbox` CRD (`config/crd/sandbox.fast.io_sandboxes.yaml`) before rolling out the upgraded Controller/FastPath binaries so the API server preserves `spec.pausedRetention` and `status.runtime.pausedExpireTime`. Configure `--default-paused-retention`, `--max-paused-retention`, `--default-resume-timeout`, `--pause-timeout`, and `--pause-rollback-grace` identically across all Controller and FastPath replicas.
+
+Existing Sandboxes created before the upgrade (with `spec.pausedRetention` omitted) remain valid under the new CRD validation rules and dynamically inherit the cluster's `--default-paused-retention` (default `2160h` / 90 days):
+
+- **`Running` Sandboxes**: continue expiring on `spec.expireTime` as before; the first post-upgrade pause suspends `spec.expireTime` and starts the cluster-default paused retention window.
+- **`Paused` / `Publishing` Sandboxes**: anchored at `status.runtime.checkpoint.pausedAt` (falling back to `status.runtime.lastTransitionTime`), so `pausedExpireTime = anchor + --default-paused-retention`. Sandboxes still within that window are not expired by their old `spec.expireTime`, and the controller backfills `status.runtime.pausedExpireTime` on its next reconcile. Sandboxes whose pause duration already exceeds `--default-paused-retention` expire to `Stopped` (`Ready=False`, reason `Expired`) and lose their checkpoint; if the cluster has long-paused Sandboxes that must remain resumable across upgrade, set `--default-paused-retention=0` (Unlimited) or a larger window before upgrading.
+- **`Stopped` / `Failed` Sandboxes**: keep their existing terminal state and recovery behavior (`resetRevision`, or extending `spec.expireTime` for prior runtime-only expiry).
+
+Behavioral changes for callers and operators to account for:
+
+- **Wire compatibility**: new protobuf fields are strictly additive, so older SDKs and `fastctl` clients continue to work without an immediate client upgrade.
+- **Omitted resume deadline**: calling `ResumeSandbox` without `expires_at_unix_seconds` on a Sandbox that previously had a finite `expireTime` now assigns a fresh `now + --default-resume-timeout` (default `30m`) instead of preserving the pre-pause remaining TTL. Callers that need longer post-resume lifetimes should pass `expires_at_unix_seconds` on `ResumeSandbox` or raise `--default-resume-timeout`.
+- **No `expireTime` edits while paused**: `UpdateSandbox(expires_at_unix_seconds)` and Kubernetes spec patches modifying `spec.expireTime` while `spec.state=Paused` are now rejected (`FailedPrecondition` / CRD CEL). Replace two-step "renew then resume" flows with a single `ResumeSandbox(..., expires_at_unix_seconds=...)` call.
+- **Paused observation**: `GetSandbox` reports `expires_at_unix_seconds = 0` while `Pausing`/`Publishing`/`Paused` and surfaces the paused deadline in `paused_expires_at_unix_seconds`. Do not interpret `expires_at_unix_seconds == 0` on a paused Sandbox as unlimited runtime expiry.
+- **Terminal paused expiration**: once a paused Sandbox expires due to retention, extending `spec.expireTime` or declaratively patching `spec.state=Running` cannot revive it; set a newer `spec.resetRevision` to start a fresh instance.
+- **Direct CRD enforcement of `--max-paused-retention`**: FastPath `CreateSandbox` rejects `Unlimited` or durations exceeding `--max-paused-retention` with `InvalidArgument`; direct Kubernetes CRD creates (or existing CRs if the cap is later lowered) are clamped to `--max-paused-retention` at enforcement time so paused checkpoints never outlive the cluster cap.
+- **Artifact store GC**: paused expiration does not actively delete remote OCI/S3 checkpoint blobs in this phase; keep `--default-paused-retention` and `--max-paused-retention` strictly below the backing store's GC TTL so resumable Sandboxes do not reference garbage-collected checkpoints.
+- **Controller rollback caution**: rolling the Controller back to a pre-dual-clock release causes it to re-evaluate suspended `spec.expireTime` values on paused Sandboxes, which will immediately expire paused Sandboxes whose original runtime deadline has already passed.
 
 ## End-to-end validation
 
@@ -379,8 +399,9 @@ artifact validation:
 
 ```bash
 ./scripts/integration-env.sh up
-./scripts/integration-env.sh verify-snapshot   # live snapshot → boot-from-image E2E
-./scripts/integration-env.sh verify-pause      # cross-host pause/resume E2E
+./scripts/integration-env.sh verify-snapshot         # live snapshot → boot-from-image E2E
+./scripts/integration-env.sh verify-pause            # cross-host pause/resume E2E
+./scripts/integration-env.sh verify-pause-retention  # dual-clock paused retention & resume deadline E2E
 ```
 
 ## References

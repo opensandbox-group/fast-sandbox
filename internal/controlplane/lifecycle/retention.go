@@ -154,11 +154,43 @@ func ResolvePausedRetention(requested *apiv1alpha2.PausedRetentionPolicy, cfg Re
 	return requested.DeepCopy(), nil
 }
 
+// EffectivePausedRetention returns the paused-retention policy enforced for
+// sandbox, falling back to the cluster default when omitted and clamping to
+// MaxPausedRetention when configured (protecting against direct CRD creates or
+// tightened cluster caps).
 func EffectivePausedRetention(sandbox *apiv1alpha2.Sandbox, cfg RetentionConfig) *apiv1alpha2.PausedRetentionPolicy {
+	var policy *apiv1alpha2.PausedRetentionPolicy
 	if sandbox != nil && sandbox.Spec.PausedRetention != nil {
-		return sandbox.Spec.PausedRetention.DeepCopy()
+		policy = sandbox.Spec.PausedRetention.DeepCopy()
+	} else {
+		policy = cfg.DefaultPausedRetentionPolicy()
 	}
-	return cfg.DefaultPausedRetentionPolicy()
+	return clampPausedRetention(policy, cfg)
+}
+
+func clampPausedRetention(policy *apiv1alpha2.PausedRetentionPolicy, cfg RetentionConfig) *apiv1alpha2.PausedRetentionPolicy {
+	if policy == nil {
+		return nil
+	}
+	norm := cfg.Normalized()
+	if norm.MaxPausedRetention <= 0 {
+		return policy
+	}
+	switch policy.Mode {
+	case apiv1alpha2.PausedRetentionModeUnlimited:
+		return &apiv1alpha2.PausedRetentionPolicy{
+			Mode:     apiv1alpha2.PausedRetentionModeDuration,
+			Duration: &metav1.Duration{Duration: norm.MaxPausedRetention},
+		}
+	case apiv1alpha2.PausedRetentionModeDuration:
+		if policy.Duration == nil || policy.Duration.Duration > norm.MaxPausedRetention {
+			return &apiv1alpha2.PausedRetentionPolicy{
+				Mode:     apiv1alpha2.PausedRetentionModeDuration,
+				Duration: &metav1.Duration{Duration: norm.MaxPausedRetention},
+			}
+		}
+	}
+	return policy
 }
 
 // PauseRecord tracks one accepted pause transition independently of checkpoint

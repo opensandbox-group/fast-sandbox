@@ -115,6 +115,14 @@ func (r *SandboxReconciler) reconcileActive(ctx context.Context, orchestrator *o
 		return r.reconcileExpiration(ctx, orchestrator, sandbox)
 	}
 	if err := r.reconcilePauseLifecycle(ctx, orchestrator, sandbox); err != nil {
+		var invalidResume *invalidDeclarativeResumeError
+		if errors.As(err, &invalidResume) {
+			if expirationPending(sandbox, r.now(), r.retentionConfig()) {
+				return r.reconcileExpiration(ctx, orchestrator, sandbox)
+			}
+			deadline := lifecycle.EffectiveExpiration(sandbox, r.retentionConfig())
+			return ctrl.Result{RequeueAfter: lifecycle.RequeueAfterForExpiration(deadline, r.now(), DefaultRequeueInterval)}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	if expirationPending(sandbox, r.now(), r.retentionConfig()) {
@@ -1243,15 +1251,15 @@ func (r *SandboxReconciler) reconcileReset(ctx context.Context, orchestrator *or
 		}
 		sandbox = cleared
 	}
+	if err := r.clearLifecycleRecords(ctx, orchestrator, sandbox); err != nil {
+		return ctrl.Result{}, err
+	}
 	committed, err := r.commitResetStatus(ctx, durable, sandbox, resetTarget)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !committed {
 		return ctrl.Result{Requeue: true}, nil
-	}
-	if err := r.clearLifecycleRecords(ctx, orchestrator, sandbox); err != nil {
-		return ctrl.Result{}, err
 	}
 	if prevPublishing != nil {
 		cancelSupersededPublishingUpload(ctx, orchestrator, sandbox, prevPublishing)

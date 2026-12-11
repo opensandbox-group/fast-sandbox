@@ -305,7 +305,7 @@ func TestCreateSandboxRejectsOverflowPausedRetentionSeconds(t *testing.T) {
 }
 
 func TestSandboxInfoAndUpdateDuringPendingDeclarativeResume(t *testing.T) {
-	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	server, k8sClient, _, _ := newV2Server(t)
 	server.Retention = lifecycle.RetentionConfig{
 		DefaultPausedRetention:    24 * time.Hour,
@@ -346,7 +346,7 @@ func TestSandboxInfoAndUpdateDuringPendingDeclarativeResume(t *testing.T) {
 }
 
 func TestResumeSandboxRollbackRestoresPausedLifecycleAndDeadline(t *testing.T) {
-	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	server, k8sClient, _, fastlet := newV2Server(t)
 	server.now = func() time.Time { return now }
 	server.Retention = lifecycle.RetentionConfig{
@@ -410,7 +410,7 @@ func TestResumeSandboxRollbackRestoresPausedLifecycleAndDeadline(t *testing.T) {
 }
 
 func TestUpdateSandboxRejectsPausedExpiredSandbox(t *testing.T) {
-	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	server, k8sClient, _, _ := newV2Server(t)
 	server.now = func() time.Time { return now }
 

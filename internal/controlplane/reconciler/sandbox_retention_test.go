@@ -640,3 +640,249 @@ func TestReconcilerDeletionDeletesCurrentRuntimeWhileDeferredCleanupUnreachable(
 	err = reconciler.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: sandbox.Name}, &gone)
 	require.True(t, apierrors.IsNotFound(err))
 }
+
+type failOnceResetClient struct {
+	client.Client
+	failUpdateErr       error
+	failStatusUpdateErr error
+}
+
+func (c *failOnceResetClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if c.failUpdateErr != nil {
+		err := c.failUpdateErr
+		c.failUpdateErr = nil
+		return err
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func (c *failOnceResetClient) Status() client.SubResourceWriter {
+	return &failOnceStatusWriter{SubResourceWriter: c.Client.Status(), parent: c}
+}
+
+type failOnceStatusWriter struct {
+	client.SubResourceWriter
+	parent *failOnceResetClient
+}
+
+func (w *failOnceStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if w.parent.failStatusUpdateErr != nil {
+		err := w.parent.failStatusUpdateErr
+		w.parent.failStatusUpdateErr = nil
+		return err
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+func TestReconcilerResetRecoveryWhenLifecycleOrStatusWriteFails(t *testing.T) {
+	cases := []struct {
+		name            string
+		failUpdate      bool
+		failStatusWrite bool
+	}{
+		{name: "lifecycle_cleanup_update_fails_once", failUpdate: true},
+		{name: "commit_reset_status_update_fails_once", failStatusWrite: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+			reconciler, _, _, sandbox := newControllerHarness(t)
+			reconciler.Now = func() time.Time { return now }
+
+			current := getControllerSandbox(t, reconciler, sandbox.Name)
+			current.Finalizers = []string{FinalizerName}
+			current.Spec.State = apiv1alpha2.SandboxStateRunning
+			lifecycle.MarkPausedExpired(current)
+			resetAt := metav1.NewTime(now.Add(time.Minute))
+			current.Spec.ResetRevision = &resetAt
+			require.NoError(t, reconciler.Update(t.Context(), current))
+			current.Status.Runtime.State = apiv1alpha2.RuntimeStopped
+			require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+			wrapper := &failOnceResetClient{Client: reconciler.Client}
+			if tc.failUpdate {
+				wrapper.failUpdateErr = errors.New("transient metadata update failure")
+			}
+			if tc.failStatusWrite {
+				wrapper.failStatusUpdateErr = errors.New("transient status update failure")
+			}
+			reconciler.Client = wrapper
+			reconciler.Orchestrator.Client = wrapper
+
+			// First reconcile fails at the injected write; AcceptedResetRevision must NOT advance prematurely.
+			_, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+			require.Error(t, err)
+			mid := getControllerSandbox(t, reconciler, sandbox.Name)
+			require.Nil(t, mid.Status.Runtime.AcceptedResetRevision)
+			if tc.failUpdate {
+				require.True(t, lifecycle.PausedExpired(mid))
+			} else {
+				require.False(t, lifecycle.PausedExpired(mid))
+			}
+
+			// Subsequent reconciles finish reset and boot a fresh Ready runtime without stranding.
+			_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+			require.NoError(t, err)
+			_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+			require.NoError(t, err)
+
+			recovered := getControllerSandbox(t, reconciler, sandbox.Name)
+			require.False(t, lifecycle.PausedExpired(recovered))
+			require.NotNil(t, recovered.Status.Runtime.AcceptedResetRevision)
+			require.True(t, recovered.Status.Runtime.AcceptedResetRevision.Equal(&resetAt))
+			require.Equal(t, apiv1alpha2.RuntimeReady, recovered.Status.Runtime.State)
+		})
+	}
+}
+
+func TestReconcilerEqualMetav1TimeAcrossLocations(t *testing.T) {
+	nowUTC := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	cst := time.FixedZone("CST", 8*3600)
+	origDeadlineUTC := metav1.NewTime(nowUTC.Add(time.Hour))
+	origDeadlineCST := metav1.NewTime(origDeadlineUTC.In(cst))
+
+	reconciler, _, _, sandbox := newControllerHarness(t)
+	reconciler.Now = func() time.Time { return nowUTC }
+	reconciler.Retention = lifecycle.RetentionConfig{
+		DefaultPausedRetention:    24 * time.Hour,
+		DefaultPausedRetentionSet: true,
+		DefaultResumeTimeout:      30 * time.Minute,
+	}
+
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.ExpireTime = &origDeadlineUTC
+	pauseRec, err := lifecycle.AcceptPause(current, "", nowUTC, reconciler.Retention)
+	require.NoError(t, err)
+	require.NoError(t, reconciler.Update(t.Context(), current))
+	current.Status.Placement.Attempt = 1
+	current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+	current.Status.Runtime.PausedExpireTime = &metav1.Time{Time: pauseRec.PausedExpireTime.In(cst)}
+	current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+		CheckpointID: "ckpt-tz", ManifestRef: "s3://bucket/tz/manifest.json",
+		PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+	}
+	require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+	// syncPausedExpireStatus must recognize equal instants across UTC and CST without patching.
+	require.True(t, equalMetav1Time(current.Status.Runtime.PausedExpireTime, pauseRec.PausedExpireTime))
+
+	// Move past old deadline and declaratively resume with the unchanged instant represented in CST.
+	nowUTC = nowUTC.Add(14 * time.Hour)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Spec.State = apiv1alpha2.SandboxStateRunning
+	current.Spec.ExpireTime = &origDeadlineCST
+	require.NoError(t, reconciler.Update(t.Context(), current))
+
+	_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	resumed := getControllerSandbox(t, reconciler, sandbox.Name)
+	require.Equal(t, apiv1alpha2.RuntimeReady, resumed.Status.Runtime.State)
+	require.NotNil(t, resumed.Spec.ExpireTime)
+	require.True(t, resumed.Spec.ExpireTime.Time.Equal(nowUTC.Add(30*time.Minute)))
+}
+
+func TestReconcilerDeclarativeResumeInvalidDeadlineSurfacesConditionAndRecovers(t *testing.T) {
+	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
+	origDeadline := metav1.NewTime(now.Add(time.Hour))
+
+	cases := []struct {
+		name           string
+		withCheckpoint bool
+		mutate         func(*apiv1alpha2.Sandbox)
+		wantMsgSubstr  string
+	}{
+		{
+			name:           "cleared_expire_time_to_nil",
+			withCheckpoint: true,
+			mutate: func(sb *apiv1alpha2.Sandbox) {
+				sb.Spec.State = apiv1alpha2.SandboxStateRunning
+				sb.Spec.ExpireTime = nil
+			},
+			wantMsgSubstr: "future timestamp",
+		},
+		{
+			name:           "explicit_past_expire_time",
+			withCheckpoint: true,
+			mutate: func(sb *apiv1alpha2.Sandbox) {
+				past := metav1.NewTime(now.Add(-5 * time.Minute))
+				sb.Spec.State = apiv1alpha2.SandboxStateRunning
+				sb.Spec.ExpireTime = &past
+			},
+			wantMsgSubstr: "must be in the future",
+		},
+		{
+			name:           "explicit_deadline_without_checkpoint",
+			withCheckpoint: false,
+			mutate: func(sb *apiv1alpha2.Sandbox) {
+				future := metav1.NewTime(now.Add(2 * time.Hour))
+				sb.Spec.State = apiv1alpha2.SandboxStateRunning
+				sb.Spec.ExpireTime = &future
+			},
+			wantMsgSubstr: "requires a recorded checkpoint",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reconciler, _, _, sandbox := newControllerHarness(t)
+			reconciler.Now = func() time.Time { return now }
+			reconciler.Retention = lifecycle.RetentionConfig{
+				DefaultPausedRetention:    24 * time.Hour,
+				DefaultPausedRetentionSet: true,
+				DefaultResumeTimeout:      30 * time.Minute,
+			}
+
+			current := getControllerSandbox(t, reconciler, sandbox.Name)
+			current.Finalizers = []string{FinalizerName}
+			current.Spec.ExpireTime = &origDeadline
+			_, err := lifecycle.AcceptPause(current, "", now, reconciler.Retention)
+			require.NoError(t, err)
+			require.NoError(t, reconciler.Update(t.Context(), current))
+			current.Status.Placement.Attempt = 1
+			if tc.withCheckpoint {
+				current.Status.Runtime.State = apiv1alpha2.RuntimePaused
+				current.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{
+					CheckpointID: "ckpt-invalid-resume", ManifestRef: "s3://bucket/invalid/manifest.json",
+					PublishState: apiv1alpha2.CheckpointPublishStatePublished,
+				}
+			} else {
+				current.Status.Runtime.State = apiv1alpha2.RuntimePausing
+			}
+			require.NoError(t, reconciler.Status().Update(t.Context(), current))
+
+			current = getControllerSandbox(t, reconciler, sandbox.Name)
+			current.Generation++
+			tc.mutate(current)
+			require.NoError(t, reconciler.Update(t.Context(), current))
+
+			res, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+			require.NoError(t, err)
+			require.Positive(t, res.RequeueAfter)
+
+			blocked := getControllerSandbox(t, reconciler, sandbox.Name)
+			require.True(t, blocked.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, reasonInvalidResumeDeadline))
+			var readyMsg string
+			for _, cond := range blocked.Status.Conditions {
+				if cond.Type == apiv1alpha2.SandboxConditionReady {
+					readyMsg = cond.Message
+				}
+			}
+			require.Contains(t, readyMsg, tc.wantMsgSubstr)
+			require.NotEmpty(t, blocked.Annotations[lifecycle.AnnotationPause])
+
+			// Fixing spec.expireTime to a valid future deadline (for checkpointed cases) recovers cleanly.
+			if tc.withCheckpoint {
+				validFuture := metav1.NewTime(now.Add(2 * time.Hour))
+				blocked.Generation++
+				blocked.Spec.ExpireTime = &validFuture
+				require.NoError(t, reconciler.Update(t.Context(), blocked))
+				_, err = reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+				require.NoError(t, err)
+				resumed := getControllerSandbox(t, reconciler, sandbox.Name)
+				require.Equal(t, apiv1alpha2.RuntimeReady, resumed.Status.Runtime.State)
+				require.True(t, resumed.Spec.ExpireTime.Time.Equal(validFuture.Time))
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"reflect"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -18,6 +19,27 @@ import (
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+const reasonInvalidResumeDeadline = "InvalidResumeDeadline"
+
+type invalidDeclarativeResumeError struct {
+	err error
+}
+
+func (e *invalidDeclarativeResumeError) Error() string {
+	return e.err.Error()
+}
+
+func (e *invalidDeclarativeResumeError) Unwrap() error {
+	return e.err
+}
+
+func equalMetav1Time(a, b *metav1.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Time.Equal(b.Time)
+}
 
 func pauseLifecycleEligible(sandbox *apiv1alpha2.Sandbox) bool {
 	switch sandbox.Status.Runtime.State {
@@ -53,8 +75,17 @@ func (r *SandboxReconciler) reconcilePauseLifecycle(ctx context.Context, orchest
 		expectedPauseID = pause.ID
 	}
 	updated, err := r.commitPauseLifecycleUpdate(ctx, orchestrator, sandbox, needsPause, expectedPauseID)
-	if err != nil || updated == nil {
+	if err != nil {
+		var invalidErr *invalidDeclarativeResumeError
+		if errors.As(err, &invalidErr) {
+			if patchErr := r.surfaceInvalidDeclarativeResumeCondition(ctx, sandbox, invalidErr.Error()); patchErr != nil {
+				return patchErr
+			}
+		}
 		return err
+	}
+	if updated == nil {
+		return nil
 	}
 	newPause, _ := lifecycle.ReadPause(updated)
 	if err := r.patchStatus(ctx, updated, func(status *apiv1alpha2.SandboxStatus) {
@@ -80,7 +111,7 @@ func (r *SandboxReconciler) syncPausedExpireStatus(ctx context.Context, orchestr
 		return nil
 	}
 	if sandbox.Spec.State == apiv1alpha2.SandboxStatePaused && pause != nil &&
-		!reflect.DeepEqual(sandbox.Status.Runtime.PausedExpireTime, pause.PausedExpireTime) {
+		!equalMetav1Time(sandbox.Status.Runtime.PausedExpireTime, pause.PausedExpireTime) {
 		if err := r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
 			status.Runtime.PausedExpireTime = pause.PausedExpireTime.DeepCopy()
 		}); err != nil {
@@ -153,24 +184,42 @@ func (r *SandboxReconciler) preparePauseLifecycle(current *apiv1alpha2.Sandbox, 
 	return true, r.prepareDeclarativeResume(current, pause)
 }
 
+func (r *SandboxReconciler) surfaceInvalidDeclarativeResumeCondition(ctx context.Context, sandbox *apiv1alpha2.Sandbox, message string) error {
+	if sandbox.Status.ObservedGeneration == sandbox.Generation &&
+		sandbox.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, reasonInvalidResumeDeadline) {
+		for _, cond := range sandbox.Status.Conditions {
+			if cond.Type == apiv1alpha2.SandboxConditionReady && cond.Message == message {
+				return nil
+			}
+		}
+	}
+	return r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
+		setSandboxReadyCondition(status, sandbox.Generation, reasonInvalidResumeDeadline, message)
+		status.ObservedGeneration = sandbox.Generation
+	})
+}
+
 func (r *SandboxReconciler) prepareDeclarativeResume(current *apiv1alpha2.Sandbox, pause *lifecycle.PauseRecord) error {
 	var explicit *int64
-	if !reflect.DeepEqual(current.Spec.ExpireTime, pause.SpecExpireTime) {
+	if !equalMetav1Time(current.Spec.ExpireTime, pause.SpecExpireTime) {
 		if current.Spec.ExpireTime == nil {
-			return errors.New("explicit resume deadline must be a future timestamp")
+			return &invalidDeclarativeResumeError{err: errors.New("explicit resume deadline must be a future timestamp")}
 		}
 		value := current.Spec.ExpireTime.Unix()
 		explicit = &value
 	}
 	if current.Status.Runtime.Checkpoint == nil {
 		if explicit != nil {
-			return errors.New("explicit resume deadline requires a recorded checkpoint")
+			return &invalidDeclarativeResumeError{err: errors.New("explicit resume deadline requires a recorded checkpoint")}
 		}
 		lifecycle.CancelPreReleasePause(current)
 		return nil
 	}
 	deadline, err := lifecycle.ResumeDeadline(current, pause, explicit, r.now(), r.retentionConfig())
 	if err != nil {
+		if errors.Is(err, lifecycle.ErrInvalidResumeDeadline) {
+			return &invalidDeclarativeResumeError{err: err}
+		}
 		return err
 	}
 	return lifecycle.AcceptResume(current, pause, "", explicit, deadline)
