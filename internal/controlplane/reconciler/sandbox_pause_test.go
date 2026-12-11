@@ -61,11 +61,11 @@ func TestStablePausedSandboxScheduling(t *testing.T) {
 			clock:      now,
 		},
 		{
-			name:       "duration retention future deadline caps requeue at ReadyRequeueInterval",
-			retention:  &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Minute}},
+			name:       "duration retention future deadline caps requeue at PausedRequeueInterval",
+			retention:  &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 2 * time.Hour}},
 			expireTime: &pastRuntime,
 			clock:      now,
-			want:       ctrl.Result{RequeueAfter: ReadyRequeueInterval},
+			want:       ctrl.Result{RequeueAfter: PausedRequeueInterval},
 		},
 		{
 			name:      "duration retention imminent deadline wakes on exact remaining duration",
@@ -139,7 +139,7 @@ func TestPausedSandboxRechecksRetentionAfterWallClockJump(t *testing.T) {
 	request := requestFor(current.Name)
 	result, err := reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, result)
+	require.Equal(t, ctrl.Result{RequeueAfter: PausedRequeueInterval}, result)
 	require.Equal(t, current, getControllerSandbox(t, reconciler, current.Name))
 
 	// Run the scheduled recheck with the wall clock now past paused retention.
@@ -413,7 +413,7 @@ func TestPauseLocalConsumableFalseWaitsForSucceededBeforeRelease(t *testing.T) {
 
 	res, err = reconciler.Reconcile(context.Background(), requestFor(sandbox.Name))
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{RequeueAfter: ReadyRequeueInterval}, res)
+	require.Equal(t, ctrl.Result{RequeueAfter: PausedRequeueInterval}, res)
 }
 
 func TestReconcilePublishingPauseFailureAndPodLossModes(t *testing.T) {

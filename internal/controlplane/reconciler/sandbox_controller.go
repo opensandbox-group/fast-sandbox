@@ -34,6 +34,7 @@ const (
 	FinalizerName           = assignment.CleanupFinalizer
 	DefaultRequeueInterval  = 5 * time.Second
 	ReadyRequeueInterval    = 30 * time.Second
+	PausedRequeueInterval   = time.Hour
 	DeletionPollInterval    = time.Second
 	ObservationPollInterval = time.Second
 	// SandboxPlacementAffinityManifestRefIndex indexes Sandboxes carrying a
@@ -121,7 +122,7 @@ func (r *SandboxReconciler) reconcileActive(ctx context.Context, orchestrator *o
 				return r.reconcileExpiration(ctx, orchestrator, sandbox)
 			}
 			deadline := lifecycle.EffectiveExpiration(sandbox, r.retentionConfig())
-			return ctrl.Result{RequeueAfter: lifecycle.RequeueAfterForExpiration(deadline, r.now(), DefaultRequeueInterval)}, nil
+			return ctrl.Result{RequeueAfter: lifecycle.RequeueAfterForExpiration(deadline, r.now(), PausedRequeueInterval)}, nil
 		}
 		return ctrl.Result{}, err
 	}

@@ -567,7 +567,7 @@ func (r *SandboxReconciler) reconcilePause(ctx context.Context, orchestrator *or
 		// Recheck paused retention expiry against the wall clock, waking right
 		// on time for short retention windows.
 		if deadline := effectiveExpiration(sandbox, r.retentionConfig()); deadline != nil {
-			return ctrl.Result{RequeueAfter: lifecycle.RequeueAfterForExpiration(deadline, r.now(), ReadyRequeueInterval)}, nil
+			return ctrl.Result{RequeueAfter: lifecycle.RequeueAfterForExpiration(deadline, r.now(), PausedRequeueInterval)}, nil
 		}
 		return ctrl.Result{}, nil
 	case apiv1alpha2.RuntimePublishing:
