@@ -259,6 +259,13 @@ spec:
           value: /var/lib/fast-sandbox/firecracker
         - name: OVERLAYBD_CACHE_SIZE_GB
           value: "16"
+        # Downloads consume device-local disk outside the block cache budget.
+        - name: OVERLAYBD_DOWNLOAD_ENABLE
+          value: "false"
+        - name: OVERLAYBD_DOWNLOAD_DELAY
+          value: "300"
+        - name: OVERLAYBD_DOWNLOAD_MAX_MBPS
+          value: "100"
         # Warm pool: LOW=0 disables it. SIZE_GB must equal the template
         # rootfsSize in whole GiB (2Gi -> 2; default 30Gi -> 30): larger or
         # smaller values miss on every acquire. Keep LOW+HIGH within ublks_max

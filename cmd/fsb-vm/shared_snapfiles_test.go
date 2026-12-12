@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
@@ -394,7 +395,7 @@ func TestSharedSnapfilesBoundsIdleCache(t *testing.T) {
 		id := fmt.Sprintf("sandbox-%d", i)
 		state := &sandboxState{SandboxID: id, SnapfilesRef: "r.example/team/t:v1"}
 		require.NoError(t, os.MkdirAll(global.sandboxHome(id), 0750))
-		require.NoError(t, acquireSharedSnapfiles(context.Background(), client, global.sandboxHome(id), state, resolvedImage{Lowers: []lowerLayer{{Digest: id, Size: 1}}}, dockerConfig{}))
+		require.NoError(t, acquireSharedSnapfiles(context.Background(), client, global.sandboxHome(id), state, resolvedImage{Lowers: []lowerLayer{{Digest: digest.FromString(id).String(), Size: 1}}}, dockerConfig{}))
 		state.SharedSnapfiles = ""
 		require.NoError(t, writeState(global.sandboxHome(id), state))
 	}
@@ -615,6 +616,7 @@ func TestSharedSnapfilesMaterializesRootfsOnlyAndSkipsUblkdOnWarmCreates(t *test
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 
 	var adds, lists, deletes int
+	var downloaded string
 	var devices []ublkdDevice
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -623,6 +625,12 @@ func TestSharedSnapfilesMaterializesRootfsOnlyAndSkipsUblkdOnWarmCreates(t *test
 				Config string `json:"config"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			data, err := os.ReadFile(body.Config)
+			require.NoError(t, err)
+			var config OverlayBDBSConfig
+			require.NoError(t, json.Unmarshal(data, &config))
+			downloaded = filepath.Join(config.Lowers[0].Dir, "overlaybd.commit")
+			require.NoError(t, os.WriteFile(downloaded, []byte("downloaded"), 0600))
 			adds++
 			d := ublkdDevice{DevID: adds, Dev: fmt.Sprintf("/dev/ublkb%d", adds), Config: body.Config}
 			devices = append(devices, d)
@@ -641,6 +649,7 @@ func TestSharedSnapfilesMaterializesRootfsOnlyAndSkipsUblkdOnWarmCreates(t *test
 					break
 				}
 			}
+			require.FileExists(t, downloaded, "download data must remain until device release")
 			deletes++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -657,6 +666,8 @@ func TestSharedSnapfilesMaterializesRootfsOnlyAndSkipsUblkdOnWarmCreates(t *test
 	layout1 := newSandboxLayout(first.SandboxID)
 	require.NoError(t, claimSandbox(layout1, first.SandboxID))
 	require.NoError(t, acquireSharedSnapfiles(context.Background(), client, layout1.home, first, image, dockerConfig{}))
+
+	require.NoFileExists(t, downloaded, "materialization must reclaim downloads after releasing the device")
 
 	// Cold attach mounted once, materialized manifest+vault, and released the ublk device.
 	require.Equal(t, 1, adds)

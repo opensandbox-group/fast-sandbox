@@ -367,6 +367,7 @@ func materializeRootfsOnlySnapfiles(ctx context.Context, client *ublkdClient, ho
 	}
 	_ = os.Remove(configPath)
 	_ = os.RemoveAll(filepath.Join(home, ".local-blobs"))
+	_ = os.RemoveAll(filepath.Join(home, ".download-blobs"))
 	cached.Device = nil
 	if err := os.RemoveAll(state.MountPoint); err != nil {
 		_ = persist()
