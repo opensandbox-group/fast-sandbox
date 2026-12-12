@@ -203,6 +203,54 @@ func TestDefaultGuestReportingInitWiring(t *testing.T) {
 	}
 }
 
+func TestGuestInitPCIGateIsNativeOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		format  apiv1alpha2.ArtifactFormat
+		publish string
+		env     string
+		wantPCI bool
+	}{
+		{name: "native default MMIO", format: apiv1alpha2.ArtifactFormatNative},
+		{name: "native PCI opt-in", format: apiv1alpha2.ArtifactFormatNative, env: "1", wantPCI: true},
+		{name: "native explicit MMIO", format: apiv1alpha2.ArtifactFormatNative, env: "0"},
+		{name: "native nonnumeric value", format: apiv1alpha2.ArtifactFormatNative, env: "true"},
+		{name: "overlaybd stays MMIO", format: apiv1alpha2.ArtifactFormatOverlayBD, env: "1"},
+		{name: "OCI output stays MMIO", format: apiv1alpha2.ArtifactFormatNative, publish: "oci://example.test/image", env: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(nativePCIEnv, tc.env)
+			spec := apiv1alpha2.SandboxTemplateSpec{Output: apiv1alpha2.OutputSpec{Format: tc.format, Publish: tc.publish}}
+			enabled := nativePCIEnabled(spec)
+			if enabled != tc.wantPCI {
+				t.Fatalf("PCI enabled = %t; want %t", enabled, tc.wantPCI)
+			}
+			script := renderGuestInitWithControl(spec, true, "")
+			gate := strings.Index(script, "SANDBOX_STARTUP_FAILED expected virtio-blk root disk on PCI")
+			if (gate >= 0) != tc.wantPCI {
+				t.Fatalf("unexpected PCI gate presence for %s", tc.name)
+			}
+			hosts := strings.Index(script, `echo "127.0.0.1 sandbox" >> /etc/hosts`)
+			control := strings.Index(script, "setsid /usr/local/sbin/fsb-guest-control")
+			if hosts < 0 || control <= hosts || tc.wantPCI && !(hosts < gate && gate < control) {
+				t.Fatalf("unexpected init order: hosts %d, PCI gate %d, guest control %d", hosts, gate, control)
+			}
+			args, err := buildGuestBootArgs(spec, enabled)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(args, " pci=off ") == tc.wantPCI {
+				t.Fatalf("unexpected boot args: %s", args)
+			}
+			cmd := exec.Command("sh", "-n")
+			cmd.Stdin = strings.NewReader(script)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("invalid guest init: %v: %s", err, out)
+			}
+		})
+	}
+}
+
 func TestGuestInitEnsuresSandboxHostsEntry(t *testing.T) {
 	script := renderGuestInit(apiv1alpha2.SandboxTemplateSpec{})
 	const marker = "hostname sandbox\n"

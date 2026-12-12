@@ -603,6 +603,9 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
 				VM:   vmRef,
 				Slot: *slot,
 				Disk: directvm.DiskAttachment{Path: diskPath},
+				Boot: directvm.BootParameters{EngineMetadata: map[string]string{
+					EngineMetadataPCIEnabled: strconv.FormatBool(source.BootPCIEnabled),
+				}},
 			}, directvm.VMStateFiles{
 				StatePath:  vmstate,
 				MemoryPath: memory,

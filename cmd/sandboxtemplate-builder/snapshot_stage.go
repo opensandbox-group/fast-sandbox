@@ -155,7 +155,8 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 	bootSocket := filepath.Join(in.workdir, "boot.sock")
 	phaseStarted := time.Now()
 
-	bootArgs, err := buildGuestBootArgs(in.spec)
+	pciEnabled := nativePCIEnabled(in.spec)
+	bootArgs, err := buildGuestBootArgs(in.spec, pciEnabled)
 	if err != nil {
 		return nil, snapshotPhaseTimings{}, err
 	}
@@ -167,7 +168,7 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 	}
 	defer os.Remove(pinnedKernel)
 
-	vm, cpuTemplate, err := bootPreparationVM(bootSocket, bootLog, in.workdir, pinnedKernel, bootArgs, in.spec)
+	vm, cpuTemplate, err := bootPreparationVM(bootSocket, bootLog, in.workdir, pinnedKernel, bootArgs, in.spec, pciEnabled)
 	if err != nil {
 		klog.ErrorS(err, "snapshot stage phase failed", "phase", "boot", "durationMs", time.Since(phaseStarted).Milliseconds())
 		return nil, snapshotPhaseTimings{}, err
@@ -202,7 +203,7 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 		return nil, snapshotPhaseTimings{}, err
 	}
 	return vm, snapshotPhaseTimings{
-		PCIEnabled:        true,
+		PCIEnabled:        pciEnabled,
 		KernelSHA256:      kernelSHA256,
 		KernelCmdline:     bootArgs,
 		GuestControl:      control,
@@ -240,7 +241,7 @@ func captureAndValidateSnapshot(in snapshotStageInputs, vm *vmm, phases *snapsho
 	}
 	restoreLog := filepath.Join(in.workdir, "restore.console.log")
 	restoreSocket := filepath.Join(in.workdir, "restore.sock")
-	restored, err := startNativeVMM(restoreSocket, restoreLog, in.workdir)
+	restored, err := startNativeVMM(restoreSocket, restoreLog, in.workdir, phases.PCIEnabled)
 	if err != nil {
 		klog.ErrorS(err, "snapshot stage phase failed", "phase", "restore", "durationMs", time.Since(restoreStarted).Milliseconds())
 		return err
@@ -304,13 +305,17 @@ type vmm struct {
 	process *exec.Cmd
 }
 
-func startNativeVMM(socketPath, logPath, workdir string) (*vmm, error) {
+func startNativeVMM(socketPath, logPath, workdir string, pciEnabled bool) (*vmm, error) {
 	_ = os.Remove(socketPath)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
 		return nil, err
 	}
-	command := exec.Command(firecrackerBin, "--api-sock", socketPath, "--enable-pci")
+	args := []string{"--api-sock", socketPath}
+	if pciEnabled {
+		args = append(args, "--enable-pci")
+	}
+	command := exec.Command(firecrackerBin, args...)
 	command.Dir = workdir
 	command.Stdout = logFile
 	command.Stderr = logFile
@@ -350,10 +355,10 @@ func cpuTemplateForVendor(vendor string) string {
 
 // Try the vendor-native static CPU template first; if InstanceStart rejects it
 // on an unlisted CPU model, retry with raw host CPUID ("").
-func bootPreparationVM(socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec) (*vmm, string, error) {
+func bootPreparationVM(socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, pciEnabled bool) (*vmm, string, error) {
 	cpuVendor := artifacts.HostCPUIdentity().Vendor
 	cpuTemplate := cpuTemplateForVendor(cpuVendor)
-	vm, err := bootVMM(socket, logPath, workdir, kernel, bootArgs, spec, cpuTemplate)
+	vm, err := bootVMM(socket, logPath, workdir, kernel, bootArgs, spec, cpuTemplate, pciEnabled)
 	if err == nil {
 		return vm, cpuTemplate, nil
 	}
@@ -362,15 +367,15 @@ func bootPreparationVM(socket, logPath, workdir, kernel, bootArgs string, spec a
 	}
 	klog.InfoS("InstanceStart failed with pinned static CPU template; retrying with host CPUID",
 		"cpuTemplate", cpuTemplate, "cpuVendor", cpuVendor, "err", err)
-	vm, err = bootVMM(socket, logPath, workdir, kernel, bootArgs, spec, "")
+	vm, err = bootVMM(socket, logPath, workdir, kernel, bootArgs, spec, "", pciEnabled)
 	if err != nil {
 		return nil, "", err
 	}
 	return vm, "", nil
 }
 
-func bootVMM(socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, cpuTemplate string) (*vmm, error) {
-	vm, err := startNativeVMM(socket, logPath, workdir)
+func bootVMM(socket, logPath, workdir, kernel, bootArgs string, spec apiv1alpha2.SandboxTemplateSpec, cpuTemplate string, pciEnabled bool) (*vmm, error) {
+	vm, err := startNativeVMM(socket, logPath, workdir, pciEnabled)
 	if err != nil {
 		return nil, err
 	}
