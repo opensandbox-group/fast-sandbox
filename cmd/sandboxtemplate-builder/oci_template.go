@@ -189,7 +189,7 @@ func prepareFSBVMBuildArgs(
 	if err != nil || sizeQuantity.Sign() <= 0 {
 		return nil, fmt.Errorf("rootfsSize must be a positive resource quantity")
 	}
-	bootArgs, err := buildGuestBootArgs(spec)
+	bootArgs, err := buildGuestBootArgs(spec, false)
 	if err != nil {
 		return nil, err
 	}

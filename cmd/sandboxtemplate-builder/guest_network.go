@@ -72,9 +72,9 @@ func resolveBakedGuestNetworkFromCIDR(raw string) (bakedGuestNetwork, error) {
 	}, nil
 }
 
-func buildGuestBootArgs(spec apiv1alpha2.SandboxTemplateSpec) (string, error) {
+func buildGuestBootArgs(spec apiv1alpha2.SandboxTemplateSpec, pciEnabled bool) (string, error) {
 	args := "console=ttyS0 reboot=k panic=1"
-	if !nativePCIEnabled(spec) {
+	if !pciEnabled {
 		args += " pci=off"
 	}
 	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()

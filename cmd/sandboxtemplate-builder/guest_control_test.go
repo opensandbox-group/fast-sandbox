@@ -175,6 +175,10 @@ func TestNativeBootProvenanceRequiresProbeAndPinnedKernel(t *testing.T) {
 	require.Equal(t, phases.GuestControl, document.GuestControl)
 	require.Equal(t, phases.KernelSHA256, document.Kernel.SHA256)
 	require.Equal(t, phases.KernelCmdline, document.Kernel.Cmdline)
+	phases.PCIEnabled = false
+	phases.KernelCmdline = "pci=off root=/dev/vda rw"
+	require.NoError(t, applyNativeBootProvenance(&document, phases, kernel))
+	require.False(t, document.Machine.PCIEnabled)
 	require.NoError(t, os.WriteFile(kernel, []byte("replaced-kernel"), 0600))
 	require.ErrorContains(t, applyNativeBootProvenance(&document, phases, kernel), "changed")
 }

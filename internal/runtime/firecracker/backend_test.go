@@ -765,6 +765,8 @@ func TestFirecrackerBackendRootfsOnlyProvenanceAndPostResumeDigest(t *testing.T)
 	// Persisted meta.json must carry Host B's BootCompatibility.
 	persisted, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id.SandboxUID))
 	require.NoError(t, err)
+	assert.NotContains(t, launcher.lastArgs, "--enable-pci")
+	assert.False(t, persisted.BootPCIEnabled)
 	require.NotNil(t, persisted.BootCompatibility)
 	assert.Equal(t, "AuthenticAMD", persisted.BootCompatibility.Vendor)
 	assert.Equal(t, "AMD Runtime Host B", persisted.BootCompatibility.CPUModelName)
