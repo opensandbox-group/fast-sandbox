@@ -35,6 +35,12 @@ func (g *witness) readState() (state, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	// Full snapshots also restore the guest page cache and inode metadata.
+	// Read the marker from the backing disk on both sides of the snapshot.
+	syscall.Sync()
+	if err := os.WriteFile("/proc/sys/vm/drop_caches", []byte("3\n"), 0); err != nil {
+		return state{}, err
+	}
 	disk, err := os.ReadFile(markerPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return state{}, err
