@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,7 @@ import (
 	"fast-sandbox/internal/artifacts"
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	"fast-sandbox/internal/runtime/directvm"
 )
 
 func TestImageCachePathIsContentAddressed(t *testing.T) {
@@ -129,7 +131,8 @@ func TestGarbageCollectImages(t *testing.T) {
 	// The limit fits exactly the referenced image (6 bytes): everything
 	// unreferenced is evicted, hot last because it is the most frequently
 	// used.
-	removed, err := garbageCollectImages(root, 6, useCount)
+	var pins imageCachePins
+	removed, err := pins.garbageCollectImages(root, 6, useCount)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{unknown, cold, hot}, removed)
 	_, err = os.Stat(filepath.Join(root, imageCacheDir, used))
@@ -142,7 +145,7 @@ func TestGarbageCollectImages(t *testing.T) {
 	cold = seedImage("example.com/cold:v1")
 	unknown = seedImage("example.com/unknown:v1")
 	hot = seedImage("example.com/hot:v1")
-	removed, err = garbageCollectImages(root, 12, useCount)
+	removed, err = pins.garbageCollectImages(root, 12, useCount)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{unknown, cold}, removed)
 	_, err = os.Stat(filepath.Join(root, imageCacheDir, hot))
@@ -152,7 +155,7 @@ func TestGarbageCollectImages(t *testing.T) {
 	second, err := ensureSandboxDir(root, "sbx-2")
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(metaPath(second), []byte("{corrupt"), 0o600))
-	_, err = garbageCollectImages(root, 12, useCount)
+	_, err = pins.garbageCollectImages(root, 12, useCount)
 	require.Error(t, err)
 	_, err = os.Stat(filepath.Join(root, imageCacheDir, hot))
 	require.NoError(t, err, "collection must not remove anything when a state cannot be read")
@@ -161,7 +164,7 @@ func TestGarbageCollectImages(t *testing.T) {
 	// the lower-frequency one goes first.
 	require.NoError(t, removeSandboxDir(directory))
 	require.NoError(t, os.Remove(metaPath(second)))
-	removed, err = garbageCollectImages(root, 6, useCount)
+	removed, err = pins.garbageCollectImages(root, 6, useCount)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{used}, removed)
 	_, err = os.Stat(filepath.Join(root, imageCacheDir, hot))
@@ -193,7 +196,8 @@ func TestGarbageCollectImagesSkipsLinkedPublishingEntries(t *testing.T) {
 	// The limit (5 bytes) fits nothing: every evictable entry goes, but the
 	// linked entry is pinned even though it is unreferenced and has no
 	// recorded use.
-	removed, err := garbageCollectImages(root, 5, map[string]int64{})
+	var pins imageCachePins
+	removed, err := pins.garbageCollectImages(root, 5, map[string]int64{})
 	require.NoError(t, err)
 	require.Equal(t, []string{imageKey("example.com/plain:v1")}, removed)
 	_, err = os.Stat(publishingPath)
@@ -201,7 +205,7 @@ func TestGarbageCollectImagesSkipsLinkedPublishingEntries(t *testing.T) {
 
 	// Releasing staging (the post-publish cleanup) unpins the entry.
 	require.NoError(t, os.RemoveAll(staging))
-	removed, err = garbageCollectImages(root, 5, map[string]int64{})
+	removed, err = pins.garbageCollectImages(root, 5, map[string]int64{})
 	require.NoError(t, err)
 	require.Equal(t, []string{imageKey("publishing-tpl")}, removed)
 }
@@ -271,7 +275,8 @@ func TestRelinkCommittedCacheToStagingConcurrentPinsAndOptionalBundles(t *testin
 	// Releasing Task A must leave Task B's pin intact (nlink=2), so GC cannot evict.
 	require.NoError(t, os.RemoveAll(stagingA))
 	require.Equal(t, uint64(2), nlink(filepath.Join(cacheDir, rootfsImageName)))
-	removed, err := garbageCollectImages(root, 1, map[string]int64{})
+	var pins imageCachePins
+	removed, err := pins.garbageCollectImages(root, 1, map[string]int64{})
 	require.NoError(t, err)
 	require.Empty(t, removed, "cache entry still pinned by Task B must survive GC")
 
@@ -287,7 +292,7 @@ func TestRelinkCommittedCacheToStagingConcurrentPinsAndOptionalBundles(t *testin
 
 	// Releasing Task B drops nlink to 1, allowing GC to reclaim the entry.
 	require.NoError(t, os.RemoveAll(stagingB))
-	removed, err = garbageCollectImages(root, 1, map[string]int64{})
+	removed, err = pins.garbageCollectImages(root, 1, map[string]int64{})
 	require.NoError(t, err)
 	require.Equal(t, []string{imageKey(ref)}, removed)
 }
@@ -324,13 +329,92 @@ func TestGarbageCollectImagesPinsRestoreCheckpoint(t *testing.T) {
 
 	// The limit (6 bytes) fits only one entry: every unpinned entry goes,
 	// the pinned ones stay even though the cache remains over the limit.
-	removed, err := garbageCollectImages(root, 6, map[string]int64{})
+	var pins imageCachePins
+	removed, err := pins.garbageCollectImages(root, 6, map[string]int64{})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{other}, removed)
 	for _, pinned := range []string{template, checkpoint} {
 		_, err = os.Stat(filepath.Join(root, imageCacheDir, pinned))
 		require.NoError(t, err, "the template and the restore checkpoint of a live Sandbox must survive GC")
 	}
+}
+
+func TestImageGCStaleScanCannotEvictRestoreAfterPreparingCommit(t *testing.T) {
+	root, services := newDeliveryServices(t, nil, 0)
+	services.imageCacheLimitBytes = 1
+	store, err := NewFileInstanceStore(FileInstanceStoreConfig{StateRoot: root})
+	require.NoError(t, err)
+	restore := &fastletapi.RestoreSpec{
+		ManifestRef: "s3://bucket/checkpoint/manifest.json", ArtifactDigest: strings.Repeat("ab", 32),
+	}
+	ref := artifacts.CheckpointReference(restore.ArtifactDigest)
+	seedCachedRestoreSet(t, root, ref)
+	desired := fastletapi.SandboxDesiredSpec{Image: "template", Restore: restore}
+	id := testIdentity("resuming")
+
+	// Stop after candidate selection, before the final eviction check.
+	finish := services.imagePins.beginScan()
+	referenced, err := collectReferencedImageKeys(root)
+	require.NoError(t, err)
+	entries, _, err := collectEvictableImages(root, referenced, nil)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	release := services.pinBootSource(desired)
+	require.NoError(t, store.Commit(t.Context(), directvm.InstanceRecord{
+		Attempt: directvm.VMRef{Identity: id},
+		Config:  fastletapi.RuntimeSandboxConfig{Identity: id, Desired: desired},
+		Phase:   directvm.InstancePhasePreparing,
+		Source:  directvm.ArtifactRef{Ref: ref, Provider: ArtifactProviderNative},
+	}))
+	release()
+	evicted, err := services.imagePins.evictCachedImageIfUnpinned(root, entries[0].digest)
+	require.NoError(t, err)
+	require.False(t, evicted)
+	finish()
+
+	services.gcImageCache()
+	require.FileExists(t, cachedManifestPath(root, ref))
+	require.NoError(t, store.Forget(t.Context(), id))
+	services.gcImageCache()
+	require.NoFileExists(t, cachedManifestPath(root, ref))
+}
+
+func TestImageGCOnlyBlocksPinsForDigestBeingRemoved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var pins imageCachePins
+		finish := pins.beginRemoval("busy")
+		require.NotNil(t, finish)
+		acquired := make(chan struct{})
+		go func() {
+			defer pins.pin("busy")()
+			close(acquired)
+		}()
+		synctest.Wait()
+		select {
+		case <-acquired:
+			t.Fatal("pin acquired during removal")
+		default:
+		}
+		pins.pin("other")()
+		finish()
+		<-acquired
+	})
+}
+
+func TestImageGCOverlappingBootPins(t *testing.T) {
+	root, services := newDeliveryServices(t, nil, 0)
+	services.imageCacheLimitBytes = 1
+	desired := fastletapi.SandboxDesiredSpec{Image: deliveryTestImage}
+	seedCachedRestoreSet(t, root, desired.Image)
+	first := services.pinBootSource(desired)
+	second := services.pinBootSource(desired)
+	first()
+	services.gcImageCache()
+	require.FileExists(t, cachedManifestPath(root, desired.Image))
+	second()
+	services.gcImageCache()
+	require.NoFileExists(t, cachedManifestPath(root, desired.Image))
 }
 
 // TestImageGCLoopRunsIndependently verifies the cache GC is driven by its own

@@ -283,6 +283,7 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 
 	backend := coordinator.Backend()
 	backend.Capabilities.MemoryBalloon = newBalloonController(instanceStore, cfg.NewClient, vmmEngine.ResolveControlEndpoint)
+	backend.Capabilities.PinBootSource = services.pinBootSource
 
 	return AssembledBackend{
 		Backend: backend,
@@ -651,6 +652,7 @@ type firecrackerBackendServices struct {
 	imageCacheLimitBytes        int64
 	imageDeliveryAttemptTimeout time.Duration
 	imageDeliveryFailureWindow  time.Duration
+	imagePins                   imageCachePins
 
 	mu              sync.RWMutex
 	agentClient     AgentClient
@@ -785,7 +787,7 @@ func (s *firecrackerBackendServices) gcImageCache() {
 		useCount[digest] = uses
 	}
 	s.mu.RUnlock()
-	removed, err := garbageCollectImages(s.config.StateRoot, s.imageCacheLimitBytes, useCount)
+	removed, err := s.imagePins.garbageCollectImages(s.config.StateRoot, s.imageCacheLimitBytes, useCount)
 	if err != nil {
 		klog.V(2).InfoS("firecracker image cache GC skipped", "err", err)
 		return
@@ -841,6 +843,14 @@ func (s *firecrackerBackendServices) ListImages(_ context.Context) ([]string, er
 	return listCachedImages(s.config.StateRoot)
 }
 
+func (s *firecrackerBackendServices) pinBootSource(desired fastletapi.SandboxDesiredSpec) func() {
+	ref, err := resolveBootReference(desired)
+	if err != nil || isOCICheckpointOrTemplateRef(ref) {
+		return func() {}
+	}
+	return s.imagePins.pin(imageKey(ref))
+}
+
 func (s *firecrackerBackendServices) PullImage(ctx context.Context, image string) error {
 	if err := validateOCISupport(image); err != nil {
 		return err
@@ -848,6 +858,7 @@ func (s *firecrackerBackendServices) PullImage(ctx context.Context, image string
 	if strings.HasPrefix(image, ocitemplate.Prefix) {
 		return prewarmOCIWith(ctx, s.config.StateRoot, s.ociRoot, s.config.VMMDir, s.config.BinaryPath, image, s.registryProvider, s.runFSBVM)
 	}
+	defer s.imagePins.pin(imageKey(image))()
 	client, err := s.agentClientOrNil()
 	if err == nil && client != nil {
 		if _, err := client.PinImage(ctx, s.warmPullRequestID(image), image); err != nil {
@@ -961,14 +972,16 @@ func (s *firecrackerBackendServices) deliverReference(reference string, pin func
 	if entry.failedErr != nil && time.Since(entry.failedAt) < failureWindow {
 		return "", entry.failedErr
 	}
+	// The transfer can outlive every waiting Sandbox.
+	release := s.imagePins.pin(key)
 	entry.inFlight = true
 	entry.failedErr = nil
 	entry.failedAt = time.Time{}
-	go s.runDeliveryAttempt(reference, requireCommit, pin, entry)
+	go s.runDeliveryAttempt(reference, requireCommit, pin, entry, release)
 	return runtimecontract.ImageDelivering, nil
 }
 
-func (s *firecrackerBackendServices) runDeliveryAttempt(reference string, requireCommit bool, pin func(context.Context) error, entry *imageDelivery) {
+func (s *firecrackerBackendServices) runDeliveryAttempt(reference string, requireCommit bool, pin func(context.Context) error, entry *imageDelivery, release func()) {
 	timeout := s.imageDeliveryAttemptTimeout
 	if timeout <= 0 {
 		timeout = defaultImageDeliveryAttemptTimeout
@@ -983,6 +996,7 @@ func (s *firecrackerBackendServices) runDeliveryAttempt(reference string, requir
 			s.touchImage(reference)
 		}
 	}
+	release()
 	entry.mu.Lock()
 	entry.inFlight = false
 	if err == nil {

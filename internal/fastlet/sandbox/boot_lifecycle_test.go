@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,6 +104,53 @@ func waitForSandboxGone(t *testing.T, manager *SandboxManager, sandboxID string)
 			t.Fatalf("Sandbox %s was not removed within 5s", sandboxID)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type pinnedBootRuntime struct {
+	*asyncBootRuntime
+	pins atomic.Int32
+}
+
+func (r *pinnedBootRuntime) pin(desired fastletapi.SandboxDesiredSpec) func() {
+	if desired.Image == "img" {
+		r.pins.Add(1)
+		return func() { r.pins.Add(-1) }
+	}
+	return func() {}
+}
+
+func (r *pinnedBootRuntime) DeliverImage(ctx context.Context, image string) (ImageDeliveryStatus, error) {
+	if r.pins.Load() == 0 {
+		return "", errors.New("unprotected delivery")
+	}
+	return r.asyncBootRuntime.DeliverImage(ctx, image)
+}
+
+func (r *pinnedBootRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
+	if r.pins.Load() == 0 {
+		return nil, errors.New("unprotected boot")
+	}
+	return r.MockRuntime.EnsureSandbox(ctx, input)
+}
+
+func TestCreatePinsSourceAcrossDeliveryAndBoot(t *testing.T) {
+	for _, status := range []ImageDeliveryStatus{ImageDelivered, ImageDelivering} {
+		t.Run(string(status), func(t *testing.T) {
+			rt := &pinnedBootRuntime{asyncBootRuntime: newAsyncBootRuntime(status)}
+			manager := newTestSandboxManager(rt)
+			manager.caps.PinBootSource = rt.pin
+			_, err := ensureSandboxForTest(t.Context(), manager, runtimeSpecForTest("sb", "sb", "img"))
+			require.NoError(t, err)
+			if status == ImageDelivering {
+				require.Equal(t, int32(1), rt.pins.Load(), "parked worker must own a pin when create returns")
+				rt.setDeliverStatus(ImageDelivered)
+			}
+			waitForSandboxState(t, manager, "sb", func(s fastletapi.SandboxStatus) bool {
+				return s.Runtime.State == fastletapi.RuntimeStateReady
+			})
+			require.Eventually(t, func() bool { return rt.pins.Load() == 0 }, time.Second, time.Millisecond)
+		})
 	}
 }
 
