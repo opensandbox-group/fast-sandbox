@@ -124,7 +124,8 @@ type SandboxManager struct {
 	createDeletePending map[string]bool
 	// snapshots tracks in-memory snapshot tasks keyed by the SandboxSnapshot
 	// UID (snapshot.go). Tasks are ephemeral and never survive a restart.
-	snapshots map[string]*snapshotTask
+	snapshots    map[string]*snapshotTask
+	reclaimHooks MemoryReclaimHooks
 }
 
 // NewSandboxManagerWithBackend constructs a SandboxManager bound to an

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -101,6 +102,65 @@ type versionResponse struct {
 
 type instanceInfoResponse struct {
 	State string `json:"state"`
+}
+
+// BalloonConfigResponse mirrors GET /balloon.
+type BalloonConfigResponse struct {
+	AmountMiB             int  `json:"amount_mib"`
+	DeflateOnOOM          bool `json:"deflate_on_oom"`
+	StatsPollingIntervalS int  `json:"stats_polling_interval_s"`
+	FreePageReporting     bool `json:"free_page_reporting"`
+}
+
+// BalloonUpdateRequest mirrors PATCH /balloon.
+type BalloonUpdateRequest struct {
+	AmountMiB int `json:"amount_mib"`
+}
+
+// BalloonStatsUpdateRequest mirrors PATCH /balloon/statistics.
+type BalloonStatsUpdateRequest struct {
+	StatsPollingIntervalS int `json:"stats_polling_interval_s"`
+}
+
+// BalloonStatsResponse mirrors GET /balloon/statistics.
+type BalloonStatsResponse struct {
+	TargetPages     uint32 `json:"target_pages"`
+	ActualPages     uint32 `json:"actual_pages"`
+	TargetMiB       int    `json:"target_mib"`
+	ActualMiB       int    `json:"actual_mib"`
+	AvailableMemory uint64 `json:"available_memory"`
+	FreeMemory      uint64 `json:"free_memory"`
+	TotalMemory     uint64 `json:"total_memory"`
+	DiskCaches      uint64 `json:"disk_caches"`
+	OOMKill         uint64 `json:"oom_kill"`
+	AllocStall      uint64 `json:"alloc_stall"`
+}
+
+// APIError captures a non-2xx HTTP response from the Firecracker REST socket so
+// callers can distinguish 400/404 feature-absence errors from transport failures.
+type APIError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Status     string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("firecracker %s %s failed with %s: %s", e.Method, e.Path, e.Status, e.Body)
+}
+
+func isAPIStatus(err error, codes ...int) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	for _, code := range codes {
+		if apiErr.StatusCode == code {
+			return true
+		}
+	}
+	return false
 }
 
 // Client is a thin Firecracker REST API client over the per-Sandbox Unix
@@ -220,6 +280,38 @@ func (c *Client) VMState(ctx context.Context) (string, error) {
 	return response.State, nil
 }
 
+// GetBalloon reads the active virtio-balloon configuration (GET /balloon).
+func (c *Client) GetBalloon(ctx context.Context) (BalloonConfigResponse, error) {
+	var response BalloonConfigResponse
+	err := c.do(ctx, http.MethodGet, "/balloon", nil, &response)
+	return response, err
+}
+
+// UpdateBalloon sets the target balloon size in MiB (PATCH /balloon).
+func (c *Client) UpdateBalloon(ctx context.Context, amountMiB int) error {
+	if amountMiB < 0 {
+		return fmt.Errorf("%w: balloon amount_mib must be non-negative", ErrInvalidConfig)
+	}
+	return c.do(ctx, http.MethodPatch, "/balloon", BalloonUpdateRequest{AmountMiB: amountMiB}, nil)
+}
+
+// UpdateBalloonStatsInterval updates the statistics polling interval in seconds
+// (PATCH /balloon/statistics). Firecracker requires a non-zero interval when
+// stats were enabled at boot and rejects 0 <-> non-zero transitions.
+func (c *Client) UpdateBalloonStatsInterval(ctx context.Context, intervalSeconds int) error {
+	if intervalSeconds < 0 || intervalSeconds > 65535 {
+		return fmt.Errorf("%w: balloon stats_polling_interval_s must be in [0, 65535]", ErrInvalidConfig)
+	}
+	return c.do(ctx, http.MethodPatch, "/balloon/statistics", BalloonStatsUpdateRequest{StatsPollingIntervalS: intervalSeconds}, nil)
+}
+
+// GetBalloonStats reads the latest guest memory statistics (GET /balloon/statistics).
+func (c *Client) GetBalloonStats(ctx context.Context) (BalloonStatsResponse, error) {
+	var response BalloonStatsResponse
+	err := c.do(ctx, http.MethodGet, "/balloon/statistics", nil, &response)
+	return response, err
+}
+
 // do issues one request against the per-Sandbox VMM socket. Only GET /version
 // (the Inspect liveness probe) records a standalone CLIENT span; sub-millisecond
 // GET/PATCH calls are suppressed, and heavy snapshot load/dump calls are spanned
@@ -259,7 +351,13 @@ func (c *Client) do(ctx context.Context, method, path string, input, output any)
 		if readErr != nil {
 			return fmt.Errorf("firecracker %s %s failed with %s: %w", method, path, response.Status, readErr)
 		}
-		return fmt.Errorf("firecracker %s %s failed with %s: %s", method, path, response.Status, bytes.TrimSpace(payload))
+		return &APIError{
+			Method:     method,
+			Path:       path,
+			StatusCode: response.StatusCode,
+			Status:     response.Status,
+			Body:       string(bytes.TrimSpace(payload)),
+		}
 	}
 	if output == nil {
 		return nil

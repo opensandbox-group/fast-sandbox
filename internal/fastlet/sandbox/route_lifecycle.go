@@ -330,6 +330,7 @@ func (m *SandboxManager) observeRuntimeRecovery(ctx context.Context, identity fa
 	} else if restartDataPlane {
 		if wasRequired {
 			m.recordActionHook(ctx, metadata, actionapi.LifecycleHookRuntimeReady, 1)
+			m.scheduleRecoveredMemoryReclaim(identity.SandboxUID)
 		}
 		m.startDataPlaneReconcile(ctx, metadata, m.clock.Now())
 	}

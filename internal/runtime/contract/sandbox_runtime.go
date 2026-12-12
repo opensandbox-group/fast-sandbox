@@ -247,6 +247,7 @@ type Capabilities struct {
 	LiveRecovery            RecoveryReconciler
 	TerminalFailure         TerminalFailureHandler
 	AsyncReaper             AsyncRuntimeReaper
+	MemoryBalloon           MemoryBalloonController
 }
 
 // Backend is the configured runtime a Fastlet process assembles: the

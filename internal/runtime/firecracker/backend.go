@@ -281,8 +281,11 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		return closeErr
 	}
 
+	backend := coordinator.Backend()
+	backend.Capabilities.MemoryBalloon = newBalloonController(instanceStore, cfg.NewClient, vmmEngine.ResolveControlEndpoint)
+
 	return AssembledBackend{
-		Backend: coordinator.Backend(),
+		Backend: backend,
 		Probe:   services.probe,
 		Close:   closeFn,
 	}, nil

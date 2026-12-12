@@ -436,6 +436,14 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 
 	m.setSnapshotPhase(task, fastletapi.SnapshotPhaseCreating, "capturing sandbox artifacts")
 	identityCopy := task.identity
+	releaseReclaimOnPublishing, releaseReclaimFence, fenceErr := m.beginSnapshotReclaimFence(ctx, task)
+	if fenceErr != nil {
+		workerErr = fenceErr
+		m.finishSnapshotTaskWithReason(task, fastletapi.SnapshotPhaseFailed, "BalloonDeflateFailed", workerErr.Error())
+		return
+	}
+	defer releaseReclaimFence()
+
 	result, err := snapshotter.CreateSnapshot(ctx, &RuntimeSnapshotInput{
 		Mode: task.mode, Identity: &task.identity.Sandbox,
 		SnapshotIdentity: &identityCopy,
@@ -448,6 +456,7 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 		// staged set is complete: from that moment the task no longer
 		// touches the VM and the sandbox fence releases.
 		OnPublishing: func(info SnapshotPublishingInfo) {
+			releaseReclaimOnPublishing()
 			m.mu.Lock()
 			m.setSnapshotPhaseLocked(task, fastletapi.SnapshotPhasePublishing, "artifact set staged; publishing to the artifact store")
 			localConsumable := info.LocalConsumable &&

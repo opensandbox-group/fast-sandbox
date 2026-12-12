@@ -35,6 +35,7 @@ func (s *ControlServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/routes/{sandboxUID}/availability", s.setAvailability)
 	mux.HandleFunc("GET /v1/routes", s.snapshotRoutes)
 	mux.HandleFunc("GET /v1/routes/watch", s.watchRoutes)
+	mux.HandleFunc("GET /v1/activity/watch", s.watchActivity)
 	mux.HandleFunc("GET /readyz", func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusOK) })
 	return mux
 }
@@ -170,6 +171,34 @@ func (s *ControlServer) watchRoutes(writer http.ResponseWriter, request *http.Re
 	}
 }
 
+func (s *ControlServer) watchActivity(writer http.ResponseWriter, request *http.Request) {
+	flusher, ok := writer.(http.Flusher)
+	if !ok {
+		http.Error(writer, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	events, cancel := s.Store.SubscribeActivity()
+	defer cancel()
+	writer.Header().Set("Content-Type", "application/x-ndjson")
+	writer.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	encoder := json.NewEncoder(writer)
+	for {
+		select {
+		case <-request.Context().Done():
+			return
+		case event, open := <-events:
+			if !open {
+				return
+			}
+			if err := encoder.Encode(event); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
 func parseGeneration(request *http.Request) (int64, error) {
 	value, err := strconv.ParseInt(request.URL.Query().Get("routeGeneration"), 10, 64)
 	if err != nil || value <= 0 {
@@ -271,6 +300,37 @@ func (c *ControlClient) Watch(ctx context.Context, consume func(Event) error) er
 	scanner := bufio.NewScanner(response.Body)
 	for scanner.Scan() {
 		var event Event
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			return err
+		}
+		if err := consume(event); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+// WatchActivity streams coalesced inbound request activity events over the
+// proxy control UDS. Callers can inspect *ControlError for HTTP 404 to fall
+// back cleanly when paired with an older fastlet-proxy sidecar.
+func (c *ControlClient) WatchActivity(ctx context.Context, consume func(ActivityEvent) error) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://fastlet-proxy/v1/activity/watch", nil)
+	if err != nil {
+		return err
+	}
+	watchClient := *c.httpClient
+	watchClient.Timeout = 0
+	response, err := watchClient.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return &ControlError{StatusCode: response.StatusCode, Message: response.Status}
+	}
+	scanner := bufio.NewScanner(response.Body)
+	for scanner.Scan() {
+		var event ActivityEvent
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
 			return err
 		}

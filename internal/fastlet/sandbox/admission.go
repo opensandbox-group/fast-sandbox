@@ -846,6 +846,7 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	if err != nil {
 		return err
 	}
+	m.reconcileRecoveredMemoryReclaim(ctx, recovered)
 	pendingInfra, err := m.recoverProxyRoutes(ctx, recovered)
 	if err != nil {
 		return err

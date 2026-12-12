@@ -363,3 +363,38 @@ type SnapshotPublishRecoverer interface {
 type SnapshotPinObserver interface {
 	HasRetainedPublishingPin(snapshotID string) bool
 }
+
+// BalloonConfig describes the active virtio-balloon configuration of a running
+// Sandbox runtime.
+type BalloonConfig struct {
+	AmountMiB             int
+	DeflateOnOOM          bool
+	StatsPollingIntervalS int
+	FreePageReporting     bool
+}
+
+// BalloonStats holds guest memory statistics reported by a running Sandbox's
+// virtio-balloon device.
+type BalloonStats struct {
+	TargetPages          uint32
+	ActualPages          uint32
+	TargetMiB            int
+	ActualMiB            int
+	AvailableMemoryBytes uint64
+	FreeMemoryBytes      uint64
+	TotalMemoryBytes     uint64
+	DiskCachesBytes      uint64
+	OOMKill              uint64
+	AllocStall           uint64
+}
+
+// MemoryBalloonController is the optional runtime extension for host-driven
+// soft memory reclamation via virtio-balloon. Runtimes without a balloon device
+// do not implement it; per-instance unsupported templates return
+// ErrBalloonUnsupported or ErrBalloonStatsDisabled.
+type MemoryBalloonController interface {
+	GetBalloonConfig(ctx context.Context, sandboxID string) (BalloonConfig, error)
+	UpdateBalloon(ctx context.Context, sandboxID string, amountMiB int) error
+	UpdateBalloonStatsInterval(ctx context.Context, sandboxID string, intervalSeconds int) error
+	GetBalloonStats(ctx context.Context, sandboxID string) (BalloonStats, error)
+}

@@ -951,7 +951,7 @@ func TestConfigureBuildVMInstallsBalloonAndEntropyBeforeBoot(t *testing.T) {
 			require.Equal(t, map[string]any{
 				"amount_mib":               float64(0),
 				"deflate_on_oom":           true,
-				"stats_polling_interval_s": float64(0),
+				"stats_polling_interval_s": float64(firecrackerconfig.DefaultBalloonStatsIdleIntervalSeconds),
 				"free_page_reporting":      true,
 			}, balloon)
 			require.Equal(t, map[string]any{}, entropy)
