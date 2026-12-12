@@ -37,6 +37,13 @@ type imageBootWorker struct {
 	cancel   context.CancelFunc
 }
 
+func (m *SandboxManager) pinBootSource(desired fastletapi.SandboxDesiredSpec) func() {
+	if m.caps.PinBootSource != nil {
+		return m.caps.PinBootSource(desired)
+	}
+	return func() {}
+}
+
 // deliveryForCreate selects the asynchronous artifact-delivery path of one
 // create/resume: a Sandbox carrying Restore is delivered as a checkpoint set
 // (manifestRef + digest), everything else as an image. It reports false when
@@ -133,7 +140,10 @@ func (m *SandboxManager) startImageBootWorker(ctx context.Context, metadata *San
 	reqCopy := *req
 	reqCopy.ActionBindings = append([]fastletapi.ActionBindingInput(nil), req.ActionBindings...)
 	inputCopy := *input
+	// Acquire before spawning so the create call cannot drop its pin first.
+	release := m.pinBootSource(inputCopy.Sandbox.Desired)
 	go func() {
+		defer release()
 		defer cancel()
 		m.runImageBootWorker(ctx, metadata, &reqCopy, &inputCopy, started)
 	}()

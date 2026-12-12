@@ -248,6 +248,10 @@ type Capabilities struct {
 	TerminalFailure         TerminalFailureHandler
 	AsyncReaper             AsyncRuntimeReaper
 	MemoryBalloon           MemoryBalloonController
+
+	// PinBootSource protects local boot inputs from eviction across delivery
+	// and EnsureSandbox. Each caller must release its pin on every exit.
+	PinBootSource func(fastletapi.SandboxDesiredSpec) func()
 }
 
 // Backend is the configured runtime a Fastlet process assembles: the
