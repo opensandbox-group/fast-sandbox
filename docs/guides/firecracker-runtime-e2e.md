@@ -93,7 +93,7 @@ its own fresh snapshot; other cases reuse the shared golden snapshot set:
 
 ## Native publishing recovery
 
-`TestNativePublishingRecoveryE2E` uses a real Firecracker guest, runtime-agent Unix RPCs, and a local HTTP object-store fixture. It delays upload completion, reconstructs the Fastlet manager and backend with the same Pod UID, forces cache GC with an evictable canary, and restores the still-local checkpoint. A guest process holds a random marker in RAM and on disk; both markers and its boot ID must survive. After uploads resume, each manifest-listed artifact and the manifest digest are verified.
+`TestNativePublishingRecoveryE2E` uses a real Firecracker guest, runtime-agent Unix RPCs, and a local HTTP object-store fixture. It delays upload completion, reconstructs the Fastlet manager and backend with the same Pod UID, forces cache GC with an evictable canary, and restores the still-local checkpoint. Before reading the marker, the guest syncs its filesystem and drops its page, dentry, and inode caches. The test checks both copies of the marker (RAM and disk) and the guest boot ID across restore. After uploads resume, each manifest-listed artifact and the manifest digest are verified.
 
 The fixture covers manager shutdown and startup recovery in one process. It waits for the old publisher to exit before reopening the backend. Restore uses the Fastlet API directly, so the publication remains active; FastPath's public Resume additionally consumes and cancels the checkpoint upload.
 
