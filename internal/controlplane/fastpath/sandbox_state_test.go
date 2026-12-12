@@ -499,6 +499,61 @@ func TestResumeSandboxPublishingPrecheckAndErrorMapping(t *testing.T) {
 	require.Equal(t, "fastlet-other", persistedPub.Status.Placement.FastletName)
 }
 
+func TestResumeSandboxReplayCannotCancelNewPauseDuringCapture(t *testing.T) {
+	server, _, _, fastlet := newV2Server(t)
+	_, err := server.CreateSandbox(t.Context(), createRequest("re-pause"))
+	require.NoError(t, err)
+	ref := expectedReference("re-pause", "default")
+	fastlet.createSnapFn = succeededCheckpointFn("first")
+	first, err := server.PauseSandbox(t.Context(), &fastpathv2.PauseSandboxRequest{Sandbox: ref})
+	require.NoError(t, err)
+	resume := &fastpathv2.ResumeSandboxRequest{
+		RequestId:            "resume-first",
+		Sandbox:              ref,
+		ExpectedCheckpointId: first.Sandbox.GetCheckpoint().GetCheckpointId(),
+	}
+	require.NotEmpty(t, resume.ExpectedCheckpointId)
+	_, err = server.ResumeSandbox(t.Context(), resume)
+	require.NoError(t, err)
+
+	// Replay after the new pause is accepted but before its checkpoint is recorded.
+	var replayErr error
+	fastlet.createSnapFn = func(req *fastletapi.CreateSnapshotRequest) (*fastletapi.CreateSnapshotResponse, error) {
+		_, replayErr = server.ResumeSandbox(t.Context(), resume)
+		return succeededCheckpointFn("second")(req)
+	}
+	second, err := server.PauseSandbox(t.Context(), &fastpathv2.PauseSandboxRequest{Sandbox: ref})
+	require.Equal(t, codes.Aborted, status.Code(replayErr), "second pause returned %v", err)
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_PAUSED, second.Sandbox.State)
+	require.Equal(t, "sha256:second", second.Sandbox.GetCheckpoint().GetArtifactDigest())
+}
+
+func TestResumeCommitRechecksExpectedCheckpoint(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	current := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pause-in-progress", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStatePaused},
+	}
+	current.Status.Runtime.State = apiv1alpha2.RuntimeReady
+	require.NoError(t, k8sClient.Create(t.Context(), current))
+
+	// The initial read saw a matching checkpoint, but a new pause won the race to commit.
+	initial := current.DeepCopy()
+	initial.Status.Runtime.State = apiv1alpha2.RuntimePausing
+	initial.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{CheckpointID: "previous"}
+	_, err := server.commitResumeSandbox(t.Context(), initial, &fastpathv2.ResumeSandboxRequest{
+		Sandbox:              expectedReference(initial.Name, initial.Namespace),
+		ExpectedCheckpointId: "previous",
+	})
+	require.Equal(t, codes.Aborted, status.Code(err))
+
+	var persisted apiv1alpha2.Sandbox
+	key := types.NamespacedName{Namespace: current.Namespace, Name: current.Name}
+	require.NoError(t, k8sClient.Get(t.Context(), key, &persisted))
+	require.Equal(t, current.ResourceVersion, persisted.ResourceVersion)
+}
+
 func TestPauseSandboxAbortsWithoutReleasingVMOnConcurrentResume(t *testing.T) {
 	server, k8sClient, _, fastlet := newV2Server(t)
 	created, err := server.CreateSandbox(context.Background(), createRequest("sandbox-cancel-pause"))

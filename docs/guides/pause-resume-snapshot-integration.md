@@ -131,7 +131,7 @@ ResumeSandbox(
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `expected_checkpoint_id` | Recommended | Fences the resume against a re-pause that happened between your `PauseSandbox`/`GetSandbox` and this call; mismatch returns `Aborted`. |
+| `expected_checkpoint_id` | Recommended | Protects against a new pause after `PauseSandbox` or `GetSandbox`. A mismatch returns `Aborted`, including while the new pause is still capturing its checkpoint. |
 | `expected_generation`, `expected_uid` | Optional | Same CAS fences as pause. |
 | `expires_at_unix_seconds` | Optional | Exact future Unix timestamp (`> now`) committed atomically with `spec.state=Running`. Omission keeps unlimited Sandboxes unlimited and otherwise assigns `now + --default-resume-timeout` (default `30m`). Explicit `0` or past timestamps return `InvalidArgument`; replaying an accepted resume with the same `request_id` idempotently returns the original deadline. |
 
@@ -145,7 +145,7 @@ Rejection codes:
 | `FailedPrecondition` | Paused retention has expired, the Sandbox is `Failed` (including `CheckpointPublishLost`), `Stopped`, or `Stopping`, or is `Paused`/`Publishing` with **no** recorded checkpoint (use `resetRevision` to start a fresh instance), an explicit `expires_at_unix_seconds` was sent without a recorded checkpoint, the Sandbox is being deleted, a `Publishing` checkpoint's producing Fastlet is gone/replaced (`AffinityFastletGone`), incompatible (`AffinityFastletIncompatible`), or reports `LocalArtifactUnavailable`, or a terminal Sandbox Action failed |
 | `Aborted` | Fence mismatches, including `expected_checkpoint_id`, `expected_generation`, or `expected_uid` |
 | `DeadlineExceeded` / `Canceled` | Caller context expired before restore completed; if `spec.state=Running` and the assignment were already committed, the controller finishes convergence asynchronously |
-| — | Resuming a Sandbox that is already `Running` (including an idempotent `request_id` replay of an accepted resume, or one whose pause is still converging before release) is an idempotent success; before the runtime is released it simply cancels the pause |
+| — | Replaying an accepted resume while the Sandbox is `Running` is idempotent. To cancel a pause before its checkpoint is recorded, omit `expected_checkpoint_id` and `expires_at_unix_seconds`. |
 
 When `ResumeSandbox` returns `RUNTIME_STATE_READY`, the Sandbox is immediately ready to serve (skip polling). When it returns `RUNTIME_STATE_RESUMING` (for example, a cold cross-host restore pulling remote artifacts), observe completion via `GetSandbox`:
 
@@ -317,7 +317,7 @@ Observed runtime states and their meaning:
 | --- | --- |
 | `Unknown` / `Pending` / `Creating` | No observation yet / runtime queued / runtime starting |
 | `Ready` | Running and serving; the only state that accepts snapshots and enters the pause window |
-| `Pausing` | Checkpoint window (local dump/pack, plus upload on non-local paths). The runtime still serves until persisted and is **not resumable**; resuming here just cancels the pause |
+| `Pausing` | Checkpoint capture or runtime release is in progress. Before the checkpoint is recorded, a resume without a checkpoint ID or deadline cancels the pause. |
 | `Publishing` | Checkpoint locally pinned on the producing Fastlet, source runtime and assignment released (zero Fastlet compute capacity), background remote upload in progress (OCI or Native/S3). Resumable immediately via hard affinity to the producing Fastlet, but not yet remote-durable; `GetSandbox` serves the CRD projection |
 | `Paused` | Checkpoint remote-durable in the store, runtime and assignment released, zero Fastlet capacity. Resumable on any eligible Fastlet (preferring the producing Fastlet); `GetSandbox` serves the CRD projection |
 | `Resuming` | A runtime is materializing from the checkpoint; `data_plane=PENDING`, old routes are already invalid. For `Publishing` checkpoints, retryable obstructions surface `Ready=False` reasons `AffinityFastletFull` or `AffinityFastletUnavailable` without drifting |
