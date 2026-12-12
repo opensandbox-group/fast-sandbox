@@ -18,6 +18,33 @@ import (
 	"fast-sandbox/internal/guestnetwork"
 )
 
+func TestNativeVMMStartsWithSelectedTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pci  bool
+	}{{"MMIO", false}, {"PCI", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stub := filepath.Join(dir, "firecracker")
+			require.NoError(t, os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > args\ntouch \"$2\"\n"), 0755))
+			original := firecrackerBin
+			firecrackerBin = stub
+			t.Cleanup(func() { firecrackerBin = original })
+			socket := filepath.Join(dir, "api.sock")
+			vm, err := startNativeVMM(socket, filepath.Join(dir, "console"), dir, tc.pci)
+			require.NoError(t, err)
+			defer vm.stop()
+			args, err := os.ReadFile(filepath.Join(dir, "args"))
+			require.NoError(t, err)
+			want := []string{"--api-sock", socket}
+			if tc.pci {
+				want = append(want, "--enable-pci")
+			}
+			require.Equal(t, want, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"))
+		})
+	}
+}
+
 func TestEnsureBuildTapSetsGatewayMACBeforeLinkUp(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "ip.log")
@@ -268,6 +295,9 @@ func testNativeSnapshotStage(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode)
 	require.NotEmpty(t, phases.GuestControl.HelperVersion)
 	require.NotEmpty(t, phases.KernelSHA256)
 	require.Contains(t, phases.KernelCmdline, "root=/dev/vda")
+	wantPCI := os.Getenv(nativePCIEnv) == "1"
+	require.Equal(t, wantPCI, phases.PCIEnabled)
+	require.Equal(t, !wantPCI, strings.Contains(phases.KernelCmdline, "pci=off"))
 	if mode == apiv1alpha2.SandboxSnapshotModeRootfsOnly {
 		after, err := artifacts.FileEntry(rootfs, map[string]string{})
 		require.NoError(t, err)

@@ -373,6 +373,7 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	// Seed a native RootfsOnly image into local cache.
 	baseImage := "e2e-app:rootfs"
 	rootfsManifest := testBootManifestDoc(t, true, nil)
+	rootfsManifest["machine"].(map[string]any)["pciEnabled"] = true
 	rootfsManifest["guestControl"] = map[string]any{
 		"protocol":      guestcontrol.Protocol,
 		"transport":     "vsock",
@@ -482,6 +483,12 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, runtimecontract.ObservationRunningVerified, created.Observation.State)
 	assert.Greater(t, created.PID, 0)
+	require.Contains(t, launcher1.lastArgs, "--enable-pci")
+	booted, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id1.SandboxUID))
+	require.NoError(t, err)
+	require.True(t, booted.BootPCIEnabled)
+	require.NotNil(t, booted.BootMachine)
+	require.Equal(t, booted.BootPCIEnabled, booted.BootMachine.PCIEnabled)
 
 	// 2. InspectSandbox confirms verified running.
 	inspected, err := rt.InspectSandbox(ctx, id1)
@@ -555,6 +562,7 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, runtimecontract.ObservationRunningVerified, resumed.Observation.State)
+	require.Contains(t, launcher1.lastArgs, "--enable-pci")
 
 	// 7. Seed a legacy meta.json (no Direct envelope) for a second running VM,
 	// then simulate a same-Pod Fastlet restart and run Recover.
@@ -757,6 +765,8 @@ func TestFirecrackerBackendRootfsOnlyProvenanceAndPostResumeDigest(t *testing.T)
 	// Persisted meta.json must carry Host B's BootCompatibility.
 	persisted, err := loadState(filepath.Join(stateRoot, sandboxStateDir, id.SandboxUID))
 	require.NoError(t, err)
+	assert.NotContains(t, launcher.lastArgs, "--enable-pci")
+	assert.False(t, persisted.BootPCIEnabled)
 	require.NotNil(t, persisted.BootCompatibility)
 	assert.Equal(t, "AuthenticAMD", persisted.BootCompatibility.Vendor)
 	assert.Equal(t, "AMD Runtime Host B", persisted.BootCompatibility.CPUModelName)

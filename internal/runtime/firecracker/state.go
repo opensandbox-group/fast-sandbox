@@ -56,6 +56,7 @@ const (
 // directvm.InstanceRecord extension while top-level fields stay populated for
 // backward-compatible readers (such as image GC and in-place Pod upgrades).
 type SandboxState struct {
+	BootPCIEnabled    bool                                `json:"bootPCIEnabled,omitempty"`
 	BootRecoveryError string                              `json:"bootRecoveryError,omitempty"`
 	BootMachine       *artifacts.VMMachine                `json:"bootMachine,omitempty"`
 	VMM               *firecrackervmm.Selection           `json:"vmm,omitempty"`

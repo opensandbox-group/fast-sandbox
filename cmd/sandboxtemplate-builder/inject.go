@@ -431,6 +431,18 @@ func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bo
 `
 		workdirCommand = shellQuote(cd + " || exit 1; ")
 	}
+	var pciCheck string
+	if nativePCIEnabled(spec) {
+		pciCheck = `
+disk=/sys/class/block/vda/device
+if ! [ -w /sys/bus/pci/rescan ] ||
+   ! [ "$disk/driver" -ef /sys/bus/virtio/drivers/virtio_blk ] ||
+   ! [ "$disk/../driver" -ef /sys/bus/pci/drivers/virtio-pci ]; then
+  echo "` + startupFailedMarker + ` expected virtio-blk root disk on PCI"
+  exit 1
+fi
+`
+	}
 	var readiness []string
 	if spec.Readiness.Probe != "" {
 		readiness = append(readiness, "READINESS_PROBE="+shellQuote(spec.Readiness.Probe))
@@ -468,7 +480,7 @@ mountpoint -q /tmp || mount -t tmpfs tmpfs /tmp
 exec </dev/console >/dev/console 2>&1
 hostname sandbox
 grep -Eq '^[[:space:]]*[^#].*[[:space:]]sandbox([[:space:]]|$)' /etc/hosts 2>/dev/null || echo "127.0.0.1 sandbox" >> /etc/hosts
-` + firecrackerconfig.RenderFreePageReportingCheck() + controlStart + `
+` + pciCheck + firecrackerconfig.RenderFreePageReportingCheck() + controlStart + `
 [ -f /etc/sandbox-init.env ] && . /etc/sandbox-init.env
 ` + workdirStart + `if [ -x /opt/opensandbox/bootstrap.sh ]; then
   # Pass entrypoint as BOOTSTRAP_CMD: bootstrap.sh stops execd on exit, and its

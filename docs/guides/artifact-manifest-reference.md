@@ -30,6 +30,10 @@
 
 CPU count is a positive integer; memory and disk capacity are positive integer MiB, recorded exactly once. The rootfs drive path is `rootfs.dev` for fsb-vm/OCI and `rootfs.img` for native snapshots, matching the relative path baked into vmstate. `rootfsDriveID` records the logical device ID. `kernel.version`, CPU architecture and a known Firecracker version are required. `cpuTemplate=none` requires a resolved vendor/family/model/stepping identity; `T2` and `T2A` use the supported Firecracker-version allowlists. Restore validates architecture and CPU compatibility; the independent CLI's `--force` only downgrades VMM version mismatches.
 
+Native templates default to MMIO (`pci=off`). To opt in to PCI, set `FSB_NATIVE_PCI_ENABLED=1` in the `sandboxtemplate-builder` process environment. Guest environment variables have no effect on this setting. For opted-in builds, the builder starts Firecracker with `--enable-pci` for cold boot and Full snapshot validation. Guest init checks that the PCI bus can be rescanned and that the root disk binds to the virtio block and PCI drivers. The builder records `machine.pciEnabled: true`. Fastlet selects the transport from the manifest and preserves it in snapshots and pause checkpoints. A missing or false field selects MMIO. Changing the builder environment affects only new builds. OCI templates always use MMIO.
+
+For a staged rollout, deploy PCI-aware Fastlets first and publish the PCI build under a separate template tag. For RootfsOnly templates, verify that each node’s boot kernel supports PCI and virtio-pci.
+
 The fixed OCI snapshot paths are `/vmstate.bin`, `/memfile` and `/manifest.json`. Native object storage publishes `rootfs.ext4`, `vmstate.snap`, `memory.snap`, `manifest.json` and `SHA256SUMS`. VM state and memory reside in those binary files, not in the JSON document.
 
 ## Complete annotated reference
@@ -43,6 +47,7 @@ All current fields are shown below using a native/S3 checkpoint. Values are illu
   "schemaVersion": 1,
   "runtime": "firecracker",
   "machine": { // Captured VM configuration.
+    "pciEnabled": true, // Optional. Omitted for MMIO.
     "vcpuCount": 2,
     "memoryMiB": 1024,
     "rootfsSizeMiB": 20480, // Virtual capacity, not compressed layer size.

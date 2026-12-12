@@ -38,6 +38,7 @@ const (
 	EngineMetadataVMMVersion        = "firecracker.vmm.version"
 	EngineMetadataVMMBinaryPath     = "firecracker.vmm.binaryPath"
 	EngineMetadataVMMJailerPath     = "firecracker.vmm.jailerPath"
+	EngineMetadataPCIEnabled        = "firecracker.pciEnabled"
 	EngineMetadataDirtyPagesTracked = "firecracker.dirtyPagesTracked"
 	EngineMetadataOCIHome           = "firecracker.oci.home"
 	EngineMetadataSourceRef         = "firecracker.sourceRef"
