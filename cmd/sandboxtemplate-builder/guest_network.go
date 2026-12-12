@@ -22,8 +22,10 @@ const (
 	bakedGuestNetmask = "255.255.255.0"
 	bakedGuestMTU     = 1500
 
-	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()
-	// callers (e.g. execd) do not block after restore.
+	// Trust CPU entropy during the bake boot so getrandom callers can initialize.
+	// BuildBoot also attaches virtio-rng. Neither this boot argument nor an
+	// initialized CRNG in the snapshot guarantees reseeding before restored
+	// applications run; VMGenID notification processing is asynchronous.
 	baseGuestBootArgs = "console=ttyS0 reboot=k panic=1 pci=off nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
 )
 
