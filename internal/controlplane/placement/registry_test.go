@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -299,27 +300,75 @@ func TestResourceSchedulabilityAppliesRejectionCooldownToEveryConsumer(t *testin
 	))
 }
 
-func TestTopKPropagatesFreshNodeMemoryPressureAcrossFastlets(t *testing.T) {
-	registry := NewInMemoryRegistry()
-	pressured := resourceAwareFastlet("pressured", 0, fastletapi.AdmissionStateBlocked, 2)
-	pressured.Admission.Resources.Reason = fastletapi.AdmissionReasonHostMemoryPressure
-	pressured.ResourceReceivedAt = registryNow
-	require.True(t, HasFreshHostMemoryPressure(pressured, registryNow, DefaultObservationStaleAfter))
-	legacy := pressured
-	legacy.Admission = cloneAdmission(pressured.Admission)
-	legacy.Admission.Resources.Reason = fastletapi.AdmissionReasonNodeMemoryPressure
-	require.True(t, HasFreshHostMemoryPressure(legacy, registryNow, DefaultObservationStaleAfter),
-		"rolling upgrades must preserve the previous wire reason")
-	sameNodeOpen := resourceAwareFastlet("same-node-open", 0, fastletapi.AdmissionStateOpen, 2)
-	otherNodeOpen := resourceAwareFastlet("other-node-open", 0, fastletapi.AdmissionStateOpen, 2)
-	otherNodeOpen.NodeName = "node-b"
-	for _, info := range []FastletInfo{pressured, sameNodeOpen, otherNodeOpen} {
-		seedFastlet(t, registry, info)
-	}
+func TestTopKPropagatesFreshHostMemoryPressureAcrossPools(t *testing.T) {
+	for _, reason := range []fastletapi.AdmissionReason{
+		fastletapi.AdmissionReasonHostMemoryPressure,
+		fastletapi.AdmissionReasonNodeMemoryPressure,
+	} {
+		t.Run(string(reason), func(t *testing.T) {
+			registry := NewInMemoryRegistry()
+			pressured := resourceAwareFastlet("pressured", 0, fastletapi.AdmissionStateBlocked, 2)
+			pressured.PoolName = "pool-b"
+			pressured.PodReady = false
+			pressured.Admission.Resources.Reason = reason
+			sameNodeOpen := resourceAwareFastlet("same-node-open", 0, fastletapi.AdmissionStateOpen, 2, "alpine:latest")
+			otherNodeOpen := resourceAwareFastlet("other-node-open", 0, fastletapi.AdmissionStateOpen, 2)
+			otherNodeOpen.NodeName = "node-b"
+			for _, info := range []FastletInfo{pressured, sameNodeOpen, otherNodeOpen} {
+				seedFastlet(t, registry, info)
+			}
 
-	selected := registry.TopK(resourceAwareCandidate("alpine:latest"), 10)
-	require.Len(t, selected, 1)
-	require.Equal(t, FastletID("other-node-open"), selected[0].ID)
+			request := resourceAwareCandidate("alpine:latest")
+			request.Affinity = FastletAffinity{Mode: AffinityPreferred, FastletName: sameNodeOpen.PodName, PodUID: sameNodeOpen.PodUID}
+			selected := registry.TopK(request, 10)
+			require.Len(t, selected, 1)
+			require.Equal(t, otherNodeOpen.ID, selected[0].ID)
+
+			request.ResourceMode = apiv1alpha2.SandboxResourceModeLegacySlot
+			selected = registry.TopK(request, 1)
+			require.Len(t, selected, 1)
+			require.Equal(t, sameNodeOpen.ID, selected[0].ID)
+		})
+	}
+}
+
+func TestResourceBlockedNodesObservationBoundaries(t *testing.T) {
+	cutoff := registryNow.Add(-DefaultObservationStaleAfter)
+	stale := cutoff.Add(-time.Nanosecond)
+	for _, tc := range []struct {
+		name    string
+		change  func(*FastletInfo)
+		blocked bool
+	}{
+		{name: "timestamps at freshness cutoff", blocked: true},
+		{name: "empty node", change: func(info *FastletInfo) { info.NodeName = "" }},
+		{name: "missing resource status", change: func(info *FastletInfo) { info.Admission.Resources = nil }},
+		{name: "non-v2 resource status", change: func(info *FastletInfo) { info.Admission.Resources.Version = "v1" }},
+		{name: "open state", change: func(info *FastletInfo) { info.Admission.Resources.State = fastletapi.AdmissionStateOpen }},
+		{name: "local memory pressure", change: func(info *FastletInfo) {
+			info.Admission.Resources.Reason = fastletapi.AdmissionReasonFastletMemoryHighWatermark
+		}},
+		{name: "missing heartbeat", change: func(info *FastletInfo) { info.LastHeartbeat = time.Time{} }},
+		{name: "stale heartbeat", change: func(info *FastletInfo) { info.LastHeartbeat = stale }},
+		{name: "missing resource receipt", change: func(info *FastletInfo) { info.ResourceReceivedAt = time.Time{} }},
+		{name: "stale resource receipt", change: func(info *FastletInfo) { info.ResourceReceivedAt = stale }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := resourceAwareFastlet("reporter", 0, fastletapi.AdmissionStateBlocked, 1)
+			info.Admission.Resources.Reason = fastletapi.AdmissionReasonHostMemoryPressure
+			info.LastHeartbeat = cutoff
+			info.ResourceReceivedAt = cutoff
+			if tc.change != nil {
+				tc.change(&info)
+			}
+			blocked := resourceBlockedNodes([]*fastletSlot{{info: info}}, registryNow, DefaultObservationStaleAfter)
+			if tc.blocked {
+				require.Equal(t, map[string]struct{}{info.NodeName: {}}, blocked)
+			} else {
+				require.Empty(t, blocked)
+			}
+		})
+	}
 }
 
 type admissionSample resourceadmission.Sample
@@ -886,6 +935,74 @@ func TestTopKIsSafeDuringConcurrentRegistryUpdates(t *testing.T) {
 	stored, ok := registry.GetFastletByID("fastlet-a")
 	require.True(t, ok)
 	require.NotEqual(t, "caller-mutated", stored.Images[0])
+}
+
+func TestTopKResourceAwareDuringConcurrentPressureHeartbeats(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	reporter := resourceAwareFastlet("reporter", 0, fastletapi.AdmissionStateOpen, 1)
+	reporter.PoolName = "pool-b"
+	sameNode := resourceAwareFastlet("same-node", 0, fastletapi.AdmissionStateOpen, 1, "alpine:latest")
+	otherNode := resourceAwareFastlet("other-node", 0, fastletapi.AdmissionStateOpen, 1)
+	otherNode.NodeName = "node-b"
+	for _, info := range []FastletInfo{reporter, sameNode, otherNode} {
+		seedFastlet(t, registry, info)
+	}
+
+	request := resourceAwareCandidate("alpine:latest")
+	request.Now = registryNow.Add(time.Second)
+	selectedIDs := func() []FastletID {
+		selected := registry.TopK(request, 3)
+		ids := make([]FastletID, len(selected))
+		for index, info := range selected {
+			ids[index] = info.ID
+		}
+		return ids
+	}
+	open := []FastletID{sameNode.ID, otherNode.ID}
+	blocked := []FastletID{otherNode.ID}
+	require.Equal(t, open, selectedIDs())
+
+	heartbeat := &fastletapi.HeartbeatResponse{
+		FastletStatus: fastletapi.FastletStatus{
+			FastletPodUID: reporter.PodUID, RuntimeReady: reporter.RuntimeReady, InfraReady: reporter.InfraReady,
+			RuntimeProfileHash: reporter.RuntimeProfileHash, ResourceProfileHash: reporter.ResourceProfileHash,
+			Admission: reporter.Admission,
+		},
+		Cache: fastletapi.CacheSnapshot{Epoch: reporter.CacheEpoch, Revision: reporter.CacheRevision},
+	}
+	applyHeartbeat := func(revision uint64, pressured bool) error {
+		heartbeat.Sequence = revision
+		status := heartbeat.Admission.Resources
+		status.Revision = revision
+		status.State = fastletapi.AdmissionStateOpen
+		status.Reason = ""
+		if pressured {
+			status.State = fastletapi.AdmissionStateBlocked
+			status.Reason = fastletapi.AdmissionReasonHostMemoryPressure
+		}
+		return registry.ApplyHeartbeat(reporter.ID, reporter.PodUID, heartbeat, registryNow.Add(time.Duration(revision)*time.Millisecond))
+	}
+
+	start := make(chan struct{})
+	updated := make(chan error, 1)
+	go func() {
+		<-start
+		for revision := uint64(2); revision <= 200; revision++ {
+			if err := applyHeartbeat(revision, revision%2 == 0); err != nil {
+				updated <- err
+				return
+			}
+		}
+		updated <- nil
+	}()
+	close(start)
+	for range 200 {
+		assert.Contains(t, [][]FastletID{blocked, open}, selectedIDs())
+	}
+	require.NoError(t, <-updated)
+	require.Equal(t, blocked, selectedIDs())
+	require.NoError(t, applyHeartbeat(201, false))
+	require.Equal(t, open, selectedIDs())
 }
 
 func TestStaleRegistryHintsCannotExceedFastletCapacity(t *testing.T) {

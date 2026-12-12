@@ -693,7 +693,10 @@ func (r *InMemoryRegistry) selectRanked(request CandidateRequest, k int, staleAf
 	r.mu.RUnlock()
 
 	heartbeats := heartbeatAgeSummary{}
-	blockedNodes := resourceBlockedNodes(slots, request.Now, staleAfter)
+	var blockedNodes map[string]struct{}
+	if request.ResourceMode == apiv1alpha2.SandboxResourceModeResourceAware {
+		blockedNodes = resourceBlockedNodes(slots, request.Now, staleAfter)
+	}
 	wantPreferred := request.Affinity.Mode == AffinityPreferred && request.Affinity.FastletName != ""
 	ranked := make([]rankedFastlet, 0, len(slots))
 	for _, slot := range slots {
@@ -814,13 +817,15 @@ func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Dura
 }
 
 func resourceBlockedNodes(slots []*fastletSlot, now time.Time, staleAfter time.Duration) map[string]struct{} {
-	infos := make([]FastletInfo, 0, len(slots))
+	blocked := make(map[string]struct{})
 	for _, slot := range slots {
 		slot.mu.RLock()
-		infos = append(infos, slot.info)
+		if HasFreshHostMemoryPressure(slot.info, now, staleAfter) {
+			blocked[slot.info.NodeName] = struct{}{}
+		}
 		slot.mu.RUnlock()
 	}
-	return FreshHostMemoryPressureNodes(infos, now, staleAfter)
+	return blocked
 }
 
 // FreshHostMemoryPressureNodes returns the host-wide pressure fence reported by
