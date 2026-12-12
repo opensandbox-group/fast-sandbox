@@ -463,34 +463,40 @@ func HostCPUIdentity() CPUIdentity {
 // content; unparsable fields stay 0 / "unknown".
 func parseCPUIdentity(payload []byte) CPUIdentity {
 	identity := CPUIdentity{Vendor: unknownProvenanceValue}
-	for _, line := range strings.Split(string(payload), "\n") {
+	// Zero is a valid stepping, so track field presence separately from values.
+	seen := map[string]bool{}
+	for line := range strings.Lines(string(payload)) {
+		if len(seen) > 0 && strings.TrimSpace(line) == "" {
+			break
+		}
 		name, value, found := strings.Cut(line, ":")
 		if !found {
 			continue
 		}
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
-		switch name {
-		case "vendor_id":
-			if identity.Vendor == unknownProvenanceValue {
-				identity.Vendor = value
-			}
-		case "cpu family":
-			if identity.Family == 0 {
-				identity.Family, _ = strconv.Atoi(value)
-			}
-		case "model":
-			if identity.Model == 0 {
-				identity.Model, _ = strconv.Atoi(value)
-			}
-		case "stepping":
-			if identity.Stepping == 0 {
-				identity.Stepping, _ = strconv.Atoi(value)
-			}
-		case "model name":
-			if identity.ModelName == "" {
-				identity.ModelName = value
-			}
+		if name == "processor" && len(seen) > 0 {
+			break
 		}
+		if seen[name] {
+			continue
+		}
+		switch name {
+		case "processor":
+			// Even a processor with no identity fields starts a block.
+		case "vendor_id":
+			identity.Vendor = value
+		case "cpu family":
+			identity.Family, _ = strconv.Atoi(value)
+		case "model":
+			identity.Model, _ = strconv.Atoi(value)
+		case "stepping":
+			identity.Stepping, _ = strconv.Atoi(value)
+		case "model name":
+			identity.ModelName = value
+		default:
+			continue
+		}
+		seen[name] = true
 	}
 	return identity
 }
