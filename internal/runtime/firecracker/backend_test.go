@@ -170,6 +170,7 @@ func TestOpenBackendCapabilitiesAndWiring(t *testing.T) {
 	assert.NotNil(t, caps.LiveRecovery)
 	assert.NotNil(t, caps.TerminalFailure)
 	assert.NotNil(t, caps.Cache)
+	assert.NotNil(t, caps.PinBootSource)
 	assert.NotNil(t, caps.ImageDelivery)
 	assert.NotNil(t, caps.CheckpointDelivery)
 	assert.NotNil(t, caps.ResourceAdmission)
