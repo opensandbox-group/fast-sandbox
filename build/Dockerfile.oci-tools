@@ -9,6 +9,16 @@ ARG OVERLAYBD_REV
 COPY build/oci/build-overlaybd.sh build/sandboxtemplate-builder/overlaybd-import-raw.cpp /build-tools/
 RUN sh /build-tools/build-overlaybd.sh /out
 
+# Opt-in native importer checks, with a linear zfile/LSMT reader and seek faults.
+# No test binaries or compiler are copied into the runtime bundle.
+FROM overlaybd-build AS importer-test
+COPY build/oci/testdata/importer_test.cpp build/oci/testdata/importer_seek_test.c /src/overlaybd/src/tools/
+RUN printf '\nadd_executable(overlaybd-import-raw-test importer_test.cpp)\ntarget_include_directories(overlaybd-import-raw-test PUBLIC ${PHOTON_INCLUDE_DIR})\ntarget_link_libraries(overlaybd-import-raw-test photon_static overlaybd_lib)\n' >> /src/overlaybd/src/tools/CMakeLists.txt \
+    && cmake -S /src/overlaybd -B /src/overlaybd/build \
+    && cmake --build /src/overlaybd/build --target overlaybd-import-raw-test --parallel 2 \
+    && cp /src/overlaybd/build/output/overlaybd-import-raw-test /out/bin/ \
+    && cc -shared -fPIC /src/overlaybd/src/tools/importer_seek_test.c -o /out/lib/importer-seek-test.so
+
 FROM golang:1.26.11 AS convertor-build
 ARG CONVERTOR_REV=a00e366f9bfc970ec4aaa00887541c4c1d9f9dab
 ARG GOPROXY
