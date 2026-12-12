@@ -1,0 +1,22 @@
+[package]
+name = "dragonball-launcher"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+# The pinned release references these host-device and hotplug symbols even in a cold-only embedding.
+dragonball = { git = "https://github.com/kata-containers/kata-containers", rev = "cec98e0d976bbf4cae016298ffea269f57294264", features = [
+  "dbs-upcall",
+  "host-device",
+  "hotplug",
+  "virtio-blk",
+  "virtio-net",
+] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vmm-sys-util = "0.15"

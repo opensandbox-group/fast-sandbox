@@ -125,6 +125,9 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 
 	// Step 6 & 7: Deliver offline guest Infra (when applicable), start/restore VMM, and verify boot.
 	obs, err := c.launchAndVerifyLocked(ctx, record, prepared, res)
+	if errors.Is(err, ErrBootRecoveryPending) {
+		return c.holdBootConfirmation(ctx, record, obs, err), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -139,11 +142,27 @@ func (c *Coordinator) createFreshLocked(ctx context.Context, cfg fastletapi.Runt
 	record.PID = obs.PID
 	record.UserProcessStartedAt = c.now()
 	record.UserProcessStartSource = fastletapi.UserProcessStartRuntimeDirect
-	if err := c.store.Commit(ctx, record); err != nil {
+	if err := c.store.Commit(ctx, record); errors.Is(err, ErrBootRecoveryPending) {
+		return c.holdBootConfirmation(ctx, record, obs, err), nil
+	} else if err != nil {
 		return nil, err
 	}
 
 	return projectSandbox(record, runtimeObservationFromVM(record, obs, nil), false), nil
+}
+
+func (c *Coordinator) holdBootConfirmation(ctx context.Context, record InstanceRecord, obs VMObservation, cause error) *runtimecontract.Sandbox {
+	// Fastlet rolls back creation on error. Project the fenced attempt and
+	// retain the durable Starting owner even if this fence update also fails.
+	record.Phase = InstancePhaseStarting
+	record.RecoveryRequired = true
+	record.BootRecoveryPending = true
+	persistCtx, cancel := detachCleanupContext(ctx)
+	defer cancel()
+	if err := c.store.Commit(persistCtx, record); err != nil {
+		cause = errors.Join(cause, err)
+	}
+	return projectSandbox(record, runtimeObservationFromVM(record, obs, cause), false)
 }
 
 func (c *Coordinator) prepareResourcesLocked(
@@ -283,11 +302,16 @@ func (c *Coordinator) launchAndVerifyLocked(
 		launchErr = c.vmm.Start(ctx, startSpec)
 	}
 	if launchErr != nil {
-		c.rollbackPostLaunch(ctx, record, res.networkNotified)
+		if !errors.Is(launchErr, ErrBootRecoveryPending) {
+			c.rollbackPostLaunch(ctx, record, res.networkNotified)
+		}
 		return VMObservation{}, launchErr
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, prepared.Boot)
+	if errors.Is(inspectErr, ErrBootRecoveryPending) {
+		return obs, inspectErr
+	}
 	if inspectErr != nil || obs.State != VMProcessRunning || !obs.BootVerified {
 		c.rollbackPostLaunch(ctx, record, res.networkNotified)
 		if inspectErr != nil {
@@ -459,6 +483,12 @@ func (c *Coordinator) observeRecord(ctx context.Context, record InstanceRecord, 
 		return projectSandbox(record, runtimeObservationFromVM(record, VMObservation{}, nil), recovered)
 	}
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
+	// A verified VM still needs a durable Running commit, even if writing the
+	// fallback recovery flags failed.
+	if record.Phase == InstancePhaseStarting || errors.Is(inspectErr, ErrBootRecoveryPending) {
+		record.RecoveryRequired = true
+		record.BootRecoveryPending = true
+	}
 	if inspectErr == nil && obs.PID > 0 {
 		record.PID = obs.PID
 	}

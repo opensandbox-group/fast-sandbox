@@ -398,7 +398,7 @@ func (m *SandboxManager) commitRuntimeCreate(req *fastletapi.CreateSandboxReques
 		return fastletapi.SandboxStatus{}, admission, false, fastletError(fastletapi.ErrorConflict, "Sandbox was deleted while creation was in progress", false)
 	}
 	m.sandboxes[sandboxUID] = metadata
-	noAsyncDataPlane := m.infraManager == nil && m.routePublisher == nil
+	noAsyncDataPlane := !metadata.RecoveryRequired && m.infraManager == nil && m.routePublisher == nil
 	if noAsyncDataPlane && len(req.ActionBindings) == 0 {
 		metadata.Phase = sandboxStateRunning
 		m.recordDiagnosticLocked(sandboxUID, "info", "fastlet", sandboxStateRunning, "runtime is ready; no asynchronous data-plane initialization is required")
@@ -456,8 +456,11 @@ func (m *SandboxManager) continueDataPlaneCreation(ctx context.Context, metadata
 	m.mu.RLock()
 	phase := metadata.Phase
 	sandboxUID := metadata.Config.Identity.SandboxUID
+	recoveryRequired := metadata.RecoveryRequired
 	m.mu.RUnlock()
-	if dataPlaneReady {
+	if recoveryRequired {
+		m.recordDiagnostic(sandboxUID, "info", "runtime", phase, "runtime verification is pending")
+	} else if dataPlaneReady {
 		observeDataPlaneReady(m.runtimeName, m.infraRevision, started, nil)
 	} else if dataPlaneWorkPending(phase) {
 		m.recordDiagnostic(sandboxUID, "info", "runtime", sandboxStateInfraPending, "runtime and private network are ready; Infra Component initialization continues asynchronously")

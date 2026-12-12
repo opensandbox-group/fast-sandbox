@@ -1,13 +1,14 @@
 //go:build !linux
 
-package firecracker
+package podcgroup
 
 import (
 	"fmt"
 	"os/exec"
 )
 
-func startCommandInCgroup(command *exec.Cmd, cgroupPath string) error {
+// StartCommandInCgroup starts a process without cgroup placement on non-Linux hosts.
+func StartCommandInCgroup(command *exec.Cmd, cgroupPath string) error {
 	if cgroupPath != "" {
 		return fmt.Errorf("cgroup process placement is only supported on Linux")
 	}
