@@ -1072,9 +1072,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
 	if err != nil {
 		return 0, err
 	}
-	if !isOCI {
-		setMachinePCI(machine, state.BootPCIEnabled)
-	}
+	setMachinePCI(machine, state.BootPCIEnabled)
 	if rootfsSize > 0 {
 		machine["rootfsSizeMiB"], err = json.Marshal((rootfsSize + (1 << 20) - 1) >> 20)
 		if err != nil {
