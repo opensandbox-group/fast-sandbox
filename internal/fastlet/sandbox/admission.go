@@ -307,32 +307,35 @@ func (m *SandboxManager) ensureRuntimeForCreate(ctx context.Context, createStart
 	return metadata, nil
 }
 
-func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *fastletapi.EnsureSandboxInput, placeholder *SandboxMetadata, runtimeErr error) (*fastletapi.CreateSandboxResponse, error) {
-	sandboxUID := input.Sandbox.Identity.SandboxUID
-	m.cacheProtection.ProtectHotUntil(input.Sandbox.Desired.Image, m.clock.Now().Add(time.Hour))
-	strictActions := m.requiresStrictActionHandling(input.Sandbox.ActionsAPIVersion)
+func (m *SandboxManager) cleanupFailedCreate(ctx context.Context, metadata *SandboxMetadata) error {
+	// A canceled create RPC can leave runtime resources that still need cleanup.
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancelCleanup()
+	// Retire any early-dispatched Action bindings before DeleteSandbox can release the slot IP.
 	var cleanupErr error
-	if strictActions {
+	if m.requiresStrictActionHandling(metadata.Config.ActionsAPIVersion) {
 		if m.actionManager == nil {
 			cleanupErr = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
 		} else {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr = m.actionManager.DeleteOwned(cleanupCtx, actionAttachment(placeholder))
+			actionCtx, cancel := context.WithTimeout(cleanupCtx, 5*time.Second)
+			cleanupErr = m.actionManager.DeleteOwned(actionCtx, actionAttachment(metadata))
 			cancel()
 		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
-		}
-	} else {
-		if m.actionManager != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
-			cancel()
-		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, input.Sandbox.Identity)
-		}
+	} else if m.actionManager != nil {
+		actionCtx, cancel := context.WithTimeout(cleanupCtx, 5*time.Second)
+		cleanupErr = m.actionManager.Delete(actionCtx, metadata.Config.Identity.SandboxUID)
+		cancel()
 	}
+	if cleanupErr != nil {
+		return cleanupErr
+	}
+	return m.runtime.DeleteSandbox(cleanupCtx, metadata.Config.Identity)
+}
+
+func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *fastletapi.EnsureSandboxInput, placeholder *SandboxMetadata, runtimeErr error) (*fastletapi.CreateSandboxResponse, error) {
+	sandboxUID := input.Sandbox.Identity.SandboxUID
+	m.cacheProtection.ProtectHotUntil(input.Sandbox.Desired.Image, m.clock.Now().Add(time.Hour))
+	cleanupErr := m.cleanupFailedCreate(ctx, placeholder)
 	m.mu.Lock()
 	disposition := fastletapi.CreateDispositionRejectedBeforeSideEffects
 	if cleanupErr == nil && m.sandboxes[sandboxUID] == placeholder {
@@ -514,7 +517,7 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 	requested := &input.Sandbox
 	sandboxUID := requested.Identity.SandboxUID
 	m.mu.Lock()
-	if m.sandboxes[sandboxUID] != existing {
+	if m.sandboxes[sandboxUID] != existing || existing.Phase != sandboxStateCreateCleanupFailed {
 		admission := m.admissionStatusLocked()
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox changed before failed Create cleanup retry", true), admission)
@@ -532,31 +535,9 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 	existing.Phase = sandboxStateCreateCleanup
 	m.mu.Unlock()
 
-	var cleanupErr error
-	strictActions := m.requiresStrictActionHandling(requested.ActionsAPIVersion)
-	if strictActions {
-		if m.actionManager == nil {
-			cleanupErr = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
-		} else {
-			deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			cleanupErr = m.actionManager.DeleteOwned(deleteCtx, actionAttachment(existing))
-			cancel()
-		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
-		}
-	} else {
-		if m.actionManager != nil {
-			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			cleanupErr = m.actionManager.Delete(cleanupCtx, sandboxUID)
-			cancel()
-		}
-		if cleanupErr == nil {
-			cleanupErr = m.runtime.DeleteSandbox(ctx, existing.Config.Identity)
-		}
-	}
+	cleanupErr := m.cleanupFailedCreate(ctx, existing)
 	m.mu.Lock()
-	if m.sandboxes[sandboxUID] != existing {
+	if m.sandboxes[sandboxUID] != existing || existing.Phase != sandboxStateCreateCleanup {
 		admission := m.admissionStatusLocked()
 		m.mu.Unlock()
 		return createFailure(fastletError(fastletapi.ErrorConflict, "Sandbox changed while failed Create cleanup was retried", true), admission)
@@ -572,7 +553,16 @@ func (m *SandboxManager) retryFailedCreateCleanup(ctx context.Context, req *fast
 	m.removeSandboxLocked(sandboxUID)
 	delete(m.runtimeMessages, sandboxUID)
 	delete(m.createDeletePending, sandboxUID)
+	admission := m.admissionStatusLocked()
 	m.mu.Unlock()
+	// cleanupFailedCreate ignores RPC cancellation, so stop before starting a new Create on a canceled request.
+	if err := ctx.Err(); err != nil {
+		return createFailureWithDisposition(
+			fastletErrorWithCause(fastletapi.ErrorRuntimeUnavailable, err.Error(), true, err),
+			admission,
+			fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		)
+	}
 	m.recordDiagnostic(sandboxUID, "info", "runtime", "cleanup-recovered", "failed Create cleanup converged; retrying the same runtime identity")
 	return m.CreateSandbox(ctx, req)
 }
