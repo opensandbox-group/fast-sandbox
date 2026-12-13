@@ -1012,6 +1012,7 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 		mutateDoc     func(doc map[string]any)
 		mutateState   func(home string)
 		restore       *fastletapi.RestoreSpec
+		wantErr       error
 		wantErrSubstr string
 	}{
 		{
@@ -1020,6 +1021,14 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(home, "mnt", snapshotManifestName)))
 			},
 			wantErrSubstr: snapshotManifestName,
+		},
+		{
+			name: "unsupported-pci",
+			mutateDoc: func(doc map[string]any) {
+				doc["machine"].(map[string]any)["pciEnabled"] = true
+			},
+			wantErr:       ErrIncompatibleArtifact,
+			wantErrSubstr: "PCI",
 		},
 		{
 			name: "checkpoint-owner-mismatch",
@@ -1100,6 +1109,9 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 
 			_, err = store.PrepareBoot(context.Background(), testVMRef(id), source, cfg)
 			require.Error(t, err)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
 			require.ErrorContains(t, err, tc.wantErrSubstr)
 			assert.Equal(t, []string{"create", "delete"}, h.fsb.subcommands(), "failed PrepareBoot must roll back via fsb-vm delete")
 			assert.NoDirExists(t, filepath.Join(h.ociRoot, "sandboxes", id.SandboxUID))

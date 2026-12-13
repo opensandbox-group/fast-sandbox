@@ -819,10 +819,12 @@ func TestVMMEngineCaptureFull(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		pci  bool
+		oci  bool
 		kind fastletapi.SnapshotKind
 	}{
-		{"MMIO_snapshot_after_tag_moves_to_PCI", false, fastletapi.SnapshotKindTemplate},
-		{"PCI_checkpoint_after_tag_moves_to_MMIO", true, fastletapi.SnapshotKindCheckpoint},
+		{name: "MMIO_snapshot_after_tag_moves_to_PCI", kind: fastletapi.SnapshotKindTemplate},
+		{name: "PCI_checkpoint_after_tag_moves_to_MMIO", pci: true, kind: fastletapi.SnapshotKindCheckpoint},
+		{name: "OCI_MMIO_snapshot_with_stale_PCI_manifest", oci: true, kind: fastletapi.SnapshotKindTemplate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stateRoot, _, spec := seedFullCaptureFixture(t, "sb-cap-transport")
@@ -833,20 +835,29 @@ func TestVMMEngineCaptureFull(t *testing.T) {
 			state, err := loadState(spec.VM.Dir)
 			require.NoError(t, err)
 			state.BootPCIEnabled = tc.pci
-			require.NoError(t, saveState(spec.VM.Dir, state))
 
-			// The source tag now points at a template using the other transport.
+			// A moved native tag or a legacy OCI manifest can disagree with the running VM.
 			replacement := testBootManifestDoc(t, false, nil)
 			if !tc.pci {
 				replacement["machine"].(map[string]any)["pciEnabled"] = true
 			}
-			seedNativeCacheEntry(t, stateRoot, state.Config.Desired.Image, replacement, false, true)
 			engine := NewVMMEngine(VMMEngineConfig{
 				Config:       testVMMConfig(stateRoot),
 				SnapshotFree: func(string) int64 { return 10 << 30 },
 			})
+			if tc.oci {
+				state.Config.Desired.Image = testOCIFullRef
+				spec.Disk.Ref.Provider = ArtifactProviderOCI
+				spec.TemplateName = "oci://r.example/templates/out:v1"
+				seedOCISandboxHome(t, engine.ociRoot, "", spec.VM.Identity.SandboxUID, spec.Disk.Path, replacement, false, nil)
+			} else {
+				seedNativeCacheEntry(t, stateRoot, state.Config.Desired.Image, replacement, false, true)
+			}
+			require.NoError(t, saveState(spec.VM.Dir, state))
+
 			artifact, err := engine.Capture(t.Context(), spec)
 			require.NoError(t, err)
+			require.Equal(t, spec.Disk.Ref.Provider, artifact.Rootfs.Provider)
 			raw, err := os.ReadFile(filepath.Join(artifact.StagingDir, snapshotManifestName))
 			require.NoError(t, err)
 			var manifest map[string]any
