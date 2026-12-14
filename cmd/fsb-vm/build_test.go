@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 
 	"fast-sandbox/internal/artifacts"
@@ -455,6 +456,103 @@ func TestResizeOverlayBDUpper(t *testing.T) {
 	}
 	if config.Upper.Vsize != 30 {
 		t.Errorf("updated upper vsize = %d", config.Upper.Vsize)
+	}
+}
+
+func TestBuildSnapshot(t *testing.T) {
+	captureErr := errors.New("capture failed")
+	sealErr := errors.New("seal failed")
+	for _, tc := range []struct {
+		name         string
+		keep         bool
+		wantErr      error
+		blockRemoval bool
+	}{
+		{name: "release in order"},
+		{name: "keep work dir", keep: true},
+		{name: "capture failure", wantErr: captureErr},
+		{name: "seal failure", wantErr: sealErr},
+		{name: "warn and continue", blockRemoval: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			mem := filepath.Join(work, inDiskMemfile)
+			state := filepath.Join(work, inDiskVMState)
+			data, index := buildUpperPaths(work, "snapfiles")
+			rootData, rootIndex := buildUpperPaths(work, "rootfs")
+			sentinel := filepath.Join(work, "snapfiles.config.v1.json")
+			blob := filepath.Join(t.TempDir(), "blob")
+			write := func(path string) {
+				require.NoError(t, os.WriteFile(path, []byte("contents"), 0600))
+			}
+			check := func(path string, present bool) {
+				t.Helper()
+				_, err := os.Stat(path)
+				if present {
+					require.NoError(t, err, path)
+				} else {
+					require.ErrorIs(t, err, os.ErrNotExist, path)
+				}
+			}
+			for _, path := range []string{mem, state, data, index, rootData, rootIndex, sentinel} {
+				if tc.blockRemoval && (path == mem || path == data) {
+					require.NoError(t, os.Mkdir(path, 0700))
+					write(filepath.Join(path, "sentinel"))
+				} else {
+					write(path)
+				}
+			}
+			var warnings bytes.Buffer
+			captured, sealed := false, false
+			desc, size, err := buildSnapshot(work, state, mem, tc.keep, buildSnapshotOps{
+				capture: func() (int64, error) {
+					check(mem, true)
+					check(state, true)
+					captured = true
+					if tc.wantErr == captureErr {
+						return 0, captureErr
+					}
+					return 1234, nil
+				},
+				seal: func() (ocispec.Descriptor, error) {
+					require.True(t, captured)
+					check(mem, tc.keep || tc.blockRemoval)
+					check(state, tc.keep)
+					check(data, true)
+					check(index, true)
+					sealed = true
+					if tc.wantErr == sealErr {
+						return ocispec.Descriptor{}, sealErr
+					}
+					write(blob)
+					return ocispec.Descriptor{Size: 42}, nil
+				},
+				warnings: &warnings,
+			})
+			require.ErrorIs(t, err, tc.wantErr)
+			require.True(t, captured)
+			require.Equal(t, tc.wantErr != captureErr, sealed)
+			if tc.wantErr == nil {
+				require.EqualValues(t, 1234, size)
+				require.EqualValues(t, 42, desc.Size)
+			}
+			check(mem, tc.keep || tc.blockRemoval || tc.wantErr == captureErr)
+			check(state, tc.keep || tc.wantErr == captureErr)
+			check(data, tc.keep || tc.blockRemoval || tc.wantErr != nil)
+			check(index, tc.keep || tc.wantErr != nil)
+			check(blob, tc.wantErr == nil)
+			check(rootData, true)
+			check(rootIndex, true)
+			check(sentinel, true)
+			if tc.blockRemoval {
+				require.Contains(t, warnings.String(), "warning: cleanup after snapshot capture: remove "+mem)
+				require.Contains(t, warnings.String(), "warning: cleanup after snapshot sealing: remove "+data)
+				check(filepath.Join(mem, "sentinel"), true)
+				check(filepath.Join(data, "sentinel"), true)
+			} else {
+				require.Empty(t, warnings.String())
+			}
+		})
 	}
 }
 

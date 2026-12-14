@@ -178,6 +178,16 @@ kubectl -n fast-sandbox get sandboxtemplate ai-office-sandbox -o yaml
 - **Retryable store setup**: If a native template omits `output.publish` before the platform artifact store ConfigMap exists, the controller sets condition reason `ArtifactStoreUnconfigured` and retries every minute until the ConfigMap is created.
 - **Structured logs**: All key build lifecycle events print at default verbosity (`V(0)`) with per-stage aggregation to avoid noisy per-item output. Every run starts with `sandbox template build started` (pipeline, format, mode, image, kernel, machine, VMM, execd/MITM flags) and logs one `runtime injection completed` summary (guest control, injected/missing execd assets, busybox, env count/skipped count, MITM cert count, guest network). Native builds emit one `native build stage completed` (or `native build stage failed`) line per stage (`pull`, `convert`, `snapshot`, `manifest`, `publish`), `snapshot stage phases` (including `mode`, `cpuTemplate`, `freePageReporting`, `guestControlVersion`, and boot/snapshot/restore timings, plus `snapshot stage phase failed` on error), and the final `sandbox template build stages` summary; S3 upload retries are logged on occurrence and summarized under `retries`. OCI builds emit per-phase `OCI template build stage` transitions and a final `OCI template build summary`. See [Component file logging and rotation](component-logging.md) for log file placement and `alsoStderr` mirroring.
 
+### Build Pod storage
+
+The build Pod requests `5Gi` of ephemeral storage. The controller sets the limit to `max(10Gi, rootfsSize + 2 × machine.memory + 2Gi)` for OverlayBD and `max(10Gi, rootfsSize + machine.memory + 2Gi)` for native output.
+
+During OverlayBD capture, the original memory snapshot and its writable upper can each approach the guest's memory size. After the snapshot device detaches, `fsb-vm build` removes the original memory and VM state files before sealing the upper into a layer. It removes the upper after installing the layer. The `--keep-work-dir` flag disables this cleanup.
+
+A large OCI source image can push an OverlayBD build over its limit even if the guest makes few changes to the rootfs. The builder retains per-layer conversion files through snapshot capture and sealing. A heavily modified rootfs can also exceed the budget when its upper and sealed layer coexist with the installed snapshot.
+
+Allow extra node capacity for concurrent builds because the scheduler uses the request. Kubelet can evict a Pod that exceeds the limit.
+
 ## Published artifacts and consumption
 
 ### Native object-store layout

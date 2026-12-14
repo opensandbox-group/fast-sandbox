@@ -700,15 +700,18 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 			memoryLimit = withHeadroom
 		}
 	}
-	// The workspace emptyDir lives on the node's local disk and holds the
-	// rootfs plus the 1:1 guest memory snapshot; size the ephemeral-storage
-	// limit from the declared rootfsSize + machine.memory so a build cannot
-	// fill a shared node's disk. The kubelet enforces this via eviction.
+	// The disk-backed workspace shares node storage with other Pods. To reduce
+	// the risk of one build filling the disk, kubelet enforces the limit by eviction.
 	storageLimit := resource.MustParse("10Gi")
-	if rootfsSize, err := resource.ParseQuantity(template.Spec.Output.RootfsSize); err == nil {
+	if rootfsSize, err := resource.ParseQuantity(output.RootfsSize); err == nil {
 		total := rootfsSize.DeepCopy()
 		if machineMemory, err := resource.ParseQuantity(template.Spec.Machine.Memory); err == nil {
 			total.Add(machineMemory)
+			// OverlayBD capture holds the original memory file and the snapshot upper.
+			// During sealing, the compressed layer replaces the original in this budget.
+			if output.Format == apiv1alpha2.ArtifactFormatOverlayBD {
+				total.Add(machineMemory)
+			}
 		}
 		total.Add(resource.MustParse("2Gi"))
 		if total.Cmp(storageLimit) > 0 {
