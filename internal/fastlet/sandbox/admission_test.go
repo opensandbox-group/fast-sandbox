@@ -604,8 +604,7 @@ type admissionRoutePublisher struct {
 	applyBlock     chan struct{}
 	removeError    error
 	reconcileError error
-	// suspendHook, when set, runs before SuspendRoute records the suspension.
-	suspendHook func(context.Context) error
+	suspendHook    func(context.Context) error
 }
 
 func (p *admissionRoutePublisher) ApplyRoute(_ context.Context, route RoutePublication) error {
