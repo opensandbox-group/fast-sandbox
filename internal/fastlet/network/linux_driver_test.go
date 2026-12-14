@@ -236,7 +236,8 @@ func TestLinuxNetNSDriverConcurrentPrepareInitializesHostOnce(t *testing.T) {
 	bridgeAdds := 0
 	masqueradeAdds := 0
 	for _, cmd := range runner.commands {
-		if cmd == "ip link add fsb0 type bridge" {
+		if strings.HasPrefix(cmd, "ip link add fsb0 ") {
+			require.Regexp(t, "^ip link add fsb0 address 02(:[0-9a-f]{2}){5} type bridge$", cmd)
 			bridgeAdds++
 		}
 		if strings.Contains(cmd, "iptables -t nat -A POSTROUTING") {
