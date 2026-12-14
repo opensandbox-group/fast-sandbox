@@ -40,26 +40,20 @@ func TestReadinessSettingsOCICheckTimeout(t *testing.T) {
 		name        string
 		ociEnabled  string
 		mode        string
-		timeout     string
 		wantTimeout time.Duration
 		wantErr     string
 	}{
 		{name: "defaults", ociEnabled: "true", wantTimeout: 90 * time.Second},
-		{name: "raised timeout", ociEnabled: "true", mode: "auto", timeout: "300", wantTimeout: 330 * time.Second},
-		{name: "max timeout", ociEnabled: "true", mode: "manual", timeout: "600", wantTimeout: 630 * time.Second},
-		{name: "off mode", ociEnabled: "true", mode: "off", timeout: "300", wantTimeout: 10 * time.Second},
-		{name: "oci disabled ignores invalid recovery env", ociEnabled: "false", mode: "bogus", timeout: "08", wantTimeout: 0},
+		{name: "auto mode", ociEnabled: "true", mode: "auto", wantTimeout: 90 * time.Second},
+		{name: "off mode", ociEnabled: "true", mode: "off", wantTimeout: 10 * time.Second},
+		{name: "oci disabled ignores invalid recovery mode", ociEnabled: "false", mode: "bogus", wantTimeout: 0},
+		{name: "manual mode rejected", ociEnabled: "true", mode: "manual", wantErr: "OVERLAYBD_RECOVERY_MODE"},
 		{name: "invalid mode", ociEnabled: "true", mode: "bogus", wantErr: "OVERLAYBD_RECOVERY_MODE"},
-		{name: "leading zero timeout", ociEnabled: "true", timeout: "08", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
-		{name: "signed timeout", ociEnabled: "true", timeout: "+60", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
-		{name: "zero timeout", ociEnabled: "true", timeout: "0", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
-		{name: "out of range timeout", ociEnabled: "true", timeout: "601", wantErr: "OVERLAYBD_RECOVERY_TIMEOUT"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FAST_SANDBOX_OCI_ENABLED", tc.ociEnabled)
 			t.Setenv("OVERLAYBD_RECOVERY_MODE", tc.mode)
-			t.Setenv("OVERLAYBD_RECOVERY_TIMEOUT", tc.timeout)
 			settings, err := readinessSettings(filepath.Join(t.TempDir(), "missing.yaml"), t.TempDir())()
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
