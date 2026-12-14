@@ -433,6 +433,11 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
 	}
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
+	return m.suspendRecoveryRouteLocked(ctx, metadata)
+}
+
+// suspendRecoveryRouteLocked is suspendRecoveryRoute for callers holding routeMu.
+func (m *SandboxManager) suspendRecoveryRouteLocked(ctx context.Context, metadata *SandboxMetadata) error {
 	m.mu.RLock()
 	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata &&
 		runtimeLiveRecoveryPhase(metadata.Phase) &&
@@ -447,13 +452,17 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
 	return m.suspendRoute(ctx, suspendedRoutePublication(identity))
 }
 
-// suspendUnavailableRoute suspends an unverified Sandbox's route on a context detached
-// from the caller. A failure queues a retry for this owner only, never a Fastlet-wide revoke.
+// suspendUnavailableRoute suspends an unverified Sandbox's route on a detached context. A failure queues a
+// retry for this owner only; the queue changes under routeMu so a stale attempt cannot drop a newer retry.
 func (m *SandboxManager) suspendUnavailableRoute(ctx context.Context, sandboxID string, metadata *SandboxMetadata) {
+	if m.routePublisher == nil {
+		return
+	}
 	suspendCtx, cancel := context.WithTimeout(
 		observability.InheritTrace(observability.DetachRequest(ctx), ctx), routeSuspendTimeout)
-	err := m.suspendRecoveryRoute(suspendCtx, metadata)
-	cancel()
+	defer cancel()
+	m.routeMu.Lock()
+	err := m.suspendRecoveryRouteLocked(suspendCtx, metadata)
 	m.mu.Lock()
 	repeated := m.routeSuspendRetry[sandboxID] == metadata
 	if err != nil && m.sandboxes[sandboxID] == metadata {
@@ -462,6 +471,7 @@ func (m *SandboxManager) suspendUnavailableRoute(ctx context.Context, sandboxID 
 		delete(m.routeSuspendRetry, sandboxID)
 	}
 	m.mu.Unlock()
+	m.routeMu.Unlock()
 	if err == nil {
 		return
 	}

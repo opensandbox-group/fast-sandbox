@@ -1808,3 +1808,76 @@ func TestBackendStaleRouteSuspensionKeepsNewerOwnerQueued(t *testing.T) {
 		})
 	}
 }
+
+// A suspension that completes while the same owner goes through promotion and a
+// new outage must not drop the retry queued by that newer outage.
+func TestBackendRouteSuspensionCompletionKeepsLaterOutageRetry(t *testing.T) {
+	rt := &fakeBackendRuntime{}
+	publisher := &admissionRoutePublisher{}
+	manager, err := NewSandboxManagerWithBackend(
+		runtimecontract.Backend{Runtime: rt, Capabilities: runtimecontract.Capabilities{Access: rt}},
+		readyProbe,
+		SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher},
+	)
+	require.NoError(t, err)
+	req := ensureRequest("sb-flapping", 1, 1)
+	uid := req.Identity.SandboxUID
+	_, err = manager.CreateSandbox(t.Context(), req)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		manager.mu.RLock()
+		defer manager.mu.RUnlock()
+		return manager.sandboxes[uid].Phase == sandboxStateRunning
+	}, time.Second, 5*time.Millisecond)
+	manager.mu.Lock()
+	owner := manager.sandboxes[uid]
+	owner.Phase = sandboxStateRuntimeUnavailable
+	manager.mu.Unlock()
+
+	inFirst, releaseFirst := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	publisher.mu.Lock()
+	publisher.suspendHook = func(context.Context) error {
+		if calls.Add(1) == 1 {
+			close(inFirst)
+			<-releaseFirst
+			return nil
+		}
+		return errors.New("proxy unavailable")
+	}
+	publisher.mu.Unlock()
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		manager.suspendUnavailableRoute(t.Context(), uid, owner)
+	}()
+
+	// Hold mu so the first attempt stops before its queue update, then see
+	// whether the newer outage's route work can still take routeMu.
+	<-inFirst
+	manager.mu.Lock()
+	close(releaseFirst)
+	interleaved := false
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if manager.routeMu.TryLock() {
+			interleaved = true
+			break
+		}
+	}
+	if interleaved {
+		// Promotion, route resumption, and the newer failed suspension all
+		// complete here; only their queued retry matters to this test.
+		manager.routeSuspendRetry[uid] = owner
+		manager.routeMu.Unlock()
+	}
+	manager.mu.Unlock()
+	<-firstDone
+	if !interleaved {
+		manager.suspendUnavailableRoute(t.Context(), uid, owner)
+	}
+
+	manager.mu.RLock()
+	got := manager.routeSuspendRetry[uid]
+	manager.mu.RUnlock()
+	assert.Same(t, owner, got, "the newer outage's failed suspension must stay queued")
+}
