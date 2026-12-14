@@ -876,19 +876,20 @@ func validateResumePreconditions(sandbox *apiv1alpha2.Sandbox, request *fastpath
 	if sandboxExpirationPending(sandbox, now, cfg) {
 		return false, status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired")
 	}
-	// Once released (Paused or Publishing), resuming requires the recorded
-	// checkpoint. Before release a checkpoint may not exist yet and Resume
-	// simply cancels the pause.
-	if (sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing) &&
-		sandbox.Status.Runtime.Checkpoint == nil {
-		return false, status.Error(codes.FailedPrecondition, "Sandbox has no recorded checkpoint; resume is impossible, use resetRevision to start a fresh instance")
-	}
 	checkpoint := sandbox.Status.Runtime.Checkpoint
-	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
+	if checkpoint == nil {
+		if sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused || sandbox.Status.Runtime.State == apiv1alpha2.RuntimePublishing {
+			return false, status.Error(codes.FailedPrecondition, "Sandbox has no recorded checkpoint; resume is impossible, use resetRevision to start a fresh instance")
+		}
+		// A retry for an older checkpoint must not cancel a new pause during capture.
+		if request.ExpectedCheckpointId != "" {
+			return false, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, no checkpoint recorded", request.ExpectedCheckpointId)
+		}
+		if request.ExpiresAtUnixSeconds != nil {
+			return false, status.Error(codes.FailedPrecondition, "explicit resume deadline requires a recorded checkpoint")
+		}
+	} else if request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
 		return false, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
-	}
-	if checkpoint == nil && request.ExpiresAtUnixSeconds != nil {
-		return false, status.Error(codes.FailedPrecondition, "explicit resume deadline requires a recorded checkpoint")
 	}
 	if request.ExpiresAtUnixSeconds != nil {
 		if *request.ExpiresAtUnixSeconds <= 0 || !time.Unix(*request.ExpiresAtUnixSeconds, 0).After(now) {

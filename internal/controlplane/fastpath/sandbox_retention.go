@@ -199,26 +199,15 @@ func (s *Server) applyResumeMutation(ctx context.Context, current *apiv1alpha2.S
 	if err := checkReferenceUID(current, request.Sandbox.ExpectedUid); err != nil {
 		return false, err
 	}
-	if current.DeletionTimestamp != nil {
-		return false, status.Error(codes.FailedPrecondition, "Sandbox is being deleted")
-	}
-	if err := checkResumableRuntimeState(current.Status.Runtime.State); err != nil {
-		return false, err
-	}
-	if sandboxResetPending(current) {
-		return false, status.Error(codes.FailedPrecondition, "Sandbox reset is pending; cannot resume from the previous checkpoint")
-	}
-	if current.Spec.State != apiv1alpha2.SandboxStatePaused {
-		_, err := s.handleResumeAlreadyRunning(current, request)
-		return false, err
-	}
-	if err := checkExpectedGeneration(current, request.ExpectedGeneration); err != nil {
-		return false, err
-	}
 	now := s.clockNow()
 	cfg := s.retentionConfig()
-	if sandboxExpirationPending(current, now, cfg) {
-		return false, status.Error(codes.FailedPrecondition, "Sandbox paused checkpoint retention has expired")
+	alreadyRunning, err := validateResumePreconditions(current, request, now, cfg)
+	if err != nil {
+		return false, err
+	}
+	if alreadyRunning {
+		_, err := s.handleResumeAlreadyRunning(current, request)
+		return false, err
 	}
 	if err := s.applyResumeCheckpointTransition(current, request, now, cfg); err != nil {
 		return false, err
@@ -240,18 +229,7 @@ func checkResumableRuntimeState(state apiv1alpha2.RuntimeState) error {
 }
 
 func (s *Server) applyResumeCheckpointTransition(current *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest, now time.Time, cfg lifecycle.RetentionConfig) error {
-	if (current.Status.Runtime.State == apiv1alpha2.RuntimePaused || current.Status.Runtime.State == apiv1alpha2.RuntimePublishing) &&
-		current.Status.Runtime.Checkpoint == nil {
-		return status.Error(codes.FailedPrecondition, "Sandbox has no recorded checkpoint; resume is impossible, use resetRevision to start a fresh instance")
-	}
-	checkpoint := current.Status.Runtime.Checkpoint
-	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
-		return status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
-	}
-	if checkpoint == nil {
-		if request.ExpiresAtUnixSeconds != nil {
-			return status.Error(codes.FailedPrecondition, "explicit resume deadline requires a recorded checkpoint")
-		}
+	if current.Status.Runtime.Checkpoint == nil {
 		lifecycle.CancelPreReleasePause(current)
 		return nil
 	}
