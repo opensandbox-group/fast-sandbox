@@ -219,26 +219,22 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	if err != nil {
 		logger.Error(err, "Failed to create containerd task", "logPath", logPath)
 		logFile.Close()
-		if deleteErr := container.Delete(ctx, containerd.WithSnapshotCleanup); deleteErr != nil {
-			logger.V(2).Info("container cleanup on failed task create leaked resources", "err", deleteErr)
-		}
+		rollbackFailedContainerTask(ctx, container, nil)
 		return nil, fmt.Errorf("failed to create task: %w", err)
 	}
 	taskCreateDuration := time.Since(taskCreateStarted)
 
 	taskStartStarted := time.Now()
 	taskStartContext, finishTaskStart := startContainerdCreateStage(ctx, string(r.runtimeName), "task_start")
-	err = task.Start(taskStartContext)
+	err = ctx.Err()
+	if err == nil {
+		err = task.Start(taskStartContext)
+	}
 	finishTaskStart(err)
 	if err != nil {
 		logger.Error(err, "Failed to start containerd task")
 		logFile.Close()
-		if _, deleteErr := task.Delete(ctx, containerd.WithProcessKill); deleteErr != nil {
-			logger.V(2).Info("task cleanup on failed start leaked resources", "err", deleteErr)
-		}
-		if deleteErr := container.Delete(ctx, containerd.WithSnapshotCleanup); deleteErr != nil {
-			logger.V(2).Info("container cleanup on failed start leaked resources", "err", deleteErr)
-		}
+		rollbackFailedContainerTask(ctx, container, task)
 		return nil, fmt.Errorf("failed to start task: %w", err)
 	}
 	userProcessStartedAt, userProcessStartSource := userProcessStartAfterTaskStart(infraInstance, time.Now())
@@ -274,6 +270,20 @@ func (r *BackendRuntime) createSandbox(ctx context.Context, input *fastletapi.En
 	created = true
 	logger.Info("sandbox created successfully", "pid", task.Pid())
 	return metadata, nil
+}
+
+func rollbackFailedContainerTask(ctx context.Context, container containerd.Container, task containerd.Task) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer cancel()
+	logger := klog.FromContext(ctx).WithValues("sandboxID", container.ID())
+	if task != nil {
+		if _, err := task.Delete(ctx, containerd.WithProcessKill); err != nil {
+			logger.V(2).Info("task cleanup after failed create leaked resources", "err", err)
+		}
+	}
+	if err := container.Delete(ctx, containerd.WithSnapshotCleanup); err != nil {
+		logger.V(2).Info("container cleanup after failed create leaked resources", "err", err)
+	}
 }
 
 // ensureSandboxMetadata is idempotent for a Sandbox runtime identity. It
@@ -381,8 +391,7 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 		Version: ownerAnchorVersion, Phase: ownerAnchorPhaseActive,
 		Identity: identity, Allocation: allocation,
 	}); err != nil {
-		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{sandboxID: identity.SandboxUID, owner: owner})
-		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), teardownErr)
+		return nil, errors.Join(fmt.Errorf("persist owner anchor after slot acquisition: %w", err), r.teardownFailedCreateLocked(ctx, identity, owner))
 	}
 	hooks := runtimecontract.CreateHooksFromContext(ctx)
 	networkNotified := false
@@ -401,12 +410,17 @@ func (r *BackendRuntime) createAnchoredSandbox(ctx context.Context, input *fastl
 				return nil, errors.Join(createErr, retireErr)
 			}
 		}
-		teardownErr := r.teardownSandboxLocked(ctx, &sandboxTeardown{
-			sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
-		})
-		return nil, errors.Join(createErr, teardownErr)
+		return nil, errors.Join(createErr, r.teardownFailedCreateLocked(ctx, identity, owner))
 	}
 	return metadata, nil
+}
+
+func (r *BackendRuntime) teardownFailedCreateLocked(ctx context.Context, identity fastletapi.SandboxIdentity, owner fastletnetwork.Owner) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitStopTimeout)
+	defer cancel()
+	return r.teardownSandboxLocked(cleanupCtx, &sandboxTeardown{
+		sandboxID: identity.SandboxUID, anchor: &ownerAnchor{Identity: identity}, owner: owner,
+	})
 }
 
 // ensureOwnerAnchor aligns the durable owner anchor with an already-created
