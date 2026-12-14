@@ -105,6 +105,10 @@ type SandboxManager struct {
 	// terminalFailureWorkers reclaim an unexpectedly exited runtime without
 	// deleting the durable identity that the Controller still has to observe.
 	terminalFailureWorkers map[string]*SandboxMetadata
+	// routeSuspendRetry holds RuntimeUnavailable owners whose proxy route
+	// suspension failed; heartbeats retry it.
+	routeSuspendRetry    map[string]*SandboxMetadata
+	routeSuspendRetrying bool
 	// imageBootWorkers drives cold Sandboxes from the image-pending phase to
 	// a committed runtime: once the async artifact delivery reports
 	// Delivered, the worker boots the runtime (EnsureSandbox) and commits it
@@ -231,6 +235,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		reaping:                make(map[string]*reapingEntry),
 		reapingChanged:         make(chan struct{}),
 		terminalFailureWorkers: make(map[string]*SandboxMetadata),
+		routeSuspendRetry:      make(map[string]*SandboxMetadata),
 		imageBootWorkers:       make(map[string]imageBootWorker),
 		runtimeMessages:        make(map[string]string),
 		sandboxes:              make(map[string]*SandboxMetadata),
@@ -619,7 +624,8 @@ func canPreserveConfirmedExit(phase string) bool {
 // unverified observation (ObservationUnknown/ObservationStarting) without
 // RecoveryRequired. When suspendRoute is true it also reversibly suspends the
 // proxy route so InspectSandbox, Create(READY), heartbeats, and proxy traffic
-// share one coherent fence without tombstoning RouteGeneration.
+// share one coherent fence without tombstoning RouteGeneration. A failed
+// suspension stays scoped to this Sandbox and is retried by heartbeats.
 func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, suspendRoute bool) {
 	m.mu.Lock()
 	metadata := m.sandboxes[sandboxID]
@@ -637,10 +643,7 @@ func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID s
 	m.signalReadinessChangedLocked()
 	m.mu.Unlock()
 	if suspendRoute {
-		if err := m.suspendRecoveryRoute(ctx, metadata); err != nil {
-			m.MarkProxyRouteUnavailable()
-			klog.FromContext(ctx).Error(err, "cannot suspend route for unverified Sandbox", "sandboxUID", sandboxID)
-		}
+		m.suspendUnavailableRoute(ctx, sandboxID, metadata)
 	}
 }
 
@@ -776,6 +779,7 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
 	}
 	proxyReady := m.routePublisher == nil || m.routeReady
 	m.mu.RUnlock()
+	m.retryRouteSuspensions(ctx)
 
 	result := make([]fastletapi.SandboxStatus, 0, len(snapshots))
 	for sandboxID, meta := range snapshots {

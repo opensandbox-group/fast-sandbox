@@ -604,6 +604,8 @@ type admissionRoutePublisher struct {
 	applyBlock     chan struct{}
 	removeError    error
 	reconcileError error
+	// suspendHook, when set, runs before SuspendRoute records the suspension.
+	suspendHook func(context.Context) error
 }
 
 func (p *admissionRoutePublisher) ApplyRoute(_ context.Context, route RoutePublication) error {
@@ -2101,6 +2103,14 @@ func TestStrictDeleteBeforeCreateSurvivesManagerRestart(t *testing.T) {
 }
 
 func (p *admissionRoutePublisher) SuspendRoute(ctx context.Context, route RoutePublication) error {
+	p.mu.Lock()
+	hook := p.suspendHook
+	p.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return err
+		}
+	}
 	return p.RemoveRoute(ctx, route)
 }
 func (p *admissionRoutePublisher) ResumeRoute(context.Context, RoutePublication) error { return nil }

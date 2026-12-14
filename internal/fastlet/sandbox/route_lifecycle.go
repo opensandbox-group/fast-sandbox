@@ -4,16 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
 	"k8s.io/klog/v2"
 
 	dataplane "fast-sandbox/internal/dataplane/contract"
+	"fast-sandbox/internal/observability"
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
+
+// routeSuspendTimeout bounds one Fastlet Proxy route suspension, a local
+// snapshot read plus one write; a timed-out attempt is retried.
+const routeSuspendTimeout = time.Second
 
 // ReconcileProxyRoutes is invoked after Fastlet Proxy reconnects. It rebuilds
 // the volatile RouteStore from runtime-backed manager state and is the only
@@ -439,6 +445,54 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
 		return nil
 	}
 	return m.suspendRoute(ctx, suspendedRoutePublication(identity))
+}
+
+// suspendUnavailableRoute suspends an unverified Sandbox's route on a context detached
+// from the caller. A failure queues a retry for this owner only, never a Fastlet-wide revoke.
+func (m *SandboxManager) suspendUnavailableRoute(ctx context.Context, sandboxID string, metadata *SandboxMetadata) {
+	suspendCtx, cancel := context.WithTimeout(
+		observability.InheritTrace(observability.DetachRequest(ctx), ctx), routeSuspendTimeout)
+	err := m.suspendRecoveryRoute(suspendCtx, metadata)
+	cancel()
+	m.mu.Lock()
+	repeated := m.routeSuspendRetry[sandboxID] == metadata
+	if err != nil && m.sandboxes[sandboxID] == metadata {
+		m.routeSuspendRetry[sandboxID] = metadata
+	} else if err == nil && repeated {
+		delete(m.routeSuspendRetry, sandboxID)
+	}
+	m.mu.Unlock()
+	if err == nil {
+		return
+	}
+	logger := klog.FromContext(ctx)
+	if repeated {
+		logger.V(2).Info("route suspension for unverified Sandbox still failing", "sandboxUID", sandboxID, "err", err)
+		return
+	}
+	logger.Error(err, "cannot suspend route for unverified Sandbox; retrying from heartbeats", "sandboxUID", sandboxID)
+}
+
+// retryRouteSuspensions retries queued suspensions in one background worker so a stalled
+// proxy cannot stall heartbeats. A promoted, replaced, or deleted owner leaves the queue.
+func (m *SandboxManager) retryRouteSuspensions(ctx context.Context) {
+	m.mu.Lock()
+	if m.routeSuspendRetrying || len(m.routeSuspendRetry) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	m.routeSuspendRetrying = true
+	pending := maps.Clone(m.routeSuspendRetry)
+	m.mu.Unlock()
+	ctx = observability.DetachRequest(ctx)
+	go func() {
+		for sandboxID, metadata := range pending {
+			m.suspendUnavailableRoute(ctx, sandboxID, metadata)
+		}
+		m.mu.Lock()
+		m.routeSuspendRetrying = false
+		m.mu.Unlock()
+	}()
 }
 
 func (m *SandboxManager) suspendRoute(ctx context.Context, publication RoutePublication) error {
