@@ -2043,7 +2043,7 @@ func (e *VMMEngine) launchAndDialVMM(ctx context.Context, spec directvm.VMStartS
 	})
 
 	if err := e.cfg.WaitSocket(ctx, params.apiAddress, firecrackerSocketWaitTimeout); err != nil {
-		return proc, nil, fmt.Errorf("%w: firecracker API socket did not appear: %w%s",
+		return proc, nil, fmt.Errorf("%w: firecracker API socket not ready: %w%s",
 			ErrRuntimeNotInitialized, err, readProcessLog(params.logDir))
 	}
 	if params.jailRoot != "" {

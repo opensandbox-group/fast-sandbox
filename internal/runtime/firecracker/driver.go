@@ -232,25 +232,32 @@ func removeJailRootDir(stateRoot, binaryPath, jailerPath, sandboxID string) erro
 
 const (
 	// socketPollInitialInterval and socketPollMaxInterval bound the exponential
-	// backoff while waiting for Firecracker to bind its API Unix socket.
+	// backoff while waiting for Firecracker to listen on its API Unix socket.
 	socketPollInitialInterval = 2 * time.Millisecond
 	socketPollMaxInterval     = 20 * time.Millisecond
 	bootPollInitialInterval   = 5 * time.Millisecond
 )
 
-// waitForAPISocket polls until the Firecracker API Unix socket exists, starting
-// at 2 ms and backing off exponentially to 20 ms so fast VMM startups do not
-// wait a full coarse poll interval.
+// Firecracker creates the socket path at bind time. The first API request
+// can still get ECONNREFUSED until the VMM calls listen.
 func waitForAPISocket(ctx context.Context, socketPath string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+	dialer := net.Dialer{Deadline: time.Now().Add(timeout)}
 	interval := socketPollInitialInterval
 	for {
-		if _, err := os.Stat(socketPath); err == nil {
+		conn, err := dialer.DialContext(ctx, "unix", socketPath)
+		if err == nil {
+			_ = conn.Close()
 			return nil
 		}
-		remaining := time.Until(deadline)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		remaining := time.Until(dialer.Deadline)
 		if remaining <= 0 {
-			return fmt.Errorf("socket %s not ready within %s", socketPath, timeout)
+			return fmt.Errorf("socket %s not ready within %s: %w", socketPath, timeout, err)
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
+			return err
 		}
 		wait := min(interval, remaining)
 		timer := time.NewTimer(wait)
