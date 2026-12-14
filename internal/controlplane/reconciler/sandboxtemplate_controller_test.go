@@ -289,44 +289,174 @@ func TestSandboxTemplateReconcileCreatesPodAndTracksPhase(t *testing.T) {
 }
 
 func TestSandboxTemplateReconcileFailedPod(t *testing.T) {
-	namespace, name := "tenant-a", "broken"
-	template := newSandboxTemplate(namespace, name)
-	reconciler := newSandboxTemplateReconciler(t, template)
-	key := client.ObjectKey{Namespace: namespace, Name: name}
-
-	reconcileOnce(t, reconciler, key)
-	pods := listBuilderPods(t, reconciler, namespace)
-	pod := &pods[0]
-	pod.Status.Phase = corev1.PodFailed
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-		Name: "build",
-		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-			ExitCode: 1, Message: "boom",
-		}},
-	}}
-	if err := reconciler.Status().Update(context.Background(), pod); err != nil {
-		t.Fatalf("update pod status: %v", err)
+	waiting := func(reason, message string) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: "build", State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message},
+		}}
 	}
-
-	reconcileOnce(t, reconciler, key)
-	var updated apiv1alpha2.SandboxTemplate
-	if err := reconciler.Get(context.Background(), key, &updated); err != nil {
-		t.Fatalf("get template: %v", err)
+	terminated := func(name, reason, message string, exitCode int32) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: name, State: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{Reason: reason, Message: message, ExitCode: exitCode},
+		}}
 	}
-	if updated.Status.Phase != apiv1alpha2.SandboxTemplatePhaseFailed {
-		t.Fatalf("expected Failed phase, got %s", updated.Status.Phase)
-	}
-	found := false
-	for _, condition := range updated.Status.Conditions {
-		if condition.Type == apiv1alpha2.SandboxTemplateConditionBuildSucceeded && condition.Status == "False" {
-			found = true
-			if condition.Message != "build pod failed (exit code 1): boom" {
-				t.Fatalf("expected failure message with exit code, got %q", condition.Message)
+	cleanExit := terminated("sidecar", "Completed", "", 0)
+	creating := waiting("ContainerCreating", "")
+	for _, test := range []struct {
+		name       string
+		reason     string
+		message    string
+		containers []corev1.ContainerStatus
+		want       string
+	}{
+		{
+			name:       "eviction while waiting",
+			reason:     "Evicted",
+			message:    "Pod ephemeral local storage usage exceeds the total limit of containers 14Gi. ",
+			containers: []corev1.ContainerStatus{creating},
+			want:       "Evicted: Pod ephemeral local storage usage exceeds the total limit of containers 14Gi.",
+		},
+		{
+			name:       "deadline with clean sidecar",
+			reason:     "DeadlineExceeded",
+			message:    "Pod was active longer than specified deadline",
+			containers: []corev1.ContainerStatus{cleanExit, creating},
+			want:       "DeadlineExceeded: Pod was active longer than specified deadline",
+		},
+		{
+			name:    "no container statuses",
+			reason:  "Evicted",
+			message: "out of storage",
+			want:    "Evicted: out of storage",
+		},
+		{
+			name:       "reason alone",
+			reason:     "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{waiting("PodInitializing", "")},
+			want:       "DeadlineExceeded",
+		},
+		{
+			name:       "duplicate waiting detail",
+			reason:     " Evicted ",
+			message:    "out of storage",
+			containers: []corev1.ContainerStatus{waiting("Evicted", "out of storage")},
+			want:       "Evicted: out of storage",
+		},
+		{
+			name:       "actionable waiting error",
+			reason:     "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{cleanExit, waiting("CreateContainerConfigError", "missing secret")},
+			want:       "DeadlineExceeded | CreateContainerConfigError: missing secret",
+		},
+		{
+			name:       "nonzero exit",
+			reason:     "Evicted",
+			message:    "out of storage",
+			containers: []corev1.ContainerStatus{cleanExit, terminated("build", "Error", "write failed", 1)},
+			want:       "Evicted: out of storage | Error (exit code 1): write failed",
+		},
+		{
+			name:       "eviction with terminated builder",
+			reason:     "Evicted",
+			message:    "out of storage ",
+			containers: []corev1.ContainerStatus{terminated("build", "Error", "", 143)},
+			want:       "Evicted: out of storage | Error (exit code 143)",
+		},
+		{
+			name:   "repeated container errors",
+			reason: "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "Error", "stopped", 143),
+				terminated("sidecar", "Error", "stopped", 143),
+			},
+			want: "DeadlineExceeded | Error (exit code 143): stopped",
+		},
+		{
+			name:       "only exit code is new",
+			reason:     "Error",
+			message:    "write failed",
+			containers: []corev1.ContainerStatus{terminated("build", "Error", "write failed", 1)},
+			want:       "Error: write failed | Error (exit code 1): write failed",
+		},
+		{
+			name:   "same reason with different exits",
+			reason: "Evicted",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "Error", "write failed", 1),
+				terminated("sidecar", "Error", "stopped", 143),
+			},
+			want: "Evicted | Error (exit code 1): write failed | Error (exit code 143): stopped",
+		},
+		{
+			name:   "same reason and exit with different messages",
+			reason: "Evicted",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "Error", "write failed", 1),
+				terminated("sidecar", "Error", "stopped", 1),
+			},
+			want: "Evicted | Error (exit code 1): write failed | Error (exit code 1): stopped",
+		},
+		{
+			name:   "different reasons with the same exit",
+			reason: "DeadlineExceeded",
+			containers: []corev1.ContainerStatus{
+				terminated("build", "OOMKilled", "", 137),
+				terminated("sidecar", "Error", "", 137),
+			},
+			want: "DeadlineExceeded | OOMKilled (exit code 137) | Error (exit code 137)",
+		},
+		{
+			name:       "empty termination reason",
+			reason:     "Evicted",
+			message:    "out of storage",
+			containers: []corev1.ContainerStatus{terminated("build", "", "boom", 1)},
+			want:       "Evicted: out of storage | (exit code 1): boom",
+		},
+		{
+			name:       "waiting reason matches pod but message differs",
+			reason:     "Evicted",
+			message:    "node low on disk",
+			containers: []corev1.ContainerStatus{waiting("Evicted", "container evicted")},
+			want:       "Evicted: node low on disk | Evicted: container evicted",
+		},
+		{
+			name:       "no pod reason with exit",
+			containers: []corev1.ContainerStatus{terminated("build", "", "boom", 1)},
+			want:       "build pod failed (exit code 1): boom",
+		},
+		{
+			name:       "no pod reason while waiting",
+			containers: []corev1.ContainerStatus{waiting("CreateContainerConfigError", "missing secret")},
+			want:       "CreateContainerConfigError: missing secret",
+		},
+		{name: "no diagnostics", want: "build pod failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "broken")
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+			pods := listBuilderPods(t, r, template.Namespace)
+			require.Len(t, pods, 1)
+			pod := &pods[0]
+			pod.Status = corev1.PodStatus{
+				Phase:             corev1.PodFailed,
+				Reason:            test.reason,
+				Message:           test.message,
+				ContainerStatuses: test.containers,
+				StartTime:         ptr(metav1.Now()),
 			}
-		}
-	}
-	if !found {
-		t.Fatalf("expected a Failed BuildSucceeded condition")
+			require.NoError(t, r.Status().Update(context.Background(), pod))
+
+			reconcileOnce(t, r, key)
+			var updated apiv1alpha2.SandboxTemplate
+			require.NoError(t, r.Get(context.Background(), key, &updated))
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseFailed, updated.Status.Phase)
+			condition := findBuildCondition(t, &updated)
+			require.Equal(t, corev1.ConditionFalse, condition.Status)
+			require.Equal(t, "PodFailed", condition.Reason)
+			require.Equal(t, test.want, condition.Message)
+			require.Len(t, listBuilderPods(t, r, template.Namespace), 1)
+		})
 	}
 }
 
