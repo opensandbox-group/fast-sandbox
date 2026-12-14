@@ -147,24 +147,24 @@ func TestNodeDaemonRecoveryFlagsAndAttestationWindow(t *testing.T) {
 		},
 		{
 			name:     "explicit off mode",
-			env:      []string{"OVERLAYBD_RECOVERY_MODE=off", "OVERLAYBD_RECOVERY_TIMEOUT=15"},
-			wantArgs: []string{"--recovery", "off", "--recovery-timeout", "15"},
+			env:      []string{"OVERLAYBD_RECOVERY_MODE=off"},
+			wantArgs: []string{"--recovery", "off", "--recovery-timeout", "60"},
 		},
 		{
 			name:        "attestation waits past legacy 100-poll limit during recovery",
-			env:         []string{"OVERLAYBD_RECOVERY_MODE=auto", "OVERLAYBD_RECOVERY_TIMEOUT=5"},
-			wantArgs:    []string{"--recovery", "auto", "--recovery-timeout", "5"},
+			env:         []string{"OVERLAYBD_RECOVERY_MODE=auto"},
+			wantArgs:    []string{"--recovery", "auto", "--recovery-timeout", "60"},
 			publishPoll: 120,
+		},
+		{
+			name:    "manual mode rejected",
+			env:     []string{"OVERLAYBD_RECOVERY_MODE=manual"},
+			wantErr: "OVERLAYBD_RECOVERY_MODE must be off or auto",
 		},
 		{
 			name:    "invalid mode rejected",
 			env:     []string{"OVERLAYBD_RECOVERY_MODE=bogus"},
-			wantErr: "OVERLAYBD_RECOVERY_MODE must be off, auto, or manual",
-		},
-		{
-			name:    "invalid timeout rejected",
-			env:     []string{"OVERLAYBD_RECOVERY_TIMEOUT=0"},
-			wantErr: "OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600",
+			wantErr: "OVERLAYBD_RECOVERY_MODE must be off or auto",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -46,26 +46,15 @@ elif [ "$pool_low" != 0 ] && [ "$pool_size" = 0 ]; then
 fi
 recovery_mode=${OVERLAYBD_RECOVERY_MODE:-auto}
 case "$recovery_mode" in
-  off|auto|manual) ;;
-  *) echo 'OVERLAYBD_RECOVERY_MODE must be off, auto, or manual' >&2; exit 1 ;;
+  off|auto) ;;
+  *) echo 'OVERLAYBD_RECOVERY_MODE must be off or auto' >&2; exit 1 ;;
 esac
-recovery_timeout=${OVERLAYBD_RECOVERY_TIMEOUT:-60}
-case "$recovery_timeout" in
-  ''|0*|*[!0-9]*)
-    echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
-    exit 1
-    ;;
-esac
-if ! { [ "$recovery_timeout" -ge 1 ] && [ "$recovery_timeout" -le 600 ]; } 2>/dev/null; then
-  echo 'OVERLAYBD_RECOVERY_TIMEOUT must be an integer between 1 and 600 without leading zeros' >&2
-  exit 1
-fi
-# With recovery enabled, overlaybd-ublkd completes startup recovery and pool
-# prewarm before binding ublkd.sock; scale the attestation wait accordingly so
+# With recovery enabled, overlaybd-ublkd completes startup recovery (60s window)
+# and pool prewarm before binding ublkd.sock; wait 90s (60s + 30s headroom) so
 # RootfsOnly qualification does not time out during recovery.
 socket_wait_attempts=100
-if [ "$recovery_mode" != off ]; then
-  socket_wait_attempts=$(( (recovery_timeout + 30) * 10 ))
+if [ "$recovery_mode" = auto ]; then
+  socket_wait_attempts=900
 fi
 # Persist daemon recovery metadata outside $cache so wiping the block cache
 # across restarts preserves ublksrv_flags ownership and active device state
@@ -113,7 +102,7 @@ fi
      --pool-high "$pool_high" \
      --pool-size-gb "$pool_size" \
      --recovery "$recovery_mode" \
-     --recovery-timeout "$recovery_timeout" \
+     --recovery-timeout 60 \
      --instance-tag "$instance_tag" &
 daemon_pid=$!
 cleanup() {
