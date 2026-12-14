@@ -3,6 +3,7 @@ package oci_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -483,4 +484,176 @@ func TestNodeToolInstallVerifiesBeforePublishing(t *testing.T) {
 	retained, err := os.ReadFile(filepath.Join(target, "releases", first, "bin/fsb-vm"))
 	require.NoError(t, err)
 	require.Equal(t, payload, retained)
+}
+
+func TestNodeDaemonCacheRefillSize(t *testing.T) {
+	raw, err := os.ReadFile("node-daemon.sh")
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		env        []string
+		wantRefill uint32
+		wantErr    string
+	}{
+		{
+			name:       "defaults to 1 MiB",
+			wantRefill: 1048576,
+		},
+		{
+			name:       "empty env defaults to 1 MiB",
+			env:        []string{"OVERLAYBD_CACHE_REFILL_SIZE="},
+			wantRefill: 1048576,
+		},
+		{
+			name:       "custom override 256 KiB",
+			env:        []string{"OVERLAYBD_CACHE_REFILL_SIZE=262144"},
+			wantRefill: 262144,
+		},
+		{
+			name:       "minimum valid 4 KiB",
+			env:        []string{"OVERLAYBD_CACHE_REFILL_SIZE=4096"},
+			wantRefill: 4096,
+		},
+		{
+			name:       "maximum valid 64 MiB",
+			env:        []string{"OVERLAYBD_CACHE_REFILL_SIZE=67108864"},
+			wantRefill: 67108864,
+		},
+		{
+			name:    "non power of two rejected",
+			env:     []string{"OVERLAYBD_CACHE_REFILL_SIZE=300000"},
+			wantErr: "OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864",
+		},
+		{
+			name:    "below minimum rejected",
+			env:     []string{"OVERLAYBD_CACHE_REFILL_SIZE=2048"},
+			wantErr: "OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864",
+		},
+		{
+			name:    "above maximum rejected",
+			env:     []string{"OVERLAYBD_CACHE_REFILL_SIZE=134217728"},
+			wantErr: "OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864",
+		},
+		{
+			name:    "zero rejected",
+			env:     []string{"OVERLAYBD_CACHE_REFILL_SIZE=0"},
+			wantErr: "OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864",
+		},
+		{
+			name:    "leading zero rejected",
+			env:     []string{"OVERLAYBD_CACHE_REFILL_SIZE=01048576"},
+			wantErr: "OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864",
+		},
+		{
+			name:    "non numeric rejected",
+			env:     []string{"OVERLAYBD_CACHE_REFILL_SIZE=1Mi"},
+			wantErr: "OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Keep Unix socket path below the 104-byte sun_path limit on Darwin.
+			socketDir, err := os.MkdirTemp("/tmp", "fsb-oci-*")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+			require.NoError(t, os.Chmod(socketDir, 0700))
+			tools := filepath.Join(dir, "tools")
+			require.NoError(t, os.MkdirAll(tools, 0700))
+			script := strings.NewReplacer("/run/fast-sandbox/overlaybd", socketDir, "/opt/fast-sandbox/oci/current/bin", tools).Replace(string(raw))
+			launcher := filepath.Join(dir, "launcher.sh")
+			require.NoError(t, os.WriteFile(launcher, []byte(script), 0600))
+
+			shims := map[string]string{
+				"overlaybd-ublkd": `#!/bin/sh
+echo $$ > "$TEST_NODE_DIR/daemon.pid"
+if [ -S "$TEST_SOCKET_DIR/ready.sock" ]; then
+  mv "$TEST_SOCKET_DIR/ready.sock" "$2"
+fi
+exec /bin/sleep 60
+`,
+				"fsb-vm": "#!/bin/sh\necho record > \"$TEST_SOCKET_DIR/ublkd.sock.qualification.json\"\n",
+				"sleep":  "#!/bin/sh\nexec /bin/sleep 0.01\n",
+			}
+			if runtime.GOOS != "linux" {
+				shims["flock"] = "#!/bin/sh\nexit 0\n"
+			}
+			for name, contents := range shims {
+				require.NoError(t, os.WriteFile(filepath.Join(tools, name), []byte(contents), 0755))
+			}
+
+			if tc.wantErr == "" {
+				listener, err := net.Listen("unix", filepath.Join(socketDir, "ready.sock"))
+				require.NoError(t, err)
+				defer listener.Close()
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, "sh", launcher)
+			env := append(os.Environ(), "TEST_NODE_DIR="+dir, "TEST_SOCKET_DIR="+socketDir, "FAST_SANDBOX_STATE_ROOT="+filepath.Join(dir, "state"), "PATH="+tools+":"+os.Getenv("PATH"))
+			command.Env = append(env, tc.env...)
+
+			if tc.wantErr != "" {
+				out, err := command.CombinedOutput()
+				require.Error(t, err)
+				require.Contains(t, string(out), tc.wantErr)
+				require.NoFileExists(t, filepath.Join(socketDir, "service.json"))
+				require.NoFileExists(t, filepath.Join(dir, "daemon.pid"))
+				return
+			}
+
+			logPath := filepath.Join(dir, "launcher.log")
+			log, err := os.Create(logPath)
+			require.NoError(t, err)
+			defer log.Close()
+			command.Stdout, command.Stderr = log, log
+			require.NoError(t, command.Start())
+			t.Cleanup(func() {
+				if command.ProcessState != nil {
+					return
+				}
+				_ = command.Process.Kill()
+				if pidRaw, err := os.ReadFile(filepath.Join(dir, "daemon.pid")); err == nil {
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw))); err == nil {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}
+				_ = command.Wait()
+			})
+
+			record := filepath.Join(socketDir, "ublkd.sock.qualification.json")
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(record)
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond)
+
+			serviceRaw, err := os.ReadFile(filepath.Join(socketDir, "service.json"))
+			require.NoError(t, err)
+			var cfg struct {
+				CacheConfig struct {
+					RefillSize uint32 `json:"refillSize"`
+				} `json:"cacheConfig"`
+			}
+			require.NoError(t, json.Unmarshal(serviceRaw, &cfg))
+			require.Equal(t, tc.wantRefill, cfg.CacheConfig.RefillSize)
+
+			require.NoError(t, command.Process.Signal(syscall.SIGTERM))
+			var exit *exec.ExitError
+			require.ErrorAs(t, command.Wait(), &exit)
+			require.Equal(t, 143, exit.ExitCode())
+		})
+	}
+}
+
+func TestOverlayBDConfigDefaultRefillSize(t *testing.T) {
+	raw, err := os.ReadFile("overlaybd.json")
+	require.NoError(t, err)
+	var cfg struct {
+		CacheConfig struct {
+			RefillSize uint32 `json:"refillSize"`
+		} `json:"cacheConfig"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	require.Equal(t, uint32(1048576), cfg.CacheConfig.RefillSize)
 }
