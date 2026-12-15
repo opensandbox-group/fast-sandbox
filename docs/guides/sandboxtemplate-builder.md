@@ -64,6 +64,8 @@ SandboxTemplate CR (format: overlaybd, publish: oci://registry/repo)
 
 See the [OverlayBD OCI guide](overlaybd-oci-sandboxes.md) for node-side daemon setup, credential scoping, and pool configuration.
 
+OCI build Pods run `overlaybd-ublkd` in a separate container cgroup so that snapshot writes and their backing I/O can make progress independently under memory pressure. The builder waits for the daemon over a shared Unix socket, and the daemon shuts down when the builder exits. Upgrade the controller and builder image together. Use `kubectl logs <build-pod> -c overlaybd` for daemon diagnostics.
+
 ## Prerequisites and builder image
 
 | Item | Requirement |
