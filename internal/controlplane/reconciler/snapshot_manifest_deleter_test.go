@@ -1,0 +1,453 @@
+package reconciler
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
+	orchestration "fast-sandbox/internal/controlplane/orchestrator"
+	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/registryconfig"
+)
+
+func newSnapshotDeleterTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	return scheme
+}
+
+func compiledRegistrySecretForTest(t *testing.T, namespace, poolName string) *corev1.Secret {
+	t.Helper()
+	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{
+		Host:          "registry.example.com",
+		Username:      "reader",
+		Password:      "read-pass",
+		WriteUsername: "writer",
+		WritePassword: "write-pass",
+	}})
+	require.NoError(t, err)
+	payload, err := json.Marshal(compiled)
+	require.NoError(t, err)
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: registrySecretName(poolName)},
+		Data:       map[string][]byte{registryconfig.SecretKey: payload},
+	}
+}
+
+func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
+	scheme := newSnapshotDeleterTestScheme(t)
+	digest := strings.Repeat("c", 64)
+	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + digest
+	input := DeleteSnapshotManifestInput{
+		Namespace:      "default",
+		PoolRef:        "pool-a",
+		ManifestRef:    manifestRef,
+		SnapshotID:     "snap-parent",
+		ArtifactDigest: digest,
+	}
+
+	t.Run("blocks while active or deleting Sandbox references manifestRef", func(t *testing.T) {
+		now := metav1.Now()
+		deletingSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "sb-deleting",
+				Namespace:         "default",
+				UID:               types.UID("sb-uid-1"),
+				DeletionTimestamp: &now,
+				Finalizers:        []string{assignment.CleanupFinalizer},
+			},
+			Spec: apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), deletingSB).
+			Build()
+
+		deleteCalls := 0
+		deleter := &SnapshotManifestDeleter{
+			Client: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				deleteCalls++
+				return nil
+			},
+		}
+		err := deleter.DeleteManifest(t.Context(), input)
+		require.ErrorIs(t, err, ErrSnapshotManifestInUse)
+		require.Zero(t, deleteCalls)
+	})
+
+	t.Run("blocks while detached Publishing child snapshot depends on manifestRef after source Sandbox deletion", func(t *testing.T) {
+		childSnap := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "snap-child",
+				Namespace:   "default",
+				Annotations: map[string]string{assignment.AnnotationSnapshotSourceImage: manifestRef},
+			},
+			Spec: apiv1alpha2.SandboxSnapshotSpec{
+				SandboxRef: apiv1alpha2.SandboxRef{Name: "deleted-sb", Namespace: "default", UID: types.UID("gone")},
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase: apiv1alpha2.SandboxSnapshotPhasePublishing,
+			},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), childSnap).
+			Build()
+
+		deleter := &SnapshotManifestDeleter{
+			Client: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must not be called while detached child snapshot is Publishing")
+				return nil
+			},
+		}
+		err := deleter.DeleteManifest(t.Context(), input)
+		require.ErrorIs(t, err, ErrSnapshotManifestInUse)
+		var inUse *SnapshotManifestInUseError
+		require.ErrorAs(t, err, &inUse)
+		require.Equal(t, 1, inUse.ChildSnapshots)
+	})
+
+	t.Run("durable reader catches newly created Sandbox missing from stale cache", func(t *testing.T) {
+		staleCache := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a")).
+			Build()
+		liveSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-just-created", Namespace: "default"},
+			Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+		}
+		durable := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), liveSB).
+			Build()
+
+		deleter := &SnapshotManifestDeleter{
+			Client:        staleCache,
+			DurableReader: durable,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must not run when durable reader sees a live Sandbox")
+				return nil
+			},
+		}
+		err := deleter.DeleteManifest(t.Context(), input)
+		require.ErrorIs(t, err, ErrSnapshotManifestInUse)
+	})
+
+	t.Run("succeeds once child snapshot is terminal and uses write credentials even when Succeeded owner CR exists", func(t *testing.T) {
+		ownerSnap := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-parent-cr", Namespace: "default"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				ManifestRef: manifestRef,
+			},
+		}
+		childDone := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "snap-child-done",
+				Namespace:   "default",
+				Annotations: map[string]string{assignment.AnnotationSnapshotSourceImage: manifestRef},
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase: apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), ownerSnap, childDone).
+			Build()
+
+		var capturedUser, capturedPass, capturedRef, capturedID string
+		deleter := &SnapshotManifestDeleter{
+			Client:        k8sClient,
+			DurableReader: k8sClient,
+			DeletePair: func(ctx context.Context, reference, id string, credentials ocitemplate.CredentialFunc, _ ...ocitemplate.RepositoryOption) error {
+				capturedRef = reference
+				capturedID = id
+				cred, err := credentials(ctx, "registry.example.com/snapshots/demo")
+				require.NoError(t, err)
+				capturedUser, capturedPass = cred.Username, cred.Password
+				return nil
+			},
+		}
+		require.NoError(t, deleter.DeleteManifest(t.Context(), input))
+		require.Equal(t, manifestRef, capturedRef)
+		require.Equal(t, "snap-parent", capturedID)
+		require.Equal(t, "writer", capturedUser)
+		require.Equal(t, "write-pass", capturedPass)
+	})
+}
+
+func TestSandboxSnapshotReconcilerTerminalTTLDefaultRetainsManifest(t *testing.T) {
+	scheme := newSnapshotDeleterTestScheme(t)
+	digest := strings.Repeat("d", 64)
+	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + digest
+	completedAt := metav1.NewTime(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-ttl-retain",
+			Namespace:   "default",
+			UID:         types.UID("snap-ttl-uid"),
+			Finalizers:  []string{SandboxSnapshotFinalizerName},
+			Annotations: map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			SnapshotID:     "snap-id-ttl",
+			ManifestRef:    manifestRef,
+			ArtifactDigest: digest,
+			CompletedAt:    &completedAt,
+		},
+	}
+	// Active Sandbox referencing manifestRef: TTL CR cleanup with default
+	// DeleteManifestOnTTL=false must STILL delete the CR immediately without
+	// calling DeletePair.
+	activeSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sb-active", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&apiv1alpha2.SandboxSnapshot{}).
+		WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), snap, activeSB).
+		Build()
+
+	deleteCalls := 0
+	now := completedAt.Add(5 * time.Minute)
+	reconciler := &SandboxSnapshotReconciler{
+		Client:        k8sClient,
+		DurableReader: k8sClient,
+		ManifestDeleter: &SnapshotManifestDeleter{
+			Client:        k8sClient,
+			DurableReader: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				deleteCalls++
+				return nil
+			},
+		},
+		Orchestrator: &orchestration.Orchestrator{},
+		TerminalTTL:  10 * time.Minute,
+		Now:          func() time.Time { return now },
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snap.Name}}
+	// Before TTL expiry: requeues for the remaining 5m and leaves CR intact.
+	res, err := reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Minute, res.RequeueAfter)
+
+	// After TTL expiry: annotates retain-artifact=true and marks CR deleting.
+	now = completedAt.Add(11 * time.Minute)
+	_, err = reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	var afterTTL apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), req.NamespacedName, &afterTTL))
+	require.False(t, afterTTL.DeletionTimestamp.IsZero())
+	require.Equal(t, "true", afterTTL.Annotations[assignment.AnnotationSnapshotRetainArtifact])
+
+	// Reconciling deletion removes the finalizer and CR without calling DeletePair.
+	_, err = reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Zero(t, deleteCalls)
+	err = k8sClient.Get(t.Context(), req.NamespacedName, &afterTTL)
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestSandboxSnapshotReconcilerDeletionHoldsUntilConsumersClear(t *testing.T) {
+	scheme := newSnapshotDeleterTestScheme(t)
+	digest := strings.Repeat("e", 64)
+	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + digest
+	now := metav1.Now()
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-held",
+			Namespace:         "default",
+			UID:               types.UID("snap-held-uid"),
+			DeletionTimestamp: &now,
+			Finalizers:        []string{SandboxSnapshotFinalizerName},
+			Annotations:       map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			SnapshotID:     "snap-id-held",
+			ManifestRef:    manifestRef,
+			ArtifactDigest: digest,
+		},
+	}
+	activeSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sb-consumer", Namespace: "default"},
+		Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&apiv1alpha2.SandboxSnapshot{}).
+		WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), snap, activeSB).
+		Build()
+
+	deleteCalls := 0
+	reconciler := &SandboxSnapshotReconciler{
+		Client:        k8sClient,
+		DurableReader: k8sClient,
+		ManifestDeleter: &SnapshotManifestDeleter{
+			Client:        k8sClient,
+			DurableReader: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				deleteCalls++
+				return nil
+			},
+		},
+		Orchestrator: &orchestration.Orchestrator{},
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snap.Name}}
+
+	// While activeSB exists: DeletePair is held and finalizer remains.
+	res, err := reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, SnapshotDeletionBlockedRequeueInterval, res.RequeueAfter)
+	require.Zero(t, deleteCalls)
+	var held apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), req.NamespacedName, &held))
+	require.Contains(t, held.Finalizers, SandboxSnapshotFinalizerName)
+
+	// Watch mapping enqueues the terminating snapshot when activeSB disappears.
+	enqueued := reconciler.mapSandboxToDeletingSnapshots(t.Context(), activeSB)
+	require.Equal(t, []ctrl.Request{req}, enqueued)
+
+	// Once activeSB is deleted: DeletePair executes and finalizer/CR are removed.
+	require.NoError(t, k8sClient.Delete(t.Context(), activeSB))
+	_, err = reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleteCalls)
+	err = k8sClient.Get(t.Context(), req.NamespacedName, &held)
+	require.True(t, apierrors.IsNotFound(err))
+}
+
+func TestSandboxSnapshotReconcilerTTLWithDeleteManifestEnabled(t *testing.T) {
+	scheme := newSnapshotDeleterTestScheme(t)
+	digest := strings.Repeat("f", 64)
+	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + digest
+	completedAt := metav1.NewTime(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	ttlSec := int32(60)
+	delOnTTL := true
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-ttl-del",
+			Namespace:   "default",
+			UID:         types.UID("snap-ttl-del-uid"),
+			Finalizers:  []string{SandboxSnapshotFinalizerName},
+			Annotations: map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			TTLSecondsAfterFinished: &ttlSec,
+			DeleteManifestOnTTL:     &delOnTTL,
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			SnapshotID:     "snap-id-ttl-del",
+			ManifestRef:    manifestRef,
+			ArtifactDigest: digest,
+			CompletedAt:    &completedAt,
+		},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&apiv1alpha2.SandboxSnapshot{}).
+		WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), snap).
+		Build()
+
+	deleteCalls := 0
+	reconciler := &SandboxSnapshotReconciler{
+		Client:        k8sClient,
+		DurableReader: k8sClient,
+		ManifestDeleter: &SnapshotManifestDeleter{
+			Client:        k8sClient,
+			DurableReader: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				deleteCalls++
+				return nil
+			},
+		},
+		Orchestrator: &orchestration.Orchestrator{},
+		Now:          func() time.Time { return completedAt.Add(2 * time.Minute) },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snap.Name}}
+
+	_, err := reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	var deleting apiv1alpha2.SandboxSnapshot
+	require.NoError(t, k8sClient.Get(t.Context(), req.NamespacedName, &deleting))
+	require.False(t, deleting.DeletionTimestamp.IsZero())
+	require.Empty(t, deleting.Annotations[assignment.AnnotationSnapshotRetainArtifact])
+
+	_, err = reconciler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleteCalls)
+	require.True(t, apierrors.IsNotFound(k8sClient.Get(t.Context(), req.NamespacedName, &deleting)))
+}
+
+func TestMapChildSnapshotToDeletingParents(t *testing.T) {
+	scheme := newSnapshotDeleterTestScheme(t)
+	parentRef := "oci://registry.example.com/snapshots/demo@sha256:" + strings.Repeat("1", 64)
+	now := metav1.Now()
+	parentSnap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "snap-parent",
+			Namespace:         "default",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{SandboxSnapshotFinalizerName},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef: parentRef,
+		},
+	}
+	childSnap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-child",
+			Namespace:   "default",
+			Annotations: map[string]string{assignment.AnnotationSnapshotSourceImage: parentRef},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhaseSucceeded},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+		WithObjects(parentSnap, childSnap).
+		Build()
+
+	r := &SandboxSnapshotReconciler{Client: k8sClient}
+	got := r.mapChildSnapshotToDeletingParents(t.Context(), childSnap)
+	require.Equal(t, []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: "default", Name: "snap-parent"}}}, got)
+}
+
+var _ client.Object = &apiv1alpha2.SandboxSnapshot{}

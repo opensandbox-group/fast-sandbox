@@ -40,6 +40,7 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 	"fast-sandbox/internal/componentlog"
 	"fast-sandbox/internal/controlplane"
+	"fast-sandbox/internal/controlplane/controllerinternal"
 	"fast-sandbox/internal/controlplane/fastletcontrol"
 	"fast-sandbox/internal/controlplane/fastpath"
 	"fast-sandbox/internal/controlplane/lifecycle"
@@ -101,6 +102,11 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	var defaultResumeTimeout time.Duration
 	var pauseTimeout time.Duration
 	var pauseRollbackGrace time.Duration
+	var snapshotTerminalTTL time.Duration
+	var snapshotDeleteManifestOnTTL bool
+	var controllerInternalBindAddress string
+	var controllerInternalURL string
+	var controllerInternalAuthSubjects string
 	defaultFastletProxyResources := reconciler.DefaultFastletProxyResources()
 
 	flag.StringVar(&roleValue, "role", "all", "Control-plane role: fastpath, controller, or all.")
@@ -145,6 +151,11 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.DurationVar(&defaultResumeTimeout, "default-resume-timeout", lifecycle.DefaultResumeTimeout, "Default fresh runtime window granted when ResumeSandbox omits expires_at_unix_seconds for a Sandbox with a prior runtime deadline.")
 	flag.DurationVar(&pauseTimeout, "pause-timeout", lifecycle.DefaultPauseTimeout, "Maximum time a pre-release PAUSING Sandbox may retry before rolling back to Running.")
 	flag.DurationVar(&pauseRollbackGrace, "pause-rollback-grace", lifecycle.DefaultPauseRollbackGrace, "One-shot recovery grace window applied when a PAUSING failure or timeout rolls back past or near the original runtime expireTime (0 disables grace).")
+	flag.DurationVar(&snapshotTerminalTTL, "snapshot-terminal-ttl", 0, "Cluster default duration after completion before a terminal SandboxSnapshot CR is automatically deleted from etcd (0 disables automatic expiration unless overridden per CR).")
+	flag.BoolVar(&snapshotDeleteManifestOnTTL, "snapshot-delete-manifest-on-ttl", false, "Whether automatic SandboxSnapshot TTL expiration also deletes the remote OCI manifest (default false retains the remote manifest).")
+	flag.StringVar(&controllerInternalBindAddress, "controller-internal-bind-address", "", "Internal HTTP listen address on the controller role for FastPath -> Controller delegated operations such as DeleteSnapshotManifest (empty disables).")
+	flag.StringVar(&controllerInternalURL, "controller-internal-url", envOrDefault("FAST_SANDBOX_CONTROLLER_INTERNAL_URL", ""), "Controller internal HTTP base URL used by FastPath to delegate DeleteSnapshotManifest without holding Secret RBAC.")
+	flag.StringVar(&controllerInternalAuthSubjects, "controller-internal-auth-subjects", envOrDefault("FAST_SANDBOX_CONTROLLER_INTERNAL_AUTH_SUBJECTS", ""), "Comma-separated ServiceAccount subjects allowed to call the controller internal HTTP API; empty defaults to the platform ServiceAccounts in this control plane's namespace.")
 	componentlog.InitFlags(nil)
 	flag.Parse()
 
@@ -300,7 +311,13 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		DisableResourceAwarePlacement: !resourceAwarePlacement,
 	}
 
+	var manifestDeleter controllerinternal.ManifestDeleter
 	if role.RunsControllers() {
+		snapshotManifestDeleter := &reconciler.SnapshotManifestDeleter{
+			Client:        manager.GetClient(),
+			DurableReader: durableClient,
+		}
+		manifestDeleter = snapshotManifestDeleter
 		if err := (&reconciler.SandboxReconciler{
 			Client: manager.GetClient(), Scheme: manager.GetScheme(), Orchestrator: orchestrator,
 			MaxConcurrentReconciles: sandboxReconcileWorkers,
@@ -336,10 +353,41 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			os.Exit(1)
 		}
 		if err := (&reconciler.SandboxSnapshotReconciler{
-			Client: manager.GetClient(), Scheme: manager.GetScheme(), Orchestrator: orchestrator,
+			Client: manager.GetClient(), DurableReader: durableClient, ManifestDeleter: snapshotManifestDeleter,
+			Scheme: manager.GetScheme(), Orchestrator: orchestrator,
+			TerminalTTL: snapshotTerminalTTL, DeleteManifestOnTTL: snapshotDeleteManifestOnTTL,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxSnapshot controller")
 			os.Exit(1)
+		}
+		if strings.TrimSpace(controllerInternalBindAddress) != "" {
+			internalSubjects := fastletauth.ParseSubjects(controllerInternalAuthSubjects)
+			if controllerInternalAuthSubjects != "" && len(internalSubjects) == 0 {
+				klog.ErrorS(nil, "--controller-internal-auth-subjects is set but contains no usable subject")
+				os.Exit(1)
+			}
+			if len(internalSubjects) == 0 {
+				internalSubjects = fastletauth.PlatformSubjectsForNamespace(fastletAuthIdentity.Namespace)
+			}
+			internalAuth, err := fastletauth.NewAuthenticator(fastletAuthIssuer, controllerinternal.Audience, internalSubjects, nil)
+			if err != nil {
+				klog.ErrorS(err, "Initialize controller internal authenticator")
+				os.Exit(1)
+			}
+			internalServer := controllerinternal.NewServer(snapshotManifestDeleter, internalAuth)
+			if err := manager.Add(&nonLeaderHTTPServer{
+				server: &http.Server{
+					Addr:              strings.TrimSpace(controllerInternalBindAddress),
+					Handler:           internalServer,
+					ReadHeaderTimeout: 5 * time.Second,
+					ReadTimeout:       30 * time.Second,
+					WriteTimeout:      90 * time.Second,
+					IdleTimeout:       time.Minute,
+				},
+			}); err != nil {
+				klog.ErrorS(err, "Register controller internal HTTP server", "address", controllerInternalBindAddress)
+				os.Exit(1)
+			}
 		}
 	} else if role.RunsFastPath() {
 		if err := reconciler.IndexSnapshotManifestRef(context.Background(), manager.GetFieldIndexer()); err != nil {
@@ -349,6 +397,14 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		if err := reconciler.IndexSnapshotTemplateName(context.Background(), manager.GetFieldIndexer()); err != nil {
 			klog.ErrorS(err, "Index SandboxSnapshot templateName for FastPath cache")
 			os.Exit(1)
+		}
+		if strings.TrimSpace(controllerInternalURL) != "" {
+			internalTokenSource, err := newTokenRequestSource(restConfig, fastletAuthIdentity, controllerinternal.Audience)
+			if err != nil {
+				klog.ErrorS(err, "Configure controller internal token source")
+				os.Exit(1)
+			}
+			manifestDeleter = controllerinternal.NewClient(controllerInternalURL, internalTokenSource)
 		}
 	}
 
@@ -418,7 +474,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			K8sClient: durableClient, RouteCache: manager.GetClient(), Orchestrator: orchestrator,
 			DiagnosticsClient: fastletClient,
 			CredentialIssuer:  credentialIssuer, SandboxProxyBaseURL: sandboxProxyBaseURL,
-			Retention: retentionConfig,
+			Retention:       retentionConfig,
+			ManifestDeleter: manifestDeleter,
 		})
 		if httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer); httpServer != nil {
 			if tlsConfig != nil {
@@ -640,6 +697,43 @@ func sortedCacheNamespaceNames(configs map[string]cache.Config) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func newTokenRequestSource(restConfig *rest.Config, identity fastletauth.PodServiceAccountIdentity, audience string) (fastletauth.TokenSource, error) {
+	authenticationClient, err := corev1client.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("create core client for TokenRequest: %w", err)
+	}
+	return fastletauth.NewTokenRequestSource(func(ctx context.Context, namespace, name string, request *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
+		return authenticationClient.ServiceAccounts(namespace).CreateToken(ctx, name, request, metav1.CreateOptions{})
+	}, identity, audience), nil
+}
+
+// nonLeaderHTTPServer runs an HTTP server on every controller replica (leader
+// and standby) so Service-routed internal RPCs never fail on standby pods.
+type nonLeaderHTTPServer struct {
+	server *http.Server
+}
+
+func (*nonLeaderHTTPServer) NeedLeaderElection() bool { return false }
+
+func (s *nonLeaderHTTPServer) Start(ctx context.Context) error {
+	errCh := make(chan error, 1)
+	go func() {
+		klog.InfoS("controller internal HTTP serving", "address", s.server.Addr)
+		if err := s.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return s.server.Shutdown(shutdownCtx)
+	}
 }
 
 func shutdownTracing(shutdown observability.Shutdown) {

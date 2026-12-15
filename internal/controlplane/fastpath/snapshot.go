@@ -27,6 +27,7 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/controllerinternal"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
@@ -114,19 +115,36 @@ func snapshotFromCreateRequest(request *fastpathv2.CreateSandboxSnapshotRequest,
 	for name, value := range request.Metadata {
 		labels[metadataLabelKey(name)] = value
 	}
+	annotations := map[string]string{
+		assignment.AnnotationRequestID:       request.RequestId,
+		assignment.AnnotationCreateSpecHash:  specHash,
+		assignment.AnnotationSnapshotPoolRef: sandbox.Spec.PoolRef,
+	}
+	if sandbox.Spec.Image != "" {
+		annotations[assignment.AnnotationSnapshotSourceImage] = sandbox.Spec.Image
+	}
+	spec := apiv1alpha2.SandboxSnapshotSpec{
+		SandboxRef: apiv1alpha2.SandboxRef{
+			Name: sandbox.Name, Namespace: sandbox.Namespace, UID: sandbox.UID,
+		},
+		TemplateName: request.TemplateName,
+		Mode:         snapshotSpecMode(request.Mode),
+	}
+	if request.TtlSecondsAfterFinished != nil {
+		ttl := *request.TtlSecondsAfterFinished
+		spec.TTLSecondsAfterFinished = &ttl
+	}
+	if request.DeleteManifestOnTtl != nil {
+		del := *request.DeleteManifestOnTtl
+		spec.DeleteManifestOnTTL = &del
+	}
 	return &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: request.RequestId, Namespace: sandbox.Namespace, Labels: labels,
 			Finalizers:  []string{assignment.SnapshotCleanupFinalizer},
-			Annotations: map[string]string{assignment.AnnotationRequestID: request.RequestId, assignment.AnnotationCreateSpecHash: specHash, assignment.AnnotationSnapshotPoolRef: sandbox.Spec.PoolRef},
+			Annotations: annotations,
 		},
-		Spec: apiv1alpha2.SandboxSnapshotSpec{
-			SandboxRef: apiv1alpha2.SandboxRef{
-				Name: sandbox.Name, Namespace: sandbox.Namespace, UID: sandbox.UID,
-			},
-			TemplateName: request.TemplateName,
-			Mode:         snapshotSpecMode(request.Mode),
-		},
+		Spec: spec,
 	}
 }
 
@@ -147,6 +165,9 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 	}
 	if err := validateMetadata(request.Metadata); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if request.TtlSecondsAfterFinished != nil && *request.TtlSecondsAfterFinished < 0 {
+		return nil, status.Error(codes.InvalidArgument, "ttl_seconds_after_finished must be non-negative")
 	}
 	// Normalize the namespace on the request itself (CreateSandbox pattern)
 	// so the spec hash of an omitted-namespace request matches its explicit
@@ -703,11 +724,87 @@ func (s *Server) DeleteSandboxSnapshot(ctx context.Context, request *fastpathv2.
 		return nil, status.Errorf(codes.Aborted, "SandboxSnapshot UID changed: expected %s, current %s", request.Snapshot.ExpectedUid, snapshot.UID)
 	}
 	uid := snapshot.UID
+	if request.RetainArtifact && snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] != assignment.SnapshotRetainArtifactTrue {
+		if err := s.markSnapshotRetainArtifact(ctx, key, uid); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.K8sClient.Delete(ctx, snapshot, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
-	klog.FromContext(ctx).Info("fastpath sandbox snapshot deleted", "snapshot", snapshot.Name)
+	s.evictRecentPublishingSnapshot(snapshot)
+	klog.FromContext(ctx).Info("fastpath sandbox snapshot deleted", "snapshot", snapshot.Name, "retainArtifact", request.RetainArtifact)
 	return &fastpathv2.DeleteSandboxSnapshotResponse{}, nil
+}
+
+func (s *Server) markSnapshotRetainArtifact(ctx context.Context, key client.ObjectKey, uid types.UID) error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current apiv1alpha2.SandboxSnapshot
+		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if uid != "" && current.UID != uid {
+			return status.Errorf(codes.Aborted, "SandboxSnapshot UID changed: expected %s, current %s", uid, current.UID)
+		}
+		if !current.DeletionTimestamp.IsZero() || current.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
+			return nil
+		}
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		current.Annotations[assignment.AnnotationSnapshotRetainArtifact] = assignment.SnapshotRetainArtifactTrue
+		return s.K8sClient.Update(ctx, &current)
+	})
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return grpcKubernetesError(err)
+}
+
+func (s *Server) DeleteSnapshotManifest(ctx context.Context, request *fastpathv2.DeleteSnapshotManifestRequest) (*fastpathv2.DeleteSnapshotManifestResponse, error) {
+	if request == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	namespace := strings.TrimSpace(request.Namespace)
+	if namespace == "" {
+		namespace = s.defaultNamespace()
+	}
+	input, err := reconciler.ValidateDeleteSnapshotManifestInput(reconciler.DeleteSnapshotManifestInput{
+		Namespace:      namespace,
+		PoolRef:        request.PoolRef,
+		ManifestRef:    request.ManifestRef,
+		SnapshotID:     request.SnapshotId,
+		ArtifactDigest: request.ArtifactDigest,
+	})
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if s.ManifestDeleter == nil {
+		return nil, status.Error(codes.Unimplemented, "snapshot manifest deletion is not configured on this FastPath server")
+	}
+	if err := s.ManifestDeleter.DeleteManifest(ctx, input); err != nil {
+		switch {
+		case errors.Is(err, reconciler.ErrSnapshotManifestInUse):
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		case errors.Is(err, reconciler.ErrInvalidSnapshotManifestDelete):
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		case errors.Is(err, controllerinternal.ErrControllerInternalNotFound), apierrors.IsNotFound(err):
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		case errors.Is(err, controllerinternal.ErrControllerInternalUnavailable):
+			return nil, status.Error(codes.Unavailable, err.Error())
+		case ctx.Err() != nil:
+			return nil, status.FromContextError(ctx.Err()).Err()
+		default:
+			return nil, status.Errorf(codes.Internal, "delete snapshot manifest: %v", err)
+		}
+	}
+	s.deleteRecentPublishingSnapshot(input.Namespace, input.ManifestRef)
+	klog.FromContext(ctx).Info("fastpath snapshot manifest deleted",
+		"namespace", input.Namespace, "pool", input.PoolRef, "manifestRef", input.ManifestRef, "snapshotID", input.SnapshotID)
+	return &fastpathv2.DeleteSnapshotManifestResponse{}, nil
 }
 
 func (s *Server) snapshotByKey(ctx context.Context, key client.ObjectKey) (*apiv1alpha2.SandboxSnapshot, error) {

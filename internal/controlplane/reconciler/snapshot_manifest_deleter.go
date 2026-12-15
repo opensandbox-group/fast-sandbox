@@ -1,0 +1,337 @@
+package reconciler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"oras.land/oras-go/v2/registry/remote/auth"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/ocitemplate"
+	"fast-sandbox/internal/registryconfig"
+)
+
+const (
+	// SandboxImageIndex indexes Sandbox objects by spec.image for O(1) active
+	// consumer checks before deleting published OCI snapshot manifests.
+	SandboxImageIndex = "spec.image"
+	// SnapshotSourceImageIndex indexes SandboxSnapshot objects by
+	// assignment.AnnotationSnapshotSourceImage so detached Publishing child
+	// snapshots keep protecting their parent OCI manifestRef after the source
+	// Sandbox is deleted.
+	SnapshotSourceImageIndex = "metadata.annotations.snapshotSourceImage"
+)
+
+var (
+	// ErrSnapshotManifestInUse reports that an OCI snapshot manifest still has
+	// active Sandboxes or non-terminal child/owner snapshots depending on it.
+	ErrSnapshotManifestInUse = errors.New("snapshot manifest is in use")
+	// ErrInvalidSnapshotManifestDelete reports a malformed manifest delete input.
+	ErrInvalidSnapshotManifestDelete = errors.New("invalid snapshot manifest delete request")
+)
+
+// SnapshotManifestInUseError carries structured consumer counts when an OCI
+// snapshot manifest deletion is deferred or rejected.
+type SnapshotManifestInUseError struct {
+	ManifestRef    string
+	Sandboxes      int
+	ChildSnapshots int
+	ActiveOwners   int
+}
+
+func (e *SnapshotManifestInUseError) Error() string {
+	return fmt.Sprintf("%s: %s still referenced by %d sandbox(es), %d in-flight child snapshot(s), %d in-flight snapshot task(s)",
+		ErrSnapshotManifestInUse.Error(), e.ManifestRef, e.Sandboxes, e.ChildSnapshots, e.ActiveOwners)
+}
+
+func (e *SnapshotManifestInUseError) Unwrap() error {
+	return ErrSnapshotManifestInUse
+}
+
+// DeleteSnapshotManifestInput describes one OCI snapshot manifest deletion.
+type DeleteSnapshotManifestInput struct {
+	Namespace           string
+	PoolRef             string
+	ManifestRef         string
+	SnapshotID          string
+	ArtifactDigest      string
+	ExcludeSnapshotName string
+}
+
+// DeletePairFunc abstracts ocitemplate.DeletePair for unit tests.
+type DeletePairFunc func(ctx context.Context, reference, id string, credentials ocitemplate.CredentialFunc, options ...ocitemplate.RepositoryOption) error
+
+// SnapshotManifestDeleter safely deletes published OCI snapshot manifests on
+// the controller side (holding registry Secret access) after verifying that no
+// live Sandbox or in-flight snapshot still depends on the manifest.
+type SnapshotManifestDeleter struct {
+	Client        client.Client
+	DurableReader client.Reader
+	DeletePair    DeletePairFunc
+}
+
+// SandboxImageIndexValues extracts Sandbox.Spec.Image for SandboxImageIndex.
+func SandboxImageIndexValues(object client.Object) []string {
+	sandbox, ok := object.(*apiv1alpha2.Sandbox)
+	if !ok || sandbox.Spec.Image == "" {
+		return nil
+	}
+	return []string{sandbox.Spec.Image}
+}
+
+// IndexSandboxImage registers SandboxImageIndex on indexer.
+func IndexSandboxImage(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues)
+}
+
+// SnapshotSourceImageIndexValues extracts AnnotationSnapshotSourceImage for
+// SnapshotSourceImageIndex.
+func SnapshotSourceImageIndexValues(object client.Object) []string {
+	snapshot, ok := object.(*apiv1alpha2.SandboxSnapshot)
+	if !ok || snapshot.Annotations == nil {
+		return nil
+	}
+	image := snapshot.Annotations[assignment.AnnotationSnapshotSourceImage]
+	if image == "" {
+		return nil
+	}
+	return []string{image}
+}
+
+// IndexSnapshotSourceImage registers SnapshotSourceImageIndex on indexer.
+func IndexSnapshotSourceImage(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues)
+}
+
+// ValidateDeleteSnapshotManifestInput validates and normalizes the request
+// fields before any consumer lookup or registry call.
+func ValidateDeleteSnapshotManifestInput(input DeleteSnapshotManifestInput) (DeleteSnapshotManifestInput, error) {
+	input.Namespace = strings.TrimSpace(input.Namespace)
+	input.PoolRef = strings.TrimSpace(input.PoolRef)
+	input.ManifestRef = strings.TrimSpace(input.ManifestRef)
+	input.SnapshotID = strings.TrimSpace(input.SnapshotID)
+	input.ArtifactDigest = strings.TrimSpace(input.ArtifactDigest)
+	if input.Namespace == "" {
+		return DeleteSnapshotManifestInput{}, fmt.Errorf("%w: namespace is required", ErrInvalidSnapshotManifestDelete)
+	}
+	if input.PoolRef == "" {
+		return DeleteSnapshotManifestInput{}, fmt.Errorf("%w: pool_ref is required", ErrInvalidSnapshotManifestDelete)
+	}
+	if !strings.HasPrefix(input.ManifestRef, ocitemplate.Prefix) {
+		return DeleteSnapshotManifestInput{}, fmt.Errorf("%w: manifest_ref must start with %s", ErrInvalidSnapshotManifestDelete, ocitemplate.Prefix)
+	}
+	if input.SnapshotID == "" {
+		return DeleteSnapshotManifestInput{}, fmt.Errorf("%w: snapshot_id is required", ErrInvalidSnapshotManifestDelete)
+	}
+	if input.ArtifactDigest == "" {
+		_, digest, ok := strings.Cut(input.ManifestRef, "@sha256:")
+		if !ok || digest == "" {
+			return DeleteSnapshotManifestInput{}, fmt.Errorf("%w: manifest_ref must be digest-pinned with @sha256:", ErrInvalidSnapshotManifestDelete)
+		}
+		input.ArtifactDigest = digest
+	}
+	if err := ocitemplate.ValidateDigestReference(input.ManifestRef, input.ArtifactDigest); err != nil {
+		return DeleteSnapshotManifestInput{}, fmt.Errorf("%w: %w", ErrInvalidSnapshotManifestDelete, err)
+	}
+	return input, nil
+}
+
+// DeleteManifest verifies no active consumers depend on manifest_ref and then
+// deletes the published OCI manifest (or pair) using the Pool's compiled
+// registry Secret.
+func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw DeleteSnapshotManifestInput) error {
+	if d == nil || (d.Client == nil && d.DurableReader == nil) {
+		return errors.New("snapshot manifest deleter is not configured")
+	}
+	input, err := ValidateDeleteSnapshotManifestInput(raw)
+	if err != nil {
+		return err
+	}
+	if err := d.CheckActiveConsumers(ctx, input.Namespace, input.ManifestRef, input.ExcludeSnapshotName); err != nil {
+		return err
+	}
+	secretReader := d.DurableReader
+	if secretReader == nil {
+		secretReader = d.Client
+	}
+	var secret corev1.Secret
+	if err := secretReader.Get(ctx, client.ObjectKey{Namespace: input.Namespace, Name: registrySecretName(input.PoolRef)}, &secret); err != nil {
+		return err
+	}
+	compiled, err := registryconfig.ParseCompiled(secret.Data[registryconfig.SecretKey])
+	if err != nil {
+		return err
+	}
+	credentials := func(_ context.Context, reference string) (auth.Credential, error) {
+		value, _ := compiled.Match(reference)
+		if value.WriteUsername != "" {
+			value.Username, value.Password, value.IdentityToken = value.WriteUsername, value.WritePassword, ""
+		}
+		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
+	}
+	var deleteOptions []ocitemplate.RepositoryOption
+	if matched, ok := compiled.Match(strings.TrimPrefix(input.ManifestRef, ocitemplate.Prefix)); ok && matched.PlainHTTP {
+		deleteOptions = append(deleteOptions, ocitemplate.WithPlainHTTP(true))
+	}
+	deleteFn := d.DeletePair
+	if deleteFn == nil {
+		deleteFn = ocitemplate.DeletePair
+	}
+	return deleteFn(ctx, input.ManifestRef, input.SnapshotID, credentials, deleteOptions...)
+}
+
+// CheckActiveConsumers fails closed with SnapshotManifestInUseError if any
+// existing Sandbox (including deleting Sandboxes until finalizer removal) or
+// non-terminal SandboxSnapshot in the namespace still depends on manifestRef.
+// It checks the indexed informer cache first and performs a linearizable
+// DurableReader pass right before deletion when the cache reports zero
+// consumers.
+func (d *SnapshotManifestDeleter) CheckActiveConsumers(ctx context.Context, namespace, manifestRef, excludeSnapshotName string) error {
+	if !strings.HasPrefix(manifestRef, ocitemplate.Prefix) {
+		return nil
+	}
+	if d.Client != nil {
+		if err := d.checkCachedConsumers(ctx, namespace, manifestRef, excludeSnapshotName); err != nil {
+			return err
+		}
+	}
+	if d.DurableReader != nil {
+		return d.checkDurableConsumers(ctx, d.DurableReader, namespace, manifestRef, excludeSnapshotName)
+	}
+	if d.Client != nil {
+		// In unit tests without a separate DurableReader, still check legacy
+		// snapshots lacking AnnotationSnapshotSourceImage via spec.sandboxRef.
+		return d.checkDurableConsumers(ctx, d.Client, namespace, manifestRef, excludeSnapshotName)
+	}
+	return nil
+}
+
+func (d *SnapshotManifestDeleter) checkCachedConsumers(ctx context.Context, namespace, manifestRef, excludeSnapshotName string) error {
+	var sandboxes apiv1alpha2.SandboxList
+	if err := d.Client.List(ctx, &sandboxes, client.InNamespace(namespace), client.MatchingFields{SandboxImageIndex: manifestRef}); err != nil {
+		sandboxes = apiv1alpha2.SandboxList{}
+		if fallbackErr := d.Client.List(ctx, &sandboxes, client.InNamespace(namespace)); fallbackErr != nil {
+			return fallbackErr
+		}
+	}
+	sandboxCount := 0
+	for index := range sandboxes.Items {
+		if sandboxes.Items[index].Spec.Image == manifestRef {
+			sandboxCount++
+		}
+	}
+	var childSnapshots apiv1alpha2.SandboxSnapshotList
+	if err := d.Client.List(ctx, &childSnapshots, client.InNamespace(namespace), client.MatchingFields{SnapshotSourceImageIndex: manifestRef}); err != nil {
+		childSnapshots = apiv1alpha2.SandboxSnapshotList{}
+		if fallbackErr := d.Client.List(ctx, &childSnapshots, client.InNamespace(namespace)); fallbackErr != nil {
+			return fallbackErr
+		}
+	}
+	childCount := 0
+	for index := range childSnapshots.Items {
+		item := &childSnapshots.Items[index]
+		if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
+			continue
+		}
+		if item.Annotations[assignment.AnnotationSnapshotSourceImage] == manifestRef {
+			childCount++
+		}
+	}
+	var ownerSnapshots apiv1alpha2.SandboxSnapshotList
+	if err := d.Client.List(ctx, &ownerSnapshots, client.InNamespace(namespace), client.MatchingFields{SnapshotManifestRefIndex: manifestRef}); err != nil {
+		ownerSnapshots = apiv1alpha2.SandboxSnapshotList{}
+		if fallbackErr := d.Client.List(ctx, &ownerSnapshots, client.InNamespace(namespace)); fallbackErr != nil {
+			return fallbackErr
+		}
+	}
+	ownerCount := 0
+	for index := range ownerSnapshots.Items {
+		item := &ownerSnapshots.Items[index]
+		if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
+			continue
+		}
+		if item.Status.ManifestRef == manifestRef {
+			ownerCount++
+		}
+	}
+	if sandboxCount > 0 || childCount > 0 || ownerCount > 0 {
+		return &SnapshotManifestInUseError{
+			ManifestRef:    manifestRef,
+			Sandboxes:      sandboxCount,
+			ChildSnapshots: childCount,
+			ActiveOwners:   ownerCount,
+		}
+	}
+	return nil
+}
+
+type sandboxImageEntry struct {
+	uid   types.UID
+	image string
+}
+
+func (d *SnapshotManifestDeleter) checkDurableConsumers(ctx context.Context, reader client.Reader, namespace, manifestRef, excludeSnapshotName string) error {
+	var sandboxes apiv1alpha2.SandboxList
+	if err := reader.List(ctx, &sandboxes, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+	sandboxCount := 0
+	sandboxImages := make(map[string]sandboxImageEntry, len(sandboxes.Items))
+	for index := range sandboxes.Items {
+		sb := &sandboxes.Items[index]
+		sandboxImages[sb.Name] = sandboxImageEntry{uid: sb.UID, image: sb.Spec.Image}
+		if sb.Spec.Image == manifestRef {
+			sandboxCount++
+		}
+	}
+	var snapshots apiv1alpha2.SandboxSnapshotList
+	if err := reader.List(ctx, &snapshots, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+	childCount := 0
+	ownerCount := 0
+	for index := range snapshots.Items {
+		item := &snapshots.Items[index]
+		if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
+			continue
+		}
+		if item.Status.ManifestRef == manifestRef {
+			ownerCount++
+		}
+		if sourceImage := item.Annotations[assignment.AnnotationSnapshotSourceImage]; sourceImage != "" {
+			if sourceImage == manifestRef {
+				childCount++
+			}
+			continue
+		}
+		// Upgrade fallback: non-terminal child snapshots created before
+		// AnnotationSnapshotSourceImage existed can still resolve through a
+		// live source Sandbox.
+		refNS := item.Spec.SandboxRef.Namespace
+		if refNS == "" {
+			refNS = item.Namespace
+		}
+		if refNS == namespace {
+			if entry, ok := sandboxImages[item.Spec.SandboxRef.Name]; ok &&
+				(item.Spec.SandboxRef.UID == "" || entry.uid == item.Spec.SandboxRef.UID) &&
+				entry.image == manifestRef {
+				childCount++
+			}
+		}
+	}
+	if sandboxCount > 0 || childCount > 0 || ownerCount > 0 {
+		return &SnapshotManifestInUseError{
+			ManifestRef:    manifestRef,
+			Sandboxes:      sandboxCount,
+			ChildSnapshots: childCount,
+			ActiveOwners:   ownerCount,
+		}
+	}
+	return nil
+}

@@ -22,6 +22,12 @@ service FastPathService {
   rpc CreateSandboxSnapshot(CreateSandboxSnapshotRequest) returns (CreateSandboxSnapshotResponse);
   rpc GetSandboxSnapshot(GetSandboxSnapshotRequest) returns (GetSandboxSnapshotResponse);
   rpc DeleteSandboxSnapshot(DeleteSandboxSnapshotRequest) returns (DeleteSandboxSnapshotResponse);
+  // DeleteSnapshotManifest deletes a published OCI snapshot manifest (or pair)
+  // directly without requiring a SandboxSnapshot CR in etcd. The call is
+  // delegated to the controller so FastPath holds no Secret permissions, and
+  // fails closed with FailedPrecondition while any active Sandbox or in-flight
+  // child SandboxSnapshot still depends on manifest_ref.
+  rpc DeleteSnapshotManifest(DeleteSnapshotManifestRequest) returns (DeleteSnapshotManifestResponse);
   // PauseSandbox checkpoints a Ready Sandbox to the artifact store and
   // releases its runtime. It returns after the desired state is persisted;
   // completion (runtime_state PAUSED with the checkpoint durable) is
@@ -499,6 +505,12 @@ message CreateSandboxSnapshotRequest {
   // the request fails deterministically with UNIMPLEMENTED.
   // Immutable per request_id.
   SnapshotMode mode = 5;
+  // Optional post-terminal TTL in seconds after which the SandboxSnapshot CR is
+  // automatically deleted from etcd. Omission inherits the controller default.
+  optional int32 ttl_seconds_after_finished = 6;
+  // Controls whether automatic TTL CR deletion also deletes the remote OCI
+  // manifest. Defaults to false (retain remote manifest on TTL expiry).
+  optional bool delete_manifest_on_ttl = 7;
 }
 
 // SandboxSnapshotInfo is the observed state of one SandboxSnapshot.
@@ -552,14 +564,38 @@ message GetSandboxSnapshotResponse {
 
 message DeleteSandboxSnapshotRequest {
   // snapshot references the SandboxSnapshot to delete; expected_uid, when
-  // set, must match the SandboxSnapshot UID. OCI deletion removes the
-  // published rootfs and snapfiles manifests before the CR disappears.
+  // set, must match the SandboxSnapshot UID. By default (retain_artifact=false),
+  // OCI deletion removes the published rootfs and snapfiles manifests before
+  // the CR disappears (holding deletion while active consumers exist).
   // The call accepts asynchronous deletion; poll Get until NotFound.
   // Native artifact-store lifecycle remains managed out of band.
   SandboxReference snapshot = 1;
+  // When true, deletes only the SandboxSnapshot CR (plus best-effort
+  // node-local task cleanup) and retains the published remote OCI manifest
+  // so it can be managed out of band via DeleteSnapshotManifest.
+  bool retain_artifact = 2;
 }
 
 message DeleteSandboxSnapshotResponse {}
+
+// DeleteSnapshotManifestRequest deletes a published OCI snapshot manifest
+// directly from the registry.
+message DeleteSnapshotManifestRequest {
+  // Target namespace owning the SandboxPool credentials and active consumers.
+  // Empty defaults to the FastPath server's default namespace.
+  string namespace = 1;
+  // Pool name whose compiled registry Secret provides write credentials.
+  string pool_ref = 2;
+  // Immutable oci://<registry>/<repo>@sha256:<digest> manifest reference.
+  string manifest_ref = 3;
+  // Fastlet-assigned snapshot pair ID (prefix of <id>_rootfs / <id>_snapfiles).
+  string snapshot_id = 4;
+  // Optional sha256 hex digest cross-checked against manifest_ref; when
+  // omitted it is derived from manifest_ref.
+  string artifact_digest = 5;
+}
+
+message DeleteSnapshotManifestResponse {}
 
 // PauseSandboxRequest checkpoints a Ready Sandbox. Rejected when the
 // Sandbox has no live runtime (e.g. already Paused, Pending, or Failed);

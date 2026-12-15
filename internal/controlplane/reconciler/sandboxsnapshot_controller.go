@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,11 +16,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
-	"oras.land/oras-go/v2/registry/remote/auth"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
@@ -29,7 +31,6 @@ import (
 	"fast-sandbox/internal/observability"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
-	"fast-sandbox/internal/registryconfig"
 )
 
 const (
@@ -65,18 +66,32 @@ const (
 	// DeleteSnapshot cleanup acknowledgments before falling back to Fastlet's
 	// post-publish safety TTL.
 	maxTerminalAckRetries = 5
+	// SnapshotDeletionBlockedRequeueInterval is the defensive fallback requeue
+	// interval while a terminating OCI SandboxSnapshot waits for active
+	// consumers to disappear (Watches drive immediate convergence).
+	SnapshotDeletionBlockedRequeueInterval = 30 * time.Second
 )
 
 // SandboxSnapshotReconciler converges one SandboxSnapshot: it resolves the
 // target Sandbox's durable assignment, triggers the snapshot on the single
-// assigned Fastlet, observes the task until a terminal phase, and gates
-// deletion on artifact cleanup. Snapshots are one-shot and non-reentrant;
-// terminal objects stop reconciling.
+// assigned Fastlet, observes the task until a terminal phase, optionally
+// expires finished CRs via TTL, and gates deletion on artifact cleanup.
 type SandboxSnapshotReconciler struct {
 	client.Client
-	Scheme       *runtime.Scheme
-	Orchestrator *orchestration.Orchestrator
-	Now          func() time.Time
+	DurableReader   client.Reader
+	ManifestDeleter *SnapshotManifestDeleter
+	Scheme          *runtime.Scheme
+	Orchestrator    *orchestration.Orchestrator
+	Now             func() time.Time
+	// TerminalTTL is the cluster-default duration after completion before a
+	// terminal SandboxSnapshot CR is automatically deleted from etcd. Zero
+	// disables automatic expiration unless overridden per-CR via
+	// spec.ttlSecondsAfterFinished.
+	TerminalTTL time.Duration
+	// DeleteManifestOnTTL controls whether automatic TTL CR deletion also
+	// deletes the remote OCI manifest. Defaults to false (retain remote
+	// manifest) unless overridden per-CR via spec.deleteManifestOnTTL.
+	DeleteManifestOnTTL bool
 	// MaxConcurrentReconciles parallelizes independent snapshots; the
 	// workqueue still guarantees a single in-flight reconcile per key.
 	MaxConcurrentReconciles int
@@ -113,14 +128,13 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 	if snapshot.Status.Phase.Terminal() {
 		if r.hasPendingAck(request.NamespacedName) {
 			ctx = enrichDetachedSnapshotIdentity(ctx, &snapshot)
-			return r.ackTerminalSnapshot(ctx, &snapshot, nil), nil
+			if ackResult := r.ackTerminalSnapshot(ctx, &snapshot, nil); ackResult.Requeue || ackResult.RequeueAfter > 0 {
+				return ackResult, nil
+			}
 		}
-		return ctrl.Result{}, nil
+		return r.reconcileTerminalTTL(ctx, &snapshot)
 	}
-	now := time.Now()
-	if r.Now != nil {
-		now = r.Now()
-	}
+	now := r.nowTime()
 	if exceeded, elapsed := snapshotDeadlineExceeded(&snapshot, now); exceeded {
 		if err := r.markSnapshotFailed(ctx, &snapshot, "SnapshotDeadlineExceeded",
 			fmt.Sprintf("snapshot did not reach a terminal phase within %s; reentrancy fence released, retry with a new request", elapsed.Round(time.Second))); err != nil {
@@ -149,21 +163,31 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, request ctrl.
 		return *result, nil
 	}
 	ctx = enrichSnapshotIdentity(ctx, sandbox)
-	// Pin the credential scope before any publication can start. The source
-	// Sandbox may be deleted before the snapshot itself is deleted.
-	if snapshot.Annotations[assignment.AnnotationSnapshotPoolRef] == "" {
-		if snapshot.Annotations == nil {
-			snapshot.Annotations = map[string]string{}
-		}
-		snapshot.Annotations[assignment.AnnotationSnapshotPoolRef] = sandbox.Spec.PoolRef
-		if err := r.Update(ctx, &snapshot); err != nil {
-			return ctrl.Result{}, err
-		}
+	if err := r.pinSnapshotSourceMetadata(ctx, &snapshot, sandbox); err != nil {
+		return ctrl.Result{}, err
 	}
 	if snapshot.Status.SnapshotID == "" {
 		return r.reconcileTrigger(ctx, &snapshot, sandbox)
 	}
 	return r.reconcileObserve(ctx, &snapshot, sandbox)
+}
+
+func (r *SandboxSnapshotReconciler) pinSnapshotSourceMetadata(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) error {
+	needsPool := snapshot.Annotations[assignment.AnnotationSnapshotPoolRef] == ""
+	needsSourceImage := snapshot.Annotations[assignment.AnnotationSnapshotSourceImage] == "" && sandbox.Spec.Image != ""
+	if !needsPool && !needsSourceImage {
+		return nil
+	}
+	if snapshot.Annotations == nil {
+		snapshot.Annotations = map[string]string{}
+	}
+	if needsPool {
+		snapshot.Annotations[assignment.AnnotationSnapshotPoolRef] = sandbox.Spec.PoolRef
+	}
+	if needsSourceImage {
+		snapshot.Annotations[assignment.AnnotationSnapshotSourceImage] = sandbox.Spec.Image
+	}
+	return r.Update(ctx, snapshot)
 }
 
 func isDetachedPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot) bool {
@@ -272,7 +296,10 @@ func (r *SandboxSnapshotReconciler) reconcileTrigger(ctx context.Context, snapsh
 		return ctrl.Result{}, err
 	}
 	if fastletapi.SnapshotPhaseTerminal(observed.Phase) {
-		return r.ackTerminalSnapshot(ctx, snapshot, sandbox), nil
+		if ackResult := r.ackTerminalSnapshot(ctx, snapshot, sandbox); ackResult.Requeue || ackResult.RequeueAfter > 0 {
+			return ackResult, nil
+		}
+		return r.reconcileTerminalTTL(ctx, snapshot)
 	}
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil
 }
@@ -296,7 +323,10 @@ func (r *SandboxSnapshotReconciler) reconcileObserve(ctx context.Context, snapsh
 		return ctrl.Result{}, err
 	}
 	if fastletapi.SnapshotPhaseTerminal(observed.Phase) {
-		return r.ackTerminalSnapshot(ctx, snapshot, sandbox), nil
+		if ackResult := r.ackTerminalSnapshot(ctx, snapshot, sandbox); ackResult.Requeue || ackResult.RequeueAfter > 0 {
+			return ackResult, nil
+		}
+		return r.reconcileTerminalTTL(ctx, snapshot)
 	}
 	return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, nil
 }
@@ -431,7 +461,15 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 	}
 	// projectObservation updates this copy from the successful status write;
 	// a cached re-read here could still omit the just-published reference.
-	if err := r.deletePublishedOCISnapshot(ctx, snapshot); err != nil {
+	if snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
+		klog.FromContext(ctx).Info("retaining published OCI snapshot manifest on CR deletion",
+			"snapshot", snapshot.Name, "manifestRef", snapshot.Status.ManifestRef)
+	} else if err := r.deletePublishedOCISnapshot(ctx, snapshot); err != nil {
+		if errors.Is(err, ErrSnapshotManifestInUse) {
+			klog.FromContext(ctx).Info("deferring OCI snapshot manifest deletion while active consumers remain",
+				"snapshot", snapshot.Name, "manifestRef", snapshot.Status.ManifestRef, "reason", err.Error())
+			return ctrl.Result{RequeueAfter: SnapshotDeletionBlockedRequeueInterval}, nil
+		}
 		return ctrl.Result{RequeueAfter: SnapshotRetryInterval}, err
 	}
 	// Node-local leftovers remain best-effort; remote artifact deletion above
@@ -488,26 +526,104 @@ func (r *SandboxSnapshotReconciler) deletePublishedOCISnapshot(ctx context.Conte
 	if pool == "" {
 		return fmt.Errorf("snapshot credential Pool reference is missing")
 	}
-	var secret corev1.Secret
-	if err := r.Get(ctx, client.ObjectKey{Namespace: snapshot.Namespace, Name: registrySecretName(pool)}, &secret); err != nil {
-		return err
+	return r.manifestDeleter().DeleteManifest(ctx, DeleteSnapshotManifestInput{
+		Namespace:           snapshot.Namespace,
+		PoolRef:             pool,
+		ManifestRef:         snapshot.Status.ManifestRef,
+		SnapshotID:          snapshot.Status.SnapshotID,
+		ArtifactDigest:      snapshot.Status.ArtifactDigest,
+		ExcludeSnapshotName: snapshot.Name,
+	})
+}
+
+func (r *SandboxSnapshotReconciler) manifestDeleter() *SnapshotManifestDeleter {
+	if r.ManifestDeleter != nil {
+		return r.ManifestDeleter
 	}
-	compiled, err := registryconfig.ParseCompiled(secret.Data[registryconfig.SecretKey])
-	if err != nil {
-		return err
+	return &SnapshotManifestDeleter{
+		Client:        r.Client,
+		DurableReader: r.DurableReader,
 	}
-	credentials := func(_ context.Context, reference string) (auth.Credential, error) {
-		value, _ := compiled.Match(reference)
-		if value.WriteUsername != "" {
-			value.Username, value.Password, value.IdentityToken = value.WriteUsername, value.WritePassword, ""
+}
+
+func (r *SandboxSnapshotReconciler) nowTime() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *SandboxSnapshotReconciler) effectiveTerminalTTL(snapshot *apiv1alpha2.SandboxSnapshot) (time.Duration, bool) {
+	if snapshot.Spec.TTLSecondsAfterFinished != nil {
+		if *snapshot.Spec.TTLSecondsAfterFinished < 0 {
+			return 0, false
 		}
-		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
+		return time.Duration(*snapshot.Spec.TTLSecondsAfterFinished) * time.Second, true
 	}
-	var deleteOptions []ocitemplate.RepositoryOption
-	if matched, ok := compiled.Match(strings.TrimPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix)); ok && matched.PlainHTTP {
-		deleteOptions = append(deleteOptions, ocitemplate.WithPlainHTTP(true))
+	if r.TerminalTTL > 0 {
+		return r.TerminalTTL, true
 	}
-	return ocitemplate.DeletePair(ctx, snapshot.Status.ManifestRef, snapshot.Status.SnapshotID, credentials, deleteOptions...)
+	return 0, false
+}
+
+func (r *SandboxSnapshotReconciler) deleteManifestOnTTL(snapshot *apiv1alpha2.SandboxSnapshot) bool {
+	if snapshot.Spec.DeleteManifestOnTTL != nil {
+		return *snapshot.Spec.DeleteManifestOnTTL
+	}
+	return r.DeleteManifestOnTTL
+}
+
+// reconcileTerminalTTL automatically deletes a terminal SandboxSnapshot CR
+// from etcd once its post-completion TTL elapses. By default (when
+// DeleteManifestOnTTL is false), it marks the CR with
+// AnnotationSnapshotRetainArtifact="true" before deleting so the remote OCI
+// manifest stays intact for out-of-band lifecycle management.
+func (r *SandboxSnapshotReconciler) reconcileTerminalTTL(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (ctrl.Result, error) {
+	ttl, enabled := r.effectiveTerminalTTL(snapshot)
+	if !enabled {
+		return ctrl.Result{}, nil
+	}
+	completedAt := snapshot.CreationTimestamp.Time
+	if snapshot.Status.CompletedAt != nil && !snapshot.Status.CompletedAt.IsZero() {
+		completedAt = snapshot.Status.CompletedAt.Time
+	}
+	if completedAt.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	remaining := completedAt.Add(ttl).Sub(r.nowTime())
+	if remaining > 0 {
+		return ctrl.Result{RequeueAfter: remaining}, nil
+	}
+	uid := snapshot.UID
+	if !r.deleteManifestOnTTL(snapshot) && snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] != assignment.SnapshotRetainArtifactTrue {
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var current apiv1alpha2.SandboxSnapshot
+			if err := r.Get(ctx, client.ObjectKeyFromObject(snapshot), &current); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if uid != "" && current.UID != uid {
+				return nil
+			}
+			if !current.DeletionTimestamp.IsZero() || current.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
+				return nil
+			}
+			if current.Annotations == nil {
+				current.Annotations = map[string]string{}
+			}
+			current.Annotations[assignment.AnnotationSnapshotRetainArtifact] = assignment.SnapshotRetainArtifactTrue
+			return r.Update(ctx, &current)
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	var opts []client.DeleteOption
+	if uid != "" {
+		opts = append(opts, client.Preconditions{UID: &uid})
+	}
+	if err := r.Delete(ctx, snapshot, opts...); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
 }
 
 // waitSnapshotTerminal reports whether the in-flight task reached a terminal
@@ -650,8 +766,91 @@ func (r *SandboxSnapshotReconciler) SetupWithManager(manager ctrl.Manager) error
 	if err := IndexSnapshotTemplateName(context.Background(), manager.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("index SandboxSnapshot templateName: %w", err)
 	}
+	if err := IndexSandboxImage(context.Background(), manager.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index Sandbox image: %w", err)
+	}
+	if err := IndexSnapshotSourceImage(context.Background(), manager.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index SandboxSnapshot sourceImage: %w", err)
+	}
+	sandboxDeleteOnly := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+	childSnapshotDone := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			snap, ok := e.Object.(*apiv1alpha2.SandboxSnapshot)
+			return ok && snap.Status.Phase.Terminal()
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSnap, okOld := e.ObjectOld.(*apiv1alpha2.SandboxSnapshot)
+			newSnap, okNew := e.ObjectNew.(*apiv1alpha2.SandboxSnapshot)
+			return okOld && okNew && !oldSnap.Status.Phase.Terminal() && newSnap.Status.Phase.Terminal()
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 	return ctrl.NewControllerManagedBy(manager).
 		For(&apiv1alpha2.SandboxSnapshot{}).
+		Watches(&apiv1alpha2.Sandbox{}, handler.EnqueueRequestsFromMapFunc(r.mapSandboxToDeletingSnapshots), builder.WithPredicates(sandboxDeleteOnly)).
+		Watches(&apiv1alpha2.SandboxSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.mapChildSnapshotToDeletingParents), builder.WithPredicates(childSnapshotDone)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Complete(r)
+}
+
+func (r *SandboxSnapshotReconciler) mapSandboxToDeletingSnapshots(ctx context.Context, object client.Object) []ctrl.Request {
+	sandbox, ok := object.(*apiv1alpha2.Sandbox)
+	if !ok || !strings.HasPrefix(sandbox.Spec.Image, ocitemplate.Prefix) {
+		return nil
+	}
+	return r.terminatingSnapshotsForManifestRef(ctx, sandbox.Namespace, sandbox.Spec.Image, "")
+}
+
+func (r *SandboxSnapshotReconciler) mapChildSnapshotToDeletingParents(ctx context.Context, object client.Object) []ctrl.Request {
+	snapshot, ok := object.(*apiv1alpha2.SandboxSnapshot)
+	if !ok {
+		return nil
+	}
+	var result []ctrl.Request
+	seen := map[types.NamespacedName]struct{}{}
+	appendRefs := func(manifestRef string) {
+		if !strings.HasPrefix(manifestRef, ocitemplate.Prefix) {
+			return
+		}
+		for _, req := range r.terminatingSnapshotsForManifestRef(ctx, snapshot.Namespace, manifestRef, snapshot.Name) {
+			if _, dup := seen[req.NamespacedName]; dup {
+				continue
+			}
+			seen[req.NamespacedName] = struct{}{}
+			result = append(result, req)
+		}
+	}
+	appendRefs(snapshot.Annotations[assignment.AnnotationSnapshotSourceImage])
+	appendRefs(snapshot.Status.ManifestRef)
+	return result
+}
+
+func (r *SandboxSnapshotReconciler) terminatingSnapshotsForManifestRef(ctx context.Context, namespace, manifestRef, excludeName string) []ctrl.Request {
+	var list apiv1alpha2.SandboxSnapshotList
+	if err := r.List(ctx, &list, client.InNamespace(namespace), client.MatchingFields{SnapshotManifestRefIndex: manifestRef}); err != nil {
+		list = apiv1alpha2.SandboxSnapshotList{}
+		if fallbackErr := r.List(ctx, &list, client.InNamespace(namespace)); fallbackErr != nil {
+			klog.FromContext(ctx).Error(fallbackErr, "Failed to list terminating SandboxSnapshots for manifestRef",
+				"namespace", namespace, "manifestRef", manifestRef)
+			return nil
+		}
+	}
+	result := make([]ctrl.Request, 0, len(list.Items))
+	for index := range list.Items {
+		item := &list.Items[index]
+		if item.Name == excludeName || item.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if item.Status.ManifestRef != manifestRef || item.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
+			continue
+		}
+		result = append(result, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: item.Namespace, Name: item.Name}})
+	}
+	return result
 }
