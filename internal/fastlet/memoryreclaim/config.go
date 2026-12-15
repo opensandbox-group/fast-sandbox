@@ -13,13 +13,10 @@ import (
 )
 
 const (
-	EnvEnabled               = "FAST_SANDBOX_EXPERIMENTAL_SOFT_MEMORY_RECLAIM"
-	EnvSoftWatermark         = "FAST_SANDBOX_SOFT_RECLAIM_WATERMARK"
-	EnvTargetWatermark       = "FAST_SANDBOX_SOFT_RECLAIM_TARGET_WATERMARK"
-	EnvInterval              = "FAST_SANDBOX_SOFT_RECLAIM_INTERVAL"
-	EnvIdleDuration          = "FAST_SANDBOX_SOFT_RECLAIM_IDLE_DURATION"
-	EnvBalloonSafetyFloorMiB = "FAST_SANDBOX_SOFT_RECLAIM_BALLOON_SAFETY_FLOOR_MIB"
-	EnvMaxSandboxesPerTick   = "FAST_SANDBOX_SOFT_RECLAIM_MAX_SANDBOXES_PER_TICK"
+	EnvEnabled = "FAST_SANDBOX_EXPERIMENTAL_SOFT_MEMORY_RECLAIM"
+
+	defaultSoftWatermarkGap   = 0.05
+	defaultTargetWatermarkGap = 0.03
 )
 
 // Config tunes the experimental L1 soft memory reclaimer.
@@ -69,8 +66,9 @@ func DefaultConfig() Config {
 	}
 }
 
-// ConfigFromEnv parses optional environment overrides. When the feature flag is
-// false or unset, it returns Enabled=false without validating tuning overrides.
+// ConfigFromEnv reads the opt-in feature flag from the environment and returns
+// DefaultConfig. Tuning parameters remain internal or derived from the
+// admission observer configuration while this feature is experimental.
 func ConfigFromEnv() (Config, error) {
 	cfg := DefaultConfig()
 	rawEnabled := strings.TrimSpace(os.Getenv(EnvEnabled))
@@ -85,22 +83,25 @@ func ConfigFromEnv() (Config, error) {
 	if !cfg.Enabled {
 		return cfg, nil
 	}
-	for _, parse := range []func() error{
-		func() error { return parseFloatEnv(EnvSoftWatermark, &cfg.SoftWatermark) },
-		func() error { return parseFloatEnv(EnvTargetWatermark, &cfg.TargetWatermark) },
-		func() error { return parseDurationEnv(EnvInterval, &cfg.Interval) },
-		func() error { return parseDurationEnv(EnvIdleDuration, &cfg.IdleDuration) },
-		func() error { return parseIntEnv(EnvBalloonSafetyFloorMiB, &cfg.BalloonSafetyFloorMiB) },
-		func() error { return parseIntEnv(EnvMaxSandboxesPerTick, &cfg.MaxSandboxesPerTick) },
-	} {
-		if err := parse(); err != nil {
-			return cfg, err
-		}
-	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// WithObserverLowWatermark derives SoftWatermark and TargetWatermark below the
+// admission observer's low watermark so L1 reclamation buffers admission
+// pressure automatically. Out-of-range inputs leave the existing watermarks
+// unchanged.
+func (c Config) WithObserverLowWatermark(lowWatermark float64) Config {
+	if !(lowWatermark > 0 && lowWatermark < 1) || math.IsNaN(lowWatermark) || math.IsInf(lowWatermark, 0) {
+		return c
+	}
+	softGap := math.Min(defaultSoftWatermarkGap, lowWatermark*0.1)
+	c.SoftWatermark = lowWatermark - softGap
+	targetGap := math.Min(defaultTargetWatermarkGap, c.SoftWatermark*0.1)
+	c.TargetWatermark = c.SoftWatermark - targetGap
+	return c
 }
 
 // Validate checks bounds and ordering invariants of Config.
@@ -135,47 +136,5 @@ func (c Config) Validate() error {
 	if c.SnapshotDeflateTimeout < 0 || c.OOMCooldown < 0 {
 		return errors.New("timeouts and cooldowns must be non-negative")
 	}
-	return nil
-}
-
-func parseFloatEnv(name string, target *float64) error {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return nil
-	}
-	val, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", name, err)
-	}
-	if math.IsNaN(val) || math.IsInf(val, 0) {
-		return fmt.Errorf("parse %s: must be a finite number", name)
-	}
-	*target = val
-	return nil
-}
-
-func parseIntEnv(name string, target *int) error {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return nil
-	}
-	val, err := strconv.Atoi(raw)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", name, err)
-	}
-	*target = val
-	return nil
-}
-
-func parseDurationEnv(name string, target *time.Duration) error {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return nil
-	}
-	val, err := time.ParseDuration(raw)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", name, err)
-	}
-	*target = val
 	return nil
 }

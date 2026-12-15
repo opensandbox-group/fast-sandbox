@@ -610,9 +610,12 @@ func prepareExperimentalSoftMemoryReclaimer(
 		klog.InfoS("experimental soft memory reclaimer enabled but skipped because bounded runtime cgroups or memory admission are inactive")
 		return nil, nil
 	}
-	if observerCfg, obsErr := memoryObserverConfigFromEnvironment(); obsErr == nil && cfg.SoftWatermark >= observerCfg.LowWatermark {
-		klog.Warningf("experimental soft memory reclaimer softWatermark (%.2f) >= admission observer lowWatermark (%.2f); soft reclamation may trigger too late to buffer admission pressure",
-			cfg.SoftWatermark, observerCfg.LowWatermark)
+	if observerCfg, obsErr := memoryObserverConfigFromEnvironment(); obsErr == nil {
+		cfg = cfg.WithObserverLowWatermark(observerCfg.LowWatermark)
+		if cfg.SoftWatermark >= observerCfg.LowWatermark {
+			klog.Warningf("experimental soft memory reclaimer softWatermark (%.2f) >= admission observer lowWatermark (%.2f); soft reclamation may trigger too late to buffer admission pressure",
+				cfg.SoftWatermark, observerCfg.LowWatermark)
+		}
 	}
 	limit, err := resourceAdmissionObserverMemoryLimit(settings, false, true)
 	if err != nil {
