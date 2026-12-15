@@ -5,6 +5,15 @@ import (
 	"errors"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	e2eenv "fast-sandbox/test/e2e/env"
 )
 
@@ -192,6 +201,54 @@ func TestRequireKataProfiles(t *testing.T) {
 				t.Fatalf("profile = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDeleteNamespaceDetachesFromCanceledContext(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_E2E_PRESERVE_NAMESPACE", "")
+
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+	if err := apiv1alpha2.AddToScheme(scheme); err != nil {
+		t.Fatalf("add fast-sandbox scheme: %v", err)
+	}
+
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fsb-e2e-test"}},
+		&apiv1alpha2.SandboxPool{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "fsb-e2e-test"},
+			Status:     apiv1alpha2.SandboxPoolStatus{ReadyPods: 1, CurrentPods: 1},
+		},
+		&apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-a", Namespace: "fsb-e2e-test"},
+			Status: apiv1alpha2.SandboxStatus{
+				Runtime: apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePending},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-a-fastlet", Namespace: "fsb-e2e-test"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Name: "ev-1", Namespace: "fsb-e2e-test"},
+			Type:           corev1.EventTypeWarning,
+			Reason:         "FailedScheduling",
+			Message:        "insufficient memory",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "pool-a-fastlet"},
+		},
+	).Build()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	DumpNamespaceDiagnostics(canceledCtx, t, kube, "fsb-e2e-test")
+	DeleteNamespace(canceledCtx, t, kube, "fsb-e2e-test")
+
+	var ns corev1.Namespace
+	if err := kube.Get(context.Background(), types.NamespacedName{Name: "fsb-e2e-test"}, &ns); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected namespace to be deleted despite canceled caller ctx, got err=%v", err)
 	}
 }
 
