@@ -3,8 +3,10 @@ package network
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -341,7 +343,11 @@ func (d *LinuxNetNSDriver) ensureHostNetwork(ctx context.Context, slot *Slot) er
 
 func (d *LinuxNetNSDriver) ensureBridge(ctx context.Context, slot *Slot) error {
 	if _, err := d.runner.Run(ctx, d.ipCommand, linkSubcommand, "show", netDevFlag, slot.Bridge); err != nil {
-		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipAddSubcommand, slot.Bridge, "type", "bridge"); addErr != nil && !isAlreadyExistsNetworkError(addErr) {
+		// Without an explicit MAC, Linux can change the gateway address when a
+		// slot veth leaves the bridge, stranding other slots' neighbour entries.
+		mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0}
+		_, _ = rand.Read(mac[1:])
+		if _, addErr := d.runner.Run(ctx, d.ipCommand, linkSubcommand, ipAddSubcommand, slot.Bridge, "address", mac.String(), "type", "bridge"); addErr != nil && !isAlreadyExistsNetworkError(addErr) {
 			return addErr
 		}
 		if _, addrErr := d.runner.Run(ctx, d.ipCommand, "addr", ipAddSubcommand, gatewayPrefix(slot), netDevFlag, slot.Bridge); addrErr != nil && !isAlreadyExistsNetworkError(addrErr) {
