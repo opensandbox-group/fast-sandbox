@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,6 +27,9 @@ const (
 	// snapshots keep protecting their parent OCI manifestRef after the source
 	// Sandbox is deleted.
 	SnapshotSourceImageIndex = "metadata.annotations.snapshotSourceImage"
+
+	defaultMaxConcurrentDeletes = 8
+	durableConsumerListPageSize = 500
 )
 
 var (
@@ -71,9 +75,29 @@ type DeletePairFunc func(ctx context.Context, reference, id string, credentials 
 // the controller side (holding registry Secret access) after verifying that no
 // live Sandbox or in-flight snapshot still depends on the manifest.
 type SnapshotManifestDeleter struct {
-	Client        client.Client
-	DurableReader client.Reader
-	DeletePair    DeletePairFunc
+	Client               client.Client
+	DurableReader        client.Reader
+	DeletePair           DeletePairFunc
+	MaxConcurrentDeletes int
+
+	semOnce sync.Once
+	sem     chan struct{}
+}
+
+func (d *SnapshotManifestDeleter) acquireDeleteSlot(ctx context.Context) (func(), error) {
+	d.semOnce.Do(func() {
+		limit := d.MaxConcurrentDeletes
+		if limit <= 0 {
+			limit = defaultMaxConcurrentDeletes
+		}
+		d.sem = make(chan struct{}, limit)
+	})
+	select {
+	case d.sem <- struct{}{}:
+		return func() { <-d.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // SandboxImageIndexValues extracts Sandbox.Spec.Image for SandboxImageIndex.
@@ -153,9 +177,14 @@ func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw Delete
 	if err != nil {
 		return err
 	}
-	if err := d.CheckActiveConsumers(ctx, input.Namespace, input.ManifestRef, input.ExcludeSnapshotName); err != nil {
+	releaseSlot, err := d.acquireDeleteSlot(ctx)
+	if err != nil {
 		return err
 	}
+	defer releaseSlot()
+	// Load and validate Pool registry allowlist before consumer scans or any
+	// outbound network request so arbitrary caller-supplied hosts/repos cannot
+	// trigger SSRF from the Secret-privileged controller.
 	secretReader := d.DurableReader
 	if secretReader == nil {
 		secretReader = d.Client
@@ -168,15 +197,26 @@ func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw Delete
 	if err != nil {
 		return err
 	}
+	bareRef := strings.TrimPrefix(input.ManifestRef, ocitemplate.Prefix)
+	matched, ok := compiled.Match(bareRef)
+	if !ok {
+		return fmt.Errorf("%w: manifest_ref %q is not matched by Pool %q registry configuration", ErrInvalidSnapshotManifestDelete, input.ManifestRef, input.PoolRef)
+	}
+	if err := d.CheckActiveConsumers(ctx, input.Namespace, input.ManifestRef, input.ExcludeSnapshotName); err != nil {
+		return err
+	}
 	credentials := func(_ context.Context, reference string) (auth.Credential, error) {
-		value, _ := compiled.Match(reference)
+		value, found := compiled.Match(reference)
+		if !found {
+			return auth.Credential{}, fmt.Errorf("%w: registry reference %q is not permitted by Pool %q registry configuration", ErrInvalidSnapshotManifestDelete, reference, input.PoolRef)
+		}
 		if value.WriteUsername != "" {
 			value.Username, value.Password, value.IdentityToken = value.WriteUsername, value.WritePassword, ""
 		}
 		return ocitemplate.BasicCredential(value.Username, value.Password, value.IdentityToken)
 	}
 	var deleteOptions []ocitemplate.RepositoryOption
-	if matched, ok := compiled.Match(strings.TrimPrefix(input.ManifestRef, ocitemplate.Prefix)); ok && matched.PlainHTTP {
+	if matched.PlainHTTP {
 		deleteOptions = append(deleteOptions, ocitemplate.WithPlainHTTP(true))
 	}
 	deleteFn := d.DeletePair
@@ -277,53 +317,13 @@ type sandboxImageEntry struct {
 }
 
 func (d *SnapshotManifestDeleter) checkDurableConsumers(ctx context.Context, reader client.Reader, namespace, manifestRef, excludeSnapshotName string) error {
-	var sandboxes apiv1alpha2.SandboxList
-	if err := reader.List(ctx, &sandboxes, client.InNamespace(namespace)); err != nil {
+	sandboxCount, sandboxImages, err := d.countDurableSandboxes(ctx, reader, namespace, manifestRef)
+	if err != nil {
 		return err
 	}
-	sandboxCount := 0
-	sandboxImages := make(map[string]sandboxImageEntry, len(sandboxes.Items))
-	for index := range sandboxes.Items {
-		sb := &sandboxes.Items[index]
-		sandboxImages[sb.Name] = sandboxImageEntry{uid: sb.UID, image: sb.Spec.Image}
-		if sb.Spec.Image == manifestRef {
-			sandboxCount++
-		}
-	}
-	var snapshots apiv1alpha2.SandboxSnapshotList
-	if err := reader.List(ctx, &snapshots, client.InNamespace(namespace)); err != nil {
+	childCount, ownerCount, err := d.countDurableSnapshots(ctx, reader, namespace, manifestRef, excludeSnapshotName, sandboxImages)
+	if err != nil {
 		return err
-	}
-	childCount := 0
-	ownerCount := 0
-	for index := range snapshots.Items {
-		item := &snapshots.Items[index]
-		if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
-			continue
-		}
-		if item.Status.ManifestRef == manifestRef {
-			ownerCount++
-		}
-		if sourceImage := item.Annotations[assignment.AnnotationSnapshotSourceImage]; sourceImage != "" {
-			if sourceImage == manifestRef {
-				childCount++
-			}
-			continue
-		}
-		// Upgrade fallback: non-terminal child snapshots created before
-		// AnnotationSnapshotSourceImage existed can still resolve through a
-		// live source Sandbox.
-		refNS := item.Spec.SandboxRef.Namespace
-		if refNS == "" {
-			refNS = item.Namespace
-		}
-		if refNS == namespace {
-			if entry, ok := sandboxImages[item.Spec.SandboxRef.Name]; ok &&
-				(item.Spec.SandboxRef.UID == "" || entry.uid == item.Spec.SandboxRef.UID) &&
-				entry.image == manifestRef {
-				childCount++
-			}
-		}
 	}
 	if sandboxCount > 0 || childCount > 0 || ownerCount > 0 {
 		return &SnapshotManifestInUseError{
@@ -334,4 +334,81 @@ func (d *SnapshotManifestDeleter) checkDurableConsumers(ctx context.Context, rea
 		}
 	}
 	return nil
+}
+
+func (d *SnapshotManifestDeleter) countDurableSandboxes(ctx context.Context, reader client.Reader, namespace, manifestRef string) (int, map[string]sandboxImageEntry, error) {
+	sandboxCount := 0
+	sandboxImages := map[string]sandboxImageEntry{}
+	continueToken := ""
+	for {
+		var sandboxes apiv1alpha2.SandboxList
+		opts := []client.ListOption{client.InNamespace(namespace), client.Limit(durableConsumerListPageSize)}
+		if continueToken != "" {
+			opts = append(opts, client.Continue(continueToken))
+		}
+		if err := reader.List(ctx, &sandboxes, opts...); err != nil {
+			return 0, nil, err
+		}
+		for index := range sandboxes.Items {
+			sb := &sandboxes.Items[index]
+			sandboxImages[sb.Name] = sandboxImageEntry{uid: sb.UID, image: sb.Spec.Image}
+			if sb.Spec.Image == manifestRef {
+				sandboxCount++
+			}
+		}
+		if sandboxes.Continue == "" {
+			return sandboxCount, sandboxImages, nil
+		}
+		continueToken = sandboxes.Continue
+	}
+}
+
+func (d *SnapshotManifestDeleter) countDurableSnapshots(ctx context.Context, reader client.Reader, namespace, manifestRef, excludeSnapshotName string, sandboxImages map[string]sandboxImageEntry) (int, int, error) {
+	childCount := 0
+	ownerCount := 0
+	continueToken := ""
+	for {
+		var snapshots apiv1alpha2.SandboxSnapshotList
+		opts := []client.ListOption{client.InNamespace(namespace), client.Limit(durableConsumerListPageSize)}
+		if continueToken != "" {
+			opts = append(opts, client.Continue(continueToken))
+		}
+		if err := reader.List(ctx, &snapshots, opts...); err != nil {
+			return 0, 0, err
+		}
+		for index := range snapshots.Items {
+			item := &snapshots.Items[index]
+			if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
+				continue
+			}
+			if item.Status.ManifestRef == manifestRef {
+				ownerCount++
+			}
+			if matchesChildSnapshotSource(item, namespace, manifestRef, sandboxImages) {
+				childCount++
+			}
+		}
+		if snapshots.Continue == "" {
+			return childCount, ownerCount, nil
+		}
+		continueToken = snapshots.Continue
+	}
+}
+
+func matchesChildSnapshotSource(item *apiv1alpha2.SandboxSnapshot, namespace, manifestRef string, sandboxImages map[string]sandboxImageEntry) bool {
+	if sourceImage := item.Annotations[assignment.AnnotationSnapshotSourceImage]; sourceImage != "" {
+		return sourceImage == manifestRef
+	}
+	// Upgrade fallback: non-terminal child snapshots created before
+	// AnnotationSnapshotSourceImage existed can still resolve through a
+	// live source Sandbox.
+	refNS := item.Spec.SandboxRef.Namespace
+	if refNS == "" {
+		refNS = item.Namespace
+	}
+	if refNS != namespace {
+		return false
+	}
+	entry, ok := sandboxImages[item.Spec.SandboxRef.Name]
+	return ok && (item.Spec.SandboxRef.UID == "" || entry.uid == item.Spec.SandboxRef.UID) && entry.image == manifestRef
 }

@@ -55,10 +55,13 @@ type errorEnvelope struct {
 }
 
 // Server serves internal control-plane endpoints on the controller role.
+// Requests fail closed when Authenticator is nil unless explicitly bypassed in
+// same-package unit tests.
 type Server struct {
-	Deleter       ManifestDeleter
-	Authenticator *fastletauth.Authenticator
-	mux           *http.ServeMux
+	Deleter              ManifestDeleter
+	Authenticator        *fastletauth.Authenticator
+	allowUnauthenticated bool
+	mux                  *http.ServeMux
 }
 
 // NewServer constructs an authenticated internal controller HTTP handler.
@@ -78,7 +81,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) authenticate(r *http.Request) (int, string, string, bool) {
 	if s.Authenticator == nil {
-		return 0, "", "", true
+		if s.allowUnauthenticated {
+			return 0, "", "", true
+		}
+		return http.StatusServiceUnavailable, fastletauth.CodeAuthUnavailable, "controller internal authenticator is not configured", false
 	}
 	token, ok := fastletauth.BearerToken(r.Header)
 	if !ok {
@@ -140,11 +146,13 @@ func (s *Server) handleDeleteSnapshotManifest(w http.ResponseWriter, r *http.Req
 		case errors.Is(err, reconciler.ErrInvalidSnapshotManifestDelete):
 			writeError(w, http.StatusBadRequest, CodeInvalidArgument, err.Error())
 		case apierrors.IsNotFound(err):
-			writeError(w, http.StatusNotFound, CodeNotFound, err.Error())
+			klog.FromContext(r.Context()).Info("Internal snapshot manifest deletion missing prerequisite resource",
+				"namespace", input.Namespace, "pool", input.PoolRef, "err", err.Error())
+			writeError(w, http.StatusNotFound, CodeNotFound, "pool registry credentials not found")
 		default:
 			klog.FromContext(r.Context()).Error(err, "Internal snapshot manifest deletion failed",
 				"namespace", input.Namespace, "pool", input.PoolRef, "manifestRef", input.ManifestRef)
-			writeError(w, http.StatusInternalServerError, CodeInternal, err.Error())
+			writeError(w, http.StatusInternalServerError, CodeInternal, "internal error deleting snapshot manifest")
 		}
 		return
 	}

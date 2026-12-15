@@ -793,6 +793,8 @@ func (s *Server) DeleteSnapshotManifest(ctx context.Context, request *fastpathv2
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		case errors.Is(err, controllerinternal.ErrControllerInternalNotFound), apierrors.IsNotFound(err):
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		case errors.Is(err, controllerinternal.ErrControllerInternalDenied):
+			return nil, status.Error(codes.PermissionDenied, err.Error())
 		case errors.Is(err, controllerinternal.ErrControllerInternalUnavailable):
 			return nil, status.Error(codes.Unavailable, err.Error())
 		case ctx.Err() != nil:

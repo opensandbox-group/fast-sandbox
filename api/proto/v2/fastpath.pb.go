@@ -3617,7 +3617,9 @@ type CreateSandboxSnapshotRequest struct {
 	// automatically deleted from etcd. Omission inherits the controller default.
 	TtlSecondsAfterFinished *int32 `protobuf:"varint,6,opt,name=ttl_seconds_after_finished,json=ttlSecondsAfterFinished,proto3,oneof" json:"ttl_seconds_after_finished,omitempty"`
 	// Controls whether automatic TTL CR deletion also deletes the remote OCI
-	// manifest. Defaults to false (retain remote manifest on TTL expiry).
+	// manifest. When omitted, inherits the controller's
+	// --snapshot-delete-manifest-on-ttl setting (which defaults to false,
+	// retaining the remote manifest on TTL expiry).
 	DeleteManifestOnTtl *bool `protobuf:"varint,7,opt,name=delete_manifest_on_ttl,json=deleteManifestOnTtl,proto3,oneof" json:"delete_manifest_on_ttl,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
@@ -4118,9 +4120,14 @@ func (*DeleteSandboxSnapshotResponse) Descriptor() ([]byte, []int) {
 type DeleteSnapshotManifestRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Target namespace owning the SandboxPool credentials and active consumers.
-	// Empty defaults to the FastPath server's default namespace.
+	// Callers must pass an explicit namespace when FastPath caller
+	// authentication is enabled (empty is denied with PermissionDenied); in
+	// unauthenticated legacy mode, empty defaults to the server default
+	// namespace.
 	Namespace string `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	// Pool name whose compiled registry Secret provides write credentials.
+	// Pool name whose compiled registry Secret provides write credentials and
+	// scopes allowed target repositories (multi-tenant registries should set
+	// per-namespace repositoryPrefix rules).
 	PoolRef string `protobuf:"bytes,2,opt,name=pool_ref,json=poolRef,proto3" json:"pool_ref,omitempty"`
 	// Immutable oci://<registry>/<repo>@sha256:<digest> manifest reference.
 	ManifestRef string `protobuf:"bytes,3,opt,name=manifest_ref,json=manifestRef,proto3" json:"manifest_ref,omitempty"`

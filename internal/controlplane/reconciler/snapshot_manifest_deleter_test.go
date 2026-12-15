@@ -200,6 +200,78 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 		require.Equal(t, "writer", capturedUser)
 		require.Equal(t, "write-pass", capturedPass)
 	})
+
+	t.Run("rejects unmatched registry host or repository prefix (SSRF guard)", func(t *testing.T) {
+		scopedCompiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{
+			Host:             "registry.example.com",
+			RepositoryPrefix: "tenant-a/",
+			WriteUsername:    "writer",
+			WritePassword:    "write-pass",
+		}})
+		require.NoError(t, err)
+		payload, err := json.Marshal(scopedCompiled)
+		require.NoError(t, err)
+		scopedSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: registrySecretName("pool-scoped")},
+			Data:       map[string][]byte{registryconfig.SecretKey: payload},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(scopedSecret).
+			Build()
+		deleter := &SnapshotManifestDeleter{
+			Client:        k8sClient,
+			DurableReader: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must not be called for unmatched registry reference")
+				return nil
+			},
+		}
+
+		// Arbitrary internal host (SSRF target) is rejected fail-closed.
+		err = deleter.DeleteManifest(t.Context(), DeleteSnapshotManifestInput{
+			Namespace:   "default",
+			PoolRef:     "pool-scoped",
+			ManifestRef: "oci://169.254.169.254/latest/meta-data@sha256:" + digest,
+			SnapshotID:  "snap-ssrf",
+		})
+		require.ErrorIs(t, err, ErrInvalidSnapshotManifestDelete)
+
+		// Same host but another tenant's repositoryPrefix is rejected fail-closed.
+		err = deleter.DeleteManifest(t.Context(), DeleteSnapshotManifestInput{
+			Namespace:   "default",
+			PoolRef:     "pool-scoped",
+			ManifestRef: "oci://registry.example.com/tenant-b/snapshots@sha256:" + digest,
+			SnapshotID:  "snap-cross-tenant",
+		})
+		require.ErrorIs(t, err, ErrInvalidSnapshotManifestDelete)
+	})
+
+	t.Run("legacy child snapshot without source-image annotation still blocks via spec.sandboxRef", func(t *testing.T) {
+		sourceSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-legacy-src", Namespace: "default", UID: types.UID("legacy-uid")},
+			Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+		}
+		legacyChild := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-legacy-child", Namespace: "default"},
+			Spec: apiv1alpha2.SandboxSnapshotSpec{
+				SandboxRef: apiv1alpha2.SandboxRef{Name: "sb-legacy-src", Namespace: "default", UID: types.UID("legacy-uid")},
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhasePublishing},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(sourceSB, legacyChild).
+			Build()
+		deleter := &SnapshotManifestDeleter{DurableReader: k8sClient}
+		err := deleter.checkDurableConsumers(t.Context(), k8sClient, "default", manifestRef, "")
+		require.ErrorIs(t, err, ErrSnapshotManifestInUse)
+		var inUse *SnapshotManifestInUseError
+		require.ErrorAs(t, err, &inUse)
+		require.Equal(t, 1, inUse.Sandboxes)
+		require.Equal(t, 1, inUse.ChildSnapshots)
+	})
 }
 
 func TestSandboxSnapshotReconcilerTerminalTTLDefaultRetainsManifest(t *testing.T) {

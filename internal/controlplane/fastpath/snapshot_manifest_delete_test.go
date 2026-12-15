@@ -2,6 +2,7 @@ package fastpath
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
@@ -88,6 +90,17 @@ func TestDeleteSnapshotManifestRPC(t *testing.T) {
 			SnapshotId:  "snap-1",
 		})
 		require.Equal(t, codes.Unavailable, status.Code(err))
+
+		srvDenied := &Server{
+			DefaultNamespace: "default",
+			ManifestDeleter:  &stubFastPathManifestDeleter{err: controllerinternal.ErrControllerInternalDenied},
+		}
+		_, err = srvDenied.DeleteSnapshotManifest(t.Context(), &fastpathv2.DeleteSnapshotManifestRequest{
+			PoolRef:     "pool-a",
+			ManifestRef: manifestRef,
+			SnapshotId:  "snap-1",
+		})
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
 	})
 
 	t.Run("delegates cleanly and evicts hot map on success", func(t *testing.T) {
@@ -227,4 +240,121 @@ func TestCreateSnapshotFromRequestPersistsSourceImageAndTTL(t *testing.T) {
 	require.Equal(t, int32(300), *snap.Spec.TTLSecondsAfterFinished)
 	require.NotNil(t, snap.Spec.DeleteManifestOnTTL)
 	require.False(t, *snap.Spec.DeleteManifestOnTTL)
+}
+
+func TestCreateSandboxSnapshotNegativeTTLAndHashCompatibility(t *testing.T) {
+	neg := int32(-1)
+	srv := &Server{DefaultNamespace: "default"}
+	_, err := srv.CreateSandboxSnapshot(t.Context(), &fastpathv2.CreateSandboxSnapshotRequest{
+		RequestId: "snap-neg-ttl",
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sb-1"},
+		},
+		TtlSecondsAfterFinished: &neg,
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	baseReq := &fastpathv2.CreateSandboxSnapshotRequest{
+		RequestId: "req-1",
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sb-1"},
+		},
+		TemplateName: "tpl-a",
+	}
+	fullReq := &fastpathv2.CreateSandboxSnapshotRequest{
+		RequestId: "req-2",
+		Sandbox: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "sb-1"},
+		},
+		TemplateName: "tpl-a",
+		Mode:         fastpathv2.SnapshotMode_SNAPSHOT_MODE_FULL,
+	}
+	h1, err := SnapshotSpecHash(baseReq)
+	require.NoError(t, err)
+	h2, err := SnapshotSpecHash(fullReq)
+	require.NoError(t, err)
+	require.Equal(t, h1, h2)
+}
+
+func TestVerifyActiveOCISnapshotNotDeletingRollbackPaths(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + strings.Repeat("e", 64)
+	now := metav1.Now()
+
+	newSandbox := func(name string) *apiv1alpha2.Sandbox {
+		return &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       name,
+				Namespace:  "default",
+				UID:        types.UID("uid-" + name),
+				Finalizers: []string{assignment.CleanupFinalizer},
+			},
+			Spec: apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+		}
+	}
+
+	t.Run("rolls back newly created Sandbox when live snapshot is terminating without retain-artifact", func(t *testing.T) {
+		sb := newSandbox("sb-rollback-del")
+		deletingSnap := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "snap-del",
+				Namespace:         "default",
+				DeletionTimestamp: &now,
+				Finalizers:        []string{assignment.SnapshotCleanupFinalizer},
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhaseSucceeded, ManifestRef: manifestRef},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sb, deletingSnap).Build()
+		srv := &Server{K8sClient: k8sClient}
+
+		err := srv.verifyActiveOCISnapshotNotDeleting(t.Context(), &acceptedCreate{sandbox: sb, created: true}, "snap-del")
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		var after apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(sb), &after))
+		require.False(t, after.DeletionTimestamp.IsZero(), "rolled-back Sandbox must be marked deleting")
+	})
+
+	t.Run("rolls back newly created Sandbox when live Get returns transient error", func(t *testing.T) {
+		sb := newSandbox("sb-rollback-err")
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sb).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*apiv1alpha2.SandboxSnapshot); ok {
+					return errors.New("apiserver timeout")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		srv := &Server{K8sClient: k8sClient}
+
+		err := srv.verifyActiveOCISnapshotNotDeleting(t.Context(), &acceptedCreate{sandbox: sb, created: true}, "snap-err")
+		require.Error(t, err)
+		var after apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(sb), &after))
+		require.False(t, after.DeletionTimestamp.IsZero(), "rolled-back Sandbox must be marked deleting")
+	})
+
+	t.Run("allows Sandbox when snapshot is NotFound (TTL-reaped) or marked retain-artifact=true", func(t *testing.T) {
+		sbNotFound := newSandbox("sb-ttl-gone")
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sbNotFound).Build()
+		srv := &Server{K8sClient: k8sClient}
+		require.NoError(t, srv.verifyActiveOCISnapshotNotDeleting(t.Context(), &acceptedCreate{sandbox: sbNotFound, created: true}, "snap-gone"))
+		var kept apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(sbNotFound), &kept))
+
+		sbRetained := newSandbox("sb-retained")
+		retainedSnap := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "snap-retained",
+				Namespace:         "default",
+				DeletionTimestamp: &now,
+				Finalizers:        []string{assignment.SnapshotCleanupFinalizer},
+				Annotations:       map[string]string{assignment.AnnotationSnapshotRetainArtifact: assignment.SnapshotRetainArtifactTrue},
+			},
+		}
+		k8sClient2 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sbRetained, retainedSnap).Build()
+		srv2 := &Server{K8sClient: k8sClient2}
+		require.NoError(t, srv2.verifyActiveOCISnapshotNotDeleting(t.Context(), &acceptedCreate{sandbox: sbRetained, created: true}, "snap-retained"))
+		require.NoError(t, k8sClient2.Get(t.Context(), client.ObjectKeyFromObject(sbRetained), &kept))
+	})
 }

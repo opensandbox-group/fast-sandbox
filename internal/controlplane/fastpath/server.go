@@ -564,7 +564,10 @@ func (s *Server) applyCachedSnapshotAffinity(namespace, image string, matchByTem
 // CreateSandbox checking RouteCache and DeleteSandboxSnapshot marking the
 // source OCI snapshot for deletion. Only a snapshot terminating without
 // retain-artifact="true" is rejected: a TTL-expired CR that retained its
-// remote manifest leaves the OCI artifact valid.
+// remote manifest leaves the OCI artifact valid. When the CR is already
+// NotFound (indistinguishable here between TTL-retained expiry and completed
+// deletion), admission relies on upper-layer retirement (e.g. opensandbox-server)
+// and Fastlet's manifest-404 rollback before side effects.
 func (s *Server) verifyActiveOCISnapshotNotDeleting(ctx context.Context, accepted *acceptedCreate, snapshotName string) error {
 	if snapshotName == "" || accepted == nil || !accepted.created || accepted.sandbox == nil || !isDigestOCITemplate(accepted.sandbox.Spec.Image) || s.K8sClient == nil {
 		return nil

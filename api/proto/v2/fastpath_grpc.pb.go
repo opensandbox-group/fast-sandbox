@@ -59,11 +59,13 @@ type FastPathServiceClient interface {
 	CreateSandboxSnapshot(ctx context.Context, in *CreateSandboxSnapshotRequest, opts ...grpc.CallOption) (*CreateSandboxSnapshotResponse, error)
 	GetSandboxSnapshot(ctx context.Context, in *GetSandboxSnapshotRequest, opts ...grpc.CallOption) (*GetSandboxSnapshotResponse, error)
 	DeleteSandboxSnapshot(ctx context.Context, in *DeleteSandboxSnapshotRequest, opts ...grpc.CallOption) (*DeleteSandboxSnapshotResponse, error)
-	// DeleteSnapshotManifest deletes a published OCI snapshot manifest (or pair)
-	// directly without requiring a SandboxSnapshot CR in etcd. The call is
-	// delegated to the controller so FastPath holds no Secret permissions, and
-	// fails closed with FailedPrecondition while any active Sandbox or in-flight
-	// child SandboxSnapshot still depends on manifest_ref.
+	// DeleteSnapshotManifest synchronously deletes a published OCI snapshot
+	// manifest (or pair) directly without requiring a SandboxSnapshot CR in
+	// etcd. The call is idempotent (already-deleted remote manifests succeed),
+	// is delegated to the controller so FastPath holds no Secret permissions,
+	// requires manifest_ref to match the Pool's compiled registry allowlist,
+	// and fails closed with FailedPrecondition while any active Sandbox or
+	// in-flight child SandboxSnapshot still depends on manifest_ref.
 	DeleteSnapshotManifest(ctx context.Context, in *DeleteSnapshotManifestRequest, opts ...grpc.CallOption) (*DeleteSnapshotManifestResponse, error)
 	// PauseSandbox checkpoints a Ready Sandbox to the artifact store and
 	// releases its runtime. It returns after the desired state is persisted;
@@ -287,11 +289,13 @@ type FastPathServiceServer interface {
 	CreateSandboxSnapshot(context.Context, *CreateSandboxSnapshotRequest) (*CreateSandboxSnapshotResponse, error)
 	GetSandboxSnapshot(context.Context, *GetSandboxSnapshotRequest) (*GetSandboxSnapshotResponse, error)
 	DeleteSandboxSnapshot(context.Context, *DeleteSandboxSnapshotRequest) (*DeleteSandboxSnapshotResponse, error)
-	// DeleteSnapshotManifest deletes a published OCI snapshot manifest (or pair)
-	// directly without requiring a SandboxSnapshot CR in etcd. The call is
-	// delegated to the controller so FastPath holds no Secret permissions, and
-	// fails closed with FailedPrecondition while any active Sandbox or in-flight
-	// child SandboxSnapshot still depends on manifest_ref.
+	// DeleteSnapshotManifest synchronously deletes a published OCI snapshot
+	// manifest (or pair) directly without requiring a SandboxSnapshot CR in
+	// etcd. The call is idempotent (already-deleted remote manifests succeed),
+	// is delegated to the controller so FastPath holds no Secret permissions,
+	// requires manifest_ref to match the Pool's compiled registry allowlist,
+	// and fails closed with FailedPrecondition while any active Sandbox or
+	// in-flight child SandboxSnapshot still depends on manifest_ref.
 	DeleteSnapshotManifest(context.Context, *DeleteSnapshotManifestRequest) (*DeleteSnapshotManifestResponse, error)
 	// PauseSandbox checkpoints a Ready Sandbox to the artifact store and
 	// releases its runtime. It returns after the desired state is persisted;

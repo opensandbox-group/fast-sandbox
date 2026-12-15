@@ -198,6 +198,10 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		klog.ErrorS(err, "Invalid kube client tuning")
 		os.Exit(1)
 	}
+	if snapshotTerminalTTL < 0 {
+		klog.ErrorS(errors.New("--snapshot-terminal-ttl must not be negative"), "Invalid snapshot TTL configuration", "snapshotTerminalTTL", snapshotTerminalTTL)
+		os.Exit(1)
+	}
 	retentionConfig := lifecycle.RetentionConfig{
 		DefaultPausedRetention:    defaultPausedRetention,
 		DefaultPausedRetentionSet: true,
@@ -369,7 +373,11 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			if len(internalSubjects) == 0 {
 				internalSubjects = fastletauth.PlatformSubjectsForNamespace(fastletAuthIdentity.Namespace)
 			}
-			internalAuth, err := fastletauth.NewAuthenticator(fastletAuthIssuer, controllerinternal.Audience, internalSubjects, nil)
+			if err := validateServiceAccountSubjectList(internalSubjects); err != nil {
+				klog.ErrorS(err, "Invalid controller internal allow list")
+				os.Exit(1)
+			}
+			internalAuth, err := fastletauth.NewAuthenticator(fastletAuthIssuer, controllerinternal.Audience, internalSubjects, nil, fastletauth.WithSameOriginKeys())
 			if err != nil {
 				klog.ErrorS(err, "Initialize controller internal authenticator")
 				os.Exit(1)
@@ -614,7 +622,7 @@ func installFastletAuthTokenSource(restConfig *rest.Config, fastletClient *fastl
 // never present (token subjects are always
 // system:serviceaccount:<namespace>:<name>), and an allow list that excludes
 // this process's own minting identity.
-func validateFastletAuthSubjects(subjects []string, identity fastletauth.PodServiceAccountIdentity) error {
+func validateServiceAccountSubjectList(subjects []string) error {
 	const subjectPrefix = "system:serviceaccount:"
 	for _, subject := range subjects {
 		rest, found := strings.CutPrefix(subject, subjectPrefix)
@@ -626,7 +634,14 @@ func validateFastletAuthSubjects(subjects []string, identity fastletauth.PodServ
 			return fmt.Errorf("subject %q is not a parseable service account identity", subject)
 		}
 	}
-	own := subjectPrefix + identity.Namespace + ":" + identity.ServiceAccount
+	return nil
+}
+
+func validateFastletAuthSubjects(subjects []string, identity fastletauth.PodServiceAccountIdentity) error {
+	if err := validateServiceAccountSubjectList(subjects); err != nil {
+		return err
+	}
+	own := "system:serviceaccount:" + identity.Namespace + ":" + identity.ServiceAccount
 	for _, subject := range subjects {
 		if subject == own {
 			return nil

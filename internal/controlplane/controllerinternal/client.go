@@ -19,6 +19,9 @@ var (
 	// ErrControllerInternalUnavailable reports a transient transport or auth
 	// availability failure talking to the controller internal API.
 	ErrControllerInternalUnavailable = errors.New("controller internal endpoint unavailable")
+	// ErrControllerInternalDenied reports a non-retryable authentication or
+	// authorization rejection (HTTP 401/403) from the controller internal API.
+	ErrControllerInternalDenied = errors.New("controller internal request denied")
 	// ErrControllerInternalNotFound reports a missing prerequisite resource
 	// (such as the Pool's compiled registry Secret) on the controller.
 	ErrControllerInternalNotFound = errors.New("controller internal resource not found")
@@ -110,7 +113,9 @@ func (c *Client) DeleteManifest(ctx context.Context, raw reconciler.DeleteSnapsh
 		return fmt.Errorf("%w: %s", reconciler.ErrInvalidSnapshotManifestDelete, message)
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: %s", ErrControllerInternalNotFound, message)
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusServiceUnavailable:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w: %s", ErrControllerInternalDenied, message)
+	case http.StatusServiceUnavailable:
 		return fmt.Errorf("%w: %s", ErrControllerInternalUnavailable, message)
 	default:
 		return fmt.Errorf("controller internal delete snapshot manifest failed (HTTP %d): %s", resp.StatusCode, message)

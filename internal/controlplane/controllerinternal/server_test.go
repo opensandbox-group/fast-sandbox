@@ -60,20 +60,43 @@ func TestServerAndClientAuthenticatedDeleteManifest(t *testing.T) {
 	require.Len(t, deleter.calls, 1)
 	require.Equal(t, validDigest, deleter.calls[0].ArtifactDigest)
 
-	// Missing token is rejected.
+	// Missing token is rejected with non-retryable ErrControllerInternalDenied.
 	noAuthCli := NewClient(httpServer.URL, nil)
 	err = noAuthCli.DeleteManifest(t.Context(), input)
-	require.ErrorIs(t, err, ErrControllerInternalUnavailable)
+	require.ErrorIs(t, err, ErrControllerInternalDenied)
 
 	// Wrong audience (Fastlet audience cannot replay against controller internal).
 	wrongAudToken := issuer.Mint(fastletauthtest.MintOptions{Subject: allowedSubject, Audience: fastletauth.Audience})
 	err = NewClient(httpServer.URL, staticTokenSource(wrongAudToken)).DeleteManifest(t.Context(), input)
-	require.ErrorIs(t, err, ErrControllerInternalUnavailable)
+	require.ErrorIs(t, err, ErrControllerInternalDenied)
 
-	// Wrong subject is rejected.
+	// Wrong subject is rejected with non-retryable ErrControllerInternalDenied.
 	wrongSubToken := issuer.Mint(fastletauthtest.MintOptions{Subject: "system:serviceaccount:default:other", Audience: Audience})
 	err = NewClient(httpServer.URL, staticTokenSource(wrongSubToken)).DeleteManifest(t.Context(), input)
+	require.ErrorIs(t, err, ErrControllerInternalDenied)
+}
+
+func TestServerFailsClosedWhenAuthenticatorNil(t *testing.T) {
+	validDigest := strings.Repeat("9", 64)
+	validRef := "oci://registry.example.com/snapshots/demo@sha256:" + validDigest
+	deleter := &fakeManifestDeleter{}
+	httpServer := httptest.NewServer(NewServer(deleter, nil))
+	defer httpServer.Close()
+
+	err := NewClient(httpServer.URL, nil).DeleteManifest(t.Context(), reconciler.DeleteSnapshotManifestInput{
+		Namespace:   "tenant-a",
+		PoolRef:     "pool-a",
+		ManifestRef: validRef,
+		SnapshotID:  "snap-nil-auth",
+	})
 	require.ErrorIs(t, err, ErrControllerInternalUnavailable)
+	require.Empty(t, deleter.calls)
+}
+
+func newUnauthenticatedTestServer(deleter ManifestDeleter) *Server {
+	s := NewServer(deleter, nil)
+	s.allowUnauthenticated = true
+	return s
 }
 
 func TestServerAndClientErrorMapping(t *testing.T) {
@@ -95,7 +118,7 @@ func TestServerAndClientErrorMapping(t *testing.T) {
 				ActiveOwners:   0,
 			},
 		}
-		httpServer := httptest.NewServer(NewServer(deleter, nil))
+		httpServer := httptest.NewServer(newUnauthenticatedTestServer(deleter))
 		defer httpServer.Close()
 
 		err := NewClient(httpServer.URL, nil).DeleteManifest(t.Context(), input)
@@ -106,28 +129,31 @@ func TestServerAndClientErrorMapping(t *testing.T) {
 		require.Equal(t, 1, inUse.ChildSnapshots)
 	})
 
-	t.Run("not found secret maps to ErrControllerInternalNotFound", func(t *testing.T) {
+	t.Run("not found secret maps to ErrControllerInternalNotFound without leaking secret name", func(t *testing.T) {
 		deleter := &fakeManifestDeleter{
 			err: apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "pool-a-registry"),
 		}
-		httpServer := httptest.NewServer(NewServer(deleter, nil))
+		httpServer := httptest.NewServer(newUnauthenticatedTestServer(deleter))
 		defer httpServer.Close()
 
 		err := NewClient(httpServer.URL, nil).DeleteManifest(t.Context(), input)
 		require.ErrorIs(t, err, ErrControllerInternalNotFound)
+		require.NotContains(t, err.Error(), "pool-a-registry")
 	})
 
-	t.Run("internal error propagates", func(t *testing.T) {
-		deleter := &fakeManifestDeleter{err: errors.New("registry 500")}
-		httpServer := httptest.NewServer(NewServer(deleter, nil))
+	t.Run("internal error is sanitized", func(t *testing.T) {
+		deleter := &fakeManifestDeleter{err: errors.New("internal rbac secret leak")}
+		httpServer := httptest.NewServer(newUnauthenticatedTestServer(deleter))
 		defer httpServer.Close()
 
 		err := NewClient(httpServer.URL, nil).DeleteManifest(t.Context(), input)
-		require.ErrorContains(t, err, "registry 500")
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "rbac secret leak")
+		require.ErrorContains(t, err, "internal error deleting snapshot manifest")
 	})
 
 	t.Run("method not allowed", func(t *testing.T) {
-		httpServer := httptest.NewServer(NewServer(&fakeManifestDeleter{}, nil))
+		httpServer := httptest.NewServer(newUnauthenticatedTestServer(&fakeManifestDeleter{}))
 		defer httpServer.Close()
 
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+DeleteSnapshotManifestPath, nil)
