@@ -3614,12 +3614,12 @@ type CreateSandboxSnapshotRequest struct {
 	// Immutable per request_id.
 	Mode SnapshotMode `protobuf:"varint,5,opt,name=mode,proto3,enum=fastpath.v2.SnapshotMode" json:"mode,omitempty"`
 	// Optional post-terminal TTL in seconds after which the SandboxSnapshot CR is
-	// automatically deleted from etcd. Omission inherits the controller default.
+	// automatically deleted from etcd. When omitted, automatic CR expiration is
+	// disabled; zero expires immediately after terminal acknowledgment.
 	TtlSecondsAfterFinished *int32 `protobuf:"varint,6,opt,name=ttl_seconds_after_finished,json=ttlSecondsAfterFinished,proto3,oneof" json:"ttl_seconds_after_finished,omitempty"`
 	// Controls whether automatic TTL CR deletion also deletes the remote OCI
-	// manifest. When omitted, inherits the controller's
-	// --snapshot-delete-manifest-on-ttl setting (which defaults to false,
-	// retaining the remote manifest on TTL expiry).
+	// manifest. Defaults to false (retaining the remote manifest on TTL expiry)
+	// unless explicitly set to true.
 	DeleteManifestOnTtl *bool `protobuf:"varint,7,opt,name=delete_manifest_on_ttl,json=deleteManifestOnTtl,proto3,oneof" json:"delete_manifest_on_ttl,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache

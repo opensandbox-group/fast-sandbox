@@ -102,8 +102,6 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	var defaultResumeTimeout time.Duration
 	var pauseTimeout time.Duration
 	var pauseRollbackGrace time.Duration
-	var snapshotTerminalTTL time.Duration
-	var snapshotDeleteManifestOnTTL bool
 	var controllerInternalBindAddress string
 	var controllerInternalURL string
 	var controllerInternalAuthSubjects string
@@ -151,8 +149,6 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	flag.DurationVar(&defaultResumeTimeout, "default-resume-timeout", lifecycle.DefaultResumeTimeout, "Default fresh runtime window granted when ResumeSandbox omits expires_at_unix_seconds for a Sandbox with a prior runtime deadline.")
 	flag.DurationVar(&pauseTimeout, "pause-timeout", lifecycle.DefaultPauseTimeout, "Maximum time a pre-release PAUSING Sandbox may retry before rolling back to Running.")
 	flag.DurationVar(&pauseRollbackGrace, "pause-rollback-grace", lifecycle.DefaultPauseRollbackGrace, "One-shot recovery grace window applied when a PAUSING failure or timeout rolls back past or near the original runtime expireTime (0 disables grace).")
-	flag.DurationVar(&snapshotTerminalTTL, "snapshot-terminal-ttl", 0, "Cluster default duration after completion before a terminal SandboxSnapshot CR is automatically deleted from etcd (0 disables automatic expiration unless overridden per CR).")
-	flag.BoolVar(&snapshotDeleteManifestOnTTL, "snapshot-delete-manifest-on-ttl", false, "Whether automatic SandboxSnapshot TTL expiration also deletes the remote OCI manifest (default false retains the remote manifest).")
 	flag.StringVar(&controllerInternalBindAddress, "controller-internal-bind-address", "", "Internal HTTP listen address on the controller role for FastPath -> Controller delegated operations such as DeleteSnapshotManifest (empty disables).")
 	flag.StringVar(&controllerInternalURL, "controller-internal-url", envOrDefault("FAST_SANDBOX_CONTROLLER_INTERNAL_URL", ""), "Controller internal HTTP base URL used by FastPath to delegate DeleteSnapshotManifest without holding Secret RBAC.")
 	flag.StringVar(&controllerInternalAuthSubjects, "controller-internal-auth-subjects", envOrDefault("FAST_SANDBOX_CONTROLLER_INTERNAL_AUTH_SUBJECTS", ""), "Comma-separated ServiceAccount subjects allowed to call the controller internal HTTP API; empty defaults to the platform ServiceAccounts in this control plane's namespace.")
@@ -196,10 +192,6 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	}
 	if err := validateKubeClientTuning(kubeClientQPS, kubeClientBurst); err != nil {
 		klog.ErrorS(err, "Invalid kube client tuning")
-		os.Exit(1)
-	}
-	if snapshotTerminalTTL < 0 {
-		klog.ErrorS(errors.New("--snapshot-terminal-ttl must not be negative"), "Invalid snapshot TTL configuration", "snapshotTerminalTTL", snapshotTerminalTTL)
 		os.Exit(1)
 	}
 	retentionConfig := lifecycle.RetentionConfig{
@@ -359,7 +351,6 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		if err := (&reconciler.SandboxSnapshotReconciler{
 			Client: manager.GetClient(), DurableReader: durableClient, ManifestDeleter: snapshotManifestDeleter,
 			Scheme: manager.GetScheme(), Orchestrator: orchestrator,
-			TerminalTTL: snapshotTerminalTTL, DeleteManifestOnTTL: snapshotDeleteManifestOnTTL,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxSnapshot controller")
 			os.Exit(1)

@@ -279,6 +279,7 @@ func TestSandboxSnapshotReconcilerTerminalTTLDefaultRetainsManifest(t *testing.T
 	digest := strings.Repeat("d", 64)
 	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + digest
 	completedAt := metav1.NewTime(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	ttlSec := int32(600)
 	snap := &apiv1alpha2.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "snap-ttl-retain",
@@ -286,6 +287,9 @@ func TestSandboxSnapshotReconcilerTerminalTTLDefaultRetainsManifest(t *testing.T
 			UID:         types.UID("snap-ttl-uid"),
 			Finalizers:  []string{SandboxSnapshotFinalizerName},
 			Annotations: map[string]string{assignment.AnnotationSnapshotPoolRef: "pool-a"},
+		},
+		Spec: apiv1alpha2.SandboxSnapshotSpec{
+			TTLSecondsAfterFinished: &ttlSec,
 		},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
 			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
@@ -324,7 +328,6 @@ func TestSandboxSnapshotReconcilerTerminalTTLDefaultRetainsManifest(t *testing.T
 			},
 		},
 		Orchestrator: &orchestration.Orchestrator{},
-		TerminalTTL:  10 * time.Minute,
 		Now:          func() time.Time { return now },
 	}
 

@@ -83,15 +83,6 @@ type SandboxSnapshotReconciler struct {
 	Scheme          *runtime.Scheme
 	Orchestrator    *orchestration.Orchestrator
 	Now             func() time.Time
-	// TerminalTTL is the cluster-default duration after completion before a
-	// terminal SandboxSnapshot CR is automatically deleted from etcd. Zero
-	// disables automatic expiration unless overridden per-CR via
-	// spec.ttlSecondsAfterFinished.
-	TerminalTTL time.Duration
-	// DeleteManifestOnTTL controls whether automatic TTL CR deletion also
-	// deletes the remote OCI manifest. Defaults to false (retain remote
-	// manifest) unless overridden per-CR via spec.deleteManifestOnTTL.
-	DeleteManifestOnTTL bool
 	// MaxConcurrentReconciles parallelizes independent snapshots; the
 	// workqueue still guarantees a single in-flight reconcile per key.
 	MaxConcurrentReconciles int
@@ -554,23 +545,14 @@ func (r *SandboxSnapshotReconciler) nowTime() time.Time {
 }
 
 func (r *SandboxSnapshotReconciler) effectiveTerminalTTL(snapshot *apiv1alpha2.SandboxSnapshot) (time.Duration, bool) {
-	if snapshot.Spec.TTLSecondsAfterFinished != nil {
-		if *snapshot.Spec.TTLSecondsAfterFinished < 0 {
-			return 0, false
-		}
-		return time.Duration(*snapshot.Spec.TTLSecondsAfterFinished) * time.Second, true
+	if snapshot.Spec.TTLSecondsAfterFinished == nil || *snapshot.Spec.TTLSecondsAfterFinished < 0 {
+		return 0, false
 	}
-	if r.TerminalTTL > 0 {
-		return r.TerminalTTL, true
-	}
-	return 0, false
+	return time.Duration(*snapshot.Spec.TTLSecondsAfterFinished) * time.Second, true
 }
 
 func (r *SandboxSnapshotReconciler) deleteManifestOnTTL(snapshot *apiv1alpha2.SandboxSnapshot) bool {
-	if snapshot.Spec.DeleteManifestOnTTL != nil {
-		return *snapshot.Spec.DeleteManifestOnTTL
-	}
-	return r.DeleteManifestOnTTL
+	return snapshot.Spec.DeleteManifestOnTTL != nil && *snapshot.Spec.DeleteManifestOnTTL
 }
 
 // reconcileTerminalTTL automatically deletes a terminal SandboxSnapshot CR

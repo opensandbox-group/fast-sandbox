@@ -508,12 +508,12 @@ message CreateSandboxSnapshotRequest {
   // Immutable per request_id.
   SnapshotMode mode = 5;
   // Optional post-terminal TTL in seconds after which the SandboxSnapshot CR is
-  // automatically deleted from etcd. Omission inherits the controller default.
+  // automatically deleted from etcd. When omitted, automatic CR expiration is
+  // disabled; zero expires immediately after terminal acknowledgment.
   optional int32 ttl_seconds_after_finished = 6;
   // Controls whether automatic TTL CR deletion also deletes the remote OCI
-  // manifest. When omitted, inherits the controller's
-  // --snapshot-delete-manifest-on-ttl setting (which defaults to false,
-  // retaining the remote manifest on TTL expiry).
+  // manifest. Defaults to false (retaining the remote manifest on TTL expiry)
+  // unless explicitly set to true.
   optional bool delete_manifest_on_ttl = 7;
 }
 
