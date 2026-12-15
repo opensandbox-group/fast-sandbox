@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -610,6 +611,8 @@ func stateBundleImportPolicy(kind runtimecontract.StateKind) (maxBytes int64, mi
 // --- Backend support services (Cache, Image/Checkpoint Delivery, Admission, Probe, GC) ---
 
 const (
+	imageCacheLimitBytesEnv = "FAST_SANDBOX_IMAGE_CACHE_LIMIT_BYTES"
+
 	// defaultImageDeliveryAttemptTimeout bounds one background delivery
 	// attempt (image index + manifest + artifact set transfer).
 	defaultImageDeliveryAttemptTimeout = 30 * time.Minute
@@ -661,6 +664,19 @@ type firecrackerBackendServices struct {
 	gcDone          chan struct{}
 }
 
+func imageCacheLimitBytesFromEnv() int64 {
+	raw, ok := os.LookupEnv(imageCacheLimitBytesEnv)
+	if !ok {
+		return defaultImageCacheLimitBytes
+	}
+	limit, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || limit <= 0 {
+		klog.Warningf("ignoring invalid %s=%q (expected positive integer bytes), using %d bytes", imageCacheLimitBytesEnv, raw, defaultImageCacheLimitBytes)
+		return defaultImageCacheLimitBytes
+	}
+	return limit
+}
+
 func newFirecrackerBackendServices(cfg BackendConfig, fcCfg runtimecatalog.FirecrackerConfig, ociRoot string) *firecrackerBackendServices {
 	gcInterval := cfg.ImageGCInterval
 	if gcInterval <= 0 {
@@ -668,7 +684,7 @@ func newFirecrackerBackendServices(cfg BackendConfig, fcCfg runtimecatalog.Firec
 	}
 	cacheLimit := cfg.ImageCacheLimitBytes
 	if cacheLimit <= 0 {
-		cacheLimit = defaultImageCacheLimitBytes
+		cacheLimit = imageCacheLimitBytesFromEnv()
 	}
 	statFn := cfg.Stat
 	if statFn == nil {
