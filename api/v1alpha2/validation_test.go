@@ -2,6 +2,8 @@ package v1alpha2
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -440,4 +442,17 @@ func TestSandboxSnapshotStatusLocalConsumableJSON(t *testing.T) {
 	var nonLocalFields map[string]any
 	require.NoError(t, json.Unmarshal(nonLocalPayload, &nonLocalFields))
 	require.NotContains(t, nonLocalFields, "localConsumable")
+}
+
+func TestCRDsOmitCELValidations(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "config", "crd", "*.yaml"))
+	require.NoError(t, err)
+	require.NotEmpty(t, paths, "expected generated CRD manifests under config/crd")
+
+	for _, path := range paths {
+		content, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NotContains(t, string(content), "x-kubernetes-validations:",
+			"CRD %s must not use CEL validations to preserve Kubernetes 1.22+ compatibility", filepath.Base(path))
+	}
 }

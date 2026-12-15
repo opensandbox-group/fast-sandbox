@@ -72,8 +72,9 @@ const (
 )
 
 // PausedRetentionPolicy configures how long a paused Sandbox remains resumable.
-// +kubebuilder:validation:XValidation:rule="self.mode != 'Duration' || (has(self.duration) && duration(self.duration) > duration('0s'))",message="duration must be positive when mode is Duration"
-// +kubebuilder:validation:XValidation:rule="self.mode != 'Unlimited' || !has(self.duration)",message="duration must be omitted when mode is Unlimited"
+// Cross-field validation runs in Go (FastPath and lifecycle control plane) so
+// these CRDs ship without CEL (x-kubernetes-validations) for Kubernetes 1.22+
+// compatibility.
 type PausedRetentionPolicy struct {
 	Mode PausedRetentionMode `json:"mode"`
 
@@ -84,8 +85,6 @@ type PausedRetentionPolicy struct {
 }
 
 // SandboxSpec defines the desired state of Sandbox.
-// +kubebuilder:validation:XValidation:rule="(has(self.pausedRetention) == has(oldSelf.pausedRetention)) && (!has(self.pausedRetention) || (self.pausedRetention.mode == oldSelf.pausedRetention.mode && has(self.pausedRetention.duration) == has(oldSelf.pausedRetention.duration) && (!has(self.pausedRetention.duration) || duration(self.pausedRetention.duration) == duration(oldSelf.pausedRetention.duration))))",message="pausedRetention is immutable after creation"
-// +kubebuilder:validation:XValidation:rule="!(has(oldSelf.state) && oldSelf.state == 'Paused' && has(self.state) && self.state == 'Paused') || (has(self.expireTime) == has(oldSelf.expireTime) && (!has(self.expireTime) || self.expireTime == oldSelf.expireTime))",message="expireTime cannot change while Sandbox remains Paused; set it when resuming"
 type SandboxSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	Image      string          `json:"image"`
@@ -105,8 +104,10 @@ type SandboxSpec struct {
 	ExpireTime *metav1.Time `json:"expireTime,omitempty"`
 
 	// PausedRetention controls how long a paused Sandbox and its checkpoint
-	// remain resumable after each Pause is accepted. Immutable after creation.
-	// When omitted on create, the control plane applies the cluster default.
+	// remain resumable after each Pause is accepted. Immutable after creation
+	// by convention (enforced on FastPath; CRDs ship without CEL for Kubernetes
+	// 1.22+ compatibility). When omitted on create, the control plane applies
+	// the cluster default.
 	// +optional
 	PausedRetention *PausedRetentionPolicy `json:"pausedRetention,omitempty"`
 
