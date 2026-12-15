@@ -80,6 +80,7 @@ type recentPublishingSnapshot struct {
 	fastletPodUID string
 	createdAt     metav1.Time
 	recordedAt    time.Time
+	durable       bool
 }
 
 var _ fastpathv2.FastPathServiceServer = &Server{}
@@ -446,6 +447,7 @@ func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot)
 		fastletPodUID: snapshot.Status.Triggered.FastletPodUID,
 		createdAt:     snapshot.CreationTimestamp,
 		recordedAt:    now,
+		durable:       snapshot.ResourceVersion != "" || snapshot.UID != "" || snapshot.Spec.TTLSecondsAfterFinished != nil,
 	}
 	s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, reference: reconciler.CanonicalOCIReference(snapshot.Status.ManifestRef)}] = entry
 	// Native snapshots are consumed by template name, so the zero-lag hot
@@ -484,6 +486,11 @@ func (s *Server) evictRecentPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnap
 }
 
 func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, staleNames map[string]struct{}, supersededBy *apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, bool) {
+	aff, name, _, ok := s.lookupRecentPublishingSnapshotEntry(namespace, reference, staleNames, supersededBy)
+	return aff, name, ok
+}
+
+func (s *Server) lookupRecentPublishingSnapshotEntry(namespace, reference string, staleNames map[string]struct{}, supersededBy *apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, bool, bool) {
 	now := s.clockNow()
 	ttl := s.recentPublishingTTL()
 	key := snapshotHotKey{namespace: namespace, reference: reconciler.CanonicalOCIReference(reference)}
@@ -491,18 +498,18 @@ func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, sta
 	defer s.recentSnapshotsMu.Unlock()
 	entry, ok := s.recentSnapshots[key]
 	if !ok {
-		return placement.FastletAffinity{}, "", false
+		return placement.FastletAffinity{}, "", false, false
 	}
 	superseded := supersededBy != nil && !entry.createdAt.IsZero() && supersededBy.CreationTimestamp.After(entry.createdAt.Time)
 	if _, stale := staleNames[entry.snapshotName]; stale || superseded || now.Sub(entry.recordedAt) > ttl {
 		delete(s.recentSnapshots, key)
-		return placement.FastletAffinity{}, "", false
+		return placement.FastletAffinity{}, "", false, false
 	}
 	return placement.FastletAffinity{
 		Mode:        placement.AffinityRequired,
 		FastletName: entry.fastletName,
 		PodUID:      entry.fastletPodUID,
-	}, entry.snapshotName, true
+	}, entry.snapshotName, entry.durable, true
 }
 
 func isDigestOCITemplate(image string) bool {
@@ -556,9 +563,41 @@ func (s *Server) resolveSnapshotAffinity(ctx context.Context, namespace, image s
 			staleNames = stale
 		}
 	}
-	if affinity, sourceName, ok := s.lookupRecentPublishingSnapshot(namespace, image, staleNames, nil); ok {
+	if affinity, sourceName, durable, ok := s.lookupRecentPublishingSnapshotEntry(namespace, image, staleNames, nil); ok {
+		return s.confirmRecentPublishingSnapshot(ctx, namespace, image, matchByTemplate, affinity, sourceName, durable)
+	}
+	return placement.FastletAffinity{}, "", "", nil
+}
+
+// confirmRecentPublishingSnapshot revalidates a RouteCache-miss hot-map hit
+// against K8sClient so a snapshot that already finished and disappeared via
+// short TTL (or cross-replica deletion) does not keep imposing hard
+// AffinityRequired / LocalOnly placement for the remainder of the 60s hot-map
+// window.
+func (s *Server) confirmRecentPublishingSnapshot(
+	ctx context.Context,
+	namespace, image string,
+	matchByTemplate bool,
+	affinity placement.FastletAffinity,
+	sourceName string,
+	durable bool,
+) (placement.FastletAffinity, string, string, error) {
+	if !durable || s.K8sClient == nil || sourceName == "" {
 		return affinity, sourceName, sourceName, nil
 	}
+	var live apiv1alpha2.SandboxSnapshot
+	if err := s.K8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: sourceName}, &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			s.deleteRecentPublishingSnapshot(namespace, image)
+			return placement.FastletAffinity{}, "", "", nil
+		}
+		return placement.FastletAffinity{}, "", "", grpcKubernetesError(err)
+	}
+	resolved, resolvedSource, activeName, _, ok, err := s.applyCachedSnapshotAffinity(namespace, image, matchByTemplate, []apiv1alpha2.SandboxSnapshot{live})
+	if err != nil || ok {
+		return resolved, resolvedSource, activeName, err
+	}
+	s.evictRecentPublishingSnapshot(&live)
 	return placement.FastletAffinity{}, "", "", nil
 }
 

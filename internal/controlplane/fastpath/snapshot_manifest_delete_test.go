@@ -24,6 +24,7 @@ import (
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/ocitemplate"
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
 func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespace, image string, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string) {
@@ -230,6 +231,26 @@ func TestDeleteSandboxSnapshotRetainArtifactAndHotMapEviction(t *testing.T) {
 	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-stale-retain"}, &got))
 	require.False(t, got.DeletionTimestamp.IsZero())
 	require.Empty(t, got.Annotations[assignment.AnnotationSnapshotRetainArtifact])
+
+	// Switching retain_artifact mode after DeletionTimestamp is already set must
+	// return FailedPrecondition, while repeating the active mode remains idempotent.
+	_, err = srv.DeleteSandboxSnapshot(t.Context(), &fastpathv2.DeleteSandboxSnapshotRequest{
+		Snapshot: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "snap-stale-retain"},
+			ExpectedUid:    "uid-stale-retain",
+		},
+		RetainArtifact: true,
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	_, err = srv.DeleteSandboxSnapshot(t.Context(), &fastpathv2.DeleteSandboxSnapshotRequest{
+		Snapshot: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "snap-stale-retain"},
+			ExpectedUid:    "uid-stale-retain",
+		},
+		RetainArtifact: false,
+	})
+	require.NoError(t, err)
 }
 
 func TestResolveSnapshotAffinityRejectsTerminatingDeletingOCISnapshot(t *testing.T) {
@@ -477,4 +498,88 @@ func createRequestWithImage(id, image string) *fastpathv2.CreateSandboxRequest {
 	req := createRequest(id)
 	req.Image = image
 	return req
+}
+
+func TestShortTTLRetainedSnapshotWaiterAndHotMapInvalidation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+	digest := strings.Repeat("8", 64)
+	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + digest
+	now := metav1.Now()
+
+	t.Run("retained TTL-terminating Succeeded snapshot still returns completion on poll and ObserveSnapshot NotFound", func(t *testing.T) {
+		ttlZero := int32(0)
+		retainedTerminating := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "snap-ttl-0",
+				Namespace:         "default",
+				UID:               types.UID("uid-ttl-0"),
+				DeletionTimestamp: &now,
+				Finalizers:        []string{assignment.SnapshotCleanupFinalizer},
+				Annotations:       map[string]string{assignment.AnnotationSnapshotRetainArtifact: assignment.SnapshotRetainArtifactTrue},
+			},
+			Spec: apiv1alpha2.SandboxSnapshotSpec{
+				TTLSecondsAfterFinished: &ttlZero,
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+				SnapshotID:     "snap-id-0",
+				ManifestRef:    manifestRef,
+				ArtifactDigest: digest,
+			},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(retainedTerminating).Build()
+		srv := &Server{K8sClient: k8sClient, RouteCache: k8sClient}
+
+		resp, _, doneErr, stop := srv.checkDurableSnapshotStatus(t.Context(), retainedTerminating)
+		require.True(t, stop)
+		require.NoError(t, doneErr)
+		require.Equal(t, manifestRef, resp.GetSnapshot().GetManifestRef())
+
+		inFlightCopy := retainedTerminating.DeepCopy()
+		inFlightCopy.DeletionTimestamp = nil
+		inFlightCopy.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseCreating
+		obsResp, _, obsErr, obsStop := srv.handleObserveSnapshotError(
+			t.Context(),
+			inFlightCopy,
+			&fastletapi.FastletError{Code: fastletapi.ErrorNotFound, Message: "snapshot task already acked"},
+		)
+		require.True(t, obsStop)
+		require.NoError(t, obsErr)
+		require.Equal(t, manifestRef, obsResp.GetSnapshot().GetManifestRef())
+	})
+
+	t.Run("TTL-expired snapshot evicts recentSnapshots hot map instead of imposing stale hard affinity", func(t *testing.T) {
+		ttlShort := int32(1)
+		publishing := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "snap-hot-ttl",
+				Namespace: "default",
+				UID:       types.UID("uid-hot-ttl"),
+			},
+			Spec: apiv1alpha2.SandboxSnapshotSpec{
+				TTLSecondsAfterFinished: &ttlShort,
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				ManifestRef:     manifestRef,
+				ArtifactDigest:  digest,
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fl-full", FastletPodUID: "pod-full"},
+			},
+		}
+		emptyAfterTTL := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotManifestRefIndex, reconciler.SnapshotManifestRefIndexValues).
+			Build()
+		srv := &Server{K8sClient: emptyAfterTTL, RouteCache: emptyAfterTTL}
+		srv.recordPublishingSnapshot(publishing)
+
+		aff, src, active, err := srv.resolveSnapshotAffinity(t.Context(), "default", manifestRef, apiv1alpha2.RuntimeFirecracker)
+		require.NoError(t, err)
+		require.Equal(t, placement.AffinityNone, aff.Mode)
+		require.Empty(t, src)
+		require.Empty(t, active)
+		_, _, stillHot := srv.lookupRecentPublishingSnapshot("default", manifestRef, nil, nil)
+		require.False(t, stillHot, "TTL-expired CR must be evicted from recentSnapshots on first create lookup")
+	})
 }

@@ -39,8 +39,12 @@ func hasCheckpointOwnerAnnotations(annotations map[string]string) bool {
 		annotations[AnnotationNamespace] != ""
 }
 
-// validatePairID validates both derived tag names, including the registry tag length
-// limit. It is a tag component, never a repository path or a digest.
+// ValidatePairID validates both derived tag names, including the registry tag
+// length limit. It is a tag component, never a repository path or a digest.
+func ValidatePairID(id string) error {
+	return validatePairID(id)
+}
+
 func validatePairID(id string) error {
 	for _, suffix := range []string{"_rootfs", "_snapfiles"} {
 		ref := registry.Reference{Reference: id + suffix}

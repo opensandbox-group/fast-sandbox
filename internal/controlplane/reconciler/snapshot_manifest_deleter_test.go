@@ -286,7 +286,7 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 			WithObjects(sourceSB, legacyChild).
 			Build()
 		deleter := &SnapshotManifestDeleter{DurableReader: k8sClient}
-		err := deleter.checkDurableConsumers(t.Context(), k8sClient, "default", manifestRef, "")
+		err := deleter.checkDurableConsumers(t.Context(), k8sClient, "default", manifestRef, []string{manifestRef}, "")
 		require.ErrorIs(t, err, ErrSnapshotManifestInUse)
 		var inUse *SnapshotManifestInUseError
 		require.ErrorAs(t, err, &inUse)
@@ -441,6 +441,146 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 		}
 		err = foreignDeleter.DeleteManifest(t.Context(), input)
 		require.ErrorIs(t, err, ErrInvalidSnapshotManifestDelete)
+	})
+
+	t.Run("confirms cached consumer hits against DurableReader to eliminate stale-cache false positives", func(t *testing.T) {
+		staleDeletedSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-just-deleted", Namespace: "default"},
+			Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+		}
+		staleCache := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(testSandboxPool("default", "pool-a"), compiledRegistrySecretForTest(t, "default", "pool-a"), staleDeletedSB).
+			Build()
+		durable := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(testSandboxPool("default", "pool-a"), compiledRegistrySecretForTest(t, "default", "pool-a")).
+			Build()
+
+		deleteCalls := 0
+		deleter := &SnapshotManifestDeleter{
+			Client:        staleCache,
+			DurableReader: durable,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				deleteCalls++
+				return nil
+			},
+		}
+		require.NoError(t, deleter.DeleteManifest(t.Context(), input))
+		require.Equal(t, 1, deleteCalls)
+	})
+
+	t.Run("protects tag-based OCI consumers and rejects malformed snapshot_id upfront", func(t *testing.T) {
+		_, err := ValidateDeleteSnapshotManifestInput(DeleteSnapshotManifestInput{
+			Namespace:   "default",
+			PoolRef:     "pool-a",
+			ManifestRef: manifestRef,
+			SnapshotID:  "bad/id",
+		})
+		require.ErrorIs(t, err, ErrInvalidSnapshotManifestDelete)
+
+		taggedSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-tagged", Namespace: "default"},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "oci://registry.example.com/snapshots/demo:snap-parent", PoolRef: "pool-a"},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(testSandboxPool("default", "pool-a"), compiledRegistrySecretForTest(t, "default", "pool-a"), taggedSB).
+			Build()
+		deleter := &SnapshotManifestDeleter{
+			Client:        k8sClient,
+			DurableReader: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must not run while tag-based consumer exists")
+				return nil
+			},
+		}
+		require.ErrorIs(t, deleter.DeleteManifest(t.Context(), input), ErrSnapshotManifestInUse)
+	})
+
+	t.Run("canonicalizes tagged-digest inputs and fails closed on detached legacy snapshots", func(t *testing.T) {
+		activeSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-digest", Namespace: "default"},
+			Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
+		}
+		taggedDigestClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(testSandboxPool("default", "pool-a"), compiledRegistrySecretForTest(t, "default", "pool-a"), activeSB).
+			Build()
+		taggedDigestDeleter := &SnapshotManifestDeleter{
+			Client:        taggedDigestClient,
+			DurableReader: taggedDigestClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must not bypass digest consumers via tagged-digest manifest_ref")
+				return nil
+			},
+		}
+		err := taggedDigestDeleter.DeleteManifest(t.Context(), DeleteSnapshotManifestInput{
+			Namespace:   "default",
+			PoolRef:     "pool-a",
+			ManifestRef: "oci://registry.example.com/snapshots/demo:unused@sha256:" + digest,
+			SnapshotID:  "snap-parent",
+		})
+		require.ErrorIs(t, err, ErrSnapshotManifestInUse)
+
+		// Unresolved detached legacy snapshot (no source-image annotation, source Sandbox deleted) fails closed.
+		detachedLegacyChild := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-legacy-detached", Namespace: "default"},
+			Spec: apiv1alpha2.SandboxSnapshotSpec{
+				SandboxRef: apiv1alpha2.SandboxRef{Name: "sb-deleted-before-upgrade", Namespace: "default", UID: types.UID("gone-uid")},
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhasePublishing},
+		}
+		detachedClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(testSandboxPool("default", "pool-a"), compiledRegistrySecretForTest(t, "default", "pool-a"), detachedLegacyChild).
+			Build()
+		detachedDeleter := &SnapshotManifestDeleter{
+			Client:        detachedClient,
+			DurableReader: detachedClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must hold while detached legacy snapshot is in flight")
+				return nil
+			},
+		}
+		require.ErrorIs(t, detachedDeleter.DeleteManifest(t.Context(), input), ErrSnapshotManifestInUse)
+
+		// Live source Sandbox on an unrelated image does not trigger false positives for legacy snapshots.
+		unrelatedSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-unrelated", Namespace: "default", UID: types.UID("unrelated-uid")},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "oci://registry.example.com/snapshots/other@sha256:" + strings.Repeat("9", 64), PoolRef: "pool-a"},
+		}
+		unrelatedLegacyChild := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-legacy-unrelated", Namespace: "default"},
+			Spec: apiv1alpha2.SandboxSnapshotSpec{
+				SandboxRef: apiv1alpha2.SandboxRef{Name: "sb-unrelated", Namespace: "default", UID: types.UID("unrelated-uid")},
+			},
+			Status: apiv1alpha2.SandboxSnapshotStatus{Phase: apiv1alpha2.SandboxSnapshotPhasePublishing},
+		}
+		unrelatedClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(testSandboxPool("default", "pool-a"), compiledRegistrySecretForTest(t, "default", "pool-a"), unrelatedSB, unrelatedLegacyChild).
+			Build()
+		deleteCalls := 0
+		unrelatedDeleter := &SnapshotManifestDeleter{
+			Client:        unrelatedClient,
+			DurableReader: unrelatedClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				deleteCalls++
+				return nil
+			},
+		}
+		require.NoError(t, unrelatedDeleter.DeleteManifest(t.Context(), input))
+		require.Equal(t, 1, deleteCalls)
 	})
 }
 

@@ -318,11 +318,14 @@ func (s *Server) triggerSnapshot(ctx context.Context, snapshot *apiv1alpha2.Sand
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
-	if snapshot.DeletionTimestamp != nil {
+	if isDeletingWithoutArtifactRetention(snapshot) {
 		return nil, status.Error(codes.FailedPrecondition, "SandboxSnapshot is being deleted")
 	}
 	if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(snapshot, nil); done {
 		return resp, doneErr
+	}
+	if snapshot.DeletionTimestamp != nil {
+		return nil, status.Error(codes.FailedPrecondition, "SandboxSnapshot is being deleted")
 	}
 	oteltrace.SpanFromContext(ctx).SetAttributes(
 		attribute.String("fast_sandbox.snapshot_name", snapshot.Name),
@@ -398,10 +401,17 @@ func (s *Server) consumableOrFailedSnapshotResponse(snapshot *apiv1alpha2.Sandbo
 		return &fastpathv2.CreateSandboxSnapshotResponse{Snapshot: snapshotInfo(snapshot)}, true, nil
 	}
 	if snapshot.Status.Phase == apiv1alpha2.SandboxSnapshotPhasePublishing && snapshot.Status.LocalConsumable {
-		s.recordPublishingSnapshot(snapshot)
+		if snapshot.DeletionTimestamp == nil {
+			s.recordPublishingSnapshot(snapshot)
+		}
 		return &fastpathv2.CreateSandboxSnapshotResponse{Snapshot: snapshotInfo(snapshot)}, true, nil
 	}
 	return nil, false, nil
+}
+
+func isDeletingWithoutArtifactRetention(snapshot *apiv1alpha2.SandboxSnapshot) bool {
+	return snapshot != nil && snapshot.DeletionTimestamp != nil &&
+		snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] != assignment.SnapshotRetainArtifactTrue
 }
 
 func (s *Server) waitSnapshotConsumable(
@@ -474,18 +484,26 @@ func (s *Server) handleObserveSnapshotError(ctx context.Context, snapshot *apiv1
 	if ctx.Err() != nil {
 		return nil, nil, status.FromContextError(ctx.Err()).Err(), true
 	}
+	// Check durable CR status before classifying Fastlet errors: when a short
+	// TTL or concurrent controller reconcile acknowledges and deletes the
+	// Fastlet task right as it reaches Succeeded, ObserveSnapshot returns
+	// ErrorNotFound even though the durable CR already carries the completed
+	// snapshot status.
+	resp, refreshed, err, stop := s.checkDurableSnapshotStatus(ctx, snapshot)
+	if stop {
+		return resp, refreshed, err, true
+	}
+	if refreshed != nil {
+		snapshot = refreshed
+	}
 	if code, reason, message, deterministic := snapshotRejection(obsErr); deterministic {
 		if _, markErr := s.markSnapshotFailed(ctx, client.ObjectKeyFromObject(snapshot), reason, message); markErr != nil {
 			klog.FromContext(ctx).Error(markErr, "Mark SandboxSnapshot Failed", "snapshot", snapshot.Name)
 		}
 		return nil, nil, status.Error(code, message), true
 	}
-	resp, refreshed, err, stop := s.recheckDurableSnapshotAndDeadline(ctx, snapshot)
-	if stop {
-		return resp, refreshed, err, true
-	}
-	if refreshed != nil {
-		snapshot = refreshed
+	if deadlineErr, exceeded := s.checkSnapshotActiveDeadline(ctx, snapshot); exceeded {
+		return nil, snapshot, deadlineErr, true
 	}
 	klog.FromContext(ctx).V(2).Info("transient ObserveSnapshot failure while waiting for consumable point; retrying",
 		"snapshot", snapshot.Name, "err", obsErr)
@@ -517,11 +535,14 @@ func (s *Server) checkDurableSnapshotStatus(ctx context.Context, snapshot *apiv1
 		}
 		return nil, nil, nil, false
 	}
-	if current.DeletionTimestamp != nil {
+	if isDeletingWithoutArtifactRetention(&current) {
 		return nil, &current, status.Error(codes.FailedPrecondition, "SandboxSnapshot is being deleted"), true
 	}
 	if resp, done, doneErr := s.consumableOrFailedSnapshotResponse(&current, nil); done {
 		return resp, &current, doneErr, true
+	}
+	if current.DeletionTimestamp != nil {
+		return nil, &current, status.Error(codes.FailedPrecondition, "SandboxSnapshot is being deleted"), true
 	}
 	return nil, &current, nil, false
 }
@@ -724,15 +745,14 @@ func (s *Server) DeleteSandboxSnapshot(ctx context.Context, request *fastpathv2.
 	}
 	uid := snapshot.UID
 	hasRetainAnnotation := snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue
-	if request.RetainArtifact && !hasRetainAnnotation {
-		if err := s.setSnapshotRetainArtifact(ctx, key, uid, true); err != nil {
-			return nil, err
-		}
-	} else if !request.RetainArtifact && snapshot.DeletionTimestamp.IsZero() && hasRetainAnnotation {
-		// Clear any stale retain-artifact annotation left behind by an interrupted
-		// non-atomic TTL update so an explicit retain_artifact=false delete still
-		// cleans up the remote OCI manifest.
-		if err := s.setSnapshotRetainArtifact(ctx, key, uid, false); err != nil {
+	if !snapshot.DeletionTimestamp.IsZero() && request.RetainArtifact != hasRetainAnnotation {
+		return nil, status.Errorf(codes.FailedPrecondition, "SandboxSnapshot %q is already terminating with retain_artifact=%t", snapshot.Name, hasRetainAnnotation)
+	}
+	if request.RetainArtifact != hasRetainAnnotation {
+		// Either set retain-artifact="true" when requested, or clear any stale
+		// retain-artifact annotation left behind by an interrupted non-atomic
+		// TTL update before an explicit retain_artifact=false delete.
+		if err := s.setSnapshotRetainArtifact(ctx, key, uid, request.RetainArtifact); err != nil {
 			return nil, err
 		}
 	}
@@ -753,12 +773,12 @@ func (s *Server) setSnapshotRetainArtifact(ctx context.Context, key client.Objec
 		if uid != "" && current.UID != uid {
 			return status.Errorf(codes.Aborted, "SandboxSnapshot UID changed: expected %s, current %s", uid, current.UID)
 		}
-		if !current.DeletionTimestamp.IsZero() {
-			return nil
-		}
 		currentlyRetained := current.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue
 		if retain == currentlyRetained {
 			return nil
+		}
+		if !current.DeletionTimestamp.IsZero() {
+			return status.Errorf(codes.FailedPrecondition, "SandboxSnapshot %q is already terminating with retain_artifact=%t", current.Name, currentlyRetained)
 		}
 		if retain {
 			if current.Annotations == nil {
