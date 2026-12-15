@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -100,13 +101,84 @@ func (d *SnapshotManifestDeleter) acquireDeleteSlot(ctx context.Context) (func()
 	}
 }
 
-// SandboxImageIndexValues extracts Sandbox.Spec.Image for SandboxImageIndex.
-func SandboxImageIndexValues(object client.Object) []string {
-	sandbox, ok := object.(*apiv1alpha2.Sandbox)
-	if !ok || sandbox.Spec.Image == "" {
+// CanonicalOCIReference normalizes the registry hostname portion of an oci://
+// reference to lowercase while leaving repository paths, digests, and non-OCI
+// image strings untouched.
+func CanonicalOCIReference(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, ocitemplate.Prefix) {
+		return raw
+	}
+	bare := strings.TrimPrefix(trimmed, ocitemplate.Prefix)
+	host, rest, ok := strings.Cut(bare, "/")
+	if !ok || host == "" || rest == "" {
+		return trimmed
+	}
+	return ocitemplate.Prefix + strings.ToLower(host) + "/" + rest
+}
+
+// matchExplicitOCICredential matches an explicit OCI reference using the exact
+// ORAS reference parser used by ocitemplate.Repository, avoiding Docker Hub
+// shorthand heuristics that treat single-label hosts as docker.io namespaces.
+func matchExplicitOCICredential(compiled registryconfig.Compiled, rawRef string) (registryconfig.Credential, bool) {
+	parsed, err := registry.ParseReference(strings.TrimPrefix(strings.TrimSpace(rawRef), ocitemplate.Prefix))
+	if err != nil || parsed.Registry == "" || parsed.Repository == "" {
+		return registryconfig.Credential{}, false
+	}
+	targetHost := registryconfig.NormalizeHost(parsed.Registry)
+	repository := strings.Trim(parsed.Repository, "/")
+	var selected registryconfig.Credential
+	selectedLength := -1
+	for _, credential := range compiled.Credentials {
+		if registryconfig.NormalizeHost(credential.Host) != targetHost {
+			continue
+		}
+		prefix := strings.Trim(credential.RepositoryPrefix, "/")
+		if prefix != "" && repository != prefix && !strings.HasPrefix(repository, prefix+"/") {
+			continue
+		}
+		if len(prefix) > selectedLength {
+			selected = credential
+			selectedLength = len(prefix)
+		}
+	}
+	return selected, selectedLength >= 0
+}
+
+func sandboxConsumedReferences(sandbox *apiv1alpha2.Sandbox) []string {
+	if sandbox == nil {
 		return nil
 	}
-	return []string{sandbox.Spec.Image}
+	var refs []string
+	if sandbox.Spec.Image != "" {
+		refs = append(refs, CanonicalOCIReference(sandbox.Spec.Image))
+	}
+	if sandbox.Status.Runtime.CheckpointActive() && sandbox.Status.Runtime.Checkpoint != nil {
+		ckptRef := CanonicalOCIReference(sandbox.Status.Runtime.Checkpoint.ManifestRef)
+		if ckptRef != "" && (len(refs) == 0 || refs[0] != ckptRef) {
+			refs = append(refs, ckptRef)
+		}
+	}
+	return refs
+}
+
+func sandboxConsumesManifest(sandbox *apiv1alpha2.Sandbox, canonicalManifestRef string) bool {
+	for _, ref := range sandboxConsumedReferences(sandbox) {
+		if ref == canonicalManifestRef {
+			return true
+		}
+	}
+	return false
+}
+
+// SandboxImageIndexValues extracts canonicalized Sandbox.Spec.Image and any
+// active checkpoint manifestRef for SandboxImageIndex.
+func SandboxImageIndexValues(object client.Object) []string {
+	sandbox, ok := object.(*apiv1alpha2.Sandbox)
+	if !ok {
+		return nil
+	}
+	return sandboxConsumedReferences(sandbox)
 }
 
 // IndexSandboxImage registers SandboxImageIndex on indexer.
@@ -121,7 +193,7 @@ func SnapshotSourceImageIndexValues(object client.Object) []string {
 	if !ok || snapshot.Annotations == nil {
 		return nil
 	}
-	image := snapshot.Annotations[assignment.AnnotationSnapshotSourceImage]
+	image := CanonicalOCIReference(snapshot.Annotations[assignment.AnnotationSnapshotSourceImage])
 	if image == "" {
 		return nil
 	}
@@ -138,7 +210,7 @@ func IndexSnapshotSourceImage(ctx context.Context, indexer client.FieldIndexer) 
 func ValidateDeleteSnapshotManifestInput(input DeleteSnapshotManifestInput) (DeleteSnapshotManifestInput, error) {
 	input.Namespace = strings.TrimSpace(input.Namespace)
 	input.PoolRef = strings.TrimSpace(input.PoolRef)
-	input.ManifestRef = strings.TrimSpace(input.ManifestRef)
+	input.ManifestRef = CanonicalOCIReference(strings.TrimSpace(input.ManifestRef))
 	input.SnapshotID = strings.TrimSpace(input.SnapshotID)
 	input.ArtifactDigest = strings.TrimSpace(input.ArtifactDigest)
 	if input.Namespace == "" {
@@ -197,8 +269,7 @@ func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw Delete
 	if err != nil {
 		return err
 	}
-	bareRef := strings.TrimPrefix(input.ManifestRef, ocitemplate.Prefix)
-	matched, ok := compiled.Match(bareRef)
+	matched, ok := matchExplicitOCICredential(compiled, input.ManifestRef)
 	if !ok {
 		return fmt.Errorf("%w: manifest_ref %q is not matched by Pool %q registry configuration", ErrInvalidSnapshotManifestDelete, input.ManifestRef, input.PoolRef)
 	}
@@ -206,7 +277,7 @@ func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw Delete
 		return err
 	}
 	credentials := func(_ context.Context, reference string) (auth.Credential, error) {
-		value, found := compiled.Match(reference)
+		value, found := matchExplicitOCICredential(compiled, reference)
 		if !found {
 			return auth.Credential{}, fmt.Errorf("%w: registry reference %q is not permitted by Pool %q registry configuration", ErrInvalidSnapshotManifestDelete, reference, input.PoolRef)
 		}
@@ -233,6 +304,7 @@ func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw Delete
 // DurableReader pass right before deletion when the cache reports zero
 // consumers.
 func (d *SnapshotManifestDeleter) CheckActiveConsumers(ctx context.Context, namespace, manifestRef, excludeSnapshotName string) error {
+	manifestRef = CanonicalOCIReference(manifestRef)
 	if !strings.HasPrefix(manifestRef, ocitemplate.Prefix) {
 		return nil
 	}
@@ -262,7 +334,7 @@ func (d *SnapshotManifestDeleter) checkCachedConsumers(ctx context.Context, name
 	}
 	sandboxCount := 0
 	for index := range sandboxes.Items {
-		if sandboxes.Items[index].Spec.Image == manifestRef {
+		if sandboxConsumesManifest(&sandboxes.Items[index], manifestRef) {
 			sandboxCount++
 		}
 	}
@@ -279,7 +351,7 @@ func (d *SnapshotManifestDeleter) checkCachedConsumers(ctx context.Context, name
 		if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
 			continue
 		}
-		if item.Annotations[assignment.AnnotationSnapshotSourceImage] == manifestRef {
+		if CanonicalOCIReference(item.Annotations[assignment.AnnotationSnapshotSourceImage]) == manifestRef {
 			childCount++
 		}
 	}
@@ -296,7 +368,7 @@ func (d *SnapshotManifestDeleter) checkCachedConsumers(ctx context.Context, name
 		if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
 			continue
 		}
-		if item.Status.ManifestRef == manifestRef {
+		if CanonicalOCIReference(item.Status.ManifestRef) == manifestRef {
 			ownerCount++
 		}
 	}
@@ -351,8 +423,8 @@ func (d *SnapshotManifestDeleter) countDurableSandboxes(ctx context.Context, rea
 		}
 		for index := range sandboxes.Items {
 			sb := &sandboxes.Items[index]
-			sandboxImages[sb.Name] = sandboxImageEntry{uid: sb.UID, image: sb.Spec.Image}
-			if sb.Spec.Image == manifestRef {
+			sandboxImages[sb.Name] = sandboxImageEntry{uid: sb.UID, image: CanonicalOCIReference(sb.Spec.Image)}
+			if sandboxConsumesManifest(sb, manifestRef) {
 				sandboxCount++
 			}
 		}
@@ -381,7 +453,7 @@ func (d *SnapshotManifestDeleter) countDurableSnapshots(ctx context.Context, rea
 			if item.Name == excludeSnapshotName || item.Status.Phase.Terminal() {
 				continue
 			}
-			if item.Status.ManifestRef == manifestRef {
+			if CanonicalOCIReference(item.Status.ManifestRef) == manifestRef {
 				ownerCount++
 			}
 			if matchesChildSnapshotSource(item, namespace, manifestRef, sandboxImages) {
@@ -396,7 +468,7 @@ func (d *SnapshotManifestDeleter) countDurableSnapshots(ctx context.Context, rea
 }
 
 func matchesChildSnapshotSource(item *apiv1alpha2.SandboxSnapshot, namespace, manifestRef string, sandboxImages map[string]sandboxImageEntry) bool {
-	if sourceImage := item.Annotations[assignment.AnnotationSnapshotSourceImage]; sourceImage != "" {
+	if sourceImage := CanonicalOCIReference(item.Annotations[assignment.AnnotationSnapshotSourceImage]); sourceImage != "" {
 		return sourceImage == manifestRef
 	}
 	// Upgrade fallback: non-terminal child snapshots created before

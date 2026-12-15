@@ -378,3 +378,60 @@ func TestVerifyActiveOCISnapshotNotDeletingRollbackPaths(t *testing.T) {
 		require.NoError(t, k8sClient2.Get(t.Context(), client.ObjectKeyFromObject(sbRetained), &kept))
 	})
 }
+
+func TestCreateSandboxAllowsIdempotentReplayWhileOCISnapshotTerminating(t *testing.T) {
+	srv, k8sClient, _, _ := newV2Server(t)
+	srv.RouteCache = k8sClient
+	ctx := t.Context()
+
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+	pool.Spec.Runtime = apiv1alpha2.RuntimeFirecracker
+	require.NoError(t, k8sClient.Update(ctx, &pool))
+
+	digest := strings.Repeat("7", 64)
+	manifestRef := "oci://registry.example.com/snapshots/demo@sha256:" + digest
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "snap-replay",
+			Namespace:  "default",
+			Finalizers: []string{assignment.SnapshotCleanupFinalizer},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef:    manifestRef,
+			ArtifactDigest: digest,
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, snap))
+
+	req := createRequest("sb-replay-ok")
+	req.Image = manifestRef
+	firstResp, err := srv.CreateSandbox(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, firstResp.GetSandbox())
+
+	// Mark the snapshot terminating (held by finalizer while sb-replay-ok lives).
+	require.NoError(t, k8sClient.Delete(ctx, snap))
+
+	// Matching idempotent replay must still succeed (no new consumer created).
+	replayResp, err := srv.CreateSandbox(ctx, createRequestWithImage("sb-replay-ok", manifestRef))
+	require.NoError(t, err)
+	require.Equal(t, firstResp.GetSandbox().GetIdentity().GetUid(), replayResp.GetSandbox().GetIdentity().GetUid())
+
+	// Conflicting intent under the same request_id still returns AlreadyExists.
+	conflictReq := createRequestWithImage("sb-replay-ok", manifestRef)
+	conflictReq.WorkingDir = "/different"
+	_, err = srv.CreateSandbox(ctx, conflictReq)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+
+	// Brand-new consumer against the terminating snapshot is rejected.
+	_, err = srv.CreateSandbox(ctx, createRequestWithImage("sb-brand-new", manifestRef))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+func createRequestWithImage(id, image string) *fastpathv2.CreateSandboxRequest {
+	req := createRequest(id)
+	req.Image = image
+	return req
+}

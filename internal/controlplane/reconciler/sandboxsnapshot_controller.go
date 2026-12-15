@@ -176,7 +176,7 @@ func (r *SandboxSnapshotReconciler) pinSnapshotSourceMetadata(ctx context.Contex
 		snapshot.Annotations[assignment.AnnotationSnapshotPoolRef] = sandbox.Spec.PoolRef
 	}
 	if needsSourceImage {
-		snapshot.Annotations[assignment.AnnotationSnapshotSourceImage] = sandbox.Spec.Image
+		snapshot.Annotations[assignment.AnnotationSnapshotSourceImage] = CanonicalOCIReference(sandbox.Spec.Image)
 	}
 	return r.Update(ctx, snapshot)
 }
@@ -716,7 +716,7 @@ func SnapshotManifestRefIndexValues(object client.Object) []string {
 	if !ok || snapshot.Status.ManifestRef == "" {
 		return nil
 	}
-	return []string{snapshot.Status.ManifestRef}
+	return []string{CanonicalOCIReference(snapshot.Status.ManifestRef)}
 }
 
 // IndexSnapshotManifestRef registers SnapshotManifestRefIndex on indexer so
@@ -783,10 +783,24 @@ func (r *SandboxSnapshotReconciler) SetupWithManager(manager ctrl.Manager) error
 
 func (r *SandboxSnapshotReconciler) mapSandboxToDeletingSnapshots(ctx context.Context, object client.Object) []ctrl.Request {
 	sandbox, ok := object.(*apiv1alpha2.Sandbox)
-	if !ok || !strings.HasPrefix(sandbox.Spec.Image, ocitemplate.Prefix) {
+	if !ok {
 		return nil
 	}
-	return r.terminatingSnapshotsForManifestRef(ctx, sandbox.Namespace, sandbox.Spec.Image, "")
+	var result []ctrl.Request
+	seen := map[types.NamespacedName]struct{}{}
+	for _, ref := range sandboxConsumedReferences(sandbox) {
+		if !strings.HasPrefix(ref, ocitemplate.Prefix) {
+			continue
+		}
+		for _, req := range r.terminatingSnapshotsForManifestRef(ctx, sandbox.Namespace, ref, "") {
+			if _, dup := seen[req.NamespacedName]; dup {
+				continue
+			}
+			seen[req.NamespacedName] = struct{}{}
+			result = append(result, req)
+		}
+	}
+	return result
 }
 
 func (r *SandboxSnapshotReconciler) mapChildSnapshotToDeletingParents(ctx context.Context, object client.Object) []ctrl.Request {
@@ -814,6 +828,7 @@ func (r *SandboxSnapshotReconciler) mapChildSnapshotToDeletingParents(ctx contex
 }
 
 func (r *SandboxSnapshotReconciler) terminatingSnapshotsForManifestRef(ctx context.Context, namespace, manifestRef, excludeName string) []ctrl.Request {
+	manifestRef = CanonicalOCIReference(manifestRef)
 	var list apiv1alpha2.SandboxSnapshotList
 	if err := r.List(ctx, &list, client.InNamespace(namespace), client.MatchingFields{SnapshotManifestRefIndex: manifestRef}); err != nil {
 		list = apiv1alpha2.SandboxSnapshotList{}
@@ -829,7 +844,7 @@ func (r *SandboxSnapshotReconciler) terminatingSnapshotsForManifestRef(ctx conte
 		if item.Name == excludeName || item.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if item.Status.ManifestRef != manifestRef || item.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
+		if CanonicalOCIReference(item.Status.ManifestRef) != manifestRef || item.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
 			continue
 		}
 		result = append(result, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: item.Namespace, Name: item.Name}})

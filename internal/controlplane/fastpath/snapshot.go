@@ -120,7 +120,7 @@ func snapshotFromCreateRequest(request *fastpathv2.CreateSandboxSnapshotRequest,
 		assignment.AnnotationSnapshotPoolRef: sandbox.Spec.PoolRef,
 	}
 	if sandbox.Spec.Image != "" {
-		annotations[assignment.AnnotationSnapshotSourceImage] = sandbox.Spec.Image
+		annotations[assignment.AnnotationSnapshotSourceImage] = reconciler.CanonicalOCIReference(sandbox.Spec.Image)
 	}
 	spec := apiv1alpha2.SandboxSnapshotSpec{
 		SandboxRef: apiv1alpha2.SandboxRef{

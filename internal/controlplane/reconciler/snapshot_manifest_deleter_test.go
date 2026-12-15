@@ -272,6 +272,103 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 		require.Equal(t, 1, inUse.Sandboxes)
 		require.Equal(t, 1, inUse.ChildSnapshots)
 	})
+
+	t.Run("explicit OCI host parser blocks docker.io shorthand SSRF and accepts short registry hosts", func(t *testing.T) {
+		dockerAndShort, err := registryconfig.NewCompiled([]registryconfig.Credential{
+			{Host: "docker.io", WriteUsername: "dh-user", WritePassword: "dh-pass"},
+			{Host: "registry", RepositoryPrefix: "snapshots/", WriteUsername: "short-user", WritePassword: "short-pass", PlainHTTP: true},
+		})
+		require.NoError(t, err)
+		payload, err := json.Marshal(dockerAndShort)
+		require.NoError(t, err)
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: registrySecretName("pool-explicit")},
+			Data:       map[string][]byte{registryconfig.SecretKey: payload},
+		}
+		k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+			WithObjects(secret).
+			Build()
+
+		deleteCalls := 0
+		deleter := &SnapshotManifestDeleter{
+			Client:        k8sClient,
+			DurableReader: k8sClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				deleteCalls++
+				return nil
+			},
+		}
+
+		// oci://internal-svc/repo@... must NOT match docker.io as a shorthand namespace.
+		err = deleter.DeleteManifest(t.Context(), DeleteSnapshotManifestInput{
+			Namespace:   "default",
+			PoolRef:     "pool-explicit",
+			ManifestRef: "oci://internal-svc/repo@sha256:" + digest,
+			SnapshotID:  "snap-internal",
+		})
+		require.ErrorIs(t, err, ErrInvalidSnapshotManifestDelete)
+		require.Zero(t, deleteCalls)
+
+		// Explicit short-host rule Host="registry" must match oci://registry/snapshots/demo@...
+		require.NoError(t, deleter.DeleteManifest(t.Context(), DeleteSnapshotManifestInput{
+			Namespace:   "default",
+			PoolRef:     "pool-explicit",
+			ManifestRef: "oci://registry/snapshots/demo@sha256:" + digest,
+			SnapshotID:  "snap-short",
+		}))
+		require.Equal(t, 1, deleteCalls)
+	})
+
+	t.Run("protects active pause checkpoint manifestRef and mixed-case OCI host consumers", func(t *testing.T) {
+		pausedSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-paused", Namespace: "default"},
+			Spec:       apiv1alpha2.SandboxSpec{Image: "oci://registry.example.com/templates/base@sha256:" + strings.Repeat("0", 64), PoolRef: "pool-a"},
+			Status: apiv1alpha2.SandboxStatus{
+				Runtime: apiv1alpha2.RuntimeStatus{
+					State: apiv1alpha2.RuntimePaused,
+					Checkpoint: &apiv1alpha2.CheckpointStatus{
+						CheckpointID:   "ckpt-1",
+						ManifestRef:    manifestRef,
+						ArtifactDigest: digest,
+					},
+				},
+			},
+		}
+		upperHostRef := "oci://REGISTRY.EXAMPLE.COM/snapshots/demo@sha256:" + digest
+		upperSB := &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-upper", Namespace: "default"},
+			Spec:       apiv1alpha2.SandboxSpec{Image: upperHostRef, PoolRef: "pool-a"},
+		}
+		for _, tc := range []struct {
+			name string
+			sb   *apiv1alpha2.Sandbox
+		}{
+			{name: "active pause checkpoint", sb: pausedSB},
+			{name: "uppercase registry host", sb: upperSB},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+					WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
+					WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
+					WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
+					WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), tc.sb).
+					Build()
+				deleter := &SnapshotManifestDeleter{
+					Client:        k8sClient,
+					DurableReader: k8sClient,
+					DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+						t.Fatal("DeletePair must not run while consumer exists")
+						return nil
+					},
+				}
+				err := deleter.DeleteManifest(t.Context(), input)
+				require.ErrorIs(t, err, ErrSnapshotManifestInUse)
+			})
+		}
+	})
 }
 
 func TestSandboxSnapshotReconcilerTerminalTTLDefaultRetainsManifest(t *testing.T) {

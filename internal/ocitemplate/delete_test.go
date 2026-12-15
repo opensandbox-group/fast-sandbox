@@ -75,6 +75,7 @@ func TestDeletePairPreservesOtherSnapshotsAndSharedBlobs(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, root.Digest, otherRoot.Digest, "pair ownership must distinguish manifests with identical layers")
 	require.ErrorContains(t, DeletePair(ctx, first, "second", nil), "pair ID mismatch")
+	require.ErrorContains(t, DeletePair(ctx, Prefix+repository+"@"+root.Digest.String(), "first", nil), "reference is not first_snapfiles publication digest")
 	_, err = resolveTestPair(t, ctx, first, nil)
 	require.NoError(t, err, "validation must precede all deletions")
 

@@ -190,19 +190,16 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	parameters.SensitiveActionInputs = sensitiveInputs
 	orchestrator.UseCompatibleFastlets(&parameters, pool)
 	assignment.ProjectResolvedResourceAnnotations(sandbox, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
-	affinity, resolvedSource, matchedActiveSnapshot, affinityErr := s.resolveCreateAffinity(ctx, request, rootfsDigest, affinity, sourceSnapshotName, pool.Spec.Runtime)
-	if affinityErr != nil {
-		return nil, affinityErr
-	}
-	rankedFastlets, envelope, selectionErr := s.selectFastletsForPool(ctx, orchestrator, sandbox, request.RequestId, parameters, affinity, resolvedSource)
-	if selectionErr != nil && status.Code(selectionErr) != codes.ResourceExhausted {
-		return nil, selectionErr
+	plan, selectionErr, forceReplay, fatalErr := s.planCreateSelection(ctx, orchestrator, request, sandbox, parameters, rootfsDigest, affinity, sourceSnapshotName, pool.Spec.Runtime)
+	if fatalErr != nil {
+		return nil, fatalErr
 	}
 	// A failed Create must not leave a new intent for the Controller to execute.
-	// Capacity exhaustion may still race with an earlier ambiguous attempt, so
-	// look up the same request ID and resume only that already-durable identity.
-	if selectionErr != nil || replayUID != "" {
-		accepted, err := s.loadReplayCandidate(ctx, plannedCreate{sandbox: sandbox, candidates: rankedFastlets, assignment: envelope, parameters: parameters, affinity: affinity, sourceSnapshotName: resolvedSource, poolRuntime: pool.Spec.Runtime}, selectionErr)
+	// Capacity exhaustion (or a terminating-snapshot check when an intent
+	// already exists) may still race with an earlier attempt, so look up the
+	// same request ID and resume only that already-durable identity.
+	if selectionErr != nil || replayUID != "" || forceReplay {
+		accepted, err := s.loadReplayCandidate(ctx, plan.planned, selectionErr)
 		if err != nil {
 			return nil, err
 		}
@@ -218,9 +215,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 			Sandbox: s.sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
 		}, nil
 	}
-	accepted, err := s.acceptCreateIntent(ctx, plannedCreate{
-		sandbox: sandbox, candidates: rankedFastlets, assignment: envelope, parameters: parameters, affinity: affinity, sourceSnapshotName: resolvedSource, poolRuntime: pool.Spec.Runtime,
-	})
+	accepted, err := s.acceptCreateIntent(ctx, plan.planned)
 	if err != nil {
 		return nil, err
 	}
@@ -229,12 +224,59 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	} else {
 		acceptedPath = "idempotent"
 	}
-	if err := s.verifyActiveOCISnapshotNotDeleting(ctx, accepted, matchedActiveSnapshot); err != nil {
+	if err := s.verifyActiveOCISnapshotNotDeleting(ctx, accepted, plan.matchedActiveSnapshot); err != nil {
 		return nil, err
 	}
 	observeCreateAccepted(acceptedPath, started, nil)
 	acceptedObserved = true
 	return s.provisionAcceptedCreate(ctx, accepted, completion, &runtimeStarted)
+}
+
+type createSelectionPlan struct {
+	planned               plannedCreate
+	matchedActiveSnapshot string
+}
+
+func (s *Server) planCreateSelection(
+	ctx context.Context,
+	orchestrator *orchestration.Orchestrator,
+	request *fastpathv2.CreateSandboxRequest,
+	sandbox *apiv1alpha2.Sandbox,
+	parameters orchestration.RuntimeParameters,
+	rootfsDigest string,
+	affinity placement.FastletAffinity,
+	sourceSnapshotName string,
+	poolRuntime apiv1alpha2.RuntimeName,
+) (createSelectionPlan, error, bool, error) {
+	resolvedAffinity, resolvedSource, matchedActiveSnapshot, affinityErr := s.resolveCreateAffinity(ctx, request, rootfsDigest, affinity, sourceSnapshotName, poolRuntime)
+	forceReplay := false
+	if affinityErr != nil {
+		isReplay, replayErr := s.hasExistingSandboxIntent(ctx, client.ObjectKeyFromObject(sandbox))
+		if replayErr != nil {
+			return createSelectionPlan{}, nil, false, replayErr
+		}
+		if !isReplay {
+			return createSelectionPlan{}, nil, false, affinityErr
+		}
+		resolvedAffinity = placement.FastletAffinity{}
+		resolvedSource = ""
+		matchedActiveSnapshot = ""
+		forceReplay = true
+	}
+	rankedFastlets, envelope, selectionErr := s.selectFastletsForPool(ctx, orchestrator, sandbox, request.RequestId, parameters, resolvedAffinity, resolvedSource)
+	if selectionErr != nil && status.Code(selectionErr) != codes.ResourceExhausted && !forceReplay {
+		return createSelectionPlan{}, nil, false, selectionErr
+	}
+	if selectionErr == nil && forceReplay {
+		selectionErr = affinityErr
+	}
+	return createSelectionPlan{
+		planned: plannedCreate{
+			sandbox: sandbox, candidates: rankedFastlets, assignment: envelope,
+			parameters: parameters, affinity: resolvedAffinity, sourceSnapshotName: resolvedSource, poolRuntime: poolRuntime,
+		},
+		matchedActiveSnapshot: matchedActiveSnapshot,
+	}, selectionErr, forceReplay, nil
 }
 
 func (s *Server) provisionAcceptedCreate(ctx context.Context, accepted *acceptedCreate, completion createCompletion, runtimeStarted *time.Time) (*fastpathv2.CreateSandboxResponse, error) {
@@ -405,7 +447,7 @@ func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot)
 		createdAt:     snapshot.CreationTimestamp,
 		recordedAt:    now,
 	}
-	s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, reference: snapshot.Status.ManifestRef}] = entry
+	s.recentSnapshots[snapshotHotKey{namespace: snapshot.Namespace, reference: reconciler.CanonicalOCIReference(snapshot.Status.ManifestRef)}] = entry
 	// Native snapshots are consumed by template name, so the zero-lag hot
 	// map carries the name as a second reference for the same task. OCI
 	// snapshots publish no image-name index and must not claim names.
@@ -417,7 +459,7 @@ func (s *Server) recordPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot)
 func (s *Server) deleteRecentPublishingSnapshot(namespace, reference string) {
 	s.recentSnapshotsMu.Lock()
 	defer s.recentSnapshotsMu.Unlock()
-	delete(s.recentSnapshots, snapshotHotKey{namespace: namespace, reference: reference})
+	delete(s.recentSnapshots, snapshotHotKey{namespace: namespace, reference: reconciler.CanonicalOCIReference(reference)})
 }
 
 func (s *Server) evictRecentPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnapshot) {
@@ -430,7 +472,7 @@ func (s *Server) evictRecentPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnap
 		if reference == "" {
 			return
 		}
-		key := snapshotHotKey{namespace: snapshot.Namespace, reference: reference}
+		key := snapshotHotKey{namespace: snapshot.Namespace, reference: reconciler.CanonicalOCIReference(reference)}
 		if entry, ok := s.recentSnapshots[key]; ok && entry.snapshotName == snapshot.Name {
 			delete(s.recentSnapshots, key)
 		}
@@ -444,7 +486,7 @@ func (s *Server) evictRecentPublishingSnapshot(snapshot *apiv1alpha2.SandboxSnap
 func (s *Server) lookupRecentPublishingSnapshot(namespace, reference string, staleNames map[string]struct{}, supersededBy *apiv1alpha2.SandboxSnapshot) (placement.FastletAffinity, string, bool) {
 	now := s.clockNow()
 	ttl := s.recentPublishingTTL()
-	key := snapshotHotKey{namespace: namespace, reference: reference}
+	key := snapshotHotKey{namespace: namespace, reference: reconciler.CanonicalOCIReference(reference)}
 	s.recentSnapshotsMu.Lock()
 	defer s.recentSnapshotsMu.Unlock()
 	entry, ok := s.recentSnapshots[key]
@@ -494,7 +536,9 @@ func (s *Server) resolveSnapshotAffinity(ctx context.Context, namespace, image s
 	// no snapshot and schedules normally.
 	indexKey := reconciler.SnapshotManifestRefIndex
 	matchByTemplate := false
-	if !isDigestOCITemplate(image) {
+	if isDigestOCITemplate(image) {
+		image = reconciler.CanonicalOCIReference(image)
+	} else {
 		if strings.HasPrefix(image, ocitemplate.Prefix) || poolRuntime != apiv1alpha2.RuntimeFirecracker {
 			return placement.FastletAffinity{}, "", "", nil
 		}
@@ -561,6 +605,21 @@ func (s *Server) applyCachedSnapshotAffinity(namespace, image string, matchByTem
 		return placement.FastletAffinity{}, "", "", sel.staleNames, true, status.Errorf(codes.FailedPrecondition, "SandboxSnapshot for %q is being deleted", image)
 	}
 	return placement.FastletAffinity{}, "", "", sel.staleNames, false, nil
+}
+
+func (s *Server) hasExistingSandboxIntent(ctx context.Context, key client.ObjectKey) (bool, error) {
+	if s.K8sClient == nil {
+		return false, nil
+	}
+	var existing apiv1alpha2.Sandbox
+	err := s.K8sClient.Get(ctx, key, &existing)
+	if err == nil {
+		return true, nil
+	}
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return false, grpcKubernetesError(err)
 }
 
 // verifyActiveOCISnapshotNotDeleting closes the TOCTOU window between
@@ -660,7 +719,7 @@ func matchesSnapshotImage(item *apiv1alpha2.SandboxSnapshot, image string, match
 		// to its producer.
 		return item.Spec.TemplateName == image && isNativeSnapshotManifestRef(item.Status.ManifestRef)
 	}
-	return item.Status.ManifestRef == image
+	return reconciler.CanonicalOCIReference(item.Status.ManifestRef) == reconciler.CanonicalOCIReference(image)
 }
 
 func snapshotTriggerAffinity(item *apiv1alpha2.SandboxSnapshot, mode placement.AffinityMode) (placement.FastletAffinity, bool) {

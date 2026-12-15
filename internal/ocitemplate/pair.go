@@ -169,12 +169,20 @@ func DeletePair(ctx context.Context, reference, id string, credentials Credentia
 		return err
 	}
 	// Validate both objects before the first deletion. A mismatched tag or
-	// annotation must never delete one half of another snapshot.
+	// annotation must never delete one half of another snapshot, and a pair
+	// deletion must always enter through the <id>_snapfiles publication digest
+	// (never the <id>_rootfs half directly).
 	if snapManifest.Annotations[AnnotationTemplateID] != id {
 		return fmt.Errorf("refusing to delete manifest %s: snapshot pair ID mismatch", snapDesc.Digest)
 	}
+	if err := verifySnapfilesPublicationTarget(ctx, repo, id, snapDesc); err != nil {
+		return err
+	}
 	var targets []oci.Descriptor
 	if rootDesc, err := repo.Resolve(ctx, id+"_rootfs"); err == nil {
+		if rootDesc.Digest == snapDesc.Digest {
+			return fmt.Errorf("refusing to delete manifest %s: reference is %s_rootfs instead of %s_snapfiles publication digest", snapDesc.Digest, id, id)
+		}
 		raw, err := fetchSmall(ctx, repo, rootDesc)
 		if err != nil && !errors.Is(err, errdef.ErrNotFound) {
 			return err
@@ -200,6 +208,20 @@ func DeletePair(ctx context.Context, reference, id string, credentials Credentia
 		if err := repo.Manifests().Delete(ctx, target); err != nil && !errors.Is(err, errdef.ErrNotFound) {
 			return err
 		}
+	}
+	return nil
+}
+
+func verifySnapfilesPublicationTarget(ctx context.Context, repo *remote.Repository, id string, snapDesc oci.Descriptor) error {
+	publishedSnap, err := repo.Resolve(ctx, id+"_snapfiles")
+	if errors.Is(err, errdef.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if publishedSnap.Digest != snapDesc.Digest {
+		return fmt.Errorf("refusing to delete manifest %s: reference is not %s_snapfiles publication digest", snapDesc.Digest, id)
 	}
 	return nil
 }
