@@ -1,6 +1,6 @@
 {
   "logConfig": {"logLevel": 1, "logPath": "/tmp/overlaybd.log"},
-  "cacheConfig": {"cacheType": "file", "cacheDir": "/opt/overlaybd/registry_cache", "cacheSizeGB": 4},
+  "cacheConfig": {"cacheType": "file", "cacheDir": "/opt/overlaybd/registry_cache", "cacheSizeGB": 4, "refillSize": 1048576},
   "gzipCacheConfig": {"enable": false, "cacheDir": "/opt/overlaybd/gzip_cache", "cacheSizeGB": 4},
   "credentialConfig": {"mode": "file", "path": "/opt/overlaybd/cred.json"},
   "ioEngine": 0, "workpoolSize": 8,

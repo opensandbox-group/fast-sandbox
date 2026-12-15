@@ -21,10 +21,19 @@ fi
 boot_sock_name="ublkd.${boot_id}.sock"
 boot_sock="$socket_dir/$boot_sock_name"
 ln -s "$boot_sock_name" "$socket_dir/ublkd.sock"
+cache_refill_size=${OVERLAYBD_CACHE_REFILL_SIZE:-1048576}
+# Photon's full_file_cache requires refillSize to be a 4 KiB-aligned power of two.
+case "$cache_refill_size" in
+  4096|8192|16384|32768|65536|131072|262144|524288|1048576|2097152|4194304|8388608|16777216|33554432|67108864) ;;
+  *)
+    echo 'OVERLAYBD_CACHE_REFILL_SIZE must be a power of two between 4096 and 67108864' >&2
+    exit 1
+    ;;
+esac
 cat > "$socket_dir/service.json" <<EOF_JSON
 {
   "logConfig": {"logLevel": 1, "logPath": "/dev/stdout"},
-  "cacheConfig": {"cacheType": "file", "cacheDir": "$cache", "cacheSizeGB": ${OVERLAYBD_CACHE_SIZE_GB:-16}},
+  "cacheConfig": {"cacheType": "file", "cacheDir": "$cache", "cacheSizeGB": ${OVERLAYBD_CACHE_SIZE_GB:-16}, "refillSize": $cache_refill_size},
   "gzipCacheConfig": {"enable": false},
   "credentialConfig": {"mode": "file", "path": "$socket_dir/cred.json"},
   "ioEngine": 0, "workpoolSize": 8,
