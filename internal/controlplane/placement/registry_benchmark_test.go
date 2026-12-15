@@ -31,6 +31,25 @@ func BenchmarkTopKRequired1000(b *testing.B) {
 	})
 }
 
+func BenchmarkTopKRanked1000ResourceAware(b *testing.B) {
+	registry := NewInMemoryRegistry()
+	for index := 0; index < 1000; index++ {
+		info := resourceAwareFastlet(fmt.Sprintf("fastlet-%04d", index), index%3, fastletapi.AdmissionStateOpen, 1, "alpine:latest")
+		info.NodeName = fmt.Sprintf("node-%03d", index%100)
+		if index%25 == 0 {
+			info.PoolName = "pool-b"
+			info.Admission.Resources.State = fastletapi.AdmissionStateBlocked
+			info.Admission.Resources.Reason = fastletapi.AdmissionReasonHostMemoryPressure
+		}
+		seedFastlet(b, registry, info)
+	}
+	request := resourceAwareCandidate("alpine:latest")
+	b.ResetTimer()
+	for index := 0; index < b.N; index++ {
+		_ = registry.TopK(request, 3)
+	}
+}
+
 func BenchmarkTopKRequired1000ResourceAware(b *testing.B) {
 	registry := NewInMemoryRegistry()
 	for index := 0; index < 1000; index++ {
