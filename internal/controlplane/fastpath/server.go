@@ -118,10 +118,20 @@ type acceptedCreate struct {
 }
 
 func (s *Server) CreateSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
-	return s.createSandbox(ctx, request, "", "", "", placement.FastletAffinity{}, "")
+	return s.createSandbox(ctx, request, "", "", "", createAffinityHint{})
 }
 
-func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID, affinity placement.FastletAffinity, sourceSnapshotName string) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
+type createAffinityHint struct {
+	resolved              bool
+	affinity              placement.FastletAffinity
+	sourceSnapshotName    string
+	matchedActiveSnapshot string
+	artifactManifestRef   string
+	artifactDigest        string
+	affinitySnapshotName  string
+}
+
+func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID, affinityHint createAffinityHint) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
 	started := time.Now()
 	acceptedObserved := false
 	var acceptedPath string
@@ -191,7 +201,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	parameters.SensitiveActionInputs = sensitiveInputs
 	orchestrator.UseCompatibleFastlets(&parameters, pool)
 	assignment.ProjectResolvedResourceAnnotations(sandbox, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
-	plan, selectionErr, forceReplay, fatalErr := s.planCreateSelection(ctx, orchestrator, request, sandbox, parameters, rootfsDigest, affinity, sourceSnapshotName, pool.Spec.Runtime)
+	plan, selectionErr, forceReplay, fatalErr := s.planCreateSelection(ctx, orchestrator, request, sandbox, parameters, affinityHint, pool.Spec.Runtime)
 	if fatalErr != nil {
 		return nil, fatalErr
 	}
@@ -244,12 +254,10 @@ func (s *Server) planCreateSelection(
 	request *fastpathv2.CreateSandboxRequest,
 	sandbox *apiv1alpha2.Sandbox,
 	parameters orchestration.RuntimeParameters,
-	rootfsDigest string,
-	affinity placement.FastletAffinity,
-	sourceSnapshotName string,
+	affinityHint createAffinityHint,
 	poolRuntime apiv1alpha2.RuntimeName,
 ) (createSelectionPlan, error, bool, error) {
-	resolvedAffinity, resolvedSource, matchedActiveSnapshot, affinityErr := s.resolveCreateAffinity(ctx, request, rootfsDigest, affinity, sourceSnapshotName, poolRuntime)
+	resolvedAffinity, resolvedSource, matchedActiveSnapshot, affinityErr := s.resolveCreateAffinity(ctx, request, affinityHint, poolRuntime)
 	forceReplay := false
 	if affinityErr != nil {
 		isReplay, replayErr := s.hasExistingSandboxIntent(ctx, client.ObjectKeyFromObject(sandbox))
@@ -523,11 +531,134 @@ func isNativeSnapshotManifestRef(manifestRef string) bool {
 	return strings.HasPrefix(manifestRef, "s3://")
 }
 
-func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest string, affinity placement.FastletAffinity, sourceSnapshotName string, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string, string, error) {
-	if rootfsDigest != "" || affinity.Mode != placement.AffinityNone {
-		return affinity, sourceSnapshotName, sourceSnapshotName, nil
+func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, hint createAffinityHint, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string, string, error) {
+	if hint.resolved {
+		return hint.affinity, hint.sourceSnapshotName, hint.matchedActiveSnapshot, nil
+	}
+	if hint.artifactManifestRef != "" {
+		return s.resolveRootfsArtifactAffinity(ctx, request.Namespace, request.Image, hint, poolRuntime)
 	}
 	return s.resolveSnapshotAffinity(ctx, request.Namespace, request.Image, poolRuntime)
+}
+
+func (s *Server) resolveRootfsArtifactAffinity(
+	ctx context.Context,
+	namespace, image string,
+	hint createAffinityHint,
+	poolRuntime apiv1alpha2.RuntimeName,
+) (placement.FastletAffinity, string, string, error) {
+	if hint.affinitySnapshotName == "" {
+		return s.resolveSnapshotAffinity(ctx, namespace, image, poolRuntime)
+	}
+	key := client.ObjectKey{Namespace: namespace, Name: hint.affinitySnapshotName}
+	snap, fromCache, found, err := s.lookupAffinityHintSnapshot(ctx, key)
+	if err != nil {
+		return placement.FastletAffinity{}, "", "", err
+	}
+	if !found {
+		s.deleteRecentPublishingSnapshot(namespace, hint.artifactManifestRef)
+		return placement.FastletAffinity{}, "", "", nil
+	}
+	if fromCache && shouldRefreshCachedAffinityHint(&snap, image, hint) && s.K8sClient != nil {
+		var live apiv1alpha2.SandboxSnapshot
+		if err := s.K8sClient.Get(ctx, key, &live); err != nil {
+			if apierrors.IsNotFound(err) {
+				s.deleteRecentPublishingSnapshot(namespace, hint.artifactManifestRef)
+				return placement.FastletAffinity{}, "", "", nil
+			}
+			return placement.FastletAffinity{}, "", "", grpcKubernetesError(err)
+		}
+		snap = live
+	}
+	return evaluateRootfsArtifactAffinitySnapshot(&snap, image, hint)
+}
+
+func (s *Server) lookupAffinityHintSnapshot(ctx context.Context, key client.ObjectKey) (apiv1alpha2.SandboxSnapshot, bool, bool, error) {
+	var snap apiv1alpha2.SandboxSnapshot
+	if s.RouteCache != nil {
+		err := s.RouteCache.Get(ctx, key, &snap)
+		if err == nil {
+			return snap, true, true, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return apiv1alpha2.SandboxSnapshot{}, false, false, grpcKubernetesError(err)
+		}
+	}
+	if s.K8sClient == nil {
+		return apiv1alpha2.SandboxSnapshot{}, false, false, nil
+	}
+	if err := s.K8sClient.Get(ctx, key, &snap); err != nil {
+		if apierrors.IsNotFound(err) {
+			return apiv1alpha2.SandboxSnapshot{}, false, false, nil
+		}
+		return apiv1alpha2.SandboxSnapshot{}, false, false, grpcKubernetesError(err)
+	}
+	return snap, false, true, nil
+}
+
+func shouldRefreshCachedAffinityHint(snap *apiv1alpha2.SandboxSnapshot, image string, hint createAffinityHint) bool {
+	if !matchesRootfsArtifactSnapshot(snap, image, hint) || !snap.DeletionTimestamp.IsZero() {
+		return true
+	}
+	if snap.Status.Phase == apiv1alpha2.SandboxSnapshotPhaseSucceeded {
+		return false
+	}
+	return snap.Status.Phase != apiv1alpha2.SandboxSnapshotPhasePublishing || !snap.Status.LocalConsumable
+}
+
+func matchesRootfsArtifactSnapshot(snap *apiv1alpha2.SandboxSnapshot, image string, hint createAffinityHint) bool {
+	if snap == nil || snap.Status.ManifestRef == "" {
+		return false
+	}
+	if snap.Status.Mode != "" && snap.Status.Mode != apiv1alpha2.SandboxSnapshotModeRootfsOnly {
+		return false
+	}
+	if snap.Status.ArtifactDigest != "" && !strings.EqualFold(snap.Status.ArtifactDigest, hint.artifactDigest) {
+		return false
+	}
+	if strings.HasPrefix(hint.artifactManifestRef, ocitemplate.Prefix) {
+		return reconciler.CanonicalOCIReference(snap.Status.ManifestRef) == reconciler.CanonicalOCIReference(hint.artifactManifestRef)
+	}
+	return snap.Status.ManifestRef == hint.artifactManifestRef && snap.Spec.TemplateName == image
+}
+
+func evaluateRootfsArtifactAffinitySnapshot(snap *apiv1alpha2.SandboxSnapshot, image string, hint createAffinityHint) (placement.FastletAffinity, string, string, error) {
+	if !matchesRootfsArtifactSnapshot(snap, image, hint) {
+		return placement.FastletAffinity{}, "", "", nil
+	}
+	isOCI := strings.HasPrefix(hint.artifactManifestRef, ocitemplate.Prefix)
+	activeName := ""
+	if isOCI {
+		activeName = snap.Name
+	}
+	if !snap.DeletionTimestamp.IsZero() {
+		retained := snap.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue
+		if isOCI && !retained {
+			return placement.FastletAffinity{}, "", "", status.Errorf(codes.FailedPrecondition, "SandboxSnapshot %q for %q is being deleted", snap.Name, image)
+		}
+		if snap.Status.Phase != apiv1alpha2.SandboxSnapshotPhaseSucceeded {
+			return placement.FastletAffinity{}, "", "", status.Errorf(codes.FailedPrecondition, "SandboxSnapshot %q is terminating before publication completed", snap.Name)
+		}
+		return placement.FastletAffinity{}, "", "", nil
+	}
+	switch snap.Status.Phase {
+	case apiv1alpha2.SandboxSnapshotPhaseSucceeded:
+		aff, _ := snapshotTriggerAffinity(snap, placement.AffinityPreferred)
+		return aff, "", activeName, nil
+	case apiv1alpha2.SandboxSnapshotPhasePublishing:
+		if !snap.Status.LocalConsumable {
+			return placement.FastletAffinity{}, "", "", status.Error(codes.FailedPrecondition, "source snapshot is publishing and not locally consumable")
+		}
+		aff, ok := snapshotTriggerAffinity(snap, placement.AffinityRequired)
+		if !ok {
+			return placement.FastletAffinity{}, "", "", status.Error(codes.FailedPrecondition, "publishing snapshot is missing producing fastlet placement")
+		}
+		return aff, snap.Name, activeName, nil
+	case apiv1alpha2.SandboxSnapshotPhaseFailed:
+		return placement.FastletAffinity{}, "", "", status.Error(codes.FailedPrecondition, "source snapshot failed")
+	default:
+		return placement.FastletAffinity{}, "", "", nil
+	}
 }
 
 func (s *Server) resolveSnapshotAffinity(ctx context.Context, namespace, image string, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string, string, error) {

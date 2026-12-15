@@ -100,7 +100,7 @@ kubectl get sandboxsnapshot ckpt-2026-09-11-01 -w
 
 ## Boot from the snapshot
 
-Nothing snapshot-specific — pass the template name or the digest-pinned `oci://...@sha256:` `manifest_ref` as the image reference (or `snapshot_name` on `CreateRootfsSandbox` for `RootfsOnly` snapshots):
+Nothing snapshot-specific — pass the template name or the digest-pinned `oci://...@sha256:` `manifest_ref` as the image reference (or `snapshot_name` / `artifact` on `CreateRootfsSandbox` for `RootfsOnly` snapshots):
 
 ```bash
 fastctl run my-sandbox-v2 --image my-app-v2 --pool firecracker-pool
@@ -109,7 +109,7 @@ fastctl run my-sandbox-v2 --image my-app-v2 --pool firecracker-pool
 
 Scheduling affinity matches the snapshot's durability state automatically (strictly scoped to the caller's namespace, with zero extra request fields):
 
-- **During `Publishing` (`localConsumable=true`)**: `CreateSandbox` (matching `oci://...@sha256:` `manifest_ref`, or `spec.templateName` for Native/S3 on Firecracker pools) and `CreateRootfsSandbox` (matching `snapshot_name`) apply **hard affinity (`Required`)** to the producing `(fastletName, fastletPodUID)` with `LocalOnly=true` so the new Sandbox boots directly from the producing node's pinned local cache without waiting for remote upload. Hard-affinity creates never drift to another Fastlet: if the producing Fastlet is full, not ready, gone/replaced, incompatible, or missing the local artifact, the RPC fails explicitly with `ResourceExhausted`, `Unavailable`, or `FailedPrecondition` (without leaving a drifting Sandbox CRD).
+- **During `Publishing` (`localConsumable=true`)**: `CreateSandbox` (matching `oci://...@sha256:` `manifest_ref`, or `spec.templateName` for Native/S3 on Firecracker pools) and `CreateRootfsSandbox` (matching `snapshot_name`, `artifact` + `affinity_snapshot_name`, or `artifact` via cached `manifest_ref` / `template_name`) apply **hard affinity (`Required`)** to the producing `(fastletName, fastletPodUID)` with `LocalOnly=true` so the new Sandbox boots directly from the producing node's pinned local cache without waiting for remote upload. Hard-affinity creates never drift to another Fastlet: if the producing Fastlet is full, not ready, gone/replaced, incompatible, or missing the local artifact, the RPC fails explicitly with `ResourceExhausted`, `Unavailable`, or `FailedPrecondition` (without leaving a drifting Sandbox CRD).
 - **After `Succeeded`**: `CreateSandbox` and `CreateRootfsSandbox` apply **soft affinity (`Preferred`)** to the producing Fastlet (ranked before Top-K truncation) to reuse its warm local cache whenever eligible, and fall back transparently to another Fastlet via remote pull when the producing Fastlet is full or unavailable. For immutable `oci://` digest references, `Succeeded` wins over `Publishing`; for mutable Native/S3 template names, a newer `Publishing` republication supersedes an older `Succeeded` alias.
 - **Cold nodes**: The first create on a node without a warm local cache pulls and verifies the artifact set from the remote store (multi-GiB sets take seconds to minutes over the store/P2P path); later creates on that node restore in milliseconds.
 
