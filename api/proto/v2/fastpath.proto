@@ -247,12 +247,27 @@ message CreateSandboxRequest {
   PausedRetentionPolicy paused_retention = 16;
 }
 
-// Source names are namespaced CR names. The controller pins their published digest.
+// RootfsArtifactSource identifies an immutable RootfsOnly snapshot artifact
+// persisted by an authenticated control-plane catalog. Fastlet / fsb-vm still
+// verifies the manifest digest and AnnotationRootfsMetadata fail-closed on boot.
+message RootfsArtifactSource {
+  // Published artifact manifest reference: immutable oci://...@sha256:<hex>
+  // (must match create.image) or s3://... manifest.json (with create.image
+  // carrying the native template_name).
+  string manifest_ref = 1;
+  // 64-char lowercase hex sha256 digest of the manifest document.
+  string artifact_digest = 2;
+}
+
+// Source names are namespaced CR names, or artifact supplies the persisted
+// RootfsOnly manifest identity directly when the SandboxSnapshot CR may have
+// expired via post-terminal TTL.
 message CreateRootfsSandboxRequest {
   CreateSandboxRequest create = 1;
   oneof source {
     string snapshot_name = 2;
     string template_name = 3;
+    RootfsArtifactSource artifact = 5;
   }
   // Per-source defaults recorded by the authenticated gateway; resources on
   // create contain only the dimensions supplied by the caller.

@@ -118,10 +118,17 @@ type acceptedCreate struct {
 }
 
 func (s *Server) CreateSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
-	return s.createSandbox(ctx, request, "", "", "", placement.FastletAffinity{}, "")
+	return s.createSandbox(ctx, request, "", "", "", createAffinityHint{})
 }
 
-func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID, affinity placement.FastletAffinity, sourceSnapshotName string) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
+type createAffinityHint struct {
+	resolved              bool
+	affinity              placement.FastletAffinity
+	sourceSnapshotName    string
+	matchedActiveSnapshot string
+}
+
+func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest, overrideIntentHash string, replayUID types.UID, affinityHint createAffinityHint) (_ *fastpathv2.CreateSandboxResponse, resultErr error) {
 	started := time.Now()
 	acceptedObserved := false
 	var acceptedPath string
@@ -191,7 +198,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	parameters.SensitiveActionInputs = sensitiveInputs
 	orchestrator.UseCompatibleFastlets(&parameters, pool)
 	assignment.ProjectResolvedResourceAnnotations(sandbox, pool.Spec.SandboxResources.Hash(), parameters.ResolvedResources)
-	plan, selectionErr, forceReplay, fatalErr := s.planCreateSelection(ctx, orchestrator, request, sandbox, parameters, rootfsDigest, affinity, sourceSnapshotName, pool.Spec.Runtime)
+	plan, selectionErr, forceReplay, fatalErr := s.planCreateSelection(ctx, orchestrator, request, sandbox, parameters, affinityHint, pool.Spec.Runtime)
 	if fatalErr != nil {
 		return nil, fatalErr
 	}
@@ -244,12 +251,10 @@ func (s *Server) planCreateSelection(
 	request *fastpathv2.CreateSandboxRequest,
 	sandbox *apiv1alpha2.Sandbox,
 	parameters orchestration.RuntimeParameters,
-	rootfsDigest string,
-	affinity placement.FastletAffinity,
-	sourceSnapshotName string,
+	affinityHint createAffinityHint,
 	poolRuntime apiv1alpha2.RuntimeName,
 ) (createSelectionPlan, error, bool, error) {
-	resolvedAffinity, resolvedSource, matchedActiveSnapshot, affinityErr := s.resolveCreateAffinity(ctx, request, rootfsDigest, affinity, sourceSnapshotName, poolRuntime)
+	resolvedAffinity, resolvedSource, matchedActiveSnapshot, affinityErr := s.resolveCreateAffinity(ctx, request, affinityHint, poolRuntime)
 	forceReplay := false
 	if affinityErr != nil {
 		isReplay, replayErr := s.hasExistingSandboxIntent(ctx, client.ObjectKeyFromObject(sandbox))
@@ -523,9 +528,9 @@ func isNativeSnapshotManifestRef(manifestRef string) bool {
 	return strings.HasPrefix(manifestRef, "s3://")
 }
 
-func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, rootfsDigest string, affinity placement.FastletAffinity, sourceSnapshotName string, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string, string, error) {
-	if rootfsDigest != "" || affinity.Mode != placement.AffinityNone {
-		return affinity, sourceSnapshotName, sourceSnapshotName, nil
+func (s *Server) resolveCreateAffinity(ctx context.Context, request *fastpathv2.CreateSandboxRequest, hint createAffinityHint, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string, string, error) {
+	if hint.resolved {
+		return hint.affinity, hint.sourceSnapshotName, hint.matchedActiveSnapshot, nil
 	}
 	return s.resolveSnapshotAffinity(ctx, request.Namespace, request.Image, poolRuntime)
 }

@@ -368,7 +368,7 @@ The protobuf contract is
 | RPC | Semantics |
 | --- | --- |
 | `CreateSandbox` | Atomic durable intent followed by Fastlet admission; omitted completion waits for aggregate `READY`, explicit `RUNTIME_READY` returns early. For digest-pinned `oci://...@sha256:` images matching a same-namespace `SandboxSnapshot`, `Publishing` (`localConsumable=true`) enforces hard affinity (`Required`, `LocalOnly=true`, failing with `ResourceExhausted`/`Unavailable`/`FailedPrecondition` rather than drifting) and `Succeeded` applies soft affinity (`Preferred`) to the producing Fastlet |
-| `CreateRootfsSandbox` | ResourceAware Firecracker create from a `RootfsOnly` `SandboxSnapshot` (`Publishing` with `localConsumable=true` under hard affinity, or `Succeeded` under soft affinity) or `SandboxTemplate`, pinning `artifactDigest` and applying CPU/memory overrides |
+| `CreateRootfsSandbox` | ResourceAware Firecracker create from a `RootfsOnly` `SandboxSnapshot` (`snapshot_name`, or CR-independent `artifact` + `source_limits`; `Publishing` with `localConsumable=true` under hard affinity, or `Succeeded` under soft affinity) or `SandboxTemplate`, pinning `artifactDigest` and applying CPU/memory overrides |
 | `GetSandbox` | Fenced point-in-time live view from the assigned Fastlet |
 | `ListSandboxes` | Lightweight CRD-backed identity/generation summaries with metadata filtering |
 | `UpdateSandbox` | Asynchronously commit a typed desired-state mutation, complete ordered Binding replacement, or metadata upsert/delete; the returned generation is not an applied/Ready acknowledgement |
