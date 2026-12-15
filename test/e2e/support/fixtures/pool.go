@@ -49,21 +49,35 @@ func (f *FixtureClient) WaitForReadyFastletPods(ctx context.Context, name types.
 	ticker := time.NewTicker(f.pollInterval)
 	defer ticker.Stop()
 
+	var lastStatusReady, lastPodReady int32
+	var lastErr error
 	for {
 		pool := &apiv1alpha2.SandboxPool{}
 		if err := f.client.Get(ctx, name, pool); err == nil {
+			lastErr = nil
+			lastStatusReady = pool.Status.ReadyPods
 			if pool.Status.ReadyPods >= minReady {
 				return pool, nil
 			}
-			readyPods, err := f.countReadyFastletPods(ctx, name)
-			if err == nil && readyPods >= minReady {
-				return pool, nil
+			readyPods, podErr := f.countReadyFastletPods(ctx, name)
+			if podErr == nil {
+				lastPodReady = readyPods
+				if readyPods >= minReady {
+					return pool, nil
+				}
+			} else {
+				lastErr = podErr
 			}
+		} else {
+			lastErr = err
 		}
 
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			if lastErr != nil {
+				return nil, fmt.Errorf("wait for %d ready fastlet pods in pool %s/%s (statusReady=%d, podReady=%d, lastErr=%s): %w", minReady, name.Namespace, name.Name, lastStatusReady, lastPodReady, lastErr.Error(), ctx.Err())
+			}
+			return nil, fmt.Errorf("wait for %d ready fastlet pods in pool %s/%s (statusReady=%d, podReady=%d): %w", minReady, name.Namespace, name.Name, lastStatusReady, lastPodReady, ctx.Err())
 		case <-ticker.C:
 		}
 	}

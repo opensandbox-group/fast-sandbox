@@ -65,7 +65,7 @@ func checkResourceAwareEarlyRemoval(ctx context.Context, t *testing.T, retarget 
 	}
 	namespace := testSuite.AllocateNamespace("early-removal")
 	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create early removal namespace")
-	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	defer cleanupDrainNamespace(ctx, t, kube, namespace)
 	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
 	pool := resourceAwareDrainPool(namespace)
 	pool.Spec.MaxSandboxesPerPod = 3
@@ -361,7 +361,7 @@ func checkResourceAwareDrainSwitch(ctx context.Context, t *testing.T, checkArriv
 	kube := testSuite.MustKubeClient(t)
 	namespace := testSuite.AllocateNamespace("switch-drain")
 	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create drain switch namespace")
-	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	defer cleanupDrainNamespace(ctx, t, kube, namespace)
 	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
 	pool := resourceAwareDrainPool(namespace)
 	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 3, PoolMax: 3, BufferMax: 1}
@@ -509,7 +509,7 @@ func checkResourceAwarePartialSurge(ctx context.Context, t *testing.T) {
 	kube := testSuite.MustKubeClient(t)
 	namespace := testSuite.AllocateNamespace("partial-surge")
 	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create partial-surge namespace")
-	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	defer cleanupDrainNamespace(ctx, t, kube, namespace)
 	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
 	pool := resourceAwareDrainPool(namespace)
 	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 5, PoolMax: 5, BufferMin: 1, BufferMax: 12}
@@ -620,7 +620,7 @@ func checkResourceAwareFullReplacement(ctx context.Context, t *testing.T) {
 	kube := testSuite.MustKubeClient(t)
 	namespace := testSuite.AllocateNamespace("full-replacement")
 	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create rollout namespace")
-	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	defer cleanupDrainNamespace(ctx, t, kube, namespace)
 	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
 	pool := resourceAwareDrainPool(namespace)
 	pool.Spec.MaxSandboxesPerPod = 2
@@ -724,7 +724,7 @@ func checkResourceAwareRollbackDrain(ctx context.Context, t *testing.T) {
 	kube := testSuite.MustKubeClient(t)
 	namespace := testSuite.AllocateNamespace("rollback-drain")
 	requireNoError(t, kube.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}), "create rollback namespace")
-	defer suiteenv.DeleteNamespace(ctx, t, kube, namespace)
+	defer cleanupDrainNamespace(ctx, t, kube, namespace)
 	fixture := fixtures.New(kube, fixtures.WithPollInterval(250*time.Millisecond))
 	pool := resourceAwareDrainPool(namespace)
 	pool.Spec.MaxSandboxesPerPod = 2
