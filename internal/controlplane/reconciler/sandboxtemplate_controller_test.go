@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1083,6 +1084,52 @@ func TestSandboxTemplateReconcileDefaultsMitmCertificateKey(t *testing.T) {
 		return
 	}
 	t.Fatalf("expected a mitm-certificate secret volume, got %+v", pods[0].Spec.Volumes)
+}
+
+func TestSandboxTemplateBuildPodEphemeralStorage(t *testing.T) {
+	const (
+		oci    = apiv1alpha2.ArtifactFormatOverlayBD
+		native = apiv1alpha2.ArtifactFormatNative
+	)
+	for _, tc := range []struct {
+		name                  string
+		format                apiv1alpha2.ArtifactFormat
+		memory, rootfs, limit string
+	}{
+		{"large rootfs", oci, "8Gi", "24Gi", "42Gi"},
+		{"equal memory and rootfs", oci, "8Gi", "8Gi", "26Gi"},
+		{"small rootfs", oci, "8Gi", "4Gi", "22Gi"},
+		{"minimal rootfs", oci, "8Gi", "1Gi", "19Gi"},
+		{"smaller guest", oci, "4Gi", "8Gi", "18Gi"},
+		{"equivalent Mi", oci, "8192Mi", "1024Mi", "19Gi"},
+		{"floor", oci, "1Gi", "1Gi", "10Gi"},
+		{"invalid memory", oci, "bad", "24Gi", "26Gi"},
+		{"invalid rootfs", oci, "8Gi", "bad", "10Gi"},
+		{"native", native, "8Gi", "8Gi", "18Gi"},
+		{"native floor", native, "1Gi", "1Gi", "10Gi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			template := newSandboxTemplate("default", "storage")
+			template.Spec.Machine.Memory = tc.memory
+			template.Spec.Output.Format = tc.format
+			template.Spec.Output.RootfsSize = tc.rootfs
+			if tc.format == oci {
+				template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
+				template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "registry"}
+			}
+			r := newSandboxTemplateReconciler(t, template)
+			output, err := r.effectiveOutput(template.Spec.Output, "")
+			require.NoError(t, err)
+			require.NoError(t, r.createBuildPod(context.Background(), template, output, ""))
+			pods := listBuilderPods(t, r, template.Namespace)
+			require.Len(t, pods, 1)
+			resources := pods[0].Spec.Containers[0].Resources
+			limit := resources.Limits[corev1.ResourceEphemeralStorage]
+			request := resources.Requests[corev1.ResourceEphemeralStorage]
+			require.True(t, limit.Equal(resource.MustParse(tc.limit)), "limit = %s, want %s", limit.String(), tc.limit)
+			require.True(t, request.Equal(resource.MustParse("5Gi")), "request = %s, want 5Gi", request.String())
+		})
+	}
 }
 
 func TestSandboxTemplateOCIOutputAndDeviceMount(t *testing.T) {

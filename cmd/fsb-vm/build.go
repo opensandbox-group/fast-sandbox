@@ -648,17 +648,18 @@ func runBuild(ctx context.Context, options *buildOptions) (err error) {
 		return err
 	}
 
-	// Step 6: build the snapfiles device from a blank ublk disk.
-	progress.start("packaging snapshot files")
-	snapVsizeBytes, err := captureSnapfiles(ctx, ublkd, options, workDir, vmstatePath, memfilePath, undo)
-	if err != nil {
-		return err
-	}
-
-	// Step 7: seal both uppers into read-only layer blobs.
 	compress := !options.noCompress
-	progress.start("sealing snapshot layer")
-	snapDesc, err := sealUpper(ctx, layout, workDir, "snapfiles", compress)
+	snapDesc, snapVsizeBytes, err := buildSnapshot(workDir, vmstatePath, memfilePath, options.keepWorkDir, buildSnapshotOps{
+		capture: func() (int64, error) {
+			progress.start("packaging snapshot files")
+			return captureSnapfiles(ctx, ublkd, options, workDir, vmstatePath, memfilePath, undo)
+		},
+		seal: func() (ocispec.Descriptor, error) {
+			progress.start("sealing snapshot layer")
+			return sealUpper(ctx, layout, workDir, "snapfiles", compress)
+		},
+		warnings: os.Stderr,
+	})
 	if err != nil {
 		return err
 	}
@@ -733,6 +734,40 @@ func createBuildWorkDir(artifactName string, keep bool, undo *rollback) (string,
 		return os.RemoveAll(workDir)
 	})
 	return workDir, nil
+}
+
+type buildSnapshotOps struct {
+	capture  func() (int64, error)
+	seal     func() (ocispec.Descriptor, error)
+	warnings io.Writer
+}
+
+// Only build owns the snapshot inputs. Pack can pass caller-owned files to captureSnapfiles.
+func buildSnapshot(workDir, vmstatePath, memfilePath string, keepWorkDir bool, ops buildSnapshotOps) (ocispec.Descriptor, int64, error) {
+	release := func(stage string, paths ...string) {
+		if keepWorkDir {
+			return
+		}
+		for _, path := range paths {
+			if err := os.Remove(path); err != nil {
+				fmt.Fprintf(ops.warnings, "warning: cleanup after %s: %v\n", stage, err)
+			}
+		}
+	}
+
+	size, err := ops.capture()
+	if err != nil {
+		return ocispec.Descriptor{}, 0, err
+	}
+	// The detached upper now holds both files. Free their blocks before the compressor writes the layer.
+	release("snapshot capture", memfilePath, vmstatePath)
+	desc, err := ops.seal()
+	if err != nil {
+		return ocispec.Descriptor{}, 0, err
+	}
+	data, index := buildUpperPaths(workDir, "snapfiles")
+	release("snapshot sealing", data, index)
+	return desc, size, nil
 }
 
 // captureSnapfiles formats a blank ublk disk, copies the snapshot files and
