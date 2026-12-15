@@ -300,6 +300,10 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		DisableResourceAwarePlacement: !resourceAwarePlacement,
 	}
 
+	snapshotManifestDeleter := &reconciler.SnapshotManifestDeleter{
+		Client:        manager.GetClient(),
+		DurableReader: durableClient,
+	}
 	if role.RunsControllers() {
 		if err := (&reconciler.SandboxReconciler{
 			Client: manager.GetClient(), Scheme: manager.GetScheme(), Orchestrator: orchestrator,
@@ -336,7 +340,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			os.Exit(1)
 		}
 		if err := (&reconciler.SandboxSnapshotReconciler{
-			Client: manager.GetClient(), Scheme: manager.GetScheme(), Orchestrator: orchestrator,
+			Client: manager.GetClient(), DurableReader: durableClient, ManifestDeleter: snapshotManifestDeleter,
+			Scheme: manager.GetScheme(), Orchestrator: orchestrator,
 		}).SetupWithManager(manager); err != nil {
 			klog.ErrorS(err, "Register SandboxSnapshot controller")
 			os.Exit(1)
@@ -348,6 +353,14 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 		}
 		if err := reconciler.IndexSnapshotTemplateName(context.Background(), manager.GetFieldIndexer()); err != nil {
 			klog.ErrorS(err, "Index SandboxSnapshot templateName for FastPath cache")
+			os.Exit(1)
+		}
+		if err := reconciler.IndexSandboxImage(context.Background(), manager.GetFieldIndexer()); err != nil {
+			klog.ErrorS(err, "Index Sandbox image for FastPath cache")
+			os.Exit(1)
+		}
+		if err := reconciler.IndexSnapshotSourceImage(context.Background(), manager.GetFieldIndexer()); err != nil {
+			klog.ErrorS(err, "Index SandboxSnapshot sourceImage for FastPath cache")
 			os.Exit(1)
 		}
 	}
@@ -418,7 +431,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			K8sClient: durableClient, RouteCache: manager.GetClient(), Orchestrator: orchestrator,
 			DiagnosticsClient: fastletClient,
 			CredentialIssuer:  credentialIssuer, SandboxProxyBaseURL: sandboxProxyBaseURL,
-			Retention: retentionConfig,
+			Retention:       retentionConfig,
+			ManifestDeleter: snapshotManifestDeleter,
 		})
 		if httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer); httpServer != nil {
 			if tlsConfig != nil {

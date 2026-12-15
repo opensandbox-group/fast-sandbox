@@ -241,3 +241,56 @@ func TestCreateRootfsSandboxRejectsNonConsumableOrDeletingSnapshots(t *testing.T
 		})
 	}
 }
+
+func TestCreateRootfsSandboxAllowsIdempotentReplayWhileSnapshotTerminating(t *testing.T) {
+	digest := strings.Repeat("d", 64)
+	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "snap-rootfs-replay",
+			Namespace:  "default",
+			Finalizers: []string{assignment.SnapshotCleanupFinalizer},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			Mode:           apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+			ManifestRef:    manifestRef,
+			ArtifactDigest: digest,
+			ResourceLimits: &apiv1alpha2.SnapshotResourceLimits{CPU: "500m", Memory: "1Gi"},
+		},
+	}
+	server, k8sClient, registry, _ := newAffinityTestServer(t, snap)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true, fastletapi.CapabilityRootfsBootCreate)
+
+	req := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("rootfs-replay-ok"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: snap.Name},
+	}
+	req.Create.Image = manifestRef
+	firstResp, err := server.CreateRootfsSandbox(t.Context(), req)
+	require.NoError(t, err)
+
+	// Mark the RootfsOnly snapshot terminating while rootfs-replay-ok holds it.
+	require.NoError(t, k8sClient.Delete(t.Context(), snap))
+
+	// Matching idempotent replay must still succeed.
+	replayReq := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("rootfs-replay-ok"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: snap.Name},
+	}
+	replayReq.Create.Image = manifestRef
+	replayResp, err := server.CreateRootfsSandbox(t.Context(), replayReq)
+	require.NoError(t, err)
+	require.Equal(t, firstResp.GetSandbox().GetIdentity().GetUid(), replayResp.GetSandbox().GetIdentity().GetUid())
+
+	// New consumer against the terminating RootfsOnly snapshot is still rejected.
+	newReq := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("rootfs-new-rejected"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: snap.Name},
+	}
+	newReq.Create.Image = manifestRef
+	_, err = server.CreateRootfsSandbox(t.Context(), newReq)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
