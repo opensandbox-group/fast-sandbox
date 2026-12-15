@@ -21,24 +21,65 @@ const (
 
 // Config tunes the experimental L1 soft memory reclaimer.
 type Config struct {
-	Enabled                 bool
-	SoftWatermark           float64
-	TargetWatermark         float64
-	Interval                time.Duration
-	IdleCPUThreshold        float64
-	ActiveCPUThreshold      float64
-	IdleDuration            time.Duration
-	BalloonSafetyFloorMiB   int
-	BalloonInflateRatio     float64
-	BalloonMinStepMiB       int
-	BalloonMaxStepMiB       int
+	// Enabled turns on the periodic L1 soft memory reclamation loop.
+	Enabled bool
+
+	// SoftWatermark and TargetWatermark are aggregate runtime cgroup effective
+	// memory ratios (withoutReclaimableFileCache, 0 < Target < Soft < 1) that
+	// enter and exit active reclamation. Fastlet derives both below the
+	// admission observer's low watermark via WithObserverLowWatermark.
+	SoftWatermark   float64
+	TargetWatermark float64
+
+	// Interval is the control-loop tick period for watermark and CPU sampling.
+	Interval time.Duration
+
+	// IdleCPUThreshold and ActiveCPUThreshold compare per-sandbox CPU usage
+	// (delta_cpu_usec / elapsed_usec, where 1.0 = one saturated vCPU): usage
+	// below IdleCPUThreshold counts toward IdleDuration; usage above
+	// ActiveCPUThreshold triggers immediate CPU-rebound deflation.
+	IdleCPUThreshold   float64
+	ActiveCPUThreshold float64
+
+	// IdleDuration is the continuous quiet window (no inbound activity and CPU
+	// below IdleCPUThreshold) required before a sandbox is eligible for reclaim.
+	IdleDuration time.Duration
+
+	// BalloonSafetyFloorMiB is the minimum guest available_memory (MiB) always
+	// preserved during virtio-balloon inflation.
+	BalloonSafetyFloorMiB int
+
+	// BalloonInflateRatio is the fraction of guest available_memory headroom
+	// above BalloonSafetyFloorMiB reclaimed per step, clamped to
+	// [BalloonMinStepMiB, BalloonMaxStepMiB].
+	BalloonInflateRatio float64
+	BalloonMinStepMiB   int
+	BalloonMaxStepMiB   int
+
+	// CgroupReclaimStepMiB is the per-step write size (MiB) to
+	// <leaf>/memory.reclaim when leaf file_mapped >= MinFileMappedReclaimMiB.
 	CgroupReclaimStepMiB    int
 	MinFileMappedReclaimMiB int
-	StatsActiveIntervalS    int
-	StatsIdleIntervalS      int
-	MaxSandboxesPerTick     int
-	SnapshotDeflateTimeout  time.Duration
-	OOMCooldown             time.Duration
+
+	// StatsActiveIntervalS is the Firecracker balloon stats polling interval
+	// (seconds) while actively reclaiming; the reclaimer waits 1x after
+	// activation and 2x after each inflation step for fresh stats.
+	// StatsIdleIntervalS is the parked polling interval (65535s) used when idle
+	// or saturated because Firecracker rejects runtime 0 <-> non-zero changes.
+	StatsActiveIntervalS int
+	StatsIdleIntervalS   int
+
+	// MaxSandboxesPerTick caps how many sandboxes are actively mutated
+	// (activated or reclaimed) per tick; inspection is bounded to 4x this limit.
+	MaxSandboxesPerTick int
+
+	// SnapshotDeflateTimeout bounds the synchronous BeginSnapshot wait for
+	// actual_mib == 0 before pausing the VM (0 disables the wait).
+	SnapshotDeflateTimeout time.Duration
+
+	// OOMCooldown suppresses reclamation for a sandbox after a guest OOM or
+	// host-observed deflate_on_oom event.
+	OOMCooldown time.Duration
 }
 
 // DefaultConfig returns conservative defaults coordinated below Observer's
