@@ -18,22 +18,60 @@ func TestConfigFromEnv(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, cfg.Enabled)
 
+	t.Setenv(EnvEnabled, "false")
+	cfg, err = ConfigFromEnv()
+	require.NoError(t, err)
+	require.False(t, cfg.Enabled)
+
 	t.Setenv(EnvEnabled, "true")
-	t.Setenv(EnvSoftWatermark, "0.78")
-	t.Setenv(EnvTargetWatermark, "0.70")
 	cfg, err = ConfigFromEnv()
 	require.NoError(t, err)
 	require.True(t, cfg.Enabled)
-	require.InDelta(t, 0.78, cfg.SoftWatermark, 1e-9)
+	require.Equal(t, DefaultConfig().SoftWatermark, cfg.SoftWatermark)
+	require.Equal(t, DefaultConfig().TargetWatermark, cfg.TargetWatermark)
 
-	for _, bad := range []string{"0.80", "NaN", "Inf"} {
-		t.Setenv(EnvTargetWatermark, bad)
-		_, err = ConfigFromEnv()
-		require.Error(t, err)
-	}
+	t.Setenv(EnvEnabled, "not-a-bool")
+	_, err = ConfigFromEnv()
+	require.Error(t, err)
+
 	invalid := DefaultConfig()
 	invalid.SoftWatermark = math.NaN()
 	require.Error(t, invalid.Validate())
+}
+
+func TestConfigWithObserverLowWatermark(t *testing.T) {
+	base := DefaultConfig()
+
+	cases := []struct {
+		name       string
+		low        float64
+		wantSoft   float64
+		wantTarget float64
+	}{
+		{name: "default observer low watermark", low: 0.80, wantSoft: 0.75, wantTarget: 0.72},
+		{name: "higher observer low watermark", low: 0.90, wantSoft: 0.85, wantTarget: 0.82},
+		{name: "mid observer low watermark", low: 0.50, wantSoft: 0.45, wantTarget: 0.42},
+		{name: "low observer watermark scales proportionally", low: 0.08, wantSoft: 0.072, wantTarget: 0.0648},
+		{name: "very low observer watermark stays valid", low: 0.01, wantSoft: 0.009, wantTarget: 0.0081},
+		{name: "zero falls back to defaults", low: 0, wantSoft: base.SoftWatermark, wantTarget: base.TargetWatermark},
+		{name: "one falls back to defaults", low: 1, wantSoft: base.SoftWatermark, wantTarget: base.TargetWatermark},
+		{name: "negative falls back to defaults", low: -0.2, wantSoft: base.SoftWatermark, wantTarget: base.TargetWatermark},
+		{name: "NaN falls back to defaults", low: math.NaN(), wantSoft: base.SoftWatermark, wantTarget: base.TargetWatermark},
+		{name: "Inf falls back to defaults", low: math.Inf(1), wantSoft: base.SoftWatermark, wantTarget: base.TargetWatermark},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			derived := base.WithObserverLowWatermark(tc.low)
+			require.NoError(t, derived.Validate())
+			require.InDelta(t, tc.wantSoft, derived.SoftWatermark, 1e-9)
+			require.InDelta(t, tc.wantTarget, derived.TargetWatermark, 1e-9)
+			if tc.low > 0 && tc.low < 1 && !math.IsNaN(tc.low) && !math.IsInf(tc.low, 0) {
+				require.Less(t, derived.SoftWatermark, tc.low)
+				require.Less(t, derived.TargetWatermark, derived.SoftWatermark)
+			}
+		})
+	}
 }
 
 func TestReclaimerCoreLifecycleAndHysteresis(t *testing.T) {

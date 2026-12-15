@@ -13,35 +13,73 @@ import (
 )
 
 const (
-	EnvEnabled               = "FAST_SANDBOX_EXPERIMENTAL_SOFT_MEMORY_RECLAIM"
-	EnvSoftWatermark         = "FAST_SANDBOX_SOFT_RECLAIM_WATERMARK"
-	EnvTargetWatermark       = "FAST_SANDBOX_SOFT_RECLAIM_TARGET_WATERMARK"
-	EnvInterval              = "FAST_SANDBOX_SOFT_RECLAIM_INTERVAL"
-	EnvIdleDuration          = "FAST_SANDBOX_SOFT_RECLAIM_IDLE_DURATION"
-	EnvBalloonSafetyFloorMiB = "FAST_SANDBOX_SOFT_RECLAIM_BALLOON_SAFETY_FLOOR_MIB"
-	EnvMaxSandboxesPerTick   = "FAST_SANDBOX_SOFT_RECLAIM_MAX_SANDBOXES_PER_TICK"
+	EnvEnabled = "FAST_SANDBOX_EXPERIMENTAL_SOFT_MEMORY_RECLAIM"
+
+	defaultSoftWatermarkGap   = 0.05
+	defaultTargetWatermarkGap = 0.03
 )
 
 // Config tunes the experimental L1 soft memory reclaimer.
 type Config struct {
-	Enabled                 bool
-	SoftWatermark           float64
-	TargetWatermark         float64
-	Interval                time.Duration
-	IdleCPUThreshold        float64
-	ActiveCPUThreshold      float64
-	IdleDuration            time.Duration
-	BalloonSafetyFloorMiB   int
-	BalloonInflateRatio     float64
-	BalloonMinStepMiB       int
-	BalloonMaxStepMiB       int
+	// Enabled turns on the periodic L1 soft memory reclamation loop.
+	Enabled bool
+
+	// SoftWatermark and TargetWatermark are aggregate runtime cgroup effective
+	// memory ratios (withoutReclaimableFileCache, 0 < Target < Soft < 1) that
+	// enter and exit active reclamation. Fastlet derives both below the
+	// admission observer's low watermark via WithObserverLowWatermark.
+	SoftWatermark   float64
+	TargetWatermark float64
+
+	// Interval is the control-loop tick period for watermark and CPU sampling.
+	Interval time.Duration
+
+	// IdleCPUThreshold and ActiveCPUThreshold compare per-sandbox CPU usage
+	// (delta_cpu_usec / elapsed_usec, where 1.0 = one saturated vCPU): usage
+	// below IdleCPUThreshold counts toward IdleDuration; usage above
+	// ActiveCPUThreshold triggers immediate CPU-rebound deflation.
+	IdleCPUThreshold   float64
+	ActiveCPUThreshold float64
+
+	// IdleDuration is the continuous quiet window (no inbound activity and CPU
+	// below IdleCPUThreshold) required before a sandbox is eligible for reclaim.
+	IdleDuration time.Duration
+
+	// BalloonSafetyFloorMiB is the minimum guest available_memory (MiB) always
+	// preserved during virtio-balloon inflation.
+	BalloonSafetyFloorMiB int
+
+	// BalloonInflateRatio is the fraction of guest available_memory headroom
+	// above BalloonSafetyFloorMiB reclaimed per step, clamped to
+	// [BalloonMinStepMiB, BalloonMaxStepMiB].
+	BalloonInflateRatio float64
+	BalloonMinStepMiB   int
+	BalloonMaxStepMiB   int
+
+	// CgroupReclaimStepMiB is the per-step write size (MiB) to
+	// <leaf>/memory.reclaim when leaf file_mapped >= MinFileMappedReclaimMiB.
 	CgroupReclaimStepMiB    int
 	MinFileMappedReclaimMiB int
-	StatsActiveIntervalS    int
-	StatsIdleIntervalS      int
-	MaxSandboxesPerTick     int
-	SnapshotDeflateTimeout  time.Duration
-	OOMCooldown             time.Duration
+
+	// StatsActiveIntervalS is the Firecracker balloon stats polling interval
+	// (seconds) while actively reclaiming; the reclaimer waits 1x after
+	// activation and 2x after each inflation step for fresh stats.
+	// StatsIdleIntervalS is the parked polling interval (65535s) used when idle
+	// or saturated because Firecracker rejects runtime 0 <-> non-zero changes.
+	StatsActiveIntervalS int
+	StatsIdleIntervalS   int
+
+	// MaxSandboxesPerTick caps how many sandboxes are actively mutated
+	// (activated or reclaimed) per tick; inspection is bounded to 4x this limit.
+	MaxSandboxesPerTick int
+
+	// SnapshotDeflateTimeout bounds the synchronous BeginSnapshot wait for
+	// actual_mib == 0 before pausing the VM (0 disables the wait).
+	SnapshotDeflateTimeout time.Duration
+
+	// OOMCooldown suppresses reclamation for a sandbox after a guest OOM or
+	// host-observed deflate_on_oom event.
+	OOMCooldown time.Duration
 }
 
 // DefaultConfig returns conservative defaults coordinated below Observer's
@@ -69,8 +107,9 @@ func DefaultConfig() Config {
 	}
 }
 
-// ConfigFromEnv parses optional environment overrides. When the feature flag is
-// false or unset, it returns Enabled=false without validating tuning overrides.
+// ConfigFromEnv reads the opt-in feature flag from the environment and returns
+// DefaultConfig. Tuning parameters remain internal or derived from the
+// admission observer configuration while this feature is experimental.
 func ConfigFromEnv() (Config, error) {
 	cfg := DefaultConfig()
 	rawEnabled := strings.TrimSpace(os.Getenv(EnvEnabled))
@@ -85,22 +124,25 @@ func ConfigFromEnv() (Config, error) {
 	if !cfg.Enabled {
 		return cfg, nil
 	}
-	for _, parse := range []func() error{
-		func() error { return parseFloatEnv(EnvSoftWatermark, &cfg.SoftWatermark) },
-		func() error { return parseFloatEnv(EnvTargetWatermark, &cfg.TargetWatermark) },
-		func() error { return parseDurationEnv(EnvInterval, &cfg.Interval) },
-		func() error { return parseDurationEnv(EnvIdleDuration, &cfg.IdleDuration) },
-		func() error { return parseIntEnv(EnvBalloonSafetyFloorMiB, &cfg.BalloonSafetyFloorMiB) },
-		func() error { return parseIntEnv(EnvMaxSandboxesPerTick, &cfg.MaxSandboxesPerTick) },
-	} {
-		if err := parse(); err != nil {
-			return cfg, err
-		}
-	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// WithObserverLowWatermark derives SoftWatermark and TargetWatermark below the
+// admission observer's low watermark so L1 reclamation buffers admission
+// pressure automatically. Out-of-range inputs leave the existing watermarks
+// unchanged.
+func (c Config) WithObserverLowWatermark(lowWatermark float64) Config {
+	if !(lowWatermark > 0 && lowWatermark < 1) || math.IsNaN(lowWatermark) || math.IsInf(lowWatermark, 0) {
+		return c
+	}
+	softGap := math.Min(defaultSoftWatermarkGap, lowWatermark*0.1)
+	c.SoftWatermark = lowWatermark - softGap
+	targetGap := math.Min(defaultTargetWatermarkGap, c.SoftWatermark*0.1)
+	c.TargetWatermark = c.SoftWatermark - targetGap
+	return c
 }
 
 // Validate checks bounds and ordering invariants of Config.
@@ -135,47 +177,5 @@ func (c Config) Validate() error {
 	if c.SnapshotDeflateTimeout < 0 || c.OOMCooldown < 0 {
 		return errors.New("timeouts and cooldowns must be non-negative")
 	}
-	return nil
-}
-
-func parseFloatEnv(name string, target *float64) error {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return nil
-	}
-	val, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", name, err)
-	}
-	if math.IsNaN(val) || math.IsInf(val, 0) {
-		return fmt.Errorf("parse %s: must be a finite number", name)
-	}
-	*target = val
-	return nil
-}
-
-func parseIntEnv(name string, target *int) error {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return nil
-	}
-	val, err := strconv.Atoi(raw)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", name, err)
-	}
-	*target = val
-	return nil
-}
-
-func parseDurationEnv(name string, target *time.Duration) error {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return nil
-	}
-	val, err := time.ParseDuration(raw)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", name, err)
-	}
-	*target = val
 	return nil
 }
