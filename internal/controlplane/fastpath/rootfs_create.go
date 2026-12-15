@@ -26,9 +26,6 @@ func (s *Server) CreateRootfsSandbox(ctx context.Context, in *pb.CreateRootfsSan
 	if in.GetCreate() == nil {
 		return nil, status.Error(codes.InvalidArgument, "create is required")
 	}
-	if in.GetArtifact() == nil && strings.TrimSpace(in.GetAffinitySnapshotName()) != "" {
-		return nil, status.Error(codes.InvalidArgument, "affinity_snapshot_name is only valid with artifact source")
-	}
 	req := proto.Clone(in.Create).(*pb.CreateSandboxRequest)
 	if err := s.validateCreateRequest(req); err != nil {
 		return nil, err
@@ -188,12 +185,7 @@ func (s *Server) resolveRootfsSource(ctx context.Context, req *pb.CreateSandboxR
 			!strings.HasPrefix(req.Image, ocitemplate.Prefix) && !strings.HasPrefix(req.Image, "s3://") {
 			native = req.Image
 		}
-		hint = createAffinityHint{
-			resolved:             false,
-			artifactManifestRef:  ref,
-			artifactDigest:       sum,
-			affinitySnapshotName: strings.TrimSpace(in.GetAffinitySnapshotName()),
-		}
+		hint = createAffinityHint{resolved: false}
 	default:
 		return "", nil, createAffinityHint{}, status.Error(codes.InvalidArgument, "snapshot_name, template_name, or artifact required")
 	}

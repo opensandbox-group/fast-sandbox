@@ -272,11 +272,6 @@ message CreateRootfsSandboxRequest {
   // Per-source defaults recorded by the authenticated gateway; resources on
   // create contain only the dimensions supplied by the caller.
   ComputeResourceProfile source_limits = 4;
-  // Optional SandboxSnapshot CR name used strictly as an opportunistic placement
-  // affinity hint (Required while Publishing, Preferred while Succeeded).
-  // Ignored if the CR is absent/expired, and excluded from intentHash so retries
-  // across CR expiration remain idempotent.
-  string affinity_snapshot_name = 6;
 }
 
 message CreateSandboxResponse {

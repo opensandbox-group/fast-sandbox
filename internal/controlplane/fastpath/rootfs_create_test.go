@@ -327,12 +327,11 @@ func TestCreateRootfsSandboxArtifactWithoutSnapshotCR(t *testing.T) {
 	require.Equal(t, getsBefore+1, getsAfter, "steady-state artifact create must only perform the Sandbox idempotency Get")
 	require.Equal(t, listsBefore, listsAfter, "steady-state artifact create must perform zero etcd Lists")
 
-	// 2. Single-dimension override inherits the omitted dimension; expired affinity_snapshot_name degrades silently.
+	// 2. Single-dimension override inherits the omitted dimension from source_limits.
 	reqSingle := &fastpathv2.CreateRootfsSandboxRequest{
-		Create:               createRequest("rootfs-art-single"),
-		Source:               artifactSrc,
-		SourceLimits:         sourceLimits,
-		AffinitySnapshotName: "expired-snapshot-cr",
+		Create:       createRequest("rootfs-art-single"),
+		Source:       artifactSrc,
+		SourceLimits: sourceLimits,
 	}
 	reqSingle.Create.Image = manifestRef
 	reqSingle.Create.Resources = &fastpathv2.SandboxResourceRequirements{Limits: &fastpathv2.ComputeResourceProfile{Memory: "2Gi"}}
@@ -419,8 +418,7 @@ func TestCreateRootfsSandboxArtifactIdempotentReplayAcrossCRExpiry(t *testing.T)
 				ArtifactDigest: " " + strings.ToUpper(digest) + " ",
 			},
 		},
-		SourceLimits:         &fastpathv2.ComputeResourceProfile{Cpu: "500m", Memory: "1Gi"},
-		AffinitySnapshotName: snap.Name,
+		SourceLimits: &fastpathv2.ComputeResourceProfile{Cpu: "500m", Memory: "1Gi"},
 	}
 	firstReq.Create.Image = manifestRef
 	firstReq.Create.Resources = &fastpathv2.SandboxResourceRequirements{Limits: &fastpathv2.ComputeResourceProfile{Memory: "2Gi"}}
@@ -434,17 +432,17 @@ func TestCreateRootfsSandboxArtifactIdempotentReplayAcrossCRExpiry(t *testing.T)
 	// Expire the SandboxSnapshot CR completely from etcd/cache.
 	require.NoError(t, k8sClient.Delete(t.Context(), snap))
 
-	// Retry after CR expiry without affinity_snapshot_name and with equivalent quantities.
-	replayNoHint := &fastpathv2.CreateRootfsSandboxRequest{
+	// Retry after CR expiry with equivalent quantity spellings remains idempotent.
+	replayReq := &fastpathv2.CreateRootfsSandboxRequest{
 		Create: createRequest("rootfs-art-replay"),
 		Source: &fastpathv2.CreateRootfsSandboxRequest_Artifact{
 			Artifact: &fastpathv2.RootfsArtifactSource{ManifestRef: manifestRef, ArtifactDigest: digest},
 		},
 		SourceLimits: &fastpathv2.ComputeResourceProfile{Cpu: "0.5", Memory: "1024Mi"},
 	}
-	replayNoHint.Create.Image = manifestRef
-	replayNoHint.Create.Resources = &fastpathv2.SandboxResourceRequirements{Limits: &fastpathv2.ComputeResourceProfile{Memory: "2048Mi"}}
-	replayResp, err := server.CreateRootfsSandbox(t.Context(), replayNoHint)
+	replayReq.Create.Image = manifestRef
+	replayReq.Create.Resources = &fastpathv2.SandboxResourceRequirements{Limits: &fastpathv2.ComputeResourceProfile{Memory: "2048Mi"}}
+	replayResp, err := server.CreateRootfsSandbox(t.Context(), replayReq)
 	require.NoError(t, err)
 	require.Equal(t, firstResp.GetSandbox().GetIdentity().GetUid(), replayResp.GetSandbox().GetIdentity().GetUid())
 
@@ -462,11 +460,11 @@ func TestCreateRootfsSandboxArtifactIdempotentReplayAcrossCRExpiry(t *testing.T)
 	require.Equal(t, codes.AlreadyExists, status.Code(err))
 }
 
-func TestCreateRootfsSandboxArtifactAffinityWatchLagAndSucceededSoftAffinity(t *testing.T) {
+func TestCreateRootfsSandboxArtifactAffinityRecentHotMapAndSucceededSoftAffinity(t *testing.T) {
 	digest := strings.Repeat("7", 64)
 	manifestRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + digest
 	pubSnap := &apiv1alpha2.SandboxSnapshot{
-		ObjectMeta: metav1.ObjectMeta{Name: "snap-lag-pub", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-lag-pub", Namespace: "default", UID: "snap-lag-uid"},
 		Status: apiv1alpha2.SandboxSnapshotStatus{
 			Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
 			Mode:            apiv1alpha2.SandboxSnapshotModeRootfsOnly,
@@ -480,7 +478,7 @@ func TestCreateRootfsSandboxArtifactAffinityWatchLagAndSucceededSoftAffinity(t *
 	var pool apiv1alpha2.SandboxPool
 	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
 
-	// Replace RouteCache with a lagging cache that has not observed pubSnap yet (multi-replica watch lag).
+	// Simulate RouteCache watch lag right after CreateSandboxSnapshot recorded pubSnap in recentSnapshots.
 	scheme := runtime.NewScheme()
 	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
 	laggingCache := fake.NewClientBuilder().WithScheme(scheme).
@@ -489,6 +487,7 @@ func TestCreateRootfsSandboxArtifactAffinityWatchLagAndSucceededSoftAffinity(t *
 		WithObjects(&pool).
 		Build()
 	server.RouteCache = laggingCache
+	server.recordPublishingSnapshot(pubSnap)
 
 	registerAffinityFastlet(t, registry, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true, fastletapi.CapabilityRootfsBootCreate)
 	registerAffinityFastlet(t, registry, &pool, "fastlet-b", "pod-b", "10.0.0.2", 8, 3, true, fastletapi.CapabilityRootfsBootCreate)
@@ -498,14 +497,13 @@ func TestCreateRootfsSandboxArtifactAffinityWatchLagAndSucceededSoftAffinity(t *
 		Source: &fastpathv2.CreateRootfsSandboxRequest_Artifact{
 			Artifact: &fastpathv2.RootfsArtifactSource{ManifestRef: manifestRef, ArtifactDigest: digest},
 		},
-		SourceLimits:         &fastpathv2.ComputeResourceProfile{Cpu: "500m", Memory: "1Gi"},
-		AffinitySnapshotName: pubSnap.Name,
+		SourceLimits: &fastpathv2.ComputeResourceProfile{Cpu: "500m", Memory: "1Gi"},
 	}
 	req.Create.Image = manifestRef
 	_, err := server.CreateRootfsSandbox(t.Context(), req)
 	require.NoError(t, err)
 	fastlet.mu.Lock()
-	require.Equal(t, []string{"10.0.0.2"}, fastlet.createIPs, "affinity_snapshot_name must rescue cross-replica Publishing watch lag")
+	require.Equal(t, []string{"10.0.0.2"}, fastlet.createIPs, "recentSnapshots hot map must enforce Publishing hard affinity on RouteCache lag")
 	require.True(t, fastlet.createRequests[0].Sandbox.LocalOnly)
 	fastlet.mu.Unlock()
 
@@ -517,7 +515,7 @@ func TestCreateRootfsSandboxArtifactAffinityWatchLagAndSucceededSoftAffinity(t *
 	require.Equal(t, assignment.PlacementAffinityModeRequired, pinned.Mode)
 	require.Equal(t, pubSnap.Name, pinned.SourceSnapshotName)
 
-	// Succeeded CR in RouteCache without affinity_snapshot_name applies Preferred affinity and falls back when full.
+	// Succeeded CR in RouteCache applies Preferred affinity and falls back when full.
 	doneDigest := strings.Repeat("8", 64)
 	doneRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + doneDigest
 	doneSnap := &apiv1alpha2.SandboxSnapshot{
@@ -600,19 +598,6 @@ func TestCreateRootfsSandboxArtifactValidationAndTerminatingFences(t *testing.T)
 			name: "missing-source",
 			buildReq: func() *fastpathv2.CreateRootfsSandboxRequest {
 				r := &fastpathv2.CreateRootfsSandboxRequest{Create: createRequest("rej-no-src"), SourceLimits: sourceLimits}
-				r.Create.Image = manifestRef
-				return r
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "affinity-hint-without-artifact",
-			buildReq: func() *fastpathv2.CreateRootfsSandboxRequest {
-				r := &fastpathv2.CreateRootfsSandboxRequest{
-					Create:               createRequest("rej-hint-snap"),
-					Source:               &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: "any"},
-					AffinitySnapshotName: "hint",
-				}
 				r.Create.Image = manifestRef
 				return r
 			},
@@ -708,22 +693,6 @@ func TestCreateRootfsSandboxArtifactValidationAndTerminatingFences(t *testing.T)
 			},
 			wantCode: codes.FailedPrecondition,
 		},
-		{
-			name: "terminating-non-retain-via-hint",
-			buildReq: func() *fastpathv2.CreateRootfsSandboxRequest {
-				r := &fastpathv2.CreateRootfsSandboxRequest{
-					Create: createRequest("rej-term-hint"),
-					Source: &fastpathv2.CreateRootfsSandboxRequest_Artifact{
-						Artifact: &fastpathv2.RootfsArtifactSource{ManifestRef: manifestRef, ArtifactDigest: digest},
-					},
-					SourceLimits:         sourceLimits,
-					AffinitySnapshotName: terminatingNonRetain.Name,
-				}
-				r.Create.Image = manifestRef
-				return r
-			},
-			wantCode: codes.FailedPrecondition,
-		},
 	}
 
 	for _, tc := range errorCases {
@@ -739,8 +708,7 @@ func TestCreateRootfsSandboxArtifactValidationAndTerminatingFences(t *testing.T)
 	require.Empty(t, fastlet.createRequests)
 	fastlet.mu.Unlock()
 
-	// Terminating Succeeded CR with retain-artifact=true (TTL/CR retirement) must allow artifact restore,
-	// and an unrelated affinity_snapshot_name must be ignored cleanly.
+	// Terminating Succeeded CR with retain-artifact=true (TTL/CR retirement) must allow artifact restore.
 	retainDigest := strings.Repeat("4", 64)
 	retainRef := ocitemplate.Prefix + "r.example/ns/repo@sha256:" + retainDigest
 	terminatingRetained := &apiv1alpha2.SandboxSnapshot{
@@ -762,17 +730,14 @@ func TestCreateRootfsSandboxArtifactValidationAndTerminatingFences(t *testing.T)
 	require.NoError(t, k8sRetain.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
 	registerAffinityFastlet(t, regRetain, &pool, "fastlet-a", "pod-a", "10.0.0.1", 8, 0, true, fastletapi.CapabilityRootfsBootCreate)
 
-	for i, hintName := range []string{"", terminatingRetained.Name, unrelatedFull.Name} {
-		reqOK := &fastpathv2.CreateRootfsSandboxRequest{
-			Create: createRequest(fmt.Sprintf("ok-retain-%d", i)),
-			Source: &fastpathv2.CreateRootfsSandboxRequest_Artifact{
-				Artifact: &fastpathv2.RootfsArtifactSource{ManifestRef: retainRef, ArtifactDigest: retainDigest},
-			},
-			SourceLimits:         sourceLimits,
-			AffinitySnapshotName: hintName,
-		}
-		reqOK.Create.Image = retainRef
-		_, err := serverRetain.CreateRootfsSandbox(t.Context(), reqOK)
-		require.NoError(t, err, "hint=%q", hintName)
+	reqOK := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("ok-retain"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_Artifact{
+			Artifact: &fastpathv2.RootfsArtifactSource{ManifestRef: retainRef, ArtifactDigest: retainDigest},
+		},
+		SourceLimits: sourceLimits,
 	}
+	reqOK.Create.Image = retainRef
+	_, err := serverRetain.CreateRootfsSandbox(t.Context(), reqOK)
+	require.NoError(t, err)
 }

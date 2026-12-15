@@ -1713,14 +1713,9 @@ type CreateRootfsSandboxRequest struct {
 	Source isCreateRootfsSandboxRequest_Source `protobuf_oneof:"source"`
 	// Per-source defaults recorded by the authenticated gateway; resources on
 	// create contain only the dimensions supplied by the caller.
-	SourceLimits *ComputeResourceProfile `protobuf:"bytes,4,opt,name=source_limits,json=sourceLimits,proto3" json:"source_limits,omitempty"`
-	// Optional SandboxSnapshot CR name used strictly as an opportunistic placement
-	// affinity hint (Required while Publishing, Preferred while Succeeded).
-	// Ignored if the CR is absent/expired, and excluded from intentHash so retries
-	// across CR expiration remain idempotent.
-	AffinitySnapshotName string `protobuf:"bytes,6,opt,name=affinity_snapshot_name,json=affinitySnapshotName,proto3" json:"affinity_snapshot_name,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	SourceLimits  *ComputeResourceProfile `protobuf:"bytes,4,opt,name=source_limits,json=sourceLimits,proto3" json:"source_limits,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateRootfsSandboxRequest) Reset() {
@@ -1799,13 +1794,6 @@ func (x *CreateRootfsSandboxRequest) GetSourceLimits() *ComputeResourceProfile {
 		return x.SourceLimits
 	}
 	return nil
-}
-
-func (x *CreateRootfsSandboxRequest) GetAffinitySnapshotName() string {
-	if x != nil {
-		return x.AffinitySnapshotName
-	}
-	return ""
 }
 
 type isCreateRootfsSandboxRequest_Source interface {
@@ -4872,14 +4860,13 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"b\n" +
 	"\x14RootfsArtifactSource\x12!\n" +
 	"\fmanifest_ref\x18\x01 \x01(\tR\vmanifestRef\x12'\n" +
-	"\x0fartifact_digest\x18\x02 \x01(\tR\x0eartifactDigest\"\xf0\x02\n" +
+	"\x0fartifact_digest\x18\x02 \x01(\tR\x0eartifactDigest\"\xba\x02\n" +
 	"\x1aCreateRootfsSandboxRequest\x129\n" +
 	"\x06create\x18\x01 \x01(\v2!.fastpath.v2.CreateSandboxRequestR\x06create\x12%\n" +
 	"\rsnapshot_name\x18\x02 \x01(\tH\x00R\fsnapshotName\x12%\n" +
 	"\rtemplate_name\x18\x03 \x01(\tH\x00R\ftemplateName\x12?\n" +
 	"\bartifact\x18\x05 \x01(\v2!.fastpath.v2.RootfsArtifactSourceH\x00R\bartifact\x12H\n" +
-	"\rsource_limits\x18\x04 \x01(\v2#.fastpath.v2.ComputeResourceProfileR\fsourceLimits\x124\n" +
-	"\x16affinity_snapshot_name\x18\x06 \x01(\tR\x14affinitySnapshotNameB\b\n" +
+	"\rsource_limits\x18\x04 \x01(\v2#.fastpath.v2.ComputeResourceProfileR\fsourceLimitsB\b\n" +
 	"\x06source\"\xaa\x01\n" +
 	"\x15CreateSandboxResponse\x122\n" +
 	"\asandbox\x18\x01 \x01(\v2\x18.fastpath.v2.SandboxInfoR\asandbox\x12\x1e\n" +
