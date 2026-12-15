@@ -262,8 +262,7 @@ kubectl patch sandbox my-sandbox -n default --type=merge \
   -p '{"spec":{"state":"Running","expireTime":"2026-12-30T00:00:00Z"}}'
 ```
 
-**Snapshot** — create the object (name = idempotency key, spec is
-CEL-immutable) and watch the phase:
+**Snapshot** — create the object (name = idempotency key; spec is immutable by convention) and watch the phase:
 
 ```yaml
 apiVersion: sandbox.fast.io/v1alpha2
@@ -385,7 +384,7 @@ Behavioral changes for callers and operators to account for:
 
 - **Wire compatibility**: new protobuf fields are strictly additive, so older SDKs and `fastctl` clients continue to work without an immediate client upgrade.
 - **Omitted resume deadline**: calling `ResumeSandbox` without `expires_at_unix_seconds` on a Sandbox that previously had a finite `expireTime` now assigns a fresh `now + --default-resume-timeout` (default `30m`) instead of preserving the pre-pause remaining TTL. Callers that need longer post-resume lifetimes should pass `expires_at_unix_seconds` on `ResumeSandbox` or raise `--default-resume-timeout`.
-- **No `expireTime` edits while paused**: `UpdateSandbox(expires_at_unix_seconds)` and Kubernetes spec patches modifying `spec.expireTime` while `spec.state=Paused` are now rejected (`FailedPrecondition` / CRD CEL). Replace two-step "renew then resume" flows with a single `ResumeSandbox(..., expires_at_unix_seconds=...)` call.
+- **No `expireTime` edits while paused**: `UpdateSandbox(expires_at_unix_seconds)` while `spec.state=Paused` is rejected with `FailedPrecondition` (CRDs ship without CEL for Kubernetes 1.22+ compatibility, so direct Kubernetes spec patches are not rejected at the API server; do not patch `spec.expireTime` while paused). Replace two-step "renew then resume" flows with a single `ResumeSandbox(..., expires_at_unix_seconds=...)` call.
 - **Paused observation**: `GetSandbox` reports `expires_at_unix_seconds = 0` while `Pausing`/`Publishing`/`Paused` and surfaces the paused deadline in `paused_expires_at_unix_seconds`. Do not interpret `expires_at_unix_seconds == 0` on a paused Sandbox as unlimited runtime expiry.
 - **Terminal paused expiration**: once a paused Sandbox expires due to retention, extending `spec.expireTime` or declaratively patching `spec.state=Running` cannot revive it; set a newer `spec.resetRevision` to start a fresh instance.
 - **Direct CRD enforcement of `--max-paused-retention`**: FastPath `CreateSandbox` rejects `Unlimited` or durations exceeding `--max-paused-retention` with `InvalidArgument`; direct Kubernetes CRD creates (or existing CRs if the cap is later lowered) are clamped to `--max-paused-retention` at enforcement time so paused checkpoints never outlive the cluster cap.

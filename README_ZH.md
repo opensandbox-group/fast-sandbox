@@ -198,6 +198,9 @@ OverlayBD 按需加载当前通过主机侧的 [`fsb-vm` 路径](docs/guides/fsb
 提供；OpenSandbox/Kubernetes 集成使用完整缓存的 native 快照产物。
 
 - 当前 CRD 和 Fast-Path API 版本为 `v1alpha2`，仍处于 alpha 阶段。
+- 最低兼容 Kubernetes v1.22+：CRD 刻意不使用 CEL（`x-kubernetes-validations`），
+  以保持对 1.22+（`< 1.25`）集群 API Server 的兼容性；跨字段校验与不可变约束由
+  Fast-Path 与 Controller 在 Go 侧实现。
 - Firecracker 需要兼容的 KVM 主机和快照产物；直接运行时需要支持 reflink 的 XFS
   状态目录。
 - Firecracker Sandbox 使用已发布的快照产物；OCI 镜像需要先通过 `SandboxTemplate`

@@ -233,6 +233,10 @@ OverlayBD on-demand loading currently uses the host-side
 integration uses fully cached native snapshot artifacts.
 
 - The CRD and Fast-Path API version is `v1alpha2` and is still alpha.
+- Kubernetes compatibility floor is v1.22+: CRDs intentionally ship without CEL
+  (`x-kubernetes-validations`) so older API servers (< 1.25) can load them;
+  cross-field and immutability rules are enforced in Go by Fast-Path and the
+  controllers rather than API-server CEL.
 - Firecracker requires compatible KVM hosts and snapshot artifacts; the direct
   runtime requires an XFS state directory with reflink support.
 - Firecracker Sandboxes consume published snapshots. Prepare an OCI image with

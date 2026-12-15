@@ -282,6 +282,40 @@ func TestEffectivePausedRetentionClampsDirectCRDPoliciesToClusterMax(t *testing.
 	require.Equal(t, now.Add(7*24*time.Hour), pausedExp.Time)
 }
 
+func TestEffectivePausedRetentionNormalizesMalformedDirectCRDPolicies(t *testing.T) {
+	cfg := RetentionConfig{
+		DefaultPausedRetention:    24 * time.Hour,
+		DefaultPausedRetentionSet: true,
+	}
+
+	// Duration mode with missing or non-positive duration falls back to cluster default.
+	for _, policy := range []*apiv1alpha2.PausedRetentionPolicy{
+		{Mode: apiv1alpha2.PausedRetentionModeDuration},
+		{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: 0}},
+		{Mode: apiv1alpha2.PausedRetentionModeDuration, Duration: &metav1.Duration{Duration: -time.Minute}},
+		{Mode: apiv1alpha2.PausedRetentionMode("Invalid")},
+	} {
+		sb := &apiv1alpha2.Sandbox{Spec: apiv1alpha2.SandboxSpec{PausedRetention: policy}}
+		eff := EffectivePausedRetention(sb, cfg)
+		require.Equal(t, apiv1alpha2.PausedRetentionModeDuration, eff.Mode)
+		require.NotNil(t, eff.Duration)
+		require.Equal(t, 24*time.Hour, eff.Duration.Duration)
+	}
+
+	// Unlimited mode with stray duration ignores the duration.
+	sb := &apiv1alpha2.Sandbox{
+		Spec: apiv1alpha2.SandboxSpec{
+			PausedRetention: &apiv1alpha2.PausedRetentionPolicy{
+				Mode:     apiv1alpha2.PausedRetentionModeUnlimited,
+				Duration: &metav1.Duration{Duration: 10 * time.Minute},
+			},
+		},
+	}
+	eff := EffectivePausedRetention(sb, cfg)
+	require.Equal(t, apiv1alpha2.PausedRetentionModeUnlimited, eff.Mode)
+	require.Nil(t, eff.Duration)
+}
+
 func TestLoweredMaxPausedRetentionCapsPersistedPauseDeadlines(t *testing.T) {
 	now := time.Date(2026, time.December, 10, 18, 0, 0, 0, time.UTC)
 	uncapped := RetentionConfig{

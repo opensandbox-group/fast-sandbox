@@ -155,14 +155,23 @@ func ResolvePausedRetention(requested *apiv1alpha2.PausedRetentionPolicy, cfg Re
 }
 
 // EffectivePausedRetention returns the paused-retention policy enforced for
-// sandbox, falling back to the cluster default when omitted and clamping to
-// MaxPausedRetention when configured (protecting against direct CRD creates or
-// tightened cluster caps).
+// sandbox, falling back to the cluster default when omitted or malformed on a
+// direct CRD write (CRDs ship without CEL for Kubernetes 1.22+ compatibility)
+// and clamping to MaxPausedRetention when configured.
 func EffectivePausedRetention(sandbox *apiv1alpha2.Sandbox, cfg RetentionConfig) *apiv1alpha2.PausedRetentionPolicy {
 	var policy *apiv1alpha2.PausedRetentionPolicy
 	if sandbox != nil && sandbox.Spec.PausedRetention != nil {
-		policy = sandbox.Spec.PausedRetention.DeepCopy()
-	} else {
+		raw := sandbox.Spec.PausedRetention
+		switch raw.Mode {
+		case apiv1alpha2.PausedRetentionModeDuration:
+			if raw.Duration != nil && raw.Duration.Duration > 0 {
+				policy = raw.DeepCopy()
+			}
+		case apiv1alpha2.PausedRetentionModeUnlimited:
+			policy = &apiv1alpha2.PausedRetentionPolicy{Mode: apiv1alpha2.PausedRetentionModeUnlimited}
+		}
+	}
+	if policy == nil {
 		policy = cfg.DefaultPausedRetentionPolicy()
 	}
 	return clampPausedRetention(policy, cfg)

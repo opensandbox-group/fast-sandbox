@@ -5681,7 +5681,7 @@ pause_on_error() {
 
 # --- verify-pause-retention ----------------------------------------------------------------------
 # Verifies issue #381 dual-clock paused retention end to end on Firecracker:
-#   1. Default 90d materialization, CRD CEL duration equivalence/immutability,
+#   1. Default 90d materialization, declarative 24h pausedRetention,
 #      and Unlimited mode.
 #   2. Core normal path: create with short runtime TTL -> write guest marker ->
 #      Pause (runtime TTL suspended) -> wait past original runtime TTL +
@@ -5693,7 +5693,7 @@ pause_on_error() {
 #   4. Paused retention expiry transitions to Stopped/Expired and blocks Resume.
 PAUSE_RETENTION_SANDBOXES=(
 	e2e-ret-default
-	e2e-ret-cel-24h
+	e2e-ret-decl-24h
 	e2e-ret-unlimited
 	e2e-ret-cross
 	e2e-ret-repause
@@ -5819,9 +5819,9 @@ pause_retention_env_up() {
 	pass "pause-retention environment ready"
 }
 
-pause_retention_defaults_and_cel() {
+pause_retention_defaults_and_declarative() {
 	pause_retention_cleanup_sandbox e2e-ret-default
-	pause_retention_cleanup_sandbox e2e-ret-cel-24h
+	pause_retention_cleanup_sandbox e2e-ret-decl-24h
 	pause_retention_cleanup_sandbox e2e-ret-unlimited
 
 	# 1. Default 90d materialization when --paused-retention is omitted.
@@ -5838,12 +5838,12 @@ pause_retention_defaults_and_cel() {
 	pause_retention_cleanup_sandbox e2e-ret-default
 	pass "default pausedRetention materialized to 90d (2160h0m0s / 7776000s)"
 
-	# 2. Declarative 24h duration equivalence & immutability CEL checks.
+	# 2. Declarative 24h pausedRetention creation and duration serialization.
 	kubectl apply -f - >/dev/null <<EOF
 apiVersion: sandbox.fast.io/v1alpha2
 kind: Sandbox
 metadata:
-  name: e2e-ret-cel-24h
+  name: e2e-ret-decl-24h
   namespace: $NS
 spec:
   image: "$SBX_IMAGE"
@@ -5852,18 +5852,11 @@ spec:
     mode: Duration
     duration: 24h
 EOF
-	pause_retention_wait_state e2e-ret-cel-24h Ready 180
-	[[ "$(kubectl_get sandbox/e2e-ret-cel-24h '{.spec.pausedRetention.duration}')" == "24h0m0s" ]] \
+	pause_retention_wait_state e2e-ret-decl-24h Ready 180
+	[[ "$(kubectl_get sandbox/e2e-ret-decl-24h '{.spec.pausedRetention.duration}')" == "24h0m0s" ]] \
 		|| fail "declarative 24h sandbox did not serialize to 24h0m0s"
-	kubectl -n "$NS" patch sandbox e2e-ret-cel-24h --type=merge \
-		-p '{"spec":{"pausedRetention":{"mode":"Duration","duration":"1440m"}}}' >/dev/null
-	local out rc=0
-	out="$(kubectl -n "$NS" patch sandbox e2e-ret-cel-24h --type=merge \
-		-p '{"spec":{"pausedRetention":{"mode":"Duration","duration":"25h"}}}' 2>&1)" || rc=$?
-	[[ "$rc" -ne 0 ]] && grep -qi "immutable" <<<"$out" \
-		|| fail "CEL did not reject mutated pausedRetention duration: $out"
-	pause_retention_cleanup_sandbox e2e-ret-cel-24h
-	pass "CRD CEL accepts equivalent 24h/24h0m0s/1440m and rejects 25h mutation"
+	pause_retention_cleanup_sandbox e2e-ret-decl-24h
+	pass "declarative 24h pausedRetention accepted and serialized to 24h0m0s"
 
 	# 3. Unlimited mode pause clears runtime deadline and sets no pausedExpireTime.
 	fastctl run e2e-ret-unlimited --image "$SBX_IMAGE" --pool "$SBX_POOL" \
@@ -5911,12 +5904,9 @@ pause_retention_cross_expiry_and_new_ttl() {
 	jq -e '(.sandbox.expires_at_unix_seconds // 0 | tonumber) == 0 and (.sandbox.paused_expires_at_unix_seconds // 0 | tonumber) > 0' <<<"$paused_json" >/dev/null \
 		|| fail "paused SandboxInfo deadlines invalid: $paused_json"
 
-	# Fences: neither FastPath UpdateSandbox nor direct kubectl patch may mutate expireTime while Paused.
+	# Fence: FastPath UpdateSandbox must reject expireTime mutations while Paused.
 	rc=0; out="$(fastctl update e2e-ret-cross --expire-time $(( $(date +%s) + 600 )) 2>&1)" || rc=$?
 	[[ "$rc" -ne 0 ]] || fail "UpdateSandbox(expire-time) succeeded while Paused"
-	rc=0; out="$(kubectl -n "$NS" patch sandbox e2e-ret-cross --type=merge -p '{"spec":{"expireTime":"2030-01-01T00:00:00Z"}}' 2>&1)" || rc=$?
-	[[ "$rc" -ne 0 ]] && grep -qi "Paused" <<<"$out" \
-		|| fail "CEL did not reject spec.expireTime patch while Paused: $out"
 
 	# Wait past original runtime TTL AND restart controller to prove old TTL does not fire.
 	local wait_past=$(( orig_expire + 6 - $(date +%s) ))
@@ -6056,7 +6046,7 @@ verify_pause_retention() {
 	run_stage "pause-retention 1: images + store credentials" pause_retention_env_up
 	port_forward_up
 	resolve_daemon_up
-	run_stage "pause-retention 2: default 90d, CRD CEL, Unlimited mode" pause_retention_defaults_and_cel
+	run_stage "pause-retention 2: default 90d, declarative 24h, Unlimited mode" pause_retention_defaults_and_declarative
 	pause_retention_prune_store || true
 	run_stage "pause-retention 3: pause suspends TTL -> resume sets new TTL -> new TTL fires" pause_retention_cross_expiry_and_new_ttl
 	pause_retention_prune_store || true
@@ -6252,7 +6242,7 @@ usage: integration-env.sh [--cleanup|--auto-clean] {up|down|status|verify|verify
            opensandbox/egress:latest in local docker like verify-snapshot)
   verify-pause-retention
            dual-clock paused retention E2E (issue #381): default 90d
-           materialization, CRD CEL duration equivalence/immutability,
+           materialization, declarative 24h pausedRetention,
            Unlimited mode, Pause suspending runtime TTL across original
            expiry + controller restart, Resume committing a new short TTL
            and verifying the new TTL fires to Stopped/Expired, re-pause

@@ -317,7 +317,7 @@ for the end-to-end workflow, artifact layout, and consumption contract.
 SandboxSnapshot is a one-shot live checkpoint of a running Sandbox: the
 Firecracker driver pauses the VM, dumps the artifact set, resumes, and
 publishes it to the artifact store in the SandboxTemplate layout, addressable
-under `spec.templateName`. The spec is immutable (CEL-enforced).
+under `spec.templateName`. The spec is immutable by convention (CRDs ship without CEL for Kubernetes 1.22+ compatibility).
 
 ```yaml
 apiVersion: sandbox.fast.io/v1alpha2
