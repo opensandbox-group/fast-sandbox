@@ -723,8 +723,16 @@ func (s *Server) DeleteSandboxSnapshot(ctx context.Context, request *fastpathv2.
 		return nil, status.Errorf(codes.Aborted, "SandboxSnapshot UID changed: expected %s, current %s", request.Snapshot.ExpectedUid, snapshot.UID)
 	}
 	uid := snapshot.UID
-	if request.RetainArtifact && snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] != assignment.SnapshotRetainArtifactTrue {
-		if err := s.markSnapshotRetainArtifact(ctx, key, uid); err != nil {
+	hasRetainAnnotation := snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue
+	if request.RetainArtifact && !hasRetainAnnotation {
+		if err := s.setSnapshotRetainArtifact(ctx, key, uid, true); err != nil {
+			return nil, err
+		}
+	} else if !request.RetainArtifact && snapshot.DeletionTimestamp.IsZero() && hasRetainAnnotation {
+		// Clear any stale retain-artifact annotation left behind by an interrupted
+		// non-atomic TTL update so an explicit retain_artifact=false delete still
+		// cleans up the remote OCI manifest.
+		if err := s.setSnapshotRetainArtifact(ctx, key, uid, false); err != nil {
 			return nil, err
 		}
 	}
@@ -736,7 +744,7 @@ func (s *Server) DeleteSandboxSnapshot(ctx context.Context, request *fastpathv2.
 	return &fastpathv2.DeleteSandboxSnapshotResponse{}, nil
 }
 
-func (s *Server) markSnapshotRetainArtifact(ctx context.Context, key client.ObjectKey, uid types.UID) error {
+func (s *Server) setSnapshotRetainArtifact(ctx context.Context, key client.ObjectKey, uid types.UID, retain bool) error {
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current apiv1alpha2.SandboxSnapshot
 		if err := s.K8sClient.Get(ctx, key, &current); err != nil {
@@ -745,13 +753,21 @@ func (s *Server) markSnapshotRetainArtifact(ctx context.Context, key client.Obje
 		if uid != "" && current.UID != uid {
 			return status.Errorf(codes.Aborted, "SandboxSnapshot UID changed: expected %s, current %s", uid, current.UID)
 		}
-		if !current.DeletionTimestamp.IsZero() || current.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
+		if !current.DeletionTimestamp.IsZero() {
 			return nil
 		}
-		if current.Annotations == nil {
-			current.Annotations = map[string]string{}
+		currentlyRetained := current.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue
+		if retain == currentlyRetained {
+			return nil
 		}
-		current.Annotations[assignment.AnnotationSnapshotRetainArtifact] = assignment.SnapshotRetainArtifactTrue
+		if retain {
+			if current.Annotations == nil {
+				current.Annotations = map[string]string{}
+			}
+			current.Annotations[assignment.AnnotationSnapshotRetainArtifact] = assignment.SnapshotRetainArtifactTrue
+		} else {
+			delete(current.Annotations, assignment.AnnotationSnapshotRetainArtifact)
+		}
 		return s.K8sClient.Update(ctx, &current)
 	})
 	if err == nil {
@@ -790,10 +806,14 @@ func (s *Server) DeleteSnapshotManifest(ctx context.Context, request *fastpathv2
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		case errors.Is(err, reconciler.ErrInvalidSnapshotManifestDelete):
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		case errors.Is(err, ocitemplate.ErrManifestOwnershipMismatch):
+			klog.FromContext(ctx).Info("snapshot manifest deletion rejected due to manifest ownership mismatch",
+				"namespace", input.Namespace, "pool", input.PoolRef, "manifestRef", input.ManifestRef, "err", err.Error())
+			return nil, status.Error(codes.FailedPrecondition, "manifest does not match a deletable snapshot publication target")
 		case apierrors.IsNotFound(err):
-			klog.FromContext(ctx).Info("snapshot manifest deletion missing pool registry credentials",
+			klog.FromContext(ctx).Info("snapshot manifest deletion missing pool or registry credentials",
 				"namespace", input.Namespace, "pool", input.PoolRef, "err", err.Error())
-			return nil, status.Error(codes.FailedPrecondition, "pool registry credentials not found")
+			return nil, status.Error(codes.FailedPrecondition, "pool or registry credentials not found")
 		case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err):
 			klog.FromContext(ctx).Error(err, "snapshot manifest deletion denied by Kubernetes API",
 				"namespace", input.Namespace, "pool", input.PoolRef)

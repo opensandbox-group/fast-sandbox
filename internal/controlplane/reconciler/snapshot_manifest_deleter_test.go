@@ -16,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
@@ -32,6 +33,16 @@ func newSnapshotDeleterTestScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
+func testSandboxPool(namespace, poolName string) *apiv1alpha2.SandboxPool {
+	return &apiv1alpha2.SandboxPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      poolName,
+			UID:       types.UID("pool-uid-" + poolName),
+		},
+	}
+}
+
 func compiledRegistrySecretForTest(t *testing.T, namespace, poolName string) *corev1.Secret {
 	t.Helper()
 	compiled, err := registryconfig.NewCompiled([]registryconfig.Credential{{
@@ -45,8 +56,18 @@ func compiledRegistrySecretForTest(t *testing.T, namespace, poolName string) *co
 	payload, err := json.Marshal(compiled)
 	require.NoError(t, err)
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: registrySecretName(poolName)},
-		Data:       map[string][]byte{registryconfig.SecretKey: payload},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      registrySecretName(poolName),
+			Labels:    map[string]string{poolLabelKey: poolName, "fast-sandbox.io/registry-config": "compiled"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: apiv1alpha2.GroupVersion.String(),
+				Kind:       "SandboxPool",
+				Name:       poolName,
+				UID:        types.UID("pool-uid-" + poolName),
+			}},
+		},
+		Data: map[string][]byte{registryconfig.SecretKey: payload},
 	}
 }
 
@@ -78,7 +99,7 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), deletingSB).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), deletingSB).
 			Build()
 
 		deleteCalls := 0
@@ -112,7 +133,7 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), childSnap).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), childSnap).
 			Build()
 
 		deleter := &SnapshotManifestDeleter{
@@ -134,14 +155,14 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a")).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a")).
 			Build()
 		liveSB := &apiv1alpha2.Sandbox{
 			ObjectMeta: metav1.ObjectMeta{Name: "sb-just-created", Namespace: "default"},
 			Spec:       apiv1alpha2.SandboxSpec{Image: manifestRef, PoolRef: "pool-a"},
 		}
 		durable := fake.NewClientBuilder().WithScheme(scheme).
-			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), liveSB).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), liveSB).
 			Build()
 
 		deleter := &SnapshotManifestDeleter{
@@ -178,7 +199,7 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), ownerSnap, childDone).
+			WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), ownerSnap, childDone).
 			Build()
 
 		var capturedUser, capturedPass, capturedRef, capturedID string
@@ -219,7 +240,7 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-			WithObjects(scopedSecret).
+			WithObjects(testSandboxPool("default", "pool-scoped"), scopedSecret).
 			Build()
 		deleter := &SnapshotManifestDeleter{
 			Client:        k8sClient,
@@ -289,7 +310,7 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 			WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 			WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-			WithObjects(secret).
+			WithObjects(testSandboxPool("default", "pool-explicit"), secret).
 			Build()
 
 		deleteCalls := 0
@@ -354,7 +375,7 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 					WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 					WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 					WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-					WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), tc.sb).
+					WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), tc.sb).
 					Build()
 				deleter := &SnapshotManifestDeleter{
 					Client:        k8sClient,
@@ -368,6 +389,58 @@ func TestSnapshotManifestDeleterActiveConsumerProtection(t *testing.T) {
 				require.ErrorIs(t, err, ErrSnapshotManifestInUse)
 			})
 		}
+	})
+
+	t.Run("verifies SandboxPool existence before reading Secret and enforces Secret ownership", func(t *testing.T) {
+		secretReads := 0
+		orphanSecret := compiledRegistrySecretForTest(t, "default", "no-such-pool")
+		noPoolClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(orphanSecret).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Secret); ok {
+						secretReads++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		deleter := &SnapshotManifestDeleter{
+			Client:        noPoolClient,
+			DurableReader: noPoolClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must not run when SandboxPool does not exist")
+				return nil
+			},
+		}
+		err := deleter.DeleteManifest(t.Context(), DeleteSnapshotManifestInput{
+			Namespace:   "default",
+			PoolRef:     "no-such-pool",
+			ManifestRef: manifestRef,
+			SnapshotID:  "snap-no-pool",
+		})
+		require.True(t, apierrors.IsNotFound(err))
+		require.Zero(t, secretReads, "Secret must never be read when target SandboxPool does not exist")
+
+		foreignSecret := compiledRegistrySecretForTest(t, "default", "pool-a")
+		foreignSecret.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "apps/v1",
+			Kind:       "Deployment",
+			Name:       "unrelated-app",
+			UID:        types.UID("deploy-uid"),
+		}}
+		foreignClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(testSandboxPool("default", "pool-a"), foreignSecret).
+			Build()
+		foreignDeleter := &SnapshotManifestDeleter{
+			Client:        foreignClient,
+			DurableReader: foreignClient,
+			DeletePair: func(context.Context, string, string, ocitemplate.CredentialFunc, ...ocitemplate.RepositoryOption) error {
+				t.Fatal("DeletePair must not run for Secret not owned by SandboxPool")
+				return nil
+			},
+		}
+		err = foreignDeleter.DeleteManifest(t.Context(), input)
+		require.ErrorIs(t, err, ErrInvalidSnapshotManifestDelete)
 	})
 }
 
@@ -408,7 +481,7 @@ func TestSandboxSnapshotReconcilerTerminalTTLDefaultRetainsManifest(t *testing.T
 		WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), snap, activeSB).
+		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), snap, activeSB).
 		Build()
 
 	deleteCalls := 0
@@ -482,7 +555,7 @@ func TestSandboxSnapshotReconcilerDeletionHoldsUntilConsumersClear(t *testing.T)
 		WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), snap, activeSB).
+		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), snap, activeSB).
 		Build()
 
 	deleteCalls := 0
@@ -555,7 +628,7 @@ func TestSandboxSnapshotReconcilerTTLWithDeleteManifestEnabled(t *testing.T) {
 		WithIndex(&apiv1alpha2.Sandbox{}, SandboxImageIndex, SandboxImageIndexValues).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotSourceImageIndex, SnapshotSourceImageIndexValues).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, SnapshotManifestRefIndex, SnapshotManifestRefIndexValues).
-		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), snap).
+		WithObjects(compiledRegistrySecretForTest(t, "default", "pool-a"), testSandboxPool("default", "pool-a"), snap).
 		Build()
 
 	deleteCalls := 0

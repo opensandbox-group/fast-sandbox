@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -72,9 +73,9 @@ type DeleteSnapshotManifestInput struct {
 // DeletePairFunc abstracts ocitemplate.DeletePair for unit tests.
 type DeletePairFunc func(ctx context.Context, reference, id string, credentials ocitemplate.CredentialFunc, options ...ocitemplate.RepositoryOption) error
 
-// SnapshotManifestDeleter safely deletes published OCI snapshot manifests on
-// the controller side (holding registry Secret access) after verifying that no
-// live Sandbox or in-flight snapshot still depends on the manifest.
+// SnapshotManifestDeleter safely deletes published OCI snapshot manifests
+// after verifying SandboxPool registry Secret ownership, allowlist matching,
+// and the absence of active Sandbox or in-flight snapshot consumers.
 type SnapshotManifestDeleter struct {
 	Client               client.Client
 	DurableReader        client.Reader
@@ -254,15 +255,23 @@ func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw Delete
 		return err
 	}
 	defer releaseSlot()
-	// Load and validate Pool registry allowlist before consumer scans or any
-	// outbound network request so arbitrary caller-supplied hosts/repos cannot
-	// trigger SSRF from the Secret-privileged controller.
+	// Verify the target SandboxPool exists before reading <pool>-registry so
+	// callers cannot probe arbitrary Secrets in namespaces without a matching
+	// SandboxPool, then enforce the Pool's compiled registry allowlist before
+	// consumer scans or any outbound network request.
 	secretReader := d.DurableReader
 	if secretReader == nil {
 		secretReader = d.Client
 	}
+	pool, err := d.lookupPool(ctx, client.ObjectKey{Namespace: input.Namespace, Name: input.PoolRef})
+	if err != nil {
+		return err
+	}
 	var secret corev1.Secret
 	if err := secretReader.Get(ctx, client.ObjectKey{Namespace: input.Namespace, Name: registrySecretName(input.PoolRef)}, &secret); err != nil {
+		return err
+	}
+	if err := validatePoolRegistrySecret(pool, &secret); err != nil {
 		return err
 	}
 	compiled, err := registryconfig.ParseCompiled(secret.Data[registryconfig.SecretKey])
@@ -295,6 +304,43 @@ func (d *SnapshotManifestDeleter) DeleteManifest(ctx context.Context, raw Delete
 		deleteFn = ocitemplate.DeletePair
 	}
 	return deleteFn(ctx, input.ManifestRef, input.SnapshotID, credentials, deleteOptions...)
+}
+
+func (d *SnapshotManifestDeleter) lookupPool(ctx context.Context, key client.ObjectKey) (*apiv1alpha2.SandboxPool, error) {
+	if d.Client != nil {
+		var cached apiv1alpha2.SandboxPool
+		err := d.Client.Get(ctx, key, &cached)
+		if err == nil {
+			return &cached, nil
+		}
+		if !apierrors.IsNotFound(err) || d.DurableReader == nil {
+			return nil, err
+		}
+	}
+	var pool apiv1alpha2.SandboxPool
+	if err := d.DurableReader.Get(ctx, key, &pool); err != nil {
+		return nil, err
+	}
+	return &pool, nil
+}
+
+func validatePoolRegistrySecret(pool *apiv1alpha2.SandboxPool, secret *corev1.Secret) error {
+	if poolLabel := secret.Labels[poolLabelKey]; poolLabel != "" && poolLabel != pool.Name {
+		return fmt.Errorf("%w: registry Secret %q does not belong to SandboxPool %q", ErrInvalidSnapshotManifestDelete, secret.Name, pool.Name)
+	}
+	if len(secret.OwnerReferences) > 0 {
+		ownedByPool := false
+		for _, owner := range secret.OwnerReferences {
+			if owner.Kind == "SandboxPool" && owner.Name == pool.Name && (pool.UID == "" || owner.UID == "" || owner.UID == pool.UID) {
+				ownedByPool = true
+				break
+			}
+		}
+		if !ownedByPool {
+			return fmt.Errorf("%w: registry Secret %q is not owned by SandboxPool %q", ErrInvalidSnapshotManifestDelete, secret.Name, pool.Name)
+		}
+	}
+	return nil
 }
 
 // CheckActiveConsumers fails closed with SnapshotManifestInUseError if any

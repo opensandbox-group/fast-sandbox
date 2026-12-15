@@ -31,6 +31,14 @@ const (
 	AnnotationSnapfilesBaseLayers = "io.fast-sandbox.snapfiles.base-layers"
 )
 
+var ErrManifestOwnershipMismatch = errors.New("refusing to delete manifest")
+
+func hasCheckpointOwnerAnnotations(annotations map[string]string) bool {
+	return annotations[AnnotationCheckpointID] != "" ||
+		annotations[AnnotationSandboxUID] != "" ||
+		annotations[AnnotationNamespace] != ""
+}
+
 // validatePairID validates both derived tag names, including the registry tag length
 // limit. It is a tag component, never a repository path or a digest.
 func validatePairID(id string) error {
@@ -173,35 +181,18 @@ func DeletePair(ctx context.Context, reference, id string, credentials Credentia
 	// deletion must always enter through the <id>_snapfiles publication digest
 	// (never the <id>_rootfs half directly).
 	if snapManifest.Annotations[AnnotationTemplateID] != id {
-		return fmt.Errorf("refusing to delete manifest %s: snapshot pair ID mismatch", snapDesc.Digest)
+		return fmt.Errorf("%w %s: snapshot pair ID mismatch", ErrManifestOwnershipMismatch, snapDesc.Digest)
 	}
 	if err := verifySnapfilesPublicationTarget(ctx, repo, id, snapDesc); err != nil {
 		return err
 	}
 	var targets []oci.Descriptor
-	if rootDesc, err := repo.Resolve(ctx, id+"_rootfs"); err == nil {
-		if rootDesc.Digest == snapDesc.Digest {
-			return fmt.Errorf("refusing to delete manifest %s: reference is %s_rootfs instead of %s_snapfiles publication digest", snapDesc.Digest, id, id)
-		}
-		raw, err := fetchSmall(ctx, repo, rootDesc)
-		if err != nil && !errors.Is(err, errdef.ErrNotFound) {
-			return err
-		}
-		if err == nil {
-			var manifest oci.Manifest
-			if err := json.Unmarshal(raw, &manifest); err != nil {
-				return err
-			}
-			if manifest.Annotations[AnnotationTemplateID] != id {
-				return fmt.Errorf("refusing to delete manifest %s: snapshot pair ID mismatch", rootDesc.Digest)
-			}
-			if _, marked := manifest.Annotations[AnnotationRootfsMetadata]; marked {
-				return fmt.Errorf("refusing to delete RootfsOnly manifest %s through a different digest", rootDesc.Digest)
-			}
-			targets = append(targets, rootDesc)
-		}
-	} else if !errors.Is(err, errdef.ErrNotFound) {
+	rootDesc, hasRoot, err := resolveDeletableRootfsTarget(ctx, repo, id, snapDesc)
+	if err != nil {
 		return err
+	}
+	if hasRoot {
+		targets = append(targets, rootDesc)
 	}
 	targets = append(targets, snapDesc)
 	for _, target := range targets {
@@ -210,6 +201,40 @@ func DeletePair(ctx context.Context, reference, id string, credentials Credentia
 		}
 	}
 	return nil
+}
+
+func resolveDeletableRootfsTarget(ctx context.Context, repo *remote.Repository, id string, snapDesc oci.Descriptor) (oci.Descriptor, bool, error) {
+	rootDesc, err := repo.Resolve(ctx, id+"_rootfs")
+	if errors.Is(err, errdef.ErrNotFound) {
+		return oci.Descriptor{}, false, nil
+	}
+	if err != nil {
+		return oci.Descriptor{}, false, err
+	}
+	if rootDesc.Digest == snapDesc.Digest {
+		return oci.Descriptor{}, false, fmt.Errorf("%w %s: reference is %s_rootfs instead of %s_snapfiles publication digest", ErrManifestOwnershipMismatch, snapDesc.Digest, id, id)
+	}
+	raw, err := fetchSmall(ctx, repo, rootDesc)
+	if errors.Is(err, errdef.ErrNotFound) {
+		return oci.Descriptor{}, false, nil
+	}
+	if err != nil {
+		return oci.Descriptor{}, false, err
+	}
+	var manifest oci.Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return oci.Descriptor{}, false, err
+	}
+	if hasCheckpointOwnerAnnotations(manifest.Annotations) {
+		return oci.Descriptor{}, false, fmt.Errorf("%w %s: pause checkpoint manifests cannot be deleted as snapshots", ErrManifestOwnershipMismatch, rootDesc.Digest)
+	}
+	if manifest.Annotations[AnnotationTemplateID] != id {
+		return oci.Descriptor{}, false, fmt.Errorf("%w %s: snapshot pair ID mismatch", ErrManifestOwnershipMismatch, rootDesc.Digest)
+	}
+	if _, marked := manifest.Annotations[AnnotationRootfsMetadata]; marked {
+		return oci.Descriptor{}, false, fmt.Errorf("%w %s: RootfsOnly manifest referenced through a different digest", ErrManifestOwnershipMismatch, rootDesc.Digest)
+	}
+	return rootDesc, true, nil
 }
 
 func verifySnapfilesPublicationTarget(ctx context.Context, repo *remote.Repository, id string, snapDesc oci.Descriptor) error {
@@ -221,7 +246,7 @@ func verifySnapfilesPublicationTarget(ctx context.Context, repo *remote.Reposito
 		return err
 	}
 	if publishedSnap.Digest != snapDesc.Digest {
-		return fmt.Errorf("refusing to delete manifest %s: reference is not %s_snapfiles publication digest", snapDesc.Digest, id)
+		return fmt.Errorf("%w %s: reference is not %s_snapfiles publication digest", ErrManifestOwnershipMismatch, snapDesc.Digest, id)
 	}
 	return nil
 }

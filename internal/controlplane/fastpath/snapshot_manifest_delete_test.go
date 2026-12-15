@@ -23,6 +23,7 @@ import (
 	"fast-sandbox/internal/controlplane/assignment"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/controlplane/reconciler"
+	"fast-sandbox/internal/ocitemplate"
 )
 
 func (s *Server) resolveSnapshotAffinityWithSource(ctx context.Context, namespace, image string, poolRuntime apiv1alpha2.RuntimeName) (placement.FastletAffinity, string) {
@@ -121,6 +122,20 @@ func TestDeleteSnapshotManifestRPC(t *testing.T) {
 		})
 		require.Equal(t, codes.Internal, status.Code(err))
 		require.NotContains(t, err.Error(), "secret backend error")
+
+		srvOwnership := &Server{
+			DefaultNamespace: "default",
+			ManifestDeleter: &stubFastPathManifestDeleter{
+				err: ocitemplate.ErrManifestOwnershipMismatch,
+			},
+		}
+		_, err = srvOwnership.DeleteSnapshotManifest(t.Context(), &fastpathv2.DeleteSnapshotManifestRequest{
+			PoolRef:     "pool-a",
+			ManifestRef: manifestRef,
+			SnapshotId:  "snap-1",
+		})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.Contains(t, err.Error(), "manifest does not match a deletable snapshot publication target")
 	})
 
 	t.Run("delegates cleanly and evicts hot map on success", func(t *testing.T) {
@@ -187,6 +202,34 @@ func TestDeleteSandboxSnapshotRetainArtifactAndHotMapEviction(t *testing.T) {
 
 	_, _, stillHot := srv.lookupRecentPublishingSnapshot("default", manifestRef, nil, nil)
 	require.False(t, stillHot)
+
+	// Explicit retain_artifact=false must clear any stale retain-artifact=true
+	// annotation left behind before DeletionTimestamp was set (e.g., interrupted TTL update).
+	staleRetained := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-stale-retain",
+			Namespace:   "default",
+			UID:         types.UID("uid-stale-retain"),
+			Finalizers:  []string{assignment.SnapshotCleanupFinalizer},
+			Annotations: map[string]string{assignment.AnnotationSnapshotRetainArtifact: assignment.SnapshotRetainArtifactTrue},
+		},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:       apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			ManifestRef: manifestRef,
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), staleRetained))
+	_, err = srv.DeleteSandboxSnapshot(t.Context(), &fastpathv2.DeleteSandboxSnapshotRequest{
+		Snapshot: &fastpathv2.SandboxReference{
+			NamespacedName: &fastpathv2.NamespacedName{Namespace: "default", Name: "snap-stale-retain"},
+			ExpectedUid:    "uid-stale-retain",
+		},
+		RetainArtifact: false,
+	})
+	require.NoError(t, err)
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "snap-stale-retain"}, &got))
+	require.False(t, got.DeletionTimestamp.IsZero())
+	require.Empty(t, got.Annotations[assignment.AnnotationSnapshotRetainArtifact])
 }
 
 func TestResolveSnapshotAffinityRejectsTerminatingDeletingOCISnapshot(t *testing.T) {
