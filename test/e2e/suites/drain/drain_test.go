@@ -382,22 +382,18 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 	}
 	var nodes corev1.NodeList
 	requireNoError(t, kube.List(ctx, &nodes), "list nodes for the scheduler gate")
-	occupied := make(map[string]bool)
-	for _, pod := range oldPods.Items {
-		occupied[pod.Spec.NodeName] = true
-	}
+	// Gate every node with a dedicated Pod so releasing it emits an
+	// AssignedPodDelete event. In Kubernetes 1.27, AssignedPodUpdated only
+	// requeues pods matching PodAffinity, not PodAntiAffinity label removals.
 	var gates []*corev1.Pod
 	for i, node := range nodes.Items {
-		if occupied[node.Name] {
-			continue
-		}
 		gate := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: fmt.Sprintf("scheduler-gate-%d", i), Labels: map[string]string{gateLabel: "held"}},
 			Spec: corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{
-				Name: "gate", Image: suiteenv.FastletImage(), Command: []string{"/bin/sleep", "300"},
+				Name: "gate", Image: suiteenv.FastletImage(), ImagePullPolicy: corev1.PullIfNotPresent, Command: []string{"/bin/sleep", "300"},
 			}}},
 		}
-		requireNoError(t, kube.Create(ctx, gate), "close gate on an unoccupied node")
+		requireNoError(t, kube.Create(ctx, gate), "close scheduler gate on node")
 		gates = append(gates, gate)
 	}
 	oldRevision := oldPods.Items[0].Annotations[placement.AnnotationPodTemplateHash]
@@ -478,7 +474,7 @@ func checkFixedPoolUpgrade(ctx context.Context, t *testing.T, size int32) {
 		requireNoError(t, kube.Patch(ctx, old, client.MergeFrom(beforeLabel)), "release the scheduler gate")
 	}
 	for _, gate := range gates {
-		requireNoError(t, kube.Delete(ctx, gate, client.GracePeriodSeconds(0)), "release the gate on an unoccupied node")
+		requireNoError(t, kube.Delete(ctx, gate, client.GracePeriodSeconds(0)), "release the scheduler gate Pod")
 	}
 
 	var draining corev1.Pod
@@ -586,6 +582,16 @@ func cleanupDrainNamespace(ctx context.Context, t *testing.T, kube client.Client
 				return len(remaining.Items) == 0, nil
 			}); err != nil {
 				t.Logf("cleanup drain namespace %s: wait for sandboxes deleted: %v", namespace, err)
+			}
+		}
+	}
+
+	var pools apiv1alpha2.SandboxPoolList
+	if err := kube.List(cleanupCtx, &pools, client.InNamespace(namespace)); err == nil {
+		for i := range pools.Items {
+			pool := &pools.Items[i]
+			if err := kube.Delete(cleanupCtx, pool); err != nil && !apierrors.IsNotFound(err) {
+				t.Logf("cleanup drain namespace %s: delete pool %s: %v", namespace, pool.Name, err)
 			}
 		}
 	}
