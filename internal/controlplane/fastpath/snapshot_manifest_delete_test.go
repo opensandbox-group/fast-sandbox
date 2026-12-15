@@ -9,8 +9,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -19,7 +21,6 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
-	"fast-sandbox/internal/controlplane/controllerinternal"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/controlplane/reconciler"
 )
@@ -66,7 +67,7 @@ func TestDeleteSnapshotManifestRPC(t *testing.T) {
 		require.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
 
-	t.Run("maps in-use and unavailable errors cleanly", func(t *testing.T) {
+	t.Run("maps in-use, missing secret, forbidden, and internal errors cleanly", func(t *testing.T) {
 		srvInUse := &Server{
 			DefaultNamespace: "default",
 			ManifestDeleter: &stubFastPathManifestDeleter{
@@ -80,20 +81,25 @@ func TestDeleteSnapshotManifestRPC(t *testing.T) {
 		})
 		require.Equal(t, codes.FailedPrecondition, status.Code(err))
 
-		srvUnavail := &Server{
+		srvNotFound := &Server{
 			DefaultNamespace: "default",
-			ManifestDeleter:  &stubFastPathManifestDeleter{err: controllerinternal.ErrControllerInternalUnavailable},
+			ManifestDeleter: &stubFastPathManifestDeleter{
+				err: apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "pool-a-registry"),
+			},
 		}
-		_, err = srvUnavail.DeleteSnapshotManifest(t.Context(), &fastpathv2.DeleteSnapshotManifestRequest{
+		_, err = srvNotFound.DeleteSnapshotManifest(t.Context(), &fastpathv2.DeleteSnapshotManifestRequest{
 			PoolRef:     "pool-a",
 			ManifestRef: manifestRef,
 			SnapshotId:  "snap-1",
 		})
-		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.NotContains(t, err.Error(), "pool-a-registry")
 
 		srvDenied := &Server{
 			DefaultNamespace: "default",
-			ManifestDeleter:  &stubFastPathManifestDeleter{err: controllerinternal.ErrControllerInternalDenied},
+			ManifestDeleter: &stubFastPathManifestDeleter{
+				err: apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "pool-a-registry", errors.New("forbidden")),
+			},
 		}
 		_, err = srvDenied.DeleteSnapshotManifest(t.Context(), &fastpathv2.DeleteSnapshotManifestRequest{
 			PoolRef:     "pool-a",
@@ -101,6 +107,20 @@ func TestDeleteSnapshotManifestRPC(t *testing.T) {
 			SnapshotId:  "snap-1",
 		})
 		require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+		srvInternal := &Server{
+			DefaultNamespace: "default",
+			ManifestDeleter: &stubFastPathManifestDeleter{
+				err: errors.New("secret backend error"),
+			},
+		}
+		_, err = srvInternal.DeleteSnapshotManifest(t.Context(), &fastpathv2.DeleteSnapshotManifestRequest{
+			PoolRef:     "pool-a",
+			ManifestRef: manifestRef,
+			SnapshotId:  "snap-1",
+		})
+		require.Equal(t, codes.Internal, status.Code(err))
+		require.NotContains(t, err.Error(), "secret backend error")
 	})
 
 	t.Run("delegates cleanly and evicts hot map on success", func(t *testing.T) {

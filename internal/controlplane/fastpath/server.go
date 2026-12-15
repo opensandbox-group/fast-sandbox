@@ -27,7 +27,6 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
-	"fast-sandbox/internal/controlplane/controllerinternal"
 	"fast-sandbox/internal/controlplane/lifecycle"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/placement"
@@ -52,16 +51,20 @@ type Server struct {
 	SandboxProxyBaseURL string
 	DefaultNamespace    string
 	Retention           lifecycle.RetentionConfig
-	// ManifestDeleter delegates DeleteSnapshotManifest to the controller (in-process
-	// under --role=all, or over the authenticated internal endpoint under --role=fastpath)
-	// so FastPath requires zero Secret RBAC.
-	ManifestDeleter controllerinternal.ManifestDeleter
+	// ManifestDeleter executes DeleteSnapshotManifest directly after verifying
+	// Pool registry allowlist and active consumers.
+	ManifestDeleter SnapshotManifestDeleter
 
 	recentSnapshotsMu   sync.Mutex
 	recentSnapshots     map[snapshotHotKey]recentPublishingSnapshot
 	recentSnapshotTTL   time.Duration
 	snapshotPollBackoff []time.Duration
 	now                 func() time.Time
+}
+
+// SnapshotManifestDeleter deletes a published OCI snapshot manifest pair.
+type SnapshotManifestDeleter interface {
+	DeleteManifest(ctx context.Context, input reconciler.DeleteSnapshotManifestInput) error
 }
 
 type snapshotHotKey struct {

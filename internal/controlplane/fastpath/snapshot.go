@@ -27,7 +27,6 @@ import (
 	fastpathv2 "fast-sandbox/api/proto/v2"
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
-	"fast-sandbox/internal/controlplane/controllerinternal"
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 	"fast-sandbox/internal/controlplane/reconciler"
 	"fast-sandbox/internal/observability"
@@ -791,16 +790,20 @@ func (s *Server) DeleteSnapshotManifest(ctx context.Context, request *fastpathv2
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		case errors.Is(err, reconciler.ErrInvalidSnapshotManifestDelete):
 			return nil, status.Error(codes.InvalidArgument, err.Error())
-		case errors.Is(err, controllerinternal.ErrControllerInternalNotFound), apierrors.IsNotFound(err):
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		case errors.Is(err, controllerinternal.ErrControllerInternalDenied):
-			return nil, status.Error(codes.PermissionDenied, err.Error())
-		case errors.Is(err, controllerinternal.ErrControllerInternalUnavailable):
-			return nil, status.Error(codes.Unavailable, err.Error())
+		case apierrors.IsNotFound(err):
+			klog.FromContext(ctx).Info("snapshot manifest deletion missing pool registry credentials",
+				"namespace", input.Namespace, "pool", input.PoolRef, "err", err.Error())
+			return nil, status.Error(codes.FailedPrecondition, "pool registry credentials not found")
+		case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err):
+			klog.FromContext(ctx).Error(err, "snapshot manifest deletion denied by Kubernetes API",
+				"namespace", input.Namespace, "pool", input.PoolRef)
+			return nil, status.Error(codes.PermissionDenied, "snapshot manifest deletion is not permitted")
 		case ctx.Err() != nil:
 			return nil, status.FromContextError(ctx.Err()).Err()
 		default:
-			return nil, status.Errorf(codes.Internal, "delete snapshot manifest: %v", err)
+			klog.FromContext(ctx).Error(err, "delete snapshot manifest failed",
+				"namespace", input.Namespace, "pool", input.PoolRef, "manifestRef", input.ManifestRef)
+			return nil, status.Error(codes.Internal, "internal error deleting snapshot manifest")
 		}
 	}
 	s.deleteRecentPublishingSnapshot(input.Namespace, input.ManifestRef)

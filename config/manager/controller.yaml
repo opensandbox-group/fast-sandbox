@@ -29,7 +29,6 @@ spec:
         - --role=controller
         - --metrics-bind-address=:9091
         - --health-probe-bind-address=:5758
-        - --controller-internal-bind-address=:9092
         env:
         - name: FAST_SANDBOX_ROUTE_VERIFY_PUBLIC_KEY
           valueFrom:
@@ -41,7 +40,6 @@ spec:
         ports:
         - {name: health, containerPort: 5758}
         - {name: metrics, containerPort: 9091}
-        - {name: internal, containerPort: 9092}
         readinessProbe:
           httpGet: {path: /readyz, port: health}
         livenessProbe:
@@ -98,7 +96,6 @@ spec:
         - --metrics-bind-address=:9091
         - --health-probe-bind-address=:5758
         - --fastpath-bind-address=:9090
-        - --controller-internal-url=http://fast-sandbox-controller-internal.fast-sandbox-system.svc:9092
         env:
         - name: POD_UID
           valueFrom:
@@ -135,20 +132,6 @@ spec:
           - {key: logging.yaml, path: logging.yaml}
       - name: component-logs
         emptyDir: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: fast-sandbox-controller-internal
-  namespace: fast-sandbox-system
-spec:
-  selector:
-    app: fast-sandbox-controller
-    fast-sandbox.io/control-plane-role: controller
-  ports:
-  - name: internal
-    port: 9092
-    targetPort: internal
 ---
 apiVersion: v1
 kind: Service

@@ -62,7 +62,6 @@ type FastPathServiceClient interface {
 	// DeleteSnapshotManifest synchronously deletes a published OCI snapshot
 	// manifest (or pair) directly without requiring a SandboxSnapshot CR in
 	// etcd. The call is idempotent (already-deleted remote manifests succeed),
-	// is delegated to the controller so FastPath holds no Secret permissions,
 	// requires manifest_ref to match the Pool's compiled registry allowlist,
 	// and fails closed with FailedPrecondition while any active Sandbox or
 	// in-flight child SandboxSnapshot still depends on manifest_ref.
@@ -292,7 +291,6 @@ type FastPathServiceServer interface {
 	// DeleteSnapshotManifest synchronously deletes a published OCI snapshot
 	// manifest (or pair) directly without requiring a SandboxSnapshot CR in
 	// etcd. The call is idempotent (already-deleted remote manifests succeed),
-	// is delegated to the controller so FastPath holds no Secret permissions,
 	// requires manifest_ref to match the Pool's compiled registry allowlist,
 	// and fails closed with FailedPrecondition while any active Sandbox or
 	// in-flight child SandboxSnapshot still depends on manifest_ref.
