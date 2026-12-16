@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -49,20 +50,39 @@ func TestVerifyWithRetryRetriesTransientErrorsAndRefreshesExpected(t *testing.T)
 }
 
 func TestVerifyWithRetryFailsFastOnSecurityErrors(t *testing.T) {
-	attempts := 0
-	mismatch := errors.New("backend qualification is stale or mismatched")
-	err := verifyWithRetry(
-		t.Context(),
-		"/run/fast-sandbox/overlaybd/ublkd.sock",
-		5*time.Second,
-		func() (string, error) { return "digest", nil },
-		func(context.Context, string, string) error {
-			attempts++
-			return mismatch
-		},
-	)
-	require.ErrorIs(t, err, mismatch)
-	require.Equal(t, 1, attempts)
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "digest mismatch", err: errors.New("backend qualification is stale or mismatched")},
+		{name: "dial EACCES", err: &net.OpError{Op: "dial", Net: "unix", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EACCES}}},
+		{name: "dial EPERM", err: &net.OpError{Op: "dial", Net: "unix", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EPERM}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			err := verifyWithRetry(
+				t.Context(),
+				"/run/fast-sandbox/overlaybd/ublkd.sock",
+				5*time.Second,
+				func() (string, error) { return "digest", nil },
+				func(context.Context, string, string) error {
+					attempts++
+					return tc.err
+				},
+			)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, 1, attempts)
+		})
+	}
+}
+
+func TestExportedVerifyWithRetryPropagatesExpectedError(t *testing.T) {
+	sentinel := errors.New("bundle unreadable")
+	err := VerifyWithRetry(t.Context(), "/run/fast-sandbox/overlaybd/ublkd.sock", time.Second, func() (string, error) {
+		return "", sentinel
+	})
+	require.ErrorIs(t, err, sentinel)
 }
 
 func TestVerifyWithRetryRespectsContextCancel(t *testing.T) {

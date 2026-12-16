@@ -1121,3 +1121,96 @@ func TestNodeRuntimeUnavailableFencesEntireNodeAndPreservesRequiredAffinity(t *t
 	hb(a2, 4, false, now.Add(26*time.Second))
 	require.ElementsMatch(t, []FastletID{a1.ID, a2.ID}, selectIDs(now.Add(26*time.Second)))
 }
+
+func TestNodeRuntimeFenceScopedByRuntimeAndBridgesHeartbeatInterval(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	now := registryNow
+	registry.clock = func() time.Time { return now }
+
+	fcA := readyFastlet("fc-a", 0, 5)
+	fcA.NodeName = "node-a"
+	fcA.RuntimeName = apiv1alpha2.RuntimeFirecracker
+	fcA.PoolName = "pool-fc"
+
+	fcA2 := readyFastlet("fc-a2", 0, 5)
+	fcA2.NodeName = "node-a"
+	fcA2.PodIP = "10.0.0.2"
+	fcA2.RuntimeName = apiv1alpha2.RuntimeFirecracker
+	fcA2.PoolName = "pool-fc"
+
+	fcB := readyFastlet("fc-b", 0, 5)
+	fcB.NodeName = "node-b"
+	fcB.PodIP = "10.0.0.3"
+	fcB.RuntimeName = apiv1alpha2.RuntimeFirecracker
+	fcB.PoolName = "pool-fc"
+
+	ctrA := readyFastlet("ctr-a", 0, 5)
+	ctrA.NodeName = "node-a"
+	ctrA.PodIP = "10.0.0.4"
+	ctrA.RuntimeName = apiv1alpha2.RuntimeContainer
+	ctrA.PoolName = "pool-ctr"
+
+	seedFastlet(t, registry, fcA)
+	seedFastlet(t, registry, fcA2)
+	seedFastlet(t, registry, fcB)
+	seedFastlet(t, registry, ctrA)
+
+	selectFor := func(pool string, rt apiv1alpha2.RuntimeName, at time.Time) []FastletID {
+		req := candidate("alpine:latest", "sb-1")
+		req.PoolName = pool
+		req.RuntimeName = rt
+		req.Now = at
+		got, err := registry.SelectCandidates(req, 5)
+		require.NoError(t, err)
+		ids := make([]FastletID, 0, len(got))
+		for _, item := range got {
+			ids = append(ids, item.ID)
+		}
+		return ids
+	}
+
+	// Firecracker feedback fences both Firecracker Fastlets on node-a through a full 24s heartbeat interval.
+	registry.RecordFeedback(fcA.ID, LocalFeedback{
+		PodUID:     fcA.PodUID,
+		Code:       fastletapi.ErrorRuntimeUnavailable,
+		Reason:     fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+		ObservedAt: now,
+	})
+	require.Equal(t, []FastletID{fcB.ID}, selectFor("pool-fc", apiv1alpha2.RuntimeFirecracker, now.Add(24*time.Second)))
+
+	// Co-located container runtime on node-a stays schedulable.
+	require.Equal(t, []FastletID{ctrA.ID}, selectFor("pool-ctr", apiv1alpha2.RuntimeContainer, now.Add(5*time.Second)))
+
+	// A healthy heartbeat from co-located container Fastlet on node-a must NOT clear the Firecracker fence.
+	require.NoError(t, registry.ApplyHeartbeat(ctrA.ID, ctrA.PodUID, &fastletapi.HeartbeatResponse{
+		FastletStatus: fastletapi.FastletStatus{
+			FastletPodUID:          ctrA.PodUID,
+			RuntimeReady:           true,
+			InfraReady:             true,
+			RuntimeProfileHash:     ctrA.RuntimeProfileHash,
+			ResourceProfileHash:    ctrA.ResourceProfileHash,
+			Admission:              ctrA.Admission,
+			NodeRuntimeUnavailable: false,
+		},
+		Sequence: 2,
+		Cache:    fastletapi.CacheSnapshot{Epoch: ctrA.CacheEpoch, Revision: 1, Full: true, Complete: true},
+	}, now.Add(5*time.Second)))
+	require.Equal(t, []FastletID{fcB.ID}, selectFor("pool-fc", apiv1alpha2.RuntimeFirecracker, now.Add(6*time.Second)))
+
+	// A Firecracker heartbeat marking NodeRuntimeUnavailable also leaves co-located container unaffected.
+	require.NoError(t, registry.ApplyHeartbeat(fcA.ID, fcA.PodUID, &fastletapi.HeartbeatResponse{
+		FastletStatus: fastletapi.FastletStatus{
+			FastletPodUID:          fcA.PodUID,
+			RuntimeReady:           true,
+			InfraReady:             true,
+			RuntimeProfileHash:     fcA.RuntimeProfileHash,
+			ResourceProfileHash:    fcA.ResourceProfileHash,
+			Admission:              fcA.Admission,
+			NodeRuntimeUnavailable: true,
+		},
+		Sequence: 2,
+		Cache:    fastletapi.CacheSnapshot{Epoch: fcA.CacheEpoch, Revision: 1, Full: true, Complete: true},
+	}, now.Add(6*time.Second)))
+	require.Equal(t, []FastletID{ctrA.ID}, selectFor("pool-ctr", apiv1alpha2.RuntimeContainer, now.Add(6*time.Second)))
+	require.Equal(t, []FastletID{fcB.ID}, selectFor("pool-fc", apiv1alpha2.RuntimeFirecracker, now.Add(6*time.Second)))
+}

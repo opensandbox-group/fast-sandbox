@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +53,47 @@ func TestBackendQualificationRejectsStaleRecord(t *testing.T) {
 	require.NoError(t, os.Rename(path, path+".saved"))
 	require.NoError(t, os.Symlink(path+".saved", path))
 	require.Error(t, Verify(t.Context(), socket, sum))
+}
+
+func TestVerifyWithRetrySucceedsAcrossSocketAndAttestationRestart(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("node qualification requires root")
+	}
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o750))
+	socket := filepath.Join(dir, "daemon.sock")
+	sum, err := hashFile("/proc/self/exe")
+	require.NoError(t, err)
+
+	listenerDone := make(chan net.Listener, 1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		l, listenErr := net.Listen("unix", socket)
+		if listenErr != nil {
+			listenerDone <- nil
+			return
+		}
+		go func() {
+			for {
+				c, acceptErr := l.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+		_ = Attest(t.Context(), socket, sum)
+		listenerDone <- l
+	}()
+	t.Cleanup(func() {
+		if l := <-listenerDone; l != nil {
+			_ = l.Close()
+		}
+	})
+
+	require.NoError(t, VerifyWithRetry(t.Context(), socket, 3*time.Second, func() (string, error) {
+		return sum, nil
+	}))
 }
 
 func TestBackendQualificationAcrossPIDNamespace(t *testing.T) {
