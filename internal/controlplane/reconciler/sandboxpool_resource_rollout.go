@@ -630,12 +630,53 @@ func samePoolSchedulingConstraints(old, next *corev1.Pod) bool {
 		reflect.DeepEqual(a.TopologySpreadConstraints, b.TopologySpreadConstraints)
 }
 
+func matchesBlockedScheduling(pod *corev1.Pod, blocked []*corev1.Pod) bool {
+	return slices.ContainsFunc(blocked, func(p *corev1.Pod) bool { return samePoolSchedulingConstraints(pod, p) })
+}
+
 func (s resourcePoolSnapshot) earlyCandidate(blocked []*corev1.Pod) *corev1.Pod {
 	for _, pod := range s.orderedCandidates() {
 		if fastletPodTemplateCurrent(pod, s.revision) || s.isActiveRetirementReplacement(pod) || !s.empty(pod) || !s.canServeWithout(pod) {
 			continue
 		}
-		if slices.ContainsFunc(blocked, func(p *corev1.Pod) bool { return samePoolSchedulingConstraints(pod, p) }) {
+		if matchesBlockedScheduling(pod, blocked) {
+			return pod
+		}
+	}
+	return nil
+}
+
+func (s resourcePoolSnapshot) earlyDrainCandidate(blocked []*corev1.Pod) *corev1.Pod {
+	if s.unknownAssignments {
+		return nil
+	}
+	for _, pod := range s.orderedCandidates() {
+		if fastletPodTemplateCurrent(pod, s.revision) || placement.PodDrainRequested(pod) ||
+			pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" || s.isActiveRetirementReplacement(pod) {
+			continue
+		}
+		info, ok := s.demand.observedFastlets[podIdentity(pod)]
+		if !ok || !fastletResourceObservationFresh(info, s.demand.observedAt) {
+			continue
+		}
+		if recoveryAt := poolRecoveryStarted(pod); !recoveryAt.IsZero() && !info.LastHeartbeat.After(recoveryAt) {
+			continue
+		}
+		if !s.canServeWithout(pod) || !matchesBlockedScheduling(pod, blocked) {
+			continue
+		}
+		return pod
+	}
+	return nil
+}
+
+func (s resourcePoolSnapshot) matchingBlockedDrain(blocked []*corev1.Pod) *corev1.Pod {
+	for _, pod := range s.orderedCandidates() {
+		if fastletPodTemplateCurrent(pod, s.revision) || !placement.PodDrainRequested(pod) ||
+			s.isActiveRetirementReplacement(pod) || s.empty(pod) || !s.canServeWithout(pod) {
+			continue
+		}
+		if matchesBlockedScheduling(pod, blocked) {
 			return pod
 		}
 	}
@@ -773,15 +814,20 @@ func (r *SandboxPoolReconciler) planResourcePoolUpgrade(s resourcePoolSnapshot, 
 	desired := int32(capacityPlan.target)
 	previous := s.pool.Status.Upgrade
 	active := s.rolloutInProgress(early)
+	blocked, allBlocked := s.unschedulableTargets()
+	blockedFor := r.poolBlockedFor(s, blocked)
+	var blockedPod string
+	var blockedTargets []*corev1.Pod
+	if allBlocked && blockedFor >= poolUnschedulableWindow {
+		blockedPod = blocked[0].Name
+		blockedTargets = blocked
+	}
 	recovery := s.planUpgradeDrainRecovery(early)
 	if recovery.kind == poolHold {
 		recovery = s.planRetirementReplacementRecovery()
 	}
-	blocked, allBlocked := s.unschedulableTargets()
-	blockedFor := r.poolBlockedFor(s, blocked)
-	var blockedPod string
-	if allBlocked && blockedFor >= poolUnschedulableWindow {
-		blockedPod = blocked[0].Name
+	if recovery.kind == poolHold {
+		recovery = s.planUnadoptedUpgradeDrainRecovery(early, blockedTargets)
 	}
 	if !active && recovery.kind == poolHold {
 		var status *apiv1alpha2.PoolUpgradeStatus
@@ -872,6 +918,46 @@ func (s resourcePoolSnapshot) planUpgradeDrainRecovery(early *placement.PoolEarl
 	return resourcePoolAction{}
 }
 
+func (s resourcePoolSnapshot) planUnadoptedUpgradeDrainRecovery(early *placement.PoolEarlyRemoval, blocked []*corev1.Pod) resourcePoolAction {
+	retargetMismatchBlocked := len(blocked) > 0 && s.readyTargets() == 0
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if (early != nil && early.OldPodUID == string(pod.UID)) ||
+			fastletPodTemplateCurrent(pod, s.revision) || !placement.PodDrainRequested(pod) ||
+			pod.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonPlannedUpgrade ||
+			s.retirementAdopted(pod) || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
+			continue
+		}
+		bin, usable := s.recoveringBin(pod)
+		if !usable {
+			continue
+		}
+		if !s.canServeWithout(pod) && s.recoveryRestoresServing(bin) {
+			return resourcePoolAction{kind: poolCancelDrain, pod: pod}
+		}
+		if retargetMismatchBlocked && !poolIsSurge(pod) && !matchesBlockedScheduling(pod, blocked) {
+			return resourcePoolAction{kind: poolCancelDrain, pod: pod}
+		}
+	}
+	return resourcePoolAction{}
+}
+
+func (s resourcePoolSnapshot) recoveryRestoresServing(bin resourceAwareFreeBin) bool {
+	hasHealthy := false
+	for _, ok := range s.healthy {
+		if ok {
+			hasHealthy = true
+			break
+		}
+	}
+	if !hasHealthy || resourceDemandFits(s.standard, bin) {
+		return true
+	}
+	return slices.ContainsFunc(s.demand.pendingDemands, func(demand placement.ResourceDemand) bool {
+		return resourceDemandFits(demand, bin)
+	})
+}
+
 func (s resourcePoolSnapshot) planExistingEarlyRemoval(
 	plan *resourcePoolPlan,
 	previous *apiv1alpha2.PoolUpgradeStatus,
@@ -916,16 +1002,36 @@ func (s resourcePoolSnapshot) planBlockedUpgrade(
 ) error {
 	pod := s.earlyCandidate(blocked)
 	if pod == nil {
-		switch {
-		case s.onlyOldDrainsRemain(desired):
+		if s.onlyOldDrainsRemain(desired) {
 			plan.status = s.buildUpgradeStatus(previous, now, desired, apiv1alpha2.PoolUpgradePhaseDraining, "Waiting for outdated Fastlets to finish draining")
-		case !s.oldAdmissionOpen() && s.hasOccupiedUpgradeDrain():
+			return nil
+		}
+		if draining := s.matchingBlockedDrain(blocked); draining != nil {
+			if draining.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade &&
+				draining.Status.PodIP != "" &&
+				draining.Annotations[placement.AnnotationDrainAckedID] != draining.Annotations[placement.AnnotationDrainID] {
+				plan.action = resourcePoolAction{
+					kind: poolStartDrain, pod: draining, reason: placement.DrainReasonPlannedUpgrade,
+					drainID: draining.Annotations[placement.AnnotationDrainID],
+				}
+			}
+			plan.status = s.buildUpgradeStatus(previous, now, desired, apiv1alpha2.PoolUpgradePhaseRollingOut,
+				fmt.Sprintf("Waiting for draining Fastlet %s to empty for unschedulable Fastlet %s", draining.Name, blocked[0].Name))
+			return nil
+		}
+		if !s.oldAdmissionOpen() && s.hasOccupiedUpgradeDrain() {
 			plan.status = s.buildUpgradeStatus(previous, now, desired, apiv1alpha2.PoolUpgradePhaseRollingOut,
 				fmt.Sprintf("Fastlet %s is unschedulable while outdated Fastlets drain active Sandboxes", blocked[0].Name))
-		default:
-			plan.status = s.buildUpgradeStatus(previous, now, desired, apiv1alpha2.PoolUpgradePhaseBlocked,
-				fmt.Sprintf("Fastlet %s is unschedulable and no matching idle outdated Fastlet can safely leave", blocked[0].Name))
+			return nil
 		}
+		if candidate := s.earlyDrainCandidate(blocked); candidate != nil {
+			plan.action = resourcePoolAction{kind: poolStartDrain, pod: candidate, reason: placement.DrainReasonPlannedUpgrade}
+			plan.status = s.buildUpgradeStatus(previous, now, desired, apiv1alpha2.PoolUpgradePhaseRollingOut,
+				fmt.Sprintf("Draining Fastlet %s to free scheduling capacity for Fastlet %s", candidate.Name, blocked[0].Name))
+			return nil
+		}
+		plan.status = s.buildUpgradeStatus(previous, now, desired, apiv1alpha2.PoolUpgradePhaseBlocked,
+			fmt.Sprintf("Fastlet %s is unschedulable and no matching outdated Fastlet can safely drain or leave", blocked[0].Name))
 		return nil
 	}
 	id := pod.Annotations[placement.AnnotationDrainID]
@@ -1071,11 +1177,7 @@ func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolC
 		budget += poolSurgeLimit(s.pool)
 	}
 	if action := plan.action; action.kind != poolHold {
-		recoveringCurrentTemplate := action.kind == poolCancelDrain && fastletPodTemplateCurrent(action.pod, s.revision) &&
-			action.pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonPlannedUpgrade
-		recoveringReplacement := action.kind == poolCancelDrain && s.isActiveRetirementReplacement(action.pod)
-		handlingEarlyRemoval := early != nil && (action.kind == poolCancelDrain || action.kind == poolAdvanceDrain)
-		if recoveringCurrentTemplate || recoveringReplacement || handlingEarlyRemoval {
+		if action.kind == poolCancelDrain || (early != nil && action.kind == poolAdvanceDrain) {
 			plan.independentCreate = planSteadyFastletCreation(capacityPlan.target-capacityPlan.steady, budget)
 		}
 		return
