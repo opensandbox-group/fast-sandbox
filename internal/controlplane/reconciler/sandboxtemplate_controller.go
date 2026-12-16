@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -293,27 +294,7 @@ func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, request ctrl.
 		}
 		return ctrl.Result{}, r.cleanupPod(ctx, pod)
 	case pod.Status.Phase == corev1.PodFailed:
-		reason := "build pod failed"
-		message := ""
-		exitCode := int32(-1)
-		for _, status := range pod.Status.ContainerStatuses {
-			// Terminated first; fall back to Waiting (e.g.
-			// CreateContainerConfigError for a missing secret) so the
-			// condition carries the actionable reason.
-			if status.State.Terminated != nil {
-				if status.State.Terminated.Reason != "" {
-					reason = status.State.Terminated.Reason
-				}
-				message = status.State.Terminated.Message
-				exitCode = status.State.Terminated.ExitCode
-				break
-			}
-			if status.State.Waiting != nil && status.State.Waiting.Reason != "" {
-				reason = status.State.Waiting.Reason
-				message = status.State.Waiting.Message
-			}
-		}
-		failure := fmt.Errorf("%s%s%s", reason, exitCodeSuffix(exitCode), suffixIfNotEmpty(message))
+		failure := errors.New(buildPodFailureMessage(&pod.Status))
 		logger.Error(failure, "Sandbox template build pod failed", "template", template.Name, "pod", pod.Name)
 		if err := r.failBuild(ctx, &template, "PodFailed", failure); err != nil {
 			return ctrl.Result{}, err
@@ -1227,6 +1208,56 @@ func templateLabelValue(name string) string {
 	return fmt.Sprintf("%s-%x", name[:40], sum[:8])
 }
 
+func buildPodFailureMessage(status *corev1.PodStatus) string {
+	reason := strings.TrimSpace(status.Reason)
+	if reason == "" {
+		return containerFailureMessage(status.ContainerStatuses)
+	}
+
+	// Kubelet can leave containers waiting or terminate them as a consequence
+	// of the Pod failure. Keep the Pod's explanation first.
+	details := []string{reason + suffixIfNotEmpty(strings.TrimSpace(status.Message))}
+	for _, container := range status.ContainerStatuses {
+		var detail string
+		if terminated := container.State.Terminated; terminated != nil {
+			if terminated.ExitCode == 0 {
+				continue
+			}
+			detail = strings.TrimSpace(terminated.Reason) + exitCodeSuffix(terminated.ExitCode)
+			detail += suffixIfNotEmpty(strings.TrimSpace(terminated.Message))
+		} else if waiting := container.State.Waiting; waiting != nil {
+			detail = strings.TrimSpace(waiting.Reason)
+			switch detail {
+			case "", "ContainerCreating", "PodInitializing":
+				continue
+			}
+			detail += suffixIfNotEmpty(strings.TrimSpace(waiting.Message))
+		}
+		detail = strings.TrimSpace(detail)
+		if detail != "" && !slices.Contains(details, detail) {
+			details = append(details, detail)
+		}
+	}
+	return strings.Join(details, " | ")
+}
+
+func containerFailureMessage(statuses []corev1.ContainerStatus) string {
+	reason := "build pod failed"
+	message := ""
+	for _, status := range statuses {
+		if terminated := status.State.Terminated; terminated != nil {
+			if terminated.Reason != "" {
+				reason = terminated.Reason
+			}
+			return reason + exitCodeSuffix(terminated.ExitCode) + suffixIfNotEmpty(terminated.Message)
+		}
+		if waiting := status.State.Waiting; waiting != nil && waiting.Reason != "" {
+			reason, message = waiting.Reason, waiting.Message
+		}
+	}
+	return reason + suffixIfNotEmpty(message)
+}
+
 // suffixIfNotEmpty returns ": <suffix>" when suffix is non-empty, or "".
 func suffixIfNotEmpty(suffix string) string {
 	if suffix == "" {
@@ -1235,12 +1266,7 @@ func suffixIfNotEmpty(suffix string) string {
 	return ": " + suffix
 }
 
-// exitCodeSuffix renders " (exit code N)" only when a real exit code is
-// known; waiting-only failures (CreateContainerConfigError etc.) have none.
 func exitCodeSuffix(exitCode int32) string {
-	if exitCode < 0 {
-		return ""
-	}
 	return fmt.Sprintf(" (exit code %d)", exitCode)
 }
 
