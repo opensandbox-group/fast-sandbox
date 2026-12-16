@@ -855,7 +855,7 @@ func (m *SandboxManager) Recover(ctx context.Context) error { //nolint:gocognit,
 	for sandboxUID, message := range recoveredMessages {
 		m.runtimeMessages[sandboxUID] = message
 	}
-	resumeTasks := m.installRecoveredPublishingTasksLocked(recoveredPublishes)
+	resumeTasks := m.installRecoveredPublishingTasksLocked(recoveredPublishes, publishRecoverer != nil)
 	m.recovering = false
 	m.runtimeReady = true
 	m.routeReady = m.routePublisher == nil || !pendingInfra
@@ -948,7 +948,7 @@ type recoveredPublishResume struct {
 	timer     *time.Timer
 }
 
-func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask) []recoveredPublishResume {
+func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []RecoveredPublishingTask, launchWorkers bool) []recoveredPublishResume {
 	var resumeTasks []recoveredPublishResume
 	for _, rec := range recovered {
 		if rec.Identity.SnapshotUID == "" || rec.SnapshotID == "" {
@@ -998,6 +998,9 @@ func (m *SandboxManager) installRecoveredPublishingTasksLocked(recovered []Recov
 			task.message = "reconstructed after Fastlet restart; resuming upload to artifact store"
 			task.cancelUpload = cancel
 			task.timeoutTimer = timer
+			if launchWorkers {
+				task.workerDone = make(chan struct{})
+			}
 			resumeTasks = append(resumeTasks, recoveredPublishResume{
 				task:      task,
 				workerCtx: workerCtx,

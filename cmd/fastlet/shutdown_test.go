@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -203,7 +208,7 @@ func newFastletTestHarness(t *testing.T) *fastletTestHarness {
 				recorder.record("backgroundLoops")
 			}
 		},
-		serveServer: func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
+		serveServer: func(context.Context, net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
 			return nil
 		},
 	}
@@ -393,7 +398,7 @@ func TestRunStartupFailuresRollBackOpenedResources(t *testing.T) {
 		{
 			name: "server fails",
 			configure: func(h *fastletTestHarness) {
-				h.deps.serveServer = func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
+				h.deps.serveServer = func(context.Context, net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
 					return boom
 				}
 			},
@@ -458,7 +463,7 @@ func TestRunShutdownContinuesWhenEarlierCleanupFails(t *testing.T) {
 	h.runtimeCloseErr = runtimeErr
 	h.networkStopErr = networkErr
 	h.tracingCloseErr = tracingErr
-	h.deps.serveServer = func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
+	h.deps.serveServer = func(context.Context, net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error {
 		return serverErr
 	}
 
@@ -493,4 +498,111 @@ func TestCleanupStackIdempotentAndIgnoresNil(t *testing.T) {
 
 	require.NoError(t, stack.run())
 	assert.Equal(t, []string{"second", "first"}, closed)
+}
+
+func waitForLivezReady(t *testing.T, addr string) {
+	t.Helper()
+	client := &http.Client{Timeout: time.Second}
+	require.Eventually(t, func() bool {
+		resp, err := client.Get("http://" + addr + "/livez")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 2*time.Second, 10*time.Millisecond, "Fastlet HTTP server did not become reachable on /livez")
+}
+
+func TestRunContextCancelUnblocksRealFastletServerAndRunsCleanupStack(t *testing.T) {
+	h := newFastletTestHarness(t)
+	addrCh := make(chan string, 1)
+	h.deps.listen = func(string) (net.Listener, error) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		addrCh <- ln.Addr().String()
+		return ln, nil
+	}
+	h.deps.serveServer = serveFastletServer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runWithDeps(ctx, h.deps)
+	}()
+
+	var addr string
+	select {
+	case addr = <-addrCh:
+	case err := <-runDone:
+		t.Fatalf("runWithDeps exited before listening: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Fastlet listener address")
+	}
+	waitForLivezReady(t, addr)
+
+	cancel()
+
+	select {
+	case err := <-runDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runWithDeps to shut down after context cancellation")
+	}
+
+	assert.Equal(t, []string{"backgroundLoops", "sandboxManager", "runtime", "networkManager", "tracing"}, h.recorder.snapshot())
+	assert.True(t, h.backgroundCanceledOnStop, "runCtx must be canceled before sandboxManager cleanup runs")
+	assert.Equal(t, 1, h.runtimeCloseCount(), "assembled.Close must be called exactly once")
+	require.NotNil(t, h.networkManager)
+	assert.ErrorIs(t, h.networkManager.Initialize(context.Background()), context.Canceled, "networkManager must be stopped")
+}
+
+func TestRunSignalNotifyContextSIGTERMRunsCleanupStack(t *testing.T) {
+	h := newFastletTestHarness(t)
+	addrCh := make(chan string, 1)
+	h.deps.listen = func(string) (net.Listener, error) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		addrCh <- ln.Addr().String()
+		return ln, nil
+	}
+	h.deps.serveServer = serveFastletServer
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- runWithDeps(sigCtx, h.deps)
+	}()
+
+	var addr string
+	select {
+	case addr = <-addrCh:
+	case err := <-runDone:
+		t.Fatalf("runWithDeps exited before listening: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Fastlet listener address")
+	}
+	waitForLivezReady(t, addr)
+
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+
+	select {
+	case err := <-runDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runWithDeps to shut down on SIGTERM")
+	}
+
+	assert.Equal(t, []string{"backgroundLoops", "sandboxManager", "runtime", "networkManager", "tracing"}, h.recorder.snapshot())
+	assert.True(t, h.backgroundCanceledOnStop, "runCtx must be canceled before sandboxManager cleanup runs")
+	assert.Equal(t, 1, h.runtimeCloseCount(), "assembled.Close must be called exactly once")
+	require.NotNil(t, h.networkManager)
+	assert.ErrorIs(t, h.networkManager.Initialize(context.Background()), context.Canceled, "networkManager must be stopped")
 }

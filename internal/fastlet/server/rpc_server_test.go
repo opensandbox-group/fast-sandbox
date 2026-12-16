@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -457,4 +459,221 @@ func (r *probingRuntime) InspectSandbox(ctx context.Context, identity fastletapi
 	_, span := observability.Start(ctx, "test.runtime.inspect")
 	defer span.End()
 	return r.serverRuntime.InspectSandbox(ctx, identity)
+}
+
+type blockingCreateRuntime struct {
+	*serverRuntime
+	entered     chan struct{}
+	release     chan struct{}
+	reqCanceled chan struct{}
+}
+
+func (r *blockingCreateRuntime) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-r.release:
+		return r.serverRuntime.EnsureSandbox(ctx, input)
+	case <-ctx.Done():
+		if r.reqCanceled != nil {
+			select {
+			case r.reqCanceled <- struct{}{}:
+			default:
+			}
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func TestFastletServerServeDrainsInFlightRequestsOnContextCancel(t *testing.T) {
+	rt := &blockingCreateRuntime{
+		serverRuntime: newServerRuntime(),
+		entered:       make(chan struct{}, 1),
+		release:       make(chan struct{}),
+	}
+	manager := newServerManager(t, rt, false)
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID: "sandbox-drain", Namespace: "default", Name: "sandbox-drain",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-drain", AssignmentAttempt: 1, FastletPodUID: "pod-uid-a",
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := listener.Addr().String()
+
+	srv := NewFastletServer(addr, manager)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(ctx, listener)
+	}()
+
+	reqBody, err := json.Marshal(fastletapi.CreateSandboxRequest{
+		RequestID:      "req-drain-create",
+		Identity:       identity,
+		SpecGeneration: 1,
+		Sandbox:        fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+	})
+	require.NoError(t, err)
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	type httpResult struct {
+		status int
+		err    error
+	}
+	respCh := make(chan httpResult, 1)
+	go func() {
+		resp, reqErr := client.Post("http://"+addr+"/api/v2/fastlet/create", "application/json", bytes.NewReader(reqBody))
+		if reqErr != nil {
+			respCh <- httpResult{err: reqErr}
+			return
+		}
+		defer resp.Body.Close()
+		respCh <- httpResult{status: resp.StatusCode}
+	}()
+
+	select {
+	case <-rt.entered:
+	case res := <-respCh:
+		t.Fatalf("create request finished before entering EnsureSandbox: status=%d err=%v", res.status, res.err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight create handler")
+	}
+
+	cancel()
+
+	// Serve must not return while the in-flight request is still draining.
+	select {
+	case serveErr := <-serveDone:
+		t.Fatalf("Serve returned before in-flight request finished draining: %v", serveErr)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// New connections must be rejected once shutdown begins.
+	conn, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+	if dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected listener to reject new connections during graceful shutdown")
+	}
+
+	close(rt.release)
+
+	select {
+	case res := <-respCh:
+		require.NoError(t, res.err)
+		require.Equal(t, http.StatusOK, res.status)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight HTTP response")
+	}
+
+	select {
+	case serveErr := <-serveDone:
+		require.NoError(t, serveErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Serve to exit after draining")
+	}
+}
+
+func TestFastletServerServeForceClosesTimedOutInFlightRequests(t *testing.T) {
+	rt := &blockingCreateRuntime{
+		serverRuntime: newServerRuntime(),
+		entered:       make(chan struct{}, 1),
+		release:       make(chan struct{}),
+		reqCanceled:   make(chan struct{}, 1),
+	}
+	manager := newServerManager(t, rt, false)
+	identity := fastletapi.SandboxIdentity{
+		SandboxUID: "sandbox-stuck", Namespace: "default", Name: "sandbox-stuck",
+		InstanceGeneration: 1, RuntimeInstanceID: "runtime-stuck", AssignmentAttempt: 1, FastletPodUID: "pod-uid-a",
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := listener.Addr().String()
+
+	srv := NewFastletServer(addr, manager)
+	srv.shutdownTimeout = 60 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(ctx, listener)
+	}()
+
+	reqBody, err := json.Marshal(fastletapi.CreateSandboxRequest{
+		RequestID:      "req-stuck-create",
+		Identity:       identity,
+		SpecGeneration: 1,
+		Sandbox:        fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+	})
+	require.NoError(t, err)
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	type httpResult struct {
+		status int
+		err    error
+	}
+	respCh := make(chan httpResult, 1)
+	go func() {
+		resp, reqErr := client.Post("http://"+addr+"/api/v2/fastlet/create", "application/json", bytes.NewReader(reqBody))
+		if reqErr != nil {
+			respCh <- httpResult{err: reqErr}
+			return
+		}
+		defer resp.Body.Close()
+		respCh <- httpResult{status: resp.StatusCode}
+	}()
+
+	select {
+	case <-rt.entered:
+	case res := <-respCh:
+		t.Fatalf("create request finished before entering EnsureSandbox: status=%d err=%v", res.status, res.err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stuck create handler")
+	}
+
+	cancel()
+
+	select {
+	case serveErr := <-serveDone:
+		require.ErrorIs(t, serveErr, context.DeadlineExceeded)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Serve to force-close timed-out handler")
+	}
+
+	select {
+	case <-rt.reqCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for BaseContext request cancellation on shutdown timeout")
+	}
+
+	select {
+	case <-respCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for HTTP client request to unblock after force-close")
+	}
+}
+
+func TestFastletServerServePreCanceledContextClosesListener(t *testing.T) {
+	manager := newServerManager(t, newServerRuntime(), false)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	srv := NewFastletServer(listener.Addr().String(), manager)
+	require.NoError(t, srv.Serve(ctx, listener))
+
+	_, acceptErr := listener.Accept()
+	require.Error(t, acceptErr, "listener must be closed when Serve is called with a canceled context")
+	require.True(t, errors.Is(acceptErr, net.ErrClosed))
 }

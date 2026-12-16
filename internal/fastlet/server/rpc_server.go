@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel/attribute"
@@ -21,18 +22,25 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
 
+const (
+	defaultReadHeaderTimeout = 10 * time.Second
+	defaultShutdownTimeout   = 5 * time.Second
+)
+
 // FastletServer handles HTTP requests from controller.
 type FastletServer struct {
-	addr           string
-	sandboxManager *fastletsandbox.SandboxManager
-	authenticator  *fastletauth.Authenticator
+	addr            string
+	sandboxManager  *fastletsandbox.SandboxManager
+	authenticator   *fastletauth.Authenticator
+	shutdownTimeout time.Duration
 }
 
 // NewFastletServer creates a new fastlet HTTP server.
 func NewFastletServer(addr string, sandboxManager *fastletsandbox.SandboxManager) *FastletServer {
 	return &FastletServer{
-		addr:           addr,
-		sandboxManager: sandboxManager,
+		addr:            addr,
+		sandboxManager:  sandboxManager,
+		shutdownTimeout: defaultShutdownTimeout,
 	}
 }
 
@@ -42,14 +50,75 @@ func (s *FastletServer) SetAuthenticator(authenticator *fastletauth.Authenticato
 	s.authenticator = authenticator
 }
 
-// Start starts the HTTP server.
-func (s *FastletServer) Start() error {
-	return http.ListenAndServe(s.addr, s.Handler())
+func (s *FastletServer) effectiveShutdownTimeout() time.Duration {
+	if s.shutdownTimeout > 0 {
+		return s.shutdownTimeout
+	}
+	return defaultShutdownTimeout
 }
 
-// Serve serves the Fastlet control protocol on an already-bound listener.
-func (s *FastletServer) Serve(listener net.Listener) error {
-	return http.Serve(listener, s.Handler())
+// Start binds s.addr and serves the Fastlet control protocol until ctx is
+// canceled or the listener fails.
+func (s *FastletServer) Start(ctx context.Context) error {
+	listener, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, listener)
+}
+
+// Serve serves the Fastlet control protocol on an already-bound listener until
+// ctx is canceled or the listener fails. On cancellation it drains in-flight
+// requests up to shutdownTimeout and force-closes stragglers before returning,
+// preventing process cleanup from racing active RPC handlers.
+func (s *FastletServer) Serve(ctx context.Context, listener net.Listener) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		_ = listener.Close()
+		return nil
+	}
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+
+	httpServer := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		BaseContext: func(net.Listener) context.Context {
+			return reqCtx
+		},
+	}
+
+	serveDone := make(chan struct{})
+	shutdownDone := make(chan error, 1)
+	go func() {
+		select {
+		case <-ctx.Done():
+			timeout := s.effectiveShutdownTimeout()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			err := httpServer.Shutdown(shutdownCtx)
+			if err != nil {
+				klog.ErrorS(err, "Fastlet HTTP server graceful shutdown timed out; forcing connection close", "timeout", timeout.String())
+				cancelReq()
+				err = errors.Join(err, httpServer.Close())
+			}
+			shutdownDone <- err
+		case <-serveDone:
+			shutdownDone <- nil
+		}
+	}()
+
+	serveErr := httpServer.Serve(listener)
+	close(serveDone)
+	shutdownErr := <-shutdownDone
+
+	if errors.Is(serveErr, http.ErrServerClosed) && ctx.Err() != nil {
+		return shutdownErr
+	}
+	return errors.Join(serveErr, shutdownErr)
 }
 
 // Handler exposes the Fastlet control protocol. It is separated from Start so
