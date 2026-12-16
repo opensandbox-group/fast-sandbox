@@ -1214,3 +1214,96 @@ func TestNodeRuntimeFenceScopedByRuntimeAndBridgesHeartbeatInterval(t *testing.T
 	require.Equal(t, []FastletID{ctrA.ID}, selectFor("pool-ctr", apiv1alpha2.RuntimeContainer, now.Add(6*time.Second)))
 	require.Equal(t, []FastletID{fcB.ID}, selectFor("pool-fc", apiv1alpha2.RuntimeFirecracker, now.Add(6*time.Second)))
 }
+
+func TestFencedNodeRuntimeFastletsAndNotify(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	now := registryNow
+	registry.clock = func() time.Time { return now }
+
+	fcA := readyFastlet("fc-a", 0, 5)
+	fcA.NodeName = "node-a"
+	fcA.RuntimeName = apiv1alpha2.RuntimeFirecracker
+	fcA.PoolName = "pool-fc"
+
+	fcANotReady := readyFastlet("fc-a-notready", 0, 5)
+	fcANotReady.NodeName = "node-a"
+	fcANotReady.PodIP = "10.0.0.2"
+	fcANotReady.PodReady = false
+	fcANotReady.RuntimeName = apiv1alpha2.RuntimeFirecracker
+	fcANotReady.PoolName = "pool-fc"
+
+	fcB := readyFastlet("fc-b", 0, 5)
+	fcB.NodeName = "node-b"
+	fcB.PodIP = "10.0.0.3"
+	fcB.RuntimeName = apiv1alpha2.RuntimeFirecracker
+	fcB.PoolName = "pool-fc"
+
+	ctrA := readyFastlet("ctr-a", 0, 5)
+	ctrA.NodeName = "node-a"
+	ctrA.PodIP = "10.0.0.4"
+	ctrA.RuntimeName = apiv1alpha2.RuntimeContainer
+	ctrA.PoolName = "pool-ctr"
+
+	seedFastlet(t, registry, fcA)
+	seedFastlet(t, registry, fcANotReady)
+	seedFastlet(t, registry, fcB)
+	seedFastlet(t, registry, ctrA)
+
+	require.Empty(t, registry.FencedNodeRuntimeFastlets(now))
+
+	registry.RecordFeedback(fcA.ID, LocalFeedback{
+		PodUID:     fcA.PodUID,
+		Code:       fastletapi.ErrorRuntimeUnavailable,
+		Reason:     fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+		ObservedAt: now,
+	})
+	select {
+	case <-registry.NodeRuntimeFenceNotify():
+	default:
+		t.Fatal("expected RecordFeedback to signal NodeRuntimeFenceNotify")
+	}
+
+	targets := registry.FencedNodeRuntimeFastlets(now.Add(time.Second))
+	require.Len(t, targets, 1)
+	require.Equal(t, fcA.ID, targets[0].ID, "only ready Firecracker Fastlets on node-a should be probed")
+
+	// Heartbeat reporting NodeRuntimeUnavailable also signals recovery probing.
+	require.NoError(t, registry.ApplyHeartbeat(fcB.ID, fcB.PodUID, &fastletapi.HeartbeatResponse{
+		FastletStatus: fastletapi.FastletStatus{
+			FastletPodUID:          fcB.PodUID,
+			RuntimeReady:           true,
+			InfraReady:             true,
+			RuntimeProfileHash:     fcB.RuntimeProfileHash,
+			ResourceProfileHash:    fcB.ResourceProfileHash,
+			Admission:              fcB.Admission,
+			NodeRuntimeUnavailable: true,
+		},
+		Sequence: 2,
+		Cache:    fastletapi.CacheSnapshot{Epoch: fcB.CacheEpoch, Revision: 1, Full: true, Complete: true},
+	}, now.Add(time.Second)))
+	select {
+	case <-registry.NodeRuntimeFenceNotify():
+	default:
+		t.Fatal("expected NodeRuntimeUnavailable heartbeat to signal NodeRuntimeFenceNotify")
+	}
+	targets = registry.FencedNodeRuntimeFastlets(now.Add(time.Second))
+	require.Len(t, targets, 2)
+
+	// Clearing both nodes empties FencedNodeRuntimeFastlets.
+	for _, info := range []FastletInfo{fcA, fcB} {
+		require.NoError(t, registry.ApplyHeartbeat(info.ID, info.PodUID, &fastletapi.HeartbeatResponse{
+			FastletStatus: fastletapi.FastletStatus{
+				FastletPodUID:          info.PodUID,
+				RuntimeReady:           true,
+				InfraReady:             true,
+				RuntimeProfileHash:     info.RuntimeProfileHash,
+				ResourceProfileHash:    info.ResourceProfileHash,
+				Admission:              info.Admission,
+				NodeRuntimeUnavailable: false,
+			},
+			Sequence: 3,
+			Cache:    fastletapi.CacheSnapshot{Epoch: info.CacheEpoch, Revision: 1, Full: true, Complete: true},
+		}, now.Add(3*time.Second)))
+	}
+	require.Empty(t, registry.FencedNodeRuntimeFastlets(now.Add(3*time.Second)))
+}

@@ -2,6 +2,7 @@ package fastletcontrol
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"sync"
 	"time"
@@ -18,7 +19,10 @@ import (
 )
 
 // fastletAppLabelValue is the "app" label value marking a Pod as a platform-managed Fastlet.
-const fastletAppLabelValue = "sandbox-fastlet"
+const (
+	fastletAppLabelValue         = "sandbox-fastlet"
+	defaultRecoveryProbeInterval = time.Second
+)
 
 type HeartbeatClient interface {
 	Heartbeat(ctx context.Context, fastletIP string, req *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error)
@@ -33,6 +37,7 @@ type Loop struct {
 	FastletClient          HeartbeatClient
 	Interval               time.Duration
 	ReadinessRetryInterval time.Duration
+	RecoveryProbeInterval  time.Duration
 	RequestTimeout         time.Duration
 	MaxConcurrent          int
 	probeSemaphore         chan struct{}
@@ -44,7 +49,8 @@ func NewLoop(cache ctrlcache.Cache, registry *placement.InMemoryRegistry, fastle
 	return &Loop{
 		Cache: cache, Registry: registry, FastletClient: fastletClient,
 		Interval: 20 * time.Second, ReadinessRetryInterval: time.Second,
-		RequestTimeout: 5 * time.Second, MaxConcurrent: 8,
+		RecoveryProbeInterval: defaultRecoveryProbeInterval,
+		RequestTimeout:        5 * time.Second, MaxConcurrent: 8,
 	}
 }
 
@@ -90,6 +96,7 @@ func (l *Loop) Start(ctx context.Context) {
 	}
 
 	l.Registry.SetStaleAfter(3 * l.Interval)
+	go l.runNodeRuntimeRecoveryLoop(ctx)
 	for {
 		timer := time.NewTimer(l.nextInterval())
 		select {
@@ -350,6 +357,77 @@ func (l *Loop) probeUntilSchedulable(ctx context.Context, observed placement.Fas
 // complete readiness observation — a full Fastlet may still be ineligible,
 // but positive capacity proves readiness initialization has converged and
 // steady-state polling can resume.
+// runNodeRuntimeRecoveryLoop sleeps idle while no node runtime is fenced and
+// polls only fenced-node Fastlets at RecoveryProbeInterval (default 1s) once
+// signaled, lifting stale node fences well before Kubernetes advances a
+// maxUnavailable=1 DaemonSet rollout to the next node.
+func (l *Loop) runNodeRuntimeRecoveryLoop(ctx context.Context) {
+	if l.Registry == nil || l.FastletClient == nil {
+		return
+	}
+	notify := l.Registry.NodeRuntimeFenceNotify()
+	for {
+		targets := l.Registry.FencedNodeRuntimeFastlets(time.Now())
+		if len(targets) == 0 {
+			if notify == nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-notify:
+				continue
+			}
+		}
+		interval := l.RecoveryProbeInterval
+		if interval <= 0 {
+			interval = defaultRecoveryProbeInterval
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		l.probeFencedNodeRuntimeOnce(ctx)
+	}
+}
+
+func (l *Loop) probeFencedNodeRuntimeOnce(ctx context.Context) {
+	targets := l.Registry.FencedNodeRuntimeFastlets(time.Now())
+	if len(targets) == 0 {
+		return
+	}
+	maxConcurrent := l.MaxConcurrent
+	if maxConcurrent <= 0 {
+		maxConcurrent = 8
+	}
+	timeout := l.RequestTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	semaphore := l.probeSemaphore
+	if semaphore == nil {
+		semaphore = make(chan struct{}, maxConcurrent)
+	}
+	var group sync.WaitGroup
+	for _, info := range targets {
+		group.Add(1)
+		go func(info placement.FastletInfo) {
+			defer group.Done()
+			select {
+			case semaphore <- struct{}{}:
+				defer func() { <-semaphore }()
+			case <-ctx.Done():
+				return
+			}
+			l.probeOne(ctx, info, timeout, 1)
+		}(info)
+	}
+	group.Wait()
+}
+
 func (l *Loop) probeOne(ctx context.Context, info placement.FastletInfo, timeout time.Duration, attempt int) bool {
 	logger := klog.Background().WithName("fastlet-heartbeat-loop")
 	requestContext, cancel := context.WithTimeout(ctx, timeout)
@@ -369,6 +447,10 @@ func (l *Loop) probeOne(ctx context.Context, info placement.FastletInfo, timeout
 		return false
 	}
 	if err := l.Registry.ApplyHeartbeat(info.ID, info.PodUID, heartbeat, time.Now()); err != nil {
+		if errors.Is(err, placement.ErrStaleHeartbeat) {
+			logger.V(2).Info("ignoring out-of-order fastlet heartbeat", "pod", info.PodName, "podUID", info.PodUID)
+			return false
+		}
 		logger.Error(err, "Reject Fastlet Heartbeat", "pod", info.PodName, "podUID", info.PodUID)
 		return false
 	}
