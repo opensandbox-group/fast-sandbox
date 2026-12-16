@@ -818,7 +818,7 @@ func TestSharedSnapfilesMaterializeRejectsSymlinksAndInvalidOptionalBundles(t *t
 }
 
 func TestRollbackFailedCreatePrunesRetiredSharedSnapfiles(t *testing.T) {
-	client, _, _ := sharedSnapfilesFixture(t, nil)
+	client, _, _ := sharedSnapfilesFixture(t)
 	ctx := context.Background()
 	state := &sandboxState{SandboxID: "failed-create", SnapfilesRef: "r.example/team/t:v1"}
 	layout := newSandboxLayout(state.SandboxID)
