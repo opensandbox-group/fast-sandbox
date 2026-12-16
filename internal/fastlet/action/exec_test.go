@@ -2,15 +2,19 @@ package action
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
+	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	actionapi "fast-sandbox/internal/protocol/action"
@@ -215,6 +219,886 @@ func TestExecActionRetriesUntilSuccess(t *testing.T) {
 	require.Equal(t, 3, execRunner.count())
 }
 
+func TestExecActionTimingSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		deadline  time.Duration
+		attempts  int
+		execution int
+		backoff   int
+		outcome   string
+	}{
+		{name: "first success", attempts: 1, execution: 10, outcome: execResultSuccess},
+		{name: "retried success", failures: 2, attempts: 3, execution: 30, backoff: 150, outcome: execResultSuccess},
+		{name: "exhausted", failures: 3, attempts: 3, execution: 30, backoff: 150, outcome: execResultError},
+		{name: "canceled during wait", failures: 3, deadline: 35 * time.Millisecond, attempts: 1, execution: 10, backoff: 25, outcome: execResultCanceled},
+		{name: "canceled during exec", failures: 3, deadline: 5 * time.Millisecond, attempts: 1, execution: 5, outcome: execResultCanceled},
+		{name: "already canceled", deadline: -time.Millisecond, outcome: execResultCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logging := klog.CaptureState()
+				defer logging.Restore()
+				var logs []string
+				klog.SetLogger(funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{}))
+
+				handler := runtimeInitHandler()
+				handler.Name = "custom-init"
+				handler.Exec.MaxRetries = 2
+				manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+				require.NoError(t, err)
+				runner := &recordingExecRunner{fn: func(ctx context.Context, attempt int, _ ExecRequest) ExecResult {
+					select {
+					case <-ctx.Done():
+						return ExecResult{Err: ctx.Err(), ExitCode: -1}
+					case <-time.After(10 * time.Millisecond):
+					}
+					if attempt <= tc.failures {
+						return ExecResult{ExitCode: 7, Err: errors.New("exit status 7"), Stdout: "private-output", Stderr: "private-output"}
+					}
+					return ExecResult{Stdout: "private-output"}
+				}}
+				manager.SetExecRunner(runner)
+				ctx := context.Background()
+				if tc.deadline != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+					defer cancel()
+				}
+				err = manager.runExecAction(ctx, nil, handler, execOpApply, string(actionapi.LifecycleHookDataPlaneReady),
+					1, attachment("sb-timing"), "private-input", "private-header", []string{"private-argv"})
+				if tc.outcome == execResultSuccess {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+				if tc.outcome == execResultCanceled {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				}
+				require.Equal(t, tc.attempts, runner.count())
+				summaries := 0
+				for _, line := range logs {
+					require.NotContains(t, line, "private-")
+					var fields map[string]any
+					require.NoError(t, json.Unmarshal([]byte(line), &fields))
+					if fields["msg"] != "fastlet action exec finished" {
+						continue
+					}
+					summaries++
+					require.Equal(t, "sb-timing", fields["sandboxUID"])
+					require.Equal(t, handler.Name, fields["handler"])
+					require.Equal(t, tc.outcome, fields["outcome"])
+					require.Equal(t, float64(tc.attempts), fields["attempts"])
+					require.Equal(t, float64(tc.execution), fields["execDurationMs"])
+					require.Equal(t, float64(tc.backoff), fields["backoffDurationMs"])
+					require.Equal(t, float64(0), fields["preparationDurationMs"])
+					require.Equal(t, float64(tc.execution+tc.backoff), fields["totalDurationMs"])
+				}
+				require.Equal(t, 1, summaries)
+			})
+		})
+	}
+}
+
+func TestRuntimeInitRetryBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		handler    string
+		retries    int32
+		timeout    int32
+		readyAfter time.Duration
+		runTime    time.Duration
+		firstRun   time.Duration
+		cancelAt   time.Duration
+		attempts   int
+		elapsed    time.Duration
+		wantErrors []string
+	}{
+		{name: "immediate success", retries: 10, timeout: 15, attempts: 1},
+		{name: "short capped waits", retries: 10, timeout: 15, readyAfter: 325 * time.Millisecond, attempts: 5, elapsed: 350 * time.Millisecond},
+		{name: "slow boot at fast window edge", retries: 10, timeout: 15, readyAfter: 5 * time.Second, attempts: 52, elapsed: 5050 * time.Millisecond},
+		{name: "escalates backoff after 5s fast window", retries: 10, timeout: 15, readyAfter: 7 * time.Second, attempts: 56, elapsed: 7450 * time.Millisecond},
+		{name: "ready near old worst case ceiling", retries: 10, timeout: 15, readyAfter: 170 * time.Second, attempts: 219, elapsed: 170450 * time.Millisecond},
+		{name: "default budget expires", retries: 10, timeout: 15, readyAfter: 172 * time.Second, attempts: 220, elapsed: 171550 * time.Millisecond, wantErrors: []string{"retry budget exhausted after 2m51.55s", "exit=7"}},
+		{name: "budget expires during wait", retries: 1, timeout: 1, readyAfter: 3 * time.Second, attempts: 21, elapsed: 2050 * time.Millisecond, wantErrors: []string{"retry budget exhausted after 2.05s", "exit=7"}},
+		{name: "budget clips inflight execution", retries: 1, timeout: 1, readyAfter: 3 * time.Second, runTime: 700 * time.Millisecond, attempts: 3, elapsed: 2050 * time.Millisecond, wantErrors: []string{"retry budget exhausted after 2.05s", "exit=7"}},
+		{name: "single attempt timeout still retries", retries: 10, timeout: 15, firstRun: 20 * time.Second, runTime: 10 * time.Millisecond, attempts: 2, elapsed: 15060 * time.Millisecond},
+		{name: "zero retries remains one attempt", timeout: 15, readyAfter: time.Second, attempts: 1, wantErrors: []string{"exit=7"}},
+		{name: "other handler retains exponential waits", handler: "custom-init", retries: 10, timeout: 15, readyAfter: 10 * time.Second, attempts: 11, elapsed: 6550 * time.Millisecond, wantErrors: []string{"attempt 11/11", "exit=7"}},
+		{name: "caller cancels during wait", retries: 10, timeout: 15, readyAfter: time.Second, cancelAt: 35 * time.Millisecond, attempts: 1, elapsed: 35 * time.Millisecond},
+		{name: "caller cancels during execution", retries: 10, timeout: 15, runTime: 10 * time.Millisecond, cancelAt: 5 * time.Millisecond, attempts: 1, elapsed: 5 * time.Millisecond},
+		{name: "caller already canceled", retries: 10, timeout: 15, cancelAt: -time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logging := klog.CaptureState()
+				defer logging.Restore()
+				var logs []string
+				klog.SetLogger(funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{}))
+
+				handler := runtimeInitHandler()
+				if tc.handler != "" {
+					handler.Name = tc.handler
+				}
+				handler.Exec.MaxRetries = tc.retries
+				handler.Exec.TimeoutSeconds = tc.timeout
+				manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+				require.NoError(t, err)
+
+				var notifyCount atomic.Int32
+				manager.SetChangeNotifier(func(string) {
+					notifyCount.Add(1)
+				})
+
+				started := time.Now()
+				var starts []time.Duration
+				forceSuccess := false
+				runner := &recordingExecRunner{fn: func(ctx context.Context, attempt int, _ ExecRequest) ExecResult {
+					starts = append(starts, time.Since(started))
+					if forceSuccess {
+						return ExecResult{}
+					}
+					duration := tc.runTime
+					if attempt == 1 && tc.firstRun > 0 {
+						duration = tc.firstRun
+					}
+					if duration > 0 {
+						select {
+						case <-ctx.Done():
+							return ExecResult{ExitCode: -1, TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded), Err: ctx.Err()}
+						case <-time.After(duration):
+						}
+					}
+					if time.Since(started) < tc.readyAfter {
+						return ExecResult{ExitCode: 7, Err: errors.New("private-error"), Stdout: "private-output", Stderr: "private-output"}
+					}
+					return ExecResult{}
+				}}
+				manager.SetExecRunner(runner)
+
+				var failures []string
+				manager.SetTerminalFailureCallback(func(_ string, _ Attachment, _ string, message string) {
+					failures = append(failures, message)
+				})
+
+				att := attachment("sb-budget")
+				desired := []DesiredInput{{Handler: handler.Name, Input: "private-input", SensitiveInput: "private-header"}}
+				_, _, err = manager.Reconcile(context.Background(), att, 1, desired)
+				require.NoError(t, err)
+				notifyCount.Store(0)
+
+				ctx := context.Background()
+				if tc.cancelAt != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.cancelAt)
+					defer cancel()
+				}
+				state := manager.getState(att.SandboxUID)
+				checkpoint := HookCheckpoint{Name: actionapi.LifecycleHookDataPlaneReady, Sequence: 1}
+				err = manager.invokeExecHook(ctx, state, handler, 1, att, checkpoint)
+				synctest.Wait()
+
+				require.Equal(t, tc.elapsed, time.Since(started))
+				require.Equal(t, tc.attempts, runner.count())
+				if tc.name == "short capped waits" {
+					require.Equal(t, []time.Duration{
+						0, 50 * time.Millisecond, 150 * time.Millisecond, 250 * time.Millisecond, 350 * time.Millisecond,
+					}, starts)
+				}
+				if tc.name == "escalates backoff after 5s fast window" {
+					require.Equal(t, []time.Duration{
+						5050 * time.Millisecond,
+						5250 * time.Millisecond,
+						5650 * time.Millisecond,
+						6450 * time.Millisecond,
+						7450 * time.Millisecond,
+					}, starts[51:])
+				}
+				if tc.name == "default budget expires" {
+					// First failure + terminal budget exhaustion only, not per-attempt.
+					require.Equal(t, int32(2), notifyCount.Load())
+				}
+
+				binding := state.bindings[handler.Name]
+				switch {
+				case tc.cancelAt != 0:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Empty(t, failures)
+					require.False(t, binding.terminalFailed)
+					require.Equal(t, "private-header", binding.sensitiveInput)
+					forceSuccess = true
+					require.NoError(t, manager.invokeExecHook(context.Background(), state, handler, 1, att, checkpoint))
+					synctest.Wait()
+					require.Empty(t, binding.sensitiveInput)
+				case len(tc.wantErrors) > 0:
+					for _, want := range tc.wantErrors {
+						require.ErrorContains(t, err, want)
+					}
+					require.Len(t, failures, 1)
+					for _, want := range tc.wantErrors {
+						require.Contains(t, failures[0], want)
+					}
+					require.NotContains(t, failures[0], "private-")
+					require.True(t, binding.terminalFailed)
+					require.Empty(t, binding.sensitiveInput)
+					require.Empty(t, state.desired[0].SensitiveInput)
+					require.Equal(t, string(apiv1alpha2.ActionFailed), binding.status.State)
+					_, _, err = manager.Reconcile(context.Background(), att, 1, desired)
+					require.Error(t, err)
+					require.Equal(t, tc.attempts, runner.count())
+					require.Len(t, failures, 1)
+				default:
+					require.NoError(t, err)
+					require.Empty(t, failures)
+					require.Empty(t, binding.sensitiveInput)
+					require.Equal(t, string(apiv1alpha2.ActionReady), binding.status.State)
+				}
+				for _, line := range logs {
+					require.NotContains(t, line, "private-")
+					require.NotContains(t, line, `"maxAttempts":0`)
+				}
+			})
+		})
+	}
+}
+
+func TestRuntimeInitRetryBudgetWrapsLastOutputWhenNotSensitive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logging := klog.CaptureState()
+		defer logging.Restore()
+		var logs []string
+		klog.SetLogger(funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{Verbosity: 2}))
+
+		handler := runtimeInitHandler()
+		handler.Exec.MaxRetries = 1
+		handler.Exec.TimeoutSeconds = 1
+		manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+		require.NoError(t, err)
+		manager.SetExecRunner(&recordingExecRunner{fn: func(_ context.Context, _ int, _ ExecRequest) ExecResult {
+			return ExecResult{ExitCode: 22, Stdout: `{"error":"bad init payload"}`, Err: errors.New("exit status 22")}
+		}})
+
+		var failures []string
+		manager.SetTerminalFailureCallback(func(_ string, _ Attachment, _ string, message string) {
+			failures = append(failures, message)
+		})
+
+		att := attachment("sb-wrap-output")
+		_, _, err = manager.Reconcile(context.Background(), att, 1, []DesiredInput{{Handler: handler.Name, Input: `{}`}})
+		require.NoError(t, err)
+		err = manager.ReachHook(context.Background(), att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1)
+		synctest.Wait()
+
+		require.ErrorContains(t, err, "retry budget exhausted after 2.05s")
+		require.ErrorContains(t, err, "exit=22")
+		require.ErrorContains(t, err, "bad init payload")
+		require.Len(t, failures, 1)
+		require.Contains(t, failures[0], "bad init payload")
+
+		sawBudgetField := false
+		for _, line := range logs {
+			require.NotContains(t, line, `"maxAttempts":0`)
+			if strings.Contains(line, `"retryBudgetMs":2050`) {
+				sawBudgetField = true
+			}
+		}
+		require.True(t, sawBudgetField, "V(2) logs in budget mode must report retryBudgetMs instead of maxAttempts=0")
+	})
+}
+
+func TestRuntimeInitRetryBudgetPreemptedByDelete(t *testing.T) {
+	t.Run("async RecordHook fast-failing loop preempted by Delete", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 10
+			handler.Exec.TimeoutSeconds = 15
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+			require.NoError(t, err)
+
+			var failures atomic.Int32
+			manager.SetTerminalFailureCallback(func(string, Attachment, string, string) {
+				failures.Add(1)
+			})
+			runner := &recordingExecRunner{fn: func(_ context.Context, _ int, _ ExecRequest) ExecResult {
+				return ExecResult{ExitCode: 7, Err: errors.New("exit status 7")}
+			}}
+			manager.SetExecRunner(runner)
+
+			att := attachment("sb-delete-fast")
+			require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{{
+				Handler:        handler.Name,
+				Input:          `{"sandboxId":"sb-delete-fast"}`,
+				SensitiveInput: "secret",
+			}}))
+			require.NoError(t, manager.RecordHook(att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1))
+
+			// Let attempt 1 run and park in backoff sleep, then issue Delete with a 5s deadline.
+			time.Sleep(10 * time.Millisecond)
+			deleteStart := time.Now()
+			deleteCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, manager.Delete(deleteCtx, att.SandboxUID))
+			require.Less(t, time.Since(deleteStart), 100*time.Millisecond)
+			synctest.Wait()
+
+			require.Equal(t, 1, runner.count())
+			require.Zero(t, failures.Load())
+			require.Nil(t, manager.getState(att.SandboxUID))
+		})
+	})
+
+	t.Run("in-flight slow attempt preempted by DeleteOwned", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 10
+			handler.Exec.TimeoutSeconds = 15
+			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{handler}, actionapi.APIVersionV2, nil)
+			require.NoError(t, err)
+
+			attemptStarted := make(chan struct{})
+			runner := &recordingExecRunner{fn: func(ctx context.Context, _ int, _ ExecRequest) ExecResult {
+				close(attemptStarted)
+				select {
+				case <-ctx.Done():
+					return ExecResult{ExitCode: -1, Err: ctx.Err()}
+				case <-time.After(10 * time.Second):
+					return ExecResult{}
+				}
+			}}
+			manager.SetExecRunner(runner)
+
+			att := attachment("sb-delete-inflight")
+			att.APIVersion = actionapi.APIVersionV2
+			att.FastletPodUID = "pod-1"
+			att.InstanceGeneration = 1
+			att.AssignmentAttempt = 1
+			att.RouteGeneration = 1
+			require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{{
+				Handler:        handler.Name,
+				Input:          `{"sandboxId":"sb-delete-inflight"}`,
+				SensitiveInput: "secret",
+			}}))
+			require.NoError(t, manager.RecordHook(att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1))
+			<-attemptStarted
+
+			deleteStart := time.Now()
+			deleteCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, manager.DeleteOwned(deleteCtx, att))
+			require.Less(t, time.Since(deleteStart), 100*time.Millisecond)
+			synctest.Wait()
+
+			require.Equal(t, 1, runner.count())
+			require.Nil(t, manager.getState(att.SandboxUID))
+		})
+	})
+
+	t.Run("stale owner DeleteOwned does not preempt active runtime-init", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 10
+			handler.Exec.TimeoutSeconds = 15
+			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{handler}, actionapi.APIVersionV2, nil)
+			require.NoError(t, err)
+
+			attemptStarted := make(chan struct{})
+			releaseAttempt := make(chan struct{})
+			runner := &recordingExecRunner{fn: func(ctx context.Context, _ int, _ ExecRequest) ExecResult {
+				close(attemptStarted)
+				select {
+				case <-ctx.Done():
+					return ExecResult{ExitCode: -1, Err: ctx.Err()}
+				case <-releaseAttempt:
+					return ExecResult{}
+				}
+			}}
+			manager.SetExecRunner(runner)
+
+			att := attachment("sb-stale-delete")
+			att.APIVersion = actionapi.APIVersionV2
+			att.FastletPodUID = "pod-1"
+			att.InstanceGeneration = 2
+			att.AssignmentAttempt = 1
+			att.RouteGeneration = 1
+			stale := att
+			stale.ID = "att-old"
+			stale.InstanceGeneration = 1
+
+			require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{{Handler: handler.Name, Input: `{}`}}))
+			require.NoError(t, manager.RecordHook(att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1))
+			<-attemptStarted
+
+			require.ErrorContains(t, manager.DeleteOwned(context.Background(), stale), "stale Sandbox owner")
+			close(releaseAttempt)
+			synctest.Wait()
+
+			statuses, appliedGen := manager.Statuses(att.SandboxUID)
+			require.Equal(t, int64(1), appliedGen)
+			require.Len(t, statuses, 1)
+			require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+		})
+	})
+
+	t.Run("canceled Delete does not preempt or wedge active runtime-init", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 10
+			handler.Exec.TimeoutSeconds = 15
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+			require.NoError(t, err)
+
+			attemptStarted := make(chan struct{})
+			releaseAttempt := make(chan struct{})
+			runner := &recordingExecRunner{fn: func(ctx context.Context, _ int, _ ExecRequest) ExecResult {
+				close(attemptStarted)
+				select {
+				case <-ctx.Done():
+					return ExecResult{ExitCode: -1, Err: ctx.Err()}
+				case <-releaseAttempt:
+					return ExecResult{}
+				}
+			}}
+			manager.SetExecRunner(runner)
+
+			att := attachment("sb-canceled-delete")
+			require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{{
+				Handler:        handler.Name,
+				Input:          `{}`,
+				SensitiveInput: "keep-secret",
+			}}))
+			require.NoError(t, manager.RecordHook(att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1))
+			<-attemptStarted
+
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			require.ErrorIs(t, manager.Delete(canceledCtx, att.SandboxUID), context.Canceled)
+
+			close(releaseAttempt)
+			synctest.Wait()
+
+			statuses, appliedGen := manager.Statuses(att.SandboxUID)
+			require.Equal(t, int64(1), appliedGen)
+			require.Len(t, statuses, 1)
+			require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+		})
+	})
+}
+
+func TestRuntimeInitRetryBudgetStopsOnObsoleteRevision(t *testing.T) {
+	t.Run("attachment replaced during retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 10
+			handler.Exec.TimeoutSeconds = 15
+			handler.Exec.Command = []string{
+				"/usr/bin/curl", "-fsS",
+				"-H", "@{{.Sensitive.File}}",
+				"http://{{.Attachment.Network.IP}}:44772/internal/init",
+			}
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+			require.NoError(t, err)
+
+			att1 := attachment("sb-replace")
+			att1.ID = "att-1"
+			att1.IP = "172.30.0.10"
+			att1.InstanceGeneration = 1
+			att1.RuntimeInstanceID = "rt-1"
+
+			att2 := att1
+			att2.ID = "att-2"
+			att2.IP = "172.30.0.20"
+			att2.InstanceGeneration = 2
+			att2.RuntimeInstanceID = "rt-2"
+
+			var failures []string
+			manager.SetTerminalFailureCallback(func(_ string, _ Attachment, _ string, message string) {
+				failures = append(failures, message)
+			})
+
+			var observedSecrets []string
+			var observedURLs []string
+			runner := &recordingExecRunner{fn: func(_ context.Context, _ int, req ExecRequest) ExecResult {
+				url := req.Command[len(req.Command)-1]
+				observedURLs = append(observedURLs, url)
+				secretPath := strings.TrimPrefix(req.Command[3], "@")
+				raw, readErr := os.ReadFile(secretPath)
+				require.NoError(t, readErr)
+				observedSecrets = append(observedSecrets, string(raw))
+				if strings.Contains(url, att1.IP) {
+					require.NoError(t, manager.RegisterDesired(att2, 1, []DesiredInput{{
+						Handler:        handler.Name,
+						Input:          `{"sandboxId":"sb-replace"}`,
+						SensitiveInput: "new-secret",
+					}}))
+					return ExecResult{ExitCode: 7, Err: errors.New("exit status 7")}
+				}
+				return ExecResult{}
+			}}
+			manager.SetExecRunner(runner)
+
+			_, _, err = manager.Reconcile(context.Background(), att1, 1, []DesiredInput{{
+				Handler:        handler.Name,
+				Input:          `{"sandboxId":"sb-replace"}`,
+				SensitiveInput: "old-secret",
+			}})
+			require.NoError(t, err)
+
+			started := time.Now()
+			err = manager.ReachHook(context.Background(), att1.SandboxUID, att1, actionapi.LifecycleHookDataPlaneReady, 1)
+			synctest.Wait()
+			require.ErrorIs(t, err, errExecRevisionObsolete)
+			require.Equal(t, time.Duration(0), time.Since(started))
+			require.Equal(t, 1, runner.count())
+			require.Empty(t, failures)
+
+			state := manager.getState(att1.SandboxUID)
+			state.mu.RLock()
+			require.False(t, state.bindings[handler.Name].terminalFailed)
+			require.Equal(t, "new-secret", state.bindings[handler.Name].sensitiveInput)
+			require.Equal(t, "new-secret", state.desired[0].SensitiveInput)
+			state.mu.RUnlock()
+
+			require.NoError(t, manager.ReachHook(context.Background(), att2.SandboxUID, att2, actionapi.LifecycleHookDataPlaneReady, 1))
+			synctest.Wait()
+			require.Equal(t, 2, runner.count())
+			require.Equal(t, []string{
+				"http://172.30.0.10:44772/internal/init",
+				"http://172.30.0.20:44772/internal/init",
+			}, observedURLs)
+			require.Equal(t, []string{"old-secret", "new-secret"}, observedSecrets)
+			require.Empty(t, failures)
+
+			state.mu.RLock()
+			require.Equal(t, string(apiv1alpha2.ActionReady), state.bindings[handler.Name].status.State)
+			require.Empty(t, state.bindings[handler.Name].sensitiveInput)
+			require.Empty(t, state.desired[0].SensitiveInput)
+			state.mu.RUnlock()
+		})
+	})
+
+	t.Run("generation advanced during wait preempts immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 10
+			handler.Exec.TimeoutSeconds = 15
+			handler.Exec.Command = []string{
+				"/usr/bin/curl", "-fsS",
+				"--gen={{.Revision.SpecGeneration}}",
+				"-H", "@{{.Sensitive.File}}",
+				"http://{{.Attachment.Network.IP}}:44772/internal/init",
+			}
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+			require.NoError(t, err)
+
+			att := attachment("sb-gen")
+			var failures []string
+			manager.SetTerminalFailureCallback(func(_ string, _ Attachment, _ string, message string) {
+				failures = append(failures, message)
+			})
+
+			var observedGens []string
+			var observedSecrets []string
+			firstAttemptDone := make(chan struct{})
+			runner := &recordingExecRunner{fn: func(_ context.Context, _ int, req ExecRequest) ExecResult {
+				genFlag := req.Command[2]
+				observedGens = append(observedGens, genFlag)
+				secretPath := strings.TrimPrefix(req.Command[4], "@")
+				raw, readErr := os.ReadFile(secretPath)
+				require.NoError(t, readErr)
+				observedSecrets = append(observedSecrets, string(raw))
+				if genFlag == "--gen=1" {
+					close(firstAttemptDone)
+					return ExecResult{ExitCode: 7, Err: errors.New("exit status 7")}
+				}
+				return ExecResult{}
+			}}
+			manager.SetExecRunner(runner)
+
+			_, _, err = manager.Reconcile(context.Background(), att, 1, []DesiredInput{{
+				Handler:        handler.Name,
+				Input:          `{"sandboxId":"sb-gen"}`,
+				SensitiveInput: "gen-secret",
+			}})
+			require.NoError(t, err)
+
+			started := time.Now()
+			hookErrCh := make(chan error, 1)
+			go func() {
+				hookErrCh <- manager.ReachHook(context.Background(), att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1)
+			}()
+			<-firstAttemptDone
+			time.Sleep(25 * time.Millisecond)
+			require.NoError(t, manager.RegisterDesired(att, 2, []DesiredInput{{
+				Handler: handler.Name,
+				Input:   `{"sandboxId":"sb-gen"}`,
+			}}))
+
+			err = <-hookErrCh
+			require.Equal(t, 25*time.Millisecond, time.Since(started), "generation change must wake backoff wait immediately")
+			synctest.Wait()
+			require.ErrorIs(t, err, errExecRevisionObsolete)
+			require.Empty(t, failures)
+			require.Equal(t, []string{"--gen=1", "--gen=2"}, observedGens)
+			require.Equal(t, []string{"gen-secret", "gen-secret"}, observedSecrets)
+
+			state := manager.getState(att.SandboxUID)
+			state.mu.RLock()
+			require.Equal(t, string(apiv1alpha2.ActionReady), state.bindings[handler.Name].status.State)
+			require.False(t, state.bindings[handler.Name].terminalFailed)
+			require.Empty(t, state.bindings[handler.Name].sensitiveInput)
+			require.Empty(t, state.desired[0].SensitiveInput)
+			state.mu.RUnlock()
+		})
+	})
+
+	t.Run("attachment replaced at budget expiry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 1
+			handler.Exec.TimeoutSeconds = 1
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+			require.NoError(t, err)
+
+			att1 := attachment("sb-expire-replace")
+			att1.ID = "att-1"
+			att1.InstanceGeneration = 1
+			att1.RuntimeInstanceID = "rt-1"
+
+			att2 := att1
+			att2.ID = "att-2"
+			att2.IP = "172.30.0.22"
+			att2.InstanceGeneration = 2
+			att2.RuntimeInstanceID = "rt-2"
+
+			var failures []string
+			manager.SetTerminalFailureCallback(func(_ string, _ Attachment, _ string, message string) {
+				failures = append(failures, message)
+			})
+
+			runner := &recordingExecRunner{fn: func(ctx context.Context, _ int, _ ExecRequest) ExecResult {
+				select {
+				case <-ctx.Done():
+					require.NoError(t, manager.RegisterDesired(att2, 1, []DesiredInput{{
+						Handler:        handler.Name,
+						Input:          `{"sandboxId":"sb-expire-replace"}`,
+						SensitiveInput: "replacement-secret",
+					}}))
+					return ExecResult{ExitCode: -1, TimedOut: true, Err: ctx.Err()}
+				case <-time.After(700 * time.Millisecond):
+					return ExecResult{ExitCode: 7, Err: errors.New("exit status 7")}
+				}
+			}}
+			manager.SetExecRunner(runner)
+
+			_, _, err = manager.Reconcile(context.Background(), att1, 1, []DesiredInput{{
+				Handler:        handler.Name,
+				Input:          `{"sandboxId":"sb-expire-replace"}`,
+				SensitiveInput: "old-secret",
+			}})
+			require.NoError(t, err)
+
+			err = manager.ReachHook(context.Background(), att1.SandboxUID, att1, actionapi.LifecycleHookDataPlaneReady, 1)
+			synctest.Wait()
+			require.ErrorIs(t, err, errExecRevisionObsolete)
+			require.Equal(t, 3, runner.count())
+			require.Empty(t, failures)
+
+			state := manager.getState(att1.SandboxUID)
+			state.mu.RLock()
+			require.False(t, state.bindings[handler.Name].terminalFailed)
+			require.Equal(t, "replacement-secret", state.bindings[handler.Name].sensitiveInput)
+			require.Equal(t, "replacement-secret", state.desired[0].SensitiveInput)
+			state.mu.RUnlock()
+		})
+	})
+
+	t.Run("setExecBinding discards result when attachment field changes during execution", func(t *testing.T) {
+		handler := runtimeInitHandler()
+		handler.Hooks = nil
+		handler.Exec.MaxRetries = 0
+		manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+		require.NoError(t, err)
+
+		att1 := attachment("sb-set-obsolete")
+		att1.IP = "172.30.0.10"
+		att2 := att1
+		att2.IP = "172.30.0.99"
+
+		var state *sandboxState
+		runner := &recordingExecRunner{fn: func(_ context.Context, _ int, _ ExecRequest) ExecResult {
+			// Mutate attachment IP while keeping the same attachment ID so only
+			// whole-struct attachment comparison detects the stale execution.
+			state.mu.Lock()
+			state.attachment = att2
+			state.mu.Unlock()
+			return ExecResult{}
+		}}
+		manager.SetExecRunner(runner)
+
+		var errCreate error
+		state, errCreate = manager.getOrCreateState(att1)
+		require.NoError(t, errCreate)
+		desired := []DesiredInput{{Handler: handler.Name, Input: `{}`, SensitiveInput: "keep-secret"}}
+		canonical, sig, err := manager.validateDesired(desired)
+		require.NoError(t, err)
+		require.NoError(t, manager.registerDesired(state, att1, 1, canonical, sig))
+
+		input := `{}`
+		err = manager.setExecBinding(context.Background(), state, handler, 1, att1, &input, "keep-secret", canonical[0].Digest, false)
+		require.ErrorContains(t, err, "obsolete Sandbox revision")
+
+		state.mu.RLock()
+		require.Equal(t, string(apiv1alpha2.ActionPending), state.bindings[handler.Name].status.State)
+		require.Equal(t, "keep-secret", state.desired[0].SensitiveInput)
+		state.mu.RUnlock()
+	})
+}
+
+func TestRuntimeInitRetryBudgetFirstCancellationCause(t *testing.T) {
+	t.Run("budget expires before parent cancels during unwind", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logging := klog.CaptureState()
+			defer logging.Restore()
+			var logs []string
+			klog.SetLogger(funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{}))
+
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 1
+			handler.Exec.TimeoutSeconds = 1
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+			require.NoError(t, err)
+
+			parentCtx, parentCancel := context.WithCancel(context.Background())
+			defer parentCancel()
+
+			var failures []string
+			manager.SetTerminalFailureCallback(func(_ string, _ Attachment, _ string, message string) {
+				failures = append(failures, message)
+			})
+
+			runner := &recordingExecRunner{fn: func(ctx context.Context, _ int, _ ExecRequest) ExecResult {
+				select {
+				case <-ctx.Done():
+					parentCancel()
+					time.Sleep(10 * time.Millisecond)
+					return ExecResult{ExitCode: -1, TimedOut: true, Err: ctx.Err()}
+				case <-time.After(700 * time.Millisecond):
+					return ExecResult{ExitCode: 7, Err: errors.New("exit status 7")}
+				}
+			}}
+			manager.SetExecRunner(runner)
+
+			att := attachment("sb-budget-first")
+			desired := []DesiredInput{{Handler: handler.Name, Input: "{}", SensitiveInput: "private-header"}}
+			_, _, err = manager.Reconcile(context.Background(), att, 1, desired)
+			require.NoError(t, err)
+
+			state := manager.getState(att.SandboxUID)
+			checkpoint := HookCheckpoint{Name: actionapi.LifecycleHookDataPlaneReady, Sequence: 1}
+			err = manager.invokeExecHook(parentCtx, state, handler, 1, att, checkpoint)
+			synctest.Wait()
+
+			require.ErrorContains(t, err, "retry budget exhausted after 2.05s")
+			require.ErrorContains(t, err, "exit=7")
+			require.Equal(t, 3, runner.count())
+			require.Len(t, failures, 1)
+			binding := state.bindings[handler.Name]
+			require.True(t, binding.terminalFailed)
+			require.Empty(t, binding.sensitiveInput)
+			require.Empty(t, state.desired[0].SensitiveInput)
+			require.Equal(t, string(apiv1alpha2.ActionFailed), binding.status.State)
+
+			_, _, err = manager.Reconcile(context.Background(), att, 1, desired)
+			require.Error(t, err)
+			require.Equal(t, 3, runner.count())
+
+			summaries := 0
+			for _, line := range logs {
+				var fields map[string]any
+				require.NoError(t, json.Unmarshal([]byte(line), &fields))
+				if fields["msg"] != "fastlet action exec finished" {
+					continue
+				}
+				summaries++
+				require.Equal(t, execResultError, fields["outcome"])
+			}
+			require.Equal(t, 1, summaries)
+		})
+	})
+
+	t.Run("parent cancels before budget expires even if unwind passes deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logging := klog.CaptureState()
+			defer logging.Restore()
+			var logs []string
+			klog.SetLogger(funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{}))
+
+			handler := runtimeInitHandler()
+			handler.Exec.MaxRetries = 1
+			handler.Exec.TimeoutSeconds = 1
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
+			require.NoError(t, err)
+
+			parentCtx, parentCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer parentCancel()
+
+			var failures []string
+			manager.SetTerminalFailureCallback(func(_ string, _ Attachment, _ string, message string) {
+				failures = append(failures, message)
+			})
+
+			forceSuccess := false
+			runner := &recordingExecRunner{fn: func(ctx context.Context, _ int, _ ExecRequest) ExecResult {
+				if forceSuccess {
+					return ExecResult{}
+				}
+				<-ctx.Done()
+				// Unwind past the 2.05s retry budget after parent cancellation.
+				time.Sleep(2100 * time.Millisecond)
+				return ExecResult{ExitCode: -1, Err: ctx.Err()}
+			}}
+			manager.SetExecRunner(runner)
+
+			att := attachment("sb-parent-first")
+			desired := []DesiredInput{{Handler: handler.Name, Input: "{}", SensitiveInput: "private-header"}}
+			_, _, err = manager.Reconcile(context.Background(), att, 1, desired)
+			require.NoError(t, err)
+
+			state := manager.getState(att.SandboxUID)
+			checkpoint := HookCheckpoint{Name: actionapi.LifecycleHookDataPlaneReady, Sequence: 1}
+			err = manager.invokeExecHook(parentCtx, state, handler, 1, att, checkpoint)
+			synctest.Wait()
+
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, 1, runner.count())
+			require.Empty(t, failures)
+			binding := state.bindings[handler.Name]
+			require.False(t, binding.terminalFailed)
+			require.Equal(t, "private-header", binding.sensitiveInput)
+			require.Equal(t, "private-header", state.desired[0].SensitiveInput)
+
+			summaries := 0
+			for _, line := range logs {
+				var fields map[string]any
+				require.NoError(t, json.Unmarshal([]byte(line), &fields))
+				if fields["msg"] != "fastlet action exec finished" {
+					continue
+				}
+				summaries++
+				require.Equal(t, execResultCanceled, fields["outcome"])
+			}
+			require.Equal(t, 1, summaries)
+
+			forceSuccess = true
+			require.NoError(t, manager.invokeExecHook(context.Background(), state, handler, 1, att, checkpoint))
+			synctest.Wait()
+			require.Equal(t, string(apiv1alpha2.ActionReady), binding.status.State)
+			require.Empty(t, binding.sensitiveInput)
+		})
+	})
+}
+
 func TestExecActionExhaustedRetriesFailSandboxTriggersCallback(t *testing.T) {
 	execRunner := &recordingExecRunner{
 		fn: func(_ context.Context, _ int, _ ExecRequest) ExecResult {
@@ -222,6 +1106,7 @@ func TestExecActionExhaustedRetriesFailSandboxTriggersCallback(t *testing.T) {
 		},
 	}
 	handler := runtimeInitHandler()
+	handler.Name = "custom-init"
 	handler.Exec.MaxRetries = 1
 	manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
 	require.NoError(t, err)
@@ -234,7 +1119,7 @@ func TestExecActionExhaustedRetriesFailSandboxTriggersCallback(t *testing.T) {
 	})
 
 	att := attachment("sb-fail-22")
-	_, _, err = manager.Reconcile(context.Background(), att, 1, []DesiredInput{{Handler: "runtime-init", Input: `{}`}})
+	_, _, err = manager.Reconcile(context.Background(), att, 1, []DesiredInput{{Handler: handler.Name, Input: `{}`}})
 	require.NoError(t, err)
 	err = manager.ReachHook(context.Background(), att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1)
 	require.ErrorContains(t, err, "exit=22")
@@ -242,14 +1127,14 @@ func TestExecActionExhaustedRetriesFailSandboxTriggersCallback(t *testing.T) {
 
 	select {
 	case msg := <-failCh:
-		require.Contains(t, msg, "sb-fail-22:runtime-init:")
+		require.Contains(t, msg, "sb-fail-22:custom-init:")
 		require.Contains(t, msg, "invalid token hash")
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected FailSandbox terminal failure callback")
 	}
 
 	// Subsequent converge must not re-run a terminally failed exec binding.
-	_, _, err = manager.Reconcile(context.Background(), att, 1, []DesiredInput{{Handler: "runtime-init", Input: `{}`}})
+	_, _, err = manager.Reconcile(context.Background(), att, 1, []DesiredInput{{Handler: handler.Name, Input: `{}`}})
 	require.Error(t, err)
 	require.Equal(t, 2, execRunner.count())
 }

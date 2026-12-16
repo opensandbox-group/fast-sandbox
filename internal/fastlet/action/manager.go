@@ -306,6 +306,17 @@ type bindingState struct {
 	readyMessage        string
 }
 
+type deleteWaiter struct {
+	id    uint64
+	owner Attachment
+}
+
+type activeExecHandle struct {
+	generation int64
+	attachment Attachment
+	cancel     context.CancelCauseFunc
+}
+
 type sandboxState struct {
 	op chan struct{}
 	mu sync.RWMutex
@@ -319,6 +330,10 @@ type sandboxState struct {
 	attachment        Attachment
 	reachedHooks      []HookCheckpoint
 	terminating       bool
+
+	nextDeleteWaiterID uint64
+	deleteWaiters      []deleteWaiter
+	activeExec         *activeExecHandle
 
 	retryInFlight bool
 	retryDirty    bool
@@ -343,6 +358,72 @@ func (s *sandboxState) lockOperations(ctx context.Context) bool {
 }
 
 func (s *sandboxState) unlockOperations() { s.op <- struct{}{} }
+
+func (s *sandboxState) hasDeleteWaiterLocked(attachment Attachment) bool {
+	for _, waiter := range s.deleteWaiters {
+		if sameOwner(waiter.owner, attachment) {
+			return true
+		}
+	}
+	return false
+}
+
+// beginDeleteWait records delete intent under state.mu before waiting on
+// state.op and preempts any in-flight exec invocation for the same owner so
+// long-lived retry loops cannot starve Delete/DeleteOwned.
+func (s *sandboxState) beginDeleteWait(expected Attachment) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !sameOwner(s.attachment, expected) {
+		return 0, false
+	}
+	s.nextDeleteWaiterID++
+	id := s.nextDeleteWaiterID
+	s.deleteWaiters = append(s.deleteWaiters, deleteWaiter{id: id, owner: expected})
+	if s.activeExec != nil && sameOwner(s.activeExec.attachment, expected) {
+		s.activeExec.cancel(errExecRevisionObsolete)
+	}
+	return id, true
+}
+
+func (s *sandboxState) endDeleteWait(id uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index := range s.deleteWaiters {
+		if s.deleteWaiters[index].id == id {
+			s.deleteWaiters = append(s.deleteWaiters[:index], s.deleteWaiters[index+1:]...)
+			return
+		}
+	}
+}
+
+func (s *sandboxState) registerActiveExec(generation int64, attachment Attachment, cancel context.CancelCauseFunc) (*activeExecHandle, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if execRevisionObsoleteLocked(s, generation, attachment) {
+		return nil, false
+	}
+	handle := &activeExecHandle{generation: generation, attachment: attachment, cancel: cancel}
+	s.activeExec = handle
+	return handle, true
+}
+
+func (s *sandboxState) unregisterActiveExec(handle *activeExecHandle) {
+	if handle == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.activeExec == handle {
+		s.activeExec = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *sandboxState) preemptObsoleteExecLocked() {
+	if s.activeExec != nil && execRevisionObsoleteLocked(s, s.activeExec.generation, s.activeExec.attachment) {
+		s.activeExec.cancel(errExecRevisionObsolete)
+	}
+}
 
 type handlerObservation struct {
 	instanceID string
@@ -802,6 +883,7 @@ func (m *Manager) registerDesired(state *sandboxState, attachment Attachment, ge
 	state.attachment = attachment
 	state.desired = nextDesired
 	state.desiredGeneration, state.desiredSignature = generation, signature
+	state.preemptObsoleteExecLocked()
 	return nil
 }
 
@@ -1299,7 +1381,15 @@ func (m *Manager) CheckCreateOwner(ctx context.Context, attachment Attachment) e
 }
 
 func (m *Manager) deleteState(ctx context.Context, state *sandboxState, expected Attachment) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sandboxUID := expected.SandboxUID
+	waiterID, ok := state.beginDeleteWait(expected)
+	if !ok {
+		return errors.New("Delete owner changed while waiting for Action operations")
+	}
+	defer state.endDeleteWait(waiterID)
 	if !state.lockOperations(ctx) {
 		return ctx.Err()
 	}
@@ -1721,16 +1811,19 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 
 	state.mu.Lock()
 	terminating := state.terminating
+	deletePending := state.hasDeleteWaiterLocked(state.attachment)
 	sandboxUID := state.attachment.SandboxUID
-	needsWork := !terminating && m.stateNeedsConvergenceLocked(state)
-	state.retryDirty = false
-	if !terminating && !needsWork {
-		state.retryAttempt = 0
-		state.nextRetryAt = time.Time{}
+	needsWork := !terminating && !deletePending && m.stateNeedsConvergenceLocked(state)
+	if !deletePending {
+		state.retryDirty = false
+		if !terminating && !needsWork {
+			state.retryAttempt = 0
+			state.nextRetryAt = time.Time{}
+		}
 	}
 	state.mu.Unlock()
 
-	if terminating || !needsWork {
+	if terminating || deletePending || !needsWork {
 		return
 	}
 
@@ -1748,7 +1841,7 @@ func (m *Manager) retryState(parent context.Context, state *sandboxState) {
 	now := m.nowTime()
 	initialBackoff, maxBackoff := m.retryBackoffBounds()
 	state.mu.Lock()
-	if state.terminating || parent.Err() != nil {
+	if state.terminating || state.hasDeleteWaiterLocked(state.attachment) || parent.Err() != nil {
 		state.mu.Unlock()
 		return
 	}

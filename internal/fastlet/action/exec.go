@@ -21,17 +21,27 @@ import (
 
 const (
 	execLocalInstanceID    = "exec-local"
+	runtimeInitHandlerName = "runtime-init"
 	defaultExecTimeout     = 15 * time.Second
 	defaultExecInitialWait = 50 * time.Millisecond
 	defaultExecMaxWait     = time.Second
+	runtimeInitMaxFastWait = 100 * time.Millisecond
+	runtimeInitFastWindow  = 5 * time.Second
 	defaultExecWaitDelay   = time.Second
 	maxExecCapturedBytes   = 8 << 10
 
 	execOpApply = "apply"
 
-	execResultSuccess = "success"
-	execResultError   = "error"
-	execResultTimeout = "timeout"
+	execResultSuccess  = "success"
+	execResultError    = "error"
+	execResultTimeout  = "timeout"
+	execResultCanceled = "canceled"
+	execResultObsolete = "obsolete"
+)
+
+var (
+	errExecRetryBudgetExhausted = errors.New("exec retry budget exhausted")
+	errExecRevisionObsolete     = errors.New("exec action belongs to an obsolete Sandbox revision")
 )
 
 // ExecTemplateData exposes only platform-trusted metadata to exec argv
@@ -312,12 +322,52 @@ type execInvocationSpec struct {
 	handler      apiv1alpha2.ActionHandler
 	op           string
 	hookName     string
+	generation   int64
 	attachment   Attachment
 	argv         []string
 	stdin        []byte
 	hasSensitive bool
 	timeout      time.Duration
 	maxAttempts  int
+	retryBudget  time.Duration
+	execution    time.Duration
+}
+
+func execRevisionObsoleteLocked(state *sandboxState, generation int64, attachment Attachment) bool {
+	if state == nil {
+		return false
+	}
+	return state.terminating ||
+		state.hasDeleteWaiterLocked(attachment) ||
+		state.desiredGeneration != generation ||
+		state.attachment != attachment
+}
+
+func (spec *execInvocationSpec) revisionObsoleteLocked() bool {
+	return execRevisionObsoleteLocked(spec.state, spec.generation, spec.attachment)
+}
+
+func (spec *execInvocationSpec) revisionObsolete() bool {
+	if spec.state == nil {
+		return false
+	}
+	spec.state.mu.RLock()
+	obsolete := spec.revisionObsoleteLocked()
+	spec.state.mu.RUnlock()
+	return obsolete
+}
+
+func (spec *execInvocationSpec) runtimeInitRetryBudget(backoff, maxBackoff time.Duration) time.Duration {
+	if spec.handler.Name != runtimeInitHandlerName || spec.maxAttempts <= 1 {
+		return 0
+	}
+	// Preserve the legacy execution-plus-backoff ceiling, not its attempt count.
+	budget := time.Duration(spec.maxAttempts) * spec.timeout
+	for range spec.maxAttempts - 1 {
+		budget += backoff
+		backoff = min(backoff*2, maxBackoff)
+	}
+	return budget
 }
 
 func (m *Manager) runExecAction(
@@ -331,7 +381,8 @@ func (m *Manager) runExecAction(
 	input string,
 	sensitiveInput string,
 	argvTemplate []string,
-) error {
+) (resultErr error) {
+	started := time.Now()
 	cfg := handler.Exec
 	sensitiveFile := ""
 	if sensitiveInput != "" || argvUsesSensitive(argvTemplate) {
@@ -351,33 +402,156 @@ func (m *Manager) runExecAction(
 	}
 	maxAttempts := 1 + int(cfg.MaxRetries)
 	spec := execInvocationSpec{
-		state: state, handler: handler, op: op, hookName: hookName, attachment: attachment,
+		state: state, handler: handler, op: op, hookName: hookName, generation: generation, attachment: attachment,
 		argv: argv, stdin: []byte(input), hasSensitive: sensitiveInput != "",
 		timeout: effectiveExecTimeout(cfg), maxAttempts: maxAttempts,
 	}
-	backoff, maxBackoff := m.execBackoffBounds()
+	initialBackoff, maxBackoff := m.execBackoffBounds()
+	backoff := initialBackoff
+	fastBackoffCap := maxBackoff
+	spec.retryBudget = spec.runtimeInitRetryBudget(initialBackoff, maxBackoff)
 
+	execCtx, cancelExec := context.WithCancelCause(ctx)
+	defer cancelExec(nil)
+	if state != nil {
+		activeHandle, ok := state.registerActiveExec(generation, attachment, cancelExec)
+		if !ok {
+			return errExecRevisionObsolete
+		}
+		defer state.unregisterActiveExec(activeHandle)
+	}
+
+	retryCtx := execCtx
+	var budgetStarted time.Time
+	var retryDeadline time.Time
+	if spec.retryBudget > 0 {
+		var cancelBudget context.CancelFunc
+		budgetStarted = time.Now()
+		retryDeadline = budgetStarted.Add(spec.retryBudget)
+		// Attach a distinct deadline cause so a later parent cancellation during unwind cannot mask budget exhaustion.
+		retryCtx, cancelBudget = context.WithDeadlineCause(execCtx, retryDeadline, errExecRetryBudgetExhausted)
+		defer cancelBudget()
+		spec.maxAttempts = 0
+		fastBackoffCap = min(maxBackoff, runtimeInitMaxFastWait)
+		backoff = min(initialBackoff, defaultExecInitialWait, fastBackoffCap)
+	}
+
+	preparation := time.Since(started)
+	var retryWait time.Duration
+	attempts := 0
 	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	// Registered after budget/exec cancels so LIFO defers inspect the true
+	// cancellation cause before those contexts are canceled on return.
+	defer func() {
+		resultErr = m.finalizeExecAction(ctx, retryCtx, &spec, started, preparation, retryWait, attempts, lastErr, resultErr)
+	}()
+
+	for attempt := 1; spec.maxAttempts == 0 || attempt <= spec.maxAttempts; attempt++ {
+		if spec.revisionObsolete() {
+			return errExecRevisionObsolete
+		}
 		if attempt > 1 {
-			if err := sleepWithContext(ctx, backoff); err != nil {
+			waitStarted := time.Now()
+			err := sleepWithContext(retryCtx, backoff)
+			retryWait += time.Since(waitStarted)
+			if err != nil {
 				return err
 			}
-			backoff = min(backoff*2, maxBackoff)
-		} else if ctx.Err() != nil {
-			return ctx.Err()
+			backoff = nextExecBackoff(backoff, fastBackoffCap, maxBackoff, spec.retryBudget > 0, budgetStarted)
+		}
+		if err := checkExecAttemptReady(ctx, retryCtx, &spec, retryDeadline); err != nil {
+			return err
 		}
 
-		attemptErr, stop := m.runExecAttempt(ctx, &spec, attempt)
+		attempts = attempt
+		attemptErr, stop := m.runExecAttempt(retryCtx, &spec, attempt)
 		if attemptErr == nil {
 			return nil
 		}
-		lastErr = attemptErr
 		if stop {
 			return attemptErr
 		}
+		lastErr = attemptErr
 	}
 	return lastErr
+}
+
+func nextExecBackoff(current, fastCap, maxBackoff time.Duration, budgeted bool, budgetStarted time.Time) time.Duration {
+	limit := maxBackoff
+	if budgeted && time.Since(budgetStarted) < runtimeInitFastWindow {
+		limit = fastCap
+	}
+	return min(current*2, limit)
+}
+
+func checkExecAttemptReady(ctx, retryCtx context.Context, spec *execInvocationSpec, retryDeadline time.Time) error {
+	if spec.revisionObsolete() {
+		return errExecRevisionObsolete
+	}
+	if retryCtx.Err() != nil {
+		return context.Cause(retryCtx)
+	}
+	if spec.retryBudget > 0 && !time.Now().Before(retryDeadline) {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return errExecRetryBudgetExhausted
+	}
+	return nil
+}
+
+func formatExecBudgetExhaustedError(spec *execInvocationSpec, attempts int, lastErr error) error {
+	if lastErr == nil {
+		return fmt.Errorf("exec action %s retry budget exhausted after %s (%d attempts)", spec.handler.Name, spec.retryBudget, attempts)
+	}
+	return fmt.Errorf("exec action %s retry budget exhausted after %s (%d attempts): %w", spec.handler.Name, spec.retryBudget, attempts, lastErr)
+}
+
+func (m *Manager) finalizeExecAction(
+	ctx, retryCtx context.Context,
+	spec *execInvocationSpec,
+	started time.Time,
+	preparation, retryWait time.Duration,
+	attempts int,
+	lastErr, resultErr error,
+) error {
+	cause := context.Cause(retryCtx)
+	if resultErr != nil && errors.Is(cause, errExecRevisionObsolete) {
+		resultErr = errExecRevisionObsolete
+	}
+	budgetExhausted := resultErr != nil && !errors.Is(resultErr, errExecRevisionObsolete) && spec.retryBudget > 0 &&
+		(errors.Is(resultErr, errExecRetryBudgetExhausted) || errors.Is(cause, errExecRetryBudgetExhausted))
+	if budgetExhausted {
+		budgetErr := formatExecBudgetExhaustedError(spec, attempts, lastErr)
+		if m.recordExecFailureStatus(spec, attempts, -1, true, budgetErr) {
+			resultErr = budgetErr
+			klog.ErrorS(resultErr, "fastlet action exec retry budget exhausted",
+				"sandboxUID", spec.attachment.SandboxUID, "namespace", spec.attachment.Namespace, "sandboxName", spec.attachment.SandboxName,
+				"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName,
+				"attempts", attempts, "retryBudgetMs", spec.retryBudget.Milliseconds())
+			m.notifyTerminalFailure(spec.attachment.SandboxUID, spec.attachment, spec.handler.Name, resultErr.Error())
+		} else {
+			budgetExhausted = false
+			resultErr = errExecRevisionObsolete
+		}
+	}
+	outcome := execResultSuccess
+	if resultErr != nil {
+		switch {
+		case errors.Is(resultErr, errExecRevisionObsolete):
+			outcome = execResultObsolete
+		case !budgetExhausted && ctx.Err() != nil:
+			outcome = execResultCanceled
+		default:
+			outcome = execResultError
+		}
+	}
+	klog.InfoS("fastlet action exec finished",
+		"sandboxUID", spec.attachment.SandboxUID, "namespace", spec.attachment.Namespace, "sandboxName", spec.attachment.SandboxName,
+		"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempts", attempts,
+		"totalDurationMs", time.Since(started).Milliseconds(), "preparationDurationMs", preparation.Milliseconds(),
+		"execDurationMs", spec.execution.Milliseconds(), "backoffDurationMs", retryWait.Milliseconds(), "outcome", outcome)
+	return resultErr
 }
 
 func (m *Manager) execBackoffBounds() (time.Duration, time.Duration) {
@@ -398,18 +572,28 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	case <-timer.C:
 		return nil
 	}
 }
 
+func (spec *execInvocationSpec) appendRetryLimitFields(fields []any) []any {
+	if spec.retryBudget > 0 {
+		return append(fields, "retryBudgetMs", spec.retryBudget.Milliseconds())
+	}
+	return append(fields, "maxAttempts", spec.maxAttempts)
+}
+
 func (m *Manager) runExecAttempt(ctx context.Context, spec *execInvocationSpec, attempt int) (error, bool) {
 	att := spec.attachment
 	attemptCtx, cancel := context.WithTimeout(ctx, spec.timeout)
-	klog.V(2).InfoS("fastlet action exec starting",
+	startFields := spec.appendRetryLimitFields([]any{
 		"sandboxUID", att.SandboxUID, "namespace", att.Namespace, "sandboxName", att.SandboxName,
-		"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempt", attempt, "maxAttempts", spec.maxAttempts, "argv", spec.argv)
+		"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempt", attempt,
+	})
+	startFields = append(startFields, "argv", spec.argv)
+	klog.V(2).InfoS("fastlet action exec starting", startFields...)
 
 	started := time.Now()
 	res := m.execRunner.Run(attemptCtx, ExecRequest{
@@ -417,6 +601,7 @@ func (m *Manager) runExecAttempt(ctx context.Context, spec *execInvocationSpec, 
 		Stdin:   spec.stdin,
 	})
 	duration := time.Since(started)
+	spec.execution += duration
 	cancel()
 
 	if res.Err == nil {
@@ -427,15 +612,15 @@ func (m *Manager) runExecAttempt(ctx context.Context, spec *execInvocationSpec, 
 		return nil, true
 	}
 
-	// If the caller's parent context was canceled or expired, abort this
-	// reconcile without tripping terminal failure or discarding sensitiveInput
-	// so a subsequent reconcile with a fresh context can resume cleanly.
+	// Budget exhaustion and obsolescence are finalized by the invocation;
+	// caller cancellation remains resumable without clearing sensitiveInput.
 	if ctx.Err() != nil {
-		klog.V(2).InfoS("fastlet action exec interrupted by caller context",
+		cause := context.Cause(ctx)
+		klog.V(2).InfoS("fastlet action exec interrupted by context",
 			"sandboxUID", att.SandboxUID, "namespace", att.Namespace, "sandboxName", att.SandboxName,
 			"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempt", attempt,
-			"durationMs", duration.Milliseconds(), "err", ctx.Err())
-		return ctx.Err(), true
+			"durationMs", duration.Milliseconds(), "err", cause)
+		return cause, true
 	}
 
 	resultLabel := execResultError
@@ -448,9 +633,11 @@ func (m *Manager) runExecAttempt(ctx context.Context, spec *execInvocationSpec, 
 	}
 	attemptErr := formatExecAttemptError(spec, attempt, res, output)
 
-	terminal := attempt == spec.maxAttempts
+	terminal := spec.maxAttempts > 0 && attempt == spec.maxAttempts
+	if !m.recordExecFailureStatus(spec, attempt, res.ExitCode, terminal, attemptErr) {
+		return errExecRevisionObsolete, true
+	}
 	logExecFailure(spec, attempt, res, terminal, duration, resultLabel, output, attemptErr)
-	m.recordExecFailureStatus(spec, attempt, res.ExitCode, terminal, attemptErr)
 
 	if terminal {
 		m.notifyTerminalFailure(att.SandboxUID, att, spec.handler.Name, attemptErr.Error())
@@ -459,42 +646,43 @@ func (m *Manager) runExecAttempt(ctx context.Context, spec *execInvocationSpec, 
 	return attemptErr, false
 }
 
+func (spec *execInvocationSpec) attemptLabel(attempt int) string {
+	if spec.maxAttempts == 0 {
+		return fmt.Sprintf("attempt %d", attempt)
+	}
+	return fmt.Sprintf("attempt %d/%d", attempt, spec.maxAttempts)
+}
+
 func formatExecAttemptError(spec *execInvocationSpec, attempt int, res ExecResult, output string) error {
+	label := spec.attemptLabel(attempt)
 	if res.TimedOut {
 		if output == "" {
-			return fmt.Errorf("exec action %s timed out after %s (attempt %d/%d)", spec.handler.Name, spec.timeout, attempt, spec.maxAttempts)
+			return fmt.Errorf("exec action %s timed out after %s (%s)", spec.handler.Name, spec.timeout, label)
 		}
-		return fmt.Errorf("exec action %s timed out after %s (attempt %d/%d): %s", spec.handler.Name, spec.timeout, attempt, spec.maxAttempts, output)
+		return fmt.Errorf("exec action %s timed out after %s (%s): %s", spec.handler.Name, spec.timeout, label, output)
 	}
 	if output == "" {
-		return fmt.Errorf("exec action %s failed (attempt %d/%d, exit=%d)", spec.handler.Name, attempt, spec.maxAttempts, res.ExitCode)
+		return fmt.Errorf("exec action %s failed (%s, exit=%d)", spec.handler.Name, label, res.ExitCode)
 	}
-	return fmt.Errorf("exec action %s failed (attempt %d/%d, exit=%d): %s", spec.handler.Name, attempt, spec.maxAttempts, res.ExitCode, output)
+	return fmt.Errorf("exec action %s failed (%s, exit=%d): %s", spec.handler.Name, label, res.ExitCode, output)
 }
 
 func logExecFailure(spec *execInvocationSpec, attempt int, res ExecResult, terminal bool, duration time.Duration, resultLabel, output string, attemptErr error) {
 	att := spec.attachment
-	if attempt == 1 || terminal {
-		fields := []any{
-			"sandboxUID", att.SandboxUID, "namespace", att.Namespace, "sandboxName", att.SandboxName,
-			"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempt", attempt, "maxAttempts", spec.maxAttempts,
-			"exitCode", res.ExitCode, "timedOut", res.TimedOut,
-			"durationMs", duration.Milliseconds(), "outcome", resultLabel,
-		}
-		if !spec.hasSensitive && output != "" {
-			fields = append(fields, "output", output)
-		}
-		klog.ErrorS(attemptErr, "fastlet action exec failed", fields...)
-		return
-	}
-	fields := []any{
+	fields := spec.appendRetryLimitFields([]any{
 		"sandboxUID", att.SandboxUID, "namespace", att.Namespace, "sandboxName", att.SandboxName,
-		"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempt", attempt, "maxAttempts", spec.maxAttempts,
+		"handler", spec.handler.Name, "op", spec.op, "hook", spec.hookName, "attempt", attempt,
+	})
+	fields = append(fields,
 		"exitCode", res.ExitCode, "timedOut", res.TimedOut,
 		"durationMs", duration.Milliseconds(), "outcome", resultLabel,
-	}
+	)
 	if !spec.hasSensitive && output != "" {
 		fields = append(fields, "output", output)
+	}
+	if attempt == 1 || terminal {
+		klog.ErrorS(attemptErr, "fastlet action exec failed", fields...)
+		return
 	}
 	klog.V(2).InfoS("fastlet action exec retryable failure", fields...)
 }
@@ -525,25 +713,35 @@ func clearSensitiveInputLocked(state *sandboxState, handlerName string) {
 	}
 }
 
-func (m *Manager) recordExecFailureStatus(spec *execInvocationSpec, attempt, exitCode int, terminal bool, attemptErr error) {
+func (m *Manager) recordExecFailureStatus(spec *execInvocationSpec, attempt, exitCode int, terminal bool, attemptErr error) bool {
 	if spec.state == nil {
-		return
+		return true
 	}
 	spec.state.mu.Lock()
+	if spec.revisionObsoleteLocked() {
+		spec.state.mu.Unlock()
+		return false
+	}
 	if binding := spec.state.bindings[spec.handler.Name]; binding != nil {
 		switch {
 		case terminal:
 			binding.terminalFailed = true
 			clearSensitiveInputLocked(spec.state, spec.handler.Name)
 			setBindingStatus(binding, apiv1alpha2.ActionFailed, attemptErr.Error())
-		case attempt < spec.maxAttempts:
-			setBindingStatus(binding, apiv1alpha2.ActionApplying, fmt.Sprintf("exec attempt %d/%d failed (exit=%d), retrying", attempt, spec.maxAttempts, exitCode))
+		case spec.maxAttempts == 0 || attempt < spec.maxAttempts:
+			setBindingStatus(binding, apiv1alpha2.ActionApplying, fmt.Sprintf("exec %s failed (exit=%d), retrying", spec.attemptLabel(attempt), exitCode))
 		default:
 			setBindingStatus(binding, apiv1alpha2.ActionFailed, attemptErr.Error())
 		}
 	}
 	spec.state.mu.Unlock()
-	m.notifyChanged(spec.attachment.SandboxUID)
+	// Intermediate retries stay in ActionApplying; notify SandboxManager only
+	// on observable transitions so tight cold-boot retries do not contend on
+	// the SandboxManager global mutex.
+	if attempt == 1 || terminal || (spec.maxAttempts > 0 && attempt >= spec.maxAttempts) {
+		m.notifyChanged(spec.attachment.SandboxUID)
+	}
+	return true
 }
 
 func (m *Manager) setExecBinding(
@@ -640,7 +838,7 @@ func (m *Manager) setExecBinding(
 	}
 
 	state.mu.Lock()
-	if state.terminating || state.desiredGeneration != generation || state.attachment.ID != attachment.ID {
+	if execRevisionObsoleteLocked(state, generation, attachment) {
 		setBindingStatus(binding, apiv1alpha2.ActionPending, "SetBinding result belongs to an obsolete Sandbox revision")
 		state.mu.Unlock()
 		return errors.New("SetBinding result belongs to an obsolete Sandbox revision")
@@ -698,7 +896,7 @@ func (m *Manager) invokeExecHook(
 	}
 
 	state.mu.Lock()
-	if state.terminating || state.desiredGeneration != generation || state.attachment.ID != attachment.ID {
+	if execRevisionObsoleteLocked(state, generation, attachment) {
 		setBindingStatus(binding, apiv1alpha2.ActionPending, "Lifecycle Hook result belongs to an obsolete Sandbox revision")
 		state.mu.Unlock()
 		return errors.New("Lifecycle Hook result belongs to an obsolete Sandbox revision")
