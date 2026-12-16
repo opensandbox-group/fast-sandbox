@@ -370,7 +370,14 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 	heartbeatLoop.Interval = heartbeatInterval
 	heartbeatLoop.RequestTimeout = heartbeatTimeout
 	heartbeatLoop.MaxConcurrent = heartbeatConcurrency
-	go heartbeatLoop.Start(runContext)
+	if err := heartbeatLoop.RegisterInformer(runContext); err != nil {
+		klog.ErrorS(err, "Register Fastlet heartbeat Pod informer")
+		os.Exit(1)
+	}
+	if err := manager.Add(heartbeatLoop); err != nil {
+		klog.ErrorS(err, "Register Fastlet heartbeat loop")
+		os.Exit(1)
+	}
 
 	var cacheReady atomic.Bool
 	go func() {
@@ -378,17 +385,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			cacheReady.Store(true)
 		}
 	}()
-	if err := manager.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		klog.ErrorS(err, "Register health check")
-		os.Exit(1)
-	}
-	if err := manager.AddReadyzCheck("cache-ready", func(*http.Request) error {
-		if !cacheReady.Load() {
-			return errors.New("Kubernetes watch cache has not synchronized")
-		}
-		return nil
-	}); err != nil {
-		klog.ErrorS(err, "Register readiness check")
+	if err := registerHealthChecks(manager, runContext, &cacheReady, heartbeatLoop.InitialSyncComplete); err != nil {
+		klog.ErrorS(err, "Register health and readiness checks")
 		os.Exit(1)
 	}
 
@@ -398,6 +396,7 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			klog.ErrorS(err, "Listen for FastPath", "address", fastPathAddress)
 			os.Exit(1)
 		}
+		defer listener.Close()
 		var grpcServer *grpc.Server
 		var tlsConfig *tls.Config
 		if fastPathAuthEnabled {
@@ -434,32 +433,37 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			Retention:       retentionConfig,
 			ManifestDeleter: snapshotManifestDeleter,
 		})
-		if httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer); httpServer != nil {
+		httpServer := newFastPathHTTPServer(fastPathHTTPPort, grpcServer)
+		if httpServer != nil {
+			var httpListener net.Listener
 			if tlsConfig != nil {
 				httpTLS := tlsConfig.Clone()
 				httpTLS.NextProtos = []string{"http/1.1"}
-				httpListener, err := tls.Listen("tcp", httpServer.Server.Addr, httpTLS)
+				httpListener, err = tls.Listen("tcp", httpServer.Server.Addr, httpTLS)
 				if err != nil {
 					klog.ErrorS(err, "Listen for FastPath HTTPS")
 					os.Exit(1)
 				}
-				httpServer.Listener = httpListener
+			} else {
+				httpListener, err = net.Listen("tcp", httpServer.Server.Addr)
+				if err != nil {
+					klog.ErrorS(err, "Listen for FastPath HTTP")
+					os.Exit(1)
+				}
 			}
-			if err := manager.Add(httpServer); err != nil {
-				klog.ErrorS(err, "Configure FastPath HTTP listener", "port", fastPathHTTPPort)
-				os.Exit(1)
-			}
+			defer httpListener.Close()
+			httpServer.Listener = httpListener
 		}
-		go func() {
-			<-runContext.Done()
-			grpcServer.GracefulStop()
-		}()
-		go func() {
-			klog.InfoS("fastPath serving", "address", fastPathAddress, "leaderElection", false)
-			if err := grpcServer.Serve(listener); err != nil {
-				klog.ErrorS(err, "FastPath gRPC server exited")
-			}
-		}()
+		if err := manager.Add(&fastPathServer{
+			address:             fastPathAddress,
+			grpcServer:          grpcServer,
+			grpcListener:        listener,
+			httpServer:          httpServer,
+			gracefulStopTimeout: defaultFastPathGracefulStopTimeout,
+		}); err != nil {
+			klog.ErrorS(err, "Register FastPath server")
+			os.Exit(1)
+		}
 	}
 
 	go func() {
@@ -654,6 +658,47 @@ func sortedCacheNamespaceNames(configs map[string]cache.Config) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+type healthCheckRegistrar interface {
+	AddHealthzCheck(name string, check healthz.Checker) error
+	AddReadyzCheck(name string, check healthz.Checker) error
+}
+
+func registerHealthChecks(
+	mgr healthCheckRegistrar,
+	runContext context.Context,
+	cacheReady *atomic.Bool,
+	heartbeatsReady func() bool,
+) error {
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		return fmt.Errorf("register health check: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("cache-ready", func(*http.Request) error {
+		if !cacheReady.Load() {
+			return errors.New("Kubernetes watch cache has not synchronized")
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("register cache readiness check: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("fastlet-heartbeats-ready", func(*http.Request) error {
+		if heartbeatsReady == nil || !heartbeatsReady() {
+			return errors.New("initial Fastlet heartbeat discovery has not completed")
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("register fastlet heartbeat readiness check: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("not-shutting-down", func(*http.Request) error {
+		if runContext.Err() != nil {
+			return errors.New("control plane is shutting down")
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("register shutdown readiness check: %w", err)
+	}
+	return nil
 }
 
 func shutdownTracing(shutdown observability.Shutdown) {

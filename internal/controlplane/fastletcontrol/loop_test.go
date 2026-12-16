@@ -2,7 +2,9 @@ package fastletcontrol
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +13,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	clientgocache "k8s.io/client-go/tools/cache"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/placement"
@@ -425,4 +430,330 @@ func TestNodeRuntimeRecoveryLoopClearsFenceBeforeWaveHandoff(t *testing.T) {
 	probesAfterRecovery := client.count("10.0.0.1") + client.count("10.0.0.2")
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, probesAfterRecovery, client.count("10.0.0.1")+client.count("10.0.0.2"), "recovery loop must return to idle after fences clear")
+}
+
+type fakeHandlerReg struct {
+	synced atomic.Bool
+}
+
+func (r *fakeHandlerReg) HasSynced() bool {
+	return r.synced.Load()
+}
+
+type fakePodInformer struct {
+	ctrlcache.Informer
+	mu       sync.Mutex
+	handlers []clientgocache.ResourceEventHandler
+	reg      *fakeHandlerReg
+}
+
+func (f *fakePodInformer) AddEventHandler(handler clientgocache.ResourceEventHandler) (clientgocache.ResourceEventHandlerRegistration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.handlers = append(f.handlers, handler)
+	if f.reg == nil {
+		f.reg = &fakeHandlerReg{}
+	}
+	return f.reg, nil
+}
+
+func (f *fakePodInformer) deliverInitialPods(pods ...*corev1.Pod) {
+	f.mu.Lock()
+	handlers := append([]clientgocache.ResourceEventHandler(nil), f.handlers...)
+	reg := f.reg
+	f.mu.Unlock()
+	for _, pod := range pods {
+		for _, handler := range handlers {
+			handler.OnAdd(pod, true)
+		}
+	}
+	if reg != nil {
+		reg.synced.Store(true)
+	}
+}
+
+type fakePodCache struct {
+	ctrlcache.Cache
+	informer *fakePodInformer
+	synced   chan struct{}
+}
+
+func newFakePodCache() *fakePodCache {
+	return &fakePodCache{
+		informer: &fakePodInformer{},
+		synced:   make(chan struct{}),
+	}
+}
+
+func (c *fakePodCache) GetInformer(_ context.Context, _ client.Object, _ ...ctrlcache.InformerGetOption) (ctrlcache.Informer, error) {
+	return c.informer, nil
+}
+
+func (c *fakePodCache) WaitForCacheSync(ctx context.Context) bool {
+	select {
+	case <-c.synced:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+type funcHeartbeatClient struct {
+	fn func(ctx context.Context, ip string, req *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error)
+}
+
+func (c funcHeartbeatClient) Heartbeat(ctx context.Context, ip string, req *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+	return c.fn(ctx, ip, req)
+}
+
+func readyFastletPod(name, uid, ip string, ready bool) *corev1.Pod {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default", UID: types.UID(uid),
+			Labels: map[string]string{"app": "sandbox-fastlet", "fast-sandbox.io/pool": "pool-a"},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      ip,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}},
+		},
+	}
+}
+
+func TestLoopNeedLeaderElectionAndCacheValidation(t *testing.T) {
+	loop := NewLoop(nil, placement.NewInMemoryRegistry(), nil)
+	require.False(t, loop.NeedLeaderElection())
+	require.ErrorContains(t, loop.RegisterInformer(context.Background()), "cache is required")
+}
+
+func TestLoopInitialSweepCompletesImmediatelyWithNoFastlets(t *testing.T) {
+	podCache := newFakePodCache()
+	registry := placement.NewInMemoryRegistry()
+	var calls atomic.Int32
+	client := funcHeartbeatClient{fn: func(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		calls.Add(1)
+		return nil, errors.New("unexpected probe")
+	}}
+	loop := NewLoop(podCache, registry, client)
+	loop.Interval = time.Hour
+
+	require.NoError(t, loop.RegisterInformer(context.Background()))
+	require.False(t, loop.InitialSyncComplete())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- loop.Start(ctx) }()
+
+	podCache.informer.deliverInitialPods()
+	close(podCache.synced)
+
+	require.Eventually(t, loop.InitialSyncComplete, time.Second, 5*time.Millisecond)
+	require.Zero(t, calls.Load())
+
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestLoopInitialSweepWaitsForProbesAndProbesReadyFastletsOnce(t *testing.T) {
+	podCache := newFakePodCache()
+	registry := placement.NewInMemoryRegistry()
+	release := make(chan struct{})
+	var mu sync.Mutex
+	counts := make(map[string]int)
+	uidByIP := map[string]string{
+		"10.0.0.1": "uid-1",
+		"10.0.0.2": "uid-2",
+		"10.0.0.3": "uid-3",
+	}
+	client := funcHeartbeatClient{fn: func(ctx context.Context, ip string, _ *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		mu.Lock()
+		counts[ip]++
+		mu.Unlock()
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return heartbeatFor(uidByIP[ip], "boot-"+ip, 1, 1, true), nil
+	}}
+
+	loop := NewLoop(podCache, registry, client)
+	loop.Interval = time.Hour
+	loop.MaxConcurrent = 2
+	loop.InitialSyncTimeout = 2 * time.Second
+
+	require.NoError(t, loop.RegisterInformer(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- loop.Start(ctx) }()
+
+	// Deliver initial list before cache sync flips; AddFunc must not launch
+	// premature probeAsync calls before initialSweep runs.
+	podCache.informer.deliverInitialPods(
+		readyFastletPod("fastlet-1", "uid-1", "10.0.0.1", true),
+		readyFastletPod("fastlet-2", "uid-2", "10.0.0.2", true),
+		readyFastletPod("fastlet-3", "uid-3", "10.0.0.3", true),
+		readyFastletPod("fastlet-unready", "uid-4", "10.0.0.4", false),
+	)
+	close(podCache.synced)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(counts) == 2
+	}, time.Second, 5*time.Millisecond)
+	require.False(t, loop.InitialSyncComplete(), "readyz must wait while initial sweep probes are still in flight")
+
+	close(release)
+	require.Eventually(t, loop.InitialSyncComplete, time.Second, 5*time.Millisecond)
+
+	mu.Lock()
+	require.Equal(t, map[string]int{"10.0.0.1": 1, "10.0.0.2": 1, "10.0.0.3": 1}, counts)
+	mu.Unlock()
+
+	for _, name := range []placement.FastletID{"fastlet-1", "fastlet-2", "fastlet-3"} {
+		info, ok := registry.GetFastletByID(name)
+		require.True(t, ok)
+		require.False(t, info.LastHeartbeat.IsZero())
+		require.True(t, info.RuntimeReady)
+	}
+
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestLoopInitialSweepUnblocksOnTimeoutAndProbesRemainingInBackground(t *testing.T) {
+	podCache := newFakePodCache()
+	registry := placement.NewInMemoryRegistry()
+	uidByIP := map[string]string{
+		"10.0.0.1": "uid-1",
+		"10.0.0.2": "uid-2",
+		"10.0.0.3": "uid-3",
+	}
+	var healthyAttempts atomic.Int32
+	client := funcHeartbeatClient{fn: func(ctx context.Context, ip string, _ *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		if ip == "10.0.0.1" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		// Delay briefly on the first attempt so the bounded initial sweep times out
+		// before all remaining Fastlets finish, then complete quickly in background.
+		if healthyAttempts.Add(1) == 1 {
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return heartbeatFor(uidByIP[ip], "boot-"+ip, 1, 1, true), nil
+	}}
+
+	loop := NewLoop(podCache, registry, client)
+	loop.Interval = time.Hour
+	loop.MaxConcurrent = 1
+	loop.InitialSyncTimeout = 60 * time.Millisecond
+	loop.InitialProbeTimeout = 50 * time.Millisecond
+	loop.RequestTimeout = 200 * time.Millisecond
+
+	require.NoError(t, loop.RegisterInformer(context.Background()))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- loop.Start(ctx) }()
+
+	podCache.informer.deliverInitialPods(
+		readyFastletPod("fastlet-1", "uid-1", "10.0.0.1", true),
+		readyFastletPod("fastlet-2", "uid-2", "10.0.0.2", true),
+		readyFastletPod("fastlet-3", "uid-3", "10.0.0.3", true),
+	)
+	close(podCache.synced)
+
+	started := time.Now()
+	require.Eventually(t, loop.InitialSyncComplete, time.Second, 5*time.Millisecond)
+	require.Less(t, time.Since(started), 500*time.Millisecond, "initial sweep must not block readyz past its startup cap")
+
+	// Remaining healthy Fastlets should still converge in the background
+	// without waiting for the 1h steady-state Interval.
+	require.Eventually(t, func() bool {
+		info2, ok2 := registry.GetFastletByID("fastlet-2")
+		info3, ok3 := registry.GetFastletByID("fastlet-3")
+		return ok2 && ok3 && !info2.LastHeartbeat.IsZero() && !info3.LastHeartbeat.IsZero()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestLoopInitialSweepHandsUnsettledFastletToBackgroundRetry(t *testing.T) {
+	podCache := newFakePodCache()
+	registry := placement.NewInMemoryRegistry()
+	var attempt atomic.Uint64
+	client := funcHeartbeatClient{fn: func(context.Context, string, *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		n := attempt.Add(1)
+		hb := heartbeatFor("uid-1", "boot-1", n, 1, true)
+		hb.InfraReady = n > 1
+		return hb, nil
+	}}
+
+	loop := NewLoop(podCache, registry, client)
+	loop.Interval = time.Hour
+	loop.ReadinessRetryInterval = 10 * time.Millisecond
+	loop.InitialSyncTimeout = time.Second
+
+	require.NoError(t, loop.RegisterInformer(context.Background()))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- loop.Start(ctx) }()
+
+	podCache.informer.deliverInitialPods(readyFastletPod("fastlet-1", "uid-1", "10.0.0.1", true))
+	close(podCache.synced)
+
+	require.Eventually(t, loop.InitialSyncComplete, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		info, ok := registry.GetFastletByID("fastlet-1")
+		return ok && info.InfraReady && info.HeartbeatSequence >= 2
+	}, time.Second, 10*time.Millisecond)
+
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestLoopCancelledBeforeInitialSweepNeverMarksReady(t *testing.T) {
+	podCache := newFakePodCache()
+	registry := placement.NewInMemoryRegistry()
+	startedProbe := make(chan struct{}, 1)
+	client := funcHeartbeatClient{fn: func(ctx context.Context, _ string, _ *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+		select {
+		case startedProbe <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+
+	loop := NewLoop(podCache, registry, client)
+	loop.Interval = time.Hour
+	loop.InitialSyncTimeout = 5 * time.Second
+
+	require.NoError(t, loop.RegisterInformer(context.Background()))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- loop.Start(ctx) }()
+
+	podCache.informer.deliverInitialPods(readyFastletPod("fastlet-1", "uid-1", "10.0.0.1", true))
+	close(podCache.synced)
+
+	select {
+	case <-startedProbe:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial probe to start")
+	}
+
+	cancel()
+	require.NoError(t, <-done)
+	require.False(t, loop.InitialSyncComplete())
 }
