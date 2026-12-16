@@ -85,6 +85,7 @@ type SandboxManager struct {
 	nodeRuntimeUnavailable      bool
 	nodeRuntimeReason           string
 	draining                    bool
+	closing                     bool
 	drainID                     string
 	drainReason                 string
 	tombstones                  map[string]fastletapi.SandboxIdentity

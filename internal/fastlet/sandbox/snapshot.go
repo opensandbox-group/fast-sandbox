@@ -174,11 +174,16 @@ func (m *SandboxManager) admitSnapshotLocked(req *fastletapi.CreateSnapshotReque
 	if !m.runtimeReady || m.recovering {
 		return nil, fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet runtime is recovering; retry later", true)
 	}
-	if m.draining {
-		return nil, fastletError(fastletapi.ErrorDraining, "Fastlet is draining", true)
+	if m.closing {
+		return nil, fastletError(fastletapi.ErrorRuntimeUnavailable, "Fastlet is shutting down", true)
 	}
 	if existing, conflict := m.lookupSnapshotLocked(req); conflict != nil || existing != nil {
 		return existing, conflict
+	}
+	// Pause checkpoints evacuate existing running Sandboxes off a draining
+	// Fastlet; rejecting them creates a Pause-Drain deadlock during rollouts.
+	if m.draining && req.Snapshot.Kind != fastletapi.SnapshotKindCheckpoint {
+		return nil, fastletError(fastletapi.ErrorDraining, "Fastlet is draining", true)
 	}
 	sandboxUID := req.Identity.Sandbox.SandboxUID
 	metadata := m.sandboxes[sandboxUID]
@@ -888,11 +893,13 @@ func (m *SandboxManager) activePublishingTasksLocked() int {
 	return count
 }
 
-// cancelPublishingTasksForShutdown stops in-flight upload goroutines with
-// ErrFastletShutdown so drivers preserve staging and .cache-pins for recovery,
-// returning completion channels for active workers so Close can await them.
+// cancelPublishingTasksForShutdown marks the manager closing and stops
+// in-flight upload goroutines with ErrFastletShutdown so drivers preserve
+// staging and .cache-pins for recovery, returning completion channels for
+// active workers so Close can await them.
 func (m *SandboxManager) cancelPublishingTasksForShutdown() []chan struct{} {
 	m.mu.Lock()
+	m.closing = true
 	cancels := make([]context.CancelCauseFunc, 0, len(m.snapshots))
 	active := make([]chan struct{}, 0, len(m.snapshots))
 	for _, task := range m.snapshots {
