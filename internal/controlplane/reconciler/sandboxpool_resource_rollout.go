@@ -202,7 +202,7 @@ func poolAdoptionKey(uid types.UID, drainID string) string {
 	return string(uid) + "/" + drainID
 }
 
-func (s resourcePoolSnapshot) steadyProjection(r *SandboxPoolReconciler, early *placement.PoolEarlyRemoval) (int, []resourceAwareFreeBin) {
+func (s resourcePoolSnapshot) steadyProjection(r *SandboxPoolReconciler, early *placement.PoolEarlyRemoval) (int, []resourceAwareFreeBin, bool) {
 	replaced := make(map[types.UID]bool)
 	for _, pod := range s.pods {
 		if prior, _, ok := strings.Cut(pod.Annotations[annotationPoolAdoption], "/"); ok {
@@ -225,6 +225,7 @@ func (s resourcePoolSnapshot) steadyProjection(r *SandboxPoolReconciler, early *
 			bins = append(bins, s.fresh)
 		}
 	}
+	earlyCredited := false
 	if early != nil && !replaced[types.UID(early.OldPodUID)] &&
 		!slices.ContainsFunc(s.pods, func(p corev1.Pod) bool {
 			return string(p.UID) == early.OldPodUID && !poolIsSurge(&p) && p.Annotations[placement.AnnotationDrainReason] != placement.DrainReasonScaleDown
@@ -232,8 +233,9 @@ func (s resourcePoolSnapshot) steadyProjection(r *SandboxPoolReconciler, early *
 		count++
 		// An existing surge can occupy the reserved steady slot once it is ready.
 		bins = append(bins, s.fresh)
+		earlyCredited = true
 	}
-	return count, bins
+	return count, bins, earlyCredited
 }
 
 func (s resourcePoolSnapshot) expectStartingCapacity(r *SandboxPoolReconciler, pod *corev1.Pod) bool {
@@ -393,16 +395,17 @@ func expectedPoolPodExpiry(work []*apiv1alpha2.Sandbox) (time.Time, bool) {
 }
 
 type resourcePoolCapacity struct {
-	target        int
-	requested     int
-	steady        int
-	drain         []*corev1.Pod
-	steadyBins    []resourceAwareFreeBin
-	hasSteadyBins bool
+	target            int
+	requested         int
+	steady            int
+	drain             []*corev1.Pod
+	steadyBins        []resourceAwareFreeBin
+	hasSteadyBins     bool
+	earlySlotCredited bool
 }
 
 func (s resourcePoolSnapshot) planCapacity(r *SandboxPoolReconciler, early *placement.PoolEarlyRemoval) resourcePoolCapacity {
-	steady, bins := s.steadyProjection(r, early)
+	steady, bins, earlyCredited := s.steadyProjection(r, early)
 	floor, ceiling := int(s.pool.Spec.Capacity.PoolMin), int(s.pool.Spec.Capacity.PoolMax)
 	lower := s.pool.Spec.Capacity.BufferMin
 	upper := max(lower, s.pool.Spec.Capacity.BufferMax)
@@ -410,7 +413,7 @@ func (s resourcePoolSnapshot) planCapacity(r *SandboxPoolReconciler, early *plac
 	uncovered, remaining, packable := packFastletDemands(s.demand.pendingDemands, 0, s.standard, bins, s.fresh)
 	p := resourcePoolCapacity{
 		target: max(steady, floor), steady: steady,
-		steadyBins: bins, hasSteadyBins: true,
+		steadyBins: bins, hasSteadyBins: true, earlySlotCredited: earlyCredited,
 	}
 	if packable {
 		buffer := s.freeSlots(remaining)
@@ -925,7 +928,7 @@ func (r *SandboxPoolReconciler) planResourcePoolUpgrade(s resourcePoolSnapshot, 
 	if plan.action.kind != poolHold {
 		return plan, nil
 	}
-	if len(plan.advance) == 0 && blockedPod != "" {
+	if len(plan.advance) == 0 && blockedPod != "" && s.firstAdmission == nil {
 		err := s.planBlockedUpgrade(&plan, previous, now, desired, blocked)
 		return plan, err
 	}
@@ -1287,10 +1290,15 @@ func (s resourcePoolSnapshot) planCancelIndependentCreate(
 	target, steady := capacityPlan.target, capacityPlan.steady
 	if capacityPlan.hasSteadyBins && pod != nil {
 		if bin, usable := s.recoveringBin(pod); usable {
-			if pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonScaleDown {
-				steady++
+			bins := slices.Clone(capacityPlan.steadyBins)
+			if capacityPlan.earlySlotCredited && early != nil && string(pod.UID) == early.OldPodUID && len(bins) > 0 {
+				bins[len(bins)-1] = bin
+			} else {
+				if pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonScaleDown && !poolIsSurge(pod) {
+					steady++
+				}
+				bins = append(bins, bin)
 			}
-			bins := append(slices.Clone(capacityPlan.steadyBins), bin)
 			target = s.targetForSteadyBins(steady, bins, early)
 		}
 	}
