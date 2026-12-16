@@ -1223,7 +1223,8 @@ func publishingCheckpointsByPod(sandboxes []apiv1alpha2.Sandbox, poolName string
 	result := make(map[string]int)
 	for index := range sandboxes {
 		sandbox := &sandboxes[index]
-		if sandbox.Spec.PoolRef != poolName || sandbox.DeletionTimestamp != nil {
+		if sandbox.Spec.PoolRef != poolName || sandbox.DeletionTimestamp != nil ||
+			terminalRuntimeFailureRecorded(sandbox) || terminalCheckpointPublishLost(sandbox) {
 			continue
 		}
 		cp := sandbox.Status.Runtime.Checkpoint
