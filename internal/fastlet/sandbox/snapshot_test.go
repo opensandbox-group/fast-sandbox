@@ -2715,3 +2715,155 @@ func TestSandboxManagerCloseWaitsForCanceledPublishingWorkers(t *testing.T) {
 		require.Less(t, time.Since(started), time.Second, "Close must honor bounded snapshotShutdownGraceTimeout")
 	})
 }
+
+func TestCreateSnapshotDrainingAndShutdownPolicy(t *testing.T) {
+	t.Run("draining allows checkpoint on running sandbox while rejecting new creates and template snapshots", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:     "oci://r.example/ns/ckpt@sha256:5555555555555555555555555555555555555555555555555555555555555555",
+			ArtifactDigest:  "5555555555555555555555555555555555555555555555555555555555555555",
+			SizeBytes:       2048,
+			Mode:            fastletapi.SnapshotModeFull,
+			LocalConsumable: true,
+		}
+		manager := newSnapshotManager(t, runtime)
+
+		drainResp, err := manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-479", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.True(t, drainResp.Draining)
+		require.Zero(t, drainResp.ActivePublishingTasks)
+
+		createResp, err := manager.CreateSandbox(t.Context(), &fastletapi.CreateSandboxRequest{
+			RequestID: "req-new-sandbox",
+			Identity: fastletapi.SandboxIdentity{
+				SandboxUID: "uid-b", Namespace: "default", Name: "sandbox-b",
+				InstanceGeneration: 1, RuntimeInstanceID: "runtime-b", AssignmentAttempt: 1, FastletPodUID: "pod-a",
+			},
+			Sandbox:        fastletapi.SandboxDesiredSpec{Image: "alpine:latest"},
+			SpecGeneration: 1,
+		})
+		requireFastletCode(t, err, fastletapi.ErrorDraining)
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, createResp.Disposition)
+
+		tmplResp, err := manager.CreateSnapshot(t.Context(), snapshotRequest("snap-draining-template"))
+		requireFastletCode(t, err, fastletapi.ErrorDraining)
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, tmplResp.Disposition)
+		require.Zero(t, runtime.createCalls)
+
+		ckptResp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-draining-pause"))
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, ckptResp.Disposition)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, ckptResp.Snapshot.Phase)
+		require.True(t, ckptResp.Snapshot.LocalConsumable)
+
+		drainResp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-479", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, drainResp.ActivePublishingTasks)
+
+		close(runtime.block)
+		require.Eventually(t, func() bool {
+			obs, obsErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("ckpt-draining-pause")})
+			return obsErr == nil && obs.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
+		}, 2*time.Second, 10*time.Millisecond)
+
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{Identity: snapshotIdentityFor("ckpt-draining-pause")})
+		require.NoError(t, err)
+
+		drainResp, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-479", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+		require.Zero(t, drainResp.ActivePublishingTasks)
+	})
+
+	t.Run("draining preserves idempotent replay of already-admitted template snapshot", func(t *testing.T) {
+		runtime := newSnapshotRuntime()
+		runtime.block = make(chan struct{})
+		runtime.blockBeforePublishing = true
+		runtime.publishInfo = &SnapshotPublishingInfo{
+			ManifestRef:     "oci://r.example/ns/snap@sha256:6666666666666666666666666666666666666666666666666666666666666666",
+			ArtifactDigest:  "6666666666666666666666666666666666666666666666666666666666666666",
+			SizeBytes:       1024,
+			Mode:            fastletapi.SnapshotModeFull,
+			LocalConsumable: true,
+		}
+		manager := newSnapshotManager(t, runtime)
+		req := snapshotRequest("snap-pre-drain")
+
+		first, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionCreated, first.Disposition)
+
+		_, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-replay", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+
+		replay, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.CreateDispositionExisting, replay.Disposition)
+		require.Equal(t, first.Snapshot.SnapshotID, replay.Snapshot.SnapshotID)
+
+		close(runtime.block)
+		require.Eventually(t, func() bool {
+			obs, obsErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: req.Identity})
+			return obsErr == nil && obs.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("closing rejects checkpoint admission before and across CheckSnapshot", func(t *testing.T) {
+		manager := newSnapshotManager(t, newSnapshotRuntime())
+		require.NoError(t, manager.Close())
+
+		resp, err := manager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-after-close"))
+		var failure *fastletapi.FastletError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, fastletapi.ErrorRuntimeUnavailable, failure.Code)
+		require.True(t, failure.Retryable)
+		require.Contains(t, failure.Message, "shutting down")
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+
+		checkEntered := make(chan struct{})
+		unblockCheck := make(chan struct{})
+		rt := newCheckingSnapshotRuntime(func(_ context.Context, _ *RuntimeSnapshotInput) error {
+			close(checkEntered)
+			<-unblockCheck
+			return nil
+		})
+		raceManager := newSnapshotManager(t, rt)
+		_, err = raceManager.SetDraining(&fastletapi.SetDrainingRequest{
+			Draining: true, Reason: "planned-upgrade", DrainID: "drain-close-race", FastletPodUID: "pod-a",
+		})
+		require.NoError(t, err)
+
+		type createOutcome struct {
+			resp *fastletapi.CreateSnapshotResponse
+			err  error
+		}
+		done := make(chan createOutcome, 1)
+		go func() {
+			r, callErr := raceManager.CreateSnapshot(t.Context(), checkpointRequest("ckpt-close-race"))
+			done <- createOutcome{resp: r, err: callErr}
+		}()
+
+		<-checkEntered
+		require.NoError(t, raceManager.Close())
+		close(unblockCheck)
+
+		outcome := <-done
+		var raceFailure *fastletapi.FastletError
+		require.ErrorAs(t, outcome.err, &raceFailure)
+		require.Equal(t, fastletapi.ErrorRuntimeUnavailable, raceFailure.Code)
+		require.True(t, raceFailure.Retryable)
+		require.Contains(t, raceFailure.Message, "shutting down")
+		require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, outcome.resp.Disposition)
+		require.Zero(t, rt.createCalls)
+		require.Empty(t, raceManager.snapshots)
+	})
+}
