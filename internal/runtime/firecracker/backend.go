@@ -24,6 +24,7 @@ import (
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	"fast-sandbox/internal/ublkd"
 )
 
 // BackendConfig carries every dependency of the Firecracker DirectVM backend at
@@ -71,6 +72,9 @@ type BackendConfig struct {
 	LocalStorage                *LocalFileStorage
 	GuestInfraDeliverer         *GuestInfraDeliverer
 	RootfsCaptureHooks          *rootfsCaptureHooks
+	OCISocketPath               string
+	RuntimeDrainMarkerPath      string
+	Clock                       func() time.Time
 }
 
 // AssembledBackend carries the configured Firecracker runtimecontract.Backend
@@ -283,6 +287,7 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 
 	backend := coordinator.Backend()
 	backend.Capabilities.MemoryBalloon = newBalloonController(instanceStore, cfg.NewClient, vmmEngine.ResolveControlEndpoint)
+	backend.Capabilities.NodeRuntimeHealth = services
 
 	return AssembledBackend{
 		Backend: backend,
@@ -628,10 +633,11 @@ type imageDelivery struct {
 }
 
 var (
-	_ runtimecontract.ArtifactCache      = (*firecrackerBackendServices)(nil)
-	_ runtimecontract.ImageDelivery      = (*firecrackerBackendServices)(nil)
-	_ runtimecontract.CheckpointDelivery = (*firecrackerBackendServices)(nil)
-	_ runtimecontract.ResourceAdmission  = (*firecrackerBackendServices)(nil)
+	_ runtimecontract.ArtifactCache            = (*firecrackerBackendServices)(nil)
+	_ runtimecontract.ImageDelivery            = (*firecrackerBackendServices)(nil)
+	_ runtimecontract.CheckpointDelivery       = (*firecrackerBackendServices)(nil)
+	_ runtimecontract.ResourceAdmission        = (*firecrackerBackendServices)(nil)
+	_ runtimecontract.NodeRuntimeHealthChecker = (*firecrackerBackendServices)(nil)
 )
 
 type firecrackerBackendServices struct {
@@ -641,6 +647,9 @@ type firecrackerBackendServices struct {
 	podUID           string
 	namespace        string
 	agentSocket      string
+	ociSocketPath    string
+	drainMarkerPath  string
+	clock            func() time.Time
 	networkManager   *fastletnetwork.Manager
 	registryProvider registryconfig.Provider
 	runFSBVM         FSBVMCommandRunner
@@ -687,6 +696,9 @@ func newFirecrackerBackendServices(cfg BackendConfig, fcCfg runtimecatalog.Firec
 		podUID:                      cfg.FastletPodUID,
 		namespace:                   cfg.FastletNamespace,
 		agentSocket:                 cfg.AgentSocket,
+		ociSocketPath:               cfg.OCISocketPath,
+		drainMarkerPath:             cfg.RuntimeDrainMarkerPath,
+		clock:                       cfg.Clock,
 		networkManager:              cfg.NetworkManager,
 		registryProvider:            cfg.RegistryProvider,
 		runFSBVM:                    cfg.RunFSBVM,
@@ -825,8 +837,53 @@ func (s *firecrackerBackendServices) warmPullRequestID(image string) string {
 	return "warm-pull-" + s.podUID + "-" + imageKey(image)
 }
 
+func (s *firecrackerBackendServices) effectiveOCISocketPath() string {
+	if s.ociSocketPath != "" {
+		return s.ociSocketPath
+	}
+	return filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock")
+}
+
+func (s *firecrackerBackendServices) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
 func (s *firecrackerBackendServices) probe(ctx context.Context) CapabilityReport {
-	return probeFirecrackerCapabilities(ctx, s.profile, s.config, s.stat, s.agentClientOrNil)
+	ociOn := os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled
+	drainPaths := runtimeDrainMarkerPaths(s.agentSocket, s.effectiveOCISocketPath(), s.drainMarkerPath, ociOn)
+	return probeFirecrackerCapabilities(ctx, s.profile, s.config, s.stat, s.agentClientOrNil, drainPaths, s.now())
+}
+
+// CheckNodeRuntimeHealth performs a lightweight fail-fast check of node-level
+// runtime dependencies (preStop drain markers, runtime.sock, and ublkd.sock
+// when OCI is enabled) so Fastlet can fence new unpinned creates during a
+// firecracker-runtime DaemonSet rollout.
+func (s *firecrackerBackendServices) CheckNodeRuntimeHealth(ctx context.Context) error {
+	ociOn := os.Getenv("FAST_SANDBOX_OCI_ENABLED") == ociEnabled
+	drainPaths := runtimeDrainMarkerPaths(s.agentSocket, s.effectiveOCISocketPath(), s.drainMarkerPath, ociOn)
+	if err := checkRuntimeDrainMarkers(drainPaths, s.now()); err != nil {
+		return err
+	}
+	if s.agentSocket != "" || s.hasAgentClient() {
+		agent, err := s.agentClientOrNil()
+		if err != nil {
+			return fmt.Errorf("firecracker runtime-agent client error: %w", err)
+		}
+		if agent != nil {
+			if err := agent.Health(ctx); err != nil {
+				return fmt.Errorf("runtime-agent unavailable: %w", err)
+			}
+		}
+	}
+	if ociOn {
+		if _, err := ublkd.PingSocketOnce(ctx, s.effectiveOCISocketPath()); err != nil {
+			return fmt.Errorf("node ublkd unavailable: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *firecrackerBackendServices) reclaimCheckpointBlobs(ctx context.Context, minFree int64) error {

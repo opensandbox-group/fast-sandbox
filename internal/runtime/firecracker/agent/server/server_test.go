@@ -805,3 +805,78 @@ func TestServerHealthProbeSkipsTracing(t *testing.T) {
 	require.Empty(t, wireErr.Code)
 	require.Empty(t, spans.Ended(), "/v1/health probes must not emit root trace spans")
 }
+
+func TestServerClearsDrainMarkerOnStartAndDrainsInFlightOnShutdown(t *testing.T) {
+	tempDir, err := os.MkdirTemp("/tmp", "agent-shutdown-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+
+	socketPath := filepath.Join(tempDir, "runtime.sock")
+	drainMarker := filepath.Join(tempDir, agentprotocol.DrainMarkerFileName)
+	require.NoError(t, os.WriteFile(drainMarker, nil, 0o644))
+
+	stateRoot := t.TempDir()
+	state, err := agentstate.New(stateRoot)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = state.Close() })
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	puller := newFakePuller()
+	puller.seed = func(root, image string) error {
+		close(started)
+		<-release
+		return seedCache(root, image)
+	}
+
+	service := NewService(puller, state, stateRoot)
+	srv := New(service, socketPath)
+	srv.ShutdownTimeout = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ctx) }()
+
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(socketPath)
+		return statErr == nil
+	}, 3*time.Second, 10*time.Millisecond)
+	_, err = os.Stat(drainMarker)
+	require.ErrorIs(t, err, os.ErrNotExist, "replacement server must clear preStop drain marker once listening")
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+			},
+		},
+	}
+	payload, err := json.Marshal(agentprotocol.PinImageRequest{Identity: identity("req-drain"), Image: testImage})
+	require.NoError(t, err)
+	reqDone := make(chan int, 1)
+	go func() {
+		req, reqErr := http.NewRequest(http.MethodPost, "http://agent"+agentprotocol.RoutePinImage, bytes.NewReader(payload))
+		if reqErr != nil {
+			reqDone <- 0
+			return
+		}
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			reqDone <- 0
+			return
+		}
+		defer resp.Body.Close()
+		reqDone <- resp.StatusCode
+	}()
+
+	<-started
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	require.Equal(t, http.StatusOK, <-reqDone, "in-flight request must finish during graceful shutdown")
+	require.ErrorIs(t, <-serveDone, context.Canceled)
+	require.Equal(t, 45*time.Second, DefaultShutdownTimeout)
+}

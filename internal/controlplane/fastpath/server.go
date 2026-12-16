@@ -1063,6 +1063,9 @@ func (s *Server) provisionRuntime(ctx context.Context, accepted *acceptedCreate,
 		if observed, done, err := s.handleProvisionCandidateFailure(ctx, accepted, candidate, completion, callErr, requiredAffinity, &manifest404FallbackTried); done {
 			return observed, err
 		}
+		if isNodeRuntimeUnavailableRejection(callErr) && candidate.NodeName != "" {
+			accepted.candidates = pruneCandidatesOnNode(accepted.candidates, index, candidate.NodeName)
+		}
 		hasBudget := len(tried) < maxCreateCandidateAttempts
 		if accepted.created && index+1 == len(accepted.candidates) && hasBudget {
 			// Only a definite rejection permits widening placement. Unknown
@@ -1104,6 +1107,29 @@ func (s *Server) handleProvisionCandidateFailure(
 		return nil, true, err
 	}
 	return nil, false, nil
+}
+
+func isNodeRuntimeUnavailableRejection(err error) bool {
+	var failure *fastletapi.FastletError
+	return errors.As(err, &failure) &&
+		failure.Code == fastletapi.ErrorRuntimeUnavailable &&
+		failure.Reason == fastletapi.AdmissionReasonNodeRuntimeUnavailable &&
+		fastletapi.CreateDispositionFromError(err) == fastletapi.CreateDispositionRejectedBeforeSideEffects
+}
+
+func pruneCandidatesOnNode(candidates []placement.FastletInfo, currentIndex int, nodeName string) []placement.FastletInfo {
+	if currentIndex+1 >= len(candidates) || nodeName == "" {
+		return candidates
+	}
+	pruned := make([]placement.FastletInfo, 0, len(candidates))
+	pruned = append(pruned, candidates[:currentIndex+1]...)
+	for _, candidate := range candidates[currentIndex+1:] {
+		if candidate.NodeName == nodeName {
+			continue
+		}
+		pruned = append(pruned, candidate)
+	}
+	return pruned
 }
 
 func hasRequiredAffinity(accepted *acceptedCreate) bool {

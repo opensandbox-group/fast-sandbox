@@ -1269,6 +1269,9 @@ func (s *Server) handleResumeCandidateFailure(
 	if !orchestration.IsCandidateRejection(callErr) && !errors.Is(callErr, orchestration.ErrLocalReservationConflict) {
 		return false, status.Errorf(codes.Unavailable, "Sandbox resume intent is persisted and Controller will retry: %v", callErr)
 	}
+	if isNodeRuntimeUnavailableRejection(callErr) && candidate.NodeName != "" {
+		accepted.candidates = pruneCandidatesOnNode(accepted.candidates, index, candidate.NodeName)
+	}
 	hasBudget := len(tried) < maxCreateCandidateAttempts
 	if index+1 == len(accepted.candidates) && hasBudget {
 		if err := s.refreshResumeCandidates(orchestrator, accepted, candidate, tried); err != nil {

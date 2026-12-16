@@ -21,7 +21,52 @@ import (
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/runtime/firecracker/agent/hostready"
+	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
 )
+
+const (
+	// defaultRuntimeDrainMarkerTTL bounds how long a preStop drain marker
+	// alone can fence a node if a pod is killed before completing termination.
+	// Once sockets actually close, the socket probes maintain the fence.
+	defaultRuntimeDrainMarkerTTL = 60 * time.Second
+	runtimeDrainFileEnv          = "FAST_SANDBOX_RUNTIME_DRAIN_FILE"
+)
+
+func runtimeDrainMarkerPaths(agentSocket, ociSocket, explicitPath string, ociEnabled bool) []string {
+	if explicitPath != "" {
+		return []string{explicitPath}
+	}
+	if envPath := strings.TrimSpace(os.Getenv(runtimeDrainFileEnv)); envPath != "" {
+		return []string{envPath}
+	}
+	var paths []string
+	if agentSocket != "" {
+		paths = append(paths, filepath.Join(filepath.Dir(agentSocket), agentprotocol.DrainMarkerFileName))
+	}
+	if ociEnabled && ociSocket != "" {
+		ociMarker := filepath.Join(filepath.Dir(ociSocket), agentprotocol.DrainMarkerFileName)
+		if len(paths) == 0 || paths[0] != ociMarker {
+			paths = append(paths, ociMarker)
+		}
+	}
+	return paths
+}
+
+func checkRuntimeDrainMarkers(paths []string, now time.Time) error {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || info == nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) <= defaultRuntimeDrainMarkerTTL {
+			return fmt.Errorf("node runtime is draining (%s)", path)
+		}
+	}
+	return nil
+}
 
 // bootPollInterval is the VM state polling interval after start/resume.
 const bootPollInterval = 250 * time.Millisecond
@@ -61,6 +106,8 @@ func probeFirecrackerCapabilities(
 	config runtimecatalog.FirecrackerConfig,
 	stat func(string) (os.FileInfo, error),
 	agentClientFn func() (AgentClient, error),
+	drainPaths []string,
+	now time.Time,
 ) CapabilityReport {
 	if stat == nil {
 		stat = os.Stat
@@ -106,6 +153,12 @@ func probeFirecrackerCapabilities(
 	if len(report.Missing) > 0 {
 		report.State = runtimecatalog.CapabilityDegraded
 		report.Message = fmt.Sprintf("firecracker runtime dependencies are unavailable: %v", report.Missing)
+		return report
+	}
+	if err := checkRuntimeDrainMarkers(drainPaths, now); err != nil {
+		report.State = runtimecatalog.CapabilityDegraded
+		report.Reason = "RuntimeDraining"
+		report.Message = err.Error()
 		return report
 	}
 	if agentClientFn != nil {

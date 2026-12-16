@@ -82,6 +82,8 @@ type SandboxManager struct {
 	recovering                  bool
 	runtimeReady                bool
 	routeReady                  bool
+	nodeRuntimeUnavailable      bool
+	nodeRuntimeReason           string
 	draining                    bool
 	drainID                     string
 	drainReason                 string
@@ -956,6 +958,74 @@ func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.Runt
 		State:   string(report.State),
 		Reason:  report.Reason,
 		Message: report.Message,
+	}
+}
+
+const (
+	// DefaultNodeRuntimeHealthInterval bounds detection latency for a
+	// firecracker-runtime DaemonSet preStop drain marker or socket outage.
+	DefaultNodeRuntimeHealthInterval = time.Second
+	nodeRuntimeHealthProbeTimeout    = 2 * time.Second
+)
+
+func (m *SandboxManager) NodeRuntimeStatus() (unavailable bool, reason string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.nodeRuntimeUnavailable, m.nodeRuntimeReason
+}
+
+// CheckNodeRuntimeHealth probes node-level runtime dependencies and updates
+// the admission fence for new unpinned creates without flipping runtimeReady,
+// keeping existing VM operations and LocalOnly resumes operational.
+func (m *SandboxManager) CheckNodeRuntimeHealth(ctx context.Context) bool {
+	if m.caps.NodeRuntimeHealth == nil {
+		return true
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, nodeRuntimeHealthProbeTimeout)
+	err := m.caps.NodeRuntimeHealth.CheckNodeRuntimeHealth(probeCtx)
+	cancel()
+
+	unavailable := err != nil
+	reason := ""
+	if err != nil {
+		reason = err.Error()
+	}
+
+	m.mu.Lock()
+	changed := m.nodeRuntimeUnavailable != unavailable
+	m.nodeRuntimeUnavailable = unavailable
+	m.nodeRuntimeReason = reason
+	m.mu.Unlock()
+
+	if changed {
+		if unavailable {
+			klog.InfoS("node runtime dependencies became unavailable; fencing new unpinned creates", "reason", reason)
+		} else {
+			klog.InfoS("node runtime dependencies recovered; reopening unpinned creates")
+		}
+	}
+	return !unavailable
+}
+
+// RunNodeRuntimeHealthMonitor periodically checks node-level runtime health
+// until ctx is canceled.
+func (m *SandboxManager) RunNodeRuntimeHealthMonitor(ctx context.Context, interval time.Duration) {
+	if m.caps.NodeRuntimeHealth == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = DefaultNodeRuntimeHealthInterval
+	}
+	m.CheckNodeRuntimeHealth(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.CheckNodeRuntimeHealth(ctx)
+		}
 	}
 }
 

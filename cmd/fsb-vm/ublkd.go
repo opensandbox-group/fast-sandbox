@@ -380,7 +380,8 @@ func (c *ublkdClient) FenceAdd(ctx context.Context, config string) error {
 	if err := writeFileAtomic(config, []byte("fsb-vm: retired pack config\n"), 0600); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// Allow room for an overlaybd-ublkd rolling recovery window plus the in-flight Add guard.
+	ctx, cancel := context.WithTimeout(ctx, ublkd.DefaultDialRetryBudget+30*time.Second)
 	defer cancel()
 	for {
 		var response ublkdAddResponse

@@ -2,10 +2,12 @@ package nodecleanup
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,4 +65,80 @@ func (c *recordingCleaner) EnsureRuntimeProcessesAbsent(_ context.Context, kind 
 	c.kind = kind
 	c.sandboxID = sandboxID
 	return nil
+}
+
+func TestClientRetriesDialAcrossJanitorRestart(t *testing.T) {
+	tempDir, err := os.MkdirTemp("/tmp", "nodecleanup-retry-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+	socket := filepath.Join(tempDir, "control.sock")
+
+	client := NewClient(socket)
+	client.dialRetryBudget = 3 * time.Second
+
+	cleaner := &recordingCleaner{}
+	serverCtx, cancelServer := context.WithCancel(context.Background())
+	serverStarted := make(chan *Server, 1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		srv, srvErr := NewServer(socket, cleaner)
+		if srvErr != nil {
+			serverStarted <- nil
+			return
+		}
+		serverStarted <- srv
+		_ = srv.Serve(serverCtx)
+	}()
+	t.Cleanup(func() {
+		cancelServer()
+		if srv := <-serverStarted; srv != nil {
+			_ = srv.Close()
+		}
+	})
+
+	err = client.EnsureRuntimeProcessesAbsent(t.Context(), runtimecatalog.ResidualProcessFirecracker, "sandbox-restart")
+	require.NoError(t, err)
+	require.Equal(t, runtimecatalog.ResidualProcessFirecracker, cleaner.kind)
+	require.Equal(t, "sandbox-restart", cleaner.sandboxID)
+}
+
+func TestClientDoesNotRetryServerError(t *testing.T) {
+	tempDir, err := os.MkdirTemp("/tmp", "nodecleanup-err-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+	socket := filepath.Join(tempDir, "control.sock")
+
+	var calls atomic.Int32
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	httpSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "cleanup boom", http.StatusInternalServerError)
+	})}
+	go func() { _ = httpSrv.Serve(listener) }()
+	t.Cleanup(func() { _ = httpSrv.Close() })
+
+	client := NewClient(socket)
+	client.dialRetryBudget = time.Second
+	err = client.EnsureRuntimeProcessesAbsent(t.Context(), runtimecatalog.ResidualProcessFirecracker, "sandbox-err")
+	require.Error(t, err)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestClientDialRetryRespectsContextCancel(t *testing.T) {
+	tempDir, err := os.MkdirTemp("/tmp", "nodecleanup-cancel-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+	socket := filepath.Join(tempDir, "missing.sock")
+
+	client := NewClient(socket)
+	client.dialRetryBudget = 30 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err = client.EnsureRuntimeProcessesAbsent(ctx, runtimecatalog.ResidualProcessFirecracker, "sandbox-cancel")
+	require.Error(t, err)
+	require.True(t, errors.Is(err, context.DeadlineExceeded))
+	require.Less(t, time.Since(start), 2*time.Second)
 }

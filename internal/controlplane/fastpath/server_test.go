@@ -2526,3 +2526,114 @@ func TestCreateSandboxCrossReplicaManifest404FallsBackToPublishingFastlet(t *tes
 	require.True(t, fastlet.createRequests[2].Sandbox.LocalOnly)
 	fastlet.mu.Unlock()
 }
+
+func TestCreateSandboxPrunesRollingNodeCandidatesAndFailsFastWhenAllRolling(t *testing.T) {
+	registerOnNode := func(t *testing.T, registry *placement.InMemoryRegistry, pool *apiv1alpha2.SandboxPool, name, podUID, ip, nodeName string, used int) {
+		t.Helper()
+		id := placement.NewFastletID(pool.Namespace, name)
+		cpuCap := resource.MustParse("8")
+		memCap := resource.MustParse("8Gi")
+		cpuUsed := resource.MustParse(fmt.Sprintf("%d", used))
+		memUsed := resource.MustParse(fmt.Sprintf("%dMi", used*512))
+		registry.UpsertPod(placement.FastletInfo{
+			ID:                  id,
+			Namespace:           pool.Namespace,
+			PoolName:            pool.Name,
+			PoolUID:             string(pool.UID),
+			PodName:             name,
+			PodUID:              podUID,
+			PodIP:               ip,
+			NodeName:            nodeName,
+			PodReady:            true,
+			RuntimeName:         pool.Spec.Runtime,
+			RuntimeProfileHash:  "runtime-hash",
+			ResourceProfileHash: pool.Spec.SandboxResources.Hash(),
+			InfraRevision:       "infra-hash",
+			ResourceCapacity:    placement.ResourceDemand{CPU: cpuCap, Memory: memCap},
+		})
+		require.NoError(t, registry.ApplyHeartbeat(id, podUID, &fastletapi.HeartbeatResponse{
+			FastletStatus: fastletapi.FastletStatus{
+				FastletPodUID:       podUID,
+				RuntimeReady:        true,
+				InfraReady:          true,
+				RuntimeProfileHash:  "runtime-hash",
+				ResourceProfileHash: pool.Spec.SandboxResources.Hash(),
+				InfraRevision:       "infra-hash",
+				Admission: fastletapi.AdmissionStatus{
+					Capacity: 8,
+					Used:     used,
+					Resources: &fastletapi.ResourceAdmissionStatus{
+						Version:   "v2",
+						Epoch:     "epoch-1",
+						Revision:  1,
+						State:     fastletapi.AdmissionStateOpen,
+						Capacity:  fastletapi.SandboxResourceVector{CPU: cpuCap.String(), Memory: memCap.String()},
+						Committed: fastletapi.SandboxResourceVector{CPU: cpuUsed.String(), Memory: memUsed.String()},
+					},
+				},
+			},
+			Sequence: 1,
+		}, time.Now()))
+	}
+
+	nodeUnavailableErr := &fastletapi.CreateCallError{
+		Disposition: fastletapi.CreateDispositionRejectedBeforeSideEffects,
+		Failure: &fastletapi.FastletError{
+			Code:      fastletapi.ErrorRuntimeUnavailable,
+			Reason:    fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+			Message:   "node runtime is draining (/run/fast-sandbox/firecracker/draining)",
+			Retryable: true,
+		},
+	}
+
+	t.Run("skips_sibling_on_rolling_node_and_fails_over_to_healthy_node", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newAffinityTestServer(t)
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+		// Place two lightly loaded Fastlets on rolling node-a and one busier Fastlet on healthy node-b
+		// so initial TopK ranks both node-a Fastlets ahead of node-b.
+		registerOnNode(t, registry, &pool, "fastlet-a1", "pod-a1", "10.0.0.1", "node-a", 0)
+		registerOnNode(t, registry, &pool, "fastlet-a2", "pod-a2", "10.0.0.2", "node-a", 0)
+		registerOnNode(t, registry, &pool, "fastlet-b1", "pod-b1", "10.0.0.3", "node-b", 4)
+
+		fastlet.createFailures = map[string]error{
+			"10.0.0.1": nodeUnavailableErr,
+			"10.0.0.2": nodeUnavailableErr,
+		}
+
+		resp, err := server.CreateSandbox(t.Context(), createRequest("sb-rollout-failover"))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.createIPs, 2, "must skip sibling Fastlet on rolling node-a after first rejection")
+		require.Contains(t, []string{"10.0.0.1", "10.0.0.2"}, fastlet.createIPs[0])
+		require.Equal(t, "10.0.0.3", fastlet.createIPs[1])
+		fastlet.mu.Unlock()
+	})
+
+	t.Run("fails_fast_with_resource_exhausted_when_all_nodes_rolling", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newAffinityTestServer(t)
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pool-a"}, &pool))
+		registerOnNode(t, registry, &pool, "fastlet-a1", "pod-a1", "10.0.0.1", "node-a", 0)
+		registerOnNode(t, registry, &pool, "fastlet-a2", "pod-a2", "10.0.0.2", "node-a", 0)
+
+		fastlet.createFailures = map[string]error{
+			"10.0.0.1": nodeUnavailableErr,
+			"10.0.0.2": nodeUnavailableErr,
+		}
+
+		req := createRequest("sb-all-rolling")
+		_, err := server.CreateSandbox(t.Context(), req)
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+		fastlet.mu.Lock()
+		require.Len(t, fastlet.createIPs, 1, "must prune remaining candidates on node-a and fail fast")
+		fastlet.mu.Unlock()
+
+		var persisted apiv1alpha2.Sandbox
+		getErr := k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: req.RequestId}, &persisted)
+		require.True(t, apierrors.IsNotFound(getErr) || persisted.DeletionTimestamp != nil, "rejected Sandbox CR must be rolled back")
+	})
+}
