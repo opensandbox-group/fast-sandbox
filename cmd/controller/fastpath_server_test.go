@@ -45,8 +45,9 @@ func (b *blockingPoolService) GetPool(ctx context.Context, req *fastpathv2.GetPo
 }
 
 type fakeHealthRegistrar struct {
-	healthz map[string]healthz.Checker
-	readyz  map[string]healthz.Checker
+	healthz     map[string]healthz.Checker
+	readyz      map[string]healthz.Checker
+	readyzOrder []string
 }
 
 func (f *fakeHealthRegistrar) AddHealthzCheck(name string, check healthz.Checker) error {
@@ -61,14 +62,17 @@ func (f *fakeHealthRegistrar) AddReadyzCheck(name string, check healthz.Checker)
 	if f.readyz == nil {
 		f.readyz = make(map[string]healthz.Checker)
 	}
+	if _, exists := f.readyz[name]; !exists {
+		f.readyzOrder = append(f.readyzOrder, name)
+	}
 	f.readyz[name] = check
 	return nil
 }
 
 func (f *fakeHealthRegistrar) checkReady() error {
 	req := &http.Request{}
-	for _, check := range f.readyz {
-		if err := check(req); err != nil {
+	for _, name := range f.readyzOrder {
+		if err := f.readyz[name](req); err != nil {
 			return err
 		}
 	}
@@ -385,6 +389,151 @@ func TestFastPathServerDrainsHTTPAndGRPCTogether(t *testing.T) {
 	}
 }
 
+type routedBlockingPoolService struct {
+	fastpathv2.UnimplementedFastPathServiceServer
+	started map[string]chan struct{}
+	release map[string]chan struct{}
+}
+
+func (r *routedBlockingPoolService) GetPool(ctx context.Context, req *fastpathv2.GetPoolRequest) (*fastpathv2.PoolInfo, error) {
+	if ch, ok := r.started[req.PoolName]; ok {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	if ch, ok := r.release[req.PoolName]; ok {
+		select {
+		case <-ch:
+			return &fastpathv2.PoolInfo{Name: req.PoolName}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &fastpathv2.PoolInfo{Name: req.PoolName}, nil
+}
+
+func TestFastPathServerHTTPDrainSubBudgetPreservesGRPCDrain(t *testing.T) {
+	grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer grpcLis.Close()
+
+	httpLis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer httpLis.Close()
+
+	httpRelease := make(chan struct{})
+	defer close(httpRelease)
+	grpcRelease := make(chan struct{})
+
+	svc := &routedBlockingPoolService{
+		started: map[string]chan struct{}{
+			"http-stuck": make(chan struct{}, 1),
+			"grpc-slow":  make(chan struct{}, 1),
+		},
+		release: map[string]chan struct{}{
+			"http-stuck": httpRelease,
+			"grpc-slow":  grpcRelease,
+		},
+	}
+	grpcServer := grpc.NewServer()
+	fastpathv2.RegisterFastPathServiceServer(grpcServer, svc)
+
+	httpServer := newFastPathHTTPServer(8090, grpcServer)
+	require.NotNil(t, httpServer)
+	httpServer.Listener = httpLis
+
+	srv := &fastPathServer{
+		address:             grpcLis.Addr().String(),
+		grpcServer:          grpcServer,
+		grpcListener:        grpcLis,
+		httpServer:          httpServer,
+		gracefulStopTimeout: 300 * time.Millisecond,
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- srv.Start(runCtx)
+	}()
+
+	// Start a stuck gRPC-Web HTTP request that exceeds HTTP's 150ms sub-budget.
+	httpPayload, err := proto.Marshal(&fastpathv2.GetPoolRequest{PoolName: "http-stuck"})
+	require.NoError(t, err)
+	httpFrame := binary.BigEndian.AppendUint32([]byte{0}, uint32(len(httpPayload)))
+	httpReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		"http://"+httpLis.Addr().String()+fastpathv2.FastPathService_GetPool_FullMethodName,
+		bytes.NewReader(append(httpFrame, httpPayload...)))
+	require.NoError(t, err)
+	httpReq.Header.Set("Content-Type", "application/grpc-web+proto")
+
+	httpDoneCh := make(chan error, 1)
+	go func() {
+		resp, doErr := http.DefaultClient.Do(httpReq)
+		if doErr != nil {
+			httpDoneCh <- doErr
+			return
+		}
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		httpDoneCh <- readErr
+	}()
+
+	// Start an in-flight native gRPC request that completes after HTTP's 150ms
+	// sub-budget expires, inside the remaining gRPC graceful drain window.
+	conn, err := grpc.NewClient(grpcLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	grpcClient := fastpathv2.NewFastPathServiceClient(conn)
+
+	type grpcResult struct {
+		resp *fastpathv2.PoolInfo
+		err  error
+	}
+	grpcDoneCh := make(chan grpcResult, 1)
+	go func() {
+		resp, callErr := grpcClient.GetPool(context.Background(), &fastpathv2.GetPoolRequest{PoolName: "grpc-slow"})
+		grpcDoneCh <- grpcResult{resp: resp, err: callErr}
+	}()
+
+	select {
+	case <-svc.started["http-stuck"]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for HTTP request to start")
+	}
+	select {
+	case <-svc.started["grpc-slow"]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for native gRPC request to start")
+	}
+
+	cancel()
+
+	// Wait until HTTP's 150ms sub-budget closes the stuck HTTP connection, then
+	// release the native gRPC RPC so it must finish cleanly in the preserved window.
+	select {
+	case <-httpDoneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stuck HTTP request to be cut off at sub-budget")
+	}
+	close(grpcRelease)
+
+	select {
+	case res := <-grpcDoneCh:
+		require.NoError(t, res.err, "native gRPC RPC must drain cleanly after HTTP sub-budget expires")
+		require.Equal(t, "grpc-slow", res.resp.GetName())
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for native gRPC response")
+	}
+
+	select {
+	case err := <-startErrCh:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fastPathServer to stop")
+	}
+}
+
 func TestRegisterHealthChecksGatesOnCacheHeartbeatsAndShutdown(t *testing.T) {
 	registrar := &fakeHealthRegistrar{}
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -392,16 +541,24 @@ func TestRegisterHealthChecksGatesOnCacheHeartbeatsAndShutdown(t *testing.T) {
 	var heartbeatsReady atomic.Bool
 
 	require.NoError(t, registerHealthChecks(registrar, runCtx, &cacheReady, heartbeatsReady.Load))
-	require.NoError(t, registrar.healthz["healthz"](&http.Request{}))
+	req := &http.Request{}
+	require.NoError(t, registrar.healthz["healthz"](req))
 
+	require.ErrorContains(t, registrar.readyz["cache-ready"](req), "watch cache has not synchronized")
+	require.ErrorContains(t, registrar.readyz["fastlet-heartbeats-ready"](req), "initial Fastlet heartbeat discovery")
+	require.NoError(t, registrar.readyz["not-shutting-down"](req))
 	require.ErrorContains(t, registrar.checkReady(), "watch cache has not synchronized")
 
 	cacheReady.Store(true)
+	require.NoError(t, registrar.readyz["cache-ready"](req))
+	require.ErrorContains(t, registrar.readyz["fastlet-heartbeats-ready"](req), "initial Fastlet heartbeat discovery")
 	require.ErrorContains(t, registrar.checkReady(), "initial Fastlet heartbeat discovery")
 
 	heartbeatsReady.Store(true)
+	require.NoError(t, registrar.readyz["fastlet-heartbeats-ready"](req))
 	require.NoError(t, registrar.checkReady())
 
 	cancel()
+	require.ErrorContains(t, registrar.readyz["not-shutting-down"](req), "shutting down")
 	require.ErrorContains(t, registrar.checkReady(), "shutting down")
 }

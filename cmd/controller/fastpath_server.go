@@ -15,6 +15,7 @@ import (
 
 const (
 	defaultFastPathGracefulStopTimeout = 20 * time.Second
+	defaultFastPathHTTPShutdownTimeout = 10 * time.Second
 	defaultFastPathForceStopWait       = 2 * time.Second
 )
 
@@ -122,9 +123,11 @@ func (s *fastPathServer) closeListeners() {
 
 func (s *fastPathServer) shutdown(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	// Drain gRPC-Web HTTP first so no ServeHTTP call can race with
-	// grpcServer.GracefulStop closing its internal transport map.
-	s.shutdownHTTP(deadline)
+	// Drain gRPC-Web HTTP first within a capped sub-budget so no ServeHTTP call
+	// races with grpcServer.GracefulStop while primary native gRPC keeps a
+	// guaranteed drain window.
+	httpDeadline := time.Now().Add(min(timeout/2, defaultFastPathHTTPShutdownTimeout))
+	s.shutdownHTTP(httpDeadline)
 	return s.shutdownGRPC(deadline)
 }
 
