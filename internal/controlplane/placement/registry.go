@@ -250,6 +250,7 @@ type InMemoryRegistry struct {
 	mu                 sync.RWMutex
 	fastlets           map[FastletID]*fastletSlot
 	nodeRuntimeBlocked map[nodeRuntimeKey]nodeRuntimeFence
+	nodeRuntimeFenceCh chan struct{}
 	staleAfter         atomic.Int64
 	clock              func() time.Time
 	serverSeed         string
@@ -259,10 +260,27 @@ func NewInMemoryRegistry() *InMemoryRegistry {
 	registry := &InMemoryRegistry{
 		fastlets:           make(map[FastletID]*fastletSlot),
 		nodeRuntimeBlocked: make(map[nodeRuntimeKey]nodeRuntimeFence),
+		nodeRuntimeFenceCh: make(chan struct{}, 1),
 		clock:              time.Now,
 	}
 	registry.staleAfter.Store(int64(DefaultObservationStaleAfter))
 	return registry
+}
+
+// NodeRuntimeFenceNotify returns a signal channel pulsed whenever a node-level
+// runtime fence is recorded or a heartbeat reports NodeRuntimeUnavailable=true.
+func (r *InMemoryRegistry) NodeRuntimeFenceNotify() <-chan struct{} {
+	return r.nodeRuntimeFenceCh
+}
+
+func (r *InMemoryRegistry) signalNodeRuntimeFence() {
+	if r.nodeRuntimeFenceCh == nil {
+		return
+	}
+	select {
+	case r.nodeRuntimeFenceCh <- struct{}{}:
+	default:
+	}
 }
 
 func (r *InMemoryRegistry) SetStaleAfter(duration time.Duration) { r.staleAfter.Store(int64(duration)) }
@@ -441,8 +459,12 @@ func (r *InMemoryRegistry) ApplyHeartbeat(id FastletID, expectedPodUID string, h
 	runtimeName := slot.info.RuntimeName
 	slot.mu.Unlock()
 
-	if nodeName != "" && !heartbeat.NodeRuntimeUnavailable {
-		r.maybeClearNodeRuntimeFence(nodeRuntimeKey{nodeName: nodeName, runtimeName: runtimeName}, observedAt)
+	if nodeName != "" {
+		if heartbeat.NodeRuntimeUnavailable {
+			r.signalNodeRuntimeFence()
+		} else {
+			r.maybeClearNodeRuntimeFence(nodeRuntimeKey{nodeName: nodeName, runtimeName: runtimeName}, observedAt)
+		}
 	}
 	return nil
 }
@@ -537,7 +559,6 @@ func applyFeedbackRejectionLocked(info *FastletInfo, feedback LocalFeedback, isN
 
 func (r *InMemoryRegistry) recordNodeRuntimeFence(key nodeRuntimeKey, observedAt, blockedUntil time.Time) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.nodeRuntimeBlocked == nil {
 		r.nodeRuntimeBlocked = make(map[nodeRuntimeKey]nodeRuntimeFence)
 	}
@@ -549,6 +570,8 @@ func (r *InMemoryRegistry) recordNodeRuntimeFence(key nodeRuntimeKey, observedAt
 		current.blockedUntil = blockedUntil
 	}
 	r.nodeRuntimeBlocked[key] = current
+	r.mu.Unlock()
+	r.signalNodeRuntimeFence()
 }
 
 func (r *InMemoryRegistry) maybeClearNodeRuntimeFence(key nodeRuntimeKey, observedAt time.Time) {
@@ -924,6 +947,41 @@ func hardFilter(info FastletInfo, request CandidateRequest, staleAfter time.Dura
 func HasFreshNodeRuntimeUnavailable(info FastletInfo, now time.Time, staleAfter time.Duration) bool {
 	return info.NodeName != "" && info.NodeRuntimeUnavailable &&
 		!info.LastHeartbeat.IsZero() && now.Sub(info.LastHeartbeat) <= staleAfter
+}
+
+// FencedNodeRuntimeFastlets returns ready Fastlets with a PodIP whose
+// (NodeName, RuntimeName) currently has an active node-runtime fence or a fresh
+// NodeRuntimeUnavailable heartbeat. fastletcontrol.Loop uses this to run fast
+// recovery probes only against fenced nodes so DaemonSet wave handoffs do not
+// overlap stale fences.
+func (r *InMemoryRegistry) FencedNodeRuntimeFastlets(now time.Time) []FastletInfo {
+	if now.IsZero() {
+		now = r.clock()
+	}
+	staleAfter := time.Duration(r.staleAfter.Load())
+	r.mu.RLock()
+	slots := make([]*fastletSlot, 0, len(r.fastlets))
+	for _, slot := range r.fastlets {
+		slots = append(slots, slot)
+	}
+	r.mu.RUnlock()
+
+	blocked := r.runtimeBlockedNodes(slots, now, staleAfter)
+	if len(blocked) == 0 {
+		return nil
+	}
+	var targets []FastletInfo
+	for _, slot := range slots {
+		slot.mu.RLock()
+		info := slot.info
+		if info.PodReady && info.PodIP != "" && info.NodeName != "" {
+			if _, fenced := blocked[nodeRuntimeKey{nodeName: info.NodeName, runtimeName: info.RuntimeName}]; fenced {
+				targets = append(targets, cloneInfo(info))
+			}
+		}
+		slot.mu.RUnlock()
+	}
+	return targets
 }
 
 func (r *InMemoryRegistry) runtimeBlockedNodes(slots []*fastletSlot, now time.Time, staleAfter time.Duration) map[nodeRuntimeKey]struct{} {

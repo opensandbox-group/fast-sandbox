@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/placement"
 	"fast-sandbox/internal/fastletsettings"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -289,4 +290,139 @@ func TestStaleDeleteEventCannotRemoveReplacementPod(t *testing.T) {
 	stored, exists := registry.GetFastletByID("fastlet-a")
 	require.True(t, exists)
 	require.Equal(t, "new-uid", stored.PodUID)
+}
+
+type routedHeartbeatClient struct {
+	mu          sync.Mutex
+	probedIPs   map[string]int
+	unavailable map[string]bool
+	seq         map[string]uint64
+	podUIDByIP  map[string]string
+}
+
+func (c *routedHeartbeatClient) Heartbeat(_ context.Context, ip string, _ *fastletapi.HeartbeatRequest) (*fastletapi.HeartbeatResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.probedIPs[ip]++
+	c.seq[ip]++
+	hb := heartbeatFor(c.podUIDByIP[ip], "boot-"+ip, c.seq[ip], 1, true)
+	hb.NodeRuntimeUnavailable = c.unavailable[ip]
+	return hb, nil
+}
+
+func (c *routedHeartbeatClient) setUnavailable(ip string, unavailable bool) {
+	c.mu.Lock()
+	c.unavailable[ip] = unavailable
+	c.mu.Unlock()
+}
+
+func (c *routedHeartbeatClient) count(ip string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.probedIPs[ip]
+}
+
+func TestNodeRuntimeRecoveryLoopClearsFenceBeforeWaveHandoff(t *testing.T) {
+	registry := placement.NewInMemoryRegistry()
+	seed := func(name, podUID, ip, node, pool string, rt apiv1alpha2.RuntimeName) placement.FastletInfo {
+		info := placement.FastletInfo{
+			ID: placement.NewFastletID("default", name), Namespace: "default",
+			PodName: name, PodUID: podUID, PodIP: ip, NodeName: node,
+			PoolName: pool, RuntimeName: rt, RuntimeProfileHash: "runtime-hash",
+			PodReady: true,
+		}
+		registry.UpsertPod(info)
+		hb := heartbeatFor(podUID, "boot-"+ip, 1, 1, true)
+		require.NoError(t, registry.ApplyHeartbeat(info.ID, podUID, hb, time.Now()))
+		return info
+	}
+
+	fc1 := seed("fc-1", "uid-fc-1", "10.0.0.1", "node-1", "pool-fc", apiv1alpha2.RuntimeFirecracker)
+	fc2 := seed("fc-2", "uid-fc-2", "10.0.0.2", "node-2", "pool-fc", apiv1alpha2.RuntimeFirecracker)
+	_ = seed("ctr-1", "uid-ctr-1", "10.0.0.3", "node-1", "pool-ctr", apiv1alpha2.RuntimeContainer)
+
+	client := &routedHeartbeatClient{
+		probedIPs:   make(map[string]int),
+		unavailable: map[string]bool{"10.0.0.1": true, "10.0.0.2": false, "10.0.0.3": false},
+		seq:         map[string]uint64{"10.0.0.1": 1, "10.0.0.2": 1, "10.0.0.3": 1},
+		podUIDByIP:  map[string]string{"10.0.0.1": "uid-fc-1", "10.0.0.2": "uid-fc-2", "10.0.0.3": "uid-ctr-1"},
+	}
+	loop := &Loop{
+		Registry:              registry,
+		FastletClient:         client,
+		Interval:              20 * time.Second,
+		RecoveryProbeInterval: 10 * time.Millisecond,
+		RequestTimeout:        time.Second,
+		MaxConcurrent:         4,
+		probeSemaphore:        make(chan struct{}, 4),
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		loop.runNodeRuntimeRecoveryLoop(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// Idle when no node is fenced.
+	time.Sleep(40 * time.Millisecond)
+	require.Zero(t, client.count("10.0.0.1"))
+	require.Zero(t, client.count("10.0.0.2"))
+	require.Zero(t, client.count("10.0.0.3"))
+
+	// Wave 1: Node 1 is fenced via RecordFeedback (ObservedAt > 2s ago so its 30s TTL is active
+	// while clear grace has elapsed once recovery completes).
+	registry.RecordFeedback(fc1.ID, placement.LocalFeedback{
+		PodUID:     fc1.PodUID,
+		Code:       fastletapi.ErrorRuntimeUnavailable,
+		Reason:     fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+		ObservedAt: time.Now().Add(-3 * time.Second),
+	})
+
+	// Recovery loop probes only node-1's Firecracker Fastlet while node-1 is draining.
+	require.Eventually(t, func() bool {
+		return client.count("10.0.0.1") >= 2
+	}, time.Second, 10*time.Millisecond)
+	require.Zero(t, client.count("10.0.0.2"), "healthy node-2 must not be probed by recovery loop")
+	require.Zero(t, client.count("10.0.0.3"), "co-located container Fastlet on node-1 must not be probed")
+
+	// Node 1 finishes recovery; recovery loop lifts the 30s feedback fence promptly.
+	client.setUnavailable("10.0.0.1", false)
+	fcReq := func() []placement.FastletInfo {
+		got, err := registry.SelectCandidates(placement.CandidateRequest{
+			Namespace: "default", PoolName: "pool-fc",
+			RuntimeName: apiv1alpha2.RuntimeFirecracker, RuntimeProfileHash: "runtime-hash",
+			Now: time.Now(),
+		}, 5)
+		require.NoError(t, err)
+		return got
+	}
+	require.Eventually(t, func() bool {
+		return len(fcReq()) == 2
+	}, time.Second, 10*time.Millisecond, "node-1 must reopen promptly without waiting for the 20s heartbeat or 30s TTL")
+
+	// Wave 2: Kubernetes advances DaemonSet rollout to Node 2 -> Node 1 stays schedulable (zero 429 window).
+	client.setUnavailable("10.0.0.2", true)
+	registry.RecordFeedback(fc2.ID, placement.LocalFeedback{
+		PodUID:     fc2.PodUID,
+		Code:       fastletapi.ErrorRuntimeUnavailable,
+		Reason:     fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+		ObservedAt: time.Now().Add(-3 * time.Second),
+	})
+	selected := fcReq()
+	require.Len(t, selected, 1)
+	require.Equal(t, fc1.ID, selected[0].ID, "wave handoff to node-2 must immediately route to recovered node-1")
+
+	// Node 2 recovers; both nodes reopen and recovery loop returns to idle.
+	client.setUnavailable("10.0.0.2", false)
+	require.Eventually(t, func() bool {
+		return len(fcReq()) == 2
+	}, time.Second, 10*time.Millisecond)
+	probesAfterRecovery := client.count("10.0.0.1") + client.count("10.0.0.2")
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, probesAfterRecovery, client.count("10.0.0.1")+client.count("10.0.0.2"), "recovery loop must return to idle after fences clear")
 }
