@@ -1157,6 +1157,38 @@ func TestDrainResponseEmptyAndPublishingCheckpointsByPod(t *testing.T) {
 	busyResp.ActivePublishingTasks = 1
 	require.False(t, drainResponseEmpty(&busyResp, false), "active publishing tasks/pins must block Pod deletion during drain")
 
+	terminalFailed := apiv1alpha2.Sandbox{
+		Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
+		Status: apiv1alpha2.SandboxStatus{
+			Placement: apiv1alpha2.PlacementStatus{
+				FastletName:   "fastlet-d",
+				FastletPodUID: "pod-d",
+				Attempt:       1,
+			},
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State:      apiv1alpha2.RuntimeFailed,
+				Generation: 1,
+				Checkpoint: &apiv1alpha2.CheckpointStatus{
+					FastletName:   "fastlet-d",
+					FastletPodUID: "pod-d",
+					PublishState:  apiv1alpha2.CheckpointPublishStatePublishing,
+				},
+			},
+		},
+	}
+	require.NoError(t, assignment.SetAssignmentAnnotation(&terminalFailed, assignment.AssignmentEnvelope{
+		Version:             assignment.AssignmentEnvelopeVersion,
+		FastletName:         "fastlet-d",
+		FastletPodUID:       "pod-d",
+		Attempt:             1,
+		InstanceGeneration:  1,
+		RouteGeneration:     1,
+		RuntimeInstanceID:   "inst-d",
+		RuntimeProfileHash:  "runtime",
+		ResourceProfileHash: "resources",
+		InfraRevision:       "infra",
+	}))
+
 	counts := publishingCheckpointsByPod([]apiv1alpha2.Sandbox{
 		{
 			Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
@@ -1178,9 +1210,30 @@ func TestDrainResponseEmptyAndPublishingCheckpointsByPod(t *testing.T) {
 				},
 			}},
 		},
+		{
+			Spec: apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
+			Status: apiv1alpha2.SandboxStatus{
+				Runtime: apiv1alpha2.RuntimeStatus{
+					State: apiv1alpha2.RuntimeFailed,
+					Checkpoint: &apiv1alpha2.CheckpointStatus{
+						FastletName:   "fastlet-c",
+						FastletPodUID: "pod-c",
+						PublishState:  apiv1alpha2.CheckpointPublishStatePublishing,
+					},
+				},
+				Conditions: []metav1.Condition{{
+					Type:   apiv1alpha2.SandboxConditionReady,
+					Status: metav1.ConditionFalse,
+					Reason: ReasonCheckpointPublishLost,
+				}},
+			},
+		},
+		terminalFailed,
 	}, "pool-a")
 	require.Equal(t, 1, counts["fastlet-a/pod-a"])
 	require.Zero(t, counts["fastlet-b/pod-b"])
+	require.Zero(t, counts["fastlet-c/pod-c"])
+	require.Zero(t, counts["fastlet-d/pod-d"])
 }
 
 func TestProbeRemoteOCICheckpointRealRegistry(t *testing.T) {
