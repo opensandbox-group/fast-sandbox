@@ -816,3 +816,23 @@ func TestSharedSnapfilesMaterializeRejectsSymlinksAndInvalidOptionalBundles(t *t
 		})
 	}
 }
+
+func TestRollbackFailedCreatePrunesRetiredSharedSnapfiles(t *testing.T) {
+	client, _, _ := sharedSnapfilesFixture(t, nil)
+	ctx := context.Background()
+	state := &sandboxState{SandboxID: "failed-create", SnapfilesRef: "r.example/team/t:v1"}
+	layout := newSandboxLayout(state.SandboxID)
+	require.NoError(t, claimSandbox(layout, state.SandboxID))
+	require.NoError(t, acquireSharedSnapfiles(ctx, client, layout.home, state, resolvedImage{}, dockerConfig{}))
+	cacheHome := filepath.Dir(state.MountPoint)
+	cached, err := readSharedSnapfiles(cacheHome)
+	require.NoError(t, err)
+	cached.Retired = true
+	require.NoError(t, writeSharedSnapfiles(cacheHome, cached))
+
+	rollbackFailedCreate(client, state.SandboxID, layout, state)
+
+	require.Empty(t, state.SharedSnapfiles)
+	require.NoDirExists(t, layout.home)
+	require.NoDirExists(t, cacheHome, "rollback must prune unreferenced retired shared snapfiles after releaseSandbox clears state.SharedSnapfiles")
+}
