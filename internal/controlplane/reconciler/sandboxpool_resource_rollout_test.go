@@ -1090,11 +1090,9 @@ func TestResourcePoolBlockedPreDrainCancelsOnCapacityDropAndAllowsExpansion(t *t
 	require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, old0.Name)))
 	drainingName := old0.Name
 	servingName := old1.Name
-	if !placement.PodDrainRequested(getFastletPod(t, h.client, old0.Name)) {
-		drainingName, servingName = old1.Name, old0.Name
-	}
 
-	// Fill serving Pod to capacity (0 free < BufferMin=1) and fail cancel RPC once to verify independent steady creation.
+	// Fill serving Pod to capacity (0 free < BufferMin=1), while recovering draining Pod (3 free) already covers BufferMin.
+	// Canceling must NOT create a spurious extra steady Pod even if the cancel RPC fails once.
 	*h.now = h.now.Add(2 * time.Second)
 	servingPod := getFastletPod(t, h.client, servingName)
 	drainingPod := getFastletPod(t, h.client, drainingName)
@@ -1106,9 +1104,23 @@ func TestResourcePoolBlockedPreDrainCancelsOnCapacityDropAndAllowsExpansion(t *t
 	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
 	require.ErrorContains(t, err, "inconsistent drain state")
 	require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, drainingName)))
-	require.Len(t, h.pods(t), 4, "failed cancel must not starve independent steady expansion")
+	require.Len(t, h.pods(t), 3, "recovering old-0 covers BufferMin; must not spawn a spurious steady Pod")
 
-	// Allow cancel RPC to succeed: draining Pod is recovered and not immediately re-drained before fresh heartbeat.
+	// When demand genuinely exceeds capacity even WITH old-0 recovered (BufferMin=2, old-0 has 1 free, old-1 has 0 free),
+	// a failed cancel RPC still performs independent steady expansion.
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	h.pool.Spec.Capacity.BufferMin = 2
+	require.NoError(t, h.client.Update(ctx, h.pool))
+	observeRolloutFastlet(t, h, drainingPod, 3)
+	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+	require.ErrorContains(t, err, "inconsistent drain state")
+	require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, drainingName)))
+	require.Len(t, h.pods(t), 4, "genuine deficit beyond recovering Pod must still expand independently")
+
+	// Restore BufferMin=1 and let cancel RPC succeed: draining Pod recovers and is not re-drained before fresh heartbeat.
+	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+	h.pool.Spec.Capacity.BufferMin = 1
+	require.NoError(t, h.client.Update(ctx, h.pool))
 	*h.now = h.now.Add(time.Second)
 	h.drainer.respond = nil
 	_, err = h.reconciler.Reconcile(ctx, poolRequest(h.pool))
@@ -1314,4 +1326,273 @@ func TestResourcePoolBlockedPreDrainCancelsOnRetargetSchedulingMismatch(t *testi
 	require.NoError(t, err)
 	require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
 	require.Equal(t, apiv1alpha2.PoolUpgradePhaseBlocked, h.pool.Status.Upgrade.Phase)
+}
+
+func TestResourcePoolBlockedPreDrainElasticCancelAndNonSurgeEarlyRemoval(t *testing.T) {
+	t.Run("elastic pool cancel does not spawn steady pod and completes rollout", func(t *testing.T) {
+		ctx := t.Context()
+		h := newPlannedUpgradeHarness(t, 2, 3, true)
+		h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 2, PoolMax: 3, BufferMin: 1, BufferMax: 4}
+		require.NoError(t, h.client.Update(ctx, h.pool))
+		old0 := getFastletPod(t, h.client, "old-0")
+		old1 := getFastletPod(t, h.client, "old-1")
+		observeRolloutFastlet(t, h, old0, 1)
+		observeRolloutFastlet(t, h, old1, 1)
+
+		emptyPods := map[string]bool{}
+		h.drainer.respond = func(request *fastletapi.SetDrainingRequest) *fastletapi.SetDrainingResponse {
+			if !request.Draining || emptyPods[request.FastletPodUID] {
+				return resourcePoolEmptyDrainACK(request)
+			}
+			return &fastletapi.SetDrainingResponse{
+				Draining: request.Draining, DrainID: request.DrainID, FastletPodUID: request.FastletPodUID, RuntimeReady: true,
+				Admission: &fastletapi.AdmissionStatus{Used: 1, Running: 1, Resources: &fastletapi.ResourceAdmissionStatus{
+					Version: "v2", Epoch: "busy", Revision: 1, Committed: fastletapi.SandboxResourceVector{CPU: "1", Memory: "2Gi"},
+				}},
+			}
+		}
+
+		reconcile := func() {
+			t.Helper()
+			_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			require.NoError(t, err)
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+		}
+
+		reconcile()
+		s1 := newTemplatePods(h.pods(t))[0]
+		markSurgeUnschedulable(t, h.client, &s1)
+		reconcile()
+
+		*h.now = h.now.Add(poolUnschedulableWindow + time.Second)
+		observeRolloutFastlet(t, h, old0, 1)
+		observeRolloutFastlet(t, h, old1, 1)
+		reconcile()
+		require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, old0.Name)))
+
+		// old-1 fills up -> old-0 cancels cleanly without creating a 4th non-surge steady Pod.
+		*h.now = h.now.Add(2 * time.Second)
+		observeRolloutFastlet(t, h, old0, 1)
+		observeRolloutFastlet(t, h, old1, 4)
+		reconcile()
+		require.False(t, placement.PodDrainRequested(getFastletPod(t, h.client, old0.Name)))
+		require.Len(t, h.pods(t), 3, "no spurious steady Pod on healthy pre-drain cancel")
+
+		// After old-0's post-cancel heartbeat, old-1 drains (old-0 has 3 free >= BufferMin=1), empties, and rollout completes.
+		*h.now = h.now.Add(time.Second)
+		observeRolloutFastlet(t, h, old0, 1)
+		observeRolloutFastlet(t, h, old1, 4)
+		reconcile()
+		require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, old1.Name)))
+
+		stopPoolSandbox(t, h.client, h.pool.Namespace, "sandbox-1")
+		emptyPods[string(old1.UID)] = true
+		*h.now = h.now.Add(2 * time.Second)
+		observeRolloutFastlet(t, h, old0, 1)
+		observeRolloutFastlet(t, h, old1, 0)
+		reconcile()
+		reconcile()
+		require.True(t, apierrors.IsNotFound(h.client.Get(ctx, client.ObjectKeyFromObject(old1), &corev1.Pod{})))
+
+		s1Current := getFastletPod(t, h.client, s1.Name)
+		s1Current.Spec.NodeName = "node-1"
+		require.NoError(t, h.client.Update(ctx, s1Current))
+		s1Current.Status.Phase = corev1.PodRunning
+		s1Current.Status.PodIP = "10.0.2.1"
+		s1Current.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		require.NoError(t, h.client.Status().Update(ctx, s1Current))
+		observeRolloutFastlet(t, h, s1Current, 0)
+		for range 4 {
+			reconcile()
+		}
+		require.Empty(t, h.pool.Annotations[placement.AnnotationPoolEarlyRemoval])
+		require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, old0.Name)))
+
+		reconcile()
+		var s2 *corev1.Pod
+		for i := range h.pods(t) {
+			p := h.pods(t)[i]
+			if p.UID != old0.UID && p.UID != s1.UID {
+				s2 = &p
+				break
+			}
+		}
+		require.NotNil(t, s2)
+		markSurgeUnschedulable(t, h.client, s2)
+		reconcile()
+		*h.now = h.now.Add(poolUnschedulableWindow + time.Second)
+		stopPoolSandbox(t, h.client, h.pool.Namespace, "sandbox-0")
+		emptyPods[string(old0.UID)] = true
+		observeRolloutFastlet(t, h, old0, 0)
+		observeRolloutFastlet(t, h, s1Current, 0)
+		reconcile()
+		reconcile()
+		require.True(t, apierrors.IsNotFound(h.client.Get(ctx, client.ObjectKeyFromObject(old0), &corev1.Pod{})))
+
+		s2Current := getFastletPod(t, h.client, s2.Name)
+		s2Current.Spec.NodeName = "node-0"
+		require.NoError(t, h.client.Update(ctx, s2Current))
+		s2Current.Status.Phase = corev1.PodRunning
+		s2Current.Status.PodIP = "10.0.2.2"
+		s2Current.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		require.NoError(t, h.client.Status().Update(ctx, s2Current))
+		observeRolloutFastlet(t, h, s2Current, 0)
+		for range 4 {
+			reconcile()
+		}
+		require.Equal(t, apiv1alpha2.PoolUpgradePhaseCompleted, h.pool.Status.Upgrade.Phase)
+	})
+
+	t.Run("non-surge steady pod taking freed node releases earlyRemoval without deadlock", func(t *testing.T) {
+		ctx := t.Context()
+		h := newPlannedUpgradeHarness(t, 2, 3, true)
+		h.pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 2, PoolMax: 3, BufferMin: 1, BufferMax: 4}
+		require.NoError(t, h.client.Update(ctx, h.pool))
+		old0 := getFastletPod(t, h.client, "old-0")
+		old1 := getFastletPod(t, h.client, "old-1")
+		observeRolloutFastlet(t, h, old0, 1)
+		observeRolloutFastlet(t, h, old1, 1)
+		h.drainer.respond = resourcePoolEmptyDrainACK
+
+		reconcile := func() {
+			t.Helper()
+			_, err := h.reconciler.Reconcile(ctx, poolRequest(h.pool))
+			require.NoError(t, err)
+			require.NoError(t, h.client.Get(ctx, client.ObjectKeyFromObject(h.pool), h.pool))
+		}
+
+		// Create surge S1 and also a non-surge current-revision steady Pod (simulating genuine elastic expansion).
+		reconcile()
+		s1 := newTemplatePods(h.pods(t))[0]
+		markSurgeUnschedulable(t, h.client, &s1)
+
+		steady := s1.DeepCopy()
+		steady.Name = "pool-a-fastlet-steady"
+		steady.UID = "steady-uid-1"
+		steady.ResourceVersion = ""
+		delete(steady.Annotations, annotationPoolSurge)
+		delete(steady.Annotations, placement.AnnotationSurgeAdmission)
+		require.NoError(t, h.client.Create(ctx, steady))
+		markSurgeUnschedulable(t, h.client, steady)
+
+		// Delete old-0 via earlyRemoval while both S1 (surge) and steady (non-surge) are Pending.
+		reconcile()
+		*h.now = h.now.Add(poolUnschedulableWindow + time.Second)
+		stopPoolSandbox(t, h.client, h.pool.Namespace, "sandbox-0")
+		observeRolloutFastlet(t, h, old0, 0)
+		observeRolloutFastlet(t, h, old1, 1)
+		reconcile()
+		early, held, err := placement.PoolEarlyRemovalFromAnnotation(h.pool)
+		require.NoError(t, err)
+		require.True(t, held)
+		require.EqualValues(t, 0, early.ReadyTargetPodsBefore)
+		reconcile()
+		require.True(t, apierrors.IsNotFound(h.client.Get(ctx, client.ObjectKeyFromObject(old0), &corev1.Pod{})))
+
+		// Scheduler binds non-surge steady Pod onto the freed node while surge S1 stays Pending Unschedulable.
+		steadyCurrent := getFastletPod(t, h.client, steady.Name)
+		steadyCurrent.Spec.NodeName = "node-0"
+		require.NoError(t, h.client.Update(ctx, steadyCurrent))
+		steadyCurrent.Status.Phase = corev1.PodRunning
+		steadyCurrent.Status.PodIP = "10.0.2.5"
+		steadyCurrent.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		require.NoError(t, h.client.Status().Update(ctx, steadyCurrent))
+		observeRolloutFastlet(t, h, steadyCurrent, 0)
+		observeRolloutFastlet(t, h, old1, 1)
+
+		// steady adopts earlyRemoval and releases the reservation instead of deadlocking in Blocked.
+		reconcile()
+		require.Equal(t, poolAdoptionKey(old0.UID, early.DrainID), getFastletPod(t, h.client, steady.Name).Annotations[annotationPoolAdoption])
+		reconcile()
+		require.Empty(t, h.pool.Annotations[placement.AnnotationPoolEarlyRemoval])
+		require.Equal(t, apiv1alpha2.PoolUpgradePhaseRollingOut, h.pool.Status.Upgrade.Phase)
+
+		// Remaining old-1 drains and exits; S1 takes node-1 and rollout reaches Completed.
+		reconcile()
+		require.True(t, placement.PodDrainRequested(getFastletPod(t, h.client, old1.Name)))
+		*h.now = h.now.Add(poolUnschedulableWindow + time.Second)
+		stopPoolSandbox(t, h.client, h.pool.Namespace, "sandbox-1")
+		observeRolloutFastlet(t, h, old1, 0)
+		observeRolloutFastlet(t, h, steadyCurrent, 0)
+		reconcile()
+		reconcile()
+		require.True(t, apierrors.IsNotFound(h.client.Get(ctx, client.ObjectKeyFromObject(old1), &corev1.Pod{})))
+
+		s1Current := getFastletPod(t, h.client, s1.Name)
+		s1Current.Spec.NodeName = "node-1"
+		require.NoError(t, h.client.Update(ctx, s1Current))
+		s1Current.Status.Phase = corev1.PodRunning
+		s1Current.Status.PodIP = "10.0.2.6"
+		s1Current.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		require.NoError(t, h.client.Status().Update(ctx, s1Current))
+		observeRolloutFastlet(t, h, s1Current, 0)
+		for range 4 {
+			reconcile()
+		}
+		require.Empty(t, h.pool.Annotations[placement.AnnotationPoolEarlyRemoval])
+		require.Equal(t, apiv1alpha2.PoolUpgradePhaseCompleted, h.pool.Status.Upgrade.Phase)
+	})
+}
+
+func TestResourcePoolBlockedPreDrainRecoveryEdgeCases(t *testing.T) {
+	now := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pool.Spec.Capacity = apiv1alpha2.PoolCapacity{PoolMin: 2, PoolMax: 2, BufferMin: 1, BufferMax: 4}
+	req, _ := pool.Spec.SandboxResources.RequestResources()
+	standard := placement.ResourceDemand{CPU: req.CPU, Memory: req.Memory}
+
+	old0 := surgeTestPod("old-0", "v1", true)
+	old0.UID = "old-0"
+	old0.Status.PodIP = "10.0.1.1"
+	old1 := surgeTestPod("old-1", "v1", true)
+	old1.UID = "old-1"
+	old1.Status.PodIP = "10.0.1.2"
+	blocked := surgeTestPod("surge-0", "v2", false)
+	blocked.UID = "surge-0"
+
+	// 1. earlyDrainCandidate returns nil when assignments are unknown.
+	unknownSnap := resourcePoolSnapshot{
+		pool: pool, revision: "v2", standard: standard, unknownAssignments: true,
+		pods: []corev1.Pod{old0, old1, blocked},
+	}
+	require.Nil(t, unknownSnap.earlyDrainCandidate([]*corev1.Pod{&blocked}))
+
+	// 2. Full healthy draining Pod with another healthy Pod still serving does NOT trigger a futile cancel.
+	old0.Annotations[placement.AnnotationDraining] = poolAnnotationTrue
+	old0.Annotations[placement.AnnotationDrainReason] = placement.DrainReasonPlannedUpgrade
+	old0.Annotations[placement.AnnotationDrainID] = "d0"
+	fullInfo0 := resourceAwareControllerFastlet(old0.Name, string(old0.UID), 4, fastletapi.AdmissionStateOpen, now)
+	fullInfo0.ResourceReceivedAt = now
+	fullInfo0.ResourceCommitted = placement.ResourceDemand{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")}
+	fullInfo1 := resourceAwareControllerFastlet(old1.Name, string(old1.UID), 4, fastletapi.AdmissionStateOpen, now)
+	fullInfo1.ResourceReceivedAt = now
+	fullInfo1.ResourceCommitted = placement.ResourceDemand{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")}
+	snap := resourcePoolSnapshot{
+		pool: pool, revision: "v2", standard: standard,
+		fresh:   resourceAwareFreeBin{slots: 4, resources: placement.ResourceDemand{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")}},
+		pods:    []corev1.Pod{old0, old1},
+		healthy: map[types.UID]bool{old1.UID: true},
+		serving: map[types.UID]resourceAwareFreeBin{old1.UID: {}},
+		demand: poolDemand{
+			observedAt: now,
+			observedFastlets: map[string]placement.FastletInfo{
+				podIdentity(&old0): fullInfo0,
+				podIdentity(&old1): fullInfo1,
+			},
+		},
+	}
+	require.Equal(t, poolHold, snap.planUnadoptedUpgradeDrainRecovery(nil, nil).kind, "full draining Pod cannot restore capacity while another Pod is healthy")
+
+	// 3. Draining Pod with sub-standard free capacity still recovers when it fits a smaller pending demand.
+	partialInfo0 := resourceAwareControllerFastlet(old0.Name, string(old0.UID), 3, fastletapi.AdmissionStateOpen, now)
+	partialInfo0.ResourceReceivedAt = now
+	partialInfo0.Admission.Resources.Committed = fastletapi.SandboxResourceVector{CPU: "3500m", Memory: "7Gi"}
+	partialInfo0.ResourceCommitted = placement.ResourceDemand{CPU: resource.MustParse("3500m"), Memory: resource.MustParse("7Gi")}
+	snap.demand.observedFastlets[podIdentity(&old0)] = partialInfo0
+	require.Equal(t, poolHold, snap.planUnadoptedUpgradeDrainRecovery(nil, nil).kind, "sub-standard headroom without matching pending demand does not cancel")
+
+	snap.demand.pendingDemands = []placement.ResourceDemand{{CPU: resource.MustParse("500m"), Memory: resource.MustParse("1Gi")}}
+	action := snap.planUnadoptedUpgradeDrainRecovery(nil, nil)
+	require.Equal(t, poolCancelDrain, action.kind)
+	require.Equal(t, old0.UID, action.pod.UID)
 }

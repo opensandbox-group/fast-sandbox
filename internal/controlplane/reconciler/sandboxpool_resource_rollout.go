@@ -393,10 +393,12 @@ func expectedPoolPodExpiry(work []*apiv1alpha2.Sandbox) (time.Time, bool) {
 }
 
 type resourcePoolCapacity struct {
-	target    int
-	requested int
-	steady    int
-	drain     []*corev1.Pod
+	target        int
+	requested     int
+	steady        int
+	drain         []*corev1.Pod
+	steadyBins    []resourceAwareFreeBin
+	hasSteadyBins bool
 }
 
 func (s resourcePoolSnapshot) planCapacity(r *SandboxPoolReconciler, early *placement.PoolEarlyRemoval) resourcePoolCapacity {
@@ -406,7 +408,10 @@ func (s resourcePoolSnapshot) planCapacity(r *SandboxPoolReconciler, early *plac
 	upper := max(lower, s.pool.Spec.Capacity.BufferMax)
 	mid := lower + (upper-lower)/2
 	uncovered, remaining, packable := packFastletDemands(s.demand.pendingDemands, 0, s.standard, bins, s.fresh)
-	p := resourcePoolCapacity{target: max(steady, floor), steady: steady}
+	p := resourcePoolCapacity{
+		target: max(steady, floor), steady: steady,
+		steadyBins: bins, hasSteadyBins: true,
+	}
 	if packable {
 		buffer := s.freeSlots(remaining)
 		switch {
@@ -433,6 +438,33 @@ func (s resourcePoolSnapshot) planCapacity(r *SandboxPoolReconciler, early *plac
 	}
 	p.drain = p.drain[:min(len(p.drain), max(0, steady-p.target))]
 	return p
+}
+
+func (s resourcePoolSnapshot) targetForSteadyBins(steady int, bins []resourceAwareFreeBin, early *placement.PoolEarlyRemoval) int {
+	floor, ceiling := int(s.pool.Spec.Capacity.PoolMin), int(s.pool.Spec.Capacity.PoolMax)
+	lower := s.pool.Spec.Capacity.BufferMin
+	upper := max(lower, s.pool.Spec.Capacity.BufferMax)
+	mid := lower + (upper-lower)/2
+	target := max(steady, floor)
+	if uncovered, remaining, packable := packFastletDemands(s.demand.pendingDemands, 0, s.standard, bins, s.fresh); packable {
+		buffer := s.freeSlots(remaining)
+		if uncovered > 0 || buffer < lower {
+			bufferTarget := lower
+			if buffer < lower {
+				bufferTarget = mid
+			}
+			if needed, ok := additionalFastletsForDemands(s.demand.pendingDemands, bufferTarget, s.standard, bins, s.fresh); ok {
+				target = max(floor, steady+int(needed))
+			}
+		}
+	}
+	if s.rolloutInProgress(early) {
+		target = max(target, s.targetTemplateDemandFloor())
+	}
+	if ceiling > 0 {
+		target = min(ceiling, target)
+	}
+	return target
 }
 
 func (s resourcePoolSnapshot) targetTemplateDemandFloor() int {
@@ -550,6 +582,17 @@ func (s resourcePoolSnapshot) usableSurge() *corev1.Pod {
 	for i := range s.pods {
 		pod := &s.pods[i]
 		if s.healthy[pod.UID] && poolIsSurge(pod) && fastletPodTemplateCurrent(pod, s.revision) {
+			return pod
+		}
+	}
+	return nil
+}
+
+func (s resourcePoolSnapshot) usableUnadoptedSteady() *corev1.Pod {
+	for i := range s.pods {
+		pod := &s.pods[i]
+		if s.healthy[pod.UID] && !poolIsSurge(pod) && fastletPodTemplateCurrent(pod, s.revision) &&
+			pod.Annotations[annotationPoolAdoption] == "" {
 			return pod
 		}
 	}
@@ -746,6 +789,16 @@ func (s resourcePoolSnapshot) buildUpgradeStatus(
 	}
 }
 
+func (s resourcePoolSnapshot) earlyRemovalReplacement(early *placement.PoolEarlyRemoval) *corev1.Pod {
+	if pod := s.usableSurge(); pod != nil {
+		return pod
+	}
+	if s.readyTargets() > early.ReadyTargetPodsBefore {
+		return s.usableUnadoptedSteady()
+	}
+	return nil
+}
+
 func (s resourcePoolSnapshot) recoverEarlyRemoval(early *placement.PoolEarlyRemoval) (resourcePoolAction, bool) {
 	for i := range s.pods {
 		pod := &s.pods[i]
@@ -791,12 +844,12 @@ func (s resourcePoolSnapshot) recoverEarlyRemoval(early *placement.PoolEarlyRemo
 			return resourcePoolAction{}, false
 		}
 	}
-	if pod := s.usableSurge(); pod != nil {
+	if replacement := s.earlyRemovalReplacement(early); replacement != nil {
 		if claim != nil {
 			// Keep the Pool reservation while handing off the durable adoption.
 			return resourcePoolAction{kind: poolReleaseAdoption, pod: claim}, false
 		}
-		return resourcePoolAction{kind: poolAdoptSurge, pod: pod, adoption: key}, false
+		return resourcePoolAction{kind: poolAdoptSurge, pod: replacement, adoption: key}, false
 	}
 	return resourcePoolAction{}, false
 }
@@ -1177,7 +1230,10 @@ func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolC
 		budget += poolSurgeLimit(s.pool)
 	}
 	if action := plan.action; action.kind != poolHold {
-		if action.kind == poolCancelDrain || (early != nil && action.kind == poolAdvanceDrain) {
+		switch {
+		case action.kind == poolCancelDrain:
+			plan.independentCreate = s.planCancelIndependentCreate(capacityPlan, early, action.pod, rollout)
+		case early != nil && action.kind == poolAdvanceDrain:
 			plan.independentCreate = planSteadyFastletCreation(capacityPlan.target-capacityPlan.steady, budget)
 		}
 		return
@@ -1220,6 +1276,29 @@ func (s resourcePoolSnapshot) planResourcePoolScaling(capacityPlan resourcePoolC
 			plan.action = resourcePoolAction{kind: poolAdoptSurge, pod: surge}
 		}
 	}
+}
+
+func (s resourcePoolSnapshot) planCancelIndependentCreate(
+	capacityPlan resourcePoolCapacity,
+	early *placement.PoolEarlyRemoval,
+	pod *corev1.Pod,
+	rollout bool,
+) resourcePoolAction {
+	target, steady := capacityPlan.target, capacityPlan.steady
+	if capacityPlan.hasSteadyBins && pod != nil {
+		if bin, usable := s.recoveringBin(pod); usable {
+			if pod.Annotations[placement.AnnotationDrainReason] == placement.DrainReasonScaleDown {
+				steady++
+			}
+			bins := append(slices.Clone(capacityPlan.steadyBins), bin)
+			target = s.targetForSteadyBins(steady, bins, early)
+		}
+	}
+	budget := target - len(s.pods)
+	if rollout {
+		budget += poolSurgeLimit(s.pool)
+	}
+	return planSteadyFastletCreation(target-steady, budget)
 }
 
 func (s resourcePoolSnapshot) canAdvanceOrdinaryDrain(pod *corev1.Pod, target int) bool {
