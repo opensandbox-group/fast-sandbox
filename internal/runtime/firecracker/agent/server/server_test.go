@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -838,11 +839,12 @@ func TestServerClearsDrainMarkerOnStartAndDrainsInFlightOnShutdown(t *testing.T)
 	go func() { serveDone <- srv.Serve(ctx) }()
 
 	require.Eventually(t, func() bool {
-		_, statErr := os.Stat(socketPath)
-		return statErr == nil
-	}, 3*time.Second, 10*time.Millisecond)
-	_, err = os.Stat(drainMarker)
-	require.ErrorIs(t, err, os.ErrNotExist, "replacement server must clear preStop drain marker once listening")
+		if _, statErr := os.Stat(socketPath); statErr != nil {
+			return false
+		}
+		_, markerErr := os.Stat(drainMarker)
+		return errors.Is(markerErr, os.ErrNotExist)
+	}, 3*time.Second, 10*time.Millisecond, "replacement server must bind socket and clear preStop drain marker")
 
 	client := &http.Client{
 		Timeout: 5 * time.Second,
