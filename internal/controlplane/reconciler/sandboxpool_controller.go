@@ -786,15 +786,14 @@ func resourceFastletsForPoolChildren(
 	if registry == nil {
 		return observed
 	}
-	children := childPodIdentities(pods)
-	for _, info := range registry.GetAllFastlets() {
-		if info.Namespace != pool.Namespace || info.PoolName != pool.Name {
+	for index := range pods {
+		pod := &pods[index]
+		info, ok := registry.GetFastletByID(placement.NewFastletID(pod.Namespace, pod.Name))
+		if !ok || info.Namespace != pool.Namespace || info.PoolName != pool.Name ||
+			info.PodName != pod.Name || info.PodUID != string(pod.UID) {
 			continue
 		}
-		identity := info.PodName + "/" + info.PodUID
-		if _, exists := children[identity]; exists {
-			observed[identity] = info
-		}
+		observed[podIdentity(pod)] = info
 	}
 	return observed
 }
