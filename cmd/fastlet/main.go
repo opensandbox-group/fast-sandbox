@@ -808,6 +808,9 @@ func recoverUntilReady(ctx context.Context, wg *sync.WaitGroup, manager *fastlet
 			spawnTracked(wg, func() { warmCacheUntilReady(ctx, manager) })
 			spawnTracked(wg, func() { prepareInfraUntilReady(ctx, manager) })
 			spawnTracked(wg, func() { watchProxyRoutes(ctx, manager, proxyClient) })
+			spawnTracked(wg, func() {
+				manager.RunNodeRuntimeHealthMonitor(ctx, fastletsandbox.DefaultNodeRuntimeHealthInterval)
+			})
 			return
 		} else if ctx.Err() != nil {
 			return

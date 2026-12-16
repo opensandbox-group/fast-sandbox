@@ -73,11 +73,20 @@ type PublishOutcome struct {
 	ArtifactDigest string
 }
 
+const (
+	// defaultAgentDialRetryBudget aligns with ublkd.DefaultDialRetryBudget so
+	// node-pinned artifact RPCs ride out a firecracker-runtime DaemonSet restart.
+	defaultAgentDialRetryBudget = 90 * time.Second
+	agentDialRetryInitialDelay  = 100 * time.Millisecond
+	agentDialRetryMaxDelay      = 500 * time.Millisecond
+)
+
 // agentHTTPClient implements AgentClient over the UDS socket.
 type agentHTTPClient struct {
-	client    *http.Client
-	namespace string
-	podUID    string
+	client          *http.Client
+	namespace       string
+	podUID          string
+	dialRetryBudget time.Duration
 }
 
 // NewAgentClient builds the UDS HTTP client of the runtime-agent. The
@@ -88,16 +97,19 @@ func NewAgentClient(socketPath, namespace, podUID string) (AgentClient, error) {
 	}
 	transport := &http.Transport{
 		Proxy: nil,
+		// Disable keep-alives on the local UDS socket so an agent restart
+		// never surfaces a stale idle connection as a post-connect EOF.
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
 		},
 		ForceAttemptHTTP2: false,
-		IdleConnTimeout:   90 * time.Second,
 	}
 	return &agentHTTPClient{
-		client:    &http.Client{Transport: transport},
-		namespace: namespace,
-		podUID:    podUID,
+		client:          &http.Client{Transport: transport},
+		namespace:       namespace,
+		podUID:          podUID,
+		dialRetryBudget: defaultAgentDialRetryBudget,
 	}, nil
 }
 
@@ -222,15 +234,13 @@ func (c *agentHTTPClient) doJSON(ctx context.Context, path string, input, output
 	if err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://firecracker-agent"+path, bytes.NewReader(payload))
-	if err != nil {
-		return err
+	dialBudget := c.dialRetryBudget
+	if path == agentprotocol.RouteHealth {
+		// Health probes must fail fast so readiness/monitor loops detect an
+		// absent or restarting agent immediately.
+		dialBudget = 0
 	}
-	request.Header.Set("Content-Type", "application/json")
-	// Carry the W3C trace context across the UDS boundary so agent-side
-	// spans and logs join the driver's trace.
-	observability.InjectHTTP(ctx, request.Header)
-	response, err := c.client.Do(request)
+	response, err := c.doWithDialRetry(ctx, path, payload, dialBudget)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errAgentUnreachable, err)
 	}
@@ -263,6 +273,68 @@ func (c *agentHTTPClient) doJSON(ctx context.Context, path string, input, output
 }
 
 const agentHealthTimeout = 10 * time.Second
+
+func isAgentDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func (c *agentHTTPClient) doOnce(ctx context.Context, path string, payload []byte) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://firecracker-agent"+path, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	// Carry the W3C trace context across the UDS boundary so agent-side
+	// spans and logs join the driver's trace.
+	observability.InjectHTTP(ctx, request.Header)
+	return c.client.Do(request)
+}
+
+func (c *agentHTTPClient) doWithDialRetry(ctx context.Context, path string, payload []byte, budget time.Duration) (*http.Response, error) {
+	response, err := c.doOnce(ctx, path, payload)
+	if err == nil || budget <= 0 || !isAgentDialError(err) {
+		return response, err
+	}
+	deadline := time.Now().Add(budget)
+	backoff := agentDialRetryInitialDelay
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ctxErr, err)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, err
+		}
+		wait := backoff
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if errors.Is(err, ctx.Err()) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ctx.Err(), err)
+		case <-timer.C:
+		}
+		response, err = c.doOnce(ctx, path, payload)
+		if err == nil || !isAgentDialError(err) {
+			return response, err
+		}
+		if backoff < agentDialRetryMaxDelay {
+			backoff *= 2
+			if backoff > agentDialRetryMaxDelay {
+				backoff = agentDialRetryMaxDelay
+			}
+		}
+	}
+}
 
 func errorsIsAgentUnreachable(err error) bool {
 	return err != nil && errors.Is(err, errAgentUnreachable)

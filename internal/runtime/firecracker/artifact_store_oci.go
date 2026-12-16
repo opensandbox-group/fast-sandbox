@@ -400,7 +400,9 @@ func (p *ociArtifactProvider) attach(
 	// if reading state.json fails after create returns.
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, p.releaseUnchecked(context.Background(), sandboxID))
+			rollbackCtx, cancel := context.WithTimeout(context.Background(), ociRollbackTimeout)
+			resultErr = errors.Join(resultErr, p.releaseUnchecked(rollbackCtx, sandboxID))
+			cancel()
 		}
 	}()
 
@@ -488,7 +490,9 @@ func (p *ociArtifactProvider) prepare(
 		if resultErr == nil {
 			return
 		}
-		releaseErr := p.releaseUnchecked(context.Background(), id)
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), ociRollbackTimeout)
+		releaseErr := p.releaseUnchecked(rollbackCtx, id)
+		cancel()
 		if releaseErr == nil {
 			releaseErr = p.removeAttemptFence(attempt.Identity)
 		}
@@ -851,6 +855,10 @@ func (p *ociArtifactProvider) forgetTrackedAttachment(sandboxID string, identity
 	}
 	p.mu.Unlock()
 }
+
+// ociRollbackTimeout bounds best-effort rollback releaseUnchecked calls so a
+// failed create cannot compound multiple 90s ublkd dial retry budgets.
+const ociRollbackTimeout = 30 * time.Second
 
 func (p *ociArtifactProvider) releaseUnchecked(ctx context.Context, sandboxID string) error {
 	home := p.sandboxHome(sandboxID)

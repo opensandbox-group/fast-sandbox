@@ -33,6 +33,7 @@ import (
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
+	"fast-sandbox/internal/ublkd"
 )
 
 var (
@@ -2848,7 +2849,27 @@ func (e *VMMEngine) qualifyRootfsCaptureSource(ctx context.Context, state *Sandb
 		return "", err
 	}
 	if q.Backend != captureBackendNative {
-		if err := backendidentity.Verify(ctx, filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"), q.OverlayBDSHA256); err != nil {
+		// Re-read the deployed bundle on transient retries so an OCI DaemonSet
+		// upgrade that switches current/ mid-rollout matches the new attestation.
+		firstDigest := q.OverlayBDSHA256
+		firstAttempt := true
+		err := backendidentity.VerifyWithRetry(
+			ctx,
+			filepath.Join(runtimecatalog.OCISocketDir, "ublkd.sock"),
+			ublkd.DefaultDialRetryBudget,
+			func() (string, error) {
+				if firstAttempt {
+					firstAttempt = false
+					return firstDigest, nil
+				}
+				refreshed, refreshErr := readRootfsQualification(sources)
+				if refreshErr != nil {
+					return "", refreshErr
+				}
+				return refreshed.OverlayBDSHA256, nil
+			},
+		)
+		if err != nil {
 			return "", err
 		}
 	}

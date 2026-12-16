@@ -167,7 +167,10 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 		if created {
 			return
 		}
-		if err := releaseSandbox(context.Background(), ublkd, layout, state); err != nil {
+		rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
+		err := releaseSandbox(rollbackCtx, ublkd, layout, state)
+		cancelRollback()
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: rollback of sandbox %s is incomplete; state kept in %s, retry with `delete %s`: %v\n",
 				template.SandboxID, layout.home, template.SandboxID, err)
 			return
@@ -175,8 +178,12 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 		if err := removeSandboxDirs(layout); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
-		if err := pruneSharedSnapfiles(context.Background(), ublkd, false); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: prune shared snapfiles: %v\n", err)
+		if state.SharedSnapfiles != "" {
+			pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := pruneSharedSnapfiles(pruneCtx, ublkd, false); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: prune shared snapfiles: %v\n", err)
+			}
+			cancelPrune()
 		}
 	}()
 	persist := func() error { return writeState(layout.home, state) }

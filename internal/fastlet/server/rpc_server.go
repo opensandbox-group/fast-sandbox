@@ -342,6 +342,7 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 	nodeName := os.Getenv("NODE_NAME")
 	admission, recovering, draining := s.sandboxManager.State()
 	infraRevision, infraReady, preparedArtifacts, _ := s.sandboxManager.InfraStatus()
+	nodeRuntimeUnavailable, nodeRuntimeReason := s.sandboxManager.NodeRuntimeStatus()
 	status := fastletapi.FastletStatus{
 		FastletID:           os.Getenv("POD_NAME"),
 		NodeName:            nodeName,
@@ -355,8 +356,10 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 		ResourceProfileHash: s.sandboxManager.ResourceProfileHash(),
 		InfraRevision:       infraRevision,
 		InfraReady:          infraReady, PreparedArtifacts: preparedArtifacts,
-		WarmImages:   s.sandboxManager.WarmImageStates(),
-		Capabilities: s.sandboxManager.Capabilities(),
+		WarmImages:             s.sandboxManager.WarmImageStates(),
+		Capabilities:           s.sandboxManager.Capabilities(),
+		NodeRuntimeUnavailable: nodeRuntimeUnavailable,
+		NodeRuntimeReason:      nodeRuntimeReason,
 	}
 	return fastletapi.HeartbeatResponse{
 		FastletStatus: status,

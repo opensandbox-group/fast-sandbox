@@ -1034,3 +1034,90 @@ func TestStaleRegistryHintsCannotExceedFastletCapacity(t *testing.T) {
 	admission, _, _ := manager.State()
 	require.Equal(t, 5, admission.Used)
 }
+
+func TestNodeRuntimeUnavailableFencesEntireNodeAndPreservesRequiredAffinity(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	now := registryNow
+	registry.clock = func() time.Time { return now }
+
+	a1 := readyFastlet("fastlet-a1", 0, 5)
+	a1.NodeName = "node-a"
+	a2 := readyFastlet("fastlet-a2", 0, 5)
+	a2.NodeName = "node-a"
+	a2.PodIP = "10.0.0.2"
+	b1 := readyFastlet("fastlet-b1", 0, 5)
+	b1.NodeName = "node-b"
+	b1.PodIP = "10.0.0.3"
+	seedFastlet(t, registry, a1)
+	seedFastlet(t, registry, a2)
+	seedFastlet(t, registry, b1)
+
+	selectIDs := func(at time.Time) []FastletID {
+		req := candidate("alpine:latest", "sb-1")
+		req.Now = at
+		got, err := registry.SelectCandidates(req, 5)
+		require.NoError(t, err)
+		ids := make([]FastletID, 0, len(got))
+		for _, item := range got {
+			ids = append(ids, item.ID)
+		}
+		return ids
+	}
+
+	// Channel 1: feedback on fastlet-a1 fences BOTH fastlet-a1 and fastlet-a2 on node-a.
+	registry.RecordFeedback(a1.ID, LocalFeedback{
+		PodUID:     a1.PodUID,
+		Code:       fastletapi.ErrorRuntimeUnavailable,
+		Reason:     fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+		ObservedAt: now,
+	})
+	require.Equal(t, []FastletID{b1.ID}, selectIDs(now.Add(time.Second)))
+
+	// Required affinity (LocalOnly) on node-a still selects fastlet-a1 so it rides out via dial retries.
+	reqAffinity := candidate("alpine:latest", "sb-local")
+	reqAffinity.Now = now.Add(time.Second)
+	reqAffinity.Affinity = FastletAffinity{Mode: AffinityRequired, FastletName: a1.PodName, PodUID: a1.PodUID}
+	reqAffinity.AllowDraining = true
+	pinned, err := registry.SelectCandidates(reqAffinity, 1)
+	require.NoError(t, err)
+	require.Len(t, pinned, 1)
+	require.Equal(t, a1.ID, pinned[0].ID)
+
+	// A stale heartbeat from sibling a2 within nodeRuntimeClearGrace does NOT clear the node fence.
+	hb := func(info FastletInfo, seq uint64, unavailable bool, at time.Time) {
+		require.NoError(t, registry.ApplyHeartbeat(info.ID, info.PodUID, &fastletapi.HeartbeatResponse{
+			FastletStatus: fastletapi.FastletStatus{
+				FastletPodUID:          info.PodUID,
+				RuntimeReady:           true,
+				InfraReady:             true,
+				RuntimeProfileHash:     info.RuntimeProfileHash,
+				ResourceProfileHash:    info.ResourceProfileHash,
+				Admission:              info.Admission,
+				NodeRuntimeUnavailable: unavailable,
+			},
+			Sequence: seq,
+			Cache:    fastletapi.CacheSnapshot{Epoch: info.CacheEpoch, Revision: 1, Full: true, Complete: true},
+		}, at))
+	}
+	hb(a2, 2, false, now.Add(500*time.Millisecond))
+	require.Equal(t, []FastletID{b1.ID}, selectIDs(now.Add(time.Second)))
+
+	// A healthy heartbeat after nodeRuntimeClearGrace clears the node fence once no sibling reports unavailable.
+	hb(a1, 2, false, now.Add(3*time.Second))
+	require.ElementsMatch(t, []FastletID{a1.ID, a2.ID, b1.ID}, selectIDs(now.Add(3*time.Second)))
+
+	// Channel 2: heartbeat NodeRuntimeUnavailable=true on a1 fences both a1 and a2 past the 15s feedback TTL.
+	hb(a1, 3, true, now.Add(4*time.Second))
+	hb(a2, 3, false, now.Add(4*time.Second))
+	hb(b1, 2, false, now.Add(4*time.Second))
+	require.Equal(t, []FastletID{b1.ID}, selectIDs(now.Add(25*time.Second)))
+
+	// When all nodes report NodeRuntimeUnavailable, SelectCandidates returns empty (fail fast).
+	hb(b1, 3, true, now.Add(25*time.Second))
+	require.Empty(t, selectIDs(now.Add(25*time.Second)))
+
+	// Recovery on node-a reopens both a1 and a2 immediately.
+	hb(a1, 4, false, now.Add(26*time.Second))
+	hb(a2, 4, false, now.Add(26*time.Second))
+	require.ElementsMatch(t, []FastletID{a1.ID, a2.ID}, selectIDs(now.Add(26*time.Second)))
+}

@@ -148,5 +148,7 @@ if ! attest_backend; then
   rm -f "$socket_dir/ublkd.sock.qualification.json"
   echo 'WARNING: RootfsOnly qualification unavailable; continuing without an attestation record' >&2
 fi
+# Clear any preStop drain marker once ublkd is listening and attested.
+rm -f "$socket_dir/draining"
 # Preserve supervision and the real daemon exit status even without a record.
 wait "$daemon_pid"

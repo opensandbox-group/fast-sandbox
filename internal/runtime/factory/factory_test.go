@@ -168,33 +168,44 @@ func TestOpenBackendClosesAssembledResourcesWhenRuntimeMissing(t *testing.T) {
 }
 
 func TestOpenBackendAllowsTransientAgentUnavailableForRecoveryGate(t *testing.T) {
-	closeCalls := 0
-	f := New(runtimecatalog.Builtin(), stubProber{report: CapabilityReport{State: runtimecatalog.CapabilityAvailable}})
-	f.openBackend = func(context.Context, BackendConfig) (AssembledBackend, error) {
-		return AssembledBackend{
-			Backend: runtimecontract.Backend{Runtime: stubRuntime{}},
-			Probe: func(context.Context) CapabilityReport {
-				return CapabilityReport{
-					State:   runtimecatalog.CapabilityDegraded,
-					Reason:  "AgentUnavailable",
-					Message: "dial unix /run/fast-sandbox/agent.sock: connection refused",
-				}
-			},
-			Close: func() error {
-				closeCalls++
-				return nil
-			},
-		}, nil
-	}
+	for _, tc := range []struct {
+		reason  string
+		message string
+	}{
+		{reason: "AgentUnavailable", message: "dial unix /run/fast-sandbox/agent.sock: connection refused"},
+		{reason: "OCIRuntimeUnavailable", message: "node ublkd: dial unix /run/fast-sandbox/overlaybd/ublkd.sock: no such file or directory"},
+		{reason: "RuntimeDraining", message: "node runtime is draining (/run/fast-sandbox/firecracker/draining)"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			closeCalls := 0
+			f := New(runtimecatalog.Builtin(), stubProber{report: CapabilityReport{State: runtimecatalog.CapabilityAvailable}})
+			f.openBackend = func(context.Context, BackendConfig) (AssembledBackend, error) {
+				return AssembledBackend{
+					Backend: runtimecontract.Backend{Runtime: stubRuntime{}},
+					Probe: func(context.Context) CapabilityReport {
+						return CapabilityReport{
+							State:   runtimecatalog.CapabilityDegraded,
+							Reason:  tc.reason,
+							Message: tc.message,
+						}
+					},
+					Close: func() error {
+						closeCalls++
+						return nil
+					},
+				}, nil
+			}
 
-	assembled, report, err := f.OpenBackend(context.Background(), BackendConfig{
-		Profile: runtimecatalog.RuntimeProfile{Name: apiv1alpha2.RuntimeFirecracker, Driver: runtimecatalog.DriverKindFirecracker},
-	})
-	require.NoError(t, err)
-	assert.NotNil(t, assembled.Backend.Runtime)
-	assert.Equal(t, runtimecatalog.CapabilityDegraded, report.State)
-	assert.Equal(t, "AgentUnavailable", report.Reason)
-	assert.Zero(t, closeCalls, "transient AgentUnavailable must stay open for recoverUntilReady")
+			assembled, report, err := f.OpenBackend(context.Background(), BackendConfig{
+				Profile: runtimecatalog.RuntimeProfile{Name: apiv1alpha2.RuntimeFirecracker, Driver: runtimecatalog.DriverKindFirecracker},
+			})
+			require.NoError(t, err)
+			assert.NotNil(t, assembled.Backend.Runtime)
+			assert.Equal(t, runtimecatalog.CapabilityDegraded, report.State)
+			assert.Equal(t, tc.reason, report.Reason)
+			assert.Zero(t, closeCalls, "transient %s must stay open for recoverUntilReady", tc.reason)
+		})
+	}
 }
 
 func TestOpenBackendUnsupportedDriverKindReturnsErrUnsupportedRuntime(t *testing.T) {

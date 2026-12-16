@@ -229,6 +229,13 @@ func (n NodeCapabilities) HeartbeatTokens() []string {
 	return tokens
 }
 
+// NodeRuntimeHealthChecker probes whether node-level runtime daemons (for
+// example firecracker-runtime's agent/ublkd or a preStop drain marker) are
+// available for admitting new unpinned Sandboxes.
+type NodeRuntimeHealthChecker interface {
+	CheckNodeRuntimeHealth(ctx context.Context) error
+}
+
 // Capabilities carries the backend's optional operations. Every field except
 // Node is optional: a nil capability means the Fastlet rejects the
 // corresponding request instead of attempting a partial fallback. Fastlet
@@ -248,6 +255,7 @@ type Capabilities struct {
 	TerminalFailure         TerminalFailureHandler
 	AsyncReaper             AsyncRuntimeReaper
 	MemoryBalloon           MemoryBalloonController
+	NodeRuntimeHealth       NodeRuntimeHealthChecker
 }
 
 // Backend is the configured runtime a Fastlet process assembles: the

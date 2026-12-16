@@ -241,6 +241,18 @@ func (m *SandboxManager) reserveSandboxForCreate(req *fastletapi.CreateSandboxRe
 	if m.draining && !req.Sandbox.LocalOnly {
 		return reject(fastletError(fastletapi.ErrorDraining, m.drainReason, true), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}
+	if m.nodeRuntimeUnavailable && !req.Sandbox.LocalOnly {
+		message := "node runtime dependencies are temporarily unavailable"
+		if m.nodeRuntimeReason != "" {
+			message = m.nodeRuntimeReason
+		}
+		return reject(&fastletapi.FastletError{
+			Code:      fastletapi.ErrorRuntimeUnavailable,
+			Reason:    fastletapi.AdmissionReasonNodeRuntimeUnavailable,
+			Message:   message,
+			Retryable: true,
+		}, fastletapi.CreateDispositionRejectedBeforeSideEffects)
+	}
 	if result.admission.Used >= m.capacity {
 		return reject(admissionError(fastletapi.AdmissionReasonSlotFull, "Fastlet admission capacity is exhausted"), fastletapi.CreateDispositionRejectedBeforeSideEffects)
 	}

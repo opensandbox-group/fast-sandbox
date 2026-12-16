@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	reapAttemptTimeout         = 15 * time.Second
+	// 4 x 30s (120s) covers a 90s overlaybd-ublkd / janitor rolling restart window.
+	reapAttemptTimeout         = 30 * time.Second
 	reapMaxAttempts            = 4
 	reapingResourceWaitTimeout = 2 * time.Second
 	reapingResourcePollTick    = 10 * time.Millisecond

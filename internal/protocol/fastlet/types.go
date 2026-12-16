@@ -270,6 +270,12 @@ type FastletStatus struct {
 	// dispatch on them: an old Fastlet reports none and must never receive
 	// a request whose semantics depend on a capability it silently ignores.
 	Capabilities []string `json:"capabilities,omitempty"`
+	// NodeRuntimeUnavailable reports that node-level runtime daemons (such as
+	// firecracker-runtime's agent/ublkd) are draining or restarting. Unlike
+	// RuntimeReady=false, existing VM operations and LocalOnly resumes remain
+	// allowed while new unpinned creates are fenced away from this node.
+	NodeRuntimeUnavailable bool   `json:"nodeRuntimeUnavailable,omitempty"`
+	NodeRuntimeReason      string `json:"nodeRuntimeReason,omitempty"`
 }
 
 // CapabilityRootfsOnlySnapshots marks a Fastlet whose runtime driver
@@ -407,11 +413,12 @@ const (
 	AdmissionReasonHostMemoryPressure         AdmissionReason = "HOST_MEMORY_PRESSURE"
 	// AdmissionReasonNodeMemoryPressure is accepted from older Fastlets during
 	// rolling upgrades. New observations use AdmissionReasonHostMemoryPressure.
-	AdmissionReasonNodeMemoryPressure  AdmissionReason = "NODE_MEMORY_PRESSURE"
-	AdmissionReasonTelemetryStale      AdmissionReason = "TELEMETRY_STALE"
-	AdmissionReasonTelemetryMissing    AdmissionReason = "TELEMETRY_MISSING"
-	AdmissionReasonRecoveryIncomplete  AdmissionReason = "RECOVERY_INCOMPLETE"
-	AdmissionReasonUnsupportedProtocol AdmissionReason = "UNSUPPORTED_PROTOCOL"
+	AdmissionReasonNodeMemoryPressure     AdmissionReason = "NODE_MEMORY_PRESSURE"
+	AdmissionReasonTelemetryStale         AdmissionReason = "TELEMETRY_STALE"
+	AdmissionReasonTelemetryMissing       AdmissionReason = "TELEMETRY_MISSING"
+	AdmissionReasonRecoveryIncomplete     AdmissionReason = "RECOVERY_INCOMPLETE"
+	AdmissionReasonUnsupportedProtocol    AdmissionReason = "UNSUPPORTED_PROTOCOL"
+	AdmissionReasonNodeRuntimeUnavailable AdmissionReason = "NODE_RUNTIME_UNAVAILABLE"
 )
 
 type ResourceAdmissionStatus struct {

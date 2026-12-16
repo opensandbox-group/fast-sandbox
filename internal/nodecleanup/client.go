@@ -14,9 +14,19 @@ import (
 	runtimecatalog "fast-sandbox/internal/catalog/runtime"
 )
 
+const (
+	// DefaultDialRetryBudget matches the firecracker-runtime DaemonSet restart
+	// window because janitor runs as a sidecar in the same Pod.
+	DefaultDialRetryBudget = 90 * time.Second
+	defaultAttemptTimeout  = 5 * time.Second
+	dialRetryInitialDelay  = 100 * time.Millisecond
+	dialRetryMaxDelay      = 500 * time.Millisecond
+)
+
 type Client struct {
-	socketPath string
-	httpClient *http.Client
+	socketPath      string
+	httpClient      *http.Client
+	dialRetryBudget time.Duration
 }
 
 func NewClient(socketPath string) *Client {
@@ -24,15 +34,22 @@ func NewClient(socketPath string) *Client {
 		socketPath = DefaultSocketPath
 	}
 	transport := &http.Transport{
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var dialer net.Dialer
 			return dialer.DialContext(ctx, "unix", socketPath)
 		},
 	}
 	return &Client{
-		socketPath: socketPath,
-		httpClient: &http.Client{Transport: transport, Timeout: 5 * time.Second},
+		socketPath:      socketPath,
+		httpClient:      &http.Client{Transport: transport, Timeout: defaultAttemptTimeout},
+		dialRetryBudget: DefaultDialRetryBudget,
 	}
+}
+
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
 func (c *Client) EnsureRuntimeProcessesAbsent(
@@ -47,6 +64,12 @@ func (c *Client) EnsureRuntimeProcessesAbsent(
 	if err != nil {
 		return err
 	}
+	return retryDial(ctx, c.dialRetryBudget, func() error {
+		return c.ensureAbsentOnce(ctx, payload)
+	})
+}
+
+func (c *Client) ensureAbsentOnce(ctx context.Context, payload []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://node-janitor"+EnsureAbsentPath, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -65,4 +88,49 @@ func (c *Client) EnsureRuntimeProcessesAbsent(
 		return fmt.Errorf("nodeJanitor returned %s and its response could not be read: %w", resp.Status, readErr)
 	}
 	return fmt.Errorf("nodeJanitor returned %s: %s", resp.Status, bytes.TrimSpace(message))
+}
+
+func retryDial(ctx context.Context, budget time.Duration, fn func() error) error {
+	err := fn()
+	if err == nil || budget <= 0 || !isDialError(err) {
+		return err
+	}
+	deadline := time.Now().Add(budget)
+	backoff := dialRetryInitialDelay
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		wait := backoff
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if errors.Is(err, ctx.Err()) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", ctx.Err(), err)
+		case <-timer.C:
+		}
+		err = fn()
+		if err == nil || !isDialError(err) {
+			return err
+		}
+		if backoff < dialRetryMaxDelay {
+			backoff *= 2
+			if backoff > dialRetryMaxDelay {
+				backoff = dialRetryMaxDelay
+			}
+		}
+	}
 }
