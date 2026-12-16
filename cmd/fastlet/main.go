@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -116,7 +118,7 @@ type fastletDeps struct {
 	newAuthenticator     func() (*fastletauth.Authenticator, string, error)
 	listen               func(string) (net.Listener, error)
 	startBackgroundLoops func(context.Context, backgroundLoopConfig) func()
-	serveServer          func(net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error
+	serveServer          func(context.Context, net.Listener, *fastletsandbox.SandboxManager, *fastletauth.Authenticator) error
 }
 
 func defaultFastletDeps() fastletDeps {
@@ -165,11 +167,13 @@ func main() {
 		klog.Flush()
 		os.Exit(1)
 	}
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	exitCode := 0
-	if err := run(context.Background()); err != nil {
+	if err := run(sigCtx); err != nil {
 		klog.ErrorS(err, "Fastlet exited with error")
 		exitCode = 1
 	}
+	stopSignals()
 	closeLogs()
 	if exitCode != 0 {
 		os.Exit(exitCode)
@@ -363,7 +367,7 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		return nil
 	})
 
-	if err := deps.serveServer(listener, sandboxManager, authenticator); err != nil {
+	if err := deps.serveServer(runCtx, listener, sandboxManager, authenticator); err != nil {
 		return fmt.Errorf("fastlet server failed: %w", err)
 	}
 	return nil
@@ -400,12 +404,12 @@ func spawnTracked(wg *sync.WaitGroup, fn func()) {
 	}()
 }
 
-func serveFastletServer(listener net.Listener, sandboxManager *fastletsandbox.SandboxManager, authenticator *fastletauth.Authenticator) error {
+func serveFastletServer(ctx context.Context, listener net.Listener, sandboxManager *fastletsandbox.SandboxManager, authenticator *fastletauth.Authenticator) error {
 	addr := listener.Addr().String()
 	fastletServer := server.NewFastletServer(addr, sandboxManager)
 	fastletServer.SetAuthenticator(authenticator)
 	klog.InfoS("starting fastlet HTTP server", "port", addr)
-	return fastletServer.Serve(listener)
+	return fastletServer.Serve(ctx, listener)
 }
 
 // setupFastletNetwork initializes the Fastlet-owned network stack for profiles

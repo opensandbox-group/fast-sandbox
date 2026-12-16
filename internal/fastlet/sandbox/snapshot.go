@@ -27,6 +27,10 @@ var snapshotWorkerTimeout = 30 * time.Minute
 // SnapshotPinObserver. Matches Firecracker's defaultPostPublishPinTTL.
 var postPublishAckTTL = 10 * time.Minute
 
+// snapshotShutdownGraceTimeout bounds how long SandboxManager.Close waits for
+// canceled publishing workers to unwind and preserve staging/pins cleanly.
+var snapshotShutdownGraceTimeout = 5 * time.Second
+
 // snapshotTask is the in-memory state of one snapshot task keyed by the
 // SandboxSnapshot UID (template snapshots) or the pause checkpoint task id
 // (checkpoints). Pre-Publishing tasks are ephemeral and lost on restart;
@@ -53,6 +57,7 @@ type snapshotTask struct {
 	recoveringLiveSource bool
 	consumableCh         chan struct{}
 	consumableOnce       sync.Once
+	workerDone           chan struct{}
 }
 
 func (t *snapshotTask) markConsumable() {
@@ -314,12 +319,13 @@ func (m *SandboxManager) CreateSnapshot(ctx context.Context, req *fastletapi.Cre
 		snapshotID: snapshotID, phase: fastletapi.SnapshotPhasePending,
 		consumableCh: make(chan struct{}),
 	}
+	workerCtx, cancel := m.prepareSnapshotWorkerLocked(ctx, task)
 	m.snapshots[req.Identity.SnapshotUID] = task
 	m.mu.Unlock()
 	oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("fast_sandbox.snapshot_id", snapshotID))
 
 	m.recordDiagnostic(sandboxUID, "info", "snapshot", "pending", "snapshot task admitted; worker starting")
-	go m.runSnapshotWorker(ctx, snapshotter, task)
+	go m.runSnapshotWorker(workerCtx, cancel, snapshotter, task)
 	status := m.waitSnapshotConsumable(ctx, task)
 	return &fastletapi.CreateSnapshotResponse{Disposition: fastletapi.CreateDispositionCreated, Snapshot: &status}, nil
 }
@@ -376,44 +382,58 @@ func sameSnapshotSandboxClaim(existing, requested fastletapi.SandboxIdentity) bo
 		existing.FastletPodUID == requested.FastletPodUID
 }
 
+func (m *SandboxManager) newSnapshotWorkerTimer(task *snapshotTask, cancel context.CancelCauseFunc) *time.Timer {
+	timeout := snapshotWorkerTimeout
+	if timeout <= 0 {
+		return nil
+	}
+	return time.AfterFunc(timeout, func() {
+		m.mu.Lock()
+		if task.kind == fastletapi.SnapshotKindCheckpoint && task.phase == fastletapi.SnapshotPhasePublishing && task.localConsumable {
+			m.mu.Unlock()
+			return
+		}
+		task.timedOut = true
+		m.mu.Unlock()
+		cancel(context.DeadlineExceeded)
+	})
+}
+
+// prepareSnapshotWorkerLocked wires cancellation, timeout, and completion
+// tracking under m.mu before the task becomes visible to Close or DeleteSnapshot.
+func (m *SandboxManager) prepareSnapshotWorkerLocked(ctx context.Context, task *snapshotTask) (context.Context, context.CancelCauseFunc) {
+	identity := runtimeIdentity(task.identity.Sandbox)
+	identity.RequestID = observability.IdentityFromContext(ctx).RequestID
+	workerCtx, cancel := context.WithCancelCause(observability.InheritTrace(observability.WithIdentity(context.Background(), identity), ctx))
+	task.cancelUpload = cancel
+	task.timeoutTimer = m.newSnapshotWorkerTimer(task, cancel)
+	task.workerDone = make(chan struct{})
+	return workerCtx, cancel
+}
+
 // runSnapshotWorker executes the one-shot dump+publish. The Sandbox must be
 // running when the dump starts; if it vanished (deleted or reassigned) the
 // task aborts without publishing. Early-released locally pinned checkpoints
 // detach from snapshotWorkerTimeout once OnPublishing(LocalConsumable=true)
 // fires so long background uploads are not killed by the capture deadline.
-func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter RuntimeSnapshotter, task *snapshotTask) {
+func (m *SandboxManager) runSnapshotWorker(workerCtx context.Context, cancel context.CancelCauseFunc, snapshotter RuntimeSnapshotter, task *snapshotTask) {
 	sandboxUID := task.identity.Sandbox.SandboxUID
-	identity := runtimeIdentity(task.identity.Sandbox)
-	identity.RequestID = observability.IdentityFromContext(ctx).RequestID
-	workerCtx, cancel := context.WithCancelCause(observability.InheritTrace(observability.WithIdentity(context.Background(), identity), ctx))
-	timeout := snapshotWorkerTimeout
-	var timer *time.Timer
-	if timeout > 0 {
-		timer = time.AfterFunc(timeout, func() {
-			m.mu.Lock()
-			if task.kind == fastletapi.SnapshotKindCheckpoint && task.phase == fastletapi.SnapshotPhasePublishing && task.localConsumable {
-				m.mu.Unlock()
-				return
-			}
-			task.timedOut = true
-			m.mu.Unlock()
-			cancel(context.DeadlineExceeded)
-		})
-	}
-	m.mu.Lock()
-	task.cancelUpload = cancel
-	task.timeoutTimer = timer
-	m.mu.Unlock()
 	defer func() {
+		m.mu.Lock()
+		timer := task.timeoutTimer
+		task.cancelUpload = nil
+		task.timeoutTimer = nil
+		done := task.workerDone
+		task.workerDone = nil
+		m.mu.Unlock()
 		if timer != nil {
 			timer.Stop()
 		}
 		cancel(nil)
-		m.mu.Lock()
-		task.cancelUpload = nil
-		task.timeoutTimer = nil
-		m.mu.Unlock()
 		task.markConsumable()
+		if done != nil {
+			close(done)
+		}
 	}()
 	ctx, span := observability.Start(workerCtx, "fastlet.snapshot.worker",
 		attribute.String("fast_sandbox.snapshot_uid", task.identity.SnapshotUID),
@@ -423,6 +443,10 @@ func (m *SandboxManager) runSnapshotWorker(ctx context.Context, snapshotter Runt
 	)
 	var workerErr error
 	defer func() { observability.End(span, workerErr) }()
+	if errors.Is(context.Cause(workerCtx), runtimecontract.ErrFastletShutdown) {
+		workerErr = runtimecontract.ErrFastletShutdown
+		return
+	}
 
 	m.mu.RLock()
 	metadata, found := m.sandboxes[sandboxUID]
@@ -865,19 +889,29 @@ func (m *SandboxManager) activePublishingTasksLocked() int {
 }
 
 // cancelPublishingTasksForShutdown stops in-flight upload goroutines with
-// ErrFastletShutdown so drivers preserve staging and .cache-pins for recovery.
-func (m *SandboxManager) cancelPublishingTasksForShutdown() {
+// ErrFastletShutdown so drivers preserve staging and .cache-pins for recovery,
+// returning completion channels for active workers so Close can await them.
+func (m *SandboxManager) cancelPublishingTasksForShutdown() []chan struct{} {
 	m.mu.Lock()
 	cancels := make([]context.CancelCauseFunc, 0, len(m.snapshots))
+	active := make([]chan struct{}, 0, len(m.snapshots))
 	for _, task := range m.snapshots {
 		if task.cancelUpload != nil {
 			cancels = append(cancels, task.cancelUpload)
+		}
+		if task.workerDone != nil {
+			select {
+			case <-task.workerDone:
+			default:
+				active = append(active, task.workerDone)
+			}
 		}
 	}
 	m.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel(runtimecontract.ErrFastletShutdown)
 	}
+	return active
 }
 
 // runRecoveredPublishWorker resumes a reconstructed Publishing task's remote
@@ -895,8 +929,16 @@ func (m *SandboxManager) runRecoveredPublishWorker(recoverer SnapshotPublishReco
 		m.mu.Lock()
 		task.cancelUpload = nil
 		task.timeoutTimer = nil
+		done := task.workerDone
+		task.workerDone = nil
 		m.mu.Unlock()
+		if done != nil {
+			close(done)
+		}
 	}()
+	if errors.Is(context.Cause(workerCtx), runtimecontract.ErrFastletShutdown) {
+		return
+	}
 	ctx := observability.WithIdentity(workerCtx, runtimeIdentity(task.identity.Sandbox))
 	result, err := recoverer.ResumePublishingTask(ctx, task.snapshotID)
 	if err != nil && errors.Is(context.Cause(workerCtx), runtimecontract.ErrFastletShutdown) {

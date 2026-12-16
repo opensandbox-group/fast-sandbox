@@ -267,10 +267,9 @@ func (m *SandboxManager) launchBackgroundReapers(launches []pendingReaperLaunch)
 	}
 }
 
-// waitActiveReapersForShutdown lets in-flight background reapers finish cleanly
-// during graceful shutdown without blocking indefinitely if a host cleanup step
-// is wedged.
-func (m *SandboxManager) waitActiveReapersForShutdown(timeout time.Duration) {
+// activeReaperDoneChannels snapshots completion channels of in-flight
+// background reapers so Close can await them during graceful shutdown.
+func (m *SandboxManager) activeReaperDoneChannels() []chan struct{} {
 	m.mu.RLock()
 	active := make([]chan struct{}, 0, len(m.reaping))
 	for _, entry := range m.reaping {
@@ -281,18 +280,26 @@ func (m *SandboxManager) waitActiveReapersForShutdown(timeout time.Duration) {
 		}
 	}
 	m.mu.RUnlock()
-	if len(active) == 0 {
-		return
+	return active
+}
+
+func waitDoneChannelsWithTimeout(channels []chan struct{}, timeout time.Duration) bool {
+	if len(channels) == 0 {
+		return true
+	}
+	if timeout <= 0 {
+		return false
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for _, done := range active {
+	for _, done := range channels {
 		select {
 		case <-done:
 		case <-timer.C:
-			return
+			return false
 		}
 	}
+	return true
 }
 
 // awaitReapingForCreate serializes an immediate same-UID Create/Resume behind

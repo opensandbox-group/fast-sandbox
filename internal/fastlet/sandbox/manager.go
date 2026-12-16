@@ -963,10 +963,32 @@ func (m *SandboxManager) FastletPodUID() string {
 	return m.fastletPodUID
 }
 
-// Close cancels manager-owned background tasks for shutdown. The runtime
-// driver lifecycle is owned by the process assembly layer, not SandboxManager.
+// Close cancels manager-owned background tasks for shutdown and waits up to
+// their bounded grace periods for in-flight publishing workers and reapers to
+// unwind concurrently. The runtime driver lifecycle is owned by the process
+// assembly layer, not SandboxManager.
 func (m *SandboxManager) Close() error {
-	m.cancelPublishingTasksForShutdown()
-	m.waitActiveReapersForShutdown(reapShutdownGraceTimeout)
+	publishingWorkers := m.cancelPublishingTasksForShutdown()
+	reaperWorkers := m.activeReaperDoneChannels()
+	waitShutdown := func(kind string, channels []chan struct{}, timeout time.Duration) {
+		if !waitDoneChannelsWithTimeout(channels, timeout) {
+			klog.Warningf("Fastlet shutdown timed out waiting for %d active %s worker(s) after %s", len(channels), kind, timeout)
+		}
+	}
+	switch {
+	case len(publishingWorkers) == 0:
+		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
+	case len(reaperWorkers) == 0:
+		waitShutdown("publishing", publishingWorkers, snapshotShutdownGraceTimeout)
+	default:
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			waitShutdown("publishing", publishingWorkers, snapshotShutdownGraceTimeout)
+		}()
+		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
+		wg.Wait()
+	}
 	return nil
 }

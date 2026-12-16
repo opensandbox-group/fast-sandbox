@@ -2519,3 +2519,199 @@ func (r *scopedRecoveredPublishRuntime) ReconcileCheckpointPause(ctx context.Con
 	}
 	return nil
 }
+
+type shutdownObservingSnapshotRuntime struct {
+	*snapshotRuntime
+	onCreate func(context.Context, *RuntimeSnapshotInput) (*SnapshotResult, error)
+}
+
+func (r *shutdownObservingSnapshotRuntime) CreateSnapshot(ctx context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+	if r.onCreate != nil {
+		return r.onCreate(ctx, input)
+	}
+	return r.snapshotRuntime.CreateSnapshot(ctx, input)
+}
+
+func TestSandboxManagerCloseWaitsForCanceledPublishingWorkers(t *testing.T) {
+	t.Run("live snapshot publishing worker unwinds before Close returns", func(t *testing.T) {
+		causeCh := make(chan error, 1)
+		allowExit := make(chan struct{})
+		base := newSnapshotRuntime()
+		rt := &shutdownObservingSnapshotRuntime{
+			snapshotRuntime: base,
+			onCreate: func(ctx context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+				if input.OnPublishing != nil {
+					input.OnPublishing(SnapshotPublishingInfo{
+						ManifestRef:     "oci://r.example/ns/ckpt@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+						ArtifactDigest:  "1111111111111111111111111111111111111111111111111111111111111111",
+						SizeBytes:       2048,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+					})
+				}
+				<-ctx.Done()
+				causeCh <- context.Cause(ctx)
+				<-allowExit
+				return nil, ctx.Err()
+			},
+		}
+		manager := newSnapshotManager(t, rt)
+		req := snapshotRequest("snap-close-live")
+		req.Snapshot.Kind = fastletapi.SnapshotKindCheckpoint
+		req.Snapshot.TemplateName = ""
+
+		resp, err := manager.CreateSnapshot(context.Background(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- manager.Close()
+		}()
+
+		select {
+		case cause := <-causeCh:
+			require.ErrorIs(t, cause, runtimecontract.ErrFastletShutdown)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for publishing worker to receive ErrFastletShutdown")
+		}
+
+		select {
+		case closeErr := <-closeDone:
+			t.Fatalf("Close returned before canceled publishing worker unwound: %v", closeErr)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(allowExit)
+
+		select {
+		case closeErr := <-closeDone:
+			require.NoError(t, closeErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close after publishing worker unwound")
+		}
+
+		inspected, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: req.Identity})
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhasePublishing, inspected.Snapshot.Phase,
+			"shutdown cancellation must preserve Publishing phase rather than marking the task Failed")
+	})
+
+	t.Run("recovered publishing worker unwinds before Close returns", func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		causeCh := make(chan error, 1)
+		allowExit := make(chan struct{})
+		base := newSnapshotRuntime()
+		rec := &scopedRecoveredPublishRuntime{
+			stubPublishRecovererRuntime: &stubPublishRecovererRuntime{
+				snapshotRuntime: base,
+				recovered: []RecoveredPublishingTask{
+					{
+						Identity:        snapshotIdentityFor("uid-close-recovered"),
+						SnapshotID:      "snap-close-recovered",
+						Kind:            fastletapi.SnapshotKindCheckpoint,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+						Result: SnapshotResult{
+							SnapshotID:     "snap-close-recovered",
+							ManifestRef:    "oci://r.example/ns/ckpt@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+							ArtifactDigest: "3333333333333333333333333333333333333333333333333333333333333333",
+							SizeBytes:      4096,
+							Mode:           fastletapi.SnapshotModeFull,
+						},
+					},
+				},
+			},
+			resumeFn: func(ctx context.Context, _ string) (*SnapshotResult, error) {
+				entered <- struct{}{}
+				<-ctx.Done()
+				causeCh <- context.Cause(ctx)
+				<-allowExit
+				return nil, ctx.Err()
+			},
+		}
+		manager, err := NewSandboxManagerWithBackend(
+			runtimecontract.Backend{
+				Runtime: rec,
+				Capabilities: runtimecontract.Capabilities{
+					Snapshots:               rec,
+					SnapshotPublishRecovery: rec,
+				},
+			},
+			readyProbe,
+			SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-a", RecoverOnStart: true},
+		)
+		require.NoError(t, err)
+		require.NoError(t, manager.Recover(context.Background()))
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for recovered publishing worker to start")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- manager.Close()
+		}()
+
+		select {
+		case cause := <-causeCh:
+			require.ErrorIs(t, cause, runtimecontract.ErrFastletShutdown)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for recovered publishing worker to receive ErrFastletShutdown")
+		}
+
+		select {
+		case closeErr := <-closeDone:
+			t.Fatalf("Close returned before recovered publishing worker unwound: %v", closeErr)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(allowExit)
+
+		select {
+		case closeErr := <-closeDone:
+			require.NoError(t, closeErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close after recovered publishing worker unwound")
+		}
+	})
+
+	t.Run("bounded grace timeout prevents wedged publishing worker from hanging Close", func(t *testing.T) {
+		origGrace := snapshotShutdownGraceTimeout
+		snapshotShutdownGraceTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { snapshotShutdownGraceTimeout = origGrace })
+
+		wedged := make(chan struct{})
+		t.Cleanup(func() { close(wedged) })
+		base := newSnapshotRuntime()
+		rt := &shutdownObservingSnapshotRuntime{
+			snapshotRuntime: base,
+			onCreate: func(_ context.Context, input *RuntimeSnapshotInput) (*SnapshotResult, error) {
+				if input.OnPublishing != nil {
+					input.OnPublishing(SnapshotPublishingInfo{
+						ManifestRef:     "oci://r.example/ns/ckpt@sha256:4444444444444444444444444444444444444444444444444444444444444444",
+						ArtifactDigest:  "4444444444444444444444444444444444444444444444444444444444444444",
+						SizeBytes:       1024,
+						Mode:            fastletapi.SnapshotModeFull,
+						LocalConsumable: true,
+					})
+				}
+				<-wedged
+				return nil, errors.New("unblocked on cleanup")
+			},
+		}
+		manager := newSnapshotManager(t, rt)
+		req := snapshotRequest("snap-close-wedged")
+		req.Snapshot.Kind = fastletapi.SnapshotKindCheckpoint
+		req.Snapshot.TemplateName = ""
+
+		_, err := manager.CreateSnapshot(context.Background(), req)
+		require.NoError(t, err)
+
+		started := time.Now()
+		require.NoError(t, manager.Close())
+		require.Less(t, time.Since(started), time.Second, "Close must honor bounded snapshotShutdownGraceTimeout")
+	})
+}

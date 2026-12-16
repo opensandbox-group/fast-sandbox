@@ -514,3 +514,73 @@ func TestSandboxManagerCloseWaitsForActiveReapers(t *testing.T) {
 		t.Fatal("timed out waiting for Close after reaper completed")
 	}
 }
+
+func TestSandboxManagerCloseWaitsForPublishingWorkersAndReapersConcurrently(t *testing.T) {
+	rt := newReapingMockRuntime()
+	rt.reapEntered = make(chan fastletapi.SandboxIdentity, 2)
+	rt.reapBlock = make(chan struct{})
+
+	manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
+		Capacity:      1,
+		FastletPodUID: "pod-uid-a",
+	})
+	require.NoError(t, err)
+
+	req := ensureRequest("sb-close-both", 1, 1)
+	_, err = manager.CreateSandbox(context.Background(), req)
+	require.NoError(t, err)
+
+	_, err = manager.DeleteSandboxContext(context.Background(), &fastletapi.DeleteSandboxRequest{
+		Identity:      req.Identity,
+		ReleasePaused: true,
+	})
+	require.NoError(t, err)
+	<-rt.reapEntered
+
+	uploadCtx, cancelUpload := context.WithCancelCause(context.Background())
+	workerDone := make(chan struct{})
+	publishBlock := make(chan struct{})
+	publishCanceled := make(chan error, 1)
+	go func() {
+		defer close(workerDone)
+		<-uploadCtx.Done()
+		publishCanceled <- context.Cause(uploadCtx)
+		<-publishBlock
+	}()
+
+	manager.mu.Lock()
+	manager.snapshots["snap-close-both"] = &snapshotTask{
+		snapshotID:   "snap-close-both",
+		phase:        fastletapi.SnapshotPhasePublishing,
+		cancelUpload: cancelUpload,
+		workerDone:   workerDone,
+	}
+	manager.mu.Unlock()
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- manager.Close()
+	}()
+
+	select {
+	case cause := <-publishCanceled:
+		require.ErrorIs(t, cause, runtimecontract.ErrFastletShutdown)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for publishing worker shutdown cancellation")
+	}
+
+	close(rt.reapBlock)
+	select {
+	case closeErr := <-closeDone:
+		t.Fatalf("Close returned before publishing worker finished after reaper exited: %v", closeErr)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(publishBlock)
+	select {
+	case closeErr := <-closeDone:
+		require.NoError(t, closeErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close after both reaper and publishing worker completed")
+	}
+}
