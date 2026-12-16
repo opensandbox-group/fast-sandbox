@@ -176,7 +176,7 @@ func (l *Loop) Start(ctx context.Context) error {
 	l.liveProbing.Store(true)
 	defer l.liveProbing.Store(false)
 
-	remaining := l.initialSweep(ctx)
+	remaining, retries := l.initialSweep(ctx)
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -185,7 +185,10 @@ func (l *Loop) Start(ctx context.Context) error {
 		go func() {
 			defer l.bgWG.Done()
 			l.probeRemaining(ctx, remaining)
+			l.scheduleRetries(ctx, retries)
 		}()
+	} else {
+		l.scheduleRetries(ctx, retries)
 	}
 
 	l.bgWG.Add(1)
@@ -395,27 +398,38 @@ type initialSweepStats struct {
 	succeeded atomic.Int64
 	unsettled atomic.Int64
 	failed    atomic.Int64
-	abortedMu sync.Mutex
+	mu        sync.Mutex
 	aborted   []placement.FastletInfo
+	retries   []placement.FastletInfo
 }
 
 func (s *initialSweepStats) recordAborted(info placement.FastletInfo) {
-	s.abortedMu.Lock()
+	s.mu.Lock()
 	s.aborted = append(s.aborted, info)
-	s.abortedMu.Unlock()
+	s.mu.Unlock()
+}
+
+func (s *initialSweepStats) recordRetry(info placement.FastletInfo) {
+	if info.DrainRequested {
+		return
+	}
+	s.mu.Lock()
+	s.retries = append(s.retries, info)
+	s.mu.Unlock()
 }
 
 // initialSweep performs one bounded concurrent heartbeat pass over all Ready
-// Fastlets already present at cache sync. It returns any candidates that were
-// not reached before the startup budget expired so a background pass can finish
-// discovering them without blocking /readyz indefinitely.
-func (l *Loop) initialSweep(ctx context.Context) []placement.FastletInfo {
+// Fastlets already present at cache sync. It returns any candidates cut off by
+// the startup budget (remaining) and any failed/unsettled candidates needing
+// background retries (retries) so retries never contend on probeSemaphore while
+// unprobed healthy Fastlets are still waiting for their first observation.
+func (l *Loop) initialSweep(ctx context.Context) (remaining []placement.FastletInfo, retries []placement.FastletInfo) {
 	logger := klog.Background().WithName("fastlet-heartbeat-loop")
 	candidates := l.initialProbeCandidates()
 	if len(candidates) == 0 {
 		l.initialSyncDone.Store(true)
 		logger.Info("initial fastlet heartbeat discovery completed with no ready fastlets")
-		return nil
+		return nil, nil
 	}
 
 	sweepCtx, cancel := context.WithTimeout(ctx, l.effectiveInitialSyncTimeout())
@@ -439,13 +453,14 @@ func (l *Loop) initialSweep(ctx context.Context) []placement.FastletInfo {
 	group.Wait()
 
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 
-	remaining := append([]placement.FastletInfo(nil), stats.aborted...)
+	remaining = append([]placement.FastletInfo(nil), stats.aborted...)
 	if claimed := int(nextIndex.Load()); claimed < len(candidates) {
 		remaining = append(remaining, candidates[claimed:]...)
 	}
+	retries = append([]placement.FastletInfo(nil), stats.retries...)
 
 	l.initialSyncDone.Store(true)
 	logger.Info("initial fastlet heartbeat discovery completed",
@@ -457,7 +472,19 @@ func (l *Loop) initialSweep(ctx context.Context) []placement.FastletInfo {
 		"timedOut", errors.Is(sweepCtx.Err(), context.DeadlineExceeded),
 		"duration", time.Since(started).String(),
 	)
-	return remaining
+	return remaining, retries
+}
+
+func (l *Loop) scheduleRetries(ctx context.Context, candidates []placement.FastletInfo) {
+	if ctx.Err() != nil {
+		return
+	}
+	for _, info := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		l.probeAsync(ctx, info)
+	}
 }
 
 func (l *Loop) runInitialSweepWorker(
@@ -505,16 +532,16 @@ func (l *Loop) probeInitialCandidate(
 			return false
 		}
 		stats.failed.Add(1)
-		if parentCtx.Err() == nil && !info.DrainRequested {
-			l.probeAsync(parentCtx, info)
+		if parentCtx.Err() == nil {
+			stats.recordRetry(info)
 		}
 		return true
 	}
 	stats.succeeded.Add(1)
 	if !settled {
 		stats.unsettled.Add(1)
-		if parentCtx.Err() == nil && !info.DrainRequested {
-			l.probeAsync(parentCtx, info)
+		if parentCtx.Err() == nil {
+			stats.recordRetry(info)
 		}
 	}
 	return true
@@ -525,6 +552,8 @@ func (l *Loop) probeRemaining(ctx context.Context, candidates []placement.Fastle
 	timeout := l.effectiveRequestTimeout()
 	workerCount := min(l.effectiveMaxConcurrent(), len(candidates))
 	var nextIndex atomic.Int64
+	var retryMu sync.Mutex
+	var retries []placement.FastletInfo
 	var group sync.WaitGroup
 	for range workerCount {
 		group.Add(1)
@@ -551,12 +580,15 @@ func (l *Loop) probeRemaining(ctx context.Context, candidates []placement.Fastle
 				settled, ok := l.probeOneResult(ctx, current, timeout, 1)
 				<-semaphore
 				if (!ok || !settled) && ctx.Err() == nil && !current.DrainRequested {
-					l.probeAsync(ctx, current)
+					retryMu.Lock()
+					retries = append(retries, current)
+					retryMu.Unlock()
 				}
 			}
 		}()
 	}
 	group.Wait()
+	l.scheduleRetries(ctx, retries)
 }
 
 func (l *Loop) syncOnce(ctx context.Context) {
