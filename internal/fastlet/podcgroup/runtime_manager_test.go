@@ -135,6 +135,37 @@ func TestRuntimeManagerAggregatePIDsBudgetPolicies(t *testing.T) {
 		require.Equal(t, int64(2048), podPIDs)
 		require.Equal(t, int64(1536), aggregatePIDs)
 	})
+
+	t.Run("boundary and invalid pids.max values", func(t *testing.T) {
+		newManager := func(t *testing.T, raw string) (*RuntimeManager, string) {
+			t.Helper()
+			root := t.TempDir()
+			podPath := filepath.Join(root, "kubepods", "pod"+testPodUID)
+			aggregatePath := filepath.Join(podPath, "fast-sandbox")
+			prepareFakeV2Controls(t, root)
+			prepareFakeV2Controls(t, podPath)
+			prepareFakeV2Controls(t, aggregatePath)
+			require.NoError(t, os.WriteFile(filepath.Join(podPath, "pids.max"), []byte(raw), 0o600))
+			manager, err := NewRuntimeManager(root, testPodUID, RuntimeBudget{
+				CPU: resource.MustParse("2"), Memory: resource.MustParse("1Gi"),
+			})
+			require.NoError(t, err)
+			return manager, aggregatePath
+		}
+
+		two, agg := newManager(t, "2\n")
+		require.NoError(t, two.Prepare())
+		requireControl(t, agg, "pids.max", "1")
+
+		one, _ := newManager(t, "1\n")
+		require.ErrorContains(t, one.Prepare(), "leaves no headroom")
+
+		zero, _ := newManager(t, "0\n")
+		require.ErrorContains(t, zero.Prepare(), "must be positive")
+
+		bad, _ := newManager(t, "abc\n")
+		require.ErrorContains(t, bad.Prepare(), "parse")
+	})
 }
 
 func TestDisableSwapWithoutPerCgroupControl(t *testing.T) {

@@ -794,9 +794,14 @@ func configureRuntimeCgroups(
 
 // boundFastletGOMAXPROCS caps Go's container-aware GOMAXPROCS on high-core
 // ResourceAware nodes where the Fastlet container carries the full node CPU
-// envelope for scheduling. Explicit GOMAXPROCS overrides are always respected.
+// envelope for scheduling. Valid positive GOMAXPROCS overrides are preserved.
 func boundFastletGOMAXPROCS(envValue string, current int, set func(int) int) (effective, previous int, capped bool) {
-	if strings.TrimSpace(envValue) != "" || current <= defaultFastletMaxProcs {
+	if raw := strings.TrimSpace(envValue); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return current, current, false
+		}
+	}
+	if current <= defaultFastletMaxProcs {
 		return current, current, false
 	}
 	set(defaultFastletMaxProcs)

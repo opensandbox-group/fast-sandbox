@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4302,6 +4304,12 @@ func TestOCIArtifactProviderDeleteConcurrencyAndFSBVMMaxProcs(t *testing.T) {
 	})
 
 	t.Run("new_fsb_vm_command_pins_gomaxprocs_in_env", func(t *testing.T) {
+		assert.Equal(t, 1, fsbVMMaxProcs(0))
+		assert.Equal(t, 1, fsbVMMaxProcs(1))
+		assert.Equal(t, 2, fsbVMMaxProcs(2))
+		assert.Equal(t, 4, fsbVMMaxProcs(16))
+		assert.Equal(t, 4, fsbVMMaxProcs(168))
+
 		t.Setenv("GOMAXPROCS", "168")
 		cmd := newFSBVMCommand(context.Background(), []string{"delete", "sb-1"})
 		var found []string
@@ -4310,6 +4318,6 @@ func TestOCIArtifactProviderDeleteConcurrencyAndFSBVMMaxProcs(t *testing.T) {
 				found = append(found, entry)
 			}
 		}
-		assert.Equal(t, []string{"GOMAXPROCS=4"}, found)
+		assert.Equal(t, []string{"GOMAXPROCS=" + strconv.Itoa(fsbVMMaxProcs(runtime.GOMAXPROCS(0)))}, found)
 	})
 }

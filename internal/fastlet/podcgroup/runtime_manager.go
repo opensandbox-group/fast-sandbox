@@ -391,8 +391,11 @@ func readPodPIDsLimit(podPath string) (int64, bool, error) {
 		return 0, false, nil
 	}
 	value, parseErr := strconv.ParseInt(raw, 10, 64)
-	if parseErr != nil || value <= 0 {
+	if parseErr != nil {
 		return 0, false, fmt.Errorf("parse %q value %q", controlPath, raw)
+	}
+	if value <= 0 {
+		return 0, false, fmt.Errorf("%q value %d must be positive", controlPath, value)
 	}
 	return value, true, nil
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -272,12 +273,16 @@ func withEnvOverride(base []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
+func fsbVMMaxProcs(current int) int {
+	return max(1, min(current, defaultFSBVMMaxProcs))
+}
+
 // newFSBVMCommand pins GOMAXPROCS in the child environment before exec so Go's
 // runtime.schedinit never sizes fsb-vm to the Fastlet container's full host CPU
 // envelope on high-core ResourceAware nodes.
 func newFSBVMCommand(ctx context.Context, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "fsb-vm", args...)
-	cmd.Env = withEnvOverride(os.Environ(), "GOMAXPROCS", strconv.Itoa(defaultFSBVMMaxProcs))
+	cmd.Env = withEnvOverride(os.Environ(), "GOMAXPROCS", strconv.Itoa(fsbVMMaxProcs(runtime.GOMAXPROCS(0))))
 	return cmd
 }
 
