@@ -27,10 +27,12 @@ const (
 	ociMaxConcurrentUploadsEnv        = "FAST_SANDBOX_OCI_MAX_CONCURRENT_UPLOADS"
 	ociProvisionalCheckpointEnv       = "FAST_SANDBOX_OCI_PROVISIONAL_CHECKPOINT"
 	ociMaxConcurrentPacksEnv          = "FAST_SANDBOX_OCI_MAX_CONCURRENT_PACKS"
+	ociCheckpointUploadDelayEnv       = "FAST_SANDBOX_OCI_CHECKPOINT_UPLOAD_DELAY"
 	defaultMaxPublishingTasks         = 8
 	defaultMaxConcurrentOCIUploads    = 2
 	defaultMaxPublishingPinnedBytes   = 16 << 30
 	defaultMaxConcurrentPacks         = 2
+	defaultDelayedUploadSoftWatermark = 60
 	defaultOCIPushRetryInitialBackoff = 2 * time.Second
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
 	defaultDetachedPublishTimeout     = 6 * time.Hour
@@ -582,6 +584,14 @@ func verifyRecoveredProvisionalStaging(staging string, record *persistedPublishT
 		if !info.Mode().IsRegular() {
 			return fmt.Sprintf("staged provisional file %s is not a regular file", entry.label), nil
 		}
+	}
+	snapParentPath := filepath.Join(staging, ocitemplate.SnapfilesParentName)
+	if info, err := os.Stat(snapParentPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Sprintf("staged provisional file %s is not a regular file", ocitemplate.SnapfilesParentName), nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	return "", nil
 }

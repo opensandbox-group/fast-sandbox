@@ -169,11 +169,34 @@ type ociArtifactProvider struct {
 	publishingMu          sync.Mutex
 	publishingTasks       int
 	publishingPinnedBytes int64
+	flushingDelayedTasks  int
+	flushingDelayedBytes  int64
+	draining              bool
+	delayedUploads        []*delayedOCIUpload
 	pendingPublishes      map[string]*pendingOCIPublish
 	recoveredPublishes    map[string]*recoveredOCIPublish
 	retainedPins          map[string]retainedPublishingPin
 	retainedHandles       map[string]retainedPublishedHandle
 	provisionalPacks      map[string]*provisionalPackEntry
+}
+
+type delayedOCIUpload struct {
+	snapshotID        string
+	pinBytes          int64
+	flushCh           chan struct{}
+	flushOnce         sync.Once
+	reason            string
+	accountedFlushing bool
+}
+
+func (d *delayedOCIUpload) flush(reason string) bool {
+	flushed := false
+	d.flushOnce.Do(func() {
+		d.reason = reason
+		close(d.flushCh)
+		flushed = true
+	})
+	return flushed
 }
 
 func resolveMaxConcurrentOCIUploads(configured int) int {
@@ -1070,6 +1093,13 @@ func (p *ociArtifactProvider) tryRecordProvisionalCheckpoint(
 		budget.Release()
 		return nil, false, nil
 	}
+	if err := pinProvisionalSnapfilesParents(ctx, p.parent.cfg.Config.StateRoot, artifact.StagingDir); err != nil {
+		klog.FromContext(ctx).Error(err, "provisional snapfiles parent pin failed; falling back to synchronous pack",
+			"provider", ArtifactProviderOCI, "snapshotID", artifact.SnapshotID)
+		_ = os.RemoveAll(filepath.Join(artifact.StagingDir, parentRootfsPinsDirName))
+		budget.Release()
+		return nil, false, nil
+	}
 
 	var dirtyCapture *dirtyCaptureMeta
 	if meta, ok, metaErr := readDirtyCaptureMeta(artifact.StagingDir); metaErr != nil {
@@ -1115,6 +1145,7 @@ func (p *ociArtifactProvider) tryRecordProvisionalCheckpoint(
 		klog.FromContext(ctx).Error(writeErr, "persist provisional .publish-task.json failed; falling back to synchronous pack",
 			"provider", ArtifactProviderOCI, "snapshotID", artifact.SnapshotID, "staging", artifact.StagingDir)
 		_ = os.RemoveAll(filepath.Join(artifact.StagingDir, parentRootfsPinsDirName))
+		_ = os.RemoveAll(filepath.Join(artifact.StagingDir, parentBlobPinsDirName))
 		budget.Release()
 		return nil, false, nil
 	}
@@ -1571,7 +1602,13 @@ func (p *ociArtifactProvider) finishPublish(
 		}
 	}
 
-	pushErr := p.pushPreparedWithRetry(ctx, pending, kind)
+	releaseFlushing, pushErr := p.waitCheckpointUploadDelay(ctx, pending, kind)
+	if releaseFlushing != nil {
+		defer releaseFlushing()
+	}
+	if pushErr == nil {
+		pushErr = p.pushPreparedWithRetry(ctx, pending, kind)
+	}
 	if pushErr != nil {
 		if pending.provisionalEntry != nil {
 			failErr := pushErr
@@ -2094,18 +2131,325 @@ func (p *ociArtifactProvider) reservePublishingPinBudget(pinBytes int64) (*pinBu
 	if pinBytes < 0 {
 		pinBytes = 0
 	}
+	var toFlush []*delayedOCIUpload
 	p.publishingMu.Lock()
-	defer p.publishingMu.Unlock()
 	maxTasks, maxBytes := p.publishingPinLimits()
 	if maxBytes <= 0 || p.publishingTasks >= maxTasks || p.publishingPinnedBytes+pinBytes > maxBytes {
+		toFlush = p.popDelayedUploadsForPressureLocked(maxTasks, maxBytes, pinBytes, false, true)
+		p.publishingMu.Unlock()
+		flushDelayedUploadBatch(toFlush, "pin_budget")
 		return nil, false
 	}
 	p.publishingTasks++
 	p.publishingPinnedBytes += pinBytes
+	toFlush = p.popDelayedUploadsForPressureLocked(maxTasks, maxBytes, 0, false, false)
+	p.publishingMu.Unlock()
+	flushDelayedUploadBatch(toFlush, "soft_watermark")
 	return &pinBudgetReservation{
 		provider: p,
 		bytes:    pinBytes,
 	}, true
+}
+
+func (p *ociArtifactProvider) checkpointUploadDelay() time.Duration {
+	if p != nil && p.parent != nil && p.parent.cfg.OCICheckpointUploadDelay > 0 {
+		return p.parent.cfg.OCICheckpointUploadDelay
+	}
+	raw := strings.TrimSpace(os.Getenv(ociCheckpointUploadDelayEnv))
+	if raw == "" {
+		return 0
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 {
+		return 0
+	}
+	return parsed
+}
+
+func (p *ociArtifactProvider) delayedUploadSoftWatermarkPercent() int {
+	if p != nil && p.parent != nil && p.parent.cfg.OCIDelayedUploadSoftWatermarkPercent > 0 {
+		if p.parent.cfg.OCIDelayedUploadSoftWatermarkPercent > 100 {
+			return 100
+		}
+		return p.parent.cfg.OCIDelayedUploadSoftWatermarkPercent
+	}
+	return defaultDelayedUploadSoftWatermark
+}
+
+func (p *ociArtifactProvider) setDraining(draining bool) {
+	var toFlush []*delayedOCIUpload
+	p.publishingMu.Lock()
+	p.draining = draining
+	if draining && len(p.delayedUploads) > 0 {
+		toFlush = p.delayedUploads
+		p.delayedUploads = nil
+		for _, entry := range toFlush {
+			p.markFlushingDelayedLocked(entry)
+		}
+	}
+	p.publishingMu.Unlock()
+	flushDelayedUploadBatch(toFlush, "draining")
+}
+
+func (p *ociArtifactProvider) markFlushingDelayedLocked(entry *delayedOCIUpload) {
+	if entry == nil || entry.accountedFlushing {
+		return
+	}
+	entry.accountedFlushing = true
+	p.flushingDelayedTasks++
+	if entry.pinBytes > 0 {
+		p.flushingDelayedBytes += entry.pinBytes
+	}
+}
+
+func (p *ociArtifactProvider) clearFlushingDelayed(entry *delayedOCIUpload) {
+	if entry == nil {
+		return
+	}
+	p.publishingMu.Lock()
+	if entry.accountedFlushing {
+		entry.accountedFlushing = false
+		if p.flushingDelayedTasks > 0 {
+			p.flushingDelayedTasks--
+		}
+		if entry.pinBytes > 0 {
+			p.flushingDelayedBytes = max(int64(0), p.flushingDelayedBytes-entry.pinBytes)
+		}
+	}
+	p.publishingMu.Unlock()
+}
+
+func flushDelayedUploadBatch(entries []*delayedOCIUpload, reason string) {
+	for _, entry := range entries {
+		if entry != nil && entry.flush(reason) {
+			checkpointUploadEarlyFlushedTotal.WithLabelValues(reason).Inc()
+		}
+	}
+}
+
+// popDelayedUploadsForPressureLocked pops oldest delayed checkpoints FIFO when
+// un-flushed task count, pinned bytes, or local blob cache utilization reach
+// the soft watermark (or when a reservation was rejected for pin-budget exhaustion).
+func (p *ociArtifactProvider) popDelayedUploadsForPressureLocked(
+	maxTasks int,
+	maxBytes, rejectedNeedBytes int64,
+	cacheOverWatermark, budgetRejected bool,
+) []*delayedOCIUpload {
+	if len(p.delayedUploads) == 0 || maxTasks <= 0 || maxBytes <= 0 {
+		return nil
+	}
+	pct := p.delayedUploadSoftWatermarkPercent()
+	softTasks := max(1, (maxTasks*pct+99)/100)
+	softBytes := maxBytes * int64(pct) / 100
+
+	projectedTasks := max(0, p.publishingTasks-p.flushingDelayedTasks)
+	projectedBytes := max(int64(0), p.publishingPinnedBytes-p.flushingDelayedBytes)
+	var flushed []*delayedOCIUpload
+	for len(p.delayedUploads) > 0 {
+		overSoft := projectedTasks >= softTasks || projectedBytes >= softBytes
+		needForReject := budgetRejected && (len(flushed) == 0 || projectedTasks >= maxTasks || projectedBytes+rejectedNeedBytes > maxBytes)
+		needForCache := cacheOverWatermark && len(flushed) == 0
+		if !overSoft && !needForReject && !needForCache {
+			break
+		}
+		oldest := p.delayedUploads[0]
+		p.delayedUploads = p.delayedUploads[1:]
+		p.markFlushingDelayedLocked(oldest)
+		flushed = append(flushed, oldest)
+		if projectedTasks > 0 {
+			projectedTasks--
+		}
+		if oldest.pinBytes > 0 {
+			projectedBytes = max(int64(0), projectedBytes-oldest.pinBytes)
+		}
+	}
+	return flushed
+}
+
+// popDelayedUploadsOnEnqueueLocked handles pressure when a checkpoint finishes
+// local packing and enters delayedUploads. Unlike reservePublishingPinBudget,
+// it checks only delayed-queue saturation and cache disk watermark so a task
+// whose budget reservation already flushed an older checkpoint does not trigger
+// a redundant second flush.
+func (p *ociArtifactProvider) popDelayedUploadsOnEnqueueLocked(
+	maxTasks int,
+	maxBytes int64,
+	cacheOverWatermark bool,
+) []*delayedOCIUpload {
+	if len(p.delayedUploads) == 0 || maxTasks <= 0 || maxBytes <= 0 {
+		return nil
+	}
+	pct := p.delayedUploadSoftWatermarkPercent()
+	softTasks := max(1, (maxTasks*pct+99)/100)
+	softBytes := maxBytes * int64(pct) / 100
+
+	var delayedBytes int64
+	for _, item := range p.delayedUploads {
+		if item.pinBytes > 0 {
+			delayedBytes += item.pinBytes
+		}
+	}
+	var flushed []*delayedOCIUpload
+	for len(p.delayedUploads) > 0 {
+		overDelayedSoft := len(p.delayedUploads) >= softTasks || delayedBytes >= softBytes
+		needForCache := cacheOverWatermark && len(flushed) == 0
+		if !overDelayedSoft && !needForCache {
+			break
+		}
+		oldest := p.delayedUploads[0]
+		p.delayedUploads = p.delayedUploads[1:]
+		p.markFlushingDelayedLocked(oldest)
+		flushed = append(flushed, oldest)
+		if oldest.pinBytes > 0 {
+			delayedBytes = max(int64(0), delayedBytes-oldest.pinBytes)
+		}
+	}
+	return flushed
+}
+
+func (p *ociArtifactProvider) unregisterDelayedUpload(target *delayedOCIUpload) {
+	p.publishingMu.Lock()
+	for i, item := range p.delayedUploads {
+		if item == target {
+			p.delayedUploads = append(p.delayedUploads[:i], p.delayedUploads[i+1:]...)
+			break
+		}
+	}
+	p.publishingMu.Unlock()
+}
+
+func (p *ociArtifactProvider) ociBlobCacheOverWatermark(maxBytes int64) bool {
+	if p == nil || p.parent == nil || p.parent.cfg.Config.StateRoot == "" {
+		return false
+	}
+	budget := maxBytes
+	if raw := strings.TrimSpace(os.Getenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			budget = parsed
+		}
+	}
+	if budget <= 0 {
+		return false
+	}
+	pct := int64(p.delayedUploadSoftWatermarkPercent())
+	threshold := budget * pct / 100
+	if threshold <= 0 {
+		return true
+	}
+	entries, err := os.ReadDir(filepath.Join(p.parent.cfg.Config.StateRoot, "oci", "blobs", "sha256"))
+	if err != nil {
+		return false
+	}
+	var total int64
+	for _, entry := range entries {
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		total += info.Size()
+		if total >= threshold {
+			return true
+		}
+	}
+	return false
+}
+
+func savedCheckpointUploadBytes(pending *pendingOCIPublish) int64 {
+	if pending == nil {
+		return 0
+	}
+	if pending.artifactsDir != "" {
+		if entries, err := os.ReadDir(filepath.Join(pending.artifactsDir, "blobs", "sha256")); err == nil {
+			var total int64
+			for _, entry := range entries {
+				info, infoErr := entry.Info()
+				if infoErr != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				total += info.Size()
+			}
+			if total > 0 {
+				return total
+			}
+		}
+	}
+	if pending.taskRecord.SizeBytes > 0 {
+		return pending.taskRecord.SizeBytes
+	}
+	return 0
+}
+
+// waitCheckpointUploadDelay holds a locally consumable PauseSandbox checkpoint
+// in an upload grace window before acquiring uploadSem. Same-node ResumeSandbox
+// cancels the context and avoids all registry upload traffic; draining, cache
+// or pin-budget pressure, and window expiry proceed straight to PushPrepared.
+func (p *ociArtifactProvider) waitCheckpointUploadDelay(
+	ctx context.Context,
+	pending *pendingOCIPublish,
+	kind fastletapi.SnapshotKind,
+) (func(), error) {
+	if kind != fastletapi.SnapshotKindCheckpoint || pending == nil || !pending.localConsumable || pending.provisionalWaitPush {
+		return nil, nil
+	}
+	delay := p.checkpointUploadDelay()
+	if delay <= 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	maxTasks, maxBytes := p.publishingPinLimits()
+	cacheOverWatermark := p.ociBlobCacheOverWatermark(maxBytes)
+
+	entry := &delayedOCIUpload{
+		snapshotID: pending.snapshotID,
+		pinBytes:   pending.taskRecord.PinBytes,
+		flushCh:    make(chan struct{}),
+	}
+	p.publishingMu.Lock()
+	if p.draining {
+		p.publishingMu.Unlock()
+		checkpointUploadEarlyFlushedTotal.WithLabelValues("draining").Inc()
+		return nil, nil
+	}
+	p.delayedUploads = append(p.delayedUploads, entry)
+	toFlush := p.popDelayedUploadsOnEnqueueLocked(maxTasks, maxBytes, cacheOverWatermark)
+	p.publishingMu.Unlock()
+
+	flushReason := "soft_watermark"
+	if cacheOverWatermark {
+		flushReason = "cache_watermark"
+	}
+	flushDelayedUploadBatch(toFlush, flushReason)
+
+	timer := time.NewTimer(delay)
+	defer func() {
+		timer.Stop()
+		p.unregisterDelayedUpload(entry)
+	}()
+
+	select {
+	case <-ctx.Done():
+		p.clearFlushingDelayed(entry)
+		if errors.Is(context.Cause(ctx), runtimecontract.ErrPublishingCanceled) {
+			savedBytes := savedCheckpointUploadBytes(pending)
+			checkpointUploadCanceledInGraceTotal.Inc()
+			if savedBytes > 0 {
+				checkpointUploadCanceledInGraceSavedBytesTotal.Add(float64(savedBytes))
+			}
+			klog.FromContext(ctx).Info("canceled delayed OCI checkpoint upload during grace window",
+				"provider", ArtifactProviderOCI, "snapshotID", pending.snapshotID, "savedBytes", savedBytes)
+		}
+		return nil, ctx.Err()
+	case <-entry.flushCh:
+		klog.FromContext(ctx).V(2).Info("flushing delayed OCI checkpoint upload early",
+			"provider", ArtifactProviderOCI, "snapshotID", pending.snapshotID, "reason", entry.reason)
+		return func() { p.clearFlushingDelayed(entry) }, nil
+	case <-timer.C:
+		p.clearFlushingDelayed(entry)
+		return nil, nil
+	}
 }
 
 func provisionalPinBytes(artifact directvm.BootArtifact) int64 {
@@ -2174,6 +2518,53 @@ func pinProvisionalRootfsParents(ctx context.Context, stateRoot, staging string)
 	blobCacheDir := filepath.Join(blobCacheRoot, "sha256")
 	pinDir := filepath.Join(staging, parentRootfsPinsDirName)
 	for _, layer := range upper.Lowers {
+		if _, pinErr := pinLocalParentBlob(blobCacheDir, pinDir, layer); pinErr != nil {
+			_ = os.RemoveAll(pinDir)
+			return pinErr
+		}
+	}
+	return nil
+}
+
+// pinProvisionalSnapfilesParents hardlink-pins locally cached snapfiles parent
+// lower blobs into staging/.parent-blob-pins under the shared blob-cache flock.
+// When a VM resumed from a canceled local-only checkpoint is paused again, its
+// boot snapfiles lower drops to Nlink==1 as soon as the VM is released; pinning
+// here protects it from concurrent LRU eviction until background fsb-vm pack runs.
+func pinProvisionalSnapfilesParents(ctx context.Context, stateRoot, staging string) error {
+	if stateRoot == "" || staging == "" {
+		return nil
+	}
+	parent, err := ocitemplate.ReadSnapfilesParent(staging)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(parent.Lowers) == 0 {
+		return nil
+	}
+	blobCacheRoot := filepath.Join(stateRoot, "oci/blobs")
+	info, err := os.Stat(blobCacheRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	unlockCache, err := lockBlobCacheShared(ctx, blobCacheRoot)
+	if err != nil {
+		return err
+	}
+	defer unlockCache()
+
+	blobCacheDir := filepath.Join(blobCacheRoot, "sha256")
+	pinDir := filepath.Join(staging, parentBlobPinsDirName)
+	for _, layer := range parent.Lowers {
 		if _, pinErr := pinLocalParentBlob(blobCacheDir, pinDir, layer); pinErr != nil {
 			_ = os.RemoveAll(pinDir)
 			return pinErr

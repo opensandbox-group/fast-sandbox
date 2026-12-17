@@ -39,9 +39,15 @@ func ProjectSnapshotStatus(status *apiv1alpha2.SandboxSnapshotStatus, requestedM
 	// the remote set — deletion resolves status.manifestRef for cleanup.
 	status.SnapshotID = observed.SnapshotID
 	status.Mode = apiv1alpha2.SandboxSnapshotMode(produced)
-	status.ManifestRef = observed.ManifestRef
-	status.ArtifactDigest = observed.ArtifactDigest
-	status.SizeBytes = observed.SizeBytes
+	if observed.ManifestRef != "" {
+		status.ManifestRef = observed.ManifestRef
+	}
+	if observed.ArtifactDigest != "" {
+		status.ArtifactDigest = observed.ArtifactDigest
+	}
+	if observed.SizeBytes > 0 || status.SizeBytes == 0 {
+		status.SizeBytes = observed.SizeBytes
+	}
 	status.LocalConsumable = observed.LocalConsumable
 	status.ResourceLimits = nil
 	if !observed.StartedAt.IsZero() {
@@ -298,10 +304,19 @@ func (o *Orchestrator) ObserveSnapshot(ctx context.Context, snapshot *apiv1alpha
 // present. It never unpublishes stored objects; callers treat the outcome as
 // best-effort cleanup.
 func (o *Orchestrator) DeleteSnapshot(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox) error {
+	return o.DeleteSnapshotWithCancel(ctx, snapshot, sandbox, false)
+}
+
+// DeleteSnapshotWithCancel discards a node-local snapshot task record and
+// optionally cancels an in-flight Publishing upload.
+func (o *Orchestrator) DeleteSnapshotWithCancel(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox, cancelPublishing bool) error {
 	identity, fastlet, err := o.observeTarget(snapshot, sandbox)
 	if err != nil {
 		return err
 	}
-	_, err = o.FastletClient.DeleteSnapshot(ctx, fastlet.PodIP, &fastletapi.DeleteSnapshotRequest{Identity: identity})
+	_, err = o.FastletClient.DeleteSnapshot(ctx, fastlet.PodIP, &fastletapi.DeleteSnapshotRequest{
+		Identity:         identity,
+		CancelPublishing: cancelPublishing,
+	})
 	return err
 }

@@ -84,6 +84,19 @@ func pausePollInterval(since *metav1.Time, now time.Time, maxInterval time.Durat
 	}
 }
 
+// publishingPollInterval mirrors pausePollInterval for the first 10s so fast
+// uploads still promote promptly, then backs off modestly while waiting through
+// a longer delayed upload grace window.
+func publishingPollInterval(since *metav1.Time, now time.Time, maxInterval time.Duration) time.Duration {
+	if maxInterval <= 0 {
+		maxInterval = ObservationPollInterval
+	}
+	if since != nil && !since.IsZero() && now.Sub(since.Time) >= 10*time.Second && maxInterval >= time.Second {
+		return min(max(maxInterval*3, 3*time.Second), 5*time.Second)
+	}
+	return pausePollInterval(since, now, maxInterval)
+}
+
 func pauseCheckpointID(sandbox *apiv1alpha2.Sandbox) string {
 	return orchestration.PauseCheckpointID(sandbox)
 }
@@ -795,7 +808,7 @@ func (r *SandboxReconciler) handlePublishingObserveError(ctx context.Context, or
 	}
 	klog.FromContext(ctx).V(2).Info("publishing checkpoint observation failed transiently; retrying",
 		"sandbox", sandbox.Name, "checkpointID", checkpoint.CheckpointID, "err", err.Error())
-	return ctrl.Result{RequeueAfter: pausePollInterval(checkpoint.PausedAt, r.now(), ObservationPollInterval)}, nil
+	return ctrl.Result{RequeueAfter: publishingPollInterval(checkpoint.PausedAt, r.now(), ObservationPollInterval)}, nil
 }
 
 // reconcilePublishingPause tracks the background checkpoint upload after the
@@ -823,7 +836,7 @@ func (r *SandboxReconciler) reconcilePublishingPause(ctx context.Context, orches
 		return r.handlePublishingObserveError(ctx, orchestrator, sandbox, checkpoint, err)
 	}
 	if observed == nil {
-		return ctrl.Result{RequeueAfter: pausePollInterval(checkpoint.PausedAt, r.now(), ObservationPollInterval)}, nil
+		return ctrl.Result{RequeueAfter: publishingPollInterval(checkpoint.PausedAt, r.now(), ObservationPollInterval)}, nil
 	}
 	switch observed.Phase {
 	case fastletapi.SnapshotPhaseSucceeded:
@@ -836,7 +849,7 @@ func (r *SandboxReconciler) reconcilePublishingPause(ctx context.Context, orches
 		}
 		return r.handlePublishingCheckpointLoss(ctx, orchestrator, sandbox, checkpoint, message, true)
 	default:
-		return ctrl.Result{RequeueAfter: pausePollInterval(checkpoint.PausedAt, r.now(), ObservationPollInterval)}, nil
+		return ctrl.Result{RequeueAfter: publishingPollInterval(checkpoint.PausedAt, r.now(), ObservationPollInterval)}, nil
 	}
 }
 

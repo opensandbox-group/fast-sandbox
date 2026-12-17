@@ -1069,10 +1069,23 @@ func (m *SandboxManager) SetDraining(req *fastletapi.SetDrainingRequest) (*fastl
 			Recovering:         m.recovering, RuntimeReady: m.runtimeReady,
 		}, nil
 	}()
+	if err == nil && req != nil {
+		m.notifySnapshotPublishDraining(req.Draining)
+	}
 	if len(retryLaunches) > 0 {
 		m.launchBackgroundReapers(retryLaunches)
 	}
 	return resp, err
+}
+
+func (m *SandboxManager) notifySnapshotPublishDraining(draining bool) {
+	if ctrl, ok := m.caps.SnapshotPublishRecovery.(runtimecontract.SnapshotPublishDrainController); ok {
+		ctrl.SetPublishingDraining(draining)
+		return
+	}
+	if ctrl, ok := m.caps.SnapshotPins.(runtimecontract.SnapshotPublishDrainController); ok {
+		ctrl.SetPublishingDraining(draining)
+	}
 }
 
 func (m *SandboxManager) Ready() bool {

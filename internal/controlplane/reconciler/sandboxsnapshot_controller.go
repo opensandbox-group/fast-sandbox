@@ -445,9 +445,8 @@ func (r *SandboxSnapshotReconciler) reconcileDeletion(ctx context.Context, snaps
 		return ctrl.Result{}, nil
 	}
 	if !snapshot.Status.Phase.Terminal() {
-		done, err := r.waitSnapshotTerminal(ctx, snapshot)
-		if err != nil || !done {
-			return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, err
+		if result, done, err := r.ensureSnapshotTerminalForDeletion(ctx, snapshot); !done || err != nil {
+			return result, err
 		}
 	}
 	// projectObservation updates this copy from the successful status write;
@@ -606,6 +605,73 @@ func (r *SandboxSnapshotReconciler) reconcileTerminalTTL(ctx context.Context, sn
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *SandboxSnapshotReconciler) ensureSnapshotTerminalForDeletion(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (ctrl.Result, bool, error) {
+	if err := r.cancelPublishingSnapshotOnDeletion(ctx, snapshot); err != nil {
+		return ctrl.Result{RequeueAfter: SnapshotRetryInterval}, false, err
+	}
+	done, err := r.waitSnapshotTerminal(ctx, snapshot)
+	if err != nil || !done {
+		return ctrl.Result{RequeueAfter: SnapshotObservationPollInterval}, false, err
+	}
+	return ctrl.Result{}, true, nil
+}
+
+// cancelPublishingSnapshotOnDeletion requests cancellation of an in-flight
+// Publishing upload when a SandboxSnapshot is being deleted without retaining
+// its artifact, provided no active consumers depend on status.manifestRef.
+// Callers still wait in waitSnapshotTerminal until the upload goroutine exits
+// before deleting any remote manifest or removing the finalizer.
+func (r *SandboxSnapshotReconciler) cancelPublishingSnapshotOnDeletion(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) error {
+	if snapshot.Status.Phase != apiv1alpha2.SandboxSnapshotPhasePublishing {
+		return nil
+	}
+	if snapshot.Annotations[assignment.AnnotationSnapshotRetainArtifact] == assignment.SnapshotRetainArtifactTrue {
+		return nil
+	}
+	if exceeded, _ := snapshotDeadlineExceeded(snapshot, r.nowTime()); exceeded {
+		return nil
+	}
+	if strings.HasPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix) {
+		if err := r.manifestDeleter().checkActiveConsumersWithID(
+			ctx, snapshot.Namespace, snapshot.Status.ManifestRef, snapshot.Status.SnapshotID, snapshot.Name,
+		); err != nil {
+			if errors.Is(err, ErrSnapshotManifestInUse) {
+				klog.FromContext(ctx).Info("deferring publishing snapshot upload cancellation while active consumers remain",
+					"snapshot", snapshot.Name, "manifestRef", snapshot.Status.ManifestRef, "reason", err.Error())
+				return nil
+			}
+			return err
+		}
+	}
+	var sandbox *apiv1alpha2.Sandbox
+	if !isDetachedPublishingSnapshot(snapshot) {
+		var result *ctrl.Result
+		var err error
+		sandbox, result, err = r.resolveTarget(ctx, snapshot)
+		if err != nil {
+			return err
+		}
+		if result != nil {
+			return nil
+		}
+	}
+	if cancelErr := r.Orchestrator.DeleteSnapshotWithCancel(ctx, snapshot, sandbox, true); cancelErr != nil {
+		if orchestration.IsNotFound(cancelErr) || errors.Is(cancelErr, orchestration.ErrAssignedFastletUnavailable) {
+			return nil
+		}
+		var failure *fastletapi.FastletError
+		if errors.As(cancelErr, &failure) && (failure.Code == fastletapi.ErrorInProgress || failure.Code == fastletapi.ErrorRuntimeUnavailable) {
+			klog.FromContext(ctx).V(2).Info("publishing snapshot upload cancellation deferred; waiting for task",
+				"snapshot", snapshot.Name, "err", cancelErr.Error())
+			return nil
+		}
+		return cancelErr
+	}
+	klog.FromContext(ctx).Info("requested cancellation of in-flight publishing snapshot upload",
+		"snapshot", snapshot.Name, "snapshotID", snapshot.Status.SnapshotID)
+	return nil
 }
 
 // waitSnapshotTerminal reports whether the in-flight task reached a terminal
