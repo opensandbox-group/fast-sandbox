@@ -1211,12 +1211,6 @@ func (m *Manager) setBinding(ctx context.Context, state *sandboxState, handlerNa
 	binding.status.AppliedInputDigest = digest
 	if replayHooks {
 		binding.appliedHooks = make(map[actionapi.LifecycleHook]int64)
-	} else {
-		for _, checkpoint := range state.reachedHooks {
-			if m.subscribes(handlerName, checkpoint.Name) {
-				binding.appliedHooks[checkpoint.Name] = checkpoint.Sequence
-			}
-		}
 	}
 	m.refreshBindingStatusLocked(state, handlerName, binding)
 	state.mu.Unlock()
