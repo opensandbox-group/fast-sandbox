@@ -964,6 +964,9 @@ func (p *ociArtifactProvider) releaseUncheckedMode(ctx context.Context, sandboxI
 			return fmt.Errorf("wait for OCI template delete slot: %w", err)
 		}
 		defer p.releaseDeleteSlot()
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minDeleteExecRemaining {
+			return fmt.Errorf("insufficient remaining budget before fsb-vm delete: %w", context.DeadlineExceeded)
+		}
 	}
 	args := append(p.fsbArgs(ociPlainHTTP()), "delete", sandboxID)
 	output, err := p.runFSBVM(ctx, args, nil)

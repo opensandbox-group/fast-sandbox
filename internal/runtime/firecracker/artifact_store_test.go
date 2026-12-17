@@ -4305,6 +4305,15 @@ func TestOCIArtifactProviderDeleteConcurrencyAndFSBVMMaxProcs(t *testing.T) {
 		close(releaseFirst)
 		require.NoError(t, <-firstDone)
 		assert.Zero(t, len(store.oci.deleteSem))
+
+		// Even with an open slot, skip spawning fsb-vm delete when the remaining
+		// deadline is too short to finish cleanly (avoids mid-flight SIGKILL).
+		tightCtx, tightCancel := context.WithTimeout(context.Background(), minDeleteExecRemaining/2)
+		defer tightCancel()
+		err = store.oci.releaseUnchecked(tightCtx, "sb-del-wait")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(2), calls.Load(), "tight deadline must skip invoking fsb-vm delete")
+		assert.Zero(t, len(store.oci.deleteSem))
 	})
 
 	t.Run("new_fsb_vm_command_pins_gomaxprocs_in_env", func(t *testing.T) {
