@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/resource"
+	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/fastlet/resourceadmission"
@@ -109,6 +110,153 @@ func resourceAwareCandidate(image string) CandidateRequest {
 	request.ResourceMode = apiv1alpha2.SandboxResourceModeResourceAware
 	request.Demand = ResourceDemand{CPU: resource.MustParse("1"), Memory: resource.MustParse("2Gi")}
 	return request
+}
+
+func TestSelectCandidatesTopKMatchesFullRanking(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	request := resourceAwareCandidate("alpine:latest")
+	request.Affinity = FastletAffinity{
+		Mode: AffinityPreferred, FastletName: "fastlet-39", PodUID: "uid-fastlet-39",
+	}
+	for index := 0; index < 40; index++ {
+		id := fmt.Sprintf("fastlet-%02d", index)
+		info := resourceAwareFastlet(id, index%4, fastletapi.AdmissionStateOpen, 1)
+		if index%2 == 0 {
+			info.Images = []string{request.Image}
+		}
+		seedFastlet(t, registry, info)
+	}
+
+	for _, seed := range []string{"", "fastpath-a"} {
+		registry.SetServerSeed(seed)
+		all, err := registry.SelectCandidates(request, 0)
+		require.NoError(t, err)
+		require.Len(t, all, 40)
+		require.Equal(t, FastletID("fastlet-39"), all[0].ID)
+
+		for _, k := range []int{-1, 0, 1, 3, 32, 40, 41} {
+			want := all
+			if k > 0 {
+				want = all[:min(k, len(all))]
+			}
+			// Each call can see a different map order, including a late winner.
+			for range 16 {
+				got, err := registry.SelectCandidates(request, k)
+				require.NoError(t, err)
+				require.Equal(t, want, got, "seed %q, k=%d", seed, k)
+			}
+		}
+
+		for _, eligible := range []int{0, 2, 3} {
+			filtered := request
+			filtered.ExcludedFastlets = make(map[FastletID]struct{})
+			for _, info := range all[eligible:] {
+				filtered.ExcludedFastlets[info.ID] = struct{}{}
+			}
+			want, err := registry.SelectCandidates(filtered, 0)
+			require.NoError(t, err)
+			require.Equal(t, all[:eligible], want)
+			got, err := registry.SelectCandidates(filtered, 3)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+	}
+
+	empty := NewInMemoryRegistry()
+	for _, k := range []int{-1, 0, 1, 3, 32} {
+		got, err := empty.SelectCandidates(request, k)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	}
+}
+
+func TestRankedFastletLess(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		best, next rankedFastlet
+	}{
+		{"preferred affinity before image", rankedFastlet{affinityHit: true}, rankedFastlet{imageHit: true}},
+		{"image before load", rankedFastlet{imageHit: true, loadBucket: 9}, rankedFastlet{loadBucket: 1}},
+		{"load before server order", rankedFastlet{loadBucket: 1, serverOrder: 9}, rankedFastlet{loadBucket: 2, serverOrder: 1}},
+		{"server order before stable order", rankedFastlet{loadBucket: 2, serverOrder: 1, stableOrder: 9}, rankedFastlet{loadBucket: 2, serverOrder: 2, stableOrder: 1}},
+		{"stable order before ID", rankedFastlet{id: "b", serverOrder: 2, stableOrder: 1}, rankedFastlet{id: "a", serverOrder: 2, stableOrder: 2}},
+		{"ID when both hashes tie", rankedFastlet{id: "a", serverOrder: 2, stableOrder: 1}, rankedFastlet{id: "b", serverOrder: 2, stableOrder: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, rankedFastletLess(tc.best, tc.next))
+			require.False(t, rankedFastletLess(tc.next, tc.best))
+			require.False(t, rankedFastletLess(tc.best, tc.best))
+		})
+	}
+}
+
+func TestSelectCandidatesTopKRecordsUntruncatedCounts(t *testing.T) {
+	registry := NewInMemoryRegistry()
+	request := candidate("alpine:latest", "request-a")
+	request.Affinity = FastletAffinity{Mode: AffinityPreferred, FastletName: "preferred"}
+	seedFastlet(t, registry, readyFastlet("preferred", 0, 5))
+	for _, id := range []string{"a", "b", "c", "d"} {
+		seedFastlet(t, registry, readyFastlet(id, 0, 5, request.Image))
+	}
+	stale := readyFastlet("stale", 0, 5, request.Image)
+	stale.LastHeartbeat = registryNow.Add(-2 * DefaultObservationStaleAfter)
+	seedFastlet(t, registry, stale)
+	missing := readyFastlet("missing", 0, 5, request.Image)
+	missing.LastHeartbeat = time.Time{}
+	registry.UpsertPod(missing)
+	draining := readyFastlet("draining", 0, 5, request.Image)
+	draining.Draining = true
+	seedFastlet(t, registry, draining)
+
+	candidateCount := func(state string) (uint64, float64) {
+		registryCandidateCount.WithLabelValues(state)
+		families, err := controllermetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != "fast_sandbox_registry_candidate_count" {
+				continue
+			}
+			for _, metric := range family.Metric {
+				labels := metric.GetLabel()
+				if len(labels) == 1 && labels[0].GetName() == "state" && labels[0].GetValue() == state {
+					histogram := metric.GetHistogram()
+					return histogram.GetSampleCount(), histogram.GetSampleSum()
+				}
+			}
+		}
+		t.Fatalf("candidate count metric for %q not found", state)
+		return 0, 0
+	}
+	watchedCount, watchedSum := candidateCount("watched")
+	eligibleCount, eligibleSum := candidateCount("eligible")
+	const heartbeatMetric = "fast_sandbox_registry_heartbeat_age_seconds"
+	staleLabels := map[string]string{"state": "stale"}
+	missingLabels := map[string]string{"state": "missing"}
+	staleBefore := gatheredHistogramCount(t, heartbeatMetric, staleLabels)
+	missingBefore := gatheredHistogramCount(t, heartbeatMetric, missingLabels)
+	const imageMetric = "fast_sandbox_image_affinity_result_total"
+	const affinityMetric = "fast_sandbox_placement_affinity_result_total"
+	imageMiss := map[string]string{"result": "miss"}
+	preferredHit := map[string]string{"mode": string(AffinityPreferred), "result": "hit"}
+	imageAffinityResult.WithLabelValues("miss")
+	placementAffinityResult.WithLabelValues(string(AffinityPreferred), "hit")
+	imageBefore := gatheredCounterValue(t, imageMetric, imageMiss)
+	preferredBefore := gatheredCounterValue(t, affinityMetric, preferredHit)
+
+	got, err := registry.SelectCandidates(request, 3)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, FastletID("preferred"), got[0].ID)
+	count, sum := candidateCount("watched")
+	require.Equal(t, watchedCount+1, count)
+	require.Equal(t, watchedSum+8, sum)
+	count, sum = candidateCount("eligible")
+	require.Equal(t, eligibleCount+1, count)
+	require.Equal(t, eligibleSum+5, sum)
+	require.Equal(t, staleBefore+1, gatheredHistogramCount(t, heartbeatMetric, staleLabels))
+	require.Equal(t, missingBefore+1, gatheredHistogramCount(t, heartbeatMetric, missingLabels))
+	require.Equal(t, imageBefore+1, gatheredCounterValue(t, imageMetric, imageMiss))
+	require.Equal(t, preferredBefore+1, gatheredCounterValue(t, affinityMetric, preferredHit))
 }
 
 func TestTopKPrefersImageThenLoadAndDoesNotAllocate(t *testing.T) {
@@ -215,7 +363,7 @@ func TestTopKHardFiltersStaleDrainingProfilesAndCapacity(t *testing.T) {
 	for _, info := range []FastletInfo{stale, draining, wrongProfile, full, ready} {
 		seedFastlet(t, registry, info)
 	}
-	selected := registry.TopK(candidate("alpine:latest", "request-a"), 10)
+	selected := registry.TopK(candidate("alpine:latest", "request-a"), 3)
 	require.Len(t, selected, 1)
 	require.Equal(t, FastletID("ready"), selected[0].ID)
 }
@@ -909,6 +1057,7 @@ func TestTopKReturnsDeepCopy(t *testing.T) {
 func TestTopKIsSafeDuringConcurrentRegistryUpdates(t *testing.T) {
 	registry := NewInMemoryRegistry()
 	seedFastlet(t, registry, readyFastlet("fastlet-a", 0, 5, "alpine:latest"))
+	seedFastlet(t, registry, readyFastlet("fastlet-b", 4, 5, "ubuntu:24.04"))
 
 	start := make(chan struct{})
 	var updates sync.WaitGroup
@@ -929,6 +1078,7 @@ func TestTopKIsSafeDuringConcurrentRegistryUpdates(t *testing.T) {
 	for index := 0; index < 200; index++ {
 		selected := registry.TopK(candidate("alpine:latest", "request-a"), 1)
 		require.Len(t, selected, 1)
+		require.Equal(t, FastletID("fastlet-a"), selected[0].ID)
 		selected[0].Images[0] = "caller-mutated"
 	}
 	updates.Wait()
@@ -951,7 +1101,7 @@ func TestTopKResourceAwareDuringConcurrentPressureHeartbeats(t *testing.T) {
 	request := resourceAwareCandidate("alpine:latest")
 	request.Now = registryNow.Add(time.Second)
 	selectedIDs := func() []FastletID {
-		selected := registry.TopK(request, 3)
+		selected := registry.TopK(request, 2)
 		ids := make([]FastletID, len(selected))
 		for index, info := range selected {
 			ids[index] = info.ID
