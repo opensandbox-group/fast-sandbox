@@ -33,6 +33,8 @@ const (
 	defaultMaxPublishingPinnedBytes   = 16 << 30
 	defaultMaxConcurrentPacks         = 2
 	defaultDelayedUploadSoftWatermark = 60
+	defaultMaxConcurrentDeletes       = 16
+	defaultFSBVMMaxProcs              = 4
 	defaultOCIPushRetryInitialBackoff = 2 * time.Second
 	defaultOCIPushRetryMaxBackoff     = 30 * time.Second
 	defaultDetachedPublishTimeout     = 6 * time.Hour

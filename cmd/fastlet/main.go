@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,8 +48,9 @@ import (
 )
 
 const (
-	networkStopTimeout = 15 * time.Second
-	tracingStopTimeout = 5 * time.Second
+	networkStopTimeout     = 15 * time.Second
+	tracingStopTimeout     = 5 * time.Second
+	defaultFastletMaxProcs = 16
 )
 
 type cleanupEntry struct {
@@ -167,6 +169,9 @@ func main() {
 		klog.Flush()
 		os.Exit(1)
 	}
+	if effective, previous, capped := boundFastletGOMAXPROCS(os.Getenv("GOMAXPROCS"), runtime.GOMAXPROCS(0), runtime.GOMAXPROCS); capped {
+		klog.InfoS("bounded fastlet GOMAXPROCS", "gomaxprocs", effective, "previous", previous)
+	}
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	exitCode := 0
 	if err := run(sigCtx); err != nil {
@@ -226,7 +231,7 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 
 	logger.Info("fastlet starting",
 		"podName", podName, "podIP", podIP, "nodeName", nodeName, "namespace", namespace,
-		"capacity", capacityFromEnvironment(), "runtime", runtimeName,
+		"capacity", capacityFromEnvironment(), "gomaxprocs", runtime.GOMAXPROCS(0), "runtime", runtimeName,
 		"profileHash", runtimeProfile.ProfileHash, "socket", runtimeSocket, "settingsDir", startup.settingsDir)
 
 	boundedRootfsBoot := resourceAdmission != nil && resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion
@@ -777,11 +782,25 @@ func configureRuntimeCgroups(
 	if err := manager.RegisterMetrics(prometheus.DefaultRegisterer); err != nil {
 		return nil, err
 	}
+	podPIDs, aggregatePIDs := manager.PIDsBudget()
 	klog.InfoS("bounded Sandbox runtime cgroup prepared",
 		"path", manager.AggregatePath(),
 		"cpu", settings.SandboxRuntimeBudget.CPU.String(),
-		"memory", settings.SandboxRuntimeBudget.Memory.String())
+		"memory", settings.SandboxRuntimeBudget.Memory.String(),
+		"podPIDsMax", podPIDs,
+		"aggregatePIDsMax", aggregatePIDs)
 	return manager, nil
+}
+
+// boundFastletGOMAXPROCS caps Go's container-aware GOMAXPROCS on high-core
+// ResourceAware nodes where the Fastlet container carries the full node CPU
+// envelope for scheduling. Explicit GOMAXPROCS overrides are always respected.
+func boundFastletGOMAXPROCS(envValue string, current int, set func(int) int) (effective, previous int, capped bool) {
+	if strings.TrimSpace(envValue) != "" || current <= defaultFastletMaxProcs {
+		return current, current, false
+	}
+	set(defaultFastletMaxProcs)
+	return defaultFastletMaxProcs, current, true
 }
 
 // tuneNeighborGCThresholds raises the neighbour cache GC thresholds so a

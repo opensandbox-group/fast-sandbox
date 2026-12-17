@@ -4196,3 +4196,120 @@ func TestArtifactStoreOCIBoundsConcurrentUploads(t *testing.T) {
 		assert.Zero(t, len(store.oci.uploadSem))
 	})
 }
+
+func TestOCIArtifactProviderDeleteConcurrencyAndFSBVMMaxProcs(t *testing.T) {
+	t.Run("release_unchecked_bounds_concurrent_fsb_vm_deletes", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		assert.Equal(t, defaultMaxConcurrentDeletes, cap(h.newStore().oci.deleteSem))
+
+		const maxConcurrent = 2
+		const totalDeletes = 6
+
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var totalCalls atomic.Int32
+		entered := make(chan struct{}, totalDeletes)
+		release := make(chan struct{})
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentDeletes = maxConcurrent
+			cfg.RunFSBVM = func(_ context.Context, _ []string, _ []byte) ([]byte, error) {
+				cur := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				totalCalls.Add(1)
+				entered <- struct{}{}
+				<-release
+				return nil, nil
+			}
+		})
+
+		ids := make([]string, totalDeletes)
+		for i := range totalDeletes {
+			ids[i] = fmt.Sprintf("sb-del-bound-%d", i)
+			require.NoError(t, os.MkdirAll(store.oci.sandboxHome(ids[i]), 0o755))
+		}
+
+		errs := make([]error, totalDeletes)
+		var wg sync.WaitGroup
+		for i := range totalDeletes {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = store.oci.releaseUnchecked(context.Background(), ids[idx])
+			}(i)
+		}
+
+		for range maxConcurrent {
+			<-entered
+		}
+		select {
+		case <-entered:
+			t.Fatal("more than MaxConcurrentDeletes entered fsb-vm delete concurrently")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		wg.Wait()
+
+		for i := range totalDeletes {
+			require.NoError(t, errs[i], "delete %d failed", i)
+		}
+		assert.Equal(t, int32(totalDeletes), totalCalls.Load())
+		assert.Equal(t, int32(maxConcurrent), maxInFlight.Load())
+		assert.Zero(t, len(store.oci.deleteSem), "all delete slots must be released")
+	})
+
+	t.Run("release_unchecked_cancels_while_waiting_for_slot", func(t *testing.T) {
+		h := newArtifactStoreTestHarness(t)
+		enteredFirst := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var calls atomic.Int32
+
+		store := h.newStore(func(cfg *ArtifactStoreConfig) {
+			cfg.MaxConcurrentDeletes = 1
+			cfg.RunFSBVM = func(_ context.Context, _ []string, _ []byte) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(enteredFirst)
+					<-releaseFirst
+				}
+				return nil, nil
+			}
+		})
+		require.NoError(t, os.MkdirAll(store.oci.sandboxHome("sb-del-hold"), 0o755))
+		require.NoError(t, os.MkdirAll(store.oci.sandboxHome("sb-del-wait"), 0o755))
+
+		firstDone := make(chan error, 1)
+		go func() {
+			firstDone <- store.oci.releaseUnchecked(context.Background(), "sb-del-hold")
+		}()
+		<-enteredFirst
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := store.oci.releaseUnchecked(waitCtx, "sb-del-wait")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(1), calls.Load(), "canceled waiter must not invoke fsb-vm delete")
+
+		close(releaseFirst)
+		require.NoError(t, <-firstDone)
+		assert.Zero(t, len(store.oci.deleteSem))
+	})
+
+	t.Run("new_fsb_vm_command_pins_gomaxprocs_in_env", func(t *testing.T) {
+		t.Setenv("GOMAXPROCS", "168")
+		cmd := newFSBVMCommand(context.Background(), []string{"delete", "sb-1"})
+		var found []string
+		for _, entry := range cmd.Env {
+			if strings.HasPrefix(entry, "GOMAXPROCS=") {
+				found = append(found, entry)
+			}
+		}
+		assert.Equal(t, []string{"GOMAXPROCS=4"}, found)
+	})
+}

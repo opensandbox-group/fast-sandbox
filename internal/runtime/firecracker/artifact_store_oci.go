@@ -166,6 +166,11 @@ type ociArtifactProvider struct {
 	// provisional PauseSandbox calls do not thrash CPU/IO or exhaust StateRoot.
 	packSem chan struct{}
 
+	// deleteSem bounds concurrent fsb-vm delete executions so burst sandbox
+	// teardowns cannot flood the Fastlet container cgroup with short-lived Go
+	// subprocesses or overwhelm overlaybd-ublkd.
+	deleteSem chan struct{}
+
 	publishingMu          sync.Mutex
 	publishingTasks       int
 	publishingPinnedBytes int64
@@ -220,12 +225,14 @@ func newOCIArtifactProvider(parent *ArtifactStore) *ociArtifactProvider {
 		configuredUploads = parent.cfg.MaxConcurrentOCIUploads
 	}
 	maxPacks := resolveMaxConcurrentPacks(parent)
+	maxDeletes := resolveMaxConcurrentDeletes(parent)
 	return &ociArtifactProvider{
 		parent:             parent,
 		attachments:        make(map[string]ociTrackedAttachment),
 		cachePinSem:        make(chan struct{}, 1),
 		uploadSem:          make(chan struct{}, resolveMaxConcurrentOCIUploads(configuredUploads)),
 		packSem:            make(chan struct{}, maxPacks),
+		deleteSem:          make(chan struct{}, maxDeletes),
 		pendingPublishes:   make(map[string]*pendingOCIPublish),
 		recoveredPublishes: make(map[string]*recoveredOCIPublish),
 		retainedPins:       make(map[string]retainedPublishingPin),
@@ -246,11 +253,39 @@ func resolveMaxConcurrentPacks(parent *ArtifactStore) int {
 	return defaultMaxConcurrentPacks
 }
 
+func resolveMaxConcurrentDeletes(parent *ArtifactStore) int {
+	if parent != nil && parent.cfg.MaxConcurrentDeletes > 0 {
+		return parent.cfg.MaxConcurrentDeletes
+	}
+	return defaultMaxConcurrentDeletes
+}
+
+func withEnvOverride(base []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
+}
+
+// newFSBVMCommand pins GOMAXPROCS in the child environment before exec so Go's
+// runtime.schedinit never sizes fsb-vm to the Fastlet container's full host CPU
+// envelope on high-core ResourceAware nodes.
+func newFSBVMCommand(ctx context.Context, args []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "fsb-vm", args...)
+	cmd.Env = withEnvOverride(os.Environ(), "GOMAXPROCS", strconv.Itoa(defaultFSBVMMaxProcs))
+	return cmd
+}
+
 func (p *ociArtifactProvider) runFSBVM(ctx context.Context, args []string, stdin []byte) ([]byte, error) {
 	if p.parent.cfg.RunFSBVM != nil {
 		return p.parent.cfg.RunFSBVM(ctx, args, stdin)
 	}
-	cmd := exec.CommandContext(ctx, "fsb-vm", args...)
+	cmd := newFSBVMCommand(ctx, args)
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -883,6 +918,25 @@ func (p *ociArtifactProvider) forgetTrackedAttachment(sandboxID string, identity
 // failed create cannot compound multiple 90s ublkd dial retry budgets.
 const ociRollbackTimeout = 30 * time.Second
 
+func (p *ociArtifactProvider) acquireDeleteSlot(ctx context.Context) error {
+	if p.deleteSem == nil {
+		return nil
+	}
+	select {
+	case p.deleteSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *ociArtifactProvider) releaseDeleteSlot() {
+	if p.deleteSem == nil {
+		return
+	}
+	<-p.deleteSem
+}
+
 func (p *ociArtifactProvider) releaseUnchecked(ctx context.Context, sandboxID string) error {
 	home := p.sandboxHome(sandboxID)
 	if _, err := os.Stat(home); errors.Is(err, os.ErrNotExist) {
@@ -890,6 +944,10 @@ func (p *ociArtifactProvider) releaseUnchecked(ctx context.Context, sandboxID st
 	} else if err != nil {
 		return fmt.Errorf("stat OCI sandbox home %q: %w", home, err)
 	}
+	if err := p.acquireDeleteSlot(ctx); err != nil {
+		return fmt.Errorf("wait for OCI template delete slot: %w", err)
+	}
+	defer p.releaseDeleteSlot()
 	args := append(p.fsbArgs(ociPlainHTTP()), "delete", sandboxID)
 	output, err := p.runFSBVM(ctx, args, nil)
 	if err != nil {

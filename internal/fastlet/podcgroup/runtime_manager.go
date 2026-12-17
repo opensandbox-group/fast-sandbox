@@ -15,7 +15,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-const cpuPeriodMicros int64 = 100_000
+const (
+	cpuPeriodMicros int64 = 100_000
+	cgroupLimitMax        = "max"
+	// DefaultInfraPIDsReserve keeps Pod PID headroom available for sibling
+	// infrastructure containers (fastlet, fastlet-proxy, egress, pause) when the
+	// Pod cgroup enforces a finite pids.max.
+	DefaultInfraPIDsReserve int64 = 2048
+)
 
 // RuntimeBudget is the aggregate physical budget available to Sandbox
 // runtimes below one Fastlet Pod. Fastlet overhead is deliberately excluded.
@@ -43,9 +50,11 @@ type RuntimeManager struct {
 	layout Layout
 	budget RuntimeBudget
 
-	mu       sync.Mutex
-	prepared bool
-	leaves   map[string]string
+	mu                 sync.Mutex
+	prepared           bool
+	leaves             map[string]string
+	podPIDsLimit       int64
+	aggregatePIDsLimit int64
 }
 
 // NewRuntimeManager discovers the current Fastlet Pod and prepares a manager
@@ -89,6 +98,20 @@ func (m *RuntimeManager) Prepare() error {
 	if err := writeMemoryLimit(aggregatePath, m.budget.Memory); err != nil {
 		return fmt.Errorf("apply aggregate Sandbox memory budget: %w", err)
 	}
+	podPIDsLimit, hasPIDsLimit, err := readPodPIDsLimit(podPath)
+	if err != nil {
+		return fmt.Errorf("inspect Pod cgroup PIDs limit: %w", err)
+	}
+	var aggregatePIDsLimit int64
+	if hasPIDsLimit {
+		aggregatePIDsLimit, err = resolveAggregatePIDsLimit(podPIDsLimit)
+		if err != nil {
+			return fmt.Errorf("resolve aggregate Sandbox PIDs budget: %w", err)
+		}
+		if err := writeControl(aggregatePath, "pids.max", strconv.FormatInt(aggregatePIDsLimit, 10)); err != nil {
+			return fmt.Errorf("apply aggregate Sandbox PIDs budget: %w", err)
+		}
+	}
 	if err := disableSwap(aggregatePath, "/proc/swaps"); err != nil {
 		return fmt.Errorf("disable aggregate Sandbox swap: %w", err)
 	}
@@ -98,8 +121,21 @@ func (m *RuntimeManager) Prepare() error {
 	if err := enableV2Controllers(aggregatePath); err != nil {
 		return fmt.Errorf("enable Sandbox leaf controllers: %w", err)
 	}
+	m.podPIDsLimit = podPIDsLimit
+	m.aggregatePIDsLimit = aggregatePIDsLimit
 	m.prepared = true
 	return nil
+}
+
+// PIDsBudget returns the Pod pids.max discovered during Prepare and the
+// aggregate pids.max applied to fast-sandbox. Zeros indicate an unbounded Pod.
+func (m *RuntimeManager) PIDsBudget() (podLimit, aggregateLimit int64) {
+	if m == nil {
+		return 0, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.podPIDsLimit, m.aggregatePIDsLimit
 }
 
 // AggregatePath is the host-visible cgroup path below the cgroup v2 mount.
@@ -162,7 +198,7 @@ func (m *RuntimeManager) EnsureSandbox(sandboxID string, limits SandboxLimits) (
 	if err := writeControl(path, "cpu.weight", strconv.FormatInt(cpuWeight(limits.CPURequest), 10)); err != nil {
 		return "", fmt.Errorf("apply Sandbox CPU weight: %w", err)
 	}
-	if err := writeControl(path, "memory.max", "max"); err != nil {
+	if err := writeControl(path, "memory.max", cgroupLimitMax); err != nil {
 		return "", fmt.Errorf("set shared Sandbox memory policy: %w", err)
 	}
 	if err := writeControl(path, "pids.max", strconv.FormatInt(limits.PIDs, 10)); err != nil {
@@ -339,6 +375,37 @@ func writeMemoryLimit(path string, quantity resource.Quantity) error {
 		return errors.New("memory quantity must be greater than zero")
 	}
 	return writeControl(path, "memory.max", strconv.FormatInt(value, 10))
+}
+
+func readPodPIDsLimit(podPath string) (int64, bool, error) {
+	controlPath := filepath.Join(podPath, "pids.max")
+	data, err := os.ReadFile(controlPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("read %q: %w", controlPath, err)
+	}
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == cgroupLimitMax {
+		return 0, false, nil
+	}
+	value, parseErr := strconv.ParseInt(raw, 10, 64)
+	if parseErr != nil || value <= 0 {
+		return 0, false, fmt.Errorf("parse %q value %q", controlPath, raw)
+	}
+	return value, true, nil
+}
+
+func resolveAggregatePIDsLimit(podPIDsMax int64) (int64, error) {
+	if podPIDsMax <= 1 {
+		return 0, fmt.Errorf("Pod pids.max %d leaves no headroom for Sandbox runtimes", podPIDsMax)
+	}
+	reserve := min(DefaultInfraPIDsReserve, podPIDsMax/4)
+	if reserve < 1 {
+		reserve = 1
+	}
+	return podPIDsMax - reserve, nil
 }
 
 func writeControl(path, name, value string) error {
