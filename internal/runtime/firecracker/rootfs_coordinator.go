@@ -274,7 +274,7 @@ func marshalRootfsSnapshotManifest(source []byte, manifest artifacts.VMManifest,
 		return nil, err
 	}
 	document["platform"] = raw
-	if err := setSnapshotKernelDigest(document, manifest.Kernel.SHA256); err != nil {
+	if err := setSnapshotKernelProvenance(document, manifest.Kernel.SHA256, manifest.Kernel.Cmdline); err != nil {
 		return nil, err
 	}
 	delete(document, "memorySnapshot")
@@ -406,6 +406,14 @@ func validateCaptureHelper(expected *artifacts.VMGuestControl, actual guestcontr
 }
 
 func recordRootfsBootMetadata(manifest *artifacts.VMManifest, state *SandboxState, helperVersion string) error {
+	// A mutable source tag may now select a different transport and kernel command line.
+	var cmdline string
+	if state.Direct != nil && state.Direct.Prepared != nil {
+		cmdline = state.Direct.Prepared.Boot.KernelCmdline
+	}
+	if cmdline == "" && manifest.Machine.PCIEnabled != state.BootPCIEnabled {
+		return errors.New("source PCI setting differs from the running VM and its boot kernel command line is missing")
+	}
 	if state.Config.Desired.RootfsBootDigest != "" {
 		if state.BootMachine == nil {
 			return errors.New("missing actual rootfs boot machine")
@@ -413,6 +421,9 @@ func recordRootfsBootMetadata(manifest *artifacts.VMManifest, state *SandboxStat
 		manifest.Machine.VCPUCount, manifest.Machine.MemoryMiB = state.BootMachine.VCPUCount, state.BootMachine.MemoryMiB
 	}
 	manifest.Machine.PCIEnabled = state.BootPCIEnabled
+	if cmdline != "" {
+		manifest.Kernel.Cmdline = cmdline
+	}
 	manifest.Kernel.SHA256 = state.BootKernelSHA256
 	manifest.GuestControl.HelperVersion = helperVersion
 	return nil

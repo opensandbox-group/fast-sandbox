@@ -136,15 +136,32 @@ func TestRootfsSnapshotPreservesExtensionsAndDropsMemory(t *testing.T) {
 }
 
 func TestNativeRootfsSnapshotUsesBootPCIEnabled(t *testing.T) {
+	const (
+		mmioArgs = "console=ttyS0 pci=off root=/dev/vda rw"
+		pciArgs  = "console=ttyS0 root=/dev/vda rw"
+	)
 	for _, tc := range []struct {
-		name string
-		pci  bool
-	}{{"MMIO", false}, {"PCI", true}} {
+		name      string
+		sourcePCI bool
+		bootPCI   bool
+		bootArgs  string
+		wantErr   bool
+	}{
+		{name: "MMIO boot after tag moves to PCI", sourcePCI: true, bootArgs: mmioArgs},
+		{name: "PCI boot after tag moves to MMIO", bootPCI: true, bootArgs: pciArgs},
+		{name: "PCI boot with different source arguments", sourcePCI: true, bootPCI: true, bootArgs: pciArgs + " init=/init"},
+		{name: "legacy MMIO boot after tag moves to PCI", sourcePCI: true, wantErr: true},
+		{name: "legacy PCI boot after tag moves to MMIO", bootPCI: true, wantErr: true},
+		{name: "legacy MMIO boot with unchanged transport"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMetadataTestVMManifest()
-			m.Machine.PCIEnabled = !tc.pci
+			m.Machine.PCIEnabled = tc.sourcePCI
 			m.Platform = &artifacts.VMPlatform{SnapshotMode: "rootfsOnly"}
-			m.Kernel.Cmdline = "root=/dev/vda rw"
+			m.Kernel.Cmdline = mmioArgs
+			if tc.sourcePCI {
+				m.Kernel.Cmdline = pciArgs
+			}
 			m.Kernel.SHA256 = strings.Repeat("c", 64)
 			m.GuestControl = &artifacts.VMGuestControl{Protocol: guestcontrol.Protocol, Transport: "vsock", Port: 1234, HelperVersion: "v1"}
 			delete(m.Files, vmstateSnapshotName)
@@ -152,13 +169,26 @@ func TestNativeRootfsSnapshotUsesBootPCIEnabled(t *testing.T) {
 			source, err := artifacts.MarshalVMManifest(m)
 			require.NoError(t, err)
 
-			state := &SandboxState{BootPCIEnabled: tc.pci, BootKernelSHA256: m.Kernel.SHA256}
-			require.NoError(t, recordRootfsBootMetadata(&m, state, m.GuestControl.HelperVersion))
+			state := &SandboxState{BootPCIEnabled: tc.bootPCI, BootKernelSHA256: m.Kernel.SHA256}
+			wantArgs := m.Kernel.Cmdline
+			if tc.bootArgs != "" {
+				wantArgs = tc.bootArgs
+				state.Direct = &directInstanceEnvelope{Prepared: &directvm.PreparedBoot{
+					Boot: directvm.BootParameters{KernelCmdline: tc.bootArgs},
+				}}
+			}
+			err = recordRootfsBootMetadata(&m, state, m.GuestControl.HelperVersion)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "kernel command line")
+				return
+			}
+			require.NoError(t, err)
 			raw, err := marshalRootfsSnapshotManifest(source, m, state.Config.Limits)
 			require.NoError(t, err)
 			snapshot, err := artifacts.DecodeVMManifest(raw)
 			require.NoError(t, err)
-			require.Equal(t, tc.pci, snapshot.Machine.PCIEnabled)
+			require.Equal(t, tc.bootPCI, snapshot.Machine.PCIEnabled)
+			require.Equal(t, wantArgs, snapshot.Kernel.Cmdline)
 		})
 	}
 }
@@ -342,11 +372,12 @@ func TestRootfsCaptureChecksActualHelperImplementation(t *testing.T) {
 
 func TestRootfsKernelProvenancePreservesExtensions(t *testing.T) {
 	document := map[string]json.RawMessage{"kernel": json.RawMessage(`{"version":"6.1","sha256":"old","future":{"keep":true}}`)}
-	require.NoError(t, setSnapshotKernelDigest(document, strings.Repeat("b", 64)))
+	require.NoError(t, setSnapshotKernelProvenance(document, strings.Repeat("b", 64), "pci=off root=/dev/vda rw"))
 	require.Contains(t, string(document["kernel"]), `"future":{"keep":true}`)
 	require.Contains(t, string(document["kernel"]), strings.Repeat("b", 64))
-	require.NoError(t, setSnapshotKernelDigest(document, ""))
+	require.NoError(t, setSnapshotKernelProvenance(document, "", ""))
 	require.NotContains(t, string(document["kernel"]), `"sha256"`)
+	require.Contains(t, string(document["kernel"]), `"cmdline":"pci=off root=/dev/vda rw"`)
 }
 
 func qualificationSourcesFixture(t *testing.T) rootfsQualificationSources {
