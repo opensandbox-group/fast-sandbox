@@ -4298,6 +4298,10 @@ func TestOCIArtifactProviderDeleteConcurrencyAndFSBVMMaxProcs(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Equal(t, int32(1), calls.Load(), "canceled waiter must not invoke fsb-vm delete")
 
+		require.NoError(t, store.oci.releaseUncheckedRollback(context.Background(), "sb-del-wait"),
+			"create-failure rollback must bypass saturated deleteSem")
+		assert.Equal(t, int32(2), calls.Load())
+
 		close(releaseFirst)
 		require.NoError(t, <-firstDone)
 		assert.Zero(t, len(store.oci.deleteSem))

@@ -464,7 +464,7 @@ func (p *ociArtifactProvider) attach(
 	defer func() {
 		if resultErr != nil {
 			rollbackCtx, cancel := context.WithTimeout(context.Background(), ociRollbackTimeout)
-			resultErr = errors.Join(resultErr, p.releaseUnchecked(rollbackCtx, sandboxID))
+			resultErr = errors.Join(resultErr, p.releaseUncheckedRollback(rollbackCtx, sandboxID))
 			cancel()
 		}
 	}()
@@ -554,7 +554,7 @@ func (p *ociArtifactProvider) prepare(
 			return
 		}
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), ociRollbackTimeout)
-		releaseErr := p.releaseUnchecked(rollbackCtx, id)
+		releaseErr := p.releaseUncheckedRollback(rollbackCtx, id)
 		cancel()
 		if releaseErr == nil {
 			releaseErr = p.removeAttemptFence(attempt.Identity)
@@ -943,16 +943,28 @@ func (p *ociArtifactProvider) releaseDeleteSlot() {
 }
 
 func (p *ociArtifactProvider) releaseUnchecked(ctx context.Context, sandboxID string) error {
+	return p.releaseUncheckedMode(ctx, sandboxID, true)
+}
+
+// releaseUncheckedRollback bypasses deleteSem so a create-failure rollback
+// under ociRollbackTimeout cannot be starved behind a burst teardown queue.
+func (p *ociArtifactProvider) releaseUncheckedRollback(ctx context.Context, sandboxID string) error {
+	return p.releaseUncheckedMode(ctx, sandboxID, false)
+}
+
+func (p *ociArtifactProvider) releaseUncheckedMode(ctx context.Context, sandboxID string, throttle bool) error {
 	home := p.sandboxHome(sandboxID)
 	if _, err := os.Stat(home); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("stat OCI sandbox home %q: %w", home, err)
 	}
-	if err := p.acquireDeleteSlot(ctx); err != nil {
-		return fmt.Errorf("wait for OCI template delete slot: %w", err)
+	if throttle {
+		if err := p.acquireDeleteSlot(ctx); err != nil {
+			return fmt.Errorf("wait for OCI template delete slot: %w", err)
+		}
+		defer p.releaseDeleteSlot()
 	}
-	defer p.releaseDeleteSlot()
 	args := append(p.fsbArgs(ociPlainHTTP()), "delete", sandboxID)
 	output, err := p.runFSBVM(ctx, args, nil)
 	if err != nil {

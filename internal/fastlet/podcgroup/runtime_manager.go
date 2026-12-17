@@ -111,6 +111,8 @@ func (m *RuntimeManager) Prepare() error {
 		if err := writeControl(aggregatePath, "pids.max", strconv.FormatInt(aggregatePIDsLimit, 10)); err != nil {
 			return fmt.Errorf("apply aggregate Sandbox PIDs budget: %w", err)
 		}
+	} else if err := writeOptionalControl(aggregatePath, "pids.max", cgroupLimitMax); err != nil {
+		return fmt.Errorf("reset aggregate Sandbox PIDs budget: %w", err)
 	}
 	if err := disableSwap(aggregatePath, "/proc/swaps"); err != nil {
 		return fmt.Errorf("disable aggregate Sandbox swap: %w", err)

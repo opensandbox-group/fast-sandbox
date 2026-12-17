@@ -95,7 +95,7 @@ func TestRuntimeManagerRejectsMissingControllersAndCgroupV1(t *testing.T) {
 }
 
 func TestRuntimeManagerAggregatePIDsBudgetPolicies(t *testing.T) {
-	t.Run("unbounded pod leaves aggregate pids.max untouched", func(t *testing.T) {
+	t.Run("unbounded pod resets prior aggregate pids.max to max", func(t *testing.T) {
 		root := t.TempDir()
 		podPath := filepath.Join(root, "kubepods", "pod"+testPodUID)
 		aggregatePath := filepath.Join(podPath, "fast-sandbox")
@@ -103,7 +103,7 @@ func TestRuntimeManagerAggregatePIDsBudgetPolicies(t *testing.T) {
 		prepareFakeV2Controls(t, podPath)
 		prepareFakeV2Controls(t, aggregatePath)
 		require.NoError(t, os.WriteFile(filepath.Join(podPath, "pids.max"), []byte("max\n"), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(aggregatePath, "pids.max"), []byte("max\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(aggregatePath, "pids.max"), []byte("14336\n"), 0o600))
 
 		manager, err := NewRuntimeManager(root, testPodUID, RuntimeBudget{
 			CPU: resource.MustParse("2"), Memory: resource.MustParse("1Gi"),
