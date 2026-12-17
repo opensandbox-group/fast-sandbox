@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -497,7 +496,7 @@ func reclaimCheckpointBlobsWith(
 	if runFSBVM != nil {
 		output, err = runFSBVM(ctx, args, nil)
 	} else {
-		output, err = exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
+		output, err = newFSBVMCommand(ctx, args).CombinedOutput()
 	}
 	if err != nil {
 		return fmt.Errorf("reclaim checkpoint blobs: %w: %s", err, output)

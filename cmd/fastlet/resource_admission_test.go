@@ -71,4 +71,13 @@ func TestBoundFastletGOMAXPROCS(t *testing.T) {
 	require.Equal(t, 32, effective)
 	require.Equal(t, 32, previous)
 	require.Zero(t, applied)
+
+	for _, invalid := range []string{"0", "-1", "abc"} {
+		applied = 0
+		effective, previous, capped = boundFastletGOMAXPROCS(invalid, 168, set)
+		require.True(t, capped, "invalid GOMAXPROCS %q must not bypass cap", invalid)
+		require.Equal(t, defaultFastletMaxProcs, effective)
+		require.Equal(t, 168, previous)
+		require.Equal(t, defaultFastletMaxProcs, applied)
+	}
 }
