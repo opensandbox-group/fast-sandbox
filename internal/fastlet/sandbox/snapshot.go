@@ -703,7 +703,7 @@ func (m *SandboxManager) DeleteSnapshot(ctx context.Context, req *fastletapi.Del
 		return &fastletapi.DeleteSnapshotResponse{Error: failure}, failure
 	}
 	if found && !fastletapi.SnapshotPhaseTerminal(task.phase) {
-		if req.CancelPublishing && task.kind == fastletapi.SnapshotKindCheckpoint && task.phase == fastletapi.SnapshotPhasePublishing {
+		if req.CancelPublishing && task.phase == fastletapi.SnapshotPhasePublishing {
 			cancel := task.cancelUpload
 			m.mu.Unlock()
 			if cancel != nil {

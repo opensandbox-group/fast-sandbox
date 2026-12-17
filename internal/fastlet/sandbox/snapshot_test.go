@@ -801,7 +801,7 @@ func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testin
 		require.NoError(t, <-done)
 	})
 
-	t.Run("rejects-publishing-template", func(t *testing.T) {
+	t.Run("cancels-publishing-template", func(t *testing.T) {
 		runtime := newSnapshotRuntime()
 		runtime.block = make(chan struct{})
 		runtime.blockBeforePublishing = true
@@ -817,19 +817,30 @@ func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testin
 		require.NoError(t, err)
 		require.Equal(t, fastletapi.SnapshotPhasePublishing, resp.Snapshot.Phase)
 
+		// Without CancelPublishing, deletion still waits for terminal.
 		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
 			Identity:         snapshotIdentityFor("tpl-publishing"),
-			CancelPublishing: true,
+			CancelPublishing: false,
 		})
 		var failure *fastletapi.FastletError
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, fastletapi.ErrorInProgress, failure.Code)
+
+		// With CancelPublishing=true, the background template upload is canceled.
+		_, err = manager.DeleteSnapshot(t.Context(), &fastletapi.DeleteSnapshotRequest{
+			Identity:         snapshotIdentityFor("tpl-publishing"),
+			CancelPublishing: true,
+		})
+		require.NoError(t, err)
 		select {
 		case <-runtime.ctxCanceled:
-			t.Fatal("Publishing template snapshot must never be canceled by CancelPublishing")
-		case <-time.After(30 * time.Millisecond):
+		case <-time.After(2 * time.Second):
+			t.Fatal("Publishing template upload context was not canceled")
 		}
-		close(runtime.block)
+		require.Eventually(t, func() bool {
+			inspected, inspectErr := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshotIdentityFor("tpl-publishing")})
+			return inspectErr == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhaseFailed && !inspected.Snapshot.LocalConsumable
+		}, 2*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("cancels-publishing-checkpoint", func(t *testing.T) {
@@ -875,6 +886,38 @@ func TestDeleteSnapshotCancelPublishingOnlyCancelsPublishingCheckpoint(t *testin
 			return inspectErr == nil && inspected.Snapshot.Phase == fastletapi.SnapshotPhaseFailed && !inspected.Snapshot.LocalConsumable
 		}, 2*time.Second, 10*time.Millisecond)
 	})
+}
+
+type drainNotifierPinRuntime struct {
+	*snapshotRuntime
+	mu           sync.Mutex
+	drainHistory []bool
+}
+
+func (r *drainNotifierPinRuntime) HasRetainedPublishingPin(string) bool { return false }
+
+func (r *drainNotifierPinRuntime) SetPublishingDraining(draining bool) {
+	r.mu.Lock()
+	r.drainHistory = append(r.drainHistory, draining)
+	r.mu.Unlock()
+}
+
+func TestSetDrainingNotifiesSnapshotPublishDrainController(t *testing.T) {
+	rt := &drainNotifierPinRuntime{snapshotRuntime: newSnapshotRuntime()}
+	manager := newSnapshotManager(t, rt)
+
+	_, err := manager.SetDraining(&fastletapi.SetDrainingRequest{
+		Draining: true, DrainID: "drain-notify-1", FastletPodUID: "pod-a",
+	})
+	require.NoError(t, err)
+	_, err = manager.SetDraining(&fastletapi.SetDrainingRequest{
+		Draining: false, DrainID: "drain-notify-1", FastletPodUID: "pod-a",
+	})
+	require.NoError(t, err)
+
+	rt.mu.Lock()
+	require.Equal(t, []bool{true, false}, rt.drainHistory)
+	rt.mu.Unlock()
 }
 
 func TestEarlyReleasedCheckpointDetachesFromWorkerTimeoutAndReportsDrainTasks(t *testing.T) {

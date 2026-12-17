@@ -168,17 +168,19 @@ type ArtifactStoreConfig struct {
 	OnImageNotReady func(ctx context.Context, reference string, restore *fastletapi.RestoreSpec)
 	OnSpillFreed    func()
 
-	MaxPublishingTasks        int
-	MaxConcurrentOCIUploads   int
-	MaxConcurrentPacks        int
-	MaxPublishingPinBytes     int64
-	OCIPushRetryInitial       time.Duration
-	OCIPushRetryMax           time.Duration
-	OCIPublishMaxDuration     time.Duration
-	PostPublishPinTTL         time.Duration
-	NativePublishRetryInitial time.Duration
-	NativePublishRetryMax     time.Duration
-	NativePublishMaxDuration  time.Duration
+	MaxPublishingTasks                   int
+	MaxConcurrentOCIUploads              int
+	MaxConcurrentPacks                   int
+	MaxPublishingPinBytes                int64
+	OCICheckpointUploadDelay             time.Duration
+	OCIDelayedUploadSoftWatermarkPercent int
+	OCIPushRetryInitial                  time.Duration
+	OCIPushRetryMax                      time.Duration
+	OCIPublishMaxDuration                time.Duration
+	PostPublishPinTTL                    time.Duration
+	NativePublishRetryInitial            time.Duration
+	NativePublishRetryMax                time.Duration
+	NativePublishMaxDuration             time.Duration
 }
 
 // ArtifactStore unifies Firecracker's native host-cached artifacts and
@@ -509,6 +511,13 @@ func (s *ArtifactStore) DeleteSnapshotStaging(ctx context.Context, snapshotID st
 // snapshotID are still held on disk.
 func (s *ArtifactStore) HasRetainedPublishingPin(snapshotID string) bool {
 	return s.oci.hasRetainedPin(snapshotID)
+}
+
+// SetPublishingDraining updates the Fastlet drain state for delayed OCI
+// checkpoint uploads. Entering draining immediately flushes any checkpoints
+// waiting in the upload grace window and bypasses the window for new pauses.
+func (s *ArtifactStore) SetPublishingDraining(draining bool) {
+	s.oci.setDraining(draining)
 }
 
 // RecoverPublishingTasks scans this Pod's snapshot staging directory and

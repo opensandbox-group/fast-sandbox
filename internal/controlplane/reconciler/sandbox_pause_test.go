@@ -2886,3 +2886,15 @@ func TestMarkCheckpointPublishLostResolvesActiveRestoreAssignment(t *testing.T) 
 		fastlet.mu.Unlock()
 	})
 }
+
+func TestPublishingPollIntervalBackoff(t *testing.T) {
+	now := time.Now()
+	recent := metav1.NewTime(now.Add(-5 * time.Second))
+	aged := metav1.NewTime(now.Add(-15 * time.Second))
+
+	require.Equal(t, 500*time.Millisecond, publishingPollInterval(&recent, now, time.Second))
+	require.Equal(t, 3*time.Second, publishingPollInterval(&aged, now, time.Second))
+	require.Equal(t, 5*time.Second, publishingPollInterval(&aged, now, 2*time.Second))
+	// Fast sub-second test overrides stay unthrottled.
+	require.Equal(t, 50*time.Millisecond, publishingPollInterval(&aged, now, 50*time.Millisecond))
+}

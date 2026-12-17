@@ -364,6 +364,14 @@ type SnapshotPinObserver interface {
 	HasRetainedPublishingPin(snapshotID string) bool
 }
 
+// SnapshotPublishDrainController is an optional SnapshotPublishRecoverer or
+// SnapshotPinObserver extension notified on Fastlet drain state transitions so
+// delayed checkpoint uploads flush immediately when draining begins and new
+// eviction pauses skip the upload grace window.
+type SnapshotPublishDrainController interface {
+	SetPublishingDraining(draining bool)
+}
+
 // BalloonConfig describes the active virtio-balloon configuration of a running
 // Sandbox runtime.
 type BalloonConfig struct {

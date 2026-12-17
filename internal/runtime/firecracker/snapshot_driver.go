@@ -1370,9 +1370,6 @@ func pinAndVerifyDiffParent(
 	candidate resolvedDiffCandidate,
 	probeRemote func(context.Context, string, []oci.Descriptor) (bool, error),
 ) (bool, string) {
-	if !candidate.fromBaseline {
-		return true, ""
-	}
 	blobCacheRoot := filepath.Join(stateRoot, "oci/blobs")
 	blobCacheDir := filepath.Join(blobCacheRoot, "sha256")
 	pinDir := filepath.Join(staging, parentBlobPinsDirName)
@@ -1407,7 +1404,7 @@ func pinAndVerifyDiffParent(
 			cleanupPins()
 			return false, "parent_pin_failed"
 		}
-		if pinned {
+		if pinned || !candidate.fromBaseline {
 			continue
 		}
 		isProtectedBootBase := i < candidate.parent.BaseLayers && candidate.sameRepoAsBoot
