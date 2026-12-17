@@ -870,7 +870,9 @@ func TestOpenBackendProbesAtomicCgroupLaunch(t *testing.T) {
 		require.ErrorContains(t, err, "atomic runtime placement probe")
 		assert.Equal(t, 1, runner.calls)
 		assert.Equal(t, "/bin/true", runner.lastName)
-		entries, readErr := os.ReadDir(cgMgr.AggregateFilesystemPath())
+		assert.Equal(t, cgMgr.PodFilesystemPath(), filepath.Dir(runner.lastCgroup),
+			"probe must run as a sibling of fast-sandbox so saturated sandbox PIDs cannot block restart recovery")
+		entries, readErr := os.ReadDir(cgMgr.PodFilesystemPath())
 		require.NoError(t, readErr)
 		for _, entry := range entries {
 			assert.False(t, strings.HasPrefix(entry.Name(), ".launch-probe-"), "failed probe must clean up temporary leaf cgroup")
@@ -897,8 +899,9 @@ func TestOpenBackendProbesAtomicCgroupLaunch(t *testing.T) {
 
 		assert.Equal(t, 1, runner.calls)
 		assert.Equal(t, "/bin/true", runner.lastName)
+		assert.Equal(t, cgMgr.PodFilesystemPath(), filepath.Dir(runner.lastCgroup))
 		assert.True(t, strings.HasPrefix(filepath.Base(runner.lastCgroup), ".launch-probe-"))
-		entries, readErr := os.ReadDir(cgMgr.AggregateFilesystemPath())
+		entries, readErr := os.ReadDir(cgMgr.PodFilesystemPath())
 		require.NoError(t, readErr)
 		for _, entry := range entries {
 			assert.False(t, strings.HasPrefix(entry.Name(), ".launch-probe-"), "probe must remove temporary leaf cgroup")

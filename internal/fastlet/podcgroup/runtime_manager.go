@@ -84,7 +84,7 @@ func (m *RuntimeManager) Prepare() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	podPath := cgroupFilesystemPath(m.root, m.layout.PodPath)
+	podPath := m.PodFilesystemPath()
 	if err := enableV2Controllers(podPath); err != nil {
 		return fmt.Errorf("enable Pod cgroup controllers: %w", err)
 	}
@@ -146,6 +146,15 @@ func (m *RuntimeManager) AggregatePath() string {
 		return ""
 	}
 	return filepath.ToSlash(filepath.Join(m.layout.PodPath, "fast-sandbox"))
+}
+
+// PodFilesystemPath is the parent Kubernetes Pod cgroup path through the
+// Fastlet's writable host cgroup mount.
+func (m *RuntimeManager) PodFilesystemPath() string {
+	if m == nil {
+		return ""
+	}
+	return cgroupFilesystemPath(m.root, m.layout.PodPath)
 }
 
 // AggregateFilesystemPath is the path through the Fastlet's writable host

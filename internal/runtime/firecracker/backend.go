@@ -313,7 +313,14 @@ func probeAtomicCgroupLaunch(ctx context.Context, manager *podcgroup.RuntimeMana
 			return fmt.Errorf("atomic runtime placement probe: process runner %T does not support cgroup placement", runner)
 		}
 	}
-	path, err := os.MkdirTemp(manager.AggregateFilesystemPath(), ".launch-probe-")
+	probeParent := manager.PodFilesystemPath()
+	if probeParent == "" {
+		return errors.New("atomic runtime placement probe: Pod cgroup path is empty")
+	}
+	// Place the probe leaf directly under the Pod cgroup (sibling of
+	// fast-sandbox) so a saturated fast-sandbox/pids.max on same-Pod restart
+	// never deadlocks OpenBackend before recovery and deletes can run.
+	path, err := os.MkdirTemp(probeParent, ".launch-probe-")
 	if err != nil {
 		return fmt.Errorf("atomic runtime placement probe: %w", err)
 	}
