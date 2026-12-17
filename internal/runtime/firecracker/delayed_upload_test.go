@@ -356,3 +356,135 @@ func gatherCounterValue(t *testing.T, name string) float64 {
 	}
 	return 0
 }
+
+func TestPreparePublishPinsLocalParentsWhenBudgetDegraded(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+
+	rootfsHex := strings.Repeat("1", 64)
+	snapHex := strings.Repeat("2", 64)
+	rootfsBlob := []byte("local-only-rootfs-parent-from-canceled-ckpt")
+	snapBlob := []byte("local-only-snapfiles-parent-from-canceled-ckpt")
+	blobCacheDir := filepath.Join(h.stateRoot, "oci", "blobs", "sha256")
+	require.NoError(t, os.MkdirAll(blobCacheDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(blobCacheDir, rootfsHex), rootfsBlob, 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(blobCacheDir, snapHex), snapBlob, 0o640))
+
+	// Saturate pin budget (MaxPublishingPinBytes=1) so RecordPublishing degrades
+	// to LocalConsumable=false and skips cache-checkpoint --pin-dir.
+	store := h.newStore(func(cfg *ArtifactStoreConfig) {
+		cfg.MaxPublishingPinBytes = 1
+	})
+
+	tplSnapID := "snap-tpl-degraded-pin"
+	tplStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, tplSnapID)
+	require.NoError(t, os.MkdirAll(tplStaging, 0o700))
+	tplRaw, err := json.Marshal(testBootManifestDoc(t, false, nil))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(tplStaging, snapshotManifestName), tplRaw, 0o600))
+
+	upperRaw, err := json.Marshal(ocitemplate.RootfsUpper{
+		Repository:       "r.example/templates/base",
+		VirtualSizeBytes: 1 << 20,
+		Lowers: []oci.Descriptor{{
+			MediaType: ocitemplate.OverlayBDLayerMediaType,
+			Digest:    digest.NewDigestFromEncoded(digest.SHA256, rootfsHex),
+			Size:      int64(len(rootfsBlob)),
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(tplStaging, ocitemplate.RootfsUpperName), upperRaw, 0o600))
+
+	snapParentRaw, err := json.Marshal(ocitemplate.SnapfilesParent{
+		Repository:       "r.example/templates/base",
+		VirtualSizeBytes: 1 << 30,
+		Lowers: []oci.Descriptor{{
+			MediaType: ocitemplate.OverlayBDLayerMediaType,
+			Digest:    digest.NewDigestFromEncoded(digest.SHA256, snapHex),
+			Size:      int64(len(snapBlob)),
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(tplStaging, ocitemplate.SnapfilesParentName), snapParentRaw, 0o600))
+
+	var rootfsPinnedDuringPush, snapPinnedDuringPush bool
+	h.ociPub.onPush = func(context.Context, *ocitemplate.PreparedPublish) error {
+		_, rootErr := os.Lstat(filepath.Join(tplStaging, parentRootfsPinsDirName, rootfsHex))
+		_, snapErr := os.Lstat(filepath.Join(tplStaging, parentBlobPinsDirName, snapHex))
+		rootfsPinnedDuringPush = rootErr == nil
+		snapPinnedDuringPush = snapErr == nil
+		return nil
+	}
+
+	art := directvm.BootArtifact{
+		SnapshotID:   tplSnapID,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tpl-degraded-pin",
+		Mode:         fastletapi.SnapshotModeFull,
+		StagingDir:   tplStaging,
+		Rootfs:       directvm.ArtifactRef{Provider: ArtifactProviderOCI, Ref: testOCIFullRef},
+		SizeBytes:    4096,
+	}
+	recorded, err := store.RecordPublishing(context.Background(), art)
+	require.NoError(t, err)
+	assert.False(t, recorded.LocalConsumable, "saturated pin budget must degrade LocalConsumable=false")
+	assert.FileExists(t, filepath.Join(tplStaging, parentRootfsPinsDirName, rootfsHex))
+	assert.FileExists(t, filepath.Join(tplStaging, parentBlobPinsDirName, snapHex))
+
+	_, err = store.PublishTemplate(context.Background(), "tpl-degraded-pin", recorded)
+	require.NoError(t, err)
+	assert.True(t, rootfsPinnedDuringPush, "rootfs parent lower must remain pinned throughout PushPrepared")
+	assert.True(t, snapPinnedDuringPush, "snapfiles parent lower must remain pinned throughout PushPrepared")
+	assert.NoDirExists(t, tplStaging, "staging and parent pins must be cleaned once non-local upload finishes")
+}
+
+func TestOCICheckpointUploadDelayEnvParsing(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+	store := h.newStore()
+
+	t.Setenv(ociCheckpointUploadDelayEnv, "")
+	assert.Zero(t, store.oci.checkpointUploadDelay())
+
+	t.Setenv(ociCheckpointUploadDelayEnv, "45s")
+	assert.Equal(t, 45*time.Second, store.oci.checkpointUploadDelay())
+
+	t.Setenv(ociCheckpointUploadDelayEnv, "0s")
+	assert.Zero(t, store.oci.checkpointUploadDelay())
+
+	t.Setenv(ociCheckpointUploadDelayEnv, "-5s")
+	assert.Zero(t, store.oci.checkpointUploadDelay())
+
+	t.Setenv(ociCheckpointUploadDelayEnv, "not-a-duration")
+	assert.Zero(t, store.oci.checkpointUploadDelay())
+
+	// Explicit config overrides env var.
+	t.Setenv(ociCheckpointUploadDelayEnv, "45s")
+	overrideStore := h.newStore(func(cfg *ArtifactStoreConfig) {
+		cfg.OCICheckpointUploadDelay = 12 * time.Second
+	})
+	assert.Equal(t, 12*time.Second, overrideStore.oci.checkpointUploadDelay())
+}
+
+func TestOCIDelayedCheckpointUploadFlushesOnBlobCacheSoftWatermark(t *testing.T) {
+	h := newArtifactStoreTestHarness(t)
+	t.Setenv("FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES", "1000")
+
+	// Pre-populate oci/blobs/sha256 with 650 bytes (>= 60% of 1000).
+	blobCacheDir := filepath.Join(h.stateRoot, "oci", "blobs", "sha256")
+	require.NoError(t, os.MkdirAll(blobCacheDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(blobCacheDir, strings.Repeat("9", 64)), make([]byte, 650), 0o640))
+
+	store := h.newStore(func(cfg *ArtifactStoreConfig) {
+		cfg.OCICheckpointUploadDelay = 10 * time.Second
+		cfg.OCIDelayedUploadSoftWatermarkPercent = 60
+	})
+
+	owner := artifacts.CheckpointOwner{SandboxUID: "sb-cache-wm", Namespace: "tenant-a"}
+	art, _ := seedProvisionalCheckpointStaging(t, h, "snap-cache-wm", owner, "", nil)
+	rec, err := store.RecordPublishing(context.Background(), art)
+	require.NoError(t, err)
+
+	started := time.Now()
+	_, err = store.PublishCheckpoint(context.Background(), owner, rec)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(started), 2*time.Second, "oci/blobs >= 60% soft watermark must flush delayed checkpoint immediately")
+}

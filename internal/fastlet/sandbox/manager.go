@@ -88,15 +88,19 @@ type SandboxManager struct {
 	closing                     bool
 	drainID                     string
 	drainReason                 string
-	tombstones                  map[string]fastletapi.SandboxIdentity
-	diagnostics                 map[string][]fastletapi.SandboxDiagnosticEvent
-	diagnosticOrder             []string
-	cacheTracker                *fastletcache.Tracker
-	cacheProtection             *fastletcache.ProtectionIndex
-	warmImages                  []string
-	warmImageStates             map[string]fastletapi.WarmImageState
-	routePublisher              RoutePublisher
-	dataPlaneWorkers            map[string]dataPlaneWorker
+	// drainNotifyMu serializes SetDraining state mutations with out-of-lock
+	// SnapshotPublishDrainController notifications (lock order: drainNotifyMu -> mu)
+	// so concurrent SetDraining(true/false) calls cannot deliver inverted states.
+	drainNotifyMu    sync.Mutex
+	tombstones       map[string]fastletapi.SandboxIdentity
+	diagnostics      map[string][]fastletapi.SandboxDiagnosticEvent
+	diagnosticOrder  []string
+	cacheTracker     *fastletcache.Tracker
+	cacheProtection  *fastletcache.ProtectionIndex
+	warmImages       []string
+	warmImageStates  map[string]fastletapi.WarmImageState
+	routePublisher   RoutePublisher
+	dataPlaneWorkers map[string]dataPlaneWorker
 	// deleteWorkers prevents multiple lifecycle callbacks from tearing down
 	// one Sandbox concurrently after its Action owner has retired.
 	deleteWorkers        map[string]*SandboxMetadata
