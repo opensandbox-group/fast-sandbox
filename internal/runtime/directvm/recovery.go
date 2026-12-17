@@ -2,7 +2,9 @@ package directvm
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
@@ -129,10 +131,14 @@ func (c *Coordinator) recoverPreparingLocked(
 	}
 	if record.SeparateDisk != nil && c.storage != nil {
 		recoveredDisk, err := c.storage.Recover(ctx, record.SeparateDisk.Ref)
-		if err != nil {
+		switch {
+		case err == nil:
+			record.SeparateDisk = &recoveredDisk
+		case record.SeparateDisk.Path == "" && errors.Is(err, os.ErrNotExist):
+			// Preparing persisted the disk ref before its provider created the file.
+		default:
 			return recoveredEntry{}, err
 		}
-		record.SeparateDisk = &recoveredDisk
 	}
 	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
 		return recoveredEntry{}, err
@@ -359,7 +365,8 @@ func (c *Coordinator) holdFencedAttemptLocked(
 	}
 
 	record.RecoveryRequired = true
-	if record.Phase == InstancePhaseStarting && (inspectErr != nil || !obs.BootVerified) {
+	if errors.Is(inspectErr, ErrBootRecoveryPending) ||
+		(record.Phase == InstancePhaseStarting && (inspectErr != nil || !obs.BootVerified)) {
 		record.BootRecoveryPending = true
 	}
 	if err := c.store.Commit(ctx, record); err != nil {

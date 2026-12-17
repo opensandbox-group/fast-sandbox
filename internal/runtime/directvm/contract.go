@@ -302,13 +302,16 @@ type InstanceStore interface {
 	List(ctx context.Context) ([]InstanceRecord, error)
 	Current(ctx context.Context, sandboxUID string) (*InstanceRecord, error)
 	FindExact(ctx context.Context, identity fastletapi.SandboxIdentity) (*InstanceRecord, error)
+	// Commit may return ErrBootRecoveryPending on a failed Running write
+	// when durable Starting ownership protects a potentially live VM.
 	Commit(ctx context.Context, record InstanceRecord) error
 	Forget(ctx context.Context, identity fastletapi.SandboxIdentity) error
 }
 
 // VMM abstracts process control and observation for a direct VMM engine.
-// Stop must prove the owned VM has exited; Cleanup removes engine-private
-// state strictly after any required Action retirement.
+// Start may return ErrBootRecoveryPending when a launcher may be live but
+// boot confirmation is unavailable. Stop must prove the owned VM has exited.
+// Cleanup removes engine-private state after any required Action retirement.
 type VMM interface {
 	Start(ctx context.Context, spec VMStartSpec) error
 	Inspect(ctx context.Context, vm VMRef, expected BootParameters) (VMObservation, error)

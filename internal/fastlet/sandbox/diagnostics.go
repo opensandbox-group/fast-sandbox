@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"time"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -54,8 +55,7 @@ func (m *SandboxManager) signalReadinessChangedLocked() {
 }
 
 // waitUntilSandboxReady is the single Fastlet-local READY completion barrier.
-// It derives readiness from the complete current observation rather than
-// accepting a second caller-provided component or Binding selector.
+// A waiting Create can retry boot verification before the next heartbeat.
 func (m *SandboxManager) waitUntilSandboxReady(ctx context.Context, identity fastletapi.SandboxIdentity, expectedGeneration int64) (*fastletapi.SandboxStatus, error) {
 	if failure := m.validateIdentityTarget(&identity); failure != nil {
 		return nil, failure
@@ -76,7 +76,7 @@ func (m *SandboxManager) waitUntilSandboxReady(ctx context.Context, identity fas
 		if m.actionManager != nil {
 			status.ActionBindings, status.AppliedGeneration = m.actionManager.Statuses(identity.SandboxUID)
 		}
-		ready := sandboxObservationReady(&status, metadata, expectedGeneration, m.routePublisher == nil || m.routeReady)
+		ready := sandboxObservationReady(&status, metadata, expectedGeneration)
 		if ready {
 			m.mu.Unlock()
 			return &status, nil
@@ -104,18 +104,27 @@ func (m *SandboxManager) waitUntilSandboxReady(ctx context.Context, identity fas
 			m.readinessChanged = make(chan struct{})
 			changed = m.readinessChanged
 		}
+		var retryBoot <-chan time.Time
+		reconciler := m.caps.LiveRecovery
+		if metadata.BootRecoveryPending && reconciler != nil {
+			retryBoot = time.After(initialDataPlaneRetry)
+		}
 		m.mu.Unlock()
 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-changed:
+		case <-retryBoot:
+			m.startRuntimeRecovery(metadata, reconciler)
 		}
 	}
 }
 
-func sandboxObservationReady(status *fastletapi.SandboxStatus, metadata *SandboxMetadata, expectedGeneration int64, routeReady bool) bool {
-	if status == nil || metadata == nil || metadata.Phase != sandboxStateRunning || !routeReady || status.AppliedGeneration < expectedGeneration {
+func sandboxObservationReady(status *fastletapi.SandboxStatus, metadata *SandboxMetadata, expectedGeneration int64) bool {
+	if status == nil || metadata == nil || metadata.Phase != sandboxStateRunning ||
+		status.Runtime.State != fastletapi.RuntimeStateReady || status.DataPlane.State != fastletapi.DataPlaneStateReady ||
+		status.AppliedGeneration < expectedGeneration {
 		return false
 	}
 	for _, component := range status.InfraComponents {
