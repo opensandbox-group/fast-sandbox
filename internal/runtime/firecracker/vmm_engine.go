@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1988,7 +1987,7 @@ func (e *VMMEngine) cleanupCaptureStagingDir(ctx context.Context, record capture
 		if e.cfg.RunFSBVM != nil {
 			output, runErr = e.cfg.RunFSBVM(ctx, args, nil)
 		} else {
-			output, runErr = exec.CommandContext(ctx, "fsb-vm", args...).CombinedOutput()
+			output, runErr = newFSBVMCommand(ctx, args).CombinedOutput()
 		}
 		if runErr != nil {
 			return fmt.Errorf("recover capture pack resources in %q: %w: %s", cleaned, runErr, strings.TrimSpace(string(output)))

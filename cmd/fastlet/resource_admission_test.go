@@ -45,3 +45,30 @@ func TestResourceAdmissionObserverMemoryLimitMatchesObservedCgroupScope(t *testi
 	runtimeBudget := resource.MustParse("512Mi")
 	require.Equal(t, runtimeBudget.Value(), runtimeLimit)
 }
+
+func TestBoundFastletGOMAXPROCS(t *testing.T) {
+	var applied int
+	set := func(n int) int {
+		applied = n
+		return n
+	}
+
+	effective, previous, capped := boundFastletGOMAXPROCS("", 168, set)
+	require.True(t, capped)
+	require.Equal(t, defaultFastletMaxProcs, effective)
+	require.Equal(t, 168, previous)
+	require.Equal(t, defaultFastletMaxProcs, applied)
+
+	applied = 0
+	effective, previous, capped = boundFastletGOMAXPROCS("", 8, set)
+	require.False(t, capped)
+	require.Equal(t, 8, effective)
+	require.Equal(t, 8, previous)
+	require.Zero(t, applied)
+
+	effective, previous, capped = boundFastletGOMAXPROCS("32", 32, set)
+	require.False(t, capped)
+	require.Equal(t, 32, effective)
+	require.Equal(t, 32, previous)
+	require.Zero(t, applied)
+}

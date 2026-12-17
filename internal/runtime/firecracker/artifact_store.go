@@ -171,6 +171,7 @@ type ArtifactStoreConfig struct {
 	MaxPublishingTasks                   int
 	MaxConcurrentOCIUploads              int
 	MaxConcurrentPacks                   int
+	MaxConcurrentDeletes                 int
 	MaxPublishingPinBytes                int64
 	OCICheckpointUploadDelay             time.Duration
 	OCIDelayedUploadSoftWatermarkPercent int
