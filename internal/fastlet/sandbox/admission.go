@@ -1033,45 +1033,50 @@ func (m *SandboxManager) runtimeResourceAvailable() bool {
 func (m *SandboxManager) SetDraining(req *fastletapi.SetDrainingRequest) (*fastletapi.SetDrainingResponse, error) {
 	var retryLaunches []pendingReaperLaunch
 	resp, err := func() (*fastletapi.SetDrainingResponse, error) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if req == nil {
-			failure := fastletError(fastletapi.ErrorConflict, "drain request is required", false)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		if req.FastletPodUID != "" && m.fastletPodUID != "" && req.FastletPodUID != m.fastletPodUID {
-			failure := fastletError(fastletapi.ErrorStaleAssignment, "drain request targets a different Fastlet Pod UID", false)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		if m.draining && m.drainID != "" && req.DrainID != "" && m.drainID != req.DrainID {
-			failure := fastletError(fastletapi.ErrorConflict, "another drain attempt is already active", true)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		if !req.Draining && m.draining && m.drainID != "" && req.DrainID != m.drainID {
-			failure := fastletError(fastletapi.ErrorConflict, "drain cancellation does not match the active attempt", true)
-			return &fastletapi.SetDrainingResponse{Error: failure}, failure
-		}
-		m.draining = req.Draining
-		m.drainReason = req.Reason
-		if req.Draining {
-			if req.DrainID != "" {
-				m.drainID = req.DrainID
+		m.drainNotifyMu.Lock()
+		defer m.drainNotifyMu.Unlock()
+		resp, err := func() (*fastletapi.SetDrainingResponse, error) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if req == nil {
+				failure := fastletError(fastletapi.ErrorConflict, "drain request is required", false)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
 			}
-			retryLaunches = m.retryFailedReapersLocked()
-		} else {
-			m.drainID = ""
+			if req.FastletPodUID != "" && m.fastletPodUID != "" && req.FastletPodUID != m.fastletPodUID {
+				failure := fastletError(fastletapi.ErrorStaleAssignment, "drain request targets a different Fastlet Pod UID", false)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
+			}
+			if m.draining && m.drainID != "" && req.DrainID != "" && m.drainID != req.DrainID {
+				failure := fastletError(fastletapi.ErrorConflict, "another drain attempt is already active", true)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
+			}
+			if !req.Draining && m.draining && m.drainID != "" && req.DrainID != m.drainID {
+				failure := fastletError(fastletapi.ErrorConflict, "drain cancellation does not match the active attempt", true)
+				return &fastletapi.SetDrainingResponse{Error: failure}, failure
+			}
+			m.draining = req.Draining
+			m.drainReason = req.Reason
+			if req.Draining {
+				if req.DrainID != "" {
+					m.drainID = req.DrainID
+				}
+				retryLaunches = m.retryFailedReapersLocked()
+			} else {
+				m.drainID = ""
+			}
+			admission := m.admissionStatusLocked()
+			return &fastletapi.SetDrainingResponse{
+				Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: m.fastletPodUID,
+				Admission: &admission, ActivePublishingTasks: m.activePublishingTasksLocked(),
+				ActiveReapingTasks: len(m.reaping),
+				Recovering:         m.recovering, RuntimeReady: m.runtimeReady,
+			}, nil
+		}()
+		if err == nil && req != nil {
+			m.notifySnapshotPublishDraining(req.Draining)
 		}
-		admission := m.admissionStatusLocked()
-		return &fastletapi.SetDrainingResponse{
-			Draining: req.Draining, DrainID: req.DrainID, FastletPodUID: m.fastletPodUID,
-			Admission: &admission, ActivePublishingTasks: m.activePublishingTasksLocked(),
-			ActiveReapingTasks: len(m.reaping),
-			Recovering:         m.recovering, RuntimeReady: m.runtimeReady,
-		}, nil
+		return resp, err
 	}()
-	if err == nil && req != nil {
-		m.notifySnapshotPublishDraining(req.Draining)
-	}
 	if len(retryLaunches) > 0 {
 		m.launchBackgroundReapers(retryLaunches)
 	}

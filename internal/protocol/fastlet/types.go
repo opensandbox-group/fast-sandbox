@@ -773,13 +773,14 @@ type InspectSnapshotResponse struct {
 }
 
 // DeleteSnapshotRequest discards the node-local artifacts of a terminal
-// snapshot task, or cancels the background upload of a Publishing Checkpoint
-// task when CancelPublishing is true. Creating tasks and Template uploads
-// are still rejected with ErrorInProgress.
+// snapshot task, or cancels the background upload of a Publishing task
+// (Checkpoint or Template) when CancelPublishing is true. Creating tasks are
+// still rejected with ErrorInProgress.
 type DeleteSnapshotRequest struct {
 	Identity SnapshotIdentity `json:"identity"`
 	// CancelPublishing requests best-effort cancellation of a Publishing
-	// SnapshotKindCheckpoint upload once its resume has succeeded.
+	// background upload (for example, once a Checkpoint resume succeeds or
+	// when a consumer-free OCI SandboxSnapshot is deleted).
 	CancelPublishing bool `json:"cancelPublishing,omitempty"`
 }
 

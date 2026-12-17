@@ -1273,6 +1273,8 @@ func (p *ociArtifactProvider) preparePublish(
 ) (pending *pendingOCIPublish, resultErr error) {
 	defer func() {
 		if resultErr != nil {
+			_ = os.RemoveAll(filepath.Join(artifact.StagingDir, parentRootfsPinsDirName))
+			_ = os.RemoveAll(filepath.Join(artifact.StagingDir, parentBlobPinsDirName))
 			p.cleanupDirectSpillDir(artifact.StateFiles)
 		}
 	}()
@@ -1308,6 +1310,16 @@ func (p *ociArtifactProvider) preparePublish(
 
 	if err := ensureOCIPackOwner(artifact.StagingDir, p.parent.cfg.PodUID, artifact, owner); err != nil {
 		return nil, err
+	}
+	// Pin locally cached rootfs and snapfiles parent lowers before packing and
+	// uploading so derived SandboxSnapshots and budget-degraded (LocalConsumable=false)
+	// checkpoints keep local-only layers from canceled parent checkpoints at
+	// st_nlink >= 2 even if the source VM exits before PushPrepared finishes.
+	if err := pinProvisionalRootfsParents(ctx, p.parent.cfg.Config.StateRoot, artifact.StagingDir); err != nil {
+		return nil, fmt.Errorf("pin OCI rootfs parent lowers: %w", err)
+	}
+	if err := pinProvisionalSnapfilesParents(ctx, p.parent.cfg.Config.StateRoot, artifact.StagingDir); err != nil {
+		return nil, fmt.Errorf("pin OCI snapfiles parent lowers: %w", err)
 	}
 	artifactsDir := filepath.Join(artifact.StagingDir, "artifacts", "snapshot_"+artifact.SnapshotID)
 	if err := p.ensurePackedSnapshot(ctx, artifact, doc, artifactsDir, destPlainHTTP, false); err != nil {
@@ -1355,6 +1367,10 @@ func (p *ociArtifactProvider) preparePublish(
 		budget = nil
 	}
 	if localConsumable {
+		// Once packed_pinned .cache-pins is durable, it owns pins for all
+		// required local blobs, superseding the staging parent-pin directories.
+		_ = os.RemoveAll(filepath.Join(artifact.StagingDir, parentRootfsPinsDirName))
+		_ = os.RemoveAll(filepath.Join(artifact.StagingDir, parentBlobPinsDirName))
 		p.advanceDirtyBaselineForSnapshot(
 			ctx, artifact.StagingDir, artifactsDir, artifact.SnapshotID, producedMode, prepared.Published, snapVsizeBytes, dirtyCapture, false,
 		)

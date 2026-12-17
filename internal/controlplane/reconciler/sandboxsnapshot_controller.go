@@ -633,17 +633,23 @@ func (r *SandboxSnapshotReconciler) cancelPublishingSnapshotOnDeletion(ctx conte
 	if exceeded, _ := snapshotDeadlineExceeded(snapshot, r.nowTime()); exceeded {
 		return nil
 	}
-	if strings.HasPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix) {
-		if err := r.manifestDeleter().checkActiveConsumersWithID(
-			ctx, snapshot.Namespace, snapshot.Status.ManifestRef, snapshot.Status.SnapshotID, snapshot.Name,
-		); err != nil {
-			if errors.Is(err, ErrSnapshotManifestInUse) {
-				klog.FromContext(ctx).Info("deferring publishing snapshot upload cancellation while active consumers remain",
-					"snapshot", snapshot.Name, "manifestRef", snapshot.Status.ManifestRef, "reason", err.Error())
-				return nil
-			}
-			return err
+	// Only cancel OCI snapshots whose manifestRef is already recorded so the
+	// #448 consumer gate can verify zero active consumers and post-cancel
+	// DeletePair can clean up any tail-packet manifest. Native (s3://) uploads
+	// and degraded LocalConsumable=false OCI snapshots without a recorded
+	// manifestRef continue waiting for terminal completion.
+	if !strings.HasPrefix(snapshot.Status.ManifestRef, ocitemplate.Prefix) {
+		return nil
+	}
+	if err := r.manifestDeleter().checkActiveConsumersWithID(
+		ctx, snapshot.Namespace, snapshot.Status.ManifestRef, snapshot.Status.SnapshotID, snapshot.Name,
+	); err != nil {
+		if errors.Is(err, ErrSnapshotManifestInUse) {
+			klog.FromContext(ctx).Info("deferring publishing snapshot upload cancellation while active consumers remain",
+				"snapshot", snapshot.Name, "manifestRef", snapshot.Status.ManifestRef, "reason", err.Error())
+			return nil
 		}
+		return err
 	}
 	var sandbox *apiv1alpha2.Sandbox
 	if !isDetachedPublishingSnapshot(snapshot) {
@@ -675,8 +681,9 @@ func (r *SandboxSnapshotReconciler) cancelPublishingSnapshotOnDeletion(ctx conte
 }
 
 // waitSnapshotTerminal reports whether the in-flight task reached a terminal
-// phase on the Fastlet. The Fastlet never aborts a running dump, so deletion
-// deliberately waits instead of cancelling — but a fence that outlived its
+// phase on the Fastlet. Running captures (Creating) are never aborted, while
+// eligible Publishing uploads are canceled by cancelPublishingSnapshotOnDeletion
+// before waiting here for the worker to exit. A fence that outlived its
 // deadline (Fastlet lost with the task) is treated as done so object deletion
 // and the fence itself are never wedged.
 func (r *SandboxSnapshotReconciler) waitSnapshotTerminal(ctx context.Context, snapshot *apiv1alpha2.SandboxSnapshot) (bool, error) {
