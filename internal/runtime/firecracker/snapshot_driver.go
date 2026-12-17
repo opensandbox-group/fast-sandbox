@@ -1668,7 +1668,7 @@ func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map
 		return nil, "", err
 	}
 	// Never upgrade an old live instance from a template inspected only now.
-	if err := setSnapshotKernelDigest(document, state.BootKernelSHA256); err != nil {
+	if err := setSnapshotKernelProvenance(document, state.BootKernelSHA256, ""); err != nil {
 		return nil, "", err
 	}
 	if state.Config.Desired.RootfsBootDigest != "" {
@@ -1689,7 +1689,7 @@ func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map
 }
 
 // Preserve kernel extension fields while carrying the running VM's provenance.
-func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) error {
+func setSnapshotKernelProvenance(document map[string]json.RawMessage, sum, cmdline string) error {
 	var kernel map[string]json.RawMessage
 	if err := json.Unmarshal(document["kernel"], &kernel); err != nil {
 		return err
@@ -1700,6 +1700,9 @@ func setSnapshotKernelDigest(document map[string]json.RawMessage, sum string) er
 	delete(kernel, "sha256")
 	if sum != "" {
 		kernel["sha256"], _ = json.Marshal(sum)
+	}
+	if cmdline != "" {
+		kernel["cmdline"], _ = json.Marshal(cmdline)
 	}
 	encoded, err := json.Marshal(kernel)
 	if err != nil {
