@@ -4,8 +4,70 @@ import (
 	"fmt"
 	"testing"
 
+	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
+
+func BenchmarkTopKSelection(b *testing.B) {
+	const image = "alpine:latest"
+	type selectionCase struct {
+		watched, eligible, k int
+	}
+	for _, mode := range []apiv1alpha2.SandboxResourceMode{
+		apiv1alpha2.SandboxResourceModeLegacySlot,
+		apiv1alpha2.SandboxResourceModeResourceAware,
+	} {
+		b.Run(string(mode), func(b *testing.B) {
+			cases := []selectionCase{
+				{3, 3, 3},
+				{8, 8, 3},
+				{16, 16, 3},
+				{1000, 1000, 3},
+				{1000, 1000, 32},
+			}
+			if mode == apiv1alpha2.SandboxResourceModeResourceAware {
+				cases = append(cases, selectionCase{1000, 12, 3})
+			}
+			for _, tc := range cases {
+				name := fmt.Sprintf("watched=%d/eligible=%d/k=%d", tc.watched, tc.eligible, tc.k)
+				b.Run(name, func(b *testing.B) {
+					registry := NewInMemoryRegistry()
+					registry.SetServerSeed("fastpath-a")
+					request := candidate(image, "request-a")
+					request.ResourceMode = mode
+					if mode == apiv1alpha2.SandboxResourceModeResourceAware {
+						request = resourceAwareCandidate(image)
+					}
+					for index := range tc.watched {
+						id := fmt.Sprintf("fastlet-%04d", index)
+						cachedImage := "ubuntu:24.04"
+						if index%10 == 0 {
+							cachedImage = image
+						}
+						info := readyFastlet(id, index%5, 10, cachedImage)
+						if mode == apiv1alpha2.SandboxResourceModeResourceAware {
+							state := fastletapi.AdmissionStateBlocked
+							if index < tc.eligible {
+								state = fastletapi.AdmissionStateOpen
+							}
+							info = resourceAwareFastlet(id, index%3, state, 1, cachedImage)
+						}
+						info.NodeName = fmt.Sprintf("node-%03d", index%100)
+						seedFastlet(b, registry, info)
+					}
+					all, err := registry.SelectCandidates(request, 0)
+					if err != nil || len(all) != tc.eligible {
+						b.Fatalf("expected %d eligible Fastlets, got %d (error: %v)", tc.eligible, len(all), err)
+					}
+					b.ResetTimer()
+					for range b.N {
+						_, _ = registry.SelectCandidates(request, tc.k)
+					}
+				})
+			}
+		})
+	}
+}
 
 func BenchmarkRegistryTopK1000(b *testing.B) {
 	benchmarkTopK1000(b, FastletAffinity{})
