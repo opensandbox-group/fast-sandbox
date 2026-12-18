@@ -1217,6 +1217,9 @@ func (m *SandboxManager) validateCreateRequest(req *fastletapi.CreateSandboxRequ
 	if m.fastletPodUID != "" && req.Identity.FastletPodUID != m.fastletPodUID {
 		return fastletError(fastletapi.ErrorStaleAssignment, "request targets a different Fastlet Pod UID", false)
 	}
+	if len(req.Sandbox.Volumes) > 0 {
+		return fastletError(fastletapi.ErrorProfileMismatch, "sandbox volumes are not yet supported by this Fastlet", false)
+	}
 	return nil
 }
 
