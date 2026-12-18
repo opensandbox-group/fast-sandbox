@@ -102,7 +102,7 @@ type SandboxManager struct {
 	routePublisher   RoutePublisher
 	dataPlaneWorkers map[string]dataPlaneWorker
 	// deleteWorkers prevents multiple lifecycle callbacks from tearing down
-	// one Sandbox concurrently after its Action owner has retired.
+	// one Sandbox concurrently.
 	deleteWorkers        map[string]*SandboxMetadata
 	deleteRetryRequested map[string]*SandboxMetadata
 	// reaping tracks paused Sandboxes whose VMMs have already been stopped and
@@ -125,10 +125,6 @@ type SandboxManager struct {
 	heartbeatSequence atomic.Uint64
 	// sandboxes  sandboxID -> metadata
 	sandboxes map[string]*SandboxMetadata
-	// createDeletePending remembers that a strict DELETE was accepted while
-	// Create was still committing the runtime. The runtime is only torn down
-	// after that Create path has produced the concrete metadata owner.
-	createDeletePending map[string]bool
 	// snapshots tracks in-memory snapshot tasks keyed by the SandboxSnapshot
 	// UID (snapshot.go). Tasks are ephemeral and never survive a restart.
 	snapshots    map[string]*snapshotTask
@@ -241,7 +237,6 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		imageBootWorkers:       make(map[string]imageBootWorker),
 		runtimeMessages:        make(map[string]string),
 		sandboxes:              make(map[string]*SandboxMetadata),
-		createDeletePending:    make(map[string]bool),
 		snapshots:              make(map[string]*snapshotTask),
 	}
 	if manager.actionManager != nil {
@@ -494,27 +489,6 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 			go m.asyncDelete(observability.DetachRequest(ctx), sandboxID, expected)
 		}
 	}()
-	if m.requiresStrictActionHandling(expected.Config.ActionsAPIVersion) {
-		confirmCtx, confirmSpan := observability.Start(ctx, "fastlet.delete.action_confirm")
-		var err error
-		if m.actionManager == nil {
-			err = errors.New("strict Action Handler is unavailable; runtime cleanup is blocked")
-		} else {
-			err = m.actionManager.ConfirmOwnerRetired(confirmCtx, actionAttachment(expected))
-		}
-		observability.End(confirmSpan, err)
-		if err != nil {
-			deleteErr = err
-			m.mu.Lock()
-			if m.sandboxes[sandboxID] == expected {
-				expected.Phase = sandboxStateDeleteFailed
-				m.recordDiagnosticLocked(sandboxID, "error", "action", sandboxStateDeleteFailed, err.Error())
-			}
-			m.mu.Unlock()
-			klog.ErrorS(err, "strict Action owner is not confirmed retired; runtime cleanup blocked", "sandboxID", sandboxID)
-			return
-		}
-	}
 	if routeErr := m.removeRoute(ctx, expected); routeErr != nil {
 		deleteErr = routeErr
 		m.mu.Lock()
@@ -549,7 +523,6 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 		})
 		m.removeSandboxLocked(sandboxID)
 		delete(m.runtimeMessages, sandboxID)
-		delete(m.createDeletePending, sandboxID)
 		m.cacheProtection.Unprotect(expected.Config.Desired.Image, fastletcache.ProtectActive)
 		m.cacheProtection.ProtectHotUntil(expected.Config.Desired.Image, m.clock.Now().Add(time.Hour))
 		m.recordDiagnosticLocked(sandboxID, "info", "fastlet", "deleted", "proxy route and runtime resources were deleted")
@@ -699,8 +672,7 @@ func (m *SandboxManager) finishTerminalFailureWorker(sandboxID string, expected 
 	if m.terminalFailureWorkers[sandboxID] == expected {
 		delete(m.terminalFailureWorkers, sandboxID)
 	}
-	deleteAccepted := m.sandboxes[sandboxID] == expected &&
-		(expected.Phase == sandboxStateTerminating || expected.Phase == sandboxStateDeleting)
+	deleteAccepted := m.sandboxes[sandboxID] == expected && expected.Phase == sandboxStateTerminating
 	m.mu.Unlock()
 	if deleteAccepted {
 		go m.asyncDelete(context.Background(), sandboxID, expected)
@@ -711,20 +683,7 @@ func (m *SandboxManager) cleanupTerminalFailure(sandboxID string, expected *Sand
 	defer m.finishTerminalFailureWorker(sandboxID, expected)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if m.requiresStrictActionHandling(expected.Config.ActionsAPIVersion) {
-		if m.actionManager == nil {
-			m.recordTerminalCleanupError(sandboxID, expected, "strict Action Handler is unavailable")
-			return
-		}
-		if err := m.actionManager.DeleteOwned(ctx, actionAttachment(expected)); err != nil {
-			m.recordTerminalCleanupError(sandboxID, expected, err.Error())
-			return
-		}
-		if err := m.actionManager.ConfirmOwnerRetired(ctx, actionAttachment(expected)); err != nil {
-			m.recordTerminalCleanupError(sandboxID, expected, err.Error())
-			return
-		}
-	} else if m.actionManager != nil {
+	if m.actionManager != nil {
 		if err := m.actionManager.Delete(ctx, sandboxID); err != nil {
 			klog.ErrorS(err, "best-effort Action cleanup for exited Sandbox failed", "sandboxID", sandboxID)
 		}

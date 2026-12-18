@@ -64,7 +64,7 @@ func (stubSandboxRuntime) DeleteSandbox(context.Context, fastletapi.SandboxIdent
 func (stubSandboxRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandbox, error) {
 	return nil, nil
 }
-func (stubSandboxRuntime) Recover(context.Context, runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (stubSandboxRuntime) Recover(context.Context) ([]*runtimecontract.Sandbox, error) {
 	return nil, nil
 }
 

@@ -273,7 +273,7 @@ func TestRootfsCaptureOwnerVisibleBeforePublicationAfterPodReplacement(t *testin
 	request.OperationID = "capture"
 	_, err = newCaptureJournal(filepath.Join(directory, "rootfs-capture"), captureRecord{Owner: &old, Incarnation: "old-vmm", Device: "/dev/ublkb0", Staging: staging, Request: request})
 	require.NoError(t, err)
-	recovered, err := assembled.Backend.Runtime.Recover(t.Context(), nil)
+	recovered, err := assembled.Backend.Runtime.Recover(t.Context())
 	require.NoError(t, err)
 	require.Empty(t, recovered)
 	require.FileExists(t, filepath.Join(staging, "writable_data"), "replacement must leave old Pod ownership to Janitor")

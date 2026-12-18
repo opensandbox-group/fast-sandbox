@@ -155,7 +155,7 @@ spec:
 | `warmImages` | No | Asynchronous cache inputs. Warm images pulled into the runtime image cache are protected from ordinary cache GC. Firecracker OCI template metadata can be evicted by the node's metadata LRU. |
 | `infraComponents` | No | Inline immutable artifact/process/health/endpoint definitions |
 
-| `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions; protocol mode is platform-owned runtime configuration, not part of the public Pool API |
+| `actionHandlers` | No | Named Pod-loopback Binding receivers and lifecycle Hook subscriptions |
 | `fastletTemplate` | Yes | Kubernetes Pod template for image, environment, scheduling, security, and sidecars; ResourceAware runtime-owner CPU and memory are Controller-derived |
 
 For ResourceAware pools, `bufferMin` and `bufferMax` are thresholds measured in immediately placeable standard Sandbox slots. Crossing a threshold sizes that batch toward the integer midpoint. `status.upgrade` reports the target revision, the Pool's rollout phase, replica counts, and timestamps. See the [SandboxPool rollout design](../design/sandboxpool-scaling-and-rolling-upgrades.md) for the status contract and operation ordering.

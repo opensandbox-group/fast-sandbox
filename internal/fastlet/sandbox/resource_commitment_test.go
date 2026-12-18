@@ -14,7 +14,6 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	fastletaction "fast-sandbox/internal/fastlet/action"
-	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 )
@@ -296,12 +295,12 @@ func TestResourceCommitmentCreateFailedThenDelete(t *testing.T) {
 func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	runtime := newAdmissionRuntime()
 	runtime.allocation = fastletapi.RuntimeAllocation{Network: fastletapi.NetworkAllocation{
-		IP: "172.30.0.2", Gateway: "172.30.0.1", PrivateCIDR: "172.30.0.0/24", HostVeth: "host-v2",
+		IP: "172.30.0.2", Gateway: "172.30.0.1", PrivateCIDR: "172.30.0.0/24", HostVeth: "host-a",
 	}}
-	caller := &strictDeleteActionCaller{failRead: true, failRemove: true}
-	actions, err := fastletaction.NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{{
+	caller := &restartAwareActionCaller{instance: "handler-1"}
+	actions, err := fastletaction.NewManager([]apiv1alpha2.ActionHandler{{
 		Name: "egress", TargetHTTPPort: 18080,
-	}}, actionapi.APIVersionV2, caller)
+	}}, caller)
 	require.NoError(t, err)
 	actions.Start(t.Context())
 	require.Eventually(t, actions.Ready, 3*time.Second, time.Millisecond)
@@ -311,8 +310,8 @@ func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	config.ActionManager, config.RoutePublisher = actions, publisher
 	m, err := newTestSandboxManagerWithConfig(runtime, config)
 	require.NoError(t, err)
-	req := resourceAwareRequest("strict-owner", profile)
-	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: "{}"}}
+	req := resourceAwareRequest("binding-rollback", profile)
+	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "undeclared", Input: "{}"}}
 	req.Completion = fastletapi.CreateCompletionReady
 	response, err := m.CreateSandbox(t.Context(), req)
 	requireFastletCode(t, err, fastletapi.ErrorActionUnavailable)
@@ -322,22 +321,12 @@ func TestResourceCommitmentBindingRollbackAndDeleteRetry(t *testing.T) {
 	ensures, _ := runtime.counts()
 	require.Zero(t, ensures)
 
-	caller.mu.Lock()
-	caller.failRead = false
-	caller.mu.Unlock()
+	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: "{}"}}
 	createCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	_, err = m.CreateSandbox(createCtx, req)
 	require.NoError(t, err)
 	deleteReq := &fastletapi.DeleteSandboxRequest{Identity: req.Identity}
-	_, err = m.DeleteSandbox(deleteReq)
-	requireFastletCode(t, err, fastletapi.ErrorActionUnavailable)
-	waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateTerminating)
-	checkResourceCommitments(t, m, "1", "5Gi", true)
-
-	caller.mu.Lock()
-	caller.failRemove = false
-	caller.mu.Unlock()
 	_, err = m.DeleteSandbox(deleteReq)
 	require.NoError(t, err)
 	waitForCommitmentPhase(t, m, req.Identity.SandboxUID, sandboxStateDeleteFailed)
@@ -518,7 +507,7 @@ func TestResourceCommitmentRecoverAndRemoveInvalidLimits(t *testing.T) {
 		base.sandboxes[record.Config.Identity.SandboxUID] = record
 	}
 	base.mu.Unlock()
-	runtime.recoverFn = func(ctx context.Context, _ []*runtimecontract.Sandbox, _ runtimecontract.RetireOwner) error {
+	runtime.recoverFn = func(ctx context.Context, _ []*runtimecontract.Sandbox) error {
 		return base.DeleteSandbox(ctx, cleaned.Config.Identity)
 	}
 	// Only the final inventory contributes new commitments.

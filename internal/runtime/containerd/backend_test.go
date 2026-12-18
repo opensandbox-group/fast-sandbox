@@ -558,13 +558,13 @@ func TestBackendRecoverRequiresReadyProbe(t *testing.T) {
 	t.Run("no probe configured", func(t *testing.T) {
 		backend := newBackendRuntime(t, newFakeContainerStore(container), newFakeTaskClient(), manager, nil)
 		backend.probe = nil
-		_, err := backend.Recover(context.Background(), nil)
+		_, err := backend.Recover(context.Background())
 		require.ErrorContains(t, err, "no independent runtime health probe is configured")
 		require.Equal(t, 1, manager.Snapshot().Bound, "a gated recovery must not release the slot")
 	})
 	t.Run("degraded probe", func(t *testing.T) {
 		backend := newBackendRuntime(t, newFakeContainerStore(container), newFakeTaskClient(), manager, unavailableProbe)
-		_, err := backend.Recover(context.Background(), nil)
+		_, err := backend.Recover(context.Background())
 		require.ErrorContains(t, err, "runtime health probe reports ContainerdUnavailable")
 		require.Equal(t, 1, manager.Snapshot().Bound, "a gated recovery must not release the slot")
 	})
@@ -580,7 +580,7 @@ func TestBackendRecoverBlocksOnIncompleteInventory(t *testing.T) {
 	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
 	objects.failGet(identity.SandboxUID, 0, inventoryTestUnavailable)
 
-	_, err := backend.Recover(context.Background(), nil)
+	_, err := backend.Recover(context.Background())
 	require.ErrorContains(t, err, "runtime inventory is incomplete")
 	require.Equal(t, 1, manager.Snapshot().Bound, "an incomplete inventory must not reach destructive reconciliation")
 	anchor, err := backend.anchorStore().load(identity.SandboxUID)
@@ -598,7 +598,7 @@ func TestBackendRecoverBlocksOnCorruptOwnerAnchor(t *testing.T) {
 	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
 	require.NoError(t, writeCorruptAnchor(backend.anchorStore(), "sandbox-corrupt"))
 
-	_, err := backend.Recover(context.Background(), nil)
+	_, err := backend.Recover(context.Background())
 	require.ErrorContains(t, err, "owner anchor evidence is incomplete")
 	require.Equal(t, 1, manager.Snapshot().Bound, "incomplete anchor evidence must not reach destructive reconciliation")
 }
@@ -620,10 +620,10 @@ func (c *flakyRuntimeProcessCleaner) EnsureRuntimeProcessesAbsent(context.Contex
 	return nil
 }
 
-func TestBackendRecoverConfirmsResidualExitBeforeRetiringOwner(t *testing.T) {
+func TestBackendRecoverConfirmsResidualExitBeforeReleasingResources(t *testing.T) {
 	// kata-fc VMs can outlive their containerd objects: recovery must confirm
-	// the residual runtime process is absent before retiring the Action owner,
-	// otherwise Actions are deleted for a Sandbox that can still serve.
+	// the residual runtime process is absent before releasing the slot and
+	// removing the owner anchor.
 	manager := newRecoverNetworkManager(t)
 	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
 	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
@@ -632,24 +632,15 @@ func TestBackendRecoverConfirmsResidualExitBeforeRetiringOwner(t *testing.T) {
 	backend.nodeCleanup = cleaner
 	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
 
-	retired := 0
-	_, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
-		retired++
-		return nil
-	})
+	_, err := backend.Recover(context.Background())
 	require.ErrorContains(t, err, "residual process cleanup")
-	require.Zero(t, retired, "the owner must not be retired while the residual runtime may still run")
 	require.Equal(t, 1, manager.Snapshot().Bound, "a pending residual cleanup must keep the slot")
 	anchor, err := backend.anchorStore().load(identity.SandboxUID)
 	require.NoError(t, err)
 	require.NotNil(t, anchor, "a pending residual cleanup must keep the anchor for retry")
 
-	sandboxes, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
-		retired++
-		return nil
-	})
+	sandboxes, err := backend.Recover(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 1, retired, "the owner is retired once the residual exit is confirmed")
 	require.Empty(t, sandboxes)
 	require.Equal(t, 0, manager.Snapshot().Bound)
 	anchor, err = backend.anchorStore().load(identity.SandboxUID)
@@ -690,19 +681,13 @@ func TestBackendInspectFencesAbsentTaskForResidualRuntimes(t *testing.T) {
 func TestBackendRecoverConvergesAnchorsWithoutNetworkManager(t *testing.T) {
 	// Anchors are committed before slot acquisition, so they can own
 	// containerd, cgroup, and residual-process state without a network
-	// manager: recovery must converge them and retire their owner instead of
-	// returning early.
+	// manager: recovery must converge them instead of returning early.
 	identity, _, _ := backendAttempt(t, nil, recoverTestSandboxUID, 1, 1)
 	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), nil, nil)
 	saveActiveAnchor(t, backend.anchorStore(), identity, fastletapi.RuntimeAllocation{})
 
-	retired := 0
-	sandboxes, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
-		retired++
-		return nil
-	})
+	sandboxes, err := backend.Recover(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 1, retired, "the container-gone anchor's owner must be retired without networking")
 	require.Empty(t, sandboxes)
 	anchor, err := backend.anchorStore().load(identity.SandboxUID)
 	require.NoError(t, err)
@@ -718,7 +703,7 @@ func TestBackendRecoverBackfillsAnchorsWithoutNetworkManager(t *testing.T) {
 	tasks.tasks[identity.SandboxUID] = backendTask(identity.SandboxUID, tasktypes.Status_RUNNING)
 	backend := newBackendRuntime(t, objects, tasks, nil, nil)
 
-	sandboxes, err := backend.Recover(context.Background(), nil)
+	sandboxes, err := backend.Recover(context.Background())
 	require.NoError(t, err)
 	require.Len(t, sandboxes, 1)
 	require.True(t, sandboxes[0].Recovered)
@@ -728,58 +713,20 @@ func TestBackendRecoverBackfillsAnchorsWithoutNetworkManager(t *testing.T) {
 	require.Equal(t, ownerAnchorPhaseActive, anchor.Phase)
 }
 
-func TestBackendRecoverRetiresOwnerBeforeReleasingResources(t *testing.T) {
+func TestBackendRecoverReleasesOrphanAnchorResources(t *testing.T) {
 	// The container and task were lost in the crash: only the owner anchor and
-	// its bound slot survived. Recovery must retire the Action owner first,
-	// then release the slot by owner and remove the anchor.
+	// its bound slot survived. Recovery must release the slot by owner and
+	// remove the anchor.
 	manager := newRecoverNetworkManager(t)
 	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
 	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
 	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
 
-	var retired []*runtimecontract.Sandbox
-	sandboxes, err := backend.Recover(context.Background(), func(_ context.Context, sandbox *runtimecontract.Sandbox) error {
-		retired = append(retired, sandbox)
-		return nil
-	})
+	sandboxes, err := backend.Recover(context.Background())
 	require.NoError(t, err)
-	require.Len(t, retired, 1)
-	require.Equal(t, identity.SandboxUID, retired[0].Config.Identity.SandboxUID)
-	require.Equal(t, runtimecontract.ObservationExitedConfirmed, retired[0].Observation.State)
-	require.Equal(t, allocation.Network.SlotID, retired[0].Allocation.Network.SlotID)
-
 	require.Empty(t, sandboxes, "the converged attempt is no longer live")
-	require.Equal(t, 0, manager.Snapshot().Bound, "the retired attempt's slot must be released by owner")
+	require.Equal(t, 0, manager.Snapshot().Bound, "the converged attempt's slot must be released by owner")
 	anchor, err := backend.anchorStore().load(identity.SandboxUID)
-	require.NoError(t, err)
-	require.Nil(t, anchor)
-}
-
-func TestBackendRecoverKeepsResourcesWhenRetireOwnerFails(t *testing.T) {
-	manager := newRecoverNetworkManager(t)
-	identity, allocation, _ := backendAttempt(t, manager, recoverTestSandboxUID, 1, 1)
-	backend := newBackendRuntime(t, newFakeContainerStore(), newFakeTaskClient(), manager, nil)
-	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
-
-	failures := 1
-	_, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error {
-		if failures > 0 {
-			failures--
-			return errors.New("action store unavailable")
-		}
-		return nil
-	})
-	require.ErrorContains(t, err, "retire Action owner")
-	require.Equal(t, 1, manager.Snapshot().Bound, "a failed retirement must keep the slot for retry")
-	anchor, err := backend.anchorStore().load(identity.SandboxUID)
-	require.NoError(t, err)
-	require.NotNil(t, anchor, "a failed retirement must keep the anchor for retry")
-
-	sandboxes, err := backend.Recover(context.Background(), func(context.Context, *runtimecontract.Sandbox) error { return nil })
-	require.NoError(t, err)
-	require.Empty(t, sandboxes)
-	require.Equal(t, 0, manager.Snapshot().Bound)
-	anchor, err = backend.anchorStore().load(identity.SandboxUID)
 	require.NoError(t, err)
 	require.Nil(t, anchor)
 }
@@ -793,7 +740,7 @@ func TestBackendRecoverReturnsLiveInventoryMarkedRecovered(t *testing.T) {
 	backend := newBackendRuntime(t, objects, tasks, manager, nil)
 	saveActiveAnchor(t, backend.anchorStore(), identity, allocation)
 
-	sandboxes, err := backend.Recover(context.Background(), nil)
+	sandboxes, err := backend.Recover(context.Background())
 	require.NoError(t, err)
 	require.Len(t, sandboxes, 1)
 	require.True(t, sandboxes[0].Recovered)
@@ -844,7 +791,7 @@ func TestBackendLegacyIdentityRecoverInspectRouteAndDelete(t *testing.T) {
 	tasks.tasks[recoverTestSandboxUID] = backendTask(recoverTestSandboxUID, tasktypes.Status_RUNNING)
 	backend := newBackendRuntime(t, objects, tasks, manager, nil)
 
-	sandboxes, err := backend.Recover(ctx, nil)
+	sandboxes, err := backend.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, sandboxes, 1)
 	require.Equal(t, 1, manager.Snapshot().Bound, "legacy live container must retain its bound slot across recovery")

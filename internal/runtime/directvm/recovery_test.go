@@ -27,7 +27,7 @@ func TestRecoverAbortsBeforeSlotReconcileOnUnreadableInventory(t *testing.T) {
 	h.store.listErr = errors.New("corrupt instance record JSON")
 	h.events.reset()
 
-	_, err = h.coord.Recover(ctx, nil)
+	_, err = h.coord.Recover(ctx)
 	require.Error(t, err)
 	require.Equal(t, 0, h.network.reconcileCalls, "unreadable inventory must never reach destructive slot reconciliation")
 	_, hasSlot := h.network.Lookup(id.SandboxUID)
@@ -49,7 +49,7 @@ func TestRecoverAdoptsVerifiedRunningAndRestoresProtection(t *testing.T) {
 	h.artifacts.mu.Unlock()
 	h.events.reset()
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.True(t, recovered[0].Recovered)
@@ -81,7 +81,7 @@ func TestRecoverFencedVMPreservesSlotDiskArtifactProtectionAndLiveReconciles(t *
 	h.artifacts.mu.Unlock()
 	h.vmm.inspectErr = errors.New("ambiguous control socket after restart")
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.True(t, recovered[0].Recovered)
@@ -126,64 +126,30 @@ func TestRecoverFencedVMPreservesSlotDiskArtifactProtectionAndLiveReconciles(t *
 	require.NoError(t, desc.Validate())
 }
 
-func TestRecoverConfirmedExitRetiresOwnerBeforeCleanupAndGatesOnFailure(t *testing.T) {
+func TestRecoverConfirmedExitRunsCleanupBeforeResourceRelease(t *testing.T) {
 	t.Parallel()
 
-	t.Run("RetireOwner runs after confirmed exit and strictly before Cleanup and releases", func(t *testing.T) {
-		t.Parallel()
-		h := newTestHarness(t)
-		ctx := context.Background()
-		id := makeIdentity("sb-exited", 1, 1)
-		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
-		require.NoError(t, err)
+	h := newTestHarness(t)
+	ctx := context.Background()
+	id := makeIdentity("sb-exited", 1, 1)
+	_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
+	require.NoError(t, err)
 
-		h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "guest shutdown"})
-		h.events.reset()
+	h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "guest shutdown"})
+	h.events.reset()
 
-		recovered, err := h.coord.Recover(ctx, func(_ context.Context, sb *runtimecontract.Sandbox) error {
-			h.events.add("retireOwner:" + sb.Config.Identity.SandboxUID)
-			return nil
-		})
-		require.NoError(t, err)
-		require.Len(t, recovered, 1)
-		require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
+	recovered, err := h.coord.Recover(ctx)
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
 
-		events := h.events.snapshot()
-		retireIdx := indexOf(events, "retireOwner:sb-exited")
-		cleanupIdx := indexOf(events, "vmm.Cleanup")
-		releaseSlotIdx := indexOf(events, "network.Release")
-		releaseBootIdx := indexOf(events, "artifacts.ReleaseBoot")
-		require.Positive(t, retireIdx)
-		require.Less(t, retireIdx, cleanupIdx, "RetireOwner must run before VMM.Cleanup")
-		require.Less(t, cleanupIdx, releaseSlotIdx, "VMM.Cleanup must run before resource release")
-		require.Less(t, cleanupIdx, releaseBootIdx)
-	})
-
-	t.Run("RetireOwner failure leaves resources intact for retry", func(t *testing.T) {
-		t.Parallel()
-		h := newTestHarness(t)
-		ctx := context.Background()
-		id := makeIdentity("sb-retire-fail", 1, 1)
-		_, err := h.coord.EnsureSandbox(ctx, makeEnsureInput(id, "ubuntu:22.04"))
-		require.NoError(t, err)
-
-		h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "oom"})
-		h.events.reset()
-
-		_, err = h.coord.Recover(ctx, func(_ context.Context, _ *runtimecontract.Sandbox) error {
-			h.events.add("retireOwner:fail")
-			return errors.New("action retirement unavailable")
-		})
-		require.Error(t, err)
-
-		events := h.events.snapshot()
-		require.NotContains(t, events, "vmm.Cleanup")
-		require.NotContains(t, events, "network.Release")
-		require.NotContains(t, events, "artifacts.ReleaseBoot")
-		require.Equal(t, 0, h.network.reconcileCalls)
-		_, hasSlot := h.network.Lookup(id.SandboxUID)
-		require.True(t, hasSlot)
-	})
+	events := h.events.snapshot()
+	cleanupIdx := indexOf(events, "vmm.Cleanup")
+	releaseSlotIdx := indexOf(events, "network.Release")
+	releaseBootIdx := indexOf(events, "artifacts.ReleaseBoot")
+	require.GreaterOrEqual(t, cleanupIdx, 0)
+	require.Less(t, cleanupIdx, releaseSlotIdx, "VMM.Cleanup must run before resource release")
+	require.Less(t, cleanupIdx, releaseBootIdx)
 }
 
 func TestTerminalFailureRecordSurvivesReleaseUntilDeleteAck(t *testing.T) {
@@ -222,7 +188,7 @@ func TestTerminalFailureRecordSurvivesReleaseUntilDeleteAck(t *testing.T) {
 	require.NoError(t, h.coord.CleanupTerminalFailure(ctx, id))
 
 	// Recover preserves the unacknowledged terminal record without releasing or dropping it.
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
@@ -268,7 +234,7 @@ func TestRecoverJointAttachmentWithLostPrepareBootResult(t *testing.T) {
 	h.artifacts.jointDevices[attemptKey(id)] = "/dev/overlaybd/sb-lost-prep"
 	h.artifacts.mu.Unlock()
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Empty(t, recovered)
 
@@ -308,7 +274,7 @@ func TestRecoverInterruptedCaptureResumesAndAdopts(t *testing.T) {
 	})
 	h.events.reset()
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.False(t, recovered[0].RecoveryRequired)
@@ -365,7 +331,7 @@ func TestRecoverPreparingReclaimsOrphanedSeparateDisk(t *testing.T) {
 		CreatedAt:    h.now.Unix(),
 	})
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Empty(t, recovered)
 	require.Contains(t, h.storage.recovered, attemptKey(id))
@@ -428,7 +394,7 @@ func TestRecoverStartingCheckpointCompletesPendingPlatformStateImport(t *testing
 		t.Parallel()
 		h, id, _ := seedStartingCheckpoint(t, "sb-rec-import", false)
 
-		recovered, err := h.coord.Recover(context.Background(), nil)
+		recovered, err := h.coord.Recover(context.Background())
 		require.NoError(t, err)
 		require.Len(t, recovered, 1)
 		require.True(t, recovered[0].Observation.VerifiedRunning())
@@ -485,7 +451,7 @@ func TestRecoverFencedExitedAttemptReturnsClearedFencesMatchingInspect(t *testin
 	h.store.seed(rec)
 	h.vmm.setVM(id, fakeVMRuntime{state: directvm.VMProcessExited, message: "died while fenced"})
 
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.Equal(t, runtimecontract.ObservationTerminalFailed, recovered[0].Observation.State)
@@ -557,7 +523,7 @@ func TestRecoverPreservesIntentionalCheckpointPauseUntilDeleteOrReconcile(t *tes
 	// Same-Pod restart recovery must preserve the deliberate checkpoint pause
 	// without calling RecoverCapture or setting RecoveryRequired.
 	h.events.reset()
-	recovered, err := h.coord.Recover(ctx, nil)
+	recovered, err := h.coord.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)
 	require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
@@ -629,7 +595,7 @@ func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
 		}
 
 		h.events.reset()
-		recovered, err := h.coord.Recover(ctx, nil)
+		recovered, err := h.coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, recovered, 1)
 		require.Contains(t, h.events.snapshot(), "vmm.RecoverCapture")
@@ -670,7 +636,7 @@ func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
 		}
 
 		h.events.reset()
-		recovered, err := h.coord.Recover(ctx, nil)
+		recovered, err := h.coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, recovered, 1)
 		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
@@ -690,7 +656,7 @@ func TestRecoverIntentionalCheckpointPauseRequiresRecoveryHandle(t *testing.T) {
 			return true, nil
 		}
 		h.events.reset()
-		repeated, err := h.coord.Recover(ctx, nil)
+		repeated, err := h.coord.Recover(ctx)
 		require.NoError(t, err)
 		require.Len(t, repeated, 1)
 		require.NotContains(t, h.events.snapshot(), "vmm.RecoverCapture")
