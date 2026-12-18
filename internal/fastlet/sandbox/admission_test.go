@@ -1011,6 +1011,49 @@ func TestAtomicCreateRejectsUnavailableNetworkResource(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestFailedCreateCleanupFencesSameAttachmentRetryWithGenerationFenced(t *testing.T) {
+	runtime := newAdmissionRuntime()
+	runtime.ensureError = errors.New("injected runtime failure")
+	caller := &restartAwareActionCaller{instance: "handler-1"}
+	actionManager, err := fastletaction.NewManager([]apiv1alpha2.ActionHandler{{
+		Name: "egress", TargetHTTPPort: 18080,
+	}}, caller)
+	require.NoError(t, err)
+	probeCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	actionManager.Start(probeCtx)
+	require.Eventually(t, actionManager.Ready, time.Second, 10*time.Millisecond)
+	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
+		Capacity: 1, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
+	})
+	require.NoError(t, err)
+
+	req := ensureRequest("resume-fenced", 1, 1)
+	req.ActionBindings = []fastletapi.ActionBindingInput{{Handler: "egress", Input: `{}`}}
+	_, err = manager.CreateSandbox(context.Background(), req)
+	require.Error(t, err)
+
+	runtime.mu.Lock()
+	runtime.ensureError = nil
+	runtime.mu.Unlock()
+
+	resp, err := manager.CreateSandbox(context.Background(), req)
+	requireFastletCode(t, err, fastletapi.ErrorGenerationFenced)
+	require.Equal(t, fastletapi.CreateDispositionGenerationFenced, resp.Disposition)
+	var failure *fastletapi.FastletError
+	require.ErrorAs(t, err, &failure)
+	require.False(t, failure.Retryable)
+	ensures, _ := runtime.counts()
+	require.Equal(t, 1, ensures, "terminal attachment retry must fail before EnsureSandbox")
+	admission, _, _ := manager.State()
+	require.Zero(t, admission.Used)
+
+	next := ensureRequest("resume-fenced", 1, 2)
+	next.ActionBindings = req.ActionBindings
+	_, err = manager.CreateSandbox(context.Background(), next)
+	require.NoError(t, err)
+}
+
 func TestDeletedIdentityCannotBeResurrectedByDelayedCreate(t *testing.T) {
 	manager := newAdmissionManager(t, newAdmissionRuntime(), 1)
 	request := ensureRequest("sandbox-a", 1, 1)
