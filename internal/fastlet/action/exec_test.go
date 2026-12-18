@@ -74,7 +74,7 @@ type stubHTTPCaller struct {
 	onInvoke func(int32, actionapi.Request) error
 }
 
-func (c *stubHTTPCaller) Status(context.Context, int32, string) (actionapi.HandlerStatus, error) {
+func (c *stubHTTPCaller) Status(context.Context, int32) (actionapi.HandlerStatus, error) {
 	return c.status, nil
 }
 
@@ -85,7 +85,7 @@ func (c *stubHTTPCaller) Invoke(_ context.Context, port int32, req actionapi.Req
 	return nil
 }
 
-func (c *stubHTTPCaller) Relay(context.Context, int32, string, actionapi.Owner, string, string, []byte) (int, []byte, error) {
+func (c *stubHTTPCaller) Relay(context.Context, int32, string, string, string, []byte) (int, []byte, error) {
 	return 200, nil, nil
 }
 
@@ -149,7 +149,7 @@ func TestExecActionOrdersAfterHTTPAndPassesInputOnStdin(t *testing.T) {
 	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[1].State)
 
 	// Relay must be rejected on exec handlers.
-	_, _, relayErr := manager.RelayHandler(context.Background(), att, "runtime-init", "POST", "/x", nil)
+	_, _, relayErr := manager.RelayHandler(context.Background(), att.SandboxUID, "runtime-init", "POST", "/x", nil)
 	require.ErrorContains(t, relayErr, "does not support HTTP relay")
 }
 
@@ -548,12 +548,12 @@ func TestRuntimeInitRetryBudgetPreemptedByDelete(t *testing.T) {
 		})
 	})
 
-	t.Run("in-flight slow attempt preempted by DeleteOwned", func(t *testing.T) {
+	t.Run("in-flight slow attempt preempted by Delete", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			handler := runtimeInitHandler()
 			handler.Exec.MaxRetries = 10
 			handler.Exec.TimeoutSeconds = 15
-			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{handler}, actionapi.APIVersionV2, nil)
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler}, nil)
 			require.NoError(t, err)
 
 			attemptStarted := make(chan struct{})
@@ -569,7 +569,6 @@ func TestRuntimeInitRetryBudgetPreemptedByDelete(t *testing.T) {
 			manager.SetExecRunner(runner)
 
 			att := attachment("sb-delete-inflight")
-			att.APIVersion = actionapi.APIVersionV2
 			att.FastletPodUID = "pod-1"
 			att.InstanceGeneration = 1
 			att.AssignmentAttempt = 1
@@ -585,58 +584,12 @@ func TestRuntimeInitRetryBudgetPreemptedByDelete(t *testing.T) {
 			deleteStart := time.Now()
 			deleteCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			require.NoError(t, manager.DeleteOwned(deleteCtx, att))
+			require.NoError(t, manager.Delete(deleteCtx, att.SandboxUID))
 			require.Less(t, time.Since(deleteStart), 100*time.Millisecond)
 			synctest.Wait()
 
 			require.Equal(t, 1, runner.count())
 			require.Nil(t, manager.getState(att.SandboxUID))
-		})
-	})
-
-	t.Run("stale owner DeleteOwned does not preempt active runtime-init", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			handler := runtimeInitHandler()
-			handler.Exec.MaxRetries = 10
-			handler.Exec.TimeoutSeconds = 15
-			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{handler}, actionapi.APIVersionV2, nil)
-			require.NoError(t, err)
-
-			attemptStarted := make(chan struct{})
-			releaseAttempt := make(chan struct{})
-			runner := &recordingExecRunner{fn: func(ctx context.Context, _ int, _ ExecRequest) ExecResult {
-				close(attemptStarted)
-				select {
-				case <-ctx.Done():
-					return ExecResult{ExitCode: -1, Err: ctx.Err()}
-				case <-releaseAttempt:
-					return ExecResult{}
-				}
-			}}
-			manager.SetExecRunner(runner)
-
-			att := attachment("sb-stale-delete")
-			att.APIVersion = actionapi.APIVersionV2
-			att.FastletPodUID = "pod-1"
-			att.InstanceGeneration = 2
-			att.AssignmentAttempt = 1
-			att.RouteGeneration = 1
-			stale := att
-			stale.ID = "att-old"
-			stale.InstanceGeneration = 1
-
-			require.NoError(t, manager.RegisterDesired(att, 1, []DesiredInput{{Handler: handler.Name, Input: `{}`}}))
-			require.NoError(t, manager.RecordHook(att.SandboxUID, att, actionapi.LifecycleHookDataPlaneReady, 1))
-			<-attemptStarted
-
-			require.ErrorContains(t, manager.DeleteOwned(context.Background(), stale), "stale Sandbox owner")
-			close(releaseAttempt)
-			synctest.Wait()
-
-			statuses, appliedGen := manager.Statuses(att.SandboxUID)
-			require.Equal(t, int64(1), appliedGen)
-			require.Len(t, statuses, 1)
-			require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
 		})
 	})
 

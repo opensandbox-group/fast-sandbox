@@ -399,15 +399,13 @@ func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRec
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
-	var retireOwner runtimecontract.RetireOwner
+	var beforeCleanup func(context.Context) error
 	if networkNotified {
 		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.BeforeNetworkRelease != nil {
-			retireOwner = func(retireCtx context.Context, _ *runtimecontract.Sandbox) error {
-				return hooks.BeforeNetworkRelease(retireCtx)
-			}
+			beforeCleanup = hooks.BeforeNetworkRelease
 		}
 	}
-	err := c.teardownRecord(cleanupCtx, &record, false, retireOwner, false, "")
+	err := c.teardownRecord(cleanupCtx, &record, false, beforeCleanup, false, "")
 	if err != nil && errors.Is(err, ErrExitUnconfirmed) {
 		record.RecoveryRequired = true
 		record.BootRecoveryPending = true
@@ -606,13 +604,13 @@ func (c *Coordinator) ReapSandbox(ctx context.Context, identity fastletapi.Sandb
 // teardownRecord executes the shared FSEP-0006 cleanup pipeline:
 //
 //	Stop (unless exit already confirmed) -> [Commit TerminalFailed] ->
-//	[RetireOwner] -> VMM.Cleanup -> Release(infra, cgroup, slot, disk, boot) ->
+//	[beforeCleanup] -> VMM.Cleanup -> Release(infra, cgroup, slot, disk, boot) ->
 //	[Commit ResourcesReleased | Forget]
 func (c *Coordinator) teardownRecord(
 	ctx context.Context,
 	record *InstanceRecord,
 	alreadyExited bool,
-	retireOwner runtimecontract.RetireOwner,
+	beforeCleanup func(context.Context) error,
 	retainTerminal bool,
 	terminalMessage string,
 ) error {
@@ -636,15 +634,8 @@ func (c *Coordinator) teardownRecord(
 		}
 	}
 
-	if retireOwner != nil {
-		obs := runtimecontract.RuntimeObservation{
-			State:   runtimecontract.ObservationExitedConfirmed,
-			Message: record.FailureMessage,
-		}
-		if record.Phase == InstancePhaseTerminalFailed {
-			obs.State = runtimecontract.ObservationTerminalFailed
-		}
-		if err := retireOwner(ctx, projectSandbox(*record, obs, true)); err != nil {
+	if beforeCleanup != nil {
+		if err := beforeCleanup(ctx); err != nil {
 			return err
 		}
 	}

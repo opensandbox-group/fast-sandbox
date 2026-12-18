@@ -890,10 +890,8 @@ func sandboxMetadataFromInfo(sandboxID string, info containers.Container) *Sandb
 // teardown converge through the shared teardown chain before Reconcile, so
 // their bound slots are released by owner instead of being destroyed as
 // orphans; live attempts are only re-anchored, never cleaned up, during
-// recovery. It hands retireOwner every anchor whose container is confirmed
-// gone, so Action retirement completes before teardown releases any resource.
-// A retireOwner failure leaves the anchor and its resources intact for retry.
-func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata, retireOwner runtimecontract.RetireOwner) error {
+// recovery.
+func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []*SandboxMetadata) error {
 	store := r.anchorStore()
 	anchors, err := store.list()
 	if err != nil {
@@ -916,7 +914,7 @@ func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []
 		if err != nil {
 			return err
 		}
-		converged, err := r.recoverAnchoredSandbox(ctx, anchor, liveByUID[sandboxUID], retireOwner)
+		converged, err := r.recoverAnchoredSandbox(ctx, anchor, liveByUID[sandboxUID])
 		releaseLifecycle()
 		if err != nil {
 			return fmt.Errorf("recover owner anchor for sandbox %q: %w", sandboxUID, err)
@@ -976,25 +974,17 @@ func (r *BackendRuntime) recoverRuntimeResources(ctx context.Context, managed []
 // recoverAnchoredSandbox converges one persisted owner anchor against the
 // live containerd inventory. It reports whether the anchor's teardown
 // completed during recovery. The caller holds the Sandbox UID lifecycle lock.
-func (r *BackendRuntime) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor, live *SandboxMetadata, retireOwner runtimecontract.RetireOwner) (bool, error) {
+func (r *BackendRuntime) recoverAnchoredSandbox(ctx context.Context, anchor *ownerAnchor, live *SandboxMetadata) (bool, error) {
 	sandboxUID := anchor.Identity.SandboxUID
 	switch {
 	case live == nil:
 		// The containerd container is confirmed gone. A residual runtime
 		// process (kata-fc VMs) can still outlive its containerd objects, so
-		// confirm its exit before retiring the Action owner: retiring while
-		// the runtime can still serve would delete Actions for a live Sandbox.
-		// Then finish the recorded teardown by owner so the bound slot and
-		// per-UID resources are released by their owner instead of orphan
-		// reconciliation. A failure here or in retireOwner keeps the anchor
-		// and its resources intact for the next recovery.
+		// confirm its exit before releasing the bound slot and per-UID
+		// resources by owner instead of orphan reconciliation. A failure here
+		// keeps the anchor and its resources intact for the next recovery.
 		if err := r.ensureResidualProcessAbsent(ctx, sandboxUID); err != nil {
 			return false, err
-		}
-		if retireOwner != nil {
-			if err := retireOwner(ctx, sandboxFromAnchor(anchor)); err != nil {
-				return false, fmt.Errorf("retire Action owner before recovering resources of sandbox %q: %w", sandboxUID, err)
-			}
 		}
 		scope := &sandboxTeardown{sandboxID: sandboxUID, anchor: anchor, owner: r.ownerFromIdentity(anchor.Identity)}
 		if err := r.teardownSandboxLocked(ctx, scope); err != nil {

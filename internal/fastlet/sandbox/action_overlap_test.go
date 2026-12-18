@@ -39,13 +39,10 @@ func newOverlapActionCaller() *overlapActionCaller {
 	}
 }
 
-func (c *overlapActionCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	if apiVersion == "" {
-		apiVersion = actionapi.APIVersion
-	}
+func (c *overlapActionCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: c.instanceID}, nil
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: c.instanceID}, nil
 }
 
 func (c *overlapActionCaller) Invoke(ctx context.Context, _ int32, req actionapi.Request) error {
@@ -79,8 +76,8 @@ func (c *overlapActionCaller) Invoke(ctx context.Context, _ int32, req actionapi
 	return nil
 }
 
-func (c *overlapActionCaller) Relay(_ context.Context, _ int32, _ string, _ actionapi.Owner, _, _ string, _ []byte) (int, []byte, error) {
-	return 200, []byte(`{"state":"Absent"}`), nil
+func (c *overlapActionCaller) Relay(_ context.Context, _ int32, _, _, _ string, _ []byte) (int, []byte, error) {
+	return 200, nil, nil
 }
 
 func (c *overlapActionCaller) snapshot() ([]actionapi.Request, []oteltrace.TraceID) {
@@ -114,9 +111,9 @@ func testOverlapNetwork() fastletapi.NetworkAllocation {
 	}
 }
 
-func readyOverlapActionManager(t *testing.T, handlers []apiv1alpha2.ActionHandler, apiVersion string, caller fastletaction.Caller) *fastletaction.Manager {
+func readyOverlapActionManager(t *testing.T, handlers []apiv1alpha2.ActionHandler, caller fastletaction.Caller) *fastletaction.Manager {
 	t.Helper()
-	actionManager, err := fastletaction.NewManagerWithAPIVersion(handlers, apiVersion, caller)
+	actionManager, err := fastletaction.NewManager(handlers, caller)
 	require.NoError(t, err)
 	actionManager.Start(t.Context())
 	require.Eventually(t, func() bool {
@@ -139,7 +136,7 @@ func TestCreateSandboxOverlapsSetBindingWithRuntimeStartup(t *testing.T) {
 		Name:           "egress",
 		TargetHTTPPort: 18080,
 		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	releaseVM := make(chan struct{})
@@ -231,7 +228,7 @@ func TestCreateSandboxEarlySetBindingDoesNotPrematurelyReadyBeforeDataPlaneHook(
 		Name:           "egress",
 		TargetHTTPPort: 18080,
 		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	releaseVM := make(chan struct{})
@@ -308,7 +305,7 @@ func TestCreateSandboxEarlySetBindingHooklessHTTPHandlerPromotesToRunning(t *tes
 			actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
 				Name:           "audit",
 				TargetHTTPPort: 18081,
-			}}, actionapi.APIVersion, caller)
+			}}, caller)
 
 			netAlloc := testOverlapNetwork()
 			releaseVM := make(chan struct{})
@@ -373,7 +370,7 @@ func TestCreateSandboxEarlySetBindingCleanedUpOnRuntimeFailure(t *testing.T) {
 		Name:           "egress",
 		TargetHTTPPort: 18080,
 		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	base := newAdmissionRuntime()
@@ -420,7 +417,7 @@ func TestCreateSandboxEarlySetBindingSkippedAfterConcurrentDelete(t *testing.T) 
 		Name:           "egress",
 		TargetHTTPPort: 18080,
 		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady},
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	ensureEntered := make(chan struct{})
@@ -470,39 +467,6 @@ func TestCreateSandboxEarlySetBindingSkippedAfterConcurrentDelete(t *testing.T) 
 }
 
 func TestCreateSandboxOverlapSafetyGuards(t *testing.T) {
-	t.Run("strict Actions v2 skips early dispatch", func(t *testing.T) {
-		caller := &strictDeleteActionCaller{}
-		actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
-			Name:           "egress",
-			TargetHTTPPort: 18080,
-			Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady},
-		}}, actionapi.APIVersionV2, caller)
-
-		netAlloc := testOverlapNetwork()
-		var hookAttached bool
-		base := newAdmissionRuntime()
-		base.allocation = fastletapi.RuntimeAllocation{Network: netAlloc}
-		rt := &overlapRuntime{
-			admissionRuntime: base,
-			onEnsure: func(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
-				hookAttached = runtimecontract.CreateHooksFromContext(ctx).OnNetworkAllocated != nil
-				return base.EnsureSandbox(ctx, input)
-			},
-		}
-
-		manager, err := newTestSandboxManagerWithConfig(rt, SandboxManagerConfig{
-			Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager,
-		})
-		require.NoError(t, err)
-
-		req := overlapCreateRequest("sb-strict-v2", []fastletapi.ActionBindingInput{
-			{Handler: "egress", Input: `{"default":"deny"}`},
-		})
-		_, err = manager.CreateSandbox(t.Context(), req)
-		require.NoError(t, err)
-		require.False(t, hookAttached, "strict Actions v2 must not attach early overlap hook")
-	})
-
 	t.Run("hookless exec handler skips early dispatch", func(t *testing.T) {
 		var execRan atomic.Bool
 		actionManager, err := fastletaction.NewManager([]apiv1alpha2.ActionHandler{{
@@ -562,7 +526,7 @@ func TestCreateSandboxOverlapSafetyGuards(t *testing.T) {
 					Command: []string{"/usr/bin/init-helper", "{{.Attachment.Network.IP}}"},
 				},
 			},
-		}, actionapi.APIVersion, caller)
+		}, caller)
 		actionManager.SetExecRunner(stubExecRunner{
 			fn: func(_ context.Context, _ fastletaction.ExecRequest) fastletaction.ExecResult {
 				if !vmReady.Load() {
@@ -626,7 +590,7 @@ func TestCreateSandboxEarlySetBindingPropagatesTraceContext(t *testing.T) {
 		Name:           "egress",
 		TargetHTTPPort: 18080,
 		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	releaseVM := make(chan struct{})
@@ -691,7 +655,7 @@ func TestCreateSandboxEarlySetBindingRollbackRetiresActionsBeforeNetworkRelease(
 		Name:           "egress",
 		TargetHTTPPort: 18080,
 		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	var slotReleased atomic.Bool
@@ -750,7 +714,7 @@ func TestPromoteDataPlaneReadyActionsEmptyBindingListDoesNotStall(t *testing.T) 
 		Name:           "egress",
 		TargetHTTPPort: 18080,
 		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady},
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	base := newAdmissionRuntime()
@@ -804,7 +768,7 @@ func TestPromoteDataPlaneReadyActionsFailedBindingSetsActionUnavailable(t *testi
 	actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
 		Name:           "egress",
 		TargetHTTPPort: 18080,
-	}}, actionapi.APIVersion, caller)
+	}}, caller)
 
 	netAlloc := testOverlapNetwork()
 	base := newAdmissionRuntime()

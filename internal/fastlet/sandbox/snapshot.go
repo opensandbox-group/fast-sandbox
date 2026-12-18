@@ -193,9 +193,6 @@ func (m *SandboxManager) admitSnapshotLocked(req *fastletapi.CreateSnapshotReque
 	if failure := validateIdentityFence(m.fastletPodUID, metadata, req.Identity.Sandbox); failure != nil {
 		return nil, failure
 	}
-	if m.requiresStrictActionHandling(metadata.Config.ActionsAPIVersion) {
-		return nil, fastletError(fastletapi.ErrorSnapshotUnsupported, "Actions v2 management does not support snapshots in this release", false)
-	}
 	if metadata.Phase != sandboxStateRunning || metadata.RecoveryRequired {
 		return nil, fastletError(fastletapi.ErrorRuntimeUnavailable,
 			fmt.Sprintf("target Sandbox runtime is %q, not running", metadata.Phase), true)

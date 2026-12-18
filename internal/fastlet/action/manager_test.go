@@ -2,7 +2,6 @@ package action
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -26,8 +25,6 @@ type recordedRequest struct {
 
 type recordedRelay struct {
 	port       int32
-	apiVersion string
-	owner      actionapi.Owner
 	sandboxUID string
 	method     string
 	path       string
@@ -50,7 +47,7 @@ type fakeCaller struct {
 	relayErr            error
 }
 
-func (f *fakeCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
+func (f *fakeCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
 	f.statusCall.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -58,7 +55,7 @@ func (f *fakeCaller) Status(_ context.Context, _ int32, apiVersion string) (acti
 		return actionapi.HandlerStatus{}, f.statusErr
 	}
 	return actionapi.HandlerStatus{
-		APIVersion: apiVersion, Ready: true, InstanceID: f.instanceID, OwnerStatus: apiVersion == actionapi.APIVersionV2,
+		APIVersion: actionapi.APIVersion, Ready: true, InstanceID: f.instanceID,
 		VaultTransfer:       f.vaultTransfer,
 		PolicyTransfer:      f.policyTransfer,
 		TemplateStateExport: f.templateStateExport,
@@ -82,10 +79,10 @@ func (f *fakeCaller) snapshot() []recordedRequest {
 	return append([]recordedRequest(nil), f.requests...)
 }
 
-func (f *fakeCaller) Relay(_ context.Context, port int32, apiVersion string, owner actionapi.Owner, method, path string, body []byte) (int, []byte, error) {
+func (f *fakeCaller) Relay(_ context.Context, port int32, sandboxUID, method, path string, body []byte) (int, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.relayCalls = append(f.relayCalls, recordedRelay{port: port, apiVersion: apiVersion, owner: owner, sandboxUID: owner.SandboxUID, method: method, path: path, body: append([]byte(nil), body...)})
+	f.relayCalls = append(f.relayCalls, recordedRelay{port: port, sandboxUID: sandboxUID, method: method, path: path, body: append([]byte(nil), body...)})
 	if f.relayErr != nil {
 		return 0, nil, f.relayErr
 	}
@@ -100,10 +97,6 @@ func handler(name string, port int32, hooks ...apiv1alpha2.LifecycleHook) apiv1a
 	return apiv1alpha2.ActionHandler{Name: name, TargetHTTPPort: port, Hooks: hooks}
 }
 
-func strictHandler(name string, port int32, hooks ...apiv1alpha2.LifecycleHook) apiv1alpha2.ActionHandler {
-	return handler(name, port, hooks...)
-}
-
 func attachment(uid string) Attachment {
 	return Attachment{
 		ID: "attachment-" + uid, SandboxUID: uid, SandboxName: "sandbox-" + uid,
@@ -116,12 +109,8 @@ func attachment(uid string) Attachment {
 func input(name, value string) DesiredInput { return DesiredInput{Handler: name, Input: value} }
 
 func readyManager(t *testing.T, handlers []apiv1alpha2.ActionHandler, caller *fakeCaller) *Manager {
-	return readyManagerWithAPIVersion(t, handlers, actionapi.APIVersion, caller)
-}
-
-func readyManagerWithAPIVersion(t *testing.T, handlers []apiv1alpha2.ActionHandler, apiVersion string, caller *fakeCaller) *Manager {
 	t.Helper()
-	manager, err := NewManagerWithAPIVersion(handlers, apiVersion, caller)
+	manager, err := NewManager(handlers, caller)
 	require.NoError(t, err)
 	manager.probe(context.Background())
 	require.True(t, manager.Ready())
@@ -317,8 +306,8 @@ type blockingCaller struct {
 	release chan struct{}
 }
 
-func (*blockingCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: "handler-1", OwnerStatus: apiVersion == actionapi.APIVersionV2}, nil
+func (*blockingCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: "handler-1"}, nil
 }
 
 func (b *blockingCaller) Invoke(context.Context, int32, actionapi.Request) error {
@@ -330,7 +319,7 @@ func (b *blockingCaller) Invoke(context.Context, int32, actionapi.Request) error
 	return nil
 }
 
-func (*blockingCaller) Relay(context.Context, int32, string, actionapi.Owner, string, string, []byte) (int, []byte, error) {
+func (*blockingCaller) Relay(context.Context, int32, string, string, string, []byte) (int, []byte, error) {
 	return http.StatusOK, nil, nil
 }
 
@@ -367,8 +356,8 @@ type multiBlockingCaller struct {
 	release chan struct{}
 }
 
-func (*multiBlockingCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: "handler-1", OwnerStatus: apiVersion == actionapi.APIVersionV2}, nil
+func (*multiBlockingCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: "handler-1"}, nil
 }
 
 func (b *multiBlockingCaller) Invoke(_ context.Context, _ int32, request actionapi.Request) error {
@@ -377,7 +366,7 @@ func (b *multiBlockingCaller) Invoke(_ context.Context, _ int32, request actiona
 	return nil
 }
 
-func (*multiBlockingCaller) Relay(context.Context, int32, string, actionapi.Owner, string, string, []byte) (int, []byte, error) {
+func (*multiBlockingCaller) Relay(context.Context, int32, string, string, string, []byte) (int, []byte, error) {
 	return http.StatusOK, nil, nil
 }
 
@@ -446,8 +435,8 @@ type deleteDeadlineCaller struct {
 	removes []int32
 }
 
-func (*deleteDeadlineCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: "handler-1", OwnerStatus: apiVersion == actionapi.APIVersionV2}, nil
+func (*deleteDeadlineCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: "handler-1"}, nil
 }
 
 func (c *deleteDeadlineCaller) Invoke(ctx context.Context, port int32, request actionapi.Request) error {
@@ -461,7 +450,7 @@ func (c *deleteDeadlineCaller) Invoke(ctx context.Context, port int32, request a
 	return ctx.Err()
 }
 
-func (*deleteDeadlineCaller) Relay(context.Context, int32, string, actionapi.Owner, string, string, []byte) (int, []byte, error) {
+func (*deleteDeadlineCaller) Relay(context.Context, int32, string, string, string, []byte) (int, []byte, error) {
 	return http.StatusOK, nil, nil
 }
 
@@ -480,113 +469,6 @@ func TestStartIsIdempotent(t *testing.T) {
 	manager.Start(ctx)
 	require.Eventually(t, func() bool { return caller.statusCall.Load() == 1 }, time.Second, 10*time.Millisecond)
 	cancel()
-}
-
-func TestActionsV2PinsCompleteOwnerAcrossSetHookAndRelay(t *testing.T) {
-	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
-	manager := readyManagerWithAPIVersion(t, []apiv1alpha2.ActionHandler{strictHandler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady)}, actionapi.APIVersionV2, caller)
-	owner := attachment("a")
-	owner.APIVersion = actionapi.APIVersionV2
-	owner.FastletPodUID = "pod-a"
-	_, _, err := manager.Reconcile(context.Background(), owner, 1, []DesiredInput{input("egress", "v1")})
-	require.NoError(t, err)
-	require.NoError(t, manager.ReachHook(context.Background(), "a", owner, actionapi.LifecycleHookRuntimeReady, 1))
-	status, body, err := manager.RelayHandler(context.Background(), owner, "egress", http.MethodGet, "/vault/a", nil)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, status)
-	require.Empty(t, body)
-
-	requests := caller.snapshot()
-	require.Len(t, requests, 2)
-	for _, recorded := range requests {
-		require.Equal(t, actionapi.APIVersionV2, recorded.request.APIVersion)
-		require.NotNil(t, recorded.request.Owner)
-		require.Equal(t, ownerFromAttachment(owner), *recorded.request.Owner)
-	}
-	for _, relay := range caller.snapshotRelay() {
-		require.Equal(t, actionapi.APIVersionV2, relay.apiVersion)
-		require.Equal(t, ownerFromAttachment(owner), relay.owner)
-	}
-	require.ErrorContains(t, manager.ValidateAPIVersion(actionapi.APIVersion), "does not match")
-}
-
-func TestActionsV2HandlerRestartReplaysSameOwnerBeforeReachedHooks(t *testing.T) {
-	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
-	manager := readyManagerWithAPIVersion(t, []apiv1alpha2.ActionHandler{
-		strictHandler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
-	}, actionapi.APIVersionV2, caller)
-	owner := attachment("a")
-	owner.APIVersion = actionapi.APIVersionV2
-	owner.FastletPodUID = "pod-a"
-	_, _, err := manager.Reconcile(context.Background(), owner, 1, []DesiredInput{input("egress", "legacy-policy")})
-	require.NoError(t, err)
-	require.NoError(t, manager.ReachHook(context.Background(), "a", owner, actionapi.LifecycleHookRuntimeReady, 1))
-	require.NoError(t, manager.ReachHook(context.Background(), "a", owner, actionapi.LifecycleHookDataPlaneReady, 2))
-	before := len(caller.snapshot())
-
-	caller.mu.Lock()
-	caller.instanceID = "handler-2"
-	caller.mu.Unlock()
-	manager.probe(context.Background())
-	require.Eventually(t, func() bool { return len(caller.snapshot()) >= before+3 }, time.Second, 10*time.Millisecond)
-	replayed := caller.snapshot()[before : before+3]
-	require.Equal(t, []actionapi.Operation{
-		actionapi.OperationSetBinding, actionapi.OperationLifecycleHook, actionapi.OperationLifecycleHook,
-	}, requestOperations(replayed))
-	for _, request := range replayed {
-		require.Equal(t, actionapi.APIVersionV2, request.request.APIVersion)
-		require.Equal(t, "legacy", request.request.Mode)
-		require.NotNil(t, request.request.Owner)
-		require.Equal(t, ownerFromAttachment(owner), *request.request.Owner)
-	}
-	require.Equal(t, "Ready", mustStatus(t, manager, "a").State)
-}
-
-func TestActionsV2DeleteReadbackDoesNotInvokeRetiredOwner(t *testing.T) {
-	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
-	manager := readyManagerWithAPIVersion(t, []apiv1alpha2.ActionHandler{strictHandler("egress", 18080)}, actionapi.APIVersionV2, caller)
-	owner := attachment("a")
-	owner.APIVersion = actionapi.APIVersionV2
-	owner.FastletPodUID = "pod-a"
-	ownerState := actionapi.OwnerObservation{State: actionapi.OwnerStateRetired, Owner: ownerFromAttachment(owner)}
-	body, err := json.Marshal(ownerState)
-	require.NoError(t, err)
-	caller.mu.Lock()
-	caller.relayBody = body
-	caller.mu.Unlock()
-	require.NoError(t, manager.DeleteOwned(context.Background(), owner))
-	require.Empty(t, caller.snapshot(), "a read-back-confirmed retired owner must not receive another REMOVE")
-	relays := caller.snapshotRelay()
-	require.Len(t, relays, 1)
-	require.Equal(t, "GET", relays[0].method)
-	require.Equal(t, "/_fastlet/v2/owners/a", relays[0].path)
-	require.Equal(t, actionapi.OwnerStateRetired, ownerState.State)
-}
-
-func TestActionsV2RemoveRequiresExactOwnerReadback(t *testing.T) {
-	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
-	manager := readyManagerWithAPIVersion(t, []apiv1alpha2.ActionHandler{strictHandler("egress", 18080)}, actionapi.APIVersionV2, caller)
-	owner := attachment("a")
-	owner.APIVersion = actionapi.APIVersionV2
-	owner.FastletPodUID = "pod-a"
-	_, _, err := manager.Reconcile(context.Background(), owner, 1, []DesiredInput{input("egress", "v1")})
-	require.NoError(t, err)
-	current := actionapi.OwnerObservation{State: actionapi.OwnerStateCurrent, Owner: ownerFromAttachment(owner)}
-	body, err := json.Marshal(current)
-	require.NoError(t, err)
-	caller.mu.Lock()
-	caller.relayBody = body
-	caller.mu.Unlock()
-
-	stale := owner
-	stale.RuntimeInstanceID = "runtime-stale"
-	require.ErrorContains(t, manager.DeleteOwned(context.Background(), stale), "stale Sandbox owner")
-	require.NoError(t, manager.DeleteOwned(context.Background(), owner))
-	requests := caller.snapshot()
-	require.Equal(t, []actionapi.Operation{actionapi.OperationSetBinding, actionapi.OperationRemoveBinding}, requestOperations(requests))
-	require.Equal(t, ownerFromAttachment(owner), *requests[1].request.Owner)
-	statuses, _ := manager.Statuses("a")
-	require.Nil(t, statuses, "terminal owner state is removed after an acknowledged exact-owner REMOVE")
 }
 
 func TestHTTPCallerAcceptsOnlyStatus200AndIgnoresBody(t *testing.T) {
@@ -621,25 +503,6 @@ func mustStatus(t *testing.T, manager *Manager, uid string) fastletapi.ActionBin
 	statuses, _ := manager.Statuses(uid)
 	require.Len(t, statuses, 1)
 	return statuses[0]
-}
-
-func TestActionsV2AbsentOwnerNeedsDurableRemoveBeforeCleanup(t *testing.T) {
-	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
-	manager := readyManagerWithAPIVersion(t, []apiv1alpha2.ActionHandler{strictHandler("egress", 18080)}, actionapi.APIVersionV2, caller)
-	owner := attachment("a")
-	owner.APIVersion = actionapi.APIVersionV2
-	owner.FastletPodUID = "pod-a"
-	body, err := json.Marshal(actionapi.OwnerObservation{State: actionapi.OwnerStateAbsent, Owner: ownerFromAttachment(owner)})
-	require.NoError(t, err)
-	caller.mu.Lock()
-	caller.relayBody = body
-	caller.mu.Unlock()
-	require.Error(t, manager.ConfirmOwnerRetired(context.Background(), owner), "absence alone is not a retirement fence")
-	require.NoError(t, manager.DeleteOwned(context.Background(), owner))
-	requests := caller.snapshot()
-	require.Len(t, requests, 1)
-	require.Equal(t, actionapi.OperationRemoveBinding, requests[0].request.Operation)
-	require.Equal(t, "legacy", requests[0].request.Mode)
 }
 
 func TestHTTPCallerConfiguresLoopbackConnectionPool(t *testing.T) {
@@ -689,8 +552,8 @@ type slowTrackingCaller struct {
 	failAttempts int
 }
 
-func (*slowTrackingCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
-	return actionapi.HandlerStatus{APIVersion: apiVersion, Ready: true, InstanceID: "handler-1", OwnerStatus: apiVersion == actionapi.APIVersionV2}, nil
+func (*slowTrackingCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
+	return actionapi.HandlerStatus{APIVersion: actionapi.APIVersion, Ready: true, InstanceID: "handler-1"}, nil
 }
 
 func (c *slowTrackingCaller) Invoke(ctx context.Context, _ int32, _ actionapi.Request) error {
@@ -734,7 +597,7 @@ func (c *slowTrackingCaller) Invoke(ctx context.Context, _ int32, _ actionapi.Re
 	return nil
 }
 
-func (*slowTrackingCaller) Relay(context.Context, int32, string, actionapi.Owner, string, string, []byte) (int, []byte, error) {
+func (*slowTrackingCaller) Relay(context.Context, int32, string, string, string, []byte) (int, []byte, error) {
 	return http.StatusOK, nil, nil
 }
 
@@ -913,7 +776,6 @@ func TestRetryStateStopsCleanlyWhenManagerContextCanceled(t *testing.T) {
 
 type gatedDeletePriorityCaller struct {
 	mu              sync.Mutex
-	owner           actionapi.Owner
 	failFirstSet    bool
 	blockSecondSet  bool
 	firstSetEntered chan struct{}
@@ -922,12 +784,11 @@ type gatedDeletePriorityCaller struct {
 	setCalls        int
 }
 
-func (*gatedDeletePriorityCaller) Status(_ context.Context, _ int32, apiVersion string) (actionapi.HandlerStatus, error) {
+func (*gatedDeletePriorityCaller) Status(_ context.Context, _ int32) (actionapi.HandlerStatus, error) {
 	return actionapi.HandlerStatus{
-		APIVersion:  apiVersion,
-		Ready:       true,
-		InstanceID:  "handler-1",
-		OwnerStatus: apiVersion == actionapi.APIVersionV2,
+		APIVersion: actionapi.APIVersion,
+		Ready:      true,
+		InstanceID: "handler-1",
 	}, nil
 }
 
@@ -969,21 +830,11 @@ func (c *gatedDeletePriorityCaller) Invoke(ctx context.Context, _ int32, req act
 	return nil
 }
 
-func (c *gatedDeletePriorityCaller) Relay(_ context.Context, _ int32, _ string, _ actionapi.Owner, _ string, _ string, _ []byte) (int, []byte, error) {
-	c.mu.Lock()
-	owner := c.owner
-	c.mu.Unlock()
-	body, err := json.Marshal(actionapi.OwnerObservation{
-		State: actionapi.OwnerStateCurrent,
-		Owner: owner,
-	})
-	if err != nil {
-		return http.StatusInternalServerError, nil, err
-	}
-	return http.StatusOK, body, nil
+func (*gatedDeletePriorityCaller) Relay(_ context.Context, _ int32, _ string, _ string, _ string, _ []byte) (int, []byte, error) {
+	return http.StatusOK, nil, nil
 }
 
-func TestDeleteOwnedNotStarvedByRetryDirty(t *testing.T) {
+func TestDeleteNotStarvedByRetryDirty(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		failFirstSet bool
@@ -993,16 +844,14 @@ func TestDeleteOwnedNotStarvedByRetryDirty(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			owner := attachment("a")
-			owner.APIVersion = actionapi.APIVersionV2
 			owner.FastletPodUID = "pod-a"
 			caller := &gatedDeletePriorityCaller{
-				owner:           ownerFromAttachment(owner),
 				failFirstSet:    tc.failFirstSet,
 				blockSecondSet:  true,
 				firstSetEntered: make(chan struct{}, 1),
 				releaseFirstSet: make(chan struct{}),
 			}
-			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("egress", 18080)}, actionapi.APIVersionV2, caller)
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler("egress", 18080)}, caller)
 			require.NoError(t, err)
 			mgrCtx, cancelMgr := context.WithCancel(context.Background())
 			t.Cleanup(cancelMgr)
@@ -1022,20 +871,20 @@ func TestDeleteOwnedNotStarvedByRetryDirty(t *testing.T) {
 			state := manager.getState("a")
 			require.NotNil(t, state)
 
-			// Queue DeleteOwned with a 500ms budget while attempt 1 holds state.op.
+			// Queue Delete with a 500ms budget while attempt 1 holds state.op.
 			deleteCtx, cancelDelete := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer cancelDelete()
 			waiting := &operationWaitContext{Context: deleteCtx, waiting: make(chan struct{})}
 			deleteDone := make(chan error, 1)
 			go func() {
-				deleteDone <- manager.DeleteOwned(waiting, owner)
+				deleteDone <- manager.Delete(waiting, "a")
 			}()
 			select {
 			case <-waiting.waiting:
 			case <-time.After(time.Second):
-				t.Fatal("DeleteOwned did not reach state.op")
+				t.Fatal("Delete did not reach state.op")
 			}
-			// Give DeleteOwned's select time to park on state.op before marking
+			// Give Delete's select time to park on state.op before marking
 			// retryDirty and releasing attempt 1.
 			time.Sleep(15 * time.Millisecond)
 
@@ -1046,7 +895,7 @@ func TestDeleteOwnedNotStarvedByRetryDirty(t *testing.T) {
 
 			close(caller.releaseFirstSet)
 
-			require.NoError(t, <-deleteDone, "DeleteOwned must acquire state.op before a second retry attempt")
+			require.NoError(t, <-deleteDone, "Delete must acquire state.op before a second retry attempt")
 			require.Eventually(t, func() bool {
 				state.mu.RLock()
 				defer state.mu.RUnlock()
@@ -1058,8 +907,7 @@ func TestDeleteOwnedNotStarvedByRetryDirty(t *testing.T) {
 			caller.mu.Unlock()
 			require.Equal(t, []actionapi.Operation{
 				actionapi.OperationSetBinding,
-				actionapi.OperationRemoveBinding,
-			}, ops, "second SetBinding must not execute after DeleteOwned retires the owner")
+			}, ops, "second SetBinding must not execute after Delete retires the owner")
 			statuses, _ := manager.Statuses("a")
 			require.Nil(t, statuses)
 		})
@@ -1076,16 +924,14 @@ func TestRetryDirtyReschedulesNextAttemptAfterReleasingOperationLock(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			owner := attachment("a")
-			owner.APIVersion = actionapi.APIVersionV2
 			owner.FastletPodUID = "pod-a"
 			caller := &gatedDeletePriorityCaller{
-				owner:           ownerFromAttachment(owner),
 				failFirstSet:    tc.failFirstSet,
 				blockSecondSet:  false,
 				firstSetEntered: make(chan struct{}, 1),
 				releaseFirstSet: make(chan struct{}),
 			}
-			manager, err := NewManagerWithAPIVersion([]apiv1alpha2.ActionHandler{strictHandler("egress", 18080)}, actionapi.APIVersionV2, caller)
+			manager, err := NewManager([]apiv1alpha2.ActionHandler{handler("egress", 18080)}, caller)
 			require.NoError(t, err)
 			mgrCtx, cancelMgr := context.WithCancel(context.Background())
 			t.Cleanup(cancelMgr)

@@ -606,9 +606,7 @@ func TestFirecrackerBackendDirectVMEndToEnd(t *testing.T) {
 	restarted := openTestBackend(t, launcher2, func(int) error { return syscall.ESRCH })
 	t.Cleanup(func() { require.NoError(t, restarted.Close()) })
 
-	recovered, err := restarted.Backend.Runtime.Recover(ctx, func(context.Context, *runtimecontract.Sandbox) error {
-		return nil
-	})
+	recovered, err := restarted.Backend.Runtime.Recover(ctx)
 	require.NoError(t, err)
 	require.Len(t, recovered, 2)
 
@@ -1509,7 +1507,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 		require.NoError(t, stErr)
 		require.NotNil(t, stA.Direct)
 		assert.Equal(t, "ckpt-oci-kp-a", stA.Direct.PausedForCheckpoint)
-		_, recErr := rt.Recover(ctx, nil)
+		_, recErr := rt.Recover(ctx)
 		require.NoError(t, recErr)
 		assert.Equal(t, vmPaused, srvA.currentState(), "same-Pod startup recovery must preserve intentional checkpoint pause")
 
@@ -1517,7 +1515,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 		// between captureAndStage commit and RecordPublishing persistence),
 		// Recover must resume the source VM and clear the stale marker.
 		require.NoError(t, caps.Snapshots.DeleteSnapshot(ctx, "snap-oci-kp-a"))
-		_, recErr = rt.Recover(ctx, nil)
+		_, recErr = rt.Recover(ctx)
 		require.NoError(t, recErr)
 		assert.Equal(t, vmRunning, srvA.currentState(), "restart without a checkpoint recovery handle must resume the paused source VM")
 		stA, stErr = loadState(filepath.Join(stateRoot, sandboxStateDir, idA.SandboxUID))
@@ -1644,7 +1642,7 @@ func TestBackendOCIKeepPausedPackPrepareAndRollback(t *testing.T) {
 		assert.Equal(t, vmPaused, srv.currentState(), "source VM must stay paused after OnPublishing to prevent split-brain")
 
 		// Same-Pod recovery must keep the source VM paused while the failed handle exists.
-		_, recErr := rt.Recover(ctx, nil)
+		_, recErr := rt.Recover(ctx)
 		require.NoError(t, recErr)
 		assert.Equal(t, vmPaused, srv.currentState(), "same-Pod restart must keep paused source VM fenced while failed handle exists")
 

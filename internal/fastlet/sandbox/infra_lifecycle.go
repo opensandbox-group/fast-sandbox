@@ -258,7 +258,7 @@ func (m *SandboxManager) reconcileDataPlaneOnce(ctx context.Context, metadata *S
 	case sandboxStateActionPending, sandboxStateActionUnavailable:
 		m.mu.Unlock()
 		return true, nil
-	case sandboxStateTerminating, sandboxStateDeleting, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed:
+	case sandboxStateTerminating, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed:
 		m.mu.Unlock()
 		return true, ctx.Err()
 	case sandboxStateInitializingInfra, sandboxStatePublishingRoute:

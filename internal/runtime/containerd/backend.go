@@ -278,11 +278,9 @@ func (r *BackendRuntime) DeleteSandbox(ctx context.Context, identity fastletapi.
 // double-gated: the independent health probe must report ready, and both the
 // containerd inventory and the owner anchor evidence must load completely,
 // before any destructive slot reconciliation runs. Anchors whose container is
-// confirmed gone hand RetireOwner the attempt so Action retirement completes
-// before their resources are released; a retirement failure keeps those
-// resources and the anchor intact for retry. The returned projection is the
-// re-read live inventory, marked Recovered.
-func (r *BackendRuntime) Recover(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+// confirmed gone are torn down by owner before slot reconciliation. The
+// returned projection is the re-read live inventory, marked Recovered.
+func (r *BackendRuntime) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	logger := klog.FromContext(ctx)
 	if r.probe == nil {
 		err := fmt.Errorf("%w: no independent runtime health probe is configured", runtimecontract.ErrRuntimeCapabilityUnavailable)
@@ -310,7 +308,7 @@ func (r *BackendRuntime) Recover(ctx context.Context, retireOwner runtimecontrac
 		logger.Error(err, "blocked Sandbox recovery on incomplete owner anchor evidence")
 		return nil, err
 	}
-	if err := r.recoverRuntimeResources(ctx, managed, retireOwner); err != nil {
+	if err := r.recoverRuntimeResources(ctx, managed); err != nil {
 		return nil, err
 	}
 	live, err := r.observeManagedSandboxes(ctx)
@@ -511,21 +509,5 @@ func (r *BackendRuntime) observationFromPhase(phase string, taskAbsent bool) run
 			State:   runtimecontract.ObservationUnknown,
 			Message: fmt.Sprintf("unrecognized containerd task state %q", phase),
 		}
-	}
-}
-
-// sandboxFromAnchor projects a recovery anchor into the Sandbox handed to
-// RetireOwner. The anchor records the attempt identity and its acquired
-// allocation but not the desired spec, so retirement decisions must not
-// depend on one; the observation carries the confirmed absence the recovery
-// path already proved.
-func sandboxFromAnchor(anchor *ownerAnchor) *runtimecontract.Sandbox {
-	identity := anchor.Identity
-	runtimecontract.NormalizeLegacyIdentity(&identity)
-	return &runtimecontract.Sandbox{
-		Config:      fastletapi.RuntimeSandboxConfig{Identity: identity},
-		Allocation:  anchor.Allocation,
-		Observation: runtimecontract.RuntimeObservation{State: runtimecontract.ObservationExitedConfirmed, Message: "sandbox container is confirmed absent during recovery"},
-		Recovered:   true,
 	}
 }

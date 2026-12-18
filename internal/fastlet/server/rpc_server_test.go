@@ -76,7 +76,7 @@ func (r *serverRuntime) ListSandboxes(context.Context) ([]*runtimecontract.Sandb
 	}
 	return result, nil
 }
-func (r *serverRuntime) Recover(ctx context.Context, _ runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+func (r *serverRuntime) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	return r.ListSandboxes(ctx)
 }
 func (r *serverRuntime) ListImages(context.Context) ([]string, error) {

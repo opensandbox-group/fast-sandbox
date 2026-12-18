@@ -1851,7 +1851,7 @@ func TestArtifactStoreCoordinatorIntegration(t *testing.T) {
 			CreatedAt: time.Now().Unix(),
 		}))
 
-		recovered, err := coord.Recover(context.Background(), nil)
+		recovered, err := coord.Recover(context.Background())
 		require.NoError(t, err)
 		require.Empty(t, recovered)
 		assert.Equal(t, []string{"delete"}, h.fsb.subcommands())

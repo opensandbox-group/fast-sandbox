@@ -82,7 +82,7 @@ func (m *SandboxManager) waitUntilSandboxReady(ctx context.Context, identity fas
 			return &status, nil
 		}
 		switch metadata.Phase {
-		case sandboxStateTerminating, sandboxStateDeleting, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed:
+		case sandboxStateTerminating, sandboxStateDeleteFailed, sandboxStateCreateCleanup, sandboxStateCreateCleanupFailed:
 			m.mu.Unlock()
 			failure := fastletError(fastletapi.ErrorConflict, "Sandbox stopped before overall Ready", false)
 			return &status, failure

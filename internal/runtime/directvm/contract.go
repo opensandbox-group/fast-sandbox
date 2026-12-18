@@ -308,7 +308,7 @@ type InstanceStore interface {
 
 // VMM abstracts process control and observation for a direct VMM engine.
 // Stop must prove the owned VM has exited; Cleanup removes engine-private
-// state strictly after any required Action retirement.
+// state after Stop succeeds.
 type VMM interface {
 	Start(ctx context.Context, spec VMStartSpec) error
 	Inspect(ctx context.Context, vm VMRef, expected BootParameters) (VMObservation, error)

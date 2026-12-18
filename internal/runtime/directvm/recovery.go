@@ -23,10 +23,10 @@ type recoveredEntry struct {
 //   - Known-owner fenced or uncertain attempts restore artifact protection,
 //     retain any separate disk and verified bound slot owner, and are returned
 //     with RecoveryRequired=true so Fastlet preserves capacity and cache pins.
-//   - Confirmed exits complete RetireOwner before VMM.Cleanup and resource
-//     release; required terminal records survive resource release until
-//     Controller acknowledgement via DeleteSandbox.
-func (c *Coordinator) Recover(ctx context.Context, retireOwner runtimecontract.RetireOwner) ([]*runtimecontract.Sandbox, error) {
+//   - Confirmed exits run VMM.Cleanup and resource release; required terminal
+//     records survive resource release until Controller acknowledgement via
+//     DeleteSandbox.
+func (c *Coordinator) Recover(ctx context.Context) ([]*runtimecontract.Sandbox, error) {
 	records, err := c.store.List(ctx)
 	if err != nil {
 		return nil, err
@@ -39,7 +39,7 @@ func (c *Coordinator) Recover(ctx context.Context, retireOwner runtimecontract.R
 	activeSlotOwners := make([]fastletnetwork.Owner, 0, len(records))
 
 	for _, rec := range records {
-		entry, err := c.recoverRecord(ctx, rec, retireOwner)
+		entry, err := c.recoverRecord(ctx, rec)
 		if err != nil {
 			return nil, err
 		}
@@ -62,7 +62,6 @@ func (c *Coordinator) Recover(ctx context.Context, retireOwner runtimecontract.R
 func (c *Coordinator) recoverRecord(
 	ctx context.Context,
 	record InstanceRecord,
-	retireOwner runtimecontract.RetireOwner,
 ) (recoveredEntry, error) {
 	uid := record.Config.Identity.SandboxUID
 	unlock, err := c.lockSandbox(ctx, uid)
@@ -83,20 +82,19 @@ func (c *Coordinator) recoverRecord(
 
 	switch record.Phase {
 	case InstancePhaseTerminalFailed:
-		return c.recoverTerminalFailedLocked(ctx, record, retireOwner)
+		return c.recoverTerminalFailedLocked(ctx, record)
 	case InstancePhasePreparing:
-		return c.recoverPreparingLocked(ctx, record, retireOwner)
+		return c.recoverPreparingLocked(ctx, record)
 	case InstancePhaseReaping:
-		return c.recoverReapingLocked(ctx, record, retireOwner)
+		return c.recoverReapingLocked(ctx, record)
 	default:
-		return c.recoverActiveLocked(ctx, record, retireOwner)
+		return c.recoverActiveLocked(ctx, record)
 	}
 }
 
 func (c *Coordinator) recoverTerminalFailedLocked(
 	ctx context.Context,
 	record InstanceRecord,
-	retireOwner runtimecontract.RetireOwner,
 ) (recoveredEntry, error) {
 	if record.ResourcesReleased {
 		return recoveredEntry{
@@ -106,7 +104,7 @@ func (c *Coordinator) recoverTerminalFailedLocked(
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
-	if err := c.teardownRecord(ctx, &record, alreadyExited, retireOwner, true, record.FailureMessage); err != nil {
+	if err := c.teardownRecord(ctx, &record, alreadyExited, nil, true, record.FailureMessage); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{
@@ -122,7 +120,6 @@ func (c *Coordinator) recoverTerminalFailedLocked(
 func (c *Coordinator) recoverPreparingLocked(
 	ctx context.Context,
 	record InstanceRecord,
-	retireOwner runtimecontract.RetireOwner,
 ) (recoveredEntry, error) {
 	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
 		return recoveredEntry{}, err
@@ -134,7 +131,7 @@ func (c *Coordinator) recoverPreparingLocked(
 		}
 		record.SeparateDisk = &recoveredDisk
 	}
-	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
+	if err := c.teardownRecord(ctx, &record, false, nil, false, ""); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{}, nil
@@ -148,9 +145,8 @@ func (c *Coordinator) recoverPreparingLocked(
 func (c *Coordinator) recoverReapingLocked(
 	ctx context.Context,
 	record InstanceRecord,
-	retireOwner runtimecontract.RetireOwner,
 ) (recoveredEntry, error) {
-	if err := c.teardownRecord(ctx, &record, false, retireOwner, false, ""); err != nil {
+	if err := c.teardownRecord(ctx, &record, false, nil, false, ""); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{}, nil
@@ -159,7 +155,6 @@ func (c *Coordinator) recoverReapingLocked(
 func (c *Coordinator) recoverActiveLocked(
 	ctx context.Context,
 	record InstanceRecord,
-	retireOwner runtimecontract.RetireOwner,
 ) (recoveredEntry, error) {
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 
@@ -191,7 +186,7 @@ func (c *Coordinator) recoverActiveLocked(
 	}
 
 	if inspectErr == nil && obs.State == VMProcessExited {
-		return c.recoverConfirmedExitLocked(ctx, record, obs, retireOwner)
+		return c.recoverConfirmedExitLocked(ctx, record, obs)
 	}
 	if isAdoptableRunning(record, obs, inspectErr) {
 		return c.adoptVerifiedRunningLocked(ctx, record, obs)
@@ -234,14 +229,13 @@ func (c *Coordinator) recoverConfirmedExitLocked(
 	ctx context.Context,
 	record InstanceRecord,
 	obs VMObservation,
-	retireOwner runtimecontract.RetireOwner,
 ) (recoveredEntry, error) {
 	retainTerminal := record.Phase == InstancePhaseRunning || record.PID > 0
 	msg := obs.Message
 	if msg == "" {
 		msg = "sandbox VMM exited before recovery"
 	}
-	if err := c.teardownRecord(ctx, &record, true, retireOwner, retainTerminal, msg); err != nil {
+	if err := c.teardownRecord(ctx, &record, true, nil, retainTerminal, msg); err != nil {
 		return recoveredEntry{}, err
 	}
 	if !retainTerminal {
