@@ -442,8 +442,8 @@ func TestPoolDemandSyntheticRegistry(t *testing.T) {
 			wrongNamespace.Namespace = otherNamespace.Namespace
 			seedControllerRegistry(t, registry, wrongNamespace)
 
-			require.Empty(t, resourceFastletsForPoolChildren(nil, pool, pods))
-			require.Empty(t, resourceFastletsForPoolChildren(registry, pool, nil))
+			require.Empty(t, fastletsForPoolChildren(nil, pool, pods))
+			require.Empty(t, fastletsForPoolChildren(registry, pool, nil))
 			reconciler := &SandboxPoolReconciler{Registry: registry, Now: func() time.Time { return now }}
 			demand, err := reconciler.calculatePoolDemand(t.Context(), pool, pods, nil)
 			require.NoError(t, err)
@@ -638,7 +638,7 @@ func TestResourceAwareDesiredPodsUsesEffectiveFreeCapacityAndInFlightOnce(t *tes
 
 	standard := defaultSandboxDemandForTest(pool)
 	demand := poolDemand{
-		observedAt: now, observedFastlets: resourceFastletsForPoolChildren(registry, pool, pods),
+		observedAt: now, observedFastlets: fastletsForPoolChildren(registry, pool, pods),
 		pendingDemands: []placement.ResourceDemand{standard, standard},
 	}
 	snapshot := resourcePoolSnapshotForTest(pool, pods, demand)
@@ -668,7 +668,7 @@ func TestResourceAwareDesiredPodsUsesBufferMaxForEmptyScaleDown(t *testing.T) {
 	seedControllerRegistry(t, registry, resourceAwareControllerFastlet("fastlet-b", "uid-b", 0, fastletapi.AdmissionStateOpen, now))
 	reconciler := &SandboxPoolReconciler{Registry: registry, Now: func() time.Time { return now }}
 
-	demand := poolDemand{observedAt: now, observedFastlets: resourceFastletsForPoolChildren(registry, pool, pods)}
+	demand := poolDemand{observedAt: now, observedFastlets: fastletsForPoolChildren(registry, pool, pods)}
 	snapshot := resourcePoolSnapshotForTest(pool, pods, demand)
 	require.Equal(t, 1, snapshot.planCapacity(reconciler, nil).target)
 }
@@ -689,7 +689,7 @@ func TestResourceAwareScalePlanPreservesActiveDrainTarget(t *testing.T) {
 	reconciler := &SandboxPoolReconciler{Registry: registry, Now: func() time.Time { return now }}
 
 	pods := []corev1.Pod{*draining, *open}
-	demand := poolDemand{observedAt: now, observedFastlets: resourceFastletsForPoolChildren(registry, pool, pods)}
+	demand := poolDemand{observedAt: now, observedFastlets: fastletsForPoolChildren(registry, pool, pods)}
 	snapshot := resourcePoolSnapshotForTest(pool, pods, demand)
 	plan := snapshot.planCapacity(reconciler, nil)
 	require.Equal(t, 1, plan.target)
@@ -877,7 +877,7 @@ func TestAcceptedResumeDoesNotCreateReplacementFastlet(t *testing.T) {
 	registry := placement.NewInMemoryRegistry()
 	seedControllerRegistry(t, registry, fastlet)
 	reconciler := &SandboxPoolReconciler{Registry: registry, Now: func() time.Time { return now }}
-	observed := resourceFastletsForPoolChildren(registry, pool, []corev1.Pod{*pod})
+	observed := fastletsForPoolChildren(registry, pool, []corev1.Pod{*pod})
 	sandbox := apiv1alpha2.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{UID: types.UID("sandbox-a"), Generation: 7},
 		Spec:       apiv1alpha2.SandboxSpec{PoolRef: "pool-a"},
@@ -951,7 +951,7 @@ func TestResourceAwareScaleUsesHeterogeneousPendingCommitments(t *testing.T) {
 	registry := placement.NewInMemoryRegistry()
 	seedControllerRegistry(t, registry, resourceAwareControllerFastlet("fastlet-a", "uid-a", 0, fastletapi.AdmissionStateOpen, now))
 	reconciler := &SandboxPoolReconciler{Registry: registry, Now: func() time.Time { return now }}
-	observed := resourceFastletsForPoolChildren(registry, pool, []corev1.Pod{*pod})
+	observed := fastletsForPoolChildren(registry, pool, []corev1.Pod{*pod})
 
 	sandboxes := make([]apiv1alpha2.Sandbox, 3)
 	for index := range sandboxes {
@@ -1356,7 +1356,7 @@ func TestPoolSummarySeparatesFastletsResourcesAndSandboxes(t *testing.T) {
 	registry := placement.NewInMemoryRegistry()
 	seedControllerRegistry(t, registry, resourceAwareControllerFastlet("fastlet-open", "uid-open", 1, fastletapi.AdmissionStateOpen, now))
 	seedControllerRegistry(t, registry, resourceAwareControllerFastlet("fastlet-blocked", "uid-blocked", 2, fastletapi.AdmissionStateBlocked, now))
-	observed := resourceFastletsForPoolChildren(registry, pool, pods)
+	observed := fastletsForPoolChildren(registry, pool, pods)
 
 	fastlets, resources := summarizePoolFastlets(pool, pods, 2, 2, 0, 2, observed, nil, now)
 	require.Equal(t, &apiv1alpha2.SandboxPoolFastletSummary{Desired: 2, Current: 2, Ready: 2, Busy: 2}, fastlets)
@@ -3239,48 +3239,51 @@ func TestUniqueWarmImagesPreservesFirstOccurrence(t *testing.T) {
 	}))
 }
 
-type warmImageStatusRegistry struct {
-	placement.FastletRegistry
-	fastlets []placement.FastletInfo
-}
-
-func (r *warmImageStatusRegistry) GetAllFastlets() []placement.FastletInfo {
-	return r.fastlets
-}
-
 func TestPoolWarmImageFailuresConvergeRegardlessOfFastletOrder(t *testing.T) {
 	pool := &apiv1alpha2.SandboxPool{
 		ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "default", Generation: 1},
 		Spec:       apiv1alpha2.SandboxPoolSpec{WarmImages: []string{"alpine:latest"}},
 	}
-	registry := &warmImageStatusRegistry{}
+	registry := placement.NewInMemoryRegistry()
+	now := time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)
+	truncated := strings.Repeat("a", 512)
 	var pods []corev1.Pod
-	for _, report := range []struct{ name, message string }{
-		{"fastlet-a", "pull denied"}, {"fastlet-b", "connection refused"},
+	for _, report := range []struct {
+		name, message  string
+		drainRequested bool
+	}{
+		{name: "fastlet-a", message: "pull denied"},
+		{name: "fastlet-b", message: truncated + " extra details", drainRequested: true},
+		{name: "fastlet-c"},
 	} {
-		uid := report.name + "-uid"
-		pods = append(pods, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: report.name, UID: types.UID(uid)}})
-		registry.fastlets = append(registry.fastlets, placement.FastletInfo{
-			Namespace: pool.Namespace, PoolName: pool.Name, PodName: report.name, PodUID: uid,
-			WarmImages: []fastletapi.WarmImageState{{Image: "alpine:latest", State: "Failed", Message: report.message}},
-		})
+		pod := fastletPod(report.name, report.name+"-uid", "10.0.0.1")
+		pods = append(pods, *pod)
+		info := resourceAwareControllerFastlet(pod.Name, string(pod.UID), 0, fastletapi.AdmissionStateOpen, now)
+		info.ID = placement.NewFastletID(pod.Namespace, pod.Name)
+		info.RuntimeReady = report.drainRequested
+		info.DrainRequested = report.drainRequested
+		info.WarmImages = []fastletapi.WarmImageState{{Image: "alpine:latest", State: "Failed", Message: report.message}}
+		seedControllerRegistry(t, registry, info)
 	}
 	reconciler := &SandboxPoolReconciler{Registry: registry}
-	warm := reconciler.aggregateWarmImageStatus(pool, pods)
-	require.Len(t, warm, 1)
-	require.Equal(t, int32(2), warm[0].FailedFastlets)
-	require.Equal(t, "connection refused", warm[0].LastError)
-	require.True(t, (poolObservation{warmImages: warm}).apply(pool))
+	observation := reconciler.buildPoolObservation(pool, pods, poolPrerequisites{}, poolDemand{}, poolObservationInputs{})
+	want := []apiv1alpha2.WarmImageStatus{{
+		Image: "alpine:latest", DesiredFastlets: 3, FailedFastlets: 3, LastError: truncated, ObservedGeneration: 1,
+	}}
+	require.Equal(t, want, observation.warmImages)
+	require.Zero(t, observation.idleFastlets)
+	require.Zero(t, observation.busyFastlets)
+	require.True(t, observation.apply(pool))
 
-	// The same reports in reverse order must not require another status write.
-	slices.Reverse(registry.fastlets)
-	warm = reconciler.aggregateWarmImageStatus(pool, pods)
-	require.False(t, (poolObservation{warmImages: warm}).apply(pool))
+	slices.Reverse(pods)
+	observation = reconciler.buildPoolObservation(pool, pods, poolPrerequisites{}, poolDemand{}, poolObservationInputs{})
+	require.Equal(t, want, observation.warmImages)
+	require.False(t, observation.apply(pool))
 }
 
 func TestPoolObservabilityAggregatesOnlyCurrentPodIdentities(t *testing.T) {
 	registry := placement.NewInMemoryRegistry()
-	now := time.Now()
+	now := time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)
 	pool := &apiv1alpha2.SandboxPool{
 		ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "tenant-a", Generation: 9},
 		Spec: apiv1alpha2.SandboxPoolSpec{
@@ -3290,12 +3293,15 @@ func TestPoolObservabilityAggregatesOnlyCurrentPodIdentities(t *testing.T) {
 	pods := []corev1.Pod{
 		{ObjectMeta: metav1.ObjectMeta{Name: "fastlet-a", Namespace: "tenant-a", UID: types.UID("uid-a")}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "fastlet-b", Namespace: "tenant-a", UID: types.UID("uid-b")}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "fastlet-recreated", Namespace: "tenant-a", UID: types.UID("new-uid")}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "fastlet-starting", Namespace: "tenant-a", UID: types.UID("starting-uid")}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "fastlet-missing", Namespace: "tenant-a", UID: types.UID("missing-uid")}},
 	}
 	seedControllerRegistry(t, registry, placement.FastletInfo{
 		ID: "tenant-a/fastlet-a", Namespace: "tenant-a", PoolName: "pool-a",
 		PodName: "fastlet-a", PodUID: "uid-a", PodReady: true, RuntimeReady: true, InfraReady: true,
 		Admission:     fastletapi.AdmissionStatus{Capacity: 4},
-		LastHeartbeat: now,
+		LastHeartbeat: now.Add(-placement.DefaultObservationStaleAfter - time.Second),
 		WarmImages: []fastletapi.WarmImageState{
 			{Image: "alpine:latest", State: "Cached"},
 			{Image: "ubuntu:24.04", State: "Pulling"},
@@ -3311,27 +3317,75 @@ func TestPoolObservabilityAggregatesOnlyCurrentPodIdentities(t *testing.T) {
 		}},
 	})
 	seedControllerRegistry(t, registry, placement.FastletInfo{
-		ID: "tenant-a/stale-fastlet-a", Namespace: "tenant-a", PoolName: "pool-a",
-		PodName: "fastlet-a", PodUID: "old-uid", PodReady: true, RuntimeReady: true, InfraReady: true,
+		ID: "tenant-a/fastlet-recreated", Namespace: "tenant-a", PoolName: "pool-a",
+		PodName: "fastlet-recreated", PodUID: "old-uid", PodReady: true, RuntimeReady: true, InfraReady: true,
 		LastHeartbeat: now,
 		WarmImages:    []fastletapi.WarmImageState{{Image: "alpine:latest", State: "Cached"}},
 	})
 
+	registry.UpsertPod(placement.FastletInfo{
+		ID: "tenant-a/fastlet-starting", Namespace: "tenant-a", PoolName: "pool-a",
+		PodName: "fastlet-starting", PodUID: "starting-uid", PodReady: true,
+	})
+
 	reconciler := &SandboxPoolReconciler{Registry: registry}
-	warm := reconciler.aggregateWarmImageStatus(pool, pods)
+	demand := poolDemand{observedAt: now}
+	observation := reconciler.buildPoolObservation(pool, pods, poolPrerequisites{}, demand, poolObservationInputs{})
 	require.Equal(t, []apiv1alpha2.WarmImageStatus{
 		{
-			Image: "alpine:latest", DesiredFastlets: 2, CachedFastlets: 1, FailedFastlets: 1,
+			Image: "alpine:latest", DesiredFastlets: 5, CachedFastlets: 1, FailedFastlets: 1,
 			ObservedGeneration: 9, LastError: "pull denied",
 		},
 		{
-			Image: "ubuntu:24.04", DesiredFastlets: 2, PullingFastlets: 1,
+			Image: "ubuntu:24.04", DesiredFastlets: 5, PullingFastlets: 1,
 			ObservedGeneration: 9,
 		},
-	}, warm)
-	idle, busy := reconciler.fastletUtilizationCounts(pool, pods)
-	require.Equal(t, int32(1), idle)
-	require.Equal(t, int32(1), busy)
+	}, observation.warmImages)
+	require.Equal(t, int32(1), observation.idleFastlets)
+	require.Equal(t, int32(1), observation.busyFastlets)
+
+	reconciler.Registry = nil
+	observation = reconciler.buildPoolObservation(pool, pods, poolPrerequisites{}, demand, poolObservationInputs{})
+	require.Equal(t, []apiv1alpha2.WarmImageStatus{
+		{Image: "alpine:latest", DesiredFastlets: 5, ObservedGeneration: 9},
+		{Image: "ubuntu:24.04", DesiredFastlets: 5, ObservedGeneration: 9},
+	}, observation.warmImages)
+	require.Zero(t, observation.idleFastlets)
+	require.Zero(t, observation.busyFastlets)
+
+	reconciler.Registry = registry
+	pool.Spec.WarmImages = nil
+	observation = reconciler.buildPoolObservation(pool, pods, poolPrerequisites{}, demand, poolObservationInputs{})
+	require.Empty(t, observation.warmImages)
+	require.Equal(t, int32(1), observation.idleFastlets)
+	require.Equal(t, int32(1), observation.busyFastlets)
+}
+
+func TestPoolObservationReadsHeartbeatsAfterDemandCalculation(t *testing.T) {
+	now := time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)
+	pool := resourceAwareScalingPool()
+	pool.Spec.WarmImages = []string{"alpine:latest"}
+	pod := fastletPod("fastlet-serving", "serving-uid", "10.0.0.1")
+	surge := fastletPod("fastlet-surge", "surge-uid", "10.0.0.2")
+	pods := []corev1.Pod{*pod}
+	registry := placement.NewInMemoryRegistry()
+	reconciler := &SandboxPoolReconciler{Registry: registry, Now: func() time.Time { return now }}
+	demand, err := reconciler.calculatePoolDemand(t.Context(), pool, pods, nil)
+	require.NoError(t, err)
+	require.Empty(t, demand.observedFastlets)
+
+	for used, child := range []*corev1.Pod{pod, surge} {
+		info := resourceAwareControllerFastlet(child.Name, string(child.UID), used, fastletapi.AdmissionStateOpen, now.Add(time.Second))
+		info.ID = placement.NewFastletID(child.Namespace, child.Name)
+		info.WarmImages = []fastletapi.WarmImageState{{Image: "alpine:latest", State: "Cached"}}
+		seedControllerRegistry(t, registry, info)
+	}
+	observation := reconciler.buildPoolObservation(pool, append(pods, *surge), poolPrerequisites{}, demand, poolObservationInputs{})
+	require.Equal(t, []apiv1alpha2.WarmImageStatus{{
+		Image: "alpine:latest", DesiredFastlets: 2, CachedFastlets: 2, ObservedGeneration: pool.Generation,
+	}}, observation.warmImages)
+	require.Equal(t, int32(1), observation.idleFastlets)
+	require.Equal(t, int32(1), observation.busyFastlets)
 }
 
 func TestRegistryCredentialRotationDoesNotChangeFastletTemplate(t *testing.T) {
