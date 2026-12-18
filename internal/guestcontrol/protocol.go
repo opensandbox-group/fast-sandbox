@@ -14,8 +14,43 @@ import (
 	"time"
 )
 
-const Protocol = "fsb-freeze-v1"
-const MaxRequestBytes = 4096
+const (
+	Protocol        = "fsb-freeze-v1"
+	MaxRequestBytes = 16384
+
+	defaultRequestDeadline        = 5 * time.Second
+	mountVolumesRequestDeadline   = 30 * time.Second
+	quiesceVolumesRequestDeadline = 15 * time.Second
+
+	methodCapabilities   = "capabilities"
+	methodFreeze         = "freeze"
+	methodThaw           = "thaw"
+	methodStatus         = "status"
+	methodSetTime        = "settime"
+	methodMountVolumes   = "mount_volumes"
+	methodQuiesceVolumes = "quiesce_volumes"
+)
+
+type VolumeMountTarget struct {
+	MountPath string `json:"mountPath"`
+	SubPath   string `json:"subPath,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
+type VolumeSpec struct {
+	FSUUID        string              `json:"fsUuid"`
+	ReadOnly      bool                `json:"readOnly,omitempty"`
+	NeedsRecovery bool                `json:"needsRecovery,omitempty"`
+	Mounts        []VolumeMountTarget `json:"mounts"`
+}
+
+type VolumeQuiesceAction string
+
+const (
+	VolumeQuiesceFreeze  VolumeQuiesceAction = "freeze"
+	VolumeQuiesceThaw    VolumeQuiesceAction = "thaw"
+	VolumeQuiesceUnmount VolumeQuiesceAction = "unmount"
+)
 
 // Request is a single-line JSON record on a stream authenticated as the host.
 // Capabilities discovers the agent epoch; other operations must echo that
@@ -29,7 +64,10 @@ type Request struct {
 	OperationID string `json:"operationId,omitempty"`
 	LeaseMillis int64  `json:"leaseMillis,omitempty"`
 	// TimeUnixNano carries the host CLOCK_REALTIME reading for settime.
-	TimeUnixNano int64 `json:"timeUnixNano,omitempty"`
+	TimeUnixNano            int64               `json:"timeUnixNano,omitempty"`
+	Volumes                 []VolumeSpec        `json:"volumes,omitempty"`
+	ExpectEntrypointRestart bool                `json:"expectEntrypointRestart,omitempty"`
+	QuiesceAction           VolumeQuiesceAction `json:"quiesceAction,omitempty"`
 }
 type Response struct {
 	HelperVersion  string `json:"helperVersion,omitempty"`
@@ -56,6 +94,7 @@ type Service struct {
 	epoch         string
 	generation    uint64
 	operationID   string
+	volumes       *volumeState
 }
 
 func NewService(manager *Manager) (*Service, error) {
@@ -70,7 +109,20 @@ func NewService(manager *Manager) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{manager: manager, epoch: hex.EncodeToString(nonce[:]), helperVersion: version}, nil
+	return &Service{
+		manager:       manager,
+		epoch:         hex.EncodeToString(nonce[:]),
+		helperVersion: version,
+		volumes:       newVolumeState(),
+	}, nil
+}
+
+// Close releases retained volume descriptors and cancels any pending volume
+// auto-thaw timer when the service exits.
+func (s *Service) Close() {
+	if s.volumes != nil {
+		s.volumes.close()
+	}
 }
 
 var helperExecutableVersion = sync.OnceValues(func() (string, error) {
@@ -115,8 +167,9 @@ func (s *Service) Handle(r Request) Response {
 	if r.Epoch != s.epoch {
 		return fail("agent epoch mismatch")
 	}
-	// settime returns before the freeze generation/operation fencing below;
-	// every other method must be classified by stateMachineMethod.
+	// settime, mount_volumes, and quiesce_volumes return before the rootfs
+	// freeze generation/operation fencing below; every other method must be
+	// classified by stateMachineMethod.
 	switch r.Method {
 	case methodSetTime:
 		if r.TimeUnixNano <= 0 {
@@ -126,6 +179,16 @@ func (s *Service) Handle(r Request) Response {
 			return fail("set realtime clock: " + err.Error())
 		}
 		out.TimeUnixNano = time.Now().UnixNano()
+		return out
+	case methodMountVolumes:
+		if err := s.handleMountVolumes(r); err != nil {
+			return fail(err.Error())
+		}
+		return out
+	case methodQuiesceVolumes:
+		if err := s.handleQuiesceVolumes(r); err != nil {
+			return fail(err.Error())
+		}
 		return out
 	}
 	if !stateMachineMethod(r.Method) {
@@ -202,16 +265,56 @@ func (s *Service) ServeOne(reader io.Reader, writer io.Writer) error {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return errors.New("expected one JSON request")
 	}
+	// Extend the initial 5s transport deadline before Handle acquires s.mu so
+	// multi-drive mount_volumes and quiesce_volumes do not time out mid-call.
+	if req.Protocol == Protocol {
+		if err := extendRequestDeadline(req.Method, reader, writer); err != nil {
+			return err
+		}
+	}
 	return json.NewEncoder(writer).Encode(s.Handle(req))
 }
 
-const (
-	methodCapabilities = "capabilities"
-	methodFreeze       = "freeze"
-	methodThaw         = "thaw"
-	methodStatus       = "status"
-	methodSetTime      = "settime"
-)
+type deadlineSetter interface {
+	SetDeadline(time.Time) error
+}
+
+func extendRequestDeadline(method string, reader io.Reader, writer io.Writer) error {
+	var timeout time.Duration
+	switch method {
+	case methodMountVolumes:
+		timeout = mountVolumesRequestDeadline
+	case methodQuiesceVolumes:
+		timeout = quiesceVolumesRequestDeadline
+	default:
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	var err error
+	if ds, ok := writer.(deadlineSetter); ok {
+		err = ds.SetDeadline(deadline)
+	} else if ds, ok := reader.(deadlineSetter); ok {
+		err = ds.SetDeadline(deadline)
+	}
+	if err != nil && !errors.Is(err, os.ErrNoDeadline) {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) handleMountVolumes(r Request) error {
+	if r.Generation != 0 || r.OperationID != "" || r.LeaseMillis != 0 || r.TimeUnixNano != 0 || r.QuiesceAction != "" {
+		return errors.New("unexpected fields on mount_volumes request")
+	}
+	return s.volumes.mountVolumes(r.Volumes, r.ExpectEntrypointRestart)
+}
+
+func (s *Service) handleQuiesceVolumes(r Request) error {
+	if r.Generation != 0 || r.OperationID != "" || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart {
+		return errors.New("unexpected fields on quiesce_volumes request")
+	}
+	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis)
+}
 
 // stateMachineMethod is the single classifier for the freeze-family methods
 // (freeze/thaw/status): Service.Handle rejects unclassified methods on it

@@ -1,0 +1,261 @@
+//go:build linux && (amd64 || arm64)
+
+package guestcontrol
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+const (
+	execdBinaryPath      = "/opt/opensandbox/execd"
+	deletedPathSuffix    = " (deleted)"
+	maxProcAncestorDepth = 64
+)
+
+var reservedGuestPrefixes = []string{"/proc", "/sys", "/dev", "/run", "/opt/opensandbox", "/.fast"}
+
+func validateVolumeSpecs(specs []VolumeSpec) ([]VolumeSpec, error) {
+	if len(specs) == 0 {
+		return nil, errors.New("at least one volume is required")
+	}
+	seenID, seenMount := make(map[string]struct{}, len(specs)), make(map[string]struct{})
+	out := make([]VolumeSpec, 0, len(specs))
+	for _, spec := range specs {
+		id, err := normalizeUUID(spec.FSUUID)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seenID[id]; dup {
+			return nil, fmt.Errorf("duplicate fsUuid %q", id)
+		}
+		seenID[id] = struct{}{}
+		if len(spec.Mounts) == 0 {
+			return nil, fmt.Errorf("volume %s requires at least one mount", id)
+		}
+		mounts := make([]VolumeMountTarget, 0, len(spec.Mounts))
+		for _, t := range spec.Mounts {
+			cleanMount, err := validateRawMountPath(t.MountPath)
+			if err != nil {
+				return nil, err
+			}
+			if _, dup := seenMount[cleanMount]; dup {
+				return nil, fmt.Errorf("duplicate mountPath %q", cleanMount)
+			}
+			seenMount[cleanMount] = struct{}{}
+			cleanSub, err := validateSubPath(t.SubPath)
+			if err != nil {
+				return nil, err
+			}
+			mounts = append(mounts, VolumeMountTarget{MountPath: cleanMount, SubPath: cleanSub, ReadOnly: spec.ReadOnly || t.ReadOnly})
+		}
+		spec.FSUUID = id
+		spec.Mounts = mounts
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+func validateRawMountPath(raw string) (string, error) {
+	if strings.ContainsRune(raw, '\x00') || strings.ContainsRune(raw, '\\') || !strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("mountPath %q must be absolute", raw)
+	}
+	if slices.Contains(strings.Split(raw, "/"), "..") {
+		return "", fmt.Errorf("mountPath %q must not contain parent traversal", raw)
+	}
+	cleanMount := filepath.Clean(raw)
+	if err := validateGuestMountPath(cleanMount); err != nil {
+		return "", err
+	}
+	return cleanMount, nil
+}
+
+func validateSubPath(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(raw, '\x00') || strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("invalid subPath %q", raw)
+	}
+	clean := filepath.Clean(raw)
+	if clean == "." || !filepath.IsLocal(clean) {
+		return "", fmt.Errorf("invalid subPath %q", raw)
+	}
+	return clean, nil
+}
+
+func normalizeUUID(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 36 {
+		return "", fmt.Errorf("invalid fsUuid %q", raw)
+	}
+	for i := range 36 {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return "", fmt.Errorf("invalid fsUuid %q", raw)
+			}
+			continue
+		}
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", fmt.Errorf("invalid fsUuid %q", raw)
+		}
+	}
+	return s, nil
+}
+
+func validateGuestMountPath(cleanPath string) error {
+	if cleanPath == "" || cleanPath == "/" || !strings.HasPrefix(cleanPath, "/") {
+		return fmt.Errorf("mountPath %q cannot target guest root", cleanPath)
+	}
+	for _, p := range reservedGuestPrefixes {
+		if cleanPath == p || strings.HasPrefix(cleanPath, p+"/") {
+			return fmt.Errorf("mountPath %q falls under reserved guest path %s", cleanPath, p)
+		}
+	}
+	return nil
+}
+
+func canonicalPathUnderRoot(guestRoot, canonicalHost string) (string, error) {
+	root, host := filepath.Clean(guestRoot), filepath.Clean(canonicalHost)
+	if root == "/" {
+		return host, nil
+	}
+	rel, err := filepath.Rel(root, host)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("%q is outside guest root %q", host, root)
+	}
+	return "/" + filepath.ToSlash(rel), nil
+}
+
+func hostPathUnderRoot(guestRoot, guestPath string) string {
+	root, gp := filepath.Clean(guestRoot), filepath.Clean(guestPath)
+	if root == "/" {
+		return gp
+	}
+	return filepath.Join(root, strings.TrimPrefix(gp, "/"))
+}
+
+func checkMountPathCollisions(procRoot, canonicalTarget string, selfPID int, expectRestart bool) error {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return fmt.Errorf("scan %s for mountPath collisions: %w", procRoot, err)
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		hit := findProcessCollision(filepath.Join(procRoot, entry.Name()), canonicalTarget)
+		if hit == "" {
+			continue
+		}
+		if !expectRestart {
+			return fmt.Errorf("mountPath %q in use by pid %d (%s)", canonicalTarget, pid, hit)
+		}
+		if !isSupervisedByExecdInit(procRoot, pid) {
+			return fmt.Errorf("mountPath %q in use by pid %d (%s) not supervised by execd --init", canonicalTarget, pid, hit)
+		}
+	}
+	return nil
+}
+
+func findProcessCollision(pidDir, base string) string {
+	match := func(p string) bool {
+		p = strings.TrimSuffix(p, deletedPathSuffix)
+		if !strings.HasPrefix(p, "/") {
+			return false
+		}
+		p = filepath.Clean(p)
+		return p == base || strings.HasPrefix(p, base+"/")
+	}
+	if cwd, err := os.Readlink(filepath.Join(pidDir, "cwd")); err == nil && match(cwd) {
+		return "cwd:" + cwd
+	}
+	fds, err := os.ReadDir(filepath.Join(pidDir, "fd"))
+	if err != nil {
+		return ""
+	}
+	for _, fd := range fds {
+		if link, err := os.Readlink(filepath.Join(pidDir, "fd", fd.Name())); err == nil && match(link) {
+			return "fd/" + fd.Name() + ":" + link
+		}
+	}
+	return ""
+}
+
+func isSupervisedByExecdInit(procRoot string, pid int) bool {
+	visited := map[int]bool{pid: true}
+	cur, ok := readPPid(procRoot, pid)
+	for range maxProcAncestorDepth {
+		if !ok || cur < 1 || visited[cur] {
+			return false
+		}
+		visited[cur] = true
+		if isExecdInitProcess(procRoot, cur) {
+			return true
+		}
+		cur, ok = readPPid(procRoot, cur)
+	}
+	return false
+}
+
+func readPPid(procRoot string, pid int) (int, bool) {
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "status")) // #nosec G304 -- reading /proc/<pid>/status
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if val, ok := strings.CutPrefix(line, "PPid:"); ok {
+			ppid, err := strconv.Atoi(strings.TrimSpace(val))
+			return ppid, err == nil
+		}
+	}
+	return 0, false
+}
+
+func isExecdInitProcess(procRoot string, pid int) bool {
+	pidDir := filepath.Join(procRoot, strconv.Itoa(pid))
+	exe, err := os.Readlink(filepath.Join(pidDir, "exe"))
+	if err != nil || strings.TrimSuffix(exe, deletedPathSuffix) != execdBinaryPath {
+		return false
+	}
+	if raw, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil { // #nosec G304 -- reading /proc/<pid>/cmdline
+		args := bytes.Split(raw, []byte{0})
+		for i := 1; i < len(args); i++ {
+			a := string(args[i])
+			if a == "--" {
+				break
+			}
+			switch a {
+			case "--init", "-init", "--init=true", "-init=true", "--init=1", "-init=1":
+				return true
+			case "--init=false", "-init=false", "--init=0", "-init=0":
+				return false
+			}
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(pidDir, "environ")); err == nil { // #nosec G304 -- reading /proc/<pid>/environ
+		for entry := range bytes.SplitSeq(raw, []byte{0}) {
+			if val, ok := strings.CutPrefix(string(entry), "EXECD_INIT="); ok && isTruthyEnv(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTruthyEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
