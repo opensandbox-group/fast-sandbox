@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64) error {
+func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64, operationID string) error {
 	switch action {
 	case VolumeQuiesceFreeze:
 		lease := defaultVolumeFreezeLease
@@ -24,12 +24,12 @@ func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int
 		if leaseMillis > 0 {
 			lease = time.Duration(leaseMillis) * time.Millisecond
 		}
-		return v.freezeVolumes(lease)
+		return v.freezeVolumes(lease, operationID)
 	case VolumeQuiesceThaw:
 		if leaseMillis != 0 {
 			return errors.New("lease only allowed on freeze")
 		}
-		return v.thawVolumes()
+		return v.thawVolumes(operationID)
 	case VolumeQuiesceUnmount:
 		if leaseMillis != 0 {
 			return errors.New("lease only allowed on freeze")
@@ -90,6 +90,21 @@ func (v *volumeState) cancelFreezeTimerLocked() {
 	v.freezeGen++
 }
 
+func (v *volumeState) scheduleAutoThawLocked(delay time.Duration) {
+	v.cancelFreezeTimerLocked()
+	gen := v.freezeGen
+	v.freezeTimer = time.AfterFunc(delay, func() { v.autoThaw(gen) })
+}
+
+func (v *volumeState) anyFrozenLocked() bool {
+	for _, h := range v.fds {
+		if h.frozen {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *volumeState) sortedKeysLocked() []string {
 	keys := make([]string, 0, len(v.fds))
 	for k := range v.fds {
@@ -99,38 +114,46 @@ func (v *volumeState) sortedKeysLocked() []string {
 	return keys
 }
 
-func (v *volumeState) freezeVolumes(lease time.Duration) error {
+func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.rehydrateLocked(); err != nil {
 		return err
 	}
+	if v.anyFrozenLocked() {
+		if operationID == "" || v.freezeOwner != operationID {
+			return errors.New("volumes already frozen")
+		}
+		v.scheduleAutoThawLocked(lease)
+		return nil
+	}
 	var newlyFrozen []*volumeHandle
-	hasFrozen := false
 	for _, k := range v.sortedKeysLocked() {
 		h := v.fds[k]
 		if h.readOnly {
 			continue
 		}
-		if h.frozen {
-			hasFrozen = true
-			continue
-		}
 		if err := v.env.ioctlInt(h.fd, fsFreeze, 0); err != nil {
+			errs := []error{fmt.Errorf("freeze volume %s: %w", k, err)}
 			for i := len(newlyFrozen) - 1; i >= 0; i-- {
-				_ = v.env.ioctlInt(newlyFrozen[i].fd, fsThaw, 0)
+				if tErr := v.env.ioctlInt(newlyFrozen[i].fd, fsThaw, 0); tErr != nil && !errors.Is(tErr, unix.EINVAL) {
+					errs = append(errs, fmt.Errorf("rollback thaw %s: %w", newlyFrozen[i].devPath, tErr))
+					continue
+				}
 				newlyFrozen[i].frozen = false
 			}
-			return fmt.Errorf("freeze volume %s: %w", k, err)
+			if v.anyFrozenLocked() {
+				v.freezeOwner = operationID
+				v.scheduleAutoThawLocked(max(v.env.thawRetryInterval, time.Millisecond))
+			}
+			return errors.Join(errs...)
 		}
 		h.frozen = true
 		newlyFrozen = append(newlyFrozen, h)
-		hasFrozen = true
 	}
-	if hasFrozen {
-		v.cancelFreezeTimerLocked()
-		gen := v.freezeGen
-		v.freezeTimer = time.AfterFunc(lease, func() { v.autoThaw(gen) })
+	if len(newlyFrozen) > 0 {
+		v.freezeOwner = operationID
+		v.scheduleAutoThawLocked(lease)
 	}
 	return nil
 }
@@ -143,16 +166,25 @@ func (v *volumeState) autoThaw(gen uint64) {
 	}
 	for _, k := range v.sortedKeysLocked() {
 		if h := v.fds[k]; h.frozen {
-			_ = v.env.ioctlInt(h.fd, fsThaw, 0)
-			h.frozen = false
+			if err := v.env.ioctlInt(h.fd, fsThaw, 0); err == nil || errors.Is(err, unix.EINVAL) {
+				h.frozen = false
+			}
 		}
 	}
+	if v.anyFrozenLocked() {
+		v.freezeTimer = time.AfterFunc(max(v.env.thawRetryInterval, time.Millisecond), func() { v.autoThaw(gen) })
+		return
+	}
+	v.freezeOwner = ""
 	v.freezeTimer = nil
 }
 
-func (v *volumeState) thawVolumes() error {
+func (v *volumeState) thawVolumes(operationID string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.anyFrozenLocked() && v.freezeOwner != operationID {
+		return errors.New("freeze operation ID mismatch")
+	}
 	v.cancelFreezeTimerLocked()
 	if err := v.rehydrateLocked(); err != nil {
 		return err
@@ -169,6 +201,9 @@ func (v *volumeState) thawVolumes() error {
 		}
 		h.frozen = false
 	}
+	if !v.anyFrozenLocked() {
+		v.freezeOwner = ""
+	}
 	return errors.Join(errs...)
 }
 
@@ -176,6 +211,7 @@ func (v *volumeState) unmountVolumes() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.cancelFreezeTimerLocked()
+	v.freezeOwner = ""
 	if err := v.rehydrateLocked(); err != nil {
 		return err
 	}
@@ -184,7 +220,9 @@ func (v *volumeState) unmountVolumes() error {
 		return fmt.Errorf("read mountinfo: %w", err)
 	}
 	byDev, thawFailedDevs, errs := v.syncWritableLocked()
-	errs = append(errs, v.detachTier2MountsLocked(collectTier2Mounts(parseMountInfo(raw)), byDev, thawFailedDevs)...)
+	mounts, occluded := planTier2Unmounts(parseMountInfo(raw))
+	errs = append(errs, v.detachTier2MountsLocked(mounts, byDev, thawFailedDevs)...)
+	errs = append(errs, occluded...)
 	for k, h := range v.fds {
 		if h.fd >= 0 {
 			_ = v.env.closeFD(h.fd)
@@ -296,19 +334,34 @@ func isStagingMountPoint(mountPoint string) bool {
 	return mountPoint == volumeStagingBase || strings.HasPrefix(mountPoint, volumeStagingBase+"/")
 }
 
-func collectTier2Mounts(entries []mountInfoEntry) []mountInfoEntry {
-	seen := make(map[string]struct{})
-	var mounts []mountInfoEntry
+func isTier2VolumeMount(e mountInfoEntry) bool {
+	return e.fsType == ext4FSType && isVolumeBlockDevice(e.source) && !isStagingMountPoint(e.mountPoint)
+}
+
+func planTier2Unmounts(entries []mountInfoEntry) ([]mountInfoEntry, []error) {
+	stacks := make(map[string][]mountInfoEntry)
 	for _, e := range entries {
-		if e.fsType != ext4FSType || !isVolumeBlockDevice(e.source) || isStagingMountPoint(e.mountPoint) {
-			continue
-		}
-		if _, dup := seen[e.mountPoint]; !dup {
-			seen[e.mountPoint] = struct{}{}
-			mounts = append(mounts, e)
+		if !isStagingMountPoint(e.mountPoint) {
+			stacks[e.mountPoint] = append(stacks[e.mountPoint], e)
 		}
 	}
-	sort.Slice(mounts, func(i, j int) bool {
+	var (
+		mounts []mountInfoEntry
+		errs   []error
+	)
+	for _, stack := range stacks {
+		i := len(stack) - 1
+		// Peel only contiguous topmost volume mounts in LIFO order; report any lower volume covered by a non-volume overmount.
+		for ; i >= 0 && isTier2VolumeMount(stack[i]); i-- {
+			mounts = append(mounts, stack[i])
+		}
+		for j := i - 1; j >= 0; j-- {
+			if isTier2VolumeMount(stack[j]) {
+				errs = append(errs, fmt.Errorf("volume mount %s occluded by %s overmount", stack[j].mountPoint, stack[i].fsType))
+			}
+		}
+	}
+	sort.SliceStable(mounts, func(i, j int) bool {
 		di, dj := strings.Count(mounts[i].mountPoint, "/"), strings.Count(mounts[j].mountPoint, "/")
 		if di != dj {
 			return di > dj
@@ -318,5 +371,5 @@ func collectTier2Mounts(entries []mountInfoEntry) []mountInfoEntry {
 		}
 		return mounts[i].mountPoint > mounts[j].mountPoint
 	})
-	return mounts
+	return mounts, errs
 }

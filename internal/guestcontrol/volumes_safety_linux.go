@@ -110,13 +110,22 @@ func normalizeUUID(raw string) (string, error) {
 	return s, nil
 }
 
+func isUnderReservedPrefix(cleanPath string) bool {
+	for _, p := range reservedGuestPrefixes {
+		if cleanPath == p || strings.HasPrefix(cleanPath, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func validateGuestMountPath(cleanPath string) error {
 	if cleanPath == "" || cleanPath == "/" || !strings.HasPrefix(cleanPath, "/") {
 		return fmt.Errorf("mountPath %q cannot target guest root", cleanPath)
 	}
 	for _, p := range reservedGuestPrefixes {
-		if cleanPath == p || strings.HasPrefix(cleanPath, p+"/") {
-			return fmt.Errorf("mountPath %q falls under reserved guest path %s", cleanPath, p)
+		if cleanPath == p || strings.HasPrefix(cleanPath, p+"/") || strings.HasPrefix(p, cleanPath+"/") {
+			return fmt.Errorf("mountPath %q conflicts with reserved guest path %s", cleanPath, p)
 		}
 	}
 	return nil
