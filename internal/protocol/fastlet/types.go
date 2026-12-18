@@ -15,20 +15,52 @@ const (
 	UserProcessStartUnknown               UserProcessStartSource = "unknown"
 )
 
+// VolumeCacheMode controls the Firecracker virtio-blk cache policy for an
+// attached persistent volume.
+type VolumeCacheMode string
+
+const (
+	VolumeCacheModeUnsafe    VolumeCacheMode = "Unsafe"
+	VolumeCacheModeWriteback VolumeCacheMode = "Writeback"
+)
+
+// SandboxVolumeMountSpec maps one directory inside a SandboxVolumeSpec onto a
+// guest path.
+type SandboxVolumeMountSpec struct {
+	MountPath string `json:"mountPath"`
+	SubPath   string `json:"subPath,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+}
+
+// SandboxVolumeSpec describes one persistent virtio-blk volume attached to a
+// Sandbox on the Fastlet internal wire.
+type SandboxVolumeSpec struct {
+	Name                string                   `json:"name"`
+	ClaimName           string                   `json:"claimName"`
+	FSUUID              string                   `json:"fsUuid,omitempty"`
+	SizeBytes           int64                    `json:"sizeBytes"`
+	ReadOnly            bool                     `json:"readOnly,omitempty"`
+	CreateIfNotExists   bool                     `json:"createIfNotExists,omitempty"`
+	DeleteOnTermination bool                     `json:"deleteOnTermination,omitempty"`
+	CacheMode           VolumeCacheMode          `json:"cacheMode,omitempty"`
+	Mounts              []SandboxVolumeMountSpec `json:"mounts"`
+}
+
 // SandboxDesiredSpec is caller-owned desired state sent to a Fastlet. Runtime
 // identity and fencing are owned exclusively by SandboxIdentity. Resolved
 // resources travel separately and are validated against the immutable Fastlet
 // resource profile before RuntimeSandboxConfig is built.
 type SandboxDesiredSpec struct {
-	RootfsBootDigest    string            `json:"rootfsBootDigest,omitempty"`
-	Image               string            `json:"image"`
-	RuntimeProfileHash  string            `json:"runtimeProfileHash,omitempty"`
-	ResourceProfileHash string            `json:"resourceProfileHash,omitempty"`
-	InfraRevision       string            `json:"infraRevision,omitempty"`
-	Command             []string          `json:"command,omitempty"`
-	Args                []string          `json:"args,omitempty"`
-	Env                 map[string]string `json:"env,omitempty"`
-	WorkingDir          string            `json:"workingDir,omitempty"`
+	RootfsBootDigest    string              `json:"rootfsBootDigest,omitempty"`
+	Image               string              `json:"image"`
+	RuntimeProfileHash  string              `json:"runtimeProfileHash,omitempty"`
+	ResourceProfileHash string              `json:"resourceProfileHash,omitempty"`
+	InfraRevision       string              `json:"infraRevision,omitempty"`
+	Command             []string            `json:"command,omitempty"`
+	Args                []string            `json:"args,omitempty"`
+	Env                 map[string]string   `json:"env,omitempty"`
+	WorkingDir          string              `json:"workingDir,omitempty"`
+	Volumes             []SandboxVolumeSpec `json:"volumes,omitempty"`
 	// Restore, when set, materializes this runtime from a checkpoint
 	// artifact set (SnapshotKindCheckpoint) instead of booting Image from
 	// scratch: the driver delivers and validates the set, loads vmstate and
@@ -48,6 +80,13 @@ func (s SandboxDesiredSpec) DeepCopy() SandboxDesiredSpec {
 		copied.Env = make(map[string]string, len(s.Env))
 		for key, value := range s.Env {
 			copied.Env[key] = value
+		}
+	}
+	if s.Volumes != nil {
+		copied.Volumes = make([]SandboxVolumeSpec, len(s.Volumes))
+		for i, volume := range s.Volumes {
+			volume.Mounts = append([]SandboxVolumeMountSpec(nil), volume.Mounts...)
+			copied.Volumes[i] = volume
 		}
 	}
 	if s.Restore != nil {
@@ -347,6 +386,13 @@ const (
 	// ErrorLocalArtifactUnavailable reports that a LocalOnly create could not
 	// find the required manifest or layer blob in the Fastlet's local cache.
 	ErrorLocalArtifactUnavailable FastletErrorCode = "LocalArtifactUnavailable"
+	// ErrorVolumeInUse reports an RWO/ROX claim conflict or unrecovered RWO crash fence.
+	ErrorVolumeInUse FastletErrorCode = "VolumeInUse"
+	// ErrorVolumeCapacityMismatch reports a requested volume capacity exceeding
+	// an existing claim's persisted sizeBytes.
+	ErrorVolumeCapacityMismatch FastletErrorCode = "VolumeCapacityMismatch"
+	// ErrorVolumeNotFound reports a missing claim when createIfNotExists is false.
+	ErrorVolumeNotFound FastletErrorCode = "VolumeNotFound"
 )
 
 type FastletError struct {

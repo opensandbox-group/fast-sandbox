@@ -43,3 +43,37 @@ func TestCreateSpecHashIsDeterministic(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, hashA, hashChanged)
 }
+
+func TestCreateSpecHashWithEmptyAndPopulatedVolumes(t *testing.T) {
+	base := &fastpathv2.CreateSandboxRequest{
+		RequestId: "request-a",
+		Image:     "example/image:v1",
+		PoolRef:   "default",
+	}
+	emptySlice := &fastpathv2.CreateSandboxRequest{
+		RequestId: "request-b",
+		Image:     "example/image:v1",
+		PoolRef:   "default",
+		Volumes:   []*fastpathv2.SandboxVolume{},
+	}
+	hashNil, err := CreateSpecHash(base)
+	require.NoError(t, err)
+	hashEmpty, err := CreateSpecHash(emptySlice)
+	require.NoError(t, err)
+	require.Equal(t, hashNil, hashEmpty)
+
+	withVolume := &fastpathv2.CreateSandboxRequest{
+		RequestId: "request-c",
+		Image:     "example/image:v1",
+		PoolRef:   "default",
+		Volumes: []*fastpathv2.SandboxVolume{{
+			Name:      "workspace",
+			ClaimName: "ws-1",
+			SizeBytes: 1 << 30,
+			Mounts:    []*fastpathv2.SandboxVolumeMount{{MountPath: "/mnt/workspace"}},
+		}},
+	}
+	hashWithVol, err := CreateSpecHash(withVolume)
+	require.NoError(t, err)
+	require.NotEqual(t, hashNil, hashWithVol)
+}

@@ -84,6 +84,96 @@ type PausedRetentionPolicy struct {
 	Duration *metav1.Duration `json:"duration,omitempty"`
 }
 
+// VolumeCacheMode controls the Firecracker virtio-blk cache policy for an
+// attached persistent volume.
+// +kubebuilder:validation:Enum=Unsafe;Writeback
+type VolumeCacheMode string
+
+const (
+	// VolumeCacheModeUnsafe corresponds to the default "fsb-blk" tier
+	// (guest/host page-cache coalescing with boundary fdatasync).
+	VolumeCacheModeUnsafe VolumeCacheMode = "Unsafe"
+	// VolumeCacheModeWriteback corresponds to the "fsb-blk-sync" tier
+	// (per-flush durable writes to the backing store).
+	VolumeCacheModeWriteback VolumeCacheMode = "Writeback"
+)
+
+// NormalizeVolumeCacheMode resolves an omitted cache mode to Unsafe.
+func NormalizeVolumeCacheMode(mode VolumeCacheMode) VolumeCacheMode {
+	if mode == "" {
+		return VolumeCacheModeUnsafe
+	}
+	return mode
+}
+
+// SandboxVolumeMountSpec maps one directory inside a SandboxVolumeSpec onto a
+// guest mount path.
+type SandboxVolumeMountSpec struct {
+	// MountPath is the normalized absolute guest path (e.g. "/mnt/workspace").
+	// +kubebuilder:validation:MinLength=2
+	MountPath string `json:"mountPath"`
+
+	// SubPath is an optional relative subdirectory inside the volume.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+
+	// ReadOnly mounts this target read-only inside the guest even when the
+	// underlying drive is attached read-write.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
+}
+
+// SandboxVolumeSpec describes one persistent shared-filesystem virtio-blk
+// volume attached to a Sandbox.
+type SandboxVolumeSpec struct {
+	// Name uniquely identifies this volume within the Sandbox.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+
+	// ClaimName identifies the persistent volume claim scoped to Sandbox.Namespace.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ClaimName string `json:"claimName"`
+
+	// FSUUID is the initial default RFC 4122 UUIDv5 stamped on first creation;
+	// existing claims use the authoritative fsUuid persisted in meta.json.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
+	FSUUID string `json:"fsUuid,omitempty"`
+
+	// SizeBytes is the requested capacity in bytes (whole MiB multiple, >= 64 MiB).
+	// +kubebuilder:validation:Minimum=67108864
+	SizeBytes int64 `json:"sizeBytes"`
+
+	// ReadOnly selects drive-level read-only attachment (ROX shared reader) when
+	// true, or exclusive read-write attachment (RWO writer) when false.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
+
+	// CreateIfNotExists provisions a new sparse ext4 image when the claim does
+	// not yet exist.
+	// +optional
+	CreateIfNotExists bool `json:"createIfNotExists,omitempty"`
+
+	// DeleteOnTermination reclaims the claim when the Sandbox terminates if this
+	// Sandbox created it and no active leases remain.
+	// +optional
+	DeleteOnTermination bool `json:"deleteOnTermination,omitempty"`
+
+	// CacheMode selects the virtio-blk cache policy. Defaults to Unsafe.
+	// +optional
+	// +kubebuilder:default="Unsafe"
+	CacheMode VolumeCacheMode `json:"cacheMode,omitempty"`
+
+	// Mounts lists the 1..N guest mount targets backed by this drive.
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	Mounts []SandboxVolumeMountSpec `json:"mounts"`
+}
+
 // SandboxSpec defines the desired state of Sandbox.
 type SandboxSpec struct {
 	// +kubebuilder:validation:MinLength=1
@@ -143,6 +233,14 @@ type SandboxSpec struct {
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=16
 	ActionBindings []ActionBinding `json:"actionBindings,omitempty"`
+
+	// Volumes attaches up to 8 persistent virtio-blk drives (/dev/vdb../dev/vdi).
+	// Immutable after creation (enforced in Go; CRDs ship without CEL for
+	// Kubernetes 1.22+ compatibility).
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=8
+	Volumes []SandboxVolumeSpec `json:"volumes,omitempty"`
 }
 
 // SandboxResourceRequirements deliberately exposes only runtime limits.
