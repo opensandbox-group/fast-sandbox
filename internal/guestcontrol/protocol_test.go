@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +195,25 @@ func (w *recordingDeadlineWriter) snapshotDeadlines() []time.Time {
 	return append([]time.Time(nil), w.deadlines...)
 }
 
+func buildLargeMountPayload(t *testing.T, epoch, uuid string) []byte {
+	t.Helper()
+	mounts := make([]VolumeMountTarget, 0, 90)
+	for i := range 90 {
+		mounts = append(mounts, VolumeMountTarget{
+			MountPath: fmt.Sprintf("/mnt/v%02d/%s", i, strings.Repeat("a", 50)),
+			SubPath:   fmt.Sprintf("sub-%02d", i),
+		})
+	}
+	raw, err := json.Marshal(Request{
+		Protocol: Protocol, Method: methodMountVolumes, Epoch: epoch,
+		Volumes: []VolumeSpec{{FSUUID: uuid, Mounts: mounts}},
+	})
+	if err != nil || len(raw) <= 4096 || len(raw) > MaxRequestBytes {
+		t.Fatalf("unexpected payload size %d (err=%v)", len(raw), err)
+	}
+	return append(raw, '\n')
+}
+
 func TestProtocolVolumeFramingAndDynamicDeadlines(t *testing.T) {
 	m, _ := fixture(t)
 	s, err := NewService(m)
@@ -203,20 +223,10 @@ func TestProtocolVolumeFramingAndDynamicDeadlines(t *testing.T) {
 	defer s.Close()
 
 	// 16 KiB frame limit accepts a ~10 KiB mount_volumes request and extends deadline to 30s.
-	var mounts []VolumeMountTarget
-	for range 90 {
-		mounts = append(mounts, VolumeMountTarget{MountPath: "/mnt/v/" + strings.Repeat("a", 60)})
-	}
-	payload, err := json.Marshal(Request{
-		Protocol: Protocol, Method: methodMountVolumes, Epoch: "stale",
-		Volumes: []VolumeSpec{{FSUUID: "11111111-2222-5333-8444-555555555555", Mounts: mounts}},
-	})
-	if err != nil || len(payload) <= 4096 || len(payload) > MaxRequestBytes {
-		t.Fatalf("payload len = %d, err = %v", len(payload), err)
-	}
+	payload := buildLargeMountPayload(t, "stale", "11111111-2222-5333-8444-555555555555")
 	before := time.Now()
 	var w recordingDeadlineWriter
-	if err := s.ServeOne(bytes.NewReader(append(payload, '\n')), &w); err != nil {
+	if err := s.ServeOne(bytes.NewReader(payload), &w); err != nil {
 		t.Fatalf("ServeOne 10KiB frame failed: %v", err)
 	}
 	if ds := w.snapshotDeadlines(); len(ds) != 1 || ds[0].Sub(before) < 28*time.Second {

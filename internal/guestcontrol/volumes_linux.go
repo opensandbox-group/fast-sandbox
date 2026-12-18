@@ -266,13 +266,26 @@ func (v *volumeState) classifyVolumeTargets(
 		if resolved && hasConflictingVolumeMount(entries, canonical) {
 			return nil, "", fmt.Errorf("mountPath %s already mounted with conflicting volume configuration", canonical)
 		}
-		effective := target.MountPath
-		if resolved {
-			effective = canonical
+		effective := canonical
+		if !resolved {
+			effective = v.projectCanonicalMountPath(guestRoot, target.MountPath)
 		}
 		pending = append(pending, pendingTarget{target: target, effectivePath: effective})
 	}
 	return pending, firstMounted, nil
+}
+
+// projectCanonicalMountPath resolves the deepest existing ancestor of a not-yet-created
+// mountPath so Phase 2 global shallowest-first sorting reflects symlinked parent depths.
+func (v *volumeState) projectCanonicalMountPath(guestRoot *os.Root, mountPath string) string {
+	parts := strings.Split(strings.TrimPrefix(mountPath, "/"), "/")
+	for i := len(parts) - 1; i >= 1; i-- {
+		ancestor := "/" + strings.Join(parts[:i], "/")
+		if canonicalParent, ok := v.resolveExistingMountPath(guestRoot, ancestor); ok {
+			return filepath.Join(canonicalParent, strings.Join(parts[i:], "/"))
+		}
+	}
+	return mountPath
 }
 
 func (v *volumeState) resolveFDCanonical(fd int) (string, string, error) {

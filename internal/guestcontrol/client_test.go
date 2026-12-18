@@ -355,18 +355,21 @@ func TestClientVolumeMethodsValidationAndRoundTrip(t *testing.T) {
 		})
 	}
 
+	captureRequestSocket := func(dst *Request) string {
+		return scriptedSocket(t, func(conn net.Conn) {
+			r := bufio.NewReader(conn)
+			_, _ = r.ReadString('\n')
+			_, _ = conn.Write([]byte("OK 999\n"))
+			line, _ := r.ReadBytes('\n')
+			_ = json.Unmarshal(line, dst)
+			_, _ = conn.Write([]byte(`{"protocol":"fsb-freeze-v1","epoch":"ep-1"}` + "\n"))
+		})
+	}
+
 	// Verify exact wire encoding for both MountVolumes and QuiesceVolumes across platforms.
 	var gotMount Request
-	mountSock := scriptedSocket(t, func(conn net.Conn) {
-		r := bufio.NewReader(conn)
-		_, _ = r.ReadString('\n')
-		_, _ = conn.Write([]byte("OK 999\n"))
-		line, _ := r.ReadBytes('\n')
-		_ = json.Unmarshal(line, &gotMount)
-		_, _ = conn.Write([]byte(`{"protocol":"fsb-freeze-v1","epoch":"ep-1"}` + "\n"))
-	})
 	vols := []VolumeSpec{{FSUUID: "11111111-2222-5333-8444-555555555555", Mounts: []VolumeMountTarget{{MountPath: "/mnt/work", SubPath: "app"}}}}
-	if _, err := (Client{SocketPath: mountSock, Port: 1234, Timeout: time.Second}).MountVolumes(t.Context(), baseReq, vols, true); err != nil {
+	if _, err := (Client{SocketPath: captureRequestSocket(&gotMount), Port: 1234, Timeout: time.Second}).MountVolumes(t.Context(), baseReq, vols, true); err != nil {
 		t.Fatalf("MountVolumes round trip: %v", err)
 	}
 	if gotMount.Method != methodMountVolumes || !gotMount.ExpectEntrypointRestart || len(gotMount.Volumes) != 1 || gotMount.Volumes[0].Mounts[0].SubPath != "app" {
@@ -374,15 +377,7 @@ func TestClientVolumeMethodsValidationAndRoundTrip(t *testing.T) {
 	}
 
 	var gotQuiesce Request
-	quiesceSock := scriptedSocket(t, func(conn net.Conn) {
-		r := bufio.NewReader(conn)
-		_, _ = r.ReadString('\n')
-		_, _ = conn.Write([]byte("OK 999\n"))
-		line, _ := r.ReadBytes('\n')
-		_ = json.Unmarshal(line, &gotQuiesce)
-		_, _ = conn.Write([]byte(`{"protocol":"fsb-freeze-v1","epoch":"ep-1"}` + "\n"))
-	})
-	if _, err := (Client{SocketPath: quiesceSock, Port: 1234, Timeout: time.Second}).QuiesceVolumes(t.Context(), baseReq, VolumeQuiesceFreeze, 5*time.Second); err != nil {
+	if _, err := (Client{SocketPath: captureRequestSocket(&gotQuiesce), Port: 1234, Timeout: time.Second}).QuiesceVolumes(t.Context(), baseReq, VolumeQuiesceFreeze, 5*time.Second); err != nil {
 		t.Fatalf("QuiesceVolumes round trip: %v", err)
 	}
 	if gotQuiesce.Method != methodQuiesceVolumes || gotQuiesce.QuiesceAction != VolumeQuiesceFreeze || gotQuiesce.LeaseMillis != 5000 {

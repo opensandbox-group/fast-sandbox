@@ -80,7 +80,7 @@ func validateSubPath(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
-	if strings.ContainsRune(raw, '\x00') || strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, '\\') {
+	if strings.ContainsRune(raw, '\x00') || strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, '\\') || slices.Contains(strings.Split(raw, "/"), "..") {
 		return "", fmt.Errorf("invalid subPath %q", raw)
 	}
 	clean := filepath.Clean(raw)
@@ -227,6 +227,7 @@ func isExecdInitProcess(procRoot string, pid int) bool {
 		return false
 	}
 	if raw, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil { // #nosec G304 -- reading /proc/<pid>/cmdline
+		explicit, initFlag := false, false
 		args := bytes.Split(raw, []byte{0})
 		for i := 1; i < len(args); i++ {
 			a := string(args[i])
@@ -235,10 +236,13 @@ func isExecdInitProcess(procRoot string, pid int) bool {
 			}
 			switch a {
 			case "--init", "-init", "--init=true", "-init=true", "--init=1", "-init=1":
-				return true
+				explicit, initFlag = true, true
 			case "--init=false", "-init=false", "--init=0", "-init=0":
-				return false
+				explicit, initFlag = true, false
 			}
+		}
+		if explicit {
+			return initFlag
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(pidDir, "environ")); err == nil { // #nosec G304 -- reading /proc/<pid>/environ
