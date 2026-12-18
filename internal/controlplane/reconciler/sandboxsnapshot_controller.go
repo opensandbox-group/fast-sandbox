@@ -42,6 +42,8 @@ const (
 	// spec.templateName so CreateSandbox affinity lookups for native
 	// template-name references (image=TemplateName) resolve in O(1).
 	SnapshotTemplateNameIndex = "spec.templateName"
+	// SnapshotSandboxUIDIndex indexes snapshots by the UID of their source Sandbox.
+	SnapshotSandboxUIDIndex = "spec.sandboxRef.uid"
 	// SandboxSnapshotFinalizerName gates object deletion on published OCI
 	// artifact deletion and best-effort node-local cleanup.
 	SandboxSnapshotFinalizerName = assignment.SnapshotCleanupFinalizer
@@ -814,12 +816,29 @@ func IndexSnapshotTemplateName(ctx context.Context, indexer client.FieldIndexer)
 	return indexer.IndexField(ctx, &apiv1alpha2.SandboxSnapshot{}, SnapshotTemplateNameIndex, SnapshotTemplateNameIndexValues)
 }
 
+// SnapshotSandboxUIDIndexValues omits snapshots without a source UID in spec.
+func SnapshotSandboxUIDIndexValues(object client.Object) []string {
+	snapshot, ok := object.(*apiv1alpha2.SandboxSnapshot)
+	if !ok || snapshot.Spec.SandboxRef.UID == "" {
+		return nil
+	}
+	return []string{string(snapshot.Spec.SandboxRef.UID)}
+}
+
+// IndexSnapshotSandboxUID registers the source UID index for snapshot prechecks.
+func IndexSnapshotSandboxUID(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &apiv1alpha2.SandboxSnapshot{}, SnapshotSandboxUIDIndex, SnapshotSandboxUIDIndexValues)
+}
+
 func (r *SandboxSnapshotReconciler) SetupWithManager(manager ctrl.Manager) error {
 	if err := IndexSnapshotManifestRef(context.Background(), manager.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("index SandboxSnapshot manifestRef: %w", err)
 	}
 	if err := IndexSnapshotTemplateName(context.Background(), manager.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("index SandboxSnapshot templateName: %w", err)
+	}
+	if err := IndexSnapshotSandboxUID(context.Background(), manager.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index SandboxSnapshot sandboxRef UID: %w", err)
 	}
 	if err := IndexSandboxImage(context.Background(), manager.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("index Sandbox image: %w", err)

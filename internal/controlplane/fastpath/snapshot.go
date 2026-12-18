@@ -234,20 +234,48 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 // degrades to last-writer-wins at publish time rather than breaking
 // correctness of a single snapshot.
 func (s *Server) checkSnapshotReentrancy(ctx context.Context, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
-	reader := s.K8sClient
+	if s.RouteCache == nil || sandbox.UID == "" {
+		return s.checkSnapshotReentrancyUnfiltered(ctx, sandbox, templateName, selfKey)
+	}
+
+	// Both lookups span every watched namespace. Snapshot objects can refer
+	// to a source in another namespace, and template keys are global.
+	for _, match := range [...]struct{ field, value string }{
+		{reconciler.SnapshotSandboxUIDIndex, string(sandbox.UID)},
+		{reconciler.SnapshotTemplateNameIndex, templateName},
+	} {
+		if match.value == "" {
+			continue
+		}
+		var list apiv1alpha2.SandboxSnapshotList
+		if err := s.RouteCache.List(ctx, &list, client.MatchingFields{match.field: match.value}); err != nil {
+			klog.FromContext(ctx).V(4).Info("Snapshot conflict index lookup failed; scanning snapshots", "index", match.field, "err", err)
+			return s.checkSnapshotReentrancyUnfiltered(ctx, sandbox, templateName, selfKey)
+		}
+		if err := snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) checkSnapshotReentrancyUnfiltered(ctx context.Context, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
 	if s.RouteCache != nil {
-		reader = s.RouteCache
+		var list apiv1alpha2.SandboxSnapshotList
+		if err := s.RouteCache.List(ctx, &list); err == nil {
+			return snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey)
+		}
 	}
 	var list apiv1alpha2.SandboxSnapshotList
-	err := reader.List(ctx, &list)
-	if err != nil && reader != s.K8sClient {
-		err = s.K8sClient.List(ctx, &list)
-	}
-	if err != nil {
+	if err := s.K8sClient.List(ctx, &list); err != nil {
 		return grpcKubernetesError(err)
 	}
-	for index := range list.Items {
-		item := &list.Items[index]
+	return snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey)
+}
+
+func snapshotReentrancyConflict(items []apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
+	for index := range items {
+		item := &items[index]
 		if snapshotSelfKey(item.Namespace, item.Name) == selfKey || item.Status.Phase.Terminal() {
 			continue
 		}
