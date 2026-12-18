@@ -77,8 +77,10 @@ func buildGuestBootArgs(spec apiv1alpha2.SandboxTemplateSpec, pciEnabled bool) (
 	if !pciEnabled {
 		args += " pci=off"
 	}
-	// random.trust_cpu=on seeds the guest CRNG at prep boot so getrandom()
-	// callers (e.g. execd) do not block after restore.
+	// Trust CPU entropy during the bake boot so getrandom callers can initialize.
+	// BuildBoot also attaches virtio-rng. Neither this boot argument nor an
+	// initialized CRNG in the snapshot guarantees reseeding before restored
+	// applications run; VMGenID notification processing is asynchronous.
 	args += " nomodules net.ifnames=0 biosdevname=0 random.trust_cpu=on root=/dev/vda rw"
 	return bakedNetworkBootArgs(args + " init=" + guestInitPath(spec))
 }
