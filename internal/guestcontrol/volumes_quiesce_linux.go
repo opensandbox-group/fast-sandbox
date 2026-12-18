@@ -48,10 +48,15 @@ func (v *volumeState) rehydrateLocked() error {
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
 	}
+	entries := parseMountInfo(raw)
+	topIdxByMount := make(map[string]int, len(entries))
+	for i, entry := range entries {
+		topIdxByMount[entry.mountPoint] = i
+	}
 	seen := make(map[string]struct{})
 	rehydrated := make(map[string]*volumeHandle)
-	for _, entry := range parseMountInfo(raw) {
-		if entry.fsType != ext4FSType || !isVolumeBlockDevice(entry.source) {
+	for i, entry := range entries {
+		if topIdxByMount[entry.mountPoint] != i || entry.fsType != ext4FSType || !isVolumeBlockDevice(entry.source) || isStagingMountPoint(entry.mountPoint) {
 			continue
 		}
 		if _, dup := seen[entry.source]; dup {
@@ -178,8 +183,8 @@ func (v *volumeState) unmountVolumes() error {
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
 	}
-	byDev, errs := v.syncWritableLocked()
-	errs = append(errs, v.detachTier2MountsLocked(collectTier2Mounts(parseMountInfo(raw)), byDev)...)
+	byDev, thawFailedDevs, errs := v.syncWritableLocked()
+	errs = append(errs, v.detachTier2MountsLocked(collectTier2Mounts(parseMountInfo(raw)), byDev, thawFailedDevs)...)
 	for k, h := range v.fds {
 		if h.fd >= 0 {
 			_ = v.env.closeFD(h.fd)
@@ -189,12 +194,14 @@ func (v *volumeState) unmountVolumes() error {
 	return errors.Join(errs...)
 }
 
-func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, []error) {
+func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, map[string]bool, []error) {
 	var errs []error
 	byDev := make(map[string]*volumeHandle, len(v.fds))
+	thawFailedDevs := make(map[string]bool)
 	for _, k := range v.sortedKeysLocked() {
 		h := v.fds[k]
-		byDev[filepath.Base(h.devPath)] = h
+		devBase := filepath.Base(h.devPath)
+		byDev[devBase] = h
 		if !h.readOnly {
 			// Best-effort thaw before syncfs for known-frozen handles and
 			// restart-rehydrated handles (whose kernel freeze state is unknown)
@@ -204,6 +211,7 @@ func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, []error) {
 				if err := v.env.ioctlInt(h.fd, fsThaw, 0); err != nil && !errors.Is(err, unix.EINVAL) {
 					errs = append(errs, fmt.Errorf("thaw volume %s before unmount: %w", k, err))
 					thawFailed = true
+					thawFailedDevs[devBase] = true
 				} else {
 					h.frozen = false
 				}
@@ -221,14 +229,23 @@ func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, []error) {
 			h.fd = -1
 		}
 	}
-	return byDev, errs
+	return byDev, thawFailedDevs, errs
 }
 
-func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle) []error {
+func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle, thawFailedDevs map[string]bool) []error {
 	var errs []error
 	frozenBusy := make(map[string]bool)
 	for _, m := range mounts {
 		target := hostPathUnderRoot(v.env.guestRoot, m.mountPoint)
+		devBase := filepath.Base(m.source)
+		// Avoid blocking Unmount(0) when FITHAW failed: shutting down the last
+		// mount of a still-frozen superblock deadlocks in kernel sync_filesystem.
+		if thawFailedDevs[devBase] {
+			if dErr := v.env.unmount(target, unix.MNT_DETACH); dErr != nil && !errors.Is(dErr, unix.EINVAL) && !errors.Is(dErr, unix.ENOENT) {
+				errs = append(errs, fmt.Errorf("detach frozen mount %s: %w", m.mountPoint, dErr))
+			}
+			continue
+		}
 		err := v.env.unmount(target, 0)
 		if err == nil || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 			continue
@@ -238,7 +255,7 @@ func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map
 			continue
 		}
 		if !frozenBusy[m.source] {
-			if fErr := v.freezeBusyLocked(byDev[filepath.Base(m.source)], m, target); fErr != nil {
+			if fErr := v.freezeBusyLocked(byDev[devBase], m, target); fErr != nil {
 				errs = append(errs, fErr)
 			}
 			frozenBusy[m.source] = true
@@ -275,14 +292,15 @@ func (v *volumeState) freezeBusyLocked(h *volumeHandle, m mountInfoEntry, target
 	return nil
 }
 
+func isStagingMountPoint(mountPoint string) bool {
+	return mountPoint == volumeStagingBase || strings.HasPrefix(mountPoint, volumeStagingBase+"/")
+}
+
 func collectTier2Mounts(entries []mountInfoEntry) []mountInfoEntry {
 	seen := make(map[string]struct{})
 	var mounts []mountInfoEntry
 	for _, e := range entries {
-		if e.fsType != ext4FSType || !isVolumeBlockDevice(e.source) {
-			continue
-		}
-		if e.mountPoint == volumeStagingBase || strings.HasPrefix(e.mountPoint, volumeStagingBase+"/") {
+		if e.fsType != ext4FSType || !isVolumeBlockDevice(e.source) || isStagingMountPoint(e.mountPoint) {
 			continue
 		}
 		if _, dup := seen[e.mountPoint]; !dup {
