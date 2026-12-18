@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +25,71 @@ import (
 // cannot remove an entry between its nlink re-check and os.RemoveAll while a
 // concurrent relink is establishing a pin.
 var imageCachePinMu sync.RWMutex
+
+// A GC that scanned before Preparing was committed must still see a boot
+// that has since released its pin. Keep zero counts until that scan ends.
+type imageCachePins struct {
+	mu       sync.Mutex
+	users    map[string]int
+	scans    int
+	removing map[string]chan struct{}
+}
+
+func (p *imageCachePins) pin(digest string) func() {
+	p.mu.Lock()
+	if p.users == nil {
+		p.users = make(map[string]int)
+	}
+	p.users[digest]++
+	wait := p.removing[digest]
+	p.mu.Unlock()
+	if wait != nil {
+		<-wait
+	}
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.users[digest]--
+		if p.users[digest] == 0 && p.scans == 0 {
+			delete(p.users, digest)
+		}
+	}
+}
+
+func (p *imageCachePins) beginScan() func() {
+	p.mu.Lock()
+	p.scans++
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.scans--
+		if p.scans == 0 {
+			maps.DeleteFunc(p.users, func(_ string, users int) bool { return users == 0 })
+		}
+	}
+}
+
+// Reserve the digest before RemoveAll. Later users wait for that removal
+// without blocking deliveries or boots of unrelated images.
+func (p *imageCachePins) beginRemoval(digest string) func() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, pinned := p.users[digest]; pinned || p.removing[digest] != nil {
+		return nil
+	}
+	if p.removing == nil {
+		p.removing = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	p.removing[digest] = done
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.removing, digest)
+		close(done)
+	}
+}
 
 // imageCacheDir holds content-addressed rootfs images:
 //
@@ -185,19 +251,6 @@ func copyFile(source, target string) error {
 // order. 20 GiB holds roughly a few dozen rootfs images.
 const defaultImageCacheLimitBytes = 20 << 30
 
-// garbageCollectImages evicts cached rootfs images to keep the cache under
-// limitBytes. Candidates are images no managed Sandbox references; among them
-// the least frequently used (recorded in memory by the driver, not derived
-// from filesystem timestamps) are removed first, newest/unknown entries
-// counting as zero uses. References are read from the durable per-Sandbox
-// state, so a VM that died with its Fastlet still pins its image until its
-// state directory is removed. A Sandbox also pins the cache entry it was
-// restored from (the checkpoint of a resume): its rootfs is an independent
-// reflink copy, but its later snapshots read that entry's manifest as their
-// source image. A Sandbox
-// whose state cannot be read aborts the whole collection: it might reference
-// an image, and the cost of keeping a few hundred MiB beats breaking a
-// recoverable Sandbox.
 type gcImageEntry struct {
 	digest string
 	bytes  int64
@@ -281,19 +334,28 @@ func collectEvictableImages(stateRoot string, referenced map[string]struct{}, us
 	return entries, total, nil
 }
 
-func evictCachedImageIfUnpinned(stateRoot, digest string) (bool, error) {
+func (p *imageCachePins) evictCachedImageIfUnpinned(stateRoot, digest string) (bool, error) {
 	imageCachePinMu.Lock()
 	defer imageCachePinMu.Unlock()
 	if isCachedImagePinned(stateRoot, digest) {
 		return false, nil
 	}
+	finish := p.beginRemoval(digest)
+	if finish == nil {
+		return false, nil
+	}
+	defer finish()
 	if err := os.RemoveAll(filepath.Join(stateRoot, imageCacheDir, digest)); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[string]int64) ([]string, error) {
+// garbageCollectImages evicts unreferenced images in LFU order. Durable
+// state keeps both the template and the restore source, whose manifest
+// later snapshots still need even after the rootfs has been cloned.
+func (p *imageCachePins) garbageCollectImages(stateRoot string, limitBytes int64, useCount map[string]int64) ([]string, error) {
+	defer p.beginScan()()
 	referenced, err := collectReferencedImageKeys(stateRoot)
 	if err != nil {
 		return nil, err
@@ -308,9 +370,7 @@ func garbageCollectImages(stateRoot string, limitBytes int64, useCount map[strin
 		if total <= limitBytes {
 			break
 		}
-		// Re-check under imageCachePinMu before removing so eviction never
-		// races away an entry a concurrent publishing task just pinned.
-		evicted, err := evictCachedImageIfUnpinned(stateRoot, candidate.digest)
+		evicted, err := p.evictCachedImageIfUnpinned(stateRoot, candidate.digest)
 		if err != nil {
 			return removed, err
 		}

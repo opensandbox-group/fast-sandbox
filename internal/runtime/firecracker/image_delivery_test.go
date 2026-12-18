@@ -159,6 +159,34 @@ func TestDeliverImageReportsDeliveredWhenCached(t *testing.T) {
 	require.Equal(t, runtimecontract.ImageDelivered, status)
 }
 
+func TestImageGCProtectsDeliveryUntilAttemptFails(t *testing.T) {
+	root, services := newDeliveryServices(t, &fakeAgentClient{}, 0)
+	services.imageCacheLimitBytes = 1
+	dir := filepath.Join(root, imageCacheDir, imageKey(deliveryTestImage))
+	written := make(chan error, 1)
+	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	status, err := services.deliverReference(deliveryTestImage, func(context.Context) error {
+		written <- writeRestoreArtifacts(dir)
+		<-finish
+		return errors.New("transfer interrupted before manifest commit")
+	})
+	require.NoError(t, err)
+	require.Equal(t, runtimecontract.ImageDelivering, status)
+	require.NoError(t, <-written)
+
+	seedCachedRestoreSet(t, root, "unused")
+	services.gcImageCache()
+	require.FileExists(t, filepath.Join(dir, rootfsImageName))
+	require.NoDirExists(t, filepath.Join(root, imageCacheDir, imageKey("unused")))
+
+	release()
+	waitDeliveryIdle(t, services, deliveryTestImage)
+	services.gcImageCache()
+	require.NoDirExists(t, dir)
+}
+
 func TestDeliverImageLocalModeMissingIsImpossible(t *testing.T) {
 	_, services := newDeliveryServices(t, nil, 0)
 
