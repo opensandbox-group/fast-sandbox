@@ -70,8 +70,7 @@ func newSnapshotReentrancyCache(tb testing.TB, snapshots []apiv1alpha2.SandboxSn
 	config := &rest.Config{Host: api.URL}
 	routeCache, err := cache.New(config, cache.Options{Scheme: scheme, Mapper: mapper})
 	require.NoError(tb, err)
-	require.NoError(tb, reconciler.IndexSnapshotSandboxUID(tb.Context(), routeCache))
-	require.NoError(tb, reconciler.IndexSnapshotTemplateName(tb.Context(), routeCache))
+	require.NoError(tb, reconciler.IndexSnapshotNonTerminal(tb.Context(), routeCache))
 	ctx, cancel := context.WithCancel(tb.Context())
 	done := make(chan error, 1)
 	go func() { done <- routeCache.Start(ctx) }()
@@ -171,15 +170,19 @@ func BenchmarkSnapshotReentrancy(b *testing.B) {
 	sandbox := &apiv1alpha2.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "box", UID: "source-uid"}}
 	selfKey := snapshotSelfKey(sandbox.Namespace, "request")
 	for _, size := range []int{1_000, 10_000} {
-		for _, distribution := range []string{"dispersed", "cross-namespace-conflict", "hot-template"} {
+		for _, distribution := range []string{"dispersed", "dispersed-active", "cross-namespace-conflict", "hot-source-and-template"} {
 			b.Run(fmt.Sprintf("%s/%d", distribution, size), func(b *testing.B) {
 				snapshots := make([]apiv1alpha2.SandboxSnapshot, size)
 				for i := range snapshots {
 					key := fmt.Sprintf("history-%d", i)
 					source := apiv1alpha2.SandboxRef{Namespace: "other", Name: key, UID: types.UID(key)}
 					snapshots[i] = reentrancySnapshot("other", key, source, key, apiv1alpha2.SandboxSnapshotPhaseSucceeded)
-					if distribution == "hot-template" {
+					switch {
+					case distribution == "hot-source-and-template":
+						snapshots[i].Spec.SandboxRef = apiv1alpha2.SandboxRef{Namespace: sandbox.Namespace, Name: sandbox.Name, UID: sandbox.UID}
 						snapshots[i].Spec.TemplateName = template
+					case distribution == "dispersed-active" && i%100 == 0:
+						snapshots[i].Status.Phase = apiv1alpha2.SandboxSnapshotPhaseCreating
 					}
 				}
 				code := codes.OK
@@ -190,8 +193,8 @@ func BenchmarkSnapshotReentrancy(b *testing.B) {
 					snapshots[0].Status.Phase = apiv1alpha2.SandboxSnapshotPhaseCreating
 					code = codes.FailedPrecondition
 					indexedCandidates = 1
-				case "hot-template":
-					indexedCandidates = size
+				case "dispersed-active":
+					indexedCandidates = size / 100
 				}
 				reader := newSnapshotReentrancyCache(b, snapshots)
 				server := &Server{RouteCache: reader}

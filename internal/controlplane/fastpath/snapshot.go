@@ -234,29 +234,17 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 // degrades to last-writer-wins at publish time rather than breaking
 // correctness of a single snapshot.
 func (s *Server) checkSnapshotReentrancy(ctx context.Context, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
-	if s.RouteCache == nil || sandbox.UID == "" {
-		return s.checkSnapshotReentrancyUnfiltered(ctx, sandbox, templateName, selfKey)
-	}
-
-	// Both lookups span every watched namespace. Snapshot objects can refer
-	// to a source in another namespace, and template keys are global.
-	for _, match := range [...]struct{ field, value string }{
-		{reconciler.SnapshotSandboxUIDIndex, string(sandbox.UID)},
-		{reconciler.SnapshotTemplateNameIndex, templateName},
-	} {
-		if match.value == "" {
-			continue
-		}
+	if s.RouteCache != nil {
+		// Both fences must see the same cluster-wide cache view: a source
+		// hold can start before a template hold on a different Sandbox ends.
 		var list apiv1alpha2.SandboxSnapshotList
-		if err := s.RouteCache.List(ctx, &list, client.MatchingFields{match.field: match.value}); err != nil {
-			klog.FromContext(ctx).V(4).Info("Snapshot conflict index lookup failed; scanning snapshots", "index", match.field, "err", err)
-			return s.checkSnapshotReentrancyUnfiltered(ctx, sandbox, templateName, selfKey)
+		err := s.RouteCache.List(ctx, &list, client.MatchingFields{reconciler.SnapshotNonTerminalIndex: "true"})
+		if err == nil {
+			return snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey)
 		}
-		if err := snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey); err != nil {
-			return err
-		}
+		klog.FromContext(ctx).V(4).Info("Snapshot conflict index lookup failed; scanning snapshots", "err", err)
 	}
-	return nil
+	return s.checkSnapshotReentrancyUnfiltered(ctx, sandbox, templateName, selfKey)
 }
 
 func (s *Server) checkSnapshotReentrancyUnfiltered(ctx context.Context, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {

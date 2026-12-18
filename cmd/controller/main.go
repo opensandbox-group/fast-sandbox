@@ -355,8 +355,8 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			klog.ErrorS(err, "Index SandboxSnapshot templateName for FastPath cache")
 			os.Exit(1)
 		}
-		if err := reconciler.IndexSnapshotSandboxUID(context.Background(), manager.GetFieldIndexer()); err != nil {
-			klog.ErrorS(err, "Index SandboxSnapshot sandboxRef UID for FastPath cache")
+		if err := reconciler.IndexSnapshotNonTerminal(context.Background(), manager.GetFieldIndexer()); err != nil {
+			klog.ErrorS(err, "Index non-terminal SandboxSnapshots for FastPath cache")
 			os.Exit(1)
 		}
 		if err := reconciler.IndexSandboxImage(context.Background(), manager.GetFieldIndexer()); err != nil {
