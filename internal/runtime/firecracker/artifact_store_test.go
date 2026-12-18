@@ -2782,12 +2782,35 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			cfg.PostPublishPinTTL = 25 * time.Millisecond
 		})
 
-		// 1. OCI PublishedRemotely checkpoint: pin TTL expires .cache-pins and
-		// pin budget, while keeping .publish-task.json (NonLocal=true) intact
-		// until explicit DeleteSnapshotStaging.
 		ociID := artifactTestIdentity("sb-oci-ttl", 1, 1)
 		ociSnapID := "snap-oci-ttl"
 		ociSnapUID := "ckpt-oci-ttl-uid"
+		natID := artifactTestIdentity("sb-nat-ttl", 1, 1)
+		natSnapID := "snap-nat-ttl"
+		natSnapUID := "ckpt-nat-ttl-uid"
+
+		// Seed live paused source sandbox state before PublishCheckpoint arms the
+		// 25ms PostPublishPinTTL orphan-GC timer on natSnapID; otherwise gcRetainedHandle
+		// can fire under -race before state.json exists and delete natStaging.
+		for _, pair := range []struct {
+			id      fastletapi.SandboxIdentity
+			snapUID string
+		}{
+			{id: ociID, snapUID: ociSnapUID},
+			{id: natID, snapUID: natSnapUID},
+		} {
+			sbDir := filepath.Join(h.stateRoot, sandboxStateDir, pair.id.SandboxUID)
+			require.NoError(t, os.MkdirAll(sbDir, 0o750))
+			require.NoError(t, saveState(sbDir, &SandboxState{
+				Config: fastletapi.RuntimeSandboxConfig{Identity: pair.id},
+				Phase:  "running",
+				Direct: &directInstanceEnvelope{PausedForCheckpoint: pair.snapUID},
+			}))
+		}
+
+		// 1. OCI PublishedRemotely checkpoint: pin TTL expires .cache-pins and
+		// pin budget, while keeping .publish-task.json (NonLocal=true) intact
+		// until explicit DeleteSnapshotStaging.
 		ociStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, ociSnapID)
 		require.NoError(t, os.MkdirAll(filepath.Join(ociStaging, ".cache-pins"), 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(ociStaging, ".cache-pins", "blob.pin"), []byte("pin"), 0o600))
@@ -2812,10 +2835,9 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 		}
 		require.NoError(t, writePublishTaskAtomic(ociStaging, ociRecord))
 
-		// 2. Native non-local checkpoint: no pin TTL timer at all.
-		natID := artifactTestIdentity("sb-nat-ttl", 1, 1)
-		natSnapID := "snap-nat-ttl"
-		natSnapUID := "ckpt-nat-ttl-uid"
+		// 2. Native non-local checkpoint: retainPublishedHandle arms the
+		// PostPublishPinTTL orphan-GC timer, which must preserve the handle
+		// while the source sandbox remains paused.
 		natStaging := filepath.Join(h.stateRoot, snapshotStagingDir, h.podUID, natSnapID)
 		require.NoError(t, os.MkdirAll(natStaging, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(natStaging, publishedRootfsName), []byte("rootfs"), 0o640))
@@ -2845,24 +2867,6 @@ func TestArtifactStorePublishAndRecordPublishing(t *testing.T) {
 			SizeBytes:  1024,
 		})
 		require.NoError(t, err)
-
-		// Seed live paused source sandbox state for both ociID and natID so
-		// PostPublishPinTTL expiry keeps both recovery handles alive.
-		for _, pair := range []struct {
-			id      fastletapi.SandboxIdentity
-			snapUID string
-		}{
-			{id: ociID, snapUID: ociSnapUID},
-			{id: natID, snapUID: natSnapUID},
-		} {
-			sbDir := filepath.Join(h.stateRoot, sandboxStateDir, pair.id.SandboxUID)
-			require.NoError(t, os.MkdirAll(sbDir, 0o750))
-			require.NoError(t, saveState(sbDir, &SandboxState{
-				Config: fastletapi.RuntimeSandboxConfig{Identity: pair.id},
-				Phase:  "running",
-				Direct: &directInstanceEnvelope{PausedForCheckpoint: pair.snapUID},
-			}))
-		}
 
 		// Recover OCI published task to arm its 25ms PostPublishPinTTL timer.
 		_, err = store.RecoverPublishingTasks(context.Background())
