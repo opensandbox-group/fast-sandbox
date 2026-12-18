@@ -2637,3 +2637,33 @@ func TestCreateSandboxPrunesRollingNodeCandidatesAndFailsFastWhenAllRolling(t *t
 		require.True(t, apierrors.IsNotFound(getErr) || persisted.DeletionTimestamp != nil, "rejected Sandbox CR must be rolled back")
 	})
 }
+
+func TestCreateSandboxRejectsVolumesFailClosed(t *testing.T) {
+	server, k8sClient, _, fastlet := newV2Server(t)
+	vol := &fastpathv2.SandboxVolume{
+		Name:      "workspace",
+		ClaimName: "ws-1",
+		SizeBytes: 64 << 20,
+		Mounts:    []*fastpathv2.SandboxVolumeMount{{MountPath: "/mnt/workspace"}},
+	}
+
+	req := createRequest("sb-with-volume")
+	req.Volumes = []*fastpathv2.SandboxVolume{vol}
+	_, err := server.CreateSandbox(t.Context(), req)
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+
+	rootfsReq := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("sb-rootfs-with-volume"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_TemplateName{TemplateName: "tpl-a"},
+	}
+	rootfsReq.Create.Volumes = []*fastpathv2.SandboxVolume{vol}
+	_, err = server.CreateRootfsSandbox(t.Context(), rootfsReq)
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+
+	var list apiv1alpha2.SandboxList
+	require.NoError(t, k8sClient.List(t.Context(), &list))
+	require.Empty(t, list.Items)
+	fastlet.mu.Lock()
+	require.Empty(t, fastlet.createRequests)
+	fastlet.mu.Unlock()
+}

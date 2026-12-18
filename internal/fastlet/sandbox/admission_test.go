@@ -1667,3 +1667,21 @@ func TestCreateCleanupRetryYieldsToDelete(t *testing.T) {
 	}
 	require.Equal(t, sandboxStateDeleteFailed, phase())
 }
+
+func TestCreateSandboxRejectsVolumesBeforeSideEffects(t *testing.T) {
+	rt := newAdmissionRuntime()
+	mgr := newAdmissionManager(t, rt, 1)
+	req := ensureRequest("sandbox-vol", 1, 1)
+	req.Sandbox.Volumes = []fastletapi.SandboxVolumeSpec{{
+		Name:      "workspace",
+		ClaimName: "ws-1",
+		SizeBytes: 64 << 20,
+		Mounts:    []fastletapi.SandboxVolumeMountSpec{{MountPath: "/mnt/workspace"}},
+	}}
+	resp, err := mgr.CreateSandbox(t.Context(), req)
+	require.Error(t, err)
+	requireFastletCode(t, err, fastletapi.ErrorProfileMismatch)
+	require.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+	require.Zero(t, rt.ensureCalls)
+	require.Zero(t, resp.Admission.Used)
+}

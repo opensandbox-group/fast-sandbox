@@ -359,6 +359,12 @@ func (r *SandboxReconciler) handleAssignError(ctx context.Context, orchestrator 
 		}
 		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
 	}
+	if reason, rejected := volumeRejectionReason(err); rejected {
+		if statusErr := r.markVolumesRejected(ctx, sandbox, reason, err.Error()); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: DefaultRequeueInterval}, nil
+	}
 	if errors.Is(err, orchestration.ErrAssignedFastletUnavailable) {
 		if statusErr := r.markAssignedFastletUnavailable(ctx, sandbox); statusErr != nil {
 			return ctrl.Result{}, statusErr
@@ -1069,6 +1075,26 @@ func (r *SandboxReconciler) markActionDesiredStateInvalid(ctx context.Context, s
 			})
 		}
 		setSandboxReadyCondition(status, sandbox.Generation, "ActionBindingInvalid", message)
+	})
+}
+
+func volumeRejectionReason(err error) (string, bool) {
+	switch {
+	case errors.Is(err, apiv1alpha2.ErrVolumesInvalid):
+		return "InvalidVolumes", true
+	case errors.Is(err, orchestration.ErrVolumesUnsupported):
+		return "VolumesUnsupported", true
+	default:
+		return "", false
+	}
+}
+
+func (r *SandboxReconciler) markVolumesRejected(ctx context.Context, sandbox *apiv1alpha2.Sandbox, reason, message string) error {
+	if sandbox.Status.Placement.FastletName == "" {
+		return r.markPending(ctx, sandbox, reason, message)
+	}
+	return r.patchStatus(ctx, sandbox, func(status *apiv1alpha2.SandboxStatus) {
+		setSandboxReadyCondition(status, sandbox.Generation, reason, message)
 	})
 }
 

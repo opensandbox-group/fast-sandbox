@@ -1312,3 +1312,92 @@ func TestMapSnapshotToSandboxesEnqueuesPinnedSandboxesOnSucceeded(t *testing.T) 
 	}
 	require.ElementsMatch(t, []string{"default/sbx-pinned-a", "default/sbx-pinned-legacy"}, names)
 }
+
+func TestSandboxReconcilerRejectsDeclarativeVolumesFailClosed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	pool := &apiv1alpha2.SandboxPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "default"},
+		Spec: apiv1alpha2.SandboxPoolSpec{
+			Runtime:            apiv1alpha2.RuntimeContainer,
+			Capacity:           apiv1alpha2.PoolCapacity{PoolMin: 1, PoolMax: 1},
+			MaxSandboxesPerPod: 4,
+			SandboxResources: apiv1alpha2.NewLegacySandboxResourceProfile(
+				resource.MustParse("500m"), resource.MustParse("512Mi"), 128,
+			),
+		},
+	}
+	cases := []struct {
+		name           string
+		volumes        []apiv1alpha2.SandboxVolumeSpec
+		expectedReason string
+	}{
+		{
+			name: "invalid_reserved_mount_path",
+			volumes: []apiv1alpha2.SandboxVolumeSpec{{
+				Name:      "bad",
+				ClaimName: "claim-1",
+				SizeBytes: apiv1alpha2.MinSandboxVolumeSize,
+				Mounts:    []apiv1alpha2.SandboxVolumeMountSpec{{MountPath: "/proc"}},
+			}},
+			expectedReason: "InvalidVolumes",
+		},
+		{
+			name: "valid_volumes_not_yet_supported",
+			volumes: []apiv1alpha2.SandboxVolumeSpec{{
+				Name:      "workspace",
+				ClaimName: "claim-1",
+				SizeBytes: apiv1alpha2.MinSandboxVolumeSize,
+				Mounts:    []apiv1alpha2.SandboxVolumeMountSpec{{MountPath: "/mnt/workspace"}},
+			}},
+			expectedReason: "VolumesUnsupported",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &apiv1alpha2.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "sb-" + tc.name,
+					Namespace:  "default",
+					UID:        types.UID("uid-" + tc.name),
+					Generation: 1,
+					Finalizers: []string{FinalizerName},
+				},
+				Spec: apiv1alpha2.SandboxSpec{
+					Image:   "alpine:latest",
+					PoolRef: "pool-a",
+					Volumes: tc.volumes,
+				},
+			}
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&apiv1alpha2.Sandbox{}).
+				WithObjects(pool, sb).
+				Build()
+			candidate := placement.FastletInfo{
+				ID: "fastlet-a", PodName: "fastlet-a", PodUID: "pod-a", PodIP: "10.0.0.1",
+				RuntimeName: apiv1alpha2.RuntimeContainer, InfraReady: true,
+			}
+			registry := &controllerRegistry{
+				candidates: []placement.FastletInfo{candidate},
+				fastlets:   map[placement.FastletID]placement.FastletInfo{candidate.ID: candidate},
+			}
+			fastlet := &controllerFastlet{}
+			orch := &orchestration.Orchestrator{Client: k8sClient, Registry: registry, FastletClient: fastlet}
+			reconciler := &SandboxReconciler{Client: k8sClient, Scheme: scheme, Orchestrator: orch}
+
+			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			require.NoError(t, err)
+			require.Equal(t, DefaultRequeueInterval, result.RequeueAfter)
+
+			var updated apiv1alpha2.Sandbox
+			require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(sb), &updated))
+			require.Empty(t, updated.Status.Placement.FastletName)
+			require.Equal(t, apiv1alpha2.RuntimePending, updated.Status.Runtime.State)
+			require.True(t, updated.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, tc.expectedReason))
+			require.Zero(t, fastlet.ensureCall)
+		})
+	}
+}

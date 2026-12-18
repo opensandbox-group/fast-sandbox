@@ -321,6 +321,9 @@ func (s *Server) validateCreateRequest(request *fastpathv2.CreateSandboxRequest)
 	if err := validateCreateOptions(request, time.Now()); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
+	if len(request.Volumes) > 0 {
+		return status.Error(codes.Unimplemented, "sandbox volumes are not yet supported")
+	}
 	return nil
 }
 
