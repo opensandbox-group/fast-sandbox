@@ -10,6 +10,7 @@ import (
 	"k8s.io/klog/v2"
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
+	fastletaction "fast-sandbox/internal/fastlet/action"
 	fastletcache "fast-sandbox/internal/fastlet/cache"
 	fastletinfra "fast-sandbox/internal/fastlet/infra"
 	"fast-sandbox/internal/fastletsettings"
@@ -95,7 +96,11 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, req *fastletapi.Crea
 	bindingFailure, currentAdmission := m.registerDesiredBindings(ctx, placeholder, req)
 	if bindingFailure != nil {
 		finishBindings(bindingFailure)
-		return createFailureWithDisposition(bindingFailure, currentAdmission, fastletapi.CreateDispositionRejectedBeforeSideEffects)
+		disposition := fastletapi.CreateDispositionRejectedBeforeSideEffects
+		if bindingFailure.Code == fastletapi.ErrorGenerationFenced {
+			disposition = fastletapi.CreateDispositionGenerationFenced
+		}
+		return createFailureWithDisposition(bindingFailure, currentAdmission, disposition)
 	}
 	finishBindings(nil)
 	// Async artifact delivery: when the runtime supports it (Firecracker),
@@ -270,6 +275,9 @@ func (m *SandboxManager) registerDesiredBindings(ctx context.Context, placeholde
 		}
 		admission := m.admissionStatusLocked()
 		m.mu.Unlock()
+		if errors.Is(err, fastletaction.ErrAttachmentTerminal) {
+			return fastletErrorWithCause(fastletapi.ErrorGenerationFenced, err.Error(), false, err), admission
+		}
 		return fastletErrorWithCause(fastletapi.ErrorActionUnavailable, err.Error(), false, err), admission
 	}
 	return nil, fastletapi.AdmissionStatus{}

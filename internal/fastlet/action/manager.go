@@ -47,6 +47,10 @@ const (
 	maxRelayResponseSize = 128 << 10
 )
 
+// ErrAttachmentTerminal reports that the runtime attachment has already been
+// deleted and cannot be re-admitted; a newer runtime generation is required.
+var ErrAttachmentTerminal = errors.New("Action Binding state is terminal for this runtime attachment")
+
 type Caller interface {
 	Status(context.Context, int32) (actionapi.HandlerStatus, error)
 	Invoke(context.Context, int32, actionapi.Request) error
@@ -1677,7 +1681,7 @@ func (m *Manager) getOrCreateState(attachment Attachment) (*sandboxState, error)
 	defer m.mu.Unlock()
 	if terminalAttachment, found := m.terminal[attachment.SandboxUID]; found {
 		if !attachmentAfter(attachment, terminalAttachment) {
-			return nil, errors.New("Action Binding state is terminal for this runtime attachment")
+			return nil, ErrAttachmentTerminal
 		}
 	}
 	state := m.states[attachment.SandboxUID]
