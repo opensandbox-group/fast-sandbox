@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,7 +70,14 @@ func TestSandboxProxyFallsBackOnStaleWatchAndForwardsToAssignedFastlet(t *testin
 	}
 	_, err = store.Apply(localRoute)
 	require.NoError(t, err)
-	fastlet := httptest.NewServer(&fastletproxy.Proxy{Store: store, Verifier: verifier})
+	var connections atomic.Int32
+	fastlet := httptest.NewUnstartedServer(&fastletproxy.Proxy{Store: store, Verifier: verifier})
+	fastlet.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	fastlet.Start()
 	defer fastlet.Close()
 	fastletURL, err := url.Parse(fastlet.URL)
 	require.NoError(t, err)
@@ -97,14 +106,17 @@ func TestSandboxProxyFallsBackOnStaleWatchAndForwardsToAssignedFastlet(t *testin
 	request.Header.Set(dataplane.HeaderRouteCredential, token)
 	request.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 	request.Header.Set(dataplane.HeaderFastletPodUID, "attacker-value")
-	response, err := http.DefaultClient.Do(request)
-	require.NoError(t, err)
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, response.StatusCode)
-	require.Equal(t, "ready", string(body))
-	require.Equal(t, 1, resolver.freshCalls)
+	for range 2 {
+		response, err := http.DefaultClient.Do(request.Clone(request.Context()))
+		require.NoError(t, err)
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		require.Equal(t, "ready", string(body))
+	}
+	require.Equal(t, int32(1), connections.Load())
+	require.Equal(t, 2, resolver.freshCalls)
 }
 
 func TestSandboxProxyReportsRetryableNotReady(t *testing.T) {

@@ -19,6 +19,11 @@ import (
 
 const DefaultAddress = ":8080"
 
+var defaultTransport = &http.Transport{
+	Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: false, DisableCompression: true,
+	MaxIdleConns: 512, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
+}
+
 type Proxy struct {
 	Resolver    Resolver
 	Verifier    *routeauth.Verifier
@@ -106,10 +111,7 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	upstream := "http://" + route.FastletPodIP + ":" + strconv.Itoa(port)
 	transport := p.Transport
 	if transport == nil {
-		transport = &http.Transport{
-			Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: false, DisableCompression: true,
-			MaxIdleConns: 512, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
-		}
+		transport = defaultTransport
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport: transport, FlushInterval: -1,
