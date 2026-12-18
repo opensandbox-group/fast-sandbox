@@ -1075,3 +1075,94 @@ func TestPendingSubscribedHookDoesNotSkipSetBindingOnGenerationBump(t *testing.T
 	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
 	require.Len(t, caller.snapshot(), beforeSteady)
 }
+
+func TestSetBindingAfterFailedHookDoesNotMarkHookApplied(t *testing.T) {
+	caller := &fakeCaller{
+		instanceID: "handler-1",
+		fail:       map[actionapi.Operation]int{actionapi.OperationLifecycleHook: 2},
+	}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{
+		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady),
+	}, caller)
+	att := attachment("a")
+	desired := []DesiredInput{input("egress", "v1")}
+
+	_, applied, err := manager.Reconcile(context.Background(), att, 1, desired)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), applied)
+	require.Error(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
+	require.Equal(t, string(apiv1alpha2.ActionFailed), mustStatus(t, manager, "a").State)
+
+	// A generation bump (e.g. expireTime renew) re-runs SET_BINDING with replayHooks=false.
+	// It must NOT mark the previously failed runtime-ready hook as applied; the hook must
+	// still be retried and keep the binding Failed while the hook continues failing.
+	beforeBump := len(caller.snapshot())
+	statuses, applied, err := manager.Reconcile(context.Background(), att, 2, desired)
+	require.Error(t, err)
+	require.Equal(t, int64(1), applied)
+	require.Equal(t, string(apiv1alpha2.ActionFailed), statuses[0].State)
+	afterBump := caller.snapshot()[beforeBump:]
+	require.Equal(t, []actionapi.Operation{
+		actionapi.OperationSetBinding,
+		actionapi.OperationLifecycleHook,
+	}, requestOperations(afterBump))
+	require.Equal(t, int64(2), afterBump[1].request.Revision.SpecGeneration)
+
+	// Once the hook stops failing, the next Reconcile retries only the hook with the same
+	// invocation identity and reaches Ready.
+	beforeRetry := len(caller.snapshot())
+	statuses, applied, err = manager.Reconcile(context.Background(), att, 2, desired)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), applied)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	afterRetry := caller.snapshot()[beforeRetry:]
+	require.Equal(t, []actionapi.Operation{actionapi.OperationLifecycleHook}, requestOperations(afterRetry))
+	require.Equal(t, int64(2), afterRetry[0].request.Revision.SpecGeneration)
+	require.Equal(t, afterBump[1].request.InvocationID, afterRetry[0].request.InvocationID)
+}
+
+func TestSetBindingInputUpdatePreservesAppliedHookAndRetriesFailedHook(t *testing.T) {
+	caller := &fakeCaller{instanceID: "handler-1", fail: make(map[actionapi.Operation]int)}
+	manager := readyManager(t, []apiv1alpha2.ActionHandler{
+		handler("egress", 18080, apiv1alpha2.LifecycleHookRuntimeReady, apiv1alpha2.LifecycleHookDataPlaneReady),
+	}, caller)
+	att := attachment("a")
+
+	_, applied, err := manager.Reconcile(context.Background(), att, 1, []DesiredInput{input("egress", "v1")})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), applied)
+	require.NoError(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookRuntimeReady, 1))
+
+	caller.mu.Lock()
+	caller.fail[actionapi.OperationLifecycleHook] = 2
+	caller.mu.Unlock()
+	require.Error(t, manager.ReachHook(context.Background(), "a", att, actionapi.LifecycleHookDataPlaneReady, 2))
+	require.Equal(t, string(apiv1alpha2.ActionFailed), mustStatus(t, manager, "a").State)
+
+	// A live input change (replayHooks=false) must preserve the already-applied runtime-ready
+	// hook (no redundant replay) while still retrying the failed data-plane-ready hook.
+	beforeUpdate := len(caller.snapshot())
+	statuses, applied, err := manager.Reconcile(context.Background(), att, 2, []DesiredInput{input("egress", "v2")})
+	require.Error(t, err)
+	require.Equal(t, int64(1), applied)
+	require.Equal(t, string(apiv1alpha2.ActionFailed), statuses[0].State)
+	afterUpdate := caller.snapshot()[beforeUpdate:]
+	require.Equal(t, []actionapi.Operation{
+		actionapi.OperationSetBinding,
+		actionapi.OperationLifecycleHook,
+	}, requestOperations(afterUpdate))
+	require.Equal(t, "v2", *afterUpdate[0].request.Binding.Input)
+	require.Equal(t, actionapi.LifecycleHookDataPlaneReady, afterUpdate[1].request.Hook.Name)
+	require.Equal(t, int64(2), afterUpdate[1].request.Revision.SpecGeneration)
+
+	beforeRetry := len(caller.snapshot())
+	statuses, applied, err = manager.Reconcile(context.Background(), att, 2, []DesiredInput{input("egress", "v2")})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), applied)
+	require.Equal(t, string(apiv1alpha2.ActionReady), statuses[0].State)
+	afterRetry := caller.snapshot()[beforeRetry:]
+	require.Equal(t, []actionapi.Operation{actionapi.OperationLifecycleHook}, requestOperations(afterRetry))
+	require.Equal(t, actionapi.LifecycleHookDataPlaneReady, afterRetry[0].request.Hook.Name)
+	require.Equal(t, int64(2), afterRetry[0].request.Revision.SpecGeneration)
+	require.Equal(t, afterUpdate[1].request.InvocationID, afterRetry[0].request.InvocationID)
+}
