@@ -310,10 +310,10 @@ func (s *Service) handleMountVolumes(r Request) error {
 }
 
 func (s *Service) handleQuiesceVolumes(r Request) error {
-	if r.Generation != 0 || r.OperationID != "" || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart {
+	if r.Generation != 0 || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart || len(r.OperationID) > 128 {
 		return errors.New("unexpected fields on quiesce_volumes request")
 	}
-	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis)
+	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis, r.OperationID)
 }
 
 // stateMachineMethod is the single classifier for the freeze-family methods

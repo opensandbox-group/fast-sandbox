@@ -25,7 +25,8 @@ const (
 	ext4FSType               = "ext4"
 	defaultVolumeFreezeLease = 15 * time.Second
 	maxVolumeFreezeLease     = time.Minute
-	e2fsckTimeout            = 25 * time.Second
+	defaultMountBudget       = mountVolumesRequestDeadline - 2*time.Second
+	defaultThawRetryInterval = 500 * time.Millisecond
 	pciRescanTimeout         = 3 * time.Second
 	pciRescanInterval        = 25 * time.Millisecond
 )
@@ -35,7 +36,7 @@ type volumeEnv struct {
 	pciRescanPath, sysBlockDir, devDir, mountInfoPath            string
 	e2fsckPaths                                                  []string
 	selfPID                                                      int
-	pollTimeout, pollInterval                                    time.Duration
+	pollTimeout, pollInterval, mountBudget, thawRetryInterval    time.Duration
 
 	mount      func(src, target, fstype string, flags uintptr, data string) error
 	unmount    func(target string, flags int) error
@@ -52,30 +53,32 @@ type volumeEnv struct {
 
 func defaultVolumeEnv() volumeEnv {
 	return volumeEnv{
-		guestRoot:     "/",
-		stagingBase:   volumeStagingBase,
-		procRoot:      "/proc",
-		cmdlinePath:   "/proc/cmdline",
-		bootReadyPath: bootMountsReadyPath,
-		pciRescanPath: "/sys/bus/pci/rescan",
-		sysBlockDir:   "/sys/block",
-		devDir:        "/dev",
-		mountInfoPath: "/proc/self/mountinfo",
-		e2fsckPaths:   []string{"/sbin/e2fsck", "/usr/sbin/e2fsck"},
-		selfPID:       os.Getpid(),
-		pollTimeout:   pciRescanTimeout,
-		pollInterval:  pciRescanInterval,
-		mount:         unix.Mount,
-		unmount:       unix.Unmount,
-		openTree:      unix.OpenTree,
-		setAttr:       unix.MountSetattr,
-		moveMount:     unix.MoveMount,
-		mknod:         unix.Mknod,
-		openDirFD:     func(dir string) (int, error) { return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0) },
-		closeFD:       unix.Close,
-		syncFS:        unix.Syncfs,
-		ioctlInt:      unix.IoctlSetInt,
-		readFDPath:    func(fd int) (string, error) { return os.Readlink("/proc/self/fd/" + strconv.Itoa(fd)) },
+		guestRoot:         "/",
+		stagingBase:       volumeStagingBase,
+		procRoot:          "/proc",
+		cmdlinePath:       "/proc/cmdline",
+		bootReadyPath:     bootMountsReadyPath,
+		pciRescanPath:     "/sys/bus/pci/rescan",
+		sysBlockDir:       "/sys/block",
+		devDir:            "/dev",
+		mountInfoPath:     "/proc/self/mountinfo",
+		e2fsckPaths:       []string{"/sbin/e2fsck", "/usr/sbin/e2fsck"},
+		selfPID:           os.Getpid(),
+		pollTimeout:       pciRescanTimeout,
+		pollInterval:      pciRescanInterval,
+		mountBudget:       defaultMountBudget,
+		thawRetryInterval: defaultThawRetryInterval,
+		mount:             unix.Mount,
+		unmount:           unix.Unmount,
+		openTree:          unix.OpenTree,
+		setAttr:           unix.MountSetattr,
+		moveMount:         unix.MoveMount,
+		mknod:             unix.Mknod,
+		openDirFD:         func(dir string) (int, error) { return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0) },
+		closeFD:           unix.Close,
+		syncFS:            unix.Syncfs,
+		ioctlInt:          unix.IoctlSetInt,
+		readFDPath:        func(fd int) (string, error) { return os.Readlink("/proc/self/fd/" + strconv.Itoa(fd)) },
 	}
 }
 
@@ -92,6 +95,7 @@ type volumeState struct {
 	env         volumeEnv
 	fds         map[string]*volumeHandle
 	freezeGen   uint64
+	freezeOwner string
 	freezeTimer *time.Timer
 }
 
@@ -103,6 +107,7 @@ func (v *volumeState) close() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.cancelFreezeTimerLocked()
+	v.freezeOwner = ""
 	for k, h := range v.fds {
 		_ = v.env.closeFD(h.fd)
 		delete(v.fds, k)
@@ -128,7 +133,14 @@ func (v *volumeState) mountVolumes(specs []VolumeSpec, expectEntrypointRestart b
 	if err != nil {
 		return err
 	}
-	devices, err := v.discoverDevices(cleanSpecs)
+	budget := v.env.mountBudget
+	if budget <= 0 {
+		budget = defaultMountBudget
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+
+	devices, err := v.discoverDevices(ctx, cleanSpecs)
 	if err != nil {
 		return err
 	}
@@ -169,7 +181,7 @@ func (v *volumeState) mountVolumes(specs []VolumeSpec, expectEntrypointRestart b
 			}
 			continue
 		}
-		st, err := v.stageTier1Volume(entries, vol, devPath, &rollbackMounts)
+		st, err := v.stageTier1Volume(ctx, entries, vol, devPath, &rollbackMounts)
 		if err != nil {
 			rollback()
 			return err
@@ -187,6 +199,10 @@ func (v *volumeState) mountVolumes(specs []VolumeSpec, expectEntrypointRestart b
 		return strings.Count(a.effectivePath, "/") - strings.Count(b.effectivePath, "/")
 	})
 	for _, pt := range pending {
+		if err := ctx.Err(); err != nil {
+			rollback()
+			return fmt.Errorf("mount_volumes deadline exceeded: %w", err)
+		}
 		attachedHost, err := v.attachTier2(guestRoot, pt.stage.volRoot, pt.target, expectEntrypointRestart, entries, seenCanonical)
 		if err != nil {
 			rollback()
@@ -331,14 +347,17 @@ func (v *volumeState) trackExistingVolume(vol VolumeSpec, devPath, canonicalMoun
 	return nil
 }
 
-func (v *volumeState) stageTier1Volume(entries []mountInfoEntry, vol VolumeSpec, devPath string, rollbackMounts *[]string) (*stagedVolume, error) {
+func (v *volumeState) stageTier1Volume(ctx context.Context, entries []mountInfoEntry, vol VolumeSpec, devPath string, rollbackMounts *[]string) (*stagedVolume, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("mount_volumes deadline exceeded before %s: %w", vol.FSUUID, err)
+	}
 	stagingDir := filepath.Join(v.env.stagingBase, vol.FSUUID)
 	if err := ensureStagingDir(v.env.stagingBase, stagingDir); err != nil {
 		return nil, fmt.Errorf("prepare staging dir for %s: %w", vol.FSUUID, err)
 	}
 	// Never run e2fsck on an ext4 block device that already has active mounts.
 	if !vol.ReadOnly && vol.NeedsRecovery && !deviceMounted(entries, devPath) {
-		if err := runE2fsck(v.env.e2fsckPaths, devPath); err != nil {
+		if err := runE2fsck(ctx, v.env.e2fsckPaths, devPath); err != nil {
 			return nil, fmt.Errorf("recover volume %s (%s): %w", vol.FSUUID, devPath, err)
 		}
 	}
@@ -498,8 +517,8 @@ func (v *volumeState) verifyAncestorSafety(guestRoot *os.Root, relDir string, re
 	if err != nil {
 		return fmt.Errorf("resolve mountpoint parent %s: %w", mountPath, err)
 	}
-	if err := validateGuestMountPath(canonicalParent); err != nil {
-		return fmt.Errorf("resolved mountpoint parent %s rejected: %w", canonicalParent, err)
+	if isUnderReservedPrefix(canonicalParent) {
+		return fmt.Errorf("resolved mountpoint parent %s falls under reserved guest path", canonicalParent)
 	}
 	projected := filepath.Join(canonicalParent, strings.Join(remaining, "/"))
 	if err := validateGuestMountPath(projected); err != nil {
@@ -613,7 +632,7 @@ func ensureStagingDir(baseDir, stagingDir string) error {
 	return nil
 }
 
-func runE2fsck(candidates []string, devPath string) error {
+func runE2fsck(ctx context.Context, candidates []string, devPath string) error {
 	var bin string
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
@@ -624,8 +643,6 @@ func runE2fsck(candidates []string, devPath string) error {
 	if bin == "" {
 		return nil // Minimal images without e2fsck fall back to kernel JBD2 journal replay.
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), e2fsckTimeout)
-	defer cancel()
 	out, err := exec.CommandContext(ctx, bin, "-fp", devPath).CombinedOutput()
 	if err == nil {
 		return nil

@@ -3,6 +3,7 @@
 package guestcontrol
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ type mountInfoEntry struct {
 	root, mountPoint, mountOpts, fsType, source, superOpts string
 }
 
-func (v *volumeState) discoverDevices(vols []VolumeSpec) (map[string]string, error) {
+func (v *volumeState) discoverDevices(ctx context.Context, vols []VolumeSpec) (map[string]string, error) {
 	if f, err := os.OpenFile(v.env.pciRescanPath, os.O_WRONLY, 0); err == nil {
 		_, writeErr := f.WriteString("1\n")
 		_ = f.Close()
@@ -49,6 +50,9 @@ func (v *volumeState) discoverDevices(vols []VolumeSpec) (map[string]string, err
 		needed[vol.FSUUID] = struct{}{}
 	}
 	deadline := time.Now().Add(v.env.pollTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
 	interval := max(v.env.pollInterval, time.Millisecond)
 
 	var (
@@ -67,7 +71,7 @@ func (v *volumeState) discoverDevices(vols []VolumeSpec) (map[string]string, err
 		if err != nil {
 			return nil, err
 		}
-		if len(matched) == len(needed) || !time.Now().Before(deadline) {
+		if len(matched) == len(needed) || !time.Now().Before(deadline) || ctx.Err() != nil {
 			break
 		}
 		time.Sleep(interval)

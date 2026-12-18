@@ -198,10 +198,15 @@ func (h *volHarness) callMount(vols []VolumeSpec, expectRestart bool) Response {
 }
 
 func (h *volHarness) callQuiesce(action VolumeQuiesceAction, leaseMillis int64) Response {
+	return h.callQuiesceOp(action, leaseMillis, "")
+}
+
+func (h *volHarness) callQuiesceOp(action VolumeQuiesceAction, leaseMillis int64, operationID string) Response {
 	return h.service.Handle(Request{
 		Protocol:      Protocol,
 		Method:        methodQuiesceVolumes,
 		Epoch:         h.service.epoch,
+		OperationID:   operationID,
 		QuiesceAction: action,
 		LeaseMillis:   leaseMillis,
 	})
@@ -366,6 +371,26 @@ func TestMountVolumesNeedsRecoveryE2fsckExitCodes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("aggregate_recovery_budget", func(t *testing.T) {
+		const uuid2 = "22222222-2222-5222-8222-222222222223"
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		h.env.mountBudget = 160 * time.Millisecond
+		script := filepath.Join(t.TempDir(), "e2fsck")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 0.12\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h.env.e2fsckPaths = []string{script}
+		out := h.callMount([]VolumeSpec{
+			{FSUUID: uuid1, NeedsRecovery: true, Mounts: []VolumeMountTarget{{MountPath: "/mnt/a"}}},
+			{FSUUID: uuid2, NeedsRecovery: true, Mounts: []VolumeMountTarget{{MountPath: "/mnt/b"}}},
+		}, false)
+		if out.Error == "" || len(h.openFDs) != 0 || len(h.service.volumes.fds) != 0 {
+			t.Fatalf("expected cumulative budget timeout + rollback, got err=%q open=%v fds=%v", out.Error, h.openFDs, h.service.volumes.fds)
+		}
+	})
 }
 
 func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
@@ -446,6 +471,50 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 	}
 	h.service.volumes.mu.Unlock()
 
+	// Overlapping freeze/thaw fencing with OperationID + auto-thaw retry on FITHAW error.
+	if out := h.callQuiesceOp(VolumeQuiesceFreeze, 500, "op-a"); out.Error != "" {
+		t.Fatalf("freeze op-a: %s", out.Error)
+	}
+	if h.callQuiesceOp(VolumeQuiesceFreeze, 500, "op-b").Error == "" || h.callQuiesce(VolumeQuiesceFreeze, 500).Error == "" ||
+		h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-b").Error == "" || h.callQuiesce(VolumeQuiesceThaw, 0).Error == "" {
+		t.Fatal("overlapping freeze or mismatched thaw accepted")
+	}
+	if h.callQuiesceOp(VolumeQuiesceFreeze, 500, "op-a").Error != "" || h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-a").Error != "" {
+		t.Fatal("same-owner refresh or thaw failed")
+	}
+	h.env.thawRetryInterval = 15 * time.Millisecond
+	origIoctl, attempts := h.env.ioctlInt, 0
+	h.env.ioctlInt = func(fd int, req uint, val int) error {
+		if req == fsThaw {
+			h.mu.Lock()
+			attempts++
+			fail := attempts <= 2
+			h.mu.Unlock()
+			if fail {
+				return unix.EIO
+			}
+		}
+		return origIoctl(fd, req, val)
+	}
+	if out := h.callQuiesce(VolumeQuiesceFreeze, 15); out.Error != "" {
+		t.Fatalf("retry auto-thaw freeze: %s", out.Error)
+	}
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		h.service.volumes.mu.Lock()
+		done := !h.service.volumes.fds[uuidRW].frozen
+		h.service.volumes.mu.Unlock()
+		if done {
+			break
+		}
+	}
+	h.env.ioctlInt = origIoctl
+	h.service.volumes.mu.Lock()
+	if h.service.volumes.fds[uuidRW].frozen || attempts < 3 {
+		h.service.volumes.mu.Unlock()
+		t.Fatalf("auto-thaw retry failed: attempts=%d", attempts)
+	}
+	h.service.volumes.mu.Unlock()
+
 	// Unmount: syncfs RW fd, unmount deepest-first, EBUSY freezes via still-open fd + MNT_DETACH, ignores /dev/vda.
 	h.setMountInfo(t,
 		"10 1 254:0 / / rw - ext4 /dev/vda rw",
@@ -502,13 +571,17 @@ func TestMountVolumesOpenRootSymlinkEscapeAndReservedPaths(t *testing.T) {
 	h2.symlink(t, outside, "mnt/out")
 	h2.symlink(t, "../opt/opensandbox", "mnt/hijack")
 	h2.symlink(t, "opt", "optlink")
-	for _, p := range []string{"/mnt/out", "/mnt/hijack", "/mnt/hijack/created", "/mnt/../etc", "/", "/proc/x", "/sys", "/dev/x", "/run/x", "/opt/opensandbox", "/.fast/volumes"} {
+	for _, p := range []string{"/mnt/out", "/mnt/hijack", "/mnt/hijack/created", "/mnt/../etc", "/", "/opt", "/optlink", "/proc/x", "/sys", "/dev/x", "/run/x", "/opt/opensandbox", "/.fast/volumes"} {
 		if out := h2.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: p}}}}, false); out.Error == "" {
 			t.Fatalf("unsafe mountPath %q accepted", p)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(h2.env.guestRoot, "opt/opensandbox/created")); !os.IsNotExist(err) {
 		t.Fatalf("symlinked mountPath mutated reserved directory before rejection: err=%v", err)
+	}
+	// Non-reserved sibling under /opt must remain mountable.
+	if out := h2.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/opt/myapp/data"}}}}, false); out.Error != "" {
+		t.Fatalf("legitimate /opt sibling rejected: %s", out.Error)
 	}
 	// Symlink to /opt (not itself reserved) projecting into /opt/opensandbox/sub
 	// must be rejected before MkdirAll creates any directory under /opt/opensandbox.
@@ -882,6 +955,22 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		wantLive := []string{hostPathUnderRoot(h.env.guestRoot, "/mnt/live")}
 		if !slices.Equal(openedDirs, wantLive) || len(h.freezes) != 1 {
 			t.Fatalf("rehydration opened wrong dir: opened=%v want=%v freezes=%v", openedDirs, wantLive, h.freezes)
+		}
+	})
+
+	t.Run("unmount_overmount_and_stacked_volumes", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		h.setMountInfo(t,
+			"20 10 254:16 / /mnt/occluded rw - ext4 /dev/vdb rw,commit=30",
+			"21 20 0:30 / /mnt/occluded rw - tmpfs tmpfs rw",
+			"22 10 254:16 / /mnt/stacked rw - ext4 /dev/vdb rw,commit=30",
+			"23 22 254:32 / /mnt/stacked rw - ext4 /dev/vdc rw,commit=30",
+		)
+		stacked := hostPathUnderRoot(h.env.guestRoot, "/mnt/stacked") + ":0"
+		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); !strings.Contains(out.Error, "occluded by tmpfs overmount") || !slices.Equal(h.unmounts, []string{stacked, stacked}) {
+			t.Fatalf("unexpected overmount unmount result: err=%q unmounts=%v", out.Error, h.unmounts)
 		}
 	})
 }
