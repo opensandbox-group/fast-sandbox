@@ -104,6 +104,25 @@ type FastletInfo struct {
 	RejectedUntil     time.Time
 }
 
+// HeartbeatTarget identifies a Fastlet Pod and its last accepted cache cursor.
+type HeartbeatTarget struct {
+	ID      FastletID
+	PodUID  string
+	PodName string
+	PodIP   string
+	Cache   fastletapi.CacheCursor
+}
+
+func (i *FastletInfo) HeartbeatTarget() HeartbeatTarget {
+	return HeartbeatTarget{
+		ID:      i.ID,
+		PodUID:  i.PodUID,
+		PodName: i.PodName,
+		PodIP:   i.PodIP,
+		Cache:   fastletapi.CacheCursor{Epoch: i.CacheEpoch, Revision: i.CacheRevision},
+	}
+}
+
 func (i FastletInfo) Used() int {
 	return i.Admission.Used
 }
@@ -1139,13 +1158,30 @@ func stableOrder(key string, id FastletID) uint64 {
 	return hash.Sum64()
 }
 
-func (r *InMemoryRegistry) GetAllFastlets() []FastletInfo {
+func (r *InMemoryRegistry) fastletSlots() []*fastletSlot {
 	r.mu.RLock()
 	slots := make([]*fastletSlot, 0, len(r.fastlets))
 	for _, slot := range r.fastlets {
 		slots = append(slots, slot)
 	}
 	r.mu.RUnlock()
+	return slots
+}
+
+// HeartbeatTargets snapshots the probe fields together under each slot's read lock.
+func (r *InMemoryRegistry) HeartbeatTargets() []HeartbeatTarget {
+	slots := r.fastletSlots()
+	result := make([]HeartbeatTarget, 0, len(slots))
+	for _, slot := range slots {
+		slot.mu.RLock()
+		result = append(result, slot.info.HeartbeatTarget())
+		slot.mu.RUnlock()
+	}
+	return result
+}
+
+func (r *InMemoryRegistry) GetAllFastlets() []FastletInfo {
+	slots := r.fastletSlots()
 	result := make([]FastletInfo, 0, len(slots))
 	for _, slot := range slots {
 		slot.mu.RLock()

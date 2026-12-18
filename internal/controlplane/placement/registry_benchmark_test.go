@@ -85,3 +85,34 @@ func benchmarkTopK1000(b *testing.B, affinity FastletAffinity) {
 		_, _ = registry.SelectCandidates(request, 3)
 	}
 }
+
+func BenchmarkHeartbeatTargetRead(b *testing.B) {
+	for _, sandboxCount := range []int{0, 32, 128} {
+		b.Run(fmt.Sprintf("Sandboxes=%d", sandboxCount), func(b *testing.B) {
+			registry := NewInMemoryRegistry()
+			for index := range 32 {
+				info := readyFastlet(fmt.Sprintf("fastlet-%02d", index), sandboxCount, 128, "alpine:latest", "ubuntu:24.04")
+				for sandbox := range sandboxCount {
+					id := fmt.Sprintf("sandbox-%03d", sandbox)
+					info.SandboxStatuses[id] = fastletapi.SandboxStatus{
+						SandboxID:       id,
+						InfraComponents: []fastletapi.InfraComponentDiagnostic{{Component: "execd"}},
+						ActionBindings:  []fastletapi.ActionBindingStatus{{Handler: "example"}},
+					}
+				}
+				seedFastlet(b, registry, info)
+			}
+
+			b.Run("GetAllFastlets", func(b *testing.B) {
+				for b.Loop() {
+					_ = registry.GetAllFastlets()
+				}
+			})
+			b.Run("HeartbeatTargets", func(b *testing.B) {
+				for b.Loop() {
+					_ = registry.HeartbeatTargets()
+				}
+			})
+		})
+	}
+}
