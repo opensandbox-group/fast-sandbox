@@ -1,0 +1,182 @@
+// Package fsimage provides the shared file-backed ext4 volume toolkit used by
+// shared-filesystem VolumeDriver implementations (posix, nfs4, juicefs, cephfs).
+package fsimage
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	volumecontract "fast-sandbox/internal/volume/contract"
+)
+
+const (
+	dirPerm  os.FileMode = 0o750
+	filePerm os.FileMode = 0o600
+	seedPerm os.FileMode = 0o444
+
+	kib int64 = 1024
+	mib int64 = 1024 * kib
+	gib int64 = 1024 * mib
+)
+
+// Layout computes canonical paths under a volumeStore mount root.
+type Layout struct {
+	Root string
+}
+
+func (l Layout) SeedsDir() string {
+	return filepath.Join(l.Root, ".seeds")
+}
+
+func (l Layout) SeedInitLockPath() string {
+	return filepath.Join(l.SeedsDir(), ".init.lock")
+}
+
+func (l Layout) SeedPath(sizeBytes int64) string {
+	return filepath.Join(l.SeedsDir(), fmt.Sprintf("ext4-%s.seed", FormatTier(sizeBytes)))
+}
+
+func (l Layout) ProbeDir() string {
+	return filepath.Join(l.Root, ".probe")
+}
+
+func (l Layout) ClaimsDir() string {
+	return filepath.Join(l.Root, "claims")
+}
+
+func (l Layout) NamespaceDir(namespace string) string {
+	return filepath.Join(l.ClaimsDir(), namespace)
+}
+
+func (l Layout) ClaimDir(namespace, claimName string) string {
+	return filepath.Join(l.NamespaceDir(namespace), claimName)
+}
+
+func (l Layout) ClaimLockPath(namespace, claimName string) string {
+	return filepath.Join(l.ClaimDir(namespace, claimName), "lock")
+}
+
+func (l Layout) ClaimMetaPath(namespace, claimName string) string {
+	return filepath.Join(l.ClaimDir(namespace, claimName), "meta.json")
+}
+
+func (l Layout) ClaimDiskPath(namespace, claimName string) string {
+	return filepath.Join(l.ClaimDir(namespace, claimName), "disk.ext4")
+}
+
+func (l Layout) ClaimLeasesDir(namespace, claimName string) string {
+	return filepath.Join(l.ClaimDir(namespace, claimName), "leases")
+}
+
+func (l Layout) ClaimLeaseCtlLockPath(namespace, claimName string) string {
+	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), ".ctl.lock")
+}
+
+func (l Layout) ClaimRWLeasePath(namespace, claimName string) string {
+	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), "rw.json")
+}
+
+func (l Layout) ClaimROLeasePath(namespace, claimName, sandboxUID string) string {
+	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), "ro-"+sandboxUID+".json")
+}
+
+func (l Layout) ClaimDeletingDir(namespace, claimName, sandboxUID string) string {
+	return filepath.Join(l.NamespaceDir(namespace), fmt.Sprintf(".deleting-%s-%s", claimName, sandboxUID))
+}
+
+// ValidatePathSegment ensures namespace, claimName, and sandboxUID are single
+// safe directory components that cannot traverse outside their parent dir.
+func ValidatePathSegment(field, value string) error {
+	if value == "" || value == "." || value == ".." || strings.ContainsAny(value, `/\`) || strings.ContainsRune(value, 0) {
+		return fmt.Errorf("%w: invalid %s %q", volumecontract.ErrInvalidVolumeRequest, field, value)
+	}
+	return nil
+}
+
+// FormatTier formats a byte size into the canonical seed filename suffix
+// (for example 1Gi, 10Gi, 512Mi, or raw bytes if unaligned).
+func FormatTier(sizeBytes int64) string {
+	switch {
+	case sizeBytes > 0 && sizeBytes%gib == 0:
+		return strconv.FormatInt(sizeBytes/gib, 10) + "Gi"
+	case sizeBytes > 0 && sizeBytes%mib == 0:
+		return strconv.FormatInt(sizeBytes/mib, 10) + "Mi"
+	case sizeBytes > 0 && sizeBytes%kib == 0:
+		return strconv.FormatInt(sizeBytes/kib, 10) + "Ki"
+	default:
+		return strconv.FormatInt(sizeBytes, 10) + "B"
+	}
+}
+
+// ParseTier parses a canonical seed tier suffix back into bytes.
+func ParseTier(tier string) (int64, error) {
+	var mult int64
+	var raw string
+	switch {
+	case strings.HasSuffix(tier, "Gi"):
+		mult, raw = gib, strings.TrimSuffix(tier, "Gi")
+	case strings.HasSuffix(tier, "Mi"):
+		mult, raw = mib, strings.TrimSuffix(tier, "Mi")
+	case strings.HasSuffix(tier, "Ki"):
+		mult, raw = kib, strings.TrimSuffix(tier, "Ki")
+	case strings.HasSuffix(tier, "B"):
+		mult, raw = 1, strings.TrimSuffix(tier, "B")
+	default:
+		return 0, fmt.Errorf("invalid seed tier %q", tier)
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid seed tier %q", tier)
+	}
+	return n * mult, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if retErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if err := Fdatasync(tmp); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir) //nolint:gosec // internal layout directory
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
