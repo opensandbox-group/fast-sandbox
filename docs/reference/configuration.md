@@ -275,6 +275,27 @@ optimization: the policy restricting port 5758 to control-plane Pods is what
 protects the bearer token on the pod network, where a captured token remains
 a valid Fastlet control credential for up to its one-hour lifetime.
 
+### Firecracker image cache
+
+Set `FAST_SANDBOX_IMAGE_CACHE_LIMIT_BYTES` on the Fastlet container in a SandboxPool to tune garbage collection (GC) for the native Firecracker image cache under `<StateRoot>/images`. For example, this configuration sets a 50 GiB target.
+
+```yaml
+spec:
+  fastletTemplate:
+    spec:
+      containers:
+        - name: fastlet
+          env:
+            - name: FAST_SANDBOX_IMAGE_CACHE_LIMIT_BYTES
+              value: "53687091200"
+```
+
+Fastlet reads the value at startup. If unset, it defaults to 20 GiB. Use a positive decimal byte count up to `9223372036854775807`. Invalid values, including empty strings, zero, negative numbers, and values above this maximum, trigger a warning and fall back to 20 GiB. Zero does not disable GC.
+
+Use the same limit for Fastlets that share a node's `StateRoot`. Each Fastlet runs GC on the shared cache using its own limit.
+
+GC counts the apparent size of each cached `rootfs.img`. Other files and metadata can increase actual disk usage. The limit is a soft eviction target. Images in use or pinned for publishing still count toward the limit and cannot be evicted, so the cache can exceed the target.
+
 ## Proxy configuration
 
 Sandbox Proxy flags:
