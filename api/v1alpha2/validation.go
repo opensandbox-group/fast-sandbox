@@ -20,6 +20,10 @@ const InitialInstanceGeneration int64 = 1
 const (
 	MaxActionBindingInputBytes        = 64 << 10
 	MaxSandboxActionBindingInputBytes = 256 << 10
+
+	MaxSandboxVolumes      = 8
+	MinSandboxVolumeSize   = int64(64 << 20)
+	SandboxVolumeSizeAlign = int64(1 << 20)
 )
 
 var (
@@ -30,6 +34,8 @@ var (
 	ErrActionHandlersRemoved  = errors.New("existing spec.actionHandlers names cannot be removed or renamed")
 	ErrActionBindingsInvalid  = errors.New("spec.actionBindings is invalid")
 	ErrRuntimeOwnerResources  = errors.New("ResourceAware runtime owner resources are derived")
+	ErrVolumesInvalid         = errors.New("spec.volumes is invalid")
+	ErrVolumesImmutable       = errors.New("spec.volumes is immutable")
 )
 
 // ValidateResourceContract enforces the mode-specific source of truth. Legacy
@@ -105,7 +111,143 @@ func (s *SandboxSpec) ValidateActionBindings(handlers []ActionHandler) error {
 	return nil
 }
 
-var sha256Pattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var (
+	sha256Pattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	uuidPattern   = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+	reservedVolumeMountPrefixes = []string{
+		"/proc",
+		"/sys",
+		"/dev",
+		"/run",
+		"/opt/opensandbox",
+		"/.fast",
+	}
+)
+
+// ValidateVolumes verifies drive count, claim/name uniqueness, capacity
+// alignment, cache mode, and guest mountPath/subPath safety constraints.
+func (s *SandboxSpec) ValidateVolumes() error {
+	if s == nil {
+		return fmt.Errorf("%w: Sandbox spec is required", ErrVolumesInvalid)
+	}
+	if len(s.Volumes) == 0 {
+		return nil
+	}
+	if len(s.Volumes) > MaxSandboxVolumes {
+		return fmt.Errorf("%w: at most %d volumes are allowed", ErrVolumesInvalid, MaxSandboxVolumes)
+	}
+	seenNames := make(map[string]struct{}, len(s.Volumes))
+	seenClaims := make(map[string]struct{}, len(s.Volumes))
+	seenMountPaths := make(map[string]struct{})
+	for index := range s.Volumes {
+		if err := validateSandboxVolume(index, &s.Volumes[index], seenNames, seenClaims, seenMountPaths); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSandboxVolume(
+	index int,
+	vol *SandboxVolumeSpec,
+	seenNames, seenClaims, seenMountPaths map[string]struct{},
+) error {
+	if problems := k8svalidation.IsDNS1123Label(vol.Name); len(problems) != 0 {
+		return fmt.Errorf("%w: volume %d name %q must be a valid DNS label: %s", ErrVolumesInvalid, index, vol.Name, problems[0])
+	}
+	if _, duplicate := seenNames[vol.Name]; duplicate {
+		return fmt.Errorf("%w: duplicate volume name %q at index %d", ErrVolumesInvalid, vol.Name, index)
+	}
+	seenNames[vol.Name] = struct{}{}
+
+	if problems := k8svalidation.IsDNS1123Label(vol.ClaimName); len(problems) != 0 {
+		return fmt.Errorf("%w: volume %q claimName %q must be a valid DNS label: %s", ErrVolumesInvalid, vol.Name, vol.ClaimName, problems[0])
+	}
+	if _, duplicate := seenClaims[vol.ClaimName]; duplicate {
+		return fmt.Errorf("%w: duplicate claimName %q on volume %q", ErrVolumesInvalid, vol.ClaimName, vol.Name)
+	}
+	seenClaims[vol.ClaimName] = struct{}{}
+
+	if vol.FSUUID != "" && !uuidPattern.MatchString(vol.FSUUID) {
+		return fmt.Errorf("%w: volume %q fsUuid %q must be a valid UUID", ErrVolumesInvalid, vol.Name, vol.FSUUID)
+	}
+	if vol.SizeBytes < MinSandboxVolumeSize || vol.SizeBytes%SandboxVolumeSizeAlign != 0 {
+		return fmt.Errorf("%w: volume %q sizeBytes %d must be at least %d bytes and a whole MiB multiple", ErrVolumesInvalid, vol.Name, vol.SizeBytes, MinSandboxVolumeSize)
+	}
+	switch vol.CacheMode {
+	case "", VolumeCacheModeUnsafe, VolumeCacheModeWriteback:
+	default:
+		return fmt.Errorf("%w: volume %q cacheMode %q is invalid", ErrVolumesInvalid, vol.Name, vol.CacheMode)
+	}
+	if len(vol.Mounts) == 0 {
+		return fmt.Errorf("%w: volume %q must declare at least one mount", ErrVolumesInvalid, vol.Name)
+	}
+	for mountIndex, mount := range vol.Mounts {
+		if err := validateVolumeMount(vol.Name, mountIndex, mount, seenMountPaths); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateVolumeMount(volumeName string, mountIndex int, mount SandboxVolumeMountSpec, seenMountPaths map[string]struct{}) error {
+	if !validateVolumeMountPath(mount.MountPath) {
+		return fmt.Errorf("%w: volume %q mount %d mountPath %q is invalid or reserved", ErrVolumesInvalid, volumeName, mountIndex, mount.MountPath)
+	}
+	if _, duplicate := seenMountPaths[mount.MountPath]; duplicate {
+		return fmt.Errorf("%w: duplicate mountPath %q on volume %q", ErrVolumesInvalid, mount.MountPath, volumeName)
+	}
+	seenMountPaths[mount.MountPath] = struct{}{}
+	if !validateVolumeSubPath(mount.SubPath) {
+		return fmt.Errorf("%w: volume %q mount %d subPath %q must be relative without '..' traversal", ErrVolumesInvalid, volumeName, mountIndex, mount.SubPath)
+	}
+	return nil
+}
+
+func validateVolumeMountPath(mountPath string) bool {
+	if strings.ContainsRune(mountPath, 0) || !cleanAbsolutePath(mountPath) {
+		return false
+	}
+	for _, prefix := range reservedVolumeMountPrefixes {
+		if pathsOverlap(mountPath, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateVolumeSubPath(subPath string) bool {
+	if subPath == "" {
+		return true
+	}
+	if strings.HasPrefix(subPath, "/") || strings.ContainsRune(subPath, 0) {
+		return false
+	}
+	for _, segment := range strings.Split(subPath, "/") {
+		if segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateSandboxUpdate enforces immutable Sandbox spec fields after creation.
+func ValidateSandboxUpdate(oldSpec, newSpec *SandboxSpec) error {
+	if oldSpec == nil || newSpec == nil {
+		return fmt.Errorf("%w: old and new Sandbox specs are required", ErrVolumesInvalid)
+	}
+	if err := oldSpec.ValidateVolumes(); err != nil {
+		return fmt.Errorf("old sandbox volumes: %w", err)
+	}
+	if err := newSpec.ValidateVolumes(); err != nil {
+		return fmt.Errorf("new sandbox volumes: %w", err)
+	}
+	if !apiequality.Semantic.DeepEqual(oldSpec.Volumes, newSpec.Volumes) {
+		return ErrVolumesImmutable
+	}
+	return nil
+}
 
 // IsRuntimeName reports whether name identifies a built-in runtime profile.
 func IsRuntimeName(name RuntimeName) bool {

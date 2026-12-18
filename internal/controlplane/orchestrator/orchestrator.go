@@ -32,7 +32,21 @@ var (
 	ErrAssignedFastletUnavailable = errors.New("assigned Fastlet is unavailable or was replaced")
 	ErrUnknownFastletOutcome      = errors.New("Fastlet operation outcome is unknown")
 	ErrLocalReservationConflict   = errors.New("FastPath local in-flight reservation conflicts with the durable assignment")
+	ErrVolumesUnsupported         = errors.New("spec.volumes is not yet supported")
 )
+
+func validateSandboxVolumes(sandbox *apiv1alpha2.Sandbox) error {
+	if sandbox == nil {
+		return nil
+	}
+	if err := sandbox.Spec.ValidateVolumes(); err != nil {
+		return err
+	}
+	if len(sandbox.Spec.Volumes) > 0 {
+		return ErrVolumesUnsupported
+	}
+	return nil
+}
 
 const (
 	ConditionReady       = apiv1alpha2.SandboxConditionReady
@@ -149,6 +163,9 @@ func (o *Orchestrator) ResolveRuntime(ctx context.Context, sandbox *apiv1alpha2.
 		return RuntimeParameters{}, fmt.Errorf("resolve Pool Action Handlers: %w", err)
 	}
 	if err := sandbox.Spec.ValidateActionBindings(pool.Spec.ActionHandlers); err != nil {
+		return RuntimeParameters{}, err
+	}
+	if err := validateSandboxVolumes(sandbox); err != nil {
 		return RuntimeParameters{}, err
 	}
 	catalog := o.Catalog
@@ -409,6 +426,9 @@ func (o *Orchestrator) AssignDeclarativeWithAffinity(ctx context.Context, sandbo
 		return nil, false, assignment.ErrAssignmentAnnotationChanged
 	}
 	sandbox = &current
+	if err := validateSandboxVolumes(sandbox); err != nil {
+		return nil, false, err
+	}
 	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
 	if err != nil {
 		return nil, false, err
@@ -580,6 +600,9 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 		}
 	}
 	if err := o.checkCreateCapability(sandbox, fastlet, envelope); err != nil {
+		return nil, err
+	}
+	if err := validateSandboxVolumes(sandbox); err != nil {
 		return nil, err
 	}
 	releaseLocal, err := o.reserveLocalForCreate(sandbox, fastlet, identity, parameters.ResourceDemand, declarative, requiredAffinity, hasRequiredAffinity)
