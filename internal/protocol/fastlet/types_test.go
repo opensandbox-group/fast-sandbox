@@ -185,3 +185,39 @@ func TestPublishingLocalConsumeProtocolFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal(deleteRaw, &deleteDecoded))
 	require.Equal(t, deleteReq, deleteDecoded)
 }
+
+func TestSandboxDesiredSpecVolumesProtocolFields(t *testing.T) {
+	require.Equal(t, FastletErrorCode("VolumeInUse"), ErrorVolumeInUse)
+	require.Equal(t, FastletErrorCode("VolumeCapacityMismatch"), ErrorVolumeCapacityMismatch)
+	require.Equal(t, FastletErrorCode("VolumeNotFound"), ErrorVolumeNotFound)
+
+	emptyRaw, err := json.Marshal(SandboxDesiredSpec{Image: "alpine:latest"})
+	require.NoError(t, err)
+	var emptyObj map[string]any
+	require.NoError(t, json.Unmarshal(emptyRaw, &emptyObj))
+	require.NotContains(t, emptyObj, "volumes")
+
+	desired := SandboxDesiredSpec{
+		Image: "alpine:latest",
+		Volumes: []SandboxVolumeSpec{{
+			Name:              "workspace",
+			ClaimName:         "ws-1",
+			FSUUID:            "6f70656e-7361-6e64-626f-782d66736231",
+			SizeBytes:         1 << 30,
+			CreateIfNotExists: true,
+			CacheMode:         VolumeCacheModeUnsafe,
+			Mounts: []SandboxVolumeMountSpec{
+				{MountPath: "/mnt/workspace", SubPath: "repo-a"},
+			},
+		}},
+	}
+	copied := desired.DeepCopy()
+	copied.Volumes[0].Mounts[0].MountPath = "/mnt/other"
+	require.Equal(t, "/mnt/workspace", desired.Volumes[0].Mounts[0].MountPath)
+
+	raw, err := json.Marshal(desired)
+	require.NoError(t, err)
+	var decoded SandboxDesiredSpec
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, desired, decoded)
+}

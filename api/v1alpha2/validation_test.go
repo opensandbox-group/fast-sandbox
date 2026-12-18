@@ -2,8 +2,10 @@ package v1alpha2
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -455,4 +457,203 @@ func TestCRDsOmitCELValidations(t *testing.T) {
 		require.NotContains(t, string(content), "x-kubernetes-validations:",
 			"CRD %s must not use CEL validations to preserve Kubernetes 1.22+ compatibility", filepath.Base(path))
 	}
+}
+
+func validSandboxVolume(index int) SandboxVolumeSpec {
+	return SandboxVolumeSpec{
+		Name:              fmt.Sprintf("vol-%d", index),
+		ClaimName:         fmt.Sprintf("claim-%d", index),
+		FSUUID:            "6f70656e-7361-6e64-626f-782d66736231",
+		SizeBytes:         MinSandboxVolumeSize,
+		CreateIfNotExists: true,
+		CacheMode:         VolumeCacheModeUnsafe,
+		Mounts: []SandboxVolumeMountSpec{{
+			MountPath: fmt.Sprintf("/mnt/vol-%d", index),
+		}},
+	}
+}
+
+func TestValidateSandboxVolumesValidSpecs(t *testing.T) {
+	require.Equal(t, VolumeCacheModeUnsafe, NormalizeVolumeCacheMode(""))
+	require.Equal(t, VolumeCacheModeUnsafe, NormalizeVolumeCacheMode(VolumeCacheModeUnsafe))
+	require.Equal(t, VolumeCacheModeWriteback, NormalizeVolumeCacheMode(VolumeCacheModeWriteback))
+
+	// Empty and nil volume lists pass with zero behavioral impact.
+	require.NoError(t, (&SandboxSpec{}).ValidateVolumes())
+	require.NoError(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{}}).ValidateVolumes())
+	require.ErrorIs(t, (*SandboxSpec)(nil).ValidateVolumes(), ErrVolumesInvalid)
+
+	// RWO single-mount and multi-subPath mixed RW/RO mounts plus ROX dataset.
+	spec := &SandboxSpec{
+		Volumes: []SandboxVolumeSpec{
+			{
+				Name:                "workspace",
+				ClaimName:           "ws-claim-1",
+				FSUUID:              "6f70656e-7361-6e64-626f-782d66736231",
+				SizeBytes:           20 << 30,
+				ReadOnly:            false,
+				CreateIfNotExists:   true,
+				DeleteOnTermination: true,
+				CacheMode:           VolumeCacheModeWriteback,
+				Mounts: []SandboxVolumeMountSpec{
+					{MountPath: "/mnt/workspace", SubPath: "repo-a", ReadOnly: false},
+					{MountPath: "/mnt/readonly-sub", SubPath: "shared/dir..name/.hidden", ReadOnly: true},
+				},
+			},
+			{
+				Name:      "dataset",
+				ClaimName: "shared-dataset",
+				SizeBytes: MinSandboxVolumeSize,
+				ReadOnly:  true,
+				Mounts: []SandboxVolumeMountSpec{
+					{MountPath: "/opt/app", ReadOnly: true},
+					{MountPath: "/process", SubPath: "v1", ReadOnly: true},
+				},
+			},
+		},
+	}
+	require.NoError(t, spec.ValidateVolumes())
+
+	// Exactly 8 drives (/dev/vdb../dev/vdi) is allowed; 9 drives is rejected.
+	eight := &SandboxSpec{Volumes: make([]SandboxVolumeSpec, MaxSandboxVolumes)}
+	for i := range eight.Volumes {
+		eight.Volumes[i] = validSandboxVolume(i)
+	}
+	require.NoError(t, eight.ValidateVolumes())
+
+	nine := &SandboxSpec{Volumes: append(append([]SandboxVolumeSpec(nil), eight.Volumes...), validSandboxVolume(MaxSandboxVolumes))}
+	require.ErrorIs(t, nine.ValidateVolumes(), ErrVolumesInvalid)
+}
+
+func TestValidateSandboxVolumesRejectsInvalidFields(t *testing.T) {
+	t.Run("name and claimName DNS label and uniqueness", func(t *testing.T) {
+		for _, bad := range []string{"", "UPPER", "bad_name", "-leading", "trailing-", strings.Repeat("a", 64)} {
+			vol := validSandboxVolume(0)
+			vol.Name = bad
+			require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{vol}}).ValidateVolumes(), ErrVolumesInvalid, "name=%q", bad)
+
+			vol = validSandboxVolume(0)
+			vol.ClaimName = bad
+			require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{vol}}).ValidateVolumes(), ErrVolumesInvalid, "claimName=%q", bad)
+		}
+
+		v0, v1 := validSandboxVolume(0), validSandboxVolume(1)
+		v1.Name = v0.Name
+		require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{v0, v1}}).ValidateVolumes(), ErrVolumesInvalid)
+
+		v0, v1 = validSandboxVolume(0), validSandboxVolume(1)
+		v1.ClaimName = v0.ClaimName
+		require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{v0, v1}}).ValidateVolumes(), ErrVolumesInvalid)
+	})
+
+	t.Run("fsUuid sizeBytes cacheMode and empty mounts", func(t *testing.T) {
+		badUUID := validSandboxVolume(0)
+		badUUID.FSUUID = "not-a-uuid"
+		require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{badUUID}}).ValidateVolumes(), ErrVolumesInvalid)
+
+		for _, badSize := range []int64{-MinSandboxVolumeSize, 0, MinSandboxVolumeSize - SandboxVolumeSizeAlign, MinSandboxVolumeSize + 1, MinSandboxVolumeSize + 4096} {
+			vol := validSandboxVolume(0)
+			vol.SizeBytes = badSize
+			require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{vol}}).ValidateVolumes(), ErrVolumesInvalid, "sizeBytes=%d", badSize)
+		}
+
+		badCache := validSandboxVolume(0)
+		badCache.CacheMode = VolumeCacheMode("Direct")
+		require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{badCache}}).ValidateVolumes(), ErrVolumesInvalid)
+
+		noMounts := validSandboxVolume(0)
+		noMounts.Mounts = nil
+		require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{noMounts}}).ValidateVolumes(), ErrVolumesInvalid)
+	})
+
+	t.Run("mountPath normalization reserved prefixes and duplicates", func(t *testing.T) {
+		badPaths := []string{
+			"", "/", "mnt/workspace", "/mnt/workspace/", "/mnt//workspace", "/mnt/../workspace", "/mnt/./workspace", "/mnt/bad\x00path",
+			"/proc", "/proc/self", "/sys", "/sys/fs/cgroup", "/dev", "/dev/shm", "/run", "/run/secrets",
+			"/opt/opensandbox", "/opt/opensandbox/bin", "/opt", "/.fast", "/.fast/volumes",
+		}
+		for _, bad := range badPaths {
+			vol := validSandboxVolume(0)
+			vol.Mounts = []SandboxVolumeMountSpec{{MountPath: bad}}
+			require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{vol}}).ValidateVolumes(), ErrVolumesInvalid, "mountPath=%q", bad)
+		}
+
+		sameVolDup := validSandboxVolume(0)
+		sameVolDup.Mounts = []SandboxVolumeMountSpec{
+			{MountPath: "/mnt/dup", SubPath: "a"},
+			{MountPath: "/mnt/dup", SubPath: "b"},
+		}
+		require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{sameVolDup}}).ValidateVolumes(), ErrVolumesInvalid)
+
+		v0, v1 := validSandboxVolume(0), validSandboxVolume(1)
+		v1.Mounts[0].MountPath = v0.Mounts[0].MountPath
+		require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{v0, v1}}).ValidateVolumes(), ErrVolumesInvalid)
+	})
+
+	t.Run("subPath traversal and absolute rejection", func(t *testing.T) {
+		for _, bad := range []string{"/etc", "/repo", "..", "../etc", "a/../b", "a/..", "a/b/../../c", "bad\x00sub"} {
+			vol := validSandboxVolume(0)
+			vol.Mounts = []SandboxVolumeMountSpec{{MountPath: "/mnt/workspace", SubPath: bad}}
+			require.ErrorIs(t, (&SandboxSpec{Volumes: []SandboxVolumeSpec{vol}}).ValidateVolumes(), ErrVolumesInvalid, "subPath=%q", bad)
+		}
+	})
+}
+
+func TestValidateSandboxUpdateVolumesImmutability(t *testing.T) {
+	require.NoError(t, ValidateSandboxUpdate(&SandboxSpec{}, &SandboxSpec{Volumes: []SandboxVolumeSpec{}}))
+
+	base := SandboxSpec{
+		Image:   "alpine:latest",
+		PoolRef: "pool-a",
+		Volumes: []SandboxVolumeSpec{validSandboxVolume(0), validSandboxVolume(1)},
+	}
+	same := *base.DeepCopy()
+	require.NoError(t, ValidateSandboxUpdate(&base, &same))
+
+	added := *base.DeepCopy()
+	added.Volumes = append(added.Volumes, validSandboxVolume(2))
+	require.ErrorIs(t, ValidateSandboxUpdate(&base, &added), ErrVolumesImmutable)
+
+	removed := *base.DeepCopy()
+	removed.Volumes = removed.Volumes[:1]
+	require.ErrorIs(t, ValidateSandboxUpdate(&base, &removed), ErrVolumesImmutable)
+
+	reordered := *base.DeepCopy()
+	reordered.Volumes[0], reordered.Volumes[1] = reordered.Volumes[1], reordered.Volumes[0]
+	require.ErrorIs(t, ValidateSandboxUpdate(&base, &reordered), ErrVolumesImmutable)
+
+	mutatedSize := *base.DeepCopy()
+	mutatedSize.Volumes[0].SizeBytes = 128 << 20
+	require.ErrorIs(t, ValidateSandboxUpdate(&base, &mutatedSize), ErrVolumesImmutable)
+
+	mutatedMount := *base.DeepCopy()
+	mutatedMount.Volumes[0].Mounts[0].ReadOnly = true
+	require.ErrorIs(t, ValidateSandboxUpdate(&base, &mutatedMount), ErrVolumesImmutable)
+
+	mutatedCache := *base.DeepCopy()
+	mutatedCache.Volumes[0].CacheMode = VolumeCacheModeWriteback
+	require.ErrorIs(t, ValidateSandboxUpdate(&base, &mutatedCache), ErrVolumesImmutable)
+}
+
+func TestSandboxSpecVolumesJSONAndDeepCopy(t *testing.T) {
+	emptyPayload, err := json.Marshal(SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a"})
+	require.NoError(t, err)
+	var emptyFields map[string]any
+	require.NoError(t, json.Unmarshal(emptyPayload, &emptyFields))
+	require.NotContains(t, emptyFields, "volumes")
+
+	spec := SandboxSpec{
+		Image:   "alpine:latest",
+		PoolRef: "pool-a",
+		Volumes: []SandboxVolumeSpec{validSandboxVolume(0)},
+	}
+	copied := spec.DeepCopy()
+	copied.Volumes[0].Mounts[0].MountPath = "/mnt/mutated"
+	require.Equal(t, "/mnt/vol-0", spec.Volumes[0].Mounts[0].MountPath)
+
+	payload, err := json.Marshal(spec)
+	require.NoError(t, err)
+	var decoded SandboxSpec
+	require.NoError(t, json.Unmarshal(payload, &decoded))
+	require.Equal(t, spec.Volumes, decoded.Volumes)
 }

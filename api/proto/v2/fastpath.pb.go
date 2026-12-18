@@ -427,6 +427,118 @@ func (PausedRetentionMode) EnumDescriptor() ([]byte, []int) {
 	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{6}
 }
 
+// VolumeCacheMode controls the Firecracker virtio-blk cache policy for an
+// attached persistent volume.
+type VolumeCacheMode int32
+
+const (
+	VolumeCacheMode_VOLUME_CACHE_UNSPECIFIED VolumeCacheMode = 0
+	// "fsb-blk" default: guest/host page-cache coalescing with boundary fdatasync.
+	VolumeCacheMode_VOLUME_CACHE_UNSAFE VolumeCacheMode = 1
+	// "fsb-blk-sync": per-flush durable writes to the backing store.
+	VolumeCacheMode_VOLUME_CACHE_WRITEBACK VolumeCacheMode = 2
+)
+
+// Enum value maps for VolumeCacheMode.
+var (
+	VolumeCacheMode_name = map[int32]string{
+		0: "VOLUME_CACHE_UNSPECIFIED",
+		1: "VOLUME_CACHE_UNSAFE",
+		2: "VOLUME_CACHE_WRITEBACK",
+	}
+	VolumeCacheMode_value = map[string]int32{
+		"VOLUME_CACHE_UNSPECIFIED": 0,
+		"VOLUME_CACHE_UNSAFE":      1,
+		"VOLUME_CACHE_WRITEBACK":   2,
+	}
+)
+
+func (x VolumeCacheMode) Enum() *VolumeCacheMode {
+	p := new(VolumeCacheMode)
+	*p = x
+	return p
+}
+
+func (x VolumeCacheMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (VolumeCacheMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_proto_v2_fastpath_proto_enumTypes[7].Descriptor()
+}
+
+func (VolumeCacheMode) Type() protoreflect.EnumType {
+	return &file_api_proto_v2_fastpath_proto_enumTypes[7]
+}
+
+func (x VolumeCacheMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use VolumeCacheMode.Descriptor instead.
+func (VolumeCacheMode) EnumDescriptor() ([]byte, []int) {
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{7}
+}
+
+// VolumeErrorReason enumerates structured error reason tokens returned on
+// volume-related FastPath RPC errors so callers (such as opensandbox-server)
+// can map them deterministically:
+//
+//	REASON_VOLUME_IN_USE            -> 409 VOLUME::IN_USE
+//	REASON_VOLUME_CAPACITY_MISMATCH -> 400 VOLUME::CAPACITY_MISMATCH
+//	REASON_VOLUME_NOT_FOUND         -> 404 VOLUME::PVC_NOT_FOUND
+type VolumeErrorReason int32
+
+const (
+	VolumeErrorReason_VOLUME_ERROR_REASON_UNSPECIFIED VolumeErrorReason = 0
+	VolumeErrorReason_REASON_VOLUME_IN_USE            VolumeErrorReason = 1
+	VolumeErrorReason_REASON_VOLUME_CAPACITY_MISMATCH VolumeErrorReason = 2
+	VolumeErrorReason_REASON_VOLUME_NOT_FOUND         VolumeErrorReason = 3
+)
+
+// Enum value maps for VolumeErrorReason.
+var (
+	VolumeErrorReason_name = map[int32]string{
+		0: "VOLUME_ERROR_REASON_UNSPECIFIED",
+		1: "REASON_VOLUME_IN_USE",
+		2: "REASON_VOLUME_CAPACITY_MISMATCH",
+		3: "REASON_VOLUME_NOT_FOUND",
+	}
+	VolumeErrorReason_value = map[string]int32{
+		"VOLUME_ERROR_REASON_UNSPECIFIED": 0,
+		"REASON_VOLUME_IN_USE":            1,
+		"REASON_VOLUME_CAPACITY_MISMATCH": 2,
+		"REASON_VOLUME_NOT_FOUND":         3,
+	}
+)
+
+func (x VolumeErrorReason) Enum() *VolumeErrorReason {
+	p := new(VolumeErrorReason)
+	*p = x
+	return p
+}
+
+func (x VolumeErrorReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (VolumeErrorReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_proto_v2_fastpath_proto_enumTypes[8].Descriptor()
+}
+
+func (VolumeErrorReason) Type() protoreflect.EnumType {
+	return &file_api_proto_v2_fastpath_proto_enumTypes[8]
+}
+
+func (x VolumeErrorReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use VolumeErrorReason.Descriptor instead.
+func (VolumeErrorReason) EnumDescriptor() ([]byte, []int) {
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{8}
+}
+
 // CheckpointPublishState distinguishes a checkpoint still uploading locally on
 // the producing Fastlet from a remote-durable checkpoint.
 type CheckpointPublishState int32
@@ -462,11 +574,11 @@ func (x CheckpointPublishState) String() string {
 }
 
 func (CheckpointPublishState) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[7].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[9].Descriptor()
 }
 
 func (CheckpointPublishState) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[7]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[9]
 }
 
 func (x CheckpointPublishState) Number() protoreflect.EnumNumber {
@@ -475,7 +587,7 @@ func (x CheckpointPublishState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CheckpointPublishState.Descriptor instead.
 func (CheckpointPublishState) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{7}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{9}
 }
 
 type CreateCompletion int32
@@ -511,11 +623,11 @@ func (x CreateCompletion) String() string {
 }
 
 func (CreateCompletion) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[8].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[10].Descriptor()
 }
 
 func (CreateCompletion) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[8]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[10]
 }
 
 func (x CreateCompletion) Number() protoreflect.EnumNumber {
@@ -524,7 +636,7 @@ func (x CreateCompletion) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CreateCompletion.Descriptor instead.
 func (CreateCompletion) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{8}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{10}
 }
 
 type EndpointAccessMode int32
@@ -557,11 +669,11 @@ func (x EndpointAccessMode) String() string {
 }
 
 func (EndpointAccessMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[9].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[11].Descriptor()
 }
 
 func (EndpointAccessMode) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[9]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[11]
 }
 
 func (x EndpointAccessMode) Number() protoreflect.EnumNumber {
@@ -570,7 +682,7 @@ func (x EndpointAccessMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EndpointAccessMode.Descriptor instead.
 func (EndpointAccessMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{9}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{11}
 }
 
 type SandboxResourceMode int32
@@ -606,11 +718,11 @@ func (x SandboxResourceMode) String() string {
 }
 
 func (SandboxResourceMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[10].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[12].Descriptor()
 }
 
 func (SandboxResourceMode) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[10]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[12]
 }
 
 func (x SandboxResourceMode) Number() protoreflect.EnumNumber {
@@ -619,7 +731,7 @@ func (x SandboxResourceMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SandboxResourceMode.Descriptor instead.
 func (SandboxResourceMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{10}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{12}
 }
 
 // SnapshotPhase is the lifecycle of one SandboxSnapshot. Pending means the
@@ -668,11 +780,11 @@ func (x SnapshotPhase) String() string {
 }
 
 func (SnapshotPhase) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[11].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[13].Descriptor()
 }
 
 func (SnapshotPhase) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[11]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[13]
 }
 
 func (x SnapshotPhase) Number() protoreflect.EnumNumber {
@@ -681,7 +793,7 @@ func (x SnapshotPhase) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SnapshotPhase.Descriptor instead.
 func (SnapshotPhase) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{11}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{13}
 }
 
 // SnapshotMode selects what a snapshot persists. UNSPECIFIED resolves to
@@ -719,11 +831,11 @@ func (x SnapshotMode) String() string {
 }
 
 func (SnapshotMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_proto_v2_fastpath_proto_enumTypes[12].Descriptor()
+	return file_api_proto_v2_fastpath_proto_enumTypes[14].Descriptor()
 }
 
 func (SnapshotMode) Type() protoreflect.EnumType {
-	return &file_api_proto_v2_fastpath_proto_enumTypes[12]
+	return &file_api_proto_v2_fastpath_proto_enumTypes[14]
 }
 
 func (x SnapshotMode) Number() protoreflect.EnumNumber {
@@ -732,7 +844,7 @@ func (x SnapshotMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SnapshotMode.Descriptor instead.
 func (SnapshotMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{12}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{14}
 }
 
 type NamespacedName struct {
@@ -1167,6 +1279,185 @@ func (x *PausedRetentionPolicy) GetDurationSeconds() int64 {
 	return 0
 }
 
+// SandboxVolumeMount maps one directory inside a SandboxVolume onto a guest path.
+type SandboxVolumeMount struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Normalized absolute guest path (e.g. "/mnt/workspace").
+	MountPath string `protobuf:"bytes,1,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	// Optional relative subdirectory inside the volume.
+	SubPath string `protobuf:"bytes,2,opt,name=sub_path,json=subPath,proto3" json:"sub_path,omitempty"`
+	// Per-mount read-only flag.
+	ReadOnly      bool `protobuf:"varint,3,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxVolumeMount) Reset() {
+	*x = SandboxVolumeMount{}
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxVolumeMount) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxVolumeMount) ProtoMessage() {}
+
+func (x *SandboxVolumeMount) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxVolumeMount.ProtoReflect.Descriptor instead.
+func (*SandboxVolumeMount) Descriptor() ([]byte, []int) {
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *SandboxVolumeMount) GetMountPath() string {
+	if x != nil {
+		return x.MountPath
+	}
+	return ""
+}
+
+func (x *SandboxVolumeMount) GetSubPath() string {
+	if x != nil {
+		return x.SubPath
+	}
+	return ""
+}
+
+func (x *SandboxVolumeMount) GetReadOnly() bool {
+	if x != nil {
+		return x.ReadOnly
+	}
+	return false
+}
+
+// SandboxVolume describes one persistent virtio-blk volume attached to a Sandbox.
+type SandboxVolume struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Unique DNS label per Sandbox.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// DNS label scoped to Sandbox.namespace.
+	ClaimName string `protobuf:"bytes,2,opt,name=claim_name,json=claimName,proto3" json:"claim_name,omitempty"`
+	// Initial default UUIDv5 on creation; existing claims use meta.json.fsUuid.
+	FsUuid string `protobuf:"bytes,3,opt,name=fs_uuid,json=fsUuid,proto3" json:"fs_uuid,omitempty"`
+	// Requested capacity in bytes.
+	SizeBytes int64 `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	// Drive-level read-only flag: true => ROX shared reader; false => RWO exclusive writer.
+	ReadOnly            bool            `protobuf:"varint,5,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	CreateIfNotExists   bool            `protobuf:"varint,6,opt,name=create_if_not_exists,json=createIfNotExists,proto3" json:"create_if_not_exists,omitempty"`
+	DeleteOnTermination bool            `protobuf:"varint,7,opt,name=delete_on_termination,json=deleteOnTermination,proto3" json:"delete_on_termination,omitempty"`
+	CacheMode           VolumeCacheMode `protobuf:"varint,8,opt,name=cache_mode,json=cacheMode,proto3,enum=fastpath.v2.VolumeCacheMode" json:"cache_mode,omitempty"`
+	// 1..N guest mount targets backed by this drive.
+	Mounts        []*SandboxVolumeMount `protobuf:"bytes,9,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxVolume) Reset() {
+	*x = SandboxVolume{}
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxVolume) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxVolume) ProtoMessage() {}
+
+func (x *SandboxVolume) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxVolume.ProtoReflect.Descriptor instead.
+func (*SandboxVolume) Descriptor() ([]byte, []int) {
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *SandboxVolume) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SandboxVolume) GetClaimName() string {
+	if x != nil {
+		return x.ClaimName
+	}
+	return ""
+}
+
+func (x *SandboxVolume) GetFsUuid() string {
+	if x != nil {
+		return x.FsUuid
+	}
+	return ""
+}
+
+func (x *SandboxVolume) GetSizeBytes() int64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+func (x *SandboxVolume) GetReadOnly() bool {
+	if x != nil {
+		return x.ReadOnly
+	}
+	return false
+}
+
+func (x *SandboxVolume) GetCreateIfNotExists() bool {
+	if x != nil {
+		return x.CreateIfNotExists
+	}
+	return false
+}
+
+func (x *SandboxVolume) GetDeleteOnTermination() bool {
+	if x != nil {
+		return x.DeleteOnTermination
+	}
+	return false
+}
+
+func (x *SandboxVolume) GetCacheMode() VolumeCacheMode {
+	if x != nil {
+		return x.CacheMode
+	}
+	return VolumeCacheMode_VOLUME_CACHE_UNSPECIFIED
+}
+
+func (x *SandboxVolume) GetMounts() []*SandboxVolumeMount {
+	if x != nil {
+		return x.Mounts
+	}
+	return nil
+}
+
 type SandboxInfo struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	Identity          *SandboxIdentity       `protobuf:"bytes,1,opt,name=identity,proto3" json:"identity,omitempty"`
@@ -1189,13 +1480,15 @@ type SandboxInfo struct {
 	PausedExpiresAtUnixSeconds int64 `protobuf:"varint,12,opt,name=paused_expires_at_unix_seconds,json=pausedExpiresAtUnixSeconds,proto3" json:"paused_expires_at_unix_seconds,omitempty"`
 	// Effective paused retention policy materialized on the Sandbox.
 	PausedRetention *PausedRetentionPolicy `protobuf:"bytes,13,opt,name=paused_retention,json=pausedRetention,proto3" json:"paused_retention,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Persistent virtio-blk volumes attached to the Sandbox.
+	Volumes       []*SandboxVolume `protobuf:"bytes,14,rep,name=volumes,proto3" json:"volumes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SandboxInfo) Reset() {
 	*x = SandboxInfo{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[8]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1207,7 +1500,7 @@ func (x *SandboxInfo) String() string {
 func (*SandboxInfo) ProtoMessage() {}
 
 func (x *SandboxInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[8]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1220,7 +1513,7 @@ func (x *SandboxInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxInfo.ProtoReflect.Descriptor instead.
 func (*SandboxInfo) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{8}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SandboxInfo) GetIdentity() *SandboxIdentity {
@@ -1314,6 +1607,13 @@ func (x *SandboxInfo) GetPausedRetention() *PausedRetentionPolicy {
 	return nil
 }
 
+func (x *SandboxInfo) GetVolumes() []*SandboxVolume {
+	if x != nil {
+		return x.Volumes
+	}
+	return nil
+}
+
 // CheckpointInfo is the recorded checkpoint of a paused Sandbox.
 type CheckpointInfo struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
@@ -1330,7 +1630,7 @@ type CheckpointInfo struct {
 
 func (x *CheckpointInfo) Reset() {
 	*x = CheckpointInfo{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[9]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1342,7 +1642,7 @@ func (x *CheckpointInfo) String() string {
 func (*CheckpointInfo) ProtoMessage() {}
 
 func (x *CheckpointInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[9]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1355,7 +1655,7 @@ func (x *CheckpointInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckpointInfo.ProtoReflect.Descriptor instead.
 func (*CheckpointInfo) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{9}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CheckpointInfo) GetCheckpointId() string {
@@ -1423,7 +1723,7 @@ type ActionBinding struct {
 
 func (x *ActionBinding) Reset() {
 	*x = ActionBinding{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[10]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1435,7 +1735,7 @@ func (x *ActionBinding) String() string {
 func (*ActionBinding) ProtoMessage() {}
 
 func (x *ActionBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[10]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1448,7 +1748,7 @@ func (x *ActionBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionBinding.ProtoReflect.Descriptor instead.
 func (*ActionBinding) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{10}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ActionBinding) GetHandler() string {
@@ -1494,13 +1794,16 @@ type CreateSandboxRequest struct {
 	// paused_retention configures how long a paused checkpoint stays resumable
 	// after each Pause is accepted. Omission materializes the cluster default.
 	PausedRetention *PausedRetentionPolicy `protobuf:"bytes,16,opt,name=paused_retention,json=pausedRetention,proto3" json:"paused_retention,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// volumes attaches up to 8 persistent virtio-blk volumes to the Sandbox.
+	// Immutable after creation.
+	Volumes       []*SandboxVolume `protobuf:"bytes,17,rep,name=volumes,proto3" json:"volumes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateSandboxRequest) Reset() {
 	*x = CreateSandboxRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[11]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1512,7 +1815,7 @@ func (x *CreateSandboxRequest) String() string {
 func (*CreateSandboxRequest) ProtoMessage() {}
 
 func (x *CreateSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[11]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1525,7 +1828,7 @@ func (x *CreateSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandboxRequest.ProtoReflect.Descriptor instead.
 func (*CreateSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{11}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *CreateSandboxRequest) GetRequestId() string {
@@ -1640,6 +1943,13 @@ func (x *CreateSandboxRequest) GetPausedRetention() *PausedRetentionPolicy {
 	return nil
 }
 
+func (x *CreateSandboxRequest) GetVolumes() []*SandboxVolume {
+	if x != nil {
+		return x.Volumes
+	}
+	return nil
+}
+
 // RootfsArtifactSource identifies an immutable RootfsOnly snapshot artifact
 // persisted by an authenticated control-plane catalog. Fastlet / fsb-vm still
 // verifies the manifest digest and AnnotationRootfsMetadata fail-closed on boot.
@@ -1657,7 +1967,7 @@ type RootfsArtifactSource struct {
 
 func (x *RootfsArtifactSource) Reset() {
 	*x = RootfsArtifactSource{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[12]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1669,7 +1979,7 @@ func (x *RootfsArtifactSource) String() string {
 func (*RootfsArtifactSource) ProtoMessage() {}
 
 func (x *RootfsArtifactSource) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[12]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1682,7 +1992,7 @@ func (x *RootfsArtifactSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RootfsArtifactSource.ProtoReflect.Descriptor instead.
 func (*RootfsArtifactSource) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{12}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RootfsArtifactSource) GetManifestRef() string {
@@ -1720,7 +2030,7 @@ type CreateRootfsSandboxRequest struct {
 
 func (x *CreateRootfsSandboxRequest) Reset() {
 	*x = CreateRootfsSandboxRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[13]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1732,7 +2042,7 @@ func (x *CreateRootfsSandboxRequest) String() string {
 func (*CreateRootfsSandboxRequest) ProtoMessage() {}
 
 func (x *CreateRootfsSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[13]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1745,7 +2055,7 @@ func (x *CreateRootfsSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateRootfsSandboxRequest.ProtoReflect.Descriptor instead.
 func (*CreateRootfsSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{13}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *CreateRootfsSandboxRequest) GetCreate() *CreateSandboxRequest {
@@ -1829,7 +2139,7 @@ type CreateSandboxResponse struct {
 
 func (x *CreateSandboxResponse) Reset() {
 	*x = CreateSandboxResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[14]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1841,7 +2151,7 @@ func (x *CreateSandboxResponse) String() string {
 func (*CreateSandboxResponse) ProtoMessage() {}
 
 func (x *CreateSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[14]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1854,7 +2164,7 @@ func (x *CreateSandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandboxResponse.ProtoReflect.Descriptor instead.
 func (*CreateSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{14}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CreateSandboxResponse) GetSandbox() *SandboxInfo {
@@ -1888,7 +2198,7 @@ type GetSandboxRequest struct {
 
 func (x *GetSandboxRequest) Reset() {
 	*x = GetSandboxRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[15]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1900,7 +2210,7 @@ func (x *GetSandboxRequest) String() string {
 func (*GetSandboxRequest) ProtoMessage() {}
 
 func (x *GetSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[15]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1913,7 +2223,7 @@ func (x *GetSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSandboxRequest.ProtoReflect.Descriptor instead.
 func (*GetSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{15}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *GetSandboxRequest) GetSandbox() *SandboxReference {
@@ -1940,7 +2250,7 @@ type GetSandboxResponse struct {
 
 func (x *GetSandboxResponse) Reset() {
 	*x = GetSandboxResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[16]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1952,7 +2262,7 @@ func (x *GetSandboxResponse) String() string {
 func (*GetSandboxResponse) ProtoMessage() {}
 
 func (x *GetSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[16]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1965,7 +2275,7 @@ func (x *GetSandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSandboxResponse.ProtoReflect.Descriptor instead.
 func (*GetSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{16}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *GetSandboxResponse) GetSandbox() *SandboxInfo {
@@ -1992,7 +2302,7 @@ type SandboxSummary struct {
 
 func (x *SandboxSummary) Reset() {
 	*x = SandboxSummary{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[17]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2004,7 +2314,7 @@ func (x *SandboxSummary) String() string {
 func (*SandboxSummary) ProtoMessage() {}
 
 func (x *SandboxSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[17]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2017,7 +2327,7 @@ func (x *SandboxSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxSummary.ProtoReflect.Descriptor instead.
 func (*SandboxSummary) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{17}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SandboxSummary) GetIdentity() *SandboxIdentity {
@@ -2046,7 +2356,7 @@ type ListSandboxesRequest struct {
 
 func (x *ListSandboxesRequest) Reset() {
 	*x = ListSandboxesRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[18]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2058,7 +2368,7 @@ func (x *ListSandboxesRequest) String() string {
 func (*ListSandboxesRequest) ProtoMessage() {}
 
 func (x *ListSandboxesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[18]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2071,7 +2381,7 @@ func (x *ListSandboxesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSandboxesRequest.ProtoReflect.Descriptor instead.
 func (*ListSandboxesRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{18}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ListSandboxesRequest) GetNamespace() string {
@@ -2112,7 +2422,7 @@ type ListSandboxesResponse struct {
 
 func (x *ListSandboxesResponse) Reset() {
 	*x = ListSandboxesResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[19]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2124,7 +2434,7 @@ func (x *ListSandboxesResponse) String() string {
 func (*ListSandboxesResponse) ProtoMessage() {}
 
 func (x *ListSandboxesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[19]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2137,7 +2447,7 @@ func (x *ListSandboxesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSandboxesResponse.ProtoReflect.Descriptor instead.
 func (*ListSandboxesResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{19}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ListSandboxesResponse) GetItems() []*SandboxSummary {
@@ -2163,7 +2473,7 @@ type DeleteRequest struct {
 
 func (x *DeleteRequest) Reset() {
 	*x = DeleteRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[20]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2175,7 +2485,7 @@ func (x *DeleteRequest) String() string {
 func (*DeleteRequest) ProtoMessage() {}
 
 func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[20]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2188,7 +2498,7 @@ func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{20}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DeleteRequest) GetSandbox() *SandboxReference {
@@ -2206,7 +2516,7 @@ type DeleteResponse struct {
 
 func (x *DeleteResponse) Reset() {
 	*x = DeleteResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[21]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2218,7 +2528,7 @@ func (x *DeleteResponse) String() string {
 func (*DeleteResponse) ProtoMessage() {}
 
 func (x *DeleteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[21]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2231,7 +2541,7 @@ func (x *DeleteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteResponse.ProtoReflect.Descriptor instead.
 func (*DeleteResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{21}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{23}
 }
 
 type ReplaceActionBindings struct {
@@ -2243,7 +2553,7 @@ type ReplaceActionBindings struct {
 
 func (x *ReplaceActionBindings) Reset() {
 	*x = ReplaceActionBindings{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[22]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2255,7 +2565,7 @@ func (x *ReplaceActionBindings) String() string {
 func (*ReplaceActionBindings) ProtoMessage() {}
 
 func (x *ReplaceActionBindings) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[22]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2268,7 +2578,7 @@ func (x *ReplaceActionBindings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplaceActionBindings.ProtoReflect.Descriptor instead.
 func (*ReplaceActionBindings) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{22}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ReplaceActionBindings) GetItems() []*ActionBinding {
@@ -2298,7 +2608,7 @@ type UpdateSandboxRequest struct {
 
 func (x *UpdateSandboxRequest) Reset() {
 	*x = UpdateSandboxRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[23]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2310,7 +2620,7 @@ func (x *UpdateSandboxRequest) String() string {
 func (*UpdateSandboxRequest) ProtoMessage() {}
 
 func (x *UpdateSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[23]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2323,7 +2633,7 @@ func (x *UpdateSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateSandboxRequest.ProtoReflect.Descriptor instead.
 func (*UpdateSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{23}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *UpdateSandboxRequest) GetSandbox() *SandboxReference {
@@ -2450,7 +2760,7 @@ type UpdateSandboxResponse struct {
 
 func (x *UpdateSandboxResponse) Reset() {
 	*x = UpdateSandboxResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[24]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2462,7 +2772,7 @@ func (x *UpdateSandboxResponse) String() string {
 func (*UpdateSandboxResponse) ProtoMessage() {}
 
 func (x *UpdateSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[24]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2475,7 +2785,7 @@ func (x *UpdateSandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateSandboxResponse.ProtoReflect.Descriptor instead.
 func (*UpdateSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{24}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *UpdateSandboxResponse) GetSandbox() *SandboxIdentity {
@@ -2503,7 +2813,7 @@ type SandboxDiagnosticsRequest struct {
 
 func (x *SandboxDiagnosticsRequest) Reset() {
 	*x = SandboxDiagnosticsRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[25]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2515,7 +2825,7 @@ func (x *SandboxDiagnosticsRequest) String() string {
 func (*SandboxDiagnosticsRequest) ProtoMessage() {}
 
 func (x *SandboxDiagnosticsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[25]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2528,7 +2838,7 @@ func (x *SandboxDiagnosticsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxDiagnosticsRequest.ProtoReflect.Descriptor instead.
 func (*SandboxDiagnosticsRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{25}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *SandboxDiagnosticsRequest) GetSandboxName() string {
@@ -2565,7 +2875,7 @@ type SandboxDiagnosticEvent struct {
 
 func (x *SandboxDiagnosticEvent) Reset() {
 	*x = SandboxDiagnosticEvent{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[26]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2577,7 +2887,7 @@ func (x *SandboxDiagnosticEvent) String() string {
 func (*SandboxDiagnosticEvent) ProtoMessage() {}
 
 func (x *SandboxDiagnosticEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[26]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2590,7 +2900,7 @@ func (x *SandboxDiagnosticEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxDiagnosticEvent.ProtoReflect.Descriptor instead.
 func (*SandboxDiagnosticEvent) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{26}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *SandboxDiagnosticEvent) GetTimestampUnixNano() int64 {
@@ -2643,7 +2953,7 @@ type SandboxDiagnosticsResponse struct {
 
 func (x *SandboxDiagnosticsResponse) Reset() {
 	*x = SandboxDiagnosticsResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[27]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2655,7 +2965,7 @@ func (x *SandboxDiagnosticsResponse) String() string {
 func (*SandboxDiagnosticsResponse) ProtoMessage() {}
 
 func (x *SandboxDiagnosticsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[27]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2668,7 +2978,7 @@ func (x *SandboxDiagnosticsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxDiagnosticsResponse.ProtoReflect.Descriptor instead.
 func (*SandboxDiagnosticsResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{27}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *SandboxDiagnosticsResponse) GetSandbox() *SandboxInfo {
@@ -2733,7 +3043,7 @@ type EndpointTarget struct {
 
 func (x *EndpointTarget) Reset() {
 	*x = EndpointTarget{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[28]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2745,7 +3055,7 @@ func (x *EndpointTarget) String() string {
 func (*EndpointTarget) ProtoMessage() {}
 
 func (x *EndpointTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[28]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2758,7 +3068,7 @@ func (x *EndpointTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndpointTarget.ProtoReflect.Descriptor instead.
 func (*EndpointTarget) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{28}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *EndpointTarget) GetTarget() isEndpointTarget_Target {
@@ -2814,7 +3124,7 @@ type ResolveEndpointRequest struct {
 
 func (x *ResolveEndpointRequest) Reset() {
 	*x = ResolveEndpointRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[29]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2826,7 +3136,7 @@ func (x *ResolveEndpointRequest) String() string {
 func (*ResolveEndpointRequest) ProtoMessage() {}
 
 func (x *ResolveEndpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[29]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2839,7 +3149,7 @@ func (x *ResolveEndpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveEndpointRequest.ProtoReflect.Descriptor instead.
 func (*ResolveEndpointRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{29}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ResolveEndpointRequest) GetSandbox() *SandboxReference {
@@ -2881,7 +3191,7 @@ type ResolvedEndpoint struct {
 
 func (x *ResolvedEndpoint) Reset() {
 	*x = ResolvedEndpoint{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[30]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2893,7 +3203,7 @@ func (x *ResolvedEndpoint) String() string {
 func (*ResolvedEndpoint) ProtoMessage() {}
 
 func (x *ResolvedEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[30]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2906,7 +3216,7 @@ func (x *ResolvedEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolvedEndpoint.ProtoReflect.Descriptor instead.
 func (*ResolvedEndpoint) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{30}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ResolvedEndpoint) GetComponentName() string {
@@ -2944,7 +3254,7 @@ type ResolveEndpointResponse struct {
 
 func (x *ResolveEndpointResponse) Reset() {
 	*x = ResolveEndpointResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[31]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2956,7 +3266,7 @@ func (x *ResolveEndpointResponse) String() string {
 func (*ResolveEndpointResponse) ProtoMessage() {}
 
 func (x *ResolveEndpointResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[31]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2969,7 +3279,7 @@ func (x *ResolveEndpointResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveEndpointResponse.ProtoReflect.Descriptor instead.
 func (*ResolveEndpointResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{31}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ResolveEndpointResponse) GetSandboxUid() string {
@@ -3026,7 +3336,7 @@ type ComponentCapability struct {
 
 func (x *ComponentCapability) Reset() {
 	*x = ComponentCapability{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[32]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3038,7 +3348,7 @@ func (x *ComponentCapability) String() string {
 func (*ComponentCapability) ProtoMessage() {}
 
 func (x *ComponentCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[32]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3051,7 +3361,7 @@ func (x *ComponentCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentCapability.ProtoReflect.Descriptor instead.
 func (*ComponentCapability) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{32}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ComponentCapability) GetName() string {
@@ -3097,7 +3407,7 @@ type WarmImageInfo struct {
 
 func (x *WarmImageInfo) Reset() {
 	*x = WarmImageInfo{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[33]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3109,7 +3419,7 @@ func (x *WarmImageInfo) String() string {
 func (*WarmImageInfo) ProtoMessage() {}
 
 func (x *WarmImageInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[33]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3122,7 +3432,7 @@ func (x *WarmImageInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WarmImageInfo.ProtoReflect.Descriptor instead.
 func (*WarmImageInfo) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{33}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *WarmImageInfo) GetImage() string {
@@ -3184,7 +3494,7 @@ type ComputeResourceProfile struct {
 
 func (x *ComputeResourceProfile) Reset() {
 	*x = ComputeResourceProfile{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[34]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3196,7 +3506,7 @@ func (x *ComputeResourceProfile) String() string {
 func (*ComputeResourceProfile) ProtoMessage() {}
 
 func (x *ComputeResourceProfile) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[34]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3209,7 +3519,7 @@ func (x *ComputeResourceProfile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComputeResourceProfile.ProtoReflect.Descriptor instead.
 func (*ComputeResourceProfile) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{34}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ComputeResourceProfile) GetCpu() string {
@@ -3235,7 +3545,7 @@ type SandboxResourceRequirements struct {
 
 func (x *SandboxResourceRequirements) Reset() {
 	*x = SandboxResourceRequirements{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[35]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3247,7 +3557,7 @@ func (x *SandboxResourceRequirements) String() string {
 func (*SandboxResourceRequirements) ProtoMessage() {}
 
 func (x *SandboxResourceRequirements) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[35]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3260,7 +3570,7 @@ func (x *SandboxResourceRequirements) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxResourceRequirements.ProtoReflect.Descriptor instead.
 func (*SandboxResourceRequirements) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{35}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SandboxResourceRequirements) GetLimits() *ComputeResourceProfile {
@@ -3283,7 +3593,7 @@ type SandboxResourceProfileInfo struct {
 
 func (x *SandboxResourceProfileInfo) Reset() {
 	*x = SandboxResourceProfileInfo{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[36]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3295,7 +3605,7 @@ func (x *SandboxResourceProfileInfo) String() string {
 func (*SandboxResourceProfileInfo) ProtoMessage() {}
 
 func (x *SandboxResourceProfileInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[36]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3308,7 +3618,7 @@ func (x *SandboxResourceProfileInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxResourceProfileInfo.ProtoReflect.Descriptor instead.
 func (*SandboxResourceProfileInfo) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{36}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *SandboxResourceProfileInfo) GetMode() SandboxResourceMode {
@@ -3373,7 +3683,7 @@ type PoolInfo struct {
 
 func (x *PoolInfo) Reset() {
 	*x = PoolInfo{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[37]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3385,7 +3695,7 @@ func (x *PoolInfo) String() string {
 func (*PoolInfo) ProtoMessage() {}
 
 func (x *PoolInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[37]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3398,7 +3708,7 @@ func (x *PoolInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PoolInfo.ProtoReflect.Descriptor instead.
 func (*PoolInfo) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{37}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *PoolInfo) GetNamespace() string {
@@ -3530,7 +3840,7 @@ type GetPoolRequest struct {
 
 func (x *GetPoolRequest) Reset() {
 	*x = GetPoolRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[38]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3542,7 +3852,7 @@ func (x *GetPoolRequest) String() string {
 func (*GetPoolRequest) ProtoMessage() {}
 
 func (x *GetPoolRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[38]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3555,7 +3865,7 @@ func (x *GetPoolRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPoolRequest.ProtoReflect.Descriptor instead.
 func (*GetPoolRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{38}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *GetPoolRequest) GetNamespace() string {
@@ -3581,7 +3891,7 @@ type ListPoolsRequest struct {
 
 func (x *ListPoolsRequest) Reset() {
 	*x = ListPoolsRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[39]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3593,7 +3903,7 @@ func (x *ListPoolsRequest) String() string {
 func (*ListPoolsRequest) ProtoMessage() {}
 
 func (x *ListPoolsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[39]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3606,7 +3916,7 @@ func (x *ListPoolsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPoolsRequest.ProtoReflect.Descriptor instead.
 func (*ListPoolsRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{39}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ListPoolsRequest) GetNamespace() string {
@@ -3625,7 +3935,7 @@ type ListPoolsResponse struct {
 
 func (x *ListPoolsResponse) Reset() {
 	*x = ListPoolsResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[40]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3637,7 +3947,7 @@ func (x *ListPoolsResponse) String() string {
 func (*ListPoolsResponse) ProtoMessage() {}
 
 func (x *ListPoolsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[40]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3650,7 +3960,7 @@ func (x *ListPoolsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPoolsResponse.ProtoReflect.Descriptor instead.
 func (*ListPoolsResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{40}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ListPoolsResponse) GetItems() []*PoolInfo {
@@ -3704,7 +4014,7 @@ type CreateSandboxSnapshotRequest struct {
 
 func (x *CreateSandboxSnapshotRequest) Reset() {
 	*x = CreateSandboxSnapshotRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[41]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3716,7 +4026,7 @@ func (x *CreateSandboxSnapshotRequest) String() string {
 func (*CreateSandboxSnapshotRequest) ProtoMessage() {}
 
 func (x *CreateSandboxSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[41]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3729,7 +4039,7 @@ func (x *CreateSandboxSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandboxSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*CreateSandboxSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{41}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *CreateSandboxSnapshotRequest) GetRequestId() string {
@@ -3821,7 +4131,7 @@ type SandboxSnapshotInfo struct {
 
 func (x *SandboxSnapshotInfo) Reset() {
 	*x = SandboxSnapshotInfo{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[42]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3833,7 +4143,7 @@ func (x *SandboxSnapshotInfo) String() string {
 func (*SandboxSnapshotInfo) ProtoMessage() {}
 
 func (x *SandboxSnapshotInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[42]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3846,7 +4156,7 @@ func (x *SandboxSnapshotInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxSnapshotInfo.ProtoReflect.Descriptor instead.
 func (*SandboxSnapshotInfo) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{42}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *SandboxSnapshotInfo) GetIdentity() *SandboxIdentity {
@@ -3963,7 +4273,7 @@ type CreateSandboxSnapshotResponse struct {
 
 func (x *CreateSandboxSnapshotResponse) Reset() {
 	*x = CreateSandboxSnapshotResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[43]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3975,7 +4285,7 @@ func (x *CreateSandboxSnapshotResponse) String() string {
 func (*CreateSandboxSnapshotResponse) ProtoMessage() {}
 
 func (x *CreateSandboxSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[43]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3988,7 +4298,7 @@ func (x *CreateSandboxSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandboxSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*CreateSandboxSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{43}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *CreateSandboxSnapshotResponse) GetSnapshot() *SandboxSnapshotInfo {
@@ -4009,7 +4319,7 @@ type GetSandboxSnapshotRequest struct {
 
 func (x *GetSandboxSnapshotRequest) Reset() {
 	*x = GetSandboxSnapshotRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[44]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4021,7 +4331,7 @@ func (x *GetSandboxSnapshotRequest) String() string {
 func (*GetSandboxSnapshotRequest) ProtoMessage() {}
 
 func (x *GetSandboxSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[44]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4034,7 +4344,7 @@ func (x *GetSandboxSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSandboxSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*GetSandboxSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{44}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *GetSandboxSnapshotRequest) GetSnapshot() *NamespacedName {
@@ -4060,7 +4370,7 @@ type GetSandboxSnapshotResponse struct {
 
 func (x *GetSandboxSnapshotResponse) Reset() {
 	*x = GetSandboxSnapshotResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[45]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4072,7 +4382,7 @@ func (x *GetSandboxSnapshotResponse) String() string {
 func (*GetSandboxSnapshotResponse) ProtoMessage() {}
 
 func (x *GetSandboxSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[45]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4085,7 +4395,7 @@ func (x *GetSandboxSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSandboxSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*GetSandboxSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{45}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *GetSandboxSnapshotResponse) GetSnapshot() *SandboxSnapshotInfo {
@@ -4114,7 +4424,7 @@ type DeleteSandboxSnapshotRequest struct {
 
 func (x *DeleteSandboxSnapshotRequest) Reset() {
 	*x = DeleteSandboxSnapshotRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[46]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4126,7 +4436,7 @@ func (x *DeleteSandboxSnapshotRequest) String() string {
 func (*DeleteSandboxSnapshotRequest) ProtoMessage() {}
 
 func (x *DeleteSandboxSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[46]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4139,7 +4449,7 @@ func (x *DeleteSandboxSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSandboxSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSandboxSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{46}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *DeleteSandboxSnapshotRequest) GetSnapshot() *SandboxReference {
@@ -4164,7 +4474,7 @@ type DeleteSandboxSnapshotResponse struct {
 
 func (x *DeleteSandboxSnapshotResponse) Reset() {
 	*x = DeleteSandboxSnapshotResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[47]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4176,7 +4486,7 @@ func (x *DeleteSandboxSnapshotResponse) String() string {
 func (*DeleteSandboxSnapshotResponse) ProtoMessage() {}
 
 func (x *DeleteSandboxSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[47]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4189,7 +4499,7 @@ func (x *DeleteSandboxSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSandboxSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSandboxSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{47}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{49}
 }
 
 // DeleteSnapshotManifestRequest deletes a published OCI snapshot manifest
@@ -4219,7 +4529,7 @@ type DeleteSnapshotManifestRequest struct {
 
 func (x *DeleteSnapshotManifestRequest) Reset() {
 	*x = DeleteSnapshotManifestRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[48]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4231,7 +4541,7 @@ func (x *DeleteSnapshotManifestRequest) String() string {
 func (*DeleteSnapshotManifestRequest) ProtoMessage() {}
 
 func (x *DeleteSnapshotManifestRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[48]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4244,7 +4554,7 @@ func (x *DeleteSnapshotManifestRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshotManifestRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshotManifestRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{48}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *DeleteSnapshotManifestRequest) GetNamespace() string {
@@ -4290,7 +4600,7 @@ type DeleteSnapshotManifestResponse struct {
 
 func (x *DeleteSnapshotManifestResponse) Reset() {
 	*x = DeleteSnapshotManifestResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[49]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4302,7 +4612,7 @@ func (x *DeleteSnapshotManifestResponse) String() string {
 func (*DeleteSnapshotManifestResponse) ProtoMessage() {}
 
 func (x *DeleteSnapshotManifestResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[49]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4315,7 +4625,7 @@ func (x *DeleteSnapshotManifestResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshotManifestResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshotManifestResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{49}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{51}
 }
 
 // PauseSandboxRequest checkpoints a Ready Sandbox. Rejected when the
@@ -4339,7 +4649,7 @@ type PauseSandboxRequest struct {
 
 func (x *PauseSandboxRequest) Reset() {
 	*x = PauseSandboxRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[50]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4351,7 +4661,7 @@ func (x *PauseSandboxRequest) String() string {
 func (*PauseSandboxRequest) ProtoMessage() {}
 
 func (x *PauseSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[50]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4364,7 +4674,7 @@ func (x *PauseSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseSandboxRequest.ProtoReflect.Descriptor instead.
 func (*PauseSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{50}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *PauseSandboxRequest) GetRequestId() string {
@@ -4398,7 +4708,7 @@ type PauseSandboxResponse struct {
 
 func (x *PauseSandboxResponse) Reset() {
 	*x = PauseSandboxResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[51]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4410,7 +4720,7 @@ func (x *PauseSandboxResponse) String() string {
 func (*PauseSandboxResponse) ProtoMessage() {}
 
 func (x *PauseSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[51]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4423,7 +4733,7 @@ func (x *PauseSandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseSandboxResponse.ProtoReflect.Descriptor instead.
 func (*PauseSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{51}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *PauseSandboxResponse) GetSandbox() *SandboxInfo {
@@ -4465,7 +4775,7 @@ type ResumeSandboxRequest struct {
 
 func (x *ResumeSandboxRequest) Reset() {
 	*x = ResumeSandboxRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[52]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4477,7 +4787,7 @@ func (x *ResumeSandboxRequest) String() string {
 func (*ResumeSandboxRequest) ProtoMessage() {}
 
 func (x *ResumeSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[52]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4490,7 +4800,7 @@ func (x *ResumeSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeSandboxRequest.ProtoReflect.Descriptor instead.
 func (*ResumeSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{52}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *ResumeSandboxRequest) GetRequestId() string {
@@ -4538,7 +4848,7 @@ type ResumeSandboxResponse struct {
 
 func (x *ResumeSandboxResponse) Reset() {
 	*x = ResumeSandboxResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[53]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4550,7 +4860,7 @@ func (x *ResumeSandboxResponse) String() string {
 func (*ResumeSandboxResponse) ProtoMessage() {}
 
 func (x *ResumeSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[53]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4563,7 +4873,7 @@ func (x *ResumeSandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeSandboxResponse.ProtoReflect.Descriptor instead.
 func (*ResumeSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{53}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ResumeSandboxResponse) GetSandbox() *SandboxInfo {
@@ -4606,7 +4916,7 @@ type InvokeHandlerActionRequest struct {
 
 func (x *InvokeHandlerActionRequest) Reset() {
 	*x = InvokeHandlerActionRequest{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[54]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4618,7 +4928,7 @@ func (x *InvokeHandlerActionRequest) String() string {
 func (*InvokeHandlerActionRequest) ProtoMessage() {}
 
 func (x *InvokeHandlerActionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[54]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4631,7 +4941,7 @@ func (x *InvokeHandlerActionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvokeHandlerActionRequest.ProtoReflect.Descriptor instead.
 func (*InvokeHandlerActionRequest) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{54}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *InvokeHandlerActionRequest) GetSandbox() *SandboxReference {
@@ -4682,7 +4992,7 @@ type HandlerActionResult struct {
 
 func (x *HandlerActionResult) Reset() {
 	*x = HandlerActionResult{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[55]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4694,7 +5004,7 @@ func (x *HandlerActionResult) String() string {
 func (*HandlerActionResult) ProtoMessage() {}
 
 func (x *HandlerActionResult) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[55]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4707,7 +5017,7 @@ func (x *HandlerActionResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HandlerActionResult.ProtoReflect.Descriptor instead.
 func (*HandlerActionResult) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{55}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *HandlerActionResult) GetStatus() uint32 {
@@ -4733,7 +5043,7 @@ type InvokeHandlerActionResponse struct {
 
 func (x *InvokeHandlerActionResponse) Reset() {
 	*x = InvokeHandlerActionResponse{}
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[56]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4745,7 +5055,7 @@ func (x *InvokeHandlerActionResponse) String() string {
 func (*InvokeHandlerActionResponse) ProtoMessage() {}
 
 func (x *InvokeHandlerActionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_v2_fastpath_proto_msgTypes[56]
+	mi := &file_api_proto_v2_fastpath_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4758,7 +5068,7 @@ func (x *InvokeHandlerActionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvokeHandlerActionResponse.ProtoReflect.Descriptor instead.
 func (*InvokeHandlerActionResponse) Descriptor() ([]byte, []int) {
-	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{56}
+	return file_api_proto_v2_fastpath_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *InvokeHandlerActionResponse) GetResult() *HandlerActionResult {
@@ -4798,7 +5108,25 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\amessage\x18\x04 \x01(\tR\amessage\"x\n" +
 	"\x15PausedRetentionPolicy\x124\n" +
 	"\x04mode\x18\x01 \x01(\x0e2 .fastpath.v2.PausedRetentionModeR\x04mode\x12)\n" +
-	"\x10duration_seconds\x18\x02 \x01(\x03R\x0fdurationSeconds\"\x90\x06\n" +
+	"\x10duration_seconds\x18\x02 \x01(\x03R\x0fdurationSeconds\"k\n" +
+	"\x12SandboxVolumeMount\x12\x1d\n" +
+	"\n" +
+	"mount_path\x18\x01 \x01(\tR\tmountPath\x12\x19\n" +
+	"\bsub_path\x18\x02 \x01(\tR\asubPath\x12\x1b\n" +
+	"\tread_only\x18\x03 \x01(\bR\breadOnly\"\xf2\x02\n" +
+	"\rSandboxVolume\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
+	"\n" +
+	"claim_name\x18\x02 \x01(\tR\tclaimName\x12\x17\n" +
+	"\afs_uuid\x18\x03 \x01(\tR\x06fsUuid\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x04 \x01(\x03R\tsizeBytes\x12\x1b\n" +
+	"\tread_only\x18\x05 \x01(\bR\breadOnly\x12/\n" +
+	"\x14create_if_not_exists\x18\x06 \x01(\bR\x11createIfNotExists\x122\n" +
+	"\x15delete_on_termination\x18\a \x01(\bR\x13deleteOnTermination\x12;\n" +
+	"\n" +
+	"cache_mode\x18\b \x01(\x0e2\x1c.fastpath.v2.VolumeCacheModeR\tcacheMode\x127\n" +
+	"\x06mounts\x18\t \x03(\v2\x1f.fastpath.v2.SandboxVolumeMountR\x06mounts\"\xc6\x06\n" +
 	"\vSandboxInfo\x128\n" +
 	"\bidentity\x18\x01 \x01(\v2\x1c.fastpath.v2.SandboxIdentityR\bidentity\x12-\n" +
 	"\x12applied_generation\x18\x02 \x01(\x03R\x11appliedGeneration\x122\n" +
@@ -4816,7 +5144,8 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	" \x01(\v2(.fastpath.v2.SandboxResourceRequirementsR\tresources\x125\n" +
 	"\x17expires_at_unix_seconds\x18\v \x01(\x03R\x14expiresAtUnixSeconds\x12B\n" +
 	"\x1epaused_expires_at_unix_seconds\x18\f \x01(\x03R\x1apausedExpiresAtUnixSeconds\x12M\n" +
-	"\x10paused_retention\x18\r \x01(\v2\".fastpath.v2.PausedRetentionPolicyR\x0fpausedRetention\"\xbd\x02\n" +
+	"\x10paused_retention\x18\r \x01(\v2\".fastpath.v2.PausedRetentionPolicyR\x0fpausedRetention\x124\n" +
+	"\avolumes\x18\x0e \x03(\v2\x1a.fastpath.v2.SandboxVolumeR\avolumes\"\xbd\x02\n" +
 	"\x0eCheckpointInfo\x12#\n" +
 	"\rcheckpoint_id\x18\x01 \x01(\tR\fcheckpointId\x12!\n" +
 	"\fmanifest_ref\x18\x02 \x01(\tR\vmanifestRef\x12'\n" +
@@ -4829,7 +5158,7 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\rActionBinding\x12\x18\n" +
 	"\ahandler\x18\x01 \x01(\tR\ahandler\x12\x14\n" +
 	"\x05input\x18\x02 \x01(\tR\x05input\x12'\n" +
-	"\x0fsensitive_input\x18\x03 \x01(\tR\x0esensitiveInput\"\xa6\a\n" +
+	"\x0fsensitive_input\x18\x03 \x01(\tR\x0esensitiveInput\"\xdc\a\n" +
 	"\x14CreateSandboxRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1c\n" +
@@ -4851,7 +5180,8 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"completion\x18\x0e \x01(\x0e2\x1d.fastpath.v2.CreateCompletionR\n" +
 	"completion\x12F\n" +
 	"\tresources\x18\x0f \x01(\v2(.fastpath.v2.SandboxResourceRequirementsR\tresources\x12M\n" +
-	"\x10paused_retention\x18\x10 \x01(\v2\".fastpath.v2.PausedRetentionPolicyR\x0fpausedRetention\x1a7\n" +
+	"\x10paused_retention\x18\x10 \x01(\v2\".fastpath.v2.PausedRetentionPolicyR\x0fpausedRetention\x124\n" +
+	"\avolumes\x18\x11 \x03(\v2\x1a.fastpath.v2.SandboxVolumeR\avolumes\x1a7\n" +
 	"\tEnvsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +
@@ -5155,7 +5485,16 @@ const file_api_proto_v2_fastpath_proto_rawDesc = "" +
 	"\x13PausedRetentionMode\x12%\n" +
 	"!PAUSED_RETENTION_MODE_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1ePAUSED_RETENTION_MODE_DURATION\x10\x01\x12#\n" +
-	"\x1fPAUSED_RETENTION_MODE_UNLIMITED\x10\x02*\x93\x01\n" +
+	"\x1fPAUSED_RETENTION_MODE_UNLIMITED\x10\x02*d\n" +
+	"\x0fVolumeCacheMode\x12\x1c\n" +
+	"\x18VOLUME_CACHE_UNSPECIFIED\x10\x00\x12\x17\n" +
+	"\x13VOLUME_CACHE_UNSAFE\x10\x01\x12\x1a\n" +
+	"\x16VOLUME_CACHE_WRITEBACK\x10\x02*\x94\x01\n" +
+	"\x11VolumeErrorReason\x12#\n" +
+	"\x1fVOLUME_ERROR_REASON_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14REASON_VOLUME_IN_USE\x10\x01\x12#\n" +
+	"\x1fREASON_VOLUME_CAPACITY_MISMATCH\x10\x02\x12\x1b\n" +
+	"\x17REASON_VOLUME_NOT_FOUND\x10\x03*\x93\x01\n" +
 	"\x16CheckpointPublishState\x12(\n" +
 	"$CHECKPOINT_PUBLISH_STATE_UNSPECIFIED\x10\x00\x12'\n" +
 	"#CHECKPOINT_PUBLISH_STATE_PUBLISHING\x10\x01\x12&\n" +
@@ -5214,8 +5553,8 @@ func file_api_proto_v2_fastpath_proto_rawDescGZIP() []byte {
 	return file_api_proto_v2_fastpath_proto_rawDescData
 }
 
-var file_api_proto_v2_fastpath_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
-var file_api_proto_v2_fastpath_proto_msgTypes = make([]protoimpl.MessageInfo, 63)
+var file_api_proto_v2_fastpath_proto_enumTypes = make([]protoimpl.EnumInfo, 15)
+var file_api_proto_v2_fastpath_proto_msgTypes = make([]protoimpl.MessageInfo, 65)
 var file_api_proto_v2_fastpath_proto_goTypes = []any{
 	(FailurePolicy)(0),                     // 0: fastpath.v2.FailurePolicy
 	(RuntimeState)(0),                      // 1: fastpath.v2.RuntimeState
@@ -5224,188 +5563,196 @@ var file_api_proto_v2_fastpath_proto_goTypes = []any{
 	(InfraComponentState)(0),               // 4: fastpath.v2.InfraComponentState
 	(ActionState)(0),                       // 5: fastpath.v2.ActionState
 	(PausedRetentionMode)(0),               // 6: fastpath.v2.PausedRetentionMode
-	(CheckpointPublishState)(0),            // 7: fastpath.v2.CheckpointPublishState
-	(CreateCompletion)(0),                  // 8: fastpath.v2.CreateCompletion
-	(EndpointAccessMode)(0),                // 9: fastpath.v2.EndpointAccessMode
-	(SandboxResourceMode)(0),               // 10: fastpath.v2.SandboxResourceMode
-	(SnapshotPhase)(0),                     // 11: fastpath.v2.SnapshotPhase
-	(SnapshotMode)(0),                      // 12: fastpath.v2.SnapshotMode
-	(*NamespacedName)(nil),                 // 13: fastpath.v2.NamespacedName
-	(*SandboxReference)(nil),               // 14: fastpath.v2.SandboxReference
-	(*SandboxIdentity)(nil),                // 15: fastpath.v2.SandboxIdentity
-	(*RuntimeInfo)(nil),                    // 16: fastpath.v2.RuntimeInfo
-	(*DataPlaneInfo)(nil),                  // 17: fastpath.v2.DataPlaneInfo
-	(*InfraComponentInfo)(nil),             // 18: fastpath.v2.InfraComponentInfo
-	(*ActionBindingInfo)(nil),              // 19: fastpath.v2.ActionBindingInfo
-	(*PausedRetentionPolicy)(nil),          // 20: fastpath.v2.PausedRetentionPolicy
-	(*SandboxInfo)(nil),                    // 21: fastpath.v2.SandboxInfo
-	(*CheckpointInfo)(nil),                 // 22: fastpath.v2.CheckpointInfo
-	(*ActionBinding)(nil),                  // 23: fastpath.v2.ActionBinding
-	(*CreateSandboxRequest)(nil),           // 24: fastpath.v2.CreateSandboxRequest
-	(*RootfsArtifactSource)(nil),           // 25: fastpath.v2.RootfsArtifactSource
-	(*CreateRootfsSandboxRequest)(nil),     // 26: fastpath.v2.CreateRootfsSandboxRequest
-	(*CreateSandboxResponse)(nil),          // 27: fastpath.v2.CreateSandboxResponse
-	(*GetSandboxRequest)(nil),              // 28: fastpath.v2.GetSandboxRequest
-	(*GetSandboxResponse)(nil),             // 29: fastpath.v2.GetSandboxResponse
-	(*SandboxSummary)(nil),                 // 30: fastpath.v2.SandboxSummary
-	(*ListSandboxesRequest)(nil),           // 31: fastpath.v2.ListSandboxesRequest
-	(*ListSandboxesResponse)(nil),          // 32: fastpath.v2.ListSandboxesResponse
-	(*DeleteRequest)(nil),                  // 33: fastpath.v2.DeleteRequest
-	(*DeleteResponse)(nil),                 // 34: fastpath.v2.DeleteResponse
-	(*ReplaceActionBindings)(nil),          // 35: fastpath.v2.ReplaceActionBindings
-	(*UpdateSandboxRequest)(nil),           // 36: fastpath.v2.UpdateSandboxRequest
-	(*UpdateSandboxResponse)(nil),          // 37: fastpath.v2.UpdateSandboxResponse
-	(*SandboxDiagnosticsRequest)(nil),      // 38: fastpath.v2.SandboxDiagnosticsRequest
-	(*SandboxDiagnosticEvent)(nil),         // 39: fastpath.v2.SandboxDiagnosticEvent
-	(*SandboxDiagnosticsResponse)(nil),     // 40: fastpath.v2.SandboxDiagnosticsResponse
-	(*EndpointTarget)(nil),                 // 41: fastpath.v2.EndpointTarget
-	(*ResolveEndpointRequest)(nil),         // 42: fastpath.v2.ResolveEndpointRequest
-	(*ResolvedEndpoint)(nil),               // 43: fastpath.v2.ResolvedEndpoint
-	(*ResolveEndpointResponse)(nil),        // 44: fastpath.v2.ResolveEndpointResponse
-	(*ComponentCapability)(nil),            // 45: fastpath.v2.ComponentCapability
-	(*WarmImageInfo)(nil),                  // 46: fastpath.v2.WarmImageInfo
-	(*ComputeResourceProfile)(nil),         // 47: fastpath.v2.ComputeResourceProfile
-	(*SandboxResourceRequirements)(nil),    // 48: fastpath.v2.SandboxResourceRequirements
-	(*SandboxResourceProfileInfo)(nil),     // 49: fastpath.v2.SandboxResourceProfileInfo
-	(*PoolInfo)(nil),                       // 50: fastpath.v2.PoolInfo
-	(*GetPoolRequest)(nil),                 // 51: fastpath.v2.GetPoolRequest
-	(*ListPoolsRequest)(nil),               // 52: fastpath.v2.ListPoolsRequest
-	(*ListPoolsResponse)(nil),              // 53: fastpath.v2.ListPoolsResponse
-	(*CreateSandboxSnapshotRequest)(nil),   // 54: fastpath.v2.CreateSandboxSnapshotRequest
-	(*SandboxSnapshotInfo)(nil),            // 55: fastpath.v2.SandboxSnapshotInfo
-	(*CreateSandboxSnapshotResponse)(nil),  // 56: fastpath.v2.CreateSandboxSnapshotResponse
-	(*GetSandboxSnapshotRequest)(nil),      // 57: fastpath.v2.GetSandboxSnapshotRequest
-	(*GetSandboxSnapshotResponse)(nil),     // 58: fastpath.v2.GetSandboxSnapshotResponse
-	(*DeleteSandboxSnapshotRequest)(nil),   // 59: fastpath.v2.DeleteSandboxSnapshotRequest
-	(*DeleteSandboxSnapshotResponse)(nil),  // 60: fastpath.v2.DeleteSandboxSnapshotResponse
-	(*DeleteSnapshotManifestRequest)(nil),  // 61: fastpath.v2.DeleteSnapshotManifestRequest
-	(*DeleteSnapshotManifestResponse)(nil), // 62: fastpath.v2.DeleteSnapshotManifestResponse
-	(*PauseSandboxRequest)(nil),            // 63: fastpath.v2.PauseSandboxRequest
-	(*PauseSandboxResponse)(nil),           // 64: fastpath.v2.PauseSandboxResponse
-	(*ResumeSandboxRequest)(nil),           // 65: fastpath.v2.ResumeSandboxRequest
-	(*ResumeSandboxResponse)(nil),          // 66: fastpath.v2.ResumeSandboxResponse
-	(*InvokeHandlerActionRequest)(nil),     // 67: fastpath.v2.InvokeHandlerActionRequest
-	(*HandlerActionResult)(nil),            // 68: fastpath.v2.HandlerActionResult
-	(*InvokeHandlerActionResponse)(nil),    // 69: fastpath.v2.InvokeHandlerActionResponse
-	nil,                                    // 70: fastpath.v2.CreateSandboxRequest.EnvsEntry
-	nil,                                    // 71: fastpath.v2.CreateSandboxRequest.MetadataEntry
-	nil,                                    // 72: fastpath.v2.ListSandboxesRequest.MetadataEntry
-	nil,                                    // 73: fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
-	nil,                                    // 74: fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
-	nil,                                    // 75: fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
+	(VolumeCacheMode)(0),                   // 7: fastpath.v2.VolumeCacheMode
+	(VolumeErrorReason)(0),                 // 8: fastpath.v2.VolumeErrorReason
+	(CheckpointPublishState)(0),            // 9: fastpath.v2.CheckpointPublishState
+	(CreateCompletion)(0),                  // 10: fastpath.v2.CreateCompletion
+	(EndpointAccessMode)(0),                // 11: fastpath.v2.EndpointAccessMode
+	(SandboxResourceMode)(0),               // 12: fastpath.v2.SandboxResourceMode
+	(SnapshotPhase)(0),                     // 13: fastpath.v2.SnapshotPhase
+	(SnapshotMode)(0),                      // 14: fastpath.v2.SnapshotMode
+	(*NamespacedName)(nil),                 // 15: fastpath.v2.NamespacedName
+	(*SandboxReference)(nil),               // 16: fastpath.v2.SandboxReference
+	(*SandboxIdentity)(nil),                // 17: fastpath.v2.SandboxIdentity
+	(*RuntimeInfo)(nil),                    // 18: fastpath.v2.RuntimeInfo
+	(*DataPlaneInfo)(nil),                  // 19: fastpath.v2.DataPlaneInfo
+	(*InfraComponentInfo)(nil),             // 20: fastpath.v2.InfraComponentInfo
+	(*ActionBindingInfo)(nil),              // 21: fastpath.v2.ActionBindingInfo
+	(*PausedRetentionPolicy)(nil),          // 22: fastpath.v2.PausedRetentionPolicy
+	(*SandboxVolumeMount)(nil),             // 23: fastpath.v2.SandboxVolumeMount
+	(*SandboxVolume)(nil),                  // 24: fastpath.v2.SandboxVolume
+	(*SandboxInfo)(nil),                    // 25: fastpath.v2.SandboxInfo
+	(*CheckpointInfo)(nil),                 // 26: fastpath.v2.CheckpointInfo
+	(*ActionBinding)(nil),                  // 27: fastpath.v2.ActionBinding
+	(*CreateSandboxRequest)(nil),           // 28: fastpath.v2.CreateSandboxRequest
+	(*RootfsArtifactSource)(nil),           // 29: fastpath.v2.RootfsArtifactSource
+	(*CreateRootfsSandboxRequest)(nil),     // 30: fastpath.v2.CreateRootfsSandboxRequest
+	(*CreateSandboxResponse)(nil),          // 31: fastpath.v2.CreateSandboxResponse
+	(*GetSandboxRequest)(nil),              // 32: fastpath.v2.GetSandboxRequest
+	(*GetSandboxResponse)(nil),             // 33: fastpath.v2.GetSandboxResponse
+	(*SandboxSummary)(nil),                 // 34: fastpath.v2.SandboxSummary
+	(*ListSandboxesRequest)(nil),           // 35: fastpath.v2.ListSandboxesRequest
+	(*ListSandboxesResponse)(nil),          // 36: fastpath.v2.ListSandboxesResponse
+	(*DeleteRequest)(nil),                  // 37: fastpath.v2.DeleteRequest
+	(*DeleteResponse)(nil),                 // 38: fastpath.v2.DeleteResponse
+	(*ReplaceActionBindings)(nil),          // 39: fastpath.v2.ReplaceActionBindings
+	(*UpdateSandboxRequest)(nil),           // 40: fastpath.v2.UpdateSandboxRequest
+	(*UpdateSandboxResponse)(nil),          // 41: fastpath.v2.UpdateSandboxResponse
+	(*SandboxDiagnosticsRequest)(nil),      // 42: fastpath.v2.SandboxDiagnosticsRequest
+	(*SandboxDiagnosticEvent)(nil),         // 43: fastpath.v2.SandboxDiagnosticEvent
+	(*SandboxDiagnosticsResponse)(nil),     // 44: fastpath.v2.SandboxDiagnosticsResponse
+	(*EndpointTarget)(nil),                 // 45: fastpath.v2.EndpointTarget
+	(*ResolveEndpointRequest)(nil),         // 46: fastpath.v2.ResolveEndpointRequest
+	(*ResolvedEndpoint)(nil),               // 47: fastpath.v2.ResolvedEndpoint
+	(*ResolveEndpointResponse)(nil),        // 48: fastpath.v2.ResolveEndpointResponse
+	(*ComponentCapability)(nil),            // 49: fastpath.v2.ComponentCapability
+	(*WarmImageInfo)(nil),                  // 50: fastpath.v2.WarmImageInfo
+	(*ComputeResourceProfile)(nil),         // 51: fastpath.v2.ComputeResourceProfile
+	(*SandboxResourceRequirements)(nil),    // 52: fastpath.v2.SandboxResourceRequirements
+	(*SandboxResourceProfileInfo)(nil),     // 53: fastpath.v2.SandboxResourceProfileInfo
+	(*PoolInfo)(nil),                       // 54: fastpath.v2.PoolInfo
+	(*GetPoolRequest)(nil),                 // 55: fastpath.v2.GetPoolRequest
+	(*ListPoolsRequest)(nil),               // 56: fastpath.v2.ListPoolsRequest
+	(*ListPoolsResponse)(nil),              // 57: fastpath.v2.ListPoolsResponse
+	(*CreateSandboxSnapshotRequest)(nil),   // 58: fastpath.v2.CreateSandboxSnapshotRequest
+	(*SandboxSnapshotInfo)(nil),            // 59: fastpath.v2.SandboxSnapshotInfo
+	(*CreateSandboxSnapshotResponse)(nil),  // 60: fastpath.v2.CreateSandboxSnapshotResponse
+	(*GetSandboxSnapshotRequest)(nil),      // 61: fastpath.v2.GetSandboxSnapshotRequest
+	(*GetSandboxSnapshotResponse)(nil),     // 62: fastpath.v2.GetSandboxSnapshotResponse
+	(*DeleteSandboxSnapshotRequest)(nil),   // 63: fastpath.v2.DeleteSandboxSnapshotRequest
+	(*DeleteSandboxSnapshotResponse)(nil),  // 64: fastpath.v2.DeleteSandboxSnapshotResponse
+	(*DeleteSnapshotManifestRequest)(nil),  // 65: fastpath.v2.DeleteSnapshotManifestRequest
+	(*DeleteSnapshotManifestResponse)(nil), // 66: fastpath.v2.DeleteSnapshotManifestResponse
+	(*PauseSandboxRequest)(nil),            // 67: fastpath.v2.PauseSandboxRequest
+	(*PauseSandboxResponse)(nil),           // 68: fastpath.v2.PauseSandboxResponse
+	(*ResumeSandboxRequest)(nil),           // 69: fastpath.v2.ResumeSandboxRequest
+	(*ResumeSandboxResponse)(nil),          // 70: fastpath.v2.ResumeSandboxResponse
+	(*InvokeHandlerActionRequest)(nil),     // 71: fastpath.v2.InvokeHandlerActionRequest
+	(*HandlerActionResult)(nil),            // 72: fastpath.v2.HandlerActionResult
+	(*InvokeHandlerActionResponse)(nil),    // 73: fastpath.v2.InvokeHandlerActionResponse
+	nil,                                    // 74: fastpath.v2.CreateSandboxRequest.EnvsEntry
+	nil,                                    // 75: fastpath.v2.CreateSandboxRequest.MetadataEntry
+	nil,                                    // 76: fastpath.v2.ListSandboxesRequest.MetadataEntry
+	nil,                                    // 77: fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
+	nil,                                    // 78: fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
+	nil,                                    // 79: fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
 }
 var file_api_proto_v2_fastpath_proto_depIdxs = []int32{
-	13, // 0: fastpath.v2.SandboxReference.namespaced_name:type_name -> fastpath.v2.NamespacedName
+	15, // 0: fastpath.v2.SandboxReference.namespaced_name:type_name -> fastpath.v2.NamespacedName
 	1,  // 1: fastpath.v2.RuntimeInfo.state:type_name -> fastpath.v2.RuntimeState
 	3,  // 2: fastpath.v2.DataPlaneInfo.state:type_name -> fastpath.v2.DataPlaneState
 	4,  // 3: fastpath.v2.InfraComponentInfo.state:type_name -> fastpath.v2.InfraComponentState
 	5,  // 4: fastpath.v2.ActionBindingInfo.state:type_name -> fastpath.v2.ActionState
 	6,  // 5: fastpath.v2.PausedRetentionPolicy.mode:type_name -> fastpath.v2.PausedRetentionMode
-	15, // 6: fastpath.v2.SandboxInfo.identity:type_name -> fastpath.v2.SandboxIdentity
-	16, // 7: fastpath.v2.SandboxInfo.runtime:type_name -> fastpath.v2.RuntimeInfo
-	17, // 8: fastpath.v2.SandboxInfo.data_plane:type_name -> fastpath.v2.DataPlaneInfo
-	18, // 9: fastpath.v2.SandboxInfo.infra_components:type_name -> fastpath.v2.InfraComponentInfo
-	19, // 10: fastpath.v2.SandboxInfo.action_bindings:type_name -> fastpath.v2.ActionBindingInfo
-	2,  // 11: fastpath.v2.SandboxInfo.state:type_name -> fastpath.v2.SandboxState
-	22, // 12: fastpath.v2.SandboxInfo.checkpoint:type_name -> fastpath.v2.CheckpointInfo
-	48, // 13: fastpath.v2.SandboxInfo.resources:type_name -> fastpath.v2.SandboxResourceRequirements
-	20, // 14: fastpath.v2.SandboxInfo.paused_retention:type_name -> fastpath.v2.PausedRetentionPolicy
-	7,  // 15: fastpath.v2.CheckpointInfo.publish_state:type_name -> fastpath.v2.CheckpointPublishState
-	70, // 16: fastpath.v2.CreateSandboxRequest.envs:type_name -> fastpath.v2.CreateSandboxRequest.EnvsEntry
-	71, // 17: fastpath.v2.CreateSandboxRequest.metadata:type_name -> fastpath.v2.CreateSandboxRequest.MetadataEntry
-	0,  // 18: fastpath.v2.CreateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
-	23, // 19: fastpath.v2.CreateSandboxRequest.action_bindings:type_name -> fastpath.v2.ActionBinding
-	8,  // 20: fastpath.v2.CreateSandboxRequest.completion:type_name -> fastpath.v2.CreateCompletion
-	48, // 21: fastpath.v2.CreateSandboxRequest.resources:type_name -> fastpath.v2.SandboxResourceRequirements
-	20, // 22: fastpath.v2.CreateSandboxRequest.paused_retention:type_name -> fastpath.v2.PausedRetentionPolicy
-	24, // 23: fastpath.v2.CreateRootfsSandboxRequest.create:type_name -> fastpath.v2.CreateSandboxRequest
-	25, // 24: fastpath.v2.CreateRootfsSandboxRequest.artifact:type_name -> fastpath.v2.RootfsArtifactSource
-	47, // 25: fastpath.v2.CreateRootfsSandboxRequest.source_limits:type_name -> fastpath.v2.ComputeResourceProfile
-	21, // 26: fastpath.v2.CreateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	8,  // 27: fastpath.v2.CreateSandboxResponse.completion:type_name -> fastpath.v2.CreateCompletion
-	14, // 28: fastpath.v2.GetSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	21, // 29: fastpath.v2.GetSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	15, // 30: fastpath.v2.SandboxSummary.identity:type_name -> fastpath.v2.SandboxIdentity
-	72, // 31: fastpath.v2.ListSandboxesRequest.metadata:type_name -> fastpath.v2.ListSandboxesRequest.MetadataEntry
-	30, // 32: fastpath.v2.ListSandboxesResponse.items:type_name -> fastpath.v2.SandboxSummary
-	14, // 33: fastpath.v2.DeleteRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	23, // 34: fastpath.v2.ReplaceActionBindings.items:type_name -> fastpath.v2.ActionBinding
-	14, // 35: fastpath.v2.UpdateSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	0,  // 36: fastpath.v2.UpdateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
-	35, // 37: fastpath.v2.UpdateSandboxRequest.action_bindings:type_name -> fastpath.v2.ReplaceActionBindings
-	73, // 38: fastpath.v2.UpdateSandboxRequest.metadata_upsert:type_name -> fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
-	15, // 39: fastpath.v2.UpdateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxIdentity
-	21, // 40: fastpath.v2.SandboxDiagnosticsResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	39, // 41: fastpath.v2.SandboxDiagnosticsResponse.events:type_name -> fastpath.v2.SandboxDiagnosticEvent
-	14, // 42: fastpath.v2.ResolveEndpointRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	41, // 43: fastpath.v2.ResolveEndpointRequest.target:type_name -> fastpath.v2.EndpointTarget
-	9,  // 44: fastpath.v2.ResolveEndpointRequest.access_mode:type_name -> fastpath.v2.EndpointAccessMode
-	43, // 45: fastpath.v2.ResolveEndpointResponse.endpoint:type_name -> fastpath.v2.ResolvedEndpoint
-	74, // 46: fastpath.v2.ResolveEndpointResponse.required_headers:type_name -> fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
-	47, // 47: fastpath.v2.SandboxResourceRequirements.limits:type_name -> fastpath.v2.ComputeResourceProfile
-	10, // 48: fastpath.v2.SandboxResourceProfileInfo.mode:type_name -> fastpath.v2.SandboxResourceMode
-	47, // 49: fastpath.v2.SandboxResourceProfileInfo.requests:type_name -> fastpath.v2.ComputeResourceProfile
-	47, // 50: fastpath.v2.SandboxResourceProfileInfo.limits:type_name -> fastpath.v2.ComputeResourceProfile
-	47, // 51: fastpath.v2.SandboxResourceProfileInfo.overcommit_ratio:type_name -> fastpath.v2.ComputeResourceProfile
-	45, // 52: fastpath.v2.PoolInfo.components:type_name -> fastpath.v2.ComponentCapability
-	46, // 53: fastpath.v2.PoolInfo.warm_images:type_name -> fastpath.v2.WarmImageInfo
-	49, // 54: fastpath.v2.PoolInfo.sandbox_resource_profile:type_name -> fastpath.v2.SandboxResourceProfileInfo
-	50, // 55: fastpath.v2.ListPoolsResponse.items:type_name -> fastpath.v2.PoolInfo
-	14, // 56: fastpath.v2.CreateSandboxSnapshotRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	75, // 57: fastpath.v2.CreateSandboxSnapshotRequest.metadata:type_name -> fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
-	12, // 58: fastpath.v2.CreateSandboxSnapshotRequest.mode:type_name -> fastpath.v2.SnapshotMode
-	15, // 59: fastpath.v2.SandboxSnapshotInfo.identity:type_name -> fastpath.v2.SandboxIdentity
-	11, // 60: fastpath.v2.SandboxSnapshotInfo.phase:type_name -> fastpath.v2.SnapshotPhase
-	12, // 61: fastpath.v2.SandboxSnapshotInfo.mode:type_name -> fastpath.v2.SnapshotMode
-	55, // 62: fastpath.v2.CreateSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
-	13, // 63: fastpath.v2.GetSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.NamespacedName
-	55, // 64: fastpath.v2.GetSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
-	14, // 65: fastpath.v2.DeleteSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.SandboxReference
-	14, // 66: fastpath.v2.PauseSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	21, // 67: fastpath.v2.PauseSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	14, // 68: fastpath.v2.ResumeSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	21, // 69: fastpath.v2.ResumeSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
-	14, // 70: fastpath.v2.InvokeHandlerActionRequest.sandbox:type_name -> fastpath.v2.SandboxReference
-	68, // 71: fastpath.v2.InvokeHandlerActionResponse.result:type_name -> fastpath.v2.HandlerActionResult
-	26, // 72: fastpath.v2.FastPathService.CreateRootfsSandbox:input_type -> fastpath.v2.CreateRootfsSandboxRequest
-	24, // 73: fastpath.v2.FastPathService.CreateSandbox:input_type -> fastpath.v2.CreateSandboxRequest
-	33, // 74: fastpath.v2.FastPathService.DeleteSandbox:input_type -> fastpath.v2.DeleteRequest
-	36, // 75: fastpath.v2.FastPathService.UpdateSandbox:input_type -> fastpath.v2.UpdateSandboxRequest
-	31, // 76: fastpath.v2.FastPathService.ListSandboxes:input_type -> fastpath.v2.ListSandboxesRequest
-	28, // 77: fastpath.v2.FastPathService.GetSandbox:input_type -> fastpath.v2.GetSandboxRequest
-	38, // 78: fastpath.v2.FastPathService.GetSandboxDiagnostics:input_type -> fastpath.v2.SandboxDiagnosticsRequest
-	42, // 79: fastpath.v2.FastPathService.ResolveEndpoint:input_type -> fastpath.v2.ResolveEndpointRequest
-	51, // 80: fastpath.v2.FastPathService.GetPool:input_type -> fastpath.v2.GetPoolRequest
-	52, // 81: fastpath.v2.FastPathService.ListPools:input_type -> fastpath.v2.ListPoolsRequest
-	54, // 82: fastpath.v2.FastPathService.CreateSandboxSnapshot:input_type -> fastpath.v2.CreateSandboxSnapshotRequest
-	57, // 83: fastpath.v2.FastPathService.GetSandboxSnapshot:input_type -> fastpath.v2.GetSandboxSnapshotRequest
-	59, // 84: fastpath.v2.FastPathService.DeleteSandboxSnapshot:input_type -> fastpath.v2.DeleteSandboxSnapshotRequest
-	61, // 85: fastpath.v2.FastPathService.DeleteSnapshotManifest:input_type -> fastpath.v2.DeleteSnapshotManifestRequest
-	63, // 86: fastpath.v2.FastPathService.PauseSandbox:input_type -> fastpath.v2.PauseSandboxRequest
-	65, // 87: fastpath.v2.FastPathService.ResumeSandbox:input_type -> fastpath.v2.ResumeSandboxRequest
-	67, // 88: fastpath.v2.FastPathService.InvokeHandlerAction:input_type -> fastpath.v2.InvokeHandlerActionRequest
-	27, // 89: fastpath.v2.FastPathService.CreateRootfsSandbox:output_type -> fastpath.v2.CreateSandboxResponse
-	27, // 90: fastpath.v2.FastPathService.CreateSandbox:output_type -> fastpath.v2.CreateSandboxResponse
-	34, // 91: fastpath.v2.FastPathService.DeleteSandbox:output_type -> fastpath.v2.DeleteResponse
-	37, // 92: fastpath.v2.FastPathService.UpdateSandbox:output_type -> fastpath.v2.UpdateSandboxResponse
-	32, // 93: fastpath.v2.FastPathService.ListSandboxes:output_type -> fastpath.v2.ListSandboxesResponse
-	29, // 94: fastpath.v2.FastPathService.GetSandbox:output_type -> fastpath.v2.GetSandboxResponse
-	40, // 95: fastpath.v2.FastPathService.GetSandboxDiagnostics:output_type -> fastpath.v2.SandboxDiagnosticsResponse
-	44, // 96: fastpath.v2.FastPathService.ResolveEndpoint:output_type -> fastpath.v2.ResolveEndpointResponse
-	50, // 97: fastpath.v2.FastPathService.GetPool:output_type -> fastpath.v2.PoolInfo
-	53, // 98: fastpath.v2.FastPathService.ListPools:output_type -> fastpath.v2.ListPoolsResponse
-	56, // 99: fastpath.v2.FastPathService.CreateSandboxSnapshot:output_type -> fastpath.v2.CreateSandboxSnapshotResponse
-	58, // 100: fastpath.v2.FastPathService.GetSandboxSnapshot:output_type -> fastpath.v2.GetSandboxSnapshotResponse
-	60, // 101: fastpath.v2.FastPathService.DeleteSandboxSnapshot:output_type -> fastpath.v2.DeleteSandboxSnapshotResponse
-	62, // 102: fastpath.v2.FastPathService.DeleteSnapshotManifest:output_type -> fastpath.v2.DeleteSnapshotManifestResponse
-	64, // 103: fastpath.v2.FastPathService.PauseSandbox:output_type -> fastpath.v2.PauseSandboxResponse
-	66, // 104: fastpath.v2.FastPathService.ResumeSandbox:output_type -> fastpath.v2.ResumeSandboxResponse
-	69, // 105: fastpath.v2.FastPathService.InvokeHandlerAction:output_type -> fastpath.v2.InvokeHandlerActionResponse
-	89, // [89:106] is the sub-list for method output_type
-	72, // [72:89] is the sub-list for method input_type
-	72, // [72:72] is the sub-list for extension type_name
-	72, // [72:72] is the sub-list for extension extendee
-	0,  // [0:72] is the sub-list for field type_name
+	7,  // 6: fastpath.v2.SandboxVolume.cache_mode:type_name -> fastpath.v2.VolumeCacheMode
+	23, // 7: fastpath.v2.SandboxVolume.mounts:type_name -> fastpath.v2.SandboxVolumeMount
+	17, // 8: fastpath.v2.SandboxInfo.identity:type_name -> fastpath.v2.SandboxIdentity
+	18, // 9: fastpath.v2.SandboxInfo.runtime:type_name -> fastpath.v2.RuntimeInfo
+	19, // 10: fastpath.v2.SandboxInfo.data_plane:type_name -> fastpath.v2.DataPlaneInfo
+	20, // 11: fastpath.v2.SandboxInfo.infra_components:type_name -> fastpath.v2.InfraComponentInfo
+	21, // 12: fastpath.v2.SandboxInfo.action_bindings:type_name -> fastpath.v2.ActionBindingInfo
+	2,  // 13: fastpath.v2.SandboxInfo.state:type_name -> fastpath.v2.SandboxState
+	26, // 14: fastpath.v2.SandboxInfo.checkpoint:type_name -> fastpath.v2.CheckpointInfo
+	52, // 15: fastpath.v2.SandboxInfo.resources:type_name -> fastpath.v2.SandboxResourceRequirements
+	22, // 16: fastpath.v2.SandboxInfo.paused_retention:type_name -> fastpath.v2.PausedRetentionPolicy
+	24, // 17: fastpath.v2.SandboxInfo.volumes:type_name -> fastpath.v2.SandboxVolume
+	9,  // 18: fastpath.v2.CheckpointInfo.publish_state:type_name -> fastpath.v2.CheckpointPublishState
+	74, // 19: fastpath.v2.CreateSandboxRequest.envs:type_name -> fastpath.v2.CreateSandboxRequest.EnvsEntry
+	75, // 20: fastpath.v2.CreateSandboxRequest.metadata:type_name -> fastpath.v2.CreateSandboxRequest.MetadataEntry
+	0,  // 21: fastpath.v2.CreateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
+	27, // 22: fastpath.v2.CreateSandboxRequest.action_bindings:type_name -> fastpath.v2.ActionBinding
+	10, // 23: fastpath.v2.CreateSandboxRequest.completion:type_name -> fastpath.v2.CreateCompletion
+	52, // 24: fastpath.v2.CreateSandboxRequest.resources:type_name -> fastpath.v2.SandboxResourceRequirements
+	22, // 25: fastpath.v2.CreateSandboxRequest.paused_retention:type_name -> fastpath.v2.PausedRetentionPolicy
+	24, // 26: fastpath.v2.CreateSandboxRequest.volumes:type_name -> fastpath.v2.SandboxVolume
+	28, // 27: fastpath.v2.CreateRootfsSandboxRequest.create:type_name -> fastpath.v2.CreateSandboxRequest
+	29, // 28: fastpath.v2.CreateRootfsSandboxRequest.artifact:type_name -> fastpath.v2.RootfsArtifactSource
+	51, // 29: fastpath.v2.CreateRootfsSandboxRequest.source_limits:type_name -> fastpath.v2.ComputeResourceProfile
+	25, // 30: fastpath.v2.CreateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	10, // 31: fastpath.v2.CreateSandboxResponse.completion:type_name -> fastpath.v2.CreateCompletion
+	16, // 32: fastpath.v2.GetSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	25, // 33: fastpath.v2.GetSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	17, // 34: fastpath.v2.SandboxSummary.identity:type_name -> fastpath.v2.SandboxIdentity
+	76, // 35: fastpath.v2.ListSandboxesRequest.metadata:type_name -> fastpath.v2.ListSandboxesRequest.MetadataEntry
+	34, // 36: fastpath.v2.ListSandboxesResponse.items:type_name -> fastpath.v2.SandboxSummary
+	16, // 37: fastpath.v2.DeleteRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	27, // 38: fastpath.v2.ReplaceActionBindings.items:type_name -> fastpath.v2.ActionBinding
+	16, // 39: fastpath.v2.UpdateSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	0,  // 40: fastpath.v2.UpdateSandboxRequest.failure_policy:type_name -> fastpath.v2.FailurePolicy
+	39, // 41: fastpath.v2.UpdateSandboxRequest.action_bindings:type_name -> fastpath.v2.ReplaceActionBindings
+	77, // 42: fastpath.v2.UpdateSandboxRequest.metadata_upsert:type_name -> fastpath.v2.UpdateSandboxRequest.MetadataUpsertEntry
+	17, // 43: fastpath.v2.UpdateSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxIdentity
+	25, // 44: fastpath.v2.SandboxDiagnosticsResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	43, // 45: fastpath.v2.SandboxDiagnosticsResponse.events:type_name -> fastpath.v2.SandboxDiagnosticEvent
+	16, // 46: fastpath.v2.ResolveEndpointRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	45, // 47: fastpath.v2.ResolveEndpointRequest.target:type_name -> fastpath.v2.EndpointTarget
+	11, // 48: fastpath.v2.ResolveEndpointRequest.access_mode:type_name -> fastpath.v2.EndpointAccessMode
+	47, // 49: fastpath.v2.ResolveEndpointResponse.endpoint:type_name -> fastpath.v2.ResolvedEndpoint
+	78, // 50: fastpath.v2.ResolveEndpointResponse.required_headers:type_name -> fastpath.v2.ResolveEndpointResponse.RequiredHeadersEntry
+	51, // 51: fastpath.v2.SandboxResourceRequirements.limits:type_name -> fastpath.v2.ComputeResourceProfile
+	12, // 52: fastpath.v2.SandboxResourceProfileInfo.mode:type_name -> fastpath.v2.SandboxResourceMode
+	51, // 53: fastpath.v2.SandboxResourceProfileInfo.requests:type_name -> fastpath.v2.ComputeResourceProfile
+	51, // 54: fastpath.v2.SandboxResourceProfileInfo.limits:type_name -> fastpath.v2.ComputeResourceProfile
+	51, // 55: fastpath.v2.SandboxResourceProfileInfo.overcommit_ratio:type_name -> fastpath.v2.ComputeResourceProfile
+	49, // 56: fastpath.v2.PoolInfo.components:type_name -> fastpath.v2.ComponentCapability
+	50, // 57: fastpath.v2.PoolInfo.warm_images:type_name -> fastpath.v2.WarmImageInfo
+	53, // 58: fastpath.v2.PoolInfo.sandbox_resource_profile:type_name -> fastpath.v2.SandboxResourceProfileInfo
+	54, // 59: fastpath.v2.ListPoolsResponse.items:type_name -> fastpath.v2.PoolInfo
+	16, // 60: fastpath.v2.CreateSandboxSnapshotRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	79, // 61: fastpath.v2.CreateSandboxSnapshotRequest.metadata:type_name -> fastpath.v2.CreateSandboxSnapshotRequest.MetadataEntry
+	14, // 62: fastpath.v2.CreateSandboxSnapshotRequest.mode:type_name -> fastpath.v2.SnapshotMode
+	17, // 63: fastpath.v2.SandboxSnapshotInfo.identity:type_name -> fastpath.v2.SandboxIdentity
+	13, // 64: fastpath.v2.SandboxSnapshotInfo.phase:type_name -> fastpath.v2.SnapshotPhase
+	14, // 65: fastpath.v2.SandboxSnapshotInfo.mode:type_name -> fastpath.v2.SnapshotMode
+	59, // 66: fastpath.v2.CreateSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
+	15, // 67: fastpath.v2.GetSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.NamespacedName
+	59, // 68: fastpath.v2.GetSandboxSnapshotResponse.snapshot:type_name -> fastpath.v2.SandboxSnapshotInfo
+	16, // 69: fastpath.v2.DeleteSandboxSnapshotRequest.snapshot:type_name -> fastpath.v2.SandboxReference
+	16, // 70: fastpath.v2.PauseSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	25, // 71: fastpath.v2.PauseSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	16, // 72: fastpath.v2.ResumeSandboxRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	25, // 73: fastpath.v2.ResumeSandboxResponse.sandbox:type_name -> fastpath.v2.SandboxInfo
+	16, // 74: fastpath.v2.InvokeHandlerActionRequest.sandbox:type_name -> fastpath.v2.SandboxReference
+	72, // 75: fastpath.v2.InvokeHandlerActionResponse.result:type_name -> fastpath.v2.HandlerActionResult
+	30, // 76: fastpath.v2.FastPathService.CreateRootfsSandbox:input_type -> fastpath.v2.CreateRootfsSandboxRequest
+	28, // 77: fastpath.v2.FastPathService.CreateSandbox:input_type -> fastpath.v2.CreateSandboxRequest
+	37, // 78: fastpath.v2.FastPathService.DeleteSandbox:input_type -> fastpath.v2.DeleteRequest
+	40, // 79: fastpath.v2.FastPathService.UpdateSandbox:input_type -> fastpath.v2.UpdateSandboxRequest
+	35, // 80: fastpath.v2.FastPathService.ListSandboxes:input_type -> fastpath.v2.ListSandboxesRequest
+	32, // 81: fastpath.v2.FastPathService.GetSandbox:input_type -> fastpath.v2.GetSandboxRequest
+	42, // 82: fastpath.v2.FastPathService.GetSandboxDiagnostics:input_type -> fastpath.v2.SandboxDiagnosticsRequest
+	46, // 83: fastpath.v2.FastPathService.ResolveEndpoint:input_type -> fastpath.v2.ResolveEndpointRequest
+	55, // 84: fastpath.v2.FastPathService.GetPool:input_type -> fastpath.v2.GetPoolRequest
+	56, // 85: fastpath.v2.FastPathService.ListPools:input_type -> fastpath.v2.ListPoolsRequest
+	58, // 86: fastpath.v2.FastPathService.CreateSandboxSnapshot:input_type -> fastpath.v2.CreateSandboxSnapshotRequest
+	61, // 87: fastpath.v2.FastPathService.GetSandboxSnapshot:input_type -> fastpath.v2.GetSandboxSnapshotRequest
+	63, // 88: fastpath.v2.FastPathService.DeleteSandboxSnapshot:input_type -> fastpath.v2.DeleteSandboxSnapshotRequest
+	65, // 89: fastpath.v2.FastPathService.DeleteSnapshotManifest:input_type -> fastpath.v2.DeleteSnapshotManifestRequest
+	67, // 90: fastpath.v2.FastPathService.PauseSandbox:input_type -> fastpath.v2.PauseSandboxRequest
+	69, // 91: fastpath.v2.FastPathService.ResumeSandbox:input_type -> fastpath.v2.ResumeSandboxRequest
+	71, // 92: fastpath.v2.FastPathService.InvokeHandlerAction:input_type -> fastpath.v2.InvokeHandlerActionRequest
+	31, // 93: fastpath.v2.FastPathService.CreateRootfsSandbox:output_type -> fastpath.v2.CreateSandboxResponse
+	31, // 94: fastpath.v2.FastPathService.CreateSandbox:output_type -> fastpath.v2.CreateSandboxResponse
+	38, // 95: fastpath.v2.FastPathService.DeleteSandbox:output_type -> fastpath.v2.DeleteResponse
+	41, // 96: fastpath.v2.FastPathService.UpdateSandbox:output_type -> fastpath.v2.UpdateSandboxResponse
+	36, // 97: fastpath.v2.FastPathService.ListSandboxes:output_type -> fastpath.v2.ListSandboxesResponse
+	33, // 98: fastpath.v2.FastPathService.GetSandbox:output_type -> fastpath.v2.GetSandboxResponse
+	44, // 99: fastpath.v2.FastPathService.GetSandboxDiagnostics:output_type -> fastpath.v2.SandboxDiagnosticsResponse
+	48, // 100: fastpath.v2.FastPathService.ResolveEndpoint:output_type -> fastpath.v2.ResolveEndpointResponse
+	54, // 101: fastpath.v2.FastPathService.GetPool:output_type -> fastpath.v2.PoolInfo
+	57, // 102: fastpath.v2.FastPathService.ListPools:output_type -> fastpath.v2.ListPoolsResponse
+	60, // 103: fastpath.v2.FastPathService.CreateSandboxSnapshot:output_type -> fastpath.v2.CreateSandboxSnapshotResponse
+	62, // 104: fastpath.v2.FastPathService.GetSandboxSnapshot:output_type -> fastpath.v2.GetSandboxSnapshotResponse
+	64, // 105: fastpath.v2.FastPathService.DeleteSandboxSnapshot:output_type -> fastpath.v2.DeleteSandboxSnapshotResponse
+	66, // 106: fastpath.v2.FastPathService.DeleteSnapshotManifest:output_type -> fastpath.v2.DeleteSnapshotManifestResponse
+	68, // 107: fastpath.v2.FastPathService.PauseSandbox:output_type -> fastpath.v2.PauseSandboxResponse
+	70, // 108: fastpath.v2.FastPathService.ResumeSandbox:output_type -> fastpath.v2.ResumeSandboxResponse
+	73, // 109: fastpath.v2.FastPathService.InvokeHandlerAction:output_type -> fastpath.v2.InvokeHandlerActionResponse
+	93, // [93:110] is the sub-list for method output_type
+	76, // [76:93] is the sub-list for method input_type
+	76, // [76:76] is the sub-list for extension type_name
+	76, // [76:76] is the sub-list for extension extendee
+	0,  // [0:76] is the sub-list for field type_name
 }
 
 func init() { file_api_proto_v2_fastpath_proto_init() }
@@ -5413,31 +5760,31 @@ func file_api_proto_v2_fastpath_proto_init() {
 	if File_api_proto_v2_fastpath_proto != nil {
 		return
 	}
-	file_api_proto_v2_fastpath_proto_msgTypes[13].OneofWrappers = []any{
+	file_api_proto_v2_fastpath_proto_msgTypes[15].OneofWrappers = []any{
 		(*CreateRootfsSandboxRequest_SnapshotName)(nil),
 		(*CreateRootfsSandboxRequest_TemplateName)(nil),
 		(*CreateRootfsSandboxRequest_Artifact)(nil),
 	}
-	file_api_proto_v2_fastpath_proto_msgTypes[23].OneofWrappers = []any{
+	file_api_proto_v2_fastpath_proto_msgTypes[25].OneofWrappers = []any{
 		(*UpdateSandboxRequest_ExpiresAtUnixSeconds)(nil),
 		(*UpdateSandboxRequest_ResetRevision)(nil),
 		(*UpdateSandboxRequest_FailurePolicy)(nil),
 		(*UpdateSandboxRequest_RecoveryTimeoutSeconds)(nil),
 		(*UpdateSandboxRequest_ActionBindings)(nil),
 	}
-	file_api_proto_v2_fastpath_proto_msgTypes[28].OneofWrappers = []any{
+	file_api_proto_v2_fastpath_proto_msgTypes[30].OneofWrappers = []any{
 		(*EndpointTarget_ComponentName)(nil),
 		(*EndpointTarget_Port)(nil),
 	}
-	file_api_proto_v2_fastpath_proto_msgTypes[41].OneofWrappers = []any{}
-	file_api_proto_v2_fastpath_proto_msgTypes[52].OneofWrappers = []any{}
+	file_api_proto_v2_fastpath_proto_msgTypes[43].OneofWrappers = []any{}
+	file_api_proto_v2_fastpath_proto_msgTypes[54].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_v2_fastpath_proto_rawDesc), len(file_api_proto_v2_fastpath_proto_rawDesc)),
-			NumEnums:      13,
-			NumMessages:   63,
+			NumEnums:      15,
+			NumMessages:   65,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -165,6 +165,58 @@ message PausedRetentionPolicy {
   int64 duration_seconds = 2;
 }
 
+// VolumeCacheMode controls the Firecracker virtio-blk cache policy for an
+// attached persistent volume.
+enum VolumeCacheMode {
+  VOLUME_CACHE_UNSPECIFIED = 0;
+  // "fsb-blk" default: guest/host page-cache coalescing with boundary fdatasync.
+  VOLUME_CACHE_UNSAFE = 1;
+  // "fsb-blk-sync": per-flush durable writes to the backing store.
+  VOLUME_CACHE_WRITEBACK = 2;
+}
+
+// VolumeErrorReason enumerates structured error reason tokens returned on
+// volume-related FastPath RPC errors so callers (such as opensandbox-server)
+// can map them deterministically:
+//   REASON_VOLUME_IN_USE            -> 409 VOLUME::IN_USE
+//   REASON_VOLUME_CAPACITY_MISMATCH -> 400 VOLUME::CAPACITY_MISMATCH
+//   REASON_VOLUME_NOT_FOUND         -> 404 VOLUME::PVC_NOT_FOUND
+enum VolumeErrorReason {
+  VOLUME_ERROR_REASON_UNSPECIFIED = 0;
+  REASON_VOLUME_IN_USE = 1;
+  REASON_VOLUME_CAPACITY_MISMATCH = 2;
+  REASON_VOLUME_NOT_FOUND = 3;
+}
+
+// SandboxVolumeMount maps one directory inside a SandboxVolume onto a guest path.
+message SandboxVolumeMount {
+  // Normalized absolute guest path (e.g. "/mnt/workspace").
+  string mount_path = 1;
+  // Optional relative subdirectory inside the volume.
+  string sub_path = 2;
+  // Per-mount read-only flag.
+  bool read_only = 3;
+}
+
+// SandboxVolume describes one persistent virtio-blk volume attached to a Sandbox.
+message SandboxVolume {
+  // Unique DNS label per Sandbox.
+  string name = 1;
+  // DNS label scoped to Sandbox.namespace.
+  string claim_name = 2;
+  // Initial default UUIDv5 on creation; existing claims use meta.json.fsUuid.
+  string fs_uuid = 3;
+  // Requested capacity in bytes.
+  int64 size_bytes = 4;
+  // Drive-level read-only flag: true => ROX shared reader; false => RWO exclusive writer.
+  bool read_only = 5;
+  bool create_if_not_exists = 6;
+  bool delete_on_termination = 7;
+  VolumeCacheMode cache_mode = 8;
+  // 1..N guest mount targets backed by this drive.
+  repeated SandboxVolumeMount mounts = 9;
+}
+
 message SandboxInfo {
   SandboxIdentity identity = 1;
   int64 applied_generation = 2;
@@ -186,6 +238,8 @@ message SandboxInfo {
   int64 paused_expires_at_unix_seconds = 12;
   // Effective paused retention policy materialized on the Sandbox.
   PausedRetentionPolicy paused_retention = 13;
+  // Persistent virtio-blk volumes attached to the Sandbox.
+  repeated SandboxVolume volumes = 14;
 }
 
 // CheckpointPublishState distinguishes a checkpoint still uploading locally on
@@ -245,6 +299,9 @@ message CreateSandboxRequest {
   // paused_retention configures how long a paused checkpoint stays resumable
   // after each Pause is accepted. Omission materializes the cluster default.
   PausedRetentionPolicy paused_retention = 16;
+  // volumes attaches up to 8 persistent virtio-blk volumes to the Sandbox.
+  // Immutable after creation.
+  repeated SandboxVolume volumes = 17;
 }
 
 // RootfsArtifactSource identifies an immutable RootfsOnly snapshot artifact
