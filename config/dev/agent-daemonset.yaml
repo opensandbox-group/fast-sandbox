@@ -72,7 +72,8 @@ rules:
   # The readiness manager reads the node to diff its labels/condition and
   # patches metadata + the status subresource (the FirecrackerReady
   # condition lives under nodes/status, a separate RBAC resource from
-  # plain nodes).
+  # plain nodes). The cordon observer watches the single node by name, so
+  # a cordon reaches the Fastlets without waiting for the readiness pass.
   verbs: ["get", "list", "watch", "patch"]
 - apiGroups: [""]
   resources: ["pods"]

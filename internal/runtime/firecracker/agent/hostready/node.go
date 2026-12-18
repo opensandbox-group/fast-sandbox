@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/klog/v2"
 )
 
 // The scheduling labels the reconciler manages. They already existed in
@@ -52,6 +55,14 @@ type NodeClient interface {
 	PatchNodeStatus(ctx context.Context, name string, patch []byte) error
 }
 
+// NodeWatcher is the optional watch half of the node API surface. Clients
+// that implement it get an event-driven cordon observer; others fall back
+// to the short-interval GetNode loop. Kept separate from NodeClient so the
+// labels/condition path does not require watch support in every fake.
+type NodeWatcher interface {
+	WatchNode(ctx context.Context, name string) (watch.Interface, error)
+}
+
 // ClientsetNodeClient adapts a client-go clientset.
 type ClientsetNodeClient struct {
 	Clientset kubernetes.Interface
@@ -60,6 +71,15 @@ type ClientsetNodeClient struct {
 // GetNode fetches one node.
 func (c ClientsetNodeClient) GetNode(ctx context.Context, name string) (*corev1.Node, error) {
 	return c.Clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+}
+
+// WatchNode watches exactly one Node (fieldSelector on metadata.name, so
+// the API server filters server-side). The agent's ServiceAccount already
+// carries nodes get/list/watch.
+func (c ClientsetNodeClient) WatchNode(ctx context.Context, name string) (watch.Interface, error) {
+	return c.Clientset.CoreV1().Nodes().Watch(ctx, metav1.ListOptions{
+		FieldSelector: "metadata.name=" + name,
+	})
 }
 
 // PatchNode applies a strategic merge patch to the node metadata.
@@ -78,9 +98,15 @@ func (c ClientsetNodeClient) PatchNodeStatus(ctx context.Context, name string, p
 // NodeReconciler converges one node's labels and condition onto the
 // readiness report. Patches are computed against the observed node, so an
 // unchanged pass is a no-op (the 5-minute recheck does not churn the API).
+// The same GetNode observes spec.unschedulable, so the agent reports a
+// cordon without a second read and without any new RBAC.
 type NodeReconciler struct {
 	client   NodeClient
 	nodeName string
+
+	mu            sync.RWMutex
+	unschedulable bool
+	observed      bool
 }
 
 // NewNodeReconciler builds the reconciler for one node.
@@ -97,6 +123,7 @@ func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, 
 	if err != nil {
 		return fmt.Errorf("get node %s: %w", r.nodeName, err)
 	}
+	r.recordCordon(node.Spec.Unschedulable)
 	if patch := labelPatch(node, report.Ready, cpuTemplate, cpuIdentity, cpuStepping); patch != nil {
 		if err := r.client.PatchNode(ctx, r.nodeName, patch); err != nil {
 			return fmt.Errorf("patch node %s labels: %w", r.nodeName, err)
@@ -108,6 +135,147 @@ func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, 
 		}
 	}
 	return nil
+}
+
+// ObserveCordon reads the Node solely for spec.unschedulable. It runs on a
+// short cadence independent of the full readiness pass, so a cordon fences
+// admission in seconds instead of waiting for the next (minutes-long) pass.
+// A failed read keeps the last observation; the caller does not treat an
+// error as "uncordoned".
+func (r *NodeReconciler) ObserveCordon(ctx context.Context) {
+	node, err := r.client.GetNode(ctx, r.nodeName)
+	if err != nil {
+		klog.V(1).ErrorS(err, "node cordon observation failed; keeping the last state", "node", r.nodeName)
+		return
+	}
+	r.recordCordon(node.Spec.Unschedulable)
+}
+
+// Cordon watch tuning. The watch is event-driven; the resync re-read
+// bounds how long a missed event can survive an API-server restart, and
+// the backoff prevents a hot reconnect loop against a failing API server.
+const (
+	cordonWatchMinBackoff = time.Second
+	cordonWatchMaxBackoff = 30 * time.Second
+	cordonWatchResync     = 10 * time.Minute
+)
+
+// WatchCordon observes spec.unschedulable until the context is canceled.
+// A client that supports watch gets the event-driven path: one Node watch
+// scoped by metadata.name delivers a cordon or uncordon within seconds,
+// and the initial GetNode covers the window before the first watch event
+// (cold start). Clients without watch support (tests, minimal RBAC) keep
+// the short-interval GetNode loop, so the observation degrades to the old
+// behaviour instead of disappearing.
+func (r *NodeReconciler) WatchCordon(ctx context.Context, pollInterval time.Duration) {
+	watcher, ok := r.client.(NodeWatcher)
+	if !ok {
+		r.pollCordon(ctx, pollInterval)
+		return
+	}
+	r.ObserveCordon(ctx)
+	backoff := cordonWatchMinBackoff
+	for ctx.Err() == nil {
+		err := r.watchCordonOnce(ctx, watcher)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			klog.V(1).ErrorS(err, "node cordon watch failed; retrying", "node", r.nodeName, "backoff", backoff)
+			if backoff < cordonWatchMaxBackoff {
+				backoff *= 2
+				if backoff > cordonWatchMaxBackoff {
+					backoff = cordonWatchMaxBackoff
+				}
+			}
+		} else {
+			backoff = cordonWatchMinBackoff
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+	}
+}
+
+// pollCordon is the fallback observer for clients without watch support:
+// one GetNode immediately and then every interval.
+func (r *NodeReconciler) pollCordon(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultCordonWatchInterval
+	}
+	r.ObserveCordon(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.ObserveCordon(ctx)
+		}
+	}
+}
+
+// watchCordonOnce runs one watch session: the initial GetNode establishes
+// the observation, every Node event updates it, and a periodic re-read
+// recovers events missed across API-server restarts. A closed channel, an
+// Error event, or a canceled context ends the session; the caller backs
+// off and reconnects.
+func (r *NodeReconciler) watchCordonOnce(ctx context.Context, watcher NodeWatcher) error {
+	events, err := watcher.WatchNode(ctx, r.nodeName)
+	if err != nil {
+		return err
+	}
+	defer events.Stop()
+	r.ObserveCordon(ctx)
+	resync := time.NewTicker(cordonWatchResync)
+	defer resync.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-resync.C:
+			r.ObserveCordon(ctx)
+		case event, ok := <-events.ResultChan():
+			if !ok {
+				return nil
+			}
+			switch event.Type {
+			case watch.Added, watch.Modified:
+				node, ok := event.Object.(*corev1.Node)
+				if !ok || node.Name != r.nodeName {
+					continue
+				}
+				r.recordCordon(node.Spec.Unschedulable)
+			case watch.Deleted:
+				klog.V(1).InfoS("node deleted; keeping the last cordon observation", "node", r.nodeName)
+			case watch.Error:
+				return fmt.Errorf("node watch error event: %v", event.Object)
+			}
+		}
+	}
+}
+
+// recordCordon stores the cordon observed by the pass. A failed read keeps
+// the previous observation: the agent cannot tell "uncordoned" from "cannot
+// read", and the Fastlet fence must not flap on a transient API error.
+func (r *NodeReconciler) recordCordon(unschedulable bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unschedulable = unschedulable
+	r.observed = true
+}
+
+// Cordoned reports whether the last observed Node carried spec.unschedulable
+// (kubectl cordon), and whether any pass has observed the Node yet. The
+// second value is false while the reconciler has not read the Node, so
+// consumers can tell "not cordoned" from "unknown".
+func (r *NodeReconciler) Cordoned() (bool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.unschedulable, r.observed
 }
 
 // labelPatch returns the metadata patch moving the labels to the desired

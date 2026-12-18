@@ -102,6 +102,9 @@ type backgroundLoopConfig struct {
 	aggregatePodCgroup   bool
 	runtimeCgroups       *podcgroup.RuntimeManager
 	startMemoryReclaimer func(context.Context, *sync.WaitGroup)
+	// nodeCordon reports the node's cordon state observed by the
+	// runtime-agent; nil in local mode (no agent socket).
+	nodeCordon func() (cordoned, observed bool)
 }
 
 type fastletDeps struct {
@@ -309,6 +312,11 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	logger.Info("runtime backend assembled",
 		"runtime", runtimeName, "profileHash", runtimeProfile.ProfileHash,
 		"state", report.State, "capabilities", assembled.Backend.Capabilities.Node.HeartbeatTokens())
+	// The runtime-agent is the Fastlet's only view of the Node (the control
+	// plane is not allowed to read it): the optional probe reports the
+	// cordon (spec.unschedulable) that fences admission on a node under
+	// maintenance. Nil in local mode, which keeps admission unchanged.
+	nodeCordon := assembled.NodeCordonProbe
 
 	proxyControlClient := fastletproxy.NewControlClient(getEnv("FASTLET_PROXY_CONTROL_SOCKET", fastletproxy.DefaultControlSocket))
 	resolvedInfraRevision := ""
@@ -363,6 +371,7 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		aggregatePodCgroup:   runtimeProfile.Driver == runtimecatalog.DriverKindContainerd,
 		runtimeCgroups:       runtimeCgroups,
 		startMemoryReclaimer: startMemoryReclaimer,
+		nodeCordon:           nodeCordon,
 	})
 	cleanups.add("background loops", func() error {
 		cancelRun()
@@ -381,7 +390,7 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 func startFastletBackgroundLoops(ctx context.Context, cfg backgroundLoopConfig) func() {
 	var wg sync.WaitGroup
 	if cfg.resourceAdmission != nil && cfg.resourceAdmission.MemoryAdmission {
-		if err := startResourceAdmissionObserver(ctx, &wg, cfg.sandboxManager, cfg.resourceAdmission, cfg.podUID, cfg.aggregatePodCgroup, cfg.runtimeCgroups); err != nil {
+		if err := startResourceAdmissionObserver(ctx, &wg, cfg.sandboxManager, cfg.resourceAdmission, cfg.podUID, cfg.aggregatePodCgroup, cfg.runtimeCgroups, cfg.nodeCordon); err != nil {
 			klog.ErrorS(err, "Resource admission telemetry is unavailable; admission remains UNKNOWN")
 		}
 	}
@@ -532,6 +541,11 @@ func loadFastletStartupSettings() (fastletStartupSettings, error) {
 	}, nil
 }
 
+// resourceAdmissionCordonRefreshInterval is the background refresh cadence
+// of the node-cordon probe. It runs independently of the memory observer,
+// so the observer's Read never blocks on the agent socket.
+const resourceAdmissionCordonRefreshInterval = time.Second
+
 func startResourceAdmissionObserver(
 	ctx context.Context,
 	wg *sync.WaitGroup,
@@ -540,6 +554,7 @@ func startResourceAdmissionObserver(
 	podUID string,
 	aggregatePodCgroup bool,
 	runtimeCgroups *podcgroup.RuntimeManager,
+	nodeCordon func() (bool, bool),
 ) error {
 	if manager == nil || settings == nil {
 		return errors.New("resource admission manager and settings are required")
@@ -575,6 +590,13 @@ func startResourceAdmissionObserver(
 	if err != nil {
 		return err
 	}
+	// A cordoned node fences admission through the same resource-admission
+	// state the memory verdict uses, so the heartbeat and Create responses
+	// carry NODE_UNSCHEDULABLE without a new channel. The probe is a UDS
+	// round trip, so it is refreshed in the background: the memory verdict
+	// never waits on a slow or wedged agent, and the observer samples the
+	// cached value.
+	reader = fastletresourceadmission.WithCachedNodeFence(ctx, reader, nodeCordon, resourceAdmissionCordonRefreshInterval)
 	observer, err := fastletresourceadmission.NewObserver(reader, manager, config)
 	if err != nil {
 		return err
@@ -725,6 +747,7 @@ func memoryObserverConfigFromEnvironment() (fastletresourceadmission.Config, err
 	}{
 		{"FAST_SANDBOX_MEMORY_HIGH_SAMPLES", &config.HighSamples},
 		{"FAST_SANDBOX_MEMORY_RECOVERY_SAMPLES", &config.RecoverySamples},
+		{"FAST_SANDBOX_NODE_CORDON_BLIND_SAMPLES", &config.CordonBlindSamples},
 	}
 	for _, value := range intValues {
 		parsed, parseErr := strconv.Atoi(getEnv(value.name, strconv.Itoa(*value.target)))
