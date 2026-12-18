@@ -1,0 +1,107 @@
+package fsimage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// ErrLockContended reports that a non-blocking TryLock failed because another
+// open file description or host holds a conflicting lock.
+var ErrLockContended = errors.New("volume file lock contended")
+
+type LockMode int
+
+const (
+	LockShared LockMode = iota + 1
+	LockExclusive
+)
+
+// LockHandle represents an acquired file lock backed by an open file descriptor.
+// Closing or unlocking releases the lock immediately and is idempotent.
+type LockHandle interface {
+	Unlock() error
+}
+
+// Locker abstracts the data-plane file-lock primitive so each VolumeDriver can
+// select one uniform mechanism (F_OFD_SETLK vs flock) across <claimDir>/lock
+// and leases/.ctl.lock.
+type Locker interface {
+	Name() string
+	TryLock(path string, mode LockMode) (LockHandle, error)
+	Lock(ctx context.Context, path string, mode LockMode) (LockHandle, error)
+}
+
+type fdLockHandle struct {
+	once   sync.Once
+	f      *os.File
+	unlock func(*os.File) error
+}
+
+func (h *fdLockHandle) Unlock() error {
+	var err error
+	h.once.Do(func() {
+		if h.f == nil {
+			return
+		}
+		var unlockErr error
+		if h.unlock != nil {
+			unlockErr = h.unlock(h.f)
+		}
+		closeErr := h.f.Close()
+		h.f = nil
+		if unlockErr != nil && closeErr != nil {
+			err = errors.Join(unlockErr, closeErr)
+			return
+		}
+		if unlockErr != nil {
+			err = unlockErr
+			return
+		}
+		err = closeErr
+	})
+	return err
+}
+
+func openLockFile(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
+		return nil, fmt.Errorf("create lock directory for %q: %w", path, err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, filePerm) //nolint:gosec // validated lock path
+	if err != nil {
+		return nil, fmt.Errorf("open lock file %q: %w", path, err)
+	}
+	return f, nil
+}
+
+func pollLock(ctx context.Context, locker Locker, path string, mode LockMode) (LockHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff := 2 * time.Millisecond
+	const maxBackoff = 50 * time.Millisecond
+	for {
+		handle, err := locker.TryLock(path, mode)
+		if err == nil {
+			return handle, nil
+		}
+		if !errors.Is(err, ErrLockContended) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("acquire %s lock %q: %w", locker.Name(), path, ctx.Err())
+		case <-time.After(backoff):
+			if backoff < maxBackoff {
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+			}
+		}
+	}
+}

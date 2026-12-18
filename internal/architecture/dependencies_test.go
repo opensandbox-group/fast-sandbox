@@ -43,6 +43,18 @@ func TestInternalDependencyBoundaries(t *testing.T) {
 			directory: "internal/dataplane/fastletproxy",
 			forbidden: []string{"fast-sandbox/internal/fastlet"},
 		},
+		{
+			name:      "volume contract is implementation neutral",
+			directory: "internal/volume/contract",
+			forbidden: []string{
+				"fast-sandbox/internal/fastlet",
+				"fast-sandbox/internal/runtime",
+				"fast-sandbox/internal/volume/catalog",
+				"fast-sandbox/internal/volume/factory",
+				"fast-sandbox/internal/volume/fsimage",
+				"fast-sandbox/internal/volume/drivers",
+			},
+		},
 	}
 
 	for _, test := range tests {
