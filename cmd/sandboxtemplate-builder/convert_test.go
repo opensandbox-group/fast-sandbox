@@ -613,3 +613,100 @@ func TestRenderGuestInitFlushesNeighboursBeforeReady(t *testing.T) {
 		})
 	}
 }
+
+func TestGuestInitColdBootVolumeBarrier(t *testing.T) {
+	spec := apiv1alpha2.SandboxTemplateSpec{Execd: "docker.io/opensandbox/execd:latest", Entrypoint: []string{"python3", "app.py"}}
+
+	if without := renderGuestInitWithControl(spec, false, "/workspace"); strings.Contains(without, "fsb.vol_init=1") {
+		t.Fatal("volume barrier must not be emitted without guest control")
+	}
+	script := renderGuestInitWithControl(spec, true, "/workspace")
+	cmd := exec.Command("sh", "-n")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sh -n failed: %v: %s", err, out)
+	}
+
+	runIdx := strings.Index(script, "mount -t tmpfs tmpfs /run")
+	ctrlIdx := strings.Index(script, "setsid /usr/local/sbin/fsb-guest-control")
+	bStart := strings.Index(script, `case " $(cat /proc/cmdline`)
+	bLen := strings.Index(script[bStart:], "esac\n")
+	if bStart < 0 || bLen < 0 {
+		t.Fatal("rendered init missing fsb.vol_init=1 barrier")
+	}
+	bEnd := bStart + bLen + len("esac\n")
+	envIdx := strings.Index(script, "[ -f /etc/sandbox-init.env ]")
+	wdIdx := strings.Index(script, "cd '/workspace'")
+	bootIdx := strings.Index(script, "BOOTSTRAP_CMD=")
+	if !(runIdx >= 0 && runIdx < ctrlIdx && ctrlIdx < bStart && bEnd <= envIdx && envIdx < wdIdx && wdIdx < bootIdx) {
+		t.Fatalf("unexpected barrier order: run=%d ctrl=%d barrier=[%d,%d] env=%d wd=%d boot=%d", runIdx, ctrlIdx, bStart, bEnd, envIdx, wdIdx, bootIdx)
+	}
+	snippet := script[bStart:bEnd]
+
+	for _, tc := range []struct {
+		name, cmdline, busybox, sleep, wantCalls, wantErr string
+	}{
+		{name: "no flag fast path", cmdline: "root=/dev/vda rw\n"},
+		{
+			name: "busybox usleep unblocks on ready marker", cmdline: "console=ttyS0 fsb.vol_init=1\n",
+			busybox: "printf '%s\\n' \"$*\" >> \"$CALLS\"; : > \"$READY\"\n", wantCalls: "usleep 20000\n",
+		},
+		{
+			name: "sleep 1 fallback under set -eu", cmdline: "fsb.vol_init=1\n",
+			sleep: "printf '%s\\n' \"$*\" >> \"$CALLS\"; [ \"$1\" = 1 ] || exit 1; : > \"$READY\"\n", wantCalls: "0.02\n1\n",
+		},
+		{
+			name: "timeout emits startup failure", cmdline: "fsb.vol_init=1\n",
+			sleep: "[ \"$1\" = 1 ] || exit 1; exit 0\n", wantErr: "SANDBOX_STARTUP_FAILED volume_mount_timeout",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cmdline, ready, calls := filepath.Join(dir, "cmdline"), filepath.Join(dir, "ready"), filepath.Join(dir, "calls")
+			if err := os.WriteFile(cmdline, []byte(tc.cmdline), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			busyboxPath := filepath.Join(dir, "missing-busybox")
+			if tc.busybox != "" {
+				busyboxPath = filepath.Join(dir, "busybox")
+				if err := os.WriteFile(busyboxPath, []byte("#!/bin/sh\n"+tc.busybox), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pathEnv := "/bin:/usr/bin"
+			if tc.sleep != "" {
+				binDir := filepath.Join(dir, "bin")
+				if err := os.MkdirAll(binDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte("#!/bin/sh\n"+tc.sleep), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				pathEnv = binDir + ":" + pathEnv
+			}
+			run := strings.ReplaceAll(snippet, "/proc/cmdline", shellQuote(cmdline))
+			run = strings.ReplaceAll(run, "/run/fsb-boot-mounts.ready", shellQuote(ready))
+			run = strings.ReplaceAll(run, guestBusyboxPath, shellQuote(busyboxPath))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c := exec.CommandContext(ctx, "/bin/sh", "-eu", "-c", run)
+			c.Env = []string{"PATH=" + pathEnv, "CALLS=" + calls, "READY=" + ready}
+			out, err := c.CombinedOutput()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(string(out), tc.wantErr) {
+					t.Fatalf("expected %q, got err=%v out=%q", tc.wantErr, err, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("barrier failed: %v: %s", err, out)
+			}
+			if tc.wantCalls != "" {
+				got, readErr := os.ReadFile(calls)
+				if readErr != nil || string(got) != tc.wantCalls {
+					t.Fatalf("calls = %q (%v), want %q", got, readErr, tc.wantCalls)
+				}
+			}
+		})
+	}
+}

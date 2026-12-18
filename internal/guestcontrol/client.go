@@ -114,6 +114,35 @@ func (c Client) SetTime(ctx context.Context, request Request, at time.Time) (Res
 	return c.Call(ctx, request)
 }
 
+// MountVolumes sends one mount_volumes request over guest-control.sock.
+// The request only needs Protocol and Epoch; mount_volumes has no rootfs
+// freeze generation identity or lease.
+func (c Client) MountVolumes(ctx context.Context, request Request, volumes []VolumeSpec, expectEntrypointRestart bool) (Response, error) {
+	request.Method = methodMountVolumes
+	request.Volumes = volumes
+	request.ExpectEntrypointRestart = expectEntrypointRestart
+	return c.Call(ctx, request)
+}
+
+// QuiesceVolumes sends one quiesce_volumes request ("freeze", "thaw", or
+// "unmount") over guest-control.sock. A positive lease is permitted only for
+// VolumeQuiesceFreeze; zero uses the guest helper's default 15s lease.
+func (c Client) QuiesceVolumes(ctx context.Context, request Request, action VolumeQuiesceAction, lease time.Duration) (Response, error) {
+	if action != VolumeQuiesceFreeze && lease != 0 {
+		return Response{}, errors.New("lease only allowed on freeze")
+	}
+	if lease < 0 {
+		return Response{}, errors.New("non-negative lease required")
+	}
+	if lease > 0 && lease < time.Millisecond {
+		return Response{}, errors.New("lease must be at least 1ms")
+	}
+	request.Method = methodQuiesceVolumes
+	request.QuiesceAction = action
+	request.LeaseMillis = lease.Milliseconds()
+	return c.Call(ctx, request)
+}
+
 // FreezeAndWait sends freeze once, then polls until the ioctl completes.
 // Any error leaves the outcome uncertain: callers must invoke ThawAndWait with the same identity and a fresh, bounded recovery context.
 // The VM must remain running throughout this operation.

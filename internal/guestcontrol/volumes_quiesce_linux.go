@@ -1,0 +1,304 @@
+//go:build linux && (amd64 || arm64)
+
+package guestcontrol
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func (v *volumeState) quiesceVolumes(action VolumeQuiesceAction, leaseMillis int64) error {
+	switch action {
+	case VolumeQuiesceFreeze:
+		lease := defaultVolumeFreezeLease
+		if leaseMillis < 0 || leaseMillis > maxVolumeFreezeLease.Milliseconds() {
+			return errors.New("invalid lease")
+		}
+		if leaseMillis > 0 {
+			lease = time.Duration(leaseMillis) * time.Millisecond
+		}
+		return v.freezeVolumes(lease)
+	case VolumeQuiesceThaw:
+		if leaseMillis != 0 {
+			return errors.New("lease only allowed on freeze")
+		}
+		return v.thawVolumes()
+	case VolumeQuiesceUnmount:
+		if leaseMillis != 0 {
+			return errors.New("lease only allowed on freeze")
+		}
+		return v.unmountVolumes()
+	default:
+		return fmt.Errorf("unsupported quiesceAction %q", action)
+	}
+}
+
+func (v *volumeState) rehydrateLocked() error {
+	if len(v.fds) > 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(v.env.mountInfoPath)
+	if err != nil {
+		return fmt.Errorf("read mountinfo: %w", err)
+	}
+	seen := make(map[string]struct{})
+	rehydrated := make(map[string]*volumeHandle)
+	for _, entry := range parseMountInfo(raw) {
+		if entry.fsType != ext4FSType || !isVolumeBlockDevice(entry.source) {
+			continue
+		}
+		if _, dup := seen[entry.source]; dup {
+			continue
+		}
+		seen[entry.source] = struct{}{}
+		fd, openErr := v.env.openDirFD(hostPathUnderRoot(v.env.guestRoot, entry.mountPoint))
+		if openErr != nil {
+			for _, h := range rehydrated {
+				_ = v.env.closeFD(h.fd)
+			}
+			return fmt.Errorf("reopen volume %s (%s): %w", entry.source, entry.mountPoint, openErr)
+		}
+		key := entry.source
+		if uuid, err := readExt4SuperblockUUID(filepath.Join(v.env.devDir, filepath.Base(entry.source))); err == nil {
+			key = uuid
+		}
+		rehydrated[key] = &volumeHandle{fd: fd, devPath: entry.source, readOnly: hasMountOpt(entry.superOpts, "ro"), fromTier2: true}
+	}
+	for k, h := range rehydrated {
+		v.fds[k] = h
+	}
+	return nil
+}
+
+func (v *volumeState) cancelFreezeTimerLocked() {
+	if v.freezeTimer != nil {
+		v.freezeTimer.Stop()
+		v.freezeTimer = nil
+	}
+	v.freezeGen++
+}
+
+func (v *volumeState) sortedKeysLocked() []string {
+	keys := make([]string, 0, len(v.fds))
+	for k := range v.fds {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (v *volumeState) freezeVolumes(lease time.Duration) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.rehydrateLocked(); err != nil {
+		return err
+	}
+	var newlyFrozen []*volumeHandle
+	hasFrozen := false
+	for _, k := range v.sortedKeysLocked() {
+		h := v.fds[k]
+		if h.readOnly {
+			continue
+		}
+		if h.frozen {
+			hasFrozen = true
+			continue
+		}
+		if err := v.env.ioctlInt(h.fd, fsFreeze, 0); err != nil {
+			for i := len(newlyFrozen) - 1; i >= 0; i-- {
+				_ = v.env.ioctlInt(newlyFrozen[i].fd, fsThaw, 0)
+				newlyFrozen[i].frozen = false
+			}
+			return fmt.Errorf("freeze volume %s: %w", k, err)
+		}
+		h.frozen = true
+		newlyFrozen = append(newlyFrozen, h)
+		hasFrozen = true
+	}
+	if hasFrozen {
+		v.cancelFreezeTimerLocked()
+		gen := v.freezeGen
+		v.freezeTimer = time.AfterFunc(lease, func() { v.autoThaw(gen) })
+	}
+	return nil
+}
+
+func (v *volumeState) autoThaw(gen uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.freezeGen != gen {
+		return
+	}
+	for _, k := range v.sortedKeysLocked() {
+		if h := v.fds[k]; h.frozen {
+			_ = v.env.ioctlInt(h.fd, fsThaw, 0)
+			h.frozen = false
+		}
+	}
+	v.freezeTimer = nil
+}
+
+func (v *volumeState) thawVolumes() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.cancelFreezeTimerLocked()
+	if err := v.rehydrateLocked(); err != nil {
+		return err
+	}
+	var errs []error
+	for _, k := range v.sortedKeysLocked() {
+		h := v.fds[k]
+		if h.readOnly {
+			continue
+		}
+		if err := v.env.ioctlInt(h.fd, fsThaw, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+			errs = append(errs, fmt.Errorf("thaw volume %s: %w", k, err))
+			continue
+		}
+		h.frozen = false
+	}
+	return errors.Join(errs...)
+}
+
+func (v *volumeState) unmountVolumes() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.cancelFreezeTimerLocked()
+	if err := v.rehydrateLocked(); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(v.env.mountInfoPath)
+	if err != nil {
+		return fmt.Errorf("read mountinfo: %w", err)
+	}
+	byDev, errs := v.syncWritableLocked()
+	errs = append(errs, v.detachTier2MountsLocked(collectTier2Mounts(parseMountInfo(raw)), byDev)...)
+	for k, h := range v.fds {
+		if h.fd >= 0 {
+			_ = v.env.closeFD(h.fd)
+		}
+		delete(v.fds, k)
+	}
+	return errors.Join(errs...)
+}
+
+func (v *volumeState) syncWritableLocked() (map[string]*volumeHandle, []error) {
+	var errs []error
+	byDev := make(map[string]*volumeHandle, len(v.fds))
+	for _, k := range v.sortedKeysLocked() {
+		h := v.fds[k]
+		byDev[filepath.Base(h.devPath)] = h
+		if !h.readOnly {
+			// Best-effort thaw before syncfs for known-frozen handles and
+			// restart-rehydrated handles (whose kernel freeze state is unknown)
+			// so syncfs cannot block indefinitely on a frozen superblock.
+			thawFailed := false
+			if h.frozen || h.fromTier2 {
+				if err := v.env.ioctlInt(h.fd, fsThaw, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+					errs = append(errs, fmt.Errorf("thaw volume %s before unmount: %w", k, err))
+					thawFailed = true
+				} else {
+					h.frozen = false
+				}
+			}
+			if !thawFailed {
+				if err := v.env.syncFS(h.fd); err != nil {
+					errs = append(errs, fmt.Errorf("syncfs volume %s: %w", k, err))
+				}
+			}
+		}
+		// Release handles reopened directly from Tier-2 after helper restart so they
+		// do not self-trigger EBUSY on clean unmount.
+		if h.fromTier2 {
+			_ = v.env.closeFD(h.fd)
+			h.fd = -1
+		}
+	}
+	return byDev, errs
+}
+
+func (v *volumeState) detachTier2MountsLocked(mounts []mountInfoEntry, byDev map[string]*volumeHandle) []error {
+	var errs []error
+	frozenBusy := make(map[string]bool)
+	for _, m := range mounts {
+		target := hostPathUnderRoot(v.env.guestRoot, m.mountPoint)
+		err := v.env.unmount(target, 0)
+		if err == nil || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if !errors.Is(err, unix.EBUSY) {
+			errs = append(errs, fmt.Errorf("unmount %s: %w", m.mountPoint, err))
+			continue
+		}
+		if !frozenBusy[m.source] {
+			if fErr := v.freezeBusyLocked(byDev[filepath.Base(m.source)], m, target); fErr != nil {
+				errs = append(errs, fErr)
+			}
+			frozenBusy[m.source] = true
+		}
+		if dErr := v.env.unmount(target, unix.MNT_DETACH); dErr != nil && !errors.Is(dErr, unix.EINVAL) && !errors.Is(dErr, unix.ENOENT) {
+			errs = append(errs, fmt.Errorf("detach busy mount %s: %w", m.mountPoint, dErr))
+		}
+	}
+	return errs
+}
+
+func (v *volumeState) freezeBusyLocked(h *volumeHandle, m mountInfoEntry, target string) error {
+	isRO := hasMountOpt(m.superOpts, "ro")
+	if h != nil {
+		isRO = h.readOnly
+	}
+	if isRO {
+		return nil
+	}
+	if h != nil && h.fd >= 0 {
+		if err := v.env.ioctlInt(h.fd, fsFreeze, 0); err != nil {
+			return fmt.Errorf("freeze busy volume %s: %w", m.source, err)
+		}
+		return nil
+	}
+	fd, err := v.env.openDirFD(target)
+	if err != nil {
+		return fmt.Errorf("reopen busy volume %s for freeze: %w", m.mountPoint, err)
+	}
+	defer func() { _ = v.env.closeFD(fd) }()
+	if err := v.env.ioctlInt(fd, fsFreeze, 0); err != nil {
+		return fmt.Errorf("freeze busy volume %s: %w", m.source, err)
+	}
+	return nil
+}
+
+func collectTier2Mounts(entries []mountInfoEntry) []mountInfoEntry {
+	seen := make(map[string]struct{})
+	var mounts []mountInfoEntry
+	for _, e := range entries {
+		if e.fsType != ext4FSType || !isVolumeBlockDevice(e.source) {
+			continue
+		}
+		if e.mountPoint == volumeStagingBase || strings.HasPrefix(e.mountPoint, volumeStagingBase+"/") {
+			continue
+		}
+		if _, dup := seen[e.mountPoint]; !dup {
+			seen[e.mountPoint] = struct{}{}
+			mounts = append(mounts, e)
+		}
+	}
+	sort.Slice(mounts, func(i, j int) bool {
+		di, dj := strings.Count(mounts[i].mountPoint, "/"), strings.Count(mounts[j].mountPoint, "/")
+		if di != dj {
+			return di > dj
+		}
+		if len(mounts[i].mountPoint) != len(mounts[j].mountPoint) {
+			return len(mounts[i].mountPoint) > len(mounts[j].mountPoint)
+		}
+		return mounts[i].mountPoint > mounts[j].mountPoint
+	})
+	return mounts
+}

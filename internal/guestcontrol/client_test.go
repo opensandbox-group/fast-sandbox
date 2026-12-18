@@ -334,3 +334,58 @@ func TestRootFilesystemProbeSupportsRestoredGeneration(t *testing.T) {
 		})
 	}
 }
+
+func TestClientVolumeMethodsValidationAndRoundTrip(t *testing.T) {
+	c := Client{SocketPath: "/nonexistent.sock", Port: 1234, Timeout: time.Second}
+	baseReq := Request{Protocol: Protocol, Epoch: "ep-1"}
+	for _, tc := range []struct {
+		name   string
+		action VolumeQuiesceAction
+		lease  time.Duration
+	}{
+		{name: "thaw rejects lease", action: VolumeQuiesceThaw, lease: time.Second},
+		{name: "unmount rejects lease", action: VolumeQuiesceUnmount, lease: time.Second},
+		{name: "negative lease", action: VolumeQuiesceFreeze, lease: -time.Second},
+		{name: "sub-millisecond lease", action: VolumeQuiesceFreeze, lease: 500 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := c.QuiesceVolumes(t.Context(), baseReq, tc.action, tc.lease); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+
+	// Verify exact wire encoding for both MountVolumes and QuiesceVolumes across platforms.
+	var gotMount Request
+	mountSock := scriptedSocket(t, func(conn net.Conn) {
+		r := bufio.NewReader(conn)
+		_, _ = r.ReadString('\n')
+		_, _ = conn.Write([]byte("OK 999\n"))
+		line, _ := r.ReadBytes('\n')
+		_ = json.Unmarshal(line, &gotMount)
+		_, _ = conn.Write([]byte(`{"protocol":"fsb-freeze-v1","epoch":"ep-1"}` + "\n"))
+	})
+	vols := []VolumeSpec{{FSUUID: "11111111-2222-5333-8444-555555555555", Mounts: []VolumeMountTarget{{MountPath: "/mnt/work", SubPath: "app"}}}}
+	if _, err := (Client{SocketPath: mountSock, Port: 1234, Timeout: time.Second}).MountVolumes(t.Context(), baseReq, vols, true); err != nil {
+		t.Fatalf("MountVolumes round trip: %v", err)
+	}
+	if gotMount.Method != methodMountVolumes || !gotMount.ExpectEntrypointRestart || len(gotMount.Volumes) != 1 || gotMount.Volumes[0].Mounts[0].SubPath != "app" {
+		t.Fatalf("unexpected mount wire request: %+v", gotMount)
+	}
+
+	var gotQuiesce Request
+	quiesceSock := scriptedSocket(t, func(conn net.Conn) {
+		r := bufio.NewReader(conn)
+		_, _ = r.ReadString('\n')
+		_, _ = conn.Write([]byte("OK 999\n"))
+		line, _ := r.ReadBytes('\n')
+		_ = json.Unmarshal(line, &gotQuiesce)
+		_, _ = conn.Write([]byte(`{"protocol":"fsb-freeze-v1","epoch":"ep-1"}` + "\n"))
+	})
+	if _, err := (Client{SocketPath: quiesceSock, Port: 1234, Timeout: time.Second}).QuiesceVolumes(t.Context(), baseReq, VolumeQuiesceFreeze, 5*time.Second); err != nil {
+		t.Fatalf("QuiesceVolumes round trip: %v", err)
+	}
+	if gotQuiesce.Method != methodQuiesceVolumes || gotQuiesce.QuiesceAction != VolumeQuiesceFreeze || gotQuiesce.LeaseMillis != 5000 {
+		t.Fatalf("unexpected quiesce wire request: %+v", gotQuiesce)
+	}
+}
