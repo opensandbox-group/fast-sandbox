@@ -234,20 +234,36 @@ func (s *Server) CreateSandboxSnapshot(ctx context.Context, request *fastpathv2.
 // degrades to last-writer-wins at publish time rather than breaking
 // correctness of a single snapshot.
 func (s *Server) checkSnapshotReentrancy(ctx context.Context, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
-	reader := s.K8sClient
 	if s.RouteCache != nil {
-		reader = s.RouteCache
+		// Both fences must see the same cluster-wide cache view: a source
+		// hold can start before a template hold on a different Sandbox ends.
+		var list apiv1alpha2.SandboxSnapshotList
+		err := s.RouteCache.List(ctx, &list, client.MatchingFields{reconciler.SnapshotNonTerminalIndex: "true"})
+		if err == nil {
+			return snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey)
+		}
+		klog.FromContext(ctx).V(4).Info("Snapshot conflict index lookup failed; scanning snapshots", "err", err)
+	}
+	return s.checkSnapshotReentrancyUnfiltered(ctx, sandbox, templateName, selfKey)
+}
+
+func (s *Server) checkSnapshotReentrancyUnfiltered(ctx context.Context, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
+	if s.RouteCache != nil {
+		var list apiv1alpha2.SandboxSnapshotList
+		if err := s.RouteCache.List(ctx, &list); err == nil {
+			return snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey)
+		}
 	}
 	var list apiv1alpha2.SandboxSnapshotList
-	err := reader.List(ctx, &list)
-	if err != nil && reader != s.K8sClient {
-		err = s.K8sClient.List(ctx, &list)
-	}
-	if err != nil {
+	if err := s.K8sClient.List(ctx, &list); err != nil {
 		return grpcKubernetesError(err)
 	}
-	for index := range list.Items {
-		item := &list.Items[index]
+	return snapshotReentrancyConflict(list.Items, sandbox, templateName, selfKey)
+}
+
+func snapshotReentrancyConflict(items []apiv1alpha2.SandboxSnapshot, sandbox *apiv1alpha2.Sandbox, templateName, selfKey string) error {
+	for index := range items {
+		item := &items[index]
 		if snapshotSelfKey(item.Namespace, item.Name) == selfKey || item.Status.Phase.Terminal() {
 			continue
 		}

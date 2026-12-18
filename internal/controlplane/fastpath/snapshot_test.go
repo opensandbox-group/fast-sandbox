@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -39,6 +40,8 @@ func newSnapshotServer(t *testing.T) (*Server, *countingUIDClient, *fastpathFast
 	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
 	baseClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotManifestRefIndex, reconciler.SnapshotManifestRefIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotNonTerminalIndex, reconciler.SnapshotNonTerminalIndexValues).
+		WithIndex(&apiv1alpha2.SandboxSnapshot{}, reconciler.SnapshotTemplateNameIndex, reconciler.SnapshotTemplateNameIndexValues).
 		WithStatusSubresource(&apiv1alpha2.Sandbox{}, &apiv1alpha2.SandboxSnapshot{}).
 		WithObjects(assignedReadySandbox(t, "sandbox-a", "sandbox-uid-a"), assignedReadySandbox(t, "sandbox-b", "sandbox-uid-b"), assignedReadySandbox(t, "sandbox-c", "sandbox-uid-c")).
 		Build()
@@ -418,6 +421,178 @@ func TestCreateSandboxSnapshotRejectsConflictingReplay(t *testing.T) {
 	require.NoError(t, err)
 	_, err = server.CreateSandboxSnapshot(context.Background(), snapshotCreateRequest("snap-a", "app-v3"))
 	require.Equal(t, codes.AlreadyExists, status.Code(err))
+}
+
+type snapshotListClient struct {
+	client.Client
+	list func(context.Context, client.ObjectList, ...client.ListOption) error
+}
+
+func (c snapshotListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return c.list(ctx, list, opts...)
+}
+
+func TestCreateSandboxSnapshotReentrancyReadPaths(t *testing.T) {
+	const (
+		indexQuery = "cache:status.nonTerminal=true"
+		cacheList  = "cache:"
+		directList = "direct:"
+	)
+	readErr := errors.New("snapshot list failed")
+	directErr := apierrors.NewConflict(apiv1alpha2.GroupVersion.WithResource("sandboxsnapshots").GroupResource(), "", errors.New("direct list conflict"))
+	source := apiv1alpha2.SandboxRef{Namespace: "default", Name: "sandbox-a", UID: "sandbox-uid-a"}
+	sourceHolder := reentrancySnapshot("other", "source-holder", source, "app-v2", apiv1alpha2.SandboxSnapshotPhasePending)
+	templateHolder := reentrancySnapshot("other", "template-holder", apiv1alpha2.SandboxRef{Namespace: "other", Name: "sandbox-x", UID: "uid-x"}, "app-v2", apiv1alpha2.SandboxSnapshotPhasePending)
+	tests := []struct {
+		name          string
+		holder        *apiv1alpha2.SandboxSnapshot
+		errors        map[string]error
+		noCache       bool
+		noUID         bool
+		emptyTemplate bool
+		calls         []string
+		code          codes.Code
+		message       string
+	}{
+		{name: "index miss", calls: []string{indexQuery}},
+		{name: "empty template", emptyTemplate: true, calls: []string{indexQuery}},
+		{name: "source conflict", holder: &sourceHolder, calls: []string{indexQuery}, code: codes.FailedPrecondition, message: "source-holder"},
+		{name: "template conflict", holder: &templateHolder, calls: []string{indexQuery}, code: codes.FailedPrecondition, message: "other/template-holder"},
+		{
+			name: "index error", holder: &sourceHolder, errors: map[string]error{indexQuery: readErr},
+			calls: []string{indexQuery, cacheList}, code: codes.FailedPrecondition, message: "source-holder",
+		},
+		{
+			name: "cache list error", holder: &templateHolder, errors: map[string]error{indexQuery: readErr, cacheList: readErr},
+			calls: []string{indexQuery, cacheList, directList}, code: codes.FailedPrecondition, message: "other/template-holder",
+		},
+		{
+			name: "direct list error", errors: map[string]error{indexQuery: readErr, cacheList: readErr, directList: directErr},
+			calls: []string{indexQuery, cacheList, directList}, code: codes.Aborted, message: directErr.Error(),
+		},
+		{name: "no route cache", noCache: true, calls: []string{directList}},
+		{name: "empty source UID", noUID: true, holder: &sourceHolder, calls: []string{indexQuery}, code: codes.FailedPrecondition, message: "source-holder"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			server, k8sClient, _ := newSnapshotServer(t)
+			request := snapshotCreateRequest("snap-new", "app-v2")
+			if tt.emptyTemplate {
+				setSandboxImage(t, server, "sandbox-a", ocitemplate.Prefix+"r.example/ns/template:base")
+				request.TemplateName = ""
+			}
+			if tt.noUID {
+				var sandbox apiv1alpha2.Sandbox
+				require.NoError(t, k8sClient.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "sandbox-a"}, &sandbox))
+				sandbox.UID = ""
+				require.NoError(t, k8sClient.Client.Update(ctx, &sandbox))
+				request.Sandbox.ExpectedUid = ""
+				request.TemplateName = "another-template"
+			}
+			if tt.holder != nil {
+				holder := tt.holder.DeepCopy()
+				phase := holder.Status.Phase
+				if tt.noUID {
+					holder.Spec.SandboxRef.UID = ""
+				}
+				require.NoError(t, k8sClient.Client.Create(ctx, holder))
+				holder.Status.Phase = phase
+				require.NoError(t, k8sClient.Client.Status().Update(ctx, holder))
+			}
+			var calls []string
+			probe := func(base client.Client, reader string) client.Client {
+				return snapshotListClient{Client: base, list: func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*apiv1alpha2.SandboxSnapshotList); !ok {
+						return base.List(ctx, list, opts...)
+					}
+					options := (&client.ListOptions{}).ApplyOptions(opts)
+					require.Empty(t, options.Namespace)
+					call := reader + ":"
+					if options.FieldSelector != nil {
+						call += options.FieldSelector.String()
+					}
+					calls = append(calls, call)
+					if err := tt.errors[call]; err != nil {
+						return err
+					}
+					return base.List(ctx, list, opts...)
+				}}
+			}
+			server.K8sClient = probe(k8sClient, "direct")
+			if tt.noCache {
+				server.RouteCache = nil
+			} else {
+				server.RouteCache = probe(server.RouteCache, "cache")
+			}
+			_, err := server.CreateSandboxSnapshot(ctx, request)
+			require.Equal(t, tt.calls, calls)
+			require.Equal(t, tt.code, status.Code(err), "%v", err)
+			if tt.code != codes.OK {
+				require.ErrorContains(t, err, tt.message)
+				var snapshot apiv1alpha2.SandboxSnapshot
+				require.True(t, apierrors.IsNotFound(k8sClient.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: request.RequestId}, &snapshot)))
+				creates, _, _, _ := k8sClient.counts()
+				require.Zero(t, creates, "a failed precheck must not attempt to persist intent")
+			}
+		})
+	}
+}
+
+func TestCreateSandboxSnapshotRejectsAlternatingConflictsBeforeIntent(t *testing.T) {
+	ctx := t.Context()
+	server, k8sClient, fastlet := newSnapshotServer(t)
+	fastlet.snapshotErr = &fastletapi.FastletError{Code: fastletapi.ErrorSnapshotInProgress, Message: "busy"}
+	request := snapshotCreateRequest("snap-new", "app-v2")
+	key := client.ObjectKey{Namespace: "default", Name: request.RequestId}
+
+	base := k8sClient.Client
+	var sandbox apiv1alpha2.Sandbox
+	require.NoError(t, base.Get(ctx, client.ObjectKey{Namespace: "default", Name: "sandbox-a"}, &sandbox))
+	templateHolder := reentrancySnapshot("other", "template-holder", apiv1alpha2.SandboxRef{
+		Namespace: "other", Name: "sandbox-x", UID: "uid-x",
+	}, request.TemplateName, apiv1alpha2.SandboxSnapshotPhasePublishing)
+	sourceHolder := reentrancySnapshot("default", "source-holder", apiv1alpha2.SandboxRef{
+		Namespace: sandbox.Namespace, Name: sandbox.Name, UID: sandbox.UID,
+	}, "another-template", apiv1alpha2.SandboxSnapshotPhaseCreating)
+	put := func(snapshot *apiv1alpha2.SandboxSnapshot) {
+		phase := snapshot.Status.Phase
+		require.NoError(t, base.Create(ctx, snapshot))
+		snapshot.Status.Phase = phase
+		require.NoError(t, base.Status().Update(ctx, snapshot))
+	}
+	assertFullListRejects := func() {
+		reader := &Server{RouteCache: base}
+		err := reader.checkSnapshotReentrancyUnfiltered(ctx, &sandbox, request.TemplateName, key.String())
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	}
+	put(&templateHolder)
+	assertFullListRejects()
+
+	lists := 0
+	server.RouteCache = snapshotListClient{Client: base, list: func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+		err := base.List(ctx, list, opts...)
+		if _, ok := list.(*apiv1alpha2.SandboxSnapshotList); ok {
+			lists++
+			if lists == 1 {
+				// Overlap the holds so there is a conflict at every read point.
+				put(&sourceHolder)
+				assertFullListRejects()
+				templateHolder.Status.Phase = apiv1alpha2.SandboxSnapshotPhaseSucceeded
+				require.NoError(t, base.Status().Update(ctx, &templateHolder))
+				assertFullListRejects()
+			}
+		}
+		return err
+	}}
+
+	_, err := server.CreateSandboxSnapshot(ctx, request)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	creates, _, _, _ := k8sClient.counts()
+	require.Zero(t, creates, "the precheck must reject before attempting to persist intent")
+	require.Equal(t, 1, lists)
+	require.ErrorContains(t, err, "other/template-holder")
+	require.True(t, apierrors.IsNotFound(base.Get(ctx, key, &apiv1alpha2.SandboxSnapshot{})))
 }
 
 func TestCreateSandboxSnapshotRejectsNotReadySandbox(t *testing.T) {
