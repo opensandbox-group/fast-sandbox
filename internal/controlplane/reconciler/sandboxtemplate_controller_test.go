@@ -1592,6 +1592,7 @@ func TestSandboxTemplateBuildPodMetadata(t *testing.T) {
 				template.Annotations = map[string]string{
 					"example.com/cost-center":                         "research",
 					BuildNodeSelectorAnnotation:                       `{"zone":"a"}`,
+					PCIEnabledAnnotation:                              "true",
 					sandboxTemplateManifestRefAnnot:                   "s3://stale/manifest.json",
 					sandboxTemplateArtifactDigestAnn:                  "stale-digest",
 					apiv1alpha2.SandboxTemplateArtifactModeAnnotation: "RootfsOnly",
@@ -1608,8 +1609,12 @@ func TestSandboxTemplateBuildPodMetadata(t *testing.T) {
 			if withMetadata {
 				require.Equal(t, map[string]string{"example.com/cost-center": "research"}, pods[0].Annotations)
 				require.Equal(t, "a", pods[0].Spec.NodeSelector["zone"])
+				pciEnv := builderEnvEntry(&pods[0], builderPCIEnabledEnvName)
+				require.NotNil(t, pciEnv)
+				require.Equal(t, "1", pciEnv.Value)
 			} else {
 				require.Empty(t, pods[0].Annotations)
+				require.Nil(t, builderEnvEntry(&pods[0], builderPCIEnabledEnvName))
 			}
 			updated := getSandboxTemplate(t, r, key)
 			require.Equal(t, template.Labels, updated.Labels)
@@ -1751,6 +1756,170 @@ environments:
 			pods := listBuilderPods(t, r, "tenant-a")
 			require.Len(t, pods, 1)
 			require.Equal(t, test.want, pods[0].Spec.NodeSelector)
+		})
+	}
+}
+
+func TestSandboxTemplatePCIEnabledAnnotation(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		format     apiv1alpha2.ArtifactFormat
+		mode       apiv1alpha2.SandboxSnapshotMode
+		publish    string
+		annotation *string
+		wantEnv    bool
+	}{
+		{
+			name:    "native-absent-defaults-to-mmio",
+			format:  apiv1alpha2.ArtifactFormatNative,
+			publish: "s3://bucket/sandbox-images/",
+		},
+		{
+			name:       "native-true-enables-pci",
+			format:     apiv1alpha2.ArtifactFormatNative,
+			publish:    "s3://bucket/sandbox-images/",
+			annotation: ptr("true"),
+			wantEnv:    true,
+		},
+		{
+			name:       "native-rootfs-only-true-enables-pci",
+			format:     apiv1alpha2.ArtifactFormatNative,
+			mode:       apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+			publish:    "s3://bucket/sandbox-images/",
+			annotation: ptr("true"),
+			wantEnv:    true,
+		},
+		{
+			name:       "native-false-keeps-mmio",
+			format:     apiv1alpha2.ArtifactFormatNative,
+			publish:    "s3://bucket/sandbox-images/",
+			annotation: ptr("false"),
+		},
+		{
+			name:    "overlaybd-absent-keeps-mmio",
+			format:  apiv1alpha2.ArtifactFormatOverlayBD,
+			publish: "oci://registry.example.com/templates/alpine",
+		},
+		{
+			name:       "overlaybd-false-keeps-mmio",
+			format:     apiv1alpha2.ArtifactFormatOverlayBD,
+			publish:    "oci://registry.example.com/templates/alpine",
+			annotation: ptr("false"),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "pci-optin")
+			template.Spec.Output.Format = test.format
+			template.Spec.Output.Mode = test.mode
+			template.Spec.Output.Publish = test.publish
+			if test.format == apiv1alpha2.ArtifactFormatOverlayBD {
+				template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "docker-creds"}
+			}
+			if test.annotation != nil {
+				template.Annotations = map[string]string{PCIEnabledAnnotation: *test.annotation}
+			}
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, updated.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			require.NotContains(t, pods[0].Annotations, PCIEnabledAnnotation)
+
+			entry := builderEnvEntry(&pods[0], builderPCIEnabledEnvName)
+			if test.wantEnv {
+				require.NotNil(t, entry)
+				require.Equal(t, "1", entry.Value)
+			} else {
+				require.Nil(t, entry)
+			}
+		})
+	}
+}
+
+func TestSandboxTemplateInvalidPCIEnabledFailsBeforeCreatingPod(t *testing.T) {
+	for _, value := range []string{"yes", "", "1", "0", "True", " true "} {
+		t.Run("value="+value, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "bad-pci")
+			template.Annotations = map[string]string{PCIEnabledAnnotation: value}
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseFailed, updated.Status.Phase)
+			condition := findBuildCondition(t, &updated)
+			require.Equal(t, reasonInvalidPCIEnabled, condition.Reason)
+			require.Equal(t, corev1.ConditionFalse, condition.Status)
+			require.Contains(t, condition.Message, PCIEnabledAnnotation)
+			require.Contains(t, condition.Message, `"true" or "false"`)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Still invalid: stays Failed without a Pod.
+			reconcileOnce(t, r, key)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Fixing the annotation retries the same generation.
+			updated = getSandboxTemplate(t, r, key)
+			updated.Annotations[PCIEnabledAnnotation] = "true"
+			require.NoError(t, r.Update(context.Background(), &updated))
+			reconcileOnce(t, r, key)
+
+			healed := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, healed.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			entry := builderEnvEntry(&pods[0], builderPCIEnabledEnvName)
+			require.NotNil(t, entry)
+			require.Equal(t, "1", entry.Value)
+		})
+	}
+}
+
+func TestSandboxTemplatePCIEnabledRejectedForOverlayBD(t *testing.T) {
+	for _, fix := range []struct {
+		name  string
+		apply func(annotations map[string]string)
+	}{
+		{name: "set-false", apply: func(a map[string]string) { a[PCIEnabledAnnotation] = "false" }},
+		{name: "remove-annotation", apply: func(a map[string]string) { delete(a, PCIEnabledAnnotation) }},
+	} {
+		t.Run(fix.name, func(t *testing.T) {
+			template := newSandboxTemplate("tenant-a", "oci-pci")
+			template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
+			template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
+			template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "docker-creds"}
+			template.Annotations = map[string]string{PCIEnabledAnnotation: "true"}
+
+			r := newSandboxTemplateReconciler(t, template)
+			key := client.ObjectKeyFromObject(template)
+			reconcileOnce(t, r, key)
+
+			updated := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseFailed, updated.Status.Phase)
+			condition := findBuildCondition(t, &updated)
+			require.Equal(t, reasonInvalidPCIEnabled, condition.Reason)
+			require.Equal(t, corev1.ConditionFalse, condition.Status)
+			require.Contains(t, condition.Message, "overlaybd/OCI")
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Still unsupported: stays Failed without a Pod.
+			reconcileOnce(t, r, key)
+			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
+
+			// Fixing the annotation retries the same generation on MMIO.
+			updated = getSandboxTemplate(t, r, key)
+			fix.apply(updated.Annotations)
+			require.NoError(t, r.Update(context.Background(), &updated))
+			reconcileOnce(t, r, key)
+
+			healed := getSandboxTemplate(t, r, key)
+			require.Equal(t, apiv1alpha2.SandboxTemplatePhaseBuilding, healed.Status.Phase)
+			pods := listBuilderPods(t, r, "tenant-a")
+			require.Len(t, pods, 1)
+			require.Nil(t, builderEnvEntry(&pods[0], builderPCIEnabledEnvName))
 		})
 	}
 }
