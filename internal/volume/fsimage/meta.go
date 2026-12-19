@@ -43,7 +43,7 @@ type LeaseRecord struct {
 }
 
 func ReadMeta(path string) (ClaimMeta, error) {
-	raw, err := os.ReadFile(path) //nolint:gosec // validated claim meta path
+	raw, err := readFileNoFollow(path)
 	if err != nil {
 		return ClaimMeta{}, err
 	}
@@ -85,7 +85,7 @@ func WriteMeta(path string, meta ClaimMeta) error {
 }
 
 func ReadLease(path string) (LeaseRecord, error) {
-	raw, err := os.ReadFile(path) //nolint:gosec // validated lease path
+	raw, err := readFileNoFollow(path)
 	if err != nil {
 		return LeaseRecord{}, err
 	}

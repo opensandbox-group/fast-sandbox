@@ -3,6 +3,7 @@ package fsimage
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"os"
 	"os/exec"
@@ -13,6 +14,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 func writeSyntheticExt4(t *testing.T, path string, size int64, incompat, roCompat uint32, magic uint16) {
@@ -265,5 +269,333 @@ func TestFormatAndParseTier(t *testing.T) {
 	_, err := ParseTier("bad")
 	require.Error(t, err)
 	_, err = ParseTier("0Gi")
+	require.Error(t, err)
+}
+
+func newTestStore(t *testing.T, mountPath string, formatErr error) *Store {
+	t.Helper()
+	store, err := NewStore(StoreConfig{
+		DriverKind: "posix",
+		MountPath:  mountPath,
+		NodeName:   "node-a",
+		Locker:     NewOFDLocker(),
+		Provision: ProvisionOptions{
+			FormatExt4: func(_ context.Context, path string, sizeBytes int64) error {
+				if formatErr != nil {
+					return formatErr
+				}
+				writeSyntheticExt4(t, path, sizeBytes, ext4FeatureIncompatCsumSeed, ext4FeatureRoCompatMetaCsum, ext4Magic)
+				return nil
+			},
+			ResizeExt4: func(_ context.Context, path string, sizeBytes int64) error {
+				return os.Truncate(path, sizeBytes)
+			},
+		},
+	})
+	require.NoError(t, err)
+	return store
+}
+
+func testIdentity(uid string) fastletapi.SandboxIdentity {
+	return fastletapi.SandboxIdentity{
+		SandboxUID: uid,
+		Namespace:  "default",
+		Name:       "sbx-" + uid,
+	}
+}
+
+func TestPrepareCleansUpOnInvalidRequestAndProvisionError(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	// Zero size on new claim must fail before creating claimDir.
+	_, err := store.Prepare(ctx, testIdentity("u1"), volumecontract.VolumeRequest{
+		ClaimName:         "zero-size",
+		CreateIfNotExists: true,
+		SizeBytes:         0,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrInvalidVolumeRequest)
+	_, statErr := os.Stat(store.Layout().ClaimDir("default", "zero-size"))
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "invalid Prepare must not create orphan claimDir")
+
+	// Invalid UUID must fail before creating claimDir.
+	_, err = store.Prepare(ctx, testIdentity("u1"), volumecontract.VolumeRequest{
+		ClaimName:         "bad-uuid",
+		CreateIfNotExists: true,
+		SizeBytes:         4 << 20,
+		DefaultFSUUID:     "not-a-uuid",
+	})
+	require.ErrorIs(t, err, volumecontract.ErrInvalidVolumeRequest)
+	_, statErr = os.Stat(store.Layout().ClaimDir("default", "bad-uuid"))
+	assert.True(t, errors.Is(statErr, os.ErrNotExist))
+
+	// Provisioning failure must remove newly created lock/leases/claim directories.
+	boom := errors.New("mkfs boom")
+	failingStore := newTestStore(t, mountPath, boom)
+	defer func() { require.NoError(t, failingStore.Close()) }()
+	_, err = failingStore.Prepare(ctx, testIdentity("u1"), volumecontract.VolumeRequest{
+		ClaimName:         "fail-provision",
+		CreateIfNotExists: true,
+		SizeBytes:         4 << 20,
+	})
+	require.ErrorIs(t, err, boom)
+	_, statErr = os.Stat(failingStore.Layout().ClaimDir("default", "fail-provision"))
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "failed first-time provision must clean up empty claimDir")
+}
+
+func TestReleasePropagatesDiskStatError(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	owner := testIdentity("stat-u1")
+	_, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:         "stat-err",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+
+	// Replace disk.ext4 with a symlink loop so os.Stat returns ELOOP (non-ENOENT).
+	diskPath := store.Layout().ClaimDiskPath("default", "stat-err")
+	require.NoError(t, os.Remove(diskPath))
+	require.NoError(t, os.Symlink(diskPath, diskPath))
+
+	err = store.Release(ctx, owner, "stat-err", volumecontract.ReleaseOptions{})
+	require.Error(t, err, "Release must propagate disk stat errors rather than skipping fdatasync")
+
+	// rw.json must remain intact because Release aborted before dropping the lease.
+	_, statErr := os.Stat(store.Layout().ClaimRWLeasePath("default", "stat-err"))
+	require.NoError(t, statErr)
+}
+
+func TestPrepareConcurrentAutoDeleteDoesNotSplitLockInode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CreateIfNotExists=false leaves no orphan dir", func(t *testing.T) {
+		mountPath := t.TempDir()
+		storeA := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, storeA.Close()) }()
+		storeB := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, storeB.Close()) }()
+
+		ownerA := testIdentity("a")
+		ownerB := testIdentity("b")
+		_, err := storeA.Prepare(ctx, ownerA, volumecontract.VolumeRequest{
+			ClaimName:           "race-claim",
+			SizeBytes:           4 << 20,
+			CreateIfNotExists:   true,
+			DeleteOnTermination: true,
+		})
+		require.NoError(t, err)
+		_, err = storeA.SyncPause(ctx, ownerA, "race-claim")
+		require.NoError(t, err)
+
+		// Hold leases/.ctl.lock to deterministically stage B behind A's Release.
+		ctlLock, err := storeA.Locker().Lock(ctx, storeA.Layout().ClaimLeaseCtlLockPath("default", "race-claim"), LockExclusive)
+		require.NoError(t, err)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, prepErr := storeB.Prepare(ctx, ownerB, volumecontract.VolumeRequest{
+				ClaimName:         "race-claim",
+				CreateIfNotExists: false,
+			})
+			errCh <- prepErr
+		}()
+
+		// Give B time to acquire claimDir/lock and block waiting for ctlLock.
+		time.Sleep(25 * time.Millisecond)
+
+		// Simulate Release autoDelete rename while holding ctlLock.
+		deletingDir := storeA.Layout().ClaimDeletingDir("default", "race-claim", ownerA.SandboxUID)
+		require.NoError(t, os.Rename(storeA.Layout().ClaimDir("default", "race-claim"), deletingDir))
+		require.NoError(t, ctlLock.Unlock())
+		require.NoError(t, os.RemoveAll(deletingDir))
+
+		err = <-errCh
+		require.ErrorIs(t, err, volumecontract.ErrVolumeNotFound)
+		_, statErr := os.Stat(storeA.Layout().ClaimDir("default", "race-claim"))
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "raced Prepare(CreateIfNotExists=false) must not leave orphan claimDir")
+	})
+
+	t.Run("CreateIfNotExists=true holds live lock inode", func(t *testing.T) {
+		mountPath := t.TempDir()
+		storeA := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, storeA.Close()) }()
+		storeB := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, storeB.Close()) }()
+
+		ownerA := testIdentity("a2")
+		ownerB := testIdentity("b2")
+		_, err := storeA.Prepare(ctx, ownerA, volumecontract.VolumeRequest{
+			ClaimName:           "race-claim2",
+			SizeBytes:           4 << 20,
+			CreateIfNotExists:   true,
+			DeleteOnTermination: true,
+		})
+		require.NoError(t, err)
+		_, err = storeA.SyncPause(ctx, ownerA, "race-claim2")
+		require.NoError(t, err)
+
+		ctlLock, err := storeA.Locker().Lock(ctx, storeA.Layout().ClaimLeaseCtlLockPath("default", "race-claim2"), LockExclusive)
+		require.NoError(t, err)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, prepErr := storeB.Prepare(ctx, ownerB, volumecontract.VolumeRequest{
+				ClaimName:         "race-claim2",
+				SizeBytes:         4 << 20,
+				ReadOnly:          true,
+				CreateIfNotExists: true,
+			})
+			errCh <- prepErr
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+
+		deletingDir := storeA.Layout().ClaimDeletingDir("default", "race-claim2", ownerA.SandboxUID)
+		require.NoError(t, os.Rename(storeA.Layout().ClaimDir("default", "race-claim2"), deletingDir))
+		require.NoError(t, ctlLock.Unlock())
+		require.NoError(t, os.RemoveAll(deletingDir))
+
+		require.NoError(t, <-errCh)
+
+		// A third caller attempting an exclusive lock on the recreated claimDir/lock
+		// MUST be contended because B re-acquired the lock on the live inode.
+		_, lockErr := storeA.Locker().TryLock(storeA.Layout().ClaimLockPath("default", "race-claim2"), LockExclusive)
+		require.ErrorIs(t, lockErr, ErrLockContended)
+		require.NoError(t, storeB.Release(ctx, ownerB, "race-claim2", volumecontract.ReleaseOptions{}))
+	})
+}
+
+func TestDeletingDirDoesNotCollideAndRejectsLeadingDot(t *testing.T) {
+	layout := Layout{Root: "/mnt"}
+	p1 := layout.ClaimDeletingDir("default", "a-b", "c")
+	p2 := layout.ClaimDeletingDir("default", "a", "b-c")
+	assert.NotEqual(t, p1, p2)
+
+	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", `a\b`, "a\x00b"} {
+		require.ErrorIs(t, ValidatePathSegment("claimName", bad), volumecontract.ErrInvalidVolumeRequest)
+	}
+}
+
+func TestStoreIdempotentPrepareReattachAndCloseFence(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+
+	owner := testIdentity("idem-u1")
+	prep1, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:         "idem-vol",
+		SizeBytes:         8 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+
+	// Idempotent Prepare returns same epoch without double-incrementing.
+	prep2, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:         "idem-vol",
+		SizeBytes:         8 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, prep1.VolumeEpoch, prep2.VolumeEpoch)
+
+	// Capacity mismatch on already-held Prepare still fails.
+	_, err = store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:         "idem-vol",
+		SizeBytes:         16 << 20,
+		CreateIfNotExists: true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeCapacityMismatch)
+
+	// Switching readOnly on already-held claim fails with ErrVolumeInUse.
+	_, err = store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName: "idem-vol",
+		ReadOnly:  true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeInUse)
+
+	// reattachAlreadyHeld enforces expectedEpoch > 0 and matching epoch.
+	_, err = store.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
+		ClaimName:   "idem-vol",
+		VolumeEpoch: 0,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeEpochMismatch)
+
+	rec, err := store.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
+		ClaimName:   "idem-vol",
+		VolumeEpoch: prep1.VolumeEpoch,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, prep1.FSUUID, rec.FSUUID)
+
+	// Closing the store fences subsequent Prepare calls.
+	require.NoError(t, store.Close())
+	_, err = store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName: "idem-vol",
+	})
+	require.ErrorIs(t, err, errStoreClosed)
+}
+
+func TestCloneFileDefaultAndZeroSkippingHelpers(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src.img")
+	dstPath := filepath.Join(dir, "dst.img")
+	dstZeroPath := filepath.Join(dir, "dst-zero.img")
+
+	const totalSize = 2 << 20
+	src, err := os.OpenFile(srcPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	defer src.Close()
+	require.NoError(t, src.Truncate(totalSize))
+	payload := []byte("clone-payload-check")
+	_, err = src.WriteAt(payload, 1<<20)
+	require.NoError(t, err)
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	defer dst.Close()
+
+	method, err := CloneFile(src, dst, totalSize, CloneOptions{PreferFICLONE: true})
+	require.NoError(t, err)
+	assert.Contains(t, []CloneMethod{CloneMethodFICLONE, CloneMethodCopyFileRange, CloneMethodSeekData}, method)
+
+	got := make([]byte, len(payload))
+	_, err = dst.ReadAt(got, 1<<20)
+	require.NoError(t, err)
+	assert.Equal(t, payload, got)
+
+	dstZero, err := os.OpenFile(dstZeroPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	defer dstZero.Close()
+	require.NoError(t, dstZero.Truncate(totalSize))
+	require.NoError(t, copyZeroSkipping(src, dstZero, 0, totalSize, make([]byte, 64<<10)))
+
+	gotZero := make([]byte, len(payload))
+	_, err = dstZero.ReadAt(gotZero, 1<<20)
+	require.NoError(t, err)
+	assert.Equal(t, payload, gotZero)
+}
+
+func TestCheckMountIsolated(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o750))
+
+	isolated, err := CheckMountIsolated(sub)
+	require.NoError(t, err)
+	assert.False(t, isolated, "ordinary subdirectory shares st_dev with its parent")
+
+	reg := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(reg, []byte("x"), 0o600))
+	_, err = CheckMountIsolated(reg)
+	require.Error(t, err)
+
+	_, err = CheckMountIsolated(filepath.Join(dir, "missing"))
 	require.Error(t, err)
 }

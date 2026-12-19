@@ -72,7 +72,7 @@ func StampUUID(f *os.File, rawUUID string) error {
 // StampUUIDFile opens path read-write, stamps rawUUID into its primary ext4
 // superblock, and closes the file.
 func StampUUIDFile(path, rawUUID string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // caller-validated claim disk path
+	f, err := openNoFollow(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}

@@ -42,13 +42,18 @@ func NewFakeBlockStore() *FakeBlockStore {
 	}
 }
 
+type fakeHeldEntry struct {
+	readOnly  bool
+	cacheType string
+}
+
 // FakeBlockDriver implements volumecontract.VolumeDriver returning
 // AttachmentBlockDevice (/dev/fake-blk-<N>) attachments.
 type FakeBlockDriver struct {
 	store *FakeBlockStore
 
 	mu      sync.Mutex
-	held    map[string]bool // key: ns/claim/uid -> readOnly
+	held    map[string]fakeHeldEntry // key: ns/claim/uid
 	closed  bool
 	degrade bool
 }
@@ -59,7 +64,7 @@ func NewFakeBlockDriver(store *FakeBlockStore) *FakeBlockDriver {
 	}
 	return &FakeBlockDriver{
 		store: store,
-		held:  make(map[string]bool),
+		held:  make(map[string]fakeHeldEntry),
 	}
 }
 
@@ -165,7 +170,10 @@ func (d *FakeBlockDriver) Prepare(_ context.Context, owner fastletapi.SandboxIde
 	}
 
 	d.mu.Lock()
-	d.held[claimKey+"/"+owner.SandboxUID] = req.ReadOnly
+	d.held[claimKey+"/"+owner.SandboxUID] = fakeHeldEntry{
+		readOnly:  req.ReadOnly,
+		cacheType: cacheType,
+	}
 	d.mu.Unlock()
 
 	return fakePreparedVolume(req.ClaimName, claim, req.ReadOnly, cacheType), nil
@@ -174,7 +182,7 @@ func (d *FakeBlockDriver) Prepare(_ context.Context, owner fastletapi.SandboxIde
 func (d *FakeBlockDriver) MarkMounted(_ context.Context, owner fastletapi.SandboxIdentity, claimName string) error {
 	claimKey := owner.Namespace + "/" + claimName
 	d.mu.Lock()
-	readOnly, ok := d.held[claimKey+"/"+owner.SandboxUID]
+	entry, ok := d.held[claimKey+"/"+owner.SandboxUID]
 	d.mu.Unlock()
 	if !ok {
 		return volumecontract.ErrVolumeNotPrepared
@@ -185,7 +193,7 @@ func (d *FakeBlockDriver) MarkMounted(_ context.Context, owner fastletapi.Sandbo
 	if !exists {
 		return volumecontract.ErrVolumeNotFound
 	}
-	if !readOnly {
+	if !entry.readOnly {
 		claim.needsRecovery = false
 	}
 	return nil
@@ -194,7 +202,7 @@ func (d *FakeBlockDriver) MarkMounted(_ context.Context, owner fastletapi.Sandbo
 func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxIdentity, claimName string) (volumecontract.PausedVolumeHandle, error) {
 	claimKey := owner.Namespace + "/" + claimName
 	d.mu.Lock()
-	readOnly, ok := d.held[claimKey+"/"+owner.SandboxUID]
+	entry, ok := d.held[claimKey+"/"+owner.SandboxUID]
 	delete(d.held, claimKey+"/"+owner.SandboxUID)
 	d.mu.Unlock()
 	if !ok {
@@ -207,7 +215,7 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 	if !exists {
 		return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotFound
 	}
-	if readOnly {
+	if entry.readOnly {
 		claim.roOwners[owner.SandboxUID] = false
 	} else {
 		claim.rwActive = false
@@ -215,8 +223,8 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 	return volumecontract.PausedVolumeHandle{
 		ClaimName:   claimName,
 		FSUUID:      claim.fsUUID,
-		ReadOnly:    readOnly,
-		CacheType:   volumecontract.CacheTypeUnsafe,
+		ReadOnly:    entry.readOnly,
+		CacheType:   entry.cacheType,
 		VolumeEpoch: claim.volumeEpoch,
 	}, nil
 }
@@ -262,7 +270,10 @@ func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName s
 		claim.rwActive = true
 	}
 	d.mu.Lock()
-	d.held[claimKey+"/"+owner.SandboxUID] = readOnly
+	d.held[claimKey+"/"+owner.SandboxUID] = fakeHeldEntry{
+		readOnly:  readOnly,
+		cacheType: cacheType,
+	}
 	d.mu.Unlock()
 
 	return fakePreparedVolume(claimName, claim, readOnly, cacheType), nil
@@ -306,7 +317,7 @@ func (d *FakeBlockDriver) Close() error {
 	d.closed = true
 	// Drop process-local lock handles while leaving durable leases intact
 	// (modeling same-Pod Fastlet restart recovery).
-	d.held = make(map[string]bool)
+	d.held = make(map[string]fakeHeldEntry)
 	return nil
 }
 
