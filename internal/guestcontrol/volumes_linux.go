@@ -474,7 +474,7 @@ func findMountedVolumeDescendant(entries []mountInfoEntry, seenCanonical map[str
 	return "", false
 }
 
-func (v *volumeState) openOrCreateMountTarget(guestRoot *os.Root, mountPath, relTarget string) (*os.File, string, string, error) {
+func (v *volumeState) ensureMountTargetDirs(guestRoot *os.Root, mountPath, relTarget string) error {
 	parts := strings.Split(relTarget, "/")
 	cur := ""
 	for i, part := range parts {
@@ -485,25 +485,37 @@ func (v *volumeState) openOrCreateMountTarget(guestRoot *os.Root, mountPath, rel
 		}
 		info, err := guestRoot.Stat(cur)
 		if errors.Is(err, os.ErrNotExist) {
+			if linfo, lerr := guestRoot.Lstat(cur); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("mountpoint %s traverses dangling symlink %s", mountPath, "/"+cur)
+			} else if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+				return fmt.Errorf("lstat mountpoint %s: %w", mountPath, lerr)
+			}
 			// Verify both the deepest existing ancestor and the projected target
 			// path before MkdirAll so an in-root symlink (e.g. /foo -> /opt with
 			// /foo/opensandbox/sub) cannot create directories under a reserved prefix.
 			if i > 0 {
 				if err := v.verifyAncestorSafety(guestRoot, strings.Join(parts[:i], "/"), parts[i:], mountPath); err != nil {
-					return nil, "", "", err
+					return err
 				}
 			}
 			if mkErr := guestRoot.MkdirAll(relTarget, 0o755); mkErr != nil {
-				return nil, "", "", fmt.Errorf("create mountpoint %s: %w", mountPath, mkErr)
+				return fmt.Errorf("create mountpoint %s: %w", mountPath, mkErr)
 			}
-			break
+			return nil
 		}
 		if err != nil {
-			return nil, "", "", fmt.Errorf("stat mountpoint %s: %w", mountPath, err)
+			return fmt.Errorf("stat mountpoint %s: %w", mountPath, err)
 		}
 		if !info.IsDir() {
-			return nil, "", "", fmt.Errorf("mountpoint %s is not a directory", mountPath)
+			return fmt.Errorf("mountpoint %s is not a directory", mountPath)
 		}
+	}
+	return nil
+}
+
+func (v *volumeState) openOrCreateMountTarget(guestRoot *os.Root, mountPath, relTarget string) (*os.File, string, string, error) {
+	if err := v.ensureMountTargetDirs(guestRoot, mountPath, relTarget); err != nil {
+		return nil, "", "", err
 	}
 	dstFile, err := guestRoot.Open(relTarget)
 	if err != nil {
