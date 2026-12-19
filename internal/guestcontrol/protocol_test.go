@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -173,3 +175,94 @@ type protocolIdentityFS struct{}
 func (*protocolIdentityFS) Freeze() error                        { return nil }
 func (*protocolIdentityFS) Thaw() error                          { return nil }
 func (*protocolIdentityFS) ProtectionIdentity() (string, string) { return "/", "ext4" }
+
+type recordingDeadlineWriter struct {
+	bytes.Buffer
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (w *recordingDeadlineWriter) SetDeadline(t time.Time) error {
+	w.mu.Lock()
+	w.deadlines = append(w.deadlines, t)
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *recordingDeadlineWriter) snapshotDeadlines() []time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]time.Time(nil), w.deadlines...)
+}
+
+func buildLargeMountPayload(t *testing.T, epoch, uuid string) []byte {
+	t.Helper()
+	mounts := make([]VolumeMountTarget, 0, 90)
+	for i := range 90 {
+		mounts = append(mounts, VolumeMountTarget{
+			MountPath: fmt.Sprintf("/mnt/v%02d/%s", i, strings.Repeat("a", 50)),
+			SubPath:   fmt.Sprintf("sub-%02d", i),
+		})
+	}
+	raw, err := json.Marshal(Request{
+		Protocol: Protocol, Method: methodMountVolumes, Epoch: epoch,
+		Volumes: []VolumeSpec{{FSUUID: uuid, Mounts: mounts}},
+	})
+	if err != nil || len(raw) <= 4096 || len(raw) > MaxRequestBytes {
+		t.Fatalf("unexpected payload size %d (err=%v)", len(raw), err)
+	}
+	return append(raw, '\n')
+}
+
+func TestProtocolVolumeFramingAndDynamicDeadlines(t *testing.T) {
+	m, _ := fixture(t)
+	s, err := NewService(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// 16 KiB frame limit accepts a ~10 KiB mount_volumes request and extends deadline to 30s.
+	payload := buildLargeMountPayload(t, "stale", "11111111-2222-5333-8444-555555555555")
+	before := time.Now()
+	var w recordingDeadlineWriter
+	if err := s.ServeOne(bytes.NewReader(payload), &w); err != nil {
+		t.Fatalf("ServeOne 10KiB frame failed: %v", err)
+	}
+	if ds := w.snapshotDeadlines(); len(ds) != 1 || ds[0].Sub(before) < 28*time.Second {
+		t.Fatalf("mount_volumes deadlines = %v, want ~30s", ds)
+	}
+
+	// quiesce_volumes extends deadline to ~15s BEFORE Handle acquires s.mu.
+	before = time.Now()
+	var qw recordingDeadlineWriter
+	s.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.ServeOne(strings.NewReader(`{"protocol":"fsb-freeze-v1","method":"quiesce_volumes","epoch":"stale","quiesceAction":"thaw"}`+"\n"), &qw)
+	}()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if len(qw.snapshotDeadlines()) > 0 {
+			break
+		}
+	}
+	gotWhileLocked := len(qw.snapshotDeadlines())
+	s.mu.Unlock()
+	if err := <-done; err != nil || gotWhileLocked != 1 || qw.snapshotDeadlines()[0].Sub(before) < 13*time.Second {
+		t.Fatalf("quiesce_volumes deadlines = %v (locked=%d, err=%v), want ~15s before s.mu", qw.snapshotDeadlines(), gotWhileLocked, err)
+	}
+
+	// capabilities and unknown protocol leave default 5s deadline untouched.
+	for _, frame := range []string{
+		`{"protocol":"fsb-freeze-v1","method":"capabilities"}` + "\n",
+		`{"protocol":"wrong-v0","method":"mount_volumes"}` + "\n",
+	} {
+		var cw recordingDeadlineWriter
+		if err := s.ServeOne(strings.NewReader(frame), &cw); err != nil {
+			t.Fatal(err)
+		}
+		if ds := cw.snapshotDeadlines(); len(ds) != 0 {
+			t.Fatalf("frame %q unexpectedly extended deadline: %v", frame, ds)
+		}
+	}
+}

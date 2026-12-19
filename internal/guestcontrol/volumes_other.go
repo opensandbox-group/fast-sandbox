@@ -1,0 +1,16 @@
+//go:build !linux || (!amd64 && !arm64)
+
+package guestcontrol
+
+import "errors"
+
+var errVolumesUnsupported = errors.New("guest volume operations are unsupported on this platform")
+
+type volumeState struct{}
+
+func newVolumeState() *volumeState                         { return &volumeState{} }
+func (*volumeState) close()                                {}
+func (*volumeState) mountVolumes([]VolumeSpec, bool) error { return errVolumesUnsupported }
+func (*volumeState) quiesceVolumes(VolumeQuiesceAction, int64, string) error {
+	return errVolumesUnsupported
+}

@@ -51,7 +51,7 @@ func (s *Service) ServeVSock(port uint32) error {
 			defer func() { <-slots }()
 			file := os.NewFile(uintptr(conn), "guest-control-vsock")
 			defer file.Close()
-			if err := file.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			if err := file.SetDeadline(time.Now().Add(defaultRequestDeadline)); err != nil {
 				return
 			}
 			// Disconnecting does not cancel protection. The lease and explicit thaw handle lost responses,

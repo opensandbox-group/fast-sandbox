@@ -417,7 +417,15 @@ func mergeGuestEnvs(spec apiv1alpha2.SandboxTemplateSpec, workdir string) (map[s
 func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bool, workingDir string) string {
 	controlStart := ""
 	if control {
-		controlStart = fmt.Sprintf("setsid /%s --mount / --port %d </dev/null >/dev/console 2>&1 &\n", guestControlGuestPath, guestControlPort)
+		controlStart = fmt.Sprintf("setsid /%s --mount / --port %d </dev/null >/dev/console 2>&1 &\n", guestControlGuestPath, guestControlPort) +
+			`case " $(cat /proc/cmdline 2>/dev/null || true) " in
+  *" fsb.vol_init=1 "*)
+    ms=0; until [ -f /run/fsb-boot-mounts.ready ]; do
+      [ "$ms" -lt 30000 ] || { echo "` + startupFailedMarker + ` volume_mount_timeout"; exit 1; }
+      if ` + guestBusyboxPath + ` usleep 20000 2>/dev/null || sleep 0.02 2>/dev/null; then ms=$((ms+20)); else sleep 1; ms=$((ms+1000)); fi
+    done ;;
+esac
+`
 	}
 	workdirStart := ""
 	workdirCommand := ""
