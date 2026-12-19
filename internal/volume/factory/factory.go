@@ -57,11 +57,13 @@ func (f *Factory) RegisterOpener(kind volumecontract.DriverKind, opener DriverOp
 // OpenVolumeBackend resolves the target volume driver, assembles its backend
 // and independent ProbeFunc, and evaluates initial readiness.
 //
-// Transient CapabilityDegraded probe reports keep the backend open and return
-// nil error so Fastlet surfaces degraded volume readiness without crash-looping
-// or tearing down running VMs. Fatal CapabilityUnsupported reports or assembly
-// invariant violations close already-opened resources in LIFO order before
-// returning an error.
+// Explicit concrete drivers with transient CapabilityDegraded probe reports
+// stay open and return nil error so Fastlet surfaces degraded volume readiness
+// without crash-looping or tearing down running VMs. When Driver is "auto",
+// resolving the concrete backend requires statfs(MountPath) to succeed first,
+// so an unavailable mount returns CapabilityDegraded with an error. Fatal
+// CapabilityUnsupported reports or assembly invariant violations close
+// already-opened resources in LIFO order before returning an error.
 func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
 	if cfg.MountPath == "" {
 		report := volumecontract.CapabilityReport{

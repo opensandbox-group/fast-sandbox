@@ -4,10 +4,14 @@ package fsimage
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	volumecontract "fast-sandbox/internal/volume/contract"
 )
@@ -84,13 +88,14 @@ func (l Layout) ClaimROLeasePath(namespace, claimName, sandboxUID string) string
 }
 
 func (l Layout) ClaimDeletingDir(namespace, claimName, sandboxUID string) string {
-	return filepath.Join(l.NamespaceDir(namespace), fmt.Sprintf(".deleting-%s-%s", claimName, sandboxUID))
+	return filepath.Join(l.NamespaceDir(namespace), fmt.Sprintf(".deleting-%s-%s-%s", claimName, sandboxUID, uuid.NewString()))
 }
 
 // ValidatePathSegment ensures namespace, claimName, and sandboxUID are single
-// safe directory components that cannot traverse outside their parent dir.
+// safe directory components that cannot traverse outside their parent dir or
+// collide with dot-prefixed internal entries (.seeds, .probe, .deleting-*).
 func ValidatePathSegment(field, value string) error {
-	if value == "" || value == "." || value == ".." || strings.ContainsAny(value, `/\`) || strings.ContainsRune(value, 0) {
+	if value == "" || strings.HasPrefix(value, ".") || strings.ContainsAny(value, `/\`) || strings.ContainsRune(value, 0) {
 		return fmt.Errorf("%w: invalid %s %q", volumecontract.ErrInvalidVolumeRequest, field, value)
 	}
 	return nil
@@ -166,6 +171,26 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) 
 		return err
 	}
 	return syncDir(dir)
+}
+
+func openNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
+	return os.OpenFile(path, flags|unix.O_NOFOLLOW, perm) //nolint:gosec // caller-validated volumeStore path
+}
+
+func readFileNoFollow(path string) ([]byte, error) {
+	f, err := openNoFollow(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+	return io.ReadAll(f)
 }
 
 func syncDir(dir string) error {

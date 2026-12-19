@@ -14,6 +14,13 @@ import (
 	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
+const maxClaimLockRetries = 8
+
+var (
+	errClaimLockStale = errors.New("claim directory replaced while acquiring lock")
+	errStoreClosed    = errors.New("volume store is closed")
+)
+
 // StoreConfig configures a reusable file-backed VolumeDriver engine.
 type StoreConfig struct {
 	DriverKind volumecontract.DriverKind
@@ -51,6 +58,7 @@ type Store struct {
 	now       func() time.Time
 
 	mu          sync.Mutex
+	closed      bool
 	handles     map[handleKey]*activeHandle
 	handleOrder []handleKey
 }
@@ -99,7 +107,10 @@ func (s *Store) Locker() Locker {
 }
 
 func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest) (volumecontract.PreparedVolume, error) {
-	if err := validateOwnerAndClaim(owner, req.ClaimName); err != nil {
+	if err := s.checkOpen(); err != nil {
+		return volumecontract.PreparedVolume{}, err
+	}
+	if err := validatePrepareRequest(owner, req); err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
 	cacheType, err := normalizeCacheType(req.CacheType)
@@ -112,33 +123,33 @@ func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, r
 		return s.prepareAlreadyHeld(owner, req, existing, cacheType)
 	}
 
-	diskPath := s.layout.ClaimDiskPath(owner.Namespace, req.ClaimName)
-	if !req.CreateIfNotExists {
-		if _, err := os.Stat(diskPath); errors.Is(err, os.ErrNotExist) {
-			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, req.ClaimName)
-		}
+	if err := s.preflightPrepareExistence(owner.Namespace, req); err != nil {
+		return volumecontract.PreparedVolume{}, err
 	}
 
-	claimLock, err := s.acquireClaimLock(owner.Namespace, req.ClaimName, req.ReadOnly)
+	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, req.ClaimName, req.ReadOnly, req.CreateIfNotExists)
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
+
 	keepLock := false
+	cleanupOrphanDir := false
 	defer func() {
-		if !keepLock {
+		if ctlLock != nil {
+			_ = ctlLock.Unlock()
+		}
+		if !keepLock && claimLock != nil {
 			_ = claimLock.Unlock()
 		}
+		if cleanupOrphanDir {
+			s.cleanupEmptyClaimDir(owner.Namespace, req.ClaimName)
+		}
 	}()
-
-	ctlLock, err := s.locker.Lock(ctx, s.layout.ClaimLeaseCtlLockPath(owner.Namespace, req.ClaimName), LockExclusive)
-	if err != nil {
-		return volumecontract.PreparedVolume{}, err
-	}
-	defer func() { _ = ctlLock.Unlock() }()
 
 	now := s.now().UTC()
 	meta, existed, err := s.ensureClaimProvisioned(ctx, owner, req, now)
 	if err != nil {
+		cleanupOrphanDir = !existed
 		return volumecontract.PreparedVolume{}, err
 	}
 	meta, err = s.admitPrepareLease(owner, req, meta, existed, now)
@@ -146,13 +157,33 @@ func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, r
 		return volumecontract.PreparedVolume{}, err
 	}
 
-	s.putHandle(key, &activeHandle{
+	if !s.putHandle(key, &activeHandle{
 		lock:      claimLock,
 		readOnly:  req.ReadOnly,
 		cacheType: cacheType,
-	})
+	}) {
+		return volumecontract.PreparedVolume{}, errStoreClosed
+	}
 	keepLock = true
 	return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), nil
+}
+
+func (s *Store) preflightPrepareExistence(namespace string, req volumecontract.VolumeRequest) error {
+	diskPath := s.layout.ClaimDiskPath(namespace, req.ClaimName)
+	_, err := os.Stat(diskPath)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat claim disk %q: %w", diskPath, err)
+	}
+	if !req.CreateIfNotExists {
+		return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, namespace, req.ClaimName)
+	}
+	if req.SizeBytes <= 0 {
+		return fmt.Errorf("%w: createIfNotExists requires positive sizeBytes for claim %q", volumecontract.ErrInvalidVolumeRequest, req.ClaimName)
+	}
+	return nil
 }
 
 func (s *Store) prepareAlreadyHeld(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, existing *activeHandle, cacheType string) (volumecontract.PreparedVolume, error) {
@@ -169,6 +200,95 @@ func (s *Store) prepareAlreadyHeld(owner fastletapi.SandboxIdentity, req volumec
 	return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), nil
 }
 
+// acquireClaimAndControlLocks acquires <claimDir>/lock and leases/.ctl.lock and
+// re-verifies under ctlLock that claimLock still refers to the live lock inode.
+// If a concurrent Release autoDelete renamed claimDir in between, both locks
+// are released, any recreated empty directory is cleaned up, and the sequence
+// retries cleanly.
+func (s *Store) acquireClaimAndControlLocks(ctx context.Context, namespace, claimName string, readOnly, allowCreate bool) (LockHandle, LockHandle, error) {
+	lockPath := s.layout.ClaimLockPath(namespace, claimName)
+	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(namespace, claimName)
+	diskPath := s.layout.ClaimDiskPath(namespace, claimName)
+
+	for range maxClaimLockRetries {
+		if !allowCreate {
+			if exists, err := regularFileExists(diskPath); err != nil {
+				return nil, nil, err
+			} else if !exists {
+				return nil, nil, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, namespace, claimName)
+			}
+		}
+
+		claimLock, err := s.acquireClaimLock(namespace, claimName, readOnly)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		ctlLock, err := s.lockControlForClaim(ctx, claimLock, lockPath, ctlLockPath)
+		if err == nil {
+			return claimLock, ctlLock, nil
+		}
+		_ = claimLock.Unlock()
+		if errors.Is(err, errClaimLockStale) {
+			s.cleanupEmptyClaimDir(namespace, claimName)
+			continue
+		}
+		return nil, nil, err
+	}
+	return nil, nil, fmt.Errorf("%w: claim %s/%s changed concurrently during lock acquisition", volumecontract.ErrVolumeInUse, namespace, claimName)
+}
+
+func (s *Store) lockControlForClaim(ctx context.Context, claimLock LockHandle, lockPath, ctlLockPath string) (LockHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff := 2 * time.Millisecond
+	const maxBackoff = 50 * time.Millisecond
+	for {
+		same, err := claimLock.SameFile(lockPath)
+		if err != nil {
+			return nil, err
+		}
+		if !same {
+			return nil, errClaimLockStale
+		}
+
+		ctlLock, err := s.locker.TryLock(ctlLockPath, LockExclusive)
+		if err == nil {
+			sameAfter, checkErr := claimLock.SameFile(lockPath)
+			if checkErr != nil {
+				_ = ctlLock.Unlock()
+				return nil, checkErr
+			}
+			ctlSame, ctlErr := ctlLock.SameFile(ctlLockPath)
+			if ctlErr != nil {
+				_ = ctlLock.Unlock()
+				return nil, ctlErr
+			}
+			if !sameAfter || !ctlSame {
+				_ = ctlLock.Unlock()
+				return nil, errClaimLockStale
+			}
+			return ctlLock, nil
+		}
+		if !errors.Is(err, ErrLockContended) {
+			return nil, err
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("acquire %s lock %q: %w", s.locker.Name(), ctlLockPath, ctx.Err())
+		case <-time.After(backoff):
+			if backoff < maxBackoff {
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+			}
+		}
+	}
+}
+
 func (s *Store) acquireClaimLock(namespace, claimName string, readOnly bool) (LockHandle, error) {
 	lockMode := LockExclusive
 	if readOnly {
@@ -182,6 +302,21 @@ func (s *Store) acquireClaimLock(namespace, claimName string, readOnly bool) (Lo
 		return nil, err
 	}
 	return claimLock, nil
+}
+
+// cleanupEmptyClaimDir best-effort removes lock-only directories left behind by
+// a failed initial creation or a raced autoDelete, never touching a claim that
+// contains disk.ext4 or meta.json.
+func (s *Store) cleanupEmptyClaimDir(namespace, claimName string) {
+	diskExists, diskErr := regularFileExists(s.layout.ClaimDiskPath(namespace, claimName))
+	metaExists, metaErr := regularFileExists(s.layout.ClaimMetaPath(namespace, claimName))
+	if diskErr != nil || metaErr != nil || diskExists || metaExists {
+		return
+	}
+	_ = removeIfExists(s.layout.ClaimLeaseCtlLockPath(namespace, claimName))
+	_ = os.Remove(s.layout.ClaimLeasesDir(namespace, claimName))
+	_ = removeIfExists(s.layout.ClaimLockPath(namespace, claimName))
+	_ = os.Remove(s.layout.ClaimDir(namespace, claimName))
 }
 
 func (s *Store) ensureClaimProvisioned(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, now time.Time) (ClaimMeta, bool, error) {
@@ -200,14 +335,14 @@ func (s *Store) ensureClaimProvisioned(ctx context.Context, owner fastletapi.San
 
 	if diskExists || metaExists {
 		if !diskExists || !metaExists {
-			return ClaimMeta{}, false, fmt.Errorf("claim %s/%s has incomplete state (disk=%v, meta=%v)", owner.Namespace, req.ClaimName, diskExists, metaExists)
+			return ClaimMeta{}, true, fmt.Errorf("claim %s/%s has incomplete state (disk=%v, meta=%v)", owner.Namespace, req.ClaimName, diskExists, metaExists)
 		}
 		meta, err := ReadMeta(metaPath)
 		if err != nil {
-			return ClaimMeta{}, false, err
+			return ClaimMeta{}, true, err
 		}
 		if req.CreateIfNotExists && req.SizeBytes > 0 && req.SizeBytes > meta.SizeBytes {
-			return ClaimMeta{}, false, fmt.Errorf("%w: requested %d bytes exceeds existing %d bytes for claim %s/%s", volumecontract.ErrVolumeCapacityMismatch, req.SizeBytes, meta.SizeBytes, owner.Namespace, req.ClaimName)
+			return ClaimMeta{}, true, fmt.Errorf("%w: requested %d bytes exceeds existing %d bytes for claim %s/%s", volumecontract.ErrVolumeCapacityMismatch, req.SizeBytes, meta.SizeBytes, owner.Namespace, req.ClaimName)
 		}
 		return meta, true, nil
 	}
@@ -304,6 +439,9 @@ func (s *Store) admitPrepareLease(owner fastletapi.SandboxIdentity, req volumeco
 }
 
 func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
 	if err := validateOwnerAndClaim(owner, claimName); err != nil {
 		return err
 	}
@@ -339,6 +477,9 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 }
 
 func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string) (volumecontract.PausedVolumeHandle, error) {
+	if err := s.checkOpen(); err != nil {
+		return volumecontract.PausedVolumeHandle{}, err
+	}
 	if err := validateOwnerAndClaim(owner, claimName); err != nil {
 		return volumecontract.PausedVolumeHandle{}, err
 	}
@@ -398,6 +539,9 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 }
 
 func (s *Store) PrepareResume(ctx context.Context, owner fastletapi.SandboxIdentity, handle volumecontract.PausedVolumeHandle) (volumecontract.PreparedVolume, error) {
+	if err := s.checkOpen(); err != nil {
+		return volumecontract.PreparedVolume{}, err
+	}
 	if err := validateOwnerAndClaim(owner, handle.ClaimName); err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
@@ -409,6 +553,9 @@ func (s *Store) PrepareResume(ctx context.Context, owner fastletapi.SandboxIdent
 }
 
 func (s *Store) Recover(ctx context.Context, owner fastletapi.SandboxIdentity, persisted volumecontract.PersistedVolumeAttachment) (volumecontract.PreparedVolume, error) {
+	if err := s.checkOpen(); err != nil {
+		return volumecontract.PreparedVolume{}, err
+	}
 	if err := validateOwnerAndClaim(owner, persisted.ClaimName); err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
@@ -425,40 +572,30 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 		return s.reattachAlreadyHeld(owner, claimName, readOnly, cacheType, expectedEpoch, existing)
 	}
 
-	diskPath := s.layout.ClaimDiskPath(owner.Namespace, claimName)
-	if exists, err := regularFileExists(diskPath); err != nil {
-		return volumecontract.PreparedVolume{}, err
-	} else if !exists {
-		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotFound, owner.Namespace, claimName)
-	}
-
-	claimLock, err := s.acquireClaimLock(owner.Namespace, claimName, readOnly)
+	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, claimName, readOnly, false)
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
 	keepLock := false
 	defer func() {
+		_ = ctlLock.Unlock()
 		if !keepLock {
 			_ = claimLock.Unlock()
 		}
 	}()
-
-	ctlLock, err := s.locker.Lock(ctx, s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName), LockExclusive)
-	if err != nil {
-		return volumecontract.PreparedVolume{}, err
-	}
-	defer func() { _ = ctlLock.Unlock() }()
 
 	meta, err := s.admitReattachLease(owner, claimName, readOnly, expectedEpoch)
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
 
-	s.putHandle(key, &activeHandle{
+	if !s.putHandle(key, &activeHandle{
 		lock:      claimLock,
 		readOnly:  readOnly,
 		cacheType: cacheType,
-	})
+	}) {
+		return volumecontract.PreparedVolume{}, errStoreClosed
+	}
 	keepLock = true
 	return s.preparedVolume(owner.Namespace, claimName, meta, readOnly, cacheType), nil
 }
@@ -471,7 +608,7 @@ func (s *Store) reattachAlreadyHeld(owner fastletapi.SandboxIdentity, claimName 
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
-	if expectedEpoch != 0 && meta.VolumeEpoch != expectedEpoch {
+	if expectedEpoch == 0 || meta.VolumeEpoch != expectedEpoch {
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s has epoch %d, want %d", volumecontract.ErrVolumeEpochMismatch, owner.Namespace, claimName, meta.VolumeEpoch, expectedEpoch)
 	}
 	return s.preparedVolume(owner.Namespace, claimName, meta, readOnly, cacheType), nil
@@ -544,16 +681,26 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	defer func() { _ = unlockClaim() }()
 
 	claimDir := s.layout.ClaimDir(owner.Namespace, claimName)
-	if _, err := os.Stat(claimDir); errors.Is(err, os.ErrNotExist) {
-		return unlockClaim()
+	if _, err := os.Stat(claimDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return unlockClaim()
+		}
+		return fmt.Errorf("stat claim dir %q: %w", claimDir, err)
 	}
 
-	ctlLock, err := s.locker.Lock(ctx, s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName), LockExclusive)
+	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName)
+	ctlLock, err := s.locker.Lock(ctx, ctlLockPath, LockExclusive)
 	if err != nil {
 		return err
 	}
 	unlockCtl := makeOnceUnlocker(&ctlLock)
 	defer func() { _ = unlockCtl() }()
+
+	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+		return err
+	} else if !same {
+		return errors.Join(unlockCtl(), unlockClaim())
+	}
 
 	activeRWO := hadActive && !active.readOnly
 	deletingDir, err := s.releaseUnderControlLock(owner, claimName, activeRWO, opts)
@@ -580,7 +727,11 @@ func (s *Store) releaseUnderControlLock(owner fastletapi.SandboxIdentity, claimN
 	isRWO := ownedRW || activeRWO
 
 	diskPath := s.layout.ClaimDiskPath(owner.Namespace, claimName)
-	if exists, err := regularFileExists(diskPath); err == nil && exists {
+	exists, err := regularFileExists(diskPath)
+	if err != nil {
+		return "", fmt.Errorf("stat disk image %q before flush: %w", diskPath, err)
+	}
+	if exists {
 		if err := FlushAndEvict(diskPath, isRWO); err != nil {
 			return "", err
 		}
@@ -621,7 +772,6 @@ func (s *Store) releaseUnderControlLock(owner fastletapi.SandboxIdentity, claimN
 
 	claimDir := s.layout.ClaimDir(owner.Namespace, claimName)
 	deletingDir := s.layout.ClaimDeletingDir(owner.Namespace, claimName, owner.SandboxUID)
-	_ = os.RemoveAll(deletingDir)
 	// Rename atomically while still holding leases/.ctl.lock so no concurrent
 	// Prepare can observe or reuse the claim directory mid-deletion.
 	if err := os.Rename(claimDir, deletingDir); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -641,9 +791,11 @@ func makeOnceUnlocker(handle *LockHandle) func() error {
 	}
 }
 
-// Close releases all held data-plane lock handles in LIFO order.
+// Close releases all held data-plane lock handles in LIFO order and fences
+// subsequent Prepare/reattach calls against acquiring new lock handles.
 func (s *Store) Close() error {
 	s.mu.Lock()
+	s.closed = true
 	order := append([]handleKey(nil), s.handleOrder...)
 	handles := s.handles
 	s.handles = make(map[handleKey]*activeHandle)
@@ -659,6 +811,16 @@ func (s *Store) Close() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Store) checkOpen() error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return errStoreClosed
+	}
+	return nil
 }
 
 func (s *Store) preparedVolume(namespace, claimName string, meta ClaimMeta, readOnly bool, cacheType string) volumecontract.PreparedVolume {
@@ -682,13 +844,17 @@ func (s *Store) getHandle(key handleKey) (*activeHandle, bool) {
 	return h, ok
 }
 
-func (s *Store) putHandle(key handleKey, h *activeHandle) {
+func (s *Store) putHandle(key handleKey, h *activeHandle) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	if _, exists := s.handles[key]; !exists {
 		s.handleOrder = append(s.handleOrder, key)
 	}
 	s.handles[key] = h
+	return true
 }
 
 func (s *Store) deleteHandle(key handleKey) (*activeHandle, bool) {
@@ -706,6 +872,21 @@ func (s *Store) deleteHandle(key handleKey) (*activeHandle, bool) {
 		}
 	}
 	return h, true
+}
+
+func validatePrepareRequest(owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest) error {
+	if err := validateOwnerAndClaim(owner, req.ClaimName); err != nil {
+		return err
+	}
+	if req.SizeBytes < 0 {
+		return fmt.Errorf("%w: sizeBytes must not be negative (%d)", volumecontract.ErrInvalidVolumeRequest, req.SizeBytes)
+	}
+	if req.DefaultFSUUID != "" {
+		if _, err := uuid.Parse(req.DefaultFSUUID); err != nil {
+			return fmt.Errorf("%w: invalid defaultFSUUID %q: %w", volumecontract.ErrInvalidVolumeRequest, req.DefaultFSUUID, err)
+		}
+	}
+	return nil
 }
 
 func validateOwnerAndClaim(owner fastletapi.SandboxIdentity, claimName string) error {

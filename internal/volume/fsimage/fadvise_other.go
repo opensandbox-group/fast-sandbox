@@ -23,7 +23,7 @@ func FlushAndEvict(path string, flush bool) error {
 	if flush {
 		flags = os.O_RDWR
 	}
-	f, err := os.OpenFile(path, flags, 0) //nolint:gosec // validated claim disk path
+	f, err := openNoFollow(path, flags, 0)
 	if err != nil {
 		return err
 	}

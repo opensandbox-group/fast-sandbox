@@ -132,10 +132,9 @@ func createSeedFile(ctx context.Context, seedPath string, sizeBytes int64, opts 
 	if err := opts.formatExt4(ctx, tmpPath, sizeBytes); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpPath, seedPerm); err != nil { //nolint:gosec // read-only 0444 shared seed per OSEP-0037
-		return fmt.Errorf("chmod seed %q: %w", tmpPath, err)
-	}
-	f, err := os.Open(tmpPath) //nolint:gosec // newly created temp seed file
+	// Flush with O_RDWR before chmod 0444 so NFS/FUSE backends accept fdatasync
+	// on a writable file descriptor.
+	f, err := openNoFollow(tmpPath, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("open temp seed for sync: %w", err)
 	}
@@ -146,6 +145,9 @@ func createSeedFile(ctx context.Context, seedPath string, sizeBytes int64, opts 
 	}
 	if closeErr != nil {
 		return fmt.Errorf("close temp seed: %w", closeErr)
+	}
+	if err := os.Chmod(tmpPath, seedPerm); err != nil { //nolint:gosec // read-only 0444 shared seed per OSEP-0037
+		return fmt.Errorf("chmod seed %q: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, seedPath); err != nil {
 		return fmt.Errorf("rename seed %q: %w", seedPath, err)
@@ -241,6 +243,10 @@ func findBestSeed(layout Layout, targetSize int64) (bestPath string, bestSize in
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		name := entry.Name()

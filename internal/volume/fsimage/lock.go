@@ -25,6 +25,10 @@ const (
 // Closing or unlocking releases the lock immediately and is idempotent.
 type LockHandle interface {
 	Unlock() error
+	// SameFile reports whether the locked open file descriptor still refers to
+	// the same inode currently linked at path (guarding against concurrent
+	// directory renames or unlinks while waiting on a secondary lock).
+	SameFile(path string) (bool, error)
 }
 
 // Locker abstracts the data-plane file-lock primitive so each VolumeDriver can
@@ -67,11 +71,29 @@ func (h *fdLockHandle) Unlock() error {
 	return err
 }
 
+func (h *fdLockHandle) SameFile(path string) (bool, error) {
+	if h.f == nil {
+		return false, nil
+	}
+	fdInfo, err := h.f.Stat()
+	if err != nil {
+		return false, err
+	}
+	pathInfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return os.SameFile(fdInfo, pathInfo), nil
+}
+
 func openLockFile(path string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
 		return nil, fmt.Errorf("create lock directory for %q: %w", path, err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, filePerm) //nolint:gosec // validated lock path
+	f, err := openNoFollow(path, os.O_CREATE|os.O_RDWR, filePerm)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %q: %w", path, err)
 	}

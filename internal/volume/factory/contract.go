@@ -19,7 +19,6 @@ type BackendConfig struct {
 	MountPath    string
 	NodeName     string
 	DeliveryMode string
-	SeedSizes    []int64
 	// AllowRootDevice enables local directory mounts sharing the host root st_dev
 	// for single-node posix development and CI environments.
 	AllowRootDevice bool

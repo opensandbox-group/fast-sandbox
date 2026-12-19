@@ -388,6 +388,7 @@ func testSyncPauseAndPrepareResume(t *testing.T, harness ConformanceHarness) {
 		DefaultFSUUID:     uuid.NewString(),
 		SizeBytes:         testDiskSize,
 		CreateIfNotExists: true,
+		CacheType:         volumecontract.CacheTypeWriteback,
 	})
 	require.NoError(t, err)
 
@@ -396,6 +397,7 @@ func testSyncPauseAndPrepareResume(t *testing.T, harness ConformanceHarness) {
 	assert.Equal(t, claimPauseVol, paused.ClaimName)
 	assert.Equal(t, prep.FSUUID, paused.FSUUID)
 	assert.Equal(t, prep.VolumeEpoch, paused.VolumeEpoch)
+	assert.Equal(t, volumecontract.CacheTypeWriteback, paused.CacheType)
 
 	// While paused, another sandbox must still be rejected by durable lease.
 	_, err = backendB.Driver.Prepare(ctx, other, volumecontract.VolumeRequest{
@@ -414,8 +416,33 @@ func testSyncPauseAndPrepareResume(t *testing.T, harness ConformanceHarness) {
 	require.NoError(t, err)
 	assert.Equal(t, prep.FSUUID, resumed.FSUUID)
 	assert.Equal(t, prep.VolumeEpoch, resumed.VolumeEpoch)
+	assert.Equal(t, volumecontract.CacheTypeWriteback, resumed.CacheType)
 
 	require.NoError(t, backendB.Driver.Release(ctx, owner, claimPauseVol, volumecontract.ReleaseOptions{}))
+
+	// ROX pause/resume: paused ROX lease still blocks RWO until resumed and released.
+	roOwner := makeIdentity("pause-ro-sbx", "pause-ro-sandbox")
+	roPrep, err := backendA.Driver.Prepare(ctx, roOwner, volumecontract.VolumeRequest{
+		ClaimName: claimPauseVol,
+		ReadOnly:  true,
+	})
+	require.NoError(t, err)
+	roPaused, err := backendA.Driver.SyncPause(ctx, roOwner, claimPauseVol)
+	require.NoError(t, err)
+	assert.True(t, roPaused.ReadOnly)
+	assert.Equal(t, roPrep.VolumeEpoch, roPaused.VolumeEpoch)
+
+	_, err = backendB.Driver.Prepare(ctx, other, volumecontract.VolumeRequest{
+		ClaimName: claimPauseVol,
+		ReadOnly:  false,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeInUse)
+
+	roResumed, err := backendB.Driver.PrepareResume(ctx, roOwner, roPaused)
+	require.NoError(t, err)
+	assert.True(t, roResumed.ReadOnly)
+	assert.Equal(t, roPrep.FSUUID, roResumed.FSUUID)
+	require.NoError(t, backendB.Driver.Release(ctx, roOwner, claimPauseVol, volumecontract.ReleaseOptions{}))
 }
 
 func testRecover(t *testing.T, harness ConformanceHarness) {
@@ -516,13 +543,33 @@ func testReleaseAutoDelete(t *testing.T, harness ConformanceHarness) {
 	}))
 
 	// Claim must still exist for creator to re-attach.
+	// Attach both creator and borrower as ROX: creator releasing while borrower
+	// still holds an ROX lease must NOT delete the claim.
+	_, err = backend.Driver.Prepare(ctx, creator, volumecontract.VolumeRequest{
+		ClaimName:         claimAutoDelVol,
+		ReadOnly:          true,
+		CreateIfNotExists: false,
+	})
+	require.NoError(t, err)
+	_, err = backend.Driver.Prepare(ctx, borrower, volumecontract.VolumeRequest{
+		ClaimName:         claimAutoDelVol,
+		ReadOnly:          true,
+		CreateIfNotExists: false,
+	})
+	require.NoError(t, err)
+	require.NoError(t, backend.Driver.Release(ctx, creator, claimAutoDelVol, volumecontract.ReleaseOptions{
+		DeleteOnTermination: true,
+	}))
+	require.NoError(t, backend.Driver.Release(ctx, borrower, claimAutoDelVol, volumecontract.ReleaseOptions{}))
+
+	// Creator re-attaches as the sole holder and releases with DeleteOnTermination=true
+	// -> claim is deleted atomically.
 	_, err = backend.Driver.Prepare(ctx, creator, volumecontract.VolumeRequest{
 		ClaimName:         claimAutoDelVol,
 		CreateIfNotExists: false,
 	})
 	require.NoError(t, err)
 
-	// Creator releases with DeleteOnTermination=true -> claim is deleted atomically.
 	require.NoError(t, backend.Driver.Release(ctx, creator, claimAutoDelVol, volumecontract.ReleaseOptions{
 		DeleteOnTermination: true,
 	}))
