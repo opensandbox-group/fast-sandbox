@@ -235,8 +235,11 @@ func isExecdInitProcess(procRoot string, pid int) bool {
 	if err != nil || strings.TrimSuffix(exe, deletedPathSuffix) != execdBinaryPath {
 		return false
 	}
-	if raw, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil { // #nosec G304 -- reading /proc/<pid>/cmdline
-		explicit, initFlag := false, false
+	// execd only enables init mode via CLI -init/--init (bootstrap.sh consumes
+	// EXECD_INIT before execing execd --init); treat readable cmdline as authoritative
+	// and fall back to environ only when cmdline cannot be read or is empty.
+	if raw, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil && len(bytes.TrimRight(raw, "\x00")) > 0 { // #nosec G304 -- reading /proc/<pid>/cmdline
+		initFlag := false
 		args := bytes.Split(raw, []byte{0})
 		for i := 1; i < len(args); i++ {
 			a := string(args[i])
@@ -245,14 +248,12 @@ func isExecdInitProcess(procRoot string, pid int) bool {
 			}
 			switch a {
 			case "--init", "-init", "--init=true", "-init=true", "--init=1", "-init=1":
-				explicit, initFlag = true, true
+				initFlag = true
 			case "--init=false", "-init=false", "--init=0", "-init=0":
-				explicit, initFlag = true, false
+				initFlag = false
 			}
 		}
-		if explicit {
-			return initFlag
-		}
+		return initFlag
 	}
 	if raw, err := os.ReadFile(filepath.Join(pidDir, "environ")); err == nil { // #nosec G304 -- reading /proc/<pid>/environ
 		for entry := range bytes.SplitSeq(raw, []byte{0}) {

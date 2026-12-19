@@ -637,16 +637,21 @@ func TestMountVolumesOpenRootSymlinkEscapeAndReservedPaths(t *testing.T) {
 	if out := h2.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/opt/myapp/data"}}}}, false); out.Error != "" {
 		t.Fatalf("legitimate /opt sibling rejected: %s", out.Error)
 	}
-	// Symlink to /opt (not itself reserved) projecting into /opt/opensandbox/sub
-	// must be rejected before MkdirAll creates any directory under /opt/opensandbox.
+	// Symlink to /opt (not itself reserved) projecting into /opt/opensandbox/sub,
+	// and dangling relative symlinks into /opt/opensandbox (nested or top-level),
+	// must all be rejected before MkdirAll creates any directory under /opt/opensandbox.
 	if err := os.RemoveAll(filepath.Join(h2.env.guestRoot, "opt/opensandbox")); err != nil {
 		t.Fatal(err)
 	}
-	if out := h2.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/optlink/opensandbox/sub"}}}}, false); out.Error == "" {
-		t.Fatal("projected reserved mountPath accepted")
+	h2.symlink(t, "../opt/opensandbox/hijack", "mnt/dangling")
+	h2.symlink(t, "opt/opensandbox/hijack", "dangling-top")
+	for _, p := range []string{"/optlink/opensandbox/sub", "/mnt/dangling/sub", "/dangling-top/sub"} {
+		if out := h2.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: p}}}}, false); out.Error == "" {
+			t.Fatalf("unsafe projected/dangling mountPath %q accepted", p)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(h2.env.guestRoot, "opt/opensandbox")); !os.IsNotExist(err) {
-		t.Fatalf("projected reserved mountPath created /opt/opensandbox before rejection: err=%v", err)
+		t.Fatalf("projected/dangling mountPath created /opt/opensandbox before rejection: err=%v", err)
 	}
 }
 
@@ -778,12 +783,20 @@ func TestMountVolumesProcCollisionCheck(t *testing.T) {
 			expectRestart: true, wantErr: false,
 		},
 		{
-			name: "EXECD_INIT=true env exempts supervised child",
+			name: "EXECD_INIT=true env fallback exempts child only when cmdline is unreadable",
 			procs: []proc{
-				{pid: 10, ppid: 1, exe: execdBinaryPath, args: []string{execdBinaryPath}, env: []string{"EXECD_INIT=true"}, cwd: "/"},
+				{pid: 10, ppid: 1, exe: execdBinaryPath, env: []string{"EXECD_INIT=true"}, cwd: "/"},
 				{pid: 20, ppid: 10, exe: "/bin/sh", cwd: "/mnt/work/sub"},
 			},
 			expectRestart: true, wantErr: false,
+		},
+		{
+			name: "classic execd with readable cmdline without --init rejects even when EXECD_INIT=1",
+			procs: []proc{
+				{pid: 10, ppid: 1, exe: execdBinaryPath, args: []string{execdBinaryPath, "--port", "44772"}, env: []string{"EXECD_INIT=1"}, cwd: "/"},
+				{pid: 20, ppid: 10, exe: "/bin/sh", cwd: "/mnt/work/sub"},
+			},
+			expectRestart: true, wantErr: true,
 		},
 		{
 			name: "child --init after -- does not exempt classic execd",
