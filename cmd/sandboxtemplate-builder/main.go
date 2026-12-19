@@ -29,6 +29,7 @@ import (
 const (
 	specEnv                  = "SANDBOX_TEMPLATE_SPEC"
 	workDirEnv               = "SANDBOX_TEMPLATE_WORKDIR"
+	pciEnv                   = "FSB_PCI_ENABLED"
 	nativePCIEnv             = "FSB_NATIVE_PCI_ENABLED"
 	defaultWorkdir           = "/build"
 	publishCredentialsDirEnv = "SANDBOX_TEMPLATE_PUBLISH_SECRET_DIR"
@@ -45,7 +46,11 @@ const (
 
 var firecrackerBin = "firecracker"
 
-func nativePCIEnabled(spec apiv1alpha2.SandboxTemplateSpec) bool {
+func buildPCIEnabled(spec apiv1alpha2.SandboxTemplateSpec) bool {
+	if os.Getenv(pciEnv) == "1" {
+		return true
+	}
+	// Existing native-only deployments must not opt OCI builds into PCI.
 	return os.Getenv(nativePCIEnv) == "1" && spec.Output.Format == apiv1alpha2.ArtifactFormatNative &&
 		!strings.HasPrefix(spec.Output.Publish, ocitemplate.Prefix)
 }

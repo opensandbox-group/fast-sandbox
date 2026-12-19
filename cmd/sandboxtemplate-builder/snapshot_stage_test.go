@@ -296,7 +296,7 @@ func testNativeSnapshotStage(t *testing.T, mode apiv1alpha2.SandboxSnapshotMode)
 	require.NotEmpty(t, phases.GuestControl.HelperVersion)
 	require.NotEmpty(t, phases.KernelSHA256)
 	require.Contains(t, phases.KernelCmdline, "root=/dev/vda")
-	wantPCI := os.Getenv(nativePCIEnv) == "1"
+	wantPCI := os.Getenv(pciEnv) == "1" || os.Getenv(nativePCIEnv) == "1"
 	require.Equal(t, wantPCI, phases.PCIEnabled)
 	require.Equal(t, !wantPCI, strings.Contains(phases.KernelCmdline, "pci=off"))
 	if mode == apiv1alpha2.SandboxSnapshotModeRootfsOnly {

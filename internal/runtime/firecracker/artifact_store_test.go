@@ -1023,12 +1023,20 @@ func TestArtifactStorePrepareBootOCIRollbackOnValidationFailure(t *testing.T) {
 			wantErrSubstr: snapshotManifestName,
 		},
 		{
-			name: "unsupported-pci",
+			name: "malformed-pci",
+			mutateDoc: func(doc map[string]any) {
+				doc["machine"].(map[string]any)["pciEnabled"] = "true"
+			},
+			wantErrSubstr: "pciEnabled",
+		},
+		{
+			name: "pci-incompatible-vmm",
 			mutateDoc: func(doc map[string]any) {
 				doc["machine"].(map[string]any)["pciEnabled"] = true
+				doc["compatibility"].(map[string]any)["vendor"] = artifacts.VendorAuthenticAMD
 			},
 			wantErr:       ErrIncompatibleArtifact,
-			wantErrSubstr: "PCI",
+			wantErrSubstr: "incompatible",
 		},
 		{
 			name: "checkpoint-owner-mismatch",
@@ -1146,6 +1154,7 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 		name       string
 		rootfsOnly bool
 		checkpoint bool
+		pci        bool
 		wantKind   directvm.BootKind
 		wantVCPUs  int
 		wantMemMiB int64
@@ -1153,18 +1162,29 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 		{name: "full-template", wantKind: directvm.BootKindFull, wantVCPUs: 2, wantMemMiB: 1024},
 		{name: "checkpoint-resume", checkpoint: true, wantKind: directvm.BootKindCheckpoint, wantVCPUs: 2, wantMemMiB: 1024},
 		{name: "rootfs-only-override", rootfsOnly: true, wantKind: directvm.BootKindRootfsOnly, wantVCPUs: 4, wantMemMiB: 2048},
+		{name: "pci-full-template", pci: true, wantKind: directvm.BootKindFull, wantVCPUs: 2, wantMemMiB: 1024},
+		{name: "pci-checkpoint-resume", pci: true, checkpoint: true, wantKind: directvm.BootKindCheckpoint, wantVCPUs: 2, wantMemMiB: 1024},
+		{name: "pci-rootfs-only-override", pci: true, rootfsOnly: true, wantKind: directvm.BootKindRootfsOnly, wantVCPUs: 4, wantMemMiB: 2048},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactStoreTestHarness(t)
 			store := h.newStore()
 			id := artifactTestIdentity("sb-oci-ok", 1, 1)
 
+			cmdline := "pci=off root=/dev/vda rw init=/init"
+			if tc.pci {
+				cmdline = "root=/dev/vda rw init=/init"
+			}
 			var owner *artifacts.CheckpointOwner
 			if tc.checkpoint {
 				owner = &artifacts.CheckpointOwner{SandboxUID: id.SandboxUID, Namespace: id.Namespace}
 			}
 			h.fsb.onCreate = func(_ context.Context, sandboxID string, _ []string) ([]byte, error) {
 				doc := testBootManifestDoc(t, tc.rootfsOnly, owner)
+				doc["kernel"].(map[string]any)["cmdline"] = cmdline
+				if tc.pci {
+					doc["machine"].(map[string]any)["pciEnabled"] = true
+				}
 				seedOCISandboxHome(t, h.ociRoot, h.vmmDir, sandboxID, "/dev/ublkb99", doc, tc.rootfsOnly, map[string][]byte{
 					vaultBundleName: []byte(`{"vault":"ok"}`),
 				})
@@ -1195,6 +1215,12 @@ func TestArtifactStorePrepareBootOCISuccessAndRootfsOverrides(t *testing.T) {
 			assert.NotNil(t, prepared.RootfsCutter)
 			assert.Empty(t, prepared.RootfsSource.Ref, "OCI joint attachment must not populate separate RootfsSource")
 
+			assert.Equal(t, cmdline, prepared.Boot.KernelCmdline)
+			if tc.pci {
+				assert.Equal(t, engineMetaBoolTrue, prepared.Boot.EngineMetadata[EngineMetadataPCIEnabled])
+			} else {
+				assert.NotContains(t, prepared.Boot.EngineMetadata, EngineMetadataPCIEnabled)
+			}
 			assert.Equal(t, tc.wantKind, prepared.Boot.Kind)
 			assert.Equal(t, tc.wantVCPUs, prepared.Boot.VCPUCount)
 			assert.Equal(t, tc.wantMemMiB, prepared.Boot.MemoryMiB)

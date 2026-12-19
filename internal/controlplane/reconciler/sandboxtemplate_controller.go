@@ -71,9 +71,9 @@ const builderImageEnv = "SANDBOX_TEMPLATE_SPEC"
 // Persist the pair ID in the build Pod so reconciler retries reuse it.
 const buildIDEnvName = "SANDBOX_TEMPLATE_BUILD_ID"
 
-// builderPCIEnabledEnvName forwards the per-template VirtIO-PCI opt-in to
-// sandboxtemplate-builder ("1" enables PCI; absent defaults to MMIO).
+// Preserve the existing native flag for clusters running older native builders.
 const builderPCIEnabledEnvName = "FSB_NATIVE_PCI_ENABLED"
+const builderOCIPCIEnabledEnvName = "FSB_PCI_ENABLED"
 
 // sandboxTemplateBuildLabel links a build Pod to its SandboxTemplate (name
 // and namespace; the Pod also carries an owner reference — the labels let
@@ -114,14 +114,13 @@ const reasonInvalidBuildNodeSelector = "InvalidBuildNodeSelector"
 
 // PCIEnabledAnnotation opts a SandboxTemplate build into Firecracker
 // VirtIO-PCI transport instead of the default MMIO (pci=off). Allowed values
-// are "true" and "false" (absent defaults to "false"). An invalid value — or
-// opting an unsupported OverlayBD/OCI template into PCI — fails the build with
+// are "true" and "false" (absent defaults to "false"). An invalid value fails the build with
 // reasonInvalidPCIEnabled instead of creating a Pod. The annotation is read
 // when the build Pod is created; changing a valid annotation does not rebuild
 // an already built generation.
 const PCIEnabledAnnotation = "sandbox.fast.io/pci-enabled"
 
-// reasonInvalidPCIEnabled marks a build failed by an invalid or unsupported
+// reasonInvalidPCIEnabled marks a build failed by an invalid
 // PCIEnabledAnnotation. Annotation edits do not bump the generation, so the
 // failure is re-evaluated once the annotation is fixed.
 const reasonInvalidPCIEnabled = "InvalidPCIEnabled"
@@ -682,12 +681,12 @@ func (r *SandboxTemplateReconciler) createBuildPod(ctx context.Context, template
 	if endpoint != "" {
 		env = append(env, corev1.EnvVar{Name: "AWS_ENDPOINT_URL", Value: endpoint})
 	}
-	pciEnabled, err := templatePCIEnabled(template)
+	pciEnv, err := templatePCIEnvName(template)
 	if err != nil {
 		return err
 	}
-	if pciEnabled {
-		env = append(env, corev1.EnvVar{Name: builderPCIEnabledEnvName, Value: "1"})
+	if pciEnv != "" {
+		env = append(env, corev1.EnvVar{Name: pciEnv, Value: "1"})
 	}
 	env = appendControllerNetworkCIDREnv(env)
 
@@ -1019,7 +1018,7 @@ func (r *SandboxTemplateReconciler) startBuild(ctx context.Context, template *ap
 	if _, err := templateBuildNodeSelector(template); err != nil {
 		return r.failBuild(ctx, template, reasonInvalidBuildNodeSelector, err)
 	}
-	if _, err := templatePCIEnabled(template); err != nil {
+	if _, err := templatePCIEnvName(template); err != nil {
 		return r.failBuild(ctx, template, reasonInvalidPCIEnabled, err)
 	}
 	if err := r.createBuildPod(ctx, template, output, endpoint); err != nil {
@@ -1073,7 +1072,7 @@ func failedBuildNodeSelectorFixed(template *apiv1alpha2.SandboxTemplate) bool {
 }
 
 // failedPCIEnabledFixed reports whether a terminal Failed phase was caused by
-// an invalid or unsupported PCIEnabledAnnotation that is now valid, so the
+// an invalid PCIEnabledAnnotation that is now valid, so the
 // build can be retried without a generation bump.
 func failedPCIEnabledFixed(template *apiv1alpha2.SandboxTemplate) bool {
 	if template.Status.Phase != apiv1alpha2.SandboxTemplatePhaseFailed {
@@ -1084,35 +1083,26 @@ func failedPCIEnabledFixed(template *apiv1alpha2.SandboxTemplate) bool {
 			if condition.Reason != reasonInvalidPCIEnabled {
 				return false
 			}
-			_, err := templatePCIEnabled(template)
+			_, err := templatePCIEnvName(template)
 			return err == nil
 		}
 	}
 	return false
 }
 
-// templatePCIEnabled parses and validates the template's PCIEnabledAnnotation.
-// Absent defaults to false (MMIO). Only exact "true" and "false" are accepted;
-// any other value fails closed. OverlayBD/OCI templates reject "true" until
-// OverlayBD/OCI PCI support (#492) lands.
-func templatePCIEnabled(template *apiv1alpha2.SandboxTemplate) (bool, error) {
+// templatePCIEnvName returns an empty name for MMIO. Reject malformed annotations before creating the Pod.
+func templatePCIEnvName(template *apiv1alpha2.SandboxTemplate) (string, error) {
 	raw, ok := template.Annotations[PCIEnabledAnnotation]
-	if !ok {
-		return false, nil
+	if !ok || raw == "false" {
+		return "", nil
 	}
-	var enabled bool
-	switch raw {
-	case "true":
-		enabled = true
-	case "false":
-		enabled = false
-	default:
-		return false, fmt.Errorf("annotation %s must be \"true\" or \"false\", got %q", PCIEnabledAnnotation, raw)
+	if raw != "true" {
+		return "", fmt.Errorf("annotation %s must be \"true\" or \"false\", got %q", PCIEnabledAnnotation, raw)
 	}
-	if enabled && (template.Spec.Output.Format == apiv1alpha2.ArtifactFormatOverlayBD || strings.HasPrefix(template.Spec.Output.Publish, ocitemplate.Prefix)) {
-		return false, fmt.Errorf("annotation %s=%q is not supported for overlaybd/OCI templates yet; use native format until OCI PCI support lands (see issue #492)", PCIEnabledAnnotation, raw)
+	if template.Spec.Output.Format == apiv1alpha2.ArtifactFormatOverlayBD {
+		return builderOCIPCIEnabledEnvName, nil
 	}
-	return enabled, nil
+	return builderPCIEnabledEnvName, nil
 }
 
 // layerTemplateBuildNodeSelector layers the template's

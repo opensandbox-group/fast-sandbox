@@ -189,19 +189,26 @@ func linkRootfsDrive(dir, devPath string) (string, error) {
 	return link, nil
 }
 
+func firecrackerArgs(id, apiSocket string, pciEnabled bool) []string {
+	if len(id) > firecrackerIDLimit {
+		id = id[:firecrackerIDLimit]
+	}
+	args := []string{"--id", id, "--api-sock", apiSocket}
+	if pciEnabled {
+		args = append(args, "--enable-pci")
+	}
+	return args
+}
+
 // launchFirecracker starts the firecracker binary detached from the CLI
 // process with workDir as its working directory (relative drive paths resolve
 // there), writing stdout/stderr to logPath. The VM deliberately outlives the
 // command context; only an explicit terminate (via delete) stops it. The
 // returned record identifies the process for later signalling.
-func launchFirecracker(bin, workDir, apiSocket, vmID, logPath string) (processRecord, error) {
+func launchFirecracker(bin, workDir, apiSocket, vmID, logPath string, pciEnabled bool) (processRecord, error) {
 	// A stale socket from a crashed run blocks the new bind.
 	_ = os.Remove(apiSocket)
-	id := vmID
-	if len(id) > firecrackerIDLimit {
-		id = id[:firecrackerIDLimit]
-	}
-	command := exec.Command(bin, "--id", id, "--api-sock", apiSocket)
+	command := exec.Command(bin, firecrackerArgs(vmID, apiSocket, pciEnabled)...)
 	command.Dir = workDir
 	if logPath != "" {
 		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)

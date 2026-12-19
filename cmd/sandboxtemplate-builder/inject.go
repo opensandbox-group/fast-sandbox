@@ -432,7 +432,7 @@ func renderGuestInitWithControl(spec apiv1alpha2.SandboxTemplateSpec, control bo
 		workdirCommand = shellQuote(cd + " || exit 1; ")
 	}
 	var pciCheck string
-	if nativePCIEnabled(spec) {
+	if buildPCIEnabled(spec) {
 		pciCheck = `
 disk=/sys/class/block/vda/device
 if ! [ -w /sys/bus/pci/rescan ] ||

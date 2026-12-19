@@ -1668,7 +1668,7 @@ func snapshotSourceDocument(stateRoot, ociRoot string, state *SandboxState) (map
 		return nil, "", err
 	}
 	// Never upgrade an old live instance from a template inspected only now.
-	if err := setSnapshotKernelProvenance(document, state.BootKernelSHA256, ""); err != nil {
+	if err := setSnapshotKernelProvenance(document, state.BootKernelSHA256, state.bootKernelCmdline()); err != nil {
 		return nil, "", err
 	}
 	if state.Config.Desired.RootfsBootDigest != "" {

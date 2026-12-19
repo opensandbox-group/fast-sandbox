@@ -47,6 +47,7 @@ type buildOptions struct {
 	diskSizeGiB         int
 	snapfilesSizeMB     int
 	rootfsDriveID       string
+	pciEnabled          bool
 	bootArgs            string
 	initPath            string
 	initScriptFile      string
@@ -104,6 +105,11 @@ func newBuildCommand() *cobra.Command {
 			return runBuild(cmd.Context(), options)
 		},
 	}
+	options.bindBuildFlags(command)
+	return command
+}
+
+func (options *buildOptions) bindBuildFlags(command *cobra.Command) {
 	flags := command.Flags()
 	flags.Uint32Var(&options.guestControlPort, "guest-control-port", 0, "validate an injected root filesystem helper on the reserved vsock port 1234")
 	flags.StringVar(&options.manifestExtraFile, "manifest-extra-file", "", "optional guestNetwork, lineage and platform fields to supplement the VM manifest")
@@ -119,6 +125,7 @@ func newBuildCommand() *cobra.Command {
 	flags.IntVar(&options.diskSizeGiB, "disk-size-gb", defaultBuildDiskSizeGiB, "rootfs virtual disk size in GiB")
 	flags.IntVar(&options.snapfilesSizeMB, "snapfiles-size-mb", 0, "snapfiles virtual disk size in MiB (default: derived from memfile + vmstate + headroom)")
 	flags.StringVar(&options.rootfsDriveID, "rootfs-drive-id", defaultRootfsDriveID, "drive_id the rootfs is attached with (baked into the snapshot)")
+	flags.BoolVar(&options.pciEnabled, "enable-pci", false, "use VirtIO-PCI instead of MMIO for the guest devices")
 	flags.StringVar(&options.bootArgs, "boot-args", "", "full kernel boot-args override (default: console=ttyS0 ... init=<init-path>)")
 	flags.StringVar(&options.initPath, "init-path", defaultInitPath, "guest path of the injected init script")
 	flags.StringVar(&options.initScriptFile, "init-script-file", "", "custom init script file (default: built-in redis script)")
@@ -131,7 +138,6 @@ func newBuildCommand() *cobra.Command {
 	_ = command.MarkFlagRequired("source")
 	_ = command.MarkFlagRequired("output")
 	_ = command.MarkFlagRequired("kernel")
-	return command
 }
 
 // outputNames splits --output (<name>:<tag>) and derives the logical image
