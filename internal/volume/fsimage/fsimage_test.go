@@ -599,3 +599,65 @@ func TestCheckMountIsolated(t *testing.T) {
 	_, err = CheckMountIsolated(filepath.Join(dir, "missing"))
 	require.Error(t, err)
 }
+
+func TestCleanupEmptyClaimDirDoesNotUnlinkActiveProvisionLocks(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+
+	provisionStarted := make(chan struct{})
+	releaseProvision := make(chan struct{})
+
+	storeA, err := NewStore(StoreConfig{
+		DriverKind: "posix",
+		MountPath:  mountPath,
+		NodeName:   "node-a",
+		Locker:     NewOFDLocker(),
+		Provision: ProvisionOptions{
+			FormatExt4: func(_ context.Context, path string, sizeBytes int64) error {
+				close(provisionStarted)
+				<-releaseProvision
+				writeSyntheticExt4(t, path, sizeBytes, ext4FeatureIncompatCsumSeed, ext4FeatureRoCompatMetaCsum, ext4Magic)
+				return nil
+			},
+		},
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, storeA.Close()) }()
+
+	storeB := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, storeB.Close()) }()
+
+	ownerA := testIdentity("prov-a")
+	prepErrCh := make(chan error, 1)
+	go func() {
+		_, prepErr := storeA.Prepare(ctx, ownerA, volumecontract.VolumeRequest{
+			ClaimName:         "concurrent-prov",
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		prepErrCh <- prepErr
+	}()
+
+	// Wait until A holds claimDir/lock and leases/.ctl.lock mid-ProvisionDisk
+	// (neither disk.ext4 nor meta.json exists yet).
+	<-provisionStarted
+	lockPath := storeA.Layout().ClaimLockPath("default", "concurrent-prov")
+	beforeInfo, err := os.Lstat(lockPath)
+	require.NoError(t, err)
+
+	// Concurrent cleanupEmptyClaimDir from another goroutine must abort on lock
+	// contention and never unlink A's active lock or .ctl.lock inodes.
+	storeB.cleanupEmptyClaimDir("default", "concurrent-prov")
+
+	afterInfo, err := os.Lstat(lockPath)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(beforeInfo, afterInfo), "cleanupEmptyClaimDir must not unlink active lock inode")
+
+	close(releaseProvision)
+	require.NoError(t, <-prepErrCh)
+
+	// A third caller attempting EX TryLock must still be blocked by A's live lock.
+	_, lockErr := storeB.Locker().TryLock(lockPath, LockExclusive)
+	require.ErrorIs(t, lockErr, ErrLockContended)
+	require.NoError(t, storeA.Release(ctx, ownerA, "concurrent-prov", volumecontract.ReleaseOptions{}))
+}

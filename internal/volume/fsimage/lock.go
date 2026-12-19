@@ -89,6 +89,38 @@ func (h *fdLockHandle) SameFile(path string) (bool, error) {
 	return os.SameFile(fdInfo, pathInfo), nil
 }
 
+type existingLocker interface {
+	TryLockExisting(path string, mode LockMode) (LockHandle, error)
+}
+
+func openExistingLockFile(path string) (*os.File, error) {
+	f, err := openNoFollow(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// tryLockExisting acquires a non-blocking lock only if path already exists,
+// without creating directories or lock files. Returns (nil, nil) when path
+// does not exist.
+func tryLockExisting(locker Locker, path string, mode LockMode) (LockHandle, error) {
+	if el, ok := locker.(existingLocker); ok {
+		h, err := el.TryLockExisting(path, mode)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return h, err
+	}
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return locker.TryLock(path, mode)
+}
+
 func openLockFile(path string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
 		return nil, fmt.Errorf("create lock directory for %q: %w", path, err)

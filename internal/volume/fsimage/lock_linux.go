@@ -27,6 +27,18 @@ func (l ofdLocker) TryLock(path string, mode LockMode) (LockHandle, error) {
 	if err != nil {
 		return nil, err
 	}
+	return lockOFDFile(f, path, mode)
+}
+
+func (l ofdLocker) TryLockExisting(path string, mode LockMode) (LockHandle, error) {
+	f, err := openExistingLockFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return lockOFDFile(f, path, mode)
+}
+
+func lockOFDFile(f *os.File, path string, mode LockMode) (LockHandle, error) {
 	flock := unix.Flock_t{
 		Type:   ofdLockType(mode),
 		Whence: io.SeekStart,
@@ -82,6 +94,18 @@ func (l flockLocker) TryLock(path string, mode LockMode) (LockHandle, error) {
 	if err != nil {
 		return nil, err
 	}
+	return lockFlockFile(f, path, mode)
+}
+
+func (l flockLocker) TryLockExisting(path string, mode LockMode) (LockHandle, error) {
+	f, err := openExistingLockFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return lockFlockFile(f, path, mode)
+}
+
+func lockFlockFile(f *os.File, path string, mode LockMode) (LockHandle, error) {
 	how := unix.LOCK_EX | unix.LOCK_NB
 	if mode == LockShared {
 		how = unix.LOCK_SH | unix.LOCK_NB

@@ -26,6 +26,10 @@ func (l ofdLocker) TryLock(path string, mode LockMode) (LockHandle, error) {
 	return tryFlock(path, mode)
 }
 
+func (l ofdLocker) TryLockExisting(path string, mode LockMode) (LockHandle, error) {
+	return tryFlockExisting(path, mode)
+}
+
 func (l ofdLocker) Lock(ctx context.Context, path string, mode LockMode) (LockHandle, error) {
 	return pollLock(ctx, l, path, mode)
 }
@@ -42,6 +46,10 @@ func (l flockLocker) TryLock(path string, mode LockMode) (LockHandle, error) {
 	return tryFlock(path, mode)
 }
 
+func (l flockLocker) TryLockExisting(path string, mode LockMode) (LockHandle, error) {
+	return tryFlockExisting(path, mode)
+}
+
 func (l flockLocker) Lock(ctx context.Context, path string, mode LockMode) (LockHandle, error) {
 	return pollLock(ctx, l, path, mode)
 }
@@ -51,6 +59,18 @@ func tryFlock(path string, mode LockMode) (LockHandle, error) {
 	if err != nil {
 		return nil, err
 	}
+	return lockFlockFile(f, path, mode)
+}
+
+func tryFlockExisting(path string, mode LockMode) (LockHandle, error) {
+	f, err := openExistingLockFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return lockFlockFile(f, path, mode)
+}
+
+func lockFlockFile(f *os.File, path string, mode LockMode) (LockHandle, error) {
 	how := unix.LOCK_EX | unix.LOCK_NB
 	if mode == LockShared {
 		how = unix.LOCK_SH | unix.LOCK_NB
