@@ -120,17 +120,18 @@ func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) err
 	if err := v.rehydrateLocked(); err != nil {
 		return err
 	}
-	if v.anyFrozenLocked() {
-		if operationID == "" || v.freezeOwner != operationID {
-			return errors.New("volumes already frozen")
-		}
-		v.scheduleAutoThawLocked(lease)
-		return nil
+	if v.anyFrozenLocked() && (operationID == "" || v.freezeOwner != operationID) {
+		return errors.New("volumes already frozen")
 	}
 	var newlyFrozen []*volumeHandle
+	hasFrozen := false
 	for _, k := range v.sortedKeysLocked() {
 		h := v.fds[k]
 		if h.readOnly {
+			continue
+		}
+		if h.frozen {
+			hasFrozen = true
 			continue
 		}
 		if err := v.env.ioctlInt(h.fd, fsFreeze, 0); err != nil {
@@ -150,8 +151,9 @@ func (v *volumeState) freezeVolumes(lease time.Duration, operationID string) err
 		}
 		h.frozen = true
 		newlyFrozen = append(newlyFrozen, h)
+		hasFrozen = true
 	}
-	if len(newlyFrozen) > 0 {
+	if hasFrozen {
 		v.freezeOwner = operationID
 		v.scheduleAutoThawLocked(lease)
 	}
@@ -212,15 +214,15 @@ func (v *volumeState) thawVolumes(operationID string) error {
 func (v *volumeState) unmountVolumes() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.cancelFreezeTimerLocked()
-	v.freezeOwner = ""
-	if err := v.rehydrateLocked(); err != nil {
-		return err
-	}
 	raw, err := os.ReadFile(v.env.mountInfoPath)
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
 	}
+	if err := v.rehydrateLocked(); err != nil {
+		return err
+	}
+	v.cancelFreezeTimerLocked()
+	v.freezeOwner = ""
 	byDev, thawFailedDevs, errs := v.syncWritableLocked()
 	mounts, occluded := planTier2Unmounts(parseMountInfo(raw))
 	errs = append(errs, v.detachTier2MountsLocked(mounts, byDev, thawFailedDevs)...)

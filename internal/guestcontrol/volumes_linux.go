@@ -445,6 +445,9 @@ func (v *volumeState) attachTier2(
 	if hasConflictingVolumeMount(entries, canonicalGuest) {
 		return "", fmt.Errorf("mountPath %s already mounted with conflicting volume configuration", canonicalGuest)
 	}
+	if child, ok := findMountedVolumeDescendant(entries, seenCanonical, canonicalGuest); ok {
+		return "", fmt.Errorf("mountPath %s would shadow existing mounted volume at %s", canonicalGuest, child)
+	}
 	if err := checkMountPathCollisions(v.env.procRoot, canonicalGuest, v.env.selfPID, expectRestart); err != nil {
 		return "", err
 	}
@@ -454,6 +457,21 @@ func (v *volumeState) attachTier2(
 	}
 	seenCanonical[canonicalGuest] = struct{}{}
 	return canonicalHost, nil
+}
+
+func findMountedVolumeDescendant(entries []mountInfoEntry, seenCanonical map[string]struct{}, canonicalGuest string) (string, bool) {
+	prefix := canonicalGuest + "/"
+	for _, e := range entries {
+		if isTier2VolumeMount(e) && strings.HasPrefix(e.mountPoint, prefix) {
+			return e.mountPoint, true
+		}
+	}
+	for mounted := range seenCanonical {
+		if strings.HasPrefix(mounted, prefix) {
+			return mounted, true
+		}
+	}
+	return "", false
 }
 
 func (v *volumeState) openOrCreateMountTarget(guestRoot *os.Root, mountPath, relTarget string) (*os.File, string, string, error) {
