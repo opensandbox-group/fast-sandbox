@@ -528,6 +528,47 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 	waitUnfrozen("explicit-thaw retry", 2)
 	h.env.ioctlInt = origIoctl
 
+	// Partial-freeze + rollback-thaw failure: same-owner retry must freeze remaining writable drives before succeeding.
+	hPartialFreeze := newVolHarness(t)
+	hPartialFreeze.addDevice(t, "vdb", ext4SuperMagic, uuidRW)
+	hPartialFreeze.addDevice(t, "vdc", ext4SuperMagic, uuidRO)
+	if out := hPartialFreeze.callMount([]VolumeSpec{
+		{FSUUID: uuidRW, Mounts: []VolumeMountTarget{{MountPath: "/mnt/rw1"}}},
+		{FSUUID: uuidRO, Mounts: []VolumeMountTarget{{MountPath: "/mnt/rw2"}}},
+	}, false); out.Error != "" {
+		t.Fatalf("mount partial-freeze fixture: %s", out.Error)
+	}
+	fd1, fd2 := hPartialFreeze.service.volumes.fds[uuidRW].fd, hPartialFreeze.service.volumes.fds[uuidRO].fd
+	hPartialFreeze.env.thawRetryInterval = time.Hour // keep partial state intact until explicit retry
+	origPF, failFD2 := hPartialFreeze.env.ioctlInt, true
+	hPartialFreeze.env.ioctlInt = func(fd int, req uint, val int) error {
+		if req == fsFreeze && fd == fd2 && failFD2 {
+			return unix.EIO
+		}
+		if req == fsThaw && fd == fd1 && failFD2 {
+			return unix.EIO
+		}
+		return origPF(fd, req, val)
+	}
+	if out := hPartialFreeze.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-partial"); !strings.Contains(out.Error, "rollback thaw") {
+		t.Fatalf("expected freeze + rollback thaw error, got %q", out.Error)
+	}
+	// Retry while fd2 still fails must remain failed (never acknowledge partial freeze).
+	if out := hPartialFreeze.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-partial"); out.Error == "" {
+		t.Fatal("same-owner retry succeeded while second volume was still unfrozen")
+	}
+	// Once fd2 recovers, same-owner retry freezes fd2 and leaves both drives frozen.
+	failFD2 = false
+	if out := hPartialFreeze.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-partial"); out.Error != "" {
+		t.Fatalf("same-owner retry after recovery failed: %s", out.Error)
+	}
+	hPartialFreeze.service.volumes.mu.Lock()
+	bothFrozen := hPartialFreeze.service.volumes.fds[uuidRW].frozen && hPartialFreeze.service.volumes.fds[uuidRO].frozen
+	hPartialFreeze.service.volumes.mu.Unlock()
+	if !bothFrozen {
+		t.Fatal("same-owner retry did not freeze remaining writable volume")
+	}
+
 	// Unmount: syncfs RW fd, unmount deepest-first, EBUSY freezes via still-open fd + MNT_DETACH, ignores /dev/vda.
 	h.setMountInfo(t,
 		"10 1 254:0 / / rw - ext4 /dev/vda rw",
@@ -872,6 +913,19 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		if slices.Contains(h.attaches, "move:"+hostPathUnderRoot(h.env.guestRoot, "/mnt/a")) ||
 			!slices.Contains(h.attaches, "move:"+hostPathUnderRoot(h.env.guestRoot, "/mnt/b")) {
 			t.Fatalf("partial retry should attach only /mnt/b, got %v", h.attaches)
+		}
+
+		// Adding a pending ancestor mount while a descendant volume is already mounted must fail closed.
+		hParent := newVolHarness(t)
+		hParent.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		hParent.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		hParent.mkdir(t, "workspace/models")
+		hParent.setMountInfo(t, "20 10 254:16 /models /workspace/models ro - ext4 /dev/vdb ro,noload")
+		if out := hParent.callMount([]VolumeSpec{
+			{FSUUID: uuid1, ReadOnly: true, Mounts: []VolumeMountTarget{{MountPath: "/workspace/models", SubPath: "models", ReadOnly: true}}},
+			{FSUUID: uuid2, Mounts: []VolumeMountTarget{{MountPath: "/workspace"}}},
+		}, false); !strings.Contains(out.Error, "would shadow existing mounted volume") {
+			t.Fatalf("expected shadowing error for pending parent over mounted child, got %q", out.Error)
 		}
 	})
 
