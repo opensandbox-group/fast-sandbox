@@ -305,18 +305,63 @@ func (s *Store) acquireClaimLock(namespace, claimName string, readOnly bool) (Lo
 }
 
 // cleanupEmptyClaimDir best-effort removes lock-only directories left behind by
-// a failed initial creation or a raced autoDelete, never touching a claim that
-// contains disk.ext4 or meta.json.
+// a failed initial creation or a raced autoDelete. It acquires non-blocking
+// exclusive locks on existing lock and leases/.ctl.lock files and re-verifies
+// SameFile and absence of disk.ext4/meta.json/leases before unlinking so a
+// concurrent first-time Prepare cannot have its active lock inodes unlinked.
 func (s *Store) cleanupEmptyClaimDir(namespace, claimName string) {
-	diskExists, diskErr := regularFileExists(s.layout.ClaimDiskPath(namespace, claimName))
-	metaExists, metaErr := regularFileExists(s.layout.ClaimMetaPath(namespace, claimName))
-	if diskErr != nil || metaErr != nil || diskExists || metaExists {
+	claimDir := s.layout.ClaimDir(namespace, claimName)
+	if _, err := os.Lstat(claimDir); err != nil {
 		return
 	}
-	_ = removeIfExists(s.layout.ClaimLeaseCtlLockPath(namespace, claimName))
+
+	lockPath := s.layout.ClaimLockPath(namespace, claimName)
+	claimLock, err := tryLockExisting(s.locker, lockPath, LockExclusive)
+	if err != nil {
+		return
+	}
+	if claimLock != nil {
+		defer func() { _ = claimLock.Unlock() }()
+	}
+
+	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(namespace, claimName)
+	ctlLock, err := tryLockExisting(s.locker, ctlLockPath, LockExclusive)
+	if err != nil {
+		return
+	}
+	if ctlLock != nil {
+		defer func() { _ = ctlLock.Unlock() }()
+	}
+
+	if !lockMatchesOrAbsent(claimLock, lockPath) || !lockMatchesOrAbsent(ctlLock, ctlLockPath) {
+		return
+	}
+
+	diskExists, diskErr := regularFileExists(s.layout.ClaimDiskPath(namespace, claimName))
+	metaExists, metaErr := regularFileExists(s.layout.ClaimMetaPath(namespace, claimName))
+	tmpExists, tmpErr := regularFileExists(s.layout.ClaimDiskPath(namespace, claimName) + ".tmp")
+	inv, invErr := ReadLeaseInventory(s.layout.ClaimLeasesDir(namespace, claimName))
+	if diskErr != nil || metaErr != nil || tmpErr != nil || invErr != nil || diskExists || metaExists || tmpExists || !inv.Empty() {
+		return
+	}
+
+	if ctlLock != nil {
+		_ = removeIfExists(ctlLockPath)
+	}
 	_ = os.Remove(s.layout.ClaimLeasesDir(namespace, claimName))
-	_ = removeIfExists(s.layout.ClaimLockPath(namespace, claimName))
-	_ = os.Remove(s.layout.ClaimDir(namespace, claimName))
+	if claimLock != nil {
+		_ = removeIfExists(lockPath)
+	}
+	_ = os.Remove(claimDir)
+}
+
+func lockMatchesOrAbsent(handle LockHandle, path string) bool {
+	if handle != nil {
+		same, err := handle.SameFile(path)
+		return err == nil && same
+	}
+	_, err := os.Lstat(path)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 func (s *Store) ensureClaimProvisioned(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, now time.Time) (ClaimMeta, bool, error) {
