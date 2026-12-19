@@ -201,7 +201,9 @@ func (v *volumeState) thawVolumes(operationID string) error {
 		}
 		h.frozen = false
 	}
-	if !v.anyFrozenLocked() {
+	if v.anyFrozenLocked() {
+		v.scheduleAutoThawLocked(max(v.env.thawRetryInterval, time.Millisecond))
+	} else {
 		v.freezeOwner = ""
 	}
 	return errors.Join(errs...)

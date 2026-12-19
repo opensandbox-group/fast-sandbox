@@ -483,12 +483,12 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 		t.Fatal("same-owner refresh or thaw failed")
 	}
 	h.env.thawRetryInterval = 15 * time.Millisecond
-	origIoctl, attempts := h.env.ioctlInt, 0
+	origIoctl, attempts, failUntil := h.env.ioctlInt, 0, 2
 	h.env.ioctlInt = func(fd int, req uint, val int) error {
 		if req == fsThaw {
 			h.mu.Lock()
 			attempts++
-			fail := attempts <= 2
+			fail := attempts <= failUntil
 			h.mu.Unlock()
 			if fail {
 				return unix.EIO
@@ -496,24 +496,37 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 		}
 		return origIoctl(fd, req, val)
 	}
+	waitUnfrozen := func(label string, minAttempts int) {
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			h.service.volumes.mu.Lock()
+			done := !h.service.volumes.fds[uuidRW].frozen && h.service.volumes.freezeOwner == ""
+			h.service.volumes.mu.Unlock()
+			if done {
+				break
+			}
+		}
+		h.service.volumes.mu.Lock()
+		frozen, owner := h.service.volumes.fds[uuidRW].frozen, h.service.volumes.freezeOwner
+		h.service.volumes.mu.Unlock()
+		if frozen || owner != "" || attempts < minAttempts {
+			t.Fatalf("%s failed: frozen=%t owner=%q attempts=%d", label, frozen, owner, attempts)
+		}
+	}
 	if out := h.callQuiesce(VolumeQuiesceFreeze, 15); out.Error != "" {
 		t.Fatalf("retry auto-thaw freeze: %s", out.Error)
 	}
-	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		h.service.volumes.mu.Lock()
-		done := !h.service.volumes.fds[uuidRW].frozen
-		h.service.volumes.mu.Unlock()
-		if done {
-			break
-		}
+	waitUnfrozen("auto-thaw retry", 3)
+
+	// Explicit thaw failure also re-arms retry instead of leaving the volume frozen indefinitely.
+	attempts, failUntil = 0, 1
+	if out := h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-r"); out.Error != "" {
+		t.Fatalf("explicit-thaw retry freeze: %s", out.Error)
 	}
+	if out := h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-r"); !strings.Contains(out.Error, "thaw volume") {
+		t.Fatalf("expected explicit thaw error, got %q", out.Error)
+	}
+	waitUnfrozen("explicit-thaw retry", 2)
 	h.env.ioctlInt = origIoctl
-	h.service.volumes.mu.Lock()
-	if h.service.volumes.fds[uuidRW].frozen || attempts < 3 {
-		h.service.volumes.mu.Unlock()
-		t.Fatalf("auto-thaw retry failed: attempts=%d", attempts)
-	}
-	h.service.volumes.mu.Unlock()
 
 	// Unmount: syncfs RW fd, unmount deepest-first, EBUSY freezes via still-open fd + MNT_DETACH, ignores /dev/vda.
 	h.setMountInfo(t,
