@@ -87,7 +87,7 @@ type VMMemorySnapshot struct {
 }
 
 type VMMachine struct {
-	// PCIEnabled selects the native VMM device transport. Older artifacts used MMIO.
+	// PCIEnabled selects VirtIO-PCI for native and OCI artifacts. Older artifacts used MMIO.
 	PCIEnabled      bool   `json:"pciEnabled,omitempty"`
 	VCPUCount       int    `json:"vcpuCount"`
 	MemoryMiB       int64  `json:"memoryMiB"`

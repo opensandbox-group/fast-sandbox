@@ -1796,6 +1796,13 @@ func TestSandboxTemplatePCIEnabledAnnotation(t *testing.T) {
 			annotation: ptr("false"),
 		},
 		{
+			name:       "overlaybd-true-enables-pci",
+			format:     apiv1alpha2.ArtifactFormatOverlayBD,
+			publish:    "oci://registry.example.com/templates/alpine",
+			annotation: ptr("true"),
+			wantEnv:    true,
+		},
+		{
 			name:    "overlaybd-absent-keeps-mmio",
 			format:  apiv1alpha2.ArtifactFormatOverlayBD,
 			publish: "oci://registry.example.com/templates/alpine",
@@ -1828,7 +1835,12 @@ func TestSandboxTemplatePCIEnabledAnnotation(t *testing.T) {
 			require.Len(t, pods, 1)
 			require.NotContains(t, pods[0].Annotations, PCIEnabledAnnotation)
 
-			entry := builderEnvEntry(&pods[0], builderPCIEnabledEnvName)
+			wantName, otherName := "FSB_NATIVE_PCI_ENABLED", "FSB_PCI_ENABLED"
+			if test.format == apiv1alpha2.ArtifactFormatOverlayBD {
+				wantName, otherName = otherName, wantName
+			}
+			require.Nil(t, builderEnvEntry(&pods[0], otherName))
+			entry := builderEnvEntry(&pods[0], wantName)
 			if test.wantEnv {
 				require.NotNil(t, entry)
 				require.Equal(t, "1", entry.Value)
@@ -1878,7 +1890,7 @@ func TestSandboxTemplateInvalidPCIEnabledFailsBeforeCreatingPod(t *testing.T) {
 	}
 }
 
-func TestSandboxTemplatePCIEnabledRejectedForOverlayBD(t *testing.T) {
+func TestSandboxTemplateInvalidPCIEnabledRecoveryForOverlayBD(t *testing.T) {
 	for _, fix := range []struct {
 		name  string
 		apply func(annotations map[string]string)
@@ -1891,7 +1903,7 @@ func TestSandboxTemplatePCIEnabledRejectedForOverlayBD(t *testing.T) {
 			template.Spec.Output.Format = apiv1alpha2.ArtifactFormatOverlayBD
 			template.Spec.Output.Publish = "oci://registry.example.com/templates/alpine"
 			template.Spec.Output.PublishSecretRef = &corev1.LocalObjectReference{Name: "docker-creds"}
-			template.Annotations = map[string]string{PCIEnabledAnnotation: "true"}
+			template.Annotations = map[string]string{PCIEnabledAnnotation: "yes"}
 
 			r := newSandboxTemplateReconciler(t, template)
 			key := client.ObjectKeyFromObject(template)
@@ -1902,10 +1914,10 @@ func TestSandboxTemplatePCIEnabledRejectedForOverlayBD(t *testing.T) {
 			condition := findBuildCondition(t, &updated)
 			require.Equal(t, reasonInvalidPCIEnabled, condition.Reason)
 			require.Equal(t, corev1.ConditionFalse, condition.Status)
-			require.Contains(t, condition.Message, "overlaybd/OCI")
+			require.Contains(t, condition.Message, PCIEnabledAnnotation)
 			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
 
-			// Still unsupported: stays Failed without a Pod.
+			// Still invalid: stays Failed without a Pod.
 			reconcileOnce(t, r, key)
 			require.Empty(t, listBuilderPods(t, r, "tenant-a"))
 
@@ -1920,6 +1932,7 @@ func TestSandboxTemplatePCIEnabledRejectedForOverlayBD(t *testing.T) {
 			pods := listBuilderPods(t, r, "tenant-a")
 			require.Len(t, pods, 1)
 			require.Nil(t, builderEnvEntry(&pods[0], builderPCIEnabledEnvName))
+			require.Nil(t, builderEnvEntry(&pods[0], builderOCIPCIEnabledEnvName))
 		})
 	}
 }

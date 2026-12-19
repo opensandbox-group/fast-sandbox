@@ -407,10 +407,7 @@ func validateCaptureHelper(expected *artifacts.VMGuestControl, actual guestcontr
 
 func recordRootfsBootMetadata(manifest *artifacts.VMManifest, state *SandboxState, helperVersion string) error {
 	// A mutable source tag may now select a different transport and kernel command line.
-	var cmdline string
-	if state.Direct != nil && state.Direct.Prepared != nil {
-		cmdline = state.Direct.Prepared.Boot.KernelCmdline
-	}
+	cmdline := state.bootKernelCmdline()
 	if cmdline == "" && manifest.Machine.PCIEnabled != state.BootPCIEnabled {
 		return errors.New("source PCI setting differs from the running VM and its boot kernel command line is missing")
 	}

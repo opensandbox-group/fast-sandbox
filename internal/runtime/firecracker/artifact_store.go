@@ -835,6 +835,9 @@ func buildBootParameters(
 		ResourceLimits:  admittedResourceLimits(admittedLimits),
 		EngineMetadata:  make(map[string]string),
 	}
+	if manifest.Machine.PCIEnabled {
+		boot.EngineMetadata[EngineMetadataPCIEnabled] = engineMetaBoolTrue
+	}
 	if hasManifest && manifest.Machine.RootfsDrivePath != "" && rootfsDrivePath == "" {
 		boot.RootfsDrivePath = manifest.Machine.RootfsDrivePath
 	}

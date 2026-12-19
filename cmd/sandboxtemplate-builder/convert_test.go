@@ -203,25 +203,33 @@ func TestDefaultGuestReportingInitWiring(t *testing.T) {
 	}
 }
 
-func TestGuestInitPCIGateIsNativeOptIn(t *testing.T) {
+func TestGuestInitPCIGateIsOptIn(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		format  apiv1alpha2.ArtifactFormat
-		publish string
-		env     string
-		wantPCI bool
+		name      string
+		format    apiv1alpha2.ArtifactFormat
+		publish   string
+		env       string
+		nativeEnv string
+		wantPCI   bool
 	}{
 		{name: "native default MMIO", format: apiv1alpha2.ArtifactFormatNative},
-		{name: "native PCI opt-in", format: apiv1alpha2.ArtifactFormatNative, env: "1", wantPCI: true},
-		{name: "native explicit MMIO", format: apiv1alpha2.ArtifactFormatNative, env: "0"},
-		{name: "native nonnumeric value", format: apiv1alpha2.ArtifactFormatNative, env: "true"},
-		{name: "overlaybd stays MMIO", format: apiv1alpha2.ArtifactFormatOverlayBD, env: "1"},
-		{name: "OCI output stays MMIO", format: apiv1alpha2.ArtifactFormatNative, publish: "oci://example.test/image", env: "1"},
+		{name: "native PCI opt-in", format: apiv1alpha2.ArtifactFormatNative, nativeEnv: "1", wantPCI: true},
+		{name: "native explicit MMIO", format: apiv1alpha2.ArtifactFormatNative, nativeEnv: "0"},
+		{name: "native nonnumeric value", format: apiv1alpha2.ArtifactFormatNative, nativeEnv: "true"},
+		{name: "overlaybd stays MMIO", format: apiv1alpha2.ArtifactFormatOverlayBD, nativeEnv: "1"},
+		{name: "OCI output stays MMIO", format: apiv1alpha2.ArtifactFormatNative, publish: "oci://example.test/image", nativeEnv: "1"},
+		{name: "native general opt-in", format: apiv1alpha2.ArtifactFormatNative, env: "1", wantPCI: true},
+		{name: "native legacy opt-in with general off", format: apiv1alpha2.ArtifactFormatNative, env: "0", nativeEnv: "1", wantPCI: true},
+		{name: "overlaybd default MMIO", format: apiv1alpha2.ArtifactFormatOverlayBD},
+		{name: "overlaybd nonnumeric value", format: apiv1alpha2.ArtifactFormatOverlayBD, env: "true"},
+		{name: "overlaybd PCI", format: apiv1alpha2.ArtifactFormatOverlayBD, publish: "oci://example.test/image", env: "1", wantPCI: true},
+		{name: "OCI output PCI", format: apiv1alpha2.ArtifactFormatNative, publish: "oci://example.test/image", env: "1", wantPCI: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(nativePCIEnv, tc.env)
+			t.Setenv(pciEnv, tc.env)
+			t.Setenv(nativePCIEnv, tc.nativeEnv)
 			spec := apiv1alpha2.SandboxTemplateSpec{Output: apiv1alpha2.OutputSpec{Format: tc.format, Publish: tc.publish}}
-			enabled := nativePCIEnabled(spec)
+			enabled := buildPCIEnabled(spec)
 			if enabled != tc.wantPCI {
 				t.Fatalf("PCI enabled = %t; want %t", enabled, tc.wantPCI)
 			}

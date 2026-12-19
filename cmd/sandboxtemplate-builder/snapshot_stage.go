@@ -155,7 +155,7 @@ func runPreparationBoot(in snapshotStageInputs) (*vmm, snapshotPhaseTimings, err
 	bootSocket := filepath.Join(in.workdir, "boot.sock")
 	phaseStarted := time.Now()
 
-	pciEnabled := nativePCIEnabled(in.spec)
+	pciEnabled := buildPCIEnabled(in.spec)
 	bootArgs, err := buildGuestBootArgs(in.spec, pciEnabled)
 	if err != nil {
 		return nil, snapshotPhaseTimings{}, err

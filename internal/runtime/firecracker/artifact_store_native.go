@@ -234,10 +234,6 @@ func (p *nativeArtifactProvider) prepare(
 		bootCompat,
 	)
 
-	if manifest.Machine.PCIEnabled {
-		boot.EngineMetadata[EngineMetadataPCIEnabled] = engineMetaBoolTrue
-	}
-
 	sourceLimits := snapshotResourceLimits(manifest)
 	resolvedSource := directvm.ArtifactRef{
 		Ref:            ref,

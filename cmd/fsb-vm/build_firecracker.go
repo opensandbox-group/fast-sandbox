@@ -34,6 +34,17 @@ const (
 	buildVMID = "fsb-vm-build"
 )
 
+func (options *buildOptions) kernelCmdline() string {
+	if strings.TrimSpace(options.bootArgs) != "" {
+		return options.bootArgs
+	}
+	args := defaultBootArgs
+	if options.pciEnabled {
+		args = strings.Replace(args, " pci=off", "", 1)
+	}
+	return args + " init=" + options.initPath
+}
+
 // defaultInitScript renders the init script baked into the rootfs for the
 // redis sample: it mounts /proc and /sys, reports guest FPR kernel support,
 // enters the image workdir and execs redis-server. --init-script-file replaces
@@ -148,17 +159,12 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 		return "", "", err
 	}
 
-	bootArgs := options.bootArgs
-	if strings.TrimSpace(bootArgs) == "" {
-		bootArgs = defaultBootArgs + " init=" + options.initPath
-	}
-
 	pinnedKernel := filepath.Join(runtimeDir, "boot-kernel")
 	options.kernelSHA256, err = firecrackerconfig.PinKernel(options.kernel, pinnedKernel)
 	if err != nil {
 		return "", "", err
 	}
-	process, err := launchFirecracker(global.firecrackerBin, runtimeDir, apiSocket, buildVMID, serialLog)
+	process, err := launchFirecracker(global.firecrackerBin, runtimeDir, apiSocket, buildVMID, serialLog, options.pciEnabled)
 	if err != nil {
 		return "", "", err
 	}
@@ -179,7 +185,7 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 	if err := client.waitReady(readyCtx); err != nil {
 		return "", "", err
 	}
-	if err := configureBuildVM(ctx, client, options, pinnedKernel, bootArgs); err != nil {
+	if err := configureBuildVM(ctx, client, options, pinnedKernel); err != nil {
 		return "", "", err
 	}
 
@@ -223,14 +229,14 @@ func coldBootAndSnapshot(ctx context.Context, options *buildOptions, workDir, ro
 	return vmstatePath, memfilePath, nil
 }
 
-func configureBuildVM(ctx context.Context, client *firecrackerClient, options *buildOptions, pinnedKernel, bootArgs string) error {
+func configureBuildVM(ctx context.Context, client *firecrackerClient, options *buildOptions, pinnedKernel string) error {
 	vsockPath := ""
 	if options.guestControlPort != 0 {
 		vsockPath = "guest-control.sock"
 	}
 	ops := firecrackerconfig.BuildBoot(firecrackerconfig.BuildBootSpec{
 		KernelPath:    pinnedKernel,
-		BootArgs:      bootArgs,
+		BootArgs:      options.kernelCmdline(),
 		VCPUCount:     options.vcpu,
 		MemoryMiB:     int64(options.memoryMB),
 		RootfsDriveID: options.rootfsDriveID,
