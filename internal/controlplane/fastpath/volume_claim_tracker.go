@@ -412,8 +412,10 @@ func (t *VolumeClaimTracker) commitReservationLocked(
 		return &VolumeClaimReservation{tracker: t, done: true}
 	}
 	if sandboxUID != "" {
-		t.upsertActiveLocked(namespace, sandboxName, sandboxUID, specHash, reqs)
-		return &VolumeClaimReservation{tracker: t, directUID: sandboxUID}
+		if _, alreadyTracked := t.bySandbox[sandboxUID]; !alreadyTracked {
+			t.upsertActiveLocked(namespace, sandboxName, sandboxUID, specHash, reqs)
+			return &VolumeClaimReservation{tracker: t, directUID: sandboxUID}
+		}
 	}
 	t.nextToken++
 	token := t.nextToken
