@@ -525,15 +525,24 @@ func TestStoreIdempotentPrepareReattachAndCloseFence(t *testing.T) {
 	})
 	require.ErrorIs(t, err, volumecontract.ErrVolumeInUse)
 
-	// reattachAlreadyHeld enforces expectedEpoch > 0 and matching epoch.
+	// reattachAlreadyHeld enforces expectedFSUUID and expectedEpoch > 0.
 	_, err = store.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
 		ClaimName:   "idem-vol",
+		FSUUID:      uuid.NewString(),
+		VolumeEpoch: prep1.VolumeEpoch,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeFSUUIDMismatch)
+
+	_, err = store.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
+		ClaimName:   "idem-vol",
+		FSUUID:      prep1.FSUUID,
 		VolumeEpoch: 0,
 	})
 	require.ErrorIs(t, err, volumecontract.ErrVolumeEpochMismatch)
 
 	rec, err := store.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
 		ClaimName:   "idem-vol",
+		FSUUID:      prep1.FSUUID,
 		VolumeEpoch: prep1.VolumeEpoch,
 	})
 	require.NoError(t, err)
@@ -875,4 +884,154 @@ func TestConcurrentReadOnlyPrepareRetriesDoNotLeakLock(t *testing.T) {
 	})
 	require.NoError(t, err, "no leaked shared lock fd may block subsequent RWO Prepare")
 	require.NoError(t, store.Release(ctx, writer, "rox-race", volumecontract.ReleaseOptions{}))
+}
+
+func TestSyncPauseAndMarkMountedRevalidateFenceUnderControlLock(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("overlapping SyncPause cannot roll back resumed generation lease", func(t *testing.T) {
+		mountPath := t.TempDir()
+		storeA := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, storeA.Close()) }()
+		storeB := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, storeB.Close()) }()
+
+		gen1 := testIdentity("sp-uid")
+		gen2 := gen1
+		gen2.InstanceGeneration = 2
+		gen2.AssignmentAttempt = 2
+		gen2.RuntimeInstanceID = "rt-sp-uid-g2"
+		gen2.FastletPodUID = "pod-b"
+
+		prep, err := storeA.Prepare(ctx, gen1, volumecontract.VolumeRequest{
+			ClaimName:           "sp-race-vol",
+			SizeBytes:           4 << 20,
+			CreateIfNotExists:   true,
+			DeleteOnTermination: true,
+		})
+		require.NoError(t, err)
+
+		// Hold leases/.ctl.lock to force SyncPause #1 to block right after
+		// passing its pre-lock in-memory check.
+		ctlPath := storeA.Layout().ClaimLeaseCtlLockPath("default", "sp-race-vol")
+		ctlHold, err := storeA.Locker().Lock(ctx, ctlPath, LockExclusive)
+		require.NoError(t, err)
+
+		latePauseErrCh := make(chan error, 1)
+		go func() {
+			_, spErr := storeA.SyncPause(ctx, gen1, "sp-race-vol")
+			latePauseErrCh <- spErr
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		// Simulate SyncPause #2 finishing pause and gen2 resuming while #1 waits:
+		// write gen2 Running lease, drop gen1's handle, and release ctlHold.
+		require.NoError(t, WriteLease(
+			storeA.Layout().ClaimRWLeasePath("default", "sp-race-vol"),
+			leaseRecordFor(gen2, "node-b", LeaseStateRunning, prep.VolumeEpoch, time.Now().UTC()),
+		))
+		if removed, found, _ := storeA.deleteHandleMatchingFence(handleKey{"default", "sp-race-vol", gen1.SandboxUID}, fenceFromIdentity(gen1)); found {
+			require.NoError(t, removed.lock.Unlock())
+		}
+		require.NoError(t, ctlHold.Unlock())
+
+		lateErr := <-latePauseErrCh
+		require.Error(t, lateErr, "overlapping SyncPause must fail when handle/lease was superseded")
+
+		// Durable rw.json must still belong to gen2 Running.
+		rec, err := ReadLease(storeA.Layout().ClaimRWLeasePath("default", "sp-race-vol"))
+		require.NoError(t, err)
+		assert.Equal(t, LeaseStateRunning, rec.State)
+		assert.Equal(t, int64(2), rec.InstanceGeneration)
+
+		// Stale gen1 Release must still be fenced and must NOT delete disk.ext4.
+		err = storeA.Release(ctx, gen1, "sp-race-vol", volumecontract.ReleaseOptions{DeleteOnTermination: true})
+		require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+		_, statErr := os.Stat(storeA.Layout().ClaimDiskPath("default", "sp-race-vol"))
+		require.NoError(t, statErr)
+
+		require.NoError(t, storeB.Release(ctx, gen2, "sp-race-vol", volumecontract.ReleaseOptions{DeleteOnTermination: true}))
+	})
+
+	t.Run("late MarkMounted cannot clear NeedsRecovery after Release", func(t *testing.T) {
+		mountPath := t.TempDir()
+		store := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, store.Close()) }()
+
+		owner := testIdentity("mm-uid")
+		_, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName:         "mm-race-vol",
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+
+		ctlPath := store.Layout().ClaimLeaseCtlLockPath("default", "mm-race-vol")
+		ctlHold, err := store.Locker().Lock(ctx, ctlPath, LockExclusive)
+		require.NoError(t, err)
+
+		mmErrCh := make(chan error, 1)
+		go func() {
+			mmErrCh <- store.MarkMounted(ctx, owner, "mm-race-vol")
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		// Simulate Release(NeedsRecovery=true) completing before MarkMounted enters ctlLock.
+		metaPath := store.Layout().ClaimMetaPath("default", "mm-race-vol")
+		meta, err := ReadMeta(metaPath)
+		require.NoError(t, err)
+		meta.NeedsRecovery = true
+		require.NoError(t, WriteMeta(metaPath, meta))
+		require.NoError(t, removeIfExists(store.Layout().ClaimRWLeasePath("default", "mm-race-vol")))
+		if removed, found, _ := store.deleteHandleMatchingFence(handleKey{"default", "mm-race-vol", owner.SandboxUID}, fenceFromIdentity(owner)); found {
+			require.NoError(t, removed.lock.Unlock())
+		}
+		require.NoError(t, ctlHold.Unlock())
+
+		require.ErrorIs(t, <-mmErrCh, volumecontract.ErrVolumeNotPrepared)
+		after, err := ReadMeta(metaPath)
+		require.NoError(t, err)
+		assert.True(t, after.NeedsRecovery, "late MarkMounted must not clear NeedsRecovery after Release")
+	})
+}
+
+func TestConcurrentReleaseAfterAutoDeleteLeavesNoOrphanDir(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	storeA := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, storeA.Close()) }()
+	storeB := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, storeB.Close()) }()
+
+	owner := testIdentity("rel-race-uid")
+	_, err := storeA.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:           "rel-race-vol",
+		SizeBytes:           4 << 20,
+		CreateIfNotExists:   true,
+		DeleteOnTermination: true,
+	})
+	require.NoError(t, err)
+
+	// Hold ctlLock so Release B passes os.Stat(claimDir) and waits on ctlLock
+	// while Release A auto-deletes the claim directory.
+	ctlPath := storeA.Layout().ClaimLeaseCtlLockPath("default", "rel-race-vol")
+	ctlHold, err := storeA.Locker().Lock(ctx, ctlPath, LockExclusive)
+	require.NoError(t, err)
+
+	errBCh := make(chan error, 1)
+	go func() {
+		errBCh <- storeB.Release(ctx, owner, "rel-race-vol", volumecontract.ReleaseOptions{DeleteOnTermination: true})
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	deletingDir := storeA.Layout().ClaimDeletingDir("default", "rel-race-vol", owner.SandboxUID)
+	require.NoError(t, os.Rename(storeA.Layout().ClaimDir("default", "rel-race-vol"), deletingDir))
+	require.NoError(t, ctlHold.Unlock())
+	require.NoError(t, os.RemoveAll(deletingDir))
+
+	require.NoError(t, <-errBCh)
+
+	entries, err := os.ReadDir(storeA.Layout().NamespaceDir("default"))
+	require.NoError(t, err)
+	assert.Empty(t, entries, "concurrent Release behind autoDelete must not recreate orphan claimDir/leases/.ctl.lock")
 }

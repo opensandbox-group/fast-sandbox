@@ -3,6 +3,7 @@
 package fsimage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -13,7 +14,13 @@ func Fdatasync(f *os.File) error {
 	if f == nil {
 		return nil
 	}
-	return unix.Fdatasync(int(f.Fd()))
+	for {
+		err := unix.Fdatasync(int(f.Fd()))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
 }
 
 func EvictFile(f *os.File) error {

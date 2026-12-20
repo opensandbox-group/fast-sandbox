@@ -159,3 +159,37 @@ func pollLock(ctx context.Context, locker Locker, path string, mode LockMode) (L
 		}
 	}
 }
+
+// pollLockExisting waits for an exclusive or shared lock on an already-existing
+// file without creating missing directories or lock files. Returns os.ErrNotExist
+// if path disappears while waiting.
+func pollLockExisting(ctx context.Context, locker Locker, path string, mode LockMode) (LockHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff := 2 * time.Millisecond
+	const maxBackoff = 50 * time.Millisecond
+	for {
+		handle, err := tryLockExisting(locker, path, mode)
+		if err == nil {
+			if handle == nil {
+				return nil, os.ErrNotExist
+			}
+			return handle, nil
+		}
+		if !errors.Is(err, ErrLockContended) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("acquire existing %s lock %q: %w", locker.Name(), path, ctx.Err())
+		case <-time.After(backoff):
+			if backoff < maxBackoff {
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+			}
+		}
+	}
+}

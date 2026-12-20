@@ -30,13 +30,19 @@ func fakeFenceOf(owner fastletapi.SandboxIdentity) fakeFence {
 }
 
 func (f fakeFence) canResumeTo(next fakeFence) bool {
+	if next.instanceGeneration > f.instanceGeneration {
+		return true
+	}
 	if next.instanceGeneration < f.instanceGeneration {
 		return false
 	}
-	if next.instanceGeneration == f.instanceGeneration && next.assignmentAttempt < f.assignmentAttempt {
+	if next.assignmentAttempt > f.assignmentAttempt {
+		return true
+	}
+	if next.assignmentAttempt < f.assignmentAttempt {
 		return false
 	}
-	return true
+	return next == f
 }
 
 type fakeROLease struct {
@@ -291,14 +297,14 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 }
 
 func (d *FakeBlockDriver) PrepareResume(_ context.Context, owner fastletapi.SandboxIdentity, handle volumecontract.PausedVolumeHandle) (volumecontract.PreparedVolume, error) {
-	return d.reattach(owner, handle.ClaimName, handle.ReadOnly, handle.CacheType, handle.VolumeEpoch, true)
+	return d.reattach(owner, handle.ClaimName, handle.ReadOnly, handle.CacheType, handle.VolumeEpoch, handle.FSUUID, true)
 }
 
 func (d *FakeBlockDriver) Recover(_ context.Context, owner fastletapi.SandboxIdentity, persisted volumecontract.PersistedVolumeAttachment) (volumecontract.PreparedVolume, error) {
-	return d.reattach(owner, persisted.ClaimName, persisted.ReadOnly, persisted.CacheType, persisted.VolumeEpoch, false)
+	return d.reattach(owner, persisted.ClaimName, persisted.ReadOnly, persisted.CacheType, persisted.VolumeEpoch, persisted.FSUUID, false)
 }
 
-func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, allowFenceAdvance bool) (volumecontract.PreparedVolume, error) {
+func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, expectedFSUUID string, allowFenceAdvance bool) (volumecontract.PreparedVolume, error) {
 	claimKey := owner.Namespace + "/" + claimName
 	if cacheType == "" {
 		cacheType = volumecontract.CacheTypeUnsafe
@@ -313,6 +319,9 @@ func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName s
 	}
 	if readOnly && claim.needsRecovery {
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
+	}
+	if expectedFSUUID == "" || claim.fsUUID != expectedFSUUID {
+		return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeFSUUIDMismatch
 	}
 	if claim.volumeEpoch != expectedEpoch {
 		return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeEpochMismatch

@@ -34,6 +34,9 @@ type ProvisionOptions struct {
 	Resize2fsPath string
 	FormatExt4    FormatExt4Func
 	ResizeExt4    ResizeExt4Func
+	// CheckMountReady, when non-nil, is invoked before EnsureSeeds writes to
+	// <root>/.seeds/ so unmounted paths cannot silently write onto host /.
+	CheckMountReady func() error
 }
 
 func (o ProvisionOptions) formatExt4(ctx context.Context, path string, sizeBytes int64) error {
@@ -79,6 +82,11 @@ func (o ProvisionOptions) resizeExt4(ctx context.Context, path string, sizeBytes
 func EnsureSeeds(ctx context.Context, layout Layout, locker Locker, sizes []int64, opts ProvisionOptions) error {
 	if locker == nil {
 		return fmt.Errorf("seed initialization requires a non-nil locker")
+	}
+	if opts.CheckMountReady != nil {
+		if err := opts.CheckMountReady(); err != nil {
+			return err
+		}
 	}
 	if len(sizes) == 0 {
 		sizes = DefaultSeedSizes
@@ -187,7 +195,7 @@ func ProvisionDisk(ctx context.Context, layout Layout, dstTmpPath string, sizeBy
 			}
 		}
 	} else {
-		f, err := os.OpenFile(dstTmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, filePerm) //nolint:gosec // validated claim tmp disk path
+		f, err := openNoFollow(dstTmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, filePerm)
 		if err != nil {
 			return "", fmt.Errorf("create disk temp file: %w", err)
 		}
@@ -217,7 +225,7 @@ func cloneSeedToTemp(seedPath, dstTmpPath string, sizeBytes int64, cloneOpts Clo
 	}
 	defer src.Close()
 
-	dst, err := os.OpenFile(dstTmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, filePerm) //nolint:gosec // validated claim tmp disk path
+	dst, err := openNoFollow(dstTmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, filePerm)
 	if err != nil {
 		return "", fmt.Errorf("create disk temp file %q: %w", dstTmpPath, err)
 	}

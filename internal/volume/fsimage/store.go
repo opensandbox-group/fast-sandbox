@@ -29,7 +29,11 @@ type StoreConfig struct {
 	IOEngine   string
 	Locker     Locker
 	Provision  ProvisionOptions
-	Now        func() time.Time
+	// CheckMountReady, when non-nil, is invoked before mutating operations such
+	// as Prepare/PrepareResume/Recover so an unmounted host path cannot silently
+	// write onto the host root filesystem.
+	CheckMountReady func() error
+	Now             func() time.Time
 }
 
 type handleKey struct {
@@ -64,13 +68,19 @@ func fenceFromLease(rec LeaseRecord) sandboxFence {
 }
 
 func (f sandboxFence) canResumeTo(next sandboxFence) bool {
+	if next.instanceGeneration > f.instanceGeneration {
+		return true
+	}
 	if next.instanceGeneration < f.instanceGeneration {
 		return false
 	}
-	if next.instanceGeneration == f.instanceGeneration && next.assignmentAttempt < f.assignmentAttempt {
+	if next.assignmentAttempt > f.assignmentAttempt {
+		return true
+	}
+	if next.assignmentAttempt < f.assignmentAttempt {
 		return false
 	}
-	return true
+	return next == f
 }
 
 func leaseRecordFor(owner fastletapi.SandboxIdentity, node string, state LeaseState, epoch uint64, updatedAt time.Time) LeaseRecord {
@@ -100,13 +110,14 @@ type activeHandle struct {
 // locks, RWO/ROX leases, pause/resume epoch fencing, recovery, and safe
 // autoDelete cleanup).
 type Store struct {
-	kind      volumecontract.DriverKind
-	layout    Layout
-	nodeName  string
-	ioEngine  string
-	locker    Locker
-	provision ProvisionOptions
-	now       func() time.Time
+	kind            volumecontract.DriverKind
+	layout          Layout
+	nodeName        string
+	ioEngine        string
+	locker          Locker
+	provision       ProvisionOptions
+	checkMountReady func() error
+	now             func() time.Time
 
 	mu          sync.Mutex
 	closed      bool
@@ -134,14 +145,15 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 		nowFn = time.Now
 	}
 	return &Store{
-		kind:      cfg.DriverKind,
-		layout:    Layout{Root: cfg.MountPath},
-		nodeName:  cfg.NodeName,
-		ioEngine:  ioEngine,
-		locker:    locker,
-		provision: cfg.Provision,
-		now:       nowFn,
-		handles:   make(map[handleKey]*activeHandle),
+		kind:            cfg.DriverKind,
+		layout:          Layout{Root: cfg.MountPath},
+		nodeName:        cfg.NodeName,
+		ioEngine:        ioEngine,
+		locker:          locker,
+		provision:       cfg.Provision,
+		checkMountReady: cfg.CheckMountReady,
+		now:             nowFn,
+		handles:         make(map[handleKey]*activeHandle),
 	}, nil
 }
 
@@ -159,6 +171,9 @@ func (s *Store) Locker() Locker {
 
 func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest) (volumecontract.PreparedVolume, error) {
 	if err := s.checkOpen(); err != nil {
+		return volumecontract.PreparedVolume{}, err
+	}
+	if err := s.verifyMountReady(); err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
 	if err := validatePrepareRequest(owner, req); err != nil {
@@ -630,20 +645,36 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 	if err := validateOwnerAndClaim(owner, claimName); err != nil {
 		return err
 	}
+	ownerFence := fenceFromIdentity(owner)
 	key := handleKey{namespace: owner.Namespace, claimName: claimName, sandboxUID: owner.SandboxUID}
 	active, ok := s.getHandle(key)
 	if !ok {
 		return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 	}
-	if active.fence != fenceFromIdentity(owner) {
+	if active.fence != ownerFence {
 		return fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
 
-	ctlLock, err := s.locker.Lock(ctx, s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName), LockExclusive)
+	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName)
+	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+		}
 		return err
 	}
 	defer func() { _ = ctlLock.Unlock() }()
+
+	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+		return err
+	} else if !same {
+		return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+	}
+
+	current, err := s.revalidateActiveLeaseUnderCtlLock(key, owner, ownerFence, claimName)
+	if err != nil {
+		return err
+	}
 
 	metaPath := s.layout.ClaimMetaPath(owner.Namespace, claimName)
 	meta, err := ReadMeta(metaPath)
@@ -655,7 +686,7 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 	}
 	// ROX mounts use ext4 ro,noload and never replay the journal, so only a
 	// successful RWO mount may clear needsRecovery.
-	if !active.readOnly && meta.NeedsRecovery {
+	if !current.readOnly && meta.NeedsRecovery {
 		meta.NeedsRecovery = false
 		if err := WriteMeta(metaPath, meta); err != nil {
 			return err
@@ -686,47 +717,109 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 		return volumecontract.PausedVolumeHandle{}, err
 	}
 
-	ctlLock, err := s.locker.Lock(ctx, s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName), LockExclusive)
+	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName)
+	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return volumecontract.PausedVolumeHandle{}, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+		}
+		return volumecontract.PausedVolumeHandle{}, err
+	}
+	unlockCtl := makeOnceUnlocker(&ctlLock)
+	defer func() { _ = unlockCtl() }()
+
+	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
+		return volumecontract.PausedVolumeHandle{}, err
+	} else if !same {
+		return volumecontract.PausedVolumeHandle{}, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+	}
+
+	current, err := s.revalidateActiveLeaseUnderCtlLock(key, owner, ownerFence, claimName)
 	if err != nil {
 		return volumecontract.PausedVolumeHandle{}, err
 	}
 
 	meta, err := ReadMeta(s.layout.ClaimMetaPath(owner.Namespace, claimName))
 	if err != nil {
-		_ = ctlLock.Unlock()
 		return volumecontract.PausedVolumeHandle{}, err
 	}
 
 	rec := leaseRecordFor(owner, s.nodeName, LeaseStatePaused, meta.VolumeEpoch, s.now().UTC())
 	leasePath := s.layout.ClaimRWLeasePath(owner.Namespace, claimName)
-	if active.readOnly {
+	if current.readOnly {
 		leasePath = s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)
 	}
 	if err := WriteLease(leasePath, rec); err != nil {
-		_ = ctlLock.Unlock()
 		return volumecontract.PausedVolumeHandle{}, err
 	}
-	_ = ctlLock.Unlock()
 
-	if removed, found, fenced := s.deleteHandleMatchingFence(key, ownerFence); fenced {
+	// Remove the active handle while still holding ctlLock so an overlapping
+	// SyncPause retry immediately observes the paused state rather than rolling
+	// back a later resumed generation.
+	removed, found, fenced := s.deleteHandleMatchingFence(key, ownerFence)
+	ctlErr := unlockCtl()
+	if fenced {
 		return volumecontract.PausedVolumeHandle{}, fmt.Errorf("%w: sandbox %q claim %q superseded during SyncPause", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
-	} else if found {
-		if err := removed.lock.Unlock(); err != nil {
-			return volumecontract.PausedVolumeHandle{}, err
-		}
+	}
+	var lockErr error
+	if found {
+		lockErr = removed.lock.Unlock()
+	}
+	if err := errors.Join(ctlErr, lockErr); err != nil {
+		return volumecontract.PausedVolumeHandle{}, err
 	}
 
 	return volumecontract.PausedVolumeHandle{
 		ClaimName:   claimName,
 		FSUUID:      meta.FSUUID,
-		ReadOnly:    active.readOnly,
-		CacheType:   active.cacheType,
+		ReadOnly:    current.readOnly,
+		CacheType:   current.cacheType,
 		VolumeEpoch: meta.VolumeEpoch,
 	}, nil
 }
 
+func (s *Store) revalidateActiveLeaseUnderCtlLock(key handleKey, owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string) (*activeHandle, error) {
+	current, ok := s.getHandle(key)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+	}
+	if current.fence != ownerFence {
+		return nil, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
+	}
+	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
+	if err != nil {
+		return nil, err
+	}
+	if current.readOnly {
+		roRec, exists := inv.RO[owner.SandboxUID]
+		if !exists {
+			return nil, fmt.Errorf("%w: ROX lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+		}
+		if fenceFromLease(roRec) != ownerFence {
+			return nil, fmt.Errorf("%w: claim %s/%s ROX lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
+		}
+		if roRec.State != LeaseStateRunning {
+			return nil, fmt.Errorf("%w: ROX lease for %s/%s is %s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName, roRec.State)
+		}
+		return current, nil
+	}
+	if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
+		return nil, fmt.Errorf("%w: RWO lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+	}
+	if fenceFromLease(*inv.RW) != ownerFence {
+		return nil, fmt.Errorf("%w: claim %s/%s RWO lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
+	}
+	if inv.RW.State != LeaseStateRunning {
+		return nil, fmt.Errorf("%w: RWO lease for %s/%s is %s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName, inv.RW.State)
+	}
+	return current, nil
+}
+
 func (s *Store) PrepareResume(ctx context.Context, owner fastletapi.SandboxIdentity, handle volumecontract.PausedVolumeHandle) (volumecontract.PreparedVolume, error) {
 	if err := s.checkOpen(); err != nil {
+		return volumecontract.PreparedVolume{}, err
+	}
+	if err := s.verifyMountReady(); err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
 	if err := validateOwnerAndClaim(owner, handle.ClaimName); err != nil {
@@ -736,11 +829,14 @@ func (s *Store) PrepareResume(ctx context.Context, owner fastletapi.SandboxIdent
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
-	return s.reattach(ctx, owner, handle.ClaimName, handle.ReadOnly, cacheType, handle.VolumeEpoch, true)
+	return s.reattach(ctx, owner, handle.ClaimName, handle.ReadOnly, cacheType, handle.VolumeEpoch, handle.FSUUID, true)
 }
 
 func (s *Store) Recover(ctx context.Context, owner fastletapi.SandboxIdentity, persisted volumecontract.PersistedVolumeAttachment) (volumecontract.PreparedVolume, error) {
 	if err := s.checkOpen(); err != nil {
+		return volumecontract.PreparedVolume{}, err
+	}
+	if err := s.verifyMountReady(); err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
 	if err := validateOwnerAndClaim(owner, persisted.ClaimName); err != nil {
@@ -750,13 +846,13 @@ func (s *Store) Recover(ctx context.Context, owner fastletapi.SandboxIdentity, p
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
-	return s.reattach(ctx, owner, persisted.ClaimName, persisted.ReadOnly, cacheType, persisted.VolumeEpoch, false)
+	return s.reattach(ctx, owner, persisted.ClaimName, persisted.ReadOnly, cacheType, persisted.VolumeEpoch, persisted.FSUUID, false)
 }
 
-func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, allowFenceAdvance bool) (volumecontract.PreparedVolume, error) {
+func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, expectedFSUUID string, allowFenceAdvance bool) (volumecontract.PreparedVolume, error) {
 	key := handleKey{namespace: owner.Namespace, claimName: claimName, sandboxUID: owner.SandboxUID}
 	if existing, ok := s.getHandle(key); ok {
-		return s.reattachAlreadyHeld(owner, claimName, readOnly, cacheType, expectedEpoch, existing)
+		return s.reattachAlreadyHeld(owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID, existing)
 	}
 
 	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, claimName, readOnly, false)
@@ -764,15 +860,20 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 		return volumecontract.PreparedVolume{}, err
 	}
 	keepLock := false
+	cleanupOrphanDir := false
 	defer func() {
 		_ = ctlLock.Unlock()
 		if !keepLock {
 			_ = claimLock.Unlock()
 		}
+		if cleanupOrphanDir {
+			s.cleanupEmptyClaimDir(owner.Namespace, claimName)
+		}
 	}()
 
-	meta, err := s.admitReattachLease(owner, claimName, readOnly, expectedEpoch, allowFenceAdvance)
+	meta, err := s.admitReattachLease(owner, claimName, readOnly, expectedEpoch, expectedFSUUID, allowFenceAdvance)
 	if err != nil {
+		cleanupOrphanDir = errors.Is(err, volumecontract.ErrVolumeNotFound)
 		return volumecontract.PreparedVolume{}, err
 	}
 
@@ -799,7 +900,7 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 	return s.preparedVolume(owner.Namespace, claimName, meta, readOnly, cacheType), nil
 }
 
-func (s *Store) reattachAlreadyHeld(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, existing *activeHandle) (volumecontract.PreparedVolume, error) {
+func (s *Store) reattachAlreadyHeld(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, expectedFSUUID string, existing *activeHandle) (volumecontract.PreparedVolume, error) {
 	if existing.fence != fenceFromIdentity(owner) {
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
@@ -810,13 +911,16 @@ func (s *Store) reattachAlreadyHeld(owner fastletapi.SandboxIdentity, claimName 
 	if err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
+	if expectedFSUUID == "" || meta.FSUUID != expectedFSUUID {
+		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s has fsUuid %q, want %q", volumecontract.ErrVolumeFSUUIDMismatch, owner.Namespace, claimName, meta.FSUUID, expectedFSUUID)
+	}
 	if expectedEpoch == 0 || meta.VolumeEpoch != expectedEpoch {
 		return volumecontract.PreparedVolume{}, fmt.Errorf("%w: claim %s/%s has epoch %d, want %d", volumecontract.ErrVolumeEpochMismatch, owner.Namespace, claimName, meta.VolumeEpoch, expectedEpoch)
 	}
 	return s.preparedVolume(owner.Namespace, claimName, meta, readOnly, cacheType), nil
 }
 
-func (s *Store) admitReattachLease(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, expectedEpoch uint64, allowFenceAdvance bool) (ClaimMeta, error) {
+func (s *Store) admitReattachLease(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, expectedEpoch uint64, expectedFSUUID string, allowFenceAdvance bool) (ClaimMeta, error) {
 	meta, err := ReadMeta(s.layout.ClaimMetaPath(owner.Namespace, claimName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -826,6 +930,9 @@ func (s *Store) admitReattachLease(owner fastletapi.SandboxIdentity, claimName s
 	}
 	if readOnly && meta.NeedsRecovery {
 		return ClaimMeta{}, fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
+	}
+	if expectedFSUUID == "" || meta.FSUUID != expectedFSUUID {
+		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has fsUuid %q, want %q", volumecontract.ErrVolumeFSUUIDMismatch, owner.Namespace, claimName, meta.FSUUID, expectedFSUUID)
 	}
 	if expectedEpoch == 0 || meta.VolumeEpoch != expectedEpoch {
 		return ClaimMeta{}, fmt.Errorf("%w: claim %s/%s has epoch %d, want %d", volumecontract.ErrVolumeEpochMismatch, owner.Namespace, claimName, meta.VolumeEpoch, expectedEpoch)
@@ -917,8 +1024,13 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	}
 
 	ctlLockPath := s.layout.ClaimLeaseCtlLockPath(owner.Namespace, claimName)
-	ctlLock, err := s.locker.Lock(ctx, ctlLockPath, LockExclusive)
+	// Lock only an already-existing .ctl.lock so a concurrent Release racing
+	// behind autoDelete never recreates an orphan claims/<ns>/<claim>/leases/ dir.
+	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return unlockClaim()
+		}
 		return err
 	}
 	unlockCtl := makeOnceUnlocker(&ctlLock)
@@ -1076,6 +1188,13 @@ func (s *Store) checkOpen() error {
 		return errStoreClosed
 	}
 	return nil
+}
+
+func (s *Store) verifyMountReady() error {
+	if s.checkMountReady == nil {
+		return nil
+	}
+	return s.checkMountReady()
 }
 
 func (s *Store) preparedVolume(namespace, claimName string, meta ClaimMeta, readOnly bool, cacheType string) volumecontract.PreparedVolume {
