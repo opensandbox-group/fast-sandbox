@@ -168,6 +168,18 @@ func (s *Store) Layout() Layout {
 	return s.layout
 }
 
+// EnsureSeeds initializes missing read-only ext4 seed images under
+// <mountPath>/.seeds/ using this store's configured Locker and mount guards.
+func (s *Store) EnsureSeeds(ctx context.Context, sizes []int64) error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return errStoreClosed
+	}
+	return EnsureSeeds(ctx, s.layout, s.locker, sizes, s.provision)
+}
+
 func (s *Store) Locker() Locker {
 	return s.locker
 }

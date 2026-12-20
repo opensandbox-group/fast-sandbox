@@ -158,3 +158,34 @@ func TestLoadAgentConfigInvalidYAMLFails(t *testing.T) {
 	_, err := loadAgentConfig(path)
 	require.Error(t, err, "a present-but-invalid config must fail startup")
 }
+
+func TestReadinessSettingsVolumeStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	payload := `
+volumeStore:
+  mountPath: /var/lib/fast-sandbox/volumes
+  driver: auto
+  allowRootDevice: true
+  seedSizes: ["1Gi", "10Gi"]
+`
+	require.NoError(t, os.WriteFile(path, []byte(payload), 0o644))
+	t.Setenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", "csi-pvc")
+
+	settings, err := readinessSettings(path, t.TempDir())()
+	require.NoError(t, err)
+	require.NotNil(t, settings.VolumeStore)
+	require.Equal(t, "/var/lib/fast-sandbox/volumes", settings.VolumeStore.MountPath)
+	require.Equal(t, "auto", settings.VolumeStore.Driver)
+	require.Equal(t, "csi-pvc", settings.VolumeStore.DeliveryMode)
+	require.True(t, settings.VolumeStore.AllowRootDevice)
+	require.Equal(t, []int64{1 << 30, 10 << 30}, settings.VolumeStore.SeedSizes)
+
+	// Invalid seed tier fails reload cleanly.
+	require.NoError(t, os.WriteFile(path, []byte(`
+volumeStore:
+  mountPath: /var/lib/fast-sandbox/volumes
+  seedSizes: ["invalid"]
+`), 0o644))
+	_, err = readinessSettings(path, t.TempDir())()
+	require.ErrorContains(t, err, "volumeStore.seedSizes")
+}

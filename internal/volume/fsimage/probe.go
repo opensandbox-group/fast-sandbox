@@ -30,6 +30,15 @@ func CheckMountIsolated(mountPath string) (bool, error) {
 	return mpStat.Dev != parentStat.Dev, nil
 }
 
+// StatFSType returns the filesystem magic number (statfs.Type) for mountPath.
+func StatFSType(mountPath string) (int64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(mountPath, &st); err != nil {
+		return 0, fmt.Errorf("statfs %q: %w", mountPath, err)
+	}
+	return int64(st.Type), nil
+}
+
 // ProbeWriteFdatasync verifies that the volume store accepts writes and
 // durable fdatasync under <mountPath>/.probe/.
 func ProbeWriteFdatasync(layout Layout) (retErr error) {

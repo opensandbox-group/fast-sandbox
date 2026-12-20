@@ -25,9 +25,10 @@ const DefaultFailureRetryInterval = 15 * time.Second
 // before every pass (a mounted ConfigMap file can retune the thresholds,
 // the asset source and the cadence without a restart).
 type Settings struct {
-	Check    CheckConfig
-	Assets   *AssetConfig
-	Interval time.Duration
+	Check       CheckConfig
+	Assets      *AssetConfig
+	VolumeStore *VolumeStoreConfig
+	Interval    time.Duration
 }
 
 // ManagerConfig assembles the readiness manager.
@@ -41,6 +42,10 @@ type ManagerConfig struct {
 	// config always produces one (a pass installs before it checks).
 	// Tests may pass nil to keep a pass checks-only.
 	Assets *AssetConfig
+	// VolumeStore enables independent volumeStore mount admission and seed init.
+	VolumeStore *VolumeStoreConfig
+	// VolumeStoreDeps overrides volumeStore observations/backend assembly (tests).
+	VolumeStoreDeps VolumeStoreDeps
 	// Interval is the recheck cadence (0 = DefaultInterval).
 	Interval time.Duration
 	// FailureRetryInterval is the recheck cadence after a failed pass
@@ -67,13 +72,17 @@ type Manager struct {
 	// current is the settings of the upcoming pass (Run-goroutine only).
 	current Settings
 
-	mu      sync.RWMutex
-	last    *Report
-	checked time.Time
+	mu              sync.RWMutex
+	last            *Report
+	lastVolumeStore VolumeStoreReport
+	checked         time.Time
 }
 
 // NewManager assembles the readiness manager.
 func NewManager(config ManagerConfig) *Manager {
+	if config.VolumeStoreDeps.NodeName == "" {
+		config.VolumeStoreDeps.NodeName = config.NodeName
+	}
 	manager := &Manager{config: config}
 	manager.current = manager.staticSettings()
 	if config.Client != nil && config.NodeName != "" {
@@ -88,7 +97,12 @@ func (m *Manager) staticSettings() Settings {
 	if interval <= 0 {
 		interval = DefaultInterval
 	}
-	return Settings{Check: m.config.Check, Assets: m.config.Assets, Interval: interval}
+	return Settings{
+		Check:       m.config.Check,
+		Assets:      m.config.Assets,
+		VolumeStore: m.config.VolumeStore,
+		Interval:    interval,
+	}
 }
 
 // reloadSettings refreshes the mutable subset; an error (or a Settings
@@ -163,6 +177,22 @@ func (m *Manager) pass(ctx context.Context) bool {
 			klog.Warningf("host readiness %s: %s", check.Name, check.Detail)
 		}
 	}
+
+	var volumeStoreReport VolumeStoreReport
+	var volumeStoreReady *bool
+	volumeStoreHealthy := true
+	if m.current.VolumeStore != nil && m.current.VolumeStore.MountPath != "" {
+		volumeStoreReport = CheckVolumeStoreMount(ctx, *m.current.VolumeStore, m.config.VolumeStoreDeps)
+		volumeStoreHealthy = volumeStoreReport.Ready
+		readyVal := volumeStoreReport.Ready
+		volumeStoreReady = &readyVal
+		if volumeStoreReport.Ready {
+			klog.InfoS("volume store readiness check passed", "driver", volumeStoreReport.Driver, "mountPath", m.current.VolumeStore.MountPath)
+		} else {
+			klog.Warningf("volume store readiness check degraded: driver=%s reason=%s message=%s", volumeStoreReport.Driver, volumeStoreReport.Reason, volumeStoreReport.Message)
+		}
+	}
+
 	if m.reconciler != nil {
 		// The CPU tier is a fact of hardware + the installed binary;
 		// resolved every pass so a first-pass asset install is reflected.
@@ -175,12 +205,13 @@ func (m *Manager) pass(ctx context.Context) bool {
 			cpuIdentity = artifacts.CPUIdentityLabel(identity)
 			cpuStepping = artifacts.CPUSteppingLabel(identity)
 		}
-		if err := m.reconciler.Apply(ctx, report, cpuTemplate, cpuIdentity, cpuStepping); err != nil {
-			klog.ErrorS(err, "node readiness convergence failed", "ready", report.Ready, "cpuTemplate", cpuTemplate)
+		if err := m.reconciler.ApplyWithVolumeStore(ctx, report, cpuTemplate, cpuIdentity, cpuStepping, volumeStoreReady); err != nil {
+			klog.ErrorS(err, "node readiness convergence failed", "ready", report.Ready, "volumeStoreReady", volumeStoreReport.Ready, "cpuTemplate", cpuTemplate)
 		}
 	}
 	m.mu.Lock()
 	m.last = &report
+	m.lastVolumeStore = volumeStoreReport
 	m.checked = time.Now()
 	m.mu.Unlock()
 	if report.Ready {
@@ -189,7 +220,14 @@ func (m *Manager) pass(ctx context.Context) bool {
 		klog.InfoS("host readiness check failed", "summary", report.Summary)
 	}
 	klog.V(2).InfoS("host readiness detail", "report", report.String())
-	return report.Ready
+	return report.Ready && volumeStoreHealthy
+}
+
+// VolumeStoreSnapshot returns the last volume store readiness report.
+func (m *Manager) VolumeStoreSnapshot() VolumeStoreReport {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.lastVolumeStore
 }
 
 // Snapshot returns the last report and whether one has completed.

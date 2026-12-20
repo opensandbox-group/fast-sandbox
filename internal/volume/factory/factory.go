@@ -10,7 +10,11 @@ import (
 
 	volumecatalog "fast-sandbox/internal/volume/catalog"
 	volumecontract "fast-sandbox/internal/volume/contract"
+	cephfsdriver "fast-sandbox/internal/volume/drivers/cephfs"
+	juicefsdriver "fast-sandbox/internal/volume/drivers/juicefs"
+	nfs4driver "fast-sandbox/internal/volume/drivers/nfs4"
 	posixdriver "fast-sandbox/internal/volume/drivers/posix"
+	"fast-sandbox/internal/volume/fsimage"
 )
 
 const (
@@ -38,8 +42,11 @@ func New(cat *volumecatalog.Catalog) *Factory {
 	f := &Factory{
 		catalog: cat,
 		openers: make(map[volumecontract.DriverKind]DriverOpener),
-		statFS:  defaultStatFS,
+		statFS:  fsimage.StatFSType,
 	}
+	f.openers[volumecatalog.DriverKindNFS4] = openNFS4Driver
+	f.openers[volumecatalog.DriverKindJuiceFS] = openJuiceFSDriver
+	f.openers[volumecatalog.DriverKindCephFS] = openCephFSDriver
 	f.openers[volumecatalog.DriverKindPOSIX] = openPOSIXDriver
 	return f
 }
@@ -77,6 +84,26 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 			Message: "volume mount path is required",
 		}
 		return volumecontract.AssembledVolumeBackend{}, report, fmt.Errorf("%w: volume mount path is required", volumecontract.ErrInvalidVolumeRequest)
+	}
+
+	// Reject FUSE mounts delivered via csi-pvc for every driver (including
+	// non-JuiceFS FUSE mounts that would otherwise fall through to posix).
+	if cfg.DeliveryMode == volumecatalog.DeliveryModeCSIPVC {
+		f.mu.RLock()
+		statFS := f.statFS
+		f.mu.RUnlock()
+		if statFS == nil {
+			statFS = fsimage.StatFSType
+		}
+		if fsType, statErr := statFS(cfg.MountPath); statErr == nil && fsType == volumecatalog.FUSESuperMagic {
+			report := volumecontract.CapabilityReport{
+				Driver:  cfg.Driver,
+				State:   volumecontract.CapabilityUnsupported,
+				Reason:  "FUSEOverCSIPVCRejected",
+				Message: fmt.Sprintf("FUSE filesystem (0x%x) at %q cannot use deliveryMode=%q (mount via host systemd + hostPath instead)", fsType, cfg.MountPath, cfg.DeliveryMode),
+			}
+			return volumecontract.AssembledVolumeBackend{}, report, fmt.Errorf("%w: %s: %s", volumecontract.ErrUnsupportedDriver, report.Reason, report.Message)
+		}
 	}
 
 	resolvedKind, err := f.resolveDriverKind(ctx, cfg)
@@ -186,7 +213,7 @@ func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig) (vol
 	statFS := f.statFS
 	f.mu.RUnlock()
 	if statFS == nil {
-		statFS = defaultStatFS
+		statFS = fsimage.StatFSType
 	}
 	fsType, err := statFS(cfg.MountPath)
 	if err != nil {
@@ -201,6 +228,34 @@ func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig) (vol
 		return "", err
 	}
 	return def.Kind, nil
+}
+
+func openNFS4Driver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+	return nfs4driver.Open(ctx, nfs4driver.Config{
+		MountPath: cfg.MountPath,
+		NodeName:  cfg.NodeName,
+		IOEngine:  cfg.IOEngine,
+		Provision: cfg.Provision,
+	})
+}
+
+func openJuiceFSDriver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+	return juicefsdriver.Open(ctx, juicefsdriver.Config{
+		MountPath:    cfg.MountPath,
+		NodeName:     cfg.NodeName,
+		DeliveryMode: cfg.DeliveryMode,
+		IOEngine:     cfg.IOEngine,
+		Provision:    cfg.Provision,
+	})
+}
+
+func openCephFSDriver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+	return cephfsdriver.Open(ctx, cephfsdriver.Config{
+		MountPath: cfg.MountPath,
+		NodeName:  cfg.NodeName,
+		IOEngine:  cfg.IOEngine,
+		Provision: cfg.Provision,
+	})
 }
 
 func openPOSIXDriver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {

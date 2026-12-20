@@ -3,6 +3,8 @@ package catalog
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,37 +13,65 @@ import (
 	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
-func TestBuiltinCatalogResolvesPOSIXAndMatchesAutoFallback(t *testing.T) {
+func TestBuiltinCatalogResolvesAllDriversAndAutoPriority(t *testing.T) {
 	c := Builtin()
 
-	def, err := c.Resolve(DriverKindPOSIX)
-	require.NoError(t, err)
-	assert.Equal(t, DriverKindPOSIX, def.Kind)
-	assert.Equal(t, []volumecontract.DriverKind{DriverKindPOSIX}, c.Names())
+	assert.Equal(t, []volumecontract.DriverKind{
+		DriverKindCephFS,
+		DriverKindJuiceFS,
+		DriverKindNFS4,
+		DriverKindPOSIX,
+	}, c.Names())
 
-	matched, err := c.MatchAuto(context.Background(), ProbeInput{
+	ctx := context.Background()
+	nfsMatch, err := c.MatchAuto(ctx, ProbeInput{MountPath: "/mnt/nfs", FSType: NFSSuperMagic})
+	require.NoError(t, err)
+	assert.Equal(t, DriverKindNFS4, nfsMatch.Kind)
+
+	cephMatch, err := c.MatchAuto(ctx, ProbeInput{MountPath: "/mnt/ceph", FSType: CephSuperMagic})
+	require.NoError(t, err)
+	assert.Equal(t, DriverKindCephFS, cephMatch.Kind)
+
+	jfsDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(jfsDir, ".config"), []byte(`{}`), 0o600))
+	jfsMatch, err := c.MatchAuto(ctx, ProbeInput{MountPath: jfsDir, FSType: FUSESuperMagic})
+	require.NoError(t, err)
+	assert.Equal(t, DriverKindJuiceFS, jfsMatch.Kind)
+
+	// FUSE without .jfs.config/.config falls through to posix fallback.
+	plainFuseMatch, err := c.MatchAuto(ctx, ProbeInput{MountPath: t.TempDir(), FSType: FUSESuperMagic})
+	require.NoError(t, err)
+	assert.Equal(t, DriverKindPOSIX, plainFuseMatch.Kind)
+
+	fallbackMatch, err := c.MatchAuto(ctx, ProbeInput{
 		MountPath: "/var/lib/fast-sandbox/volumes",
 		FSType:    0x58465342, // XFS
 	})
 	require.NoError(t, err)
-	assert.Equal(t, DriverKindPOSIX, matched.Kind)
+	assert.Equal(t, DriverKindPOSIX, fallbackMatch.Kind)
 }
 
 func TestCatalogMatchAutoPrefersHigherPrioritySpecializedDriver(t *testing.T) {
-	c := Builtin()
-	const nfsSuperMagic int64 = 0x6969
+	c, err := New(DriverDefinition{
+		Kind:     DriverKindPOSIX,
+		Priority: DefaultPriorityPOSIXFallback,
+		MatchAuto: func(_ context.Context, input ProbeInput) (bool, error) {
+			return input.MountPath != "", nil
+		},
+	})
+	require.NoError(t, err)
 
 	require.NoError(t, c.Register(DriverDefinition{
 		Kind:     DriverKindNFS4,
 		Priority: DefaultPrioritySpecialized,
 		MatchAuto: func(_ context.Context, input ProbeInput) (bool, error) {
-			return input.FSType == nfsSuperMagic, nil
+			return input.FSType == NFSSuperMagic, nil
 		},
 	}))
 
 	nfsMatch, err := c.MatchAuto(context.Background(), ProbeInput{
 		MountPath: "/var/lib/fast-sandbox/volumes",
-		FSType:    nfsSuperMagic,
+		FSType:    NFSSuperMagic,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, DriverKindNFS4, nfsMatch.Kind)

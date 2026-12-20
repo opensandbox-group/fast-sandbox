@@ -29,6 +29,7 @@ import (
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentdart "fast-sandbox/internal/runtime/firecracker/agent/dart"
 	agenthostready "fast-sandbox/internal/runtime/firecracker/agent/hostready"
+	"fast-sandbox/internal/volume/fsimage"
 	agentserver "fast-sandbox/internal/runtime/firecracker/agent/server"
 	agentstate "fast-sandbox/internal/runtime/firecracker/agent/state"
 )
@@ -446,6 +447,24 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 				return agenthostready.Settings{}, err
 			}
 		}
+		var volumeStore *agenthostready.VolumeStoreConfig
+		if config.VolumeStore.MountPath != "" {
+			seedSizes := make([]int64, 0, len(config.VolumeStore.SeedSizes))
+			for _, raw := range config.VolumeStore.SeedSizes {
+				size, parseErr := fsimage.ParseTier(raw)
+				if parseErr != nil {
+					return agenthostready.Settings{}, fmt.Errorf("volumeStore.seedSizes %q: %w", raw, parseErr)
+				}
+				seedSizes = append(seedSizes, size)
+			}
+			volumeStore = &agenthostready.VolumeStoreConfig{
+				MountPath:       config.VolumeStore.MountPath,
+				Driver:          config.VolumeStore.Driver,
+				DeliveryMode:    getEnv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", ""),
+				AllowRootDevice: config.VolumeStore.AllowRootDevice,
+				SeedSizes:       seedSizes,
+			}
+		}
 		return agenthostready.Settings{
 			Check: agenthostready.CheckConfig{
 				StateRoot:       stateRoot,
@@ -459,7 +478,8 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 				Dir:       readiness.AssetsDir,
 				FCVersion: readiness.FCVersion,
 			},
-			Interval: interval,
+			VolumeStore: volumeStore,
+			Interval:    interval,
 		}, nil
 	}
 }
