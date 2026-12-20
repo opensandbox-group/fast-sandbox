@@ -28,4 +28,8 @@ var (
 	// ErrVolumeNotPrepared reports a lifecycle call for a claim not currently
 	// held by the specified SandboxIdentity.
 	ErrVolumeNotPrepared = errors.New("volume is not prepared for sandbox")
+	// ErrVolumeIdentityFenced reports a lifecycle call carrying a stale or
+	// mismatched SandboxIdentity fence (InstanceGeneration, AssignmentAttempt,
+	// RuntimeInstanceID, or FastletPodUID) for an active or paused claim lease.
+	ErrVolumeIdentityFenced = errors.New("volume operation fenced by sandbox identity")
 )

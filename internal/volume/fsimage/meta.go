@@ -34,12 +34,16 @@ const (
 
 // LeaseRecord is persisted in leases/rw.json or leases/ro-<sandboxUID>.json.
 type LeaseRecord struct {
-	SandboxUID  string     `json:"sandboxUID"`
-	SandboxName string     `json:"sandboxName"`
-	Node        string     `json:"node,omitempty"`
-	State       LeaseState `json:"state"`
-	Epoch       uint64     `json:"epoch"`
-	UpdatedAt   time.Time  `json:"updatedAt"`
+	SandboxUID         string     `json:"sandboxUID"`
+	SandboxName        string     `json:"sandboxName"`
+	InstanceGeneration int64      `json:"instanceGeneration,omitempty"`
+	AssignmentAttempt  int64      `json:"assignmentAttempt,omitempty"`
+	RuntimeInstanceID  string     `json:"runtimeInstanceId,omitempty"`
+	FastletPodUID      string     `json:"fastletPodUid,omitempty"`
+	Node               string     `json:"node,omitempty"`
+	State              LeaseState `json:"state"`
+	Epoch              uint64     `json:"epoch"`
+	UpdatedAt          time.Time  `json:"updatedAt"`
 }
 
 func ReadMeta(path string) (ClaimMeta, error) {
