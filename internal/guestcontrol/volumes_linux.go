@@ -741,6 +741,26 @@ func ensureStagingDir(baseDir, stagingDir string) error {
 	return nil
 }
 
+type cappedBuffer struct {
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if rem := b.limit - len(b.buf); rem > 0 {
+		if len(p) > rem {
+			b.buf = append(b.buf, p[:rem]...)
+			b.truncated = true
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
 func runE2fsck(ctx context.Context, candidates []string, devPath string) error {
 	var bin string
 	for _, c := range candidates {
@@ -752,7 +772,11 @@ func runE2fsck(ctx context.Context, candidates []string, devPath string) error {
 	if bin == "" {
 		return nil // Minimal images without e2fsck fall back to kernel JBD2 journal replay.
 	}
-	out, err := exec.CommandContext(ctx, bin, "-fp", devPath).CombinedOutput()
+	cmd := exec.CommandContext(ctx, bin, "-fp", devPath)
+	out := cappedBuffer{limit: maxE2fsckOutputBytes}
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
 	if err == nil {
 		return nil
 	}
@@ -760,9 +784,9 @@ func runE2fsck(ctx context.Context, candidates []string, devPath string) error {
 	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 && exitErr.ExitCode()&^3 == 0 {
 		return nil
 	}
-	msg := strings.TrimSpace(string(out))
-	if len(msg) > maxE2fsckOutputBytes {
-		msg = msg[:maxE2fsckOutputBytes] + "...(truncated)"
+	msg := strings.TrimSpace(string(out.buf))
+	if out.truncated {
+		msg += "...(truncated)"
 	}
 	return fmt.Errorf("e2fsck -fp %s failed: %w (%s)", devPath, err, msg)
 }
