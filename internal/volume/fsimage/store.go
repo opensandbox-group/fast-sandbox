@@ -212,6 +212,10 @@ func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, r
 		}
 	}()
 
+	if existing, ok := s.getHandle(key); ok {
+		return s.prepareAlreadyHeld(owner, req, existing, cacheType)
+	}
+
 	now := s.now().UTC()
 	meta, existed, err := s.ensureClaimProvisioned(ctx, owner, req, now)
 	if err != nil {
@@ -671,7 +675,7 @@ func (s *Store) MarkMounted(ctx context.Context, owner fastletapi.SandboxIdentit
 		return fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 	}
 
-	current, err := s.revalidateActiveLeaseUnderCtlLock(key, owner, ownerFence, claimName)
+	current, _, err := s.revalidateActiveLeaseUnderCtlLock(key, owner, ownerFence, claimName, false)
 	if err != nil {
 		return err
 	}
@@ -734,7 +738,7 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 		return volumecontract.PausedVolumeHandle{}, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 	}
 
-	current, err := s.revalidateActiveLeaseUnderCtlLock(key, owner, ownerFence, claimName)
+	current, alreadyPaused, err := s.revalidateActiveLeaseUnderCtlLock(key, owner, ownerFence, claimName, true)
 	if err != nil {
 		return volumecontract.PausedVolumeHandle{}, err
 	}
@@ -744,13 +748,22 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 		return volumecontract.PausedVolumeHandle{}, err
 	}
 
-	rec := leaseRecordFor(owner, s.nodeName, LeaseStatePaused, meta.VolumeEpoch, s.now().UTC())
-	leasePath := s.layout.ClaimRWLeasePath(owner.Namespace, claimName)
-	if current.readOnly {
-		leasePath = s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)
-	}
-	if err := WriteLease(leasePath, rec); err != nil {
-		return volumecontract.PausedVolumeHandle{}, err
+	if alreadyPaused {
+		// Retry after a prior WriteLease renamed the Paused lease but failed on
+		// its trailing syncDir: re-sync the leases directory and finish dropping
+		// the active lock handle.
+		if err := syncDir(s.layout.ClaimLeasesDir(owner.Namespace, claimName)); err != nil {
+			return volumecontract.PausedVolumeHandle{}, err
+		}
+	} else {
+		rec := leaseRecordFor(owner, s.nodeName, LeaseStatePaused, meta.VolumeEpoch, s.now().UTC())
+		leasePath := s.layout.ClaimRWLeasePath(owner.Namespace, claimName)
+		if current.readOnly {
+			leasePath = s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)
+		}
+		if err := WriteLease(leasePath, rec); err != nil {
+			return volumecontract.PausedVolumeHandle{}, err
+		}
 	}
 
 	// Remove the active handle while still holding ctlLock so an overlapping
@@ -778,41 +791,41 @@ func (s *Store) SyncPause(ctx context.Context, owner fastletapi.SandboxIdentity,
 	}, nil
 }
 
-func (s *Store) revalidateActiveLeaseUnderCtlLock(key handleKey, owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string) (*activeHandle, error) {
+func (s *Store) revalidateActiveLeaseUnderCtlLock(key handleKey, owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string, allowPaused bool) (*activeHandle, bool, error) {
 	current, ok := s.getHandle(key)
 	if !ok {
-		return nil, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+		return nil, false, fmt.Errorf("%w: %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 	}
 	if current.fence != ownerFence {
-		return nil, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
+		return nil, false, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
 	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(owner.Namespace, claimName))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	var rec LeaseRecord
 	if current.readOnly {
 		roRec, exists := inv.RO[owner.SandboxUID]
 		if !exists {
-			return nil, fmt.Errorf("%w: ROX lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+			return nil, false, fmt.Errorf("%w: ROX lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 		}
-		if fenceFromLease(roRec) != ownerFence {
-			return nil, fmt.Errorf("%w: claim %s/%s ROX lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
+		rec = roRec
+	} else {
+		if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
+			return nil, false, fmt.Errorf("%w: RWO lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
 		}
-		if roRec.State != LeaseStateRunning {
-			return nil, fmt.Errorf("%w: ROX lease for %s/%s is %s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName, roRec.State)
-		}
-		return current, nil
+		rec = *inv.RW
 	}
-	if inv.RW == nil || inv.RW.SandboxUID != owner.SandboxUID {
-		return nil, fmt.Errorf("%w: RWO lease missing for %s/%s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName)
+	if fenceFromLease(rec) != ownerFence {
+		return nil, false, fmt.Errorf("%w: claim %s/%s lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
 	}
-	if fenceFromLease(*inv.RW) != ownerFence {
-		return nil, fmt.Errorf("%w: claim %s/%s RWO lease belongs to another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.Namespace, claimName)
+	if rec.State == LeaseStatePaused && allowPaused {
+		return current, true, nil
 	}
-	if inv.RW.State != LeaseStateRunning {
-		return nil, fmt.Errorf("%w: RWO lease for %s/%s is %s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName, inv.RW.State)
+	if rec.State != LeaseStateRunning {
+		return nil, false, fmt.Errorf("%w: lease for %s/%s is %s", volumecontract.ErrVolumeNotPrepared, owner.Namespace, claimName, rec.State)
 	}
-	return current, nil
+	return current, false, nil
 }
 
 func (s *Store) PrepareResume(ctx context.Context, owner fastletapi.SandboxIdentity, handle volumecontract.PausedVolumeHandle) (volumecontract.PreparedVolume, error) {
@@ -870,6 +883,13 @@ func (s *Store) reattach(ctx context.Context, owner fastletapi.SandboxIdentity, 
 			s.cleanupEmptyClaimDir(owner.Namespace, claimName)
 		}
 	}()
+
+	// Recheck the in-memory handle under ctlLock before mutating durable leases
+	// so a racing ROX PrepareResume with a newer fence cannot overwrite the
+	// already-installed attachment's lease and then fail in installHandle.
+	if existing, ok := s.getHandle(key); ok {
+		return s.reattachAlreadyHeld(owner, claimName, readOnly, cacheType, expectedEpoch, expectedFSUUID, existing)
+	}
 
 	meta, err := s.admitReattachLease(owner, claimName, readOnly, expectedEpoch, expectedFSUUID, allowFenceAdvance)
 	if err != nil {
@@ -1002,23 +1022,27 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	ownerFence := fenceFromIdentity(owner)
 	key := handleKey{namespace: owner.Namespace, claimName: claimName, sandboxUID: owner.SandboxUID}
 
-	// Refuse immediately without removing the live handle if a newer/different
+	// Refuse immediately without disturbing the live handle if a newer/different
 	// incarnation of the same SandboxUID holds this claim in-process.
-	active, hadActive, fenced := s.deleteHandleMatchingFence(key, ownerFence)
-	if fenced {
+	if active, ok := s.getHandle(key); ok && active.fence != ownerFence {
 		return fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
-	var claimLock LockHandle
-	if hadActive {
-		claimLock = active.lock
+
+	releaseLocalHandle := func() error {
+		removed, found, fenced := s.deleteHandleMatchingFence(key, ownerFence)
+		if fenced {
+			return fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
+		}
+		if !found || removed.lock == nil {
+			return nil
+		}
+		return removed.lock.Unlock()
 	}
-	unlockClaim := makeOnceUnlocker(&claimLock)
-	defer func() { _ = unlockClaim() }()
 
 	claimDir := s.layout.ClaimDir(owner.Namespace, claimName)
 	if _, err := os.Stat(claimDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return unlockClaim()
+			return releaseLocalHandle()
 		}
 		return fmt.Errorf("stat claim dir %q: %w", claimDir, err)
 	}
@@ -1029,7 +1053,7 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	ctlLock, err := pollLockExisting(ctx, s.locker, ctlLockPath, LockExclusive)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return unlockClaim()
+			return releaseLocalHandle()
 		}
 		return err
 	}
@@ -1039,7 +1063,12 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 	if same, err := ctlLock.SameFile(ctlLockPath); err != nil {
 		return err
 	} else if !same {
-		return errors.Join(unlockCtl(), unlockClaim())
+		return errors.Join(unlockCtl(), releaseLocalHandle())
+	}
+
+	active, hadActive := s.getHandle(key)
+	if hadActive && active.fence != ownerFence {
+		return fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, claimName)
 	}
 
 	activeRWO := hadActive && !active.readOnly
@@ -1048,13 +1077,16 @@ func (s *Store) Release(ctx context.Context, owner fastletapi.SandboxIdentity, c
 		return err
 	}
 
+	// Only drop the local handle after durable teardown (lease removal or
+	// atomic auto-delete staging rename) succeeds so transient errors remain
+	// safely retryable.
+	handleErr := releaseLocalHandle()
 	ctlErr := unlockCtl()
-	claimErr := unlockClaim()
 	var rmErr error
 	if deletingDir != "" {
 		rmErr = os.RemoveAll(deletingDir)
 	}
-	return errors.Join(ctlErr, claimErr, rmErr)
+	return errors.Join(ctlErr, handleErr, rmErr)
 }
 
 func (s *Store) releaseUnderControlLock(owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string, hadActive, activeRWO bool, opts volumecontract.ReleaseOptions) (string, error) {
@@ -1100,35 +1132,41 @@ func (s *Store) releaseUnderControlLock(owner fastletapi.SandboxIdentity, ownerF
 		}
 	}
 
+	if shouldAutoDeleteOnRelease(meta, metaExists, inv, owner.SandboxUID, ownedRW, ownedRO, opts) {
+		claimDir := s.layout.ClaimDir(owner.Namespace, claimName)
+		deletingDir := s.layout.ClaimDeletingDir(owner.Namespace, claimName, owner.SandboxUID)
+		// Stage the atomic auto-delete rename before unlinking the lease so a
+		// failed rename or crash leaves the fenced lease intact for retry.
+		if err := os.Rename(claimDir, deletingDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("stage auto-delete rename %q -> %q: %w", claimDir, deletingDir, err)
+		}
+		return deletingDir, nil
+	}
+
 	if ownedRW {
 		if err := removeIfExists(s.layout.ClaimRWLeasePath(owner.Namespace, claimName)); err != nil {
 			return "", err
 		}
-		inv.RW = nil
 	}
 	if ownedRO {
 		if err := removeIfExists(s.layout.ClaimROLeasePath(owner.Namespace, claimName, owner.SandboxUID)); err != nil {
 			return "", err
 		}
-		delete(inv.RO, owner.SandboxUID)
 	}
+	return "", nil
+}
 
-	shouldDelete := metaExists &&
-		(opts.DeleteOnTermination || meta.AutoDelete) &&
-		meta.CreatedBySandboxUID == owner.SandboxUID &&
-		inv.Empty()
-	if !shouldDelete {
-		return "", nil
+func shouldAutoDeleteOnRelease(meta ClaimMeta, metaExists bool, inv LeaseInventory, sandboxUID string, ownedRW, ownedRO bool, opts volumecontract.ReleaseOptions) bool {
+	if !metaExists || (!opts.DeleteOnTermination && !meta.AutoDelete) || meta.CreatedBySandboxUID != sandboxUID {
+		return false
 	}
-
-	claimDir := s.layout.ClaimDir(owner.Namespace, claimName)
-	deletingDir := s.layout.ClaimDeletingDir(owner.Namespace, claimName, owner.SandboxUID)
-	// Rename atomically while still holding leases/.ctl.lock so no concurrent
-	// Prepare can observe or reuse the claim directory mid-deletion.
-	if err := os.Rename(claimDir, deletingDir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("stage auto-delete rename %q -> %q: %w", claimDir, deletingDir, err)
+	if ownedRW && len(inv.RO) > 0 {
+		return false
 	}
-	return deletingDir, nil
+	if ownedRO && (inv.RW != nil || len(inv.RO) > 1) {
+		return false
+	}
+	return ownedRW || ownedRO || inv.Empty()
 }
 
 func checkReleaseLeaseOwnership(inv LeaseInventory, owner fastletapi.SandboxIdentity, ownerFence sandboxFence, claimName string) (ownedRW, ownedRO bool, err error) {
