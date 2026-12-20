@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -298,9 +299,13 @@ func newTestStore(t *testing.T, mountPath string, formatErr error) *Store {
 
 func testIdentity(uid string) fastletapi.SandboxIdentity {
 	return fastletapi.SandboxIdentity{
-		SandboxUID: uid,
-		Namespace:  "default",
-		Name:       "sbx-" + uid,
+		SandboxUID:         uid,
+		Namespace:          "default",
+		Name:               "sbx-" + uid,
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+		RuntimeInstanceID:  "rt-" + uid + "-g1",
+		FastletPodUID:      "pod-a",
 	}
 }
 
@@ -660,4 +665,214 @@ func TestCleanupEmptyClaimDirDoesNotUnlinkActiveProvisionLocks(t *testing.T) {
 	_, lockErr := storeB.Locker().TryLock(lockPath, LockExclusive)
 	require.ErrorIs(t, lockErr, ErrLockContended)
 	require.NoError(t, storeA.Release(ctx, ownerA, "concurrent-prov", volumecontract.ReleaseOptions{}))
+}
+
+func TestStaleIdentityReleaseFencedAcrossResumeWithAutoDelete(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	storeA := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, storeA.Close()) }()
+	storeB := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, storeB.Close()) }()
+
+	gen1 := testIdentity("fence-uid")
+	gen2 := gen1
+	gen2.InstanceGeneration = 2
+	gen2.AssignmentAttempt = 2
+	gen2.RuntimeInstanceID = "rt-fence-uid-g2"
+	gen2.FastletPodUID = "pod-b"
+
+	// Create an autoDelete claim under gen1, pause, and resume under gen2.
+	_, err := storeA.Prepare(ctx, gen1, volumecontract.VolumeRequest{
+		ClaimName:           "fenced-auto",
+		SizeBytes:           4 << 20,
+		CreateIfNotExists:   true,
+		DeleteOnTermination: true,
+	})
+	require.NoError(t, err)
+
+	paused, err := storeA.SyncPause(ctx, gen1, "fenced-auto")
+	require.NoError(t, err)
+
+	_, err = storeB.PrepareResume(ctx, gen2, paused)
+	require.NoError(t, err)
+
+	// Stale gen1 Release on either store must fail with ErrVolumeIdentityFenced
+	// and preserve disk.ext4, meta.json, rw.json, and gen2's active lock.
+	err = storeA.Release(ctx, gen1, "fenced-auto", volumecontract.ReleaseOptions{
+		DeleteOnTermination: true,
+		NeedsRecovery:       true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
+	err = storeB.Release(ctx, gen1, "fenced-auto", volumecontract.ReleaseOptions{
+		DeleteOnTermination: true,
+		NeedsRecovery:       true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
+	_, statErr := os.Stat(storeB.Layout().ClaimDiskPath("default", "fenced-auto"))
+	require.NoError(t, statErr, "stale Release must not delete disk.ext4")
+	meta, err := ReadMeta(storeB.Layout().ClaimMetaPath("default", "fenced-auto"))
+	require.NoError(t, err)
+	assert.False(t, meta.NeedsRecovery, "stale Release must not mutate needsRecovery")
+
+	// Another sandbox must still be blocked by gen2's live lock.
+	_, err = storeA.Prepare(ctx, testIdentity("other"), volumecontract.VolumeRequest{
+		ClaimName: "fenced-auto",
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeInUse)
+
+	// Valid gen2 Release succeeds and honors autoDelete.
+	require.NoError(t, storeB.Release(ctx, gen2, "fenced-auto", volumecontract.ReleaseOptions{
+		DeleteOnTermination: true,
+	}))
+	_, statErr = os.Stat(storeB.Layout().ClaimDir("default", "fenced-auto"))
+	assert.True(t, errors.Is(statErr, os.ErrNotExist))
+}
+
+func TestInterruptedClaimCreationSelfHeals(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("meta.json plus matching disk.ext4.tmp promotes staged image", func(t *testing.T) {
+		mountPath := t.TempDir()
+		store := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, store.Close()) }()
+
+		claimDir := store.Layout().ClaimDir("default", "staged-meta")
+		require.NoError(t, os.MkdirAll(claimDir, dirPerm))
+		wantUUID := uuid.NewString()
+		tmpDisk := store.Layout().ClaimDiskPath("default", "staged-meta") + ".tmp"
+		writeSyntheticExt4(t, tmpDisk, 4<<20, ext4FeatureIncompatCsumSeed, ext4FeatureRoCompatMetaCsum, ext4Magic)
+		require.NoError(t, StampUUIDFile(tmpDisk, wantUUID))
+		require.NoError(t, WriteMeta(store.Layout().ClaimMetaPath("default", "staged-meta"), ClaimMeta{
+			SchemaVersion:       MetaSchemaVersion,
+			FSUUID:              wantUUID,
+			SizeBytes:           4 << 20,
+			VolumeEpoch:         1,
+			CreatedAt:           time.Now().UTC(),
+			CreatedBySandboxUID: "prev-owner",
+		}))
+
+		owner := testIdentity("retry-1")
+		prep, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName:         "staged-meta",
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, wantUUID, prep.FSUUID)
+		_, statErr := os.Stat(store.Layout().ClaimDiskPath("default", "staged-meta"))
+		require.NoError(t, statErr)
+		require.NoError(t, store.Release(ctx, owner, "staged-meta", volumecontract.ReleaseOptions{}))
+	})
+
+	t.Run("orphan meta.json without disk.ext4.tmp re-provisions cleanly", func(t *testing.T) {
+		mountPath := t.TempDir()
+		store := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, store.Close()) }()
+
+		require.NoError(t, os.MkdirAll(store.Layout().ClaimDir("default", "orphan-meta"), dirPerm))
+		require.NoError(t, WriteMeta(store.Layout().ClaimMetaPath("default", "orphan-meta"), ClaimMeta{
+			SchemaVersion:       MetaSchemaVersion,
+			FSUUID:              uuid.NewString(),
+			SizeBytes:           4 << 20,
+			VolumeEpoch:         1,
+			CreatedAt:           time.Now().UTC(),
+			CreatedBySandboxUID: "prev-owner",
+		}))
+
+		owner := testIdentity("retry-2")
+		newUUID := uuid.NewString()
+		prep, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName:         "orphan-meta",
+			DefaultFSUUID:     newUUID,
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, newUUID, prep.FSUUID)
+		require.NoError(t, store.Release(ctx, owner, "orphan-meta", volumecontract.ReleaseOptions{}))
+	})
+
+	t.Run("uncommitted disk.ext4 without meta.json re-provisions cleanly", func(t *testing.T) {
+		mountPath := t.TempDir()
+		store := newTestStore(t, mountPath, nil)
+		defer func() { require.NoError(t, store.Close()) }()
+
+		require.NoError(t, os.MkdirAll(store.Layout().ClaimDir("default", "uncommitted-disk"), dirPerm))
+		writeSyntheticExt4(t, store.Layout().ClaimDiskPath("default", "uncommitted-disk"), 4<<20, ext4FeatureIncompatCsumSeed, ext4FeatureRoCompatMetaCsum, ext4Magic)
+
+		// CreateIfNotExists=false must still fail on incomplete state.
+		_, err := store.Prepare(ctx, testIdentity("ro-check"), volumecontract.VolumeRequest{
+			ClaimName:         "uncommitted-disk",
+			CreateIfNotExists: false,
+		})
+		require.Error(t, err)
+
+		// CreateIfNotExists=true heals and re-provisions cleanly.
+		owner := testIdentity("retry-3")
+		newUUID := uuid.NewString()
+		prep, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+			ClaimName:         "uncommitted-disk",
+			DefaultFSUUID:     newUUID,
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, newUUID, prep.FSUUID)
+		require.NoError(t, store.Release(ctx, owner, "uncommitted-disk", volumecontract.ReleaseOptions{}))
+	})
+}
+
+func TestConcurrentReadOnlyPrepareRetriesDoNotLeakLock(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	seedOwner := testIdentity("seed-writer")
+	_, err := store.Prepare(ctx, seedOwner, volumecontract.VolumeRequest{
+		ClaimName:         "rox-race",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.Release(ctx, seedOwner, "rox-race", volumecontract.ReleaseOptions{}))
+
+	reader := testIdentity("rox-reader")
+	const workers = 8
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, prepErr := store.Prepare(ctx, reader, volumecontract.VolumeRequest{
+				ClaimName: "rox-race",
+				ReadOnly:  true,
+			})
+			errs <- prepErr
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for prepErr := range errs {
+		require.NoError(t, prepErr)
+	}
+
+	// Single Release must drop the only held shared lock so RWO immediately succeeds.
+	require.NoError(t, store.Release(ctx, reader, "rox-race", volumecontract.ReleaseOptions{}))
+
+	writer := testIdentity("post-rox-writer")
+	_, err = store.Prepare(ctx, writer, volumecontract.VolumeRequest{
+		ClaimName: "rox-race",
+		ReadOnly:  false,
+	})
+	require.NoError(t, err, "no leaked shared lock fd may block subsequent RWO Prepare")
+	require.NoError(t, store.Release(ctx, writer, "rox-race", volumecontract.ReleaseOptions{}))
 }

@@ -13,6 +13,37 @@ import (
 
 const DriverKindFakeBlock volumecontract.DriverKind = "fake-block"
 
+type fakeFence struct {
+	instanceGeneration int64
+	assignmentAttempt  int64
+	runtimeInstanceID  string
+	fastletPodUID      string
+}
+
+func fakeFenceOf(owner fastletapi.SandboxIdentity) fakeFence {
+	return fakeFence{
+		instanceGeneration: owner.InstanceGeneration,
+		assignmentAttempt:  owner.AssignmentAttempt,
+		runtimeInstanceID:  owner.RuntimeInstanceID,
+		fastletPodUID:      owner.FastletPodUID,
+	}
+}
+
+func (f fakeFence) canResumeTo(next fakeFence) bool {
+	if next.instanceGeneration < f.instanceGeneration {
+		return false
+	}
+	if next.instanceGeneration == f.instanceGeneration && next.assignmentAttempt < f.assignmentAttempt {
+		return false
+	}
+	return true
+}
+
+type fakeROLease struct {
+	active bool
+	fence  fakeFence
+}
+
 type fakeBlockClaim struct {
 	fsUUID              string
 	sizeBytes           int64
@@ -23,7 +54,8 @@ type fakeBlockClaim struct {
 
 	rwOwner     string
 	rwActive    bool
-	roOwners    map[string]bool // sandboxUID -> active (true) or paused (false)
+	rwFence     fakeFence
+	roOwners    map[string]fakeROLease
 	deviceIndex int
 }
 
@@ -45,6 +77,7 @@ func NewFakeBlockStore() *FakeBlockStore {
 type fakeHeldEntry struct {
 	readOnly  bool
 	cacheType string
+	fence     fakeFence
 }
 
 // FakeBlockDriver implements volumecontract.VolumeDriver returning
@@ -136,7 +169,7 @@ func (d *FakeBlockDriver) Prepare(_ context.Context, owner fastletapi.SandboxIde
 			volumeEpoch:         1,
 			createdBySandboxUID: owner.SandboxUID,
 			autoDelete:          req.DeleteOnTermination,
-			roOwners:            make(map[string]bool),
+			roOwners:            make(map[string]fakeROLease),
 			deviceIndex:         d.store.nextDev,
 		}
 		d.store.nextDev++
@@ -147,36 +180,55 @@ func (d *FakeBlockDriver) Prepare(_ context.Context, owner fastletapi.SandboxIde
 		}
 	}
 
-	if req.ReadOnly {
-		if claim.needsRecovery {
-			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
-		}
-		if claim.rwOwner != "" {
-			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeInUse
-		}
-		claim.roOwners[owner.SandboxUID] = true
-	} else {
-		if len(claim.roOwners) > 0 {
-			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeInUse
-		}
-		if claim.rwOwner != "" && claim.rwOwner != owner.SandboxUID {
-			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeInUse
-		}
-		if exists && (!claim.rwActive || claim.rwOwner != owner.SandboxUID) {
-			claim.volumeEpoch++
-		}
-		claim.rwOwner = owner.SandboxUID
-		claim.rwActive = true
+	ownerFence := fakeFenceOf(owner)
+	if err := admitFakePrepareLease(claim, owner.SandboxUID, ownerFence, req.ReadOnly, exists); err != nil {
+		return volumecontract.PreparedVolume{}, err
 	}
 
 	d.mu.Lock()
 	d.held[claimKey+"/"+owner.SandboxUID] = fakeHeldEntry{
 		readOnly:  req.ReadOnly,
 		cacheType: cacheType,
+		fence:     ownerFence,
 	}
 	d.mu.Unlock()
 
 	return fakePreparedVolume(req.ClaimName, claim, req.ReadOnly, cacheType), nil
+}
+
+func admitFakePrepareLease(claim *fakeBlockClaim, sandboxUID string, ownerFence fakeFence, readOnly, existed bool) error {
+	if readOnly {
+		if claim.needsRecovery {
+			return fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
+		}
+		if claim.rwOwner != "" {
+			return volumecontract.ErrVolumeInUse
+		}
+		if existingRO, ok := claim.roOwners[sandboxUID]; ok && existingRO.fence != ownerFence {
+			return volumecontract.ErrVolumeIdentityFenced
+		}
+		claim.roOwners[sandboxUID] = fakeROLease{active: true, fence: ownerFence}
+		return nil
+	}
+
+	if len(claim.roOwners) > 0 {
+		return volumecontract.ErrVolumeInUse
+	}
+	if claim.rwOwner != "" {
+		if claim.rwOwner != sandboxUID {
+			return volumecontract.ErrVolumeInUse
+		}
+		if claim.rwFence != ownerFence {
+			return volumecontract.ErrVolumeIdentityFenced
+		}
+	}
+	if existed && (!claim.rwActive || claim.rwOwner != sandboxUID) {
+		claim.volumeEpoch++
+	}
+	claim.rwOwner = sandboxUID
+	claim.rwActive = true
+	claim.rwFence = ownerFence
+	return nil
 }
 
 func (d *FakeBlockDriver) MarkMounted(_ context.Context, owner fastletapi.SandboxIdentity, claimName string) error {
@@ -186,6 +238,9 @@ func (d *FakeBlockDriver) MarkMounted(_ context.Context, owner fastletapi.Sandbo
 	d.mu.Unlock()
 	if !ok {
 		return volumecontract.ErrVolumeNotPrepared
+	}
+	if entry.fence != fakeFenceOf(owner) {
+		return volumecontract.ErrVolumeIdentityFenced
 	}
 	d.store.mu.Lock()
 	defer d.store.mu.Unlock()
@@ -201,13 +256,19 @@ func (d *FakeBlockDriver) MarkMounted(_ context.Context, owner fastletapi.Sandbo
 
 func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxIdentity, claimName string) (volumecontract.PausedVolumeHandle, error) {
 	claimKey := owner.Namespace + "/" + claimName
+	ownerFence := fakeFenceOf(owner)
 	d.mu.Lock()
 	entry, ok := d.held[claimKey+"/"+owner.SandboxUID]
-	delete(d.held, claimKey+"/"+owner.SandboxUID)
-	d.mu.Unlock()
 	if !ok {
+		d.mu.Unlock()
 		return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotPrepared
 	}
+	if entry.fence != ownerFence {
+		d.mu.Unlock()
+		return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeIdentityFenced
+	}
+	delete(d.held, claimKey+"/"+owner.SandboxUID)
+	d.mu.Unlock()
 
 	d.store.mu.Lock()
 	defer d.store.mu.Unlock()
@@ -216,7 +277,7 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 		return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotFound
 	}
 	if entry.readOnly {
-		claim.roOwners[owner.SandboxUID] = false
+		claim.roOwners[owner.SandboxUID] = fakeROLease{active: false, fence: ownerFence}
 	} else {
 		claim.rwActive = false
 	}
@@ -230,18 +291,19 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 }
 
 func (d *FakeBlockDriver) PrepareResume(_ context.Context, owner fastletapi.SandboxIdentity, handle volumecontract.PausedVolumeHandle) (volumecontract.PreparedVolume, error) {
-	return d.reattach(owner, handle.ClaimName, handle.ReadOnly, handle.CacheType, handle.VolumeEpoch)
+	return d.reattach(owner, handle.ClaimName, handle.ReadOnly, handle.CacheType, handle.VolumeEpoch, true)
 }
 
 func (d *FakeBlockDriver) Recover(_ context.Context, owner fastletapi.SandboxIdentity, persisted volumecontract.PersistedVolumeAttachment) (volumecontract.PreparedVolume, error) {
-	return d.reattach(owner, persisted.ClaimName, persisted.ReadOnly, persisted.CacheType, persisted.VolumeEpoch)
+	return d.reattach(owner, persisted.ClaimName, persisted.ReadOnly, persisted.CacheType, persisted.VolumeEpoch, false)
 }
 
-func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64) (volumecontract.PreparedVolume, error) {
+func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName string, readOnly bool, cacheType string, expectedEpoch uint64, allowFenceAdvance bool) (volumecontract.PreparedVolume, error) {
 	claimKey := owner.Namespace + "/" + claimName
 	if cacheType == "" {
 		cacheType = volumecontract.CacheTypeUnsafe
 	}
+	ownerFence := fakeFenceOf(owner)
 	d.store.mu.Lock()
 	defer d.store.mu.Unlock()
 
@@ -259,20 +321,37 @@ func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName s
 		if claim.rwOwner != "" {
 			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeInUse
 		}
-		if _, ok := claim.roOwners[owner.SandboxUID]; !ok {
+		roLease, ok := claim.roOwners[owner.SandboxUID]
+		if !ok {
 			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeNotPrepared
 		}
-		claim.roOwners[owner.SandboxUID] = true
+		if allowFenceAdvance {
+			if !roLease.fence.canResumeTo(ownerFence) {
+				return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
+			}
+		} else if roLease.fence != ownerFence {
+			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
+		}
+		claim.roOwners[owner.SandboxUID] = fakeROLease{active: true, fence: ownerFence}
 	} else {
 		if len(claim.roOwners) > 0 || claim.rwOwner != owner.SandboxUID {
 			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeInUse
 		}
+		if allowFenceAdvance {
+			if !claim.rwFence.canResumeTo(ownerFence) {
+				return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
+			}
+		} else if claim.rwFence != ownerFence {
+			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
+		}
 		claim.rwActive = true
+		claim.rwFence = ownerFence
 	}
 	d.mu.Lock()
 	d.held[claimKey+"/"+owner.SandboxUID] = fakeHeldEntry{
 		readOnly:  readOnly,
 		cacheType: cacheType,
+		fence:     ownerFence,
 	}
 	d.mu.Unlock()
 
@@ -281,8 +360,15 @@ func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName s
 
 func (d *FakeBlockDriver) Release(_ context.Context, owner fastletapi.SandboxIdentity, claimName string, opts volumecontract.ReleaseOptions) error {
 	claimKey := owner.Namespace + "/" + claimName
+	ownerFence := fakeFenceOf(owner)
 	d.mu.Lock()
-	delete(d.held, claimKey+"/"+owner.SandboxUID)
+	if entry, ok := d.held[claimKey+"/"+owner.SandboxUID]; ok {
+		if entry.fence != ownerFence {
+			d.mu.Unlock()
+			return volumecontract.ErrVolumeIdentityFenced
+		}
+		delete(d.held, claimKey+"/"+owner.SandboxUID)
+	}
 	d.mu.Unlock()
 
 	d.store.mu.Lock()
@@ -291,14 +377,34 @@ func (d *FakeBlockDriver) Release(_ context.Context, owner fastletapi.SandboxIde
 	if !exists {
 		return nil
 	}
+	ownedRW := false
 	if claim.rwOwner == owner.SandboxUID {
+		if claim.rwFence != ownerFence {
+			return volumecontract.ErrVolumeIdentityFenced
+		}
+		ownedRW = true
+	}
+	ownedRO := false
+	if roLease, ok := claim.roOwners[owner.SandboxUID]; ok {
+		if roLease.fence != ownerFence {
+			return volumecontract.ErrVolumeIdentityFenced
+		}
+		ownedRO = true
+	}
+	if !ownedRW && !ownedRO {
+		return nil
+	}
+	if ownedRW {
 		if opts.NeedsRecovery {
 			claim.needsRecovery = true
 		}
 		claim.rwOwner = ""
 		claim.rwActive = false
+		claim.rwFence = fakeFence{}
 	}
-	delete(claim.roOwners, owner.SandboxUID)
+	if ownedRO {
+		delete(claim.roOwners, owner.SandboxUID)
+	}
 
 	if (opts.DeleteOnTermination || claim.autoDelete) &&
 		claim.createdBySandboxUID == owner.SandboxUID &&

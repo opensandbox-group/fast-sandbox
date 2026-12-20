@@ -411,14 +411,40 @@ func testSyncPauseAndPrepareResume(t *testing.T, harness ConformanceHarness) {
 	_, err = backendB.Driver.PrepareResume(ctx, owner, staleHandle)
 	require.ErrorIs(t, err, volumecontract.ErrVolumeEpochMismatch)
 
-	// Cross-node PrepareResume with matching epoch succeeds on backendB.
-	resumed, err := backendB.Driver.PrepareResume(ctx, owner, paused)
+	// Cross-node PrepareResume under a newer InstanceGeneration succeeds on backendB.
+	resumedOwner := owner
+	resumedOwner.InstanceGeneration = owner.InstanceGeneration + 1
+	resumedOwner.AssignmentAttempt = owner.AssignmentAttempt + 1
+	resumedOwner.RuntimeInstanceID = "rt-resumed-" + owner.SandboxUID
+	resumedOwner.FastletPodUID = "fastlet-node-b"
+
+	resumed, err := backendB.Driver.PrepareResume(ctx, resumedOwner, paused)
 	require.NoError(t, err)
 	assert.Equal(t, prep.FSUUID, resumed.FSUUID)
 	assert.Equal(t, prep.VolumeEpoch, resumed.VolumeEpoch)
 	assert.Equal(t, volumecontract.CacheTypeWriteback, resumed.CacheType)
 
-	require.NoError(t, backendB.Driver.Release(ctx, owner, claimPauseVol, volumecontract.ReleaseOptions{}))
+	// Delayed Release/MarkMounted/SyncPause carrying the stale generation-1
+	// identity must be fenced and must not remove the resumed lease or claim.
+	err = backendA.Driver.Release(ctx, owner, claimPauseVol, volumecontract.ReleaseOptions{
+		DeleteOnTermination: true,
+		NeedsRecovery:       true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
+	err = backendB.Driver.Release(ctx, owner, claimPauseVol, volumecontract.ReleaseOptions{
+		DeleteOnTermination: true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
+	err = backendB.Driver.MarkMounted(ctx, owner, claimPauseVol)
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
+	_, err = backendB.Driver.SyncPause(ctx, owner, claimPauseVol)
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
+	require.NoError(t, backendB.Driver.MarkMounted(ctx, resumedOwner, claimPauseVol))
+	require.NoError(t, backendB.Driver.Release(ctx, resumedOwner, claimPauseVol, volumecontract.ReleaseOptions{}))
 
 	// ROX pause/resume: paused ROX lease still blocks RWO until resumed and released.
 	roOwner := makeIdentity("pause-ro-sbx", "pause-ro-sandbox")
