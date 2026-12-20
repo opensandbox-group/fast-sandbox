@@ -3,6 +3,8 @@ package factory
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,32 +36,79 @@ func TestOpenVolumeBackendAutoDetectsPOSIX(t *testing.T) {
 
 func TestOpenVolumeBackendAutoDispatchesSpecializedDriverByStatFS(t *testing.T) {
 	ctx := context.Background()
-	const nfsSuperMagic int64 = 0x6969
 
-	cat := volumecatalog.Builtin()
-	require.NoError(t, cat.Register(volumecatalog.DriverDefinition{
-		Kind:     volumecatalog.DriverKindNFS4,
-		Priority: volumecatalog.DefaultPrioritySpecialized,
-		MatchAuto: func(_ context.Context, input volumecatalog.ProbeInput) (bool, error) {
-			return input.FSType == nfsSuperMagic, nil
+	cases := []struct {
+		name      string
+		fsType    int64
+		setup     func(t *testing.T, dir string)
+		wantKind  volumecontract.DriverKind
+	}{
+		{name: "nfs4", fsType: volumecatalog.NFSSuperMagic, wantKind: volumecatalog.DriverKindNFS4},
+		{name: "cephfs", fsType: volumecatalog.CephSuperMagic, wantKind: volumecatalog.DriverKindCephFS},
+		{
+			name:   "juicefs",
+			fsType: volumecatalog.FUSESuperMagic,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, ".jfs.config"), []byte(`{}`), 0o600))
+			},
+			wantKind: volumecatalog.DriverKindJuiceFS,
 		},
-	}))
+		{name: "posix fallback", fsType: 0x58465342, wantKind: volumecatalog.DriverKindPOSIX},
+	}
 
-	f := New(cat)
-	f.statFS = func(string) (int64, error) { return nfsSuperMagic, nil }
-	openedDriver := drivertest.NewFakeBlockDriver(nil)
-	require.NoError(t, f.RegisterOpener(volumecatalog.DriverKindNFS4, func(context.Context, BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
-		return openedDriver.Assembled(), nil
-	}))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mountPath := t.TempDir()
+			if tc.setup != nil {
+				tc.setup(t, mountPath)
+			}
+			f := New(volumecatalog.Builtin())
+			f.statFS = func(string) (int64, error) { return tc.fsType, nil }
+			openedDriver := drivertest.NewFakeBlockDriver(nil)
+			var openedKind volumecontract.DriverKind
+			require.NoError(t, f.RegisterOpener(tc.wantKind, func(_ context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+				openedKind = cfg.Driver
+				b := openedDriver.Assembled()
+				origProbe := b.Probe
+				b.Probe = func(ctx context.Context) volumecontract.CapabilityReport {
+					r := origProbe(ctx)
+					r.Driver = ""
+					return r
+				}
+				return b, nil
+			}))
 
-	assembled, report, err := f.OpenVolumeBackend(ctx, BackendConfig{
-		MountPath: "/var/lib/fast-sandbox/volumes",
-	})
-	require.NoError(t, err)
-	defer func() { require.NoError(t, assembled.Close()) }()
+			assembled, report, err := f.OpenVolumeBackend(ctx, BackendConfig{
+				MountPath: mountPath,
+			})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, assembled.Close()) }()
 
-	assert.True(t, report.Ready())
-	assert.Equal(t, openedDriver, assembled.Driver)
+			assert.True(t, report.Ready())
+			assert.Equal(t, tc.wantKind, openedKind)
+			assert.Equal(t, tc.wantKind, report.Driver)
+			assert.Equal(t, openedDriver, assembled.Driver)
+		})
+	}
+}
+
+func TestOpenVolumeBackendRejectsAnyFUSEOverCSIPVC(t *testing.T) {
+	ctx := context.Background()
+	for _, driver := range []volumecontract.DriverKind{volumecontract.DriverKindAuto, volumecatalog.DriverKindPOSIX, volumecatalog.DriverKindJuiceFS} {
+		t.Run("driver="+string(driver), func(t *testing.T) {
+			f := New(volumecatalog.Builtin())
+			f.statFS = func(string) (int64, error) { return volumecatalog.FUSESuperMagic, nil }
+
+			_, report, err := f.OpenVolumeBackend(ctx, BackendConfig{
+				Driver:       driver,
+				MountPath:    t.TempDir(), // no .config -> would fall through to posix without factory guard
+				DeliveryMode: volumecatalog.DeliveryModeCSIPVC,
+			})
+			require.ErrorIs(t, err, volumecontract.ErrUnsupportedDriver)
+			assert.Equal(t, volumecontract.CapabilityUnsupported, report.State)
+			assert.Equal(t, "FUSEOverCSIPVCRejected", report.Reason)
+		})
+	}
 }
 
 func TestOpenVolumeBackendKeepsBackendOpenWhenProbeDegraded(t *testing.T) {

@@ -24,6 +24,10 @@ const (
 	// LabelFirecrackerNode marks the node as ready for firecracker
 	// fastlets (pools nodeSelector onto it).
 	LabelFirecrackerNode = "fast-sandbox.io/firecracker-node"
+	// LabelVolumeStoreReady marks the node as ready to schedule volume-enabled
+	// SandboxPools. Managed independently of LabelFirecrackerNode so storage
+	// degradation never removes non-volume scheduling eligibility.
+	LabelVolumeStoreReady = "fast-sandbox.io/volume-store-ready"
 	// LabelCPUTemplate marks which snapshot CPU template tier the node
 	// restores: "T2", "T2A", or "none" (identity-matched unmasked
 	// snapshots only). See docs/guides/snapshot-cpu-compatibility.md.
@@ -93,11 +97,17 @@ func NewNodeReconciler(client NodeClient, nodeName string) *NodeReconciler {
 // LabelCPUTemplate scheduling label; empty removes the label. cpuIdentity
 // (vendor-family-model) and cpuStepping accompany it on "none" nodes.
 func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, cpuIdentity, cpuStepping string) error {
+	return r.ApplyWithVolumeStore(ctx, report, cpuTemplate, cpuIdentity, cpuStepping, nil)
+}
+
+// ApplyWithVolumeStore converges node labels and FirecrackerReady condition,
+// managing LabelVolumeStoreReady independently when volumeStoreReady is non-nil.
+func (r *NodeReconciler) ApplyWithVolumeStore(ctx context.Context, report Report, cpuTemplate, cpuIdentity, cpuStepping string, volumeStoreReady *bool) error {
 	node, err := r.client.GetNode(ctx, r.nodeName)
 	if err != nil {
 		return fmt.Errorf("get node %s: %w", r.nodeName, err)
 	}
-	if patch := labelPatch(node, report.Ready, cpuTemplate, cpuIdentity, cpuStepping); patch != nil {
+	if patch := labelPatch(node, report.Ready, cpuTemplate, cpuIdentity, cpuStepping, volumeStoreReady); patch != nil {
 		if err := r.client.PatchNode(ctx, r.nodeName, patch); err != nil {
 			return fmt.Errorf("patch node %s labels: %w", r.nodeName, err)
 		}
@@ -113,7 +123,7 @@ func (r *NodeReconciler) Apply(ctx context.Context, report Report, cpuTemplate, 
 // labelPatch returns the metadata patch moving the labels to the desired
 // state, or nil when they already match. Removal uses a null value (the
 // strategic merge delete form).
-func labelPatch(node *corev1.Node, ready bool, cpuTemplate, cpuIdentity, cpuStepping string) []byte {
+func labelPatch(node *corev1.Node, ready bool, cpuTemplate, cpuIdentity, cpuStepping string, volumeStoreReady *bool) []byte {
 	desired := map[string]string{
 		LabelKVM:             "",
 		LabelFirecrackerNode: "",
@@ -132,6 +142,13 @@ func labelPatch(node *corev1.Node, ready bool, cpuTemplate, cpuIdentity, cpuStep
 			if cpuStepping != "" {
 				desired[LabelCPUStepping] = cpuStepping
 			}
+		}
+	}
+	if volumeStoreReady != nil {
+		if *volumeStoreReady {
+			desired[LabelVolumeStoreReady] = "true"
+		} else {
+			desired[LabelVolumeStoreReady] = ""
 		}
 	}
 	labels := map[string]interface{}{}

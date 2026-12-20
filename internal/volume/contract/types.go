@@ -156,3 +156,10 @@ type VolumeOrphanReconciler interface {
 type VolumeCloner interface {
 	CloneVolume(ctx context.Context, namespace, srcClaim, dstClaim string) error
 }
+
+// SeedInitializer is an optional extension implemented by file-backed drivers
+// so host readiness admission can populate pre-formatted seed images using the
+// driver's own lock primitive and mount guards.
+type SeedInitializer interface {
+	EnsureSeeds(ctx context.Context, sizes []int64) error
+}

@@ -6,7 +6,10 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 
@@ -19,6 +22,22 @@ const (
 	DriverKindJuiceFS volumecontract.DriverKind = "juicefs"
 	DriverKindCephFS  volumecontract.DriverKind = "cephfs"
 )
+
+const (
+	// Linux statfs.Type magic numbers used by driver: auto matchers and probes.
+	NFSSuperMagic  int64 = 0x6969
+	FUSESuperMagic int64 = 0x65735546
+	CephSuperMagic int64 = 0x00c36400
+)
+
+const (
+	DeliveryModeHostPath = "hostpath"
+	DeliveryModeCSIPVC   = "csi-pvc"
+)
+
+// JuiceFSConfigFiles lists the metadata config filenames exposed at the root
+// of host-mounted JuiceFS EE (.jfs.config) and CE (.config) filesystems.
+var JuiceFSConfigFiles = []string{".jfs.config", ".config"}
 
 const (
 	// DefaultPrioritySpecialized is the recommended matcher priority for
@@ -73,17 +92,64 @@ func New(defs ...DriverDefinition) (*Catalog, error) {
 // in this binary. Callers may register additional drivers on the returned
 // instance without mutating other catalogs.
 func Builtin() *Catalog {
-	c, err := New(DriverDefinition{
-		Kind:     DriverKindPOSIX,
-		Priority: DefaultPriorityPOSIXFallback,
-		MatchAuto: func(_ context.Context, input ProbeInput) (bool, error) {
-			return input.MountPath != "", nil
+	c, err := New(
+		DriverDefinition{
+			Kind:     DriverKindNFS4,
+			Priority: DefaultPrioritySpecialized,
+			MatchAuto: func(_ context.Context, input ProbeInput) (bool, error) {
+				// Match all NFS magic mounts so NFSv3 enters nfs4.Probe and
+				// fails closed rather than silently falling back to posix.
+				return input.FSType == NFSSuperMagic, nil
+			},
 		},
-	})
+		DriverDefinition{
+			Kind:     DriverKindJuiceFS,
+			Priority: DefaultPrioritySpecialized,
+			MatchAuto: func(_ context.Context, input ProbeInput) (bool, error) {
+				if input.FSType != FUSESuperMagic || input.MountPath == "" {
+					return false, nil
+				}
+				_, found, err := FindJuiceFSConfig(input.MountPath)
+				return found, err
+			},
+		},
+		DriverDefinition{
+			Kind:     DriverKindCephFS,
+			Priority: DefaultPrioritySpecialized,
+			MatchAuto: func(_ context.Context, input ProbeInput) (bool, error) {
+				return input.FSType == CephSuperMagic, nil
+			},
+		},
+		DriverDefinition{
+			Kind:     DriverKindPOSIX,
+			Priority: DefaultPriorityPOSIXFallback,
+			MatchAuto: func(_ context.Context, input ProbeInput) (bool, error) {
+				return input.MountPath != "", nil
+			},
+		},
+	)
 	if err != nil {
 		panic(fmt.Sprintf("build builtin volume catalog: %v", err))
 	}
 	return c
+}
+
+// FindJuiceFSConfig returns the first existing JuiceFS config file under
+// mountPath (.jfs.config or .config). Non-ENOENT stat errors fail closed so
+// disconnected FUSE mounts do not silently fall back to posix.
+func FindJuiceFSConfig(mountPath string) (string, bool, error) {
+	for _, name := range JuiceFSConfigFiles {
+		candidate := filepath.Join(mountPath, name)
+		_, err := os.Stat(candidate)
+		if err == nil {
+			return candidate, true, nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		return "", false, fmt.Errorf("stat juicefs config %q: %w", candidate, err)
+	}
+	return "", false, nil
 }
 
 // Register adds a concrete driver definition to the catalog.
