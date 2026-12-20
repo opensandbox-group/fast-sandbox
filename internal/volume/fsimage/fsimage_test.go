@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -482,8 +483,14 @@ func TestDeletingDirDoesNotCollideAndRejectsLeadingDot(t *testing.T) {
 	p1 := layout.ClaimDeletingDir("default", "a-b", "c")
 	p2 := layout.ClaimDeletingDir("default", "a", "b-c")
 	assert.NotEqual(t, p1, p2)
+	assert.NotEqual(t, ClaimDeletingPrefix("a-b", "c"), ClaimDeletingPrefix("a", "b-c"))
 
-	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", `a\b`, "a\x00b"} {
+	// Long claimName (200 chars) + UUID (36 chars) must still stay well below 255-byte NAME_MAX.
+	longClaim := strings.Repeat("a", 200)
+	longDel := layout.ClaimDeletingDir("default", longClaim, uuid.NewString())
+	assert.LessOrEqual(t, len(filepath.Base(longDel)), maxPathSegmentBytes)
+
+	for _, bad := range []string{"", ".", "..", ".hidden", "a/b", `a\b`, "a\x00b", strings.Repeat("x", 256)} {
 		require.ErrorIs(t, ValidatePathSegment("claimName", bad), volumecontract.ErrInvalidVolumeRequest)
 	}
 }
@@ -928,7 +935,7 @@ func TestSyncPauseAndMarkMountedRevalidateFenceUnderControlLock(t *testing.T) {
 		// write gen2 Running lease, drop gen1's handle, and release ctlHold.
 		require.NoError(t, WriteLease(
 			storeA.Layout().ClaimRWLeasePath("default", "sp-race-vol"),
-			leaseRecordFor(gen2, "node-b", LeaseStateRunning, prep.VolumeEpoch, time.Now().UTC()),
+			leaseRecordFor(gen2, "node-b", volumecontract.CacheTypeUnsafe, LeaseStateRunning, prep.VolumeEpoch, time.Now().UTC()),
 		))
 		if removed, found, _ := storeA.deleteHandleMatchingFence(handleKey{"default", "sp-race-vol", gen1.SandboxUID}, fenceFromIdentity(gen1)); found {
 			require.NoError(t, removed.lock.Unlock())
@@ -1084,7 +1091,7 @@ func TestConcurrentROXPrepareResumeRechecksHandleUnderControlLock(t *testing.T) 
 	require.NoError(t, err)
 	require.NoError(t, WriteLease(
 		store.Layout().ClaimROLeasePath("default", "rox-resume-race", gen1.SandboxUID),
-		leaseRecordFor(gen1, "node-a", LeaseStateRunning, paused.VolumeEpoch, time.Now().UTC()),
+		leaseRecordFor(gen1, "node-a", volumecontract.CacheTypeUnsafe, LeaseStateRunning, paused.VolumeEpoch, time.Now().UTC()),
 	))
 	_, installed, err := store.installHandle(handleKey{"default", "rox-resume-race", gen1.SandboxUID}, &activeHandle{
 		lock:      gen1Lock,
@@ -1125,7 +1132,7 @@ func TestSyncPauseRetriesAfterAlreadyCommittedPausedLease(t *testing.T) {
 	// trailing syncDir failed, leaving the matching active handle installed.
 	require.NoError(t, WriteLease(
 		store.Layout().ClaimRWLeasePath("default", "sp-retry-vol"),
-		leaseRecordFor(owner, "node-a", LeaseStatePaused, prep.VolumeEpoch, time.Now().UTC()),
+		leaseRecordFor(owner, "node-a", volumecontract.CacheTypeUnsafe, LeaseStatePaused, prep.VolumeEpoch, time.Now().UTC()),
 	))
 
 	paused, err := store.SyncPause(ctx, owner, "sp-retry-vol")
@@ -1174,4 +1181,47 @@ func TestReleaseAutoDeleteRetryPreservesLeaseOnRenameFailure(t *testing.T) {
 
 	_, statErr = os.Stat(store.Layout().ClaimDir("default", "autodel-retry"))
 	assert.True(t, errors.Is(statErr, os.ErrNotExist), "retry Release must complete auto-delete")
+}
+
+func TestReleaseRetriesStagedDeletingDirRemovalAfterRemoveAllFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 directory permission test does not fail RemoveAll under root")
+	}
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	owner := testIdentity("staged-rm-uid")
+	_, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:           "staged-rm-vol",
+		SizeBytes:           4 << 20,
+		CreateIfNotExists:   true,
+		DeleteOnTermination: true,
+	})
+	require.NoError(t, err)
+
+	// Make claimDir/leases read-only (0500) while leaving nsDir and claimDir
+	// writable (0750): os.Rename(claimDir, deletingDir) succeeds, while
+	// os.RemoveAll(deletingDir) fails trying to unlink files inside leases/.
+	leasesDir := store.Layout().ClaimLeasesDir("default", "staged-rm-vol")
+	require.NoError(t, os.Chmod(leasesDir, 0o500))
+
+	err = store.Release(ctx, owner, "staged-rm-vol", volumecontract.ReleaseOptions{DeleteOnTermination: true})
+	require.Error(t, err)
+
+	nsDir := store.Layout().NamespaceDir("default")
+	entries, err := os.ReadDir(nsDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	stagedDir := filepath.Join(nsDir, entries[0].Name())
+	assert.True(t, strings.HasPrefix(entries[0].Name(), ClaimDeletingPrefix("staged-rm-vol", owner.SandboxUID)))
+
+	// Repair permissions on the staged leases/ directory and retry Release -> converges cleanly.
+	require.NoError(t, os.Chmod(filepath.Join(stagedDir, "leases"), 0o750))
+	require.NoError(t, store.Release(ctx, owner, "staged-rm-vol", volumecontract.ReleaseOptions{DeleteOnTermination: true}))
+
+	entries, err = os.ReadDir(nsDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "retry Release must sweep leftover staged .deleting-* directory")
 }

@@ -46,8 +46,9 @@ func (f fakeFence) canResumeTo(next fakeFence) bool {
 }
 
 type fakeROLease struct {
-	active bool
-	fence  fakeFence
+	active    bool
+	cacheType string
+	fence     fakeFence
 }
 
 type fakeBlockClaim struct {
@@ -60,6 +61,7 @@ type fakeBlockClaim struct {
 
 	rwOwner     string
 	rwActive    bool
+	rwCacheType string
 	rwFence     fakeFence
 	roOwners    map[string]fakeROLease
 	deviceIndex int
@@ -187,7 +189,7 @@ func (d *FakeBlockDriver) Prepare(_ context.Context, owner fastletapi.SandboxIde
 	}
 
 	ownerFence := fakeFenceOf(owner)
-	if err := admitFakePrepareLease(claim, owner.SandboxUID, ownerFence, req.ReadOnly, exists); err != nil {
+	if err := admitFakePrepareLease(claim, owner.SandboxUID, ownerFence, req.ReadOnly, cacheType, exists); err != nil {
 		return volumecontract.PreparedVolume{}, err
 	}
 
@@ -202,7 +204,7 @@ func (d *FakeBlockDriver) Prepare(_ context.Context, owner fastletapi.SandboxIde
 	return fakePreparedVolume(req.ClaimName, claim, req.ReadOnly, cacheType), nil
 }
 
-func admitFakePrepareLease(claim *fakeBlockClaim, sandboxUID string, ownerFence fakeFence, readOnly, existed bool) error {
+func admitFakePrepareLease(claim *fakeBlockClaim, sandboxUID string, ownerFence fakeFence, readOnly bool, cacheType string, existed bool) error {
 	if readOnly {
 		if claim.needsRecovery {
 			return fmt.Errorf("%w: %w", volumecontract.ErrVolumeInUse, volumecontract.ErrVolumeRecoveryRequired)
@@ -213,7 +215,7 @@ func admitFakePrepareLease(claim *fakeBlockClaim, sandboxUID string, ownerFence 
 		if existingRO, ok := claim.roOwners[sandboxUID]; ok && existingRO.fence != ownerFence {
 			return volumecontract.ErrVolumeIdentityFenced
 		}
-		claim.roOwners[sandboxUID] = fakeROLease{active: true, fence: ownerFence}
+		claim.roOwners[sandboxUID] = fakeROLease{active: true, cacheType: cacheType, fence: ownerFence}
 		return nil
 	}
 
@@ -233,6 +235,7 @@ func admitFakePrepareLease(claim *fakeBlockClaim, sandboxUID string, ownerFence 
 	}
 	claim.rwOwner = sandboxUID
 	claim.rwActive = true
+	claim.rwCacheType = cacheType
 	claim.rwFence = ownerFence
 	return nil
 }
@@ -265,15 +268,13 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 	ownerFence := fakeFenceOf(owner)
 	d.mu.Lock()
 	entry, ok := d.held[claimKey+"/"+owner.SandboxUID]
-	if !ok {
-		d.mu.Unlock()
-		return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotPrepared
+	if ok {
+		if entry.fence != ownerFence {
+			d.mu.Unlock()
+			return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeIdentityFenced
+		}
+		delete(d.held, claimKey+"/"+owner.SandboxUID)
 	}
-	if entry.fence != ownerFence {
-		d.mu.Unlock()
-		return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeIdentityFenced
-	}
-	delete(d.held, claimKey+"/"+owner.SandboxUID)
 	d.mu.Unlock()
 
 	d.store.mu.Lock()
@@ -282,10 +283,14 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 	if !exists {
 		return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotFound
 	}
+	if !ok {
+		return d.retryFakeSyncPause(claim, owner.SandboxUID, ownerFence, claimName)
+	}
 	if entry.readOnly {
-		claim.roOwners[owner.SandboxUID] = fakeROLease{active: false, fence: ownerFence}
+		claim.roOwners[owner.SandboxUID] = fakeROLease{active: false, cacheType: entry.cacheType, fence: ownerFence}
 	} else {
 		claim.rwActive = false
+		claim.rwCacheType = entry.cacheType
 	}
 	return volumecontract.PausedVolumeHandle{
 		ClaimName:   claimName,
@@ -294,6 +299,40 @@ func (d *FakeBlockDriver) SyncPause(_ context.Context, owner fastletapi.SandboxI
 		CacheType:   entry.cacheType,
 		VolumeEpoch: claim.volumeEpoch,
 	}, nil
+}
+
+func (d *FakeBlockDriver) retryFakeSyncPause(claim *fakeBlockClaim, sandboxUID string, ownerFence fakeFence, claimName string) (volumecontract.PausedVolumeHandle, error) {
+	if claim.rwOwner == sandboxUID {
+		if claim.rwFence != ownerFence {
+			return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeIdentityFenced
+		}
+		if claim.rwActive {
+			return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotPrepared
+		}
+		return volumecontract.PausedVolumeHandle{
+			ClaimName:   claimName,
+			FSUUID:      claim.fsUUID,
+			ReadOnly:    false,
+			CacheType:   claim.rwCacheType,
+			VolumeEpoch: claim.volumeEpoch,
+		}, nil
+	}
+	if ro, exists := claim.roOwners[sandboxUID]; exists {
+		if ro.fence != ownerFence {
+			return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeIdentityFenced
+		}
+		if ro.active {
+			return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotPrepared
+		}
+		return volumecontract.PausedVolumeHandle{
+			ClaimName:   claimName,
+			FSUUID:      claim.fsUUID,
+			ReadOnly:    true,
+			CacheType:   ro.cacheType,
+			VolumeEpoch: claim.volumeEpoch,
+		}, nil
+	}
+	return volumecontract.PausedVolumeHandle{}, volumecontract.ErrVolumeNotPrepared
 }
 
 func (d *FakeBlockDriver) PrepareResume(_ context.Context, owner fastletapi.SandboxIdentity, handle volumecontract.PausedVolumeHandle) (volumecontract.PreparedVolume, error) {
@@ -334,26 +373,23 @@ func (d *FakeBlockDriver) reattach(owner fastletapi.SandboxIdentity, claimName s
 		if !ok {
 			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeNotPrepared
 		}
-		if allowFenceAdvance {
-			if !roLease.fence.canResumeTo(ownerFence) {
+		if roLease.fence != ownerFence {
+			if !allowFenceAdvance || roLease.active || !roLease.fence.canResumeTo(ownerFence) {
 				return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
 			}
-		} else if roLease.fence != ownerFence {
-			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
 		}
-		claim.roOwners[owner.SandboxUID] = fakeROLease{active: true, fence: ownerFence}
+		claim.roOwners[owner.SandboxUID] = fakeROLease{active: true, cacheType: cacheType, fence: ownerFence}
 	} else {
 		if len(claim.roOwners) > 0 || claim.rwOwner != owner.SandboxUID {
 			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeInUse
 		}
-		if allowFenceAdvance {
-			if !claim.rwFence.canResumeTo(ownerFence) {
+		if claim.rwFence != ownerFence {
+			if !allowFenceAdvance || claim.rwActive || !claim.rwFence.canResumeTo(ownerFence) {
 				return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
 			}
-		} else if claim.rwFence != ownerFence {
-			return volumecontract.PreparedVolume{}, volumecontract.ErrVolumeIdentityFenced
 		}
 		claim.rwActive = true
+		claim.rwCacheType = cacheType
 		claim.rwFence = ownerFence
 	}
 	d.mu.Lock()
