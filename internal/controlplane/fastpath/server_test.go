@@ -649,14 +649,17 @@ type countingUIDClient struct {
 	lists       int
 	patches     int
 	createError error
+	createFn    func(context.Context, client.Object, ...client.CreateOption) error
+	getError    error
 	patchError  error
 }
 
 func (c *countingUIDClient) Create(ctx context.Context, object client.Object, options ...client.CreateOption) error {
 	c.mu.Lock()
 	c.creates++
+	createFn := c.createFn
 	createErr := c.createError
-	if createErr != nil {
+	if createFn == nil && createErr != nil {
 		c.mu.Unlock()
 		return createErr
 	}
@@ -672,13 +675,20 @@ func (c *countingUIDClient) Create(ctx context.Context, object client.Object, op
 		snapshot.UID = types.UID("snapshot-uid-" + snapshot.Name)
 	}
 	c.mu.Unlock()
+	if createFn != nil {
+		return createFn(ctx, object, options...)
+	}
 	return c.Client.Create(ctx, object, options...)
 }
 
 func (c *countingUIDClient) Get(ctx context.Context, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
 	c.mu.Lock()
 	c.gets++
+	getErr := c.getError
 	c.mu.Unlock()
+	if getErr != nil {
+		return getErr
+	}
 	return c.Client.Get(ctx, key, object, options...)
 }
 
@@ -3041,4 +3051,97 @@ func TestCreateRootfsSandboxConflictingReplayPreservesLiveRWOClaim(t *testing.T)
 	reqOther.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-other", false)}
 	_, err = server.CreateSandbox(t.Context(), reqOther)
 	require.NoError(t, err)
+}
+
+func TestCreateSandboxAmbiguousCRCreateRetainsReservationUntilReconciled(t *testing.T) {
+	t.Run("committed CR with lost response and expired caller ctx promotes to Active", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		defer server.VolumeClaimTracker.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		k8sClient.mu.Lock()
+		k8sClient.createFn = func(createCtx context.Context, obj client.Object, opts ...client.CreateOption) error {
+			// Persist the CR as if apiserver committed it, then drop response and expire caller ctx.
+			if err := k8sClient.Client.Create(context.Background(), obj, opts...); err != nil {
+				return err
+			}
+			cancel()
+			return context.DeadlineExceeded
+		}
+		k8sClient.mu.Unlock()
+
+		// Wrap Get to respect caller ctx cancellation while letting detached background probe succeed.
+		origClient := k8sClient.Client
+		k8sClient.Client = &ctxAwareGetClient{Client: origClient}
+
+		req1 := createRequest("sb-ambig-committed")
+		req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-ambig", false)}
+		_, err := server.CreateSandbox(ctx, req1)
+		require.Error(t, err)
+
+		// Reset create hook; a second RWO writer MUST still be blocked with ReasonVolumeInUse.
+		k8sClient.mu.Lock()
+		k8sClient.createFn = nil
+		k8sClient.mu.Unlock()
+
+		req2 := createRequest("sb-ambig-conflict")
+		req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-ambig", false)}
+		_, err = server.CreateSandbox(t.Context(), req2)
+		requireVolumeInUseError(t, err, "ws-ambig")
+	})
+
+	t.Run("ambiguous write with temporary apiserver outage retains hold until NotFound is confirmed", func(t *testing.T) {
+		server, k8sClient, _, _ := newV2Server(t)
+		server.VolumeClaimTracker.ambiguousPollInterval = 15 * time.Millisecond
+		defer server.VolumeClaimTracker.Close()
+
+		k8sClient.mu.Lock()
+		k8sClient.createFn = func(context.Context, client.Object, ...client.CreateOption) error {
+			// Do not persist CR; simulate network failure on both Create and Get.
+			k8sClient.mu.Lock()
+			k8sClient.getError = errors.New("apiserver temporarily unreachable")
+			k8sClient.mu.Unlock()
+			return errors.New("connection reset by peer")
+		}
+		k8sClient.mu.Unlock()
+
+		req1 := createRequest("sb-ambig-outage")
+		req1.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-outage", false)}
+		_, err := server.CreateSandbox(t.Context(), req1)
+		require.Error(t, err)
+
+		// While apiserver read-back is failing, the pending hold MUST stay in place.
+		k8sClient.mu.Lock()
+		k8sClient.createFn = nil
+		k8sClient.mu.Unlock()
+
+		// Use RouteCache (not affected by getError) for getPool; Reserve must fail fast with ReasonVolumeInUse.
+		reqConflict := createRequest("sb-outage-conflict")
+		reqConflict.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-outage", false)}
+		_, err = server.CreateSandbox(t.Context(), reqConflict)
+		requireVolumeInUseError(t, err, "ws-outage")
+
+		// Restore apiserver connectivity; background probe confirms NotFound and releases the hold.
+		k8sClient.mu.Lock()
+		k8sClient.getError = nil
+		k8sClient.mu.Unlock()
+
+		require.Eventually(t, func() bool {
+			reqRetry := createRequest("sb-outage-recovered")
+			reqRetry.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-outage", false)}
+			_, retryErr := server.CreateSandbox(t.Context(), reqRetry)
+			return retryErr == nil
+		}, 2*time.Second, 20*time.Millisecond)
+	})
+}
+
+type ctxAwareGetClient struct {
+	client.Client
+}
+
+func (c *ctxAwareGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }

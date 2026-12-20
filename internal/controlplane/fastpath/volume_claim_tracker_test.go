@@ -570,3 +570,58 @@ func TestVolumeClaimTrackerNonReentrantExistingUIDPreservesLiveClaim(t *testing.
 	require.NoError(t, err)
 	wsLiveFree.Cancel()
 }
+
+func TestVolumeClaimTrackerPreservesOriginalClaimsOnVolumeSpecMutation(t *testing.T) {
+	tracker := NewVolumeClaimTracker()
+	tracker.ReleaseWaitTimeout = 2 * time.Second
+
+	original := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sb-mutated",
+			Namespace:  "default",
+			UID:        "uid-mutated",
+			Finalizers: []string{assignment.CleanupFinalizer},
+		},
+		Spec: apiv1alpha2.SandboxSpec{
+			Volumes: []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("claim-a", false)},
+		},
+	}
+	tracker.SyncSandbox(original)
+
+	// Out-of-band update mutating claim-a -> claim-b must preserve claim-a in bySandbox and not orphan it.
+	mutatedToB := original.DeepCopy()
+	mutatedToB.Spec.Volumes = []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("claim-b", false)}
+	tracker.SyncSandbox(mutatedToB)
+
+	_, err := tracker.Reserve(t.Context(), "default", "sb-other-a", "uid-other-a", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("claim-a", false)})
+	requireVolumeInUseError(t, err, "claim-a")
+
+	// claim-b was never owned by the live sandbox and must stay free.
+	claimBRes, err := tracker.Reserve(t.Context(), "default", "sb-other-b", "uid-other-b", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("claim-b", false)})
+	require.NoError(t, err)
+	claimBRes.Cancel()
+
+	// Even if a subsequent update clears spec.volumes to empty while marking for deletion,
+	// claim-a must transition to Releasing and then Release cleanly when the finalizer is removed.
+	now := metav1.Now()
+	deletingEmpty := original.DeepCopy()
+	deletingEmpty.Spec.Volumes = nil
+	deletingEmpty.DeletionTimestamp = &now
+	tracker.SyncSandbox(deletingEmpty)
+
+	waitDone := make(chan error, 1)
+	go func() {
+		res, reserveErr := tracker.Reserve(t.Context(), "default", "sb-next-a", "uid-next-a", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("claim-a", false)})
+		if res != nil {
+			res.Cancel()
+		}
+		waitDone <- reserveErr
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	finalizedEmpty := deletingEmpty.DeepCopy()
+	finalizedEmpty.Finalizers = nil
+	tracker.SyncSandbox(finalizedEmpty)
+
+	require.NoError(t, <-waitDone, "original claim-a must not remain orphaned after deletion")
+}
