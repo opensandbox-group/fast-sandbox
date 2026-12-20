@@ -669,9 +669,6 @@ func (p *ociArtifactProvider) validatePreparedAttachment(
 	if err != nil {
 		return artifacts.VMManifest{}, nil, err
 	}
-	if metadata.Machine.PCIEnabled {
-		return artifacts.VMManifest{}, nil, fmt.Errorf("%w: OCI artifacts do not support PCI", ErrIncompatibleArtifact)
-	}
 	selectedVMM, err := p.parent.selectVMM(ctx, metadata.Compatibility.FirecrackerVersion)
 	if err != nil {
 		return artifacts.VMManifest{}, nil, err

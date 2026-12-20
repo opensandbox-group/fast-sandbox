@@ -81,6 +81,13 @@ type SandboxState struct {
 	Direct *directInstanceEnvelope `json:"direct,omitempty"`
 }
 
+func (state *SandboxState) bootKernelCmdline() string {
+	if state.Direct == nil || state.Direct.Prepared == nil {
+		return ""
+	}
+	return state.Direct.Prepared.Boot.KernelCmdline
+}
+
 // directInstanceEnvelope carries directvm-specific per-attempt state alongside
 // the legacy top-level SandboxState fields so Commit/Read round-trips remain
 // lossless without breaking older readers of meta.json.

@@ -272,7 +272,7 @@ func runCreate(ctx context.Context, options *createOptions) error { //nolint:goc
 	if _, err := linkRootfsDrive(layout.runtime, rootfsDevPath); err != nil {
 		return err
 	}
-	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, template.SandboxID, layout.serialLog)
+	process, err := launchFirecracker(global.firecrackerBin, layout.runtime, layout.apiSocket, template.SandboxID, layout.serialLog, metadata.Machine.PCIEnabled)
 	if err != nil {
 		return err
 	}
