@@ -64,6 +64,10 @@ type SandboxReconciler struct {
 	// Retention configures paused checkpoint retention, resume defaults, and
 	// pause capture timeout/rollback grace. Zero uses lifecycle.DefaultRetentionConfig().
 	Retention lifecycle.RetentionConfig
+
+	// OnSandboxFinalizerRemoved is invoked after CleanupFinalizer is removed on
+	// deletion so an in-process VolumeClaimTracker releases claims immediately.
+	OnSandboxFinalizerRemoved func(namespace, name string, uid types.UID)
 }
 
 func (r *SandboxReconciler) retentionConfig() lifecycle.RetentionConfig {
@@ -1162,6 +1166,9 @@ func (r *SandboxReconciler) reconcilePodLost(ctx context.Context, orchestrator *
 
 func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator *orchestration.Orchestrator, sandbox *apiv1alpha2.Sandbox) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(sandbox, FinalizerName) {
+		if r.OnSandboxFinalizerRemoved != nil {
+			r.OnSandboxFinalizerRemoved(sandbox.Namespace, sandbox.Name, sandbox.UID)
+		}
 		return ctrl.Result{}, nil
 	}
 	if isPublishingCheckpoint(sandbox.Status.Runtime.Checkpoint) {
@@ -1182,7 +1189,7 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 		r.projectDeletionInProgress(ctx, sandbox)
 		return ctrl.Result{RequeueAfter: DeletionPollInterval}, combinedErr
 	}
-	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var current apiv1alpha2.Sandbox
 		if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
 			return client.IgnoreNotFound(err)
@@ -1196,6 +1203,10 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 		controllerutil.RemoveFinalizer(&current, FinalizerName)
 		return r.Update(ctx, &current)
 	})
+	if err == nil && r.OnSandboxFinalizerRemoved != nil {
+		r.OnSandboxFinalizerRemoved(sandbox.Namespace, sandbox.Name, sandbox.UID)
+	}
+	return ctrl.Result{}, err
 }
 
 func (r *SandboxReconciler) projectDeletionInProgress(ctx context.Context, sandbox *apiv1alpha2.Sandbox) {

@@ -32,6 +32,7 @@ type fastPathServer struct {
 	grpcServer          *grpc.Server
 	grpcListener        net.Listener
 	httpServer          *manager.Server
+	beforeServe         func(context.Context) error
 	gracefulStopTimeout time.Duration
 	forceStopWait       time.Duration
 }
@@ -49,6 +50,12 @@ func (s *fastPathServer) Start(ctx context.Context) error {
 		s.closeListeners()
 		return nil
 	default:
+	}
+	if s.beforeServe != nil {
+		if err := s.beforeServe(ctx); err != nil {
+			s.closeListeners()
+			return fmt.Errorf("prepare fastpath server: %w", err)
+		}
 	}
 
 	grpcErrCh := make(chan error, 1)

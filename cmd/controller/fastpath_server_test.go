@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -561,4 +562,24 @@ func TestRegisterHealthChecksGatesOnCacheHeartbeatsAndShutdown(t *testing.T) {
 	cancel()
 	require.ErrorContains(t, registrar.readyz["not-shutting-down"](req), "shutting down")
 	require.ErrorContains(t, registrar.checkReady(), "shutting down")
+}
+
+func TestFastPathServerBeforeServeFailsClosed(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer()
+
+	called := false
+	srv := &fastPathServer{
+		address:      listener.Addr().String(),
+		grpcServer:   grpcServer,
+		grpcListener: listener,
+		beforeServe: func(context.Context) error {
+			called = true
+			return errors.New("hydration failed")
+		},
+	}
+	err = srv.Start(t.Context())
+	require.True(t, called)
+	require.ErrorContains(t, err, "hydration failed")
 }

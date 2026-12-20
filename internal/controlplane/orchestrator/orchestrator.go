@@ -602,8 +602,14 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 	if err := o.checkCreateCapability(sandbox, fastlet, envelope); err != nil {
 		return nil, err
 	}
-	if err := validateSandboxVolumes(sandbox); err != nil {
-		return nil, err
+	if declarative {
+		if err := validateSandboxVolumes(sandbox); err != nil {
+			return nil, err
+		}
+	} else if sandbox != nil {
+		if err := sandbox.Spec.ValidateVolumes(); err != nil {
+			return nil, err
+		}
 	}
 	releaseLocal, err := o.reserveLocalForCreate(sandbox, fastlet, identity, parameters.ResourceDemand, declarative, requiredAffinity, hasRequiredAffinity)
 	if err != nil {
@@ -620,6 +626,7 @@ func (o *Orchestrator) createRuntimeOnTarget(ctx context.Context, sandbox *apiv1
 		RuntimeProfileHash: envelope.RuntimeProfileHash, ResourceProfileHash: envelope.ResourceProfileHash,
 		InfraRevision: envelope.InfraRevision,
 		Command:       sandbox.Spec.Command, Args: sandbox.Spec.Args, Env: envMap(sandbox.Spec.Envs), WorkingDir: sandbox.Spec.WorkingDir,
+		Volumes:   fastletSandboxVolumes(sandbox.Spec.Volumes),
 		LocalOnly: hasRequiredAffinity,
 	}
 	// A Sandbox resuming from a pause checkpoint restores its memory lineage
@@ -1128,6 +1135,39 @@ func envMap(values []corev1.EnvVar) map[string]string {
 	result := make(map[string]string, len(values))
 	for _, value := range values {
 		result[value.Name] = value.Value
+	}
+	return result
+}
+
+func fastletSandboxVolumes(volumes []apiv1alpha2.SandboxVolumeSpec) []fastletapi.SandboxVolumeSpec {
+	if len(volumes) == 0 {
+		return nil
+	}
+	result := make([]fastletapi.SandboxVolumeSpec, 0, len(volumes))
+	for _, volume := range volumes {
+		cacheMode := fastletapi.VolumeCacheModeUnsafe
+		if volume.CacheMode == apiv1alpha2.VolumeCacheModeWriteback {
+			cacheMode = fastletapi.VolumeCacheModeWriteback
+		}
+		mounts := make([]fastletapi.SandboxVolumeMountSpec, 0, len(volume.Mounts))
+		for _, mount := range volume.Mounts {
+			mounts = append(mounts, fastletapi.SandboxVolumeMountSpec{
+				MountPath: mount.MountPath,
+				SubPath:   mount.SubPath,
+				ReadOnly:  mount.ReadOnly,
+			})
+		}
+		result = append(result, fastletapi.SandboxVolumeSpec{
+			Name:                volume.Name,
+			ClaimName:           volume.ClaimName,
+			FSUUID:              volume.FSUUID,
+			SizeBytes:           volume.SizeBytes,
+			ReadOnly:            volume.ReadOnly,
+			CreateIfNotExists:   volume.CreateIfNotExists,
+			DeleteOnTermination: volume.DeleteOnTermination,
+			CacheMode:           cacheMode,
+			Mounts:              mounts,
+		})
 	}
 	return result
 }
