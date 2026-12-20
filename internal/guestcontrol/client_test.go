@@ -355,31 +355,37 @@ func TestClientVolumeMethodsValidationAndRoundTrip(t *testing.T) {
 		})
 	}
 
-	captureRequestSocket := func(dst *Request) string {
-		return scriptedSocket(t, func(conn net.Conn) {
+	captureRequestSocket := func() (string, <-chan Request) {
+		ch := make(chan Request, 1)
+		sock := scriptedSocket(t, func(conn net.Conn) {
 			r := bufio.NewReader(conn)
 			_, _ = r.ReadString('\n')
 			_, _ = conn.Write([]byte("OK 999\n"))
 			line, _ := r.ReadBytes('\n')
-			_ = json.Unmarshal(line, dst)
+			var req Request
+			_ = json.Unmarshal(line, &req)
+			ch <- req
 			_, _ = conn.Write([]byte(`{"protocol":"fsb-freeze-v1","epoch":"ep-1"}` + "\n"))
 		})
+		return sock, ch
 	}
 
 	// Verify exact wire encoding for both MountVolumes and QuiesceVolumes across platforms.
-	var gotMount Request
+	mountSock, mountCh := captureRequestSocket()
 	vols := []VolumeSpec{{FSUUID: "11111111-2222-5333-8444-555555555555", Mounts: []VolumeMountTarget{{MountPath: "/mnt/work", SubPath: "app"}}}}
-	if _, err := (Client{SocketPath: captureRequestSocket(&gotMount), Port: 1234, Timeout: time.Second}).MountVolumes(t.Context(), baseReq, vols, true); err != nil {
+	if _, err := (Client{SocketPath: mountSock, Port: 1234, Timeout: time.Second}).MountVolumes(t.Context(), baseReq, vols, true); err != nil {
 		t.Fatalf("MountVolumes round trip: %v", err)
 	}
+	gotMount := <-mountCh
 	if gotMount.Method != methodMountVolumes || !gotMount.ExpectEntrypointRestart || len(gotMount.Volumes) != 1 || gotMount.Volumes[0].Mounts[0].SubPath != "app" {
 		t.Fatalf("unexpected mount wire request: %+v", gotMount)
 	}
 
-	var gotQuiesce Request
-	if _, err := (Client{SocketPath: captureRequestSocket(&gotQuiesce), Port: 1234, Timeout: time.Second}).QuiesceVolumes(t.Context(), baseReq, VolumeQuiesceFreeze, 5*time.Second); err != nil {
+	quiesceSock, quiesceCh := captureRequestSocket()
+	if _, err := (Client{SocketPath: quiesceSock, Port: 1234, Timeout: time.Second}).QuiesceVolumes(t.Context(), baseReq, VolumeQuiesceFreeze, 5*time.Second); err != nil {
 		t.Fatalf("QuiesceVolumes round trip: %v", err)
 	}
+	gotQuiesce := <-quiesceCh
 	if gotQuiesce.Method != methodQuiesceVolumes || gotQuiesce.QuiesceAction != VolumeQuiesceFreeze || gotQuiesce.LeaseMillis != 5000 {
 		t.Fatalf("unexpected quiesce wire request: %+v", gotQuiesce)
 	}

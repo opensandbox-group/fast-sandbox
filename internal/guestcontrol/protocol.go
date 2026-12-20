@@ -152,26 +152,44 @@ var helperExecutableVersion = sync.OnceValues(func() (string, error) {
 
 func (s *Service) Handle(r Request) Response {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	out := Response{HelperVersion: s.helperVersion, Protocol: Protocol, Epoch: s.epoch, Generation: s.generation, MaxLeaseMillis: s.manager.maxLease.Milliseconds()}
 	if identity, ok := s.manager.fs.(interface{ ProtectionIdentity() (string, string) }); ok {
 		out.ProtectedMount, out.Filesystem = identity.ProtectionIdentity()
 	}
 	fail := func(message string) Response { out.Error = message; return out }
 	if r.Protocol != Protocol {
+		s.mu.Unlock()
 		return fail("unsupported protocol")
 	}
 	if r.Method == methodCapabilities {
+		s.mu.Unlock()
 		return out
 	}
 	if r.Epoch != s.epoch {
+		s.mu.Unlock()
 		return fail("agent epoch mismatch")
 	}
-	// settime, mount_volumes, and quiesce_volumes return before the rootfs
-	// freeze generation/operation fencing below; every other method must be
-	// classified by stateMachineMethod.
+	// Volume operations serialize on s.volumes.opMu instead of holding s.mu so
+	// slow e2fsck/mount/freeze calls never starve 5s capabilities, settime, or
+	// rootfs freeze/status/thaw RPCs.
 	switch r.Method {
-	case methodSetTime:
+	case methodMountVolumes:
+		s.mu.Unlock()
+		if err := s.handleMountVolumes(r); err != nil {
+			return fail(err.Error())
+		}
+		return out
+	case methodQuiesceVolumes:
+		s.mu.Unlock()
+		if err := s.handleQuiesceVolumes(r); err != nil {
+			return fail(err.Error())
+		}
+		return out
+	}
+	defer s.mu.Unlock()
+	// settime returns before the rootfs freeze generation/operation fencing
+	// below; every other method must be classified by stateMachineMethod.
+	if r.Method == methodSetTime {
 		if r.TimeUnixNano <= 0 {
 			return fail("positive timeUnixNano required")
 		}
@@ -179,16 +197,6 @@ func (s *Service) Handle(r Request) Response {
 			return fail("set realtime clock: " + err.Error())
 		}
 		out.TimeUnixNano = time.Now().UnixNano()
-		return out
-	case methodMountVolumes:
-		if err := s.handleMountVolumes(r); err != nil {
-			return fail(err.Error())
-		}
-		return out
-	case methodQuiesceVolumes:
-		if err := s.handleQuiesceVolumes(r); err != nil {
-			return fail(err.Error())
-		}
 		return out
 	}
 	if !stateMachineMethod(r.Method) {
@@ -312,6 +320,9 @@ func (s *Service) handleMountVolumes(r Request) error {
 func (s *Service) handleQuiesceVolumes(r Request) error {
 	if r.Generation != 0 || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart || len(r.OperationID) > 128 {
 		return errors.New("unexpected fields on quiesce_volumes request")
+	}
+	if r.QuiesceAction == VolumeQuiesceUnmount && r.OperationID != "" {
+		return errors.New("operationId only allowed on freeze/thaw")
 	}
 	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis, r.OperationID)
 }

@@ -20,6 +20,7 @@ import (
 
 const (
 	volumeStagingBase        = "/.fast/volumes"
+	defaultDevDir            = "/dev"
 	bootMountsReadyPath      = "/run/fsb-boot-mounts.ready"
 	bootVolInitFlag          = "fsb.vol_init=1"
 	ext4FSType               = "ext4"
@@ -29,6 +30,7 @@ const (
 	defaultThawRetryInterval = 500 * time.Millisecond
 	pciRescanTimeout         = 3 * time.Second
 	pciRescanInterval        = 25 * time.Millisecond
+	maxE2fsckOutputBytes     = 4096
 )
 
 type volumeEnv struct {
@@ -60,7 +62,7 @@ func defaultVolumeEnv() volumeEnv {
 		bootReadyPath:     bootMountsReadyPath,
 		pciRescanPath:     "/sys/bus/pci/rescan",
 		sysBlockDir:       "/sys/block",
-		devDir:            "/dev",
+		devDir:            defaultDevDir,
 		mountInfoPath:     "/proc/self/mountinfo",
 		e2fsckPaths:       []string{"/sbin/e2fsck", "/usr/sbin/e2fsck"},
 		selfPID:           os.Getpid(),
@@ -91,9 +93,11 @@ type volumeHandle struct {
 }
 
 type volumeState struct {
+	opMu        sync.Mutex
 	mu          sync.Mutex
 	env         volumeEnv
 	fds         map[string]*volumeHandle
+	closed      bool
 	freezeGen   uint64
 	freezeOwner string
 	freezeTimer *time.Timer
@@ -106,6 +110,7 @@ func newVolumeState() *volumeState {
 func (v *volumeState) close() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.closed = true
 	v.cancelFreezeTimerLocked()
 	v.freezeOwner = ""
 	for k, h := range v.fds {
@@ -129,6 +134,14 @@ type pendingTarget struct {
 }
 
 func (v *volumeState) mountVolumes(specs []VolumeSpec, expectEntrypointRestart bool) error {
+	v.opMu.Lock()
+	defer v.opMu.Unlock()
+	v.mu.Lock()
+	closed := v.closed
+	v.mu.Unlock()
+	if closed {
+		return errors.New("guest control service closed")
+	}
 	cleanSpecs, err := validateVolumeSpecs(specs)
 	if err != nil {
 		return err
@@ -246,14 +259,24 @@ func (v *volumeState) rollbackVolumeMounts(staged []*stagedVolume, opened map[st
 
 func (v *volumeState) commitOpenedVolumes(opened map[string]*volumeHandle) {
 	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		for _, h := range opened {
+			_ = v.env.closeFD(h.fd)
+		}
+		return
+	}
 	for id, h := range opened {
-		if prev, ok := v.fds[id]; ok {
-			h.frozen = prev.frozen
-			_ = v.env.closeFD(prev.fd)
+		devBase := filepath.Base(h.devPath)
+		for k, prev := range v.fds {
+			if k == id || filepath.Base(prev.devPath) == devBase {
+				h.frozen = h.frozen || prev.frozen
+				_ = v.env.closeFD(prev.fd)
+				delete(v.fds, k)
+			}
 		}
 		v.fds[id] = h
 	}
-	v.mu.Unlock()
 }
 
 func (v *volumeState) classifyVolumeTargets(
@@ -316,8 +339,15 @@ func (v *volumeState) resolveFDCanonical(fd int) (string, string, error) {
 	return canonicalHost, canonicalGuest, nil
 }
 
+// openRootDir opens a directory relative to an os.Root with O_DIRECTORY so
+// FIFOs or other blocking special files fail immediately with ENOTDIR instead
+// of blocking openat in the kernel while holding volumeState.opMu.
+func openRootDir(root *os.Root, rel string) (*os.File, error) {
+	return root.OpenFile(rel, os.O_RDONLY|unix.O_DIRECTORY, 0)
+}
+
 func (v *volumeState) resolveExistingMountPath(guestRoot *os.Root, mountPath string) (string, bool) {
-	f, err := guestRoot.Open(strings.TrimPrefix(mountPath, "/"))
+	f, err := openRootDir(guestRoot, strings.TrimPrefix(mountPath, "/"))
 	if err != nil {
 		return "", false
 	}
@@ -352,6 +382,14 @@ func (v *volumeState) stageTier1Volume(ctx context.Context, entries []mountInfoE
 		return nil, fmt.Errorf("mount_volumes deadline exceeded before %s: %w", vol.FSUUID, err)
 	}
 	stagingDir := filepath.Join(v.env.stagingBase, vol.FSUUID)
+	guestStaging := filepath.Join(volumeStagingBase, vol.FSUUID)
+	for _, e := range entries {
+		if e.mountPoint == guestStaging {
+			if err := v.env.unmount(stagingDir, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOENT) {
+				return nil, fmt.Errorf("detach stale staging mount %s: %w", stagingDir, err)
+			}
+		}
+	}
 	if err := ensureStagingDir(v.env.stagingBase, stagingDir); err != nil {
 		return nil, fmt.Errorf("prepare staging dir for %s: %w", vol.FSUUID, err)
 	}
@@ -372,6 +410,11 @@ func (v *volumeState) stageTier1Volume(ctx context.Context, entries []mountInfoE
 	}
 	stagingIdx := len(*rollbackMounts)
 	*rollbackMounts = append(*rollbackMounts, stagingDir)
+	// Isolate the Tier-1 mount so MS_SHARED rootfs propagation cannot mirror
+	// nested Tier-2 child mounts onto stagingDir and unmount them during Phase 3.
+	if err := v.env.mount("", stagingDir, "", unix.MS_PRIVATE, ""); err != nil {
+		return nil, fmt.Errorf("isolate tier-1 staging %s: %w", stagingDir, err)
+	}
 
 	volRoot, err := os.OpenRoot(stagingDir)
 	if err != nil {
@@ -415,23 +458,11 @@ func (v *volumeState) attachTier2(
 	entries []mountInfoEntry,
 	seenCanonical map[string]struct{},
 ) (string, error) {
-	openSub := "."
-	if target.SubPath != "" {
-		if !target.ReadOnly {
-			if err := volRoot.MkdirAll(target.SubPath, 0o755); err != nil {
-				return "", fmt.Errorf("create subPath %s: %w", target.SubPath, err)
-			}
-		}
-		openSub = target.SubPath
-	}
-	srcFile, err := volRoot.Open(openSub)
+	srcFile, err := openVolumeSubPath(volRoot, target.SubPath, target.ReadOnly)
 	if err != nil {
-		return "", fmt.Errorf("open subPath %q: %w", target.SubPath, err)
+		return "", err
 	}
 	defer srcFile.Close()
-	if info, err := srcFile.Stat(); err != nil || !info.IsDir() {
-		return "", fmt.Errorf("subPath %q is not a directory", target.SubPath)
-	}
 
 	relTarget := strings.TrimPrefix(target.MountPath, "/")
 	dstFile, canonicalHost, canonicalGuest, err := v.openOrCreateMountTarget(guestRoot, target.MountPath, relTarget)
@@ -457,6 +488,52 @@ func (v *volumeState) attachTier2(
 	}
 	seenCanonical[canonicalGuest] = struct{}{}
 	return canonicalHost, nil
+}
+
+// openVolumeSubPath resolves target.SubPath inside a staged volume root while
+// rejecting any in-volume symlink (preventing intra-volume subPath escapes,
+// dangling-symlink directory creation, and mountinfo root mismatch on retry).
+func openVolumeSubPath(volRoot *os.Root, subPath string, readOnly bool) (*os.File, error) {
+	if subPath == "" {
+		f, err := openRootDir(volRoot, ".")
+		if err != nil {
+			return nil, fmt.Errorf("open volume root: %w", err)
+		}
+		return f, nil
+	}
+	parts := strings.Split(subPath, "/")
+	cur := ""
+	for i, part := range parts {
+		if i == 0 {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		info, err := volRoot.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			if readOnly {
+				return nil, fmt.Errorf("open subPath %q: %w", subPath, err)
+			}
+			if mkErr := volRoot.Mkdir(cur, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return nil, fmt.Errorf("create subPath %s: %w", subPath, mkErr)
+			}
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("stat subPath %q: %w", subPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("subPath %q must not traverse symlink %q", subPath, cur)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("subPath %q is not a directory", subPath)
+		}
+	}
+	f, err := openRootDir(volRoot, subPath)
+	if err != nil {
+		return nil, fmt.Errorf("open subPath %q: %w", subPath, err)
+	}
+	return f, nil
 }
 
 func findMountedVolumeDescendant(entries []mountInfoEntry, seenCanonical map[string]struct{}, canonicalGuest string) (string, bool) {
@@ -517,13 +594,9 @@ func (v *volumeState) openOrCreateMountTarget(guestRoot *os.Root, mountPath, rel
 	if err := v.ensureMountTargetDirs(guestRoot, mountPath, relTarget); err != nil {
 		return nil, "", "", err
 	}
-	dstFile, err := guestRoot.Open(relTarget)
+	dstFile, err := openRootDir(guestRoot, relTarget)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("open mountpoint %s: %w", mountPath, err)
-	}
-	if info, err := dstFile.Stat(); err != nil || !info.IsDir() {
-		_ = dstFile.Close()
-		return nil, "", "", fmt.Errorf("mountpoint %s is not a directory", mountPath)
 	}
 	canonicalHost, canonicalGuest, err := v.resolveFDCanonical(int(dstFile.Fd()))
 	if err != nil {
@@ -538,7 +611,7 @@ func (v *volumeState) openOrCreateMountTarget(guestRoot *os.Root, mountPath, rel
 }
 
 func (v *volumeState) verifyAncestorSafety(guestRoot *os.Root, relDir string, remaining []string, mountPath string) error {
-	f, err := guestRoot.Open(relDir)
+	f, err := openRootDir(guestRoot, relDir)
 	if err != nil {
 		return fmt.Errorf("open mountpoint parent %s: %w", mountPath, err)
 	}
@@ -569,7 +642,7 @@ func (v *volumeState) attachMountFD(srcFD int, guestRoot *os.Root, relTarget str
 	if err := v.env.mount(srcPath, dstPath, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind mount: %w", err)
 	}
-	reopened, err := guestRoot.Open(relTarget)
+	reopened, err := openRootDir(guestRoot, relTarget)
 	if err != nil {
 		_ = v.env.unmount(canonicalHost, unix.MNT_DETACH)
 		return fmt.Errorf("reopen bind target: %w", err)
@@ -655,8 +728,14 @@ func ensureStagingDir(baseDir, stagingDir string) error {
 		} else if !info.IsDir() {
 			return fmt.Errorf("staging path %s is not a directory", dir)
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return err
+		fd, openErr := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if openErr != nil {
+			return openErr
+		}
+		chmodErr := unix.Fchmod(fd, 0o700)
+		_ = unix.Close(fd)
+		if chmodErr != nil {
+			return chmodErr
 		}
 	}
 	return nil
@@ -678,8 +757,12 @@ func runE2fsck(ctx context.Context, candidates []string, devPath string) error {
 		return nil
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && (exitErr.ExitCode() == 1 || exitErr.ExitCode() == 2) {
+	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 && exitErr.ExitCode()&^3 == 0 {
 		return nil
 	}
-	return fmt.Errorf("e2fsck -fp %s failed: %w (%s)", devPath, err, strings.TrimSpace(string(out)))
+	msg := strings.TrimSpace(string(out))
+	if len(msg) > maxE2fsckOutputBytes {
+		msg = msg[:maxE2fsckOutputBytes] + "...(truncated)"
+	}
+	return fmt.Errorf("e2fsck -fp %s failed: %w (%s)", devPath, err, msg)
 }

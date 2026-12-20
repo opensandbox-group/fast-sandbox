@@ -337,6 +337,30 @@ func TestExt4SuperblockParserAndMknodDiscovery(t *testing.T) {
 	if out := hErr.callMount([]VolumeSpec{{FSUUID: want, Mounts: []VolumeMountTarget{{MountPath: "/mnt/fail"}}}}, false); !strings.Contains(out.Error, "last block node error") {
 		t.Fatalf("expected surfaced mknod error, got %q", out.Error)
 	}
+
+	// FIFO and symlink nodes at /dev/vdX must be rejected immediately without blocking.
+	hBadDev := newVolHarness(t)
+	for _, name := range []string{"vdb", "vdc"} {
+		if err := os.MkdirAll(filepath.Join(hBadDev.env.sysBlockDir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hBadDev.env.sysBlockDir, name, "dev"), []byte("254:16\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fifoDev := filepath.Join(hBadDev.env.devDir, "vdb")
+	if err := unix.Mkfifo(fifoDev, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/vda", filepath.Join(hBadDev.env.devDir, "vdc")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readExt4SuperblockUUID(fifoDev); err == nil {
+		t.Fatal("readExt4SuperblockUUID accepted FIFO")
+	}
+	if out := hBadDev.callMount([]VolumeSpec{{FSUUID: want, Mounts: []VolumeMountTarget{{MountPath: "/mnt/baddev"}}}}, false); !strings.Contains(out.Error, "unexpected node type") {
+		t.Fatalf("expected unexpected node type error, got %q", out.Error)
+	}
 }
 
 func TestMountVolumesNeedsRecoveryE2fsckExitCodes(t *testing.T) {
@@ -346,7 +370,7 @@ func TestMountVolumesNeedsRecoveryE2fsckExitCodes(t *testing.T) {
 		readOnly bool
 		wantErr  bool
 	}{
-		{code: 0}, {code: 1}, {code: 2},
+		{code: 0}, {code: 1}, {code: 2}, {code: 3},
 		{code: 4, wantErr: true}, {code: 8, wantErr: true},
 		{code: 8, readOnly: true, wantErr: false}, // ROX skips e2fsck
 	} {
@@ -438,7 +462,7 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 	if out := h.callQuiesce(VolumeQuiesceThaw, 0); out.Error != "" {
 		t.Fatalf("thaw 1: %s", out.Error)
 	}
-	if out := h.callQuiesce(VolumeQuiesceFreeze, 500); out.Error != "" {
+	if out := h.callQuiesce(VolumeQuiesceFreeze, 5000); out.Error != "" {
 		t.Fatalf("freeze 2: %s", out.Error)
 	}
 	time.Sleep(70 * time.Millisecond)
@@ -472,14 +496,15 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 	h.service.volumes.mu.Unlock()
 
 	// Overlapping freeze/thaw fencing with OperationID + auto-thaw retry on FITHAW error.
-	if out := h.callQuiesceOp(VolumeQuiesceFreeze, 500, "op-a"); out.Error != "" {
+	if out := h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-a"); out.Error != "" {
 		t.Fatalf("freeze op-a: %s", out.Error)
 	}
-	if h.callQuiesceOp(VolumeQuiesceFreeze, 500, "op-b").Error == "" || h.callQuiesce(VolumeQuiesceFreeze, 500).Error == "" ||
-		h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-b").Error == "" || h.callQuiesce(VolumeQuiesceThaw, 0).Error == "" {
-		t.Fatal("overlapping freeze or mismatched thaw accepted")
+	if h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-b").Error == "" || h.callQuiesce(VolumeQuiesceFreeze, 5000).Error == "" ||
+		h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-b").Error == "" || h.callQuiesce(VolumeQuiesceThaw, 0).Error == "" ||
+		h.callQuiesceOp(VolumeQuiesceUnmount, 0, "op-a").Error == "" {
+		t.Fatal("overlapping freeze, mismatched thaw, or unmount with operationId accepted")
 	}
-	if h.callQuiesceOp(VolumeQuiesceFreeze, 500, "op-a").Error != "" || h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-a").Error != "" {
+	if h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-a").Error != "" || h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-a").Error != "" {
 		t.Fatal("same-owner refresh or thaw failed")
 	}
 	h.env.thawRetryInterval = 15 * time.Millisecond
@@ -508,8 +533,11 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 		h.service.volumes.mu.Lock()
 		frozen, owner := h.service.volumes.fds[uuidRW].frozen, h.service.volumes.freezeOwner
 		h.service.volumes.mu.Unlock()
-		if frozen || owner != "" || attempts < minAttempts {
-			t.Fatalf("%s failed: frozen=%t owner=%q attempts=%d", label, frozen, owner, attempts)
+		h.mu.Lock()
+		gotAttempts := attempts
+		h.mu.Unlock()
+		if frozen || owner != "" || gotAttempts < minAttempts {
+			t.Fatalf("%s failed: frozen=%t owner=%q attempts=%d", label, frozen, owner, gotAttempts)
 		}
 	}
 	if out := h.callQuiesce(VolumeQuiesceFreeze, 15); out.Error != "" {
@@ -518,7 +546,9 @@ func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
 	waitUnfrozen("auto-thaw retry", 3)
 
 	// Explicit thaw failure also re-arms retry instead of leaving the volume frozen indefinitely.
+	h.mu.Lock()
 	attempts, failUntil = 0, 1
+	h.mu.Unlock()
 	if out := h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-r"); out.Error != "" {
 		t.Fatalf("explicit-thaw retry freeze: %s", out.Error)
 	}
@@ -605,17 +635,46 @@ func TestMountVolumesOpenRootSymlinkEscapeAndReservedPaths(t *testing.T) {
 	const uuid1 = "55555555-5555-5555-8555-555555555555"
 	outside := t.TempDir()
 
-	// 1. Escaping subPath symlink inside stagingDir.
+	// 1. Escaping, intra-volume, and dangling subPath symlinks inside stagingDir.
 	h1 := newVolHarness(t)
 	h1.addDevice(t, "vdb", ext4SuperMagic, uuid1)
-	h1.env.mount = func(_, target, _ string, _ uintptr, _ string) error {
-		return os.Symlink(outside, filepath.Join(target, "escape"))
+	h1.env.mount = func(_, target, fstype string, _ uintptr, _ string) error {
+		if fstype != ext4FSType {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Join(target, "private"), 0o755); err != nil {
+			return err
+		}
+		for name, linkTarget := range map[string]string{
+			"escape":  outside,
+			"public":  "private",
+			"dangled": "other/missing",
+		} {
+			_ = os.Remove(filepath.Join(target, name))
+			if err := os.Symlink(linkTarget, filepath.Join(target, name)); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	if out := h1.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/safe", SubPath: "escape"}}}}, false); out.Error == "" {
-		t.Fatal("subPath symlink escape accepted")
+	for _, tc := range []struct {
+		subPath  string
+		readOnly bool
+	}{
+		{subPath: "escape"},
+		{subPath: "a/../b"},
+		{subPath: "public", readOnly: true},
+		{subPath: "dangled/sub"},
+	} {
+		if out := h1.callMount([]VolumeSpec{{
+			FSUUID: uuid1, ReadOnly: tc.readOnly,
+			Mounts: []VolumeMountTarget{{MountPath: "/mnt/safe", SubPath: tc.subPath, ReadOnly: tc.readOnly}},
+		}}, false); out.Error == "" {
+			t.Fatalf("unsafe subPath %q (ro=%t) accepted", tc.subPath, tc.readOnly)
+		}
 	}
-	if out := h1.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/safe", SubPath: "a/../b"}}}}, false); out.Error == "" {
-		t.Fatal("subPath parent traversal accepted")
+	if _, err := os.Stat(filepath.Join(h1.env.stagingBase, uuid1, "other")); !os.IsNotExist(err) {
+		t.Fatalf("dangling in-volume subPath symlink created target dir: err=%v", err)
 	}
 
 	// 2. Escaping mountPath symlink outside guestRoot + in-root symlink to /opt/opensandbox.
@@ -652,6 +711,46 @@ func TestMountVolumesOpenRootSymlinkEscapeAndReservedPaths(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h2.env.guestRoot, "opt/opensandbox")); !os.IsNotExist(err) {
 		t.Fatalf("projected/dangling mountPath created /opt/opensandbox before rejection: err=%v", err)
+	}
+
+	// 3. FIFOs at a read-only subPath or an existing mountPath/ancestor must fail
+	// immediately with ENOTDIR (O_DIRECTORY) and cleanly roll back Tier-1 staging
+	// rather than blocking openat indefinitely in the kernel.
+	hFIFO := newVolHarness(t)
+	hFIFO.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+	hFIFO.env.mount = func(_, target, fstype string, _ uintptr, _ string) error {
+		if fstype != ext4FSType {
+			return nil
+		}
+		return unix.Mkfifo(filepath.Join(target, "fifo-sub"), 0o600)
+	}
+	if out := hFIFO.callMount([]VolumeSpec{{
+		FSUUID: uuid1, ReadOnly: true,
+		Mounts: []VolumeMountTarget{{MountPath: "/mnt/ro-fifo", SubPath: "fifo-sub", ReadOnly: true}},
+	}}, false); out.Error == "" {
+		t.Fatal("read-only FIFO subPath accepted")
+	}
+	wantStageRollback := []string{filepath.Join(hFIFO.env.stagingBase, uuid1) + ":0"}
+	if !slices.Equal(hFIFO.unmounts, wantStageRollback) || len(hFIFO.openFDs) != 0 {
+		t.Fatalf("FIFO subPath failed without clean rollback: unmounts=%v open=%v", hFIFO.unmounts, hFIFO.openFDs)
+	}
+
+	hDstFIFO := newVolHarness(t)
+	hDstFIFO.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+	hDstFIFO.mkdir(t, "mnt")
+	for _, rel := range []string{"mnt/fifo-dst", "mnt/fifo-anc"} {
+		if err := unix.Mkfifo(filepath.Join(hDstFIFO.env.guestRoot, rel), 0o600); err != nil {
+			t.Fatalf("mkfifo %s: %v", rel, err)
+		}
+	}
+	for _, p := range []string{"/mnt/fifo-dst", "/mnt/fifo-anc/child"} {
+		hDstFIFO.unmounts = nil
+		if out := hDstFIFO.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: p}}}}, false); out.Error == "" {
+			t.Fatalf("FIFO mountPath %q accepted", p)
+		}
+		if !slices.Equal(hDstFIFO.unmounts, []string{filepath.Join(hDstFIFO.env.stagingBase, uuid1) + ":0"}) {
+			t.Fatalf("FIFO mountPath %q rollback mismatch: %v", p, hDstFIFO.unmounts)
+		}
 	}
 }
 
@@ -815,6 +914,30 @@ func TestMountVolumesProcCollisionCheck(t *testing.T) {
 			expectRestart: true, wantErr: true,
 		},
 		{
+			name: "strconv.ParseBool --init=TRUE with --runtime-init exempts child",
+			procs: []proc{
+				{pid: 10, ppid: 1, exe: execdBinaryPath, args: []string{execdBinaryPath, "--runtime-init", "--init=TRUE"}, cwd: "/"},
+				{pid: 20, ppid: 10, exe: "/bin/sh", cwd: "/mnt/work"},
+			},
+			expectRestart: true, wantErr: false,
+		},
+		{
+			name: "--init as value of --access-token does not exempt child",
+			procs: []proc{
+				{pid: 10, ppid: 1, exe: execdBinaryPath, args: []string{execdBinaryPath, "--access-token", "--init"}, cwd: "/"},
+				{pid: 20, ppid: 10, exe: "/bin/sh", cwd: "/mnt/work"},
+			},
+			expectRestart: true, wantErr: true,
+		},
+		{
+			name: "positional arg before --init stops flag parsing",
+			procs: []proc{
+				{pid: 10, ppid: 1, exe: execdBinaryPath, args: []string{execdBinaryPath, "subcmd", "--init"}, cwd: "/"},
+				{pid: 20, ppid: 10, exe: "/bin/sh", cwd: "/mnt/work"},
+			},
+			expectRestart: true, wantErr: true,
+		},
+		{
 			name: "PID 1 execd --init exempts supervised child",
 			procs: []proc{
 				{pid: 1, ppid: 0, exe: execdBinaryPath, args: []string{execdBinaryPath, "--init"}, cwd: "/"},
@@ -882,8 +1005,9 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		}, false); out.Error != "" {
 			t.Fatalf("idempotent mount failed: %s", out.Error)
 		}
-		if len(h.mounts) != 1 {
-			t.Fatalf("expected only second volume to mount, got %v", h.mounts)
+		wantPrivate := fmt.Sprintf(":%s:%x:", filepath.Join(h.env.stagingBase, uuid2), unix.MS_PRIVATE)
+		if len(h.mounts) != 2 || !strings.HasPrefix(h.mounts[0], "ext4:") || h.mounts[1] != wantPrivate {
+			t.Fatalf("expected only second volume ext4 + MS_PRIVATE mounts, got %v", h.mounts)
 		}
 		if info, err := os.Stat(h.env.bootReadyPath); err != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("cold-boot barrier missing or wrong mode: %v (%v)", info, err)
@@ -898,6 +1022,9 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		h.setMountInfo(t, "20 10 254:16 / /mnt/ro-existing ro - ext4 /dev/vdb ro,noload")
 		if out := h.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/ro-existing"}}}}, false); out.Error == "" {
 			t.Fatal("existing RO mount satisfied RW request")
+		}
+		if out := h.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/ro-existing", ReadOnly: true}}}}, false); out.Error == "" {
+			t.Fatal("RO superblock satisfied RW VolumeSpec with per-target ROX")
 		}
 		h.setMountInfo(t, "20 10 254:16 / /mnt/rw-sb-ro-bind ro - ext4 /dev/vdb rw,commit=30")
 		if out := h.callMount([]VolumeSpec{{FSUUID: uuid1, ReadOnly: true, Mounts: []VolumeMountTarget{{MountPath: "/mnt/rw-sb-ro-bind", ReadOnly: true}}}}, false); out.Error == "" {
@@ -1051,6 +1178,187 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		stacked := hostPathUnderRoot(h.env.guestRoot, "/mnt/stacked") + ":0"
 		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); !strings.Contains(out.Error, "occluded by tmpfs overmount") || !slices.Equal(h.unmounts, []string{stacked, stacked}) {
 			t.Fatalf("unexpected overmount unmount result: err=%q unmounts=%v", out.Error, h.unmounts)
+		}
+	})
+
+	t.Run("unmount_ebusy_freeze_detaches_sibling_mounts", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.setMountInfo(t,
+			"20 10 254:16 / /mnt/work rw - ext4 /dev/vdb rw,commit=30",
+			"21 20 254:16 /sub /mnt/work/sub rw - ext4 /dev/vdb rw,commit=30",
+		)
+		subHost := hostPathUnderRoot(h.env.guestRoot, "/mnt/work/sub")
+		rootHost := hostPathUnderRoot(h.env.guestRoot, "/mnt/work")
+		h.env.unmount = func(target string, flags int) error {
+			h.mu.Lock()
+			h.unmounts = append(h.unmounts, fmt.Sprintf("%s:%d", target, flags))
+			h.mu.Unlock()
+			if target == subHost && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		wantUnmounts := []string{
+			subHost + ":0",
+			fmt.Sprintf("%s:%d", subHost, unix.MNT_DETACH),
+			fmt.Sprintf("%s:%d", rootHost, unix.MNT_DETACH),
+		}
+		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); out.Error != "" || len(h.freezes) != 1 || !slices.Equal(h.unmounts, wantUnmounts) {
+			t.Fatalf("sibling detach mismatch: err=%q freezes=%v unmounts=%v want=%v", out.Error, h.freezes, h.unmounts, wantUnmounts)
+		}
+	})
+
+	t.Run("unmount_freeze_error_keeps_mount_and_occluded_keeps_sbfd", func(t *testing.T) {
+		// 1. Failed FIFREEZE on EBUSY must NOT MNT_DETACH or mark device frozenBusy.
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.setMountInfo(t,
+			"20 10 254:16 / /mnt/work rw - ext4 /dev/vdb rw,commit=30",
+			"21 20 254:16 /sub /mnt/work/sub rw - ext4 /dev/vdb rw,commit=30",
+		)
+		subHost := hostPathUnderRoot(h.env.guestRoot, "/mnt/work/sub")
+		rootHost := hostPathUnderRoot(h.env.guestRoot, "/mnt/work")
+		h.env.unmount = func(target string, flags int) error {
+			h.mu.Lock()
+			h.unmounts = append(h.unmounts, fmt.Sprintf("%s:%d", target, flags))
+			h.mu.Unlock()
+			if target == subHost && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		h.env.ioctlInt = func(_ int, req uint, _ int) error {
+			if req == fsFreeze {
+				return unix.EIO
+			}
+			return nil
+		}
+		if out := h.callQuiesce(VolumeQuiesceUnmount, 0); !strings.Contains(out.Error, "freeze busy volume") ||
+			!slices.Equal(h.unmounts, []string{subHost + ":0", rootHost + ":0"}) {
+			t.Fatalf("failed busy freeze should not detach busy mount or skip clean sibling: err=%q unmounts=%v", out.Error, h.unmounts)
+		}
+
+		// 2. Occluded frozen volume retains Tier-1 sbFD so subsequent thaw can recover it.
+		hOcc := newVolHarness(t)
+		hOcc.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		if out := hOcc.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/a"}, {MountPath: "/mnt/b"}}}}, false); out.Error != "" {
+			t.Fatalf("mount occluded fixture: %s", out.Error)
+		}
+		hOcc.setMountInfo(t,
+			"20 10 254:16 / /mnt/a rw - ext4 /dev/vdb rw,commit=30",
+			"21 10 254:16 / /mnt/b rw - ext4 /dev/vdb rw,commit=30",
+			"22 21 0:30 / /mnt/b rw - tmpfs tmpfs rw",
+		)
+		aHost := hostPathUnderRoot(hOcc.env.guestRoot, "/mnt/a")
+		hOcc.env.unmount = func(target string, flags int) error {
+			if target == aHost && flags == 0 {
+				return unix.EBUSY
+			}
+			return nil
+		}
+		if out := hOcc.callQuiesce(VolumeQuiesceUnmount, 0); !strings.Contains(out.Error, "occluded by tmpfs overmount") {
+			t.Fatalf("expected occluded error, got %q", out.Error)
+		}
+		if len(hOcc.service.volumes.fds) != 1 || !hOcc.service.volumes.fds[uuid1].frozen {
+			t.Fatalf("expected retained frozen sbFD after occluded unmount, got %+v", hOcc.service.volumes.fds)
+		}
+		if out := hOcc.callQuiesce(VolumeQuiesceThaw, 0); out.Error != "" || len(hOcc.thaws) != 1 || hOcc.service.volumes.fds[uuid1].frozen {
+			t.Fatalf("thaw via retained sbFD failed: err=%q thaws=%v", out.Error, hOcc.thaws)
+		}
+	})
+
+	t.Run("incremental_rehydrate_and_rehydrated_thaw_retry", func(t *testing.T) {
+		// Pre-existing volume A + incremental mount of volume B: freeze must rehydrate & freeze BOTH.
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		h.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		h.setMountInfo(t, "20 10 254:16 / /mnt/a rw - ext4 /dev/vdb rw,commit=30")
+		if out := h.callMount([]VolumeSpec{{FSUUID: uuid2, Mounts: []VolumeMountTarget{{MountPath: "/mnt/b"}}}}, false); out.Error != "" {
+			t.Fatalf("incremental mount failed: %s", out.Error)
+		}
+		if out := h.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-inc"); out.Error != "" || len(h.freezes) != 2 {
+			t.Fatalf("incremental rehydrate freeze missed pre-existing volume: err=%q freezes=%v", out.Error, h.freezes)
+		}
+		if out := h.callQuiesceOp(VolumeQuiesceThaw, 0, "op-inc"); out.Error != "" {
+			t.Fatalf("thaw incremental: %s", out.Error)
+		}
+
+		// Rehydrated handle FITHAW EIO must arm background retry instead of dropping thaw.
+		hRetry := newVolHarness(t)
+		hRetry.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		hRetry.setMountInfo(t, "20 10 254:16 / /mnt/a rw - ext4 /dev/vdb rw,commit=30")
+		hRetry.env.thawRetryInterval = 15 * time.Millisecond
+		origIoctl, attempts := hRetry.env.ioctlInt, 0
+		hRetry.env.ioctlInt = func(fd int, req uint, val int) error {
+			if req == fsThaw {
+				hRetry.mu.Lock()
+				attempts++
+				first := attempts == 1
+				hRetry.mu.Unlock()
+				if first {
+					return unix.EIO
+				}
+			}
+			return origIoctl(fd, req, val)
+		}
+		if out := hRetry.callQuiesceOp(VolumeQuiesceThaw, 0, "op-r"); !strings.Contains(out.Error, "thaw volume") {
+			t.Fatalf("expected rehydrated thaw error, got %q", out.Error)
+		}
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			hRetry.service.volumes.mu.Lock()
+			done := !hRetry.service.volumes.fds[uuid1].frozen && hRetry.service.volumes.freezeOwner == ""
+			hRetry.service.volumes.mu.Unlock()
+			if done {
+				break
+			}
+		}
+		hRetry.service.volumes.mu.Lock()
+		frozen := hRetry.service.volumes.fds[uuid1].frozen
+		hRetry.service.volumes.mu.Unlock()
+		if frozen {
+			t.Fatal("rehydrated thaw EIO did not auto-retry")
+		}
+	})
+
+	t.Run("mountinfo_nbsp_and_nonblocking_capabilities_during_volume_op", func(t *testing.T) {
+		entries := parseMountInfo([]byte("20 10 254:16 /sub\u00a0dir /mnt/a\u00a0-\u00a0b ro - ext4 /dev/vdb ro,noload\n"))
+		if len(entries) != 1 || entries[0].root != "/sub\u00a0dir" || entries[0].mountPoint != "/mnt/a\u00a0-\u00a0b" || entries[0].mountOpts != "ro" {
+			t.Fatalf("parseMountInfo corrupted Unicode whitespace entry: %+v", entries)
+		}
+
+		// Blocking mount_volumes must not starve concurrent capabilities calls on Service.mu.
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		entered, release := make(chan struct{}), make(chan struct{})
+		h.env.mount = func(_, _, fstype string, _ uintptr, _ string) error {
+			if fstype == ext4FSType {
+				close(entered)
+				<-release
+			}
+			return nil
+		}
+		mountDone := make(chan Response, 1)
+		go func() {
+			mountDone <- h.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/slow"}}}}, false)
+		}()
+		<-entered
+		capsDone := make(chan Response, 1)
+		go func() {
+			capsDone <- h.service.Handle(Request{Protocol: Protocol, Method: methodCapabilities})
+		}()
+		select {
+		case resp := <-capsDone:
+			if resp.Error != "" || resp.Epoch != h.service.epoch {
+				t.Fatalf("unexpected capabilities response: %+v", resp)
+			}
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("capabilities blocked behind slow mount_volumes")
+		}
+		close(release)
+		if resp := <-mountDone; resp.Error != "" {
+			t.Fatalf("slow mount failed: %s", resp.Error)
 		}
 	})
 }
