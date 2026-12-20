@@ -29,9 +29,9 @@ import (
 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agentdart "fast-sandbox/internal/runtime/firecracker/agent/dart"
 	agenthostready "fast-sandbox/internal/runtime/firecracker/agent/hostready"
-	"fast-sandbox/internal/volume/fsimage"
 	agentserver "fast-sandbox/internal/runtime/firecracker/agent/server"
 	agentstate "fast-sandbox/internal/runtime/firecracker/agent/state"
+	"fast-sandbox/internal/volume/fsimage"
 )
 
 const (
@@ -449,20 +449,8 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 		}
 		var volumeStore *agenthostready.VolumeStoreConfig
 		if config.VolumeStore.MountPath != "" {
-			seedSizes := make([]int64, 0, len(config.VolumeStore.SeedSizes))
-			for _, raw := range config.VolumeStore.SeedSizes {
-				size, parseErr := fsimage.ParseTier(raw)
-				if parseErr != nil {
-					return agenthostready.Settings{}, fmt.Errorf("volumeStore.seedSizes %q: %w", raw, parseErr)
-				}
-				seedSizes = append(seedSizes, size)
-			}
-			volumeStore = &agenthostready.VolumeStoreConfig{
-				MountPath:       config.VolumeStore.MountPath,
-				Driver:          config.VolumeStore.Driver,
-				DeliveryMode:    getEnv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", ""),
-				AllowRootDevice: config.VolumeStore.AllowRootDevice,
-				SeedSizes:       seedSizes,
+			if volumeStore, err = volumeStoreConfigFromAgent(config.VolumeStore); err != nil {
+				return agenthostready.Settings{}, err
 			}
 		}
 		return agenthostready.Settings{
@@ -482,6 +470,24 @@ func readinessSettings(configPath, stateRoot string) func() (agenthostready.Sett
 			Interval:    interval,
 		}, nil
 	}
+}
+
+func volumeStoreConfigFromAgent(cfg agentVolumeStoreConfig) (*agenthostready.VolumeStoreConfig, error) {
+	seedSizes := make([]int64, 0, len(cfg.SeedSizes))
+	for _, raw := range cfg.SeedSizes {
+		size, parseErr := fsimage.ParseTier(raw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("volumeStore.seedSizes %q: %w", raw, parseErr)
+		}
+		seedSizes = append(seedSizes, size)
+	}
+	return &agenthostready.VolumeStoreConfig{
+		MountPath:       cfg.MountPath,
+		Driver:          cfg.Driver,
+		DeliveryMode:    getEnv("FAST_SANDBOX_VOLUME_DELIVERY_MODE", ""),
+		AllowRootDevice: cfg.AllowRootDevice,
+		SeedSizes:       seedSizes,
+	}, nil
 }
 
 func ociCheckTimeoutFromEnv() (time.Duration, error) {

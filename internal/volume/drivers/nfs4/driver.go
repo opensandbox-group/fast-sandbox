@@ -155,19 +155,21 @@ func validateMount(cfg Config) (string, error) {
 	return ValidateMountInfo(entry)
 }
 
+const reasonNFSVersionUnsupported = "NFSVersionUnsupported"
+
 // ValidateMountInfo enforces NFSv4.0+, cto, and non-local POSIX locking semantics.
 func ValidateMountInfo(entry fsimage.MountInfoEntry) (string, error) {
 	if entry.FSType != "nfs4" {
-		return "NFSVersionUnsupported", fmt.Errorf("nfs4 driver requires fstype \"nfs4\", got %q at %q", entry.FSType, entry.MountPoint)
+		return reasonNFSVersionUnsupported, fmt.Errorf("nfs4 driver requires fstype \"nfs4\", got %q at %q", entry.FSType, entry.MountPoint)
 	}
 	vers, ok := entry.OptionValue("vers")
 	if !ok {
-		return "NFSVersionUnsupported", fmt.Errorf("nfs4 mount at %q is missing explicit vers option (expected 4.0, 4.1, or 4.2)", entry.MountPoint)
+		return reasonNFSVersionUnsupported, fmt.Errorf("nfs4 mount at %q is missing explicit vers option (expected 4.0, 4.1, or 4.2)", entry.MountPoint)
 	}
 	switch vers {
 	case "4.0", "4.1", "4.2":
 	default:
-		return "NFSVersionUnsupported", fmt.Errorf("nfs4 driver requires vers=4.0, 4.1, or 4.2, got vers=%s at %q", vers, entry.MountPoint)
+		return reasonNFSVersionUnsupported, fmt.Errorf("nfs4 driver requires vers=4.0, 4.1, or 4.2, got vers=%s at %q", vers, entry.MountPoint)
 	}
 	if entry.HasOption("nocto") {
 		return "NFSNoctoRejected", fmt.Errorf("nfs4 mount at %q must not set nocto (close-to-open coherence is required)", entry.MountPoint)

@@ -18,24 +18,29 @@ type ParsedConfig struct {
 	OpenCache float64
 }
 
+const (
+	reasonJuiceFSConfigInvalid = "JuiceFSConfigInvalid"
+	reasonJuiceFSConfigMissing = "JuiceFSConfigMissing"
+)
+
 // InspectConfig reads and validates .jfs.config or .config beneath mountPath.
 // Both nested (Chunk.Writeback, Meta.OpenCache) and top-level layouts are
 // supported. Missing, unreadable, or malformed config files fail closed.
 func InspectConfig(mountPath string) (ParsedConfig, string, error) {
 	cfgPath, found, err := volumecatalog.FindJuiceFSConfig(mountPath)
 	if err != nil {
-		return ParsedConfig{}, "JuiceFSConfigInvalid", err
+		return ParsedConfig{}, reasonJuiceFSConfigInvalid, err
 	}
 	if !found {
-		return ParsedConfig{}, "JuiceFSConfigMissing", fmt.Errorf("missing JuiceFS config (.jfs.config or .config) in %q", mountPath)
+		return ParsedConfig{}, reasonJuiceFSConfigMissing, fmt.Errorf("missing JuiceFS config (.jfs.config or .config) in %q", mountPath)
 	}
 	data, err := os.ReadFile(cfgPath) //nolint:gosec // validated mountPath config file
 	if err != nil {
-		return ParsedConfig{}, "JuiceFSConfigInvalid", fmt.Errorf("read juicefs config %q: %w", cfgPath, err)
+		return ParsedConfig{}, reasonJuiceFSConfigInvalid, fmt.Errorf("read juicefs config %q: %w", cfgPath, err)
 	}
 	parsed, err := ParseConfigJSON(data)
 	if err != nil {
-		return ParsedConfig{}, "JuiceFSConfigInvalid", fmt.Errorf("parse juicefs config %q: %w", cfgPath, err)
+		return ParsedConfig{}, reasonJuiceFSConfigInvalid, fmt.Errorf("parse juicefs config %q: %w", cfgPath, err)
 	}
 	parsed.Path = cfgPath
 	if parsed.Writeback {

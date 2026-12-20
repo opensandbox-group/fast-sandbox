@@ -46,6 +46,8 @@ const (
 	// ConditionFirecrackerReady is the Node condition reporting the last
 	// check pass (True when ready, False with the failing summary).
 	ConditionFirecrackerReady = "FirecrackerReady"
+
+	labelValueTrue = "true"
 )
 
 // NodeClient abstracts the node API surface the reconciler needs (tests
@@ -132,8 +134,8 @@ func labelPatch(node *corev1.Node, ready bool, cpuTemplate, cpuIdentity, cpuStep
 		LabelCPUStepping:     "",
 	}
 	if ready {
-		desired[LabelKVM] = "true"
-		desired[LabelFirecrackerNode] = "true"
+		desired[LabelKVM] = labelValueTrue
+		desired[LabelFirecrackerNode] = labelValueTrue
 		if cpuTemplate != "" {
 			desired[LabelCPUTemplate] = cpuTemplate
 		}
@@ -146,7 +148,7 @@ func labelPatch(node *corev1.Node, ready bool, cpuTemplate, cpuIdentity, cpuStep
 	}
 	if volumeStoreReady != nil {
 		if *volumeStoreReady {
-			desired[LabelVolumeStoreReady] = "true"
+			desired[LabelVolumeStoreReady] = labelValueTrue
 		} else {
 			desired[LabelVolumeStoreReady] = ""
 		}
