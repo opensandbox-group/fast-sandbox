@@ -40,17 +40,19 @@ type volumeEnv struct {
 	selfPID                                                      int
 	pollTimeout, pollInterval, mountBudget, thawRetryInterval    time.Duration
 
-	mount      func(src, target, fstype string, flags uintptr, data string) error
-	unmount    func(target string, flags int) error
-	openTree   func(dfd int, path string, flags uint) (int, error)
-	setAttr    func(dirfd int, path string, flags uint, attr *unix.MountAttr) error
-	moveMount  func(fromFD int, fromPath string, toFD int, toPath string, flags int) error
-	mknod      func(path string, mode uint32, dev int) error
-	openDirFD  func(dir string) (int, error)
-	closeFD    func(fd int) error
-	syncFS     func(fd int) error
-	ioctlInt   func(fd int, req uint, val int) error
-	readFDPath func(fd int) (string, error)
+	mount         func(src, target, fstype string, flags uintptr, data string) error
+	unmount       func(target string, flags int) error
+	openTree      func(dfd int, path string, flags uint) (int, error)
+	setAttr       func(dirfd int, path string, flags uint, attr *unix.MountAttr) error
+	moveMount     func(fromFD int, fromPath string, toFD int, toPath string, flags int) error
+	mknod         func(path string, mode uint32, dev int) error
+	openDirFD     func(dir string) (int, error)
+	closeFD       func(fd int) error
+	syncFS        func(fd int) error
+	ioctlInt      func(fd int, req uint, val int) error
+	readFDPath    func(fd int) (string, error)
+	readMountUUID func(fd int) (string, error)
+	devMajorMinor func(devPath string) (string, bool)
 }
 
 func defaultVolumeEnv() volumeEnv {
@@ -81,6 +83,8 @@ func defaultVolumeEnv() volumeEnv {
 		syncFS:            unix.Syncfs,
 		ioctlInt:          unix.IoctlSetInt,
 		readFDPath:        func(fd int) (string, error) { return os.Readlink("/proc/self/fd/" + strconv.Itoa(fd)) },
+		readMountUUID:     readMountedFSUUID,
+		devMajorMinor:     blockDevMajorMinor,
 	}
 }
 
@@ -291,19 +295,23 @@ func (v *volumeState) classifyVolumeTargets(
 		firstMounted string
 	)
 	for _, target := range vol.Mounts {
-		canonical, resolved := v.resolveExistingMountPath(guestRoot, target.MountPath)
-		if resolved && targetMounted(entries, devPath, canonical, vol.ReadOnly, target) {
-			if _, dup := seenCanonical[canonical]; dup {
-				return nil, "", fmt.Errorf("duplicate canonical mountPath %q", canonical)
+		f, canonical, resolved := v.openExistingMountPath(guestRoot, target.MountPath)
+		if resolved {
+			matched := v.targetMounted(entries, int(f.Fd()), devPath, canonical, vol.FSUUID, vol.ReadOnly, target)
+			_ = f.Close()
+			if matched {
+				if _, dup := seenCanonical[canonical]; dup {
+					return nil, "", fmt.Errorf("duplicate canonical mountPath %q", canonical)
+				}
+				seenCanonical[canonical] = struct{}{}
+				if firstMounted == "" {
+					firstMounted = canonical
+				}
+				continue
 			}
-			seenCanonical[canonical] = struct{}{}
-			if firstMounted == "" {
-				firstMounted = canonical
+			if hasConflictingVolumeMount(entries, canonical) {
+				return nil, "", fmt.Errorf("mountPath %s already mounted with conflicting volume configuration", canonical)
 			}
-			continue
-		}
-		if resolved && hasConflictingVolumeMount(entries, canonical) {
-			return nil, "", fmt.Errorf("mountPath %s already mounted with conflicting volume configuration", canonical)
 		}
 		effective := canonical
 		if !resolved {
@@ -346,16 +354,25 @@ func openRootDir(root *os.Root, rel string) (*os.File, error) {
 	return root.OpenFile(rel, os.O_RDONLY|unix.O_DIRECTORY, 0)
 }
 
-func (v *volumeState) resolveExistingMountPath(guestRoot *os.Root, mountPath string) (string, bool) {
+func (v *volumeState) openExistingMountPath(guestRoot *os.Root, mountPath string) (*os.File, string, bool) {
 	f, err := openRootDir(guestRoot, strings.TrimPrefix(mountPath, "/"))
 	if err != nil {
-		return "", false
+		return nil, "", false
 	}
 	_, canonicalGuest, err := v.resolveFDCanonical(int(f.Fd()))
-	_ = f.Close()
 	if err != nil {
+		_ = f.Close()
+		return nil, "", false
+	}
+	return f, canonicalGuest, true
+}
+
+func (v *volumeState) resolveExistingMountPath(guestRoot *os.Root, mountPath string) (string, bool) {
+	f, canonicalGuest, ok := v.openExistingMountPath(guestRoot, mountPath)
+	if !ok {
 		return "", false
 	}
+	_ = f.Close()
 	return canonicalGuest, true
 }
 

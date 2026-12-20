@@ -74,7 +74,14 @@ func (v *volumeState) rehydrateLocked() error {
 			return fmt.Errorf("reopen volume %s (%s): %w", entry.source, entry.mountPoint, openErr)
 		}
 		key := entry.source
-		if uuid, err := readExt4SuperblockUUID(filepath.Join(v.env.devDir, devBase)); err == nil {
+		uuid, uuidErr := v.env.readMountUUID(fd)
+		if errors.Is(uuidErr, unix.ENOTTY) || errors.Is(uuidErr, unix.EOPNOTSUPP) {
+			devNode := filepath.Join(v.env.devDir, devBase)
+			if wantDev, ok := v.env.devMajorMinor(devNode); !ok || entry.majorMinor == wantDev {
+				uuid, uuidErr = readExt4SuperblockUUID(devNode)
+			}
+		}
+		if uuidErr == nil {
 			if _, dup := rehydrated[uuid]; !dup && v.fds[uuid] == nil {
 				key = uuid
 			}

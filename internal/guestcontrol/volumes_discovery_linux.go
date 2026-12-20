@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -26,6 +27,9 @@ const (
 	ext4SuperMagic        = 0xEF53
 	ext4UUIDOffset        = 0x68
 	ext4UUIDLen           = 16
+	// FS_IOC_GETFSUUID = _IOR(0x15, 0, struct fsuuid2) where struct fsuuid2
+	// is { uint8 len; [16]byte uuid } (17 bytes on amd64 and arm64; Linux 6.10+).
+	fsIOCGetFSUUID = 0x80111500
 )
 
 var mountInfoUnescaper = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
@@ -192,6 +196,10 @@ func (v *volumeState) ensureBlockNode(name, devPath string) error {
 	return nil
 }
 
+func formatUUID(u []byte) string {
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
+
 func parseExt4SuperblockUUID(sb []byte) (string, error) {
 	if len(sb) < ext4SuperblockReadLen {
 		return "", fmt.Errorf("short ext4 superblock: %d bytes", len(sb))
@@ -199,8 +207,31 @@ func parseExt4SuperblockUUID(sb []byte) (string, error) {
 	if magic := binary.LittleEndian.Uint16(sb[ext4MagicOffset : ext4MagicOffset+2]); magic != ext4SuperMagic {
 		return "", fmt.Errorf("invalid ext4 superblock magic: 0x%04x", magic)
 	}
-	u := sb[ext4UUIDOffset : ext4UUIDOffset+ext4UUIDLen]
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16]), nil
+	return formatUUID(sb[ext4UUIDOffset : ext4UUIDOffset+ext4UUIDLen]), nil
+}
+
+func readMountedFSUUID(fd int) (string, error) {
+	var u struct {
+		length uint8
+		uuid   [ext4UUIDLen]byte
+	}
+	// #nosec G103 -- FS_IOC_GETFSUUID requires passing a pointer to struct fsuuid2.
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), fsIOCGetFSUUID, uintptr(unsafe.Pointer(&u)))
+	if errno != 0 {
+		return "", errno
+	}
+	if u.length != ext4UUIDLen {
+		return "", fmt.Errorf("unexpected filesystem uuid length %d", u.length)
+	}
+	return formatUUID(u.uuid[:]), nil
+}
+
+func blockDevMajorMinor(devPath string) (string, bool) {
+	var st unix.Stat_t
+	if unix.Stat(devPath, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFBLK {
+		return "", false
+	}
+	return fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev)), true
 }
 
 func readExt4SuperblockUUID(devPath string) (string, error) {
@@ -276,7 +307,7 @@ func hasMountOpt(opts, want string) bool {
 	return false
 }
 
-func targetMounted(entries []mountInfoEntry, devPath, canonicalMountPath string, volReadOnly bool, t VolumeMountTarget) bool {
+func (v *volumeState) targetMounted(entries []mountInfoEntry, mountFD int, devPath, canonicalMountPath, wantUUID string, volReadOnly bool, t VolumeMountTarget) bool {
 	// Inspect only the topmost (last) mount on canonicalMountPath so an
 	// occluded earlier mount cannot falsely satisfy idempotency.
 	topIdx := -1
@@ -298,6 +329,18 @@ func targetMounted(entries []mountInfoEntry, devPath, canonicalMountPath string,
 	if e.fsType != ext4FSType || !isVolumeBlockDevice(e.source) || filepath.Base(e.source) != baseName || e.root != wantRoot {
 		return false
 	}
+	// Verify the mounted superblock identity rather than trusting source pathname
+	// alone in case /dev/vdX was reassigned while an earlier mount remained active.
+	if wantDev, ok := v.env.devMajorMinor(devPath); ok && e.majorMinor != wantDev {
+		return false
+	}
+	if mountedUUID, err := v.env.readMountUUID(mountFD); err == nil {
+		if mountedUUID != wantUUID {
+			return false
+		}
+	} else if !errors.Is(err, unix.ENOTTY) && !errors.Is(err, unix.EOPNOTSUPP) {
+		return false
+	}
 	superRO := hasMountOpt(e.superOpts, "ro")
 	if superRO != volReadOnly {
 		return false
@@ -308,11 +351,7 @@ func targetMounted(entries []mountInfoEntry, devPath, canonicalMountPath string,
 
 func deviceMounted(entries []mountInfoEntry, devPath string) bool {
 	baseName := filepath.Base(devPath)
-	var wantDev string
-	var st unix.Stat_t
-	if unix.Stat(devPath, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFBLK {
-		wantDev = fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev))
-	}
+	wantDev, _ := blockDevMajorMinor(devPath)
 	for _, e := range entries {
 		if (isVolumeBlockDevice(e.source) && filepath.Base(e.source) == baseName) || (wantDev != "" && e.majorMinor == wantDev) {
 			return true

@@ -158,6 +158,7 @@ func newVolHarness(t *testing.T) *volHarness {
 		}
 		return nil
 	}
+	env.readMountUUID = func(int) (string, error) { return "", unix.ENOTTY }
 	s.volumes.env = env
 	h.service = s
 	h.env = &s.volumes.env
@@ -434,8 +435,9 @@ func TestMountVolumesNeedsRecoveryE2fsckExitCodes(t *testing.T) {
 			FSUUID: uuid1, NeedsRecovery: true,
 			Mounts: []VolumeMountTarget{{MountPath: "/mnt/work"}},
 		}}, false)
-		if !strings.Contains(out.Error, "exit status 4") || !strings.Contains(out.Error, "...(truncated)") || len(out.Error) > maxE2fsckOutputBytes+256 {
-			t.Fatalf("unexpected bounded e2fsck error (len=%d): %q", len(out.Error), out.Error)
+		_, diag, ok := strings.Cut(out.Error, "exit status 4 (")
+		if !ok || !strings.HasSuffix(diag, "...(truncated))") || len(diag) > maxE2fsckOutputBytes+len("...(truncated))") {
+			t.Fatalf("unexpected bounded e2fsck error (diag len=%d): %q", len(diag), out.Error)
 		}
 	})
 }
@@ -1060,6 +1062,20 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		if out := h.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/occluded"}}}}, false); out.Error == "" {
 			t.Fatal("occluded mount satisfied idempotency")
 		}
+
+		// Slot reuse: matching /dev/vdb pathname with mismatched mounted UUID or major:minor must fail closed.
+		h.mkdir(t, "mnt/reused")
+		h.setMountInfo(t, "20 10 254:16 / /mnt/reused rw - ext4 /dev/vdb rw,commit=30")
+		h.env.readMountUUID = func(int) (string, error) { return uuid2, nil }
+		if out := h.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/reused"}}}}, false); !strings.Contains(out.Error, "conflicting volume configuration") {
+			t.Fatalf("mismatched mounted UUID satisfied idempotency: %q", out.Error)
+		}
+		h.env.readMountUUID = func(int) (string, error) { return "", unix.ENOTTY }
+		h.env.devMajorMinor = func(string) (string, bool) { return "254:32", true }
+		if out := h.callMount([]VolumeSpec{{FSUUID: uuid1, Mounts: []VolumeMountTarget{{MountPath: "/mnt/reused"}}}}, false); !strings.Contains(out.Error, "conflicting volume configuration") {
+			t.Fatalf("mismatched block major:minor satisfied idempotency: %q", out.Error)
+		}
+		h.env.devMajorMinor = blockDevMajorMinor
 
 		e2fsckFail := filepath.Join(t.TempDir(), "e2fsck")
 		if err := os.WriteFile(e2fsckFail, []byte("#!/bin/sh\nexit 8\n"), 0o755); err != nil {
