@@ -32,4 +32,7 @@ var (
 	// mismatched SandboxIdentity fence (InstanceGeneration, AssignmentAttempt,
 	// RuntimeInstanceID, or FastletPodUID) for an active or paused claim lease.
 	ErrVolumeIdentityFenced = errors.New("volume operation fenced by sandbox identity")
+	// ErrVolumeFSUUIDMismatch reports a resume or recovery request whose
+	// expected ext4 filesystem UUID does not match durable claim metadata.
+	ErrVolumeFSUUIDMismatch = errors.New("volume filesystem UUID mismatch")
 )

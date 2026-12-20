@@ -3,6 +3,7 @@
 package fsimage
 
 import (
+	"errors"
 	"io"
 	"os"
 
@@ -21,6 +22,9 @@ func tryCopyFileRange(src, dst *os.File, total int64) error {
 		remaining := total - srcOff
 		step := int(min(remaining, int64(maxStep)))
 		n, err := unix.CopyFileRange(int(src.Fd()), &srcOff, int(dst.Fd()), &dstOff, step, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
 		if err != nil {
 			return err
 		}

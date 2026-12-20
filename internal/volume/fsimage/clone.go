@@ -176,5 +176,6 @@ func isCloneFallbackError(err error) bool {
 		errors.Is(err, unix.ENOSYS) ||
 		errors.Is(err, unix.EINVAL) ||
 		errors.Is(err, unix.ENOTTY) ||
+		errors.Is(err, unix.EPERM) ||
 		errors.Is(err, errors.ErrUnsupported)
 }

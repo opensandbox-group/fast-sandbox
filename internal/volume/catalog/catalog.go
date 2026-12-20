@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 
 	volumecontract "fast-sandbox/internal/volume/contract"
 )
@@ -51,6 +52,7 @@ type DriverDefinition struct {
 // Catalog holds registered volume drivers and resolves both explicit driver
 // names and driver: auto matchers deterministically.
 type Catalog struct {
+	mu      sync.RWMutex
 	drivers map[volumecontract.DriverKind]DriverDefinition
 }
 
@@ -89,6 +91,8 @@ func (c *Catalog) Register(def DriverDefinition) error {
 	if def.Kind == "" || def.Kind == volumecontract.DriverKindAuto {
 		return fmt.Errorf("%w: invalid concrete driver kind %q", volumecontract.ErrUnsupportedDriver, def.Kind)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if _, exists := c.drivers[def.Kind]; exists {
 		return fmt.Errorf("%w: volume driver %q is already registered", volumecontract.ErrUnsupportedDriver, def.Kind)
 	}
@@ -98,7 +102,9 @@ func (c *Catalog) Register(def DriverDefinition) error {
 
 // Resolve looks up a concrete driver definition by kind.
 func (c *Catalog) Resolve(kind volumecontract.DriverKind) (DriverDefinition, error) {
+	c.mu.RLock()
 	def, ok := c.drivers[kind]
+	c.mu.RUnlock()
 	if !ok {
 		return DriverDefinition{}, fmt.Errorf("%w: %q", volumecontract.ErrUnsupportedDriver, kind)
 	}
@@ -108,12 +114,14 @@ func (c *Catalog) Resolve(kind volumecontract.DriverKind) (DriverDefinition, err
 // MatchAuto evaluates registered auto matchers in descending Priority order
 // (breaking ties lexicographically by Kind) and returns the first match.
 func (c *Catalog) MatchAuto(ctx context.Context, input ProbeInput) (DriverDefinition, error) {
+	c.mu.RLock()
 	candidates := make([]DriverDefinition, 0, len(c.drivers))
 	for _, def := range c.drivers {
 		if def.MatchAuto != nil {
 			candidates = append(candidates, def)
 		}
 	}
+	c.mu.RUnlock()
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].Priority != candidates[j].Priority {
 			return candidates[i].Priority > candidates[j].Priority
@@ -135,10 +143,12 @@ func (c *Catalog) MatchAuto(ctx context.Context, input ProbeInput) (DriverDefini
 
 // Names returns all registered driver kinds in sorted order.
 func (c *Catalog) Names() []volumecontract.DriverKind {
+	c.mu.RLock()
 	names := make([]volumecontract.DriverKind, 0, len(c.drivers))
 	for kind := range c.drivers {
 		names = append(names, kind)
 	}
+	c.mu.RUnlock()
 	sort.Slice(names, func(i, j int) bool { return names[i] < names[j] })
 	return names
 }

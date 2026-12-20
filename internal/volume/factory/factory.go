@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"k8s.io/klog/v2"
 
@@ -22,6 +23,7 @@ const (
 // Factory resolves driver kinds (including driver: auto) through a Catalog and
 // opens the matching VolumeDriver backend with clean LIFO Close semantics.
 type Factory struct {
+	mu      sync.RWMutex
 	catalog *volumecatalog.Catalog
 	openers map[volumecontract.DriverKind]DriverOpener
 	statFS  StatFSFunc
@@ -50,7 +52,9 @@ func (f *Factory) RegisterOpener(kind volumecontract.DriverKind, opener DriverOp
 	if opener == nil {
 		return fmt.Errorf("%w: nil opener for driver %q", volumecontract.ErrInvalidVolumeRequest, kind)
 	}
+	f.mu.Lock()
 	f.openers[kind] = opener
+	f.mu.Unlock()
 	return nil
 }
 
@@ -92,7 +96,9 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		return volumecontract.AssembledVolumeBackend{}, report, err
 	}
 
+	f.mu.RLock()
 	opener, ok := f.openers[resolvedKind]
+	f.mu.RUnlock()
 	if !ok {
 		report := volumecontract.CapabilityReport{
 			Driver:  resolvedKind,
@@ -176,7 +182,9 @@ func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig) (vol
 		return def.Kind, nil
 	}
 
+	f.mu.RLock()
 	statFS := f.statFS
+	f.mu.RUnlock()
 	if statFS == nil {
 		statFS = defaultStatFS
 	}

@@ -411,6 +411,25 @@ func testSyncPauseAndPrepareResume(t *testing.T, harness ConformanceHarness) {
 	_, err = backendB.Driver.PrepareResume(ctx, owner, staleHandle)
 	require.ErrorIs(t, err, volumecontract.ErrVolumeEpochMismatch)
 
+	// PrepareResume with mismatched or empty FSUUID must fail closed.
+	wrongUUIDHandle := paused
+	wrongUUIDHandle.FSUUID = uuid.NewString()
+	_, err = backendB.Driver.PrepareResume(ctx, owner, wrongUUIDHandle)
+	require.ErrorIs(t, err, volumecontract.ErrVolumeFSUUIDMismatch)
+
+	emptyUUIDHandle := paused
+	emptyUUIDHandle.FSUUID = ""
+	_, err = backendB.Driver.PrepareResume(ctx, owner, emptyUUIDHandle)
+	require.ErrorIs(t, err, volumecontract.ErrVolumeFSUUIDMismatch)
+
+	// PrepareResume with equal (InstanceGeneration, AssignmentAttempt) but a
+	// conflicting RuntimeInstanceID or FastletPodUID must be fenced.
+	conflictingPod := owner
+	conflictingPod.RuntimeInstanceID = "rt-hijack"
+	conflictingPod.FastletPodUID = "pod-hijack"
+	_, err = backendB.Driver.PrepareResume(ctx, conflictingPod, paused)
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
 	// Cross-node PrepareResume under a newer InstanceGeneration succeeds on backendB.
 	resumedOwner := owner
 	resumedOwner.InstanceGeneration = owner.InstanceGeneration + 1
@@ -499,6 +518,18 @@ func testRecover(t *testing.T, harness ConformanceHarness) {
 		Provision: syntheticProvisionOptions(fsimage.CloneOptions{}),
 	})
 	defer func() { require.NoError(t, backendNew.Close()) }()
+
+	// Wrong FSUUID fails recovery.
+	_, err = backendNew.Driver.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{
+		ClaimName:   claimRecoverVol,
+		HostSource:  prep.HostSource,
+		Kind:        prep.Kind,
+		FSUUID:      uuid.NewString(),
+		ReadOnly:    prep.ReadOnly,
+		CacheType:   prep.CacheType,
+		VolumeEpoch: prep.VolumeEpoch,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeFSUUIDMismatch)
 
 	// Wrong epoch fails recovery.
 	_, err = backendNew.Driver.Recover(ctx, owner, volumecontract.PersistedVolumeAttachment{

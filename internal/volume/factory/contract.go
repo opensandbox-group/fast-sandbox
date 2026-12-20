@@ -41,7 +41,7 @@ type CloseStack struct {
 }
 
 // Push appends a cleanup callback to be executed in LIFO order on Close.
-// Nil callbacks are ignored.
+// Nil callbacks and callbacks pushed after Close has already run are ignored.
 func (s *CloseStack) Push(fn func() error) {
 	if fn == nil {
 		return

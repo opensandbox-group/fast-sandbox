@@ -10,9 +10,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	volumecatalog "fast-sandbox/internal/volume/catalog"
 	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/internal/volume/drivertest"
+	"fast-sandbox/internal/volume/fsimage"
 )
 
 func TestPOSIXDriverConformance(t *testing.T) {
@@ -116,4 +118,67 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 		assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
 		assert.Equal(t, "ProbeWriteFailed", report.Reason)
 	})
+
+	t.Run("degraded when context is already canceled", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		probe := NewProbe(Config{
+			MountPath:       t.TempDir(),
+			AllowRootDevice: true,
+		})
+		report := probe(canceledCtx)
+		assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
+		assert.Equal(t, "ProbeCanceled", report.Reason)
+	})
+}
+
+func TestPOSIXRejectsWriteThroughWhenAllowRootDeviceFalse(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+
+	backend, err := Open(ctx, Config{
+		MountPath:       mountPath,
+		NodeName:        "node-a",
+		AllowRootDevice: false,
+		CheckMountIsolated: func(string) (bool, error) {
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, backend.Close()) }()
+
+	report := backend.Probe(ctx)
+	assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
+	assert.Equal(t, "MountPointNotIsolated", report.Reason)
+
+	// Prepare must refuse to write claims onto an unmounted root directory.
+	_, err = backend.Driver.Prepare(ctx, fastletapi.SandboxIdentity{
+		SandboxUID:         "sbx-root-guard",
+		Namespace:          "default",
+		Name:               "root-guard",
+		InstanceGeneration: 1,
+		AssignmentAttempt:  1,
+	}, volumecontract.VolumeRequest{
+		ClaimName:         "root-leak",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeCapabilityUnavailable)
+
+	_, statErr := os.Stat(filepath.Join(mountPath, "claims"))
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "Prepare must not write claims/ when mount is not isolated")
+
+	// EnsureSeeds must likewise fail closed when CheckMountReady fails.
+	err = fsimage.EnsureSeeds(ctx, fsimage.Layout{Root: mountPath}, fsimage.NewOFDLocker(), []int64{4 << 20}, fsimage.ProvisionOptions{
+		CheckMountReady: buildMountReadyGuard(Config{
+			MountPath:       mountPath,
+			AllowRootDevice: false,
+			CheckMountIsolated: func(string) (bool, error) {
+				return false, nil
+			},
+		}),
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeCapabilityUnavailable)
+	_, statErr = os.Stat(filepath.Join(mountPath, ".seeds"))
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "EnsureSeeds must not write .seeds/ when mount is not isolated")
 }

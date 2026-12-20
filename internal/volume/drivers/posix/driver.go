@@ -46,14 +46,20 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 		provision.Clone.PreferFICLONE = true
 	}
 
+	checkMountReady := buildMountReadyGuard(cfg)
+	if provision.CheckMountReady == nil {
+		provision.CheckMountReady = checkMountReady
+	}
+
 	store, err := fsimage.NewStore(fsimage.StoreConfig{
-		DriverKind: volumecatalog.DriverKindPOSIX,
-		MountPath:  cfg.MountPath,
-		NodeName:   cfg.NodeName,
-		IOEngine:   cfg.IOEngine,
-		Locker:     fsimage.NewOFDLocker(),
-		Provision:  provision,
-		Now:        cfg.Now,
+		DriverKind:      volumecatalog.DriverKindPOSIX,
+		MountPath:       cfg.MountPath,
+		NodeName:        cfg.NodeName,
+		IOEngine:        cfg.IOEngine,
+		Locker:          fsimage.NewOFDLocker(),
+		Provision:       provision,
+		CheckMountReady: checkMountReady,
+		Now:             cfg.Now,
 	})
 	if err != nil {
 		return volumecontract.AssembledVolumeBackend{}, err
@@ -66,6 +72,26 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 	}, nil
 }
 
+func buildMountReadyGuard(cfg Config) func() error {
+	if cfg.AllowRootDevice {
+		return nil
+	}
+	checkIsolated := cfg.CheckMountIsolated
+	if checkIsolated == nil {
+		checkIsolated = fsimage.CheckMountIsolated
+	}
+	return func() error {
+		isolated, err := checkIsolated(cfg.MountPath)
+		if err != nil {
+			return fmt.Errorf("%w: check mount isolation for %q: %w", volumecontract.ErrVolumeCapabilityUnavailable, cfg.MountPath, err)
+		}
+		if !isolated {
+			return fmt.Errorf("%w: volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only for dev/CI)", volumecontract.ErrVolumeCapabilityUnavailable, cfg.MountPath)
+		}
+		return nil
+	}
+}
+
 // NewProbe builds an independent readiness ProbeFunc for a posix volumeStore
 // mount. Transient mount or I/O failures report CapabilityDegraded so callers
 // surface unhealthy readiness without crash-looping Fastlet.
@@ -75,9 +101,17 @@ func NewProbe(cfg Config) volumecontract.ProbeFunc {
 	if checkIsolated == nil {
 		checkIsolated = fsimage.CheckMountIsolated
 	}
-	return func(_ context.Context) volumecontract.CapabilityReport {
+	return func(ctx context.Context) volumecontract.CapabilityReport {
 		report := volumecontract.CapabilityReport{
 			Driver: volumecatalog.DriverKindPOSIX,
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				report.State = volumecontract.CapabilityDegraded
+				report.Reason = "ProbeCanceled"
+				report.Message = err.Error()
+				return report
+			}
 		}
 		info, err := os.Stat(cfg.MountPath)
 		if err != nil {
