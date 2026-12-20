@@ -3,6 +3,9 @@
 package fsimage
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
 	volumecontract "fast-sandbox/internal/volume/contract"
@@ -87,15 +89,29 @@ func (l Layout) ClaimROLeasePath(namespace, claimName, sandboxUID string) string
 	return filepath.Join(l.ClaimLeasesDir(namespace, claimName), "ro-"+sandboxUID+".json")
 }
 
+const maxPathSegmentBytes = 255
+
+// ClaimDeletingPrefix returns the deterministic, collision-free, fixed-length
+// prefix used for staged auto-delete directories belonging to (claimName, sandboxUID).
+func ClaimDeletingPrefix(claimName, sandboxUID string) string {
+	sum := sha256.Sum256([]byte(claimName + "\x00" + sandboxUID))
+	return ".deleting-" + hex.EncodeToString(sum[:8]) + "-"
+}
+
+// ClaimDeletingDir returns a bounded 43-byte staged deletion directory path
+// under NamespaceDir so auto-delete renames never exceed filesystem NAME_MAX
+// and remain uniquely scoped to (claimName, sandboxUID) for retry cleanup.
 func (l Layout) ClaimDeletingDir(namespace, claimName, sandboxUID string) string {
-	return filepath.Join(l.NamespaceDir(namespace), fmt.Sprintf(".deleting-%s-%s-%s", claimName, sandboxUID, uuid.NewString()))
+	var suffix [8]byte
+	_, _ = rand.Read(suffix[:])
+	return filepath.Join(l.NamespaceDir(namespace), ClaimDeletingPrefix(claimName, sandboxUID)+hex.EncodeToString(suffix[:]))
 }
 
 // ValidatePathSegment ensures namespace, claimName, and sandboxUID are single
 // safe directory components that cannot traverse outside their parent dir or
 // collide with dot-prefixed internal entries (.seeds, .probe, .deleting-*).
 func ValidatePathSegment(field, value string) error {
-	if value == "" || strings.HasPrefix(value, ".") || strings.ContainsAny(value, `/\`) || strings.ContainsRune(value, 0) {
+	if value == "" || len(value) > maxPathSegmentBytes || strings.HasPrefix(value, ".") || strings.ContainsAny(value, `/\`) || strings.ContainsRune(value, 0) {
 		return fmt.Errorf("%w: invalid %s %q", volumecontract.ErrInvalidVolumeRequest, field, value)
 	}
 	return nil

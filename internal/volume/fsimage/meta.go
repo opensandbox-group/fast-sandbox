@@ -41,6 +41,7 @@ type LeaseRecord struct {
 	RuntimeInstanceID  string     `json:"runtimeInstanceId,omitempty"`
 	FastletPodUID      string     `json:"fastletPodUid,omitempty"`
 	Node               string     `json:"node,omitempty"`
+	CacheType          string     `json:"cacheType,omitempty"`
 	State              LeaseState `json:"state"`
 	Epoch              uint64     `json:"epoch"`
 	UpdatedAt          time.Time  `json:"updatedAt"`

@@ -399,6 +399,11 @@ func testSyncPauseAndPrepareResume(t *testing.T, harness ConformanceHarness) {
 	assert.Equal(t, prep.VolumeEpoch, paused.VolumeEpoch)
 	assert.Equal(t, volumecontract.CacheTypeWriteback, paused.CacheType)
 
+	// Retrying a completed SyncPause with the same identity is idempotent.
+	pausedRetry, err := backendA.Driver.SyncPause(ctx, owner, claimPauseVol)
+	require.NoError(t, err)
+	assert.Equal(t, paused, pausedRetry)
+
 	// While paused, another sandbox must still be rejected by durable lease.
 	_, err = backendB.Driver.Prepare(ctx, other, volumecontract.VolumeRequest{
 		ClaimName: claimPauseVol,
@@ -487,6 +492,18 @@ func testSyncPauseAndPrepareResume(t *testing.T, harness ConformanceHarness) {
 	require.NoError(t, err)
 	assert.True(t, roResumed.ReadOnly)
 	assert.Equal(t, roPrep.FSUUID, roResumed.FSUUID)
+
+	// Cross-store replay of PrepareResume with a newer fence against an already
+	// Running ROX lease must be fenced rather than overwriting backendB's lease.
+	roHijack := roOwner
+	roHijack.InstanceGeneration = roOwner.InstanceGeneration + 1
+	roHijack.AssignmentAttempt = roOwner.AssignmentAttempt + 1
+	roHijack.RuntimeInstanceID = "rt-ro-hijack"
+	roHijack.FastletPodUID = "pod-a"
+	_, err = backendA.Driver.PrepareResume(ctx, roHijack, roPaused)
+	require.ErrorIs(t, err, volumecontract.ErrVolumeIdentityFenced)
+
+	require.NoError(t, backendB.Driver.MarkMounted(ctx, roOwner, claimPauseVol))
 	require.NoError(t, backendB.Driver.Release(ctx, roOwner, claimPauseVol, volumecontract.ReleaseOptions{}))
 }
 
