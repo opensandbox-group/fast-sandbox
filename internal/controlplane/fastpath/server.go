@@ -54,6 +54,9 @@ type Server struct {
 	// ManifestDeleter executes DeleteSnapshotManifest directly after verifying
 	// Pool registry allowlist and active consumers.
 	ManifestDeleter SnapshotManifestDeleter
+	// VolumeClaimTracker enforces backend-independent RWO/ROX claim admission
+	// before persisting Sandbox CRs with spec.volumes.
+	VolumeClaimTracker *VolumeClaimTracker
 
 	recentSnapshotsMu   sync.Mutex
 	recentSnapshots     map[snapshotHotKey]recentPublishingSnapshot
@@ -165,6 +168,10 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	volumes, err := apiSandboxVolumes(request.Volumes)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	pausedRetention, err := s.resolveCreatePausedRetention(request)
 	if err != nil {
 		return nil, err
@@ -183,12 +190,17 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if rootfsDigest != "" && (pool.Spec.Runtime != apiv1alpha2.RuntimeFirecracker || orchestrator.EffectivePlacementMode(pool.Spec.SandboxResources.ResourceMode()) != apiv1alpha2.SandboxResourceModeResourceAware) {
 		return nil, status.Error(codes.InvalidArgument, "rootfs resource overrides require active ResourceAware placement on a Firecracker pool")
 	}
-	sandbox := newSandboxCRD(request, bindings, resources, pausedRetention, createSpecHash)
+	sandbox := newSandboxCRD(request, bindings, resources, volumes, pausedRetention, createSpecHash)
 	sandbox.UID = replayUID
 	if rootfsDigest != "" {
 		sandbox.Annotations[assignment.AnnotationRootfsBootDigest] = rootfsDigest
 		sandbox.Annotations[assignment.AnnotationCreateSpecHash] = createSpecHash + ":" + rootfsDigest + ":" + overrideIntentHash
 	}
+	volumeReservation, err := s.reserveSandboxVolumes(ctx, sandbox)
+	if err != nil {
+		return nil, err
+	}
+	defer volumeReservation.Cancel()
 	releaseCreate := orchestrator.BeginFastPathCreate(client.ObjectKeyFromObject(sandbox))
 	defer releaseCreate()
 	parameters, err := fastPathRuntimeParameters(pool, sandbox)
@@ -211,6 +223,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 		if err != nil {
 			return nil, err
 		}
+		volumeReservation.Commit(accepted.sandbox)
 		acceptedPath = "idempotent"
 		observeCreateAccepted(acceptedPath, started, nil)
 		acceptedObserved = true
@@ -227,6 +240,7 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 	if err != nil {
 		return nil, err
 	}
+	volumeReservation.Commit(accepted.sandbox)
 	if accepted.created {
 		acceptedPath = "crd"
 	} else {
@@ -321,8 +335,8 @@ func (s *Server) validateCreateRequest(request *fastpathv2.CreateSandboxRequest)
 	if err := validateCreateOptions(request, time.Now()); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	if len(request.Volumes) > 0 {
-		return status.Error(codes.Unimplemented, "sandbox volumes are not yet supported")
+	if _, err := apiSandboxVolumes(request.Volumes); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return nil
 }
@@ -376,8 +390,8 @@ func extractSensitiveActionInputs(items []*fastpathv2.ActionBinding, handlers []
 	return result, nil
 }
 
-func newSandboxCRD(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
-	return sandboxFromCreateRequest(request, bindings, resources, pausedRetention, createSpecHash)
+func newSandboxCRD(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, volumes []apiv1alpha2.SandboxVolumeSpec, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
+	return sandboxFromCreateRequest(request, bindings, resources, volumes, pausedRetention, createSpecHash)
 }
 
 func apiSandboxResourceRequirements(resources *fastpathv2.SandboxResourceRequirements) (*apiv1alpha2.SandboxResourceRequirements, error) {
@@ -1169,6 +1183,14 @@ func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alrea
 }
 
 func (s *Server) handleRequiredAffinityProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) error {
+	if volErr, ok := fastletVolumeStatusError(callErr); ok {
+		if fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects {
+			if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+				return err
+			}
+		}
+		return volErr
+	}
 	if orchestration.IsTerminalSandboxActionFailure(callErr) {
 		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
 			return err
@@ -1379,6 +1401,14 @@ func (s *Server) persistPlacementAffinity(ctx context.Context, key client.Object
 }
 
 func (s *Server) handleProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) (error, bool) {
+	if volErr, ok := fastletVolumeStatusError(callErr); ok {
+		if fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects {
+			if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+				return err, false
+			}
+		}
+		return volErr, false
+	}
 	if orchestration.IsTerminalSandboxActionFailure(callErr) {
 		if accepted.created {
 			uid := accepted.sandbox.UID
@@ -1387,6 +1417,8 @@ func (s *Server) handleProvisionFailure(ctx context.Context, accepted *acceptedC
 			observability.End(rollbackSpan, client.IgnoreNotFound(delErr))
 			if delErr != nil && !apierrors.IsNotFound(delErr) {
 				klog.FromContext(ctx).Error(delErr, "delete Sandbox CR after terminal Action failure", "sandbox", accepted.sandbox.Name)
+			} else {
+				s.markDeletedSandboxReleasing(accepted.sandbox, delErr)
 			}
 		}
 		return status.Errorf(codes.FailedPrecondition, "Sandbox Action failed: %v", callErr), false
@@ -1426,7 +1458,29 @@ func (s *Server) rollbackRejectedCreate(ctx context.Context, accepted *acceptedC
 	if err != nil && !apierrors.IsNotFound(err) {
 		return status.Errorf(codes.Unavailable, "all Fastlet candidates rejected and intent rollback failed: rejection=%v rollback=%v", rejection, err)
 	}
+	s.markDeletedSandboxReleasing(accepted.sandbox, err)
 	return nil
+}
+
+func (s *Server) reserveSandboxVolumes(ctx context.Context, sandbox *apiv1alpha2.Sandbox) (*VolumeClaimReservation, error) {
+	if s.VolumeClaimTracker == nil || sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
+		return &VolumeClaimReservation{done: true}, nil
+	}
+	return s.VolumeClaimTracker.Reserve(
+		ctx, sandbox.Namespace, sandbox.Name, sandbox.UID,
+		sandbox.Annotations[assignment.AnnotationCreateSpecHash], sandbox.Spec.Volumes,
+	)
+}
+
+func (s *Server) markDeletedSandboxReleasing(sandbox *apiv1alpha2.Sandbox, deleteErr error) {
+	if s.VolumeClaimTracker == nil || sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
+		return
+	}
+	if apierrors.IsNotFound(deleteErr) {
+		s.VolumeClaimTracker.Release(sandbox.Namespace, sandbox.Name, sandbox.UID)
+		return
+	}
+	s.VolumeClaimTracker.MarkReleasing(sandbox)
 }
 
 // refreshCreateCandidates keeps refresh selection registry-only and preserves
@@ -1796,6 +1850,7 @@ func (s *Server) DeleteSandbox(ctx context.Context, request *fastpathv2.DeleteRe
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, grpcKubernetesError(err)
 	}
+	s.markDeletedSandboxReleasing(sandbox, err)
 	klog.FromContext(ctx).Info("fastpath sandbox deleted")
 	return &fastpathv2.DeleteResponse{}, nil
 }
@@ -2028,6 +2083,7 @@ func sandboxInfoFromFastlet(sandbox *apiv1alpha2.Sandbox, observed *fastletapi.S
 		DataPlane: &fastpathv2.DataPlaneInfo{State: protoDataPlaneState(observed.DataPlane.State)},
 		State:     protoSandboxState(sandbox.Spec.State),
 		Resources: protoSandboxResources(sandbox.Spec.Resources),
+		Volumes:   protoSandboxVolumes(sandbox.Spec.Volumes),
 	}
 	if sandbox.Status.Runtime.CheckpointActive() {
 		info.Checkpoint = protoCheckpoint(sandbox.Status.Runtime.Checkpoint)
@@ -2192,6 +2248,7 @@ func sandboxInfoFromCRD(sandbox *apiv1alpha2.Sandbox) *fastpathv2.SandboxInfo {
 		DataPlane:         &fastpathv2.DataPlaneInfo{State: protoCRDDataPlaneState(sandbox.Status.DataPlane.State)},
 		State:             protoSandboxState(sandbox.Spec.State),
 		Resources:         protoSandboxResources(sandbox.Spec.Resources),
+		Volumes:           protoSandboxVolumes(sandbox.Spec.Volumes),
 	}
 	if sandbox.Status.Runtime.CheckpointActive() {
 		info.Checkpoint = protoCheckpoint(sandbox.Status.Runtime.Checkpoint)
@@ -2372,7 +2429,7 @@ func (s *Server) issueRouteCredential(ctx context.Context, sandbox *apiv1alpha2.
 	return credential, claims, nil
 }
 
-func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
+func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings []apiv1alpha2.ActionBinding, resources *apiv1alpha2.SandboxResourceRequirements, volumes []apiv1alpha2.SandboxVolumeSpec, pausedRetention *apiv1alpha2.PausedRetentionPolicy, createSpecHash string) *apiv1alpha2.Sandbox {
 	environment := make([]corev1.EnvVar, 0, len(request.Envs))
 	for name, value := range request.Envs {
 		environment = append(environment, corev1.EnvVar{Name: name, Value: value})
@@ -2404,8 +2461,89 @@ func sandboxFromCreateRequest(request *fastpathv2.CreateSandboxRequest, bindings
 			FailurePolicy:   toFailurePolicy(request.FailurePolicy), RecoveryTimeoutSeconds: recoveryTimeout,
 			ActionBindings: bindings,
 			Resources:      resources,
+			Volumes:        volumes,
 		},
 	}
+}
+
+func apiSandboxVolumes(volumes []*fastpathv2.SandboxVolume) ([]apiv1alpha2.SandboxVolumeSpec, error) {
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+	result := make([]apiv1alpha2.SandboxVolumeSpec, 0, len(volumes))
+	for index, volume := range volumes {
+		if volume == nil {
+			return nil, fmt.Errorf("volume %d must not be nil", index)
+		}
+		var cacheMode apiv1alpha2.VolumeCacheMode
+		switch volume.CacheMode {
+		case fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSPECIFIED, fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSAFE:
+			cacheMode = apiv1alpha2.VolumeCacheModeUnsafe
+		case fastpathv2.VolumeCacheMode_VOLUME_CACHE_WRITEBACK:
+			cacheMode = apiv1alpha2.VolumeCacheModeWriteback
+		default:
+			return nil, fmt.Errorf("volume %q cache_mode %v is invalid", volume.Name, volume.CacheMode)
+		}
+		mounts := make([]apiv1alpha2.SandboxVolumeMountSpec, 0, len(volume.Mounts))
+		for mountIndex, mount := range volume.Mounts {
+			if mount == nil {
+				return nil, fmt.Errorf("volume %q mount %d must not be nil", volume.Name, mountIndex)
+			}
+			mounts = append(mounts, apiv1alpha2.SandboxVolumeMountSpec{
+				MountPath: mount.MountPath,
+				SubPath:   mount.SubPath,
+				ReadOnly:  mount.ReadOnly,
+			})
+		}
+		result = append(result, apiv1alpha2.SandboxVolumeSpec{
+			Name:                volume.Name,
+			ClaimName:           volume.ClaimName,
+			FSUUID:              volume.FsUuid,
+			SizeBytes:           volume.SizeBytes,
+			ReadOnly:            volume.ReadOnly,
+			CreateIfNotExists:   volume.CreateIfNotExists,
+			DeleteOnTermination: volume.DeleteOnTermination,
+			CacheMode:           cacheMode,
+			Mounts:              mounts,
+		})
+	}
+	if err := (&apiv1alpha2.SandboxSpec{Volumes: result}).ValidateVolumes(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func protoSandboxVolumes(volumes []apiv1alpha2.SandboxVolumeSpec) []*fastpathv2.SandboxVolume {
+	if len(volumes) == 0 {
+		return nil
+	}
+	result := make([]*fastpathv2.SandboxVolume, 0, len(volumes))
+	for _, volume := range volumes {
+		cacheMode := fastpathv2.VolumeCacheMode_VOLUME_CACHE_UNSAFE
+		if volume.CacheMode == apiv1alpha2.VolumeCacheModeWriteback {
+			cacheMode = fastpathv2.VolumeCacheMode_VOLUME_CACHE_WRITEBACK
+		}
+		mounts := make([]*fastpathv2.SandboxVolumeMount, 0, len(volume.Mounts))
+		for _, mount := range volume.Mounts {
+			mounts = append(mounts, &fastpathv2.SandboxVolumeMount{
+				MountPath: mount.MountPath,
+				SubPath:   mount.SubPath,
+				ReadOnly:  mount.ReadOnly,
+			})
+		}
+		result = append(result, &fastpathv2.SandboxVolume{
+			Name:                volume.Name,
+			ClaimName:           volume.ClaimName,
+			FsUuid:              volume.FSUUID,
+			SizeBytes:           volume.SizeBytes,
+			ReadOnly:            volume.ReadOnly,
+			CreateIfNotExists:   volume.CreateIfNotExists,
+			DeleteOnTermination: volume.DeleteOnTermination,
+			CacheMode:           cacheMode,
+			Mounts:              mounts,
+		})
+	}
+	return result
 }
 
 func apiActionBindings(bindings []*fastpathv2.ActionBinding) ([]apiv1alpha2.ActionBinding, error) {

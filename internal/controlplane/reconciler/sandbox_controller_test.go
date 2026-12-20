@@ -1401,3 +1401,39 @@ func TestSandboxReconcilerRejectsDeclarativeVolumesFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestSandboxReconcilerNotifiesOnFinalizerRemoval(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	now := metav1.Now()
+	sb := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "sb-del-hook",
+			Namespace:         "default",
+			UID:               "uid-del-hook",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{FinalizerName},
+		},
+		Spec: apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a"},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(sb).Build()
+	orch := &orchestration.Orchestrator{Client: k8sClient, Registry: &controllerRegistry{}, FastletClient: &controllerFastlet{}}
+
+	var releasedNS, releasedName string
+	var releasedUID types.UID
+	rec := &SandboxReconciler{
+		Client:       k8sClient,
+		Scheme:       scheme,
+		Orchestrator: orch,
+		OnSandboxFinalizerRemoved: func(namespace, name string, uid types.UID) {
+			releasedNS, releasedName, releasedUID = namespace, name, uid
+		},
+	}
+
+	_, err := rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.NoError(t, err)
+	require.Equal(t, "default", releasedNS)
+	require.Equal(t, "sb-del-hook", releasedName)
+	require.Equal(t, types.UID("uid-del-hook"), releasedUID)
+}
