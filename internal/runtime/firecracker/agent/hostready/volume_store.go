@@ -66,39 +66,9 @@ func CheckVolumeStoreMount(ctx context.Context, cfg VolumeStoreConfig, deps Volu
 		}
 	}
 
-	// 1. Mountpoint boundary check (exempt only when driver == "posix" && allowRootDevice).
-	if !(driver == volumecatalog.DriverKindPOSIX && cfg.AllowRootDevice) {
-		checkIsolated := deps.CheckMountIsolated
-		if checkIsolated == nil {
-			checkIsolated = fsimage.CheckMountIsolated
-		}
-		isolated, err := checkIsolated(cfg.MountPath)
-		if err != nil {
-			report.Reason = "MountIsolationCheckFailed"
-			report.Message = err.Error()
-			return report
-		}
-		if !isolated {
-			report.Reason = "MountPointNotIsolated"
-			report.Message = fmt.Sprintf("volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only with driver=posix for dev/CI)", cfg.MountPath)
-			return report
-		}
-	}
-
-	// 2. Fail-closed CSI-FUSE guard.
-	statFS := deps.StatFS
-	if statFS == nil {
-		statFS = fsimage.StatFSType
-	}
-	fsType, err := statFS(cfg.MountPath)
-	if err != nil {
-		report.Reason = "StatFSFailed"
-		report.Message = err.Error()
-		return report
-	}
-	if cfg.DeliveryMode == volumecatalog.DeliveryModeCSIPVC && fsType == volumecatalog.FUSESuperMagic {
-		report.Reason = "FUSEOverCSIPVCRejected"
-		report.Message = fmt.Sprintf("FUSE filesystem (0x%x) at %q cannot use deliveryMode=%q (mount via host systemd + hostPath instead)", fsType, cfg.MountPath, cfg.DeliveryMode)
+	if reason, msg := checkMountBoundaryAndFS(driver, cfg, deps); reason != "" {
+		report.Reason = reason
+		report.Message = msg
 		return report
 	}
 
@@ -119,16 +89,7 @@ func CheckVolumeStoreMount(ctx context.Context, cfg VolumeStoreConfig, deps Volu
 		report.Driver = capReport.Driver
 	}
 	if openErr != nil {
-		if capReport.Reason != "" {
-			report.Reason = capReport.Reason
-		} else {
-			report.Reason = "VolumeBackendOpenFailed"
-		}
-		if capReport.Message != "" {
-			report.Message = capReport.Message
-		} else {
-			report.Message = openErr.Error()
-		}
+		report.Reason, report.Message = openFailureReason(capReport, openErr)
 		return report
 	}
 	if assembled.Close != nil {
@@ -155,4 +116,47 @@ func CheckVolumeStoreMount(ctx context.Context, cfg VolumeStoreConfig, deps Volu
 	report.Ready = true
 	report.Reason = "Ready"
 	return report
+}
+
+func checkMountBoundaryAndFS(driver volumecontract.DriverKind, cfg VolumeStoreConfig, deps VolumeStoreDeps) (string, string) {
+	// 1. Mountpoint boundary check (exempt only when driver == "posix" && allowRootDevice).
+	if !(driver == volumecatalog.DriverKindPOSIX && cfg.AllowRootDevice) {
+		checkIsolated := deps.CheckMountIsolated
+		if checkIsolated == nil {
+			checkIsolated = fsimage.CheckMountIsolated
+		}
+		isolated, err := checkIsolated(cfg.MountPath)
+		if err != nil {
+			return "MountIsolationCheckFailed", err.Error()
+		}
+		if !isolated {
+			return "MountPointNotIsolated", fmt.Sprintf("volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only with driver=posix for dev/CI)", cfg.MountPath)
+		}
+	}
+
+	// 2. Fail-closed CSI-FUSE guard.
+	statFS := deps.StatFS
+	if statFS == nil {
+		statFS = fsimage.StatFSType
+	}
+	fsType, err := statFS(cfg.MountPath)
+	if err != nil {
+		return "StatFSFailed", err.Error()
+	}
+	if cfg.DeliveryMode == volumecatalog.DeliveryModeCSIPVC && fsType == volumecatalog.FUSESuperMagic {
+		return "FUSEOverCSIPVCRejected", fmt.Sprintf("FUSE filesystem (0x%x) at %q cannot use deliveryMode=%q (mount via host systemd + hostPath instead)", fsType, cfg.MountPath, cfg.DeliveryMode)
+	}
+	return "", ""
+}
+
+func openFailureReason(capReport volumecontract.CapabilityReport, openErr error) (string, string) {
+	reason := capReport.Reason
+	if reason == "" {
+		reason = "VolumeBackendOpenFailed"
+	}
+	msg := capReport.Message
+	if msg == "" {
+		msg = openErr.Error()
+	}
+	return reason, msg
 }

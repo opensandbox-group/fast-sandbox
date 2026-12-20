@@ -38,10 +38,10 @@ func TestOpenVolumeBackendAutoDispatchesSpecializedDriverByStatFS(t *testing.T) 
 	ctx := context.Background()
 
 	cases := []struct {
-		name      string
-		fsType    int64
-		setup     func(t *testing.T, dir string)
-		wantKind  volumecontract.DriverKind
+		name     string
+		fsType   int64
+		setup    func(t *testing.T, dir string)
+		wantKind volumecontract.DriverKind
 	}{
 		{name: "nfs4", fsType: volumecatalog.NFSSuperMagic, wantKind: volumecatalog.DriverKindNFS4},
 		{name: "cephfs", fsType: volumecatalog.CephSuperMagic, wantKind: volumecatalog.DriverKindCephFS},
