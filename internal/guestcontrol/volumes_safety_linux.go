@@ -19,7 +19,7 @@ const (
 	maxProcAncestorDepth = 64
 )
 
-var reservedGuestPrefixes = []string{"/proc", "/sys", "/dev", "/run", "/opt/opensandbox", "/.fast"}
+var reservedGuestPrefixes = []string{"/proc", "/sys", defaultDevDir, "/run", "/opt/opensandbox", "/.fast"}
 
 func validateVolumeSpecs(specs []VolumeSpec) ([]VolumeSpec, error) {
 	if len(specs) == 0 {
@@ -238,22 +238,10 @@ func isExecdInitProcess(procRoot string, pid int) bool {
 	// execd only enables init mode via CLI -init/--init (bootstrap.sh consumes
 	// EXECD_INIT before execing execd --init); treat readable cmdline as authoritative
 	// and fall back to environ only when cmdline cannot be read or is empty.
-	if raw, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil && len(bytes.TrimRight(raw, "\x00")) > 0 { // #nosec G304 -- reading /proc/<pid>/cmdline
-		initFlag := false
-		args := bytes.Split(raw, []byte{0})
-		for i := 1; i < len(args); i++ {
-			a := string(args[i])
-			if a == "--" {
-				break
-			}
-			switch a {
-			case "--init", "-init", "--init=true", "-init=true", "--init=1", "-init=1":
-				initFlag = true
-			case "--init=false", "-init=false", "--init=0", "-init=0":
-				initFlag = false
-			}
+	if raw, err := os.ReadFile(filepath.Join(pidDir, "cmdline")); err == nil { // #nosec G304 -- reading /proc/<pid>/cmdline
+		if trimmed := bytes.TrimRight(raw, "\x00"); len(trimmed) > 0 {
+			return parseExecdInitCmdline(trimmed)
 		}
-		return initFlag
 	}
 	if raw, err := os.ReadFile(filepath.Join(pidDir, "environ")); err == nil { // #nosec G304 -- reading /proc/<pid>/environ
 		for entry := range bytes.SplitSeq(raw, []byte{0}) {
@@ -263,6 +251,42 @@ func isExecdInitProcess(procRoot string, pid int) bool {
 		}
 	}
 	return false
+}
+
+func parseExecdInitCmdline(trimmed []byte) bool {
+	initFlag := false
+	args := bytes.Split(trimmed, []byte{0})
+	for i := 1; i < len(args); i++ {
+		a := string(args[i])
+		if a == "--" || a == "-" || !strings.HasPrefix(a, "-") {
+			break
+		}
+		name := strings.TrimPrefix(a, "--")
+		if name == a {
+			name = strings.TrimPrefix(a, "-")
+		}
+		flagName, val, hasEq := strings.Cut(name, "=")
+		switch flagName {
+		case "init":
+			if !hasEq {
+				initFlag = true
+				continue
+			}
+			b, err := strconv.ParseBool(val)
+			if err != nil {
+				return false
+			}
+			initFlag = b
+		case "runtime-init", "init-auth":
+			// Other boolean execd flags never consume the next argv token.
+		default:
+			// Value-taking flags without '=' consume the next argv token.
+			if !hasEq {
+				i++
+			}
+		}
+	}
+	return initFlag
 }
 
 func isTruthyEnv(raw string) bool {

@@ -31,7 +31,7 @@ const (
 var mountInfoUnescaper = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
 type mountInfoEntry struct {
-	root, mountPoint, mountOpts, fsType, source, superOpts string
+	majorMinor, root, mountPoint, mountOpts, fsType, source, superOpts string
 }
 
 func (v *volumeState) discoverDevices(ctx context.Context, vols []VolumeSpec) (map[string]string, error) {
@@ -139,29 +139,53 @@ func (v *volumeState) scanBlockDevices() ([]string, error, error) {
 	return devs, lastNodeErr, nil
 }
 
-func (v *volumeState) ensureBlockNode(name, devPath string) error {
-	if _, err := os.Lstat(devPath); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	raw, err := os.ReadFile(filepath.Join(v.env.sysBlockDir, name, "dev")) // #nosec G304 -- name validated vd[b-z]
+func readSysBlockDev(sysBlockDir, name string) (uint64, error) {
+	raw, err := os.ReadFile(filepath.Join(sysBlockDir, name, "dev")) // #nosec G304 -- name validated vd[b-z]
 	if err != nil {
-		return err
+		return 0, err
 	}
 	majStr, minStr, ok := strings.Cut(strings.TrimSpace(string(raw)), ":")
 	if !ok {
-		return fmt.Errorf("invalid dev numbers for %s", name)
+		return 0, fmt.Errorf("invalid dev numbers for %s", name)
 	}
 	maj, err := strconv.ParseUint(majStr, 10, 32)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	minor, err := strconv.ParseUint(minStr, 10, 32)
 	if err != nil {
+		return 0, err
+	}
+	return unix.Mkdev(uint32(maj), uint32(minor)), nil
+}
+
+func (v *volumeState) ensureBlockNode(name, devPath string) error {
+	var st unix.Stat_t
+	err := unix.Lstat(devPath, &st)
+	if err == nil {
+		mode := st.Mode & unix.S_IFMT
+		if mode == unix.S_IFREG && v.env.devDir != defaultDevDir {
+			return nil
+		}
+		if mode != unix.S_IFBLK {
+			return fmt.Errorf("unexpected node type at %s", devPath)
+		}
+		expected, devErr := readSysBlockDev(v.env.sysBlockDir, name)
+		if devErr != nil {
+			return devErr
+		}
+		if st.Rdev != expected {
+			return fmt.Errorf("block device %s has dev %d:%d, want %d:%d", devPath, unix.Major(st.Rdev), unix.Minor(st.Rdev), unix.Major(expected), unix.Minor(expected))
+		}
+		return nil
+	}
+	if !errors.Is(err, unix.ENOENT) {
 		return err
 	}
-	dev := unix.Mkdev(uint32(maj), uint32(minor))
+	dev, err := readSysBlockDev(v.env.sysBlockDir, name)
+	if err != nil {
+		return err
+	}
 	if err := v.env.mknod(devPath, unix.S_IFBLK|0o660, int(dev)); err != nil && !errors.Is(err, unix.EEXIST) {
 		return err
 	}
@@ -180,10 +204,21 @@ func parseExt4SuperblockUUID(sb []byte) (string, error) {
 }
 
 func readExt4SuperblockUUID(devPath string) (string, error) {
-	f, err := os.Open(devPath) // #nosec G304 -- device path validated under devDir/vd[b-z]
+	fd, err := unix.Open(devPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", err
 	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return "", err
+	}
+	mode := st.Mode & unix.S_IFMT
+	if mode != unix.S_IFBLK && mode != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return "", fmt.Errorf("unsupported device mode for %s", devPath)
+	}
+	f := os.NewFile(uintptr(fd), devPath)
 	defer f.Close()
 	buf := make([]byte, ext4SuperblockReadLen)
 	n, err := f.ReadAt(buf, ext4SuperblockOffset)
@@ -196,12 +231,23 @@ func readExt4SuperblockUUID(devPath string) (string, error) {
 func parseMountInfo(raw []byte) []mountInfoEntry {
 	var out []mountInfoEntry
 	for line := range strings.SplitSeq(string(raw), "\n") {
-		fields := strings.Fields(line)
-		sep := slices.Index(fields, "-")
-		if sep < 6 || sep+3 >= len(fields) {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, " ")
+		if len(fields) < 10 {
+			continue
+		}
+		relSep := slices.Index(fields[6:], "-")
+		if relSep < 0 {
+			continue
+		}
+		sep := 6 + relSep
+		if sep+3 >= len(fields) {
 			continue
 		}
 		out = append(out, mountInfoEntry{
+			majorMinor: fields[2],
 			root:       mountInfoUnescaper.Replace(fields[3]),
 			mountPoint: mountInfoUnescaper.Replace(fields[4]),
 			mountOpts:  fields[5],
@@ -253,7 +299,7 @@ func targetMounted(entries []mountInfoEntry, devPath, canonicalMountPath string,
 		return false
 	}
 	superRO := hasMountOpt(e.superOpts, "ro")
-	if volReadOnly && !superRO {
+	if superRO != volReadOnly {
 		return false
 	}
 	gotRO := hasMountOpt(e.mountOpts, "ro") || superRO
@@ -262,8 +308,13 @@ func targetMounted(entries []mountInfoEntry, devPath, canonicalMountPath string,
 
 func deviceMounted(entries []mountInfoEntry, devPath string) bool {
 	baseName := filepath.Base(devPath)
+	var wantDev string
+	var st unix.Stat_t
+	if unix.Stat(devPath, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFBLK {
+		wantDev = fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev))
+	}
 	for _, e := range entries {
-		if e.fsType == ext4FSType && isVolumeBlockDevice(e.source) && filepath.Base(e.source) == baseName {
+		if (isVolumeBlockDevice(e.source) && filepath.Base(e.source) == baseName) || (wantDev != "" && e.majorMinor == wantDev) {
 			return true
 		}
 	}
