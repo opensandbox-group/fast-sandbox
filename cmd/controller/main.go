@@ -478,7 +478,10 @@ func main() { //nolint:gocognit,gocyclo,funlen,maintidx // pre-existing flag wir
 			httpServer:   httpServer,
 			beforeServe: func(ctx context.Context) error {
 				if !manager.GetCache().WaitForCacheSync(ctx) {
-					return ctx.Err()
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return errors.New("informer cache stopped before synchronization completed")
 				}
 				return volumeClaimTracker.Hydrate(ctx, manager.GetCache())
 			},

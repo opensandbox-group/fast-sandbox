@@ -1184,10 +1184,8 @@ func shouldTryManifest404Fallback(accepted *acceptedCreate, callErr error, alrea
 
 func (s *Server) handleRequiredAffinityProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) error {
 	if volErr, ok := fastletVolumeStatusError(callErr); ok {
-		if fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects {
-			if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
-				return err
-			}
+		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+			return err
 		}
 		return volErr
 	}
@@ -1402,10 +1400,8 @@ func (s *Server) persistPlacementAffinity(ctx context.Context, key client.Object
 
 func (s *Server) handleProvisionFailure(ctx context.Context, accepted *acceptedCreate, callErr error) (error, bool) {
 	if volErr, ok := fastletVolumeStatusError(callErr); ok {
-		if fastletapi.CreateDispositionFromError(callErr) == fastletapi.CreateDispositionRejectedBeforeSideEffects {
-			if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
-				return err, false
-			}
+		if err := s.rollbackRejectedCreate(ctx, accepted, callErr); err != nil {
+			return err, false
 		}
 		return volErr, false
 	}
@@ -1466,8 +1462,12 @@ func (s *Server) reserveSandboxVolumes(ctx context.Context, sandbox *apiv1alpha2
 	if s.VolumeClaimTracker == nil || sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
 		return &VolumeClaimReservation{done: true}, nil
 	}
+	// Always reserve with an empty UID (pending token) until the full
+	// CreateSpecHash is verified by acceptCreateIntent/loadExistingCreateIntent,
+	// so a conflicting replay carrying a prior UID cannot overwrite or evict
+	// the live Sandbox's durable claim ownership.
 	return s.VolumeClaimTracker.Reserve(
-		ctx, sandbox.Namespace, sandbox.Name, sandbox.UID,
+		ctx, sandbox.Namespace, sandbox.Name, "",
 		sandbox.Annotations[assignment.AnnotationCreateSpecHash], sandbox.Spec.Volumes,
 	)
 }

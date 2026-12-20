@@ -2857,4 +2857,188 @@ func TestCreateSandboxVolumeRollbackOnCRCreateAndFastletFailures(t *testing.T) {
 		_, err = server.CreateSandbox(t.Context(), req2)
 		require.NoError(t, err)
 	})
+
+	t.Run("FailedNeedsCleanup volume errors roll back CR and release claims", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			fastletCode    fastletapi.FastletErrorCode
+			expectedCode   codes.Code
+			expectedReason string
+		}{
+			{
+				name:           "VolumeNotFound",
+				fastletCode:    fastletapi.ErrorVolumeNotFound,
+				expectedCode:   codes.NotFound,
+				expectedReason: fastpathv2.ReasonVolumeNotFound,
+			},
+			{
+				name:           "VolumeCapacityMismatch",
+				fastletCode:    fastletapi.ErrorVolumeCapacityMismatch,
+				expectedCode:   codes.InvalidArgument,
+				expectedReason: fastpathv2.ReasonVolumeCapacityMismatch,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server, k8sClient, _, fastlet := newV2Server(t)
+				fastlet.createFailure = &fastletapi.CreateCallError{
+					Disposition: fastletapi.CreateDispositionFailedNeedsCleanup,
+					Failure: &fastletapi.FastletError{
+						Code:    tc.fastletCode,
+						Message: "volume attach failed on second drive",
+					},
+				}
+
+				req1 := createRequest("sb-cleanup-" + strings.ToLower(tc.name))
+				req1.Volumes = []*fastpathv2.SandboxVolume{
+					testProtoVolume("ws-good", false),
+					testProtoVolume("ws-bad", false),
+				}
+				_, err := server.CreateSandbox(t.Context(), req1)
+				requireVolumeStatusError(t, err, tc.expectedCode, tc.expectedReason, "")
+
+				var deleting apiv1alpha2.Sandbox
+				require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: req1.RequestId}, &deleting))
+				require.NotNil(t, deleting.DeletionTimestamp, "FailedNeedsCleanup volume error must mark newly created CR for deletion")
+
+				fastlet.createFailure = nil
+				rec := &reconciler.SandboxReconciler{
+					Client:                    k8sClient,
+					Orchestrator:              server.Orchestrator,
+					OnSandboxFinalizerRemoved: server.VolumeClaimTracker.Release,
+				}
+				_, err = rec.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: req1.RequestId}})
+				require.NoError(t, err)
+
+				req2 := createRequest("sb-after-cleanup-" + strings.ToLower(tc.name))
+				req2.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-good", false)}
+				_, err = server.CreateSandbox(t.Context(), req2)
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("required affinity volume error with FailedNeedsCleanup rolls back CR and returns structured error", func(t *testing.T) {
+		server, k8sClient, registry, fastlet := newV2Server(t)
+		registry.candidates[0].Capabilities = []string{fastletapi.CapabilityRootfsBootCreate}
+		registry.fastlets[registry.candidates[0].ID] = registry.candidates[0]
+
+		var pool apiv1alpha2.SandboxPool
+		require.NoError(t, k8sClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+		pool.Spec.Runtime = apiv1alpha2.RuntimeFirecracker
+		pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(resource.MustParse("1"), resource.MustParse("4Gi"), resource.MustParse("1"), resource.MustParse("1"), 128)
+		require.NoError(t, k8sClient.Update(t.Context(), &pool))
+
+		snap := &apiv1alpha2.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "snap-pub-vol"},
+			Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "catalog-key"},
+			Status: apiv1alpha2.SandboxSnapshotStatus{
+				Phase:           apiv1alpha2.SandboxSnapshotPhasePublishing,
+				LocalConsumable: true,
+				Mode:            apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+				ManifestRef:     "s3://test/key/manifest.json",
+				ArtifactDigest:  fmt.Sprintf("%064x", 9),
+				Triggered:       &apiv1alpha2.SnapshotTrigger{FastletName: "fastlet-a", FastletPodUID: "pod-a"},
+				ResourceLimits:  &apiv1alpha2.SnapshotResourceLimits{CPU: "500m", Memory: "1Gi"},
+			},
+		}
+		require.NoError(t, k8sClient.Create(t.Context(), snap))
+
+		fastlet.createFailure = &fastletapi.CreateCallError{
+			Disposition: fastletapi.CreateDispositionFailedNeedsCleanup,
+			Failure: &fastletapi.FastletError{
+				Code:    fastletapi.ErrorVolumeNotFound,
+				Message: "missing volume claim",
+			},
+		}
+
+		req := &fastpathv2.CreateRootfsSandboxRequest{
+			Create: createRequest("sb-req-aff-vol"),
+			Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: "snap-pub-vol"},
+		}
+		req.Create.Image = "catalog-key"
+		req.Create.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-aff", false)}
+
+		_, err := server.CreateRootfsSandbox(t.Context(), req)
+		requireVolumeStatusError(t, err, codes.NotFound, fastpathv2.ReasonVolumeNotFound, "")
+
+		var deleting apiv1alpha2.Sandbox
+		require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "sb-req-aff-vol"}, &deleting))
+		require.NotNil(t, deleting.DeletionTimestamp)
+
+		fastlet.createFailure = nil
+		rec := &reconciler.SandboxReconciler{
+			Client:                    k8sClient,
+			Orchestrator:              server.Orchestrator,
+			OnSandboxFinalizerRemoved: server.VolumeClaimTracker.Release,
+		}
+		_, err = rec.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sb-req-aff-vol"}})
+		require.NoError(t, err)
+
+		nextReq := createRequest("sb-after-aff")
+		nextReq.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-aff", false)}
+		_, err = server.CreateSandbox(t.Context(), nextReq)
+		require.NoError(t, err)
+	})
+}
+
+func TestCreateRootfsSandboxConflictingReplayPreservesLiveRWOClaim(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	registry.candidates[0].Capabilities = []string{fastletapi.CapabilityRootfsBootCreate}
+	registry.fastlets[registry.candidates[0].ID] = registry.candidates[0]
+
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+	pool.Spec.Runtime = apiv1alpha2.RuntimeFirecracker
+	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(resource.MustParse("1"), resource.MustParse("4Gi"), resource.MustParse("1"), resource.MustParse("1"), 128)
+	require.NoError(t, k8sClient.Update(t.Context(), &pool))
+
+	snap := &apiv1alpha2.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "snap-rootfs-vol"},
+		Spec:       apiv1alpha2.SandboxSnapshotSpec{TemplateName: "catalog-key"},
+		Status: apiv1alpha2.SandboxSnapshotStatus{
+			Phase:          apiv1alpha2.SandboxSnapshotPhaseSucceeded,
+			Mode:           apiv1alpha2.SandboxSnapshotModeRootfsOnly,
+			ManifestRef:    "s3://test/key/manifest.json",
+			ArtifactDigest: fmt.Sprintf("%064x", 11),
+			ResourceLimits: &apiv1alpha2.SnapshotResourceLimits{CPU: "500m", Memory: "1Gi"},
+		},
+	}
+	require.NoError(t, k8sClient.Create(t.Context(), snap))
+
+	reqLive := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("sb-live"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: "snap-rootfs-vol"},
+	}
+	reqLive.Create.Image = "catalog-key"
+	reqLive.Create.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-live", false)}
+	liveResp, err := server.CreateRootfsSandbox(t.Context(), reqLive)
+	require.NoError(t, err)
+
+	// Valid idempotent replay succeeds without disrupting ws-live.
+	replayResp, err := server.CreateRootfsSandbox(t.Context(), reqLive)
+	require.NoError(t, err)
+	require.Equal(t, liveResp.Sandbox.Identity.Uid, replayResp.Sandbox.Identity.Uid)
+
+	// Conflicting replay with same RequestId/Source/Resources but different Volumes must fail with AlreadyExists
+	// and must NEVER evict or orphan ws-live from VolumeClaimTracker.
+	reqConflict := &fastpathv2.CreateRootfsSandboxRequest{
+		Create: createRequest("sb-live"),
+		Source: &fastpathv2.CreateRootfsSandboxRequest_SnapshotName{SnapshotName: "snap-rootfs-vol"},
+	}
+	reqConflict.Create.Image = "catalog-key"
+	reqConflict.Create.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-other", false)}
+	_, err = server.CreateRootfsSandbox(t.Context(), reqConflict)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+
+	// A second RWO writer on ws-live MUST still be blocked with ReasonVolumeInUse.
+	reqSecondWriter := createRequest("sb-second-writer")
+	reqSecondWriter.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-live", false)}
+	_, err = server.CreateSandbox(t.Context(), reqSecondWriter)
+	requireVolumeInUseError(t, err, "ws-live")
+
+	// ws-other must remain free (pending token was canceled cleanly).
+	reqOther := createRequest("sb-other-ok")
+	reqOther.Volumes = []*fastpathv2.SandboxVolume{testProtoVolume("ws-other", false)}
+	_, err = server.CreateSandbox(t.Context(), reqOther)
+	require.NoError(t, err)
 }

@@ -36,12 +36,12 @@ func testVolumeSpec(claimName string, readOnly bool) apiv1alpha2.SandboxVolumeSp
 	}
 }
 
-func requireVolumeInUseError(t *testing.T, err error, expectedClaim string) {
+func requireVolumeStatusError(t *testing.T, err error, expectedCode codes.Code, expectedReason, expectedClaim string) {
 	t.Helper()
 	require.Error(t, err)
 	st, ok := status.FromError(err)
 	require.True(t, ok, "expected gRPC status error, got %T: %v", err, err)
-	require.Equal(t, codes.AlreadyExists, st.Code())
+	require.Equal(t, expectedCode, st.Code())
 
 	var info *errdetails.ErrorInfo
 	for _, detail := range st.Details() {
@@ -52,10 +52,15 @@ func requireVolumeInUseError(t *testing.T, err error, expectedClaim string) {
 	}
 	require.NotNil(t, info, "expected errdetails.ErrorInfo detail on %v", err)
 	require.Equal(t, fastpathv2.ErrorDomainFastPath, info.Domain)
-	require.Equal(t, fastpathv2.ReasonVolumeInUse, info.Reason)
+	require.Equal(t, expectedReason, info.Reason)
 	if expectedClaim != "" {
 		require.Equal(t, expectedClaim, info.Metadata["claim_name"])
 	}
+}
+
+func requireVolumeInUseError(t *testing.T, err error, expectedClaim string) {
+	t.Helper()
+	requireVolumeStatusError(t, err, codes.AlreadyExists, fastpathv2.ReasonVolumeInUse, expectedClaim)
 }
 
 func TestVolumeClaimTrackerHydrateMixedStates(t *testing.T) {
@@ -538,4 +543,30 @@ func TestVolumeClaimTrackerConcurrentRaceStress(t *testing.T) {
 	finalRes, err := tracker.Reserve(t.Context(), "default", "sb-final", "uid-final", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("stress-claim", false)})
 	require.NoError(t, err)
 	finalRes.Cancel()
+}
+
+func TestVolumeClaimTrackerNonReentrantExistingUIDPreservesLiveClaim(t *testing.T) {
+	tracker := NewVolumeClaimTracker()
+	liveRes, err := tracker.Reserve(t.Context(), "default", "sb-live", "uid-live", "hash-live", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-live", false)})
+	require.NoError(t, err)
+	require.NotNil(t, liveRes)
+
+	// A non-reentrant Reserve reusing an already-tracked UID on a different claim must not overwrite or evict ws-live.
+	otherRes, err := tracker.Reserve(t.Context(), "default", "sb-live", "uid-live", "hash-other", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-other", false)})
+	require.NoError(t, err)
+	otherRes.Cancel()
+
+	// ws-live must still be held by uid-live, and ws-other must be released cleanly.
+	_, err = tracker.Reserve(t.Context(), "default", "sb-second", "uid-second", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-live", false)})
+	requireVolumeInUseError(t, err, "ws-live")
+
+	wsOtherFree, err := tracker.Reserve(t.Context(), "default", "sb-other", "uid-other", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-other", false)})
+	require.NoError(t, err)
+	wsOtherFree.Cancel()
+
+	// Releasing uid-live must still cleanly release ws-live (bySandbox[uid-live] was not corrupted).
+	tracker.Release("default", "sb-live", "uid-live")
+	wsLiveFree, err := tracker.Reserve(t.Context(), "default", "sb-third", "uid-third", "", []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-live", false)})
+	require.NoError(t, err)
+	wsLiveFree.Cancel()
 }
