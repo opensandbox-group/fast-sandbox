@@ -415,6 +415,29 @@ func TestMountVolumesNeedsRecoveryE2fsckExitCodes(t *testing.T) {
 			t.Fatalf("expected cumulative budget timeout + rollback, got err=%q open=%v fds=%v", out.Error, h.openFDs, h.service.volumes.fds)
 		}
 	})
+
+	t.Run("bounded_output_truncation", func(t *testing.T) {
+		h := newVolHarness(t)
+		h.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		dir := t.TempDir()
+		blob := filepath.Join(dir, "blob.txt")
+		if err := os.WriteFile(blob, bytes.Repeat([]byte("corrupt inode\n"), 1200), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := filepath.Join(dir, "e2fsck")
+		body := fmt.Sprintf("#!/bin/sh\ncat %q\ncat %q >&2\nexit 4\n", blob, blob)
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		h.env.e2fsckPaths = []string{script}
+		out := h.callMount([]VolumeSpec{{
+			FSUUID: uuid1, NeedsRecovery: true,
+			Mounts: []VolumeMountTarget{{MountPath: "/mnt/work"}},
+		}}, false)
+		if !strings.Contains(out.Error, "exit status 4") || !strings.Contains(out.Error, "...(truncated)") || len(out.Error) > maxE2fsckOutputBytes+256 {
+			t.Fatalf("unexpected bounded e2fsck error (len=%d): %q", len(out.Error), out.Error)
+		}
+	})
 }
 
 func TestMountVolumesTier1DetachAndQuiesceLifecycle(t *testing.T) {
