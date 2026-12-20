@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	clientgocache "k8s.io/client-go/tools/cache"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -27,7 +29,10 @@ const (
 	// a Releasing holder's finalizer cleanup before returning ReasonVolumeInUse.
 	DefaultVolumeReleaseWaitTimeout = 8 * time.Second
 
-	maxReleasedUIDTombstones = 4096
+	defaultAmbiguousProbeTimeout = 2 * time.Second
+	defaultAmbiguousPollInterval = 250 * time.Millisecond
+	maxAmbiguousPollInterval     = 2 * time.Second
+	maxReleasedUIDTombstones     = 4096
 )
 
 type claimKey struct {
@@ -80,7 +85,7 @@ func (e *claimEntry) empty() bool {
 type sandboxClaimRecord struct {
 	namespace   string
 	sandboxName string
-	claims      []claimKey
+	claims      []claimRequest
 }
 
 type pendingReservationRecord struct {
@@ -103,10 +108,21 @@ type claimRequest struct {
 //	Active -> Releasing -> Released
 //
 // so stale Informer events cannot regress a deleting or released Sandbox back
-// into Active ownership.
+// into Active ownership. In multi-replica FastPath deployments, each replica
+// stays synchronized via the Sandbox Informer; sub-millisecond cross-replica
+// races are fenced by Fastlet's data-plane volume lock seatbelt
+// (ErrorVolumeInUse -> rollbackRejectedCreate) per OSEP-0037 Section 5, with
+// shared control-plane ownership planned for Phase 2's first-class
+// SandboxVolume CRD.
 type VolumeClaimTracker struct {
 	// ReleaseWaitTimeout overrides DefaultVolumeReleaseWaitTimeout when > 0.
 	ReleaseWaitTimeout time.Duration
+	// ambiguousPollInterval overrides defaultAmbiguousPollInterval in tests.
+	ambiguousPollInterval time.Duration
+	// ambiguousProbeTimeout overrides defaultAmbiguousProbeTimeout in tests.
+	ambiguousProbeTimeout time.Duration
+
+	trackedCount atomic.Int64
 
 	mu            sync.Mutex
 	claims        map[claimKey]*claimEntry
@@ -116,6 +132,9 @@ type VolumeClaimTracker struct {
 	releasedUIDs  map[types.UID]struct{}
 	releasedOrder []types.UID
 	handlerReg    clientgocache.ResourceEventHandlerRegistration
+	lifeCtx       context.Context
+	closeOnce     sync.Once
+	closedCh      chan struct{}
 }
 
 // VolumeClaimReservation represents an in-flight Reserve call. Callers must
@@ -135,7 +154,22 @@ func NewVolumeClaimTracker() *VolumeClaimTracker {
 		bySandbox:    make(map[types.UID]sandboxClaimRecord),
 		pending:      make(map[uint64]pendingReservationRecord),
 		releasedUIDs: make(map[types.UID]struct{}),
+		closedCh:     make(chan struct{}),
 	}
+}
+
+// Close stops any background ambiguous-create reconciliation probes.
+func (t *VolumeClaimTracker) Close() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.initLocked()
+	closedCh := t.closedCh
+	t.mu.Unlock()
+	t.closeOnce.Do(func() {
+		close(closedCh)
+	})
 }
 
 func (t *VolumeClaimTracker) initLocked() {
@@ -150,6 +184,9 @@ func (t *VolumeClaimTracker) initLocked() {
 	}
 	if t.releasedUIDs == nil {
 		t.releasedUIDs = make(map[types.UID]struct{})
+	}
+	if t.closedCh == nil {
+		t.closedCh = make(chan struct{})
 	}
 }
 
@@ -216,6 +253,7 @@ func (t *VolumeClaimTracker) RegisterInformer(ctx context.Context, c ctrlcache.C
 	}
 	t.mu.Lock()
 	t.handlerReg = reg
+	t.lifeCtx = ctx
 	t.mu.Unlock()
 	return nil
 }
@@ -233,29 +271,43 @@ func sandboxFromEvent(obj any) *apiv1alpha2.Sandbox {
 
 // SyncSandbox reconciles one Sandbox CR's lifecycle state into the tracker.
 func (t *VolumeClaimTracker) SyncSandbox(sandbox *apiv1alpha2.Sandbox) {
-	if t == nil || sandbox == nil || len(sandbox.Spec.Volumes) == 0 || sandbox.UID == "" {
+	if t == nil || sandbox == nil || sandbox.UID == "" {
 		return
 	}
+	if len(sandbox.Spec.Volumes) == 0 {
+		if t.trackedCount.Load() == 0 {
+			return
+		}
+		t.mu.Lock()
+		_, tracked := t.bySandbox[sandbox.UID]
+		t.mu.Unlock()
+		if !tracked {
+			return
+		}
+	}
 	hasFinalizer := slices.Contains(sandbox.Finalizers, assignment.CleanupFinalizer)
+	specHash := sandbox.Annotations[assignment.AnnotationCreateSpecHash]
 	if sandbox.DeletionTimestamp != nil {
 		if hasFinalizer {
 			t.MarkReleasing(sandbox)
 		} else {
 			t.Release(sandbox.Namespace, sandbox.Name, sandbox.UID)
 		}
+		t.absorbMatchingPending(sandbox.Namespace, sandbox.Name, specHash)
 		return
 	}
 	if isTerminalSandboxState(sandbox.Status.Runtime.State) && !hasFinalizer {
 		t.Release(sandbox.Namespace, sandbox.Name, sandbox.UID)
+		t.absorbMatchingPending(sandbox.Namespace, sandbox.Name, specHash)
 		return
 	}
 
 	reqs := buildClaimRequests(sandbox.Namespace, sandbox.Spec.Volumes)
-	specHash := sandbox.Annotations[assignment.AnnotationCreateSpecHash]
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.initLocked()
+	t.removeMatchingPendingLocked(sandbox.Namespace, sandbox.Name, specHash)
 	if _, released := t.releasedUIDs[sandbox.UID]; released {
 		return
 	}
@@ -501,18 +553,160 @@ func (r *VolumeClaimReservation) Cancel() {
 	}
 }
 
+// RetainAmbiguous keeps a pending reservation active after an ambiguous
+// Kubernetes Create failure (such as a lost response or expired caller
+// context) until a detached read-back or Informer update confirms whether the
+// Sandbox CR was persisted.
+func (r *VolumeClaimReservation) RetainAmbiguous(reader client.Reader, sandbox *apiv1alpha2.Sandbox) {
+	if r == nil || r.tracker == nil || sandbox == nil {
+		return
+	}
+	t := r.tracker
+	t.mu.Lock()
+	t.initLocked()
+	if r.done || r.token == 0 {
+		t.mu.Unlock()
+		return
+	}
+	token := r.token
+	if _, active := t.pending[token]; !active {
+		r.done = true
+		t.mu.Unlock()
+		return
+	}
+	// Detach from caller's defer Cancel() so the pending hold stays in place
+	// until reconciliation proves non-persistence or promotes the durable UID.
+	r.done = true
+	lifeCtx := t.lifeCtx
+	closedCh := t.closedCh
+	t.mu.Unlock()
+
+	if reader == nil {
+		return
+	}
+	key := client.ObjectKeyFromObject(sandbox)
+	requestID := sandbox.Annotations[assignment.AnnotationRequestID]
+	specHash := sandbox.Annotations[assignment.AnnotationCreateSpecHash]
+	if t.probeAmbiguousCreateOnce(reader, token, key, requestID, specHash) {
+		return
+	}
+	go t.reconcileAmbiguousCreateLoop(lifeCtx, closedCh, reader, token, key, requestID, specHash)
+}
+
+func (t *VolumeClaimTracker) probeAmbiguousCreateOnce(
+	reader client.Reader,
+	token uint64,
+	key client.ObjectKey,
+	requestID, specHash string,
+) bool {
+	t.mu.Lock()
+	_, stillPending := t.pending[token]
+	t.mu.Unlock()
+	if !stillPending {
+		return true
+	}
+
+	probeTimeout := t.ambiguousProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = defaultAmbiguousProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+
+	var existing apiv1alpha2.Sandbox
+	err := reader.Get(probeCtx, key, &existing)
+	if apierrors.IsNotFound(err) {
+		t.mu.Lock()
+		t.removePendingLocked(token)
+		t.mu.Unlock()
+		return true
+	}
+	if err != nil {
+		return false
+	}
+
+	sameIntent := existing.Annotations[assignment.AnnotationRequestID] == requestID &&
+		existing.Annotations[assignment.AnnotationCreateSpecHash] == specHash
+	if sameIntent {
+		t.SyncSandbox(&existing)
+	}
+	t.mu.Lock()
+	t.removePendingLocked(token)
+	t.mu.Unlock()
+	return true
+}
+
+func (t *VolumeClaimTracker) reconcileAmbiguousCreateLoop(
+	lifeCtx context.Context,
+	closedCh <-chan struct{},
+	reader client.Reader,
+	token uint64,
+	key client.ObjectKey,
+	requestID, specHash string,
+) {
+	interval := t.ambiguousPollInterval
+	if interval <= 0 {
+		interval = defaultAmbiguousPollInterval
+	}
+	var lifeDone <-chan struct{}
+	if lifeCtx != nil {
+		lifeDone = lifeCtx.Done()
+	}
+
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-closedCh:
+			return
+		case <-lifeDone:
+			return
+		case <-timer.C:
+			if t.probeAmbiguousCreateOnce(reader, token, key, requestID, specHash) {
+				return
+			}
+			if interval < maxAmbiguousPollInterval {
+				interval *= 2
+				if interval > maxAmbiguousPollInterval {
+					interval = maxAmbiguousPollInterval
+				}
+			}
+			timer.Reset(interval)
+		}
+	}
+}
+
+func (t *VolumeClaimTracker) absorbMatchingPending(namespace, sandboxName, specHash string) {
+	if specHash == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.removeMatchingPendingLocked(namespace, sandboxName, specHash)
+}
+
+func (t *VolumeClaimTracker) removeMatchingPendingLocked(namespace, sandboxName, specHash string) {
+	if specHash == "" || len(t.pending) == 0 {
+		return
+	}
+	for token, rec := range t.pending {
+		if rec.namespace == namespace && rec.sandboxName == sandboxName && rec.specHash == specHash {
+			t.removePendingLocked(token)
+		}
+	}
+}
+
 // MarkReleasing transitions a Sandbox's tracked claims from Active to
 // Releasing without blocking DeleteSandbox RPC latency. If the Sandbox does
 // not carry assignment.CleanupFinalizer, its claims are released immediately.
 func (t *VolumeClaimTracker) MarkReleasing(sandbox *apiv1alpha2.Sandbox) {
-	if t == nil || sandbox == nil || len(sandbox.Spec.Volumes) == 0 || sandbox.UID == "" {
+	if t == nil || sandbox == nil || sandbox.UID == "" {
 		return
 	}
 	if !slices.Contains(sandbox.Finalizers, assignment.CleanupFinalizer) {
 		t.Release(sandbox.Namespace, sandbox.Name, sandbox.UID)
 		return
 	}
-	reqs := buildClaimRequests(sandbox.Namespace, sandbox.Spec.Volumes)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -521,9 +715,20 @@ func (t *VolumeClaimTracker) MarkReleasing(sandbox *apiv1alpha2.Sandbox) {
 		return
 	}
 
-	keys := make([]claimKey, 0, len(reqs))
+	// Preserve the originally tracked claim set if this UID is already known
+	// so an out-of-band spec.volumes mutation cannot orphan existing claim holds.
+	var reqs []claimRequest
+	if existing, tracked := t.bySandbox[sandbox.UID]; tracked {
+		reqs = existing.claims
+	} else {
+		reqs = buildClaimRequests(sandbox.Namespace, sandbox.Spec.Volumes)
+	}
+	if len(reqs) == 0 {
+		return
+	}
+
+	_, wasTracked := t.bySandbox[sandbox.UID]
 	for _, req := range reqs {
-		keys = append(keys, req.key)
 		entry := t.ensureEntryLocked(req.key)
 		delete(entry.active, sandbox.UID)
 		if _, alreadyReleasing := entry.releasing[sandbox.UID]; !alreadyReleasing {
@@ -539,7 +744,10 @@ func (t *VolumeClaimTracker) MarkReleasing(sandbox *apiv1alpha2.Sandbox) {
 	t.bySandbox[sandbox.UID] = sandboxClaimRecord{
 		namespace:   sandbox.Namespace,
 		sandboxName: sandbox.Name,
-		claims:      keys,
+		claims:      reqs,
+	}
+	if !wasTracked {
+		t.trackedCount.Add(1)
 	}
 }
 
@@ -564,8 +772,9 @@ func (t *VolumeClaimTracker) releaseLocked(sandboxUID types.UID, recordTombstone
 		return
 	}
 	delete(t.bySandbox, sandboxUID)
-	for _, key := range rec.claims {
-		entry := t.claims[key]
+	t.trackedCount.Add(-1)
+	for _, req := range rec.claims {
+		entry := t.claims[req.key]
 		if entry == nil {
 			continue
 		}
@@ -575,7 +784,7 @@ func (t *VolumeClaimTracker) releaseLocked(sandboxUID types.UID, recordTombstone
 			close(rel.done)
 		}
 		if entry.empty() {
-			delete(t.claims, key)
+			delete(t.claims, req.key)
 		}
 	}
 }
@@ -604,14 +813,34 @@ func (t *VolumeClaimTracker) upsertActiveLocked(
 	specHash string,
 	reqs []claimRequest,
 ) {
-	keys := make([]claimKey, 0, len(reqs))
-	for _, req := range reqs {
-		keys = append(keys, req.key)
-		entry := t.ensureEntryLocked(req.key)
-		existing := entry.active[sandboxUID]
-		if specHash == "" {
-			specHash = existing.specHash
+	// spec.volumes is immutable after Sandbox creation. If this UID is already
+	// tracked, preserve its original claim set rather than replacing bySandbox
+	// and orphaning previously held claims on out-of-band updates.
+	if existingRec, tracked := t.bySandbox[sandboxUID]; tracked {
+		for _, req := range existingRec.claims {
+			entry := t.ensureEntryLocked(req.key)
+			holder, ok := entry.active[sandboxUID]
+			if !ok {
+				holder = activeClaimHolder{
+					namespace:   existingRec.namespace,
+					sandboxName: existingRec.sandboxName,
+					uid:         sandboxUID,
+					readOnly:    req.readOnly,
+				}
+			}
+			if holder.specHash == "" && specHash != "" {
+				holder.specHash = specHash
+			}
+			entry.active[sandboxUID] = holder
 		}
+		return
+	}
+	if len(reqs) == 0 {
+		return
+	}
+	stored := append([]claimRequest(nil), reqs...)
+	for _, req := range stored {
+		entry := t.ensureEntryLocked(req.key)
 		entry.active[sandboxUID] = activeClaimHolder{
 			namespace:   namespace,
 			sandboxName: sandboxName,
@@ -623,8 +852,9 @@ func (t *VolumeClaimTracker) upsertActiveLocked(
 	t.bySandbox[sandboxUID] = sandboxClaimRecord{
 		namespace:   namespace,
 		sandboxName: sandboxName,
-		claims:      keys,
+		claims:      stored,
 	}
+	t.trackedCount.Add(1)
 }
 
 func (t *VolumeClaimTracker) isReleasingLocked(sandboxUID types.UID) bool {
@@ -632,8 +862,8 @@ func (t *VolumeClaimTracker) isReleasingLocked(sandboxUID types.UID) bool {
 	if !ok {
 		return false
 	}
-	for _, key := range rec.claims {
-		entry := t.claims[key]
+	for _, req := range rec.claims {
+		entry := t.claims[req.key]
 		if entry != nil {
 			if _, releasing := entry.releasing[sandboxUID]; releasing {
 				return true

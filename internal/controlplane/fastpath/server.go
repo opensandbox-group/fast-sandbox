@@ -236,11 +236,10 @@ func (s *Server) createSandbox(ctx context.Context, request *fastpathv2.CreateSa
 			Sandbox: s.sandboxInfoFromFastlet(accepted.sandbox, observed), Generation: accepted.sandbox.Generation, Completion: completion.api,
 		}, nil
 	}
-	accepted, err := s.acceptCreateIntent(ctx, plan.planned)
+	accepted, err := s.acceptCreateIntent(ctx, plan.planned, volumeReservation)
 	if err != nil {
 		return nil, err
 	}
-	volumeReservation.Commit(accepted.sandbox)
 	if accepted.created {
 		acceptedPath = "crd"
 	} else {
@@ -957,21 +956,42 @@ func (s *Server) selectFastletsForPool(ctx context.Context, orchestrator *orches
 	return rankedFastlets, envelope, nil
 }
 
-func (s *Server) acceptCreateIntent(ctx context.Context, plan plannedCreate) (*acceptedCreate, error) {
+func (s *Server) acceptCreateIntent(ctx context.Context, plan plannedCreate, volumeReservation *VolumeClaimReservation) (*acceptedCreate, error) {
 	crdContext, finishCRDCreate := startCreateStage(ctx, "crd_create")
 	createErr := s.K8sClient.Create(crdContext, plan.sandbox)
 	finishCRDCreate(createErr)
 	if createErr == nil {
-		return &acceptedCreate{sandbox: plan.sandbox, candidates: plan.candidates, assignment: plan.assignment, parameters: plan.parameters, affinity: plan.affinity, poolRuntime: plan.poolRuntime, created: true}, nil
+		accepted := &acceptedCreate{sandbox: plan.sandbox, candidates: plan.candidates, assignment: plan.assignment, parameters: plan.parameters, affinity: plan.affinity, poolRuntime: plan.poolRuntime, created: true}
+		volumeReservation.Commit(accepted.sandbox)
+		return accepted, nil
 	}
 	accepted, found, err := s.loadExistingCreateIntent(ctx, plan)
 	if err != nil {
+		// If the CR already existed (found == true), this call did not persist
+		// a new object; otherwise a failed read-back after a non-definitive
+		// Create error leaves persistence ambiguous.
+		if !found && !isDefinitiveCreateRejection(createErr) {
+			volumeReservation.RetainAmbiguous(s.K8sClient, plan.sandbox)
+		}
 		return nil, err
 	}
 	if found {
+		volumeReservation.Commit(accepted.sandbox)
 		return accepted, nil
 	}
 	return nil, grpcKubernetesError(createErr)
+}
+
+func isDefinitiveCreateRejection(err error) bool {
+	return apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) ||
+		apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) ||
+		apierrors.IsNotFound(err) ||
+		apierrors.IsMethodNotSupported(err) ||
+		apierrors.IsRequestEntityTooLargeError(err) ||
+		apierrors.IsUnsupportedMediaType(err) ||
+		apierrors.IsNotAcceptable(err)
 }
 
 func (s *Server) loadExistingCreateIntent(ctx context.Context, plan plannedCreate) (accepted *acceptedCreate, found bool, err error) {
