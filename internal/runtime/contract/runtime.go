@@ -163,6 +163,10 @@ type SnapshotInput struct {
 	// locally consumable or durably published must still resume the source VM
 	// as part of rollback. Only valid with Full snapshots.
 	KeepPaused bool
+	// Optimize requests best-effort pre-pause checkpoint optimization for Full
+	// Checkpoint snapshots. Ignored by runtimes or templates that do not
+	// support it.
+	Optimize bool
 }
 
 // Snapshotter is the optional runtime extension for snapshotting a running

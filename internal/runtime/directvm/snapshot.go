@@ -365,6 +365,7 @@ func (c *Coordinator) captureAndStage(
 		StagingDir:       stagingDir,
 		Volumes:          clonePersistedVolumes(record.Volumes),
 		KeepPaused:       input.KeepPaused,
+		Optimize:         input.Optimize,
 	}
 	if mode == fastletapi.SnapshotModeRootfsOnly {
 		diskRef := disk.Ref

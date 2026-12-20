@@ -21,6 +21,11 @@ const (
 	defaultRequestDeadline        = 5 * time.Second
 	mountVolumesRequestDeadline   = 30 * time.Second
 	quiesceVolumesRequestDeadline = 15 * time.Second
+	maxVolumeFreezeLease          = time.Minute
+	// Leave headroom inside quiesceVolumesRequestDeadline so a barrier timeout
+	// encodes its structured JSON error before the socket deadline expires.
+	defaultOptimizeBarrierTimeout = quiesceVolumesRequestDeadline - 2*time.Second
+	defaultOptimizeStepBudget     = 1500 * time.Millisecond
 
 	methodCapabilities   = "capabilities"
 	methodFreeze         = "freeze"
@@ -29,6 +34,7 @@ const (
 	methodSetTime        = "settime"
 	methodMountVolumes   = "mount_volumes"
 	methodQuiesceVolumes = "quiesce_volumes"
+	methodOptimizePause  = "optimize_pause"
 )
 
 type VolumeMountTarget struct {
@@ -60,6 +66,28 @@ type VolumeQuiesceResult struct {
 	VolumeRecoveryRequired bool
 }
 
+// PauseOptimizeOptions selects guest-side pre-pause reclamation steps.
+// When omitted on the wire (nil), the guest helper defaults to DropCaches and
+// CompactMemory so Phase 1 callers can omit unknown fields for legacy helper
+// compatibility.
+type PauseOptimizeOptions struct {
+	DropCaches    bool `json:"dropCaches,omitempty"`
+	CompactMemory bool `json:"compactMemory,omitempty"`
+	// TrimRootfs is reserved for Phase 2 rootfs trimming (ignored in Phase 1).
+	TrimRootfs bool `json:"trimRootfs,omitempty"`
+}
+
+// GuestMemoryStats captures selected /proc/meminfo counters in KiB before and
+// after optimize_pause so the host can guide Free Page Reporting wait loops.
+type GuestMemoryStats struct {
+	MemTotalKiB  uint64 `json:"memTotalKiB,omitempty"`
+	MemFreeKiB   uint64 `json:"memFreeKiB,omitempty"`
+	CachedKiB    uint64 `json:"cachedKiB,omitempty"`
+	AnonPagesKiB uint64 `json:"anonPagesKiB,omitempty"`
+	SlabKiB      uint64 `json:"slabKiB,omitempty"`
+	SReclaimKiB  uint64 `json:"sReclaimableKiB,omitempty"`
+}
+
 // Request is a single-line JSON record on a stream authenticated as the host.
 // Capabilities discovers the agent epoch; other operations must echo that
 // epoch. Freeze-family methods additionally fence on generation and
@@ -72,10 +100,11 @@ type Request struct {
 	OperationID string `json:"operationId,omitempty"`
 	LeaseMillis int64  `json:"leaseMillis,omitempty"`
 	// TimeUnixNano carries the host CLOCK_REALTIME reading for settime.
-	TimeUnixNano            int64               `json:"timeUnixNano,omitempty"`
-	Volumes                 []VolumeSpec        `json:"volumes,omitempty"`
-	ExpectEntrypointRestart bool                `json:"expectEntrypointRestart,omitempty"`
-	QuiesceAction           VolumeQuiesceAction `json:"quiesceAction,omitempty"`
+	TimeUnixNano            int64                 `json:"timeUnixNano,omitempty"`
+	Volumes                 []VolumeSpec          `json:"volumes,omitempty"`
+	ExpectEntrypointRestart bool                  `json:"expectEntrypointRestart,omitempty"`
+	QuiesceAction           VolumeQuiesceAction   `json:"quiesceAction,omitempty"`
+	Optimize                *PauseOptimizeOptions `json:"optimize,omitempty"`
 }
 type Response struct {
 	HelperVersion  string `json:"helperVersion,omitempty"`
@@ -98,19 +127,27 @@ type Response struct {
 	// VolumeRecoveryRequired reports that at least one writable volume fell back
 	// to FIFREEZE + MNT_DETACH without a resolved fsUuid, requiring all attached
 	// RWO volumes to be flagged for recovery.
-	VolumeRecoveryRequired bool `json:"volumeRecoveryRequired,omitempty"`
+	VolumeRecoveryRequired bool              `json:"volumeRecoveryRequired,omitempty"`
+	MemoryBefore           *GuestMemoryStats `json:"memoryBefore,omitempty"`
+	MemoryAfter            *GuestMemoryStats `json:"memoryAfter,omitempty"`
 }
 
 // Service binds each generation to a unique operation ID.
 // Callers provide transport authentication, source incarnation fencing, and restart reconciliation.
 type Service struct {
-	helperVersion string
-	mu            sync.Mutex
-	manager       *Manager
-	epoch         string
-	generation    uint64
-	operationID   string
-	volumes       *volumeState
+	helperVersion          string
+	mu                     sync.Mutex
+	manager                *Manager
+	epoch                  string
+	generation             uint64
+	operationID            string
+	volumes                *volumeState
+	optimizeMu             sync.Mutex
+	optimizeDone           chan struct{}
+	freezePending          int
+	optimizePauseFn        func(PauseOptimizeOptions, time.Time) (*GuestMemoryStats, *GuestMemoryStats, error)
+	optimizeStepBudget     time.Duration
+	optimizeBarrierTimeout time.Duration
 }
 
 func NewService(manager *Manager) (*Service, error) {
@@ -126,10 +163,13 @@ func NewService(manager *Manager) (*Service, error) {
 		return nil, err
 	}
 	return &Service{
-		manager:       manager,
-		epoch:         hex.EncodeToString(nonce[:]),
-		helperVersion: version,
-		volumes:       newVolumeState(),
+		manager:                manager,
+		epoch:                  hex.EncodeToString(nonce[:]),
+		helperVersion:          version,
+		volumes:                newVolumeState(),
+		optimizePauseFn:        runOptimizePause,
+		optimizeStepBudget:     defaultOptimizeStepBudget,
+		optimizeBarrierTimeout: defaultOptimizeBarrierTimeout,
 	}, nil
 }
 
@@ -166,12 +206,22 @@ var helperExecutableVersion = sync.OnceValues(func() (string, error) {
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
 })
 
-func (s *Service) Handle(r Request) Response {
-	s.mu.Lock()
-	out := Response{HelperVersion: s.helperVersion, Protocol: Protocol, Epoch: s.epoch, Generation: s.generation, MaxLeaseMillis: s.manager.maxLease.Milliseconds()}
+func (s *Service) baseResponse(generation uint64) Response {
+	out := Response{HelperVersion: s.helperVersion, Protocol: Protocol, Epoch: s.epoch, Generation: generation, MaxLeaseMillis: s.manager.maxLease.Milliseconds()}
 	if identity, ok := s.manager.fs.(interface{ ProtectionIdentity() (string, string) }); ok {
 		out.ProtectedMount, out.Filesystem = identity.ProtectionIdentity()
 	}
+	return out
+}
+
+func (s *Service) Handle(r Request) Response {
+	// Dispatch optimize_pause before acquiring s.mu so slow syncfs/compaction
+	// never blocks capabilities/status/thaw or races with freeze generation.
+	if r.Protocol == Protocol && r.Method == methodOptimizePause {
+		return s.handleOptimizePauseRequest(r)
+	}
+	s.mu.Lock()
+	out := s.baseResponse(s.generation)
 	fail := func(message string) Response { out.Error = message; return out }
 	if r.Protocol != Protocol {
 		s.mu.Unlock()
@@ -221,6 +271,10 @@ func (s *Service) Handle(r Request) Response {
 	if !stateMachineMethod(r.Method) {
 		return fail("unknown method")
 	}
+	return s.handleStateMachineLocked(r, out, fail)
+}
+
+func (s *Service) handleStateMachineLocked(r Request, out Response, fail func(string) Response) Response {
 	if r.Generation == 0 || r.OperationID == "" || len(r.OperationID) > 128 {
 		return fail("generation and operation ID required")
 	}
@@ -330,20 +384,110 @@ func extendRequestDeadline(method string, reader io.Reader, writer io.Writer) er
 }
 
 func (s *Service) handleMountVolumes(r Request) error {
-	if r.Generation != 0 || r.OperationID != "" || r.LeaseMillis != 0 || r.TimeUnixNano != 0 || r.QuiesceAction != "" {
+	if r.Generation != 0 || r.OperationID != "" || r.LeaseMillis != 0 || r.TimeUnixNano != 0 || r.QuiesceAction != "" || r.Optimize != nil {
 		return errors.New("unexpected fields on mount_volumes request")
 	}
 	return s.volumes.mountVolumes(r.Volumes, r.ExpectEntrypointRestart)
 }
 
 func (s *Service) handleQuiesceVolumes(r Request) (VolumeQuiesceResult, error) {
-	if r.Generation != 0 || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart || len(r.OperationID) > 128 {
+	if r.Generation != 0 || r.TimeUnixNano != 0 || len(r.Volumes) != 0 || r.ExpectEntrypointRestart || len(r.OperationID) > 128 || r.Optimize != nil {
 		return VolumeQuiesceResult{}, errors.New("unexpected fields on quiesce_volumes request")
 	}
 	if r.QuiesceAction == VolumeQuiesceUnmount && r.OperationID != "" {
 		return VolumeQuiesceResult{}, errors.New("operationId only allowed on freeze/thaw")
 	}
+	if r.QuiesceAction == VolumeQuiesceFreeze {
+		if r.LeaseMillis < 0 || r.LeaseMillis > maxVolumeFreezeLease.Milliseconds() {
+			return VolumeQuiesceResult{}, errors.New("invalid lease")
+		}
+		if err := s.beginVolumeFreezeBarrier(); err != nil {
+			return VolumeQuiesceResult{}, err
+		}
+		defer s.endVolumeFreezeBarrier()
+	}
 	return s.volumes.quiesceVolumes(r.QuiesceAction, r.LeaseMillis, r.OperationID)
+}
+
+func (s *Service) handleOptimizePauseRequest(r Request) Response {
+	// Read only immutable Service fields and leave Generation zero so concurrent
+	// freeze state transitions do not race under -race.
+	out := s.baseResponse(0)
+	fail := func(message string) Response { out.Error = message; return out }
+	if r.Epoch != s.epoch {
+		return fail("agent epoch mismatch")
+	}
+	if r.Generation != 0 || r.OperationID != "" || r.LeaseMillis != 0 || r.TimeUnixNano != 0 ||
+		len(r.Volumes) != 0 || r.ExpectEntrypointRestart || r.QuiesceAction != "" {
+		return fail("unexpected fields on optimize_pause request")
+	}
+	s.optimizeMu.Lock()
+	if s.optimizeDone != nil {
+		s.optimizeMu.Unlock()
+		return fail("optimize already in progress")
+	}
+	if s.freezePending > 0 || (s.volumes != nil && s.volumes.hasFrozenVolumes()) {
+		s.optimizeMu.Unlock()
+		return fail("volumes are freezing or frozen")
+	}
+	done := make(chan struct{})
+	s.optimizeDone = done
+	s.optimizeMu.Unlock()
+	defer func() {
+		s.optimizeMu.Lock()
+		s.optimizeDone = nil
+		close(done)
+		s.optimizeMu.Unlock()
+	}()
+
+	opts := PauseOptimizeOptions{DropCaches: true, CompactMemory: true}
+	if r.Optimize != nil {
+		opts = *r.Optimize
+	}
+	fn := s.optimizePauseFn
+	if fn == nil {
+		fn = runOptimizePause
+	}
+	budget := s.optimizeStepBudget
+	if budget <= 0 {
+		budget = defaultOptimizeStepBudget
+	}
+	before, after, err := fn(opts, time.Now().Add(budget))
+	out.MemoryBefore = before
+	out.MemoryAfter = after
+	if err != nil {
+		return fail(err.Error())
+	}
+	return out
+}
+
+func (s *Service) beginVolumeFreezeBarrier() error {
+	s.optimizeMu.Lock()
+	s.freezePending++
+	done := s.optimizeDone
+	s.optimizeMu.Unlock()
+	if done == nil {
+		return nil
+	}
+	timeout := s.optimizeBarrierTimeout
+	if timeout <= 0 {
+		timeout = defaultOptimizeBarrierTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		s.endVolumeFreezeBarrier()
+		return errors.New("timed out waiting for in-flight optimize_pause to complete")
+	}
+}
+
+func (s *Service) endVolumeFreezeBarrier() {
+	s.optimizeMu.Lock()
+	s.freezePending--
+	s.optimizeMu.Unlock()
 }
 
 // stateMachineMethod is the single classifier for the freeze-family methods

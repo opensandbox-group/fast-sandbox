@@ -368,3 +368,98 @@ func TestLoweredMaxPausedRetentionCapsPersistedPauseDeadlines(t *testing.T) {
 		require.True(t, Expired(sb, wantCap, lowered))
 	}
 }
+
+func TestPauseRecordOptimizeSingleUseLifecycle(t *testing.T) {
+	now := time.Date(2026, time.December, 20, 10, 0, 0, 0, time.UTC)
+	cfg := DefaultRetentionConfig()
+
+	newRunning := func() *apiv1alpha2.Sandbox {
+		return &apiv1alpha2.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sb-opt", UID: types.UID("uid-opt"), ResourceVersion: "1", Generation: 2},
+			Spec:       apiv1alpha2.SandboxSpec{State: apiv1alpha2.SandboxStateRunning},
+		}
+	}
+
+	// AcceptPauseWithOptions persists Optimize=true; replay preserves it without mutating.
+	sb := newRunning()
+	rec, err := AcceptPauseWithOptions(sb, "pause-opt-1", now, cfg, PauseOptions{Optimize: true})
+	require.NoError(t, err)
+	require.True(t, rec.Optimize)
+
+	readBack, err := ReadPause(sb)
+	require.NoError(t, err)
+	require.NotNil(t, readBack)
+	require.True(t, readBack.Optimize)
+
+	replayed, err := AcceptPauseWithOptions(sb, "pause-opt-2", now.Add(time.Second), cfg, PauseOptions{Optimize: false})
+	require.NoError(t, err)
+	require.True(t, replayed.Optimize, "idempotent replay while already Paused must preserve original PauseRecord")
+
+	// Default AcceptPause (used by declarative CR pause) leaves Optimize=false.
+	declSB := newRunning()
+	declRec, err := AcceptPause(declSB, "", now, cfg)
+	require.NoError(t, err)
+	require.False(t, declRec.Optimize)
+
+	// Legacy PauseRecord JSON lacking "optimize" unmarshals with Optimize=false.
+	legacySB := newRunning()
+	legacySB.Annotations = map[string]string{
+		AnnotationPause: `{"id":"uid-opt/1/2","preGeneration":2,"acceptedAt":"2026-12-20T10:00:00.000000Z"}`,
+	}
+	legacyRec, err := ReadPause(legacySB)
+	require.NoError(t, err)
+	require.NotNil(t, legacyRec)
+	require.False(t, legacyRec.Optimize)
+
+	// Every lifecycle exit path clears AnnotationPause and therefore Optimize.
+	exitPaths := []struct {
+		name  string
+		apply func(s *apiv1alpha2.Sandbox)
+	}{
+		{
+			name: "accept_resume",
+			apply: func(s *apiv1alpha2.Sandbox) {
+				s.Status.Runtime.Checkpoint = &apiv1alpha2.CheckpointStatus{CheckpointID: "ckpt-1"}
+				p, readErr := ReadPause(s)
+				require.NoError(t, readErr)
+				dl := metav1.NewTime(now.Add(30 * time.Minute))
+				require.NoError(t, AcceptResume(s, p, "resume-1", nil, &dl))
+			},
+		},
+		{
+			name: "cancel_pre_release_pause",
+			apply: func(s *apiv1alpha2.Sandbox) {
+				CancelPreReleasePause(s)
+			},
+		},
+		{
+			name: "apply_pause_rollback",
+			apply: func(s *apiv1alpha2.Sandbox) {
+				ApplyPauseRollback(s, now.Add(time.Minute), cfg, false)
+			},
+		},
+		{
+			name: "clear_pause_expiration",
+			apply: func(s *apiv1alpha2.Sandbox) {
+				ClearPause(s)
+			},
+		},
+		{
+			name: "clear_reset_revision",
+			apply: func(s *apiv1alpha2.Sandbox) {
+				Clear(s)
+			},
+		},
+	}
+	for _, tc := range exitPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRunning()
+			_, pErr := AcceptPauseWithOptions(s, "req-"+tc.name, now, cfg, PauseOptions{Optimize: true})
+			require.NoError(t, pErr)
+			tc.apply(s)
+			after, readErr := ReadPause(s)
+			require.NoError(t, readErr)
+			require.Nil(t, after, "exit path %s must clear PauseRecord", tc.name)
+		})
+	}
+}

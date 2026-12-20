@@ -811,6 +811,9 @@ type SnapshotSpec struct {
 	// artifact-store index key. OCI templates use SnapshotID instead and need
 	// no name index. Must be empty for Checkpoint.
 	TemplateName string `json:"templateName,omitempty"`
+	// Optimize requests best-effort pre-pause checkpoint optimization (e.g.
+	// guest page-cache reclamation + FPR wait) for Full Checkpoint snapshots.
+	Optimize bool `json:"optimize,omitempty"`
 }
 
 // SnapshotStatus is the Fastlet observation of one snapshot task. Reason

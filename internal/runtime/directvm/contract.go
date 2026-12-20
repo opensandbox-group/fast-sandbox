@@ -294,6 +294,9 @@ type CaptureSpec struct {
 	// successful Full dump instead of resuming it immediately. Capture must
 	// still resume the source VM on any error it returns.
 	KeepPaused bool
+	// Optimize requests best-effort pre-pause checkpoint optimization before
+	// pausing the VM on Full Checkpoint captures.
+	Optimize bool
 }
 
 // ArtifactStore resolves boot sources, manages durable boot preparation and

@@ -100,6 +100,7 @@ type VMMEngineConfig struct {
 	ProbeRemoteBlobs       func(ctx context.Context, repository string, blobs []oci.Descriptor) (bool, error)
 	WriteVMMetadataPayload func(file *os.File, payload []byte) error
 	RootfsCaptureHooks     *rootfsCaptureHooks
+	PauseOptimizeHooks     *pauseOptimizeHooks
 }
 
 type trackedVM struct {
@@ -1081,7 +1082,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
 
-	tracked, _ := e.getTracked(sandboxID)
+	tracked, hasTracked := e.getTracked(sandboxID)
 	binaryPath, jailerPath := e.resolveVMMPaths(state, tracked)
 	binaryName := filepath.Base(binaryPath)
 	jailed := jailerPath != ""
@@ -1141,6 +1142,14 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 			_ = os.RemoveAll(plan.staging)
 			return directvm.BootArtifact{}, capErr
 		}
+	}
+
+	// Best-effort pre-pause optimization runs strictly after capacity admission
+	// (preserving zero-side-effect ErrInsufficientStorage rejection) and strictly
+	// before dumpFullSnapshotWindow (avoiding spill-slot pinning and running
+	// ahead of any OSEP-0037 quiesce_volumes(freeze) call).
+	if spec.Optimize && kind == fastletapi.SnapshotKindCheckpoint && fastletapi.NormalizeSnapshotMode(spec.Mode) == fastletapi.SnapshotModeFull {
+		e.maybeOptimizeBeforePause(ctx, sandboxID, state, e.resolvedPID(state, tracked, hasTracked), endpoint)
 	}
 
 	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {

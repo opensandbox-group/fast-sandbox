@@ -1627,6 +1627,22 @@ func TestCreateSnapshotSetsKeepPausedOnlyForCheckpoints(t *testing.T) {
 		require.False(t, runtime.lastInput.KeepPaused)
 		runtime.mu.Unlock()
 	})
+
+	t.Run("checkpoint_forwards_optimize_flag", func(t *testing.T) {
+		runtime := newCheckingSnapshotRuntime(nil)
+		manager := newSnapshotManager(t, runtime)
+
+		req := checkpointRequest("ckpt-optimize-true")
+		req.Snapshot.Optimize = true
+		resp, err := manager.CreateSnapshot(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, fastletapi.SnapshotPhaseSucceeded, resp.Snapshot.Phase)
+
+		runtime.mu.Lock()
+		require.NotNil(t, runtime.lastInput)
+		require.True(t, runtime.lastInput.Optimize)
+		runtime.mu.Unlock()
+	})
 }
 
 func TestCheckpointRollbackPromotesUnavailableSandboxAndCancelPublishingReconcilesLiveVM(t *testing.T) {
