@@ -1035,3 +1035,143 @@ func TestConcurrentReleaseAfterAutoDeleteLeavesNoOrphanDir(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries, "concurrent Release behind autoDelete must not recreate orphan claimDir/leases/.ctl.lock")
 }
+
+func TestConcurrentROXPrepareResumeRechecksHandleUnderControlLock(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	seedOwner := testIdentity("rox-res-seed")
+	_, err := store.Prepare(ctx, seedOwner, volumecontract.VolumeRequest{
+		ClaimName:         "rox-resume-race",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.Release(ctx, seedOwner, "rox-resume-race", volumecontract.ReleaseOptions{}))
+
+	gen1 := testIdentity("rox-res-uid")
+	gen2 := gen1
+	gen2.InstanceGeneration = 2
+	gen2.AssignmentAttempt = 2
+	gen2.RuntimeInstanceID = "rt-rox-res-g2"
+
+	_, err = store.Prepare(ctx, gen1, volumecontract.VolumeRequest{
+		ClaimName: "rox-resume-race",
+		ReadOnly:  true,
+	})
+	require.NoError(t, err)
+	paused, err := store.SyncPause(ctx, gen1, "rox-resume-race")
+	require.NoError(t, err)
+
+	// Hold ctlLock so gen2 passes getHandle, acquires shared lock, and blocks
+	// on ctlLock while gen1's handle and lease are already installed.
+	ctlPath := store.Layout().ClaimLeaseCtlLockPath("default", "rox-resume-race")
+	ctlHold, err := store.Locker().Lock(ctx, ctlPath, LockExclusive)
+	require.NoError(t, err)
+
+	gen2ErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := store.PrepareResume(ctx, gen2, paused)
+		gen2ErrCh <- rErr
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Install gen1's active handle and Running lease before releasing ctlHold,
+	// modeling gen1 winning the race ahead of gen2.
+	gen1Lock, err := store.Locker().TryLock(store.Layout().ClaimLockPath("default", "rox-resume-race"), LockShared)
+	require.NoError(t, err)
+	require.NoError(t, WriteLease(
+		store.Layout().ClaimROLeasePath("default", "rox-resume-race", gen1.SandboxUID),
+		leaseRecordFor(gen1, "node-a", LeaseStateRunning, paused.VolumeEpoch, time.Now().UTC()),
+	))
+	_, installed, err := store.installHandle(handleKey{"default", "rox-resume-race", gen1.SandboxUID}, &activeHandle{
+		lock:      gen1Lock,
+		readOnly:  true,
+		cacheType: volumecontract.CacheTypeUnsafe,
+		fence:     fenceFromIdentity(gen1),
+	})
+	require.NoError(t, err)
+	require.True(t, installed)
+	require.NoError(t, ctlHold.Unlock())
+
+	require.ErrorIs(t, <-gen2ErrCh, volumecontract.ErrVolumeIdentityFenced)
+
+	// Durable ROX lease must still belong to gen1 so gen1's MarkMounted/SyncPause
+	// remain valid and uncorrupted.
+	rec, err := ReadLease(store.Layout().ClaimROLeasePath("default", "rox-resume-race", gen1.SandboxUID))
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), rec.InstanceGeneration)
+	require.NoError(t, store.MarkMounted(ctx, gen1, "rox-resume-race"))
+	require.NoError(t, store.Release(ctx, gen1, "rox-resume-race", volumecontract.ReleaseOptions{}))
+}
+
+func TestSyncPauseRetriesAfterAlreadyCommittedPausedLease(t *testing.T) {
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	owner := testIdentity("sp-retry-uid")
+	prep, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:         "sp-retry-vol",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+
+	// Simulate WriteLease having already renamed rw.json to Paused before its
+	// trailing syncDir failed, leaving the matching active handle installed.
+	require.NoError(t, WriteLease(
+		store.Layout().ClaimRWLeasePath("default", "sp-retry-vol"),
+		leaseRecordFor(owner, "node-a", LeaseStatePaused, prep.VolumeEpoch, time.Now().UTC()),
+	))
+
+	paused, err := store.SyncPause(ctx, owner, "sp-retry-vol")
+	require.NoError(t, err)
+	assert.Equal(t, prep.FSUUID, paused.FSUUID)
+	assert.Equal(t, prep.VolumeEpoch, paused.VolumeEpoch)
+
+	// Active handle and claim lock must now be released.
+	_, hasHandle := store.getHandle(handleKey{"default", "sp-retry-vol", owner.SandboxUID})
+	assert.False(t, hasHandle)
+	require.NoError(t, store.Release(ctx, owner, "sp-retry-vol", volumecontract.ReleaseOptions{}))
+}
+
+func TestReleaseAutoDeleteRetryPreservesLeaseOnRenameFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 directory permission test does not fail rename under root")
+	}
+	ctx := context.Background()
+	mountPath := t.TempDir()
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	owner := testIdentity("autodel-retry-uid")
+	_, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:           "autodel-retry",
+		SizeBytes:           4 << 20,
+		CreateIfNotExists:   true,
+		DeleteOnTermination: true,
+	})
+	require.NoError(t, err)
+
+	nsDir := store.Layout().NamespaceDir("default")
+	require.NoError(t, os.Chmod(nsDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(nsDir, 0o750) })
+
+	// First Release fails at os.Rename(claimDir, deletingDir), leaving both the
+	// fenced lease and handle intact so retry converges cleanly.
+	err = store.Release(ctx, owner, "autodel-retry", volumecontract.ReleaseOptions{DeleteOnTermination: true})
+	require.Error(t, err)
+	_, statErr := os.Stat(store.Layout().ClaimRWLeasePath("default", "autodel-retry"))
+	require.NoError(t, statErr, "failed auto-delete rename must retain rw.json for retry")
+
+	// Restore permissions and retry Release -> claim is deleted cleanly.
+	require.NoError(t, os.Chmod(nsDir, 0o750))
+	require.NoError(t, store.Release(ctx, owner, "autodel-retry", volumecontract.ReleaseOptions{DeleteOnTermination: true}))
+
+	_, statErr = os.Stat(store.Layout().ClaimDir("default", "autodel-retry"))
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "retry Release must complete auto-delete")
+}
