@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,7 @@ import (
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	runtimefactory "fast-sandbox/internal/runtime/factory"
+	volumecatalog "fast-sandbox/internal/volume/catalog"
 	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/internal/volume/drivertest"
 	volumefactory "fast-sandbox/internal/volume/factory"
@@ -163,4 +165,53 @@ func TestRunVolumeBackendSkippedWhenEnvUnset(t *testing.T) {
 	require.NotNil(t, h.capturedBackendCfg)
 	assert.Nil(t, h.capturedBackendCfg.VolumeDriver)
 	assert.Nil(t, capturedProbe)
+}
+
+func TestRunVolumeBackendBlockingInitialProbeDoesNotStallStartup(t *testing.T) {
+	t.Setenv("FAST_SANDBOX_VOLUME_MOUNT_PATH", t.TempDir())
+	t.Setenv("FAST_SANDBOX_VOLUME_DRIVER", "nfs4")
+
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	f := volumefactory.New(volumecatalog.Builtin())
+	require.NoError(t, f.RegisterOpener(volumecatalog.DriverKindNFS4, func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		drv := drivertest.NewFakeBlockDriver(drivertest.NewFakeBlockStore())
+		return volumecontract.AssembledVolumeBackend{
+			Driver: drv,
+			Probe: func(_ context.Context) volumecontract.CapabilityReport {
+				<-unblock
+				return volumecontract.CapabilityReport{State: volumecontract.CapabilityReady}
+			},
+			Close: drv.Close,
+		}, nil
+	}))
+
+	h := newFastletTestHarness(t)
+	h.deps.openVolumeBackend = func(ctx context.Context, cfg volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+		assert.Equal(t, volumeStartupProbeTimeout, cfg.ProbeTimeout)
+		cfg.ProbeTimeout = 40 * time.Millisecond
+		return f.OpenVolumeBackend(ctx, cfg)
+	}
+	baseNewMgr := h.deps.newSandboxManager
+	h.deps.newSandboxManager = func(backend runtimecontract.Backend, probe runtimecontract.ProbeFunc, cfg fastletsandbox.SandboxManagerConfig) (*fastletsandbox.SandboxManager, error) {
+		cfg.RecoverOnStart = false
+		return baseNewMgr(backend, probe, cfg)
+	}
+
+	var hb fastletapi.HeartbeatResponse
+	h.deps.serveServer = func(_ context.Context, _ net.Listener, mgr *fastletsandbox.SandboxManager, _ *fastletauth.Authenticator) error {
+		srv := server.NewFastletServer(":0", mgr)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fastletapi.HeartbeatPath, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		return json.NewDecoder(rec.Body).Decode(&hb)
+	}
+
+	start := time.Now()
+	require.NoError(t, runWithDeps(context.Background(), h.deps))
+	assert.Less(t, time.Since(start), time.Second, "blocked volume probe must not stall Fastlet startup")
+	assert.True(t, hb.RuntimeReady)
+	assert.Equal(t, string(volumecontract.CapabilityDegraded), hb.VolumeState)
+	assert.Equal(t, "VolumeProbeTimedOut", hb.VolumeReason)
 }

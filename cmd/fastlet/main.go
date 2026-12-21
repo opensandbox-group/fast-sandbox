@@ -51,9 +51,10 @@ import (
 )
 
 const (
-	networkStopTimeout     = 15 * time.Second
-	tracingStopTimeout     = 5 * time.Second
-	defaultFastletMaxProcs = 16
+	networkStopTimeout        = 15 * time.Second
+	tracingStopTimeout        = 5 * time.Second
+	volumeStartupProbeTimeout = 2 * time.Second
+	defaultFastletMaxProcs    = 16
 )
 
 type cleanupEntry struct {
@@ -1179,6 +1180,7 @@ func volumeBackendConfigFromEnvironment(nodeName string) (volumefactory.BackendC
 		DeliveryMode:    strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE")),
 		AllowRootDevice: allowRootDevice,
 		IOEngine:        strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_IO_ENGINE")),
+		ProbeTimeout:    volumeStartupProbeTimeout,
 	}, true, nil
 }
 

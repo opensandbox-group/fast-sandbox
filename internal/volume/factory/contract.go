@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/internal/volume/fsimage"
@@ -24,6 +25,9 @@ type BackendConfig struct {
 	AllowRootDevice bool
 	IOEngine        string
 	Provision       fsimage.ProvisionOptions
+	// ProbeTimeout bounds both the initial startup readiness probe and
+	// subsequent single-flight probes against uninterruptible NFS/FUSE stalls.
+	ProbeTimeout time.Duration
 }
 
 // DriverOpener constructs a concrete AssembledVolumeBackend for one DriverKind.

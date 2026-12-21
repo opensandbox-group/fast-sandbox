@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -271,4 +273,59 @@ func TestCloseStackLIFOAndErrorAggregation(t *testing.T) {
 	// Subsequent calls are no-ops.
 	require.NoError(t, stack.Close())
 	assert.Equal(t, []string{"third", "second", "first"}, order)
+}
+
+func TestOpenVolumeBackendBoundsBlockingInitialProbeAndSharesSingleFlight(t *testing.T) {
+	unblock := make(chan struct{})
+	var calls atomic.Int32
+
+	f := New(volumecatalog.Builtin())
+	require.NoError(t, f.RegisterOpener(volumecatalog.DriverKindNFS4, func(context.Context, BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		drv := drivertest.NewFakeBlockDriver(nil)
+		return volumecontract.AssembledVolumeBackend{
+			Driver: drv,
+			Probe: func(_ context.Context) volumecontract.CapabilityReport {
+				// Ignore ctx.Done() to model a hung kernel statfs/fdatasync syscall.
+				if calls.Add(1) == 1 {
+					<-unblock
+				}
+				return volumecontract.CapabilityReport{
+					Driver: volumecatalog.DriverKindNFS4,
+					State:  volumecontract.CapabilityReady,
+					Reason: "Ready",
+				}
+			},
+			Close: drv.Close,
+		}, nil
+	}))
+
+	start := time.Now()
+	assembled, report, err := f.OpenVolumeBackend(context.Background(), BackendConfig{
+		Driver:       volumecatalog.DriverKindNFS4,
+		MountPath:    t.TempDir(),
+		ProbeTimeout: 40 * time.Millisecond,
+	})
+	require.NoError(t, err, "blocking initial probe must return degraded without failing Fastlet startup")
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+	assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
+	assert.Equal(t, reasonVolumeProbeTimedOut, report.Reason)
+	assert.Equal(t, volumecatalog.DriverKindNFS4, report.Driver)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Subsequent probe calls while the initial syscall is still blocked must return
+	// immediately and reuse the single-flight guard without spawning new goroutines.
+	fastStart := time.Now()
+	second := assembled.Probe(context.Background())
+	assert.Less(t, time.Since(fastStart), 20*time.Millisecond)
+	assert.Equal(t, volumecontract.CapabilityDegraded, second.State)
+	assert.Equal(t, reasonVolumeProbeTimedOut, second.Reason)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Once the hung syscall returns, probing recovers Ready automatically.
+	close(unblock)
+	require.Eventually(t, func() bool {
+		rep := assembled.Probe(context.Background())
+		return rep.State == volumecontract.CapabilityReady
+	}, time.Second, 10*time.Millisecond)
+	require.NoError(t, assembled.Close())
 }

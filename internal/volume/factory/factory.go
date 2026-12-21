@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"k8s.io/klog/v2"
 
@@ -22,6 +24,9 @@ const (
 	reasonVolumeBackendOpenFailed = "VolumeBackendOpenFailed"
 	reasonVolumeDriverMissing     = "VolumeDriverMissing"
 	reasonVolumeProbeMissing      = "VolumeProbeMissing"
+	reasonVolumeProbeTimedOut     = "VolumeProbeTimedOut"
+
+	defaultVolumeProbeTimeout = 5 * time.Second
 )
 
 // Factory resolves driver kinds (including driver: auto) through a Catalog and
@@ -86,16 +91,15 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		return volumecontract.AssembledVolumeBackend{}, report, fmt.Errorf("%w: volume mount path is required", volumecontract.ErrInvalidVolumeRequest)
 	}
 
+	probeTimeout := cfg.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = defaultVolumeProbeTimeout
+	}
+
 	// Reject FUSE mounts delivered via csi-pvc for every driver (including
 	// non-JuiceFS FUSE mounts that would otherwise fall through to posix).
 	if cfg.DeliveryMode == volumecatalog.DeliveryModeCSIPVC {
-		f.mu.RLock()
-		statFS := f.statFS
-		f.mu.RUnlock()
-		if statFS == nil {
-			statFS = fsimage.StatFSType
-		}
-		if fsType, statErr := statFS(cfg.MountPath); statErr == nil && fsType == volumecatalog.FUSESuperMagic {
+		if fsType, statErr := f.statFSBounded(ctx, cfg.MountPath, probeTimeout); statErr == nil && fsType == volumecatalog.FUSESuperMagic {
 			report := volumecontract.CapabilityReport{
 				Driver:  cfg.Driver,
 				State:   volumecontract.CapabilityUnsupported,
@@ -106,7 +110,7 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		}
 	}
 
-	resolvedKind, err := f.resolveDriverKind(ctx, cfg)
+	resolvedKind, err := f.resolveDriverKind(ctx, cfg, probeTimeout)
 	if err != nil {
 		state := volumecontract.CapabilityUnsupported
 		reason := reasonVolumeDriverUnsupported
@@ -178,6 +182,11 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		return volumecontract.AssembledVolumeBackend{}, report, joinCloseError(baseErr, assembled.Close)
 	}
 
+	// Wrap Probe in a bounded single-flight runner before running the initial
+	// check so an uninterruptible NFS/FUSE stall cannot block Fastlet startup
+	// or pile up goroutines across subsequent health probes.
+	assembled.Probe = wrapBoundedSingleFlightProbe(resolvedKind, assembled.Probe, probeTimeout)
+
 	report := assembled.Probe(ctx)
 	if report.Driver == "" {
 		report.Driver = resolvedKind
@@ -196,7 +205,7 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 	}
 }
 
-func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig) (volumecontract.DriverKind, error) {
+func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig, timeout time.Duration) (volumecontract.DriverKind, error) {
 	requested := cfg.Driver
 	if requested == "" {
 		requested = volumecontract.DriverKindAuto
@@ -209,13 +218,7 @@ func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig) (vol
 		return def.Kind, nil
 	}
 
-	f.mu.RLock()
-	statFS := f.statFS
-	f.mu.RUnlock()
-	if statFS == nil {
-		statFS = fsimage.StatFSType
-	}
-	fsType, err := statFS(cfg.MountPath)
+	fsType, err := f.statFSBounded(ctx, cfg.MountPath, timeout)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", volumecontract.ErrVolumeCapabilityUnavailable, err)
 	}
@@ -228,6 +231,115 @@ func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig) (vol
 		return "", err
 	}
 	return def.Kind, nil
+}
+
+func (f *Factory) statFSBounded(ctx context.Context, mountPath string, timeout time.Duration) (int64, error) {
+	f.mu.RLock()
+	statFS := f.statFS
+	f.mu.RUnlock()
+	if statFS == nil {
+		statFS = fsimage.StatFSType
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type statResult struct {
+		fsType int64
+		err    error
+	}
+	ch := make(chan statResult, 1)
+	go func() {
+		fsType, err := statFS(mountPath)
+		ch <- statResult{fsType: fsType, err: err}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.fsType, res.err
+	case <-waitCtx.Done():
+		return 0, fmt.Errorf("statfs %q timed out after %s: %w", mountPath, timeout, waitCtx.Err())
+	}
+}
+
+type probeFlight struct {
+	done     chan struct{}
+	timedOut atomic.Bool
+	report   volumecontract.CapabilityReport
+}
+
+func wrapBoundedSingleFlightProbe(
+	driver volumecontract.DriverKind,
+	inner volumecontract.ProbeFunc,
+	timeout time.Duration,
+) volumecontract.ProbeFunc {
+	var (
+		mu       sync.Mutex
+		inFlight *probeFlight
+	)
+	waitFlight := func(ctx context.Context, flight *probeFlight) volumecontract.CapabilityReport {
+		waitCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		select {
+		case <-flight.done:
+			return flight.report
+		case <-waitCtx.Done():
+			select {
+			case <-flight.done:
+				return flight.report
+			default:
+			}
+			flight.timedOut.Store(true)
+			return volumecontract.CapabilityReport{
+				Driver:  driver,
+				State:   volumecontract.CapabilityDegraded,
+				Reason:  reasonVolumeProbeTimedOut,
+				Message: fmt.Sprintf("volume readiness probe timed out after %s: %v", timeout, waitCtx.Err()),
+			}
+		}
+	}
+
+	return func(ctx context.Context) volumecontract.CapabilityReport {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		mu.Lock()
+		if flight := inFlight; flight != nil {
+			mu.Unlock()
+			if flight.timedOut.Load() {
+				return volumecontract.CapabilityReport{
+					Driver:  driver,
+					State:   volumecontract.CapabilityDegraded,
+					Reason:  reasonVolumeProbeTimedOut,
+					Message: "previous volume readiness probe is still blocked",
+				}
+			}
+			return waitFlight(ctx, flight)
+		}
+		flight := &probeFlight{done: make(chan struct{})}
+		inFlight = flight
+		mu.Unlock()
+
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), timeout)
+		go func() {
+			defer probeCancel()
+			rep := inner(probeCtx)
+			if rep.Driver == "" {
+				rep.Driver = driver
+			}
+			flight.report = rep
+			close(flight.done)
+			mu.Lock()
+			if inFlight == flight {
+				inFlight = nil
+			}
+			mu.Unlock()
+		}()
+
+		return waitFlight(ctx, flight)
+	}
 }
 
 func openNFS4Driver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
