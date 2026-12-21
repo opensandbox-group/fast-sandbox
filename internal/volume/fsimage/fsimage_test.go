@@ -378,6 +378,51 @@ func TestReleasePropagatesDiskStatError(t *testing.T) {
 	require.NoError(t, statErr)
 }
 
+func TestReleaseFailsWhileMountIsNotReady(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	mountPath := filepath.Join(parent, "mnt")
+	require.NoError(t, os.Mkdir(mountPath, 0o755))
+	store := newTestStore(t, mountPath, nil)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	owner := testIdentity("unmounted-u1")
+	_, err := store.Prepare(ctx, owner, volumecontract.VolumeRequest{
+		ClaimName:         "unmounted",
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+
+	// The shared filesystem goes away and exposes an empty mountpoint, where
+	// every claim looks missing.
+	mounted := filepath.Join(parent, "mnt-shared")
+	require.NoError(t, os.Rename(mountPath, mounted))
+	require.NoError(t, os.Mkdir(mountPath, 0o755))
+	store.checkMountReady = func() error { return errors.New("volume store is not mounted") }
+
+	err = store.Release(ctx, owner, "unmounted", volumecontract.ReleaseOptions{NeedsRecovery: true})
+	require.ErrorContains(t, err, "volume store is not mounted")
+
+	// A claim this store never got to hold, like one whose Prepare failed the
+	// same mount check, still rolls back cleanly.
+	other := testIdentity("unmounted-u2")
+	_, err = store.Prepare(ctx, other, volumecontract.VolumeRequest{ClaimName: "other", SizeBytes: 4 << 20, CreateIfNotExists: true})
+	require.ErrorContains(t, err, "volume store is not mounted")
+	require.NoError(t, store.Release(ctx, other, "other", volumecontract.ReleaseOptions{}))
+
+	// Once the mount is back, a retry releases the lease and records recovery.
+	require.NoError(t, os.Remove(mountPath))
+	require.NoError(t, os.Rename(mounted, mountPath))
+	store.checkMountReady = nil
+	require.NoError(t, store.Release(ctx, owner, "unmounted", volumecontract.ReleaseOptions{NeedsRecovery: true}))
+	_, statErr := os.Stat(store.Layout().ClaimRWLeasePath("default", "unmounted"))
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+	meta, err := ReadMeta(store.Layout().ClaimMetaPath("default", "unmounted"))
+	require.NoError(t, err)
+	assert.True(t, meta.NeedsRecovery)
+}
+
 func TestPrepareConcurrentAutoDeleteDoesNotSplitLockInode(t *testing.T) {
 	ctx := context.Background()
 
