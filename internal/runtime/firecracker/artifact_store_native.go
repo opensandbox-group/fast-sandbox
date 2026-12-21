@@ -704,11 +704,21 @@ func (p *nativeArtifactProvider) releaseAgentProtection(
 		}
 	}
 	if entry.image != "" {
-		if err := client.UnpinImage(ctx, "unpin-"+uid+"-"+imageKey(entry.image), entry.image); err != nil && !errorsIsAgentUnreachable(err) {
+		if err := client.UnpinImage(ctx, p.unpinRequestID(uid, entry.image), entry.image); err != nil && !errorsIsAgentUnreachable(err) {
 			releaseErrs = append(releaseErrs, fmt.Errorf("unpin native image %q: %w", entry.image, err))
 		}
 	}
 	return errors.Join(releaseErrs...)
+}
+
+// unpinRequestID includes the Fastlet Pod UID because the agent binds a
+// completed request ID to the Pod that sent it, and a Sandbox can be released
+// again by another Pod on the same node after it moves there.
+func (p *nativeArtifactProvider) unpinRequestID(uid, image string) string {
+	if p.parent.cfg.PodUID == "" {
+		return "unpin-" + uid + "-" + imageKey(image)
+	}
+	return "unpin-" + p.parent.cfg.PodUID + "-" + uid + "-" + imageKey(image)
 }
 
 func (p *nativeArtifactProvider) forgetProtection(sandboxUID string, identity fastletapi.SandboxIdentity) {
