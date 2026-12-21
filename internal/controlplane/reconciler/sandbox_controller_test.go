@@ -1683,16 +1683,19 @@ func TestUnassignedDeletingResumingAndClearedCheckpointReclaimRealVolumes(t *tes
 	cases := []struct {
 		name         string
 		runtimeState apiv1alpha2.RuntimeState
+		generation   int64
 		checkpoint   *apiv1alpha2.CheckpointStatus
 	}{
 		{
 			name:         "resuming unassigned sandbox with checkpoint",
 			runtimeState: apiv1alpha2.RuntimeResuming,
+			generation:   apiv1alpha2.InitialInstanceGeneration,
 			checkpoint:   &apiv1alpha2.CheckpointStatus{CheckpointID: "cp-1", FastletName: "fl-cp"},
 		},
 		{
 			name:         "cleared checkpoint after PausedExpired or Reset",
 			runtimeState: apiv1alpha2.RuntimePending,
+			generation:   apiv1alpha2.InitialInstanceGeneration,
 			checkpoint:   nil,
 		},
 	}
@@ -1746,6 +1749,7 @@ func TestUnassignedDeletingResumingAndClearedCheckpointReclaimRealVolumes(t *tes
 				Status: apiv1alpha2.SandboxStatus{
 					Runtime: apiv1alpha2.RuntimeStatus{
 						State:      tc.runtimeState,
+						Generation: tc.generation,
 						Checkpoint: tc.checkpoint,
 					},
 				},
@@ -1798,4 +1802,61 @@ func TestUnassignedDeletingResumingAndClearedCheckpointReclaimRealVolumes(t *tes
 			require.ErrorIs(t, statErr, os.ErrNotExist, "autoDelete claimDir and lease must be fully reclaimed before finalizer removal")
 		})
 	}
+}
+
+func TestNeverAdmittedSandboxWithVolumesDeletesWithoutVolumeReconcileFastlet(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
+
+	now := metav1.Now()
+	sb := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "sb-never-admitted",
+			Namespace:         "tenant-a",
+			UID:               "uid-never-admitted",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{FinalizerName},
+		},
+		Spec: apiv1alpha2.SandboxSpec{
+			Image:   "alpine:latest",
+			PoolRef: "pool-a",
+			State:   apiv1alpha2.SandboxStateRunning,
+			Volumes: []apiv1alpha2.SandboxVolumeSpec{
+				{Name: "workspace", ClaimName: "claim-never-created"},
+			},
+		},
+		Status: apiv1alpha2.SandboxStatus{
+			Runtime: apiv1alpha2.RuntimeStatus{
+				State:      apiv1alpha2.RuntimeFailed,
+				Generation: 0,
+				Message:    "spec.volumes is not yet supported",
+			},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(sb).Build()
+	// Registry has zero volumeReconcile-capable Fastlets.
+	reg := &volumeControllerRegistry{}
+	flClient := &volumeControllerFastlet{}
+	orch := &orchestration.Orchestrator{Client: k8sClient, Registry: reg, FastletClient: flClient}
+
+	var hookFired bool
+	rec := &SandboxReconciler{
+		Client:       k8sClient,
+		Scheme:       scheme,
+		Orchestrator: orch,
+		OnSandboxFinalizerRemoved: func(string, string, types.UID) {
+			hookFired = true
+		},
+	}
+
+	res, err := rec.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.NoError(t, err)
+	require.Zero(t, res.RequeueAfter)
+	require.Empty(t, flClient.reconcileCalls, "never-admitted Sandbox must not dispatch volume orphan cleanup")
+	require.True(t, hookFired)
+
+	var persisted apiv1alpha2.Sandbox
+	err = k8sClient.Get(t.Context(), client.ObjectKeyFromObject(sb), &persisted)
+	require.True(t, apierrors.IsNotFound(err))
 }
