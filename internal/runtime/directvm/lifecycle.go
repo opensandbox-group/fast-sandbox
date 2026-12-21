@@ -563,6 +563,14 @@ func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRec
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
+	// Durably persist the safe-to-repause rollback disposition before teardown
+	// so any subsequent cleanup retry (DeleteSandbox or startup recovery) after
+	// a transient VMM.Cleanup/release error still re-pauses instead of releasing.
+	if pauseVolumesOnTeardown && !record.RollbackCheckpointVolumes {
+		record.RollbackCheckpointVolumes = true
+		_ = c.store.Commit(cleanupCtx, record)
+	}
+
 	var beforeCleanup func(context.Context) error
 	if networkNotified {
 		if hooks := runtimecontract.CreateHooksFromContext(ctx); hooks.BeforeNetworkRelease != nil {
@@ -682,6 +690,13 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 	// destructive teardown.
 	if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
 		return err
+	}
+	if record.RollbackCheckpointVolumes {
+		return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+			alreadyExited:          false,
+			quiesceVolumes:         false,
+			pauseVolumesOnTeardown: true,
+		})
 	}
 	if record.Phase == InstancePhaseReaping {
 		return c.teardownRecordWithOptions(ctx, &record, teardownOptions{

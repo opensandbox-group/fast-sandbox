@@ -573,6 +573,17 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 			_ = c.store.Commit(cleanupCtx, record)
 			return errors.Join(captureErr, reattachErr)
 		}
+		// Durably fence the rollback and clear stale PausedVolumes BEFORE
+		// RecoverCapture resumes/thaws the guest so a crash after resume cannot
+		// leave a live Running guest with stale PausedVolumes on disk.
+		if len(record.PausedVolumes) > 0 || !record.CaptureFenced || record.PausedForCheckpoint != "" {
+			record.CaptureFenced = true
+			record.PausedForCheckpoint = ""
+			record.PausedVolumes = nil
+			if commitErr := c.store.Commit(cleanupCtx, record); commitErr != nil {
+				return errors.Join(captureErr, commitErr)
+			}
+		}
 	}
 
 	recErr := c.vmmState.RecoverCapture(cleanupCtx, record.Attempt)

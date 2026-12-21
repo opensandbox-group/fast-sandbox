@@ -1750,6 +1750,171 @@ func TestCoordinatorPrepareResumeLeakRePausesFailedClaimAndRetainsOwnershipOnErr
 	require.True(t, sb4.Observation.VerifiedRunning())
 }
 
+func TestCoordinatorAdoptVerifiedRunningRecoversLocksDespiteStalePausedVolumes(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	driverA := drivertest.NewFakeBlockDriver(store)
+	var volDriverA *recordingVolumeDriver
+	var volVMM *volumeAwareVMM
+
+	hA := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriverA = newRecordingVolumeDriver(driverA, cfg.VMM.(*fakeVMM).events)
+		volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriverA
+	})
+
+	id := makeIdentity("sb-stale-running", 1, 1)
+	spec := sampleVolumeSpec("ws-stale-run", false, false)
+	in := makeEnsureInput(id, "tpl:pci")
+	in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	_, err := hA.coord.EnsureSandbox(context.Background(), in)
+	require.NoError(t, err)
+
+	// Simulate crash after rollback resumed the VM to Running, leaving stale
+	// PausedVolumes with CaptureFenced=false on the durable record.
+	rec, ok := hA.store.get(id.SandboxUID)
+	require.True(t, ok)
+	rec.CaptureFenced = false
+	rec.PausedForCheckpoint = "ckpt-stale"
+	rec.PausedVolumes = []volumecontract.PausedVolumeHandle{{
+		ClaimName:   rec.Volumes[0].ClaimName,
+		FSUUID:      rec.Volumes[0].FSUUID,
+		VolumeEpoch: rec.Volumes[0].VolumeEpoch,
+	}}
+	require.NoError(t, hA.store.Commit(context.Background(), rec))
+
+	driverB := drivertest.NewFakeBlockDriver(store)
+	eventsB := &eventLog{}
+	volDriverB := newRecordingVolumeDriver(driverB, eventsB)
+	hA.vmm.events = eventsB
+	hA.store.events = eventsB
+	hA.artifacts.events = eventsB
+	hB := newTestHarness(t, func(cfg *directvm.Config) {
+		cfg.Store = hA.store
+		cfg.Artifacts = hA.artifacts
+		cfg.Storage = hA.storage
+		cfg.Network = hA.network
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriverB
+	})
+
+	_, err = hB.coord.Recover(context.Background())
+	require.NoError(t, err)
+
+	ev := eventsB.snapshot()
+	assert.NotEqual(t, -1, indexOfEvent(ev, "volume.Recover:ws-stale-run"),
+		"adopting a live Running guest must reacquire volume locks via Recover even with stale PausedVolumes: %v", ev)
+	recAfter, ok := hA.store.get(id.SandboxUID)
+	require.True(t, ok)
+	assert.Empty(t, recAfter.PausedVolumes)
+	assert.Empty(t, recAfter.PausedForCheckpoint)
+}
+
+func TestCoordinatorCheckpointPreResumeCleanupRetryPreservesPausedVolumes(t *testing.T) {
+	for _, retryViaRecover := range []bool{false, true} {
+		name := "retry_via_delete_sandbox"
+		if retryViaRecover {
+			name = "retry_via_startup_recover"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := drivertest.NewFakeBlockStore()
+			driverA := drivertest.NewFakeBlockDriver(store)
+			var volDriverA *recordingVolumeDriver
+			var volVMM *volumeAwareVMM
+
+			hA := newTestHarness(t, func(cfg *directvm.Config) {
+				volDriverA = newRecordingVolumeDriver(driverA, cfg.VMM.(*fakeVMM).events)
+				volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriverA
+			})
+
+			id1 := makeIdentity("sb-pre-retry-"+name, 1, 1)
+			spec := sampleVolumeSpec("ws-pre-retry", false, true)
+			in1 := makeEnsureInput(id1, "tpl:pci")
+			in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+			_, err := hA.coord.EnsureSandbox(context.Background(), in1)
+			require.NoError(t, err)
+
+			_, err = hA.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+				SandboxID: id1.SandboxUID, Identity: &id1, SnapshotID: "ckpt-pre-retry", Mode: fastletapi.SnapshotModeFull, Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+			})
+			require.NoError(t, err)
+			hA.artifacts.mu.Lock()
+			handles := append([]volumecontract.PausedVolumeHandle(nil), hA.artifacts.checkpoints[0].artifact.PausedVolumes...)
+			hA.artifacts.mu.Unlock()
+			require.NoError(t, hA.coord.StopAndMarkReaping(context.Background(), id1))
+			require.NoError(t, hA.coord.ReapSandbox(context.Background(), id1))
+
+			// Attempt 2 fails strictly before VM resume, AND VMM.Cleanup fails transiently.
+			hA.artifacts.bootKind = directvm.BootKindCheckpoint
+			hA.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+			hA.artifacts.pausedVolumes = handles
+			volVMM.restoreErr = fmt.Errorf("%w: snapshot load failed", directvm.ErrRestoreBeforeVMResume)
+			hA.vmm.cleanupErr = errors.New("transient VMM cleanup error")
+
+			id2 := makeIdentity("sb-pre-retry-"+name, 2, 1)
+			in2 := makeEnsureInput(id2, "ckpt:ckpt-pre-retry")
+			in2.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+			_, err = hA.coord.EnsureSandbox(context.Background(), in2)
+			require.Error(t, err)
+
+			recMid, ok := hA.store.get(id2.SandboxUID)
+			require.True(t, ok)
+			assert.True(t, recMid.RollbackCheckpointVolumes, "pre-resume rollback disposition must be durably persisted")
+
+			// Clear transient cleanup failure and retry cleanup via DeleteSandbox or Recover.
+			hA.vmm.cleanupErr = nil
+			volVMM.restoreErr = nil
+			if retryViaRecover {
+				driverB := drivertest.NewFakeBlockDriver(store)
+				eventsB := &eventLog{}
+				volDriverB := newRecordingVolumeDriver(driverB, eventsB)
+				hA.vmm.events = eventsB
+				hA.store.events = eventsB
+				hA.artifacts.events = eventsB
+				hB := newTestHarness(t, func(cfg *directvm.Config) {
+					cfg.Store = hA.store
+					cfg.Artifacts = hA.artifacts
+					cfg.Storage = hA.storage
+					cfg.Network = hA.network
+					cfg.VMM = volVMM
+					cfg.VMMState = volVMM
+					cfg.VolumeDriver = volDriverB
+				})
+				_, err = hB.coord.Recover(context.Background())
+				require.NoError(t, err)
+				volDriverB.mu.Lock()
+				assert.Empty(t, volDriverB.releaseCalls)
+				volDriverB.mu.Unlock()
+
+				// Attempt 3 resumes cleanly.
+				id3 := makeIdentity("sb-pre-retry-"+name, 2, 2)
+				in3 := makeEnsureInput(id3, "ckpt:ckpt-pre-retry")
+				in3.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+				sb3, err := hB.coord.EnsureSandbox(context.Background(), in3)
+				require.NoError(t, err)
+				require.True(t, sb3.Observation.VerifiedRunning())
+			} else {
+				require.NoError(t, hA.coord.DeleteSandbox(context.Background(), id2))
+				volDriverA.mu.Lock()
+				assert.Empty(t, volDriverA.releaseCalls)
+				volDriverA.mu.Unlock()
+
+				id3 := makeIdentity("sb-pre-retry-"+name, 2, 2)
+				in3 := makeEnsureInput(id3, "ckpt:ckpt-pre-retry")
+				in3.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+				sb3, err := hA.coord.EnsureSandbox(context.Background(), in3)
+				require.NoError(t, err)
+				require.True(t, sb3.Observation.VerifiedRunning())
+			}
+		})
+	}
+}
+
 func TestCoordinatorVolumePostResumeRWOCheckpointFailureFencesStaleReplay(t *testing.T) {
 	t.Run("rwo_post_resume_restore_failure_releases_with_needs_recovery_and_blocks_stale_replay", func(t *testing.T) {
 		store := drivertest.NewFakeBlockStore()

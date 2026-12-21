@@ -342,7 +342,7 @@ func (c *Coordinator) adoptIntentionalCheckpointPauseLocked(
 	record InstanceRecord,
 	obs VMObservation,
 ) (recoveredEntry, error) {
-	volumesChanged, err := c.restoreProtectionLocked(ctx, &record)
+	volumesChanged, err := c.restoreProtectionLocked(ctx, &record, len(record.PausedVolumes) > 0)
 	if err != nil {
 		return recoveredEntry{}, err
 	}
@@ -374,9 +374,11 @@ func (c *Coordinator) recoverInterruptedVolumeStartLocked(
 ) (recoveredEntry, error) {
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
 	// A Fastlet crash during Starting on an RWO checkpoint resume may have left
-	// the guest running and writing to disk.ext4; only ROX-only checkpoint
-	// restores may safely roll back to Paused at the original volumeEpoch.
-	preservePaused := record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint && !hasRWOVolume(record.Volumes)
+	// the guest running and writing to disk.ext4; only preserve/re-pause when
+	// RollbackCheckpointVolumes was durably recorded before vCPUs resumed or
+	// for ROX-only checkpoint restores.
+	preservePaused := record.RollbackCheckpointVolumes ||
+		(record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint && !hasRWOVolume(record.Volumes))
 	err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
 		alreadyExited:          alreadyExited,
 		quiesceVolumes:         false,
@@ -405,7 +407,9 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 	record InstanceRecord,
 	obs VMObservation,
 ) (recoveredEntry, error) {
-	volumesChanged, err := c.restoreProtectionLocked(ctx, &record)
+	// A live Running guest must always reacquire volume locks via Recover,
+	// even if stale PausedVolumes survived a crash during pause rollback.
+	volumesChanged, err := c.restoreProtectionLocked(ctx, &record, false)
 	if err != nil {
 		return recoveredEntry{}, err
 	}
@@ -413,10 +417,11 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 	if err != nil {
 		return recoveredEntry{}, err
 	}
-	if volumesChanged || record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || (obs.PID > 0 && record.PID != obs.PID) {
+	if volumesChanged || record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || len(record.PausedVolumes) > 0 || (obs.PID > 0 && record.PID != obs.PID) {
 		c.completePendingPlatformStateImport(ctx, &record)
 		record.Phase = InstancePhaseRunning
 		record.PausedForCheckpoint = ""
+		record.PausedVolumes = nil
 		if obs.PID > 0 {
 			record.PID = obs.PID
 		}
@@ -441,7 +446,7 @@ func (c *Coordinator) holdFencedAttemptLocked(
 	obs VMObservation,
 	inspectErr error,
 ) (recoveredEntry, error) {
-	if _, err := c.restoreProtectionLocked(ctx, &record); err != nil {
+	if _, err := c.restoreProtectionLocked(ctx, &record, len(record.PausedVolumes) > 0); err != nil {
 		return recoveredEntry{}, err
 	}
 	slotOwner, hasSlot, err := c.verifiedSlotOwner(record)
@@ -463,7 +468,7 @@ func (c *Coordinator) holdFencedAttemptLocked(
 	}, nil
 }
 
-func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *InstanceRecord) (bool, error) {
+func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *InstanceRecord, preservePausedVolumes bool) (bool, error) {
 	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
 		return false, err
 	}
@@ -481,10 +486,10 @@ func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *Insta
 		}
 	}
 	volumesChanged := false
-	// Skip VolumeDriver.Recover when volumes were already SyncPause'd for an
-	// accepted checkpoint pause; Recover would re-acquire flocks and flip the
-	// durable lease back to Running.
-	if len(record.Volumes) > 0 && len(record.PausedVolumes) == 0 {
+	// Skip VolumeDriver.Recover only when the caller explicitly verified an
+	// intentional checkpoint pause (or holds it fenced); a Running guest must
+	// always re-acquire volume locks and restore Running leases.
+	if len(record.Volumes) > 0 && !preservePausedVolumes {
 		if c.volumeDriver == nil {
 			return false, fmt.Errorf("%w: sandbox %s has persisted volumes but no VolumeDriver is configured",
 				runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
@@ -564,7 +569,7 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 			return handleErr
 		}
 		if hasHandle {
-			volumesChanged, recErr := c.restoreProtectionLocked(ctx, &record)
+			volumesChanged, recErr := c.restoreProtectionLocked(ctx, &record, len(record.PausedVolumes) > 0)
 			if recErr != nil {
 				return recErr
 			}
@@ -659,7 +664,7 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 			return fmt.Errorf("%w: sandbox %s interrupted volume start cannot be promoted to running",
 				ErrRecoveryRequired, identity.SandboxUID)
 		}
-		if _, err := c.restoreProtectionLocked(ctx, &record); err != nil {
+		if _, err := c.restoreProtectionLocked(ctx, &record, false); err != nil {
 			return err
 		}
 		c.completePendingPlatformStateImport(ctx, &record)
@@ -671,6 +676,7 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 		record.BootRecoveryPending = false
 		record.CaptureFenced = false
 		record.PausedForCheckpoint = ""
+		record.PausedVolumes = nil
 		return c.store.Commit(ctx, record)
 	default:
 		return fmt.Errorf("%w: sandbox %s observation is %s", ErrRecoveryRequired, identity.SandboxUID, obs.State)

@@ -225,9 +225,13 @@ type InstanceRecord struct {
 	// PausedVolumes records handles returned by VolumeDriver.SyncPause for this
 	// attempt. While non-empty, volume leases are already in Paused state and
 	// checkpoint reaping must preserve them rather than calling Release.
-	PausedVolumes     []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
-	FailureMessage    string                              `json:"failureMessage,omitempty"`
-	ResourcesReleased bool                                `json:"resourcesReleased,omitempty"`
+	PausedVolumes []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
+	// RollbackCheckpointVolumes durably records that a Checkpoint Restore failed
+	// strictly before guest vCPUs resumed, so any cleanup retry (DeleteSandbox or
+	// startup recovery) re-pauses acquired volume leases instead of calling Release.
+	RollbackCheckpointVolumes bool   `json:"rollbackCheckpointVolumes,omitempty"`
+	FailureMessage            string `json:"failureMessage,omitempty"`
+	ResourcesReleased         bool   `json:"resourcesReleased,omitempty"`
 }
 
 // VolumeAttachment pairs a storage-backend-neutral PreparedVolume with its
