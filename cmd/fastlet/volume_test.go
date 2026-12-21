@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	"fast-sandbox/internal/fastlet/server"
 	"fast-sandbox/internal/fastletauth"
+	"fast-sandbox/internal/nodecleanup"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	runtimefactory "fast-sandbox/internal/runtime/factory"
@@ -441,4 +444,48 @@ func (c *countingVolumeDriver) Name() volumecontract.DriverKind { return c.name 
 func (c *countingVolumeDriver) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest) (volumecontract.PreparedVolume, error) {
 	c.prepares.Add(1)
 	return c.VolumeDriver.Prepare(ctx, owner, req)
+}
+
+func TestRunVolumeBackendAsksNodeJanitorToReconcileLeaseConflicts(t *testing.T) {
+	socketDir, err := os.MkdirTemp("", "fsb-janitor")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socketPath := filepath.Join(socketDir, "janitor.sock")
+	listener, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	received := make(chan nodecleanup.ReconcileVolumeRequest, 1)
+	janitor := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req nodecleanup.ReconcileVolumeRequest
+			if r.URL.Path != nodecleanup.ReconcileVolumePath || json.NewDecoder(r.Body).Decode(&req) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			received <- req
+			w.WriteHeader(http.StatusNoContent)
+		}),
+		ReadHeaderTimeout: time.Second,
+	}
+	go func() { _ = janitor.Serve(listener) }()
+	t.Cleanup(func() { _ = janitor.Close() })
+
+	t.Setenv("FAST_SANDBOX_VOLUME_MOUNT_PATH", "/var/lib/fast-sandbox/volumes")
+	t.Setenv("FAST_SANDBOX_VOLUME_DRIVER", "posix")
+	t.Setenv("FAST_SANDBOX_NODE_CLEANUP_SOCKET", socketPath)
+
+	h := newFastletTestHarness(t)
+	fakeVol := drivertest.NewFakeBlockDriver(drivertest.NewFakeBlockStore())
+	var capturedVolCfg volumefactory.BackendConfig
+	h.deps.openVolumeBackend = func(_ context.Context, cfg volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+		capturedVolCfg = cfg
+		return fakeVol.Assembled(), volumecontract.CapabilityReport{Driver: fakeVol.Name(), State: volumecontract.CapabilityReady}, nil
+	}
+	require.NoError(t, runWithDeps(context.Background(), h.deps))
+
+	require.NotNil(t, capturedVolCfg.OnLeaseConflict, "a Prepare blocked by residual leases must be able to ask NodeJanitor for dead-lease recovery")
+	require.NoError(t, capturedVolCfg.OnLeaseConflict(context.Background(), volumecontract.VolumeClaimReconcileRequest{
+		Namespace: "team-a",
+		ClaimName: "workspace",
+	}))
+	assert.Equal(t, nodecleanup.ReconcileVolumeRequest{Namespace: "team-a", ClaimName: "workspace"}, <-received)
 }
