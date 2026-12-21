@@ -78,10 +78,11 @@ func TestCreateSandboxAdmitsVolumesWhenEnabledAndMapsErrors(t *testing.T) {
 		assert.Equal(t, "ws-1", rt.gotInput.Sandbox.Desired.Volumes[0].ClaimName)
 	})
 
-	t.Run("rejects checkpoint restore with volumes synchronously before side effects", func(t *testing.T) {
-		rt := newAdmissionRuntime()
-		mgr := newVolumeEnabledAdmissionManager(t, rt, rt.ProbeCapabilities, 1)
-		req := ensureRequest("sb-vol-restore", 1, 1)
+	t.Run("admits checkpoint restore with volumes when enabled", func(t *testing.T) {
+		base := newAdmissionRuntime()
+		rt := &volumeRecordingRuntime{admissionRuntime: base}
+		mgr := newVolumeEnabledAdmissionManager(t, rt, base.ProbeCapabilities, 1)
+		req := ensureRequest("sb-vol-restore", 2, 1)
 		req.Sandbox.Restore = &fastletapi.RestoreSpec{
 			ManifestRef:    "s3://bucket/checkpoints/cp-1/manifest.json",
 			ArtifactDigest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
@@ -93,11 +94,13 @@ func TestCreateSandboxAdmitsVolumesWhenEnabledAndMapsErrors(t *testing.T) {
 			Mounts:    []fastletapi.SandboxVolumeMountSpec{{MountPath: "/mnt/workspace"}},
 		}}
 		resp, err := mgr.CreateSandbox(t.Context(), req)
-		require.Error(t, err)
-		requireFastletCode(t, err, fastletapi.ErrorProfileMismatch)
-		assert.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
-		assert.Zero(t, rt.ensureCalls)
-		assert.Zero(t, resp.Admission.Used)
+		require.NoError(t, err)
+		assert.Equal(t, fastletapi.CreateDispositionCreated, resp.Disposition)
+		require.NotNil(t, rt.gotInput)
+		require.NotNil(t, rt.gotInput.Sandbox.Desired.Restore)
+		assert.Equal(t, req.Sandbox.Restore.ManifestRef, rt.gotInput.Sandbox.Desired.Restore.ManifestRef)
+		require.Len(t, rt.gotInput.Sandbox.Desired.Volumes, 1)
+		assert.Equal(t, "ws-restore", rt.gotInput.Sandbox.Desired.Volumes[0].ClaimName)
 	})
 
 	cases := []struct {

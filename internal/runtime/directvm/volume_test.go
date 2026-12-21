@@ -21,18 +21,19 @@ type recordingVolumeDriver struct {
 	inner  volumecontract.VolumeDriver
 	events *eventLog
 
-	mu               sync.Mutex
-	prepareErr       map[string]error
-	prepareLeak      map[string]error
-	syncPauseErr     map[string]error
-	syncPauseLeak    map[string]error
-	prepareResumeErr map[string]error
-	recoverErr       map[string]error
-	releaseErr       map[string]error
-	releaseCalls     []volumeReleaseCall
-	recoverCalls     []volumecontract.PersistedVolumeAttachment
-	syncPauseCalls   []string
-	resumeHandles    []volumecontract.PausedVolumeHandle
+	mu                sync.Mutex
+	prepareErr        map[string]error
+	prepareLeak       map[string]error
+	syncPauseErr      map[string]error
+	syncPauseLeak     map[string]error
+	prepareResumeErr  map[string]error
+	prepareResumeLeak map[string]error
+	recoverErr        map[string]error
+	releaseErr        map[string]error
+	releaseCalls      []volumeReleaseCall
+	recoverCalls      []volumecontract.PersistedVolumeAttachment
+	syncPauseCalls    []string
+	resumeHandles     []volumecontract.PausedVolumeHandle
 }
 
 type volumeReleaseCall struct {
@@ -42,15 +43,16 @@ type volumeReleaseCall struct {
 
 func newRecordingVolumeDriver(inner volumecontract.VolumeDriver, events *eventLog) *recordingVolumeDriver {
 	return &recordingVolumeDriver{
-		inner:            inner,
-		events:           events,
-		prepareErr:       make(map[string]error),
-		prepareLeak:      make(map[string]error),
-		syncPauseErr:     make(map[string]error),
-		syncPauseLeak:    make(map[string]error),
-		prepareResumeErr: make(map[string]error),
-		recoverErr:       make(map[string]error),
-		releaseErr:       make(map[string]error),
+		inner:             inner,
+		events:            events,
+		prepareErr:        make(map[string]error),
+		prepareLeak:       make(map[string]error),
+		syncPauseErr:      make(map[string]error),
+		syncPauseLeak:     make(map[string]error),
+		prepareResumeErr:  make(map[string]error),
+		prepareResumeLeak: make(map[string]error),
+		recoverErr:        make(map[string]error),
+		releaseErr:        make(map[string]error),
 	}
 }
 
@@ -102,9 +104,16 @@ func (d *recordingVolumeDriver) PrepareResume(ctx context.Context, owner fastlet
 	d.mu.Lock()
 	d.resumeHandles = append(d.resumeHandles, handle)
 	injected := d.prepareResumeErr[handle.ClaimName]
+	leakErr := d.prepareResumeLeak[handle.ClaimName]
 	d.mu.Unlock()
 	if injected != nil {
 		return volumecontract.PreparedVolume{}, injected
+	}
+	if leakErr != nil {
+		// Simulate WriteLease advancing the lease to Running before a trailing
+		// directory sync fails and returns an error.
+		_, _ = d.inner.PrepareResume(ctx, owner, handle)
+		return volumecontract.PreparedVolume{}, leakErr
 	}
 	return d.inner.PrepareResume(ctx, owner, handle)
 }
@@ -1335,10 +1344,23 @@ func TestCoordinatorConfirmedExitPreservesAcceptedCheckpointPausedVolumes(t *tes
 		cfg.VolumeDriver = volDriverB
 	})
 
+	// Inject a transient Cleanup error on first Recover so the record commits
+	// TerminalFailed (clearing PausedForCheckpoint while retaining PausedVolumes),
+	// then retry Recover via recoverTerminalFailedLocked.
+	hA.vmm.cleanupErr = errors.New("transient jail cleanup failure")
+	_, err = hB.coord.Recover(context.Background())
+	require.Error(t, err)
+	recMid, ok := hA.store.get(id1.SandboxUID)
+	require.True(t, ok)
+	assert.Equal(t, directvm.InstancePhaseTerminalFailed, recMid.Phase)
+	assert.False(t, recMid.ResourcesReleased)
+	assert.NotEmpty(t, recMid.PausedVolumes, "TerminalFailed retry must retain PausedVolumes disposition")
+
+	hA.vmm.cleanupErr = nil
 	_, err = hB.coord.Recover(context.Background())
 	require.NoError(t, err)
 	volDriverB.mu.Lock()
-	assert.Empty(t, volDriverB.releaseCalls, "confirmed-exit recovery of accepted checkpoint must preserve Paused leases")
+	assert.Empty(t, volDriverB.releaseCalls, "confirmed-exit and terminal-retry recovery of accepted checkpoint must preserve Paused leases")
 	volDriverB.mu.Unlock()
 
 	// Acknowledge/forget the TerminalFailed record via StopAndMarkReaping, then resume cleanly.
@@ -1525,6 +1547,207 @@ func TestCoordinatorUncertainSyncPauseFailureReacquiresAllVolumeLocksBeforeRecov
 	idxRecoverCap := indexOfEvent(ev2, "vmm.RecoverCapture")
 	require.True(t, idxResume0 >= 0 && idxRecover1 >= 0 && idxResume0 < idxRecoverCap && idxRecover1 < idxRecoverCap,
 		"all locks (including uncertain SyncPause claim) must be reacquired strictly before RecoverCapture: %v", ev2)
+}
+
+func TestCoordinatorStartingROXCheckpointCrashRecoversHandleBeforeSyncPause(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	driverA := drivertest.NewFakeBlockDriver(store)
+	var volDriverA *recordingVolumeDriver
+	var volVMM *volumeAwareVMM
+
+	hA := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriverA = newRecordingVolumeDriver(driverA, cfg.VMM.(*fakeVMM).events)
+		volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriverA
+	})
+
+	// Seed RO claim.
+	_, err := driverA.Prepare(context.Background(), makeIdentity("sb-seed-rox-start", 1, 1), volumecontract.VolumeRequest{
+		ClaimName: "ws-rox-start", SizeBytes: 1 << 30, ReadOnly: false, CreateIfNotExists: true, CacheType: volumecontract.CacheTypeUnsafe,
+	})
+	require.NoError(t, err)
+	require.NoError(t, driverA.Release(context.Background(), makeIdentity("sb-seed-rox-start", 1, 1), "ws-rox-start", volumecontract.ReleaseOptions{}))
+
+	id1 := makeIdentity("sb-rox-starting-crash", 1, 1)
+	spec := sampleVolumeSpec("ws-rox-start", true, false)
+	in1 := makeEnsureInput(id1, "tpl:pci")
+	in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	_, err = hA.coord.EnsureSandbox(context.Background(), in1)
+	require.NoError(t, err)
+
+	_, err = hA.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+		SandboxID: id1.SandboxUID, Identity: &id1, SnapshotID: "ckpt-rox-start", Mode: fastletapi.SnapshotModeFull, Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+	})
+	require.NoError(t, err)
+	hA.artifacts.mu.Lock()
+	handles := append([]volumecontract.PausedVolumeHandle(nil), hA.artifacts.checkpoints[0].artifact.PausedVolumes...)
+	hA.artifacts.mu.Unlock()
+	require.NoError(t, hA.coord.StopAndMarkReaping(context.Background(), id1))
+	require.NoError(t, hA.coord.ReapSandbox(context.Background(), id1))
+
+	// Simulate Fastlet crash during Starting on ROX-only checkpoint restore:
+	// PrepareResume persisted Running lease under id2, then process restarted
+	// with a brand-new driver (no in-memory handles).
+	id2 := makeIdentity("sb-rox-starting-crash", 2, 1)
+	preparedVol, err := driverA.PrepareResume(context.Background(), id2, handles[0])
+	require.NoError(t, err)
+	startingRec := directvm.InstanceRecord{
+		Attempt: directvm.VMRef{Identity: id2},
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: id2,
+			Desired: fastletapi.SandboxDesiredSpec{
+				Image:   "ckpt:ckpt-rox-start",
+				Volumes: []fastletapi.SandboxVolumeSpec{spec},
+				Restore: &fastletapi.RestoreSpec{ManifestRef: "ckpt:ckpt-rox-start", ArtifactDigest: "sha256:ckpt-rox-start"},
+			},
+		},
+		Phase: directvm.InstancePhaseStarting,
+		Prepared: &directvm.PreparedBoot{
+			Boot:          directvm.BootParameters{Kind: directvm.BootKindCheckpoint},
+			PausedVolumes: handles,
+		},
+		Volumes: []volumecontract.PersistedVolumeAttachment{{
+			ClaimName:   preparedVol.ClaimName,
+			HostSource:  preparedVol.HostSource,
+			Kind:        preparedVol.Kind,
+			FSUUID:      preparedVol.FSUUID,
+			ReadOnly:    preparedVol.ReadOnly,
+			CacheType:   preparedVol.CacheType,
+			VolumeEpoch: preparedVol.VolumeEpoch,
+		}},
+	}
+	require.NoError(t, hA.store.Commit(context.Background(), startingRec))
+
+	driverB := drivertest.NewFakeBlockDriver(store)
+	eventsB := &eventLog{}
+	volDriverB := newRecordingVolumeDriver(driverB, eventsB)
+	hA.vmm.events = eventsB
+	hA.store.events = eventsB
+	hA.artifacts.events = eventsB
+	hB := newTestHarness(t, func(cfg *directvm.Config) {
+		cfg.Store = hA.store
+		cfg.Artifacts = hA.artifacts
+		cfg.Storage = hA.storage
+		cfg.Network = hA.network
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriverB
+	})
+
+	_, err = hB.coord.Recover(context.Background())
+	require.NoError(t, err)
+	ev := eventsB.snapshot()
+	idxRec := indexOfEvent(ev, "volume.Recover:ws-rox-start")
+	idxSync := indexOfEvent(ev, "volume.SyncPause:ws-rox-start")
+	require.True(t, idxRec >= 0 && idxRec < idxSync, "Starting ROX crash recovery must Recover handle before SyncPause: %v", ev)
+	volDriverB.mu.Lock()
+	assert.Empty(t, volDriverB.releaseCalls)
+	volDriverB.mu.Unlock()
+
+	// Next attempt resumes cleanly.
+	hA.artifacts.bootKind = directvm.BootKindCheckpoint
+	hA.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+	hA.artifacts.pausedVolumes = handles
+	id3 := makeIdentity("sb-rox-starting-crash", 2, 2)
+	in3 := makeEnsureInput(id3, "ckpt:ckpt-rox-start")
+	in3.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	sb3, err := hB.coord.EnsureSandbox(context.Background(), in3)
+	require.NoError(t, err)
+	require.True(t, sb3.Observation.VerifiedRunning())
+}
+
+func TestCoordinatorPrepareResumeLeakRePausesFailedClaimAndRetainsOwnershipOnError(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	driver := drivertest.NewFakeBlockDriver(store)
+	var volDriver *recordingVolumeDriver
+	var volVMM *volumeAwareVMM
+
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriver = newRecordingVolumeDriver(driver, cfg.VMM.(*fakeVMM).events)
+		volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriver
+	})
+
+	id1 := makeIdentity("sb-pr-leak", 1, 1)
+	volSpecs := []fastletapi.SandboxVolumeSpec{
+		sampleVolumeSpec("ws-leak-0", false, true),
+		sampleVolumeSpec("ws-leak-1", false, true),
+	}
+	in1 := makeEnsureInput(id1, "tpl:pci")
+	in1.Sandbox.Desired.Volumes = volSpecs
+	_, err := h.coord.EnsureSandbox(context.Background(), in1)
+	require.NoError(t, err)
+
+	_, err = h.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+		SandboxID: id1.SandboxUID, Identity: &id1, SnapshotID: "ckpt-leak", Mode: fastletapi.SnapshotModeFull, Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+	})
+	require.NoError(t, err)
+	h.artifacts.mu.Lock()
+	handles := append([]volumecontract.PausedVolumeHandle(nil), h.artifacts.checkpoints[0].artifact.PausedVolumes...)
+	h.artifacts.mu.Unlock()
+	require.NoError(t, h.coord.StopAndMarkReaping(context.Background(), id1))
+	require.NoError(t, h.coord.ReapSandbox(context.Background(), id1))
+
+	h.artifacts.bootKind = directvm.BootKindCheckpoint
+	h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+	h.artifacts.pausedVolumes = handles
+
+	// Case 1: ws-leak-1 advances lease to Running before returning an error,
+	// AND rollback Recover fails transiently -> Preparing record MUST be retained.
+	volDriver.mu.Lock()
+	volDriver.prepareResumeLeak["ws-leak-1"] = errors.New("syncDir EIO")
+	volDriver.recoverErr["ws-leak-1"] = errors.New("transient storage error")
+	volDriver.mu.Unlock()
+
+	id2 := makeIdentity("sb-pr-leak", 2, 1)
+	in2 := makeEnsureInput(id2, "ckpt:ckpt-leak")
+	in2.Sandbox.Desired.Volumes = volSpecs
+	in2.Sandbox.Desired.Restore = &fastletapi.RestoreSpec{ManifestRef: "ckpt:ckpt-leak", ArtifactDigest: "sha256:ckpt-leak"}
+	_, err = h.coord.EnsureSandbox(context.Background(), in2)
+	require.Error(t, err)
+	_, stillExists := h.store.get(id2.SandboxUID)
+	require.True(t, stillExists, "Preparing record must be retained when re-pausing leaked PrepareResume claim fails")
+
+	// Once storage recovers, Recover re-pauses ws-leak-1 and forgets the Preparing record.
+	volDriver.mu.Lock()
+	delete(volDriver.recoverErr, "ws-leak-1")
+	delete(volDriver.prepareResumeLeak, "ws-leak-1")
+	volDriver.mu.Unlock()
+	_, err = h.coord.Recover(context.Background())
+	require.NoError(t, err)
+	_, stillExists = h.store.get(id2.SandboxUID)
+	assert.False(t, stillExists)
+
+	// Case 2: ws-leak-1 leaks again, rollback succeeds immediately -> both
+	// claims are re-paused, record forgotten, and attempt 3 resumes cleanly.
+	volDriver.mu.Lock()
+	volDriver.prepareResumeLeak["ws-leak-1"] = errors.New("syncDir EIO")
+	volDriver.mu.Unlock()
+	id3 := makeIdentity("sb-pr-leak", 2, 2)
+	in3 := makeEnsureInput(id3, "ckpt:ckpt-leak")
+	in3.Sandbox.Desired.Volumes = volSpecs
+	in3.Sandbox.Desired.Restore = &fastletapi.RestoreSpec{ManifestRef: "ckpt:ckpt-leak", ArtifactDigest: "sha256:ckpt-leak"}
+	_, err = h.coord.EnsureSandbox(context.Background(), in3)
+	require.Error(t, err)
+	_, stillExists = h.store.get(id3.SandboxUID)
+	assert.False(t, stillExists)
+
+	volDriver.mu.Lock()
+	delete(volDriver.prepareResumeLeak, "ws-leak-1")
+	assert.Empty(t, volDriver.releaseCalls)
+	volDriver.mu.Unlock()
+
+	id4 := makeIdentity("sb-pr-leak", 2, 3)
+	in4 := makeEnsureInput(id4, "ckpt:ckpt-leak")
+	in4.Sandbox.Desired.Volumes = volSpecs
+	in4.Sandbox.Desired.Restore = &fastletapi.RestoreSpec{ManifestRef: "ckpt:ckpt-leak", ArtifactDigest: "sha256:ckpt-leak"}
+	sb4, err := h.coord.EnsureSandbox(context.Background(), in4)
+	require.NoError(t, err)
+	require.True(t, sb4.Observation.VerifiedRunning())
 }
 
 func TestCoordinatorVolumePostResumeRWOCheckpointFailureFencesStaleReplay(t *testing.T) {

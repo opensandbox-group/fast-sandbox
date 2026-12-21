@@ -9,7 +9,6 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
-	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 type recoveredEntry struct {
@@ -106,7 +105,14 @@ func (c *Coordinator) recoverTerminalFailedLocked(
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
-	if err := c.teardownRecord(ctx, &record, alreadyExited, nil, true, record.FailureMessage); err != nil {
+	preservePaused := !record.CaptureFenced && len(record.PausedVolumes) > 0
+	if err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+		alreadyExited:     alreadyExited,
+		quiesceVolumes:    !alreadyExited && !preservePaused,
+		skipVolumeRelease: preservePaused,
+		retainTerminal:    true,
+		terminalMessage:   record.FailureMessage,
+	}); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{
@@ -166,37 +172,7 @@ func (c *Coordinator) rePausePreparingCheckpointVolumes(ctx context.Context, rec
 	if record.Prepared == nil || len(record.Prepared.PausedVolumes) == 0 {
 		return nil
 	}
-	if c.volumeDriver == nil {
-		return fmt.Errorf("%w: recovering preparing checkpoint resume for sandbox %s requires a configured VolumeDriver",
-			runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
-	}
-	var errs []error
-	for i := len(record.Prepared.PausedVolumes) - 1; i >= 0; i-- {
-		handle := record.Prepared.PausedVolumes[i]
-		persisted := volumecontract.PersistedVolumeAttachment{
-			ClaimName:   handle.ClaimName,
-			FSUUID:      handle.FSUUID,
-			ReadOnly:    handle.ReadOnly,
-			CacheType:   handle.CacheType,
-			VolumeEpoch: handle.VolumeEpoch,
-		}
-		if _, err := c.volumeDriver.Recover(ctx, record.Config.Identity, persisted); err != nil {
-			// IdentityFenced/NotPrepared/NotFound/InUse mean this Preparing
-			// attempt did not acquire (or no longer owns) the claim lease.
-			if errors.Is(err, volumecontract.ErrVolumeIdentityFenced) ||
-				errors.Is(err, volumecontract.ErrVolumeNotPrepared) ||
-				errors.Is(err, volumecontract.ErrVolumeNotFound) ||
-				errors.Is(err, volumecontract.ErrVolumeInUse) {
-				continue
-			}
-			errs = append(errs, fmt.Errorf("recover preparing checkpoint volume %q: %w", handle.ClaimName, err))
-			continue
-		}
-		if _, err := c.volumeDriver.SyncPause(ctx, record.Config.Identity, handle.ClaimName); err != nil {
-			errs = append(errs, fmt.Errorf("re-pause preparing checkpoint volume %q: %w", handle.ClaimName, err))
-		}
-	}
-	return errors.Join(errs...)
+	return c.rePauseCheckpointVolumeHandles(ctx, record.Config.Identity, record.Prepared.PausedVolumes)
 }
 
 // recoverReapingLocked finishes tearing down an attempt that was detached for
@@ -781,6 +757,9 @@ func (c *Coordinator) commitExitedTerminalFailureLocked(ctx context.Context, rec
 	record.PID = 0
 	record.RecoveryRequired = false
 	record.BootRecoveryPending = false
+	if record.CaptureFenced || record.PausedForCheckpoint == "" {
+		record.PausedVolumes = nil
+	}
 	record.CaptureFenced = false
 	record.PausedForCheckpoint = ""
 	return c.store.Commit(ctx, record)
@@ -811,6 +790,9 @@ func (c *Coordinator) RecordTerminalFailure(ctx context.Context, identity fastle
 	if !runtimecontract.SameRuntimeIdentity(record.Config.Identity, identity) {
 		return fmt.Errorf("%w: terminal failure target %s does not match durable attempt",
 			ErrIdentityMismatch, identity.SandboxUID)
+	}
+	if record.CaptureFenced || record.PausedForCheckpoint == "" {
+		record.PausedVolumes = nil
 	}
 	record.Phase = InstancePhaseTerminalFailed
 	record.FailureMessage = message
@@ -855,5 +837,12 @@ func (c *Coordinator) CleanupTerminalFailure(ctx context.Context, identity fastl
 	if record.ResourcesReleased {
 		return nil
 	}
-	return c.teardownRecord(ctx, &record, false, nil, true, record.FailureMessage)
+	preservePaused := !record.CaptureFenced && len(record.PausedVolumes) > 0
+	return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+		alreadyExited:     false,
+		quiesceVolumes:    !preservePaused,
+		skipVolumeRelease: preservePaused,
+		retainTerminal:    true,
+		terminalMessage:   record.FailureMessage,
+	})
 }

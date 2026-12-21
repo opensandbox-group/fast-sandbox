@@ -27,16 +27,17 @@ import (
 //  5. Failed rollbacks keep the durable record when any resource release fails
 //     or VMM exit cannot be confirmed.
 type preparedResources struct {
-	disk             DiskAttachment
-	slot             fastletnetwork.Slot
-	slotAcquired     bool
-	networkNotified  bool
-	cgroupCreated    bool
-	infraPrepared    bool
-	preparedInfra    *fastletinfra.PreparedInstance
-	volumes          []VolumeAttachment
-	attemptedVolumes []fastletapi.SandboxVolumeSpec
-	checkpointResume bool
+	disk                   DiskAttachment
+	slot                   fastletnetwork.Slot
+	slotAcquired           bool
+	networkNotified        bool
+	cgroupCreated          bool
+	infraPrepared          bool
+	preparedInfra          *fastletinfra.PreparedInstance
+	volumes                []VolumeAttachment
+	attemptedVolumes       []fastletapi.SandboxVolumeSpec
+	attemptedPausedVolumes []volumecontract.PausedVolumeHandle
+	checkpointResume       bool
 }
 
 func (c *Coordinator) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
@@ -254,8 +255,13 @@ func (c *Coordinator) prepareVolumesLocked(
 		}
 		res.checkpointResume = true
 		res.volumes = make([]VolumeAttachment, 0, len(prepared.PausedVolumes))
+		res.attemptedPausedVolumes = make([]volumecontract.PausedVolumeHandle, 0, len(prepared.PausedVolumes))
 		record.Volumes = make([]volumecontract.PersistedVolumeAttachment, 0, len(prepared.PausedVolumes))
 		for i, handle := range prepared.PausedVolumes {
+			// Record every attempted handle before PrepareResume so pre-launch
+			// rollback also reconciles a claim whose lease advanced to Running
+			// before failing on a trailing syncDir.
+			res.attemptedPausedVolumes = append(res.attemptedPausedVolumes, handle)
 			preparedVol, err := c.volumeDriver.PrepareResume(ctx, record.Config.Identity, handle)
 			if err != nil {
 				return err
@@ -509,7 +515,7 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 
 	var releaseErrs []error
 	if res.checkpointResume {
-		if err := c.syncPauseRollbackVolumes(cleanupCtx, record); err != nil {
+		if err := c.rePauseCheckpointVolumeHandles(cleanupCtx, record.Config.Identity, res.attemptedPausedVolumes); err != nil {
 			releaseErrs = append(releaseErrs, err)
 		}
 	} else if err := c.releaseVolumes(cleanupCtx, record, false, res.attemptedVolumes); err != nil {
@@ -829,6 +835,9 @@ func (c *Coordinator) teardownRecordWithOptions(
 		record.BootRecoveryPending = false
 		record.CaptureFenced = false
 		record.PausedForCheckpoint = ""
+		if !opts.skipVolumeRelease {
+			record.PausedVolumes = nil
+		}
 		if err := c.store.Commit(ctx, *record); err != nil {
 			return err
 		}
@@ -1013,18 +1022,63 @@ func (c *Coordinator) syncPauseRollbackVolumes(ctx context.Context, record Insta
 	if len(record.Volumes) == 0 {
 		return nil
 	}
-	if c.volumeDriver == nil {
-		return fmt.Errorf("%w: sandbox %s has %d resumed volume claim(s) but no VolumeDriver is configured",
-			runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID, len(record.Volumes))
-	}
-	var errs []error
-	for i := len(record.Volumes) - 1; i >= 0; i-- {
-		claimName := record.Volumes[i].ClaimName
-		if claimName == "" {
+	handles := make([]volumecontract.PausedVolumeHandle, 0, len(record.Volumes))
+	for _, att := range record.Volumes {
+		if att.ClaimName == "" {
 			continue
 		}
-		if _, err := c.volumeDriver.SyncPause(ctx, record.Config.Identity, claimName); err != nil {
-			errs = append(errs, err)
+		handles = append(handles, volumecontract.PausedVolumeHandle{
+			ClaimName:   att.ClaimName,
+			FSUUID:      att.FSUUID,
+			ReadOnly:    att.ReadOnly,
+			CacheType:   att.CacheType,
+			VolumeEpoch: att.VolumeEpoch,
+		})
+	}
+	return c.rePauseCheckpointVolumeHandles(ctx, record.Config.Identity, handles)
+}
+
+func (c *Coordinator) rePauseCheckpointVolumeHandles(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	handles []volumecontract.PausedVolumeHandle,
+) error {
+	if len(handles) == 0 {
+		return nil
+	}
+	if c.volumeDriver == nil {
+		return fmt.Errorf("%w: sandbox %s has %d checkpoint volume claim(s) but no VolumeDriver is configured",
+			runtimecontract.ErrRuntimeCapabilityUnavailable, identity.SandboxUID, len(handles))
+	}
+	var errs []error
+	for i := len(handles) - 1; i >= 0; i-- {
+		handle := handles[i]
+		if handle.ClaimName == "" {
+			continue
+		}
+		persisted := volumecontract.PersistedVolumeAttachment{
+			ClaimName:   handle.ClaimName,
+			FSUUID:      handle.FSUUID,
+			ReadOnly:    handle.ReadOnly,
+			CacheType:   handle.CacheType,
+			VolumeEpoch: handle.VolumeEpoch,
+		}
+		// Recover before SyncPause so restart recovery (Starting/Preparing
+		// crashes with no in-memory lock handle) and uncertain PrepareResume
+		// failures (lease written Running before trailing error) reacquire the
+		// lock handle before transitioning the lease back to Paused.
+		if _, err := c.volumeDriver.Recover(ctx, identity, persisted); err != nil {
+			if errors.Is(err, volumecontract.ErrVolumeIdentityFenced) ||
+				errors.Is(err, volumecontract.ErrVolumeNotPrepared) ||
+				errors.Is(err, volumecontract.ErrVolumeNotFound) ||
+				errors.Is(err, volumecontract.ErrVolumeInUse) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("recover checkpoint volume %q for re-pause: %w", handle.ClaimName, err))
+			continue
+		}
+		if _, err := c.volumeDriver.SyncPause(ctx, identity, handle.ClaimName); err != nil {
+			errs = append(errs, fmt.Errorf("re-pause checkpoint volume %q: %w", handle.ClaimName, err))
 		}
 	}
 	return errors.Join(errs...)
