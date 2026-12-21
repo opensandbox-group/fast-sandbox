@@ -672,6 +672,60 @@ type dumpPlan struct {
 	memoryLogicalBytes   int64
 	memoryAllocatedBytes int64
 	pauseWindow          time.Duration
+	verifiedFiles        map[string]agentpull.VerifiedFile
+	// rootfsHash delivers the proof of the reflinked staged rootfs, hashed
+	// in the background from the clone on, so the hash runs during the
+	// pause, the dump and the relocation instead of after them.
+	rootfsHash chan stagedProof
+}
+
+// stagedProof is the outcome of one background staged-file hash.
+type stagedProof struct {
+	path  string
+	proof agentpull.VerifiedFile
+	err   error
+}
+
+// hashStagedRootfs hashes the staged rootfs in the background (a variable
+// so tests can observe it).
+var hashStagedRootfs = agentpull.HashAndTrackFile
+
+// startRootfsHash hashes the staged rootfs in the background. Only for a
+// reflink clone: it is immutable from the clone on (guest writes COW into
+// the instance's own extents), so hashing it concurrently with the pause
+// window is safe. The assembly still checks the proof against the file.
+func (p *dumpPlan) startRootfsHash(path string) {
+	p.rootfsHash = make(chan stagedProof, 1)
+	go func(out chan<- stagedProof) {
+		_, _, proof, err := hashStagedRootfs(path)
+		out <- stagedProof{path: path, proof: proof, err: err}
+	}(p.rootfsHash)
+}
+
+// discardStaging drops the staged set of a failed snapshot, after the
+// background rootfs hash (which reads from it) has finished.
+func (p *dumpPlan) discardStaging() {
+	p.awaitRootfsHash()
+	_ = os.RemoveAll(p.staging)
+}
+
+// awaitRootfsHash waits for the background rootfs hash (if any) and records
+// its proof for the manifest assembly. A failed hash is dropped: the
+// assembly hashes the file itself.
+func (p *dumpPlan) awaitRootfsHash() {
+	if p.rootfsHash == nil {
+		return
+	}
+	result := <-p.rootfsHash
+	p.rootfsHash = nil
+	if result.err != nil {
+		klog.InfoS("background rootfs hash failed; the manifest assembly hashes it", "path", result.path, "err", result.err)
+		return
+	}
+	if p.verifiedFiles == nil {
+		p.verifiedFiles = map[string]agentpull.VerifiedFile{}
+	}
+	p.verifiedFiles[filepath.Base(result.path)] = result.proof
 }
 
 // spillDirect reports whether OCI packing reads vmstate/memory straight from spillDir.

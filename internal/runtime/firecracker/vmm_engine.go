@@ -1070,14 +1070,14 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return directvm.BootArtifact{}, err
 	}
 
 	if capErr := e.ensurePostDumpPackCapacity(ctx, plan, isOCI); capErr != nil {
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		if plan.keepPaused {
 			capErr = e.rollbackPausedCaptureEndpoint(ctx, endpoint, &plan, state, capErr)
 		}
@@ -1086,11 +1086,12 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 
 	vmstatePath := plan.vmstateFilePath()
 	memoryPath := plan.memoryFilePath()
-	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, e.ociRoot, plan.staging, plan.sandboxDir, kind, vmstatePath, memoryPath, nil)
+	plan.awaitRootfsHash()
+	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, e.ociRoot, plan.staging, plan.sandboxDir, kind, vmstatePath, memoryPath, plan.verifiedFiles)
 	if err != nil {
 		plan.cleanupSpill()
 		e.NotifySpillFreed()
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		if plan.keepPaused {
 			err = e.rollbackPausedCaptureEndpoint(ctx, endpoint, &plan, state, err)
 		}
@@ -1367,6 +1368,11 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
 	rootfsCloned := !isOCI && reflinkOnly(targets.rootfs, stagedRootfs) == nil
+	if rootfsCloned {
+		// The clone is immutable from here on: hash it while the VM is
+		// paused, dumped and its memory relocated.
+		plan.startRootfsHash(stagedRootfs)
+	}
 
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()

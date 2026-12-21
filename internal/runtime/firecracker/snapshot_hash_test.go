@@ -134,3 +134,56 @@ func TestCollectSnapshotManifestEntriesHashesEachFileOnce(t *testing.T) {
 		require.Equal(t, want, entries.Verified[name].SHA256())
 	}
 }
+
+// The cloned rootfs is hashed in the background; the assembly gets its proof
+// and does not read the file again.
+func TestBackgroundRootfsHashFeedsTheAssembly(t *testing.T) {
+	staging := t.TempDir()
+	for _, name := range []string{publishedRootfsName, vmstateSnapshotName, memorySnapshotName} {
+		require.NoError(t, os.WriteFile(filepath.Join(staging, name), []byte(name+"-bytes"), 0o640))
+	}
+	plan := &dumpPlan{staging: staging}
+	plan.startRootfsHash(filepath.Join(staging, publishedRootfsName))
+	plan.awaitRootfsHash()
+	require.Nil(t, plan.rootfsHash)
+	require.Contains(t, plan.verifiedFiles, publishedRootfsName)
+
+	hashed := countStagedHashes(t)
+	_, err := collectSnapshotManifestEntries(staging, "", "", false, plan.verifiedFiles)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{vmstateSnapshotName, memorySnapshotName}, hashed())
+}
+
+// A failed background hash is dropped; the assembly hashes the file itself.
+func TestFailedBackgroundRootfsHashFallsBack(t *testing.T) {
+	original := hashStagedRootfs
+	t.Cleanup(func() { hashStagedRootfs = original })
+	hashStagedRootfs = func(string) (string, int64, agentpull.VerifiedFile, error) {
+		return "", 0, agentpull.VerifiedFile{}, os.ErrPermission
+	}
+	plan := &dumpPlan{staging: t.TempDir()}
+	plan.startRootfsHash(filepath.Join(plan.staging, publishedRootfsName))
+	plan.awaitRootfsHash()
+	require.Empty(t, plan.verifiedFiles)
+}
+
+// Discarding the staged set waits for the hash that reads from it.
+func TestDiscardStagingWaitsForBackgroundRootfsHash(t *testing.T) {
+	original := hashStagedRootfs
+	t.Cleanup(func() { hashStagedRootfs = original })
+	release := make(chan struct{})
+	var finished bool
+	hashStagedRootfs = func(path string) (string, int64, agentpull.VerifiedFile, error) {
+		<-release
+		finished = true
+		return original(path)
+	}
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(staging, publishedRootfsName), []byte("rootfs"), 0o640))
+	plan := &dumpPlan{staging: staging}
+	plan.startRootfsHash(filepath.Join(staging, publishedRootfsName))
+	close(release)
+	plan.discardStaging()
+	require.True(t, finished, "staging is removed only after the hash finished")
+	require.NoDirExists(t, staging)
+}
