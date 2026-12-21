@@ -18,6 +18,7 @@ import (
 	infracontract "fast-sandbox/internal/infra/contract"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 const defaultCleanupTimeout = 30 * time.Second
@@ -65,6 +66,7 @@ type Config struct {
 	GuestInfra   GuestInfraDeliverer
 	RestoreInfra RestoreInfraQualifier
 	StateMover   runtimecontract.StateMover
+	VolumeDriver volumecontract.VolumeDriver
 
 	SnapshotChecker    SnapshotEligibilityChecker
 	SnapshotCleaner    SnapshotStagingCleaner
@@ -112,6 +114,7 @@ type Coordinator struct {
 	guestInfra   GuestInfraDeliverer
 	restoreInfra RestoreInfraQualifier
 	stateMover   runtimecontract.StateMover
+	volumeDriver volumecontract.VolumeDriver
 
 	snapshotChecker    SnapshotEligibilityChecker
 	snapshotCleaner    SnapshotStagingCleaner
@@ -153,6 +156,7 @@ func New(cfg Config) (*Coordinator, error) {
 	if !nodeCaps.RootfsOnlySnapshots {
 		nodeCaps.NativeRootfsOnlySnapshots = false
 	}
+	nodeCaps.Volumes = cfg.VolumeDriver != nil
 
 	stagingRoot := cfg.StagingRoot
 	if stagingRoot == "" && cfg.StateRoot != "" {
@@ -190,6 +194,7 @@ func New(cfg Config) (*Coordinator, error) {
 		guestInfra:              cfg.GuestInfra,
 		restoreInfra:            cfg.RestoreInfra,
 		stateMover:              cfg.StateMover,
+		volumeDriver:            cfg.VolumeDriver,
 		snapshotChecker:         cfg.SnapshotChecker,
 		snapshotCleaner:         cfg.SnapshotCleaner,
 		publishingRecorder:      cfg.PublishingRecorder,

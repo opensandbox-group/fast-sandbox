@@ -383,6 +383,20 @@ func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *Insta
 			record.InfraDiagnostics = preparedInfra.Diagnostics
 		}
 	}
+	if len(record.Volumes) > 0 {
+		if c.volumeDriver == nil {
+			return fmt.Errorf("%w: sandbox %s has persisted volumes but no VolumeDriver is configured",
+				runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
+		}
+		for i, att := range record.Volumes {
+			recovered, err := c.volumeDriver.Recover(ctx, record.Config.Identity, att)
+			if err != nil {
+				return fmt.Errorf("recover volume %q for sandbox %s: %w",
+					att.ClaimName, record.Config.Identity.SandboxUID, err)
+			}
+			record.Volumes[i] = persistedVolumeFromPrepared(recovered)
+		}
+	}
 	return nil
 }
 

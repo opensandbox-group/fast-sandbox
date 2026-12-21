@@ -182,8 +182,9 @@ func (c *RuntimeSandboxConfig) UnmarshalJSON(data []byte) error {
 // EnsureSandboxInput represents one idempotent Ensure call. RequestID
 // correlates the invocation but is not part of the stable runtime identity.
 type EnsureSandboxInput struct {
-	RequestID string               `json:"requestId,omitempty"`
-	Sandbox   RuntimeSandboxConfig `json:"sandbox"`
+	RequestID               string               `json:"requestId,omitempty"`
+	Sandbox                 RuntimeSandboxConfig `json:"sandbox"`
+	ExpectEntrypointRestart bool                 `json:"expectEntrypointRestart,omitempty"`
 }
 
 // NetworkAllocation is produced by a runtime driver after admission. It is
@@ -313,6 +314,11 @@ type FastletStatus struct {
 	// allowed while new unpinned creates are fenced away from this node.
 	NodeRuntimeUnavailable bool   `json:"nodeRuntimeUnavailable,omitempty"`
 	NodeRuntimeReason      string `json:"nodeRuntimeReason,omitempty"`
+	// VolumeState and VolumeReason surface the independently probed readiness
+	// of the optional shared-filesystem VolumeDriver backend without gating
+	// RuntimeReady for non-volume sandboxes.
+	VolumeState  string `json:"volumeState,omitempty"`
+	VolumeReason string `json:"volumeReason,omitempty"`
 }
 
 // CapabilityRootfsOnlySnapshots marks a Fastlet whose runtime driver
@@ -332,6 +338,10 @@ const CapabilityRootfsBootCreate = "rootfsBootCreate"
 // OCI snapshot/checkpoint artifacts locally before remote upload completes so
 // hard-affinity consumers can use Publishing artifacts on the same node.
 const CapabilityPublishingLocalConsume = "publishingLocalConsume"
+
+// CapabilityVolumes marks a Fastlet whose runtime backend has a healthy
+// VolumeDriver assembled and can attach persistent virtio-blk volumes.
+const CapabilityVolumes = "volumes"
 
 const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
 
@@ -648,6 +658,10 @@ type RuntimeDiagnostics struct {
 	State              string `json:"state"`
 	Reason             string `json:"reason,omitempty"`
 	Message            string `json:"message,omitempty"`
+	VolumeDriver       string `json:"volumeDriver,omitempty"`
+	VolumeState        string `json:"volumeState,omitempty"`
+	VolumeReason       string `json:"volumeReason,omitempty"`
+	VolumeMessage      string `json:"volumeMessage,omitempty"`
 }
 
 // SandboxDiagnosticEvent is a bounded Fastlet-side lifecycle record. It is

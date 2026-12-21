@@ -2,8 +2,10 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -18,6 +20,7 @@ import (
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 type Clock interface {
@@ -188,6 +191,7 @@ func (m *SandboxManager) prepareCreateInput(req *fastletapi.CreateSandboxRequest
 			Identity: identity,
 			Desired:  req.Sandbox.DeepCopy(), Limits: limits,
 		},
+		ExpectEntrypointRestart: expectEntrypointRestartFromBindings(req.ActionBindings),
 	}
 	if req.Resources != nil && m.resourceAdmission != nil && m.resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion {
 		input.Sandbox.CPURequest = req.Resources.Requests.CPU
@@ -336,15 +340,29 @@ func (m *SandboxManager) handleRuntimeCreateFailure(ctx context.Context, input *
 	// node for the same image.
 	code := fastletapi.ErrorRuntimeUnavailable
 	retryable := true
-	if errors.Is(runtimeErr, ErrNetworkUnavailable) {
+	switch {
+	case errors.Is(runtimeErr, ErrNetworkUnavailable):
 		code = fastletapi.ErrorNetworkUnavailable
-	} else if errors.Is(runtimeErr, ErrInfraUnavailable) {
+	case errors.Is(runtimeErr, ErrInfraUnavailable):
 		code = fastletapi.ErrorInfraUnavailable
-	} else if errors.Is(runtimeErr, ErrIncompatibleArtifact) {
+	case errors.Is(runtimeErr, ErrIncompatibleArtifact):
 		code = fastletapi.ErrorProfileMismatch
 		retryable = false
-	} else if errors.Is(runtimeErr, ErrLocalArtifactUnavailable) {
+	case errors.Is(runtimeErr, ErrLocalArtifactUnavailable):
 		code = fastletapi.ErrorLocalArtifactUnavailable
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrVolumeInUse),
+		errors.Is(runtimeErr, volumecontract.ErrVolumeRecoveryRequired):
+		code = fastletapi.ErrorVolumeInUse
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrVolumeCapacityMismatch):
+		code = fastletapi.ErrorVolumeCapacityMismatch
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrVolumeNotFound):
+		code = fastletapi.ErrorVolumeNotFound
+		retryable = false
+	case errors.Is(runtimeErr, volumecontract.ErrInvalidVolumeRequest):
+		code = fastletapi.ErrorProfileMismatch
 		retryable = false
 	}
 	message := runtimeErr.Error()
@@ -1060,10 +1078,33 @@ func (m *SandboxManager) validateCreateRequest(req *fastletapi.CreateSandboxRequ
 	if m.fastletPodUID != "" && req.Identity.FastletPodUID != m.fastletPodUID {
 		return fastletError(fastletapi.ErrorStaleAssignment, "request targets a different Fastlet Pod UID", false)
 	}
-	if len(req.Sandbox.Volumes) > 0 {
+	if len(req.Sandbox.Volumes) > 0 && !m.caps.Node.Volumes {
 		return fastletError(fastletapi.ErrorProfileMismatch, "sandbox volumes are not yet supported by this Fastlet", false)
 	}
 	return nil
+}
+
+func expectEntrypointRestartFromBindings(bindings []fastletapi.ActionBindingInput) bool {
+	for _, b := range bindings {
+		if b.Handler != "runtime-init" || strings.TrimSpace(b.Input) == "" {
+			continue
+		}
+		var payload struct {
+			EntrypointPolicy      string `json:"entrypointPolicy"`
+			EntrypointPolicySnake string `json:"entrypoint_policy"`
+		}
+		if err := json.Unmarshal([]byte(b.Input), &payload); err != nil {
+			continue
+		}
+		policy := strings.TrimSpace(payload.EntrypointPolicy)
+		if policy == "" {
+			policy = strings.TrimSpace(payload.EntrypointPolicySnake)
+		}
+		if strings.EqualFold(policy, "restart") {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *SandboxManager) admissionStatusLocked() fastletapi.AdmissionStatus {
@@ -1353,7 +1394,9 @@ func fastletErrorWithCause(code fastletapi.FastletErrorCode, message string, ret
 
 func defaultCreateDisposition(code fastletapi.FastletErrorCode) fastletapi.CreateDisposition {
 	switch code {
-	case fastletapi.ErrorCapacityRejected, fastletapi.ErrorDraining, fastletapi.ErrorProfileMismatch, fastletapi.ErrorLocalArtifactUnavailable:
+	case fastletapi.ErrorCapacityRejected, fastletapi.ErrorDraining, fastletapi.ErrorProfileMismatch,
+		fastletapi.ErrorLocalArtifactUnavailable, fastletapi.ErrorVolumeInUse,
+		fastletapi.ErrorVolumeCapacityMismatch, fastletapi.ErrorVolumeNotFound:
 		return fastletapi.CreateDispositionRejectedBeforeSideEffects
 	case fastletapi.ErrorInProgress:
 		return fastletapi.CreateDispositionInProgress

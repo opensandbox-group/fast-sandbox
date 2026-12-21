@@ -76,6 +76,7 @@ type DriveRequest struct {
 	PathOnHost   string `json:"path_on_host"`
 	IsRootDevice bool   `json:"is_root_device"`
 	IsReadOnly   bool   `json:"is_read_only,omitempty"`
+	IOEngine     string `json:"io_engine,omitempty"`
 	CacheType    string `json:"cache_type,omitempty"`
 }
 

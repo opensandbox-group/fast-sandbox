@@ -20,6 +20,7 @@ import (
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/pkg/util/idgen"
 )
 
@@ -39,6 +40,7 @@ type SandboxManagerConfig struct {
 	InfraRevision      string
 	InfraManager       *fastletinfra.Manager
 	ActionManager      *fastletaction.Manager
+	VolumeProbe        volumecontract.ProbeFunc
 }
 
 type SandboxManager struct {
@@ -55,6 +57,7 @@ type SandboxManager struct {
 	runtime                     runtimecontract.SandboxRuntime
 	caps                        runtimecontract.Capabilities
 	probe                       runtimecontract.ProbeFunc
+	volumeProbe                 volumecontract.ProbeFunc
 	runtimeName                 string
 	capacity                    int
 	runtimeProfileHash          string
@@ -207,7 +210,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		}
 	}
 	manager := &SandboxManager{
-		runtime: backend.Runtime, caps: backend.Capabilities, probe: probe,
+		runtime: backend.Runtime, caps: backend.Capabilities, probe: probe, volumeProbe: config.VolumeProbe,
 		runtimeName: string(config.RuntimeName), capacity: config.Capacity,
 		runtimeProfileHash: config.RuntimeProfileHash,
 		resourceProfile:    profile, resourceProfileHash: resourceHash,
@@ -909,6 +912,31 @@ func (m *SandboxManager) probeRuntime(ctx context.Context) CapabilityReport {
 	return m.probe(ctx)
 }
 
+const volumeProbeTimeout = 2 * time.Second
+
+func (m *SandboxManager) probeVolume(ctx context.Context) (volumecontract.CapabilityReport, bool) {
+	if m.volumeProbe == nil {
+		return volumecontract.CapabilityReport{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, volumeProbeTimeout)
+	defer cancel()
+	return m.volumeProbe(probeCtx), true
+}
+
+// VolumeStatus probes the optional VolumeDriver readiness independently of the
+// core runtime probe so degraded storage never crash-loops Fastlet or blocks
+// non-volume sandboxes.
+func (m *SandboxManager) VolumeStatus(ctx context.Context) (state, reason string, configured, ready bool) {
+	report, ok := m.probeVolume(ctx)
+	if !ok {
+		return "", "", false, false
+	}
+	return string(report.State), report.Reason, true, report.Ready()
+}
+
 func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.RuntimeDiagnostics {
 	report := m.probeRuntime(ctx)
 	infraRevision, infraReady, _, infraMessage := m.InfraStatus()
@@ -916,13 +944,20 @@ func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.Runt
 	if infraReady {
 		infraState = string(apiv1alpha2.InfraComponentReady)
 	}
-	return fastletapi.RuntimeDiagnostics{
+	diag := fastletapi.RuntimeDiagnostics{
 		RuntimeProfileHash: m.runtimeProfileHash,
 		InfraRevision:      infraRevision, InfraState: infraState, InfraMessage: infraMessage,
 		State:   string(report.State),
 		Reason:  report.Reason,
 		Message: report.Message,
 	}
+	if volReport, ok := m.probeVolume(ctx); ok {
+		diag.VolumeDriver = string(volReport.Driver)
+		diag.VolumeState = string(volReport.State)
+		diag.VolumeReason = volReport.Reason
+		diag.VolumeMessage = volReport.Message
+	}
+	return diag
 }
 
 const (

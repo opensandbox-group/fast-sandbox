@@ -154,6 +154,7 @@ func openBackendByDriver(ctx context.Context, cfg BackendConfig) (AssembledBacke
 			StateMover:        cfg.StateMover,
 			AgentSocket:       cfg.AgentSocket,
 			BoundedRootfsBoot: cfg.BoundedRootfsBoot,
+			VolumeDriver:      cfg.VolumeDriver,
 		})
 		if err != nil {
 			return AssembledBackend{}, err

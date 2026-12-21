@@ -45,6 +45,9 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	runtimefactory "fast-sandbox/internal/runtime/factory"
 	"fast-sandbox/internal/runtimeenv"
+	volumecatalog "fast-sandbox/internal/volume/catalog"
+	volumecontract "fast-sandbox/internal/volume/contract"
+	volumefactory "fast-sandbox/internal/volume/factory"
 )
 
 const (
@@ -114,6 +117,7 @@ type fastletDeps struct {
 	newNetworkManager    func(int, string, runtimecatalog.NetworkMode) (*fastletnetwork.Manager, error)
 	stopNetworkManager   func(context.Context, *fastletnetwork.Manager) error
 	newInfraManager      func(string, runtimecatalog.RuntimeProfile, string, string, runtimeenv.ResolvedRuntimePlan, registryconfig.Provider) (*fastletinfra.Manager, error)
+	openVolumeBackend    func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error)
 	openBackend          func(context.Context, runtimefactory.BackendConfig) (runtimefactory.AssembledBackend, runtimefactory.CapabilityReport, error)
 	newSandboxManager    func(runtimecontract.Backend, runtimecontract.ProbeFunc, fastletsandbox.SandboxManagerConfig) (*fastletsandbox.SandboxManager, error)
 	closeSandboxManager  func(*fastletsandbox.SandboxManager) error
@@ -144,6 +148,9 @@ func defaultFastletDeps() fastletDeps {
 			return manager.Stop(ctx)
 		},
 		newInfraManager: newInfraManager,
+		openVolumeBackend: func(ctx context.Context, cfg volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+			return volumefactory.New(volumecatalog.Builtin()).OpenVolumeBackend(ctx, cfg)
+		},
 		openBackend: func(ctx context.Context, cfg runtimefactory.BackendConfig) (runtimefactory.AssembledBackend, runtimefactory.CapabilityReport, error) {
 			return runtimefactory.New(runtimecatalog.Builtin(), runtimefactory.NewHostCapabilityProber()).OpenBackend(ctx, cfg)
 		},
@@ -273,6 +280,11 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		return fmt.Errorf("configure Infra Components: %w", err)
 	}
 
+	volumeDriver, volumeProbe, err := assembleFastletVolumeBackend(runCtx, deps, nodeName, &cleanups)
+	if err != nil {
+		return err
+	}
+
 	var stateMover runtimecontract.StateMover
 	if actionManager != nil {
 		stateMover = actionManager
@@ -281,7 +293,7 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 	if networkStateRoot := os.Getenv("FAST_SANDBOX_NETWORK_STATE_ROOT"); networkStateRoot != "" {
 		ownerAnchorRoot = filepath.Join(networkStateRoot, "owner-anchors")
 	}
-	backendCfg := runtimefactory.BackendConfig{
+	assembled, err := openFastletRuntimeBackend(runCtx, deps, runtimefactory.BackendConfig{
 		Profile:           runtimeProfile,
 		SocketPath:        runtimeSocket,
 		FastletPodName:    podName,
@@ -296,19 +308,11 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		AgentSocket:       getEnv("FAST_SANDBOX_RUNTIME_AGENT_SOCKET", ""),
 		BoundedRootfsBoot: boundedRootfsBoot,
 		OwnerAnchorRoot:   ownerAnchorRoot,
-	}
-	assembled, report, err := deps.openBackend(runCtx, backendCfg)
+		VolumeDriver:      volumeDriver,
+	}, &cleanups)
 	if err != nil {
-		logger.Error(err, "failed to assemble runtime backend",
-			"runtime", runtimeName, "profileHash", runtimeProfile.ProfileHash,
-			"state", report.State, "reason", report.Reason)
-		return fmt.Errorf("open runtime backend: %w", err)
+		return err
 	}
-	// Process assembly is the sole owner of assembled.Close; SandboxManager.Close does not close it.
-	cleanups.add("runtime", assembled.Close)
-	logger.Info("runtime backend assembled",
-		"runtime", runtimeName, "profileHash", runtimeProfile.ProfileHash,
-		"state", report.State, "capabilities", assembled.Backend.Capabilities.Node.HeartbeatTokens())
 
 	proxyControlClient := fastletproxy.NewControlClient(getEnv("FASTLET_PROXY_CONTROL_SOCKET", fastletproxy.DefaultControlSocket))
 	resolvedInfraRevision := ""
@@ -323,6 +327,7 @@ func runWithDeps(ctx context.Context, deps fastletDeps) (retErr error) {
 		RoutePublisher: fastletproxy.NewRoutePublisher(proxyControlClient),
 		InfraRevision:  resolvedInfraRevision, InfraManager: infraManager,
 		ActionManager: actionManager,
+		VolumeProbe:   volumeProbe,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize Sandbox manager: %w", err)
@@ -1095,6 +1100,86 @@ func capacityFromEnvironment() int {
 		return 0
 	}
 	return value
+}
+
+func openFastletRuntimeBackend(
+	ctx context.Context,
+	deps fastletDeps,
+	backendCfg runtimefactory.BackendConfig,
+	cleanups *cleanupStack,
+) (runtimefactory.AssembledBackend, error) {
+	assembled, report, err := deps.openBackend(ctx, backendCfg)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "failed to assemble runtime backend",
+			"runtime", string(backendCfg.Profile.Name), "profileHash", backendCfg.Profile.ProfileHash,
+			"state", report.State, "reason", report.Reason)
+		return runtimefactory.AssembledBackend{}, fmt.Errorf("open runtime backend: %w", err)
+	}
+	// Process assembly is the sole owner of assembled.Close; SandboxManager.Close does not close it.
+	cleanups.add("runtime", assembled.Close)
+	klog.FromContext(ctx).Info("runtime backend assembled",
+		"runtime", string(backendCfg.Profile.Name), "profileHash", backendCfg.Profile.ProfileHash,
+		"state", report.State, "capabilities", assembled.Backend.Capabilities.Node.HeartbeatTokens())
+	return assembled, nil
+}
+
+func assembleFastletVolumeBackend(
+	ctx context.Context,
+	deps fastletDeps,
+	nodeName string,
+	cleanups *cleanupStack,
+) (volumecontract.VolumeDriver, volumecontract.ProbeFunc, error) {
+	volumeCfg, volumeEnabled, err := volumeBackendConfigFromEnvironment(nodeName)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure volume backend: %w", err)
+	}
+	if !volumeEnabled {
+		return nil, nil, nil
+	}
+	openVolume := deps.openVolumeBackend
+	if openVolume == nil {
+		openVolume = func(ctx context.Context, cfg volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+			return volumefactory.New(volumecatalog.Builtin()).OpenVolumeBackend(ctx, cfg)
+		}
+	}
+	assembledVol, volReport, volErr := openVolume(ctx, volumeCfg)
+	if volErr != nil {
+		klog.FromContext(ctx).Error(volErr, "failed to assemble volume backend",
+			"driver", volReport.Driver, "mountPath", volumeCfg.MountPath,
+			"state", volReport.State, "reason", volReport.Reason)
+		return nil, nil, fmt.Errorf("open volume backend: %w", volErr)
+	}
+	// Register before runtime and SandboxManager so LIFO shutdown closes open
+	// volume handles only after all sandboxes and VMMs have torn down.
+	cleanups.add("volume backend", assembledVol.Close)
+	klog.FromContext(ctx).Info("volume backend assembled",
+		"driver", volReport.Driver, "mountPath", volumeCfg.MountPath,
+		"state", volReport.State, "reason", volReport.Reason)
+	return assembledVol.Driver, assembledVol.Probe, nil
+}
+
+func volumeBackendConfigFromEnvironment(nodeName string) (volumefactory.BackendConfig, bool, error) {
+	mountPath := strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_MOUNT_PATH"))
+	driver := strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_DRIVER"))
+	if mountPath == "" && driver == "" {
+		return volumefactory.BackendConfig{}, false, nil
+	}
+	allowRootDevice := false
+	if raw := strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_ALLOW_ROOT_DEVICE")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return volumefactory.BackendConfig{}, true, fmt.Errorf("invalid FAST_SANDBOX_VOLUME_ALLOW_ROOT_DEVICE=%q: %w", raw, err)
+		}
+		allowRootDevice = parsed
+	}
+	return volumefactory.BackendConfig{
+		Driver:          volumecontract.DriverKind(driver),
+		MountPath:       mountPath,
+		NodeName:        nodeName,
+		DeliveryMode:    strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE")),
+		AllowRootDevice: allowRootDevice,
+		IOEngine:        strings.TrimSpace(os.Getenv("FAST_SANDBOX_VOLUME_IO_ENGINE")),
+	}, true, nil
 }
 
 func getEnv(key, defaultValue string) string {

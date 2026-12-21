@@ -19,6 +19,7 @@ import (
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	"fast-sandbox/internal/runtime/directvm"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 // sandboxStateDir holds one directory per managed Sandbox under the runtime
@@ -56,23 +57,24 @@ const (
 // directvm.InstanceRecord extension while top-level fields stay populated for
 // backward-compatible readers (such as image GC and in-place Pod upgrades).
 type SandboxState struct {
-	BootPCIEnabled    bool                                `json:"bootPCIEnabled,omitempty"`
-	BootRecoveryError string                              `json:"bootRecoveryError,omitempty"`
-	BootMachine       *artifacts.VMMachine                `json:"bootMachine,omitempty"`
-	VMM               *firecrackervmm.Selection           `json:"vmm,omitempty"`
-	BootKernelSHA256  string                              `json:"bootKernelSHA256,omitempty"`
-	BootCompatibility *artifacts.SnapshotCompatibility    `json:"bootCompatibility,omitempty"`
-	Config            fastletapi.RuntimeSandboxConfig     `json:"config"`
-	Allocation        fastletapi.RuntimeAllocation        `json:"allocation"`
-	Phase             VMPhase                             `json:"phase"`
-	DirtyPagesTracked bool                                `json:"dirtyPagesTracked,omitempty"`
-	DirtyBaseline     *DirtySnapshotBaseline              `json:"dirtyBaseline,omitempty"`
-	PID               int                                 `json:"pid,omitempty"`
-	APIAddress        string                              `json:"apiAddress,omitempty"`
-	CreatedAt         int64                               `json:"createdAt"`
-	FailureMessage    string                              `json:"failureMessage,omitempty"`
-	InfraServices     []infracontract.ServiceEndpoint     `json:"infraServices,omitempty"`
-	InfraDiagnostics  []infracontract.ComponentDiagnostic `json:"infraDiagnostics,omitempty"`
+	BootPCIEnabled    bool                                       `json:"bootPCIEnabled,omitempty"`
+	BootRecoveryError string                                     `json:"bootRecoveryError,omitempty"`
+	BootMachine       *artifacts.VMMachine                       `json:"bootMachine,omitempty"`
+	VMM               *firecrackervmm.Selection                  `json:"vmm,omitempty"`
+	BootKernelSHA256  string                                     `json:"bootKernelSHA256,omitempty"`
+	BootCompatibility *artifacts.SnapshotCompatibility           `json:"bootCompatibility,omitempty"`
+	Config            fastletapi.RuntimeSandboxConfig            `json:"config"`
+	Allocation        fastletapi.RuntimeAllocation               `json:"allocation"`
+	Phase             VMPhase                                    `json:"phase"`
+	DirtyPagesTracked bool                                       `json:"dirtyPagesTracked,omitempty"`
+	DirtyBaseline     *DirtySnapshotBaseline                     `json:"dirtyBaseline,omitempty"`
+	PID               int                                        `json:"pid,omitempty"`
+	APIAddress        string                                     `json:"apiAddress,omitempty"`
+	CreatedAt         int64                                      `json:"createdAt"`
+	FailureMessage    string                                     `json:"failureMessage,omitempty"`
+	InfraServices     []infracontract.ServiceEndpoint            `json:"infraServices,omitempty"`
+	InfraDiagnostics  []infracontract.ComponentDiagnostic        `json:"infraDiagnostics,omitempty"`
+	Volumes           []volumecontract.PersistedVolumeAttachment `json:"volumes,omitempty"`
 	// StageDurations records per-stage create timing (acquire/rootfs/infra/
 	// launch/configure/boot) for load bottleneck analysis.
 	StageDurations map[string]time.Duration `json:"stageDurations,omitempty"`

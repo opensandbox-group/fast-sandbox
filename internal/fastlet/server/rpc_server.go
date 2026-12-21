@@ -391,8 +391,12 @@ func statusForFastletError(err error) int {
 		return http.StatusAccepted
 	case fastletapi.ErrorRuntimeUnavailable, fastletapi.ErrorNetworkUnavailable, fastletapi.ErrorInfraUnavailable, fastletapi.ErrorUnknownOutcome:
 		return http.StatusServiceUnavailable
-	case fastletapi.ErrorNotFound:
+	case fastletapi.ErrorNotFound, fastletapi.ErrorVolumeNotFound:
 		return http.StatusNotFound
+	case fastletapi.ErrorVolumeCapacityMismatch:
+		return http.StatusBadRequest
+	case fastletapi.ErrorVolumeInUse:
+		return http.StatusConflict
 	case fastletapi.ErrorSnapshotUnsupported:
 		return http.StatusNotImplemented
 	case fastletapi.ErrorSnapshotInProgress:
@@ -412,6 +416,7 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 	admission, recovering, draining := s.sandboxManager.State()
 	infraRevision, infraReady, preparedArtifacts, _ := s.sandboxManager.InfraStatus()
 	nodeRuntimeUnavailable, nodeRuntimeReason := s.sandboxManager.NodeRuntimeStatus()
+	volumeState, volumeReason, volumeConfigured, volumeReady := s.sandboxManager.VolumeStatus(r.Context())
 	status := fastletapi.FastletStatus{
 		FastletID:           os.Getenv("POD_NAME"),
 		NodeName:            nodeName,
@@ -426,9 +431,11 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 		InfraRevision:       infraRevision,
 		InfraReady:          infraReady, PreparedArtifacts: preparedArtifacts,
 		WarmImages:             s.sandboxManager.WarmImageStates(),
-		Capabilities:           s.sandboxManager.Capabilities(),
+		Capabilities:           s.sandboxManager.HeartbeatCapabilities(volumeConfigured, volumeReady),
 		NodeRuntimeUnavailable: nodeRuntimeUnavailable,
 		NodeRuntimeReason:      nodeRuntimeReason,
+		VolumeState:            volumeState,
+		VolumeReason:           volumeReason,
 	}
 	return fastletapi.HeartbeatResponse{
 		FastletStatus: status,

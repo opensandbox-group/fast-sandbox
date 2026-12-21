@@ -33,6 +33,7 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	"fast-sandbox/internal/ublkd"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 var (
@@ -92,6 +93,9 @@ type VMMEngineConfig struct {
 	TriggerImageGC         func()
 	ReclaimCheckpointBlobs func(ctx context.Context, minFree int64) error
 	SyncGuestClock         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error
+	StageJailVolume        func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error)
+	MountGuestVolumes      func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, volumes []guestcontrol.VolumeSpec, expectEntrypointRestart bool) error
+	QuiesceGuestVolumes    func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error
 	RunFSBVM               FSBVMCommandRunner
 	ProbeRemoteBlobs       func(ctx context.Context, repository string, blobs []oci.Descriptor) (bool, error)
 	WriteVMMetadataPayload func(file *os.File, payload []byte) error
@@ -182,6 +186,15 @@ func NewVMMEngine(cfg VMMEngineConfig) *VMMEngine {
 	if cfg.SyncGuestClock == nil {
 		cfg.SyncGuestClock = syncGuestClockForVM
 	}
+	if cfg.StageJailVolume == nil {
+		cfg.StageJailVolume = stageJailVolume
+	}
+	if cfg.MountGuestVolumes == nil {
+		cfg.MountGuestVolumes = mountGuestVolumesForVM
+	}
+	if cfg.QuiesceGuestVolumes == nil {
+		cfg.QuiesceGuestVolumes = quiesceGuestVolumesForVM
+	}
 	if cfg.WriteVMMetadataPayload == nil {
 		cfg.WriteVMMetadataPayload = writeVMMetadataPayload
 	}
@@ -270,6 +283,9 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	if err := validateBootGuestNetwork(ctx, spec); err != nil {
 		return err
 	}
+	if err := validateStartSpecVolumes(spec); err != nil {
+		return err
+	}
 
 	var err error
 	binaryPath, jailerPath, expectedVersion, err = e.resolveAndVerifyVMM(ctx, spec.Boot)
@@ -320,6 +336,11 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 		kernelAPI = pinnedKernel
 	}
 
+	volumeDrivePaths, err := e.stageVolumeDrives(jailRoot, spec.Volumes)
+	if err != nil {
+		return err
+	}
+
 	var client *Client
 	launchedProc, client, err = e.launchAndDialVMM(ctx, spec, launchVMMParams{
 		binaryPath:      binaryPath,
@@ -336,7 +357,29 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	defer client.Close()
 
 	manifest := e.buildColdBootManifest(spec)
-	if err := configureColdBootVM(ctx, client, &spec.Slot, manifest, kernelAPI, driveForAPI, jailRoot != ""); err != nil {
+	if err := e.configureAndBootColdVM(ctx, client, spec, manifest, kernelAPI, driveForAPI, jailRoot != "", volumeDrivePaths, launchedProc.PID()); err != nil {
+		return err
+	}
+
+	e.publishVMMetadata(logDir, spec.VM.Identity)
+	started = true
+	return nil
+}
+
+func (e *VMMEngine) configureAndBootColdVM(
+	ctx context.Context,
+	client *Client,
+	spec directvm.VMStartSpec,
+	manifest artifacts.VMManifest,
+	kernelAPI, driveForAPI string,
+	jailed bool,
+	volumeDrivePaths []string,
+	pid int,
+) error {
+	if err := configureColdBootVM(ctx, client, &spec.Slot, manifest, kernelAPI, driveForAPI, jailed); err != nil {
+		return err
+	}
+	if err := attachVolumeDrives(ctx, client, spec.Volumes, volumeDrivePaths); err != nil {
 		return err
 	}
 	if err := client.Start(ctx); err != nil {
@@ -345,10 +388,7 @@ func (e *VMMEngine) Start(ctx context.Context, spec directvm.VMStartSpec) (resul
 	if _, err := waitVMRunning(ctx, client, e.bootTimeoutOrDefault()); err != nil {
 		return err
 	}
-
-	e.publishVMMetadata(logDir, spec.VM.Identity)
-	started = true
-	return nil
+	return e.mountStartedVolumes(ctx, spec.VM.Identity.SandboxUID, pid, manifest.GuestControl, client, spec)
 }
 
 // Restore launches a Firecracker microVM and loads full vmstate + memory files
@@ -403,6 +443,9 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	if err := validateBootGuestNetwork(ctx, spec); err != nil {
 		return err
 	}
+	if err := validateStartSpecVolumes(spec); err != nil {
+		return err
+	}
 
 	var err error
 	binaryPath, jailerPath, expectedVersion, err = e.resolveAndVerifyVMM(ctx, spec.Boot)
@@ -436,6 +479,11 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 		logDir = dir
 	}
 
+	volumeDrivePaths, err := e.stageVolumeDrives(jailRoot, spec.Volumes)
+	if err != nil {
+		return err
+	}
+
 	var client *Client
 	launchedProc, client, err = e.launchAndDialVMM(ctx, spec, launchVMMParams{
 		binaryPath:      binaryPath,
@@ -460,12 +508,18 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	}
 
 	// Best-effort guest clock calibration after restore: a missing or older
-	// helper never blocks restore.
+	// helper never blocks restore. Run strictly before PUT /drives and
+	// MountVolumes so slow journal replay or e2fsck never holds Service.mu
+	// across clockSyncTimeout.
 	guestControl := e.resolveGuestControlForRestore(spec)
 	if clockErr := e.cfg.SyncGuestClock(ctx, sandboxID, launchedProc.PID(), guestControl, client); clockErr != nil {
 		klog.FromContext(ctx).V(1).Info("firecracker guest clock sync skipped after restore",
 			"sandboxUID", sandboxID, "runtimeInstanceID", spec.VM.Identity.RuntimeInstanceID,
 			"pid", launchedProc.PID(), "err", clockErr)
+	}
+
+	if err := e.attachAndMountRestoredVolumes(ctx, sandboxID, launchedProc.PID(), guestControl, client, spec, volumeDrivePaths); err != nil {
+		return err
 	}
 
 	e.publishVMMetadata(logDir, spec.VM.Identity)
@@ -2292,6 +2346,10 @@ func (e *VMMEngine) buildColdBootManifest(spec directvm.VMStartSpec) artifacts.V
 				}
 			}
 		}
+	}
+	if len(spec.Volumes) > 0 {
+		m.Kernel.Cmdline = appendVolInitBootArg(m.Kernel.Cmdline)
+		m.GuestControl = defaultVolumeGuestControl(m.GuestControl)
 	}
 	return m
 }

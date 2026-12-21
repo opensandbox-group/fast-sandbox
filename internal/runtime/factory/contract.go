@@ -8,6 +8,7 @@ import (
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/registryconfig"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 type CapabilityReport = runtimecontract.CapabilityReport
@@ -32,6 +33,7 @@ type BackendConfig struct {
 	AgentSocket       string
 	BoundedRootfsBoot bool
 	OwnerAnchorRoot   string
+	VolumeDriver      volumecontract.VolumeDriver
 }
 
 // AssembledBackend holds the configured FSEP-0006 backend together with its

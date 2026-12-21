@@ -571,6 +571,7 @@ func recordToSandboxState(record directvm.InstanceRecord, existing *SandboxState
 		FailureMessage:   record.FailureMessage,
 		InfraServices:    record.InfraServices,
 		InfraDiagnostics: record.InfraDiagnostics,
+		Volumes:          clonePersistedVolumes(record.Volumes),
 		Direct: &directInstanceEnvelope{
 			Attempt:                    record.Attempt,
 			Phase:                      record.Phase,
@@ -668,6 +669,7 @@ func directEnvelopeToRecord(state *SandboxState, directory string) (directvm.Ins
 		UserProcessStartSource:     env.UserProcessStartSource,
 		InfraServices:              state.InfraServices,
 		InfraDiagnostics:           state.InfraDiagnostics,
+		Volumes:                    clonePersistedVolumes(state.Volumes),
 		PendingPlatformStateImport: env.PendingPlatformStateImport,
 		RecoveryRequired:           env.RecoveryRequired,
 		BootRecoveryPending:        env.BootRecoveryPending,
@@ -738,6 +740,7 @@ func legacyStateToRecord(stateRoot string, state *SandboxState, directory string
 			ControlEndpoint: state.APIAddress,
 		},
 		Config:                     state.Config,
+		Volumes:                    clonePersistedVolumes(state.Volumes),
 		Phase:                      phase,
 		Source:                     source,
 		Prepared:                   prepared,

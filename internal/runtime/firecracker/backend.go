@@ -18,6 +18,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/fastlet/podcgroup"
 	"fast-sandbox/internal/firecrackervmm"
+	"fast-sandbox/internal/guestcontrol"
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/ocitemplate"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
@@ -25,6 +26,7 @@ import (
 	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	"fast-sandbox/internal/ublkd"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 // BackendConfig carries every dependency of the Firecracker DirectVM backend at
@@ -42,6 +44,7 @@ type BackendConfig struct {
 	StateMover        runtimecontract.StateMover
 	AgentSocket       string
 	BoundedRootfsBoot bool
+	VolumeDriver      volumecontract.VolumeDriver
 
 	// Optional overrides for in-process testing and custom wiring.
 	Runner                      fastletnetwork.CommandRunner
@@ -63,6 +66,9 @@ type BackendConfig struct {
 	ResolveRootfsKernel         func(manifest artifacts.VMManifest) (string, error)
 	CutOCIUpper                 func(ctx context.Context, ociRoot, sandboxID, stagingDir string, policy upperCopyPolicy) error
 	SyncGuestClock              func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client) error
+	StageJailVolume             func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error)
+	MountGuestVolumes           func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, volumes []guestcontrol.VolumeSpec, expectEntrypointRestart bool) error
+	QuiesceGuestVolumes         func(ctx context.Context, sandboxID string, pid int, guestControl *artifacts.VMGuestControl, client *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error
 	ImageGCInterval             time.Duration
 	ImageCacheLimitBytes        int64
 	ImageDeliveryAttemptTimeout time.Duration
@@ -177,6 +183,9 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		TriggerImageGC:         services.TriggerImageGC,
 		ReclaimCheckpointBlobs: services.reclaimCheckpointBlobs,
 		SyncGuestClock:         cfg.SyncGuestClock,
+		StageJailVolume:        cfg.StageJailVolume,
+		MountGuestVolumes:      cfg.MountGuestVolumes,
+		QuiesceGuestVolumes:    cfg.QuiesceGuestVolumes,
 		RunFSBVM:               cfg.RunFSBVM,
 		RootfsCaptureHooks:     cfg.RootfsCaptureHooks,
 	})
@@ -216,43 +225,10 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		PublishingLocalConsume: ociEnabledNow || cfg.AgentSocket != "" || cfg.AgentClient != nil,
 	}
 
-	dvmCfg := directvm.Config{
-		PodUID:                  cfg.FastletPodUID,
-		Namespace:               cfg.FastletNamespace,
-		ResidualProcess:         cfg.Profile.ResidualProcess,
-		StateRoot:               fcCfg.StateRoot,
-		StagingRoot:             stagingRoot,
-		Artifacts:               artifactStore,
-		Storage:                 storageAdapter,
-		RootfsCutter:            storageAdapter,
-		Store:                   instanceStore,
-		VMM:                     vmmEngine,
-		VMMState:                vmmEngine,
-		GuestInfra:              infraAdapter,
-		RestoreInfra:            infraAdapter,
-		StateMover:              wrapFirecrackerStateMover(cfg.StateMover, fcCfg.StateRoot, ociRoot),
-		SnapshotChecker:         artifactStore,
-		SnapshotCleaner:         artifactStore,
-		PublishingRecorder:      artifactStore,
-		NodeCapabilities:        nodeCaps,
-		Cache:                   services,
-		ImageDelivery:           services,
-		CheckpointDelivery:      services,
-		ResourceAdmission:       services,
-		SnapshotPublishRecovery: artifactStore,
-		SnapshotPins:            artifactStore,
-	}
-	// Guard concrete pointers before interface assignment so nil managers stay
-	// untyped nil in Coordinator instead of becoming typed-nil interfaces.
-	if cfg.NetworkManager != nil {
-		dvmCfg.Network = cfg.NetworkManager
-	}
-	if cfg.RuntimeCgroups != nil {
-		dvmCfg.Cgroups = cfg.RuntimeCgroups
-	}
-	if cfg.InfraManager != nil {
-		dvmCfg.Infra = cfg.InfraManager
-	}
+	dvmCfg := buildFirecrackerDirectVMConfig(
+		cfg, fcCfg, stagingRoot, ociRoot, nodeCaps,
+		artifactStore, storageAdapter, instanceStore, vmmEngine, infraAdapter, services,
+	)
 
 	if err := probeAtomicCgroupLaunch(ctx, cfg.RuntimeCgroups, cfg.ProcessRunner); err != nil {
 		return AssembledBackend{}, err
@@ -294,6 +270,61 @@ func OpenBackend(ctx context.Context, cfg BackendConfig) (AssembledBackend, erro
 		Probe:   services.probe,
 		Close:   closeFn,
 	}, nil
+}
+
+func buildFirecrackerDirectVMConfig(
+	cfg BackendConfig,
+	fcCfg runtimecatalog.FirecrackerConfig,
+	stagingRoot, ociRoot string,
+	nodeCaps runtimecontract.NodeCapabilities,
+	artifactStore *ArtifactStore,
+	storageAdapter *localStorageAdapter,
+	instanceStore *FileInstanceStore,
+	vmmEngine *VMMEngine,
+	infraAdapter *guestInfraAdapter,
+	services *firecrackerBackendServices,
+) directvm.Config {
+	dvmCfg := directvm.Config{
+		PodUID:                  cfg.FastletPodUID,
+		Namespace:               cfg.FastletNamespace,
+		ResidualProcess:         cfg.Profile.ResidualProcess,
+		StateRoot:               fcCfg.StateRoot,
+		StagingRoot:             stagingRoot,
+		Artifacts:               artifactStore,
+		Storage:                 storageAdapter,
+		RootfsCutter:            storageAdapter,
+		Store:                   instanceStore,
+		VMM:                     vmmEngine,
+		VMMState:                vmmEngine,
+		GuestInfra:              infraAdapter,
+		RestoreInfra:            infraAdapter,
+		StateMover:              wrapFirecrackerStateMover(cfg.StateMover, fcCfg.StateRoot, ociRoot),
+		SnapshotChecker:         artifactStore,
+		SnapshotCleaner:         artifactStore,
+		PublishingRecorder:      artifactStore,
+		NodeCapabilities:        nodeCaps,
+		Cache:                   services,
+		ImageDelivery:           services,
+		CheckpointDelivery:      services,
+		ResourceAdmission:       services,
+		SnapshotPublishRecovery: artifactStore,
+		SnapshotPins:            artifactStore,
+	}
+	// Guard concrete pointers before interface assignment so nil managers stay
+	// untyped nil in Coordinator instead of becoming typed-nil interfaces.
+	if cfg.NetworkManager != nil {
+		dvmCfg.Network = cfg.NetworkManager
+	}
+	if cfg.RuntimeCgroups != nil {
+		dvmCfg.Cgroups = cfg.RuntimeCgroups
+	}
+	if cfg.InfraManager != nil {
+		dvmCfg.Infra = cfg.InfraManager
+	}
+	if cfg.VolumeDriver != nil {
+		dvmCfg.VolumeDriver = cfg.VolumeDriver
+	}
+	return dvmCfg
 }
 
 // probeAtomicCgroupLaunch verifies CLONE_INTO_CGROUP placement against the
