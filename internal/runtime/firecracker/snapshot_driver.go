@@ -667,6 +667,8 @@ type dumpPlan struct {
 	keepPaused           bool
 	spilled              bool
 	diffMemory           bool
+	nativeTracking       bool
+	nativeBase           string
 	diffFallbackReason   string
 	memoryLogicalBytes   int64
 	memoryAllocatedBytes int64
