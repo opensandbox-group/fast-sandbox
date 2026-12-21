@@ -20,6 +20,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	"fast-sandbox/internal/guestcontrol"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	runtimecontract "fast-sandbox/internal/runtime/contract"
 	"fast-sandbox/internal/runtime/directvm"
 	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/internal/volume/drivertest"
@@ -369,12 +370,16 @@ func TestVMMEngineVolumeCapabilityGuards(t *testing.T) {
 	}, vols)
 	require.ErrorIs(t, err, ErrIncompatibleArtifact)
 
-	// Checkpoint restore rejected in WP-8a.
-	err = engine.ValidateVolumeBoot(directvm.BootParameters{
+	// PCI Checkpoint restore is supported in WP-8b; non-PCI checkpoint restore is rejected.
+	require.NoError(t, engine.ValidateVolumeBoot(directvm.BootParameters{
 		Kind: directvm.BootKindCheckpoint,
 		EngineMetadata: map[string]string{
 			EngineMetadataPCIEnabled: engineMetaBoolTrue,
 		},
+	}, vols))
+	err = engine.ValidateVolumeBoot(directvm.BootParameters{
+		Kind:           directvm.BootKindCheckpoint,
+		EngineMetadata: map[string]string{},
 	}, vols)
 	require.ErrorIs(t, err, ErrIncompatibleArtifact)
 
@@ -618,6 +623,15 @@ func TestFileInstanceStorePersistsVolumeAttachments(t *testing.T) {
 		Phase:     directvm.InstancePhaseRunning,
 		CreatedAt: time.Now().Unix(),
 		Volumes:   wantVolumes,
+		PausedVolumes: []volumecontract.PausedVolumeHandle{
+			{
+				ClaimName:   "ws-1",
+				FSUUID:      "11111111-2222-3333-4444-555555555555",
+				ReadOnly:    false,
+				CacheType:   volumecontract.CacheTypeUnsafe,
+				VolumeEpoch: 3,
+			},
+		},
 	}
 	require.NoError(t, store.Commit(context.Background(), record))
 
@@ -625,6 +639,456 @@ func TestFileInstanceStorePersistsVolumeAttachments(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, loaded)
 	assert.Equal(t, wantVolumes, loaded.Volumes)
+	assert.Equal(t, record.PausedVolumes, loaded.PausedVolumes)
+}
+
+func seedVolumeFullCaptureFixture(t *testing.T, uid string) (string, *vmmFakeServer, directvm.CaptureSpec) {
+	t.Helper()
+	stateRoot := t.TempDir()
+	imageRef := "app:v1"
+	seedNativeCacheEntry(t, stateRoot, imageRef, testBootManifestDoc(t, false, nil), false, true)
+
+	dir := filepath.Join(stateRoot, sandboxStateDir, uid)
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	disk := filepath.Join(dir, instanceRootfsName)
+	require.NoError(t, os.WriteFile(disk, []byte("live-rootfs-data"), 0o640))
+
+	server := newVMMFakeServer(t)
+	server.state = vmRunning
+
+	id := testIdentity(uid)
+	require.NoError(t, saveState(dir, &SandboxState{
+		Config: fastletapi.RuntimeSandboxConfig{
+			Identity: id,
+			Desired:  fastletapi.SandboxDesiredSpec{Image: imageRef},
+			Limits:   fastletapi.SandboxRuntimeLimits{CPU: "2", Memory: "512Mi", PIDs: 256},
+		},
+		Phase:      PhaseRunning,
+		PID:        4201,
+		APIAddress: server.socket,
+	}))
+
+	spec := directvm.CaptureSpec{
+		VM:           directvm.VMRef{Identity: id, Dir: dir, ControlEndpoint: server.socket},
+		SnapshotID:   "snap-vol-1",
+		Mode:         fastletapi.SnapshotModeFull,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tmpl-v2",
+		Disk:         directvm.DiskAttachment{Ref: directvm.DiskRef{Identity: id, Path: disk, Provider: ArtifactProviderNative}, Path: disk},
+		StagingDir:   filepath.Join(stateRoot, snapshotStagingDir, "snap-vol-1"),
+	}
+	return stateRoot, server, spec
+}
+
+func TestVMMEngineCheckpointPauseFreezeOrderingAndFailureRollback(t *testing.T) {
+	t.Run("freeze_before_pause_excludes_volume_disk_and_keeps_paused", func(t *testing.T) {
+		stateRoot, server, spec := seedVolumeFullCaptureFixture(t, "sb-vol-pause-ok")
+		spec.Kind = fastletapi.SnapshotKindCheckpoint
+		spec.TemplateName = ""
+		spec.KeepPaused = true
+		spec.Volumes = []volumecontract.PersistedVolumeAttachment{
+			{ClaimName: "ws-rw", HostSource: "/volumes/claims/default/ws-rw/disk.ext4", Kind: volumecontract.AttachmentFileBind, FSUUID: "1111-2222", ReadOnly: false, VolumeEpoch: 1},
+		}
+
+		var events []string
+		var mu sync.Mutex
+		recordEvent := func(ev string) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}
+		var freezeLease time.Duration
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error {
+				recordEvent("quiesce:" + string(action))
+				if action == guestcontrol.VolumeQuiesceFreeze {
+					freezeLease = lease
+					// Assert VMM has not been paused yet when freeze runs.
+					assert.Equal(t, vmRunning, server.currentState(), "freeze must run before PATCH /vm (Paused)")
+				}
+				return nil
+			},
+		})
+
+		artifact, err := engine.Capture(context.Background(), spec)
+		require.NoError(t, err)
+		assert.Equal(t, 15*time.Second, freezeLease)
+		assert.Equal(t, []string{"quiesce:freeze"}, events)
+		assert.Equal(t, vmPaused, server.currentState(), "KeepPaused checkpoint must leave VM paused")
+		assert.NoFileExists(t, filepath.Join(artifact.StagingDir, "disk.ext4"))
+		assert.NoDirExists(t, filepath.Join(artifact.StagingDir, jailerVolumesDir))
+
+		// RecoverCapture on a paused volume-attached VM resumes and best-effort thaws.
+		require.NoError(t, engine.RecoverCapture(context.Background(), spec.VM))
+		assert.Equal(t, vmRunning, server.currentState())
+		// Populate volumes on state to verify RecoverCapture calls thaw when RW volumes exist.
+		st, loadErr := loadState(spec.VM.Dir)
+		require.NoError(t, loadErr)
+		st.Volumes = spec.Volumes
+		require.NoError(t, saveState(spec.VM.Dir, st))
+		require.NoError(t, NewClient(server.socket).Pause(context.Background()))
+		require.NoError(t, engine.RecoverCapture(context.Background(), spec.VM))
+		assert.Equal(t, []string{"quiesce:freeze", "quiesce:thaw"}, events)
+	})
+
+	t.Run("freeze_failure_triggers_best_effort_thaw_and_aborts_before_pause", func(t *testing.T) {
+		stateRoot, server, spec := seedVolumeFullCaptureFixture(t, "sb-vol-freeze-fail")
+		spec.Kind = fastletapi.SnapshotKindCheckpoint
+		spec.TemplateName = ""
+		spec.KeepPaused = true
+		spec.Volumes = []volumecontract.PersistedVolumeAttachment{
+			{ClaimName: "ws-rw", HostSource: "/volumes/claims/default/ws-rw/disk.ext4", Kind: volumecontract.AttachmentFileBind, FSUUID: "1111-2222", ReadOnly: false, VolumeEpoch: 1},
+		}
+
+		var actions []guestcontrol.VolumeQuiesceAction
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+				actions = append(actions, action)
+				if action == guestcontrol.VolumeQuiesceFreeze {
+					return errors.New("FIFREEZE EBUSY")
+				}
+				return nil
+			},
+		})
+
+		_, err := engine.Capture(context.Background(), spec)
+		require.Error(t, err)
+		assert.Equal(t, []guestcontrol.VolumeQuiesceAction{guestcontrol.VolumeQuiesceFreeze, guestcontrol.VolumeQuiesceThaw}, actions)
+		assert.Equal(t, vmRunning, server.currentState(), "freeze failure must abort before PATCH /vm (Paused)")
+		assert.Empty(t, server.recordedCalls(), "VMM API must not be called when freeze fails")
+	})
+
+	t.Run("dump_failure_after_freeze_resumes_and_thaws", func(t *testing.T) {
+		stateRoot, server, spec := seedVolumeFullCaptureFixture(t, "sb-vol-dump-fail")
+		spec.Kind = fastletapi.SnapshotKindCheckpoint
+		spec.TemplateName = ""
+		spec.KeepPaused = true
+		spec.Volumes = []volumecontract.PersistedVolumeAttachment{
+			{ClaimName: "ws-rw", HostSource: "/volumes/claims/default/ws-rw/disk.ext4", Kind: volumecontract.AttachmentFileBind, FSUUID: "1111-2222", ReadOnly: false, VolumeEpoch: 1},
+		}
+		server.failPath["PUT /snapshot/create"] = http.StatusInternalServerError
+
+		var actions []guestcontrol.VolumeQuiesceAction
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config:       testVMMConfig(stateRoot),
+			SnapshotFree: func(string) int64 { return 10 << 30 },
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, _ time.Duration) error {
+				actions = append(actions, action)
+				return nil
+			},
+		})
+
+		_, err := engine.Capture(context.Background(), spec)
+		require.Error(t, err)
+		assert.Equal(t, vmRunning, server.currentState())
+		assert.Equal(t, []guestcontrol.VolumeQuiesceAction{guestcontrol.VolumeQuiesceFreeze, guestcontrol.VolumeQuiesceThaw}, actions)
+	})
+}
+
+func TestVMMEngineCheckpointResumeOrderingAndThawRollback(t *testing.T) {
+	runCheckpointRestore := func(t *testing.T, thawErr error) (*volumeRecordingFCServer, *vmmFakeLauncher, []string, error) {
+		t.Helper()
+		stateRoot := t.TempDir()
+		srv := newVolumeRecordingFCServer(t)
+		launcher := &vmmFakeLauncher{}
+
+		var stagedPaths []string
+		var mountCalled bool
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config: runtimecatalog.FirecrackerConfig{
+				BinaryPath:    "/usr/bin/firecracker",
+				StateRoot:     stateRoot,
+				DefaultVCPUs:  2,
+				DefaultMemory: "512Mi",
+			},
+			Launcher:     launcher,
+			NewClient:    func(string) *Client { return NewClient(srv.socket) },
+			WaitSocket:   func(context.Context, string, time.Duration) error { return nil },
+			AlignJailKVM: func(string, string) error { return nil },
+			StageJailVolume: func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error) {
+				target := volumeChrootDrivePath(index)
+				stagedPaths = append(stagedPaths, target+"="+vol.HostSource)
+				srv.addEvent("StageJailVolume:" + target)
+				return target, nil
+			},
+			SyncGuestClock: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client) error {
+				srv.addEvent("SyncGuestClock")
+				return nil
+			},
+			MountGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, _ []guestcontrol.VolumeSpec, _ bool) error {
+				mountCalled = true
+				srv.addEvent("MountGuestVolumes")
+				return nil
+			},
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error {
+				srv.addEvent("QuiesceGuestVolumes:" + string(action))
+				assert.Equal(t, guestcontrol.VolumeQuiesceThaw, action)
+				assert.Zero(t, lease)
+				return thawErr
+			},
+		})
+
+		uid := "sb-ckpt-vol-resume"
+		vmDir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(vmDir, 0o750))
+		diskPath := filepath.Join(vmDir, instanceRootfsName)
+		vmstatePath := filepath.Join(stateRoot, "vmstate.bin")
+		memPath := filepath.Join(stateRoot, "memory.bin")
+		for _, p := range []string{diskPath, vmstatePath, memPath} {
+			require.NoError(t, os.WriteFile(p, []byte("stub"), 0o600))
+		}
+
+		spec := directvm.VMStartSpec{
+			VM: directvm.VMRef{
+				Identity: fastletapi.SandboxIdentity{SandboxUID: uid, Namespace: "default", Name: uid, InstanceGeneration: 2, AssignmentAttempt: 1, RuntimeInstanceID: "rt-2"},
+				Dir:      vmDir,
+			},
+			Boot: directvm.BootParameters{
+				Kind:           directvm.BootKindCheckpoint,
+				VCPUCount:      2,
+				MemoryMiB:      512,
+				EngineMetadata: map[string]string{EngineMetadataPCIEnabled: engineMetaBoolTrue},
+			},
+			Disk: directvm.DiskAttachment{Path: diskPath},
+			Slot: fastletnetwork.Slot{ID: "slot-0", GuestTap: "tap0"},
+			Volumes: []directvm.VolumeAttachment{
+				{
+					Prepared: volumecontract.PreparedVolume{
+						ClaimName:   "ws-rw",
+						HostSource:  "/var/lib/fast-sandbox/volumes/claims/default/ws-rw/disk.ext4",
+						Kind:        volumecontract.AttachmentFileBind,
+						FSUUID:      "11111111-2222-3333-4444-555555555555",
+						ReadOnly:    false,
+						IOEngine:    volumecontract.IOEngineSync,
+						CacheType:   volumecontract.CacheTypeUnsafe,
+						VolumeEpoch: 1,
+					},
+					Mounts: []fastletapi.SandboxVolumeMountSpec{{MountPath: "/mnt/workspace"}},
+				},
+			},
+		}
+		err := engine.Restore(context.Background(), spec, directvm.VMStateFiles{
+			StatePath:  vmstatePath,
+			MemoryPath: memPath,
+		})
+		assert.False(t, mountCalled, "checkpoint restore must never invoke MountGuestVolumes")
+		return srv, launcher, stagedPaths, err
+	}
+
+	t.Run("success_skips_drives_and_mount_and_runs_clock_then_thaw", func(t *testing.T) {
+		srv, _, _, err := runCheckpointRestore(t, nil)
+		require.NoError(t, err)
+
+		events := srv.snapshotEvents()
+		idxLoad := findEvent(events, "PUT /snapshot/load")
+		idxResume := findEvent(events, "PATCH /vm")
+		idxClock := findEvent(events, "SyncGuestClock")
+		idxThaw := findEvent(events, "QuiesceGuestVolumes:thaw")
+		require.True(t, idxLoad >= 0 && idxLoad < idxResume && idxResume < idxClock && idxClock < idxThaw,
+			"strict checkpoint restore ordering violated: %v", events)
+
+		srv.mu.Lock()
+		assert.Empty(t, srv.drives, "checkpoint restore must never send PUT /drives/vol_<i>")
+		srv.mu.Unlock()
+	})
+
+	t.Run("thaw_failure_kills_restored_vmm", func(t *testing.T) {
+		_, launcher, _, err := runCheckpointRestore(t, errors.New("FITHAW failed"))
+		require.Error(t, err)
+		require.NotEmpty(t, launcher.procs)
+		assert.True(t, launcher.procs[len(launcher.procs)-1].killed.Load(), "thaw failure must kill restored VMM process")
+	})
+
+	t.Run("jailed_checkpoint_restore_stages_same_volume_path_before_snapshot_load", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		srv := newVolumeRecordingFCServer(t)
+		launcher := &vmmFakeLauncher{}
+
+		origDetach := detachVolumeMount
+		t.Cleanup(func() { detachVolumeMount = origDetach })
+		detachVolumeMount = func(string) error { return nil }
+
+		var stagedIndices []int
+		var stagedTargets []string
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config: runtimecatalog.FirecrackerConfig{
+				BinaryPath:    "/usr/bin/firecracker",
+				JailerPath:    "/usr/bin/jailer",
+				StateRoot:     stateRoot,
+				DefaultVCPUs:  2,
+				DefaultMemory: "512Mi",
+			},
+			Launcher:     launcher,
+			NewClient:    func(string) *Client { return NewClient(srv.socket) },
+			WaitSocket:   func(context.Context, string, time.Duration) error { return nil },
+			AlignJailKVM: func(string, string) error { return nil },
+			StageJailVolume: func(jailRoot string, index int, vol volumecontract.PreparedVolume) (string, error) {
+				stagedIndices = append(stagedIndices, index)
+				target := filepath.Join(jailRoot, jailerVolumesDir, volumeJailFilename(index))
+				stagedTargets = append(stagedTargets, target)
+				srv.addEvent("StageJailVolume:" + volumeChrootDrivePath(index))
+				return volumeChrootDrivePath(index), nil
+			},
+			SyncGuestClock: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client) error {
+				srv.addEvent("SyncGuestClock")
+				return nil
+			},
+			QuiesceGuestVolumes: func(_ context.Context, _ string, _ int, _ *artifacts.VMGuestControl, _ *Client, action guestcontrol.VolumeQuiesceAction, lease time.Duration) error {
+				srv.addEvent("QuiesceGuestVolumes:" + string(action))
+				assert.Equal(t, guestcontrol.VolumeQuiesceThaw, action)
+				assert.Zero(t, lease)
+				return nil
+			},
+		})
+
+		uid := "sb-ckpt-jail-vol"
+		vmDir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(vmDir, 0o750))
+		diskPath := filepath.Join(vmDir, instanceRootfsName)
+		vmstatePath := filepath.Join(stateRoot, "vmstate.bin")
+		memPath := filepath.Join(stateRoot, "memory.bin")
+		for _, p := range []string{diskPath, vmstatePath, memPath} {
+			require.NoError(t, os.WriteFile(p, []byte("stub"), 0o600))
+		}
+
+		spec := directvm.VMStartSpec{
+			VM: directvm.VMRef{
+				Identity: fastletapi.SandboxIdentity{SandboxUID: uid, Namespace: "default", Name: uid, InstanceGeneration: 2, AssignmentAttempt: 1, RuntimeInstanceID: "rt-2"},
+				Dir:      vmDir,
+			},
+			Boot: directvm.BootParameters{
+				Kind:           directvm.BootKindCheckpoint,
+				VCPUCount:      2,
+				MemoryMiB:      512,
+				EngineMetadata: map[string]string{EngineMetadataPCIEnabled: engineMetaBoolTrue},
+			},
+			Disk: directvm.DiskAttachment{Path: diskPath},
+			Slot: fastletnetwork.Slot{ID: "slot-0", GuestTap: "tap0", NetNSPath: "/var/run/netns/slot-0"},
+			Volumes: []directvm.VolumeAttachment{
+				{
+					Prepared: volumecontract.PreparedVolume{
+						ClaimName:   "ws-0",
+						HostSource:  "/var/lib/fast-sandbox/volumes/claims/default/ws-0/disk.ext4",
+						Kind:        volumecontract.AttachmentFileBind,
+						FSUUID:      "11111111-2222-3333-4444-555555555555",
+						ReadOnly:    false,
+						VolumeEpoch: 1,
+					},
+				},
+				{
+					Prepared: volumecontract.PreparedVolume{
+						ClaimName:   "ws-1",
+						HostSource:  "/var/lib/fast-sandbox/volumes/claims/default/ws-1/disk.ext4",
+						Kind:        volumecontract.AttachmentFileBind,
+						FSUUID:      "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+						ReadOnly:    true,
+						VolumeEpoch: 2,
+					},
+				},
+			},
+		}
+		require.NoError(t, engine.Restore(context.Background(), spec, directvm.VMStateFiles{
+			StatePath:  vmstatePath,
+			MemoryPath: memPath,
+		}))
+
+		assert.Equal(t, []int{0, 1}, stagedIndices)
+		require.Len(t, stagedTargets, 2)
+		assert.True(t, filepath.Base(stagedTargets[0]) == "vol-0.img" && filepath.Base(filepath.Dir(stagedTargets[0])) == jailerVolumesDir)
+		assert.True(t, filepath.Base(stagedTargets[1]) == "vol-1.img" && filepath.Base(filepath.Dir(stagedTargets[1])) == jailerVolumesDir)
+
+		events := srv.snapshotEvents()
+		idxStage0 := findEvent(events, "StageJailVolume:/volumes/vol-0.img")
+		idxStage1 := findEvent(events, "StageJailVolume:/volumes/vol-1.img")
+		idxLoad := findEvent(events, "PUT /snapshot/load")
+		idxClock := findEvent(events, "SyncGuestClock")
+		idxThaw := findEvent(events, "QuiesceGuestVolumes:thaw")
+		require.True(t, idxStage0 >= 0 && idxStage0 < idxStage1 && idxStage1 < idxLoad && idxLoad < idxClock && idxClock < idxThaw,
+			"jailed checkpoint restore ordering violated: %v", events)
+		srv.mu.Lock()
+		assert.Empty(t, srv.drives, "jailed checkpoint restore must not send PUT /drives")
+		srv.mu.Unlock()
+	})
+}
+
+func TestVMMEngineFullSnapshotFailsClosedOnVolumeAttachedSandbox(t *testing.T) {
+	stateRoot, server, spec := seedVolumeFullCaptureFixture(t, "sb-vol-full-reject")
+	spec.Kind = fastletapi.SnapshotKindTemplate
+	spec.Mode = fastletapi.SnapshotModeFull
+	spec.Volumes = []volumecontract.PersistedVolumeAttachment{
+		{ClaimName: "ws-rw", HostSource: "/volumes/claims/default/ws-rw/disk.ext4", Kind: volumecontract.AttachmentFileBind, FSUUID: "1111-2222", VolumeEpoch: 1},
+	}
+
+	engine := NewVMMEngine(VMMEngineConfig{
+		Config:       testVMMConfig(stateRoot),
+		SnapshotFree: func(string) int64 { return 10 << 30 },
+	})
+
+	// Direct CheckSnapshot preflight rejects Full template snapshots on volume-attached sandboxes.
+	err := engine.CheckSnapshot(context.Background(), directvm.InstanceRecord{
+		Volumes: spec.Volumes,
+	}, &runtimecontract.SnapshotInput{
+		Mode:         fastletapi.SnapshotModeFull,
+		Kind:         fastletapi.SnapshotKindTemplate,
+		TemplateName: "tpl-full",
+	})
+	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
+
+	// Direct Capture rejects Full template snapshots fail-closed before touching VMM.
+	_, err = engine.Capture(context.Background(), spec)
+	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
+	assert.Empty(t, server.recordedCalls(), "Full snapshot preflight must fail closed without pausing VMM")
+}
+
+func TestEnsurePausedVolumesInManifest(t *testing.T) {
+	stagingDir := t.TempDir()
+	doc := artifacts.NewVMManifest(
+		artifacts.VMMachine{VCPUCount: 2, MemoryMiB: 512, RootfsSizeMiB: 1024, RootfsDriveID: "rootfs", RootfsDrivePath: artifacts.VMRootfsDrivePath, PCIEnabled: true},
+		"6.1",
+		"",
+		artifacts.CPUTemplateT2,
+	)
+	doc.Compatibility.FirecrackerVersion = managedRootfsCaptureVersion
+	doc.Platform = &artifacts.VMPlatform{
+		Checkpoint: &artifacts.CheckpointOwner{SandboxUID: "sb-1", Namespace: "default"},
+	}
+	raw, err := artifacts.MarshalVMManifest(doc)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(stagingDir, snapshotManifestName), raw, 0o600))
+
+	want := []volumecontract.PausedVolumeHandle{
+		{ClaimName: "ws-rw", FSUUID: "1111-2222", ReadOnly: false, CacheType: volumecontract.CacheTypeUnsafe, VolumeEpoch: 2},
+	}
+
+	// First call stamps pausedVolumes and reports modified=true.
+	_, decoded, modified, err := ensurePausedVolumesInManifest(stagingDir, want)
+	require.NoError(t, err)
+	assert.True(t, modified)
+	assert.Equal(t, want, pausedVolumeHandlesFromManifest(decoded))
+
+	// Idempotent call with identical handles reports modified=false.
+	_, decoded2, modified, err := ensurePausedVolumesInManifest(stagingDir, want)
+	require.NoError(t, err)
+	assert.False(t, modified)
+	assert.Equal(t, want, pausedVolumeHandlesFromManifest(decoded2))
+
+	// Restart-recovered call with empty handles preserves stamped handles.
+	_, decoded3, modified, err := ensurePausedVolumesInManifest(stagingDir, nil)
+	require.NoError(t, err)
+	assert.False(t, modified)
+	assert.Equal(t, want, pausedVolumeHandlesFromManifest(decoded3))
+
+	// Conflicting handles fail closed.
+	_, _, _, err = ensurePausedVolumesInManifest(stagingDir, []volumecontract.PausedVolumeHandle{
+		{ClaimName: "ws-rw", FSUUID: "1111-2222", VolumeEpoch: 99},
+	})
+	require.ErrorIs(t, err, ErrInvalidConfig)
 }
 
 func findEvent(events []string, target string) int {

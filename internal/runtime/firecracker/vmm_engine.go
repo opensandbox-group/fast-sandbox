@@ -518,7 +518,7 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 			"pid", launchedProc.PID(), "err", clockErr)
 	}
 
-	if err := e.attachAndMountRestoredVolumes(ctx, sandboxID, launchedProc.PID(), guestControl, client, spec, volumeDrivePaths); err != nil {
+	if err := e.finalizeRestoredVolumes(ctx, sandboxID, launchedProc.PID(), guestControl, client, spec, volumeDrivePaths); err != nil {
 		return err
 	}
 
@@ -1007,6 +1007,9 @@ func (e *VMMEngine) RecoverCapture(ctx context.Context, vm directvm.VMRef) error
 		if manifest, ok, mErr := resumeSourceManifest(e.cfg.Config.StateRoot, e.ociRoot, persisted); mErr == nil && ok {
 			_ = e.cfg.SyncGuestClock(ctx, sandboxID, e.resolvedPID(persisted, tracked, hasTracked), manifest.GuestControl, client)
 		}
+		if sandboxHasRWOVolumes(nil, persisted) {
+			e.thawRWVolumesForStateBestEffort(ctx, sandboxID, persisted, endpoint, client)
+		}
 	}
 	return nil
 }
@@ -1056,6 +1059,9 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	if kind == "" {
 		kind = fastletapi.SnapshotKindTemplate
 	}
+	if kind != fastletapi.SnapshotKindCheckpoint && sandboxHasAnyVolumes(spec.Volumes, state) {
+		return directvm.BootArtifact{}, fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes", runtimecontract.ErrSnapshotUnsupported)
+	}
 	if !isOCI && kind == fastletapi.SnapshotKindTemplate && spec.TemplateName == "" {
 		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
 	}
@@ -1080,6 +1086,7 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 		spillRoot:        e.snapshotSpillRoot(),
 		ociSnapshot:      isOCI,
 		keepPaused:       spec.KeepPaused,
+		freezeRWVolumes:  kind == fastletapi.SnapshotKindCheckpoint && sandboxHasRWOVolumes(spec.Volumes, state),
 	}
 
 	endpoint := e.resolveControlEndpoint(spec.VM, dir, state, tracked)
@@ -1444,18 +1451,29 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 		dumpSpan.SetAttributes(attribute.String("fast_sandbox.diff_fallback_reason", plan.diffFallbackReason))
 	}
 
+	if plan.freezeRWVolumes {
+		if err := e.freezeRWVolumesForPause(ctx, plan.sandboxID, state, endpoint, client); err != nil {
+			plan.pauseWindow = time.Since(pauseStarted)
+			return fmt.Errorf("freeze guest volumes before pause: %w", err)
+		}
+	}
+
 	if err := client.Pause(ctx); err != nil {
 		plan.pauseWindow = time.Since(pauseStarted)
+		if plan.freezeRWVolumes {
+			e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
+		}
 		return fmt.Errorf("pause microVM: %w", err)
 	}
 
 	dumpErr := e.executePausedDump(ctx, client, plan, state, targets, stagedRootfs, rootfsCloned, isOCI, snapParent)
-	return e.finishFullSnapshotWindow(ctx, client, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)
+	return e.finishFullSnapshotWindow(ctx, client, endpoint, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)
 }
 
 func (e *VMMEngine) finishFullSnapshotWindow(
 	ctx context.Context,
 	client *Client,
+	endpoint string,
 	plan *dumpPlan,
 	state *SandboxState,
 	targets dumpTargets,
@@ -1484,6 +1502,9 @@ func (e *VMMEngine) finishFullSnapshotWindow(
 			}
 			return fmt.Errorf("resume microVM after snapshot: %w", resumeErr)
 		}
+		if plan.freezeRWVolumes {
+			e.thawRWVolumesForStateBestEffort(ctx, plan.sandboxID, state, endpoint, client)
+		}
 		if dumpErr != nil {
 			klog.FromContext(ctx).Error(dumpErr, "firecracker snapshot dump failed; source VM resumed",
 				"sandboxUID", plan.sandboxID, "snapshotID", plan.snapshotID, "mode", fastletapi.SnapshotModeFull)
@@ -1497,7 +1518,7 @@ func (e *VMMEngine) finishFullSnapshotWindow(
 	plan.pauseWindow = time.Since(pauseStarted)
 	releaseDumpSlot()
 	if err := e.finalizeAndNotifySpill(plan, dumpSpan, targets); err != nil {
-		return e.rollbackPausedCaptureClient(ctx, client, plan, state, err)
+		return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, err)
 	}
 	return nil
 }
@@ -1514,10 +1535,10 @@ func (e *VMMEngine) finalizeAndNotifySpill(plan *dumpPlan, dumpSpan oteltrace.Sp
 func (e *VMMEngine) rollbackPausedCaptureEndpoint(ctx context.Context, endpoint string, plan *dumpPlan, state *SandboxState, causeErr error) error {
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
-	return e.rollbackPausedCaptureClient(ctx, client, plan, state, causeErr)
+	return e.rollbackPausedCaptureClient(ctx, client, endpoint, plan, state, causeErr)
 }
 
-func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Client, plan *dumpPlan, state *SandboxState, causeErr error) error {
+func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Client, endpoint string, plan *dumpPlan, state *SandboxState, causeErr error) error {
 	timeout := plan.bootTimeout
 	if timeout <= 0 {
 		timeout = e.bootTimeoutOrDefault()
@@ -1543,6 +1564,9 @@ func (e *VMMEngine) rollbackPausedCaptureClient(ctx context.Context, client *Cli
 		if manifest, ok, mErr := resumeSourceManifest(e.cfg.Config.StateRoot, e.ociRoot, state); mErr == nil && ok {
 			_ = e.cfg.SyncGuestClock(resumeCtx, plan.sandboxID, e.resolvedPID(state, tracked, hasTracked), manifest.GuestControl, client)
 		}
+	}
+	if plan.freezeRWVolumes {
+		e.thawRWVolumesForStateBestEffort(resumeCtx, plan.sandboxID, state, endpoint, client)
 	}
 	return causeErr
 }

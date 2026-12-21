@@ -11,6 +11,7 @@ import (
 	"fast-sandbox/internal/artifacts"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 func normalizeSnapshotKind(kind fastletapi.SnapshotKind) fastletapi.SnapshotKind {
@@ -123,9 +124,22 @@ func (c *Coordinator) checkSnapshotEligibility(
 	if record.Phase != InstancePhaseRunning {
 		return InstanceRecord{}, nil, fmt.Errorf("sandbox %s runtime is %q, not running", sandboxUID, record.Phase)
 	}
-	if len(record.Volumes) > 0 || len(record.Config.Desired.Volumes) > 0 {
-		return InstanceRecord{}, nil, fmt.Errorf("%w: snapshots and checkpoints are not yet supported for volume-attached sandboxes",
-			runtimecontract.ErrSnapshotUnsupported)
+	kind := normalizeSnapshotKind(input.Kind)
+	if hasVolumes(record) {
+		if mode == fastletapi.SnapshotModeFull && kind != fastletapi.SnapshotKindCheckpoint {
+			return InstanceRecord{}, nil, fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes",
+				runtimecontract.ErrSnapshotUnsupported)
+		}
+		if kind == fastletapi.SnapshotKindCheckpoint {
+			if c.volumeDriver == nil {
+				return InstanceRecord{}, nil, fmt.Errorf("%w: checkpoint pause of volume-attached sandbox requires a configured VolumeDriver",
+					runtimecontract.ErrRuntimeCapabilityUnavailable)
+			}
+			if len(record.Volumes) == 0 {
+				return InstanceRecord{}, nil, fmt.Errorf("%w: sandbox %s has desired volumes without active volume attachments",
+					runtimecontract.ErrInvalidConfig, sandboxUID)
+			}
+		}
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
@@ -330,6 +344,7 @@ func (c *Coordinator) captureAndStage(
 		TemplateName:     input.TemplateName,
 		Disk:             disk,
 		StagingDir:       stagingDir,
+		Volumes:          clonePersistedVolumes(record.Volumes),
 		KeepPaused:       input.KeepPaused,
 	}
 	if mode == fastletapi.SnapshotModeRootfsOnly {
@@ -359,6 +374,16 @@ func (c *Coordinator) captureAndStage(
 		record.CaptureFenced = false
 		_ = c.store.Commit(cleanupCtx, record)
 		return InstanceRecord{}, BootArtifact{}, err
+	}
+
+	if kind == fastletapi.SnapshotKindCheckpoint && len(record.Volumes) > 0 {
+		pausedHandles, syncErr := c.syncPauseVolumes(ctx, record)
+		if syncErr != nil {
+			record.PausedVolumes = clonePausedVolumeHandles(pausedHandles)
+			return InstanceRecord{}, BootArtifact{}, c.handleCaptureFailureLocked(ctx, record, syncErr)
+		}
+		artifact.PausedVolumes = pausedHandles
+		record.PausedVolumes = clonePausedVolumeHandles(pausedHandles)
 	}
 
 	cleanupCtx, cancel := detachCleanupContext(ctx)
@@ -535,6 +560,20 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
+	// Re-acquire any volume locks released by SyncPause BEFORE resuming/thawing
+	// the source VM; never resume a VM without holding its volume locks.
+	if len(record.PausedVolumes) > 0 {
+		remaining, reattachErr := c.reattachPausedVolumes(cleanupCtx, record.Config.Identity, record.PausedVolumes)
+		record.PausedVolumes = remaining
+		if reattachErr != nil {
+			record.RecoveryRequired = true
+			record.CaptureFenced = true
+			record.PausedForCheckpoint = ""
+			_ = c.store.Commit(cleanupCtx, record)
+			return errors.Join(captureErr, reattachErr)
+		}
+	}
+
 	recErr := c.vmmState.RecoverCapture(cleanupCtx, record.Attempt)
 	if recErr != nil {
 		record.RecoveryRequired = true
@@ -547,14 +586,80 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 	if inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified && !obs.CaptureInFlight {
 		record.CaptureFenced = false
 		record.PausedForCheckpoint = ""
+		record.PausedVolumes = nil
 		_ = c.store.Commit(cleanupCtx, record)
 		return captureErr
 	}
 	record.RecoveryRequired = true
 	record.CaptureFenced = false
 	record.PausedForCheckpoint = ""
+	record.PausedVolumes = nil
 	_ = c.store.Commit(cleanupCtx, record)
 	return captureErr
+}
+
+func (c *Coordinator) syncPauseVolumes(ctx context.Context, record InstanceRecord) ([]volumecontract.PausedVolumeHandle, error) {
+	if len(record.Volumes) == 0 {
+		return nil, nil
+	}
+	if c.volumeDriver == nil {
+		return nil, fmt.Errorf("%w: checkpoint pause of volume-attached sandbox requires a configured VolumeDriver",
+			runtimecontract.ErrRuntimeCapabilityUnavailable)
+	}
+	handles := make([]volumecontract.PausedVolumeHandle, 0, len(record.Volumes))
+	for _, att := range record.Volumes {
+		handle, err := c.volumeDriver.SyncPause(ctx, record.Config.Identity, att.ClaimName)
+		if err != nil {
+			return handles, fmt.Errorf("sync-pause volume %q for sandbox %s: %w",
+				att.ClaimName, record.Config.Identity.SandboxUID, err)
+		}
+		handles = append(handles, handle)
+	}
+	return handles, nil
+}
+
+func (c *Coordinator) reattachPausedVolumes(
+	ctx context.Context,
+	identity fastletapi.SandboxIdentity,
+	handles []volumecontract.PausedVolumeHandle,
+) ([]volumecontract.PausedVolumeHandle, error) {
+	if len(handles) == 0 {
+		return nil, nil
+	}
+	if c.volumeDriver == nil {
+		return clonePausedVolumeHandles(handles), fmt.Errorf("%w: reattaching paused volumes requires a configured VolumeDriver",
+			runtimecontract.ErrRuntimeCapabilityUnavailable)
+	}
+	var (
+		remaining []volumecontract.PausedVolumeHandle
+		errs      []error
+	)
+	for _, handle := range handles {
+		if _, err := c.volumeDriver.PrepareResume(ctx, identity, handle); err != nil {
+			remaining = append(remaining, handle)
+			errs = append(errs, fmt.Errorf("reattach paused volume %q for sandbox %s: %w",
+				handle.ClaimName, identity.SandboxUID, err))
+		}
+	}
+	return remaining, errors.Join(errs...)
+}
+
+func clonePersistedVolumes(src []volumecontract.PersistedVolumeAttachment) []volumecontract.PersistedVolumeAttachment {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]volumecontract.PersistedVolumeAttachment, len(src))
+	copy(out, src)
+	return out
+}
+
+func clonePausedVolumeHandles(src []volumecontract.PausedVolumeHandle) []volumecontract.PausedVolumeHandle {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]volumecontract.PausedVolumeHandle, len(src))
+	copy(out, src)
+	return out
 }
 
 func exportStateFiles(

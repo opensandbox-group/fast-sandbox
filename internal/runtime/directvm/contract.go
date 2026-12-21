@@ -166,6 +166,7 @@ type PreparedBoot struct {
 	RootfsCutter     RootfsCutter                         `json:"-"`
 	StateFiles       *VMStateFiles                        `json:"stateFiles,omitempty"`
 	PlatformState    map[runtimecontract.StateKind]string `json:"platformState,omitempty"`
+	PausedVolumes    []volumecontract.PausedVolumeHandle  `json:"pausedVolumes,omitempty"`
 }
 
 // BootArtifact describes staged capture outputs handed to ArtifactStore for
@@ -180,6 +181,7 @@ type BootArtifact struct {
 	Rootfs           ArtifactRef                          `json:"rootfs,omitempty"`
 	StateFiles       *VMStateFiles                        `json:"stateFiles,omitempty"`
 	PlatformState    map[runtimecontract.StateKind]string `json:"platformState,omitempty"`
+	PausedVolumes    []volumecontract.PausedVolumeHandle  `json:"pausedVolumes,omitempty"`
 	SizeBytes        int64                                `json:"sizeBytes,omitempty"`
 	ResourceLimits   *fastletapi.SandboxResourceVector    `json:"resourceLimits,omitempty"`
 	LocalConsumable  bool                                 `json:"localConsumable,omitempty"`
@@ -215,8 +217,12 @@ type InstanceRecord struct {
 	// same-Pod startup recovery preserves the pause instead of resuming it as
 	// an interrupted capture.
 	PausedForCheckpoint string `json:"pausedForCheckpoint,omitempty"`
-	FailureMessage      string `json:"failureMessage,omitempty"`
-	ResourcesReleased   bool   `json:"resourcesReleased,omitempty"`
+	// PausedVolumes records handles returned by VolumeDriver.SyncPause for this
+	// attempt. While non-empty, volume leases are already in Paused state and
+	// checkpoint reaping must preserve them rather than calling Release.
+	PausedVolumes     []volumecontract.PausedVolumeHandle `json:"pausedVolumes,omitempty"`
+	FailureMessage    string                              `json:"failureMessage,omitempty"`
+	ResourcesReleased bool                                `json:"resourcesReleased,omitempty"`
 }
 
 // VolumeAttachment pairs a storage-backend-neutral PreparedVolume with its
@@ -264,6 +270,7 @@ type CaptureSpec struct {
 	Disk             DiskAttachment
 	StagingDir       string
 	CutRootFS        func(ctx context.Context, stagingDir string) (ArtifactRef, error)
+	Volumes          []volumecontract.PersistedVolumeAttachment
 	// KeepPaused requests that Capture leave the source VM paused after a
 	// successful Full dump instead of resuming it immediately. Capture must
 	// still resume the source VM on any error it returns.

@@ -657,6 +657,7 @@ func (p *ociArtifactProvider) prepare(
 		RootfsCutter:     cutter,
 		StateFiles:       stateFiles,
 		PlatformState:    platformState,
+		PausedVolumes:    pausedVolumeHandlesFromManifest(metadata),
 	}, nil
 }
 
@@ -1311,12 +1312,17 @@ func (p *ociArtifactProvider) publishCheckpoint(
 		p.discardPending(artifact.SnapshotID)
 		return directvm.ArtifactRef{}, err
 	}
+	_, _, volsModified, err := ensurePausedVolumesInManifest(artifact.StagingDir, artifact.PausedVolumes)
+	if err != nil {
+		p.discardPending(artifact.SnapshotID)
+		return directvm.ArtifactRef{}, err
+	}
 	_, _, stateModified, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
 	if err != nil {
 		p.discardPending(artifact.SnapshotID)
 		return directvm.ArtifactRef{}, err
 	}
-	if ownerModified || stateModified {
+	if ownerModified || volsModified || stateModified {
 		p.discardPending(artifact.SnapshotID)
 		// Stamping platform.checkpoint or refreshing platform.stateFiles mutates
 		// manifest.json; drop any packed snapfiles/pins built from the earlier manifest.
@@ -1499,6 +1505,11 @@ func loadOCIPublishManifest(
 				return nil, artifacts.VMManifest{}, false, err
 			}
 		}
+		_, _, volsModified, err := ensurePausedVolumesInManifest(artifact.StagingDir, artifact.PausedVolumes)
+		if err != nil {
+			return nil, artifacts.VMManifest{}, false, err
+		}
+		modified = modified || volsModified
 	}
 	raw, doc, stateModified, err := syncCarriedStateFilesInManifest(artifact.StagingDir)
 	if err != nil {

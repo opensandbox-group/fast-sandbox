@@ -147,7 +147,10 @@ func (c *Coordinator) recoverReapingLocked(
 	ctx context.Context,
 	record InstanceRecord,
 ) (recoveredEntry, error) {
-	if err := c.teardownRecord(ctx, &record, false, nil, false, ""); err != nil {
+	if err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+		alreadyExited:     false,
+		skipVolumeRelease: len(record.PausedVolumes) > 0,
+	}); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{}, nil
@@ -221,13 +224,22 @@ func (c *Coordinator) recoverInterruptedCaptureLocked(
 		}
 		return obs, inspectErr, true, nil
 	}
+	if len(record.PausedVolumes) > 0 {
+		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
+		record.PausedVolumes = remaining
+		if reattachErr != nil {
+			record.CaptureFenced = true
+			return obs, reattachErr, true, nil
+		}
+	}
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
 		record.CaptureFenced = true
 		return obs, recErr, true, nil
 	}
-	if record.CaptureFenced || record.PausedForCheckpoint != "" {
+	if record.CaptureFenced || record.PausedForCheckpoint != "" || len(record.PausedVolumes) > 0 {
 		record.CaptureFenced = false
 		record.PausedForCheckpoint = ""
+		record.PausedVolumes = nil
 		if err := c.store.Commit(ctx, *record); err != nil {
 			return VMObservation{}, nil, false, err
 		}
@@ -318,10 +330,12 @@ func (c *Coordinator) recoverInterruptedVolumeStartLocked(
 	inspectErr error,
 ) (recoveredEntry, error) {
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
+	isCheckpointResume := record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint
 	err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
-		alreadyExited:         alreadyExited,
-		quiesceVolumes:        false,
-		forceRWONeedsRecovery: true,
+		alreadyExited:          alreadyExited,
+		quiesceVolumes:         false,
+		forceRWONeedsRecovery:  !isCheckpointResume,
+		pauseVolumesOnTeardown: isCheckpointResume,
 	})
 	if err != nil {
 		if errors.Is(err, ErrExitUnconfirmed) {
@@ -421,7 +435,10 @@ func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *Insta
 		}
 	}
 	volumesChanged := false
-	if len(record.Volumes) > 0 {
+	// Skip VolumeDriver.Recover when volumes were already SyncPause'd for an
+	// accepted checkpoint pause; Recover would re-acquire flocks and flip the
+	// durable lease back to Running.
+	if len(record.Volumes) > 0 && len(record.PausedVolumes) == 0 {
 		if c.volumeDriver == nil {
 			return false, fmt.Errorf("%w: sandbox %s has persisted volumes but no VolumeDriver is configured",
 				runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
@@ -626,12 +643,20 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 		}
 		return obs, inspectErr, false, ErrCaptureFenced
 	}
+	if len(record.PausedVolumes) > 0 {
+		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
+		record.PausedVolumes = remaining
+		if reattachErr != nil {
+			return obs, inspectErr, false, reattachErr
+		}
+	}
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
 		return obs, inspectErr, false, recErr
 	}
-	if record.CaptureFenced || record.PausedForCheckpoint != "" {
+	if record.CaptureFenced || record.PausedForCheckpoint != "" || len(record.PausedVolumes) > 0 {
 		record.CaptureFenced = false
 		record.PausedForCheckpoint = ""
+		record.PausedVolumes = nil
 		if err := c.store.Commit(ctx, *record); err != nil {
 			return obs, inspectErr, false, err
 		}
