@@ -25,9 +25,11 @@ type Config struct {
 	AllowRootDevice bool
 	// IOEngine selects Firecracker's drive io_engine ("Sync" default, or "Async"
 	// for io_uring-capable local XFS).
-	IOEngine  string
-	Provision fsimage.ProvisionOptions
-	Now       func() time.Time
+	IOEngine               string
+	Provision              fsimage.ProvisionOptions
+	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
+	ForeignLeaseStaleAfter time.Duration
+	Now                    func() time.Time
 	// CheckMountIsolated overrides fsimage.CheckMountIsolated in unit tests.
 	CheckMountIsolated func(string) (bool, error)
 	// StatFS overrides fsimage.StatFSType in unit tests.
@@ -55,14 +57,16 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 	}
 
 	store, err := fsimage.NewStore(fsimage.StoreConfig{
-		DriverKind:      volumecatalog.DriverKindPOSIX,
-		MountPath:       cfg.MountPath,
-		NodeName:        cfg.NodeName,
-		IOEngine:        cfg.IOEngine,
-		Locker:          fsimage.NewOFDLocker(),
-		Provision:       provision,
-		CheckMountReady: checkMountReady,
-		Now:             cfg.Now,
+		DriverKind:             volumecatalog.DriverKindPOSIX,
+		MountPath:              cfg.MountPath,
+		NodeName:               cfg.NodeName,
+		IOEngine:               cfg.IOEngine,
+		Locker:                 fsimage.NewOFDLocker(),
+		Provision:              provision,
+		CheckMountReady:        checkMountReady,
+		OnLeaseConflict:        cfg.OnLeaseConflict,
+		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
+		Now:                    cfg.Now,
 	})
 	if err != nil {
 		return volumecontract.AssembledVolumeBackend{}, err

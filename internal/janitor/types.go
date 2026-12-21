@@ -68,9 +68,11 @@ type Janitor struct {
 	scanMu   sync.Mutex
 	backends []CleanupBackend
 
-	ScanInterval  time.Duration
-	OrphanTimeout time.Duration
-	Now           func() time.Time
+	ScanInterval        time.Duration
+	OrphanTimeout       time.Duration
+	VolumeReconciler    *VolumeReconciler
+	VolumeSweepInterval time.Duration
+	Now                 func() time.Time
 }
 
 func (j *Janitor) AddBackend(backend CleanupBackend) {

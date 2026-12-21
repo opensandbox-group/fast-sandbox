@@ -27,6 +27,9 @@ import (
 	"fast-sandbox/internal/janitor"
 	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/runtimeenv"
+	volumecatalog "fast-sandbox/internal/volume/catalog"
+	volumecontract "fast-sandbox/internal/volume/contract"
+	volumefactory "fast-sandbox/internal/volume/factory"
 )
 
 func main() {
@@ -40,6 +43,11 @@ func main() {
 	var runtimeEnvironmentsFile string
 	var controlSocket string
 	var ociStateRoot string
+	var volumeMountPath string
+	var volumeDriver string
+	var volumeDeliveryMode string
+	var volumeAllowRootDevice bool
+	var volumeSweepInterval time.Duration
 
 	flag.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	flag.StringVar(&nodeName, "node-name", os.Getenv("NODE_NAME"), "Name of the node this janitor is running on")
@@ -52,6 +60,11 @@ func main() {
 	flag.StringVar(&controlSocket, "control-socket", nodecleanup.DefaultSocketPath, "Unix socket used by Fastlet for fenced host-process cleanup")
 
 	flag.StringVar(&ociStateRoot, "oci-state-root", "", "Shared Firecracker StateRoot for orphan OCI device cleanup; empty disables it")
+	flag.StringVar(&volumeMountPath, "volume-mount-path", os.Getenv("FAST_SANDBOX_VOLUME_MOUNT_PATH"), "Shared volumeStore mount path for orphan lease reclamation; empty disables it")
+	flag.StringVar(&volumeDriver, "volume-driver", os.Getenv("FAST_SANDBOX_VOLUME_DRIVER"), "Shared volumeStore driver kind (auto, nfs4, juicefs, cephfs, posix)")
+	flag.StringVar(&volumeDeliveryMode, "volume-delivery-mode", os.Getenv("FAST_SANDBOX_VOLUME_DELIVERY_MODE"), "Shared volumeStore delivery mode (hostpath, csi-pvc)")
+	flag.BoolVar(&volumeAllowRootDevice, "volume-allow-root-device", os.Getenv("FAST_SANDBOX_VOLUME_ALLOW_ROOT_DEVICE") == "true", "Allow local posix volumeStore sharing host root st_dev (dev/CI only)")
+	flag.DurationVar(&volumeSweepInterval, "volume-sweep-interval", janitor.DefaultVolumeSweepInterval, "Interval for node-sharded volume orphan lease sweep")
 
 	componentlog.InitFlags(nil)
 	flag.Parse()
@@ -121,8 +134,31 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	var volumeReconciler *janitor.VolumeReconciler
+	var cleanupServerOpts []nodecleanup.ServerOption
+	if volumeMountPath != "" {
+		volumeReconciler = janitor.NewVolumeReconciler(
+			k8sClient,
+			volumefactory.New(volumecatalog.Builtin()),
+			janitor.VolumeReconcilerConfig{
+				Driver:          volumecontract.DriverKind(volumeDriver),
+				MountPath:       volumeMountPath,
+				NodeName:        nodeName,
+				DeliveryMode:    volumeDeliveryMode,
+				AllowRootDevice: volumeAllowRootDevice,
+			},
+		)
+		defer func() {
+			if closeErr := volumeReconciler.Close(); closeErr != nil {
+				klog.ErrorS(closeErr, "Failed to close volume orphan reconciler")
+			}
+		}()
+		cleanupServerOpts = append(cleanupServerOpts, nodecleanup.WithVolumeReconciler(volumeReconciler))
+	}
+
 	hostProcessCleaner := nodecleanup.NewHostProcessCleaner()
-	cleanupServer, err := nodecleanup.NewServer(controlSocket, hostProcessCleaner)
+	cleanupServer, err := nodecleanup.NewServer(controlSocket, hostProcessCleaner, cleanupServerOpts...)
 	if err != nil {
 		klog.ErrorS(err, "Failed to initialize NodeJanitor cleanup server")
 		os.Exit(1)
@@ -178,7 +214,16 @@ func main() {
 	j.K8sClient = k8sClient
 	j.OrphanTimeout = orphanTimeout
 	j.ScanInterval = scanInterval
-	klog.InfoS("starting janitor", "node", nodeName, "orphanTimeout", orphanTimeout, "scanInterval", scanInterval, "metricsAddress", metricsAddress, "controlSocket", controlSocket)
+	j.VolumeReconciler = volumeReconciler
+	j.VolumeSweepInterval = volumeSweepInterval
+	klog.InfoS("starting janitor",
+		"node", nodeName,
+		"orphanTimeout", orphanTimeout,
+		"scanInterval", scanInterval,
+		"metricsAddress", metricsAddress,
+		"controlSocket", controlSocket,
+		"volumeMountPath", volumeMountPath,
+		"volumeSweepInterval", volumeSweepInterval)
 	if err := j.Run(ctx); err != nil {
 		klog.ErrorS(err, "Janitor exited with error")
 		os.Exit(1)

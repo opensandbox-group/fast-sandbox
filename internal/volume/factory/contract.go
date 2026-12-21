@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/internal/volume/fsimage"
@@ -21,9 +22,11 @@ type BackendConfig struct {
 	DeliveryMode string
 	// AllowRootDevice enables local directory mounts sharing the host root st_dev
 	// for single-node posix development and CI environments.
-	AllowRootDevice bool
-	IOEngine        string
-	Provision       fsimage.ProvisionOptions
+	AllowRootDevice        bool
+	IOEngine               string
+	Provision              fsimage.ProvisionOptions
+	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
+	ForeignLeaseStaleAfter time.Duration
 }
 
 // DriverOpener constructs a concrete AssembledVolumeBackend for one DriverKind.

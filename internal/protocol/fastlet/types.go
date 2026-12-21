@@ -333,10 +333,31 @@ const CapabilityRootfsBootCreate = "rootfsBootCreate"
 // hard-affinity consumers can use Publishing artifacts on the same node.
 const CapabilityPublishingLocalConsume = "publishingLocalConsume"
 
+// CapabilityVolumeReconcile marks a Fastlet wired to a shared volumeStore and
+// node-local NodeJanitor control socket that can forward fenced volume orphan
+// reclamation requests for unassigned deleting Sandboxes.
+const CapabilityVolumeReconcile = "volumeReconcile"
+
 const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
+
+// ReconcileVolumePath forwards a single-claim volume orphan reconciliation
+// request from the singleton control-plane SandboxReconciler to node-local
+// NodeJanitor over /run/fast-sandbox/janitor/control.sock.
+const ReconcileVolumePath = "/api/v2/fastlet/volumes/reconcile"
 
 // HeartbeatPath is the periodic heartbeat, excluded from tracing on both sides.
 const HeartbeatPath = "/api/v2/fastlet/heartbeat"
+
+type ReconcileVolumeRequest struct {
+	Namespace          string `json:"namespace"`
+	ClaimName          string `json:"claimName"`
+	ExpectedSandboxUID string `json:"expectedSandboxUID,omitempty"`
+}
+
+type ReconcileVolumeResponse struct {
+	Reconciled bool          `json:"reconciled"`
+	Error      *FastletError `json:"error,omitempty"`
+}
 
 type WarmImageState struct {
 	Image   string `json:"image"`
@@ -371,6 +392,9 @@ const (
 	// ErrorSnapshotUnsupported reports that the Fastlet's runtime driver
 	// does not implement snapshots.
 	ErrorSnapshotUnsupported FastletErrorCode = "SnapshotUnsupported"
+	// ErrorVolumeReconcileUnsupported reports that the Fastlet is not configured
+	// with a volumeStore + NodeJanitor control socket for volume reclamation.
+	ErrorVolumeReconcileUnsupported FastletErrorCode = "VolumeReconcileUnsupported"
 	// ErrorAuthRejected reports that the control authentication middleware
 	// rejected the request before admission: the bearer token is missing,
 	// malformed, or invalid (HTTP 401).

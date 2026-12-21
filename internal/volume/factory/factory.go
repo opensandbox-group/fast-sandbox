@@ -232,40 +232,48 @@ func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig) (vol
 
 func openNFS4Driver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
 	return nfs4driver.Open(ctx, nfs4driver.Config{
-		MountPath: cfg.MountPath,
-		NodeName:  cfg.NodeName,
-		IOEngine:  cfg.IOEngine,
-		Provision: cfg.Provision,
+		MountPath:              cfg.MountPath,
+		NodeName:               cfg.NodeName,
+		IOEngine:               cfg.IOEngine,
+		Provision:              cfg.Provision,
+		OnLeaseConflict:        cfg.OnLeaseConflict,
+		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
 	})
 }
 
 func openJuiceFSDriver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
 	return juicefsdriver.Open(ctx, juicefsdriver.Config{
-		MountPath:    cfg.MountPath,
-		NodeName:     cfg.NodeName,
-		DeliveryMode: cfg.DeliveryMode,
-		IOEngine:     cfg.IOEngine,
-		Provision:    cfg.Provision,
+		MountPath:              cfg.MountPath,
+		NodeName:               cfg.NodeName,
+		DeliveryMode:           cfg.DeliveryMode,
+		IOEngine:               cfg.IOEngine,
+		Provision:              cfg.Provision,
+		OnLeaseConflict:        cfg.OnLeaseConflict,
+		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
 	})
 }
 
 func openCephFSDriver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
 	return cephfsdriver.Open(ctx, cephfsdriver.Config{
-		MountPath: cfg.MountPath,
-		NodeName:  cfg.NodeName,
-		IOEngine:  cfg.IOEngine,
-		Provision: cfg.Provision,
+		MountPath:              cfg.MountPath,
+		NodeName:               cfg.NodeName,
+		IOEngine:               cfg.IOEngine,
+		Provision:              cfg.Provision,
+		OnLeaseConflict:        cfg.OnLeaseConflict,
+		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
 	})
 }
 
 func openPOSIXDriver(ctx context.Context, cfg BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
 	return posixdriver.Open(ctx, posixdriver.Config{
-		MountPath:       cfg.MountPath,
-		NodeName:        cfg.NodeName,
-		DeliveryMode:    cfg.DeliveryMode,
-		AllowRootDevice: cfg.AllowRootDevice,
-		IOEngine:        cfg.IOEngine,
-		Provision:       cfg.Provision,
+		MountPath:              cfg.MountPath,
+		NodeName:               cfg.NodeName,
+		DeliveryMode:           cfg.DeliveryMode,
+		AllowRootDevice:        cfg.AllowRootDevice,
+		IOEngine:               cfg.IOEngine,
+		Provision:              cfg.Provision,
+		OnLeaseConflict:        cfg.OnLeaseConflict,
+		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
 	})
 }
 
