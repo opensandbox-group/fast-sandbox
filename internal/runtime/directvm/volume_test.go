@@ -192,6 +192,31 @@ func TestCoordinatorVolumeCreateDeleteSixStepOrderingWithFakeBlockDriver(t *test
 	require.True(t, idxValidate >= 0 && idxValidate < idxPrepare && idxPrepare < idxStart && idxStart < idxMarkMounted,
 		"unexpected create event ordering: %v", createEvents)
 
+	// Verify CheckSnapshot and CreateSnapshot reject volume-attached instances in WP-8a
+	// across Full, RootfsOnly, and Checkpoint without pausing the VM.
+	for _, tc := range []struct {
+		name string
+		mode fastletapi.SnapshotMode
+		kind fastletapi.SnapshotKind
+		tpl  string
+	}{
+		{name: "full-template", mode: fastletapi.SnapshotModeFull, kind: fastletapi.SnapshotKindTemplate, tpl: "tpl-snap"},
+		{name: "rootfs-template", mode: fastletapi.SnapshotModeRootfsOnly, kind: fastletapi.SnapshotKindTemplate, tpl: "tpl-rootfs"},
+		{name: "checkpoint", mode: fastletapi.SnapshotModeFull, kind: fastletapi.SnapshotKindCheckpoint},
+	} {
+		snapInput := &runtimecontract.SnapshotInput{
+			Mode:         tc.mode,
+			Kind:         tc.kind,
+			Identity:     &id,
+			SandboxID:    id.SandboxUID,
+			SnapshotID:   "snap-" + tc.name,
+			TemplateName: tc.tpl,
+		}
+		require.ErrorIs(t, h.coord.CheckSnapshot(context.Background(), snapInput), runtimecontract.ErrSnapshotUnsupported, tc.name)
+		_, snapErr := h.coord.CreateSnapshot(context.Background(), snapInput)
+		require.ErrorIs(t, snapErr, runtimecontract.ErrSnapshotUnsupported, tc.name)
+	}
+
 	// Delete must follow quiesce -> Stop -> Cleanup -> Release ordering and reclaim deleteOnTermination claim.
 	h.events.reset()
 	require.NoError(t, h.coord.DeleteSandbox(context.Background(), id))
@@ -421,8 +446,20 @@ func TestCoordinatorVolumeSamePodRestartRecovery(t *testing.T) {
 		require.NoError(t, err, "claim %s should have been released during recovery", claim)
 	}
 
-	// Verify epoch mismatch fails closed on Recover.
+	// Verify refreshed volume metadata from VolumeDriver.Recover is durably committed on same-PID restart.
 	activeRec, ok := sharedStore.get("sb-active")
+	require.True(t, ok)
+	activeRec.Volumes[0].HostSource = "/dev/fake-blk-stale"
+	sharedStore.seed(activeRec)
+	_, err = h2.coord.Recover(context.Background())
+	require.NoError(t, err)
+	persistedAfterRecover, ok := sharedStore.get("sb-active")
+	require.True(t, ok)
+	assert.Equal(t, "/dev/fake-blk-0", persistedAfterRecover.Volumes[0].HostSource,
+		"refreshed volume metadata from VolumeDriver.Recover must be committed to InstanceStore")
+
+	// Verify epoch mismatch fails closed on Recover.
+	activeRec, ok = sharedStore.get("sb-active")
 	require.True(t, ok)
 	activeRec.Volumes[0].VolumeEpoch = 999
 	sharedStore.seed(activeRec)

@@ -123,6 +123,10 @@ func (c *Coordinator) checkSnapshotEligibility(
 	if record.Phase != InstancePhaseRunning {
 		return InstanceRecord{}, nil, fmt.Errorf("sandbox %s runtime is %q, not running", sandboxUID, record.Phase)
 	}
+	if len(record.Volumes) > 0 || len(record.Config.Desired.Volumes) > 0 {
+		return InstanceRecord{}, nil, fmt.Errorf("%w: snapshots and checkpoints are not yet supported for volume-attached sandboxes",
+			runtimecontract.ErrSnapshotUnsupported)
+	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 	rtObs := runtimeObservationFromVM(record, obs, inspectErr)

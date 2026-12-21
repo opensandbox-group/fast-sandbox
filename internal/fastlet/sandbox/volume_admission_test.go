@@ -72,6 +72,28 @@ func TestCreateSandboxAdmitsVolumesWhenEnabledAndMapsErrors(t *testing.T) {
 		assert.Equal(t, "ws-1", rt.gotInput.Sandbox.Desired.Volumes[0].ClaimName)
 	})
 
+	t.Run("rejects checkpoint restore with volumes synchronously before side effects", func(t *testing.T) {
+		rt := newAdmissionRuntime()
+		mgr := newVolumeEnabledAdmissionManager(t, rt, rt.ProbeCapabilities, 1)
+		req := ensureRequest("sb-vol-restore", 1, 1)
+		req.Sandbox.Restore = &fastletapi.RestoreSpec{
+			ManifestRef:    "s3://bucket/checkpoints/cp-1/manifest.json",
+			ArtifactDigest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		}
+		req.Sandbox.Volumes = []fastletapi.SandboxVolumeSpec{{
+			Name:      "workspace",
+			ClaimName: "ws-restore",
+			SizeBytes: 64 << 20,
+			Mounts:    []fastletapi.SandboxVolumeMountSpec{{MountPath: "/mnt/workspace"}},
+		}}
+		resp, err := mgr.CreateSandbox(t.Context(), req)
+		require.Error(t, err)
+		requireFastletCode(t, err, fastletapi.ErrorProfileMismatch)
+		assert.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
+		assert.Zero(t, rt.ensureCalls)
+		assert.Zero(t, resp.Admission.Used)
+	})
+
 	cases := []struct {
 		name     string
 		err      error
