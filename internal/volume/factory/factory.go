@@ -25,6 +25,7 @@ const (
 	reasonVolumeDriverMissing     = "VolumeDriverMissing"
 	reasonVolumeProbeMissing      = "VolumeProbeMissing"
 	reasonVolumeProbeTimedOut     = "VolumeProbeTimedOut"
+	reasonVolumeAutoDetectChanged = "VolumeAutoDetectChanged"
 )
 
 // Factory resolves driver kinds (including driver: auto) through a Catalog and
@@ -103,7 +104,7 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		}
 	}
 
-	resolvedKind, err := f.resolveDriverKind(ctx, cfg, cfg.ProbeTimeout)
+	resolvedKind, fsTypeBefore, autoDetected, err := f.resolveDriverKind(ctx, cfg, cfg.ProbeTimeout)
 	if err != nil {
 		state := volumecontract.CapabilityUnsupported
 		reason := reasonVolumeDriverUnsupported
@@ -180,7 +181,7 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		// caller explicitly opts in (long-lived Fastlet assembly). Callers that
 		// reopen a fresh backend on each readiness pass (e.g. hostready) leave
 		// ProbeTimeout unset so their outer single-flight guard stays intact.
-		assembled.Probe = wrapBoundedSingleFlightProbe(resolvedKind, assembled.Probe, cfg.ProbeTimeout)
+		assembled.Probe = WrapBoundedSingleFlightProbe(resolvedKind, assembled.Probe, cfg.ProbeTimeout)
 	}
 
 	report := assembled.Probe(ctx)
@@ -189,6 +190,11 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 	}
 	switch report.State {
 	case volumecontract.CapabilityReady:
+		if autoDetected {
+			if mismatchReport, mismatchErr := f.verifyAutoDetectUnchanged(ctx, cfg, resolvedKind, fsTypeBefore, assembled.Close); mismatchErr != nil {
+				return volumecontract.AssembledVolumeBackend{}, mismatchReport, mismatchErr
+			}
+		}
 		return assembled, report, nil
 	case volumecontract.CapabilityDegraded:
 		klog.FromContext(ctx).Info("volume backend assembled in degraded state; readiness remains gated by probe",
@@ -201,7 +207,32 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 	}
 }
 
-func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig, timeout time.Duration) (volumecontract.DriverKind, error) {
+func (f *Factory) verifyAutoDetectUnchanged(
+	ctx context.Context,
+	cfg BackendConfig,
+	resolvedKind volumecontract.DriverKind,
+	fsTypeBefore int64,
+	closeFn func() error,
+) (volumecontract.CapabilityReport, error) {
+	fsTypeAfter, statErr := f.statFSBounded(ctx, cfg.MountPath, cfg.ProbeTimeout)
+	if statErr == nil && fsTypeAfter == fsTypeBefore {
+		return volumecontract.CapabilityReport{}, nil
+	}
+	msg := fmt.Sprintf("volume mount %q changed during auto-detection (before=0x%x after=0x%x)", cfg.MountPath, fsTypeBefore, fsTypeAfter)
+	if statErr != nil {
+		msg = fmt.Sprintf("re-check statfs %q after auto-detection: %v", cfg.MountPath, statErr)
+	}
+	report := volumecontract.CapabilityReport{
+		Driver:  resolvedKind,
+		State:   volumecontract.CapabilityDegraded,
+		Reason:  reasonVolumeAutoDetectChanged,
+		Message: msg,
+	}
+	baseErr := fmt.Errorf("%w: %s: %s", volumecontract.ErrVolumeCapabilityUnavailable, report.Reason, report.Message)
+	return report, joinCloseError(baseErr, closeFn)
+}
+
+func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig, timeout time.Duration) (volumecontract.DriverKind, int64, bool, error) {
 	requested := cfg.Driver
 	if requested == "" {
 		requested = volumecontract.DriverKindAuto
@@ -209,24 +240,55 @@ func (f *Factory) resolveDriverKind(ctx context.Context, cfg BackendConfig, time
 	if requested != volumecontract.DriverKindAuto {
 		def, err := f.catalog.Resolve(requested)
 		if err != nil {
-			return "", err
+			return "", 0, false, err
 		}
-		return def.Kind, nil
+		return def.Kind, 0, false, nil
 	}
 
 	fsType, err := f.statFSBounded(ctx, cfg.MountPath, timeout)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", volumecontract.ErrVolumeCapabilityUnavailable, err)
+		return "", 0, true, fmt.Errorf("%w: %w", volumecontract.ErrVolumeCapabilityUnavailable, err)
 	}
-	def, err := f.catalog.MatchAuto(ctx, volumecatalog.ProbeInput{
+	def, err := f.matchAutoBounded(ctx, volumecatalog.ProbeInput{
 		MountPath:    cfg.MountPath,
 		FSType:       fsType,
 		DeliveryMode: cfg.DeliveryMode,
-	})
+	}, timeout)
 	if err != nil {
-		return "", err
+		return "", fsType, true, err
 	}
-	return def.Kind, nil
+	return def.Kind, fsType, true, nil
+}
+
+func (f *Factory) matchAutoBounded(ctx context.Context, input volumecatalog.ProbeInput, timeout time.Duration) (volumecatalog.DriverDefinition, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		return f.catalog.MatchAuto(ctx, input)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type matchResult struct {
+		def volumecatalog.DriverDefinition
+		err error
+	}
+	ch := make(chan matchResult, 1)
+	go func() {
+		matchCtx, matchCancel := context.WithTimeout(context.Background(), timeout)
+		defer matchCancel()
+		def, err := f.catalog.MatchAuto(matchCtx, input)
+		ch <- matchResult{def: def, err: err}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.def, res.err
+	case <-waitCtx.Done():
+		return volumecatalog.DriverDefinition{}, fmt.Errorf("%w: auto-match %q timed out after %s: %w",
+			volumecontract.ErrVolumeCapabilityUnavailable, input.MountPath, timeout, waitCtx.Err())
+	}
 }
 
 func (f *Factory) statFSBounded(ctx context.Context, mountPath string, timeout time.Duration) (int64, error) {
@@ -269,7 +331,10 @@ type probeFlight struct {
 	report   volumecontract.CapabilityReport
 }
 
-func wrapBoundedSingleFlightProbe(
+// WrapBoundedSingleFlightProbe wraps inner in a detached single-flight runner
+// bounded by timeout so an uninterruptible NFS/FUSE syscall returns
+// CapabilityDegraded(VolumeProbeTimedOut) without piling up goroutines.
+func WrapBoundedSingleFlightProbe(
 	driver volumecontract.DriverKind,
 	inner volumecontract.ProbeFunc,
 	timeout time.Duration,

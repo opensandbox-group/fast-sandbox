@@ -119,6 +119,7 @@ type fastletDeps struct {
 	stopNetworkManager   func(context.Context, *fastletnetwork.Manager) error
 	newInfraManager      func(string, runtimecatalog.RuntimeProfile, string, string, runtimeenv.ResolvedRuntimePlan, registryconfig.Provider) (*fastletinfra.Manager, error)
 	openVolumeBackend    func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error)
+	volumeStartupTimeout time.Duration
 	openBackend          func(context.Context, runtimefactory.BackendConfig) (runtimefactory.AssembledBackend, runtimefactory.CapabilityReport, error)
 	newSandboxManager    func(runtimecontract.Backend, runtimecontract.ProbeFunc, fastletsandbox.SandboxManagerConfig) (*fastletsandbox.SandboxManager, error)
 	closeSandboxManager  func(*fastletsandbox.SandboxManager) error
@@ -1146,6 +1147,30 @@ func assembleFastletVolumeBackend(
 			return volumefactory.New(volumecatalog.Builtin()).OpenVolumeBackend(ctx, cfg)
 		}
 	}
+	startupTimeout := deps.volumeStartupTimeout
+	if startupTimeout <= 0 {
+		startupTimeout = volumeStartupProbeTimeout
+	}
+	volumeCfg.ProbeTimeout = startupTimeout
+
+	if isAutoVolumeDriver(volumeCfg.Driver) {
+		autoBackend := newDeferredAutoVolumeBackend(volumeCfg, openVolume, startupTimeout)
+		volReport, volErr := autoBackend.startupAttempt(ctx)
+		if volErr != nil {
+			klog.FromContext(ctx).Error(volErr, "failed to assemble auto volume backend",
+				"driver", volReport.Driver, "mountPath", volumeCfg.MountPath,
+				"state", volReport.State, "reason", volReport.Reason)
+			return nil, nil, fmt.Errorf("open volume backend: %w", volErr)
+		}
+		// Register before runtime and SandboxManager so LIFO shutdown closes open
+		// volume handles only after all sandboxes and VMMs have torn down.
+		cleanups.add("volume backend", autoBackend.Close)
+		klog.FromContext(ctx).Info("auto volume backend assembled",
+			"driver", volReport.Driver, "mountPath", volumeCfg.MountPath,
+			"state", volReport.State, "reason", volReport.Reason)
+		return autoBackend, autoBackend.Probe, nil
+	}
+
 	assembledVol, volReport, volErr := openVolume(ctx, volumeCfg)
 	if volErr != nil {
 		klog.FromContext(ctx).Error(volErr, "failed to assemble volume backend",

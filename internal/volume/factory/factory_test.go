@@ -391,3 +391,65 @@ func TestOpenVolumeBackendZeroProbeTimeoutRunsSynchronously(t *testing.T) {
 	assert.Equal(t, "Canceled", rep.Reason)
 	close(unblock)
 }
+
+func TestOpenVolumeBackendBoundsBlockingMatchAuto(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	cat, err := volumecatalog.New(volumecatalog.DriverDefinition{
+		Kind:     volumecatalog.DriverKindJuiceFS,
+		Priority: volumecatalog.DefaultPrioritySpecialized,
+		MatchAuto: func(_ context.Context, _ volumecatalog.ProbeInput) (bool, error) {
+			<-unblock
+			return true, nil
+		},
+	})
+	require.NoError(t, err)
+
+	f := New(cat)
+	f.statFS = func(string) (int64, error) { return volumecatalog.FUSESuperMagic, nil }
+
+	start := time.Now()
+	_, report, err := f.OpenVolumeBackend(context.Background(), BackendConfig{
+		Driver:       volumecontract.DriverKindAuto,
+		MountPath:    t.TempDir(),
+		ProbeTimeout: 40 * time.Millisecond,
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeCapabilityUnavailable)
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+	assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
+	assert.Equal(t, "VolumeAutoDetectFailed", report.Reason)
+}
+
+func TestOpenVolumeBackendAutoRejectsMountTypeChangeMidOpen(t *testing.T) {
+	var statCalls atomic.Int32
+	var closeCalls atomic.Int32
+
+	f := New(volumecatalog.Builtin())
+	f.statFS = func(string) (int64, error) {
+		if statCalls.Add(1) == 1 {
+			return 0x58465342, nil // local XFS before shared mount arrives
+		}
+		return volumecatalog.FUSESuperMagic, nil // JuiceFS mounted mid-open
+	}
+	require.NoError(t, f.RegisterOpener(volumecatalog.DriverKindPOSIX, func(context.Context, BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		drv := drivertest.NewFakeBlockDriver(nil)
+		return volumecontract.AssembledVolumeBackend{
+			Driver: drv,
+			Probe:  drv.Probe,
+			Close: func() error {
+				closeCalls.Add(1)
+				return drv.Close()
+			},
+		}, nil
+	}))
+
+	_, report, err := f.OpenVolumeBackend(context.Background(), BackendConfig{
+		Driver:    volumecontract.DriverKindAuto,
+		MountPath: t.TempDir(),
+	})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeCapabilityUnavailable)
+	assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
+	assert.Equal(t, reasonVolumeAutoDetectChanged, report.Reason)
+	assert.Equal(t, int32(1), closeCalls.Load(), "mismatched auto-detected backend must be closed immediately")
+}

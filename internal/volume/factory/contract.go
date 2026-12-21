@@ -25,13 +25,13 @@ type BackendConfig struct {
 	AllowRootDevice bool
 	IOEngine        string
 	Provision       fsimage.ProvisionOptions
-	// ProbeTimeout, when positive, wraps statfs(MountPath) auto-detection and
+	// ProbeTimeout, when positive, wraps statfs(MountPath), MatchAuto, and
 	// assembled.Probe (initial and subsequent calls) in a detached bounded
-	// single-flight runner so uninterruptible NFS/FUSE stalls cannot block
-	// long-lived callers (such as Fastlet startup and heartbeats). When zero,
-	// statfs and Probe run synchronously so short-lived callers that reopen
-	// backends on each pass (such as hostready) preserve their own outer
-	// single-flight guard without leaking blocked goroutines.
+	// runner so uninterruptible NFS/FUSE stalls cannot block long-lived
+	// callers (such as Fastlet startup and heartbeats). When zero, statfs,
+	// MatchAuto, and Probe run synchronously so short-lived callers that
+	// reopen backends on each pass (such as hostready) preserve their own
+	// outer single-flight guard without leaking blocked goroutines.
 	ProbeTimeout           time.Duration
 	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
 	ForeignLeaseStaleAfter time.Duration
