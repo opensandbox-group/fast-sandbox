@@ -724,6 +724,118 @@ func TestCoordinatorVolumeFailedPrepareReleasesLeakedLeaseAndRetainsRecordOnRele
 	assert.True(t, retained, "durable Preparing record must be retained when releasing failed Prepare claim fails")
 }
 
+func TestCoordinatorVolumeRetainsOwnedRecordsWhenDriverDisabledOnRestart(t *testing.T) {
+	t.Run("Preparing record with owned volume claim survives restart without VolumeDriver", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		fakeDriver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+			volVMM := &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		// Leave a Preparing record whose volume lease was prepared and retained on failure.
+		volDriver.prepareLeak["ws-prep-nodrv"] = errors.New("trailing sync failed")
+		volDriver.releaseErr["ws-prep-nodrv"] = errors.New("transient release error")
+		id := makeIdentity("sb-prep-nodrv", 1, 1)
+		in := makeEnsureInput(id, "tpl:pci")
+		in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-prep-nodrv", false, false)}
+		_, err := h.coord.EnsureSandbox(context.Background(), in)
+		require.Error(t, err)
+		recBefore, found := h.store.get(id.SandboxUID)
+		require.True(t, found)
+		require.Equal(t, directvm.InstancePhasePreparing, recBefore.Phase)
+
+		// Restart coordinator without VolumeDriver: recovery must fail and retain
+		// the durable Preparing record rather than forgetting the leased claim.
+		hNoDriver := newTestHarness(t, func(cfg *directvm.Config) {
+			cfg.Store = h.store
+			cfg.VMM = h.vmm
+			cfg.VMMState = h.vmm
+			cfg.VolumeDriver = nil
+		})
+		_, err = hNoDriver.coord.Recover(context.Background())
+		require.ErrorIs(t, err, runtimecontract.ErrRuntimeCapabilityUnavailable)
+		_, stillPresent := h.store.get(id.SandboxUID)
+		assert.True(t, stillPresent, "Preparing record owning volume claims must not be forgotten when VolumeDriver is nil")
+
+		// Restart with VolumeDriver restored: recovery releases the leaked lease and forgets the record.
+		delete(volDriver.prepareLeak, "ws-prep-nodrv")
+		delete(volDriver.releaseErr, "ws-prep-nodrv")
+		hRestored := newTestHarness(t, func(cfg *directvm.Config) {
+			volVMM := &volumeAwareVMM{fakeVMM: h.vmm}
+			cfg.Store = h.store
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+		_, err = hRestored.coord.Recover(context.Background())
+		require.NoError(t, err)
+		_, afterRecovery := h.store.get(id.SandboxUID)
+		assert.False(t, afterRecovery, "Preparing record should be forgotten once VolumeDriver releases the claim")
+
+		// Confirm the volume is now unleased and attachable by another sandbox.
+		idNext := makeIdentity("sb-prep-nodrv-next", 1, 1)
+		inNext := makeEnsureInput(idNext, "tpl:pci")
+		inNext.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-prep-nodrv", false, false)}
+		_, err = hRestored.coord.EnsureSandbox(context.Background(), inNext)
+		require.NoError(t, err)
+		require.NoError(t, hRestored.coord.DeleteSandbox(context.Background(), idNext))
+	})
+
+	t.Run("unreleased TerminalFailed record retains ResourcesReleased=false without VolumeDriver", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		fakeDriver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+			volVMM := &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		id := makeIdentity("sb-term-nodrv", 1, 1)
+		in := makeEnsureInput(id, "tpl:pci")
+		in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-term-nodrv", false, false)}
+		_, err := h.coord.EnsureSandbox(context.Background(), in)
+		require.NoError(t, err)
+		require.NoError(t, h.coord.RecordTerminalFailure(context.Background(), id, "VMM exited unexpectedly"))
+
+		// Restart without VolumeDriver: CleanupTerminalFailure must fail and keep ResourcesReleased=false.
+		hNoDriver := newTestHarness(t, func(cfg *directvm.Config) {
+			cfg.Store = h.store
+			cfg.VMM = h.vmm
+			cfg.VMMState = h.vmm
+			cfg.VolumeDriver = nil
+		})
+		err = hNoDriver.coord.CleanupTerminalFailure(context.Background(), id)
+		require.ErrorIs(t, err, runtimecontract.ErrRuntimeCapabilityUnavailable)
+		rec, found := h.store.get(id.SandboxUID)
+		require.True(t, found)
+		assert.Equal(t, directvm.InstancePhaseTerminalFailed, rec.Phase)
+		assert.False(t, rec.ResourcesReleased, "ResourcesReleased must stay false when VolumeDriver is nil")
+
+		// Restart with VolumeDriver restored: CleanupTerminalFailure releases the volume and commits ResourcesReleased=true.
+		hRestored := newTestHarness(t, func(cfg *directvm.Config) {
+			volVMM := &volumeAwareVMM{fakeVMM: h.vmm}
+			cfg.Store = h.store
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+		require.NoError(t, hRestored.coord.CleanupTerminalFailure(context.Background(), id))
+		recAfter, found := h.store.get(id.SandboxUID)
+		require.True(t, found)
+		assert.True(t, recAfter.ResourcesReleased)
+	})
+}
+
 func indexOfEvent(events []string, target string) int {
 	for i, e := range events {
 		if e == target {

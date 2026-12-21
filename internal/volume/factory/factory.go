@@ -25,8 +25,6 @@ const (
 	reasonVolumeDriverMissing     = "VolumeDriverMissing"
 	reasonVolumeProbeMissing      = "VolumeProbeMissing"
 	reasonVolumeProbeTimedOut     = "VolumeProbeTimedOut"
-
-	defaultVolumeProbeTimeout = 5 * time.Second
 )
 
 // Factory resolves driver kinds (including driver: auto) through a Catalog and
@@ -91,15 +89,10 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		return volumecontract.AssembledVolumeBackend{}, report, fmt.Errorf("%w: volume mount path is required", volumecontract.ErrInvalidVolumeRequest)
 	}
 
-	probeTimeout := cfg.ProbeTimeout
-	if probeTimeout <= 0 {
-		probeTimeout = defaultVolumeProbeTimeout
-	}
-
 	// Reject FUSE mounts delivered via csi-pvc for every driver (including
 	// non-JuiceFS FUSE mounts that would otherwise fall through to posix).
 	if cfg.DeliveryMode == volumecatalog.DeliveryModeCSIPVC {
-		if fsType, statErr := f.statFSBounded(ctx, cfg.MountPath, probeTimeout); statErr == nil && fsType == volumecatalog.FUSESuperMagic {
+		if fsType, statErr := f.statFSBounded(ctx, cfg.MountPath, cfg.ProbeTimeout); statErr == nil && fsType == volumecatalog.FUSESuperMagic {
 			report := volumecontract.CapabilityReport{
 				Driver:  cfg.Driver,
 				State:   volumecontract.CapabilityUnsupported,
@@ -110,7 +103,7 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		}
 	}
 
-	resolvedKind, err := f.resolveDriverKind(ctx, cfg, probeTimeout)
+	resolvedKind, err := f.resolveDriverKind(ctx, cfg, cfg.ProbeTimeout)
 	if err != nil {
 		state := volumecontract.CapabilityUnsupported
 		reason := reasonVolumeDriverUnsupported
@@ -182,10 +175,13 @@ func (f *Factory) OpenVolumeBackend(ctx context.Context, cfg BackendConfig) (vol
 		return volumecontract.AssembledVolumeBackend{}, report, joinCloseError(baseErr, assembled.Close)
 	}
 
-	// Wrap Probe in a bounded single-flight runner before running the initial
-	// check so an uninterruptible NFS/FUSE stall cannot block Fastlet startup
-	// or pile up goroutines across subsequent health probes.
-	assembled.Probe = wrapBoundedSingleFlightProbe(resolvedKind, assembled.Probe, probeTimeout)
+	if cfg.ProbeTimeout > 0 {
+		// Wrap Probe in a detached bounded single-flight runner only when the
+		// caller explicitly opts in (long-lived Fastlet assembly). Callers that
+		// reopen a fresh backend on each readiness pass (e.g. hostready) leave
+		// ProbeTimeout unset so their outer single-flight guard stays intact.
+		assembled.Probe = wrapBoundedSingleFlightProbe(resolvedKind, assembled.Probe, cfg.ProbeTimeout)
+	}
 
 	report := assembled.Probe(ctx)
 	if report.Driver == "" {
@@ -239,6 +235,9 @@ func (f *Factory) statFSBounded(ctx context.Context, mountPath string, timeout t
 	f.mu.RUnlock()
 	if statFS == nil {
 		statFS = fsimage.StatFSType
+	}
+	if timeout <= 0 {
+		return statFS(mountPath)
 	}
 	if ctx == nil {
 		ctx = context.Background()

@@ -329,3 +329,65 @@ func TestOpenVolumeBackendBoundsBlockingInitialProbeAndSharesSingleFlight(t *tes
 	}, time.Second, 10*time.Millisecond)
 	require.NoError(t, assembled.Close())
 }
+
+func TestOpenVolumeBackendZeroProbeTimeoutRunsSynchronously(t *testing.T) {
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+
+	f := New(volumecatalog.Builtin())
+	require.NoError(t, f.RegisterOpener(volumecatalog.DriverKindNFS4, func(context.Context, BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		drv := drivertest.NewFakeBlockDriver(nil)
+		return volumecontract.AssembledVolumeBackend{
+			Driver: drv,
+			Probe: func(ctx context.Context) volumecontract.CapabilityReport {
+				close(started)
+				select {
+				case <-unblock:
+					return volumecontract.CapabilityReport{
+						Driver: volumecatalog.DriverKindNFS4,
+						State:  volumecontract.CapabilityReady,
+						Reason: "Ready",
+					}
+				case <-ctx.Done():
+					return volumecontract.CapabilityReport{
+						Driver:  volumecatalog.DriverKindNFS4,
+						State:   volumecontract.CapabilityDegraded,
+						Reason:  "Canceled",
+						Message: ctx.Err().Error(),
+					}
+				}
+			},
+			Close: drv.Close,
+		}, nil
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan volumecontract.CapabilityReport, 1)
+	go func() {
+		assembled, report, err := f.OpenVolumeBackend(ctx, BackendConfig{
+			Driver:    volumecatalog.DriverKindNFS4,
+			MountPath: t.TempDir(),
+		})
+		assert.NoError(t, err)
+		if assembled.Close != nil {
+			_ = assembled.Close()
+		}
+		done <- report
+	}()
+
+	<-started
+	// With ProbeTimeout == 0, OpenVolumeBackend must remain blocked on the
+	// caller's own goroutine (preserving caller-side single-flight) until the
+	// probe completes or the caller's context is canceled.
+	select {
+	case rep := <-done:
+		t.Fatalf("expected synchronous probe to remain blocked, got %+v", rep)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	cancel()
+	rep := <-done
+	assert.Equal(t, volumecontract.CapabilityDegraded, rep.State)
+	assert.Equal(t, "Canceled", rep.Reason)
+	close(unblock)
+}

@@ -820,9 +820,6 @@ func (c *Coordinator) releaseVolumes(
 	rwoNeedsRecovery bool,
 	extraSpecs []fastletapi.SandboxVolumeSpec,
 ) error {
-	if c.volumeDriver == nil {
-		return nil
-	}
 	deleteOnTerm := make(map[string]bool, len(record.Config.Desired.Volumes))
 	desiredReadOnly := make(map[string]bool, len(record.Config.Desired.Volumes))
 	for _, spec := range record.Config.Desired.Volumes {
@@ -857,6 +854,13 @@ func (c *Coordinator) releaseVolumes(
 		}
 		seen[spec.ClaimName] = struct{}{}
 		targets = append(targets, releaseTarget{claimName: spec.ClaimName, readOnly: desiredReadOnly[spec.ClaimName]})
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	if c.volumeDriver == nil {
+		return fmt.Errorf("%w: sandbox %s has %d owned volume claim(s) but no VolumeDriver is configured",
+			runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID, len(targets))
 	}
 
 	var releaseErrs []error
