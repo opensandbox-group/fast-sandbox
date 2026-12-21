@@ -15,6 +15,7 @@ const (
 	AnnotationPause             = "sandbox.fast.io/pause-lifecycle"
 	AnnotationResume            = "sandbox.fast.io/resume-decision"
 	AnnotationExpiration        = "sandbox.fast.io/expiration-claim"
+	AnnotationExpirationCleanup = "sandbox.fast.io/expiration-cleanup"
 	AnnotationPauseGraceApplied = "sandbox.fast.io/pause-grace-applied"
 	AnnotationPausedExpired     = "sandbox.fast.io/paused-expired"
 

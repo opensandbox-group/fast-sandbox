@@ -226,7 +226,7 @@ func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, r
 		ClaimName: req.ClaimName,
 	})
 	if reconcileErr != nil {
-		return volumecontract.PreparedVolume{}, fmt.Errorf("%w (dead-lease verification failed: %v)", err, reconcileErr)
+		return volumecontract.PreparedVolume{}, fmt.Errorf("%w (dead-lease verification failed: %w)", err, reconcileErr)
 	}
 	prepared, _, err = s.prepareOnce(ctx, owner, req, cacheType)
 	return prepared, err

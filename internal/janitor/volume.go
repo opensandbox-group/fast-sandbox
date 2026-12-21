@@ -14,6 +14,7 @@ import (
 
 	apiv1alpha2 "fast-sandbox/api/v1alpha2"
 	"fast-sandbox/internal/controlplane/assignment"
+	"fast-sandbox/internal/controlplane/lifecycle"
 	"fast-sandbox/internal/nodecleanup"
 	volumecatalog "fast-sandbox/internal/volume/catalog"
 	volumecontract "fast-sandbox/internal/volume/contract"
@@ -182,7 +183,10 @@ func (v *VolumeReconciler) ensureDriver(ctx context.Context) (volumecontract.Vol
 // Returns (false, nil) iff:
 //   - Sandbox returns 404 NotFound, OR
 //   - Sandbox has a different UID, OR
-//   - Sandbox is an unassigned deleting Paused CR.
+//   - Sandbox is deleting with no active Fastlet assignment/placement and no
+//     in-flight expiration cleanup annotations (covering unassigned Paused,
+//     resuming/publishing/failed-from-checkpoint, PausedExpired, and Reset
+//     deletes symmetrically with SandboxReconciler).
 //
 // Any API or annotation-parse error fails closed by returning non-nil error.
 func (v *VolumeReconciler) isSandboxAlive(ctx context.Context, namespace, sandboxName, sandboxUID string) (bool, error) {
@@ -210,8 +214,9 @@ func (v *VolumeReconciler) isSandboxAlive(ctx context.Context, namespace, sandbo
 			return false, fmt.Errorf("parse assignment annotation on deleting Sandbox %s/%s: %w", namespace, sandboxName, envErr)
 		}
 		unassigned := envelope == nil && sb.Status.Placement.FastletName == ""
-		isPaused := sb.Spec.State == apiv1alpha2.SandboxStatePaused || sb.Status.Runtime.State == apiv1alpha2.RuntimePaused
-		if unassigned && isPaused {
+		expirationInFlight := sb.Annotations[lifecycle.AnnotationExpiration] != "" ||
+			sb.Annotations[lifecycle.AnnotationExpirationCleanup] != ""
+		if unassigned && !expirationInFlight {
 			return false, nil
 		}
 	}
