@@ -83,11 +83,12 @@ type Manager struct {
 	// current is the settings of the upcoming pass (Run-goroutine only).
 	current Settings
 
-	mu              sync.RWMutex
-	last            *Report
-	lastVolumeStore VolumeStoreReport
-	vsFlight        *volumeStoreFlight
-	checked         time.Time
+	mu                sync.RWMutex
+	last              *Report
+	lastVolumeStore   VolumeStoreReport
+	vsWithdrawPending bool
+	vsFlight          *volumeStoreFlight
+	checked           time.Time
 }
 
 type volumeStoreFlight struct {
@@ -203,7 +204,11 @@ func (m *Manager) pass(ctx context.Context) bool {
 	var volumeStoreReport VolumeStoreReport
 	var volumeStoreReady *bool
 	volumeStoreHealthy := true
+	withdrawPending := false
 	if m.current.VolumeStore != nil && m.current.VolumeStore.MountPath != "" {
+		m.mu.Lock()
+		m.vsWithdrawPending = false
+		m.mu.Unlock()
 		vsCfg := *m.current.VolumeStore
 		if vsCfg.StateRoot == "" {
 			vsCfg.StateRoot = m.current.Check.StateRoot
@@ -219,12 +224,14 @@ func (m *Manager) pass(ctx context.Context) bool {
 		}
 	} else {
 		m.cancelVolumeStoreFlight()
-		m.mu.RLock()
-		wasConfigured := m.lastVolumeStore.Configured
-		m.mu.RUnlock()
-		if wasConfigured {
+		m.mu.Lock()
+		needWithdraw := m.reconciler != nil && (m.lastVolumeStore.Configured || m.vsWithdrawPending)
+		m.vsWithdrawPending = needWithdraw
+		m.mu.Unlock()
+		if needWithdraw {
 			readyVal := false
 			volumeStoreReady = &readyVal
+			withdrawPending = true
 		}
 	}
 
@@ -242,6 +249,11 @@ func (m *Manager) pass(ctx context.Context) bool {
 		}
 		if err := m.reconciler.ApplyWithVolumeStore(ctx, report, cpuTemplate, cpuIdentity, cpuStepping, volumeStoreReady); err != nil {
 			klog.ErrorS(err, "node readiness convergence failed", "ready", report.Ready, "volumeStoreReady", volumeStoreReport.Ready, "cpuTemplate", cpuTemplate)
+		} else if withdrawPending {
+			m.mu.Lock()
+			m.vsWithdrawPending = false
+			m.mu.Unlock()
+			withdrawPending = false
 		}
 	}
 	m.mu.Lock()
@@ -255,7 +267,7 @@ func (m *Manager) pass(ctx context.Context) bool {
 		klog.InfoS("host readiness check failed", "summary", report.Summary)
 	}
 	klog.V(2).InfoS("host readiness detail", "report", report.String())
-	return report.Ready && volumeStoreHealthy
+	return report.Ready && volumeStoreHealthy && !withdrawPending
 }
 
 // VolumeStoreSnapshot returns the last volume store readiness report.

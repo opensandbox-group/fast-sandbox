@@ -393,6 +393,67 @@ func TestManagerWithdrawsVolumeStoreLabelWhenUnconfiguredByHotReload(t *testing.
 	assert.False(t, manager.VolumeStoreSnapshot().Configured)
 }
 
+type flakyPatchNodeClient struct {
+	*fakeNodeClient
+	failPatch atomic.Bool
+}
+
+func (f *flakyPatchNodeClient) PatchNode(ctx context.Context, name string, patch []byte) error {
+	if f.failPatch.Load() {
+		return errors.New("apiserver unavailable")
+	}
+	return f.fakeNodeClient.PatchNode(ctx, name, patch)
+}
+
+func TestManagerRetriesFailedVolumeStoreLabelWithdrawal(t *testing.T) {
+	assetsDir := filepath.Join(t.TempDir(), "fc")
+	require.NoError(t, os.MkdirAll(assetsDir, 0o755))
+	fake, _ := healthyProbes(t)
+	client := &flakyPatchNodeClient{
+		fakeNodeClient: &fakeNodeClient{node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}},
+	}
+
+	manager := NewManager(ManagerConfig{
+		NodeName: "node-1",
+		Client:   client,
+		Check:    CheckConfig{StateRoot: t.TempDir(), AssetsDir: assetsDir},
+		Assets:   &AssetConfig{Dir: assetsDir, ReleaseBase: "http://127.0.0.1:1", VerifyBinary: func(string) error { return nil }},
+		Probes:   fake.probes(assetsDir),
+		VolumeStore: &VolumeStoreConfig{
+			MountPath:       t.TempDir(),
+			Driver:          "posix",
+			AllowRootDevice: true,
+		},
+		VolumeStoreDeps: VolumeStoreDeps{
+			StatFS: func(string) (int64, error) { return 0x58465342, nil },
+			OpenBackend: func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+				drv := drivertest.NewFakeBlockDriver(nil)
+				return drv.Assembled(), volumecontract.CapabilityReport{
+					Driver: volumecatalog.DriverKindPOSIX,
+					State:  volumecontract.CapabilityReady,
+					Reason: "Ready",
+				}, nil
+			},
+		},
+	})
+
+	require.True(t, manager.pass(context.Background()))
+	assert.Equal(t, "true", client.node.Labels[LabelVolumeStoreReady])
+
+	// Hot-reload clears volumeStore while PatchNode temporarily fails.
+	manager.current.VolumeStore = nil
+	client.failPatch.Store(true)
+	require.False(t, manager.pass(context.Background()), "failed withdrawal must trigger fast retry cadence")
+	assert.Equal(t, "true", client.node.Labels[LabelVolumeStoreReady])
+
+	// Once PatchNode recovers, the pending withdrawal must still execute and clear the label.
+	client.failPatch.Store(false)
+	require.True(t, manager.pass(context.Background()))
+	_, exists := client.node.Labels[LabelVolumeStoreReady]
+	assert.False(t, exists, "pending withdrawal must remove volume-store-ready after API recovery")
+	assert.Equal(t, "true", client.node.Labels[LabelFirecrackerNode])
+}
+
 func TestManagerIsolatesBlockedVolumeStoreCheckAndWithdrawsLabel(t *testing.T) {
 	assetsDir := filepath.Join(t.TempDir(), "fc")
 	require.NoError(t, os.MkdirAll(assetsDir, 0o755))
