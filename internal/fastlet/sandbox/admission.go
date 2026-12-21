@@ -612,7 +612,8 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 		if metadata.Phase == sandboxStateTerminating {
 			if !req.ReleasePaused {
 				// Real deletion overrides an in-flight paused-release intent so
-				// any retry runs full DeleteSandbox and releases owned volumes.
+				// any retry before reaping runs full DeleteSandbox; once
+				// already reaped, orphan leases are reclaimed by the volume reconciler.
 				delete(m.releasePausedDeletes, req.Identity.SandboxUID)
 			}
 			admission := m.admissionStatusLocked()

@@ -653,10 +653,21 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 	if record.Phase == InstancePhaseTerminalFailed && record.ResourcesReleased {
 		return c.store.Forget(ctx, identity)
 	}
+	// If a paused checkpoint rollback failed while reacquiring SyncPause'd
+	// volume locks, never resume/thaw the guest or block deletion waiting for
+	// leases that the orphan reconciler may already have reclaimed: kill the
+	// paused VMM directly and release volumes with NeedsRecovery=true.
+	if record.CaptureFenced && len(record.PausedVolumes) > 0 {
+		return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+			alreadyExited:         false,
+			quiesceVolumes:        false,
+			forceRWONeedsRecovery: true,
+		})
+	}
 	// Reconcile an active capture fence before stopping the VMM or releasing
 	// resources so a quarantined capture is either cleanly recovered/aborted
-	// (including re-acquiring any SyncPause'd volume locks before resuming) or
-	// blocks destructive teardown.
+	// (including re-acquiring any volume locks before resuming) or blocks
+	// destructive teardown.
 	if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
 		return err
 	}
@@ -704,8 +715,14 @@ func (c *Coordinator) StopAndMarkReaping(ctx context.Context, identity fastletap
 	if record.Phase == InstancePhaseReaping {
 		return nil
 	}
-	if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
-		return err
+	// If CaptureFenced with PausedVolumes (aborted pause rollback), kill the
+	// paused VMM directly without resuming/thawing and clear PausedVolumes so
+	// ReapSandbox releases any remaining leases rather than preserving them.
+	abortedPausedVolumes := record.CaptureFenced && len(record.PausedVolumes) > 0
+	if !abortedPausedVolumes {
+		if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
+			return err
+		}
 	}
 	if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
 		return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
@@ -714,6 +731,9 @@ func (c *Coordinator) StopAndMarkReaping(ctx context.Context, identity fastletap
 	record.PID = 0
 	record.CaptureFenced = false
 	record.PausedForCheckpoint = ""
+	if abortedPausedVolumes {
+		record.PausedVolumes = nil
+	}
 	record.RecoveryRequired = false
 	record.BootRecoveryPending = false
 	return c.store.Commit(ctx, record)
@@ -970,15 +990,9 @@ func (c *Coordinator) clearCaptureFenceForTeardownLocked(ctx context.Context, re
 	if c.vmmState == nil {
 		return ErrCaptureFenced
 	}
-	// Re-acquire any volume locks released by SyncPause strictly before
-	// RecoverCapture can resume and thaw the guest VM.
-	if len(record.PausedVolumes) > 0 {
-		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
-		record.PausedVolumes = remaining
-		if reattachErr != nil {
-			_ = c.store.Commit(ctx, *record)
-			return fmt.Errorf("%w: %w", ErrCaptureFenced, reattachErr)
-		}
+	if err := c.ensureVolumeLocksBeforeRecoverCapture(ctx, record); err != nil {
+		_ = c.store.Commit(ctx, *record)
+		return fmt.Errorf("%w: %w", ErrCaptureFenced, err)
 	}
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
 		return fmt.Errorf("%w: %w", ErrCaptureFenced, recErr)

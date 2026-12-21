@@ -486,8 +486,19 @@ func (m *SandboxManager) asyncDelete(ctx context.Context, sandboxID string, expe
 	}
 	if m.releasePausedDeletes[sandboxID] == expected && m.caps.AsyncReaper != nil {
 		m.mu.Unlock()
-		_, _, _ = m.tryReleasePausedSync(ctx, sandboxID, expected, false)
-		return
+		if _, handled, _ := m.tryReleasePausedSync(ctx, sandboxID, expected, false); handled {
+			return
+		}
+		m.mu.Lock()
+		if m.sandboxes[sandboxID] != expected {
+			m.mu.Unlock()
+			return
+		}
+		if m.deleteWorkers[sandboxID] == expected {
+			m.deleteRetryRequested[sandboxID] = expected
+			m.mu.Unlock()
+			return
+		}
 	}
 	m.deleteWorkers[sandboxID] = expected
 	delete(m.deleteRetryRequested, sandboxID)

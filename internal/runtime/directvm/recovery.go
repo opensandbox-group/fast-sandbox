@@ -224,13 +224,9 @@ func (c *Coordinator) recoverInterruptedCaptureLocked(
 		}
 		return obs, inspectErr, true, nil
 	}
-	if len(record.PausedVolumes) > 0 {
-		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
-		record.PausedVolumes = remaining
-		if reattachErr != nil {
-			record.CaptureFenced = true
-			return obs, reattachErr, true, nil
-		}
+	if err := c.ensureVolumeLocksBeforeRecoverCapture(ctx, record); err != nil {
+		record.CaptureFenced = true
+		return obs, err, true, nil
 	}
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
 		record.CaptureFenced = true
@@ -646,12 +642,8 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 		}
 		return obs, inspectErr, false, ErrCaptureFenced
 	}
-	if len(record.PausedVolumes) > 0 {
-		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
-		record.PausedVolumes = remaining
-		if reattachErr != nil {
-			return obs, inspectErr, false, reattachErr
-		}
+	if err := c.ensureVolumeLocksBeforeRecoverCapture(ctx, record); err != nil {
+		return obs, inspectErr, false, err
 	}
 	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
 		return obs, inspectErr, false, recErr
@@ -666,6 +658,47 @@ func (c *Coordinator) reconcileCaptureFenceLocked(
 	}
 	nextObs, nextErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(*record))
 	return nextObs, nextErr, false, nil
+}
+
+// ensureVolumeLocksBeforeRecoverCapture re-acquires data-plane volume locks
+// strictly before RecoverCapture can resume/thaw a paused VM. It reattaches any
+// persisted PausedVolumes via PrepareResume and recovers any remaining Volumes
+// via VolumeDriver.Recover (covering a crash between SyncPause and committing
+// PausedVolumes as well as in-memory flock loss across Fastlet restarts).
+func (c *Coordinator) ensureVolumeLocksBeforeRecoverCapture(ctx context.Context, record *InstanceRecord) error {
+	reattached := make(map[string]struct{}, len(record.PausedVolumes))
+	if len(record.PausedVolumes) > 0 {
+		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
+		for _, h := range record.PausedVolumes {
+			reattached[h.ClaimName] = struct{}{}
+		}
+		for _, h := range remaining {
+			delete(reattached, h.ClaimName)
+		}
+		record.PausedVolumes = remaining
+		if reattachErr != nil {
+			return reattachErr
+		}
+	}
+	if len(record.Volumes) == 0 {
+		return nil
+	}
+	if c.volumeDriver == nil {
+		return fmt.Errorf("%w: sandbox %s has persisted volumes but no VolumeDriver is configured",
+			runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
+	}
+	for i, att := range record.Volumes {
+		if _, ok := reattached[att.ClaimName]; ok {
+			continue
+		}
+		recovered, err := c.volumeDriver.Recover(ctx, record.Config.Identity, att)
+		if err != nil {
+			return fmt.Errorf("recover volume %q before capture recovery for sandbox %s: %w",
+				att.ClaimName, record.Config.Identity.SandboxUID, err)
+		}
+		record.Volumes[i] = persistedVolumeFromPrepared(recovered)
+	}
+	return nil
 }
 
 func (c *Coordinator) commitExitedTerminalFailureLocked(ctx context.Context, record InstanceRecord, message string) error {

@@ -1120,7 +1120,7 @@ func TestCoordinatorVolumePauseRollbackReacquiresLocksAndResumeRollbackRestoresP
 	require.True(t, sb3.Observation.VerifiedRunning())
 }
 
-func TestCoordinatorCaptureFencedTeardownReacquiresVolumeLocksBeforeRecoverCapture(t *testing.T) {
+func TestCoordinatorCaptureFencedPausedVolumesTeardownKillsWithoutResuming(t *testing.T) {
 	for _, viaStopReaping := range []bool{false, true} {
 		name := "delete_sandbox"
 		if viaStopReaping {
@@ -1155,7 +1155,7 @@ func TestCoordinatorCaptureFencedTeardownReacquiresVolumeLocksBeforeRecoverCaptu
 			}
 			h.artifacts.publishCheckpointErr = errors.New("publish failed")
 			volDriver.mu.Lock()
-			volDriver.prepareResumeErr["ws-fence"] = errors.New("lock backend unreachable")
+			volDriver.prepareResumeErr["ws-fence"] = errors.New("lease reclaimed by reconciler")
 			volDriver.mu.Unlock()
 
 			_, err = h.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
@@ -1168,43 +1168,99 @@ func TestCoordinatorCaptureFencedTeardownReacquiresVolumeLocksBeforeRecoverCaptu
 			})
 			require.Error(t, err)
 
-			// While PrepareResume still fails, teardown must fail closed with
-			// ErrCaptureFenced and MUST NOT call RecoverCapture (no unlocked thaw).
-			h.events.reset()
-			if viaStopReaping {
-				err = h.coord.StopAndMarkReaping(context.Background(), id)
-			} else {
-				err = h.coord.DeleteSandbox(context.Background(), id)
-			}
-			require.ErrorIs(t, err, directvm.ErrCaptureFenced)
-			assert.Equal(t, -1, indexOfEvent(h.events.snapshot(), "vmm.RecoverCapture"),
-				"teardown must not call RecoverCapture without reacquiring volume locks")
-
-			// Once lock backend recovers, teardown reacquires volume lock BEFORE
-			// RecoverCapture, clears PausedVolumes, and releases the volume.
-			volDriver.mu.Lock()
-			delete(volDriver.prepareResumeErr, "ws-fence")
-			volDriver.mu.Unlock()
-
+			// Even while PrepareResume cannot re-acquire the lease (e.g. orphan
+			// reconciler already released it), teardown must NOT deadlock and
+			// MUST NOT resume/thaw the guest via RecoverCapture: it kills the
+			// paused VMM directly and releases volumes cleanly.
 			h.events.reset()
 			if viaStopReaping {
 				require.NoError(t, h.coord.StopAndMarkReaping(context.Background(), id))
 				rec, ok := h.store.get(id.SandboxUID)
 				require.True(t, ok)
-				assert.Empty(t, rec.PausedVolumes, "cleared capture fence must clear stale PausedVolumes")
+				assert.Empty(t, rec.PausedVolumes, "aborted pause rollback must clear PausedVolumes before ReapSandbox")
 				require.NoError(t, h.coord.ReapSandbox(context.Background(), id))
 			} else {
 				require.NoError(t, h.coord.DeleteSandbox(context.Background(), id))
 			}
 
 			ev := h.events.snapshot()
-			idxReattach := indexOfEvent(ev, "volume.PrepareResume:ws-fence")
-			idxRecover := indexOfEvent(ev, "vmm.RecoverCapture")
+			assert.Equal(t, -1, indexOfEvent(ev, "vmm.RecoverCapture"),
+				"teardown of aborted paused rollback must never resume/thaw guest via RecoverCapture: %v", ev)
+			assert.Equal(t, -1, indexOfEvent(ev, "volume.PrepareResume:ws-fence"),
+				"teardown of aborted paused rollback must not block on PrepareResume: %v", ev)
+			idxStop := indexOfEvent(ev, "vmm.Stop")
 			idxRelease := indexOfEvent(ev, "volume.Release:ws-fence")
-			require.True(t, idxReattach >= 0 && idxReattach < idxRecover && idxRecover < idxRelease,
-				"teardown capture-fence recovery ordering violated: %v", ev)
+			require.True(t, idxStop >= 0 && idxStop < idxRelease, "expected Stop -> Release ordering: %v", ev)
+			if !viaStopReaping {
+				volDriver.mu.Lock()
+				require.Len(t, volDriver.releaseCalls, 1)
+				assert.True(t, volDriver.releaseCalls[0].opts.NeedsRecovery)
+				volDriver.mu.Unlock()
+			}
 		})
 	}
+}
+
+func TestCoordinatorRecoverInterruptedCaptureReacquiresVolumeLocksBeforeRecoverCapture(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	driverNodeA := drivertest.NewFakeBlockDriver(store)
+	var volDriverA *recordingVolumeDriver
+	var volVMM *volumeAwareVMM
+
+	hA := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriverA = newRecordingVolumeDriver(driverNodeA, cfg.VMM.(*fakeVMM).events)
+		volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriverA
+	})
+
+	id := makeIdentity("sb-crash-syncpause", 1, 1)
+	spec := sampleVolumeSpec("ws-crash", false, false)
+	in := makeEnsureInput(id, "tpl:pci")
+	in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	_, err := hA.coord.EnsureSandbox(context.Background(), in)
+	require.NoError(t, err)
+
+	// Simulate Fastlet crash right after SyncPause released the lock, BEFORE
+	// record.PausedVolumes was committed (record still has CaptureFenced=true
+	// and PausedVolumes=nil, while VMM is Paused and lease on disk is Paused).
+	_, err = driverNodeA.SyncPause(context.Background(), id, "ws-crash")
+	require.NoError(t, err)
+	rec, ok := hA.store.get(id.SandboxUID)
+	require.True(t, ok)
+	rec.CaptureFenced = true
+	rec.PausedVolumes = nil
+	require.NoError(t, hA.store.Commit(context.Background(), rec))
+	hA.vmm.mu.Lock()
+	hA.vmm.vms[attemptKey(id)].state = directvm.VMProcessPaused
+	hA.vmm.mu.Unlock()
+
+	// Restart with a fresh driver instance (simulating lost in-memory locks).
+	driverNodeB := drivertest.NewFakeBlockDriver(store)
+	eventsB := &eventLog{}
+	volDriverB := newRecordingVolumeDriver(driverNodeB, eventsB)
+	hA.vmm.events = eventsB
+	hA.store.events = eventsB
+	hA.artifacts.events = eventsB
+	hB := newTestHarness(t, func(cfg *directvm.Config) {
+		cfg.Store = hA.store
+		cfg.Artifacts = hA.artifacts
+		cfg.Storage = hA.storage
+		cfg.Network = hA.network
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriverB
+	})
+
+	_, err = hB.coord.Recover(context.Background())
+	require.NoError(t, err)
+
+	ev := eventsB.snapshot()
+	idxRecoverVol := indexOfEvent(ev, "volume.Recover:ws-crash")
+	idxRecoverCap := indexOfEvent(ev, "vmm.RecoverCapture")
+	require.True(t, idxRecoverVol >= 0 && idxRecoverVol < idxRecoverCap,
+		"interrupted capture recovery must re-acquire volume locks via Recover strictly before RecoverCapture: %v", ev)
 }
 
 func TestCoordinatorVolumePostResumeRWOCheckpointFailureFencesStaleReplay(t *testing.T) {
