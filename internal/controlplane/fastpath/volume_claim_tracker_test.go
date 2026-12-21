@@ -625,3 +625,85 @@ func TestVolumeClaimTrackerPreservesOriginalClaimsOnVolumeSpecMutation(t *testin
 
 	require.NoError(t, <-waitDone, "original claim-a must not remain orphaned after deletion")
 }
+
+func TestVolumeClaimTrackerUIDlessReplayTracksReplacementUIDAfterConcurrentDelete(t *testing.T) {
+	tracker := NewVolumeClaimTracker()
+	vols := []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-replay", false)}
+
+	oldSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "sb-1",
+			Namespace:   "default",
+			UID:         "uid-1",
+			Finalizers:  []string{assignment.CleanupFinalizer},
+			Annotations: map[string]string{assignment.AnnotationCreateSpecHash: "hash-1"},
+		},
+		Spec: apiv1alpha2.SandboxSpec{Volumes: vols},
+	}
+	tracker.SyncSandbox(oldSB)
+
+	// UID-less retry matching active (name, specHash) must keep a live pending reservation.
+	retryRes, err := tracker.Reserve(t.Context(), "default", "sb-1", "", "hash-1", vols)
+	require.NoError(t, err)
+	defer retryRes.Cancel()
+
+	// Concurrent deletion releases old uid-1 before the retry posts the replacement CR.
+	tracker.MarkReleasing(oldSB)
+	tracker.Release("default", "sb-1", "uid-1")
+
+	// While the retry is still creating the replacement CR, its pending hold must block other RWO callers.
+	_, err = tracker.Reserve(t.Context(), "default", "sb-other", "", "hash-other", vols)
+	requireVolumeInUseError(t, err, "ws-replay")
+
+	// Retry creates replacement uid-2 and commits; uid-2 must remain tracked as Active.
+	newSB := oldSB.DeepCopy()
+	newSB.UID = "uid-2"
+	retryRes.Commit(newSB)
+
+	_, err = tracker.Reserve(t.Context(), "default", "sb-other-2", "", "hash-other-2", vols)
+	requireVolumeInUseError(t, err, "ws-replay")
+}
+
+func TestVolumeClaimTrackerStaleReleasedUIDEventDoesNotEraseNewPendingToken(t *testing.T) {
+	tracker := NewVolumeClaimTracker()
+	vols := []apiv1alpha2.SandboxVolumeSpec{testVolumeSpec("ws-stale", false)}
+
+	oldSB := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "sb-reuse",
+			Namespace:   "default",
+			UID:         "uid-old",
+			Finalizers:  []string{assignment.CleanupFinalizer},
+			Annotations: map[string]string{assignment.AnnotationCreateSpecHash: "hash-same"},
+		},
+		Spec: apiv1alpha2.SandboxSpec{Volumes: vols},
+	}
+	tracker.SyncSandbox(oldSB)
+
+	// Co-located reconciler releases uid-old before its deleting informer update arrives.
+	tracker.MarkReleasing(oldSB)
+	tracker.Release("default", "sb-reuse", "uid-old")
+
+	// New Create reusing the same request ID and specHash acquires a fresh pending token.
+	newRes, err := tracker.Reserve(t.Context(), "default", "sb-reuse", "", "hash-same", vols)
+	require.NoError(t, err)
+	defer newRes.Cancel()
+
+	// Delayed deleting informer update for uid-old must NOT erase newRes's pending token.
+	now := metav1.Now()
+	staleDeleting := oldSB.DeepCopy()
+	staleDeleting.DeletionTimestamp = &now
+	tracker.SyncSandbox(staleDeleting)
+
+	// Pending token must still block conflicting RWO writers before Commit.
+	_, err = tracker.Reserve(t.Context(), "default", "sb-conflict-1", "", "hash-conflict-1", vols)
+	requireVolumeInUseError(t, err, "ws-stale")
+
+	// Commit for uid-new must promote cleanly to Active and continue blocking conflicting writers.
+	newSB := oldSB.DeepCopy()
+	newSB.UID = "uid-new"
+	newRes.Commit(newSB)
+
+	_, err = tracker.Reserve(t.Context(), "default", "sb-conflict-2", "", "hash-conflict-2", vols)
+	requireVolumeInUseError(t, err, "ws-stale")
+}
