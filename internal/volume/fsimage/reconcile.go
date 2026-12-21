@@ -257,8 +257,11 @@ func (s *Store) reconcileClaim(
 	unlockCtl := makeOnceUnlocker(&ctlLock)
 	defer func() { _ = unlockCtl() }()
 
-	if !lockMatchesOrAbsent(claimLock, lockPath) || !lockMatchesOrAbsent(ctlLock, ctlLockPath) {
-		return volumecontract.VolumeClaimReconcileResult{}, nil
+	if current, err := checkLockMatchesOrAbsent(claimLock, lockPath); err != nil || !current {
+		return volumecontract.VolumeClaimReconcileResult{}, err
+	}
+	if current, err := checkLockMatchesOrAbsent(ctlLock, ctlLockPath); err != nil || !current {
+		return volumecontract.VolumeClaimReconcileResult{}, err
 	}
 
 	res, deletingDir, autoDeleteUID, err := s.reconcileClaimUnderExclusiveLocks(ctx, req, filter, isSandboxAlive)
@@ -318,8 +321,13 @@ func (s *Store) reconcileContendedClaim(
 	unlockCtl := makeOnceUnlocker(&ctlLock)
 	defer func() { _ = unlockCtl() }()
 
-	if !lockMatchesOrAbsent(ctlLock, ctlLockPath) || (hasSharedLock && !lockMatchesOrAbsent(sharedLock, lockPath)) {
-		return volumecontract.VolumeClaimReconcileResult{}, nil
+	if current, err := checkLockMatchesOrAbsent(ctlLock, ctlLockPath); err != nil || !current {
+		return volumecontract.VolumeClaimReconcileResult{}, err
+	}
+	if hasSharedLock {
+		if current, err := checkLockMatchesOrAbsent(sharedLock, lockPath); err != nil || !current {
+			return volumecontract.VolumeClaimReconcileResult{}, err
+		}
 	}
 
 	inv, err := ReadLeaseInventory(s.layout.ClaimLeasesDir(req.Namespace, req.ClaimName))

@@ -499,12 +499,22 @@ func (s *Store) cleanupEmptyClaimDir(namespace, claimName string) {
 }
 
 func lockMatchesOrAbsent(handle LockHandle, path string) bool {
+	current, err := checkLockMatchesOrAbsent(handle, path)
+	return err == nil && current
+}
+
+// checkLockMatchesOrAbsent reports whether handle still locks the file at
+// path, or, without a handle, whether path is absent. It returns an error when
+// that cannot be determined, so callers that must not guess can retry.
+func checkLockMatchesOrAbsent(handle LockHandle, path string) (bool, error) {
 	if handle != nil {
-		same, err := handle.SameFile(path)
-		return err == nil && same
+		return handle.SameFile(path)
 	}
 	_, err := os.Lstat(path)
-	return errors.Is(err, os.ErrNotExist)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, err
 }
 
 func (s *Store) ensureClaimProvisioned(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, now time.Time) (ClaimMeta, bool, error) {
