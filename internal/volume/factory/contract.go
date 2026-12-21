@@ -22,9 +22,17 @@ type BackendConfig struct {
 	DeliveryMode string
 	// AllowRootDevice enables local directory mounts sharing the host root st_dev
 	// for single-node posix development and CI environments.
-	AllowRootDevice        bool
-	IOEngine               string
-	Provision              fsimage.ProvisionOptions
+	AllowRootDevice bool
+	IOEngine        string
+	Provision       fsimage.ProvisionOptions
+	// ProbeTimeout, when positive, wraps statfs(MountPath), MatchAuto, and
+	// assembled.Probe (initial and subsequent calls) in a detached bounded
+	// runner so uninterruptible NFS/FUSE stalls cannot block long-lived
+	// callers (such as Fastlet startup and heartbeats). When zero, statfs,
+	// MatchAuto, and Probe run synchronously so short-lived callers that
+	// reopen backends on each pass (such as hostready) preserve their own
+	// outer single-flight guard without leaking blocked goroutines.
+	ProbeTimeout           time.Duration
 	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
 	ForeignLeaseStaleAfter time.Duration
 }

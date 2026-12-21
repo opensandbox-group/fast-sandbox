@@ -20,6 +20,7 @@ import (
 	actionapi "fast-sandbox/internal/protocol/action"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 	"fast-sandbox/pkg/util/idgen"
 )
 
@@ -39,6 +40,7 @@ type SandboxManagerConfig struct {
 	InfraRevision      string
 	InfraManager       *fastletinfra.Manager
 	ActionManager      *fastletaction.Manager
+	VolumeProbe        volumecontract.ProbeFunc
 }
 
 type SandboxManager struct {
@@ -55,6 +57,10 @@ type SandboxManager struct {
 	runtime                     runtimecontract.SandboxRuntime
 	caps                        runtimecontract.Capabilities
 	probe                       runtimecontract.ProbeFunc
+	volumeProbe                 volumecontract.ProbeFunc
+	volumeProbeTimeout          time.Duration
+	volumeProbeMu               sync.Mutex
+	volumeProbeFlight           *volumeProbeFlight
 	runtimeName                 string
 	capacity                    int
 	runtimeProfileHash          string
@@ -207,7 +213,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
 		}
 	}
 	manager := &SandboxManager{
-		runtime: backend.Runtime, caps: backend.Capabilities, probe: probe,
+		runtime: backend.Runtime, caps: backend.Capabilities, probe: probe, volumeProbe: config.VolumeProbe,
 		runtimeName: string(config.RuntimeName), capacity: config.Capacity,
 		runtimeProfileHash: config.RuntimeProfileHash,
 		resourceProfile:    profile, resourceProfileHash: resourceHash,
@@ -909,6 +915,101 @@ func (m *SandboxManager) probeRuntime(ctx context.Context) CapabilityReport {
 	return m.probe(ctx)
 }
 
+const defaultVolumeProbeTimeout = 2 * time.Second
+
+type volumeProbeFlight struct {
+	done     chan struct{}
+	timedOut atomic.Bool
+	report   volumecontract.CapabilityReport
+}
+
+func (m *SandboxManager) volumeProbeWaitTimeout() time.Duration {
+	if m.volumeProbeTimeout > 0 {
+		return m.volumeProbeTimeout
+	}
+	return defaultVolumeProbeTimeout
+}
+
+// probeVolume runs the optional VolumeDriver probe asynchronously behind a
+// single-flight guard so uninterruptible NFS/FUSE syscalls cannot block
+// Fastlet heartbeats or pile up goroutines.
+func (m *SandboxManager) probeVolume(ctx context.Context) (volumecontract.CapabilityReport, bool) {
+	if m.volumeProbe == nil {
+		return volumecontract.CapabilityReport{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := m.volumeProbeWaitTimeout()
+
+	m.volumeProbeMu.Lock()
+	if flight := m.volumeProbeFlight; flight != nil {
+		m.volumeProbeMu.Unlock()
+		if flight.timedOut.Load() {
+			return volumecontract.CapabilityReport{
+				State:   volumecontract.CapabilityDegraded,
+				Reason:  "VolumeProbeTimedOut",
+				Message: "previous volume backend readiness probe is still blocked",
+			}, true
+		}
+		return m.waitVolumeProbeFlight(ctx, flight, timeout), true
+	}
+	flight := &volumeProbeFlight{done: make(chan struct{})}
+	m.volumeProbeFlight = flight
+	m.volumeProbeMu.Unlock()
+
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), timeout)
+	go func() {
+		defer probeCancel()
+		flight.report = m.volumeProbe(probeCtx)
+		close(flight.done)
+		m.volumeProbeMu.Lock()
+		if m.volumeProbeFlight == flight {
+			m.volumeProbeFlight = nil
+		}
+		m.volumeProbeMu.Unlock()
+	}()
+
+	return m.waitVolumeProbeFlight(ctx, flight, timeout), true
+}
+
+func (m *SandboxManager) waitVolumeProbeFlight(
+	ctx context.Context,
+	flight *volumeProbeFlight,
+	timeout time.Duration,
+) volumecontract.CapabilityReport {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	select {
+	case <-flight.done:
+		return flight.report
+	case <-waitCtx.Done():
+		select {
+		case <-flight.done:
+			return flight.report
+		default:
+		}
+		flight.timedOut.Store(true)
+		return volumecontract.CapabilityReport{
+			State:   volumecontract.CapabilityDegraded,
+			Reason:  "VolumeProbeTimedOut",
+			Message: fmt.Sprintf("volume backend readiness probe timed out after %s: %v", timeout, waitCtx.Err()),
+		}
+	}
+}
+
+// VolumeStatus probes the optional VolumeDriver readiness independently of the
+// core runtime probe so degraded storage never crash-loops Fastlet or blocks
+// non-volume sandboxes.
+func (m *SandboxManager) VolumeStatus(ctx context.Context) (state, reason string, configured, ready bool) {
+	report, ok := m.probeVolume(ctx)
+	if !ok {
+		return "", "", false, false
+	}
+	return string(report.State), report.Reason, true, report.Ready()
+}
+
 func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.RuntimeDiagnostics {
 	report := m.probeRuntime(ctx)
 	infraRevision, infraReady, _, infraMessage := m.InfraStatus()
@@ -916,13 +1017,20 @@ func (m *SandboxManager) RuntimeDiagnostics(ctx context.Context) fastletapi.Runt
 	if infraReady {
 		infraState = string(apiv1alpha2.InfraComponentReady)
 	}
-	return fastletapi.RuntimeDiagnostics{
+	diag := fastletapi.RuntimeDiagnostics{
 		RuntimeProfileHash: m.runtimeProfileHash,
 		InfraRevision:      infraRevision, InfraState: infraState, InfraMessage: infraMessage,
 		State:   string(report.State),
 		Reason:  report.Reason,
 		Message: report.Message,
 	}
+	if volReport, ok := m.probeVolume(ctx); ok {
+		diag.VolumeDriver = string(volReport.Driver)
+		diag.VolumeState = string(volReport.State)
+		diag.VolumeReason = volReport.Reason
+		diag.VolumeMessage = volReport.Message
+	}
+	return diag
 }
 
 const (

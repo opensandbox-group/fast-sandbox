@@ -185,7 +185,7 @@ func captureGuestForVM(ctx context.Context, pid int, m artifacts.VMManifest, c *
 	if err != nil {
 		return guest, empty, err
 	}
-	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: "capabilities"})
+	caps, err := guest.Call(ctx, guestcontrol.Request{Protocol: guestcontrol.Protocol, Method: guestControlMethodCapabilities})
 	if err != nil {
 		return guest, caps, err
 	}

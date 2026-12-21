@@ -99,12 +99,23 @@ func (t *snapshotTask) status() fastletapi.SnapshotStatus {
 func (m *SandboxManager) SnapshotCapabilities() []string {
 	snapshotNode := m.caps.Node
 	snapshotNode.RootfsBootCreate = false
+	snapshotNode.Volumes = false
 	return snapshotNode.HeartbeatTokens()
 }
 
 // Capabilities lists the optional operations this Fastlet can serve.
 func (m *SandboxManager) Capabilities() []string {
 	return m.caps.Node.HeartbeatTokens()
+}
+
+// HeartbeatCapabilities returns advertised capabilities gated by live optional
+// subsystem health (omitting CapabilityVolumes when the volume probe is degraded).
+func (m *SandboxManager) HeartbeatCapabilities(volumeConfigured, volumeReady bool) []string {
+	node := m.caps.Node
+	if volumeConfigured && !volumeReady {
+		node.Volumes = false
+	}
+	return node.HeartbeatTokens()
 }
 
 func (m *SandboxManager) supportsRootfsBootCreate() bool {

@@ -43,6 +43,7 @@ const (
 	EngineMetadataOCIHome           = "firecracker.oci.home"
 	EngineMetadataSourceRef         = "firecracker.sourceRef"
 	EngineMetadataHelperVersion     = "firecracker.guestControl.helperVersion"
+	EngineMetadataMemorySnapshot    = "firecracker.memorySnapshot"
 )
 
 // Compile-time checks that Firecracker's ArtifactStore satisfies DirectVM's
@@ -861,6 +862,9 @@ func buildBootParameters(
 	}
 	if manifest.GuestControl != nil && manifest.GuestControl.HelperVersion != "" {
 		boot.EngineMetadata[EngineMetadataHelperVersion] = manifest.GuestControl.HelperVersion
+	}
+	if manifest.MemorySnapshot != nil && manifest.MemorySnapshot.Type != "" {
+		boot.EngineMetadata[EngineMetadataMemorySnapshot] = manifest.MemorySnapshot.Type
 	}
 	if bootCompat != nil {
 		if raw, err := json.Marshal(bootCompat); err == nil {

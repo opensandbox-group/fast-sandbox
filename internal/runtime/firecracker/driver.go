@@ -277,6 +277,7 @@ func removeJailRootDir(stateRoot, binaryPath, jailerPath, sandboxID string) erro
 	for _, target := range []string{rootfsDeviceName, rootfsImageName, jailerRootfsKernelName, filepath.Join(jailerChrootSnapshotsDir, vmstateSnapshotName), filepath.Join(jailerChrootSnapshotsDir, memorySnapshotName)} {
 		_ = unmountPath(filepath.Join(root, target))
 	}
+	detachJailVolumeMounts(root)
 	if err := os.RemoveAll(filepath.Dir(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

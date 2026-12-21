@@ -200,6 +200,9 @@ type NodeCapabilities struct {
 	// before remote upload completes, enabling Publishing local consumption
 	// (FSEP-0007).
 	PublishingLocalConsume bool
+	// Volumes reports that a VolumeDriver is wired into the runtime backend
+	// for persistent virtio-blk volume attachments (OSEP-0037).
+	Volumes bool
 }
 
 // HeartbeatTokens maps the node-scoped capability view onto the
@@ -219,6 +222,9 @@ func (n NodeCapabilities) HeartbeatTokens() []string {
 	}
 	if n.RootfsBootCreate {
 		tokens = append(tokens, fastletapi.CapabilityRootfsBootCreate)
+	}
+	if n.Volumes {
+		tokens = append(tokens, fastletapi.CapabilityVolumes)
 	}
 	return tokens
 }

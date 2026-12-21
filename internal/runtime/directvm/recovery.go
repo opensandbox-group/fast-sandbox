@@ -2,6 +2,7 @@ package directvm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -158,6 +159,16 @@ func (c *Coordinator) recoverActiveLocked(
 ) (recoveredEntry, error) {
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 
+	// A Starting record with attached volumes crashed before drive attachment,
+	// MountVolumes, and MarkMounted were confirmed. Never promote it to Running
+	// on VMM liveness alone (which could adopt a Golden restore without volumes
+	// or strand a RootfsOnly guest at the fsb.vol_init=1 barrier): tear it down
+	// conservatively with NeedsRecovery=true for RWO volumes so the Controller
+	// can recreate cleanly.
+	if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+		return c.recoverInterruptedVolumeStartLocked(ctx, record, obs, inspectErr)
+	}
+
 	// Preserve an intentional checkpoint pause across same-Pod Fastlet
 	// restarts only when a durable, generation-fenced recovery handle exists
 	// for that checkpoint. Fail closed on handle lookup errors; if the crash
@@ -276,14 +287,15 @@ func (c *Coordinator) adoptIntentionalCheckpointPauseLocked(
 	record InstanceRecord,
 	obs VMObservation,
 ) (recoveredEntry, error) {
-	if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+	volumesChanged, err := c.restoreProtectionLocked(ctx, &record)
+	if err != nil {
 		return recoveredEntry{}, err
 	}
 	slotOwner, hasSlot, err := c.verifiedSlotOwner(record)
 	if err != nil {
 		return recoveredEntry{}, err
 	}
-	if record.RecoveryRequired || (obs.PID > 0 && record.PID != obs.PID) {
+	if volumesChanged || record.RecoveryRequired || (obs.PID > 0 && record.PID != obs.PID) {
 		record.RecoveryRequired = false
 		if obs.PID > 0 {
 			record.PID = obs.PID
@@ -299,7 +311,31 @@ func (c *Coordinator) adoptIntentionalCheckpointPauseLocked(
 	}, nil
 }
 
+func (c *Coordinator) recoverInterruptedVolumeStartLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+	inspectErr error,
+) (recoveredEntry, error) {
+	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
+	err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+		alreadyExited:         alreadyExited,
+		quiesceVolumes:        false,
+		forceRWONeedsRecovery: true,
+	})
+	if err != nil {
+		if errors.Is(err, ErrExitUnconfirmed) {
+			return c.holdFencedAttemptLocked(ctx, record, obs, err)
+		}
+		return recoveredEntry{}, err
+	}
+	return recoveredEntry{}, nil
+}
+
 func isAdoptableRunning(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+		return false
+	}
 	return inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified &&
 		!obs.CaptureInFlight && !record.RecoveryRequired && !record.BootRecoveryPending && !record.CaptureFenced
 }
@@ -309,14 +345,15 @@ func (c *Coordinator) adoptVerifiedRunningLocked(
 	record InstanceRecord,
 	obs VMObservation,
 ) (recoveredEntry, error) {
-	if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+	volumesChanged, err := c.restoreProtectionLocked(ctx, &record)
+	if err != nil {
 		return recoveredEntry{}, err
 	}
 	slotOwner, hasSlot, err := c.verifiedSlotOwner(record)
 	if err != nil {
 		return recoveredEntry{}, err
 	}
-	if record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || (obs.PID > 0 && record.PID != obs.PID) {
+	if volumesChanged || record.Phase != InstancePhaseRunning || record.PendingPlatformStateImport || record.PausedForCheckpoint != "" || (obs.PID > 0 && record.PID != obs.PID) {
 		c.completePendingPlatformStateImport(ctx, &record)
 		record.Phase = InstancePhaseRunning
 		record.PausedForCheckpoint = ""
@@ -344,7 +381,7 @@ func (c *Coordinator) holdFencedAttemptLocked(
 	obs VMObservation,
 	inspectErr error,
 ) (recoveredEntry, error) {
-	if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+	if _, err := c.restoreProtectionLocked(ctx, &record); err != nil {
 		return recoveredEntry{}, err
 	}
 	slotOwner, hasSlot, err := c.verifiedSlotOwner(record)
@@ -366,14 +403,14 @@ func (c *Coordinator) holdFencedAttemptLocked(
 	}, nil
 }
 
-func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *InstanceRecord) error {
+func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *InstanceRecord) (bool, error) {
 	if err := c.artifacts.RecoverBoot(ctx, record.Attempt, record.Source, record.Prepared); err != nil {
-		return err
+		return false, err
 	}
 	if record.SeparateDisk != nil && c.storage != nil {
 		recoveredDisk, err := c.storage.Recover(ctx, record.SeparateDisk.Ref)
 		if err != nil {
-			return err
+			return false, err
 		}
 		record.SeparateDisk = &recoveredDisk
 	}
@@ -383,7 +420,26 @@ func (c *Coordinator) restoreProtectionLocked(ctx context.Context, record *Insta
 			record.InfraDiagnostics = preparedInfra.Diagnostics
 		}
 	}
-	return nil
+	volumesChanged := false
+	if len(record.Volumes) > 0 {
+		if c.volumeDriver == nil {
+			return false, fmt.Errorf("%w: sandbox %s has persisted volumes but no VolumeDriver is configured",
+				runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
+		}
+		for i, att := range record.Volumes {
+			recovered, err := c.volumeDriver.Recover(ctx, record.Config.Identity, att)
+			if err != nil {
+				return false, fmt.Errorf("recover volume %q for sandbox %s: %w",
+					att.ClaimName, record.Config.Identity.SandboxUID, err)
+			}
+			refreshed := persistedVolumeFromPrepared(recovered)
+			if refreshed != att {
+				volumesChanged = true
+			}
+			record.Volumes[i] = refreshed
+		}
+	}
+	return volumesChanged, nil
 }
 
 func (c *Coordinator) verifiedSlotOwner(record InstanceRecord) (fastletnetwork.Owner, bool, error) {
@@ -445,10 +501,11 @@ func (c *Coordinator) ReconcileSandbox(ctx context.Context, identity fastletapi.
 			return handleErr
 		}
 		if hasHandle {
-			if err := c.restoreProtectionLocked(ctx, &record); err != nil {
-				return err
+			volumesChanged, recErr := c.restoreProtectionLocked(ctx, &record)
+			if recErr != nil {
+				return recErr
 			}
-			if record.RecoveryRequired || record.BootRecoveryPending || (obs.PID > 0 && record.PID != obs.PID) {
+			if volumesChanged || record.RecoveryRequired || record.BootRecoveryPending || (obs.PID > 0 && record.PID != obs.PID) {
 				record.RecoveryRequired = false
 				record.BootRecoveryPending = false
 				if obs.PID > 0 {
@@ -535,7 +592,11 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 		if !obs.BootVerified || obs.CaptureInFlight {
 			return fmt.Errorf("%w: sandbox %s boot not yet verified", ErrRecoveryRequired, identity.SandboxUID)
 		}
-		if err := c.restoreProtectionLocked(ctx, &record); err != nil {
+		if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+			return fmt.Errorf("%w: sandbox %s interrupted volume start cannot be promoted to running",
+				ErrRecoveryRequired, identity.SandboxUID)
+		}
+		if _, err := c.restoreProtectionLocked(ctx, &record); err != nil {
 			return err
 		}
 		c.completePendingPlatformStateImport(ctx, &record)

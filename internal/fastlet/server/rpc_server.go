@@ -438,8 +438,12 @@ func statusForFastletError(err error) int {
 		return http.StatusAccepted
 	case fastletapi.ErrorRuntimeUnavailable, fastletapi.ErrorNetworkUnavailable, fastletapi.ErrorInfraUnavailable, fastletapi.ErrorUnknownOutcome:
 		return http.StatusServiceUnavailable
-	case fastletapi.ErrorNotFound:
+	case fastletapi.ErrorNotFound, fastletapi.ErrorVolumeNotFound:
 		return http.StatusNotFound
+	case fastletapi.ErrorVolumeCapacityMismatch:
+		return http.StatusBadRequest
+	case fastletapi.ErrorVolumeInUse:
+		return http.StatusConflict
 	case fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorVolumeReconcileUnsupported:
 		return http.StatusNotImplemented
 	case fastletapi.ErrorSnapshotInProgress:
@@ -459,7 +463,8 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 	admission, recovering, draining := s.sandboxManager.State()
 	infraRevision, infraReady, preparedArtifacts, _ := s.sandboxManager.InfraStatus()
 	nodeRuntimeUnavailable, nodeRuntimeReason := s.sandboxManager.NodeRuntimeStatus()
-	capabilities := append([]string(nil), s.sandboxManager.Capabilities()...)
+	volumeState, volumeReason, volumeConfigured, volumeReady := s.sandboxManager.VolumeStatus(r.Context())
+	capabilities := append([]string(nil), s.sandboxManager.HeartbeatCapabilities(volumeConfigured, volumeReady)...)
 	if s.volumeReconciler != nil && !slices.Contains(capabilities, fastletapi.CapabilityVolumeReconcile) {
 		capabilities = append(capabilities, fastletapi.CapabilityVolumeReconcile)
 	}
@@ -480,6 +485,8 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 		Capabilities:           capabilities,
 		NodeRuntimeUnavailable: nodeRuntimeUnavailable,
 		NodeRuntimeReason:      nodeRuntimeReason,
+		VolumeState:            volumeState,
+		VolumeReason:           volumeReason,
 	}
 	return fastletapi.HeartbeatResponse{
 		FastletStatus: status,
