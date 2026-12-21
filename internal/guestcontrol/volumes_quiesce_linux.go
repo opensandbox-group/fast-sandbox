@@ -48,45 +48,35 @@ func (v *volumeState) rehydrateLocked() ([]mountInfoEntry, error) {
 		return nil, fmt.Errorf("read mountinfo: %w", err)
 	}
 	entries := parseMountInfo(raw)
-	topIdxByMount := make(map[string]int, len(entries))
-	for i, entry := range entries {
-		topIdxByMount[entry.mountPoint] = i
-	}
+	occluded := occludedMountEntries(entries)
 	seen := make(map[string]struct{}, len(v.fds))
 	for _, h := range v.fds {
 		seen[filepath.Base(h.devPath)] = struct{}{}
 	}
 	rehydrated := make(map[string]*volumeHandle)
+	closeRehydrated := func() {
+		for _, h := range rehydrated {
+			_ = v.env.closeFD(h.fd)
+		}
+	}
 	for i, entry := range entries {
-		if topIdxByMount[entry.mountPoint] != i || !isTier2VolumeMount(entry) {
+		if occluded[i] || !isTier2VolumeMount(entry) {
 			continue
 		}
 		devBase := filepath.Base(entry.source)
 		if _, dup := seen[devBase]; dup {
 			continue
 		}
+		key, handle, ok, err := v.rehydrateMountEntryLocked(entry, devBase, rehydrated)
+		if err != nil {
+			closeRehydrated()
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
 		seen[devBase] = struct{}{}
-		fd, openErr := v.env.openDirFD(hostPathUnderRoot(v.env.guestRoot, entry.mountPoint))
-		if openErr != nil {
-			for _, h := range rehydrated {
-				_ = v.env.closeFD(h.fd)
-			}
-			return nil, fmt.Errorf("reopen volume %s (%s): %w", entry.source, entry.mountPoint, openErr)
-		}
-		key := entry.source
-		uuid, uuidErr := v.env.readMountUUID(fd)
-		if errors.Is(uuidErr, unix.ENOTTY) || errors.Is(uuidErr, unix.EOPNOTSUPP) {
-			devNode := filepath.Join(v.env.devDir, devBase)
-			if wantDev, ok := v.env.devMajorMinor(devNode); !ok || entry.majorMinor == wantDev {
-				uuid, uuidErr = readExt4SuperblockUUID(devNode)
-			}
-		}
-		if uuidErr == nil {
-			if _, dup := rehydrated[uuid]; !dup && v.fds[uuid] == nil {
-				key = uuid
-			}
-		}
-		rehydrated[key] = &volumeHandle{fd: fd, devPath: entry.source, readOnly: hasMountOpt(entry.superOpts, "ro"), fromTier2: true}
+		rehydrated[key] = handle
 	}
 	for k, h := range rehydrated {
 		v.fds[k] = h
@@ -94,10 +84,128 @@ func (v *volumeState) rehydrateLocked() ([]mountInfoEntry, error) {
 	return entries, nil
 }
 
+func (v *volumeState) rehydrateMountEntryLocked(
+	entry mountInfoEntry,
+	devBase string,
+	rehydrated map[string]*volumeHandle,
+) (string, *volumeHandle, bool, error) {
+	fd, openErr := v.env.openDirFD(hostPathUnderRoot(v.env.guestRoot, entry.mountPoint))
+	if openErr != nil {
+		return "", nil, false, fmt.Errorf("reopen volume %s (%s): %w", entry.source, entry.mountPoint, openErr)
+	}
+	// Verify the opened directory actually resides on the expected volume
+	// superblock so an ancestor or concurrent overmount cannot impersonate
+	// the volume handle.
+	if entry.majorMinor != "" && v.env.fdMajorMinor != nil {
+		gotDev, statErr := v.env.fdMajorMinor(fd)
+		if statErr != nil {
+			_ = v.env.closeFD(fd)
+			return "", nil, false, fmt.Errorf("stat reopened volume %s (%s): %w", entry.source, entry.mountPoint, statErr)
+		}
+		if gotDev != entry.majorMinor {
+			_ = v.env.closeFD(fd)
+			return "", nil, false, nil
+		}
+	}
+	key := entry.source
+	uuid, uuidErr := v.env.readMountUUID(fd)
+	if errors.Is(uuidErr, unix.ENOTTY) || errors.Is(uuidErr, unix.EOPNOTSUPP) {
+		devNode := filepath.Join(v.env.devDir, devBase)
+		if wantDev, ok := v.env.devMajorMinor(devNode); !ok || entry.majorMinor == wantDev {
+			uuid, uuidErr = readExt4SuperblockUUID(devNode)
+		}
+	}
+	if uuidErr == nil {
+		if _, dup := rehydrated[uuid]; !dup && v.fds[uuid] == nil {
+			key = uuid
+		}
+	}
+	return key, &volumeHandle{fd: fd, devPath: entry.source, readOnly: hasMountOpt(entry.superOpts, "ro"), fromTier2: true}, true, nil
+}
+
+func isStrictPathPrefix(prefix, path string) bool {
+	if prefix == "" || path == "" || prefix == path {
+		return false
+	}
+	if prefix == "/" {
+		return strings.HasPrefix(path, "/")
+	}
+	return strings.HasPrefix(path, prefix+"/")
+}
+
+func isDirectlyOccludedMount(entries []mountInfoEntry, i int, topIdxByMount map[string]int, byParent map[string][]int) bool {
+	e := entries[i]
+	if topIdxByMount[e.mountPoint] != i {
+		return true
+	}
+	if e.mountID != "" {
+		for _, childIdx := range byParent[e.mountID] {
+			if entries[childIdx].mountPoint == e.mountPoint {
+				return true
+			}
+		}
+	}
+	for _, sibIdx := range byParent[e.parentID] {
+		if sibIdx != i && isStrictPathPrefix(entries[sibIdx].mountPoint, e.mountPoint) {
+			return true
+		}
+	}
+	return false
+}
+
+// occludedMountEntries reports which mountinfo entries are unreachable by path
+// lookup, either because another mount sits on top of the same mount point or
+// because an overmount covers an ancestor path in the mount tree.
+func occludedMountEntries(entries []mountInfoEntry) []bool {
+	n := len(entries)
+	topIdxByMount := make(map[string]int, n)
+	byID := make(map[string]int, n)
+	byParent := make(map[string][]int, n)
+	for i, e := range entries {
+		topIdxByMount[e.mountPoint] = i
+		if e.mountID != "" {
+			byID[e.mountID] = i
+		}
+		if e.parentID != "" {
+			byParent[e.parentID] = append(byParent[e.parentID], i)
+		}
+	}
+
+	direct := make([]bool, n)
+	for i := range entries {
+		direct[i] = isDirectlyOccludedMount(entries, i, topIdxByMount, byParent)
+	}
+
+	occluded := make([]bool, n)
+	for i := range entries {
+		occluded[i] = direct[i] || hasOccludedParentMount(entries, i, byID, direct)
+	}
+	return occluded
+}
+
+// hasOccludedParentMount walks parent mounts; a same-mountPoint stack entry
+// inherits visibility from the base of its stack, whereas a mount attached
+// below an occluded parent mountPoint is unreachable.
+func hasOccludedParentMount(entries []mountInfoEntry, i int, byID map[string]int, direct []bool) bool {
+	curr := i
+	for range entries {
+		pIdx, ok := byID[entries[curr].parentID]
+		if !ok || pIdx == curr {
+			return false
+		}
+		if entries[pIdx].mountPoint != entries[curr].mountPoint && direct[pIdx] {
+			return true
+		}
+		curr = pIdx
+	}
+	return false
+}
+
 // checkUnhandledWritableVolumesLocked fails closed when mountinfo reports any
 // writable Tier-2 volume device that has no open handle in v.fds (for example,
 // after helper restart when the volume's only mount point is occluded by a
-// non-volume overmount).
+// same-path or ancestor overmount, or when reopened fd device verification
+// fails).
 func (v *volumeState) checkUnhandledWritableVolumesLocked(entries []mountInfoEntry) error {
 	handled := make(map[string]struct{}, len(v.fds))
 	for _, h := range v.fds {
@@ -105,10 +213,10 @@ func (v *volumeState) checkUnhandledWritableVolumesLocked(entries []mountInfoEnt
 			handled[filepath.Base(h.devPath)] = struct{}{}
 		}
 	}
-	_, occludedDevs, _ := planTier2Unmounts(entries)
+	occluded := occludedMountEntries(entries)
 	var errs []error
 	reported := make(map[string]struct{})
-	for _, entry := range entries {
+	for i, entry := range entries {
 		if !isTier2VolumeMount(entry) || hasMountOpt(entry.superOpts, "ro") {
 			continue
 		}
@@ -120,7 +228,7 @@ func (v *volumeState) checkUnhandledWritableVolumesLocked(entries []mountInfoEnt
 			continue
 		}
 		reported[devBase] = struct{}{}
-		if occludedDevs[devBase] {
+		if occluded[i] {
 			errs = append(errs, fmt.Errorf("writable volume %s (%s) is occluded and has no freeze handle", entry.source, entry.mountPoint))
 		} else {
 			errs = append(errs, fmt.Errorf("writable volume %s (%s) has no freeze handle", entry.source, entry.mountPoint))

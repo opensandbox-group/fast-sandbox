@@ -2096,6 +2096,146 @@ func TestCoordinatorVolumeRootfsOnlySnapshotSucceedsAndFullSnapshotFailsClosed(t
 	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
 }
 
+func TestCoordinatorCheckpointResumeIdentityMismatchCleansUpAndRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutate    func(handles []volumecontract.PausedVolumeHandle)
+		wantErrIs error
+	}{
+		{
+			name: "epoch_mismatch",
+			mutate: func(handles []volumecontract.PausedVolumeHandle) {
+				handles[1].VolumeEpoch++
+			},
+			wantErrIs: volumecontract.ErrVolumeEpochMismatch,
+		},
+		{
+			name: "fsuuid_mismatch",
+			mutate: func(handles []volumecontract.PausedVolumeHandle) {
+				handles[1].FSUUID = "00000000-0000-0000-0000-000000000000"
+			},
+			wantErrIs: volumecontract.ErrVolumeFSUUIDMismatch,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := drivertest.NewFakeBlockStore()
+			driverA := drivertest.NewFakeBlockDriver(store)
+			var volDriverA *recordingVolumeDriver
+			var volVMM *volumeAwareVMM
+
+			hA := newTestHarness(t, func(cfg *directvm.Config) {
+				volDriverA = newRecordingVolumeDriver(driverA, cfg.VMM.(*fakeVMM).events)
+				volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriverA
+			})
+
+			id1 := makeIdentity("sb-ckpt-mismatch-"+tc.name, 1, 1)
+			spec0 := sampleVolumeSpec("ws-ok-"+tc.name, false, false)
+			spec1 := sampleVolumeSpec("ws-stale-"+tc.name, false, false)
+			in1 := makeEnsureInput(id1, "tpl:pci")
+			in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec0, spec1}
+			_, err := hA.coord.EnsureSandbox(context.Background(), in1)
+			require.NoError(t, err)
+
+			_, err = hA.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+				SandboxID:  id1.SandboxUID,
+				Identity:   &id1,
+				SnapshotID: "ckpt-" + tc.name,
+				Mode:       fastletapi.SnapshotModeFull,
+				Kind:       fastletapi.SnapshotKindCheckpoint,
+				KeepPaused: true,
+			})
+			require.NoError(t, err)
+			hA.artifacts.mu.Lock()
+			validHandles := append([]volumecontract.PausedVolumeHandle(nil), hA.artifacts.checkpoints[0].artifact.PausedVolumes...)
+			hA.artifacts.mu.Unlock()
+			require.Len(t, validHandles, 2)
+
+			require.NoError(t, hA.coord.StopAndMarkReaping(context.Background(), id1))
+			require.NoError(t, hA.coord.ReapSandbox(context.Background(), id1))
+
+			// Tamper with the second volume's epoch or FSUUID so PrepareResume
+			// succeeds on ws-ok and rejects ws-stale before touching its lease.
+			staleHandles := append([]volumecontract.PausedVolumeHandle(nil), validHandles...)
+			tc.mutate(staleHandles)
+			hA.artifacts.bootKind = directvm.BootKindCheckpoint
+			hA.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+			hA.artifacts.pausedVolumes = staleHandles
+
+			id2 := makeIdentity(id1.SandboxUID, 2, 1)
+			in2 := makeEnsureInput(id2, "ckpt:ckpt-"+tc.name)
+			in2.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec0, spec1}
+			_, err = hA.coord.EnsureSandbox(context.Background(), in2)
+			require.ErrorIs(t, err, tc.wantErrIs)
+
+			// Rollback must re-pause ws-ok, skip the pre-acquisition mismatch on
+			// ws-stale, forget the Preparing record, and never call Release.
+			_, stillPresent := hA.store.get(id2.SandboxUID)
+			assert.False(t, stillPresent, "failed Preparing attempt must be cleaned up on mismatch")
+			volDriverA.mu.Lock()
+			assert.Empty(t, volDriverA.releaseCalls, "mismatch cleanup must not release checkpoint leases")
+			volDriverA.mu.Unlock()
+
+			// Simulate a crash leaving a Preparing record with ws-ok resumed and
+			// ws-stale mismatched: both DeleteSandbox and startup Coordinator.Recover
+			// must re-pause ws-ok and clean up the record cleanly.
+			id3 := makeIdentity(id1.SandboxUID, 3, 1)
+			_, err = driverA.PrepareResume(context.Background(), id3, validHandles[0])
+			require.NoError(t, err)
+			prepRec := directvm.InstanceRecord{
+				Phase:  directvm.InstancePhasePreparing,
+				Config: in2.Sandbox,
+				Prepared: &directvm.PreparedBoot{
+					Boot:          directvm.BootParameters{Kind: directvm.BootKindCheckpoint},
+					PausedVolumes: staleHandles,
+				},
+			}
+			prepRec.Config.Identity = id3
+			require.NoError(t, hA.store.Commit(context.Background(), prepRec))
+
+			require.NoError(t, hA.coord.DeleteSandbox(context.Background(), id3))
+			_, stillPresent = hA.store.get(id3.SandboxUID)
+			assert.False(t, stillPresent, "DeleteSandbox must clean up Preparing record with mismatched volume")
+
+			// Re-seed Preparing crash record and verify startup Coordinator.Recover
+			// succeeds and does not block Fastlet admission.
+			id4 := makeIdentity(id1.SandboxUID, 4, 1)
+			_, err = driverA.PrepareResume(context.Background(), id4, validHandles[0])
+			require.NoError(t, err)
+			prepRec.Config.Identity = id4
+			require.NoError(t, hA.store.Commit(context.Background(), prepRec))
+
+			driverB := drivertest.NewFakeBlockDriver(store)
+			volDriverB := newRecordingVolumeDriver(driverB, &eventLog{})
+			hB := newTestHarness(t, func(cfg *directvm.Config) {
+				cfg.Store = hA.store
+				cfg.Artifacts = hA.artifacts
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriverB
+			})
+			_, err = hB.coord.Recover(context.Background())
+			require.NoError(t, err)
+			_, stillPresent = hA.store.get(id4.SandboxUID)
+			assert.False(t, stillPresent, "startup Recover must clean up Preparing record with mismatched volume")
+			volDriverB.mu.Lock()
+			assert.Empty(t, volDriverB.releaseCalls, "startup Recover must not release checkpoint leases")
+			volDriverB.mu.Unlock()
+
+			// Valid handles remain paused and resumable after all failed cleanups.
+			hA.artifacts.pausedVolumes = validHandles
+			id5 := makeIdentity(id1.SandboxUID, 5, 1)
+			in5 := makeEnsureInput(id5, "ckpt:ckpt-"+tc.name)
+			in5.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec0, spec1}
+			sb5, err := hB.coord.EnsureSandbox(context.Background(), in5)
+			require.NoError(t, err)
+			require.True(t, sb5.Observation.VerifiedRunning())
+		})
+	}
+}
+
 func indexOfEvent(events []string, target string) int {
 	for i, e := range events {
 		if e == target {

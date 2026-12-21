@@ -1092,10 +1092,17 @@ func (c *Coordinator) rePauseCheckpointVolumeHandles(
 		// failures (lease written Running before trailing error) reacquire the
 		// lock handle before transitioning the lease back to Paused.
 		if _, err := c.volumeDriver.Recover(ctx, identity, persisted); err != nil {
+			// Skip definitive pre-acquisition rejections: PrepareResume never
+			// installed a handle or mutated the lease on these errors, so
+			// rollback, DeleteSandbox, and startup recovery must still clean up
+			// the failed attempt while continuing to re-pause earlier claims.
 			if errors.Is(err, volumecontract.ErrVolumeIdentityFenced) ||
 				errors.Is(err, volumecontract.ErrVolumeNotPrepared) ||
 				errors.Is(err, volumecontract.ErrVolumeNotFound) ||
-				errors.Is(err, volumecontract.ErrVolumeInUse) {
+				errors.Is(err, volumecontract.ErrVolumeInUse) ||
+				errors.Is(err, volumecontract.ErrVolumeEpochMismatch) ||
+				errors.Is(err, volumecontract.ErrVolumeFSUUIDMismatch) ||
+				errors.Is(err, volumecontract.ErrVolumeRecoveryRequired) {
 				continue
 			}
 			errs = append(errs, fmt.Errorf("recover checkpoint volume %q for re-pause: %w", handle.ClaimName, err))

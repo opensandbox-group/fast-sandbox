@@ -159,6 +159,37 @@ func newVolHarness(t *testing.T) *volHarness {
 		return nil
 	}
 	env.readMountUUID = func(int) (string, error) { return "", unix.ENOTTY }
+	env.fdMajorMinor = func(fd int) (string, error) {
+		h.mu.Lock()
+		dir, ok := h.openFDs[fd]
+		h.mu.Unlock()
+		if !ok {
+			return "", unix.EBADF
+		}
+		raw, err := os.ReadFile(h.env.mountInfoPath)
+		if err != nil {
+			return "", err
+		}
+		guestPath := "/" + strings.TrimPrefix(strings.TrimPrefix(dir, h.env.guestRoot), "/")
+		entries := parseMountInfo(raw)
+		occluded := occludedMountEntries(entries)
+		bestLen, bestDev := -1, ""
+		for i, e := range entries {
+			if occluded[i] {
+				continue
+			}
+			if e.mountPoint == guestPath || isStrictPathPrefix(e.mountPoint, guestPath) {
+				if len(e.mountPoint) >= bestLen {
+					bestLen = len(e.mountPoint)
+					bestDev = e.majorMinor
+				}
+			}
+		}
+		if bestDev == "" {
+			return "0:0", nil
+		}
+		return bestDev, nil
+	}
 	s.volumes.env = env
 	h.service = s
 	h.env = &s.volumes.env
@@ -1394,6 +1425,89 @@ func TestMountVolumesIdempotencyRollbackAndBarrier(t *testing.T) {
 		}
 		if out := hRO.callQuiesceOp(VolumeQuiesceThaw, 0, "op-occ-ro"); out.Error != "" {
 			t.Fatalf("thaw after occluded RO freeze: %s", out.Error)
+		}
+	})
+
+	t.Run("freeze_fails_closed_on_ancestor_overmount_and_fd_device_mismatch", func(t *testing.T) {
+		// Helper restarted; writable /dev/vdb at /mnt/data is hidden by an ext4
+		// rootfs bind mount over ancestor /mnt. Freeze must fail closed rather
+		// than freezing the covering filesystem.
+		hAnc := newVolHarness(t)
+		hAnc.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		hAnc.addDevice(t, "vdc", ext4SuperMagic, uuid2)
+		hAnc.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/data rw - ext4 /dev/vdb rw,commit=30",
+			"21 10 254:0 / /mnt rw - ext4 /dev/vda rw",
+			"22 10 254:32 / /other rw - ext4 /dev/vdc rw,commit=30",
+		)
+		out := hAnc.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-anc-rw")
+		if !strings.Contains(out.Error, "occluded") || !strings.Contains(out.Error, "/dev/vdb") {
+			t.Fatalf("expected ancestor-occluded writable volume error, got %q", out.Error)
+		}
+		if len(hAnc.freezes) != 0 {
+			t.Fatalf("ancestor-occluded writable volume must fail before freezing any volume, got freezes=%v", hAnc.freezes)
+		}
+
+		// Stacked ancestor overmount: /mnt (15) -> /mnt/data (20, /dev/vdb),
+		// then another mount covers /mnt (25, parent=15). /mnt/data is now
+		// transitively occluded and must fail closed.
+		hStack := newVolHarness(t)
+		hStack.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		hStack.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"15 10 0:30 / /mnt rw - tmpfs tmpfs rw",
+			"20 15 254:16 / /mnt/data rw - ext4 /dev/vdb rw,commit=30",
+			"25 15 254:0 / /mnt rw - ext4 /dev/vda rw",
+		)
+		out = hStack.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-stack-anc")
+		if !strings.Contains(out.Error, "occluded") || !strings.Contains(out.Error, "/dev/vdb") {
+			t.Fatalf("expected stacked ancestor-occluded error, got %q", out.Error)
+		}
+		if len(hStack.freezes) != 0 {
+			t.Fatalf("stacked ancestor-occluded volume must not freeze any fd, got freezes=%v", hStack.freezes)
+		}
+
+		// Concurrent overmount race: mountinfo shows /mnt/data unoccluded, but
+		// fstat(fd) reports the covering rootfs device (254:0 != 254:16).
+		// rehydrateLocked must reject and close the fd so freeze fails closed.
+		hRace := newVolHarness(t)
+		hRace.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		hRace.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/data rw - ext4 /dev/vdb rw,commit=30",
+		)
+		hRace.env.fdMajorMinor = func(int) (string, error) { return "254:0", nil }
+		out = hRace.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-fstat-mismatch")
+		if !strings.Contains(out.Error, "no freeze handle") || !strings.Contains(out.Error, "/dev/vdb") {
+			t.Fatalf("expected fd device mismatch freeze error, got %q", out.Error)
+		}
+		if len(hRace.freezes) != 0 {
+			t.Fatalf("fd device mismatch must not freeze covering filesystem, got freezes=%v", hRace.freezes)
+		}
+		if len(hRace.openFDs) != 0 {
+			t.Fatalf("rejected mismatched fd must be closed, got openFDs=%v", hRace.openFDs)
+		}
+
+		// Dual-mount fallback: /dev/vdb is occluded at /mnt/a/data by /mnt/a,
+		// but remains visible at /mnt/b. Freeze must skip /mnt/a/data and
+		// succeed via /mnt/b.
+		hFallback := newVolHarness(t)
+		hFallback.addDevice(t, "vdb", ext4SuperMagic, uuid1)
+		hFallback.setMountInfo(t,
+			"10 1 254:0 / / rw - ext4 /dev/vda rw",
+			"20 10 254:16 / /mnt/a/data rw - ext4 /dev/vdb rw,commit=30",
+			"21 10 254:0 / /mnt/a rw - ext4 /dev/vda rw",
+			"22 10 254:16 / /mnt/b rw - ext4 /dev/vdb rw,commit=30",
+		)
+		if out := hFallback.callQuiesceOp(VolumeQuiesceFreeze, 5000, "op-dual-fallback"); out.Error != "" || len(hFallback.freezes) != 1 {
+			t.Fatalf("expected freeze to fall back to unoccluded mount /mnt/b: err=%q freezes=%v", out.Error, hFallback.freezes)
+		}
+		if gotDir := hFallback.openFDs[hFallback.freezes[0]]; !strings.HasSuffix(gotDir, "/mnt/b") {
+			t.Fatalf("expected freeze fd on /mnt/b, got %q", gotDir)
+		}
+		if out := hFallback.callQuiesceOp(VolumeQuiesceThaw, 0, "op-dual-fallback"); out.Error != "" {
+			t.Fatalf("thaw dual-fallback: %s", out.Error)
 		}
 	})
 

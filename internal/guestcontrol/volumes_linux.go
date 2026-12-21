@@ -53,6 +53,7 @@ type volumeEnv struct {
 	readFDPath    func(fd int) (string, error)
 	readMountUUID func(fd int) (string, error)
 	devMajorMinor func(devPath string) (string, bool)
+	fdMajorMinor  func(fd int) (string, error)
 }
 
 func defaultVolumeEnv() volumeEnv {
@@ -85,6 +86,7 @@ func defaultVolumeEnv() volumeEnv {
 		readFDPath:        func(fd int) (string, error) { return os.Readlink("/proc/self/fd/" + strconv.Itoa(fd)) },
 		readMountUUID:     readMountedFSUUID,
 		devMajorMinor:     blockDevMajorMinor,
+		fdMajorMinor:      fdDevMajorMinor,
 	}
 }
 
