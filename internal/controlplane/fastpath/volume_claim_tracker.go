@@ -93,6 +93,7 @@ type pendingReservationRecord struct {
 	sandboxName string
 	specHash    string
 	volumes     []claimRequest
+	ambiguous   bool
 }
 
 type claimRequest struct {
@@ -274,16 +275,19 @@ func (t *VolumeClaimTracker) SyncSandbox(sandbox *apiv1alpha2.Sandbox) {
 	if t == nil || sandbox == nil || sandbox.UID == "" {
 		return
 	}
-	if len(sandbox.Spec.Volumes) == 0 {
-		if t.trackedCount.Load() == 0 {
-			return
-		}
-		t.mu.Lock()
-		_, tracked := t.bySandbox[sandbox.UID]
-		t.mu.Unlock()
-		if !tracked {
-			return
-		}
+	if len(sandbox.Spec.Volumes) == 0 && t.trackedCount.Load() == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.initLocked()
+	_, alreadyReleased := t.releasedUIDs[sandbox.UID]
+	_, tracked := t.bySandbox[sandbox.UID]
+	t.mu.Unlock()
+	if alreadyReleased {
+		return
+	}
+	if len(sandbox.Spec.Volumes) == 0 && !tracked {
+		return
 	}
 	hasFinalizer := slices.Contains(sandbox.Finalizers, assignment.CleanupFinalizer)
 	specHash := sandbox.Annotations[assignment.AnnotationCreateSpecHash]
@@ -293,12 +297,12 @@ func (t *VolumeClaimTracker) SyncSandbox(sandbox *apiv1alpha2.Sandbox) {
 		} else {
 			t.Release(sandbox.Namespace, sandbox.Name, sandbox.UID)
 		}
-		t.absorbMatchingPending(sandbox.Namespace, sandbox.Name, specHash)
+		t.absorbMatchingAmbiguousPending(sandbox.Namespace, sandbox.Name, specHash)
 		return
 	}
 	if isTerminalSandboxState(sandbox.Status.Runtime.State) && !hasFinalizer {
 		t.Release(sandbox.Namespace, sandbox.Name, sandbox.UID)
-		t.absorbMatchingPending(sandbox.Namespace, sandbox.Name, specHash)
+		t.absorbMatchingAmbiguousPending(sandbox.Namespace, sandbox.Name, specHash)
 		return
 	}
 
@@ -307,10 +311,10 @@ func (t *VolumeClaimTracker) SyncSandbox(sandbox *apiv1alpha2.Sandbox) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.initLocked()
-	t.removeMatchingPendingLocked(sandbox.Namespace, sandbox.Name, specHash)
 	if _, released := t.releasedUIDs[sandbox.UID]; released {
 		return
 	}
+	t.removeMatchingAmbiguousPendingLocked(sandbox.Namespace, sandbox.Name, specHash)
 	// Do not regress a UID that has already entered Releasing back to Active.
 	if t.isReleasingLocked(sandbox.UID) {
 		return
@@ -460,7 +464,7 @@ func (t *VolumeClaimTracker) commitReservationLocked(
 	reqs []claimRequest,
 	reentrant bool,
 ) *VolumeClaimReservation {
-	if reentrant {
+	if reentrant && sandboxUID != "" {
 		return &VolumeClaimReservation{tracker: t, done: true}
 	}
 	if sandboxUID != "" {
@@ -508,9 +512,9 @@ func (r *VolumeClaimReservation) Commit(sandbox *apiv1alpha2.Sandbox) {
 		// Direct UID reservation is already durable; nothing to promote.
 		return
 	}
-	rec, ok := t.pending[r.token]
+	rec, hadPending := t.pending[r.token]
 	t.removePendingLocked(r.token)
-	if !ok || sandbox == nil || sandbox.UID == "" {
+	if sandbox == nil || sandbox.UID == "" {
 		return
 	}
 	if _, released := t.releasedUIDs[sandbox.UID]; released {
@@ -520,12 +524,14 @@ func (r *VolumeClaimReservation) Commit(sandbox *apiv1alpha2.Sandbox) {
 		return
 	}
 	specHash := sandbox.Annotations[assignment.AnnotationCreateSpecHash]
-	if specHash == "" {
+	if specHash == "" && hadPending {
 		specHash = rec.specHash
 	}
-	reqs := rec.volumes
+	var reqs []claimRequest
 	if len(sandbox.Spec.Volumes) > 0 {
 		reqs = buildClaimRequests(sandbox.Namespace, sandbox.Spec.Volumes)
+	} else if hadPending {
+		reqs = rec.volumes
 	}
 	t.upsertActiveLocked(sandbox.Namespace, sandbox.Name, sandbox.UID, specHash, reqs)
 }
@@ -569,13 +575,16 @@ func (r *VolumeClaimReservation) RetainAmbiguous(reader client.Reader, sandbox *
 		return
 	}
 	token := r.token
-	if _, active := t.pending[token]; !active {
+	rec, active := t.pending[token]
+	if !active {
 		r.done = true
 		t.mu.Unlock()
 		return
 	}
 	// Detach from caller's defer Cancel() so the pending hold stays in place
 	// until reconciliation proves non-persistence or promotes the durable UID.
+	rec.ambiguous = true
+	t.pending[token] = rec
 	r.done = true
 	lifeCtx := t.lifeCtx
 	closedCh := t.closedCh
@@ -676,21 +685,21 @@ func (t *VolumeClaimTracker) reconcileAmbiguousCreateLoop(
 	}
 }
 
-func (t *VolumeClaimTracker) absorbMatchingPending(namespace, sandboxName, specHash string) {
+func (t *VolumeClaimTracker) absorbMatchingAmbiguousPending(namespace, sandboxName, specHash string) {
 	if specHash == "" {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.removeMatchingPendingLocked(namespace, sandboxName, specHash)
+	t.removeMatchingAmbiguousPendingLocked(namespace, sandboxName, specHash)
 }
 
-func (t *VolumeClaimTracker) removeMatchingPendingLocked(namespace, sandboxName, specHash string) {
+func (t *VolumeClaimTracker) removeMatchingAmbiguousPendingLocked(namespace, sandboxName, specHash string) {
 	if specHash == "" || len(t.pending) == 0 {
 		return
 	}
 	for token, rec := range t.pending {
-		if rec.namespace == namespace && rec.sandboxName == sandboxName && rec.specHash == specHash {
+		if rec.ambiguous && rec.namespace == namespace && rec.sandboxName == sandboxName && rec.specHash == specHash {
 			t.removePendingLocked(token)
 		}
 	}
