@@ -426,7 +426,10 @@ func (o *Orchestrator) AssignDeclarativeWithAffinity(ctx context.Context, sandbo
 		return nil, false, assignment.ErrAssignmentAnnotationChanged
 	}
 	sandbox = &current
-	if err := validateSandboxVolumes(sandbox); err != nil {
+	// Only validate the spec here: an existing assignment may be a volume
+	// Sandbox that FastPath admitted, and a new placement is still refused by
+	// ResolveRuntime during candidate selection.
+	if err := sandbox.Spec.ValidateVolumes(); err != nil {
 		return nil, false, err
 	}
 	envelope, err := assignment.AssignmentFromAnnotation(sandbox)

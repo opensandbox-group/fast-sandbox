@@ -1411,6 +1411,35 @@ func TestSandboxReconcilerRejectsDeclarativeVolumesFailClosed(t *testing.T) {
 	}
 }
 
+func TestSandboxReconcilerObservesFastPathAdmittedVolumeSandbox(t *testing.T) {
+	reconciler, _, fastlet, sandbox := newControllerHarness(t)
+	current := getControllerSandbox(t, reconciler, sandbox.Name)
+	current.Finalizers = []string{FinalizerName}
+	current.Spec.Volumes = []apiv1alpha2.SandboxVolumeSpec{{
+		Name:      "workspace",
+		ClaimName: "claim-1",
+		SizeBytes: apiv1alpha2.MinSandboxVolumeSize,
+		Mounts:    []apiv1alpha2.SandboxVolumeMountSpec{{MountPath: "/mnt/workspace"}},
+	}}
+	require.NoError(t, reconciler.Update(t.Context(), current))
+
+	// FastPath assigned the Sandbox and returned once the Fastlet accepted the
+	// Create, so the controller takes over while the runtime is still starting.
+	placementStatus := apiv1alpha2.PlacementStatus{FastletName: "fastlet-a", FastletPodUID: "pod-a", Attempt: 1}
+	current = seedReadyControllerAssignment(t, reconciler, getControllerSandbox(t, reconciler, sandbox.Name), placementStatus)
+	current.Status.Runtime.State = apiv1alpha2.RuntimeCreating
+	current.Status.DataPlane.State = apiv1alpha2.DataPlanePending
+	require.NoError(t, reconciler.Status().Update(t.Context(), current))
+	fastlet.runtimes[string(current.UID)] = "running"
+
+	_, err := reconciler.Reconcile(t.Context(), requestFor(sandbox.Name))
+	require.NoError(t, err)
+	current = getControllerSandbox(t, reconciler, sandbox.Name)
+	require.False(t, current.Status.HasCondition(apiv1alpha2.SandboxConditionReady, metav1.ConditionFalse, "VolumesUnsupported"),
+		"conditions: %+v", current.Status.Conditions)
+	require.Equal(t, apiv1alpha2.RuntimeReady, current.Status.Runtime.State)
+}
+
 func TestSandboxReconcilerNotifiesOnFinalizerRemoval(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, apiv1alpha2.AddToScheme(scheme))
