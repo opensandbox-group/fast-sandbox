@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +39,13 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		observability.End(span, requestErr)
 		observeFastletProxy(metricAccess, metricResult, started)
 	}()
-	sandboxUID, targetPort, componentName, suffix, err := parseTarget(request.URL.Path)
+	// Parse the escaped path so the suffix keeps escapes such as %2F, which
+	// the decoded Path would turn into separators.
+	sandboxUID, targetPort, componentName, suffix, err := parseTarget(request.URL.EscapedPath())
+	var upstreamPath string
+	if err == nil {
+		upstreamPath, err = url.PathUnescape(suffix)
+	}
 	if err != nil {
 		metricResult = "invalid_route"
 		requestErr = err
@@ -137,8 +144,12 @@ func (p *Proxy) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		Rewrite: func(proxyRequest *httputil.ProxyRequest) {
 			proxyRequest.Out.URL.Scheme = "http"
 			proxyRequest.Out.URL.Host = upstream
-			proxyRequest.Out.URL.Path = suffix
-			proxyRequest.Out.URL.RawPath = ""
+			proxyRequest.Out.URL.Path = upstreamPath
+			proxyRequest.Out.URL.RawPath = suffix
+			// ReverseProxy drops query parameters it cannot parse before
+			// Rewrite runs; the proxy does not read them, so forward the
+			// query as received.
+			proxyRequest.Out.URL.RawQuery = proxyRequest.In.URL.RawQuery
 			proxyRequest.Out.Host = proxyRequest.In.Host
 			stripRouteHeaders(proxyRequest.Out.Header)
 			observability.InjectHTTP(proxyRequest.Out.Context(), proxyRequest.Out.Header)
