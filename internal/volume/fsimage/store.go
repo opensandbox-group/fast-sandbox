@@ -35,7 +35,15 @@ type StoreConfig struct {
 	// as Prepare/PrepareResume/Recover so an unmounted host path cannot silently
 	// write onto the host root filesystem.
 	CheckMountReady func() error
-	Now             func() time.Time
+	// OnLeaseConflict, when non-nil, is invoked by Prepare after dropping both
+	// leases/.ctl.lock and <claimDir>/lock whenever residual leases block
+	// admission so Fastlet can ask NodeJanitor for fenced dead-lease recovery.
+	OnLeaseConflict func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
+	// ForeignLeaseStaleAfter controls how old an unlocked foreign-node lease (or
+	// leftover staged .deleting-* directory) must be before ReconcileOrphans
+	// sweeps it. Zero defaults to DefaultForeignLeaseStaleAfter (15m).
+	ForeignLeaseStaleAfter time.Duration
+	Now                    func() time.Time
 }
 
 type handleKey struct {
@@ -113,20 +121,24 @@ type activeHandle struct {
 // locks, RWO/ROX leases, pause/resume epoch fencing, recovery, and safe
 // autoDelete cleanup).
 type Store struct {
-	kind            volumecontract.DriverKind
-	layout          Layout
-	nodeName        string
-	ioEngine        string
-	locker          Locker
-	provision       ProvisionOptions
-	checkMountReady func() error
-	now             func() time.Time
+	kind                   volumecontract.DriverKind
+	layout                 Layout
+	nodeName               string
+	ioEngine               string
+	locker                 Locker
+	provision              ProvisionOptions
+	checkMountReady        func() error
+	onLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
+	foreignLeaseStaleAfter time.Duration
+	now                    func() time.Time
 
 	mu          sync.Mutex
 	closed      bool
 	handles     map[handleKey]*activeHandle
 	handleOrder []handleKey
 }
+
+var _ volumecontract.VolumeOrphanReconciler = (*Store)(nil)
 
 func NewStore(cfg StoreConfig) (*Store, error) {
 	if cfg.DriverKind == "" {
@@ -148,15 +160,17 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 		nowFn = time.Now
 	}
 	return &Store{
-		kind:            cfg.DriverKind,
-		layout:          Layout{Root: cfg.MountPath},
-		nodeName:        cfg.NodeName,
-		ioEngine:        ioEngine,
-		locker:          locker,
-		provision:       cfg.Provision,
-		checkMountReady: cfg.CheckMountReady,
-		now:             nowFn,
-		handles:         make(map[handleKey]*activeHandle),
+		kind:                   cfg.DriverKind,
+		layout:                 Layout{Root: cfg.MountPath},
+		nodeName:               cfg.NodeName,
+		ioEngine:               ioEngine,
+		locker:                 locker,
+		provision:              cfg.Provision,
+		checkMountReady:        cfg.CheckMountReady,
+		onLeaseConflict:        cfg.OnLeaseConflict,
+		foreignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
+		now:                    nowFn,
+		handles:                make(map[handleKey]*activeHandle),
 	}, nil
 }
 
@@ -199,18 +213,39 @@ func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, r
 		return volumecontract.PreparedVolume{}, err
 	}
 
+	prepared, leaseConflict, err := s.prepareOnce(ctx, owner, req, cacheType)
+	if err == nil || !leaseConflict || s.onLeaseConflict == nil {
+		return prepared, err
+	}
+
+	// Both leases/.ctl.lock and <claimDir>/lock have been unlocked by prepareOnce
+	// before calling NodeJanitor so a held ROX shared lock never blocks
+	// NodeJanitor's non-blocking exclusive lock with self-EAGAIN.
+	reconcileErr := s.onLeaseConflict(ctx, volumecontract.VolumeClaimReconcileRequest{
+		Namespace: owner.Namespace,
+		ClaimName: req.ClaimName,
+	})
+	if reconcileErr != nil {
+		return volumecontract.PreparedVolume{}, fmt.Errorf("%w (dead-lease verification failed: %w)", err, reconcileErr)
+	}
+	prepared, _, err = s.prepareOnce(ctx, owner, req, cacheType)
+	return prepared, err
+}
+
+func (s *Store) prepareOnce(ctx context.Context, owner fastletapi.SandboxIdentity, req volumecontract.VolumeRequest, cacheType string) (volumecontract.PreparedVolume, bool, error) {
 	key := handleKey{namespace: owner.Namespace, claimName: req.ClaimName, sandboxUID: owner.SandboxUID}
 	if existing, ok := s.getHandle(key); ok {
-		return s.prepareAlreadyHeld(owner, req, existing, cacheType)
+		prepared, err := s.prepareAlreadyHeld(owner, req, existing, cacheType)
+		return prepared, false, err
 	}
 
 	if err := s.preflightPrepareExistence(owner.Namespace, req); err != nil {
-		return volumecontract.PreparedVolume{}, err
+		return volumecontract.PreparedVolume{}, false, err
 	}
 
 	claimLock, ctlLock, err := s.acquireClaimAndControlLocks(ctx, owner.Namespace, req.ClaimName, req.ReadOnly, req.CreateIfNotExists)
 	if err != nil {
-		return volumecontract.PreparedVolume{}, err
+		return volumecontract.PreparedVolume{}, false, err
 	}
 
 	keepLock := false
@@ -228,18 +263,20 @@ func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, r
 	}()
 
 	if existing, ok := s.getHandle(key); ok {
-		return s.prepareAlreadyHeld(owner, req, existing, cacheType)
+		prepared, err := s.prepareAlreadyHeld(owner, req, existing, cacheType)
+		return prepared, false, err
 	}
 
 	now := s.now().UTC()
 	meta, existed, err := s.ensureClaimProvisioned(ctx, owner, req, now)
 	if err != nil {
 		cleanupOrphanDir = !existed
-		return volumecontract.PreparedVolume{}, err
+		return volumecontract.PreparedVolume{}, false, err
 	}
 	meta, err = s.admitPrepareLease(owner, req, cacheType, meta, existed, now)
 	if err != nil {
-		return volumecontract.PreparedVolume{}, err
+		leaseConflict := errors.Is(err, volumecontract.ErrVolumeInUse) && !errors.Is(err, volumecontract.ErrVolumeRecoveryRequired)
+		return volumecontract.PreparedVolume{}, leaseConflict, err
 	}
 
 	newHandle := &activeHandle{
@@ -250,21 +287,21 @@ func (s *Store) Prepare(ctx context.Context, owner fastletapi.SandboxIdentity, r
 	}
 	prev, installed, err := s.installHandle(key, newHandle)
 	if err != nil {
-		return volumecontract.PreparedVolume{}, err
+		return volumecontract.PreparedVolume{}, false, err
 	}
 	if !installed {
 		// Another concurrent retry already installed a live lock handle for
 		// this key; keep the existing lock and let defer unlock our duplicate fd.
 		if prev.fence != newHandle.fence {
-			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, req.ClaimName)
+			return volumecontract.PreparedVolume{}, false, fmt.Errorf("%w: sandbox %q claim %q held by another instance generation", volumecontract.ErrVolumeIdentityFenced, owner.SandboxUID, req.ClaimName)
 		}
 		if prev.readOnly != req.ReadOnly {
-			return volumecontract.PreparedVolume{}, fmt.Errorf("%w: sandbox %q already holds claim %q with readOnly=%v", volumecontract.ErrVolumeInUse, owner.SandboxUID, req.ClaimName, prev.readOnly)
+			return volumecontract.PreparedVolume{}, false, fmt.Errorf("%w: sandbox %q already holds claim %q with readOnly=%v", volumecontract.ErrVolumeInUse, owner.SandboxUID, req.ClaimName, prev.readOnly)
 		}
-		return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), nil
+		return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), false, nil
 	}
 	keepLock = true
-	return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), nil
+	return s.preparedVolume(owner.Namespace, req.ClaimName, meta, req.ReadOnly, cacheType), false, nil
 }
 
 func (s *Store) preflightPrepareExistence(namespace string, req volumecontract.VolumeRequest) error {

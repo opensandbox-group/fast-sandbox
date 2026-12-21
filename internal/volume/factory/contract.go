@@ -27,7 +27,9 @@ type BackendConfig struct {
 	Provision       fsimage.ProvisionOptions
 	// ProbeTimeout bounds both the initial startup readiness probe and
 	// subsequent single-flight probes against uninterruptible NFS/FUSE stalls.
-	ProbeTimeout time.Duration
+	ProbeTimeout           time.Duration
+	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
+	ForeignLeaseStaleAfter time.Duration
 }
 
 // DriverOpener constructs a concrete AssembledVolumeBackend for one DriverKind.

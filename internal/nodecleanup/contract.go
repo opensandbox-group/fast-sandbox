@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	DefaultSocketPath = "/run/fast-sandbox/janitor/control.sock"
-	EnsureAbsentPath  = "/v1/runtime-processes/ensure-absent"
+	DefaultSocketPath   = "/run/fast-sandbox/janitor/control.sock"
+	EnsureAbsentPath    = "/v1/runtime-processes/ensure-absent"
+	ReconcileVolumePath = "/v1/volumes/reconcile"
 )
 
 type EnsureAbsentRequest struct {
@@ -19,6 +20,18 @@ type EnsureAbsentRequest struct {
 	SandboxID string                             `json:"sandboxID"`
 }
 
+// ReconcileVolumeRequest asks NodeJanitor to execute fenced dead-lease
+// verification and optional reclamation for a single shared-filesystem claim.
+type ReconcileVolumeRequest struct {
+	Namespace          string `json:"namespace"`
+	ClaimName          string `json:"claimName"`
+	ExpectedSandboxUID string `json:"expectedSandboxUID,omitempty"`
+}
+
 type RuntimeProcessCleaner interface {
 	EnsureRuntimeProcessesAbsent(context.Context, runtimecatalog.ResidualProcessKind, string) error
+}
+
+type VolumeReconciler interface {
+	ReconcileVolume(context.Context, ReconcileVolumeRequest) error
 }

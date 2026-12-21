@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
 	"fast-sandbox/internal/fastletauth"
+	"fast-sandbox/internal/nodecleanup"
 	"fast-sandbox/internal/observability"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 )
@@ -29,10 +31,11 @@ const (
 
 // FastletServer handles HTTP requests from controller.
 type FastletServer struct {
-	addr            string
-	sandboxManager  *fastletsandbox.SandboxManager
-	authenticator   *fastletauth.Authenticator
-	shutdownTimeout time.Duration
+	addr             string
+	sandboxManager   *fastletsandbox.SandboxManager
+	authenticator    *fastletauth.Authenticator
+	volumeReconciler nodecleanup.VolumeReconciler
+	shutdownTimeout  time.Duration
 }
 
 // NewFastletServer creates a new fastlet HTTP server.
@@ -48,6 +51,13 @@ func NewFastletServer(addr string, sandboxManager *fastletsandbox.SandboxManager
 // the control API is served unauthenticated (test and diagnostic harnesses).
 func (s *FastletServer) SetAuthenticator(authenticator *fastletauth.Authenticator) {
 	s.authenticator = authenticator
+}
+
+// SetVolumeReconciler wires the node-local NodeJanitor volume reconciler used
+// to forward /api/v2/fastlet/volumes/reconcile requests and advertise
+// CapabilityVolumeReconcile in heartbeats.
+func (s *FastletServer) SetVolumeReconciler(reconciler nodecleanup.VolumeReconciler) {
+	s.volumeReconciler = reconciler
 }
 
 func (s *FastletServer) effectiveShutdownTimeout() time.Duration {
@@ -141,6 +151,7 @@ func (s *FastletServer) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/fastlet/runtime-diagnostics", s.handleRuntimeDiagnostics)
 	mux.HandleFunc("/api/v2/fastlet/diagnostics/sandbox", s.handleSandboxDiagnostics)
 	mux.HandleFunc("/api/v2/fastlet/draining", s.handleSetDraining)
+	mux.HandleFunc(fastletapi.ReconcileVolumePath, s.handleReconcileVolume)
 
 	klog.InfoS("starting fastlet HTTP server", "addr", s.addr)
 	var handler http.Handler = mux
@@ -313,6 +324,42 @@ func (s *FastletServer) handleSetDraining(w http.ResponseWriter, r *http.Request
 	writeResponse(w, response, err)
 }
 
+func (s *FastletServer) handleReconcileVolume(w http.ResponseWriter, r *http.Request) {
+	var req fastletapi.ReconcileVolumeRequest
+	if !decodePost(w, r, &req) {
+		return
+	}
+	if req.Namespace == "" || req.ClaimName == "" {
+		http.Error(w, "namespace and claimName are required", http.StatusBadRequest)
+		return
+	}
+	if s.volumeReconciler == nil {
+		failure := &fastletapi.FastletError{
+			Code:    fastletapi.ErrorVolumeReconcileUnsupported,
+			Message: "volume orphan reconciliation is not configured on this Fastlet",
+		}
+		writeResponse(w, &fastletapi.ReconcileVolumeResponse{Error: failure}, failure)
+		return
+	}
+	r = r.WithContext(observability.WithIdentity(r.Context(), observability.Identity{
+		Namespace: req.Namespace, SandboxUID: req.ExpectedSandboxUID,
+	}))
+	err := s.volumeReconciler.ReconcileVolume(r.Context(), nodecleanup.ReconcileVolumeRequest{
+		Namespace:          req.Namespace,
+		ClaimName:          req.ClaimName,
+		ExpectedSandboxUID: req.ExpectedSandboxUID,
+	})
+	if err != nil {
+		failure := &fastletapi.FastletError{
+			Code:    fastletapi.ErrorRuntimeUnavailable,
+			Message: err.Error(),
+		}
+		writeResponse(w, &fastletapi.ReconcileVolumeResponse{Error: failure}, failure)
+		return
+	}
+	writeResponse(w, &fastletapi.ReconcileVolumeResponse{Reconciled: true}, nil)
+}
+
 func (s *FastletServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -397,7 +444,7 @@ func statusForFastletError(err error) int {
 		return http.StatusBadRequest
 	case fastletapi.ErrorVolumeInUse:
 		return http.StatusConflict
-	case fastletapi.ErrorSnapshotUnsupported:
+	case fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorVolumeReconcileUnsupported:
 		return http.StatusNotImplemented
 	case fastletapi.ErrorSnapshotInProgress:
 		return http.StatusConflict
@@ -417,6 +464,10 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 	infraRevision, infraReady, preparedArtifacts, _ := s.sandboxManager.InfraStatus()
 	nodeRuntimeUnavailable, nodeRuntimeReason := s.sandboxManager.NodeRuntimeStatus()
 	volumeState, volumeReason, volumeConfigured, volumeReady := s.sandboxManager.VolumeStatus(r.Context())
+	capabilities := append([]string(nil), s.sandboxManager.HeartbeatCapabilities(volumeConfigured, volumeReady)...)
+	if s.volumeReconciler != nil && !slices.Contains(capabilities, fastletapi.CapabilityVolumeReconcile) {
+		capabilities = append(capabilities, fastletapi.CapabilityVolumeReconcile)
+	}
 	status := fastletapi.FastletStatus{
 		FastletID:           os.Getenv("POD_NAME"),
 		NodeName:            nodeName,
@@ -431,7 +482,7 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
 		InfraRevision:       infraRevision,
 		InfraReady:          infraReady, PreparedArtifacts: preparedArtifacts,
 		WarmImages:             s.sandboxManager.WarmImageStates(),
-		Capabilities:           s.sandboxManager.HeartbeatCapabilities(volumeConfigured, volumeReady),
+		Capabilities:           capabilities,
 		NodeRuntimeUnavailable: nodeRuntimeUnavailable,
 		NodeRuntimeReason:      nodeRuntimeReason,
 		VolumeState:            volumeState,

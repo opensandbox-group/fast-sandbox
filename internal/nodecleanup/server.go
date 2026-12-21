@@ -12,7 +12,23 @@ import (
 	"time"
 
 	"k8s.io/klog/v2"
+
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
+
+type ServerOption func(*serverOptions)
+
+type serverOptions struct {
+	volumeReconciler VolumeReconciler
+}
+
+// WithVolumeReconciler registers the volume orphan reconciler handler on
+// ReconcileVolumePath.
+func WithVolumeReconciler(reconciler VolumeReconciler) ServerOption {
+	return func(o *serverOptions) {
+		o.volumeReconciler = reconciler
+	}
+}
 
 type Server struct {
 	socketPath string
@@ -20,9 +36,15 @@ type Server struct {
 	httpServer *http.Server
 }
 
-func NewServer(socketPath string, cleaner RuntimeProcessCleaner) (*Server, error) {
+func NewServer(socketPath string, cleaner RuntimeProcessCleaner, opts ...ServerOption) (*Server, error) {
 	if cleaner == nil {
 		return nil, errors.New("runtime process cleaner is required")
+	}
+	var cfg serverOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	if socketPath == "" {
 		socketPath = DefaultSocketPath
@@ -50,6 +72,7 @@ func NewServer(socketPath string, cleaner RuntimeProcessCleaner) (*Server, error
 	}
 	mux := http.NewServeMux()
 	mux.Handle(EnsureAbsentPath, ensureAbsentHandler(cleaner))
+	mux.Handle(ReconcileVolumePath, reconcileVolumeHandler(cfg.volumeReconciler))
 	return &Server{
 		socketPath: socketPath,
 		listener:   listener,
@@ -107,6 +130,44 @@ func ensureAbsentHandler(cleaner RuntimeProcessCleaner) http.Handler {
 		}
 		if err := cleaner.EnsureRuntimeProcessesAbsent(r.Context(), request.Kind, request.SandboxID); err != nil {
 			klog.ErrorS(err, "Failed to ensure runtime processes absent", "kind", request.Kind, "sandboxID", request.SandboxID)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+func reconcileVolumeHandler(reconciler VolumeReconciler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if reconciler == nil {
+			http.Error(w, "volume orphan reconciler is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		defer r.Body.Close()
+		var request ReconcileVolumeRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if request.Namespace == "" || request.ClaimName == "" {
+			http.Error(w, "namespace and claimName are required", http.StatusBadRequest)
+			return
+		}
+		if err := reconciler.ReconcileVolume(r.Context(), request); err != nil {
+			klog.ErrorS(err, "Failed to reconcile volume claim",
+				"namespace", request.Namespace,
+				"claimName", request.ClaimName,
+				"expectedSandboxUID", request.ExpectedSandboxUID)
+			if errors.Is(err, volumecontract.ErrInvalidVolumeRequest) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

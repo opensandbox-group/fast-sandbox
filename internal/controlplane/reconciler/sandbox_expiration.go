@@ -15,7 +15,7 @@ import (
 	orchestration "fast-sandbox/internal/controlplane/orchestrator"
 )
 
-const annotationExpirationCleanup = "sandbox.fast.io/expiration-cleanup"
+const annotationExpirationCleanup = lifecycle.AnnotationExpirationCleanup
 
 type expirationClaim struct {
 	Assignment        string                        `json:"assignment,omitempty"`

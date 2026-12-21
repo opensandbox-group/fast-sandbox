@@ -17,17 +17,24 @@ import (
 const (
 	// DefaultDialRetryBudget matches the firecracker-runtime DaemonSet restart
 	// window because janitor runs as a sidecar in the same Pod.
-	DefaultDialRetryBudget = 90 * time.Second
-	defaultAttemptTimeout  = 5 * time.Second
-	dialRetryInitialDelay  = 100 * time.Millisecond
-	dialRetryMaxDelay      = 500 * time.Millisecond
+	DefaultDialRetryBudget      = 90 * time.Second
+	defaultAttemptTimeout       = 5 * time.Second
+	defaultVolumeAttemptTimeout = 15 * time.Second
+	dialRetryInitialDelay       = 100 * time.Millisecond
+	dialRetryMaxDelay           = 500 * time.Millisecond
 )
 
 type Client struct {
 	socketPath      string
 	httpClient      *http.Client
+	volumeClient    *http.Client
 	dialRetryBudget time.Duration
 }
+
+var (
+	_ RuntimeProcessCleaner = (*Client)(nil)
+	_ VolumeReconciler      = (*Client)(nil)
+)
 
 func NewClient(socketPath string) *Client {
 	if socketPath == "" {
@@ -43,6 +50,7 @@ func NewClient(socketPath string) *Client {
 	return &Client{
 		socketPath:      socketPath,
 		httpClient:      &http.Client{Transport: transport, Timeout: defaultAttemptTimeout},
+		volumeClient:    &http.Client{Transport: transport, Timeout: defaultVolumeAttemptTimeout},
 		dialRetryBudget: DefaultDialRetryBudget,
 	}
 }
@@ -65,17 +73,37 @@ func (c *Client) EnsureRuntimeProcessesAbsent(
 		return err
 	}
 	return retryDial(ctx, c.dialRetryBudget, func() error {
-		return c.ensureAbsentOnce(ctx, payload)
+		return c.postOnce(ctx, c.httpClient, EnsureAbsentPath, payload)
 	})
 }
 
-func (c *Client) ensureAbsentOnce(ctx context.Context, payload []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://node-janitor"+EnsureAbsentPath, bytes.NewReader(payload))
+func (c *Client) ReconcileVolume(ctx context.Context, request ReconcileVolumeRequest) error {
+	if c == nil || c.httpClient == nil {
+		return errors.New("node cleanup client is not configured")
+	}
+	if request.Namespace == "" || request.ClaimName == "" {
+		return errors.New("namespace and claimName are required")
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	client := c.volumeClient
+	if client == nil {
+		client = c.httpClient
+	}
+	return retryDial(ctx, c.dialRetryBudget, func() error {
+		return c.postOnce(ctx, client, ReconcileVolumePath, payload)
+	})
+}
+
+func (c *Client) postOnce(ctx context.Context, httpClient *http.Client, path string, payload []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://node-janitor"+path, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("call NodeJanitor at %s: %w", c.socketPath, err)
 	}

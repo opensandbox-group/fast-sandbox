@@ -1184,7 +1184,11 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 	if sandbox.Annotations[assignment.AnnotationAssignment] != "" || (!claimPending && claimErr == nil) {
 		currentDone, currentErr = r.ensureRuntimeDeleted(ctx, orchestrator, sandbox)
 	}
-	combinedErr := errors.Join(cleanupErr, claimErr, currentErr)
+	var volumeErr error
+	if currentDone && currentErr == nil && !cleanupPending && cleanupErr == nil && !claimPending && claimErr == nil && needsUnassignedVolumeCleanup(sandbox) {
+		volumeErr = orchestrator.ReconcileDeletedSandboxVolumes(ctx, sandbox)
+	}
+	combinedErr := errors.Join(cleanupErr, claimErr, currentErr, volumeErr)
 	if combinedErr != nil || cleanupPending || claimPending || !currentDone {
 		r.projectDeletionInProgress(ctx, sandbox)
 		return ctrl.Result{RequeueAfter: DeletionPollInterval}, combinedErr
@@ -1207,6 +1211,29 @@ func (r *SandboxReconciler) reconcileDeletion(ctx context.Context, orchestrator 
 		r.OnSandboxFinalizerRemoved(sandbox.Namespace, sandbox.Name, sandbox.UID)
 	}
 	return ctrl.Result{}, err
+}
+
+func needsUnassignedVolumeCleanup(sandbox *apiv1alpha2.Sandbox) bool {
+	if sandbox == nil || len(sandbox.Spec.Volumes) == 0 {
+		return false
+	}
+	envelope, err := assignment.AssignmentFromAnnotation(sandbox)
+	if err != nil || envelope != nil || sandbox.Status.Placement.FastletName != "" {
+		return false
+	}
+	return sandboxHadVolumeAdmission(sandbox)
+}
+
+// sandboxHadVolumeAdmission distinguishes previously admitted Sandboxes
+// (Paused, Resuming/Publishing/Failed-from-checkpoint, PausedExpired, or Reset)
+// from declaratively created Sandboxes that were never admitted (such as
+// VolumesUnsupported rejections) so deleting never-admitted Sandboxes never
+// blocks on optional volumeReconcile Fastlets.
+func sandboxHadVolumeAdmission(sandbox *apiv1alpha2.Sandbox) bool {
+	return sandbox.Status.Runtime.Generation >= apiv1alpha2.InitialInstanceGeneration ||
+		sandbox.Status.Runtime.Checkpoint != nil ||
+		sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused ||
+		lifecycle.PausedExpired(sandbox)
 }
 
 func (r *SandboxReconciler) projectDeletionInProgress(ctx context.Context, sandbox *apiv1alpha2.Sandbox) {
