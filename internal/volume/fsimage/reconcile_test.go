@@ -1,0 +1,502 @@
+package fsimage
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	fastletapi "fast-sandbox/internal/protocol/fastlet"
+	volumecontract "fast-sandbox/internal/volume/contract"
+)
+
+func newTestReconcileStore(t *testing.T, root, nodeName string, nowFn func() time.Time, onConflict func(context.Context, volumecontract.VolumeClaimReconcileRequest) error) *Store {
+	t.Helper()
+	store, err := NewStore(StoreConfig{
+		DriverKind:      "posix",
+		MountPath:       root,
+		NodeName:        nodeName,
+		Locker:          NewOFDLocker(),
+		OnLeaseConflict: onConflict,
+		Now:             nowFn,
+		Provision: ProvisionOptions{
+			FormatExt4: func(_ context.Context, path string, size int64) error {
+				writeSyntheticExt4(t, path, size, ext4FeatureIncompatCsumSeed, ext4FeatureRoCompatMetaCsum, ext4Magic)
+				return nil
+			},
+			ResizeExt4: func(_ context.Context, path string, size int64) error {
+				return os.Truncate(path, size)
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func reconcileTestIdentity(ns, name, uid string, gen, attempt int64) fastletapi.SandboxIdentity {
+	return fastletapi.SandboxIdentity{
+		Namespace:          ns,
+		Name:               name,
+		SandboxUID:         uid,
+		InstanceGeneration: gen,
+		AssignmentAttempt:  attempt,
+		RuntimeInstanceID:  "inst-" + uid,
+		FastletPodUID:      "pod-" + uid,
+	}
+}
+
+func TestReconcileClaimCrashedRunningRWOMarksNeedsRecoveryUntilRWOMarkMounted(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	now := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+
+	crashedFastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+	ownerDead := reconcileTestIdentity("tenant-a", "sb-dead", "uid-dead", 1, 1)
+	_, err := crashedFastlet.Prepare(ctx, ownerDead, volumecontract.VolumeRequest{
+		ClaimName:         "vol-1",
+		DefaultFSUUID:     uuid.NewString(),
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, crashedFastlet.MarkMounted(ctx, ownerDead, "vol-1"))
+	// Simulate sudden Fastlet/node crash: kernel releases lock fds while rw.json stays Running.
+	require.NoError(t, crashedFastlet.Close())
+
+	janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+	res, err := janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+		Namespace: "tenant-a",
+		ClaimName: "vol-1",
+	}, func(_ context.Context, ns, name, uid string) (bool, error) {
+		assert.Equal(t, "tenant-a", ns)
+		assert.Equal(t, "sb-dead", name)
+		assert.Equal(t, "uid-dead", uid)
+		return false, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ReclaimedLeases)
+	assert.True(t, res.MarkedRecovery)
+	assert.False(t, res.DeletedClaim)
+
+	meta, err := ReadMeta(janitor.Layout().ClaimMetaPath("tenant-a", "vol-1"))
+	require.NoError(t, err)
+	assert.True(t, meta.NeedsRecovery)
+	inv, err := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "vol-1"))
+	require.NoError(t, err)
+	assert.True(t, inv.Empty())
+
+	// Subsequent ROX mount must fail closed with ErrVolumeRecoveryRequired.
+	nextFastlet := newTestReconcileStore(t, root, "node-b", func() time.Time { return now.Add(2 * time.Minute) }, nil)
+	ownerROX := reconcileTestIdentity("tenant-a", "sb-rox", "uid-rox", 1, 1)
+	_, err = nextFastlet.Prepare(ctx, ownerROX, volumecontract.VolumeRequest{
+		ClaimName: "vol-1",
+		ReadOnly:  true,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, volumecontract.ErrVolumeInUse)
+	assert.ErrorIs(t, err, volumecontract.ErrVolumeRecoveryRequired)
+
+	// RWO mount succeeds with NeedsRecovery=true and MarkMounted clears it.
+	ownerRWO := reconcileTestIdentity("tenant-a", "sb-rwo", "uid-rwo", 1, 1)
+	preparedRWO, err := nextFastlet.Prepare(ctx, ownerRWO, volumecontract.VolumeRequest{
+		ClaimName: "vol-1",
+	})
+	require.NoError(t, err)
+	assert.True(t, preparedRWO.NeedsRecovery)
+	require.NoError(t, nextFastlet.MarkMounted(ctx, ownerRWO, "vol-1"))
+	require.NoError(t, nextFastlet.Release(ctx, ownerRWO, "vol-1", volumecontract.ReleaseOptions{}))
+
+	metaAfter, err := ReadMeta(janitor.Layout().ClaimMetaPath("tenant-a", "vol-1"))
+	require.NoError(t, err)
+	assert.False(t, metaAfter.NeedsRecovery)
+
+	// Now ROX succeeds.
+	preparedROX, err := nextFastlet.Prepare(ctx, ownerROX, volumecontract.VolumeRequest{
+		ClaimName: "vol-1",
+		ReadOnly:  true,
+	})
+	require.NoError(t, err)
+	assert.False(t, preparedROX.NeedsRecovery)
+}
+
+func TestReconcileClaimAutoDeleteHonorsCreatedBySandboxUIDAndActiveROX(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+
+	t.Run("deletes autoDelete claim when creator dies and leases empty", func(t *testing.T) {
+		root := t.TempDir()
+		fastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		creator := reconcileTestIdentity("tenant-a", "sb-creator", "uid-creator", 1, 1)
+		_, err := fastlet.Prepare(ctx, creator, volumecontract.VolumeRequest{
+			ClaimName:           "ephemeral-1",
+			DefaultFSUUID:       uuid.NewString(),
+			SizeBytes:           4 << 20,
+			CreateIfNotExists:   true,
+			DeleteOnTermination: true,
+		})
+		require.NoError(t, err)
+		_, err = fastlet.SyncPause(ctx, creator, "ephemeral-1")
+		require.NoError(t, err)
+
+		janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+		res, err := janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+			Namespace:          "tenant-a",
+			ClaimName:          "ephemeral-1",
+			ExpectedSandboxUID: "uid-creator",
+		}, func(context.Context, string, string, string) (bool, error) {
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.True(t, res.DeletedClaim)
+		assert.False(t, res.MarkedRecovery, "Paused lease reclamation must not set needsRecovery")
+		_, statErr := os.Stat(janitor.Layout().ClaimDir("tenant-a", "ephemeral-1"))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("never deletes recreated claim with newer createdBySandboxUID", func(t *testing.T) {
+		root := t.TempDir()
+		fastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		newer := reconcileTestIdentity("tenant-a", "sb-new", "uid-new", 1, 1)
+		_, err := fastlet.Prepare(ctx, newer, volumecontract.VolumeRequest{
+			ClaimName:           "recreated-1",
+			DefaultFSUUID:       uuid.NewString(),
+			SizeBytes:           4 << 20,
+			CreateIfNotExists:   true,
+			DeleteOnTermination: true,
+		})
+		require.NoError(t, err)
+		_, err = fastlet.SyncPause(ctx, newer, "recreated-1")
+		require.NoError(t, err)
+
+		// Old Paused delete arrives late with stale expectedSandboxUID="uid-old".
+		janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+		res, err := janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+			Namespace:          "tenant-a",
+			ClaimName:          "recreated-1",
+			ExpectedSandboxUID: "uid-old",
+		}, func(context.Context, string, string, string) (bool, error) {
+			t.Fatalf("liveness check must not run for unrelated newer UID")
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.False(t, res.DeletedClaim)
+		assert.Equal(t, 0, res.ReclaimedLeases)
+		_, statErr := os.Stat(janitor.Layout().ClaimDir("tenant-a", "recreated-1"))
+		require.NoError(t, statErr)
+	})
+
+	t.Run("never deletes while live ROX reader remains and still reclaims paused ROX", func(t *testing.T) {
+		root := t.TempDir()
+		fastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		creator := reconcileTestIdentity("tenant-a", "sb-creator", "uid-creator", 1, 1)
+		_, err := fastlet.Prepare(ctx, creator, volumecontract.VolumeRequest{
+			ClaimName:           "shared-auto",
+			DefaultFSUUID:       uuid.NewString(),
+			SizeBytes:           4 << 20,
+			CreateIfNotExists:   true,
+			DeleteOnTermination: true,
+		})
+		require.NoError(t, err)
+		// Creator releases with DeleteOnTermination=false? Wait: simulate creator
+		// attached ROX after initial provision (or paused ROX creator alongside live ROX).
+		require.NoError(t, fastlet.Release(ctx, creator, "shared-auto", volumecontract.ReleaseOptions{}))
+		// Re-create with autoDelete owned by ROX creator so another live ROX can share it.
+		_, err = fastlet.Prepare(ctx, creator, volumecontract.VolumeRequest{
+			ClaimName:           "shared-auto-2",
+			DefaultFSUUID:       uuid.NewString(),
+			SizeBytes:           4 << 20,
+			CreateIfNotExists:   true,
+			DeleteOnTermination: true,
+		})
+		require.NoError(t, err)
+		// Clear rw lease via SyncPause then simulate two ROX readers: creator paused + reader live.
+		metaPath := fastlet.Layout().ClaimMetaPath("tenant-a", "shared-auto-2")
+		meta, err := ReadMeta(metaPath)
+		require.NoError(t, err)
+		require.NoError(t, fastlet.Close())
+		require.NoError(t, os.Remove(fastlet.Layout().ClaimRWLeasePath("tenant-a", "shared-auto-2")))
+
+		fastlet2 := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		_, err = fastlet2.Prepare(ctx, creator, volumecontract.VolumeRequest{
+			ClaimName: "shared-auto-2",
+			ReadOnly:  true,
+		})
+		require.NoError(t, err)
+		_, err = fastlet2.SyncPause(ctx, creator, "shared-auto-2")
+		require.NoError(t, err)
+
+		liveReader := reconcileTestIdentity("tenant-a", "sb-live-rox", "uid-live-rox", 1, 1)
+		_, err = fastlet2.Prepare(ctx, liveReader, volumecontract.VolumeRequest{
+			ClaimName: "shared-auto-2",
+			ReadOnly:  true,
+		})
+		require.NoError(t, err)
+		assert.True(t, meta.AutoDelete)
+
+		// Even while liveReader holds LOCK_SH, deleting paused creator reclaims
+		// ro-uid-creator.json cleanly without deleting the claim directory.
+		janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+		res, err := janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+			Namespace:          "tenant-a",
+			ClaimName:          "shared-auto-2",
+			ExpectedSandboxUID: "uid-creator",
+		}, func(_ context.Context, _, _, uid string) (bool, error) {
+			return uid != "uid-creator", nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ReclaimedLeases)
+		assert.False(t, res.DeletedClaim)
+
+		inv, err := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "shared-auto-2"))
+		require.NoError(t, err)
+		assert.NotContains(t, inv.RO, "uid-creator")
+		assert.Contains(t, inv.RO, "uid-live-rox")
+	})
+
+	t.Run("idempotent success when expectedSandboxUID already gone and newer RWO holds exclusive lock", func(t *testing.T) {
+		root := t.TempDir()
+		fastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		newer := reconcileTestIdentity("tenant-a", "sb-new", "uid-new", 1, 1)
+		_, err := fastlet.Prepare(ctx, newer, volumecontract.VolumeRequest{
+			ClaimName:         "vol-busy",
+			DefaultFSUUID:     uuid.NewString(),
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+
+		janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+		res, err := janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+			Namespace:          "tenant-a",
+			ClaimName:          "vol-busy",
+			ExpectedSandboxUID: "uid-old",
+		}, func(context.Context, string, string, string) (bool, error) {
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 0, res.ReclaimedLeases)
+	})
+}
+
+func TestPrepareDropsLockBeforeJanitorHandshakePreventingROXSelfEAGAIN(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+
+	t.Run("ROX caller drops shared lock so Janitor acquires exclusive lock and marks needsRecovery", func(t *testing.T) {
+		root := t.TempDir()
+		deadStore := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		deadOwner := reconcileTestIdentity("tenant-a", "sb-dead", "uid-dead", 1, 1)
+		_, err := deadStore.Prepare(ctx, deadOwner, volumecontract.VolumeRequest{
+			ClaimName:         "vol-handshake",
+			DefaultFSUUID:     uuid.NewString(),
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, deadStore.Close())
+
+		janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+		var calls atomic.Int32
+		fastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error {
+			calls.Add(1)
+			// Proves Fastlet dropped its ROX shared lock before invoking NodeJanitor:
+			// a non-blocking exclusive lock here would fail with ErrLockContended if still held.
+			res, recErr := janitor.ReconcileClaim(ctx, req, func(context.Context, string, string, string) (bool, error) {
+				return false, nil
+			})
+			require.NoError(t, recErr)
+			assert.Equal(t, 1, res.ReclaimedLeases)
+			assert.True(t, res.MarkedRecovery)
+			return nil
+		})
+
+		roxOwner := reconcileTestIdentity("tenant-a", "sb-rox", "uid-rox", 1, 1)
+		_, err = fastlet.Prepare(ctx, roxOwner, volumecontract.VolumeRequest{
+			ClaimName: "vol-handshake",
+			ReadOnly:  true,
+		})
+		require.Error(t, err)
+		assert.Equal(t, int32(1), calls.Load())
+		assert.ErrorIs(t, err, volumecontract.ErrVolumeRecoveryRequired)
+	})
+
+	t.Run("ROX caller succeeds after Janitor reclaims dead Paused RWO lease", func(t *testing.T) {
+		root := t.TempDir()
+		deadStore := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		deadOwner := reconcileTestIdentity("tenant-a", "sb-paused-dead", "uid-paused-dead", 1, 1)
+		_, err := deadStore.Prepare(ctx, deadOwner, volumecontract.VolumeRequest{
+			ClaimName:         "vol-paused-dead",
+			DefaultFSUUID:     uuid.NewString(),
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		_, err = deadStore.SyncPause(ctx, deadOwner, "vol-paused-dead")
+		require.NoError(t, err)
+
+		janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+		var calls atomic.Int32
+		fastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error {
+			calls.Add(1)
+			_, recErr := janitor.ReconcileClaim(ctx, req, func(context.Context, string, string, string) (bool, error) {
+				return false, nil
+			})
+			return recErr
+		})
+
+		roxOwner := reconcileTestIdentity("tenant-a", "sb-rox", "uid-rox", 1, 1)
+		prepared, err := fastlet.Prepare(ctx, roxOwner, volumecontract.VolumeRequest{
+			ClaimName: "vol-paused-dead",
+			ReadOnly:  true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), calls.Load())
+		assert.True(t, prepared.ReadOnly)
+		assert.False(t, prepared.NeedsRecovery)
+	})
+
+	t.Run("live paused lease triggers at most one handshake retry", func(t *testing.T) {
+		root := t.TempDir()
+		store := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+		aliveOwner := reconcileTestIdentity("tenant-a", "sb-alive", "uid-alive", 1, 1)
+		_, err := store.Prepare(ctx, aliveOwner, volumecontract.VolumeRequest{
+			ClaimName:         "vol-live-paused",
+			DefaultFSUUID:     uuid.NewString(),
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.NoError(t, err)
+		_, err = store.SyncPause(ctx, aliveOwner, "vol-live-paused")
+		require.NoError(t, err)
+
+		janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+		var calls atomic.Int32
+		fastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error {
+			calls.Add(1)
+			_, recErr := janitor.ReconcileClaim(ctx, req, func(context.Context, string, string, string) (bool, error) {
+				return true, nil
+			})
+			return recErr
+		})
+
+		_, err = fastlet.Prepare(ctx, reconcileTestIdentity("tenant-a", "sb-other", "uid-other", 1, 1), volumecontract.VolumeRequest{
+			ClaimName: "vol-live-paused",
+			ReadOnly:  true,
+		})
+		require.ErrorIs(t, err, volumecontract.ErrVolumeInUse)
+		assert.Equal(t, int32(1), calls.Load())
+	})
+}
+
+func TestReconcileOrphansNodeShardingAndStaleFallback(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	base := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+
+	// Local-node dead lease (updated 1m ago -> must be inspected immediately by node-a).
+	localFastlet := newTestReconcileStore(t, root, "node-a", func() time.Time { return base }, nil)
+	_, err := localFastlet.Prepare(ctx, reconcileTestIdentity("tenant-a", "sb-local-dead", "uid-local-dead", 1, 1), volumecontract.VolumeRequest{
+		ClaimName:         "claim-local",
+		DefaultFSUUID:     uuid.NewString(),
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, localFastlet.Close())
+
+	// Foreign-node recent dead lease (updated 5m ago -> skipped by node-a).
+	foreignRecent := newTestReconcileStore(t, root, "node-b", func() time.Time { return base.Add(15 * time.Minute) }, nil)
+	_, err = foreignRecent.Prepare(ctx, reconcileTestIdentity("tenant-a", "sb-foreign-recent", "uid-foreign-recent", 1, 1), volumecontract.VolumeRequest{
+		ClaimName:         "claim-foreign-recent",
+		DefaultFSUUID:     uuid.NewString(),
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, foreignRecent.Close())
+
+	// Foreign-node stale dead lease (updated 20m ago -> swept by node-a fallback).
+	foreignStale := newTestReconcileStore(t, root, "node-b", func() time.Time { return base }, nil)
+	_, err = foreignStale.Prepare(ctx, reconcileTestIdentity("tenant-a", "sb-foreign-stale", "uid-foreign-stale", 1, 1), volumecontract.VolumeRequest{
+		ClaimName:         "claim-foreign-stale",
+		DefaultFSUUID:     uuid.NewString(),
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, foreignStale.Close())
+
+	// Leftover expired .deleting-* dir.
+	staleDeleting := filepath.Join(root, "claims", "tenant-a", ".deleting-deadbeef01020304-aabbccdd11223344")
+	require.NoError(t, os.MkdirAll(staleDeleting, 0o750))
+	oldTime := base
+	require.NoError(t, os.Chtimes(staleDeleting, oldTime, oldTime))
+
+	sweepTime := base.Add(20 * time.Minute)
+	janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return sweepTime }, nil)
+
+	checked := make(map[string]int)
+	err = janitor.ReconcileOrphans(ctx, func(_ context.Context, _, _, uid string) (bool, error) {
+		checked[uid]++
+		return false, nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, checked["uid-local-dead"])
+	assert.Equal(t, 0, checked["uid-foreign-recent"], "fresh foreign-node lease must not trigger K8s GET")
+	assert.Equal(t, 1, checked["uid-foreign-stale"], "stale >15m foreign-node lease must be swept")
+
+	invLocal, err := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "claim-local"))
+	require.NoError(t, err)
+	assert.True(t, invLocal.Empty())
+
+	invRecent, err := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "claim-foreign-recent"))
+	require.NoError(t, err)
+	assert.NotNil(t, invRecent.RW)
+
+	invStale, err := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "claim-foreign-stale"))
+	require.NoError(t, err)
+	assert.True(t, invStale.Empty())
+
+	_, statErr := os.Stat(staleDeleting)
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestReconcileClaimFailsClosedOnLivenessError(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	now := time.Date(2026, 4, 20, 10, 0, 0, 0, time.UTC)
+
+	store := newTestReconcileStore(t, root, "node-a", func() time.Time { return now }, nil)
+	_, err := store.Prepare(ctx, reconcileTestIdentity("tenant-a", "sb-1", "uid-1", 1, 1), volumecontract.VolumeRequest{
+		ClaimName:         "claim-err",
+		DefaultFSUUID:     uuid.NewString(),
+		SizeBytes:         4 << 20,
+		CreateIfNotExists: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+
+	janitor := newTestReconcileStore(t, root, "node-a", func() time.Time { return now.Add(time.Minute) }, nil)
+	apiErr := errors.New("apiserver timeout")
+	res, err := janitor.ReconcileClaim(ctx, volumecontract.VolumeClaimReconcileRequest{
+		Namespace: "tenant-a",
+		ClaimName: "claim-err",
+	}, func(context.Context, string, string, string) (bool, error) {
+		return false, apiErr
+	})
+	require.ErrorIs(t, err, apiErr)
+	assert.Equal(t, 0, res.ReclaimedLeases)
+
+	inv, readErr := ReadLeaseInventory(janitor.Layout().ClaimLeasesDir("tenant-a", "claim-err"))
+	require.NoError(t, readErr)
+	assert.NotNil(t, inv.RW, "lease must remain intact on API error")
+}

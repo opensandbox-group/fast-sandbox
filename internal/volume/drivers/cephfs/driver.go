@@ -19,9 +19,11 @@ type Config struct {
 	MountPath string
 	NodeName  string
 	// IOEngine must be empty or "Sync".
-	IOEngine  string
-	Provision fsimage.ProvisionOptions
-	Now       func() time.Time
+	IOEngine               string
+	Provision              fsimage.ProvisionOptions
+	OnLeaseConflict        func(ctx context.Context, req volumecontract.VolumeClaimReconcileRequest) error
+	ForeignLeaseStaleAfter time.Duration
+	Now                    func() time.Time
 	// Test overrides for host observations.
 	CheckMountIsolated func(string) (bool, error)
 	StatFS             func(string) (int64, error)
@@ -48,14 +50,16 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 	}
 
 	store, err := fsimage.NewStore(fsimage.StoreConfig{
-		DriverKind:      volumecatalog.DriverKindCephFS,
-		MountPath:       cfg.MountPath,
-		NodeName:        cfg.NodeName,
-		IOEngine:        volumecontract.IOEngineSync,
-		Locker:          fsimage.NewOFDLocker(),
-		Provision:       provision,
-		CheckMountReady: checkMountReady,
-		Now:             cfg.Now,
+		DriverKind:             volumecatalog.DriverKindCephFS,
+		MountPath:              cfg.MountPath,
+		NodeName:               cfg.NodeName,
+		IOEngine:               volumecontract.IOEngineSync,
+		Locker:                 fsimage.NewOFDLocker(),
+		Provision:              provision,
+		CheckMountReady:        checkMountReady,
+		OnLeaseConflict:        cfg.OnLeaseConflict,
+		ForeignLeaseStaleAfter: cfg.ForeignLeaseStaleAfter,
+		Now:                    cfg.Now,
 	})
 	if err != nil {
 		return volumecontract.AssembledVolumeBackend{}, err

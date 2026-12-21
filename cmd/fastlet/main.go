@@ -413,6 +413,9 @@ func serveFastletServer(ctx context.Context, listener net.Listener, sandboxManag
 	addr := listener.Addr().String()
 	fastletServer := server.NewFastletServer(addr, sandboxManager)
 	fastletServer.SetAuthenticator(authenticator)
+	if os.Getenv("FAST_SANDBOX_VOLUME_MOUNT_PATH") != "" {
+		fastletServer.SetVolumeReconciler(nodecleanup.NewClient(getEnv("FAST_SANDBOX_NODE_CLEANUP_SOCKET", nodecleanup.DefaultSocketPath)))
+	}
 	klog.InfoS("starting fastlet HTTP server", "port", addr)
 	return fastletServer.Serve(ctx, listener)
 }

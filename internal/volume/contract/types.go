@@ -146,10 +146,35 @@ type AssembledVolumeBackend struct {
 	Close  func() error
 }
 
+// SandboxLivenessFunc reports whether the referenced Sandbox still owns an
+// active or resumable volume lease. Implementations must execute a direct
+// uncached Kubernetes API GET and return (false, nil) only when the Sandbox
+// returns 404 NotFound, has a different UID, or is an unassigned deleting
+// Paused CR. Any API or transport error must return a non-nil error so callers
+// fail closed.
+type SandboxLivenessFunc = func(ctx context.Context, ns, name, uid string) (bool, error)
+
+// VolumeClaimReconcileRequest scopes an on-demand dead-lease verification
+// request to one (Namespace, ClaimName), optionally targeting one expected
+// dead SandboxUID (for example during unassigned Paused CR deletion).
+type VolumeClaimReconcileRequest struct {
+	Namespace          string `json:"namespace"`
+	ClaimName          string `json:"claimName"`
+	ExpectedSandboxUID string `json:"expectedSandboxUID,omitempty"`
+}
+
+// VolumeClaimReconcileResult summarizes the outcome of reconciling one claim.
+type VolumeClaimReconcileResult struct {
+	ReclaimedLeases int  `json:"reclaimedLeases,omitempty"`
+	MarkedRecovery  bool `json:"markedRecovery,omitempty"`
+	DeletedClaim    bool `json:"deletedClaim,omitempty"`
+}
+
 // VolumeOrphanReconciler is an optional extension implemented by drivers that
 // support fenced orphan lease reclamation (consumed by NodeJanitor).
 type VolumeOrphanReconciler interface {
-	ReconcileOrphans(ctx context.Context, isSandboxAlive func(ctx context.Context, ns, name, uid string) (bool, error)) error
+	ReconcileClaim(ctx context.Context, req VolumeClaimReconcileRequest, isSandboxAlive SandboxLivenessFunc) (VolumeClaimReconcileResult, error)
+	ReconcileOrphans(ctx context.Context, isSandboxAlive SandboxLivenessFunc) error
 }
 
 // VolumeCloner is an optional Phase 2 extension for O(1) volume forking.
