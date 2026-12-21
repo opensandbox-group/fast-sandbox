@@ -246,6 +246,12 @@ func (c *Coordinator) prepareVolumesLocked(
 		if c.volumeDriver == nil {
 			return fmt.Errorf("%w: checkpoint resume with volumes requires a configured VolumeDriver", runtimecontract.ErrRuntimeCapabilityUnavailable)
 		}
+		// Persist Prepared (including PausedVolumes) strictly before invoking
+		// PrepareResume so a Fastlet crash while still in InstancePhasePreparing
+		// can recover and SyncPause any acquired claims instead of calling Release.
+		if err := c.store.Commit(ctx, *record); err != nil {
+			return err
+		}
 		res.checkpointResume = true
 		res.volumes = make([]VolumeAttachment, 0, len(prepared.PausedVolumes))
 		record.Volumes = make([]volumecontract.PersistedVolumeAttachment, 0, len(prepared.PausedVolumes))

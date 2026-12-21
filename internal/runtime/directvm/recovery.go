@@ -9,6 +9,7 @@ import (
 	fastletnetwork "fast-sandbox/internal/fastlet/network"
 	fastletapi "fast-sandbox/internal/protocol/fastlet"
 	runtimecontract "fast-sandbox/internal/runtime/contract"
+	volumecontract "fast-sandbox/internal/volume/contract"
 )
 
 type recoveredEntry struct {
@@ -132,10 +133,70 @@ func (c *Coordinator) recoverPreparingLocked(
 		}
 		record.SeparateDisk = &recoveredDisk
 	}
+	// A Preparing checkpoint resume never launched the guest. Never call
+	// VolumeDriver.Release (which would destroy Paused leases or DeleteOnTermination
+	// claims): instead, re-pause any claims already acquired by this attempt
+	// and skip volume release during teardown.
+	if isCheckpointResumePreparing(record) {
+		if err := c.rePausePreparingCheckpointVolumes(ctx, record); err != nil {
+			return recoveredEntry{}, err
+		}
+		if err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+			alreadyExited:     false,
+			skipVolumeRelease: true,
+		}); err != nil {
+			return recoveredEntry{}, err
+		}
+		return recoveredEntry{}, nil
+	}
 	if err := c.teardownRecord(ctx, &record, false, nil, false, ""); err != nil {
 		return recoveredEntry{}, err
 	}
 	return recoveredEntry{}, nil
+}
+
+func isCheckpointResumePreparing(record InstanceRecord) bool {
+	if record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint {
+		return true
+	}
+	return record.Config.Desired.Restore != nil
+}
+
+func (c *Coordinator) rePausePreparingCheckpointVolumes(ctx context.Context, record InstanceRecord) error {
+	if record.Prepared == nil || len(record.Prepared.PausedVolumes) == 0 {
+		return nil
+	}
+	if c.volumeDriver == nil {
+		return fmt.Errorf("%w: recovering preparing checkpoint resume for sandbox %s requires a configured VolumeDriver",
+			runtimecontract.ErrRuntimeCapabilityUnavailable, record.Config.Identity.SandboxUID)
+	}
+	var errs []error
+	for i := len(record.Prepared.PausedVolumes) - 1; i >= 0; i-- {
+		handle := record.Prepared.PausedVolumes[i]
+		persisted := volumecontract.PersistedVolumeAttachment{
+			ClaimName:   handle.ClaimName,
+			FSUUID:      handle.FSUUID,
+			ReadOnly:    handle.ReadOnly,
+			CacheType:   handle.CacheType,
+			VolumeEpoch: handle.VolumeEpoch,
+		}
+		if _, err := c.volumeDriver.Recover(ctx, record.Config.Identity, persisted); err != nil {
+			// IdentityFenced/NotPrepared/NotFound/InUse mean this Preparing
+			// attempt did not acquire (or no longer owns) the claim lease.
+			if errors.Is(err, volumecontract.ErrVolumeIdentityFenced) ||
+				errors.Is(err, volumecontract.ErrVolumeNotPrepared) ||
+				errors.Is(err, volumecontract.ErrVolumeNotFound) ||
+				errors.Is(err, volumecontract.ErrVolumeInUse) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("recover preparing checkpoint volume %q: %w", handle.ClaimName, err))
+			continue
+		}
+		if _, err := c.volumeDriver.SyncPause(ctx, record.Config.Identity, handle.ClaimName); err != nil {
+			errs = append(errs, fmt.Errorf("re-pause preparing checkpoint volume %q: %w", handle.ClaimName, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // recoverReapingLocked finishes tearing down an attempt that was detached for
@@ -254,7 +315,17 @@ func (c *Coordinator) recoverConfirmedExitLocked(
 	if msg == "" {
 		msg = "sandbox VMM exited before recovery"
 	}
-	if err := c.teardownRecord(ctx, &record, true, nil, retainTerminal, msg); err != nil {
+	// If the VMM exited after an accepted checkpoint pause already persisted
+	// PausedForCheckpoint and PausedVolumes (for example, a Fastlet crash right
+	// after StopAndMarkReaping killed the VMM before committing Reaping), keep
+	// the checkpoint's Paused volume leases intact instead of releasing them.
+	preservePausedCheckpointVolumes := record.PausedForCheckpoint != "" && !record.CaptureFenced && len(record.PausedVolumes) > 0
+	if err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+		alreadyExited:     true,
+		skipVolumeRelease: preservePausedCheckpointVolumes,
+		retainTerminal:    retainTerminal,
+		terminalMessage:   msg,
+	}); err != nil {
 		return recoveredEntry{}, err
 	}
 	if !retainTerminal {

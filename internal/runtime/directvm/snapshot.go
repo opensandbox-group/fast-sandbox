@@ -560,12 +560,13 @@ func (c *Coordinator) handleCaptureFailureLocked(ctx context.Context, record Ins
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
-	// Re-acquire any volume locks released by SyncPause BEFORE resuming/thawing
-	// the source VM; never resume a VM without holding its volume locks.
-	if len(record.PausedVolumes) > 0 {
-		remaining, reattachErr := c.reattachPausedVolumes(cleanupCtx, record.Config.Identity, record.PausedVolumes)
-		record.PausedVolumes = remaining
-		if reattachErr != nil {
+	// Re-acquire and verify every volume lock BEFORE resuming/thawing the
+	// source VM. Using ensureVolumeLocksBeforeRecoverCapture covers both
+	// persisted PausedVolumes (via PrepareResume) and any remaining Volumes
+	// (via Recover), including a claim whose SyncPause durably wrote a Paused
+	// lease and dropped its lock handle before returning an unlock/close error.
+	if len(record.PausedVolumes) > 0 || len(record.Volumes) > 0 {
+		if reattachErr := c.ensureVolumeLocksBeforeRecoverCapture(cleanupCtx, &record); reattachErr != nil {
 			record.RecoveryRequired = true
 			record.CaptureFenced = true
 			record.PausedForCheckpoint = ""
