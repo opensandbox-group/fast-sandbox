@@ -266,13 +266,14 @@ func TestCoordinatorVolumeCreateDeleteSixStepOrderingWithFakeBlockDriver(t *test
 	require.ErrorIs(t, snapErr, runtimecontract.ErrSnapshotUnsupported)
 
 	for _, tc := range []struct {
-		name string
-		mode fastletapi.SnapshotMode
-		kind fastletapi.SnapshotKind
-		tpl  string
+		name       string
+		mode       fastletapi.SnapshotMode
+		kind       fastletapi.SnapshotKind
+		tpl        string
+		keepPaused bool
 	}{
 		{name: "rootfs-template", mode: fastletapi.SnapshotModeRootfsOnly, kind: fastletapi.SnapshotKindTemplate, tpl: "tpl-rootfs"},
-		{name: "checkpoint", mode: fastletapi.SnapshotModeFull, kind: fastletapi.SnapshotKindCheckpoint},
+		{name: "checkpoint", mode: fastletapi.SnapshotModeFull, kind: fastletapi.SnapshotKindCheckpoint, keepPaused: true},
 	} {
 		snapInput := &runtimecontract.SnapshotInput{
 			Mode:         tc.mode,
@@ -281,6 +282,7 @@ func TestCoordinatorVolumeCreateDeleteSixStepOrderingWithFakeBlockDriver(t *test
 			SandboxID:    id.SandboxUID,
 			SnapshotID:   "snap-" + tc.name,
 			TemplateName: tc.tpl,
+			KeepPaused:   tc.keepPaused,
 		}
 		require.NoError(t, h.coord.CheckSnapshot(context.Background(), snapInput), tc.name)
 	}
@@ -2094,6 +2096,102 @@ func TestCoordinatorVolumeRootfsOnlySnapshotSucceedsAndFullSnapshotFailsClosed(t
 		TemplateName: "tpl-full-from-vol",
 	})
 	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
+
+	// Volume-attached checkpoint without KeepPaused=true must also fail closed
+	// so SyncPause never unlocks a still-running writer.
+	unpausedCkpt := &runtimecontract.SnapshotInput{
+		SandboxID:  id.SandboxUID,
+		Identity:   &id,
+		SnapshotID: "ckpt-unpaused",
+		Mode:       fastletapi.SnapshotModeFull,
+		Kind:       fastletapi.SnapshotKindCheckpoint,
+		KeepPaused: false,
+	}
+	require.ErrorIs(t, h.coord.CheckSnapshot(context.Background(), unpausedCkpt), runtimecontract.ErrSnapshotUnsupported)
+	_, err = h.coord.CreateSnapshot(context.Background(), unpausedCkpt)
+	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
+	volDriver.mu.Lock()
+	assert.Empty(t, volDriver.syncPauseCalls)
+	volDriver.mu.Unlock()
+}
+
+func TestCoordinatorRecordTerminalFailureIdempotentlyPreservesPausedVolumes(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	driver := drivertest.NewFakeBlockDriver(store)
+	var volDriver *recordingVolumeDriver
+	var volVMM *volumeAwareVMM
+
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriver = newRecordingVolumeDriver(driver, cfg.VMM.(*fakeVMM).events)
+		volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriver
+	})
+
+	id1 := makeIdentity("sb-term-idem-paused", 1, 1)
+	spec := sampleVolumeSpec("ws-term-idem-ephemeral", false, true)
+	in1 := makeEnsureInput(id1, "tpl:pci")
+	in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	_, err := h.coord.EnsureSandbox(context.Background(), in1)
+	require.NoError(t, err)
+
+	_, err = h.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+		SandboxID:  id1.SandboxUID,
+		Identity:   &id1,
+		SnapshotID: "ckpt-term-idem",
+		Mode:       fastletapi.SnapshotModeFull,
+		Kind:       fastletapi.SnapshotKindCheckpoint,
+		KeepPaused: true,
+	})
+	require.NoError(t, err)
+	h.artifacts.mu.Lock()
+	handles := append([]volumecontract.PausedVolumeHandle(nil), h.artifacts.checkpoints[0].artifact.PausedVolumes...)
+	h.artifacts.mu.Unlock()
+
+	// Mark the paused source as needing recovery while its VMM exits:
+	// ReconcileSandbox commits TerminalFailed (preserving PausedVolumes,
+	// clearing PausedForCheckpoint).
+	rec, ok := h.store.get(id1.SandboxUID)
+	require.True(t, ok)
+	rec.RecoveryRequired = true
+	require.NoError(t, h.store.Commit(context.Background(), rec))
+	h.vmm.mu.Lock()
+	h.vmm.vms[attemptKey(id1)].state = directvm.VMProcessExited
+	h.vmm.mu.Unlock()
+
+	require.NoError(t, h.coord.ReconcileSandbox(context.Background(), id1))
+	recAfterReconcile, ok := h.store.get(id1.SandboxUID)
+	require.True(t, ok)
+	assert.Equal(t, directvm.InstancePhaseTerminalFailed, recAfterReconcile.Phase)
+	assert.Empty(t, recAfterReconcile.PausedForCheckpoint)
+	assert.NotEmpty(t, recAfterReconcile.PausedVolumes)
+
+	// Follow-up Fastlet probe calls RecordTerminalFailure again on the already-
+	// terminal record, followed by CleanupTerminalFailure. PausedVolumes must
+	// remain preserved so VolumeDriver.Release is never called.
+	require.NoError(t, h.coord.RecordTerminalFailure(context.Background(), id1, "observed exited"))
+	recAfterRecord, ok := h.store.get(id1.SandboxUID)
+	require.True(t, ok)
+	assert.NotEmpty(t, recAfterRecord.PausedVolumes, "idempotent RecordTerminalFailure must preserve PausedVolumes")
+
+	require.NoError(t, h.coord.CleanupTerminalFailure(context.Background(), id1))
+	volDriver.mu.Lock()
+	assert.Empty(t, volDriver.releaseCalls, "CleanupTerminalFailure must preserve checkpoint leases after repeated RecordTerminalFailure")
+	volDriver.mu.Unlock()
+
+	require.NoError(t, h.coord.DeleteSandbox(context.Background(), id1))
+
+	// Checkpoint remains resumable with its preserved DeleteOnTermination volume.
+	h.artifacts.bootKind = directvm.BootKindCheckpoint
+	h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+	h.artifacts.pausedVolumes = handles
+	id2 := makeIdentity(id1.SandboxUID, 2, 1)
+	in2 := makeEnsureInput(id2, "ckpt:ckpt-term-idem")
+	in2.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+	sb2, err := h.coord.EnsureSandbox(context.Background(), in2)
+	require.NoError(t, err)
+	require.True(t, sb2.Observation.VerifiedRunning())
 }
 
 func TestCoordinatorCheckpointResumeIdentityMismatchCleansUpAndRecovers(t *testing.T) {

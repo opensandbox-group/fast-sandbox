@@ -65,9 +65,13 @@ func (e *VMMEngine) CheckSnapshot(_ context.Context, record directvm.InstanceRec
 	if kind == "" {
 		kind = fastletapi.SnapshotKindTemplate
 	}
-	if mode == fastletapi.SnapshotModeFull && kind != fastletapi.SnapshotKindCheckpoint &&
-		(len(record.Volumes) > 0 || len(record.Config.Desired.Volumes) > 0) {
-		return fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes", runtimecontract.ErrSnapshotUnsupported)
+	if len(record.Volumes) > 0 || len(record.Config.Desired.Volumes) > 0 {
+		if mode == fastletapi.SnapshotModeFull && kind != fastletapi.SnapshotKindCheckpoint {
+			return fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes", runtimecontract.ErrSnapshotUnsupported)
+		}
+		if kind == fastletapi.SnapshotKindCheckpoint && !input.KeepPaused {
+			return fmt.Errorf("%w: checkpoint snapshot of volume-attached sandbox requires KeepPaused=true", runtimecontract.ErrSnapshotUnsupported)
+		}
 	}
 	return nil
 }

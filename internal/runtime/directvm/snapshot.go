@@ -125,21 +125,8 @@ func (c *Coordinator) checkSnapshotEligibility(
 		return InstanceRecord{}, nil, fmt.Errorf("sandbox %s runtime is %q, not running", sandboxUID, record.Phase)
 	}
 	kind := normalizeSnapshotKind(input.Kind)
-	if hasVolumes(record) {
-		if mode == fastletapi.SnapshotModeFull && kind != fastletapi.SnapshotKindCheckpoint {
-			return InstanceRecord{}, nil, fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes",
-				runtimecontract.ErrSnapshotUnsupported)
-		}
-		if kind == fastletapi.SnapshotKindCheckpoint {
-			if c.volumeDriver == nil {
-				return InstanceRecord{}, nil, fmt.Errorf("%w: checkpoint pause of volume-attached sandbox requires a configured VolumeDriver",
-					runtimecontract.ErrRuntimeCapabilityUnavailable)
-			}
-			if len(record.Volumes) == 0 {
-				return InstanceRecord{}, nil, fmt.Errorf("%w: sandbox %s has desired volumes without active volume attachments",
-					runtimecontract.ErrInvalidConfig, sandboxUID)
-			}
-		}
+	if err := c.checkVolumeSnapshotEligibility(record, mode, kind, input.KeepPaused, sandboxUID); err != nil {
+		return InstanceRecord{}, nil, err
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
@@ -162,6 +149,38 @@ func (c *Coordinator) checkSnapshotEligibility(
 		return InstanceRecord{}, nil, err
 	}
 	return record, cutter, nil
+}
+
+func (c *Coordinator) checkVolumeSnapshotEligibility(
+	record InstanceRecord,
+	mode fastletapi.SnapshotMode,
+	kind fastletapi.SnapshotKind,
+	keepPaused bool,
+	sandboxUID string,
+) error {
+	if !hasVolumes(record) {
+		return nil
+	}
+	if mode == fastletapi.SnapshotModeFull && kind != fastletapi.SnapshotKindCheckpoint {
+		return fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes",
+			runtimecontract.ErrSnapshotUnsupported)
+	}
+	if kind != fastletapi.SnapshotKindCheckpoint {
+		return nil
+	}
+	if !keepPaused {
+		return fmt.Errorf("%w: checkpoint snapshot of volume-attached sandbox requires KeepPaused=true",
+			runtimecontract.ErrSnapshotUnsupported)
+	}
+	if c.volumeDriver == nil {
+		return fmt.Errorf("%w: checkpoint pause of volume-attached sandbox requires a configured VolumeDriver",
+			runtimecontract.ErrRuntimeCapabilityUnavailable)
+	}
+	if len(record.Volumes) == 0 {
+		return fmt.Errorf("%w: sandbox %s has desired volumes without active volume attachments",
+			runtimecontract.ErrInvalidConfig, sandboxUID)
+	}
+	return nil
 }
 
 // resolveRootfsCutter binds the RootfsCutter strictly from the owner of the
@@ -376,7 +395,7 @@ func (c *Coordinator) captureAndStage(
 		return InstanceRecord{}, BootArtifact{}, err
 	}
 
-	if kind == fastletapi.SnapshotKindCheckpoint && len(record.Volumes) > 0 {
+	if kind == fastletapi.SnapshotKindCheckpoint && input.KeepPaused && len(record.Volumes) > 0 {
 		pausedHandles, syncErr := c.syncPauseVolumes(ctx, record)
 		if syncErr != nil {
 			record.PausedVolumes = clonePausedVolumeHandles(pausedHandles)

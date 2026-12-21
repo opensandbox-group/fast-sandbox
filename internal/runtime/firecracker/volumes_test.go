@@ -1178,6 +1178,22 @@ func TestVMMEngineFullSnapshotFailsClosedOnVolumeAttachedSandbox(t *testing.T) {
 	_, err = engine.Capture(context.Background(), spec)
 	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
 	assert.Empty(t, server.recordedCalls(), "Full snapshot preflight must fail closed without pausing VMM")
+
+	// Checkpoint snapshots on volume-attached sandboxes without KeepPaused=true also fail closed.
+	err = engine.CheckSnapshot(context.Background(), directvm.InstanceRecord{
+		Volumes: spec.Volumes,
+	}, &runtimecontract.SnapshotInput{
+		Mode:       fastletapi.SnapshotModeFull,
+		Kind:       fastletapi.SnapshotKindCheckpoint,
+		KeepPaused: false,
+	})
+	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
+	spec.Kind = fastletapi.SnapshotKindCheckpoint
+	spec.TemplateName = ""
+	spec.KeepPaused = false
+	_, err = engine.Capture(context.Background(), spec)
+	require.ErrorIs(t, err, runtimecontract.ErrSnapshotUnsupported)
+	assert.Empty(t, server.recordedCalls(), "unpaused checkpoint preflight must fail closed without touching VMM")
 }
 
 func TestEnsurePausedVolumesInManifest(t *testing.T) {

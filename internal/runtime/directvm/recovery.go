@@ -758,14 +758,14 @@ func (c *Coordinator) commitExitedTerminalFailureLocked(ctx context.Context, rec
 	if message == "" {
 		message = "sandbox VMM exited during recovery"
 	}
+	if record.Phase != InstancePhaseTerminalFailed && (record.CaptureFenced || record.PausedForCheckpoint == "") {
+		record.PausedVolumes = nil
+	}
 	record.Phase = InstancePhaseTerminalFailed
 	record.FailureMessage = message
 	record.PID = 0
 	record.RecoveryRequired = false
 	record.BootRecoveryPending = false
-	if record.CaptureFenced || record.PausedForCheckpoint == "" {
-		record.PausedVolumes = nil
-	}
 	record.CaptureFenced = false
 	record.PausedForCheckpoint = ""
 	return c.store.Commit(ctx, record)
@@ -797,7 +797,7 @@ func (c *Coordinator) RecordTerminalFailure(ctx context.Context, identity fastle
 		return fmt.Errorf("%w: terminal failure target %s does not match durable attempt",
 			ErrIdentityMismatch, identity.SandboxUID)
 	}
-	if record.CaptureFenced || record.PausedForCheckpoint == "" {
+	if record.Phase != InstancePhaseTerminalFailed && (record.CaptureFenced || record.PausedForCheckpoint == "") {
 		record.PausedVolumes = nil
 	}
 	record.Phase = InstancePhaseTerminalFailed

@@ -1069,8 +1069,13 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec) 
 	if kind == "" {
 		kind = fastletapi.SnapshotKindTemplate
 	}
-	if kind != fastletapi.SnapshotKindCheckpoint && sandboxHasAnyVolumes(spec.Volumes, state) {
-		return directvm.BootArtifact{}, fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes", runtimecontract.ErrSnapshotUnsupported)
+	if sandboxHasAnyVolumes(spec.Volumes, state) {
+		if kind != fastletapi.SnapshotKindCheckpoint {
+			return directvm.BootArtifact{}, fmt.Errorf("%w: Full snapshots are not supported for volume-attached sandboxes", runtimecontract.ErrSnapshotUnsupported)
+		}
+		if !spec.KeepPaused {
+			return directvm.BootArtifact{}, fmt.Errorf("%w: checkpoint snapshot of volume-attached sandbox requires KeepPaused=true", runtimecontract.ErrSnapshotUnsupported)
+		}
 	}
 	if !isOCI && kind == fastletapi.SnapshotKindTemplate && spec.TemplateName == "" {
 		return directvm.BootArtifact{}, fmt.Errorf("%w: templateName is required for a native template snapshot", ErrInvalidConfig)
