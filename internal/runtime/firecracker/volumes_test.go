@@ -27,16 +27,17 @@ import (
 )
 
 type volumeRecordingFCServer struct {
-	mu           sync.Mutex
-	socket       string
-	state        string
-	events       []string
-	bootSources  []BootSourceRequest
-	drives       []DriveRequest
-	driveRawJSON []map[string]any
-	vsocks       []VSockRequest
-	patchStates  []string
-	failDriveIDs map[string]int
+	mu               sync.Mutex
+	socket           string
+	state            string
+	events           []string
+	bootSources      []BootSourceRequest
+	drives           []DriveRequest
+	driveRawJSON     []map[string]any
+	vsocks           []VSockRequest
+	patchStates      []string
+	failDriveIDs     map[string]int
+	failSnapshotLoad int
 }
 
 func newVolumeRecordingFCServer(t *testing.T) *volumeRecordingFCServer {
@@ -91,6 +92,10 @@ func (s *volumeRecordingFCServer) handle(w http.ResponseWriter, r *http.Request)
 		s.state = vmRunning
 		w.WriteHeader(http.StatusNoContent)
 	case "PUT /snapshot/load":
+		if s.failSnapshotLoad != 0 {
+			http.Error(w, "injected snapshot load failure", s.failSnapshotLoad)
+			return
+		}
 		s.state = vmPaused
 		w.WriteHeader(http.StatusNoContent)
 	case "PATCH /vm":
@@ -898,11 +903,67 @@ func TestVMMEngineCheckpointResumeOrderingAndThawRollback(t *testing.T) {
 		srv.mu.Unlock()
 	})
 
-	t.Run("thaw_failure_kills_restored_vmm", func(t *testing.T) {
+	t.Run("thaw_failure_kills_restored_vmm_and_is_not_before_vm_resume", func(t *testing.T) {
 		_, launcher, _, err := runCheckpointRestore(t, errors.New("FITHAW failed"))
 		require.Error(t, err)
+		assert.NotErrorIs(t, err, directvm.ErrRestoreBeforeVMResume, "post-resume thaw failure must NOT be classified as before-VM-resume")
 		require.NotEmpty(t, launcher.procs)
 		assert.True(t, launcher.procs[len(launcher.procs)-1].killed.Load(), "thaw failure must kill restored VMM process")
+	})
+
+	t.Run("snapshot_load_failure_wraps_err_restore_before_vm_resume", func(t *testing.T) {
+		stateRoot := t.TempDir()
+		srv := newVolumeRecordingFCServer(t)
+		srv.failSnapshotLoad = http.StatusInternalServerError
+		launcher := &vmmFakeLauncher{}
+
+		engine := NewVMMEngine(VMMEngineConfig{
+			Config: runtimecatalog.FirecrackerConfig{
+				BinaryPath:    "/usr/bin/firecracker",
+				StateRoot:     stateRoot,
+				DefaultVCPUs:  2,
+				DefaultMemory: "512Mi",
+			},
+			Launcher:   launcher,
+			NewClient:  func(string) *Client { return NewClient(srv.socket) },
+			WaitSocket: func(context.Context, string, time.Duration) error { return nil },
+		})
+
+		uid := "sb-ckpt-load-fail"
+		vmDir := filepath.Join(stateRoot, sandboxStateDir, uid)
+		require.NoError(t, os.MkdirAll(vmDir, 0o750))
+		diskPath := filepath.Join(vmDir, instanceRootfsName)
+		vmstatePath := filepath.Join(stateRoot, "vmstate.bin")
+		memPath := filepath.Join(stateRoot, "memory.bin")
+		for _, p := range []string{diskPath, vmstatePath, memPath} {
+			require.NoError(t, os.WriteFile(p, []byte("stub"), 0o600))
+		}
+
+		err := engine.Restore(context.Background(), directvm.VMStartSpec{
+			VM: directvm.VMRef{
+				Identity: fastletapi.SandboxIdentity{SandboxUID: uid, Namespace: "default", Name: uid, InstanceGeneration: 2, AssignmentAttempt: 1, RuntimeInstanceID: "rt-2"},
+				Dir:      vmDir,
+			},
+			Boot: directvm.BootParameters{
+				Kind:           directvm.BootKindCheckpoint,
+				VCPUCount:      2,
+				MemoryMiB:      512,
+				EngineMetadata: map[string]string{EngineMetadataPCIEnabled: engineMetaBoolTrue},
+			},
+			Disk: directvm.DiskAttachment{Path: diskPath},
+			Slot: fastletnetwork.Slot{ID: "slot-0", GuestTap: "tap0"},
+			Volumes: []directvm.VolumeAttachment{{
+				Prepared: volumecontract.PreparedVolume{
+					ClaimName:   "ws-rw",
+					HostSource:  "/var/lib/fast-sandbox/volumes/claims/default/ws-rw/disk.ext4",
+					Kind:        volumecontract.AttachmentFileBind,
+					FSUUID:      "11111111-2222-3333-4444-555555555555",
+					ReadOnly:    false,
+					VolumeEpoch: 1,
+				},
+			}},
+		}, directvm.VMStateFiles{StatePath: vmstatePath, MemoryPath: memPath})
+		require.ErrorIs(t, err, directvm.ErrRestoreBeforeVMResume)
 	})
 
 	t.Run("jailed_checkpoint_restore_stages_same_volume_path_before_snapshot_load", func(t *testing.T) {

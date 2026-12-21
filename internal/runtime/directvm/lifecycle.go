@@ -375,6 +375,7 @@ func (c *Coordinator) launchAndVerifyLocked(
 		ExpectEntrypointRestart: expectEntrypointRestart,
 	}
 	isCheckpointResume := prepared.Boot.Kind == BootKindCheckpoint && len(res.volumes) > 0
+	hasRWO := hasRWOVolume(record.Volumes)
 	var launchErr error
 	if prepared.Boot.Kind.IsRestore() {
 		launchErr = c.vmmState.Restore(ctx, startSpec, *prepared.StateFiles)
@@ -382,17 +383,22 @@ func (c *Coordinator) launchAndVerifyLocked(
 		launchErr = c.vmm.Start(ctx, startSpec)
 	}
 	if launchErr != nil {
-		// Start/Restore may have already exposed or mounted RWO volumes before
-		// killing the VMM on timeout or partial mount failure; conservatively
-		// mark RWO volumes as needing recovery on release. For checkpoint
-		// resume, roll back acquired locks cleanly to Paused via SyncPause.
-		c.rollbackPostLaunch(ctx, record, res.networkNotified, false, !isCheckpointResume, isCheckpointResume)
+		// Only roll back a checkpoint resume to Paused at the same volumeEpoch
+		// when no RWO disk could have been mutated (ROX-only restore or failure
+		// proven strictly before the VMM resumed guest vCPUs). Once RWO vCPUs
+		// may have resumed/thawed, release with NeedsRecovery=true so stale RAM
+		// from T0 can never be replayed onto a mutated T1 ext4 image.
+		preservePaused := isCheckpointResume && (!hasRWO || errors.Is(launchErr, ErrRestoreBeforeVMResume))
+		c.rollbackPostLaunch(ctx, record, res.networkNotified, false, !preservePaused, preservePaused)
 		return VMObservation{}, launchErr
 	}
 
+	// After Restore returns nil, RWO volumes have already thawed and may be
+	// written by guest processes; only ROX-only restores may roll back to Paused.
+	preservePausedAfterLaunch := isCheckpointResume && !hasRWO
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, prepared.Boot)
 	if inspectErr != nil || obs.State != VMProcessRunning || !obs.BootVerified {
-		c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, isCheckpointResume)
+		c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
 		if inspectErr != nil {
 			return VMObservation{}, fmt.Errorf("verify sandbox %s boot: %w", record.Config.Identity.SandboxUID, inspectErr)
 		}
@@ -402,7 +408,7 @@ func (c *Coordinator) launchAndVerifyLocked(
 	if c.volumeDriver != nil {
 		for _, vol := range res.volumes {
 			if err := c.volumeDriver.MarkMounted(ctx, record.Config.Identity, vol.Prepared.ClaimName); err != nil {
-				c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, isCheckpointResume)
+				c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false, preservePausedAfterLaunch)
 				return VMObservation{}, fmt.Errorf("mark volume %q mounted for sandbox %s: %w",
 					vol.Prepared.ClaimName, record.Config.Identity.SandboxUID, err)
 			}
@@ -649,18 +655,10 @@ func (c *Coordinator) DeleteSandbox(ctx context.Context, identity fastletapi.San
 	}
 	// Reconcile an active capture fence before stopping the VMM or releasing
 	// resources so a quarantined capture is either cleanly recovered/aborted
-	// (including removing unpublished staging) or blocks destructive teardown.
-	if record.CaptureFenced {
-		if c.vmmState == nil {
-			return ErrCaptureFenced
-		}
-		if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
-			return fmt.Errorf("%w: %w", ErrCaptureFenced, recErr)
-		}
-		record.CaptureFenced = false
-		if err := c.store.Commit(ctx, record); err != nil {
-			return err
-		}
+	// (including re-acquiring any SyncPause'd volume locks before resuming) or
+	// blocks destructive teardown.
+	if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
+		return err
 	}
 	if record.Phase == InstancePhaseReaping {
 		return c.teardownRecordWithOptions(ctx, &record, teardownOptions{
@@ -706,17 +704,8 @@ func (c *Coordinator) StopAndMarkReaping(ctx context.Context, identity fastletap
 	if record.Phase == InstancePhaseReaping {
 		return nil
 	}
-	if record.CaptureFenced {
-		if c.vmmState == nil {
-			return ErrCaptureFenced
-		}
-		if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
-			return fmt.Errorf("%w: %w", ErrCaptureFenced, recErr)
-		}
-		record.CaptureFenced = false
-		if err := c.store.Commit(ctx, record); err != nil {
-			return err
-		}
+	if err := c.clearCaptureFenceForTeardownLocked(ctx, &record); err != nil {
+		return err
 	}
 	if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
 		return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
@@ -972,6 +961,32 @@ func (c *Coordinator) quiesceVolumesBeforeTeardown(
 		return true
 	}
 	return false
+}
+
+func (c *Coordinator) clearCaptureFenceForTeardownLocked(ctx context.Context, record *InstanceRecord) error {
+	if !record.CaptureFenced {
+		return nil
+	}
+	if c.vmmState == nil {
+		return ErrCaptureFenced
+	}
+	// Re-acquire any volume locks released by SyncPause strictly before
+	// RecoverCapture can resume and thaw the guest VM.
+	if len(record.PausedVolumes) > 0 {
+		remaining, reattachErr := c.reattachPausedVolumes(ctx, record.Config.Identity, record.PausedVolumes)
+		record.PausedVolumes = remaining
+		if reattachErr != nil {
+			_ = c.store.Commit(ctx, *record)
+			return fmt.Errorf("%w: %w", ErrCaptureFenced, reattachErr)
+		}
+	}
+	if recErr := c.vmmState.RecoverCapture(ctx, record.Attempt); recErr != nil {
+		return fmt.Errorf("%w: %w", ErrCaptureFenced, recErr)
+	}
+	record.CaptureFenced = false
+	record.PausedForCheckpoint = ""
+	record.PausedVolumes = nil
+	return c.store.Commit(ctx, *record)
 }
 
 func (c *Coordinator) syncPauseRollbackVolumes(ctx context.Context, record InstanceRecord) error {

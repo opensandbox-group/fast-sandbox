@@ -33,6 +33,11 @@ var (
 	// ErrRestoreInfraUnqualified reports that a Full or Checkpoint restore
 	// requested guest Infra delivery without a qualified restore strategy.
 	ErrRestoreInfraUnqualified = errors.New("guest infra restore strategy is not qualified")
+	// ErrRestoreBeforeVMResume marks a Checkpoint Restore failure that occurred
+	// strictly before the VMM resumed guest vCPUs, proving attached RWO volume
+	// disks were never written and may safely roll back to Paused at the same
+	// volumeEpoch.
+	ErrRestoreBeforeVMResume = errors.New("checkpoint restore failed before resuming VM")
 )
 
 // Compile-time guarantees that Fastlet's concrete shared resource managers

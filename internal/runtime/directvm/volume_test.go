@@ -3,6 +3,7 @@ package directvm_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -1092,11 +1093,12 @@ func TestCoordinatorVolumePauseRollbackReacquiresLocksAndResumeRollbackRestoresP
 	h.artifacts.mu.Unlock()
 	require.NoError(t, h.coord.StopAndMarkReaping(context.Background(), id1))
 
-	// Same-node Resume while previous attempt is still Reaping, with injected Restore failure.
+	// Same-node Resume while previous attempt is still Reaping, with injected
+	// pre-resume Restore failure (proven before guest vCPUs resumed).
 	h.artifacts.bootKind = directvm.BootKindCheckpoint
 	h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
 	h.artifacts.pausedVolumes = handles
-	volVMM.restoreErr = errors.New("thaw timeout")
+	volVMM.restoreErr = fmt.Errorf("%w: snapshot load failed", directvm.ErrRestoreBeforeVMResume)
 
 	id2 := makeIdentity("sb-vol-rb", 2, 1)
 	in2 := makeEnsureInput(id2, "ckpt:ckpt-ok")
@@ -1105,7 +1107,7 @@ func TestCoordinatorVolumePauseRollbackReacquiresLocksAndResumeRollbackRestoresP
 	require.Error(t, err)
 
 	volDriver.mu.Lock()
-	assert.Empty(t, volDriver.releaseCalls, "failed checkpoint resume must not Release/delete volume claims")
+	assert.Empty(t, volDriver.releaseCalls, "pre-resume checkpoint failure must not Release/delete volume claims")
 	volDriver.mu.Unlock()
 
 	// Retry on next attempt must succeed cleanly.
@@ -1116,6 +1118,222 @@ func TestCoordinatorVolumePauseRollbackReacquiresLocksAndResumeRollbackRestoresP
 	sb3, err := h.coord.EnsureSandbox(context.Background(), in3)
 	require.NoError(t, err)
 	require.True(t, sb3.Observation.VerifiedRunning())
+}
+
+func TestCoordinatorCaptureFencedTeardownReacquiresVolumeLocksBeforeRecoverCapture(t *testing.T) {
+	for _, viaStopReaping := range []bool{false, true} {
+		name := "delete_sandbox"
+		if viaStopReaping {
+			name = "stop_and_mark_reaping"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := drivertest.NewFakeBlockStore()
+			driver := drivertest.NewFakeBlockDriver(store)
+			var volDriver *recordingVolumeDriver
+			var volVMM *volumeAwareVMM
+
+			h := newTestHarness(t, func(cfg *directvm.Config) {
+				volDriver = newRecordingVolumeDriver(driver, cfg.VMM.(*fakeVMM).events)
+				volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+				cfg.VMM = volVMM
+				cfg.VMMState = volVMM
+				cfg.VolumeDriver = volDriver
+			})
+
+			id := makeIdentity("sb-fence-"+name, 1, 1)
+			spec := sampleVolumeSpec("ws-fence", false, false)
+			in := makeEnsureInput(id, "tpl:pci")
+			in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+			_, err := h.coord.EnsureSandbox(context.Background(), in)
+			require.NoError(t, err)
+
+			// Force Pause rollback after SyncPause to fail during PrepareResume so
+			// record stays CaptureFenced=true with PausedVolumes retained.
+			h.artifacts.recordPublishingFn = func(_ context.Context, artifact directvm.BootArtifact) (directvm.BootArtifact, error) {
+				artifact.LocalConsumable = false
+				return artifact, nil
+			}
+			h.artifacts.publishCheckpointErr = errors.New("publish failed")
+			volDriver.mu.Lock()
+			volDriver.prepareResumeErr["ws-fence"] = errors.New("lock backend unreachable")
+			volDriver.mu.Unlock()
+
+			_, err = h.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+				SandboxID:  id.SandboxUID,
+				Identity:   &id,
+				SnapshotID: "ckpt-fence",
+				Mode:       fastletapi.SnapshotModeFull,
+				Kind:       fastletapi.SnapshotKindCheckpoint,
+				KeepPaused: true,
+			})
+			require.Error(t, err)
+
+			// While PrepareResume still fails, teardown must fail closed with
+			// ErrCaptureFenced and MUST NOT call RecoverCapture (no unlocked thaw).
+			h.events.reset()
+			if viaStopReaping {
+				err = h.coord.StopAndMarkReaping(context.Background(), id)
+			} else {
+				err = h.coord.DeleteSandbox(context.Background(), id)
+			}
+			require.ErrorIs(t, err, directvm.ErrCaptureFenced)
+			assert.Equal(t, -1, indexOfEvent(h.events.snapshot(), "vmm.RecoverCapture"),
+				"teardown must not call RecoverCapture without reacquiring volume locks")
+
+			// Once lock backend recovers, teardown reacquires volume lock BEFORE
+			// RecoverCapture, clears PausedVolumes, and releases the volume.
+			volDriver.mu.Lock()
+			delete(volDriver.prepareResumeErr, "ws-fence")
+			volDriver.mu.Unlock()
+
+			h.events.reset()
+			if viaStopReaping {
+				require.NoError(t, h.coord.StopAndMarkReaping(context.Background(), id))
+				rec, ok := h.store.get(id.SandboxUID)
+				require.True(t, ok)
+				assert.Empty(t, rec.PausedVolumes, "cleared capture fence must clear stale PausedVolumes")
+				require.NoError(t, h.coord.ReapSandbox(context.Background(), id))
+			} else {
+				require.NoError(t, h.coord.DeleteSandbox(context.Background(), id))
+			}
+
+			ev := h.events.snapshot()
+			idxReattach := indexOfEvent(ev, "volume.PrepareResume:ws-fence")
+			idxRecover := indexOfEvent(ev, "vmm.RecoverCapture")
+			idxRelease := indexOfEvent(ev, "volume.Release:ws-fence")
+			require.True(t, idxReattach >= 0 && idxReattach < idxRecover && idxRecover < idxRelease,
+				"teardown capture-fence recovery ordering violated: %v", ev)
+		})
+	}
+}
+
+func TestCoordinatorVolumePostResumeRWOCheckpointFailureFencesStaleReplay(t *testing.T) {
+	t.Run("rwo_post_resume_restore_failure_releases_with_needs_recovery_and_blocks_stale_replay", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		driver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+		var volVMM *volumeAwareVMM
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			volDriver = newRecordingVolumeDriver(driver, cfg.VMM.(*fakeVMM).events)
+			volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		id1 := makeIdentity("sb-rwo-post-thaw", 1, 1)
+		spec := sampleVolumeSpec("ws-rwo-persist", false, false)
+		in1 := makeEnsureInput(id1, "tpl:pci")
+		in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+		_, err := h.coord.EnsureSandbox(context.Background(), in1)
+		require.NoError(t, err)
+
+		_, err = h.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+			SandboxID:  id1.SandboxUID,
+			Identity:   &id1,
+			SnapshotID: "ckpt-rwo",
+			Mode:       fastletapi.SnapshotModeFull,
+			Kind:       fastletapi.SnapshotKindCheckpoint,
+			KeepPaused: true,
+		})
+		require.NoError(t, err)
+		h.artifacts.mu.Lock()
+		handles := append([]volumecontract.PausedVolumeHandle(nil), h.artifacts.checkpoints[0].artifact.PausedVolumes...)
+		h.artifacts.mu.Unlock()
+		require.NoError(t, h.coord.StopAndMarkReaping(context.Background(), id1))
+		require.NoError(t, h.coord.ReapSandbox(context.Background(), id1))
+
+		// Post-resume failure (NOT wrapped with ErrRestoreBeforeVMResume, e.g. thaw timeout).
+		h.artifacts.bootKind = directvm.BootKindCheckpoint
+		h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+		h.artifacts.pausedVolumes = handles
+		volVMM.restoreErr = errors.New("thaw timeout after guest resumed")
+
+		id2 := makeIdentity("sb-rwo-post-thaw", 2, 1)
+		in2 := makeEnsureInput(id2, "ckpt:ckpt-rwo")
+		in2.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+		_, err = h.coord.EnsureSandbox(context.Background(), in2)
+		require.Error(t, err)
+
+		// Must release with NeedsRecovery=true instead of SyncPause back to Paused.
+		volDriver.mu.Lock()
+		require.Len(t, volDriver.releaseCalls, 1)
+		assert.True(t, volDriver.releaseCalls[0].opts.NeedsRecovery)
+		assert.False(t, volDriver.releaseCalls[0].opts.DeleteOnTermination)
+		volDriver.mu.Unlock()
+
+		// Retrying the stale T0 checkpoint must fail closed rather than overlaying
+		// stale RAM onto a potentially mutated T1 disk.ext4.
+		volVMM.restoreErr = nil
+		id3 := makeIdentity("sb-rwo-post-thaw", 2, 2)
+		in3 := makeEnsureInput(id3, "ckpt:ckpt-rwo")
+		in3.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+		_, err = h.coord.EnsureSandbox(context.Background(), in3)
+		require.ErrorIs(t, err, volumecontract.ErrVolumeInUse)
+	})
+
+	t.Run("rox_only_post_resume_failure_still_preserves_paused_lease", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		driver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+		var volVMM *volumeAwareVMM
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			volDriver = newRecordingVolumeDriver(driver, cfg.VMM.(*fakeVMM).events)
+			volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		// Seed RO claim first.
+		_, err := driver.Prepare(context.Background(), makeIdentity("sb-seed-ro", 1, 1), volumecontract.VolumeRequest{
+			ClaimName: "ws-ro-only", SizeBytes: 1 << 30, ReadOnly: false, CreateIfNotExists: true, CacheType: volumecontract.CacheTypeUnsafe,
+		})
+		require.NoError(t, err)
+		require.NoError(t, driver.Release(context.Background(), makeIdentity("sb-seed-ro", 1, 1), "ws-ro-only", volumecontract.ReleaseOptions{}))
+
+		id1 := makeIdentity("sb-rox-post", 1, 1)
+		spec := sampleVolumeSpec("ws-ro-only", true, false)
+		in1 := makeEnsureInput(id1, "tpl:pci")
+		in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+		_, err = h.coord.EnsureSandbox(context.Background(), in1)
+		require.NoError(t, err)
+
+		_, err = h.coord.CreateSnapshot(context.Background(), &runtimecontract.SnapshotInput{
+			SandboxID: id1.SandboxUID, Identity: &id1, SnapshotID: "ckpt-rox", Mode: fastletapi.SnapshotModeFull, Kind: fastletapi.SnapshotKindCheckpoint, KeepPaused: true,
+		})
+		require.NoError(t, err)
+		h.artifacts.mu.Lock()
+		handles := append([]volumecontract.PausedVolumeHandle(nil), h.artifacts.checkpoints[0].artifact.PausedVolumes...)
+		h.artifacts.mu.Unlock()
+		require.NoError(t, h.coord.StopAndMarkReaping(context.Background(), id1))
+		require.NoError(t, h.coord.ReapSandbox(context.Background(), id1))
+
+		h.artifacts.bootKind = directvm.BootKindCheckpoint
+		h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/tmp/vmstate", MemoryPath: "/tmp/memory"}
+		h.artifacts.pausedVolumes = handles
+		volVMM.restoreErr = errors.New("post-resume error")
+
+		id2 := makeIdentity("sb-rox-post", 2, 1)
+		in2 := makeEnsureInput(id2, "ckpt:ckpt-rox")
+		in2.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+		_, err = h.coord.EnsureSandbox(context.Background(), in2)
+		require.Error(t, err)
+		volDriver.mu.Lock()
+		assert.Empty(t, volDriver.releaseCalls)
+		volDriver.mu.Unlock()
+
+		// ROX-only retry succeeds because disk.ext4 is read-only.
+		volVMM.restoreErr = nil
+		id3 := makeIdentity("sb-rox-post", 2, 2)
+		in3 := makeEnsureInput(id3, "ckpt:ckpt-rox")
+		in3.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{spec}
+		sb3, err := h.coord.EnsureSandbox(context.Background(), in3)
+		require.NoError(t, err)
+		require.True(t, sb3.Observation.VerifiedRunning())
+	})
 }
 
 func TestCoordinatorVolumeRootfsOnlySnapshotSucceedsAndFullSnapshotFailsClosed(t *testing.T) {

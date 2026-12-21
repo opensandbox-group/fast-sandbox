@@ -76,7 +76,14 @@ func (m *SandboxManager) tryReleasePausedSync(
 		if m.deleteWorkers[sandboxUID] == metadata {
 			delete(m.deleteWorkers, sandboxUID)
 		}
+		retry := m.deleteRetryRequested[sandboxUID] == metadata && m.sandboxes[sandboxUID] == metadata
+		if m.deleteRetryRequested[sandboxUID] == metadata {
+			delete(m.deleteRetryRequested, sandboxUID)
+		}
 		m.mu.Unlock()
+		if retry {
+			go m.asyncDelete(observability.DetachRequest(ctx), sandboxUID, metadata)
+		}
 	}()
 
 	if routeErr := m.removeRoute(ctx, metadata); routeErr != nil {

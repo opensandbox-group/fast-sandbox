@@ -74,6 +74,7 @@ func (m *SandboxManager) removeSandboxLocked(uid string) {
 		delete(m.resourceCommitments.entries, uid)
 	}
 	delete(m.sandboxes, uid)
+	delete(m.releasePausedDeletes, uid)
 	if m.reclaimHooks != nil {
 		m.reclaimHooks.ForgetSandbox(uid)
 	}

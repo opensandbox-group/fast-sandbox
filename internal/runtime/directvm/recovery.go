@@ -330,12 +330,15 @@ func (c *Coordinator) recoverInterruptedVolumeStartLocked(
 	inspectErr error,
 ) (recoveredEntry, error) {
 	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
-	isCheckpointResume := record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint
+	// A Fastlet crash during Starting on an RWO checkpoint resume may have left
+	// the guest running and writing to disk.ext4; only ROX-only checkpoint
+	// restores may safely roll back to Paused at the original volumeEpoch.
+	preservePaused := record.Prepared != nil && record.Prepared.Boot.Kind == BootKindCheckpoint && !hasRWOVolume(record.Volumes)
 	err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
 		alreadyExited:          alreadyExited,
 		quiesceVolumes:         false,
-		forceRWONeedsRecovery:  !isCheckpointResume,
-		pauseVolumesOnTeardown: isCheckpointResume,
+		forceRWONeedsRecovery:  !preservePaused,
+		pauseVolumesOnTeardown: preservePaused,
 	})
 	if err != nil {
 		if errors.Is(err, ErrExitUnconfirmed) {

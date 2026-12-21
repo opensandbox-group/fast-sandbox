@@ -610,9 +610,19 @@ func (m *SandboxManager) DeleteSandboxContext(ctx context.Context, req *fastleta
 			return &fastletapi.DeleteSandboxResponse{Admission: admission, Error: failure}, failure
 		}
 		if metadata.Phase == sandboxStateTerminating {
+			if !req.ReleasePaused {
+				// Real deletion overrides an in-flight paused-release intent so
+				// any retry runs full DeleteSandbox and releases owned volumes.
+				delete(m.releasePausedDeletes, req.Identity.SandboxUID)
+			}
 			admission := m.admissionStatusLocked()
 			m.mu.Unlock()
 			return &fastletapi.DeleteSandboxResponse{Admission: admission}, nil
+		}
+		if req.ReleasePaused {
+			m.releasePausedDeletes[req.Identity.SandboxUID] = metadata
+		} else {
+			delete(m.releasePausedDeletes, req.Identity.SandboxUID)
 		}
 		wasCreating = metadata.Phase == sandboxStateCreating || metadata.Phase == sandboxStateImagePending
 		m.cancelImageBootWorkerLocked(metadata)

@@ -404,6 +404,7 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	}
 
 	started := false
+	vmResumed := false
 	var (
 		launchedProc    Process
 		dir             string
@@ -416,6 +417,7 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 		if started {
 			return
 		}
+		resultErr = wrapPreResumeRestoreError(resultErr, vmResumed, spec)
 		pid := 0
 		if launchedProc != nil {
 			pid = launchedProc.PID()
@@ -503,6 +505,7 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	if err := configureRestoreVM(ctx, client, &spec.Slot, state.StatePath, state.MemoryPath, jailRoot != "", trackDirtyPages); err != nil {
 		return err
 	}
+	vmResumed = true
 	if _, err := resumeVM(ctx, client, e.bootTimeoutOrDefault()); err != nil {
 		return err
 	}
@@ -525,6 +528,13 @@ func (e *VMMEngine) Restore(ctx context.Context, spec directvm.VMStartSpec, stat
 	e.publishVMMetadata(logDir, spec.VM.Identity)
 	started = true
 	return nil
+}
+
+func wrapPreResumeRestoreError(err error, vmResumed bool, spec directvm.VMStartSpec) error {
+	if err == nil || vmResumed || spec.Boot.Kind != directvm.BootKindCheckpoint || len(spec.Volumes) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %w", directvm.ErrRestoreBeforeVMResume, err)
 }
 
 // Inspect probes the Firecracker API endpoint and persisted capture journal.
