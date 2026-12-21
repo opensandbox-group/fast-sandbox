@@ -27,14 +27,15 @@ import (
 //  5. Failed rollbacks keep the durable record when any resource release fails
 //     or VMM exit cannot be confirmed.
 type preparedResources struct {
-	disk            DiskAttachment
-	slot            fastletnetwork.Slot
-	slotAcquired    bool
-	networkNotified bool
-	cgroupCreated   bool
-	infraPrepared   bool
-	preparedInfra   *fastletinfra.PreparedInstance
-	volumes         []VolumeAttachment
+	disk             DiskAttachment
+	slot             fastletnetwork.Slot
+	slotAcquired     bool
+	networkNotified  bool
+	cgroupCreated    bool
+	infraPrepared    bool
+	preparedInfra    *fastletinfra.PreparedInstance
+	volumes          []VolumeAttachment
+	attemptedVolumes []fastletapi.SandboxVolumeSpec
 }
 
 func (c *Coordinator) EnsureSandbox(ctx context.Context, input *fastletapi.EnsureSandboxInput) (*runtimecontract.Sandbox, error) {
@@ -240,8 +241,12 @@ func (c *Coordinator) prepareVolumesLocked(
 		return fmt.Errorf("%w: sandbox requests volumes without a configured VolumeDriver", runtimecontract.ErrRuntimeCapabilityUnavailable)
 	}
 	res.volumes = make([]VolumeAttachment, 0, len(record.Config.Desired.Volumes))
+	res.attemptedVolumes = make([]fastletapi.SandboxVolumeSpec, 0, len(record.Config.Desired.Volumes))
 	record.Volumes = make([]volumecontract.PersistedVolumeAttachment, 0, len(record.Config.Desired.Volumes))
 	for _, spec := range record.Config.Desired.Volumes {
+		// Record every attempted claim before Prepare so pre-launch rollback
+		// still releases a lease left behind by a partially failed Prepare.
+		res.attemptedVolumes = append(res.attemptedVolumes, spec)
 		cacheType := string(apiv1alpha2.NormalizeVolumeCacheMode(apiv1alpha2.VolumeCacheMode(spec.CacheMode)))
 		preparedVol, err := c.volumeDriver.Prepare(ctx, record.Config.Identity, volumecontract.VolumeRequest{
 			ClaimName:           spec.ClaimName,
@@ -446,7 +451,7 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 	defer cancel()
 
 	var releaseErrs []error
-	if err := c.releaseVolumes(cleanupCtx, record, false, false); err != nil {
+	if err := c.releaseVolumes(cleanupCtx, record, false, res.attemptedVolumes); err != nil {
 		releaseErrs = append(releaseErrs, err)
 	}
 	if res.infraPrepared && c.infra != nil {
@@ -722,7 +727,7 @@ func (c *Coordinator) teardownRecord(
 ) error {
 	return c.teardownRecordWithOptions(ctx, record, teardownOptions{
 		alreadyExited:   alreadyExited,
-		quiesceVolumes:  !alreadyExited && (record.Phase == InstancePhaseRunning || record.Phase == InstancePhaseStarting),
+		quiesceVolumes:  !alreadyExited && (record.Phase == InstancePhaseRunning || record.Phase == InstancePhaseStarting || record.Phase == InstancePhaseTerminalFailed),
 		beforeCleanup:   beforeCleanup,
 		retainTerminal:  retainTerminal,
 		terminalMessage: terminalMessage,
@@ -780,7 +785,7 @@ func (c *Coordinator) teardownRecordWithOptions(
 
 func (c *Coordinator) releaseOwnedResources(ctx context.Context, record InstanceRecord, rwoNeedsRecovery bool) error {
 	var releaseErrs []error
-	if err := c.releaseVolumes(ctx, record, rwoNeedsRecovery, true); err != nil {
+	if err := c.releaseVolumes(ctx, record, rwoNeedsRecovery, record.Config.Desired.Volumes); err != nil {
 		releaseErrs = append(releaseErrs, err)
 	}
 	if c.infra != nil {
@@ -809,7 +814,12 @@ func (c *Coordinator) releaseOwnedResources(ctx context.Context, record Instance
 	return errors.Join(releaseErrs...)
 }
 
-func (c *Coordinator) releaseVolumes(ctx context.Context, record InstanceRecord, rwoNeedsRecovery, includeDesired bool) error {
+func (c *Coordinator) releaseVolumes(
+	ctx context.Context,
+	record InstanceRecord,
+	rwoNeedsRecovery bool,
+	extraSpecs []fastletapi.SandboxVolumeSpec,
+) error {
 	if c.volumeDriver == nil {
 		return nil
 	}
@@ -824,8 +834,8 @@ func (c *Coordinator) releaseVolumes(ctx context.Context, record InstanceRecord,
 		claimName string
 		readOnly  bool
 	}
-	seen := make(map[string]struct{}, len(record.Volumes)+len(record.Config.Desired.Volumes))
-	targets := make([]releaseTarget, 0, len(record.Volumes)+len(record.Config.Desired.Volumes))
+	seen := make(map[string]struct{}, len(record.Volumes)+len(extraSpecs))
+	targets := make([]releaseTarget, 0, len(record.Volumes)+len(extraSpecs))
 	for i := len(record.Volumes) - 1; i >= 0; i-- {
 		att := record.Volumes[i]
 		if att.ClaimName == "" {
@@ -837,18 +847,16 @@ func (c *Coordinator) releaseVolumes(ctx context.Context, record InstanceRecord,
 		seen[att.ClaimName] = struct{}{}
 		targets = append(targets, releaseTarget{claimName: att.ClaimName, readOnly: att.ReadOnly})
 	}
-	if includeDesired {
-		for i := len(record.Config.Desired.Volumes) - 1; i >= 0; i-- {
-			spec := record.Config.Desired.Volumes[i]
-			if spec.ClaimName == "" {
-				continue
-			}
-			if _, dup := seen[spec.ClaimName]; dup {
-				continue
-			}
-			seen[spec.ClaimName] = struct{}{}
-			targets = append(targets, releaseTarget{claimName: spec.ClaimName, readOnly: desiredReadOnly[spec.ClaimName]})
+	for i := len(extraSpecs) - 1; i >= 0; i-- {
+		spec := extraSpecs[i]
+		if spec.ClaimName == "" {
+			continue
 		}
+		if _, dup := seen[spec.ClaimName]; dup {
+			continue
+		}
+		seen[spec.ClaimName] = struct{}{}
+		targets = append(targets, releaseTarget{claimName: spec.ClaimName, readOnly: desiredReadOnly[spec.ClaimName]})
 	}
 
 	var releaseErrs []error
@@ -884,7 +892,7 @@ func (c *Coordinator) quiesceVolumesBeforeTeardown(
 	}
 	quiescer, ok := c.vmm.(VMMVolumeQuiescer)
 	if !ok {
-		return false
+		return record.Phase == InstancePhaseTerminalFailed
 	}
 	if err := quiescer.QuiesceVolumesForStop(ctx, record.Attempt, bootParamsForRecord(record), record.Volumes); err != nil {
 		klog.FromContext(ctx).Info("pre-stop guest volume quiesce failed; flagging RWO volumes for recovery",

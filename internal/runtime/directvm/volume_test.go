@@ -22,6 +22,8 @@ type recordingVolumeDriver struct {
 
 	mu           sync.Mutex
 	prepareErr   map[string]error
+	prepareLeak  map[string]error
+	releaseErr   map[string]error
 	releaseCalls []volumeReleaseCall
 	recoverCalls []volumecontract.PersistedVolumeAttachment
 }
@@ -33,9 +35,11 @@ type volumeReleaseCall struct {
 
 func newRecordingVolumeDriver(inner volumecontract.VolumeDriver, events *eventLog) *recordingVolumeDriver {
 	return &recordingVolumeDriver{
-		inner:      inner,
-		events:     events,
-		prepareErr: make(map[string]error),
+		inner:       inner,
+		events:      events,
+		prepareErr:  make(map[string]error),
+		prepareLeak: make(map[string]error),
+		releaseErr:  make(map[string]error),
 	}
 }
 
@@ -45,9 +49,15 @@ func (d *recordingVolumeDriver) Prepare(ctx context.Context, owner fastletapi.Sa
 	d.events.add("volume.Prepare:" + req.ClaimName)
 	d.mu.Lock()
 	injected := d.prepareErr[req.ClaimName]
+	leakErr := d.prepareLeak[req.ClaimName]
 	d.mu.Unlock()
 	if injected != nil {
 		return volumecontract.PreparedVolume{}, injected
+	}
+	if leakErr != nil {
+		// Simulate Prepare writing an owned lease before failing on a trailing fsync.
+		_, _ = d.inner.Prepare(ctx, owner, req)
+		return volumecontract.PreparedVolume{}, leakErr
 	}
 	return d.inner.Prepare(ctx, owner, req)
 }
@@ -79,7 +89,11 @@ func (d *recordingVolumeDriver) Release(ctx context.Context, owner fastletapi.Sa
 	d.events.add("volume.Release:" + claimName)
 	d.mu.Lock()
 	d.releaseCalls = append(d.releaseCalls, volumeReleaseCall{claimName: claimName, opts: opts})
+	injected := d.releaseErr[claimName]
 	d.mu.Unlock()
+	if injected != nil {
+		return injected
+	}
 	return d.inner.Release(ctx, owner, claimName, opts)
 }
 
@@ -328,8 +342,9 @@ func TestCoordinatorVolumePartialMountRollbackReleasesVolumes(t *testing.T) {
 	delete(volDriver.prepareErr, "ws-second")
 
 	volDriver.mu.Lock()
-	require.Len(t, volDriver.releaseCalls, 1)
+	require.Len(t, volDriver.releaseCalls, 2, "pre-launch rollback must release every attempted claim including the failing one")
 	assert.False(t, volDriver.releaseCalls[0].opts.NeedsRecovery, "pre-launch rollback must not flag NeedsRecovery")
+	assert.False(t, volDriver.releaseCalls[1].opts.NeedsRecovery, "pre-launch rollback must not flag NeedsRecovery")
 	volDriver.mu.Unlock()
 
 	// 2. Post-launch rollback: VMM Restore fails (e.g. partial guest mount / timeout) -> VMM stopped, cleaned up,
@@ -347,8 +362,8 @@ func TestCoordinatorVolumePartialMountRollbackReleasesVolumes(t *testing.T) {
 	assert.False(t, found, "clean rollback must forget InstanceRecord")
 
 	volDriver.mu.Lock()
-	require.Len(t, volDriver.releaseCalls, 2)
-	assert.True(t, volDriver.releaseCalls[1].opts.NeedsRecovery, "uncertain launch failure must conservatively set NeedsRecovery=true")
+	require.Len(t, volDriver.releaseCalls, 3)
+	assert.True(t, volDriver.releaseCalls[2].opts.NeedsRecovery, "uncertain launch failure must conservatively set NeedsRecovery=true")
 	volDriver.mu.Unlock()
 
 	// Immediate ROX attach must be fenced until an RWO mount recovers the volume.
@@ -589,6 +604,124 @@ func TestCoordinatorVolumeGuardRejectsBeforePrepare(t *testing.T) {
 	require.ErrorIs(t, err, runtimecontract.ErrIncompatibleArtifact)
 	assert.Equal(t, -1, indexOfEvent(h.events.snapshot(), "volume.Prepare:ws-guard"),
 		"VolumeDriver.Prepare must not run when ValidateVolumeBoot rejects the template")
+}
+
+func TestCoordinatorVolumeCleanupTerminalFailureQuiescesOrMarksDirty(t *testing.T) {
+	t.Run("unresponsive or dead VM on CleanupTerminalFailure marks RWO NeedsRecovery", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		fakeDriver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+		var volVMM *volumeAwareVMM
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+			volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		id := makeIdentity("sb-term-dead", 1, 1)
+		in := makeEnsureInput(id, "tpl:pci")
+		in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-term-dead", false, false)}
+		_, err := h.coord.EnsureSandbox(context.Background(), in)
+		require.NoError(t, err)
+
+		require.NoError(t, h.coord.RecordTerminalFailure(context.Background(), id, "VMM exited unexpectedly"))
+		volVMM.volMu.Lock()
+		volVMM.quiesceErr = errors.New("guest control unavailable: VMM exited")
+		volVMM.volMu.Unlock()
+
+		require.NoError(t, h.coord.CleanupTerminalFailure(context.Background(), id))
+
+		volDriver.mu.Lock()
+		require.Len(t, volDriver.releaseCalls, 1)
+		assert.True(t, volDriver.releaseCalls[0].opts.NeedsRecovery,
+			"CleanupTerminalFailure without confirmed clean unmount must mark RWO NeedsRecovery=true")
+		volDriver.mu.Unlock()
+
+		// Verify subsequent ROX attach is fenced until an RWO mount recovers the volume.
+		inRO := makeEnsureInput(makeIdentity("sb-term-ro", 1, 1), "tpl:pci")
+		inRO.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-term-dead", true, false)}
+		_, err = h.coord.EnsureSandbox(context.Background(), inRO)
+		require.ErrorIs(t, err, volumecontract.ErrVolumeRecoveryRequired)
+	})
+
+	t.Run("live VM on Action terminal failure quiesces cleanly", func(t *testing.T) {
+		store := drivertest.NewFakeBlockStore()
+		fakeDriver := drivertest.NewFakeBlockDriver(store)
+		var volDriver *recordingVolumeDriver
+		var volVMM *volumeAwareVMM
+
+		h := newTestHarness(t, func(cfg *directvm.Config) {
+			volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+			volVMM = &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+			cfg.VMM = volVMM
+			cfg.VMMState = volVMM
+			cfg.VolumeDriver = volDriver
+		})
+
+		id := makeIdentity("sb-term-action", 1, 1)
+		in := makeEnsureInput(id, "tpl:pci")
+		in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-term-action", false, false)}
+		_, err := h.coord.EnsureSandbox(context.Background(), in)
+		require.NoError(t, err)
+
+		require.NoError(t, h.coord.RecordTerminalFailure(context.Background(), id, "action failed"))
+		require.NoError(t, h.coord.CleanupTerminalFailure(context.Background(), id))
+
+		volVMM.volMu.Lock()
+		assert.Equal(t, 1, volVMM.quiesceInvocations)
+		volVMM.volMu.Unlock()
+		volDriver.mu.Lock()
+		require.Len(t, volDriver.releaseCalls, 1)
+		assert.False(t, volDriver.releaseCalls[0].opts.NeedsRecovery)
+		volDriver.mu.Unlock()
+	})
+}
+
+func TestCoordinatorVolumeFailedPrepareReleasesLeakedLeaseAndRetainsRecordOnReleaseFailure(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	fakeDriver := drivertest.NewFakeBlockDriver(store)
+	var volDriver *recordingVolumeDriver
+
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		volDriver = newRecordingVolumeDriver(fakeDriver, cfg.VMM.(*fakeVMM).events)
+		volVMM := &volumeAwareVMM{fakeVMM: cfg.VMM.(*fakeVMM)}
+		cfg.VMM = volVMM
+		cfg.VMMState = volVMM
+		cfg.VolumeDriver = volDriver
+	})
+
+	// 1. Prepare writes the lease then fails on trailing sync: rollbackPreLaunch must
+	// release the failing claim before forgetting the attempt so another sandbox can attach it.
+	volDriver.prepareLeak["ws-leaked"] = errors.New("trailing directory fsync failed")
+	id1 := makeIdentity("sb-leak-clean", 1, 1)
+	in1 := makeEnsureInput(id1, "tpl:pci")
+	in1.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-leaked", false, false)}
+	_, err := h.coord.EnsureSandbox(context.Background(), in1)
+	require.Error(t, err)
+	_, found := h.store.get(id1.SandboxUID)
+	assert.False(t, found, "clean rollback after releasing leaked claim should forget attempt")
+
+	delete(volDriver.prepareLeak, "ws-leaked")
+	id2 := makeIdentity("sb-reuse-after-leak", 1, 1)
+	in2 := makeEnsureInput(id2, "tpl:pci")
+	in2.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-leaked", false, false)}
+	_, err = h.coord.EnsureSandbox(context.Background(), in2)
+	require.NoError(t, err, "leaked claim lease must have been released by rollbackPreLaunch")
+	require.NoError(t, h.coord.DeleteSandbox(context.Background(), id2))
+
+	// 2. If releasing the leaked claim also fails, the durable Preparing record must be retained for recovery.
+	volDriver.prepareLeak["ws-leaked-retry"] = errors.New("trailing directory fsync failed")
+	volDriver.releaseErr["ws-leaked-retry"] = errors.New("transient storage error during release")
+	id3 := makeIdentity("sb-leak-retain", 1, 1)
+	in3 := makeEnsureInput(id3, "tpl:pci")
+	in3.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-leaked-retry", false, false)}
+	_, err = h.coord.EnsureSandbox(context.Background(), in3)
+	require.Error(t, err)
+	_, retained := h.store.get(id3.SandboxUID)
+	assert.True(t, retained, "durable Preparing record must be retained when releasing failed Prepare claim fails")
 }
 
 func indexOfEvent(events []string, target string) int {

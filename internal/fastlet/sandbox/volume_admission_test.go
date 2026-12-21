@@ -2,7 +2,9 @@ package sandbox
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,4 +129,64 @@ func TestCreateSandboxAdmitsVolumesWhenEnabledAndMapsErrors(t *testing.T) {
 			assert.Equal(t, fastletapi.CreateDispositionRejectedBeforeSideEffects, resp.Disposition)
 		})
 	}
+}
+
+func TestVolumeProbeTimeoutSingleFlightDoesNotBlockHeartbeat(t *testing.T) {
+	rt := newAdmissionRuntime()
+	backend := runtimecontract.Backend{
+		Runtime: rt,
+		Capabilities: runtimecontract.Capabilities{
+			Node: runtimecontract.NodeCapabilities{Volumes: true},
+		},
+	}
+
+	unblock := make(chan struct{})
+	var calls atomic.Int32
+	probe := func(_ context.Context) volumecontract.CapabilityReport {
+		// Deliberately ignore ctx.Done() to model an uninterruptible NFS/FUSE syscall.
+		if calls.Add(1) == 1 {
+			<-unblock
+		}
+		return volumecontract.CapabilityReport{
+			Driver: "nfs4",
+			State:  volumecontract.CapabilityReady,
+			Reason: "Ready",
+		}
+	}
+
+	mgr, err := NewSandboxManagerWithBackend(backend, rt.ProbeCapabilities, SandboxManagerConfig{
+		Capacity:      1,
+		FastletPodUID: "pod-uid-a",
+		VolumeProbe:   probe,
+	})
+	require.NoError(t, err)
+	mgr.volumeProbeTimeout = 40 * time.Millisecond
+
+	// 1. First call times out cleanly and returns Degraded without waiting for the hung syscall.
+	start := time.Now()
+	state, reason, configured, ready := mgr.VolumeStatus(t.Context())
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+	assert.True(t, configured)
+	assert.False(t, ready)
+	assert.Equal(t, string(volumecontract.CapabilityDegraded), state)
+	assert.Equal(t, "VolumeProbeTimedOut", reason)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// 2. Subsequent heartbeat while the syscall is still hung returns immediately and does not spawn a second probe.
+	fastStart := time.Now()
+	state2, reason2, configured2, ready2 := mgr.VolumeStatus(t.Context())
+	assert.Less(t, time.Since(fastStart), 20*time.Millisecond)
+	assert.True(t, configured2)
+	assert.False(t, ready2)
+	assert.Equal(t, string(volumecontract.CapabilityDegraded), state2)
+	assert.Equal(t, "VolumeProbeTimedOut", reason2)
+	assert.Equal(t, int32(1), calls.Load(), "single-flight must prevent goroutine pile-up")
+
+	// 3. Once the blocked syscall finishes, subsequent probes run normally and recover Ready.
+	close(unblock)
+	require.Eventually(t, func() bool {
+		st, _, _, ok := mgr.VolumeStatus(t.Context())
+		return ok && st == string(volumecontract.CapabilityReady)
+	}, time.Second, 10*time.Millisecond)
+	assert.GreaterOrEqual(t, calls.Load(), int32(2))
 }
