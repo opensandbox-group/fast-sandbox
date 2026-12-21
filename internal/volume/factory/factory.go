@@ -262,6 +262,7 @@ func openPOSIXDriver(ctx context.Context, cfg BackendConfig) (volumecontract.Ass
 	return posixdriver.Open(ctx, posixdriver.Config{
 		MountPath:       cfg.MountPath,
 		NodeName:        cfg.NodeName,
+		DeliveryMode:    cfg.DeliveryMode,
 		AllowRootDevice: cfg.AllowRootDevice,
 		IOEngine:        cfg.IOEngine,
 		Provision:       cfg.Provision,

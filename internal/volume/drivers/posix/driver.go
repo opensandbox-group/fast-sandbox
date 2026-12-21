@@ -17,8 +17,9 @@ import (
 
 // Config configures the built-in local POSIX VolumeDriver.
 type Config struct {
-	MountPath string
-	NodeName  string
+	MountPath    string
+	NodeName     string
+	DeliveryMode string
 	// AllowRootDevice explicitly opts into using a directory on the host root
 	// filesystem (st_dev == parent st_dev) for single-node development and CI.
 	AllowRootDevice bool
@@ -29,6 +30,8 @@ type Config struct {
 	Now       func() time.Time
 	// CheckMountIsolated overrides fsimage.CheckMountIsolated in unit tests.
 	CheckMountIsolated func(string) (bool, error)
+	// StatFS overrides fsimage.StatFSType in unit tests.
+	StatFS func(string) (int64, error)
 }
 
 // Open constructs the posix VolumeDriver together with its independent
@@ -73,20 +76,15 @@ func Open(_ context.Context, cfg Config) (volumecontract.AssembledVolumeBackend,
 }
 
 func buildMountReadyGuard(cfg Config) func() error {
-	if cfg.AllowRootDevice {
+	if cfg.AllowRootDevice && cfg.DeliveryMode != volumecatalog.DeliveryModeCSIPVC {
 		return nil
 	}
-	checkIsolated := cfg.CheckMountIsolated
-	if checkIsolated == nil {
-		checkIsolated = fsimage.CheckMountIsolated
-	}
 	return func() error {
-		isolated, err := checkIsolated(cfg.MountPath)
-		if err != nil {
-			return fmt.Errorf("%w: check mount isolation for %q: %w", volumecontract.ErrVolumeCapabilityUnavailable, cfg.MountPath, err)
-		}
-		if !isolated {
-			return fmt.Errorf("%w: volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only for dev/CI)", volumecontract.ErrVolumeCapabilityUnavailable, cfg.MountPath)
+		if _, reason, err := validateMount(cfg); err != nil {
+			if reason == "FUSEOverCSIPVCRejected" {
+				return fmt.Errorf("%w: %s: %w", volumecontract.ErrUnsupportedDriver, reason, err)
+			}
+			return fmt.Errorf("%w: %w", volumecontract.ErrVolumeCapabilityUnavailable, err)
 		}
 		return nil
 	}
@@ -97,10 +95,6 @@ func buildMountReadyGuard(cfg Config) func() error {
 // surface unhealthy readiness without crash-looping Fastlet.
 func NewProbe(cfg Config) volumecontract.ProbeFunc {
 	layout := fsimage.Layout{Root: cfg.MountPath}
-	checkIsolated := cfg.CheckMountIsolated
-	if checkIsolated == nil {
-		checkIsolated = fsimage.CheckMountIsolated
-	}
 	return func(ctx context.Context) volumecontract.CapabilityReport {
 		report := volumecontract.CapabilityReport{
 			Driver: volumecatalog.DriverKindPOSIX,
@@ -113,33 +107,12 @@ func NewProbe(cfg Config) volumecontract.ProbeFunc {
 				return report
 			}
 		}
-		info, err := os.Stat(cfg.MountPath)
+		state, reason, err := validateMount(cfg)
 		if err != nil {
-			report.State = volumecontract.CapabilityDegraded
-			report.Reason = "MountPathUnavailable"
+			report.State = state
+			report.Reason = reason
 			report.Message = err.Error()
 			return report
-		}
-		if !info.IsDir() {
-			report.State = volumecontract.CapabilityDegraded
-			report.Reason = "MountPathNotDirectory"
-			report.Message = fmt.Sprintf("volume mount path %q is not a directory", cfg.MountPath)
-			return report
-		}
-		if !cfg.AllowRootDevice {
-			isolated, isoErr := checkIsolated(cfg.MountPath)
-			if isoErr != nil {
-				report.State = volumecontract.CapabilityDegraded
-				report.Reason = "MountIsolationCheckFailed"
-				report.Message = isoErr.Error()
-				return report
-			}
-			if !isolated {
-				report.State = volumecontract.CapabilityDegraded
-				report.Reason = "MountPointNotIsolated"
-				report.Message = fmt.Sprintf("volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only for dev/CI)", cfg.MountPath)
-				return report
-			}
 		}
 		if err := fsimage.ProbeWriteFdatasync(layout); err != nil {
 			report.State = volumecontract.CapabilityDegraded
@@ -151,4 +124,39 @@ func NewProbe(cfg Config) volumecontract.ProbeFunc {
 		report.Reason = "Ready"
 		return report
 	}
+}
+
+func validateMount(cfg Config) (volumecontract.CapabilityState, string, error) {
+	info, err := os.Stat(cfg.MountPath)
+	if err != nil {
+		return volumecontract.CapabilityDegraded, "MountPathUnavailable", err
+	}
+	if !info.IsDir() {
+		return volumecontract.CapabilityDegraded, "MountPathNotDirectory", fmt.Errorf("volume mount path %q is not a directory", cfg.MountPath)
+	}
+	if cfg.DeliveryMode == volumecatalog.DeliveryModeCSIPVC {
+		statFS := cfg.StatFS
+		if statFS == nil {
+			statFS = fsimage.StatFSType
+		}
+		if fsType, statErr := statFS(cfg.MountPath); statErr == nil && fsType == volumecatalog.FUSESuperMagic {
+			return volumecontract.CapabilityUnsupported, "FUSEOverCSIPVCRejected", fmt.Errorf("FUSE filesystem (0x%x) at %q cannot use deliveryMode=%q (mount via host systemd + hostPath instead)", fsType, cfg.MountPath, cfg.DeliveryMode)
+		} else if statErr != nil {
+			return volumecontract.CapabilityDegraded, "StatFSFailed", statErr
+		}
+	}
+	if !cfg.AllowRootDevice {
+		checkIsolated := cfg.CheckMountIsolated
+		if checkIsolated == nil {
+			checkIsolated = fsimage.CheckMountIsolated
+		}
+		isolated, isoErr := checkIsolated(cfg.MountPath)
+		if isoErr != nil {
+			return volumecontract.CapabilityDegraded, "MountIsolationCheckFailed", fmt.Errorf("check mount isolation for %q: %w", cfg.MountPath, isoErr)
+		}
+		if !isolated {
+			return volumecontract.CapabilityDegraded, "MountPointNotIsolated", fmt.Errorf("volume mount path %q shares st_dev with its parent directory (set allowRootDevice=true only for dev/CI)", cfg.MountPath)
+		}
+	}
+	return volumecontract.CapabilityReady, "", nil
 }

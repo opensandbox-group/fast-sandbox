@@ -124,6 +124,115 @@ func TestCheckVolumeStoreMount(t *testing.T) {
 		assert.True(t, closed)
 	})
 
+	t.Run("rejects unmounted host subdir bind-mount on driver auto without writing seeds", func(t *testing.T) {
+		mountPath := t.TempDir()
+		miPath := filepath.Join(t.TempDir(), "mountinfo")
+		miLine := "100 50 259:1 /var/lib/fast-sandbox/volumes " + mountPath + " rw,relatime shared:1 - ext4 /dev/nvme0n1p1 rw\n"
+		require.NoError(t, os.WriteFile(miPath, []byte(miLine), 0o600))
+
+		openCalled := false
+		report := CheckVolumeStoreMount(ctx, VolumeStoreConfig{
+			MountPath:       mountPath,
+			Driver:          "auto",
+			AllowRootDevice: false,
+		}, VolumeStoreDeps{
+			MountInfoPath:      miPath,
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
+			StatFS:             func(string) (int64, error) { return 0xEF53, nil },
+			OpenBackend: func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+				openCalled = true
+				return volumecontract.AssembledVolumeBackend{}, volumecontract.CapabilityReport{}, nil
+			},
+		})
+		assert.False(t, report.Ready)
+		assert.Equal(t, "MountPointNotIsolated", report.Reason)
+		assert.False(t, openCalled)
+		_, statErr := os.Stat(filepath.Join(mountPath, ".seeds"))
+		assert.True(t, errors.Is(statErr, os.ErrNotExist))
+	})
+
+	t.Run("allows specialized nfs4 subpath bind-mount when driver auto", func(t *testing.T) {
+		mountPath := t.TempDir()
+		miPath := filepath.Join(t.TempDir(), "mountinfo")
+		miLine := "100 50 0:55 /subpath " + mountPath + " rw,relatime shared:1 - nfs4 nas:/export rw,vers=4.1\n"
+		require.NoError(t, os.WriteFile(miPath, []byte(miLine), 0o600))
+
+		report := CheckVolumeStoreMount(ctx, VolumeStoreConfig{
+			MountPath:       mountPath,
+			Driver:          "auto",
+			AllowRootDevice: false,
+		}, VolumeStoreDeps{
+			MountInfoPath:      miPath,
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
+			StatFS:             func(string) (int64, error) { return volumecatalog.NFSSuperMagic, nil },
+			OpenBackend: func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+				drv := drivertest.NewFakeBlockDriver(nil)
+				return drv.Assembled(), volumecontract.CapabilityReport{Driver: volumecatalog.DriverKindNFS4, State: volumecontract.CapabilityReady, Reason: "Ready"}, nil
+			},
+		})
+		assert.True(t, report.Ready)
+		assert.Equal(t, volumecatalog.DriverKindNFS4, report.Driver)
+	})
+
+	t.Run("rejects driver auto posix fallback sharing st_dev with stateRoot", func(t *testing.T) {
+		dir := t.TempDir()
+		mountPath := filepath.Join(dir, "volumes")
+		stateRoot := filepath.Join(dir, "state")
+		require.NoError(t, os.MkdirAll(mountPath, 0o755))
+		require.NoError(t, os.MkdirAll(stateRoot, 0o755))
+		miPath := filepath.Join(t.TempDir(), "mountinfo")
+		miLine := "100 50 259:1 / " + mountPath + " rw,relatime shared:1 - ext4 /dev/nvme0n1p1 rw\n"
+		require.NoError(t, os.WriteFile(miPath, []byte(miLine), 0o600))
+
+		report := CheckVolumeStoreMount(ctx, VolumeStoreConfig{
+			MountPath:       mountPath,
+			StateRoot:       stateRoot,
+			Driver:          "auto",
+			AllowRootDevice: false,
+		}, VolumeStoreDeps{
+			MountInfoPath:      miPath,
+			CheckMountIsolated: func(string) (bool, error) { return true, nil },
+			StatFS:             func(string) (int64, error) { return 0xEF53, nil },
+		})
+		assert.False(t, report.Ready)
+		assert.Equal(t, "MountPointNotIsolated", report.Reason)
+	})
+
+	t.Run("uses openFailureReason defaults when openBackend returns bare error", func(t *testing.T) {
+		report := CheckVolumeStoreMount(ctx, VolumeStoreConfig{
+			MountPath:       t.TempDir(),
+			Driver:          "posix",
+			AllowRootDevice: true,
+		}, VolumeStoreDeps{
+			StatFS: func(string) (int64, error) { return 0x58465342, nil },
+			OpenBackend: func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+				return volumecontract.AssembledVolumeBackend{}, volumecontract.CapabilityReport{}, errors.New("boom")
+			},
+		})
+		assert.False(t, report.Ready)
+		assert.Equal(t, "VolumeBackendOpenFailed", report.Reason)
+		assert.Equal(t, "boom", report.Message)
+	})
+
+	t.Run("runs unmocked CheckVolumeStoreMount through real factory and Store.EnsureSeeds", func(t *testing.T) {
+		binDir := t.TempDir()
+		fakeMkfs := filepath.Join(binDir, "mkfs.ext4")
+		require.NoError(t, os.WriteFile(fakeMkfs, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		mountPath := t.TempDir()
+		report := CheckVolumeStoreMount(ctx, VolumeStoreConfig{
+			MountPath:       mountPath,
+			Driver:          "posix",
+			AllowRootDevice: true,
+			SeedSizes:       []int64{4 << 20},
+		}, VolumeStoreDeps{})
+		assert.True(t, report.Ready, "expected ready: %+v", report)
+		assert.Equal(t, volumecatalog.DriverKindPOSIX, report.Driver)
+		_, err := os.Stat(filepath.Join(mountPath, ".seeds", "ext4-4Mi.seed"))
+		require.NoError(t, err)
+	})
+
 	t.Run("fails readiness when EnsureSeeds returns error", func(t *testing.T) {
 		seedDrv := &fakeSeedDriver{
 			FakeBlockDriver: drivertest.NewFakeBlockDriver(nil),
@@ -240,4 +349,46 @@ func TestReconcilerLeavesVolumeStoreLabelUntouchedWhenUnconfigured(t *testing.T)
 	reconciler := NewNodeReconciler(client, "node-1")
 	require.NoError(t, reconciler.Apply(context.Background(), readyReport(), "T2", "", ""))
 	assert.Equal(t, "true", client.node.Labels[LabelVolumeStoreReady])
+}
+
+func TestManagerWithdrawsVolumeStoreLabelWhenUnconfiguredByHotReload(t *testing.T) {
+	assetsDir := filepath.Join(t.TempDir(), "fc")
+	require.NoError(t, os.MkdirAll(assetsDir, 0o755))
+	fake, _ := healthyProbes(t)
+	client := &fakeNodeClient{node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}}
+
+	manager := NewManager(ManagerConfig{
+		NodeName: "node-1",
+		Client:   client,
+		Check:    CheckConfig{StateRoot: t.TempDir(), AssetsDir: assetsDir},
+		Assets:   &AssetConfig{Dir: assetsDir, ReleaseBase: "http://127.0.0.1:1", VerifyBinary: func(string) error { return nil }},
+		Probes:   fake.probes(assetsDir),
+		VolumeStore: &VolumeStoreConfig{
+			MountPath:       t.TempDir(),
+			Driver:          "posix",
+			AllowRootDevice: true,
+		},
+		VolumeStoreDeps: VolumeStoreDeps{
+			StatFS: func(string) (int64, error) { return 0x58465342, nil },
+			OpenBackend: func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, volumecontract.CapabilityReport, error) {
+				drv := drivertest.NewFakeBlockDriver(nil)
+				return drv.Assembled(), volumecontract.CapabilityReport{
+					Driver: volumecatalog.DriverKindPOSIX,
+					State:  volumecontract.CapabilityReady,
+					Reason: "Ready",
+				}, nil
+			},
+		},
+	})
+
+	require.True(t, manager.pass(context.Background()))
+	assert.Equal(t, "true", client.node.Labels[LabelVolumeStoreReady])
+
+	// Hot-reload disables volumeStore -> withdraw label without touching firecracker-node.
+	manager.current.VolumeStore = nil
+	require.True(t, manager.pass(context.Background()))
+	_, exists := client.node.Labels[LabelVolumeStoreReady]
+	assert.False(t, exists, "volume-store-ready must be withdrawn when hot-reload clears mountPath")
+	assert.Equal(t, "true", client.node.Labels[LabelFirecrackerNode])
+	assert.False(t, manager.VolumeStoreSnapshot().Configured)
 }
