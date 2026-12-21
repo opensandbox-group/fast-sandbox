@@ -420,3 +420,140 @@ func TestJanitorRunVolumeSweepSingleFlightAndShutdownJoin(t *testing.T) {
 	require.NoError(t, volRec.Close())
 	assert.True(t, closed.Load())
 }
+
+type fakeAutoReconcilerDriver struct {
+	kind  volumecontract.DriverKind
+	calls *atomic.Int32
+}
+
+func (f *fakeAutoReconcilerDriver) Name() volumecontract.DriverKind { return f.kind }
+func (f *fakeAutoReconcilerDriver) Prepare(context.Context, fastletapi.SandboxIdentity, volumecontract.VolumeRequest) (volumecontract.PreparedVolume, error) {
+	return volumecontract.PreparedVolume{}, nil
+}
+func (f *fakeAutoReconcilerDriver) MarkMounted(context.Context, fastletapi.SandboxIdentity, string) error {
+	return nil
+}
+func (f *fakeAutoReconcilerDriver) SyncPause(context.Context, fastletapi.SandboxIdentity, string) (volumecontract.PausedVolumeHandle, error) {
+	return volumecontract.PausedVolumeHandle{}, nil
+}
+func (f *fakeAutoReconcilerDriver) PrepareResume(context.Context, fastletapi.SandboxIdentity, volumecontract.PausedVolumeHandle) (volumecontract.PreparedVolume, error) {
+	return volumecontract.PreparedVolume{}, nil
+}
+func (f *fakeAutoReconcilerDriver) Recover(context.Context, fastletapi.SandboxIdentity, volumecontract.PersistedVolumeAttachment) (volumecontract.PreparedVolume, error) {
+	return volumecontract.PreparedVolume{}, nil
+}
+func (f *fakeAutoReconcilerDriver) Release(context.Context, fastletapi.SandboxIdentity, string, volumecontract.ReleaseOptions) error {
+	return nil
+}
+func (f *fakeAutoReconcilerDriver) ReconcileClaim(context.Context, volumecontract.VolumeClaimReconcileRequest, volumecontract.SandboxLivenessFunc) (volumecontract.VolumeClaimReconcileResult, error) {
+	f.calls.Add(1)
+	return volumecontract.VolumeClaimReconcileResult{}, nil
+}
+func (f *fakeAutoReconcilerDriver) ReconcileOrphans(context.Context, volumecontract.SandboxLivenessFunc) error {
+	f.calls.Add(1)
+	return nil
+}
+
+func TestVolumeReconcilerAutoDriverDoesNotCacheDegradedAndReResolvesOnMountChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	var currentFS atomic.Int64
+	currentFS.Store(0xEF53) // host ext4 before shared mount arrives
+
+	var posixOpens, posixCloses, posixCalls atomic.Int32
+	var juiceOpens, juiceCloses, juiceCalls atomic.Int32
+	var nfsOpens, nfsCalls atomic.Int32
+
+	cat, err := volumecatalog.New(
+		volumecatalog.DriverDefinition{
+			Kind:     volumecatalog.DriverKindJuiceFS,
+			Priority: volumecatalog.DefaultPrioritySpecialized,
+			MatchAuto: func(_ context.Context, _ volumecatalog.ProbeInput) (bool, error) {
+				return currentFS.Load() == volumecatalog.FUSESuperMagic, nil
+			},
+		},
+		volumecatalog.DriverDefinition{
+			Kind:     volumecatalog.DriverKindNFS4,
+			Priority: volumecatalog.DefaultPrioritySpecialized,
+			MatchAuto: func(_ context.Context, _ volumecatalog.ProbeInput) (bool, error) {
+				return currentFS.Load() == volumecatalog.NFSSuperMagic, nil
+			},
+		},
+		volumecatalog.DriverDefinition{
+			Kind:     volumecatalog.DriverKindPOSIX,
+			Priority: volumecatalog.DefaultPriorityPOSIXFallback,
+			MatchAuto: func(_ context.Context, _ volumecatalog.ProbeInput) (bool, error) {
+				return currentFS.Load() == 0xEF53, nil
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	fac := volumefactory.New(cat)
+	require.NoError(t, fac.RegisterOpener(volumecatalog.DriverKindPOSIX, func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		posixOpens.Add(1)
+		return volumecontract.AssembledVolumeBackend{
+			Driver: &fakeAutoReconcilerDriver{kind: volumecatalog.DriverKindPOSIX, calls: &posixCalls},
+			Probe: func(context.Context) volumecontract.CapabilityReport {
+				return volumecontract.CapabilityReport{
+					Driver:  volumecatalog.DriverKindPOSIX,
+					State:   volumecontract.CapabilityDegraded,
+					Reason:  "MountPointNotIsolated",
+					Message: "host root fs before shared mount arrives",
+				}
+			},
+			Close: func() error { posixCloses.Add(1); return nil },
+		}, nil
+	}))
+	require.NoError(t, fac.RegisterOpener(volumecatalog.DriverKindJuiceFS, func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		juiceOpens.Add(1)
+		return volumecontract.AssembledVolumeBackend{
+			Driver: &fakeAutoReconcilerDriver{kind: volumecatalog.DriverKindJuiceFS, calls: &juiceCalls},
+			Probe: func(context.Context) volumecontract.CapabilityReport {
+				return volumecontract.CapabilityReport{Driver: volumecatalog.DriverKindJuiceFS, State: volumecontract.CapabilityReady}
+			},
+			Close: func() error { juiceCloses.Add(1); return nil },
+		}, nil
+	}))
+	require.NoError(t, fac.RegisterOpener(volumecatalog.DriverKindNFS4, func(context.Context, volumefactory.BackendConfig) (volumecontract.AssembledVolumeBackend, error) {
+		nfsOpens.Add(1)
+		return volumecontract.AssembledVolumeBackend{
+			Driver: &fakeAutoReconcilerDriver{kind: volumecatalog.DriverKindNFS4, calls: &nfsCalls},
+			Probe: func(context.Context) volumecontract.CapabilityReport {
+				return volumecontract.CapabilityReport{Driver: volumecatalog.DriverKindNFS4, State: volumecontract.CapabilityReady}
+			},
+			Close: func() error { return nil },
+		}, nil
+	}))
+
+	rec := NewVolumeReconciler(newJanitorFakeClient(t), fac, VolumeReconcilerConfig{
+		Driver:    volumecontract.DriverKindAuto,
+		MountPath: root,
+		NodeName:  "node-a",
+	})
+	rec.statFS = func(string) (int64, error) { return currentFS.Load(), nil }
+	t.Cleanup(func() { require.NoError(t, rec.Close()) })
+
+	// 1. Before JuiceFS mounts, degraded posix must NOT be cached and must be closed.
+	err = rec.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{Namespace: "tenant-a", ClaimName: "vol-1"})
+	require.ErrorIs(t, err, volumecontract.ErrVolumeCapabilityUnavailable)
+	assert.Equal(t, int32(1), posixOpens.Load())
+	assert.Equal(t, int32(1), posixCloses.Load())
+	assert.Equal(t, int32(0), posixCalls.Load())
+
+	// 2. JuiceFS mount arrives -> auto-detection resolves and caches juicefs driver.
+	currentFS.Store(volumecatalog.FUSESuperMagic)
+	require.NoError(t, rec.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{Namespace: "tenant-a", ClaimName: "vol-1"}))
+	require.NoError(t, rec.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{Namespace: "tenant-a", ClaimName: "vol-2"}))
+	assert.Equal(t, int32(1), juiceOpens.Load(), "ready auto driver should be cached while fsType is unchanged")
+	assert.Equal(t, int32(2), juiceCalls.Load())
+	assert.Equal(t, int32(0), posixCalls.Load())
+
+	// 3. Mount filesystem type changes -> old juicefs driver is closed and re-resolved to nfs4.
+	currentFS.Store(volumecatalog.NFSSuperMagic)
+	require.NoError(t, rec.ReconcileVolume(ctx, nodecleanup.ReconcileVolumeRequest{Namespace: "tenant-a", ClaimName: "vol-3"}))
+	assert.Equal(t, int32(1), juiceCloses.Load())
+	assert.Equal(t, int32(1), nfsOpens.Load())
+	assert.Equal(t, int32(1), nfsCalls.Load())
+}
