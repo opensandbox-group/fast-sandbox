@@ -92,6 +92,28 @@ func TestOpenVolumeBackendAutoDispatchesSpecializedDriverByStatFS(t *testing.T) 
 	}
 }
 
+func TestOpenVolumeBackendRealSpecializedOpeners(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []volumecontract.DriverKind{
+		volumecatalog.DriverKindNFS4,
+		volumecatalog.DriverKindJuiceFS,
+		volumecatalog.DriverKindCephFS,
+	} {
+		t.Run("real-opener/"+string(kind), func(t *testing.T) {
+			f := New(volumecatalog.Builtin())
+			assembled, report, err := f.OpenVolumeBackend(ctx, BackendConfig{
+				Driver:    kind,
+				MountPath: t.TempDir(),
+			})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, assembled.Close()) }()
+			assert.Equal(t, kind, assembled.Driver.Name())
+			assert.Equal(t, kind, report.Driver)
+			assert.Equal(t, volumecontract.CapabilityDegraded, report.State)
+		})
+	}
+}
+
 func TestOpenVolumeBackendRejectsAnyFUSEOverCSIPVC(t *testing.T) {
 	ctx := context.Background()
 	for _, driver := range []volumecontract.DriverKind{volumecontract.DriverKindAuto, volumecatalog.DriverKindPOSIX, volumecatalog.DriverKindJuiceFS} {

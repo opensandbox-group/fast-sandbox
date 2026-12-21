@@ -119,6 +119,37 @@ func TestPOSIXProbeChecksIsolationAndWriteFdatasync(t *testing.T) {
 		assert.Equal(t, "ProbeWriteFailed", report.Reason)
 	})
 
+	t.Run("rejects csi-pvc with FUSE_SUPER_MAGIC in Probe and Prepare", func(t *testing.T) {
+		mountPath := t.TempDir()
+		cfg := Config{
+			MountPath:       mountPath,
+			DeliveryMode:    volumecatalog.DeliveryModeCSIPVC,
+			AllowRootDevice: true,
+			StatFS:          func(string) (int64, error) { return volumecatalog.FUSESuperMagic, nil },
+		}
+		probe := NewProbe(cfg)
+		report := probe(ctx)
+		assert.Equal(t, volumecontract.CapabilityUnsupported, report.State)
+		assert.Equal(t, "FUSEOverCSIPVCRejected", report.Reason)
+
+		backend, err := Open(ctx, cfg)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, backend.Close()) }()
+		_, err = backend.Driver.Prepare(ctx, fastletapi.SandboxIdentity{
+			SandboxUID:         "sbx-fuse-csi",
+			Namespace:          "default",
+			Name:               "fuse-csi",
+			InstanceGeneration: 1,
+			AssignmentAttempt:  1,
+		}, volumecontract.VolumeRequest{
+			ClaimName:         "fuse-claim",
+			SizeBytes:         4 << 20,
+			CreateIfNotExists: true,
+		})
+		require.ErrorIs(t, err, volumecontract.ErrUnsupportedDriver)
+		assert.Contains(t, err.Error(), "FUSEOverCSIPVCRejected")
+	})
+
 	t.Run("degraded when context is already canceled", func(t *testing.T) {
 		canceledCtx, cancel := context.WithCancel(ctx)
 		cancel()

@@ -12,6 +12,7 @@ const DefaultMountInfoPath = "/proc/self/mountinfo"
 
 // MountInfoEntry captures the parsed fields of a single /proc/self/mountinfo line.
 type MountInfoEntry struct {
+	Root         string
 	MountPoint   string
 	MountOptions []string
 	FSType       string
@@ -72,6 +73,7 @@ func ParseMountInfo(content string) []MountInfoEntry {
 			continue
 		}
 		entries = append(entries, MountInfoEntry{
+			Root:         filepath.Clean(unescapeMountInfoPath(left[3])),
 			MountPoint:   filepath.Clean(unescapeMountInfoPath(left[4])),
 			MountOptions: splitOptions(left[5]),
 			FSType:       right[0],
@@ -85,15 +87,24 @@ func ParseMountInfo(content string) []MountInfoEntry {
 // FindMountInfo returns the longest-prefix mountinfo entry covering mountPath.
 // When multiple entries share the same MountPoint (stacked mounts), the last
 // matching entry wins, matching Linux mount table visibility.
+// When reading the live system mountinfo (DefaultMountInfoPath), mountPath is
+// resolved with filepath.EvalSymlinks (falling back to the original path) so
+// symlinked paths match canonical kernel mountinfo entries.
 func FindMountInfo(mountPath, mountInfoPath string) (MountInfoEntry, bool, error) {
 	if mountInfoPath == "" {
 		mountInfoPath = DefaultMountInfoPath
+	}
+	target := mountPath
+	if mountInfoPath == DefaultMountInfoPath {
+		if resolved, err := filepath.EvalSymlinks(mountPath); err == nil {
+			target = resolved
+		}
 	}
 	data, err := os.ReadFile(mountInfoPath) //nolint:gosec // configured mountinfo path
 	if err != nil {
 		return MountInfoEntry{}, false, fmt.Errorf("read mountinfo %q: %w", mountInfoPath, err)
 	}
-	return MatchMountInfo(mountPath, ParseMountInfo(string(data)))
+	return MatchMountInfo(target, ParseMountInfo(string(data)))
 }
 
 // MatchMountInfo selects the entry with the longest path-boundary-aware prefix

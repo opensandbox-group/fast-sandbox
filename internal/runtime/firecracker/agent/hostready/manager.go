@@ -182,14 +182,26 @@ func (m *Manager) pass(ctx context.Context) bool {
 	var volumeStoreReady *bool
 	volumeStoreHealthy := true
 	if m.current.VolumeStore != nil && m.current.VolumeStore.MountPath != "" {
-		volumeStoreReport = CheckVolumeStoreMount(ctx, *m.current.VolumeStore, m.config.VolumeStoreDeps)
+		vsCfg := *m.current.VolumeStore
+		if vsCfg.StateRoot == "" {
+			vsCfg.StateRoot = m.current.Check.StateRoot
+		}
+		volumeStoreReport = CheckVolumeStoreMount(ctx, vsCfg, m.config.VolumeStoreDeps)
 		volumeStoreHealthy = volumeStoreReport.Ready
 		readyVal := volumeStoreReport.Ready
 		volumeStoreReady = &readyVal
 		if volumeStoreReport.Ready {
-			klog.InfoS("volume store readiness check passed", "driver", volumeStoreReport.Driver, "mountPath", m.current.VolumeStore.MountPath)
+			klog.InfoS("volume store readiness check passed", "driver", volumeStoreReport.Driver, "mountPath", vsCfg.MountPath)
 		} else {
 			klog.Warningf("volume store readiness check degraded: driver=%s reason=%s message=%s", volumeStoreReport.Driver, volumeStoreReport.Reason, volumeStoreReport.Message)
+		}
+	} else {
+		m.mu.RLock()
+		wasConfigured := m.lastVolumeStore.Configured
+		m.mu.RUnlock()
+		if wasConfigured {
+			readyVal := false
+			volumeStoreReady = &readyVal
 		}
 	}
 
