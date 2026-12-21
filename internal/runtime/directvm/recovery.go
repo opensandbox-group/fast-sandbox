@@ -2,6 +2,7 @@ package directvm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -158,6 +159,16 @@ func (c *Coordinator) recoverActiveLocked(
 ) (recoveredEntry, error) {
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, bootParamsForRecord(record))
 
+	// A Starting record with attached volumes crashed before drive attachment,
+	// MountVolumes, and MarkMounted were confirmed. Never promote it to Running
+	// on VMM liveness alone (which could adopt a Golden restore without volumes
+	// or strand a RootfsOnly guest at the fsb.vol_init=1 barrier): tear it down
+	// conservatively with NeedsRecovery=true for RWO volumes so the Controller
+	// can recreate cleanly.
+	if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+		return c.recoverInterruptedVolumeStartLocked(ctx, record, obs, inspectErr)
+	}
+
 	// Preserve an intentional checkpoint pause across same-Pod Fastlet
 	// restarts only when a durable, generation-fenced recovery handle exists
 	// for that checkpoint. Fail closed on handle lookup errors; if the crash
@@ -300,7 +311,31 @@ func (c *Coordinator) adoptIntentionalCheckpointPauseLocked(
 	}, nil
 }
 
+func (c *Coordinator) recoverInterruptedVolumeStartLocked(
+	ctx context.Context,
+	record InstanceRecord,
+	obs VMObservation,
+	inspectErr error,
+) (recoveredEntry, error) {
+	alreadyExited := inspectErr == nil && obs.State == VMProcessExited
+	err := c.teardownRecordWithOptions(ctx, &record, teardownOptions{
+		alreadyExited:         alreadyExited,
+		quiesceVolumes:        false,
+		forceRWONeedsRecovery: true,
+	})
+	if err != nil {
+		if errors.Is(err, ErrExitUnconfirmed) {
+			return c.holdFencedAttemptLocked(ctx, record, obs, err)
+		}
+		return recoveredEntry{}, err
+	}
+	return recoveredEntry{}, nil
+}
+
 func isAdoptableRunning(record InstanceRecord, obs VMObservation, inspectErr error) bool {
+	if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+		return false
+	}
 	return inspectErr == nil && obs.State == VMProcessRunning && obs.BootVerified &&
 		!obs.CaptureInFlight && !record.RecoveryRequired && !record.BootRecoveryPending && !record.CaptureFenced
 }
@@ -556,6 +591,10 @@ func (c *Coordinator) finalizeReconciledSandboxLocked(
 	case VMProcessRunning:
 		if !obs.BootVerified || obs.CaptureInFlight {
 			return fmt.Errorf("%w: sandbox %s boot not yet verified", ErrRecoveryRequired, identity.SandboxUID)
+		}
+		if record.Phase == InstancePhaseStarting && hasVolumes(record) {
+			return fmt.Errorf("%w: sandbox %s interrupted volume start cannot be promoted to running",
+				ErrRecoveryRequired, identity.SandboxUID)
 		}
 		if _, err := c.restoreProtectionLocked(ctx, &record); err != nil {
 			return err

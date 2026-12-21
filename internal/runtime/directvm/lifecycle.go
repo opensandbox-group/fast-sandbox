@@ -343,13 +343,16 @@ func (c *Coordinator) launchAndVerifyLocked(
 		launchErr = c.vmm.Start(ctx, startSpec)
 	}
 	if launchErr != nil {
-		c.rollbackPostLaunch(ctx, record, res.networkNotified, false)
+		// Start/Restore may have already exposed or mounted RWO volumes before
+		// killing the VMM on timeout or partial mount failure; conservatively
+		// mark RWO volumes as needing recovery on release.
+		c.rollbackPostLaunch(ctx, record, res.networkNotified, false, true)
 		return VMObservation{}, launchErr
 	}
 
 	obs, inspectErr := c.vmm.Inspect(ctx, record.Attempt, prepared.Boot)
 	if inspectErr != nil || obs.State != VMProcessRunning || !obs.BootVerified {
-		c.rollbackPostLaunch(ctx, record, res.networkNotified, true)
+		c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false)
 		if inspectErr != nil {
 			return VMObservation{}, fmt.Errorf("verify sandbox %s boot: %w", record.Config.Identity.SandboxUID, inspectErr)
 		}
@@ -359,7 +362,7 @@ func (c *Coordinator) launchAndVerifyLocked(
 	if c.volumeDriver != nil {
 		for _, vol := range res.volumes {
 			if err := c.volumeDriver.MarkMounted(ctx, record.Config.Identity, vol.Prepared.ClaimName); err != nil {
-				c.rollbackPostLaunch(ctx, record, res.networkNotified, true)
+				c.rollbackPostLaunch(ctx, record, res.networkNotified, true, false)
 				return VMObservation{}, fmt.Errorf("mark volume %q mounted for sandbox %s: %w",
 					vol.Prepared.ClaimName, record.Config.Identity.SandboxUID, err)
 			}
@@ -382,6 +385,10 @@ func (c *Coordinator) ensureExistingLocked(ctx context.Context, existing Instanc
 	}
 	if existing.Phase == InstancePhasePreparing {
 		return nil, fmt.Errorf("%w: sandbox %s is in incomplete preparing state",
+			ErrRecoveryRequired, requested.Identity.SandboxUID)
+	}
+	if existing.Phase == InstancePhaseStarting && hasVolumes(existing) {
+		return nil, fmt.Errorf("%w: sandbox %s is in incomplete volume starting state",
 			ErrRecoveryRequired, requested.Identity.SandboxUID)
 	}
 
@@ -480,7 +487,7 @@ func (c *Coordinator) rollbackPreLaunch(ctx context.Context, record InstanceReco
 
 // rollbackPostLaunch stops and cleans up a failed or unverified launch. If
 // exit cannot be confirmed, it fences the record instead of releasing resources.
-func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord, networkNotified, vmmLaunched bool) {
+func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRecord, networkNotified, vmmLaunched, forceRWONeedsRecovery bool) {
 	cleanupCtx, cancel := detachCleanupContext(ctx)
 	defer cancel()
 
@@ -490,7 +497,12 @@ func (c *Coordinator) rollbackPostLaunch(ctx context.Context, record InstanceRec
 			beforeCleanup = hooks.BeforeNetworkRelease
 		}
 	}
-	err := c.teardownRecordWithQuiesce(cleanupCtx, &record, false, vmmLaunched, beforeCleanup, false, "")
+	err := c.teardownRecordWithOptions(cleanupCtx, &record, teardownOptions{
+		alreadyExited:         false,
+		quiesceVolumes:        vmmLaunched,
+		forceRWONeedsRecovery: forceRWONeedsRecovery,
+		beforeCleanup:         beforeCleanup,
+	})
 	if err != nil && errors.Is(err, ErrExitUnconfirmed) {
 		record.RecoveryRequired = true
 		record.BootRecoveryPending = true
@@ -691,6 +703,15 @@ func (c *Coordinator) ReapSandbox(ctx context.Context, identity fastletapi.Sandb
 //	Stop (unless exit already confirmed) -> [Commit TerminalFailed] ->
 //	[beforeCleanup] -> VMM.Cleanup -> Release(infra, cgroup, slot, disk, boot) ->
 //	[Commit ResourcesReleased | Forget]
+type teardownOptions struct {
+	alreadyExited         bool
+	quiesceVolumes        bool
+	forceRWONeedsRecovery bool
+	beforeCleanup         func(context.Context) error
+	retainTerminal        bool
+	terminalMessage       string
+}
+
 func (c *Coordinator) teardownRecord(
 	ctx context.Context,
 	record *InstanceRecord,
@@ -699,31 +720,32 @@ func (c *Coordinator) teardownRecord(
 	retainTerminal bool,
 	terminalMessage string,
 ) error {
-	quiesceVolumes := !alreadyExited && (record.Phase == InstancePhaseRunning || record.Phase == InstancePhaseStarting)
-	return c.teardownRecordWithQuiesce(ctx, record, alreadyExited, quiesceVolumes, beforeCleanup, retainTerminal, terminalMessage)
+	return c.teardownRecordWithOptions(ctx, record, teardownOptions{
+		alreadyExited:   alreadyExited,
+		quiesceVolumes:  !alreadyExited && (record.Phase == InstancePhaseRunning || record.Phase == InstancePhaseStarting),
+		beforeCleanup:   beforeCleanup,
+		retainTerminal:  retainTerminal,
+		terminalMessage: terminalMessage,
+	})
 }
 
-func (c *Coordinator) teardownRecordWithQuiesce(
+func (c *Coordinator) teardownRecordWithOptions(
 	ctx context.Context,
 	record *InstanceRecord,
-	alreadyExited bool,
-	quiesceVolumes bool,
-	beforeCleanup func(context.Context) error,
-	retainTerminal bool,
-	terminalMessage string,
+	opts teardownOptions,
 ) error {
-	rwoNeedsRecovery := c.quiesceVolumesBeforeTeardown(ctx, *record, alreadyExited, quiesceVolumes)
+	rwoNeedsRecovery := c.quiesceVolumesBeforeTeardown(ctx, *record, opts)
 
-	if !alreadyExited {
+	if !opts.alreadyExited {
 		if err := c.vmm.Stop(ctx, record.Attempt); err != nil {
 			return fmt.Errorf("%w: %w", ErrExitUnconfirmed, err)
 		}
 	}
 
-	if retainTerminal && (record.Phase != InstancePhaseTerminalFailed || record.RecoveryRequired || record.BootRecoveryPending || record.CaptureFenced) {
+	if opts.retainTerminal && (record.Phase != InstancePhaseTerminalFailed || record.RecoveryRequired || record.BootRecoveryPending || record.CaptureFenced) {
 		record.Phase = InstancePhaseTerminalFailed
-		if terminalMessage != "" {
-			record.FailureMessage = terminalMessage
+		if opts.terminalMessage != "" {
+			record.FailureMessage = opts.terminalMessage
 		}
 		record.RecoveryRequired = false
 		record.BootRecoveryPending = false
@@ -734,8 +756,8 @@ func (c *Coordinator) teardownRecordWithQuiesce(
 		}
 	}
 
-	if beforeCleanup != nil {
-		if err := beforeCleanup(ctx); err != nil {
+	if opts.beforeCleanup != nil {
+		if err := opts.beforeCleanup(ctx); err != nil {
 			return err
 		}
 	}
@@ -747,7 +769,7 @@ func (c *Coordinator) teardownRecordWithQuiesce(
 		return err
 	}
 
-	if retainTerminal {
+	if opts.retainTerminal {
 		record.ResourcesReleased = true
 		record.PID = 0
 		record.Allocation = fastletapi.RuntimeAllocation{}
@@ -845,17 +867,19 @@ func (c *Coordinator) releaseVolumes(ctx context.Context, record InstanceRecord,
 func (c *Coordinator) quiesceVolumesBeforeTeardown(
 	ctx context.Context,
 	record InstanceRecord,
-	alreadyExited bool,
-	quiesceVolumes bool,
+	opts teardownOptions,
 ) bool {
 	if len(record.Volumes) == 0 || !hasRWOVolume(record.Volumes) {
 		return false
 	}
-	if alreadyExited {
+	if opts.forceRWONeedsRecovery {
+		return true
+	}
+	if opts.alreadyExited {
 		// An unexpected exit skipped guest unmount; mark RWO volumes for recovery.
 		return record.Phase == InstancePhaseRunning || record.Phase == InstancePhaseTerminalFailed
 	}
-	if !quiesceVolumes {
+	if !opts.quiesceVolumes {
 		return false
 	}
 	quiescer, ok := c.vmm.(VMMVolumeQuiescer)
@@ -868,6 +892,10 @@ func (c *Coordinator) quiesceVolumesBeforeTeardown(
 		return true
 	}
 	return false
+}
+
+func hasVolumes(record InstanceRecord) bool {
+	return len(record.Volumes) > 0 || len(record.Config.Desired.Volumes) > 0
 }
 
 func hasRWOVolume(volumes []volumecontract.PersistedVolumeAttachment) bool {

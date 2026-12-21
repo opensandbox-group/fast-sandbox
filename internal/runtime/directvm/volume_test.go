@@ -315,7 +315,7 @@ func TestCoordinatorVolumePartialMountRollbackReleasesVolumes(t *testing.T) {
 		cfg.VolumeDriver = volDriver
 	})
 
-	// 1. Pre-launch rollback: 2nd volume Prepare fails -> 1st volume must be released.
+	// 1. Pre-launch rollback: 2nd volume Prepare fails -> 1st volume must be released cleanly (NeedsRecovery=false).
 	volDriver.prepareErr["ws-second"] = errors.New("injected prepare failure")
 	idPre := makeIdentity("sb-pre-fail", 1, 1)
 	inPre := makeEnsureInput(idPre, "tpl:pci")
@@ -327,7 +327,13 @@ func TestCoordinatorVolumePartialMountRollbackReleasesVolumes(t *testing.T) {
 	require.Error(t, err)
 	delete(volDriver.prepareErr, "ws-second")
 
-	// 2. Post-launch rollback: VMM Restore fails (e.g. partial guest mount error) -> VMM stopped, cleaned up, volumes released.
+	volDriver.mu.Lock()
+	require.Len(t, volDriver.releaseCalls, 1)
+	assert.False(t, volDriver.releaseCalls[0].opts.NeedsRecovery, "pre-launch rollback must not flag NeedsRecovery")
+	volDriver.mu.Unlock()
+
+	// 2. Post-launch rollback: VMM Restore fails (e.g. partial guest mount / timeout) -> VMM stopped, cleaned up,
+	// and RWO volumes conservatively released with NeedsRecovery=true so ROX readers stay fenced.
 	h.artifacts.bootKind = directvm.BootKindFull
 	h.artifacts.stateFiles = &directvm.VMStateFiles{StatePath: "/vmstate", MemoryPath: "/memory"}
 	volVMM.restoreErr = errors.New("partial mount failed in guest")
@@ -340,13 +346,106 @@ func TestCoordinatorVolumePartialMountRollbackReleasesVolumes(t *testing.T) {
 	_, found := h.store.get(idPost.SandboxUID)
 	assert.False(t, found, "clean rollback must forget InstanceRecord")
 
-	// Claim must be immediately attachable by another sandbox.
+	volDriver.mu.Lock()
+	require.Len(t, volDriver.releaseCalls, 2)
+	assert.True(t, volDriver.releaseCalls[1].opts.NeedsRecovery, "uncertain launch failure must conservatively set NeedsRecovery=true")
+	volDriver.mu.Unlock()
+
+	// Immediate ROX attach must be fenced until an RWO mount recovers the volume.
 	volVMM.restoreErr = nil
+	idRO := makeIdentity("sb-rox-fenced", 1, 1)
+	inRO := makeEnsureInput(idRO, "tpl:pci")
+	inRO.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-first", true, false)}
+	_, err = h.coord.EnsureSandbox(context.Background(), inRO)
+	require.ErrorIs(t, err, volumecontract.ErrVolumeRecoveryRequired)
+
+	// Next RWO attach receives NeedsRecovery=true and clears it via MarkMounted.
 	idNext := makeIdentity("sb-next-owner", 1, 1)
 	inNext := makeEnsureInput(idNext, "tpl:pci")
 	inNext.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-first", false, false)}
 	_, err = h.coord.EnsureSandbox(context.Background(), inNext)
 	require.NoError(t, err)
+	volVMM.volMu.Lock()
+	assert.True(t, volVMM.lastRestoreSpec.Volumes[0].Prepared.NeedsRecovery)
+	volVMM.volMu.Unlock()
+}
+
+func TestCoordinatorVolumeInterruptedStartingNotPromotedOnRecovery(t *testing.T) {
+	store := drivertest.NewFakeBlockStore()
+	driver1 := drivertest.NewFakeBlockDriver(store)
+	events := &eventLog{}
+	sharedStore := newFakeInstanceStore(events)
+	sharedVMM := newFakeVMM(events)
+
+	// Seed a Starting record whose VMM is already Running (simulating a crash
+	// after VMM launch and before PUT /drives, MountVolumes, and MarkMounted).
+	id := makeIdentity("sb-interrupted-start", 1, 1)
+	prep, err := driver1.Prepare(context.Background(), id, volumecontract.VolumeRequest{
+		ClaimName:         "ws-interrupted",
+		SizeBytes:         1 << 30,
+		CreateIfNotExists: true,
+		CacheType:         volumecontract.CacheTypeUnsafe,
+	})
+	require.NoError(t, err)
+	in := makeEnsureInput(id, "tpl:pci")
+	in.Sandbox.Desired.Volumes = []fastletapi.SandboxVolumeSpec{sampleVolumeSpec("ws-interrupted", false, false)}
+
+	sharedStore.seed(directvm.InstanceRecord{
+		Attempt: directvm.VMRef{Identity: id},
+		Config:  in.Sandbox,
+		Phase:   directvm.InstancePhaseStarting,
+		Source:  directvm.ArtifactRef{Ref: "tpl:pci", Digest: "sha256:tpl"},
+		Volumes: []volumecontract.PersistedVolumeAttachment{{
+			ClaimName:   prep.ClaimName,
+			HostSource:  prep.HostSource,
+			Kind:        prep.Kind,
+			FSUUID:      prep.FSUUID,
+			ReadOnly:    prep.ReadOnly,
+			CacheType:   prep.CacheType,
+			VolumeEpoch: prep.VolumeEpoch,
+		}},
+	})
+	sharedVMM.vms[attemptKey(id)] = &fakeVMRuntime{
+		state:        directvm.VMProcessRunning,
+		bootVerified: true,
+		pid:          4242,
+	}
+
+	require.NoError(t, driver1.Close())
+	driver2 := drivertest.NewFakeBlockDriver(store)
+	recDriver2 := newRecordingVolumeDriver(driver2, events)
+
+	h := newTestHarness(t, func(cfg *directvm.Config) {
+		cfg.Store = sharedStore
+		cfg.VMM = &volumeAwareVMM{fakeVMM: sharedVMM}
+		cfg.VMMState = cfg.VMM.(*volumeAwareVMM)
+		cfg.VolumeDriver = recDriver2
+	})
+
+	// EnsureSandbox retry must refuse to promote Starting-with-volumes to Running.
+	_, err = h.coord.EnsureSandbox(context.Background(), in)
+	require.ErrorIs(t, err, directvm.ErrRecoveryRequired)
+
+	// Recover must tear down the interrupted start rather than adopting it as Running.
+	recovered, err := h.coord.Recover(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, recovered, "interrupted volume start must be torn down, not adopted as Running")
+
+	_, stillStored := sharedStore.get(id.SandboxUID)
+	assert.False(t, stillStored, "torn-down interrupted volume start record must be forgotten")
+
+	recDriver2.mu.Lock()
+	require.Len(t, recDriver2.releaseCalls, 1)
+	assert.Equal(t, "ws-interrupted", recDriver2.releaseCalls[0].claimName)
+	assert.True(t, recDriver2.releaseCalls[0].opts.NeedsRecovery,
+		"interrupted volume start teardown must conservatively mark RWO volume NeedsRecovery=true")
+	recDriver2.mu.Unlock()
+
+	// Verify VMM was stopped and cleaned up.
+	sharedVMM.mu.Lock()
+	assert.Contains(t, sharedVMM.stopped, attemptKey(id))
+	assert.Contains(t, sharedVMM.cleanedUp, attemptKey(id))
+	sharedVMM.mu.Unlock()
 }
 
 func TestCoordinatorVolumeSamePodRestartRecovery(t *testing.T) {

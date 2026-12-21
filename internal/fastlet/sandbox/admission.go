@@ -2,10 +2,8 @@ package sandbox
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -191,7 +189,7 @@ func (m *SandboxManager) prepareCreateInput(req *fastletapi.CreateSandboxRequest
 			Identity: identity,
 			Desired:  req.Sandbox.DeepCopy(), Limits: limits,
 		},
-		ExpectEntrypointRestart: expectEntrypointRestartFromBindings(req.ActionBindings),
+		ExpectEntrypointRestart: req.ExpectEntrypointRestart,
 	}
 	if req.Resources != nil && m.resourceAdmission != nil && m.resourceAdmission.Version == fastletsettings.BoundedFirecrackerVersion {
 		input.Sandbox.CPURequest = req.Resources.Requests.CPU
@@ -1087,29 +1085,6 @@ func (m *SandboxManager) validateCreateRequest(req *fastletapi.CreateSandboxRequ
 		}
 	}
 	return nil
-}
-
-func expectEntrypointRestartFromBindings(bindings []fastletapi.ActionBindingInput) bool {
-	for _, b := range bindings {
-		if b.Handler != "runtime-init" || strings.TrimSpace(b.Input) == "" {
-			continue
-		}
-		var payload struct {
-			EntrypointPolicy      string `json:"entrypointPolicy"`
-			EntrypointPolicySnake string `json:"entrypoint_policy"`
-		}
-		if err := json.Unmarshal([]byte(b.Input), &payload); err != nil {
-			continue
-		}
-		policy := strings.TrimSpace(payload.EntrypointPolicy)
-		if policy == "" {
-			policy = strings.TrimSpace(payload.EntrypointPolicySnake)
-		}
-		if strings.EqualFold(policy, "restart") {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *SandboxManager) admissionStatusLocked() fastletapi.AdmissionStatus {

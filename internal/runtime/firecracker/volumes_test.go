@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,6 +32,7 @@ type volumeRecordingFCServer struct {
 	events       []string
 	bootSources  []BootSourceRequest
 	drives       []DriveRequest
+	driveRawJSON []map[string]any
 	vsocks       []VSockRequest
 	patchStates  []string
 	failDriveIDs map[string]int
@@ -102,13 +104,17 @@ func (s *volumeRecordingFCServer) handle(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		if r.Method == http.MethodPut && filepath.Dir(r.URL.Path) == "/drives" {
+			rawBytes, _ := io.ReadAll(r.Body)
 			var req DriveRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.Unmarshal(rawBytes, &req)
+			var rawMap map[string]any
+			_ = json.Unmarshal(rawBytes, &rawMap)
 			if code, fail := s.failDriveIDs[req.DriveID]; fail {
 				http.Error(w, "injected drive failure", code)
 				return
 			}
 			s.drives = append(s.drives, req)
+			s.driveRawJSON = append(s.driveRawJSON, rawMap)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -218,15 +224,21 @@ func TestVMMEngineGoldenRestoreVolumeOrderingAndFakeBlockDriver(t *testing.T) {
 
 	assert.Contains(t, launcher.lastArgs, "--enable-pci")
 
-	// Verify PUT /drives/vol_0 payload matches FakeBlockDriver's PreparedVolume.
+	// Verify PUT /drives/vol_0 payload matches FakeBlockDriver's PreparedVolume
+	// and explicitly serializes "is_read_only": false on the JSON wire.
 	srv.mu.Lock()
 	require.Len(t, srv.drives, 1)
 	gotDrive := srv.drives[0]
+	require.Len(t, srv.driveRawJSON, 1)
+	rawDrive := srv.driveRawJSON[0]
 	srv.mu.Unlock()
 	assert.Equal(t, "vol_0", gotDrive.DriveID)
 	assert.Equal(t, preparedVol.HostSource, gotDrive.PathOnHost)
 	assert.False(t, gotDrive.IsRootDevice)
 	assert.False(t, gotDrive.IsReadOnly)
+	rawRO, hasROKey := rawDrive["is_read_only"]
+	require.True(t, hasROKey, "PUT /drives must explicitly serialize Firecracker's required is_read_only field even when false")
+	assert.Equal(t, false, rawRO)
 	assert.Equal(t, volumecontract.IOEngineAsync, gotDrive.IOEngine)
 	assert.Equal(t, volumecontract.CacheTypeUnsafe, gotDrive.CacheType)
 

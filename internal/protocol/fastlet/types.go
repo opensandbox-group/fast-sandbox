@@ -486,13 +486,14 @@ type ResourceAdmissionStatus struct {
 }
 
 type CreateSandboxRequest struct {
-	RequestID      string                    `json:"requestId,omitempty"`
-	Identity       SandboxIdentity           `json:"identity"`
-	Sandbox        SandboxDesiredSpec        `json:"sandbox"`
-	Resources      *ResolvedSandboxResources `json:"resources,omitempty"`
-	SpecGeneration int64                     `json:"specGeneration,omitempty"`
-	ActionBindings []ActionBindingInput      `json:"actionBindings,omitempty"`
-	Completion     CreateCompletion          `json:"completion,omitempty"`
+	RequestID               string                    `json:"requestId,omitempty"`
+	Identity                SandboxIdentity           `json:"identity"`
+	Sandbox                 SandboxDesiredSpec        `json:"sandbox"`
+	Resources               *ResolvedSandboxResources `json:"resources,omitempty"`
+	SpecGeneration          int64                     `json:"specGeneration,omitempty"`
+	ActionBindings          []ActionBindingInput      `json:"actionBindings,omitempty"`
+	Completion              CreateCompletion          `json:"completion,omitempty"`
+	ExpectEntrypointRestart bool                      `json:"expectEntrypointRestart,omitempty"`
 }
 
 type CreateCompletion string

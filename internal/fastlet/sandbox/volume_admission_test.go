@@ -42,21 +42,24 @@ func newVolumeEnabledAdmissionManager(t *testing.T, rt runtimecontract.SandboxRu
 }
 
 func TestCreateSandboxAdmitsVolumesWhenEnabledAndMapsErrors(t *testing.T) {
-	t.Run("admits volume create and extracts entrypointPolicy restart", func(t *testing.T) {
+	t.Run("admits volume create and forwards explicit ExpectEntrypointRestart without parsing ActionBindings", func(t *testing.T) {
 		base := newAdmissionRuntime()
 		rt := &volumeRecordingRuntime{admissionRuntime: base}
 		mgr := newVolumeEnabledAdmissionManager(t, rt, base.ProbeCapabilities, 2)
 
-		assert.True(t, expectEntrypointRestartFromBindings([]fastletapi.ActionBindingInput{{
+		// Opaque ActionBinding.Input must never be parsed to infer ExpectEntrypointRestart.
+		opaqueReq := ensureRequest("sb-opaque-binding", 1, 1)
+		opaqueReq.ActionBindings = []fastletapi.ActionBindingInput{{
 			Handler: "runtime-init",
 			Input:   `{"entrypointPolicy":"restart"}`,
-		}}))
-		assert.False(t, expectEntrypointRestartFromBindings([]fastletapi.ActionBindingInput{{
-			Handler: "runtime-init",
-			Input:   `{"entrypointPolicy":"keep"}`,
-		}}))
+		}}
+		preparedOpaque, _, failure := mgr.prepareCreateInput(opaqueReq)
+		require.Nil(t, failure)
+		assert.False(t, preparedOpaque.ExpectEntrypointRestart,
+			"opaque ActionBinding.Input must not be parsed for ExpectEntrypointRestart")
 
 		req := ensureRequest("sb-vol-ok", 1, 1)
+		req.ExpectEntrypointRestart = true
 		req.Sandbox.Volumes = []fastletapi.SandboxVolumeSpec{{
 			Name:      "workspace",
 			ClaimName: "ws-1",
@@ -68,6 +71,7 @@ func TestCreateSandboxAdmitsVolumesWhenEnabledAndMapsErrors(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, fastletapi.CreateDispositionCreated, resp.Disposition)
 		require.NotNil(t, rt.gotInput)
+		assert.True(t, rt.gotInput.ExpectEntrypointRestart)
 		require.Len(t, rt.gotInput.Sandbox.Desired.Volumes, 1)
 		assert.Equal(t, "ws-1", rt.gotInput.Sandbox.Desired.Volumes[0].ClaimName)
 	})
