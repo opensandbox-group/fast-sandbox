@@ -1451,7 +1451,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	}
 
 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
-	rootfsCloned := !isOCI && reflinkOnly(targets.rootfs, stagedRootfs) == nil
 
 	client := e.cfg.NewClient(endpoint)
 	defer client.Close()
@@ -1460,7 +1459,6 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	dumpSpan.SetAttributes(
 		attribute.Bool("fast_sandbox.spilled", plan.spilled),
 		attribute.Bool("fast_sandbox.jailed", plan.jailed),
-		attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned),
 		attribute.Bool("fast_sandbox.oci_root", isOCI),
 		attribute.Bool("fast_sandbox.diff_memory", plan.diffMemory),
 		attribute.Int64("fast_sandbox.spill_wait_ms", acquired.waitDuration.Milliseconds()),
@@ -1478,6 +1476,12 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
 	if err := e.pauseVMForFullSnapshotWindow(ctx, client, endpoint, plan, state, pauseStarted); err != nil {
 		return err
 	}
+
+	// Clone native rootfs strictly after PauseVM so live guest writeback
+	// (including a timed-out optimize_pause syncfs) cannot race the staged
+	// disk against the paused memory snapshot.
+	rootfsCloned := !isOCI && e.cfg.LocalStorage.cloneFunc()(targets.rootfs, stagedRootfs) == nil
+	dumpSpan.SetAttributes(attribute.Bool("fast_sandbox.rootfs_cloned", rootfsCloned))
 
 	dumpErr := e.executePausedDump(ctx, client, plan, state, targets, stagedRootfs, rootfsCloned, isOCI, snapParent)
 	return e.finishFullSnapshotWindow(ctx, client, endpoint, plan, state, targets, dumpSpan, pauseStarted, releaseDumpSlot, dumpErr)

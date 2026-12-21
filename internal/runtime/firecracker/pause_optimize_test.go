@@ -237,7 +237,13 @@ func TestMaybeOptimizeBeforePauseFPRWaitCurves(t *testing.T) {
 }
 
 func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
-	runCapture := func(t *testing.T, uid string, kind fastletapi.SnapshotKind, freeBytes int64) (*vmmFakeServer, *fakePauseOptimizeGuest, error) {
+	runCapture := func(
+		t *testing.T,
+		uid string,
+		kind fastletapi.SnapshotKind,
+		freeBytes int64,
+		optErr error,
+	) (*vmmFakeServer, *fakePauseOptimizeGuest, int, error) {
 		t.Helper()
 		stateRoot := t.TempDir()
 		manifest := testBootManifestDoc(t, false, nil)
@@ -255,10 +261,26 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 		guest := &fakePauseOptimizeGuest{
 			onOptimize: func(context.Context, guestcontrol.Request, *guestcontrol.PauseOptimizeOptions) (guestcontrol.Response, error) {
 				require.Equal(t, vmRunning, server.currentState(), "optimize_pause must run before PauseVM")
+				if optErr != nil {
+					return guestcontrol.Response{}, optErr
+				}
 				return guestcontrol.Response{
 					MemoryBefore: &guestcontrol.GuestMemoryStats{MemTotalKiB: 512_000, MemFreeKiB: 100_000},
 					MemoryAfter:  &guestcontrol.GuestMemoryStats{MemTotalKiB: 512_000, MemFreeKiB: 100_000},
 				}, nil
+			},
+		}
+
+		cloneCalls := 0
+		localStorage := &LocalFileStorage{
+			clone: func(source, target string) error {
+				cloneCalls++
+				require.Equal(t, vmPaused, server.currentState(), "native rootfs reflink must run after PauseVM")
+				data, err := os.ReadFile(source)
+				if err != nil {
+					return err
+				}
+				return os.WriteFile(target, data, 0o600)
 			},
 		}
 
@@ -274,6 +296,7 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 		engine := NewVMMEngine(VMMEngineConfig{
 			Config:               runtimecatalog.FirecrackerConfig{StateRoot: stateRoot},
 			NewClient:            NewClient,
+			LocalStorage:         localStorage,
 			SnapshotFree:         func(string) int64 { return freeBytes },
 			SnapshotCapacityWait: 10 * time.Millisecond,
 			PauseOptimizeHooks: &pauseOptimizeHooks{
@@ -293,24 +316,34 @@ func TestVMMEngineCapturePauseOptimizeOrderingAndGates(t *testing.T) {
 			spec.TemplateName = "tmpl-opt"
 		}
 		_, err := engine.Capture(t.Context(), spec)
-		return server, guest, err
+		return server, guest, cloneCalls, err
 	}
 
 	t.Run("checkpoint_runs_optimize_before_pause_vm", func(t *testing.T) {
-		server, guest, err := runCapture(t, "sb-cap-opt", fastletapi.SnapshotKindCheckpoint, 10<<30)
+		server, guest, cloneCalls, err := runCapture(t, "sb-cap-opt", fastletapi.SnapshotKindCheckpoint, 10<<30, nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, guest.optCalls)
+		require.Equal(t, 1, cloneCalls)
+		require.Equal(t, vmPaused, server.currentState())
+	})
+	t.Run("timed_out_optimize_reflinks_only_after_pause_vm", func(t *testing.T) {
+		server, guest, cloneCalls, err := runCapture(t, "sb-cap-timeout", fastletapi.SnapshotKindCheckpoint, 10<<30, context.DeadlineExceeded)
+		require.NoError(t, err)
+		require.Equal(t, 1, guest.optCalls)
+		require.Equal(t, 1, cloneCalls)
 		require.Equal(t, vmPaused, server.currentState())
 	})
 	t.Run("template_never_runs_optimize", func(t *testing.T) {
-		_, guest, err := runCapture(t, "sb-cap-tpl", fastletapi.SnapshotKindTemplate, 10<<30)
+		_, guest, cloneCalls, err := runCapture(t, "sb-cap-tpl", fastletapi.SnapshotKindTemplate, 10<<30, nil)
 		require.NoError(t, err)
 		require.Zero(t, guest.optCalls)
+		require.Equal(t, 1, cloneCalls)
 	})
 	t.Run("insufficient_storage_rejects_before_optimize", func(t *testing.T) {
-		server, guest, err := runCapture(t, "sb-cap-nospace", fastletapi.SnapshotKindCheckpoint, 1024)
+		server, guest, cloneCalls, err := runCapture(t, "sb-cap-nospace", fastletapi.SnapshotKindCheckpoint, 1024, nil)
 		require.Error(t, err)
 		require.Zero(t, guest.optCalls)
+		require.Zero(t, cloneCalls)
 		require.Equal(t, vmRunning, server.currentState())
 	})
 }
